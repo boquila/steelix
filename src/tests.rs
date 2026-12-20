@@ -325,3 +325,194 @@ fn silu_saturates_for_large_finite_values() {
         .unwrap();
     assert_eq!(out[0].as_slice(), [f32::MAX, 0.].repeat(16));
 }
+
+fn integers(name: &str, values: &[i64]) -> Tensor {
+    Tensor {
+        name: name.into(),
+        dims: vec![values.len() as i64],
+        dtype: 7,
+        ints: values.into(),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn hub_container_and_fixed_batch() {
+    let graph = model(
+        &[1, 2, 2],
+        vec![node("Reshape", &["x", "s"], &["out"])],
+        vec![integers("s", &[1, -1])],
+        &["out"],
+    );
+    let mut bq = b"BQMODEL\x01\x02\0\0\0{}".to_vec();
+    bq.extend((graph.len() as u32).to_le_bytes());
+    bq.extend(graph);
+    for n in [0, 7, 10, 12, 15, bq.len() - 1] {
+        assert!(Session::builder().commit_from_memory(&bq[..n]).is_err());
+    }
+    for batch in [1, 2, 4] {
+        let mut session = Session::builder()
+            .with_batch_size(batch)
+            .commit_from_memory(&bq)
+            .unwrap();
+        assert_eq!(session.execution_batch_size(), batch);
+        let x =
+            ndarray::Array3::from_shape_fn((batch, 2, 2), |(b, i, j)| (100 * b + 2 * i + j) as f32);
+        let result = session
+            .run(inputs![TensorRef::from_array_view(x.view()).unwrap()])
+            .unwrap();
+        assert_eq!(result[0].shape(), [batch, 4]);
+        assert_eq!(result[0].as_slice(), x.as_slice().unwrap());
+    }
+}
+
+#[test]
+fn independent_samples_reuse_singleton_export() {
+    let graph = model(
+        &[1, 2],
+        vec![
+            node("Squeeze", &["x", "zero"], &["s"]),
+            node("Unsqueeze", &["s", "zero"], &["out"]),
+        ],
+        vec![integers("zero", &[0])],
+        &["out"],
+    );
+    let mut session = Session::builder()
+        .with_batch_size(3)
+        .commit_from_memory(&graph)
+        .unwrap();
+    assert_eq!(session.execution_batch_size(), 1);
+    for scale in [1., 2.] {
+        let x = array![[1., 2.], [3., 4.], [5., 6.]] * scale;
+        let result = session
+            .run(inputs![TensorRef::from_array_view(x.view()).unwrap()])
+            .unwrap();
+        assert_eq!(result[0].shape(), [3, 2]);
+        assert_eq!(result[0].as_slice(), x.as_slice().unwrap());
+    }
+}
+
+fn run_hub_ops<B: Backend + 'static>(backend: impl Fn() -> B) {
+    let graph = model(
+        &[-1, 4],
+        vec![
+            node("Shape", &["x"], &["dims"]),
+            node("Gather", &["dims", "zero"], &["batch"]),
+            node("Concat", &["batch", "cols"], &["s"]),
+            node("Reshape", &["x", "s"], &["r"]),
+            node("TopK", &["r", "k"], &["top", "indices"]),
+            node("GatherElements", &["r", "indices"], &["selected"]).with_int("axis", 1),
+        ],
+        vec![
+            integers("zero", &[0]),
+            integers("cols", &[4]),
+            integers("k", &[2]),
+        ],
+        &["top", "indices", "selected"],
+    );
+    let mut s = Session::builder()
+        .with_backend(backend())
+        .with_batch_size(2)
+        .commit_from_memory(&graph)
+        .unwrap();
+    let x = array![[1., 5., 4., 5.], [-1., 0., 3., 1.]];
+    let out = s
+        .run(inputs![TensorRef::from_array_view(x.view()).unwrap()])
+        .unwrap();
+    assert_eq!(out[0].as_slice(), [5., 5., 3., 1.]);
+    assert_eq!(out[1].as_slice(), [1., 3., 2., 3.]);
+    assert_eq!(out[2].as_slice(), out[0].as_slice());
+
+    let graph = model(
+        &[2, 8, 1],
+        vec![node("DFT", &["x", "n"], &["out"]).with_int("onesided", 1)],
+        vec![integers("n", &[8])],
+        &["out"],
+    );
+    let mut s = Session::builder()
+        .with_backend(backend())
+        .commit_from_memory(&graph)
+        .unwrap();
+    let x = ndarray::Array3::from_shape_fn(
+        (2, 8, 1),
+        |(b, i, _)| if b == 0 || i == 0 { 1. } else { 0. },
+    );
+    let out = s
+        .run(inputs![TensorRef::from_array_view(x.view()).unwrap()])
+        .unwrap();
+    assert_eq!(out[0].shape(), [2, 5, 2]);
+    for (i, &v) in out[0].as_slice().iter().enumerate() {
+        let expected = if i == 0 {
+            8.
+        } else if i >= 10 && i % 2 == 0 {
+            1.
+        } else {
+            0.
+        };
+        assert!((v - expected).abs() < 1e-5);
+    }
+
+    for n in [35, 64] {
+        let w: Vec<_> = (0..3 * n).map(|i| (i % 7) as f32 / 8.).collect();
+        let graph = model(
+            &[2, 5, 3],
+            vec![node("MatMul", &["x", "w"], &["out"])],
+            vec![floats("w", &[3, n as i64], &w)],
+            &["out"],
+        );
+        let mut s = Session::builder()
+            .with_backend(backend())
+            .commit_from_memory(&graph)
+            .unwrap();
+        let x = ndarray::Array3::from_shape_fn((2, 5, 3), |(b, i, j)| (b * 15 + i * 3 + j) as f32);
+        let out = s
+            .run(inputs![TensorRef::from_array_view(x.view()).unwrap()])
+            .unwrap();
+        for (i, &v) in out[0].as_slice().iter().enumerate() {
+            let expected = (0..3)
+                .map(|k| (i / n * 3 + k) as f32 * w[k * n + i % n])
+                .sum::<f32>();
+            assert_eq!(v, expected);
+        }
+    }
+
+    let graph = model(
+        &[2, 16, 3, 7],
+        vec![node("Conv", &["x", "w"], &["out"])],
+        vec![floats("w", &[24, 16, 1, 1], &[0.5; 24 * 16])],
+        &["out"],
+    );
+    let mut s = Session::builder()
+        .with_backend(backend())
+        .commit_from_memory(&graph)
+        .unwrap();
+    let x = Array4::from_shape_fn((2, 16, 3, 7), |(b, _, r, c)| {
+        (1 + b * 21 + r * 7 + c) as f32
+    });
+    let out = s
+        .run(inputs![TensorRef::from_array_view(x.view()).unwrap()])
+        .unwrap();
+    for (i, &v) in out[0].as_slice().iter().enumerate() {
+        assert_eq!(v, 8. * (1 + i / (24 * 21) * 21 + i % 21) as f32);
+    }
+}
+impl Node {
+    fn with_int(mut self, key: &str, i: i64) -> Self {
+        self.attrs.push(Attr {
+            name: key.into(),
+            i,
+            ..Default::default()
+        });
+        self
+    }
+}
+#[test]
+fn hub_ops_on_cpu() {
+    run_hub_ops(Cpu::default);
+}
+#[cfg(feature = "wgpu")]
+#[test]
+#[ignore = "requires a WGPU adapter"]
+fn hub_ops_on_wgpu() {
+    run_hub_ops(|| crate::gpu::Wgpu);
+}

@@ -14,7 +14,8 @@ pub struct Case {
     pub dir: PathBuf,
     pub gpu: bool,
     pub threads: usize,
-    pub batch: usize,
+    pub shape: Vec<usize>,
+    pub warmup: usize,
     pub runs: usize,
     pub input: Vec<f32>,
     #[cfg(windows)]
@@ -49,10 +50,18 @@ impl Case {
         }
         let raw = fs::read(dir.join("input.bin"))?;
         let stride = 3 * 640 * 640;
-        if raw.is_empty() || !raw.len().is_multiple_of(4 * stride) {
-            return Err("expected a batch of FP32 CHW images".into());
+        let shape = if dir.join("input-shape.json").exists() {
+            serde_json::from_slice::<Vec<usize>>(&fs::read(dir.join("input-shape.json"))?)?
+        } else {
+            vec![raw.len() / (4 * stride), 3, 640, 640]
+        };
+        if raw.is_empty()
+            || shape.is_empty()
+            || shape.iter().try_fold(4usize, |x, &v| x.checked_mul(v)) != Some(raw.len())
+        {
+            return Err("input shape and FP32 file size differ".into());
         }
-        let batch = raw.len() / (4 * stride);
+
         let input = raw
             .as_chunks::<4>()
             .0
@@ -66,7 +75,8 @@ impl Case {
             dir,
             gpu,
             threads,
-            batch,
+            shape,
+            warmup: std::env::var("BENCH_WARMUP").map_or(Ok(10), |s| s.parse())?,
             runs,
             input,
             #[cfg(windows)]
@@ -83,7 +93,7 @@ impl Case {
     ) -> Result<()> {
         infer(&self.input)?;
         let load_first = start.elapsed().as_nanos();
-        for _ in 1..10 {
+        for _ in 1..self.warmup {
             infer(&self.input)?;
         }
         let mut times = Vec::with_capacity(self.runs);

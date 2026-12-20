@@ -4,7 +4,7 @@ use steelix_benchmark::{Case, Result};
 
 fn main() -> Result<()> {
     let mut case = Case::read()?;
-    let shape = (case.batch, 3, 640, 640);
+    let shape = case.shape.clone();
     let start = Instant::now();
     let builder = Session::builder();
     let builder = if case.gpu {
@@ -14,7 +14,14 @@ fn main() -> Result<()> {
             threads: case.threads,
         })
     };
-    let mut session = builder.commit_from_file(case.dir.join("model.onnx"))?;
+    let mut session = builder
+        .with_input_shape(shape.clone())
+        .with_batch_size(shape[0])
+        .commit_from_file(
+            std::env::var_os("STEELIX_BQ_MODEL")
+                .map_or_else(|| case.dir.join("model.onnx"), Into::into),
+        )?;
+    eprintln!("execution_batch={}", session.execution_batch_size());
     let load_ns = start.elapsed().as_nanos();
     let device = session.device_name().to_owned();
     case.measure(
@@ -22,16 +29,15 @@ fn main() -> Result<()> {
         start,
         load_ns,
         |input| {
-            let view = ndarray::ArrayView4::from_shape(shape, input)?;
+            let view = ndarray::ArrayViewD::from_shape(shape.as_slice(), input)?;
             let out = session.run(inputs![TensorRef::from_array_view(view)?])?;
-            black_box(out[0].as_slice());
-            black_box(out[1].as_slice());
+            black_box(&out);
             Ok(())
         },
         || serde_json::Value::Null,
     )?;
     if std::env::var_os("SAVE_OUTPUTS").is_some() {
-        let view = ndarray::ArrayView4::from_shape(shape, &case.input)?;
+        let view = ndarray::ArrayViewD::from_shape(shape.as_slice(), &case.input)?;
         let out = session.run(inputs![TensorRef::from_array_view(view)?])?;
         let mut metadata = Vec::new();
         for (i, (name, t)) in out.iter().enumerate() {

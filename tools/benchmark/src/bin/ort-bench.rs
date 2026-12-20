@@ -92,7 +92,7 @@ fn arena_counters(session: &Session, gpu: bool) -> impl Fn() -> serde_json::Valu
 }
 fn main() -> Result<()> {
     let mut case = Case::read()?;
-    let shape = [case.batch, 3, 640, 640];
+    let shape = case.shape.clone();
     let start = Instant::now();
     let env = ort::init().build()?;
     let mut builder = Session::builder(&env)?.with_intra_threads(case.threads)?;
@@ -117,10 +117,9 @@ fn main() -> Result<()> {
         start,
         load_ns,
         |input| {
-            let tensor = TensorRef::from_array_view((shape, input))?;
+            let tensor = TensorRef::from_array_view((shape.as_slice(), input))?;
             let out = session.run(ort::inputs![tensor])?;
-            black_box(out[0].try_extract_tensor::<f32>()?);
-            black_box(out[1].try_extract_tensor::<f32>()?);
+            black_box(&out);
             Ok(())
         },
         counters,

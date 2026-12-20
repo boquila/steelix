@@ -1,6 +1,7 @@
 //! Specialize constants and indexing at session creation. Vectorized
 //! convolutions share input fetches across adjacent output channels.
 use crate::backend::*;
+mod ops;
 use std::fmt::Write;
 
 fn index(shape: &[usize], strides: &[usize]) -> String {
@@ -47,9 +48,21 @@ pub(super) fn generate(s: &Step) -> (String, [u32; 2]) {
                 Binary::Sub => "-",
                 Binary::Mul => "*",
                 Binary::Div => "/",
+                _ => "",
+            };
+            let expression = match kind {
+                Binary::IntDiv => "trunc(x/y)".into(),
+                Binary::Max => "max(x,y)".into(),
+                Binary::Pow => "select(pow(x,y),x*x,y==2.0)".into(),
+                Binary::Mod => "x-y*floor(x/y)".into(),
+                Binary::GreaterEqual => "select(0.0,1.0,x>=y)".into(),
+                Binary::Greater => "select(0.0,1.0,x>y)".into(),
+                Binary::Less => "select(0.0,1.0,x<y)".into(),
+                Binary::Equal => "select(0.0,1.0,x==y)".into(),
+                _ => format!("x {symbol} y"),
             };
             format!(
-                "dst[i]=a[{}] {symbol} b[{}];",
+                "let x=a[{}];let y=b[{}];dst[i]={expression};",
                 index(shape, a),
                 index(shape, b)
             )
@@ -66,14 +79,14 @@ pub(super) fn generate(s: &Step) -> (String, [u32; 2]) {
             )
         }
         Op::MaxPool {
+            average,
             input: [_, h, w, c],
             output: [_, oh, ow, _],
             kernel: [kh, kw],
             stride: [sy, sx],
             pad: [py, px],
-        } => {
-            format!(
-                "let p=i/{c}u; let batch=p/{}u;
+        } => format!(
+            "let p=i/{c}u; let batch=p/{}u;
                 var m=bitcast<f32>(0xff800000u);
                 for(var r=0u;r<{kh}u;r++){{
                     let y=(p/{ow}u%{oh}u)*{sy}u+r-{py}u;
@@ -82,7 +95,47 @@ pub(super) fn generate(s: &Step) -> (String, [u32; 2]) {
                         if(y<{h}u && x<{w}u){{m=max(m,a[((batch*{h}u+y)*{w}u+x)*{c}u+i%{c}u]);}}
                     }}
                 }}dst[i]=m;",
-                oh * ow
+            oh * ow
+        )
+        .replace(
+            "bitcast<f32>(0xff800000u)",
+            if *average {
+                "0.0"
+            } else {
+                "bitcast<f32>(0xff800000u)"
+            },
+        )
+        .replace("max(m,a[", if *average { "(m+a[" } else { "max(m,a[" })
+        .replace(
+            "dst[i]=m;",
+            if *average {
+                format!("dst[i]=m/{}.0;", kh * kw)
+            } else {
+                "dst[i]=m;".into()
+            }
+            .as_str(),
+        ),
+        Op::MatMul { m, k, n } if n.is_multiple_of(4) && *m >= 4 => {
+            types[1..].fill("vec4<f32>");
+            let cols = n / 4;
+            let blocks = m.div_ceil(4);
+            count = count / (m * n) * blocks * cols;
+            format!(
+                "let col=i%{cols}u;let batch=i/{cols}u/{blocks}u;
+            let r=(i/{cols}u%{blocks}u)*4u;let row=batch*{m}u+r;
+            var u=vec4<f32>(0.0);var v=u;var w=u;var z=u;
+            for(var j=0u;j<{k}u;j++){{
+                let p=row*{k}u+j;let weight=b[(batch*{k}u+j)*{cols}u+col];
+                u=fma(vec4<f32>(a[p]),weight,u);
+                v=fma(vec4<f32>(a[min(p+{k}u,(batch+1u)*{m}u*{k}u-1u)]),weight,v);
+                w=fma(vec4<f32>(a[min(p+2u*{k}u,(batch+1u)*{m}u*{k}u-1u)]),weight,w);
+                z=fma(vec4<f32>(a[min(p+3u*{k}u,(batch+1u)*{m}u*{k}u-1u)]),weight,z);
+            }}
+            let t=row*{cols}u+col;
+            dst[t]=u;
+            if(r+1u<{m}u){{dst[t+{cols}u]=v;}}
+            if(r+2u<{m}u){{dst[t+2u*{cols}u]=w;}}
+            if(r+3u<{m}u){{dst[t+3u*{cols}u]=z;}}"
             )
         }
         Op::MatMul { m, k, n } => format!(
@@ -107,6 +160,7 @@ pub(super) fn generate(s: &Step) -> (String, [u32; 2]) {
             )
         }
         Op::Conv(c) => conv(*c, &mut types, &mut count),
+        _ => ops::body(&s.op, &mut count),
     };
     let mut code = String::new();
     for (j, ty) in types.iter().enumerate() {
@@ -120,6 +174,10 @@ pub(super) fn generate(s: &Step) -> (String, [u32; 2]) {
             "@group(0) @binding({j}) var<storage,{mode}> {name}:array<{ty}>;"
         )
         .unwrap();
+    }
+    if matches!(s.op, Op::Fourier { .. }) {
+        code.push_str(&body);
+        return (code, [count as u32, 1]);
     }
     let blocks = count.div_ceil(128);
     let gx = blocks.min(65535);
@@ -152,6 +210,11 @@ fn conv(c: Conv, types: &mut [&str], count: &mut usize) -> String {
     }
     let channels = oc / v;
     *count /= v;
+    if c.groups == 1 && cin >= 16 && cin.is_multiple_of(4) && vector && oc >= 16 && ow >= 4 {
+        types[0] = "vec4<f32>";
+        *count = oh * ow.div_ceil(4) * c.output[0] * channels;
+        return tile(c);
+    }
     let mut body = format!(
         "let p=i/{channels}u;let j=i%{channels}u;
         let batch=p/{}u;var acc=bias[j];
@@ -204,4 +267,66 @@ fn conv(c: Conv, types: &mut [&str], count: &mut usize) -> String {
     }
     body.push_str("dst[i]=acc;");
     body
+}
+
+// Reuse each weight vector for four neighboring output pixels. Split
+// tiles at row boundaries so padding never reads from another sample.
+fn tile(c: Conv) -> String {
+    let [_, h, w, ic] = c.input;
+    let [_, oh, ow, oc] = c.output;
+    let [kh, kw] = c.kernel;
+    let [sy, sx] = c.stride;
+    let [py, px] = c.pad;
+    let cols = oc / 4;
+    let width = ow.div_ceil(4);
+    let k = ic / 4;
+    let mut code = format!(
+        "let j=i%{cols}u;let t=i/{cols}u;let row=t/{width}u;
+        let batch=row/{oh}u;let ox=t%{width}u*4u;
+        var z0=bias[j];var z1=z0;var z2=z0;var z3=z0;
+        for(var r=0u;r<{kh}u;r++){{
+            let y=(row%{oh}u)*{sy}u+r-{py}u;
+            if(y>={h}u){{continue;}}
+            for(var q=0u;q<{kw}u;q++){{
+                let base=(batch*{h}u+y)*{w}u;let x=ox*{sx}u+q-{px}u;
+                let tap=(r*{kw}u+q)*{ic}u;"
+    );
+    for p in 0..4 {
+        write!(
+            code,
+            "let x{p}=x+{}u;let off{p}=(base+min(x{p},{w}u-1u))*{k}u;",
+            p * sx
+        )
+        .unwrap();
+    }
+    write!(
+        code,
+        "for(var a0=0u;a0<{k}u;a0++){{let wi=(tap+a0*4u)*{cols}u+j;"
+    )
+    .unwrap();
+    for p in 0..4 {
+        write!(
+            code,
+            "let v{p}=select(vec4<f32>(0.0),a[off{p}+a0],x{p}<{w}u);"
+        )
+        .unwrap();
+    }
+    for l in 0..4 {
+        write!(code, "let w{l}=b[wi+{}u];", l * cols).unwrap();
+        for p in 0..4 {
+            write!(code, "z{p}=fma(vec4<f32>(v{p}[{l}]),w{l},z{p});").unwrap();
+        }
+    }
+    code.push_str("}}}");
+    for p in 0..4 {
+        if matches!(c.activation, Activation::Silu) {
+            write!(code, "z{p}=z{p}/(1.0+exp(-z{p}));").unwrap();
+        }
+        write!(
+            code,
+            "if(ox+{p}u<{ow}u){{dst[(row*{ow}u+ox+{p}u)*{cols}u+j]=z{p};}}"
+        )
+        .unwrap();
+    }
+    code
 }

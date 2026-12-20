@@ -8,9 +8,14 @@ fn finish(x: __m512, act: Activation) -> __m512 {
     if matches!(act, Activation::Identity) {
         return x;
     }
-    // exp(-x) = 2^n exp(r), |r| <= ln(2)/2. Split ln(2) for range reduction.
-    let f = _mm512_set1_ps;
     let v = _mm512_sub_ps(_mm512_setzero_ps(), x);
+    _mm512_div_ps(x, _mm512_add_ps(_mm512_set1_ps(1.), exp(v)))
+}
+
+#[target_feature(enable = "avx512f")]
+fn exp(v: __m512) -> __m512 {
+    // exp(v) = 2^n exp(r), |r| <= ln(2)/2. Split ln(2) for range reduction.
+    let f = _mm512_set1_ps;
     // Outside this range FP32 SiLU is already saturated. Keep the range
     // reduction finite even when x * log2(e) would overflow.
     let v = _mm512_max_ps(f(-100.), _mm512_min_ps(f(100.), v));
@@ -21,7 +26,7 @@ fn finish(x: __m512, act: Activation) -> __m512 {
     for a in [1. / 720., 1. / 120., 1. / 24., 1. / 6., 0.5, 1., 1.] {
         p = _mm512_fmadd_ps(r, p, f(a));
     }
-    _mm512_div_ps(x, _mm512_add_ps(f(1.), _mm512_scalef_ps(p, n)))
+    _mm512_scalef_ps(p, n)
 }
 
 #[target_feature(enable = "avx512f")]
@@ -29,7 +34,7 @@ pub(super) fn conv(c: Conv, x: &[f32], weights: &[f32], bias: &[f32], dst: &mut 
     let oc = c.output[3];
     let ic = c.input[3];
     // Check bounds before entering the pointer-based loops.
-    assert!((oc.is_multiple_of(16) || oc == 8 && c.groups == 1) && oc > 0 && ic > 0);
+    assert!((oc.is_multiple_of(16) || oc.is_multiple_of(8) && c.groups == 1) && oc > 0 && ic > 0);
     assert!(c.groups == 1 || c.groups == ic && ic == oc);
     let len = |s: [usize; 4]| s.into_iter().try_fold(1usize, usize::checked_mul).unwrap();
     assert_eq!(c.input[0], c.output[0]);
@@ -43,9 +48,9 @@ pub(super) fn conv(c: Conv, x: &[f32], weights: &[f32], bias: &[f32], dst: &mut 
             unsafe {
                 if c.groups != 1 {
                     depthwise(c, x, weights, bias, out, i * 8)
-                } else if oc == 8 && out.len() == 64 {
+                } else if !oc.is_multiple_of(16) && out.len() == oc * 8 {
                     tile::<8, 1, true>(c, x, weights, bias, out, i * 8)
-                } else if oc == 8 {
+                } else if !oc.is_multiple_of(16) {
                     for (j, p) in out.chunks_exact_mut(oc).enumerate() {
                         tile::<1, 1, true>(c, x, weights, bias, p, i * 8 + j)
                     }
@@ -55,7 +60,11 @@ pub(super) fn conv(c: Conv, x: &[f32], weights: &[f32], bias: &[f32], dst: &mut 
                     tile::<8, 1, false>(c, x, weights, bias, out, i * 8)
                 } else {
                     for (j, p) in out.chunks_exact_mut(oc).enumerate() {
-                        tile::<1, 1, false>(c, x, weights, bias, p, i * 8 + j)
+                        if oc.is_multiple_of(32) {
+                            tile::<1, 2, false>(c, x, weights, bias, p, i * 8 + j)
+                        } else {
+                            tile::<1, 1, false>(c, x, weights, bias, p, i * 8 + j)
+                        }
                     }
                 }
             }
@@ -91,7 +100,8 @@ unsafe fn tile<const P: usize, const V: usize, const HALF: bool>(
     // each weight row and output pixel has oc floats, in V*16 blocks or a masked half vector.
     let mask = if HALF { 0xff } else { 0xffff };
     unsafe {
-        for j in (0..oc).step_by(V * 16) {
+        let panel = if HALF { 8 } else { V * 16 };
+        for j in (0..oc).step_by(panel) {
             let mut acc = [[_mm512_setzero_ps(); V]; P];
             for v in 0..V {
                 let b = _mm512_maskz_loadu_ps(mask, bias.as_ptr().add(j + v * 16));
@@ -105,7 +115,7 @@ unsafe fn tile<const P: usize, const V: usize, const HALF: bool>(
                     let full = offsets.iter().all(Option::is_some);
                     let ptrs: [_; P] = offsets.map(|i| x.as_ptr().add(i.unwrap_or(0)));
                     for k in 0..ic {
-                        let base = ((r * kw + s) * ic + k) * oc + j;
+                        let base = j * kh * kw * ic + ((r * kw + s) * ic + k) * panel;
                         let weights: [_; V] = std::array::from_fn(|v| {
                             _mm512_maskz_loadu_ps(mask, w.as_ptr().add(base + v * 16))
                         });
@@ -157,4 +167,199 @@ unsafe fn depthwise(c: Conv, x: &[f32], w: &[f32], bias: &[f32], out: &mut [f32]
             }
         }
     }
+}
+
+#[target_feature(enable = "avx512f")]
+pub(super) fn matmul(m: usize, k: usize, n: usize, x: &[f32], y: &[f32], dst: &mut [f32]) {
+    assert!(m > 0 && k > 0 && n > 0 && n.is_multiple_of(16));
+    let rows = dst.len() / n;
+    assert!(rows.is_multiple_of(m) && x.len() >= rows * k && y.len() >= (rows / m) * k * n);
+    let tile = 8;
+    dst.par_chunks_mut(n * tile)
+        .enumerate()
+        .for_each(|(i, out)| {
+            let row = i * tile;
+            let a = &x[row * k..];
+            let b = &y[row / m * k * n..];
+            // SAFETY: all workers have AVX-512, n is a multiple of 16 and
+            // each tile stays within one batch. Inputs span m*k and k*n.
+            unsafe {
+                if out.len() != n * tile || row % m + tile > m {
+                    for (i, d) in out.chunks_exact_mut(n).enumerate() {
+                        product::<1, 1>(k, n, &a[i * k..], &y[(row + i) / m * k * n..], d);
+                    }
+                } else if n.is_multiple_of(32) {
+                    product::<8, 2>(k, n, a, b, out)
+                } else {
+                    product::<8, 1>(k, n, a, b, out)
+                }
+            }
+        })
+}
+#[target_feature(enable = "avx512f")]
+unsafe fn product<const ROWS: usize, const V: usize>(
+    k: usize,
+    n: usize,
+    a: &[f32],
+    b: &[f32],
+    out: &mut [f32],
+) {
+    // SAFETY: matmul supplies ROWS complete rows and V full vectors per block.
+    unsafe {
+        for j in (0..n).step_by(V * 16) {
+            let mut acc = [[_mm512_setzero_ps(); V]; ROWS];
+            for t in 0..k {
+                let w: [_; V] =
+                    std::array::from_fn(|v| _mm512_loadu_ps(b.as_ptr().add(t * n + j + v * 16)));
+                for (i, row) in acc.iter_mut().enumerate() {
+                    let x = _mm512_set1_ps(*a.as_ptr().add(i * k + t));
+                    for v in 0..V {
+                        row[v] = _mm512_fmadd_ps(x, w[v], row[v]);
+                    }
+                }
+            }
+            for (i, row) in acc.iter().enumerate() {
+                for (v, &z) in row.iter().enumerate() {
+                    _mm512_storeu_ps(out.as_mut_ptr().add(i * n + j + v * 16), z);
+                }
+            }
+        }
+    }
+}
+
+// Apply one prepacked projection. Split on columns to keep each weight
+// panel hot while projecting every row. Each worker owns disjoint columns.
+#[target_feature(enable = "avx512f")]
+pub(super) fn linear(m: usize, k: usize, n: usize, x: &[f32], weights: &[f32], dst: &mut [f32]) {
+    assert!(
+        m > 0
+            && n > 0
+            && k > 0
+            && x.len() >= m * k
+            && dst.len() == m * n
+            && weights.len() == n.div_ceil(32) * 32 * k
+    );
+    struct Output(*mut f32);
+    // SAFETY: only disjoint column panels are sent to workers, and the
+    // scoped parallel iterator completes before dst is used again.
+    unsafe impl Sync for Output {}
+    impl Output {
+        fn ptr(&self) -> *mut f32 {
+            self.0
+        }
+    }
+    let out = Output(dst.as_mut_ptr());
+    weights
+        .par_chunks_exact(k * 32)
+        .enumerate()
+        .for_each(|(panel, b)| {
+            let col = panel * 32;
+            // SAFETY: each panel owns [col, min(col+32,n)) of every row. The
+            // final stores are masked to the actual column count.
+            unsafe {
+                for i in (0..m).step_by(8) {
+                    let mut acc = [[_mm512_setzero_ps(); 2]; 8];
+                    let rows = (m - i).min(8);
+                    for t in 0..k {
+                        let w0 = _mm512_loadu_ps(b.as_ptr().add(t * 32));
+                        let w1 = _mm512_loadu_ps(b.as_ptr().add(t * 32 + 16));
+                        for (j, a) in acc.iter_mut().enumerate() {
+                            let v = _mm512_set1_ps(*x.as_ptr().add((i + j.min(rows - 1)) * k + t));
+                            a[0] = _mm512_fmadd_ps(v, w0, a[0]);
+                            a[1] = _mm512_fmadd_ps(v, w1, a[1]);
+                        }
+                    }
+                    for (j, a) in acc.iter().take(rows).enumerate() {
+                        for (v, &z) in a.iter().enumerate() {
+                            let p = col + v * 16;
+                            if p < n {
+                                let mask = ((1u32 << (n - p).min(16)) - 1) as u16;
+                                _mm512_mask_storeu_ps(out.ptr().add((i + j) * n + p), mask, z);
+                            }
+                        }
+                    }
+                }
+            }
+        })
+}
+
+#[target_feature(enable = "avx512f")]
+pub(super) fn map(kind: Map, x: &[f32], dst: &mut [f32]) {
+    assert!(x.len() >= dst.len() && dst.len().is_multiple_of(16));
+    dst.par_chunks_exact_mut(16)
+        .with_min_len(512)
+        .zip(x.par_chunks_exact(16))
+        .for_each(|(out, input)| {
+            // SAFETY: each slice has exactly 16 elements.
+            unsafe {
+                let f = _mm512_set1_ps;
+                let v = _mm512_loadu_ps(input.as_ptr());
+                let y = if matches!(kind, Map::Exp) {
+                    exp(v)
+                } else {
+                    // Abramowitz and Stegun 7.1.26, also used in the WGPU kernel.
+                    let a = if matches!(kind, Map::Gelu) {
+                        _mm512_mul_ps(v, f(std::f32::consts::FRAC_1_SQRT_2))
+                    } else {
+                        v
+                    };
+                    let t = _mm512_div_ps(
+                        f(1.),
+                        _mm512_fmadd_ps(f(0.3275911), _mm512_abs_ps(a), f(1.)),
+                    );
+                    let mut p = f(1.0614054);
+                    for c in [-1.4531521, 1.4214138, -0.28449672, 0.2548296] {
+                        p = _mm512_fmadd_ps(p, t, f(c));
+                    }
+                    let u = _mm512_fnmadd_ps(
+                        _mm512_mul_ps(p, t),
+                        exp(_mm512_fnmadd_ps(a, a, f(0.))),
+                        f(1.),
+                    );
+                    let e =
+                        _mm512_mask_sub_ps(u, _mm512_cmp_ps_mask::<_CMP_LT_OQ>(a, f(0.)), f(0.), u);
+                    if matches!(kind, Map::Gelu) {
+                        _mm512_mul_ps(_mm512_mul_ps(v, f(0.5)), _mm512_add_ps(f(1.), e))
+                    } else {
+                        e
+                    }
+                };
+                _mm512_storeu_ps(out.as_mut_ptr(), y);
+            }
+        })
+}
+
+#[target_feature(enable = "avx512f")]
+pub(super) fn softmax(axis: usize, x: &[f32], dst: &mut [f32]) {
+    dst.par_chunks_exact_mut(axis)
+        .with_min_len((2048 / axis).max(1))
+        .zip(x.par_chunks_exact(axis))
+        .for_each(|(out, input)| {
+            // SAFETY: every vector access stays in its row. The last vector
+            // is masked when the axis is not divisible by 16.
+            unsafe {
+                let mut max = _mm512_set1_ps(f32::NEG_INFINITY);
+                let mask = |i: usize| ((1u32 << (axis - i).min(16)) - 1) as u16;
+                for i in (0..axis).step_by(16) {
+                    max = _mm512_max_ps(
+                        max,
+                        _mm512_mask_loadu_ps(max, mask(i), input.as_ptr().add(i)),
+                    );
+                }
+                let peak = _mm512_set1_ps(_mm512_reduce_max_ps(max));
+                let mut sum = _mm512_setzero_ps();
+                for i in (0..axis).step_by(16) {
+                    let v = exp(_mm512_sub_ps(
+                        _mm512_maskz_loadu_ps(mask(i), input.as_ptr().add(i)),
+                        peak,
+                    ));
+                    sum = _mm512_mask_add_ps(sum, mask(i), sum, v);
+                    _mm512_mask_storeu_ps(out.as_mut_ptr().add(i), mask(i), v);
+                }
+                let scale = 1. / _mm512_reduce_add_ps(sum);
+                for v in out {
+                    *v *= scale;
+                }
+            }
+        })
 }

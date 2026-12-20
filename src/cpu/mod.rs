@@ -1,5 +1,6 @@
 use crate::{Result, backend::*, value::Tensor};
 use rayon::prelude::*;
+mod ops;
 
 #[cfg(target_arch = "x86_64")]
 mod simd;
@@ -18,21 +19,80 @@ struct Runner {
     pool: rayon::ThreadPool,
     slots: Vec<Vec<f32>>,
     steps: Vec<Step>,
+    packed: Vec<bool>,
     input: usize,
     outputs: Vec<usize>,
 }
 impl Backend for Cpu {
     fn compile(&self, p: &Plan) -> Result<Box<dyn Executable>> {
+        #[allow(unused_mut)]
+        let mut packed = vec![false; p.steps.len()];
+        #[allow(unused_mut)]
+        let mut slots: Vec<_> = p
+            .slots
+            .iter()
+            .map(|s| s.initial.clone().unwrap_or_else(|| vec![0.; s.size]))
+            .collect();
+        #[cfg(target_arch = "x86_64")]
+        if is_x86_feature_detected!("avx512f") {
+            let mut uses = vec![0; p.slots.len()];
+            for &id in p.steps.iter().flat_map(|s| &s.src).chain(&p.outputs) {
+                uses[id] += 1;
+            }
+            for (index, s) in p.steps.iter().enumerate() {
+                if let Op::MatMul { m, k, n } = s.op
+                    && n >= 32
+                    && m >= 8
+                    && uses[s.src[1]] == 1
+                    && let Some(weights) = &p.slots[s.src[1]].initial
+                    && weights.len() == k * n
+                    && s.len == m * n
+                {
+                    let mut panels = vec![0.; n.div_ceil(32) * 32 * k];
+                    for (i, panel) in panels.chunks_exact_mut(32 * k).enumerate() {
+                        let width = (n - i * 32).min(32);
+                        for (row, v) in panel.as_chunks_mut::<32>().0.iter_mut().enumerate() {
+                            let start = row * n + i * 32;
+                            v[..width].copy_from_slice(&weights[start..start + width]);
+                        }
+                    }
+                    slots[s.src[1]] = panels;
+                    packed[index] = true;
+                }
+                if let Op::Conv(c) = s.op
+                    && c.groups == 1
+                    && c.output[3].is_multiple_of(8)
+                {
+                    let id = s.src[1];
+                    let weights = p.slots[id]
+                        .initial
+                        .as_deref()
+                        .expect("convolution weights are constant");
+                    let n = c.output[3];
+                    let width = if n.is_multiple_of(32) {
+                        32
+                    } else if n.is_multiple_of(16) {
+                        16
+                    } else {
+                        8
+                    };
+                    let rows = weights.len() / n;
+                    for (j, block) in slots[id].chunks_exact_mut(width * rows).enumerate() {
+                        for (row, v) in block.chunks_exact_mut(width).enumerate() {
+                            let start = row * n + j * width;
+                            v.copy_from_slice(&weights[start..start + width]);
+                        }
+                    }
+                }
+            }
+        }
         Ok(Box::new(Runner {
             pool: rayon::ThreadPoolBuilder::new()
                 .num_threads(self.threads)
                 .build()?,
-            slots: p
-                .slots
-                .iter()
-                .map(|s| s.initial.clone().unwrap_or_else(|| vec![0.; s.size]))
-                .collect(),
+            slots,
             steps: p.steps.clone(),
+            packed,
             input: p.input,
             outputs: p.outputs.clone(),
         }))
@@ -45,7 +105,7 @@ impl Executable for Runner {
     fn run(&mut self, input: &[f32], outputs: &mut [Tensor]) -> Result<()> {
         self.pool.install(|| {
             self.slots[self.input][..input.len()].copy_from_slice(input);
-            for s in &self.steps {
+            for (s, &_packed) in self.steps.iter().zip(&self.packed) {
                 let (left, right) = self.slots.split_at_mut(s.dst);
                 let (dst, right) = right.split_first_mut().unwrap();
                 let src = |i: usize| -> &[f32] {
@@ -56,7 +116,13 @@ impl Executable for Runner {
                         &right[j - s.dst - 1]
                     }
                 };
-                execute(&s.op, src, &mut dst[..s.len]);
+                #[cfg(target_arch = "x86_64")]
+                if _packed && let Op::MatMul { m, k, n } = s.op {
+                    // SAFETY: packed panels are only built on AVX-512 hosts.
+                    unsafe { simd::linear(m, k, n, src(0), src(1), &mut dst[..s.len]) };
+                    continue;
+                }
+                execute::<true>(&s.op, src, &mut dst[..s.len]);
             }
             for (out, &id) in outputs.iter_mut().zip(&self.outputs) {
                 let n = out.data.len();
@@ -83,10 +149,24 @@ fn index(mut i: usize, shape: &[usize], strides: &[usize]) -> usize {
     }
     j
 }
-fn execute<'a>(op: &Op, src: impl Fn(usize) -> &'a [f32], dst: &mut [f32]) {
+pub(crate) fn execute<'a, const PACKED: bool>(
+    op: &Op,
+    src: impl Fn(usize) -> &'a [f32],
+    dst: &mut [f32],
+) {
     let x = src(0);
     match *op {
-        Op::Conv(c) => conv(c, x, src(1), src(2), dst),
+        Op::Reduce { .. }
+        | Op::LayerNorm { .. }
+        | Op::Gather { .. }
+        | Op::GatherElements { .. }
+        | Op::TopK { .. }
+        | Op::Remap { .. }
+        | Op::Upsample { .. }
+        | Op::DepthTranspose { .. }
+        | Op::Fourier { .. }
+        | Op::Map(_) => ops::execute(op, src, dst),
+        Op::Conv(c) => conv::<PACKED>(c, x, src(1), src(2), dst),
         Op::Unary(a) => {
             dst.par_iter_mut()
                 .with_min_len(16384)
@@ -105,30 +185,74 @@ fn execute<'a>(op: &Op, src: impl Fn(usize) -> &'a [f32], dst: &mut [f32]) {
                 Binary::Sub => v - w,
                 Binary::Mul => v * w,
                 Binary::Div => v / w,
+                Binary::IntDiv => (v / w).trunc(),
+                Binary::Max => v.max(w),
+                Binary::Pow => {
+                    if w == 2. {
+                        v * v
+                    } else {
+                        v.powf(w)
+                    }
+                }
+                Binary::GreaterEqual => (v >= w) as u8 as f32,
+                Binary::Equal => (v == w) as u8 as f32,
+                Binary::Mod => v.rem_euclid(w),
+                Binary::Greater => (v > w) as u8 as f32,
+                Binary::Less => (v < w) as u8 as f32,
             };
-            let direct = |s: &[usize]| {
-                s.iter()
-                    .zip(shape)
-                    .all(|(&stride, &len)| stride != 0 || len == 1)
-            };
-            if direct(a) && direct(b) {
-                dst.par_iter_mut()
-                    .with_min_len(16384)
-                    .zip(x)
-                    .zip(y)
-                    .for_each(|((o, &v), &w)| *o = f(v, w));
-            } else if direct(a) && b.iter().all(|&i| i == 0) {
-                let w = y[0];
-                dst.par_iter_mut()
-                    .with_min_len(16384)
-                    .zip(x)
-                    .for_each(|(o, &v)| *o = f(v, w));
-            } else {
-                dst.par_iter_mut()
-                    .with_min_len(2048)
-                    .enumerate()
-                    .for_each(|(i, o)| *o = f(x[index(i, shape, a)], y[index(i, shape, b)]));
+            // Collapse a contiguous or scalar suffix so ordinary broadcasts
+            // only need to calculate offsets once per row.
+            let mut end = shape.len();
+            let mut width = 1;
+            let last = shape.iter().rposition(|&n| n > 1);
+            let sa = last.map_or(0, |i| a[i]);
+            let sb = last.map_or(0, |i| b[i]);
+            while end > 0
+                && (shape[end - 1] == 1 || a[end - 1] == width * sa && b[end - 1] == width * sb)
+            {
+                end -= 1;
+                width *= shape[end];
             }
+            let chunk = if end == 0 { 16384 } else { width };
+            dst.par_chunks_mut(chunk)
+                .with_min_len((4096 / chunk).max(1))
+                .enumerate()
+                .for_each(|(i, out)| {
+                    let base = |s: &[usize], step| {
+                        if end == 0 {
+                            i * chunk * step
+                        } else {
+                            index(i, &shape[..end], &s[..end])
+                        }
+                    };
+                    let x = &x[base(a, sa)..];
+                    let y = &y[base(b, sb)..];
+                    let len = out.len();
+                    match (sa, sb) {
+                        (1, 1) => {
+                            let x = &x[..len];
+                            let y = &y[..len];
+                            for j in 0..len {
+                                out[j] = f(x[j], y[j]);
+                            }
+                        }
+                        (1, 0) => {
+                            let x = &x[..len];
+                            let w = y[0];
+                            for j in 0..len {
+                                out[j] = f(x[j], w);
+                            }
+                        }
+                        (0, 1) => {
+                            let y = &y[..len];
+                            let v = x[0];
+                            for j in 0..len {
+                                out[j] = f(v, y[j]);
+                            }
+                        }
+                        _ => out.fill(f(x[0], y[0])),
+                    }
+                });
         }
         Op::Permute {
             ref shape,
@@ -189,6 +313,7 @@ fn execute<'a>(op: &Op, src: impl Fn(usize) -> &'a [f32], dst: &mut [f32]) {
                 });
         }
         Op::MaxPool {
+            average,
             input: [_, h, w, c],
             output: [_, oh, ow, _],
             kernel: [kh, kw],
@@ -197,7 +322,7 @@ fn execute<'a>(op: &Op, src: impl Fn(usize) -> &'a [f32], dst: &mut [f32]) {
         } => {
             dst.par_chunks_mut(ow * c).enumerate().for_each(|(i, row)| {
                 for (j, p) in row.chunks_exact_mut(c).enumerate() {
-                    p.fill(f32::NEG_INFINITY);
+                    p.fill(if average { 0. } else { f32::NEG_INFINITY });
                     for y in (i % oh * sy).saturating_sub(py)
                         ..(i % oh * sy + kh).saturating_sub(py).min(h)
                     {
@@ -206,8 +331,13 @@ fn execute<'a>(op: &Op, src: impl Fn(usize) -> &'a [f32], dst: &mut [f32]) {
                         {
                             let k = ((i / oh * h + y) * w + u) * c;
                             for (v, &t) in p.iter_mut().zip(&x[k..k + c]) {
-                                *v = v.max(t)
+                                *v = if average { *v + t } else { v.max(t) }
                             }
+                        }
+                    }
+                    if average {
+                        for v in p {
+                            *v /= (kh * kw) as f32;
                         }
                     }
                 }
@@ -215,6 +345,12 @@ fn execute<'a>(op: &Op, src: impl Fn(usize) -> &'a [f32], dst: &mut [f32]) {
         }
         Op::MatMul { m, k, n } => {
             let y = src(1);
+            #[cfg(target_arch = "x86_64")]
+            if is_x86_feature_detected!("avx512f") && n.is_multiple_of(16) {
+                // SAFETY: CPU capability checked above. The kernel checks all buffer lengths.
+                unsafe { simd::matmul(m, k, n, x, y, dst) };
+                return;
+            }
             dst.par_chunks_mut(n).enumerate().for_each(|(i, row)| {
                 row.fill(0.);
                 for l in 0..k {
@@ -234,6 +370,12 @@ fn execute<'a>(op: &Op, src: impl Fn(usize) -> &'a [f32], dst: &mut [f32]) {
                 });
         }
         Op::Softmax { axis, inner } => {
+            #[cfg(target_arch = "x86_64")]
+            if is_x86_feature_detected!("avx512f") && inner == 1 && axis >= 16 {
+                // SAFETY: the CPU supports AVX-512 and the kernel handles tails.
+                unsafe { simd::softmax(axis, x, dst) };
+                return;
+            }
             dst.par_chunks_mut(axis * inner)
                 .enumerate()
                 .for_each(|(i, row)| {
@@ -258,7 +400,7 @@ fn execute<'a>(op: &Op, src: impl Fn(usize) -> &'a [f32], dst: &mut [f32]) {
     }
 }
 
-fn conv(c: Conv, x: &[f32], weights: &[f32], bias: &[f32], dst: &mut [f32]) {
+fn conv<const PACKED: bool>(c: Conv, x: &[f32], weights: &[f32], bias: &[f32], dst: &mut [f32]) {
     let [_, h, w, ic] = c.input;
     let [_, oh, ow, oc] = c.output;
     let [kh, kw] = c.kernel;
@@ -279,9 +421,10 @@ fn conv(c: Conv, x: &[f32], weights: &[f32], bias: &[f32], dst: &mut [f32]) {
         return;
     }
     #[cfg(target_arch = "x86_64")]
-    if is_x86_feature_detected!("avx512f")
+    if PACKED
+        && is_x86_feature_detected!("avx512f")
         && (oc.is_multiple_of(16) && (c.groups == 1 || c.groups == ic && ic == oc)
-            || oc == 8 && c.groups == 1)
+            || oc.is_multiple_of(8) && c.groups == 1)
     {
         // SAFETY: the CPU supports the target feature and the kernel masks 8-channel tails.
         unsafe { simd::conv(c, x, weights, bias, dst) }

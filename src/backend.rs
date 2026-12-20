@@ -46,6 +46,39 @@ pub enum Binary {
     Sub,
     Mul,
     Div,
+    IntDiv,
+    Pow,
+    Max,
+    Equal,
+    GreaterEqual,
+    Mod,
+    Greater,
+    Less,
+}
+#[derive(Debug, Clone, Copy)]
+pub enum Map {
+    Neg,
+    Abs,
+    Cos,
+    Sin,
+    Exp,
+    Log,
+    Sqrt,
+    Floor,
+    Ceil,
+    Trunc,
+    Erf,
+    Gelu,
+    Not,
+    Clip(f32, f32),
+}
+#[derive(Debug, Clone, Copy)]
+pub enum Reduction {
+    Sum,
+    Mean,
+    L2,
+    Max,
+    ArgMax,
 }
 
 #[derive(Debug, Clone)]
@@ -53,6 +86,49 @@ pub enum Op {
     /// NHWC, kernel `[ky,kx,input/group,output]`, bias `[output]`.
     Conv(Conv),
     Unary(Activation),
+    Map(Map),
+    Reduce {
+        kind: Reduction,
+        width: usize,
+        inner: usize,
+    },
+    LayerNorm {
+        width: usize,
+        epsilon: f32,
+    },
+    Gather {
+        width: usize,
+        inner: usize,
+        indices: usize,
+    },
+    GatherElements {
+        width: usize,
+        inner: usize,
+        count: usize,
+    },
+    TopK {
+        width: usize,
+        k: usize,
+    },
+    Remap {
+        inner: usize,
+    },
+    Upsample {
+        input: [usize; 4],
+        output: [usize; 4],
+    },
+    DepthTranspose {
+        input: [usize; 4],
+        output: [usize; 4],
+    },
+    Fourier {
+        len: usize,
+        hop: usize,
+        frames: usize,
+        signal: usize,
+        window: bool,
+    },
+
     Binary {
         kind: Binary,
         shape: Vec<usize>,
@@ -86,6 +162,7 @@ pub enum Op {
         n: usize,
     },
     MaxPool {
+        average: bool,
         input: [usize; 4],
         output: [usize; 4],
         kernel: [usize; 2],

@@ -1,0 +1,93 @@
+use super::*;
+
+// One workgroup per real frame, with an in-place radix-2 transform.
+fn fourier(len: usize, hop: usize, frames: usize, signal: usize, window: bool) -> String {
+    let weight = if window { "*b[j]" } else { "" };
+    let shift = 32 - len.ilog2();
+    format!("var<workgroup> data:array<vec2<f32>,{len}>;
+    @compute @workgroup_size(128) fn main(@builtin(workgroup_id) g:vec3<u32>,@builtin(local_invocation_index) tid:u32){{
+        let base=(g.x/{frames}u)*{signal}u+(g.x%{frames}u)*{hop}u;
+        for(var j=tid;j<{len}u;j+=128u){{data[reverseBits(j)>>{shift}u]=vec2<f32>(a[base+j]{weight},0.0);}}
+        workgroupBarrier();
+        for(var h=1u;h<{len}u;h*=2u){{
+            for(var j=tid;j<{len}u/2u;j+=128u){{
+                let k=j/h*2u*h+j%h;
+                let angle=-3.14159265359*f32(j%h)/f32(h);
+                let u=data[k];let v=data[k+h];let t=v*cos(angle)+vec2<f32>(-v.y,v.x)*sin(angle);
+                data[k]=u+t;data[k+h]=u-t;
+            }}
+            workgroupBarrier();
+        }}
+        for(var j=tid;j<={len}u/2u;j+=128u){{
+            let i=g.x*({len}u+2u)+2u*j;
+            dst[i]=data[j].x;dst[i+1u]=data[j].y;
+        }}
+    }}")
+}
+pub(super) fn body(op: &Op, count: &mut usize) -> String {
+    match *op{
+        Op::Map(f)=>{
+            let expr=match f{
+                Map::Neg=>"-x",Map::Abs=>"abs(x)",Map::Sin=>"sin(x)",Map::Cos=>"cos(x)",Map::Exp=>"exp(x)",Map::Log=>"log(x)",Map::Sqrt=>"sqrt(x)",Map::Ceil=>"ceil(x)",Map::Floor=>"floor(x)",Map::Trunc=>"trunc(x)",Map::Not=>"select(0.0,1.0,x==0.0)",
+                Map::Clip(lo,hi)=>return format!("dst[i]=clamp(a[i],{lo:?},{hi:?});"),
+                Map::Gelu|Map::Erf=>{
+                    let (arg,result)=if matches!(f,Map::Gelu){("a[i]*0.70710678118","0.5*a[i]*(1.0+e)")}else{("a[i]","e")};
+                    return format!("let x={arg};let t=1.0/(1.0+0.3275911*abs(x));
+                        let p=(((((1.061405429*t-1.453152027)*t)+1.421413741)*t-0.284496736)*t+0.254829592)*t;
+                        let e=sign(x)*(1.0-p*exp(-x*x));dst[i]={result};")
+                }
+            };
+            format!("let x=a[i];dst[i]={expr};")
+        }
+        Op::Fourier{len,hop,frames,signal,window}=>{*count/=len+2;fourier(len,hop,frames,signal,window)}
+        Op::LayerNorm{width,epsilon}=>{
+            *count/=width;
+            format!("let base=i*{width}u;var sum=0.0;
+            for(var j=0u;j<{width}u;j++){{sum+=a[base+j];}}
+            let mean=sum/{width}.0;var v=0.0;
+            for(var j=0u;j<{width}u;j++){{let t=a[base+j]-mean;v+=t*t;}}
+            let inv=inverseSqrt(v/{width}.0+{epsilon:?});
+            for(var j=0u;j<{width}u;j++){{dst[base+j]=(a[base+j]-mean)*inv*b[j]+bias[j];}}")
+        }
+        Op::Reduce{kind,width,inner}=>{
+            let (update,result)=match kind{
+                Reduction::L2=>("acc+=v*v;","sqrt(acc)"),
+                Reduction::Sum=>("acc+=v;","acc"),
+                Reduction::Mean=>("acc+=v;",&*format!("acc/{width}.0")),
+                Reduction::Max=>("m=max(m,v);","m"),
+                Reduction::ArgMax=>("if(v>m){m=v;idx=j;}","f32(idx)"),
+            };
+            format!("let base=(i/{inner}u)*{width}u*{inner}u+i%{inner}u;var acc=0.0;var m=a[base];var idx=0u;
+            for(var j=0u;j<{width}u;j++){{let v=a[base+j*{inner}u];{update}}}dst[i]={result};")
+        }
+        Op::Gather{inner,width,indices}=>format!("let row=i/{inner}u;let p=i32(b[row%{indices}u]);let j=u32(select(p,p+{width},p<0));dst[i]=a[(row/{indices}u*{width}u+j)*{inner}u+i%{inner}u];"),
+        Op::GatherElements{width,inner,count}=>format!("let p=i32(b[i]);let j=u32(select(p,p+{width},p<0));dst[i]=a[(i/{inner}u/{count}u*{width}u+j)*{inner}u+i%{inner}u];"),
+        Op::Remap{inner}=>format!("let j=b[i/{inner}u];dst[i]=select(a[u32(max(0.0,j))*{inner}u+i%{inner}u],0.0,j<0.0);"),
+        Op::TopK{width,k}=>{
+            *count/=k;
+            format!("let base=i*{width}u;let out=i*{k}u;var used=0u;
+            for(var j=0u;j<{width}u;j++){{
+                let v=a[base+j];
+                if(used=={k}u && v<=a[base+u32(dst[out+{k}u-1u])]){{continue;}}
+                var p=min(used,{k}u-1u);
+                while(p>0u){{let prev=dst[out+p-1u];if(a[base+u32(prev)]>=v){{break;}}dst[out+p]=prev;p--;}}
+                dst[out+p]=f32(j);used=min(used+1u,{k}u);
+            }}")
+        }
+        Op::DepthTranspose{input:[_,h,w,c],output:[_,oh,ow,_]}=>format!("let p=i/{c}u;let j=i%{c}u;
+            let base=p/({oh}u*{ow}u)*{h}u*{w}u;let y=p/{ow}u%{oh}u+1u;let x=p%{ow}u+1u;var sum=0.0;
+            for(var r=y%2u;r<4u;r+=2u){{
+                let v=(y-r)/2u;if(v>={h}u){{continue;}}
+                for(var q=x%2u;q<4u;q+=2u){{
+                    let u=(x-q)/2u;if(u<{w}u){{sum+=a[(base+v*{w}u+u)*{c}u+j]*b[j*16u+r*4u+q];}}
+                }}
+            }}dst[i]=sum;"),
+        Op::Upsample{input:[_,h,w,c],output:[_,oh,ow,_]}=>format!("let p=i/{c}u;let j=i%{c}u;let base=p/({oh}u*{ow}u)*{h}u*{w}u;
+            let y=clamp((f32(p/{ow}u%{oh}u)+0.5)*{h}.0/{oh}.0-0.5,0.0,{h}.0-1.0);
+            let x=clamp((f32(p%{ow}u)+0.5)*{w}.0/{ow}.0-0.5,0.0,{w}.0-1.0);
+            let a0=base+u32(y)*{w}u;let a1=base+min(u32(y)+1u,{h}u-1u)*{w}u;
+            let x0=u32(x);let x1=min(x0+1u,{w}u-1u);
+            dst[i]=mix(mix(a[(a0+x0)*{c}u+j],a[(a0+x1)*{c}u+j],fract(x)),mix(a[(a1+x0)*{c}u+j],a[(a1+x1)*{c}u+j],fract(x)),fract(y));"),
+        _=>unreachable!(),
+    }
+}

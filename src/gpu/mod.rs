@@ -36,8 +36,14 @@ impl Backend for Wgpu {
             ..Default::default()
         }))
         .context("requesting a WGPU adapter")?;
-        let (device, queue) =
-            pollster::block_on(adapter.request_device(&w::DeviceDescriptor::default()))?;
+        let mut required_limits = w::Limits::default();
+        let available = adapter.limits();
+        required_limits.max_storage_buffer_binding_size = available.max_storage_buffer_binding_size;
+        required_limits.max_buffer_size = available.max_buffer_size;
+        let (device, queue) = pollster::block_on(adapter.request_device(&w::DeviceDescriptor {
+            required_limits,
+            ..Default::default()
+        }))?;
         let limits = device.limits();
         let scope = device.push_error_scope(w::ErrorFilter::Validation);
         let mut buffers = Vec::new();
