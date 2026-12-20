@@ -297,6 +297,16 @@ class ReportTests(unittest.TestCase):
                 rows[i][key] = bad
                 self.assertFalse(valid_outputs(data["model"], check["batch"], rows))
 
+    def test_webgpu_live_buffers_are_not_request_counts(self):
+        record = next(t for t in self.trials if t["mode"] == "allocations")
+        counters = dict(
+            record["allocation_counters"],
+            native_before={"webgpu": {"NumAllocs": 31}},
+            native_after={"webgpu": {"NumAllocs": 28}},
+        )
+        row = trial_row(dict(record, allocation_counters=counters))
+        self.assertNotIn("ort_webgpu_NumAllocs_per_call", row)
+
     def test_unverified_allocation_total_is_rejected(self):
         record = next(t for t in self.trials if t["mode"] == "allocations")
         counters = dict(record["allocation_counters"], total_allocations=0)

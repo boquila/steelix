@@ -29,7 +29,7 @@ MODELS = {
     "perch-v2": ("Perch v2", "Bird audio", "5 seconds at 32 kHz", "Clips", "perch-v2"),
     "embeddinggemma-300m": (
         "EmbeddingGemma 300M",
-        "Text embeddings",
+        "Short text · padded to 128",
         "128 tokens",
         "Passages",
         "embeddinggemma-300m",
@@ -98,36 +98,37 @@ def trial_row(record):
             # Neither the Rust allocator nor ORT arena statistics cover all
             # native code. An unverified total cannot stand in for a collector.
             raise ValueError("Unverified process allocation count")
-        for flavor in ["cpu", "webgpu"]:
-            before = (a["native_before"] or {}).get(flavor) or {}
-            after = (a["native_after"] or {}).get(flavor) or {}
-            deltas = {}
-            for field in (
-                "NumAllocs",
-                "NumArenaExtensions",
-                "NumArenaShrinkages",
-                "NumReserves",
+        # WebGPU NumAllocs drops on Free. The raw snapshots are useful for
+        # live buffers, but only CPU arena counters give cumulative requests.
+        before = (a["native_before"] or {}).get("cpu") or {}
+        after = (a["native_after"] or {}).get("cpu") or {}
+        deltas = {}
+        for field in (
+            "NumAllocs",
+            "NumArenaExtensions",
+            "NumArenaShrinkages",
+            "NumReserves",
+        ):
+            if field in before and field in after:
+                deltas[field] = int(after[field]) - int(before[field])
+                row[f"ort_cpu_{field}_per_call"] = deltas[field] / count
+        if len(deltas) == 4:
+            # BFCArena::ShrinkMemory frees regions and decrements NumArenaExtensions.
+            # Reserve allocates directly. Neither counter covers other native heaps.
+            grows = deltas["NumArenaExtensions"] + deltas["NumArenaShrinkages"]
+            if (
+                min(
+                    grows,
+                    deltas["NumReserves"],
+                    deltas["NumArenaShrinkages"],
+                    deltas["NumAllocs"],
+                )
+                < 0
             ):
-                if field in before and field in after:
-                    deltas[field] = int(after[field]) - int(before[field])
-                    row[f"ort_{flavor}_{field}_per_call"] = deltas[field] / count
-            if flavor == "cpu" and len(deltas) == 4:
-                # BFCArena::ShrinkMemory frees regions and decrements NumArenaExtensions.
-                # Reserve allocates directly. Neither counter covers other native heaps.
-                grows = deltas["NumArenaExtensions"] + deltas["NumArenaShrinkages"]
-                if (
-                    min(
-                        grows,
-                        deltas["NumReserves"],
-                        deltas["NumArenaShrinkages"],
-                        deltas["NumAllocs"],
-                    )
-                    < 0
-                ):
-                    raise ValueError("Invalid ONNX Runtime arena deltas")
-                row["ort_cpu_backing_allocations_per_call"] = (
-                    grows + deltas["NumReserves"]
-                ) / count
+                raise ValueError("Invalid ONNX Runtime arena deltas")
+            row["ort_cpu_backing_allocations_per_call"] = (
+                grows + deltas["NumReserves"]
+            ) / count
     return row
 
 
@@ -501,9 +502,11 @@ def document(results):
 
 **Steelix had higher median throughput in {wins}/{len(comparisons)} comparisons.** {accuracy}{note}
 
-Each pair used the same ONNX file and inputs on the same PC. A batch groups 1, 4 or 8 images, audio clips or text passages into one call.
+Both runtimes used the same files, inputs and PC. A batch groups multiple inputs into one call.
 
 Both runtimes ran on CPU. The second comparison pairs Steelix {api} with ONNX Runtime {baseline}.{f" {fallback}" if fallback else ""}
+
+**EmbeddingGemma** uses short passages. Padding fills about half of each 128-token input. Longer text can scale differently.
 
 ![Inputs per second, trial ranges and percentage change from ONNX Runtime](assets/performance-overview.png)
 
@@ -561,7 +564,7 @@ Both runtimes ran on CPU. The second comparison pairs Steelix {api} with ONNX Ru
 | YOLO26n-seg | 640 × 640 RGB. Dense detections and mask prototypes, before ranking. Batches 4 and 8 use temporary copies with updated batch dimensions, reshape and resize constants. |
 | DINOv3 ViT-S/16 | 224 × 224 RGB, ImageNet normalization. Produces 384 numbers describing each image. |
 | Perch v2 | Five-second mono clips at 32 kHz. Three from `bird.mp3`, four from `audio.mp3` and one from `combined.mp3`. |
-| EmbeddingGemma 300M | Eight [passages](../tools/passages.json) for text search. The official tokenizer splits each into tokens and pads to 128 before timing. Steelix reads selected embedding rows on the CPU, including for WGPU. We check all 768 numbers per token (`last_hidden_state`) and per passage (`sentence_embedding`). |
+| EmbeddingGemma 300M | Eight [passages](../tools/passages.json) for text search. The tokenizer pads each passage to 128 tokens before timing. Steelix can reuse work for identical rows, including padding. Steelix reads selected embedding rows on the CPU, including for WGPU. We check all 768 numbers per token (`last_hidden_state`) and per passage (`sentence_embedding`). |
 | Images | `img.jpg`, then `embed/2.jpg`, `embed/3.jpg`, `embed/4.jpg` for batch 4. Batch 8 adds horizontal flips of those four. |
 | Accuracy | Python ONNX Runtime {data["reference"]} CPU on the original graph. Check each image and clip separately. Text uses the same batch because the graph sums the padding mask across passages. |
 | Tolerance | The chart counts every value outside `0.0001 + 0.0001 × abs(reference)`. All task outputs, including sentence embeddings, must meet that limit. |
@@ -573,7 +576,7 @@ Both runtimes ran on CPU. The second comparison pairs Steelix {api} with ONNX Ru
 | RAM | Windows peak working set including startup. Separate pass with 40 calls after warm-up. |
 | VRAM | Process-local video memory across adapters via DXGI. Sampling every 5 ms can miss short peaks. |
 | Rust allocations | Separate build, all threads. 0.01 means one request in 100 calls. Steelix WGPU replays recorded Vulkan commands. |
-| ONNX Runtime pool | `AllocatorGetStats` counts CPU pool requests. [New backing allocations](https://github.com/microsoft/onnxruntime/blob/402979a/onnxruntime/core/framework/bfc_arena.cc) sum changes in reserves, extensions and shrinkages. WebGPU device counts and process-wide totals are unavailable. |
+| ONNX Runtime pool | `AllocatorGetStats` counts CPU pool requests. [New backing allocations](https://github.com/microsoft/onnxruntime/blob/402979a/onnxruntime/core/framework/bfc_arena.cc) sum changes in reserves, extensions and shrinkages. [WebGPU counts live buffers](https://github.com/microsoft/onnxruntime/blob/402979a/onnxruntime/core/providers/webgpu/allocator.cc#L47-L72). Total process allocations are unavailable. |
 
 </details>
 

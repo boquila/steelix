@@ -26,6 +26,7 @@ Use **Steelix** as the short name and **Steelix runtime** as the full name.
 ## Performance comparisons
 
 - Frame comparisons as case studies of switching ONNX runtimes. Keep model sources and dataset metadata in the study manifest. Both runtimes must open the same verified standalone ONNX graph. Keep application-specific packaging and model names out of the runtime.
+- Select kernels by operator semantics, tensor layout, dimensions and hardware capabilities. Never dispatch by model identity, node names, graph fingerprints or benchmark inputs. Exercise optimizations with independent graphs and shapes.
 - Combine plots that answer the same question. Preserve all measurements, exact values in the source files, and visible exceptions.
 - Name each runtime's actual execution backend in tables, charts and summaries. For example, compare Steelix WGPU (Vulkan) with ONNX Runtime WebGPU. A GPU model alone does not identify the backend. Include the underlying graphics API only when verified.
 - For inference, backend or memory changes, rerun `python tools/benchmark_performance.py` and update `docs/performance-comparison.md`, the charts, CSV and raw JSON together. Report any missing hardware or counters.

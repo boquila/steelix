@@ -200,6 +200,7 @@ def prepare_text(path):
             "samples": names[:batch],
             "shape": list(x.shape),
             "inputs": ["input_ids", "attention_mask"],
+            "tokens_per_passage": m.sum(axis=1).tolist(),
             "dtype": "int64",
         }
     return sources, expected, [out.name for out in ref.get_outputs()]
