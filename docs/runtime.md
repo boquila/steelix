@@ -63,7 +63,7 @@ Support covers the forms used by the [Hub exports](hub-results.json). Other comb
 | Abs, Ceil, Clip, Cos, Exp, Floor, Log, Neg, Sin, Sqrt | Elementwise floating-point math with static clip limits. |
 | Greater, GreaterOrEqual, Less, Equal, Not, Cast | Numeric comparisons. Cast to FP32, small integer indices or boolean values. |
 | ReduceL2, ReduceMax, ReduceMean, ReduceSum, ArgMax | Consecutive reduction axes. ArgMax chooses the first maximum. |
-| Gather, GatherElements, TopK | GatherElements requires matching non-indexed dimensions. TopK selects the largest values on the last axis. |
+| Gather, GatherElements, TopK | GatherElements requires matching non-indexed dimensions. TopK selects the largest values on the last axis. Indices must fit exactly in FP32 (maximum 2²⁴). |
 | Concat, Split, Slice, Reshape, Flatten, Transpose, Squeeze, Unsqueeze, Expand, Tile | Static sizes, axes and slice bounds. |
 | Pad, Resize | Zero or reflect padding. Integer asymmetric nearest-floor upsampling or 2D half-pixel linear interpolation with explicit sizes. |
 | DFT, STFT | One-sided real forward transforms with power-of-two lengths from 2 to 1024. STFT requires a matching window. |
@@ -76,7 +76,7 @@ Support covers the forms used by the [Hub exports](hub-results.json). Other comb
 | --- | --- |
 | [Importer](../src/import.rs) | Resolve shapes, pack weights, fuse Conv/Sigmoid/Mul into Conv with SiLU and use channels-last storage for spatial operations |
 | [Planner](../src/backend.rs) | Reuse buffers after the last read. Keep graph outputs alive through readback. |
-| [CPU](../src/cpu) | Reuse the session's Rayon thread pool and tensor buffers |
+| [CPU](../src/cpu) | Reuse the session's Rayon thread pool and tensor buffers. AVX-512 kernels share convolution weights and compute supported attention layers eight rows at a time. |
 | [WGPU](../src/gpu) | Reuse pipelines, bind groups, tensor and transfer buffers. The portable path records a compute pass per call. |
 | [WGPU (Vulkan HAL)](../src/gpu/replay.rs) | Replay a pre-recorded command buffer on compatible Windows and Linux devices. Imported plans share one device allocation and reuse mapped transfer buffers. |
 | [Perch classifier](../src/import/fold.rs) | Combine matrix multiplication and maximum selection when only the highest score is needed. Each clip keeps its own scores. |

@@ -5,11 +5,14 @@ use std::arch::x86_64::*;
 
 #[target_feature(enable = "avx512f")]
 fn finish(x: __m512, act: Activation) -> __m512 {
-    if matches!(act, Activation::Identity) {
-        return x;
-    }
+    let numerator = match act {
+        Activation::Identity => return x,
+        Activation::Relu => return _mm512_max_ps(x, _mm512_setzero_ps()),
+        Activation::Silu => x,
+        Activation::Sigmoid => _mm512_set1_ps(1.),
+    };
     let v = _mm512_sub_ps(_mm512_setzero_ps(), x);
-    _mm512_div_ps(x, _mm512_add_ps(_mm512_set1_ps(1.), exp(v)))
+    _mm512_div_ps(numerator, _mm512_add_ps(_mm512_set1_ps(1.), exp(v)))
 }
 
 #[target_feature(enable = "avx512f")]
@@ -29,17 +32,35 @@ fn exp(v: __m512) -> __m512 {
     _mm512_scalef_ps(p, n)
 }
 
+// Keep at most 49 kernel taps and one padded input pixel in the fast path.
+pub(super) fn wide(c: Conv) -> bool {
+    c.groups == 1
+        && c.output[3] >= 24
+        && c.input[3] <= 4096
+        && matches!(c.kernel[0].checked_mul(c.kernel[1]), Some(1..=49))
+}
+
 #[target_feature(enable = "avx512f")]
 pub(super) fn conv(c: Conv, x: &[f32], weights: &[f32], bias: &[f32], dst: &mut [f32]) {
     let oc = c.output[3];
     let ic = c.input[3];
     // Check bounds before entering the pointer-based loops.
-    assert!((c.groups != 1 || oc.is_multiple_of(8)) && oc > 0 && ic > 0);
+    assert!((c.groups != 1 || oc.is_multiple_of(8) || wide(c)) && oc > 0 && ic > 0);
     assert!(c.groups == 1 || c.groups == ic && ic == oc);
     let len = |s: [usize; 4]| s.into_iter().try_fold(1usize, usize::checked_mul).unwrap();
     assert_eq!(c.input[0], c.output[0]);
     assert!(x.len() >= len(c.input) && dst.len() == len(c.output) && bias.len() >= oc);
     assert!(weights.len() >= len([c.kernel[0], c.kernel[1], ic / c.groups, oc]));
+
+    if wide(c) {
+        let n = oc.checked_next_multiple_of(32).unwrap();
+        assert!(weights.len() >= len([c.kernel[0], c.kernel[1], ic, n]));
+        // SAFETY: the complete padded weight rows are present. Each tile owns up to eight output pixels.
+        dst.par_chunks_mut(oc * 8)
+            .enumerate()
+            .for_each(|(i, out)| unsafe { tile32(c, x, weights, bias, out, i * 8) });
+        return;
+    }
     dst.par_chunks_mut(oc * 8)
         .with_min_len(2)
         .enumerate()
@@ -69,6 +90,81 @@ pub(super) fn conv(c: Conv, x: &[f32], weights: &[f32], bias: &[f32], dst: &mut 
                 }
             }
         });
+}
+
+#[target_feature(enable = "avx512f")]
+unsafe fn tile32(c: Conv, x: &[f32], w: &[f32], bias: &[f32], out: &mut [f32], start: usize) {
+    let ic = c.input[3];
+    let oc = c.output[3];
+    let [kh, kw] = c.kernel;
+    let valid = out.len() / oc;
+
+    let [_, h, wid, _] = c.input;
+    let [_, oh, ow, _] = c.output;
+    // SAFETY: each pointer refers to depth consecutive input values or zeros.
+    // Merge adjacent columns only when every complete row lies inside the image.
+    static ZERO: [f32; 4096] = [0.; 4096];
+    unsafe {
+        let mut spatial = [(0, 0, 0); 8];
+        let mut merge = kw <= wid && kw * ic <= ZERO.len();
+        for (p, coords) in spatial.iter_mut().take(valid).enumerate() {
+            let i = start + p;
+            let y = (i / ow % oh * c.stride[0]).wrapping_sub(c.pad[0]);
+            let u = (i % ow * c.stride[1]).wrapping_sub(c.pad[1]);
+            merge &= u <= wid.saturating_sub(kw);
+            *coords = ((i / ow / oh) * h, y, u);
+        }
+        let cols = if merge { 1 } else { kw };
+        let depth = if merge { kw * ic } else { ic };
+        let mut taps = [[ZERO.as_ptr(); 8]; 49];
+        for r in 0..kh {
+            for s in 0..cols {
+                for p in 0..valid {
+                    let (batch, y0, u0) = spatial[p];
+                    let y = y0.wrapping_add(r);
+                    let u = u0.wrapping_add(s);
+                    if y < h && u < wid {
+                        taps[r * cols + s][p] = x.as_ptr().add(((batch + y) * wid + u) * ic);
+                    }
+                }
+            }
+        }
+        let mask = |count: usize| ((1u32 << count.min(16)) - 1) as u16;
+        for j in (0..oc).step_by(32) {
+            let rem = oc - j;
+            let a = _mm512_maskz_loadu_ps(mask(rem), bias.as_ptr().add(j));
+            let b = if rem > 16 {
+                _mm512_maskz_loadu_ps(mask(rem - 16), bias.as_ptr().add(j + 16))
+            } else {
+                _mm512_setzero_ps()
+            };
+            let mut acc = [[a, b]; 8];
+            for (tap, ptrs) in taps.iter().take(kh * cols).enumerate() {
+                let wptr = w.as_ptr().add(j * kh * kw * ic + tap * 32 * depth);
+
+                for k in 0..depth {
+                    let w0 = _mm512_loadu_ps(wptr.add(k * 32));
+                    let w1 = _mm512_loadu_ps(wptr.add(k * 32 + 16));
+                    for p in 0..8 {
+                        let a = _mm512_set1_ps(*ptrs[p].add(k));
+                        acc[p][0] = _mm512_fmadd_ps(a, w0, acc[p][0]);
+                        acc[p][1] = _mm512_fmadd_ps(a, w1, acc[p][1]);
+                    }
+                }
+            }
+            for (p, row) in acc.iter().take(valid).enumerate() {
+                let ptr = out.as_mut_ptr().add(p * oc + j);
+                _mm512_mask_storeu_ps(ptr, mask(rem), finish(row[0], c.activation));
+                if rem > 16 {
+                    _mm512_mask_storeu_ps(
+                        ptr.add(16),
+                        mask(rem - 16),
+                        finish(row[1], c.activation),
+                    );
+                }
+            }
+        }
+    }
 }
 
 #[inline(always)]
@@ -430,30 +526,90 @@ pub(super) fn softmax(axis: usize, x: &[f32], dst: &mut [f32]) {
         .with_min_len((2048 / axis).max(1))
         .zip(x.par_chunks_exact(axis))
         .for_each(|(out, input)| {
-            // SAFETY: every vector access stays in its row. The last vector
-            // is masked when the axis is not divisible by 16.
-            unsafe {
-                let mut max = _mm512_set1_ps(f32::NEG_INFINITY);
-                let mask = |i: usize| ((1u32 << (axis - i).min(16)) - 1) as u16;
-                for i in (0..axis).step_by(16) {
-                    max = _mm512_max_ps(
-                        max,
-                        _mm512_mask_loadu_ps(max, mask(i), input.as_ptr().add(i)),
-                    );
+            // SAFETY: the loop pairs full rows on AVX-512-capable workers.
+            unsafe { softmax_row(axis, input, out) }
+        })
+}
+
+#[target_feature(enable = "avx512f")]
+unsafe fn softmax_row(axis: usize, input: &[f32], out: &mut [f32]) {
+    // SAFETY: every vector access stays in its row. The last vector
+    // is masked when the axis is not divisible by 16.
+    unsafe {
+        let mut max = _mm512_set1_ps(f32::NEG_INFINITY);
+        let mask = |i: usize| ((1u32 << (axis - i).min(16)) - 1) as u16;
+        for i in (0..axis).step_by(16) {
+            max = _mm512_max_ps(
+                max,
+                _mm512_mask_loadu_ps(max, mask(i), input.as_ptr().add(i)),
+            );
+        }
+        let peak = _mm512_set1_ps(_mm512_reduce_max_ps(max));
+        let mut sum = _mm512_setzero_ps();
+        for i in (0..axis).step_by(16) {
+            let v = exp(_mm512_sub_ps(
+                _mm512_maskz_loadu_ps(mask(i), input.as_ptr().add(i)),
+                peak,
+            ));
+            sum = _mm512_mask_add_ps(sum, mask(i), sum, v);
+            _mm512_mask_storeu_ps(out.as_mut_ptr().add(i), mask(i), v);
+        }
+        let scale = 1. / _mm512_reduce_add_ps(sum);
+        for v in out {
+            *v *= scale;
+        }
+    }
+}
+
+// Eight query rows fit in L1. Compute one head per task and keep the
+// quadratic score matrix out of the arena.
+#[target_feature(enable = "avx512f")]
+pub(super) fn attention(
+    tokens: usize,
+    q: &[f32],
+    k: &[f32],
+    v: &[f32],
+    scale: f32,
+    dst: &mut [f32],
+) {
+    assert!((32..=1024).contains(&tokens) && tokens.is_multiple_of(32));
+    let stride = 32 * tokens;
+    assert!(dst.len().is_multiple_of(stride) && [q, k, v].iter().all(|x| x.len() >= dst.len()));
+    dst.par_chunks_exact_mut(stride)
+        .enumerate()
+        .for_each(|(head, out)| {
+            let start = head * stride;
+            let keys = &k[start..start + stride];
+            let vals = &v[start..start + stride];
+            let mut transposed = [0.; 32 * 1024];
+            for i in 0..tokens {
+                for j in 0..32 {
+                    transposed[32 * i + j] = vals[j * tokens + i];
                 }
-                let peak = _mm512_set1_ps(_mm512_reduce_max_ps(max));
-                let mut sum = _mm512_setzero_ps();
-                for i in (0..axis).step_by(16) {
-                    let v = exp(_mm512_sub_ps(
-                        _mm512_maskz_loadu_ps(mask(i), input.as_ptr().add(i)),
-                        peak,
-                    ));
-                    sum = _mm512_mask_add_ps(sum, mask(i), sum, v);
-                    _mm512_mask_storeu_ps(out.as_mut_ptr().add(i), mask(i), v);
+            }
+            let mut raw = [0.; 8 * 1024];
+            let mut scores = [0.; 8 * 1024];
+            let mut result = [0.; 8 * 32];
+            for row in (0..tokens).step_by(8) {
+                // SAFETY: tokens and 32 are whole panels. There are exactly
+                // eight rows per block, all inputs cover this entire head.
+                unsafe {
+                    product::<8, 2>(32, tokens, &q[start + 32 * row..], keys, &mut raw);
+                    for a in &mut raw[..8 * tokens] {
+                        *a *= scale;
+                    }
+                    for (input, output) in raw[..8 * tokens]
+                        .chunks_exact(tokens)
+                        .zip(scores.chunks_exact_mut(tokens))
+                    {
+                        softmax_row(tokens, input, output);
+                    }
+                    product::<8, 2>(tokens, 32, &scores, &transposed, &mut result);
                 }
-                let scale = 1. / _mm512_reduce_add_ps(sum);
-                for v in out {
-                    *v *= scale;
+                for j in 0..32 {
+                    for i in 0..8 {
+                        out[j * tokens + row + i] = result[i * 32 + j];
+                    }
                 }
             }
         })

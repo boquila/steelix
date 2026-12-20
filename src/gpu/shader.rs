@@ -279,6 +279,14 @@ pub(super) fn generate(s: &Step) -> (String, [u32; 2]) {
         }",
         );
     }
+    if let Op::TopK { width, k } = s.op
+        && width > 16_384
+        && (1..=64).contains(&k)
+        && s.len / k <= 65_535
+    {
+        code.push_str(&ops::wide_topk(width, k));
+        return (code, [(s.len / k) as u32, 1]);
+    }
     if let Some((width, epsilon)) = match s.op {
         Op::Softmax { axis, inner: 1 } if axis >= 128 => Some((axis, None)),
         Op::LayerNorm { width, epsilon } if width >= 128 => Some((width, Some(epsilon))),

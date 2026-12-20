@@ -7,10 +7,18 @@ use crate::{Result, value::Tensor};
 #[doc(hidden)]
 pub struct ImportedPlan(pub(crate) Plan);
 
+impl ImportedPlan {
+    // Each backend can finish fusing operations before temporary buffers alias.
+    pub(crate) fn finish(mut self) -> Plan {
+        self.0.reuse();
+        self.0
+    }
+}
+
 pub trait Backend {
     #[doc(hidden)]
     fn compile_imported(&self, plan: ImportedPlan) -> Result<Box<dyn Executable>> {
-        self.compile_owned(plan.0)
+        self.compile_owned(plan.finish())
     }
 
     fn compile(&self, plan: &Plan) -> Result<Box<dyn Executable>>;
@@ -182,6 +190,13 @@ pub enum Op {
     },
     GlobalAveragePool {
         spatial: usize,
+    },
+    /// Internal CPU kernel for attention with 32 channels per head.
+    #[cfg(target_arch = "x86_64")]
+    #[doc(hidden)]
+    #[non_exhaustive]
+    Attention32 {
+        tokens: usize,
     },
     /// Shared matrix projection followed by a maximum over each group of rows.
     MaxProjection {

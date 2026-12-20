@@ -115,7 +115,7 @@ impl Builder {
                     .initial
                     .take()
                     .unwrap_or_else(|| vec![0.; s.len]);
-                crate::cpu::execute::<false>(
+                crate::cpu::execute(
                     &s.op,
                     |i| self.plan.slots[s.src[i]].initial.as_deref().unwrap(),
                     &mut out,
@@ -357,6 +357,8 @@ impl Builder {
                     "expected last-axis largest TopK"
                 );
                 let width = x.shape[rank - 1];
+                // Indices use FP32 storage and must round-trip exactly into GatherElements.
+                ensure!(width <= (1 << 24) + 1, "TopK index exceeds FP32 precision");
                 let k = self.scalar(n, 1)? as usize;
                 ensure!(k > 0 && k <= width, "invalid K");
                 x.shape[rank - 1] = k;

@@ -36,15 +36,16 @@ impl Backend for Wgpu {
     }
 
     #[cfg(any(target_os = "linux", target_os = "windows"))]
-    fn compile_imported(&self, mut plan: ImportedPlan) -> Result<Box<dyn Executable>> {
+    fn compile_imported(&self, plan: ImportedPlan) -> Result<Box<dyn Executable>> {
+        let mut plan = plan.finish();
         let (adapter, device, queue) = Self::open()?;
         let info = adapter.get_info();
         if info.backend == w::Backend::Vulkan
-            && let Some(exec) = replay::compile(&mut plan.0, &device, &queue, &info.name)?
+            && let Some(exec) = replay::compile(&mut plan, &device, &queue, &info.name)?
         {
             return Ok(exec);
         }
-        Self::portable(&plan.0, adapter, device, queue)
+        Self::portable(&plan, adapter, device, queue)
     }
 }
 

@@ -162,3 +162,47 @@ pub(super) fn row_reduction(width: usize, epsilon: Option<f32>, rows: usize, gx:
         for(var j=lane;j<{width}u;j+=128u){{dst[base+j]={output};}}
     }}")
 }
+
+// Each lane keeps its best k indices in descending score order. A width
+// over 16,384 gives every lane at least 64 candidates, so its list cannot
+// run out before all k selections. Merge the heads, preferring lower
+// indices on ties, then advance only the winning lane.
+pub(super) fn wide_topk(width: usize, k: usize) -> String {
+    format!("var<workgroup> best:array<u32,256>;
+@compute @workgroup_size(256) fn main(@builtin(workgroup_id) g:vec3<u32>,@builtin(local_invocation_index) lane:u32){{
+    let base=g.x*{width}u;
+    var picks:array<u32,{k}>;
+    var used=0u;
+    for (var i=lane;i<{width}u;i+=256u){{
+        let v=score(base+i);
+        if(used=={k}u && v<=score(base+picks[{k}u-1u])){{continue;}}
+        var p=min(used,{k}u-1u);
+        while(p>0u){{
+            let prev=picks[p-1u];
+            if(score(base+prev)>=v){{break;}}
+            picks[p]=prev;
+            p--;
+        }}
+        picks[p]=i;
+        used=min(used+1u,{k}u);
+    }}
+    var cursor=0u;
+    for(var rank=0u;rank<{k}u;rank++){{
+        best[lane]=picks[cursor];
+        workgroupBarrier();
+        for(var s=128u;s>0u;s/=2u){{
+            if(lane<s){{
+                let i=best[lane];let j=best[lane+s];
+                let x=score(base+i);let y=score(base+j);
+                if(y>x || (x==y && j<i)){{best[lane]=j;}}
+            }}
+            workgroupBarrier();
+        }}
+        let winner=best[0];
+        if(winner%256u==lane){{cursor++;}}
+        if(lane==0u){{dst[g.x*{k}u+rank]=f32(winner);}}
+        workgroupBarrier();
+    }}
+}}
+")
+}

@@ -222,12 +222,72 @@ fn rejects_bad_inputs_and_graphs() {
 }
 
 #[test]
+fn exact_topk_indices_required() {
+    let graph = model(
+        &[1, (1 << 24) + 2],
+        vec![node("TopK", &["x", "k"], &["top", "indices"])],
+        vec![integers("k", &[1])],
+        &["indices"],
+    );
+    assert!(crate::import::load(&graph, None).is_err());
+}
+
+#[test]
+fn custom_conv_activations_and_dynamic_weights() {
+    use crate::backend::{Activation, Op};
+    let graph = model(
+        &[1, 1, 1, 1],
+        vec![node("Conv", &["x", "w"], &["out"])],
+        vec![floats("w", &[25, 1, 1, 1], &[1.; 25])],
+        &["out"],
+    );
+    for dynamic in [false, true] {
+        for (activation, expected) in [
+            (Activation::Relu, 0.),
+            (Activation::Sigmoid, 1. / (1. + 1f32.exp())),
+        ] {
+            let (mut plan, _, _) = crate::import::load_batch(graph.as_slice(), None, None).unwrap();
+            let step = plan
+                .steps
+                .iter_mut()
+                .find(|s| matches!(s.op, Op::Conv(_)))
+                .unwrap();
+            let Op::Conv(ref mut conv) = step.op else {
+                unreachable!()
+            };
+            conv.activation = activation;
+            if dynamic {
+                plan.slots[plan.input].initial = Some(vec![-1.]);
+                plan.input = step.src[1];
+                plan.slots[plan.input].initial = None;
+                plan.input_shape = vec![25];
+            }
+            let mut runner = Cpu::default().compile_owned(plan).unwrap();
+            let mut output = [crate::value::Tensor {
+                name: "out".into(),
+                shape: vec![1, 25, 1, 1],
+                data: vec![0.; 25],
+            }];
+            runner
+                .run(if dynamic { &[1.; 25] } else { &[-1.] }, &mut output)
+                .unwrap();
+            assert!(
+                output[0]
+                    .as_slice()
+                    .iter()
+                    .all(|v| (*v - expected).abs() < 1e-6)
+            );
+        }
+    }
+}
+
+#[test]
 fn convolution_padding_tail_and_fusion() {
     run_convolution(Cpu::default);
 }
 
 fn run_convolution<B: Backend + 'static>(backend: impl Fn() -> B) {
-    for channels in [3, 8, 16, 32] {
+    for channels in [3, 8, 16, 24, 32, 35, 56] {
         let weights: Vec<_> = (0..channels).flat_map(|i| [i as f32 / 10.; 9]).collect();
         let mut conv = node("Conv", &["x", "w"], &["c"]);
         conv.attrs.push(Attr {
@@ -434,7 +494,7 @@ fn unpacked_projection_tail() {
     let x: Vec<_> = (0..rows * k * 2).map(|i| i as f32 - 24.).collect();
     let w: Vec<_> = (0..n * k).map(|i| (i % 7) as f32 - 3.).collect();
     let mut out = vec![0.; n * 2];
-    crate::cpu::execute::<false>(
+    crate::cpu::execute(
         &crate::backend::Op::MaxProjection { rows, k, n },
         |i| if i == 0 { &x } else { &w },
         &mut out,
@@ -447,6 +507,76 @@ fn unpacked_projection_tail() {
             .fold(f32::NEG_INFINITY, f32::max);
         assert_eq!(v, expected);
     }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn attention_preserves_head_order_and_visible_probabilities() {
+    use crate::backend::Op;
+    let transpose = |input: &str, output: &str| {
+        let mut n = node("Transpose", &[input], &[output]);
+        n.attrs.push(Attr {
+            name: "perm".into(),
+            ints: vec![0, 2, 1],
+            ..Default::default()
+        });
+        n
+    };
+    let run = |show: bool| {
+        let mut names = vec!["out"];
+        if show {
+            names.push("scores");
+        }
+        let graph = model(
+            &[4, 32, 64],
+            vec![
+                transpose("x", "queries"),
+                node("MatMul", &["queries", "x"], &["dots"]),
+                node("Mul", &["dots", "factor"], &["scaled"]),
+                node("Softmax", &["scaled"], &["scores"]).with_int("axis", -1),
+                transpose("scores", "weights"),
+                node("MatMul", &["x", "weights"], &["out"]),
+            ],
+            vec![floats("factor", &[], &[0.125])],
+            &names,
+        );
+        let (mut plan, _, _) = crate::import::load_batch(graph.as_slice(), None, None).unwrap();
+        // A transpose moving heads must not be interpreted as a matrix transpose.
+        let mut reordered = plan.clone();
+        let perm = reordered
+            .steps
+            .iter_mut()
+            .rev()
+            .find(|s| matches!(s.op, Op::Permute { .. }))
+            .unwrap();
+        if let Op::Permute { shape, strides } = &mut perm.op {
+            *shape = vec![2, 2, 64, 64];
+            *strides = vec![4096, 8192, 1, 64];
+        }
+        crate::cpu::attention::fuse(&mut reordered);
+        assert!(
+            reordered
+                .steps
+                .iter()
+                .all(|s| !matches!(s.op, Op::Attention32 { .. }))
+        );
+        crate::cpu::attention::fuse(&mut plan);
+        assert_eq!(
+            plan.steps
+                .iter()
+                .any(|s| matches!(s.op, Op::Attention32 { .. })),
+            !show
+        );
+        let mut session = Session::builder().commit_from_memory(&graph).unwrap();
+        let data: Vec<_> = (0..4 * 32 * 64)
+            .map(|i| (i % 37) as f32 * 0.125 - 2.)
+            .collect();
+        let out = session
+            .run(inputs![TensorRef::from_slice([4, 32, 64], &data).unwrap()])
+            .unwrap();
+        out[0].as_slice().to_vec()
+    };
+    assert_eq!(run(false), run(true));
 }
 
 fn run_hub_ops<B: Backend + 'static>(backend: impl Fn() -> B) {
@@ -510,6 +640,33 @@ fn run_hub_ops<B: Backend + 'static>(backend: impl Fn() -> B) {
             assert_eq!(outputs[0].as_slice()[37 * b + r], row[idx]);
             assert_eq!(outputs[1].as_slice()[37 * b + r], idx as f32);
         }
+    }
+
+    // Each lane has exactly 64 or 65 candidates, with ties across
+    // lanes and a winning run concentrated in the same lane.
+    let width = 16_385;
+    let graph = model(
+        &[2, width],
+        vec![node("TopK", &["x", "k"], &["top", "indices"])],
+        vec![integers("k", &[64])],
+        &["indices"],
+    );
+    let mut session = Session::builder()
+        .with_backend(backend())
+        .commit_from_memory(&graph)
+        .unwrap();
+    let mut values = vec![0.; width as usize * 2];
+    for i in 1..=64 {
+        values[i * 256] = i as f32;
+    }
+    let out = session
+        .run(inputs![
+            TensorRef::from_slice([2, width as usize], &values).unwrap()
+        ])
+        .unwrap();
+    for i in 0..64 {
+        assert_eq!(out[0].as_slice()[i], ((64 - i) * 256) as f32);
+        assert_eq!(out[0].as_slice()[i + 64], i as f32);
     }
 
     for width in [6, 64] {

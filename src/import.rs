@@ -82,7 +82,8 @@ impl Node {
 
 #[cfg(test)]
 pub fn load(bytes: &[u8], shape: Option<Dims>) -> Result<(Plan, Outlet, Vec<Outlet>)> {
-    load_batch(bytes, shape, None)
+    let (plan, input, outputs) = load_batch(bytes, shape, None)?;
+    Ok((ImportedPlan(plan).finish(), input, outputs))
 }
 
 pub fn load_batch(
@@ -287,7 +288,7 @@ pub fn load_batch(
             let d = b.alloc(x.shape, x.nhwc)?;
             if let Some(values) = &b.plan.slots[x.id].initial {
                 let mut out = vec![0.; values.len()];
-                crate::cpu::execute::<false>(&Op::Unary(act), |_| values, &mut out);
+                crate::cpu::execute(&Op::Unary(act), |_| values, &mut out);
                 b.plan.slots[d.id].initial = Some(out);
             } else {
                 b.emit(&d, vec![x.id], Op::Unary(act));
@@ -315,7 +316,6 @@ pub fn load_batch(
     }
     ensure!(!outputs.is_empty(), "graph has no outputs");
     fold::fuse(&mut b.plan);
-    b.plan.reuse();
     Ok((b.plan, Outlet::new(x.name.clone(), shape), outputs))
 }
 
@@ -434,7 +434,7 @@ impl Builder {
         };
         if let Some(data) = &self.plan.slots[x.id].initial {
             let mut out = vec![0.; data.len()];
-            crate::cpu::execute::<false>(&op, |_| data, &mut out);
+            crate::cpu::execute(&op, |_| data, &mut out);
             self.plan.slots[d.id].initial = Some(out);
         } else {
             self.emit(&d, vec![x.id], op);

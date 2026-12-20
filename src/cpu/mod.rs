@@ -1,5 +1,7 @@
 use crate::{Result, backend::*, value::Tensor};
 use rayon::prelude::*;
+#[cfg(target_arch = "x86_64")]
+pub(crate) mod attention;
 mod ops;
 
 #[cfg(target_arch = "x86_64")]
@@ -19,11 +21,19 @@ struct Runner {
     pool: rayon::ThreadPool,
     slots: Vec<Vec<f32>>,
     steps: Vec<Step>,
-    packed: Vec<bool>,
+    specialized: Vec<bool>,
     input: usize,
     outputs: Vec<usize>,
 }
 impl Backend for Cpu {
+    #[cfg(target_arch = "x86_64")]
+    fn compile_imported(&self, mut plan: ImportedPlan) -> Result<Box<dyn Executable>> {
+        if is_x86_feature_detected!("avx512f") {
+            attention::fuse(&mut plan.0);
+        }
+        self.compile_owned(plan.finish())
+    }
+
     fn compile(&self, p: &Plan) -> Result<Box<dyn Executable>> {
         self.compile_owned(p.clone())
     }
@@ -32,7 +42,7 @@ impl Backend for Cpu {
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(self.threads)
             .build()?;
-        let mut packed = vec![false; p.steps.len()];
+        let mut specialized = vec![false; p.steps.len()];
         #[cfg(target_arch = "x86_64")]
         if is_x86_feature_detected!("avx512f") {
             let mut uses = vec![0; p.slots.len()];
@@ -78,23 +88,28 @@ impl Backend for Cpu {
                             })
                     });
                     p.slots[s.src[1]].initial = Some(panels);
-                    packed[index] = true;
+                    specialized[index] = true;
                 }
-                if let Op::Conv(c) = s.op
-                    && c.groups == 1
-                    && c.output[3].is_multiple_of(8)
-                {
+                if let Op::Conv(c) = s.op {
+                    if c.groups != 1 {
+                        specialized[index] = c.groups == c.input[3] && c.groups == c.output[3];
+                        continue;
+                    }
+                    if !c.output[3].is_multiple_of(8) && !simd::wide(c) {
+                        continue;
+                    }
                     let id = s.src[1];
-                    if let Some(&slot) = shared.get(&(id, c.output[3])) {
+                    let Some(weights) = p.slots[id].initial.as_deref() else {
+                        // Custom plans may supply weights at runtime. Keep their original layout.
+                        continue;
+                    };
+                    specialized[index] = true;
+                    if let Some(&slot) = shared.get(&(id, c.output[3], simd::wide(c))) {
                         s.src[1] = slot;
                         continue;
                     }
-                    let weights = p.slots[id]
-                        .initial
-                        .as_deref()
-                        .expect("convolution weights are constant");
                     let n = c.output[3];
-                    let width = if n.is_multiple_of(32) {
+                    let width = if simd::wide(c) || n.is_multiple_of(32) {
                         32
                     } else if n.is_multiple_of(16) {
                         16
@@ -102,11 +117,12 @@ impl Backend for Cpu {
                         8
                     };
                     let rows = weights.len() / n;
-                    let mut panels = vec![0.; weights.len()];
+                    let mut panels = vec![0.; rows * n.next_multiple_of(width)];
                     for (j, block) in panels.chunks_exact_mut(width * rows).enumerate() {
                         for (row, v) in block.chunks_exact_mut(width).enumerate() {
                             let start = row * n + j * width;
-                            v.copy_from_slice(&weights[start..start + width]);
+                            let len = (n - j * width).min(width);
+                            v[..len].copy_from_slice(&weights[start..start + len]);
                         }
                     }
                     if uses[id] == 1 {
@@ -114,7 +130,7 @@ impl Backend for Cpu {
                     } else {
                         // Other consumers may require the original layout.
                         s.src[1] = p.slots.len();
-                        shared.insert((id, n), s.src[1]);
+                        shared.insert((id, n, simd::wide(c)), s.src[1]);
                         p.slots.push(Slot {
                             size: panels.len(),
                             initial: Some(panels),
@@ -132,7 +148,7 @@ impl Backend for Cpu {
             pool,
             slots,
             steps: p.steps,
-            packed,
+            specialized,
             input: p.input,
             outputs: p.outputs,
         }))
@@ -145,7 +161,7 @@ impl Executable for Runner {
     fn run(&mut self, input: &[f32], outputs: &mut [Tensor]) -> Result<()> {
         self.pool.install(|| {
             self.slots[self.input][..input.len()].copy_from_slice(input);
-            for (s, &_packed) in self.steps.iter().zip(&self.packed) {
+            for (s, &_specialized) in self.steps.iter().zip(&self.specialized) {
                 let (left, right) = self.slots.split_at_mut(s.dst);
                 let (dst, right) = right.split_first_mut().unwrap();
                 let src = |i: usize| -> &[f32] {
@@ -157,10 +173,11 @@ impl Executable for Runner {
                     }
                 };
                 #[cfg(target_arch = "x86_64")]
-                if _packed {
-                    // SAFETY: packed panels are only built on AVX-512 hosts.
+                if _specialized {
+                    // SAFETY: only AVX-512 hosts select these kernels at load time.
                     unsafe {
                         match s.op {
+                            Op::Conv(c) => simd::conv(c, src(0), src(1), src(2), &mut dst[..s.len]),
                             Op::MatMul { m, k, n } => {
                                 simd::linear::<false>(m, k, n, src(0), src(1), &mut dst[..s.len])
                             }
@@ -177,7 +194,7 @@ impl Executable for Runner {
                     }
                     continue;
                 }
-                execute::<true>(&s.op, src, &mut dst[..s.len]);
+                execute(&s.op, src, &mut dst[..s.len]);
             }
             for (out, &id) in outputs.iter_mut().zip(&self.outputs) {
                 let n = out.data.len();
@@ -204,11 +221,7 @@ fn index(mut i: usize, shape: &[usize], strides: &[usize]) -> usize {
     }
     j
 }
-pub(crate) fn execute<'a, const PACKED: bool>(
-    op: &Op,
-    src: impl Fn(usize) -> &'a [f32],
-    dst: &mut [f32],
-) {
+pub(crate) fn execute<'a>(op: &Op, src: impl Fn(usize) -> &'a [f32], dst: &mut [f32]) {
     let x = src(0);
     match *op {
         Op::Reduce { .. }
@@ -222,7 +235,7 @@ pub(crate) fn execute<'a, const PACKED: bool>(
         | Op::Frames { .. }
         | Op::Fourier { .. }
         | Op::Map(_) => ops::execute(op, src, dst),
-        Op::Conv(c) => conv::<PACKED>(c, x, src(1), src(2), dst),
+        Op::Conv(c) => conv(c, x, src(1), src(2), dst),
         Op::Unary(a) => {
             #[cfg(target_arch = "x86_64")]
             if matches!(a, Activation::Silu | Activation::Sigmoid)
@@ -363,6 +376,14 @@ pub(crate) fn execute<'a, const PACKED: bool>(
                 }
             });
         }
+        #[cfg(target_arch = "x86_64")]
+        Op::Attention32 { tokens } => {
+            // SAFETY: only the AVX-512 importer creates this internal step.
+            // The kernel checks the buffer lengths before loading vectors.
+            unsafe {
+                simd::attention(tokens, x, src(1), src(2), src(3)[0], dst);
+            }
+        }
         Op::MaxProjection { rows, k, n } => {
             let weights = src(1);
             // Keep a small tile on the stack. Each weight load contributes
@@ -455,7 +476,7 @@ pub(crate) fn execute<'a, const PACKED: bool>(
     }
 }
 
-fn conv<const PACKED: bool>(c: Conv, x: &[f32], weights: &[f32], bias: &[f32], dst: &mut [f32]) {
+fn conv(c: Conv, x: &[f32], weights: &[f32], bias: &[f32], dst: &mut [f32]) {
     let [_, h, w, ic] = c.input;
     let [_, oh, ow, oc] = c.output;
     let [kh, kw] = c.kernel;
@@ -473,15 +494,6 @@ fn conv<const PACKED: bool>(c: Conv, x: &[f32], weights: &[f32], bias: &[f32], d
                     .fold(bias[0], |a, (&x, &w)| a + x * w);
                 *v = activate(c.activation, sum);
             });
-        return;
-    }
-    #[cfg(target_arch = "x86_64")]
-    if PACKED
-        && is_x86_feature_detected!("avx512f")
-        && (oc.is_multiple_of(8) && c.groups == 1 || c.groups == ic && ic == oc && c.groups > 1)
-    {
-        // SAFETY: the CPU supports the target feature and the kernel masks 8-channel tails.
-        unsafe { simd::conv(c, x, weights, bias, dst) }
         return;
     }
     let cin = ic / c.groups;
