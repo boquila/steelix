@@ -2,6 +2,8 @@
 
 Steelix runs a static subset of ONNX in Rust on CPU or native WGPU. It reads ONNX directly with Prost. The runtime has no ONNX Runtime, Python or Burn dependency.
 
+[Steelix vs ONNX Runtime](docs/performance-comparison.md) compares CPU and GPU throughput, latency through p99, startup, peak RAM and VRAM, and allocations at batches 1 and 4.
+
 ## Run YOLO11n-seg
 
 Use `ndarray` 0.17. Supply one contiguous FP32 tensor in the layout expected by the model. For the tested export this is RGB in NCHW order scaled to [0, 1].
@@ -49,7 +51,7 @@ A new device implements `backend::Backend::compile` and returns a `backend::Exec
 
 The CPU uses a session-owned Rayon pool. WGPU reuses model buffers, upload and readback staging, pipelines and bind groups. Each inference records one compute pass and waits for output readback. WGPU still allocates command metadata. The benchmark counts Rust allocator calls across all threads, including scheduling and WGPU overhead. Driver allocations are outside this measurement.
 
-## Reproduce the comparison
+## Check numerical parity
 
 Build in release mode. Install NumPy and ONNX Runtime in a Python environment, plus Pillow for image inputs. The comparison accepts a raw ONNX file or a BoquilaHub v1 `.bq` file. No model or image is bundled.
 
@@ -63,19 +65,12 @@ python tools/compare.py yolo11n-seg.onnx --image photo.jpg --runs 100
 
 The second test command requires a WGPU adapter. Pass `--backend cpu` for a CPU-only comparison. The script uses a seeded random input or a resized RGB image, verifies output names and shapes, and checks every value against ORT CPU using `abs(error) <= 1e-4 + 1e-4 * abs(reference)`. It exits nonzero on mismatch. The timings exclude loading, preprocessing and file I/O. Both GPU timings include host input and output transfers.
 
-For the WebGPU performance baseline, run the separate Rust ORT tool after the comparison. It uses the two-output 640-square YOLO11n-seg fixture in `target/compare` and requires an ORT build with WebGPU. CPU fallback is disabled.
+## Refresh the performance report
+
+Run the following command with NumPy, ONNX, ONNX Runtime, Pillow and Matplotlib installed. The separate Cargo package in `tools/benchmark` builds both native runners. The timing executables use the normal allocator. Allocation counting and Windows process memory sampling each get their own pass.
 
 ```sh
-cargo run --release --manifest-path tools/ort-bench/Cargo.toml --target-dir target/ort -- target/compare 100
+python tools/benchmark_performance.py --assets ../boquilahub/tests/assets
 ```
 
-One local Windows run on a Ryzen 9 9950X3D and RTX 5080, batch one, eight CPU threads, five warm-ups and 100 measured iterations with BoquilaHub's test image and opset 19 export gave these medians.
-
-| Backend | Steelix | ORT |
-| --- | ---: | ---: |
-| CPU | 10.44 ms | 10.80 ms (Python 1.27.0) |
-| WGPU / WebGPU | 3.73 ms | 5.86 ms (Rust ort 2.0.0-rc.15) |
-
-Across those 100 runs the CPU benchmark recorded one Rust allocation totaling 1,520 bytes. The Vulkan WGPU path recorded 274 allocations and 21 reallocations per run, averaging 76,576 bytes per run.
-
-Timings depend on drivers, thread placement, model export and machine load. The comparison is numerical within tolerance. FP32 reductions and fused operations can round differently.
+See the [comparison methodology and raw measurements](docs/performance-comparison.md) for reproduction details. The benchmark requires the BoquilaHub fixtures, a GPU and a WebGPU-enabled ORT build.

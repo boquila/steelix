@@ -1,10 +1,6 @@
 //! Run a prepared model on raw little-endian f32 input and save every output.
-use stats_alloc::{INSTRUMENTED_SYSTEM, Region, StatsAlloc};
-use std::{alloc::System, fs, path::Path, time::Instant};
+use std::{fs, path::Path, time::Instant};
 use steelix::{Result, Session, cpu::Cpu, inputs, value::TensorRef};
-
-#[global_allocator]
-static ALLOC: &StatsAlloc<System> = &INSTRUMENTED_SYSTEM;
 
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
@@ -37,24 +33,20 @@ fn main() -> Result<()> {
     for _ in 0..5 {
         session.run(inputs![TensorRef::from_array_view(input.view())?])?;
     }
-    let region = Region::new(ALLOC);
     for _ in 0..runs {
         let now = Instant::now();
         let out = session.run(inputs![TensorRef::from_array_view(input.view())?])?;
         std::hint::black_box(out);
         times.push(now.elapsed());
     }
-    let stats = region.change();
     times.sort();
     println!(
-        "{} load {load:.2?}, median {:.3?}, min {:.3?}, p95 {:.3?}, Rust allocations + reallocations over {runs} runs {} + {}, bytes/run {:.1}",
+        "{} load {load:.2?}, median {:.3?}, min {:.3?}, p95 {:.3?}, p99 {:.3?}",
         session.device_name(),
         times[runs / 2],
         times[0],
-        times[runs * 95 / 100],
-        stats.allocations,
-        stats.reallocations,
-        stats.bytes_allocated as f64 / runs as f64
+        times[(runs * 95).div_ceil(100) - 1],
+        times[(runs * 99).div_ceil(100) - 1],
     );
     let out = session.run(inputs![TensorRef::from_array_view(input.view())?])?;
     let metadata: Vec<_> = out.iter().map(|(name, t)| (name, t.shape())).collect();
