@@ -1,5 +1,6 @@
 //! AVX-512 spatial microkernel. Keep eight output pixels and one or two
 //! channel vectors live across the whole reduction. Skip im2col.
+mod projection;
 pub(super) mod winograd;
 use super::*;
 use std::arch::x86_64::*;
@@ -521,7 +522,7 @@ unsafe fn product<const ROWS: usize, const V: usize>(
 // Keep each weight panel hot across rows. Also split narrow projections
 // into row blocks to give workers enough independent tiles.
 #[target_feature(enable = "avx512f")]
-pub(super) fn linear<const MAX: bool>(
+pub(super) fn linear<const MAX: bool, const PANELS: usize>(
     m: usize,
     k: usize,
     n: usize,
@@ -540,6 +541,14 @@ pub(super) fn linear<const MAX: bool>(
                 .and_then(|v| v.checked_mul(k))
                 == Some(weights.len())
     );
+    if PANELS > 0 {
+        assert!(!MAX && n.is_multiple_of(PANELS * 32));
+        // SAFETY: the checks above guarantee complete panels and output storage.
+        unsafe {
+            projection::blocked::<PANELS>(m, k, n, x, weights, dst);
+        }
+        return;
+    }
     let out = Output(dst.as_mut_ptr());
     let slab = if n < 1024 { 64 } else { m };
     let panels = n.div_ceil(32);

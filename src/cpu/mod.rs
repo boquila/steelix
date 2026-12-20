@@ -32,6 +32,8 @@ enum Kernel {
     #[cfg(target_arch = "x86_64")]
     Vectorized,
     #[cfg(target_arch = "x86_64")]
+    Blocked(usize),
+    #[cfg(target_arch = "x86_64")]
     Winograd,
 }
 struct Runner {
@@ -197,7 +199,21 @@ impl Cpu {
                             })
                     });
                     p.slots[s.src[1]].initial = Some(panels);
-                    kernels[index] = Kernel::Vectorized;
+                    // Cache one strip of activations and weights per worker.
+                    // Larger row counts need more traffic to reload partial sums.
+                    kernels[index] = if matches!(s.op, Op::MatMul { .. })
+                        && (128..512).contains(&m)
+                        && k >= 768
+                        && n.is_multiple_of(256)
+                    {
+                        Kernel::Blocked(if k >= 1024 && n.is_multiple_of(1024) {
+                            4
+                        } else {
+                            1
+                        })
+                    } else {
+                        Kernel::Vectorized
+                    };
                 }
                 if let Op::Conv(mut c) = s.op {
                     // In NHWC a complete row of non-overlapping patches is already
@@ -378,9 +394,18 @@ impl Executable for Runner {
                                 &mut dst[..s.len],
                             ),
                             Op::MatMul { m, k, n } => {
-                                simd::linear::<false>(m, k, n, src(0), src(1), &mut dst[..s.len])
+                                let target = &mut dst[..s.len];
+                                match _kernel {
+                                    Kernel::Blocked(4) => {
+                                        simd::linear::<false, 4>(m, k, n, src(0), src(1), target)
+                                    }
+                                    Kernel::Blocked(_) => {
+                                        simd::linear::<false, 1>(m, k, n, src(0), src(1), target)
+                                    }
+                                    _ => simd::linear::<false, 0>(m, k, n, src(0), src(1), target),
+                                }
                             }
-                            Op::MaxProjection { rows, k, n } => simd::linear::<true>(
+                            Op::MaxProjection { rows, k, n } => simd::linear::<true, 0>(
                                 s.len / n * rows,
                                 k,
                                 n,

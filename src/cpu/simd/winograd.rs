@@ -52,7 +52,8 @@ pub(in crate::cpu) fn pack(c: Conv, w: &[f32]) -> Option<Vec<f32>> {
                     for x in 0..4 {
                         let t = transform([a[0][x], a[1][x], a[2][x]]);
                         for y in 0..4 {
-                            dst[((y * 4 + x) * ic + i) * 32 + j] = t[y];
+                            // Compensate for the input transform's power-of-two scale.
+                            dst[((y * 4 + x) * ic + i) * 32 + j] = 4. * t[y];
                         }
                     }
                 }
@@ -88,8 +89,11 @@ unsafe fn prepare(c: Conv, x: &[f32], first: usize, tiles: usize, dst: &mut [f32
                     for (u, value) in line.iter_mut().enumerate() {
                         let j = (a + u).wrapping_sub(1);
                         if j < w {
-                            *value =
+                            // A transformed value sums up to four input pixels.
+                            // Leave exponent headroom even near f32::MAX.
+                            let pixel =
                                 _mm512_loadu_ps(x.as_ptr().add(((b * h + r) * w + j) * ic + i));
+                            *value = _mm512_mul_ps(pixel, _mm512_set1_ps(0.25));
                         }
                     }
                     let [s, t, u, q] = *line;
@@ -293,4 +297,29 @@ fn odd_edges_and_residuals_match_direct_convolution() {
     for ((a, b), r) in actual.iter().zip(expected).zip(residual) {
         assert_eq!(*a, (b + r).max(0.));
     }
+}
+
+#[test]
+fn finite_pixels_do_not_overflow_the_input_transform() {
+    if !is_x86_feature_detected!("avx512f") {
+        return;
+    }
+    let c = Conv {
+        input: [1, 7, 7, 48],
+        output: [1, 7, 7, 64],
+        kernel: [3, 3],
+        stride: [1, 1],
+        pad: [1, 1],
+        groups: 1,
+        activation: Activation::Identity,
+    };
+    let w = pack(c, &vec![0.; 9 * 48 * 64]).unwrap();
+    let x = vec![f32::MAX; 7 * 7 * 48];
+    let mut dst = vec![0.; 7 * 7 * 64];
+    let mut scratch = vec![0.; size(c)];
+    // SAFETY: all buffers have the expected lengths and AVX-512 is available.
+    unsafe {
+        run(c, &x, &w, (&[3.; 64], None), &mut dst, &mut scratch);
+    }
+    assert!(dst.iter().all(|&v| v == 3.));
 }

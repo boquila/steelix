@@ -39,6 +39,21 @@ pub(super) fn generate(s: &Step) -> (String, [u32; 2]) {
     {
         return dispatch;
     }
+    if let Op::Conv(c) = s.op
+        && c.groups == 1
+        && c.kernel == [1, 1]
+        && c.pad == [0, 0]
+        && c.input[1..3] == [1, 1]
+        && c.output[1..3] == [1, 1]
+        && c.input[0] <= 65_535
+        && c.input[3] >= 256
+        && c.input[3].is_multiple_of(32)
+        && (8..=256).contains(&c.output[3])
+        && c.output[3].is_multiple_of(4)
+        && matches!(c.activation, Activation::Identity | Activation::Silu)
+    {
+        return matmul::project(c);
+    }
     // A dense convolution multiplies a matrix of pixel neighborhoods
     // by a shared weight matrix. Load the neighborhoods directly in WGSL.
     if let Op::Conv(c) = s.op

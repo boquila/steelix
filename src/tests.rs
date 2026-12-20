@@ -1534,6 +1534,53 @@ impl Node {
         self
     }
 }
+#[cfg(feature = "wgpu")]
+#[test]
+#[ignore = "requires a WGPU adapter"]
+fn pooled_channel_projection_on_wgpu() {
+    // Uneven output tiles, different samples, with and without fused SiLU.
+    let (b, k, n) = (3usize, 288usize, 44usize);
+    let weights: Vec<_> = (0..n * k)
+        .map(|i| ((i * 3 + i / 17) % 19) as f32 / 64. - 0.125)
+        .collect();
+    let bias: Vec<_> = (0..n).map(|i| (i % 7) as f32 / 16. - 0.25).collect();
+    let input: Vec<_> = (0..b * k)
+        .map(|i| ((i * 7 + i / 5) % 23) as f32 / 32. - 0.25)
+        .collect();
+    let graph = model(
+        &[b as i64, k as i64, 1, 1],
+        vec![
+            node("Conv", &["x", "w", "b"], &["linear"]),
+            node("Conv", &["x", "w", "b"], &["h"]),
+            node("Sigmoid", &["h"], &["gate"]),
+            node("Mul", &["h", "gate"], &["silu"]),
+        ],
+        vec![
+            floats("w", &[n as i64, k as i64, 1, 1], &weights),
+            floats("b", &[n as i64], &bias),
+        ],
+        &["linear", "silu"],
+    );
+    let mut session = Session::builder()
+        .with_backend(crate::gpu::Wgpu)
+        .commit_from_memory(&graph)
+        .unwrap();
+    let out = session
+        .run(inputs![
+            TensorRef::from_slice([b, k, 1, 1], &input).unwrap()
+        ])
+        .unwrap();
+    for i in 0..b * n {
+        let c = i % n;
+        let expected = (0..k).fold(bias[c], |acc, j| {
+            input[i / n * k + j].mul_add(weights[c * k + j], acc)
+        });
+        assert_eq!(out[0].as_slice()[i], expected);
+        let activated = expected / (1. + (-expected).exp());
+        assert!((out[1].as_slice()[i] - activated).abs() < 1e-5);
+    }
+}
+
 #[test]
 fn model_ops_on_cpu() {
     run_model_ops(Cpu::default);

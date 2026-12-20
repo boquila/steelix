@@ -328,6 +328,45 @@ fn projection(m: usize, k: usize, n: usize, len: usize) -> (String, [u32; 2]) {
     )
 }
 
+// A projection of pooled features often has fewer than 32 four-channel
+// outputs. Give every channel a lane and fetch a strip of weights before
+// consuming it in input order. No partial sums or extra buffers.
+pub(super) fn project(c: Conv) -> (String, [u32; 2]) {
+    const STRIP: usize = 32;
+    let [batch, _, _, k] = c.input;
+    let n = c.output[3];
+    let mut code = format!(
+        "
+    @group(0) @binding(0) var<storage, read> a:array<vec4<f32>>;
+    @group(0) @binding(1) var<storage, read> b:array<f32>;
+    @group(0) @binding(2) var<storage, read> bias:array<f32>;
+    @group(0) @binding(3) var<storage, read_write> dst:array<f32>;
+    @compute @workgroup_size(32) fn main(@builtin(global_invocation_id) id:vec3<u32>){{
+        let col=id.x;
+        if(col>={n}u){{return;}}
+        let base=id.y*{}u;
+        var z=bias[col];
+        for(var p=0u;p<{k}u;p+={STRIP}u){{
+            let w=p*{n}u+col;",
+        k / 4
+    );
+    for j in 0..STRIP / 4 {
+        write!(code, "let x{j}=a[base+p/4u+{j}u];").unwrap();
+    }
+    for j in 0..STRIP {
+        write!(code, "let w{j}=b[w+{}u];", j * n).unwrap();
+    }
+    for j in 0..STRIP {
+        write!(code, "z=fma(x{}[{}],w{j},z);", j / 4, j % 4).unwrap();
+    }
+    code.push('}');
+    if matches!(c.activation, Activation::Silu) {
+        code.push_str("z=z/(1.0+exp(-z));");
+    }
+    write!(code, "dst[id.y*{n}u+col]=z;}}").unwrap();
+    (code, [n.div_ceil(32) as u32, batch as u32])
+}
+
 #[cfg(test)]
 mod tests {
     use super::tiled;
