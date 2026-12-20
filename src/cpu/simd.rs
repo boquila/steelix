@@ -51,7 +51,7 @@ impl Output {
 // Keep at most 49 kernel taps and one padded input pixel in the fast path.
 pub(super) fn wide(c: Conv) -> bool {
     c.groups == 1
-        && c.output[3] >= 16
+        && (c.output[3] == 8 || c.output[3] >= 16)
         && c.input[3] <= 4096
         && matches!(c.kernel[0].checked_mul(c.kernel[1]), Some(1..=49))
 }
@@ -77,22 +77,12 @@ pub(super) fn conv(
     assert!(weights.len() >= len([c.kernel[0], c.kernel[1], ic / c.groups, oc]));
 
     if wide(c) {
-        if oc == 16 {
-            // SAFETY: a full output vector is present for every channel row.
-            dst.par_chunks_mut(oc * 8)
-                .enumerate()
-                .for_each(|(i, out)| unsafe {
-                    tile_wide::<16>(
-                        c,
-                        x,
-                        weights,
-                        params,
-                        (out.as_mut_ptr(), out.len() / oc),
-                        i * 8,
-                        0..oc,
-                    )
-                });
-            return;
+        // SAFETY: eight and sixteen channels use exact, unpadded panels.
+        // The checks above cover every row and the host supports AVX-512F.
+        match oc {
+            8 => return unsafe { panel_rows::<8>(c, x, weights, params, dst) },
+            16 => return unsafe { panel_rows::<16>(c, x, weights, params, dst) },
+            _ => {}
         }
         let n = oc.checked_next_multiple_of(32).unwrap();
         assert!(weights.len() >= len([c.kernel[0], c.kernel[1], ic, n]));
@@ -132,20 +122,8 @@ pub(super) fn conv(
                 });
             return;
         }
-        // SAFETY: the complete padded weight rows are present. Each tile owns up to eight output pixels.
-        dst.par_chunks_mut(oc * 8)
-            .enumerate()
-            .for_each(|(i, out)| unsafe {
-                tile_wide::<32>(
-                    c,
-                    x,
-                    weights,
-                    params,
-                    (out.as_mut_ptr(), out.len() / oc),
-                    i * 8,
-                    0..oc,
-                )
-            });
+        // SAFETY: the full padded 32-channel weight rows are present.
+        unsafe { panel_rows::<32>(c, x, weights, params, dst) };
         return;
     }
     dst.par_chunks_mut(oc * 8)
@@ -177,6 +155,31 @@ pub(super) fn conv(
                 }
             }
         });
+}
+
+// Caller verifies AVX-512F, tensor lengths and the packed panel width.
+unsafe fn panel_rows<const WIDTH: usize>(
+    c: Conv,
+    x: &[f32],
+    weights: &[f32],
+    params: (&[f32], Option<&[f32]>),
+    dst: &mut [f32],
+) {
+    let oc = c.output[3];
+    dst.par_chunks_mut(oc * 8).enumerate().for_each(|(i, out)| {
+        // SAFETY: each tile owns up to eight whole output pixels.
+        unsafe {
+            tile_wide::<WIDTH>(
+                c,
+                x,
+                weights,
+                params,
+                (out.as_mut_ptr(), out.len() / oc),
+                i * 8,
+                0..oc,
+            )
+        }
+    });
 }
 
 // Project one subrow at a time. The channel panels and arithmetic inside
@@ -285,7 +288,12 @@ unsafe fn tile_wide<const WIDTH: usize>(
                 let wptr = w.as_ptr().add(j * kh * kw * ic + tap * WIDTH * depth);
 
                 for k in 0..depth {
-                    let w0 = _mm512_loadu_ps(wptr.add(k * WIDTH));
+                    // The last eight-channel weight row ends at the allocation.
+                    let w0 = if WIDTH == 8 {
+                        _mm512_maskz_loadu_ps(0xff, wptr.add(k * WIDTH))
+                    } else {
+                        _mm512_loadu_ps(wptr.add(k * WIDTH))
+                    };
                     let w1 = if WIDTH > 16 {
                         _mm512_loadu_ps(wptr.add(k * WIDTH + 16))
                     } else {
@@ -1109,4 +1117,120 @@ pub(super) fn joined(c: Conv, input: &[&[f32]], weights: &[f32], bias: &[f32], d
                 }
             }
         });
+}
+
+#[test]
+fn narrow_panels_match_pixel_tiles_at_edges_and_batch_tails() {
+    if !is_x86_feature_detected!("avx512f") {
+        return;
+    }
+    let data = |len: usize, seed: usize| {
+        (0..len)
+            .map(|i| ((i * seed + i / 11) % 113) as f32 * 0.013 - 0.68)
+            .collect::<Vec<_>>()
+    };
+    for (input, kernel, stride, pad, activation) in [
+        ([2, 6, 37, 16], [3, 3], [1, 1], [1, 1], Activation::Silu),
+        ([3, 9, 65, 16], [3, 3], [2, 2], [1, 1], Activation::Sigmoid),
+        ([2, 7, 67, 3], [3, 3], [1, 2], [0, 0], Activation::Relu),
+        ([1, 5, 39, 1], [3, 3], [2, 1], [1, 0], Activation::Identity),
+        ([2, 1, 1, 17], [7, 7], [1, 1], [3, 3], Activation::Identity),
+        (
+            [1, 1, 1, 4096],
+            [1, 1],
+            [1, 1],
+            [0, 0],
+            Activation::Identity,
+        ),
+        // A merged row would exceed the 4096-element zero buffer.
+        (
+            [3, 1, 3, 1366],
+            [3, 3],
+            [1, 1],
+            [1, 0],
+            Activation::Identity,
+        ),
+    ] {
+        let [b, h, w, ic] = input;
+        let [kh, kw] = kernel;
+        let oh = (h + 2 * pad[0] - kh) / stride[0] + 1;
+        let ow = (w + 2 * pad[1] - kw) / stride[1] + 1;
+        for oc in [8, 16] {
+            let c = Conv {
+                input,
+                output: [b, oh, ow, oc],
+                groups: 1,
+                kernel,
+                stride,
+                pad,
+                activation,
+            };
+            assert!(wide(c));
+            let x = data(b * h * w * ic, 5);
+            // No padding at the end of the last filter row, bias or residual.
+            let weights = data(kh * kw * ic * oc, 7);
+            let bias = data(oc, 11);
+            let n = b * oh * ow * oc;
+            let skip = data(n, 17);
+            let residual = matches!(activation, Activation::Identity).then_some(skip.as_slice());
+            let mut expected = vec![0.; n];
+            let mut out = vec![f32::NAN; n + 2];
+            // SAFETY: feature detected, exact lengths, one panel per pixel.
+            unsafe {
+                for (p, pixel) in expected.chunks_exact_mut(oc).enumerate() {
+                    if oc == 8 {
+                        tile::<1, 1, true>(c, &x, &weights, &bias, pixel, p);
+                    } else {
+                        tile::<1, 1, false>(c, &x, &weights, &bias, pixel, p);
+                    }
+                }
+                conv(c, &x, &weights, (&bias, residual), &mut out[1..=n]);
+            }
+            if let Some(extra) = residual {
+                for (v, s) in expected.iter_mut().zip(extra) {
+                    *v += s;
+                }
+            }
+            assert!(out[0].is_nan() && out[n + 1].is_nan());
+            for (i, (a, e)) in out[1..=n].iter().zip(expected).enumerate() {
+                assert_eq!(a.to_bits(), e.to_bits(), "index {i} of {:?}", c.output);
+            }
+        }
+    }
+}
+
+#[test]
+fn narrow_panels_require_valid_taps_and_complete_weights() {
+    let c = Conv {
+        input: [1, 1, 1, 1],
+        output: [1, 1, 1, 8],
+        groups: 1,
+        kernel: [1, 1],
+        stride: [1, 1],
+        pad: [0, 0],
+        activation: Activation::Identity,
+    };
+    assert!(wide(c));
+    assert!(!wide(Conv { groups: 2, ..c }));
+    assert!(!wide(Conv {
+        kernel: [5, 10],
+        ..c
+    }));
+    assert!(!wide(Conv {
+        input: [1, 1, 1, 4097],
+        ..c
+    }));
+    assert!(!wide(Conv {
+        output: [1, 1, 1, 7],
+        ..c
+    }));
+    if is_x86_feature_detected!("avx512f") {
+        // SAFETY: feature detected. Length validation must precede all raw loads.
+        assert!(
+            std::panic::catch_unwind(|| unsafe {
+                conv(c, &[1.], &[1.; 7], (&[0.; 8], None), &mut [0.; 8]);
+            })
+            .is_err()
+        );
+    }
 }

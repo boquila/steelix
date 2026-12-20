@@ -190,6 +190,7 @@ impl Backend for Cpu {
         if is_x86_feature_detected!("avx512f") {
             stitch::fuse(graph, &mut kernels);
             post::fuse(graph, &mut kernels, self.threads);
+            simd::transpose::fuse(graph, &mut kernels);
         }
         #[cfg(target_arch = "x86_64")]
         let kernels = heads::fuse(graph, kernels);
@@ -254,7 +255,9 @@ impl Cpu {
                     && c.checked_mul(16) == Some(weights.len())
                 {
                     simd::transpose::pack(weights);
-                    kernels[index] = Kernel::Vectorized;
+                    if !matches!(kernels[index], Kernel::Joined) {
+                        kernels[index] = Kernel::Vectorized;
+                    }
                     continue;
                 }
                 if let Op::LayerNorm { width, .. } = s.op
@@ -517,7 +520,23 @@ impl Executable for Runner {
                     unsafe {
                         match s.op {
                             Op::DepthTranspose { input, .. } => {
-                                simd::transpose::run(input, src(0), src(1), &mut dst[..s.len])
+                                if matches!(_kernel, Kernel::Joined) {
+                                    simd::transpose::run::<true>(
+                                        input,
+                                        src(0),
+                                        src(1),
+                                        src(2),
+                                        &mut dst[..s.len],
+                                    );
+                                } else {
+                                    simd::transpose::run::<false>(
+                                        input,
+                                        src(0),
+                                        src(1),
+                                        &[],
+                                        &mut dst[..s.len],
+                                    );
+                                }
                             }
                             Op::Copy { .. } => {
                                 stitch::write(&s.op, _kernel, src(0), &mut dst[..s.len])
