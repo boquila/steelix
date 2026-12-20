@@ -61,10 +61,10 @@ pub(super) fn tiled(
         && k.is_multiple_of(32)
         && n.is_multiple_of(64)
     {
-        return projection(m, k, n, len, false);
+        return projection(m, k, n, len, false, false);
     }
     if maximum && m.is_multiple_of(128) && n >= 4096 {
-        return projection(m, k, n, len, true);
+        return projection(m, k, n, len, true, false);
     }
     let (bias_decl, destination, init) = if conv.is_some() {
         (
@@ -305,10 +305,19 @@ pub(super) fn heads(m: usize, k: usize, n: usize, len: usize) -> (String, [u32; 
     (code, [gx as u32, gy as u32])
 }
 
-// Stage at most 12 KiB per group. A wide projection followed by pooling
-// shares every weight across two 64-row samples before writing the maxima.
-fn projection(m: usize, k: usize, n: usize, len: usize, pool: bool) -> Option<(String, [u32; 2])> {
-    let (tm, tn, th, tk) = if pool {
+// Stage at most 12 KiB of tiles plus one shared counter per group. A wide
+// pooled projection shares weights across two 64-row samples.
+pub(super) fn projection(
+    m: usize,
+    k: usize,
+    n: usize,
+    len: usize,
+    pool: bool,
+    compact: bool,
+) -> Option<(String, [u32; 2])> {
+    let (tm, tn, th, tk) = if compact {
+        (32, 64, 8, 32)
+    } else if pool {
         (128, 64, 16, 16)
     } else if m <= 256 && n <= 1536 {
         // Smaller output tiles launch enough groups for short sequences.
@@ -334,10 +343,19 @@ fn projection(m: usize, k: usize, n: usize, len: usize, pool: bool) -> Option<(S
     }
     let swizzle = n >= 4096;
     let order = if swizzle { "id.yxz" } else { "id" };
+    let (map, output) = if compact {
+        (
+            "@group(0) @binding(2) var<storage,read> runs:array<u32>;var<workgroup> total:u32;",
+            3,
+        )
+    } else {
+        ("", 2)
+    };
     let mut code=format!("
       @group(0) @binding(0) var<storage,read> a:array<vec4<f32>>;
       @group(0) @binding(1) var<storage,read> b:array<vec4<f32>>;
-      @group(0) @binding(2) var<storage,read_write> dst:array<vec4<f32>>;
+      {map}
+      @group(0) @binding({output}) var<storage,read_write> dst:array<vec4<f32>>;
       var<workgroup> left: array<vec4<f32>,{}>;
       var<workgroup> right: array<vec4<f32>,{}>;
       @compute @workgroup_size({tw},{th}) fn main(@builtin(local_invocation_id) l:vec3<u32>, @builtin(workgroup_id) id:vec3<u32>){{
@@ -346,17 +364,28 @@ fn projection(m: usize, k: usize, n: usize, len: usize, pool: bool) -> Option<(S
           let start=g.y%{blocks}u*{tm}u;
           let j=g.x*{}u+l.x;
           let t=l.y*{tw}u+l.x;",tm*step,tn*step,tn/4);
+    if compact {
+        code.push_str(
+            "if(t==0u){total=runs[0];}
+            let runCount=workgroupUniformLoad(&total);
+            if(start>=runCount){return;}",
+        );
+    }
     let mut writes = String::new();
     let mut prefetch = String::new();
     for r in 0..rows {
         write!(code, "var z{r}=vec4<f32>(0.0);").unwrap();
     }
     for a in 0..tm * step / lanes {
+        let offset = a * lanes;
+        let row = if compact {
+            format!("runs[1u+min(start+(t+{offset}u)/{step}u,runCount-1u)]")
+        } else {
+            format!("batch*{m}u+min(start+(t+{offset}u)/{step}u,{m}u-1u)")
+        };
         write!(
             code,
-            "let p{a}=(batch*{m}u+min(start+(t+{}u)/{step}u,{m}u-1u))*{depth}u+t%{step}u;
-        var av{a}=a[p{a}];",
-            a * lanes
+            "let p{a}=({row})*{depth}u+t%{step}u;var av{a}=a[p{a}];"
         )
         .unwrap();
         write!(writes, "left[t+{}u]=av{a};", a * lanes).unwrap();
@@ -390,7 +419,25 @@ fn projection(m: usize, k: usize, n: usize, len: usize, pool: bool) -> Option<(S
         }
     }
     code.push_str("workgroupBarrier();}");
-    if pool {
+    if compact {
+        // Reuse the now-dead weight tile to scatter the original rows in
+        // parallel, including long runs spanning several workgroup heights.
+        assert!(tk >= tm);
+        for r in 0..rows {
+            write!(code, "right[t+{}u]=z{r};", r * lanes).unwrap();
+        }
+        write!(
+            code,
+            "workgroupBarrier();
+            let fromRow=runs[1u+start];
+            let endRow=runs[1u+min(start+{tm}u,runCount)];
+            for(var i=fromRow+l.y;i<endRow;i+={th}u){{
+                let localRow=runs[{m}u+2u+i]-start;
+                dst[i*{pitch}u+j]=right[localRow*{tw}u+l.x];
+            }}"
+        )
+        .unwrap();
+    } else if pool {
         // The last group can span fewer than 64 columns. All lanes
         // participate in both reductions, only valid lanes may store.
         for sample in 0..2 {

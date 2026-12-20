@@ -430,3 +430,250 @@ fn short_projection_tiles_do_not_cross_batch_edges() {
         .collect();
     check(Op::MatMul { m, k, n }, &[&x, &w], &expected);
 }
+
+fn row_plan() -> Plan {
+    let (b, t, h, w) = (3, 128, 3, 128);
+    let (m, d) = (b * t, h * w);
+    let len = m * d;
+    let mut p = Plan {
+        slots: vec![Slot {
+            size: len,
+            initial: None,
+        }],
+        steps: Vec::new(),
+        input: 0,
+        input_shape: vec![m, d],
+        outputs: vec![],
+        output_shapes: vec![],
+    };
+    let mut constant = |v: Vec<f32>| {
+        let id = p.slots.len();
+        p.slots.push(Slot {
+            size: v.len(),
+            initial: Some(v),
+        });
+        id
+    };
+    let positions = constant((0..m).map(|i| if i % t == 39 { 1. } else { 0. }).collect());
+    let cos = constant(vec![1.; w]);
+    let sin = constant((0..w).map(|i| if i >= w / 2 { 1. } else { 0. }).collect());
+    let mut mask = vec![0.; m * h * t];
+    for batch in 0..b {
+        mask[((batch * h + 2) * t + 41) * t + 7] = 15.;
+    }
+    let mask = constant(mask);
+    let zero = constant(vec![0.]);
+    let mut weights = vec![0.; d * d];
+    for j in 0..d {
+        weights[j * d + j] = 1.;
+    }
+    let weights = constant(weights);
+    let scale = constant(vec![1.; w]);
+    let mut emit = |op, src| {
+        let dst = p.slots.len();
+        p.slots.push(Slot {
+            size: len,
+            initial: None,
+        });
+        p.steps.push(Step { op, src, dst, len });
+        dst
+    };
+    let rotary = || Op::RotaryEmbedding {
+        heads: h,
+        width: w,
+        positions: 2,
+    };
+    let attention = || Op::MultiHeadAttention {
+        batch: b,
+        tokens: t,
+        heads: h,
+        kv_heads: h,
+        width: w,
+        scale: 0.125,
+    };
+    let q = emit(rotary(), vec![0, positions, cos, sin]);
+    emit(attention(), vec![q, 0, 0, mask]);
+    let mut x = emit(
+        Op::Binary {
+            kind: Binary::Add,
+            shape: vec![m, d],
+            a: vec![d, 1],
+            b: vec![0, 0],
+        },
+        vec![0, zero],
+    );
+    for _ in 0..8 {
+        x = emit(Op::MatMul { m, k: d, n: d }, vec![x, weights]);
+    }
+    let q = emit(rotary(), vec![x, positions, cos, sin]);
+    let out = emit(attention(), vec![q, 0, 0, mask]);
+    // Verify that the proof survives sub-row normalization, unary functions
+    // and a residual whose other operand was proved independently.
+    let y = emit(
+        Op::RmsNorm {
+            width: w,
+            epsilon: 1e-6,
+        },
+        vec![out, scale],
+    );
+    let y = emit(Op::Map(Map::TanhGelu), vec![y]);
+    let y = emit(Op::Unary(Activation::Relu), vec![y]);
+    let y = emit(
+        Op::Binary {
+            kind: Binary::Add,
+            shape: vec![m, d],
+            a: vec![d, 1],
+            b: vec![d, 1],
+        },
+        vec![x, y],
+    );
+    let y = emit(Op::MatMul { m, k: d, n: d }, vec![y, weights]);
+    p.outputs = vec![x, q, out, y];
+    p.output_shapes = vec![vec![m, d]; 4];
+    p
+}
+
+#[test]
+fn row_compaction_guards_and_shaders() {
+    use super::super::{Kernel, runs};
+    use wgpu::naga::{front::wgsl, valid};
+    let count = |mut p: Plan| {
+        let schedule = runs::schedule(&p);
+        p.reuse();
+        runs::lower(&p.steps, &mut p.slots, schedule)
+            .iter()
+            .filter(|s| matches!(s.kernel, Kernel::Compact(_)))
+            .count()
+    };
+    let mut p = row_plan();
+    assert_eq!(count(p.clone()), 10);
+    let schedule = runs::schedule(&p);
+    p.reuse();
+    let storage = |p: &Plan| p.slots.iter().map(|s| s.size).sum::<usize>();
+    let original = storage(&p);
+    let commands = runs::lower(&p.steps, &mut p.slots, schedule);
+    assert_eq!(storage(&p), original + 3 * 384 + 2);
+    for s in &commands {
+        let (source, _) = s.kernel.generate();
+        let module =
+            wgsl::parse_str(&source).unwrap_or_else(|e| panic!("{}", e.emit_to_string(&source)));
+        valid::Validator::new(valid::ValidationFlags::all(), valid::Capabilities::empty())
+            .validate(&module)
+            .unwrap();
+    }
+    for (i, operand) in [(11, 1), (12, 3)] {
+        let mut p = row_plan();
+        let other = p.steps[i].src[operand];
+        p.steps[i].src[operand] = p.slots.len();
+        p.slots.push(p.slots[other].clone());
+        assert_eq!(count(p.clone()), 8);
+        // An expired temporary would alias unrelated data after arena reuse.
+        p.slots[other].initial = None;
+        assert!(runs::schedule(&p).is_none());
+    }
+    let mut p = row_plan();
+    // An unproved residual operand breaks the proof for its consumer.
+    let residual = p.steps.len() - 2;
+    p.steps[residual].src[1] = p.input;
+    assert_eq!(count(p), 9);
+}
+
+#[test]
+#[ignore = "requires a WGPU adapter"]
+fn row_compaction_on_wgpu() {
+    let p = row_plan();
+    let mut dense = p.clone();
+    // Remove only the unused leading attention to disable scheduling.
+    // Keep every operation contributing to an output identical, including
+    // the seed addition (x + 0 can change the sign of a negative zero).
+    dense.steps.remove(1);
+    let mut baseline = Wgpu.compile_imported(ImportedPlan(dense)).unwrap();
+    let mut compact = Wgpu.compile_imported(ImportedPlan(p)).unwrap();
+    for repeats in [true, false, true] {
+        let x: Vec<_> = (0..384 * 384)
+            .map(|i| {
+                let r = i / 384;
+                let col = i % 384;
+                let key = if repeats && r % 128 >= 33 { 0 } else { r };
+                ((key * 7 + col * 3 + key / 13) % 29) as f32 / 32. - 0.5
+            })
+            .collect();
+        let outputs = || {
+            (0..4)
+                .map(|_| Tensor {
+                    name: "test".into(),
+                    shape: vec![384, 384],
+                    data: vec![0.; x.len()],
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut expected = outputs();
+        let mut actual = outputs();
+        baseline.run(&x, &mut expected).unwrap();
+        compact.run(&x, &mut actual).unwrap();
+        for (lhs, rhs) in actual.iter().zip(&expected) {
+            for (a, b) in lhs.as_slice().iter().zip(rhs.as_slice()) {
+                assert_eq!(a.to_bits(), b.to_bits());
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires a WGPU adapter"]
+fn row_compaction_distinguishes_signed_zero_on_wgpu() {
+    // Read the integer map back directly. A later FP32 projection could
+    // erase the sign and hide an incorrectly merged pair of rows.
+    let (rows, t, heads, hidden) = (384, 128, 3, 4);
+    let len = 2 * rows + 2;
+    let mut pos = vec![0.; rows];
+    let mut bias = vec![0.; rows * heads * t];
+    pos[t + 29] = -0.;
+    bias[((2 * heads + 2) * t + 93) * t + t - 1] = -0.;
+    let slot = |size| Slot {
+        size,
+        initial: None,
+    };
+    let p = Plan {
+        slots: vec![
+            slot(rows * hidden),
+            Slot {
+                size: rows,
+                initial: Some(pos),
+            },
+            Slot {
+                size: bias.len(),
+                initial: Some(bias),
+            },
+            slot(rows),
+            slot(len),
+        ],
+        steps: vec![],
+        input: 0,
+        input_shape: vec![rows, hidden],
+        outputs: vec![4],
+        output_shapes: vec![vec![len]],
+    };
+    let commands = super::super::runs::map([0, 1, 2], 3, rows, t, heads, hidden);
+    let (adapter, device, queue) = Wgpu::open().unwrap();
+    let mut exec = Wgpu::portable(&p, &commands, adapter, device, queue).unwrap();
+    let mut out = Tensor {
+        name: "index".into(),
+        shape: vec![len],
+        data: vec![0.; len],
+    };
+    let mut data = vec![0.; rows * hidden];
+    data[15 * hidden + hidden - 1] = -0.;
+    exec.run(&data, std::slice::from_mut(&mut out)).unwrap();
+    let get = |i: usize| out.data[i].to_bits() as usize;
+    let starts = [0, 15, 16, 128, 157, 158, 256, 349, 350, rows];
+    assert_eq!(get(0), starts.len() - 1);
+    for (i, &start) in starts.iter().enumerate() {
+        assert_eq!(get(1 + i), start);
+    }
+    for (i, pair) in starts.windows(2).enumerate() {
+        for row in pair[0]..pair[1] {
+            assert_eq!(get(2 + rows + row), i);
+        }
+    }
+}

@@ -3,12 +3,46 @@
 mod attention;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 mod replay;
+mod runs;
 mod shader;
 use crate::{Result, backend::*, value::Tensor};
 use anyhow::{Context, ensure};
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use wgpu::{self as w, util::DeviceExt};
+
+// Bind shader-only work here so no other backend has to interpret it.
+// Standard dispatches borrow all bindings from the original plan.
+struct Command<'a> {
+    kernel: Kernel<'a>,
+    src: Cow<'a, [usize]>,
+    dst: usize,
+}
+
+enum Kernel<'a> {
+    Standard(&'a Step),
+    Compact(&'a Step),
+    RowStarts {
+        rows: usize,
+        tokens: usize,
+        heads: usize,
+        hidden: usize,
+    },
+    RowIndex {
+        rows: usize,
+    },
+}
+
+impl<'a> Command<'a> {
+    fn new(step: &'a Step) -> Self {
+        Self {
+            kernel: Kernel::Standard(step),
+            src: Cow::Borrowed(&step.src),
+            dst: step.dst,
+        }
+    }
+}
 
 pub struct Wgpu;
 struct Dispatch {
@@ -33,24 +67,30 @@ struct Runner {
 impl Backend for Wgpu {
     fn compile(&self, p: &Plan) -> Result<Box<dyn Executable>> {
         let (adapter, device, queue) = Self::open()?;
-        Self::portable(p, adapter, device, queue)
+        let commands: Vec<_> = p.steps.iter().map(Command::new).collect();
+        Self::portable(p, &commands, adapter, device, queue)
     }
 
     fn compile_imported(&self, mut plan: ImportedPlan) -> Result<Box<dyn Executable>> {
         rotary::fuse(&mut plan.0);
         crate::backend::attention::fuse(&mut plan.0);
         crate::backend::attention::fuse_transposed(&mut plan.0);
-        let plan = plan.finish()?;
+        // Prove row equivalence while every value still has a unique slot.
+        // Resolve its bindings only after the arena assigns physical slots.
+        let schedule = runs::schedule(&plan.0);
+        let mut plan = plan.finish()?;
+        let steps = std::mem::take(&mut plan.steps);
+        let commands = runs::lower(&steps, &mut plan.slots, schedule);
         let (adapter, device, queue) = Self::open()?;
         #[cfg(any(target_os = "linux", target_os = "windows"))]
-        let (mut plan, info) = (plan, adapter.get_info());
+        let info = adapter.get_info();
         #[cfg(any(target_os = "linux", target_os = "windows"))]
         if info.backend == w::Backend::Vulkan
-            && let Some(exec) = replay::compile(&mut plan, &device, &queue, &info.name)?
+            && let Some(exec) = replay::compile(&mut plan, &commands, &device, &queue, &info.name)?
         {
             return Ok(exec);
         }
-        Self::portable(&plan, adapter, device, queue)
+        Self::portable(&plan, &commands, adapter, device, queue)
     }
 }
 
@@ -99,6 +139,7 @@ impl Wgpu {
 
     fn portable(
         p: &Plan,
+        commands: &[Command<'_>],
         adapter: w::Adapter,
         device: w::Device,
         queue: w::Queue,
@@ -150,8 +191,8 @@ impl Wgpu {
         let (tx, rx) = sync_channel(2);
         let mut steps = Vec::new();
         let mut cache = HashMap::new();
-        for s in &p.steps {
-            let (source, grid) = shader::generate(s);
+        for s in commands {
+            let (source, grid) = s.kernel.generate();
             ensure!(
                 grid.iter()
                     .all(|&d| d > 0 && d <= limits.max_compute_workgroups_per_dimension),

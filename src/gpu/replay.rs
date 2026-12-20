@@ -1,7 +1,7 @@
 //! Vulkan replay for fixed WGPU plans. WGPU owns the device, queue and
 //! storage. Its HAL allows persistent staging maps. Vulkan lets us record
 //! a reusable command buffer, unlike the single-use WebGPU encoder.
-use super::{Executable, Plan, Result, Tensor, shader};
+use super::{Command, Executable, Plan, Result, Tensor};
 use anyhow::{Context, ensure};
 use ash::vk;
 use std::collections::HashMap;
@@ -153,11 +153,12 @@ impl Drop for Replay {
 
 pub(super) fn compile(
     p: &mut Plan,
+    commands: &[Command<'_>],
     device: &w::Device,
     queue: &w::Queue,
     name: &str,
 ) -> Result<Option<Box<dyn Executable>>> {
-    if p.steps.is_empty() {
+    if commands.is_empty() {
         return Ok(None);
     }
     let limits = device.limits();
@@ -282,7 +283,7 @@ pub(super) fn compile(
         _storage: storage,
         _queue: queue.clone(),
     };
-    replay.record(p, &ranges, family)?;
+    replay.record(p, commands, &ranges, family)?;
     Ok(Some(Box::new(Runner(Some(Box::new(replay))))))
 }
 
@@ -332,20 +333,30 @@ impl Replay {
         }
     }
 
-    fn record(&mut self, p: &Plan, ranges: &[vk::DescriptorBufferInfo], family: u32) -> Result<()> {
+    fn record(
+        &mut self,
+        p: &Plan,
+        commands: &[Command<'_>],
+        ranges: &[vk::DescriptorBufferInfo],
+        family: u32,
+    ) -> Result<()> {
         use vk::{AccessFlags as Access, PipelineStageFlags as Stage};
         let d = &self.raw;
-        let count = u32::try_from(p.steps.len())?;
-        // Up to four read-only inputs and one writable destination.
-        const BINDINGS: u32 = 5;
+        let count = u32::try_from(commands.len())?;
+        // A compacted attention dispatch also reads a row map.
+        let bindings_per_step = if commands.iter().any(|s| s.src.len() == 5) {
+            6
+        } else {
+            5
+        };
         let pool_sizes = [vk::DescriptorPoolSize::default()
             .ty(vk::DescriptorType::STORAGE_BUFFER)
             .descriptor_count(
                 count
-                    .checked_mul(BINDINGS)
+                    .checked_mul(bindings_per_step)
                     .context("descriptor count overflow")?,
             )];
-        let bindings: Vec<_> = (0..BINDINGS)
+        let bindings: Vec<_> = (0..bindings_per_step)
             .map(|i| {
                 vk::DescriptorSetLayoutBinding::default()
                     .binding(i)
@@ -415,14 +426,14 @@ impl Replay {
                 access,
             );
             let mut cache = HashMap::new();
-            let mut dispatches = Vec::with_capacity(p.steps.len());
-            for step in &p.steps {
+            let mut dispatches = Vec::with_capacity(commands.len());
+            for step in commands {
                 ensure!(
-                    (1..BINDINGS as usize).contains(&step.src.len())
+                    (1..bindings_per_step as usize).contains(&step.src.len())
                         && !step.src.contains(&step.dst),
                     "invalid shader arguments"
                 );
-                let (source, grid) = shader::generate(step);
+                let (source, grid) = step.kernel.generate();
                 ensure!(
                     grid.iter().all(|n| (1..=65535).contains(n)),
                     "invalid Vulkan grid"
@@ -448,7 +459,7 @@ impl Replay {
                 },
             )?;
             let mut accesses = Accesses::new(ranges.len());
-            for (step, (id, grid)) in p.steps.iter().zip(dispatches) {
+            for (step, (id, grid)) in commands.iter().zip(dispatches) {
                 let pipeline = self.pipelines[id];
                 let group = d.allocate_descriptor_sets(
                     &vk::DescriptorSetAllocateInfo::default()

@@ -49,6 +49,7 @@ pub(super) fn attention(
     kv_heads: usize,
     width: usize,
     scale: f32,
+    compact: bool,
 ) -> (String, [u32; 2]) {
     let (ty, cols, sum) = if width.is_multiple_of(4) {
         ("vec4<f32>", width / 4, "dot(acc,vec4<f32>(1.0))")
@@ -64,20 +65,50 @@ pub(super) fn attention(
     let scratch = if wide { lanes * 8 } else { lanes };
     let repeats = heads / kv_heads;
     let pitch = kv_heads * cols;
+    // Keep every key and value in its original place and visit in the
+    // original order. Only equal queries with equal biases share an output.
+    let (map, output, query_row, store) = if compact {
+        (
+            "@group(0) @binding(4) var<storage,read> runs:array<u32>;var<workgroup> total:u32;",
+            5,
+            format!(
+                "if(lane==0u){{total=runs[0];}}
+                let runCount=workgroupUniformLoad(&total);
+                let idx=tile/{strips}u/{heads}u;
+                if(idx>=runCount){{return;}}
+                let firstRow=runs[1u+idx];
+                let row=firstRow*{heads}u+tile/{strips}u%{heads}u;"
+            ),
+            format!(
+                "let endRow=runs[2u+idx];
+                for(var i=firstRow;i<endRow;i++){{
+                    dst[(i*{heads}u+head)*{cols}u+col]=out;
+                }}"
+            ),
+        )
+    } else {
+        (
+            "",
+            4,
+            format!("let row=tile/{strips}u;"),
+            "dst[qbase+col]=out;".to_owned(),
+        )
+    };
     let mut code = format!(
         "
     @group(0) @binding(0) var<storage,read> query:array<{ty}>;
     @group(0) @binding(1) var<storage,read> key:array<{ty}>;
     @group(0) @binding(2) var<storage,read> value:array<{ty}>;
     @group(0) @binding(3) var<storage,read> bias:array<f32>;
-    @group(0) @binding(4) var<storage,read_write> dst:array<{ty}>;
+    {map}
+    @group(0) @binding({output}) var<storage,read_write> dst:array<{ty}>;
     var<workgroup> scratch:array<f32,{scratch}>;
     var<workgroup> weights:array<f32,{lanes}>;
     @compute @workgroup_size({lanes})
     fn main(@builtin(workgroup_id) g:vec3<u32>, @builtin(local_invocation_index) lane:u32){{
         let tile=g.x+g.y*{gx}u;
         if(tile>={groups}u){{return;}}
-        let row=tile/{strips}u;
+        {query_row}
         let col=tile%{strips}u*{lanes}u+lane;
         let b=row/{heads}u/{tokens}u;
         let head=row%{heads}u;
@@ -156,7 +187,7 @@ pub(super) fn attention(
         }}
         workgroupBarrier();
     }}
-    if(col<{cols}u){{dst[qbase+col]=out;}}
+    if(col<{cols}u){{{store}}}
     }}"
     )
     .unwrap();

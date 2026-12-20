@@ -49,6 +49,33 @@ fn vector_operand(
     Some(("vec4<f32>", format!("{name}[i]")))
 }
 
+impl super::Kernel<'_> {
+    pub(super) fn generate(&self) -> (String, [u32; 2]) {
+        match *self {
+            Self::Standard(s) => generate(s),
+            Self::RowStarts {
+                rows,
+                tokens,
+                heads,
+                hidden,
+            } => super::runs::starts(rows, tokens, heads, hidden),
+            Self::RowIndex { rows } => super::runs::index(rows),
+            Self::Compact(s) => match s.op {
+                Op::MatMul { m, k, n } => matmul::projection(m, k, n, s.len, false, true).unwrap(),
+                Op::MultiHeadAttention {
+                    batch,
+                    tokens,
+                    heads,
+                    kv_heads,
+                    width,
+                    scale,
+                } => transformer::attention(batch, tokens, heads, kv_heads, width, scale, true),
+                _ => unreachable!("only projection and attention use the row map"),
+            },
+        }
+    }
+}
+
 pub(super) fn generate(s: &Step) -> (String, [u32; 2]) {
     if let Some(reduce) = reduction::parallel(s) {
         return reduce;
@@ -65,7 +92,7 @@ pub(super) fn generate(s: &Step) -> (String, [u32; 2]) {
         scale,
     } = s.op
     {
-        return transformer::attention(batch, tokens, heads, kv_heads, width, scale);
+        return transformer::attention(batch, tokens, heads, kv_heads, width, scale, false);
     }
     if let Op::Attention32 { tokens } = s.op {
         return attention32::shader(tokens, s.len);
