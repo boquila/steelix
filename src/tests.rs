@@ -502,23 +502,26 @@ fn run_hub_ops<B: Backend + 'static>(backend: impl Fn() -> B) {
     }
 
     let graph = model(
-        &[2, 16, 3, 7],
+        &[2, 32, 96, 115],
         vec![node("Conv", &["x", "w"], &["out"])],
-        vec![floats("w", &[24, 16, 1, 1], &[0.5; 24 * 16])],
+        vec![floats("w", &[24, 32, 1, 1], &[0.5; 24 * 32])],
         &["out"],
     );
     let mut s = Session::builder()
         .with_backend(backend())
         .commit_from_memory(&graph)
         .unwrap();
-    let x = Array4::from_shape_fn((2, 16, 3, 7), |(b, _, r, c)| {
-        (1 + b * 21 + r * 7 + c) as f32
+    let x = Array4::from_shape_fn((2, 32, 96, 115), |(b, _, r, c)| {
+        (1 + b * 96 * 115 + r * 115 + c) as f32
     });
     let out = s
         .run(inputs![TensorRef::from_array_view(x.view()).unwrap()])
         .unwrap();
     for (i, &v) in out[0].as_slice().iter().enumerate() {
-        assert_eq!(v, 8. * (1 + i / (24 * 21) * 21 + i % 21) as f32);
+        assert_eq!(
+            v,
+            16. * (1 + i / (24 * 96 * 115) * 96 * 115 + i % (96 * 115)) as f32
+        );
     }
 }
 impl Node {

@@ -221,7 +221,16 @@ fn conv(c: Conv, types: &mut [&str], count: &mut usize) -> String {
     }
     let channels = oc / v;
     *count /= v;
-    if c.groups == 1 && cin >= 16 && cin.is_multiple_of(4) && vector && oc >= 16 && ow >= 4 {
+    // A four-pixel tile reduces weight traffic but also reduces the number
+    // of parallel invocations. Keep a single pixel on smaller feature maps.
+    if *count >= 131072
+        && c.groups == 1
+        && cin >= 32
+        && cin.is_multiple_of(4)
+        && vector
+        && oc >= 16
+        && ow >= 4
+    {
         types[0] = "vec4<f32>";
         *count = oh * ow.div_ceil(4) * c.output[0] * channels;
         return tile(c);
