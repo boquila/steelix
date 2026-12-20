@@ -1,6 +1,7 @@
 //! Specialize constants and indexing at session creation. Vectorized
 //! convolutions share input fetches across adjacent output channels.
 use crate::backend::*;
+mod matmul;
 mod ops;
 use std::fmt::Write;
 
@@ -17,6 +18,11 @@ fn index(shape: &[usize], strides: &[usize]) -> String {
 }
 
 pub(super) fn generate(s: &Step) -> (String, [u32; 2]) {
+    if let Op::MatMul { m, k, n } = s.op
+        && let Some(dispatch) = matmul::tiled(m, k, n, s.len)
+    {
+        return dispatch;
+    }
     let mut count = s.len;
     let mut types = vec!["f32"; s.src.len() + 1];
     let body = match &s.op {

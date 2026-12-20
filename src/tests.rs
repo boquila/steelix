@@ -535,12 +535,25 @@ fn run_hub_ops<B: Backend + 'static>(backend: impl Fn() -> B) {
         assert!((v - x / (1. + (-x).exp())).abs() < 1e-5);
     }
 
-    for (m, k, n) in [(5, 3, 35), (5, 3, 64), (37, 128, 64), (32, 128, 4100)] {
-        let w: Vec<_> = (0..k * n).map(|i| (i % 7) as f32 / 8.).collect();
+    for (m, k, n, shared) in [
+        (5, 3, 35, true),
+        (5, 3, 64, true),
+        (37, 128, 64, true),
+        (32, 128, 4100, true),
+        (201, 144, 128, true),
+        (129, 128, 128, false),
+    ] {
+        let mut shape = vec![k as i64, n as i64];
+        if !shared {
+            shape.insert(0, 2);
+        }
+        let w: Vec<_> = (0..shape.iter().product::<i64>())
+            .map(|i| (i % 7) as f32 / 8.)
+            .collect();
         let graph = model(
             &[2, m as i64, k as i64],
             vec![node("MatMul", &["x", "w"], &["out"])],
-            vec![floats("w", &[k as i64, n as i64], &w)],
+            vec![floats("w", &shape, &w)],
             &["out"],
         );
         let mut s = Session::builder()
@@ -554,8 +567,9 @@ fn run_hub_ops<B: Backend + 'static>(backend: impl Fn() -> B) {
             .run(inputs![TensorRef::from_array_view(x.view()).unwrap()])
             .unwrap();
         for (i, &v) in out[0].as_slice().iter().enumerate() {
+            let base = if shared { 0 } else { i / (m * n) * k * n };
             let expected = (0..k)
-                .map(|j| ((i / n * k + j) % 17) as f32 * w[j * n + i % n])
+                .map(|j| ((i / n * k + j) % 17) as f32 * w[base + j * n + i % n])
                 .sum::<f32>();
             assert_eq!(v, expected);
         }
