@@ -77,6 +77,8 @@ def trial_row(record):
         a = r["allocation_counters"]
         for key in ["allocations", "reallocations", "deallocations", "bytes_allocated"]:
             row[f"rust_{key}_per_call"] = a[key] / count
+        if a.get("total_allocations") is not None:
+            row["total_allocations_per_call"] = a["total_allocations"] / count
         for flavor in ["cpu", "webgpu"]:
             before = (a["native_before"] or {}).get(flavor) or {}
             after = (a["native_after"] or {}).get(flavor) or {}
@@ -553,7 +555,7 @@ python tools/benchmark_performance.py
 | --- | --- |
 | Check outputs only | `python tools/benchmark_performance.py --probe` |
 | Redraw with Matplotlib | `python tools/benchmark_performance.py --render docs/performance-comparison.json` |
-| List losses, ties and unresolved comparisons | `python tools/performance_gate.py` exits nonzero until every applicable metric is better and the Hub checks pass. |
+| Check the live Hub model list, then list losses, ties and unresolved comparisons | `python tools/performance_gate.py` exits nonzero until every applicable metric is better and the Hub checks pass. |
 """
 
 

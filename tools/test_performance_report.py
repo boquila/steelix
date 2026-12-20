@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from performance_gate import matrix, outcome
+from performance_gate import audit, matrix, outcome
 from performance_report import (
     MODELS,
     STEM,
@@ -25,6 +25,18 @@ class ReportTests(unittest.TestCase):
     def setUpClass(cls):
         cls.raw = json.loads((DOCS / f"{STEM}.json").read_bytes())
         cls.trials = [t for model in cls.raw["models"] for t in model["trials"]]
+
+    def test_gate_requires_full_catalog_and_matching_binaries(self):
+        hub = json.loads((DOCS / "hub-results.json").read_bytes())
+        urls = [f"{name}.bq" for name in hub]
+        with self.assertRaises(ValueError):
+            list(audit(self.raw, hub, urls + ["missing.bq"]))
+        first = next(iter(hub.values()))
+        first["binaries"] = {}
+        first["steelix-cpu-1"]["outputs"] = []
+        gaps = list(audit(self.raw, hub, urls))
+        self.assertIn(("Hub", "benchmark executables", "different build"), gaps)
+        self.assertIn((next(iter(hub)), "Hub output check", "failed"), gaps)
 
     def test_strict_comparisons(self):
         self.assertEqual(outcome(1, 2), "steelix")

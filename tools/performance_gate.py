@@ -112,14 +112,21 @@ def chart(results, models, path):
     plt.close(fig)
 
 
-def audit(suite, hub):
-    from hub_report import BACKENDS, BATCHES, latency, matches
+def audit(suite, hub, urls):
+    from hub_report import BACKENDS, BATCHES, latency, matches, validate_coverage
     from performance_report import MODELS, summarize, trial_row
 
     if [m["model"] for m in suite["models"]] != list(MODELS) or not hub:
         raise ValueError("Incomplete comparison")
+    validate_coverage(hub, urls)
+    builds = suite["models"][0]["binaries"]
+    expected_binaries = {r: builds[r + "-timing"] for r in ("steelix", "ort")}
+    if any(v.get("binaries") != expected_binaries for v in hub.values()):
+        yield "Hub", "benchmark executables", "different build"
     results = []
     for data in suite["models"]:
+        if data["binaries"] != builds:
+            raise ValueError("Mixed benchmark executables")
         if data["methodology"]["batch_sizes"] != [1, 4]:
             raise ValueError("Missing benchmark batch")
         results.append((data, summarize(data, [trial_row(t) for t in data["trials"]])))
@@ -136,10 +143,23 @@ def audit(suite, hub):
         }
         if actual != expected:
             yield data["model"], "output check", "missing or failed"
+    labels = {
+        (
+            model["model"],
+            device,
+            batch,
+        ): f"{model['model']} {pair['steelix']['backend']} vs {pair['ort']['backend']} batch {batch}"
+        for model, groups in results
+        for device, batch, pair in groups
+    }
     for name, device, batch, scores in matrix(results):
         for key, status in scores.items():
             if status != "steelix":
-                yield f"{name} {device} batch {batch}", key, status
+                yield (
+                    labels[name, device, batch],
+                    key,
+                    status,
+                )
     # Binding activity cannot establish a win over a native allocator.
     for model, groups in results:
         for device, batch, pair in groups:
@@ -150,12 +170,16 @@ def audit(suite, hub):
             status = outcome(*totals)
             if status != "steelix":
                 yield (
-                    f"{model['model']} {device} batch {batch}",
+                    labels[model["model"], device, batch],
                     "total allocations",
                     status,
                 )
     for name, row in hub.items():
-        if not matches(row):
+        if not all(
+            row.get(f"steelix-{device}-{batch}", {}).get("outputs")
+            for device in BACKENDS
+            for batch in BATCHES
+        ) or not matches(row):
             yield name, "Hub output check", "failed"
         for batch in BATCHES:
             for device in BACKENDS:
@@ -166,15 +190,25 @@ def audit(suite, hub):
                     latency(row.get(f"steelix-{key}")), latency(row.get(f"ort-{key}"))
                 )
                 if status != "steelix":
-                    yield f"{name} {key}", "Hub latency", status
+                    baseline = row.get(f"ort-{key}", {})
+                    provider = (
+                        "CPU"
+                        if device == "cpu"
+                        else "WGPU (Vulkan) vs WebGPU"
+                        + (" + CPU" if baseline.get("cpu_fallback_allowed") else "")
+                    )
+                    yield f"{name} {provider} batch {batch}", "Hub latency", status
 
 
 if __name__ == "__main__":
+    from hub import catalog_urls
+
     docs = Path(__file__).resolve().parents[1] / "docs"
     failures = list(
         audit(
             json.loads((docs / "performance-comparison.json").read_bytes()),
             json.loads((docs / "hub-results.json").read_bytes()),
+            catalog_urls(),
         )
     )
     if failures:

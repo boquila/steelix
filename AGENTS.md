@@ -18,6 +18,7 @@ Use **Steelix** as the short name and **Steelix runtime** as the full name.
 - When the change is complete and tested, open a pull request targeting `main`.
 - Prefer independent reviews by multiple subagents before merging. Have each reviewer examine the PR separately, then address any confirmed issues.
 - Wait for all required CI checks on the latest PR commit to pass before merging. Report relevant local checks in the PR.
+- For [PR #2](https://github.com/boquila/steelix/pull/2), keep the PR in draft until Steelix beats ONNX Runtime on every metric. Run `python tools/performance_gate.py`. Any loss, tie or unresolved comparison blocks the merge.
 - Once the PR is ready, squash and merge it into `main`.
 
 ## Performance comparisons
