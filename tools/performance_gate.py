@@ -18,6 +18,9 @@ METRICS = {
     "p99_ms": "p99 ↓",
     "ram": "RAM ↓",
     "vram": "VRAM ↓",
+    "asan_requests_per_call": "Requests ↓",
+    "asan_frees_per_call": "Frees ↓",
+    "asan_requested_bytes_per_call": "Bytes ↓",
     "rust_allocations_per_call": "Allocs ↓",
     "rust_reallocations_per_call": "Resize ↓",
     "rust_deallocations_per_call": "Frees ↓",
@@ -67,7 +70,8 @@ def matrix(results):
                 if key == "vram" and device == "CPU":
                     continue
                 left, right = (
-                    p["alloc"] if key.startswith("rust_") else p for p in (a, b)
+                    p["alloc"] if key.startswith(("rust_", "asan_")) else p
+                    for p in (a, b)
                 )
                 scores[key] = outcome(
                     left.get(key), right.get(key), key == "samples_per_second"
@@ -75,16 +79,28 @@ def matrix(results):
             yield data["model"], device, batch, scores
 
 
+def batch_gains(results, models):
+    return {
+        (case.model, device, batch): outcome(*pair, higher=True)
+        for batch in (4, 8)
+        for case in batch_scaling.suite_scaling(results, models, batch)
+        for device, pair in [("CPU", case.cpu), ("GPU", case.wgpu)]
+    }
+
+
 def chart(results, models, path):
     from matplotlib import pyplot as plt
     from matplotlib.patches import Rectangle
 
     rows = list(matrix(results))
+    gains = batch_gains(results, models)
+    columns = list(METRICS.items())
+    columns.insert(1, ("batch_gain", "Gain ↑"))
     api, baseline, fallback = latency_plot.gpu_backends(results, models)
-    fig, ax = plt.subplots(figsize=(14.8, 2.1 + 0.38 * len(rows)))
+    fig, ax = plt.subplots(figsize=(18, 2.35 + 0.38 * len(rows)))
     left = -6
-    ax.set_xlim(left - 0.1, len(METRICS))
-    ax.set_ylim(len(rows) + (1.7 if fallback else 0.95), -3.3)
+    ax.set_xlim(left - 0.1, len(columns))
+    ax.set_ylim(len(rows) + (1.7 if fallback else 0.95), -4)
     ax.axis("off")
 
     def label(x, y, t, left=False, size=9, bold=False):
@@ -99,15 +115,19 @@ def chart(results, models, path):
             weight="bold" if bold else "normal",
         )
 
-    label(left, -2.8, "Which runtime leads?", True, 16, True)
+    label(left, -3.5, "Which runtime leads?", True, 16, True)
     label(
         left,
-        -1.85,
-        "S = Steelix    ·    O = ONNX Runtime    ·    = tie    ·    ? missing    ·    ↑ higher wins    ·    ↓ lower wins    ·    Last four columns count Rust only",
+        -2.55,
+        "S = Steelix    ·    O = ONNX Runtime    ·    = tie    ·    ? missing    ·    ↑ higher wins    ·    ↓ lower wins    ·    Gain = throughput relative to batch 1",
         True,
         10,
     )
-    for j, title in enumerate(METRICS.values()):
+    label(11.5, -1.68, "ASan heap", size=9, bold=True)
+    label(15, -1.68, "Rust only", size=9, bold=True)
+    for x in (10, 13):
+        ax.axvline(x, color="white", linewidth=3)
+    for j, (_, title) in enumerate(columns):
         label(j + 0.5, -0.75, title.replace(" ", "\n"), size=8.5, bold=True)
     colors = {
         "steelix": ("#bcf4d0", "S"),
@@ -120,7 +140,9 @@ def chart(results, models, path):
             label(left, i + 0.5, models[name][0], True, 10, True)
         label(-2.05, i + 0.5, "CPU" if device == "CPU" else "WGPU*", True)
         label(-0.72, i + 0.5, f"B{batch}")
-        for j, key in enumerate(METRICS):
+        if batch != 1:
+            scores["batch_gain"] = gains[models[name][0], device, batch]
+        for j, (key, _) in enumerate(columns):
             if key not in scores:
                 continue
             color, symbol = colors[scores[key]]
@@ -185,6 +207,7 @@ def audit(suite, hub, urls):
                     "external_sha256": GEMMA_FILES["model.onnx_data"]["sha256"],
                     "tokenizer_sha256": GEMMA_FILES["tokenizer.json"]["sha256"],
                     "samples": list(PASSAGES)[:batch],
+                    "tokens_per_passage": [63, 43, 77, 42, 62, 44, 90, 37][:batch],
                     "input_sha256": TEXT_HASHES[batch],
                     "shape": [batch, 128],
                     "inputs": ["input_ids", "attention_mask"],
@@ -249,7 +272,7 @@ def audit(suite, hub, urls):
         for model, groups in results
         for device, batch, pair in groups
         for key in METRICS
-        if key.startswith("rust_")
+        if key.startswith(("rust_", "asan_"))
         and all(v["alloc"].get(key) == 0 for v in pair.values())
     }
     for name, device, batch, scores in matrix(results):
@@ -281,20 +304,6 @@ def audit(suite, hub, urls):
                         "throughput gain",
                         status,
                     )
-    # Binding activity cannot establish a win over a native allocator.
-    for model, groups in results:
-        for device, batch, pair in groups:
-            totals = [
-                pair[rt]["alloc"].get("total_allocations_per_call")
-                for rt in ("steelix", "ort")
-            ]
-            status = outcome(*totals)
-            if status != "steelix":
-                yield (
-                    labels[model["model"], device, batch],
-                    "total allocations",
-                    status,
-                )
     for name, row in hub.items():
         for runtime, label in (("steelix", "Study"), ("ort", "ORT")):
             check = output_status(name, row, runtime)

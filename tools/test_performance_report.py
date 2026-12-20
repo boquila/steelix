@@ -9,7 +9,7 @@ from pathlib import Path
 from statistics import median
 from unittest.mock import patch
 
-from performance_gate import audit, matrix, outcome
+from performance_gate import audit, batch_gains, matrix, outcome
 from performance_gate import chart as metric_chart
 from performance_report import (
     MODELS,
@@ -150,6 +150,26 @@ class ReportTests(unittest.TestCase):
                 list(audit(suite, hub, [f"{n}.onnx" for n in hub])),
             )
 
+    def test_heap_counts_require_a_distinct_verified_build(self):
+        for model in self.raw["models"]:
+            for trial in model["trials"]:
+                if trial["mode"] == "allocations":
+                    self.assertIn("heap", trial["allocation_counters"])
+                    self.assertEqual(
+                        trial["allocation_counters"]["heap"]["runtime_sha256"],
+                        model["binaries"]["msvc-asan"],
+                    )
+        for bad in ("runtime_sha256", "binary"):
+            model = deepcopy(self.raw["models"][0])
+            t = next(t for t in model["trials"] if t["mode"] == "allocations")
+            if bad == "binary":
+                rt = t["runtime"]
+                model["binaries"][rt + "-heap"] = model["binaries"][rt + "-timing"]
+            else:
+                t["allocation_counters"]["heap"][bad] = "changed"
+            with self.assertRaisesRegex(ValueError, "heap build"):
+                summarize(model, [trial_row(t) for t in model["trials"]])
+
     def test_strict_comparisons(self):
         self.assertEqual(outcome(1, 2), "steelix")
         self.assertEqual(outcome(1, 2, higher=True), "ort")
@@ -159,8 +179,27 @@ class ReportTests(unittest.TestCase):
         for model in self.raw["models"]:
             groups = summarize(model, [trial_row(t) for t in model["trials"]])
             for _, device, _, scores in matrix([(model, groups)]):
-                self.assertEqual(len(scores), 12 if device == "CPU" else 13)
+                self.assertEqual(len(scores), 15 if device == "CPU" else 16)
                 self.assertEqual("vram" in scores, device != "CPU")
+
+    def test_rate_and_batch_gain_have_independent_winners(self):
+        results = [
+            (m, summarize(m, list(map(trial_row, m["trials"]))))
+            for m in self.raw["models"]
+        ]
+        for _, groups in results:
+            for _, batch, pair in groups:
+                pair["steelix"]["samples_per_second"] = 10
+                pair["ort"]["samples_per_second"] = batch
+        self.assertEqual(set(batch_gains(results, MODELS).values()), {"ort"})
+        self.assertIn("ONNX Runtime gained more", document(results))
+        for _, _, _, scores in matrix(results):
+            self.assertEqual(scores["samples_per_second"], "steelix")
+        for _, groups in results:
+            for _, batch, pair in groups:
+                pair["steelix"]["samples_per_second"] = 10 * batch
+        self.assertEqual(set(batch_gains(results, MODELS).values()), {"tie"})
+        self.assertNotIn("ONNX Runtime gained more", document(results))
 
     def test_nearest_rank(self):
         self.assertEqual(percentile(range(1, 201), 95), 190)
@@ -307,6 +346,64 @@ class ReportTests(unittest.TestCase):
         row = trial_row(dict(record, allocation_counters=counters))
         self.assertNotIn("ort_webgpu_NumAllocs_per_call", row)
 
+    def test_heap_census_requires_matching_controls_and_run_count(self):
+        import heap_counts
+
+        record = next(t for t in self.trials if t["mode"] == "allocations")
+        sample = dict(
+            collector=heap_counts.COLLECTOR,
+            controls=heap_counts.CONTROLS,
+            runs=100,
+            requests=20,
+            frees=17,
+            bytes=4500,
+            rust_requests=5,
+            rust_frees=3,
+        )
+
+        def row(heap):
+            a = dict(record["allocation_counters"], heap=heap)
+            return trial_row(dict(record, allocation_counters=a))
+
+        self.assertNotIn("asan_requests_per_call", row(None))
+        self.assertEqual(row(sample)["asan_requests_per_call"], 0.2)
+        self.assertEqual(row(sample)["asan_frees_per_call"], 0.17)
+        self.assertEqual(row(sample)["asan_requested_bytes_per_call"], 45)
+        for change in (
+            dict(collector="unknown"),
+            dict(runs=99),
+            dict(controls={}),
+            dict(controls=dict(heap_counts.CONTROLS, private=[0, 0, 0])),
+            dict(bytes=-1),
+            dict(requests=4),
+            dict(frees=2),
+            dict(bytes=1.5),
+            dict(rust_requests=False),
+            dict(requests=0, rust_requests=0),
+        ):
+            with self.assertRaisesRegex(ValueError, "heap calibration"):
+                row(dict(sample, **change))
+
+    def test_missing_heap_evidence_blocks_a_win(self):
+        suite = deepcopy(self.raw)
+        hub = json.loads((DOCS / "hub-results.json").read_bytes())
+        urls = [f"{name}.onnx" for name in hub]
+        model = suite["models"][0]
+        record = next(
+            t
+            for t in model["trials"]
+            if t["mode"] == "allocations" and t["batch"] == 1 and t["backend"] == "cpu"
+        )
+        record["allocation_counters"].pop("heap", None)
+        self.assertIn(
+            (
+                f"{model['model']} CPU vs CPU batch 1",
+                "asan_requests_per_call",
+                "missing",
+            ),
+            list(audit(suite, hub, urls)),
+        )
+
     def test_unverified_allocation_total_is_rejected(self):
         record = next(t for t in self.trials if t["mode"] == "allocations")
         counters = dict(record["allocation_counters"], total_allocations=0)
@@ -451,6 +548,14 @@ class ReportTests(unittest.TestCase):
         for metric, fields in [
             ("memory", ("ram", "vram")),
             (
+                "heap",
+                (
+                    "asan_requests_per_call",
+                    "asan_frees_per_call",
+                    "asan_requested_bytes_per_call",
+                ),
+            ),
+            (
                 "allocations",
                 tuple(
                     f"rust_{k}_per_call"
@@ -511,9 +616,12 @@ class ReportTests(unittest.TestCase):
                                     )
                                 else:
                                     values.append(row["alloc"].get(field))
-                if all(v == 0 for v in values):
+                if len(chart.axes) < len(fields) and all(v == 0 for v in values):
                     label = {
                         "outside": "values outside tolerance",
+                        "asan_requests_per_call": "requests including resizes",
+                        "asan_frees_per_call": "frees",
+                        "asan_requested_bytes_per_call": "bytes requested",
                         "rust_reallocations_per_call": "resizes",
                         "ort_cpu_backing_allocations_per_call": "new backing allocations",
                     }[field]
@@ -532,6 +640,16 @@ class ReportTests(unittest.TestCase):
                 self.assertEqual(
                     sum(t.get_text() == "—" for t in ax.texts), values.count(None)
                 )
+                if metric == "heap":
+                    from matplotlib.text import Annotation
+
+                    self.assertEqual(
+                        [t.get_text() for t in ax.texts if isinstance(t, Annotation)],
+                        [
+                            "—" if v is None else f"{v:,.2f}".rstrip("0").rstrip(".")
+                            for v in values
+                        ],
+                    )
             self.assertIsNone(next(axes, None))
 
     def test_ort_backing_requests_include_reserves_and_regions_freed(self):
@@ -587,6 +705,7 @@ class ReportTests(unittest.TestCase):
                     "by-metric",
                     "memory",
                     "allocations",
+                    "heap",
                     "arena",
                     "accuracy",
                 )

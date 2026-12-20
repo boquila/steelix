@@ -6,6 +6,7 @@ from math import ceil
 from statistics import median
 
 import batch_scaling
+import heap_counts
 import latency_plot
 import performance_gate
 
@@ -94,6 +95,7 @@ def trial_row(record):
         a = r["allocation_counters"]
         for key in ["allocations", "reallocations", "deallocations", "bytes_allocated"]:
             row[f"rust_{key}_per_call"] = a[key] / count
+        row.update(heap_counts.counts(a.get("heap"), count))
         if a.get("total_allocations") is not None:
             # Neither the Rust allocator nor ORT arena statistics cover all
             # native code. An unverified total cannot stand in for a collector.
@@ -143,6 +145,25 @@ def summarize(data, rows):
     for trial in trials:
         backend = trial["backend"]
         device = "CPU" if backend == "cpu" else data["host"][trial["runtime"] + "_gpu"]
+        if (trial["allocation_counters"] or {}).get("heap") is not None:
+            hashes = data.get("binaries", {})
+            keys = ("msvc-asan", trial["runtime"] + "-heap")
+            if (
+                trial["mode"] != "allocations"
+                or trial["allocation_counters"]["heap"].get("runtime_sha256")
+                != hashes.get("msvc-asan")
+                or any(
+                    len(hashes.get(key, "")) != 64
+                    or any(c not in "0123456789abcdef" for c in hashes[key])
+                    for key in keys
+                )
+                or hashes.get(trial["runtime"] + "-heap")
+                in {
+                    hashes.get(trial["runtime"] + "-" + k)
+                    for k in ("timing", "allocations")
+                }
+            ):
+                raise ValueError("Missing or invalid Windows heap build")
         if trial["model"] != data["model"] or trial["device"] != device:
             raise ValueError("Trial model or device changed")
         if trial["cpu_fallback_allowed"] and (trial["runtime"], backend) != (
@@ -406,6 +427,18 @@ def plots(results, assets):
     chart(
         results,
         [
+            ("asan_requests_per_call", "Requests including resizes", ",.2f"),
+            ("asan_frees_per_call", "Frees", ",.2f"),
+            ("asan_requested_bytes_per_call", "Bytes requested", ",.2f"),
+        ],
+        "Heap events seen by ASan per call  ↓  Lower is better",
+        "Rust and native calls observed by Microsoft AddressSanitizer    ·    "
+        "Excludes kernel and device memory    ·    Upper row = Steelix    ·    — unavailable",
+        assets / "performance-heap.png",
+    )
+    chart(
+        results,
+        [
             (f"rust_{key}_per_call", label, ",.2f")
             for key, label in [
                 ("allocations", "Allocations"),
@@ -483,9 +516,26 @@ def document(results):
         if all(not c["outputs"][1]["outside_tolerance"] for c in text):
             note += " Every sentence embedding passed."
     comparisons = [pair for _, groups in results for _, _, pair in groups]
+    coverage = sum(
+        "asan_requests_per_call" in p["alloc"]
+        for pair in comparisons
+        for p in pair.values()
+    )
+    heap_note = (
+        "AddressSanitizer (ASan) observes Rust and native Windows heap requests. "
+        "Zero means no events observed in 100 calls. Custom allocators, driver activity and device memory may be outside its scope."
+        if coverage
+        else "Windows heap counts are unavailable for this run."
+    )
     wins = sum(
         pair["steelix"]["samples_per_second"] > pair["ort"]["samples_per_second"]
         for pair in comparisons
+    )
+    gains = performance_gate.batch_gains(results, MODELS)
+    scaling = (
+        " ONNX Runtime gained more from [batching](#batching) in some cases."
+        if "ort" in gains.values()
+        else ""
     )
     accuracy = (
         f"{passed}/{len(checked)} runs passed the per-value check on all outputs."
@@ -502,7 +552,7 @@ def document(results):
 
 **Steelix had higher median throughput in {wins}/{len(comparisons)} comparisons.** {accuracy}{note}
 
-Both runtimes used the same files, inputs and PC. A batch groups multiple inputs into one call.
+Both runtimes used the same files, inputs and PC. A batch groups multiple inputs into one call.{scaling}
 
 Both runtimes ran on CPU. The second comparison pairs Steelix {api} with ONNX Runtime {baseline}.{f" {fallback}" if fallback else ""}
 
@@ -530,14 +580,16 @@ Both runtimes ran on CPU. The second comparison pairs Steelix {api} with ONNX Ru
 
 ## All metrics
 
-**Allocation counts cover different scopes.** The Rust counters miss ONNX Runtime’s native code and both runtimes’ driver activity. Total allocation counts remain unknown.
+{heap_note} Rust and ASan counts overlap.
 
 ![Which runtime leads in each case, including ties and missing data](assets/performance-by-metric.png)
 
 [Trials (CSV)](performance-comparison.csv) · [Raw timings, counters and output errors (JSON)](performance-comparison.json) · [Reproduce](#reproduce)
 
 <details>
-<summary>Allocations and memory reuse</summary>
+<summary>Heap allocations and memory reuse</summary>
+
+![Windows heap requests, including resizes, frees and requested bytes per call](assets/performance-heap.png)
 
 ![Rust heap requests, resizes, frees and bytes per call](assets/performance-allocations.png)
 
@@ -575,8 +627,9 @@ Both runtimes ran on CPU. The second comparison pairs Steelix {api} with ONNX Ru
 | Startup | Model read, session and device setup. Both runtimes use the same isolated NVIDIA shader cache, primed by accuracy runs. Warm result is the median after {m["warmup"]} warm-up calls. |
 | RAM | Windows peak working set including startup. Separate pass with 40 calls after warm-up. |
 | VRAM | Process-local video memory across adapters via DXGI. Sampling every 5 ms can miss short peaks. |
+| Windows heap | Separate [MSVC AddressSanitizer](https://learn.microsoft.com/en-us/cpp/sanitizers/asan-runtime) build, all threads. Each resize counts as a request and a free. Controls check Rust, C, process and private heaps before each run. |
 | Rust allocations | Separate build, all threads. 0.01 means one request in 100 calls. Steelix WGPU replays recorded Vulkan commands. |
-| ONNX Runtime pool | `AllocatorGetStats` counts CPU pool requests. [New backing allocations](https://github.com/microsoft/onnxruntime/blob/402979a/onnxruntime/core/framework/bfc_arena.cc) sum changes in reserves, extensions and shrinkages. [WebGPU counts live buffers](https://github.com/microsoft/onnxruntime/blob/402979a/onnxruntime/core/providers/webgpu/allocator.cc#L47-L72). Total process allocations are unavailable. |
+| ONNX Runtime pool | `AllocatorGetStats` counts CPU pool requests. [New backing allocations](https://github.com/microsoft/onnxruntime/blob/402979a/onnxruntime/core/framework/bfc_arena.cc) sum changes in reserves, extensions and shrinkages. [WebGPU counts live buffers](https://github.com/microsoft/onnxruntime/blob/402979a/onnxruntime/core/providers/webgpu/allocator.cc#L47-L72). Pool requests can reuse storage. Growing the pool may allocate more memory. |
 
 </details>
 
@@ -585,6 +638,7 @@ Both runtimes ran on CPU. The second comparison pairs Steelix {api} with ONNX Ru
 | Required | Source |
 | --- | --- |
 | Tools | Rust, Python 3.11+, FFmpeg and ONNX Runtime with WebGPU |
+| Windows heap counts | Install the MSVC AddressSanitizer component for x64. Without it the report shows missing values. |
 | Suite assets | `tools/study.py --suite` prepares DINOv3, Perch v2 and media in `target/study/`, and EmbeddingGemma in `target/suite/embeddinggemma-300m/`. |
 | [EmbeddingGemma 300M](https://huggingface.co/onnx-community/embeddinggemma-300m-ONNX) | Pinned FP32 graph `onnx/model.onnx`, external weights `onnx/model.onnx_data` and tokenizer. |
 | YOLO26n-seg | [Weights](https://github.com/ultralytics/assets/releases/download/v8.4.0/yolo26n-seg.pt) in `target/suite/`. Export with Ultralytics 8.4.90 and ONNX Slim 0.1.94. |

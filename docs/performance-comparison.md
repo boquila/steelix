@@ -2,7 +2,7 @@
 
 **Steelix had higher median throughput in 24/24 comparisons.** All image, audio and sentence outputs passed the per-value check. Some EmbeddingGemma token values differed in both runtimes.
 
-Both runtimes used the same files, inputs and PC. A batch groups multiple inputs into one call.
+Both runtimes used the same files, inputs and PC. A batch groups multiple inputs into one call. ONNX Runtime gained more from [batching](#batching) in some cases.
 
 Both runtimes ran on CPU. The second comparison pairs Steelix WGPU (Vulkan HAL) with ONNX Runtime WebGPU. ONNX Runtime allows WebGPU + CPU for DINOv3 ViT-S/16, EmbeddingGemma 300M. Steelix reads token embeddings on CPU.
 
@@ -30,14 +30,16 @@ Both runtimes ran on CPU. The second comparison pairs Steelix WGPU (Vulkan HAL) 
 
 ## All metrics
 
-**Allocation counts cover different scopes.** The Rust counters miss ONNX Runtime’s native code and both runtimes’ driver activity. Total allocation counts remain unknown.
+AddressSanitizer (ASan) observes Rust and native Windows heap requests. Zero means no events observed in 100 calls. Custom allocators, driver activity and device memory may be outside its scope. Rust and ASan counts overlap.
 
 ![Which runtime leads in each case, including ties and missing data](assets/performance-by-metric.png)
 
 [Trials (CSV)](performance-comparison.csv) · [Raw timings, counters and output errors (JSON)](performance-comparison.json) · [Reproduce](#reproduce)
 
 <details>
-<summary>Allocations and memory reuse</summary>
+<summary>Heap allocations and memory reuse</summary>
+
+![Windows heap requests, including resizes, frees and requested bytes per call](assets/performance-heap.png)
 
 ![Rust heap requests, resizes, frees and bytes per call](assets/performance-allocations.png)
 
@@ -58,7 +60,7 @@ Both runtimes ran on CPU. The second comparison pairs Steelix WGPU (Vulkan HAL) 
 | Setting | Details |
 | --- | --- |
 | System | AMD Ryzen 9 9950X3D 16-Core Processor · 8 threads · Windows-11-10.0.26300-SP0 |
-| Steelix [`35abf5d`](https://github.com/boquila/steelix/commit/35abf5d6d7a2b9a23895302650ced04a39c1869b) | WGPU · NVIDIA GeForce RTX 5080 (Vulkan HAL) |
+| Steelix [`b26d287`](https://github.com/boquila/steelix/commit/b26d2872a15d037c4cfed1e84f3ca958d1dc3ac3) | WGPU · NVIDIA GeForce RTX 5080 (Vulkan HAL) |
 | ONNX Runtime `rel-1.31.0` | WebGPU · NVIDIA GeForce RTX 5080 · graphics API unreported. |
 | Batch setup | Steelix fixes input dimensions at load time. ONNX Runtime uses the original dynamic dimensions for DINOv3, Perch and EmbeddingGemma. |
 | YOLO26n-seg | 640 × 640 RGB. Dense detections and mask prototypes, before ranking. Batches 4 and 8 use temporary copies with updated batch dimensions, reshape and resize constants. |
@@ -75,8 +77,9 @@ Both runtimes ran on CPU. The second comparison pairs Steelix WGPU (Vulkan HAL) 
 | Startup | Model read, session and device setup. Both runtimes use the same isolated NVIDIA shader cache, primed by accuracy runs. Warm result is the median after 10 warm-up calls. |
 | RAM | Windows peak working set including startup. Separate pass with 40 calls after warm-up. |
 | VRAM | Process-local video memory across adapters via DXGI. Sampling every 5 ms can miss short peaks. |
+| Windows heap | Separate [MSVC AddressSanitizer](https://learn.microsoft.com/en-us/cpp/sanitizers/asan-runtime) build, all threads. Each resize counts as a request and a free. Controls check Rust, C, process and private heaps before each run. |
 | Rust allocations | Separate build, all threads. 0.01 means one request in 100 calls. Steelix WGPU replays recorded Vulkan commands. |
-| ONNX Runtime pool | `AllocatorGetStats` counts CPU pool requests. [New backing allocations](https://github.com/microsoft/onnxruntime/blob/402979a/onnxruntime/core/framework/bfc_arena.cc) sum changes in reserves, extensions and shrinkages. [WebGPU counts live buffers](https://github.com/microsoft/onnxruntime/blob/402979a/onnxruntime/core/providers/webgpu/allocator.cc#L47-L72). Total process allocations are unavailable. |
+| ONNX Runtime pool | `AllocatorGetStats` counts CPU pool requests. [New backing allocations](https://github.com/microsoft/onnxruntime/blob/402979a/onnxruntime/core/framework/bfc_arena.cc) sum changes in reserves, extensions and shrinkages. [WebGPU counts live buffers](https://github.com/microsoft/onnxruntime/blob/402979a/onnxruntime/core/providers/webgpu/allocator.cc#L47-L72). Pool requests can reuse storage. Growing the pool may allocate more memory. |
 
 </details>
 
@@ -85,6 +88,7 @@ Both runtimes ran on CPU. The second comparison pairs Steelix WGPU (Vulkan HAL) 
 | Required | Source |
 | --- | --- |
 | Tools | Rust, Python 3.11+, FFmpeg and ONNX Runtime with WebGPU |
+| Windows heap counts | Install the MSVC AddressSanitizer component for x64. Without it the report shows missing values. |
 | Suite assets | `tools/study.py --suite` prepares DINOv3, Perch v2 and media in `target/study/`, and EmbeddingGemma in `target/suite/embeddinggemma-300m/`. |
 | [EmbeddingGemma 300M](https://huggingface.co/onnx-community/embeddinggemma-300m-ONNX) | Pinned FP32 graph `onnx/model.onnx`, external weights `onnx/model.onnx_data` and tokenizer. |
 | YOLO26n-seg | [Weights](https://github.com/ultralytics/assets/releases/download/v8.4.0/yolo26n-seg.pt) in `target/suite/`. Export with Ultralytics 8.4.90 and ONNX Slim 0.1.94. |
