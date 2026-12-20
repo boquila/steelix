@@ -39,7 +39,8 @@ impl Backend for Wgpu {
     fn compile_imported(&self, mut plan: ImportedPlan) -> Result<Box<dyn Executable>> {
         rotary::fuse(&mut plan.0);
         crate::backend::attention::fuse(&mut plan.0);
-        let plan = plan.finish();
+        crate::backend::attention::fuse_transposed(&mut plan.0);
+        let plan = plan.finish()?;
         let (adapter, device, queue) = Self::open()?;
         #[cfg(any(target_os = "linux", target_os = "windows"))]
         let (mut plan, info) = (plan, adapter.get_info());

@@ -7,6 +7,8 @@ pub(crate) mod attention;
 #[cfg(any(target_arch = "x86_64", feature = "wgpu"))]
 pub(crate) mod rotary;
 
+pub(crate) const MAX_ELEMENTS: usize = 1 << 28;
+
 /// A plan constructed and shape-checked by the ONNX importer. User-built
 /// plans always go through the public, validated backend entry points.
 #[doc(hidden)]
@@ -14,16 +16,22 @@ pub struct ImportedPlan(pub(crate) Plan);
 
 impl ImportedPlan {
     // Each backend can finish fusing operations before temporary buffers alias.
-    pub(crate) fn finish(mut self) -> Plan {
+    pub(crate) fn finish(mut self) -> Result<Plan> {
         self.0.reuse();
-        self.0
+        // Only live buffers need storage. In particular, fused attention
+        // does not materialize its quadratic matrix of probabilities.
+        anyhow::ensure!(
+            self.0.slots.iter().all(|s| s.size <= MAX_ELEMENTS),
+            "tensor exceeds storage limit"
+        );
+        Ok(self.0)
     }
 }
 
 pub trait Backend {
     #[doc(hidden)]
     fn compile_imported(&self, plan: ImportedPlan) -> Result<Box<dyn Executable>> {
-        self.compile_owned(plan.finish())
+        self.compile_owned(plan.finish()?)
     }
 
     fn compile(&self, plan: &Plan) -> Result<Box<dyn Executable>>;
@@ -240,8 +248,8 @@ pub enum Op {
         tokens: usize,
         scale: f32,
     },
-    /// Internal CPU kernel for attention with 32 channels per head.
-    #[cfg(target_arch = "x86_64")]
+    /// Attention with 32 channels per head, producing transposed values.
+    #[cfg(any(target_arch = "x86_64", feature = "wgpu"))]
     #[doc(hidden)]
     #[non_exhaustive]
     Attention32 {

@@ -335,3 +335,98 @@ fn adjacent_wide_projections_pool_separately_on_wgpu() {
         &expected,
     );
 }
+
+#[test]
+fn attention32_shaders_validate() {
+    use wgpu::naga::{front::wgsl, valid};
+    for t in (32..=1024).step_by(32) {
+        let heads = if t == 32 { 8192 } else { 3 };
+        let (source, grid) = super::generate(&Step {
+            op: Op::Attention32 { tokens: t },
+            src: vec![0, 1, 2, 3],
+            dst: 4,
+            len: heads * t * 32,
+        });
+        let groups = heads * t / 4;
+        let gx = groups.min(65535);
+        assert_eq!(grid, [gx as u32, groups.div_ceil(gx) as u32]);
+        let module =
+            wgsl::parse_str(&source).unwrap_or_else(|e| panic!("{}", e.emit_to_string(&source)));
+        valid::Validator::new(valid::ValidationFlags::all(), valid::Capabilities::empty())
+            .validate(&module)
+            .unwrap();
+    }
+}
+
+#[test]
+#[ignore = "requires a WGPU adapter"]
+fn attention32_on_wgpu() {
+    for (t, factor) in [(32, 0f32), (96, -0.25), (160, 0.125), (1024, 0.25)] {
+        let len = 2 * t * 32;
+        // Repeat query rows to keep the independent scalar reference cheap.
+        // Distinct heads, channels and keys catch output layout mistakes.
+        const PERIOD: usize = 13;
+        let data = |n: usize, seed: usize| {
+            (0..n)
+                .map(|i| ((i * seed + i / 11) % 113) as f32 / 64. - 0.75)
+                .collect::<Vec<_>>()
+        };
+        let mut q = data(len, 17);
+        let mut k = data(len, 31);
+        let v = data(len, 47);
+        let mut expected = vec![0.; len];
+        for h in 0..2 {
+            let base = h * t * 32;
+            for r in PERIOD..t {
+                q.copy_within(
+                    base + (r % PERIOD) * 32..base + (r % PERIOD + 1) * 32,
+                    base + r * 32,
+                );
+            }
+            k[base + t - 1] = 16.;
+            let mut scores = vec![0.; t];
+            for r in 0..PERIOD {
+                for (j, p) in scores.iter_mut().enumerate() {
+                    let mut dot = 0.;
+                    for d in 0..32 {
+                        dot = q[base + r * 32 + d].mul_add(k[base + d * t + j], dot);
+                    }
+                    *p = dot * factor;
+                }
+                let peak = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                scores.iter_mut().for_each(|p| *p = (*p - peak).exp());
+                let sum = scores.iter().sum::<f32>();
+                for d in 0..32 {
+                    let start = base + d * t;
+                    let mut value = 0.;
+                    for (j, p) in scores.iter().enumerate() {
+                        value = v[start + j].mul_add(*p / sum, value);
+                    }
+                    for row in (r..t).step_by(PERIOD) {
+                        expected[start + row] = value;
+                    }
+                }
+            }
+        }
+        check(
+            Op::Attention32 { tokens: t },
+            &[&q, &k, &v, &[factor]],
+            &expected,
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires a WGPU adapter"]
+fn short_projection_tiles_do_not_cross_batch_edges() {
+    // The final tile has a single valid row in each matrix.
+    let (m, k, n) = (129, 384, 256);
+    let x: Vec<_> = (0..2 * m * k).map(|i| (i / k) as f32).collect();
+    let w: Vec<_> = (0..2 * k * n)
+        .map(|i| if i < k * n { 1. } else { -2. })
+        .collect();
+    let expected: Vec<_> = (0..2 * m * n)
+        .map(|i| (i / n * k) as f32 * if i < m * n { 1. } else { -2. })
+        .collect();
+    check(Op::MatMul { m, k, n }, &[&x, &w], &expected);
+}

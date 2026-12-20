@@ -1,6 +1,7 @@
 //! Specialize constants and indexing at session creation. Vectorized
 //! convolutions share input fetches across adjacent output channels.
 use crate::backend::*;
+mod attention32;
 mod matmul;
 mod ops;
 mod reduction;
@@ -65,6 +66,9 @@ pub(super) fn generate(s: &Step) -> (String, [u32; 2]) {
     } = s.op
     {
         return transformer::attention(batch, tokens, heads, kv_heads, width, scale);
+    }
+    if let Op::Attention32 { tokens } = s.op {
+        return attention32::shader(tokens, s.len);
     }
     if let Op::Attention64 { tokens, scale } = s.op {
         return super::attention::shader(tokens, scale, s.len);

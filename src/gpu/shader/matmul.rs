@@ -56,16 +56,15 @@ pub(super) fn tiled(
     }
     if conv.is_none()
         && !maximum
-        && m >= 384
         && k >= 384
-        && n >= 384
+        && n >= 256
         && k.is_multiple_of(32)
         && n.is_multiple_of(64)
     {
-        return Some(projection(m, k, n, len, false));
+        return projection(m, k, n, len, false);
     }
     if maximum && m.is_multiple_of(128) && n >= 4096 {
-        return Some(projection(m, k, n, len, true));
+        return projection(m, k, n, len, true);
     }
     let (bias_decl, destination, init) = if conv.is_some() {
         (
@@ -308,16 +307,18 @@ pub(super) fn heads(m: usize, k: usize, n: usize, len: usize) -> (String, [u32; 
 
 // Stage at most 12 KiB per group. A wide projection followed by pooling
 // shares every weight across two 64-row samples before writing the maxima.
-fn projection(m: usize, k: usize, n: usize, len: usize, pool: bool) -> (String, [u32; 2]) {
-    let (tm, tn) = (if pool { 128 } else { 32 }, 64);
-    let (th, tk) = if pool {
-        (16, 16)
-    } else if m >= 512 && n >= 1024 && k >= 1024 {
-        (4, 16)
+fn projection(m: usize, k: usize, n: usize, len: usize, pool: bool) -> Option<(String, [u32; 2])> {
+    let (tm, tn, th, tk) = if pool {
+        (128, 64, 16, 16)
+    } else if m <= 256 && n <= 1536 {
+        // Smaller output tiles launch enough groups for short sequences.
+        (16, 32, 8, 32)
+    } else if m >= 1536 || (m >= 512 && n >= 1024 && k >= 1024) {
+        (32, 64, 4, 16)
     } else {
-        (8, 32)
+        (32, 64, 8, 32)
     };
-    let tw = 16;
+    let tw = tn / 4;
     let lanes = th * tw;
     let rows = tm / th;
     assert_eq!(tm * tk % (4 * lanes), 0);
@@ -328,6 +329,9 @@ fn projection(m: usize, k: usize, n: usize, len: usize, pool: bool) -> (String, 
     let blocks = m.div_ceil(tm);
     let gx = n.div_ceil(tn);
     let gy = blocks * (len / m / n);
+    if gx > 65_535 || gy > 65_535 {
+        return None;
+    }
     let swizzle = n >= 4096;
     let order = if swizzle { "id.yxz" } else { "id" };
     let mut code=format!("
@@ -414,14 +418,14 @@ fn projection(m: usize, k: usize, n: usize, len: usize, pool: bool) -> (String, 
         }
     }
     code.push('}');
-    (
+    Some((
         code,
         if swizzle {
             [gy as u32, gx as u32]
         } else {
             [gx as u32, gy as u32]
         },
-    )
+    ))
 }
 
 // A projection of pooled features often has fewer than 32 four-channel

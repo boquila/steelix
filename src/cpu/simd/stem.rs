@@ -57,6 +57,7 @@ impl Planar {
             || !h.is_multiple_of(4)
             || one.input[0] * (h / 4) < 2
             || !w.is_multiple_of(32)
+            || (w / 2 + 1) * 16 * 3 > MAX_ELEMENTS
             || shape.as_slice() != one.input
             || strides.as_slice() != [3 * h * w, w, 1, h * w]
         {
@@ -88,7 +89,8 @@ impl Planar {
     // Very short images may have fewer useful stripes than pool threads.
     fn workers(&self, available: usize) -> usize {
         let [b, h, w, _] = self.shape;
-        available.min((b * (h / 2) * (w / 2) * 16) / self.work())
+        let eliminated = b * (h / 2) * (w / 2) * 16;
+        available.min(eliminated.min(MAX_ELEMENTS) / self.work())
     }
 
     pub(in crate::cpu) fn scratch_len(&self, threads: usize) -> usize {
@@ -219,3 +221,19 @@ impl Planar {
     }
 }
 const PIXELS: usize = 8;
+
+#[test]
+fn stripes_cannot_exceed_tensor_limit_after_batch_expansion() {
+    let empty = || Layer {
+        w: vec![],
+        b: vec![],
+        act: Activation::Identity,
+    };
+    let stem = Planar {
+        shape: [8, 4, 2_621_440, 3],
+        first: empty(),
+        second: empty(),
+    };
+    assert_eq!(stem.workers(8), 4);
+    assert!(stem.scratch_len(8) <= MAX_ELEMENTS);
+}

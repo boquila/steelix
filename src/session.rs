@@ -7,7 +7,7 @@ use crate::{
 };
 use anyhow::ensure;
 use prost::bytes::Buf;
-mod batch;
+pub(crate) mod batch;
 mod blocks;
 use std::{collections::HashMap, ops::Index, path::Path};
 
@@ -109,7 +109,7 @@ impl SessionBuilder {
                         shape
                             .iter()
                             .try_fold(1usize, |x, &v| x.checked_mul(v))
-                            .is_some_and(|x| x <= 1 << 28),
+                            .is_some_and(|x| x <= crate::backend::MAX_ELEMENTS),
                         "batch too large"
                     );
                     Ok(Outlet::new(o.name.clone(), shape))

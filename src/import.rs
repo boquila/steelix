@@ -36,7 +36,7 @@ fn size(shape: &[usize]) -> Result<usize> {
         .try_fold(1usize, |x, &y| x.checked_mul(y))
         .context("shape overflow")?;
     ensure!(
-        (1..=1 << 28).contains(&n) && shape.len() <= 8,
+        (1..=MAX_ELEMENTS).contains(&n) && shape.len() <= 8,
         "unsupported shape {shape:?}"
     );
     Ok(n)
@@ -89,7 +89,7 @@ impl Node {
 pub fn load(bytes: &[u8], shape: Option<Dims>) -> Result<(Plan, Outlet, Vec<Outlet>)> {
     let (plan, input, outputs) = load_batch(bytes, shape, None)?;
     Ok((
-        ImportedPlan(plan).finish(),
+        ImportedPlan(plan).finish()?,
         input.into_iter().next().unwrap(),
         outputs,
     ))

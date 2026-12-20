@@ -90,6 +90,135 @@ unsafe fn strip<const R: usize>(
     }
 }
 
+// A constant projection maps identical input rows to identical output rows.
+// Compare each complete eight-row tile against itself shifted by one row.
+// A match means all eight rows equal the preceding row, bit for bit.
+fn representatives(x: &[f32], k: usize, active: &mut [u16]) -> usize {
+    // SAFETY: initialized f32 values have no padding. Read bytes so that
+    // signed zeros and NaN payloads stay distinct, without copying the data.
+    let bytes =
+        unsafe { std::slice::from_raw_parts(x.as_ptr().cast::<u8>(), std::mem::size_of_val(x)) };
+    let row = k * size_of::<f32>();
+    let mut count = 1;
+    active[0] = 0;
+    for i in (8..x.len() / k).step_by(8) {
+        let start = i * row;
+        if bytes[start..][..8 * row] != bytes[start - row..][..8 * row] {
+            active[count] = i as u16;
+            count += 1;
+        }
+    }
+    active[count] = (x.len() / k) as u16;
+    count
+}
+
+#[target_feature(enable = "avx512f")]
+pub(in crate::cpu) fn repeated(
+    [m, k, n]: [usize; 3],
+    x: &[f32],
+    weights: &[f32],
+    dst: &mut [f32],
+) -> bool {
+    assert!(
+        (64..=4096).contains(&m)
+            && m.is_multiple_of(8)
+            && k >= 128
+            && n >= 256
+            && n.is_multiple_of(32)
+            && x.len() >= m.checked_mul(k).unwrap()
+            && weights.len() == k.checked_mul(n).unwrap()
+            && dst.len() == m.checked_mul(n).unwrap()
+    );
+    let mut active = [0u16; 4096 / 8 + 1];
+    let count = representatives(&x[..m * k], k, &mut active);
+    // Keep the normal scheduler unless at least one eighth of the work
+    // disappears. Neither multiplication kernel checks for repeated rows.
+    if count * 8 > m - m / 8 {
+        return false;
+    }
+    let output = Output(dst.as_mut_ptr());
+    weights
+        .par_chunks_exact(k * 32)
+        .enumerate()
+        .for_each(|(panel, w)| {
+            // SAFETY: every worker owns its columns for all rows, and every
+            // retained tile spans eight complete rows. Each skipped interval
+            // copies from the last row of the previous retained tile.
+            unsafe {
+                let col = output.ptr().add(panel * 32);
+                for &i in &active[..count] {
+                    let i = usize::from(i);
+                    strip::<8>(
+                        x.as_ptr().add(i * k),
+                        w.as_ptr(),
+                        col.add(i * n),
+                        k,
+                        n,
+                        8,
+                        0..k,
+                    );
+                }
+                for pair in active[..=count].windows(2) {
+                    let start = usize::from(pair[0]) + 8;
+                    let end = usize::from(pair[1]);
+                    if start < end {
+                        let src = col.add((start - 1) * n);
+                        let lo = _mm512_loadu_ps(src);
+                        let hi = _mm512_loadu_ps(src.add(16));
+                        for row in start..end {
+                            let ptr = col.add(row * n);
+                            _mm512_storeu_ps(ptr, lo);
+                            _mm512_storeu_ps(ptr.add(16), hi);
+                        }
+                    }
+                }
+            }
+        });
+    true
+}
+
+#[test]
+fn repeated_tiles_require_equal_bits_in_every_channel() {
+    let mut x = [0.; 64 * 3];
+    let mut rows = [0; 9];
+    x[15 * 3 + 2] = -0.;
+    x[33 * 3 + 1] = f32::from_bits(1);
+    x[40 * 3..].fill(f32::from_bits(0x7fc00000));
+    x[56 * 3] = f32::from_bits(0x7fc00001);
+    let n = representatives(&x, 3, &mut rows);
+    assert_eq!(&rows[..=n], &[0, 8, 16, 32, 40, 56, 64]);
+}
+
+#[test]
+fn repeated_projection_matches_dense_after_uneven_runs_and_slot_reuse() {
+    if !is_x86_feature_detected!("avx512f") {
+        return;
+    }
+    let [m, k, n] = [256, 192, 256];
+    let values = |n: usize| {
+        (0..n)
+            .map(|i| (i % 101) as f32 * 0.013 - 0.6)
+            .collect::<Vec<_>>()
+    };
+    let mut x = values((m + 16) * k);
+    let weights = values(n * k);
+    let mut expected = vec![0.; m * n];
+    let mut actual = vec![f32::NAN; m * n];
+    // SAFETY: AVX-512 detected. Each input and output covers the full
+    // matrix and the weight buffer consists of complete packed panels.
+    unsafe {
+        assert!(!repeated([m, k, n], &x, &weights, &mut actual));
+        for (start, end) in [(7, 41), (63, 128), (183, 256)] {
+            for i in start + 1..end {
+                x.copy_within(start * k..(start + 1) * k, i * k);
+            }
+        }
+        blocked::<1>(m, k, n, &x, &weights, &mut expected);
+        assert!(repeated([m, k, n], &x, &weights, &mut actual));
+        assert_eq!(actual, expected);
+    }
+}
+
 #[test]
 fn strips_match_unblocked_panels_for_full_and_partial_rows() {
     if !is_x86_feature_detected!("avx512f") {

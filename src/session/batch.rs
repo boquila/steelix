@@ -7,7 +7,7 @@ use crate::{
 };
 use anyhow::{bail, ensure};
 
-pub(super) fn independent(plan: &mut Plan, batch: usize) -> Result<()> {
+pub(crate) fn independent(plan: &mut Plan, batch: usize) -> Result<()> {
     let slots = &plan.slots;
     let stride = |id: usize| {
         if slots[id].initial.is_some() {
@@ -22,9 +22,11 @@ pub(super) fn independent(plan: &mut Plan, batch: usize) -> Result<()> {
             && plan.input_shape.first() == Some(&1)
             && plan.outputs.iter().all(|&id| stride(id) > 0)
             && plan.output_shapes.iter().all(|s| s.first() == Some(&1))
+            // Before fusion, only logical indices must fit. ImportedPlan::finish
+            // checks every physical buffer against the original storage limit.
             && slots
                 .iter()
-                .all(|s| s.initial.is_some() || s.size <= (1 << 28) / batch),
+                .all(|s| s.initial.is_some() || s.size <= u32::MAX as usize / batch),
         "sample outputs or allocation limits prevent joint execution"
     );
     // Rewrite descriptors only. Unsupported steps leave the original plan
@@ -136,4 +138,37 @@ pub(super) fn independent(plan: &mut Plan, batch: usize) -> Result<()> {
         shape[0] = batch;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::{Activation, ImportedPlan, MAX_ELEMENTS, Slot, Step};
+
+    #[test]
+    fn expanding_metadata_never_allocates_an_oversized_buffer() {
+        let n = MAX_ELEMENTS / 4 + 1;
+        let mut p = Plan {
+            input: 0,
+            input_shape: vec![1, n],
+            outputs: vec![1],
+            output_shapes: vec![vec![1, n]],
+            slots: vec![
+                Slot {
+                    size: n,
+                    initial: None
+                };
+                2
+            ],
+            steps: vec![Step {
+                op: Op::Unary(Activation::Relu),
+                src: vec![0],
+                dst: 1,
+                len: n,
+            }],
+        };
+        assert!(independent(&mut p, 128).is_err());
+        independent(&mut p, 4).unwrap();
+        assert!(ImportedPlan(p).finish().is_err());
+    }
 }

@@ -1,6 +1,6 @@
 //! AVX-512 spatial microkernel. Keep eight output pixels and one or two
 //! channel vectors live across the whole reduction. Skip im2col.
-mod projection;
+pub(super) mod projection;
 pub(super) mod resize;
 pub(super) mod stem;
 pub(super) mod winograd;

@@ -1317,14 +1317,14 @@ fn attention_preserves_head_order_and_visible_probabilities() {
             *shape = vec![2, 2, 64, 64];
             *strides = vec![4096, 8192, 1, 64];
         }
-        crate::cpu::attention::fuse(&mut reordered);
+        crate::backend::attention::fuse_transposed(&mut reordered);
         assert!(
             reordered
                 .steps
                 .iter()
                 .all(|s| !matches!(s.op, Op::Attention32 { .. }))
         );
-        crate::cpu::attention::fuse(&mut plan);
+        crate::backend::attention::fuse_transposed(&mut plan);
         assert_eq!(
             plan.steps
                 .iter()
@@ -2209,4 +2209,42 @@ fn patch_convolution_on_wgpu() {
             assert_eq!(v, expected, "patch {d} output {i}");
         }
     }
+}
+
+#[cfg(any(target_arch = "x86_64", feature = "wgpu"))]
+#[test]
+fn fused_attention_can_batch_without_a_score_buffer() {
+    // At eight samples, the logical attention matrix would need 1.5 GiB.
+    // The backend must keep the original limit on every actual buffer.
+    use crate::backend::{ImportedPlan, MAX_ELEMENTS};
+    let transpose = |input: &str, output: &str| {
+        let mut n = node("Transpose", &[input], &[output]);
+        n.attrs.push(Attr {
+            name: "perm".into(),
+            ints: vec![0, 1, 3, 2],
+            ..Default::default()
+        });
+        n
+    };
+    let graph = model(
+        &[1, 48, 32, 1024],
+        vec![
+            transpose("x", "queries"),
+            node("MatMul", &["queries", "x"], &["dots"]),
+            node("Mul", &["dots", "factor"], &["scaled"]),
+            node("Softmax", &["scaled"], &["scores"]).with_int("axis", -1),
+            transpose("scores", "weights"),
+            node("MatMul", &["x", "weights"], &["out"]),
+        ],
+        vec![floats("factor", &[], &[0.125])],
+        &["out"],
+    );
+    let (mut plan, _, _) = crate::import::load_batch(graph.as_slice(), None, None).unwrap();
+    crate::session::batch::independent(&mut plan, 8).unwrap();
+    assert!(plan.slots.iter().any(|s| s.size > MAX_ELEMENTS));
+    assert!(ImportedPlan(plan.clone()).finish().is_err());
+    crate::backend::attention::fuse_transposed(&mut plan);
+    let compact = ImportedPlan(plan).finish().unwrap();
+    assert!(compact.slots.iter().all(|s| s.size <= MAX_ELEMENTS));
+    assert_eq!(compact.output_shapes, [vec![8, 48, 32, 1024]]);
 }

@@ -1,7 +1,7 @@
 use crate::{Result, backend::*, value::Tensor};
 use rayon::prelude::*;
 #[cfg(target_arch = "x86_64")]
-pub(crate) mod attention;
+mod heads;
 mod ops;
 #[cfg(windows)]
 mod placement;
@@ -47,7 +47,11 @@ enum Kernel {
     #[cfg(target_arch = "x86_64")]
     Vectorized,
     #[cfg(target_arch = "x86_64")]
+    Rotated(heads::Layout),
+    #[cfg(target_arch = "x86_64")]
     Blocked(usize),
+    #[cfg(target_arch = "x86_64")]
+    Repeated(usize),
     #[cfg(target_arch = "x86_64")]
     Winograd,
 }
@@ -117,7 +121,7 @@ impl Backend for Cpu {
     fn compile_imported(&self, mut plan: ImportedPlan) -> Result<Box<dyn Executable>> {
         #[cfg(target_arch = "x86_64")]
         if is_x86_feature_detected!("avx512f") {
-            attention::fuse(&mut plan.0);
+            attention::fuse_transposed(&mut plan.0);
             rotary::fuse(&mut plan.0);
             crate::backend::attention::fuse(&mut plan.0);
             post::fuse(&mut plan.0);
@@ -156,7 +160,9 @@ impl Backend for Cpu {
         if is_x86_feature_detected!("avx512f") {
             stitch::fuse(graph, &mut kernels);
         }
-        self.build(plan.finish(), transform, kernels)
+        #[cfg(target_arch = "x86_64")]
+        let kernels = heads::fuse(graph, kernels);
+        self.build(plan.finish()?, transform, kernels)
     }
 
     fn compile(&self, p: &Plan) -> Result<Box<dyn Executable>> {
@@ -194,6 +200,12 @@ impl Cpu {
         };
         #[cfg(target_arch = "x86_64")]
         if is_x86_feature_detected!("avx512f") {
+            // Masked sequences often contain runs of identical padded rows.
+            // Only schedule the comparison for projections in these graphs.
+            let masked = p
+                .steps
+                .iter()
+                .any(|s| matches!(s.op, Op::MultiHeadAttention { .. }));
             let uses = p.uses();
             let mut shared = std::collections::HashMap::new();
             for (index, s) in p.steps.iter_mut().enumerate() {
@@ -228,18 +240,28 @@ impl Cpu {
                     pool.install(|| pack::projection(weights, k, n, capacity));
                     // Cache one strip of activations and weights per worker.
                     // Larger row counts need more traffic to reload partial sums.
-                    kernels[index] = if matches!(s.op, Op::MatMul { .. })
-                        && (128..512).contains(&m)
-                        && k >= 768
-                        && n.is_multiple_of(256)
-                    {
-                        Kernel::Blocked(if k >= 1024 && n.is_multiple_of(1024) {
+                    let panels = if (128..512).contains(&m) && k >= 768 && n.is_multiple_of(256) {
+                        if k >= 1024 && n.is_multiple_of(1024) {
                             4
                         } else {
                             1
-                        })
+                        }
                     } else {
-                        Kernel::Vectorized
+                        0
+                    };
+                    kernels[index] = match s.op {
+                        Op::MatMul { .. }
+                            if masked
+                                && (64..=4096).contains(&m)
+                                && m.is_multiple_of(8)
+                                && k >= 128
+                                && n >= 256
+                                && n.is_multiple_of(32) =>
+                        {
+                            Kernel::Repeated(panels)
+                        }
+                        Op::MatMul { .. } if panels > 0 => Kernel::Blocked(panels),
+                        _ => Kernel::Vectorized,
                     };
                 }
                 if let Op::Conv(mut c) = s.op {
@@ -431,6 +453,18 @@ impl Executable for Runner {
                                     simd::conv(c, src(0), src(1), params, dst);
                                 }
                             }
+                            Op::Rotary { prefix, period, .. } => {
+                                let Kernel::Rotated(layout) = _kernel else {
+                                    unreachable!()
+                                };
+                                heads::run(
+                                    layout,
+                                    prefix,
+                                    period,
+                                    [src(0), src(1), src(2)],
+                                    &mut dst[..s.len],
+                                )
+                            }
                             Op::LayerNorm { width, epsilon } => simd::normalize(
                                 width,
                                 epsilon,
@@ -441,13 +475,23 @@ impl Executable for Runner {
                             ),
                             Op::MatMul { m, k, n } => {
                                 let target = &mut dst[..s.len];
-                                match _kernel {
-                                    Kernel::Blocked(4) => {
-                                        simd::linear::<false, 4>(m, k, n, src(0), src(1), target)
+                                let panels = match _kernel {
+                                    Kernel::Repeated(_)
+                                        if simd::projection::repeated(
+                                            [m, k, n],
+                                            src(0),
+                                            src(1),
+                                            target,
+                                        ) =>
+                                    {
+                                        continue;
                                     }
-                                    Kernel::Blocked(_) => {
-                                        simd::linear::<false, 1>(m, k, n, src(0), src(1), target)
-                                    }
+                                    Kernel::Repeated(width) | Kernel::Blocked(width) => width,
+                                    _ => 0,
+                                };
+                                match panels {
+                                    4 => simd::linear::<false, 4>(m, k, n, src(0), src(1), target),
+                                    1 => simd::linear::<false, 1>(m, k, n, src(0), src(1), target),
                                     _ => simd::linear::<false, 0>(m, k, n, src(0), src(1), target),
                                 }
                             }
@@ -726,6 +770,8 @@ pub(crate) fn execute<'a>(op: &Op, src: impl Fn(usize) -> &'a [f32], dst: &mut [
         }
         #[cfg(all(feature = "wgpu", not(target_arch = "x86_64")))]
         Op::Attention64 { .. } => unreachable!("only the WGPU backend fuses Attention64"),
+        #[cfg(all(feature = "wgpu", not(target_arch = "x86_64")))]
+        Op::Attention32 { .. } => unreachable!("only the WGPU backend fuses Attention32"),
         Op::Rotary {
             width,
             period,
