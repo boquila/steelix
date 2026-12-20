@@ -176,6 +176,7 @@ fn split_concat_and_broadcast() {
 fn device_execution() {
     run_classifier(crate::gpu::Wgpu);
     run_slices(crate::gpu::Wgpu);
+    run_convolution(|| crate::gpu::Wgpu);
 }
 
 #[test]
@@ -215,6 +216,10 @@ fn rejects_bad_inputs_and_graphs() {
 
 #[test]
 fn convolution_padding_tail_and_fusion() {
+    run_convolution(Cpu::default);
+}
+
+fn run_convolution<B: Backend + 'static>(backend: impl Fn() -> B) {
     for channels in [3, 8, 16, 32] {
         let weights: Vec<_> = (0..channels).flat_map(|i| [i as f32 / 10.; 9]).collect();
         let mut conv = node("Conv", &["x", "w"], &["c"]);
@@ -233,7 +238,10 @@ fn convolution_padding_tail_and_fusion() {
             vec![floats("w", &[channels, 1, 3, 3], &weights)],
             &["out"],
         );
-        let mut s = Session::builder().commit_from_memory(&bytes).unwrap();
+        let mut s = Session::builder()
+            .with_backend(backend())
+            .commit_from_memory(&bytes)
+            .unwrap();
         let input = Array4::from_elem((2, 1, 3, 3), -0.25);
         let y = s
             .run(inputs![TensorRef::from_array_view(input.view()).unwrap()])

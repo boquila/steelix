@@ -304,8 +304,8 @@ def plots(data, groups, assets):
         "Output errors  ↓  Lower is better",
         "Compared with the original model running one image at a time in Python ONNX Runtime on CPU",
         [
-            ("box_error", "Largest box error", ".6g"),
-            ("mask_error", "Largest mask error", ".6g"),
+            ("box_error", "Max abs · detections", ".6g"),
+            ("mask_error", "Max abs · mask prototypes", ".6g"),
             ("outside", "Values outside tolerance", ",d"),
         ],
     )
