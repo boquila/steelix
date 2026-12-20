@@ -151,7 +151,7 @@ def win_count(records, backend, batch):
 def chart(records, batch, path):
     ink = "#182734"
     muted = "#506478"
-    fig, ax = plt.subplots(figsize=(13, 2.1 + 0.34 * len(records)), dpi=140)
+    fig, ax = plt.subplots(figsize=(13, 2.1 + 0.53 * len(records)), dpi=140)
     ax.set_xlim(0, 100)
     ax.set_ylim(len(records) + 0.9, -4.5)
     ax.axis("off")
@@ -172,12 +172,18 @@ def chart(records, batch, path):
     label(
         0,
         -2.8,
-        "Lower is better     ·     Green = Steelix faster     ·     Purple = ONNX Runtime faster     ·     Dash = unavailable",
+        "Shorter is faster   ·   Each pair is scaled to its slower call   ·   Dash = unavailable",
         10,
         muted,
         align="left",
     )
-    label(0, -1.55, "Model", 10, weight="bold", align="left")
+    colors = ("#33DA72", "#5754A5")
+    for x, name, color in zip(
+        (68, 80), ("Steelix", "ONNX Runtime"), colors, strict=True
+    ):
+        ax.add_patch(Rectangle((x, -3.02), 2, 0.42, color=color, lw=0))
+        label(x + 2.7, -2.8, name, 9, weight="bold", align="left")
+    label(0, -1.00, "Model", 10, weight="bold", align="left")
     for backend, x, title in (("cpu", 45, "CPU"), ("wgpu", 81, "RTX 5080")):
         wins, compared = win_count(records, backend, batch)
         label(
@@ -188,14 +194,12 @@ def chart(records, batch, path):
             weight="bold",
         )
     for x, head in [
-        (33, "Steelix"),
-        (45, "ORT"),
-        (57, "Speedup"),
-        (69, "WGPU (Vulkan)"),
-        (81, "ORT WebGPU"),
-        (93, "Speedup"),
+        (27, "CPU time"),
+        (56, "Speedup"),
+        (63, "WGPU (Vulkan) vs ORT WebGPU"),
+        (92, "Speedup"),
     ]:
-        label(x, -0.95, head, 8.5, muted, weight="bold")
+        label(x, -0.95, head, 8.5, muted, weight="bold", align="left")
     for i, (name, record) in enumerate(
         sorted(records.items(), key=lambda x: x[0].lower())
     ):
@@ -210,34 +214,32 @@ def chart(records, batch, path):
         if record[f"steelix-cpu-{batch}"]["execution_batch"] != batch:
             title += " †"
         label(0.4, y, title, 9, align="left")
-        for backend, x in zip(BACKENDS, (33, 69), strict=True):
+        for backend, x in zip(BACKENDS, (27, 63), strict=True):
             s, o = (
                 latency(record.get(f"{runtime}-{backend}-{batch}"))
                 for runtime in RUNTIMES
             )
-            label(x, y, f"{s:,.2f}")
             hybrid = record.get(f"ort-{backend}-{batch}", {}).get(
                 "cpu_fallback_allowed", False
             )
-            label(
-                x + 12, y, "—" if o is None else f"{o:,.2f}" + (" ‡" if hybrid else "")
-            )
-            if o is None:
-                label(x + 24, y, "—", color=muted)
-                continue
-            ratio = o / s
-            color = "#2dda72" if ratio >= 1 else "#9685ec"
-            ax.add_patch(
-                Rectangle(
-                    (x + 18.5, y - 0.46),
-                    11,
-                    0.92,
-                    color=color,
-                    alpha=min(0.75, 0.16 + abs(ratio - 1)),
-                    lw=0,
+            for value, dy, color in zip((s, o), (-0.19, 0.19), colors, strict=True):
+                if o is None:
+                    label(
+                        x,
+                        y + dy,
+                        "—" if value is None else f"{value:,.2f} ms",
+                        8,
+                        muted,
+                        align="left",
+                    )
+                    continue
+                width = 19 * value / max(s, o)
+                ax.add_patch(Rectangle((x, y + dy - 0.14), width, 0.28, fc=color, lw=0))
+                suffix = " ‡" if dy > 0 and hybrid else ""
+                label(
+                    x + width + 0.6, y + dy, f"{value:,.2f}{suffix}", 8.3, align="left"
                 )
-            )
-            label(x + 24, y, f"{ratio:.2f}×", weight="bold")
+            label(x + 32, y, "—" if o is None else f"{o / s:.2f}×", weight="bold")
     caption = "* Raw mismatch.     ‡ ORT WebGPU + CPU."
     if batch > 1:
         caption += "    † Steelix runs samples separately. Fixed batch-1 exports have no ORT batch-2 timing."
