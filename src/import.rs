@@ -365,7 +365,8 @@ pub(crate) fn load_from(
         outputs.push(Outlet::new(out.name, d.shape));
     }
     ensure!(!outputs.is_empty(), "graph has no outputs");
-    // A folded stack may leave unused resize and transpose steps. Walk
+    fold::unpack(&mut b.plan);
+    // Layout rewrites may leave unused gathers or transposes. Walk
     // backward from every observable output, keeping all partial writers.
     let mut live = vec![false; b.plan.slots.len()];
     for &id in &b.plan.outputs {

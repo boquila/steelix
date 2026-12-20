@@ -209,7 +209,7 @@ pub(super) fn run(
 }
 
 #[target_feature(enable = "avx512f")]
-fn transpose16(rows: &mut [__m512; 16]) {
+pub(super) fn transpose16(rows: &mut [__m512; 16]) {
     for group in rows.as_chunks_mut::<4>().0 {
         let [a, b, c, d] = *group;
         let ab0 = _mm512_unpacklo_ps(a, b);

@@ -33,6 +33,7 @@ impl Default for Cpu {
 #[derive(Clone, Copy)]
 enum Kernel {
     Generic,
+    Slice(usize),
     Magnitude,
     ResizeConcat,
     #[cfg(target_arch = "x86_64")]
@@ -51,6 +52,11 @@ enum Kernel {
     Vectorized,
     #[cfg(target_arch = "x86_64")]
     Rotated(heads::Layout),
+    #[cfg(target_arch = "x86_64")]
+    Window {
+        groups: usize,
+        heads: usize,
+    },
     #[cfg(target_arch = "x86_64")]
     Blocked(usize),
     #[cfg(target_arch = "x86_64")]
@@ -229,6 +235,7 @@ impl Cpu {
                     _ => None,
                 };
                 if let Some((m, k, n)) = projection
+                    && !matches!(kernels[index], Kernel::Window { .. })
                     && n >= 32
                     && (m >= 8 || matches!(s.op, Op::MaxProjection { .. }))
                     && uses[s.src[1]] == 1
@@ -443,6 +450,11 @@ impl Executable for Runner {
                     }
                 };
                 match (_kernel, &s.op) {
+                    (Kernel::Slice(from), Op::Permute { .. }) => {
+                        let source = &src(0)[from..];
+                        execute(&s.op, |_| source, &mut dst[..s.len]);
+                        continue;
+                    }
                     (
                         Kernel::Magnitude,
                         Op::Fourier {
@@ -530,6 +542,15 @@ impl Executable for Runner {
                             ),
                             Op::MatMul { m, k, n } => {
                                 let target = &mut dst[..s.len];
+                                if let Kernel::Window { groups, heads } = _kernel {
+                                    simd::window::run(
+                                        [groups, heads, m],
+                                        [src(0), src(1), src(2), src(3)],
+                                        (s.src.len() == 5).then(|| src(4)),
+                                        target,
+                                    );
+                                    continue;
+                                }
                                 let panels = match _kernel {
                                     Kernel::Repeated(_)
                                         if simd::projection::repeated(

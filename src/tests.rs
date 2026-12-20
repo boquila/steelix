@@ -4,6 +4,7 @@ use prost::Message;
 
 mod feeds;
 mod sequence;
+mod unpack;
 
 fn node(op: &str, inputs: &[&str], outputs: &[&str]) -> Node {
     Node {

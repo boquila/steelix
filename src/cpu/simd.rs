@@ -3,6 +3,7 @@
 pub(super) mod projection;
 pub(super) mod resize;
 pub(super) mod stem;
+pub(super) mod window;
 pub(super) mod winograd;
 use super::*;
 use std::arch::x86_64::*;

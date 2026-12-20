@@ -8,6 +8,22 @@ pub(super) fn fuse(plan: &mut Plan) -> Vec<Kernel> {
     while let Some(mut step) = remaining.next() {
         let mut kernel = Kernel::Generic;
         #[cfg(target_arch = "x86_64")]
+        if matches!(
+            step.op,
+            Op::Binary {
+                kind: Binary::Add,
+                ..
+            }
+        ) && is_x86_feature_detected!("avx512f")
+            && let Some((out, op, n)) =
+                simd::window::pattern(&step, remaining.as_slice(), &uses, &plan.slots)
+        {
+            let _ = remaining.nth(n - 1);
+            plan.steps.push(out);
+            kernels.push(op);
+            continue;
+        }
+        #[cfg(target_arch = "x86_64")]
         if uses[step.dst] == 1
             && is_x86_feature_detected!("avx512f")
             && let Some((conv, n)) = joined(&step, remaining.as_slice(), &plan.slots)
@@ -94,7 +110,74 @@ pub(super) fn fuse(plan: &mut Plan) -> Vec<Kernel> {
         plan.steps.push(step);
         kernels.push(kernel);
     }
+    unpack_heads(plan, &mut kernels);
     kernels
+}
+
+// A transpose of [tokens, batch*heads, width] can read a strided row
+// slice directly. Split the flattened head axis at sample boundaries so
+// that crossing a batch also skips the other slices of the packed input.
+fn unpack_heads(plan: &mut Plan, kernels: &mut Vec<Kernel>) {
+    if !plan
+        .steps
+        .iter()
+        .any(|s| matches!(s.op,Op::Copy{width,src_pitch,..} if src_pitch>width))
+    {
+        return;
+    }
+    let uses = plan.uses();
+    let mut copies = vec![None; plan.slots.len()];
+    let mut skip = vec![false; plan.steps.len()];
+    for (i, (s, kernel)) in plan.steps.iter_mut().zip(kernels.iter_mut()).enumerate() {
+        if !matches!(kernel, Kernel::Generic) {
+            continue;
+        }
+        if let Op::Copy {
+            rows,
+            width,
+            from,
+            to: 0,
+            src_pitch,
+            dst_pitch,
+        } = s.op
+            && uses[s.dst] == 1
+            && width == dst_pitch
+            && src_pitch > width
+            && from <= src_pitch - width
+            && s.len == rows * width
+            && plan.slots[s.dst].size == s.len
+            && plan.slots[s.src[0]].size == rows * src_pitch
+        {
+            copies[s.dst] = Some((i, s.src[0], rows, width, src_pitch, from));
+        }
+        let Op::Permute { shape, strides } = &mut s.op else {
+            continue;
+        };
+        let Some((copy, input, rows, channels, pitch, from)) = copies[s.src[0]] else {
+            continue;
+        };
+        let &[groups, tokens, width] = shape.as_slice() else {
+            continue;
+        };
+        if !rows.is_multiple_of(tokens)
+            || !channels.is_multiple_of(width)
+            || s.len != rows * channels
+            || strides.as_slice() != [width, groups * width, 1]
+        {
+            continue;
+        }
+        let batch = rows / tokens;
+        let heads = channels / width;
+        *shape = vec![batch, heads, tokens, width];
+        *strides = vec![pitch, width, batch * pitch, 1];
+        s.src[0] = input;
+        *kernel = Kernel::Slice(from);
+        skip[copy] = true;
+    }
+    let mut remove = skip.iter();
+    plan.steps.retain(|_| !*remove.next().unwrap());
+    let mut remove = skip.into_iter();
+    kernels.retain(|_| !remove.next().unwrap());
 }
 
 // Require two full, adjacent channel spans that exactly cover every pixel.
@@ -300,6 +383,53 @@ mod tests {
             dst,
             len: rows * pitch,
         }
+    }
+
+    #[test]
+    fn transpose_packed_heads_requires_private_complete_slices() {
+        let mut p = graph(
+            &[240, 80, 80],
+            &[],
+            vec![
+                Step {
+                    op: Op::Copy {
+                        rows: 10,
+                        width: 8,
+                        from: 8,
+                        to: 0,
+                        src_pitch: 24,
+                        dst_pitch: 8,
+                    },
+                    src: vec![0],
+                    dst: 1,
+                    len: 80,
+                },
+                Step {
+                    op: Op::Permute {
+                        shape: vec![4, 5, 4],
+                        strides: vec![4, 16, 1],
+                    },
+                    src: vec![1],
+                    dst: 2,
+                    len: 80,
+                },
+            ],
+        );
+        parity(&p);
+        assert!(matches!(
+            fuse(&mut p.clone()).as_slice(),
+            [Kernel::Slice(8)]
+        ));
+        // A 16-wide group would cross two nonadjacent input rows.
+        let mut wide = p.clone();
+        wide.steps[1].op = Op::Permute {
+            shape: vec![1, 5, 16],
+            strides: vec![16, 16, 1],
+        };
+        assert_eq!(fuse(&mut wide).len(), 2);
+        observe(&mut p, 1);
+        parity(&p);
+        assert_eq!(fuse(&mut p).len(), 2);
     }
 
     #[test]

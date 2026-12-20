@@ -1,5 +1,69 @@
 use super::*;
 
+// A leading-axis gather from [part, ..., channel] can copy a column
+// range directly from [..., part, channel]. Match the physical strides
+// even across reshapes. The liveness walk retains exposed intermediates.
+pub(super) fn unpack(plan: &mut Plan) {
+    if !plan
+        .steps
+        .iter()
+        .any(|s| matches!(s.op, Op::Gather { indices: 1, .. }))
+    {
+        return;
+    }
+    let mut packed = vec![None; plan.slots.len()];
+    for step in &mut plan.steps {
+        if let Op::Permute {
+            shape,
+            strides: layout,
+        } = &step.op
+            && let &[parts, .., channels] = shape.as_slice()
+            && layout[0] == channels
+            && layout.last() == Some(&1)
+        {
+            let outer = strides(shape);
+            if (1..shape.len() - 1).all(|d| shape[d] == 1 || layout[d] == parts * outer[d]) {
+                packed[step.dst] = Some((step.src[0], parts, channels));
+            }
+        }
+        let Op::Gather {
+            width: parts,
+            inner,
+            indices: 1,
+        } = step.op
+        else {
+            continue;
+        };
+        let Some((source, count, width)) = packed[step.src[0]] else {
+            continue;
+        };
+        let Some(&[index]) = plan.slots[step.src[1]].initial.as_deref() else {
+            continue;
+        };
+        if parts != count || inner != step.len || index.fract() != 0.0 {
+            continue;
+        }
+        let index = index as isize;
+        let section = if index < 0 {
+            index + parts as isize
+        } else {
+            index
+        } as usize;
+        if section >= parts {
+            continue;
+        }
+        step.src = vec![source];
+        step.op = Op::Copy {
+            rows: inner / width,
+            width,
+            from: section * width,
+            to: 0,
+            src_pitch: parts * width,
+            dst_pitch: width,
+        };
+    }
+}
+
 // Recognize x * (1 + erf(x / sqrt(2))) * 0.5. Retain the original
 // evaluation order and never discard a value visible outside the chain.
 fn erf_gelu(previous: &[Step], scale: &Step, slots: &[Slot], uses: &[usize]) -> Option<usize> {
