@@ -7,6 +7,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+import batch_scaling
 from performance_gate import audit, matrix, outcome
 from performance_report import (
     MODELS,
@@ -175,6 +176,29 @@ class ReportTests(unittest.TestCase):
             if startup:
                 self.assertEqual(axes[0].get_xlim(), axes[1].get_xlim())
 
+    def test_scaling_bars(self):
+        from matplotlib.figure import Figure
+
+        results = [
+            (m, summarize(m, list(map(trial_row, m["trials"]))))
+            for m in self.raw["models"]
+        ]
+        with patch.object(Figure, "savefig", autospec=True) as save:
+            batch_scaling.chart(
+                batch_scaling.suite_scaling(results, MODELS), 4, "WGPU (Vulkan)", None
+            )
+        axes = save.call_args.args[0].axes
+        self.assertEqual(axes[0].get_xlim(), axes[1].get_xlim())
+        self.assertEqual(axes[0].get_xlim()[0], 0)
+        for ax, idx in zip(axes, (0, 2), strict=True):
+            expected = [
+                groups[idx + 1][2][rt]["samples_per_second"]
+                / groups[idx][2][rt]["samples_per_second"]
+                for _, groups in results
+                for rt in ("steelix", "ort")
+            ]
+            self.assertEqual([bar.get_width() for bar in ax.patches], expected)
+
     def test_regeneration(self):
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp) / "docs"
@@ -204,6 +228,8 @@ class ReportTests(unittest.TestCase):
                     self.assertTrue((DOCS / name).is_file())
             self.assertTrue((out / "assets/performance-overview.png").is_file())
             self.assertIn("assets/performance-overview.png", report)
+            self.assertIn("assets/performance-batching.png", report)
+            self.assertTrue((out / "assets/performance-batching.png").is_file())
             self.assertIn("assets/performance-by-metric.png", report)
             self.assertTrue((out / "assets/performance-by-metric.png").is_file())
             self.assertIn(

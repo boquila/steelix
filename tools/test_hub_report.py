@@ -5,6 +5,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from batch_scaling import hub_scaling
 from hub import failed, reusable
 from hub_report import (
     BACKENDS,
@@ -93,10 +94,41 @@ class HubReportTests(unittest.TestCase):
         for key in case:
             self.assertFalse(reusable({**case, key: None}, case))
 
+    def test_sequential_execution_with_no_baseline(self):
+        row = {"native": True}
+        for device in BACKENDS:
+            run = {"elapsed_ns": 10, "latency_ns": [10], "execution_batch": 1}
+            row[f"steelix-{device}-1"] = row[f"ort-{device}-1"] = run
+            row[f"steelix-{device}-2"] = dict(run, elapsed_ns=20)
+            row[f"ort-{device}-2"] = {"error": "unsupported"}
+        (case,) = hub_scaling({"example": row})
+        self.assertEqual(case.sequential, BACKENDS)
+        self.assertEqual(case.cpu, (1.0, None))
+        self.assertEqual(case.wgpu, (1.0, None))
+
+    def test_batch_gain(self):
+        rows = {r.model: r for r in hub_scaling(self.rows)}
+        self.assertEqual(
+            set(rows), {name for name, r in self.rows.items() if r["native"]}
+        )
+        for name, result in rows.items():
+            for device in BACKENDS:
+                for rt, value in zip(
+                    ("steelix", "ort"), getattr(result, device), strict=True
+                ):
+                    one, two = [self.rows[name][f"{rt}-{device}-{b}"] for b in BATCHES]
+                    if "error" in one or "error" in two:
+                        self.assertIsNone(value)
+                    else:
+                        self.assertAlmostEqual(
+                            value, 2 * one["elapsed_ns"] / two["elapsed_ns"]
+                        )
+
     def test_regeneration(self):
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp)
             render(self.rows, out)
+            self.assertTrue((out / "assets/hub-batching.png").is_file())
             self.assertEqual(
                 (out / "hub.md").read_text(encoding="utf-8"),
                 (DATA.parent / "hub.md").read_text(encoding="utf-8"),

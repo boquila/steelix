@@ -10,6 +10,10 @@
 
 ![Median time in milliseconds to load each model and get its first prediction. Lower is better.](assets/performance-load-times.png)
 
+## Batching
+
+![Throughput gain from processing four inputs together on each backend](assets/performance-batching.png)
+
 ## All metrics
 
 ![Which runtime leads in each case, including ties and missing data](assets/performance-by-metric.png)
@@ -18,7 +22,7 @@
 
 ## YOLO26n-seg · Image segmentation
 
-![Batch 1 Steelix CPU 96.0 vs ONNX Runtime CPU 81.7 images/s · Batch 4 Steelix CPU 100.2 vs ONNX Runtime CPU 81.8 images/s · Batch 1 Steelix WGPU (Vulkan) 279.5 vs ONNX Runtime WebGPU 172.7 images/s · Batch 4 Steelix WGPU (Vulkan) 496.4 vs ONNX Runtime WebGPU 275.6 images/s](assets/inference-throughput.png)
+![Batch 1 Steelix CPU 106.7 vs ONNX Runtime CPU 82.4 images/s · Batch 4 Steelix CPU 99.7 vs ONNX Runtime CPU 82.9 images/s · Batch 1 Steelix WGPU (Vulkan) 277.8 vs ONNX Runtime WebGPU 174.8 images/s · Batch 4 Steelix WGPU (Vulkan) 497.8 vs ONNX Runtime WebGPU 272.6 images/s](assets/inference-throughput.png)
 
 <details>
 <summary>Latency · p95 · p99 · RAM · VRAM · startup</summary>
@@ -46,7 +50,7 @@
 
 ## DINOv3 ViT-S/16 · Image embeddings
 
-![Batch 1 Steelix CPU 86.6 vs ONNX Runtime CPU 97.7 images/s · Batch 4 Steelix CPU 127.6 vs ONNX Runtime CPU 128.4 images/s · Batch 1 Steelix WGPU (Vulkan) 148.0 vs ONNX Runtime WebGPU + CPU 78.2 images/s · Batch 4 Steelix WGPU (Vulkan) 338.4 vs ONNX Runtime WebGPU + CPU 229.8 images/s](assets/dinov3-vits16-throughput.png)
+![Batch 1 Steelix CPU 98.1 vs ONNX Runtime CPU 98.2 images/s · Batch 4 Steelix CPU 127.5 vs ONNX Runtime CPU 122.6 images/s · Batch 1 Steelix WGPU (Vulkan) 240.2 vs ONNX Runtime WebGPU + CPU 79.1 images/s · Batch 4 Steelix WGPU (Vulkan) 720.5 vs ONNX Runtime WebGPU + CPU 232.7 images/s](assets/dinov3-vits16-throughput.png)
 
 <details>
 <summary>Latency · p95 · p99 · RAM · VRAM · startup</summary>
@@ -74,7 +78,7 @@
 
 ## Perch v2 · Bird audio
 
-![Batch 1 Steelix CPU 45.9 vs ONNX Runtime CPU 46.0 clips/s · Batch 4 Steelix CPU 55.2 vs ONNX Runtime CPU 53.2 clips/s · Batch 1 Steelix WGPU (Vulkan) 127.4 vs ONNX Runtime WebGPU 131.7 clips/s · Batch 4 Steelix WGPU (Vulkan) 339.1 vs ONNX Runtime WebGPU 293.1 clips/s](assets/perch-v2-throughput.png)
+![Batch 1 Steelix CPU 46.8 vs ONNX Runtime CPU 46.3 clips/s · Batch 4 Steelix CPU 56.0 vs ONNX Runtime CPU 53.0 clips/s · Batch 1 Steelix WGPU (Vulkan) 126.7 vs ONNX Runtime WebGPU 130.5 clips/s · Batch 4 Steelix WGPU (Vulkan) 338.7 vs ONNX Runtime WebGPU 292.3 clips/s](assets/perch-v2-throughput.png)
 
 <details>
 <summary>Latency · p95 · p99 · RAM · VRAM · startup</summary>
@@ -106,7 +110,7 @@
 | Setting | Details |
 | --- | --- |
 | System | AMD Ryzen 9 9950X3D 16-Core Processor · 8 threads · Windows-11-10.0.26300-SP0 |
-| Steelix [`780a741`](https://github.com/boquila/steelix/commit/780a741b71935a7489267649709395d6a2e81d2a) | WGPU · NVIDIA GeForce RTX 5080 (Vulkan) |
+| Steelix [`6547938`](https://github.com/boquila/steelix/commit/65479387a0f6358a0198778afde62562ceb97924) | WGPU · NVIDIA GeForce RTX 5080 (Vulkan) |
 | ONNX Runtime `rel-1.31.0` | WebGPU · NVIDIA GeForce RTX 5080 · graphics API unreported. CPU fallback allowed only for DINOv3. |
 | Batch setup | Steelix fixes input dimensions at load time. ONNX Runtime uses the original dynamic dimensions for DINOv3 and Perch. |
 | YOLO26n-seg | 640 × 640 RGB. Dense detections and mask prototypes, before ranking. Batch 4 changes batch dimensions and reshape and resize constants in a temporary copy. |

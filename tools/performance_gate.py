@@ -5,6 +5,8 @@ from collections import Counter
 from math import isfinite
 from pathlib import Path
 
+import batch_scaling
+
 METRICS = {
     "samples_per_second": "Rate ↑",
     "load_ms": "Load ↓",
@@ -113,7 +115,14 @@ def chart(results, models, path):
 
 
 def audit(suite, hub, urls):
-    from hub_report import BACKENDS, BATCHES, latency, matches, validate_coverage
+    from hub_report import (
+        BACKENDS,
+        BATCHES,
+        hub_api,
+        latency,
+        matches,
+        validate_coverage,
+    )
     from performance_report import MODELS, summarize, trial_row
 
     if [m["model"] for m in suite["models"]] != list(MODELS) or not hub:
@@ -160,6 +169,22 @@ def audit(suite, hub, urls):
                     key,
                     status,
                 )
+    suite_api = results[0][1][2][2]["steelix"]["backend"]
+    catalog_api = hub_api(hub)
+    for cases, batch, api in [
+        (batch_scaling.suite_scaling(results, MODELS), 4, suite_api),
+        (batch_scaling.hub_scaling(hub), 2, catalog_api),
+    ]:
+        for case in cases:
+            gpu = f"{api} vs WebGPU" + (" + CPU" if case.hybrid else "")
+            for device, pair in [("CPU", case.cpu), (gpu, case.wgpu)]:
+                status = outcome(*pair, higher=True)
+                if status != "steelix":
+                    yield (
+                        f"{case.model} {device} batch 1 to {batch}",
+                        "throughput gain",
+                        status,
+                    )
     # Binding activity cannot establish a win over a native allocator.
     for model, groups in results:
         for device, batch, pair in groups:
@@ -194,7 +219,7 @@ def audit(suite, hub, urls):
                     provider = (
                         "CPU"
                         if device == "cpu"
-                        else "WGPU (Vulkan) vs WebGPU"
+                        else f"{catalog_api} vs WebGPU"
                         + (" + CPU" if baseline.get("cpu_fallback_allowed") else "")
                     )
                     yield f"{name} {provider} batch {batch}", "Hub latency", status

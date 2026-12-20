@@ -35,8 +35,8 @@
     ],
     "native": true,
     "binaries": {
-      "steelix": "708a2b9166ae2609bef05eceb1e0e0a75c8a81b71ca3c8201155e274836a4e6e",
-      "ort": "65ae69919ad085f415bf6641b0f38264ea096ddd3b49f4ebe7b34379998e3737"
+      "steelix": "3cf19cf471bfb43a5e157b55da18386924b84d468e72997569f22b5648a483ad",
+      "ort": "ea5421ad01c1292e792879e0789510bec0e237431f18dd38faff6e68065cead8"
     },
     "input_sha256": {
       "1": "3463dcc744c482ada5578d99fca029c088ea6d0ba70f730d71726b70db58716f",
@@ -47,14 +47,14 @@
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        27214800,
-        26348200,
-        26857600,
-        26741000,
-        27015900
+        26850700,
+        26384600,
+        26319700,
+        27181700,
+        26344800
       ],
-      "elapsed_ns": 134179700,
-      "load_ns": 97383100,
+      "elapsed_ns": 133082700,
+      "load_ns": 98326300,
       "execution_batch": 1,
       "outputs": [
         {
@@ -73,28 +73,28 @@
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        27526600,
-        25915500,
-        25202300,
-        26329800,
-        25152500
+        20535000,
+        20851500,
+        20115800,
+        21152200,
+        20255200
       ],
-      "elapsed_ns": 130128600,
-      "load_ns": 255719300
+      "elapsed_ns": 102910800,
+      "load_ns": 252277100
     },
     "steelix-wgpu-1": {
       "device": "NVIDIA GeForce RTX 5080 (Vulkan)",
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        11626300,
-        11551000,
-        11784500,
-        11821600,
-        11571700
+        11595800,
+        11488500,
+        11534500,
+        11547300,
+        11491800
       ],
-      "elapsed_ns": 58355700,
-      "load_ns": 354535900,
+      "elapsed_ns": 57658400,
+      "load_ns": 353960400,
       "execution_batch": 1,
       "outputs": [
         {
@@ -113,28 +113,28 @@
       "cpu_fallback_allowed": true,
       "warmup": 2,
       "latency_ns": [
-        12611200,
-        12961400,
-        12420800,
-        12249800,
-        12520800
+        12318800,
+        13285600,
+        12238500,
+        12113900,
+        12271500
       ],
-      "elapsed_ns": 62765000,
-      "load_ns": 359006900
+      "elapsed_ns": 62229000,
+      "load_ns": 354440000
     },
     "steelix-cpu-2": {
       "device": "CPU",
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        49131200,
-        48704200,
-        48870200,
-        48783700,
-        49075100
+        49394200,
+        48822800,
+        48873900,
+        50243600,
+        49095200
       ],
-      "elapsed_ns": 244566100,
-      "load_ns": 121881800,
+      "elapsed_ns": 246431500,
+      "load_ns": 127426300,
       "execution_batch": 2,
       "outputs": [
         {
@@ -153,28 +153,28 @@
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        41423400,
-        41084100,
-        42152900,
-        42474200,
-        41437100
+        40650000,
+        40903200,
+        41025600,
+        41568300,
+        40466500
       ],
-      "elapsed_ns": 208573100,
-      "load_ns": 248913700
+      "elapsed_ns": 204614900,
+      "load_ns": 251958600
     },
     "steelix-wgpu-2": {
       "device": "NVIDIA GeForce RTX 5080 (Vulkan)",
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        13406600,
-        13371900,
-        13385700,
-        13385300,
-        13566800
+        13488500,
+        13653800,
+        13436000,
+        13443300,
+        13808900
       ],
-      "elapsed_ns": 67116900,
-      "load_ns": 400324100,
+      "elapsed_ns": 67831200,
+      "load_ns": 393052200,
       "execution_batch": 2,
       "outputs": [
         {
@@ -193,14 +193,14 @@
       "cpu_fallback_allowed": true,
       "warmup": 2,
       "latency_ns": [
-        16877000,
-        16939600,
-        17222400,
-        16681500,
-        17353700
+        16721700,
+        16233500,
+        16463000,
+        16125800,
+        16089800
       ],
-      "elapsed_ns": 85075500,
-      "load_ns": 348287500
+      "elapsed_ns": 81634500,
+      "load_ns": 348339800
     }
   },
   "batdetect2-uk": {
@@ -249,8 +249,8 @@
     ],
     "native": false,
     "binaries": {
-      "steelix": "708a2b9166ae2609bef05eceb1e0e0a75c8a81b71ca3c8201155e274836a4e6e",
-      "ort": "65ae69919ad085f415bf6641b0f38264ea096ddd3b49f4ebe7b34379998e3737"
+      "steelix": "3cf19cf471bfb43a5e157b55da18386924b84d468e72997569f22b5648a483ad",
+      "ort": "ea5421ad01c1292e792879e0789510bec0e237431f18dd38faff6e68065cead8"
     },
     "input_sha256": {
       "1": "7435c767ca40ced01cf8e090d26794a9679c3470c11dcc9064e8b88c1801c419",
@@ -261,14 +261,14 @@
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        14227800,
-        14251300,
-        15853800,
-        14990300,
-        14143300
+        15542500,
+        14388200,
+        14095600,
+        14531100,
+        15053800
       ],
-      "elapsed_ns": 73467800,
-      "load_ns": 18502400,
+      "elapsed_ns": 73612600,
+      "load_ns": 18505800,
       "execution_batch": 1,
       "outputs": [
         {
@@ -360,28 +360,28 @@
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        16582100,
-        17065700,
-        15976200,
-        16661900,
-        16766600
+        16597400,
+        17122300,
+        19975800,
+        17650300,
+        17589800
       ],
-      "elapsed_ns": 83054100,
-      "load_ns": 54312100
+      "elapsed_ns": 88936900,
+      "load_ns": 55460600
     },
     "steelix-wgpu-1": {
       "device": "NVIDIA GeForce RTX 5080 (Vulkan)",
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        8680400,
-        8659700,
-        8742700,
-        8641200,
-        8708800
+        8572700,
+        8693300,
+        8571300,
+        8715000,
+        8788400
       ],
-      "elapsed_ns": 43433400,
-      "load_ns": 253251300,
+      "elapsed_ns": 43341600,
+      "load_ns": 249357400,
       "execution_batch": 1,
       "outputs": [
         {
@@ -473,28 +473,28 @@
       "cpu_fallback_allowed": true,
       "warmup": 2,
       "latency_ns": [
-        9383600,
-        9151700,
-        8818600,
-        9608500,
-        8751200
+        8906900,
+        8930500,
+        8863800,
+        8738600,
+        8578100
       ],
-      "elapsed_ns": 45715000,
-      "load_ns": 224718500
+      "elapsed_ns": 44018700,
+      "load_ns": 215322400
     },
     "steelix-cpu-2": {
       "device": "CPU",
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        29031400,
-        28598700,
-        29300800,
-        28826000,
-        29797700
+        28364100,
+        28770800,
+        28153100,
+        28869800,
+        29391000
       ],
-      "elapsed_ns": 145556200,
-      "load_ns": 44839300,
+      "elapsed_ns": 143550200,
+      "load_ns": 44221400,
       "execution_batch": 1,
       "outputs": [
         {
@@ -586,14 +586,14 @@
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        17155200,
-        17292600,
-        17061900,
-        17058800,
-        17116500
+        17115900,
+        17502900,
+        17242500,
+        17161900,
+        17332300
       ],
-      "elapsed_ns": 85685600,
-      "load_ns": 271897500,
+      "elapsed_ns": 86356200,
+      "load_ns": 306612600,
       "execution_batch": 1,
       "outputs": [
         {
@@ -719,8 +719,8 @@
     ],
     "native": true,
     "binaries": {
-      "steelix": "708a2b9166ae2609bef05eceb1e0e0a75c8a81b71ca3c8201155e274836a4e6e",
-      "ort": "65ae69919ad085f415bf6641b0f38264ea096ddd3b49f4ebe7b34379998e3737"
+      "steelix": "3cf19cf471bfb43a5e157b55da18386924b84d468e72997569f22b5648a483ad",
+      "ort": "ea5421ad01c1292e792879e0789510bec0e237431f18dd38faff6e68065cead8"
     },
     "input_sha256": {
       "1": "fa49ad92c6d74b2a5f7f937d045d35c5329802a668c1b7190ac8bf7687b6bbee",
@@ -731,14 +731,14 @@
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        133025600,
-        132585400,
-        133022900,
-        134672300,
-        131646500
+        123109900,
+        125795400,
+        122839800,
+        124256900,
+        125072800
       ],
-      "elapsed_ns": 664954300,
-      "load_ns": 597635900,
+      "elapsed_ns": 621077300,
+      "load_ns": 595801300,
       "execution_batch": 1,
       "outputs": [
         {
@@ -757,28 +757,28 @@
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        96082500,
-        95784700,
-        97652900,
-        99301400,
-        94770800
+        98057600,
+        97755000,
+        101692300,
+        99706200,
+        98848800
       ],
-      "elapsed_ns": 483593500,
-      "load_ns": 1095204000
+      "elapsed_ns": 496061700,
+      "load_ns": 1094911400
     },
     "steelix-wgpu-1": {
       "device": "NVIDIA GeForce RTX 5080 (Vulkan)",
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        30668800,
-        30703200,
-        31120100,
-        30802900,
-        30709800
+        15432400,
+        15190500,
+        15015300,
+        15048700,
+        15471900
       ],
-      "elapsed_ns": 154006200,
-      "load_ns": 887659300,
+      "elapsed_ns": 76159300,
+      "load_ns": 1064575000,
       "execution_batch": 1,
       "outputs": [
         {
@@ -797,28 +797,28 @@
       "cpu_fallback_allowed": true,
       "warmup": 2,
       "latency_ns": [
-        24584000,
-        24511000,
-        24452400,
-        24399400,
-        24319900
+        24625100,
+        24555300,
+        24453400,
+        24448100,
+        24332800
       ],
-      "elapsed_ns": 122268000,
-      "load_ns": 1216443400
+      "elapsed_ns": 122415600,
+      "load_ns": 1192562300
     },
     "steelix-cpu-2": {
       "device": "CPU",
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        235215400,
-        235448400,
-        243641800,
-        233553200,
-        238964100
+        232830200,
+        232862500,
+        231758500,
+        235812900,
+        238944800
       ],
-      "elapsed_ns": 1186825200,
-      "load_ns": 596181100,
+      "elapsed_ns": 1172210500,
+      "load_ns": 617072800,
       "execution_batch": 2,
       "outputs": [
         {
@@ -837,28 +837,28 @@
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        189004400,
-        192712300,
-        193106200,
-        187126300,
-        188862400
+        199696800,
+        197304600,
+        198700600,
+        197583500,
+        198860800
       ],
-      "elapsed_ns": 950813300,
-      "load_ns": 1079579400
+      "elapsed_ns": 992147700,
+      "load_ns": 1103825700
     },
     "steelix-wgpu-2": {
       "device": "NVIDIA GeForce RTX 5080 (Vulkan)",
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        59643200,
-        60262500,
-        60414400,
-        60232600,
-        60380800
+        23650300,
+        23478200,
+        23991100,
+        23471300,
+        23786100
       ],
-      "elapsed_ns": 300934200,
-      "load_ns": 892884700,
+      "elapsed_ns": 118378000,
+      "load_ns": 1031170700,
       "execution_batch": 2,
       "outputs": [
         {
@@ -877,14 +877,14 @@
       "cpu_fallback_allowed": true,
       "warmup": 2,
       "latency_ns": [
-        35216700,
-        35007200,
-        34678000,
-        34710900,
-        34686900
+        35082300,
+        34799600,
+        34707300,
+        34731300,
+        34726900
       ],
-      "elapsed_ns": 174300900,
-      "load_ns": 1197171500
+      "elapsed_ns": 174048400,
+      "load_ns": 1164182200
     }
   },
   "boquilanet-cl": {
@@ -916,8 +916,8 @@
     ],
     "native": false,
     "binaries": {
-      "steelix": "708a2b9166ae2609bef05eceb1e0e0a75c8a81b71ca3c8201155e274836a4e6e",
-      "ort": "65ae69919ad085f415bf6641b0f38264ea096ddd3b49f4ebe7b34379998e3737"
+      "steelix": "3cf19cf471bfb43a5e157b55da18386924b84d468e72997569f22b5648a483ad",
+      "ort": "ea5421ad01c1292e792879e0789510bec0e237431f18dd38faff6e68065cead8"
     },
     "input_sha256": {
       "1": "16c6f51b3a84f01fde56d2c2542581a7ba8cda3375620252f494512085f7b077",
@@ -928,14 +928,14 @@
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        235069900,
-        237011900,
-        237727100,
-        238461800,
-        238816500
+        238274000,
+        239747300,
+        240060800,
+        240919400,
+        246898400
       ],
-      "elapsed_ns": 1187088400,
-      "load_ns": 144732800,
+      "elapsed_ns": 1205901400,
+      "load_ns": 145520900,
       "execution_batch": 1,
       "outputs": [
         {
@@ -955,28 +955,28 @@
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        249274300,
-        253661800,
-        246622200,
-        246857300,
-        244981800
+        248716000,
+        247606400,
+        249033300,
+        247860900,
+        246456600
       ],
-      "elapsed_ns": 1241399100,
-      "load_ns": 216637500
+      "elapsed_ns": 1239674500,
+      "load_ns": 213262900
     },
     "steelix-wgpu-1": {
       "device": "NVIDIA GeForce RTX 5080 (Vulkan)",
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        33340800,
-        33384500,
-        33512900,
-        33428000,
-        33599800
+        33486000,
+        33337100,
+        33335700,
+        33309400,
+        33683400
       ],
-      "elapsed_ns": 167266700,
-      "load_ns": 393104600,
+      "elapsed_ns": 167152100,
+      "load_ns": 393346700,
       "execution_batch": 1,
       "outputs": [
         {
@@ -996,28 +996,28 @@
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        39565100,
-        39732500,
-        40331400,
-        40120200,
-        40355200
+        39399300,
+        39586000,
+        39953000,
+        39569300,
+        39713800
       ],
-      "elapsed_ns": 200105300,
-      "load_ns": 344342300
+      "elapsed_ns": 198222700,
+      "load_ns": 342594300
     },
     "steelix-cpu-2": {
       "device": "CPU",
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        473977000,
-        474916400,
-        480212600,
-        474641200,
-        476617800
+        477922700,
+        473566400,
+        481538600,
+        482330600,
+        478686100
       ],
-      "elapsed_ns": 2380367100,
-      "load_ns": 149035500,
+      "elapsed_ns": 2394046000,
+      "load_ns": 150207500,
       "execution_batch": 2,
       "outputs": [
         {
@@ -1037,14 +1037,14 @@
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        60647100,
-        60764100,
-        60836300,
-        61034000,
-        61398300
+        61056800,
+        61033200,
+        60836600,
+        61259600,
+        61243600
       ],
-      "elapsed_ns": 304681600,
-      "load_ns": 396275900,
+      "elapsed_ns": 305431000,
+      "load_ns": 390314100,
       "execution_batch": 2,
       "outputs": [
         {
@@ -1089,8 +1089,8 @@
     ],
     "native": false,
     "binaries": {
-      "steelix": "708a2b9166ae2609bef05eceb1e0e0a75c8a81b71ca3c8201155e274836a4e6e",
-      "ort": "65ae69919ad085f415bf6641b0f38264ea096ddd3b49f4ebe7b34379998e3737"
+      "steelix": "3cf19cf471bfb43a5e157b55da18386924b84d468e72997569f22b5648a483ad",
+      "ort": "ea5421ad01c1292e792879e0789510bec0e237431f18dd38faff6e68065cead8"
     },
     "input_sha256": {
       "1": "16c6f51b3a84f01fde56d2c2542581a7ba8cda3375620252f494512085f7b077",
@@ -1101,14 +1101,14 @@
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        238667800,
-        239522800,
-        240674400,
-        240928800,
-        239504100
+        239096000,
+        240417100,
+        239097200,
+        239161800,
+        240077100
       ],
-      "elapsed_ns": 1199299800,
-      "load_ns": 143846600,
+      "elapsed_ns": 1197851000,
+      "load_ns": 144085700,
       "execution_batch": 1,
       "outputs": [
         {
@@ -1128,28 +1128,28 @@
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        249767900,
-        260266600,
-        248594100,
-        244373600,
-        247899000
+        247379100,
+        252389900,
+        248804400,
+        249313600,
+        248413200
       ],
-      "elapsed_ns": 1250902900,
-      "load_ns": 215960100
+      "elapsed_ns": 1246301300,
+      "load_ns": 217538100
     },
     "steelix-wgpu-1": {
       "device": "NVIDIA GeForce RTX 5080 (Vulkan)",
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        33192500,
-        33489700,
-        33382400,
-        33227000,
-        33392400
+        33175800,
+        33298700,
+        33319000,
+        33359900,
+        33299800
       ],
-      "elapsed_ns": 166684800,
-      "load_ns": 391045200,
+      "elapsed_ns": 166453800,
+      "load_ns": 386383700,
       "execution_batch": 1,
       "outputs": [
         {
@@ -1169,28 +1169,28 @@
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        40064100,
-        40285900,
-        40623100,
-        40889500,
-        40402000
+        39642200,
+        39599500,
+        39872600,
+        39512300,
+        39869500
       ],
-      "elapsed_ns": 202266700,
-      "load_ns": 368515600
+      "elapsed_ns": 198497400,
+      "load_ns": 344123200
     },
     "steelix-cpu-2": {
       "device": "CPU",
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        467706700,
-        469425300,
-        469370900,
-        471189200,
-        472471300
+        467812600,
+        469424400,
+        470363200,
+        470780500,
+        474090400
       ],
-      "elapsed_ns": 2350165100,
-      "load_ns": 152097300,
+      "elapsed_ns": 2352472600,
+      "load_ns": 152374100,
       "execution_batch": 2,
       "outputs": [
         {
@@ -1210,14 +1210,14 @@
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        60360400,
-        60566100,
-        60659300,
-        60665900,
-        60583300
+        60619000,
+        60806900,
+        60865400,
+        60843400,
+        60889600
       ],
-      "elapsed_ns": 302836200,
-      "load_ns": 396783600,
+      "elapsed_ns": 304025400,
+      "load_ns": 386369300,
       "execution_batch": 2,
       "outputs": [
         {
@@ -1274,8 +1274,8 @@
     ],
     "native": false,
     "binaries": {
-      "steelix": "708a2b9166ae2609bef05eceb1e0e0a75c8a81b71ca3c8201155e274836a4e6e",
-      "ort": "65ae69919ad085f415bf6641b0f38264ea096ddd3b49f4ebe7b34379998e3737"
+      "steelix": "3cf19cf471bfb43a5e157b55da18386924b84d468e72997569f22b5648a483ad",
+      "ort": "ea5421ad01c1292e792879e0789510bec0e237431f18dd38faff6e68065cead8"
     },
     "input_sha256": {
       "1": "89822a5d4bef612b66d4ab3100dc2b24e8f41be615682608c8c0d4a29ac47228",
@@ -1286,14 +1286,14 @@
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        103525600,
-        104632200,
-        103158200,
-        105292900,
-        105463100
+        105144800,
+        103964600,
+        104071000,
+        105372000,
+        104359500
       ],
-      "elapsed_ns": 522073800,
-      "load_ns": 94959900,
+      "elapsed_ns": 522913600,
+      "load_ns": 95054500,
       "execution_batch": 1,
       "outputs": [
         {
@@ -1316,28 +1316,28 @@
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        104382800,
-        103784700,
-        105751200,
-        109479100,
-        104831500
+        104321300,
+        106222300,
+        104139700,
+        103715600,
+        104192300
       ],
-      "elapsed_ns": 528230600,
-      "load_ns": 172914500
+      "elapsed_ns": 522592600,
+      "load_ns": 170128000
     },
     "steelix-wgpu-1": {
       "device": "NVIDIA GeForce RTX 5080 (Vulkan)",
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        39949500,
-        39760300,
-        39827800,
-        39799700,
-        39828300
+        40062600,
+        40157100,
+        40056700,
+        40357700,
+        40172000
       ],
-      "elapsed_ns": 199166300,
-      "load_ns": 352225400,
+      "elapsed_ns": 200807100,
+      "load_ns": 364772600,
       "execution_batch": 1,
       "outputs": [
         {
@@ -1360,28 +1360,28 @@
       "cpu_fallback_allowed": true,
       "warmup": 2,
       "latency_ns": [
-        18736900,
-        19042800,
-        19073800,
-        18479500,
-        18647100
+        18206300,
+        18300700,
+        18636300,
+        18237300,
+        18267300
       ],
-      "elapsed_ns": 93982300,
-      "load_ns": 342945600
+      "elapsed_ns": 91648600,
+      "load_ns": 329433200
     },
     "steelix-cpu-2": {
       "device": "CPU",
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        203485400,
-        203644500,
-        204347400,
-        204532600,
-        203348200
+        205016400,
+        205709100,
+        205726100,
+        206018800,
+        205245400
       ],
-      "elapsed_ns": 1019360400,
-      "load_ns": 98213700,
+      "elapsed_ns": 1027717600,
+      "load_ns": 102366900,
       "execution_batch": 2,
       "outputs": [
         {
@@ -1404,14 +1404,14 @@
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        56951000,
-        57000200,
-        57079300,
-        57160200,
-        57364100
+        57262900,
+        56906800,
+        56972700,
+        56953400,
+        57220300
       ],
-      "elapsed_ns": 285555700,
-      "load_ns": 373198000,
+      "elapsed_ns": 285316700,
+      "load_ns": 356760200,
       "execution_batch": 2,
       "outputs": [
         {
@@ -1504,8 +1504,8 @@
     ],
     "native": false,
     "binaries": {
-      "steelix": "708a2b9166ae2609bef05eceb1e0e0a75c8a81b71ca3c8201155e274836a4e6e",
-      "ort": "65ae69919ad085f415bf6641b0f38264ea096ddd3b49f4ebe7b34379998e3737"
+      "steelix": "3cf19cf471bfb43a5e157b55da18386924b84d468e72997569f22b5648a483ad",
+      "ort": "ea5421ad01c1292e792879e0789510bec0e237431f18dd38faff6e68065cead8"
     },
     "input_sha256": {
       "1": "89822a5d4bef612b66d4ab3100dc2b24e8f41be615682608c8c0d4a29ac47228",
@@ -1516,14 +1516,14 @@
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        124954300,
-        124611300,
-        123897900,
-        123722200,
-        124349700
+        121912200,
+        123004100,
+        120539700,
+        122020000,
+        123117500
       ],
-      "elapsed_ns": 621536800,
-      "load_ns": 190363300,
+      "elapsed_ns": 610594700,
+      "load_ns": 186149000,
       "execution_batch": 1,
       "outputs": [
         {
@@ -1546,28 +1546,28 @@
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        118652800,
-        120421300,
-        118278700,
-        122022100,
-        121559300
+        117827900,
+        117596000,
+        119751000,
+        120540400,
+        121343500
       ],
-      "elapsed_ns": 600935700,
-      "load_ns": 270464600
+      "elapsed_ns": 597060700,
+      "load_ns": 272129400
     },
     "steelix-wgpu-1": {
       "device": "NVIDIA GeForce RTX 5080 (Vulkan)",
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        46062500,
-        45992200,
-        45988700,
-        46017300,
-        45996200
+        45944900,
+        46064700,
+        46092700,
+        45904200,
+        46243700
       ],
-      "elapsed_ns": 230057400,
-      "load_ns": 452751900,
+      "elapsed_ns": 230251300,
+      "load_ns": 443251300,
       "execution_batch": 1,
       "outputs": [
         {
@@ -1590,28 +1590,28 @@
       "cpu_fallback_allowed": true,
       "warmup": 2,
       "latency_ns": [
-        24863900,
-        25174800,
-        24855600,
-        24869900,
-        24816100
+        25139000,
+        24992000,
+        24541500,
+        24546300,
+        24781200
       ],
-      "elapsed_ns": 124582200,
-      "load_ns": 402809400
+      "elapsed_ns": 124001000,
+      "load_ns": 382998300
     },
     "steelix-cpu-2": {
       "device": "CPU",
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        242399800,
-        238831800,
-        241263300,
-        243168200,
-        239373100
+        236714000,
+        240800100,
+        240164000,
+        240301900,
+        239425800
       ],
-      "elapsed_ns": 1205038000,
-      "load_ns": 330316900,
+      "elapsed_ns": 1197407500,
+      "load_ns": 332389900,
       "execution_batch": 1,
       "outputs": [
         {
@@ -1634,14 +1634,14 @@
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        92958100,
-        92975600,
-        93164600,
-        93223800,
-        93557800
+        93225700,
+        93501800,
+        93767400,
+        93216300,
+        93486900
       ],
-      "elapsed_ns": 465880800,
-      "load_ns": 600356100,
+      "elapsed_ns": 467199100,
+      "load_ns": 599482300,
       "execution_batch": 1,
       "outputs": [
         {
@@ -1724,8 +1724,8 @@
     ],
     "native": false,
     "binaries": {
-      "steelix": "708a2b9166ae2609bef05eceb1e0e0a75c8a81b71ca3c8201155e274836a4e6e",
-      "ort": "65ae69919ad085f415bf6641b0f38264ea096ddd3b49f4ebe7b34379998e3737"
+      "steelix": "3cf19cf471bfb43a5e157b55da18386924b84d468e72997569f22b5648a483ad",
+      "ort": "ea5421ad01c1292e792879e0789510bec0e237431f18dd38faff6e68065cead8"
     },
     "input_sha256": {
       "1": "16c6f51b3a84f01fde56d2c2542581a7ba8cda3375620252f494512085f7b077",
@@ -1736,14 +1736,14 @@
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        929118000,
-        926277900,
-        920893900,
-        920677700,
-        918720300
+        912659500,
+        910063700,
+        915539400,
+        909303500,
+        910178500
       ],
-      "elapsed_ns": 4615689100,
-      "load_ns": 198802000,
+      "elapsed_ns": 4557746800,
+      "load_ns": 196061900,
       "execution_batch": 1,
       "outputs": [
         {
@@ -1763,28 +1763,28 @@
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        574466500,
-        574494800,
-        568978300,
-        568134200,
-        571209000
+        567122800,
+        566816100,
+        568266700,
+        568184600,
+        570169000
       ],
-      "elapsed_ns": 2857284700,
-      "load_ns": 298276800
+      "elapsed_ns": 2840560400,
+      "load_ns": 299487600
     },
     "steelix-wgpu-1": {
       "device": "NVIDIA GeForce RTX 5080 (Vulkan)",
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        72142300,
-        72164500,
-        71994500,
-        71827400,
-        72045500
+        71756000,
+        71855700,
+        72032000,
+        71887100,
+        71823000
       ],
-      "elapsed_ns": 360175400,
-      "load_ns": 477049700,
+      "elapsed_ns": 359354600,
+      "load_ns": 471192500,
       "execution_batch": 1,
       "outputs": [
         {
@@ -1804,28 +1804,28 @@
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        74462200,
-        73869300,
-        74061900,
-        74155500,
-        74047600
+        73454800,
+        73750300,
+        73439400,
+        73362600,
+        73484100
       ],
-      "elapsed_ns": 370598100,
-      "load_ns": 434258800
+      "elapsed_ns": 367493500,
+      "load_ns": 435469600
     },
     "steelix-cpu-2": {
       "device": "CPU",
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        1840185800,
-        1842619000,
-        1838582600,
-        1840376300,
-        1842975500
+        1833506700,
+        1830731000,
+        1833422800,
+        1839398900,
+        1834277600
       ],
-      "elapsed_ns": 9204741000,
-      "load_ns": 195890700,
+      "elapsed_ns": 9171338900,
+      "load_ns": 199615100,
       "execution_batch": 2,
       "outputs": [
         {
@@ -1845,14 +1845,14 @@
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        137256300,
-        137231500,
-        137637400,
-        137561400,
-        137433600
+        137452100,
+        137487200,
+        137505000,
+        137559900,
+        137227600
       ],
-      "elapsed_ns": 687121300,
-      "load_ns": 473853500,
+      "elapsed_ns": 687233400,
+      "load_ns": 472422000,
       "execution_batch": 2,
       "outputs": [
         {
@@ -1908,8 +1908,8 @@
     ],
     "native": true,
     "binaries": {
-      "steelix": "708a2b9166ae2609bef05eceb1e0e0a75c8a81b71ca3c8201155e274836a4e6e",
-      "ort": "65ae69919ad085f415bf6641b0f38264ea096ddd3b49f4ebe7b34379998e3737"
+      "steelix": "3cf19cf471bfb43a5e157b55da18386924b84d468e72997569f22b5648a483ad",
+      "ort": "ea5421ad01c1292e792879e0789510bec0e237431f18dd38faff6e68065cead8"
     },
     "input_sha256": {
       "1": "fa49ad92c6d74b2a5f7f937d045d35c5329802a668c1b7190ac8bf7687b6bbee",
@@ -1920,14 +1920,14 @@
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        26808000,
-        27646900,
-        27812400,
-        28194500,
-        27698800
+        26999900,
+        26743600,
+        26962500,
+        26749800,
+        27056100
       ],
-      "elapsed_ns": 138161800,
-      "load_ns": 172940800,
+      "elapsed_ns": 134512600,
+      "load_ns": 177310800,
       "execution_batch": 1,
       "outputs": [
         {
@@ -1946,28 +1946,28 @@
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        25595800,
-        26074600,
-        25084700,
-        25422000,
-        25667000
+        25688700,
+        25038000,
+        25769900,
+        24896100,
+        26083700
       ],
-      "elapsed_ns": 127845500,
-      "load_ns": 286673500
+      "elapsed_ns": 127477800,
+      "load_ns": 336039900
     },
     "steelix-wgpu-1": {
       "device": "NVIDIA GeForce RTX 5080 (Vulkan)",
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        13421200,
-        13864200,
-        13748900,
-        13330800,
-        13466300
+        6056600,
+        6001700,
+        5944300,
+        5960700,
+        5943800
       ],
-      "elapsed_ns": 67832300,
-      "load_ns": 398731600,
+      "elapsed_ns": 29907600,
+      "load_ns": 499732600,
       "execution_batch": 1,
       "outputs": [
         {
@@ -1986,28 +1986,28 @@
       "cpu_fallback_allowed": true,
       "warmup": 2,
       "latency_ns": [
-        17336400,
-        17339000,
-        16829800,
-        17722000,
-        16888100
+        18156100,
+        17195700,
+        16907900,
+        18058500,
+        16655900
       ],
-      "elapsed_ns": 86116100,
-      "load_ns": 441672600
+      "elapsed_ns": 86974700,
+      "load_ns": 434932900
     },
     "steelix-cpu-2": {
       "device": "CPU",
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        49406600,
-        49407000,
-        49916100,
-        50231600,
-        50248800
+        48508700,
+        48217400,
+        48216100,
+        48227200,
+        48834300
       ],
-      "elapsed_ns": 249212200,
-      "load_ns": 177600100,
+      "elapsed_ns": 242004800,
+      "load_ns": 182878400,
       "execution_batch": 2,
       "outputs": [
         {
@@ -2026,28 +2026,28 @@
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        46399100,
-        46323400,
-        47538300,
-        47940900,
-        46526200
+        47246200,
+        45514500,
+        45874400,
+        48956000,
+        46329800
       ],
-      "elapsed_ns": 234729100,
-      "load_ns": 285568200
+      "elapsed_ns": 233922700,
+      "load_ns": 290952400
     },
     "steelix-wgpu-2": {
       "device": "NVIDIA GeForce RTX 5080 (Vulkan)",
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        16926700,
-        16994900,
-        17044200,
-        17077600,
-        16988100
+        7262300,
+        7485600,
+        7227300,
+        7236100,
+        7219900
       ],
-      "elapsed_ns": 85031900,
-      "load_ns": 410993400,
+      "elapsed_ns": 36431900,
+      "load_ns": 517619800,
       "execution_batch": 2,
       "outputs": [
         {
@@ -2066,14 +2066,14 @@
       "cpu_fallback_allowed": true,
       "warmup": 2,
       "latency_ns": [
-        21778100,
-        20697700,
-        21468800,
-        21028700,
-        20737400
+        21251900,
+        20982900,
+        20890700,
+        20361200,
+        21366100
       ],
-      "elapsed_ns": 105711700,
-      "load_ns": 446807900
+      "elapsed_ns": 104853400,
+      "load_ns": 423238000
     }
   },
   "dinov3-vitl16": {
@@ -2121,8 +2121,8 @@
     ],
     "native": true,
     "binaries": {
-      "steelix": "708a2b9166ae2609bef05eceb1e0e0a75c8a81b71ca3c8201155e274836a4e6e",
-      "ort": "65ae69919ad085f415bf6641b0f38264ea096ddd3b49f4ebe7b34379998e3737"
+      "steelix": "3cf19cf471bfb43a5e157b55da18386924b84d468e72997569f22b5648a483ad",
+      "ort": "ea5421ad01c1292e792879e0789510bec0e237431f18dd38faff6e68065cead8"
     },
     "input_sha256": {
       "1": "fa49ad92c6d74b2a5f7f937d045d35c5329802a668c1b7190ac8bf7687b6bbee",
@@ -2133,14 +2133,14 @@
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        95132900,
-        96619600,
-        95592400,
-        96196700,
-        96173300
+        98727700,
+        96579100,
+        96846600,
+        98319100,
+        96991800
       ],
-      "elapsed_ns": 479715700,
-      "load_ns": 624819600,
+      "elapsed_ns": 487466000,
+      "load_ns": 619675000,
       "execution_batch": 1,
       "outputs": [
         {
@@ -2159,28 +2159,28 @@
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        82545400,
-        77806300,
-        77825000,
-        77532300,
-        79298100
+        79085500,
+        78499600,
+        80996000,
+        79034300,
+        79581800
       ],
-      "elapsed_ns": 395008300,
-      "load_ns": 1173063500
+      "elapsed_ns": 397198400,
+      "load_ns": 1187255900
     },
     "steelix-wgpu-1": {
       "device": "NVIDIA GeForce RTX 5080 (Vulkan)",
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        31076100,
-        30816600,
-        30796800,
-        30791100,
-        30792200
+        15534100,
+        15459900,
+        15537100,
+        15685500,
+        15485200
       ],
-      "elapsed_ns": 154273400,
-      "load_ns": 922097300,
+      "elapsed_ns": 77702500,
+      "load_ns": 1046688600,
       "execution_batch": 1,
       "outputs": [
         {
@@ -2199,28 +2199,28 @@
       "cpu_fallback_allowed": true,
       "warmup": 2,
       "latency_ns": [
-        26911400,
-        27327100,
-        26621000,
-        26966700,
-        26996700
+        26856800,
+        26938200,
+        26504700,
+        26502300,
+        26603800
       ],
-      "elapsed_ns": 134824800,
-      "load_ns": 1225704500
+      "elapsed_ns": 133406900,
+      "load_ns": 1187512500
     },
     "steelix-cpu-2": {
       "device": "CPU",
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        177888100,
-        177978100,
-        179791300,
-        177652600,
-        176818200
+        175945100,
+        175156400,
+        175396500,
+        175676200,
+        173720900
       ],
-      "elapsed_ns": 890129100,
-      "load_ns": 631853400,
+      "elapsed_ns": 875896200,
+      "load_ns": 633270400,
       "execution_batch": 2,
       "outputs": [
         {
@@ -2239,28 +2239,28 @@
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        142578200,
-        143221400,
-        145949400,
-        142505200,
-        142283100
+        146474900,
+        145705600,
+        147160000,
+        146583500,
+        146954900
       ],
-      "elapsed_ns": 716539500,
-      "load_ns": 1172838600
+      "elapsed_ns": 732880600,
+      "load_ns": 1173146200
     },
     "steelix-wgpu-2": {
       "device": "NVIDIA GeForce RTX 5080 (Vulkan)",
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        38997000,
-        39169900,
-        39102800,
-        39630200,
-        39669500
+        20537600,
+        20267600,
+        20281200,
+        20344700,
+        20280900
       ],
-      "elapsed_ns": 196570300,
-      "load_ns": 927200700,
+      "elapsed_ns": 101712700,
+      "load_ns": 1013514000,
       "execution_batch": 2,
       "outputs": [
         {
@@ -2279,14 +2279,14 @@
       "cpu_fallback_allowed": true,
       "warmup": 2,
       "latency_ns": [
-        33652900,
-        33243600,
-        33281000,
-        33527200,
-        33397300
+        33728600,
+        33302400,
+        33777800,
+        33349700,
+        33371300
       ],
-      "elapsed_ns": 167103300,
-      "load_ns": 1225409400
+      "elapsed_ns": 167531500,
+      "load_ns": 1184181200
     }
   },
   "dinov3-vits16": {
@@ -2329,8 +2329,8 @@
     ],
     "native": true,
     "binaries": {
-      "steelix": "708a2b9166ae2609bef05eceb1e0e0a75c8a81b71ca3c8201155e274836a4e6e",
-      "ort": "65ae69919ad085f415bf6641b0f38264ea096ddd3b49f4ebe7b34379998e3737"
+      "steelix": "3cf19cf471bfb43a5e157b55da18386924b84d468e72997569f22b5648a483ad",
+      "ort": "ea5421ad01c1292e792879e0789510bec0e237431f18dd38faff6e68065cead8"
     },
     "input_sha256": {
       "1": "fa49ad92c6d74b2a5f7f937d045d35c5329802a668c1b7190ac8bf7687b6bbee",
@@ -2341,14 +2341,14 @@
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        10461200,
-        10221400,
-        9935000,
-        9827500,
-        10260200
+        10360800,
+        9979200,
+        10966600,
+        10288800,
+        11623100
       ],
-      "elapsed_ns": 50706100,
-      "load_ns": 46878200,
+      "elapsed_ns": 53219400,
+      "load_ns": 49412600,
       "execution_batch": 1,
       "outputs": [
         {
@@ -2367,28 +2367,28 @@
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        11109900,
-        10374100,
-        10581600,
-        10032700,
-        9816300
+        10628600,
+        9987200,
+        9852400,
+        9974900,
+        10633600
       ],
-      "elapsed_ns": 51915700,
-      "load_ns": 127901200
+      "elapsed_ns": 51077800,
+      "load_ns": 124817700
     },
     "steelix-wgpu-1": {
       "device": "NVIDIA GeForce RTX 5080 (Vulkan)",
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        6728400,
-        7014600,
-        6726900,
-        6744800,
-        6720000
+        4104700,
+        3966100,
+        4001600,
+        3984400,
+        3976300
       ],
-      "elapsed_ns": 33935300,
-      "load_ns": 269709800,
+      "elapsed_ns": 20033500,
+      "load_ns": 383436700,
       "execution_batch": 1,
       "outputs": [
         {
@@ -2407,28 +2407,28 @@
       "cpu_fallback_allowed": true,
       "warmup": 2,
       "latency_ns": [
-        12214300,
-        12271700,
-        13070200,
-        12793800,
-        12293100
+        12343000,
+        12152200,
+        13338800,
+        12621300,
+        12450100
       ],
-      "elapsed_ns": 62643700,
-      "load_ns": 283871000
+      "elapsed_ns": 62906000,
+      "load_ns": 286125700
     },
     "steelix-cpu-2": {
       "device": "CPU",
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        18261600,
-        17273100,
-        18052200,
-        17627800,
-        17141500
+        17685900,
+        17347000,
+        17928500,
+        17622200,
+        17188500
       ],
-      "elapsed_ns": 88357400,
-      "load_ns": 44564600,
+      "elapsed_ns": 87773000,
+      "load_ns": 45472000,
       "execution_batch": 2,
       "outputs": [
         {
@@ -2447,28 +2447,28 @@
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        16954900,
-        16529700,
-        20357000,
-        17917900,
-        17575400
+        17714400,
+        16884000,
+        16538700,
+        17872100,
+        16704000
       ],
-      "elapsed_ns": 89336000,
-      "load_ns": 126077000
+      "elapsed_ns": 85714600,
+      "load_ns": 131934200
     },
     "steelix-wgpu-2": {
       "device": "NVIDIA GeForce RTX 5080 (Vulkan)",
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        7510300,
-        7739200,
-        7781300,
-        7500900,
-        7495800
+        4804500,
+        4582200,
+        4380900,
+        4365200,
+        4370800
       ],
-      "elapsed_ns": 38028100,
-      "load_ns": 281378800,
+      "elapsed_ns": 22504200,
+      "load_ns": 359945800,
       "execution_batch": 2,
       "outputs": [
         {
@@ -2487,14 +2487,14 @@
       "cpu_fallback_allowed": true,
       "warmup": 2,
       "latency_ns": [
-        14317100,
-        13943700,
-        13971500,
-        13787500,
-        13563500
+        14100400,
+        14397200,
+        14208100,
+        13498100,
+        13539000
       ],
-      "elapsed_ns": 69584600,
-      "load_ns": 289080800
+      "elapsed_ns": 69743900,
+      "load_ns": 283664300
     }
   },
   "dinov3-vits16plus": {
@@ -2537,8 +2537,8 @@
     ],
     "native": true,
     "binaries": {
-      "steelix": "708a2b9166ae2609bef05eceb1e0e0a75c8a81b71ca3c8201155e274836a4e6e",
-      "ort": "65ae69919ad085f415bf6641b0f38264ea096ddd3b49f4ebe7b34379998e3737"
+      "steelix": "3cf19cf471bfb43a5e157b55da18386924b84d468e72997569f22b5648a483ad",
+      "ort": "ea5421ad01c1292e792879e0789510bec0e237431f18dd38faff6e68065cead8"
     },
     "input_sha256": {
       "1": "fa49ad92c6d74b2a5f7f937d045d35c5329802a668c1b7190ac8bf7687b6bbee",
@@ -2549,14 +2549,14 @@
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        12751300,
-        12255100,
-        12721700,
-        12773200,
-        12149300
+        12393500,
+        12732300,
+        12241900,
+        11785500,
+        12220800
       ],
-      "elapsed_ns": 62651900,
-      "load_ns": 58315500,
+      "elapsed_ns": 61375300,
+      "load_ns": 59408900,
       "execution_batch": 1,
       "outputs": [
         {
@@ -2575,28 +2575,28 @@
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        12496200,
-        12265200,
-        11861700,
-        12024100,
-        13096100
+        11805500,
+        11634700,
+        12454700,
+        11897100,
+        11818000
       ],
-      "elapsed_ns": 61744000,
-      "load_ns": 147555000
+      "elapsed_ns": 59611400,
+      "load_ns": 151498600
     },
     "steelix-wgpu-1": {
       "device": "NVIDIA GeForce RTX 5080 (Vulkan)",
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        7354500,
-        7337500,
-        7347800,
-        7290200,
-        7291400
+        4346900,
+        4362000,
+        4522000,
+        4692300,
+        4880000
       ],
-      "elapsed_ns": 36622000,
-      "load_ns": 285465300,
+      "elapsed_ns": 22803700,
+      "load_ns": 288087200,
       "execution_batch": 1,
       "outputs": [
         {
@@ -2615,28 +2615,28 @@
       "cpu_fallback_allowed": true,
       "warmup": 2,
       "latency_ns": [
-        13201200,
-        13625900,
-        13744500,
-        13890800,
-        13064200
+        13859400,
+        13200900,
+        12506200,
+        13536500,
+        13079200
       ],
-      "elapsed_ns": 67527600,
-      "load_ns": 302698500
+      "elapsed_ns": 66182500,
+      "load_ns": 308701900
     },
     "steelix-cpu-2": {
       "device": "CPU",
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        24642500,
-        22594500,
-        22902800,
-        22474100,
-        23110900
+        22081000,
+        22043900,
+        22976000,
+        22018900,
+        23701700
       ],
-      "elapsed_ns": 115725700,
-      "load_ns": 59315500,
+      "elapsed_ns": 112822500,
+      "load_ns": 61674900,
       "execution_batch": 2,
       "outputs": [
         {
@@ -2655,28 +2655,28 @@
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        20797200,
-        20518100,
-        21306600,
-        20146400,
-        20385600
+        19983000,
+        20808800,
+        20324200,
+        20618000,
+        20166200
       ],
-      "elapsed_ns": 103154900,
-      "load_ns": 147578000
+      "elapsed_ns": 101901500,
+      "load_ns": 149117800
     },
     "steelix-wgpu-2": {
       "device": "NVIDIA GeForce RTX 5080 (Vulkan)",
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        8640300,
-        8624600,
-        8655500,
-        8621400,
-        8646400
+        5046600,
+        4860900,
+        4956900,
+        5080700,
+        5020700
       ],
-      "elapsed_ns": 43188600,
-      "load_ns": 284657700,
+      "elapsed_ns": 24966500,
+      "load_ns": 292383200,
       "execution_batch": 2,
       "outputs": [
         {
@@ -2695,14 +2695,14 @@
       "cpu_fallback_allowed": true,
       "warmup": 2,
       "latency_ns": [
-        14346800,
-        14596500,
-        14699800,
-        14707900,
-        14378000
+        15283700,
+        14484500,
+        15224300,
+        14687200,
+        14352500
       ],
-      "elapsed_ns": 72729700,
-      "load_ns": 311843700
+      "elapsed_ns": 74032800,
+      "load_ns": 304728300
     }
   },
   "flat-bugL": {
@@ -2733,8 +2733,8 @@
     ],
     "native": false,
     "binaries": {
-      "steelix": "708a2b9166ae2609bef05eceb1e0e0a75c8a81b71ca3c8201155e274836a4e6e",
-      "ort": "65ae69919ad085f415bf6641b0f38264ea096ddd3b49f4ebe7b34379998e3737"
+      "steelix": "3cf19cf471bfb43a5e157b55da18386924b84d468e72997569f22b5648a483ad",
+      "ort": "ea5421ad01c1292e792879e0789510bec0e237431f18dd38faff6e68065cead8"
     },
     "input_sha256": {
       "1": "16c6f51b3a84f01fde56d2c2542581a7ba8cda3375620252f494512085f7b077",
@@ -2745,14 +2745,14 @@
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        276645400,
-        276923700,
-        275158900,
-        277862000,
-        277927200
+        272769300,
+        274422100,
+        274965100,
+        275530200,
+        275373800
       ],
-      "elapsed_ns": 1384518600,
-      "load_ns": 140129200,
+      "elapsed_ns": 1373062100,
+      "load_ns": 141313200,
       "execution_batch": 1,
       "outputs": [
         {
@@ -2783,28 +2783,28 @@
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        308609000,
-        303514700,
-        312797400,
-        300933200,
-        299548000
+        301699600,
+        314015300,
+        300362600,
+        302127400,
+        298900100
       ],
-      "elapsed_ns": 1525403400,
-      "load_ns": 211639500
+      "elapsed_ns": 1517106200,
+      "load_ns": 214484900
     },
     "steelix-wgpu-1": {
       "device": "NVIDIA GeForce RTX 5080 (Vulkan)",
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        38256100,
-        38309700,
-        38422900,
-        38324000,
-        38282100
+        38208800,
+        38214600,
+        38379300,
+        38360700,
+        38427200
       ],
-      "elapsed_ns": 191596600,
-      "load_ns": 397670400,
+      "elapsed_ns": 191592100,
+      "load_ns": 389681900,
       "execution_batch": 1,
       "outputs": [
         {
@@ -2835,28 +2835,28 @@
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        47870000,
-        48853500,
-        48698700,
-        48697100,
-        48595100
+        47507000,
+        47938900,
+        47932900,
+        47773100,
+        47492800
       ],
-      "elapsed_ns": 242716000,
-      "load_ns": 342361900
+      "elapsed_ns": 238646200,
+      "load_ns": 343965200
     },
     "steelix-cpu-2": {
       "device": "CPU",
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        549297400,
-        550937900,
-        552935200,
-        547361800,
-        561963200
+        544164400,
+        545272900,
+        546847900,
+        544781400,
+        546833900
       ],
-      "elapsed_ns": 2762498400,
-      "load_ns": 137495900,
+      "elapsed_ns": 2727902400,
+      "load_ns": 138764000,
       "execution_batch": 2,
       "outputs": [
         {
@@ -2887,14 +2887,14 @@
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        70104800,
-        70114200,
-        69993300,
-        70359500,
-        70513600
+        70434200,
+        70159800,
+        70308400,
+        70274000,
+        70460200
       ],
-      "elapsed_ns": 351086800,
-      "load_ns": 389480900,
+      "elapsed_ns": 351638200,
+      "load_ns": 383902300,
       "execution_batch": 2,
       "outputs": [
         {
@@ -2949,8 +2949,8 @@
     ],
     "native": false,
     "binaries": {
-      "steelix": "708a2b9166ae2609bef05eceb1e0e0a75c8a81b71ca3c8201155e274836a4e6e",
-      "ort": "65ae69919ad085f415bf6641b0f38264ea096ddd3b49f4ebe7b34379998e3737"
+      "steelix": "3cf19cf471bfb43a5e157b55da18386924b84d468e72997569f22b5648a483ad",
+      "ort": "ea5421ad01c1292e792879e0789510bec0e237431f18dd38faff6e68065cead8"
     },
     "input_sha256": {
       "1": "16c6f51b3a84f01fde56d2c2542581a7ba8cda3375620252f494512085f7b077",
@@ -2961,14 +2961,14 @@
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        145416900,
-        146144400,
-        147071200,
-        146157800,
-        147269600
+        145574600,
+        146522400,
+        146984000,
+        146808000,
+        147798200
       ],
-      "elapsed_ns": 732061900,
-      "load_ns": 80177900,
+      "elapsed_ns": 733689800,
+      "load_ns": 80092300,
       "execution_batch": 1,
       "outputs": [
         {
@@ -2999,28 +2999,28 @@
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        167593700,
-        167121700,
-        164818100,
-        168331300,
-        166718500
+        166433300,
+        165695500,
+        165310400,
+        165931200,
+        165929200
       ],
-      "elapsed_ns": 834584800,
-      "load_ns": 148454100
+      "elapsed_ns": 829301100,
+      "load_ns": 144765500
     },
     "steelix-wgpu-1": {
       "device": "NVIDIA GeForce RTX 5080 (Vulkan)",
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        23190500,
-        23167900,
-        23226500,
-        23170400,
-        23203200
+        23359300,
+        23207100,
+        23209300,
+        23188900,
+        23417600
       ],
-      "elapsed_ns": 115959900,
-      "load_ns": 334476800,
+      "elapsed_ns": 116383000,
+      "load_ns": 332249100,
       "execution_batch": 1,
       "outputs": [
         {
@@ -3051,28 +3051,28 @@
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        27051400,
-        27763300,
-        27752500,
-        27672500,
-        27637400
+        26611900,
+        26831100,
+        26471100,
+        26699200,
+        26648200
       ],
-      "elapsed_ns": 137878600,
-      "load_ns": 312519300
+      "elapsed_ns": 133262700,
+      "load_ns": 297629500
     },
     "steelix-cpu-2": {
       "device": "CPU",
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        296685600,
-        296667000,
-        304864800,
-        300093400,
-        298460800
+        296727200,
+        298098400,
+        297313500,
+        298366200,
+        300306200
       ],
-      "elapsed_ns": 1496773800,
-      "load_ns": 77629100,
+      "elapsed_ns": 1490813900,
+      "load_ns": 75231500,
       "execution_batch": 2,
       "outputs": [
         {
@@ -3103,14 +3103,14 @@
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        40347300,
-        40352400,
-        40377900,
-        40477600,
-        40658400
+        40491400,
+        40456400,
+        40522500,
+        40514500,
+        40425200
       ],
-      "elapsed_ns": 202215300,
-      "load_ns": 337861000,
+      "elapsed_ns": 202411500,
+      "load_ns": 336390200,
       "execution_batch": 2,
       "outputs": [
         {
@@ -3164,8 +3164,8 @@
     ],
     "native": false,
     "binaries": {
-      "steelix": "708a2b9166ae2609bef05eceb1e0e0a75c8a81b71ca3c8201155e274836a4e6e",
-      "ort": "65ae69919ad085f415bf6641b0f38264ea096ddd3b49f4ebe7b34379998e3737"
+      "steelix": "3cf19cf471bfb43a5e157b55da18386924b84d468e72997569f22b5648a483ad",
+      "ort": "ea5421ad01c1292e792879e0789510bec0e237431f18dd38faff6e68065cead8"
     },
     "input_sha256": {
       "1": "16c6f51b3a84f01fde56d2c2542581a7ba8cda3375620252f494512085f7b077",
@@ -3176,14 +3176,14 @@
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        23626200,
-        23522600,
-        22868300,
-        23248100,
-        23393900
+        23747700,
+        22943100,
+        22736200,
+        24199800,
+        22993000
       ],
-      "elapsed_ns": 116661100,
-      "load_ns": 11632800,
+      "elapsed_ns": 116621500,
+      "load_ns": 11560600,
       "execution_batch": 1,
       "outputs": [
         {
@@ -3214,28 +3214,28 @@
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        30705600,
-        31863300,
-        30686200,
-        31548800,
-        30091700
+        30077900,
+        29747300,
+        31326200,
+        30434100,
+        31100800
       ],
-      "elapsed_ns": 154897100,
-      "load_ns": 60266200
+      "elapsed_ns": 152688300,
+      "load_ns": 61374200
     },
     "steelix-wgpu-1": {
       "device": "NVIDIA GeForce RTX 5080 (Vulkan)",
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        5381700,
-        5434600,
-        5406000,
-        5379700,
-        5522100
+        5455700,
+        5538000,
+        5340600,
+        5269500,
+        5371400
       ],
-      "elapsed_ns": 27125400,
-      "load_ns": 247420900,
+      "elapsed_ns": 26975700,
+      "load_ns": 249963600,
       "execution_batch": 1,
       "outputs": [
         {
@@ -3266,28 +3266,28 @@
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        8011300,
-        7976900,
-        8049800,
-        8059000,
-        7989400
+        7918400,
+        7731300,
+        7724600,
+        7911000,
+        7831100
       ],
-      "elapsed_ns": 40087800,
-      "load_ns": 240599300
+      "elapsed_ns": 39117300,
+      "load_ns": 243402500
     },
     "steelix-cpu-2": {
       "device": "CPU",
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        51667400,
-        51626700,
-        51508500,
-        51199500,
-        51782800
+        51472700,
+        51879000,
+        51696500,
+        50456600,
+        51504700
       ],
-      "elapsed_ns": 257787100,
-      "load_ns": 12539800,
+      "elapsed_ns": 257011600,
+      "load_ns": 12143800,
       "execution_batch": 2,
       "outputs": [
         {
@@ -3318,14 +3318,14 @@
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        8558300,
-        8510000,
-        8559300,
-        8542300,
-        8475600
+        8566100,
+        8468400,
+        8447800,
+        8407400,
+        8453500
       ],
-      "elapsed_ns": 42646300,
-      "load_ns": 266178600,
+      "elapsed_ns": 42343700,
+      "load_ns": 262287100,
       "execution_batch": 2,
       "outputs": [
         {
@@ -3379,8 +3379,8 @@
     ],
     "native": false,
     "binaries": {
-      "steelix": "708a2b9166ae2609bef05eceb1e0e0a75c8a81b71ca3c8201155e274836a4e6e",
-      "ort": "65ae69919ad085f415bf6641b0f38264ea096ddd3b49f4ebe7b34379998e3737"
+      "steelix": "3cf19cf471bfb43a5e157b55da18386924b84d468e72997569f22b5648a483ad",
+      "ort": "ea5421ad01c1292e792879e0789510bec0e237431f18dd38faff6e68065cead8"
     },
     "input_sha256": {
       "1": "16c6f51b3a84f01fde56d2c2542581a7ba8cda3375620252f494512085f7b077",
@@ -3391,14 +3391,14 @@
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        58828600,
-        58780700,
-        58477600,
-        58834700,
-        59130000
+        59496900,
+        59604000,
+        59540500,
+        59540400,
+        60054900
       ],
-      "elapsed_ns": 294053500,
-      "load_ns": 36681100,
+      "elapsed_ns": 298238300,
+      "load_ns": 37306200,
       "execution_batch": 1,
       "outputs": [
         {
@@ -3429,28 +3429,28 @@
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        74125300,
-        75274700,
-        74488200,
-        76975800,
-        75365000
+        74854000,
+        75886900,
+        73990100,
+        73672400,
+        75345600
       ],
-      "elapsed_ns": 376230200,
-      "load_ns": 84812500
+      "elapsed_ns": 373750400,
+      "load_ns": 84144100
     },
     "steelix-wgpu-1": {
       "device": "NVIDIA GeForce RTX 5080 (Vulkan)",
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        11084700,
-        11042500,
-        11059200,
-        11076500,
-        11142500
+        11082800,
+        11038100,
+        11055800,
+        11046200,
+        11042800
       ],
-      "elapsed_ns": 55405800,
-      "load_ns": 280200300,
+      "elapsed_ns": 55266100,
+      "load_ns": 274002800,
       "execution_batch": 1,
       "outputs": [
         {
@@ -3481,28 +3481,28 @@
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        15007300,
-        14979500,
-        14674400,
-        14379900,
-        14390800
+        13784300,
+        13708700,
+        13500000,
+        13814300,
+        13748800
       ],
-      "elapsed_ns": 73433500,
-      "load_ns": 255581500
+      "elapsed_ns": 68557400,
+      "load_ns": 258748100
     },
     "steelix-cpu-2": {
       "device": "CPU",
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        121439400,
-        123053400,
-        122280800,
-        122517400,
-        124233800
+        121270100,
+        122617400,
+        122819200,
+        121808200,
+        122417500
       ],
-      "elapsed_ns": 613526700,
-      "load_ns": 37748700,
+      "elapsed_ns": 610934000,
+      "load_ns": 36276900,
       "execution_batch": 2,
       "outputs": [
         {
@@ -3533,14 +3533,14 @@
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        17457100,
-        17382700,
-        17366100,
-        17390200,
-        17392000
+        17349000,
+        17334400,
+        17340300,
+        17371600,
+        17331100
       ],
-      "elapsed_ns": 86988800,
-      "load_ns": 293798300,
+      "elapsed_ns": 86727300,
+      "load_ns": 298893300,
       "execution_batch": 2,
       "outputs": [
         {
@@ -3586,8 +3586,8 @@
     ],
     "native": true,
     "binaries": {
-      "steelix": "708a2b9166ae2609bef05eceb1e0e0a75c8a81b71ca3c8201155e274836a4e6e",
-      "ort": "65ae69919ad085f415bf6641b0f38264ea096ddd3b49f4ebe7b34379998e3737"
+      "steelix": "3cf19cf471bfb43a5e157b55da18386924b84d468e72997569f22b5648a483ad",
+      "ort": "ea5421ad01c1292e792879e0789510bec0e237431f18dd38faff6e68065cead8"
     },
     "input_sha256": {
       "1": "f55bb6e2558ef3f92eb4b7594f7574e914e939c89e2b50db274e31d171c48753",
@@ -3598,14 +3598,14 @@
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        48589800,
-        47457700,
-        47720500,
-        47639700,
-        48196800
+        48987800,
+        47869400,
+        49460600,
+        48321400,
+        48289400
       ],
-      "elapsed_ns": 239606100,
-      "load_ns": 67175900,
+      "elapsed_ns": 242931000,
+      "load_ns": 62567900,
       "execution_batch": 1,
       "outputs": [
         {
@@ -3637,28 +3637,28 @@
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        48011600,
-        47131500,
-        49643100,
-        48266000,
-        51911400
+        48507800,
+        48007800,
+        48981500,
+        48982700,
+        49044600
       ],
-      "elapsed_ns": 244965100,
-      "load_ns": 107510000
+      "elapsed_ns": 243525800,
+      "load_ns": 111968500
     },
     "steelix-wgpu-1": {
       "device": "NVIDIA GeForce RTX 5080 (Vulkan)",
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        8712400,
-        8720100,
-        8677300,
-        8686100,
-        8658100
+        8940100,
+        8674000,
+        8667500,
+        8674500,
+        8685200
       ],
-      "elapsed_ns": 43454600,
-      "load_ns": 305577600,
+      "elapsed_ns": 43642000,
+      "load_ns": 306045700,
       "execution_batch": 1,
       "outputs": [
         {
@@ -3690,28 +3690,28 @@
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        9337400,
-        9296900,
-        9278700,
-        9330600,
-        9304900
+        9686100,
+        9326700,
+        9231800,
+        9232400,
+        9187300
       ],
-      "elapsed_ns": 46550000,
-      "load_ns": 275308300
+      "elapsed_ns": 46665500,
+      "load_ns": 267622400
     },
     "steelix-cpu-2": {
       "device": "CPU",
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        100938500,
-        101513200,
-        101208600,
-        103841600,
-        102101200
+        101370000,
+        101779400,
+        101245300,
+        101721900,
+        103001400
       ],
-      "elapsed_ns": 509605000,
-      "load_ns": 58223100,
+      "elapsed_ns": 509120100,
+      "load_ns": 59696900,
       "execution_batch": 2,
       "outputs": [
         {
@@ -3743,28 +3743,28 @@
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        105794000,
-        105541100,
-        104942200,
-        104131800,
-        104197200
+        103412200,
+        104364300,
+        102636000,
+        102377800,
+        103918500
       ],
-      "elapsed_ns": 524608000,
-      "load_ns": 108507400
+      "elapsed_ns": 516710700,
+      "load_ns": 109155800
     },
     "steelix-wgpu-2": {
       "device": "NVIDIA GeForce RTX 5080 (Vulkan)",
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        13214800,
-        13131300,
-        13151200,
-        13129600,
-        13150400
+        13171300,
+        13208600,
+        13136500,
+        13122700,
+        13129200
       ],
-      "elapsed_ns": 65777800,
-      "load_ns": 307687400,
+      "elapsed_ns": 65768800,
+      "load_ns": 307496400,
       "execution_batch": 2,
       "outputs": [
         {
@@ -3796,14 +3796,14 @@
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        16311100,
-        16650400,
-        17156300,
-        16410000,
-        16356600
+        16097000,
+        15907600,
+        16178400,
+        15942300,
+        15971900
       ],
-      "elapsed_ns": 82886400,
-      "load_ns": 265987100
+      "elapsed_ns": 80098300,
+      "load_ns": 270465100
     }
   },
   "MD_AudioBirds_V1": {
@@ -3825,8 +3825,8 @@
     ],
     "native": true,
     "binaries": {
-      "steelix": "708a2b9166ae2609bef05eceb1e0e0a75c8a81b71ca3c8201155e274836a4e6e",
-      "ort": "65ae69919ad085f415bf6641b0f38264ea096ddd3b49f4ebe7b34379998e3737"
+      "steelix": "3cf19cf471bfb43a5e157b55da18386924b84d468e72997569f22b5648a483ad",
+      "ort": "ea5421ad01c1292e792879e0789510bec0e237431f18dd38faff6e68065cead8"
     },
     "input_sha256": {
       "1": "0cdd8fd74fd0b3f142c7c1f6dc381737a29c000249a3e71eebbedcfbacc2c801",
@@ -3837,14 +3837,14 @@
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        12416200,
-        13092800,
-        12223300,
-        12154700,
-        12237200
+        12156200,
+        12342800,
+        12271800,
+        12508400,
+        12547100
       ],
-      "elapsed_ns": 62125800,
-      "load_ns": 72393700,
+      "elapsed_ns": 61828300,
+      "load_ns": 71145600,
       "execution_batch": 1,
       "outputs": [
         {
@@ -3863,28 +3863,28 @@
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        7445200,
-        7316700,
-        7273900,
-        7653900,
-        7322300
+        7425700,
+        7239300,
+        7932300,
+        7391000,
+        7418000
       ],
-      "elapsed_ns": 37012900,
-      "load_ns": 111424800
+      "elapsed_ns": 37407300,
+      "load_ns": 117332200
     },
     "steelix-wgpu-1": {
       "device": "NVIDIA GeForce RTX 5080 (Vulkan)",
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        4465500,
-        4430400,
-        4457400,
-        4444700,
-        4432400
+        4424100,
+        4383500,
+        4359300,
+        4487100,
+        4353600
       ],
-      "elapsed_ns": 22231500,
-      "load_ns": 299724500,
+      "elapsed_ns": 22008100,
+      "load_ns": 299976300,
       "execution_batch": 1,
       "outputs": [
         {
@@ -3903,28 +3903,28 @@
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        5179500,
-        5155400,
-        5461900,
-        5152200,
-        5153400
+        5210300,
+        5171100,
+        5130500,
+        5156800,
+        5268300
       ],
-      "elapsed_ns": 26103200,
-      "load_ns": 263651100
+      "elapsed_ns": 25938000,
+      "load_ns": 265685400
     },
     "steelix-cpu-2": {
       "device": "CPU",
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        20718600,
-        20359900,
-        20805400,
-        21667200,
-        20993000
+        21302700,
+        20816200,
+        20441400,
+        20655800,
+        20554400
       ],
-      "elapsed_ns": 104546400,
-      "load_ns": 72497100,
+      "elapsed_ns": 103772100,
+      "load_ns": 74030300,
       "execution_batch": 2,
       "outputs": [
         {
@@ -3943,28 +3943,28 @@
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        14668900,
-        14203000,
-        13442000,
-        13378700,
-        13396700
+        13343200,
+        14053900,
+        13498000,
+        13529700,
+        13979700
       ],
-      "elapsed_ns": 69090300,
-      "load_ns": 115471400
+      "elapsed_ns": 68405400,
+      "load_ns": 116720900
     },
     "steelix-wgpu-2": {
       "device": "NVIDIA GeForce RTX 5080 (Vulkan)",
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        5470500,
-        5523800,
-        5454300,
-        5421300,
-        5486400
+        5487000,
+        5491200,
+        5523100,
+        5538600,
+        5476600
       ],
-      "elapsed_ns": 27356800,
-      "load_ns": 306839100,
+      "elapsed_ns": 27516800,
+      "load_ns": 282662200,
       "execution_batch": 2,
       "outputs": [
         {
@@ -3983,14 +3983,14 @@
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        5985500,
-        5907200,
-        5986400,
-        5858500,
-        5855500
+        5863400,
+        5864200,
+        5910200,
+        5919900,
+        5800500
       ],
-      "elapsed_ns": 29594100,
-      "load_ns": 272924500
+      "elapsed_ns": 29358800,
+      "load_ns": 270987400
     }
   },
   "MDv1000-cedar": {
@@ -4029,8 +4029,8 @@
     ],
     "native": true,
     "binaries": {
-      "steelix": "708a2b9166ae2609bef05eceb1e0e0a75c8a81b71ca3c8201155e274836a4e6e",
-      "ort": "65ae69919ad085f415bf6641b0f38264ea096ddd3b49f4ebe7b34379998e3737"
+      "steelix": "3cf19cf471bfb43a5e157b55da18386924b84d468e72997569f22b5648a483ad",
+      "ort": "ea5421ad01c1292e792879e0789510bec0e237431f18dd38faff6e68065cead8"
     },
     "input_sha256": {
       "1": "89822a5d4bef612b66d4ab3100dc2b24e8f41be615682608c8c0d4a29ac47228",
@@ -4041,14 +4041,14 @@
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        72001700,
-        71582100,
-        70976100,
-        71974600,
-        71893000
+        71203900,
+        70965200,
+        71752900,
+        73100900,
+        72673500
       ],
-      "elapsed_ns": 358429500,
-      "load_ns": 95778100,
+      "elapsed_ns": 359698000,
+      "load_ns": 90462200,
       "execution_batch": 1,
       "outputs": [
         {
@@ -4101,28 +4101,28 @@
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        69077900,
-        66756100,
-        68920200,
-        65879000,
-        65569400
+        65094400,
+        65258900,
+        68154900,
+        66574100,
+        66595500
       ],
-      "elapsed_ns": 336204400,
-      "load_ns": 232018100
+      "elapsed_ns": 331679000,
+      "load_ns": 233578000
     },
     "steelix-wgpu-1": {
       "device": "NVIDIA GeForce RTX 5080 (Vulkan)",
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        15284900,
-        15214700,
-        15188800,
-        15139500,
-        15198800
+        15341500,
+        15154100,
+        15118400,
+        15166600,
+        15242500
       ],
-      "elapsed_ns": 76027100,
-      "load_ns": 341198300,
+      "elapsed_ns": 76023600,
+      "load_ns": 338272700,
       "execution_batch": 1,
       "outputs": [
         {
@@ -4175,28 +4175,28 @@
       "cpu_fallback_allowed": true,
       "warmup": 2,
       "latency_ns": [
-        16702300,
-        16429600,
-        16450400,
-        16797900,
-        16393600
+        16344200,
+        16474700,
+        16696000,
+        16214600,
+        16180500
       ],
-      "elapsed_ns": 82775600,
-      "load_ns": 353600300
+      "elapsed_ns": 81911300,
+      "load_ns": 375836300
     },
     "steelix-cpu-2": {
       "device": "CPU",
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        144172900,
-        147808900,
-        148573900,
-        144121400,
-        142495600
+        142143800,
+        145003400,
+        145283600,
+        144395400,
+        143566800
       ],
-      "elapsed_ns": 727174100,
-      "load_ns": 90896700,
+      "elapsed_ns": 720395200,
+      "load_ns": 90730400,
       "execution_batch": 2,
       "outputs": [
         {
@@ -4249,28 +4249,28 @@
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        144221500,
-        144900200,
-        147863700,
-        145129400,
-        145385200
+        145640600,
+        143949400,
+        148805900,
+        143510300,
+        145449500
       ],
-      "elapsed_ns": 727501500,
-      "load_ns": 224058000
+      "elapsed_ns": 727356800,
+      "load_ns": 225250100
     },
     "steelix-wgpu-2": {
       "device": "NVIDIA GeForce RTX 5080 (Vulkan)",
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        22237300,
-        22244700,
-        22197400,
-        22190700,
-        22364500
+        22333700,
+        22238800,
+        22192900,
+        22218900,
+        22234500
       ],
-      "elapsed_ns": 111235400,
-      "load_ns": 349888700,
+      "elapsed_ns": 111219600,
+      "load_ns": 342718500,
       "execution_batch": 2,
       "outputs": [
         {
@@ -4323,14 +4323,14 @@
       "cpu_fallback_allowed": true,
       "warmup": 2,
       "latency_ns": [
-        25278500,
-        24992900,
-        24935000,
-        24775800,
-        24845300
+        25403100,
+        24984700,
+        25104600,
+        24725300,
+        24605900
       ],
-      "elapsed_ns": 124828900,
-      "load_ns": 361143300
+      "elapsed_ns": 124825100,
+      "load_ns": 351476000
     }
   },
   "MDv1000-larch": {
@@ -4360,8 +4360,8 @@
     ],
     "native": false,
     "binaries": {
-      "steelix": "708a2b9166ae2609bef05eceb1e0e0a75c8a81b71ca3c8201155e274836a4e6e",
-      "ort": "65ae69919ad085f415bf6641b0f38264ea096ddd3b49f4ebe7b34379998e3737"
+      "steelix": "3cf19cf471bfb43a5e157b55da18386924b84d468e72997569f22b5648a483ad",
+      "ort": "ea5421ad01c1292e792879e0789510bec0e237431f18dd38faff6e68065cead8"
     },
     "input_sha256": {
       "1": "89822a5d4bef612b66d4ab3100dc2b24e8f41be615682608c8c0d4a29ac47228",
@@ -4372,14 +4372,14 @@
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        57390600,
-        57208800,
-        56863300,
-        57946800,
-        57443000
+        57221700,
+        57817000,
+        56096700,
+        57693300,
+        57636500
       ],
-      "elapsed_ns": 286854200,
-      "load_ns": 90578500,
+      "elapsed_ns": 286467200,
+      "load_ns": 89283600,
       "execution_batch": 1,
       "outputs": [
         {
@@ -4399,28 +4399,28 @@
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        62357400,
-        60615800,
-        61704300,
-        60237400,
-        61038700
+        59144700,
+        58762800,
+        63442900,
+        62435100,
+        63264000
       ],
-      "elapsed_ns": 305955000,
-      "load_ns": 162138800
+      "elapsed_ns": 307051400,
+      "load_ns": 160020200
     },
     "steelix-wgpu-1": {
       "device": "NVIDIA GeForce RTX 5080 (Vulkan)",
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        13596200,
-        13489800,
-        13545700,
-        13698400,
-        13500300
+        13683500,
+        13768300,
+        13698900,
+        13997200,
+        14092700
       ],
-      "elapsed_ns": 67831100,
-      "load_ns": 345360600,
+      "elapsed_ns": 69242000,
+      "load_ns": 342011200,
       "execution_batch": 1,
       "outputs": [
         {
@@ -4440,28 +4440,28 @@
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        14104500,
-        14325900,
-        14049200,
-        14063600,
-        14003300
+        14042900,
+        14746600,
+        14012600,
+        14060500,
+        14003200
       ],
-      "elapsed_ns": 70548300,
-      "load_ns": 332692400
+      "elapsed_ns": 70866700,
+      "load_ns": 319739400
     },
     "steelix-cpu-2": {
       "device": "CPU",
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        112675800,
-        112385400,
-        112164500,
-        111995800,
-        112302700
+        113403400,
+        111314500,
+        112358300,
+        112934500,
+        111600000
       ],
-      "elapsed_ns": 561526500,
-      "load_ns": 88516500,
+      "elapsed_ns": 561612800,
+      "load_ns": 89490500,
       "execution_batch": 2,
       "outputs": [
         {
@@ -4481,14 +4481,14 @@
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        19827900,
-        19730800,
-        20031200,
-        19815000,
-        19756500
+        20360500,
+        20349100,
+        20057600,
+        20043100,
+        20111600
       ],
-      "elapsed_ns": 99162000,
-      "load_ns": 340814800,
+      "elapsed_ns": 100923200,
+      "load_ns": 352014300,
       "execution_batch": 2,
       "outputs": [
         {
@@ -4528,8 +4528,8 @@
     ],
     "native": false,
     "binaries": {
-      "steelix": "708a2b9166ae2609bef05eceb1e0e0a75c8a81b71ca3c8201155e274836a4e6e",
-      "ort": "65ae69919ad085f415bf6641b0f38264ea096ddd3b49f4ebe7b34379998e3737"
+      "steelix": "3cf19cf471bfb43a5e157b55da18386924b84d468e72997569f22b5648a483ad",
+      "ort": "ea5421ad01c1292e792879e0789510bec0e237431f18dd38faff6e68065cead8"
     },
     "input_sha256": {
       "1": "2b3ef67096b2f890585f88ec2152810c4808e402b8fd299f2fa85aaeea30c519",
@@ -4540,14 +4540,14 @@
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        505228700,
-        504877300,
-        506161400,
-        511085800,
-        504595800
+        507111700,
+        506492400,
+        507004600,
+        509441900,
+        510438900
       ],
-      "elapsed_ns": 2531951000,
-      "load_ns": 477745600,
+      "elapsed_ns": 2540490600,
+      "load_ns": 477746500,
       "execution_batch": 1,
       "outputs": [
         {
@@ -4567,28 +4567,28 @@
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        480037100,
-        484462900,
-        477980500,
-        479844700,
-        482493900
+        474077300,
+        477308800,
+        478813900,
+        473222700,
+        496385200
       ],
-      "elapsed_ns": 2404820500,
-      "load_ns": 532071400
+      "elapsed_ns": 2399809100,
+      "load_ns": 537266600
     },
     "steelix-wgpu-1": {
       "device": "NVIDIA GeForce RTX 5080 (Vulkan)",
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        69836000,
-        70130000,
-        69752800,
-        70006000,
-        70330200
+        69992500,
+        70541000,
+        70047500,
+        70138500,
+        69640600
       ],
-      "elapsed_ns": 350056700,
-      "load_ns": 751370800,
+      "elapsed_ns": 350361500,
+      "load_ns": 745657000,
       "execution_batch": 1,
       "outputs": [
         {
@@ -4608,28 +4608,28 @@
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        68329200,
-        68600300,
-        68858800,
-        68940700,
-        69068800
+        67606100,
+        68301000,
+        68447900,
+        68087700,
+        68261600
       ],
-      "elapsed_ns": 343799400,
-      "load_ns": 579881800
+      "elapsed_ns": 340706000,
+      "load_ns": 562202100
     },
     "steelix-cpu-2": {
       "device": "CPU",
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        994418500,
-        986868000,
-        987822200,
-        989134000,
-        992866600
+        989543300,
+        987340900,
+        989533200,
+        989838300,
+        987635800
       ],
-      "elapsed_ns": 4951111200,
-      "load_ns": 456543300,
+      "elapsed_ns": 4943893500,
+      "load_ns": 447602500,
       "execution_batch": 2,
       "outputs": [
         {
@@ -4649,14 +4649,14 @@
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        123128800,
-        123201400,
-        122884300,
-        122937900,
-        123137000
+        122843800,
+        123262400,
+        122899500,
+        123062100,
+        122791100
       ],
-      "elapsed_ns": 615290900,
-      "load_ns": 773577900,
+      "elapsed_ns": 614860800,
+      "load_ns": 768962600,
       "execution_batch": 2,
       "outputs": [
         {
@@ -4699,8 +4699,8 @@
     ],
     "native": false,
     "binaries": {
-      "steelix": "708a2b9166ae2609bef05eceb1e0e0a75c8a81b71ca3c8201155e274836a4e6e",
-      "ort": "65ae69919ad085f415bf6641b0f38264ea096ddd3b49f4ebe7b34379998e3737"
+      "steelix": "3cf19cf471bfb43a5e157b55da18386924b84d468e72997569f22b5648a483ad",
+      "ort": "ea5421ad01c1292e792879e0789510bec0e237431f18dd38faff6e68065cead8"
     },
     "input_sha256": {
       "1": "13e29c73a1c3f8a2ae65bc654125370cadb37e4da2cabce8073466ad1018660e",
@@ -4711,14 +4711,14 @@
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        39238000,
-        38322800,
-        37862400,
-        38206500,
-        38262000
+        37509700,
+        38276900,
+        37428200,
+        37869600,
+        38957500
       ],
-      "elapsed_ns": 191893100,
-      "load_ns": 33453100,
+      "elapsed_ns": 190044100,
+      "load_ns": 34871200,
       "execution_batch": 1,
       "outputs": [
         {
@@ -4738,28 +4738,28 @@
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        46257300,
-        43977500,
-        44549700,
-        44755200,
-        47442500
+        46060800,
+        44959200,
+        45023400,
+        46316100,
+        44386900
       ],
-      "elapsed_ns": 226983500,
-      "load_ns": 87497200
+      "elapsed_ns": 226747100,
+      "load_ns": 87820800
     },
     "steelix-wgpu-1": {
       "device": "NVIDIA GeForce RTX 5080 (Vulkan)",
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        7710100,
-        7667500,
-        7585600,
-        7584500,
-        7729600
+        7576000,
+        7550700,
+        7482900,
+        7536800,
+        7527000
       ],
-      "elapsed_ns": 38277800,
-      "load_ns": 271848700,
+      "elapsed_ns": 37673900,
+      "load_ns": 268549000,
       "execution_batch": 1,
       "outputs": [
         {
@@ -4779,28 +4779,28 @@
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        9293200,
-        9172300,
-        9151900,
-        9103400,
-        9256000
+        9216300,
+        8927600,
+        8868200,
+        8740600,
+        8808200
       ],
-      "elapsed_ns": 45978000,
-      "load_ns": 251909400
+      "elapsed_ns": 44562000,
+      "load_ns": 256763100
     },
     "steelix-cpu-2": {
       "device": "CPU",
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        80182700,
-        80154200,
-        80245300,
-        81733300,
-        81074000
+        79947000,
+        79816800,
+        80683200,
+        79768500,
+        80360700
       ],
-      "elapsed_ns": 403390900,
-      "load_ns": 33162800,
+      "elapsed_ns": 400577500,
+      "load_ns": 33959600,
       "execution_batch": 2,
       "outputs": [
         {
@@ -4820,14 +4820,14 @@
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        11835900,
-        11900000,
-        11742100,
-        11786100,
-        11802900
+        11775700,
+        11756200,
+        11812000,
+        11903000,
+        11792100
       ],
-      "elapsed_ns": 59068000,
-      "load_ns": 276559000,
+      "elapsed_ns": 59039700,
+      "load_ns": 277914700,
       "execution_batch": 2,
       "outputs": [
         {
@@ -4867,8 +4867,8 @@
     ],
     "native": false,
     "binaries": {
-      "steelix": "708a2b9166ae2609bef05eceb1e0e0a75c8a81b71ca3c8201155e274836a4e6e",
-      "ort": "65ae69919ad085f415bf6641b0f38264ea096ddd3b49f4ebe7b34379998e3737"
+      "steelix": "3cf19cf471bfb43a5e157b55da18386924b84d468e72997569f22b5648a483ad",
+      "ort": "ea5421ad01c1292e792879e0789510bec0e237431f18dd38faff6e68065cead8"
     },
     "input_sha256": {
       "1": "89822a5d4bef612b66d4ab3100dc2b24e8f41be615682608c8c0d4a29ac47228",
@@ -4879,14 +4879,14 @@
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        13765500,
-        12169600,
-        12239900,
-        12606800,
-        12405300
+        12852100,
+        12670900,
+        12442100,
+        12500300,
+        12027000
       ],
-      "elapsed_ns": 63188200,
-      "load_ns": 24121700,
+      "elapsed_ns": 62493300,
+      "load_ns": 23849500,
       "execution_batch": 1,
       "outputs": [
         {
@@ -4906,28 +4906,28 @@
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        10091800,
-        11294400,
-        10307500,
-        9621100,
-        10461700
+        11852600,
+        10024100,
+        9607900,
+        10760700,
+        10481900
       ],
-      "elapsed_ns": 51777500,
-      "load_ns": 69388600
+      "elapsed_ns": 52728000,
+      "load_ns": 68835200
     },
     "steelix-wgpu-1": {
       "device": "NVIDIA GeForce RTX 5080 (Vulkan)",
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        3208700,
-        3213700,
-        3226700,
-        3173500,
-        3219000
+        3201400,
+        3114900,
+        3202300,
+        3070100,
+        3165400
       ],
-      "elapsed_ns": 16042100,
-      "load_ns": 248962500,
+      "elapsed_ns": 15754400,
+      "load_ns": 248015800,
       "execution_batch": 1,
       "outputs": [
         {
@@ -4947,28 +4947,28 @@
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        4610700,
-        4494300,
-        4583800,
-        4500000,
-        4515200
+        4588100,
+        4497900,
+        4531600,
+        4509100,
+        4394200
       ],
-      "elapsed_ns": 22704900,
-      "load_ns": 238829300
+      "elapsed_ns": 22521900,
+      "load_ns": 238965500
     },
     "steelix-cpu-2": {
       "device": "CPU",
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        23572500,
-        23123800,
-        23310900,
-        23279200,
-        23101900
+        23935600,
+        24140700,
+        22883200,
+        23586100,
+        23081300
       ],
-      "elapsed_ns": 116389600,
-      "load_ns": 24102400,
+      "elapsed_ns": 117628100,
+      "load_ns": 25047800,
       "execution_batch": 2,
       "outputs": [
         {
@@ -4988,14 +4988,14 @@
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        5012300,
-        4973000,
-        5037800,
-        4950200,
-        4940600
+        4995300,
+        5003800,
+        4919700,
+        4905000,
+        4948200
       ],
-      "elapsed_ns": 24914600,
-      "load_ns": 253846900,
+      "elapsed_ns": 24772500,
+      "load_ns": 249981200,
       "execution_batch": 2,
       "outputs": [
         {
@@ -5040,8 +5040,8 @@
     ],
     "native": false,
     "binaries": {
-      "steelix": "708a2b9166ae2609bef05eceb1e0e0a75c8a81b71ca3c8201155e274836a4e6e",
-      "ort": "65ae69919ad085f415bf6641b0f38264ea096ddd3b49f4ebe7b34379998e3737"
+      "steelix": "3cf19cf471bfb43a5e157b55da18386924b84d468e72997569f22b5648a483ad",
+      "ort": "ea5421ad01c1292e792879e0789510bec0e237431f18dd38faff6e68065cead8"
     },
     "input_sha256": {
       "1": "2b3ef67096b2f890585f88ec2152810c4808e402b8fd299f2fa85aaeea30c519",
@@ -5052,14 +5052,14 @@
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        504068100,
-        503668200,
-        505130700,
-        506241300,
-        506245700
+        506357800,
+        509637000,
+        509089100,
+        515573600,
+        511296500
       ],
-      "elapsed_ns": 2525355900,
-      "load_ns": 478871900,
+      "elapsed_ns": 2551955400,
+      "load_ns": 472064400,
       "execution_batch": 1,
       "outputs": [
         {
@@ -5079,28 +5079,28 @@
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        476177400,
-        472141700,
-        474845300,
-        478492900,
-        475083300
+        477207600,
+        481296600,
+        470733100,
+        479131100,
+        479089200
       ],
-      "elapsed_ns": 2376742000,
-      "load_ns": 548818700
+      "elapsed_ns": 2387458500,
+      "load_ns": 538390100
     },
     "steelix-wgpu-1": {
       "device": "NVIDIA GeForce RTX 5080 (Vulkan)",
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        70168800,
-        70174400,
-        70520800,
-        70584800,
-        70707500
+        69871300,
+        69958700,
+        70273800,
+        69848500,
+        69844100
       ],
-      "elapsed_ns": 352158800,
-      "load_ns": 773410800,
+      "elapsed_ns": 349798300,
+      "load_ns": 751761800,
       "execution_batch": 1,
       "outputs": [
         {
@@ -5120,28 +5120,28 @@
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        68012500,
-        68547300,
-        68532200,
-        69046300,
-        69048900
+        67557200,
+        67876600,
+        68428500,
+        68001100,
+        68705900
       ],
-      "elapsed_ns": 343188800,
-      "load_ns": 585656400
+      "elapsed_ns": 340570900,
+      "load_ns": 570530800
     },
     "steelix-cpu-2": {
       "device": "CPU",
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        988075400,
-        985989600,
-        990050500,
-        990358700,
-        987623300
+        987720100,
+        987453900,
+        986737300,
+        990909300,
+        992147000
       ],
-      "elapsed_ns": 4942098800,
-      "load_ns": 459089200,
+      "elapsed_ns": 4944969200,
+      "load_ns": 452566800,
       "execution_batch": 2,
       "outputs": [
         {
@@ -5161,14 +5161,14 @@
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        122390300,
-        122885400,
-        122672800,
-        122332800,
-        123088600
+        122868300,
+        122374000,
+        122972800,
+        122730800,
+        123169100
       ],
-      "elapsed_ns": 613371600,
-      "load_ns": 771306400,
+      "elapsed_ns": 614115900,
+      "load_ns": 763709900,
       "execution_batch": 2,
       "outputs": [
         {
@@ -5213,8 +5213,8 @@
     ],
     "native": false,
     "binaries": {
-      "steelix": "708a2b9166ae2609bef05eceb1e0e0a75c8a81b71ca3c8201155e274836a4e6e",
-      "ort": "65ae69919ad085f415bf6641b0f38264ea096ddd3b49f4ebe7b34379998e3737"
+      "steelix": "3cf19cf471bfb43a5e157b55da18386924b84d468e72997569f22b5648a483ad",
+      "ort": "ea5421ad01c1292e792879e0789510bec0e237431f18dd38faff6e68065cead8"
     },
     "input_sha256": {
       "1": "2b3ef67096b2f890585f88ec2152810c4808e402b8fd299f2fa85aaeea30c519",
@@ -5225,14 +5225,14 @@
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        501817700,
-        500685400,
-        501499000,
-        502198200,
-        502227500
+        508375800,
+        508258700,
+        508986500,
+        508360800,
+        506471200
       ],
-      "elapsed_ns": 2508429900,
-      "load_ns": 494226200,
+      "elapsed_ns": 2540454700,
+      "load_ns": 477771800,
       "execution_batch": 1,
       "outputs": [
         {
@@ -5252,28 +5252,28 @@
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        479030600,
-        475403100,
-        480015500,
-        480096000,
-        478642400
+        478445400,
+        474266800,
+        478159100,
+        473126300,
+        479096400
       ],
-      "elapsed_ns": 2393189000,
-      "load_ns": 538559900
+      "elapsed_ns": 2383095400,
+      "load_ns": 543372500
     },
     "steelix-wgpu-1": {
       "device": "NVIDIA GeForce RTX 5080 (Vulkan)",
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        69839100,
-        70212800,
-        69859200,
-        69799700,
-        69811300
+        69683500,
+        69803800,
+        70066200,
+        70053800,
+        70183300
       ],
-      "elapsed_ns": 349523000,
-      "load_ns": 767292400,
+      "elapsed_ns": 349792400,
+      "load_ns": 756976900,
       "execution_batch": 1,
       "outputs": [
         {
@@ -5293,28 +5293,28 @@
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        68023600,
-        68816300,
-        69119600,
-        68834600,
-        68735300
+        67814500,
+        68188200,
+        67950100,
+        68492800,
+        68239500
       ],
-      "elapsed_ns": 343531200,
-      "load_ns": 599294500
+      "elapsed_ns": 340686700,
+      "load_ns": 568123500
     },
     "steelix-cpu-2": {
       "device": "CPU",
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        994353500,
-        992021700,
-        994614400,
-        992941700,
-        988362400
+        981647900,
+        988760600,
+        987713600,
+        988268700,
+        987433400
       ],
-      "elapsed_ns": 4962295500,
-      "load_ns": 449464100,
+      "elapsed_ns": 4933825700,
+      "load_ns": 460281300,
       "execution_batch": 2,
       "outputs": [
         {
@@ -5334,14 +5334,14 @@
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        122698500,
-        122864200,
-        122371800,
-        122949500,
-        122761100
+        122567500,
+        123043400,
+        122967100,
+        122845900,
+        122952600
       ],
-      "elapsed_ns": 613647800,
-      "load_ns": 780028900,
+      "elapsed_ns": 614378700,
+      "load_ns": 793984800,
       "execution_batch": 2,
       "outputs": [
         {
@@ -5386,8 +5386,8 @@
     ],
     "native": false,
     "binaries": {
-      "steelix": "708a2b9166ae2609bef05eceb1e0e0a75c8a81b71ca3c8201155e274836a4e6e",
-      "ort": "65ae69919ad085f415bf6641b0f38264ea096ddd3b49f4ebe7b34379998e3737"
+      "steelix": "3cf19cf471bfb43a5e157b55da18386924b84d468e72997569f22b5648a483ad",
+      "ort": "ea5421ad01c1292e792879e0789510bec0e237431f18dd38faff6e68065cead8"
     },
     "input_sha256": {
       "1": "2b3ef67096b2f890585f88ec2152810c4808e402b8fd299f2fa85aaeea30c519",
@@ -5398,14 +5398,14 @@
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        821250900,
-        830001400,
-        828654900,
-        833893200,
-        836692700
+        835890500,
+        818964400,
+        834922100,
+        833570600,
+        834829000
       ],
-      "elapsed_ns": 4150494500,
-      "load_ns": 209013200,
+      "elapsed_ns": 4158178600,
+      "load_ns": 208780900,
       "execution_batch": 1,
       "outputs": [
         {
@@ -5425,28 +5425,28 @@
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        819873000,
-        827030400,
-        808241500,
-        802707300,
-        806981000
+        805923100,
+        804647400,
+        800570700,
+        803253400,
+        806504100
       ],
-      "elapsed_ns": 4064835200,
-      "load_ns": 290915700
+      "elapsed_ns": 4020900500,
+      "load_ns": 292087600
     },
     "steelix-wgpu-1": {
       "device": "NVIDIA GeForce RTX 5080 (Vulkan)",
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        79675900,
-        79780900,
-        79841500,
-        79879400,
-        79922500
+        79514100,
+        79833200,
+        80036800,
+        79878500,
+        79793900
       ],
-      "elapsed_ns": 399101200,
-      "load_ns": 495604900,
+      "elapsed_ns": 399057400,
+      "load_ns": 509066500,
       "execution_batch": 1,
       "outputs": [
         {
@@ -5466,28 +5466,28 @@
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        84818500,
-        85507100,
-        84740800,
-        86634100,
-        83938000
+        83470400,
+        83681500,
+        82869800,
+        83819200,
+        84036300
       ],
-      "elapsed_ns": 425639900,
-      "load_ns": 434849300
+      "elapsed_ns": 417878400,
+      "load_ns": 430912300
     },
     "steelix-cpu-2": {
       "device": "CPU",
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        1629683900,
-        1634401800,
-        1630338700,
-        1641210200,
-        1654305200
+        1644207200,
+        1635067500,
+        1642943600,
+        1637068700,
+        1644055300
       ],
-      "elapsed_ns": 8189942100,
-      "load_ns": 324160300,
+      "elapsed_ns": 8203343900,
+      "load_ns": 321273500,
       "execution_batch": 1,
       "outputs": [
         {
@@ -5507,14 +5507,14 @@
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        159744800,
-        159850700,
-        160092300,
-        159764900,
-        159786000
+        160024200,
+        159770800,
+        159989000,
+        160048800,
+        159865500
       ],
-      "elapsed_ns": 799239800,
-      "load_ns": 616461100,
+      "elapsed_ns": 799699900,
+      "load_ns": 607004900,
       "execution_batch": 1,
       "outputs": [
         {
@@ -5557,8 +5557,8 @@
     ],
     "native": false,
     "binaries": {
-      "steelix": "708a2b9166ae2609bef05eceb1e0e0a75c8a81b71ca3c8201155e274836a4e6e",
-      "ort": "65ae69919ad085f415bf6641b0f38264ea096ddd3b49f4ebe7b34379998e3737"
+      "steelix": "3cf19cf471bfb43a5e157b55da18386924b84d468e72997569f22b5648a483ad",
+      "ort": "ea5421ad01c1292e792879e0789510bec0e237431f18dd38faff6e68065cead8"
     },
     "input_sha256": {
       "1": "89822a5d4bef612b66d4ab3100dc2b24e8f41be615682608c8c0d4a29ac47228",
@@ -5569,14 +5569,14 @@
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        66009400,
-        66343300,
-        66366300,
-        65905600,
-        65877100
+        65976900,
+        65696700,
+        68345200,
+        67231000,
+        66625500
       ],
-      "elapsed_ns": 330503400,
-      "load_ns": 87327300,
+      "elapsed_ns": 333876800,
+      "load_ns": 87269000,
       "execution_batch": 1,
       "outputs": [
         {
@@ -5596,28 +5596,28 @@
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        86264500,
-        82175000,
-        80056200,
-        79777600,
-        80956100
+        69825300,
+        71338200,
+        70550100,
+        70358100,
+        70961300
       ],
-      "elapsed_ns": 409231300,
-      "load_ns": 154503000
+      "elapsed_ns": 353033900,
+      "load_ns": 147741900
     },
     "steelix-wgpu-1": {
       "device": "NVIDIA GeForce RTX 5080 (Vulkan)",
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        14915900,
-        15002000,
-        14930200,
-        14949400,
-        15168800
+        14642700,
+        14820800,
+        15018100,
+        14604000,
+        14815900
       ],
-      "elapsed_ns": 74967700,
-      "load_ns": 350122100,
+      "elapsed_ns": 73902000,
+      "load_ns": 338313400,
       "execution_batch": 1,
       "outputs": [
         {
@@ -5637,28 +5637,28 @@
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        15062700,
-        15012400,
-        14943000,
-        14980200,
-        14912800
+        15297400,
+        15167900,
+        15093500,
+        14894800,
+        15395000
       ],
-      "elapsed_ns": 74912700,
-      "load_ns": 311850600
+      "elapsed_ns": 75850200,
+      "load_ns": 324178800
     },
     "steelix-cpu-2": {
       "device": "CPU",
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        130859500,
-        130472000,
-        133085000,
-        131638600,
-        131348300
+        130910600,
+        131179700,
+        132508800,
+        131796300,
+        132003000
       ],
-      "elapsed_ns": 657404900,
-      "load_ns": 87099800,
+      "elapsed_ns": 658399600,
+      "load_ns": 86688900,
       "execution_batch": 2,
       "outputs": [
         {
@@ -5678,14 +5678,14 @@
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        21439000,
-        21362500,
-        21451800,
-        21462700,
-        21385800
+        21438100,
+        21470600,
+        21413200,
+        21343500,
+        21314200
       ],
-      "elapsed_ns": 107102900,
-      "load_ns": 335229100,
+      "elapsed_ns": 106980400,
+      "load_ns": 332978100,
       "execution_batch": 2,
       "outputs": [
         {
@@ -5730,8 +5730,8 @@
     ],
     "native": false,
     "binaries": {
-      "steelix": "708a2b9166ae2609bef05eceb1e0e0a75c8a81b71ca3c8201155e274836a4e6e",
-      "ort": "65ae69919ad085f415bf6641b0f38264ea096ddd3b49f4ebe7b34379998e3737"
+      "steelix": "3cf19cf471bfb43a5e157b55da18386924b84d468e72997569f22b5648a483ad",
+      "ort": "ea5421ad01c1292e792879e0789510bec0e237431f18dd38faff6e68065cead8"
     },
     "input_sha256": {
       "1": "89822a5d4bef612b66d4ab3100dc2b24e8f41be615682608c8c0d4a29ac47228",
@@ -5742,14 +5742,14 @@
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        179212800,
-        181723500,
-        180709100,
-        179147800,
-        179864800
+        176528300,
+        177761500,
+        176650000,
+        177090500,
+        187999200
       ],
-      "elapsed_ns": 900659300,
-      "load_ns": 212798400,
+      "elapsed_ns": 896030800,
+      "load_ns": 210829800,
       "execution_batch": 1,
       "outputs": [
         {
@@ -5769,28 +5769,28 @@
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        194316900,
-        191441000,
-        192897400,
-        191079300,
-        192128300
+        178209900,
+        176239200,
+        177603700,
+        180688300,
+        178209200
       ],
-      "elapsed_ns": 961864500,
-      "load_ns": 295037100
+      "elapsed_ns": 890951400,
+      "load_ns": 283655900
     },
     "steelix-wgpu-1": {
       "device": "NVIDIA GeForce RTX 5080 (Vulkan)",
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        28659700,
-        28632800,
-        28668200,
-        28672000,
-        29015300
+        28829700,
+        28549900,
+        28917000,
+        28519300,
+        28785000
       ],
-      "elapsed_ns": 143648700,
-      "load_ns": 484129400,
+      "elapsed_ns": 143601600,
+      "load_ns": 475899700,
       "execution_batch": 1,
       "outputs": [
         {
@@ -5810,28 +5810,28 @@
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        29534000,
-        29295800,
-        29300700,
-        29129300,
-        29192100
+        29440400,
+        29190600,
+        29277500,
+        29227400,
+        29275300
       ],
-      "elapsed_ns": 146453600,
-      "load_ns": 447227000
+      "elapsed_ns": 146412300,
+      "load_ns": 439163100
     },
     "steelix-cpu-2": {
       "device": "CPU",
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        373234400,
-        370548500,
-        371461400,
-        378743300,
-        370943000
+        368514900,
+        374356100,
+        379071300,
+        367065300,
+        369876100
       ],
-      "elapsed_ns": 1864931700,
-      "load_ns": 204765500,
+      "elapsed_ns": 1858885900,
+      "load_ns": 203855400,
       "execution_batch": 2,
       "outputs": [
         {
@@ -5851,14 +5851,14 @@
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        44432800,
-        44535600,
-        44525200,
-        44538200,
-        44570700
+        44288700,
+        44360300,
+        44348400,
+        44334700,
+        44718800
       ],
-      "elapsed_ns": 222603300,
-      "load_ns": 489706600,
+      "elapsed_ns": 222051600,
+      "load_ns": 487139500,
       "execution_batch": 2,
       "outputs": [
         {
@@ -5918,8 +5918,8 @@
     ],
     "native": true,
     "binaries": {
-      "steelix": "708a2b9166ae2609bef05eceb1e0e0a75c8a81b71ca3c8201155e274836a4e6e",
-      "ort": "65ae69919ad085f415bf6641b0f38264ea096ddd3b49f4ebe7b34379998e3737"
+      "steelix": "3cf19cf471bfb43a5e157b55da18386924b84d468e72997569f22b5648a483ad",
+      "ort": "ea5421ad01c1292e792879e0789510bec0e237431f18dd38faff6e68065cead8"
     },
     "input_sha256": {
       "1": "f55bb6e2558ef3f92eb4b7594f7574e914e939c89e2b50db274e31d171c48753",
@@ -5930,14 +5930,14 @@
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        92357900,
-        93146400,
-        92915300,
-        93071200,
-        93633600
+        94689900,
+        95342700,
+        95461400,
+        94168100,
+        95956100
       ],
-      "elapsed_ns": 465126700,
-      "load_ns": 143223800,
+      "elapsed_ns": 475620100,
+      "load_ns": 141776100,
       "execution_batch": 1,
       "outputs": [
         {
@@ -5958,28 +5958,28 @@
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        93171400,
-        94340100,
-        95292700,
-        93972500,
-        94014800
+        94928900,
+        92924600,
+        94022800,
+        92989700,
+        97115600
       ],
-      "elapsed_ns": 470793100,
-      "load_ns": 1021143100
+      "elapsed_ns": 471982900,
+      "load_ns": 932769800
     },
     "steelix-wgpu-1": {
       "device": "NVIDIA GeForce RTX 5080 (Vulkan)",
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        14426000,
-        14484700,
-        14387900,
-        14591500,
-        14331800
+        12498700,
+        12460900,
+        12629200,
+        12770500,
+        12438500
       ],
-      "elapsed_ns": 72222600,
-      "load_ns": 410881800,
+      "elapsed_ns": 62798400,
+      "load_ns": 814987700,
       "execution_batch": 1,
       "outputs": [
         {
@@ -6000,28 +6000,28 @@
       "cpu_fallback_allowed": true,
       "warmup": 2,
       "latency_ns": [
-        20295100,
-        18825100,
-        18665200,
-        17641100,
-        17547400
+        20799900,
+        19237800,
+        18306700,
+        17926600,
+        18184100
       ],
-      "elapsed_ns": 92975200,
-      "load_ns": 904992800
+      "elapsed_ns": 94456000,
+      "load_ns": 896822000
     },
     "steelix-cpu-2": {
       "device": "CPU",
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        186358800,
-        186482900,
-        186840800,
-        190116500,
-        185185200
+        189167500,
+        184184800,
+        185344500,
+        185912600,
+        186058800
       ],
-      "elapsed_ns": 934986400,
-      "load_ns": 210896700,
+      "elapsed_ns": 930670900,
+      "load_ns": 218957900,
       "execution_batch": 1,
       "outputs": [
         {
@@ -6045,14 +6045,14 @@
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        28714900,
-        28731000,
-        28800400,
-        28685100,
-        28720500
+        24937700,
+        25776400,
+        24883000,
+        25427400,
+        24849000
       ],
-      "elapsed_ns": 143652400,
-      "load_ns": 473448200,
+      "elapsed_ns": 125874400,
+      "load_ns": 475802500,
       "execution_batch": 1,
       "outputs": [
         {
@@ -6100,8 +6100,8 @@
     ],
     "native": true,
     "binaries": {
-      "steelix": "708a2b9166ae2609bef05eceb1e0e0a75c8a81b71ca3c8201155e274836a4e6e",
-      "ort": "65ae69919ad085f415bf6641b0f38264ea096ddd3b49f4ebe7b34379998e3737"
+      "steelix": "3cf19cf471bfb43a5e157b55da18386924b84d468e72997569f22b5648a483ad",
+      "ort": "ea5421ad01c1292e792879e0789510bec0e237431f18dd38faff6e68065cead8"
     },
     "input_sha256": {
       "1": "d25a9a625ac04bdb6983aa6dc38cb5dcbb3481b1e20743f2706546bde4635205",
@@ -6112,14 +6112,14 @@
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        21480500,
-        21790800,
-        21580400,
-        22498600,
-        21933800
+        21053300,
+        21183900,
+        21021200,
+        21732100,
+        21091700
       ],
-      "elapsed_ns": 109285300,
-      "load_ns": 211685400,
+      "elapsed_ns": 106083400,
+      "load_ns": 212009200,
       "execution_batch": 1,
       "outputs": [
         {
@@ -6168,28 +6168,28 @@
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        20675700,
-        21185200,
-        20820600,
-        21215200,
-        21171800
+        21112500,
+        20891900,
+        23450500,
+        21420900,
+        21441600
       ],
-      "elapsed_ns": 105070000,
-      "load_ns": 446409400
+      "elapsed_ns": 108319300,
+      "load_ns": 451385600
     },
     "steelix-wgpu-1": {
       "device": "NVIDIA GeForce RTX 5080 (Vulkan)",
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        7841500,
-        7777600,
-        7801700,
-        8009500,
-        7759700
+        8054700,
+        8008600,
+        7942500,
+        7712100,
+        7712100
       ],
-      "elapsed_ns": 39190700,
-      "load_ns": 478320400,
+      "elapsed_ns": 39430600,
+      "load_ns": 483283900,
       "execution_batch": 1,
       "outputs": [
         {
@@ -6238,28 +6238,28 @@
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        7590400,
-        7496700,
-        7512800,
-        7476600,
-        7901300
+        7591500,
+        7872600,
+        7531200,
+        7454700,
+        7444400
       ],
-      "elapsed_ns": 37978600,
-      "load_ns": 606975400
+      "elapsed_ns": 37895100,
+      "load_ns": 609269100
     },
     "steelix-cpu-2": {
       "device": "CPU",
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        36392700,
-        36685400,
-        38360000,
-        36326200,
-        36420200
+        35186500,
+        35422700,
+        35546500,
+        35684600,
+        35416300
       ],
-      "elapsed_ns": 184186500,
-      "load_ns": 218198300,
+      "elapsed_ns": 177258100,
+      "load_ns": 225571400,
       "execution_batch": 2,
       "outputs": [
         {
@@ -6308,28 +6308,28 @@
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        35785300,
-        35927800,
-        35518400,
-        35648500,
-        35327100
+        35588700,
+        35280600,
+        35031800,
+        36531200,
+        35310200
       ],
-      "elapsed_ns": 178208200,
-      "load_ns": 440729500
+      "elapsed_ns": 177743600,
+      "load_ns": 451289700
     },
     "steelix-wgpu-2": {
       "device": "NVIDIA GeForce RTX 5080 (Vulkan)",
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        8929600,
-        8902700,
-        9230400,
-        8822800,
-        8888700
+        9339700,
+        9197400,
+        9121500,
+        8843900,
+        8910900
       ],
-      "elapsed_ns": 44774800,
-      "load_ns": 497358500,
+      "elapsed_ns": 45414200,
+      "load_ns": 479901000,
       "execution_batch": 2,
       "outputs": [
         {
@@ -6378,14 +6378,14 @@
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        9430200,
-        9495200,
-        9404100,
-        9834200,
-        9471300
+        9705500,
+        9539600,
+        10093100,
+        9312700,
+        9669000
       ],
-      "elapsed_ns": 47635900,
-      "load_ns": 606764500
+      "elapsed_ns": 48321300,
+      "load_ns": 591416100
     }
   },
   "pyronear-yolov11s": {
@@ -6415,8 +6415,8 @@
     ],
     "native": false,
     "binaries": {
-      "steelix": "708a2b9166ae2609bef05eceb1e0e0a75c8a81b71ca3c8201155e274836a4e6e",
-      "ort": "65ae69919ad085f415bf6641b0f38264ea096ddd3b49f4ebe7b34379998e3737"
+      "steelix": "3cf19cf471bfb43a5e157b55da18386924b84d468e72997569f22b5648a483ad",
+      "ort": "ea5421ad01c1292e792879e0789510bec0e237431f18dd38faff6e68065cead8"
     },
     "input_sha256": {
       "1": "16c6f51b3a84f01fde56d2c2542581a7ba8cda3375620252f494512085f7b077",
@@ -6427,14 +6427,14 @@
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        43742400,
-        43203700,
-        42928000,
-        43172300,
-        44404900
+        46290100,
+        44878800,
+        44651300,
+        45267000,
+        45538400
       ],
-      "elapsed_ns": 217453500,
-      "load_ns": 32559200,
+      "elapsed_ns": 226626900,
+      "load_ns": 33101100,
       "execution_batch": 1,
       "outputs": [
         {
@@ -6454,28 +6454,28 @@
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        51966400,
-        55210300,
-        54071000,
-        63286600,
-        54029500
+        54776200,
+        52444600,
+        52765400,
+        52490400,
+        56531800
       ],
-      "elapsed_ns": 278565500,
-      "load_ns": 91163800
+      "elapsed_ns": 269009900,
+      "load_ns": 85000700
     },
     "steelix-wgpu-1": {
       "device": "NVIDIA GeForce RTX 5080 (Vulkan)",
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        8445800,
-        8337500,
-        8255800,
-        8434600,
-        8348000
+        8469900,
+        8319400,
+        8637800,
+        8346500,
+        8628400
       ],
-      "elapsed_ns": 41822300,
-      "load_ns": 269604600,
+      "elapsed_ns": 42402800,
+      "load_ns": 288999500,
       "execution_batch": 1,
       "outputs": [
         {
@@ -6495,28 +6495,28 @@
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        10327500,
-        10444700,
-        10213000,
-        10440400,
-        10361500
+        10308000,
+        10072600,
+        10092400,
+        10095900,
+        10115900
       ],
-      "elapsed_ns": 51788500,
-      "load_ns": 260316600
+      "elapsed_ns": 50685700,
+      "load_ns": 258430400
     },
     "steelix-cpu-2": {
       "device": "CPU",
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        94613100,
-        93823600,
-        93377100,
-        95068400,
-        93187600
+        92987200,
+        94150100,
+        95108500,
+        93987900,
+        94774700
       ],
-      "elapsed_ns": 470071400,
-      "load_ns": 32736100,
+      "elapsed_ns": 471010300,
+      "load_ns": 34060300,
       "execution_batch": 2,
       "outputs": [
         {
@@ -6536,14 +6536,14 @@
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        12558000,
-        12578500,
-        12700100,
-        12556300,
-        12499100
+        12677700,
+        12514100,
+        12560900,
+        12579700,
+        12556600
       ],
-      "elapsed_ns": 62892700,
-      "load_ns": 271019800,
+      "elapsed_ns": 62890200,
+      "load_ns": 269970700,
       "execution_batch": 2,
       "outputs": [
         {
@@ -6585,8 +6585,8 @@
     ],
     "native": false,
     "binaries": {
-      "steelix": "708a2b9166ae2609bef05eceb1e0e0a75c8a81b71ca3c8201155e274836a4e6e",
-      "ort": "65ae69919ad085f415bf6641b0f38264ea096ddd3b49f4ebe7b34379998e3737"
+      "steelix": "3cf19cf471bfb43a5e157b55da18386924b84d468e72997569f22b5648a483ad",
+      "ort": "ea5421ad01c1292e792879e0789510bec0e237431f18dd38faff6e68065cead8"
     },
     "input_sha256": {
       "1": "16c6f51b3a84f01fde56d2c2542581a7ba8cda3375620252f494512085f7b077",
@@ -6597,14 +6597,14 @@
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        46116300,
-        47282400,
-        47226300,
-        46290100,
-        46636000
+        45379600,
+        45834200,
+        45891900,
+        46163300,
+        45290200
       ],
-      "elapsed_ns": 233552500,
-      "load_ns": 38423900,
+      "elapsed_ns": 228560600,
+      "load_ns": 38585500,
       "execution_batch": 1,
       "outputs": [
         {
@@ -6624,28 +6624,28 @@
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        56428400,
-        56183600,
-        54775000,
-        55484200,
-        54584900
+        56270800,
+        54614000,
+        55165600,
+        55035900,
+        55109300
       ],
-      "elapsed_ns": 277457500,
-      "load_ns": 84759200
+      "elapsed_ns": 276196700,
+      "load_ns": 82699400
     },
     "steelix-wgpu-1": {
       "device": "NVIDIA GeForce RTX 5080 (Vulkan)",
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        9201300,
-        9197200,
-        9153100,
-        9151500,
-        9034100
+        9199700,
+        9089400,
+        9040300,
+        9058700,
+        9006400
       ],
-      "elapsed_ns": 45737700,
-      "load_ns": 268697600,
+      "elapsed_ns": 45395200,
+      "load_ns": 273675200,
       "execution_batch": 1,
       "outputs": [
         {
@@ -6665,28 +6665,28 @@
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        11453300,
-        11204700,
-        11571900,
-        11299100,
-        11071100
+        10962700,
+        10975500,
+        11066700,
+        10937800,
+        11028800
       ],
-      "elapsed_ns": 56602100,
-      "load_ns": 246370500
+      "elapsed_ns": 54972700,
+      "load_ns": 255310700
     },
     "steelix-cpu-2": {
       "device": "CPU",
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        96793200,
-        97318400,
-        96695800,
-        97726000,
-        96498200
+        96828900,
+        96090300,
+        96448100,
+        97217500,
+        96599600
       ],
-      "elapsed_ns": 485033600,
-      "load_ns": 37626800,
+      "elapsed_ns": 483186100,
+      "load_ns": 46714800,
       "execution_batch": 2,
       "outputs": [
         {
@@ -6706,14 +6706,14 @@
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        13796900,
-        13817600,
-        13767300,
-        13773500,
-        13913900
+        13958500,
+        13872700,
+        13850500,
+        13772600,
+        13721700
       ],
-      "elapsed_ns": 69070100,
-      "load_ns": 284671100,
+      "elapsed_ns": 69176600,
+      "load_ns": 296809100,
       "execution_batch": 2,
       "outputs": [
         {
@@ -6750,8 +6750,8 @@
     ],
     "native": true,
     "binaries": {
-      "steelix": "708a2b9166ae2609bef05eceb1e0e0a75c8a81b71ca3c8201155e274836a4e6e",
-      "ort": "65ae69919ad085f415bf6641b0f38264ea096ddd3b49f4ebe7b34379998e3737"
+      "steelix": "3cf19cf471bfb43a5e157b55da18386924b84d468e72997569f22b5648a483ad",
+      "ort": "ea5421ad01c1292e792879e0789510bec0e237431f18dd38faff6e68065cead8"
     },
     "input_sha256": {
       "1": "3463dcc744c482ada5578d99fca029c088ea6d0ba70f730d71726b70db58716f",
@@ -6762,14 +6762,14 @@
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        46271100,
-        46010000,
-        45876500,
-        46561900,
-        47193900
+        46117600,
+        45909800,
+        46469100,
+        46215200,
+        46151000
       ],
-      "elapsed_ns": 231914800,
-      "load_ns": 185278200,
+      "elapsed_ns": 230864400,
+      "load_ns": 180027300,
       "execution_batch": 1,
       "outputs": [
         {
@@ -6788,28 +6788,28 @@
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        34535500,
-        34932600,
-        35641700,
-        34897200,
-        35400300
+        34477100,
+        36244800,
+        34996500,
+        34141700,
+        34964700
       ],
-      "elapsed_ns": 175408500,
-      "load_ns": 459641200
+      "elapsed_ns": 174825800,
+      "load_ns": 467443800
     },
     "steelix-wgpu-1": {
       "device": "NVIDIA GeForce RTX 5080 (Vulkan)",
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        21091100,
-        21101600,
-        21104800,
-        21103300,
-        21458000
+        21095100,
+        21463800,
+        21253800,
+        21573500,
+        21273700
       ],
-      "elapsed_ns": 105859600,
-      "load_ns": 442212700,
+      "elapsed_ns": 106660700,
+      "load_ns": 440263400,
       "execution_batch": 1,
       "outputs": [
         {
@@ -6828,28 +6828,28 @@
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        16205200,
-        16417700,
-        16101700,
-        16187900,
-        16177300
+        16111100,
+        16067700,
+        15948300,
+        15925500,
+        16435000
       ],
-      "elapsed_ns": 81091600,
-      "load_ns": 519009800
+      "elapsed_ns": 80488400,
+      "load_ns": 491843000
     },
     "steelix-cpu-2": {
       "device": "CPU",
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        84263200,
-        83868100,
-        84518000,
-        83597400,
-        84159400
+        83763300,
+        83131700,
+        83030700,
+        83103600,
+        83517300
       ],
-      "elapsed_ns": 420408000,
-      "load_ns": 184447000,
+      "elapsed_ns": 416548900,
+      "load_ns": 182525200,
       "execution_batch": 2,
       "outputs": [
         {
@@ -6868,28 +6868,28 @@
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        67514100,
-        67187200,
-        66198700,
-        66095700,
-        67289700
+        66342900,
+        66788500,
+        65924000,
+        65794800,
+        66121900
       ],
-      "elapsed_ns": 334287500,
-      "load_ns": 448426400
+      "elapsed_ns": 330973800,
+      "load_ns": 461693200
     },
     "steelix-wgpu-2": {
       "device": "NVIDIA GeForce RTX 5080 (Vulkan)",
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        24097600,
-        24081000,
-        24162800,
-        24181400,
-        24410400
+        24324200,
+        24152800,
+        24437700,
+        24063300,
+        24041500
       ],
-      "elapsed_ns": 120933800,
-      "load_ns": 433583200,
+      "elapsed_ns": 121020300,
+      "load_ns": 432574500,
       "execution_batch": 2,
       "outputs": [
         {
@@ -6908,14 +6908,14 @@
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        22065100,
-        21660900,
-        21398500,
-        21765500,
-        21703300
+        21394500,
+        21483500,
+        21299700,
+        21346400,
+        21246000
       ],
-      "elapsed_ns": 108595000,
-      "load_ns": 530022700
+      "elapsed_ns": 106771200,
+      "load_ns": 523868300
     }
   },
   "SpeciesNetv4.0.0b": {
@@ -6939,8 +6939,8 @@
     ],
     "native": true,
     "binaries": {
-      "steelix": "708a2b9166ae2609bef05eceb1e0e0a75c8a81b71ca3c8201155e274836a4e6e",
-      "ort": "65ae69919ad085f415bf6641b0f38264ea096ddd3b49f4ebe7b34379998e3737"
+      "steelix": "3cf19cf471bfb43a5e157b55da18386924b84d468e72997569f22b5648a483ad",
+      "ort": "ea5421ad01c1292e792879e0789510bec0e237431f18dd38faff6e68065cead8"
     },
     "input_sha256": {
       "1": "3463dcc744c482ada5578d99fca029c088ea6d0ba70f730d71726b70db58716f",
@@ -6951,14 +6951,14 @@
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        46889700,
-        46461900,
-        47563400,
-        47148600,
-        46660000
+        46433600,
+        45449400,
+        45978900,
+        46025400,
+        48481400
       ],
-      "elapsed_ns": 234725300,
-      "load_ns": 182957500,
+      "elapsed_ns": 232371100,
+      "load_ns": 180028500,
       "execution_batch": 1,
       "outputs": [
         {
@@ -6977,28 +6977,28 @@
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        34566400,
-        37423700,
-        34256800,
-        34740000,
-        35700000
+        34170500,
+        35588200,
+        36484600,
+        33622700,
+        37717800
       ],
-      "elapsed_ns": 176688600,
-      "load_ns": 459783000
+      "elapsed_ns": 177584800,
+      "load_ns": 465530200
     },
     "steelix-wgpu-1": {
       "device": "NVIDIA GeForce RTX 5080 (Vulkan)",
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        21304100,
-        21295800,
-        21305200,
-        21660100,
-        21462600
+        21488600,
+        21031400,
+        21161100,
+        21024700,
+        21128300
       ],
-      "elapsed_ns": 107028800,
-      "load_ns": 455281800,
+      "elapsed_ns": 105834800,
+      "load_ns": 440461700,
       "execution_batch": 1,
       "outputs": [
         {
@@ -7017,28 +7017,28 @@
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        16180700,
-        16260800,
-        16271000,
-        16199500,
-        16385400
+        16105400,
+        16000600,
+        16021400,
+        15976100,
+        15982500
       ],
-      "elapsed_ns": 81299400,
-      "load_ns": 518468900
+      "elapsed_ns": 80086900,
+      "load_ns": 499890200
     },
     "steelix-cpu-2": {
       "device": "CPU",
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        83555000,
-        84014400,
-        83834500,
-        83950600,
-        85114300
+        83875100,
+        83906500,
+        84262000,
+        85028800,
+        84150900
       ],
-      "elapsed_ns": 420470800,
-      "load_ns": 177450300,
+      "elapsed_ns": 421225300,
+      "load_ns": 182287600,
       "execution_batch": 2,
       "outputs": [
         {
@@ -7057,28 +7057,28 @@
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        69097200,
-        65714500,
-        65790500,
-        66954900,
-        65941900
+        68788500,
+        67537800,
+        65887900,
+        65990000,
+        67120400
       ],
-      "elapsed_ns": 333500900,
-      "load_ns": 450331900
+      "elapsed_ns": 335326000,
+      "load_ns": 456785500
     },
     "steelix-wgpu-2": {
       "device": "NVIDIA GeForce RTX 5080 (Vulkan)",
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        24155200,
-        24203000,
-        24088700,
-        24118800,
-        24405900
+        24160800,
+        24170900,
+        24487000,
+        24356600,
+        24086800
       ],
-      "elapsed_ns": 120972200,
-      "load_ns": 449259800,
+      "elapsed_ns": 121262800,
+      "load_ns": 442085100,
       "execution_batch": 2,
       "outputs": [
         {
@@ -7097,14 +7097,14 @@
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        21743300,
-        21379300,
-        21446900,
-        21356700,
-        21412500
+        21627400,
+        21364800,
+        21175300,
+        21273900,
+        21497000
       ],
-      "elapsed_ns": 107340500,
-      "load_ns": 504727100
+      "elapsed_ns": 106939900,
+      "load_ns": 545642900
     }
   },
   "yolo11n-seg": {
@@ -7135,8 +7135,8 @@
     ],
     "native": false,
     "binaries": {
-      "steelix": "708a2b9166ae2609bef05eceb1e0e0a75c8a81b71ca3c8201155e274836a4e6e",
-      "ort": "65ae69919ad085f415bf6641b0f38264ea096ddd3b49f4ebe7b34379998e3737"
+      "steelix": "3cf19cf471bfb43a5e157b55da18386924b84d468e72997569f22b5648a483ad",
+      "ort": "ea5421ad01c1292e792879e0789510bec0e237431f18dd38faff6e68065cead8"
     },
     "input_sha256": {
       "1": "89822a5d4bef612b66d4ab3100dc2b24e8f41be615682608c8c0d4a29ac47228",
@@ -7147,14 +7147,14 @@
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        9350100,
-        9364300,
-        9808400,
-        9601800,
-        11110700
+        9399600,
+        9356200,
+        10102800,
+        9853900,
+        9911900
       ],
-      "elapsed_ns": 49236100,
-      "load_ns": 11843600,
+      "elapsed_ns": 48625800,
+      "load_ns": 12179800,
       "execution_batch": 1,
       "outputs": [
         {
@@ -7185,28 +7185,28 @@
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        12002900,
-        14460100,
-        13435500,
-        12448800,
-        11970800
+        12441400,
+        11964900,
+        11747600,
+        11757500,
+        13567900
       ],
-      "elapsed_ns": 64319100,
-      "load_ns": 65012900
+      "elapsed_ns": 61480700,
+      "load_ns": 65343400
     },
     "steelix-wgpu-1": {
       "device": "NVIDIA GeForce RTX 5080 (Vulkan)",
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        3719400,
-        3643700,
-        3581600,
-        3603300,
-        3724200
+        3655900,
+        3658700,
+        3634800,
+        3631400,
+        3634400
       ],
-      "elapsed_ns": 18272800,
-      "load_ns": 249862900,
+      "elapsed_ns": 18215700,
+      "load_ns": 244401300,
       "execution_batch": 1,
       "outputs": [
         {
@@ -7237,28 +7237,28 @@
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        5341600,
-        5287700,
-        5268700,
-        5250400,
-        5297700
+        5387400,
+        5458600,
+        5372900,
+        5332000,
+        5743100
       ],
-      "elapsed_ns": 26447800,
-      "load_ns": 244687700
+      "elapsed_ns": 27294800,
+      "load_ns": 242399600
     },
     "steelix-cpu-2": {
       "device": "CPU",
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        21030500,
-        19961100,
-        20127000,
-        20213900,
-        19910200
+        19551300,
+        20111400,
+        19569300,
+        19760300,
+        19484100
       ],
-      "elapsed_ns": 101244200,
-      "load_ns": 12188800,
+      "elapsed_ns": 98478100,
+      "load_ns": 12665300,
       "execution_batch": 2,
       "outputs": [
         {
@@ -7289,14 +7289,14 @@
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        5413300,
-        5355700,
-        5333300,
-        5343700,
-        5374300
+        5444800,
+        5354600,
+        5297500,
+        5221700,
+        5508000
       ],
-      "elapsed_ns": 26821100,
-      "load_ns": 246194600,
+      "elapsed_ns": 26827200,
+      "load_ns": 248293500,
       "execution_batch": 2,
       "outputs": [
         {
@@ -7350,8 +7350,8 @@
     ],
     "native": false,
     "binaries": {
-      "steelix": "708a2b9166ae2609bef05eceb1e0e0a75c8a81b71ca3c8201155e274836a4e6e",
-      "ort": "65ae69919ad085f415bf6641b0f38264ea096ddd3b49f4ebe7b34379998e3737"
+      "steelix": "3cf19cf471bfb43a5e157b55da18386924b84d468e72997569f22b5648a483ad",
+      "ort": "ea5421ad01c1292e792879e0789510bec0e237431f18dd38faff6e68065cead8"
     },
     "input_sha256": {
       "1": "89822a5d4bef612b66d4ab3100dc2b24e8f41be615682608c8c0d4a29ac47228",
@@ -7362,14 +7362,14 @@
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        6994800,
-        6680400,
-        6856800,
-        6724700,
-        6805700
+        7027600,
+        7784300,
+        7519500,
+        6715400,
+        6694500
       ],
-      "elapsed_ns": 34063400,
-      "load_ns": 9832200,
+      "elapsed_ns": 35743000,
+      "load_ns": 10219800,
       "execution_batch": 1,
       "outputs": [
         {
@@ -7389,28 +7389,28 @@
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        11784300,
-        11053800,
-        12217400,
-        9646400,
-        8240200
+        9437800,
+        8672100,
+        8543600,
+        8354800,
+        8233000
       ],
-      "elapsed_ns": 52943800,
-      "load_ns": 61448000
+      "elapsed_ns": 43242000,
+      "load_ns": 60973300
     },
     "steelix-wgpu-1": {
       "device": "NVIDIA GeForce RTX 5080 (Vulkan)",
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        2736500,
-        2498100,
-        2480300,
-        2448200,
-        2457900
+        2531600,
+        2486400,
+        2481900,
+        2578000,
+        2429100
       ],
-      "elapsed_ns": 12621300,
-      "load_ns": 247113000,
+      "elapsed_ns": 12507500,
+      "load_ns": 243270300,
       "execution_batch": 1,
       "outputs": [
         {
@@ -7430,28 +7430,28 @@
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        4375100,
-        4450500,
-        4247100,
-        4222300,
-        4229100
+        4778800,
+        4357000,
+        4297900,
+        4366100,
+        4518700
       ],
-      "elapsed_ns": 21525600,
-      "load_ns": 235188900
+      "elapsed_ns": 22319200,
+      "load_ns": 234066000
     },
     "steelix-cpu-2": {
       "device": "CPU",
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        14417400,
-        14063700,
-        14770100,
-        14355900,
-        14455900
+        14283500,
+        14503600,
+        14482400,
+        14860600,
+        14082600
       ],
-      "elapsed_ns": 72065200,
-      "load_ns": 10194000,
+      "elapsed_ns": 72214400,
+      "load_ns": 10306800,
       "execution_batch": 2,
       "outputs": [
         {
@@ -7471,14 +7471,14 @@
       "cpu_fallback_allowed": false,
       "warmup": 2,
       "latency_ns": [
-        4097300,
-        4289300,
-        4081400,
-        3933300,
-        4047600
+        4211300,
+        4066900,
+        3992200,
+        3987300,
+        3971800
       ],
-      "elapsed_ns": 20449100,
-      "load_ns": 245956200,
+      "elapsed_ns": 20230100,
+      "load_ns": 249439000,
       "execution_batch": 2,
       "outputs": [
         {

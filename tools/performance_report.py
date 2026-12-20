@@ -5,6 +5,7 @@ import json
 from math import ceil
 from statistics import median
 
+import batch_scaling
 import performance_gate
 
 RUNTIMES = {"steelix": "Steelix", "ort": "ONNX Runtime"}
@@ -541,6 +542,10 @@ def document(results):
 
 ![Median time in milliseconds to load each model and get its first prediction. Lower is better.](assets/performance-load-times.png)
 
+## Batching
+
+![Throughput gain from processing four inputs together on each backend](assets/performance-batching.png)
+
 ## All metrics
 
 ![Which runtime leads in each case, including ties and missing data](assets/performance-by-metric.png)
@@ -613,6 +618,13 @@ def publish(data, docs):
         rows.extend(trials)
     performance_gate.chart(results, MODELS, assets / "performance-by-metric.png")
     overview(results, assets / "performance-overview.png")
+    api = backend_name("steelix", "wgpu", results[0][0]["host"]["steelix_gpu"])
+    batch_scaling.chart(
+        batch_scaling.suite_scaling(results, MODELS),
+        4,
+        api,
+        assets / "performance-batching.png",
+    )
     overview(results, assets / "performance-load-times.png", startup=True)
     with (docs / f"{STEM}.csv").open("w", encoding="utf-8", newline="") as file:
         fields = dict.fromkeys(k for row in rows for k in row)

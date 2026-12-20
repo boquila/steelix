@@ -12,6 +12,8 @@
 
 **32/36 models process both samples together.** The others reuse a single-sample session. Call `session.execution_batch_size()` to check.
 
+![Throughput gain from batching on models with a variable batch size](assets/hub-batching.png)
+
 ![Median latency and speedup for two samples on Steelix and ONNX Runtime](assets/hub-batch-2.png)
 
 <details>
@@ -19,6 +21,7 @@
 
 | Measure | Method |
 | --- | --- |
+| Throughput gain | Inputs per second at batch 2 divided by the same runtime’s rate at batch 1. Only variable-batch exports appear. |
 | Speedup | ONNX Runtime (ORT) median time divided by Steelix median time. Above 1× favors Steelix. |
 | Timing | Two warm-ups, five measured calls, one process per case. The win count uses unrounded medians. Small differences may be noise. |
 | Hardware | Ryzen 9 9950X3D, 8 threads, Windows, RTX 5080 |

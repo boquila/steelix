@@ -5,9 +5,11 @@ import json
 import statistics
 from pathlib import Path
 
+import batch_scaling
 from hub import catalog_urls
 from matplotlib import pyplot as plt
 from matplotlib.patches import Rectangle
+from performance_report import backend_name
 
 ROOT = Path(__file__).resolve().parents[1]
 CACHE = ROOT / "target/hub"
@@ -148,6 +150,15 @@ def win_count(records, backend, batch):
     return sum(s < o for s, o in comparable), len(comparable)
 
 
+def hub_api(records):
+    (api,) = {
+        backend_name("steelix", "wgpu", row[f"steelix-wgpu-{batch}"]["device"])
+        for row in records.values()
+        for batch in BATCHES
+    }
+    return api
+
+
 def chart(records, batch, path):
     ink = "#182734"
     muted = "#506478"
@@ -196,7 +207,7 @@ def chart(records, batch, path):
     for x, head in [
         (27, "CPU time"),
         (56, "Speedup"),
-        (63, "WGPU (Vulkan) vs ORT WebGPU"),
+        (63, f"{hub_api(records)} vs ORT WebGPU"),
         (92, "Speedup"),
     ]:
         label(x, -0.95, head, 8.5, muted, weight="bold", align="left")
@@ -253,6 +264,12 @@ def render(records, directory):
     assets.mkdir(parents=True, exist_ok=True)
     for batch in BATCHES:
         chart(records, batch, assets / f"hub-batch-{batch}.png")
+    batch_scaling.chart(
+        batch_scaling.hub_scaling(records),
+        2,
+        hub_api(records),
+        assets / "hub-batching.png",
+    )
     passed = sum(matches(row) for row in records.values())
     total = len(records)
     native = sum(
@@ -283,7 +300,7 @@ def render(records, directory):
         caveat = "**Raw-output failures** include " + ", ".join(different) + "."
     summary = f"""# Boquila Hub
 
-**{total}/{total} models ran on Steelix CPU and WGPU (Vulkan). {passed}/{total} matched within tolerance at both batch sizes.**
+**{total}/{total} models ran on Steelix CPU and {hub_api(records)}. {passed}/{total} matched within tolerance at both batch sizes.**
 
 [Catalog](https://boquila.org/hub) · [Raw timings and errors](hub-results.json) · [YOLO26n-seg, DINOv3 and Perch v2 benchmarks](performance-comparison.md)
 
@@ -295,6 +312,8 @@ def render(records, directory):
 
 **{native}/{total} models process both samples together.** The others reuse a single-sample session. Call `session.execution_batch_size()` to check.
 
+![Throughput gain from batching on models with a variable batch size](assets/hub-batching.png)
+
 ![Median latency and speedup for two samples on Steelix and ONNX Runtime](assets/hub-batch-2.png)
 
 <details>
@@ -302,10 +321,11 @@ def render(records, directory):
 
 | Measure | Method |
 | --- | --- |
+| Throughput gain | Inputs per second at batch 2 divided by the same runtime’s rate at batch 1. Only variable-batch exports appear. |
 | Speedup | ONNX Runtime (ORT) median time divided by Steelix median time. Above 1× favors Steelix. |
 | Timing | Two warm-ups, five measured calls, one process per case. The win count uses unrounded medians. Small differences may be noise. |
 | Hardware | Ryzen 9 9950X3D, 8 threads, Windows, RTX 5080 |
-| Devices | Steelix WGPU (Vulkan) and ORT 1.31 WebGPU with CPU fallback disabled first. ‡ marks a retry with WebGPU + CPU like BoquilaHub. A dash means no comparable timing. |
+| Devices | Steelix {hub_api(records)} and ORT 1.31 WebGPU with CPU fallback disabled first. ‡ marks a retry with WebGPU + CPU like BoquilaHub. A dash means no comparable timing. |
 | Inputs | FP32, seeded random values. HerdNet uses 512 × 512 pixels. AudioBirds uses 469 time steps. |
 | Reference | Each sample separately in Python ONNX Runtime 1.27 CPU. Check names, shapes and every value against `0.0001 + 0.0001 × abs(reference)`. |
 | Batches | Original Hub exports. Only dynamic-batch exports are timed with ORT at batch 2. |
