@@ -1,0 +1,110 @@
+//! Batch a verified single-sample plan when ONNX shape inference rejects
+//! a larger batch. A sample is always a contiguous outer block, even when
+//! an internal transpose or reshape moved the model's original leading axis.
+use crate::{
+    Result,
+    backend::{Op, Plan},
+};
+use anyhow::{bail, ensure};
+
+pub(super) fn independent(plan: &mut Plan, batch: usize) -> Result<()> {
+    let slots = &plan.slots;
+    let stride = |id: usize| {
+        if slots[id].initial.is_some() {
+            0
+        } else {
+            slots[id].size
+        }
+    };
+    ensure!(
+        batch > 1
+            && !plan.steps.is_empty()
+            && plan.input_shape.first() == Some(&1)
+            && plan.outputs.iter().all(|&id| stride(id) > 0)
+            && plan.output_shapes.iter().all(|s| s.first() == Some(&1))
+            && slots
+                .iter()
+                .all(|s| s.initial.is_some() || s.size <= (1 << 28) / batch),
+        "sample outputs or allocation limits prevent joint execution"
+    );
+    // Rewrite descriptors only. Unsupported steps leave the original plan
+    // intact for sequential execution, without cloning weights or tensors.
+    let mut steps = plan.steps.clone();
+    for step in &mut steps {
+        let x = stride(step.src[0]);
+        let shared = step.src[1..].iter().all(|&id| stride(id) == 0);
+        ensure!(
+            x != 0 || matches!(step.op, Op::Binary { .. }),
+            "constant input"
+        );
+        match &mut step.op {
+            Op::Conv(c) if shared => {
+                c.input[0] *= batch;
+                c.output[0] *= batch;
+            }
+            Op::MaxPool { input, output, .. }
+            | Op::DepthTranspose { input, output }
+            | Op::Upsample { input, output }
+                if shared =>
+            {
+                input[0] *= batch;
+                output[0] *= batch;
+            }
+            Op::Resize { input, .. } => input[0] *= batch,
+            Op::Copy {
+                rows,
+                src_pitch,
+                dst_pitch,
+                ..
+            } if *rows * *src_pitch == x && *rows * *dst_pitch == step.len => *rows *= batch,
+            // Replace an unused singleton axis where possible to retain
+            // rank-specific fast paths, including the RGB input transform.
+            Op::Permute { shape, strides } if shape.first() == Some(&1) => {
+                shape[0] = batch;
+                strides[0] = x;
+            }
+            Op::Permute { shape, strides } if shape.len() < 8 => {
+                shape.insert(0, batch);
+                strides.insert(0, x);
+            }
+            Op::Binary { shape, a, b, .. } if shape.first() == Some(&1) => {
+                shape[0] = batch;
+                a[0] = x;
+                b[0] = stride(step.src[1]);
+            }
+            Op::Binary { shape, a, b, .. } if shape.len() < 8 => {
+                shape.insert(0, batch);
+                a.insert(0, x);
+                b.insert(0, stride(step.src[1]));
+            }
+            // A shared matrix projects more rows. Two dynamic operands
+            // repeat the entire original list of matrix products.
+            Op::MatMul { m, k, n }
+                if shared && step.len == *m * *n && slots[step.src[1]].size == *k * *n =>
+            {
+                *m *= batch
+            }
+            Op::MatMul { .. } if !shared => {}
+            Op::LayerNorm { .. } | Op::Gather { .. } if shared => {}
+            Op::Unary(_)
+            | Op::Map(_)
+            | Op::Softmax { .. }
+            | Op::GlobalAveragePool { .. }
+            | Op::Reduce { .. }
+            | Op::TopK { .. } => {}
+            _ => bail!("unsupported independent step {:?}", step.op),
+        }
+        step.len *= batch;
+    }
+    plan.steps = steps;
+    for slot in &mut plan.slots {
+        if slot.initial.is_none() {
+            slot.size *= batch;
+        }
+    }
+    plan.input_shape[0] = batch;
+    for shape in &mut plan.output_shapes {
+        shape[0] = batch;
+    }
+    Ok(())
+}

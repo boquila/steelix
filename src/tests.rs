@@ -1545,6 +1545,121 @@ fn model_ops_on_wgpu() {
     run_model_ops(|| crate::gpu::Wgpu);
 }
 #[test]
+fn independent_windows_keep_channels_and_indices_local() {
+    let transpose = |input, output, axes: &[i64]| {
+        let mut n = node("Transpose", &[input], &[output]);
+        n.attrs.push(Attr {
+            name: "perm".into(),
+            ints: axes.to_vec(),
+            ..Default::default()
+        });
+        n
+    };
+    // The exported inverse window partition fixes N=1 and infers C. For
+    // N>1 the last Add is invalid. The single-sample model is unambiguous.
+    let bytes = model(
+        &[-1, 4, 4, 2],
+        vec![
+            node("Reshape", &["x", "windows"], &["w"]),
+            node("MatMul", &["w", "weights"], &["projected"]),
+            node("Add", &["bias", "projected"], &["q"]),
+            transpose("q", "t", &[3, 0, 1, 2]),
+            node("Gather", &["t", "zero"], &["a"]),
+            node("Gather", &["t", "one"], &["b"]),
+            node("Concat", &["a", "b"], &["parts"]).with_int("axis", 0),
+            transpose("parts", "back", &[1, 2, 3, 0]),
+            node("MatMul", &["back", "w"], &["product"]),
+            node("Reshape", &["product", "blocks"], &["grid"]),
+            transpose("grid", "pixels", &[0, 1, 3, 2, 4, 5]),
+            node("Reshape", &["pixels", "image"], &["restored"]),
+            node("Add", &["restored", "x"], &["out"]),
+        ],
+        vec![
+            integers("windows", &[-1, 2, 2, 2]),
+            integers("blocks", &[1, 2, 2, 2, 2, -1]),
+            integers("image", &[1, 4, 4, -1]),
+            integers("zero", &[0]),
+            integers("one", &[1]),
+            floats("weights", &[2, 2], &[1., -2., 3., 1.]),
+            floats("bias", &[2], &[3., -1.]),
+        ],
+        &["out"],
+    );
+    assert!(
+        Session::builder()
+            .with_input_shape([2, 4, 4, 2])
+            .commit_from_memory(&bytes)
+            .is_err()
+    );
+    let mut single = Session::builder()
+        .with_batch_size(1)
+        .commit_from_memory(&bytes)
+        .unwrap();
+    for batch in [2, 3] {
+        let mut joint = Session::builder()
+            .with_batch_size(batch)
+            .commit_from_memory(&bytes)
+            .unwrap();
+        assert_eq!(joint.execution_batch_size(), batch);
+        let mut data = (0..batch * 32).map(|i| i as f32 - 40.).collect::<Vec<_>>();
+        for _ in 0..2 {
+            let result = joint
+                .run(inputs![
+                    TensorRef::from_slice([batch, 4, 4, 2], &data).unwrap()
+                ])
+                .unwrap();
+            assert_eq!(result[0].shape(), [batch, 4, 4, 2]);
+            for (sample, out) in data
+                .as_chunks::<32>()
+                .0
+                .iter()
+                .zip(result[0].as_slice().as_chunks::<32>().0)
+            {
+                let expected = single
+                    .run(inputs![
+                        TensorRef::from_slice([1, 4, 4, 2], sample).unwrap()
+                    ])
+                    .unwrap();
+                assert_eq!(out, expected[0].as_slice());
+            }
+            data.reverse();
+        }
+    }
+}
+
+#[test]
+fn independent_batch_declines_absolute_index_maps() {
+    let bytes = model(
+        &[-1, 3],
+        vec![
+            node("Reshape", &["x", "flat"], &["r"]),
+            node("Pad", &["r", "pads"], &["out"]),
+        ],
+        vec![integers("flat", &[1, -1]), integers("pads", &[0, 1, 0, 1])],
+        &["out"],
+    );
+    let ordinary = Session::builder()
+        .with_input_shape([2, 3])
+        .commit_from_memory(&bytes)
+        .unwrap();
+    assert_eq!(ordinary.outputs()[0].shape(), [1, 8]);
+    let mut session = Session::builder()
+        .with_batch_size(2)
+        .commit_from_memory(&bytes)
+        .unwrap();
+    assert_eq!(session.execution_batch_size(), 1);
+    let data = [1., 2., 3., 4., 5., 6.];
+    let output = session
+        .run(inputs![TensorRef::from_slice([2, 3], &data).unwrap()])
+        .unwrap();
+    assert_eq!(output[0].shape(), [2, 5]);
+    assert_eq!(
+        output[0].as_slice(),
+        [0., 1., 2., 3., 0., 0., 4., 5., 6., 0.]
+    );
+}
+
+#[test]
 fn specialization_keeps_samples_independent() {
     let mut transpose = node("Transpose", &["x"], &["t"]);
     transpose.attrs.push(Attr {

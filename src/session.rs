@@ -1,12 +1,13 @@
 use crate::{
     Result,
-    backend::{Backend, Executable},
+    backend::{Backend, Executable, Plan},
     cpu::Cpu,
     import,
     value::{Outlet, Tensor, TensorRef},
 };
 use anyhow::ensure;
 use prost::bytes::Buf;
+mod batch;
 mod blocks;
 use std::{ops::Index, path::Path};
 
@@ -48,11 +49,16 @@ impl SessionBuilder {
         match self.compile(read()?, self.batch) {
             Ok(session) => Ok(session),
             Err(error) if batch > 1 => {
-                // Some exports hard-code an intermediate batch or flatten
-                // sample indices. Keep one compiled session and reuse its I/O.
-                let Ok(single) = self.compile(read()?, Some(1)) else {
+                // Shape programs may freeze an intermediate batch at one.
+                // Use the verified single-sample graph as the unit of work.
+                let Ok((mut plan, x, ys)) =
+                    import::load_batch(read()?, self.shape.clone(), Some(1))
+                else {
                     return Err(error);
                 };
+                if ys.iter().any(|o| o.shape().first() != Some(&1)) {
+                    return Err(error);
+                }
                 let expand = |o: &Outlet| -> Result<Outlet> {
                     let mut shape = o.shape().to_vec();
                     ensure!(
@@ -68,6 +74,16 @@ impl SessionBuilder {
                         "batch too large"
                     );
                     Ok(Outlet::new(o.name.clone(), shape))
+                };
+                let single = if batch::independent(&mut plan, batch).is_ok() {
+                    let outputs = ys.iter().map(expand).collect::<Result<Vec<_>>>()?;
+                    if let Ok(session) = self.build(plan, expand(&x)?, outputs) {
+                        return Ok(session);
+                    }
+                    // This device may only have room for one sample.
+                    self.compile(read()?, Some(1))?
+                } else {
+                    self.build(plan, x, ys)?
                 };
                 let input = expand(&single.inputs[0])?;
                 let outputs = single
@@ -102,6 +118,10 @@ impl SessionBuilder {
                 "batch dimension lost"
             );
         }
+        self.build(plan, input, outputs)
+    }
+
+    fn build(&self, plan: Plan, input: Outlet, outputs: Vec<Outlet>) -> Result<Session> {
         let execution_batch = input.shape().first().copied().unwrap_or(1);
         let exec = self
             .backend
