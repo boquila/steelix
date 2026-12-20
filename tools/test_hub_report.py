@@ -3,15 +3,17 @@
 import json
 import tempfile
 import unittest
+from copy import deepcopy
 from pathlib import Path
 
 from batch_scaling import hub_scaling
-from hub import failed, reusable
+from hub import detection_errors, failed, reusable
 from hub_report import (
     BACKENDS,
     BATCHES,
     DATA,
     latency,
+    low_score_only,
     matches,
     render,
     validate_coverage,
@@ -51,9 +53,34 @@ class HubReportTests(unittest.TestCase):
                             self.assertIn("max_score_error", case["outputs"][0])
                             self.assertLess(case["outputs"][0]["max_score_error"], 1e-4)
 
+    def test_threshold_crossing_inside_float_tolerance(self):
+        import numpy as np
+
+        a = np.zeros((1, 2, 6), np.float32)
+        a[0, :, 4] = [0.000999, 0.001001]
+        stats = detection_errors(a, a[:, ::-1])
+        self.assertEqual(stats["outside_rows"], 0)
+        self.assertEqual(stats["threshold_crossings"], 2)
+
     def test_cai_photos(self):
         for version in ("10x", "26x"):
             row = self.rows[f"cai_uk_mammals_yolo{version}_v1.0.0"]
+            name = f"cai_uk_mammals_yolo{version}_v1.0.0"
+            self.assertTrue(low_score_only(name, row))
+            self.assertFalse(low_score_only("another model", row))
+            self.assertFalse(low_score_only(name, dict(row, photo_checks={})))
+
+            for key, value in [
+                ("rows_outside_above_0.001", 1),
+                ("highest_affected_score", 0.001),
+                ("max_score_error", 0.01),
+            ]:
+                bad = deepcopy(row)
+                bad["steelix-wgpu-2"]["outputs"][0][key] = value
+                self.assertFalse(low_score_only(name, bad))
+            bad = deepcopy(row)
+            del bad["photo_checks"]["cpu"]["outputs"][0]["ort_cpu_control"]
+            self.assertFalse(low_score_only(name, bad))
             photos = row["photo_checks"]
             self.assertEqual(
                 photos["cpu"]["input_sha256"], photos["wgpu"]["input_sha256"]

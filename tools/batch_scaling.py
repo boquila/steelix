@@ -12,10 +12,10 @@ class Scaling:
     sequential: tuple[str, ...] = ()
 
 
-def suite_scaling(results, models):
+def suite_scaling(results, models, batch):
     def gain(rates, device):
         return tuple(
-            rates[device, 4][rt]["samples_per_second"]
+            rates[device, batch][rt]["samples_per_second"]
             / rates[device, 1][rt]["samples_per_second"]
             for rt in ("steelix", "ort")
         )
@@ -27,7 +27,7 @@ def suite_scaling(results, models):
             models[model["model"]][0],
             gain(rates, "CPU"),
             gain(rates, "GPU"),
-            any(" + CPU" in rates["GPU", b]["ort"]["backend"] for b in (1, 4)),
+            any(" + CPU" in rates["GPU", b]["ort"]["backend"] for b in (1, batch)),
         )
 
 

@@ -4,6 +4,7 @@ import csv
 import json
 import tempfile
 import unittest
+from copy import deepcopy
 from pathlib import Path
 from unittest.mock import patch
 
@@ -40,6 +41,50 @@ class ReportTests(unittest.TestCase):
         gaps = list(audit(self.raw, hub, urls))
         self.assertIn(("Hub", "benchmark executables", "different build"), gaps)
         self.assertIn((next(iter(hub)), "Hub output check", "failed"), gaps)
+
+    def test_gate_requires_eight_and_only_exempts_zero_allocation_ties(self):
+        suite = deepcopy(self.raw)
+        hub = json.loads((DOCS / "hub-results.json").read_bytes())
+        urls = [f"{name}.bq" for name in hub]
+        model = suite["models"][0]
+        counters = [
+            t["allocation_counters"]
+            for t in model["trials"]
+            if t["mode"] == "allocations" and t["batch"] == 8 and t["backend"] == "cpu"
+        ]
+        self.assertEqual(len(counters), 2)
+        for calls, reason in [(0, "both zero"), (1, "tie")]:
+            for counter in counters:
+                counter["reallocations"] = calls
+            self.assertIn(
+                (
+                    f"{model['model']} CPU vs CPU batch 8",
+                    "rust_reallocations_per_call",
+                    reason,
+                ),
+                list(audit(suite, hub, urls)),
+            )
+        model["checks"] = [check for check in model["checks"] if check["batch"] != 8]
+        self.assertIn(
+            (model["model"], "output check", "missing or failed"),
+            list(audit(suite, hub, urls)),
+        )
+        model["methodology"]["batch_sizes"].remove(8)
+        with self.assertRaisesRegex(ValueError, "Missing benchmark batch"):
+            list(audit(suite, hub, urls))
+
+    def test_matching_synthetic_outputs_cannot_hide_a_photo_error(self):
+        hub = json.loads((DOCS / "hub-results.json").read_bytes())
+        name = "cai_uk_mammals_yolo10x_v1.0.0"
+        for dev in ("cpu", "wgpu"):
+            for batch in (1, 2):
+                out = hub[name][f"steelix-{dev}-{batch}"]["outputs"][0]
+                out.update(outside=0, outside_rows=0, highest_affected_score=0)
+        hub[name]["photo_checks"]["wgpu"]["outputs"][0]["threshold_crossings"] = 1
+        self.assertIn(
+            (name, "Hub output check", "failed"),
+            list(audit(self.raw, hub, [f"{n}.bq" for n in hub])),
+        )
 
     def test_strict_comparisons(self):
         self.assertEqual(outcome(1, 2), "steelix")
@@ -80,7 +125,7 @@ class ReportTests(unittest.TestCase):
     def test_reference_matrix(self):
         expected = {
             (b, d, r)
-            for b in (1, 4)
+            for b in (1, 4, 8)
             for d in ("cpu", "wgpu")
             for r in ("steelix", "ort")
         }
@@ -97,12 +142,15 @@ class ReportTests(unittest.TestCase):
         self.assertEqual([m["model"] for m in self.raw["models"]], list(outputs))
         for model in self.raw["models"]:
             name = model["model"]
-            self.assertEqual(len(model["trials"]), 40)
-            self.assertEqual(model["methodology"]["batch_sizes"], [1, 4])
+            self.assertEqual(len(model["trials"]), 60)
+            self.assertEqual(model["methodology"]["batch_sizes"], [1, 4, 8])
             self.assertEqual(model["methodology"]["repeats"], 3)
             self.assertGreaterEqual(model["methodology"]["runs"], 100)
-            for batch in (1, 4):
+            samples = model["inputs"]["8"]["samples"]
+            self.assertEqual(len(set(samples)), 8)
+            for batch in (1, 4, 8):
                 inputs = model["inputs"][str(batch)]
+                self.assertEqual(samples[:batch], inputs["samples"])
                 self.assertEqual(inputs["shape"][0], batch)
                 self.assertEqual(len(inputs["samples"]), batch)
                 self.assertRegex(inputs["input_sha256"], r"^[0-9a-f]{64}$")
@@ -115,10 +163,11 @@ class ReportTests(unittest.TestCase):
             )
             self.assertEqual({t["model"] for t in model["trials"]}, {name})
             if name != "yolo26n-seg":
-                self.assertEqual(
-                    model["inputs"]["1"]["model_sha256"],
-                    model["inputs"]["4"]["model_sha256"],
-                )
+                for batch in ("4", "8"):
+                    self.assertEqual(
+                        model["inputs"]["1"]["model_sha256"],
+                        model["inputs"][batch]["model_sha256"],
+                    )
             for check in checks:
                 batch = check["batch"]
                 self.assertEqual(
@@ -157,13 +206,13 @@ class ReportTests(unittest.TestCase):
             with patch.object(Figure, "savefig", autospec=True) as save:
                 overview(results, None, startup=startup)
             axes = save.call_args.args[0].axes
-            self.assertEqual(len(axes), 2)
-            for column, ax in enumerate(axes):
-                field = (
-                    ("load_ms", "load_first_ms")[column]
-                    if startup
-                    else "samples_per_second"
-                )
+            fields = (
+                ("load_ms", "load_first_ms", "median_ms")
+                if startup
+                else ("samples_per_second", "samples_per_second")
+            )
+            self.assertEqual(len(axes), len(fields))
+            for column, (ax, field) in enumerate(zip(axes, fields, strict=True)):
                 expected = [
                     pair[runtime][field]
                     for _, groups in results
@@ -172,9 +221,14 @@ class ReportTests(unittest.TestCase):
                     for runtime in ("steelix", "ort")
                 ]
                 self.assertEqual([bar.get_width() for bar in ax.patches], expected)
+                self.assertTrue(all(bar.get_x() == 0 for bar in ax.patches))
                 self.assertEqual(ax.get_xlim()[0], 0)
+                if startup:
+                    self.assertIn("ms", ax.get_title(loc="left"))
             if startup:
                 self.assertEqual(axes[0].get_xlim(), axes[1].get_xlim())
+                self.assertIn("Warm result", axes[2].get_title(loc="left"))
+                self.assertNotEqual(axes[1].get_xlim(), axes[2].get_xlim())
 
     def test_scaling_bars(self):
         from matplotlib.figure import Figure
@@ -183,21 +237,25 @@ class ReportTests(unittest.TestCase):
             (m, summarize(m, list(map(trial_row, m["trials"]))))
             for m in self.raw["models"]
         ]
-        with patch.object(Figure, "savefig", autospec=True) as save:
-            batch_scaling.chart(
-                batch_scaling.suite_scaling(results, MODELS), 4, "WGPU (Vulkan)", None
-            )
-        axes = save.call_args.args[0].axes
-        self.assertEqual(axes[0].get_xlim(), axes[1].get_xlim())
-        self.assertEqual(axes[0].get_xlim()[0], 0)
-        for ax, idx in zip(axes, (0, 2), strict=True):
-            expected = [
-                groups[idx + 1][2][rt]["samples_per_second"]
-                / groups[idx][2][rt]["samples_per_second"]
-                for _, groups in results
-                for rt in ("steelix", "ort")
-            ]
-            self.assertEqual([bar.get_width() for bar in ax.patches], expected)
+        for offset, batch in enumerate((4, 8), 1):
+            with patch.object(Figure, "savefig", autospec=True) as save:
+                batch_scaling.chart(
+                    batch_scaling.suite_scaling(results, MODELS, batch),
+                    batch,
+                    "WGPU (Vulkan)",
+                    None,
+                )
+            axes = save.call_args.args[0].axes
+            self.assertEqual(axes[0].get_xlim(), axes[1].get_xlim())
+            self.assertEqual(axes[0].get_xlim()[0], 0)
+            for ax, idx in zip(axes, (0, 3), strict=True):
+                expected = [
+                    groups[idx + offset][2][rt]["samples_per_second"]
+                    / groups[idx][2][rt]["samples_per_second"]
+                    for _, groups in results
+                    for rt in ("steelix", "ort")
+                ]
+                self.assertEqual([bar.get_width() for bar in ax.patches], expected)
 
     def test_regeneration(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -228,6 +286,8 @@ class ReportTests(unittest.TestCase):
                     self.assertTrue((DOCS / name).is_file())
             self.assertTrue((out / "assets/performance-overview.png").is_file())
             self.assertIn("assets/performance-overview.png", report)
+            self.assertIn("assets/performance-batching-8.png", report)
+            self.assertTrue((out / "assets/performance-batching-8.png").is_file())
             self.assertIn("assets/performance-batching.png", report)
             self.assertTrue((out / "assets/performance-batching.png").is_file())
             self.assertIn("assets/performance-by-metric.png", report)
@@ -236,6 +296,11 @@ class ReportTests(unittest.TestCase):
                 "assets/performance-load-times.png", report.split("<details>")[0]
             )
             self.assertTrue((out / "assets/performance-load-times.png").is_file())
+            self.assertIn(
+                "assets/performance-latency.png", report.split("<details>")[0]
+            )
+            self.assertTrue((out / "assets/performance-latency.png").is_file())
+            self.assertTrue((DOCS / "assets/performance-latency.png").is_file())
             self.assertTrue((DOCS / "assets/performance-load-times.png").is_file())
             readme = (DOCS.parent / "README.md").read_text(encoding="utf-8")
             self.assertIn("docs/assets/performance-overview.png", readme)

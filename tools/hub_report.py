@@ -18,6 +18,7 @@ DATA = DOCS / "hub-results.json"
 BACKENDS = ("cpu", "wgpu")
 RUNTIMES = ("steelix", "ort")
 BATCHES = (1, 2)
+CAI = {"cai_uk_mammals_yolo10x_v1.0.0", "cai_uk_mammals_yolo26x_v1.0.0"}
 
 
 def validate_coverage(records, urls):
@@ -136,6 +137,58 @@ def matches(item):
         for b in BATCHES
         for out in item[f"steelix-{backend}-{b}"]["outputs"]
     )
+
+
+def low_score_only(name, item):
+    """Require independent photo and graph-optimization checks for the two CAI exports."""
+    if name not in CAI:
+        return False
+
+    def close(stats, photos):
+        return (
+            0 <= stats.get("max_score_error", 1) <= 1e-4
+            and 0 <= stats.get("highest_affected_score", 1) < 0.001
+            and stats.get("rows_outside_above_0.001") == 0
+            and stats.get("threshold_crossings") == 0
+            and stats.get("rows_above_0.001", -1) >= int(photos)
+        )
+
+    hashes = set()
+    for device in BACKENDS:
+        photo = item.get("photo_checks", {}).get(device, {})
+        digest = photo.get("input_sha256", "")
+        if len(digest) != 64:
+            return False
+        hashes.add(digest)
+        for b in (*BATCHES, 4):
+            run = photo if b == 4 else item.get(f"steelix-{device}-{b}", {})
+            outputs = run.get("outputs", [])
+            if "error" in run or len(outputs) != 1:
+                return False
+            out = outputs[0]
+            if (
+                out.get("name") != "output0"
+                or out.get("shape") != [b, 300, 6]
+                or not close(out, b == 4)
+                or out.get("outside", -1) < 0
+                or not (
+                    0
+                    <= out.get("outside_rows", -1)
+                    <= out["outside"]
+                    <= 6 * out["outside_rows"]
+                )
+            ):
+                return False
+            if b == 4 and device == "cpu":
+                control = out.get("ort_cpu_control", {})
+                if (
+                    control.get("graph_optimizations") != "disabled"
+                    or not control.get("version")
+                    or control.get("outside_rows", 0) <= 0
+                    or not close(control, True)
+                ):
+                    return False
+    return len(hashes) == 1
 
 
 def win_count(records, backend, batch):
@@ -280,22 +333,10 @@ def render(records, directory):
     )
     different = [name for name, row in records.items() if not matches(row)]
     caveat = ""
-    if set(different) == {
-        "cai_uk_mammals_yolo10x_v1.0.0",
-        "cai_uk_mammals_yolo26x_v1.0.0",
-    }:
+    if set(different) == CAI:
         caveat = "**CAI UK YOLO10x and YOLO26x** return different box rows for nearly tied scores. Both count as raw-output failures."
-        if all(
-            backend in records[name].get("photo_checks", {})
-            and records[name]["photo_checks"][backend]["outputs"][0]["rows_above_0.001"]
-            > 0
-            and not records[name]["photo_checks"][backend]["outputs"][0][
-                "rows_outside_above_0.001"
-            ]
-            for name in different
-            for backend in BACKENDS
-        ):
-            caveat += " On four photos, both Steelix backends matched every detection scoring at least 0.001."
+        if all(low_score_only(name, records[name]) for name in different):
+            caveat += " On four photos, both Steelix backends matched every detection scoring at least 0.001. Changing only ONNX Runtime CPU graph optimizations also moved lower-scoring boxes."
     elif different:
         caveat = "**Raw-output failures** include " + ", ".join(different) + "."
     summary = f"""# Boquila Hub

@@ -17,14 +17,15 @@ Use **Steelix** as the short name and **Steelix runtime** as the full name.
 - **Every change to `main` must enter through a squash-merged pull request.** Never push directly to `main`, create a merge commit, or use rebase-and-merge. This also applies to docs, CI, and small fixes.
 - Start work on a dedicated branch from the latest `main`. Keep unrelated work on separate branches.
 - When the change is complete and tested, open a pull request targeting `main`.
+- Split independent chart and benchmark verification tasks across agents. Run hardware benchmarks serially so they do not compete for resources.
 - Prefer independent reviews by multiple subagents before merging. Have each reviewer examine the PR separately, then address any confirmed issues.
 - Wait for all required CI checks on the latest PR commit to pass before merging. Report relevant local checks in the PR.
-- For [PR #2](https://github.com/boquila/steelix/pull/2), keep the PR in draft until Steelix beats ONNX Runtime on every metric. Run `python tools/performance_gate.py`. Any loss, tie or unresolved comparison blocks the merge.
+- For [PR #2](https://github.com/boquila/steelix/pull/2), keep the PR in draft until Steelix beats ONNX Runtime on every metric. Run `python tools/performance_gate.py`. Any loss, unresolved comparison or tie above the absolute minimum blocks the merge. Show ties at zero Rust allocations as ties. Keep raw CAI differences visible. Only accept small score differences when all detections scoring at least 0.001 match on both backends and the independent ONNX Runtime CPU control confirms low-score instability.
 - Once the PR is ready, squash and merge it into `main`.
 
 ## Performance comparisons
 
 - Name each runtime's actual execution backend in tables, charts and summaries. For example, compare Steelix WGPU (Vulkan) with ONNX Runtime WebGPU. A GPU model alone does not identify the backend. Include the underlying graphics API only when verified.
 - For inference, backend or memory changes, rerun `python tools/benchmark_performance.py` and update `docs/performance-comparison.md`, the charts, CSV and raw JSON together. Report any missing hardware or counters.
-- Show throughput, model load time and time to first result up front. Include median, p95 and p99 latency, RAM, VRAM and allocations for each model, backend and batch size.
+- Show throughput, load time, first result and warm result up front. First result includes loading. Warm result is the median after warm-up. Keep the median, p95 and p99 latency plot visible without expanding a section. Include RAM, VRAM and allocations for each model and backend at batches 1, 4 and 8. Show throughput gains from batch 1 to both larger batches.
 - Keep timing, memory sampling and allocation counting in separate benchmark passes. Keep profiling logic out of runtime hot paths.

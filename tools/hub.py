@@ -96,7 +96,25 @@ def prepare(path, batch, work, photos=None):
     }
 
 
-def compare(work, shape):
+def detection_errors(actual, expected):
+    if actual.shape != expected.shape or not np.isfinite(actual).all():
+        raise ValueError("Invalid detection output")
+    scores = np.maximum(actual[:, :, 4], expected[:, :, 4])
+    # Include rows crossing the threshold in either direction.
+    high = scores >= 0.001
+    crossed = (actual[:, :, 4] >= 0.001) != (expected[:, :, 4] >= 0.001)
+    different = (~np.isclose(actual, expected, rtol=1e-4, atol=1e-4)).any(axis=2)
+    return {
+        "max_score_error": float(np.abs(actual[:, :, 4] - expected[:, :, 4]).max()),
+        "outside_rows": int(different.sum()),
+        "highest_affected_score": float(scores[different].max(initial=0)),
+        "rows_above_0.001": int(high.sum()),
+        "threshold_crossings": int(crossed.sum()),
+        "rows_outside_above_0.001": int((different & high).sum()),
+    }
+
+
+def compare(work, shape, *, control=False):
     import onnxruntime as ort
 
     opt = ort.SessionOptions()
@@ -127,11 +145,22 @@ def compare(work, shape):
             "outside": int(bad.sum()),
         }
         if dims[1:] == [300, 6]:
-            result["max_score_error"] = float(err[:, :, 4].max())
-            # Compare the union, so crossing a threshold on either side cannot hide a mismatch.
-            high = (actual[:, :, 4] >= 0.001) | (expected[:, :, 4] >= 0.001)
-            result["rows_above_0.001"] = int(high.sum())
-            result["rows_outside_above_0.001"] = int(bad[high].any(axis=1).sum())
+            result.update(detection_errors(actual, expected))
+            if control:
+                opt.graph_optimization_level = (
+                    ort.GraphOptimizationLevel.ORT_DISABLE_ALL
+                )
+                plain = ort.InferenceSession(
+                    str(work / "model.onnx"), opt, providers=["CPUExecutionProvider"]
+                )
+                other = np.concatenate(
+                    [plain.run([name], {x: v[None]})[0] for v in data]
+                )
+                result["ort_cpu_control"] = {
+                    "version": ort.__version__,
+                    "graph_optimizations": "disabled",
+                    **detection_errors(other, expected),
+                }
         results.append(result)
     return results
 
@@ -156,6 +185,9 @@ def run(args):
     exe = BIN / (args.runtime + "-bench" + (".exe" if os.name == "nt" else ""))
     binary = hashlib.sha256(exe.read_bytes()).hexdigest()
     env = dict(os.environ, BENCH_WARMUP=str(args.warmup))
+    shader_cache = BIN.parent / "shader-cache"
+    shader_cache.mkdir(exist_ok=True, parents=True)
+    env["__GL_SHADER_DISK_CACHE_PATH"] = str(shader_cache)
     env.pop("ORT_ALLOW_CPU_FALLBACK", None)
     env.pop("SAVE_OUTPUTS", None)
     if args.runtime == "steelix":
@@ -175,6 +207,9 @@ def run(args):
             warmup=args.warmup,
             runs=args.runs,
             binary_sha256=binary,
+            protocol=3
+            if path.stem.startswith("cai_") and args.runtime == "steelix"
+            else 2,
         )
         if args.resume and dest.exists():
             cached = json.loads(dest.read_bytes())
@@ -214,7 +249,11 @@ def run(args):
                 result["execution_batch"] = int(
                     re.search(r"execution_batch=(\d+)", log)[1]
                 )
-                result["outputs"] = compare(work, result["shape"])
+                result["outputs"] = compare(
+                    work,
+                    result["shape"],
+                    control=bool(args.photos and args.backend == "cpu"),
+                )
             print(
                 path.stem,
                 round(np.median(result["latency_ns"]) / 1e6, 2),

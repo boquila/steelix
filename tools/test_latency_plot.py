@@ -1,0 +1,59 @@
+"""Verify the warm latency overview against the individual benchmark calls."""
+
+import json
+import unittest
+from math import ceil
+from pathlib import Path
+from statistics import median
+from unittest.mock import patch
+
+from latency_plot import chart
+from performance_report import MODELS, STEM, summarize, trial_row
+
+
+class LatencyPlotTests(unittest.TestCase):
+    def test_percentile_endpoints_and_labels(self):
+        from matplotlib.figure import Figure
+
+        raw = Path(__file__).resolve().parents[1] / "docs" / f"{STEM}.json"
+        models = json.loads(raw.read_bytes())["models"]
+        results = [(m, summarize(m, list(map(trial_row, m["trials"])))) for m in models]
+        with patch.object(Figure, "savefig", autospec=True) as save:
+            chart(results, MODELS, None)
+        fig = save.call_args.args[0]
+        for ax, backend in zip(fig.axes, ("cpu", "wgpu"), strict=True):
+            expected = []
+            for model in models:
+                for batch in (1, 4, 8):
+                    for runtime in ("steelix", "ort"):
+                        trials = [
+                            sorted(t["latency_ns"])
+                            for t in model["trials"]
+                            if t["mode"] == "timing"
+                            and t["batch"] == batch
+                            and t["backend"] == backend
+                            and t["runtime"] == runtime
+                        ]
+                        values = [median(map(median, trials))]
+                        for p in (95, 99):
+                            values.append(
+                                median(t[ceil(len(t) * p / 100) - 1] for t in trials)
+                            )
+                        expected.extend(v / 1e6 for v in values)
+
+            self.assertEqual(ax.get_xlim()[0], 0)
+            self.assertGreaterEqual(ax.get_xlim()[1], max(expected))
+            for i, (bar, value) in enumerate(zip(ax.patches, expected, strict=True)):
+                self.assertAlmostEqual(bar.get_x(), expected[i - 1] if i % 3 else 0)
+                self.assertAlmostEqual(bar.get_x() + bar.get_width(), value)
+            labels = [t.get_text() for t in ax.texts if t.get_text()[0].isdigit()]
+            self.assertEqual(labels, [f"{v:.2f}" for v in expected])
+        backend = next(
+            pair["steelix"]["backend"]
+            for device, _, pair in results[0][1]
+            if device == "GPU"
+        )
+        self.assertIn(backend, fig.axes[1].get_title(loc="left"))
+        self.assertTrue(
+            any("WebGPU + CPU for DINOv3" in t.get_text() for t in fig.texts)
+        )

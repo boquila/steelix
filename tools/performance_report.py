@@ -6,6 +6,7 @@ from math import ceil
 from statistics import median
 
 import batch_scaling
+import latency_plot
 import performance_gate
 
 RUNTIMES = {"steelix": "Steelix", "ort": "ONNX Runtime"}
@@ -154,10 +155,10 @@ def chart(groups, columns, title, caption, path, *, runtimes=("steelix", "ort"))
     muted = "#435568"
     speed = columns[0][0] == "samples_per_second"
     fig, grid = plt.subplots(
-        1, len(columns), figsize=(12, 4.5 if speed else 4.1), squeeze=False
+        1, len(columns), figsize=(13, 6.0 if speed else 5.7), squeeze=False
     )
     axes = grid[0]
-    fig.subplots_adjust(left=0.25, right=0.985, top=0.69, bottom=0.10, wspace=0.25)
+    fig.subplots_adjust(left=0.28, right=0.985, top=0.75, bottom=0.10, wspace=0.25)
     fig.text(0.017, 0.95, title, size=17, weight="bold", va="top", color=ink)
     fig.text(0.017, 0.83, caption, size=10.5, va="top", color=muted)
     fig.legend(
@@ -357,11 +358,12 @@ def overview(results, path, *, startup=False):
     gpu = host["steelix_gpu"].rsplit(" (", 1)[0]
     devices = f"Steelix {api} and ONNX Runtime WebGPU"
     if startup:
-        title = "Model load and first result"
-        subtitle = "Milliseconds   ↓   Lower is better     ·     Load includes device setup. First result includes loading."
+        title = "Model load, first result and warm result"
+        subtitle = "↓  Lower is better     ·     Load and first result share a scale. Warm result uses a separate scale."
         columns = [
             ("Load time · ms", "load_ms", None),
-            ("Time to first result · ms", "load_first_ms", None),
+            ("First result · ms", "load_first_ms", None),
+            ("Warm result · ms", "median_ms", None),
         ]
     else:
         title = "Steelix vs ONNX Runtime"
@@ -371,12 +373,12 @@ def overview(results, path, *, startup=False):
             (f"{api} vs WebGPU*", "samples_per_second", "GPU"),
         ]
 
-    height = 10.4 if startup else 6.5
-    fig, axes = plt.subplots(1, 2, figsize=(13, height))
+    height = 2.5 + 0.68 * sum(len(groups) for _, groups in results) if startup else 8.6
+    fig, axes = plt.subplots(1, len(columns), figsize=(13, height))
     fig.subplots_adjust(
         left=0.30 if startup else 0.235,
         right=0.99,
-        top=1 - 1.42 / height,
+        top=1 - (1.69 if startup else 1.42) / height,
         bottom=0.87 / height,
         wspace=0.115,
     )
@@ -394,12 +396,36 @@ def overview(results, path, *, startup=False):
     )
 
     for ax, (heading, field, device) in zip(axes, columns, strict=True):
-        ax.set_title(heading, loc="left", weight="bold", size=13, pad=10, color=ink)
+        ax.set_title(
+            heading,
+            loc="left",
+            weight="bold",
+            size=13,
+            pad=24 if startup else 10,
+            color=ink,
+        )
+        if startup:
+            detail = {
+                "load_ms": "Includes device setup",
+                "load_first_ms": "Includes load time",
+                "median_ms": "Median after warm-up",
+            }[field]
+            ax.annotate(
+                detail,
+                (0, 1),
+                xycoords="axes fraction",
+                xytext=(0, 6),
+                textcoords="offset points",
+                color=muted,
+                size=11,
+            )
+            if field == "median_ms":
+                ax.set_facecolor("#f3f7fa")
         ax.spines[:].set_visible(False)
         ax.set_axisbelow(True)
         ax.set_yticks([])
         ax.tick_params(length=0, labelsize=9, colors=muted, pad=7)
-        ax.xaxis.set_major_locator(MaxNLocator(nbins=5, integer=True))
+        ax.xaxis.set_major_locator(MaxNLocator(nbins=4 if startup else 5, integer=True))
         ax.grid(axis="x", color="#e2e8eb", lw=0.8)
         ax.axvline(0, color="#b8c5cb", lw=1)
         pos = 0
@@ -432,13 +458,13 @@ def overview(results, path, *, startup=False):
                     if startup:
                         label = "CPU" if backend == "CPU" else "WGPU*"
                         ax.text(
-                            -0.255,
+                            -0.33,
                             pos,
                             label,
                             ha="right",
                             va="center",
                             transform=ax.get_yaxis_transform(),
-                            size=10,
+                            size=11,
                             color=ink,
                             weight="bold",
                         )
@@ -449,7 +475,7 @@ def overview(results, path, *, startup=False):
                         ha="right",
                         va="center",
                         transform=ax.get_yaxis_transform(),
-                        size=10,
+                        size=11 if startup else 10,
                         color=muted,
                     )
                 for runtime, dy in (("steelix", -0.185), ("ort", 0.185)):
@@ -457,22 +483,22 @@ def overview(results, path, *, startup=False):
                     largest = max(largest, val)
                     ax.barh(pos + dy, val, height=0.31, color=colors[runtime])
                     ax.annotate(
-                        f"{val:,.1f}",
+                        f"{val:,.2f}" if field == "median_ms" else f"{val:,.1f}",
                         (val, pos + dy),
                         xytext=(5, 0),
                         textcoords="offset points",
                         va="center",
-                        size=10,
+                        size=11 if startup else 10,
                         weight="bold",
                         color=ink,
                     )
                 pos += 1
         ax.set_ylim(pos - 0.5, -0.5)
-        ax.set_xlim(0, largest * 1.17)
+        ax.set_xlim(0, largest * (1.35 if startup else 1.17))
     if startup:
-        # Keep milliseconds directly comparable across both panels.
-        limit = max(ax.get_xlim()[1] for ax in axes)
-        for ax in axes:
+        # Warm calls are much shorter than startup and have their own axis.
+        limit = max(ax.get_xlim()[1] for ax in axes[:2])
+        for ax in axes[:2]:
             ax.set_xlim(0, limit)
     footer = (
         f"* {devices} (+ CPU for DINOv3)   ·   New process after a test run"
@@ -534,17 +560,27 @@ def document(results):
 
 ![Throughput by model, execution backend and batch size](assets/performance-overview.png)
 
-**{passed}/{checked} output checks passed.** DINOv3 uses ONNX Runtime (ORT) WebGPU + CPU like BoquilaHub. Steelix runs it on WGPU alone.
+**{passed}/{checked} output checks passed.** DINOv3 pairs ONNX Runtime (ORT) WebGPU + CPU with Steelix {backend_name("steelix", "wgpu", host["steelix_gpu"])}.
+
+[Load and warm result](#model-load-times) · [p95 and p99](#warm-latency) · [Batching](#batching) · [All metrics](#all-metrics) · [Perch v2](#perch-v2--bird-audio)
 
 [Hub models](hub.md) · [Trials (CSV)](performance-comparison.csv) · [Raw samples (JSON)](performance-comparison.json) · [Reproduce](#reproduce)
 
 ## Model load times
 
-![Median time in milliseconds to load each model and get its first prediction. Lower is better.](assets/performance-load-times.png)
+![Load, first result including loading and median warm result in milliseconds. Lower is better.](assets/performance-load-times.png)
+
+## Warm latency
+
+![Median, p95 and p99 milliseconds per batch after warm-up](assets/performance-latency.png)
 
 ## Batching
 
-![Throughput gain from processing four inputs together on each backend](assets/performance-batching.png)
+Each bar compares a runtime to its own batch 1. [Top chart](#steelix-vs-onnx-runtime) shows absolute speed.
+
+![Throughput gain at batch 4](assets/performance-batching.png)
+
+![Throughput gain at batch 8](assets/performance-batching-8.png)
 
 ## All metrics
 
@@ -563,19 +599,19 @@ def document(results):
 | Steelix [`{rev[:7]}`](https://github.com/boquila/steelix/commit/{rev}) | WGPU · {host["steelix_gpu"]} |
 | ONNX Runtime `{version}` | WebGPU · {host["ort_gpu"]} · graphics API unreported. CPU fallback allowed only for DINOv3. |
 | Batch setup | Steelix fixes input dimensions at load time. ONNX Runtime uses the original dynamic dimensions for DINOv3 and Perch. |
-| YOLO26n-seg | 640 × 640 RGB. Dense detections and mask prototypes, before ranking. Batch 4 changes batch dimensions and reshape and resize constants in a temporary copy. |
+| YOLO26n-seg | 640 × 640 RGB. Dense detections and mask prototypes, before ranking. Batches 4 and 8 use temporary copies with updated batch dimensions, reshape and resize constants. |
 | DINOv3 ViT-S/16 | 224 × 224 RGB, ImageNet normalization. Original Hub model produces 384 numbers describing each image. |
-| Perch v2 | Original Hub model. Five-second mono clips at 32 kHz. Three clips from `bird.mp3` and one from `audio.mp3`. |
-| Images | `img.jpg`, then `embed/2.jpg`, `embed/3.jpg`, `embed/4.jpg` for batch 4. |
+| Perch v2 | Original Hub model. Five-second mono clips at 32 kHz. Three from `bird.mp3`, four from `audio.mp3` and one from `combined.mp3`. |
+| Images | `img.jpg`, then `embed/2.jpg`, `embed/3.jpg`, `embed/4.jpg` for batch 4. Batch 8 adds horizontal flips of those four. |
 | Accuracy | Each input separately on the original ONNX graph with Python ONNX Runtime {data["reference"]} CPU. Check names, shapes and every value. |
 | Tolerance | Absolute error ≤ `0.0001 + 0.0001 × abs(reference)`. Mean error shows the largest mean absolute error across outputs. |
 | Timing | {m["repeats"]} fresh processes per case, alternating runtime order. {m["warmup"]} warm-ups then {m["runs"]} calls each. Other apps were running. |
 | Scope | Preloaded 32-bit input through raw outputs in system memory, including transfers. Excludes media decoding, preprocessing and mask reconstruction. |
 | Statistics | Median across trials. Throughput divides inputs by loop time. p95 and p99 use nearest rank within each trial. |
-| Startup | Model read, session and device setup. Accuracy runs prime driver caches. |
+| Startup | Model read, session and device setup. Both runtimes use the same isolated NVIDIA shader cache, primed by accuracy runs. Warm result is the median after {m["warmup"]} warm-up calls. |
 | RAM | Windows peak working set including startup. Separate pass with 40 calls after warm-up. |
 | VRAM | Process-local video memory across adapters via DXGI. Sampling every 5 ms can miss short peaks. |
-| Rust allocations | Separate build, all threads. 0.01 means one request in 100 calls. Steelix WGPU includes command recording. |
+| Rust allocations | Separate build, all threads. 0.01 means one request in 100 calls. Steelix WGPU replays recorded Vulkan commands. |
 | ONNX Runtime pool | Requests can reuse memory. Native CPU counters via `AllocatorGetStats`. WebGPU device counters unavailable. |
 
 </details>
@@ -599,7 +635,7 @@ python tools/benchmark_performance.py
 | --- | --- |
 | Check outputs only | `python tools/benchmark_performance.py --probe` |
 | Redraw with Matplotlib | `python tools/benchmark_performance.py --render docs/performance-comparison.json` |
-| Check the live Hub model list, then list losses, ties and unresolved comparisons | `python tools/performance_gate.py` exits nonzero until every applicable metric is better and the Hub checks pass. |
+| Check the live Hub model list, then list losses, ties and unresolved comparisons | `python tools/performance_gate.py` blocks on losses, ties above zero and missing measurements. It reports zero allocation ties and verified low-score CAI differences separately. |
 """
 
 
@@ -619,13 +655,15 @@ def publish(data, docs):
     performance_gate.chart(results, MODELS, assets / "performance-by-metric.png")
     overview(results, assets / "performance-overview.png")
     api = backend_name("steelix", "wgpu", results[0][0]["host"]["steelix_gpu"])
-    batch_scaling.chart(
-        batch_scaling.suite_scaling(results, MODELS),
-        4,
-        api,
-        assets / "performance-batching.png",
-    )
+    for batch, suffix in [(4, ""), (8, "-8")]:
+        batch_scaling.chart(
+            batch_scaling.suite_scaling(results, MODELS, batch),
+            batch,
+            api,
+            assets / f"performance-batching{suffix}.png",
+        )
     overview(results, assets / "performance-load-times.png", startup=True)
+    latency_plot.chart(results, MODELS, assets / "performance-latency.png")
     with (docs / f"{STEM}.csv").open("w", encoding="utf-8", newline="") as file:
         fields = dict.fromkeys(k for row in rows for k in row)
         writer = csv.DictWriter(file, fieldnames=list(fields), lineterminator="\n")

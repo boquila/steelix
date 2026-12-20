@@ -4,6 +4,7 @@
 | --- | --- |
 | Use the CPU | Default, up to 8 threads. AVX-512 when supported. |
 | Use WGPU | Insert `.with_backend(steelix::gpu::Wgpu)` after `Session::builder()` |
+| Check the backend | `session.device_name()` reports the CPU or graphics adapter and API. On Windows, Steelix tries discrete Vulkan first unless you set `WGPU_BACKEND`. |
 | Build without GPU support | `--no-default-features` |
 | Load from BoquilaHub | Pass the `.bq` file directly to `.commit_from_file(path)` |
 | Supply a YOLO11n-seg photo | 640 × 640 RGB, values from 0 to 1, all red pixels then green then blue |
@@ -76,7 +77,9 @@ Support covers the forms used by the [Hub exports](hub-results.json). Other comb
 | [Importer](../src/import.rs) | Resolve shapes, pack weights, fuse Conv/Sigmoid/Mul into Conv with SiLU and use channels-last storage for spatial operations |
 | [Planner](../src/backend.rs) | Reuse buffers after the last read. Keep graph outputs alive through readback. |
 | [CPU](../src/cpu) | Reuse the session's Rayon thread pool and tensor buffers |
-| [WGPU](../src/gpu) | Reuse pipelines, bind groups, tensor and transfer buffers. Record one compute pass per call. |
+| [WGPU](../src/gpu) | Reuse pipelines, bind groups, tensor and transfer buffers. The portable path records a compute pass per call. |
+| [WGPU (Vulkan HAL)](../src/gpu/replay.rs) | Replay a pre-recorded command buffer on compatible Windows and Linux devices. Imported plans share one device allocation and reuse mapped transfer buffers. |
+| [Perch classifier](../src/import/fold.rs) | Combine matrix multiplication and maximum selection when only the highest score is needed. Each clip keeps its own scores. |
 | New device | Implement `backend::Backend::compile` and return a `backend::Executable`. Allocate once per slot and fill the provided outputs in `run`. Override `compile_owned` to take ownership of the weights. |
 
 Slot sizes are capacities in floats. Step lengths describe the current output. Copy steps may fill different ranges of one destination.

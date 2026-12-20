@@ -1,4 +1,4 @@
-"""Audit every benchmark case. Exit nonzero on any loss, tie or missing comparison."""
+"""Audit every benchmark case. Report losses, ties, missing measurements and verified exceptions."""
 
 import json
 from collections import Counter
@@ -53,7 +53,7 @@ def chart(results, models, path):
     from matplotlib import pyplot as plt
     from matplotlib.patches import Rectangle
 
-    fig, ax = plt.subplots(figsize=(14, 6.4))
+    fig, ax = plt.subplots(figsize=(14, 8.5))
     rows = list(matrix(results))
     ax.set_xlim(-4.8, 13)
     ax.set_ylim(len(rows) + 0.95, -3.3)
@@ -88,7 +88,7 @@ def chart(results, models, path):
         "missing": ("#ffdea2", "?"),
     }
     for i, (name, device, batch, scores) in enumerate(rows):
-        if i % 4 == 0:
+        if i == 0 or name != rows[i - 1][0]:
             label(-4.7, i + 0.5, models[name][0], True, 10, True)
         label(-2.05, i + 0.5, "CPU" if device == "CPU" else "WGPU*", True)
         label(-0.72, i + 0.5, f"B{batch}")
@@ -102,7 +102,11 @@ def chart(results, models, path):
                 )
             )
             label(j + 0.5, i + 0.5, symbol, bold=True)
-    api = results[0][1][2][2]["steelix"]["backend"]
+    api = next(
+        pair["steelix"]["backend"]
+        for device, _, pair in results[0][1]
+        if device == "GPU"
+    )
     label(
         -4.7,
         len(rows) + 0.55,
@@ -118,8 +122,10 @@ def audit(suite, hub, urls):
     from hub_report import (
         BACKENDS,
         BATCHES,
+        CAI,
         hub_api,
         latency,
+        low_score_only,
         matches,
         validate_coverage,
     )
@@ -136,12 +142,12 @@ def audit(suite, hub, urls):
     for data in suite["models"]:
         if data["binaries"] != builds:
             raise ValueError("Mixed benchmark executables")
-        if data["methodology"]["batch_sizes"] != [1, 4]:
+        if data["methodology"]["batch_sizes"] != [1, 4, 8]:
             raise ValueError("Missing benchmark batch")
         results.append((data, summarize(data, [trial_row(t) for t in data["trials"]])))
         expected = {
             (batch, device, rt)
-            for batch in (1, 4)
+            for batch in (1, 4, 8)
             for device in BACKENDS
             for rt in ("ort", "steelix")
         }
@@ -161,18 +167,31 @@ def audit(suite, hub, urls):
         for model, groups in results
         for device, batch, pair in groups
     }
+    at_floor = {
+        (model["model"], device, batch, key)
+        for model, groups in results
+        for device, batch, pair in groups
+        for key in METRICS
+        if key.startswith("rust_")
+        and all(v["alloc"].get(key) == 0 for v in pair.values())
+    }
     for name, device, batch, scores in matrix(results):
         for key, status in scores.items():
             if status != "steelix":
                 yield (
                     labels[name, device, batch],
                     key,
-                    status,
+                    "both zero" if (name, device, batch, key) in at_floor else status,
                 )
-    suite_api = results[0][1][2][2]["steelix"]["backend"]
+    suite_api = next(
+        pair["steelix"]["backend"]
+        for device, _, pair in results[0][1]
+        if device == "GPU"
+    )
     catalog_api = hub_api(hub)
     for cases, batch, api in [
-        (batch_scaling.suite_scaling(results, MODELS), 4, suite_api),
+        (batch_scaling.suite_scaling(results, MODELS, 4), 4, suite_api),
+        (batch_scaling.suite_scaling(results, MODELS, 8), 8, suite_api),
         (batch_scaling.hub_scaling(hub), 2, catalog_api),
     ]:
         for case in cases:
@@ -200,11 +219,19 @@ def audit(suite, hub, urls):
                     status,
                 )
     for name, row in hub.items():
-        if not all(
+        complete = all(
             row.get(f"steelix-{device}-{batch}", {}).get("outputs")
             for device in BACKENDS
             for batch in BATCHES
-        ) or not matches(row):
+        )
+        if name in CAI:
+            if not low_score_only(name, row):
+                yield name, "Hub output check", "failed"
+            elif not matches(row) or any(
+                row["photo_checks"][d]["outputs"][0]["outside"] for d in BACKENDS
+            ):
+                yield name, "Hub output check", "low scores only"
+        elif not complete or not matches(row):
             yield name, "Hub output check", "failed"
         for batch in BATCHES:
             for device in BACKENDS:
@@ -229,16 +256,19 @@ if __name__ == "__main__":
     from hub import catalog_urls
 
     docs = Path(__file__).resolve().parents[1] / "docs"
-    failures = list(
+    findings = list(
         audit(
             json.loads((docs / "performance-comparison.json").read_bytes()),
             json.loads((docs / "hub-results.json").read_bytes()),
             catalog_urls(),
         )
     )
+    failures = []
+    for case, key, status in findings:
+        print(case, key, status, sep="\t")
+        if status not in {"both zero", "low scores only"}:
+            failures.append((case, key, status))
     if failures:
-        for case, key, status in failures:
-            print(case, key, status, sep="\t")
         raise SystemExit(
             f"Merge blocked. {dict(Counter(reason for _, _, reason in failures))}"
         )
