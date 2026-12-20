@@ -830,8 +830,13 @@ fn attention32_on_wgpu() {
 #[test]
 #[ignore = "requires a WGPU adapter"]
 fn projection_tiles_do_not_cross_batch_edges() {
-    // The final tile has a single valid row in each matrix.
-    for (m, k, n) in [(129, 384, 256), (513, 384, 1024)] {
+    // Short rows end mid-workgroup. The larger matrices have one final row per tile.
+    for (m, k, n) in [
+        (1, 256, 12),
+        (7, 288, 68),
+        (129, 384, 256),
+        (513, 384, 1024),
+    ] {
         let x: Vec<_> = (0..2 * m * k).map(|i| (i / k) as f32).collect();
         let w: Vec<_> = (0..2 * k * n)
             .map(|i| (1 + i % n % 3) as f32 * if i < k * n { 1. } else { -2. })

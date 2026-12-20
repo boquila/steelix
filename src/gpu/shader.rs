@@ -161,6 +161,16 @@ fn standard(s: &Step) -> Program {
         return cleared(super::attention::shader(tokens, scale, s.len));
     }
     if let Op::MatMul { m, k, n } = s.op
+        && m < 64
+        && k >= 256
+        && k.is_multiple_of(32)
+        && n >= 8
+        && n.is_multiple_of(4)
+        && s.len <= 131_072
+    {
+        return cleared(matmul::project(m, k, n, s.len / n, None));
+    }
+    if let Op::MatMul { m, k, n } = s.op
         && m >= 32
         && k >= 32
         && n >= 32
@@ -190,7 +200,13 @@ fn standard(s: &Step) -> Program {
         && (8..=256).contains(&c.output[3])
         && c.output[3].is_multiple_of(4)
     {
-        return cleared(matmul::project(c));
+        return cleared(matmul::project(
+            c.input[0],
+            c.input[3],
+            c.output[3],
+            c.input[0],
+            Some(c.activation),
+        ));
     }
     // A dense convolution multiplies a matrix of pixel neighborhoods
     // by a shared weight matrix. Load the neighborhoods directly in WGSL.

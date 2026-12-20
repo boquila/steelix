@@ -644,26 +644,44 @@ pub(super) fn projection(
     ))
 }
 
-// A projection of pooled features often has fewer than 32 four-channel
-// outputs. Give every channel a lane and fetch a strip of weights before
-// consuming it in input order. No partial sums or extra buffers.
-pub(super) fn project(c: Conv) -> (String, [u32; 2]) {
+// A short projection may have too few workgroups to keep the device
+// busy. Give each channel a lane and fetch its weights in strips. Keep
+// the original accumulation order even with independently batched weights.
+pub(super) fn project(
+    m: usize,
+    k: usize,
+    n: usize,
+    rows: usize,
+    conv: Option<super::Activation>,
+) -> (String, [u32; 2]) {
     const STRIP: usize = 32;
-    let [batch, _, _, k] = c.input;
-    let n = c.output[3];
+    let (bias, output, init) = if conv.is_some() {
+        (
+            "@group(0) @binding(2) var<storage, read> bias:array<f32>;",
+            3,
+            "bias[col]",
+        )
+    } else {
+        ("", 2, "0.0")
+    };
+    let offset = if rows == m {
+        String::new()
+    } else {
+        format!("id.y/{m}u*{k}u+")
+    };
     let mut code = format!(
         "
     @group(0) @binding(0) var<storage, read> a:array<vec4<f32>>;
     @group(0) @binding(1) var<storage, read> b:array<f32>;
-    @group(0) @binding(2) var<storage, read> bias:array<f32>;
-    @group(0) @binding(3) var<storage, read_write> dst:array<f32>;
+    {bias}
+    @group(0) @binding({output}) var<storage, read_write> dst:array<f32>;
     @compute @workgroup_size(32) fn main(@builtin(global_invocation_id) id:vec3<u32>){{
         let col=id.x;
         if(col>={n}u){{return;}}
         let base=id.y*{}u;
-        var z=bias[col];
+        var z={init};
         for(var p=0u;p<{k}u;p+={STRIP}u){{
-            let w=p*{n}u+col;",
+            let w=({offset}p)*{n}u+col;",
         k / 4
     );
     for j in 0..STRIP / 4 {
@@ -676,9 +694,11 @@ pub(super) fn project(c: Conv) -> (String, [u32; 2]) {
         write!(code, "z=fma(x{}[{}],w{j},z);", j / 4, j % 4).unwrap();
     }
     code.push('}');
-    activate(&mut code, "z", "f32", c.activation);
+    if let Some(kind) = conv {
+        activate(&mut code, "z", "f32", kind);
+    }
     write!(code, "dst[id.y*{n}u+col]=z;}}").unwrap();
-    (code, [n.div_ceil(32) as u32, batch as u32])
+    (code, [n.div_ceil(32) as u32, rows as u32])
 }
 
 #[cfg(test)]
