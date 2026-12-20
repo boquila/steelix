@@ -141,6 +141,20 @@ impl Tensor {
         Ok(())
     }
 
+    // Only the optional padding adapter shortens outputs. Vec::resize
+    // retains capacity, so restoring the compiled size cannot reallocate.
+    pub(crate) fn resize_batch(&mut self, rows: usize) {
+        let n = self.data.len() / self.shape[0] * rows;
+        self.shape[0] = rows;
+        self.data.resize(n, 0.);
+        match &mut self.typed {
+            OutputData::Int32(v) => v.resize(n, 0),
+            OutputData::Int64(v) => v.resize(n, 0),
+            OutputData::Bool(v) => v.resize(n, false),
+            OutputData::Float => {}
+        }
+    }
+
     /// Backend FP32 values. For declared ONNX types, use try_extract_tensor.
     pub fn as_slice(&self) -> &[f32] {
         &self.data

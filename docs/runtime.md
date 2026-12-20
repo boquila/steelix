@@ -80,11 +80,12 @@ let session = steelix::Session::builder()
 
 | Need | How |
 | --- | --- |
-| Vary the batch size | Prepare a session per size. Each session owns its weights and buffers. |
+| Finish a short batch | Call `session.into_padded_batches()?` once. The last call may have fewer samples. Steelix repeats the last sample and returns only the rows you sent. Use this for one FP32 input with independent samples. |
+| Change the compiled size | Prepare a session per size. Each session owns its weights and buffers. |
 | Check parallelism | `session.execution_batch_size()` reports samples per backend invocation. If a model fixes an internal shape at one sample, Steelix tries to batch the single-sample plan. Unsupported cases reuse its buffers one sample at a time. |
 | Set other dimensions | Call `.with_input_shape([2, 3, 512, 512])` for HerdNet or `.with_input_shape([2, 1, 224, 469])` for AudioBirds. |
 | Use a fixed batch-1 graph | Only enable batch specialization for independent samples with a leading batch dimension. Verify new exports against single-sample runs. |
-| Read outputs | All results use FP32 storage, including BatDetect's class indices and flags. |
+| Read outputs | `try_extract_tensor::<T>()` preserves the declared ONNX type. `as_slice()` exposes the underlying FP32 values. |
 | Compare models | [36-model ONNX case study](hub.md) |
 
 ## ONNX operators

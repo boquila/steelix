@@ -10,7 +10,9 @@ use prost::bytes::Buf;
 pub(crate) mod batch;
 mod blocks;
 mod inspect;
+mod padded;
 pub use inspect::{Dimension, ModelInfo, TensorInfo};
+pub use padded::PaddedSession;
 use std::{collections::HashMap, ops::Index, path::Path};
 
 pub struct Session {
