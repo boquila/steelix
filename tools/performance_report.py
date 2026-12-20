@@ -5,6 +5,8 @@ import json
 from math import ceil
 from statistics import median
 
+import performance_gate
+
 RUNTIMES = {"steelix": "Steelix", "ort": "ONNX Runtime"}
 DEVICES = {"cpu": "CPU", "wgpu": "GPU"}
 MODELS = {
@@ -498,6 +500,12 @@ def document(results):
 
 ![Median time in milliseconds to load each model and get its first prediction. Lower is better.](assets/performance-load-times.png)
 
+## All metrics
+
+![Which runtime leads in each case, including ties and missing data](assets/performance-by-metric.png)
+
+**Rust allocations cover different scopes.** ONNX Runtime’s native allocations and driver activity are outside these counters. Total allocations remain unverified.
+
 {sections}
 
 <details>
@@ -541,7 +549,11 @@ python -c "from ultralytics import YOLO; YOLO('target/suite/yolo26n-seg.pt').exp
 python tools/benchmark_performance.py
 ```
 
-Use `--probe` for output checks only or `--render docs/performance-comparison.json` to redraw the saved run with Matplotlib alone.
+| Check | Command |
+| --- | --- |
+| Check outputs only | `python tools/benchmark_performance.py --probe` |
+| Redraw with Matplotlib | `python tools/benchmark_performance.py --render docs/performance-comparison.json` |
+| List losses, ties and unresolved comparisons | `python tools/performance_gate.py` exits nonzero until every applicable metric is better and the Hub checks pass. |
 """
 
 
@@ -558,6 +570,7 @@ def publish(data, docs):
         results.append((model, groups))
         plots(model, groups, assets)
         rows.extend(trials)
+    performance_gate.chart(results, MODELS, assets / "performance-by-metric.png")
     overview(results, assets / "performance-overview.png")
     overview(results, assets / "performance-load-times.png", startup=True)
     with (docs / f"{STEM}.csv").open("w", encoding="utf-8", newline="") as file:

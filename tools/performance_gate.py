@@ -1,0 +1,185 @@
+"""Audit every benchmark case. Exit nonzero on any loss, tie or missing comparison."""
+
+import json
+from collections import Counter
+from math import isfinite
+from pathlib import Path
+
+METRICS = {
+    "samples_per_second": "Rate ↑",
+    "load_ms": "Load ↓",
+    "load_first_ms": "First ↓",
+    "mean_ms": "Mean ↓",
+    "median_ms": "Median ↓",
+    "p95_ms": "p95 ↓",
+    "p99_ms": "p99 ↓",
+    "ram": "RAM ↓",
+    "vram": "VRAM ↓",
+    "rust_allocations_per_call": "Allocs ↓",
+    "rust_reallocations_per_call": "Resize ↓",
+    "rust_deallocations_per_call": "Frees ↓",
+    "rust_bytes_allocated_per_call": "Bytes ↓",
+}
+
+
+def outcome(a, b, higher=False):
+    if a is None or b is None or not isfinite(a) or not isfinite(b):
+        return "missing"
+    if a == b:
+        return "tie"
+    return "steelix" if (a > b if higher else a < b) else "ort"
+
+
+def matrix(results):
+    for data, groups in results:
+        for device, batch, pair in groups:
+            a, b = pair["steelix"], pair["ort"]
+            scores = {}
+            for key in METRICS:
+                if key == "vram" and device == "CPU":
+                    continue
+                left, right = (
+                    p["alloc"] if key.startswith("rust_") else p for p in (a, b)
+                )
+                scores[key] = outcome(
+                    left.get(key), right.get(key), key == "samples_per_second"
+                )
+            yield data["model"], device, batch, scores
+
+
+def chart(results, models, path):
+    from matplotlib import pyplot as plt
+    from matplotlib.patches import Rectangle
+
+    fig, ax = plt.subplots(figsize=(14, 6.4))
+    rows = list(matrix(results))
+    ax.set_xlim(-4.8, 13)
+    ax.set_ylim(len(rows) + 0.95, -3.3)
+    ax.axis("off")
+
+    def label(x, y, t, left=False, size=9, bold=False):
+        ax.text(
+            x,
+            y,
+            t,
+            ha="left" if left else "center",
+            va="center",
+            color="#172633",
+            fontsize=size,
+            weight="bold" if bold else "normal",
+        )
+
+    label(-4.7, -2.8, "Which runtime leads?", True, 16, True)
+    label(
+        -4.7,
+        -1.85,
+        "S = Steelix    ·    O = ONNX Runtime    ·    = tie    ·    ? missing    ·    ↑ higher wins    ·    ↓ lower wins    ·    Last four columns count Rust only",
+        True,
+        10,
+    )
+    for j, title in enumerate(METRICS.values()):
+        label(j + 0.5, -0.75, title.replace(" ", "\n"), size=8.5, bold=True)
+    colors = {
+        "steelix": ("#bcf4d0", "S"),
+        "ort": ("#ded9fa", "O"),
+        "tie": ("#eceff2", "="),
+        "missing": ("#ffdea2", "?"),
+    }
+    for i, (name, device, batch, scores) in enumerate(rows):
+        if i % 4 == 0:
+            label(-4.7, i + 0.5, models[name][0], True, 10, True)
+        label(-2.05, i + 0.5, "CPU" if device == "CPU" else "WGPU*", True)
+        label(-0.72, i + 0.5, f"B{batch}")
+        for j, key in enumerate(METRICS):
+            if key not in scores:
+                continue
+            color, symbol = colors[scores[key]]
+            ax.add_patch(
+                Rectangle(
+                    (j + 0.025, i + 0.04), 0.95, 0.92, facecolor=color, edgecolor="none"
+                )
+            )
+            label(j + 0.5, i + 0.5, symbol, bold=True)
+    api = results[0][1][2][2]["steelix"]["backend"]
+    label(
+        -4.7,
+        len(rows) + 0.55,
+        f"B = batch size   ·   *Steelix {api} vs ORT WebGPU (+ CPU for DINOv3)   ·   CPU has no VRAM measurement",
+        True,
+        10,
+    )
+    fig.savefig(path, dpi=150, bbox_inches="tight", pad_inches=0.12)
+    plt.close(fig)
+
+
+def audit(suite, hub):
+    from hub_report import BACKENDS, BATCHES, latency, matches
+    from performance_report import MODELS, summarize, trial_row
+
+    if [m["model"] for m in suite["models"]] != list(MODELS) or not hub:
+        raise ValueError("Incomplete comparison")
+    results = []
+    for data in suite["models"]:
+        if data["methodology"]["batch_sizes"] != [1, 4]:
+            raise ValueError("Missing benchmark batch")
+        results.append((data, summarize(data, [trial_row(t) for t in data["trials"]])))
+        expected = {
+            (batch, device, rt)
+            for batch in (1, 4)
+            for device in BACKENDS
+            for rt in ("ort", "steelix")
+        }
+        actual = {
+            (c["batch"], c["backend"], c["runtime"])
+            for c in data["checks"]
+            if c["outputs"] and all(o["outside_tolerance"] == 0 for o in c["outputs"])
+        }
+        if actual != expected:
+            yield data["model"], "output check", "missing or failed"
+    for name, device, batch, scores in matrix(results):
+        for key, status in scores.items():
+            if status != "steelix":
+                yield f"{name} {device} batch {batch}", key, status
+    # Binding activity cannot establish a win over a native allocator.
+    for model, groups in results:
+        for device, batch, pair in groups:
+            totals = [
+                pair[rt]["alloc"].get("total_allocations_per_call")
+                for rt in ("steelix", "ort")
+            ]
+            status = outcome(*totals)
+            if status != "steelix":
+                yield (
+                    f"{model['model']} {device} batch {batch}",
+                    "total allocations",
+                    status,
+                )
+    for name, row in hub.items():
+        if not matches(row):
+            yield name, "Hub output check", "failed"
+        for batch in BATCHES:
+            for device in BACKENDS:
+                key = f"{device}-{batch}"
+                if batch != 1 and not row["native"]:
+                    continue
+                status = outcome(
+                    latency(row.get(f"steelix-{key}")), latency(row.get(f"ort-{key}"))
+                )
+                if status != "steelix":
+                    yield f"{name} {key}", "Hub latency", status
+
+
+if __name__ == "__main__":
+    docs = Path(__file__).resolve().parents[1] / "docs"
+    failures = list(
+        audit(
+            json.loads((docs / "performance-comparison.json").read_bytes()),
+            json.loads((docs / "hub-results.json").read_bytes()),
+        )
+    )
+    if failures:
+        for case, key, status in failures:
+            print(case, key, status, sep="\t")
+        raise SystemExit(
+            f"Merge blocked. {dict(Counter(reason for _, _, reason in failures))}"
+        )

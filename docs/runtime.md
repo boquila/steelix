@@ -19,6 +19,16 @@
 | Image count and size | Fixed per session. Set symbolic dimensions with `.with_input_shape([1, 3, 640, 640])` |
 | Limitations | No runtime shape changes, quantized models or full schema validation |
 
+## Benchmark inputs
+
+`B` is the batch size. Pass the shape and a contiguous slice to `TensorRef::from_slice`.
+
+| Model | Input | Preparation | Output |
+| --- | --- | --- | --- |
+| YOLO26n-seg | `[B, 3, 640, 640]` | Red, green and blue planes scaled to 0–1 | Raw detections and mask prototypes for the [dense export](performance-comparison.md#reproduce) |
+| DINOv3 ViT-S/16 | `[B, 3, 224, 224]` | Scale RGB to 0–1, subtract `[0.485, 0.456, 0.406]` and divide by `[0.229, 0.224, 0.225]` per channel | `image_embeds` describes each image with 384 values |
+| Perch v2 | `[B, 160000]` | Five seconds of mono audio at 32 kHz per clip | Labels, audio embeddings and spectrogram |
+
 ## Batches
 
 Choose how many samples to process together when you load the model. Reuse that session for inputs of the same size.

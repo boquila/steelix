@@ -10,6 +10,12 @@
 
 ![Median time in milliseconds to load each model and get its first prediction. Lower is better.](assets/performance-load-times.png)
 
+## All metrics
+
+![Which runtime leads in each case, including ties and missing data](assets/performance-by-metric.png)
+
+**Rust allocations cover different scopes.** ONNX Runtime’s native allocations and driver activity are outside these counters. Total allocations remain unverified.
+
 ## YOLO26n-seg · Image segmentation
 
 ![Batch 1 Steelix CPU 104.1 vs ONNX Runtime CPU 81.9 images/s · Batch 4 Steelix CPU 99.4 vs ONNX Runtime CPU 80.9 images/s · Batch 1 Steelix WGPU (Vulkan) 278.4 vs ONNX Runtime WebGPU 181.6 images/s · Batch 4 Steelix WGPU (Vulkan) 496.3 vs ONNX Runtime WebGPU 323.8 images/s](assets/inference-throughput.png)
@@ -135,4 +141,8 @@ python -c "from ultralytics import YOLO; YOLO('target/suite/yolo26n-seg.pt').exp
 python tools/benchmark_performance.py
 ```
 
-Use `--probe` for output checks only or `--render docs/performance-comparison.json` to redraw the saved run with Matplotlib alone.
+| Check | Command |
+| --- | --- |
+| Check outputs only | `python tools/benchmark_performance.py --probe` |
+| Redraw with Matplotlib | `python tools/benchmark_performance.py --render docs/performance-comparison.json` |
+| List losses, ties and unresolved comparisons | `python tools/performance_gate.py` exits nonzero until every applicable metric is better and the Hub checks pass. |

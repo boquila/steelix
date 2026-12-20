@@ -1,0 +1,107 @@
+"""Exercise the published catalog without fetching model weights in CI."""
+
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+from hub import failed, reusable
+from hub_report import (
+    BACKENDS,
+    BATCHES,
+    DATA,
+    latency,
+    matches,
+    render,
+    validate_coverage,
+    win_count,
+)
+
+
+class HubReportTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.rows = json.loads(DATA.read_bytes())
+
+    def test_published_comparisons(self):
+        self.assertTrue(self.rows)
+        for name, row in self.rows.items():
+            with self.subTest(model=name):
+                self.assertRegex(row["sha256"], r"^[0-9a-f]{64}$")
+                self.assertTrue(row["ops"])
+                self.assertEqual(set(row["input_sha256"]), {"1", "2"})
+                self.assertEqual(set(row["binaries"]), {"ort", "steelix"})
+                if name == "dinov3-vits16":
+                    self.assertTrue(row["ort-wgpu-1"]["cpu_fallback_allowed"])
+                base = row["steelix-cpu-1"]["outputs"]
+                self.assertTrue(base)
+                for backend in BACKENDS:
+                    for b in BATCHES:
+                        case = row[f"steelix-{backend}-{b}"]
+                        self.assertIn(case["execution_batch"], (1, b))
+                        self.assertEqual(len(case["latency_ns"]), 5)
+                        self.assertGreater(latency(case), 0)
+                        for a, v in zip(base, case["outputs"], strict=True):
+                            self.assertEqual(a["name"], v["name"])
+                            self.assertEqual(v["shape"], [b, *a["shape"][1:]])
+                            self.assertGreaterEqual(v["outside"], 0)
+                            self.assertGreaterEqual(v["max_abs"], 0)
+                        if not matches(row):
+                            self.assertIn("max_score_error", case["outputs"][0])
+                            self.assertLess(case["outputs"][0]["max_score_error"], 1e-4)
+
+    def test_cai_photos(self):
+        for version in ("10x", "26x"):
+            row = self.rows[f"cai_uk_mammals_yolo{version}_v1.0.0"]
+            photos = row["photo_checks"]
+            self.assertEqual(
+                photos["cpu"]["input_sha256"], photos["wgpu"]["input_sha256"]
+            )
+            for backend in BACKENDS:
+                out = photos[backend]["outputs"][0]
+                self.assertEqual(out["shape"], [4, 300, 6])
+                self.assertGreater(out["rows_above_0.001"], 0)
+                self.assertEqual(out["rows_outside_above_0.001"], 0)
+
+    def test_unavailable_baseline_never_counts_as_a_win(self):
+        cases = {
+            "a": {
+                "steelix-cpu-1": {"latency_ns": [1]},
+                "ort-cpu-1": {"error": "unavailable"},
+            }
+        }
+        self.assertEqual(win_count(cases, "cpu", 1), (0, 0))
+        cases["a"]["ort-cpu-1"] = {"latency_ns": [2]}
+        self.assertEqual(win_count(cases, "cpu", 1), (1, 1))
+
+    def test_failing_cases_do_not_pass_on_resume(self):
+        self.assertTrue(failed({"runtime": "steelix", "outputs": [{"outside": 1}]}))
+        self.assertTrue(failed({"runtime": "steelix", "error": "missing output"}))
+        self.assertFalse(failed({"runtime": "steelix", "outputs": [{"outside": 0}]}))
+
+    def test_partial_catalog_and_stale_results(self):
+        with self.assertRaises(ValueError):
+            validate_coverage({"a": {}}, ["a.bq", "b.bq"])
+        case = {
+            "sha256": "abc",
+            "input_sha256": "xyz",
+            "warmup": 2,
+            "runs": 5,
+            "binary_sha256": "bin",
+        }
+        self.assertTrue(reusable({**case, "outputs": []}, case))
+        for key in case:
+            self.assertFalse(reusable({**case, key: None}, case))
+
+    def test_regeneration(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            render(self.rows, out)
+            self.assertEqual(
+                (out / "hub.md").read_text(encoding="utf-8"),
+                (DATA.parent / "hub.md").read_text(encoding="utf-8"),
+            )
+            for batch in BATCHES:
+                asset = f"assets/hub-batch-{batch}.png"
+                self.assertTrue((out / asset).is_file())
+                self.assertTrue((DATA.parent / asset).is_file())

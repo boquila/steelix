@@ -6,12 +6,14 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from performance_gate import matrix, outcome
 from performance_report import (
     MODELS,
     STEM,
     backend_name,
     percentile,
     publish,
+    summarize,
     trial_row,
 )
 
@@ -23,6 +25,18 @@ class ReportTests(unittest.TestCase):
     def setUpClass(cls):
         cls.raw = json.loads((DOCS / f"{STEM}.json").read_bytes())
         cls.trials = [t for model in cls.raw["models"] for t in model["trials"]]
+
+    def test_strict_comparisons(self):
+        self.assertEqual(outcome(1, 2), "steelix")
+        self.assertEqual(outcome(1, 2, higher=True), "ort")
+        self.assertEqual(outcome(0, 0), "tie")
+        self.assertEqual(outcome(None, 2), "missing")
+        self.assertEqual(outcome(float("nan"), 2), "missing")
+        for model in self.raw["models"]:
+            groups = summarize(model, [trial_row(t) for t in model["trials"]])
+            for _, device, _, scores in matrix([(model, groups)]):
+                self.assertEqual(len(scores), 12 if device == "CPU" else 13)
+                self.assertEqual("vram" in scores, device != "CPU")
 
     def test_nearest_rank(self):
         self.assertEqual(percentile(range(1, 201), 95), 190)
@@ -146,6 +160,8 @@ class ReportTests(unittest.TestCase):
                     self.assertTrue((DOCS / name).is_file())
             self.assertTrue((out / "assets/performance-overview.png").is_file())
             self.assertIn("assets/performance-overview.png", report)
+            self.assertIn("assets/performance-by-metric.png", report)
+            self.assertTrue((out / "assets/performance-by-metric.png").is_file())
             self.assertIn(
                 "assets/performance-load-times.png", report.split("<details>")[0]
             )

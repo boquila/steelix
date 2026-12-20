@@ -18,14 +18,18 @@ BIN = ROOT / "target/benchmark/release"
 URL = "https://boquila.org/hub"
 
 
-def catalog(directory):
+def catalog_urls():
     html = urllib.request.urlopen(URL, timeout=30).read().decode()
     urls = dict.fromkeys(
         re.findall(r'https://huggingface.co/boquila/[^" <>]+?\.bq', html)
     )
     if not urls:
         raise ValueError("No BQ files in Hub catalog")
-    for url in urls:
+    return urls
+
+
+def catalog(directory):
+    for url in catalog_urls():
         name = Path(url).name
         path = directory / name
         if not path.exists():
@@ -41,7 +45,7 @@ def catalog(directory):
         yield path
 
 
-def prepare(path, batch, work):
+def prepare(path, batch, work, photos=None):
     import onnx
 
     with path.open("rb") as f:
@@ -63,10 +67,28 @@ def prepare(path, batch, work):
     data = np.random.default_rng(42).random(shape, dtype=np.float32)
     if len(shape) == 2:
         data = data * 2 - 1
+    if photos:
+        from PIL import Image
+
+        if shape != [4, 3, 640, 640]:
+            raise ValueError("Photo check requires four 640px RGB samples")
+        data = np.ascontiguousarray(
+            np.stack(
+                [
+                    np.asarray(
+                        Image.open(photos / name).convert("RGB").resize((640, 640)),
+                        dtype=np.float32,
+                    ).transpose(2, 0, 1)
+                    / 255
+                    for name in ("img.jpg", "embed/2.jpg", "embed/3.jpg", "embed/4.jpg")
+                ]
+            )
+        )
     data.tofile(work / "input.bin")
     (work / "input-shape.json").write_text(json.dumps(shape))
     return {
         "model": path.stem,
+        "input_sha256": hashlib.sha256(data.tobytes()).hexdigest(),
         "sha256": digest,
         "shape": shape,
         "native": native,
@@ -106,6 +128,10 @@ def compare(work, shape):
         }
         if dims[1:] == [300, 6]:
             result["max_score_error"] = float(err[:, :, 4].max())
+            # Compare the union, so crossing a threshold on either side cannot hide a mismatch.
+            high = (actual[:, :, 4] >= 0.001) | (expected[:, :, 4] >= 0.001)
+            result["rows_above_0.001"] = int(high.sum())
+            result["rows_outside_above_0.001"] = int(bad[high].any(axis=1).sum())
         results.append(result)
     return results
 
@@ -117,12 +143,21 @@ def failed(row):
     )
 
 
+def reusable(cached, current):
+    return all(cached.get(k) == v for k, v in current.items())
+
+
 def run(args):
     CACHE.mkdir(exist_ok=True, parents=True)
     work = CACHE / f"{args.runtime}-{args.backend}-{args.batch}"
+    if args.photos:
+        work = work.with_name(work.name + "-photos")
     work.mkdir(exist_ok=True)
     exe = BIN / (args.runtime + "-bench" + (".exe" if os.name == "nt" else ""))
+    binary = hashlib.sha256(exe.read_bytes()).hexdigest()
     env = dict(os.environ, BENCH_WARMUP=str(args.warmup))
+    env.pop("ORT_ALLOW_CPU_FALLBACK", None)
+    env.pop("SAVE_OUTPUTS", None)
     if args.runtime == "steelix":
         env["SAVE_OUTPUTS"] = "1"
     failures = []
@@ -132,24 +167,45 @@ def run(args):
             continue
         matched.add(path.stem)
         dest = work / (path.stem + ".json")
-        if args.resume and dest.exists():
-            if failed(json.loads(dest.read_bytes())):
-                failures.append(path.stem)
-            continue
         env["STEELIX_BQ_MODEL"] = str(path.resolve())
-        result = prepare(path, args.batch, work)
-        result.update(runtime=args.runtime, backend=args.backend, warmup=args.warmup)
+        result = prepare(path, args.batch, work, args.photos)
+        result.update(
+            runtime=args.runtime,
+            backend=args.backend,
+            warmup=args.warmup,
+            runs=args.runs,
+            binary_sha256=binary,
+        )
+        if args.resume and dest.exists():
+            cached = json.loads(dest.read_bytes())
+            if reusable(cached, result):
+                if failed(cached):
+                    failures.append(path.stem)
+                continue
         if args.runtime == "ort" and args.batch > 1 and not result["native"]:
             print(path.stem, "fixed batch 1", flush=True)
             continue
         try:
-            p = subprocess.run(
-                [exe, work, args.backend, "8", str(args.runs), "timing"],
-                env=env,
-                capture_output=True,
-                check=False,
-                timeout=300,
-            )
+
+            def launch(settings):
+                return subprocess.run(
+                    [exe, work, args.backend, "8", str(args.runs), "timing"],
+                    env=settings,
+                    capture_output=True,
+                    check=False,
+                    timeout=300,
+                )
+
+            p = launch(env)
+            # Retry a rejected strict WebGPU session with the Hub policy.
+            result["cpu_fallback_allowed"] = False
+            if (
+                (args.runtime, args.backend) == ("ort", "wgpu")
+                and p.returncode
+                and b"fallback to CPU" in p.stderr
+            ):
+                p = launch(dict(env, ORT_ALLOW_CPU_FALLBACK="1"))
+                result["cpu_fallback_allowed"] = True
             log = p.stderr.decode(errors="replace")
             if p.returncode:
                 raise RuntimeError(log[-450:])
@@ -190,4 +246,15 @@ if __name__ == "__main__":
     parser.add_argument("--runs", type=int, default=5)
     parser.add_argument("--only", nargs="+")
     parser.add_argument("--resume", action="store_true")
-    run(parser.parse_args())
+    parser.add_argument(
+        "--photos",
+        type=Path,
+        help="Four BoquilaHub test images for CAI detector checks",
+    )
+    args = parser.parse_args()
+    if args.photos:
+        if args.runtime != "steelix":
+            parser.error("--photos compares Steelix to a single-sample ORT reference")
+        args.batch = 4
+        args.only = ["cai_uk_mammals_yolo10x_v1.0.0", "cai_uk_mammals_yolo26x_v1.0.0"]
+    run(args)
