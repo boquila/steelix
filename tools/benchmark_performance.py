@@ -16,7 +16,7 @@ RAW = CACHE / "measurements.json"
 RUNTIMES = ("steelix", "ort")
 WARMUP = 10
 THREADS = 8
-BATCHES = (1, 4)
+BATCHES = (1, 4, 8)
 TRIALS = 3
 RUNS = 100
 MODELS = ("yolo26n-seg", "dinov3-vits16", "perch-v2")
@@ -101,7 +101,7 @@ def samples(model, assets):
     if model == "perch-v2":
         clips = []
         sources = []
-        for name, count in (("bird.mp3", 3), ("audio.mp3", 1)):
+        for name, count in (("bird.mp3", 3), ("audio.mp3", 4), ("combined.mp3", 1)):
             pcm = subprocess.check_output(
                 [
                     "ffmpeg",
@@ -142,6 +142,9 @@ def samples(model, assets):
                 photo - np.array([0.485, 0.456, 0.406], dtype=np.float32)
             ) / np.array([0.229, 0.224, 0.225], dtype=np.float32)
         photos.append(photo.transpose(2, 0, 1))
+    # Preserve the original four inputs and use flipped views for batch 8.
+    photos.extend([photo[:,:,::-1] for photo in photos])
+    names.extend([f"{name} (horizontal flip)" for name in names])
     return np.ascontiguousarray(np.stack(photos)), names
 
 
@@ -180,6 +183,11 @@ def prepare(model, args):
 
 def launch(model, binary, batch, backend, mode, runs, save=False):
     env = os.environ.copy()
+    # Isolate test shader caches from a full desktop driver cache. Both
+    # runners inherit this path, including the accuracy pass that primes it.
+    shader_cache = CACHE / "shader-cache"
+    shader_cache.mkdir(exist_ok=True, parents=True)
+    env["__GL_SHADER_DISK_CACHE_PATH"] = str(shader_cache)
     env.pop("SAVE_OUTPUTS", None)
     env.pop("STEELIX_BQ_MODEL", None)
     env.pop("ORT_ALLOW_CPU_FALLBACK", None)

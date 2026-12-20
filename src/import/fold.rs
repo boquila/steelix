@@ -1,0 +1,126 @@
+use super::*;
+
+// Exporters can leave inference-time normalization as per-channel
+// multiplication and addition after Conv. Each filter ends with its output
+// channel, so apply the constants once while weights still have this layout.
+pub(super) fn fuse(plan: &mut Plan) {
+    let mut uses = vec![0usize; plan.slots.len()];
+    for &id in plan.steps.iter().flat_map(|s| &s.src).chain(&plan.outputs) {
+        uses[id] += 1;
+    }
+    let mut steps = Vec::with_capacity(plan.steps.len());
+    for step in std::mem::take(&mut plan.steps) {
+        if let Some(last) = steps.last_mut()
+            && fold(last, &step, &mut plan.slots, &uses)
+        {
+            last.dst = step.dst;
+        } else {
+            steps.push(step);
+        }
+    }
+    plan.steps = steps;
+}
+
+fn fold(last: &mut Step, next: &Step, slots: &mut [Slot], uses: &[usize]) -> bool {
+    // Collapse only complete, unobserved matrix results. The weighted
+    // maximum is taken independently within each sample.
+    if let Op::MatMul { m, k, n } = last.op
+        && let Op::Reduce {
+            kind: Reduction::Max,
+            width,
+            inner,
+        } = next.op
+        && last.dst == next.src[0]
+        && uses[last.dst] == 1
+        && width == 64
+        && inner == n
+        && m.is_multiple_of(width)
+        && last.len == m * n
+        && next.len == last.len / width
+        && slots[last.src[1]].initial.is_some()
+        && slots[last.src[1]].size == k * n
+        && n >= 64
+        && n.is_multiple_of(4)
+        && k >= 128
+        && k.is_multiple_of(16)
+        && n.div_ceil(64) <= 65535
+        && m / width <= 65535
+    {
+        last.op = Op::MaxProjection { rows: width, k, n };
+        last.len = next.len;
+        return true;
+    }
+    let Op::Conv(c) = &mut last.op else {
+        return false;
+    };
+    if !matches!(c.activation, Activation::Identity)
+        || last.len != next.len
+        || next.src[0] != last.dst
+        || uses[last.dst] != 1
+    {
+        return false;
+    }
+    if matches!(next.op, Op::Unary(Activation::Silu)) {
+        c.activation = Activation::Silu;
+        return true;
+    }
+    let Op::Binary { kind, shape, a, b } = &next.op else {
+        return false;
+    };
+    let channels = c.output[3];
+    let (wi, bi) = (last.src[1], last.src[2]);
+    if uses[wi] != 1
+        || uses[bi] != 1
+        || !matches!(kind, Binary::Add | Binary::Mul)
+        || shape.last() != Some(&channels)
+        || b.last() != Some(&1)
+        || b[..b.len() - 1].iter().any(|&v| v != 0)
+        || strides(shape)
+            .iter()
+            .zip(a)
+            .zip(shape)
+            .any(|((&v, &s), &n)| n != 1 && v != s)
+    {
+        return false;
+    }
+    let Some(values) = slots[next.src[1]].initial.as_deref() else {
+        return false;
+    };
+    if values.len() != channels || !values.iter().all(|v| v.is_finite()) {
+        return false;
+    }
+    // Avoid forming a non-finite coefficient from finite inputs.
+    let is_mul = matches!(kind, Binary::Mul);
+    let valid = |id: usize| {
+        slots[id].initial.as_ref().is_some_and(|data| {
+            data.iter().zip(values.iter().cycle()).all(|(&x, &y)| {
+                if is_mul {
+                    (x * y).is_finite()
+                } else {
+                    (x + y).is_finite()
+                }
+            })
+        })
+    };
+    if !valid(bi) || (is_mul && !valid(wi)) {
+        return false;
+    }
+    let values = values.to_vec();
+    let mut update = |id: usize| {
+        let data = slots[id].initial.as_mut().unwrap();
+        for row in data.chunks_exact_mut(channels) {
+            for (v, &scale) in row.iter_mut().zip(&values) {
+                if matches!(kind, Binary::Mul) {
+                    *v *= scale;
+                } else {
+                    *v += scale;
+                }
+            }
+        }
+    };
+    if matches!(kind, Binary::Mul) {
+        update(wi);
+    }
+    update(bi);
+    true
+}

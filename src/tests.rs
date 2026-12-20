@@ -400,6 +400,91 @@ fn independent_samples_reuse_singleton_export() {
 }
 
 fn run_hub_ops<B: Backend + 'static>(backend: impl Fn() -> B) {
+    // Perch-style classification. Each group has a different peak, and
+    // the last weight panel contains only four valid output columns.
+    let weights: Vec<_> = (0..128 * 68).map(|i| (i % 5) as f32 - 2.).collect();
+    let graph = model(
+        &[2, 64, 128],
+        vec![
+            node("MatMul", &["x", "w"], &["all"]),
+            node("ReduceMax", &["all", "axis"], &["out"]).with_int("keepdims", 0),
+        ],
+        vec![floats("w", &[128, 68], &weights), integers("axis", &[1])],
+        &["out"],
+    );
+    let (plan, _, _) = crate::import::load(&graph, None).unwrap();
+    assert!(matches!(
+        plan.steps[0].op,
+        crate::backend::Op::MaxProjection { .. }
+    ));
+    let mut session = Session::builder()
+        .with_backend(backend())
+        .commit_from_memory(&graph)
+        .unwrap();
+    let mut values = vec![0.; 2 * 64 * 128];
+    for (i, row) in values.as_chunks_mut::<128>().0.iter_mut().enumerate() {
+        row[0] = i as f32 - 75.;
+    }
+    let out = session
+        .run(inputs![
+            TensorRef::from_slice([2, 64, 128], &values).unwrap()
+        ])
+        .unwrap();
+    for (i, &v) in out[0].as_slice().iter().enumerate() {
+        let low = (i / 68 * 64) as f32 - 75.;
+        let w = weights[i % 68];
+        assert_eq!(v, (low * w).max((low + 63.) * w));
+    }
+
+    // A non-power-of-two width and equal scores across the cutoff exercise
+    // parallel rank selection. Each batch has a different winning order.
+    let graph = model(
+        &[2, 173],
+        vec![node("TopK", &["x", "k"], &["scores", "indices"])],
+        vec![integers("k", &[37])],
+        &["scores", "indices"],
+    );
+    let mut session = Session::builder()
+        .with_backend(backend())
+        .commit_from_memory(&graph)
+        .unwrap();
+    let scores =
+        ndarray::Array2::from_shape_fn((2, 173), |(b, j)| ((j * 7 + b * 3) % 11) as f32 - 6.);
+    let outputs = session
+        .run(inputs![TensorRef::from_array_view(scores.view()).unwrap()])
+        .unwrap();
+    for (b, row) in scores.outer_iter().enumerate() {
+        let mut order: Vec<_> = (0..row.len()).collect();
+        order.sort_by(|&i, &j| row[j].total_cmp(&row[i]));
+        for (r, &idx) in order[..37].iter().enumerate() {
+            assert_eq!(outputs[0].as_slice()[37 * b + r], row[idx]);
+            assert_eq!(outputs[1].as_slice()[37 * b + r], idx as f32);
+        }
+    }
+
+    for width in [6, 64] {
+        let graph = model(
+            &[1, width],
+            vec![node("TopK", &["x", "k"], &["top", "indices"])],
+            vec![integers("k", &[width / 2])],
+            &["indices"],
+        );
+        let mut session = Session::builder()
+            .with_backend(backend())
+            .commit_from_memory(&graph)
+            .unwrap();
+        let mut values = vec![f32::NEG_INFINITY; width as usize];
+        values[0] = f32::NAN;
+        values[1] = 0.;
+        values[width as usize - 1] = f32::NAN;
+        let result = session
+            .run(inputs![
+                TensorRef::from_slice([1, width as usize], &values).unwrap()
+            ])
+            .unwrap();
+        assert_eq!(&result[0].as_slice()[..3], &[1., 0., 2.]);
+    }
+
     let graph = model(
         &[-1, 4],
         vec![

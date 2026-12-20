@@ -1,5 +1,7 @@
 //! Native WebGPU. Build all pipelines, bind groups and storage at load time.
 //! Submit one compute pass and one contiguous host readback per run.
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+mod replay;
 mod shader;
 use crate::{Result, backend::*, value::Tensor};
 use anyhow::{Context, ensure};
@@ -29,21 +31,72 @@ struct Runner {
 
 impl Backend for Wgpu {
     fn compile(&self, p: &Plan) -> Result<Box<dyn Executable>> {
-        let instance =
-            w::Instance::new(w::InstanceDescriptor::new_without_display_handle_from_env());
+        let (adapter, device, queue) = Self::open()?;
+        Self::portable(p, adapter, device, queue)
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    fn compile_imported(&self, mut plan: ImportedPlan) -> Result<Box<dyn Executable>> {
+        let (adapter, device, queue) = Self::open()?;
+        let info = adapter.get_info();
+        if info.backend == w::Backend::Vulkan
+            && let Some(exec) = replay::compile(&mut plan.0, &device, &queue, &info.name)?
+        {
+            return Ok(exec);
+        }
+        Self::portable(&plan.0, adapter, device, queue)
+    }
+}
+
+impl Wgpu {
+    fn open() -> Result<(w::Adapter, w::Device, w::Queue)> {
+        let desc = w::InstanceDescriptor::new_without_display_handle_from_env();
+        // On Windows probing DX12 as well can dominate small model startup.
+        // Respect explicit backend selection and retain high-performance
+        // adapter selection if Vulkan exposes only integrated/software GPUs.
+        #[cfg(target_os = "windows")]
+        if std::env::var_os("WGPU_BACKEND").is_none() {
+            let mut first = w::InstanceDescriptor::new_without_display_handle_from_env();
+            first.backends = w::Backends::VULKAN;
+            if let Ok(result) = Self::request(first, true) {
+                return Ok(result);
+            }
+        }
+        Self::request(desc, false)
+    }
+
+    fn request(
+        desc: w::InstanceDescriptor,
+        discrete: bool,
+    ) -> Result<(w::Adapter, w::Device, w::Queue)> {
+        let instance = w::Instance::new(desc);
         let adapter = pollster::block_on(instance.request_adapter(&w::RequestAdapterOptions {
             power_preference: w::PowerPreference::HighPerformance,
             ..Default::default()
         }))
         .context("requesting a WGPU adapter")?;
+        ensure!(
+            !discrete || adapter.get_info().device_type == w::DeviceType::DiscreteGpu,
+            "no discrete Vulkan adapter"
+        );
         let mut required_limits = w::Limits::default();
         let available = adapter.limits();
         required_limits.max_storage_buffer_binding_size = available.max_storage_buffer_binding_size;
         required_limits.max_buffer_size = available.max_buffer_size;
         let (device, queue) = pollster::block_on(adapter.request_device(&w::DeviceDescriptor {
             required_limits,
+            memory_hints: w::MemoryHints::MemoryUsage,
             ..Default::default()
         }))?;
+        Ok((adapter, device, queue))
+    }
+
+    fn portable(
+        p: &Plan,
+        adapter: w::Adapter,
+        device: w::Device,
+        queue: w::Queue,
+    ) -> Result<Box<dyn Executable>> {
         let limits = device.limits();
         let scope = device.push_error_scope(w::ErrorFilter::Validation);
         let mut buffers = Vec::new();

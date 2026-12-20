@@ -2,9 +2,10 @@
 //! before handing the graph to any backend.
 use crate::{Result, backend::*, onnx::*, value::Outlet};
 use anyhow::{Context, bail, ensure};
-use prost::Message;
+use prost::{Message, bytes::Buf};
 use std::collections::{HashMap, HashSet};
 
+mod fold;
 mod ops;
 type Dims = Vec<usize>;
 #[derive(Clone)]
@@ -81,38 +82,34 @@ impl Node {
 
 #[cfg(test)]
 pub fn load(bytes: &[u8], shape: Option<Dims>) -> Result<(Plan, Outlet, Vec<Outlet>)> {
-    load_batch(prost::bytes::Bytes::copy_from_slice(bytes), shape, None)
-}
-
-fn payload(bytes: &[u8]) -> Result<&[u8]> {
-    let Some(mut bytes) = bytes.strip_prefix(b"BQMODEL") else {
-        return Ok(bytes);
-    };
-    bytes = bytes
-        .strip_prefix(&[1])
-        .context("unsupported BQMODEL version")?;
-    fn section<'a>(input: &mut &'a [u8]) -> Result<&'a [u8]> {
-        let (size, rest) = input
-            .split_first_chunk::<4>()
-            .context("missing BQ section size")?;
-        let (s, rest) = rest
-            .split_at_checked(u32::from_le_bytes(*size) as usize)
-            .context("truncated BQ section")?;
-        *input = rest;
-        Ok(s)
-    }
-    section(&mut bytes)?;
-    section(&mut bytes)
+    load_batch(bytes, shape, None)
 }
 
 pub fn load_batch(
-    bytes: prost::bytes::Bytes,
+    mut bytes: impl Buf,
     shape: Option<Dims>,
     batch: Option<usize>,
 ) -> Result<(Plan, Outlet, Vec<Outlet>)> {
-    // Prost shares raw tensor bytes with the file until they are converted.
-    let m = Model::decode(bytes.slice_ref(payload(&bytes)?))?;
-    drop(bytes);
+    // Both input sources keep the first eight bytes contiguous.
+    let m = if bytes.chunk().starts_with(b"BQMODEL") {
+        bytes.advance(7);
+        ensure!(
+            bytes.has_remaining() && bytes.get_u8() == 1,
+            "unsupported BQMODEL version"
+        );
+        fn section_len(bytes: &mut impl Buf) -> Result<usize> {
+            ensure!(bytes.remaining() >= 4, "missing BQ section size");
+            let size = bytes.get_u32_le() as usize;
+            ensure!(size <= bytes.remaining(), "truncated BQ section");
+            Ok(size)
+        }
+        let metadata = section_len(&mut bytes)?;
+        bytes.advance(metadata);
+        let len = section_len(&mut bytes)?;
+        Model::decode(bytes.take(len))?
+    } else {
+        Model::decode(bytes)?
+    };
     let opset = m
         .opsets
         .iter()
@@ -317,6 +314,7 @@ pub fn load_batch(
         outputs.push(Outlet::new(out.name, d.shape));
     }
     ensure!(!outputs.is_empty(), "graph has no outputs");
+    fold::fuse(&mut b.plan);
     b.plan.reuse();
     Ok((b.plan, Outlet::new(x.name.clone(), shape), outputs))
 }
@@ -430,14 +428,17 @@ impl Builder {
         let s = strides(&x.shape);
         let shape: Dims = p.iter().map(|&i| x.shape[i]).collect();
         let d = self.alloc(shape.clone(), false)?;
-        self.emit(
-            &d,
-            vec![x.id],
-            Op::Permute {
-                shape,
-                strides: p.iter().map(|&i| s[i]).collect(),
-            },
-        );
+        let op = Op::Permute {
+            shape,
+            strides: p.iter().map(|&i| s[i]).collect(),
+        };
+        if let Some(data) = &self.plan.slots[x.id].initial {
+            let mut out = vec![0.; data.len()];
+            crate::cpu::execute::<false>(&op, |_| data, &mut out);
+            self.plan.slots[d.id].initial = Some(out);
+        } else {
+            self.emit(&d, vec![x.id], op);
+        }
         Ok(d)
     }
     fn standard(&mut self, mut x: Data) -> Result<Data> {

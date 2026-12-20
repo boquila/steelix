@@ -1,0 +1,535 @@
+//! Vulkan replay for fixed WGPU plans. WGPU owns the device, queue and
+//! storage. Its HAL allows persistent staging maps. Vulkan lets us record
+//! a reusable command buffer, unlike the single-use WebGPU encoder.
+use super::{Executable, Plan, Result, Tensor, shader};
+use anyhow::{Context, ensure};
+use ash::vk;
+use std::collections::HashMap;
+use wgpu::{
+    self as w, BufferUses as Uses,
+    hal::{self, Device as _, api::Vulkan},
+    naga,
+};
+
+struct Staging {
+    device: w::Device,
+    buffer: Option<hal::vulkan::Buffer>,
+    mapping: Option<hal::BufferMapping>,
+    len: usize,
+}
+
+// SAFETY: the mapping belongs to the buffer and is accessed exclusively
+// by the owning runner between completed submissions.
+unsafe impl Send for Staging {}
+
+impl Staging {
+    fn new(device: &w::Device, len: usize, usage: Uses) -> Result<Self> {
+        // SAFETY: private Vulkan device. The owner unmaps and destroys each
+        // buffer before releasing its last device reference.
+        unsafe {
+            let hal = device.as_hal::<Vulkan>().context("missing Vulkan device")?;
+            let buffer = hal.create_buffer(&hal::BufferDescriptor {
+                label: None,
+                size: len as u64,
+                usage,
+                memory_flags: hal::MemoryFlags::PREFER_COHERENT,
+            })?;
+            let mut slot = Self {
+                device: device.clone(),
+                buffer: Some(buffer),
+                mapping: None,
+                len,
+            };
+            let mapped = hal.map_buffer(slot.buffer.as_ref().unwrap(), 0..len as u64);
+            drop(hal);
+            let mapped = mapped?;
+            if mapped.is_coherent {
+                mapped.ptr.as_ptr().write_bytes(0, len);
+            }
+            slot.mapping = Some(mapped);
+            Ok(slot)
+        }
+    }
+
+    fn raw(&self) -> vk::Buffer {
+        // SAFETY: this wrapper retains the live HAL buffer.
+        unsafe { self.buffer.as_ref().unwrap().raw_handle() }
+    }
+
+    fn bytes(&mut self) -> &mut [u8] {
+        // SAFETY: both maps cover the entire allocation. Replay serializes
+        // host access and GPU access with a fence. No references escape run.
+        unsafe {
+            std::slice::from_raw_parts_mut(self.mapping.as_ref().unwrap().ptr.as_ptr(), self.len)
+        }
+    }
+}
+
+impl Drop for Staging {
+    fn drop(&mut self) {
+        // SAFETY: the runner has already waited for any pending commands.
+        unsafe {
+            let hal = self.device.as_hal::<Vulkan>().unwrap();
+            let buffer = self.buffer.take().unwrap();
+            if self.mapping.is_some() {
+                hal.unmap_buffer(&buffer);
+            }
+            hal.destroy_buffer(buffer);
+        }
+    }
+}
+
+struct Replay {
+    name: String,
+    raw: ash::Device,
+    queue: vk::Queue,
+    pool: vk::CommandPool,
+    commands: vk::CommandBuffer,
+    fence: vk::Fence,
+    descriptors: vk::DescriptorPool,
+    layout: vk::DescriptorSetLayout,
+    pipeline_layout: vk::PipelineLayout,
+    pipelines: Vec<vk::Pipeline>,
+    upload: Staging,
+    readback: Staging,
+    sizes: Vec<usize>,
+    _storage: w::Buffer,
+    _queue: w::Queue,
+}
+
+impl Drop for Replay {
+    fn drop(&mut self) {
+        // SAFETY: no other user of this queue. Null handles cover partially
+        // constructed sessions. Command buffers are freed with the pool.
+        unsafe {
+            let d = &self.raw;
+
+            d.destroy_command_pool(self.pool, None);
+            d.destroy_fence(self.fence, None);
+            d.destroy_descriptor_pool(self.descriptors, None);
+            for &pipeline in &self.pipelines {
+                d.destroy_pipeline(pipeline, None);
+            }
+            d.destroy_pipeline_layout(self.pipeline_layout, None);
+            d.destroy_descriptor_set_layout(self.layout, None);
+        }
+    }
+}
+
+pub(super) fn compile(
+    p: &mut Plan,
+    device: &w::Device,
+    queue: &w::Queue,
+    name: &str,
+) -> Result<Option<Box<dyn Executable>>> {
+    if p.steps.is_empty() {
+        return Ok(None);
+    }
+    let limits = device.limits();
+    let alignment = u64::from(limits.min_storage_buffer_offset_alignment);
+    let mut total = 0u64;
+    let mut ranges = Vec::with_capacity(p.slots.len());
+    for slot in &p.slots {
+        let size = u64::try_from(slot.size)?
+            .checked_mul(4)
+            .context("tensor overflow")?;
+        if size == 0 || size > limits.max_storage_buffer_binding_size {
+            return Ok(None);
+        }
+        let start = total
+            .checked_next_multiple_of(alignment)
+            .context("offset overflow")?;
+        total = start.checked_add(size).context("storage overflow")?;
+        ranges.push(
+            vk::DescriptorBufferInfo::default()
+                .offset(start)
+                .range(size),
+        );
+    }
+    if total > limits.max_buffer_size {
+        return Ok(None);
+    }
+    let size = |dims: &[usize]| {
+        dims.iter()
+            .try_fold(4usize, |v, d| v.checked_mul(*d))
+            .context("invalid tensor size")
+    };
+    let input = size(&p.input_shape)?;
+    let sizes: Vec<_> = p
+        .output_shapes
+        .iter()
+        .map(|s| size(s))
+        .collect::<Result<_>>()?;
+    let output = sizes
+        .iter()
+        .try_fold(0usize, |v, n| v.checked_add(*n))
+        .context("output overflow")?;
+    ensure!(
+        input > 0
+            && input as u64 <= ranges[p.input].range
+            && !sizes.is_empty()
+            && sizes.len() == p.outputs.len(),
+        "invalid plan I/O"
+    );
+    for (&id, &n) in p.outputs.iter().zip(&sizes) {
+        ensure!(
+            n > 0 && n as u64 <= ranges[id].range,
+            "invalid output range"
+        );
+    }
+    if input.max(output) > isize::MAX as usize || input.max(output) as u64 > limits.max_buffer_size
+    {
+        return Ok(None);
+    }
+    let Ok(upload) = Staging::new(device, input, Uses::MAP_WRITE | Uses::COPY_SRC) else {
+        return Ok(None);
+    };
+    let Ok(readback) = Staging::new(device, output, Uses::MAP_READ | Uses::COPY_DST) else {
+        return Ok(None);
+    };
+    if !upload.mapping.as_ref().unwrap().is_coherent
+        || !readback.mapping.as_ref().unwrap().is_coherent
+    {
+        return Ok(None);
+    }
+
+    // One storage allocation with disjoint, aligned descriptor ranges.
+    let oom = device.push_error_scope(w::ErrorFilter::OutOfMemory);
+    let validation = device.push_error_scope(w::ErrorFilter::Validation);
+    let storage = device.create_buffer(&w::BufferDescriptor {
+        label: None,
+        size: total,
+        usage: w::BufferUsages::STORAGE | w::BufferUsages::COPY_SRC | w::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let invalid = pollster::block_on(validation.pop());
+    let exhausted = pollster::block_on(oom.pop());
+    if invalid.is_some() || exhausted.is_some() {
+        return Ok(None);
+    }
+    let mut encoder = device.create_command_encoder(&Default::default());
+    encoder.clear_buffer(&storage, 0, None);
+    queue.submit([encoder.finish()]);
+    let mut pending = 0;
+    for (slot, region) in p.slots.iter_mut().zip(&ranges) {
+        if let Some(data) = slot.initial.take() {
+            ensure!(data.len() == slot.size, "invalid constant length");
+            let mut offset = region.offset;
+            for chunk in bytemuck::cast_slice::<f32, u8>(&data).chunks(8 << 20) {
+                queue.write_buffer(&storage, offset, chunk);
+                offset += chunk.len() as u64;
+                pending += chunk.len();
+                if pending >= 8 << 20 {
+                    queue.submit([]);
+                    device.poll(w::PollType::wait_indefinitely())?;
+                    pending = 0;
+                }
+            }
+        }
+    }
+    queue.submit([]);
+    device.poll(w::PollType::wait_indefinitely())?;
+
+    // SAFETY: WGPU has finished all writes. The session exclusively owns
+    // this device, queue and buffer for the rest of their lifetimes.
+    let (raw, q, family, buffer) = unsafe {
+        let b = storage
+            .as_hal::<Vulkan>()
+            .context("missing storage")?
+            .raw_handle();
+        let d = device.as_hal::<Vulkan>().context("missing Vulkan device")?;
+        (
+            d.raw_device().clone(),
+            d.raw_queue(),
+            d.queue_family_index(),
+            b,
+        )
+    };
+    for r in &mut ranges {
+        r.buffer = buffer;
+    }
+    let mut replay = Replay {
+        name: format!("{name} (Vulkan HAL)"),
+        raw,
+        queue: q,
+        pool: vk::CommandPool::null(),
+        commands: vk::CommandBuffer::null(),
+        fence: vk::Fence::null(),
+        descriptors: vk::DescriptorPool::null(),
+        layout: vk::DescriptorSetLayout::null(),
+        pipeline_layout: vk::PipelineLayout::null(),
+        pipelines: vec![],
+        upload,
+        readback,
+        sizes,
+        _storage: storage,
+        _queue: queue.clone(),
+    };
+    replay.record(p, &ranges, family)?;
+    Ok(Some(Box::new(Runner(Some(Box::new(replay))))))
+}
+
+impl Replay {
+    fn pipeline(d: &ash::Device, layout: vk::PipelineLayout, source: &str) -> Result<vk::Pipeline> {
+        use naga::{back::spv, valid};
+        let module = naga::front::wgsl::parse_str(source)?;
+        let info =
+            valid::Validator::new(valid::ValidationFlags::all(), valid::Capabilities::empty())
+                .validate(&module)?;
+        let code = spv::write_vec(
+            &module,
+            &info,
+            &spv::Options {
+                bounds_check_policies: naga::proc::BoundsCheckPolicies {
+                    index: naga::proc::BoundsCheckPolicy::Restrict,
+                    buffer: naga::proc::BoundsCheckPolicy::Restrict,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            None,
+        )?;
+        // SAFETY: Naga validated this WGSL. All shaders use only storage
+        // buffers in set 0, and a single compute entry point called main.
+        unsafe {
+            let shader =
+                d.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None)?;
+            let stage = vk::PipelineShaderStageCreateInfo::default()
+                .stage(vk::ShaderStageFlags::COMPUTE)
+                .module(shader)
+                .name(c"main");
+            let spec = vk::ComputePipelineCreateInfo::default()
+                .stage(stage)
+                .layout(layout);
+            let result = d.create_compute_pipelines(vk::PipelineCache::null(), &[spec], None);
+            d.destroy_shader_module(shader, None);
+            match result {
+                Ok(pipelines) => Ok(pipelines[0]),
+                Err((partial, e)) => {
+                    for pipeline in partial {
+                        d.destroy_pipeline(pipeline, None);
+                    }
+                    Err(e.into())
+                }
+            }
+        }
+    }
+
+    fn record(&mut self, p: &Plan, ranges: &[vk::DescriptorBufferInfo], family: u32) -> Result<()> {
+        use vk::{AccessFlags as Access, PipelineStageFlags as Stage};
+        let d = &self.raw;
+        let count = u32::try_from(p.steps.len())?;
+        let pool_sizes = [vk::DescriptorPoolSize::default()
+            .ty(vk::DescriptorType::STORAGE_BUFFER)
+            .descriptor_count(count.checked_mul(4).context("descriptor count overflow")?)];
+        let bindings: Vec<_> = (0..4)
+            .map(|i| {
+                vk::DescriptorSetLayoutBinding::default()
+                    .binding(i)
+                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                    .descriptor_count(1)
+                    .stage_flags(vk::ShaderStageFlags::COMPUTE)
+            })
+            .collect();
+        let storage = ranges[p.input].buffer;
+        // SAFETY: the command pool belongs to this queue family. The runner
+        // keeps every referenced pipeline, set and buffer alive until idle.
+        unsafe {
+            self.fence = d.create_fence(&Default::default(), None)?;
+            self.pool = d.create_command_pool(
+                &vk::CommandPoolCreateInfo::default().queue_family_index(family),
+                None,
+            )?;
+            self.commands = d.allocate_command_buffers(
+                &vk::CommandBufferAllocateInfo::default()
+                    .command_pool(self.pool)
+                    .command_buffer_count(1),
+            )?[0];
+            self.descriptors = d.create_descriptor_pool(
+                &vk::DescriptorPoolCreateInfo::default()
+                    .pool_sizes(&pool_sizes)
+                    .max_sets(count),
+                None,
+            )?;
+            self.layout = d.create_descriptor_set_layout(
+                &vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings),
+                None,
+            )?;
+            let layouts = [self.layout];
+            self.pipeline_layout = d.create_pipeline_layout(
+                &vk::PipelineLayoutCreateInfo::default().set_layouts(&layouts),
+                None,
+            )?;
+            let cmd = self.commands;
+            let barrier = |from, to, src, dst| {
+                let memory = vk::MemoryBarrier::default()
+                    .src_access_mask(src)
+                    .dst_access_mask(dst);
+                d.cmd_pipeline_barrier(
+                    cmd,
+                    from,
+                    to,
+                    vk::DependencyFlags::empty(),
+                    &[memory],
+                    &[],
+                    &[],
+                );
+            };
+            d.begin_command_buffer(cmd, &Default::default())?;
+            d.cmd_copy_buffer(
+                cmd,
+                self.upload.raw(),
+                storage,
+                &[vk::BufferCopy::default()
+                    .dst_offset(ranges[p.input].offset)
+                    .size(self.upload.len as u64)],
+            );
+            let access = Access::SHADER_READ | Access::SHADER_WRITE;
+            barrier(
+                Stage::TRANSFER,
+                Stage::COMPUTE_SHADER,
+                Access::TRANSFER_WRITE,
+                access,
+            );
+            let mut cache = HashMap::new();
+            let mut dispatches = Vec::with_capacity(p.steps.len());
+            for step in &p.steps {
+                ensure!(
+                    (1..=3).contains(&step.src.len()) && !step.src.contains(&step.dst),
+                    "invalid shader arguments"
+                );
+                let (source, grid) = shader::generate(step);
+                ensure!(
+                    grid.iter().all(|n| (1..=65535).contains(n)),
+                    "invalid Vulkan grid"
+                );
+                let next = cache.len();
+                let id = *cache.entry(source).or_insert(next);
+                dispatches.push((id, grid));
+            }
+            // Vulkan permits concurrent pipeline creation without a shared
+            // pipeline cache. Store each handle immediately for cleanup if a
+            // different worker encounters a shader error.
+            use rayon::prelude::*;
+            let layout = self.pipeline_layout;
+            let mut sources = vec![""; cache.len()];
+            for (text, &i) in &cache {
+                sources[i] = text;
+            }
+            self.pipelines.resize(sources.len(), vk::Pipeline::null());
+            self.pipelines.par_iter_mut().zip(sources).try_for_each(
+                |(handle, source)| -> Result<()> {
+                    *handle = Self::pipeline(d, layout, source)?;
+                    Ok(())
+                },
+            )?;
+            for (idx, (step, (id, grid))) in p.steps.iter().zip(dispatches).enumerate() {
+                let pipeline = self.pipelines[id];
+                let group = d.allocate_descriptor_sets(
+                    &vk::DescriptorSetAllocateInfo::default()
+                        .descriptor_pool(self.descriptors)
+                        .set_layouts(&layouts),
+                )?[0];
+                for (i, &id) in step.src.iter().chain([&step.dst]).enumerate() {
+                    let bind = vk::WriteDescriptorSet::default()
+                        .dst_set(group)
+                        .dst_binding(i as u32)
+                        .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                        .buffer_info(std::slice::from_ref(&ranges[id]));
+                    d.update_descriptor_sets(&[bind], &[]);
+                }
+                if idx != 0 {
+                    barrier(
+                        Stage::COMPUTE_SHADER,
+                        Stage::COMPUTE_SHADER,
+                        Access::SHADER_WRITE,
+                        access,
+                    );
+                }
+                d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, pipeline);
+                d.cmd_bind_descriptor_sets(
+                    cmd,
+                    vk::PipelineBindPoint::COMPUTE,
+                    self.pipeline_layout,
+                    0,
+                    &[group],
+                    &[],
+                );
+                d.cmd_dispatch(cmd, grid[0], grid[1], 1);
+            }
+            barrier(
+                Stage::COMPUTE_SHADER | Stage::TRANSFER,
+                Stage::TRANSFER,
+                Access::SHADER_WRITE | Access::TRANSFER_WRITE,
+                Access::TRANSFER_READ,
+            );
+            let mut offset = 0;
+            for (&id, &n) in p.outputs.iter().zip(&self.sizes) {
+                d.cmd_copy_buffer(
+                    cmd,
+                    storage,
+                    self.readback.raw(),
+                    &[vk::BufferCopy::default()
+                        .src_offset(ranges[id].offset)
+                        .dst_offset(offset)
+                        .size(n as u64)],
+                );
+                offset += n as u64;
+            }
+            barrier(
+                Stage::TRANSFER,
+                Stage::HOST,
+                Access::TRANSFER_WRITE,
+                Access::HOST_READ,
+            );
+            d.end_command_buffer(cmd)?;
+        }
+        Ok(())
+    }
+}
+
+// On a failed wait we may have an active command buffer. If even the
+// idle check fails, quarantine the complete ownership tree, including
+// the WGPU device. Never overwrite or destroy a pending allocation.
+struct Runner(Option<Box<Replay>>);
+
+impl Executable for Runner {
+    fn device_name(&self) -> &str {
+        self.0.as_ref().map_or("Vulkan unavailable", |r| &r.name)
+    }
+    fn run(&mut self, input: &[f32], outputs: &mut [Tensor]) -> Result<()> {
+        let graph = self
+            .0
+            .as_mut()
+            .context("Vulkan submission status unknown")?;
+        graph
+            .upload
+            .bytes()
+            .copy_from_slice(bytemuck::cast_slice(input));
+        // SAFETY: exclusive queue access. Host-coherent writes precede
+        // submission. The host reads only after the recorded host barrier
+        // and fence. A failed wait must also drain the queue before reuse.
+        unsafe {
+            let d = &graph.raw;
+            let commands = [graph.commands];
+            let submit = vk::SubmitInfo::default().command_buffers(&commands);
+            d.reset_fences(&[graph.fence])?;
+            if let Err(e) = d
+                .queue_submit(graph.queue, &[submit], graph.fence)
+                .and_then(|_| d.wait_for_fences(&[graph.fence], true, u64::MAX))
+            {
+                if d.queue_wait_idle(graph.queue).is_err() {
+                    std::mem::forget(self.0.take());
+                }
+                return Err(e.into());
+            }
+        }
+        let mut bytes = &graph.readback.bytes()[..];
+        for out in outputs {
+            let (head, rest) = bytes.split_at(out.data.len() * 4);
+            bytemuck::cast_slice_mut(&mut out.data).copy_from_slice(head);
+            bytes = rest;
+        }
+        Ok(())
+    }
+}

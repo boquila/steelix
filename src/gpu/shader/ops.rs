@@ -62,15 +62,37 @@ pub(super) fn body(op: &Op, count: &mut usize) -> String {
         }
         Op::Gather{inner,width,indices}=>format!("let row=i/{inner}u;let p=i32(b[row%{indices}u]);let j=u32(select(p,p+{width},p<0));dst[i]=a[(row/{indices}u*{width}u+j)*{inner}u+i%{inner}u];"),
         Op::GatherElements{width,inner,count}=>format!("let p=i32(b[i]);let j=u32(select(p,p+{width},p<0));dst[i]=a[(i/{inner}u/{count}u*{width}u+j)*{inner}u+i%{inner}u];"),
+        Op::MaxProjection{rows,k,n}=>format!("let base=i/{n}u*{rows}u;let col=i%{n}u;
+            var peak=bitcast<f32>(0xff800000u);
+            for(var row=0u;row<{rows}u;row++){{
+                var sum=0.0;
+                for(var j=0u;j<{k}u;j++){{sum=fma(a[(base+row)*{k}u+j],b[j*{n}u+col],sum);}}
+                peak=max(peak,sum);
+            }}dst[i]=peak;"),
         Op::Remap{inner}=>format!("let j=b[i/{inner}u];dst[i]=select(a[u32(max(0.0,j))*{inner}u+i%{inner}u],0.0,j<0.0);"),
+        // A lane owns one candidate. Count better entries to get its unique
+        // destination. Equal scores keep their original index order. Bound
+        // the quadratic work to medium rows with large insertion lists.
+        Op::TopK{width,k} if (64..=16384).contains(&width) && k>=32=>{
+            *count=*count/k*width;
+            format!("let row=i/{width}u;let base=row*{width}u;
+            let v=score(i);
+            var rank=0u;
+            for(var j=0u;j<{width}u;j++){{
+                let u=score(base+j);
+                rank+=u32(u>v || (u==v && base+j<i));
+                if(rank>={k}u){{return;}}
+            }}
+            dst[row*{k}u+rank]=f32(i-base);")
+        }
         Op::TopK{width,k}=>{
             *count/=k;
             format!("let base=i*{width}u;let out=i*{k}u;var used=0u;
             for(var j=0u;j<{width}u;j++){{
-                let v=a[base+j];
-                if(used=={k}u && v<=a[base+u32(dst[out+{k}u-1u])]){{continue;}}
+                let v=score(base+j);
+                if(used=={k}u && v<=score(base+u32(dst[out+{k}u-1u]))){{continue;}}
                 var p=min(used,{k}u-1u);
-                while(p>0u){{let prev=dst[out+p-1u];if(a[base+u32(prev)]>=v){{break;}}dst[out+p]=prev;p--;}}
+                while(p>0u){{let prev=dst[out+p-1u];if(score(base+u32(prev))>=v){{break;}}dst[out+p]=prev;p--;}}
                 dst[out+p]=f32(j);used=min(used+1u,{k}u);
             }}")
         }

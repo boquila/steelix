@@ -2,7 +2,17 @@
 //! to reusable storage slots, including packed weights and the input.
 use crate::{Result, value::Tensor};
 
+/// A plan constructed and shape-checked by the ONNX importer. User-built
+/// plans always go through the public, validated backend entry points.
+#[doc(hidden)]
+pub struct ImportedPlan(pub(crate) Plan);
+
 pub trait Backend {
+    #[doc(hidden)]
+    fn compile_imported(&self, plan: ImportedPlan) -> Result<Box<dyn Executable>> {
+        self.compile_owned(plan.0)
+    }
+
     fn compile(&self, plan: &Plan) -> Result<Box<dyn Executable>>;
 
     /// A backend can take ownership of constant buffers to avoid copying them.
@@ -172,6 +182,12 @@ pub enum Op {
     },
     GlobalAveragePool {
         spatial: usize,
+    },
+    /// Shared matrix projection followed by a maximum over each group of rows.
+    MaxProjection {
+        rows: usize,
+        k: usize,
+        n: usize,
     },
     MatMul {
         m: usize,

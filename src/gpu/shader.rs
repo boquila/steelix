@@ -18,8 +18,30 @@ fn index(shape: &[usize], strides: &[usize]) -> String {
 }
 
 pub(super) fn generate(s: &Step) -> (String, [u32; 2]) {
+    if let Op::MaxProjection { rows: 64, k, n } = s.op
+        && let Some(dispatch) = matmul::tiled(s.len / n * 64, k, n, s.len * 64, None, true)
+    {
+        return dispatch;
+    }
     if let Op::MatMul { m, k, n } = s.op
-        && let Some(dispatch) = matmul::tiled(m, k, n, s.len)
+        && let Some(dispatch) = matmul::tiled(m, k, n, s.len, None, false)
+    {
+        return dispatch;
+    }
+    // A dense convolution multiplies a matrix of pixel neighborhoods
+    // by a shared weight matrix. Load the neighborhoods directly in WGSL.
+    if let Op::Conv(c) = s.op
+        && c.groups == 1
+        && c.input[3].is_multiple_of(16)
+        && matches!(c.activation, Activation::Identity | Activation::Silu)
+        && let Some(dispatch) = matmul::tiled(
+            s.len / c.output[3],
+            c.kernel[0] * c.kernel[1] * c.input[3],
+            c.output[3],
+            s.len,
+            Some(c),
+            false,
+        )
     {
         return dispatch;
     }
@@ -246,6 +268,16 @@ pub(super) fn generate(s: &Step) -> (String, [u32; 2]) {
             "@group(0) @binding({j}) var<storage,{mode}> {name}:array<{ty}>;"
         )
         .unwrap();
+    }
+    if matches!(s.op, Op::TopK { .. }) {
+        // Rank NaNs alongside negative infinity. This gives each candidate
+        // a unique destination even for non-finite input.
+        code.push_str(
+            "fn score(j:u32)->f32{
+            let v=a[j];
+            return select(v,bitcast<f32>(0xff800000u),(bitcast<u32>(v)&0x7fffffffu)>0x7f800000u);
+        }",
+        );
     }
     if let Some((width, epsilon)) = match s.op {
         Op::Softmax { axis, inner: 1 } if axis >= 128 => Some((axis, None)),

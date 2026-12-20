@@ -802,6 +802,7 @@ name = "steelix"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "ash",
  "bytemuck",
  "libm",
  "ndarray",

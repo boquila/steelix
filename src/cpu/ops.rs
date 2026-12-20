@@ -104,11 +104,13 @@ pub(super) fn execute<'a>(op: &Op, src: impl Fn(usize) -> &'a [f32], dst: &mut [
                 .zip(x.par_chunks_exact(width))
                 .for_each(|(out, row)| {
                     let mut used = 0;
-                    for (i, &v) in row.iter().enumerate() {
-                        if used == k && v <= row[out[k - 1] as usize] {
+                    let score = |j: usize| row[j].max(f32::NEG_INFINITY);
+                    for i in 0..row.len() {
+                        let v = score(i);
+                        if used == k && v <= score(out[k - 1] as usize) {
                             continue;
                         }
-                        let j = out[..used].partition_point(|&p| row[p as usize] >= v);
+                        let j = out[..used].partition_point(|&p| score(p as usize) >= v);
                         if j < k {
                             out.copy_within(j..used.min(k - 1), j + 1);
                             out[j] = i as f32;

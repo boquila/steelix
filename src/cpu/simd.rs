@@ -34,7 +34,7 @@ pub(super) fn conv(c: Conv, x: &[f32], weights: &[f32], bias: &[f32], dst: &mut 
     let oc = c.output[3];
     let ic = c.input[3];
     // Check bounds before entering the pointer-based loops.
-    assert!((oc.is_multiple_of(16) || oc.is_multiple_of(8) && c.groups == 1) && oc > 0 && ic > 0);
+    assert!((c.groups != 1 || oc.is_multiple_of(8)) && oc > 0 && ic > 0);
     assert!(c.groups == 1 || c.groups == ic && ic == oc);
     let len = |s: [usize; 4]| s.into_iter().try_fold(1usize, usize::checked_mul).unwrap();
     assert_eq!(c.input[0], c.output[0]);
@@ -153,17 +153,19 @@ unsafe fn depthwise(c: Conv, x: &[f32], w: &[f32], bias: &[f32], out: &mut [f32]
     unsafe {
         for (i, p) in out.chunks_exact_mut(oc).enumerate() {
             for j in (0..oc).step_by(16) {
-                let mut a = _mm512_loadu_ps(bias.as_ptr().add(j));
+                let mask = ((1u32 << (oc - j).min(16)) - 1) as u16;
+                let mut a = _mm512_maskz_loadu_ps(mask, bias.as_ptr().add(j));
                 for r in 0..kh {
                     for s in 0..kw {
                         if let Some(k) = pixel(c, start + i, r, s) {
-                            let v = _mm512_loadu_ps(x.as_ptr().add(k + j));
-                            let weight = _mm512_loadu_ps(w.as_ptr().add((r * kw + s) * oc + j));
+                            let v = _mm512_maskz_loadu_ps(mask, x.as_ptr().add(k + j));
+                            let weight =
+                                _mm512_maskz_loadu_ps(mask, w.as_ptr().add((r * kw + s) * oc + j));
                             a = _mm512_fmadd_ps(v, weight, a);
                         }
                     }
                 }
-                _mm512_storeu_ps(p.as_mut_ptr().add(j), finish(a, c.activation));
+                _mm512_mask_storeu_ps(p.as_mut_ptr().add(j), mask, finish(a, c.activation));
             }
         }
     }
@@ -240,13 +242,21 @@ unsafe fn product<const ROWS: usize, const V: usize>(
 // Keep each weight panel hot across rows. Also split narrow projections
 // into row blocks to give workers enough independent tiles.
 #[target_feature(enable = "avx512f")]
-pub(super) fn linear(m: usize, k: usize, n: usize, x: &[f32], weights: &[f32], dst: &mut [f32]) {
+pub(super) fn linear<const MAX: bool>(
+    m: usize,
+    k: usize,
+    n: usize,
+    x: &[f32],
+    weights: &[f32],
+    dst: &mut [f32],
+) {
     assert!(
         m > 0
             && n > 0
             && k > 0
             && m.checked_mul(k).is_some_and(|len| x.len() >= len)
-            && m.checked_mul(n) == Some(dst.len())
+            && (!MAX || m.is_multiple_of(64))
+            && m.checked_mul(n) == dst.len().checked_mul(if MAX { 64 } else { 1 })
             && n.checked_next_multiple_of(32)
                 .and_then(|v| v.checked_mul(k))
                 == Some(weights.len())
@@ -274,6 +284,7 @@ pub(super) fn linear(m: usize, k: usize, n: usize, x: &[f32], weights: &[f32], d
             // SAFETY: each tile owns [col, min(col+32,n)) on rows start..end. The
             // final stores are masked to the actual column count.
             unsafe {
+                let mut peak = [_mm512_set1_ps(f32::NEG_INFINITY); 2];
                 for i in (start..end).step_by(8) {
                     let mut acc = [[_mm512_setzero_ps(); 2]; 8];
                     let rows = (end - i).min(8);
@@ -285,6 +296,24 @@ pub(super) fn linear(m: usize, k: usize, n: usize, x: &[f32], weights: &[f32], d
                             a[0] = _mm512_fmadd_ps(v, w0, a[0]);
                             a[1] = _mm512_fmadd_ps(v, w1, a[1]);
                         }
+                    }
+                    if MAX {
+                        for row in acc {
+                            for v in 0..2 {
+                                peak[v] = _mm512_max_ps(row[v], peak[v]);
+                            }
+                        }
+                        if (i + 8).is_multiple_of(64) {
+                            for (v, z) in peak.iter_mut().enumerate() {
+                                let p = col + v * 16;
+                                if p < n {
+                                    let mask = ((1u32 << (n - p).min(16)) - 1) as u16;
+                                    _mm512_mask_storeu_ps(out.ptr().add(i / 64 * n + p), mask, *z);
+                                }
+                                *z = _mm512_set1_ps(f32::NEG_INFINITY);
+                            }
+                        }
+                        continue;
                     }
                     for (j, a) in acc.iter().take(rows).enumerate() {
                         for (v, &z) in a.iter().enumerate() {

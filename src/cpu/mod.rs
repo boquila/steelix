@@ -38,9 +38,18 @@ impl Backend for Cpu {
             }
             let mut shared = std::collections::HashMap::new();
             for (index, s) in p.steps.iter_mut().enumerate() {
-                if let Op::MatMul { m, k, n } = s.op
+                let projection = match s.op {
+                    Op::MatMul { m, k, n } => Some((m, k, n)),
+                    Op::MaxProjection { rows, k, n }
+                        if n > 0 && rows == 64 && s.len.is_multiple_of(n) =>
+                    {
+                        Some((s.len / n, k, n))
+                    }
+                    _ => None,
+                };
+                if let Some((m, k, n)) = projection
                     && n >= 32
-                    && m >= 8
+                    && (m >= 8 || matches!(s.op, Op::MaxProjection { .. }))
                     && uses[s.src[1]] == 1
                     && let Some(weights) = &p.slots[s.src[1]].initial
                     && k > 0
@@ -140,9 +149,24 @@ impl Executable for Runner {
                     }
                 };
                 #[cfg(target_arch = "x86_64")]
-                if _packed && let Op::MatMul { m, k, n } = s.op {
+                if _packed {
                     // SAFETY: packed panels are only built on AVX-512 hosts.
-                    unsafe { simd::linear(m, k, n, src(0), src(1), &mut dst[..s.len]) };
+                    unsafe {
+                        match s.op {
+                            Op::MatMul { m, k, n } => {
+                                simd::linear::<false>(m, k, n, src(0), src(1), &mut dst[..s.len])
+                            }
+                            Op::MaxProjection { rows, k, n } => simd::linear::<true>(
+                                s.len / n * rows,
+                                k,
+                                n,
+                                src(0),
+                                src(1),
+                                &mut dst[..s.len],
+                            ),
+                            _ => unreachable!(),
+                        }
+                    }
                     continue;
                 }
                 execute::<true>(&s.op, src, &mut dst[..s.len]);
@@ -234,59 +258,13 @@ pub(crate) fn execute<'a, const PACKED: bool>(
                 Binary::Greater => (v > w) as u8 as f32,
                 Binary::Less => (v < w) as u8 as f32,
             };
-            // Collapse a contiguous or scalar suffix so ordinary broadcasts
-            // only need to calculate offsets once per row.
-            let mut end = shape.len();
-            let mut width = 1;
-            let last = shape.iter().rposition(|&n| n > 1);
-            let sa = last.map_or(0, |i| a[i]);
-            let sb = last.map_or(0, |i| b[i]);
-            while end > 0
-                && (shape[end - 1] == 1 || a[end - 1] == width * sa && b[end - 1] == width * sb)
-            {
-                end -= 1;
-                width *= shape[end];
+            match kind {
+                Binary::Add => broadcast(x, y, dst, shape, a, b, |x, y| x + y),
+                Binary::Mul => broadcast(x, y, dst, shape, a, b, |x, y| x * y),
+                Binary::Sub => broadcast(x, y, dst, shape, a, b, |x, y| x - y),
+                Binary::Div => broadcast(x, y, dst, shape, a, b, |x, y| x / y),
+                _ => broadcast(x, y, dst, shape, a, b, f),
             }
-            let chunk = if end == 0 { 16384 } else { width };
-            dst.par_chunks_mut(chunk)
-                .with_min_len((4096 / chunk).max(1))
-                .enumerate()
-                .for_each(|(i, out)| {
-                    let base = |s: &[usize], step| {
-                        if end == 0 {
-                            i * chunk * step
-                        } else {
-                            index(i, &shape[..end], &s[..end])
-                        }
-                    };
-                    let x = &x[base(a, sa)..];
-                    let y = &y[base(b, sb)..];
-                    let len = out.len();
-                    match (sa, sb) {
-                        (1, 1) => {
-                            let x = &x[..len];
-                            let y = &y[..len];
-                            for j in 0..len {
-                                out[j] = f(x[j], y[j]);
-                            }
-                        }
-                        (1, 0) => {
-                            let x = &x[..len];
-                            let w = y[0];
-                            for j in 0..len {
-                                out[j] = f(x[j], w);
-                            }
-                        }
-                        (0, 1) => {
-                            let y = &y[..len];
-                            let v = x[0];
-                            for j in 0..len {
-                                out[j] = f(v, y[j]);
-                            }
-                        }
-                        _ => out.fill(f(x[0], y[0])),
-                    }
-                });
         }
         Op::Permute {
             ref shape,
@@ -377,6 +355,20 @@ pub(crate) fn execute<'a, const PACKED: bool>(
                 }
             });
         }
+        Op::MaxProjection { rows, k, n } => {
+            let weights = src(1);
+            dst.par_iter_mut().enumerate().for_each(|(i, d)| {
+                let base = i / n * rows * k;
+                *d = f32::NEG_INFINITY;
+                for row in x[base..base + rows * k].chunks_exact(k) {
+                    let v = row
+                        .iter()
+                        .enumerate()
+                        .fold(0., |acc, (j, &a)| a.mul_add(weights[j * n + i % n], acc));
+                    *d = d.max(v);
+                }
+            });
+        }
         Op::MatMul { m, k, n } => {
             let y = src(1);
             #[cfg(target_arch = "x86_64")]
@@ -457,8 +449,7 @@ fn conv<const PACKED: bool>(c: Conv, x: &[f32], weights: &[f32], bias: &[f32], d
     #[cfg(target_arch = "x86_64")]
     if PACKED
         && is_x86_feature_detected!("avx512f")
-        && (oc.is_multiple_of(16) && (c.groups == 1 || c.groups == ic && ic == oc)
-            || oc.is_multiple_of(8) && c.groups == 1)
+        && (oc.is_multiple_of(8) && c.groups == 1 || c.groups == ic && ic == oc && c.groups > 1)
     {
         // SAFETY: the CPU supports the target feature and the kernel masks 8-channel tails.
         unsafe { simd::conv(c, x, weights, bias, dst) }
@@ -499,6 +490,68 @@ fn conv<const PACKED: bool>(c: Conv, x: &[f32], weights: &[f32], bias: &[f32], d
                 for v in p {
                     *v = activate(c.activation, *v);
                 }
+            }
+        });
+}
+
+fn broadcast(
+    x: &[f32],
+    y: &[f32],
+    dst: &mut [f32],
+    shape: &[usize],
+    a: &[usize],
+    b: &[usize],
+    f: impl Fn(f32, f32) -> f32 + Sync,
+) {
+    // Collapse a contiguous or scalar suffix so ordinary broadcasts
+    // only need to calculate offsets once per row.
+    let mut end = shape.len();
+    let mut width = 1;
+    let last = shape.iter().rposition(|&n| n > 1);
+    let sa = last.map_or(0, |i| a[i]);
+    let sb = last.map_or(0, |i| b[i]);
+    while end > 0 && (shape[end - 1] == 1 || a[end - 1] == width * sa && b[end - 1] == width * sb) {
+        end -= 1;
+        width *= shape[end];
+    }
+    let chunk = if end == 0 { 16384 } else { width };
+    dst.par_chunks_mut(chunk)
+        .with_min_len((4096 / chunk).max(1))
+        .enumerate()
+        .for_each(|(i, out)| {
+            let base = |s: &[usize], step| {
+                if end == 0 {
+                    i * chunk * step
+                } else {
+                    index(i, &shape[..end], &s[..end])
+                }
+            };
+            let x = &x[base(a, sa)..];
+            let y = &y[base(b, sb)..];
+            let len = out.len();
+            match (sa, sb) {
+                (1, 1) => {
+                    let x = &x[..len];
+                    let y = &y[..len];
+                    for j in 0..len {
+                        out[j] = f(x[j], y[j]);
+                    }
+                }
+                (1, 0) => {
+                    let x = &x[..len];
+                    let w = y[0];
+                    for j in 0..len {
+                        out[j] = f(x[j], w);
+                    }
+                }
+                (0, 1) => {
+                    let y = &y[..len];
+                    let v = x[0];
+                    for j in 0..len {
+                        out[j] = f(v, y[j]);
+                    }
+                }
+                _ => out.fill(f(x[0], y[0])),
             }
         });
 }
