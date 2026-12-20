@@ -58,11 +58,11 @@ enum Kernel {
         heads: usize,
     },
     #[cfg(target_arch = "x86_64")]
-    Projected(post::Finish, bool),
+    Projected(post::Finish, Panels),
     #[cfg(target_arch = "x86_64")]
-    Blocked(usize),
+    Projection(Panels),
     #[cfg(target_arch = "x86_64")]
-    Repeated(usize),
+    Repeated(Panels),
     #[cfg(target_arch = "x86_64")]
     Winograd,
 }
@@ -129,21 +129,31 @@ fn fuse_residuals(graph: &mut Plan) {
 }
 
 #[cfg(target_arch = "x86_64")]
-fn panels(m: usize, k: usize, n: usize, workers: usize) -> usize {
-    // Cache one strip of activations and weights per worker.
-    // Larger row counts need more traffic to reload partial sums.
-    if m >= 384 && k >= 768 && n >= 512 && n.is_multiple_of(64) && (n / 64).is_multiple_of(workers)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Panels {
+    Direct,
+    Strip32,
+    Strip128,
+    Paired(simd::projection::Slabs),
+}
+
+#[cfg(target_arch = "x86_64")]
+fn panels(m: usize, k: usize, n: usize, workers: usize) -> Panels {
+    if m >= 384
+        && k >= 768
+        && n >= 512
+        && n.is_multiple_of(64)
+        && let Some(rows) = simd::projection::Slabs::plan(m, n / 64, workers)
     {
-        // Each worker owns a whole number of paired panels.
-        2
+        Panels::Paired(rows)
     } else if (128..512).contains(&m) && k >= 768 && n.is_multiple_of(256) {
         if k >= 1024 && n.is_multiple_of(1024) {
-            4
+            Panels::Strip128
         } else {
-            1
+            Panels::Strip32
         }
     } else {
-        0
+        Panels::Direct
     }
 }
 
@@ -305,7 +315,7 @@ impl Cpu {
                         {
                             Kernel::Repeated(panels)
                         }
-                        Op::MatMul { .. } if panels > 0 => Kernel::Blocked(panels),
+                        Op::MatMul { .. } => Kernel::Projection(panels),
                         _ => Kernel::Vectorized,
                     };
                 }
@@ -605,8 +615,8 @@ impl Executable for Runner {
                                     );
                                     continue;
                                 }
-                                if let Kernel::Projected(op, paired) = _kernel {
-                                    simd::projected(op, paired, [m, k, n], src, target);
+                                if let Kernel::Projected(op, layout) = _kernel {
+                                    simd::projected(op, layout, [m, k, n], src, target);
                                     continue;
                                 }
                                 let panels = match _kernel {
@@ -620,20 +630,14 @@ impl Executable for Runner {
                                     {
                                         continue;
                                     }
-                                    Kernel::Repeated(width) | Kernel::Blocked(width) => width,
-                                    _ => 0,
+                                    Kernel::Repeated(layout) | Kernel::Projection(layout) => layout,
+                                    _ => unreachable!("missing projection schedule"),
                                 };
-                                match panels {
-                                    4 => simd::linear::<false, 4>(m, k, n, src(0), src(1), target),
-                                    2 => simd::linear::<false, 2>(m, k, n, src(0), src(1), target),
-                                    1 => simd::linear::<false, 1>(m, k, n, src(0), src(1), target),
-                                    _ => simd::linear::<false, 0>(m, k, n, src(0), src(1), target),
-                                }
+                                simd::linear::<false>(panels, [m, k, n], src(0), src(1), target);
                             }
-                            Op::MaxProjection { rows, k, n } => simd::linear::<true, 0>(
-                                s.len / n * rows,
-                                k,
-                                n,
+                            Op::MaxProjection { rows, k, n } => simd::linear::<true>(
+                                Panels::Direct,
+                                [s.len / n * rows, k, n],
                                 src(0),
                                 src(1),
                                 &mut dst[..s.len],

@@ -553,22 +553,21 @@ unsafe fn product_columns<const ROWS: usize, const V: usize>(
 // Keep each weight panel hot across rows. Also split narrow projections
 // into row blocks to give workers enough independent tiles.
 #[target_feature(enable = "avx512f")]
-pub(super) fn linear<const MAX: bool, const PANELS: usize>(
-    m: usize,
-    k: usize,
-    n: usize,
+pub(super) fn linear<const MAX: bool>(
+    panels: Panels,
+    dims: [usize; 3],
     x: &[f32],
     weights: &[f32],
     dst: &mut [f32],
 ) {
-    project::<MAX, PANELS, false>([m, k, n], x, weights, dst, |z, _, _| z);
+    project::<MAX, false>(panels, dims, x, weights, dst, |z, _, _| z);
 }
 // Specialize just the final stores. The bias must follow the completed
 // reduction, and the optional scale and residual stay separate FP32 ops.
 #[target_feature(enable = "avx512f")]
 pub(super) fn projected<'a>(
     op: post::Finish,
-    paired: bool,
+    panels: Panels,
     dims: [usize; 3],
     src: impl Fn(usize) -> &'a [f32],
     dst: &mut [f32],
@@ -579,8 +578,8 @@ pub(super) fn projected<'a>(
     let weights = src(1);
     match op {
         post::Finish::Gelu(kind) => {
-            store(dims, x, weights, dst, paired, |value, col, _| {
-                // SAFETY: store validates that every column vector is complete.
+            project::<false, true>(panels, dims, x, weights, dst, |value, col, _| {
+                // SAFETY: project validates that every column vector is complete.
                 unsafe {
                     let b = _mm512_loadu_ps(bias.as_ptr().add(col));
                     map_vector(kind, _mm512_add_ps(value, b))
@@ -590,7 +589,7 @@ pub(super) fn projected<'a>(
         post::Finish::Residual(scaled) => {
             let skip = &src(3)[..dst.len()];
             let scale = scaled.then(|| &src(4)[..n]);
-            store(dims, x, weights, dst, paired, |value, col, i| {
+            project::<false, true>(panels, dims, x, weights, dst, |value, col, i| {
                 // SAFETY: the three slices cover all complete store vectors.
                 unsafe {
                     let mut y = _mm512_add_ps(value, _mm512_loadu_ps(bias.as_ptr().add(col)));
@@ -604,32 +603,16 @@ pub(super) fn projected<'a>(
     }
 }
 
-#[inline]
 #[target_feature(enable = "avx512f")]
-fn store(
-    dims: [usize; 3],
-    x: &[f32],
-    weights: &[f32],
-    dst: &mut [f32],
-    paired: bool,
-    finish: impl Fn(__m512, usize, usize) -> __m512 + Sync,
-) {
-    if paired {
-        project::<false, 2, true>(dims, x, weights, dst, finish);
-    } else {
-        project::<false, 0, true>(dims, x, weights, dst, finish);
-    }
-}
-
-#[target_feature(enable = "avx512f")]
-fn project<const MAX: bool, const PANELS: usize, const POST: bool>(
+fn project<const MAX: bool, const POST: bool>(
+    layout: Panels,
     [m, k, n]: [usize; 3],
     x: &[f32],
     weights: &[f32],
     dst: &mut [f32],
     finish: impl Fn(__m512, usize, usize) -> __m512 + Sync,
 ) {
-    assert!(!POST || (!MAX && n.is_multiple_of(32) && matches!(PANELS, 0 | 2)));
+    assert!(!POST || (!MAX && n.is_multiple_of(32)));
     assert!(
         m > 0
             && n > 0
@@ -641,17 +624,24 @@ fn project<const MAX: bool, const PANELS: usize, const POST: bool>(
                 .and_then(|v| v.checked_mul(k))
                 == Some(weights.len())
     );
-    if PANELS > 0 {
-        assert!(!MAX && n.is_multiple_of(PANELS * 32));
-        // SAFETY: the checks above guarantee complete panels and output storage.
-        unsafe {
-            if PANELS == 2 {
-                projection::paired(m, k, n, x, weights, dst, finish);
-            } else {
-                projection::blocked::<PANELS>(m, k, n, x, weights, dst);
+    // SAFETY: each tiled route requires complete weight panels and a
+    // full-size destination. Only paired panels support a final store op.
+    unsafe {
+        match layout {
+            Panels::Direct => {}
+            Panels::Paired(slabs) => {
+                assert!(!MAX && n.is_multiple_of(64));
+                return projection::paired(slabs, [m, k, n], x, weights, dst, finish);
+            }
+            Panels::Strip32 => {
+                assert!(!MAX && !POST && n.is_multiple_of(32));
+                return projection::blocked::<1>(m, k, n, x, weights, dst);
+            }
+            Panels::Strip128 => {
+                assert!(!MAX && !POST && n.is_multiple_of(128));
+                return projection::blocked::<4>(m, k, n, x, weights, dst);
             }
         }
-        return;
     }
     let out = Output(dst.as_mut_ptr());
     let slab = if n < 1024 { 64 } else { m };

@@ -119,8 +119,7 @@ fn match_store(
         _ => return None,
     };
     match panels(m, k, n, workers) {
-        0 => Some(Kernel::Projected(op, false)),
-        2 => Some(Kernel::Projected(op, true)),
-        _ => None,
+        layout @ (Panels::Direct | Panels::Paired(_)) => Some(Kernel::Projected(op, layout)),
+        Panels::Strip32 | Panels::Strip128 => None,
     }
 }

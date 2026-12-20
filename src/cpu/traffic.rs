@@ -427,7 +427,8 @@ mod tests {
                 let fused = |mut p: Plan| {
                     let mut kernels = vec![Kernel::Generic; p.steps.len()];
                     post::fuse(&mut p, &mut kernels, 2);
-                    matches!(kernels.as_slice(), [Kernel::Projected(_, enabled)] if *enabled==paired)
+                    matches!(kernels.as_slice(), [Kernel::Projected(_, layout)]
+                        if matches!(layout, Panels::Paired(_)) == paired)
                 };
                 assert!(fused(p.clone()));
                 for id in [1, 2] {

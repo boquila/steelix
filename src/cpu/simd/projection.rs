@@ -90,14 +90,39 @@ unsafe fn strip<const R: usize>(
     }
 }
 
+// Split only when whole bands would leave workers idle. At 384 or more
+// rows, even four slabs retain at least one full 96-row cache block each.
+// The cuts are multiples of six, so only the last slab has a row tail.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::cpu) struct Slabs {
+    count: u32,
+    bounds: [u32; 5],
+}
+
+impl Slabs {
+    pub(in crate::cpu) fn plan(m: usize, bands: usize, workers: usize) -> Option<Self> {
+        let count = [1, 2, 4]
+            .into_iter()
+            .find(|&parts| (bands * parts).is_multiple_of(workers))?;
+        // Keep the schedule compact. Every cut lies in 0..=m.
+        let mut bounds = [u32::try_from(m).ok()?; 5];
+        for (i, start) in bounds[..count].iter_mut().enumerate() {
+            *start = ((m / 6 * i).div_ceil(count) * 6) as u32;
+        }
+        Some(Self {
+            count: count as u32,
+            bounds,
+        })
+    }
+}
+
 // A pair of existing 32-column panels forms one 64-column output band.
 // Use six query rows so all 24 accumulators and four weight vectors can
 // stay in registers. A depth of 128 touches 32 KiB of paired weights.
 #[target_feature(enable = "avx512f")]
 pub(super) unsafe fn paired(
-    m: usize,
-    k: usize,
-    n: usize,
+    slabs: Slabs,
+    [m, k, n]: [usize; 3],
     x: &[f32],
     weights: &[f32],
     dst: &mut [f32],
@@ -105,40 +130,45 @@ pub(super) unsafe fn paired(
 ) {
     const DEPTH: usize = 128;
     let out = Output(dst.as_mut_ptr());
-    weights
-        .par_chunks_exact(k * 64)
-        .enumerate()
-        .for_each(|(index, w)| {
-            let col = index * 64;
-            let final_base = (k - 1) / DEPTH * DEPTH;
-            for start in (0..m).step_by(96) {
-                let last = (start + 96).min(m);
-                // SAFETY: one worker owns the entire 64-column band.
-                // Intermediate strips store unmodified partial sums.
-                unsafe {
-                    for base in (0..final_base).step_by(DEPTH) {
-                        band(
-                            [k, n, col],
-                            x,
-                            w,
-                            out.ptr(),
-                            start..last,
-                            base..base + DEPTH,
-                            |z, _, _| z,
-                        );
-                    }
+    let count = slabs.count as usize;
+    assert_eq!(slabs.bounds[count] as usize, m);
+    let bands = n / 64;
+    (0..bands * count).into_par_iter().for_each(|task| {
+        let index = task % bands;
+        let slab = task / bands;
+        let w = &weights[index * k * 64..(index + 1) * k * 64];
+        let col = index * 64;
+        let final_base = (k - 1) / DEPTH * DEPTH;
+        let end = slabs.bounds[slab + 1] as usize;
+        for start in (slabs.bounds[slab] as usize..end).step_by(96) {
+            let last = (start + 96).min(end);
+            // SAFETY: slabs partition 0..m without overlap. Each task
+            // owns one slab of one band through the entire reduction.
+            // Intermediate strips store unmodified partial sums.
+            unsafe {
+                for base in (0..final_base).step_by(DEPTH) {
                     band(
                         [k, n, col],
                         x,
                         w,
                         out.ptr(),
                         start..last,
-                        final_base..k,
-                        &finish,
+                        base..base + DEPTH,
+                        |z, _, _| z,
                     );
                 }
+                band(
+                    [k, n, col],
+                    x,
+                    w,
+                    out.ptr(),
+                    start..last,
+                    final_base..k,
+                    &finish,
+                );
             }
-        });
+        }
+    });
 }
 
 #[inline]
@@ -372,11 +402,11 @@ fn strips_match_unblocked_panels_for_full_and_partial_rows() {
         let mut actual = vec![f32::NAN; m * n];
         // SAFETY: the feature check above covers all linear variants.
         unsafe {
-            linear::<false, 0>(m, k, n, &x, &w, &mut reference);
-            linear::<false, 1>(m, k, n, &x, &w, &mut actual);
+            linear::<false>(Panels::Direct, [m, k, n], &x, &w, &mut reference);
+            linear::<false>(Panels::Strip32, [m, k, n], &x, &w, &mut actual);
             assert_eq!(actual, reference);
             actual.fill(f32::NAN);
-            linear::<false, 4>(m, k, n, &x, &w, &mut actual);
+            linear::<false>(Panels::Strip128, [m, k, n], &x, &w, &mut actual);
         }
         assert_eq!(actual, reference);
     }
@@ -400,7 +430,10 @@ fn paired_panels_keep_k_order_and_all_row_tails() {
         (27, 411, 256),
         (100, 511, 128),
         (197, 257, 192),
+        (401, 129, 768),
+        (389, 129, 640),
     ] {
+        let workers = if n < 512 { 1 } else { 8 };
         let x = values((m + 3) * k);
         let weights = values(k * n);
         let mut reference = vec![0.; m * n];
@@ -408,9 +441,43 @@ fn paired_panels_keep_k_order_and_all_row_tails() {
         // SAFETY: all rows and both halves of each weight pair are present.
         unsafe {
             blocked::<1>(m, k, n, &x, &weights, &mut reference);
-            paired(m, k, n, &x, &weights, &mut actual, |z, _, _| z);
+            let slabs = Slabs::plan(m, n / 64, workers).unwrap();
+            paired(slabs, [m, k, n], &x, &weights, &mut actual, |z, _, _| z);
         }
-        assert_eq!(actual, reference);
+        assert!(
+            actual
+                .iter()
+                .zip(reference)
+                .all(|(a, b)| a.to_bits() == b.to_bits())
+        );
+    }
+}
+
+#[test]
+fn plan_splits_only_when_workers_need_more_bands() {
+    for (n, expected) in [(1024, 1), (768, 2), (640, 4)] {
+        for m in 384..=421 {
+            let Panels::Paired(slabs) = panels(m, 768, n, 8) else {
+                panic!("expected paired panels")
+            };
+            assert_eq!(slabs.count as usize, expected);
+            assert_eq!(slabs.bounds[0], 0);
+            assert_eq!(slabs.bounds[expected] as usize, m);
+            assert!(slabs.bounds[..expected].iter().all(|i| i.is_multiple_of(6)));
+            assert!(
+                slabs.bounds[..=expected]
+                    .windows(2)
+                    .all(|pair| pair[1] - pair[0] >= 96)
+            );
+        }
+    }
+    for (m, k, n) in [
+        (383, 768, 768),
+        (401, 767, 768),
+        (401, 1536, 384),
+        (401, 768, 576),
+    ] {
+        assert!(!matches!(panels(m, k, n, 8), Panels::Paired(_)));
     }
 }
 
@@ -424,7 +491,15 @@ fn paired_projection_finishes_only_after_the_last_strip() {
             .map(|i| (i % 107) as f32 * 0.017 - 0.86)
             .collect::<Vec<_>>()
     };
-    for (m, k, n) in [(7, 128, 64), (13, 129, 128), (97, 257, 192)] {
+    for (m, k, n) in [
+        (7, 128, 64),
+        (13, 129, 128),
+        (97, 257, 192),
+        (401, 129, 768),
+        (389, 129, 640),
+    ] {
+        let workers = if n < 512 { 1 } else { 8 };
+        let layout = Panels::Paired(Slabs::plan(m, n / 64, workers).unwrap());
         let input = [
             values((m + 3) * k),
             values(k * n),
@@ -436,7 +511,7 @@ fn paired_projection_finishes_only_after_the_last_strip() {
         let mut raw = vec![0.; m * n];
         // SAFETY: the CPU supports AVX-512 and all matrices have whole panel pairs.
         unsafe {
-            linear::<false, 2>(m, k, n, src(0), src(1), &mut raw);
+            linear::<false>(Panels::Strip32, [m, k, n], src(0), src(1), &mut raw);
         }
         use post::Finish::{Gelu, Residual};
         for op in [
@@ -454,7 +529,7 @@ fn paired_projection_finishes_only_after_the_last_strip() {
                         post::residual(&raw, src(2), src(3), scaled.then(|| src(4)), &mut expected)
                     }
                 }
-                projected(op, true, [m, k, n], src, &mut actual);
+                projected(op, layout, [m, k, n], src, &mut actual);
             }
             assert!(
                 actual
