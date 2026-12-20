@@ -4,7 +4,7 @@ import json
 import unittest
 from math import ceil
 from pathlib import Path
-from statistics import median
+from statistics import mean, median
 from unittest.mock import patch
 
 from latency_plot import chart
@@ -23,6 +23,7 @@ class LatencyPlotTests(unittest.TestCase):
         fig = save.call_args.args[0]
         for ax, backend in zip(fig.axes, ("cpu", "wgpu"), strict=True):
             expected = []
+            labels = []
             for model in models:
                 for batch in (1, 4, 8):
                     for runtime in ("steelix", "ort"):
@@ -40,14 +41,19 @@ class LatencyPlotTests(unittest.TestCase):
                                 median(t[ceil(len(t) * p / 100) - 1] for t in trials)
                             )
                         expected.extend(v / 1e6 for v in values)
+                        labels.extend(
+                            f"{v / 1e6:.2f}"
+                            for v in (median(map(mean, trials)), *values)
+                        )
 
             self.assertEqual(ax.get_xlim()[0], 0)
             self.assertGreaterEqual(ax.get_xlim()[1], max(expected))
             for i, (bar, value) in enumerate(zip(ax.patches, expected, strict=True)):
                 self.assertAlmostEqual(bar.get_x(), expected[i - 1] if i % 3 else 0)
                 self.assertAlmostEqual(bar.get_x() + bar.get_width(), value)
-            labels = [t.get_text() for t in ax.texts if t.get_text()[0].isdigit()]
-            self.assertEqual(labels, [f"{v:.2f}" for v in expected])
+            self.assertEqual(
+                [t.get_text() for t in ax.texts if t.get_text()[0].isdigit()], labels
+            )
         backend = next(
             pair["steelix"]["backend"]
             for device, _, pair in results[0][1]

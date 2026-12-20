@@ -6,16 +6,16 @@ import tempfile
 import unittest
 from copy import deepcopy
 from pathlib import Path
+from statistics import median
 from unittest.mock import patch
 
-import batch_scaling
 from performance_gate import audit, matrix, outcome
 from performance_report import (
-    MODELS,
     STEM,
     backend_name,
     overview,
     percentile,
+    plots,
     publish,
     summarize,
     trial_row,
@@ -230,32 +230,126 @@ class ReportTests(unittest.TestCase):
                 self.assertIn("Warm result", axes[2].get_title(loc="left"))
                 self.assertNotEqual(axes[1].get_xlim(), axes[2].get_xlim())
 
-    def test_scaling_bars(self):
+    def test_trial_ranges_and_gains(self):
         from matplotlib.figure import Figure
 
         results = [
             (m, summarize(m, list(map(trial_row, m["trials"]))))
             for m in self.raw["models"]
         ]
-        for offset, batch in enumerate((4, 8), 1):
-            with patch.object(Figure, "savefig", autospec=True) as save:
-                batch_scaling.chart(
-                    batch_scaling.suite_scaling(results, MODELS, batch),
-                    batch,
-                    "WGPU (Vulkan)",
-                    None,
+        with patch.object(Figure, "savefig", autospec=True) as save:
+            overview(results, None)
+        for ax, backend in zip(
+            save.call_args.args[0].axes, ("cpu", "wgpu"), strict=True
+        ):
+            labels = []
+            for model, _ in results:
+                for batch in (1, 4, 8):
+                    rates = {}
+                    for rt in ("steelix", "ort"):
+                        values = [
+                            batch * len(t["latency_ns"]) * 1e9 / t["elapsed_ns"]
+                            for t in model["trials"]
+                            if t["mode"] == "timing"
+                            and t["backend"] == backend
+                            and t["batch"] == batch
+                            and t["runtime"] == rt
+                        ]
+                        rates[rt] = median(values)
+                        labels.append(f"{min(values):.1f}–{max(values):.1f}")
+                    labels.append(f"{rates['steelix'] / rates['ort'] - 1:+.1%}")
+            self.assertCountEqual(
+                [
+                    t.get_text()
+                    for t in ax.texts
+                    if "–" in t.get_text() or "%" in t.get_text()
+                ],
+                labels,
+            )
+
+    def test_detail_charts_keep_all_measurements(self):
+        from matplotlib.figure import Figure
+
+        results = [
+            (m, summarize(m, list(map(trial_row, m["trials"]))))
+            for m in self.raw["models"]
+        ]
+        with patch.object(Figure, "savefig", autospec=True) as save:
+            plots(results, Path("."))
+        charts = {path.stem: fig for (fig, path), _ in save.call_args_list}
+        for metric, fields in [
+            ("memory", ("ram", "vram")),
+            (
+                "allocations",
+                tuple(
+                    f"rust_{k}_per_call"
+                    for k in (
+                        "allocations",
+                        "reallocations",
+                        "deallocations",
+                        "bytes_allocated",
+                    )
+                ),
+            ),
+            (
+                "arena",
+                ("ort_cpu_NumAllocs_per_call", "ort_cpu_NumArenaExtensions_per_call"),
+            ),
+            ("accuracy", ("max_error", "max_mean", "outside")),
+        ]:
+            chart = charts[f"performance-{metric}"]
+            axes = iter(chart.axes)
+            for field in fields:
+                values = []
+                for model, groups in results:
+                    for device, batch, pair in groups:
+                        for rt, row in pair.items():
+                            if metric == "arena" and rt != "ort":
+                                continue
+                            if metric == "memory":
+                                values.append(row[field])
+                            elif metric == "accuracy":
+                                (outputs,) = [
+                                    c["outputs"]
+                                    for c in model["checks"]
+                                    if c["backend"]
+                                    == ("cpu" if device == "CPU" else "wgpu")
+                                    and c["batch"] == batch
+                                    and c["runtime"] == rt
+                                ]
+                                values.append(
+                                    {
+                                        "max_error": max(o["max_abs"] for o in outputs),
+                                        "max_mean": max(o["mean_abs"] for o in outputs),
+                                        "outside": sum(
+                                            o["outside_tolerance"] for o in outputs
+                                        ),
+                                    }[field]
+                                )
+                            else:
+                                values.append(row["alloc"].get(field))
+                if all(v == 0 for v in values):
+                    label = {
+                        "outside": "values outside tolerance",
+                        "rust_reallocations_per_call": "resizes",
+                        "ort_cpu_NumArenaExtensions_per_call": "expansions",
+                    }[field]
+                    self.assertTrue(
+                        any(
+                            f"0 {label} in every case" in t.get_text()
+                            for t in chart.texts
+                        )
+                    )
+                    continue
+                ax = next(axes)
+                self.assertEqual(
+                    [bar.get_width() for bar in ax.patches],
+                    [v for v in values if v is not None],
                 )
-            axes = save.call_args.args[0].axes
-            self.assertEqual(axes[0].get_xlim(), axes[1].get_xlim())
-            self.assertEqual(axes[0].get_xlim()[0], 0)
-            for ax, idx in zip(axes, (0, 3), strict=True):
-                expected = [
-                    groups[idx + offset][2][rt]["samples_per_second"]
-                    / groups[idx][2][rt]["samples_per_second"]
-                    for _, groups in results
-                    for rt in ("steelix", "ort")
-                ]
-                self.assertEqual([bar.get_width() for bar in ax.patches], expected)
+                self.assertEqual(
+                    sum(t.get_text() == "—" for t in ax.texts), values.count(None)
+                )
+            self.assertIsNone(next(axes, None))
 
     def test_regeneration(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -267,40 +361,37 @@ class ReportTests(unittest.TestCase):
                     (DOCS / file).read_text(encoding="utf-8"),
                     (out / file).read_text(encoding="utf-8"),
                 )
+            self.assertEqual(json.loads((out / f"{STEM}.json").read_bytes()), self.raw)
             with (out / f"{STEM}.csv").open(encoding="utf-8") as file:
-                self.assertEqual(len(list(csv.DictReader(file))), len(self.trials))
+                rows = list(csv.DictReader(file))
+            for row, trial in zip(rows, self.trials, strict=True):
+                self.assertEqual(
+                    {k: v for k, v in row.items() if v},
+                    {k: str(v) for k, v in trial_row(trial).items() if v is not None},
+                )
             report = (out / f"{STEM}.md").read_text(encoding="utf-8")
-            for metric in (
-                "throughput",
-                "latency",
-                "startup",
-                "memory",
-                "allocations",
-                "arena",
-                "accuracy",
-            ):
-                for *_, stem in MODELS.values():
-                    name = f"assets/{stem}-{metric}.png"
-                    self.assertIn(f"]({name})", report)
-                    self.assertTrue((out / name).is_file())
-                    self.assertTrue((DOCS / name).is_file())
-            self.assertTrue((out / "assets/performance-overview.png").is_file())
-            self.assertIn("assets/performance-overview.png", report)
-            self.assertIn("assets/performance-batching-8.png", report)
-            self.assertTrue((out / "assets/performance-batching-8.png").is_file())
-            self.assertIn("assets/performance-batching.png", report)
-            self.assertTrue((out / "assets/performance-batching.png").is_file())
-            self.assertIn("assets/performance-by-metric.png", report)
-            self.assertTrue((out / "assets/performance-by-metric.png").is_file())
-            self.assertIn(
-                "assets/performance-load-times.png", report.split("<details>")[0]
-            )
-            self.assertTrue((out / "assets/performance-load-times.png").is_file())
-            self.assertIn(
-                "assets/performance-latency.png", report.split("<details>")[0]
-            )
-            self.assertTrue((out / "assets/performance-latency.png").is_file())
-            self.assertTrue((DOCS / "assets/performance-latency.png").is_file())
-            self.assertTrue((DOCS / "assets/performance-load-times.png").is_file())
+            expected = {
+                f"performance-{metric}.png"
+                for metric in (
+                    "overview",
+                    "load-times",
+                    "latency",
+                    "batching",
+                    "by-metric",
+                    "memory",
+                    "allocations",
+                    "arena",
+                    "accuracy",
+                )
+            }
+            self.assertEqual({p.name for p in (out / "assets").glob("*.png")}, expected)
+            for name in expected:
+                self.assertEqual(report.count(f"](assets/{name})"), 1)
+                self.assertTrue((DOCS / "assets" / name).is_file())
+            for metric in ("overview", "load-times", "latency", "batching"):
+                self.assertIn(
+                    f"assets/performance-{metric}.png", report.split("<details>")[0]
+                )
+            self.assertIn("[ONNX case study](hub.md)", report)
             readme = (DOCS.parent / "README.md").read_text(encoding="utf-8")
             self.assertIn("docs/assets/performance-overview.png", readme)

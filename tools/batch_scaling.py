@@ -1,6 +1,6 @@
 """Show the gain from batching independently of absolute throughput."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 
 @dataclass(frozen=True)
@@ -10,6 +10,7 @@ class Scaling:
     wgpu: tuple[float | None, float | None]
     hybrid: bool
     sequential: tuple[str, ...] = ()
+    baseline_sequential: tuple[str, ...] = ()
 
 
 def suite_scaling(results, models, batch):
@@ -60,6 +61,16 @@ def hub_scaling(records):
         )
 
 
+def suite_chart(results, models, api, path):
+    rows = []
+    for group in zip(
+        *(suite_scaling(results, models, batch) for batch in (4, 8)), strict=True
+    ):
+        for batch, case in zip((4, 8), group, strict=True):
+            rows.append(replace(case, model=f"{case.model}   ·   B{batch}"))
+    chart(rows, None, api, path)
+
+
 def chart(rows, batch, api, path):
     from matplotlib import pyplot as plt
     from matplotlib.patches import Patch
@@ -68,7 +79,7 @@ def chart(rows, batch, api, path):
     rows = list(rows)
     ink, muted = "#172633", "#435568"
     colors = ("#33DA72", "#5754A5")
-    height = 2.3 + len(rows) * (0.65 if len(rows) > 5 else 0.94)
+    height = 2.3 + len(rows) * (0.65 if len(rows) > 6 else 0.86)
     fig, axes = plt.subplots(1, 2, figsize=(13, height), sharex=True)
     fig.subplots_adjust(
         left=0.235, right=0.97, top=1 - 1.42 / height, bottom=0.81 / height, wspace=0.14
@@ -76,7 +87,9 @@ def chart(rows, batch, api, path):
     fig.text(
         0.014,
         1 - 0.10 / height,
-        f"Batch 1 → {batch}   ·   Throughput gain",
+        f"Batch 1 → {batch}   ·   Throughput gain"
+        if batch
+        else "Throughput gain   ·   Batch 4 and 8 vs batch 1",
         size=18,
         weight="bold",
         va="top",
@@ -128,7 +141,7 @@ def chart(rows, batch, api, path):
                     weight="bold",
                     color=ink,
                 )
-            if i:
+            if i and (batch or not i % 2):
                 ax.axhline(i - 0.5, color="#d8e0e5", lw=0.8)
             for value, dy, color in zip(
                 getattr(row, device), (-0.18, 0.18), colors, strict=True
@@ -140,8 +153,8 @@ def chart(rows, batch, api, path):
                 largest = max(largest, value)
                 ax.barh(y, value, height=0.30, color=color)
                 suffix = " ‡" if device == "wgpu" and dy > 0 and row.hybrid else ""
-                if dy < 0 and device in row.sequential:
-                    suffix = " †"
+                if device in (row.sequential if dy < 0 else row.baseline_sequential):
+                    suffix += " †"
                 ax.annotate(
                     f"{value:.2f}×{suffix}",
                     (value, y),
@@ -158,8 +171,8 @@ def chart(rows, batch, api, path):
         0.10 / height,
         "‡ ONNX Runtime WebGPU + CPU   ·   Compare absolute speed separately."
         + (
-            "   ·   † Steelix processes inputs one at a time."
-            if any(r.sequential for r in rows)
+            "   ·   † Two single calls."
+            if any(r.sequential or r.baseline_sequential for r in rows)
             else ""
         ),
         size=10,
