@@ -6,6 +6,7 @@ publish = false
 
 [features]
 allocations = ["dep:stats_alloc"]
+heap = ["allocations"]
 
 [dependencies]
 steelix = { path = "../.." }

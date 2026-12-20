@@ -7,6 +7,8 @@ use std::{
     time::Instant,
 };
 
+#[cfg(msvc_heap)]
+pub mod heap;
 #[cfg(windows)]
 mod memory;
 #[cfg(feature = "allocations")]
@@ -71,6 +73,8 @@ fn read_input(dir: &Path) -> Result<(Vec<usize>, Input)> {
 }
 
 pub struct Case {
+    #[cfg(msvc_heap)]
+    heap: heap::Probe,
     pub dir: PathBuf,
     pub gpu: bool,
     pub threads: usize,
@@ -86,7 +90,7 @@ impl Case {
         fs::write(self.dir.join(format!("out{i}.bin")), bytes)?;
         Ok(())
     }
-    pub fn read() -> Result<(Self, Input)> {
+    pub fn read(#[cfg(msvc_heap)] heap: heap::Probe) -> Result<(Self, Input)> {
         let a: Vec<_> = std::env::args().skip(1).collect();
         if a.len() != 5 {
             return Err(
@@ -111,6 +115,8 @@ impl Case {
         #[cfg(windows)]
         let memory = (a[4] == "memory").then(|| memory::Monitor::start(gpu));
         let case = Self {
+            #[cfg(msvc_heap)]
+            heap,
             dir,
             gpu,
             threads,
@@ -140,6 +146,8 @@ impl Case {
         let before = _native();
         #[cfg(feature = "allocations")]
         let region = stats_alloc::Region::new(ALLOC);
+        #[cfg(msvc_heap)]
+        let heap_base = heap::snapshot();
         let begin = Instant::now();
         for _ in 0..self.runs {
             let now = Instant::now();
@@ -147,6 +155,8 @@ impl Case {
             times.push(now.elapsed().as_nanos() as u64);
         }
         let elapsed = begin.elapsed().as_nanos();
+        #[cfg(msvc_heap)]
+        let observed = heap::delta(heap_base);
         #[cfg(feature = "allocations")]
         let stats = region.change();
         #[cfg(windows)]
@@ -159,6 +169,17 @@ impl Case {
           "native_before":before,"native_after":_native()});
         #[cfg(not(feature = "allocations"))]
         let allocations = Value::Null;
+        #[cfg(msvc_heap)]
+        let allocations = {
+            let mut counters = allocations;
+            counters["heap"] = json!({
+                "controls": self.heap.controls, "module": self.heap.module, "requests": observed[0],
+                "frees": observed[1], "bytes": observed[2], "runs": self.runs,
+                "rust_requests": stats.allocations + stats.reallocations,
+                "rust_frees": stats.deallocations + stats.reallocations
+            });
+            counters
+        };
         println!(
             "{}",
             json!({"device":device,"load_ns":load_ns,"load_first_ns":load_first,

@@ -9,6 +9,7 @@ from datetime import UTC, datetime
 from hashlib import sha256
 from pathlib import Path
 
+import heap_counts
 from study import (
     GEMMA,
     GEMMA_DIR,
@@ -41,8 +42,19 @@ def command(*args):
 def build():
     suffix = ".exe" if os.name == "nt" else ""
     binaries = {}
-    for mode in ("allocations", "timing"):
-        flags = ["--features", "allocations"] if mode == "allocations" else []
+    dll = heap_counts.runtime()
+    # Leave the uninstrumented executables in place for the larger study.
+    modes = ["allocations", "timing"]
+    if dll:
+        modes.insert(0, "heap")
+        binaries["msvc", "asan"] = dll
+    else:
+        print("MSVC AddressSanitizer unavailable. Windows heap counts will be missing.")
+    for mode in modes:
+        flags = [] if mode == "timing" else ["--features", mode]
+        env = os.environ.copy()
+        if mode == "heap":
+            env["STEELIX_ASAN_LIB"] = str(heap_counts.library_dir(dll))
         subprocess.run(
             [
                 "cargo",
@@ -57,6 +69,7 @@ def build():
                 *flags,
             ],
             cwd=ROOT,
+            env=env,
             check=True,
         )
         for runtime in RUNTIMES:
@@ -248,8 +261,13 @@ def prepare(model, args):
     return sources, expected, [out.name for out in ref.get_outputs()]
 
 
-def launch(model, binary, batch, backend, mode, runs, save=False):
+def launch(model, binary, batch, backend, mode, runs, save=False, *, asan=None):
     env = os.environ.copy()
+    if asan:
+        env["PATH"] = str(asan.parent) + os.pathsep + env["PATH"]
+        # The heap pass counts requests. Stack traces would dominate its cost.
+        env["ASAN_OPTIONS"] = "malloc_context_size=1"
+        env.pop("ASAN_WIN_CONTINUE_ON_INTERCEPTION_FAILURE", None)
     # Isolate test shader caches from a full desktop driver cache. Both
     # runners inherit this path, including the accuracy pass that primes it.
     shader_cache = CACHE / "shader-cache"
@@ -461,6 +479,37 @@ def measure(model, args, binaries):
                         and record["device"] != data["host"][runtime + "_gpu"]
                     ):
                         raise ValueError("Selected GPU changed during the comparison")
+                    if mode == "allocations" and ("msvc", "asan") in binaries:
+                        # Keep Rust and provider pool counts from the regular build.
+                        # ASan uses a different heap and is run in its own process.
+                        sample, build_id = launch(
+                            model,
+                            binaries[runtime, "heap"],
+                            batch,
+                            backend,
+                            mode,
+                            runs,
+                            asan=binaries["msvc", "asan"],
+                        )
+                        if (
+                            build_id != version
+                            or sample["device"] != record["device"]
+                            or sample["cpu_fallback_allowed"]
+                            != record["cpu_fallback_allowed"]
+                        ):
+                            raise ValueError(
+                                "Windows heap pass changed provider or device"
+                            )
+                        counts = sample["allocation_counters"]["heap"]
+                        # Windows may resolve a DLL from the executable directory
+                        # before searching PATH. Publish only the hash, never a user path.
+                        dll = Path(counts.pop("module"))
+                        counts["runtime_sha256"] = sha256(dll.read_bytes()).hexdigest()
+                        if counts["runtime_sha256"] != data["binaries"]["msvc-asan"]:
+                            raise ValueError("Unexpected ASan library loaded")
+                        counts["collector"] = heap_counts.COLLECTOR
+                        heap_counts.counts(counts, runs)
+                        record["allocation_counters"]["heap"] = counts
                     record.update(
                         model=model,
                         runtime=runtime,

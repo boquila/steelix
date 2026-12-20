@@ -3,7 +3,13 @@ use steelix::{Session, cpu::Cpu, inputs, session::SessionInputs, value::TensorRe
 use steelix_benchmark::{Case, Input, Result};
 
 fn main() -> Result<()> {
-    let (case, input) = Case::read()?;
+    let (case, input) = Case::read(
+        #[cfg(msvc_heap)]
+        // SAFETY: first action on the main thread, before starting workers.
+        unsafe {
+            steelix_benchmark::heap::install()?
+        },
+    )?;
     let shape = case.shape.clone();
     match &input {
         Input::Float(data) => benchmark(case, false, || {

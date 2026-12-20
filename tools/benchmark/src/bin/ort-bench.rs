@@ -95,7 +95,13 @@ fn arena_counters(session: &Session, gpu: bool) -> impl Fn() -> serde_json::Valu
     move || serde_json::json!({"cpu":cpu.as_ref().and_then(stats),"webgpu":webgpu.as_ref().and_then(stats)})
 }
 fn main() -> Result<()> {
-    let (case, input) = Case::read()?;
+    let (case, input) = Case::read(
+        #[cfg(msvc_heap)]
+        // SAFETY: first action on the main thread, before starting workers.
+        unsafe {
+            steelix_benchmark::heap::install()?
+        },
+    )?;
     let mut shape = case.shape.clone();
     let sequential = std::env::var_os("ORT_SEQUENTIAL").is_some();
     if sequential {
