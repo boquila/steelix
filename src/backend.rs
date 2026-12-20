@@ -47,7 +47,27 @@ pub trait Executable: Send {
     fn device_name(&self) -> &str {
         std::any::type_name::<Self>()
     }
+    /// Write every output in ONNX order into the supplied FP32 buffers
+    /// using [Tensor::as_mut_slice].
     fn run(&mut self, input: &[f32], outputs: &mut [Tensor]) -> Result<()>;
+
+    /// A backend owning host-readable results can opt out of session
+    /// scratch buffers. [Self::run_borrowed] must then also accept an
+    /// empty output slice. [Self::run] must still support caller buffers.
+    fn lends_outputs(&self) -> bool {
+        false
+    }
+
+    /// Return every tensor in ONNX order and shape, readable until the
+    /// next call. The default lends the buffers filled by [Self::run].
+    fn run_borrowed<'a>(
+        &'a mut self,
+        input: &[f32],
+        outputs: &'a mut [Tensor],
+    ) -> Result<&'a [Tensor]> {
+        self.run(input, outputs)?;
+        Ok(outputs)
+    }
 }
 
 #[derive(Clone)]

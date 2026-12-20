@@ -151,7 +151,6 @@ fn rotated_heads_on_wgpu() {
         let eval = |mut exec: Box<dyn Executable>| {
             let mut out = Tensor {
                 typed: Default::default(),
-                name: "out".into(),
                 shape: shape.clone(),
                 data: vec![f32::NAN; x.len()],
             };
@@ -372,7 +371,6 @@ fn check(op: Op, inputs: &[&[f32]], expected: &[f32]) {
     let mut runner = Wgpu.compile_imported(ImportedPlan(plan)).unwrap();
     let mut out = [Tensor {
         typed: Default::default(),
-        name: "out".into(),
         shape: vec![len],
         data: vec![0.; len],
     }];
@@ -1016,7 +1014,6 @@ fn channel_gate_on_wgpu() {
         let constant = |i: usize| p.slots[i].initial.as_deref().unwrap();
         let mut out = Tensor {
             typed: Default::default(),
-            name: "result".into(),
             shape: p.output_shapes[0].clone(),
             data: vec![f32::NAN; 105 * n],
         };
@@ -1212,7 +1209,6 @@ fn row_compaction_on_wgpu() {
             (0..4)
                 .map(|_| Tensor {
                     typed: Default::default(),
-                    name: "test".into(),
                     shape: vec![384, 384],
                     data: vec![0.; x.len()],
                 })
@@ -1270,7 +1266,6 @@ fn row_compaction_distinguishes_signed_zero_on_wgpu() {
     let mut exec = Wgpu::portable(&p, &commands, adapter, device, queue).unwrap();
     let mut out = Tensor {
         typed: Default::default(),
-        name: "index".into(),
         shape: vec![len],
         data: vec![0.; len],
     };
@@ -1369,7 +1364,6 @@ fn normalized_heads_on_wgpu() {
     let eval = |mut runner: Box<dyn Executable>| {
         let mut out = Tensor {
             typed: Default::default(),
-            name: "output".into(),
             shape: vec![2, 17, 3, 256],
             data: vec![f32::NAN; x.len()],
         };

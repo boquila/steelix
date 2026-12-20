@@ -211,7 +211,16 @@ impl SessionBuilder {
         let exec = self
             .backend
             .compile_imported(crate::backend::ImportedPlan(plan))?;
-        let values = outputs.iter().map(Tensor::buffer).collect();
+        // Converting an integer or boolean result requires writable scratch.
+        let values = if exec.lends_outputs()
+            && outputs
+                .iter()
+                .all(|o| o.element_type() == ElementType::Float32)
+        {
+            Vec::new()
+        } else {
+            outputs.iter().map(Tensor::buffer).collect()
+        };
         Ok(Session {
             inputs,
             packed,
@@ -247,6 +256,17 @@ impl Session {
         &self.outputs
     }
     /// Run positional or named feeds. Input data is borrowed for this call.
+    /// The output borrows the session. Copy any values needed after the next run.
+    ///
+    /// ```compile_fail,E0499
+    /// # use steelix::{Session, TensorRef, Result, inputs};
+    /// # fn overwrite(session: &mut Session, x: &[f32]) -> Result<()> {
+    /// let first = session.run(inputs![TensorRef::from_slice([1], x)?])?;
+    /// let view = first[0].as_slice();
+    /// session.run(inputs![TensorRef::from_slice([1], x)?])?;
+    /// println!("{view:?}");
+    /// # Ok(()) }
+    /// ```
     pub fn run<'a>(&mut self, values: impl SessionInputs<'a>) -> Result<SessionOutputs<'_>> {
         let feeds = values.as_feeds();
         ensure!(
@@ -278,8 +298,12 @@ impl Session {
             }
             &self.packed
         };
-        self.exec.run(data, &mut self.values)?;
-        Ok(SessionOutputs(&self.values))
+        let values = self.exec.run_borrowed(data, &mut self.values)?;
+        ensure!(
+            values.len() == self.outputs.len(),
+            "backend returned an unexpected number of outputs"
+        );
+        Ok(SessionOutputs(values, &self.outputs))
     }
 }
 
@@ -353,7 +377,7 @@ fn pack(
     Ok(())
 }
 
-pub struct SessionOutputs<'a>(&'a [Tensor]);
+pub struct SessionOutputs<'a>(&'a [Tensor], &'a [Outlet]);
 impl SessionOutputs<'_> {
     pub fn len(&self) -> usize {
         self.0.len()
@@ -362,7 +386,7 @@ impl SessionOutputs<'_> {
         self.0.is_empty()
     }
     pub fn keys(&self) -> impl ExactSizeIterator<Item = &str> {
-        self.0.iter().map(|t| t.name.as_str())
+        self.1.iter().map(Outlet::name)
     }
     pub fn values(&self) -> std::slice::Iter<'_, Tensor> {
         self.0.iter()
@@ -371,10 +395,13 @@ impl SessionOutputs<'_> {
         self.get(key).is_some()
     }
     pub fn get(&self, key: &str) -> Option<&Tensor> {
-        self.0.iter().find(|t| t.name == key)
+        self.1
+            .iter()
+            .position(|o| o.name() == key)
+            .and_then(|i| self.0.get(i))
     }
     pub fn iter(&self) -> impl Iterator<Item = (&str, &Tensor)> {
-        self.0.iter().map(|t| (t.name.as_str(), t))
+        self.keys().zip(self.values())
     }
 }
 impl Index<usize> for SessionOutputs<'_> {
@@ -398,10 +425,15 @@ impl Executable for Independent {
     fn run(&mut self, input: &[f32], outputs: &mut [Tensor]) -> Result<()> {
         let width = self.0.inputs[0].shape().iter().product();
         for (i, sample) in input.chunks_exact(width).enumerate() {
-            self.0.exec.run(sample, &mut self.0.values)?;
-            for (dst, src) in outputs.iter_mut().zip(&self.0.values) {
-                let n = src.data.len();
-                dst.data[i * n..(i + 1) * n].copy_from_slice(&src.data);
+            let values = self.0.exec.run_borrowed(sample, &mut self.0.values)?;
+            ensure!(
+                values.len() == outputs.len(),
+                "backend returned an unexpected number of outputs"
+            );
+            for (dst, src) in outputs.iter_mut().zip(values) {
+                let src = src.as_slice();
+                let n = src.len();
+                dst.data[i * n..(i + 1) * n].copy_from_slice(src);
             }
         }
         Ok(())

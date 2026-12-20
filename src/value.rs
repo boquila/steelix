@@ -1,6 +1,7 @@
 use crate::Result;
 use anyhow::ensure;
 use ndarray::{ArrayView, ArrayViewD, Dimension};
+use std::{ops::Range, sync::Arc};
 
 pub(crate) enum InputData<'a> {
     Float(&'a [f32]),
@@ -86,10 +87,13 @@ pub(crate) enum OutputData {
     Int32(Vec<i32>),
     Int64(Vec<i64>),
     Bool(Vec<bool>),
+    Shared(
+        Arc<dyn AsRef<[f32]> + Send + Sync + std::panic::RefUnwindSafe>,
+        Range<usize>,
+    ),
 }
 
 pub struct Tensor {
-    pub(crate) name: String,
     pub(crate) shape: Vec<usize>,
     pub(crate) data: Vec<f32>,
     pub(crate) typed: OutputData,
@@ -97,11 +101,34 @@ pub struct Tensor {
 impl Tensor {
     pub(crate) fn buffer(outlet: &Outlet) -> Self {
         Self {
-            name: outlet.name.clone(),
             shape: outlet.shape().to_vec(),
             data: vec![0.; outlet.shape().iter().product()],
             typed: OutputData::Float,
         }
+    }
+
+    // Only the owning backend constructs these tensors. Users can
+    // borrow a view, never take ownership of its mapping.
+    #[cfg_attr(
+        not(all(feature = "wgpu", any(target_os = "linux", target_os = "windows"))),
+        allow(dead_code)
+    )]
+    pub(crate) fn from_shared(
+        shape: Vec<usize>,
+        storage: Arc<dyn AsRef<[f32]> + Send + Sync + std::panic::RefUnwindSafe>,
+        offset: usize,
+    ) -> Result<Self> {
+        let n = shape
+            .iter()
+            .try_fold(1usize, |x, &v| x.checked_mul(v))
+            .and_then(|n| offset.checked_add(n))
+            .filter(|&end| end <= storage.as_ref().as_ref().len())
+            .ok_or_else(|| anyhow::anyhow!("invalid shared tensor range"))?;
+        Ok(Self {
+            shape,
+            data: Vec::new(),
+            typed: OutputData::Shared(storage, offset..n),
+        })
     }
 
     pub(crate) fn prepare(&mut self, ty: ElementType) {
@@ -137,6 +164,7 @@ impl Tensor {
                 }
             }
             OutputData::Float => {}
+            OutputData::Shared(..) => unreachable!("session-owned scratch expected"),
         }
         Ok(())
     }
@@ -152,14 +180,22 @@ impl Tensor {
             OutputData::Int64(v) => v.resize(n, 0),
             OutputData::Bool(v) => v.resize(n, false),
             OutputData::Float => {}
+            OutputData::Shared(..) => unreachable!("session-owned scratch expected"),
         }
     }
 
     /// Backend FP32 values. For declared ONNX types, use try_extract_tensor.
     pub fn as_slice(&self) -> &[f32] {
-        &self.data
+        match &self.typed {
+            OutputData::Shared(storage, range) => &storage.as_ref().as_ref()[range.clone()],
+            _ => &self.data,
+        }
     }
     pub fn as_mut_slice(&mut self) -> &mut [f32] {
+        if matches!(&self.typed, OutputData::Shared(..)) {
+            self.data = self.as_slice().to_vec();
+            self.typed = OutputData::Float;
+        }
         &mut self.data
     }
     pub fn shape(&self) -> &[usize] {
@@ -181,10 +217,10 @@ pub trait Element: Sized {
 impl Element for f32 {
     fn view(tensor: &Tensor) -> Result<&[Self]> {
         ensure!(
-            matches!(tensor.typed, OutputData::Float),
+            matches!(tensor.typed, OutputData::Float | OutputData::Shared(..)),
             "expected FP32 output"
         );
-        Ok(&tensor.data)
+        Ok(tensor.as_slice())
     }
 }
 macro_rules! element {

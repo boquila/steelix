@@ -1,7 +1,7 @@
 //! Opt-in support for a short final batch of independent samples.
 use super::{Session, SessionInputs, SessionOutputs};
 use crate::{
-    Result, TensorRef,
+    Result,
     value::{ElementType, InputData},
 };
 use anyhow::{bail, ensure};
@@ -19,7 +19,7 @@ impl Session {
     /// The caller must ensure samples are independent. The model still sees
     /// a full batch. A reduction across samples, for example, would include
     /// the repeated rows. Only one FP32 input is supported.
-    pub fn into_padded_batches(self) -> Result<PaddedSession> {
+    pub fn into_padded_batches(mut self) -> Result<PaddedSession> {
         let [input] = self.inputs.as_slice() else {
             bail!("padding requires one FP32 input")
         };
@@ -37,6 +37,13 @@ impl Session {
             "input and outputs must share a leading batch dimension"
         );
         let scratch = Vec::with_capacity(shape.iter().product());
+        if self.values.is_empty() {
+            self.values = self
+                .outputs
+                .iter()
+                .map(crate::value::Tensor::buffer)
+                .collect();
+        }
         Ok(PaddedSession {
             inner: self,
             scratch,
@@ -52,7 +59,11 @@ impl PaddedSession {
 
     /// Return to strict, full-batch execution.
     pub fn into_session(mut self) -> Session {
-        self.restore();
+        if self.inner.exec.lends_outputs() {
+            self.inner.values = Vec::new();
+        } else {
+            self.restore();
+        }
         self.inner
     }
 
@@ -100,11 +111,16 @@ impl PaddedSession {
         for _ in *rows..shape[0] {
             self.scratch.extend_from_slice(last);
         }
-        let padded = TensorRef::from_slice(shape, &self.scratch)?;
-        self.inner.run((*name, padded))?;
+        ensure!(
+            name.is_none_or(|n| n == self.inner.inputs[0].name()),
+            "unexpected input name"
+        );
+        // Short batches resize their owned buffers. Full batches can
+        // still borrow device readback memory through Session::run.
+        self.inner.exec.run(&self.scratch, &mut self.inner.values)?;
         for tensor in &mut self.inner.values {
             tensor.resize_batch(*rows);
         }
-        Ok(SessionOutputs(&self.inner.values))
+        Ok(SessionOutputs(&self.inner.values, &self.inner.outputs))
     }
 }

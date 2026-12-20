@@ -1149,7 +1149,6 @@ fn output_bindings_reverse_on_unwind() {
     let mut slots = vec![vec![1.], vec![2.]];
     let mut tensors = [Tensor {
         typed: Default::default(),
-        name: String::new(),
         shape: vec![1],
         data: vec![3.],
     }];

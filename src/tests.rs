@@ -2,6 +2,7 @@ use crate::{Session, backend::Backend, cpu::Cpu, onnx::*, value::TensorRef};
 use ndarray::{Array4, array};
 use prost::Message;
 
+mod borrowed;
 mod feeds;
 mod sequence;
 mod typed;
@@ -300,7 +301,6 @@ fn custom_conv_activations_and_dynamic_weights() {
             let mut runner = Cpu::default().compile_owned(plan).unwrap();
             let mut output = [crate::value::Tensor {
                 typed: Default::default(),
-                name: "out".into(),
                 shape: vec![1, 25, 1, 1],
                 data: vec![0.; 25],
             }];
@@ -2028,9 +2028,8 @@ fn shared_convolution_weights_are_packed_once() {
     let shared = steps.next().unwrap().src[1];
     steps.next().unwrap().src[1] = shared;
     let mut runner = Cpu::default().compile_owned(plan).unwrap();
-    let mut results = ["a", "b"].map(|name| crate::value::Tensor {
+    let mut results = std::array::from_fn::<_, 2, _>(|_| crate::value::Tensor {
         typed: Default::default(),
-        name: name.into(),
         shape: vec![1, 64, 1, 1],
         data: vec![0.; 64],
     });

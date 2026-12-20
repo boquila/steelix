@@ -4,7 +4,7 @@
 use super::{Command, Executable, Plan, Result, Tensor};
 use anyhow::{Context, ensure};
 use ash::vk;
-use std::collections::HashMap;
+use std::{collections::HashMap, sync::Arc};
 use wgpu::{
     self as w, BufferUses as Uses,
     hal::{self, Device as _, api::Vulkan},
@@ -20,9 +20,28 @@ struct Staging {
     len: usize,
 }
 
-// SAFETY: the mapping belongs to the buffer and is accessed exclusively
-// by the owning runner between completed submissions.
+// SAFETY: the owning runner controls the mapping and never submits
+// work while the host is accessing it.
 unsafe impl Send for Staging {}
+
+// Shared, immutable host views are lent only after the queue fence.
+// They live inside Replay and never leave the exclusive runner. A new
+// submission or unmap requires the previous borrow to have ended.
+struct Readback(Staging);
+
+// SAFETY: this wrapper exposes only shared reads of a coherent mapping.
+// Neither the owner nor the owning Tensor can be cloned by the caller.
+unsafe impl Sync for Readback {}
+// A reader can only observe immutable bytes, even if a different reader panics.
+impl std::panic::RefUnwindSafe for Readback {}
+impl AsRef<[f32]> for Readback {
+    fn as_ref(&self) -> &[f32] {
+        let ptr = self.0.mapping.as_ref().unwrap().ptr.cast::<f32>();
+        // SAFETY: compile checks alignment and length. Staging owns this
+        // complete mapping and initializes it before constructing views.
+        unsafe { std::slice::from_raw_parts(ptr.as_ptr(), self.0.len / 4) }
+    }
+}
 
 impl Staging {
     fn new(device: &w::Device, len: usize, usage: Uses) -> Result<Self> {
@@ -59,8 +78,8 @@ impl Staging {
     }
 
     fn bytes(&mut self) -> &mut [u8] {
-        // SAFETY: both maps cover the entire allocation. Replay serializes
-        // host access and GPU access with a fence. No references escape run.
+        // SAFETY: the upload map covers the entire allocation. Replay
+        // serializes host access and device access with a fence.
         unsafe {
             std::slice::from_raw_parts_mut(self.mapping.as_ref().unwrap().ptr.as_ptr(), self.len)
         }
@@ -126,7 +145,8 @@ struct Replay {
     pipeline_layout: vk::PipelineLayout,
     pipelines: Vec<vk::Pipeline>,
     upload: Staging,
-    readback: Staging,
+    readback: Arc<Readback>,
+    views: Vec<Tensor>,
     sizes: Vec<usize>,
     _storage: w::Buffer,
     _queue: w::Queue,
@@ -229,6 +249,29 @@ pub(super) fn compile(
         return Ok(None);
     }
 
+    if !readback
+        .mapping
+        .as_ref()
+        .unwrap()
+        .ptr
+        .as_ptr()
+        .cast::<f32>()
+        .is_aligned()
+    {
+        return Ok(None);
+    }
+    let readback = Arc::new(Readback(readback));
+    let mut views = Vec::with_capacity(sizes.len());
+    let mut offset = 0;
+    for (shape, &size) in p.output_shapes.iter().zip(&sizes) {
+        views.push(Tensor::from_shared(
+            shape.clone(),
+            readback.clone(),
+            offset,
+        )?);
+        offset += size / 4;
+    }
+
     // One storage allocation with disjoint, aligned descriptor ranges.
     let oom = device.push_error_scope(w::ErrorFilter::OutOfMemory);
     let validation = device.push_error_scope(w::ErrorFilter::Validation);
@@ -279,6 +322,7 @@ pub(super) fn compile(
         pipelines: vec![],
         upload,
         readback,
+        views,
         sizes,
         _storage: storage,
         _queue: queue.clone(),
@@ -513,7 +557,7 @@ impl Replay {
                 d.cmd_copy_buffer(
                     cmd,
                     storage,
-                    self.readback.raw(),
+                    self.readback.0.raw(),
                     &[vk::BufferCopy::default()
                         .src_offset(ranges[id].offset)
                         .dst_offset(offset)
@@ -538,11 +582,8 @@ impl Replay {
 // the WGPU device. Never overwrite or destroy a pending allocation.
 struct Runner(Option<Box<Replay>>);
 
-impl Executable for Runner {
-    fn device_name(&self) -> &str {
-        self.0.as_ref().map_or("Vulkan unavailable", |r| &r.name)
-    }
-    fn run(&mut self, input: &[f32], outputs: &mut [Tensor]) -> Result<()> {
+impl Runner {
+    fn submit(&mut self, input: &[f32]) -> Result<&Replay> {
         let graph = self
             .0
             .as_mut()
@@ -569,11 +610,32 @@ impl Executable for Runner {
                 return Err(e.into());
             }
         }
-        let mut bytes = &graph.readback.bytes()[..];
-        for out in outputs {
-            let (head, rest) = bytes.split_at(out.data.len() * 4);
-            bytemuck::cast_slice_mut(&mut out.data).copy_from_slice(head);
-            bytes = rest;
+        Ok(self.0.as_deref().unwrap())
+    }
+}
+
+impl Executable for Runner {
+    fn device_name(&self) -> &str {
+        self.0.as_ref().map_or("Vulkan unavailable", |r| &r.name)
+    }
+    fn lends_outputs(&self) -> bool {
+        true
+    }
+    fn run_borrowed<'a>(&'a mut self, input: &[f32], _: &'a mut [Tensor]) -> Result<&'a [Tensor]> {
+        Ok(&self.submit(input)?.views)
+    }
+    fn run(&mut self, input: &[f32], outputs: &mut [Tensor]) -> Result<()> {
+        let graph = self.submit(input)?;
+        ensure!(
+            graph.views.len() == outputs.len(),
+            "incorrect number of output buffers"
+        );
+        for (src, dst) in graph.views.iter().zip(outputs) {
+            ensure!(
+                dst.as_mut_slice().len() == src.as_slice().len(),
+                "incorrect output buffer size"
+            );
+            dst.as_mut_slice().copy_from_slice(src.as_slice());
         }
         Ok(())
     }

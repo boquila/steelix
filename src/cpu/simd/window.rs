@@ -398,7 +398,6 @@ mod tests {
             let eval = |mut exec: Box<dyn Executable>| {
                 let mut out = Tensor {
                     typed: Default::default(),
-                    name: "output".into(),
                     shape: p.output_shapes[0].clone(),
                     data: vec![f32::NAN; x.len() / 3],
                 };
