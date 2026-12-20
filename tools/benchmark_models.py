@@ -167,7 +167,7 @@ def failed(row):
     return (
         "error" in row
         or not row.get("outputs")
-        or any(o["outside"] for o in row["outputs"])
+        or any(o["outside"] or o.get("threshold_crossings") for o in row["outputs"])
     )
 
 
@@ -279,7 +279,8 @@ def run(args, backend, batch, runtimes, photos=None):
     directory = (
         CACHE
         if args.models.resolve() == DIRECTORY / "models"
-        and (pinned_photos if photos else len(runtimes) > 1)
+        and len(runtimes) > 1
+        and (not photos or pinned_photos)
         else DIRECTORY / "custom"
     )
     work = directory / f"work-{backend}-{batch}"
@@ -289,7 +290,7 @@ def run(args, backend, batch, runtimes, photos=None):
     builds = {r: digest(exe) for r, exe in bins.items()}
     host = host_identity(BIN)
     paired = len(runtimes) > 1
-    repeats = REPEATS if paired else 1
+    repeats = REPEATS if paired and not photos else 1
     env = dict(os.environ, BENCH_WARMUP=str(1 if photos else args.warmup))
     shader_cache = BIN.parent / "shader-cache"
     shader_cache.mkdir(exist_ok=True, parents=True)
@@ -430,14 +431,10 @@ if __name__ == "__main__":
         if not args.only or PHOTO_MODELS.intersection(args.only):
             args.only = sorted(PHOTO_MODELS.intersection(args.only or PHOTO_MODELS))
             for backend in BACKENDS:
-                failures.extend(
-                    run(args, backend, 4, ("steelix",), DIRECTORY / "assets")
-                )
+                failures.extend(run(args, backend, 4, RUNTIMES, DIRECTORY / "assets"))
     else:
         if not args.backend:
             parser.error("Select cpu or wgpu")
-        if args.photos and args.runtime != "steelix":
-            parser.error("--photos compares Steelix to a single-sample ORT reference")
         runtimes = RUNTIMES if args.runtime == "pair" else (args.runtime,)
         failures = run(
             args, args.backend, 4 if args.photos else args.batch, runtimes, args.photos

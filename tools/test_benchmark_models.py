@@ -268,6 +268,32 @@ class RunTests(unittest.TestCase):
         self.assertEqual(self.pair(), [])
         self.assertEqual(len(self.calls), 10)
 
+    def test_photo_checks_compare_each_runtime_against_the_same_reference(self):
+        def measure(info, exe, work, env, save):
+            self.assertTrue(save)
+            self.assertEqual(info["runs"], 1)
+            info["trials"] = [{"latency_ns": [10]}]
+
+        def compare(folder, reference):
+            return [{"outside": 0, "threshold_crossings": int(folder.name == "ort")}]
+
+        with (
+            patch.object(bench, "verify_assets"),
+            patch.object(bench, "measure", measure),
+            patch.object(bench, "compare", compare),
+        ):
+            failures = bench.run(
+                self.args, "cpu", 4, bench.RUNTIMES, self.cache.parent / "assets"
+            )
+        self.assertEqual(failures, ["sample"])
+        self.reference.assert_called_once_with(
+            self.cache / "work-cpu-4", [2, 3], control=True
+        )
+        for rt in bench.RUNTIMES:
+            path = self.cache / f"{rt}-cpu-4-photos/sample.json"
+            case = json.loads(path.read_bytes())
+            self.assertEqual(bench.failed(case), rt == "ort")
+
     def test_custom_photos_cannot_replace_official_inputs(self):
         custom = self.cache.parent / "other"
         with (
