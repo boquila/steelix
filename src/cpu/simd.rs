@@ -553,6 +553,75 @@ pub(super) fn linear<const MAX: bool, const PANELS: usize>(
     weights: &[f32],
     dst: &mut [f32],
 ) {
+    project::<MAX, PANELS, false>([m, k, n], x, weights, dst, |z, _, _| z);
+}
+// Specialize just the final stores. The bias must follow the completed
+// reduction, and the optional scale and residual stay separate FP32 ops.
+#[target_feature(enable = "avx512f")]
+pub(super) fn projected<'a>(
+    op: post::Finish,
+    paired: bool,
+    dims: [usize; 3],
+    src: impl Fn(usize) -> &'a [f32],
+    dst: &mut [f32],
+) {
+    let n = dims[2];
+    let bias = &src(2)[..n];
+    let x = src(0);
+    let weights = src(1);
+    match op {
+        post::Finish::Gelu(kind) => {
+            store(dims, x, weights, dst, paired, |value, col, _| {
+                // SAFETY: store validates that every column vector is complete.
+                unsafe {
+                    let b = _mm512_loadu_ps(bias.as_ptr().add(col));
+                    map_vector(kind, _mm512_add_ps(value, b))
+                }
+            });
+        }
+        post::Finish::Residual(scaled) => {
+            let skip = &src(3)[..dst.len()];
+            let scale = scaled.then(|| &src(4)[..n]);
+            store(dims, x, weights, dst, paired, |value, col, i| {
+                // SAFETY: the three slices cover all complete store vectors.
+                unsafe {
+                    let mut y = _mm512_add_ps(value, _mm512_loadu_ps(bias.as_ptr().add(col)));
+                    if let Some(s) = scale {
+                        y = _mm512_mul_ps(y, _mm512_loadu_ps(s.as_ptr().add(col)));
+                    }
+                    _mm512_add_ps(y, _mm512_loadu_ps(skip.as_ptr().add(i)))
+                }
+            });
+        }
+    }
+}
+
+#[inline]
+#[target_feature(enable = "avx512f")]
+fn store(
+    dims: [usize; 3],
+    x: &[f32],
+    weights: &[f32],
+    dst: &mut [f32],
+    paired: bool,
+    finish: impl Fn(__m512, usize, usize) -> __m512 + Sync,
+) {
+    if paired {
+        project::<false, 2, true>(dims, x, weights, dst, finish);
+    } else {
+        project::<false, 0, true>(dims, x, weights, dst, finish);
+    }
+}
+
+#[target_feature(enable = "avx512f")]
+fn project<const MAX: bool, const PANELS: usize, const POST: bool>(
+    [m, k, n]: [usize; 3],
+    x: &[f32],
+    weights: &[f32],
+    dst: &mut [f32],
+    finish: impl Fn(__m512, usize, usize) -> __m512 + Sync,
+) {
+    assert!(!POST || (!MAX && n.is_multiple_of(32) && matches!(PANELS, 0 | 2)));
     assert!(
         m > 0
             && n > 0
@@ -569,7 +638,7 @@ pub(super) fn linear<const MAX: bool, const PANELS: usize>(
         // SAFETY: the checks above guarantee complete panels and output storage.
         unsafe {
             if PANELS == 2 {
-                projection::paired(m, k, n, x, weights, dst);
+                projection::paired(m, k, n, x, weights, dst, finish);
             } else {
                 projection::blocked::<PANELS>(m, k, n, x, weights, dst);
             }
@@ -624,7 +693,11 @@ pub(super) fn linear<const MAX: bool, const PANELS: usize>(
                     for (j, a) in acc.iter().take(rows).enumerate() {
                         for (v, &z) in a.iter().enumerate() {
                             let p = col + v * 16;
-                            if p < n {
+                            if POST {
+                                // All epilogues operate on complete panels.
+                                let index = (i + j) * n + p;
+                                _mm512_storeu_ps(out.ptr().add(index), finish(z, p, index));
+                            } else if p < n {
                                 let mask = ((1u32 << (n - p).min(16)) - 1) as u16;
                                 _mm512_mask_storeu_ps(out.ptr().add((i + j) * n + p), mask, z);
                             }
@@ -697,7 +770,6 @@ pub(super) fn map_rows<const BIASED: bool>(kind: Map, x: &[f32], bias: &[f32], d
             // SAFETY: each slice has exactly 16 elements. A biased row
             // has the same number of complete vectors as the bias.
             unsafe {
-                let f = _mm512_set1_ps;
                 let v = _mm512_loadu_ps(input.as_ptr());
                 let v = if BIASED {
                     let b = _mm512_loadu_ps(bias.as_ptr().add(i * 16));
@@ -705,49 +777,54 @@ pub(super) fn map_rows<const BIASED: bool>(kind: Map, x: &[f32], bias: &[f32], d
                 } else {
                     v
                 };
-                let y = if matches!(kind, Map::Exp) {
-                    exp(v)
-                } else if matches!(kind, Map::TanhGelu) {
-                    // (1 + tanh(a))/2 = sigmoid(2a).
-                    let cubic = _mm512_mul_ps(_mm512_mul_ps(v, v), v);
-                    let a = _mm512_fmadd_ps(f(0.044715), cubic, v);
-                    let e = exp(_mm512_mul_ps(f(-2. * 0.7978846), a));
-                    _mm512_div_ps(v, _mm512_add_ps(f(1.), e))
-                } else {
-                    // Abramowitz and Stegun 7.1.26, also used in the WGPU kernel.
-                    let a = if matches!(kind, Map::ErfGelu) {
-                        _mm512_div_ps(v, f(std::f32::consts::SQRT_2))
-                    } else if matches!(kind, Map::Gelu) {
-                        _mm512_mul_ps(v, f(std::f32::consts::FRAC_1_SQRT_2))
-                    } else {
-                        v
-                    };
-                    let t = _mm512_div_ps(
-                        f(1.),
-                        _mm512_fmadd_ps(f(0.3275911), _mm512_abs_ps(a), f(1.)),
-                    );
-                    let mut p = f(1.0614054);
-                    for c in [-1.4531521, 1.4214138, -0.28449672, 0.2548296] {
-                        p = _mm512_fmadd_ps(p, t, f(c));
-                    }
-                    let u = _mm512_fnmadd_ps(
-                        _mm512_mul_ps(p, t),
-                        exp(_mm512_fnmadd_ps(a, a, f(0.))),
-                        f(1.),
-                    );
-                    let e =
-                        _mm512_mask_sub_ps(u, _mm512_cmp_ps_mask::<_CMP_LT_OQ>(a, f(0.)), f(0.), u);
-                    if matches!(kind, Map::ErfGelu) {
-                        _mm512_mul_ps(_mm512_mul_ps(v, _mm512_add_ps(f(1.), e)), f(0.5))
-                    } else if matches!(kind, Map::Gelu) {
-                        _mm512_mul_ps(_mm512_mul_ps(v, f(0.5)), _mm512_add_ps(f(1.), e))
-                    } else {
-                        e
-                    }
-                };
-                _mm512_storeu_ps(out.as_mut_ptr(), y);
+                _mm512_storeu_ps(out.as_mut_ptr(), map_vector(kind, v));
             }
         })
+}
+
+#[inline]
+#[target_feature(enable = "avx512f")]
+fn map_vector(kind: Map, v: __m512) -> __m512 {
+    let f = _mm512_set1_ps;
+    if matches!(kind, Map::Exp) {
+        exp(v)
+    } else if matches!(kind, Map::TanhGelu) {
+        // (1 + tanh(a))/2 = sigmoid(2a).
+        let cubic = _mm512_mul_ps(_mm512_mul_ps(v, v), v);
+        let a = _mm512_fmadd_ps(f(0.044715), cubic, v);
+        let e = exp(_mm512_mul_ps(f(-2. * 0.7978846), a));
+        _mm512_div_ps(v, _mm512_add_ps(f(1.), e))
+    } else {
+        // Abramowitz and Stegun 7.1.26, also used in the WGPU kernel.
+        let a = if matches!(kind, Map::ErfGelu) {
+            _mm512_div_ps(v, f(std::f32::consts::SQRT_2))
+        } else if matches!(kind, Map::Gelu) {
+            _mm512_mul_ps(v, f(std::f32::consts::FRAC_1_SQRT_2))
+        } else {
+            v
+        };
+        let t = _mm512_div_ps(
+            f(1.),
+            _mm512_fmadd_ps(f(0.3275911), _mm512_abs_ps(a), f(1.)),
+        );
+        let mut p = f(1.0614054);
+        for c in [-1.4531521, 1.4214138, -0.28449672, 0.2548296] {
+            p = _mm512_fmadd_ps(p, t, f(c));
+        }
+        let u = _mm512_fnmadd_ps(
+            _mm512_mul_ps(p, t),
+            exp(_mm512_fnmadd_ps(a, a, f(0.))),
+            f(1.),
+        );
+        let e = _mm512_mask_sub_ps(u, _mm512_cmp_ps_mask::<_CMP_LT_OQ>(a, f(0.)), f(0.), u);
+        if matches!(kind, Map::ErfGelu) {
+            _mm512_mul_ps(_mm512_mul_ps(v, _mm512_add_ps(f(1.), e)), f(0.5))
+        } else if matches!(kind, Map::Gelu) {
+            _mm512_mul_ps(_mm512_mul_ps(v, f(0.5)), _mm512_add_ps(f(1.), e))
+        } else {
+            e
+        }
+    }
 }
 
 #[target_feature(enable = "avx512f")]

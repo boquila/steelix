@@ -58,6 +58,8 @@ enum Kernel {
         heads: usize,
     },
     #[cfg(target_arch = "x86_64")]
+    Projected(post::Finish, bool),
+    #[cfg(target_arch = "x86_64")]
     Blocked(usize),
     #[cfg(target_arch = "x86_64")]
     Repeated(usize),
@@ -126,6 +128,25 @@ fn fuse_residuals(graph: &mut Plan) {
     graph.steps = steps;
 }
 
+#[cfg(target_arch = "x86_64")]
+fn panels(m: usize, k: usize, n: usize, workers: usize) -> usize {
+    // Cache one strip of activations and weights per worker.
+    // Larger row counts need more traffic to reload partial sums.
+    if m >= 384 && k >= 768 && n >= 512 && n.is_multiple_of(64) && (n / 64).is_multiple_of(workers)
+    {
+        // Each worker owns a whole number of paired panels.
+        2
+    } else if (128..512).contains(&m) && k >= 768 && n.is_multiple_of(256) {
+        if k >= 1024 && n.is_multiple_of(1024) {
+            4
+        } else {
+            1
+        }
+    } else {
+        0
+    }
+}
+
 impl Backend for Cpu {
     fn compile_imported(&self, mut plan: ImportedPlan) -> Result<Box<dyn Executable>> {
         #[cfg(target_arch = "x86_64")]
@@ -168,6 +189,7 @@ impl Backend for Cpu {
         #[cfg(target_arch = "x86_64")]
         if is_x86_feature_detected!("avx512f") {
             stitch::fuse(graph, &mut kernels);
+            post::fuse(graph, &mut kernels, self.threads);
         }
         #[cfg(target_arch = "x86_64")]
         let kernels = heads::fuse(graph, kernels);
@@ -265,24 +287,10 @@ impl Cpu {
                         .and_then(|v| v.checked_mul(k))
                 {
                     pool.install(|| pack::projection(weights, k, n, capacity));
-                    // Cache one strip of activations and weights per worker.
-                    // Larger row counts need more traffic to reload partial sums.
-                    let panels = if m >= 384
-                        && k >= 768
-                        && n >= 512
-                        && n.is_multiple_of(64 * pool.current_num_threads())
-                    {
-                        // Each worker owns a whole number of paired panels.
-                        2
-                    } else if (128..512).contains(&m) && k >= 768 && n.is_multiple_of(256) {
-                        if k >= 1024 && n.is_multiple_of(1024) {
-                            4
-                        } else {
-                            1
-                        }
-                    } else {
-                        0
-                    };
+                    if matches!(kernels[index], Kernel::Projected(..)) {
+                        continue;
+                    }
+                    let panels = panels(m, k, n, pool.current_num_threads());
                     kernels[index] = match s.op {
                         Op::MatMul { .. }
                             if masked
@@ -576,6 +584,10 @@ impl Executable for Runner {
                                         (s.src.len() == 5).then(|| src(4)),
                                         target,
                                     );
+                                    continue;
+                                }
+                                if let Kernel::Projected(op, paired) = _kernel {
+                                    simd::projected(op, paired, [m, k, n], src, target);
                                     continue;
                                 }
                                 let panels = match _kernel {

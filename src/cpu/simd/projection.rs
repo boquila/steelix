@@ -101,6 +101,7 @@ pub(super) unsafe fn paired(
     x: &[f32],
     weights: &[f32],
     dst: &mut [f32],
+    finish: impl Fn(__m512, usize, usize) -> __m512 + Sync,
 ) {
     const DEPTH: usize = 128;
     let out = Output(dst.as_mut_ptr());
@@ -109,40 +110,75 @@ pub(super) unsafe fn paired(
         .enumerate()
         .for_each(|(index, w)| {
             let col = index * 64;
-            // Bound the span of partial results and the number of active pages.
+            let final_base = (k - 1) / DEPTH * DEPTH;
             for start in (0..m).step_by(96) {
                 let last = (start + 96).min(m);
-                let full = start + (last - start) / 6 * 6;
-                for base in (0..k).step_by(DEPTH) {
-                    let end = (base + DEPTH).min(k);
-                    // SAFETY: this task owns 64 real columns in every row.
-                    // Each reduction strip is wholly contained in both panels
-                    // and its partial results are private to the same worker.
-                    unsafe {
-                        for i in (start..full).step_by(6) {
-                            pair::<6>(
-                                x.as_ptr().add(i * k),
-                                w.as_ptr(),
-                                out.ptr().add(i * n + col),
-                                k,
-                                n,
-                                base..end,
-                            );
-                        }
-                        for i in full..last {
-                            pair::<1>(
-                                x.as_ptr().add(i * k),
-                                w.as_ptr(),
-                                out.ptr().add(i * n + col),
-                                k,
-                                n,
-                                base..end,
-                            );
-                        }
+                // SAFETY: one worker owns the entire 64-column band.
+                // Intermediate strips store unmodified partial sums.
+                unsafe {
+                    for base in (0..final_base).step_by(DEPTH) {
+                        band(
+                            [k, n, col],
+                            x,
+                            w,
+                            out.ptr(),
+                            start..last,
+                            base..base + DEPTH,
+                            |z, _, _| z,
+                        );
                     }
+                    band(
+                        [k, n, col],
+                        x,
+                        w,
+                        out.ptr(),
+                        start..last,
+                        final_base..k,
+                        &finish,
+                    );
                 }
             }
         });
+}
+
+#[inline]
+#[target_feature(enable = "avx512f")]
+unsafe fn band(
+    [k, n, col]: [usize; 3],
+    x: &[f32],
+    w: &[f32],
+    dst: *mut f32,
+    rows: std::ops::Range<usize>,
+    depth: std::ops::Range<usize>,
+    finish: impl Fn(__m512, usize, usize) -> __m512,
+) {
+    let full = rows.start + rows.len() / 6 * 6;
+    // SAFETY: paired supplies complete rows, and the two panels cover
+    // col..col+64. The short tail must not repeat a partial accumulation.
+    unsafe {
+        for i in (rows.start..full).step_by(6) {
+            pair::<6>(
+                x.as_ptr().add(i * k),
+                w.as_ptr(),
+                dst.add(i * n + col),
+                k,
+                n,
+                depth.clone(),
+                |z, r, j| finish(z, col + j, (i + r) * n + col + j),
+            );
+        }
+        for i in full..rows.end {
+            pair::<1>(
+                x.as_ptr().add(i * k),
+                w.as_ptr(),
+                dst.add(i * n + col),
+                k,
+                n,
+                depth.clone(),
+                |z, _, j| finish(z, col + j, i * n + col + j),
+            );
+        }
+    }
 }
 
 #[inline]
@@ -154,6 +190,7 @@ unsafe fn pair<const R: usize>(
     k: usize,
     n: usize,
     range: std::ops::Range<usize>,
+    finish: impl Fn(__m512, usize, usize) -> __m512,
 ) {
     let mut acc = [[_mm512_setzero_ps(); 4]; R];
     // SAFETY: paired supplies R full rows and two adjacent k-by-32 panels.
@@ -182,7 +219,7 @@ unsafe fn pair<const R: usize>(
         }
         for (r, row) in acc.iter().enumerate() {
             for (j, &a) in row.iter().enumerate() {
-                _mm512_storeu_ps(dst.add(r * n + j * 16), a);
+                _mm512_storeu_ps(dst.add(r * n + j * 16), finish(a, r, j * 16));
             }
         }
     }
@@ -371,8 +408,60 @@ fn paired_panels_keep_k_order_and_all_row_tails() {
         // SAFETY: all rows and both halves of each weight pair are present.
         unsafe {
             blocked::<1>(m, k, n, &x, &weights, &mut reference);
-            paired(m, k, n, &x, &weights, &mut actual);
+            paired(m, k, n, &x, &weights, &mut actual, |z, _, _| z);
         }
         assert_eq!(actual, reference);
+    }
+}
+
+#[test]
+fn paired_projection_finishes_only_after_the_last_strip() {
+    if !is_x86_feature_detected!("avx512f") {
+        return;
+    }
+    let values = |length: usize| {
+        (0..length)
+            .map(|i| (i % 107) as f32 * 0.017 - 0.86)
+            .collect::<Vec<_>>()
+    };
+    for (m, k, n) in [(7, 128, 64), (13, 129, 128), (97, 257, 192)] {
+        let input = [
+            values((m + 3) * k),
+            values(k * n),
+            values(n),
+            values(m * n),
+            values(n).into_iter().map(|s| s * -0.5).collect(),
+        ];
+        let src = |i: usize| input[i].as_slice();
+        let mut raw = vec![0.; m * n];
+        // SAFETY: the CPU supports AVX-512 and all matrices have whole panel pairs.
+        unsafe {
+            linear::<false, 2>(m, k, n, src(0), src(1), &mut raw);
+        }
+        use post::Finish::{Gelu, Residual};
+        for op in [
+            Gelu(Map::Gelu),
+            Gelu(Map::ErfGelu),
+            Residual(true),
+            Residual(false),
+        ] {
+            let mut expected = vec![0.; m * n];
+            let mut actual = vec![f32::NAN; m * n];
+            unsafe {
+                match op {
+                    Gelu(kind) => map_rows::<true>(kind, &raw, src(2), &mut expected),
+                    Residual(scaled) => {
+                        post::residual(&raw, src(2), src(3), scaled.then(|| src(4)), &mut expected)
+                    }
+                }
+                projected(op, true, [m, k, n], src, &mut actual);
+            }
+            assert!(
+                actual
+                    .iter()
+                    .zip(expected)
+                    .all(|(a, b)| a.to_bits() == b.to_bits())
+            );
+        }
     }
 }

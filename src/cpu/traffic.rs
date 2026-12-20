@@ -370,6 +370,127 @@ mod tests {
         p.output_shapes.push(vec![p.slots[id].size]);
     }
 
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn projection_stores_require_exact_operands_and_no_raw_observer() {
+        for (m, k, n, paired) in [(17, 33, 64, false), (385, 769, 512, true)] {
+            for (op, src) in [
+                (
+                    Op::BiasGelu {
+                        width: n,
+                        kind: Map::Gelu,
+                    },
+                    vec![2, 3],
+                ),
+                (
+                    Op::BiasGelu {
+                        width: n,
+                        kind: Map::ErfGelu,
+                    },
+                    vec![2, 3],
+                ),
+                (
+                    Op::BiasResidual {
+                        width: n,
+                        scaled: true,
+                    },
+                    vec![2, 3, 4, 5],
+                ),
+                (
+                    Op::BiasResidual {
+                        width: n,
+                        scaled: false,
+                    },
+                    vec![2, 3, 4],
+                ),
+            ] {
+                let mut p = graph(
+                    &[m * k, k * n, m * n, n, m * n, n, m * n],
+                    &[1, 3, 4, 5],
+                    vec![
+                        Step {
+                            op: Op::MatMul { m, k, n },
+                            src: vec![0, 1],
+                            dst: 2,
+                            len: m * n,
+                        },
+                        Step {
+                            op,
+                            src,
+                            dst: 6,
+                            len: m * n,
+                        },
+                    ],
+                );
+                for v in p.slots[5].initial.as_mut().unwrap() {
+                    *v *= -0.5;
+                }
+                let fused = |mut p: Plan| {
+                    let mut kernels = vec![Kernel::Generic; p.steps.len()];
+                    post::fuse(&mut p, &mut kernels, 2);
+                    matches!(kernels.as_slice(), [Kernel::Projected(_, enabled)] if *enabled==paired)
+                };
+                assert!(fused(p.clone()));
+                for id in [1, 2] {
+                    let mut shared = p.clone();
+                    observe(&mut shared, id);
+                    assert!(!fused(shared));
+                }
+                for &id in &p.steps[1].src[1..] {
+                    let mut wrong = p.clone();
+                    wrong.slots[id].size -= 1;
+                    assert!(!fused(wrong));
+                }
+                let mut dynamic = p.clone();
+                dynamic.slots[1].initial = None;
+                assert!(!fused(dynamic));
+                let mut alias = p.clone();
+                alias.steps[1].src[1] = 2;
+                assert!(!fused(alias));
+                if is_x86_feature_detected!("avx512f") && (!paired || p.steps[1].src.len() == 4) {
+                    parity(&p);
+                }
+            }
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn projection_stores_reject_batched_matrices_and_partial_panels() {
+        for (batch, n) in [(2, 64), (1, 48)] {
+            let (m, k) = (17, 33);
+            let len = batch * m * n;
+            let mut p = graph(
+                &[batch * m * k, batch * k * n, len, n, len],
+                &[1, 3],
+                vec![
+                    Step {
+                        op: Op::MatMul { m, k, n },
+                        src: vec![0, 1],
+                        dst: 2,
+                        len,
+                    },
+                    Step {
+                        op: Op::BiasGelu {
+                            width: n,
+                            kind: Map::Gelu,
+                        },
+                        src: vec![2, 3],
+                        dst: 4,
+                        len,
+                    },
+                ],
+            );
+            let mut kernels = vec![Kernel::Generic; 2];
+            post::fuse(&mut p, &mut kernels, 2);
+            assert!(matches!(
+                kernels.as_slice(),
+                [Kernel::Generic, Kernel::Generic]
+            ));
+            assert_eq!(p.steps.len(), 2);
+        }
+    }
+
     fn span(src: usize, dst: usize, rows: usize, width: usize, to: usize, pitch: usize) -> Step {
         Step {
             op: Op::Copy {
