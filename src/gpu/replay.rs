@@ -11,6 +11,8 @@ use wgpu::{
     naga,
 };
 
+mod weights;
+
 struct Staging {
     device: w::Device,
     buffer: Option<hal::vulkan::Buffer>,
@@ -210,25 +212,7 @@ pub(super) fn compile(
     let mut encoder = device.create_command_encoder(&Default::default());
     encoder.clear_buffer(&storage, 0, None);
     queue.submit([encoder.finish()]);
-    let mut pending = 0;
-    for (slot, region) in p.slots.iter_mut().zip(&ranges) {
-        if let Some(data) = slot.initial.take() {
-            ensure!(data.len() == slot.size, "invalid constant length");
-            let mut offset = region.offset;
-            for chunk in bytemuck::cast_slice::<f32, u8>(&data).chunks(8 << 20) {
-                queue.write_buffer(&storage, offset, chunk);
-                offset += chunk.len() as u64;
-                pending += chunk.len();
-                if pending >= 8 << 20 {
-                    queue.submit([]);
-                    device.poll(w::PollType::wait_indefinitely())?;
-                    pending = 0;
-                }
-            }
-        }
-    }
-    queue.submit([]);
-    device.poll(w::PollType::wait_indefinitely())?;
+    weights::upload(p, &ranges, device, queue, &storage)?;
 
     // SAFETY: WGPU has finished all writes. The session exclusively owns
     // this device, queue and buffer for the rest of their lifetimes.

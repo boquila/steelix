@@ -1,0 +1,105 @@
+//! Session creation only. A single mapped WGPU buffer serves all large
+//! weight uploads. No raw Vulkan handles are used until the final poll.
+use super::{Plan, Result, ensure, vk, w};
+use std::sync::mpsc::sync_channel;
+
+const PAGE: usize = 8 << 20;
+
+// A reusable staging allocation is optional. Only try it when there is
+// more than a page to upload, before taking any host-side constants.
+fn page(device: &w::Device) -> Option<w::Buffer> {
+    let oom = device.push_error_scope(w::ErrorFilter::OutOfMemory);
+    let validation = device.push_error_scope(w::ErrorFilter::Validation);
+    let buffer = device.create_buffer(&w::BufferDescriptor {
+        label: None,
+        size: PAGE as u64,
+        usage: w::BufferUsages::MAP_WRITE | w::BufferUsages::COPY_SRC,
+        mapped_at_creation: true,
+    });
+    let invalid = pollster::block_on(validation.pop());
+    let exhausted = pollster::block_on(oom.pop());
+    (invalid.is_none() && exhausted.is_none()).then_some(buffer)
+}
+
+pub(super) fn upload(
+    p: &mut Plan,
+    ranges: &[vk::DescriptorBufferInfo],
+    device: &w::Device,
+    queue: &w::Queue,
+    storage: &w::Buffer,
+) -> Result<()> {
+    // All ranges fit in the already allocated storage buffer.
+    let mut total = 0u64;
+    for (slot, region) in p.slots.iter().zip(ranges) {
+        if let Some(data) = &slot.initial {
+            ensure!(data.len() == slot.size, "invalid constant length");
+            total += region.range;
+        }
+    }
+
+    if total > PAGE as u64
+        && let Some(staging) = page(device)
+    {
+        let (tx, rx) = sync_channel(1);
+        let mut view = staging.get_mapped_range_mut(..)?;
+        let mut encoder = device.create_command_encoder(&Default::default());
+        let mut used = 0;
+        for (slot, region) in p.slots.iter_mut().zip(ranges) {
+            let Some(data) = slot.initial.take() else {
+                continue;
+            };
+            let mut offset = region.offset;
+            let mut bytes = bytemuck::cast_slice::<f32, u8>(&data);
+            while !bytes.is_empty() {
+                if used == PAGE {
+                    // Submit only after unmapping and wait for the completed
+                    // copy and a successful remap before overwriting this page.
+                    drop(view);
+                    staging.unmap();
+                    queue.submit([encoder.finish()]);
+                    let done = tx.clone();
+                    staging.map_async(w::MapMode::Write, .., move |result| {
+                        let _ = done.send(result);
+                    });
+                    device.poll(w::PollType::wait_indefinitely())?;
+                    rx.recv()??;
+                    view = staging.get_mapped_range_mut(..)?;
+                    encoder = device.create_command_encoder(&Default::default());
+                    used = 0;
+                }
+                // Tensor sizes, offsets and page boundaries are four-byte
+                // aligned. A constant can cross any number of pages.
+                let count = bytes.len().min(PAGE - used);
+                view.slice(used..used + count)
+                    .copy_from_slice(&bytes[..count]);
+                encoder.copy_buffer_to_buffer(&staging, used as u64, storage, offset, count as u64);
+                bytes = &bytes[count..];
+                used += count;
+                offset += count as u64;
+            }
+        }
+        drop(view);
+        staging.unmap();
+        queue.submit([encoder.finish()]);
+    } else {
+        let mut pending = 0;
+        for (slot, region) in p.slots.iter_mut().zip(ranges) {
+            if let Some(data) = slot.initial.take() {
+                let mut offset = region.offset;
+                for chunk in bytemuck::cast_slice::<f32, u8>(&data).chunks(PAGE) {
+                    queue.write_buffer(storage, offset, chunk);
+                    offset += chunk.len() as u64;
+                    pending += chunk.len();
+                    if pending >= PAGE {
+                        queue.submit([]);
+                        device.poll(w::PollType::wait_indefinitely())?;
+                        pending = 0;
+                    }
+                }
+            }
+        }
+        queue.submit([]);
+    }
+    device.poll(w::PollType::wait_indefinitely())?;
+    Ok(())
+}

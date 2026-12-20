@@ -138,6 +138,27 @@ fn check(op: Op, inputs: &[&[f32]], expected: &[f32]) {
 
 #[test]
 #[ignore = "requires a WGPU adapter"]
+fn projection_upload_spans_two_pages_on_wgpu() {
+    // At 1024 columns, row 2048 starts on the second 8 MiB upload page.
+    let (k, n) = (2051, 1024);
+    let mut weights = vec![0.; k * n];
+    let mut expected = vec![0.; n];
+    for row in [0, 2047, 2048, 2050] {
+        for col in 0..n {
+            let value = (row + col) as f32;
+            weights[row * n + col] = value;
+            expected[col] += value;
+        }
+    }
+    check(
+        Op::MatMul { m: 1, k, n },
+        &[&vec![1.; k], &weights],
+        &expected,
+    );
+}
+
+#[test]
+#[ignore = "requires a WGPU adapter"]
 fn transformer_ops_on_wgpu() {
     let x = [-1., 2., 3., 4., 1., 6., 0., -1., 1., 1., 2., 2.];
     check(
