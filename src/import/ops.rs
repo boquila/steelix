@@ -21,6 +21,20 @@ impl Builder {
             .context("missing scalar")
     }
     pub(super) fn evaluate(&mut self, n: &Node, fused: Option<&String>) -> Result<()> {
+        // An inserted leading axis moves the batch to axis 1. Only a
+        // stack and reduction over that new axis restore independent rows.
+        if self.batch.is_some() && n.input.iter().any(|key| self.stacked.contains(key)) {
+            ensure!(
+                matches!(
+                    n.op.as_str(),
+                    "ReduceSum" | "ReduceMean" | "ReduceL2" | "ReduceMax" | "ArgMax"
+                ) && self.stacked.contains(n.arg(0)?)
+                    || n.op == "Concat"
+                        && n.int("axis", 0) == 0
+                        && n.input.iter().all(|key| self.stacked.contains(key)),
+                "unsupported use of stacked samples"
+            );
+        }
         let start = self.plan.steps.len();
         let name = &n.output[0];
         let first = n.input.first().is_some_and(|s| self.integral.contains(s));
@@ -136,6 +150,10 @@ impl Builder {
             } else {
                 i
             };
+            ensure!(
+                self.batch.is_none() || a != 0 || self.plan.slots[x.id].initial.is_some(),
+                "strided slice across samples"
+            );
             let len = *shape.get(a).context("slice axis")? as i64;
             let step = if n.input.len() > 4 && !n.input[4].is_empty() {
                 *arg(4)?.get(i).context("missing step")?
@@ -242,7 +260,11 @@ impl Builder {
                     pos.sort_unstable();
                     pos.dedup();
                     ensure!(pos.len() == axes.len(), "duplicate axes");
-                    if self.batch.is_some() && pos == [0] {
+                    if self.batch.is_some()
+                        && pos.first() == Some(&0)
+                        && self.plan.slots[x.id].initial.is_none()
+                    {
+                        ensure!(pos.len() == 1, "multiple axes before samples");
                         self.stacked.insert(n.output[0].clone());
                     }
                     for a in pos {
@@ -294,11 +316,11 @@ impl Builder {
                 let y = self.get(n.arg(1)?)?;
                 let inner = size(&x.shape[a + 1..])?;
                 let width = x.shape[a];
+                ensure!(
+                    self.batch.is_none() || a != 0 || self.plan.slots[x.id].initial.is_some(),
+                    "batch-relative gather indices"
+                );
                 let (shape, kernel) = if op == "Gather" {
-                    ensure!(
-                        self.batch.is_none() || a != 0 || self.plan.slots[x.id].initial.is_some(),
-                        "batch-relative gather indices"
-                    );
                     let mut shape = x.shape;
                     shape.splice(a..=a, y.shape.clone());
                     (
@@ -370,6 +392,12 @@ impl Builder {
                         || self.stacked.contains(n.arg(0)?),
                     "reduction across samples"
                 );
+                if self.stacked.contains(n.arg(0)?) {
+                    ensure!(
+                        axes == [0] && n.int("keepdims", 1) == 0,
+                        "stack reduction must restore leading samples"
+                    );
+                }
                 let end = a + axes.len();
                 ensure!(axes.iter().copied().eq(a..end), "expected consecutive axes");
                 let width = size(&x.shape[a..end])?;

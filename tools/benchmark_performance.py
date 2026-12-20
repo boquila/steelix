@@ -231,6 +231,8 @@ def check(batch, expected, names):
         actual = np.fromfile(CACHE / str(batch) / f"out{i}.bin", dtype="<f4").reshape(
             shape
         )
+        if not np.isfinite(actual).all() or not np.isfinite(reference).all():
+            raise ValueError(f"Non-finite output for {name}")
         errors = np.abs(actual - reference)
         bad = int((~np.isclose(actual, reference, rtol=1e-4, atol=1e-4)).sum())
         checks.append(

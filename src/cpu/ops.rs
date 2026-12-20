@@ -117,6 +117,27 @@ pub(super) fn execute<'a>(op: &Op, src: impl Fn(usize) -> &'a [f32], dst: &mut [
                     }
                 });
         }
+        Op::Frames {
+            signal,
+            frames,
+            len,
+            hop,
+            left,
+        } => {
+            dst.par_chunks_exact_mut(len)
+                .enumerate()
+                .for_each(|(i, row)| {
+                    let start = i % frames * hop;
+                    let lo = left.saturating_sub(start).min(len);
+                    let hi = (left + signal).saturating_sub(start).min(len);
+                    row[..lo].fill(0.);
+                    row[hi..].fill(0.);
+                    if hi > lo {
+                        let offset = i / frames * signal + start + lo - left;
+                        row[lo..hi].copy_from_slice(&x[offset..offset + hi - lo]);
+                    }
+                });
+        }
         Op::Remap { inner } => {
             let map = src(1);
             dst.par_chunks_exact_mut(inner)

@@ -237,8 +237,8 @@ unsafe fn product<const ROWS: usize, const V: usize>(
     }
 }
 
-// Apply one prepacked projection. Split on columns to keep each weight
-// panel hot while projecting every row. Each worker owns disjoint columns.
+// Keep each weight panel hot across rows. Also split narrow projections
+// into row blocks to give workers enough independent tiles.
 #[target_feature(enable = "avx512f")]
 pub(super) fn linear(m: usize, k: usize, n: usize, x: &[f32], weights: &[f32], dst: &mut [f32]) {
     assert!(
@@ -252,7 +252,7 @@ pub(super) fn linear(m: usize, k: usize, n: usize, x: &[f32], weights: &[f32], d
                 == Some(weights.len())
     );
     struct Output(*mut f32);
-    // SAFETY: only disjoint column panels are sent to workers, and the
+    // SAFETY: only disjoint output tiles are sent to workers, and the
     // scoped parallel iterator completes before dst is used again.
     unsafe impl Sync for Output {}
     impl Output {
@@ -261,17 +261,22 @@ pub(super) fn linear(m: usize, k: usize, n: usize, x: &[f32], weights: &[f32], d
         }
     }
     let out = Output(dst.as_mut_ptr());
-    weights
-        .par_chunks_exact(k * 32)
-        .enumerate()
-        .for_each(|(panel, b)| {
+    let slab = if n < 1024 { 64 } else { m };
+    let panels = n.div_ceil(32);
+    (0..panels * m.div_ceil(slab))
+        .into_par_iter()
+        .for_each(|tile| {
+            let panel = tile % panels;
+            let start = tile / panels * slab;
+            let end = (start + slab).min(m);
+            let b = &weights[panel * k * 32..(panel + 1) * k * 32];
             let col = panel * 32;
-            // SAFETY: each panel owns [col, min(col+32,n)) of every row. The
+            // SAFETY: each tile owns [col, min(col+32,n)) on rows start..end. The
             // final stores are masked to the actual column count.
             unsafe {
-                for i in (0..m).step_by(8) {
+                for i in (start..end).step_by(8) {
                     let mut acc = [[_mm512_setzero_ps(); 2]; 8];
-                    let rows = (m - i).min(8);
+                    let rows = (end - i).min(8);
                     for t in 0..k {
                         let w0 = _mm512_loadu_ps(b.as_ptr().add(t * 32));
                         let w1 = _mm512_loadu_ps(b.as_ptr().add(t * 32 + 16));
@@ -291,6 +296,28 @@ pub(super) fn linear(m: usize, k: usize, n: usize, x: &[f32], weights: &[f32], d
                         }
                     }
                 }
+            }
+        })
+}
+
+#[target_feature(enable = "avx512f")]
+pub(super) fn sigmoid(act: Activation, x: &[f32], dst: &mut [f32]) {
+    assert!(x.len() >= dst.len() && dst.len().is_multiple_of(16));
+    dst.par_chunks_exact_mut(16)
+        .with_min_len(512)
+        .zip(x.par_chunks_exact(16))
+        .for_each(|(out, input)| {
+            // SAFETY: both slices have exactly 16 elements.
+            unsafe {
+                let v = _mm512_loadu_ps(input.as_ptr());
+                let one = _mm512_set1_ps(1.);
+                let num = if matches!(act, Activation::Silu) {
+                    v
+                } else {
+                    one
+                };
+                let den = _mm512_add_ps(one, exp(_mm512_sub_ps(_mm512_setzero_ps(), v)));
+                _mm512_storeu_ps(out.as_mut_ptr(), _mm512_div_ps(num, den));
             }
         })
 }

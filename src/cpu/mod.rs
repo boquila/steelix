@@ -168,10 +168,20 @@ pub(crate) fn execute<'a, const PACKED: bool>(
         | Op::Remap { .. }
         | Op::Upsample { .. }
         | Op::DepthTranspose { .. }
+        | Op::Frames { .. }
         | Op::Fourier { .. }
         | Op::Map(_) => ops::execute(op, src, dst),
         Op::Conv(c) => conv::<PACKED>(c, x, src(1), src(2), dst),
         Op::Unary(a) => {
+            #[cfg(target_arch = "x86_64")]
+            if matches!(a, Activation::Silu | Activation::Sigmoid)
+                && dst.len().is_multiple_of(16)
+                && is_x86_feature_detected!("avx512f")
+            {
+                // SAFETY: CPU capability checked above, full vectors only.
+                unsafe { simd::sigmoid(a, x, dst) };
+                return;
+            }
             dst.par_iter_mut()
                 .with_min_len(16384)
                 .zip(x)

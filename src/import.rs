@@ -230,7 +230,62 @@ pub fn load_batch(
             }
         }
     }
+    // Some exporters decompose sigmoid into four operators. Match the
+    // scalar constants and every edge, and keep externally observed values.
+    let mut unary = HashMap::new();
+    let one = |key: &str| {
+        b.values
+            .get(key)
+            .is_some_and(|v| v.shape.is_empty() && b.static_data(v.id).is_ok_and(|s| s == [1.0]))
+    };
+    for (i, chain) in g.nodes.windows(4).enumerate() {
+        let [neg, exp, add, div] = chain else {
+            unreachable!()
+        };
+        if neg.op != "Neg"
+            || exp.op != "Exp"
+            || add.op != "Add"
+            || div.op != "Div"
+            || neg.input.len() != 1
+            || exp.input != neg.output
+            || add.input.len() != 2
+            || div.input.len() != 2
+            || !one(&add.input[0])
+            || add.input[1] != exp.output[0]
+            || !one(&div.input[0])
+            || div.input[1] != add.output[0]
+            || chain[..3]
+                .iter()
+                .any(|node| uses.get(&node.output[0]) != Some(&1))
+        {
+            continue;
+        }
+        let x = &neg.input[0];
+        let y = &div.output[0];
+        let mut dest = y;
+        let mut act = Activation::Sigmoid;
+        if let Some(mul) = g.nodes.get(i + 4)
+            && mul.op == "Mul"
+            && mul.input.len() == 2
+            && mul.input[0] == *x
+            && mul.input[1] == *y
+            && uses.get(y) == Some(&1)
+        {
+            skip.insert(y);
+            dest = &mul.output[0];
+            act = Activation::Silu;
+        }
+        skip.extend(chain[..3].iter().map(|node| &node.output[0]));
+        unary.insert(dest, (x, act));
+    }
     for n in &g.nodes {
+        if let Some(&(input, act)) = unary.get(&n.output[0]) {
+            let x = b.get(input)?;
+            let d = b.alloc(x.shape, x.nhwc)?;
+            b.emit(&d, vec![x.id], Op::Unary(act));
+            b.values.insert(n.output[0].clone(), d);
+            continue;
+        }
         if skip.contains(&n.output[0]) {
             continue;
         }
@@ -240,6 +295,10 @@ pub fn load_batch(
     }
     let mut outputs = vec![];
     for out in g.outputs {
+        ensure!(
+            !b.stacked.contains(&out.name),
+            "output moves the sample axis"
+        );
         let d = b.standard(b.get(&out.name)?)?;
         b.plan.outputs.push(d.id);
         b.plan.output_shapes.push(d.shape.clone());
@@ -667,7 +726,6 @@ impl Builder {
                 }
             }
             "Transpose" => {
-                let x = self.standard(x)?;
                 let p = n
                     .attr("perm")
                     .map_or_else(|| Ok((0..x.shape.len()).rev().collect()), |a| dims(&a.ints))?;
@@ -677,7 +735,20 @@ impl Builder {
                         || self.plan.slots[x.id].initial.is_some(),
                     "transpose moves the sample axis"
                 );
-                self.permute(x, &p)?
+                // Convolution buffers already store channels last. An
+                // explicit ONNX layout change can reuse the same storage.
+                if x.shape.len() == 4
+                    && (x.nhwc && p == [0, 2, 3, 1] || !x.nhwc && p == [0, 3, 1, 2])
+                {
+                    Data {
+                        id: x.id,
+                        shape: p.iter().map(|&i| x.shape[i]).collect(),
+                        nhwc: !x.nhwc,
+                    }
+                } else {
+                    let x = self.standard(x)?;
+                    self.permute(x, &p)?
+                }
             }
             "Softmax" => {
                 let i = axis(
@@ -1030,6 +1101,36 @@ impl Builder {
             vec![0.; oc]
         };
         let weights = self.static_data(weight)?;
+        // An identity filter bank extracts overlapping audio frames. Avoid
+        // multiplying each sample by a full row of zeros on every call.
+        if !trans
+            && !fuse
+            && c == 1
+            && w == 1
+            && ow == 1
+            && kw == 1
+            && pl == 0
+            && kh == oc
+            && bias.iter().all(|&v| v == 0.)
+            && weights
+                .iter()
+                .enumerate()
+                .all(|(i, &v)| v == if i % kh == i / kh { 1.0 } else { 0.0 })
+        {
+            let d = self.alloc(shape, true)?;
+            self.emit(
+                &d,
+                vec![x.id],
+                Op::Frames {
+                    signal: h,
+                    frames: oh,
+                    len: kh,
+                    hop: stride[0],
+                    left: pt,
+                },
+            );
+            return Ok(d);
+        }
         let ic = c / groups;
         let mut packed = vec![0.; weights.len()];
         for q in 0..kh * kw {

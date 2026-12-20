@@ -484,25 +484,78 @@ fn run_hub_ops<B: Backend + 'static>(backend: impl Fn() -> B) {
     assert!(values[201..].windows(2).all(|p| p[1] > p[0]));
     assert!((values[201..].iter().sum::<f32>() - 1.).abs() < 1e-5);
 
-    for n in [35, 64] {
-        let w: Vec<_> = (0..3 * n).map(|i| (i % 7) as f32 / 8.).collect();
+    // Perch-style padded identity filter bank and decomposed SiLU.
+    let mut conv = node("Conv", &["x", "eye"], &["framed"]);
+    conv.attrs.push(Attr {
+        name: "pads".into(),
+        ints: vec![1, 0, 1, 0],
+        ..Default::default()
+    });
+    let mut trans = node("Transpose", &["framed"], &["v"]);
+    trans.attrs.push(Attr {
+        name: "perm".into(),
+        ints: vec![0, 2, 3, 1],
+        ..Default::default()
+    });
+    let graph = model(
+        &[2, 1, 4, 1],
+        vec![
+            conv,
+            trans,
+            node("Neg", &["v"], &["neg"]),
+            node("Exp", &["neg"], &["e"]),
+            node("Add", &["one", "e"], &["den"]),
+            node("Div", &["one", "den"], &["gate"]),
+            node("Mul", &["v", "gate"], &["out"]),
+        ],
+        vec![
+            floats("eye", &[3, 1, 3, 1], &[1., 0., 0., 0., 1., 0., 0., 0., 1.]),
+            floats("one", &[], &[1.]),
+        ],
+        &["out"],
+    );
+    let mut s = Session::builder()
+        .with_backend(backend())
+        .commit_from_memory(&graph)
+        .unwrap();
+    let samples = [-1., 2., 3., -4., 5., -6., 7., 8.];
+    let y = s
+        .run(inputs![
+            TensorRef::from_slice([2, 1, 4, 1], &samples).unwrap()
+        ])
+        .unwrap();
+    assert_eq!(y[0].shape(), [2, 4, 1, 3]);
+    for (i, &v) in y[0].as_slice().iter().enumerate() {
+        let j = i / 3 % 4 + i % 3;
+        let x = if (1..=4).contains(&j) {
+            samples[i / 12 * 4 + j - 1]
+        } else {
+            0.
+        };
+        assert!((v - x / (1. + (-x).exp())).abs() < 1e-5);
+    }
+
+    for (m, k, n) in [(5, 3, 35), (5, 3, 64), (37, 128, 64), (32, 128, 4100)] {
+        let w: Vec<_> = (0..k * n).map(|i| (i % 7) as f32 / 8.).collect();
         let graph = model(
-            &[2, 5, 3],
+            &[2, m as i64, k as i64],
             vec![node("MatMul", &["x", "w"], &["out"])],
-            vec![floats("w", &[3, n as i64], &w)],
+            vec![floats("w", &[k as i64, n as i64], &w)],
             &["out"],
         );
         let mut s = Session::builder()
             .with_backend(backend())
             .commit_from_memory(&graph)
             .unwrap();
-        let x = ndarray::Array3::from_shape_fn((2, 5, 3), |(b, i, j)| (b * 15 + i * 3 + j) as f32);
+        let x = ndarray::Array3::from_shape_fn((2, m, k), |(b, i, j)| {
+            ((b * m * k + i * k + j) % 17) as f32
+        });
         let out = s
             .run(inputs![TensorRef::from_array_view(x.view()).unwrap()])
             .unwrap();
         for (i, &v) in out[0].as_slice().iter().enumerate() {
-            let expected = (0..3)
-                .map(|k| (i / n * 3 + k) as f32 * w[k * n + i % n])
+            let expected = (0..k)
+                .map(|j| ((i / n * k + j) % 17) as f32 * w[j * n + i % n])
                 .sum::<f32>();
             assert_eq!(v, expected);
         }
@@ -573,6 +626,22 @@ fn specialization_keeps_samples_independent() {
             [2., 4., 6., 8.],
         ),
         (
+            vec![node(
+                "Slice",
+                &["x", "negative", "end", "zero", "negative"],
+                &["out"],
+            )],
+            [1., 2., 3., 4.],
+        ),
+        (
+            vec![
+                node("Unsqueeze", &["x", "zero"], &["stack"]),
+                node("Softmax", &["stack"], &["prob"]).with_int("axis", 1),
+                node("Squeeze", &["prob", "zero"], &["out"]),
+            ],
+            [1.; 4],
+        ),
+        (
             vec![node("Softmax", &["x"], &["out"]).with_int("axis", 0)],
             [1.; 4],
         ),
@@ -580,7 +649,12 @@ fn specialization_keeps_samples_independent() {
         let graph = model(
             &[1, 2],
             nodes,
-            vec![integers("s", &[1, 2]), integers("zero", &[0])],
+            vec![
+                integers("s", &[1, 2]),
+                integers("zero", &[0]),
+                integers("negative", &[-1]),
+                integers("end", &[-9999]),
+            ],
             &["out"],
         );
         let mut s = Session::builder()

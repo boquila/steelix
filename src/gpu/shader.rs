@@ -34,6 +34,16 @@ pub(super) fn generate(s: &Step) -> (String, [u32; 2]) {
                 dst[row*{dst_pitch}u+{to}u+col]=a[row*{src_pitch}u+{from}u+col];"
             )
         }
+        Op::Frames {
+            signal,
+            frames,
+            len,
+            hop,
+            left,
+        } => format!(
+            "let frame=i/{len}u;let p=frame%{frames}u*{hop}u+i%{len}u-{left}u;
+            if(p<{signal}u){{dst[i]=a[frame/{frames}u*{signal}u+p];}}else{{dst[i]=0.0;}}"
+        ),
         Op::Permute { shape, strides } => format!("dst[i]=a[{}];", index(shape, strides)),
         Op::Unary(act) => match act {
             Activation::Sigmoid => "dst[i]=1.0/(1.0+exp(-a[i]));",
@@ -116,6 +126,61 @@ pub(super) fn generate(s: &Step) -> (String, [u32; 2]) {
             }
             .as_str(),
         ),
+        // A smaller output needs more parallel invocations. Each thread
+        // reads four adjacent inputs at once and produces four columns.
+        Op::MatMul { m, k, n }
+            if n.is_multiple_of(4) && k.is_multiple_of(4) && *k >= 128 && *m >= 4 =>
+        {
+            types.fill("vec4<f32>");
+            let cols = n / 4;
+            let depth = k / 4;
+            let rows = if cols >= 1024 && m.is_multiple_of(8) {
+                8
+            } else if count < 262144 || !m.is_multiple_of(4) {
+                1
+            } else {
+                4
+            };
+            let blocks = m / rows;
+            count /= 4 * rows;
+            let layout = if cols >= 1024 {
+                let groups = cols.div_ceil(32);
+                count = count / cols * groups * 32;
+                format!(
+                    "let u=i/32u;let t=u%{blocks}u+(u/{blocks}u/{groups}u)*{blocks}u;
+                let j=u/{blocks}u%{groups}u*32u+i%32u;if(j>={cols}u){{return;}}"
+                )
+            } else {
+                format!("let j=i%{cols}u;let t=i/{cols}u;")
+            };
+            let mut body = format!(
+                "{layout}
+                let batch=t/{blocks}u;let base=t*{rows}u;
+                var z0=vec4<f32>(0.0);"
+            );
+            for r in 1..rows {
+                write!(body, "var z{r}=z0;").unwrap();
+            }
+            write!(
+                body,
+                "for(var p=0u;p<{depth}u;p++){{let wi=(batch*{k}u+4u*p)*{cols}u+j;"
+            )
+            .unwrap();
+            for r in 0..rows {
+                write!(body, "let x{r}=a[(base+{r}u)*{depth}u+p];").unwrap();
+            }
+            for q in 0..4 {
+                write!(body, "let w{q}=b[wi+{}u];", q * cols).unwrap();
+                for r in 0..rows {
+                    write!(body, "z{r}=fma(vec4<f32>(x{r}[{q}]),w{q},z{r});").unwrap();
+                }
+            }
+            body.push('}');
+            for r in 0..rows {
+                write!(body, "dst[(base+{r}u)*{cols}u+j]=z{r};").unwrap();
+            }
+            body
+        }
         Op::MatMul { m, k, n } if n.is_multiple_of(4) && *m >= 4 => {
             types[1..].fill("vec4<f32>");
             let cols = n / 4;

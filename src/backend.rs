@@ -123,6 +123,14 @@ pub enum Op {
         input: [usize; 4],
         output: [usize; 4],
     },
+    /// Padded windows from a one-channel waveform.
+    Frames {
+        signal: usize,
+        frames: usize,
+        len: usize,
+        hop: usize,
+        left: usize,
+    },
     Fourier {
         len: usize,
         hop: usize,
