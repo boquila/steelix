@@ -243,68 +243,6 @@ impl Builder {
             Ok(n.list("axes", default))
         }
     }
-    // Some fixed-batch exports flatten a per-sample TopK index column
-    // before gathering from it. A second TopK ranks those rows, possibly
-    // across several scores per row. Prove both sample boundaries and the
-    // largest possible row index before replacing Gather with GatherElements.
-    fn ranked_gather(&self, x: &Data, y: &Data) -> Option<(Dims, Op)> {
-        let batch = self.batch?;
-        let &[rows, 1] = x.shape.as_slice() else {
-            return None;
-        };
-        let &[samples, count] = y.shape.as_slice() else {
-            return None;
-        };
-        let producer = |id| self.plan.steps.iter().rev().find(|step| step.dst == id);
-        let Op::TopK { k: width, .. } = producer(x.id)?.op else {
-            return None;
-        };
-        if samples != batch || rows != batch.checked_mul(width)? {
-            return None;
-        }
-        let mut rank = producer(y.id)?;
-        let mut divisor = 1;
-        if let Op::Binary {
-            kind: Binary::IntDiv,
-            shape,
-            a,
-            b,
-        } = &rank.op
-        {
-            let &[d] = self.plan.slots[rank.src[1]].initial.as_deref()? else {
-                return None;
-            };
-            if shape != &y.shape
-                || a.as_slice() != [count, usize::from(count > 1)]
-                || b.as_slice() != [0, 0]
-                || !(1.0..=16_777_216.0).contains(&d)
-                || d.fract() != 0.
-            {
-                return None;
-            }
-            divisor = d as usize;
-            rank = producer(rank.src[0])?;
-        }
-        let Op::TopK {
-            width: candidates,
-            k,
-        } = rank.op
-        else {
-            return None;
-        };
-        if rank.len != batch * count || k != count || (candidates - 1) / divisor >= width {
-            return None;
-        }
-        Some((
-            vec![batch, count, 1],
-            Op::GatherElements {
-                width,
-                count,
-                inner: 1,
-            },
-        ))
-    }
-
     pub(super) fn extra(&mut self, n: &Node, x: Data) -> Result<Data> {
         let mut x = if matches!(n.op.as_str(), "Shape" | "Size") {
             x
@@ -414,14 +352,6 @@ impl Builder {
                 let a = axis(n.int("axis", 0), rank)?;
                 let y = self.standard(self.get(n.arg(1)?)?)?;
                 let inner = size(&x.shape[a + 1..])?;
-                if op == "Gather"
-                    && a == 0
-                    && let Some((shape, kernel)) = self.ranked_gather(&x, &y)
-                {
-                    let d = self.alloc(shape, false)?;
-                    self.emit(&d, vec![x.id, y.id], kernel);
-                    return Ok(d);
-                }
                 let width = x.shape[a];
                 ensure!(
                     self.batch.is_none() || a != 0 || self.plan.slots[x.id].initial.is_some(),
@@ -667,10 +597,11 @@ impl Builder {
             let id = self.nhwc(map)?.id;
             let (id, scale) = match self.plan.steps.iter().rev().find(|step| step.dst == id) {
                 Some(Step {
-                    op: Op::Resize { scale, .. },
+                    op: Op::Resize { input:[batch,h,w,c], scale },
                     src,
                     ..
-                }) => (src[0], *scale),
+                // A no-copy reshape may have changed what the same slot means.
+                }) if output == [*batch, h * scale[0], w * scale[1], *c] => (src[0], *scale),
                 _ => (id, [1, 1]),
             };
             src.push(id);

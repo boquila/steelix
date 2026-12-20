@@ -103,6 +103,7 @@ fn shuffle_rows(step: &Step, next: &Step) -> Option<usize> {
         && c.pad == [0, 0]
         && simd::wide(c)
         && c.output == [b, h, w, n]
+        && c.input[..3] == [b, h, w]
         && sy > 1
         && row.is_multiple_of(32)
         && strides.as_slice() == [h * w * n, w * n, row, n, channels, 1])
@@ -223,6 +224,15 @@ mod tests {
             len: 8448,
         };
         assert_eq!(shuffle_rows(&conv, &perm), Some(3));
+        // Trailing padding does not appear in c.pad, which holds the starting offsets.
+        let trailing_pad = Step {
+            op: Op::Conv(Conv {
+                input: [2, 1, 10, 5],
+                ..c
+            }),
+            ..conv.clone()
+        };
+        assert_eq!(shuffle_rows(&trailing_pad, &perm), None);
         let mut p = graph(&[220, 960, 192, 8448, 8448], &[1, 2], vec![conv, perm]);
         if is_x86_feature_detected!("avx512f") {
             assert!(matches!(

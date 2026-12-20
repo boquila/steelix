@@ -86,6 +86,35 @@ pub(super) fn independent(plan: &mut Plan, batch: usize) -> Result<()> {
             }
             Op::MatMul { .. } if !shared => {}
             Op::LayerNorm { .. } | Op::Gather { .. } if shared => {}
+            Op::GatherElements { .. } if !shared => {}
+            // One index vector per sample. Keep indices relative to the
+            // singleton lookup table, even when the exporter flattened it.
+            Op::Gather {
+                width,
+                indices,
+                inner: 1,
+            } if !shared && x == *width && stride(step.src[1]) == *indices => {
+                step.op = Op::GatherElements {
+                    width: *width,
+                    count: *indices,
+                    inner: 1,
+                };
+            }
+            // A static tile map repeats unchanged in every sample. Negative
+            // indices denote padding and must keep the original zero fill.
+            Op::Remap { inner }
+                if shared
+                    && slots[step.src[1]]
+                        .initial
+                        .as_deref()
+                        .is_some_and(|indices| indices.iter().all(|&v| v >= 0.)) =>
+            {
+                step.op = Op::Gather {
+                    width: x / *inner,
+                    indices: step.len / *inner,
+                    inner: *inner,
+                };
+            }
             Op::Unary(_)
             | Op::Map(_)
             | Op::Softmax { .. }

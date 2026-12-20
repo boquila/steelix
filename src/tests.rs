@@ -1908,3 +1908,67 @@ fn normalization_across_full_and_partial_vectors() {
         }
     }
 }
+
+#[test]
+fn stacking_a_reshaped_resize_keeps_the_new_layout() {
+    let mut resize = node("Resize", &["x", "", "scales"], &["big"]);
+    for (name, value) in [
+        ("coordinate_transformation_mode", "asymmetric"),
+        ("nearest_mode", "floor"),
+    ] {
+        resize.attrs.push(Attr {
+            name: name.into(),
+            s: value.as_bytes().into(),
+            ..Default::default()
+        });
+    }
+    let g = model(
+        &[1, 1, 1, 3],
+        vec![
+            resize,
+            node("Reshape", &["big", "new"], &["row"]),
+            node("Unsqueeze", &["row", "axis"], &["a"]),
+            node("Concat", &["a", "a"], &["stack"]).with_int("axis", 0),
+            node("ReduceSum", &["stack", "axis"], &["out"]).with_int("keepdims", 0),
+        ],
+        vec![
+            integers("axis", &[0]),
+            integers("new", &[1, 1, 1, 6]),
+            floats("scales", &[4], &[1., 1., 2., 1.]),
+        ],
+        &["out"],
+    );
+    let mut s = Session::builder().commit_from_memory(&g).unwrap();
+    let result = s
+        .run(inputs![
+            TensorRef::from_slice([1, 1, 1, 3], &[1., 2., 3.]).unwrap()
+        ])
+        .unwrap();
+    assert_eq!(result[0].as_slice(), [2., 4., 6., 2., 4., 6.]);
+}
+
+#[test]
+fn shared_index_columns_are_not_per_sample_tables() {
+    // The constant has as many rows as the requested batch by coincidence.
+    let g = model(
+        &[1, 1],
+        vec![
+            node("TopK", &["x", "one"], &["scores", "indices"]),
+            node("TopK", &["shared", "one"], &["peaks", "column"]),
+            node("Gather", &["column", "indices"], &["out"]).with_int("axis", 0),
+        ],
+        vec![
+            integers("one", &[1]),
+            floats("shared", &[2, 2], &[2., 1., 1., 2.]),
+        ],
+        &["out"],
+    );
+    let mut session = Session::builder()
+        .with_batch_size(2)
+        .commit_from_memory(&g)
+        .unwrap();
+    let result = session
+        .run(inputs![TensorRef::from_slice([2, 1], &[1., 2.]).unwrap()])
+        .unwrap();
+    assert_eq!(result[0].as_slice(), [0., 0.]);
+}
