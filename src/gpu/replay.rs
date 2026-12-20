@@ -81,6 +81,39 @@ impl Drop for Staging {
     }
 }
 
+// A compute barrier orders all earlier dispatches. Between barriers
+// only reads may share a slot. Use the final, disjoint descriptor ranges,
+// so reusing a dead tensor's storage still causes an execution dependency.
+struct Accesses {
+    epoch: usize,
+    reads: Vec<usize>,
+    writes: Vec<usize>,
+}
+
+impl Accesses {
+    fn new(slots: usize) -> Self {
+        Self {
+            epoch: 1,
+            reads: vec![0; slots],
+            writes: vec![0; slots],
+        }
+    }
+
+    fn needs_barrier(&mut self, src: &[usize], dst: usize) -> bool {
+        let conflict = self.reads[dst] == self.epoch
+            || self.writes[dst] == self.epoch
+            || src.iter().any(|&i| self.writes[i] == self.epoch);
+        if conflict {
+            self.epoch += 1;
+        }
+        for &i in src {
+            self.reads[i] = self.epoch;
+        }
+        self.writes[dst] = self.epoch;
+        conflict
+    }
+}
+
 struct Replay {
     name: String,
     raw: ash::Device,
@@ -414,7 +447,8 @@ impl Replay {
                     Ok(())
                 },
             )?;
-            for (idx, (step, (id, grid))) in p.steps.iter().zip(dispatches).enumerate() {
+            let mut accesses = Accesses::new(ranges.len());
+            for (step, (id, grid)) in p.steps.iter().zip(dispatches) {
                 let pipeline = self.pipelines[id];
                 let group = d.allocate_descriptor_sets(
                     &vk::DescriptorSetAllocateInfo::default()
@@ -429,7 +463,7 @@ impl Replay {
                         .buffer_info(std::slice::from_ref(&ranges[id]));
                     d.update_descriptor_sets(&[bind], &[]);
                 }
-                if idx != 0 {
+                if accesses.needs_barrier(&step.src, step.dst) {
                     barrier(
                         Stage::COMPUTE_SHADER,
                         Stage::COMPUTE_SHADER,
@@ -523,4 +557,19 @@ impl Executable for Runner {
         }
         Ok(())
     }
+}
+
+#[test]
+fn independent_dispatches_share_one_barrier() {
+    let mut seen = Accesses::new(8);
+    // Three projections share an input, followed by two independent reads.
+    assert!(!seen.needs_barrier(&[0, 1], 4));
+    assert!(!seen.needs_barrier(&[0, 2], 5));
+    assert!(!seen.needs_barrier(&[0, 3], 6));
+    assert!(seen.needs_barrier(&[4], 0)); // first writer, not the most recent
+    assert!(!seen.needs_barrier(&[5, 6], 7));
+    assert!(seen.needs_barrier(&[1], 4)); // a previous read still in flight
+    assert!(!seen.needs_barrier(&[5], 6));
+    assert!(seen.needs_barrier(&[2], 4)); // repeated destination
+    assert!(seen.needs_barrier(&[1, 2, 3, 4], 7));
 }
