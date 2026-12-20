@@ -32,20 +32,42 @@ class ReportTests(unittest.TestCase):
 
     def test_gate_requires_full_catalog_and_matching_binaries(self):
         hub = json.loads((DOCS / "hub-results.json").read_bytes())
-        urls = [f"{name}.bq" for name in hub]
+        urls = [f"{name}.onnx" for name in hub]
         with self.assertRaises(ValueError):
-            list(audit(self.raw, hub, urls + ["missing.bq"]))
+            list(audit(self.raw, hub, urls + ["missing.onnx"]))
         first = next(iter(hub.values()))
         first["binaries"] = {}
         first["steelix-cpu-1"]["outputs"] = []
         gaps = list(audit(self.raw, hub, urls))
-        self.assertIn(("Hub", "benchmark executables", "different build"), gaps)
-        self.assertIn((next(iter(hub)), "Hub output check", "failed"), gaps)
+        self.assertIn(("Study", "benchmark executables", "different build"), gaps)
+        self.assertIn((next(iter(hub)), "Study output check", "failed"), gaps)
+
+    def test_gate_catches_stale_models_and_marginal_leads(self):
+        hub = json.loads((DOCS / "hub-results.json").read_bytes())
+        urls = [f"{name}.onnx" for name in hub]
+        model = "dinov3-vits16"
+        row = hub[model]
+        row["ort-cpu-1"]["outputs"] = []
+        for rt, time in (("ort", 109), ("steelix", 100)):
+            for trial in row[f"{rt}-cpu-1"]["trials"]:
+                trial["latency_ns"] = [time] * 5
+        findings = list(audit(self.raw, hub, urls))
+        self.assertIn((model, "ORT output check", "failed"), findings)
+        self.assertIn(
+            (model + " CPU batch 1", "Study latency", "small or inconsistent lead"),
+            findings,
+        )
+        suite = deepcopy(self.raw)
+        next(m for m in suite["models"] if m["model"] == model)["inputs"]["1"][
+            "model_sha256"
+        ] = "changed"
+        with self.assertRaisesRegex(ValueError, "graph differs"):
+            list(audit(suite, hub, urls))
 
     def test_gate_requires_eight_and_only_exempts_zero_allocation_ties(self):
         suite = deepcopy(self.raw)
         hub = json.loads((DOCS / "hub-results.json").read_bytes())
-        urls = [f"{name}.bq" for name in hub]
+        urls = [f"{name}.onnx" for name in hub]
         model = suite["models"][0]
         counters = [
             t["allocation_counters"]
@@ -80,11 +102,50 @@ class ReportTests(unittest.TestCase):
             for batch in (1, 2):
                 out = hub[name][f"steelix-{dev}-{batch}"]["outputs"][0]
                 out.update(outside=0, outside_rows=0, highest_affected_score=0)
-        hub[name]["photo_checks"]["wgpu"]["outputs"][0]["threshold_crossings"] = 1
+        hub[name]["photo_checks"]["steelix"]["wgpu"]["outputs"][0][
+            "threshold_crossings"
+        ] = 1
         self.assertIn(
-            (name, "Hub output check", "failed"),
-            list(audit(self.raw, hub, [f"{n}.bq" for n in hub])),
+            (name, "Study output check", "failed"),
+            list(audit(self.raw, hub, [f"{n}.onnx" for n in hub])),
         )
+
+    def test_reference_provider_cannot_borrow_steelix_photo_evidence(self):
+        hub = json.loads((DOCS / "hub-results.json").read_bytes())
+        name = "cai_uk_mammals_yolo10x_v1.0.0"
+        hub[name]["photo_checks"]["ort"]["cpu"]["outputs"][0]["threshold_crossings"] = 1
+        gaps = list(audit(self.raw, hub, [f"{n}.onnx" for n in hub]))
+        self.assertIn((name, "ORT output check", "failed"), gaps)
+        self.assertNotIn((name, "Study output check", "failed"), gaps)
+
+    def test_gate_compares_rate_even_when_median_latency_wins(self):
+        hub = json.loads((DOCS / "hub-results.json").read_bytes())
+        name = "dinov3-vits16"
+        for rt, times in (("steelix", [1, 1, 1, 1, 100]), ("ort", [2] * 5)):
+            for trial in hub[name][f"{rt}-cpu-2"]["trials"]:
+                trial.update(latency_ns=times, elapsed_ns=sum(times))
+        gaps = list(audit(self.raw, hub, [f"{n}.onnx" for n in hub]))
+        self.assertIn((name + " CPU batch 2", "Study throughput", "ort"), gaps)
+        self.assertFalse(
+            any(g[:2] == (name + " CPU batch 2", "Study latency") for g in gaps)
+        )
+
+    def test_gate_rejects_duplicate_and_missing_outputs(self):
+        hub = json.loads((DOCS / "hub-results.json").read_bytes())
+        for duplicate in (True, False):
+            suite = deepcopy(self.raw)
+            data = suite["models"][0]
+            check = data["checks"][0]
+            if duplicate:
+                extra = deepcopy(check)
+                extra["outputs"][0]["outside_tolerance"] = 1
+                data["checks"].append(extra)
+            else:
+                check["outputs"].pop()
+            self.assertIn(
+                (data["model"], "output check", "missing or failed"),
+                list(audit(suite, hub, [f"{n}.onnx" for n in hub])),
+            )
 
     def test_strict_comparisons(self):
         self.assertEqual(outcome(1, 2), "steelix")

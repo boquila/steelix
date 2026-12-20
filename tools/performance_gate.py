@@ -119,25 +119,47 @@ def chart(results, models, path):
 
 
 def audit(suite, hub, urls):
-    from hub_report import (
+    from performance_report import MODELS, summarize, trial_row
+    from study import MODELS as PINNED_MODELS
+    from study_report import (
         BACKENDS,
         BATCHES,
-        CAI,
+        clear_lead,
         hub_api,
         latency,
-        low_score_only,
-        matches,
+        output_status,
         validate_coverage,
     )
-    from performance_report import MODELS, summarize, trial_row
 
     if [m["model"] for m in suite["models"]] != list(MODELS) or not hub:
         raise ValueError("Incomplete comparison")
     validate_coverage(hub, urls)
+    first = next(iter(hub.values()))
+    for model in suite["models"]:
+        host = model["host"]
+        if (
+            any(host.get(k) != v for k, v in first["host"].items())
+            or model["ort_build"] != first["ort_build"]
+        ):
+            raise ValueError("Host or runtime changed between comparisons")
+        for rt in ("ort", "steelix"):
+            if any(
+                row[f"{rt}-wgpu-{b}"].get("device", host[rt + "_gpu"])
+                != host[rt + "_gpu"]
+                for row in hub.values()
+                for b in BATCHES
+            ):
+                raise ValueError("Adapter changed between comparisons")
+        pinned = PINNED_MODELS.get(model["model"])
+        if pinned and any(
+            source["model_sha256"] != pinned["sha256"]
+            for source in model["inputs"].values()
+        ):
+            raise ValueError("Benchmark graph differs from study.json")
     builds = suite["models"][0]["binaries"]
     expected_binaries = {r: builds[r + "-timing"] for r in ("steelix", "ort")}
     if any(v.get("binaries") != expected_binaries for v in hub.values()):
-        yield "Hub", "benchmark executables", "different build"
+        yield "Study", "benchmark executables", "different build"
     results = []
     for data in suite["models"]:
         if data["binaries"] != builds:
@@ -156,7 +178,20 @@ def audit(suite, hub, urls):
             for c in data["checks"]
             if c["outputs"] and all(o["outside_tolerance"] == 0 for o in c["outputs"])
         }
-        if actual != expected:
+        signatures = {
+            tuple((o["name"], tuple(o["shape"][1:])) for o in c["outputs"])
+            for c in data["checks"]
+        }
+        if (
+            actual != expected
+            or len(data["checks"]) != len(expected)
+            or len(signatures) != 1
+            or any(
+                o["shape"][:1] != [c["batch"]]
+                for c in data["checks"]
+                for o in c["outputs"]
+            )
+        ):
             yield data["model"], "output check", "missing or failed"
     labels = {
         (
@@ -219,48 +254,44 @@ def audit(suite, hub, urls):
                     status,
                 )
     for name, row in hub.items():
-        complete = all(
-            row.get(f"steelix-{device}-{batch}", {}).get("outputs")
-            for device in BACKENDS
-            for batch in BATCHES
-        )
-        if name in CAI:
-            if not low_score_only(name, row):
-                yield name, "Hub output check", "failed"
-            elif not matches(row) or any(
-                row["photo_checks"][d]["outputs"][0]["outside"] for d in BACKENDS
-            ):
-                yield name, "Hub output check", "low scores only"
-        elif not complete or not matches(row):
-            yield name, "Hub output check", "failed"
+        for runtime, label in (("steelix", "Study"), ("ort", "ORT")):
+            check = output_status(name, row, runtime)
+            if check != "matched":
+                yield name, f"{label} output check", check
         for batch in BATCHES:
             for device in BACKENDS:
                 key = f"{device}-{batch}"
-                if batch != 1 and not row["native"]:
-                    continue
-                status = outcome(
-                    latency(row.get(f"steelix-{key}")), latency(row.get(f"ort-{key}"))
+                candidate, baseline = row[f"steelix-{key}"], row[f"ort-{key}"]
+                provider = (
+                    "CPU"
+                    if device == "cpu"
+                    else f"{catalog_api} vs WebGPU"
+                    + (" + CPU" if baseline.get("cpu_fallback_allowed") else "")
                 )
+                case = f"{name} {provider} batch {batch}"
+                status = outcome(latency(candidate), latency(baseline))
+                if status == "steelix" and not clear_lead(candidate, baseline):
+                    status = "small or inconsistent lead"
                 if status != "steelix":
-                    baseline = row.get(f"ort-{key}", {})
-                    provider = (
-                        "CPU"
-                        if device == "cpu"
-                        else f"{catalog_api} vs WebGPU"
-                        + (" + CPU" if baseline.get("cpu_fallback_allowed") else "")
-                    )
-                    yield f"{name} {provider} batch {batch}", "Hub latency", status
+                    yield case, "Study latency", status
+                rate = outcome(
+                    batch_scaling.rate(candidate, batch),
+                    batch_scaling.rate(baseline, batch),
+                    higher=True,
+                )
+                if rate != "steelix":
+                    yield case, "Study throughput", rate
 
 
 if __name__ == "__main__":
-    from hub import catalog_urls
+    from study import MODELS
 
     docs = Path(__file__).resolve().parents[1] / "docs"
     findings = list(
         audit(
             json.loads((docs / "performance-comparison.json").read_bytes()),
             json.loads((docs / "hub-results.json").read_bytes()),
-            catalog_urls(),
+            [f"{name}.onnx" for name in MODELS],
         )
     )
     failures = []

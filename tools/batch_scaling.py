@@ -1,6 +1,7 @@
 """Show the gain from batching independently of absolute throughput."""
 
 from dataclasses import dataclass, replace
+from statistics import median
 
 
 @dataclass(frozen=True)
@@ -32,15 +33,19 @@ def suite_scaling(results, models, batch):
         )
 
 
+def rate(run, batch):
+    """Median inputs per second across independently timed trials."""
+    if not run or "error" in run or not run.get("trials"):
+        return None
+    return median(
+        1e9 * batch * len(t["latency_ns"]) / t["elapsed_ns"] for t in run["trials"]
+    )
+
+
 def hub_scaling(records):
     def gain(row, device, runtime):
-        rates = []
-        for batch in (1, 2):
-            run = row.get(f"{runtime}-{device}-{batch}")
-            if not run or "error" in run or not run.get("elapsed_ns"):
-                return None
-            rates.append(batch * len(run["latency_ns"]) / run["elapsed_ns"])
-        return rates[1] / rates[0]
+        first, second = (rate(row.get(f"{runtime}-{device}-{b}"), b) for b in (1, 2))
+        return second / first if first and second else None
 
     for name, row in sorted(records.items(), key=lambda item: item[0].lower()):
         if not row["native"]:
@@ -57,6 +62,11 @@ def hub_scaling(records):
                 device
                 for device in ("cpu", "wgpu")
                 if row[f"steelix-{device}-2"]["execution_batch"] == 1
+            ),
+            tuple(
+                device
+                for device in ("cpu", "wgpu")
+                if row.get(f"ort-{device}-2", {}).get("execution_batch") == 1
             ),
         )
 
