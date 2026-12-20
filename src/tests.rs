@@ -712,3 +712,37 @@ fn transposed_weights_keep_logical_order() {
         .unwrap();
     assert_eq!(out[0].as_slice(), [4231.]);
 }
+
+#[test]
+fn shared_convolution_weights_are_packed_once() {
+    use crate::backend::Op;
+    let weights: Vec<_> = (0..128).map(|i| i as f32).collect();
+    let graph = model(
+        &[1, 2, 1, 1],
+        vec![
+            node("Conv", &["x", "w"], &["a"]),
+            node("Conv", &["x", "w"], &["b"]),
+        ],
+        vec![floats("w", &[64, 2, 1, 1], &weights)],
+        &["a", "b"],
+    );
+    let (mut plan, _, _) = crate::import::load(&graph, None).unwrap();
+    let mut steps = plan
+        .steps
+        .iter_mut()
+        .filter(|s| matches!(s.op, Op::Conv(_)));
+    let shared = steps.next().unwrap().src[1];
+    steps.next().unwrap().src[1] = shared;
+    let mut runner = Cpu::default().compile_owned(plan).unwrap();
+    let mut results = ["a", "b"].map(|name| crate::value::Tensor {
+        name: name.into(),
+        shape: vec![1, 64, 1, 1],
+        data: vec![0.; 64],
+    });
+    runner.run(&[1., 2.], &mut results).unwrap();
+    for output in results {
+        for (i, &v) in output.as_slice().iter().enumerate() {
+            assert_eq!(v, (6 * i + 2) as f32);
+        }
+    }
+}

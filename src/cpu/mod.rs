@@ -36,7 +36,8 @@ impl Backend for Cpu {
             for &id in p.steps.iter().flat_map(|s| &s.src).chain(&p.outputs) {
                 uses[id] += 1;
             }
-            for (index, s) in p.steps.iter().enumerate() {
+            let mut shared = std::collections::HashMap::new();
+            for (index, s) in p.steps.iter_mut().enumerate() {
                 if let Op::MatMul { m, k, n } = s.op
                     && n >= 32
                     && m >= 8
@@ -65,6 +66,10 @@ impl Backend for Cpu {
                     && c.output[3].is_multiple_of(8)
                 {
                     let id = s.src[1];
+                    if let Some(&slot) = shared.get(&(id, c.output[3])) {
+                        s.src[1] = slot;
+                        continue;
+                    }
                     let weights = p.slots[id]
                         .initial
                         .as_deref()
@@ -85,7 +90,17 @@ impl Backend for Cpu {
                             v.copy_from_slice(&weights[start..start + width]);
                         }
                     }
-                    p.slots[id].initial = Some(panels);
+                    if uses[id] == 1 {
+                        p.slots[id].initial = Some(panels);
+                    } else {
+                        // Other consumers may require the original layout.
+                        s.src[1] = p.slots.len();
+                        shared.insert((id, n), s.src[1]);
+                        p.slots.push(Slot {
+                            size: panels.len(),
+                            initial: Some(panels),
+                        });
+                    }
                 }
             }
         }
