@@ -1,4 +1,5 @@
 use super::{Conv, activate};
+use crate::gpu::projection::{Store, dense};
 use std::fmt::Write;
 
 // Compute up to 64 output channels per workgroup. Stage 16 columns of A and
@@ -83,17 +84,11 @@ fn panels(
     if gx > 65535 || gy > 65535 {
         return None;
     }
-    if conv.is_none()
-        && !maximum
-        && k >= 384
-        && n >= 256
-        && k.is_multiple_of(32)
-        && n.is_multiple_of(64)
-    {
-        return projection(m, k, n, len, false, false);
+    if conv.is_none() && !maximum && dense(k, n) {
+        return projection(m, k, n, len, Store::Dense);
     }
     if maximum && m.is_multiple_of(128) && n >= 4096 {
-        return projection(m, k, n, len, true, false);
+        return projection(m, k, n, len, Store::Maximum);
     }
     let (bias_decl, destination, init) = if conv.is_some() {
         (
@@ -375,13 +370,18 @@ pub(super) fn projection(
     k: usize,
     n: usize,
     len: usize,
-    pool: bool,
-    compact: bool,
+    store: Store,
 ) -> Option<(String, [u32; 2])> {
+    let compact = matches!(store, Store::Compact);
+    let pool = matches!(store, Store::Maximum);
     let (tm, tn, th, tk) = if compact {
         (32, 64, 8, 32)
     } else if pool {
         (128, 64, 16, 16)
+    } else if n.is_multiple_of(128) && m.div_ceil(64) * (n / 128) >= 64 {
+        // Wide tiles reuse each input row across twice as many columns.
+        // Reserve them for full panels with enough independent groups.
+        (32, 128, 4, 16)
     } else if m <= 256 && n <= 1536 {
         // Smaller output tiles launch enough groups for short sequences.
         (16, 32, 8, 32)
@@ -409,18 +409,43 @@ pub(super) fn projection(
     }
     let swizzle = n >= 4096;
     let order = if swizzle { "id.yxz" } else { "id" };
-    let (map, output) = if compact {
-        (
+    let (map, output) = match store {
+        Store::Compact => (
             "@group(0) @binding(2) var<storage,read> runs:array<u32>;var<workgroup> total:u32;",
             3,
+        ),
+        Store::Dense | Store::Maximum => ("", 2),
+        Store::Residual { .. } => (
+            "@group(0) @binding(2) var<storage,read> bias:array<vec4<f32>>;
+             @group(0) @binding(3) var<storage,read> skip:array<vec4<f32>>;",
+            4,
+        ),
+        Store::Bias { .. } | Store::Gelu(_) => (
+            "@group(0) @binding(2) var<storage,read> bias:array<vec4<f32>>;",
+            3,
+        ),
+    };
+    let (scale, output) = if matches!(store, Store::Residual { scaled: true }) {
+        (
+            "@group(0) @binding(4) var<storage,read> extra:array<vec4<f32>>;",
+            5,
         )
     } else {
-        ("", 2)
+        ("", output)
+    };
+    let activation = if let Store::Gelu(kind) = store {
+        format!(
+            "fn gelu(v:f32)->f32{{{}}}",
+            super::ops::erf(kind, "return ")
+        )
+    } else {
+        String::new()
     };
     let mut code=format!("
       @group(0) @binding(0) var<storage,read> a:array<vec4<f32>>;
       @group(0) @binding(1) var<storage,read> b:array<vec4<f32>>;
-      {map}
+      {map}{scale}
+      {activation}
       @group(0) @binding({output}) var<storage,read_write> dst:array<vec4<f32>>;
       var<workgroup> left: array<vec4<f32>,{}>;
       var<workgroup> right: array<vec4<f32>,{}>;
@@ -523,9 +548,40 @@ pub(super) fn projection(
             .unwrap();
         }
     } else {
+        // Bias belongs after the last FMA. All dense tiles span whole
+        // columns, so one bias vector is safe even on the final row tile.
+        if !matches!(store, Store::Dense) {
+            code.push_str("let shift=bias[j];");
+        }
         for r in 0..rows {
             write!(code, "let r{r}=start+l.y+{}u;if(r{r}<{m}u){{", r * th).unwrap();
-            write!(code, "dst[(batch*{m}u+r{r})*{pitch}u+j]=z{r};").unwrap();
+            match store {
+                Store::Residual { scaled } => {
+                    // Same operation order as the standalone BiasResidual.
+                    let product = if scaled { "sum*extra[j]" } else { "sum" };
+                    write!(
+                        code,
+                        "let o=r{r}*{pitch}u+j;let sum=z{r}+shift;let value={product};
+                         dst[o]=value+skip[o];"
+                    )
+                    .unwrap();
+                }
+                _ => {
+                    match store {
+                        Store::Bias { first: true } => write!(code, "z{r}=shift+z{r};").unwrap(),
+                        Store::Bias { first: false } => write!(code, "z{r}=z{r}+shift;").unwrap(),
+                        Store::Gelu(_) => {
+                            write!(
+                                code,
+                                "let v=z{r}+shift;z{r}=vec4<f32>(gelu(v.x),gelu(v.y),gelu(v.z),gelu(v.w));"
+                            )
+                            .unwrap();
+                        }
+                        _ => {}
+                    }
+                    write!(code, "dst[(batch*{m}u+r{r})*{pitch}u+j]=z{r};").unwrap();
+                }
+            }
             code.push('}');
         }
     }

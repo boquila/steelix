@@ -3,6 +3,7 @@
 mod attention;
 mod gate;
 mod heads;
+mod projection;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 mod replay;
 mod runs;
@@ -26,6 +27,7 @@ enum Kernel<'a> {
     Standard(&'a Step),
     Gated(&'a Conv, usize),
     Compact(&'a Step),
+    Projection(&'a Step, projection::Store),
     Rotated(&'a Step, heads::Transform),
     RowStarts {
         rows: usize,
@@ -114,13 +116,21 @@ impl Backend for Wgpu {
         crate::backend::post::fuse(&mut plan.0);
         // Prove row equivalence while every value still has a unique slot.
         // Resolve its bindings only after the arena assigns physical slots.
-        // The layout annotations use final step indices. Slot reuse
-        // changes bindings but preserves step order.
-        let rotated = heads::fuse(&mut plan.0);
+        let mut rotated = heads::fuse(&mut plan.0);
         let schedule = runs::schedule(&plan.0);
+        // Keep the compact row schedule intact. Otherwise only slot IDs
+        // change after we assign indices to fused projection stores.
+        let stores = if schedule.is_none() {
+            projection::fuse(&mut plan.0, &mut rotated)
+        } else {
+            Vec::new()
+        };
         let mut plan = plan.finish()?;
         let steps = std::mem::take(&mut plan.steps);
-        let commands = runs::lower(&steps, &mut plan.slots, schedule, rotated);
+        let mut commands = runs::lower(&steps, &mut plan.slots, schedule, rotated);
+        for (i, store) in stores {
+            commands[i].kernel = Kernel::Projection(&steps[i], store);
+        }
         let (adapter, device, queue) = Self::open()?;
         #[cfg(any(target_os = "linux", target_os = "windows"))]
         let info = adapter.get_info();

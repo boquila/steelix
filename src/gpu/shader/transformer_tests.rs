@@ -829,17 +829,18 @@ fn attention32_on_wgpu() {
 
 #[test]
 #[ignore = "requires a WGPU adapter"]
-fn short_projection_tiles_do_not_cross_batch_edges() {
+fn projection_tiles_do_not_cross_batch_edges() {
     // The final tile has a single valid row in each matrix.
-    let (m, k, n) = (129, 384, 256);
-    let x: Vec<_> = (0..2 * m * k).map(|i| (i / k) as f32).collect();
-    let w: Vec<_> = (0..2 * k * n)
-        .map(|i| if i < k * n { 1. } else { -2. })
-        .collect();
-    let expected: Vec<_> = (0..2 * m * n)
-        .map(|i| (i / n * k) as f32 * if i < m * n { 1. } else { -2. })
-        .collect();
-    check(Op::MatMul { m, k, n }, &[&x, &w], &expected);
+    for (m, k, n) in [(129, 384, 256), (513, 384, 1024)] {
+        let x: Vec<_> = (0..2 * m * k).map(|i| (i / k) as f32).collect();
+        let w: Vec<_> = (0..2 * k * n)
+            .map(|i| (1 + i % n % 3) as f32 * if i < k * n { 1. } else { -2. })
+            .collect();
+        let expected: Vec<_> = (0..2 * m * n)
+            .map(|i| (i / n * k * (1 + i % n % 3)) as f32 * if i < m * n { 1. } else { -2. })
+            .collect();
+        check(Op::MatMul { m, k, n }, &[&x, &w], &expected);
+    }
 }
 
 fn channel_gate_plan(k: usize, n: usize, residual: bool, flat: bool) -> Plan {
@@ -1035,6 +1036,287 @@ fn channel_gate_on_wgpu() {
                 assert!((v - z).abs() <= 2e-5 * (1. + z.abs()), "{i}: {v} vs {z}");
             }
         }
+    }
+}
+
+// Reuse the projection input as the residual. Its lifetime must extend
+// through the last store even when both bindings name one physical slot.
+fn projection_residual_plan(scaled: bool) -> Plan {
+    let (m, n) = (69, 384);
+    let len = m * n;
+    let empty = |size| Slot {
+        size,
+        initial: None,
+    };
+    let constant = |data: Vec<f32>| Slot {
+        size: data.len(),
+        initial: Some(data),
+    };
+    let mut weights = vec![0.; n * n];
+    // Dot product #2 cancels two large values. Seeding it with the bias
+    // instead of adding bias after the last FMA loses a full unit.
+    weights[2] = 1.;
+    weights[n + 2] = 1.;
+    for i in 3..n {
+        weights[i * n + i] = 1.;
+    }
+    let add = |src, dst, kind, row| Step {
+        op: Op::Binary {
+            kind,
+            shape: vec![m, n],
+            a: vec![n, 1],
+            b: vec![if row { 0 } else { n }, 1],
+        },
+        src,
+        dst,
+        len,
+    };
+    let mut steps = vec![
+        Step {
+            op: Op::MatMul { m, k: n, n },
+            src: vec![0, 1],
+            dst: 2,
+            len,
+        },
+        add(vec![2, 3], 4, Binary::Add, true),
+    ];
+    if scaled {
+        steps.push(add(vec![4, 5], 6, Binary::Mul, true));
+    }
+    steps.push(add(
+        vec![if scaled { 6 } else { 4 }, 0],
+        7,
+        Binary::Add,
+        false,
+    ));
+    Plan {
+        input: 0,
+        input_shape: vec![m, n],
+        outputs: vec![7],
+        output_shapes: vec![vec![m, n]],
+        slots: vec![
+            empty(len),
+            constant(weights),
+            empty(len),
+            constant((0..n).map(|i| (i % 7) as f32 * 0.5).collect()),
+            empty(len),
+            constant((0..n).map(|i| (i % 5) as f32 - 1.).collect()),
+            empty(len),
+            empty(len),
+        ],
+        steps,
+    }
+}
+
+#[test]
+fn projection_residual_preserves_observers_and_layout() {
+    use super::super::projection::{Store, fuse};
+    let p = projection_residual_plan(true);
+    for id in [2, 4, 6] {
+        let mut visible = p.clone();
+        visible.outputs.push(id);
+        visible.output_shapes.push(visible.input_shape.clone());
+        post::fuse(&mut visible);
+        let stores = fuse(&mut visible, &mut []);
+        assert!(
+            !stores
+                .iter()
+                .any(|(_, s)| matches!(s, Store::Residual { .. }))
+        );
+        assert!(visible.steps.iter().any(|s| s.dst == id));
+    }
+    let mut shared = p.clone();
+    shared.slots.push(shared.slots[2].clone());
+    shared.steps.push(Step {
+        op: Op::Unary(Activation::Relu),
+        src: vec![2],
+        dst: 8,
+        len: shared.slots[2].size,
+    });
+    post::fuse(&mut shared);
+    assert!(fuse(&mut shared, &mut []).is_empty());
+
+    for i in [2, 3] {
+        let mut invalid = p.clone();
+        if let Op::Binary { b, .. } = &mut invalid.steps[i].op {
+            *b = if i == 2 { vec![1, 0] } else { vec![0, 1] };
+        }
+        post::fuse(&mut invalid);
+        assert!(
+            fuse(&mut invalid, &mut [])
+                .iter()
+                .all(|(_, s)| !matches!(s, Store::Residual { .. }))
+        );
+    }
+    let mut separate = p;
+    post::fuse(&mut separate);
+    if let Op::MatMul { m, .. } = &mut separate.steps[0].op {
+        *m = 23;
+    }
+    assert!(fuse(&mut separate, &mut []).is_empty());
+}
+
+fn validate_projection_store(mut p: Plan) {
+    use super::super::{Kernel, heads, projection, runs};
+    post::fuse(&mut p);
+    // Keep an unrelated head annotation in the schedule. Its step index
+    // changes when the projection consumes the following instructions.
+    for size in [23 * 64, 23 * 64, 69 * 384] {
+        p.slots.push(Slot {
+            size,
+            initial: (size == 23 * 64).then(|| vec![1.; size]),
+        });
+    }
+    let mut rotated = vec![(
+        p.steps.len(),
+        heads::Transform::Permuted(rotary::Layout {
+            heads: 6,
+            transpose: false,
+            scale: 1.,
+        }),
+    )];
+    p.steps.push(Step {
+        op: Op::Rotary {
+            width: 64,
+            prefix: 0,
+            period: 23 * 64,
+        },
+        src: vec![7, 8, 9],
+        dst: 10,
+        len: 69 * 384,
+    });
+    let stores = projection::fuse(&mut p, &mut rotated);
+    assert_eq!(stores.len(), 1);
+    assert_eq!(stores[0].0, 0);
+    assert_eq!(rotated[0].0, 1);
+    assert_eq!(p.steps.len(), 2);
+    p.reuse();
+    let mut cmds = runs::lower(&p.steps, &mut p.slots, None, rotated);
+    cmds[0].kernel = Kernel::Projection(&p.steps[0], stores[0].1);
+    assert!(matches!(
+        cmds[1].kernel,
+        Kernel::Rotated(_, heads::Transform::Permuted(_))
+    ));
+    assert_eq!(cmds[0].src[0], cmds[0].src[3]);
+    assert!(!cmds[0].src.contains(&cmds[0].dst));
+    assert_eq!(cmds[0].dst, p.outputs[0]);
+    assert_staged_projection(&cmds[0].kernel);
+}
+
+fn assert_staged_projection(kernel: &super::super::Kernel<'_>) {
+    use wgpu::naga::{front::wgsl, valid};
+    let (program, _) = kernel.program();
+    assert!(!program.clear_workgroup);
+    assert!(program.text.contains("workgroupBarrier()"));
+    let source = program.text;
+    let module =
+        wgsl::parse_str(&source).unwrap_or_else(|e| panic!("{}", e.emit_to_string(&source)));
+    valid::Validator::new(valid::ValidationFlags::all(), valid::Capabilities::empty())
+        .validate(&module)
+        .unwrap();
+}
+
+#[test]
+fn projection_residual_shaders_validate() {
+    for scaled in [false, true] {
+        validate_projection_store(projection_residual_plan(scaled));
+    }
+}
+
+fn check_projection_store(p: Plan, scaled: bool) {
+    let mut runner = Wgpu.compile_imported(ImportedPlan(p.clone())).unwrap();
+    let mut out = Tensor {
+        typed: Default::default(),
+        shape: p.output_shapes[0].clone(),
+        data: vec![f32::NAN; 69 * 384],
+    };
+    for seed in [11usize, 23] {
+        let mut x: Vec<_> = (0..69 * 384)
+            .map(|i| ((i * seed + i / 3) % 103) as f32 / 64. - 0.75)
+            .collect();
+        for row in x.as_chunks_mut::<384>().0 {
+            row[0] = 33_554_432.;
+            row[1] = -33_554_432.;
+        }
+        runner.run(&x, std::slice::from_mut(&mut out)).unwrap();
+        for (i, &v) in out.as_slice().iter().enumerate() {
+            let c = i % 384;
+            let dot = if c < 3 { 0. } else { x[i] };
+            let value = dot + (c % 7) as f32 * 0.5;
+            let gain = if scaled { (c % 5) as f32 - 1. } else { 1. };
+            assert_eq!(v, value * gain + x[i], "output index {i}");
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires a WGPU adapter"]
+fn projection_residual_on_wgpu() {
+    for scaled in [false, true] {
+        check_projection_store(projection_residual_plan(scaled), scaled);
+    }
+}
+
+#[test]
+fn projection_residual_keeps_normalized_rotation() {
+    use super::super::{Kernel, heads, projection, runs};
+    let mut p = projection_residual_plan(true);
+    let mut norm = normalized_plan();
+    let offset = p.slots.len();
+    let size = norm.slots[norm.input].size;
+    norm.slots[norm.input].initial = Some(vec![0.; size]);
+    p.outputs.push(offset + norm.outputs[0]);
+    p.output_shapes.extend(norm.output_shapes);
+    p.slots.extend(norm.slots);
+    for mut step in norm.steps {
+        step.dst += offset;
+        for id in &mut step.src {
+            *id += offset;
+        }
+        p.steps.push(step);
+    }
+    post::fuse(&mut p);
+    let mut rotated = heads::fuse(&mut p);
+    assert!(matches!(
+        rotated.as_slice(),
+        [(2, heads::Transform::Normalized { .. })]
+    ));
+    let stores = projection::fuse(&mut p, &mut rotated);
+    assert_eq!(stores.len(), 1);
+    assert_eq!(rotated[0].0, 1);
+    p.reuse();
+    let commands = runs::lower(&p.steps, &mut p.slots, None, rotated);
+    assert!(matches!(
+        commands[1].kernel,
+        Kernel::Rotated(_, heads::Transform::Normalized { .. })
+    ));
+    assert_eq!(commands[1].src.len(), 5);
+    assert_eq!(commands[1].dst, p.outputs[1]);
+    assert!(commands[1].kernel.program().0.clear_workgroup);
+}
+
+#[test]
+fn projection_bias_and_gelu_shaders_validate() {
+    use super::super::{Kernel, projection};
+    for activation in [None, Some(Map::Gelu), Some(Map::ErfGelu)] {
+        let mut p = projection_residual_plan(false);
+        p.steps.truncate(2);
+        p.outputs[0] = 4;
+        if let Some(kind) = activation {
+            p.steps.push(Step {
+                op: Op::Map(kind),
+                src: vec![4],
+                dst: 7,
+                len: 69 * 384,
+            });
+            p.outputs[0] = 7;
+        }
+        post::fuse(&mut p);
+        let stores = projection::fuse(&mut p, &mut []);
+        assert_eq!(p.steps.len(), 1);
+        assert_eq!(stores.len(), 1);
+        p.reuse();
+        assert_staged_projection(&Kernel::Projection(&p.steps[0], stores[0].1));
     }
 }
 
@@ -1425,12 +1707,11 @@ fn only_fully_staged_tiles_omit_the_workgroup_clear() {
         (65, 128, 68),
         (201, 384, 384),
         (514, 768, 1024),
+        (129, 384, 4096),
         (1537, 1536, 256),
     ] {
         let step = project(m, k, n);
-        let (source, _) = Kernel::Standard(&step).program();
-        assert!(!source.clear_workgroup);
-        assert!(source.text.contains("workgroupBarrier()"));
+        assert_staged_projection(&Kernel::Standard(&step));
     }
     let step = project(7, 128, 64);
     assert!(Kernel::Standard(&step).program().0.clear_workgroup);

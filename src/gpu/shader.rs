@@ -90,6 +90,12 @@ impl super::Kernel<'_> {
         let plain = match *self {
             Self::Standard(s) => return standard(s),
             Self::Gated(c, inputs) => return staged(matmul::gated(*c, inputs)),
+            Self::Projection(s, store) => {
+                let Op::MatMul { m, k, n } = s.op else {
+                    unreachable!("only a dense matrix has a fused store");
+                };
+                return staged(matmul::projection(m, k, n, s.len, store).unwrap());
+            }
             Self::Rotated(s, super::heads::Transform::Permuted(layout)) => {
                 super::heads::shader(s, layout)
             }
@@ -105,7 +111,8 @@ impl super::Kernel<'_> {
             Self::RowIndex { rows } => super::runs::index(rows),
             Self::Compact(s) => match s.op {
                 Op::MatMul { m, k, n } => {
-                    return staged(matmul::projection(m, k, n, s.len, false, true).unwrap());
+                    let store = super::projection::Store::Compact;
+                    return staged(matmul::projection(m, k, n, s.len, store).unwrap());
                 }
                 Op::MultiHeadAttention {
                     batch,

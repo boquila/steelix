@@ -29,6 +29,23 @@ fn fourier(len: usize, hop: usize, frames: usize, signal: usize, window: bool) -
         }}
     }}")
 }
+
+// Keep both GELU formulas and their operation order identical in the
+// scalar map and each component of the vectorized projection store.
+pub(super) fn erf(kind: Map, target: &str) -> String {
+    let (arg, result) = match kind {
+        Map::Gelu => ("v*0.70710678118", "0.5*v*(1.0+e)"),
+        Map::ErfGelu => ("v/1.41421356237", "v*(1.0+e)*0.5"),
+        Map::Erf => ("v", "e"),
+        _ => unreachable!("only erf and its GELU variants"),
+    };
+    format!(
+        "let x={arg};let t=1.0/(1.0+0.3275911*abs(x));
+        let p=(((((1.061405429*t-1.453152027)*t)+1.421413741)*t-0.284496736)*t+0.254829592)*t;
+        let e=sign(x)*(1.0-p*exp(-x*x));{target}{result};"
+    )
+}
+
 pub(super) fn body(op: &Op, count: &mut usize) -> String {
     match *op{
         Op::Map(f)|Op::BiasGelu{kind:f,..}=>{
@@ -42,14 +59,7 @@ pub(super) fn body(op: &Op, count: &mut usize) -> String {
                     } else {
                         "a[i]".into()
                     };
-                    let (arg,result)=match f {
-                        Map::Gelu=>("v*0.70710678118","0.5*v*(1.0+e)"),
-                        Map::ErfGelu=>("v/1.41421356237","v*(1.0+e)*0.5"),
-                        _=>("v","e"),
-                    };
-                    return format!("let v={input};let x={arg};let t=1.0/(1.0+0.3275911*abs(x));
-                        let p=(((((1.061405429*t-1.453152027)*t)+1.421413741)*t-0.284496736)*t+0.254829592)*t;
-                        let e=sign(x)*(1.0-p*exp(-x*x));dst[i]={result};")
+                    return format!("let v={input};{}", erf(f, "dst[i]="))
                 }
             };
             format!("let x=a[i];dst[i]={expr};")
