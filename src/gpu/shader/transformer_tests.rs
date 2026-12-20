@@ -15,6 +15,26 @@ fn attention(tokens: usize, heads: usize, kv_heads: usize, width: usize) -> Op {
 fn transformer_shaders_validate() {
     use wgpu::naga::{front::wgsl, valid};
     for (op, inputs, len) in [
+        (
+            Op::Reduce {
+                kind: Reduction::Sum,
+                width: 513,
+                inner: 3,
+            },
+            1,
+            6,
+        ),
+        (Op::GlobalAveragePool { spatial: 257 }, 1, 3),
+        (Op::MatMul { m: 3, k: 385, n: 7 }, 2, 42),
+        (
+            Op::MaxProjection {
+                rows: 64,
+                k: 128,
+                n: 68,
+            },
+            2,
+            136,
+        ),
         (Op::Map(Map::TanhGelu), 1, 18),
         (Op::CumSum { width: 3, inner: 2 }, 1, 18),
         (
@@ -218,4 +238,79 @@ fn grouped_attention_on_wgpu() {
         }
         check(attention(t, h, kh, w), &[&q, &k, &v, &bias], &out);
     }
+}
+
+#[test]
+#[ignore = "requires a WGPU adapter"]
+fn long_parallel_reductions_and_independent_matrices_on_wgpu() {
+    // Uneven reduction lengths and striding across three output channels.
+    let x: Vec<_> = (0..6 * 513).map(|i| (i % 37) as f32 - 18.).collect();
+    let sums: Vec<f32> = (0..6)
+        .map(|i| (0..513).map(|j| x[(i / 3 * 513 + j) * 3 + i % 3]).sum())
+        .collect();
+    check(
+        Op::Reduce {
+            kind: Reduction::Sum,
+            width: 513,
+            inner: 3,
+        },
+        &[&x],
+        &sums,
+    );
+    check(
+        Op::Reduce {
+            kind: Reduction::Mean,
+            width: 513,
+            inner: 3,
+        },
+        &[&x],
+        &sums.iter().map(|n| n / 513.).collect::<Vec<_>>(),
+    );
+    let avg: Vec<_> = x
+        .as_chunks::<513>()
+        .0
+        .iter()
+        .map(|v| v.iter().sum::<f32>() / 513.)
+        .collect();
+    check(Op::GlobalAveragePool { spatial: 513 }, &[&x], &avg);
+    let b: Vec<_> = (0..2 * 513 * 7).map(|i| (i % 11) as f32 - 5.).collect();
+    let expected: Vec<f32> = (0..42)
+        .map(|i| {
+            (0..513)
+                .map(|k| x[i / 7 * 513 + k] * b[(i / 21 * 513 + k) * 7 + i % 7])
+                .sum()
+        })
+        .collect();
+    check(Op::MatMul { m: 3, k: 513, n: 7 }, &[&x, &b], &expected);
+}
+
+#[test]
+#[ignore = "requires a WGPU adapter"]
+fn adjacent_wide_projections_pool_separately_on_wgpu() {
+    // Partial final column tile. Every sample has its maximum at a
+    // different end of the window in even and odd columns.
+    let n = 4100;
+    let x: Vec<_> = (0..4 * 64 * 128).map(|i| (i / 128) as f32).collect();
+    let b: Vec<_> = (0..128 * n)
+        .map(|i| if i % 2 == 0 { 1. } else { -1. })
+        .collect();
+    let expected: Vec<_> = (0..4 * n)
+        .map(|i| {
+            let start = (i / n * 64) as f32;
+            if i % 2 == 0 {
+                128. * (start + 63.)
+            } else {
+                -128. * start
+            }
+        })
+        .collect();
+    check(
+        Op::MaxProjection {
+            rows: 64,
+            k: 128,
+            n,
+        },
+        &[&x, &b],
+        &expected,
+    );
 }

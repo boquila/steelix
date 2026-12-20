@@ -124,7 +124,7 @@ unsafe fn prepare(c: Conv, x: &[f32], first: usize, tiles: usize, dst: &mut [f32
     }
 }
 #[target_feature(enable = "avx512f")]
-unsafe fn gemm(
+unsafe fn gemm<const GROUPS: usize>(
     c: Conv,
     x: &[f32],
     w: &[f32],
@@ -143,59 +143,66 @@ unsafe fn gemm(
     // of weights holds 16 × ic × 32 floats. The final row and column
     // are clipped before accessing the residual or writing the output.
     unsafe {
-        let mut m = [[[z; 2]; PACK]; 16];
-        for (t, sums) in m.iter_mut().enumerate() {
-            let mut acc = [[z; 2]; PACK];
-            let xp = x.as_ptr().add(t * PACK * ic);
+        let mut blocks = [[[[z; 2]; PACK]; 16]; GROUPS];
+        for t in 0..16 {
             let wp = w.as_ptr().add((j * 16 + t * 32) * ic);
-            for k in 0..ic {
-                let wa = _mm512_loadu_ps(wp.add(k * 32));
-                let wb = _mm512_loadu_ps(wp.add(k * 32 + 16));
-                for (p, part) in acc.iter_mut().enumerate() {
-                    let b = _mm512_set1_ps(*xp.add(ic * p + k));
-                    part[0] = _mm512_fmadd_ps(b, wa, part[0]);
-                    part[1] = _mm512_fmadd_ps(b, wb, part[1]);
+            for start in (0..ic).step_by(128) {
+                for (g, m) in blocks.iter_mut().enumerate() {
+                    let xp = x.as_ptr().add((g * 16 + t) * PACK * ic);
+                    let mut acc = m[t];
+                    for k in start..(start + 128).min(ic) {
+                        let wa = _mm512_loadu_ps(wp.add(k * 32));
+                        let wb = _mm512_loadu_ps(wp.add(k * 32 + 16));
+                        for (p, part) in acc.iter_mut().enumerate() {
+                            let b = _mm512_set1_ps(*xp.add(ic * p + k));
+                            part[0] = _mm512_fmadd_ps(b, wa, part[0]);
+                            part[1] = _mm512_fmadd_ps(b, wb, part[1]);
+                        }
+                    }
+                    m[t] = acc;
                 }
             }
-            *sums = acc;
         }
-        // Aᵀ m A followed by bias, optional residual, then activation.
-        for p in 0..PACK.min(tiles - first) {
-            let t = first + p;
-            let b = t / batch;
-            let y = t % batch / row * 2;
-            let a = t % row * 2;
-            for v in 0..2 {
-                let mut q = [[z; 2]; 4];
-                for k in 0..4 {
-                    let a0 = m[4 * k][p][v];
-                    let a1 = m[4 * k + 1][p][v];
-                    let a2 = m[4 * k + 2][p][v];
-                    let a3 = m[4 * k + 3][p][v];
-                    q[k] = [
-                        _mm512_add_ps(a0, _mm512_add_ps(a1, a2)),
-                        _mm512_sub_ps(_mm512_sub_ps(a1, a2), a3),
-                    ];
-                }
-                let bias = _mm512_loadu_ps(params.0.as_ptr().add(j + 16 * v));
-                for u in 0..2 {
-                    if a + u >= width {
-                        continue;
+        for (g, m) in blocks.iter().enumerate() {
+            let first = first + g * PACK;
+            // Aᵀ m A followed by bias, optional residual, then activation.
+            for p in 0..PACK.min(tiles - first) {
+                let t = first + p;
+                let b = t / batch;
+                let y = t % batch / row * 2;
+                let a = t % row * 2;
+                for v in 0..2 {
+                    let mut q = [[z; 2]; 4];
+                    for k in 0..4 {
+                        let a0 = m[4 * k][p][v];
+                        let a1 = m[4 * k + 1][p][v];
+                        let a2 = m[4 * k + 2][p][v];
+                        let a3 = m[4 * k + 3][p][v];
+                        q[k] = [
+                            _mm512_add_ps(a0, _mm512_add_ps(a1, a2)),
+                            _mm512_sub_ps(_mm512_sub_ps(a1, a2), a3),
+                        ];
                     }
-                    let r = [
-                        _mm512_add_ps(q[0][u], _mm512_add_ps(q[1][u], q[2][u])),
-                        _mm512_sub_ps(_mm512_sub_ps(q[1][u], q[2][u]), q[3][u]),
-                    ];
-                    for (d, result) in r.into_iter().enumerate() {
-                        if y + d >= h {
+                    let bias = _mm512_loadu_ps(params.0.as_ptr().add(j + 16 * v));
+                    for u in 0..2 {
+                        if a + u >= width {
                             continue;
                         }
-                        let off = (((b * h + y + d) * width + a + u) * oc) + j + 16 * v;
-                        let mut val = _mm512_add_ps(bias, result);
-                        if let Some(res) = params.1 {
-                            val = _mm512_add_ps(val, _mm512_loadu_ps(res.as_ptr().add(off)));
+                        let r = [
+                            _mm512_add_ps(q[0][u], _mm512_add_ps(q[1][u], q[2][u])),
+                            _mm512_sub_ps(_mm512_sub_ps(q[1][u], q[2][u]), q[3][u]),
+                        ];
+                        for (d, result) in r.into_iter().enumerate() {
+                            if y + d >= h {
+                                continue;
+                            }
+                            let off = (((b * h + y + d) * width + a + u) * oc) + j + 16 * v;
+                            let mut val = _mm512_add_ps(bias, result);
+                            if let Some(res) = params.1 {
+                                val = _mm512_add_ps(val, _mm512_loadu_ps(res.as_ptr().add(off)));
+                            }
+                            _mm512_storeu_ps(out.add(off), finish(val, c.activation));
                         }
-                        _mm512_storeu_ps(out.add(off), finish(val, c.activation));
                     }
                 }
             }
@@ -224,6 +231,51 @@ pub(in crate::cpu) unsafe fn run(
             && params.1.is_none_or(|v| v.len() >= dst.len())
             && dst.len() == b * h * width * oc
     );
+    let groups = tiles.div_ceil(PACK);
+    let workers = rayon::current_num_threads().min(PASS);
+    if groups >= workers * 2 && ic * oc <= 16384 {
+        let span = 4usize.min(PASS / workers);
+        let chunk = groups.div_ceil(workers);
+        let task = chunk.min(span).min(groups / workers);
+        // Keep each group's transform and all its output channels on
+        // one worker while the transformed input is still in private cache.
+        scratch[..workers * task * block]
+            .par_chunks_exact_mut(task * block)
+            .enumerate()
+            .for_each(|(worker, d)| {
+                let end = ((worker + 1) * chunk).min(groups);
+                for start in (worker * chunk..end).step_by(task) {
+                    let count = task.min(end - start);
+                    // SAFETY: workers own disjoint contiguous tile ranges.
+                    // Tail tiles use the same clipping as the split schedule.
+                    unsafe {
+                        for i in 0..count {
+                            prepare(
+                                c,
+                                x,
+                                (start + i) * PACK,
+                                tiles,
+                                &mut d[i * block..(i + 1) * block],
+                            );
+                        }
+                        for p in 0..panels {
+                            for i in 0..count {
+                                gemm::<1>(
+                                    c,
+                                    &d[i * block..],
+                                    w,
+                                    params,
+                                    out.ptr(),
+                                    (start + i) * PACK..tiles,
+                                    p * 32,
+                                );
+                            }
+                        }
+                    }
+                }
+            });
+        return;
+    }
     for base in (0..tiles).step_by(PASS * PACK) {
         let groups = (tiles - base).div_ceil(PACK).min(PASS);
         let work = &mut scratch[..groups * block];
@@ -232,23 +284,94 @@ pub(in crate::cpu) unsafe fn run(
         work.par_chunks_exact_mut(block)
             .enumerate()
             .for_each(|(group, d)| unsafe { prepare(c, x, base + group * PACK, tiles, d) });
-        (0..groups * panels).into_par_iter().for_each(|job| {
-            let p = job / groups;
-            let g = job % groups;
-            // SAFETY: each job writes one distinct (tile group, channel
-            // panel) rectangle. The scoped iterator completes before reuse.
+        const MANY: usize = 4;
+        let span = if ic >= 256
+            && groups >= MANY
+            && panels * groups.div_ceil(MANY) >= rayon::current_num_threads()
+        {
+            MANY
+        } else {
+            1
+        };
+        let chunks = groups.div_ceil(span);
+        (0..chunks * panels).into_par_iter().for_each(|job| {
+            let p = job / chunks;
+            let g = job % chunks * span;
             unsafe {
-                gemm(
-                    c,
-                    &work[g * block..],
-                    w,
-                    params,
-                    out.ptr(),
-                    base + g * PACK..tiles,
-                    p * 32,
-                );
+                if span == MANY && g + MANY <= groups {
+                    gemm::<MANY>(
+                        c,
+                        &work[g * block..],
+                        w,
+                        params,
+                        out.ptr(),
+                        base + g * PACK..tiles,
+                        p * 32,
+                    );
+                } else {
+                    for i in g..(g + span).min(groups) {
+                        gemm::<1>(
+                            c,
+                            &work[i * block..],
+                            w,
+                            params,
+                            out.ptr(),
+                            base + i * PACK..tiles,
+                            p * 32,
+                        );
+                    }
+                }
             }
         });
+    }
+}
+
+#[test]
+fn batched_tail_tiles_use_their_own_input_and_weight_strips() {
+    if !is_x86_feature_detected!("avx512f") {
+        return;
+    }
+    // Two 5x5 tile grids yield seven packs, the last containing two tiles.
+    // Three workers force an uneven local schedule at 48 channels. At 272
+    // channels a four-pack product is followed by three individual packs,
+    // and the last reduction strip contains just 16 channels.
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(3)
+        .build()
+        .unwrap();
+    for ic in [48, 272] {
+        let c = Conv {
+            input: [2, 9, 9, ic],
+            output: [2, 9, 9, 64],
+            kernel: [3, 3],
+            stride: [1, 1],
+            pad: [1, 1],
+            groups: 1,
+            activation: Activation::Identity,
+        };
+        let x: Vec<_> = (0..162 * ic).map(|i| (i % 37) as f32 - 18.).collect();
+        let mut w = vec![0.; 9 * ic * 64];
+        for j in 0..64 {
+            // Tap both ends of the reduction and distinguish the two panels.
+            w[(4 * ic + j % 32) * 64 + j] = 2.;
+            w[(5 * ic - 1) * 64 + j] = if j < 32 { 1. } else { -1. };
+        }
+        let weights = pack(c, &w).unwrap();
+        let mut dst = vec![f32::NAN; 162 * 64];
+        let mut scratch = vec![f32::NAN; size(c)];
+        pool.install(|| {
+            // SAFETY: AVX-512 was detected and all buffers match the convolution.
+            unsafe { run(c, &x, &weights, (&[0.; 64], None), &mut dst, &mut scratch) };
+        });
+        for (row, pixel) in dst.as_chunks::<64>().0.iter().zip(x.chunks_exact(ic)) {
+            for (j, &actual) in row.iter().enumerate() {
+                let last = pixel[ic - 1];
+                assert_eq!(
+                    actual,
+                    2. * pixel[j % 32] + if j < 32 { last } else { -last }
+                );
+            }
+        }
     }
 }
 

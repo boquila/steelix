@@ -7,10 +7,51 @@ pub(super) fn fuse(plan: &mut Plan) -> Vec<Kernel> {
     let mut remaining = std::mem::take(&mut plan.steps).into_iter();
     while let Some(mut step) = remaining.next() {
         let mut kernel = Kernel::Generic;
+        #[cfg(target_arch = "x86_64")]
+        if uses[step.dst] == 1
+            && is_x86_feature_detected!("avx512f")
+            && let Some((conv, n)) = joined(&step, remaining.as_slice(), &plan.slots)
+        {
+            let _ = remaining.nth(n - 1);
+            plan.steps.push(conv);
+            kernels.push(Kernel::Joined);
+            continue;
+        }
         if uses[step.dst] == 1 {
             if let [a, b, ..] = remaining.as_slice()
                 && resize_pair(&step, a, b)
             {
+                #[cfg(target_arch = "x86_64")]
+                if is_x86_feature_detected!("avx512f")
+                    && uses[a.dst] == 1
+                    && let Some(conv) = remaining.as_slice().get(2)
+                    && let Op::Resize {
+                        input: [batch, h, w, channels],
+                        scale: [2, 2],
+                    } = step.op
+                    && w.is_multiple_of(4)
+                    && let Op::Conv(c) = conv.op
+                    && conv.src.len() == 3
+                    && conv.src[0] == a.dst
+                    && plan.slots[conv.src[1]].initial.is_some()
+                    && simd::wide(c)
+                    && c.kernel == [1, 1]
+                    && c.pad == [0, 0]
+                    && c.stride == [1, 1]
+                    && c.input[..3] == [batch, h * 2, w * 2]
+                    && c.output[..3] == c.input[..3]
+                    && c.output[3].is_multiple_of(32)
+                    && c.input[3] > channels
+                    && c.input.iter().product::<usize>() == a.len
+                {
+                    let mut next = conv.clone();
+                    next.src[0] = step.src[0];
+                    next.src.push(b.src[0]);
+                    plan.steps.push(next);
+                    kernels.push(Kernel::Upsample(channels));
+                    let _ = remaining.nth(2);
+                    continue;
+                }
                 step.src.push(b.src[0]);
                 step.dst = a.dst;
                 step.len = a.len;
@@ -110,6 +151,65 @@ fn shuffle_rows(step: &Step, next: &Step) -> Option<usize> {
     .then_some(sy)
 }
 
+// Fold a contiguous channel concatenation into its only 1x1 consumer.
+// Keep the original fragment order so every accumulator sees the same K order.
+#[cfg(target_arch = "x86_64")]
+fn joined(first: &Step, rest: &[Step], slots: &[Slot]) -> Option<(Step, usize)> {
+    let Op::Copy {
+        rows,
+        width,
+        from: 0,
+        to: 0,
+        src_pitch,
+        dst_pitch,
+    } = first.op
+    else {
+        return None;
+    };
+    if !rows.is_multiple_of(8)
+        || width == 0
+        || src_pitch != width
+        || !dst_pitch.is_multiple_of(width)
+        || rows * dst_pitch != first.len
+    {
+        return None;
+    }
+    let parts = dst_pitch / width;
+    if !(2..=4).contains(&parts) || rest.len() < parts {
+        return None;
+    }
+    let next = &rest[parts - 1];
+    let Op::Conv(c) = next.op else { return None };
+    if next.src.len() != 3
+        || next.src[0] != first.dst
+        || slots[next.src[1]].initial.is_none()
+        || !simd::wide(c)
+        || c.input[3] != dst_pitch
+        || !c.output[3].is_multiple_of(32)
+        || c.input[..3] != c.output[..3]
+        || c.output[3] * rows != next.len
+        || c.pad != [0, 0]
+        || c.kernel != [1, 1]
+        || c.stride != [1, 1]
+    {
+        return None;
+    }
+    let mut step = next.clone();
+    step.src[0] = first.src[0];
+    for (i, s) in rest[..parts - 1].iter().enumerate() {
+        if s.dst != first.dst
+            || s.len != first.len
+            || !matches!(s.op,Op::Copy{
+            rows:r,width:w,from:0,to,src_pitch:a,dst_pitch:b
+        } if rows==r && w==width && to==(i+1)*width && a==width && b==dst_pitch)
+        {
+            return None;
+        }
+        step.src.push(s.src[0]);
+    }
+    Some((step, parts))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -141,18 +241,280 @@ mod tests {
         let cpu = Cpu { threads: 2 };
         let input = values(plan.slots[0].size);
         let run = |mut exec: Box<dyn Executable>| {
-            let mut out = Tensor {
-                name: "result".into(),
-                shape: plan.output_shapes[0].clone(),
-                data: vec![0.; plan.slots[plan.outputs[0]].size],
-            };
-            exec.run(&input, std::slice::from_mut(&mut out)).unwrap();
-            out.data
+            let mut out: Vec<_> = plan
+                .output_shapes
+                .iter()
+                .map(|shape| Tensor {
+                    name: "result".into(),
+                    shape: shape.clone(),
+                    data: vec![f32::NAN; shape.iter().product()],
+                })
+                .collect();
+            exec.run(&input, &mut out).unwrap();
+            out.into_iter().map(|v| v.data).collect::<Vec<_>>()
         };
         assert_eq!(
             run(cpu.compile_imported(ImportedPlan(plan.clone())).unwrap()),
             run(cpu.compile(plan).unwrap()),
         );
+    }
+
+    fn observe(p: &mut Plan, id: usize) {
+        p.outputs.push(id);
+        p.output_shapes.push(vec![p.slots[id].size]);
+    }
+
+    fn span(src: usize, dst: usize, rows: usize, width: usize, to: usize, pitch: usize) -> Step {
+        Step {
+            op: Op::Copy {
+                rows,
+                width,
+                from: 0,
+                to,
+                src_pitch: width,
+                dst_pitch: pitch,
+            },
+            src: vec![src],
+            dst,
+            len: rows * pitch,
+        }
+    }
+
+    #[test]
+    fn planar_stem_crosses_samples_and_restarts_inside_a_sample() {
+        // Nine output rows on two workers. The second stripe begins at
+        // row two of the middle sample and must regenerate its top halo.
+        let a = Conv {
+            input: [3, 12, 32, 3],
+            output: [3, 6, 16, 16],
+            kernel: [3, 3],
+            stride: [2, 2],
+            pad: [1, 1],
+            groups: 1,
+            activation: Activation::Silu,
+        };
+        let b = Conv {
+            input: a.output,
+            output: [3, 3, 8, 32],
+            activation: Activation::Relu,
+            ..a
+        };
+        let p = graph(
+            &[3456, 3456, 432, 16, 4608, 4608, 32, 2304],
+            &[2, 3, 5, 6],
+            vec![
+                Step {
+                    op: Op::Permute {
+                        shape: a.input.to_vec(),
+                        strides: vec![1152, 32, 1, 384],
+                    },
+                    src: vec![0],
+                    dst: 1,
+                    len: 3456,
+                },
+                Step {
+                    op: Op::Conv(a),
+                    src: vec![1, 2, 3],
+                    dst: 4,
+                    len: 4608,
+                },
+                Step {
+                    op: Op::Conv(b),
+                    src: vec![4, 5, 6],
+                    dst: 7,
+                    len: 2304,
+                },
+            ],
+        );
+        parity(&p);
+        let mut observed = p.clone();
+        observe(&mut observed, 4);
+        parity(&observed);
+        #[cfg(target_arch = "x86_64")]
+        {
+            // Matching itself is safe to exercise without AVX-512.
+            let take = |mut plan: Plan, wrong_layout: bool| {
+                plan.input = 1;
+                let mut transform = plan.steps.remove(0).op;
+                if wrong_layout && let Op::Permute { strides, .. } = &mut transform {
+                    strides.swap(1, 3);
+                }
+                simd::stem::Planar::take(&mut plan, &transform).is_some_and(|entry| {
+                    assert!(entry.scratch_len(64) <= 4608);
+                    true
+                })
+            };
+            assert!(take(p.clone(), false));
+            assert!(!take(p, true));
+            assert!(!take(observed, false));
+        }
+    }
+
+    #[test]
+    fn resized_channels_share_work_across_pixels_and_respect_observers() {
+        let c = Conv {
+            input: [2, 6, 16, 11],
+            output: [2, 6, 16, 64],
+            kernel: [1, 1],
+            stride: [1, 1],
+            pad: [0, 0],
+            groups: 1,
+            activation: Activation::Silu,
+        };
+        let mut p = graph(
+            &[240, 1152, 960, 2112, 704, 64, 12288],
+            &[1, 4, 5],
+            vec![
+                Step {
+                    op: Op::Resize {
+                        input: [2, 3, 8, 5],
+                        scale: [2, 2],
+                    },
+                    src: vec![0],
+                    dst: 2,
+                    len: 960,
+                },
+                span(2, 3, 192, 5, 0, 11),
+                span(1, 3, 192, 6, 5, 11),
+                Step {
+                    op: Op::Conv(c),
+                    src: vec![3, 4, 5],
+                    dst: 6,
+                    len: 12288,
+                },
+            ],
+        );
+        parity(&p);
+        #[cfg(target_arch = "x86_64")]
+        if is_x86_feature_detected!("avx512f") {
+            assert!(matches!(
+                fuse(&mut p.clone()).as_slice(),
+                [Kernel::Upsample(5)]
+            ));
+        }
+        observe(&mut p, 3);
+        assert!(matches!(
+            fuse(&mut p.clone()).as_slice(),
+            [Kernel::ResizeConcat, Kernel::Generic]
+        ));
+        parity(&p);
+        observe(&mut p, 2);
+        assert_eq!(fuse(&mut p.clone()).len(), 4);
+        parity(&p);
+    }
+
+    #[test]
+    fn pointwise_keeps_fragment_order_and_observed_concats() {
+        // Eight-pixel tiles straddle the two twelve-pixel samples.
+        for parts in 2..=4 {
+            let channels = parts * 5;
+            let c = Conv {
+                input: [2, 3, 4, channels],
+                output: [2, 3, 4, 64],
+                kernel: [1, 1],
+                stride: [1, 1],
+                pad: [0, 0],
+                groups: 1,
+                activation: Activation::Silu,
+            };
+            let mut steps: Vec<_> = (0..parts)
+                .map(|i| span(i, 4, 24, 5, i * 5, channels))
+                .collect();
+            steps.push(Step {
+                op: Op::Conv(c),
+                src: vec![4, 5, 6],
+                dst: 7,
+                len: 1536,
+            });
+            let mut p = graph(
+                &[120, 120, 120, 120, 24 * channels, channels * 64, 64, 1536],
+                &[1, 2, 3, 5, 6],
+                steps,
+            );
+            for (i, slot) in p.slots.iter_mut().enumerate().take(parts).skip(1) {
+                slot.initial.as_mut().unwrap().rotate_left(11 * i);
+            }
+            parity(&p);
+            #[cfg(target_arch = "x86_64")]
+            {
+                let matches = |q: &Plan| joined(&q.steps[0], &q.steps[1..], &q.slots).is_some();
+                assert!(matches(&p));
+                let mut gap = p.clone();
+                gap.steps[1] = span(1, 4, 24, 5, 4, channels);
+                assert!(!matches(&gap));
+                let mut residual = p.clone();
+                residual.steps[parts].src.push(0);
+                assert!(!matches(&residual));
+                if is_x86_feature_detected!("avx512f") {
+                    assert!(matches!(fuse(&mut p.clone()).as_slice(), [Kernel::Joined]));
+                }
+            }
+            observe(&mut p, 4);
+            assert_eq!(fuse(&mut p.clone()).len(), parts + 1);
+            parity(&p);
+        }
+    }
+
+    #[test]
+    fn nested_concat_preserves_neighbor_spans_and_optional_sigmoid() {
+        for sigmoid in [false, true] {
+            // Two rows per sample flatten into an 8192-element span between
+            // unequal prefix and suffix slices of the final result.
+            let mut steps = vec![span(0, 2, 4, 16, 0, 4096), span(1, 2, 4, 4080, 16, 4096)];
+            if sigmoid {
+                steps.push(Step {
+                    op: Op::Unary(Activation::Sigmoid),
+                    src: vec![2],
+                    dst: 3,
+                    len: 16384,
+                });
+            }
+            let mid = if sigmoid { 3 } else { 2 };
+            steps.extend([
+                span(4, 6, 2, 5, 0, 8200),
+                span(mid, 6, 2, 8192, 5, 8200),
+                span(5, 6, 2, 3, 8197, 8200),
+            ]);
+            let p = graph(&[64, 16320, 16384, 16384, 10, 6, 16400], &[1, 4, 5], steps);
+            parity(&p);
+            #[cfg(target_arch = "x86_64")]
+            let count = |mut plan: Plan| {
+                let mut kernels = fuse(&mut plan);
+                stitch::fuse(&mut plan, &mut kernels);
+                assert_eq!(kernels.len(), plan.steps.len());
+                kernels
+                    .iter()
+                    .filter(|k| {
+                        if let Kernel::Stitch {
+                            start,
+                            pitch,
+                            sigmoid: s,
+                        } = k
+                        {
+                            assert_eq!((*start, *pitch, *s), (5, 8200, sigmoid));
+                            true
+                        } else {
+                            false
+                        }
+                    })
+                    .count()
+            };
+            #[cfg(target_arch = "x86_64")]
+            {
+                assert_eq!(count(p.clone()), 2);
+                let mut unaligned = p.clone();
+                unaligned.steps[0] = span(0, 2, 4, 15, 0, 4096);
+                unaligned.steps[1] = span(1, 2, 4, 4081, 15, 4096);
+                assert_eq!(count(unaligned), 0);
+            }
+            for id in 2..=mid {
+                let mut observed = p.clone();
+                observe(&mut observed, id);
+                #[cfg(target_arch = "x86_64")]
+                assert_eq!(count(observed.clone()), 0);
+                parity(&observed);
+            }
+        }
     }
 
     #[test]

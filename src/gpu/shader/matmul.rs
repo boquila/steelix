@@ -13,11 +13,26 @@ pub(super) fn tiled(
     conv: Option<Conv>,
     maximum: bool,
 ) -> Option<(String, [u32; 2])> {
-    if m < 64 || k < 128 || !k.is_multiple_of(16) || (n < 64 || !n.is_multiple_of(4)) {
+    if m < 64 || k < 128 || n < 64 || !n.is_multiple_of(4) {
+        return None;
+    }
+    // Narrow inputs can still supply entire tiles if the kernel splits
+    // the image into disjoint patches. Flatten the patch, not the image.
+    let patch = conv.filter(|c| !c.input[3].is_multiple_of(16));
+    if let Some(c) = patch {
+        if c.stride != c.kernel
+            || c.pad != [0, 0]
+            || c.output[1] * c.kernel[0] != c.input[1]
+            || c.output[2] * c.kernel[1] != c.input[2]
+            || !k.is_multiple_of(4)
+        {
+            return None;
+        }
+    } else if !k.is_multiple_of(16) {
         return None;
     }
     let cols = n / 4;
-    let depth = k / 4;
+    let depth = k / 16 * 4;
     // Deep pointwise layers on small feature maps can launch too few
     // workgroups to keep the device busy. Halve the output rows per group.
     let height = if maximum {
@@ -47,7 +62,10 @@ pub(super) fn tiled(
         && k.is_multiple_of(32)
         && n.is_multiple_of(64)
     {
-        return Some(projection(m, k, n, len));
+        return Some(projection(m, k, n, len, false));
+    }
+    if maximum && m.is_multiple_of(128) && n >= 4096 {
+        return Some(projection(m, k, n, len, true));
     }
     let (bias_decl, destination, init) = if conv.is_some() {
         (
@@ -58,7 +76,35 @@ pub(super) fn tiled(
     } else {
         ("", 2, "vec4<f32>(0.0)")
     };
-    let read = if let Some(c) = conv
+    let mut input_type = "vec4<f32>";
+    let mut gather = String::new();
+    let read = if let Some(c) = patch {
+        let [kh, kw] = c.kernel;
+        let ow = c.output[2];
+        let span = kw * c.input[3];
+        let stride = c.input[2] * c.input[3];
+        if span.is_multiple_of(4) {
+            let span = span / 4;
+            let stride = stride / 4;
+            format!(
+                "let y=row/{ow}u*{kh}u+col/{span}u;
+                let x=row%{ow}u*{span}u+col%{span}u;
+                return a[y*{stride}u+x];"
+            )
+        } else {
+            // A vector may straddle two discontiguous rows of the patch.
+            input_type = "f32";
+            gather = format!(
+                "fn pixel(row:u32,i:u32)->f32{{
+                let y=row/{ow}u*{kh}u+i/{span}u;
+                let x=row%{ow}u*{span}u+i%{span}u;
+                return a[y*{stride}u+x];}}"
+            );
+            "let i=col*4u;
+             return vec4<f32>(pixel(row,i),pixel(row,i+1u),pixel(row,i+2u),pixel(row,i+3u));"
+                .to_owned()
+        }
+    } else if let Some(c) = conv
         && (c.kernel != [1, 1]
             || c.stride != [1, 1]
             || c.pad != [0, 0]
@@ -100,10 +146,11 @@ pub(super) fn tiled(
         write!(prefetch, "v{row}=b[wbase+(4u*pn+{row}u)*{cols}u];").unwrap();
     }
     let mut code = format!("
-            @group(0) @binding(0) var<storage,read> a:array<vec4<f32>>;
+            @group(0) @binding(0) var<storage,read> a:array<{input_type}>;
             @group(0) @binding(1) var<storage,read> b:array<vec4<f32>>;
             {bias_decl}
             @group(0) @binding({destination}) var<storage,read_write> dst:array<vec4<f32>>;
+            {gather}
             fn load(row:u32,col:u32)->vec4<f32>{{{read}}}
             var<workgroup> left: array<vec4<f32>,{lanes}>;
             var<workgroup> right: array<vec4<f32>,256>;
@@ -156,6 +203,26 @@ pub(super) fn tiled(
         write!(code, "if(t<16u){{dst[g.y*{cols}u+j]=left[t];}}").unwrap();
     } else {
         code.push_str(tail);
+        // Finish a partial patch depth in registers, keeping the input
+        // order and never prefetching beyond the last weight.
+        if depth < k / 4 {
+            write!(code, "for(var p={depth}u;p<{}u;p++){{", k / 4).unwrap();
+            for r in 0..4 {
+                write!(
+                    code,
+                    "let x{r}=load(min(start+l.y+{}u,{m}u-1u),p);",
+                    r * height
+                )
+                .unwrap();
+            }
+            for q in 0..4 {
+                write!(code, "let w{q}=b[(p*4u+{q}u)*{cols}u+j];").unwrap();
+                for r in 0..4 {
+                    write!(code, "z{r}=fma(vec4<f32>(x{r}[{q}]),w{q},z{r});").unwrap();
+                }
+            }
+            code.push('}');
+        }
         for r in 0..4 {
             if conv.is_some_and(|c| matches!(c.activation, Activation::Silu)) {
                 write!(code, "z{r}=z{r}/(1.0+exp(-z{r}));").unwrap();
@@ -239,12 +306,13 @@ pub(super) fn heads(m: usize, k: usize, n: usize, len: usize) -> (String, [u32; 
     (code, [gx as u32, gy as u32])
 }
 
-// Full 32 x 64 output tiles with a deeper inner loop for smaller grids.
-// Keep shared storage within 12 KiB, specializing loads and unrolling in
-// input order so the same four or eight rows reuse every weight vector.
-fn projection(m: usize, k: usize, n: usize, len: usize) -> (String, [u32; 2]) {
-    let (tm, tn) = (32, 64);
-    let (th, tk) = if m >= 512 && n >= 1024 && k >= 1024 {
+// Stage at most 12 KiB per group. A wide projection followed by pooling
+// shares every weight across two 64-row samples before writing the maxima.
+fn projection(m: usize, k: usize, n: usize, len: usize, pool: bool) -> (String, [u32; 2]) {
+    let (tm, tn) = (if pool { 128 } else { 32 }, 64);
+    let (th, tk) = if pool {
+        (16, 16)
+    } else if m >= 512 && n >= 1024 && k >= 1024 {
         (4, 16)
     } else {
         (8, 32)
@@ -258,7 +326,7 @@ fn projection(m: usize, k: usize, n: usize, len: usize) -> (String, [u32; 2]) {
     let pitch = n / 4;
     let depth = k / 4;
     let blocks = m.div_ceil(tm);
-    let gx = n / tn;
+    let gx = n.div_ceil(tn);
     let gy = blocks * (len / m / n);
     let swizzle = n >= 4096;
     let order = if swizzle { "id.yxz" } else { "id" };
@@ -293,11 +361,8 @@ fn projection(m: usize, k: usize, n: usize, len: usize) -> (String, [u32; 2]) {
     for b in 0..tn * step / lanes {
         write!(
             code,
-            "let w{b}=(batch*{k}u+(t+{}u)/{}u)*{pitch}u+g.x*{}u+t%{}u; var bv{b}=b[w{b}];",
+            "let w{b}=(batch*{k}u+(t+{}u)/{tw}u)*{pitch}u+min(g.x*{tw}u+t%{tw}u,{pitch}u-1u); var bv{b}=b[w{b}];",
             b * lanes,
-            tn / 4,
-            tn / 4,
-            tn / 4
         )
         .unwrap();
         write!(writes, "right[t+{}u]=bv{b};", b * lanes).unwrap();
@@ -321,10 +386,32 @@ fn projection(m: usize, k: usize, n: usize, len: usize) -> (String, [u32; 2]) {
         }
     }
     code.push_str("workgroupBarrier();}");
-    for r in 0..rows {
-        write!(code, "let r{r}=start+l.y+{}u;if(r{r}<{m}u){{", r * th).unwrap();
-        write!(code, "dst[(batch*{m}u+r{r})*{pitch}u+j]=z{r};").unwrap();
-        code.push('}');
+    if pool {
+        // The last group can span fewer than 64 columns. All lanes
+        // participate in both reductions, only valid lanes may store.
+        for sample in 0..2 {
+            let start = sample * 4;
+            write!(
+                code,
+                "left[t]=max(max(z{start},z{}),max(z{},z{}));workgroupBarrier();
+                for(var stride=128u;stride>=16u;stride/=2u){{
+                    if(t<stride){{left[t]=max(left[t],left[t+stride]);}}
+                    workgroupBarrier();
+                }}
+                if(t<16u && j<{pitch}u){{dst[(2u*g.y+{sample}u)*{pitch}u+j]=left[t];}}
+                workgroupBarrier();",
+                start + 1,
+                start + 2,
+                start + 3
+            )
+            .unwrap();
+        }
+    } else {
+        for r in 0..rows {
+            write!(code, "let r{r}=start+l.y+{}u;if(r{r}<{m}u){{", r * th).unwrap();
+            write!(code, "dst[(batch*{m}u+r{r})*{pitch}u+j]=z{r};").unwrap();
+            code.push('}');
+        }
     }
     code.push('}');
     (

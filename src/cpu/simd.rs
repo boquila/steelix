@@ -1,6 +1,8 @@
 //! AVX-512 spatial microkernel. Keep eight output pixels and one or two
 //! channel vectors live across the whole reduction. Skip im2col.
 mod projection;
+pub(super) mod resize;
+pub(super) mod stem;
 pub(super) mod winograd;
 use super::*;
 use std::arch::x86_64::*;
@@ -628,6 +630,22 @@ pub(super) fn linear<const MAX: bool, const PANELS: usize>(
 }
 
 #[target_feature(enable = "avx512f")]
+pub(super) fn sigmoid_strip(x: &[f32], dst: &mut [f32]) {
+    for (row, v) in dst
+        .as_chunks_mut::<16>()
+        .0
+        .iter_mut()
+        .zip(x.as_chunks::<16>().0)
+    {
+        unsafe {
+            let a = _mm512_loadu_ps(v.as_ptr());
+            let one = _mm512_set1_ps(1.);
+            let den = _mm512_add_ps(one, exp(_mm512_sub_ps(_mm512_setzero_ps(), a)));
+            _mm512_storeu_ps(row.as_mut_ptr(), _mm512_div_ps(one, den));
+        }
+    }
+}
+#[target_feature(enable = "avx512f")]
 pub(super) fn sigmoid(act: Activation, x: &[f32], dst: &mut [f32]) {
     assert!(x.len() >= dst.len() && dst.len().is_multiple_of(16));
     dst.par_chunks_exact_mut(16)
@@ -959,4 +977,53 @@ pub(super) fn normalize(
                 }
             }
         })
+}
+
+// 1x1 matrix product over one or more adjacent channel fragments.
+#[target_feature(enable = "avx512f")]
+pub(super) fn joined(c: Conv, input: &[&[f32]], weights: &[f32], bias: &[f32], dst: &mut [f32]) {
+    let ic = c.input[3];
+    let oc = c.output[3];
+    let rows = dst.len() / oc;
+    let width = ic / input.len();
+    assert!(
+        input.len() * width == ic
+            && input.iter().all(|v| v.len() >= rows * width)
+            && oc.is_multiple_of(32)
+            && weights.len() >= ic * oc
+            && bias.len() >= oc
+            && rows.is_multiple_of(8)
+            && dst.len() == rows * oc
+    );
+    dst.par_chunks_exact_mut(8 * oc)
+        .with_min_len(2)
+        .enumerate()
+        .for_each(|(i, out)| {
+            // SAFETY: all eight rows have the same number of channels. Each
+            // packed weight panel and each output store spans two full vectors.
+            unsafe {
+                for j in (0..oc).step_by(32) {
+                    let b = bias.as_ptr().add(j);
+                    let mut acc = [[_mm512_loadu_ps(b), _mm512_loadu_ps(b.add(16))]; 8];
+                    for (s, x) in input.iter().enumerate() {
+                        let xp = x.as_ptr().add(i * 8 * width);
+                        let wp = weights.as_ptr().add(j * ic + s * width * 32);
+                        for k in 0..width {
+                            let lo = _mm512_loadu_ps(wp.add(k * 32));
+                            let hi = _mm512_loadu_ps(wp.add(k * 32 + 16));
+                            for (p, a) in acc.iter_mut().enumerate() {
+                                let v = _mm512_set1_ps(*xp.add(p * width + k));
+                                a[0] = _mm512_fmadd_ps(v, lo, a[0]);
+                                a[1] = _mm512_fmadd_ps(v, hi, a[1]);
+                            }
+                        }
+                    }
+                    for (r, vals) in acc.iter().enumerate() {
+                        let ptr = out.as_mut_ptr().add(r * oc + j);
+                        _mm512_storeu_ps(ptr, finish(vals[0], c.activation));
+                        _mm512_storeu_ps(ptr.add(16), finish(vals[1], c.activation));
+                    }
+                }
+            }
+        });
 }

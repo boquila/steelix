@@ -384,6 +384,46 @@ fn run_convolution<B: Backend + 'static>(backend: impl Fn() -> B) {
     }
 }
 
+#[cfg(feature = "wgpu")]
+#[test]
+#[ignore = "requires a WGPU adapter"]
+fn vector_copies_and_arithmetic_on_wgpu() {
+    // Both cases have a multiple of four elements, but only the first
+    // can vectorize the individual copies and repeated rows.
+    for width in [12usize, 11] {
+        let x: Vec<_> = (0..4 * width).map(|i| i as f32 - 20.).collect();
+        let bias: Vec<_> = (0..width).map(|i| i as f32 * 0.25).collect();
+        let graph = model(
+            &[4, width as i64],
+            vec![
+                node("Add", &["bias", "x"], &["offset"]),
+                node("Mul", &["offset", "x"], &["product"]),
+                node("Div", &["product", "two"], &["half"]),
+                node("Concat", &["half", "x"], &["out"]).with_int("axis", 1),
+            ],
+            vec![
+                floats("bias", &[width as i64], &bias),
+                floats("two", &[], &[2.]),
+            ],
+            &["out"],
+        );
+        let mut session = Session::builder()
+            .with_backend(crate::gpu::Wgpu)
+            .commit_from_memory(&graph)
+            .unwrap();
+        let out = session
+            .run(inputs![TensorRef::from_slice([4, width], &x).unwrap()])
+            .unwrap();
+        for (row, values) in out[0].as_slice().chunks_exact(width * 2).enumerate() {
+            for col in 0..width {
+                let v = x[row * width + col];
+                assert_eq!(values[col], (v + bias[col]) * v / 2.);
+                assert_eq!(values[col + width], v);
+            }
+        }
+    }
+}
+
 #[test]
 fn logical_io_survives_slot_reuse() {
     // All three outputs alias one scalar from a recycled input slot. The
@@ -2112,4 +2152,61 @@ fn shared_index_columns_are_not_per_sample_tables() {
         .run(inputs![TensorRef::from_slice([2, 1], &[1., 2.]).unwrap()])
         .unwrap();
     assert_eq!(result[0].as_slice(), [0., 0.]);
+}
+
+#[cfg(feature = "wgpu")]
+#[test]
+#[ignore = "requires a WGPU adapter"]
+fn patch_convolution_on_wgpu() {
+    // RGB rows of 42 and 48 floats. The former crosses row boundaries
+    // within a vector and leaves 12 values in the final depth tile.
+    for d in [14usize, 16] {
+        let (batch, oh, ow, n) = (2usize, 5usize, 7usize, 68usize);
+        let (h, w, k) = (oh * d, ow * d, 3 * d * d);
+        let mut conv = node("Conv", &["x", "w", "b"], &["out"]);
+        conv.attrs.push(Attr {
+            name: "strides".into(),
+            ints: vec![d as i64; 2],
+            ..Default::default()
+        });
+        let x: Vec<_> = (0..batch * 3 * h * w)
+            .map(|i| ((i * 13 + i / 17) % 17) as f32 - 8.)
+            .collect();
+        let weights: Vec<_> = (0..n * k)
+            .map(|i| ((i * 7 + i / 11) % 9) as f32 - 4.)
+            .collect();
+        let bias: Vec<_> = (0..n).map(|i| i as f32 - 8.).collect();
+        let graph = model(
+            &[batch as i64, 3, h as i64, w as i64],
+            vec![conv],
+            vec![
+                floats("w", &[n as i64, 3, d as i64, d as i64], &weights),
+                floats("b", &[n as i64], &bias),
+            ],
+            &["out"],
+        );
+        let mut session = Session::builder()
+            .with_backend(crate::gpu::Wgpu)
+            .commit_from_memory(&graph)
+            .unwrap();
+        let out = session
+            .run(inputs![
+                TensorRef::from_slice([batch, 3, h, w], &x).unwrap()
+            ])
+            .unwrap();
+        for (i, &v) in out[0].as_slice().iter().enumerate() {
+            let b = i / ow / oh / n;
+            let col = i % ow;
+            let row = i / ow % oh;
+            let ch = i / ow / oh % n;
+            let mut expected = bias[ch];
+            for j in 0..k {
+                let plane = b * 3 + j / d / d;
+                let y = row * d + j / d % d;
+                let p = (plane * h + y) * w + col * d + j % d;
+                expected += x[p] * weights[ch * k + j];
+            }
+            assert_eq!(v, expected, "patch {d} output {i}");
+        }
+    }
 }

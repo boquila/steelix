@@ -3,6 +3,7 @@
 use crate::backend::*;
 mod matmul;
 mod ops;
+mod reduction;
 mod transformer;
 #[cfg(test)]
 mod transformer_tests;
@@ -20,7 +21,37 @@ fn index(shape: &[usize], strides: &[usize]) -> String {
     expr
 }
 
+// A vector may use a contiguous tensor, one row repeated for every
+// outer index, or one scalar. Other broadcasts use the scalar path.
+fn vector_operand(
+    name: &str,
+    shape: &[usize],
+    strides: &[usize],
+) -> Option<(&'static str, String)> {
+    if strides.iter().all(|&s| s == 0) {
+        return Some(("f32", format!("vec4<f32>({name}[0u])")));
+    }
+    let (&width, _) = shape.split_last()?;
+    let (&1, outer) = strides.split_last()? else {
+        return None;
+    };
+    if width.is_multiple_of(4) && outer.iter().all(|&s| s == 0) {
+        return Some(("vec4<f32>", format!("{name}[i%{}u]", width / 4)));
+    }
+    let mut pitch = 1;
+    for (&d, &s) in shape.iter().zip(strides).rev() {
+        if d > 1 && s != pitch {
+            return None;
+        }
+        pitch *= d;
+    }
+    Some(("vec4<f32>", format!("{name}[i]")))
+}
+
 pub(super) fn generate(s: &Step) -> (String, [u32; 2]) {
+    if let Some(reduce) = reduction::parallel(s) {
+        return reduce;
+    }
     if let Op::RmsNorm { width, epsilon } = s.op {
         return transformer::rms(width, epsilon, s.len);
     }
@@ -75,7 +106,6 @@ pub(super) fn generate(s: &Step) -> (String, [u32; 2]) {
     // by a shared weight matrix. Load the neighborhoods directly in WGSL.
     if let Op::Conv(c) = s.op
         && c.groups == 1
-        && c.input[3].is_multiple_of(16)
         && matches!(c.activation, Activation::Identity | Activation::Silu)
         && let Some(dispatch) = matmul::tiled(
             s.len / c.output[3],
@@ -190,6 +220,18 @@ pub(super) fn generate(s: &Step) -> (String, [u32; 2]) {
             src_pitch,
             dst_pitch,
         } => {
+            let aligned = [width, from, to, src_pitch, dst_pitch]
+                .iter()
+                .all(|v| v.is_multiple_of(4));
+            let lanes = if aligned {
+                types.fill("vec4<f32>");
+                4
+            } else {
+                1
+            };
+            let width = width / lanes;
+            let (src_pitch, dst_pitch) = (src_pitch / lanes, dst_pitch / lanes);
+            let (from, to) = (from / lanes, to / lanes);
             count = rows * width;
             format!(
                 "let row=i/{width}u;let col=i%{width}u;
@@ -238,23 +280,33 @@ pub(super) fn generate(s: &Step) -> (String, [u32; 2]) {
                 Binary::Div => "/",
                 _ => "",
             };
-            let expression = match kind {
-                Binary::IntDiv => "trunc(x/y)".into(),
-                Binary::Max => "max(x,y)".into(),
-                Binary::Pow => "select(pow(x,y),x*x,y==2.0)".into(),
-                Binary::Mod => "x-y*floor(x/y)".into(),
-                Binary::Fmod => "x-y*trunc(x/y)".into(),
-                Binary::GreaterEqual => "select(0.0,1.0,x>=y)".into(),
-                Binary::Greater => "select(0.0,1.0,x>y)".into(),
-                Binary::Less => "select(0.0,1.0,x<y)".into(),
-                Binary::Equal => "select(0.0,1.0,x==y)".into(),
-                _ => format!("x {symbol} y"),
-            };
-            format!(
-                "let x=a[{}];let y=b[{}];dst[i]={expression};",
-                index(shape, a),
-                index(shape, b)
-            )
+            if !symbol.is_empty()
+                && count.is_multiple_of(4)
+                && let Some((left, x)) = vector_operand("a", shape, a)
+                && let Some((right, y)) = vector_operand("b", shape, b)
+            {
+                count /= 4;
+                types.copy_from_slice(&[left, right, "vec4<f32>"]);
+                format!("dst[i]={x} {symbol} {y};")
+            } else {
+                let expression = match kind {
+                    Binary::IntDiv => "trunc(x/y)".into(),
+                    Binary::Max => "max(x,y)".into(),
+                    Binary::Pow => "select(pow(x,y),x*x,y==2.0)".into(),
+                    Binary::Mod => "x-y*floor(x/y)".into(),
+                    Binary::Fmod => "x-y*trunc(x/y)".into(),
+                    Binary::GreaterEqual => "select(0.0,1.0,x>=y)".into(),
+                    Binary::Greater => "select(0.0,1.0,x>y)".into(),
+                    Binary::Less => "select(0.0,1.0,x<y)".into(),
+                    Binary::Equal => "select(0.0,1.0,x==y)".into(),
+                    _ => format!("x {symbol} y"),
+                };
+                format!(
+                    "let x=a[{}];let y=b[{}];dst[i]={expression};",
+                    index(shape, a),
+                    index(shape, b)
+                )
+            }
         }
         Op::ResizeSum {
             output: [_, _, w, c],

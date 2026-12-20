@@ -8,6 +8,8 @@ mod placement;
 #[cfg(target_arch = "x86_64")]
 pub(crate) mod post;
 mod sequence;
+#[cfg(target_arch = "x86_64")]
+mod stitch;
 mod traffic;
 mod transform;
 
@@ -31,6 +33,16 @@ enum Kernel {
     Generic,
     ResizeConcat,
     #[cfg(target_arch = "x86_64")]
+    Stitch {
+        start: usize,
+        pitch: usize,
+        sigmoid: bool,
+    },
+    #[cfg(target_arch = "x86_64")]
+    Joined,
+    #[cfg(target_arch = "x86_64")]
+    Upsample(usize),
+    #[cfg(target_arch = "x86_64")]
     Subpixel(usize),
     #[cfg(target_arch = "x86_64")]
     Vectorized,
@@ -38,6 +50,12 @@ enum Kernel {
     Blocked(usize),
     #[cfg(target_arch = "x86_64")]
     Winograd,
+}
+enum Entry {
+    Copy,
+    Permute(Op),
+    #[cfg(target_arch = "x86_64")]
+    Planar(Box<simd::stem::Planar>),
 }
 struct Runner {
     pool: rayon::ThreadPool,
@@ -47,7 +65,7 @@ struct Runner {
     #[cfg(target_arch = "x86_64")]
     scratch: Vec<f32>,
     input: usize,
-    input_transform: Option<Op>,
+    input_transform: Entry,
     bound: Vec<(usize, usize)>,
     copied: Vec<(usize, usize)>,
 }
@@ -117,11 +135,27 @@ impl Backend for Cpu {
                 .any(|s| s.src.contains(&graph.input))
         {
             graph.input = first.dst;
-            Some(graph.steps.remove(0).op)
+            let op = graph.steps.remove(0).op;
+            #[cfg(target_arch = "x86_64")]
+            let entry = if is_x86_feature_detected!("avx512f")
+                && let Some(filter) = simd::stem::Planar::take(graph, &op)
+            {
+                Entry::Planar(Box::new(filter))
+            } else {
+                Entry::Permute(op)
+            };
+            #[cfg(not(target_arch = "x86_64"))]
+            let entry = Entry::Permute(op);
+            entry
         } else {
-            None
+            Entry::Copy
         };
-        let kernels = traffic::fuse(graph);
+        #[allow(unused_mut)]
+        let mut kernels = traffic::fuse(graph);
+        #[cfg(target_arch = "x86_64")]
+        if is_x86_feature_detected!("avx512f") {
+            stitch::fuse(graph, &mut kernels);
+        }
         self.build(plan.finish(), transform, kernels)
     }
 
@@ -130,7 +164,7 @@ impl Backend for Cpu {
     }
     fn compile_owned(&self, p: Plan) -> Result<Box<dyn Executable>> {
         let kernels = vec![Kernel::Generic; p.steps.len()];
-        self.build(p, None, kernels)
+        self.build(p, Entry::Copy, kernels)
     }
 }
 impl Cpu {
@@ -138,7 +172,7 @@ impl Cpu {
     fn build(
         &self,
         mut p: Plan,
-        input_transform: Option<Op>,
+        input_transform: Entry,
         mut kernels: Vec<Kernel>,
     ) -> Result<Box<dyn Executable>> {
         let builder = rayon::ThreadPoolBuilder::new().num_threads(self.threads);
@@ -153,7 +187,11 @@ impl Cpu {
         };
         let pool = builder.build()?;
         #[cfg(target_arch = "x86_64")]
-        let mut scratch = 0;
+        let mut scratch = if let Entry::Planar(ref plan) = input_transform {
+            plan.scratch_len(pool.current_num_threads())
+        } else {
+            0
+        };
         #[cfg(target_arch = "x86_64")]
         if is_x86_feature_detected!("avx512f") {
             let uses = p.uses();
@@ -328,11 +366,12 @@ impl Executable for Runner {
             for &(i, id) in &self.bound {
                 std::mem::swap(&mut self.slots[id], &mut outputs[i].data);
             }
-            let target = &mut self.slots[self.input][..input.len()];
-            if let Some(transform) = &self.input_transform {
-                execute(transform, |_| input, target);
-            } else {
-                copy(target, input);
+            let target = &mut self.slots[self.input];
+            match &self.input_transform {
+                Entry::Copy => copy(&mut target[..input.len()], input),
+                Entry::Permute(op) => execute(op, |_| input, &mut target[..input.len()]),
+                #[cfg(target_arch = "x86_64")]
+                Entry::Planar(filter) => unsafe { filter.run(input, target, &mut self.scratch) },
             }
             for (s, &_kernel) in self.steps.iter().zip(&self.kernels) {
                 let (left, right) = self.slots.split_at_mut(s.dst);
@@ -356,10 +395,28 @@ impl Executable for Runner {
                     // SAFETY: only AVX-512 hosts select these kernels at load time.
                     unsafe {
                         match s.op {
+                            Op::Copy { .. } => {
+                                stitch::write(&s.op, _kernel, src(0), &mut dst[..s.len])
+                            }
                             Op::Conv(c) => {
                                 let params = (src(2), (s.src.len() == 4).then(|| src(3)));
                                 let dst = &mut dst[..s.len];
-                                if let Kernel::Subpixel(rows) = _kernel {
+                                if let Kernel::Upsample(width) = _kernel {
+                                    simd::resize::upsample(
+                                        c,
+                                        width,
+                                        [src(0), src(3)],
+                                        src(1),
+                                        src(2),
+                                        dst,
+                                    )
+                                } else if matches!(_kernel, Kernel::Joined) {
+                                    let mut parts = [src(0); 4];
+                                    for i in 3..s.src.len() {
+                                        parts[i - 2] = src(i);
+                                    }
+                                    simd::joined(c, &parts[..s.src.len() - 2], src(1), src(2), dst)
+                                } else if let Kernel::Subpixel(rows) = _kernel {
                                     simd::subpixel(c, rows, src(0), src(1), src(2), dst);
                                 } else if matches!(_kernel, Kernel::Winograd) {
                                     simd::winograd::run(
