@@ -24,7 +24,12 @@ class BatchScalingTests(unittest.TestCase):
         )
         with patch.object(Figure, "savefig", autospec=True) as save:
             suite_chart(results, MODELS, api, None)
-        cpu, wgpu = save.call_args.args[0].axes
+        fig = save.call_args.args[0]
+        cpu, wgpu = fig.axes
+        self.assertEqual(
+            any("WebGPU + CPU" in t.get_text() for t in fig.texts),
+            any(t["cpu_fallback_allowed"] for m in models for t in m["trials"]),
+        )
         self.assertEqual(cpu.get_xlim(), wgpu.get_xlim())
         self.assertEqual(cpu.get_xlim()[0], 0)
         self.assertEqual(cpu.get_title(loc="left"), "CPU")
@@ -67,7 +72,15 @@ class BatchScalingTests(unittest.TestCase):
                             if any(t["cpu_fallback_allowed"] for t in trials)
                             else ""
                         )
-                        labels.append(f"{gain:.2f}×{suffix}")
+                        if (
+                            runtime == "ort"
+                            and values[-2] != gain
+                            and round(values[-2], 2) == round(gain, 2)
+                        ):
+                            labels[-1] = f"{values[-2]:.3f}×"
+                            labels.append(f"{gain:.3f}×{suffix}")
+                        else:
+                            labels.append(f"{gain:.2f}×{suffix}")
             self.assertGreaterEqual(ax.get_xlim()[1], max(values))
             for bar, value in zip(ax.patches, values, strict=True):
                 self.assertEqual(bar.get_x(), 0)

@@ -27,6 +27,13 @@ MODELS = {
         "dinov3-vits16",
     ),
     "perch-v2": ("Perch v2", "Bird audio", "5 seconds at 32 kHz", "Clips", "perch-v2"),
+    "embeddinggemma-300m": (
+        "EmbeddingGemma 300M",
+        "Text embeddings",
+        "128 tokens",
+        "Passages",
+        "embeddinggemma-300m",
+    ),
 }
 STEM = "performance-comparison"
 DASH = "—"
@@ -52,6 +59,14 @@ def trial_row(record):
     r = record
     samples = r["latency_ns"]
     count = len(samples)
+    if (
+        not count
+        or any(type(t) is not int or t <= 0 for t in samples)
+        or type(r["elapsed_ns"]) is not int
+        or r["elapsed_ns"] < sum(samples)
+        or not 0 < r["load_ns"] <= r["load_first_ns"]
+    ):
+        raise ValueError("Invalid benchmark timings")
     row = {
         "model": r["model"],
         "device": DEVICES[r["backend"]],
@@ -80,21 +95,60 @@ def trial_row(record):
         for key in ["allocations", "reallocations", "deallocations", "bytes_allocated"]:
             row[f"rust_{key}_per_call"] = a[key] / count
         if a.get("total_allocations") is not None:
-            row["total_allocations_per_call"] = a["total_allocations"] / count
+            # Neither the Rust allocator nor ORT arena statistics cover all
+            # native code. An unverified total cannot stand in for a collector.
+            raise ValueError("Unverified process allocation count")
         for flavor in ["cpu", "webgpu"]:
             before = (a["native_before"] or {}).get(flavor) or {}
             after = (a["native_after"] or {}).get(flavor) or {}
-            for field in ("NumAllocs", "NumArenaExtensions"):
+            deltas = {}
+            for field in (
+                "NumAllocs",
+                "NumArenaExtensions",
+                "NumArenaShrinkages",
+                "NumReserves",
+            ):
                 if field in before and field in after:
-                    row[f"ort_{flavor}_{field}_per_call"] = (
-                        int(after[field]) - int(before[field])
-                    ) / count
+                    deltas[field] = int(after[field]) - int(before[field])
+                    row[f"ort_{flavor}_{field}_per_call"] = deltas[field] / count
+            if flavor == "cpu" and len(deltas) == 4:
+                # BFCArena::ShrinkMemory frees regions and decrements NumArenaExtensions.
+                # Reserve allocates directly. Neither counter covers other native heaps.
+                grows = deltas["NumArenaExtensions"] + deltas["NumArenaShrinkages"]
+                if (
+                    min(
+                        grows,
+                        deltas["NumReserves"],
+                        deltas["NumArenaShrinkages"],
+                        deltas["NumAllocs"],
+                    )
+                    < 0
+                ):
+                    raise ValueError("Invalid ONNX Runtime arena deltas")
+                row["ort_cpu_backing_allocations_per_call"] = (
+                    grows + deltas["NumReserves"]
+                ) / count
     return row
 
 
 def summarize(data, rows):
     groups = []
     m = data["methodology"]
+    trials = data["trials"]
+    if len(trials) != len(rows) or len(rows) != len(DEVICES) * len(RUNTIMES) * len(
+        m["batch_sizes"]
+    ) * (m["repeats"] + 2):
+        raise ValueError("Unexpected number of benchmark trials")
+    for trial in trials:
+        backend = trial["backend"]
+        device = "CPU" if backend == "cpu" else data["host"][trial["runtime"] + "_gpu"]
+        if trial["model"] != data["model"] or trial["device"] != device:
+            raise ValueError("Trial model or device changed")
+        if trial["cpu_fallback_allowed"] and (trial["runtime"], backend) != (
+            "ort",
+            "wgpu",
+        ):
+            raise ValueError("Invalid fallback label")
     for device_name in DEVICES.values():
         for batch in m["batch_sizes"]:
             pair = {}
@@ -108,10 +162,16 @@ def summarize(data, rows):
                 timing = [r for r in selected if r["measurement"] == "timing"]
                 (memory,) = [r for r in selected if r["measurement"] == "memory"]
                 (alloc,) = [r for r in selected if r["measurement"] == "allocations"]
-                if len(timing) != m["repeats"] or any(
-                    t["predictions"] != m["runs"] for t in timing
+                if (
+                    sorted(t["trial"] for t in timing)
+                    != list(range(1, m["repeats"] + 1))
+                    or any(t["predictions"] != m["runs"] for t in timing)
+                    or memory["trial"] != 1
+                    or alloc["trial"] != 1
+                    or memory["predictions"] != 40
+                    or alloc["predictions"] != 100
                 ):
-                    raise ValueError("Incomplete timing trials")
+                    raise ValueError("Incomplete or duplicate benchmark trials")
                 s = {
                     k: median(t[k] for t in timing)
                     for k in (
@@ -175,14 +235,16 @@ def chart(
         zeros = []
     columns = [c for c in columns if c not in zeros]
     count = sum(len(groups) for _, groups in results)
-    height = 2.45 + count * (0.54 if len(runtimes) == 2 else 0.34)
-    fig, grid = plt.subplots(1, len(columns), figsize=(14, height), squeeze=False)
+    api, baseline, fallback = latency_plot.gpu_backends(results, MODELS)
+    bottom = 1.03 if fallback else 0.83
+    height = 1.62 + bottom + count * (0.54 if len(runtimes) == 2 else 0.34)
+    fig, grid = plt.subplots(1, len(columns), figsize=(14.8, height), squeeze=False)
     axes = grid[0]
     fig.subplots_adjust(
-        left=0.255,
+        left=0.277,
         right=0.985,
         top=1 - 1.48 / height,
-        bottom=0.83 / height,
+        bottom=bottom / height,
         wspace=0.16,
     )
     fig.text(
@@ -197,8 +259,7 @@ def chart(
         bbox_to_anchor=(0.995, 1),
         fontsize=11,
     )
-    api = backend_name("steelix", "wgpu", results[0][0]["host"]["steelix_gpu"])
-    gpu_label = "WGPU*" if len(runtimes) == 2 else "WebGPU*"
+    gpu_label = "WGPU*" if len(runtimes) == 2 else f"{baseline}*"
     for ax, (field, heading, fmt) in zip(axes, columns, strict=True):
         ax.set_title(heading, loc="left", weight="bold", size=12, pad=10, color=ink)
         if field == "median_ms":
@@ -233,12 +294,14 @@ def chart(
                     )
                 if ax is axes[0]:
                     ax.text(
-                        -0.04,
+                        0.264,
                         pos,
                         f"{'CPU' if backend == 'CPU' else gpu_label}   ·   B{batch}",
                         ha="right",
                         va="center",
-                        transform=ax.get_yaxis_transform(),
+                        transform=blended_transform_factory(
+                            fig.transFigure, ax.transData
+                        ),
                         size=10.5,
                         color=muted,
                     )
@@ -280,15 +343,16 @@ def chart(
         for ax in axes[:2]:
             ax.set_xlim(0, limit)
     provider = (
-        f"Steelix {api} vs ONNX Runtime WebGPU"
+        f"Steelix {api} vs ONNX Runtime {baseline}"
         if len(runtimes) == 2
-        else "ONNX Runtime WebGPU"
+        else f"ONNX Runtime {baseline}"
     )
     fig.text(
         0.014,
         0.10 / height,
-        f"B = batch size    ·    * {provider} (+ CPU for DINOv3)"
-        + "".join(f"    ·    0 {label.lower()} in every case" for _, label, _ in zeros),
+        f"B = batch size    ·    * {provider}"
+        + "".join(f"    ·    0 {label.lower()} in every case" for _, label, _ in zeros)
+        + (f"\n{fallback}" if fallback else ""),
         size=10.5,
         color=muted,
         va="bottom",
@@ -337,10 +401,10 @@ def plots(results, assets):
         results,
         [
             ("ort_cpu_NumAllocs_per_call", "Requests", ",.2f"),
-            ("ort_cpu_NumArenaExtensions_per_call", "Expansions", ",.2f"),
+            ("ort_cpu_backing_allocations_per_call", "New backing allocations", ",.2f"),
         ],
         "ONNX Runtime CPU memory pool per call  ↓  Lower is better",
-        "Requests can reuse memory. Expansions grow the pool. WebGPU device counters are unavailable.",
+        "Requests can reuse memory. Backing allocations request new memory. WebGPU device counters are unavailable.",
         assets / "performance-arena.png",
         runtimes=("ort",),
     )
@@ -352,7 +416,7 @@ def plots(results, assets):
             ("outside", "Values outside tolerance", ",d"),
         ],
         "Output errors  ↓  Lower is better",
-        "Reference   ·   The original ONNX file running one input at a time in ONNX Runtime CPU",
+        "Reference   ·   ONNX Runtime CPU · individual images and clips, matched batches for text",
         assets / "performance-accuracy.png",
     )
 
@@ -377,12 +441,26 @@ def overview(results, path, *, startup=False):
 def document(results):
     data = results[0][0]
     host, rev, m = data["host"], data["revision"], data["methodology"]
+    api, baseline, fallback = latency_plot.gpu_backends(results, MODELS)
     version = data["ort_build"].split("git-branch=")[-1].split(",")[0]
     checked = [c["outputs"] for item, _ in results for c in item["checks"]]
     passed = sum(
         bool(outputs) and all(o["outside_tolerance"] == 0 for o in outputs)
         for outputs in checked
     )
+    text = [
+        c
+        for data, _ in results
+        if data["model"] == "embeddinggemma-300m"
+        for c in data["checks"]
+    ]
+    note = ""
+    misses = {c["runtime"] for c in text if c["outputs"][0]["outside_tolerance"]}
+    if misses:
+        who = "both runtimes" if len(misses) == 2 else RUNTIMES[next(iter(misses))]
+        note = f" Some EmbeddingGemma token values differed in {who}."
+        if all(not c["outputs"][1]["outside_tolerance"] for c in text):
+            note += " Every sentence embedding passed."
     comparisons = [pair for _, groups in results for _, _, pair in groups]
     wins = sum(
         pair["steelix"]["samples_per_second"] > pair["ort"]["samples_per_second"]
@@ -390,9 +468,11 @@ def document(results):
     )
     return f"""# Switching from ONNX Runtime to Steelix
 
-**Steelix processed more inputs per second in {wins} of {len(comparisons)} comparisons.** {passed}/{len(checked)} output checks passed.
+**Steelix had higher median throughput in {wins}/{len(comparisons)} comparisons.** {passed}/{len(checked)} output checks passed the per-value tolerance.{note}
 
-Each pair used the same ONNX file and inputs on the same PC. A batch groups 1, 4 or 8 inputs into one call. DINOv3 compares Steelix {backend_name("steelix", "wgpu", host["steelix_gpu"])} with ONNX Runtime WebGPU + CPU.
+Each pair used the same ONNX file and inputs on the same PC. A batch groups 1, 4 or 8 images, audio clips or text passages into one call.
+
+Both runtimes ran on CPU. The second comparison pairs Steelix {api} with ONNX Runtime {baseline}.{f" {fallback}" if fallback else ""}
 
 ![Inputs per second, trial ranges and percentage change from ONNX Runtime](assets/performance-overview.png)
 
@@ -427,7 +507,7 @@ Each pair used the same ONNX file and inputs on the same PC. A batch groups 1, 4
 
 ![Rust heap requests, resizes, frees and bytes per call](assets/performance-allocations.png)
 
-![ONNX Runtime native CPU pool requests and expansions per call](assets/performance-arena.png)
+![ONNX Runtime native CPU pool requests and new backing allocations per call](assets/performance-arena.png)
 
 </details>
 
@@ -445,22 +525,24 @@ Each pair used the same ONNX file and inputs on the same PC. A batch groups 1, 4
 | --- | --- |
 | System | {host["cpu"]} · {m["threads"]} threads · {host["platform"]} |
 | Steelix [`{rev[:7]}`](https://github.com/boquila/steelix/commit/{rev}) | WGPU · {host["steelix_gpu"]} |
-| ONNX Runtime `{version}` | WebGPU · {host["ort_gpu"]} · graphics API unreported. CPU fallback allowed only for DINOv3. |
-| Batch setup | Steelix fixes input dimensions at load time. ONNX Runtime uses the original dynamic dimensions for DINOv3 and Perch. |
+| ONNX Runtime `{version}` | {baseline} · {host["ort_gpu"]} · graphics API unreported. |
+| Batch setup | Steelix fixes input dimensions at load time. ONNX Runtime uses the original dynamic dimensions for DINOv3, Perch and EmbeddingGemma. |
 | YOLO26n-seg | 640 × 640 RGB. Dense detections and mask prototypes, before ranking. Batches 4 and 8 use temporary copies with updated batch dimensions, reshape and resize constants. |
 | DINOv3 ViT-S/16 | 224 × 224 RGB, ImageNet normalization. Produces 384 numbers describing each image. |
 | Perch v2 | Five-second mono clips at 32 kHz. Three from `bird.mp3`, four from `audio.mp3` and one from `combined.mp3`. |
+| EmbeddingGemma 300M | Eight [passages](../tools/passages.json) for text search. The official tokenizer splits each into tokens and pads to 128 before timing. Steelix reads selected embedding rows on the CPU, including for WGPU. We check all 768 numbers per token (`last_hidden_state`) and per passage (`sentence_embedding`). |
 | Images | `img.jpg`, then `embed/2.jpg`, `embed/3.jpg`, `embed/4.jpg` for batch 4. Batch 8 adds horizontal flips of those four. |
-| Accuracy | Each input separately on the original ONNX graph with Python ONNX Runtime {data["reference"]} CPU. Check names, shapes and every value. |
-| Tolerance | Absolute error ≤ `0.0001 + 0.0001 × abs(reference)`. Mean error shows the largest mean absolute error across outputs. |
+| Accuracy | Python ONNX Runtime {data["reference"]} CPU on the original graph. Check each image and clip separately. Text uses the same batch because the graph sums the padding mask across passages. |
+| Tolerance | The chart counts every value outside `0.0001 + 0.0001 × abs(reference)`. All task outputs, including sentence embeddings, must meet that limit. |
+| Token vectors | Each token, including padding, must pass the same formula on the root mean square of its 768 values. Every vector must also have cosine similarity ≥ 0.9999999. The [raw data](performance-comparison.json) includes the worst token and sentence errors. |
 | Timing | {m["repeats"]} fresh processes per case, alternating runtime order. {m["warmup"]} warm-ups then {m["runs"]} calls each. Other apps were running. |
-| Scope | Preloaded 32-bit input through raw outputs in system memory, including transfers. Excludes media decoding, preprocessing and mask reconstruction. |
+| Scope | Preloaded inputs through raw outputs in system memory, including transfers. Images and audio use FP32. Text uses INT64 `input_ids` and `attention_mask`. Excludes decoding, preprocessing and mask reconstruction. |
 | Statistics | Median across trials. Throughput divides inputs by loop time. p95 and p99 use nearest rank within each trial. |
 | Startup | Model read, session and device setup. Both runtimes use the same isolated NVIDIA shader cache, primed by accuracy runs. Warm result is the median after {m["warmup"]} warm-up calls. |
 | RAM | Windows peak working set including startup. Separate pass with 40 calls after warm-up. |
 | VRAM | Process-local video memory across adapters via DXGI. Sampling every 5 ms can miss short peaks. |
 | Rust allocations | Separate build, all threads. 0.01 means one request in 100 calls. Steelix WGPU replays recorded Vulkan commands. |
-| ONNX Runtime pool | Requests can reuse memory. Native CPU counters via `AllocatorGetStats`. WebGPU device counters unavailable. |
+| ONNX Runtime pool | `AllocatorGetStats` counts CPU pool requests. [New backing allocations](https://github.com/microsoft/onnxruntime/blob/402979a/onnxruntime/core/framework/bfc_arena.cc) sum changes in reserves, extensions and shrinkages. WebGPU device counts and process-wide totals are unavailable. |
 
 </details>
 
@@ -469,12 +551,13 @@ Each pair used the same ONNX file and inputs on the same PC. A batch groups 1, 4
 | Required | Source |
 | --- | --- |
 | Tools | Rust, Python 3.11+, FFmpeg and ONNX Runtime with WebGPU |
-| ONNX files, photos and audio | `tools/study.py` prepares DINOv3 and Perch v2 in `target/study/models` and inputs in `target/study/assets`. |
+| Suite assets | `tools/study.py --suite` prepares DINOv3, Perch v2 and media in `target/study/`, and EmbeddingGemma in `target/suite/embeddinggemma-300m/`. |
+| [EmbeddingGemma 300M](https://huggingface.co/onnx-community/embeddinggemma-300m-ONNX) | Pinned FP32 graph `onnx/model.onnx`, external weights `onnx/model.onnx_data` and tokenizer. |
 | YOLO26n-seg | [Weights](https://github.com/ultralytics/assets/releases/download/v8.4.0/yolo26n-seg.pt) in `target/suite/`. Export with Ultralytics 8.4.90 and ONNX Slim 0.1.94. |
 
 ```sh
-python -m pip install numpy onnx onnxruntime pillow matplotlib ultralytics==8.4.90 onnxslim==0.1.94
-python tools/study.py --only dinov3-vits16 perch-v2
+python -m pip install numpy onnx onnxruntime pillow matplotlib tokenizers==0.23.3 ultralytics==8.4.90 onnxslim==0.1.94
+python tools/study.py --suite
 python -c "from ultralytics import YOLO; YOLO('target/suite/yolo26n-seg.pt').export(format='onnx',opset=19,imgsz=640,device='cpu',batch=1,simplify=True,end2end=False)"
 python tools/benchmark_performance.py
 ```

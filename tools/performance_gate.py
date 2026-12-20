@@ -6,6 +6,7 @@ from math import isfinite
 from pathlib import Path
 
 import batch_scaling
+import latency_plot
 
 METRICS = {
     "samples_per_second": "Rate ↑",
@@ -22,6 +23,31 @@ METRICS = {
     "rust_deallocations_per_call": "Frees ↓",
     "rust_bytes_allocated_per_call": "Bytes ↓",
 }
+
+
+def valid_outputs(model, batch, outputs):
+    """Keep elementwise checks on every task output. Also check each text vector."""
+    from study import GEMMA
+
+    if not outputs:
+        return False
+    if model != GEMMA:
+        return all(o["outside_tolerance"] == 0 for o in outputs)
+    if [(o["name"], o["shape"]) for o in outputs] != [
+        ("last_hidden_state", [batch, 128, 768]),
+        ("sentence_embedding", [batch, 768]),
+    ]:
+        return False
+    for o, count in zip(outputs, (128 * batch, batch), strict=True):
+        if not (
+            o.get("vectors") == count
+            and o.get("outside_vector_tolerance") == 0
+            and 0 <= o.get("max_vector_error_fraction", float("inf")) <= 1
+            and 0 <= o.get("max_vector_rms_error", float("inf")) < float("inf")
+            and 0.9999999 <= o.get("min_cosine", -1) <= 1
+        ):
+            return False
+    return outputs[1]["outside_tolerance"] == 0
 
 
 def outcome(a, b, higher=False):
@@ -53,10 +79,12 @@ def chart(results, models, path):
     from matplotlib import pyplot as plt
     from matplotlib.patches import Rectangle
 
-    fig, ax = plt.subplots(figsize=(14, 8.5))
     rows = list(matrix(results))
-    ax.set_xlim(-4.8, 13)
-    ax.set_ylim(len(rows) + 0.95, -3.3)
+    api, baseline, fallback = latency_plot.gpu_backends(results, models)
+    fig, ax = plt.subplots(figsize=(14.8, 2.1 + 0.38 * len(rows)))
+    left = -6
+    ax.set_xlim(left - 0.1, len(METRICS))
+    ax.set_ylim(len(rows) + (1.7 if fallback else 0.95), -3.3)
     ax.axis("off")
 
     def label(x, y, t, left=False, size=9, bold=False):
@@ -71,9 +99,9 @@ def chart(results, models, path):
             weight="bold" if bold else "normal",
         )
 
-    label(-4.7, -2.8, "Which runtime leads?", True, 16, True)
+    label(left, -2.8, "Which runtime leads?", True, 16, True)
     label(
-        -4.7,
+        left,
         -1.85,
         "S = Steelix    ·    O = ONNX Runtime    ·    = tie    ·    ? missing    ·    ↑ higher wins    ·    ↓ lower wins    ·    Last four columns count Rust only",
         True,
@@ -89,7 +117,7 @@ def chart(results, models, path):
     }
     for i, (name, device, batch, scores) in enumerate(rows):
         if i == 0 or name != rows[i - 1][0]:
-            label(-4.7, i + 0.5, models[name][0], True, 10, True)
+            label(left, i + 0.5, models[name][0], True, 10, True)
         label(-2.05, i + 0.5, "CPU" if device == "CPU" else "WGPU*", True)
         label(-0.72, i + 0.5, f"B{batch}")
         for j, key in enumerate(METRICS):
@@ -102,24 +130,22 @@ def chart(results, models, path):
                 )
             )
             label(j + 0.5, i + 0.5, symbol, bold=True)
-    api = next(
-        pair["steelix"]["backend"]
-        for device, _, pair in results[0][1]
-        if device == "GPU"
-    )
     label(
-        -4.7,
+        left,
         len(rows) + 0.55,
-        f"B = batch size   ·   *Steelix {api} vs ORT WebGPU (+ CPU for DINOv3)   ·   CPU has no VRAM measurement",
+        f"B = batch size   ·   * Steelix {api} vs ONNX Runtime {baseline}   ·   CPU has no VRAM measurement",
         True,
         10,
     )
+    if fallback:
+        label(left, len(rows) + 1.3, fallback, True, 10)
     fig.savefig(path, dpi=150, bbox_inches="tight", pad_inches=0.12)
     plt.close(fig)
 
 
 def audit(suite, hub, urls):
     from performance_report import MODELS, summarize, trial_row
+    from study import GEMMA, GEMMA_FILES
     from study import MODELS as PINNED_MODELS
     from study_report import (
         BACKENDS,
@@ -130,6 +156,7 @@ def audit(suite, hub, urls):
         output_status,
         validate_coverage,
     )
+    from text_inputs import PASSAGES, TEXT_HASHES
 
     if [m["model"] for m in suite["models"]] != list(MODELS) or not hub:
         raise ValueError("Incomplete comparison")
@@ -150,6 +177,21 @@ def audit(suite, hub, urls):
                 for b in BATCHES
             ):
                 raise ValueError("Adapter changed between comparisons")
+        if model["model"] == GEMMA:
+            for batch in (1, 4, 8):
+                source = model["inputs"].get(str(batch), {})
+                required = {
+                    "model_sha256": GEMMA_FILES["model.onnx"]["sha256"],
+                    "external_sha256": GEMMA_FILES["model.onnx_data"]["sha256"],
+                    "tokenizer_sha256": GEMMA_FILES["tokenizer.json"]["sha256"],
+                    "samples": list(PASSAGES)[:batch],
+                    "input_sha256": TEXT_HASHES[batch],
+                    "shape": [batch, 128],
+                    "inputs": ["input_ids", "attention_mask"],
+                    "dtype": "int64",
+                }
+                if any(source.get(k) != v for k, v in required.items()):
+                    raise ValueError("Text benchmark differs from study.json")
         pinned = PINNED_MODELS.get(model["model"])
         if pinned and any(
             source["model_sha256"] != pinned["sha256"]
@@ -176,7 +218,7 @@ def audit(suite, hub, urls):
         actual = {
             (c["batch"], c["backend"], c["runtime"])
             for c in data["checks"]
-            if c["outputs"] and all(o["outside_tolerance"] == 0 for o in c["outputs"])
+            if valid_outputs(data["model"], c["batch"], c["outputs"])
         }
         signatures = {
             tuple((o["name"], tuple(o["shape"][1:])) for o in c["outputs"])

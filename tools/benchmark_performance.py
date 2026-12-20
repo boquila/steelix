@@ -1,4 +1,4 @@
-"""Rebuild the FP32 image and audio comparison using separate native executables."""
+"""Rebuild the FP32 image, audio and text comparison using separate native executables."""
 
 import argparse
 import json
@@ -9,8 +9,18 @@ from datetime import UTC, datetime
 from hashlib import sha256
 from pathlib import Path
 
+from study import (
+    GEMMA,
+    GEMMA_DIR,
+    GEMMA_FILES,
+    PHOTOS,
+    THREADS,
+    host_identity,
+    ort_build,
+    verify_assets,
+    verify_gemma,
+)
 from study import MODELS as PINNED_MODELS
-from study import PHOTOS, THREADS, host_identity, ort_build, verify_assets
 
 ROOT = Path(__file__).resolve().parents[1]
 CACHE = ROOT / "target/benchmark"
@@ -20,7 +30,7 @@ WARMUP = 10
 BATCHES = (1, 4, 8)
 TRIALS = 3
 RUNS = 100
-MODELS = ("yolo26n-seg", "dinov3-vits16", "perch-v2")
+MODELS = ("yolo26n-seg", "dinov3-vits16", "perch-v2", GEMMA)
 ASSETS = ROOT / "target/study/assets"
 
 
@@ -152,7 +162,53 @@ def samples(model, assets):
     return np.ascontiguousarray(np.stack(photos)), names
 
 
+def prepare_text(path):
+    import onnxruntime as rt
+    from text_inputs import text_inputs
+
+    verify_gemma(path)
+    ids, mask, names = text_inputs(path, max(BATCHES))
+    opts = rt.SessionOptions()
+    opts.intra_op_num_threads = THREADS
+    ref = rt.InferenceSession(
+        str(path / "model.onnx"), opts, providers=["CPUExecutionProvider"]
+    )
+    if [v.name for v in ref.get_inputs()] != ["input_ids", "attention_mask"]:
+        raise ValueError("Unexpected text input names or order")
+    sources, expected = {}, {}
+    for batch in BATCHES:
+        folder = CACHE / str(batch)
+        folder.mkdir(exist_ok=True, parents=True)
+        shutil.copyfile(path / "model.onnx", folder / "model.onnx")
+        weights = folder / "model.onnx_data"
+        weights.unlink(missing_ok=True)
+        try:
+            weights.hardlink_to(path / weights.name)
+        except OSError:
+            shutil.copyfile(path / weights.name, weights)
+        (folder / "input.bin").unlink(missing_ok=True)
+        x, m = ids[:batch], mask[:batch]
+        (folder / "input-shape.json").write_text(json.dumps(list(x.shape)))
+        x.tofile(folder / "input-ids.bin")
+        m.tofile(folder / "attention-mask.bin")
+        expected[batch] = ref.run(None, {"input_ids": x, "attention_mask": m})
+        sources[batch] = {
+            "model_sha256": GEMMA_FILES["model.onnx"]["sha256"],
+            "external_sha256": GEMMA_FILES[weights.name]["sha256"],
+            "tokenizer_sha256": GEMMA_FILES["tokenizer.json"]["sha256"],
+            "input_sha256": sha256(x.tobytes() + m.tobytes()).hexdigest(),
+            "samples": names[:batch],
+            "shape": list(x.shape),
+            "inputs": ["input_ids", "attention_mask"],
+            "dtype": "int64",
+        }
+    return sources, expected, [out.name for out in ref.get_outputs()]
+
+
 def prepare(model, args):
+    if model == GEMMA:
+        return prepare_text(args.text)
+
     path = args.yolo if model == "yolo26n-seg" else args.models / f"{model}.onnx"
     data = path.read_bytes()
     if (
@@ -166,7 +222,12 @@ def prepare(model, args):
     opts = rt.SessionOptions()
     opts.intra_op_num_threads = THREADS
     ref = rt.InferenceSession(data, opts, providers=["CPUExecutionProvider"])
-    expected = [ref.run(None, {ref.get_inputs()[0].name: sample[None]}) for sample in x]
+    import numpy as np
+
+    single = [ref.run(None, {ref.get_inputs()[0].name: sample[None]}) for sample in x]
+    expected = {
+        b: [np.concatenate(parts) for parts in zip(*single[:b])] for b in BATCHES
+    }
     sources = {}
     for batch in BATCHES:
         folder = CACHE / str(batch)
@@ -174,6 +235,8 @@ def prepare(model, args):
         graph = specialize(data, batch) if model == "yolo26n-seg" else data
         (folder / "model.onnx").write_bytes(graph)
         (folder / "input-shape.json").write_text(json.dumps(list(x[:batch].shape)))
+        for filename in ("input-ids.bin", "attention-mask.bin", "model.onnx_data"):
+            (folder / filename).unlink(missing_ok=True)
         x[:batch].tofile(folder / "input.bin")
         sources[batch] = {
             "model_sha256": sha256(graph).hexdigest(),
@@ -196,7 +259,7 @@ def launch(model, binary, batch, backend, mode, runs, save=False):
     env.pop("ORT_SEQUENTIAL", None)
     env["BENCH_WARMUP"] = str(1 if save else WARMUP)
     if (
-        model == "dinov3-vits16"
+        model in ("dinov3-vits16", GEMMA)
         and backend == "wgpu"
         and binary.name.startswith("ort-")
     ):
@@ -231,6 +294,31 @@ def launch(model, binary, batch, backend, mode, runs, save=False):
     return info, ort_build(result.stderr) if binary.name.startswith("ort-") else None
 
 
+def vector_errors(actual, reference):
+    """Apply the FP32 allowance to each vector, including padding positions."""
+    import numpy as np
+
+    x = actual.astype(np.float64)
+    y = reference.astype(np.float64)
+
+    def rms(a):
+        return np.sqrt(np.mean(a * a, axis=-1))
+
+    errors = rms(x - y)
+    allowance = 1e-4 + 1e-4 * rms(y)
+    norm = np.linalg.norm(x, axis=-1) * np.linalg.norm(y, axis=-1)
+    if np.any(norm == 0):
+        raise ValueError("Unexpected empty embedding")
+    similarity = np.sum(x * y, axis=-1) / norm
+    return {
+        "vectors": int(errors.size),
+        "outside_vector_tolerance": int(np.count_nonzero(errors > allowance)),
+        "max_vector_rms_error": float(errors.max()),
+        "max_vector_error_fraction": float((errors / allowance).max()),
+        "min_cosine": float(np.clip(similarity.min(), -1.0, 1.0)),
+    }
+
+
 def check(batch, expected, names):
     import numpy as np
 
@@ -238,8 +326,7 @@ def check(batch, expected, names):
     outputs = json.loads((CACHE / str(batch) / "outputs.json").read_bytes())
     if [name for name, _ in outputs] != names:
         raise ValueError(f"Unexpected output order or names: {outputs}")
-    for i, parts in enumerate(zip(*expected[:batch])):
-        reference = np.concatenate(parts)
+    for i, reference in enumerate(expected[batch]):
         name, shape = outputs[i]
         if shape != list(reference.shape):
             raise ValueError(
@@ -259,6 +346,12 @@ def check(batch, expected, names):
                 "max_abs": float(errors.max()),
                 "mean_abs": float(errors.mean()),
                 "outside_tolerance": bad,
+                **(
+                    vector_errors(actual, reference)
+                    if name in ("last_hidden_state", "sentence_embedding")
+                    and names == ["last_hidden_state", "sentence_embedding"]
+                    else {}
+                ),
             }
         )
     return checks
@@ -266,8 +359,10 @@ def check(batch, expected, names):
 
 def measure(model, args, binaries):
     import numpy as np
-    import onnx
     import PIL
+    from performance_gate import valid_outputs
+
+    import onnx
 
     sources, expected, names = prepare(model, args)
     host = host_identity(CACHE / "release")
@@ -340,7 +435,7 @@ def measure(model, args, binaries):
                         "outputs": checks,
                     }
                 )
-                if any(c["outside_tolerance"] for c in checks):
+                if not valid_outputs(model, batch, checks):
                     raise ValueError(f"{model} reference check failed")
     if args.probe:
         return data
@@ -392,6 +487,7 @@ def measure(model, args, binaries):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--assets", type=Path, default=ASSETS)
+    parser.add_argument("--text", type=Path, default=GEMMA_DIR)
     parser.add_argument("--render", type=Path, help="regenerate from a saved JSON run")
     parser.add_argument("--models", type=Path, default=ROOT / "target/study/models")
     parser.add_argument(

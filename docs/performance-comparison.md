@@ -1,8 +1,10 @@
 # Switching from ONNX Runtime to Steelix
 
-**Steelix processed more inputs per second in 18 of 18 comparisons.** 36/36 output checks passed.
+**Steelix had higher median throughput in 24/24 comparisons.** 36/48 output checks passed the per-value tolerance. Some EmbeddingGemma token values differed in both runtimes. Every sentence embedding passed.
 
-Each pair used the same ONNX file and inputs on the same PC. A batch groups 1, 4 or 8 inputs into one call. DINOv3 compares Steelix WGPU (Vulkan HAL) with ONNX Runtime WebGPU + CPU.
+Each pair used the same ONNX file and inputs on the same PC. A batch groups 1, 4 or 8 images, audio clips or text passages into one call.
+
+Both runtimes ran on CPU. The second comparison pairs Steelix WGPU (Vulkan HAL) with ONNX Runtime WebGPU. ONNX Runtime allows WebGPU + CPU for DINOv3 ViT-S/16, EmbeddingGemma 300M. Steelix reads token embeddings on CPU.
 
 ![Inputs per second, trial ranges and percentage change from ONNX Runtime](assets/performance-overview.png)
 
@@ -37,7 +39,7 @@ Each pair used the same ONNX file and inputs on the same PC. A batch groups 1, 4
 
 ![Rust heap requests, resizes, frees and bytes per call](assets/performance-allocations.png)
 
-![ONNX Runtime native CPU pool requests and expansions per call](assets/performance-arena.png)
+![ONNX Runtime native CPU pool requests and new backing allocations per call](assets/performance-arena.png)
 
 </details>
 
@@ -54,23 +56,25 @@ Each pair used the same ONNX file and inputs on the same PC. A batch groups 1, 4
 | Setting | Details |
 | --- | --- |
 | System | AMD Ryzen 9 9950X3D 16-Core Processor · 8 threads · Windows-11-10.0.26300-SP0 |
-| Steelix [`37ea3cc`](https://github.com/boquila/steelix/commit/37ea3cc45e3abe17161b84aeb5526eb02c413c9f) | WGPU · NVIDIA GeForce RTX 5080 (Vulkan HAL) |
-| ONNX Runtime `rel-1.31.0` | WebGPU · NVIDIA GeForce RTX 5080 · graphics API unreported. CPU fallback allowed only for DINOv3. |
-| Batch setup | Steelix fixes input dimensions at load time. ONNX Runtime uses the original dynamic dimensions for DINOv3 and Perch. |
+| Steelix [`35abf5d`](https://github.com/boquila/steelix/commit/35abf5d6d7a2b9a23895302650ced04a39c1869b) | WGPU · NVIDIA GeForce RTX 5080 (Vulkan HAL) |
+| ONNX Runtime `rel-1.31.0` | WebGPU · NVIDIA GeForce RTX 5080 · graphics API unreported. |
+| Batch setup | Steelix fixes input dimensions at load time. ONNX Runtime uses the original dynamic dimensions for DINOv3, Perch and EmbeddingGemma. |
 | YOLO26n-seg | 640 × 640 RGB. Dense detections and mask prototypes, before ranking. Batches 4 and 8 use temporary copies with updated batch dimensions, reshape and resize constants. |
 | DINOv3 ViT-S/16 | 224 × 224 RGB, ImageNet normalization. Produces 384 numbers describing each image. |
 | Perch v2 | Five-second mono clips at 32 kHz. Three from `bird.mp3`, four from `audio.mp3` and one from `combined.mp3`. |
+| EmbeddingGemma 300M | Eight [passages](../tools/passages.json) for text search. The official tokenizer splits each into tokens and pads to 128 before timing. Steelix reads selected embedding rows on the CPU, including for WGPU. We check all 768 numbers per token (`last_hidden_state`) and per passage (`sentence_embedding`). |
 | Images | `img.jpg`, then `embed/2.jpg`, `embed/3.jpg`, `embed/4.jpg` for batch 4. Batch 8 adds horizontal flips of those four. |
-| Accuracy | Each input separately on the original ONNX graph with Python ONNX Runtime 1.27.0 CPU. Check names, shapes and every value. |
-| Tolerance | Absolute error ≤ `0.0001 + 0.0001 × abs(reference)`. Mean error shows the largest mean absolute error across outputs. |
+| Accuracy | Python ONNX Runtime 1.27.0 CPU on the original graph. Check each image and clip separately. Text uses the same batch because the graph sums the padding mask across passages. |
+| Tolerance | The chart counts every value outside `0.0001 + 0.0001 × abs(reference)`. All task outputs, including sentence embeddings, must meet that limit. |
+| Token vectors | Each token, including padding, must pass the same formula on the root mean square of its 768 values. Every vector must also have cosine similarity ≥ 0.9999999. The [raw data](performance-comparison.json) includes the worst token and sentence errors. |
 | Timing | 3 fresh processes per case, alternating runtime order. 10 warm-ups then 100 calls each. Other apps were running. |
-| Scope | Preloaded 32-bit input through raw outputs in system memory, including transfers. Excludes media decoding, preprocessing and mask reconstruction. |
+| Scope | Preloaded inputs through raw outputs in system memory, including transfers. Images and audio use FP32. Text uses INT64 `input_ids` and `attention_mask`. Excludes decoding, preprocessing and mask reconstruction. |
 | Statistics | Median across trials. Throughput divides inputs by loop time. p95 and p99 use nearest rank within each trial. |
 | Startup | Model read, session and device setup. Both runtimes use the same isolated NVIDIA shader cache, primed by accuracy runs. Warm result is the median after 10 warm-up calls. |
 | RAM | Windows peak working set including startup. Separate pass with 40 calls after warm-up. |
 | VRAM | Process-local video memory across adapters via DXGI. Sampling every 5 ms can miss short peaks. |
 | Rust allocations | Separate build, all threads. 0.01 means one request in 100 calls. Steelix WGPU replays recorded Vulkan commands. |
-| ONNX Runtime pool | Requests can reuse memory. Native CPU counters via `AllocatorGetStats`. WebGPU device counters unavailable. |
+| ONNX Runtime pool | `AllocatorGetStats` counts CPU pool requests. [New backing allocations](https://github.com/microsoft/onnxruntime/blob/402979a/onnxruntime/core/framework/bfc_arena.cc) sum changes in reserves, extensions and shrinkages. WebGPU device counts and process-wide totals are unavailable. |
 
 </details>
 
@@ -79,12 +83,13 @@ Each pair used the same ONNX file and inputs on the same PC. A batch groups 1, 4
 | Required | Source |
 | --- | --- |
 | Tools | Rust, Python 3.11+, FFmpeg and ONNX Runtime with WebGPU |
-| ONNX files, photos and audio | `tools/study.py` prepares DINOv3 and Perch v2 in `target/study/models` and inputs in `target/study/assets`. |
+| Suite assets | `tools/study.py --suite` prepares DINOv3, Perch v2 and media in `target/study/`, and EmbeddingGemma in `target/suite/embeddinggemma-300m/`. |
+| [EmbeddingGemma 300M](https://huggingface.co/onnx-community/embeddinggemma-300m-ONNX) | Pinned FP32 graph `onnx/model.onnx`, external weights `onnx/model.onnx_data` and tokenizer. |
 | YOLO26n-seg | [Weights](https://github.com/ultralytics/assets/releases/download/v8.4.0/yolo26n-seg.pt) in `target/suite/`. Export with Ultralytics 8.4.90 and ONNX Slim 0.1.94. |
 
 ```sh
-python -m pip install numpy onnx onnxruntime pillow matplotlib ultralytics==8.4.90 onnxslim==0.1.94
-python tools/study.py --only dinov3-vits16 perch-v2
+python -m pip install numpy onnx onnxruntime pillow matplotlib tokenizers==0.23.3 ultralytics==8.4.90 onnxslim==0.1.94
+python tools/study.py --suite
 python -c "from ultralytics import YOLO; YOLO('target/suite/yolo26n-seg.pt').export(format='onnx',opset=19,imgsz=640,device='cpu',batch=1,simplify=True,end2end=False)"
 python tools/benchmark_performance.py
 ```

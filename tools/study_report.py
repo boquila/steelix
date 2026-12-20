@@ -561,7 +561,7 @@ def render(records, directory):
 
 Each pair uses the same ONNX file and inputs. Shorter bars mean less time waiting for results. A speedup above 1× favors Steelix. A ~ marks a small or inconsistent lead.
 
-[Model source](https://boquila.org/hub) · [Study inputs](../tools/study.json) · [Raw timings and errors](hub-results.json) · [YOLO26n-seg, DINOv3 and Perch v2 benchmarks](performance-comparison.md)
+[Model source](https://boquila.org/hub) · [Study inputs](../tools/study.json) · [Raw timings and errors](hub-results.json) · [Four detailed benchmarks](performance-comparison.md)
 
 ![Median latency and speedup for one sample on Steelix and ONNX Runtime](assets/hub-batch-1.png)
 

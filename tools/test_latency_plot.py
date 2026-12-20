@@ -60,6 +60,8 @@ class LatencyPlotTests(unittest.TestCase):
             if device == "GPU"
         )
         self.assertIn(backend, fig.axes[1].get_title(loc="left"))
-        self.assertTrue(
-            any("WebGPU + CPU for DINOv3" in t.get_text() for t in fig.texts)
-        )
+        notes = [t.get_text() for t in fig.texts if "WebGPU + CPU" in t.get_text()]
+        for model in models:
+            allowed = any(t["cpu_fallback_allowed"] for t in model["trials"])
+            name = MODELS[model["model"]][0]
+            self.assertEqual(any(name in note for note in notes), allowed)

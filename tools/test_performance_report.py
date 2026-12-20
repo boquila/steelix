@@ -10,9 +10,12 @@ from statistics import median
 from unittest.mock import patch
 
 from performance_gate import audit, matrix, outcome
+from performance_gate import chart as metric_chart
 from performance_report import (
+    MODELS,
     STEM,
     backend_name,
+    document,
     overview,
     percentile,
     plots,
@@ -174,14 +177,45 @@ class ReportTests(unittest.TestCase):
         self.assertEqual(backend_name("ort", "wgpu", "Adapter"), "WebGPU")
         for record in self.trials:
             label = trial_row(record)["backend"]
+            allowed = record["cpu_fallback_allowed"]
+            if allowed:
+                self.assertEqual(
+                    (record["runtime"], record["backend"]), ("ort", "wgpu")
+                )
             if record["backend"] == "cpu":
                 self.assertEqual(label, "CPU")
             elif record["runtime"] == "ort":
-                allowed = record["model"] == "dinov3-vits16"
-                self.assertEqual(record["cpu_fallback_allowed"], allowed)
                 self.assertEqual(label, "WebGPU + CPU" if allowed else "WebGPU")
             else:
                 self.assertTrue(label.startswith("WGPU"))
+
+    def test_fallback_labels_follow_the_recorded_model_and_batch(self):
+        from matplotlib.figure import Figure
+
+        results = [
+            (m, summarize(m, list(map(trial_row, m["trials"]))))
+            for m in self.raw["models"]
+        ]
+        for model, groups in results:
+            for device, batch, pair in groups:
+                if device == "GPU":
+                    allowed = model["model"] == "embeddinggemma-300m" and batch == 8
+                    pair["ort"]["backend"] = "WebGPU + CPU" if allowed else "WebGPU"
+        note = "WebGPU + CPU for EmbeddingGemma 300M (B8)."
+        self.assertIn(note, document(results))
+        self.assertIn("Steelix reads token embeddings on CPU.", document(results))
+        with patch.object(Figure, "savefig", autospec=True) as save:
+            overview(results, None)
+            overview(results, None, startup=True)
+            metric_chart(results, MODELS, None)
+        for (fig, _), _ in save.call_args_list:
+            texts = fig.texts + [t for ax in fig.axes for t in ax.texts]
+            self.assertTrue(any(note in t.get_text() for t in texts))
+        for _, groups in results:
+            for device, _, pair in groups:
+                if device == "GPU":
+                    pair["ort"]["backend"] = "WebGPU"
+        self.assertNotIn("WebGPU + CPU", document(results))
 
     def test_reference_matrix(self):
         expected = {
@@ -199,6 +233,10 @@ class ReportTests(unittest.TestCase):
                 "spectrogram": [500, 128],
                 "label": [14795],
             },
+            "embeddinggemma-300m": {
+                "last_hidden_state": [128, 768],
+                "sentence_embedding": [768],
+            },
         }
         self.assertEqual([m["model"] for m in self.raw["models"]], list(outputs))
         for model in self.raw["models"]:
@@ -213,6 +251,8 @@ class ReportTests(unittest.TestCase):
                 inputs = model["inputs"][str(batch)]
                 self.assertEqual(samples[:batch], inputs["samples"])
                 self.assertEqual(inputs["shape"][0], batch)
+                if name == "embeddinggemma-300m":
+                    self.assertEqual(inputs["shape"], [batch, 128])
                 self.assertEqual(len(inputs["samples"]), batch)
                 self.assertRegex(inputs["input_sha256"], r"^[0-9a-f]{64}$")
             for key in ("host", "binaries", "methodology", "revision", "ort_build"):
@@ -235,7 +275,67 @@ class ReportTests(unittest.TestCase):
                     [(x["name"], x["shape"]) for x in check["outputs"]],
                     [(key, [batch, *dims]) for key, dims in outputs[name].items()],
                 )
-                self.assertFalse(any(x["outside_tolerance"] for x in check["outputs"]))
+                from performance_gate import valid_outputs
+
+                self.assertTrue(valid_outputs(name, batch, check["outputs"]))
+
+    def test_text_validation_rejects_bad_tokens_and_sentence_values(self):
+        from performance_gate import valid_outputs
+
+        for data in self.raw["models"]:
+            if data["model"] != "embeddinggemma-300m":
+                continue
+            check = data["checks"][0]
+            for i, key, bad in (
+                (0, "vectors", 0),
+                (0, "outside_vector_tolerance", 1),
+                (0, "max_vector_error_fraction", 1.01),
+                (0, "min_cosine", 0.9),
+                (1, "outside_tolerance", 1),
+            ):
+                rows = [dict(x) for x in check["outputs"]]
+                rows[i][key] = bad
+                self.assertFalse(valid_outputs(data["model"], check["batch"], rows))
+
+    def test_unverified_allocation_total_is_rejected(self):
+        record = next(t for t in self.trials if t["mode"] == "allocations")
+        counters = dict(record["allocation_counters"], total_allocations=0)
+        with self.assertRaisesRegex(ValueError, "Unverified process allocation"):
+            trial_row(dict(record, allocation_counters=counters))
+
+    def test_saved_trials_keep_their_device_order_and_measurements(self):
+        model = deepcopy(self.raw["models"][0])
+        gpu = next(
+            t
+            for t in model["trials"]
+            if t["backend"] == "wgpu" and t["mode"] == "timing" and t["trial"] == 2
+        )
+        for key, bad in [
+            ("trial", 1),
+            ("device", "another adapter"),
+            ("elapsed_ns", sum(gpu["latency_ns"]) - 1),
+            ("latency_ns", [0] * len(gpu["latency_ns"])),
+        ]:
+            with (
+                self.subTest(key=key),
+                patch.dict(gpu, {key: bad}),
+                self.assertRaises(ValueError),
+            ):
+                summarize(model, list(map(trial_row, model["trials"])))
+
+    def test_text_inputs_are_pinned_to_passages_and_token_ids(self):
+        hub = json.loads((DOCS / "hub-results.json").read_bytes())
+        urls = [f"{name}.onnx" for name in hub]
+        data = next(
+            m for m in self.raw["models"] if m["model"] == "embeddinggemma-300m"
+        )
+        for key, bad in [("samples", ["unknown"]), ("input_sha256", "0" * 64)]:
+            with (
+                self.subTest(key=key),
+                patch.dict(data["inputs"]["1"], {key: bad}),
+                self.assertRaisesRegex(ValueError, "Text benchmark"),
+            ):
+                list(audit(self.raw, hub, urls))
 
     def test_measurement_scopes(self):
         for trial in self.trials:
@@ -354,7 +454,7 @@ class ReportTests(unittest.TestCase):
             ),
             (
                 "arena",
-                ("ort_cpu_NumAllocs_per_call", "ort_cpu_NumArenaExtensions_per_call"),
+                ("ort_cpu_NumAllocs_per_call", "ort_cpu_backing_allocations_per_call"),
             ),
             ("accuracy", ("max_error", "max_mean", "outside")),
         ]:
@@ -393,7 +493,7 @@ class ReportTests(unittest.TestCase):
                     label = {
                         "outside": "values outside tolerance",
                         "rust_reallocations_per_call": "resizes",
-                        "ort_cpu_NumArenaExtensions_per_call": "expansions",
+                        "ort_cpu_backing_allocations_per_call": "new backing allocations",
                     }[field]
                     self.assertTrue(
                         any(
@@ -411,6 +511,30 @@ class ReportTests(unittest.TestCase):
                     sum(t.get_text() == "—" for t in ax.texts), values.count(None)
                 )
             self.assertIsNone(next(axes, None))
+
+    def test_ort_backing_requests_include_reserves_and_regions_freed(self):
+        trial = deepcopy(
+            next(
+                t
+                for t in self.trials
+                if t["runtime"] == "ort" and t["mode"] == "allocations"
+            )
+        )
+        counters = trial["allocation_counters"]
+        start, end = [counters["native_" + side]["cpu"] for side in ("before", "after")]
+        for field, delta in {
+            "NumReserves": 2,
+            "NumArenaExtensions": -1,
+            "NumArenaShrinkages": 4,
+        }.items():
+            end[field] = str(int(start[field]) + delta)
+        key = "ort_cpu_backing_allocations_per_call"
+        self.assertEqual(trial_row(trial)[key], 5 / len(trial["latency_ns"]))
+        end["NumArenaShrinkages"] = start["NumArenaShrinkages"]
+        with self.assertRaisesRegex(ValueError, "arena deltas"):
+            trial_row(trial)
+        del end["NumArenaShrinkages"]
+        self.assertNotIn(key, trial_row(trial))
 
     def test_regeneration(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -454,5 +578,8 @@ class ReportTests(unittest.TestCase):
                     f"assets/performance-{metric}.png", report.split("<details>")[0]
                 )
             self.assertIn("[ONNX case study](hub.md)", report)
+            self.assertIn("python tools/study.py --suite", report)
+            self.assertIn("onnx/model.onnx_data", report)
+            self.assertIn("INT64 `input_ids` and `attention_mask`", report)
             readme = (DOCS.parent / "README.md").read_text(encoding="utf-8")
             self.assertIn("docs/assets/performance-overview.png", readme)

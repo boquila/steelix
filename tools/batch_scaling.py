@@ -14,6 +14,13 @@ class Scaling:
     baseline_sequential: tuple[str, ...] = ()
 
 
+def precision(pair):
+    a, b = pair
+    if a is not None and b is not None and a != b and round(a, 2) == round(b, 2):
+        return 3
+    return 2
+
+
 def suite_scaling(results, models, batch):
     def gain(rates, device):
         return tuple(
@@ -92,7 +99,11 @@ def chart(rows, batch, api, path):
     height = 2.3 + len(rows) * (0.65 if len(rows) > 6 else 0.86)
     fig, axes = plt.subplots(1, 2, figsize=(13, height), sharex=True)
     fig.subplots_adjust(
-        left=0.235, right=0.97, top=1 - 1.42 / height, bottom=0.81 / height, wspace=0.14
+        left=0.235 if batch else 0.25,
+        right=0.97,
+        top=1 - 1.42 / height,
+        bottom=0.81 / height,
+        wspace=0.14,
     )
     fig.text(
         0.014,
@@ -166,7 +177,7 @@ def chart(rows, batch, api, path):
                 if device in (row.sequential if dy < 0 else row.baseline_sequential):
                     suffix += " †"
                 ax.annotate(
-                    f"{value:.2f}×{suffix}",
+                    f"{value:.{precision(getattr(row, device))}f}×{suffix}",
                     (value, y),
                     xytext=(5, 0),
                     textcoords="offset points",
@@ -179,7 +190,8 @@ def chart(rows, batch, api, path):
     fig.text(
         0.014,
         0.10 / height,
-        "‡ ONNX Runtime WebGPU + CPU   ·   Compare absolute speed separately."
+        ("‡ ONNX Runtime WebGPU + CPU   ·   " if any(r.hybrid for r in rows) else "")
+        + "Compare absolute speed separately."
         + (
             "   ·   † Two single calls."
             if any(r.sequential or r.baseline_sequential for r in rows)
