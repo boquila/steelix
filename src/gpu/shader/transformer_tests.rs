@@ -1467,10 +1467,133 @@ fn row_compaction_guards_and_shaders() {
     assert_eq!(count(p), 9);
 }
 
+fn packed_gate_plan() -> Plan {
+    let mut p = row_plan();
+    let (m, k, n) = (384, 384, 512);
+    let mut weight = |rows: usize, cols: usize, seed: usize| {
+        let id = p.slots.len();
+        let mut data = vec![0.; rows * cols];
+        for i in 0..cols {
+            data[(i * seed % rows) * cols + i] = 0.5625;
+            data[((i * seed + 17) % rows) * cols + i] = -0.3125;
+        }
+        p.slots.push(Slot {
+            size: data.len(),
+            initial: Some(data),
+        });
+        id
+    };
+    let a = weight(k, n, 3);
+    let b = weight(k, n, 7);
+    let c = weight(n, k, 11);
+    let mut emit = |op, src, len| {
+        let dst = p.slots.len();
+        p.slots.push(Slot {
+            size: len,
+            initial: None,
+        });
+        p.steps.push(Step { op, src, dst, len });
+        dst
+    };
+    let x = p.outputs[3];
+    let gate = emit(Op::MatMul { m, k, n }, vec![x, a], m * n);
+    let up = emit(Op::MatMul { m, k, n }, vec![x, b], m * n);
+    let act = emit(Op::Map(Map::TanhGelu), vec![gate], m * n);
+    let mul = emit(
+        Op::Binary {
+            kind: Binary::Mul,
+            shape: vec![m, n],
+            a: vec![n, 1],
+            b: vec![n, 1],
+        },
+        vec![act, up],
+        m * n,
+    );
+    p.outputs[3] = emit(Op::MatMul { m, k: n, n: k }, vec![mul, c], m * k);
+    p
+}
+
+#[test]
+fn row_compaction_private_gate() {
+    use super::super::{Kernel, projection::Store, runs};
+    let p = packed_gate_plan();
+    let first = p.steps.len() - 5;
+    let reject = |mut p: Plan| {
+        let mut s = runs::schedule(&p).unwrap();
+        s.pack_gates(&mut p, &mut []);
+        assert_eq!(p.steps.len(), first + 5);
+    };
+    for i in first..first + 4 {
+        let mut retained = p.clone();
+        retained.outputs.push(p.steps[i].dst);
+        retained.output_shapes.push(vec![384, 512]);
+        reject(retained);
+    }
+    let mut shared = p.clone();
+    shared.slots.push(shared.slots[p.steps[first].dst].clone());
+    shared.steps.push(Step {
+        op: Op::Map(Map::Abs),
+        src: vec![p.steps[first].dst],
+        dst: shared.slots.len() - 1,
+        len: 384 * 512,
+    });
+    let mut s = runs::schedule(&shared).unwrap();
+    s.pack_gates(&mut shared, &mut []);
+    assert_eq!(shared.steps.len(), first + 6);
+    let mut broadcast = p.clone();
+    if let Op::Binary { b, .. } = &mut broadcast.steps[first + 3].op {
+        b[0] = 0;
+    }
+    reject(broadcast);
+    let mut mixed = p.clone();
+    mixed.steps[first + 1].src[0] = p.outputs[0];
+    reject(mixed);
+    let mut reversed = p.clone();
+    reversed.steps[first + 3].src.swap(0, 1);
+    reject(reversed);
+    let mut different = p.clone();
+    different.steps[first + 2].op = Op::Map(Map::Gelu);
+    reject(different);
+    let mut p = p;
+    let mut s = runs::schedule(&p).unwrap();
+    s.pack_gates(&mut p, &mut []);
+    assert_eq!(p.steps.len(), first + 2);
+    p.reuse();
+    let commands = runs::lower(&p.steps, &mut p.slots, Some(s), vec![]);
+    let final_index = commands.len() - 1;
+    let gate = &commands[final_index - 1];
+    let down = &commands[final_index];
+    assert!(matches!(
+        gate.kernel,
+        Kernel::Projection(_, Store::PackedGate)
+    ));
+    assert!(matches!(
+        down.kernel,
+        Kernel::Projection(_, Store::PackedInput)
+    ));
+    assert_eq!(gate.src.len(), 4);
+    assert_eq!(gate.src.last(), down.src.last());
+    assert_eq!(gate.dst, down.src[0]);
+    assert_eq!(down.dst, p.outputs[3]);
+    for cmd in &commands[first + 2..] {
+        assert!(!cmd.src.contains(&cmd.dst));
+        assert_staged_projection(&cmd.kernel);
+    }
+}
+
+#[test]
+#[ignore = "requires a WGPU adapter"]
+fn row_compaction_packed_gate_on_wgpu() {
+    check_row_compaction(packed_gate_plan());
+}
+
 #[test]
 #[ignore = "requires a WGPU adapter"]
 fn row_compaction_on_wgpu() {
-    let p = row_plan();
+    check_row_compaction(row_plan());
+}
+
+fn check_row_compaction(p: Plan) {
     let mut dense = p.clone();
     // Remove only the unused leading attention to disable scheduling.
     // Keep every operation contributing to an output identical, including

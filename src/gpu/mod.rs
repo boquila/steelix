@@ -117,7 +117,10 @@ impl Backend for Wgpu {
         // Prove row equivalence while every value still has a unique slot.
         // Resolve its bindings only after the arena assigns physical slots.
         let mut rotated = heads::fuse(&mut plan.0);
-        let schedule = runs::schedule(&plan.0);
+        let mut schedule = runs::schedule(&plan.0);
+        if let Some(rows) = &mut schedule {
+            rows.pack_gates(&mut plan.0, &mut rotated);
+        }
         // Keep the compact row schedule intact. Otherwise only slot IDs
         // change after we assign indices to fused projection stores.
         let stores = if schedule.is_none() {

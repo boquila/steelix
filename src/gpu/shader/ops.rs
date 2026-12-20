@@ -46,12 +46,14 @@ pub(super) fn erf(kind: Map, target: &str) -> String {
     )
 }
 
+pub(super) const TANH_GELU: &str = "0.5*x*(1.0+tanh(0.7978845608028654*(x+0.044715*x*x*x)))";
+
 pub(super) fn body(op: &Op, count: &mut usize) -> String {
     match *op{
         Op::Map(f)|Op::BiasGelu{kind:f,..}=>{
             let expr=match f{
                 Map::Neg=>"-x",Map::Abs=>"abs(x)",Map::Sin=>"sin(x)",Map::Cos=>"cos(x)",Map::Exp=>"exp(x)",Map::Log=>"log(x)",Map::Sqrt=>"sqrt(x)",Map::Ceil=>"ceil(x)",Map::Floor=>"floor(x)",Map::Trunc=>"trunc(x)",Map::Bool=>"select(0.0,1.0,x!=0.0)",Map::Not=>"select(0.0,1.0,x==0.0)",
-                Map::TanhGelu=>"0.5*x*(1.0+tanh(0.7978845608028654*(x+0.044715*x*x*x)))",
+                Map::TanhGelu=>TANH_GELU,
                 Map::Clip(lo,hi)=>return format!("dst[i]=clamp(a[i],{lo:?},{hi:?});"),
                 Map::Gelu|Map::ErfGelu|Map::Erf=>{
                     let input=if let Op::BiasGelu {width,..}=op {

@@ -7,6 +7,8 @@ pub(super) enum Store {
     Dense,
     Maximum,
     Compact,
+    PackedInput,
+    PackedGate,
     Bias { first: bool },
     Gelu(Map),
     Residual { scaled: bool },

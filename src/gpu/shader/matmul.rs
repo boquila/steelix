@@ -372,9 +372,14 @@ pub(super) fn projection(
     len: usize,
     store: Store,
 ) -> Option<(String, [u32; 2])> {
-    let compact = matches!(store, Store::Compact);
+    let gate = matches!(store, Store::PackedGate);
+    let compact = gate || matches!(store, Store::Compact | Store::PackedInput);
     let pool = matches!(store, Store::Maximum);
-    let (tm, tn, th, tk) = if compact {
+    // Two independent weight panels reuse one input tile. Halve the
+    // depth so all three panels still fit in 10 KiB of workgroup memory.
+    let (tm, tn, th, tk) = if gate {
+        (32, 64, 8, 16)
+    } else if compact {
         (32, 64, 8, 32)
     } else if pool {
         (128, 64, 16, 16)
@@ -410,7 +415,12 @@ pub(super) fn projection(
     let swizzle = n >= 4096;
     let order = if swizzle { "id.yxz" } else { "id" };
     let (map, output) = match store {
-        Store::Compact => (
+        Store::PackedGate => (
+            "@group(0) @binding(2) var<storage,read> extra:array<vec4<f32>>;
+             @group(0) @binding(3) var<storage,read> runs:array<u32>;var<workgroup> total:u32;",
+            4,
+        ),
+        Store::Compact | Store::PackedInput => (
             "@group(0) @binding(2) var<storage,read> runs:array<u32>;var<workgroup> total:u32;",
             3,
         ),
@@ -433,7 +443,9 @@ pub(super) fn projection(
     } else {
         ("", output)
     };
-    let activation = if let Store::Gelu(kind) = store {
+    let activation = if gate {
+        format!("fn gelu(x:f32)->f32{{return {};}}", super::ops::TANH_GELU)
+    } else if let Store::Gelu(kind) = store {
         format!(
             "fn gelu(v:f32)->f32{{{}}}",
             super::ops::erf(kind, "return ")
@@ -441,11 +453,16 @@ pub(super) fn projection(
     } else {
         String::new()
     };
+    let panel = if gate {
+        format!("var<workgroup> second:array<vec4<f32>,{}>;", tn * step)
+    } else {
+        String::new()
+    };
     let mut code=format!("
       @group(0) @binding(0) var<storage,read> a:array<vec4<f32>>;
       @group(0) @binding(1) var<storage,read> b:array<vec4<f32>>;
       {map}{scale}
-      {activation}
+      {activation}{panel}
       @group(0) @binding({output}) var<storage,read_write> dst:array<vec4<f32>>;
       var<workgroup> left: array<vec4<f32>,{}>;
       var<workgroup> right: array<vec4<f32>,{}>;
@@ -466,10 +483,15 @@ pub(super) fn projection(
     let mut prefetch = String::new();
     for r in 0..rows {
         write!(code, "var z{r}=vec4<f32>(0.0);").unwrap();
+        if gate {
+            write!(code, "var y{r}=vec4<f32>(0.0);").unwrap();
+        }
     }
     for a in 0..tm * step / lanes {
         let offset = a * lanes;
-        let row = if compact {
+        let row = if matches!(store, Store::PackedInput) {
+            format!("min(start+(t+{offset}u)/{step}u,runCount-1u)")
+        } else if compact {
             format!("runs[1u+min(start+(t+{offset}u)/{step}u,runCount-1u)]")
         } else {
             format!("batch*{m}u+min(start+(t+{offset}u)/{step}u,{m}u-1u)")
@@ -491,6 +513,11 @@ pub(super) fn projection(
         .unwrap();
         write!(writes, "right[t+{}u]=bv{b};", b * lanes).unwrap();
         write!(prefetch, "bv{b}=b[w{b}+4u*pn*{pitch}u];").unwrap();
+        if gate {
+            write!(code, "var cv{b}=extra[w{b}];").unwrap();
+            write!(writes, "second[t+{}u]=cv{b};", b * lanes).unwrap();
+            write!(prefetch, "cv{b}=extra[w{b}+4u*pn*{pitch}u];").unwrap();
+        }
     }
     write!(code,"for(var p=0u;p<{depth}u;p+={step}u){{{writes}let pn=min(p+{step}u,{depth}u-{step}u);{prefetch}workgroupBarrier();").unwrap();
     for i in 0..step {
@@ -504,13 +531,34 @@ pub(super) fn projection(
         }
         for q in 0..4 {
             write!(code, "let val{i}_{q}=right[l.x+{}u];", (i * 4 + q) * tn / 4).unwrap();
+            if gate {
+                write!(code, "let u{i}_{q}=second[l.x+{}u];", (i * 4 + q) * tn / 4).unwrap();
+            }
             for r in 0..rows {
+                if gate {
+                    write!(code, "y{r}=fma(vec4<f32>(x{i}_{r}[{q}]),u{i}_{q},y{r});").unwrap();
+                }
                 write!(code, "z{r}=fma(vec4<f32>(x{i}_{r}[{q}]),val{i}_{q},z{r});").unwrap();
             }
         }
     }
     code.push_str("workgroupBarrier();}");
-    if compact {
+    if gate {
+        for r in 0..rows {
+            write!(
+                code,
+                "{{let idx=start+l.y+{}u;
+                if(idx<runCount){{
+                    let o=idx*{pitch}u+j;
+                    let v=z{r};
+                    let activated=vec4<f32>(gelu(v.x),gelu(v.y),gelu(v.z),gelu(v.w));
+                    dst[o]=activated*y{r};
+                }}}}",
+                r * th
+            )
+            .unwrap();
+        }
+    } else if compact {
         // A lane owns the same four columns throughout a complete run.
         // Write them directly from registers, even for a single unique row.
         for r in 0..rows {

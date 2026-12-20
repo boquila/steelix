@@ -1,7 +1,7 @@
 //! Discover adjacent equal rows once, then reuse their projections through
 //! proven row-preserving operations. No padding token or mask is assumed.
-use super::{Command, Kernel};
-use crate::backend::{Binary, Op, Plan, Slot, Step, attention::contiguous};
+use super::{Command, Kernel, heads::Transform, projection::Store};
+use crate::backend::{Binary, Map, Op, Plan, Slot, Step, attention::contiguous};
 
 pub(super) struct Schedule {
     first: usize,
@@ -12,6 +12,7 @@ pub(super) struct Schedule {
     hidden: usize,
     tokens: usize,
     selected: Vec<usize>,
+    packed: Vec<(usize, Store)>,
 }
 
 pub(super) fn schedule(p: &Plan) -> Option<Schedule> {
@@ -148,6 +149,7 @@ pub(super) fn schedule(p: &Plan) -> Option<Schedule> {
         hidden,
         tokens,
         selected,
+        packed: Vec::new(),
     })
 }
 
@@ -181,6 +183,7 @@ pub(super) fn lower<'a>(
         hidden,
         tokens,
         selected,
+        packed,
     }) = schedule
     else {
         return commands;
@@ -197,6 +200,9 @@ pub(super) fn lower<'a>(
     for i in selected {
         commands[i].src.to_mut().push(flags + 1);
         commands[i].kernel = Kernel::Compact(&steps[i]);
+    }
+    for (i, store) in packed {
+        commands[i].kernel = Kernel::Projection(&steps[i], store);
     }
     let inputs = [steps[seed].dst, steps[rotary].src[1], steps[first].src[3]];
     commands.splice(
@@ -307,4 +313,100 @@ pub(super) fn index(rows: usize) -> (String, [u32; 2]) {
     }}"
     );
     (code, [1, 1])
+}
+
+// All three projections must already have the same proven row map. Keep
+// the private intermediate packed by run index until the last projection,
+// which expands its result to every original row, including long runs.
+impl Schedule {
+    pub(super) fn pack_gates(&mut self, p: &mut Plan, rotated: &mut [(usize, Transform)]) {
+        let uses = p.uses();
+        let mut keep = vec![true; p.steps.len()];
+        for triple in self.selected.windows(3) {
+            let &[gate, up, down] = triple else {
+                unreachable!()
+            };
+            if up != gate + 1
+                || down != gate + 4
+                || self.packed.last().is_some_and(|&(i, _)| i >= gate)
+                || !gated(&p.steps[gate..=down], &uses)
+            {
+                continue;
+            }
+            let weight = p.steps[up].src[1];
+            let dst = p.steps[down - 1].dst;
+            p.steps[gate].src.push(weight);
+            p.steps[gate].dst = dst;
+            self.packed.push((gate, Store::PackedGate));
+            keep[up..down].fill(false);
+            self.packed.push((down, Store::PackedInput));
+        }
+        if self.packed.is_empty() {
+            return;
+        }
+        // Every change follows the seed. Rotation and projection indices
+        // change, but row detection and its three source indices do not.
+        let mut next = 0;
+        let remap: Vec<_> = keep
+            .iter()
+            .map(|&retain| {
+                let index = next;
+                next += usize::from(retain);
+                index
+            })
+            .collect();
+        self.selected.retain(|&i| keep[i]);
+        for i in &mut self.selected {
+            *i = remap[*i];
+        }
+        for (i, _) in &mut self.packed {
+            *i = remap[*i];
+        }
+        for (i, _) in rotated {
+            *i = remap[*i];
+        }
+        let mut keep = keep.into_iter();
+        p.steps.retain(|_| keep.next().unwrap());
+    }
+}
+
+fn gated(steps: &[Step], uses: &[usize]) -> bool {
+    let [gate, up, act, mul, down] = steps else {
+        return false;
+    };
+    let (
+        Op::MatMul { m, k, n },
+        Op::MatMul {
+            m: m2,
+            k: k2,
+            n: n2,
+        },
+        Op::Map(Map::TanhGelu),
+        Op::Binary {
+            kind: Binary::Mul,
+            shape,
+            a,
+            b,
+        },
+        Op::MatMul {
+            m: rows, k: width, ..
+        },
+    ) = (&gate.op, &up.op, &act.op, &mul.op, &down.op)
+    else {
+        return false;
+    };
+    (m, k, n) == (m2, k2, n2)
+        && (rows, width) == (m, n)
+        && gate.src.len() == 2
+        && up.src.len() == 2
+        && down.src.len() == 2
+        && gate.src[0] == up.src[0]
+        && act.src == [gate.dst]
+        && mul.src == [act.dst, up.dst]
+        && down.src[0] == mul.dst
+        && [gate, up, act, mul]
+            .iter()
+            .all(|s| s.len == gate.len && uses[s.dst] == 1)
+        && contiguous(shape, a, 1)
+        && contiguous(shape, b, 1)
 }
