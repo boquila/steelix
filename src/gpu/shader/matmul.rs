@@ -1,7 +1,7 @@
-use super::{Activation, Conv};
+use super::{Conv, activate};
 use std::fmt::Write;
 
-// Compute 64 output channels per workgroup. Stage 16 columns of A and
+// Compute up to 64 output channels per workgroup. Stage 16 columns of A and
 // 16 rows of B in shared memory, prefetching the next pair into registers.
 // Clamp the last partial tile within its own matrix so every invocation
 // reaches both barriers, then skip stores for rows outside that matrix.
@@ -13,7 +13,11 @@ pub(super) fn tiled(
     conv: Option<Conv>,
     maximum: bool,
 ) -> Option<(String, [u32; 2])> {
-    if m < 64 || k < 128 || n < 64 || !n.is_multiple_of(4) {
+    // For narrow convolution outputs, let a group cover exactly one
+    // output row's channels. Fewer invocations cooperatively stage A.
+    let narrow =
+        !maximum && conv.is_some_and(|c| c.input[3].is_multiple_of(16)) && matches!(n, 16 | 32);
+    if m < 64 || k < 128 || (n < 64 && !narrow) || !n.is_multiple_of(4) {
         return None;
     }
     // Narrow inputs can still supply entire tiles if the kernel splits
@@ -46,7 +50,10 @@ pub(super) fn tiled(
         8
     };
     let tile = height * 4;
-    let lanes = height * 16;
+    let tw = if narrow { cols } else { 16 };
+    let lanes = height * tw;
+    let left_len = tile * 4;
+    let right_len = 16 * tw;
     let blocks = m.div_ceil(tile);
     let gx = n.div_ceil(64);
     let gy = blocks * (len / m / n);
@@ -126,7 +133,9 @@ pub(super) fn tiled(
     } else {
         format!("return a[row*{depth}u+col];")
     };
-    let (column, tail) = if n.is_multiple_of(64) {
+    let (column, tail) = if narrow {
+        ("let j=l.x;".to_owned(), "")
+    } else if n.is_multiple_of(64) {
         ("let j=g.x*16u+l.x;".to_owned(), "")
     } else {
         (
@@ -139,9 +148,19 @@ pub(super) fn tiled(
     let mut extra_load = String::new();
     let mut extra_store = String::new();
     let mut prefetch = String::new();
+    for offset in (lanes..left_len).step_by(lanes) {
+        write!(
+            extra_load,
+            "let row{offset}=min(start+(t+{offset}u)/4u,{m}u-1u);
+            var x{offset}=load(row{offset},t%4u);"
+        )
+        .unwrap();
+        write!(extra_store, "left[t+{offset}u]=x{offset};").unwrap();
+        write!(prefetch, "x{offset}=load(row{offset},t%4u+pn);").unwrap();
+    }
     for row in (height..16).step_by(height) {
         write!(extra_load, "var v{row}=b[wbase+{row}u*{cols}u];").unwrap();
-        write!(extra_store, "right[t+{}u]=v{row};", row * 16).unwrap();
+        write!(extra_store, "right[t+{}u]=v{row};", row * tw).unwrap();
         write!(prefetch, "v{row}=b[wbase+(4u*pn+{row}u)*{cols}u];").unwrap();
     }
     let mut code = format!("
@@ -151,14 +170,14 @@ pub(super) fn tiled(
             @group(0) @binding({destination}) var<storage,read_write> dst:array<vec4<f32>>;
             {gather}
             fn load(row:u32,col:u32)->vec4<f32>{{{read}}}
-            var<workgroup> left: array<vec4<f32>,{lanes}>;
-            var<workgroup> right: array<vec4<f32>,256>;
-            @compute @workgroup_size(16,{height}) fn main(@builtin(local_invocation_id) l:vec3<u32>, @builtin(workgroup_id) id:vec3<u32>){{
+            var<workgroup> left: array<vec4<f32>,{left_len}>;
+            var<workgroup> right: array<vec4<f32>,{right_len}>;
+            @compute @workgroup_size({tw},{height}) fn main(@builtin(local_invocation_id) l:vec3<u32>, @builtin(workgroup_id) id:vec3<u32>){{
                 let g={order};
                 let batch=g.y/{blocks}u;
                 let start=g.y%{blocks}u*{tile}u;
                 {column}
-                let t=l.y*16u+l.x;
+                let t=l.y*{tw}u+l.x;
                 let row=batch*{m}u+min(start+t/4u,{m}u-1u);
                 var z0={init}; var z1=z0; var z2=z0; var z3=z0;
                 let wbase=(batch*{k}u+l.y)*{cols}u+j;
@@ -181,7 +200,7 @@ pub(super) fn tiled(
             write!(code, "let x{i}_{r}=left[l.y*4u+{}u];", r * tile + i).unwrap();
         }
         for q in 0..4 {
-            write!(code, "let w{i}_{q}=right[l.x+{}u];", (i * 4 + q) * 16).unwrap();
+            write!(code, "let w{i}_{q}=right[l.x+{}u];", (i * 4 + q) * tw).unwrap();
             for r in 0..4 {
                 write!(code, "z{r}=fma(vec4<f32>(x{i}_{r}[{q}]),w{i}_{q},z{r});").unwrap();
             }
@@ -223,8 +242,8 @@ pub(super) fn tiled(
             code.push('}');
         }
         for r in 0..4 {
-            if conv.is_some_and(|c| matches!(c.activation, Activation::Silu)) {
-                write!(code, "z{r}=z{r}/(1.0+exp(-z{r}));").unwrap();
+            if let Some(c) = conv {
+                activate(&mut code, &format!("z{r}"), "vec4<f32>", c.activation);
             }
             write!(
                 code,
@@ -506,9 +525,7 @@ pub(super) fn project(c: Conv) -> (String, [u32; 2]) {
         write!(code, "z=fma(x{}[{}],w{j},z);", j / 4, j % 4).unwrap();
     }
     code.push('}');
-    if matches!(c.activation, Activation::Silu) {
-        code.push_str("z=z/(1.0+exp(-z));");
-    }
+    activate(&mut code, "z", "f32", c.activation);
     write!(code, "dst[id.y*{n}u+col]=z;}}").unwrap();
     (code, [n.div_ceil(32) as u32, batch as u32])
 }

@@ -64,6 +64,36 @@ struct Runner {
     steps: Vec<Dispatch>,
 }
 
+// Fold a following pointwise activation before reuse, when each slot
+// identifies a distinct value. Keep visible and shared convolutions intact.
+fn fuse_activations(p: &mut Plan) {
+    if !p
+        .steps
+        .iter()
+        .any(|s| matches!(s.op, Op::Unary(Activation::Relu | Activation::Sigmoid)))
+    {
+        return;
+    }
+    let uses = p.uses();
+    let mut steps = Vec::<Step>::with_capacity(p.steps.len());
+    for step in std::mem::take(&mut p.steps) {
+        if let Op::Unary(kind @ (Activation::Relu | Activation::Sigmoid)) = step.op
+            && let Some(last) = steps.last_mut()
+            && let Op::Conv(c) = &mut last.op
+            && matches!(c.activation, Activation::Identity)
+            && step.src == [last.dst]
+            && last.len == step.len
+            && uses[last.dst] == 1
+        {
+            c.activation = kind;
+            last.dst = step.dst;
+            continue;
+        }
+        steps.push(step);
+    }
+    p.steps = steps;
+}
+
 impl Backend for Wgpu {
     fn compile(&self, p: &Plan) -> Result<Box<dyn Executable>> {
         let (adapter, device, queue) = Self::open()?;
@@ -75,6 +105,7 @@ impl Backend for Wgpu {
         rotary::fuse(&mut plan.0);
         crate::backend::attention::fuse(&mut plan.0);
         crate::backend::attention::fuse_transposed(&mut plan.0);
+        fuse_activations(&mut plan.0);
         // Prove row equivalence while every value still has a unique slot.
         // Resolve its bindings only after the arena assigns physical slots.
         let schedule = runs::schedule(&plan.0);

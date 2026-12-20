@@ -6,6 +6,13 @@ pub(super) fn parallel(step: &Step) -> Option<(String, [u32; 2])> {
     if step.len > 65535 {
         return None;
     }
+    // Read neighboring channels together, preserving the original 256-lane
+    // reduction tree independently in every component of the vector.
+    let vector = matches!(step.op,
+        Op::Reduce { kind: Reduction::Sum | Reduction::Mean, inner, .. }
+        if inner.is_multiple_of(4) && step.len.is_multiple_of(4) && step.len >= 256
+    );
+    let (ty, pack) = if vector { ("vec4<f32>", 4) } else { ("f32", 1) };
     let (width, inputs, body, finish) = match step.op {
         Op::Reduce {
             kind: kind @ (Reduction::Sum | Reduction::Mean),
@@ -14,9 +21,12 @@ pub(super) fn parallel(step: &Step) -> Option<(String, [u32; 2])> {
         } if width >= 256 => (
             width,
             1,
-            format!(
-                "let base=idx/{inner}u*{width}u*{inner}u+idx%{inner}u;val+=a[base+j*{inner}u];"
-            ),
+            {
+                let pitch = inner / pack;
+                format!(
+                    "let base=idx/{pitch}u*{width}u*{pitch}u+idx%{pitch}u;val+=a[base+j*{pitch}u];"
+                )
+            },
             if matches!(kind, Reduction::Mean) {
                 format!("/{width}.0")
             } else {
@@ -48,14 +58,14 @@ pub(super) fn parallel(step: &Step) -> Option<(String, [u32; 2])> {
     let half = lanes / 2;
     let code = format!(
         "
-    @group(0) @binding(0) var<storage,read> a:array<f32>;
+    @group(0) @binding(0) var<storage,read> a:array<{ty}>;
     {other}
-    @group(0) @binding({inputs}) var<storage,read_write> dst:array<f32>;
-    var<workgroup> partial:array<f32,{lanes}>;
+    @group(0) @binding({inputs}) var<storage,read_write> dst:array<{ty}>;
+    var<workgroup> partial:array<{ty},{lanes}>;
     @compute @workgroup_size({lanes})
     fn main(@builtin(workgroup_id) g:vec3<u32>,@builtin(local_invocation_index) lane:u32){{
         let idx=g.x;
-        var val=0.0;
+        var val={ty}(0.0);
         for(var j=lane;j<{width}u;j+={lanes}u){{{body}}}
         partial[lane]=val;
         workgroupBarrier();
@@ -66,5 +76,5 @@ pub(super) fn parallel(step: &Step) -> Option<(String, [u32; 2])> {
         if(lane==0u){{dst[idx]=partial[0]{finish};}}
     }}"
     );
-    Some((code, [step.len as u32, 1]))
+    Some((code, [(step.len / pack) as u32, 1]))
 }

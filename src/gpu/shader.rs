@@ -129,7 +129,6 @@ pub(super) fn generate(s: &Step) -> (String, [u32; 2]) {
         && c.input[3].is_multiple_of(32)
         && (8..=256).contains(&c.output[3])
         && c.output[3].is_multiple_of(4)
-        && matches!(c.activation, Activation::Identity | Activation::Silu)
     {
         return matmul::project(c);
     }
@@ -137,7 +136,6 @@ pub(super) fn generate(s: &Step) -> (String, [u32; 2]) {
     // by a shared weight matrix. Load the neighborhoods directly in WGSL.
     if let Op::Conv(c) = s.op
         && c.groups == 1
-        && matches!(c.activation, Activation::Identity | Activation::Silu)
         && let Some(dispatch) = matmul::tiled(
             s.len / c.output[3],
             c.kernel[0] * c.kernel[1] * c.input[3],
@@ -577,6 +575,16 @@ pub(super) fn generate(s: &Step) -> (String, [u32; 2]) {
     (code, [gx as u32, gy as u32])
 }
 
+// Reuse the standalone unary formulas at the final convolution store.
+fn activate(code: &mut String, var: &str, ty: &str, kind: Activation) {
+    match kind {
+        Activation::Identity => (),
+        Activation::Relu => write!(code, "{var}=max({ty}(0.0),{var});").unwrap(),
+        Activation::Sigmoid => write!(code, "{var}={ty}(1.0)/({ty}(1.0)+exp(-{var}));").unwrap(),
+        Activation::Silu => write!(code, "{var}={var}/(1.0+exp(-{var}));").unwrap(),
+    }
+}
+
 fn conv(c: Conv, types: &mut [&str], count: &mut usize) -> String {
     let [_, h, w, ic] = c.input;
     let [_, oh, ow, oc] = c.output;
@@ -593,6 +601,19 @@ fn conv(c: Conv, types: &mut [&str], count: &mut usize) -> String {
     }
     let channels = oc / v;
     *count /= v;
+    if depth
+        && vector
+        && *count >= 32768
+        && w >= 4
+        && matches!(c.kernel, [3, 3] | [5, 5])
+        && c.stride == [1, 1]
+        && c.pad == [kh / 2, kw / 2]
+        && c.input == c.output
+        && matches!(c.activation, Activation::Identity | Activation::Silu)
+    {
+        types[0] = "vec4<f32>";
+        return depthwise(c, count);
+    }
     // A four-pixel tile reduces weight traffic but also reduces the number
     // of parallel invocations. Keep a single pixel on smaller feature maps.
     if *count >= 131072
@@ -654,9 +675,7 @@ fn conv(c: Conv, types: &mut [&str], count: &mut usize) -> String {
             for(var k=0u;k<{cin}u;k++){{acc=fma({ty}(a[start+k]),b[(tap*{cin}u+k)*{channels}u+j],acc);}}",cout/v).unwrap();
     }
     body.push_str("}}");
-    if matches!(c.activation, Activation::Silu) {
-        body.push_str("acc=acc/(1.0+exp(-acc));");
-    }
+    activate(&mut body, "acc", types[1], c.activation);
     body.push_str("dst[i]=acc;");
     body
 }
@@ -711,9 +730,7 @@ fn tile(c: Conv) -> String {
     }
     code.push_str("}}}");
     for p in 0..4 {
-        if matches!(c.activation, Activation::Silu) {
-            write!(code, "z{p}=z{p}/(1.0+exp(-z{p}));").unwrap();
-        }
+        activate(&mut code, &format!("z{p}"), "vec4<f32>", c.activation);
         write!(
             code,
             "if(ox+{p}u<{ow}u){{dst[(row*{ow}u+ox+{p}u)*{cols}u+j]=z{p};}}"
@@ -721,4 +738,67 @@ fn tile(c: Conv) -> String {
         .unwrap();
     }
     code
+}
+
+// Neighboring depthwise outputs overlap horizontally. Fetch each input
+// vector and each weight once per strip, visiting each output's taps in
+// row-major order. Skip padded taps entirely, including the last strip.
+fn depthwise(c: Conv, count: &mut usize) -> String {
+    const TILE: usize = 4;
+    let [batch, h, w, ic] = c.input;
+    let [kh, kw] = c.kernel;
+    let [py, px] = c.pad;
+    let channels = ic / 4;
+    let strips = w.div_ceil(TILE);
+    *count = batch * h * strips * channels;
+    let mut body = format!(
+        "let j=i%{channels}u;let strip=i/{channels}u;
+        let x=strip%{strips}u*{TILE}u;
+        let row=strip/{strips}u;
+        let y=row%{h}u;
+        let first=row-y;"
+    );
+    for p in 0..TILE {
+        write!(body, "var z{p}=bias[j];").unwrap();
+    }
+    write!(
+        body,
+        "for(var r=0u;r<{kh}u;r++){{
+        let iy=y+r-{py}u;
+        if(iy>={h}u){{continue;}}
+        let base=(first+iy)*{w}u;
+        let tap=r*{kw}u;"
+    )
+    .unwrap();
+    for q in 0..kw {
+        write!(body, "let w{q}=b[(tap+{q}u)*{channels}u+j];").unwrap();
+    }
+    for u in 0..kw + TILE - 1 {
+        let interior = w.is_multiple_of(TILE) && (px..px + TILE).contains(&u);
+        write!(body, "let col{u}=x+{u}u-{px}u;").unwrap();
+        if !interior {
+            write!(body, "if(col{u}<{w}u){{").unwrap();
+        }
+        write!(body, "let v{u}=a[(base+col{u})*{channels}u+j];").unwrap();
+        for p in u.saturating_sub(kw - 1)..=u.min(TILE - 1) {
+            write!(body, "z{p}=fma(v{u},w{},z{p});", u - p).unwrap();
+        }
+        if !interior {
+            body.push('}');
+        }
+    }
+    body.push('}');
+    for p in 0..TILE {
+        if !w.is_multiple_of(TILE) {
+            write!(body, "if(x+{p}u<{w}u){{").unwrap();
+        }
+        if matches!(c.activation, Activation::Silu) {
+            write!(body, "z{p}=z{p}/(1.0+exp(-z{p}));").unwrap();
+        }
+        write!(body, "dst[(row*{w}u+x+{p}u)*{channels}u+j]=z{p};").unwrap();
+        if !w.is_multiple_of(TILE) {
+            body.push('}');
+        }
+    }
+    body
 }

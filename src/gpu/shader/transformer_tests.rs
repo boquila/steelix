@@ -12,6 +12,111 @@ fn attention(tokens: usize, heads: usize, kv_heads: usize, width: usize) -> Op {
 }
 
 #[test]
+fn activation_fusion_preserves_visible_and_shared_convolutions() {
+    let c = Conv {
+        input: [1, 1, 1, 1],
+        output: [1, 1, 1, 1],
+        kernel: [1, 1],
+        stride: [1, 1],
+        pad: [0, 0],
+        groups: 1,
+        activation: Activation::Identity,
+    };
+    let plan = Plan {
+        input: 0,
+        input_shape: vec![1],
+        outputs: vec![4],
+        output_shapes: vec![vec![1]],
+        slots: vec![
+            Slot {
+                size: 1,
+                initial: None
+            };
+            5
+        ],
+        steps: vec![
+            Step {
+                op: Op::Conv(c),
+                src: vec![0, 1, 2],
+                dst: 3,
+                len: 1,
+            },
+            Step {
+                op: Op::Unary(Activation::Relu),
+                src: vec![3],
+                dst: 4,
+                len: 1,
+            },
+        ],
+    };
+    let mut single = plan.clone();
+    super::super::fuse_activations(&mut single);
+    assert_eq!(single.steps.len(), 1);
+    assert_eq!(single.steps[0].dst, 4);
+    assert!(matches!(
+        single.steps[0].op,
+        Op::Conv(Conv {
+            activation: Activation::Relu,
+            ..
+        })
+    ));
+    let mut visible = plan.clone();
+    visible.outputs.push(3);
+    visible.output_shapes.push(vec![1]);
+    super::super::fuse_activations(&mut visible);
+    assert_eq!(visible.steps.len(), 2);
+    let mut shared = plan;
+    shared.slots.push(Slot {
+        size: 1,
+        initial: None,
+    });
+    shared.steps.push(Step {
+        op: Op::Unary(Activation::Sigmoid),
+        src: vec![3],
+        dst: 5,
+        len: 1,
+    });
+    super::super::fuse_activations(&mut shared);
+    assert_eq!(shared.steps.len(), 3);
+}
+
+#[test]
+#[ignore = "requires a WGPU adapter"]
+fn convolution_activation_paths_on_wgpu() {
+    // Scalar, flat vector, four pixels, shared tile, pooled projection.
+    for (m, ic, oc) in [
+        (7, 4, 1),
+        (24, 16, 24),
+        (16384, 32, 32),
+        (128, 128, 64),
+        (1, 256, 32),
+    ] {
+        let mut c = Conv {
+            input: [1, 1, m, ic],
+            output: [1, 1, m, oc],
+            kernel: [1, 1],
+            pad: [0, 0],
+            stride: [1, 1],
+            groups: 1,
+            activation: Activation::Identity,
+        };
+        let x: Vec<_> = (0..m * ic).map(|i| (i % 29) as f32 / 64. - 0.25).collect();
+        let weights: Vec<_> = (0..ic * oc)
+            .map(|i| (i % 13) as f32 / 32. - 0.1875)
+            .collect();
+        let bias: Vec<_> = (0..oc).map(|i| (i % 7) as f32 / 16. - 0.125).collect();
+        let args = [&x[..], &weights[..], &bias[..]];
+        for kind in [Activation::Relu, Activation::Sigmoid] {
+            c.activation = kind;
+            let op = Op::Conv(c);
+            let mut expected = vec![0.; m * oc];
+            crate::cpu::execute(&op, |i| args[i], &mut expected);
+            check(op, &args, &expected);
+        }
+    }
+}
+
+#[test]
 fn transformer_shaders_validate() {
     use wgpu::naga::{front::wgsl, valid};
     for (op, inputs, len) in [
@@ -23,6 +128,24 @@ fn transformer_shaders_validate() {
             },
             1,
             6,
+        ),
+        (
+            Op::Reduce {
+                kind: Reduction::Sum,
+                width: 513,
+                inner: 136,
+            },
+            1,
+            272,
+        ),
+        (
+            Op::Reduce {
+                kind: Reduction::Mean,
+                width: 900,
+                inner: 960,
+            },
+            1,
+            1920,
         ),
         (Op::GlobalAveragePool { spatial: 257 }, 1, 3),
         (Op::MatMul { m: 3, k: 385, n: 7 }, 2, 42),
@@ -37,6 +160,8 @@ fn transformer_shaders_validate() {
         ),
         (Op::Map(Map::TanhGelu), 1, 18),
         (Op::CumSum { width: 3, inner: 2 }, 1, 18),
+        (Op::Conv(narrow_case(64, 32, 3)), 3, 2 * 13 * 11 * 32),
+        (Op::Conv(narrow_case(512, 16, 1)), 3, 2 * 13 * 11 * 16),
         (
             Op::RmsNorm {
                 width: 768,
@@ -71,6 +196,8 @@ fn transformer_shaders_validate() {
             4,
             768,
         ),
+        (Op::Conv(depthwise_case(17, 3)), 3, 2 * 31 * 17 * 128),
+        (Op::Conv(depthwise_case(24, 5)), 3, 2 * 31 * 24 * 128),
         (attention(64, 3, 1, 256), 4, 2 * 64 * 3 * 256),
         (attention(128, 3, 1, 256), 4, 2 * 128 * 3 * 256),
         (attention(129, 4, 2, 7), 4, 2 * 129 * 4 * 7),
@@ -157,6 +284,46 @@ fn projection_upload_spans_two_pages_on_wgpu() {
     );
 }
 
+fn narrow_case(ic: usize, oc: usize, k: usize) -> Conv {
+    Conv {
+        input: [2, 13, 11, ic],
+        output: [2, 13, 11, oc],
+        kernel: [k, k],
+        stride: [1, 1],
+        pad: [k / 2, k / 2],
+        groups: 1,
+        activation: Activation::Silu,
+    }
+}
+
+#[test]
+#[ignore = "requires a WGPU adapter"]
+fn narrow_convolutions_on_wgpu() {
+    // All four supported workgroup shapes, including image and tile tails.
+    for (ic, oc, k) in [
+        (16, 16, 3),
+        (64, 32, 3),
+        (192, 32, 1),
+        (512, 16, 1),
+        (512, 32, 1),
+    ] {
+        let c = narrow_case(ic, oc, k);
+        let values = |n: usize, seed: usize| {
+            (0..n)
+                .map(|i| ((i * seed + i / 11) % 37) as f32 / 64. - 0.25)
+                .collect::<Vec<_>>()
+        };
+        let x = values(c.input.iter().product(), 7);
+        let weights = values(k * k * ic * oc, 13);
+        let bias = values(oc, 19);
+        let mut expected = vec![0.; c.output.iter().product()];
+        let args = [&x[..], &weights[..], &bias[..]];
+        let op = Op::Conv(c);
+        crate::cpu::execute(&op, |i| args[i], &mut expected);
+        check(op, &args, &expected);
+    }
+}
+
 #[test]
 #[ignore = "requires a WGPU adapter"]
 fn transformer_ops_on_wgpu() {
@@ -204,6 +371,42 @@ fn transformer_ops_on_wgpu() {
             &[&x, &pos, &cos, &sin],
             &expected,
         );
+    }
+}
+
+#[test]
+#[ignore = "requires a WGPU adapter"]
+fn spatial_reduction_order_on_wgpu() {
+    let (width, inner) = (513, 136);
+    let len = 2 * inner;
+    let x: Vec<_> = (0..len * width)
+        .map(|i| match i / inner % width {
+            0 => 33554432.,
+            256 => -33554432.,
+            _ => (i % 43) as f32 / 128. - 0.125,
+        })
+        .collect();
+    for kind in [Reduction::Sum, Reduction::Mean] {
+        let expected: Vec<_> = (0..len)
+            .map(|idx| {
+                let mut partial = [0f32; 256];
+                for j in 0..width {
+                    partial[j % 256] += x[(idx / inner * width + j) * inner + idx % inner];
+                }
+                let mut stride = 128;
+                while stride != 0 {
+                    for i in 0..stride {
+                        partial[i] += partial[i + stride];
+                    }
+                    stride /= 2;
+                }
+                match kind {
+                    Reduction::Mean => partial[0] / width as f32,
+                    _ => partial[0],
+                }
+            })
+            .collect();
+        check(Op::Reduce { kind, width, inner }, &[&x], &expected);
     }
 }
 
@@ -334,6 +537,57 @@ fn adjacent_wide_projections_pool_separately_on_wgpu() {
         &[&x, &b],
         &expected,
     );
+}
+
+fn depthwise_case(w: usize, k: usize) -> Conv {
+    let shape = [2, 31, w, 128];
+    Conv {
+        input: shape,
+        output: shape,
+        kernel: [k, k],
+        stride: [1, 1],
+        pad: [k / 2, k / 2],
+        groups: 128,
+        activation: Activation::Silu,
+    }
+}
+
+#[test]
+#[ignore = "requires a WGPU adapter"]
+fn depthwise_strips_on_wgpu() {
+    // Odd widths, both halo sizes, a partial tile and independent samples.
+    for (w, k) in [(17, 3), (24, 5), (19, 5)] {
+        let c = depthwise_case(w, k);
+        let [b, h, _, ch] = c.input;
+        let values = |n: usize, seed: usize| {
+            (0..n)
+                .map(|i| ((i * seed + i / 7) % 47) as f32 / 64. - 0.375)
+                .collect::<Vec<_>>()
+        };
+        let x = values(b * h * w * ch, 17);
+        let weights = values(k * k * ch, 11);
+        let bias = values(ch, 29);
+        let mut out = vec![0.; x.len()];
+        for (i, d) in out.iter_mut().enumerate() {
+            let j = i % ch;
+            let col = i / ch % w;
+            let row = i / ch / w % h;
+            let sample = i / ch / w / h;
+            let mut s = bias[j];
+            for ky in 0..k {
+                for kx in 0..k {
+                    let y = (row + ky).wrapping_sub(k / 2);
+                    let x0 = (col + kx).wrapping_sub(k / 2);
+                    if y < h && x0 < w {
+                        s = x[((sample * h + y) * w + x0) * ch + j]
+                            .mul_add(weights[(ky * k + kx) * ch + j], s);
+                    }
+                }
+            }
+            *d = s / (1. + (-s).exp());
+        }
+        check(Op::Conv(c), &[&x, &weights, &bias], &out);
+    }
 }
 
 #[test]
