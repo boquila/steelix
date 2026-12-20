@@ -45,6 +45,149 @@ class ReportTests(unittest.TestCase):
         self.assertIn(("Study", "benchmark executables", "different build"), gaps)
         self.assertIn((next(iter(hub)), "Study output check", "failed"), gaps)
 
+    def test_gate_rejects_missing_or_changed_suite_feeds(self):
+        from performance_gate import validate_inputs
+
+        for data in self.raw["models"]:
+            name, sources = data["model"], data["inputs"]
+            for keys in ({}, {"1": sources["1"]}, dict(sources, extra=sources["8"])):
+                with (
+                    self.subTest(model=name),
+                    self.assertRaisesRegex(ValueError, "inputs"),
+                ):
+                    validate_inputs(name, keys)
+            for field, value in (
+                ("input_sha256", "0" * 64),
+                ("shape", [4, 3]),
+                ("samples", sources["4"]["samples"][::-1]),
+            ):
+                with (
+                    self.subTest(model=name, field=field),
+                    patch.dict(sources["4"], {field: value}),
+                    self.assertRaises(ValueError),
+                ):
+                    validate_inputs(name, sources)
+
+    def test_yolo_metadata_changes_need_graph_version_feed_and_output_evidence(self):
+        from study import MANIFEST
+
+        hub = json.loads((DOCS / "hub-results.json").read_bytes())
+        urls = [f"{name}.onnx" for name in hub]
+        suite = deepcopy(self.raw)
+        data = suite["models"][0]
+        pin = MANIFEST["suite"][data["model"]]
+        source = data["inputs"]["4"]
+        source.update(
+            model_sha256="a" * 64,
+            graph_sha256=pin["graph_sha256"]["4"],
+            ir_version=pin["ir_version"],
+            opsets=pin["opsets"],
+        )
+        data.setdefault(
+            "graph_validation", dict.fromkeys(data["inputs"], "file_sha256")
+        )
+        for check in data["checks"]:
+            check.setdefault("cpu_fallback_allowed", False)
+        with patch.dict(data["graph_validation"], {"4": "file_sha256"}):
+            with self.assertRaisesRegex(ValueError, "validation method"):
+                list(audit(suite, hub, urls))
+        data["graph_validation"]["4"] = "graph_sha256_ir_opsets"
+        failed = (data["model"], "output check", "missing or failed")
+        self.assertNotIn(failed, list(audit(suite, hub, urls)))
+        for field, value in (
+            ("model_sha256", ""),
+            ("graph_sha256", "0" * 64),
+            ("ir_version", pin["ir_version"] + 1),
+            ("opsets", [["", 20]]),
+            ("input_sha256", "0" * 64),
+        ):
+            with (
+                self.subTest(field=field),
+                patch.dict(source, {field: value}),
+                self.assertRaisesRegex(ValueError, "differs from study.json"),
+            ):
+                list(audit(suite, hub, urls))
+        # A uniformly omitted output cannot be caught by comparing the
+        # signatures across trials alone.
+        for check in data["checks"]:
+            check["outputs"].pop()
+        self.assertIn(failed, list(audit(suite, hub, urls)))
+
+    def test_export_signature_ignores_only_model_metadata(self):
+        try:
+            import onnx
+        except ModuleNotFoundError:
+            self.skipTest("ONNX is optional for rendering")
+        from benchmark_performance import export_signature
+
+        model = onnx.ModelProto(ir_version=9)
+        model.opset_import.add(domain="", version=19)
+        model.graph.name = "before"
+        signature = export_signature(model.SerializeToString())
+        model.metadata_props.add(key="date", value="later")
+        self.assertEqual(export_signature(model.SerializeToString()), signature)
+        model.graph.name = "after"
+        self.assertNotEqual(export_signature(model.SerializeToString()), signature)
+        model.functions.add(name="custom")
+        with self.assertRaisesRegex(ValueError, "outside GraphProto"):
+            export_signature(model.SerializeToString())
+
+    def test_gate_pins_suite_protocol_even_with_internally_consistent_trials(self):
+        hub = json.loads((DOCS / "hub-results.json").read_bytes())
+        urls = [f"{name}.onnx" for name in hub]
+        suite = deepcopy(self.raw)
+        data = suite["models"][0]
+        for field, value in (
+            ("warmup", 1),
+            ("threads", 1),
+            ("precision", "FP16"),
+            ("percentile", "mean"),
+        ):
+            with (
+                self.subTest(field=field),
+                patch.dict(data["methodology"], {field: value}),
+                self.assertRaisesRegex(ValueError, "methodology"),
+            ):
+                list(audit(suite, hub, urls))
+        data["methodology"].update(repeats=1, runs=1)
+        data["trials"] = [t for t in data["trials"] if t["trial"] == 1]
+        for t in data["trials"]:
+            if t["mode"] == "timing":
+                t["latency_ns"] = t["latency_ns"][:1]
+        with self.assertRaisesRegex(ValueError, "methodology"):
+            list(audit(suite, hub, urls))
+
+    def test_gate_rejects_provider_changes_in_both_directions(self):
+        from performance_gate import validate_protocol
+
+        for model in self.raw["models"]:
+            check = next(
+                c
+                for c in model["checks"]
+                if c["runtime"] == "ort" and c["backend"] == "wgpu"
+            )
+            with (
+                patch.dict(check, cpu_fallback_allowed=None),
+                self.assertRaisesRegex(ValueError, "provider policy"),
+            ):
+                validate_protocol(model)
+            for mode in ("timing", "memory", "allocations"):
+                record = next(
+                    r
+                    for r in model["trials"]
+                    if r["mode"] == mode
+                    and r["runtime"] == "ort"
+                    and r["backend"] == "wgpu"
+                )
+                with (
+                    self.subTest(model=model["model"], mode=mode),
+                    patch.dict(
+                        record, cpu_fallback_allowed=not record["cpu_fallback_allowed"]
+                    ),
+                    self.assertRaisesRegex(ValueError, "provider policy"),
+                ):
+                    validate_protocol(model)
+
     def test_gate_catches_stale_models_and_marginal_leads(self):
         hub = json.loads((DOCS / "hub-results.json").read_bytes())
         urls = [f"{name}.onnx" for name in hub]

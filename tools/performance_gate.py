@@ -28,15 +28,121 @@ METRICS = {
 }
 
 
+def validate_inputs(model, inputs):
+    """Verify the exact graph and feed represented by each suite batch."""
+    import re
+
+    from study import GEMMA, GEMMA_FILES, MANIFEST, MODELS, PHOTOS
+    from text_inputs import PASSAGES, TEXT_HASHES
+
+    if not isinstance(inputs, dict) or set(inputs) != {"1", "4", "8"}:
+        raise ValueError(f"{model} has missing or extra benchmark inputs")
+    spec = MANIFEST["suite"][model]
+    photos = [*PHOTOS, *(f"{name} (horizontal flip)" for name in PHOTOS)]
+    methods = {}
+    for key, source in inputs.items():
+        if not isinstance(source, dict):
+            raise ValueError(f"Missing {model} batch {key} input details")
+        batch = int(key)
+        methods[key] = "file_sha256"
+        if model == GEMMA:
+            required = {
+                "model_sha256": GEMMA_FILES["model.onnx"]["sha256"],
+                "external_sha256": GEMMA_FILES["model.onnx_data"]["sha256"],
+                "tokenizer_sha256": GEMMA_FILES["tokenizer.json"]["sha256"],
+                "samples": list(PASSAGES)[:batch],
+                "tokens_per_passage": [63, 43, 77, 42, 62, 44, 90, 37][:batch],
+                "input_sha256": TEXT_HASHES[batch],
+                "shape": [batch, 128],
+                "inputs": ["input_ids", "attention_mask"],
+                "dtype": "int64",
+            }
+            if any(source.get(k) != v for k, v in required.items()):
+                raise ValueError("Text benchmark differs from study.json")
+            continue
+        pinned = MODELS.get(model, spec)
+        if (
+            source.get("shape") != [batch, *pinned["shape"][1:]]
+            or source.get("samples") != spec.get("samples", photos)[:batch]
+            or source.get("input_sha256") != spec["input_sha256"][key]
+            or source.get("dtype", "float32") != "float32"
+        ):
+            raise ValueError(f"{model} batch {batch} feed differs from study.json")
+        digest = source.get("model_sha256")
+        if model == "yolo26n-seg":
+            # A fresh export can change ModelProto metadata. Existing records
+            # without a GraphProto digest must match the complete file exactly.
+            signature = {
+                "graph_sha256": spec["graph_sha256"][key],
+                "ir_version": spec["ir_version"],
+                "opsets": spec["opsets"],
+            }
+            changed = digest != spec["model_sha256"][key]
+            if changed:
+                methods[key] = "graph_sha256_ir_opsets"
+            if not isinstance(digest, str) or not re.fullmatch(r"[a-f0-9]{64}", digest):
+                raise ValueError("Benchmark graph differs from study.json")
+            if (changed or signature.keys() & source.keys()) and any(
+                source.get(k) != v for k, v in signature.items()
+            ):
+                raise ValueError("Benchmark graph differs from study.json")
+        elif digest != pinned["sha256"]:
+            raise ValueError("Benchmark graph differs from study.json")
+    return methods
+
+
+def validate_protocol(data):
+    """Only the official comparison needs these settings. Rendering stays portable."""
+    from study import GEMMA
+
+    settings = data.get("methodology", {})
+    if settings.get("batch_sizes") != [1, 4, 8]:
+        raise ValueError("Missing benchmark batch")
+    if (
+        settings
+        != {
+            "batch_sizes": [1, 4, 8],
+            "repeats": 3,
+            "runs": 100,
+            "warmup": 10,
+            "threads": 8,
+            "precision": "FP32",
+            "percentile": "nearest rank within trial, then median across trials",
+        }
+        or data["host"].get("threads") != 8
+    ):
+        raise ValueError("Changed benchmark methodology")
+    # Older, byte-identical records did not repeat the policy in checks.
+    checks = [
+        row
+        for row in data["checks"]
+        if "graph_validation" in data or "cpu_fallback_allowed" in row
+    ]
+    for row in data["trials"] + checks:
+        fallback = (
+            data["model"] in ("dinov3-vits16", GEMMA)
+            and row["runtime"] == "ort"
+            and row["backend"] == "wgpu"
+        )
+        if row.get("cpu_fallback_allowed") is not fallback:
+            raise ValueError("Changed benchmark provider policy")
+
+
 def valid_outputs(model, batch, outputs):
     """Keep elementwise checks on every task output. Also check each text vector."""
     from study import GEMMA
 
     if not outputs:
         return False
+    signatures = [(o["name"], o["shape"]) for o in outputs]
+    if model == "yolo26n-seg" and signatures != [
+        ("output0", [batch, 116, 8400]),
+        ("output1", [batch, 32, 160, 160]),
+    ]:
+        return False
     if model != GEMMA:
         return all(o["outside_tolerance"] == 0 for o in outputs)
-    if [(o["name"], o["shape"]) for o in outputs] != [
+    if signatures != [
         ("last_hidden_state", [batch, 128, 768]),
         ("sentence_embedding", [batch, 768]),
     ]:
@@ -167,8 +273,6 @@ def chart(results, models, path):
 
 def audit(suite, hub, urls):
     from performance_report import MODELS, summarize, trial_row
-    from study import GEMMA, GEMMA_FILES
-    from study import MODELS as PINNED_MODELS
     from study_report import (
         BACKENDS,
         BATCHES,
@@ -178,7 +282,6 @@ def audit(suite, hub, urls):
         output_status,
         validate_coverage,
     )
-    from text_inputs import PASSAGES, TEXT_HASHES
 
     if [m["model"] for m in suite["models"]] != list(MODELS) or not hub:
         raise ValueError("Incomplete comparison")
@@ -199,28 +302,11 @@ def audit(suite, hub, urls):
                 for b in BATCHES
             ):
                 raise ValueError("Adapter changed between comparisons")
-        if model["model"] == GEMMA:
-            for batch in (1, 4, 8):
-                source = model["inputs"].get(str(batch), {})
-                required = {
-                    "model_sha256": GEMMA_FILES["model.onnx"]["sha256"],
-                    "external_sha256": GEMMA_FILES["model.onnx_data"]["sha256"],
-                    "tokenizer_sha256": GEMMA_FILES["tokenizer.json"]["sha256"],
-                    "samples": list(PASSAGES)[:batch],
-                    "tokens_per_passage": [63, 43, 77, 42, 62, 44, 90, 37][:batch],
-                    "input_sha256": TEXT_HASHES[batch],
-                    "shape": [batch, 128],
-                    "inputs": ["input_ids", "attention_mask"],
-                    "dtype": "int64",
-                }
-                if any(source.get(k) != v for k, v in required.items()):
-                    raise ValueError("Text benchmark differs from study.json")
-        pinned = PINNED_MODELS.get(model["model"])
-        if pinned and any(
-            source["model_sha256"] != pinned["sha256"]
-            for source in model["inputs"].values()
-        ):
-            raise ValueError("Benchmark graph differs from study.json")
+        validate_protocol(model)
+        methods = validate_inputs(model["model"], model.get("inputs"))
+        legacy = dict.fromkeys(methods, "file_sha256")
+        if model.get("graph_validation", legacy) != methods:
+            raise ValueError("Missing or incorrect graph validation method")
     builds = suite["models"][0]["binaries"]
     expected_binaries = {r: builds[r + "-timing"] for r in ("steelix", "ort")}
     if any(v.get("binaries") != expected_binaries for v in hub.values()):
@@ -229,8 +315,6 @@ def audit(suite, hub, urls):
     for data in suite["models"]:
         if data["binaries"] != builds:
             raise ValueError("Mixed benchmark executables")
-        if data["methodology"]["batch_sizes"] != [1, 4, 8]:
-            raise ValueError("Missing benchmark batch")
         results.append((data, summarize(data, [trial_row(t) for t in data["trials"]])))
         expected = {
             (batch, device, rt)

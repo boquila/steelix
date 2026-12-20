@@ -494,6 +494,19 @@ def overview(results, path, *, startup=False):
 
 def document(results):
     data = results[0][0]
+    methods = data.get("graph_validation", {})
+    export_check = ""
+    if methods:
+        batches = [
+            b for b, method in methods.items() if method == "graph_sha256_ir_opsets"
+        ]
+        if batches:
+            export_check = (
+                f" At batch sizes {', '.join(batches)}, file hashes differed. "
+                "The serialized ONNX graph, IR version and opsets matched the pinned export."
+            )
+        elif set(methods.values()) == {"file_sha256"}:
+            export_check = " All three ONNX files matched their pinned SHA-256 hashes."
     host, rev, m = data["host"], data["revision"], data["methodology"]
     api, baseline, fallback = latency_plot.gpu_backends(results, MODELS)
     version = data["ort_build"].split("git-branch=")[-1].split(",")[0]
@@ -613,7 +626,7 @@ Both runtimes ran on CPU. The second comparison pairs Steelix {api} with ONNX Ru
 | Steelix [`{rev[:7]}`](https://github.com/boquila/steelix/commit/{rev}) | WGPU · {host["steelix_gpu"]} |
 | ONNX Runtime `{version}` | {baseline} · {host["ort_gpu"]} · graphics API unreported. |
 | Batch setup | Steelix fixes input dimensions at load time. ONNX Runtime uses the original dynamic dimensions for DINOv3, Perch and EmbeddingGemma. |
-| YOLO26n-seg | 640 × 640 RGB. Dense detections and mask prototypes, before ranking. Batches 4 and 8 use temporary copies with updated batch dimensions, reshape and resize constants. |
+| YOLO26n-seg | 640 × 640 RGB. Dense detections and mask prototypes, before ranking. Batches 4 and 8 use temporary copies with updated batch dimensions, reshape and resize constants.{export_check} |
 | DINOv3 ViT-S/16 | 224 × 224 RGB, ImageNet normalization. Produces 384 numbers describing each image. |
 | Perch v2 | Five-second mono clips at 32 kHz. Three from `bird.mp3`, four from `audio.mp3` and one from `combined.mp3`. |
 | EmbeddingGemma 300M | Eight [passages](../tools/passages.json) for text search. The tokenizer pads each passage to 128 tokens before timing. Steelix can reuse work for identical rows, including padding. Steelix reads selected embedding rows on the CPU, including for WGPU. We check all 768 numbers per token (`last_hidden_state`) and per passage (`sentence_embedding`). |

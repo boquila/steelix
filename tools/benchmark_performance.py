@@ -219,6 +219,36 @@ def prepare_text(path):
     return sources, expected, [out.name for out in ref.get_outputs()]
 
 
+def export_signature(blob):
+    """Keep operator definitions, initializers, types and IR semantics in the pin."""
+    import onnx
+
+    model = onnx.load_from_string(blob)
+    # Definitions outside GraphProto could change execution under the same
+    # graph digest. This export only carries descriptive metadata alongside it.
+    descriptive = {
+        "producer_name",
+        "producer_version",
+        "domain",
+        "model_version",
+        "doc_string",
+        "metadata_props",
+    }
+    if (
+        {f.name for f, _ in model.ListFields()}
+        - descriptive
+        - {"graph", "ir_version", "opset_import"}
+    ):
+        raise ValueError("Unexpected ONNX model definitions outside GraphProto")
+    return {
+        "graph_sha256": sha256(
+            model.graph.SerializeToString(deterministic=True)
+        ).hexdigest(),
+        "ir_version": model.ir_version,
+        "opsets": sorted([o.domain, o.version] for o in model.opset_import),
+    }
+
+
 def prepare(model, args):
     if model == GEMMA:
         return prepare_text(args.text)
@@ -258,6 +288,8 @@ def prepare(model, args):
             "samples": names[:batch],
             "shape": list(x[:batch].shape),
         }
+        if model == "yolo26n-seg":
+            sources[batch].update(export_signature(graph))
     return sources, expected, [out.name for out in ref.get_outputs()]
 
 
@@ -379,11 +411,12 @@ def check(batch, expected, names):
 def measure(model, args, binaries):
     import numpy as np
     import PIL
-    from performance_gate import valid_outputs
+    from performance_gate import valid_outputs, validate_inputs
 
     import onnx
 
     sources, expected, names = prepare(model, args)
+    methods = validate_inputs(model, {str(b): v for b, v in sources.items()})
     host = host_identity(CACHE / "release")
     data = {
         "model": model,
@@ -394,6 +427,7 @@ def measure(model, args, binaries):
             "rust": command("rustc", "-V"),
         },
         "inputs": sources,
+        "graph_validation": methods,
         "reference": host["reference"],
         "onnx": onnx.__version__,
         "numpy": np.__version__,
@@ -451,6 +485,7 @@ def measure(model, args, binaries):
                         "batch": batch,
                         "backend": backend,
                         "runtime": runtime,
+                        "cpu_fallback_allowed": info["cpu_fallback_allowed"],
                         "outputs": checks,
                     }
                 )
