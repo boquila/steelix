@@ -1,0 +1,170 @@
+//! Device boundary. Compile once per concrete input shape. All indices refer
+//! to reusable storage slots, including packed weights and the input.
+use crate::{Result, value::Tensor};
+
+pub trait Backend {
+    fn compile(&self, plan: &Plan) -> Result<Box<dyn Executable>>;
+}
+pub trait Executable: Send {
+    fn run(&mut self, input: &[f32], outputs: &mut [Tensor]) -> Result<()>;
+}
+
+pub struct Plan {
+    pub slots: Vec<Slot>,
+    pub steps: Vec<Step>,
+    pub input: usize,
+    pub outputs: Vec<usize>,
+}
+pub struct Slot {
+    pub size: usize,
+    pub initial: Option<Vec<f32>>,
+}
+#[derive(Clone)]
+pub struct Step {
+    pub op: Op,
+    pub src: Vec<usize>,
+    pub dst: usize,
+    pub len: usize,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum Activation {
+    Identity,
+    Silu,
+    Sigmoid,
+    Relu,
+}
+#[derive(Debug, Clone, Copy)]
+pub enum Binary {
+    Add,
+    Sub,
+    Mul,
+    Div,
+}
+
+#[derive(Debug, Clone)]
+pub enum Op {
+    /// NHWC, kernel [ky,kx,input/group,output], bias [output].
+    Conv(Conv),
+    Unary(Activation),
+    Binary {
+        kind: Binary,
+        shape: Vec<usize>,
+        a: Vec<usize>,
+        b: Vec<usize>,
+    },
+    /// Output dimensions and corresponding input strides.
+    Permute {
+        shape: Vec<usize>,
+        strides: Vec<usize>,
+    },
+    /// Copy a run of contiguous values per row from one slot to another.
+    Copy {
+        rows: usize,
+        width: usize,
+        from: usize,
+        to: usize,
+        src_pitch: usize,
+        dst_pitch: usize,
+    },
+    Softmax {
+        axis: usize,
+        inner: usize,
+    },
+    GlobalAveragePool {
+        spatial: usize,
+    },
+    MatMul {
+        m: usize,
+        k: usize,
+        n: usize,
+    },
+    MaxPool {
+        input: [usize; 4],
+        output: [usize; 4],
+        kernel: [usize; 2],
+        stride: [usize; 2],
+        pad: [usize; 2],
+    },
+    Resize {
+        input: [usize; 4],
+        scale: [usize; 2],
+    },
+}
+#[derive(Debug, Clone, Copy)]
+pub struct Conv {
+    pub input: [usize; 4],
+    pub output: [usize; 4],
+    pub kernel: [usize; 2],
+    pub stride: [usize; 2],
+    pub pad: [usize; 2],
+    pub groups: usize,
+    pub activation: Activation,
+}
+
+impl Plan {
+    // At load time each value first has a unique slot. Reuse an expired
+    // activation with the closest capacity. Constants live across runs.
+    pub(crate) fn reuse(&mut self) {
+        let mut last = vec![0; self.slots.len()];
+        let mut live = vec![false; self.slots.len()];
+        for (i, s) in self.steps.iter().enumerate() {
+            for &id in s.src.iter().chain([&s.dst]) {
+                last[id] = i;
+                live[id] = true;
+            }
+        }
+        for &id in &self.outputs {
+            last[id] = usize::MAX;
+            live[id] = true;
+        }
+        let mut map = vec![usize::MAX; last.len()];
+        let mut expires = Vec::new();
+        let mut old = std::mem::take(&mut self.slots);
+        let mut order = vec![(0, self.input)];
+        for (i, s) in self.steps.iter().enumerate() {
+            order.push((i, s.dst));
+        }
+        for (id, slot) in old.iter_mut().enumerate() {
+            // Discard shape constants and original copies of packed weights.
+            if slot.initial.is_some() && live[id] {
+                map[id] = self.slots.len();
+                self.slots.push(Slot {
+                    size: slot.size,
+                    initial: slot.initial.take(),
+                });
+                expires.push(usize::MAX);
+            }
+        }
+        for (i, id) in order {
+            if map[id] != usize::MAX {
+                continue;
+            }
+            let size = old[id].size;
+            let j = (0..expires.len())
+                .filter(|&j| expires[j] < i)
+                .min_by_key(|&j| self.slots[j].size.abs_diff(size))
+                .unwrap_or_else(|| {
+                    self.slots.push(Slot {
+                        size,
+                        initial: None,
+                    });
+                    expires.push(0);
+                    expires.len() - 1
+                });
+            self.slots[j].size = self.slots[j].size.max(size);
+            expires[j] = last[id];
+            map[id] = j;
+        }
+        self.input = map[self.input];
+        for id in &mut self.outputs {
+            *id = map[*id];
+        }
+        for step in &mut self.steps {
+            step.dst = map[step.dst];
+            for id in &mut step.src {
+                *id = map[*id];
+            }
+        }
+    }
+}

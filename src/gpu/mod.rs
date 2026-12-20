@@ -1,0 +1,204 @@
+//! Native WebGPU. Build all pipelines, bind groups and storage at load time.
+//! Submit one compute pass and one contiguous host readback per run.
+mod shader;
+use crate::{Result, backend::*, value::Tensor};
+use anyhow::{Context, ensure};
+use std::collections::HashMap;
+use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
+use wgpu::{self as w, util::DeviceExt};
+
+pub struct Wgpu;
+struct Dispatch {
+    pipeline: w::ComputePipeline,
+    group: w::BindGroup,
+    grid: [u32; 2],
+}
+struct Runner {
+    device: w::Device,
+    queue: w::Queue,
+    buffers: Vec<w::Buffer>,
+    input: usize,
+    outputs: Vec<usize>,
+    readback: w::Buffer,
+    upload: w::Buffer,
+    tx: SyncSender<Result<(), w::BufferAsyncError>>,
+    rx: Receiver<Result<(), w::BufferAsyncError>>,
+    steps: Vec<Dispatch>,
+}
+
+impl Backend for Wgpu {
+    fn compile(&self, p: &Plan) -> Result<Box<dyn Executable>> {
+        let instance =
+            w::Instance::new(w::InstanceDescriptor::new_without_display_handle_from_env());
+        let adapter = pollster::block_on(instance.request_adapter(&w::RequestAdapterOptions {
+            power_preference: w::PowerPreference::HighPerformance,
+            ..Default::default()
+        }))
+        .context("requesting a WGPU adapter")?;
+        let (device, queue) =
+            pollster::block_on(adapter.request_device(&w::DeviceDescriptor::default()))?;
+        let limits = device.limits();
+        let scope = device.push_error_scope(w::ErrorFilter::Validation);
+        let mut buffers = Vec::new();
+        for slot in &p.slots {
+            let size = slot.size as u64 * 4;
+            ensure!(
+                size <= limits.max_storage_buffer_binding_size,
+                "tensor too large for storage binding"
+            );
+            let usage =
+                w::BufferUsages::STORAGE | w::BufferUsages::COPY_SRC | w::BufferUsages::COPY_DST;
+            buffers.push(if let Some(data) = &slot.initial {
+                device.create_buffer_init(&w::util::BufferInitDescriptor {
+                    label: None,
+                    usage,
+                    contents: bytemuck::cast_slice(data),
+                })
+            } else {
+                device.create_buffer(&w::BufferDescriptor {
+                    label: None,
+                    size,
+                    usage,
+                    mapped_at_creation: false,
+                })
+            });
+        }
+        let size = p.outputs.iter().map(|&id| buffers[id].size()).sum();
+        ensure!(
+            size <= limits.max_buffer_size,
+            "readback exceeds device limits"
+        );
+        let readback = device.create_buffer(&w::BufferDescriptor {
+            label: None,
+            size,
+            usage: w::BufferUsages::MAP_READ | w::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let upload = device.create_buffer(&w::BufferDescriptor {
+            label: None,
+            size: buffers[p.input].size(),
+            usage: w::BufferUsages::MAP_WRITE | w::BufferUsages::COPY_SRC,
+            mapped_at_creation: true,
+        });
+        let (tx, rx) = sync_channel(2);
+        let mut steps = Vec::new();
+        let mut cache = HashMap::new();
+        for s in &p.steps {
+            let (source, grid) = shader::generate(s);
+            let pipeline = if let Some(cached) = cache.get(&source) {
+                w::ComputePipeline::clone(cached)
+            } else {
+                let module = device.create_shader_module(w::ShaderModuleDescriptor {
+                    label: None,
+                    source: w::ShaderSource::Wgsl(source.as_str().into()),
+                });
+                let pipeline = device.create_compute_pipeline(&w::ComputePipelineDescriptor {
+                    label: None,
+                    layout: None,
+                    module: &module,
+                    entry_point: Some("main"),
+                    compilation_options: Default::default(),
+                    cache: None,
+                });
+                cache.insert(source, pipeline.clone());
+                pipeline
+            };
+            let entries: Vec<_> = s
+                .src
+                .iter()
+                .chain([&s.dst])
+                .enumerate()
+                .map(|(i, &id)| w::BindGroupEntry {
+                    binding: i as u32,
+                    resource: buffers[id].as_entire_binding(),
+                })
+                .collect();
+            let group = device.create_bind_group(&w::BindGroupDescriptor {
+                label: None,
+                layout: &pipeline.get_bind_group_layout(0),
+                entries: &entries,
+            });
+            steps.push(Dispatch {
+                pipeline,
+                group,
+                grid,
+            });
+        }
+        if let Some(e) = pollster::block_on(scope.pop()) {
+            anyhow::bail!("WGPU validation: {e}")
+        }
+        Ok(Box::new(Runner {
+            device,
+            queue,
+            buffers,
+            input: p.input,
+            outputs: p.outputs.clone(),
+            readback,
+            upload,
+            tx,
+            rx,
+            steps,
+        }))
+    }
+}
+
+impl Executable for Runner {
+    fn run(&mut self, input: &[f32], outputs: &mut [Tensor]) -> Result<()> {
+        let bytes = bytemuck::cast_slice(input);
+        self.upload
+            .slice(..bytes.len() as u64)
+            .get_mapped_range_mut()?
+            .copy_from_slice(bytes);
+        self.upload.unmap();
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        encoder.copy_buffer_to_buffer(
+            &self.upload,
+            0,
+            &self.buffers[self.input],
+            0,
+            bytes.len() as u64,
+        );
+        {
+            let mut pass = encoder.begin_compute_pass(&Default::default());
+            for step in &self.steps {
+                pass.set_pipeline(&step.pipeline);
+                pass.set_bind_group(0, &step.group, &[]);
+                pass.dispatch_workgroups(step.grid[0], step.grid[1], 1);
+            }
+        }
+        let mut offset = 0;
+        for (&id, out) in self.outputs.iter().zip(outputs.iter()) {
+            let size = out.data.len() as u64 * 4;
+            encoder.copy_buffer_to_buffer(&self.buffers[id], 0, &self.readback, offset, size);
+            offset += size;
+        }
+        self.queue.submit([encoder.finish()]);
+        let slice = self.readback.slice(..offset);
+        let tx = self.tx.clone();
+        slice.map_async(w::MapMode::Read, move |r| {
+            let _ = tx.send(r);
+        });
+        let tx = self.tx.clone();
+        self.upload
+            .slice(..)
+            .map_async(w::MapMode::Write, move |r| {
+                let _ = tx.send(r);
+            });
+        self.device.poll(w::PollType::wait_indefinitely())?;
+        let first = self.rx.recv()?;
+        let second = self.rx.recv()?;
+        first?;
+        second?;
+        {
+            let view = slice.get_mapped_range()?;
+            let mut data: &[f32] = bytemuck::cast_slice(&view);
+            for out in outputs {
+                let (head, rest) = data.split_at(out.data.len());
+                out.data.copy_from_slice(head);
+                data = rest;
+            }
+        }
+        self.readback.unmap();
+        Ok(())
+    }
+}

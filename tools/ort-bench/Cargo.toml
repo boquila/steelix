@@ -1,0 +1,8 @@
+[package]
+name = "ort-bench"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "download-binaries", "copy-dylibs", "tls-rustls", "api-24", "webgpu"] }
