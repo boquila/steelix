@@ -1,6 +1,10 @@
-use ort::{ep::WebGPU, session::Session, value::TensorRef};
+use ort::{
+    ep::WebGPU,
+    session::{Session, SessionInputValue},
+    value::TensorRef,
+};
 use std::{hint::black_box, time::Instant};
-use steelix_benchmark::{Case, Result};
+use steelix_benchmark::{Case, Input, Result};
 
 // Inspect the device assigned to the graph outputs.
 fn gpu_name(session: &Session) -> Result<String> {
@@ -91,8 +95,39 @@ fn arena_counters(session: &Session, gpu: bool) -> impl Fn() -> serde_json::Valu
     move || serde_json::json!({"cpu":cpu.as_ref().and_then(stats),"webgpu":webgpu.as_ref().and_then(stats)})
 }
 fn main() -> Result<()> {
-    let mut case = Case::read()?;
+    let (case, input) = Case::read()?;
     let mut shape = case.shape.clone();
+    let sequential = std::env::var_os("ORT_SEQUENTIAL").is_some();
+    if sequential {
+        shape[0] = 1;
+    }
+    let stride = shape.iter().product();
+    let dims = shape.as_slice();
+    match &input {
+        Input::Float(data) => benchmark(case, sequential, data.chunks_exact(stride), |x| {
+            Ok(ort::inputs![TensorRef::from_array_view((dims, x))?])
+        }),
+        Input::Tokens { ids, mask } => benchmark(
+            case,
+            sequential,
+            ids.chunks_exact(stride).zip(mask.chunks_exact(stride)),
+            |(ids, mask)| {
+                Ok(ort::inputs![
+                    TensorRef::from_array_view((dims, ids))?,
+                    TensorRef::from_array_view((dims, mask))?,
+                ])
+            },
+        ),
+    }
+}
+
+fn benchmark<'a, T: Copy, const N: usize>(
+    mut case: Case,
+    sequential: bool,
+    samples: impl Iterator<Item = T> + Clone,
+    feeds: impl Fn(T) -> Result<[SessionInputValue<'a>; N]>,
+) -> Result<()> {
+    let first = samples.clone().next().ok_or("empty input")?;
     let start = Instant::now();
     let env = ort::init().build()?;
     let mut builder = Session::builder(&env)?.with_intra_threads(case.threads)?;
@@ -105,6 +140,15 @@ fn main() -> Result<()> {
         }
     }
     let mut session = builder.commit_from_file(case.dir.join("model.onnx"))?;
+    if N == 2
+        && session
+            .inputs()
+            .iter()
+            .map(|input| input.name())
+            .ne(["input_ids", "attention_mask"])
+    {
+        return Err("expected input_ids followed by attention_mask".into());
+    }
     let load_ns = start.elapsed().as_nanos();
     #[cfg(feature = "allocations")]
     let counters = arena_counters(&session, case.gpu);
@@ -117,19 +161,14 @@ fn main() -> Result<()> {
     };
     // A fixed single-sample model can serve a batch by reusing the
     // session for each sample. Choose the workload outside the timed loop.
-    let sequential = std::env::var_os("ORT_SEQUENTIAL").is_some();
-    let mut stride = case.input.len();
     if sequential {
-        stride /= shape[0];
-        shape[0] = 1;
         case.measure(
             &device,
             start,
             load_ns,
-            |input| {
-                for sample in input.chunks_exact(stride) {
-                    let tensor = TensorRef::from_array_view((shape.as_slice(), sample))?;
-                    let out = session.run(ort::inputs![tensor])?;
+            || {
+                for sample in samples.clone() {
+                    let out = session.run(feeds(sample)?)?;
                     black_box(&out);
                 }
                 Ok(())
@@ -141,9 +180,8 @@ fn main() -> Result<()> {
             &device,
             start,
             load_ns,
-            |input| {
-                let tensor = TensorRef::from_array_view((shape.as_slice(), input))?;
-                let out = session.run(ort::inputs![tensor])?;
+            || {
+                let out = session.run(feeds(first)?)?;
                 black_box(&out);
                 Ok(())
             },
@@ -156,9 +194,8 @@ fn main() -> Result<()> {
         // Keep every sample in order, even when ORT runs them one at a time.
         let mut metadata: Vec<(String, Vec<i64>)> = Vec::new();
         let mut outputs = vec![Vec::new(); session.outputs().len()];
-        for (sample, input) in case.input.chunks_exact(stride).enumerate() {
-            let tensor = TensorRef::from_array_view((shape.as_slice(), input))?;
-            let out = session.run(ort::inputs![tensor])?;
+        for (sample, input) in samples.enumerate() {
+            let out = session.run(feeds(input)?)?;
             for (i, (name, t)) in out.iter().enumerate() {
                 // Save labels and masks in the same float storage that Steelix
                 // exposes. Reject lossy integer conversions after timing.

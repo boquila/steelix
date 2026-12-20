@@ -3,6 +3,9 @@
 use crate::backend::*;
 mod matmul;
 mod ops;
+mod transformer;
+#[cfg(test)]
+mod transformer_tests;
 use std::fmt::Write;
 
 fn index(shape: &[usize], strides: &[usize]) -> String {
@@ -18,6 +21,20 @@ fn index(shape: &[usize], strides: &[usize]) -> String {
 }
 
 pub(super) fn generate(s: &Step) -> (String, [u32; 2]) {
+    if let Op::RmsNorm { width, epsilon } = s.op {
+        return transformer::rms(width, epsilon, s.len);
+    }
+    if let Op::MultiHeadAttention {
+        batch,
+        tokens,
+        heads,
+        kv_heads,
+        width,
+        scale,
+    } = s.op
+    {
+        return transformer::attention(batch, tokens, heads, kv_heads, width, scale);
+    }
     if let Op::Attention64 { tokens, scale } = s.op {
         return super::attention::shader(tokens, scale, s.len);
     }
@@ -74,6 +91,42 @@ pub(super) fn generate(s: &Step) -> (String, [u32; 2]) {
     let mut count = s.len;
     let mut types = vec!["f32"; s.src.len() + 1];
     let body = match &s.op {
+        Op::CumSum { width, inner } => {
+            count /= width;
+            format!(
+                "let base=i/{inner}u*{width}u*{inner}u+i%{inner}u;
+                var sum=0.0;
+                for(var j=0u;j<{width}u;j++){{
+                    let p=base+j*{inner}u;
+                    sum+=a[p];dst[p]=sum;
+                }}"
+            )
+        }
+        Op::RotaryEmbedding {
+            heads,
+            width,
+            positions,
+        } => {
+            let lanes = if width.is_multiple_of(8) {
+                types.fill("vec4<f32>");
+                types[1] = "f32";
+                4
+            } else {
+                1
+            };
+            count /= 2 * lanes;
+            let half = width / (2 * lanes);
+            let last = positions - 1;
+            format!(
+                "let row=i/{half}u;
+                let lo=i+row*{half}u;
+                let hi=lo+{half}u;
+                let pos=clamp(b[row/{heads}u],0.0,f32({last}u));
+                let j=min(u32(pos),{last}u)*{half}u+i%{half}u;
+                let x=a[lo];let y=a[hi];let c=bias[j];let s=extra[j];
+                dst[lo]=x*c-y*s;dst[hi]=y*c+x*s;"
+            )
+        }
         // Prefetch independent reads on long, strided reductions.
         // Preserve the accumulation order across the tail as well.
         Op::Reduce {
@@ -386,7 +439,7 @@ pub(super) fn generate(s: &Step) -> (String, [u32; 2]) {
         let (name, mode) = if j == s.src.len() {
             ("dst", "read_write")
         } else {
-            (["a", "b", "bias"][j], "read")
+            (["a", "b", "bias", "extra"][j], "read")
         };
         writeln!(
             code,

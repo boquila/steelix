@@ -1,7 +1,11 @@
 //! Shared benchmark harness. The allocator counter exists only in a dedicated
 //! build. Memory observation is a separate, untimed process invocation.
 use serde_json::{Value, json};
-use std::{fs, path::PathBuf, time::Instant};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    time::Instant,
+};
 
 #[cfg(windows)]
 mod memory;
@@ -10,6 +14,62 @@ mod memory;
 static ALLOC: &stats_alloc::StatsAlloc<std::alloc::System> = &stats_alloc::INSTRUMENTED_SYSTEM;
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+pub enum Input {
+    Float(Vec<f32>),
+    Tokens { ids: Vec<i64>, mask: Vec<i64> },
+}
+
+// Decode before starting either timer or the memory monitor. Both integer
+// feeds have the same [batch, sequence] shape and are stored little-endian.
+fn read_input(dir: &Path) -> Result<(Vec<usize>, Input)> {
+    let shape_path = dir.join("input-shape.json");
+    let path = dir.join("input.bin");
+    if !path.try_exists()? {
+        let shape: [usize; 2] = serde_json::from_slice(&fs::read(shape_path)?)?;
+        let bytes = shape
+            .iter()
+            .try_fold(8usize, |n, &d| n.checked_mul(d))
+            .filter(|&n| n > 0)
+            .ok_or("invalid INT64 input shape")?;
+        let read = |file: &str| -> Result<Vec<i64>> {
+            let raw = fs::read(dir.join(file))?;
+            if raw.len() != bytes {
+                return Err(format!("input shape and {file} size differ").into());
+            }
+            Ok(raw
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .map(|&v| i64::from_le_bytes(v))
+                .collect())
+        };
+        let ids = read("input-ids.bin")?;
+        let mask = read("attention-mask.bin")?;
+        return Ok((shape.to_vec(), Input::Tokens { ids, mask }));
+    }
+
+    let raw = fs::read(path)?;
+    let stride = 3 * 640 * 640;
+    let shape = if shape_path.try_exists()? {
+        serde_json::from_slice::<Vec<usize>>(&fs::read(shape_path)?)?
+    } else {
+        vec![raw.len() / (4 * stride), 3, 640, 640]
+    };
+    if raw.is_empty()
+        || shape.is_empty()
+        || shape.iter().try_fold(4usize, |x, &v| x.checked_mul(v)) != Some(raw.len())
+    {
+        return Err("input shape and FP32 file size differ".into());
+    }
+    let data = raw
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&v| f32::from_le_bytes(v))
+        .collect();
+    Ok((shape, Input::Float(data)))
+}
+
 pub struct Case {
     pub dir: PathBuf,
     pub gpu: bool,
@@ -17,7 +77,6 @@ pub struct Case {
     pub shape: Vec<usize>,
     pub warmup: usize,
     pub runs: usize,
-    pub input: Vec<f32>,
     #[cfg(windows)]
     memory: Option<memory::Monitor>,
 }
@@ -27,7 +86,7 @@ impl Case {
         fs::write(self.dir.join(format!("out{i}.bin")), bytes)?;
         Ok(())
     }
-    pub fn read() -> Result<Self> {
+    pub fn read() -> Result<(Self, Input)> {
         let a: Vec<_> = std::env::args().skip(1).collect();
         if a.len() != 5 {
             return Err(
@@ -48,53 +107,33 @@ impl Case {
         if (a[4] == "allocations") != cfg!(feature = "allocations") {
             return Err("wrong allocation build".into());
         }
-        let raw = fs::read(dir.join("input.bin"))?;
-        let stride = 3 * 640 * 640;
-        let shape = if dir.join("input-shape.json").exists() {
-            serde_json::from_slice::<Vec<usize>>(&fs::read(dir.join("input-shape.json"))?)?
-        } else {
-            vec![raw.len() / (4 * stride), 3, 640, 640]
-        };
-        if raw.is_empty()
-            || shape.is_empty()
-            || shape.iter().try_fold(4usize, |x, &v| x.checked_mul(v)) != Some(raw.len())
-        {
-            return Err("input shape and FP32 file size differ".into());
-        }
-
-        let input = raw
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|&v| f32::from_le_bytes(v))
-            .collect();
-        drop(raw);
+        let (shape, input) = read_input(&dir)?;
         #[cfg(windows)]
         let memory = (a[4] == "memory").then(|| memory::Monitor::start(gpu));
-        Ok(Self {
+        let case = Self {
             dir,
             gpu,
             threads,
             shape,
             warmup: std::env::var("BENCH_WARMUP").map_or(Ok(10), |s| s.parse())?,
             runs,
-            input,
             #[cfg(windows)]
             memory,
-        })
+        };
+        Ok((case, input))
     }
     pub fn measure(
         &mut self,
         device: &str,
         start: Instant,
         load_ns: u128,
-        mut infer: impl FnMut(&[f32]) -> Result<()>,
+        mut infer: impl FnMut() -> Result<()>,
         _native: impl Fn() -> Value,
     ) -> Result<()> {
-        infer(&self.input)?;
+        infer()?;
         let load_first = start.elapsed().as_nanos();
         for _ in 1..self.warmup {
-            infer(&self.input)?;
+            infer()?;
         }
         let mut times = Vec::with_capacity(self.runs);
         #[cfg(feature = "allocations")]
@@ -104,7 +143,7 @@ impl Case {
         let begin = Instant::now();
         for _ in 0..self.runs {
             let now = Instant::now();
-            infer(&self.input)?;
+            infer()?;
             times.push(now.elapsed().as_nanos() as u64);
         }
         let elapsed = begin.elapsed().as_nanos();

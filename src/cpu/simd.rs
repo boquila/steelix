@@ -683,6 +683,12 @@ pub(super) fn map_rows<const BIASED: bool>(kind: Map, x: &[f32], bias: &[f32], d
                 };
                 let y = if matches!(kind, Map::Exp) {
                     exp(v)
+                } else if matches!(kind, Map::TanhGelu) {
+                    // (1 + tanh(a))/2 = sigmoid(2a).
+                    let cubic = _mm512_mul_ps(_mm512_mul_ps(v, v), v);
+                    let a = _mm512_fmadd_ps(f(0.044715), cubic, v);
+                    let e = exp(_mm512_mul_ps(f(-2. * 0.7978846), a));
+                    _mm512_div_ps(v, _mm512_add_ps(f(1.), e))
                 } else {
                     // Abramowitz and Stegun 7.1.26, also used in the WGPU kernel.
                     let a = if matches!(kind, Map::ErfGelu) {
@@ -727,12 +733,12 @@ pub(super) fn softmax(axis: usize, x: &[f32], dst: &mut [f32]) {
         .zip(x.par_chunks_exact(axis))
         .for_each(|(out, input)| {
             // SAFETY: the loop pairs full rows on AVX-512-capable workers.
-            unsafe { softmax_row(axis, input, out) }
+            unsafe { softmax_row::<false>(axis, input, out) }
         })
 }
 
 #[target_feature(enable = "avx512f")]
-unsafe fn softmax_row(axis: usize, input: &[f32], out: &mut [f32]) {
+unsafe fn softmax_row<const MASKED: bool>(axis: usize, input: &[f32], out: &mut [f32]) {
     // SAFETY: every vector access stays in its row. The last vector
     // is masked when the axis is not divisible by 16.
     unsafe {
@@ -744,7 +750,12 @@ unsafe fn softmax_row(axis: usize, input: &[f32], out: &mut [f32]) {
                 _mm512_mask_loadu_ps(max, mask(i), input.as_ptr().add(i)),
             );
         }
-        let peak = _mm512_set1_ps(_mm512_reduce_max_ps(max));
+        let peak = _mm512_reduce_max_ps(max);
+        if MASKED && peak == f32::NEG_INFINITY {
+            out.fill(0.);
+            return;
+        }
+        let peak = _mm512_set1_ps(peak);
         let mut sum = _mm512_setzero_ps();
         for i in (0..axis).step_by(16) {
             let v = exp(_mm512_sub_ps(
@@ -758,6 +769,48 @@ unsafe fn softmax_row(axis: usize, input: &[f32], out: &mut [f32]) {
         for v in out {
             *v *= scale;
         }
+    }
+}
+
+// Eight contiguous queries share a single key/value head. Compute QK
+// directly from token-major keys, avoiding a separate transpose or repeat.
+#[target_feature(enable = "avx512f")]
+pub(super) unsafe fn shared_kv(
+    [tokens, heads, width]: [usize; 3],
+    first: usize,
+    scale: f32,
+    [q, k, v, bias]: [&[f32]; 4],
+    dst: &mut [f32],
+) {
+    let mut raw = [0.; 8 * 128];
+    let mut scores = [0.; 8 * 128];
+    // SAFETY: attention supplies eight complete queries in the same batch,
+    // 1..=128 keys and values of width divisible by 32, and eight output rows.
+    unsafe {
+        for j in 0..tokens {
+            let mut sums = [_mm512_setzero_ps(); 8];
+            for d in (0..width).step_by(16) {
+                let key = _mm512_loadu_ps(k.as_ptr().add(j * width + d));
+                for (i, sum) in sums.iter_mut().enumerate() {
+                    let x = _mm512_loadu_ps(q.as_ptr().add(i * width + d));
+                    *sum = _mm512_fmadd_ps(x, key, *sum);
+                }
+            }
+            for (i, sum) in sums.into_iter().enumerate() {
+                raw[i * tokens + j] = _mm512_reduce_add_ps(sum);
+            }
+        }
+        for i in 0..8 {
+            let head = (first + i) % heads;
+            let token = (first + i) / heads;
+            let bias = &bias[(head * tokens + token) * tokens..][..tokens];
+            let row = &mut raw[i * tokens..][..tokens];
+            for j in 0..tokens {
+                row[j] = row[j] * scale + bias[j];
+            }
+            softmax_row::<true>(tokens, row, &mut scores[i * tokens..][..tokens]);
+        }
+        product::<8, 2>(tokens, width, &scores, v, dst);
     }
 }
 
@@ -804,7 +857,7 @@ pub(super) fn attention64(
                         .chunks_exact(tokens)
                         .zip(scores.chunks_exact_mut(tokens))
                     {
-                        softmax_row(tokens, input, output);
+                        softmax_row::<false>(tokens, input, output);
                     }
                     product::<8, 2>(tokens, 64, &scores, vals, &mut out[offset..][..8 * 64]);
                 }
@@ -853,7 +906,7 @@ pub(super) fn attention(
                         .chunks_exact(tokens)
                         .zip(scores.chunks_exact_mut(tokens))
                     {
-                        softmax_row(tokens, input, output);
+                        softmax_row::<false>(tokens, input, output);
                     }
                     product::<8, 2>(tokens, 32, &scores, &transposed, &mut result);
                 }

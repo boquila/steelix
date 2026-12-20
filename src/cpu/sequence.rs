@@ -1,0 +1,305 @@
+//! Sequence operators on contiguous, token-major activations.
+use rayon::prelude::*;
+
+pub(super) fn rms(width: usize, epsilon: f32, x: &[f32], scale: &[f32], dst: &mut [f32]) {
+    let scale = &scale[..width];
+    dst.par_chunks_exact_mut(width)
+        .with_min_len((2048 / width).max(1))
+        .zip(x.par_chunks_exact(width))
+        .for_each(|(out, row)| {
+            // Independent sums let the compiler vectorize across channels.
+            let (blocks, tail) = row.as_chunks::<16>();
+            let mut sums = [0.; 16];
+            for block in blocks {
+                for j in 0..16 {
+                    sums[j] += block[j] * block[j];
+                }
+            }
+            let squares = tail
+                .iter()
+                .fold(sums.iter().sum::<f32>(), |acc, &v| acc + v * v);
+            let inv = (squares / width as f32 + epsilon).sqrt().recip();
+            for j in 0..width {
+                out[j] = row[j] * inv * scale[j];
+            }
+        });
+}
+
+pub(super) fn cumsum(width: usize, inner: usize, x: &[f32], dst: &mut [f32]) {
+    let size = width * inner;
+    for (out, row) in dst.chunks_exact_mut(size).zip(x.chunks_exact(size)) {
+        for j in 0..inner {
+            let mut sum = 0.;
+            for i in (j..size).step_by(inner) {
+                sum += row[i];
+                out[i] = sum;
+            }
+        }
+    }
+}
+
+pub(super) fn rotary(
+    heads: usize,
+    width: usize,
+    positions: usize,
+    [x, pos, cos, sin]: [&[f32]; 4],
+    dst: &mut [f32],
+) {
+    assert!(positions > 0 && heads > 0 && width > 0 && width.is_multiple_of(2));
+    let half = width / 2;
+    dst.par_chunks_exact_mut(width)
+        .with_min_len((2048 / width).max(1))
+        .zip(x.par_chunks_exact(width))
+        .enumerate()
+        .for_each(|(i, (out, input))| {
+            // The unsigned cast saturates negative position IDs to zero.
+            let start = (pos[i / heads] as usize).min(positions - 1) * half;
+            let c = &cos[start..][..half];
+            let s = &sin[start..][..half];
+            let (lo, hi) = input.split_at(half);
+            let (a, b) = out.split_at_mut(half);
+            for j in 0..half {
+                a[j] = lo[j] * c[j] - hi[j] * s[j];
+                b[j] = hi[j] * c[j] + lo[j] * s[j];
+            }
+        });
+}
+
+pub(super) fn attention(
+    [batch, tokens, heads, kv_heads, width]: [usize; 5],
+    scale: f32,
+    inputs: [&[f32]; 4],
+    dst: &mut [f32],
+) {
+    let [q, k, v, bias] = inputs;
+    assert!(
+        batch > 0
+            && tokens > 0
+            && heads > 0
+            && width > 0
+            && kv_heads > 0
+            && heads.is_multiple_of(kv_heads)
+    );
+    let size = |h: usize, d: usize| {
+        [batch, tokens, h, d]
+            .into_iter()
+            .try_fold(1usize, usize::checked_mul)
+            .unwrap()
+    };
+    let kv = size(kv_heads, width);
+    assert!(
+        size(heads, width) == dst.len()
+            && q.len() >= dst.len()
+            && k.len() >= kv
+            && v.len() >= kv
+            && bias.len() >= size(heads, tokens)
+    );
+
+    #[cfg(target_arch = "x86_64")]
+    if kv_heads == 1
+        && tokens <= 128
+        && (tokens * heads).is_multiple_of(8)
+        && width.is_multiple_of(32)
+        && is_x86_feature_detected!("avx512f")
+    {
+        dst.par_chunks_exact_mut(8 * width)
+            .enumerate()
+            .for_each(|(i, out)| {
+                let first = i * 8;
+                let b = first / (tokens * heads);
+                let start = b * tokens * width;
+                // Each tile stays within a batch. All eight queries use the same
+                // key and value rows, even when the tile spans several heads.
+                let rows = [
+                    &q[first * width..][..8 * width],
+                    &k[start..][..tokens * width],
+                    &v[start..][..tokens * width],
+                    &bias[b * heads * tokens * tokens..][..heads * tokens * tokens],
+                ];
+                // SAFETY: AVX-512 is available. The slices above contain a full
+                // tile, complete key/value panels, and every bias row in the batch.
+                unsafe {
+                    super::simd::shared_kv(
+                        [tokens, heads, width],
+                        first % (tokens * heads),
+                        scale,
+                        rows,
+                        out,
+                    )
+                };
+            });
+        return;
+    }
+    portable([tokens, heads, kv_heads, width], scale, inputs, dst);
+}
+
+fn portable(
+    [tokens, heads, kv_heads, width]: [usize; 4],
+    scale: f32,
+    [q, k, v, bias]: [&[f32]; 4],
+    dst: &mut [f32],
+) {
+    dst.par_chunks_exact_mut(width)
+        .enumerate()
+        .for_each(|(i, out)| {
+            let head = i % heads;
+            let token = i / heads % tokens;
+            let batch = i / heads / tokens;
+            let query = &q[i * width..][..width];
+            let base = (batch * tokens * kv_heads + head / (heads / kv_heads)) * width;
+            let offset = |j| base + j * kv_heads * width;
+            let bias = &bias[((batch * heads + head) * tokens + token) * tokens..][..tokens];
+            let score = |j: usize| {
+                let key = &k[offset(j)..][..width];
+                let dot = query.iter().zip(key).map(|(x, y)| x * y).sum::<f32>();
+                dot * scale + bias[j]
+            };
+            // Cache one softmax row. Unusually long rows recompute the tail
+            // instead of growing the stack or allocating during inference.
+            let mut cache = [0.; 2048];
+            let mut peak = f32::NEG_INFINITY;
+            for j in 0..tokens {
+                let value = score(j);
+                peak = peak.max(value);
+                if let Some(slot) = cache.get_mut(j) {
+                    *slot = value;
+                }
+            }
+            if peak == f32::NEG_INFINITY {
+                out.fill(0.);
+                return;
+            }
+            let mut sum = 0.;
+            for j in 0..tokens {
+                let p = if let Some(slot) = cache.get_mut(j) {
+                    *slot = (*slot - peak).exp();
+                    *slot
+                } else {
+                    (score(j) - peak).exp()
+                };
+                sum += p;
+            }
+            out.fill(0.);
+            for j in 0..tokens {
+                let p = cache
+                    .get(j)
+                    .copied()
+                    .unwrap_or_else(|| (score(j) - peak).exp())
+                    / sum;
+                let value = &v[offset(j)..][..width];
+                for d in 0..width {
+                    out[d] += p * value[d];
+                }
+            }
+        });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        backend::{Map, Op},
+        cpu::execute,
+    };
+
+    #[test]
+    fn rms_and_strided_cumsum_reset_each_row() {
+        let mut out = [0.; 8];
+        rms(2, 0.5, &[2., 1., -1., 2.], &[2., -1.], &mut out[..4]);
+        let inv = 3f32.sqrt().recip();
+        assert_eq!(out[..4], [4. * inv, -inv, -2. * inv, -2. * inv]);
+        cumsum(2, 2, &[1., 2., 3., 4., 5., 6., 7., 8.], &mut out);
+        assert_eq!(out, [1., 2., 4., 6., 5., 6., 12., 14.]);
+    }
+
+    #[test]
+    fn rotary_clamps_positions_and_reuses_them_across_heads() {
+        let mut out = [0.; 16];
+        let x = [
+            1., 2., 3., 4., 5., 6., 7., 8., 1., 2., 3., 4., 5., 6., 7., 8.,
+        ];
+        rotary(
+            2,
+            4,
+            2,
+            [&x, &[-1., 99.], &[1., 1., 0., 1.], &[0., 0., 1., 0.]],
+            &mut out,
+        );
+        assert_eq!(
+            out,
+            [
+                1., 2., 3., 4., 5., 6., 7., 8., -3., 2., 1., 4., -7., 6., 5., 8.
+            ]
+        );
+    }
+
+    #[test]
+    fn bias_follows_scale_and_kv_heads_repeat_in_groups() {
+        let q = [1.; 16];
+        let k = [0., 0., 2., 2., 0., 0., 2., 2.];
+        let v = [1., 5., 3., 9., 10., 50., 30., 90.];
+        // With scale 0.5, bias -1 cancels the dot difference. For the
+        // second token, mask one column, alternating by query head.
+        let mut bias = [0.; 32];
+        for (i, rows) in bias.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            rows[1] = -1.;
+            rows[2 + i % 2] = f32::MIN;
+        }
+        let mut out = [0.; 16];
+        attention([2, 2, 4, 2, 1], 0.5, [&q, &k, &v, &bias], &mut out);
+        assert_eq!(
+            out,
+            [
+                2., 2., 7., 7., 3., 1., 9., 5., 20., 20., 70., 70., 30., 10., 90., 50.
+            ]
+        );
+    }
+
+    #[test]
+    fn shared_kv_matches_portable_across_batches_and_query_tiles() {
+        let [b, t, h, w] = [2, 64, 3, 256];
+        let values = |n: usize, seed: usize| {
+            (0..n)
+                .map(|i| ((i * seed % 97) as f32 - 48.) / 64.)
+                .collect::<Vec<_>>()
+        };
+        let q = values(b * t * h * w, 7);
+        let k = values(b * t * w, 11);
+        let v = values(b * t * w, 19);
+        let bias = values(b * h * t * t, 31);
+        let inputs = [q.as_slice(), &k, &v, &bias];
+        let mut expected = vec![0.; q.len()];
+        let mut actual = vec![0.; q.len()];
+        portable([t, h, 1, w], 0.0625, inputs, &mut expected);
+        attention([b, t, h, 1, w], 0.0625, inputs, &mut actual);
+        for (a, e) in actual.iter().zip(expected) {
+            assert!((a - e).abs() < 1e-5);
+        }
+    }
+
+    #[test]
+    fn tanh_gelu_matches_scalar_formula() {
+        let x: [f32; 32] = std::array::from_fn(|i| (i as f32 - 16.) / 3.);
+        let mut out = [0.; 32];
+        execute(&Op::Map(Map::TanhGelu), |_| &x, &mut out);
+        for (x, y) in x.into_iter().zip(out) {
+            let expected = 0.5 * x * (1. + (0.7978846 * (x + 0.044715 * x * x * x)).tanh());
+            assert!((y - expected).abs() < 1e-6);
+        }
+    }
+}
+
+#[test]
+fn fully_masked_rows_use_zero_for_negative_infinity_only() {
+    for w in [1, 32] {
+        let q = vec![0.; 8 * w];
+        let k = vec![0.; 8 * w];
+        let v = vec![3.; 8 * w];
+        let mut bias = [f32::MIN; 64];
+        bias[..8].fill(f32::NEG_INFINITY);
+        let mut out = vec![-1.; 8 * w];
+        attention([1, 8, 1, 1, w], 1., [&q, &k, &v, &bias], &mut out);
+        assert!(out[..w].iter().all(|&x| x == 0.));
+        assert!(out[w..].iter().all(|&x| (x - 3.).abs() < 1e-6));
+    }
+}

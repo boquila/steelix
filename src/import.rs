@@ -5,8 +5,12 @@ use anyhow::{Context, bail, ensure};
 use prost::{Message, bytes::Buf};
 use std::collections::{HashMap, HashSet};
 
+mod external;
 mod fold;
+mod inputs;
+pub(crate) use inputs::{Check, Lookup};
 mod ops;
+mod sequence;
 type Dims = Vec<usize>;
 const MAX_PADDING: usize = 65_536;
 #[derive(Clone)]
@@ -84,14 +88,43 @@ impl Node {
 #[cfg(test)]
 pub fn load(bytes: &[u8], shape: Option<Dims>) -> Result<(Plan, Outlet, Vec<Outlet>)> {
     let (plan, input, outputs) = load_batch(bytes, shape, None)?;
-    Ok((ImportedPlan(plan).finish(), input, outputs))
+    Ok((
+        ImportedPlan(plan).finish(),
+        input.into_iter().next().unwrap(),
+        outputs,
+    ))
 }
 
+#[cfg(test)]
 pub fn load_batch(
     bytes: impl Buf,
     shape: Option<Dims>,
     batch: Option<usize>,
-) -> Result<(Plan, Outlet, Vec<Outlet>)> {
+) -> Result<(Plan, Vec<Outlet>, Vec<Outlet>)> {
+    let Loaded {
+        plan,
+        inputs,
+        outputs,
+        ..
+    } = load_from(bytes, shape, batch, None, &HashMap::new())?;
+    Ok((plan, inputs, outputs))
+}
+
+pub(crate) struct Loaded {
+    pub plan: Plan,
+    pub inputs: Vec<Outlet>,
+    pub outputs: Vec<Outlet>,
+    pub lookups: Vec<Lookup>,
+    pub checks: Vec<Check>,
+}
+
+pub(crate) fn load_from(
+    bytes: impl Buf,
+    shape: Option<Dims>,
+    batch: Option<usize>,
+    directory: Option<&std::path::Path>,
+    named: &HashMap<String, Dims>,
+) -> Result<Loaded> {
     let m = Model::decode(bytes)?;
     let opset = m
         .opsets
@@ -118,56 +151,6 @@ pub fn load_batch(
         opset,
         integral: HashSet::new(),
     };
-    for initializer in g.initializers {
-        let mut t = initializer.into_tensor();
-        let name = std::mem::take(&mut t.name);
-        b.constant(&name, t).with_context(|| name.clone())?;
-    }
-    let inputs: Vec<_> = g
-        .inputs
-        .iter()
-        .filter(|x| !b.values.contains_key(&x.name) && !b.ints.contains_key(&x.name))
-        .collect();
-    ensure!(inputs.len() == 1, "expected one input");
-    let x = inputs[0];
-    let ty =
-        x.ty.as_ref()
-            .and_then(|t| t.tensor.as_ref())
-            .context("missing input tensor type")?;
-    ensure!(ty.elem == 1, "expected f32 input");
-    let declared = &ty.shape.as_ref().context("missing input shape")?.dims;
-    let mut shape = shape.unwrap_or_else(|| {
-        declared
-            .iter()
-            .map(|d| d.value.unwrap_or(0) as usize)
-            .collect()
-    });
-    if let Some(batch) = batch {
-        ensure!(
-            batch > 0 && !shape.is_empty() && !declared.is_empty(),
-            "invalid batch"
-        );
-        if declared[0].value == Some(1) && batch != 1 {
-            b.batch = Some(batch);
-        }
-        shape[0] = batch;
-    }
-    ensure!(
-        shape.len() == declared.len()
-            && declared
-                .iter()
-                .zip(&shape)
-                .enumerate()
-                .all(|(idx, (d, &v))| idx == 0 && b.batch.is_some()
-                    || d.value.is_none_or(|i| i == v as i64)),
-        "input shape conflicts with model"
-    );
-    let data = b
-        .alloc(shape.clone(), false)
-        .context("specify dynamic dimensions with with_input_shape")?;
-    b.plan.input = data.id;
-    b.plan.input_shape = data.shape.clone();
-    b.values.insert(x.name.clone(), data);
     let mut uses = HashMap::new();
     for key in g
         .nodes
@@ -178,15 +161,77 @@ pub fn load_batch(
         *uses.entry(key).or_insert(0) += 1;
     }
     let mut skip = HashSet::new();
+    let mut files = external::Files::default();
+    let mut tables = Vec::new();
+    // Subgraphs may capture outer-scope initializers by name.
+    let has_subgraphs = g
+        .nodes
+        .iter()
+        .any(|n| n.attrs.iter().any(|a| a.g.is_some()));
+    let index_feeds: HashSet<&str> = g
+        .inputs
+        .iter()
+        .filter(|v| {
+            v.ty.as_ref()
+                .and_then(|ty| ty.tensor.as_ref())
+                .is_some_and(|ty| ty.elem == 7)
+                && !g.initializers.iter().any(|w| w.name() == v.name)
+        })
+        .map(|v| v.name.as_str())
+        .collect();
+    for initializer in g.initializers {
+        let mut t = initializer.into_tensor();
+        let name = std::mem::take(&mut t.name);
+        // Only lift a gather when the table is exclusively indexed by one
+        // graph input. Other external tensors follow the normal kernel path.
+        let gather = if !has_subgraphs
+            && t.location == 1
+            && t.dtype == 1
+            && t.dims.len() == 2
+            && uses.get(&name) == Some(&1)
+            && !g.inputs.iter().any(|v| v.name == name)
+        {
+            g.nodes.iter().find(|node| {
+                node.op == "Gather"
+                    && node.input.len() == 2
+                    && node.input[0] == name
+                    && node.output.len() == 1
+                    && matches!(node.int("axis", 0), 0 | -2)
+                    && index_feeds.contains(node.input[1].as_str())
+            })
+        } else {
+            None
+        };
+        let table = files
+            .resolve(&mut t, directory, gather.is_some())
+            .with_context(|| name.clone())?;
+        if let (Some(table), Some(node)) = (table, gather) {
+            skip.insert(&node.output[0]);
+            tables.push((node, table));
+        } else {
+            b.constant(&name, t).with_context(|| name.clone())?;
+        }
+    }
+    drop(files);
+    let (inputs, lookups) = b.inputs(&g.inputs, shape, named, batch, tables)?;
     let mut activations = HashMap::new();
     let producers: HashMap<_, _> = g
         .nodes
         .iter()
         .filter_map(|n| Some((n.output.first()?, n)))
         .collect();
+    let extensions = m
+        .opsets
+        .iter()
+        .any(|o| o.domain == "com.microsoft" && o.version == 1);
     for n in &g.nodes {
+        let contributed = matches!(n.op.as_str(), "MultiHeadAttention" | "RotaryEmbedding");
         ensure!(
-            n.domain.is_empty() || n.domain == "ai.onnx",
+            if contributed {
+                extensions && n.domain == "com.microsoft"
+            } else {
+                n.domain.is_empty() || n.domain == "ai.onnx"
+            },
             "unsupported domain {}",
             n.domain
         );
@@ -335,7 +380,14 @@ pub fn load_batch(
     }
     b.plan.steps.retain(|s| live[s.dst]);
     fold::fuse(&mut b.plan);
-    Ok((b.plan, Outlet::new(x.name.clone(), shape), outputs))
+    let checks = b.checks(&inputs)?;
+    Ok(Loaded {
+        plan: b.plan,
+        inputs,
+        outputs,
+        lookups,
+        checks,
+    })
 }
 
 impl Builder {
@@ -498,6 +550,10 @@ impl Builder {
         }
         let x = self.get(n.arg(0)?)?;
         let d = match n.op.as_str() {
+            "MultiHeadAttention"
+            | "RotaryEmbedding"
+            | "SimplifiedLayerNormalization"
+            | "CumSum" => self.sequence(n, x)?,
             "Conv" | "ConvTranspose" | "MaxPool" | "AveragePool" => {
                 self.spatial(n, x, fused.is_some())?
             }

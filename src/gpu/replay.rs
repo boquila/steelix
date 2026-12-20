@@ -319,10 +319,16 @@ impl Replay {
         use vk::{AccessFlags as Access, PipelineStageFlags as Stage};
         let d = &self.raw;
         let count = u32::try_from(p.steps.len())?;
+        // Up to four read-only inputs and one writable destination.
+        const BINDINGS: u32 = 5;
         let pool_sizes = [vk::DescriptorPoolSize::default()
             .ty(vk::DescriptorType::STORAGE_BUFFER)
-            .descriptor_count(count.checked_mul(4).context("descriptor count overflow")?)];
-        let bindings: Vec<_> = (0..4)
+            .descriptor_count(
+                count
+                    .checked_mul(BINDINGS)
+                    .context("descriptor count overflow")?,
+            )];
+        let bindings: Vec<_> = (0..BINDINGS)
             .map(|i| {
                 vk::DescriptorSetLayoutBinding::default()
                     .binding(i)
@@ -395,7 +401,8 @@ impl Replay {
             let mut dispatches = Vec::with_capacity(p.steps.len());
             for step in &p.steps {
                 ensure!(
-                    (1..=3).contains(&step.src.len()) && !step.src.contains(&step.dst),
+                    (1..BINDINGS as usize).contains(&step.src.len())
+                        && !step.src.contains(&step.dst),
                     "invalid shader arguments"
                 );
                 let (source, grid) = shader::generate(step);

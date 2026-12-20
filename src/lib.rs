@@ -19,6 +19,12 @@ macro_rules! inputs {
     ($input:expr $(,)?) => {
         (None, $input)
     };
+    ($($name:expr => $input:expr),+ $(,)?) => {
+        [$( (Some(::core::convert::AsRef::<str>::as_ref(&$name)), $input) ),+]
+    };
+    ($($input:expr),+ $(,)?) => {
+        [$( (None, $input) ),+]
+    };
 }
 
 #[cfg(test)]

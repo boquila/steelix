@@ -1,0 +1,244 @@
+//! Pack multiple logical feeds into a single preallocated backend input.
+//! Single-input graphs keep their original layout and avoid the split.
+use super::*;
+
+#[derive(Debug)]
+pub(crate) enum Check {
+    Bounds {
+        range: std::ops::Range<usize>,
+        width: usize,
+    },
+    Prefix {
+        range: std::ops::Range<usize>,
+        width: usize,
+        inner: usize,
+    },
+}
+
+impl Check {
+    pub(crate) fn validate(&self, data: &[f32]) -> Result<()> {
+        match self {
+            Self::Bounds { range, width } => {
+                let bound = *width as i64;
+                ensure!(
+                    data[range.clone()]
+                        .iter()
+                        .all(|&x| (-bound..bound).contains(&(x as i64))),
+                    "gather index out of bounds"
+                );
+            }
+            Self::Prefix {
+                range,
+                width,
+                inner,
+            } => {
+                // The device uses FP32 storage for indices. Reject loss of an
+                // integer in the middle of a prefix, even if later terms cancel.
+                for slab in data[range.clone()].chunks_exact(width * inner) {
+                    for i in 0..*inner {
+                        let mut sum = 0i64;
+                        for &v in slab[i..].iter().step_by(*inner) {
+                            sum = sum.checked_add(v as i64).context("CumSum overflow")?;
+                            ensure!(
+                                sum as f32 as i128 == sum as i128,
+                                "CumSum prefix is not exact in FP32"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(crate) struct Lookup {
+    table: external::Table,
+    indices: std::ops::Range<usize>,
+    rows: std::ops::Range<usize>,
+}
+
+impl Lookup {
+    pub(crate) fn gather(&self, data: &mut [f32]) -> Result<()> {
+        let (inputs, rest) = data.split_at_mut(self.rows.start);
+        let rows = rest[..self.rows.len()].chunks_exact_mut(self.table.width);
+        for (&value, out) in inputs[self.indices.clone()].iter().zip(rows) {
+            let index = axis(value as i64, self.table.rows)?;
+            self.table.copy(index, out);
+        }
+        Ok(())
+    }
+}
+
+impl Builder {
+    // Resolve direct index consumers once, before slot reuse. The inference
+    // loop sees only checks needed by this graph, with fixed slice offsets.
+    pub(super) fn checks(&self, inputs: &[Outlet]) -> Result<Vec<Check>> {
+        let mut checks = Vec::new();
+        let mut offset = 0;
+        for input in inputs {
+            let end = offset + size(input.shape())?;
+            if input.is_i64() {
+                let id = self.get(input.name())?.id;
+                for step in &self.plan.steps {
+                    let range = offset..end;
+                    match step.op {
+                        Op::Gather { width, .. } | Op::GatherElements { width, .. }
+                            if step.src[1] == id =>
+                        {
+                            checks.push(Check::Bounds { range, width })
+                        }
+                        Op::CumSum { width, inner } if step.src[0] == id => {
+                            checks.push(Check::Prefix {
+                                range,
+                                width,
+                                inner,
+                            })
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            offset = end;
+        }
+        Ok(checks)
+    }
+
+    pub(super) fn inputs(
+        &mut self,
+        values: &[Value],
+        first_shape: Option<Dims>,
+        named: &HashMap<String, Dims>,
+        batch: Option<usize>,
+        tables: Vec<(&Node, external::Table)>,
+    ) -> Result<(Vec<Outlet>, Vec<Lookup>)> {
+        let feeds: Vec<_> = values
+            .iter()
+            .filter(|x| !self.values.contains_key(&x.name) && !self.ints.contains_key(&x.name))
+            .collect();
+        ensure!(!feeds.is_empty(), "graph has no inputs");
+        ensure!(
+            named.keys().all(|n| feeds.iter().any(|x| x.name == *n)),
+            "unknown input shape override"
+        );
+        let mut inputs = Vec::with_capacity(feeds.len());
+        let mut slots = Vec::with_capacity(feeds.len());
+        let mut total = 0usize;
+        for (i, x) in feeds.into_iter().enumerate() {
+            ensure!(
+                !self.values.contains_key(&x.name),
+                "duplicate graph input {}",
+                x.name
+            );
+            let ty =
+                x.ty.as_ref()
+                    .and_then(|t| t.tensor.as_ref())
+                    .context("missing input tensor type")?;
+            ensure!(matches!(ty.elem, 1 | 7), "expected FP32 or INT64 input");
+            let declared = &ty.shape.as_ref().context("missing input shape")?.dims;
+            let mut shape = named
+                .get(&x.name)
+                .or(if i == 0 { first_shape.as_ref() } else { None })
+                .cloned()
+                .unwrap_or_else(|| {
+                    declared
+                        .iter()
+                        .map(|d| d.value.unwrap_or(0) as usize)
+                        .collect()
+                });
+            let mut specialize = false;
+            if let Some(b) = batch {
+                ensure!(
+                    b > 0 && !shape.is_empty() && !declared.is_empty(),
+                    "invalid batch"
+                );
+                specialize = declared[0].value == Some(1) && b != 1;
+                if specialize {
+                    self.batch = Some(b);
+                }
+                shape[0] = b;
+            }
+            ensure!(
+                shape.len() == declared.len()
+                    && declared
+                        .iter()
+                        .zip(&shape)
+                        .enumerate()
+                        .all(|(idx, (d, &v))| idx == 0 && specialize
+                            || d.value.is_none_or(|n| n == v as i64)),
+                "input shape conflicts with model for {}",
+                x.name
+            );
+            let data = self
+                .alloc(shape.clone(), false)
+                .with_context(|| format!("specify dynamic dimensions for {}", x.name))?;
+            total = total
+                .checked_add(self.plan.slots[data.id].size)
+                .context("input size overflow")?;
+            inputs.push(if ty.elem == 7 {
+                self.integral.insert(x.name.clone());
+                Outlet::new_i64(x.name.clone(), shape)
+            } else {
+                Outlet::new(x.name.clone(), shape)
+            });
+            slots.push(data.clone());
+            self.values.insert(x.name.clone(), data);
+        }
+        let mut lookups = Vec::new();
+        for (node, table) in tables {
+            let input = node.arg(1)?;
+            let pos = inputs
+                .iter()
+                .position(|v| v.name() == input && v.is_i64())
+                .context("expected INT64 Gather input")?;
+            let offset = slots[..pos]
+                .iter()
+                .map(|d| self.plan.slots[d.id].size)
+                .sum::<usize>();
+            let count = self.plan.slots[slots[pos].id].size;
+            let mut shape = slots[pos].shape.clone();
+            shape.push(table.width);
+            let row = self.alloc(shape, false)?;
+            let end = total
+                .checked_add(self.plan.slots[row.id].size)
+                .context("packed input too large")?;
+            lookups.push(Lookup {
+                table,
+                indices: offset..offset + count,
+                rows: total..end,
+            });
+            slots.push(row.clone());
+            ensure!(
+                self.values.insert(node.output[0].clone(), row).is_none(),
+                "duplicate Gather output"
+            );
+            total = end;
+        }
+        let source = if slots.len() == 1 {
+            slots.pop().unwrap()
+        } else {
+            let packed = self.alloc(vec![total], false)?;
+            let mut offset = 0;
+            for d in slots {
+                let width = self.plan.slots[d.id].size;
+                self.emit(
+                    &d,
+                    vec![packed.id],
+                    Op::Copy {
+                        rows: 1,
+                        width,
+                        from: offset,
+                        to: 0,
+                        src_pitch: total,
+                        dst_pitch: width,
+                    },
+                );
+                offset += width;
+            }
+            packed
+        };
+        self.plan.input = source.id;
+        self.plan.input_shape = source.shape;
+        Ok((inputs, lookups))
+    }
+}

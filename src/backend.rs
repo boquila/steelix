@@ -100,6 +100,7 @@ pub enum Map {
     Trunc,
     Erf,
     Gelu,
+    TanhGelu,
     /// Fused x * (1 + erf(x / sqrt(2))) * 0.5 with the original operation order.
     ErfGelu,
     Not,
@@ -125,6 +126,30 @@ pub enum Op {
         kind: Reduction,
         width: usize,
         inner: usize,
+    },
+    /// Normalize the last dimension and multiply by a learned scale.
+    RmsNorm {
+        width: usize,
+        epsilon: f32,
+    },
+    CumSum {
+        width: usize,
+        inner: usize,
+    },
+    /// Split-half rotary embeddings for [batch, tokens, heads, width].
+    RotaryEmbedding {
+        heads: usize,
+        width: usize,
+        positions: usize,
+    },
+    /// Scaled dot product attention with an additive bias and optional shared K/V heads.
+    MultiHeadAttention {
+        batch: usize,
+        tokens: usize,
+        heads: usize,
+        kv_heads: usize,
+        width: usize,
+        scale: f32,
     },
     LayerNorm {
         width: usize,

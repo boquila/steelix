@@ -6,7 +6,10 @@ pub(super) fn execute<'a>(op: &Op, src: impl Fn(usize) -> &'a [f32], dst: &mut [
         Op::Map(f) => {
             #[cfg(target_arch = "x86_64")]
             if is_x86_feature_detected!("avx512f")
-                && matches!(f, Map::Erf | Map::Gelu | Map::ErfGelu | Map::Exp)
+                && matches!(
+                    f,
+                    Map::Erf | Map::Gelu | Map::ErfGelu | Map::TanhGelu | Map::Exp
+                )
                 && dst.len().is_multiple_of(16)
             {
                 // SAFETY: feature detected and input and output contain whole vectors.
@@ -31,6 +34,9 @@ pub(super) fn execute<'a>(op: &Op, src: impl Fn(usize) -> &'a [f32], dst: &mut [
                         Map::Erf => libm::erff(v),
                         Map::Gelu => {
                             0.5 * v * (1. + libm::erff(v * std::f32::consts::FRAC_1_SQRT_2))
+                        }
+                        Map::TanhGelu => {
+                            0.5 * v * (1. + (0.7978846 * (v + 0.044715 * v * v * v)).tanh())
                         }
                         Map::ErfGelu => v * (1. + libm::erff(v / std::f32::consts::SQRT_2)) * 0.5,
                         Map::Bool => (v != 0.) as u8 as f32,

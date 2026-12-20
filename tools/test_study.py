@@ -9,12 +9,19 @@ import unittest
 from argparse import Namespace
 from hashlib import sha256
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import benchmark_performance
 import study
+from text_inputs import PASSAGES, text_inputs
 
 DOCS = Path(__file__).resolve().parents[1] / "docs"
+# SHA-256 of little-endian INT64 IDs followed by masks from the pinned tokenizer.
+TEXT_HASHES = {
+    1: "aafac2056a89141733d1a2325e2ef778a5e506398b9c31ae3255077c3499cecf",
+    4: "f46ed92579ea0cca78cc5c371f131faba854f0876ed13a88c9117cd7a70a8e12",
+    8: "d6f4a8ddbd7cd719747ecca0de7802b13c2bca21bf274c2f279a240a8aba9b37",
+}
 
 
 class StageTests(unittest.TestCase):
@@ -36,6 +43,71 @@ class StageTests(unittest.TestCase):
         self.assertEqual(self.dest.read_bytes(), self.graph)
         study.stage(self.spec, self.dest)
         self.fetch.assert_called_once()
+
+    def test_suite_stages_text_files_without_extending_the_study(self):
+        self.assertNotIn(study.GEMMA, study.MODELS)
+        with patch("study.stage") as stage, patch("builtins.print"):
+            study.main(["--suite", "--source", str(self.root)])
+        self.assertEqual(
+            [call.args[1] for call in stage.call_args_list],
+            [
+                study.DIRECTORY / "models/dinov3-vits16.onnx",
+                study.DIRECTORY / "models/perch-v2.onnx",
+                study.GEMMA_DIR / "model.onnx",
+                study.GEMMA_DIR / "model.onnx_data",
+                study.GEMMA_DIR / "tokenizer.json",
+                *(
+                    study.DIRECTORY / "assets" / name
+                    for name in study.MANIFEST["assets"]
+                ),
+            ],
+        )
+        for call in stage.call_args_list:
+            self.assertEqual(call.args[2], [self.root])
+
+    def test_graph_external_weights_and_tokenizer_are_rechecked(self):
+        for name in study.GEMMA_FILES:
+            (self.root / name).write_bytes(self.graph)
+        with patch.dict(study.GEMMA_FILES, dict.fromkeys(study.GEMMA_FILES, self.spec)):
+            study.verify_gemma(self.root)
+            for name in study.GEMMA_FILES:
+                file = self.root / name
+                file.write_bytes(b"changed")
+                with self.subTest(name=name), self.assertRaisesRegex(ValueError, name):
+                    if name == "tokenizer.json":
+                        text_inputs(self.root, 1)
+                    else:
+                        study.verify_gemma(self.root)
+                file.write_bytes(self.graph)
+
+    def test_passages_are_prompted_and_padded_without_truncation(self):
+        (self.root / "tokenizer.json").write_bytes(self.graph)
+        module = Mock()
+        tokenizer = module.Tokenizer.from_file.return_value
+        tokenizer.encode.return_value = Namespace(
+            ids=[2, 9, 1] + [0] * 125, attention_mask=[1] * 3 + [0] * 125
+        )
+        with (
+            patch.dict(sys.modules, tokenizers=module),
+            patch.dict(study.GEMMA_FILES, {"tokenizer.json": self.spec}),
+        ):
+            ids, mask, names = text_inputs(self.root, 8)
+            self.assertEqual(names, list(PASSAGES))
+            self.assertEqual(
+                [call.args[0] for call in tokenizer.encode.call_args_list],
+                ["title: none | text: " + text for text in PASSAGES.values()],
+            )
+            tokenizer.enable_padding.assert_called_once_with(
+                length=128, direction="right", pad_id=0, pad_token="<pad>"
+            )
+            for array in (ids, mask):
+                self.assertEqual(array.shape, (8, 128))
+                self.assertEqual(array.dtype, "int64")
+            self.assertEqual(ids[0, :4].tolist(), [2, 9, 1, 0])
+            self.assertEqual(mask[0, :4].tolist(), [1, 1, 1, 0])
+            tokenizer.encode.return_value.ids.append(1)
+            with self.assertRaisesRegex(ValueError, "128 tokens"):
+                text_inputs(self.root, 1)
 
     def test_graph_digest_is_checked_again_after_staging(self):
         for model in ("dinov3-vits16", "perch-v2"):
@@ -134,6 +206,16 @@ class StudyCoverageTests(unittest.TestCase):
         media = set()
         for model in suite["models"]:
             for inputs in model["inputs"].values():
+                if model["model"] == study.GEMMA:
+                    batch = len(inputs["samples"])
+                    self.assertEqual(inputs["samples"], list(PASSAGES)[:batch])
+                    self.assertEqual(inputs["shape"], [batch, 128])
+                    self.assertEqual(inputs["input_sha256"], TEXT_HASHES[batch])
+                    self.assertEqual(
+                        inputs["model_sha256"],
+                        study.GEMMA_FILES["model.onnx"]["sha256"],
+                    )
+                    continue
                 # YOLO26n-seg is exported separately for this benchmark.
                 if model["model"] != "yolo26n-seg":
                     spec = study.MODELS[model["model"]]

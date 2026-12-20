@@ -433,6 +433,22 @@
       ]
     }
   },
+  "suite": {
+    "embeddinggemma-300m": {
+      "model.onnx": {
+        "source": "https://huggingface.co/onnx-community/embeddinggemma-300m-ONNX/resolve/5090578d9565bb06545b4552f76e6bc2c93e4a66/onnx/model.onnx",
+        "sha256": "ea91fd315a7c152d427d231746f0f811a1ac93beaba656abfdf2b24e091265e4"
+      },
+      "model.onnx_data": {
+        "source": "https://huggingface.co/onnx-community/embeddinggemma-300m-ONNX/resolve/5090578d9565bb06545b4552f76e6bc2c93e4a66/onnx/model.onnx_data",
+        "sha256": "ef835ae565d8695236652475903078e8ed794c7c35faf1164d78ec3238e8a88d"
+      },
+      "tokenizer.json": {
+        "source": "https://huggingface.co/onnx-community/embeddinggemma-300m-ONNX/resolve/5090578d9565bb06545b4552f76e6bc2c93e4a66/tokenizer.json",
+        "sha256": "4dda02faaf32bc91031dc8c88457ac272b00c1016cc679757d1c441b248b9c47"
+      }
+    }
+  },
   "assets": {
     "img.jpg": {
       "source": "https://raw.githubusercontent.com/boquila/boquilahub/ae2bc6ac40d9d9dd9d88e8f92ca592baf44f4d55/tests/assets/img.jpg",

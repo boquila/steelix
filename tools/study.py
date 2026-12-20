@@ -22,6 +22,9 @@ PHOTOS = ("img.jpg", "embed/2.jpg", "embed/3.jpg", "embed/4.jpg")
 MANIFEST = json.loads(Path(__file__).with_suffix(".json").read_bytes())
 MODELS = MANIFEST["models"]
 PHOTO_MODELS = {name for name, spec in MODELS.items() if spec.get("photos")}
+GEMMA = "embeddinggemma-300m"
+GEMMA_DIR = ROOT / "target/suite" / GEMMA
+GEMMA_FILES = MANIFEST["suite"][GEMMA]
 
 
 def digest(path):
@@ -29,10 +32,15 @@ def digest(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def verify_assets(directory, names):
+def verify_assets(directory, names, specs=MANIFEST["assets"]):
     for name in names:
-        if digest(directory / name) != MANIFEST["assets"][name]["sha256"]:
+        if digest(directory / name) != specs[name]["sha256"]:
             raise ValueError(f"{name} differs from study.json")
+
+
+def verify_gemma(directory):
+    """Verify the graph and its external weights before opening the session."""
+    verify_assets(directory, ("model.onnx", "model.onnx_data"), GEMMA_FILES)
 
 
 def host_identity(binaries):
@@ -129,9 +137,15 @@ def stage(spec, dest, sources=()):
         pending.replace(dest)
 
 
-if __name__ == "__main__":
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
+    selection = parser.add_mutually_exclusive_group()
+    selection.add_argument(
+        "--suite",
+        action="store_true",
+        help="Prepare DINOv3, Perch, EmbeddingGemma and media for the performance suite",
+    )
+    selection.add_argument(
         "--only",
         nargs="+",
         choices=MODELS,
@@ -147,10 +161,19 @@ if __name__ == "__main__":
     parser.add_argument(
         "--no-media", action="store_true", help="Skip benchmark photos and audio"
     )
-    args = parser.parse_args()
-    for name in args.only or MODELS:
+    args = parser.parse_args(argv)
+    models = ("dinov3-vits16", "perch-v2") if args.suite else args.only or MODELS
+    for name in models:
         print(name, flush=True)
         stage(MODELS[name], DIRECTORY / "models" / f"{name}.onnx", args.source)
+    if args.suite:
+        print(GEMMA, flush=True)
+        for name, spec in GEMMA_FILES.items():
+            stage(spec, GEMMA_DIR / name, args.source)
     if not args.no_media:
         for name, spec in MANIFEST["assets"].items():
             stage(spec, DIRECTORY / "assets" / name, args.source)
+
+
+if __name__ == "__main__":
+    main()

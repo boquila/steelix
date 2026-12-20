@@ -15,10 +15,10 @@
 
 | Requirement | Supported |
 | --- | --- |
-| Model | Trusted ONNX, opset 11+, nodes in dependency order, weights inside the file |
-| Input | One contiguous array of 32-bit floats, up to 8 dimensions |
+| Model | Trusted ONNX, opset 11+, nodes in dependency order, embedded weights or external FP32 and INT64 files relative to the graph |
+| Input | Contiguous FP32 arrays or INT64 IDs and masks, up to 8 dimensions each |
 | Image count and size | Fixed per session. Set symbolic dimensions with `.with_input_shape([1, 3, 640, 640])` |
-| Limitations | No runtime shape changes, quantized models or full schema validation |
+| Limitations | No runtime shape changes, quantized models or full schema validation. IDs and intermediate integers must fit exactly in FP32 |
 
 ## Benchmark inputs
 
@@ -29,6 +29,32 @@
 | YOLO26n-seg | `[B, 3, 640, 640]` | Red, green and blue planes scaled to 0–1 | Raw detections and mask prototypes for the [dense export](performance-comparison.md#reproduce) |
 | DINOv3 ViT-S/16 | `[B, 3, 224, 224]` | Scale RGB to 0–1, subtract `[0.485, 0.456, 0.406]` and divide by `[0.229, 0.224, 0.225]` per channel | `image_embeds` describes each image with 384 values |
 | Perch v2 | `[B, 160000]` | Five seconds of mono audio at 32 kHz per clip | Labels, audio embeddings and spectrogram |
+| EmbeddingGemma 300M | Two INT64 arrays `[B, 128]` | Token IDs and a mask with 1 for text and 0 for padding | 768 values per token and 768 per passage |
+
+## Multiple inputs
+
+Load [EmbeddingGemma 300M](https://huggingface.co/onnx-community/embeddinggemma-300m-ONNX/tree/main/onnx) with `model.onnx_data` beside `model.onnx`. Tokenize before inference using the [same tokenizer and prefix](../tools/text_inputs.py) as the comparison.
+
+```rust
+use steelix::{Session, TensorRef, inputs};
+
+let shape = [1, 128];
+let mut session = Session::builder()
+    .with_input_shapes([("input_ids", shape), ("attention_mask", shape)])
+    .commit_from_file("model.onnx")?;
+
+let outputs = session.run(inputs![
+    "input_ids" => TensorRef::from_i64_slice(shape, &ids)?,
+    "attention_mask" => TensorRef::from_i64_slice(shape, &mask)?,
+])?;
+let embedding = outputs["sentence_embedding"].as_slice();
+```
+
+| Detail | Behavior |
+| --- | --- |
+| Input order | Named inputs can be in any order. Positional inputs follow `session.inputs()`. |
+| Weights | Use `commit_from_file` for external data. Keep those files unchanged until you drop the session. |
+| Embedding lookup | With a single direct Gather, the CPU selects rows before transfer to WGPU. Windows maps the external table read-only. |
 
 ## Batches
 
@@ -58,7 +84,9 @@ Support covers the forms used by the [tested ONNX graphs](hub-results.json). Oth
 | Conv, ConvTranspose | 2D with explicit padding and unit dilation. Grouped Conv. Non-overlapping ConvTranspose or depthwise 4 × 4 with stride 2 and padding 1. |
 | AveragePool, MaxPool, GlobalAveragePool, BatchNormalization | 2D local pooling. Padded averages include padding. MaxPool returns values only. Constant channel parameters for batch normalization. |
 | MatMul, Gemm | Matching batch dimensions or a shared right matrix. Gemm supports transpose flags, unit alpha and beta, optional row bias. |
-| LayerNormalization, Softmax, Gelu, Erf, Relu, Sigmoid | Last-axis layer normalization. Exact-form GELU with approximate error function. |
+| LayerNormalization, Softmax, Gelu, Erf, Relu, Sigmoid | Last-axis layer normalization. GELU supports the error function and tanh approximation. |
+| SimplifiedLayerNormalization, CumSum | Last-axis RMS normalization with FP32 scale. Forward inclusive sums with a constant axis. |
+| RotaryEmbedding, MultiHeadAttention | `com.microsoft` v1. Full split-half rotation and self-attention with dense additive masks. No past or present key/value cache. |
 | Add, Sub, Mul, Div, Max, Mod, Pow | Two operands with broadcasting. Integer indices must fit exactly in FP32. |
 | Abs, Ceil, Clip, Cos, Exp, Floor, Log, Neg, Sin, Sqrt | Elementwise floating-point math with static clip limits. |
 | Greater, GreaterOrEqual, Less, Equal, Not, Cast | Numeric comparisons. Cast to FP32, small integer indices or boolean values. |
@@ -101,4 +129,4 @@ python tools/compare.py yolo11n-seg.onnx --image photo.jpg
 | Include WGPU tests | `cargo test --release -- --include-ignored` |
 | Compare CPU only | `--backend cpu` |
 | Use seeded random pixels | Omit `--image` |
-| Refresh the full comparison | [Prepare the three models](performance-comparison.md#reproduce) and run `python tools/benchmark_performance.py` |
+| Refresh the full comparison | [Prepare the four models](performance-comparison.md#reproduce) and run `python tools/benchmark_performance.py` |

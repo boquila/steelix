@@ -74,6 +74,17 @@ pub struct Tensor {
     pub name: String,
     #[prost(bytes = "bytes", tag = "9")]
     pub raw: prost::bytes::Bytes,
+    #[prost(message, repeated, tag = "13")]
+    pub external: Vec<StringEntry>,
+    #[prost(int32, tag = "14")]
+    pub location: i32,
+}
+#[derive(Clone, Message)]
+pub struct StringEntry {
+    #[prost(string, tag = "1")]
+    pub key: String,
+    #[prost(string, tag = "2")]
+    pub value: String,
 }
 #[derive(Clone, Message)]
 pub struct Value {

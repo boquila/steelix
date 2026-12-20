@@ -34,6 +34,10 @@ fn initializer_capacity(dims: &[i64], len: usize) -> usize {
 }
 
 impl Initializer {
+    pub(crate) fn name(&self) -> &str {
+        &self.tensor.name
+    }
+
     pub fn into_tensor(mut self) -> Tensor {
         if !self.raw_floats.is_empty() {
             if self.tensor.dtype == 1 {

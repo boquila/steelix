@@ -7,6 +7,7 @@ mod ops;
 mod placement;
 #[cfg(target_arch = "x86_64")]
 pub(crate) mod post;
+mod sequence;
 mod traffic;
 mod transform;
 
@@ -446,6 +447,26 @@ fn index(mut i: usize, shape: &[usize], strides: &[usize]) -> usize {
 pub(crate) fn execute<'a>(op: &Op, src: impl Fn(usize) -> &'a [f32], dst: &mut [f32]) {
     let x = src(0);
     match *op {
+        Op::RmsNorm { width, epsilon } => sequence::rms(width, epsilon, x, src(1), dst),
+        Op::CumSum { width, inner } => sequence::cumsum(width, inner, x, dst),
+        Op::RotaryEmbedding {
+            heads,
+            width,
+            positions,
+        } => sequence::rotary(heads, width, positions, [x, src(1), src(2), src(3)], dst),
+        Op::MultiHeadAttention {
+            batch,
+            tokens,
+            heads,
+            kv_heads,
+            width,
+            scale,
+        } => sequence::attention(
+            [batch, tokens, heads, kv_heads, width],
+            scale,
+            [x, src(1), src(2), src(3)],
+            dst,
+        ),
         Op::Reduce { .. }
         | Op::LayerNorm { .. }
         | Op::Gather { .. }

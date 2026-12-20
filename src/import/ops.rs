@@ -532,7 +532,11 @@ impl Builder {
                     "Cast" if matches!(n.int("to", 0), 6 | 7) => Map::Trunc,
                     "Cast" if n.int("to", 0) == 9 => Map::Bool,
                     "Erf" => Map::Erf,
-                    "Gelu" => Map::Gelu,
+                    "Gelu" => match n.string("approximate", b"none") {
+                        b"none" => Map::Gelu,
+                        b"tanh" => Map::TanhGelu,
+                        _ => bail!("unsupported GELU approximation"),
+                    },
                     "Clip" => Map::Clip(
                         if n.input.len() > 1 {
                             self.scalar(n, 1)?
