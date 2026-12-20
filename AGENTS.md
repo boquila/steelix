@@ -8,6 +8,7 @@ Use **Steelix** as the short name and **Steelix runtime** as the full name.
 - Lead with the result or decision. A first-time reader should understand what matters in five seconds.
 - Use a plot whenever a comparison can be plotted. Label values, units, backends and whether higher or lower is better. Use Markdown tables for nonnumeric lookups and instructions.
 - Use plain language. Assume the reader has never worked with machine learning. Explain unfamiliar terms where they first appear.
+- Compare numeric values with bars or another quantitative plot. Show the difference through length or position. Use text labels for the exact values. Reserve colored grids for categories such as wins and ties.
 - Keep caveats that change the conclusion next to the result. Put methodology, long explanations and raw data in a linked deep dive or a collapsed section.
 - Cut filler. Avoid repeating a plot as a table or restating its numbers in prose.
 

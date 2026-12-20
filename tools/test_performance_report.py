@@ -5,12 +5,14 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from performance_gate import audit, matrix, outcome
 from performance_report import (
     MODELS,
     STEM,
     backend_name,
+    overview,
     percentile,
     publish,
     summarize,
@@ -142,6 +144,36 @@ class ReportTests(unittest.TestCase):
                 self.assertEqual(trial["mode"], "memory")
                 self.assertIsNone(trial["allocation_counters"])
                 self.assertNotIn("median_ms", row)
+
+    def test_overview_bars_match_trials(self):
+        from matplotlib.figure import Figure
+
+        results = [
+            (model, summarize(model, list(map(trial_row, model["trials"]))))
+            for model in self.raw["models"]
+        ]
+        for startup in (False, True):
+            with patch.object(Figure, "savefig", autospec=True) as save:
+                overview(results, None, startup=startup)
+            axes = save.call_args.args[0].axes
+            self.assertEqual(len(axes), 2)
+            for column, ax in enumerate(axes):
+                field = (
+                    ("load_ms", "load_first_ms")[column]
+                    if startup
+                    else "samples_per_second"
+                )
+                expected = [
+                    pair[runtime][field]
+                    for _, groups in results
+                    for device, _, pair in groups
+                    if startup or device == ("CPU", "GPU")[column]
+                    for runtime in ("steelix", "ort")
+                ]
+                self.assertEqual([bar.get_width() for bar in ax.patches], expected)
+                self.assertEqual(ax.get_xlim()[0], 0)
+            if startup:
+                self.assertEqual(axes[0].get_xlim(), axes[1].get_xlim())
 
     def test_regeneration(self):
         with tempfile.TemporaryDirectory() as tmp:

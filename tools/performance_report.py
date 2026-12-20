@@ -345,102 +345,141 @@ def plots(data, groups, assets):
 
 def overview(results, path, *, startup=False):
     from matplotlib import pyplot as plt
-    from matplotlib.patches import FancyBboxPatch
+    from matplotlib.patches import Patch
+    from matplotlib.ticker import MaxNLocator
+    from matplotlib.transforms import blended_transform_factory
 
     ink, muted = "#172633", "#435568"
-    fig, ax = plt.subplots(figsize=(12, 4.5))
-    fig.subplots_adjust(left=0.02, right=0.98, bottom=0.02, top=0.97)
-    ax.set_xlim(0, 100)
-    ax.set_ylim(0, 42)
-    ax.axis("off")
-
-    def label(x, y, t, size=10, color=ink, bold=False, left=False):
-        ax.text(
-            x,
-            y,
-            t,
-            ha="left" if left else "center",
-            va="center",
-            fontsize=size,
-            color=color,
-            weight="bold" if bold else "normal",
-        )
-
+    colors = {"steelix": "#33DA72", "ort": "#5754A5"}
     host = results[0][0]["host"]
     api = backend_name("steelix", "wgpu", host["steelix_gpu"])
     gpu = host["steelix_gpu"].rsplit(" (", 1)[0]
-    title = "Model load and first result" if startup else "Steelix vs ONNX Runtime"
-    measure = (
-        "Steelix vs ONNX Runtime   ·   Milliseconds ↓"
-        if startup
-        else "Throughput ↑   ·   Images or 5-second clips per second"
+    devices = f"Steelix {api} and ONNX Runtime WebGPU"
+    if startup:
+        title = "Model load and first result"
+        subtitle = "Milliseconds   ↓   Lower is better     ·     Load includes device setup. First result includes loading."
+        columns = [
+            ("Load time · ms", "load_ms", None),
+            ("Time to first result · ms", "load_first_ms", None),
+        ]
+    else:
+        title = "Steelix vs ONNX Runtime"
+        subtitle = "Images or five-second clips per second   ↑   Higher is better     ·     Batch = inputs processed together"
+        columns = [
+            ("CPU", "samples_per_second", "CPU"),
+            (f"{api} vs WebGPU*", "samples_per_second", "GPU"),
+        ]
+
+    height = 10.4 if startup else 6.5
+    fig, axes = plt.subplots(1, 2, figsize=(13, height))
+    fig.subplots_adjust(
+        left=0.30 if startup else 0.235,
+        right=0.99,
+        top=1 - 1.42 / height,
+        bottom=0.87 / height,
+        wspace=0.115,
     )
-    label(0, 39.6, title, 17, bold=True, left=True)
-    label(76, 39.6, measure, 11, muted)
-    label(
-        0,
-        35.6,
-        "Load includes device setup   ·   First result includes loading   ·   New process after a test run   ·   Lower is better"
-        if startup
-        else f"{host['cpu']}   ·   {gpu}   ·   Batch = inputs processed together",
-        10,
-        muted,
-        left=True,
+    fig.text(
+        0.014, 1 - 0.10 / height, title, size=19, weight="bold", va="top", color=ink
     )
-    label(41, 31.4, "CPU", 12, bold=True)
-    label(80, 31.4, f"{api} vs WebGPU*", 12, bold=True)
-    for j in range(4):
-        label(31.25 + 19.5 * j, 28.6, f"Batch {results[0][1][j][1]}", 10, muted)
-    for i, (data, groups) in enumerate(results):
-        title, task, _, _, _ = MODELS[data["model"]]
-        y = 23.2 - 7.7 * i
-        if startup:
-            label(0.2, y + 2.55, title, 11, bold=True, left=True)
-            label(0.2, y + 0.15, "Load", 10, muted, left=True)
-            label(0.2, y - 2.25, "First result", 10, muted, left=True)
-        else:
-            label(0.2, y + 1.25, title, 12, bold=True, left=True)
-            label(0.2, y - 1.25, task, 10, muted, left=True)
-        for j, (_, _, pair) in enumerate(groups):
-            x = 31.25 + 19.5 * j
-            fields = (
-                [("load_ms", y + 0.15), ("load_first_ms", y - 2.25)]
-                if startup
-                else [("samples_per_second", y)]
-            )
-            for field, cy in fields:
-                a, b = (pair[key][field] for key in RUNTIMES)
-                faster = a < b if startup else a > b
-                color, fg = ("#d7f9e3", "#126239") if faster else ("#eae8ff", "#443888")
-                height = 2.05 if startup else 6.7
-                ax.add_patch(
-                    FancyBboxPatch(
-                        (x - 9.15, cy - height / 2),
-                        18.3,
-                        height,
-                        boxstyle="round,pad=0.07,rounding_size=0.5",
-                        fc=color,
-                        ec="none",
+    fig.text(0.014, 1 - 0.56 / height, subtitle, size=11, va="top", color=muted)
+    fig.legend(
+        handles=[Patch(color=colors[k], label=v) for k, v in RUNTIMES.items()],
+        loc="upper right",
+        bbox_to_anchor=(0.995, 1),
+        ncol=2,
+        frameon=False,
+        fontsize=11,
+    )
+
+    for ax, (heading, field, device) in zip(axes, columns, strict=True):
+        ax.set_title(heading, loc="left", weight="bold", size=13, pad=10, color=ink)
+        ax.spines[:].set_visible(False)
+        ax.set_axisbelow(True)
+        ax.set_yticks([])
+        ax.tick_params(length=0, labelsize=9, colors=muted, pad=7)
+        ax.xaxis.set_major_locator(MaxNLocator(nbins=5, integer=True))
+        ax.grid(axis="x", color="#e2e8eb", lw=0.8)
+        ax.axvline(0, color="#b8c5cb", lw=1)
+        pos = 0
+        largest = 0
+        for data, groups in results:
+            selected = [g for g in groups if device is None or g[0] == device]
+            model, task, *_ = MODELS[data["model"]]
+            if pos:
+                ax.axhline(pos - 0.5, color="#c8d3db", lw=1)
+            if ax is axes[0]:
+                center = pos + (len(selected) - 1) / 2
+                for text, dy, size, color, weight in [
+                    (model, -0.17, 11.5, ink, "bold"),
+                    (task, 0.20, 9.5, muted, "normal"),
+                ]:
+                    ax.text(
+                        0.014,
+                        center + dy,
+                        text,
+                        transform=blended_transform_factory(
+                            fig.transFigure, ax.transData
+                        ),
+                        va="center",
+                        size=size,
+                        color=color,
+                        weight=weight,
                     )
-                )
-                label(
-                    x,
-                    cy if startup else cy + 1.2,
-                    f"{a:.1f}  vs  {b:.1f}",
-                    10 if startup else 11,
-                    bold=True,
-                )
-                if not startup:
-                    label(x, y - 1.35, f"Steelix {a / b - 1:+.1%}", 10, fg)
-    label(
-        0,
-        1.5,
-        "Green = Steelix faster    ·    Purple = ONNX Runtime faster    ·    *DINOv3 uses ONNX Runtime WebGPU + CPU",
-        10,
-        muted,
-        left=True,
+            for backend, batch, pair in selected:
+                if ax is axes[0]:
+                    if startup:
+                        label = "CPU" if backend == "CPU" else "WGPU*"
+                        ax.text(
+                            -0.255,
+                            pos,
+                            label,
+                            ha="right",
+                            va="center",
+                            transform=ax.get_yaxis_transform(),
+                            size=10,
+                            color=ink,
+                            weight="bold",
+                        )
+                    ax.text(
+                        -0.04,
+                        pos,
+                        f"Batch {batch}",
+                        ha="right",
+                        va="center",
+                        transform=ax.get_yaxis_transform(),
+                        size=10,
+                        color=muted,
+                    )
+                for runtime, dy in (("steelix", -0.185), ("ort", 0.185)):
+                    val = pair[runtime][field]
+                    largest = max(largest, val)
+                    ax.barh(pos + dy, val, height=0.31, color=colors[runtime])
+                    ax.annotate(
+                        f"{val:,.1f}",
+                        (val, pos + dy),
+                        xytext=(5, 0),
+                        textcoords="offset points",
+                        va="center",
+                        size=10,
+                        weight="bold",
+                        color=ink,
+                    )
+                pos += 1
+        ax.set_ylim(pos - 0.5, -0.5)
+        ax.set_xlim(0, largest * 1.17)
+    if startup:
+        # Keep milliseconds directly comparable across both panels.
+        limit = max(ax.get_xlim()[1] for ax in axes)
+        for ax in axes:
+            ax.set_xlim(0, limit)
+    footer = (
+        f"* {devices} (+ CPU for DINOv3)   ·   New process after a test run"
+        if startup
+        else f"{host['cpu']}   ·   {gpu}   ·   *DINOv3 uses ONNX Runtime WebGPU + CPU"
     )
-    fig.savefig(path, dpi=150, facecolor="white", bbox_inches="tight")
+    fig.text(0.014, 0.10 / height, footer, size=10, color=muted, va="bottom")
+    fig.savefig(path, dpi=150, facecolor="white", bbox_inches="tight", pad_inches=0.12)
     plt.close(fig)
 
 
