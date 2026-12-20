@@ -53,6 +53,7 @@ impl super::Kernel<'_> {
     pub(super) fn generate(&self) -> (String, [u32; 2]) {
         match *self {
             Self::Standard(s) => generate(s),
+            Self::Rotated(s, layout) => super::heads::shader(s, layout),
             Self::RowStarts {
                 rows,
                 tokens,
@@ -294,6 +295,16 @@ pub(super) fn generate(s: &Step) -> (String, [u32; 2]) {
             format!("dst[i]=a[{}];", index(&s, &d))
         }
         Op::Permute { shape, strides } => format!("dst[i]=a[{}];", index(shape, strides)),
+        Op::BiasResidual { width, scaled } => {
+            types.fill("vec4<f32>");
+            count /= 4;
+            let product = if *scaled { "sum*extra[j]" } else { "sum" };
+            // Inputs are the projection, bias, skip and optional scale.
+            format!(
+                "let j=i%{}u;let sum=a[i]+b[j];let value={product};dst[i]=value+bias[i];",
+                width / 4
+            )
+        }
         Op::Unary(act) => match act {
             Activation::Sigmoid => "dst[i]=1.0/(1.0+exp(-a[i]));",
             Activation::Relu => "dst[i]=max(0.0,a[i]);",

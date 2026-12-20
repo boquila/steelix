@@ -155,8 +155,12 @@ pub(super) fn lower<'a>(
     steps: &'a [Step],
     slots: &mut Vec<Slot>,
     schedule: Option<Schedule>,
+    rotated: Vec<(usize, crate::backend::rotary::Layout)>,
 ) -> Vec<Command<'a>> {
     let mut commands: Vec<_> = steps.iter().map(Command::new).collect();
+    for (i, layout) in rotated {
+        commands[i].kernel = Kernel::Rotated(&steps[i], layout);
+    }
     let Some(Schedule {
         first,
         rotary,

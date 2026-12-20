@@ -215,3 +215,182 @@ fn rotation(
         [direct, scaled, first, second, neg, high, low],
     ))
 }
+
+// Projected tokens -> per-head rotation -> optional key transpose -> scalar.
+#[derive(Clone, Copy)]
+pub(crate) struct Layout {
+    pub(crate) heads: usize,
+    pub(crate) transpose: bool,
+    pub(crate) scale: f32,
+}
+
+pub(crate) fn pattern(
+    p: &Plan,
+    i: usize,
+    uses: &[usize],
+    producer: &[Option<usize>],
+) -> Option<(Step, Layout, Vec<usize>)> {
+    let mul = &p.steps[i];
+    let Op::Binary {
+        kind: Binary::Mul,
+        shape,
+        a,
+        b,
+    } = &mul.op
+    else {
+        return None;
+    };
+    let &[scale] = p.slots[mul.src[1]].initial.as_deref()? else {
+        return None;
+    };
+    if !scale.is_finite() || b.iter().any(|&v| v != 0) || !super::attention::contiguous(shape, a, 1)
+    {
+        return None;
+    }
+    let prev = |k: usize| {
+        let id = p.steps[k].src[0];
+        let j = producer[id]?;
+        (j < k && uses[id] == 1 && p.steps[j].len == mul.len).then_some(j)
+    };
+    let last = prev(i)?;
+    let transpose = matches!(p.steps[last].op, Op::Permute { .. });
+    let rot = if transpose { prev(last)? } else { last };
+    let Op::Rotary {
+        width: 64,
+        period,
+        prefix,
+    } = p.steps[rot].op
+    else {
+        return None;
+    };
+    let input = prev(rot)?;
+    let Op::Permute { shape, strides } = &p.steps[input].op else {
+        return None;
+    };
+    let &[batch, heads, tokens, 64] = shape.as_slice() else {
+        return None;
+    };
+    let stride = tokens * 64;
+    if strides.as_slice() != [heads * stride, 64, heads * 64, 1]
+        || batch * heads * stride != mul.len
+        || prefix + period != stride
+        || !prefix.is_multiple_of(64)
+        || period == 0
+    {
+        return None;
+    }
+    let mut chain = vec![input, rot];
+    if transpose {
+        let Op::Permute { shape, strides } = &p.steps[last].op else {
+            return None;
+        };
+        if shape != &[batch * heads, 64, tokens] || strides != &[stride, 1, 64] {
+            return None;
+        }
+        chain.push(last);
+    }
+    let mut step = p.steps[rot].clone();
+    step.src[0] = p.steps[input].src[0];
+    step.dst = mul.dst;
+    Some((
+        step,
+        Layout {
+            heads,
+            transpose,
+            scale,
+        },
+        chain,
+    ))
+}
+
+#[cfg(test)]
+pub(crate) fn head_plan(tokens: usize, prefix: usize, transpose: bool) -> (Plan, Vec<f32>) {
+    use crate::backend::{Activation, Slot};
+    let stride = tokens * 64;
+    let len = 6 * stride;
+    let period = stride - prefix;
+    let values = |n: usize, seed: usize| {
+        (0..n)
+            .map(|i| (i * seed % 113) as f32 * 0.013 - 0.68)
+            .collect::<Vec<_>>()
+    };
+    let mut slots: Vec<_> = (0..9)
+        .map(|_| Slot {
+            size: len,
+            initial: None,
+        })
+        .collect();
+    slots[2] = Slot {
+        size: period,
+        initial: Some(values(period, 5)),
+    };
+    slots[3] = Slot {
+        size: period,
+        initial: Some(values(period, 7)),
+    };
+    slots[4] = Slot {
+        size: 1,
+        initial: Some(vec![0.35355338]),
+    };
+    let mut steps = vec![
+        Step {
+            op: Op::Unary(Activation::Identity),
+            src: vec![0],
+            dst: 1,
+            len,
+        },
+        Step {
+            op: Op::Permute {
+                shape: vec![2, 3, tokens, 64],
+                strides: vec![3 * stride, 64, 192, 1],
+            },
+            src: vec![1],
+            dst: 5,
+            len,
+        },
+        Step {
+            op: Op::Rotary {
+                width: 64,
+                period,
+                prefix,
+            },
+            src: vec![5, 2, 3],
+            dst: 6,
+            len,
+        },
+    ];
+    let (r, c, src) = if transpose {
+        steps.push(Step {
+            op: Op::Permute {
+                shape: vec![6, 64, tokens],
+                strides: vec![stride, 1, 64],
+            },
+            src: vec![6],
+            dst: 7,
+            len,
+        });
+        (64, tokens, 7)
+    } else {
+        (tokens, 64, 6)
+    };
+    steps.push(Step {
+        op: Op::Binary {
+            kind: Binary::Mul,
+            shape: vec![2, 3, r, c],
+            a: vec![3 * stride, stride, c, 1],
+            b: vec![0; 4],
+        },
+        src: vec![src, 4],
+        dst: 8,
+        len,
+    });
+    let p = Plan {
+        slots,
+        steps,
+        input: 0,
+        input_shape: vec![2, tokens, 3, 64],
+        outputs: vec![8],
+        output_shapes: vec![vec![2, 3, r, c]],
+    };
+    (p, values(len, 19))
+}

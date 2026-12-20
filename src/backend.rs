@@ -5,6 +5,8 @@ use crate::{Result, value::Tensor};
 #[cfg(any(target_arch = "x86_64", feature = "wgpu"))]
 pub(crate) mod attention;
 #[cfg(any(target_arch = "x86_64", feature = "wgpu"))]
+pub(crate) mod post;
+#[cfg(any(target_arch = "x86_64", feature = "wgpu"))]
 pub(crate) mod rotary;
 
 pub(crate) const MAX_ELEMENTS: usize = 1 << 28;
@@ -256,14 +258,14 @@ pub enum Op {
     Attention32 {
         tokens: usize,
     },
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", feature = "wgpu"))]
     #[doc(hidden)]
     #[non_exhaustive]
     BiasGelu {
         width: usize,
         kind: Map,
     },
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", feature = "wgpu"))]
     #[doc(hidden)]
     #[non_exhaustive]
     BiasResidual {

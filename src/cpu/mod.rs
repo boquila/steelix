@@ -133,7 +133,7 @@ impl Backend for Cpu {
             attention::fuse_transposed(&mut plan.0);
             rotary::fuse(&mut plan.0);
             crate::backend::attention::fuse(&mut plan.0);
-            post::fuse(&mut plan.0);
+            crate::backend::post::fuse(&mut plan.0);
             fuse_residuals(&mut plan.0);
         }
         // A sole input permutation can read the caller's slice directly.
@@ -877,6 +877,10 @@ pub(crate) fn execute<'a>(op: &Op, src: impl Fn(usize) -> &'a [f32], dst: &mut [
             unsafe {
                 simd::attention(tokens, x, src(1), src(2), src(3)[0], dst);
             }
+        }
+        #[cfg(all(feature = "wgpu", not(target_arch = "x86_64")))]
+        Op::BiasGelu { .. } | Op::BiasResidual { .. } => {
+            unreachable!("only WGPU fuses projection post-ops on this target")
         }
         #[cfg(target_arch = "x86_64")]
         Op::BiasGelu { width, kind } => {

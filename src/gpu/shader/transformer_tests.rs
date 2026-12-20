@@ -81,6 +81,94 @@ fn activation_fusion_preserves_visible_and_shared_convolutions() {
 }
 
 #[test]
+fn rotated_heads_do_not_consume_a_previous_scale() {
+    // The two permutations have identical extents after a reshape. Once
+    // the inner chain has been folded, it must keep its own scale.
+    let (mut p, _) = rotary::head_plan(17, 0, false);
+    p.steps[0].op = p.steps[1].op.clone();
+    let mut second = p.steps.last().unwrap().clone();
+    second.src[0] = second.dst;
+    second.dst = p.slots.len();
+    p.outputs[0] = second.dst;
+    p.slots.push(p.slots[8].clone());
+    p.steps.push(second);
+    let rotated = super::super::heads::fuse(&mut p);
+    assert_eq!(rotated.len(), 1);
+    assert_eq!(rotated[0].0, 1);
+    assert_eq!(p.steps.len(), 3);
+    assert!(matches!(
+        p.steps[2].op,
+        Op::Binary {
+            kind: Binary::Mul,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn rotated_head_shaders_validate() {
+    use super::super::{Kernel, heads, runs};
+    use wgpu::naga::{front::wgsl, valid};
+    for transpose in [false, true] {
+        let (mut p, _) = rotary::head_plan(201, 320, transpose);
+        let mut visible = p.clone();
+        visible.outputs.push(6);
+        assert!(heads::fuse(&mut visible).is_empty());
+        assert_eq!(visible.steps.len(), p.steps.len());
+
+        let rotated = heads::fuse(&mut p);
+        assert_eq!(p.steps.len(), 2);
+        let schedule = runs::schedule(&p);
+        p.reuse();
+        let commands = runs::lower(&p.steps, &mut p.slots, schedule, rotated);
+        let Kernel::Rotated(step, layout) = commands[1].kernel else {
+            panic!("head fusion was lost during lowering")
+        };
+        assert_eq!(layout.transpose, transpose);
+        assert_eq!(step.src[0], commands[0].dst);
+        assert_eq!(step.dst, p.outputs[0]);
+        let (source, grid) = commands[1].kernel.generate();
+        assert_eq!(grid, [6 * 13, 1]);
+        let module =
+            wgsl::parse_str(&source).unwrap_or_else(|e| panic!("{}", e.emit_to_string(&source)));
+        valid::Validator::new(valid::ValidationFlags::all(), valid::Capabilities::empty())
+            .validate(&module)
+            .unwrap();
+    }
+}
+
+#[test]
+#[ignore = "requires a WGPU adapter"]
+fn rotated_heads_on_wgpu() {
+    for (tokens, prefix, transpose) in [
+        (17, 0, false),
+        (17, 320, false),
+        (9, 64, true),
+        (201, 320, true),
+    ] {
+        let (p, x) = rotary::head_plan(tokens, prefix, transpose);
+        let shape = p.output_shapes[0].clone();
+        let eval = |mut exec: Box<dyn Executable>| {
+            let mut out = Tensor {
+                name: "out".into(),
+                shape: shape.clone(),
+                data: vec![f32::NAN; x.len()],
+            };
+            exec.run(&x, std::slice::from_mut(&mut out)).unwrap();
+            out.data
+        };
+        let expected = eval(crate::cpu::Cpu { threads: 2 }.compile(&p).unwrap());
+        let actual = eval(Wgpu.compile_imported(ImportedPlan(p)).unwrap());
+        for (i, (a, b)) in actual.into_iter().zip(expected).enumerate() {
+            assert!(
+                (a - b).abs() <= 2e-5 * (1. + b.abs()),
+                "index {i}: got {a}, expected {b}"
+            );
+        }
+    }
+}
+
+#[test]
 #[ignore = "requires a WGPU adapter"]
 fn convolution_activation_paths_on_wgpu() {
     // Scalar, flat vector, four pixels, shared tile, pooled projection.
@@ -159,6 +247,38 @@ fn transformer_shaders_validate() {
             136,
         ),
         (Op::Map(Map::TanhGelu), 1, 18),
+        (
+            Op::BiasGelu {
+                width: 384,
+                kind: Map::Gelu,
+            },
+            2,
+            804 * 384,
+        ),
+        (
+            Op::BiasGelu {
+                width: 384,
+                kind: Map::ErfGelu,
+            },
+            2,
+            804 * 384,
+        ),
+        (
+            Op::BiasResidual {
+                width: 384,
+                scaled: false,
+            },
+            3,
+            804 * 384,
+        ),
+        (
+            Op::BiasResidual {
+                width: 384,
+                scaled: true,
+            },
+            4,
+            804 * 384,
+        ),
         (Op::CumSum { width: 3, inner: 2 }, 1, 18),
         (Op::Conv(narrow_case(64, 32, 3)), 3, 2 * 13 * 11 * 32),
         (Op::Conv(narrow_case(512, 16, 1)), 3, 2 * 13 * 11 * 16),
@@ -281,6 +401,43 @@ fn projection_upload_spans_two_pages_on_wgpu() {
         Op::MatMul { m: 1, k, n },
         &[&vec![1.; k], &weights],
         &expected,
+    );
+}
+
+#[test]
+#[ignore = "requires a WGPU adapter"]
+fn projection_bias_and_skip_on_wgpu() {
+    let values = |n: usize, seed: usize| {
+        (0..n)
+            .map(|i| (i * seed % 97) as f32 / 32. - 1.5)
+            .collect::<Vec<_>>()
+    };
+    let x = values(96, 7);
+    let bias = values(32, 11);
+    let scale = values(32, 17);
+    let skip = values(96, 23);
+    let mut activated = vec![0.; 96];
+    let mut residual = vec![0.; 96];
+    for (i, &v) in x.iter().enumerate() {
+        let y = v + bias[i % 32];
+        activated[i] = 0.5 * y * (1. + libm::erff(y * std::f32::consts::FRAC_1_SQRT_2));
+        residual[i] = y * scale[i % 32] + skip[i];
+    }
+    check(
+        Op::BiasGelu {
+            width: 32,
+            kind: Map::Gelu,
+        },
+        &[&x, &bias],
+        &activated,
+    );
+    check(
+        Op::BiasResidual {
+            width: 32,
+            scaled: true,
+        },
+        &[&x, &bias, &skip, &scale],
+        &residual,
     );
 }
 
@@ -794,7 +951,7 @@ fn row_compaction_guards_and_shaders() {
     let count = |mut p: Plan| {
         let schedule = runs::schedule(&p);
         p.reuse();
-        runs::lower(&p.steps, &mut p.slots, schedule)
+        runs::lower(&p.steps, &mut p.slots, schedule, Vec::new())
             .iter()
             .filter(|s| matches!(s.kernel, Kernel::Compact(_)))
             .count()
@@ -805,7 +962,7 @@ fn row_compaction_guards_and_shaders() {
     p.reuse();
     let storage = |p: &Plan| p.slots.iter().map(|s| s.size).sum::<usize>();
     let original = storage(&p);
-    let commands = runs::lower(&p.steps, &mut p.slots, schedule);
+    let commands = runs::lower(&p.steps, &mut p.slots, schedule, Vec::new());
     assert_eq!(storage(&p), original + 2 * 384 + 2);
     for s in &commands {
         let (source, _) = s.kernel.generate();

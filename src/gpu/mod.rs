@@ -1,6 +1,7 @@
 //! Native WebGPU. Build all pipelines, bind groups and storage at load time.
 //! Submit one compute pass and one contiguous host readback per run.
 mod attention;
+mod heads;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 mod replay;
 mod runs;
@@ -23,6 +24,7 @@ struct Command<'a> {
 enum Kernel<'a> {
     Standard(&'a Step),
     Compact(&'a Step),
+    Rotated(&'a Step, rotary::Layout),
     RowStarts {
         rows: usize,
         tokens: usize,
@@ -106,12 +108,16 @@ impl Backend for Wgpu {
         crate::backend::attention::fuse(&mut plan.0);
         crate::backend::attention::fuse_transposed(&mut plan.0);
         fuse_activations(&mut plan.0);
+        crate::backend::post::fuse(&mut plan.0);
         // Prove row equivalence while every value still has a unique slot.
         // Resolve its bindings only after the arena assigns physical slots.
+        // The layout annotations use final step indices. Slot reuse
+        // changes bindings but preserves step order.
+        let rotated = heads::fuse(&mut plan.0);
         let schedule = runs::schedule(&plan.0);
         let mut plan = plan.finish()?;
         let steps = std::mem::take(&mut plan.steps);
-        let commands = runs::lower(&steps, &mut plan.slots, schedule);
+        let commands = runs::lower(&steps, &mut plan.slots, schedule, rotated);
         let (adapter, device, queue) = Self::open()?;
         #[cfg(any(target_os = "linux", target_os = "windows"))]
         let info = adapter.get_info();

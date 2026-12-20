@@ -1204,10 +1204,10 @@ fn explicit_gelu_keeps_division_and_rounding_order() {
     assert_ne!(run(false, 0.25), run(false, 0.5));
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", feature = "wgpu"))]
 #[test]
 fn projection_post_ops_preserve_rounding_and_visible_outputs() {
-    use crate::{backend::Op, cpu::post};
+    use crate::backend::{Op, post};
     let data: Vec<_> = (0..256).map(|i| (i as f32 - 125.) / 67.).collect();
     let weights: Vec<_> = (0..1024).map(|i| (i % 7) as f32 / 11. - 0.3).collect();
     let run = |tail: &[Node], bias_first: bool, observe: Option<&str>| {
