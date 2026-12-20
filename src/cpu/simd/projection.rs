@@ -90,6 +90,104 @@ unsafe fn strip<const R: usize>(
     }
 }
 
+// A pair of existing 32-column panels forms one 64-column output band.
+// Use six query rows so all 24 accumulators and four weight vectors can
+// stay in registers. A depth of 128 touches 32 KiB of paired weights.
+#[target_feature(enable = "avx512f")]
+pub(super) unsafe fn paired(
+    m: usize,
+    k: usize,
+    n: usize,
+    x: &[f32],
+    weights: &[f32],
+    dst: &mut [f32],
+) {
+    const DEPTH: usize = 128;
+    let out = Output(dst.as_mut_ptr());
+    weights
+        .par_chunks_exact(k * 64)
+        .enumerate()
+        .for_each(|(index, w)| {
+            let col = index * 64;
+            // Bound the span of partial results and the number of active pages.
+            for start in (0..m).step_by(96) {
+                let last = (start + 96).min(m);
+                let full = start + (last - start) / 6 * 6;
+                for base in (0..k).step_by(DEPTH) {
+                    let end = (base + DEPTH).min(k);
+                    // SAFETY: this task owns 64 real columns in every row.
+                    // Each reduction strip is wholly contained in both panels
+                    // and its partial results are private to the same worker.
+                    unsafe {
+                        for i in (start..full).step_by(6) {
+                            pair::<6>(
+                                x.as_ptr().add(i * k),
+                                w.as_ptr(),
+                                out.ptr().add(i * n + col),
+                                k,
+                                n,
+                                base..end,
+                            );
+                        }
+                        for i in full..last {
+                            pair::<1>(
+                                x.as_ptr().add(i * k),
+                                w.as_ptr(),
+                                out.ptr().add(i * n + col),
+                                k,
+                                n,
+                                base..end,
+                            );
+                        }
+                    }
+                }
+            }
+        });
+}
+
+#[inline]
+#[target_feature(enable = "avx512f")]
+unsafe fn pair<const R: usize>(
+    x: *const f32,
+    w: *const f32,
+    dst: *mut f32,
+    k: usize,
+    n: usize,
+    range: std::ops::Range<usize>,
+) {
+    let mut acc = [[_mm512_setzero_ps(); 4]; R];
+    // SAFETY: paired supplies R full rows and two adjacent k-by-32 panels.
+    unsafe {
+        if range.start != 0 {
+            for (r, row) in acc.iter_mut().enumerate() {
+                for (j, a) in row.iter_mut().enumerate() {
+                    *a = _mm512_loadu_ps(dst.add(r * n + j * 16));
+                }
+            }
+        }
+        let hi = w.add(k * 32);
+        for t in range {
+            let values = [
+                _mm512_loadu_ps(w.add(t * 32)),
+                _mm512_loadu_ps(w.add(t * 32 + 16)),
+                _mm512_loadu_ps(hi.add(t * 32)),
+                _mm512_loadu_ps(hi.add(t * 32 + 16)),
+            ];
+            for (r, row) in acc.iter_mut().enumerate() {
+                let v = _mm512_set1_ps(*x.add(r * k + t));
+                for j in 0..4 {
+                    row[j] = _mm512_fmadd_ps(v, values[j], row[j]);
+                }
+            }
+        }
+        for (r, row) in acc.iter().enumerate() {
+            for (j, &a) in row.iter().enumerate() {
+                _mm512_storeu_ps(dst.add(r * n + j * 16), a);
+            }
+        }
+    }
+}
+
 // A constant projection maps identical input rows to identical output rows.
 // Compare each complete eight-row tile against itself shifted by one row.
 // A match means all eight rows equal the preceding row, bit for bit.
@@ -242,6 +340,38 @@ fn strips_match_unblocked_panels_for_full_and_partial_rows() {
             assert_eq!(actual, reference);
             actual.fill(f32::NAN);
             linear::<false, 4>(m, k, n, &x, &w, &mut actual);
+        }
+        assert_eq!(actual, reference);
+    }
+}
+
+#[test]
+fn paired_panels_keep_k_order_and_all_row_tails() {
+    if !is_x86_feature_detected!("avx512f") {
+        return;
+    }
+    let values = |length: usize| {
+        (0..length)
+            .map(|i| (i % 107) as f32 * 0.017 - 0.86)
+            .collect::<Vec<_>>()
+    };
+    for (m, k, n) in [
+        (1, 127, 64),
+        (6, 128, 64),
+        (13, 129, 128),
+        (20, 257, 192),
+        (27, 411, 256),
+        (100, 511, 128),
+        (197, 257, 192),
+    ] {
+        let x = values((m + 3) * k);
+        let weights = values(k * n);
+        let mut reference = vec![0.; m * n];
+        let mut actual = vec![f32::NAN; m * n];
+        // SAFETY: all rows and both halves of each weight pair are present.
+        unsafe {
+            blocked::<1>(m, k, n, &x, &weights, &mut reference);
+            paired(m, k, n, &x, &weights, &mut actual);
         }
         assert_eq!(actual, reference);
     }

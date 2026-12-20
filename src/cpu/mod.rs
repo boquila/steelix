@@ -267,7 +267,14 @@ impl Cpu {
                     pool.install(|| pack::projection(weights, k, n, capacity));
                     // Cache one strip of activations and weights per worker.
                     // Larger row counts need more traffic to reload partial sums.
-                    let panels = if (128..512).contains(&m) && k >= 768 && n.is_multiple_of(256) {
+                    let panels = if m >= 384
+                        && k >= 768
+                        && n >= 512
+                        && n.is_multiple_of(64 * pool.current_num_threads())
+                    {
+                        // Each worker owns a whole number of paired panels.
+                        2
+                    } else if (128..512).contains(&m) && k >= 768 && n.is_multiple_of(256) {
                         if k >= 1024 && n.is_multiple_of(1024) {
                             4
                         } else {
@@ -587,6 +594,7 @@ impl Executable for Runner {
                                 };
                                 match panels {
                                     4 => simd::linear::<false, 4>(m, k, n, src(0), src(1), target),
+                                    2 => simd::linear::<false, 2>(m, k, n, src(0), src(1), target),
                                     1 => simd::linear::<false, 1>(m, k, n, src(0), src(1), target),
                                     _ => simd::linear::<false, 0>(m, k, n, src(0), src(1), target),
                                 }

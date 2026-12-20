@@ -568,7 +568,11 @@ pub(super) fn linear<const MAX: bool, const PANELS: usize>(
         assert!(!MAX && n.is_multiple_of(PANELS * 32));
         // SAFETY: the checks above guarantee complete panels and output storage.
         unsafe {
-            projection::blocked::<PANELS>(m, k, n, x, weights, dst);
+            if PANELS == 2 {
+                projection::paired(m, k, n, x, weights, dst);
+            } else {
+                projection::blocked::<PANELS>(m, k, n, x, weights, dst);
+            }
         }
         return;
     }
