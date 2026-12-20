@@ -1,5 +1,6 @@
 use crate::{Result, backend::*, value::Tensor};
 use rayon::prelude::*;
+mod dispatch;
 #[cfg(target_arch = "x86_64")]
 mod heads;
 mod ops;
@@ -62,7 +63,7 @@ enum Entry {
     Planar(Box<simd::stem::Planar>),
 }
 struct Runner {
-    pool: rayon::ThreadPool,
+    pool: dispatch::Dispatch,
     slots: Vec<Vec<f32>>,
     steps: Vec<Step>,
     kernels: Vec<Kernel>,
@@ -366,7 +367,7 @@ impl Cpu {
             .map(|s| s.initial.unwrap_or_else(|| vec![0.; s.size]))
             .collect();
         Ok(Box::new(Runner {
-            pool,
+            pool: dispatch::Dispatch::new(pool),
             slots,
             steps: p.steps,
             kernels,
@@ -379,16 +380,49 @@ impl Cpu {
         }))
     }
 }
+// A kernel can unwind while the output vectors serve as temporary slots.
+// Track only the completed swaps so even a failed binding is reversible.
+struct OutputBuffers<'a> {
+    slots: &'a mut [Vec<f32>],
+    outputs: &'a mut [Tensor],
+    bound: &'a [(usize, usize)],
+}
+
+impl<'a> OutputBuffers<'a> {
+    fn bind(
+        slots: &'a mut [Vec<f32>],
+        outputs: &'a mut [Tensor],
+        pairs: &'a [(usize, usize)],
+    ) -> Self {
+        let mut buffers = Self {
+            slots,
+            outputs,
+            bound: &[],
+        };
+        for (k, &(i, id)) in pairs.iter().enumerate() {
+            std::mem::swap(&mut buffers.slots[id], &mut buffers.outputs[i].data);
+            buffers.bound = &pairs[..=k];
+        }
+        buffers
+    }
+}
+
+impl Drop for OutputBuffers<'_> {
+    fn drop(&mut self) {
+        for &(i, id) in self.bound.iter().rev() {
+            std::mem::swap(&mut self.slots[id], &mut self.outputs[i].data);
+        }
+    }
+}
+
 impl Executable for Runner {
     fn device_name(&self) -> &str {
         "CPU"
     }
     fn run(&mut self, input: &[f32], outputs: &mut [Tensor]) -> Result<()> {
-        self.pool.install(|| {
-            for &(i, id) in &self.bound {
-                std::mem::swap(&mut self.slots[id], &mut outputs[i].data);
-            }
-            let target = &mut self.slots[self.input];
+        self.pool.infer(|| {
+            let buffers = OutputBuffers::bind(&mut self.slots, outputs, &self.bound);
+            let target = &mut buffers.slots[self.input];
             match &self.input_transform {
                 Entry::Copy => copy(&mut target[..input.len()], input),
                 Entry::Permute(op) => execute(op, |_| input, &mut target[..input.len()]),
@@ -396,7 +430,7 @@ impl Executable for Runner {
                 Entry::Planar(filter) => unsafe { filter.run(input, target, &mut self.scratch) },
             }
             for (s, &_kernel) in self.steps.iter().zip(&self.kernels) {
-                let (left, right) = self.slots.split_at_mut(s.dst);
+                let (left, right) = buffers.slots.split_at_mut(s.dst);
                 let (dst, right) = right.split_first_mut().unwrap();
                 let src = |i: usize| -> &[f32] {
                     let j = s.src[i];
@@ -511,12 +545,9 @@ impl Executable for Runner {
                 execute(&s.op, src, &mut dst[..s.len]);
             }
             for &(i, id) in &self.copied {
-                let out = &mut outputs[i].data;
+                let out = &mut buffers.outputs[i].data;
                 let n = out.len();
-                copy(out, &self.slots[id][..n]);
-            }
-            for &(i, id) in &self.bound {
-                std::mem::swap(&mut self.slots[id], &mut outputs[i].data);
+                copy(out, &buffers.slots[id][..n]);
             }
         });
         Ok(())
@@ -1025,4 +1056,24 @@ fn broadcast(
                 _ => out.fill(f(x[0], y[0])),
             }
         });
+}
+
+#[test]
+fn output_bindings_reverse_on_unwind() {
+    let mut slots = vec![vec![1.], vec![2.]];
+    let mut tensors = [Tensor {
+        name: String::new(),
+        shape: vec![1],
+        data: vec![3.],
+    }];
+    for pairs in [&[(0, 1)][..], &[(0, 1), (1, 0)]] {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let buffers = OutputBuffers::bind(&mut slots, &mut tensors, pairs);
+            assert_eq!(buffers.slots[1], [3.]);
+            panic!("simulated kernel failure");
+        }));
+        assert!(result.is_err());
+        assert_eq!(slots, [vec![1.], vec![2.]]);
+        assert_eq!(tensors[0].as_slice(), [3.]);
+    }
 }
