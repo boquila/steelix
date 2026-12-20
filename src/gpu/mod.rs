@@ -1,6 +1,7 @@
 //! Native WebGPU. Build all pipelines, bind groups and storage at load time.
 //! Submit one compute pass and one contiguous host readback per run.
 mod attention;
+mod gate;
 mod heads;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 mod replay;
@@ -23,8 +24,9 @@ struct Command<'a> {
 
 enum Kernel<'a> {
     Standard(&'a Step),
+    Gated(&'a Conv, usize),
     Compact(&'a Step),
-    Rotated(&'a Step, rotary::Layout),
+    Rotated(&'a Step, heads::Transform),
     RowStarts {
         rows: usize,
         tokens: usize,
@@ -108,6 +110,7 @@ impl Backend for Wgpu {
         crate::backend::attention::fuse(&mut plan.0);
         crate::backend::attention::fuse_transposed(&mut plan.0);
         fuse_activations(&mut plan.0);
+        gate::fuse(&mut plan.0);
         crate::backend::post::fuse(&mut plan.0);
         // Prove row equivalence while every value still has a unique slot.
         // Resolve its bindings only after the arena assigns physical slots.
@@ -229,7 +232,7 @@ impl Wgpu {
         let mut steps = Vec::new();
         let mut cache = HashMap::new();
         for s in commands {
-            let (source, grid) = s.kernel.generate();
+            let (source, grid) = s.kernel.program();
             ensure!(
                 grid.iter()
                     .all(|&d| d > 0 && d <= limits.max_compute_workgroups_per_dimension),
@@ -240,14 +243,17 @@ impl Wgpu {
             } else {
                 let module = device.create_shader_module(w::ShaderModuleDescriptor {
                     label: None,
-                    source: w::ShaderSource::Wgsl(source.as_str().into()),
+                    source: w::ShaderSource::Wgsl(source.text.as_str().into()),
                 });
                 let pipeline = device.create_compute_pipeline(&w::ComputePipelineDescriptor {
                     label: None,
                     layout: None,
                     module: &module,
                     entry_point: Some("main"),
-                    compilation_options: Default::default(),
+                    compilation_options: w::PipelineCompilationOptions {
+                        zero_initialize_workgroup_memory: source.clear_workgroup,
+                        ..Default::default()
+                    },
                     cache: None,
                 });
                 cache.insert(source, pipeline.clone());

@@ -13,6 +13,25 @@ pub(super) fn tiled(
     conv: Option<Conv>,
     maximum: bool,
 ) -> Option<(String, [u32; 2])> {
+    panels(m, k, n, len, conv, maximum, 0)
+}
+
+pub(super) fn gated(c: Conv, inputs: usize) -> (String, [u32; 2]) {
+    let [batch, h, w, k] = c.input;
+    let n = c.output[3];
+    let m = batch * h * w;
+    panels(m, k, n, m * n, Some(c), false, inputs).expect("gate fusion checked the pointwise grid")
+}
+
+fn panels(
+    m: usize,
+    k: usize,
+    n: usize,
+    len: usize,
+    conv: Option<Conv>,
+    maximum: bool,
+    gate_inputs: usize,
+) -> Option<(String, [u32; 2])> {
     // For narrow convolution outputs, let a group cover exactly one
     // output row's channels. Fewer invocations cooperatively stage A.
     let narrow =
@@ -54,6 +73,9 @@ pub(super) fn tiled(
     let lanes = height * tw;
     let left_len = tile * 4;
     let right_len = 16 * tw;
+    // No implicit workgroup clear. Lanes write complete, consecutive
+    // sections of both arrays, including at the clamped matrix edges.
+    assert!(left_len % lanes == 0 && right_len % lanes == 0);
     let blocks = m.div_ceil(tile);
     let gx = n.div_ceil(64);
     let gy = blocks * (len / m / n);
@@ -82,9 +104,30 @@ pub(super) fn tiled(
     } else {
         ("", 2, "vec4<f32>(0.0)")
     };
+    let (gate_decl, residual_decl, destination) = if gate_inputs > 0 {
+        let residual = if gate_inputs == 5 {
+            "@group(0) @binding(4) var<storage,read> skip:array<vec4<f32>>;"
+        } else {
+            ""
+        };
+        (
+            "@group(0) @binding(3) var<storage,read> scale:array<vec4<f32>>;",
+            residual,
+            gate_inputs,
+        )
+    } else {
+        ("", "", destination)
+    };
     let mut input_type = "vec4<f32>";
     let mut gather = String::new();
-    let read = if let Some(c) = patch {
+    let read = if gate_inputs > 0 {
+        let c = conv.unwrap();
+        let pixels = c.input[1] * c.input[2];
+        format!(
+            "let factor=scale[(row/{pixels}u)*{depth}u+col];
+            return a[row*{depth}u+col]*factor;"
+        )
+    } else if let Some(c) = patch {
         let [kh, kw] = c.kernel;
         let ow = c.output[2];
         let span = kw * c.input[3];
@@ -166,7 +209,7 @@ pub(super) fn tiled(
     let mut code = format!("
             @group(0) @binding(0) var<storage,read> a:array<{input_type}>;
             @group(0) @binding(1) var<storage,read> b:array<vec4<f32>>;
-            {bias_decl}
+            {bias_decl}{gate_decl}{residual_decl}
             @group(0) @binding({destination}) var<storage,read_write> dst:array<vec4<f32>>;
             {gather}
             fn load(row:u32,col:u32)->vec4<f32>{{{read}}}
@@ -245,9 +288,10 @@ pub(super) fn tiled(
             if let Some(c) = conv {
                 activate(&mut code, &format!("z{r}"), "vec4<f32>", c.activation);
             }
+            let add = if gate_inputs == 5 { "+skip[o]" } else { "" };
             write!(
                 code,
-                "let r{r}=start+l.y+{}u;if(r{r}<{m}u){{dst[(batch*{m}u+r{r})*{cols}u+j]=z{r};}}",
+                "let r{r}=start+l.y+{}u;if(r{r}<{m}u){{let o=(batch*{m}u+r{r})*{cols}u+j;dst[o]=z{r}{add};}}",
                 r * height
             )
             .unwrap();
@@ -349,6 +393,9 @@ pub(super) fn projection(
     let tw = tn / 4;
     let lanes = th * tw;
     let rows = tm / th;
+    // Every lane initializes the same number of entries before any reads.
+    // On the compact path lane zero publishes the count with a uniform
+    // load before any whole workgroup can return.
     assert_eq!(tm * tk % (4 * lanes), 0);
     assert_eq!(tn * tk % (4 * lanes), 0);
     let step = tk / 4;

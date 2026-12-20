@@ -288,9 +288,13 @@ pub(super) fn compile(
 }
 
 impl Replay {
-    fn pipeline(d: &ash::Device, layout: vk::PipelineLayout, source: &str) -> Result<vk::Pipeline> {
+    fn pipeline(
+        d: &ash::Device,
+        layout: vk::PipelineLayout,
+        source: &super::shader::Source,
+    ) -> Result<vk::Pipeline> {
         use naga::{back::spv, valid};
-        let module = naga::front::wgsl::parse_str(source)?;
+        let module = naga::front::wgsl::parse_str(&source.text)?;
         let info =
             valid::Validator::new(valid::ValidationFlags::all(), valid::Capabilities::empty())
                 .validate(&module)?;
@@ -298,6 +302,11 @@ impl Replay {
             &module,
             &info,
             &spv::Options {
+                zero_initialize_workgroup_memory: if source.clear_workgroup {
+                    spv::ZeroInitializeWorkgroupMemoryMode::Polyfill
+                } else {
+                    spv::ZeroInitializeWorkgroupMemoryMode::None
+                },
                 bounds_check_policies: naga::proc::BoundsCheckPolicies {
                     index: naga::proc::BoundsCheckPolicy::Restrict,
                     buffer: naga::proc::BoundsCheckPolicy::Restrict,
@@ -433,7 +442,7 @@ impl Replay {
                         && !step.src.contains(&step.dst),
                     "invalid shader arguments"
                 );
-                let (source, grid) = step.kernel.generate();
+                let (source, grid) = step.kernel.program();
                 ensure!(
                     grid.iter().all(|n| (1..=65535).contains(n)),
                     "invalid Vulkan grid"
@@ -447,14 +456,14 @@ impl Replay {
             // different worker encounters a shader error.
             use rayon::prelude::*;
             let layout = self.pipeline_layout;
-            let mut sources = vec![""; cache.len()];
-            for (text, &i) in &cache {
-                sources[i] = text;
+            let mut sources = vec![None; cache.len()];
+            for (source, &i) in &cache {
+                sources[i] = Some(source);
             }
             self.pipelines.resize(sources.len(), vk::Pipeline::null());
             self.pipelines.par_iter_mut().zip(sources).try_for_each(
                 |(handle, source)| -> Result<()> {
-                    *handle = Self::pipeline(d, layout, source)?;
+                    *handle = Self::pipeline(d, layout, source.unwrap())?;
                     Ok(())
                 },
             )?;

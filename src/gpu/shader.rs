@@ -49,11 +49,53 @@ fn vector_operand(
     Some(("vec4<f32>", format!("{name}[i]")))
 }
 
+/// Workgroup initialization is a property of the generated program.
+/// It is part of both pipeline cache keys.
+#[derive(PartialEq, Eq, Hash)]
+pub(super) struct Source {
+    pub(super) text: String,
+    pub(super) clear_workgroup: bool,
+}
+type Program = (Source, [u32; 2]);
+
+fn cleared((text, grid): (String, [u32; 2])) -> Program {
+    (
+        Source {
+            text,
+            clear_workgroup: true,
+        },
+        grid,
+    )
+}
+
+// The matrix generators write every shared tile before their first
+// barrier. Keep the default clear for all other generated programs.
+fn staged((text, grid): (String, [u32; 2])) -> Program {
+    (
+        Source {
+            text,
+            clear_workgroup: false,
+        },
+        grid,
+    )
+}
+
 impl super::Kernel<'_> {
+    #[cfg(test)]
     pub(super) fn generate(&self) -> (String, [u32; 2]) {
-        match *self {
-            Self::Standard(s) => generate(s),
-            Self::Rotated(s, layout) => super::heads::shader(s, layout),
+        let (source, grid) = self.program();
+        (source.text, grid)
+    }
+    pub(super) fn program(&self) -> Program {
+        let plain = match *self {
+            Self::Standard(s) => return standard(s),
+            Self::Gated(c, inputs) => return staged(matmul::gated(*c, inputs)),
+            Self::Rotated(s, super::heads::Transform::Permuted(layout)) => {
+                super::heads::shader(s, layout)
+            }
+            Self::Rotated(s, super::heads::Transform::Normalized { epsilon }) => {
+                super::heads::normalize(s, epsilon)
+            }
             Self::RowStarts {
                 rows,
                 tokens,
@@ -62,7 +104,9 @@ impl super::Kernel<'_> {
             } => super::runs::starts(rows, tokens, heads, hidden),
             Self::RowIndex { rows } => super::runs::index(rows),
             Self::Compact(s) => match s.op {
-                Op::MatMul { m, k, n } => matmul::projection(m, k, n, s.len, false, true).unwrap(),
+                Op::MatMul { m, k, n } => {
+                    return staged(matmul::projection(m, k, n, s.len, false, true).unwrap());
+                }
                 Op::MultiHeadAttention {
                     batch,
                     tokens,
@@ -73,16 +117,22 @@ impl super::Kernel<'_> {
                 } => transformer::attention(batch, tokens, heads, kv_heads, width, scale, true),
                 _ => unreachable!("only projection and attention use the row map"),
             },
-        }
+        };
+        cleared(plain)
     }
 }
 
+#[cfg(test)]
 pub(super) fn generate(s: &Step) -> (String, [u32; 2]) {
+    super::Kernel::Standard(s).generate()
+}
+
+fn standard(s: &Step) -> Program {
     if let Some(reduce) = reduction::parallel(s) {
-        return reduce;
+        return cleared(reduce);
     }
     if let Op::RmsNorm { width, epsilon } = s.op {
-        return transformer::rms(width, epsilon, s.len);
+        return cleared(transformer::rms(width, epsilon, s.len));
     }
     if let Op::MultiHeadAttention {
         batch,
@@ -93,13 +143,15 @@ pub(super) fn generate(s: &Step) -> (String, [u32; 2]) {
         scale,
     } = s.op
     {
-        return transformer::attention(batch, tokens, heads, kv_heads, width, scale, false);
+        return cleared(transformer::attention(
+            batch, tokens, heads, kv_heads, width, scale, false,
+        ));
     }
     if let Op::Attention32 { tokens } = s.op {
-        return attention32::shader(tokens, s.len);
+        return cleared(attention32::shader(tokens, s.len));
     }
     if let Op::Attention64 { tokens, scale } = s.op {
-        return super::attention::shader(tokens, scale, s.len);
+        return cleared(super::attention::shader(tokens, scale, s.len));
     }
     if let Op::MatMul { m, k, n } = s.op
         && m >= 32
@@ -107,17 +159,17 @@ pub(super) fn generate(s: &Step) -> (String, [u32; 2]) {
         && n >= 32
         && (!k.is_multiple_of(16) || !n.is_multiple_of(4))
     {
-        return matmul::heads(m, k, n, s.len);
+        return cleared(matmul::heads(m, k, n, s.len));
     }
     if let Op::MaxProjection { rows: 64, k, n } = s.op
         && let Some(dispatch) = matmul::tiled(s.len / n * 64, k, n, s.len * 64, None, true)
     {
-        return dispatch;
+        return staged(dispatch);
     }
     if let Op::MatMul { m, k, n } = s.op
         && let Some(dispatch) = matmul::tiled(m, k, n, s.len, None, false)
     {
-        return dispatch;
+        return staged(dispatch);
     }
     if let Op::Conv(c) = s.op
         && c.groups == 1
@@ -131,7 +183,7 @@ pub(super) fn generate(s: &Step) -> (String, [u32; 2]) {
         && (8..=256).contains(&c.output[3])
         && c.output[3].is_multiple_of(4)
     {
-        return matmul::project(c);
+        return cleared(matmul::project(c));
     }
     // A dense convolution multiplies a matrix of pixel neighborhoods
     // by a shared weight matrix. Load the neighborhoods directly in WGSL.
@@ -146,7 +198,7 @@ pub(super) fn generate(s: &Step) -> (String, [u32; 2]) {
             false,
         )
     {
-        return dispatch;
+        return staged(dispatch);
     }
     let mut count = s.len;
     let mut types = vec!["f32"; s.src.len() + 1];
@@ -555,7 +607,7 @@ pub(super) fn generate(s: &Step) -> (String, [u32; 2]) {
         && s.len / k <= 65_535
     {
         code.push_str(&ops::wide_topk(width, k));
-        return (code, [(s.len / k) as u32, 1]);
+        return cleared((code, [(s.len / k) as u32, 1]));
     }
     if let Some((width, epsilon)) = match s.op {
         Op::Softmax { axis, inner: 1 } if axis >= 128 => Some((axis, None)),
@@ -565,11 +617,11 @@ pub(super) fn generate(s: &Step) -> (String, [u32; 2]) {
         let rows = s.len / width;
         let gx = rows.min(65535);
         code.push_str(&ops::row_reduction(width, epsilon, rows, gx));
-        return (code, [gx as u32, rows.div_ceil(gx) as u32]);
+        return cleared((code, [gx as u32, rows.div_ceil(gx) as u32]));
     }
     if matches!(s.op, Op::Fourier { .. }) {
         code.push_str(&body);
-        return (code, [count as u32, 1]);
+        return cleared((code, [count as u32, 1]));
     }
     let blocks = count.div_ceil(128);
     let gx = blocks.min(65535);
@@ -583,7 +635,7 @@ pub(super) fn generate(s: &Step) -> (String, [u32; 2]) {
         gx * 128
     )
     .unwrap();
-    (code, [gx as u32, gy as u32])
+    cleared((code, [gx as u32, gy as u32]))
 }
 
 // Reuse the standalone unary formulas at the final convolution store.

@@ -121,7 +121,7 @@ fn rotated_head_shaders_validate() {
         let schedule = runs::schedule(&p);
         p.reuse();
         let commands = runs::lower(&p.steps, &mut p.slots, schedule, rotated);
-        let Kernel::Rotated(step, layout) = commands[1].kernel else {
+        let Kernel::Rotated(step, heads::Transform::Permuted(layout)) = commands[1].kernel else {
             panic!("head fusion was lost during lowering")
         };
         assert_eq!(layout.transpose, transpose);
@@ -844,6 +844,203 @@ fn short_projection_tiles_do_not_cross_batch_edges() {
     check(Op::MatMul { m, k, n }, &[&x, &w], &expected);
 }
 
+fn channel_gate_plan(k: usize, n: usize, residual: bool, flat: bool) -> Plan {
+    let (b, h, w) = (3, 5, 7);
+    let rows = b * h * w;
+    let empty = |size| Slot {
+        size,
+        initial: None,
+    };
+    let constant = |size, seed: usize| Slot {
+        size,
+        initial: Some(
+            (0..size)
+                .map(|i| ((i * seed + i / 7) % 31) as f32 / 64. - 0.125)
+                .collect(),
+        ),
+    };
+    let (shape, a, scale) = if flat {
+        (vec![b, h * w, k], vec![h * w * k, k, 1], vec![k, 0, 1])
+    } else {
+        (
+            vec![b, h, w, k],
+            vec![h * w * k, w * k, k, 1],
+            vec![k, 0, 0, 1],
+        )
+    };
+    let mut steps = vec![
+        Step {
+            op: Op::Binary {
+                kind: Binary::Mul,
+                shape,
+                a,
+                b: scale,
+            },
+            src: vec![0, 1],
+            dst: 2,
+            len: rows * k,
+        },
+        Step {
+            op: Op::Conv(Conv {
+                input: [b, h, w, k],
+                output: [b, h, w, n],
+                kernel: [1, 1],
+                stride: [1, 1],
+                pad: [0, 0],
+                groups: 1,
+                activation: Activation::Identity,
+            }),
+            src: vec![2, 3, 4],
+            dst: 5,
+            len: rows * n,
+        },
+    ];
+    if residual {
+        steps.push(Step {
+            op: Op::Binary {
+                kind: Binary::Add,
+                shape: vec![rows, n],
+                a: vec![n, 1],
+                b: vec![n, 1],
+            },
+            src: vec![5, 6],
+            dst: 7,
+            len: rows * n,
+        });
+    }
+    Plan {
+        input: 0,
+        input_shape: vec![b, h, w, k],
+        outputs: vec![if residual { 7 } else { 5 }],
+        output_shapes: vec![vec![b, h, w, n]],
+        slots: vec![
+            empty(rows * k),
+            constant(b * k, 17),
+            empty(rows * k),
+            constant(k * n, 11),
+            constant(n, 5),
+            empty(rows * n),
+            constant(rows * n, 3),
+            empty(rows * n),
+        ],
+        steps,
+    }
+}
+
+#[test]
+fn channel_gate_respects_observers_and_layout() {
+    use super::super::gate;
+    let p = channel_gate_plan(144, 32, true, false);
+    for id in [2, 5] {
+        let mut visible = p.clone();
+        visible.outputs.push(id);
+        visible.output_shapes.push(vec![visible.slots[id].size]);
+        gate::fuse(&mut visible);
+        assert!(visible.steps.iter().any(|s| s.dst == id));
+        assert_eq!(visible.steps.len(), if id == 2 { 3 } else { 2 });
+    }
+    let mut shared = p.clone();
+    shared.slots.push(shared.slots[2].clone());
+    shared.steps.push(Step {
+        op: Op::Unary(Activation::Relu),
+        src: vec![2],
+        dst: 8,
+        len: shared.slots[2].size,
+    });
+    gate::fuse(&mut shared);
+    assert_eq!(shared.steps.len(), 4);
+    let mut wrong = p.clone();
+    if let Op::Binary { b, .. } = &mut wrong.steps[0].op {
+        *b = vec![0, 0, 0, 1];
+    }
+    gate::fuse(&mut wrong);
+    assert_eq!(wrong.steps.len(), 3);
+    let mut activated = p.clone();
+    if let Op::Conv(c) = &mut activated.steps[1].op {
+        c.activation = Activation::Silu;
+    }
+    gate::fuse(&mut activated);
+    assert_eq!(activated.steps.len(), 3);
+    let mut broadcast = p;
+    if let Op::Binary { b, .. } = &mut broadcast.steps[2].op {
+        b[0] = 0;
+    }
+    gate::fuse(&mut broadcast);
+    assert_eq!(broadcast.steps.len(), 2);
+    assert_eq!(broadcast.steps[0].src, [0, 3, 4, 1]);
+}
+
+#[test]
+fn channel_gate_bindings_validate() {
+    use super::super::{Kernel, gate, runs};
+    use wgpu::naga::{front::wgsl, valid};
+    for (k, n, residual, flat) in [
+        (128, 16, false, true),
+        (144, 32, false, false),
+        (128, 68, true, false),
+        (192, 100, true, false),
+        (512, 128, true, true),
+    ] {
+        let mut p = channel_gate_plan(k, n, residual, flat);
+        gate::fuse(&mut p);
+        assert_eq!(p.steps.len(), 1);
+        p.reuse();
+        let commands = runs::lower(&p.steps, &mut p.slots, None, Vec::new());
+        let cmd = &commands[0];
+        assert!(matches!(cmd.kernel, Kernel::Gated(..)));
+        assert_eq!(cmd.src.len(), if residual { 5 } else { 4 });
+        assert!(!cmd.src.contains(&cmd.dst));
+        assert_eq!(cmd.dst, p.outputs[0]);
+        let (source, _) = cmd.kernel.generate();
+        let module =
+            wgsl::parse_str(&source).unwrap_or_else(|e| panic!("{}", e.emit_to_string(&source)));
+        valid::Validator::new(valid::ValidationFlags::all(), valid::Capabilities::empty())
+            .validate(&module)
+            .unwrap();
+    }
+}
+
+#[test]
+#[ignore = "requires a WGPU adapter"]
+fn channel_gate_on_wgpu() {
+    // Every sample has 35 pixels. Both tile sizes cross sample boundaries.
+    for (k, n, residual, flat) in [
+        (128, 16, false, true),
+        (144, 32, false, false),
+        (128, 68, true, false),
+        (192, 100, true, false),
+        (512, 128, true, true),
+    ] {
+        let p = channel_gate_plan(k, n, residual, flat);
+        let mut runner = Wgpu.compile_imported(ImportedPlan(p.clone())).unwrap();
+        let constant = |i: usize| p.slots[i].initial.as_deref().unwrap();
+        let mut out = Tensor {
+            typed: Default::default(),
+            name: "result".into(),
+            shape: p.output_shapes[0].clone(),
+            data: vec![f32::NAN; 105 * n],
+        };
+        for seed in [11, 19] {
+            let input: Vec<_> = (0..105 * k)
+                .map(|i| ((i * seed + i / 3) % 61) as f32 / 128. - 0.25)
+                .collect();
+            runner.run(&input, std::slice::from_mut(&mut out)).unwrap();
+            for (i, &v) in out.as_slice().iter().enumerate() {
+                let (row, channel) = (i / n, i % n);
+                let mut z = constant(4)[channel];
+                for j in 0..k {
+                    let scaled = input[row * k + j] * constant(1)[row / 35 * k + j];
+                    z = scaled.mul_add(constant(3)[j * n + channel], z);
+                }
+                if residual {
+                    z += constant(6)[i];
+                }
+                assert!((v - z).abs() <= 2e-5 * (1. + z.abs()), "{i}: {v} vs {z}");
+            }
+        }
+    }
+}
+
 fn row_plan() -> Plan {
     let (b, t, h, w) = (3, 128, 3, 128);
     let (m, d) = (b * t, h * w);
@@ -1086,4 +1283,171 @@ fn row_compaction_distinguishes_signed_zero_on_wgpu() {
     for (i, &start) in starts.iter().enumerate() {
         assert_eq!(get(1 + i), start);
     }
+}
+
+fn normalized_plan() -> Plan {
+    let len = 2 * 17 * 3 * 256;
+    let empty = Slot {
+        size: len,
+        initial: None,
+    };
+    let constant = |v: Vec<f32>| Slot {
+        size: v.len(),
+        initial: Some(v),
+    };
+    let values = |n, seed: usize| (0..n).map(|i| (i * seed % 97) as f32 / 64. - 0.5).collect();
+    Plan {
+        slots: vec![
+            empty.clone(),
+            constant(values(256, 5)),
+            empty.clone(),
+            constant((0..34).map(|i| (i % 5) as f32 - 1.).collect()),
+            constant(values(3 * 128, 11)),
+            constant(values(3 * 128, 13)),
+            empty,
+        ],
+        input: 0,
+        input_shape: vec![2, 17, 3, 256],
+        outputs: vec![6],
+        output_shapes: vec![vec![2, 17, 3, 256]],
+        steps: vec![
+            Step {
+                op: Op::RmsNorm {
+                    width: 256,
+                    epsilon: 0.000317,
+                },
+                src: vec![0, 1],
+                dst: 2,
+                len,
+            },
+            Step {
+                op: Op::RotaryEmbedding {
+                    heads: 3,
+                    width: 256,
+                    positions: 3,
+                },
+                src: vec![2, 3, 4, 5],
+                dst: 6,
+                len,
+            },
+        ],
+    }
+}
+
+#[test]
+fn normalized_heads_require_a_private_intermediate() {
+    use super::super::{heads, runs};
+    use wgpu::naga::{front::wgsl, valid};
+    let mut p = normalized_plan();
+    p.outputs.push(2);
+    assert!(heads::fuse(&mut p).is_empty());
+    p.outputs.pop();
+    let rotated = heads::fuse(&mut p);
+    assert!(matches!(
+        rotated.as_slice(),
+        [(0, heads::Transform::Normalized { .. })]
+    ));
+    assert_eq!(p.steps[0].src, [0, 3, 4, 5, 1]);
+    p.reuse();
+    let commands = runs::lower(&p.steps, &mut p.slots, None, rotated);
+    let (source, grid) = commands[0].kernel.generate();
+    assert_eq!(grid, [102, 1]);
+    let module =
+        wgsl::parse_str(&source).unwrap_or_else(|e| panic!("{}", e.emit_to_string(&source)));
+    valid::Validator::new(valid::ValidationFlags::all(), valid::Capabilities::empty())
+        .validate(&module)
+        .unwrap();
+}
+
+#[test]
+#[ignore = "requires a WGPU adapter"]
+fn normalized_heads_on_wgpu() {
+    let p = normalized_plan();
+    let x: Vec<_> = (0..p.slots[0].size)
+        .map(|i| (i % 113) as f32 / 64. - 0.625)
+        .collect();
+    let eval = |mut runner: Box<dyn Executable>| {
+        let mut out = Tensor {
+            typed: Default::default(),
+            name: "output".into(),
+            shape: vec![2, 17, 3, 256],
+            data: vec![f32::NAN; x.len()],
+        };
+        runner.run(&x, std::slice::from_mut(&mut out)).unwrap();
+        out.data
+    };
+    let expected = eval(Wgpu.compile(&p).unwrap());
+    let actual = eval(Wgpu.compile_imported(ImportedPlan(p)).unwrap());
+    for (a, b) in actual.into_iter().zip(expected) {
+        assert!((a - b).abs() <= 2e-6 * (1. + b.abs()), "{a} vs {b}");
+    }
+}
+
+#[test]
+fn normalization_fusion_keeps_dependencies_and_shared_results() {
+    use super::super::heads;
+    let mut p = normalized_plan();
+    let len = p.steps[0].len;
+    p.slots.push(Slot {
+        size: len,
+        initial: None,
+    });
+    p.steps.insert(
+        1,
+        Step {
+            op: Op::Map(Map::Abs),
+            src: vec![2],
+            dst: 7,
+            len,
+        },
+    );
+    assert!(heads::fuse(&mut p).is_empty());
+    assert_eq!(p.steps.len(), 3);
+    // A separate node may produce positions between normalization
+    // and rotation. The fused operation must run after that node.
+    p.slots[7].size = 34;
+    p.steps[1].src[0] = 3;
+    p.steps[1].len = 34;
+    p.steps[2].src[1] = 7;
+    let fused = heads::fuse(&mut p);
+    assert!(matches!(
+        fused.as_slice(),
+        [(1, heads::Transform::Normalized { .. })]
+    ));
+    assert_eq!(p.steps[0].dst, 7);
+    assert_eq!(p.steps[1].src, [0, 7, 4, 5, 1]);
+}
+
+#[test]
+fn only_fully_staged_tiles_omit_the_workgroup_clear() {
+    use super::super::Kernel;
+    let project = |m: usize, k: usize, n: usize| Step {
+        op: Op::MatMul { m, k, n },
+        src: vec![0, 1],
+        dst: 2,
+        len: m * n,
+    };
+    for (m, k, n) in [
+        (65, 128, 68),
+        (201, 384, 384),
+        (514, 768, 1024),
+        (1537, 1536, 256),
+    ] {
+        let step = project(m, k, n);
+        let (source, _) = Kernel::Standard(&step).program();
+        assert!(!source.clear_workgroup);
+        assert!(source.text.contains("workgroupBarrier()"));
+    }
+    let step = project(7, 128, 64);
+    assert!(Kernel::Standard(&step).program().0.clear_workgroup);
+    let reduction = Step {
+        op: Op::LayerNorm {
+            width: 384,
+            epsilon: 1e-6,
+        },
+        src: vec![0, 1, 2],
+        dst: 3,
+        len: 384 * 33,
+    };
+    assert!(Kernel::Standard(&reduction).program().0.clear_workgroup);
 }

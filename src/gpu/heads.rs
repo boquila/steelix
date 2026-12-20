@@ -5,12 +5,19 @@ use crate::backend::{
 };
 use std::fmt::Write;
 
-pub(super) fn fuse(p: &mut Plan) -> Vec<(usize, Layout)> {
-    if !p
-        .steps
-        .iter()
-        .any(|s| matches!(s.op, Op::Rotary { width: 64, .. }))
-    {
+#[derive(Clone, Copy)]
+pub(super) enum Transform {
+    Permuted(Layout),
+    Normalized { epsilon: f32 },
+}
+
+pub(super) fn fuse(p: &mut Plan) -> Vec<(usize, Transform)> {
+    if !p.steps.iter().any(|s| {
+        matches!(
+            s.op,
+            Op::Rotary { width: 64, .. } | Op::RotaryEmbedding { width: 256, .. }
+        )
+    }) {
         return Vec::new();
     }
     let uses = p.uses();
@@ -19,7 +26,7 @@ pub(super) fn fuse(p: &mut Plan) -> Vec<(usize, Layout)> {
     enum Action {
         Keep,
         Skip,
-        Rotate(Layout),
+        Rotate(Transform),
     }
     let mut actions = vec![Action::Keep; p.steps.len()];
     for i in 0..p.steps.len() {
@@ -29,10 +36,29 @@ pub(super) fn fuse(p: &mut Plan) -> Vec<(usize, Layout)> {
             && chain.iter().all(|&j| matches!(actions[j], Action::Keep))
         {
             p.steps[i] = step;
-            actions[i] = Action::Rotate(layout);
+            actions[i] = Action::Rotate(Transform::Permuted(layout));
             for j in chain {
                 actions[j] = Action::Skip;
             }
+        } else if let Op::RotaryEmbedding { width: 256, .. } = p.steps[i].op
+            && let Some(&id) = p.steps[i].src.first()
+            && uses[id] == 1
+            && let Some(j) = producer[id]
+            && j < i
+            && let Op::RmsNorm {
+                width: 256,
+                epsilon,
+            } = p.steps[j].op
+            && p.steps[j].len == p.steps[i].len
+            && matches!(actions[j], Action::Keep)
+        {
+            // Preserve the position operand for the row proof. Computing
+            // the RMS independently per head also preserves equal rows.
+            let (x, scale) = (p.steps[j].src[0], p.steps[j].src[1]);
+            p.steps[i].src[0] = x;
+            p.steps[i].src.push(scale);
+            actions[i] = Action::Rotate(Transform::Normalized { epsilon });
+            actions[j] = Action::Skip;
         }
     }
     // Several chains can be interleaved. Assign indices only once all
@@ -144,4 +170,57 @@ pub(super) fn shader(
     }
     code.push('}');
     (code, [gx as u32, groups.div_ceil(gx) as u32])
+}
+
+// Preserve the 64-lane RMS reduction tree. Rotate only after all the
+// normalized values have rounded to FP32 and are visible to both halves.
+pub(super) fn normalize(step: &Step, epsilon: f32) -> (String, [u32; 2]) {
+    let Op::RotaryEmbedding {
+        heads,
+        width: 256,
+        positions,
+    } = step.op
+    else {
+        unreachable!("only whole 256-channel heads fuse normalization")
+    };
+    let rows = step.len / 256;
+    let gx = rows.min(65535);
+    let last = positions - 1;
+    let code = format!(
+        "
+    @group(0) @binding(0) var<storage,read> a:array<vec4<f32>>;
+    @group(0) @binding(1) var<storage,read> position:array<f32>;
+    @group(0) @binding(2) var<storage,read> cosine:array<vec4<f32>>;
+    @group(0) @binding(3) var<storage,read> sine:array<vec4<f32>>;
+    @group(0) @binding(4) var<storage,read> scale:array<vec4<f32>>;
+    @group(0) @binding(5) var<storage,read_write> dst:array<vec4<f32>>;
+    var<workgroup> scratch:array<f32,64>;
+    var<workgroup> normalized:array<vec4<f32>,64>;
+    @compute @workgroup_size(64)
+    fn main(@builtin(workgroup_id) g:vec3<u32>, @builtin(local_invocation_index) lane:u32){{
+        let row=g.x+g.y*{gx}u;
+        if(row>={rows}u){{return;}}
+        let base=row*64u;
+        let x=a[base+lane];
+        let pos=clamp(position[row/{heads}u],0.0,f32({last}u));
+        let j=min(u32(pos),{last}u)*32u+lane%32u;
+        let c=cosine[j];let s=sine[j];let weight=scale[lane];
+        scratch[lane]=dot(x,x);
+        workgroupBarrier();
+        for(var d=32u;d>0u;d/=2u){{
+            if(lane<d){{scratch[lane]+=scratch[lane+d];}}
+            workgroupBarrier();
+        }}
+        let inv=inverseSqrt(scratch[0]/256.0+bitcast<f32>({}u));
+        normalized[lane]=x*inv*weight;
+        workgroupBarrier();
+        if(lane<32u){{
+            let lo=normalized[lane];let hi=normalized[lane+32u];
+            dst[base+lane]=lo*c-hi*s;
+            dst[base+lane+32u]=hi*c+lo*s;
+        }}
+    }}",
+        epsilon.to_bits()
+    );
+    (code, [gx as u32, rows.div_ceil(gx) as u32])
 }

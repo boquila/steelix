@@ -155,9 +155,20 @@ pub(super) fn lower<'a>(
     steps: &'a [Step],
     slots: &mut Vec<Slot>,
     schedule: Option<Schedule>,
-    rotated: Vec<(usize, crate::backend::rotary::Layout)>,
+    rotated: Vec<(usize, super::heads::Transform)>,
 ) -> Vec<Command<'a>> {
-    let mut commands: Vec<_> = steps.iter().map(Command::new).collect();
+    let mut commands: Vec<_> = steps
+        .iter()
+        .map(|s| {
+            let mut command = Command::new(s);
+            if let Op::Conv(c) = &s.op
+                && matches!(s.src.len(), 4 | 5)
+            {
+                command.kernel = Kernel::Gated(c, s.src.len());
+            }
+            command
+        })
+        .collect();
     for (i, layout) in rotated {
         commands[i].kernel = Kernel::Rotated(&steps[i], layout);
     }
