@@ -50,7 +50,7 @@ pub enum Binary {
 
 #[derive(Debug, Clone)]
 pub enum Op {
-    /// NHWC, kernel [ky,kx,input/group,output], bias [output].
+    /// NHWC, kernel `[ky,kx,input/group,output]`, bias `[output]`.
     Conv(Conv),
     Unary(Activation),
     Binary {

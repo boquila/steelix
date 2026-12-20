@@ -2,108 +2,37 @@
 
 **YOLO11n-seg · 640 × 640 · 2026-12-20**
 
-Bold wins within each device. ORT means ONNX Runtime.
+![Batch 1: Steelix CPU 94.7 vs ONNX Runtime CPU 78.7 images/s. Batch 4: Steelix CPU 88.0 vs ONNX Runtime CPU 73.6 images/s. Batch 1: Steelix WGPU (Vulkan) 264.0 vs ONNX Runtime WebGPU 170.9 images/s. Batch 4: Steelix WGPU (Vulkan) 452.9 vs ONNX Runtime WebGPU 276.9 images/s](assets/inference-throughput.png)
 
-| Images at once | Steelix backend | Images/s ↑ | ONNX Runtime backend | Images/s ↑ | Steelix change |
-| ---: | --- | ---: | --- | ---: | ---: |
-| 1 | CPU | **94.7** | CPU | 78.7 | +20.3% |
-| 4 | CPU | **88.0** | CPU | 73.6 | +19.6% |
-| 1 | WGPU (Vulkan) | **264.0** | WebGPU | 170.9 | +54.4% |
-| 4 | WGPU (Vulkan) | **452.9** | WebGPU | 276.9 | +63.5% |
+![Median, p95 and p99 per batch in milliseconds.](assets/inference-latency.png)
 
-## 1 image per call
+![Peak system RAM and GPU memory in MiB.](assets/inference-memory.png)
 
-| Lower is better ↓ | Steelix CPU | ORT CPU | Steelix WGPU (Vulkan) | ORT WebGPU |
-| --- | ---: | ---: | ---: | ---: |
-| Typical time | **10.48 ms** | 12.56 ms | **3.76 ms** | 5.82 ms |
-| 95% finish within (p95) | **11.20 ms** | 14.67 ms | **3.99 ms** | 6.20 ms |
-| 99% finish within (p99) | **11.78 ms** | 15.61 ms | **4.05 ms** | 6.36 ms |
-| Startup to first result | **29.53 ms** | 76.54 ms | **259.00 ms** | 486.61 ms |
-| Peak RAM | **72.0 MiB** | 158.8 MiB | 166.0 MiB | **147.9 MiB** |
-| Peak GPU memory | — | — | 216.0 MiB | **164.3 MiB** |
+![Load time, time to first result and average prediction time.](assets/inference-startup.png)
 
-## 4 images per call
+## Allocations
 
-| Lower is better ↓ | Steelix CPU | ORT CPU | Steelix WGPU (Vulkan) | ORT WebGPU |
-| --- | ---: | ---: | ---: | ---: |
-| Typical time | **45.31 ms** | 53.80 ms | **8.82 ms** | 14.40 ms |
-| 95% finish within (p95) | **46.56 ms** | 57.81 ms | **8.98 ms** | 15.28 ms |
-| 99% finish within (p99) | **46.99 ms** | 60.17 ms | **9.06 ms** | 15.78 ms |
-| Startup to first result | **66.87 ms** | 115.63 ms | **273.66 ms** | 515.00 ms |
-| Peak RAM | **231.4 MiB** | 505.0 MiB | **188.1 MiB** | 208.2 MiB |
-| Peak GPU memory | — | — | 466.1 MiB | **435.4 MiB** |
+**Rust counts only.** ONNX Runtime's native code and GPU drivers use separate allocators. These counts cannot rank total allocations.
 
-## Memory allocations per call
-
-**Rust counts only.** ORT's native code and GPU drivers use separate allocators, so these counts cannot rank total allocations.
-
-| Backend | Images | Runtime | New allocations | Resizes | Frees | Bytes allocated |
-| --- | ---: | --- | ---: | ---: | ---: | ---: |
-| CPU | 1 | Steelix | 0.01 | 0 | 0.01 | 15.2 |
-| CPU | 1 | ONNX Runtime | 5 | 0 | 5 | 720 |
-| CPU | 4 | Steelix | 0.01 | 0 | 0.01 | 15.2 |
-| CPU | 4 | ONNX Runtime | 5 | 0 | 5 | 720 |
-| WGPU (Vulkan) | 1 | Steelix | 274 | 21 | 274 | 76,576 |
-| WebGPU | 1 | ONNX Runtime | 5 | 0 | 5 | 720 |
-| WGPU (Vulkan) | 4 | Steelix | 274 | 21 | 274 | 76,576 |
-| WebGPU | 4 | ONNX Runtime | 5 | 0 | 5 | 720 |
+![Rust heap allocations, resizes, frees and bytes per call.](assets/inference-allocations.png)
 
 <details>
-<summary>How to read allocations · ORT native counters</summary>
+<summary>How to read allocations · ONNX Runtime native counters</summary>
 
 | Counter | What it counts |
 | --- | --- |
-| New allocations | Requests for heap memory, averaged over 100 calls. 0.01 means one request in 100 calls. |
+| New allocations | Heap requests averaged over 100 calls. 0.01 means one request in 100 calls. |
 | Steelix WGPU | Includes command recording. Image and model buffers are reused. |
-| ORT Rust | Covers the Rust binding only. |
-| ORT arena | Requests to the native memory pool. It can reuse existing space. |
-| — | Unavailable or inapplicable. ORT WebGPU supplied no native allocation counts. |
+| ONNX Runtime Rust | Covers the Rust binding only. |
+| ONNX Runtime arena | Requests to the native memory pool. It can reuse existing space. |
 
-| ORT backend | Images | CPU pool requests per call | Pool expansions per call |
-| --- | ---: | ---: | ---: |
-| CPU | 1 | 6.0 | 0.0 |
-| CPU | 4 | 6.0 | 0.0 |
-| WebGPU | 1 | 2.0 | 0.0 |
-| WebGPU | 4 | 2.0 | 0.0 |
+![Native CPU pool requests and expansions for ONNX Runtime CPU and WebGPU.](assets/inference-arena.png)
 
 </details>
 
-## Charts
+## Accuracy
 
-![Typical time, p95 and p99 in milliseconds.](assets/inference-latency.png)
-![Peak RAM and GPU memory in MiB.](assets/inference-memory.png)
-
-<details>
-<summary>Timing ranges and model loading</summary>
-
-| Backend | Images | Runtime | Images/s, min–max ↑ | Mean time ↓ | Load only ↓ |
-| --- | ---: | --- | ---: | ---: | ---: |
-| CPU | 1 | Steelix | 91.6–94.8 | 10.56 ms | 15.63 ms |
-| CPU | 1 | ONNX Runtime | 71.1–78.9 | 12.71 ms | 57.78 ms |
-| CPU | 4 | Steelix | 88.0–88.2 | 45.45 ms | 15.33 ms |
-| CPU | 4 | ONNX Runtime | 73.5–74.9 | 54.37 ms | 57.88 ms |
-| WGPU (Vulkan) | 1 | Steelix | 263.1–264.4 | 3.79 ms | 253.66 ms |
-| WebGPU | 1 | ONNX Runtime | 170.4–171.3 | 5.85 ms | 238.97 ms |
-| WGPU (Vulkan) | 4 | Steelix | 452.1–453.3 | 8.83 ms | 261.83 ms |
-| WebGPU | 4 | ONNX Runtime | 276.8–282.5 | 14.44 ms | 244.92 ms |
-
-</details>
-
-<details>
-<summary>Output accuracy · all values checked</summary>
-
-| Backend | Images | Runtime | Largest box output error ↓ | Largest mask output error ↓ | Values outside tolerance ↓ |
-| --- | ---: | --- | ---: | ---: | ---: |
-| CPU | 1 | Steelix | 0.00234985 | 2.35438e-05 | 0 |
-| CPU | 1 | ONNX Runtime | 0 | 0 | 0 |
-| WGPU (Vulkan) | 1 | Steelix | 0.00244141 | 2.55108e-05 | 0 |
-| WebGPU | 1 | ONNX Runtime | 0.000930786 | 2.20537e-05 | 0 |
-| CPU | 4 | Steelix | 0.00241089 | 4.40478e-05 | 0 |
-| CPU | 4 | ONNX Runtime | 0 | 0 | 0 |
-| WGPU (Vulkan) | 4 | Steelix | 0.00244141 | 4.3869e-05 | 0 |
-| WebGPU | 4 | ONNX Runtime | 0.00247192 | 2.2471e-05 | 0 |
-
-</details>
+![Maximum absolute errors and number of output values outside tolerance.](assets/inference-accuracy.png)
 
 <details>
 <summary>Hardware and methodology</summary>

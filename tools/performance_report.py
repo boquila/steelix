@@ -118,7 +118,7 @@ def summarize(data, rows):
     return groups
 
 
-def chart(groups, columns, title, caption, path):
+def chart(groups, columns, title, caption, path, *, runtimes=("steelix", "ort")):
     import matplotlib
 
     matplotlib.use("Agg")
@@ -126,232 +126,239 @@ def chart(groups, columns, title, caption, path):
     from matplotlib.patches import Patch
     from matplotlib.ticker import MaxNLocator
 
-    colors = {"steelix": "#33DA72", "ort": "#5754a5"}
-    fig, axes = plt.subplots(1, len(columns), figsize=(11.2, 3.8))
-    fig.subplots_adjust(left=0.21, right=0.99, top=0.69, bottom=0.10, wspace=0.18)
-    fig.text(0.017, 0.95, title, size=16, weight="bold", va="top", color="#172633")
-    fig.text(0.017, 0.825, caption, size=10.5, va="top", color="#354659")
+    colors = {"steelix": "#33DA72", "ort": "#5754A5"}
+    ink = "#172633"
+    muted = "#435568"
+    speed = columns[0][0] == "images_per_second"
+    fig, grid = plt.subplots(
+        1, len(columns), figsize=(12, 4.5 if speed else 4.1), squeeze=False
+    )
+    axes = grid[0]
+    fig.subplots_adjust(left=0.215, right=0.985, top=0.69, bottom=0.10, wspace=0.25)
+    fig.text(0.017, 0.95, title, size=17, weight="bold", va="top", color=ink)
+    fig.text(0.017, 0.83, caption, size=10.5, va="top", color=muted)
     fig.legend(
-        handles=[Patch(color=c, label=RUNTIMES[k]) for k, c in colors.items()],
+        handles=[Patch(color=colors[k], label=RUNTIMES[k]) for k in runtimes],
         loc="upper right",
-        ncol=2,
+        ncol=len(runtimes),
         frameon=False,
         bbox_to_anchor=(0.99, 0.98),
     )
-    for ax, (field, heading) in zip(axes, columns):
-        ax.set_title(heading, loc="left", weight="bold", size=10, pad=9)
+
+    for ax, (field, heading, fmt) in zip(axes, columns):
+        ax.set_title(heading, loc="left", weight="bold", size=11, pad=9, color=ink)
         ax.spines[:].set_visible(False)
         ax.set_axisbelow(True)
         ax.set_ylim(len(groups) - 0.5, -0.5)
-        ax.grid(axis="x", color="#e2e8eb", lw=0.7)
-        ax.tick_params(length=0, labelsize=9)
-        ax.xaxis.set_major_locator(MaxNLocator(nbins=4))
+        ax.tick_params(length=0, labelsize=9, colors=muted)
         ax.set_yticks([])
         largest = 0
         for i, (_, batch, pair) in enumerate(groups):
-            for runtime, offset in zip(RUNTIMES, (-0.18, 0.18)):
-                y = i + offset
+            if i:
+                ax.axhline(i - 0.5, color="#E2E8EB", lw=0.8)
+            for j, runtime in enumerate(runtimes):
+                y = i + (j - (len(runtimes) - 1) / 2) * 0.39
+                metrics = pair[runtime]
                 if ax is axes[0]:
                     ax.text(
-                        -0.04,
+                        -0.025,
                         y,
-                        f"{pair[runtime]['backend']} · batch {batch}",
+                        f"{metrics['backend']} · batch {batch}",
                         transform=ax.get_yaxis_transform(),
                         va="center",
                         ha="right",
-                        color="#354659",
-                        size=9,
+                        color=muted,
+                        size=10,
                     )
-                v = pair[runtime][field]
-                if v is not None:
-                    ax.barh(y, v, height=0.30, color=colors[runtime])
-                    largest = max(v, largest)
-                label = DASH if v is None else f"{v:.2f}"
+                value = metrics.get(field)
+                label = DASH if value is None else format(value, fmt)
+                if fmt == ",.2f" and value is not None:
+                    label = label.rstrip("0").rstrip(".")
+                if value is not None:
+                    ax.barh(y, value, height=0.31, color=colors[runtime])
+                    largest = max(value, largest)
+                anchor = value or 0
+                if speed:
+                    low, high = metrics["range"]
+                    ax.errorbar(
+                        value,
+                        y,
+                        xerr=[[value - low], [high - value]],
+                        fmt="none",
+                        ecolor=ink,
+                        capsize=3,
+                        lw=1,
+                    )
+                    anchor = high
+                    largest = max(largest, high)
+                    label += f"  ({low:.1f}–{high:.1f})"
+                    if runtime == "steelix":
+                        change = value / pair["ort"][field] - 1
+                        label += f"   {change:+.1%}"
                 ax.annotate(
                     label,
-                    (v or 0, y),
-                    (3, 0),
+                    (anchor, y),
+                    (5, 0),
                     textcoords="offset points",
                     va="center",
-                    size=8,
+                    size=10 if speed else 9,
+                    color=ink,
+                    weight="bold" if speed else "normal",
                 )
-        ax.set_xlim(0, max(1, largest) * 1.32)
-    fig.savefig(path, dpi=150, facecolor="white", bbox_inches="tight", pad_inches=0.1)
+        if largest:
+            ax.set_xlim(0, largest * (1.55 if len(columns) >= 3 or speed else 1.32))
+            ax.grid(axis="x", color="#E2E8EB", lw=0.7)
+            ax.xaxis.set_major_locator(MaxNLocator(nbins=4))
+        else:
+            ax.set_xticks([])
+    fig.savefig(path, dpi=150, facecolor="white", bbox_inches="tight", pad_inches=0.12)
     plt.close(fig)
 
 
-def winners(a, b, fmt, unit="", higher=False):
-    """Bold the better displayed value. Leave ties and missing data unranked."""
-    cells = [DASH if v is None else f"{v:{fmt}}{unit}" for v in (a, b)]
-    if None not in (a, b) and cells[0] != cells[1]:
-        i = 0 if (a > b) == higher else 1
-        cells[i] = f"**{cells[i]}**"
-    return cells
-
-
-def row(*cells):
-    return "| " + " | ".join(map(str, cells)) + " |"
-
-
-def overview(groups):
-    lines = [
-        "| Images at once | Steelix backend | Images/s ↑ | ONNX Runtime backend | Images/s ↑ | Steelix change |",
-        "| ---: | --- | ---: | --- | ---: | ---: |",
-    ]
-    for _, batch, pair in groups:
-        a, b = [v["images_per_second"] for v in pair.values()]
-        left, right = winners(a, b, ".1f", higher=True)
-        lines.append(
-            row(
-                batch,
-                pair["steelix"]["backend"],
-                left,
-                pair["ort"]["backend"],
-                right,
-                f"{a / b - 1:+.1%}",
+def plots(data, groups, assets):
+    checks = {
+        (c["backend"], c["batch"], c["runtime"]): c["outputs"] for c in data["checks"]
+    }
+    for device, batch, pair in groups:
+        for runtime, metrics in pair.items():
+            metrics.update(metrics["alloc"])
+            key = "cpu" if device == "CPU" else "wgpu"
+            boxes, masks = checks[key, batch, runtime]
+            metrics.update(
+                box_error=boxes["max_abs"],
+                mask_error=masks["max_abs"],
+                outside=boxes["outside_tolerance"] + masks["outside_tolerance"],
             )
+
+    def draw(name, title, caption, columns, **options):
+        chart(
+            groups, columns, title, caption, assets / f"inference-{name}.png", **options
         )
-    return "\n".join(lines)
+
+    host = data["host"]
+    gpu = host["steelix_gpu"].rsplit(" (", 1)[0]
+    draw(
+        "throughput",
+        "YOLO11n-seg  ·  Images per second  ↑",
+        f"{host['cpu']}  ·  {gpu}  ·  640 × 640 pixels",
+        [
+            (
+                "images_per_second",
+                "Higher is better   ·   Median (range)   ·   % change vs ONNX Runtime",
+                ".1f",
+            )
+        ],
+    )
+    draw(
+        "latency",
+        "Time per batch  ↓  Lower is better",
+        "Includes transfers  ·  95% of calls finished within the p95 time and 99% within the p99 time",
+        [
+            ("median_ms", "Median · ms", ".2f"),
+            ("p95_ms", "p95 · ms", ".2f"),
+            ("p99_ms", "p99 · ms", ".2f"),
+        ],
+    )
+    draw(
+        "startup",
+        "Startup and average time  ↓  Lower is better",
+        "Load includes device setup  ·  First result includes loading  ·  Mean excludes warm-up calls",
+        [
+            ("load_ms", "Load only · ms", ".2f"),
+            ("load_first_ms", "First result · ms", ".2f"),
+            ("mean_ms", "Mean per call · ms", ".2f"),
+        ],
+    )
+    draw(
+        "memory",
+        "Peak memory  ↓  Lower is better",
+        "Separate measurement including startup  ·  A dash means unavailable or inapplicable",
+        [("ram", "System RAM · MiB", ".1f"), ("vram", "GPU memory · MiB", ".1f")],
+    )
+    draw(
+        "allocations",
+        "Rust heap activity per call",
+        "Average over 100 calls  ·  ONNX Runtime counts cover the Rust binding only  ·  Native and driver allocations excluded",
+        [
+            (f"rust_{key}_per_call", label, ",.2f")
+            for key, label in [
+                ("allocations", "Allocations"),
+                ("reallocations", "Resizes"),
+                ("deallocations", "Frees"),
+                ("bytes_allocated", "Bytes allocated"),
+            ]
+        ],
+    )
+    draw(
+        "arena",
+        "ONNX Runtime memory pool",
+        "Native CPU pool activity per call  ·  Requests can reuse existing space  ·  WebGPU device counters unavailable",
+        [
+            ("ort_cpu_NumAllocs_per_call", "Requests", ",.2f"),
+            ("ort_cpu_NumArenaExtensions_per_call", "Expansions", ",.2f"),
+        ],
+        runtimes=("ort",),
+    )
+    draw(
+        "accuracy",
+        "Output errors  ↓  Lower is better",
+        "Compared with the original model running one image at a time in Python ONNX Runtime on CPU",
+        [
+            ("box_error", "Largest box error", ".6g"),
+            ("mask_error", "Largest mask error", ".6g"),
+            ("outside", "Values outside tolerance", ",d"),
+        ],
+    )
 
 
-def scorecard(groups, batch):
-    pairs = [p for _, n, p in groups if n == batch]
-    lines = [
-        f"## {batch} image{'s' if batch > 1 else ''} per call",
-        "",
-        row(
-            "Lower is better ↓",
-            *(
-                f"{name} {s['backend']}"
-                for pair in pairs
-                for name, s in zip(("Steelix", "ORT"), pair.values())
-            ),
-        ),
-        "| --- | ---: | ---: | ---: | ---: |",
-    ]
-    for key, label, fmt, unit in [
-        ("median_ms", "Typical time", ".2f", " ms"),
-        ("p95_ms", "95% finish within (p95)", ".2f", " ms"),
-        ("p99_ms", "99% finish within (p99)", ".2f", " ms"),
-        ("load_first_ms", "Startup to first result", ".2f", " ms"),
-        ("ram", "Peak RAM", ".1f", " MiB"),
-        ("vram", "Peak GPU memory", ".1f", " MiB"),
-    ]:
-        cells = []
-        for pair in pairs:
-            cells.extend(winners(pair["steelix"][key], pair["ort"][key], fmt, unit))
-        lines.append(row(label, *cells))
-    return "\n".join(lines)
+def speed_plot(groups):
+    descriptions = []
+    for _, batch, pair in groups:
+        a, b = pair.values()
+        descriptions.append(
+            f"Batch {batch}: Steelix {a['backend']} {a['images_per_second']:.1f} vs ONNX Runtime {b['backend']} {b['images_per_second']:.1f} images/s"
+        )
+    return f"![{'. '.join(descriptions)}](assets/inference-throughput.png)"
 
 
 def document(data, groups):
     host, rev, m = data["host"], data["revision"], data["methodology"]
     version = data["ort_build"].split("git-branch=")[-1].split(",")[0]
-    lines = [
-        f"""# Steelix vs ONNX Runtime
+    return f"""# Steelix vs ONNX Runtime
 
 **YOLO11n-seg · 640 × 640 · {data["created_utc"][:10]}**
 
-Bold wins within each device. ORT means ONNX Runtime.
+{speed_plot(groups)}
 
-{overview(groups)}
+![Median, p95 and p99 per batch in milliseconds.](assets/inference-latency.png)
 
-{scorecard(groups, 1)}
+![Peak system RAM and GPU memory in MiB.](assets/inference-memory.png)
 
-{scorecard(groups, 4)}
+![Load time, time to first result and average prediction time.](assets/inference-startup.png)
 
-## Memory allocations per call
+## Allocations
 
-**Rust counts only.** ORT's native code and GPU drivers use separate allocators, so these counts cannot rank total allocations.
+**Rust counts only.** ONNX Runtime's native code and GPU drivers use separate allocators. These counts cannot rank total allocations.
 
-| Backend | Images | Runtime | New allocations | Resizes | Frees | Bytes allocated |
-| --- | ---: | --- | ---: | ---: | ---: | ---: |"""
-    ]
-    for _, batch, pair in groups:
-        for name, metrics in pair.items():
-            a = metrics["alloc"]
-            cells = [
-                f"{a[f'rust_{key}_per_call']:,.2f}".rstrip("0").rstrip(".")
-                for key in (
-                    "allocations",
-                    "reallocations",
-                    "deallocations",
-                    "bytes_allocated",
-                )
-            ]
-            lines.append(row(metrics["backend"], batch, RUNTIMES[name], *cells))
-    lines.append("""
+![Rust heap allocations, resizes, frees and bytes per call.](assets/inference-allocations.png)
+
 <details>
-<summary>How to read allocations · ORT native counters</summary>
+<summary>How to read allocations · ONNX Runtime native counters</summary>
 
 | Counter | What it counts |
 | --- | --- |
-| New allocations | Requests for heap memory, averaged over 100 calls. 0.01 means one request in 100 calls. |
+| New allocations | Heap requests averaged over 100 calls. 0.01 means one request in 100 calls. |
 | Steelix WGPU | Includes command recording. Image and model buffers are reused. |
-| ORT Rust | Covers the Rust binding only. |
-| ORT arena | Requests to the native memory pool. It can reuse existing space. |
-| — | Unavailable or inapplicable. ORT WebGPU supplied no native allocation counts. |
+| ONNX Runtime Rust | Covers the Rust binding only. |
+| ONNX Runtime arena | Requests to the native memory pool. It can reuse existing space. |
 
-| ORT backend | Images | CPU pool requests per call | Pool expansions per call |
-| --- | ---: | ---: | ---: |""")
-    for _, batch, pair in groups:
-        a = pair["ort"]["alloc"]
-        lines.append(
-            row(
-                pair["ort"]["backend"],
-                batch,
-                a.get("ort_cpu_NumAllocs_per_call", DASH),
-                a.get("ort_cpu_NumArenaExtensions_per_call", DASH),
-            )
-        )
-    lines.append("""
+![Native CPU pool requests and expansions for ONNX Runtime CPU and WebGPU.](assets/inference-arena.png)
+
 </details>
 
-## Charts
+## Accuracy
 
-![Typical time, p95 and p99 in milliseconds.](assets/inference-latency.png)
-![Peak RAM and GPU memory in MiB.](assets/inference-memory.png)
-
-<details>
-<summary>Timing ranges and model loading</summary>
-
-| Backend | Images | Runtime | Images/s, min–max ↑ | Mean time ↓ | Load only ↓ |
-| --- | ---: | --- | ---: | ---: | ---: |""")
-    for _, batch, pair in groups:
-        for name, metrics in pair.items():
-            lo, hi = metrics["range"]
-            lines.append(
-                row(
-                    metrics["backend"],
-                    batch,
-                    RUNTIMES[name],
-                    f"{lo:.1f}–{hi:.1f}",
-                    f"{metrics['mean_ms']:.2f} ms",
-                    f"{metrics['load_ms']:.2f} ms",
-                )
-            )
-    lines.append("""
-</details>
-
-<details>
-<summary>Output accuracy · all values checked</summary>
-
-| Backend | Images | Runtime | Largest box output error ↓ | Largest mask output error ↓ | Values outside tolerance ↓ |
-| --- | ---: | --- | ---: | ---: | ---: |""")
-    for c in data["checks"]:
-        d, p = c["outputs"]
-        lines.append(
-            row(
-                backend_name(c["runtime"], c["backend"], host[c["runtime"] + "_gpu"]),
-                c["batch"],
-                RUNTIMES[c["runtime"]],
-                f"{d['max_abs']:.6g}",
-                f"{p['max_abs']:.6g}",
-                d["outside_tolerance"] + p["outside_tolerance"],
-            )
-        )
-    lines.append(f"""
-</details>
+![Maximum absolute errors and number of output values outside tolerance.](assets/inference-accuracy.png)
 
 <details>
 <summary>Hardware and methodology</summary>
@@ -388,8 +395,7 @@ python tools/benchmark_performance.py --assets ../boquilahub/tests/assets
 ```
 
 Rebuild the report from saved samples with `python tools/benchmark_performance.py --render docs/performance-comparison.json`.
-""")
-    return "\n".join(lines)
+"""
 
 
 def publish(data, docs):
@@ -397,20 +403,7 @@ def publish(data, docs):
     groups = summarize(data, rows)
     assets = docs / "assets"
     assets.mkdir(parents=True, exist_ok=True)
-    chart(
-        groups,
-        [("median_ms", "Median · ms"), ("p95_ms", "p95 · ms"), ("p99_ms", "p99 · ms")],
-        "Inference latency",
-        "YOLO11n-seg · 640 px · FP32 · host inputs and outputs",
-        assets / "inference-latency.png",
-    )
-    chart(
-        groups,
-        [("ram", "Peak RAM · MiB"), ("vram", "Peak local GPU memory · MiB")],
-        "Inference memory",
-        "YOLO11n-seg · 640 px · separate memory pass including startup",
-        assets / "inference-memory.png",
-    )
+    plots(data, groups, assets)
     with (docs / f"{STEM}.csv").open("w", encoding="utf-8", newline="") as file:
         fields = dict.fromkeys(k for row in rows for k in row)
         writer = csv.DictWriter(file, fieldnames=list(fields), lineterminator="\n")
@@ -422,20 +415,3 @@ def publish(data, docs):
     (docs / f"{STEM}.md").write_text(
         document(data, groups), encoding="utf-8", newline="\n"
     )
-
-    readme = docs.parent / "README.md"
-    if readme.exists():
-        before, start, body = readme.read_text(encoding="utf-8-sig").partition(
-            "<!-- speed:start -->"
-        )
-        _, end, after = body.partition("<!-- speed:end -->")
-        if start and end:
-            host = data["host"]
-            hardware = (
-                f"{host['cpu']} · {host['steelix_gpu'].rsplit(' (', 1)[0]} · 640 × 640"
-            )
-            readme.write_text(
-                f"{before}{start}\n{hardware}\n\n{overview(groups)}\n\n{end}{after}",
-                encoding="utf-8",
-                newline="\n",
-            )

@@ -80,11 +80,7 @@ class ReportTests(unittest.TestCase):
     def test_regeneration(self):
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp) / "docs"
-            readme = (DOCS.parent / "README.md").read_text(encoding="utf-8")
-            copy = out.parent / "README.md"
-            copy.write_text(readme, encoding="utf-8")
             publish(self.raw, out)
-            self.assertEqual(copy.read_text(encoding="utf-8"), readme)
             for ext in ("csv", "md"):
                 file = f"{STEM}.{ext}"
                 self.assertEqual(
@@ -95,5 +91,19 @@ class ReportTests(unittest.TestCase):
                 self.assertEqual(
                     len(list(csv.DictReader(file))), len(self.raw["trials"])
                 )
-            for name in ("inference-latency.png", "inference-memory.png"):
-                self.assertTrue((out / "assets" / name).is_file())
+            report = (out / f"{STEM}.md").read_text(encoding="utf-8")
+            for metric in (
+                "throughput",
+                "latency",
+                "startup",
+                "memory",
+                "allocations",
+                "arena",
+                "accuracy",
+            ):
+                name = f"assets/inference-{metric}.png"
+                self.assertIn(f"]({name})", report)
+                self.assertTrue((out / name).is_file())
+                self.assertTrue((DOCS / name).is_file())
+            readme = (DOCS.parent / "README.md").read_text(encoding="utf-8")
+            self.assertIn("docs/assets/inference-throughput.png", readme)

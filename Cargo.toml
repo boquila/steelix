@@ -2,7 +2,7 @@
 name = "steelix"
 version = "0.1.0"
 edition = "2024"
-description = "Steelix Runtime: static ONNX inference on CPU and WebGPU"
+description = "Steelix runtime for static ONNX inference on CPU and WGPU"
 
 [features]
 default = ["wgpu"]

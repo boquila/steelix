@@ -1,20 +1,23 @@
 # Steelix
 
+Use **Steelix** as the short name and **Steelix runtime** as the full name.
+
 ## Writing for a five-second read
 
 - Apply this to all documentation, READMEs, PRs, reports, and user-facing summaries.
 - Lead with the result or decision. A first-time reader should understand what matters in five seconds.
-- Always use Markdown tables for comparisons. Put alternatives side by side, include units, say whether higher or lower is better, and highlight the winner when the numbers are comparable.
+- Use a plot whenever a comparison can be plotted. Label values, units, backends and whether higher or lower is better. Use Markdown tables for nonnumeric lookups and instructions.
 - Use plain language. Assume the reader has never worked with machine learning. Explain unfamiliar terms where they first appear.
 - Keep caveats that change the conclusion next to the result. Put methodology, long explanations and raw data in a linked deep dive or a collapsed section.
-- Cut filler and avoid restating a table in prose.
+- Cut filler. Avoid repeating a plot as a table or restating its numbers in prose.
 
 ## Development workflow
 
-- Start each substantial feature, experiment, or refactor on a dedicated branch from the latest `main`. Keep unrelated work on separate branches.
+- **Every change to `main` must enter through a squash-merged pull request.** Never push directly to `main`, create a merge commit, or use rebase-and-merge. This also applies to docs, CI, and small fixes.
+- Start work on a dedicated branch from the latest `main`. Keep unrelated work on separate branches.
 - When the change is complete and tested, open a pull request targeting `main`.
 - Prefer independent reviews by multiple subagents before merging. Have each reviewer examine the PR separately, then address any confirmed issues.
-- Wait for all required CI checks to pass before merging. While CI is unconfigured, run the relevant checks locally and report the results in the PR.
+- Wait for all required CI checks on the latest PR commit to pass before merging. Report relevant local checks in the PR.
 - Once the PR is ready, squash and merge it into `main`.
 
 ## Performance comparisons
