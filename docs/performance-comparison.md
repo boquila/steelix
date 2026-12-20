@@ -4,16 +4,16 @@
 
 Bold wins within each device. ORT means ONNX Runtime.
 
-| Device | Images at once | Steelix images/s ↑ | ONNX Runtime images/s ↑ | Steelix change |
-| --- | ---: | ---: | ---: | ---: |
-| CPU | 1 | **94.7** | 78.7 | +20.3% |
-| CPU | 4 | **88.0** | 73.6 | +19.6% |
-| GPU | 1 | **264.0** | 170.9 | +54.4% |
-| GPU | 4 | **452.9** | 276.9 | +63.5% |
+| Images at once | Steelix backend | Images/s ↑ | ONNX Runtime backend | Images/s ↑ | Steelix change |
+| ---: | --- | ---: | --- | ---: | ---: |
+| 1 | CPU | **94.7** | CPU | 78.7 | +20.3% |
+| 4 | CPU | **88.0** | CPU | 73.6 | +19.6% |
+| 1 | WGPU (Vulkan) | **264.0** | WebGPU | 170.9 | +54.4% |
+| 4 | WGPU (Vulkan) | **452.9** | WebGPU | 276.9 | +63.5% |
 
 ## 1 image per call
 
-| Lower is better ↓ | Steelix CPU | ORT CPU | Steelix GPU | ORT GPU |
+| Lower is better ↓ | Steelix CPU | ORT CPU | Steelix WGPU (Vulkan) | ORT WebGPU |
 | --- | ---: | ---: | ---: | ---: |
 | Typical time | **10.48 ms** | 12.56 ms | **3.76 ms** | 5.82 ms |
 | 95% finish within (p95) | **11.20 ms** | 14.67 ms | **3.99 ms** | 6.20 ms |
@@ -24,7 +24,7 @@ Bold wins within each device. ORT means ONNX Runtime.
 
 ## 4 images per call
 
-| Lower is better ↓ | Steelix CPU | ORT CPU | Steelix GPU | ORT GPU |
+| Lower is better ↓ | Steelix CPU | ORT CPU | Steelix WGPU (Vulkan) | ORT WebGPU |
 | --- | ---: | ---: | ---: | ---: |
 | Typical time | **45.31 ms** | 53.80 ms | **8.82 ms** | 14.40 ms |
 | 95% finish within (p95) | **46.56 ms** | 57.81 ms | **8.98 ms** | 15.28 ms |
@@ -37,16 +37,16 @@ Bold wins within each device. ORT means ONNX Runtime.
 
 **Rust counts only.** ORT's native code and GPU drivers use separate allocators, so these counts cannot rank total allocations.
 
-| Device | Images | Runtime | New allocations | Resizes | Frees | Bytes allocated |
+| Backend | Images | Runtime | New allocations | Resizes | Frees | Bytes allocated |
 | --- | ---: | --- | ---: | ---: | ---: | ---: |
 | CPU | 1 | Steelix | 0.01 | 0 | 0.01 | 15.2 |
 | CPU | 1 | ONNX Runtime | 5 | 0 | 5 | 720 |
 | CPU | 4 | Steelix | 0.01 | 0 | 0.01 | 15.2 |
 | CPU | 4 | ONNX Runtime | 5 | 0 | 5 | 720 |
-| GPU | 1 | Steelix | 274 | 21 | 274 | 76,576 |
-| GPU | 1 | ONNX Runtime | 5 | 0 | 5 | 720 |
-| GPU | 4 | Steelix | 274 | 21 | 274 | 76,576 |
-| GPU | 4 | ONNX Runtime | 5 | 0 | 5 | 720 |
+| WGPU (Vulkan) | 1 | Steelix | 274 | 21 | 274 | 76,576 |
+| WebGPU | 1 | ONNX Runtime | 5 | 0 | 5 | 720 |
+| WGPU (Vulkan) | 4 | Steelix | 274 | 21 | 274 | 76,576 |
+| WebGPU | 4 | ONNX Runtime | 5 | 0 | 5 | 720 |
 
 <details>
 <summary>How to read allocations · ORT native counters</summary>
@@ -54,17 +54,17 @@ Bold wins within each device. ORT means ONNX Runtime.
 | Counter | What it counts |
 | --- | --- |
 | New allocations | Requests for heap memory, averaged over 100 calls. 0.01 means one request in 100 calls. |
-| Steelix GPU | Includes WGPU command recording. Image and model buffers are reused. |
+| Steelix WGPU | Includes command recording. Image and model buffers are reused. |
 | ORT Rust | Covers the Rust binding only. |
 | ORT arena | Requests to the native memory pool. It can reuse existing space. |
 | — | Unavailable or inapplicable. ORT WebGPU supplied no native allocation counts. |
 
-| ORT device | Images | CPU pool requests per call | Pool expansions per call |
+| ORT backend | Images | CPU pool requests per call | Pool expansions per call |
 | --- | ---: | ---: | ---: |
 | CPU | 1 | 6.0 | 0.0 |
 | CPU | 4 | 6.0 | 0.0 |
-| GPU | 1 | 2.0 | 0.0 |
-| GPU | 4 | 2.0 | 0.0 |
+| WebGPU | 1 | 2.0 | 0.0 |
+| WebGPU | 4 | 2.0 | 0.0 |
 
 </details>
 
@@ -76,32 +76,32 @@ Bold wins within each device. ORT means ONNX Runtime.
 <details>
 <summary>Timing ranges and model loading</summary>
 
-| Device | Images | Runtime | Images/s, min–max ↑ | Mean time ↓ | Load only ↓ |
+| Backend | Images | Runtime | Images/s, min–max ↑ | Mean time ↓ | Load only ↓ |
 | --- | ---: | --- | ---: | ---: | ---: |
 | CPU | 1 | Steelix | 91.6–94.8 | 10.56 ms | 15.63 ms |
 | CPU | 1 | ONNX Runtime | 71.1–78.9 | 12.71 ms | 57.78 ms |
 | CPU | 4 | Steelix | 88.0–88.2 | 45.45 ms | 15.33 ms |
 | CPU | 4 | ONNX Runtime | 73.5–74.9 | 54.37 ms | 57.88 ms |
-| GPU | 1 | Steelix | 263.1–264.4 | 3.79 ms | 253.66 ms |
-| GPU | 1 | ONNX Runtime | 170.4–171.3 | 5.85 ms | 238.97 ms |
-| GPU | 4 | Steelix | 452.1–453.3 | 8.83 ms | 261.83 ms |
-| GPU | 4 | ONNX Runtime | 276.8–282.5 | 14.44 ms | 244.92 ms |
+| WGPU (Vulkan) | 1 | Steelix | 263.1–264.4 | 3.79 ms | 253.66 ms |
+| WebGPU | 1 | ONNX Runtime | 170.4–171.3 | 5.85 ms | 238.97 ms |
+| WGPU (Vulkan) | 4 | Steelix | 452.1–453.3 | 8.83 ms | 261.83 ms |
+| WebGPU | 4 | ONNX Runtime | 276.8–282.5 | 14.44 ms | 244.92 ms |
 
 </details>
 
 <details>
 <summary>Output accuracy · all values checked</summary>
 
-| Device | Images | Runtime | Largest box output error ↓ | Largest mask output error ↓ | Values outside tolerance ↓ |
+| Backend | Images | Runtime | Largest box output error ↓ | Largest mask output error ↓ | Values outside tolerance ↓ |
 | --- | ---: | --- | ---: | ---: | ---: |
 | CPU | 1 | Steelix | 0.00234985 | 2.35438e-05 | 0 |
 | CPU | 1 | ONNX Runtime | 0 | 0 | 0 |
-| GPU | 1 | Steelix | 0.00244141 | 2.55108e-05 | 0 |
-| GPU | 1 | ONNX Runtime | 0.000930786 | 2.20537e-05 | 0 |
+| WGPU (Vulkan) | 1 | Steelix | 0.00244141 | 2.55108e-05 | 0 |
+| WebGPU | 1 | ONNX Runtime | 0.000930786 | 2.20537e-05 | 0 |
 | CPU | 4 | Steelix | 0.00241089 | 4.40478e-05 | 0 |
 | CPU | 4 | ONNX Runtime | 0 | 0 | 0 |
-| GPU | 4 | Steelix | 0.00244141 | 4.3869e-05 | 0 |
-| GPU | 4 | ONNX Runtime | 0.00247192 | 2.2471e-05 | 0 |
+| WGPU (Vulkan) | 4 | Steelix | 0.00244141 | 4.3869e-05 | 0 |
+| WebGPU | 4 | ONNX Runtime | 0.00247192 | 2.2471e-05 | 0 |
 
 </details>
 
@@ -112,7 +112,7 @@ Bold wins within each device. ORT means ONNX Runtime.
 | --- | --- |
 | System | AMD Ryzen 9 9950X3D 16-Core Processor · 8 threads · Windows-11-10.0.26300-SP0 |
 | Steelix [`5d2573e`](https://github.com/boquila/steelix/commit/5d2573edc5b46166d00ff7400a420aae5c9b34da) | WGPU · NVIDIA GeForce RTX 5080 (Vulkan) |
-| ONNX Runtime `rel-1.31.0` | WebGPU · NVIDIA GeForce RTX 5080 · CPU fallback disabled |
+| ONNX Runtime `rel-1.31.0` | WebGPU execution provider · NVIDIA GeForce RTX 5080 · CPU fallback disabled · underlying graphics API unreported |
 | Model | BoquilaHub YOLO11n-seg · opset 19 · 32-bit floats |
 | 1 image | Original model and `img.jpg` |
 | 4 images | Adds `embed/2.jpg`, `embed/3.jpg`, `embed/4.jpg`. A temporary copy changes only batch dimensions and reshape constants. |

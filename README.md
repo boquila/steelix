@@ -5,14 +5,14 @@ Run ONNX models in Rust on CPU or GPU. No Python or ONNX Runtime installation ne
 ## YOLO11n-seg speed
 
 <!-- speed:start -->
-AMD Ryzen 9 9950X3D 16-Core Processor · NVIDIA GeForce RTX 5080 (Vulkan) · 640 × 640
+AMD Ryzen 9 9950X3D 16-Core Processor · NVIDIA GeForce RTX 5080 · 640 × 640
 
-| Device | Images at once | Steelix images/s ↑ | ONNX Runtime images/s ↑ | Steelix change |
-| --- | ---: | ---: | ---: | ---: |
-| CPU | 1 | **94.7** | 78.7 | +20.3% |
-| CPU | 4 | **88.0** | 73.6 | +19.6% |
-| GPU | 1 | **264.0** | 170.9 | +54.4% |
-| GPU | 4 | **452.9** | 276.9 | +63.5% |
+| Images at once | Steelix backend | Images/s ↑ | ONNX Runtime backend | Images/s ↑ | Steelix change |
+| ---: | --- | ---: | --- | ---: | ---: |
+| 1 | CPU | **94.7** | CPU | 78.7 | +20.3% |
+| 4 | CPU | **88.0** | CPU | 73.6 | +19.6% |
+| 1 | WGPU (Vulkan) | **264.0** | WebGPU | 170.9 | +54.4% |
+| 4 | WGPU (Vulkan) | **452.9** | WebGPU | 276.9 | +63.5% |
 
 <!-- speed:end -->
 

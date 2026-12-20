@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from performance_report import STEM, percentile, publish, trial_row
+from performance_report import STEM, backend_name, percentile, publish, trial_row
 
 DOCS = Path(__file__).resolve().parents[1] / "docs"
 
@@ -19,6 +19,24 @@ class ReportTests(unittest.TestCase):
     def test_nearest_rank(self):
         self.assertEqual(percentile(range(1, 201), 95), 190)
         self.assertEqual(percentile(range(1, 201), 99), 198)
+
+    def test_backend_labels(self):
+        self.assertEqual(
+            backend_name("steelix", "wgpu", "Adapter (Vulkan)"), "WGPU (Vulkan)"
+        )
+        self.assertEqual(
+            backend_name("steelix", "wgpu", "Adapter (Metal)"), "WGPU (Metal)"
+        )
+        self.assertEqual(backend_name("steelix", "wgpu", "Adapter"), "WGPU")
+        self.assertEqual(backend_name("ort", "wgpu", "Adapter"), "WebGPU")
+        for record in self.raw["trials"]:
+            label = trial_row(record)["backend"]
+            if record["backend"] == "cpu":
+                self.assertEqual(label, "CPU")
+            elif record["runtime"] == "ort":
+                self.assertEqual(label, "WebGPU")
+            else:
+                self.assertTrue(label.startswith("WGPU"))
 
     def test_reference_matrix(self):
         expected = {
