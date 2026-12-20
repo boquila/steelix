@@ -1,4 +1,4 @@
-"""Rebuild the FP32 YOLO11n-seg comparison using separate native executables."""
+"""Rebuild the FP32 image and audio comparison using separate native executables."""
 
 import argparse
 import json
@@ -18,7 +18,8 @@ WARMUP = 10
 THREADS = 8
 BATCHES = (1, 4)
 TRIALS = 3
-RUNS = 200
+RUNS = 100
+MODELS = ("yolo26n-seg", "dinov3-vits16", "perch-v2")
 ASSETS = ROOT.parent / "boquilahub/tests/assets"
 
 
@@ -58,7 +59,7 @@ def build():
 
 
 def specialize(data, batch):
-    """Only for the fixed 640px YOLO11n-seg export. Never rewrite the source."""
+    """Only for the fixed 640px YOLO26n-seg export. Never rewrite the source."""
     import onnx
 
     if batch == 1:
@@ -74,6 +75,11 @@ def specialize(data, batch):
         ):
             t.shape.dim[0].dim_value = batch
     shapes = {n.input[1] for n in graph.node if n.op_type == "Reshape"}
+    shapes.update(
+        n.input[3]
+        for n in graph.node
+        if n.op_type == "Resize" and len(n.input) > 3 and n.input[3]
+    )
     for tensor in graph.initializer:
         if tensor.name in shapes:
             shape = onnx.numpy_helper.to_array(tensor).copy()
@@ -83,54 +89,107 @@ def specialize(data, batch):
             tensor.CopyFrom(onnx.numpy_helper.from_array(shape, tensor.name))
             shapes.remove(tensor.name)
     if shapes:
-        raise ValueError(f"Expected constant reshape initializers: {shapes}")
+        raise ValueError(f"Expected constant shape initializers: {shapes}")
     onnx.checker.check_model(model, full_check=True)
     return model.SerializeToString()
 
 
-def prepare(assets):
+def samples(model, assets):
     import numpy as np
-    import onnxruntime as rt
     from PIL import Image
 
-    raw = (assets / "yolo11n-seg.bq").read_bytes()
-    if not raw.startswith(b"BQMODEL\x01"):
-        raise ValueError("Expected BoquilaHub v1 fixture")
-    pos = 12 + int.from_bytes(raw[8:12], "little")
-    data = raw[pos + 4 : pos + 4 + int.from_bytes(raw[pos : pos + 4], "little")]
+    if model == "perch-v2":
+        clips = []
+        sources = []
+        for name, count in (("bird.mp3", 3), ("audio.mp3", 1)):
+            pcm = subprocess.check_output(
+                [
+                    "ffmpeg",
+                    "-v",
+                    "error",
+                    "-i",
+                    assets / name,
+                    "-ac",
+                    "1",
+                    "-ar",
+                    "32000",
+                    "-f",
+                    "f32le",
+                    "-",
+                ]
+            )
+            clips.extend(
+                np.frombuffer(pcm, dtype="<f4", count=count * 160000).reshape(
+                    count, 160000
+                )
+            )
+            sources.extend(f"{name} @ {i * 5}s" for i in range(count))
+        return np.stack(clips), sources
     names = ["img.jpg", "embed/2.jpg", "embed/3.jpg", "embed/4.jpg"]
-    photos = [
-        np.asarray(
-            Image.open(assets / name).convert("RGB").resize((640, 640)),
-            dtype=np.float32,
-        ).transpose(2, 0, 1)
-        / 255
-        for name in names
-    ]
-    x = np.ascontiguousarray(np.stack(photos))
+    side = 224 if model == "dinov3-vits16" else 640
+    photos = []
+    for name in names:
+        with Image.open(assets / name) as image:
+            photo = (
+                np.asarray(
+                    image.convert("RGB").resize((side, side), Image.Resampling.BICUBIC),
+                    dtype=np.float32,
+                )
+                / 255
+            )
+        if model == "dinov3-vits16":
+            photo = (
+                photo - np.array([0.485, 0.456, 0.406], dtype=np.float32)
+            ) / np.array([0.229, 0.224, 0.225], dtype=np.float32)
+        photos.append(photo.transpose(2, 0, 1))
+    return np.ascontiguousarray(np.stack(photos)), names
+
+
+def prepare(model, args):
+    import onnxruntime as rt
+
+    if model == "yolo26n-seg":
+        data = args.yolo.read_bytes()
+    else:
+        raw = (args.models / f"{model}.bq").read_bytes()
+        if not raw.startswith(b"BQMODEL\x01"):
+            raise ValueError("Expected BoquilaHub v1 fixture")
+        pos = 12 + int.from_bytes(raw[8:12], "little")
+        data = raw[pos + 4 : pos + 4 + int.from_bytes(raw[pos : pos + 4], "little")]
+    x, names = samples(model, args.assets)
     opts = rt.SessionOptions()
     opts.intra_op_num_threads = THREADS
     ref = rt.InferenceSession(data, opts, providers=["CPUExecutionProvider"])
-    # Check every batch against independent predictions from the original graph.
-    expected = [ref.run(None, {"images": photo[None]}) for photo in x]
+    expected = [ref.run(None, {ref.get_inputs()[0].name: sample[None]}) for sample in x]
     sources = {}
     for batch in BATCHES:
         folder = CACHE / str(batch)
         folder.mkdir(exist_ok=True, parents=True)
-        model = specialize(data, batch)
-        (folder / "model.onnx").write_bytes(model)
+        graph = specialize(data, batch) if model == "yolo26n-seg" else data
+        (folder / "model.onnx").write_bytes(graph)
+        (folder / "input-shape.json").write_text(json.dumps(list(x[:batch].shape)))
         x[:batch].tofile(folder / "input.bin")
         sources[batch] = {
-            "model_sha256": sha256(model).hexdigest(),
+            "model_sha256": sha256(graph).hexdigest(),
             "input_sha256": sha256(x[:batch].tobytes()).hexdigest(),
-            "photos": names[:batch],
+            "samples": names[:batch],
+            "shape": list(x[:batch].shape),
         }
     return sources, expected, [out.name for out in ref.get_outputs()]
 
 
-def launch(binary, batch, backend, mode, runs, save=False):
+def launch(model, binary, batch, backend, mode, runs, save=False):
     env = os.environ.copy()
     env.pop("SAVE_OUTPUTS", None)
+    env.pop("STEELIX_BQ_MODEL", None)
+    env.pop("ORT_ALLOW_CPU_FALLBACK", None)
+    env["BENCH_WARMUP"] = str(1 if save else WARMUP)
+    if (
+        model == "dinov3-vits16"
+        and backend == "wgpu"
+        and binary.name.startswith("ort-")
+    ):
+        env["ORT_ALLOW_CPU_FALLBACK"] = "1"
     if save:
         env["SAVE_OUTPUTS"] = "1"
     result = subprocess.run(
@@ -146,6 +205,12 @@ def launch(binary, batch, backend, mode, runs, save=False):
     info = json.loads(result.stdout)
     if len(info["latency_ns"]) != runs:
         raise ValueError("Incomplete trial")
+    info["cpu_fallback_allowed"] = "ORT_ALLOW_CPU_FALLBACK" in env
+    if (
+        binary.name.startswith("steelix-")
+        and f"execution_batch={batch}" not in result.stderr.splitlines()
+    ):
+        raise ValueError("Expected native batch execution")
     return info, result.stderr.strip()
 
 
@@ -180,14 +245,13 @@ def check(batch, expected, names):
     return checks
 
 
-def measure(assets):
+def measure(model, args, binaries):
     import numpy as np
     import onnx
     import onnxruntime as rt
     import PIL
 
-    binaries = build()
-    sources, expected, names = prepare(assets)
+    sources, expected, names = prepare(model, args)
     cpu = platform.processor()
     if os.name == "nt":
         import winreg
@@ -197,7 +261,7 @@ def measure(assets):
         ) as key:
             cpu = winreg.QueryValueEx(key, "ProcessorNameString")[0].strip()
     data = {
-        "schema": "steelix-inference-comparison-v1",
+        "model": model,
         "created_utc": datetime.now(UTC).isoformat(),
         "revision": command("git", "rev-parse", "HEAD"),
         "host": {
@@ -217,7 +281,6 @@ def measure(assets):
             "threads": THREADS,
             "batch_sizes": BATCHES,
             "precision": "FP32",
-            "input_px": 640,
             "percentile": "nearest rank within trial, then median across trials",
         },
         "binaries": {
@@ -231,14 +294,27 @@ def measure(assets):
         for backend in ("cpu", "wgpu"):
             for runtime in RUNTIMES:
                 info, version = launch(
-                    binaries[runtime, "timing"], batch, backend, "timing", 1, True
+                    model,
+                    binaries[runtime, "timing"],
+                    batch,
+                    backend,
+                    "timing",
+                    1,
+                    True,
                 )
                 if runtime == "ort":
                     data["ort_build"] = version
                 if backend == "wgpu":
                     data["host"][runtime + "_gpu"] = info["device"]
                 checks = check(batch, expected, names)
-                print("Reference", batch, backend, runtime, checks, flush=True)
+                print(
+                    model,
+                    batch,
+                    backend,
+                    runtime,
+                    [(c["name"], c["max_abs"], c["outside_tolerance"]) for c in checks],
+                    flush=True,
+                )
                 data["checks"].append(
                     {
                         "batch": batch,
@@ -248,7 +324,9 @@ def measure(assets):
                     }
                 )
                 if any(c["outside_tolerance"] for c in checks):
-                    raise ValueError("Reference check failed")
+                    raise ValueError(f"{model} reference check failed")
+    if args.probe:
+        return data
     del expected
     for batch in BATCHES:
         for backend in ("cpu", "wgpu"):
@@ -261,7 +339,7 @@ def measure(assets):
                 for runtime in order:
                     build_mode = "allocations" if mode == "allocations" else "timing"
                     record, _ = launch(
-                        binaries[runtime, build_mode], batch, backend, mode, runs
+                        model, binaries[runtime, build_mode], batch, backend, mode, runs
                     )
                     if (
                         backend == "wgpu"
@@ -269,6 +347,7 @@ def measure(assets):
                     ):
                         raise ValueError("Selected GPU changed during the comparison")
                     record.update(
+                        model=model,
                         runtime=runtime,
                         backend=backend,
                         batch=batch,
@@ -277,6 +356,7 @@ def measure(assets):
                     )
                     data["trials"].append(record)
                     print(
+                        model,
                         batch,
                         backend,
                         runtime,
@@ -284,7 +364,9 @@ def measure(assets):
                         round(record["elapsed_ns"] / runs / 1e6, 3),
                         flush=True,
                     )
-                    RAW.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+                    (CACHE / f"{model}.json").write_text(
+                        json.dumps(data, indent=2) + "\n", encoding="utf-8"
+                    )
     return data
 
 
@@ -292,10 +374,25 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--assets", type=Path, default=ASSETS)
     parser.add_argument("--render", type=Path, help="regenerate from a saved JSON run")
-    args = parser.parse_args()
-    result = (
-        json.loads(args.render.read_bytes()) if args.render else measure(args.assets)
+    parser.add_argument(
+        "--models", type=Path, default=ROOT.parent / "boquilahub/models"
     )
+    parser.add_argument(
+        "--yolo", type=Path, default=ROOT / "target/suite/yolo26n-seg.onnx"
+    )
+    parser.add_argument("--probe", action="store_true", help="only compare outputs")
+    args = parser.parse_args()
+    if args.render:
+        result = json.loads(args.render.read_bytes())
+    else:
+        binaries = build()
+        result = {
+            "schema": "steelix-inference-comparison-v2",
+            "models": [measure(model, args, binaries) for model in MODELS],
+        }
+        if args.probe:
+            raise SystemExit(0)
+        RAW.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
     from performance_report import publish
 
     publish(result, ROOT / "docs")

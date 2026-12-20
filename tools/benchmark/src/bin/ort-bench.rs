@@ -97,9 +97,12 @@ fn main() -> Result<()> {
     let env = ort::init().build()?;
     let mut builder = Session::builder(&env)?.with_intra_threads(case.threads)?;
     if case.gpu {
-        builder = builder
-            .with_execution_providers([WebGPU::default().build().error_on_failure()])?
-            .with_disable_cpu_fallback()?;
+        builder =
+            builder.with_execution_providers([WebGPU::default().build().error_on_failure()])?;
+        // Match BoquilaHub's provider policy only when explicitly requested.
+        if std::env::var_os("ORT_ALLOW_CPU_FALLBACK").is_none() {
+            builder = builder.with_disable_cpu_fallback()?;
+        }
     }
     let mut session = builder.commit_from_file(case.dir.join("model.onnx"))?;
     let load_ns = start.elapsed().as_nanos();
