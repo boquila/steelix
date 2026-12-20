@@ -20,10 +20,15 @@ static ROOTS: std::sync::LazyLock<[[f32; 2]; MAX_LEN]> = std::sync::LazyLock::ne
     table
 });
 
-pub(super) fn spectrum(dims: [usize; 4], x: &[f32], window: Option<&[f32]>, dst: &mut [f32]) {
+pub(super) fn spectrum<const MAGNITUDE: bool>(
+    dims: [usize; 4],
+    x: &[f32],
+    window: Option<&[f32]>,
+    dst: &mut [f32],
+) {
     let [len, hop, frames, signal] = dims;
     let roots = &*ROOTS;
-    let width = len + 2;
+    let width = if MAGNITUDE { len / 2 + 1 } else { len + 2 };
     dst.par_chunks_mut(width * LANES)
         .enumerate()
         .for_each(|(i, group)| {
@@ -57,8 +62,14 @@ pub(super) fn spectrum(dims: [usize; 4], x: &[f32], window: Option<&[f32]>, dst:
                 half *= 2;
             }
             for (lane, out) in group.chunks_exact_mut(width).enumerate() {
-                for (to, [re, im]) in out.as_chunks_mut::<2>().0.iter_mut().zip(&buf) {
-                    *to = [re[lane], im[lane]];
+                if MAGNITUDE {
+                    for (to, [re, im]) in out.iter_mut().zip(&buf) {
+                        *to = (re[lane] * re[lane] + im[lane] * im[lane]).sqrt();
+                    }
+                } else {
+                    for (to, [re, im]) in out.as_chunks_mut::<2>().0.iter_mut().zip(&buf) {
+                        *to = [re[lane], im[lane]];
+                    }
                 }
             }
         });
@@ -106,11 +117,26 @@ mod tests {
             let weights = (0..n).map(|i| (i % 7) as f32 / 9.).collect::<Vec<_>>();
             for window in [None, Some(weights.as_slice())] {
                 let mut out = vec![f32::NAN; 3 * frames * (n + 2)];
-                spectrum([n, hop, frames, signal], &input, window, &mut out);
+                spectrum::<false>([n, hop, frames, signal], &input, window, &mut out);
                 for (i, row) in out.chunks_exact(n + 2).enumerate() {
                     let pos = i / frames * signal + i % frames * hop;
                     assert_eq!(row, scalar(&input[pos..][..n], window));
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn short_real_rows_can_return_magnitudes_directly() {
+        let x: Vec<_> = (0..5 * 37).map(|i| (i as f32 - 15.) / 71.).collect();
+        let mut output = vec![0.; 5 * 33];
+        spectrum::<true>([64, 64, 1, 37], &x, None, &mut output);
+        for (src, dst) in x.as_chunks::<37>().0.iter().zip(output.as_chunks::<33>().0) {
+            let mut padded = [0.; 64];
+            padded[..37].copy_from_slice(src);
+            let fft = scalar(&padded, None);
+            for (&actual, &[a, b]) in dst.iter().zip(fft.as_chunks::<2>().0) {
+                assert_eq!(actual.to_bits(), (a * a + b * b).sqrt().to_bits());
             }
         }
     }

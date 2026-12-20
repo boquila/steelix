@@ -65,14 +65,27 @@ pub(super) fn execute<'a>(op: &Op, src: impl Fn(usize) -> &'a [f32], dst: &mut [
                     let input = &x[i * inner * width..][..inner * width];
                     // Split channels, never the reduction axis. Each sum has
                     // the original floating-point order even for one sample.
-                    out.par_chunks_mut(128)
+                    const PANEL: usize = 64;
+                    out.par_chunks_mut(PANEL)
                         .enumerate()
                         .for_each(|(panel, part)| {
-                            let start = panel * 128;
-                            part.fill(0.);
-                            for row in input.chunks_exact(inner) {
-                                for (v, &a) in part.iter_mut().zip(&row[start..]) {
-                                    *v += a;
+                            let start = panel * PANEL;
+                            if part.len() == PANEL {
+                                // A fixed-width accumulator keeps the sums in registers.
+                                let mut total = [0.; PANEL];
+                                for row in input.chunks_exact(inner) {
+                                    let segment = &row[start..start + PANEL];
+                                    for j in 0..PANEL {
+                                        total[j] += segment[j];
+                                    }
+                                }
+                                part.copy_from_slice(&total);
+                            } else {
+                                part.fill(0.);
+                                for row in input.chunks_exact(inner) {
+                                    for (v, &a) in part.iter_mut().zip(&row[start..]) {
+                                        *v += a;
+                                    }
                                 }
                             }
                             if matches!(kind, Reduction::Mean) {
@@ -262,8 +275,47 @@ pub(super) fn execute<'a>(op: &Op, src: impl Fn(usize) -> &'a [f32], dst: &mut [
             signal,
             window,
         } => {
-            super::fourier::spectrum([len, hop, frames, signal], x, window.then(|| src(1)), dst);
+            super::fourier::spectrum::<false>(
+                [len, hop, frames, signal],
+                x,
+                window.then(|| src(1)),
+                dst,
+            );
         }
         _ => unreachable!(),
+    }
+}
+
+#[test]
+fn full_and_partial_sum_panels_keep_the_reduction_order() {
+    for inner in [7, 64, 127, 128, 200] {
+        let x: Vec<_> = (0..2 * 5 * inner)
+            .map(|i| [1e10, 1., -1e10, 0.25, -0.5][i / inner % 5] * (1 + i % inner) as f32)
+            .collect();
+        let mut y = vec![f32::NAN; 2 * inner];
+        for kind in [Reduction::Sum, Reduction::Mean] {
+            execute(
+                &Op::Reduce {
+                    kind,
+                    width: 5,
+                    inner,
+                },
+                |_| &x,
+                &mut y,
+            );
+            for (i, &v) in y.iter().enumerate() {
+                let sum: f32 = (0..5)
+                    .map(|k| x[(i / inner * 5 + k) * inner + i % inner])
+                    .sum();
+                assert_eq!(
+                    v,
+                    if matches!(kind, Reduction::Sum) {
+                        sum
+                    } else {
+                        sum / 5.
+                    }
+                );
+            }
+        }
     }
 }

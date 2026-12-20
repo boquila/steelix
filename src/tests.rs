@@ -2368,3 +2368,41 @@ fn independent_batch_declines_absolute_index_maps() {
     assert_eq!(output[0].shape(), [2, 3]);
     assert_eq!(output[0].as_slice(), [2., 3., 0., 5., 6., 0.]);
 }
+
+#[test]
+fn magnitude_fusion_preserves_exposed_complex_values() {
+    let run = |visible| {
+        let outputs = if visible {
+            vec!["norm", "bins"]
+        } else {
+            vec!["norm"]
+        };
+        let graph = model(
+            &[5, 3, 1],
+            vec![
+                node("DFT", &["x", "n"], &["bins"]).with_int("onesided", 1),
+                node("ReduceL2", &["bins", "axis"], &["norm"]).with_int("keepdims", 0),
+            ],
+            vec![integers("n", &[8]), integers("axis", &[-1])],
+            &outputs,
+        );
+        let mut session = Session::builder().commit_from_memory(&graph).unwrap();
+        let x = [1., 2., 3., 5., 4., 3., 0., 1., 0., -2., 1., 2., 0., 0., 0.];
+        let y = session
+            .run(inputs![TensorRef::from_slice([5, 3, 1], &x).unwrap()])
+            .unwrap();
+        assert_eq!(y[0].shape(), [5, 5]);
+        if visible {
+            assert_eq!(y[1].shape(), [5, 5, 2]);
+            for (&v, &[a, b]) in y[0]
+                .as_slice()
+                .iter()
+                .zip(y[1].as_slice().as_chunks::<2>().0)
+            {
+                assert_eq!(v, (a * a + b * b).sqrt());
+            }
+        }
+        y[0].as_slice().to_vec()
+    };
+    assert_eq!(run(false), run(true));
+}

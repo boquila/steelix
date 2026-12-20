@@ -33,6 +33,7 @@ impl Default for Cpu {
 #[derive(Clone, Copy)]
 enum Kernel {
     Generic,
+    Magnitude,
     ResizeConcat,
     #[cfg(target_arch = "x86_64")]
     Stitch {
@@ -441,11 +442,30 @@ impl Executable for Runner {
                         &right[j - s.dst - 1]
                     }
                 };
-                if matches!(_kernel, Kernel::ResizeConcat)
-                    && let Op::Resize { input, scale } = s.op
-                {
-                    traffic::resize_concat(input, scale, src(0), src(1), &mut dst[..s.len]);
-                    continue;
+                match (_kernel, &s.op) {
+                    (
+                        Kernel::Magnitude,
+                        Op::Fourier {
+                            len,
+                            hop,
+                            frames,
+                            signal,
+                            window,
+                        },
+                    ) => {
+                        fourier::spectrum::<true>(
+                            [*len, *hop, *frames, *signal],
+                            src(0),
+                            window.then(|| src(1)),
+                            &mut dst[..s.len],
+                        );
+                        continue;
+                    }
+                    (Kernel::ResizeConcat, Op::Resize { input, scale }) => {
+                        traffic::resize_concat(*input, *scale, src(0), src(1), &mut dst[..s.len]);
+                        continue;
+                    }
+                    _ => {}
                 }
                 #[cfg(target_arch = "x86_64")]
                 if !matches!(_kernel, Kernel::Generic) {

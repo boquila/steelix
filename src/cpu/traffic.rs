@@ -18,6 +18,28 @@ pub(super) fn fuse(plan: &mut Plan) -> Vec<Kernel> {
             continue;
         }
         if uses[step.dst] == 1 {
+            // The final butterfly already has the real and imaginary values.
+            // Avoid materializing the complex tensor just to take its norm.
+            if matches!(step.op, Op::Fourier { .. })
+                && let Some(mag) = remaining.as_slice().first()
+                && matches!(
+                    mag.op,
+                    Op::Reduce {
+                        kind: Reduction::L2,
+                        width: 2,
+                        inner: 1
+                    }
+                )
+                && mag.src == [step.dst]
+                && mag.len * 2 == step.len
+            {
+                step.dst = mag.dst;
+                step.len = mag.len;
+                plan.steps.push(step);
+                kernels.push(Kernel::Magnitude);
+                remaining.next();
+                continue;
+            }
             if let [a, b, ..] = remaining.as_slice()
                 && resize_pair(&step, a, b)
             {
