@@ -8,6 +8,25 @@ pub struct TensorRef<'a> {
     rank: usize,
 }
 impl<'a> TensorRef<'a> {
+    /// Borrow contiguous, row-major data without copying it.
+    pub fn from_slice(dims: impl AsRef<[usize]>, data: &'a [f32]) -> Result<Self> {
+        let dims = dims.as_ref();
+        ensure!(dims.len() <= 8, "expected at most eight dimensions");
+        ensure!(
+            !data.is_empty()
+                && dims.iter().try_fold(1usize, |n, &d| n.checked_mul(d)) == Some(data.len()),
+            "shape {dims:?} does not match {} values",
+            data.len()
+        );
+        let mut shape = [0; 8];
+        shape[..dims.len()].copy_from_slice(dims);
+        Ok(Self {
+            data,
+            shape,
+            rank: dims.len(),
+        })
+    }
+
     pub fn from_array_view<D: Dimension>(view: ArrayView<'a, f32, D>) -> Result<Self> {
         let mut shape = [0; 8];
         let rank = view.ndim();

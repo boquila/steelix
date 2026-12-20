@@ -181,6 +181,13 @@ fn device_execution() {
 
 #[test]
 fn rejects_bad_inputs_and_graphs() {
+    let pixels = [0., 1., 2., 3.];
+    let borrowed = TensorRef::from_slice([2, 2], &pixels).unwrap();
+    assert_eq!(borrowed.data.as_ptr(), pixels.as_ptr());
+    assert_eq!(borrowed.shape(), [2, 2]);
+    assert!(TensorRef::from_slice([3], &pixels).is_err());
+    assert!(TensorRef::from_slice([usize::MAX, 2], &pixels).is_err());
+    assert!(TensorRef::from_slice([1; 9], &[0.]).is_err());
     let bytes = model(
         &[-1, 2],
         vec![node("Identity", &["x"], &["y"])],

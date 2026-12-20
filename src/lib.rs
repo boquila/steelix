@@ -9,6 +9,7 @@ pub mod session;
 pub mod value;
 pub use anyhow::{Error, Result};
 pub use session::Session;
+pub use value::TensorRef;
 
 #[macro_export]
 macro_rules! inputs {
