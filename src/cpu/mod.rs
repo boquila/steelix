@@ -11,6 +11,8 @@ mod traffic;
 mod transform;
 
 #[cfg(target_arch = "x86_64")]
+mod pack;
+#[cfg(target_arch = "x86_64")]
 mod simd;
 
 pub struct Cpu {
@@ -176,7 +178,7 @@ impl Cpu {
                     && n >= 32
                     && (m >= 8 || matches!(s.op, Op::MaxProjection { .. }))
                     && uses[s.src[1]] == 1
-                    && let Some(weights) = &p.slots[s.src[1]].initial
+                    && let Some(weights) = &mut p.slots[s.src[1]].initial
                     && k > 0
                     && k.checked_mul(n) == Some(weights.len())
                     && m.checked_mul(n) == Some(s.len)
@@ -184,22 +186,7 @@ impl Cpu {
                         .checked_next_multiple_of(32)
                         .and_then(|v| v.checked_mul(k))
                 {
-                    let mut panels = vec![0.; capacity];
-                    pool.install(|| {
-                        panels
-                            .par_chunks_exact_mut(32 * k)
-                            .with_min_len(8)
-                            .enumerate()
-                            .for_each(|(i, panel)| {
-                                let width = (n - i * 32).min(32);
-                                for (row, v) in panel.as_chunks_mut::<32>().0.iter_mut().enumerate()
-                                {
-                                    let start = row * n + i * 32;
-                                    v[..width].copy_from_slice(&weights[start..start + width]);
-                                }
-                            })
-                    });
-                    p.slots[s.src[1]].initial = Some(panels);
+                    pool.install(|| pack::projection(weights, k, n, capacity));
                     // Cache one strip of activations and weights per worker.
                     // Larger row counts need more traffic to reload partial sums.
                     kernels[index] = if matches!(s.op, Op::MatMul { .. })

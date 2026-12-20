@@ -1,5 +1,7 @@
 //! Wire-compatible subset of ONNX's onnx.proto. Prost skips unknown fields.
 use prost::Message;
+mod initializer;
+pub use initializer::Initializer;
 
 #[derive(Clone, Message)]
 pub struct Model {
@@ -20,7 +22,7 @@ pub struct Graph {
     #[prost(message, repeated, tag = "1")]
     pub nodes: Vec<Node>,
     #[prost(message, repeated, tag = "5")]
-    pub initializers: Vec<Tensor>,
+    pub initializers: Vec<Initializer>,
     #[prost(message, repeated, tag = "11")]
     pub inputs: Vec<Value>,
     #[prost(message, repeated, tag = "12")]

@@ -37,7 +37,7 @@ fn model(shape: &[i64], nodes: Vec<Node>, initializers: Vec<Tensor>, outputs: &[
     };
     let graph = Graph {
         nodes,
-        initializers,
+        initializers: initializers.into_iter().map(Initializer::from).collect(),
         inputs: vec![x],
         outputs: outputs
             .iter()
@@ -55,6 +55,34 @@ fn model(shape: &[i64], nodes: Vec<Node>, initializers: Vec<Tensor>, outputs: &[
         }],
     }
     .encode_to_vec()
+}
+
+#[test]
+fn raw_initializer_lengths_are_checked_before_use() {
+    let bytes = [1.5f32, -2.]
+        .into_iter()
+        .flat_map(f32::to_le_bytes)
+        .collect::<Vec<_>>();
+    for len in [4, 7, 8] {
+        let mut weight = floats("bias", &[2], &[]);
+        weight.raw = bytes[..len].to_vec().into();
+        let graph = model(
+            &[1, 2],
+            vec![node("Add", &["x", "bias"], &["out"])],
+            vec![weight],
+            &["out"],
+        );
+        let result = crate::import::load(&graph, None);
+        if len == 8 {
+            let (plan, _, _) = result.unwrap();
+            assert_eq!(
+                plan.slots[plan.steps[0].src[1]].initial.as_deref().unwrap(),
+                [1.5, -2.]
+            );
+        } else {
+            assert!(result.is_err());
+        }
+    }
 }
 
 fn run_classifier(backend: impl Backend + 'static) {

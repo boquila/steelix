@@ -118,8 +118,10 @@ pub fn load_batch(
         opset,
         integral: HashSet::new(),
     };
-    for t in g.initializers {
-        b.constant(&t.name, &t).with_context(|| t.name.clone())?;
+    for initializer in g.initializers {
+        let mut t = initializer.into_tensor();
+        let name = std::mem::take(&mut t.name);
+        b.constant(&name, t).with_context(|| name.clone())?;
     }
     let inputs: Vec<_> = g
         .inputs
@@ -349,13 +351,13 @@ impl Builder {
             .map(Vec::as_slice)
             .with_context(|| format!("expected static integers {key}"))
     }
-    fn constant(&mut self, key: &str, t: &Tensor) -> Result<()> {
+    fn constant(&mut self, key: &str, t: Tensor) -> Result<()> {
         let shape = dims(&t.dims)?;
         let len = if shape.contains(&0) { 0 } else { size(&shape)? };
         match t.dtype {
             1 => {
                 let v = if t.raw.is_empty() {
-                    t.floats.clone()
+                    t.floats
                 } else {
                     ensure!(t.raw.len() == len * 4, "bad float data");
                     t.raw
@@ -378,7 +380,7 @@ impl Builder {
             }
             7 => {
                 let v = if t.raw.is_empty() {
-                    t.ints.clone()
+                    t.ints
                 } else {
                     ensure!(t.raw.len() == len * 8, "bad int64 data");
                     t.raw
@@ -490,7 +492,7 @@ impl Builder {
             return self.constant(
                 &name,
                 n.attr("value")
-                    .and_then(|a| a.t.as_ref())
+                    .and_then(|a| a.t.clone())
                     .context("expected tensor constant")?,
             );
         }

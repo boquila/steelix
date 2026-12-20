@@ -270,7 +270,7 @@ impl Builder {
                 let shape = dims(self.integers(n.arg(0)?)?)?;
                 let v = if let Some(t) = n.attr("value").and_then(|a| a.t.as_ref()) {
                     let key = format!("{}/fill", n.output[0]);
-                    self.constant(&key, t)?;
+                    self.constant(&key, t.clone())?;
                     self.static_data(self.get(&key)?.id)?[0]
                 } else {
                     0.
