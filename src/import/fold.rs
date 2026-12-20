@@ -89,15 +89,21 @@ fn fold(last: &mut Step, next: &Step, slots: &mut [Slot], uses: &[usize]) -> boo
     if values.len() != channels || !values.iter().all(|v| v.is_finite()) {
         return false;
     }
-    // Avoid forming a non-finite coefficient from finite inputs.
+    // Reject overflow, underflow, and additions rounded away by an
+    // existing bias. Cancellation in the convolution can expose a lost term.
     let is_mul = matches!(kind, Binary::Mul);
     let valid = |id: usize| {
         slots[id].initial.as_ref().is_some_and(|data| {
             data.iter().zip(values.iter().cycle()).all(|(&x, &y)| {
                 if is_mul {
-                    (x * y).is_finite()
+                    let z = x * y;
+                    z.is_normal() || (z == 0. && (x == 0. || y == 0.))
                 } else {
-                    (x + y).is_finite()
+                    let z = x + y;
+                    z.is_finite()
+                        && (y == 0. || z != x)
+                        && (x == 0. || z != y)
+                        && (f64::from(z) - (f64::from(x) + f64::from(y))).abs() <= 1e-5
                 }
             })
         })

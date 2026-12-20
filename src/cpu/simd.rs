@@ -101,6 +101,16 @@ unsafe fn tile<const P: usize, const V: usize, const HALF: bool>(
     let mask = if HALF { 0xff } else { 0xffff };
     unsafe {
         let panel = if HALF { 8 } else { V * 16 };
+        // Spatial offsets are shared by every output channel.
+        let mut taps = [[None; P]; 9];
+        let cached = kh * kw <= taps.len() && oc > panel;
+        if cached {
+            for r in 0..kh {
+                for s in 0..kw {
+                    taps[r * kw + s] = std::array::from_fn(|p| pixel(c, start + p, r, s));
+                }
+            }
+        }
         for j in (0..oc).step_by(panel) {
             let mut acc = [[_mm512_setzero_ps(); V]; P];
             for v in 0..V {
@@ -111,7 +121,11 @@ unsafe fn tile<const P: usize, const V: usize, const HALF: bool>(
             }
             for r in 0..kh {
                 for s in 0..kw {
-                    let offsets: [_; P] = std::array::from_fn(|p| pixel(c, start + p, r, s));
+                    let offsets: [_; P] = if cached {
+                        taps[r * kw + s]
+                    } else {
+                        std::array::from_fn(|p| pixel(c, start + p, r, s))
+                    };
                     let full = offsets.iter().all(Option::is_some);
                     let ptrs: [_; P] = offsets.map(|i| x.as_ptr().add(i.unwrap_or(0)));
                     for k in 0..ic {
@@ -152,12 +166,25 @@ unsafe fn depthwise(c: Conv, x: &[f32], w: &[f32], bias: &[f32], out: &mut [f32]
     // SAFETY: oc == ic, lengths checked in conv, pixel bounds checked per tap.
     unsafe {
         for (i, p) in out.chunks_exact_mut(oc).enumerate() {
+            let mut taps = [None; 25];
+            let cached = kh * kw <= taps.len();
+            if cached {
+                for r in 0..kh {
+                    for s in 0..kw {
+                        taps[r * kw + s] = pixel(c, start + i, r, s);
+                    }
+                }
+            }
             for j in (0..oc).step_by(16) {
                 let mask = ((1u32 << (oc - j).min(16)) - 1) as u16;
                 let mut a = _mm512_maskz_loadu_ps(mask, bias.as_ptr().add(j));
                 for r in 0..kh {
                     for s in 0..kw {
-                        if let Some(k) = pixel(c, start + i, r, s) {
+                        if let Some(k) = if cached {
+                            taps[r * kw + s]
+                        } else {
+                            pixel(c, start + i, r, s)
+                        } {
                             let v = _mm512_maskz_loadu_ps(mask, x.as_ptr().add(k + j));
                             let weight =
                                 _mm512_maskz_loadu_ps(mask, w.as_ptr().add((r * kw + s) * oc + j));

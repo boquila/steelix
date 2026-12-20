@@ -143,7 +143,7 @@ def samples(model, assets):
             ) / np.array([0.229, 0.224, 0.225], dtype=np.float32)
         photos.append(photo.transpose(2, 0, 1))
     # Preserve the original four inputs and use flipped views for batch 8.
-    photos.extend([photo[:,:,::-1] for photo in photos])
+    photos.extend([photo[:, :, ::-1] for photo in photos])
     names.extend([f"{name} (horizontal flip)" for name in names])
     return np.ascontiguousarray(np.stack(photos)), names
 

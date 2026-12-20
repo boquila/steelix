@@ -399,6 +399,56 @@ fn independent_samples_reuse_singleton_export() {
     }
 }
 
+#[test]
+fn preserve_small_conv_coefficients() {
+    for (op, x, weight, bias, term, scale) in [
+        ("Add", 1e8, 1., -1e8, 1., 1.),
+        ("Mul", 1e20, 1e-20, 0., 1e-30, 1e30),
+    ] {
+        let graph = model(
+            &[1, 1, 1, 1],
+            vec![
+                node("Conv", &["x", "w", "b"], &["conv"]),
+                node(op, &["conv", "term"], &["mid"]),
+                node("Mul", &["mid", "scale"], &["out"]),
+            ],
+            vec![
+                floats("w", &[1, 1, 1, 1], &[weight]),
+                floats("b", &[1], &[bias]),
+                floats("term", &[1, 1, 1, 1], &[term]),
+                floats("scale", &[1, 1, 1, 1], &[scale]),
+            ],
+            &["out"],
+        );
+        let mut session = Session::builder().commit_from_memory(&graph).unwrap();
+        let value = session
+            .run(inputs![TensorRef::from_slice([1, 1, 1, 1], &[x]).unwrap()])
+            .unwrap();
+        assert!((value[0].as_slice()[0] - 1.).abs() < 1e-6);
+    }
+}
+
+#[test]
+fn unpacked_projection_tail() {
+    let (rows, k, n) = (7, 3, 133);
+    let x: Vec<_> = (0..rows * k * 2).map(|i| i as f32 - 24.).collect();
+    let w: Vec<_> = (0..n * k).map(|i| (i % 7) as f32 - 3.).collect();
+    let mut out = vec![0.; n * 2];
+    crate::cpu::execute::<false>(
+        &crate::backend::Op::MaxProjection { rows, k, n },
+        |i| if i == 0 { &x } else { &w },
+        &mut out,
+    );
+    for (i, &v) in out.iter().enumerate() {
+        let start = i / n * rows * k;
+        let expected = x[start..start + rows * k]
+            .chunks_exact(k)
+            .map(|r| (0..k).map(|j| r[j] * w[j * n + i % n]).sum::<f32>())
+            .fold(f32::NEG_INFINITY, f32::max);
+        assert_eq!(v, expected);
+    }
+}
+
 fn run_hub_ops<B: Backend + 'static>(backend: impl Fn() -> B) {
     // Perch-style classification. Each group has a different peak, and
     // the last weight panel contains only four valid output columns.

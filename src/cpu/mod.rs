@@ -29,6 +29,9 @@ impl Backend for Cpu {
     }
     #[allow(unused_mut)]
     fn compile_owned(&self, mut p: Plan) -> Result<Box<dyn Executable>> {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(self.threads)
+            .build()?;
         let mut packed = vec![false; p.steps.len()];
         #[cfg(target_arch = "x86_64")]
         if is_x86_feature_detected!("avx512f") {
@@ -60,13 +63,20 @@ impl Backend for Cpu {
                         .and_then(|v| v.checked_mul(k))
                 {
                     let mut panels = vec![0.; capacity];
-                    for (i, panel) in panels.chunks_exact_mut(32 * k).enumerate() {
-                        let width = (n - i * 32).min(32);
-                        for (row, v) in panel.as_chunks_mut::<32>().0.iter_mut().enumerate() {
-                            let start = row * n + i * 32;
-                            v[..width].copy_from_slice(&weights[start..start + width]);
-                        }
-                    }
+                    pool.install(|| {
+                        panels
+                            .par_chunks_exact_mut(32 * k)
+                            .with_min_len(8)
+                            .enumerate()
+                            .for_each(|(i, panel)| {
+                                let width = (n - i * 32).min(32);
+                                for (row, v) in panel.as_chunks_mut::<32>().0.iter_mut().enumerate()
+                                {
+                                    let start = row * n + i * 32;
+                                    v[..width].copy_from_slice(&weights[start..start + width]);
+                                }
+                            })
+                    });
                     p.slots[s.src[1]].initial = Some(panels);
                     packed[index] = true;
                 }
@@ -119,9 +129,7 @@ impl Backend for Cpu {
             .map(|s| s.initial.unwrap_or_else(|| vec![0.; s.size]))
             .collect();
         Ok(Box::new(Runner {
-            pool: rayon::ThreadPoolBuilder::new()
-                .num_threads(self.threads)
-                .build()?,
+            pool,
             slots,
             steps: p.steps,
             packed,
@@ -357,17 +365,38 @@ pub(crate) fn execute<'a, const PACKED: bool>(
         }
         Op::MaxProjection { rows, k, n } => {
             let weights = src(1);
-            dst.par_iter_mut().enumerate().for_each(|(i, d)| {
-                let base = i / n * rows * k;
-                *d = f32::NEG_INFINITY;
-                for row in x[base..base + rows * k].chunks_exact(k) {
-                    let v = row
-                        .iter()
+            // Keep a small tile on the stack. Each weight load contributes
+            // to four rows, even when packing or AVX-512 is unavailable.
+            const TILE: usize = 128;
+            dst.par_chunks_exact_mut(n)
+                .enumerate()
+                .for_each(|(batch, output)| {
+                    let base = batch * rows * k;
+                    output
+                        .par_chunks_mut(TILE)
                         .enumerate()
-                        .fold(0., |acc, (j, &a)| a.mul_add(weights[j * n + i % n], acc));
-                    *d = d.max(v);
-                }
-            });
+                        .for_each(|(panel, peak)| {
+                            let col = panel * TILE;
+                            peak.fill(f32::NEG_INFINITY);
+                            for block in x[base..base + rows * k].chunks(4 * k) {
+                                let mut acc = [[0f32; TILE]; 4];
+                                for t in 0..k {
+                                    let w = &weights[t * n + col..][..peak.len()];
+                                    for (row, sum) in block.chunks_exact(k).zip(&mut acc) {
+                                        let a = row[t];
+                                        for (v, &b) in sum.iter_mut().zip(w) {
+                                            *v += a * b;
+                                        }
+                                    }
+                                }
+                                for row in &acc[..block.len() / k] {
+                                    for (v, &a) in peak.iter_mut().zip(row) {
+                                        *v = v.max(a);
+                                    }
+                                }
+                            }
+                        });
+                });
         }
         Op::MatMul { m, k, n } => {
             let y = src(1);
