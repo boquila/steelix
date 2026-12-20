@@ -1,6 +1,7 @@
 use crate::{Result, backend::*, value::Tensor};
 use rayon::prelude::*;
 mod dispatch;
+mod fourier;
 #[cfg(target_arch = "x86_64")]
 mod heads;
 mod ops;

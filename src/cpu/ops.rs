@@ -262,32 +262,7 @@ pub(super) fn execute<'a>(op: &Op, src: impl Fn(usize) -> &'a [f32], dst: &mut [
             signal,
             window,
         } => {
-            let window = window.then(|| src(1));
-            dst.par_chunks_exact_mut(len + 2)
-                .enumerate()
-                .for_each(|(i, out)| {
-                    let base = i / frames * signal + i % frames * hop;
-                    let mut buf = [[0f32; 2]; 1024];
-                    for j in 0..len {
-                        buf[j.reverse_bits() >> (usize::BITS - len.ilog2())][0] =
-                            x[base + j] * window.map_or(1., |w| w[j]);
-                    }
-                    let mut half = 1;
-                    while half < len {
-                        for j in 0..half {
-                            let (s, c) = (-std::f32::consts::PI * j as f32 / half as f32).sin_cos();
-                            for k in (j..len).step_by(2 * half) {
-                                let [a, b] = buf[k + half];
-                                let [u, v] = buf[k];
-                                let (r, t) = (a * c - b * s, a * s + b * c);
-                                buf[k] = [u + r, v + t];
-                                buf[k + half] = [u - r, v - t];
-                            }
-                        }
-                        half *= 2;
-                    }
-                    out.copy_from_slice(&buf.as_flattened()[..len + 2]);
-                });
+            super::fourier::spectrum([len, hop, frames, signal], x, window.then(|| src(1)), dst);
         }
         _ => unreachable!(),
     }
