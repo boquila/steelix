@@ -218,6 +218,23 @@ impl Cpu {
             let uses = p.uses();
             let mut shared = std::collections::HashMap::new();
             for (index, s) in p.steps.iter_mut().enumerate() {
+                if let Op::DepthTranspose {
+                    input: [b, h, w, c],
+                    output,
+                } = s.op
+                    && c.is_multiple_of(16)
+                    && h.checked_mul(2) == Some(output[1])
+                    && w.checked_mul(2) == Some(output[2])
+                    && output[0] == b
+                    && output[3] == c
+                    && uses[s.src[1]] == 1
+                    && let Some(weights) = &mut p.slots[s.src[1]].initial
+                    && c.checked_mul(16) == Some(weights.len())
+                {
+                    simd::transpose::pack(weights);
+                    kernels[index] = Kernel::Vectorized;
+                    continue;
+                }
                 if let Op::LayerNorm { width, .. } = s.op
                     && width >= 64
                     && width.is_multiple_of(16)
@@ -484,6 +501,9 @@ impl Executable for Runner {
                     // SAFETY: only AVX-512 hosts select these kernels at load time.
                     unsafe {
                         match s.op {
+                            Op::DepthTranspose { input, .. } => {
+                                simd::transpose::run(input, src(0), src(1), &mut dst[..s.len])
+                            }
                             Op::Copy { .. } => {
                                 stitch::write(&s.op, _kernel, src(0), &mut dst[..s.len])
                             }

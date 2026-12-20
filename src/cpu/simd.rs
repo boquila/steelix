@@ -3,6 +3,7 @@
 pub(super) mod projection;
 pub(super) mod resize;
 pub(super) mod stem;
+pub(super) mod transpose;
 pub(super) mod window;
 pub(super) mod winograd;
 use super::*;

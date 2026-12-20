@@ -352,6 +352,7 @@ mod tests {
             ([2, 3, 2, 64], true),
             ([2, 2, 3, 32], false),
             ([2, 3, 4, 16], true),
+            ([2, 3, 3, 32], true),
         ] {
             let p = plan(dims, masked);
             assert!(eligible(&p));
@@ -363,6 +364,36 @@ mod tests {
                 traffic::fuse(&mut fused).as_slice(),
                 [Kernel::Window { .. }]
             ));
+            let mut p = p;
+            if masked && dims[1] == dims[2] {
+                // Both biases have the same size and must remain live while
+                // the arena reuses other slots. Derive each from the input.
+                for (i, dst) in [6, 7].into_iter().enumerate() {
+                    let len = p.slots[dst].size;
+                    p.slots[dst].initial = None;
+                    p.steps.insert(
+                        i,
+                        Step {
+                            op: Op::Copy {
+                                rows: 1,
+                                width: len,
+                                from: i * len,
+                                to: 0,
+                                src_pitch: p.slots[p.input].size,
+                                dst_pitch: len,
+                            },
+                            src: vec![p.input],
+                            dst,
+                            len,
+                        },
+                    );
+                }
+                let mut lowered = p.clone();
+                assert!(matches!(
+                    traffic::fuse(&mut lowered).last(),
+                    Some(Kernel::Window { .. })
+                ));
+            }
             let x = values(p.slots[0].size, 43);
             let eval = |mut exec: Box<dyn Executable>| {
                 let mut out = Tensor {
