@@ -18,6 +18,7 @@ struct Builder {
     values: HashMap<String, Data>,
     ints: HashMap<String, Vec<i64>>,
     sequences: HashMap<String, Vec<Data>>,
+    stacked: HashSet<String>,
     batch: Option<usize>,
     opset: i64,
     integral: HashSet<String>,
@@ -130,6 +131,7 @@ pub fn load_batch(
         values: HashMap::new(),
         ints: HashMap::new(),
         sequences: HashMap::new(),
+        stacked: HashSet::new(),
         batch: None,
         opset,
         integral: HashSet::new(),
@@ -407,6 +409,9 @@ impl Builder {
                         && n.string("coordinate_transformation_mode", b"half_pixel")
                             == b"half_pixel"
                         && n.input.len() == 4
+                        && !n.input[3].is_empty()
+                        && n.attr("axes").is_none()
+                        && n.int("antialias", 0) == 0
                         || n.string("mode", b"nearest") == b"nearest"
                             && n.string("coordinate_transformation_mode", b"half_pixel")
                                 == b"asymmetric"
@@ -417,7 +422,12 @@ impl Builder {
                 let sizes;
                 let s = if let Some(key) = n.input.get(3).filter(|k| !k.is_empty()) {
                     let dst = dims(self.integers(key)?)?;
-                    ensure!(dst.len() == 4 && dst[1] == input[3], "resize sizes");
+                    ensure!(
+                        dst.len() == 4
+                            && (dst[0] == input[0] || dst[0] == 1 && self.batch == Some(input[0]))
+                            && dst[1] == input[3],
+                        "resize sizes"
+                    );
                     if n.string("mode", b"nearest") == b"linear" {
                         let output = [input[0], dst[2], dst[3], input[3]];
                         let d = self.alloc(vec![input[0], input[3], dst[2], dst[3]], true)?;
@@ -465,6 +475,7 @@ impl Builder {
             }
             "Add" | "Sub" | "Mul" | "Div" | "Max" | "Pow" | "Equal" | "GreaterOrEqual"
             | "Greater" | "Less" | "Mod" => {
+                ensure!(n.input.len() == 2, "expected two operands");
                 let y = self.get(n.arg(1)?)?;
                 let channel = x.nhwc
                     && y.shape.len() == 4
@@ -513,6 +524,7 @@ impl Builder {
                     "GreaterOrEqual" => Binary::GreaterEqual,
                     "Greater" => Binary::Greater,
                     "Less" => Binary::Less,
+                    "Mod" if n.int("fmod", 0) == 1 => Binary::Fmod,
                     "Mod" => Binary::Mod,
                     "Div" if self.integral.contains(n.arg(0)?) => Binary::IntDiv,
                     _ => Binary::Div,
@@ -659,6 +671,12 @@ impl Builder {
                 let p = n
                     .attr("perm")
                     .map_or_else(|| Ok((0..x.shape.len()).rev().collect()), |a| dims(&a.ints))?;
+                ensure!(
+                    self.batch.is_none()
+                        || p.first() == Some(&0)
+                        || self.plan.slots[x.id].initial.is_some(),
+                    "transpose moves the sample axis"
+                );
                 self.permute(x, &p)?
             }
             "Softmax" => {
@@ -666,6 +684,10 @@ impl Builder {
                     n.int("axis", if self.opset < 13 { 1 } else { -1 }),
                     x.shape.len(),
                 )?;
+                ensure!(
+                    self.batch.is_none() || i != 0 || self.plan.slots[x.id].initial.is_some(),
+                    "softmax across samples"
+                );
                 let axis = if self.opset < 13 {
                     size(&x.shape[i..])?
                 } else {
@@ -781,6 +803,13 @@ impl Builder {
             axis(n.int("axis", 0), rank)?
         };
         let concat = n.op == "Concat";
+        if self.batch.is_some() && ax == 0 && self.plan.slots[x.id].initial.is_none() {
+            ensure!(
+                concat && n.input.iter().all(|v| self.stacked.contains(v)),
+                "copy across samples"
+            );
+            self.stacked.insert(n.output[0].clone());
+        }
         let mut inputs = if concat {
             n.input
                 .iter()
@@ -906,6 +935,17 @@ impl Builder {
         let pad = [pt, pl];
         let pool = matches!(n.op.as_str(), "MaxPool" | "AveragePool");
         let trans = n.op == "ConvTranspose";
+        ensure!(
+            n.op != "AveragePool"
+                || [pt, pl, pb, pr] == [0; 4]
+                || n.int("count_include_pad", 0) == 1,
+            "padded AveragePool requires count_include_pad=1"
+        );
+        ensure!(
+            !trans
+                || n.list("output_padding", &[0, 0]) == [0, 0] && n.attr("output_shape").is_none(),
+            "unsupported ConvTranspose output controls"
+        );
         let groups = usize::try_from(n.int("group", 1))?;
         ensure!(
             groups > 0
@@ -941,12 +981,7 @@ impl Builder {
             }
             if trans {
                 ensure!(
-                    groups == 1
-                        && co == c
-                        && [kh, kw] == stride
-                        && [pt, pl, pb, pr] == [0; 4]
-                        && n.list("output_padding", &[0, 0]) == [0, 0]
-                        && n.attr("output_shape").is_none(),
+                    groups == 1 && co == c && [kh, kw] == stride && [pt, pl, pb, pr] == [0; 4],
                     "requires non-overlapping ConvTranspose"
                 );
                 (ci, kh, kw, wt.id)

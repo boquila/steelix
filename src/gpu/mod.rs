@@ -93,6 +93,11 @@ impl Backend for Wgpu {
         let mut cache = HashMap::new();
         for s in &p.steps {
             let (source, grid) = shader::generate(s);
+            ensure!(
+                grid.iter()
+                    .all(|&d| d > 0 && d <= limits.max_compute_workgroups_per_dimension),
+                "dispatch exceeds WGPU limit"
+            );
             let pipeline = if let Some(cached) = cache.get(&source) {
                 w::ComputePipeline::clone(cached)
             } else {

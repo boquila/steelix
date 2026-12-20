@@ -45,10 +45,14 @@ impl Backend for Cpu {
                     && m >= 8
                     && uses[s.src[1]] == 1
                     && let Some(weights) = &p.slots[s.src[1]].initial
-                    && weights.len() == k * n
-                    && s.len == m * n
+                    && k > 0
+                    && k.checked_mul(n) == Some(weights.len())
+                    && m.checked_mul(n) == Some(s.len)
+                    && let Some(capacity) = n
+                        .checked_next_multiple_of(32)
+                        .and_then(|v| v.checked_mul(k))
                 {
-                    let mut panels = vec![0.; n.div_ceil(32) * 32 * k];
+                    let mut panels = vec![0.; capacity];
                     for (i, panel) in panels.chunks_exact_mut(32 * k).enumerate() {
                         let width = (n - i * 32).min(32);
                         for (row, v) in panel.as_chunks_mut::<32>().0.iter_mut().enumerate() {
@@ -196,7 +200,8 @@ pub(crate) fn execute<'a, const PACKED: bool>(
                 }
                 Binary::GreaterEqual => (v >= w) as u8 as f32,
                 Binary::Equal => (v == w) as u8 as f32,
-                Binary::Mod => v.rem_euclid(w),
+                Binary::Mod => v - w * (v / w).floor(),
+                Binary::Fmod => v % w,
                 Binary::Greater => (v > w) as u8 as f32,
                 Binary::Less => (v < w) as u8 as f32,
             };
@@ -346,7 +351,7 @@ pub(crate) fn execute<'a, const PACKED: bool>(
         Op::MatMul { m, k, n } => {
             let y = src(1);
             #[cfg(target_arch = "x86_64")]
-            if is_x86_feature_detected!("avx512f") && n.is_multiple_of(16) {
+            if is_x86_feature_detected!("avx512f") && n >= 16 {
                 // SAFETY: CPU capability checked above. The kernel checks all buffer lengths.
                 unsafe { simd::matmul(m, k, n, x, y, dst) };
                 return;

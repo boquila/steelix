@@ -189,7 +189,11 @@ impl Builder {
         }
     }
     pub(super) fn extra(&mut self, n: &Node, x: Data) -> Result<Data> {
-        let mut x = self.standard(x)?;
+        let mut x = if matches!(n.op.as_str(), "Shape" | "Size") {
+            x
+        } else {
+            self.standard(x)?
+        };
         let rank = x.shape.len();
         let len = size(&x.shape)?;
         let op = n.op.as_str();
@@ -203,7 +207,8 @@ impl Builder {
                         (a as usize).min(rank)
                     }
                 };
-                let s = &x.shape[norm(n.int("start", 0))..norm(n.int("end", rank as i64))];
+                let start = norm(n.int("start", 0));
+                let s = &x.shape[start..start.max(norm(n.int("end", rank as i64)))];
                 return self.fixed(vec![s.len()], s.iter().map(|&v| v as f32).collect());
             }
             "ConstantOfShape" => {
@@ -237,6 +242,9 @@ impl Builder {
                     pos.sort_unstable();
                     pos.dedup();
                     ensure!(pos.len() == axes.len(), "duplicate axes");
+                    if self.batch.is_some() && pos == [0] {
+                        self.stacked.insert(n.output[0].clone());
+                    }
                     for a in pos {
                         x.shape.insert(a, 1);
                     }
@@ -255,8 +263,14 @@ impl Builder {
                 }
                 return Ok(x);
             }
-            "Cast" if n.int("to", 1) == 1 || self.integral.contains(n.arg(0)?) => return Ok(x),
+            "Cast"
+                if n.int("to", 0) == 1
+                    || matches!(n.int("to", 0), 6 | 7) && self.integral.contains(n.arg(0)?) =>
+            {
+                return Ok(x);
+            }
             "LayerNormalization" => {
+                ensure!(rank > 0, "normalization requires at least one axis");
                 let width = x.shape[rank - 1];
                 let scale = self.get(n.arg(1)?)?;
                 let bias = self.get(n.arg(2)?)?;
@@ -282,7 +296,7 @@ impl Builder {
                 let width = x.shape[a];
                 let (shape, kernel) = if op == "Gather" {
                     ensure!(
-                        self.batch.is_none() || a != 0 || self.plan.slots[y.id].initial.is_some(),
+                        self.batch.is_none() || a != 0 || self.plan.slots[x.id].initial.is_some(),
                         "batch-relative gather indices"
                     );
                     let mut shape = x.shape;
@@ -349,6 +363,13 @@ impl Builder {
                     .collect::<Result<Dims>>()?;
                 axes.sort_unstable();
                 let a = *axes.first().context("missing reduction axes")?;
+                ensure!(
+                    self.batch.is_none()
+                        || a != 0
+                        || self.plan.slots[x.id].initial.is_some()
+                        || self.stacked.contains(n.arg(0)?),
+                    "reduction across samples"
+                );
                 let end = a + axes.len();
                 ensure!(axes.iter().copied().eq(a..end), "expected consecutive axes");
                 let width = size(&x.shape[a..end])?;
@@ -372,9 +393,25 @@ impl Builder {
             "DFT" | "STFT" => {
                 let window = op == "STFT";
                 let length = self.scalar(n, if window { 3 } else { 1 })? as usize;
+                let transform_axis = if window {
+                    -2
+                } else if self.opset < 20 {
+                    n.int("axis", 1)
+                } else if n.input.get(2).is_some_and(|k| !k.is_empty()) {
+                    self.scalar(n, 2)? as i64
+                } else {
+                    -2
+                };
+                ensure!(
+                    rank >= 2
+                        && n.int("inverse", 0) == 0
+                        && axis(transform_axis, rank)? == rank - 2,
+                    "expected forward transform on penultimate axis"
+                );
                 let signal = x.shape[rank - 2];
                 ensure!(
                     x.shape[rank - 1] == 1
+                        && length >= 2
                         && length.is_power_of_two()
                         && length <= 1024
                         && length <= signal
@@ -425,7 +462,8 @@ impl Builder {
                     "Floor" => Map::Floor,
                     "Ceil" => Map::Ceil,
                     "Not" => Map::Not,
-                    "Cast" => Map::Trunc,
+                    "Cast" if matches!(n.int("to", 0), 6 | 7) => Map::Trunc,
+                    "Cast" if n.int("to", 0) == 9 => Map::Bool,
                     "Erf" => Map::Erf,
                     "Gelu" => Map::Gelu,
                     "Clip" => Map::Clip(

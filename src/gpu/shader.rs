@@ -55,6 +55,7 @@ pub(super) fn generate(s: &Step) -> (String, [u32; 2]) {
                 Binary::Max => "max(x,y)".into(),
                 Binary::Pow => "select(pow(x,y),x*x,y==2.0)".into(),
                 Binary::Mod => "x-y*floor(x/y)".into(),
+                Binary::Fmod => "x-y*trunc(x/y)".into(),
                 Binary::GreaterEqual => "select(0.0,1.0,x>=y)".into(),
                 Binary::Greater => "select(0.0,1.0,x>y)".into(),
                 Binary::Less => "select(0.0,1.0,x<y)".into(),
@@ -174,6 +175,16 @@ pub(super) fn generate(s: &Step) -> (String, [u32; 2]) {
             "@group(0) @binding({j}) var<storage,{mode}> {name}:array<{ty}>;"
         )
         .unwrap();
+    }
+    if let Some((width, epsilon)) = match s.op {
+        Op::Softmax { axis, inner: 1 } if axis >= 128 => Some((axis, None)),
+        Op::LayerNorm { width, epsilon } if width >= 128 => Some((width, Some(epsilon))),
+        _ => None,
+    } {
+        let rows = s.len / width;
+        let gx = rows.min(65535);
+        code.push_str(&ops::row_reduction(width, epsilon, rows, gx));
+        return (code, [gx as u32, rows.div_ceil(gx) as u32]);
     }
     if matches!(s.op, Op::Fourier { .. }) {
         code.push_str(&body);

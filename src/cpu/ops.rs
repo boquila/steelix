@@ -32,6 +32,7 @@ pub(super) fn execute<'a>(op: &Op, src: impl Fn(usize) -> &'a [f32], dst: &mut [
                         Map::Gelu => {
                             0.5 * v * (1. + libm::erff(v * std::f32::consts::FRAC_1_SQRT_2))
                         }
+                        Map::Bool => (v != 0.) as u8 as f32,
                         Map::Not => (v == 0.) as u8 as f32,
                         Map::Clip(lo, hi) => v.max(lo).min(hi),
                     }

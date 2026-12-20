@@ -52,6 +52,7 @@ pub enum Binary {
     Equal,
     GreaterEqual,
     Mod,
+    Fmod,
     Greater,
     Less,
 }
@@ -70,6 +71,7 @@ pub enum Map {
     Erf,
     Gelu,
     Not,
+    Bool,
     Clip(f32, f32),
 }
 #[derive(Debug, Clone, Copy)]

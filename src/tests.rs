@@ -452,6 +452,31 @@ fn run_hub_ops<B: Backend + 'static>(backend: impl Fn() -> B) {
         assert!((v - expected).abs() < 1e-5);
     }
 
+    let graph = model(
+        &[2, 201],
+        vec![
+            node("LayerNormalization", &["x", "w", "b"], &["centered"]),
+            node("Softmax", &["centered"], &["p"]),
+        ],
+        vec![
+            floats("w", &[201], &[1.; 201]),
+            floats("b", &[201], &[0.; 201]),
+        ],
+        &["p"],
+    );
+    let mut s = Session::builder()
+        .with_backend(backend())
+        .commit_from_memory(&graph)
+        .unwrap();
+    let x = ndarray::Array2::from_shape_fn((2, 201), |(i, j)| if i == 0 { 1. } else { j as f32 });
+    let out = s
+        .run(inputs![TensorRef::from_array_view(x.view()).unwrap()])
+        .unwrap();
+    let values = out[0].as_slice();
+    assert!(values[..201].iter().all(|v| (*v - 1. / 201.).abs() < 1e-6));
+    assert!(values[201..].windows(2).all(|p| p[1] > p[0]));
+    assert!((values[201..].iter().sum::<f32>() - 1.).abs() < 1e-5);
+
     for n in [35, 64] {
         let w: Vec<_> = (0..3 * n).map(|i| (i % 7) as f32 / 8.).collect();
         let graph = model(
@@ -515,4 +540,46 @@ fn hub_ops_on_cpu() {
 #[ignore = "requires a WGPU adapter"]
 fn hub_ops_on_wgpu() {
     run_hub_ops(|| crate::gpu::Wgpu);
+}
+#[test]
+fn specialization_keeps_samples_independent() {
+    let mut transpose = node("Transpose", &["x"], &["t"]);
+    transpose.attrs.push(Attr {
+        name: "perm".into(),
+        ints: vec![1, 0],
+        ..Default::default()
+    });
+    let x = array![[1., 2.], [3., 4.]];
+    for (nodes, expected) in [
+        (
+            vec![transpose, node("Reshape", &["t", "s"], &["out"])],
+            [1., 2., 3., 4.],
+        ),
+        (
+            vec![
+                node("Gather", &["x", "zero"], &["g"]),
+                node("Add", &["x", "g"], &["out"]),
+            ],
+            [2., 4., 6., 8.],
+        ),
+        (
+            vec![node("Softmax", &["x"], &["out"]).with_int("axis", 0)],
+            [1.; 4],
+        ),
+    ] {
+        let graph = model(
+            &[1, 2],
+            nodes,
+            vec![integers("s", &[1, 2]), integers("zero", &[0])],
+            &["out"],
+        );
+        let mut s = Session::builder()
+            .with_batch_size(2)
+            .commit_from_memory(&graph)
+            .unwrap();
+        let out = s
+            .run(inputs![TensorRef::from_array_view(x.view()).unwrap()])
+            .unwrap();
+        assert_eq!(out[0].as_slice(), expected);
+    }
 }

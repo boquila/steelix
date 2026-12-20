@@ -171,17 +171,25 @@ unsafe fn depthwise(c: Conv, x: &[f32], w: &[f32], bias: &[f32], out: &mut [f32]
 
 #[target_feature(enable = "avx512f")]
 pub(super) fn matmul(m: usize, k: usize, n: usize, x: &[f32], y: &[f32], dst: &mut [f32]) {
-    assert!(m > 0 && k > 0 && n > 0 && n.is_multiple_of(16));
+    assert!(m > 0 && k > 0 && n >= 16);
     let rows = dst.len() / n;
-    assert!(rows.is_multiple_of(m) && x.len() >= rows * k && y.len() >= (rows / m) * k * n);
+    assert!(
+        dst.len().is_multiple_of(n)
+            && rows.is_multiple_of(m)
+            && rows.checked_mul(k).is_some_and(|len| x.len() >= len)
+            && (rows / m)
+                .checked_mul(k)
+                .and_then(|v| v.checked_mul(n))
+                .is_some_and(|len| y.len() >= len)
+    );
     let tile = 8;
-    dst.par_chunks_mut(n * tile)
+    dst.par_chunks_mut(n.checked_mul(tile).unwrap())
         .enumerate()
         .for_each(|(i, out)| {
             let row = i * tile;
             let a = &x[row * k..];
             let b = &y[row / m * k * n..];
-            // SAFETY: all workers have AVX-512, n is a multiple of 16 and
+            // SAFETY: all workers have AVX-512. Masks cover the final panel and
             // each tile stays within one batch. Inputs span m*k and k*n.
             unsafe {
                 if out.len() != n * tile || row % m + tile > m {
@@ -204,13 +212,15 @@ unsafe fn product<const ROWS: usize, const V: usize>(
     b: &[f32],
     out: &mut [f32],
 ) {
-    // SAFETY: matmul supplies ROWS complete rows and V full vectors per block.
+    // SAFETY: matmul supplies ROWS complete rows, and V=2 only for whole pairs of vectors.
     unsafe {
         for j in (0..n).step_by(V * 16) {
+            let mask = ((1u32 << (n - j).min(16)) - 1) as u16;
             let mut acc = [[_mm512_setzero_ps(); V]; ROWS];
             for t in 0..k {
-                let w: [_; V] =
-                    std::array::from_fn(|v| _mm512_loadu_ps(b.as_ptr().add(t * n + j + v * 16)));
+                let w: [_; V] = std::array::from_fn(|v| {
+                    _mm512_maskz_loadu_ps(mask, b.as_ptr().add(t * n + j + v * 16))
+                });
                 for (i, row) in acc.iter_mut().enumerate() {
                     let x = _mm512_set1_ps(*a.as_ptr().add(i * k + t));
                     for v in 0..V {
@@ -220,7 +230,7 @@ unsafe fn product<const ROWS: usize, const V: usize>(
             }
             for (i, row) in acc.iter().enumerate() {
                 for (v, &z) in row.iter().enumerate() {
-                    _mm512_storeu_ps(out.as_mut_ptr().add(i * n + j + v * 16), z);
+                    _mm512_mask_storeu_ps(out.as_mut_ptr().add(i * n + j + v * 16), mask, z);
                 }
             }
         }
@@ -235,9 +245,11 @@ pub(super) fn linear(m: usize, k: usize, n: usize, x: &[f32], weights: &[f32], d
         m > 0
             && n > 0
             && k > 0
-            && x.len() >= m * k
-            && dst.len() == m * n
-            && weights.len() == n.div_ceil(32) * 32 * k
+            && m.checked_mul(k).is_some_and(|len| x.len() >= len)
+            && m.checked_mul(n) == Some(dst.len())
+            && n.checked_next_multiple_of(32)
+                .and_then(|v| v.checked_mul(k))
+                == Some(weights.len())
     );
     struct Output(*mut f32);
     // SAFETY: only disjoint column panels are sent to workers, and the

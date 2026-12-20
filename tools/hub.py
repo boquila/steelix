@@ -110,6 +110,13 @@ def compare(work, shape):
     return results
 
 
+def failed(row):
+    return "error" in row or (
+        row["runtime"] == "steelix"
+        and (not row.get("outputs") or any(o["outside"] for o in row["outputs"]))
+    )
+
+
 def run(args):
     CACHE.mkdir(exist_ok=True, parents=True)
     work = CACHE / f"{args.runtime}-{args.backend}-{args.batch}"
@@ -118,11 +125,16 @@ def run(args):
     env = dict(os.environ, BENCH_WARMUP=str(args.warmup))
     if args.runtime == "steelix":
         env["SAVE_OUTPUTS"] = "1"
+    failures = []
+    matched = set()
     for path in catalog(args.models):
         if args.only and path.stem not in args.only:
             continue
+        matched.add(path.stem)
         dest = work / (path.stem + ".json")
         if args.resume and dest.exists():
+            if failed(json.loads(dest.read_bytes())):
+                failures.append(path.stem)
             continue
         env["STEELIX_BQ_MODEL"] = str(path.resolve())
         result = prepare(path, args.batch, work)
@@ -157,6 +169,13 @@ def run(args):
             result["error"] = str(exc)
             print(path.stem, "FAILED", str(exc)[:120], flush=True)
         dest.write_text(json.dumps(result))
+        if failed(result):
+            failures.append(path.stem)
+    failures.extend(sorted(set(args.only or []) - matched))
+    if failures:
+        raise SystemExit(
+            "Failed execution or raw output comparison for " + ", ".join(failures)
+        )
 
 
 if __name__ == "__main__":
