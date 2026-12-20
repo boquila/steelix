@@ -420,23 +420,22 @@ pub(super) fn projection(
     }
     code.push_str("workgroupBarrier();}");
     if compact {
-        // Reuse the now-dead weight tile to scatter the original rows in
-        // parallel, including long runs spanning several workgroup heights.
-        assert!(tk >= tm);
+        // A lane owns the same four columns throughout a complete run.
+        // Write them directly from registers, even for a single unique row.
         for r in 0..rows {
-            write!(code, "right[t+{}u]=z{r};", r * lanes).unwrap();
+            write!(
+                code,
+                "let idx{r}=start+l.y+{}u;
+                if(idx{r}<runCount){{
+                    let stop=runs[2u+idx{r}];
+                    for(var i=runs[1u+idx{r}];i<stop;i++){{
+                        dst[i*{pitch}u+j]=z{r};
+                    }}
+                }}",
+                r * th
+            )
+            .unwrap();
         }
-        write!(
-            code,
-            "workgroupBarrier();
-            let fromRow=runs[1u+start];
-            let endRow=runs[1u+min(start+{tm}u,runCount)];
-            for(var i=fromRow+l.y;i<endRow;i+={th}u){{
-                let localRow=runs[{m}u+2u+i]-start;
-                dst[i*{pitch}u+j]=right[localRow*{tw}u+l.x];
-            }}"
-        )
-        .unwrap();
     } else if pool {
         // The last group can span fewer than 64 columns. All lanes
         // participate in both reductions, only valid lanes may store.

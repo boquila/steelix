@@ -552,7 +552,7 @@ fn row_compaction_guards_and_shaders() {
     let storage = |p: &Plan| p.slots.iter().map(|s| s.size).sum::<usize>();
     let original = storage(&p);
     let commands = runs::lower(&p.steps, &mut p.slots, schedule);
-    assert_eq!(storage(&p), original + 3 * 384 + 2);
+    assert_eq!(storage(&p), original + 2 * 384 + 2);
     for s in &commands {
         let (source, _) = s.kernel.generate();
         let module =
@@ -625,7 +625,7 @@ fn row_compaction_distinguishes_signed_zero_on_wgpu() {
     // Read the integer map back directly. A later FP32 projection could
     // erase the sign and hide an incorrectly merged pair of rows.
     let (rows, t, heads, hidden) = (384, 128, 3, 4);
-    let len = 2 * rows + 2;
+    let len = rows + 2;
     let mut pos = vec![0.; rows];
     let mut bias = vec![0.; rows * heads * t];
     pos[t + 29] = -0.;
@@ -670,10 +670,5 @@ fn row_compaction_distinguishes_signed_zero_on_wgpu() {
     assert_eq!(get(0), starts.len() - 1);
     for (i, &start) in starts.iter().enumerate() {
         assert_eq!(get(1 + i), start);
-    }
-    for (i, pair) in starts.windows(2).enumerate() {
-        for row in pair[0]..pair[1] {
-            assert_eq!(get(2 + rows + row), i);
-        }
     }
 }
