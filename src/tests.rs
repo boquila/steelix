@@ -282,6 +282,36 @@ fn custom_conv_activations_and_dynamic_weights() {
 }
 
 #[test]
+fn residual_relu_with_shared_input_and_partial_panels() {
+    // The shortcut remains observable. Its 35 channels exercise the last
+    // partial output vector, and the 10 pixels include a partial tile.
+    let bytes = model(
+        &[2, 1, 1, 5],
+        vec![
+            node("Conv", &["x", "a"], &["skip"]),
+            node("Conv", &["skip", "b"], &["branch"]),
+            node("Add", &["skip", "branch"], &["sum"]),
+            node("Relu", &["sum"], &["result"]),
+        ],
+        vec![
+            floats("a", &[35, 1, 1, 1], &[1.; 35]),
+            floats("b", &[35, 35, 1, 1], &[-1.; 35 * 35]),
+        ],
+        &["result", "skip"],
+    );
+    let mut session = Session::builder().commit_from_memory(&bytes).unwrap();
+    let x = [-2., -1., 0., 1., 2., 3., 4., 5., -3., -4.];
+    let out = session
+        .run(inputs![TensorRef::from_slice([2, 1, 1, 5], &x).unwrap()])
+        .unwrap();
+    for i in 0..350 {
+        let v = x[i / 175 * 5 + i % 5];
+        assert_eq!(out[1].as_slice()[i], v);
+        assert_eq!(out[0].as_slice()[i], (-34. * v).max(0.));
+    }
+}
+
+#[test]
 fn convolution_padding_tail_and_fusion() {
     run_convolution(Cpu::default);
 }
@@ -404,23 +434,147 @@ fn integers(name: &str, values: &[i64]) -> Tensor {
 }
 
 #[test]
-fn hub_container_and_fixed_batch() {
+fn spatial_zero_padding_combines_with_existing_conv_padding() {
+    use crate::backend::Op;
+    for expose in [false, true] {
+        let mut conv = node("Conv", &["padded", "kernel"], &["out"]);
+        conv.attrs.push(Attr {
+            name: "pads".into(),
+            ints: vec![0, 1, 1, 0],
+            ..Default::default()
+        });
+        let mut outputs = vec!["out"];
+        if expose {
+            outputs.push("padded");
+        }
+        let graph = model(
+            &[1, 1, 2, 2],
+            vec![node("Pad", &["x", "pads"], &["padded"]), conv],
+            vec![
+                integers("pads", &[0, 0, 1, 0, 0, 0, 0, 1]),
+                floats("kernel", &[1, 1, 2, 2], &[1.; 4]),
+            ],
+            &outputs,
+        );
+        let (plan, _, _) = crate::import::load_batch(graph.as_slice(), None, None).unwrap();
+        assert_eq!(
+            plan.steps.iter().any(|s| matches!(s.op, Op::Remap { .. })),
+            expose
+        );
+        let mut session = Session::builder().commit_from_memory(&graph).unwrap();
+        for v in [1., 2.] {
+            let input = [v, 2. * v, 3. * v, 4. * v];
+            let out = session
+                .run(inputs![
+                    TensorRef::from_slice([1, 1, 2, 2], &input).unwrap()
+                ])
+                .unwrap();
+            assert_eq!(out[0].shape(), [1, 1, 3, 3]);
+            assert_eq!(
+                out[0].as_slice(),
+                [1., 3., 2., 4., 10., 6., 3., 7., 4.].map(|x| x * v)
+            );
+            if expose {
+                assert_eq!(
+                    out[1].as_slice(),
+                    [0., 0., 0., 1., 2., 0., 3., 4., 0.].map(|x| x * v)
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn oversized_combined_padding_stays_separate() {
+    let mut conv = node("Conv", &["padded", "w"], &["out"]);
+    conv.attrs.push(Attr {
+        name: "pads".into(),
+        ints: vec![1, 0, 0, 0],
+        ..Default::default()
+    });
+    let graph = model(
+        &[1, 1, 1, 1],
+        vec![node("Pad", &["x", "pads"], &["padded"]), conv],
+        vec![
+            integers("pads", &[0, 0, 65536, 0, 0, 0, 0, 0]),
+            floats("w", &[1, 1, 1, 1], &[1.]),
+        ],
+        &["out"],
+    );
+    let (plan, _, _) = crate::import::load_batch(graph.as_slice(), None, None).unwrap();
+    assert!(
+        plan.steps
+            .iter()
+            .any(|s| matches!(s.op, crate::backend::Op::Remap { .. }))
+    );
+}
+
+#[test]
+fn overflowing_filter_transform_uses_direct_convolution() {
+    let mut conv = node("Conv", &["x", "w"], &["out"]);
+    conv.attrs.push(Attr {
+        name: "pads".into(),
+        ints: vec![1; 4],
+        ..Default::default()
+    });
+    let mut weights = vec![0.; 64 * 48 * 9];
+    weights[0] = f32::MAX;
+    weights[2] = f32::MAX;
+    let graph = model(
+        &[1, 48, 7, 7],
+        vec![conv],
+        vec![floats("w", &[64, 48, 3, 3], &weights)],
+        &["out"],
+    );
+    let mut session = Session::builder().commit_from_memory(&graph).unwrap();
+    let x = vec![0.; 48 * 7 * 7];
+    let out = session
+        .run(inputs![TensorRef::from_slice([1, 48, 7, 7], &x).unwrap()])
+        .unwrap();
+    assert!(out[0].as_slice().iter().all(|&v| v == 0.));
+}
+
+#[test]
+fn returned_buffers_preserve_aliases_and_constants_across_calls() {
+    let graph = model(
+        &[2, 3, 2, 2],
+        vec![
+            node("Relu", &["x"], &["a"]),
+            node("Identity", &["a"], &["out"]),
+        ],
+        vec![floats("constant", &[2], &[1., 2.])],
+        &["x", "out", "a", "constant"],
+    );
+    let mut session = Session::builder().commit_from_memory(&graph).unwrap();
+    for x in [-1., 5., -3.] {
+        let input = [x; 24];
+        let out = session
+            .run(inputs![
+                TensorRef::from_slice([2, 3, 2, 2], &input).unwrap()
+            ])
+            .unwrap();
+        assert_eq!(out[0].as_slice(), input);
+        assert_eq!(out[1].as_slice(), [x.max(0.); 24]);
+        assert_eq!(out[2].as_slice(), out[1].as_slice());
+        assert_eq!(out[3].as_slice(), [1., 2.]);
+    }
+}
+
+#[test]
+fn truncated_graph_and_fixed_batch() {
     let graph = model(
         &[1, 2, 2],
         vec![node("Reshape", &["x", "s"], &["out"])],
         vec![integers("s", &[1, -1])],
         &["out"],
     );
-    let mut bq = b"BQMODEL\x01\x02\0\0\0{}".to_vec();
-    bq.extend((graph.len() as u32).to_le_bytes());
-    bq.extend(graph);
-    for n in [0, 7, 10, 12, 15, bq.len() - 1] {
-        assert!(Session::builder().commit_from_memory(&bq[..n]).is_err());
+    for n in [0, 7, 10, 12, 15, graph.len() - 1] {
+        assert!(Session::builder().commit_from_memory(&graph[..n]).is_err());
     }
     for batch in [1, 2, 4] {
         let mut session = Session::builder()
             .with_batch_size(batch)
-            .commit_from_memory(&bq)
+            .commit_from_memory(&graph)
             .unwrap();
         assert_eq!(session.execution_batch_size(), batch);
         let x =
@@ -431,6 +585,76 @@ fn hub_container_and_fixed_batch() {
         assert_eq!(result[0].shape(), [batch, 4]);
         assert_eq!(result[0].as_slice(), x.as_slice().unwrap());
     }
+}
+
+fn ranked_gather_graph(divisor: i64) -> Vec<u8> {
+    model(
+        &[1, 5, 3],
+        vec![
+            node("ReduceMax", &["x", "last"], &["max"]).with_int("keepdims", 0),
+            node("TopK", &["max", "three"], &["best", "rows"]),
+            node("Unsqueeze", &["rows", "last"], &["column"]),
+            node("Flatten", &["column"], &["flat"]).with_int("axis", 2),
+            node("Tile", &["column", "repeat"], &["positions"]),
+            node("GatherElements", &["x", "positions"], &["values"]).with_int("axis", 1),
+            node("Flatten", &["values"], &["scores"]).with_int("axis", 1),
+            node("TopK", &["scores", "four"], &["top", "ranks"]),
+            node("Div", &["ranks", "divisor"], &["indices"]),
+            node("Gather", &["flat", "indices"], &["selected"]).with_int("axis", 0),
+            node("Tile", &["selected", "repeat"], &["expanded"]),
+            node("GatherElements", &["x", "expanded"], &["out"]).with_int("axis", 1),
+        ],
+        vec![
+            integers("last", &[-1]),
+            integers("three", &[3]),
+            integers("four", &[4]),
+            integers("divisor", &[divisor]),
+            integers("repeat", &[1, 1, 3]),
+        ],
+        &["selected", "out"],
+    )
+}
+
+fn run_ranked_gather(backend: impl Backend + 'static) {
+    let graph = ranked_gather_graph(3);
+    let mut s = Session::builder()
+        .with_backend(backend)
+        .with_batch_size(2)
+        .commit_from_memory(&graph)
+        .unwrap();
+    assert_eq!(s.execution_batch_size(), 2);
+    let x = [
+        1., 4., 0., 10., 7., 9., 3., 15., 14., 11., 2., 12., 8., 5., 6., 18., 6., 9., 5., 11., 17.,
+        16., 8., 7., 1., 2., 3., 15., 10., 14.,
+    ];
+    let y = s
+        .run(inputs![TensorRef::from_slice([2, 5, 3], &x).unwrap()])
+        .unwrap();
+    assert_eq!(y[0].shape(), [2, 4, 1]);
+    assert_eq!(y[0].as_slice(), [2., 2., 3., 3., 0., 1., 2., 1.]);
+    assert_eq!(y[1].shape(), [2, 4, 3]);
+    for (i, &row) in y[0].as_slice().iter().enumerate() {
+        let start = 15 * (i / 4) + 3 * row as usize;
+        assert_eq!(&y[1].as_slice()[3 * i..3 * i + 3], &x[start..start + 3]);
+    }
+}
+
+#[test]
+fn ranked_gather_keeps_samples_independent() {
+    run_ranked_gather(Cpu::default());
+    // Nine candidate scores divided by two can address rows three and
+    // four, outside a sample's three-row lookup table.
+    for divisor in [0, 2] {
+        let graph = ranked_gather_graph(divisor);
+        assert!(crate::import::load_batch(graph.as_slice(), None, Some(2)).is_err());
+    }
+}
+
+#[cfg(feature = "wgpu")]
+#[test]
+#[ignore = "requires a WGPU adapter"]
+fn ranked_gather_on_wgpu() {
+    run_ranked_gather(crate::gpu::Wgpu);
 }
 
 #[test]
@@ -456,6 +680,98 @@ fn independent_samples_reuse_singleton_export() {
             .unwrap();
         assert_eq!(result[0].shape(), [3, 2]);
         assert_eq!(result[0].as_slice(), x.as_slice().unwrap());
+    }
+}
+
+#[test]
+fn batched_spatial_planes_and_shared_channels_match_single_samples() {
+    let mut resize = node("Resize", &["planes", "", "", "sizes"], &["resized"]);
+    resize.attrs.push(Attr {
+        name: "mode".into(),
+        s: b"linear".to_vec(),
+        ..Default::default()
+    });
+    let mut pool = node("MaxPool", &["joined"], &["pooled"]);
+    pool.attrs.push(Attr {
+        name: "kernel_shape".into(),
+        ints: vec![1, 1],
+        ..Default::default()
+    });
+    let coords: Vec<_> = (0..18).map(|i| i as f32 - 7.).collect();
+    let graph = model(
+        &[1, 2, 3],
+        vec![
+            node("Unsqueeze", &["x", "zero"], &["planes"]),
+            resize,
+            node("Squeeze", &["resized", "zero"], &["images"]),
+            node("Unsqueeze", &["images", "zero"], &["expanded"]),
+            node("Pad", &["expanded", "pads"], &["padded"]),
+            node("Concat", &["padded", "coords"], &["joined"]).with_int("axis", 1),
+            pool,
+            node("Concat", &["coords", "pooled"], &["out"]).with_int("axis", 1),
+        ],
+        vec![
+            integers("zero", &[0]),
+            integers("sizes", &[1, 1, 3, 4]),
+            integers("pads", &[0, 0, 0, 1, 0, 0, 0, 1]),
+            floats("coords", &[1, 1, 3, 6], &coords),
+        ],
+        &["out", "images"],
+    );
+    let mut single = Session::builder().commit_from_memory(&graph).unwrap();
+    for batch in [2, 4, 8] {
+        let mut joint = Session::builder()
+            .with_batch_size(batch)
+            .commit_from_memory(&graph)
+            .unwrap();
+        assert_eq!(joint.execution_batch_size(), batch);
+        let input: Vec<_> = (0..batch * 6).map(|i| i as f32 - 8.25).collect();
+        let result = joint
+            .run(inputs![
+                TensorRef::from_slice([batch, 2, 3], &input).unwrap()
+            ])
+            .unwrap();
+        assert_eq!(result[0].shape(), [batch, 3, 3, 6]);
+        assert_eq!(result[1].shape(), [batch, 3, 4]);
+        for (i, sample) in input.as_chunks::<6>().0.iter().enumerate() {
+            let expected = single
+                .run(inputs![TensorRef::from_slice([1, 2, 3], sample).unwrap()])
+                .unwrap();
+            for j in 0..2 {
+                let row = expected[j].as_slice();
+                assert_eq!(&result[j].as_slice()[i * row.len()..][..row.len()], row);
+            }
+        }
+    }
+}
+
+#[test]
+fn stacked_spatial_ops_reject_changes_to_sample_axes() {
+    let mut resize = node("Resize", &["planes", "", "", "sizes"], &["out"]);
+    resize.attrs.push(Attr {
+        name: "mode".into(),
+        s: b"linear".to_vec(),
+        ..Default::default()
+    });
+    for op in [
+        resize,
+        node("Pad", &["planes", "pads"], &["out"]),
+        node("Squeeze", &["planes", "two"], &["out"]),
+        node("ReduceMean", &["planes", "one"], &["out"]).with_int("keepdims", 0),
+    ] {
+        let graph = model(
+            &[1, 1, 3],
+            vec![node("Unsqueeze", &["x", "zero"], &["planes"]), op],
+            vec![
+                integers("zero", &[0]),
+                integers("one", &[1]),
+                integers("two", &[2]),
+                integers("sizes", &[1, 2, 1, 3]),
+                integers("pads", &[0, 1, 0, 0, 0, 0, 0, 0]),
+            ],
+            &["out"],
+        );
+        assert!(crate::import::load_batch(graph.as_slice(), None, Some(2)).is_err());
     }
 }
 
@@ -506,6 +822,320 @@ fn unpacked_projection_tail() {
             .map(|r| (0..k).map(|j| r[j] * w[j * n + i % n]).sum::<f32>())
             .fold(f32::NEG_INFINITY, f32::max);
         assert_eq!(v, expected);
+    }
+}
+
+#[cfg(any(target_arch = "x86_64", feature = "wgpu"))]
+fn run_rotary<B: Backend + 'static>(backend: impl Fn() -> B) {
+    use crate::backend::Op;
+    // The final case has unequal halves and must keep the original graph.
+    for (batch, heads, tokens, width, prefix, visible, expected_prefix) in [
+        (2, 1, 3, 4, 1, None, Some(4)),
+        (2, 1, 3, 4, 1, Some("body"), Some(0)),
+        (2, 1, 3, 4, 1, Some("lo"), None),
+        (1, 2, 4, 6, 1, None, Some(6)),
+        (2, 3, 201, 64, 5, None, Some(320)),
+        (2, 1, 4, 5, 1, None, None),
+    ] {
+        let half = width / 2;
+        let high = width - half;
+        let shape = [batch, heads, tokens, width];
+        let x: Vec<f32> = (0..shape.iter().product::<usize>())
+            .map(|i| (i % 37) as f32 - 5.)
+            .collect();
+        let period = (tokens - prefix) * width;
+        let cos: Vec<_> = (0..period).map(|i| (i % 11) as f32 - 5.).collect();
+        let sin: Vec<_> = (0..period).map(|i| ((i * 3) % 13) as f32 - 6.).collect();
+        let mut outputs = vec!["out"];
+        outputs.extend(visible);
+        let table = [(tokens - prefix) as i64, width as i64];
+        let graph = model(
+            &shape.map(|v| v as i64),
+            vec![
+                node("Split", &["x", "sizes"], &["prefix", "body"]).with_int("axis", 2),
+                node("Split", &["body", "halves"], &["lo", "hi"]).with_int("axis", 3),
+                node("Neg", &["hi"], &["neg"]),
+                node("Concat", &["neg", "lo"], &["rotated"]).with_int("axis", 3),
+                node("Mul", &["body", "cos"], &["direct"]),
+                node("Mul", &["rotated", "sin"], &["scaled"]),
+                node("Add", &["direct", "scaled"], &["sum"]),
+                node("Concat", &["prefix", "sum"], &["out"]).with_int("axis", 2),
+            ],
+            vec![
+                integers("sizes", &[prefix as i64, (tokens - prefix) as i64]),
+                integers("halves", &[half as i64, high as i64]),
+                floats("cos", &table, &cos),
+                floats("sin", &table, &sin),
+            ],
+            &outputs,
+        );
+        let (mut plan, _, _) = crate::import::load_batch(graph.as_slice(), None, None).unwrap();
+        crate::backend::rotary::fuse(&mut plan);
+        assert_eq!(
+            plan.steps.iter().find_map(|s| match s.op {
+                Op::Rotary { prefix, .. } => Some(prefix),
+                _ => None,
+            }),
+            expected_prefix
+        );
+        let mut session = Session::builder()
+            .with_backend(backend())
+            .commit_from_memory(&graph)
+            .unwrap();
+        let out = session
+            .run(inputs![TensorRef::from_slice(shape, &x).unwrap()])
+            .unwrap();
+        assert_eq!(out[0].shape(), shape);
+        for (i, &v) in out[0].as_slice().iter().enumerate() {
+            let pos = i % (tokens * width);
+            let rotated = if i % width < high {
+                -x[i + half]
+            } else {
+                x[i - high]
+            };
+            let skip = prefix * width;
+            assert_eq!(
+                v,
+                if pos < skip {
+                    x[i]
+                } else {
+                    x[i] * cos[pos - skip] + rotated * sin[pos - skip]
+                }
+            );
+        }
+        if let Some(name) = visible {
+            let keep = if name == "lo" { half } else { width };
+            let expected: Vec<_> = x
+                .chunks_exact(width)
+                .enumerate()
+                .filter(|(i, _)| i % tokens >= prefix)
+                .flat_map(|(_, row)| row[..keep].iter().copied())
+                .collect();
+            assert_eq!(out[1].as_slice(), expected);
+        }
+    }
+}
+
+#[cfg(any(target_arch = "x86_64", feature = "wgpu"))]
+#[test]
+fn rotary_preserves_prefix_and_observed_slices() {
+    run_rotary(Cpu::default);
+}
+
+#[cfg(feature = "wgpu")]
+#[test]
+#[ignore = "requires a WGPU adapter"]
+fn rotary_on_wgpu() {
+    run_rotary(|| crate::gpu::Wgpu);
+}
+
+#[cfg(feature = "wgpu")]
+fn head_graph(t: usize, post: bool, outputs: &[&str]) -> Vec<u8> {
+    let mut transpose = node("Transpose", &["k"], &["kt"]);
+    transpose.attrs.push(Attr {
+        name: "perm".into(),
+        ints: vec![0, 1, 3, 2],
+        ..Default::default()
+    });
+    let mut nodes = vec![
+        node("Split", &["x", "sizes"], &["q", "k", "v"]).with_int("axis", 1),
+        transpose,
+    ];
+    if post {
+        nodes.push(node("MatMul", &["q", "kt"], &["dots"]));
+        nodes.push(node("Mul", &["dots", "factor"], &["scores"]));
+    } else {
+        nodes.push(node("Mul", &["q", "factor"], &["qs"]));
+        nodes.push(node("Mul", &["kt", "factor"], &["ks"]));
+        nodes.push(node("MatMul", &["qs", "ks"], &["scores"]));
+    }
+    nodes.push(node("Softmax", &["scores"], &["prob"]).with_int("axis", -1));
+    nodes.push(node("MatMul", &["prob", "v"], &["out"]));
+    model(
+        &[2, 3, t as i64, 64],
+        nodes,
+        vec![
+            integers("sizes", &[1, 1, 1]),
+            floats("factor", &[], &[if post { 0.125 } else { 0.35355338 }]),
+        ],
+        outputs,
+    )
+}
+
+#[cfg(feature = "wgpu")]
+#[test]
+fn gpu_attention_respects_scales_and_observed_scores() {
+    use crate::backend::Op;
+    for (t, post, visible, expected) in [
+        (127, true, None, None),
+        (128, false, None, Some(1.)),
+        (201, true, None, Some(0.125)),
+        (257, false, None, Some(1.)),
+        (320, true, None, Some(0.125)),
+        (321, true, None, None),
+        (201, true, Some("dots"), None),
+        (201, true, Some("scores"), None),
+        (257, false, Some("prob"), None),
+    ] {
+        let mut outputs = vec!["out"];
+        outputs.extend(visible);
+        let graph = head_graph(t, post, &outputs);
+        let (mut plan, _, _) = crate::import::load_batch(graph.as_slice(), None, None).unwrap();
+        crate::gpu::attention::fuse(&mut plan);
+        let found = plan.steps.iter().find_map(|s| match s.op {
+            Op::Attention64 { tokens, scale } if tokens == t => Some(scale),
+            _ => None,
+        });
+        assert_eq!(found, expected);
+    }
+}
+
+#[cfg(feature = "wgpu")]
+#[test]
+#[ignore = "requires a WGPU adapter"]
+fn gpu_attention_matches_unfused_heads() {
+    for (t, post) in [(128, false), (201, true), (257, false), (320, true)] {
+        let data: Vec<_> = (0..2 * 3 * t * 64)
+            .map(|i| ((i * 43 + i / 79) % 113) as f32 / 47. - 1.)
+            .collect();
+        let run = |outputs: &[&str]| {
+            let graph = head_graph(t, post, outputs);
+            let mut session = Session::builder()
+                .with_backend(crate::gpu::Wgpu)
+                .commit_from_memory(&graph)
+                .unwrap();
+            let out = session
+                .run(inputs![
+                    TensorRef::from_slice([2, 3, t, 64], &data).unwrap()
+                ])
+                .unwrap();
+            out[0].as_slice().to_vec()
+        };
+        // Exposing the probabilities forces the original kernels.
+        let expected = run(&["out", "prob"]);
+        let actual = run(&["out"]);
+        assert_eq!(actual.len(), 2 * t * 64);
+        for (i, (a, b)) in actual.iter().zip(&expected).enumerate() {
+            assert!(
+                (a - b).abs() < 1e-5,
+                "length {t}, index {i}: {a} versus {b}"
+            );
+        }
+    }
+}
+
+#[test]
+fn explicit_gelu_keeps_division_and_rounding_order() {
+    let run = |show: bool, scale: f32| {
+        let mut outputs = vec!["out"];
+        if show {
+            outputs.push("e");
+        }
+        let graph = model(
+            &[2, 64],
+            vec![
+                node("Div", &["x", "root"], &["d"]),
+                node("Erf", &["d"], &["e"]),
+                node("Add", &["e", "one"], &["sum"]),
+                node("Mul", &["x", "sum"], &["product"]),
+                node("Mul", &["product", "scale"], &["out"]),
+            ],
+            vec![
+                floats("root", &[], &[std::f32::consts::SQRT_2]),
+                floats("one", &[], &[1.]),
+                floats("scale", &[], &[scale]),
+            ],
+            &outputs,
+        );
+        let (plan, _, _) = crate::import::load_batch(graph.as_slice(), None, None).unwrap();
+        assert_eq!(
+            plan.steps
+                .iter()
+                .any(|s| matches!(s.op, crate::backend::Op::Map(crate::backend::Map::ErfGelu))),
+            !show && scale == 0.5
+        );
+        let mut session = Session::builder().commit_from_memory(&graph).unwrap();
+        let x: Vec<_> = (0..128).map(|i| (i as f32 - 64.) / 13.).collect();
+        let out = session
+            .run(inputs![TensorRef::from_slice([2, 64], &x).unwrap()])
+            .unwrap();
+        out[0].as_slice().to_vec()
+    };
+    assert_eq!(run(true, 0.5), run(false, 0.5));
+    assert_ne!(run(false, 0.25), run(false, 0.5));
+}
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn projection_post_ops_preserve_rounding_and_visible_outputs() {
+    use crate::{backend::Op, cpu::post};
+    let data: Vec<_> = (0..256).map(|i| (i as f32 - 125.) / 67.).collect();
+    let weights: Vec<_> = (0..1024).map(|i| (i % 7) as f32 / 11. - 0.3).collect();
+    let run = |tail: &[Node], bias_first: bool, observe: Option<&str>| {
+        let inputs = if bias_first { ["b", "p"] } else { ["p", "b"] };
+        let mut nodes = vec![
+            node("MatMul", &["x", "w"], &["p"]),
+            node("Add", &inputs, &["v"]),
+        ];
+        nodes.extend_from_slice(tail);
+        let mut outputs = vec!["out"];
+        outputs.extend(observe);
+        let graph = model(
+            &[1, 8, 32],
+            nodes,
+            vec![
+                floats("w", &[32, 32], &weights),
+                floats("b", &[32], &data[90..122]),
+                floats("scale", &[32], &data[148..180]),
+                floats("root", &[], &[std::f32::consts::SQRT_2]),
+                floats("one", &[], &[1.]),
+                floats("half", &[], &[0.5]),
+            ],
+            &outputs,
+        );
+        let (mut plan, _, _) = crate::import::load_batch(graph.as_slice(), None, None).unwrap();
+        let mut wrong = plan.clone();
+        if let Op::Binary { a, b, .. } = &mut wrong.steps[1].op {
+            let strides = if bias_first { a } else { b };
+            *strides.last_mut().unwrap() = 0;
+        }
+        post::fuse(&mut wrong);
+        assert_eq!(wrong.steps.len(), plan.steps.len());
+        post::fuse(&mut plan);
+        assert_eq!(
+            matches!(
+                plan.steps[1].op,
+                Op::BiasResidual { .. } | Op::BiasGelu { .. }
+            ),
+            observe.is_none()
+        );
+        let mut session = Session::builder().commit_from_memory(&graph).unwrap();
+        let out = session
+            .run(inputs![TensorRef::from_slice([1, 8, 32], &data).unwrap()])
+            .unwrap();
+        out[0]
+            .as_slice()
+            .iter()
+            .map(|x| x.to_bits())
+            .collect::<Vec<_>>()
+    };
+    let scaled = [
+        node("Mul", &["v", "scale"], &["s"]),
+        node("Add", &["s", "x"], &["out"]),
+    ];
+    assert_eq!(run(&scaled, true, None), run(&scaled, true, Some("s")));
+    for tail in [
+        vec![node("Add", &["x", "v"], &["out"])],
+        vec![node("Gelu", &["v"], &["out"])],
+        vec![
+            node("Div", &["v", "root"], &["d"]),
+            node("Erf", &["d"], &["e"]),
+            node("Add", &["e", "one"], &["sum"]),
+            node("Mul", &["v", "sum"], &["product"]),
+            node("Mul", &["product", "half"], &["out"]),
+        ],
+    ] {
+        assert_eq!(run(&tail, false, None), run(&tail, false, Some("v")));
     }
 }
 
@@ -579,8 +1209,8 @@ fn attention_preserves_head_order_and_visible_probabilities() {
     assert_eq!(run(false), run(true));
 }
 
-fn run_hub_ops<B: Backend + 'static>(backend: impl Fn() -> B) {
-    // Perch-style classification. Each group has a different peak, and
+fn run_model_ops<B: Backend + 'static>(backend: impl Fn() -> B) {
+    // Audio classification. Each group has a different peak, and
     // the last weight panel contains only four valid output columns.
     let weights: Vec<_> = (0..128 * 68).map(|i| (i % 5) as f32 - 2.).collect();
     let graph = model(
@@ -776,7 +1406,7 @@ fn run_hub_ops<B: Backend + 'static>(backend: impl Fn() -> B) {
     assert!(values[201..].windows(2).all(|p| p[1] > p[0]));
     assert!((values[201..].iter().sum::<f32>() - 1.).abs() < 1e-5);
 
-    // Perch-style padded identity filter bank and decomposed SiLU.
+    // Padded identity filter bank and decomposed SiLU.
     let mut conv = node("Conv", &["x", "eye"], &["framed"]);
     conv.attrs.push(Attr {
         name: "pads".into(),
@@ -830,6 +1460,10 @@ fn run_hub_ops<B: Backend + 'static>(backend: impl Fn() -> B) {
     for (m, k, n, shared) in [
         (5, 3, 35, true),
         (5, 3, 64, true),
+        (33, 64, 35, false),
+        (35, 39, 37, false),
+        (35, 33, 64, false),
+        (193, 384, 384, true),
         (37, 128, 64, true),
         (32, 128, 4100, true),
         (201, 144, 128, true),
@@ -901,14 +1535,14 @@ impl Node {
     }
 }
 #[test]
-fn hub_ops_on_cpu() {
-    run_hub_ops(Cpu::default);
+fn model_ops_on_cpu() {
+    run_model_ops(Cpu::default);
 }
 #[cfg(feature = "wgpu")]
 #[test]
 #[ignore = "requires a WGPU adapter"]
-fn hub_ops_on_wgpu() {
-    run_hub_ops(|| crate::gpu::Wgpu);
+fn model_ops_on_wgpu() {
+    run_model_ops(|| crate::gpu::Wgpu);
 }
 #[test]
 fn specialization_keeps_samples_independent() {
@@ -1049,6 +1683,113 @@ fn shared_convolution_weights_are_packed_once() {
     for output in results {
         for (i, &v) in output.as_slice().iter().enumerate() {
             assert_eq!(v, (6 * i + 2) as f32);
+        }
+    }
+}
+
+fn check_resized_sum<B: Backend + 'static>(backend: impl Fn() -> B) {
+    for channels in [3, 4] {
+        let mut resize = node("Resize", &["x", "", "scales"], &["big"]);
+        for (name, value) in [
+            ("coordinate_transformation_mode", "asymmetric"),
+            ("nearest_mode", "floor"),
+        ] {
+            resize.attrs.push(Attr {
+                name: name.into(),
+                s: value.as_bytes().into(),
+                ..Default::default()
+            });
+        }
+        let graph = model(
+            &[1, channels, 2, 3],
+            vec![
+                resize,
+                node("Unsqueeze", &["big", "axis"], &["first"]),
+                node("Neg", &["big"], &["negative"]),
+                node("Unsqueeze", &["negative", "axis"], &["second"]),
+                node("Concat", &["first", "first", "second", "first"], &["stack"])
+                    .with_int("axis", 0),
+                node("ReduceSum", &["stack", "axis"], &["out"]).with_int("keepdims", 0),
+            ],
+            vec![
+                integers("axis", &[0]),
+                floats("scales", &[4], &[1., 1., 2., 3.]),
+            ],
+            &["out", "negative"],
+        );
+        let (plan, _, _) = crate::import::load_batch(graph.as_slice(), None, Some(2)).unwrap();
+        assert_eq!(
+            plan.steps
+                .iter()
+                .filter(|s| matches!(s.op, crate::backend::Op::ResizeSum { .. }))
+                .count(),
+            2
+        );
+        let mut session = Session::builder()
+            .with_backend(backend())
+            .with_batch_size(2)
+            .commit_from_memory(&graph)
+            .unwrap();
+        let c = channels as usize;
+        let x: Vec<f32> = (0..12 * c).map(|i| i as f32 - 5.).collect();
+        let y = session
+            .run(inputs![TensorRef::from_slice([2, c, 2, 3], &x).unwrap()])
+            .unwrap();
+        assert_eq!(y[0].shape(), [2, c, 4, 9]);
+        for (i, &value) in y[0].as_slice().iter().enumerate() {
+            let v = x[(i / 18) * 3 + (i % 9) / 3];
+            assert_eq!(value, 2. * v);
+            assert_eq!(y[1].as_slice()[i], -v);
+        }
+    }
+}
+
+#[test]
+fn resized_sum_on_cpu() {
+    check_resized_sum(Cpu::default);
+}
+
+#[cfg(feature = "wgpu")]
+#[test]
+#[ignore = "requires a WGPU adapter"]
+fn resized_sum_on_wgpu() {
+    check_resized_sum(|| crate::gpu::Wgpu);
+}
+
+#[test]
+fn normalization_across_full_and_partial_vectors() {
+    for width in [33i64, 64, 384, 1024] {
+        let graph = model(
+            &[3, width],
+            vec![node(
+                "LayerNormalization",
+                &["x", "scale", "bias"],
+                &["out"],
+            )],
+            vec![
+                floats("scale", &[width], &vec![2.; width as usize]),
+                floats("bias", &[width], &vec![-1.; width as usize]),
+            ],
+            &["out"],
+        );
+        let width = width as usize;
+        let x: Vec<_> = (0..width * 3)
+            .map(|i| if i < width { 0.5 } else { (i % 13) as f32 / 4. })
+            .collect();
+        let mut session = Session::builder().commit_from_memory(&graph).unwrap();
+        let y = session
+            .run(inputs![TensorRef::from_slice([3, width], &x).unwrap()])
+            .unwrap();
+        for (row, out) in x
+            .chunks_exact(width)
+            .zip(y[0].as_slice().chunks_exact(width))
+        {
+            let mean = row.iter().map(|&v| v as f64).sum::<f64>() / width as f64;
+            let var = row.iter().map(|&v| (v as f64 - mean).powi(2)).sum::<f64>() / width as f64;
+            for (&val, &actual) in row.iter().zip(out) {
+                let expected = (val as f64 - mean) / (var + 1e-5).sqrt() * 2. - 1.;
+                assert!((actual as f64 - expected).abs() < 1e-4);
+            }
         }
     }
 }

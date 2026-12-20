@@ -29,6 +29,16 @@ pub(super) fn tiled(
     if gx > 65535 || gy > 65535 {
         return None;
     }
+    if conv.is_none()
+        && !maximum
+        && m >= 384
+        && k >= 384
+        && n >= 384
+        && k.is_multiple_of(32)
+        && n.is_multiple_of(64)
+    {
+        return Some(projection(m, k, n, len));
+    }
     let (bias_decl, destination, init) = if conv.is_some() {
         (
             "@group(0) @binding(2) var<storage,read> bias:array<vec4<f32>>;",
@@ -152,6 +162,170 @@ pub(super) fn tiled(
     code.push('}');
     let grid = [gx as u32, gy as u32];
     Some((code, if swizzle { [grid[1], grid[0]] } else { grid }))
+}
+
+// An invocation computes four columns. When the row stride is uneven,
+// space the columns apart so adjacent invocations read adjacent scalars.
+// Keep unused rows and columns in their own batch and skip their stores.
+pub(super) fn heads(m: usize, k: usize, n: usize, len: usize) -> (String, [u32; 2]) {
+    let vector = n.is_multiple_of(4);
+    let rows = if vector { 2 } else { 4 };
+    let width = if vector { 1 } else { 4 };
+    let ty = if vector { "vec4<f32>" } else { "f32" };
+    let cols = if vector { n / 4 } else { n };
+    let blocks = m.div_ceil(rows);
+    let lanes = cols.div_ceil(width);
+    let count = len / m / n * blocks * lanes;
+    let gx = count.div_ceil(128).min(65535);
+    let gy = count.div_ceil(128 * gx);
+    let mut code = format!(
+        "
+      @group(0) @binding(0) var<storage,read> a:array<f32>;
+      @group(0) @binding(1) var<storage,read> b:array<{ty}>;
+      @group(0) @binding(2) var<storage,read_write> dst:array<{ty}>;
+      @compute @workgroup_size(128) fn main(@builtin(global_invocation_id) id:vec3<u32>){{
+          let i=id.x+id.y*{}u;if(i>={count}u){{return;}}
+          let batch=i/{lanes}u/{blocks}u;
+          let start=i/{lanes}u%{blocks}u*{rows}u;
+          let col=i%{lanes}u;",
+        gx * 128
+    );
+    for r in 0..rows {
+        write!(code, "let p{r}=(batch*{m}u+min(start+{r}u,{m}u-1u))*{k}u;").unwrap();
+    }
+    for c in 0..width {
+        write!(code, "let off{c}=min(col+{}u,{cols}u-1u);", c * lanes).unwrap();
+        for r in 0..rows {
+            write!(code, "var z{r}_{c}={ty}(0.0);").unwrap();
+        }
+    }
+    // Handle leftover tokens after the unrolled loop in the same order.
+    let product = |code: &mut String, q: usize, p: &str| {
+        for c in 0..width {
+            write!(code, "let w{q}_{c}=b[(batch*{k}u+{p}{q}u)*{cols}u+off{c}];").unwrap();
+            for r in 0..rows {
+                write!(
+                    code,
+                    "z{r}_{c}=fma({ty}(a[p{r}+{p}{q}u]),w{q}_{c},z{r}_{c});"
+                )
+                .unwrap();
+            }
+        }
+    };
+    let bound = k / 4 * 4;
+    write!(code, "for(var p=0u;p<{bound}u;p+=4u){{").unwrap();
+    for q in 0..4 {
+        product(&mut code, q, "p+");
+    }
+    code.push('}');
+    for q in bound..k {
+        product(&mut code, q, "");
+    }
+    for r in 0..rows {
+        for c in 0..width {
+            write!(code,"if(start+{r}u<{m}u && col+{}u<{cols}u){{dst[(batch*{m}u+start+{r}u)*{cols}u+off{c}]=z{r}_{c};}}",c*lanes).unwrap();
+        }
+    }
+    code.push('}');
+    (code, [gx as u32, gy as u32])
+}
+
+// Full 32 x 64 output tiles with a deeper inner loop for smaller grids.
+// Keep shared storage within 12 KiB, specializing loads and unrolling in
+// input order so the same four or eight rows reuse every weight vector.
+fn projection(m: usize, k: usize, n: usize, len: usize) -> (String, [u32; 2]) {
+    let (tm, tn) = (32, 64);
+    let (th, tk) = if m >= 512 && n >= 1024 && k >= 1024 {
+        (4, 16)
+    } else {
+        (8, 32)
+    };
+    let tw = 16;
+    let lanes = th * tw;
+    let rows = tm / th;
+    assert_eq!(tm * tk % (4 * lanes), 0);
+    assert_eq!(tn * tk % (4 * lanes), 0);
+    let step = tk / 4;
+    let pitch = n / 4;
+    let depth = k / 4;
+    let blocks = m.div_ceil(tm);
+    let gx = n / tn;
+    let gy = blocks * (len / m / n);
+    let swizzle = n >= 4096;
+    let order = if swizzle { "id.yxz" } else { "id" };
+    let mut code=format!("
+      @group(0) @binding(0) var<storage,read> a:array<vec4<f32>>;
+      @group(0) @binding(1) var<storage,read> b:array<vec4<f32>>;
+      @group(0) @binding(2) var<storage,read_write> dst:array<vec4<f32>>;
+      var<workgroup> left: array<vec4<f32>,{}>;
+      var<workgroup> right: array<vec4<f32>,{}>;
+      @compute @workgroup_size({tw},{th}) fn main(@builtin(local_invocation_id) l:vec3<u32>, @builtin(workgroup_id) id:vec3<u32>){{
+          let g={order};
+          let batch=g.y/{blocks}u;
+          let start=g.y%{blocks}u*{tm}u;
+          let j=g.x*{}u+l.x;
+          let t=l.y*{tw}u+l.x;",tm*step,tn*step,tn/4);
+    let mut writes = String::new();
+    let mut prefetch = String::new();
+    for r in 0..rows {
+        write!(code, "var z{r}=vec4<f32>(0.0);").unwrap();
+    }
+    for a in 0..tm * step / lanes {
+        write!(
+            code,
+            "let p{a}=(batch*{m}u+min(start+(t+{}u)/{step}u,{m}u-1u))*{depth}u+t%{step}u;
+        var av{a}=a[p{a}];",
+            a * lanes
+        )
+        .unwrap();
+        write!(writes, "left[t+{}u]=av{a};", a * lanes).unwrap();
+        write!(prefetch, "av{a}=a[p{a}+pn];").unwrap();
+    }
+    for b in 0..tn * step / lanes {
+        write!(
+            code,
+            "let w{b}=(batch*{k}u+(t+{}u)/{}u)*{pitch}u+g.x*{}u+t%{}u; var bv{b}=b[w{b}];",
+            b * lanes,
+            tn / 4,
+            tn / 4,
+            tn / 4
+        )
+        .unwrap();
+        write!(writes, "right[t+{}u]=bv{b};", b * lanes).unwrap();
+        write!(prefetch, "bv{b}=b[w{b}+4u*pn*{pitch}u];").unwrap();
+    }
+    write!(code,"for(var p=0u;p<{depth}u;p+={step}u){{{writes}let pn=min(p+{step}u,{depth}u-{step}u);{prefetch}workgroupBarrier();").unwrap();
+    for i in 0..step {
+        for r in 0..rows {
+            write!(
+                code,
+                "let x{i}_{r}=left[l.y*{step}u+{}u];",
+                r * th * step + i
+            )
+            .unwrap();
+        }
+        for q in 0..4 {
+            write!(code, "let val{i}_{q}=right[l.x+{}u];", (i * 4 + q) * tn / 4).unwrap();
+            for r in 0..rows {
+                write!(code, "z{r}=fma(vec4<f32>(x{i}_{r}[{q}]),val{i}_{q},z{r});").unwrap();
+            }
+        }
+    }
+    code.push_str("workgroupBarrier();}");
+    for r in 0..rows {
+        write!(code, "let r{r}=start+l.y+{}u;if(r{r}<{m}u){{", r * th).unwrap();
+        write!(code, "dst[(batch*{m}u+r{r})*{pitch}u+j]=z{r};").unwrap();
+        code.push('}');
+    }
+    code.push('}');
+    (
+        code,
+        if swizzle {
+            [gy as u32, gx as u32]
+        } else {
+            [gx as u32, gy as u32]
+        },
+    )
 }
 
 #[cfg(test)]

@@ -18,6 +18,17 @@ fn index(shape: &[usize], strides: &[usize]) -> String {
 }
 
 pub(super) fn generate(s: &Step) -> (String, [u32; 2]) {
+    if let Op::Attention64 { tokens, scale } = s.op {
+        return super::attention::shader(tokens, scale, s.len);
+    }
+    if let Op::MatMul { m, k, n } = s.op
+        && m >= 32
+        && k >= 32
+        && n >= 32
+        && (!k.is_multiple_of(16) || !n.is_multiple_of(4))
+    {
+        return matmul::heads(m, k, n, s.len);
+    }
     if let Op::MaxProjection { rows: 64, k, n } = s.op
         && let Some(dispatch) = matmul::tiled(s.len / n * 64, k, n, s.len * 64, None, true)
     {
@@ -48,6 +59,58 @@ pub(super) fn generate(s: &Step) -> (String, [u32; 2]) {
     let mut count = s.len;
     let mut types = vec!["f32"; s.src.len() + 1];
     let body = match &s.op {
+        // Prefetch eight independent reads on long, strided reductions.
+        // Preserve the accumulation order across the tail as well.
+        Op::Reduce {
+            kind: Reduction::Mean,
+            width,
+            inner,
+        } if *width >= 128 && *inner >= 64 => {
+            let bound = width / 8 * 8;
+            let mut body = format!(
+                "let base=(i/{inner}u)*{width}u*{inner}u+i%{inner}u;var acc=0.0;
+              for(var j=0u;j<{bound}u;j+=8u){{"
+            );
+            for q in 0..8 {
+                write!(body, "let x{q}=a[base+(j+{q}u)*{inner}u];").unwrap();
+            }
+            for q in 0..8 {
+                write!(body, "acc+=x{q};").unwrap();
+            }
+            body.push('}');
+            for q in bound..*width {
+                write!(body, "acc+=a[base+{q}u*{inner}u];").unwrap();
+            }
+            write!(body, "dst[i]=acc/{width}.0;").unwrap();
+            body
+        }
+        // Each lane reads and writes a pair from the same head. Only
+        // vectorize when the split falls on a full vector boundary.
+        Op::Rotary {
+            width,
+            period,
+            prefix,
+        } => {
+            let lanes = if width.is_multiple_of(8) {
+                types.fill("vec4<f32>");
+                4
+            } else {
+                1
+            };
+            let half = width / (2 * lanes);
+            let pitch = (period + prefix) / lanes;
+            let skip = prefix / lanes;
+            count /= 2 * lanes;
+            format!(
+                "let lo=i/{half}u*{half}u+i;
+                let hi=lo+{half}u;
+                let x=a[lo];let y=a[hi];let pos=lo%{pitch}u;
+                if(pos<{skip}u){{dst[lo]=x;dst[hi]=y;return;}}
+                let j=pos-{skip}u;
+                dst[lo]=x*b[j]+(-y)*bias[j];
+                dst[hi]=y*b[j+{half}u]+x*bias[j+{half}u];"
+            )
+        }
         Op::Copy {
             rows,
             width,
@@ -72,6 +135,22 @@ pub(super) fn generate(s: &Step) -> (String, [u32; 2]) {
             "let frame=i/{len}u;let p=frame%{frames}u*{hop}u+i%{len}u-{left}u;
             if(p<{signal}u){{dst[i]=a[frame/{frames}u*{signal}u+p];}}else{{dst[i]=0.0;}}"
         ),
+        // Keep contiguous rows aligned and move four elements per lane.
+        Op::Permute { shape, strides }
+            if shape.last().is_some_and(|s| s.is_multiple_of(4))
+                && strides.last() == Some(&1)
+                && strides[..strides.len() - 1]
+                    .iter()
+                    .all(|s| s.is_multiple_of(4)) =>
+        {
+            types.fill("vec4<f32>");
+            count /= 4;
+            let mut s = shape.clone();
+            *s.last_mut().unwrap() /= 4;
+            let mut d: Vec<_> = strides.iter().map(|x| x / 4).collect();
+            *d.last_mut().unwrap() = 1;
+            format!("dst[i]=a[{}];", index(&s, &d))
+        }
         Op::Permute { shape, strides } => format!("dst[i]=a[{}];", index(shape, strides)),
         Op::Unary(act) => match act {
             Activation::Sigmoid => "dst[i]=1.0/(1.0+exp(-a[i]));",
@@ -105,6 +184,34 @@ pub(super) fn generate(s: &Step) -> (String, [u32; 2]) {
                 index(shape, a),
                 index(shape, b)
             )
+        }
+        Op::ResizeSum {
+            output: [_, _, w, c],
+            scales,
+        } => {
+            let mut c = *c;
+            if c.is_multiple_of(4) {
+                types.fill("vec4<f32>");
+                count /= 4;
+                c /= 4;
+            }
+            let terms = scales
+                .iter()
+                .zip(["a", "b", "bias"])
+                .map(|(&[sy, sx], name)| {
+                    if (sy, sx) == (1, 1) {
+                        return format!("{name}[i]");
+                    }
+                    let width = w / sx;
+                    format!(
+                        "{name}[(i/{}u)*{}u+((i/{}u)%{width}u)*{c}u+i%{c}u]",
+                        w * c * sy,
+                        width * c,
+                        c * sx
+                    )
+                })
+                .collect::<Vec<_>>();
+            format!("dst[i]={};", terms.join("+"))
         }
         Op::Resize {
             input: [_, _, w, c],

@@ -30,8 +30,12 @@ pub(super) fn body(op: &Op, count: &mut usize) -> String {
             let expr=match f{
                 Map::Neg=>"-x",Map::Abs=>"abs(x)",Map::Sin=>"sin(x)",Map::Cos=>"cos(x)",Map::Exp=>"exp(x)",Map::Log=>"log(x)",Map::Sqrt=>"sqrt(x)",Map::Ceil=>"ceil(x)",Map::Floor=>"floor(x)",Map::Trunc=>"trunc(x)",Map::Bool=>"select(0.0,1.0,x!=0.0)",Map::Not=>"select(0.0,1.0,x==0.0)",
                 Map::Clip(lo,hi)=>return format!("dst[i]=clamp(a[i],{lo:?},{hi:?});"),
-                Map::Gelu|Map::Erf=>{
-                    let (arg,result)=if matches!(f,Map::Gelu){("a[i]*0.70710678118","0.5*a[i]*(1.0+e)")}else{("a[i]","e")};
+                Map::Gelu|Map::ErfGelu|Map::Erf=>{
+                    let (arg,result)=match f {
+                        Map::Gelu=>("a[i]*0.70710678118","0.5*a[i]*(1.0+e)"),
+                        Map::ErfGelu=>("a[i]/1.41421356237","a[i]*(1.0+e)*0.5"),
+                        _=>("a[i]","e"),
+                    };
                     return format!("let x={arg};let t=1.0/(1.0+0.3275911*abs(x));
                         let p=(((((1.061405429*t-1.453152027)*t)+1.421413741)*t-0.284496736)*t+0.254829592)*t;
                         let e=sign(x)*(1.0-p*exp(-x*x));dst[i]={result};")

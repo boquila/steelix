@@ -1,16 +1,47 @@
 use super::*;
 
-// Exporters can leave inference-time normalization as per-channel
-// multiplication and addition after Conv. Each filter ends with its output
-// channel, so apply the constants once while weights still have this layout.
+// Recognize x * (1 + erf(x / sqrt(2))) * 0.5. Retain the original
+// evaluation order and never discard a value visible outside the chain.
+fn erf_gelu(previous: &[Step], scale: &Step, slots: &[Slot], uses: &[usize]) -> Option<usize> {
+    let [.., div, erf, add, mul] = previous else {
+        return None;
+    };
+    let scalar = |s: &Step, value| slots[s.src[1]].initial.as_deref() == Some(&[value]);
+    use Binary::{Add, Div, Mul};
+    let binary = |s: &Step| match s.op {
+        Op::Binary { kind, .. } => Some(kind),
+        _ => None,
+    };
+    (matches!(erf.op, Op::Map(Map::Erf))
+        && [div, erf, add, mul]
+            .iter()
+            .all(|s| s.len == scale.len && uses[s.dst] == 1)
+        && matches!(binary(div), Some(Div))
+        && scalar(div, std::f32::consts::SQRT_2)
+        && erf.src == [div.dst]
+        && matches!(binary(add), Some(Add))
+        && add.src[0] == erf.dst
+        && scalar(add, 1.)
+        && matches!(binary(mul), Some(Mul))
+        && mul.src == [div.src[0], add.dst]
+        && matches!(binary(scale), Some(Mul))
+        && scale.src[0] == mul.dst
+        && scalar(scale, 0.5))
+    .then(|| div.src[0])
+}
+
 pub(super) fn fuse(plan: &mut Plan) {
-    let mut uses = vec![0usize; plan.slots.len()];
-    for &id in plan.steps.iter().flat_map(|s| &s.src).chain(&plan.outputs) {
-        uses[id] += 1;
-    }
+    let uses = plan.uses();
     let mut steps = Vec::with_capacity(plan.steps.len());
     for step in std::mem::take(&mut plan.steps) {
-        if let Some(last) = steps.last_mut()
+        if let Some(input) = erf_gelu(&steps, &step, &plan.slots, &uses) {
+            steps.truncate(steps.len() - 4);
+            steps.push(Step {
+                op: Op::Map(Map::ErfGelu),
+                src: vec![input],
+                ..step
+            });
+        } else if let Some(last) = steps.last_mut()
             && fold(last, &step, &mut plan.slots, &uses)
         {
             last.dst = step.dst;

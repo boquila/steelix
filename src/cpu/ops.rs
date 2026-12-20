@@ -6,7 +6,7 @@ pub(super) fn execute<'a>(op: &Op, src: impl Fn(usize) -> &'a [f32], dst: &mut [
         Op::Map(f) => {
             #[cfg(target_arch = "x86_64")]
             if is_x86_feature_detected!("avx512f")
-                && matches!(f, Map::Erf | Map::Gelu | Map::Exp)
+                && matches!(f, Map::Erf | Map::Gelu | Map::ErfGelu | Map::Exp)
                 && dst.len().is_multiple_of(16)
             {
                 // SAFETY: feature detected and input and output contain whole vectors.
@@ -32,6 +32,7 @@ pub(super) fn execute<'a>(op: &Op, src: impl Fn(usize) -> &'a [f32], dst: &mut [
                         Map::Gelu => {
                             0.5 * v * (1. + libm::erff(v * std::f32::consts::FRAC_1_SQRT_2))
                         }
+                        Map::ErfGelu => v * (1. + libm::erff(v / std::f32::consts::SQRT_2)) * 0.5,
                         Map::Bool => (v != 0.) as u8 as f32,
                         Map::Not => (v == 0.) as u8 as f32,
                         Map::Clip(lo, hi) => v.max(lo).min(hi),
@@ -55,17 +56,25 @@ pub(super) fn execute<'a>(op: &Op, src: impl Fn(usize) -> &'a [f32], dst: &mut [
         Op::Reduce { kind, width, inner } => {
             if inner > 1 && matches!(kind, Reduction::Mean | Reduction::Sum) {
                 dst.par_chunks_mut(inner).enumerate().for_each(|(i, out)| {
-                    out.fill(0.);
-                    for row in x[i * inner * width..][..inner * width].chunks_exact(inner) {
-                        for (v, &a) in out.iter_mut().zip(row) {
-                            *v += a;
-                        }
-                    }
-                    if matches!(kind, Reduction::Mean) {
-                        for v in out {
-                            *v /= width as f32;
-                        }
-                    }
+                    let input = &x[i * inner * width..][..inner * width];
+                    // Split channels, never the reduction axis. Each sum has
+                    // the original floating-point order even for one sample.
+                    out.par_chunks_mut(128)
+                        .enumerate()
+                        .for_each(|(panel, part)| {
+                            let start = panel * 128;
+                            part.fill(0.);
+                            for row in input.chunks_exact(inner) {
+                                for (v, &a) in part.iter_mut().zip(&row[start..]) {
+                                    *v += a;
+                                }
+                            }
+                            if matches!(kind, Reduction::Mean) {
+                                for v in part {
+                                    *v /= width as f32;
+                                }
+                            }
+                        });
                 });
                 return;
             }

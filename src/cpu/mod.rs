@@ -3,6 +3,12 @@ use rayon::prelude::*;
 #[cfg(target_arch = "x86_64")]
 pub(crate) mod attention;
 mod ops;
+#[cfg(windows)]
+mod placement;
+#[cfg(target_arch = "x86_64")]
+pub(crate) mod post;
+mod traffic;
+mod transform;
 
 #[cfg(target_arch = "x86_64")]
 mod simd;
@@ -17,40 +23,143 @@ impl Default for Cpu {
         }
     }
 }
+#[derive(Clone, Copy)]
+enum Kernel {
+    Generic,
+    ResizeConcat,
+    #[cfg(target_arch = "x86_64")]
+    Subpixel(usize),
+    #[cfg(target_arch = "x86_64")]
+    Vectorized,
+    #[cfg(target_arch = "x86_64")]
+    Winograd,
+}
 struct Runner {
     pool: rayon::ThreadPool,
     slots: Vec<Vec<f32>>,
     steps: Vec<Step>,
-    specialized: Vec<bool>,
-    input: usize,
-    outputs: Vec<usize>,
-}
-impl Backend for Cpu {
+    kernels: Vec<Kernel>,
     #[cfg(target_arch = "x86_64")]
+    scratch: Vec<f32>,
+    input: usize,
+    input_transform: Option<Op>,
+    bound: Vec<(usize, usize)>,
+    copied: Vec<(usize, usize)>,
+}
+// A fourth input on imported CPU convolutions supplies a residual in
+// output order. Keep the sum after the convolution and before ReLU.
+#[cfg(target_arch = "x86_64")]
+fn fuse_residuals(graph: &mut Plan) {
+    let uses = graph.uses();
+    let mut steps = Vec::<Step>::with_capacity(graph.steps.len());
+    for step in std::mem::take(&mut graph.steps) {
+        if let Some(last) = steps.last_mut()
+            && let Op::Conv(c) = &mut last.op
+            && matches!(c.activation, Activation::Identity)
+            && uses[last.dst] == 1
+            && step.len == last.len
+        {
+            if let Op::Binary {
+                kind: Binary::Add,
+                shape,
+                a,
+                b,
+            } = &step.op
+                && simd::wide(*c)
+                && graph.slots[last.src[1]].initial.is_some()
+                && last.src.len() == 3
+                && a == b
+                && shape
+                    .iter()
+                    .zip(a)
+                    .all(|(&n, &stride)| n == 1 || stride != 0)
+                && let Some(i) = step.src.iter().position(|&id| id == last.dst)
+            {
+                last.src.push(step.src[1 - i]);
+                last.dst = step.dst;
+                continue;
+            }
+            if matches!(step.op, Op::Unary(Activation::Relu)) && step.src[0] == last.dst {
+                c.activation = Activation::Relu;
+                last.dst = step.dst;
+                continue;
+            }
+        }
+        steps.push(step);
+    }
+    graph.steps = steps;
+}
+
+impl Backend for Cpu {
     fn compile_imported(&self, mut plan: ImportedPlan) -> Result<Box<dyn Executable>> {
+        #[cfg(target_arch = "x86_64")]
         if is_x86_feature_detected!("avx512f") {
             attention::fuse(&mut plan.0);
+            rotary::fuse(&mut plan.0);
+            post::fuse(&mut plan.0);
+            fuse_residuals(&mut plan.0);
         }
-        self.compile_owned(plan.finish())
+        // A sole input permutation can read the caller's slice directly.
+        // Match before reuse, when input and temporary slots are distinct.
+        let graph = &mut plan.0;
+        let transform = if let Some(first) = graph.steps.first()
+            && matches!(first.op, Op::Permute { .. })
+            && first.src == [graph.input]
+            && !graph.outputs.contains(&graph.input)
+            && !graph.steps[1..]
+                .iter()
+                .any(|s| s.src.contains(&graph.input))
+        {
+            graph.input = first.dst;
+            Some(graph.steps.remove(0).op)
+        } else {
+            None
+        };
+        let kernels = traffic::fuse(graph);
+        self.build(plan.finish(), transform, kernels)
     }
 
     fn compile(&self, p: &Plan) -> Result<Box<dyn Executable>> {
         self.compile_owned(p.clone())
     }
+    fn compile_owned(&self, p: Plan) -> Result<Box<dyn Executable>> {
+        let kernels = vec![Kernel::Generic; p.steps.len()];
+        self.build(p, None, kernels)
+    }
+}
+impl Cpu {
     #[allow(unused_mut)]
-    fn compile_owned(&self, mut p: Plan) -> Result<Box<dyn Executable>> {
-        let pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(self.threads)
-            .build()?;
-        let mut specialized = vec![false; p.steps.len()];
+    fn build(
+        &self,
+        mut p: Plan,
+        input_transform: Option<Op>,
+        mut kernels: Vec<Kernel>,
+    ) -> Result<Box<dyn Executable>> {
+        let builder = rayon::ThreadPoolBuilder::new().num_threads(self.threads);
+        #[cfg(windows)]
+        let builder = {
+            let preferred = placement::shared_cache(self.threads);
+            builder.start_handler(move |i| {
+                if let Some(&cpu) = preferred.get(i) {
+                    placement::prefer(cpu);
+                }
+            })
+        };
+        let pool = builder.build()?;
+        #[cfg(target_arch = "x86_64")]
+        let mut scratch = 0;
         #[cfg(target_arch = "x86_64")]
         if is_x86_feature_detected!("avx512f") {
-            let mut uses = vec![0; p.slots.len()];
-            for &id in p.steps.iter().flat_map(|s| &s.src).chain(&p.outputs) {
-                uses[id] += 1;
-            }
+            let uses = p.uses();
             let mut shared = std::collections::HashMap::new();
             for (index, s) in p.steps.iter_mut().enumerate() {
+                if let Op::LayerNorm { width, .. } = s.op
+                    && width >= 64
+                    && width.is_multiple_of(16)
+                {
+                    kernels[index] = Kernel::Vectorized;
+                    continue;
+                }
                 let projection = match s.op {
                     Op::MatMul { m, k, n } => Some((m, k, n)),
                     Op::MaxProjection { rows, k, n }
@@ -88,11 +197,29 @@ impl Backend for Cpu {
                             })
                     });
                     p.slots[s.src[1]].initial = Some(panels);
-                    specialized[index] = true;
+                    kernels[index] = Kernel::Vectorized;
                 }
-                if let Op::Conv(c) = s.op {
+                if let Op::Conv(mut c) = s.op {
+                    // In NHWC a complete row of non-overlapping patches is already
+                    // contiguous. Fold its horizontal kernel into the channel axis.
+                    let kw = c.kernel[1];
+                    if c.groups == 1
+                        && kw > 1
+                        && kw == c.stride[1]
+                        && c.pad[1] == 0
+                        && c.output[2].checked_mul(kw) == Some(c.input[2])
+                        && c.input[3] <= 4096 / kw
+                    {
+                        c.input[2] = c.output[2];
+                        c.input[3] *= kw;
+                        c.kernel[1] = 1;
+                        c.stride[1] = 1;
+                        s.op = Op::Conv(c);
+                    }
                     if c.groups != 1 {
-                        specialized[index] = c.groups == c.input[3] && c.groups == c.output[3];
+                        if c.groups == c.input[3] && c.groups == c.output[3] {
+                            kernels[index] = Kernel::Vectorized;
+                        }
                         continue;
                     }
                     if !c.output[3].is_multiple_of(8) && !simd::wide(c) {
@@ -103,13 +230,24 @@ impl Backend for Cpu {
                         // Custom plans may supply weights at runtime. Keep their original layout.
                         continue;
                     };
-                    specialized[index] = true;
+                    if matches!(kernels[index], Kernel::Generic) {
+                        kernels[index] = Kernel::Vectorized;
+                    }
+                    if uses[id] == 1
+                        && simd::winograd::eligible(c)
+                        && let Some(packed) = pool.install(|| simd::winograd::pack(c, weights))
+                    {
+                        p.slots[id].initial = Some(packed);
+                        scratch = scratch.max(simd::winograd::size(c));
+                        kernels[index] = Kernel::Winograd;
+                        continue;
+                    }
                     if let Some(&slot) = shared.get(&(id, c.output[3], simd::wide(c))) {
                         s.src[1] = slot;
                         continue;
                     }
                     let n = c.output[3];
-                    let width = if simd::wide(c) || n.is_multiple_of(32) {
+                    let width = if (simd::wide(c) && n > 16) || n.is_multiple_of(32) {
                         32
                     } else if n.is_multiple_of(16) {
                         16
@@ -139,6 +277,24 @@ impl Backend for Cpu {
                 }
             }
         }
+        // Borrow session-owned result buffers as working storage. Constants,
+        // aliases and oversized slots stay in the arena and use a readback copy.
+        let (mut bound, mut copied) = (Vec::new(), Vec::new());
+        for (i, &id) in p.outputs.iter().enumerate() {
+            let slot = &mut p.slots[id];
+            if slot.initial.is_none()
+                && p.outputs.iter().filter(|&&s| s == id).count() == 1
+                && p.output_shapes
+                    .get(i)
+                    .and_then(|shape| shape.iter().try_fold(1usize, |x, &v| x.checked_mul(v)))
+                    == Some(slot.size)
+            {
+                slot.size = 0;
+                bound.push((i, id));
+            } else {
+                copied.push((i, id));
+            }
+        }
         let slots = p
             .slots
             .into_iter()
@@ -148,9 +304,13 @@ impl Backend for Cpu {
             pool,
             slots,
             steps: p.steps,
-            specialized,
+            kernels,
+            #[cfg(target_arch = "x86_64")]
+            scratch: vec![0.; scratch],
             input: p.input,
-            outputs: p.outputs,
+            input_transform,
+            bound,
+            copied,
         }))
     }
 }
@@ -160,8 +320,16 @@ impl Executable for Runner {
     }
     fn run(&mut self, input: &[f32], outputs: &mut [Tensor]) -> Result<()> {
         self.pool.install(|| {
-            self.slots[self.input][..input.len()].copy_from_slice(input);
-            for (s, &_specialized) in self.steps.iter().zip(&self.specialized) {
+            for &(i, id) in &self.bound {
+                std::mem::swap(&mut self.slots[id], &mut outputs[i].data);
+            }
+            let target = &mut self.slots[self.input][..input.len()];
+            if let Some(transform) = &self.input_transform {
+                execute(transform, |_| input, target);
+            } else {
+                copy(target, input);
+            }
+            for (s, &_kernel) in self.steps.iter().zip(&self.kernels) {
                 let (left, right) = self.slots.split_at_mut(s.dst);
                 let (dst, right) = right.split_first_mut().unwrap();
                 let src = |i: usize| -> &[f32] {
@@ -172,12 +340,43 @@ impl Executable for Runner {
                         &right[j - s.dst - 1]
                     }
                 };
+                if matches!(_kernel, Kernel::ResizeConcat)
+                    && let Op::Resize { input, scale } = s.op
+                {
+                    traffic::resize_concat(input, scale, src(0), src(1), &mut dst[..s.len]);
+                    continue;
+                }
                 #[cfg(target_arch = "x86_64")]
-                if _specialized {
+                if !matches!(_kernel, Kernel::Generic) {
                     // SAFETY: only AVX-512 hosts select these kernels at load time.
                     unsafe {
                         match s.op {
-                            Op::Conv(c) => simd::conv(c, src(0), src(1), src(2), &mut dst[..s.len]),
+                            Op::Conv(c) => {
+                                let params = (src(2), (s.src.len() == 4).then(|| src(3)));
+                                let dst = &mut dst[..s.len];
+                                if let Kernel::Subpixel(rows) = _kernel {
+                                    simd::subpixel(c, rows, src(0), src(1), src(2), dst);
+                                } else if matches!(_kernel, Kernel::Winograd) {
+                                    simd::winograd::run(
+                                        c,
+                                        src(0),
+                                        src(1),
+                                        params,
+                                        dst,
+                                        &mut self.scratch,
+                                    );
+                                } else {
+                                    simd::conv(c, src(0), src(1), params, dst);
+                                }
+                            }
+                            Op::LayerNorm { width, epsilon } => simd::normalize(
+                                width,
+                                epsilon,
+                                src(0),
+                                src(1),
+                                src(2),
+                                &mut dst[..s.len],
+                            ),
                             Op::MatMul { m, k, n } => {
                                 simd::linear::<false>(m, k, n, src(0), src(1), &mut dst[..s.len])
                             }
@@ -196,13 +395,23 @@ impl Executable for Runner {
                 }
                 execute(&s.op, src, &mut dst[..s.len]);
             }
-            for (out, &id) in outputs.iter_mut().zip(&self.outputs) {
-                let n = out.data.len();
-                out.data.copy_from_slice(&self.slots[id][..n]);
+            for &(i, id) in &self.copied {
+                let out = &mut outputs[i].data;
+                let n = out.len();
+                copy(out, &self.slots[id][..n]);
+            }
+            for &(i, id) in &self.bound {
+                std::mem::swap(&mut self.slots[id], &mut outputs[i].data);
             }
         });
         Ok(())
     }
+}
+
+fn copy(dst: &mut [f32], src: &[f32]) {
+    dst.par_chunks_mut(32768)
+        .zip(src.par_chunks(32768))
+        .for_each(|(o, v)| o.copy_from_slice(v));
 }
 
 fn activate(a: Activation, v: f32) -> f32 {
@@ -291,6 +500,23 @@ pub(crate) fn execute<'a>(op: &Op, src: impl Fn(usize) -> &'a [f32], dst: &mut [
             ref shape,
             ref strides,
         } => {
+            if let [_, h, w, 3] = shape.as_slice()
+                && strides.as_slice() == [3 * h * w, *w, 1, h * w]
+            {
+                let plane = h * w;
+                dst.par_chunks_exact_mut(w * 3)
+                    .enumerate()
+                    .for_each(|(i, row)| {
+                        let start = i / h * 3 * plane + i % h * w;
+                        let r = &x[start..][..*w];
+                        let g = &x[start + plane..][..*w];
+                        let b = &x[start + 2 * plane..][..*w];
+                        for (j, pixel) in row.as_chunks_mut::<3>().0.iter_mut().enumerate() {
+                            *pixel = [r[j], g[j], b[j]];
+                        }
+                    });
+                return;
+            }
             let last = shape.len().saturating_sub(1);
             let width = shape.last().copied().unwrap_or(1);
             let stride = strides.last().copied().unwrap_or(1);
@@ -317,10 +543,7 @@ pub(crate) fn execute<'a>(op: &Op, src: impl Fn(usize) -> &'a [f32], dst: &mut [
             dst_pitch,
         } => {
             if rows == 1 {
-                dst[to..to + width]
-                    .par_chunks_mut(32768)
-                    .zip(x[from..from + width].par_chunks(32768))
-                    .for_each(|(o, v)| o.copy_from_slice(v));
+                copy(&mut dst[to..to + width], &x[from..from + width]);
             } else {
                 dst.par_chunks_mut(dst_pitch)
                     .with_min_len((8192 / dst_pitch).max(1))
@@ -330,6 +553,35 @@ pub(crate) fn execute<'a>(op: &Op, src: impl Fn(usize) -> &'a [f32], dst: &mut [
                         row[to..to + width].copy_from_slice(&x[start..start + width]);
                     });
             }
+        }
+        Op::ResizeSum {
+            output: [_, _, w, c],
+            ref scales,
+        } => {
+            let inputs = [x, src(1), if scales.len() == 3 { src(2) } else { &[] }];
+            dst.par_chunks_exact_mut(w * c)
+                .enumerate()
+                .for_each(|(row, out)| {
+                    let pixel = |i: usize, j: usize| {
+                        let [sy, sx] = scales[i];
+                        let start = (row / sy * (w / sx) + j / sx) * c;
+                        &inputs[i][start..start + c]
+                    };
+                    for (j, p) in out.chunks_exact_mut(c).enumerate() {
+                        let a = pixel(0, j);
+                        let b = pixel(1, j);
+                        if scales.len() == 3 {
+                            let d = pixel(2, j);
+                            for k in 0..c {
+                                p[k] = a[k] + b[k] + d[k];
+                            }
+                        } else {
+                            for k in 0..c {
+                                p[k] = a[k] + b[k];
+                            }
+                        }
+                    }
+                });
         }
         Op::Resize {
             input: [_, _, w, c],
@@ -376,6 +628,13 @@ pub(crate) fn execute<'a>(op: &Op, src: impl Fn(usize) -> &'a [f32], dst: &mut [
                 }
             });
         }
+        #[cfg(feature = "wgpu")]
+        Op::Attention64 { .. } => unreachable!("only the WGPU backend fuses Attention64"),
+        Op::Rotary {
+            width,
+            period,
+            prefix,
+        } => transform::rotate(width, period, prefix, x, src(1), src(2), dst),
         #[cfg(target_arch = "x86_64")]
         Op::Attention32 { tokens } => {
             // SAFETY: only the AVX-512 importer creates this internal step.
@@ -383,6 +642,21 @@ pub(crate) fn execute<'a>(op: &Op, src: impl Fn(usize) -> &'a [f32], dst: &mut [
             unsafe {
                 simd::attention(tokens, x, src(1), src(2), src(3)[0], dst);
             }
+        }
+        #[cfg(target_arch = "x86_64")]
+        Op::BiasGelu { width, kind } => {
+            // SAFETY: this internal step is only created on AVX-512 hosts.
+            unsafe { simd::map_rows::<true>(kind, x, &src(1)[..width], dst) }
+        }
+        #[cfg(target_arch = "x86_64")]
+        Op::BiasResidual { width, scaled } => {
+            post::residual(
+                x,
+                &src(1)[..width],
+                src(2),
+                scaled.then(|| &src(3)[..width]),
+                dst,
+            );
         }
         Op::MaxProjection { rows, k, n } => {
             let weights = src(1);
@@ -515,6 +789,20 @@ fn conv(c: Conv, x: &[f32], weights: &[f32], bias: &[f32], dst: &mut [f32]) {
                         }
                         let base = ((i / oh * h + y) * w + u) * ic;
                         for g in 0..c.groups {
+                            if cout == 16 {
+                                let mut acc: [f32; 16] =
+                                    p[g * 16..(g + 1) * 16].try_into().unwrap();
+                                for k in 0..cin {
+                                    let a = x[base + g * cin + k];
+                                    let off = ((r * kw + s) * cin + k) * oc + g * 16;
+                                    let row = &weights[off..off + 16];
+                                    for q in 0..16 {
+                                        acc[q] += a * row[q];
+                                    }
+                                }
+                                p[g * 16..(g + 1) * 16].copy_from_slice(&acc);
+                                continue;
+                            }
                             for k in 0..cin {
                                 let a = x[base + g * cin + k];
                                 let off = ((r * kw + s) * cin + k) * oc + g * cout;

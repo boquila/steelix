@@ -1,5 +1,6 @@
 //! AVX-512 spatial microkernel. Keep eight output pixels and one or two
 //! channel vectors live across the whole reduction. Skip im2col.
+pub(super) mod winograd;
 use super::*;
 use std::arch::x86_64::*;
 
@@ -32,16 +33,34 @@ fn exp(v: __m512) -> __m512 {
     _mm512_scalef_ps(p, n)
 }
 
+struct Output(*mut f32);
+// SAFETY: only disjoint output tiles are sent to workers, and the
+// scoped parallel iterator completes before dst is used again.
+unsafe impl Sync for Output {}
+impl Output {
+    fn ptr(&self) -> *mut f32 {
+        self.0
+    }
+}
+
 // Keep at most 49 kernel taps and one padded input pixel in the fast path.
 pub(super) fn wide(c: Conv) -> bool {
     c.groups == 1
-        && c.output[3] >= 24
+        && c.output[3] >= 16
         && c.input[3] <= 4096
         && matches!(c.kernel[0].checked_mul(c.kernel[1]), Some(1..=49))
 }
 
 #[target_feature(enable = "avx512f")]
-pub(super) fn conv(c: Conv, x: &[f32], weights: &[f32], bias: &[f32], dst: &mut [f32]) {
+pub(super) fn conv(
+    c: Conv,
+    x: &[f32],
+    weights: &[f32],
+    params: (&[f32], Option<&[f32]>),
+    dst: &mut [f32],
+) {
+    let (bias, residual) = params;
+    assert!(residual.is_none_or(|v| v.len() >= dst.len()));
     let oc = c.output[3];
     let ic = c.input[3];
     // Check bounds before entering the pointer-based loops.
@@ -53,12 +72,75 @@ pub(super) fn conv(c: Conv, x: &[f32], weights: &[f32], bias: &[f32], dst: &mut 
     assert!(weights.len() >= len([c.kernel[0], c.kernel[1], ic / c.groups, oc]));
 
     if wide(c) {
+        if oc == 16 {
+            // SAFETY: a full output vector is present for every channel row.
+            dst.par_chunks_mut(oc * 8)
+                .enumerate()
+                .for_each(|(i, out)| unsafe {
+                    tile_wide::<16>(
+                        c,
+                        x,
+                        weights,
+                        params,
+                        (out.as_mut_ptr(), out.len() / oc),
+                        i * 8,
+                        0..oc,
+                    )
+                });
+            return;
+        }
         let n = oc.checked_next_multiple_of(32).unwrap();
         assert!(weights.len() >= len([c.kernel[0], c.kernel[1], ic, n]));
+        let rows = dst.len() / oc;
+        // A small map with eight or more panels can distribute whole
+        // panels to workers, keeping each panel hot across the entire map.
+        let slab = if oc >= 256 && c.kernel == [3, 3] && rows <= 2048 {
+            rows
+        } else {
+            64
+        };
+        let (block, threshold) = (32, 196608);
+        if rows >= 24 && oc > block && weights.len() >= threshold {
+            let out = Output(dst.as_mut_ptr());
+            let blocks = oc.div_ceil(block);
+            (0..blocks * rows.div_ceil(slab))
+                .into_par_iter()
+                .for_each(|i| {
+                    let j = i % blocks * block;
+                    let start = i / blocks * slab;
+                    let end = rows.min(start + slab);
+                    for p in (start..end).step_by(8) {
+                        // SAFETY: writes stay within this rectangle. Base pointers
+                        // are never used to create overlapping mutable references.
+                        unsafe {
+                            tile_wide::<32>(
+                                c,
+                                x,
+                                weights,
+                                params,
+                                (out.ptr().add(p * oc), (end - p).min(8)),
+                                p,
+                                j..oc.min(j + block),
+                            )
+                        }
+                    }
+                });
+            return;
+        }
         // SAFETY: the complete padded weight rows are present. Each tile owns up to eight output pixels.
         dst.par_chunks_mut(oc * 8)
             .enumerate()
-            .for_each(|(i, out)| unsafe { tile32(c, x, weights, bias, out, i * 8) });
+            .for_each(|(i, out)| unsafe {
+                tile_wide::<32>(
+                    c,
+                    x,
+                    weights,
+                    params,
+                    (out.as_mut_ptr(), out.len() / oc),
+                    i * 8,
+                    0..oc,
+                )
+            });
         return;
     }
     dst.par_chunks_mut(oc * 8)
@@ -92,12 +174,67 @@ pub(super) fn conv(c: Conv, x: &[f32], weights: &[f32], bias: &[f32], dst: &mut 
         });
 }
 
+// Project one subrow at a time. The channel panels and arithmetic inside
+// tile_wide are identical to the original pointwise convolution.
 #[target_feature(enable = "avx512f")]
-unsafe fn tile32(c: Conv, x: &[f32], w: &[f32], bias: &[f32], out: &mut [f32], start: usize) {
+pub(super) fn subpixel(
+    mut c: Conv,
+    rows: usize,
+    x: &[f32],
+    weights: &[f32],
+    bias: &[f32],
+    dst: &mut [f32],
+) {
+    let [b, h, w, n] = c.output;
+    let ic = c.input[3];
+    let width = n / rows;
+    assert!(wide(c) && c.kernel == [1, 1] && c.input == [b, h, w, ic]);
+    assert!(ic > 0 && n.is_multiple_of(rows) && width.is_multiple_of(32));
+    let pixels = b.checked_mul(h).and_then(|v| v.checked_mul(w)).unwrap();
+    assert!(x.len() >= pixels.checked_mul(ic).unwrap());
+    assert!(weights.len() >= ic.checked_mul(n).unwrap() && bias.len() >= n);
+    assert_eq!(dst.len(), pixels.checked_mul(n).unwrap());
+    c.output[3] = width;
+    dst.par_chunks_exact_mut(w * width)
+        .enumerate()
+        .for_each(|(i, row)| {
+            let first = i / rows * w;
+            let offset = i % rows * width;
+            let panels = &weights[offset * ic..];
+            let params = (&bias[offset..], None);
+            for (j, out) in row.chunks_mut(8 * width).enumerate() {
+                // SAFETY: each output slice owns at most eight pixels. The
+                // checked input and aligned panel ranges cover this subrow.
+                unsafe {
+                    tile_wide::<32>(
+                        c,
+                        x,
+                        panels,
+                        params,
+                        (out.as_mut_ptr(), out.len() / width),
+                        first + j * 8,
+                        0..width,
+                    );
+                }
+            }
+        });
+}
+
+#[target_feature(enable = "avx512f")]
+unsafe fn tile_wide<const WIDTH: usize>(
+    c: Conv,
+    x: &[f32],
+    w: &[f32],
+    params: (&[f32], Option<&[f32]>),
+    out: (*mut f32, usize),
+    start: usize,
+    columns: std::ops::Range<usize>,
+) {
     let ic = c.input[3];
     let oc = c.output[3];
     let [kh, kw] = c.kernel;
-    let valid = out.len() / oc;
+    let valid = out.1;
+    let (bias, residual) = params;
 
     let [_, h, wid, _] = c.input;
     let [_, oh, ow, _] = c.output;
@@ -130,32 +267,51 @@ unsafe fn tile32(c: Conv, x: &[f32], w: &[f32], bias: &[f32], out: &mut [f32], s
             }
         }
         let mask = |count: usize| ((1u32 << count.min(16)) - 1) as u16;
-        for j in (0..oc).step_by(32) {
+        for j in columns.step_by(WIDTH) {
             let rem = oc - j;
             let a = _mm512_maskz_loadu_ps(mask(rem), bias.as_ptr().add(j));
-            let b = if rem > 16 {
+            let b = if WIDTH > 16 && rem > 16 {
                 _mm512_maskz_loadu_ps(mask(rem - 16), bias.as_ptr().add(j + 16))
             } else {
                 _mm512_setzero_ps()
             };
             let mut acc = [[a, b]; 8];
             for (tap, ptrs) in taps.iter().take(kh * cols).enumerate() {
-                let wptr = w.as_ptr().add(j * kh * kw * ic + tap * 32 * depth);
+                let wptr = w.as_ptr().add(j * kh * kw * ic + tap * WIDTH * depth);
 
                 for k in 0..depth {
-                    let w0 = _mm512_loadu_ps(wptr.add(k * 32));
-                    let w1 = _mm512_loadu_ps(wptr.add(k * 32 + 16));
+                    let w0 = _mm512_loadu_ps(wptr.add(k * WIDTH));
+                    let w1 = if WIDTH > 16 {
+                        _mm512_loadu_ps(wptr.add(k * WIDTH + 16))
+                    } else {
+                        _mm512_setzero_ps()
+                    };
                     for p in 0..8 {
                         let a = _mm512_set1_ps(*ptrs[p].add(k));
                         acc[p][0] = _mm512_fmadd_ps(a, w0, acc[p][0]);
-                        acc[p][1] = _mm512_fmadd_ps(a, w1, acc[p][1]);
+                        if WIDTH > 16 {
+                            acc[p][1] = _mm512_fmadd_ps(a, w1, acc[p][1]);
+                        }
+                    }
+                }
+            }
+            // SAFETY: the residual spans the full output. Use the same tail masks as the stores.
+            if let Some(extra) = residual {
+                for (p, row) in acc.iter_mut().take(valid).enumerate() {
+                    let source = extra.as_ptr().add((start + p) * oc + j);
+                    row[0] = _mm512_add_ps(row[0], _mm512_maskz_loadu_ps(mask(rem), source));
+                    if WIDTH > 16 && rem > 16 {
+                        row[1] = _mm512_add_ps(
+                            row[1],
+                            _mm512_maskz_loadu_ps(mask(rem - 16), source.add(16)),
+                        );
                     }
                 }
             }
             for (p, row) in acc.iter().take(valid).enumerate() {
-                let ptr = out.as_mut_ptr().add(p * oc + j);
+                let ptr = out.0.add(p * oc + j);
                 _mm512_mask_storeu_ps(ptr, mask(rem), finish(row[0], c.activation));
-                if rem > 16 {
+                if WIDTH > 16 && rem > 16 {
                     _mm512_mask_storeu_ps(
                         ptr.add(16),
                         mask(rem - 16),
@@ -384,15 +540,6 @@ pub(super) fn linear<const MAX: bool>(
                 .and_then(|v| v.checked_mul(k))
                 == Some(weights.len())
     );
-    struct Output(*mut f32);
-    // SAFETY: only disjoint output tiles are sent to workers, and the
-    // scoped parallel iterator completes before dst is used again.
-    unsafe impl Sync for Output {}
-    impl Output {
-        fn ptr(&self) -> *mut f32 {
-            self.0
-        }
-    }
     let out = Output(dst.as_mut_ptr());
     let slab = if n < 1024 { 64 } else { m };
     let panels = n.div_ceil(32);
@@ -476,20 +623,43 @@ pub(super) fn sigmoid(act: Activation, x: &[f32], dst: &mut [f32]) {
 
 #[target_feature(enable = "avx512f")]
 pub(super) fn map(kind: Map, x: &[f32], dst: &mut [f32]) {
-    assert!(x.len() >= dst.len() && dst.len().is_multiple_of(16));
-    dst.par_chunks_exact_mut(16)
-        .with_min_len(512)
-        .zip(x.par_chunks_exact(16))
-        .for_each(|(out, input)| {
-            // SAFETY: each slice has exactly 16 elements.
+    map_rows::<false>(kind, x, &[], dst)
+}
+
+#[target_feature(enable = "avx512f")]
+pub(super) fn map_rows<const BIASED: bool>(kind: Map, x: &[f32], bias: &[f32], dst: &mut [f32]) {
+    let width = if BIASED { bias.len() } else { 16 };
+    assert!(width > 0 && width.is_multiple_of(16));
+    assert!(x.len() >= dst.len() && dst.len().is_multiple_of(width));
+    dst.par_chunks_exact_mut(width)
+        .with_min_len((8192 / width).max(1))
+        .zip(x.par_chunks_exact(width))
+        .flat_map_iter(|(out, row)| {
+            out.as_chunks_mut::<16>()
+                .0
+                .iter_mut()
+                .zip(row.as_chunks::<16>().0)
+                .enumerate()
+        })
+        .for_each(|(i, (out, input))| {
+            // SAFETY: each slice has exactly 16 elements. A biased row
+            // has the same number of complete vectors as the bias.
             unsafe {
                 let f = _mm512_set1_ps;
                 let v = _mm512_loadu_ps(input.as_ptr());
+                let v = if BIASED {
+                    let b = _mm512_loadu_ps(bias.as_ptr().add(i * 16));
+                    _mm512_add_ps(v, b)
+                } else {
+                    v
+                };
                 let y = if matches!(kind, Map::Exp) {
                     exp(v)
                 } else {
                     // Abramowitz and Stegun 7.1.26, also used in the WGPU kernel.
-                    let a = if matches!(kind, Map::Gelu) {
+                    let a = if matches!(kind, Map::ErfGelu) {
+                        _mm512_div_ps(v, f(std::f32::consts::SQRT_2))
+                    } else if matches!(kind, Map::Gelu) {
                         _mm512_mul_ps(v, f(std::f32::consts::FRAC_1_SQRT_2))
                     } else {
                         v
@@ -509,7 +679,9 @@ pub(super) fn map(kind: Map, x: &[f32], dst: &mut [f32]) {
                     );
                     let e =
                         _mm512_mask_sub_ps(u, _mm512_cmp_ps_mask::<_CMP_LT_OQ>(a, f(0.)), f(0.), u);
-                    if matches!(kind, Map::Gelu) {
+                    if matches!(kind, Map::ErfGelu) {
+                        _mm512_mul_ps(_mm512_mul_ps(v, _mm512_add_ps(f(1.), e)), f(0.5))
+                    } else if matches!(kind, Map::Gelu) {
                         _mm512_mul_ps(_mm512_mul_ps(v, f(0.5)), _mm512_add_ps(f(1.), e))
                     } else {
                         e
@@ -610,6 +782,48 @@ pub(super) fn attention(
                     for i in 0..8 {
                         out[j * tokens + row + i] = result[i * 32 + j];
                     }
+                }
+            }
+        })
+}
+
+// Reduce independent lanes first. Use a second pass over the centered
+// values so high means do not swamp small differences in E[x²] - E[x]².
+#[target_feature(enable = "avx512f")]
+pub(super) fn normalize(
+    width: usize,
+    epsilon: f32,
+    x: &[f32],
+    scale: &[f32],
+    bias: &[f32],
+    dst: &mut [f32],
+) {
+    assert!(width > 0 && width.is_multiple_of(16));
+    assert!(x.len() >= dst.len() && dst.len().is_multiple_of(width));
+    assert!(scale.len() >= width && bias.len() >= width);
+    dst.par_chunks_exact_mut(width)
+        .zip(x.par_chunks_exact(width))
+        .for_each(|(out, row)| {
+            // SAFETY: the checks above cover all four slices for each full vector.
+            unsafe {
+                let mut sum = _mm512_setzero_ps();
+                for i in (0..width).step_by(16) {
+                    sum = _mm512_add_ps(sum, _mm512_loadu_ps(row.as_ptr().add(i)));
+                }
+                let mean = _mm512_set1_ps(_mm512_reduce_add_ps(sum) / width as f32);
+                let centered = |i| _mm512_sub_ps(_mm512_loadu_ps(row.as_ptr().add(i)), mean);
+                let mut squares = _mm512_setzero_ps();
+                for i in (0..width).step_by(16) {
+                    let v = centered(i);
+                    squares = _mm512_fmadd_ps(v, v, squares);
+                }
+                let var = _mm512_reduce_add_ps(squares) / width as f32;
+                let inv = _mm512_set1_ps((var + epsilon).sqrt().recip());
+                for i in (0..width).step_by(16) {
+                    let v = _mm512_mul_ps(centered(i), inv);
+                    let scaled = _mm512_mul_ps(v, _mm512_loadu_ps(scale.as_ptr().add(i)));
+                    let shifted = _mm512_add_ps(scaled, _mm512_loadu_ps(bias.as_ptr().add(i)));
+                    _mm512_storeu_ps(out.as_mut_ptr().add(i), shifted);
                 }
             }
         })

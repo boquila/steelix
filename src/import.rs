@@ -8,6 +8,7 @@ use std::collections::{HashMap, HashSet};
 mod fold;
 mod ops;
 type Dims = Vec<usize>;
+const MAX_PADDING: usize = 65_536;
 #[derive(Clone)]
 struct Data {
     id: usize,
@@ -87,30 +88,11 @@ pub fn load(bytes: &[u8], shape: Option<Dims>) -> Result<(Plan, Outlet, Vec<Outl
 }
 
 pub fn load_batch(
-    mut bytes: impl Buf,
+    bytes: impl Buf,
     shape: Option<Dims>,
     batch: Option<usize>,
 ) -> Result<(Plan, Outlet, Vec<Outlet>)> {
-    // Both input sources keep the first eight bytes contiguous.
-    let m = if bytes.chunk().starts_with(b"BQMODEL") {
-        bytes.advance(7);
-        ensure!(
-            bytes.has_remaining() && bytes.get_u8() == 1,
-            "unsupported BQMODEL version"
-        );
-        fn section_len(bytes: &mut impl Buf) -> Result<usize> {
-            ensure!(bytes.remaining() >= 4, "missing BQ section size");
-            let size = bytes.get_u32_le() as usize;
-            ensure!(size <= bytes.remaining(), "truncated BQ section");
-            Ok(size)
-        }
-        let metadata = section_len(&mut bytes)?;
-        bytes.advance(metadata);
-        let len = section_len(&mut bytes)?;
-        Model::decode(bytes.take(len))?
-    } else {
-        Model::decode(bytes)?
-    };
+    let m = Model::decode(bytes)?;
     let opset = m
         .opsets
         .iter()
@@ -278,7 +260,28 @@ pub fn load_batch(
         skip.extend(chain[..3].iter().map(|node| &node.output[0]));
         unary.insert(dest, (x, act));
     }
-    for n in &g.nodes {
+    let mut nodes = g.nodes.iter().peekable();
+    while let Some(n) = nodes.next() {
+        if n.op == "Concat"
+            && uses.get(&n.output[0]) == Some(&1)
+            && let Some(next) = nodes.peek()
+            && b.stack_sum(n, next, &producers)?
+        {
+            nodes.next();
+            continue;
+        }
+        // An explicit spatial zero pad can be represented by the next
+        // convolution itself. Never remove an observable intermediate.
+        if n.op == "Pad"
+            && uses.get(&n.output[0]) == Some(&1)
+            && let Some(next) = nodes.peek()
+            && let Some(conv) = b.padded_conv(n, next)
+        {
+            b.evaluate(&conv, activations.get(&next.output[0]).copied())
+                .with_context(|| format!("padded Conv {}", next.name))?;
+            nodes.next();
+            continue;
+        }
         if let Some(&(input, act)) = unary.get(&n.output[0]) {
             ensure!(
                 !b.stacked.contains(input),
@@ -315,6 +318,20 @@ pub fn load_batch(
         outputs.push(Outlet::new(out.name, d.shape));
     }
     ensure!(!outputs.is_empty(), "graph has no outputs");
+    // A folded stack may leave unused resize and transpose steps. Walk
+    // backward from every observable output, keeping all partial writers.
+    let mut live = vec![false; b.plan.slots.len()];
+    for &id in &b.plan.outputs {
+        live[id] = true;
+    }
+    for s in b.plan.steps.iter().rev() {
+        if live[s.dst] {
+            for &id in &s.src {
+                live[id] = true;
+            }
+        }
+    }
+    b.plan.steps.retain(|s| live[s.dst]);
     fold::fuse(&mut b.plan);
     Ok((b.plan, Outlet::new(x.name.clone(), shape), outputs))
 }
@@ -427,6 +444,15 @@ impl Builder {
         );
         let s = strides(&x.shape);
         let shape: Dims = p.iter().map(|&i| x.shape[i]).collect();
+        // Singleton dimensions can move freely without changing the linear storage order.
+        if p.iter().copied().filter(|&i| x.shape[i] != 1).is_sorted() {
+            size(&shape)?;
+            return Ok(Data {
+                id: x.id,
+                shape,
+                nhwc: false,
+            });
+        }
         let d = self.alloc(shape.clone(), false)?;
         let op = Op::Permute {
             shape,
@@ -474,6 +500,13 @@ impl Builder {
                 self.spatial(n, x, fused.is_some())?
             }
             "Resize" => {
+                // [1,B,H,W] and [B,1,H,W] have identical storage. Treat
+                // each sample as one image while interpolating its pixels.
+                let stacked = self.stacked.contains(n.arg(0)?);
+                let mut x = x;
+                if stacked {
+                    x.shape.swap(0, 1);
+                }
                 let x = self.nhwc(x)?;
                 let input = channels_last(&x.shape)?;
                 ensure!(
@@ -502,7 +535,11 @@ impl Builder {
                     );
                     if n.string("mode", b"nearest") == b"linear" {
                         let output = [input[0], dst[2], dst[3], input[3]];
-                        let d = self.alloc(vec![input[0], input[3], dst[2], dst[3]], true)?;
+                        let d = if stacked {
+                            self.alloc(vec![1, input[0], dst[2], dst[3]], false)?
+                        } else {
+                            self.alloc(vec![input[0], input[3], dst[2], dst[3]], true)?
+                        };
                         self.emit(&d, vec![x.id], Op::Upsample { input, output });
                         self.values.insert(name, d);
                         return Ok(());
@@ -914,12 +951,40 @@ impl Builder {
             }
             x = inputs[0].clone();
         }
+        // A channel concat of planar images copies one row per sample.
+        // A constant with a singleton batch supplies the same row each time.
+        let mut shared_rows = false;
+        if let Some(batch) = self.batch
+            && concat
+            && ax == 1
+            && rank == 4
+            && !x.nhwc
+        {
+            for (key, d) in n.input.iter().zip(&mut inputs) {
+                if self.stacked.contains(key) {
+                    ensure!(
+                        d.shape.starts_with(&[1, batch]),
+                        "expected one plane per sample"
+                    );
+                    d.shape.swap(0, 1);
+                }
+                shared_rows |=
+                    self.plan.slots[d.id].initial.is_none() && d.shape.first() == Some(&batch);
+            }
+            if shared_rows {
+                x = inputs[0].clone();
+                x.shape[0] = batch;
+            }
+        }
         let lengths = match n.op.as_str() {
             "Concat" => {
                 for d in &inputs {
+                    let shared = shared_rows && self.plan.slots[d.id].initial.is_some();
                     ensure!(
                         d.shape.len() == rank
-                            && (0..rank).all(|i| i == ax || d.shape[i] == x.shape[i]),
+                            && (0..rank).all(|i| i == ax
+                                || d.shape[i] == x.shape[i]
+                                || i == 0 && shared && d.shape[0] == 1),
                         "incompatible concat shapes"
                     )
                 }
@@ -980,7 +1045,11 @@ impl Builder {
                         width,
                         from: 0,
                         to: offset,
-                        src_pitch: width,
+                        src_pitch: if shared_rows && inputs[i].shape[0] == 1 {
+                            0
+                        } else {
+                            width
+                        },
                         dst_pitch: pitch,
                     },
                 );
@@ -1041,7 +1110,7 @@ impl Builder {
             groups > 0
                 && c % groups == 0
                 && stride.iter().all(|&s| s > 0 && s <= 65536)
-                && [pt, pl, pb, pr].iter().all(|&v| v <= 65536),
+                && [pt, pl, pb, pr].iter().all(|&v| v <= MAX_PADDING),
             "invalid convolution attributes"
         );
         let (oc, kh, kw, weight) = if pool {

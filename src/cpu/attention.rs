@@ -10,17 +10,8 @@ pub(crate) fn fuse(p: &mut Plan) {
     {
         return;
     }
-    let mut uses = vec![0; p.slots.len()];
-    let mut producer = vec![None; p.slots.len()];
-    for (i, s) in p.steps.iter().enumerate() {
-        producer[s.dst] = Some(i);
-        for &id in &s.src {
-            uses[id] += 1;
-        }
-    }
-    for &id in &p.outputs {
-        uses[id] += 1;
-    }
+    let producer = p.producers();
+    let uses = p.uses();
     let mut skip = vec![false; p.steps.len()];
     for i in 0..p.steps.len() {
         let last = &p.steps[i];
@@ -88,7 +79,7 @@ pub(crate) fn fuse(p: &mut Plan) {
     p.steps.retain(|_| !keep.next().unwrap());
 }
 
-fn contiguous(shape: &[usize], strides: &[usize], mut step: usize) -> bool {
+pub(super) fn contiguous(shape: &[usize], strides: &[usize], mut step: usize) -> bool {
     shape.len() == strides.len()
         && shape.iter().zip(strides).rev().all(|(&dim, &stride)| {
             let ok = dim == 1 || stride == step;

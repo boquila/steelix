@@ -20,10 +20,13 @@ Use **Steelix** as the short name and **Steelix runtime** as the full name.
 - Split independent chart and benchmark verification tasks across agents. Run hardware benchmarks serially so they do not compete for resources.
 - Prefer independent reviews by multiple subagents before merging. Have each reviewer examine the PR separately, then address any confirmed issues.
 - Wait for all required CI checks on the latest PR commit to pass before merging. Report relevant local checks in the PR.
-- For [PR #2](https://github.com/boquila/steelix/pull/2), keep the PR in draft until Steelix beats ONNX Runtime on every metric. Run `python tools/performance_gate.py`. Any loss, unresolved comparison or tie above the absolute minimum blocks the merge. Show ties at zero Rust allocations as ties. Keep raw CAI differences visible. Only accept small score differences when all detections scoring at least 0.001 match on both backends and the independent ONNX Runtime CPU control confirms low-score instability.
+- For [PR #2](https://github.com/boquila/steelix/pull/2), keep the PR in draft until Steelix beats ONNX Runtime on every metric. Run `python tools/performance_gate.py`. Any loss, unresolved comparison or tie above the absolute minimum blocks the merge. Show ties at zero Rust allocations as ties. Keep raw detector differences visible. Only accept small score differences when all detections scoring at least 0.001 match on both backends and the independent ONNX Runtime CPU control confirms low-score instability.
 - Once the PR is ready, squash and merge it into `main`.
 
 ## Performance comparisons
+
+- Frame comparisons as case studies of switching ONNX runtimes. Keep model sources and dataset metadata in the study manifest. Both runtimes must open the same verified standalone ONNX graph. Keep application-specific packaging and model names out of the runtime.
+- Combine plots that answer the same question. Preserve all measurements, exact values in the source files, and visible exceptions.
 
 - Name each runtime's actual execution backend in tables, charts and summaries. For example, compare Steelix WGPU (Vulkan) with ONNX Runtime WebGPU. A GPU model alone does not identify the backend. Include the underlying graphics API only when verified.
 - For inference, backend or memory changes, rerun `python tools/benchmark_performance.py` and update `docs/performance-comparison.md`, the charts, CSV and raw JSON together. Report any missing hardware or counters.

@@ -1,0 +1,296 @@
+//! Winograd F(2×2, 3×3) for dense, unit-stride convolutions. Each 4×4
+//! input tile produces four output pixels with 16 products per channel.
+//! The transformed filters live with the session. Limit the transformed
+//! input to one reusable scratch buffer shared by all eligible layers.
+use super::*;
+const PACK: usize = 8;
+const PASS: usize = 64;
+pub(in crate::cpu) fn eligible(c: Conv) -> bool {
+    let [b, h, w, ic] = c.input;
+    let [_, oh, ow, oc] = c.output;
+    b > 0
+        && c.output[0] == b
+        && b.checked_mul(h)
+            .and_then(|v| v.checked_mul(w))
+            .is_some_and(|n| n <= (1 << 28) / ic.max(oc).max(1))
+        && c.kernel == [3, 3]
+        && c.stride == [1, 1]
+        && c.groups == 1
+        && h >= 7
+        && w >= 7
+        && ic.is_multiple_of(16)
+        && oc.is_multiple_of(32)
+        && (48..=2048).contains(&ic)
+        && (64..=4096).contains(&oc)
+        && (oh, ow) == (h, w)
+        && c.pad == [1, 1]
+}
+pub(in crate::cpu) fn size(c: Conv) -> usize {
+    let [b, h, w, ic] = c.input;
+    let tiles = b * h.div_ceil(2) * w.div_ceil(2);
+    tiles.div_ceil(PACK).min(PASS) * PACK * 16 * ic
+}
+// G g Gᵀ, packed in panels of 32 consecutive output channels.
+pub(in crate::cpu) fn pack(c: Conv, w: &[f32]) -> Option<Vec<f32>> {
+    let ic = c.input[3];
+    let oc = c.output[3];
+    assert_eq!(w.len(), 9 * ic * oc);
+    let mut result = vec![0.; 16 * ic * oc];
+    result
+        .par_chunks_exact_mut(ic * 16 * 32)
+        .enumerate()
+        .try_for_each(|(panel, dst)| {
+            for i in 0..ic {
+                let transform =
+                    |[a, b, c]: [f32; 3]| [a, ((a + c) + b) * 0.5, ((a + c) - b) * 0.5, c];
+                for j in 0..32 {
+                    let a: [[_; 4]; 3] = std::array::from_fn(|r| {
+                        transform(std::array::from_fn(|s| {
+                            w[((r * 3 + s) * ic + i) * oc + panel * 32 + j]
+                        }))
+                    });
+                    for x in 0..4 {
+                        let t = transform([a[0][x], a[1][x], a[2][x]]);
+                        for y in 0..4 {
+                            dst[((y * 4 + x) * ic + i) * 32 + j] = t[y];
+                        }
+                    }
+                }
+            }
+            // Large finite coefficients can overflow the transform. Preserve the
+            // direct convolution in that case, even if its inputs will be zero.
+            dst.iter().all(|v| v.is_finite()).then_some(())
+        })?;
+    Some(result)
+}
+#[target_feature(enable = "avx512f")]
+unsafe fn prepare(c: Conv, x: &[f32], first: usize, tiles: usize, dst: &mut [f32]) {
+    let [_, h, w, ic] = c.input;
+    let row = w.div_ceil(2);
+    let batch = h.div_ceil(2) * row;
+    let z = _mm512_setzero_ps();
+    for p in 0..PACK {
+        let t = (first + p).min(tiles - 1);
+        let b = t / batch;
+        let y = t % batch / row * 2;
+        let a = t % row * 2;
+        for i in (0..ic).step_by(16) {
+            // SAFETY: this tile starts inside its sample. Out-of-bounds
+            // pixels stay zero and every channel group holds 16 values.
+            unsafe {
+                // Bᵀ d B, with one SIMD lane per input channel.
+                let mut patch = [[z; 4]; 4];
+                for (v, line) in patch.iter_mut().enumerate() {
+                    let r = (y + v).wrapping_sub(1);
+                    if r >= h {
+                        continue;
+                    }
+                    for (u, value) in line.iter_mut().enumerate() {
+                        let j = (a + u).wrapping_sub(1);
+                        if j < w {
+                            *value =
+                                _mm512_loadu_ps(x.as_ptr().add(((b * h + r) * w + j) * ic + i));
+                        }
+                    }
+                    let [s, t, u, q] = *line;
+                    *line = [
+                        _mm512_sub_ps(s, u),
+                        _mm512_add_ps(t, u),
+                        _mm512_sub_ps(u, t),
+                        _mm512_sub_ps(t, q),
+                    ];
+                }
+                for u in 0..4 {
+                    let [s, t, v, q] = patch.map(|xs| xs[u]);
+                    let col = [
+                        _mm512_sub_ps(s, v),
+                        _mm512_add_ps(t, v),
+                        _mm512_sub_ps(v, t),
+                        _mm512_sub_ps(t, q),
+                    ];
+                    for (j, value) in col.into_iter().enumerate() {
+                        _mm512_storeu_ps(
+                            dst.as_mut_ptr().add(((j * 4 + u) * PACK + p) * ic + i),
+                            value,
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+#[target_feature(enable = "avx512f")]
+unsafe fn gemm(
+    c: Conv,
+    x: &[f32],
+    w: &[f32],
+    params: (&[f32], Option<&[f32]>),
+    out: *mut f32,
+    range: std::ops::Range<usize>,
+    j: usize,
+) {
+    let (first, tiles) = (range.start, range.end);
+    let [_, h, width, ic] = c.input;
+    let oc = c.output[3];
+    let row = width.div_ceil(2);
+    let batch = h.div_ceil(2) * row;
+    let z = _mm512_setzero_ps();
+    // SAFETY: one input block holds 16 × PACK × ic values. Each panel
+    // of weights holds 16 × ic × 32 floats. The final row and column
+    // are clipped before accessing the residual or writing the output.
+    unsafe {
+        let mut m = [[[z; 2]; PACK]; 16];
+        for (t, sums) in m.iter_mut().enumerate() {
+            let mut acc = [[z; 2]; PACK];
+            let xp = x.as_ptr().add(t * PACK * ic);
+            let wp = w.as_ptr().add((j * 16 + t * 32) * ic);
+            for k in 0..ic {
+                let wa = _mm512_loadu_ps(wp.add(k * 32));
+                let wb = _mm512_loadu_ps(wp.add(k * 32 + 16));
+                for (p, part) in acc.iter_mut().enumerate() {
+                    let b = _mm512_set1_ps(*xp.add(ic * p + k));
+                    part[0] = _mm512_fmadd_ps(b, wa, part[0]);
+                    part[1] = _mm512_fmadd_ps(b, wb, part[1]);
+                }
+            }
+            *sums = acc;
+        }
+        // Aᵀ m A followed by bias, optional residual, then activation.
+        for p in 0..PACK.min(tiles - first) {
+            let t = first + p;
+            let b = t / batch;
+            let y = t % batch / row * 2;
+            let a = t % row * 2;
+            for v in 0..2 {
+                let mut q = [[z; 2]; 4];
+                for k in 0..4 {
+                    let a0 = m[4 * k][p][v];
+                    let a1 = m[4 * k + 1][p][v];
+                    let a2 = m[4 * k + 2][p][v];
+                    let a3 = m[4 * k + 3][p][v];
+                    q[k] = [
+                        _mm512_add_ps(a0, _mm512_add_ps(a1, a2)),
+                        _mm512_sub_ps(_mm512_sub_ps(a1, a2), a3),
+                    ];
+                }
+                let bias = _mm512_loadu_ps(params.0.as_ptr().add(j + 16 * v));
+                for u in 0..2 {
+                    if a + u >= width {
+                        continue;
+                    }
+                    let r = [
+                        _mm512_add_ps(q[0][u], _mm512_add_ps(q[1][u], q[2][u])),
+                        _mm512_sub_ps(_mm512_sub_ps(q[1][u], q[2][u]), q[3][u]),
+                    ];
+                    for (d, result) in r.into_iter().enumerate() {
+                        if y + d >= h {
+                            continue;
+                        }
+                        let off = (((b * h + y + d) * width + a + u) * oc) + j + 16 * v;
+                        let mut val = _mm512_add_ps(bias, result);
+                        if let Some(res) = params.1 {
+                            val = _mm512_add_ps(val, _mm512_loadu_ps(res.as_ptr().add(off)));
+                        }
+                        _mm512_storeu_ps(out.add(off), finish(val, c.activation));
+                    }
+                }
+            }
+        }
+    }
+}
+pub(in crate::cpu) unsafe fn run(
+    c: Conv,
+    x: &[f32],
+    w: &[f32],
+    params: (&[f32], Option<&[f32]>),
+    dst: &mut [f32],
+    scratch: &mut [f32],
+) {
+    assert!(eligible(c));
+    let [b, h, width, ic] = c.input;
+    let oc = c.output[3];
+    let tiles = b * width.div_ceil(2) * h.div_ceil(2);
+    let out = Output(dst.as_mut_ptr());
+    let panels = oc / 32;
+    let block = PACK * 16 * ic;
+    assert!(
+        x.len() >= b * h * width * ic
+            && w.len() == 16 * ic * oc
+            && params.0.len() >= oc
+            && params.1.is_none_or(|v| v.len() >= dst.len())
+            && dst.len() == b * h * width * oc
+    );
+    for base in (0..tiles).step_by(PASS * PACK) {
+        let groups = (tiles - base).div_ceil(PACK).min(PASS);
+        let work = &mut scratch[..groups * block];
+        // SAFETY: selected only after AVX-512 detection. Input lengths
+        // were checked above, and each transform owns a complete block.
+        work.par_chunks_exact_mut(block)
+            .enumerate()
+            .for_each(|(group, d)| unsafe { prepare(c, x, base + group * PACK, tiles, d) });
+        (0..groups * panels).into_par_iter().for_each(|job| {
+            let p = job / groups;
+            let g = job % groups;
+            // SAFETY: each job writes one distinct (tile group, channel
+            // panel) rectangle. The scoped iterator completes before reuse.
+            unsafe {
+                gemm(
+                    c,
+                    &work[g * block..],
+                    w,
+                    params,
+                    out.ptr(),
+                    base + g * PACK..tiles,
+                    p * 32,
+                );
+            }
+        });
+    }
+}
+
+#[test]
+fn odd_edges_and_residuals_match_direct_convolution() {
+    if !is_x86_feature_detected!("avx512f") {
+        return;
+    }
+    let c = Conv {
+        input: [2, 9, 11, 48],
+        output: [2, 9, 11, 64],
+        kernel: [3, 3],
+        stride: [1, 1],
+        pad: [1, 1],
+        groups: 1,
+        activation: Activation::Identity,
+    };
+    let values = |n: usize| {
+        (0..n)
+            .map(|i| (i % 31) as f32 / 64. - 0.25)
+            .collect::<Vec<_>>()
+    };
+    let x = values(c.input.iter().product());
+    let w = values(9 * 48 * 64);
+    let b = values(64);
+    let mut expected = vec![0.; c.output.iter().product()];
+    let residual = values(expected.len());
+    crate::cpu::conv(c, &x, &w, &b, &mut expected);
+    let mut actual = vec![0.; expected.len()];
+    let mut scratch = vec![0.; size(c)];
+    let weights = pack(c, &w).unwrap();
+    // SAFETY: the CPU check above enables the AVX-512 kernels.
+    unsafe {
+        run(
+            Conv {
+                activation: Activation::Relu,
+                ..c
+            },
+            &x,
+            &weights,
+            (&b, Some(&residual)),
+            &mut actual,
+            &mut scratch,
+        );
+    }
+    for ((a, b), r) in actual.iter().zip(expected).zip(residual) {
+        assert_eq!(*a, (b + r).max(0.));
+    }
+}

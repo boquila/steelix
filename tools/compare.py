@@ -24,10 +24,6 @@ def main():
         parser.error("runs and threads must be positive")
     args.dir.mkdir(exist_ok=True, parents=True)
     data = args.model.read_bytes()
-    if data.startswith(b"BQMODEL\x01"):
-        pos = 12 + int.from_bytes(data[8:12], "little")
-        length = int.from_bytes(data[pos : pos + 4], "little")
-        data = data[pos + 4 : pos + 4 + length]
     (args.dir / "model.onnx").write_bytes(data)
     opts = ort.SessionOptions()
     opts.intra_op_num_threads = args.threads

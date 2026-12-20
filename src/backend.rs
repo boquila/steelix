@@ -2,6 +2,9 @@
 //! to reusable storage slots, including packed weights and the input.
 use crate::{Result, value::Tensor};
 
+#[cfg(any(target_arch = "x86_64", feature = "wgpu"))]
+pub(crate) mod rotary;
+
 /// A plan constructed and shape-checked by the ONNX importer. User-built
 /// plans always go through the public, validated backend entry points.
 #[doc(hidden)]
@@ -95,6 +98,8 @@ pub enum Map {
     Trunc,
     Erf,
     Gelu,
+    /// Fused x * (1 + erf(x / sqrt(2))) * 0.5 with the original operation order.
+    ErfGelu,
     Not,
     Bool,
     Clip(f32, f32),
@@ -191,12 +196,43 @@ pub enum Op {
     GlobalAveragePool {
         spatial: usize,
     },
+    /// Split-half rotary embedding. Each period of rotated elements
+    /// follows a prefix of unrotated elements in the same attention head.
+    #[doc(hidden)]
+    #[non_exhaustive]
+    Rotary {
+        width: usize,
+        period: usize,
+        prefix: usize,
+    },
+    /// Internal GPU kernel for softmax((Q @ transpose(K)) * scale) @ V.
+    #[cfg(feature = "wgpu")]
+    #[doc(hidden)]
+    #[non_exhaustive]
+    Attention64 {
+        tokens: usize,
+        scale: f32,
+    },
     /// Internal CPU kernel for attention with 32 channels per head.
     #[cfg(target_arch = "x86_64")]
     #[doc(hidden)]
     #[non_exhaustive]
     Attention32 {
         tokens: usize,
+    },
+    #[cfg(target_arch = "x86_64")]
+    #[doc(hidden)]
+    #[non_exhaustive]
+    BiasGelu {
+        width: usize,
+        kind: Map,
+    },
+    #[cfg(target_arch = "x86_64")]
+    #[doc(hidden)]
+    #[non_exhaustive]
+    BiasResidual {
+        width: usize,
+        scaled: bool,
     },
     /// Shared matrix projection followed by a maximum over each group of rows.
     MaxProjection {
@@ -221,6 +257,11 @@ pub enum Op {
         input: [usize; 4],
         scale: [usize; 2],
     },
+    /// Add two or three NHWC maps after nearest-neighbor upsampling.
+    ResizeSum {
+        output: [usize; 4],
+        scales: Vec<[usize; 2]>,
+    },
 }
 #[derive(Debug, Clone, Copy)]
 pub struct Conv {
@@ -234,6 +275,24 @@ pub struct Conv {
 }
 
 impl Plan {
+    /// Count consumers, including outputs retained by the caller.
+    pub(crate) fn uses(&self) -> Vec<usize> {
+        let mut uses = vec![0; self.slots.len()];
+        for &id in self.steps.iter().flat_map(|s| &s.src).chain(&self.outputs) {
+            uses[id] += 1;
+        }
+        uses
+    }
+
+    /// The last writer of a value, including multi-part concatenations.
+    #[cfg(any(target_arch = "x86_64", feature = "wgpu"))]
+    pub(crate) fn producers(&self) -> Vec<Option<usize>> {
+        let mut producer = vec![None; self.slots.len()];
+        for (i, s) in self.steps.iter().enumerate() {
+            producer[s.dst] = Some(i);
+        }
+        producer
+    }
     // At load time each value first has a unique slot. Reuse an expired
     // activation with the closest capacity. Constants live across runs.
     pub(crate) fn reuse(&mut self) {

@@ -1,5 +1,6 @@
 //! Native WebGPU. Build all pipelines, bind groups and storage at load time.
 //! Submit one compute pass and one contiguous host readback per run.
+pub(crate) mod attention;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 mod replay;
 mod shader;
@@ -35,11 +36,14 @@ impl Backend for Wgpu {
         Self::portable(p, adapter, device, queue)
     }
 
-    #[cfg(any(target_os = "linux", target_os = "windows"))]
-    fn compile_imported(&self, plan: ImportedPlan) -> Result<Box<dyn Executable>> {
-        let mut plan = plan.finish();
+    fn compile_imported(&self, mut plan: ImportedPlan) -> Result<Box<dyn Executable>> {
+        rotary::fuse(&mut plan.0);
+        attention::fuse(&mut plan.0);
+        let plan = plan.finish();
         let (adapter, device, queue) = Self::open()?;
-        let info = adapter.get_info();
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
+        let (mut plan, info) = (plan, adapter.get_info());
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
         if info.backend == w::Backend::Vulkan
             && let Some(exec) = replay::compile(&mut plan, &device, &queue, &info.name)?
         {
