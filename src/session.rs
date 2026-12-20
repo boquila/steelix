@@ -3,12 +3,14 @@ use crate::{
     backend::{Backend, Executable, Plan},
     cpu::Cpu,
     import,
-    value::{InputData, Outlet, Tensor, TensorRef},
+    value::{ElementType, InputData, Outlet, Tensor, TensorRef},
 };
 use anyhow::ensure;
 use prost::bytes::Buf;
 pub(crate) mod batch;
 mod blocks;
+mod inspect;
+pub use inspect::{Dimension, ModelInfo, TensorInfo};
 use std::{collections::HashMap, ops::Index, path::Path};
 
 pub struct Session {
@@ -67,6 +69,27 @@ impl SessionBuilder {
     }
     fn commit<B: Buf>(
         self,
+        read: impl FnMut() -> Result<B>,
+        directory: Option<&Path>,
+    ) -> Result<Session> {
+        let mut session = self.specialize(read, directory)?;
+        let mut slots = Vec::new();
+        for (i, outlet) in session.outputs.iter().enumerate() {
+            if outlet.element_type() != ElementType::Float32 {
+                session.values[i].prepare(outlet.element_type());
+                slots.push(i);
+            }
+        }
+        if !slots.is_empty() {
+            session.exec = Box::new(TypedOutputs {
+                inner: session.exec,
+                slots,
+            });
+        }
+        Ok(session)
+    }
+    fn specialize<B: Buf>(
+        self,
         mut read: impl FnMut() -> Result<B>,
         directory: Option<&Path>,
     ) -> Result<Session> {
@@ -112,7 +135,7 @@ impl SessionBuilder {
                             .is_some_and(|x| x <= crate::backend::MAX_ELEMENTS),
                         "batch too large"
                     );
-                    Ok(Outlet::new(o.name.clone(), shape))
+                    Ok(Outlet::typed(o.name.clone(), shape, o.element_type()))
                 };
                 let single = if batch::independent(&mut plan, batch).is_ok() {
                     let outputs = ys.iter().map(expand).collect::<Result<Vec<_>>>()?;
@@ -132,14 +155,7 @@ impl SessionBuilder {
                     .iter()
                     .map(expand)
                     .collect::<Result<Vec<_>>>()?;
-                let values = outputs
-                    .iter()
-                    .map(|o| Tensor {
-                        name: o.name.clone(),
-                        shape: o.shape().to_vec(),
-                        data: vec![0.; o.shape().iter().product()],
-                    })
-                    .collect();
+                let values = outputs.iter().map(Tensor::buffer).collect();
                 Ok(Session {
                     inputs: vec![input],
                     packed: Vec::new(),
@@ -193,14 +209,7 @@ impl SessionBuilder {
         let exec = self
             .backend
             .compile_imported(crate::backend::ImportedPlan(plan))?;
-        let values = outputs
-            .iter()
-            .map(|o| Tensor {
-                name: o.name.clone(),
-                shape: o.shape().to_vec(),
-                data: vec![0.; o.shape().iter().product()],
-            })
-            .collect();
+        let values = outputs.iter().map(Tensor::buffer).collect();
         Ok(Session {
             inputs,
             packed,
@@ -344,6 +353,21 @@ fn pack(
 
 pub struct SessionOutputs<'a>(&'a [Tensor]);
 impl SessionOutputs<'_> {
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+    pub fn keys(&self) -> impl ExactSizeIterator<Item = &str> {
+        self.0.iter().map(|t| t.name.as_str())
+    }
+    pub fn values(&self) -> std::slice::Iter<'_, Tensor> {
+        self.0.iter()
+    }
+    pub fn contains_key(&self, key: &str) -> bool {
+        self.get(key).is_some()
+    }
     pub fn get(&self, key: &str) -> Option<&Tensor> {
         self.0.iter().find(|t| t.name == key)
     }
@@ -377,6 +401,26 @@ impl Executable for Independent {
                 let n = src.data.len();
                 dst.data[i * n..(i + 1) * n].copy_from_slice(&src.data);
             }
+        }
+        Ok(())
+    }
+}
+
+// Only non-float sessions pay for a conversion dispatch. Wrap after batch
+// specialization so a sequential fallback converts the assembled result once.
+struct TypedOutputs {
+    inner: Box<dyn Executable>,
+    slots: Vec<usize>,
+}
+
+impl Executable for TypedOutputs {
+    fn device_name(&self) -> &str {
+        self.inner.device_name()
+    }
+    fn run(&mut self, input: &[f32], outputs: &mut [Tensor]) -> Result<()> {
+        self.inner.run(input, outputs)?;
+        for &idx in &self.slots {
+            outputs[idx].convert()?;
         }
         Ok(())
     }

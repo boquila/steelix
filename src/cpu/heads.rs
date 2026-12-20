@@ -164,6 +164,7 @@ fn scaled_heads_preserve_prefix_and_odd_final_key_tiles() {
         if is_x86_feature_detected!("avx512f") {
             let eval = |mut exec: Box<dyn Executable>| {
                 let mut out = Tensor {
+                    typed: Default::default(),
                     name: "out".into(),
                     shape: p.output_shapes[0].clone(),
                     data: vec![f32::NAN; len],

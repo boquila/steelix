@@ -350,6 +350,7 @@ mod tests {
                 .output_shapes
                 .iter()
                 .map(|shape| Tensor {
+                    typed: Default::default(),
                     name: "result".into(),
                     shape: shape.clone(),
                     data: vec![f32::NAN; shape.iter().product()],

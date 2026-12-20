@@ -150,6 +150,7 @@ fn rotated_heads_on_wgpu() {
         let shape = p.output_shapes[0].clone();
         let eval = |mut exec: Box<dyn Executable>| {
             let mut out = Tensor {
+                typed: Default::default(),
                 name: "out".into(),
                 shape: shape.clone(),
                 data: vec![f32::NAN; x.len()],
@@ -370,6 +371,7 @@ fn check(op: Op, inputs: &[&[f32]], expected: &[f32]) {
     };
     let mut runner = Wgpu.compile_imported(ImportedPlan(plan)).unwrap();
     let mut out = [Tensor {
+        typed: Default::default(),
         name: "out".into(),
         shape: vec![len],
         data: vec![0.; len],
@@ -1012,6 +1014,7 @@ fn row_compaction_on_wgpu() {
         let outputs = || {
             (0..4)
                 .map(|_| Tensor {
+                    typed: Default::default(),
                     name: "test".into(),
                     shape: vec![384, 384],
                     data: vec![0.; x.len()],
@@ -1069,6 +1072,7 @@ fn row_compaction_distinguishes_signed_zero_on_wgpu() {
     let (adapter, device, queue) = Wgpu::open().unwrap();
     let mut exec = Wgpu::portable(&p, &commands, adapter, device, queue).unwrap();
     let mut out = Tensor {
+        typed: Default::default(),
         name: "index".into(),
         shape: vec![len],
         data: vec![0.; len],

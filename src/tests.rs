@@ -4,6 +4,7 @@ use prost::Message;
 
 mod feeds;
 mod sequence;
+mod typed;
 mod unpack;
 
 fn node(op: &str, inputs: &[&str], outputs: &[&str]) -> Node {
@@ -298,6 +299,7 @@ fn custom_conv_activations_and_dynamic_weights() {
             }
             let mut runner = Cpu::default().compile_owned(plan).unwrap();
             let mut output = [crate::value::Tensor {
+                typed: Default::default(),
                 name: "out".into(),
                 shape: vec![1, 25, 1, 1],
                 data: vec![0.; 25],
@@ -2027,6 +2029,7 @@ fn shared_convolution_weights_are_packed_once() {
     steps.next().unwrap().src[1] = shared;
     let mut runner = Cpu::default().compile_owned(plan).unwrap();
     let mut results = ["a", "b"].map(|name| crate::value::Tensor {
+        typed: Default::default(),
         name: name.into(),
         shape: vec![1, 64, 1, 1],
         data: vec![0.; 64],

@@ -17,8 +17,20 @@
 | --- | --- |
 | Model | Trusted ONNX, opset 11+, nodes in dependency order, embedded weights or external FP32 and INT64 files relative to the graph |
 | Input | Contiguous FP32 arrays or INT64 IDs and masks, up to 8 dimensions each |
+| Output | FP32, INT32, INT64 and Boolean. Use `outputs["name"].try_extract_array::<i64>()?` for class IDs. |
 | Image count and size | Fixed per session. Set symbolic dimensions with `.with_input_shape([1, 3, 640, 640])` |
-| Limitations | No runtime shape changes, quantized models or full schema validation. IDs and intermediate integers must fit exactly in FP32 |
+| Limitations | No runtime shape changes, quantized models or full schema validation. IDs and intermediate integers must fit exactly in FP32. Integer outputs must lie strictly between −2²⁴ and 2²⁴ |
+
+## Inspect a model
+
+| Goal | API |
+| --- | --- |
+| Read names, types and declared dimensions before choosing a batch | `Session::inspect_from_file(path)?` or `Session::inspect_from_memory(bytes)?` |
+| Check a compiled output | `session.outputs()[0].element_type()` and `.shape()` |
+| Borrow a typed slice and its shape | `let (shape, scores) = outputs[0].try_extract_tensor::<f32>()?;` |
+| List results in graph order | `outputs.keys()` or `outputs.iter()` |
+
+Inspection skips operators and external weights. It cannot confirm that a model will run. The file API buffers the graph file once.
 
 ## Benchmark inputs
 

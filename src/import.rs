@@ -362,7 +362,14 @@ pub(crate) fn load_from(
         let d = b.standard(b.get(&out.name)?)?;
         b.plan.outputs.push(d.id);
         b.plan.output_shapes.push(d.shape.clone());
-        outputs.push(Outlet::new(out.name, d.shape));
+        let element = match out.ty {
+            Some(ty) => crate::value::ElementType::try_from(
+                ty.tensor.context("expected tensor output")?.elem,
+            )
+            .with_context(|| format!("output {}", out.name))?,
+            None => crate::value::ElementType::Float32,
+        };
+        outputs.push(Outlet::typed(out.name, d.shape, element));
     }
     ensure!(!outputs.is_empty(), "graph has no outputs");
     fold::unpack(&mut b.plan);

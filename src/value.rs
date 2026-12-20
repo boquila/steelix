@@ -56,12 +56,92 @@ impl<'a> TensorRef<'a> {
     }
 }
 
+/// Scalar types accepted at the ONNX session boundary.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ElementType {
+    Float32,
+    Int32,
+    Int64,
+    Bool,
+}
+impl TryFrom<i32> for ElementType {
+    type Error = crate::Error;
+    fn try_from(value: i32) -> Result<Self> {
+        Ok(match value {
+            1 => Self::Float32,
+            6 => Self::Int32,
+            7 => Self::Int64,
+            9 => Self::Bool,
+            _ => anyhow::bail!("unsupported ONNX tensor element type {value}"),
+        })
+    }
+}
+
+// Backends write FP32. Only a session returning labels or masks needs a
+// second, typed view. Allocate it once at the final output dimensions.
+#[derive(Default)]
+pub(crate) enum OutputData {
+    #[default]
+    Float,
+    Int32(Vec<i32>),
+    Int64(Vec<i64>),
+    Bool(Vec<bool>),
+}
+
 pub struct Tensor {
     pub(crate) name: String,
     pub(crate) shape: Vec<usize>,
     pub(crate) data: Vec<f32>,
+    pub(crate) typed: OutputData,
 }
 impl Tensor {
+    pub(crate) fn buffer(outlet: &Outlet) -> Self {
+        Self {
+            name: outlet.name.clone(),
+            shape: outlet.shape().to_vec(),
+            data: vec![0.; outlet.shape().iter().product()],
+            typed: OutputData::Float,
+        }
+    }
+
+    pub(crate) fn prepare(&mut self, ty: ElementType) {
+        let n = self.data.len();
+        self.typed = match ty {
+            ElementType::Float32 => OutputData::Float,
+            ElementType::Int32 => OutputData::Int32(vec![0; n]),
+            ElementType::Int64 => OutputData::Int64(vec![0; n]),
+            ElementType::Bool => OutputData::Bool(vec![false; n]),
+        };
+    }
+
+    pub(crate) fn convert(&mut self) -> Result<()> {
+        fn indices<T: From<i32>>(dst: &mut [T], src: &[f32]) -> Result<()> {
+            for (out, &v) in dst.iter_mut().zip(src) {
+                // Above 2^24, adjacent integers have the same FP32 value.
+                // Reject the boundary too, since an out-of-range value may round to it.
+                ensure!(
+                    v.abs() < 16_777_216. && v.trunc() == v,
+                    "integer output cannot be represented exactly"
+                );
+                *out = T::from(v as i32);
+            }
+            Ok(())
+        }
+        match &mut self.typed {
+            OutputData::Int64(dst) => indices(dst, &self.data)?,
+            OutputData::Int32(dst) => indices(dst, &self.data)?,
+            OutputData::Bool(dst) => {
+                for (out, &v) in dst.iter_mut().zip(&self.data) {
+                    ensure!(v == 0. || v == 1., "invalid boolean output");
+                    *out = v != 0.;
+                }
+            }
+            OutputData::Float => {}
+        }
+        Ok(())
+    }
+
+    /// Backend FP32 values. For declared ONNX types, use try_extract_tensor.
     pub fn as_slice(&self) -> &[f32] {
         &self.data
     }
@@ -71,26 +151,52 @@ impl Tensor {
     pub fn shape(&self) -> &[usize] {
         &self.shape
     }
+    /// Borrow the shape and the typed, contiguous result until the next run.
+    pub fn try_extract_tensor<T: Element>(&self) -> Result<(&[usize], &[T])> {
+        Ok((self.shape(), T::view(self)?))
+    }
     pub fn try_extract_array<T: Element>(&self) -> Result<ArrayViewD<'_, T>> {
-        Ok(ArrayViewD::from_shape(
-            self.shape.as_slice(),
-            T::view(&self.data),
-        )?)
+        let (shape, values) = self.try_extract_tensor::<T>()?;
+        Ok(ArrayViewD::from_shape(shape, values)?)
     }
 }
 pub trait Element: Sized {
-    fn view(data: &[f32]) -> &[Self];
+    #[doc(hidden)]
+    fn view(tensor: &Tensor) -> Result<&[Self]>;
 }
 impl Element for f32 {
-    fn view(data: &[f32]) -> &[Self] {
-        data
+    fn view(tensor: &Tensor) -> Result<&[Self]> {
+        ensure!(
+            matches!(tensor.typed, OutputData::Float),
+            "expected FP32 output"
+        );
+        Ok(&tensor.data)
     }
 }
+macro_rules! element {
+    ($ty:ty,$kind:ident) => {
+        impl Element for $ty {
+            fn view(tensor: &Tensor) -> Result<&[Self]> {
+                match &tensor.typed {
+                    OutputData::$kind(values) => Ok(values),
+                    _ => anyhow::bail!(concat!("expected ", stringify!($ty), " output")),
+                }
+            }
+        }
+    };
+}
+element!(i32, Int32);
+element!(i64, Int64);
+element!(bool, Bool);
 
+#[derive(Clone, Debug)]
 pub enum ValueType {
     Tensor { shape: Vec<usize> },
     Int64Tensor { shape: Vec<usize> },
+    Int32Tensor { shape: Vec<usize> },
+    BoolTensor { shape: Vec<usize> },
 }
+#[derive(Clone, Debug)]
 pub struct Outlet {
     pub(crate) name: String,
     pub(crate) dtype: ValueType,
@@ -104,22 +210,38 @@ impl Outlet {
     }
     pub fn shape(&self) -> &[usize] {
         match &self.dtype {
-            ValueType::Tensor { shape } | ValueType::Int64Tensor { shape } => shape,
+            ValueType::Tensor { shape }
+            | ValueType::Int64Tensor { shape }
+            | ValueType::Int32Tensor { shape }
+            | ValueType::BoolTensor { shape } => shape,
+        }
+    }
+    pub fn element_type(&self) -> ElementType {
+        match self.dtype {
+            ValueType::Tensor { .. } => ElementType::Float32,
+            ValueType::Int64Tensor { .. } => ElementType::Int64,
+            ValueType::Int32Tensor { .. } => ElementType::Int32,
+            ValueType::BoolTensor { .. } => ElementType::Bool,
         }
     }
     pub fn is_i64(&self) -> bool {
         matches!(self.dtype, ValueType::Int64Tensor { .. })
     }
-    pub(crate) fn new_i64(name: String, shape: Vec<usize>) -> Self {
+    pub(crate) fn typed(name: String, shape: Vec<usize>, element: ElementType) -> Self {
         Self {
             name,
-            dtype: ValueType::Int64Tensor { shape },
+            dtype: match element {
+                ElementType::Float32 => ValueType::Tensor { shape },
+                ElementType::Int64 => ValueType::Int64Tensor { shape },
+                ElementType::Int32 => ValueType::Int32Tensor { shape },
+                ElementType::Bool => ValueType::BoolTensor { shape },
+            },
         }
     }
+    pub(crate) fn new_i64(name: String, shape: Vec<usize>) -> Self {
+        Self::typed(name, shape, ElementType::Int64)
+    }
     pub(crate) fn new(name: String, shape: Vec<usize>) -> Self {
-        Self {
-            name,
-            dtype: ValueType::Tensor { shape },
-        }
+        Self::typed(name, shape, ElementType::Float32)
     }
 }
