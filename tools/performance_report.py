@@ -166,133 +166,199 @@ def chart(groups, columns, title, caption, path):
     plt.close(fig)
 
 
+def winners(a, b, fmt, unit="", higher=False):
+    """Bold the better displayed value. Leave ties and missing data unranked."""
+    cells = [DASH if v is None else f"{v:{fmt}}{unit}" for v in (a, b)]
+    if None not in (a, b) and cells[0] != cells[1]:
+        i = 0 if (a > b) == higher else 1
+        cells[i] = f"**{cells[i]}**"
+    return cells
+
+
+def row(*cells):
+    return "| " + " | ".join(map(str, cells)) + " |"
+
+
+def overview(groups):
+    lines = [
+        "| Device | Images at once | Steelix images/s ↑ | ONNX Runtime images/s ↑ | Steelix change |",
+        "| --- | ---: | ---: | ---: | ---: |",
+    ]
+    for device, batch, pair in groups:
+        a, b = [v["images_per_second"] for v in pair.values()]
+        lines.append(
+            row(device, batch, *winners(a, b, ".1f", higher=True), f"{a / b - 1:+.1%}")
+        )
+    return "\n".join(lines)
+
+
+def scorecard(groups, batch):
+    pairs = [p for _, n, p in groups if n == batch]
+    lines = [
+        f"## {batch} image{'s' if batch > 1 else ''} per call",
+        "",
+        "| Lower is better ↓ | Steelix CPU | ORT CPU | Steelix GPU | ORT GPU |",
+        "| --- | ---: | ---: | ---: | ---: |",
+    ]
+    for key, label, fmt, unit in [
+        ("median_ms", "Typical time", ".2f", " ms"),
+        ("p95_ms", "95% finish within (p95)", ".2f", " ms"),
+        ("p99_ms", "99% finish within (p99)", ".2f", " ms"),
+        ("load_first_ms", "Startup to first result", ".2f", " ms"),
+        ("ram", "Peak RAM", ".1f", " MiB"),
+        ("vram", "Peak GPU memory", ".1f", " MiB"),
+    ]:
+        cells = []
+        for pair in pairs:
+            cells.extend(winners(pair["steelix"][key], pair["ort"][key], fmt, unit))
+        lines.append(row(label, *cells))
+    return "\n".join(lines)
+
+
 def document(data, groups):
-    host = data["host"]
-    rev = data["revision"]
-    method = data["methodology"]
+    host, rev, m = data["host"], data["revision"], data["methodology"]
     version = data["ort_build"].split("git-branch=")[-1].split(",")[0]
-    trials = method["repeats"]
-    runs = method["runs"]
-    warmup = method["warmup"]
-    threads = method["threads"]
     lines = [
         f"""# Steelix vs ONNX Runtime
 
-We compared [Steelix `{rev[:7]}`](https://github.com/boquila/steelix/commit/{rev}) and ONNX Runtime `{version}` on {data["created_utc"][:10]}. The [benchmark](../tools/benchmark) ran FP32 inference on {host["cpu"]} under {host["platform"]}. Steelix selected {host["steelix_gpu"]}. ORT reported {host["ort_gpu"]} for WebGPU. Other processes were active on this workstation. Their load was unmeasured.
+**YOLO11n-seg · 640 × 640 · {data["created_utc"][:10]}**
 
-[Inference](#inference) · [Latency](#latency-by-batch-size) · [Memory](#peak-memory) · [Allocations](#allocations-per-inference) · [Reference checks](#reference-checks) · [Trial data (CSV)](performance-comparison.csv) · [Raw measurements (JSON)](performance-comparison.json) · [Reproduce](#reproduce-the-comparison)
+Bold wins within each device. ORT means ONNX Runtime.
 
-## Inference
+{overview(groups)}
 
-### YOLO11n-seg throughput by batch size
+{scorecard(groups, 1)}
 
-Both runtimes used the same predecoded 640 × 640 RGB tensors and returned detections and mask prototypes to CPU memory. GPU runs used Steelix WGPU and the ORT WebGPU execution provider with CPU fallback disabled. CPU runs used {threads} threads. Each runtime processed one batch at a time.
+{scorecard(groups, 4)}
 
-Each cell shows median throughput across {trials} trials and the minimum–maximum range. Change compares Steelix with ONNX Runtime. Higher throughput is better.
+## Memory allocations per call
 
-| Device | Batch | Task · model | Steelix img/s | ONNX Runtime img/s | Change |
-| --- | ---: | --- | ---: | ---: | ---: |"""
+**Rust counts only.** ORT's native code and GPU drivers use separate allocators, so these counts cannot rank total allocations.
+
+| Device | Images | Runtime | New allocations | Resizes | Frees | Bytes allocated |
+| --- | ---: | --- | ---: | ---: | ---: | ---: |"""
     ]
-    for dev, b, pair in groups:
-        a, o = pair.values()
+    for device, batch, pair in groups:
+        for name, metrics in pair.items():
+            a = metrics["alloc"]
+            cells = [
+                f"{a[f'rust_{key}_per_call']:,.2f}".rstrip("0").rstrip(".")
+                for key in (
+                    "allocations",
+                    "reallocations",
+                    "deallocations",
+                    "bytes_allocated",
+                )
+            ]
+            lines.append(row(device, batch, RUNTIMES[name], *cells))
+    lines.append("""
+<details>
+<summary>How to read allocations · ORT native counters</summary>
 
-        def rate(v):
-            lo, hi = v["range"]
-            return f"{v['images_per_second']:.1f}<br>({lo:.1f}–{hi:.1f})"
+| Counter | What it counts |
+| --- | --- |
+| New allocations | Requests for heap memory, averaged over 100 calls. 0.01 means one request in 100 calls. |
+| Steelix GPU | Includes WGPU command recording. Image and model buffers are reused. |
+| ORT Rust | Covers the Rust binding only. |
+| ORT arena | Requests to the native memory pool. It can reuse existing space. |
+| — | Unavailable or inapplicable. ORT WebGPU supplied no native allocation counts. |
 
-        diff = a["images_per_second"] / o["images_per_second"] - 1
+| ORT device | Images | CPU pool requests per call | Pool expansions per call |
+| --- | ---: | ---: | ---: |""")
+    for device, batch, pair in groups:
+        a = pair["ort"]["alloc"]
         lines.append(
-            f"| {dev} | {b} | Instance segmentation · `yolo11n-seg` | {rate(a)} | {rate(o)} | {diff:+.1%} |"
+            row(
+                device,
+                batch,
+                a.get("ort_cpu_NumAllocs_per_call", DASH),
+                a.get("ort_cpu_NumArenaExtensions_per_call", DASH),
+            )
         )
-    lines.append(f"""
-### Latency by batch size
+    lines.append("""
+</details>
 
-Each trial used a fresh process, {warmup} warm-ups and {runs} synchronous predictions. Framework order alternated between trials. Each column reports the median of the trial results. p95 and p99 use the nearest rank within a trial. Latency is per batch, including GPU transfers. Lower is better.
+## Charts
 
-| Device | Batch | Framework | Median | Mean | p95 | p99 | Load | Load + first |
-| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |""")
-    for dev, b, pair in groups:
-        for k, r in pair.items():
-            cells = " | ".join(
-                f"{r[f]:.2f} ms"
-                for f in (
-                    "median_ms",
-                    "mean_ms",
-                    "p95_ms",
-                    "p99_ms",
-                    "load_ms",
-                    "load_first_ms",
+![Typical time, p95 and p99 in milliseconds.](assets/inference-latency.png)
+![Peak RAM and GPU memory in MiB.](assets/inference-memory.png)
+
+<details>
+<summary>Timing ranges and model loading</summary>
+
+| Device | Images | Runtime | Images/s, min–max ↑ | Mean time ↓ | Load only ↓ |
+| --- | ---: | --- | ---: | ---: | ---: |""")
+    for device, batch, pair in groups:
+        for name, metrics in pair.items():
+            lo, hi = metrics["range"]
+            lines.append(
+                row(
+                    device,
+                    batch,
+                    RUNTIMES[name],
+                    f"{lo:.1f}–{hi:.1f}",
+                    f"{metrics['mean_ms']:.2f} ms",
+                    f"{metrics['load_ms']:.2f} ms",
                 )
             )
-            lines.append(f"| {dev} | {b} | {RUNTIMES[k]} | {cells} |")
     lines.append("""
-![Median, p95 and p99 latency per batch in milliseconds.](assets/inference-latency.png)
+</details>
 
-Load includes session creation, model file I/O, graph preparation and device setup. Load + first ends when both first outputs are available on the host. A parity run primes driver caches before the trials. Throughput divides images by elapsed time for the whole measured loop. Image decoding, resizing, NMS and mask reconstruction are excluded.
+<details>
+<summary>Output accuracy · all values checked</summary>
 
-### Peak memory
-
-Each runtime ran a separate memory pass including startup and 40 measured calls. RAM is the Windows process peak working set. VRAM is the sampled peak of DXGI process-local GPU memory summed across adapters, with a 5 ms target polling interval. Brief spikes between samples may be missed. A dash indicates a CPU-only run or an unavailable counter.
-
-| Device | Batch | Steelix RAM | ONNX Runtime RAM | Steelix VRAM | ONNX Runtime VRAM |
-| --- | ---: | ---: | ---: | ---: | ---: |""")
-    for dev, b, pair in groups:
-        cells = " | ".join(
-            f"{s[k]:.1f} MiB" if s[k] is not None else DASH
-            for k in ("ram", "vram")
-            for s in pair.values()
-        )
-        lines.append(f"| {dev} | {b} | {cells} |")
-    lines.append("""
-![Peak process RAM and local GPU memory in MiB.](assets/inference-memory.png)
-
-### Allocations per inference
-
-A separate instrumented build counted Rust heap activity across all threads over 100 warm calls. Each row gives the average per batch. These counts cover Steelix and WGPU's Rust code, or the Rust ORT binding. Native ORT, Dawn and driver heap activity is outside the Rust allocator. The columns have different coverage across frameworks.
-
-| Device | Batch | Framework | Rust allocs | Reallocs | Frees | Bytes allocated | ORT CPU arena requests | Arena extensions |
-| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |""")
-    for dev, b, pair in groups:
-        for k, r in pair.items():
-            a = r["alloc"]
-            fields = [
-                "rust_allocations",
-                "rust_reallocations",
-                "rust_deallocations",
-                "rust_bytes_allocated",
-                "ort_cpu_NumAllocs",
-                "ort_cpu_NumArenaExtensions",
-            ]
-            cells = " | ".join(
-                f"{a[f + '_per_call']:,.2f}" if f + "_per_call" in a else DASH
-                for f in fields
-            )
-            lines.append(f"| {dev} | {b} | {RUNTIMES[k]} | {cells} |")
-    lines.append(f"""
-ORT arena requests and extensions come from changes in native `AllocatorGetStats` counters. An arena request can reuse storage. The WebGPU allocator supplied no per-request counts. A dash denotes an unavailable or inapplicable metric. Steelix preallocates tensors and staging buffers. WGPU still allocates command metadata per call.
-
-### Reference checks
-
-Batch 1 used the original BoquilaHub opset 19 export and `img.jpg`. Batch 4 added `embed/2.jpg`, `embed/3.jpg` and `embed/4.jpg`. The benchmark adjusts the batch dimensions of the FP32 tensors and constant reshape targets in a temporary copy. It compares every image against an independent batch-1 prediction using the original model and Python ORT {data["reference"]} CPU. The allowed absolute error is `1e-4 + 1e-4 × abs(reference)`.
-
-| Device | Batch | Framework | Max abs · detections | Max abs · prototypes | Outside tolerance |
+| Device | Images | Runtime | Largest box output error ↓ | Largest mask output error ↓ | Values outside tolerance ↓ |
 | --- | ---: | --- | ---: | ---: | ---: |""")
     for c in data["checks"]:
         d, p = c["outputs"]
         lines.append(
-            f"| {DEVICES[c['backend']]} | {c['batch']} | {RUNTIMES[c['runtime']]} | {d['max_abs']:.6g} | {p['max_abs']:.6g} | {d['outside_tolerance'] + p['outside_tolerance']} |"
+            row(
+                DEVICES[c["backend"]],
+                c["batch"],
+                RUNTIMES[c["runtime"]],
+                f"{d['max_abs']:.6g}",
+                f"{p['max_abs']:.6g}",
+                d["outside_tolerance"] + p["outside_tolerance"],
+            )
         )
-    lines.append("""
-## Reproduce the comparison
+    lines.append(f"""
+</details>
 
-Run from the Steelix root on a machine with a WebGPU-capable ORT build. Supply the BoquilaHub test assets directory containing the model and photos. The JSON records binary, model and input digests, individual timings and counter snapshots.
+<details>
+<summary>Hardware and methodology</summary>
+
+| Setting | Details |
+| --- | --- |
+| System | {host["cpu"]} · {m["threads"]} threads · {host["platform"]} |
+| Steelix [`{rev[:7]}`](https://github.com/boquila/steelix/commit/{rev}) | WGPU · {host["steelix_gpu"]} |
+| ONNX Runtime `{version}` | WebGPU · {host["ort_gpu"]} · CPU fallback disabled |
+| Model | BoquilaHub YOLO11n-seg · opset 19 · 32-bit floats |
+| 1 image | Original model and `img.jpg` |
+| 4 images | Adds `embed/2.jpg`, `embed/3.jpg`, `embed/4.jpg`. A temporary copy changes only batch dimensions and reshape constants. |
+| Reference | Each photo separately on the original model with Python ORT {data["reference"]} CPU. Check names, shapes and every output value. |
+| Tolerance | Absolute error ≤ `0.0001 + 0.0001 × abs(reference)` |
+| Timing | {m["repeats"]} fresh processes per runtime and workload, alternating order. {m["warmup"]} warm-ups then {m["runs"]} calls per process. Other apps were running. |
+| Scope | Preloaded RGB images through raw outputs in system memory, including GPU transfers. Excludes image processing and mask reconstruction. |
+| Statistics | Median across trials. Typical time is the median within each trial. p95 and p99 use nearest rank. Throughput divides images by total loop time. |
+| Startup | Model file read, session creation and device setup. Output checks prime driver caches before timing. |
+| RAM | Windows peak process working set, including startup. Separate pass with 40 calls after warm-up. |
+| GPU memory | DXGI local usage for the process across adapters, sampled every 5 ms at best. Short peaks may be missed. |
+| Allocations | Separate build with Rust heap counters across all threads. Native ORT pool counters use `AllocatorGetStats`. |
+
+</details>
+
+## Reproduce
+
+[Trial data (CSV)](performance-comparison.csv) · [Raw samples (JSON)](performance-comparison.json) · [Benchmark code](../tools/benchmark)
+
+Use Python 3.11+, Rust, a WebGPU-capable ORT build and the BoquilaHub test assets.
 
 ```sh
 python -m pip install numpy onnx onnxruntime pillow matplotlib
 python tools/benchmark_performance.py --assets ../boquilahub/tests/assets
 ```
 
-To regenerate the Markdown, CSV and charts from saved trials alone, run `python tools/benchmark_performance.py --render docs/performance-comparison.json`. The benchmark tools live in their own Cargo package. Only the allocation build installs a counting allocator.
+Rebuild the report from saved samples with `python tools/benchmark_performance.py --render docs/performance-comparison.json`.
 """)
     return "\n".join(lines)
 
@@ -327,3 +393,18 @@ def publish(data, docs):
     (docs / f"{STEM}.md").write_text(
         document(data, groups), encoding="utf-8", newline="\n"
     )
+
+    readme = docs.parent / "README.md"
+    if readme.exists():
+        before, start, body = readme.read_text(encoding="utf-8-sig").partition(
+            "<!-- speed:start -->"
+        )
+        _, end, after = body.partition("<!-- speed:end -->")
+        if start and end:
+            host = data["host"]
+            hardware = f"{host['cpu']} · {host['steelix_gpu']} · 640 × 640"
+            readme.write_text(
+                f"{before}{start}\n{hardware}\n\n{overview(groups)}\n\n{end}{after}",
+                encoding="utf-8",
+                newline="\n",
+            )

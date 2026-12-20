@@ -61,8 +61,12 @@ class ReportTests(unittest.TestCase):
 
     def test_regeneration(self):
         with tempfile.TemporaryDirectory() as tmp:
-            out = Path(tmp)
+            out = Path(tmp) / "docs"
+            readme = (DOCS.parent / "README.md").read_text(encoding="utf-8")
+            copy = out.parent / "README.md"
+            copy.write_text(readme, encoding="utf-8")
             publish(self.raw, out)
+            self.assertEqual(copy.read_text(encoding="utf-8"), readme)
             for ext in ("csv", "md"):
                 file = f"{STEM}.{ext}"
                 self.assertEqual(

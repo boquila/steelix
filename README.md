@@ -1,12 +1,26 @@
 # Steelix Runtime
 
-Steelix runs a static subset of ONNX in Rust on CPU or native WGPU. It reads ONNX directly with Prost. The runtime has no ONNX Runtime, Python or Burn dependency.
+Run ONNX models in Rust on CPU or GPU. No Python or ONNX Runtime installation needed for inference.
 
-[Steelix vs ONNX Runtime](docs/performance-comparison.md) compares CPU and GPU throughput, latency through p99, startup, peak RAM and VRAM, and allocations at batches 1 and 4.
+## YOLO11n-seg speed
 
-## Run YOLO11n-seg
+<!-- speed:start -->
+AMD Ryzen 9 9950X3D 16-Core Processor · NVIDIA GeForce RTX 5080 (Vulkan) · 640 × 640
 
-Use `ndarray` 0.17. Supply one contiguous FP32 tensor in the layout expected by the model. For the tested export this is RGB in NCHW order scaled to [0, 1].
+| Device | Images at once | Steelix images/s ↑ | ONNX Runtime images/s ↑ | Steelix change |
+| --- | ---: | ---: | ---: | ---: |
+| CPU | 1 | **94.7** | 78.7 | +20.3% |
+| CPU | 4 | **88.0** | 73.6 | +19.6% |
+| GPU | 1 | **264.0** | 170.9 | +54.4% |
+| GPU | 4 | **452.9** | 276.9 | +63.5% |
+
+<!-- speed:end -->
+
+[Latency, RAM, GPU memory, allocations and accuracy](docs/performance-comparison.md) · [Reproduce](docs/performance-comparison.md#reproduce)
+
+## Run your first model
+
+Add `steelix` and `ndarray` 0.17. This example runs one blank image.
 
 ```rust,no_run
 use steelix::{inputs, session::Session, value::TensorRef};
@@ -26,51 +40,67 @@ fn main() -> steelix::Result<()> {
 }
 ```
 
-For GPU change the backend to `.with_backend(steelix::gpu::Wgpu)`. CPU is the default backend. Disable default Cargo features to omit WGPU. The default CPU worker count is capped at eight. AVX-512 convolution is selected at runtime on compatible x86-64 hosts. Other hosts use portable Rust kernels.
-
-BoquilaHub can pass the extracted ONNX bytes to `.commit_from_memory(&bytes)`. The session API follows the Rust `ort` inference path, with a parameterless builder and explicit backend selection. There is no global environment or execution-provider configuration. Use `&mut Session` for inference. Outputs borrow session storage until the next run. Use `.as_slice()` for raw values or copy any results that must outlive the borrow. Preprocessing, NMS and mask reconstruction belong to the caller.
-
-## Supported graphs
-
-Use a trusted, topologically sorted model with one FP32 input, concrete nonempty tensors of rank at most eight, inline weights, and opset 13 or later. For symbolic input dimensions call `.with_input_shape([1, 3, 640, 640])` before loading. Each session specializes one shape. Shape arithmetic must be resolvable at load time. Dynamic graph execution, external data, quantization and general ONNX schema validation are outside this release.
-
-| Operators | Supported subset |
+| Goal | How |
 | --- | --- |
-| Conv, ConvTranspose, MaxPool | 2D, explicit padding, unit dilation. Grouped convolution. Transpose requires disjoint tiles with stride equal to kernel and no padding or groups. MaxPool returns values only. |
+| Use the CPU | Default, up to 8 threads. AVX-512 when supported. |
+| Use the GPU | Replace the backend line with `.with_backend(steelix::gpu::Wgpu)` |
+| Build without GPU support | `--no-default-features` |
+| Load from BoquilaHub | Extract ONNX bytes and call `.commit_from_memory(&bytes)` |
+| Supply a photo | 640 × 640 RGB, values from 0 to 1, all red pixels then green then blue |
+| Run again | Reuse the same mutable session. Copy outputs you want to keep. |
+| Get final detections | Your app filters duplicate boxes and builds masks from the raw outputs. |
+
+## Model support
+
+| Requirement | Supported |
+| --- | --- |
+| Model | Trusted ONNX, opset 13+, nodes in dependency order, weights inside the file |
+| Input | One contiguous array of 32-bit floats, up to 8 dimensions |
+| Image count and size | Fixed per session. Set symbolic dimensions with `.with_input_shape([1, 3, 640, 640])` |
+| Limitations | No runtime shape changes, empty tensors, quantized models or full schema validation |
+
+<details>
+<summary>23 supported ONNX operators and their limits</summary>
+
+| Operators | Limits |
+| --- | --- |
+| Conv, ConvTranspose, MaxPool | 2D with explicit padding and unit dilation. Grouped Conv. ConvTranspose requires stride equal to kernel and no padding or groups. MaxPool returns values only. |
 | BatchNormalization, GlobalAveragePool | Inference with constant channel parameters for 2D batch normalization. Spatial mean for pooling. |
-| Add, Sub, Mul, Div, Relu, Sigmoid, Softmax | FP32, multidirectional binary broadcasting, single-axis softmax. Integer constant arithmetic for shape inputs. |
-| MatMul, Gemm | Matching MatMul batch dimensions, rank at least two. Gemm supports transpose flags, unit alpha and beta, optional row bias. |
-| Concat, Split, Slice, Reshape, Flatten, Transpose | Static shapes and indices, split by output count or explicit lengths, single-axis unit-step slices. |
+| Add, Sub, Mul, Div, Relu, Sigmoid, Softmax | Binary broadcasting, single-axis softmax, constant integer arithmetic for shapes |
+| MatMul, Gemm | Matching MatMul batch dimensions, rank ≥ 2. Gemm supports transpose flags, unit alpha and beta, optional row bias. |
+| Concat, Split, Slice, Reshape, Flatten, Transpose | Static shapes and indices, split by output count or explicit lengths, single-axis unit-step slices |
 | Resize, Constant, Identity | Asymmetric nearest floor integer upsampling. FP32 and int64 tensor constants. |
 
-## Execution and memory
+</details>
 
-The importer resolves shapes, packs convolution weights, fuses single-use Conv/Sigmoid/Mul patterns into Conv with SiLU and keeps spatial activations in NHWC internally. Reshapes reuse storage when layout permits. The planner assigns physical slots by last use, retaining graph outputs through readback.
+<details>
+<summary>Backend development and memory reuse</summary>
 
-A new device implements `backend::Backend::compile` and returns a `backend::Executable`. Compile the prepared steps once, initialize the constant slots and allocate scratch storage from the assigned capacities. Each call to `run` receives input and preallocated output slices. Slot sizes are capacities in floats. Step lengths describe the current output. Copy steps may fill different ranges of the same destination.
+| Stage | Responsibility |
+| --- | --- |
+| [Importer](src/import.rs) | Resolve shapes, pack weights, fuse Conv/Sigmoid/Mul into Conv with SiLU and use channels-last storage for spatial operations |
+| [Planner](src/backend.rs) | Reuse buffers after the last read. Keep graph outputs alive through readback. |
+| [CPU](src/cpu) | Reuse the session's Rayon thread pool and tensor buffers |
+| [WGPU](src/gpu) | Reuse pipelines, bind groups, tensor and transfer buffers. Record one compute pass per call. |
+| New device | Implement `backend::Backend::compile` and return a `backend::Executable`. Allocate once per slot and fill the provided outputs in `run`. |
 
-The CPU uses a session-owned Rayon pool. WGPU reuses model buffers, upload and readback staging, pipelines and bind groups. Each inference records one compute pass and waits for output readback. WGPU still allocates command metadata. The benchmark counts Rust allocator calls across all threads, including scheduling and WGPU overhead. Driver allocations are outside this measurement.
+Slot sizes are capacities in floats. Step lengths describe the current output. Copy steps may fill different ranges of one destination.
 
-## Check numerical parity
+</details>
 
-Build in release mode. Install NumPy and ONNX Runtime in a Python environment, plus Pillow for image inputs. The comparison accepts a raw ONNX file or a BoquilaHub v1 `.bq` file. No model or image is bundled.
+## Verify a model
+
+Install NumPy, ONNX Runtime and Pillow for the comparison script. Supply a local ONNX or BoquilaHub v1 `.bq` file.
 
 ```sh
 cargo test --release
-cargo test --release -- --include-ignored
 cargo build --release --example bench
-python tools/compare.py yolo11n-seg.onnx --runs 100
-python tools/compare.py yolo11n-seg.onnx --image photo.jpg --runs 100
+python tools/compare.py yolo11n-seg.onnx --image photo.jpg
 ```
 
-The second test command requires a WGPU adapter. Pass `--backend cpu` for a CPU-only comparison. The script uses a seeded random input or a resized RGB image, verifies output names and shapes, and checks every value against ORT CPU using `abs(error) <= 1e-4 + 1e-4 * abs(reference)`. It exits nonzero on mismatch. The timings exclude loading, preprocessing and file I/O. Both GPU timings include host input and output transfers.
-
-## Refresh the performance report
-
-Run the following command with NumPy, ONNX, ONNX Runtime, Pillow and Matplotlib installed. The separate Cargo package in `tools/benchmark` builds both native runners. The timing executables use the normal allocator. Allocation counting and Windows process memory sampling each get their own pass.
-
-```sh
-python tools/benchmark_performance.py --assets ../boquilahub/tests/assets
-```
-
-See the [comparison methodology and raw measurements](docs/performance-comparison.md) for reproduction details. The benchmark requires the BoquilaHub fixtures, a GPU and a WebGPU-enabled ORT build.
+| Check | Command or option |
+| --- | --- |
+| Include GPU tests | `cargo test --release -- --include-ignored` |
+| Compare CPU only | `--backend cpu` |
+| Use seeded random pixels | Omit `--image` |
+| Refresh the full comparison | `python tools/benchmark_performance.py --assets ../boquilahub/tests/assets` |

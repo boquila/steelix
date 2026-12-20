@@ -1,4 +1,15 @@
-# Development workflow
+# Steelix
+
+## Writing for a five-second read
+
+- Apply this to all documentation, READMEs, PRs, reports, and user-facing summaries.
+- Lead with the result or decision. A first-time reader should understand what matters in five seconds.
+- Always use Markdown tables for comparisons. Put alternatives side by side, include units, say whether higher or lower is better, and highlight the winner when the numbers are comparable.
+- Use plain language. Assume the reader has never worked with machine learning. Explain unfamiliar terms where they first appear.
+- Keep caveats that change the conclusion next to the result. Put methodology, long explanations and raw data in a linked deep dive or a collapsed section.
+- Cut filler and avoid restating a table in prose.
+
+## Development workflow
 
 - Start each substantial feature, experiment, or refactor on a dedicated branch from the latest `main`. Keep unrelated work on separate branches.
 - When the change is complete and tested, open a pull request targeting `main`.
