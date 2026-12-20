@@ -148,7 +148,11 @@ def compare(directory, reference_outputs):
         if not np.isfinite(actual).all():
             raise ValueError(f"non-finite output {name}")
         err = np.abs(actual - expected)
-        bad = ~np.isclose(actual, expected, rtol=1e-4, atol=1e-4)
+        bad = (
+            actual != expected
+            if expected.dtype.kind in "biu"
+            else ~np.isclose(actual, expected, rtol=1e-4, atol=1e-4)
+        )
         result = {
             "name": name,
             "shape": dims,

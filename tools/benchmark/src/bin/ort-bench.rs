@@ -160,7 +160,34 @@ fn main() -> Result<()> {
             let tensor = TensorRef::from_array_view((shape.as_slice(), input))?;
             let out = session.run(ort::inputs![tensor])?;
             for (i, (name, t)) in out.iter().enumerate() {
-                let (dims, data) = t.try_extract_tensor::<f32>()?;
+                // Save labels and masks in the same float storage that Steelix
+                // exposes. Reject lossy integer conversions after timing.
+                use ort::value::TensorElementType;
+                let dims = match t.dtype().tensor_type() {
+                    Some(TensorElementType::Int64) => {
+                        let (dims, labels) = t.try_extract_tensor::<i64>()?;
+                        for &value in labels {
+                            let f = value as f32;
+                            if f as i128 != i128::from(value) {
+                                return Err(
+                                    "integer output cannot be saved losslessly as f32".into()
+                                );
+                            }
+                            outputs[i].push(f);
+                        }
+                        dims
+                    }
+                    Some(TensorElementType::Bool) => {
+                        let (dims, mask) = t.try_extract_tensor::<bool>()?;
+                        outputs[i].extend(mask.iter().map(|&v| u8::from(v) as f32));
+                        dims
+                    }
+                    _ => {
+                        let (dims, data) = t.try_extract_tensor::<f32>()?;
+                        outputs[i].extend_from_slice(data);
+                        dims
+                    }
+                };
                 if sequential && dims.first() != Some(&1) {
                     return Err("expected one sample per sequential output".into());
                 }
@@ -169,7 +196,6 @@ fn main() -> Result<()> {
                 } else if metadata[i].0 != name || metadata[i].1 != dims[..] {
                     return Err("output changed between samples".into());
                 }
-                outputs[i].extend_from_slice(data);
             }
         }
         for (i, (_, dims)) in metadata.iter_mut().enumerate() {

@@ -158,6 +158,21 @@ class MeasureTests(unittest.TestCase):
         check = bench.compare(work / "ort", [("y", data, None)])
         self.assertEqual(check[0]["outside"], 6)
 
+    def test_labels_and_masks_require_exact_values(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            (path / "outputs.json").write_text('[["labels",[1,2]],["mask",[1,2]]]')
+            np.array([100001, 10], np.float32).tofile(path / "out0.bin")
+            np.array([0, 0.99999], np.float32).tofile(path / "out1.bin")
+            checks = bench.compare(
+                path,
+                [
+                    ("labels", np.array([[100000, 10]], dtype=np.int64), None),
+                    ("mask", np.array([[False, True]]), None),
+                ],
+            )
+            self.assertEqual([o["outside"] for o in checks], [1, 1])
+
     def test_invalid_times_and_execution_batches_are_not_saved(self):
         for changes in (
             {"latency_ns": [10] * 4},
