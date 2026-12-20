@@ -3,10 +3,10 @@
 | Goal | How |
 | --- | --- |
 | Use the CPU | Default, up to 8 threads. AVX-512 when supported. |
+| CPU placement on Windows | When multiple L3 caches are present and a pool fits, workers use separate cores on one cache. Set `STEELIX_NO_AFFINITY=1` to leave placement to Windows. |
 | Use WGPU | Insert `.with_backend(steelix::gpu::Wgpu)` after `Session::builder()` |
 | Check the backend | `session.device_name()` reports the CPU or graphics adapter and API. On Windows, Steelix tries discrete Vulkan first unless you set `WGPU_BACKEND`. |
-| Build without GPU support | `--no-default-features` |
-| Load from BoquilaHub | Pass the `.bq` file directly to `.commit_from_file(path)` |
+| Build without WGPU | `--no-default-features` |
 | Supply a YOLO11n-seg photo | 640 × 640 RGB, values from 0 to 1, all red pixels then green then blue |
 | Run again | Reuse the same mutable session. Copy outputs you want to keep. |
 | Get final detections | Your app filters duplicate boxes and builds masks from the raw outputs. |
@@ -37,21 +37,21 @@ Choose how many samples to process together when you load the model. Reuse that 
 ```rust
 let session = steelix::Session::builder()
     .with_batch_size(4)
-    .commit_from_file("yolo11n-seg.bq")?;
+    .commit_from_file("yolo11n-seg.onnx")?;
 ```
 
 | Need | How |
 | --- | --- |
 | Vary the batch size | Prepare a session per size. Each session owns its weights and buffers. |
-| Check parallelism | `session.execution_batch_size()` reports samples per backend invocation. A fixed export may run samples one at a time using the same buffers. |
+| Check parallelism | `session.execution_batch_size()` reports samples per backend invocation. If a model fixes an internal shape at one sample, Steelix tries to batch the single-sample plan. Unsupported cases reuse its buffers one sample at a time. |
 | Set other dimensions | Call `.with_input_shape([2, 3, 512, 512])` for HerdNet or `.with_input_shape([2, 1, 224, 469])` for AudioBirds. |
 | Use a fixed batch-1 graph | Only enable batch specialization for independent samples with a leading batch dimension. Verify new exports against single-sample runs. |
 | Read outputs | All results use FP32 storage, including BatDetect's class indices and flags. |
-| Compare models | [Hub timings and output checks](hub.md) |
+| Compare models | [36-model ONNX case study](hub.md) |
 
 ## ONNX operators
 
-Support covers the forms used by the [Hub exports](hub-results.json). Other combinations of attributes and types may be unsupported.
+Support covers the forms used by the [tested ONNX graphs](hub-results.json). Other combinations of attributes and types may be unsupported.
 
 | Operators | Limits |
 | --- | --- |
@@ -76,17 +76,19 @@ Support covers the forms used by the [Hub exports](hub-results.json). Other comb
 | --- | --- |
 | [Importer](../src/import.rs) | Resolve shapes, pack weights, fuse Conv/Sigmoid/Mul into Conv with SiLU and use channels-last storage for spatial operations |
 | [Planner](../src/backend.rs) | Reuse buffers after the last read. Keep graph outputs alive through readback. |
-| [CPU](../src/cpu) | Reuse the session's Rayon thread pool and tensor buffers. AVX-512 kernels share convolution weights and compute supported attention layers eight rows at a time. |
-| [WGPU](../src/gpu) | Reuse pipelines, bind groups, tensor and transfer buffers. The portable path records a compute pass per call. |
+| [CPU](../src/cpu) | Reuse the session's Rayon thread pool and tensor buffers. AVX-512 kernels reuse packed weights. Eligible 3 × 3 filters share a Winograd scratch buffer across layers. |
+| [WGPU](../src/gpu) | Reuse pipelines, bind groups, tensor and transfer buffers. The portable path records a compute pass per call. Fused attention avoids storing a full table of token scores. |
 | [WGPU (Vulkan HAL)](../src/gpu/replay.rs) | Replay a pre-recorded command buffer on compatible Windows and Linux devices. Imported plans share one device allocation and reuse mapped transfer buffers. |
-| [Perch classifier](../src/import/fold.rs) | Combine matrix multiplication and maximum selection when only the highest score is needed. Each clip keeps its own scores. |
+| [Classifier fusion](../src/import/fold.rs) | Combine matrix multiplication and maximum selection when only the highest score is needed. Each clip keeps its own scores. |
 | New device | Implement `backend::Backend::compile` and return a `backend::Executable`. Allocate once per slot and fill the provided outputs in `run`. Override `compile_owned` to take ownership of the weights. |
 
 Slot sizes are capacities in floats. Step lengths describe the current output. Copy steps may fill different ranges of one destination.
 
 ## Verify a model
 
-Install NumPy, ONNX Runtime and Pillow for the comparison script. Supply a local ONNX or BoquilaHub v1 `.bq` file.
+For the README example, run `python tools/study.py --only yolo11n-seg --no-media` in the repository. Copy `target/study/models/yolo11n-seg.onnx` into your project directory.
+
+Install NumPy, ONNX Runtime and Pillow to compare a local model on a photo.
 
 ```sh
 cargo test --release

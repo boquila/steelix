@@ -2,7 +2,7 @@ use ort::{ep::WebGPU, session::Session, value::TensorRef};
 use std::{hint::black_box, time::Instant};
 use steelix_benchmark::{Case, Result};
 
-// Inspect the device assigned to the graph outputs, as in BoquilaHub's GPU probe.
+// Inspect the device assigned to the graph outputs.
 fn gpu_name(session: &Session) -> Result<String> {
     use ort::{AsPointer, sys::OrtHardwareDeviceType};
     use std::{ffi::CStr, ptr};
@@ -92,14 +92,14 @@ fn arena_counters(session: &Session, gpu: bool) -> impl Fn() -> serde_json::Valu
 }
 fn main() -> Result<()> {
     let mut case = Case::read()?;
-    let shape = case.shape.clone();
+    let mut shape = case.shape.clone();
     let start = Instant::now();
     let env = ort::init().build()?;
     let mut builder = Session::builder(&env)?.with_intra_threads(case.threads)?;
     if case.gpu {
         builder =
             builder.with_execution_providers([WebGPU::default().build().error_on_failure()])?;
-        // Match BoquilaHub's provider policy only when explicitly requested.
+        // Allow CPU fallback only for explicitly selected comparisons.
         if std::env::var_os("ORT_ALLOW_CPU_FALLBACK").is_none() {
             builder = builder.with_disable_cpu_fallback()?;
         }
@@ -115,29 +115,68 @@ fn main() -> Result<()> {
     } else {
         "CPU".to_string()
     };
-    case.measure(
-        &device,
-        start,
-        load_ns,
-        |input| {
-            let tensor = TensorRef::from_array_view((shape.as_slice(), input))?;
-            let out = session.run(ort::inputs![tensor])?;
-            black_box(&out);
-            Ok(())
-        },
-        counters,
-    )?;
+    // A fixed single-sample model can serve a batch by reusing the
+    // session for each sample. Choose the workload outside the timed loop.
+    let sequential = std::env::var_os("ORT_SEQUENTIAL").is_some();
+    let mut stride = case.input.len();
+    if sequential {
+        stride /= shape[0];
+        shape[0] = 1;
+        case.measure(
+            &device,
+            start,
+            load_ns,
+            |input| {
+                for sample in input.chunks_exact(stride) {
+                    let tensor = TensorRef::from_array_view((shape.as_slice(), sample))?;
+                    let out = session.run(ort::inputs![tensor])?;
+                    black_box(&out);
+                }
+                Ok(())
+            },
+            counters,
+        )?;
+    } else {
+        case.measure(
+            &device,
+            start,
+            load_ns,
+            |input| {
+                let tensor = TensorRef::from_array_view((shape.as_slice(), input))?;
+                let out = session.run(ort::inputs![tensor])?;
+                black_box(&out);
+                Ok(())
+            },
+            counters,
+        )?;
+    }
     eprintln!("{}", ort::info());
     if std::env::var_os("SAVE_OUTPUTS").is_some() {
-        let out = session.run(ort::inputs![TensorRef::from_array_view((
-            shape,
-            case.input.as_slice()
-        ))?])?;
-        let mut metadata = Vec::new();
-        for (i, (name, t)) in out.iter().enumerate() {
-            let (shape, data) = t.try_extract_tensor::<f32>()?;
-            metadata.push(serde_json::json!([name, shape.to_vec()]));
-            case.save(i, data)?;
+        // Repeat the measured workload after all timers and counters stop.
+        // Keep every sample in order, even when ORT runs them one at a time.
+        let mut metadata: Vec<(String, Vec<i64>)> = Vec::new();
+        let mut outputs = vec![Vec::new(); session.outputs().len()];
+        for (sample, input) in case.input.chunks_exact(stride).enumerate() {
+            let tensor = TensorRef::from_array_view((shape.as_slice(), input))?;
+            let out = session.run(ort::inputs![tensor])?;
+            for (i, (name, t)) in out.iter().enumerate() {
+                let (dims, data) = t.try_extract_tensor::<f32>()?;
+                if sequential && dims.first() != Some(&1) {
+                    return Err("expected one sample per sequential output".into());
+                }
+                if sample == 0 {
+                    metadata.push((name.to_owned(), dims.to_vec()));
+                } else if metadata[i].0 != name || metadata[i].1 != dims[..] {
+                    return Err("output changed between samples".into());
+                }
+                outputs[i].extend_from_slice(data);
+            }
+        }
+        for (i, (_, dims)) in metadata.iter_mut().enumerate() {
+            if sequential {
+                dims[0] = case.shape[0].try_into()?;
+            }
+            case.save(i, &outputs[i])?;
         }
         std::fs::write(
             case.dir.join("outputs.json"),

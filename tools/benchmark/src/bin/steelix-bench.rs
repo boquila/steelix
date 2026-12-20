@@ -17,10 +17,7 @@ fn main() -> Result<()> {
     let mut session = builder
         .with_input_shape(shape.clone())
         .with_batch_size(shape[0])
-        .commit_from_file(
-            std::env::var_os("STEELIX_BQ_MODEL")
-                .map_or_else(|| case.dir.join("model.onnx"), Into::into),
-        )?;
+        .commit_from_file(case.dir.join("model.onnx"))?;
     eprintln!("execution_batch={}", session.execution_batch_size());
     let load_ns = start.elapsed().as_nanos();
     let device = session.device_name().to_owned();

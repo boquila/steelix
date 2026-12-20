@@ -3,24 +3,25 @@
 import argparse
 import json
 import os
-import platform
 import shutil
 import subprocess
 from datetime import UTC, datetime
 from hashlib import sha256
 from pathlib import Path
 
+from study import MODELS as PINNED_MODELS
+from study import PHOTOS, THREADS, host_identity, ort_build, verify_assets
+
 ROOT = Path(__file__).resolve().parents[1]
 CACHE = ROOT / "target/benchmark"
 RAW = CACHE / "measurements.json"
 RUNTIMES = ("steelix", "ort")
 WARMUP = 10
-THREADS = 8
 BATCHES = (1, 4, 8)
 TRIALS = 3
 RUNS = 100
 MODELS = ("yolo26n-seg", "dinov3-vits16", "perch-v2")
-ASSETS = ROOT.parent / "boquilahub/tests/assets"
+ASSETS = ROOT / "target/study/assets"
 
 
 def command(*args):
@@ -101,7 +102,9 @@ def samples(model, assets):
     if model == "perch-v2":
         clips = []
         sources = []
-        for name, count in (("bird.mp3", 3), ("audio.mp3", 4), ("combined.mp3", 1)):
+        clips_per_source = {"bird.mp3": 3, "audio.mp3": 4, "combined.mp3": 1}
+        verify_assets(assets, clips_per_source)
+        for name, count in clips_per_source.items():
             pcm = subprocess.check_output(
                 [
                     "ffmpeg",
@@ -125,7 +128,8 @@ def samples(model, assets):
             )
             sources.extend(f"{name} @ {i * 5}s" for i in range(count))
         return np.stack(clips), sources
-    names = ["img.jpg", "embed/2.jpg", "embed/3.jpg", "embed/4.jpg"]
+    verify_assets(assets, PHOTOS)
+    names = list(PHOTOS)
     side = 224 if model == "dinov3-vits16" else 640
     photos = []
     for name in names:
@@ -149,17 +153,16 @@ def samples(model, assets):
 
 
 def prepare(model, args):
+    path = args.yolo if model == "yolo26n-seg" else args.models / f"{model}.onnx"
+    data = path.read_bytes()
+    if (
+        model != "yolo26n-seg"
+        and sha256(data).hexdigest() != PINNED_MODELS[model]["sha256"]
+    ):
+        raise ValueError(f"{path.name} differs from study.json")
+    x, names = samples(model, args.assets)
     import onnxruntime as rt
 
-    if model == "yolo26n-seg":
-        data = args.yolo.read_bytes()
-    else:
-        raw = (args.models / f"{model}.bq").read_bytes()
-        if not raw.startswith(b"BQMODEL\x01"):
-            raise ValueError("Expected BoquilaHub v1 fixture")
-        pos = 12 + int.from_bytes(raw[8:12], "little")
-        data = raw[pos + 4 : pos + 4 + int.from_bytes(raw[pos : pos + 4], "little")]
-    x, names = samples(model, args.assets)
     opts = rt.SessionOptions()
     opts.intra_op_num_threads = THREADS
     ref = rt.InferenceSession(data, opts, providers=["CPUExecutionProvider"])
@@ -189,8 +192,8 @@ def launch(model, binary, batch, backend, mode, runs, save=False):
     shader_cache.mkdir(exist_ok=True, parents=True)
     env["__GL_SHADER_DISK_CACHE_PATH"] = str(shader_cache)
     env.pop("SAVE_OUTPUTS", None)
-    env.pop("STEELIX_BQ_MODEL", None)
     env.pop("ORT_ALLOW_CPU_FALLBACK", None)
+    env.pop("ORT_SEQUENTIAL", None)
     env["BENCH_WARMUP"] = str(1 if save else WARMUP)
     if (
         model == "dinov3-vits16"
@@ -200,6 +203,7 @@ def launch(model, binary, batch, backend, mode, runs, save=False):
         env["ORT_ALLOW_CPU_FALLBACK"] = "1"
     if save:
         env["SAVE_OUTPUTS"] = "1"
+        (CACHE / str(batch) / "outputs.json").unlink(missing_ok=True)
     result = subprocess.run(
         [binary, CACHE / str(batch), backend, str(THREADS), str(runs), mode],
         cwd=ROOT,
@@ -211,7 +215,12 @@ def launch(model, binary, batch, backend, mode, runs, save=False):
     if result.returncode:
         raise RuntimeError(f"{result.args}: {result.stderr}")
     info = json.loads(result.stdout)
-    if len(info["latency_ns"]) != runs:
+    times = info["latency_ns"]
+    if (
+        len(times) != runs
+        or any(t <= 0 for t in times)
+        or info["elapsed_ns"] < sum(times)
+    ):
         raise ValueError("Incomplete trial")
     info["cpu_fallback_allowed"] = "ORT_ALLOW_CPU_FALLBACK" in env
     if (
@@ -219,7 +228,7 @@ def launch(model, binary, batch, backend, mode, runs, save=False):
         and f"execution_batch={batch}" not in result.stderr.splitlines()
     ):
         raise ValueError("Expected native batch execution")
-    return info, result.stderr.strip()
+    return info, ort_build(result.stderr) if binary.name.startswith("ort-") else None
 
 
 def check(batch, expected, names):
@@ -258,29 +267,20 @@ def check(batch, expected, names):
 def measure(model, args, binaries):
     import numpy as np
     import onnx
-    import onnxruntime as rt
     import PIL
 
     sources, expected, names = prepare(model, args)
-    cpu = platform.processor()
-    if os.name == "nt":
-        import winreg
-
-        with winreg.OpenKey(
-            winreg.HKEY_LOCAL_MACHINE, r"HARDWARE\DESCRIPTION\System\CentralProcessor\0"
-        ) as key:
-            cpu = winreg.QueryValueEx(key, "ProcessorNameString")[0].strip()
+    host = host_identity(CACHE / "release")
     data = {
         "model": model,
         "created_utc": datetime.now(UTC).isoformat(),
         "revision": command("git", "rev-parse", "HEAD"),
         "host": {
-            "platform": platform.platform(),
-            "cpu": cpu,
+            **host,
             "rust": command("rustc", "-V"),
         },
         "inputs": sources,
-        "reference": rt.__version__,
+        "reference": host["reference"],
         "onnx": onnx.__version__,
         "numpy": np.__version__,
         "pillow": PIL.__version__,
@@ -312,10 +312,17 @@ def measure(model, args, binaries):
                     1,
                     True,
                 )
-                if runtime == "ort":
-                    data["ort_build"] = version
-                if backend == "wgpu":
-                    data["host"][runtime + "_gpu"] = info["device"]
+                if (
+                    runtime == "ort"
+                    and data.setdefault("ort_build", version) != version
+                ):
+                    raise ValueError("ORT build changed during the comparison")
+                if (
+                    backend == "wgpu"
+                    and data["host"].setdefault(runtime + "_gpu", info["device"])
+                    != info["device"]
+                ):
+                    raise ValueError("Selected GPU changed during the comparison")
                 checks = check(batch, expected, names)
                 print(
                     model,
@@ -348,9 +355,11 @@ def measure(model, args, binaries):
                 order = RUNTIMES if trial % 2 == 0 else reversed(RUNTIMES)
                 for runtime in order:
                     build_mode = "allocations" if mode == "allocations" else "timing"
-                    record, _ = launch(
+                    record, version = launch(
                         model, binaries[runtime, build_mode], batch, backend, mode, runs
                     )
+                    if runtime == "ort" and data["ort_build"] != version:
+                        raise ValueError("ORT build changed during the comparison")
                     if (
                         backend == "wgpu"
                         and record["device"] != data["host"][runtime + "_gpu"]
@@ -384,9 +393,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--assets", type=Path, default=ASSETS)
     parser.add_argument("--render", type=Path, help="regenerate from a saved JSON run")
-    parser.add_argument(
-        "--models", type=Path, default=ROOT.parent / "boquilahub/models"
-    )
+    parser.add_argument("--models", type=Path, default=ROOT / "target/study/models")
     parser.add_argument(
         "--yolo", type=Path, default=ROOT / "target/suite/yolo26n-seg.onnx"
     )

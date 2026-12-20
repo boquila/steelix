@@ -1,0 +1,449 @@
+"""Compare an ONNX directory against a per-sample reference and time inference."""
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+from pathlib import Path
+
+import numpy as np
+from study import (
+    BACKENDS,
+    BATCHES,
+    CACHE,
+    DIRECTORY,
+    MODELS,
+    PHOTO_MODELS,
+    PHOTOS,
+    PROTOCOL,
+    REPEATS,
+    RUNTIMES,
+    THREADS,
+    digest,
+    host_identity,
+    ort_build,
+    verify_assets,
+)
+
+ROOT = Path(__file__).resolve().parents[1]
+BIN = ROOT / "target/benchmark/release"
+
+
+def prepare(path, batch, work, photos=None):
+    import onnx
+
+    # Both processes open the same standalone graph with identical load boundaries.
+    graph_file = work / "model.onnx"
+    shutil.copyfile(path, graph_file)
+    signature = digest(graph_file)
+    spec = (
+        MODELS.get(path.stem, {})
+        if path.parent.resolve() == DIRECTORY / "models"
+        else {}
+    )
+    if spec and signature != spec["sha256"]:
+        raise ValueError(f"{path.name} differs from study.json")
+    graph = onnx.load(graph_file, load_external_data=False).graph
+    x = graph.input[0]
+    dimensions = x.type.tensor_type.shape.dim
+    shape = list(spec.get("shape", [d.dim_value or 1 for d in dimensions]))
+    native = not dimensions[0].HasField("dim_value")
+    shape[0] = batch
+    data = np.random.default_rng(42).random(shape, dtype=np.float32)
+    if len(shape) == 2:
+        data = data * 2 - 1
+    if photos:
+        from PIL import Image
+
+        if shape != [4, 3, 640, 640]:
+            raise ValueError("Photo check requires four 640px RGB samples")
+        data = np.ascontiguousarray(
+            np.stack(
+                [
+                    np.asarray(
+                        Image.open(photos / name).convert("RGB").resize((640, 640)),
+                        dtype=np.float32,
+                    ).transpose(2, 0, 1)
+                    / 255
+                    for name in PHOTOS
+                ]
+            )
+        )
+    data.tofile(work / "input.bin")
+    (work / "input-shape.json").write_text(json.dumps(shape))
+    return {
+        "model": path.stem,
+        "input_sha256": hashlib.sha256(data.tobytes()).hexdigest(),
+        "sha256": signature,
+        "shape": shape,
+        "native": native,
+        "ops": sorted({n.op_type for n in graph.node}),
+    }
+
+
+def detection_errors(actual, expected):
+    if actual.shape != expected.shape or not np.isfinite(actual).all():
+        raise ValueError("Invalid detection output")
+    scores = np.maximum(actual[:, :, 4], expected[:, :, 4])
+    # Include rows crossing the threshold in either direction.
+    high = scores >= 0.001
+    crossed = (actual[:, :, 4] >= 0.001) != (expected[:, :, 4] >= 0.001)
+    different = (~np.isclose(actual, expected, rtol=1e-4, atol=1e-4)).any(axis=2)
+    return {
+        "max_score_error": float(np.abs(actual[:, :, 4] - expected[:, :, 4]).max()),
+        "outside_rows": int(different.sum()),
+        "highest_affected_score": float(scores[different].max(initial=0)),
+        "rows_above_0.001": int(high.sum()),
+        "threshold_crossings": int(crossed.sum()),
+        "rows_outside_above_0.001": int((different & high).sum()),
+    }
+
+
+def reference(work, shape, *, control=False):
+    import onnxruntime as ort
+
+    opt = ort.SessionOptions()
+    opt.intra_op_num_threads = THREADS
+    ref = ort.InferenceSession(
+        str(work / "model.onnx"), opt, providers=["CPUExecutionProvider"]
+    )
+    x = ref.get_inputs()[0].name
+    data = np.fromfile(work / "input.bin", np.float32).reshape(shape)
+    samples = [ref.run(None, {x: v[None]}) for v in data]
+    expected = []
+    for meta, values in zip(ref.get_outputs(), zip(*samples), strict=True):
+        merged = np.concatenate(values)
+        if not np.isfinite(merged).all():
+            raise ValueError(f"non-finite reference output {meta.name}")
+        stats = None
+        if control and merged.shape[1:] == (300, 6):
+            opt.graph_optimization_level = ort.GraphOptimizationLevel.ORT_DISABLE_ALL
+            plain = ort.InferenceSession(
+                str(work / "model.onnx"), opt, providers=["CPUExecutionProvider"]
+            )
+            other = np.concatenate(
+                [plain.run([meta.name], {x: v[None]})[0] for v in data]
+            )
+            stats = {
+                "version": ort.__version__,
+                "graph_optimizations": "disabled",
+                **detection_errors(other, merged),
+            }
+        expected.append((meta.name, merged, stats))
+    return expected
+
+
+def compare(directory, reference_outputs):
+    outputs = json.loads((directory / "outputs.json").read_text())
+    results = []
+    for i, ((key, expected, stats), (name, dims)) in enumerate(
+        zip(reference_outputs, outputs, strict=True)
+    ):
+        if name != key or dims != list(expected.shape):
+            raise ValueError(f"{name} {dims} != {key} {expected.shape}")
+        actual = np.fromfile(directory / f"out{i}.bin", np.float32).reshape(dims)
+        if not np.isfinite(actual).all():
+            raise ValueError(f"non-finite output {name}")
+        err = np.abs(actual - expected)
+        bad = ~np.isclose(actual, expected, rtol=1e-4, atol=1e-4)
+        result = {
+            "name": name,
+            "shape": dims,
+            "max_abs": float(err.max()),
+            "outside": int(bad.sum()),
+        }
+        if dims[1:] == [300, 6]:
+            result.update(detection_errors(actual, expected))
+            if stats is not None:
+                result["ort_cpu_control"] = stats
+        results.append(result)
+    return results
+
+
+def failed(row):
+    return (
+        "error" in row
+        or not row.get("outputs")
+        or any(o["outside"] for o in row["outputs"])
+    )
+
+
+def reusable(cached, current):
+    return all(cached.get(k) == v for k, v in current.items())
+
+
+def measure(info, exe, work, env, save):
+    """Retry only known provider or graph shape errors. Keep the failed joint result."""
+    backend = info["backend"]
+    runtime = info["runtime"]
+    batch = info["shape"][0]
+    settings = env.copy()
+    if save:
+        settings["SAVE_OUTPUTS"] = "1"
+        (work / "outputs.json").unlink(missing_ok=True)
+    if (
+        runtime == "ort"
+        and batch > 1
+        and (not info["native"] or info.get("native_error"))
+    ):
+        settings["ORT_SEQUENTIAL"] = "1"
+    if info.get("cpu_fallback_allowed"):
+        settings["ORT_ALLOW_CPU_FALLBACK"] = "1"
+
+    def launch():
+        return subprocess.run(
+            [exe, work, backend, str(THREADS), str(info["runs"]), "timing"],
+            env=settings,
+            check=False,
+            capture_output=True,
+            timeout=300,
+            text=True,
+        )
+
+    p = launch()
+    if (
+        runtime == "ort"
+        and backend == "wgpu"
+        and p.returncode
+        and "fallback to CPU" in p.stderr
+    ):
+        settings["ORT_ALLOW_CPU_FALLBACK"] = "1"
+        p = launch()
+    if (
+        runtime == "ort"
+        and batch > 1
+        and p.returncode
+        and "ORT_SEQUENTIAL" not in settings
+        and "broadcast" in p.stderr.lower()
+    ):
+        # Preserve the shape error, excluding build directories and heap addresses.
+        error = re.search(
+            r'(?:Attempting to broadcast an axis by a dimension other than 1\.|(?:left|right) operand cannot broadcast on dim )[^"\n\x1b]+',
+            p.stderr,
+        )
+        if error:
+            info["native_error"] = error.group().removesuffix("\\n")
+            settings["ORT_SEQUENTIAL"] = "1"
+            p = launch()
+    if p.returncode:
+        raise RuntimeError(p.stderr[-450:])
+    data = json.loads(p.stdout)
+    times = data.get("latency_ns", [])
+    if (
+        len(times) != info["runs"]
+        or any(t <= 0 for t in times)
+        or data.get("elapsed_ns", 0) < sum(times)
+    ):
+        raise ValueError("Incomplete trial")
+    execution = batch
+    if runtime == "steelix":
+        match = re.search(r"^execution_batch=(\d+)$", p.stderr, re.MULTILINE)
+        if not match or int(match[1]) not in (1, batch):
+            raise ValueError("Invalid execution batch")
+        execution = int(match[1])
+    else:
+        version = ort_build(p.stderr)
+        if info.setdefault("ort_build", version) != version:
+            raise ValueError("ORT build changed between trials")
+        if "ORT_SEQUENTIAL" in settings:
+            execution = 1
+    for key, value in (
+        ("device", data["device"]),
+        ("execution_batch", execution),
+        ("cpu_fallback_allowed", "ORT_ALLOW_CPU_FALLBACK" in settings),
+    ):
+        if info.setdefault(key, value) != value:
+            raise ValueError(f"{key} changed between trials")
+    info.setdefault("trials", []).append(
+        {k: data[k] for k in ("elapsed_ns", "latency_ns", "load_ns", "load_first_ns")}
+    )
+    if save:
+        # Move the first runner's files aside before the second uses the same
+        # graph and inputs. Defer CPU reference inference until both finish.
+        outputs = work / runtime
+        outputs.mkdir(exist_ok=True)
+        metadata = work / "outputs.json"
+        for i in range(len(json.loads(metadata.read_bytes()))):
+            name = f"out{i}.bin"
+            (work / name).replace(outputs / name)
+        metadata.replace(outputs / metadata.name)
+
+
+def run(args, backend, batch, runtimes, photos=None):
+    pinned_photos = photos and photos.resolve() == DIRECTORY / "assets"
+    if pinned_photos:
+        verify_assets(photos, PHOTOS)
+    directory = (
+        CACHE
+        if args.models.resolve() == DIRECTORY / "models"
+        and (pinned_photos if photos else len(runtimes) > 1)
+        else DIRECTORY / "custom"
+    )
+    work = directory / f"work-{backend}-{batch}"
+    work.mkdir(parents=True, exist_ok=True)
+    suffix = ".exe" if os.name == "nt" else ""
+    bins = {r: BIN / (r + "-bench" + suffix) for r in runtimes}
+    builds = {r: digest(exe) for r, exe in bins.items()}
+    host = host_identity(BIN)
+    paired = len(runtimes) > 1
+    repeats = REPEATS if paired else 1
+    env = dict(os.environ, BENCH_WARMUP=str(1 if photos else args.warmup))
+    shader_cache = BIN.parent / "shader-cache"
+    shader_cache.mkdir(exist_ok=True, parents=True)
+    env["__GL_SHADER_DISK_CACHE_PATH"] = str(shader_cache)
+    for key in ("ORT_ALLOW_CPU_FALLBACK", "ORT_SEQUENTIAL", "SAVE_OUTPUTS"):
+        env.pop(key, None)
+    failures = []
+    matched = set()
+    only = args.only
+    if photos:
+        only = only or sorted(PHOTO_MODELS)
+    if not only and args.models.resolve() == DIRECTORY / "models":
+        only = list(MODELS)
+    for path in sorted(args.models.glob("*.onnx")):
+        if only and path.stem not in only:
+            continue
+        matched.add(path.stem)
+        inputs = prepare(path, batch, work, photos)
+        dest = {}
+        runs = {}
+        for rt in runtimes:
+            folder = directory / (
+                f"{rt}-{backend}-{batch}" + ("-photos" if photos else "")
+            )
+            folder.mkdir(exist_ok=True)
+            dest[rt] = folder / (path.stem + ".json")
+            runs[rt] = dict(
+                inputs,
+                runtime=rt,
+                backend=backend,
+                warmup=int(env["BENCH_WARMUP"]),
+                runs=1 if photos else args.runs,
+                repeats=repeats,
+                binary_sha256=builds[rt],
+                protocol=PROTOCOL,
+                host=host,
+            )
+        if args.resume and all(p.exists() for p in dest.values()):
+            cached = {rt: json.loads(p.read_bytes()) for rt, p in dest.items()}
+            if all(
+                reusable(cached[r], runs[r]) and "error" not in cached[r] for r in runs
+            ):
+                if any(failed(c) for c in cached.values()):
+                    failures.append(path.stem)
+                continue
+        for i in range(repeats):
+            for rt in runtimes if i % 2 == 0 else reversed(runtimes):
+                case = runs[rt]
+                if "error" in case:
+                    continue
+                try:
+                    measure(case, bins[rt], work, env, i == repeats - 1)
+                except (
+                    RuntimeError,
+                    ValueError,
+                    OSError,
+                    subprocess.SubprocessError,
+                ) as exc:
+                    case["error"] = str(exc)
+        expected = None
+        for rt, case in runs.items():
+            if "error" not in case:
+                try:
+                    if expected is None:
+                        expected = reference(
+                            work,
+                            case["shape"],
+                            control=bool(photos and backend == "cpu"),
+                        )
+                    case["outputs"] = compare(work / rt, expected)
+                except (RuntimeError, ValueError, OSError) as exc:
+                    case["error"] = str(exc)
+            dest[rt].write_text(json.dumps(case))
+            if "error" in case:
+                print(
+                    path.stem,
+                    backend,
+                    batch,
+                    rt,
+                    "FAILED",
+                    case["error"][:150],
+                    flush=True,
+                )
+            else:
+                times = [np.median(t["latency_ns"]) / 1e6 for t in case["trials"]]
+                print(
+                    path.stem,
+                    backend,
+                    batch,
+                    rt,
+                    round(np.median(times), 3),
+                    sum(o["outside"] for o in case.get("outputs", [])),
+                    flush=True,
+                )
+        del expected
+        if any(failed(case) for case in runs.values()):
+            failures.append(path.stem)
+    if not matched:
+        raise SystemExit(
+            f"No ONNX files selected in {args.models}. Prepare the study with python tools/study.py."
+        )
+    failures.extend(sorted(set(only or []) - matched))
+    return failures
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("runtime", choices=(*RUNTIMES, "pair", "study"))
+    parser.add_argument("backend", choices=BACKENDS, nargs="?")
+    parser.add_argument("--batch", type=int, default=1)
+    parser.add_argument("--models", type=Path, default=DIRECTORY / "models")
+    parser.add_argument("--warmup", type=int, default=2)
+    parser.add_argument("--runs", type=int, default=5)
+    parser.add_argument("--only", nargs="+")
+    parser.add_argument("--resume", action="store_true")
+    parser.add_argument(
+        "--photos",
+        type=Path,
+        help="Directory of four RGB test images for detector checks",
+    )
+    args = parser.parse_args()
+    if min(args.runs, args.warmup, args.batch) < 1:
+        parser.error("Expected positive runs, warm-up and batch")
+    failures = []
+    if args.runtime == "study":
+        if (
+            args.backend
+            or args.photos
+            or args.models.resolve() != DIRECTORY / "models"
+            or args.batch != 1
+        ):
+            parser.error(
+                "study measures both backends and batch sizes on the pinned graphs"
+            )
+        for b in BATCHES:
+            for backend in BACKENDS:
+                failures.extend(run(args, backend, b, RUNTIMES))
+        if not args.only or PHOTO_MODELS.intersection(args.only):
+            args.only = sorted(PHOTO_MODELS.intersection(args.only or PHOTO_MODELS))
+            for backend in BACKENDS:
+                failures.extend(
+                    run(args, backend, 4, ("steelix",), DIRECTORY / "assets")
+                )
+    else:
+        if not args.backend:
+            parser.error("Select cpu or wgpu")
+        if args.photos and args.runtime != "steelix":
+            parser.error("--photos compares Steelix to a single-sample ORT reference")
+        runtimes = RUNTIMES if args.runtime == "pair" else (args.runtime,)
+        failures = run(
+            args, args.backend, 4 if args.photos else args.batch, runtimes, args.photos
+        )
+    if failures:
+        raise SystemExit(
+            "Failed execution or raw output comparison for "
+            + ", ".join(sorted(set(failures)))
+        )
