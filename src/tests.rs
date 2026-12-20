@@ -642,6 +642,26 @@ fn specialization_keeps_samples_independent() {
             [1.; 4],
         ),
         (
+            vec![
+                node("Flatten", &["x"], &["flat"]).with_int("axis", 0),
+                node("Softmax", &["flat"], &["p"]).with_int("axis", 1),
+                node("Reshape", &["p", "s"], &["out"]),
+            ],
+            [0.26894143, 0.7310586, 0.26894143, 0.7310586],
+        ),
+        (
+            vec![
+                node("Unsqueeze", &["x", "zero"], &["stack"]),
+                node("Neg", &["stack"], &["neg"]),
+                node("Exp", &["neg"], &["e"]),
+                node("Add", &["one", "e"], &["den"]),
+                node("Div", &["one", "den"], &["sig"]),
+                node("Softmax", &["sig"], &["prob"]).with_int("axis", 1),
+                node("Squeeze", &["prob", "zero"], &["out"]),
+            ],
+            [1.; 4],
+        ),
+        (
             vec![node("Softmax", &["x"], &["out"]).with_int("axis", 0)],
             [1.; 4],
         ),
@@ -654,6 +674,7 @@ fn specialization_keeps_samples_independent() {
                 integers("zero", &[0]),
                 integers("negative", &[-1]),
                 integers("end", &[-9999]),
+                floats("one", &[], &[1.]),
             ],
             &["out"],
         );
@@ -664,6 +685,30 @@ fn specialization_keeps_samples_independent() {
         let out = s
             .run(inputs![TensorRef::from_array_view(x.view()).unwrap()])
             .unwrap();
-        assert_eq!(out[0].as_slice(), expected);
+        for (&value, reference) in out[0].as_slice().iter().zip(expected) {
+            assert!((value - reference).abs() < 1e-6);
+        }
     }
+}
+
+#[test]
+fn transposed_weights_keep_logical_order() {
+    let mut perm = node("Transpose", &["ohwi"], &["w"]);
+    perm.attrs.push(Attr {
+        name: "perm".into(),
+        ints: vec![0, 3, 1, 2],
+        ..Default::default()
+    });
+    let graph = model(
+        &[1, 2, 1, 2],
+        vec![perm, node("Conv", &["x", "w"], &["out"])],
+        vec![floats("ohwi", &[1, 1, 2, 2], &[1., 2., 3., 4.])],
+        &["out"],
+    );
+    let mut s = Session::builder().commit_from_memory(&graph).unwrap();
+    let x = [1., 10., 100., 1000.];
+    let out = s
+        .run(inputs![TensorRef::from_slice([1, 2, 1, 2], &x).unwrap()])
+        .unwrap();
+    assert_eq!(out[0].as_slice(), [4231.]);
 }

@@ -280,9 +280,19 @@ pub fn load_batch(
     }
     for n in &g.nodes {
         if let Some(&(input, act)) = unary.get(&n.output[0]) {
+            ensure!(
+                !b.stacked.contains(input),
+                "activation moves the sample axis"
+            );
             let x = b.get(input)?;
             let d = b.alloc(x.shape, x.nhwc)?;
-            b.emit(&d, vec![x.id], Op::Unary(act));
+            if let Some(values) = &b.plan.slots[x.id].initial {
+                let mut out = vec![0.; values.len()];
+                crate::cpu::execute::<false>(&Op::Unary(act), |_| values, &mut out);
+                b.plan.slots[d.id].initial = Some(out);
+            } else {
+                b.emit(&d, vec![x.id], Op::Unary(act));
+            }
             b.values.insert(n.output[0].clone(), d);
             continue;
         }
@@ -738,6 +748,8 @@ impl Builder {
                 // Convolution buffers already store channels last. An
                 // explicit ONNX layout change can reuse the same storage.
                 if x.shape.len() == 4
+                    && self.plan.slots[x.id].initial.is_none()
+                    && !self.integral.contains(n.arg(0)?)
                     && (x.nhwc && p == [0, 2, 3, 1] || !x.nhwc && p == [0, 3, 1, 2])
                 {
                     Data {
@@ -790,6 +802,10 @@ impl Builder {
                     } else {
                         axis(a, x.shape.len())?
                     };
+                    ensure!(
+                        self.batch.is_none() || i != 0 || self.plan.slots[x.id].initial.is_some(),
+                        "flatten moves the sample axis"
+                    );
                     s = vec![x.shape[..i].iter().product(), x.shape[i..].iter().product()];
                 } else {
                     let mut infer = None;

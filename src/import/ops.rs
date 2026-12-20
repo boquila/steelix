@@ -313,7 +313,7 @@ impl Builder {
             }
             "Gather" | "GatherElements" => {
                 let a = axis(n.int("axis", 0), rank)?;
-                let y = self.get(n.arg(1)?)?;
+                let y = self.standard(self.get(n.arg(1)?)?)?;
                 let inner = size(&x.shape[a + 1..])?;
                 let width = x.shape[a];
                 ensure!(
