@@ -120,6 +120,7 @@ pub(crate) fn independent(plan: &mut Plan, batch: usize) -> Result<()> {
             Op::Unary(_)
             | Op::Map(_)
             | Op::Softmax { .. }
+            | Op::Frames { .. }
             | Op::GlobalAveragePool { .. }
             | Op::Reduce { .. }
             | Op::TopK { .. } => {}

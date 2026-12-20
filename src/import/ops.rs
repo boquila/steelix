@@ -678,8 +678,13 @@ impl Builder {
                 origin.copy_from_slice(&target[..rank]);
                 dims(
                     &(0..rank)
-                        .map(|i| input[i] as i64 + target[i] + target[i + rank])
-                        .collect::<Vec<_>>(),
+                        .map(|i| {
+                            (input[i] as i64)
+                                .checked_add(target[i])
+                                .and_then(|v| v.checked_add(target[i + rank]))
+                                .context("padded dimension overflow")
+                        })
+                        .collect::<Result<Vec<_>>>()?,
                 )?
             }
             "Tile" => {
@@ -717,6 +722,33 @@ impl Builder {
             .unwrap()
             + 1;
         let inner = size(&input[end..])?;
+        // A single padded axis is one contiguous row per outer index.
+        // A single frame can copy that row and fill both margins.
+        let axis = end - 1;
+        if n.op == "Pad"
+            && n.string("mode", b"constant") == b"constant"
+            && origin[..axis].iter().all(|&x| x == 0)
+            && input[..axis] == shape[..axis]
+            && origin[axis] >= 0
+            && target[rank + axis] >= 0
+        {
+            let signal = size(&input[axis..])?;
+            let len = size(&shape[axis..])?;
+            let left = origin[axis] as usize * inner;
+            let d = self.alloc(shape, false)?;
+            self.emit(
+                &d,
+                vec![x.id],
+                Op::Frames {
+                    signal,
+                    frames: 1,
+                    len,
+                    hop: len,
+                    left,
+                },
+            );
+            return Ok(d);
+        }
         let mut map = Vec::with_capacity(size(&shape)? / inner);
         let strides = strides(&input[..end]);
         for mut i in 0..size(&shape[..end])? {

@@ -575,11 +575,15 @@ fn oversized_combined_padding_stays_separate() {
         &["out"],
     );
     let (plan, _, _) = crate::import::load_batch(graph.as_slice(), None, None).unwrap();
-    assert!(
-        plan.steps
-            .iter()
-            .any(|s| matches!(s.op, crate::backend::Op::Remap { .. }))
-    );
+    assert!(plan.steps.iter().any(|s| matches!(
+        s.op,
+        crate::backend::Op::Frames {
+            frames: 1,
+            left: 65536,
+            len: 65537,
+            ..
+        }
+    )));
 }
 
 #[test]
@@ -1809,7 +1813,7 @@ fn independent_windows_keep_channels_and_indices_local() {
 }
 
 #[test]
-fn independent_batch_declines_absolute_index_maps() {
+fn independent_batch_pads_each_flattened_sample() {
     let bytes = model(
         &[-1, 3],
         vec![
@@ -1828,7 +1832,7 @@ fn independent_batch_declines_absolute_index_maps() {
         .with_batch_size(2)
         .commit_from_memory(&bytes)
         .unwrap();
-    assert_eq!(session.execution_batch_size(), 1);
+    assert_eq!(session.execution_batch_size(), 2);
     let data = [1., 2., 3., 4., 5., 6.];
     let output = session
         .run(inputs![TensorRef::from_slice([2, 3], &data).unwrap()])
@@ -2247,4 +2251,69 @@ fn fused_attention_can_batch_without_a_score_buffer() {
     let compact = ImportedPlan(plan).finish().unwrap();
     assert!(compact.slots.iter().all(|s| s.size <= MAX_ELEMENTS));
     assert_eq!(compact.output_shapes, [vec![8, 48, 32, 1024]]);
+}
+
+#[test]
+fn one_padded_axis_preserves_blocks_and_fills_every_margin() {
+    let graph = model(
+        &[2, 2, 2],
+        vec![node("Pad", &["x", "pads"], &["out"])],
+        vec![integers("pads", &[0, 1, 0, 0, 2, 0])],
+        &["out"],
+    );
+    let (plan, _, _) = crate::import::load_batch(graph.as_slice(), None, None).unwrap();
+    assert!(matches!(
+        plan.steps[0].op,
+        crate::backend::Op::Frames {
+            signal: 4,
+            frames: 1,
+            len: 10,
+            left: 2,
+            ..
+        }
+    ));
+    assert_eq!(plan.steps[0].src.len(), 1);
+    let mut session = Session::builder().commit_from_memory(&graph).unwrap();
+    for offset in [0., 100.] {
+        let data = [1., 2., 3., 4., 5., 6., 7., 8.].map(|v| v + offset);
+        let y = session
+            .run(inputs![TensorRef::from_slice([2, 2, 2], &data).unwrap()])
+            .unwrap();
+        assert_eq!(y[0].shape(), [2, 5, 2]);
+        for (row, src) in y[0]
+            .as_slice()
+            .as_chunks::<10>()
+            .0
+            .iter()
+            .zip(data.as_chunks::<4>().0)
+        {
+            assert_eq!(row[..2], [0.; 2]);
+            assert_eq!(&row[2..6], src);
+            assert_eq!(row[6..], [0.; 4]);
+        }
+    }
+}
+
+#[test]
+fn independent_batch_declines_absolute_index_maps() {
+    let bytes = model(
+        &[-1, 3],
+        vec![
+            node("Reshape", &["x", "flat"], &["r"]),
+            node("Pad", &["r", "pads"], &["out"]),
+        ],
+        vec![integers("flat", &[1, -1]), integers("pads", &[0, -1, 0, 1])],
+        &["out"],
+    );
+    let mut session = Session::builder()
+        .with_batch_size(2)
+        .commit_from_memory(&bytes)
+        .unwrap();
+    assert_eq!(session.execution_batch_size(), 1);
+    let data = [1., 2., 3., 4., 5., 6.];
+    let output = session
+        .run(inputs![TensorRef::from_slice([2, 3], &data).unwrap()])
+        .unwrap();
+    assert_eq!(output[0].shape(), [2, 3]);
+    assert_eq!(output[0].as_slice(), [2., 3., 0., 5., 6., 0.]);
 }

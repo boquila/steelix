@@ -188,7 +188,7 @@ pub enum Op {
         input: [usize; 4],
         output: [usize; 4],
     },
-    /// Padded windows from a one-channel waveform.
+    /// Contiguous windows with zero padding. One frame pads one axis.
     Frames {
         signal: usize,
         frames: usize,
