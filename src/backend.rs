@@ -6,6 +6,9 @@ pub trait Backend {
     fn compile(&self, plan: &Plan) -> Result<Box<dyn Executable>>;
 }
 pub trait Executable: Send {
+    fn device_name(&self) -> &str {
+        std::any::type_name::<Self>()
+    }
     fn run(&mut self, input: &[f32], outputs: &mut [Tensor]) -> Result<()>;
 }
 
@@ -14,6 +17,9 @@ pub struct Plan {
     pub steps: Vec<Step>,
     pub input: usize,
     pub outputs: Vec<usize>,
+    /// Logical I/O shapes in ONNX order. Reused slots can be larger.
+    pub input_shape: Vec<usize>,
+    pub output_shapes: Vec<Vec<usize>>,
 }
 pub struct Slot {
     pub size: usize,

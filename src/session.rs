@@ -59,6 +59,9 @@ impl Session {
     pub fn inputs(&self) -> &[Outlet] {
         &self.inputs
     }
+    pub fn device_name(&self) -> &str {
+        self.exec.device_name()
+    }
     pub fn outputs(&self) -> &[Outlet] {
         &self.outputs
     }

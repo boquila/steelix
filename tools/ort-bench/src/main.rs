@@ -15,6 +15,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let env = ort::init().build()?;
     let mut session = Session::builder(&env)?
         .with_execution_providers([WebGPU::default().build().error_on_failure()])?
+        .with_disable_cpu_fallback()?
         .commit_from_file(dir.join("model.onnx"))?;
     let input: Vec<_> = fs::read(dir.join("input.bin"))?
         .as_chunks::<4>()

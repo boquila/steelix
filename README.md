@@ -38,7 +38,7 @@ Use a trusted, topologically sorted model with one FP32 input, concrete nonempty
 | BatchNormalization, GlobalAveragePool | Inference with constant channel parameters for 2D batch normalization. Spatial mean for pooling. |
 | Add, Sub, Mul, Div, Relu, Sigmoid, Softmax | FP32, multidirectional binary broadcasting, single-axis softmax. Integer constant arithmetic for shape inputs. |
 | MatMul, Gemm | Matching MatMul batch dimensions, rank at least two. Gemm supports transpose flags, unit alpha and beta, optional row bias. |
-| Concat, Split, Slice, Reshape, Flatten, Transpose | Static shapes and indices, equal or explicit split lengths, single-axis unit-step slices. |
+| Concat, Split, Slice, Reshape, Flatten, Transpose | Static shapes and indices, split by output count or explicit lengths, single-axis unit-step slices. |
 | Resize, Constant, Identity | Asymmetric nearest floor integer upsampling. FP32 and int64 tensor constants. |
 
 ## Execution and memory
@@ -63,7 +63,7 @@ python tools/compare.py yolo11n-seg.onnx --image photo.jpg --runs 100
 
 The second test command requires a WGPU adapter. Pass `--backend cpu` for a CPU-only comparison. The script uses a seeded random input or a resized RGB image, verifies output names and shapes, and checks every value against ORT CPU using `abs(error) <= 1e-4 + 1e-4 * abs(reference)`. It exits nonzero on mismatch. The timings exclude loading, preprocessing and file I/O. Both GPU timings include host input and output transfers.
 
-For the WebGPU performance baseline, run the separate Rust ORT tool after the comparison. It uses the two-output 640-square YOLO11n-seg fixture in `target/compare` and requires an ORT build with WebGPU.
+For the WebGPU performance baseline, run the separate Rust ORT tool after the comparison. It uses the two-output 640-square YOLO11n-seg fixture in `target/compare` and requires an ORT build with WebGPU. CPU fallback is disabled.
 
 ```sh
 cargo run --release --manifest-path tools/ort-bench/Cargo.toml --target-dir target/ort -- target/compare 100
@@ -73,7 +73,9 @@ One local Windows run on a Ryzen 9 9950X3D and RTX 5080, batch one, eight CPU th
 
 | Backend | Steelix | ORT |
 | --- | ---: | ---: |
-| CPU | 10.44 ms | 10.72 ms (Python 1.27.0) |
-| WGPU / WebGPU | 3.73 ms | 5.85 ms (Rust ort 2.0.0-rc.15) |
+| CPU | 10.44 ms | 10.80 ms (Python 1.27.0) |
+| WGPU / WebGPU | 3.73 ms | 5.86 ms (Rust ort 2.0.0-rc.15) |
+
+Across those 100 runs the CPU benchmark recorded one Rust allocation totaling 1,520 bytes. The Vulkan WGPU path recorded 274 allocations and 21 reallocations per run, averaging 76,576 bytes per run.
 
 Timings depend on drivers, thread placement, model export and machine load. The comparison is numerical within tolerance. FP32 reductions and fused operations can round differently.

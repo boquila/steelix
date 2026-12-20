@@ -48,7 +48,7 @@ fn main() -> Result<()> {
     times.sort();
     println!(
         "{} load {load:.2?}, median {:.3?}, min {:.3?}, p95 {:.3?}, Rust allocations + reallocations over {runs} runs {} + {}, bytes/run {:.1}",
-        args[1],
+        session.device_name(),
         times[runs / 2],
         times[0],
         times[runs * 95 / 100],

@@ -14,6 +14,7 @@ struct Dispatch {
     grid: [u32; 2],
 }
 struct Runner {
+    name: String,
     device: w::Device,
     queue: w::Queue,
     buffers: Vec<w::Buffer>,
@@ -63,7 +64,8 @@ impl Backend for Wgpu {
                 })
             });
         }
-        let size = p.outputs.iter().map(|&id| buffers[id].size()).sum();
+        let bytes = |shape: &[usize]| shape.iter().product::<usize>() as u64 * 4;
+        let size = p.output_shapes.iter().map(|shape| bytes(shape)).sum();
         ensure!(
             size <= limits.max_buffer_size,
             "readback exceeds device limits"
@@ -76,7 +78,7 @@ impl Backend for Wgpu {
         });
         let upload = device.create_buffer(&w::BufferDescriptor {
             label: None,
-            size: buffers[p.input].size(),
+            size: bytes(&p.input_shape),
             usage: w::BufferUsages::MAP_WRITE | w::BufferUsages::COPY_SRC,
             mapped_at_creation: true,
         });
@@ -127,7 +129,9 @@ impl Backend for Wgpu {
         if let Some(e) = pollster::block_on(scope.pop()) {
             anyhow::bail!("WGPU validation: {e}")
         }
+        let info = adapter.get_info();
         Ok(Box::new(Runner {
+            name: format!("{} ({:?})", info.name, info.backend),
             device,
             queue,
             buffers,
@@ -143,6 +147,9 @@ impl Backend for Wgpu {
 }
 
 impl Executable for Runner {
+    fn device_name(&self) -> &str {
+        &self.name
+    }
     fn run(&mut self, input: &[f32], outputs: &mut [Tensor]) -> Result<()> {
         let bytes = bytemuck::cast_slice(input);
         self.upload

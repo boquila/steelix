@@ -11,6 +11,9 @@ fn finish(x: __m512, act: Activation) -> __m512 {
     // exp(-x) = 2^n exp(r), |r| <= ln(2)/2. Split ln(2) for range reduction.
     let f = _mm512_set1_ps;
     let v = _mm512_sub_ps(_mm512_setzero_ps(), x);
+    // Outside this range FP32 SiLU is already saturated. Keep the range
+    // reduction finite even when x * log2(e) would overflow.
+    let v = _mm512_max_ps(f(-100.), _mm512_min_ps(f(100.), v));
     let n = _mm512_roundscale_ps::<0>(_mm512_mul_ps(v, f(std::f32::consts::LOG2_E)));
     let r = _mm512_fnmadd_ps(n, f(0.6933594), v);
     let r = _mm512_fnmadd_ps(n, f(-0.00021219444), r);

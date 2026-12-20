@@ -89,6 +89,8 @@ pub fn load(bytes: &[u8], shape: Option<Dims>) -> Result<(Plan, Outlet, Vec<Outl
             steps: vec![],
             input: 0,
             outputs: vec![],
+            input_shape: vec![],
+            output_shapes: vec![],
         },
         values: HashMap::new(),
         ints: HashMap::new(),
@@ -127,6 +129,7 @@ pub fn load(bytes: &[u8], shape: Option<Dims>) -> Result<(Plan, Outlet, Vec<Outl
         .alloc(shape.clone(), false)
         .context("specify dynamic dimensions with with_input_shape")?;
     b.plan.input = data.id;
+    b.plan.input_shape = data.shape.clone();
     b.values.insert(x.name.clone(), data);
     let mut uses = HashMap::new();
     for key in g
@@ -151,7 +154,8 @@ pub fn load(bytes: &[u8], shape: Option<Dims>) -> Result<(Plan, Outlet, Vec<Outl
             n.domain
         );
         ensure!(
-            !n.output.is_empty() && (n.output.len() == 1 || n.op == "Split"),
+            n.output.first().is_some_and(|s| !s.is_empty())
+                && (n.op == "Split" || n.output[1..].iter().all(String::is_empty)),
             "unsupported outputs for {}",
             n.op
         );
@@ -184,6 +188,7 @@ pub fn load(bytes: &[u8], shape: Option<Dims>) -> Result<(Plan, Outlet, Vec<Outl
     for out in g.outputs {
         let d = b.standard(b.get(&out.name)?)?;
         b.plan.outputs.push(d.id);
+        b.plan.output_shapes.push(d.shape.clone());
         outputs.push(Outlet::new(out.name, d.shape));
     }
     ensure!(!outputs.is_empty(), "graph has no outputs");
@@ -665,12 +670,19 @@ impl Builder {
             _ => {
                 let lengths = if n.input.len() > 1 && !n.input[1].is_empty() {
                     dims(self.integers(n.arg(1)?)?)?
+                } else if let Some(count) = n.attr("num_outputs") {
+                    let parts = n.output.len();
+                    ensure!(count.i == parts as i64, "Split output count mismatch");
+                    let width = x.shape[ax].div_ceil(parts);
+                    let mut lengths = vec![width; parts];
+                    lengths[parts - 1] = x.shape[ax].saturating_sub(width * (parts - 1));
+                    lengths
                 } else {
                     vec![x.shape[ax] / n.output.len(); n.output.len()]
                 };
                 ensure!(
                     lengths.len() == n.output.len()
-                        && lengths.iter().all(|&l| l <= x.shape[ax])
+                        && lengths.iter().all(|&l| l > 0 && l <= x.shape[ax])
                         && lengths.iter().sum::<usize>() == x.shape[ax],
                     "bad split"
                 );

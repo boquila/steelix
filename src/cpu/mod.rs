@@ -39,6 +39,9 @@ impl Backend for Cpu {
     }
 }
 impl Executable for Runner {
+    fn device_name(&self) -> &str {
+        "CPU"
+    }
     fn run(&mut self, input: &[f32], outputs: &mut [Tensor]) -> Result<()> {
         self.pool.install(|| {
             self.slots[self.input][..input.len()].copy_from_slice(input);

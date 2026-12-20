@@ -245,3 +245,75 @@ fn convolution_padding_tail_and_fusion() {
         }
     }
 }
+
+#[test]
+fn logical_io_survives_slot_reuse() {
+    // All three outputs alias one scalar from a recycled input slot. The
+    // planner should describe 12 bytes of readback without allocating 288 MiB.
+    let bytes = model(
+        &[1, 1, 4096, 6144],
+        vec![
+            node("Relu", &["x"], &["r"]),
+            node("GlobalAveragePool", &["r"], &["a"]),
+            node("Identity", &["a"], &["b"]),
+            node("Identity", &["a"], &["c"]),
+        ],
+        vec![],
+        &["a", "b", "c"],
+    );
+    let (plan, _, _) = crate::import::load(&bytes, None).unwrap();
+    assert_eq!(plan.input_shape, [1, 1, 4096, 6144]);
+    assert_eq!(plan.outputs, [plan.input; 3]);
+    assert_eq!(plan.output_shapes, vec![vec![1, 1, 1, 1]; 3]);
+}
+
+#[test]
+fn omitted_pool_indices_and_uneven_split() {
+    let mut pool = node("MaxPool", &["x"], &["y", ""]);
+    pool.attrs.push(Attr {
+        name: "kernel_shape".into(),
+        ints: vec![1, 1],
+        ..Default::default()
+    });
+    let mut split = node("Split", &["y"], &["a", "b"]);
+    split.attrs = vec![
+        Attr {
+            name: "axis".into(),
+            i: 3,
+            ..Default::default()
+        },
+        Attr {
+            name: "num_outputs".into(),
+            i: 2,
+            ..Default::default()
+        },
+    ];
+    let bytes = model(&[1, 1, 1, 5], vec![pool, split], vec![], &["a", "b"]);
+    let mut session = Session::builder().commit_from_memory(&bytes).unwrap();
+    let input = Array4::from_shape_vec((1, 1, 1, 5), vec![1., 2., 3., 4., 5.]).unwrap();
+    let out = session
+        .run(inputs![TensorRef::from_array_view(input.view()).unwrap()])
+        .unwrap();
+    assert_eq!(out[0].as_slice(), [1., 2., 3.]);
+    assert_eq!(out[1].as_slice(), [4., 5.]);
+}
+
+#[test]
+fn silu_saturates_for_large_finite_values() {
+    let bytes = model(
+        &[1, 1, 1, 2],
+        vec![
+            node("Conv", &["x", "w"], &["c"]),
+            node("Sigmoid", &["c"], &["s"]),
+            node("Mul", &["c", "s"], &["out"]),
+        ],
+        vec![floats("w", &[16, 1, 1, 1], &[1.; 16])],
+        &["out"],
+    );
+    let mut session = Session::builder().commit_from_memory(&bytes).unwrap();
+    let input = Array4::from_shape_vec((1, 1, 1, 2), vec![f32::MAX, -f32::MAX]).unwrap();
+    let out = session
+        .run(inputs![TensorRef::from_array_view(input.view()).unwrap()])
+        .unwrap();
+    assert_eq!(out[0].as_slice(), [f32::MAX, 0.].repeat(16));
+}
