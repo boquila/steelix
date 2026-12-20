@@ -1,0 +1,102 @@
+//! Wire-compatible subset of ONNX's onnx.proto. Prost skips unknown fields.
+use prost::Message;
+
+#[derive(Clone, Message)]
+pub struct Model {
+    #[prost(message, optional, tag = "7")]
+    pub graph: Option<Graph>,
+    #[prost(message, repeated, tag = "8")]
+    pub opsets: Vec<Opset>,
+}
+#[derive(Clone, Message)]
+pub struct Opset {
+    #[prost(string, tag = "1")]
+    pub domain: String,
+    #[prost(int64, tag = "2")]
+    pub version: i64,
+}
+#[derive(Clone, Message)]
+pub struct Graph {
+    #[prost(message, repeated, tag = "1")]
+    pub nodes: Vec<Node>,
+    #[prost(message, repeated, tag = "5")]
+    pub initializers: Vec<Tensor>,
+    #[prost(message, repeated, tag = "11")]
+    pub inputs: Vec<Value>,
+    #[prost(message, repeated, tag = "12")]
+    pub outputs: Vec<Value>,
+}
+#[derive(Clone, Message)]
+pub struct Node {
+    #[prost(string, repeated, tag = "1")]
+    pub input: Vec<String>,
+    #[prost(string, repeated, tag = "2")]
+    pub output: Vec<String>,
+    #[prost(string, tag = "3")]
+    pub name: String,
+    #[prost(string, tag = "4")]
+    pub op: String,
+    #[prost(message, repeated, tag = "5")]
+    pub attrs: Vec<Attr>,
+    #[prost(string, tag = "7")]
+    pub domain: String,
+}
+#[derive(Clone, Message)]
+pub struct Attr {
+    #[prost(string, tag = "1")]
+    pub name: String,
+    #[prost(float, tag = "2")]
+    pub f: f32,
+    #[prost(int64, tag = "3")]
+    pub i: i64,
+    #[prost(bytes, tag = "4")]
+    pub s: Vec<u8>,
+    #[prost(message, optional, tag = "5")]
+    pub t: Option<Tensor>,
+    #[prost(int64, repeated, tag = "8")]
+    pub ints: Vec<i64>,
+}
+#[derive(Clone, Message)]
+pub struct Tensor {
+    #[prost(int64, repeated, tag = "1")]
+    pub dims: Vec<i64>,
+    #[prost(int32, tag = "2")]
+    pub dtype: i32,
+    #[prost(float, repeated, tag = "4")]
+    pub floats: Vec<f32>,
+    #[prost(int64, repeated, tag = "7")]
+    pub ints: Vec<i64>,
+    #[prost(string, tag = "8")]
+    pub name: String,
+    #[prost(bytes, tag = "9")]
+    pub raw: Vec<u8>,
+}
+#[derive(Clone, Message)]
+pub struct Value {
+    #[prost(string, tag = "1")]
+    pub name: String,
+    #[prost(message, optional, tag = "2")]
+    pub ty: Option<Type>,
+}
+#[derive(Clone, Message)]
+pub struct Type {
+    #[prost(message, optional, tag = "1")]
+    pub tensor: Option<TensorType>,
+}
+#[derive(Clone, Message)]
+pub struct TensorType {
+    #[prost(int32, tag = "1")]
+    pub elem: i32,
+    #[prost(message, optional, tag = "2")]
+    pub shape: Option<Shape>,
+}
+#[derive(Clone, Message)]
+pub struct Shape {
+    #[prost(message, repeated, tag = "1")]
+    pub dims: Vec<Dim>,
+}
+#[derive(Clone, Message)]
+pub struct Dim {
+    #[prost(int64, optional, tag = "1")]
+    pub value: Option<i64>,
+}

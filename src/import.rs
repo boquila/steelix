@@ -1,0 +1,888 @@
+//! Resolve shapes, fold shape arithmetic, fuse activations and choose layouts
+//! before handing the graph to any backend.
+use crate::{Result, backend::*, onnx::*, value::Outlet};
+use anyhow::{Context, bail, ensure};
+use prost::Message;
+use std::collections::{HashMap, HashSet};
+
+type Dims = Vec<usize>;
+#[derive(Clone)]
+struct Data {
+    id: usize,
+    shape: Dims,
+    nhwc: bool,
+}
+struct Builder {
+    plan: Plan,
+    values: HashMap<String, Data>,
+    ints: HashMap<String, Vec<i64>>,
+}
+
+fn size(shape: &[usize]) -> Result<usize> {
+    let n = shape
+        .iter()
+        .try_fold(1usize, |x, &y| x.checked_mul(y))
+        .context("shape overflow")?;
+    ensure!(
+        (1..=1 << 28).contains(&n) && shape.len() <= 8,
+        "unsupported shape {shape:?}"
+    );
+    Ok(n)
+}
+fn axis(a: i64, rank: usize) -> Result<usize> {
+    let i = if a < 0 { rank as i64 + a } else { a };
+    ensure!((0..rank as i64).contains(&i), "invalid axis {a}");
+    Ok(i as usize)
+}
+fn strides(s: &[usize]) -> Dims {
+    let mut v = vec![1; s.len()];
+    for i in (1..s.len()).rev() {
+        v[i - 1] = v[i] * s[i];
+    }
+    v
+}
+fn dims(s: &[i64]) -> Result<Dims> {
+    s.iter().map(|&x| Ok(usize::try_from(x)?)).collect()
+}
+fn four(s: &[usize]) -> Result<[usize; 4]> {
+    Ok(s.try_into()?)
+}
+fn channels_last(s: &[usize]) -> Result<[usize; 4]> {
+    let [b, c, h, w] = four(s)?;
+    Ok([b, h, w, c])
+}
+impl Node {
+    fn attr(&self, key: &str) -> Option<&Attr> {
+        self.attrs.iter().find(|a| a.name == key)
+    }
+    fn int(&self, key: &str, default: i64) -> i64 {
+        self.attr(key).map_or(default, |a| a.i)
+    }
+    fn list(&self, key: &str, default: &[i64]) -> Vec<i64> {
+        self.attr(key)
+            .map_or_else(|| default.to_vec(), |a| a.ints.clone())
+    }
+    fn string<'a>(&'a self, key: &str, default: &'a [u8]) -> &'a [u8] {
+        self.attr(key).map_or(default, |a| &a.s)
+    }
+    fn arg(&self, i: usize) -> Result<&str> {
+        self.input
+            .get(i)
+            .map(String::as_str)
+            .context("missing input")
+    }
+}
+
+pub fn load(bytes: &[u8], shape: Option<Dims>) -> Result<(Plan, Outlet, Vec<Outlet>)> {
+    let m = Model::decode(bytes)?;
+    let opset = m
+        .opsets
+        .iter()
+        .find(|o| o.domain.is_empty() || o.domain == "ai.onnx")
+        .context("missing ONNX opset")?
+        .version;
+    ensure!(opset >= 13, "requires ONNX opset >= 13");
+    let g = m.graph.context("missing ONNX graph")?;
+    let mut b = Builder {
+        plan: Plan {
+            slots: vec![],
+            steps: vec![],
+            input: 0,
+            outputs: vec![],
+            input_shape: vec![],
+            output_shapes: vec![],
+        },
+        values: HashMap::new(),
+        ints: HashMap::new(),
+    };
+    for t in &g.initializers {
+        b.constant(&t.name, t).with_context(|| t.name.clone())?;
+    }
+    let inputs: Vec<_> = g
+        .inputs
+        .iter()
+        .filter(|x| !b.values.contains_key(&x.name) && !b.ints.contains_key(&x.name))
+        .collect();
+    ensure!(inputs.len() == 1, "expected one input");
+    let x = inputs[0];
+    let ty =
+        x.ty.as_ref()
+            .and_then(|t| t.tensor.as_ref())
+            .context("missing input tensor type")?;
+    ensure!(ty.elem == 1, "expected f32 input");
+    let declared = &ty.shape.as_ref().context("missing input shape")?.dims;
+    let shape = shape.unwrap_or_else(|| {
+        declared
+            .iter()
+            .map(|d| d.value.unwrap_or(0) as usize)
+            .collect()
+    });
+    ensure!(
+        shape.len() == declared.len()
+            && declared
+                .iter()
+                .zip(&shape)
+                .all(|(d, &v)| d.value.is_none_or(|i| i == v as i64)),
+        "input shape conflicts with model"
+    );
+    let data = b
+        .alloc(shape.clone(), false)
+        .context("specify dynamic dimensions with with_input_shape")?;
+    b.plan.input = data.id;
+    b.plan.input_shape = data.shape.clone();
+    b.values.insert(x.name.clone(), data);
+    let mut uses = HashMap::new();
+    for key in g
+        .nodes
+        .iter()
+        .flat_map(|n| &n.input)
+        .chain(g.outputs.iter().map(|x| &x.name))
+    {
+        *uses.entry(key).or_insert(0) += 1;
+    }
+    let mut skip = HashSet::new();
+    let mut activations = HashMap::new();
+    let producers: HashMap<_, _> = g
+        .nodes
+        .iter()
+        .filter_map(|n| Some((n.output.first()?, n)))
+        .collect();
+    for n in &g.nodes {
+        ensure!(
+            n.domain.is_empty() || n.domain == "ai.onnx",
+            "unsupported domain {}",
+            n.domain
+        );
+        ensure!(
+            n.output.first().is_some_and(|s| !s.is_empty())
+                && (n.op == "Split" || n.output[1..].iter().all(String::is_empty)),
+            "unsupported outputs for {}",
+            n.op
+        );
+        if n.op == "Mul" && n.input.len() == 2 {
+            for i in 0..2 {
+                let (x, s) = (&n.input[i], &n.input[1 - i]);
+                if uses.get(x) == Some(&2)
+                    && uses.get(s) == Some(&1)
+                    && producers.get(x).is_some_and(|p| p.op == "Conv")
+                    && producers
+                        .get(s)
+                        .is_some_and(|p| p.op == "Sigmoid" && p.input.first() == Some(x))
+                {
+                    activations.insert(x, &n.output[0]);
+                    skip.insert(s);
+                    skip.insert(&n.output[0]);
+                }
+            }
+        }
+    }
+    for n in &g.nodes {
+        if skip.contains(&n.output[0]) {
+            continue;
+        }
+        let fused = activations.get(&n.output[0]).copied();
+        b.lower(n, fused)
+            .with_context(|| format!("{} {}", n.op, n.name))?;
+    }
+    let mut outputs = vec![];
+    for out in g.outputs {
+        let d = b.standard(b.get(&out.name)?)?;
+        b.plan.outputs.push(d.id);
+        b.plan.output_shapes.push(d.shape.clone());
+        outputs.push(Outlet::new(out.name, d.shape));
+    }
+    ensure!(!outputs.is_empty(), "graph has no outputs");
+    b.plan.reuse();
+    Ok((b.plan, Outlet::new(x.name.clone(), shape), outputs))
+}
+
+impl Builder {
+    fn get(&self, key: &str) -> Result<Data> {
+        self.values
+            .get(key)
+            .cloned()
+            .with_context(|| format!("missing float value {key}"))
+    }
+    fn integers(&self, key: &str) -> Result<&[i64]> {
+        self.ints
+            .get(key)
+            .map(Vec::as_slice)
+            .with_context(|| format!("expected static integers {key}"))
+    }
+    fn constant(&mut self, key: &str, t: &Tensor) -> Result<()> {
+        let shape = dims(&t.dims)?;
+        let len = size(&shape)?;
+        match t.dtype {
+            1 => {
+                let v = if t.raw.is_empty() {
+                    t.floats.clone()
+                } else {
+                    ensure!(t.raw.len() == len * 4, "bad float data");
+                    t.raw
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|&p| f32::from_le_bytes(p))
+                        .collect()
+                };
+                ensure!(v.len() == len, "bad float count");
+                let id = self.buffer(v);
+                self.values.insert(
+                    key.to_owned(),
+                    Data {
+                        id,
+                        shape,
+                        nhwc: false,
+                    },
+                );
+            }
+            7 => {
+                let v = if t.raw.is_empty() {
+                    t.ints.clone()
+                } else {
+                    ensure!(t.raw.len() == len * 8, "bad int64 data");
+                    t.raw
+                        .as_chunks::<8>()
+                        .0
+                        .iter()
+                        .map(|&p| i64::from_le_bytes(p))
+                        .collect()
+                };
+                ensure!(v.len() == len, "bad int64 count");
+                self.ints.insert(key.to_owned(), v);
+            }
+            other => bail!("unsupported initializer type {other}"),
+        }
+        Ok(())
+    }
+    fn buffer(&mut self, v: Vec<f32>) -> usize {
+        let id = self.plan.slots.len();
+        self.plan.slots.push(Slot {
+            size: v.len(),
+            initial: Some(v),
+        });
+        id
+    }
+    fn static_data(&self, id: usize) -> Result<&[f32]> {
+        self.plan.slots[id]
+            .initial
+            .as_deref()
+            .context("expected constant")
+    }
+    fn alloc(&mut self, shape: Dims, nhwc: bool) -> Result<Data> {
+        let id = self.plan.slots.len();
+        self.plan.slots.push(Slot {
+            size: size(&shape)?,
+            initial: None,
+        });
+        Ok(Data { id, shape, nhwc })
+    }
+    fn emit(&mut self, d: &Data, src: Vec<usize>, op: Op) {
+        self.plan.steps.push(Step {
+            op,
+            src,
+            dst: d.id,
+            len: self.plan.slots[d.id].size,
+        });
+    }
+    fn permute(&mut self, x: Data, p: &[usize]) -> Result<Data> {
+        let mut sorted = p.to_vec();
+        sorted.sort_unstable();
+        ensure!(
+            sorted == (0..x.shape.len()).collect::<Dims>(),
+            "invalid permutation"
+        );
+        let s = strides(&x.shape);
+        let shape: Dims = p.iter().map(|&i| x.shape[i]).collect();
+        let d = self.alloc(shape.clone(), false)?;
+        self.emit(
+            &d,
+            vec![x.id],
+            Op::Permute {
+                shape,
+                strides: p.iter().map(|&i| s[i]).collect(),
+            },
+        );
+        Ok(d)
+    }
+    fn standard(&mut self, mut x: Data) -> Result<Data> {
+        if !x.nhwc {
+            return Ok(x);
+        }
+        x.shape = channels_last(&x.shape)?.to_vec();
+        self.permute(x, &[0, 3, 1, 2])
+    }
+    fn nhwc(&mut self, x: Data) -> Result<Data> {
+        if x.nhwc {
+            return Ok(x);
+        }
+        let shape = x.shape.clone();
+        let mut y = self.permute(x, &[0, 2, 3, 1])?;
+        y.shape = shape;
+        y.nhwc = true;
+        Ok(y)
+    }
+    fn lower(&mut self, n: &Node, fused: Option<&String>) -> Result<()> {
+        let name = fused.unwrap_or(&n.output[0]).clone();
+        if n.op == "Constant" {
+            return self.constant(
+                &name,
+                n.attr("value")
+                    .and_then(|a| a.t.as_ref())
+                    .context("expected tensor constant")?,
+            );
+        }
+        if self.ints.contains_key(n.arg(0)?) {
+            let a = self.integers(n.arg(0)?)?;
+            let b = self.integers(n.arg(1)?)?;
+            ensure!(
+                a.len() == b.len() || a.len() == 1 || b.len() == 1,
+                "integer broadcast"
+            );
+            let v = (0..a.len().max(b.len()))
+                .map(|i| {
+                    let (a, b) = (a[i % a.len()], b[i % b.len()]);
+                    match n.op.as_str() {
+                        "Add" => a.checked_add(b),
+                        "Sub" => a.checked_sub(b),
+                        "Div" => a.checked_div(b),
+                        "Mul" => a.checked_mul(b),
+                        _ => None,
+                    }
+                    .context("unsupported integer operation")
+                })
+                .collect::<Result<_>>()?;
+            self.ints.insert(name, v);
+            return Ok(());
+        }
+        let x = self.get(n.arg(0)?)?;
+        let d = match n.op.as_str() {
+            "Conv" | "ConvTranspose" | "MaxPool" => self.spatial(n, x, fused.is_some())?,
+            "Resize" => {
+                let x = self.nhwc(x)?;
+                let input = channels_last(&x.shape)?;
+                ensure!(
+                    n.string("mode", b"nearest") == b"nearest"
+                        && n.string("coordinate_transformation_mode", b"half_pixel")
+                            == b"asymmetric"
+                        && n.string("nearest_mode", b"round_prefer_floor") == b"floor"
+                        && n.attr("axes").is_none(),
+                    "requires asymmetric floor nearest resize"
+                );
+                let s = self.static_data(self.get(n.arg(2)?)?.id)?;
+                ensure!(
+                    s.len() == 4
+                        && s[..2] == [1., 1.]
+                        && s.iter()
+                            .all(|v| v.fract() == 0. && *v >= 1. && *v <= 65536.),
+                    "expected integer scales"
+                );
+                let scale = [s[2] as usize, s[3] as usize];
+                let [b, h, w, c] = input;
+                let d = self.alloc(vec![b, c, h * scale[0], w * scale[1]], true)?;
+                self.emit(&d, vec![x.id], Op::Resize { input, scale });
+                d
+            }
+            "Concat" | "Split" | "Slice" => return self.copy(n, x),
+            "Identity" => x,
+            "Relu" | "Sigmoid" => {
+                let d = self.alloc(x.shape, x.nhwc)?;
+                self.emit(
+                    &d,
+                    vec![x.id],
+                    Op::Unary(if n.op == "Relu" {
+                        Activation::Relu
+                    } else {
+                        Activation::Sigmoid
+                    }),
+                );
+                d
+            }
+            "Add" | "Sub" | "Mul" | "Div" => {
+                let y = self.get(n.arg(1)?)?;
+                let same = x.nhwc && y.nhwc && x.shape == y.shape;
+                let (x, y) = if same {
+                    (x, y)
+                } else {
+                    (self.standard(x)?, self.standard(y)?)
+                };
+                let rank = x.shape.len().max(y.shape.len());
+                let pad = |s: Dims| {
+                    let mut p = vec![1; rank - s.len()];
+                    p.extend(s);
+                    p
+                };
+                let (a, b) = (pad(x.shape), pad(y.shape));
+                let shape: Dims = a.iter().zip(&b).map(|(&a, &b)| a.max(b)).collect();
+                let broadcast = |s: &Dims| -> Result<Dims> {
+                    let mut v = strides(s);
+                    for i in 0..rank {
+                        if s[i] == 1 {
+                            v[i] = 0
+                        } else {
+                            ensure!(s[i] == shape[i], "invalid broadcast")
+                        }
+                    }
+                    Ok(v)
+                };
+                let (sa, sb) = (broadcast(&a)?, broadcast(&b)?);
+                let d = self.alloc(shape.clone(), same)?;
+                let kind = match n.op.as_str() {
+                    "Add" => Binary::Add,
+                    "Sub" => Binary::Sub,
+                    "Mul" => Binary::Mul,
+                    _ => Binary::Div,
+                };
+                self.emit(
+                    &d,
+                    vec![x.id, y.id],
+                    Op::Binary {
+                        kind,
+                        shape,
+                        a: sa,
+                        b: sb,
+                    },
+                );
+                d
+            }
+            "GlobalAveragePool" => {
+                let mut x = self.standard(x)?;
+                ensure!(x.shape.len() >= 3, "expected spatial dimensions");
+                let spatial = x.shape[2..].iter().product();
+                x.shape[2..].fill(1);
+                let d = self.alloc(x.shape, false)?;
+                self.emit(&d, vec![x.id], Op::GlobalAveragePool { spatial });
+                d
+            }
+            "BatchNormalization" => {
+                ensure!(
+                    n.int("training_mode", 0) == 0,
+                    "training mode is unsupported"
+                );
+                let x = self.nhwc(x)?;
+                let input = channels_last(&x.shape)?;
+                let c = input[3];
+                let param = |i| -> Result<&[f32]> {
+                    let p = self.get(n.arg(i)?)?;
+                    ensure!(p.shape == [c], "expected one value per channel");
+                    self.static_data(p.id)
+                };
+                let (scale, bias, mean, var) = (param(1)?, param(2)?, param(3)?, param(4)?);
+                let eps = n.attr("epsilon").map_or(1e-5, |a| a.f);
+                let a: Vec<_> = (0..c).map(|i| scale[i] / (var[i] + eps).sqrt()).collect();
+                let b = (0..c).map(|i| bias[i] - mean[i] * a[i]).collect();
+                let weights = self.buffer(a);
+                let bias = self.buffer(b);
+                let d = self.alloc(x.shape, true)?;
+                self.emit(
+                    &d,
+                    vec![x.id, weights, bias],
+                    Op::Conv(Conv {
+                        input,
+                        output: input,
+                        kernel: [1, 1],
+                        stride: [1, 1],
+                        pad: [0, 0],
+                        groups: c,
+                        activation: Activation::Identity,
+                    }),
+                );
+                d
+            }
+            "MatMul" | "Gemm" => {
+                let gemm = n.op == "Gemm";
+                let mut x = self.standard(x)?;
+                let mut y = self.standard(self.get(n.arg(1)?)?)?;
+                if gemm {
+                    ensure!(
+                        x.shape.len() == 2
+                            && y.shape.len() == 2
+                            && ["alpha", "beta"]
+                                .iter()
+                                .all(|k| n.attr(k).is_none_or(|a| a.f == 1.)),
+                        "Gemm requires rank two and unit alpha/beta"
+                    );
+                    if n.int("transA", 0) != 0 {
+                        x = self.permute(x, &[1, 0])?;
+                    }
+                    if n.int("transB", 0) != 0 {
+                        y = self.permute(y, &[1, 0])?;
+                    }
+                }
+                let mut s = x.shape;
+                let r = s.len();
+                ensure!(
+                    r >= 2
+                        && r == y.shape.len()
+                        && s[..r - 2] == y.shape[..r - 2]
+                        && s[r - 1] == y.shape[r - 2],
+                    "expected matching MatMul batch dimensions"
+                );
+                let (m, k, cols) = (s[r - 2], s[r - 1], y.shape[r - 1]);
+                s[r - 1] = cols;
+                let d = self.alloc(s, false)?;
+                self.emit(&d, vec![x.id, y.id], Op::MatMul { m, k, n: cols });
+                if gemm && n.input.len() > 2 && !n.input[2].is_empty() {
+                    let bias = self.get(n.arg(2)?)?;
+                    ensure!(
+                        bias.shape == [cols] || bias.shape == [1, cols],
+                        "Gemm requires row bias"
+                    );
+                    let out = self.alloc(d.shape.clone(), false)?;
+                    self.emit(
+                        &out,
+                        vec![d.id, bias.id],
+                        Op::Binary {
+                            kind: Binary::Add,
+                            shape: d.shape,
+                            a: vec![cols, 1],
+                            b: vec![0, 1],
+                        },
+                    );
+                    out
+                } else {
+                    d
+                }
+            }
+            "Transpose" => {
+                let x = self.standard(x)?;
+                let p = n
+                    .attr("perm")
+                    .map_or_else(|| Ok((0..x.shape.len()).rev().collect()), |a| dims(&a.ints))?;
+                self.permute(x, &p)?
+            }
+            "Softmax" => {
+                let i = axis(n.int("axis", -1), x.shape.len())?;
+                let axis = x.shape[i];
+                // A channel reduction is contiguous in the convolution layout.
+                let x = if i == 1 && x.shape.len() == 4 {
+                    self.nhwc(x)?
+                } else {
+                    self.standard(x)?
+                };
+                let inner = if x.nhwc {
+                    1
+                } else {
+                    x.shape[i + 1..].iter().product()
+                };
+                let d = self.alloc(x.shape, x.nhwc)?;
+                self.emit(&d, vec![x.id], Op::Softmax { axis, inner });
+                d
+            }
+            "Reshape" | "Flatten" => {
+                let mut x = self.standard(x)?;
+                let len = size(&x.shape)?;
+                let mut s = vec![];
+                if n.op == "Flatten" {
+                    let a = n.int("axis", 1);
+                    let i = if a == x.shape.len() as i64 {
+                        x.shape.len()
+                    } else {
+                        axis(a, x.shape.len())?
+                    };
+                    s = vec![x.shape[..i].iter().product(), x.shape[i..].iter().product()];
+                } else {
+                    let mut infer = None;
+                    for (i, &v) in self.integers(n.arg(1)?)?.iter().enumerate() {
+                        s.push(match v {
+                            -1 => {
+                                ensure!(infer.replace(i).is_none(), "multiple inferred dimensions");
+                                1
+                            }
+                            0 if n.int("allowzero", 0) == 0 => {
+                                *x.shape.get(i).context("invalid zero dimension")?
+                            }
+                            _ => usize::try_from(v)?,
+                        })
+                    }
+                    if let Some(i) = infer {
+                        s[i] = len / size(&s)?;
+                    }
+                }
+                ensure!(size(&s)? == len, "reshape size mismatch");
+                x.shape = s;
+                x
+            }
+            _ => bail!("unsupported operator {}", n.op),
+        };
+        self.values.insert(name, d);
+        Ok(())
+    }
+    fn copy(&mut self, n: &Node, mut x: Data) -> Result<()> {
+        let rank = x.shape.len();
+        let mut start = 0;
+        let mut stop = 0;
+        let ax = if n.op == "Slice" {
+            let arg = |i| self.integers(n.arg(i)?);
+            let one = |i| -> Result<i64> {
+                let v = arg(i)?;
+                ensure!(v.len() == 1, "only one sliced axis supported");
+                Ok(v[0])
+            };
+            ensure!(
+                n.input.len() < 5 || n.input[4].is_empty() || one(4)? == 1,
+                "unsupported slice step"
+            );
+            let a = axis(
+                if n.input.len() > 3 && !n.input[3].is_empty() {
+                    one(3)?
+                } else {
+                    0
+                },
+                rank,
+            )?;
+            let len = x.shape[a] as i64;
+            let bound = |i: i64| if i < 0 { (i + len).max(0) } else { i.min(len) } as usize;
+            start = bound(one(1)?);
+            stop = bound(one(2)?);
+            ensure!(start < stop, "empty slice");
+            a
+        } else {
+            axis(n.int("axis", 0), rank)?
+        };
+        let concat = n.op == "Concat";
+        let mut inputs = if concat {
+            n.input
+                .iter()
+                .map(|k| self.get(k))
+                .collect::<Result<Vec<_>>>()?
+        } else {
+            vec![x.clone()]
+        };
+        if inputs.iter().any(|d| d.nhwc != x.nhwc) {
+            for d in &mut inputs {
+                *d = self.standard(d.clone())?;
+            }
+            x = inputs[0].clone();
+        }
+        let lengths = match n.op.as_str() {
+            "Concat" => {
+                for d in &inputs {
+                    ensure!(
+                        d.shape.len() == rank
+                            && (0..rank).all(|i| i == ax || d.shape[i] == x.shape[i]),
+                        "incompatible concat shapes"
+                    )
+                }
+                inputs.iter().map(|d| d.shape[ax]).collect::<Dims>()
+            }
+            "Slice" => vec![stop - start],
+            _ => {
+                let lengths = if n.input.len() > 1 && !n.input[1].is_empty() {
+                    dims(self.integers(n.arg(1)?)?)?
+                } else if let Some(count) = n.attr("num_outputs") {
+                    let parts = n.output.len();
+                    ensure!(count.i == parts as i64, "Split output count mismatch");
+                    let width = x.shape[ax].div_ceil(parts);
+                    let mut lengths = vec![width; parts];
+                    lengths[parts - 1] = x.shape[ax].saturating_sub(width * (parts - 1));
+                    lengths
+                } else {
+                    vec![x.shape[ax] / n.output.len(); n.output.len()]
+                };
+                ensure!(
+                    lengths.len() == n.output.len()
+                        && lengths.iter().all(|&l| l > 0 && l <= x.shape[ax])
+                        && lengths.iter().sum::<usize>() == x.shape[ax],
+                    "bad split"
+                );
+                lengths
+            }
+        };
+        let (s, a) = if x.nhwc {
+            (channels_last(&x.shape)?.to_vec(), [0, 3, 1, 2][ax])
+        } else {
+            (x.shape.clone(), ax)
+        };
+        let rows = s[..a].iter().product();
+        let inner: usize = s[a + 1..].iter().product();
+        let mut combined = x.clone();
+        if concat {
+            let mut shape = x.shape.clone();
+            shape[ax] = lengths.iter().sum();
+            combined = self.alloc(shape, x.nhwc)?;
+            self.values.insert(n.output[0].clone(), combined.clone());
+        }
+        let pitch = combined.shape[ax] * inner;
+        let mut offset = start * inner;
+        for (i, len) in lengths.into_iter().enumerate() {
+            let width = len * inner;
+            if concat {
+                self.emit(
+                    &combined,
+                    vec![inputs[i].id],
+                    Op::Copy {
+                        rows,
+                        width,
+                        from: 0,
+                        to: offset,
+                        src_pitch: width,
+                        dst_pitch: pitch,
+                    },
+                );
+            } else {
+                let mut shape = x.shape.clone();
+                shape[ax] = len;
+                let d = self.alloc(shape, x.nhwc)?;
+                self.emit(
+                    &d,
+                    vec![x.id],
+                    Op::Copy {
+                        rows,
+                        width,
+                        from: offset,
+                        to: 0,
+                        src_pitch: pitch,
+                        dst_pitch: width,
+                    },
+                );
+                self.values.insert(n.output[i].clone(), d);
+            }
+            offset += width;
+        }
+        Ok(())
+    }
+
+    fn spatial(&mut self, n: &Node, x: Data, fuse: bool) -> Result<Data> {
+        let x = self.nhwc(x)?;
+        let input = channels_last(&x.shape)?;
+        let [b, h, w, c] = input;
+        ensure!(
+            n.string("auto_pad", b"NOTSET") == b"NOTSET"
+                && n.list("dilations", &[1, 1]) == [1, 1]
+                && n.int("ceil_mode", 0) == 0,
+            "unsupported padding, dilation or ceil mode"
+        );
+        let stride: [usize; 2] = dims(&n.list("strides", &[1, 1]))?
+            .try_into()
+            .ok()
+            .context("expected two strides")?;
+        let [pt, pl, pb, pr] = four(&dims(&n.list("pads", &[0; 4]))?)?;
+        let pad = [pt, pl];
+        let pool = n.op == "MaxPool";
+        let trans = n.op == "ConvTranspose";
+        let groups = usize::try_from(n.int("group", 1))?;
+        ensure!(
+            groups > 0
+                && c % groups == 0
+                && stride.iter().all(|&s| s > 0 && s <= 65536)
+                && [pt, pl, pb, pr].iter().all(|&v| v <= 65536),
+            "invalid convolution attributes"
+        );
+        let (oc, kh, kw, weight) = if pool {
+            let kernel = dims(&n.list("kernel_shape", &[]))?;
+            ensure!(kernel.len() == 2, "expected two kernel dimensions");
+            (c, kernel[0], kernel[1], 0)
+        } else {
+            let wt = self.get(n.arg(1)?)?;
+            let [co, ci, kh, kw] = four(&wt.shape)?;
+            ensure!(
+                n.list("kernel_shape", &[kh as i64, kw as i64]) == [kh as i64, kw as i64],
+                "weight shape mismatch"
+            );
+            if trans {
+                ensure!(
+                    groups == 1
+                        && co == c
+                        && [kh, kw] == stride
+                        && [pt, pl, pb, pr] == [0; 4]
+                        && n.list("output_padding", &[0, 0]) == [0, 0]
+                        && n.attr("output_shape").is_none(),
+                    "requires non-overlapping ConvTranspose"
+                );
+                (ci, kh, kw, wt.id)
+            } else {
+                ensure!(ci == c / groups && co % groups == 0, "channel mismatch");
+                (co, kh, kw, wt.id)
+            }
+        };
+        ensure!(
+            kh > 0 && kw > 0 && kh <= 65536 && kw <= 65536,
+            "invalid kernel"
+        );
+        let (oh, ow) = if trans {
+            (h * kh, w * kw)
+        } else {
+            ensure!(h + pt + pb >= kh && w + pl + pr >= kw, "kernel too large");
+            (
+                (h + pt + pb - kh) / stride[0] + 1,
+                (w + pl + pr - kw) / stride[1] + 1,
+            )
+        };
+        let shape = vec![b, oc, oh, ow];
+        let output = channels_last(&shape)?;
+        let kernel = [kh, kw];
+        if pool {
+            let d = self.alloc(shape, true)?;
+            self.emit(
+                &d,
+                vec![x.id],
+                Op::MaxPool {
+                    input,
+                    output,
+                    kernel,
+                    stride,
+                    pad,
+                },
+            );
+            return Ok(d);
+        }
+        let bias = if n.input.len() > 2 && !n.input[2].is_empty() {
+            let bias = self.get(n.arg(2)?)?;
+            ensure!(bias.shape == [oc], "invalid bias shape");
+            self.static_data(bias.id)?.to_vec()
+        } else {
+            vec![0.; oc]
+        };
+        let weights = self.static_data(weight)?;
+        let ic = c / groups;
+        let mut packed = vec![0.; weights.len()];
+        for q in 0..kh * kw {
+            for i in 0..ic {
+                for o in 0..oc {
+                    let dst = if trans {
+                        (i * kh * kw + q) * oc + o
+                    } else {
+                        (q * ic + i) * oc + o
+                    };
+                    let src = if trans { i * oc + o } else { o * ic + i };
+                    packed[dst] = weights[src * kh * kw + q];
+                }
+            }
+        }
+        let w_id = self.buffer(packed);
+        let b_id = self.buffer(if trans { bias.repeat(kh * kw) } else { bias });
+        let activation = if fuse {
+            Activation::Silu
+        } else {
+            Activation::Identity
+        };
+        let mut conv = Conv {
+            input,
+            output,
+            kernel,
+            stride,
+            pad,
+            groups,
+            activation,
+        };
+        if trans {
+            // A stride-sized kernel writes disjoint tiles. Compute all tile
+            // values in a pointwise convolution, then interleave their rows.
+            size(&shape)?;
+            conv.kernel = [1, 1];
+            conv.stride = [1, 1];
+            conv.output = [b, h, w, kh * kw * oc];
+            let t = self.alloc(vec![b, h, w, kh, kw, oc], false)?;
+            self.emit(&t, vec![x.id, w_id, b_id], Op::Conv(conv));
+            let mut d = self.permute(t, &[0, 1, 3, 2, 4, 5])?;
+            d.shape = shape;
+            d.nhwc = true;
+            Ok(d)
+        } else {
+            let d = self.alloc(shape, true)?;
+            self.emit(&d, vec![x.id, w_id, b_id], Op::Conv(conv));
+            Ok(d)
+        }
+    }
+}
