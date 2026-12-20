@@ -74,22 +74,25 @@ pub(super) fn generate(s: &Step) -> (String, [u32; 2]) {
     let mut count = s.len;
     let mut types = vec!["f32"; s.src.len() + 1];
     let body = match &s.op {
-        // Prefetch eight independent reads on long, strided reductions.
+        // Prefetch independent reads on long, strided reductions.
         // Preserve the accumulation order across the tail as well.
         Op::Reduce {
             kind: Reduction::Mean,
             width,
             inner,
         } if *width >= 128 && *inner >= 64 => {
-            let bound = width / 8 * 8;
+            // Few output channels leave too little independent work to
+            // hide the latency of strided reads. Fetch larger strips.
+            let strip = if count <= 16384 { 32 } else { 8 };
+            let bound = width / strip * strip;
             let mut body = format!(
                 "let base=(i/{inner}u)*{width}u*{inner}u+i%{inner}u;var acc=0.0;
-              for(var j=0u;j<{bound}u;j+=8u){{"
+              for(var j=0u;j<{bound}u;j+={strip}u){{"
             );
-            for q in 0..8 {
+            for q in 0..strip {
                 write!(body, "let x{q}=a[base+(j+{q}u)*{inner}u];").unwrap();
             }
-            for q in 0..8 {
+            for q in 0..strip {
                 write!(body, "acc+=x{q};").unwrap();
             }
             body.push('}');

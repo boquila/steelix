@@ -657,6 +657,50 @@ fn ranked_gather_on_wgpu() {
     run_ranked_gather(crate::gpu::Wgpu);
 }
 
+#[cfg(feature = "wgpu")]
+#[test]
+#[ignore = "requires a WGPU adapter"]
+fn pointwise_tiles_and_strided_mean_on_wgpu() {
+    // Both output dimensions end in partial tiles. The reduction also
+    // has a tail and each image starts at a different row in its tile.
+    let (b, k, n, area) = (2usize, 512usize, 76usize, 135usize);
+    let mut weights = vec![0.; n * k];
+    let input: Vec<_> = (0..b * k * area).map(|i| (i % 29) as f32 - 15.).collect();
+    let channel = |c: usize| (c * 7 + 1) % k;
+    for c in 0..n {
+        weights[c * k + channel(c)] = (1 + c % 5) as f32;
+    }
+    let graph = model(
+        &[b as i64, k as i64, 9, 15],
+        vec![
+            node("Conv", &["x", "w"], &["map"]),
+            node("GlobalAveragePool", &["map"], &["mean"]),
+        ],
+        vec![floats("w", &[n as i64, k as i64, 1, 1], &weights)],
+        &["map", "mean"],
+    );
+    let mut session = Session::builder()
+        .with_backend(crate::gpu::Wgpu)
+        .commit_from_memory(&graph)
+        .unwrap();
+    let out = session
+        .run(inputs![
+            TensorRef::from_slice([b, k, 9, 15], &input).unwrap()
+        ])
+        .unwrap();
+    for i in 0..b * n {
+        let c = i % n;
+        let mut sum = 0.;
+        let start = (i / n * k + channel(c)) * area;
+        for j in 0..area {
+            let expected = input[start + j] * (1 + c % 5) as f32;
+            assert_eq!(out[0].as_slice()[i * area + j], expected);
+            sum += expected;
+        }
+        assert!((out[1].as_slice()[i] - sum / area as f32).abs() < 1e-5);
+    }
+}
+
 #[test]
 fn independent_samples_reuse_singleton_export() {
     let graph = model(
@@ -929,7 +973,7 @@ fn rotary_on_wgpu() {
     run_rotary(|| crate::gpu::Wgpu);
 }
 
-#[cfg(feature = "wgpu")]
+#[cfg(any(target_arch = "x86_64", feature = "wgpu"))]
 fn head_graph(t: usize, post: bool, outputs: &[&str]) -> Vec<u8> {
     let mut transpose = node("Transpose", &["k"], &["kt"]);
     transpose.attrs.push(Attr {
@@ -962,9 +1006,9 @@ fn head_graph(t: usize, post: bool, outputs: &[&str]) -> Vec<u8> {
     )
 }
 
-#[cfg(feature = "wgpu")]
+#[cfg(any(target_arch = "x86_64", feature = "wgpu"))]
 #[test]
-fn gpu_attention_respects_scales_and_observed_scores() {
+fn attention64_respects_scales_and_observed_scores() {
     use crate::backend::Op;
     for (t, post, visible, expected) in [
         (127, true, None, None),
@@ -981,7 +1025,7 @@ fn gpu_attention_respects_scales_and_observed_scores() {
         outputs.extend(visible);
         let graph = head_graph(t, post, &outputs);
         let (mut plan, _, _) = crate::import::load_batch(graph.as_slice(), None, None).unwrap();
-        crate::gpu::attention::fuse(&mut plan);
+        crate::backend::attention::fuse(&mut plan);
         let found = plan.steps.iter().find_map(|s| match s.op {
             Op::Attention64 { tokens, scale } if tokens == t => Some(scale),
             _ => None,
@@ -990,10 +1034,8 @@ fn gpu_attention_respects_scales_and_observed_scores() {
     }
 }
 
-#[cfg(feature = "wgpu")]
-#[test]
-#[ignore = "requires a WGPU adapter"]
-fn gpu_attention_matches_unfused_heads() {
+#[cfg(any(target_arch = "x86_64", feature = "wgpu"))]
+fn run_attention64<B: Backend + 'static>(backend: impl Fn() -> B, exact: bool) {
     for (t, post) in [(128, false), (201, true), (257, false), (320, true)] {
         let data: Vec<_> = (0..2 * 3 * t * 64)
             .map(|i| ((i * 43 + i / 79) % 113) as f32 / 47. - 1.)
@@ -1001,7 +1043,7 @@ fn gpu_attention_matches_unfused_heads() {
         let run = |outputs: &[&str]| {
             let graph = head_graph(t, post, outputs);
             let mut session = Session::builder()
-                .with_backend(crate::gpu::Wgpu)
+                .with_backend(backend())
                 .commit_from_memory(&graph)
                 .unwrap();
             let out = session
@@ -1017,11 +1059,30 @@ fn gpu_attention_matches_unfused_heads() {
         assert_eq!(actual.len(), 2 * t * 64);
         for (i, (a, b)) in actual.iter().zip(&expected).enumerate() {
             assert!(
-                (a - b).abs() < 1e-5,
+                if exact {
+                    a.to_bits() == b.to_bits()
+                } else {
+                    (a - b).abs() < 1e-5
+                },
                 "length {t}, index {i}: {a} versus {b}"
             );
         }
     }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn cpu_attention64_matches_unfused_heads_bitwise() {
+    if is_x86_feature_detected!("avx512f") {
+        run_attention64(Cpu::default, true);
+    }
+}
+
+#[cfg(feature = "wgpu")]
+#[test]
+#[ignore = "requires a WGPU adapter"]
+fn gpu_attention_matches_unfused_heads() {
+    run_attention64(|| crate::gpu::Wgpu, false);
 }
 
 #[test]

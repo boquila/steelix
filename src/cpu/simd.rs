@@ -487,6 +487,7 @@ pub(super) fn matmul(m: usize, k: usize, n: usize, x: &[f32], y: &[f32], dst: &m
         })
 }
 #[target_feature(enable = "avx512f")]
+#[inline]
 unsafe fn product<const ROWS: usize, const V: usize>(
     k: usize,
     n: usize,
@@ -494,10 +495,28 @@ unsafe fn product<const ROWS: usize, const V: usize>(
     b: &[f32],
     out: &mut [f32],
 ) {
-    // SAFETY: matmul supplies ROWS complete rows, and V=2 only for whole pairs of vectors.
+    // SAFETY: callers supply ROWS complete rows, and V=2 only for whole pairs of vectors.
+    unsafe { product_columns::<ROWS, V>(k, n, 0..n, a, b, out) }
+}
+
+#[target_feature(enable = "avx512f")]
+unsafe fn product_columns<const ROWS: usize, const V: usize>(
+    k: usize,
+    n: usize,
+    columns: std::ops::Range<usize>,
+    a: &[f32],
+    b: &[f32],
+    out: &mut [f32],
+) {
+    // SAFETY: the column range lies within each row. Paired vectors
+    // cover full 32-column panels. A single vector masks partial panels.
     unsafe {
-        for j in (0..n).step_by(V * 16) {
-            let mask = ((1u32 << (n - j).min(16)) - 1) as u16;
+        for j in columns.step_by(V * 16) {
+            let mask = if V == 2 {
+                u16::MAX
+            } else {
+                ((1u32 << (n - j).min(16)) - 1) as u16
+            };
             let mut acc = [[_mm512_setzero_ps(); V]; ROWS];
             for t in 0..k {
                 let w: [_; V] = std::array::from_fn(|v| {
@@ -740,6 +759,57 @@ unsafe fn softmax_row(axis: usize, input: &[f32], out: &mut [f32]) {
             *v *= scale;
         }
     }
+}
+
+// K is already [64, tokens]. Keep only eight rows of scores and probabilities
+// per worker. The two products and softmax use the same order as separate ops.
+#[target_feature(enable = "avx512f")]
+pub(super) fn attention64(
+    tokens: usize,
+    q: &[f32],
+    k: &[f32],
+    v: &[f32],
+    scale: f32,
+    dst: &mut [f32],
+) {
+    assert!((128..=320).contains(&tokens));
+    let stride = tokens * 64;
+    assert!(dst.len().is_multiple_of(stride) && [q, k, v].iter().all(|x| x.len() >= dst.len()));
+    dst.par_chunks_exact_mut(stride)
+        .enumerate()
+        .for_each(|(head, out)| {
+            let start = head * stride;
+            let keys = &k[start..start + stride];
+            let vals = &v[start..start + stride];
+            let mut raw = [0.; 8 * 320];
+            let mut scores = [0.; 8 * 320];
+            for row in (0..tokens).step_by(8) {
+                // Only this worker owns the head. Overlap the last tile
+                // with its predecessor to keep every load within the head.
+                let offset = row.min(tokens - 8) * 64;
+                let queries = &q[start + offset..][..8 * 64];
+                let raw = &mut raw[..8 * tokens];
+                // SAFETY: each tile has eight whole rows. Single vectors
+                // mask the key tail. Values have 64 columns, two full pairs.
+                unsafe {
+                    let full = tokens / 32 * 32;
+                    product_columns::<8, 2>(64, tokens, 0..full, queries, keys, raw);
+                    product_columns::<8, 1>(64, tokens, full..tokens, queries, keys, raw);
+                    if scale != 1. {
+                        for x in raw.iter_mut() {
+                            *x *= scale;
+                        }
+                    }
+                    for (input, output) in raw
+                        .chunks_exact(tokens)
+                        .zip(scores.chunks_exact_mut(tokens))
+                    {
+                        softmax_row(tokens, input, output);
+                    }
+                    product::<8, 2>(tokens, 64, &scores, vals, &mut out[offset..][..8 * 64]);
+                }
+            }
+        });
 }
 
 // Eight query rows fit in L1. Compute one head per task and keep the

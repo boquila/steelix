@@ -1,8 +1,7 @@
 use super::{Activation, Conv};
 use std::fmt::Write;
 
-// Each workgroup produces a 32 x 64 tile (64 x 64 for maximum reduction).
-// Stage 16 columns of A and
+// Compute 64 output channels per workgroup. Stage 16 columns of A and
 // 16 rows of B in shared memory, prefetching the next pair into registers.
 // Clamp the last partial tile within its own matrix so every invocation
 // reaches both barriers, then skip stores for rows outside that matrix.
@@ -19,7 +18,18 @@ pub(super) fn tiled(
     }
     let cols = n / 4;
     let depth = k / 4;
-    let height = if maximum { 16 } else { 8 };
+    // Deep pointwise layers on small feature maps can launch too few
+    // workgroups to keep the device busy. Halve the output rows per group.
+    let height = if maximum {
+        16
+    } else if conv.is_some_and(|c| c.kernel == [1, 1])
+        && k >= 512
+        && m.div_ceil(32) * n.div_ceil(64) <= 128
+    {
+        4
+    } else {
+        8
+    };
     let tile = height * 4;
     let lanes = height * 16;
     let blocks = m.div_ceil(tile);
@@ -81,15 +91,14 @@ pub(super) fn tiled(
     };
     let swizzle = n >= 4096 && gy > 1;
     let order = if swizzle { "id.yxz" } else { "id" };
-    let (second_load, second_store, prefetch) = if maximum {
-        (String::new(), "", String::new())
-    } else {
-        (
-            format!("var cv=b[wbase+8u*{cols}u];"),
-            "right[t+128u]=cv;",
-            format!("cv=b[wbase+(4u*pn+8u)*{cols}u];"),
-        )
-    };
+    let mut extra_load = String::new();
+    let mut extra_store = String::new();
+    let mut prefetch = String::new();
+    for row in (height..16).step_by(height) {
+        write!(extra_load, "var v{row}=b[wbase+{row}u*{cols}u];").unwrap();
+        write!(extra_store, "right[t+{}u]=v{row};", row * 16).unwrap();
+        write!(prefetch, "v{row}=b[wbase+(4u*pn+{row}u)*{cols}u];").unwrap();
+    }
     let mut code = format!("
             @group(0) @binding(0) var<storage,read> a:array<vec4<f32>>;
             @group(0) @binding(1) var<storage,read> b:array<vec4<f32>>;
@@ -109,18 +118,18 @@ pub(super) fn tiled(
                 let wbase=(batch*{k}u+l.y)*{cols}u+j;
                 var av=load(row,t%4u);
                 var bv=b[wbase];
-                {second_load}
+                {extra_load}
                 for(var p=0u;p<{depth}u;p+=4u){{
                     left[t]=av;
                     right[t]=bv;
-                    {second_store}
+                    {extra_store}
                     let pn=min(p+4u,{depth}u-4u);
                     av=load(row,t%4u+pn);
                     bv=b[wbase+4u*pn*{cols}u];
                     {prefetch}
                     workgroupBarrier();");
     // Unroll the 16 products in input order. Each lane accumulates
-    // four adjacent columns in four rows spaced eight rows apart.
+    // four adjacent columns in each of four rows.
     for i in 0..4 {
         for r in 0..4 {
             write!(code, "let x{i}_{r}=left[l.y*4u+{}u];", r * tile + i).unwrap();
@@ -154,7 +163,7 @@ pub(super) fn tiled(
             write!(
                 code,
                 "let r{r}=start+l.y+{}u;if(r{r}<{m}u){{dst[(batch*{m}u+r{r})*{cols}u+j]=z{r};}}",
-                r * 8
+                r * height
             )
             .unwrap();
         }

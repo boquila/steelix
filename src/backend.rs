@@ -3,6 +3,8 @@
 use crate::{Result, value::Tensor};
 
 #[cfg(any(target_arch = "x86_64", feature = "wgpu"))]
+pub(crate) mod attention;
+#[cfg(any(target_arch = "x86_64", feature = "wgpu"))]
 pub(crate) mod rotary;
 
 /// A plan constructed and shape-checked by the ONNX importer. User-built
@@ -205,8 +207,8 @@ pub enum Op {
         period: usize,
         prefix: usize,
     },
-    /// Internal GPU kernel for softmax((Q @ transpose(K)) * scale) @ V.
-    #[cfg(feature = "wgpu")]
+    /// Internal kernel for softmax((Q @ transpose(K)) * scale) @ V.
+    #[cfg(any(target_arch = "x86_64", feature = "wgpu"))]
     #[doc(hidden)]
     #[non_exhaustive]
     Attention64 {

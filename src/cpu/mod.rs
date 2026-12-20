@@ -98,6 +98,7 @@ impl Backend for Cpu {
         if is_x86_feature_detected!("avx512f") {
             attention::fuse(&mut plan.0);
             rotary::fuse(&mut plan.0);
+            crate::backend::attention::fuse(&mut plan.0);
             post::fuse(&mut plan.0);
             fuse_residuals(&mut plan.0);
         }
@@ -653,7 +654,12 @@ pub(crate) fn execute<'a>(op: &Op, src: impl Fn(usize) -> &'a [f32], dst: &mut [
                 }
             });
         }
-        #[cfg(feature = "wgpu")]
+        #[cfg(target_arch = "x86_64")]
+        Op::Attention64 { tokens, scale } => {
+            // SAFETY: CPU compilation selects this only on AVX-512 hosts.
+            unsafe { simd::attention64(tokens, x, src(1), src(2), scale, dst) }
+        }
+        #[cfg(all(feature = "wgpu", not(target_arch = "x86_64")))]
         Op::Attention64 { .. } => unreachable!("only the WGPU backend fuses Attention64"),
         Op::Rotary {
             width,

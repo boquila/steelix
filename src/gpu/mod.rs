@@ -1,6 +1,6 @@
 //! Native WebGPU. Build all pipelines, bind groups and storage at load time.
 //! Submit one compute pass and one contiguous host readback per run.
-pub(crate) mod attention;
+mod attention;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 mod replay;
 mod shader;
@@ -38,7 +38,7 @@ impl Backend for Wgpu {
 
     fn compile_imported(&self, mut plan: ImportedPlan) -> Result<Box<dyn Executable>> {
         rotary::fuse(&mut plan.0);
-        attention::fuse(&mut plan.0);
+        crate::backend::attention::fuse(&mut plan.0);
         let plan = plan.finish();
         let (adapter, device, queue) = Self::open()?;
         #[cfg(any(target_os = "linux", target_os = "windows"))]
