@@ -24,4 +24,5 @@ Use **Steelix** as the short name and **Steelix runtime** as the full name.
 
 - Name each runtime's actual execution backend in tables, charts and summaries. For example, compare Steelix WGPU (Vulkan) with ONNX Runtime WebGPU. A GPU model alone does not identify the backend. Include the underlying graphics API only when verified.
 - For inference, backend or memory changes, rerun `python tools/benchmark_performance.py` and update `docs/performance-comparison.md`, the charts, CSV and raw JSON together. Report any missing hardware or counters.
+- Show throughput, model load time and time to first result up front. Include median, p95 and p99 latency, RAM, VRAM and allocations for each model, backend and batch size.
 - Keep timing, memory sampling and allocation counting in separate benchmark passes. Keep profiling logic out of runtime hot paths.

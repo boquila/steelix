@@ -7,6 +7,23 @@ from statistics import median
 
 RUNTIMES = {"steelix": "Steelix", "ort": "ONNX Runtime"}
 DEVICES = {"cpu": "CPU", "wgpu": "GPU"}
+MODELS = {
+    "yolo26n-seg": (
+        "YOLO26n-seg",
+        "Image segmentation",
+        "640 × 640 pixels",
+        "Images",
+        "inference",
+    ),
+    "dinov3-vits16": (
+        "DINOv3 ViT-S/16",
+        "Image embeddings",
+        "224 × 224 pixels",
+        "Images",
+        "dinov3-vits16",
+    ),
+    "perch-v2": ("Perch v2", "Bird audio", "5 seconds at 32 kHz", "Clips", "perch-v2"),
+}
 STEM = "performance-comparison"
 DASH = "—"
 
@@ -32,9 +49,10 @@ def trial_row(record):
     samples = r["latency_ns"]
     count = len(samples)
     row = {
-        "model": "yolo11n-seg",
+        "model": r["model"],
         "device": DEVICES[r["backend"]],
-        "backend": backend_name(r["runtime"], r["backend"], r["device"]),
+        "backend": backend_name(r["runtime"], r["backend"], r["device"])
+        + (" + CPU" if r["cpu_fallback_allowed"] else ""),
         "batch": r["batch"],
         "runtime": r["runtime"],
         "measurement": r["mode"],
@@ -45,7 +63,7 @@ def trial_row(record):
         row.update(
             load_ms=r["load_ns"] / 1e6,
             load_first_ms=r["load_first_ns"] / 1e6,
-            images_per_second=count * r["batch"] * 1e9 / r["elapsed_ns"],
+            samples_per_second=count * r["batch"] * 1e9 / r["elapsed_ns"],
             mean_ms=sum(samples) / count / 1e6,
             median_ms=median(samples) / 1e6,
             p95_ms=percentile(samples, 95) / 1e6,
@@ -91,7 +109,7 @@ def summarize(data, rows):
                 s = {
                     k: median(t[k] for t in timing)
                     for k in (
-                        "images_per_second",
+                        "samples_per_second",
                         "median_ms",
                         "mean_ms",
                         "p95_ms",
@@ -101,8 +119,8 @@ def summarize(data, rows):
                     )
                 }
                 s["range"] = [
-                    min(t["images_per_second"] for t in timing),
-                    max(t["images_per_second"] for t in timing),
+                    min(t["samples_per_second"] for t in timing),
+                    max(t["samples_per_second"] for t in timing),
                 ]
                 for k, field in [
                     ("ram", "peak_rss_bytes"),
@@ -129,12 +147,12 @@ def chart(groups, columns, title, caption, path, *, runtimes=("steelix", "ort"))
     colors = {"steelix": "#33DA72", "ort": "#5754A5"}
     ink = "#172633"
     muted = "#435568"
-    speed = columns[0][0] == "images_per_second"
+    speed = columns[0][0] == "samples_per_second"
     fig, grid = plt.subplots(
         1, len(columns), figsize=(12, 4.5 if speed else 4.1), squeeze=False
     )
     axes = grid[0]
-    fig.subplots_adjust(left=0.215, right=0.985, top=0.69, bottom=0.10, wspace=0.25)
+    fig.subplots_adjust(left=0.25, right=0.985, top=0.69, bottom=0.10, wspace=0.25)
     fig.text(0.017, 0.95, title, size=17, weight="bold", va="top", color=ink)
     fig.text(0.017, 0.83, caption, size=10.5, va="top", color=muted)
     fig.legend(
@@ -160,10 +178,11 @@ def chart(groups, columns, title, caption, path, *, runtimes=("steelix", "ort"))
                 y = i + (j - (len(runtimes) - 1) / 2) * 0.39
                 metrics = pair[runtime]
                 if ax is axes[0]:
+                    runtime_label = "Steelix" if runtime == "steelix" else "ORT"
                     ax.text(
                         -0.025,
                         y,
-                        f"{metrics['backend']} · batch {batch}",
+                        f"{runtime_label} {metrics['backend']} · batch {batch}",
                         transform=ax.get_yaxis_transform(),
                         va="center",
                         ha="right",
@@ -206,7 +225,9 @@ def chart(groups, columns, title, caption, path, *, runtimes=("steelix", "ort"))
                     weight="bold" if speed else "normal",
                 )
         if largest:
-            ax.set_xlim(0, largest * (1.55 if len(columns) >= 3 or speed else 1.32))
+            ax.set_xlim(
+                0, largest * (1.95 if len(columns) >= 3 else 1.55 if speed else 1.32)
+            )
             ax.grid(axis="x", color="#E2E8EB", lw=0.7)
             ax.xaxis.set_major_locator(MaxNLocator(nbins=4))
         else:
@@ -223,27 +244,34 @@ def plots(data, groups, assets):
         for runtime, metrics in pair.items():
             metrics.update(metrics["alloc"])
             key = "cpu" if device == "CPU" else "wgpu"
-            boxes, masks = checks[key, batch, runtime]
+            errors = checks[key, batch, runtime]
             metrics.update(
-                box_error=boxes["max_abs"],
-                mask_error=masks["max_abs"],
-                outside=boxes["outside_tolerance"] + masks["outside_tolerance"],
+                max_error=max(out["max_abs"] for out in errors),
+                max_mean=max(out["mean_abs"] for out in errors),
+                outside=sum(out["outside_tolerance"] for out in errors),
             )
+
+    model, _, shape, unit, stem = MODELS[data["model"]]
 
     def draw(name, title, caption, columns, **options):
         chart(
-            groups, columns, title, caption, assets / f"inference-{name}.png", **options
+            groups,
+            columns,
+            title,
+            f"{model}   ·   {caption}" if name != "throughput" else caption,
+            assets / f"{stem}-{name}.png",
+            **options,
         )
 
     host = data["host"]
     gpu = host["steelix_gpu"].rsplit(" (", 1)[0]
     draw(
         "throughput",
-        "YOLO11n-seg  ·  Images per second  ↑",
-        f"{host['cpu']}  ·  {gpu}  ·  640 × 640 pixels",
+        f"{model}  ·  {unit} per second  ↑",
+        f"{host['cpu']}  ·  {gpu}  ·  {shape}",
         [
             (
-                "images_per_second",
+                "samples_per_second",
                 "Higher is better   ·   Median (range)   ·   % change vs ONNX Runtime",
                 ".1f",
             )
@@ -252,7 +280,7 @@ def plots(data, groups, assets):
     draw(
         "latency",
         "Time per batch  ↓  Lower is better",
-        "Includes transfers  ·  95% of calls finished within the p95 time and 99% within the p99 time",
+        "Includes transfers  ·  Median across trials of each trial’s 95th and 99th percentile times",
         [
             ("median_ms", "Median · ms", ".2f"),
             ("p95_ms", "p95 · ms", ".2f"),
@@ -277,8 +305,8 @@ def plots(data, groups, assets):
     )
     draw(
         "allocations",
-        "Rust heap activity per call",
-        "Average over 100 calls  ·  ONNX Runtime counts cover the Rust binding only  ·  Native and driver allocations excluded",
+        "Rust heap activity per call  ↓  Lower is better",
+        "100 calls  ·  ONNX Runtime binding only  ·  Excludes native and driver allocations",
         [
             (f"rust_{key}_per_call", label, ",.2f")
             for key, label in [
@@ -291,8 +319,8 @@ def plots(data, groups, assets):
     )
     draw(
         "arena",
-        "ONNX Runtime memory pool",
-        "Native CPU pool activity per call  ·  Requests can reuse existing space  ·  WebGPU device counters unavailable",
+        "ONNX Runtime CPU memory pool  ↓",
+        "Per call  ·  Requests can reuse memory  ·  WebGPU device counters unavailable",
         [
             ("ort_cpu_NumAllocs_per_call", "Requests", ",.2f"),
             ("ort_cpu_NumArenaExtensions_per_call", "Expansions", ",.2f"),
@@ -302,108 +330,236 @@ def plots(data, groups, assets):
     draw(
         "accuracy",
         "Output errors  ↓  Lower is better",
-        "Compared with the original model running one image at a time in Python ONNX Runtime on CPU",
+        "Compared with the original model running one input at a time in ONNX Runtime CPU",
         [
-            ("box_error", "Max abs · detections", ".6g"),
-            ("mask_error", "Max abs · mask prototypes", ".6g"),
+            ("max_error", "Largest absolute error", ".3g"),
+            ("max_mean", "Worst output mean error", ".3g"),
             ("outside", "Values outside tolerance", ",d"),
         ],
     )
 
 
-def speed_plot(groups):
-    descriptions = []
-    for _, batch, pair in groups:
-        a, b = pair.values()
-        descriptions.append(
-            f"Batch {batch}: Steelix {a['backend']} {a['images_per_second']:.1f} vs ONNX Runtime {b['backend']} {b['images_per_second']:.1f} images/s"
+def overview(results, path, *, startup=False):
+    from matplotlib import pyplot as plt
+    from matplotlib.patches import FancyBboxPatch
+
+    ink, muted = "#172633", "#435568"
+    fig, ax = plt.subplots(figsize=(12, 4.5))
+    fig.subplots_adjust(left=0.02, right=0.98, bottom=0.02, top=0.97)
+    ax.set_xlim(0, 100)
+    ax.set_ylim(0, 42)
+    ax.axis("off")
+
+    def label(x, y, t, size=10, color=ink, bold=False, left=False):
+        ax.text(
+            x,
+            y,
+            t,
+            ha="left" if left else "center",
+            va="center",
+            fontsize=size,
+            color=color,
+            weight="bold" if bold else "normal",
         )
-    return f"![{'. '.join(descriptions)}](assets/inference-throughput.png)"
+
+    host = results[0][0]["host"]
+    api = backend_name("steelix", "wgpu", host["steelix_gpu"])
+    gpu = host["steelix_gpu"].rsplit(" (", 1)[0]
+    title = "Model load and first result" if startup else "Steelix vs ONNX Runtime"
+    measure = (
+        "Steelix vs ONNX Runtime   ·   Milliseconds ↓"
+        if startup
+        else "Throughput ↑   ·   Images or 5-second clips per second"
+    )
+    label(0, 39.6, title, 17, bold=True, left=True)
+    label(76, 39.6, measure, 11, muted)
+    label(
+        0,
+        35.6,
+        "Load includes device setup   ·   First result includes loading   ·   New process after a test run   ·   Lower is better"
+        if startup
+        else f"{host['cpu']}   ·   {gpu}   ·   Batch = inputs processed together",
+        10,
+        muted,
+        left=True,
+    )
+    label(41, 31.4, "CPU", 12, bold=True)
+    label(80, 31.4, f"{api} vs WebGPU*", 12, bold=True)
+    for j in range(4):
+        label(31.25 + 19.5 * j, 28.6, f"Batch {results[0][1][j][1]}", 10, muted)
+    for i, (data, groups) in enumerate(results):
+        title, task, _, _, _ = MODELS[data["model"]]
+        y = 23.2 - 7.7 * i
+        if startup:
+            label(0.2, y + 2.55, title, 11, bold=True, left=True)
+            label(0.2, y + 0.15, "Load", 10, muted, left=True)
+            label(0.2, y - 2.25, "First result", 10, muted, left=True)
+        else:
+            label(0.2, y + 1.25, title, 12, bold=True, left=True)
+            label(0.2, y - 1.25, task, 10, muted, left=True)
+        for j, (_, _, pair) in enumerate(groups):
+            x = 31.25 + 19.5 * j
+            fields = (
+                [("load_ms", y + 0.15), ("load_first_ms", y - 2.25)]
+                if startup
+                else [("samples_per_second", y)]
+            )
+            for field, cy in fields:
+                a, b = (pair[key][field] for key in RUNTIMES)
+                faster = a < b if startup else a > b
+                color, fg = ("#d7f9e3", "#126239") if faster else ("#eae8ff", "#443888")
+                height = 2.05 if startup else 6.7
+                ax.add_patch(
+                    FancyBboxPatch(
+                        (x - 9.15, cy - height / 2),
+                        18.3,
+                        height,
+                        boxstyle="round,pad=0.07,rounding_size=0.5",
+                        fc=color,
+                        ec="none",
+                    )
+                )
+                label(
+                    x,
+                    cy if startup else cy + 1.2,
+                    f"{a:.1f}  vs  {b:.1f}",
+                    10 if startup else 11,
+                    bold=True,
+                )
+                if not startup:
+                    label(x, y - 1.35, f"Steelix {a / b - 1:+.1%}", 10, fg)
+    label(
+        0,
+        1.5,
+        "Green = Steelix faster    ·    Purple = ONNX Runtime faster    ·    *DINOv3 uses ONNX Runtime WebGPU + CPU",
+        10,
+        muted,
+        left=True,
+    )
+    fig.savefig(path, dpi=150, facecolor="white", bbox_inches="tight")
+    plt.close(fig)
 
 
-def document(data, groups):
-    host, rev, m = data["host"], data["revision"], data["methodology"]
-    version = data["ort_build"].split("git-branch=")[-1].split(",")[0]
-    return f"""# Steelix vs ONNX Runtime
+def section(data, groups):
+    title, task, _, unit, stem = MODELS[data["model"]]
+    description = " · ".join(
+        f"Batch {b} Steelix {pair['steelix']['backend']} {pair['steelix']['samples_per_second']:.1f} vs ONNX Runtime {pair['ort']['backend']} {pair['ort']['samples_per_second']:.1f} {unit.lower()}/s"
+        for _, b, pair in groups
+    )
+    return f"""## {title} · {task}
 
-**YOLO11n-seg · 640 × 640 · {data["created_utc"][:10]}**
-
-{speed_plot(groups)}
-
-![Median, p95 and p99 per batch in milliseconds.](assets/inference-latency.png)
-
-![Peak system RAM and GPU memory in MiB.](assets/inference-memory.png)
-
-![Load time, time to first result and average prediction time.](assets/inference-startup.png)
-
-## Allocations
-
-**Rust counts only.** ONNX Runtime's native code and GPU drivers use separate allocators. These counts cannot rank total allocations.
-
-![Rust heap allocations, resizes, frees and bytes per call.](assets/inference-allocations.png)
+![{description}](assets/{stem}-throughput.png)
 
 <details>
-<summary>How to read allocations · ONNX Runtime native counters</summary>
+<summary>Latency · p95 · p99 · RAM · VRAM · startup</summary>
 
-| Counter | What it counts |
-| --- | --- |
-| New allocations | Heap requests averaged over 100 calls. 0.01 means one request in 100 calls. |
-| Steelix WGPU | Includes command recording. Image and model buffers are reused. |
-| ONNX Runtime Rust | Covers the Rust binding only. |
-| ONNX Runtime arena | Requests to the native memory pool. It can reuse existing space. |
+![Time per batch in milliseconds](assets/{stem}-latency.png)
 
-![Native CPU pool requests and expansions for ONNX Runtime CPU and WebGPU.](assets/inference-arena.png)
+![Peak system RAM and video memory in MiB](assets/{stem}-memory.png)
+
+![Model load, time to first result and mean time per call](assets/{stem}-startup.png)
 
 </details>
 
-## Accuracy
+<details>
+<summary>Allocations · memory pool · accuracy</summary>
 
-![Maximum absolute errors and number of output values outside tolerance.](assets/inference-accuracy.png)
+**Rust heap only.** ONNX Runtime's native code and graphics drivers use separate allocators. Total allocations cannot be ranked from these counts.
+
+![Rust heap requests, resizes, frees and bytes per call](assets/{stem}-allocations.png)
+
+![ONNX Runtime native CPU pool requests and expansions](assets/{stem}-arena.png)
+
+![Maximum and mean absolute errors and values outside tolerance](assets/{stem}-accuracy.png)
+
+</details>"""
+
+
+def document(results):
+    data = results[0][0]
+    host, rev, m = data["host"], data["revision"], data["methodology"]
+    version = data["ort_build"].split("git-branch=")[-1].split(",")[0]
+    sections = "\n\n".join(section(*result) for result in results)
+    checked = sum(len(item["checks"]) for item, _ in results)
+    passed = sum(
+        not any(out["outside_tolerance"] for out in c["outputs"])
+        for item, _ in results
+        for c in item["checks"]
+    )
+    return f"""# Steelix vs ONNX Runtime
+
+![Throughput by model, execution backend and batch size](assets/performance-overview.png)
+
+**{passed}/{checked} output checks passed.** DINOv3 uses ONNX Runtime (ORT) WebGPU + CPU like BoquilaHub. Steelix runs it on WGPU alone.
+
+[Hub models](hub.md) · [Trials (CSV)](performance-comparison.csv) · [Raw samples (JSON)](performance-comparison.json) · [Reproduce](#reproduce)
+
+## Model load times
+
+![Median time in milliseconds to load each model and get its first prediction. Lower is better.](assets/performance-load-times.png)
+
+{sections}
 
 <details>
-<summary>Hardware and methodology</summary>
+<summary>Hardware, inputs and measurement method · {data["created_utc"][:10]}</summary>
 
 | Setting | Details |
 | --- | --- |
 | System | {host["cpu"]} · {m["threads"]} threads · {host["platform"]} |
 | Steelix [`{rev[:7]}`](https://github.com/boquila/steelix/commit/{rev}) | WGPU · {host["steelix_gpu"]} |
-| ONNX Runtime `{version}` | WebGPU execution provider · {host["ort_gpu"]} · CPU fallback disabled · underlying graphics API unreported |
-| Model | BoquilaHub YOLO11n-seg · opset 19 · 32-bit floats |
-| 1 image | Original model and `img.jpg` |
-| 4 images | Adds `embed/2.jpg`, `embed/3.jpg`, `embed/4.jpg`. A temporary copy changes only batch dimensions and reshape constants. |
-| Reference | Each photo separately on the original model with Python ORT {data["reference"]} CPU. Check names, shapes and every output value. |
-| Tolerance | Absolute error ≤ `0.0001 + 0.0001 × abs(reference)` |
-| Timing | {m["repeats"]} fresh processes per runtime and workload, alternating order. {m["warmup"]} warm-ups then {m["runs"]} calls per process. Other apps were running. |
-| Scope | Preloaded RGB images through raw outputs in system memory, including GPU transfers. Excludes image processing and mask reconstruction. |
-| Statistics | Median across trials. Typical time is the median within each trial. p95 and p99 use nearest rank. Throughput divides images by total loop time. |
-| Startup | Model file read, session creation and device setup. Output checks prime driver caches before timing. |
-| RAM | Windows peak process working set, including startup. Separate pass with 40 calls after warm-up. |
-| GPU memory | DXGI local usage for the process across adapters, sampled every 5 ms at best. Short peaks may be missed. |
-| Allocations | Separate build with Rust heap counters across all threads. Native ORT pool counters use `AllocatorGetStats`. |
+| ONNX Runtime `{version}` | WebGPU · {host["ort_gpu"]} · graphics API unreported. CPU fallback allowed only for DINOv3. |
+| Batch setup | Steelix fixes input dimensions at load time. ONNX Runtime uses the original dynamic dimensions for DINOv3 and Perch. |
+| YOLO26n-seg | 640 × 640 RGB. Dense detections and mask prototypes, before ranking. Batch 4 changes batch dimensions and reshape and resize constants in a temporary copy. |
+| DINOv3 ViT-S/16 | 224 × 224 RGB, ImageNet normalization. Original Hub model produces 384 numbers describing each image. |
+| Perch v2 | Original Hub model. Five-second mono clips at 32 kHz. Three clips from `bird.mp3` and one from `audio.mp3`. |
+| Images | `img.jpg`, then `embed/2.jpg`, `embed/3.jpg`, `embed/4.jpg` for batch 4. |
+| Accuracy | Each input separately on the original ONNX graph with Python ONNX Runtime {data["reference"]} CPU. Check names, shapes and every value. |
+| Tolerance | Absolute error ≤ `0.0001 + 0.0001 × abs(reference)`. Mean error shows the largest mean absolute error across outputs. |
+| Timing | {m["repeats"]} fresh processes per case, alternating runtime order. {m["warmup"]} warm-ups then {m["runs"]} calls each. Other apps were running. |
+| Scope | Preloaded 32-bit input through raw outputs in system memory, including transfers. Excludes media decoding, preprocessing and mask reconstruction. |
+| Statistics | Median across trials. Throughput divides inputs by loop time. p95 and p99 use nearest rank within each trial. |
+| Startup | Model read, session and device setup. Accuracy runs prime driver caches. |
+| RAM | Windows peak working set including startup. Separate pass with 40 calls after warm-up. |
+| VRAM | Process-local video memory across adapters via DXGI. Sampling every 5 ms can miss short peaks. |
+| Rust allocations | Separate build, all threads. 0.01 means one request in 100 calls. Steelix WGPU includes command recording. |
+| ONNX Runtime pool | Requests can reuse memory. Native CPU counters via `AllocatorGetStats`. WebGPU device counters unavailable. |
 
 </details>
 
 ## Reproduce
 
-[Trial data (CSV)](performance-comparison.csv) · [Raw samples (JSON)](performance-comparison.json) · [Benchmark code](../tools/benchmark)
-
-Use Python 3.11+, Rust, a WebGPU-capable ORT build and the BoquilaHub test assets.
+| Required | Source |
+| --- | --- |
+| Tools | Rust, Python 3.11+, FFmpeg and ONNX Runtime with WebGPU |
+| Photos and audio | [BoquilaHub test assets](https://github.com/boquila/boquilahub/tree/main/tests/assets) in `../boquilahub/tests/assets` |
+| Hub models | [DINOv3](https://huggingface.co/boquila/dino/resolve/main/dinov3-vits16.bq) and [Perch v2](https://huggingface.co/boquila/perch/resolve/main/perch-v2.bq) in `../boquilahub/models` |
+| YOLO26n-seg | [Weights](https://github.com/ultralytics/assets/releases/download/v8.4.0/yolo26n-seg.pt) in `target/suite/`. Export with Ultralytics 8.4.90 and ONNX Slim 0.1.94. |
 
 ```sh
-python -m pip install numpy onnx onnxruntime pillow matplotlib
-python tools/benchmark_performance.py --assets ../boquilahub/tests/assets
+python -m pip install numpy onnx onnxruntime pillow matplotlib ultralytics==8.4.90 onnxslim==0.1.94
+python -c "from ultralytics import YOLO; YOLO('target/suite/yolo26n-seg.pt').export(format='onnx',opset=19,imgsz=640,device='cpu',batch=1,simplify=True,end2end=False)"
+python tools/benchmark_performance.py
 ```
 
-Rebuild the report from saved samples with `python tools/benchmark_performance.py --render docs/performance-comparison.json`.
+Use `--probe` for output checks only or `--render docs/performance-comparison.json` to redraw the saved run with Matplotlib alone.
 """
 
 
 def publish(data, docs):
-    rows = [trial_row(t) for t in data["trials"]]
-    groups = summarize(data, rows)
+    results = []
+    rows = []
     assets = docs / "assets"
     assets.mkdir(parents=True, exist_ok=True)
-    plots(data, groups, assets)
+    if [m["model"] for m in data["models"]] != list(MODELS):
+        raise ValueError("Unexpected comparison suite")
+    for model in data["models"]:
+        trials = [trial_row(t) for t in model["trials"]]
+        groups = summarize(model, trials)
+        results.append((model, groups))
+        plots(model, groups, assets)
+        rows.extend(trials)
+    overview(results, assets / "performance-overview.png")
+    overview(results, assets / "performance-load-times.png", startup=True)
     with (docs / f"{STEM}.csv").open("w", encoding="utf-8", newline="") as file:
         fields = dict.fromkeys(k for row in rows for k in row)
         writer = csv.DictWriter(file, fieldnames=list(fields), lineterminator="\n")
@@ -412,6 +568,4 @@ def publish(data, docs):
     (docs / f"{STEM}.json").write_text(
         json.dumps(data, indent=2) + "\n", encoding="utf-8", newline="\n"
     )
-    (docs / f"{STEM}.md").write_text(
-        document(data, groups), encoding="utf-8", newline="\n"
-    )
+    (docs / f"{STEM}.md").write_text(document(results), encoding="utf-8", newline="\n")

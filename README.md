@@ -8,7 +8,7 @@ Run ONNX and Boquila Hub models in Rust on CPU or WGPU.
 
 </div>
 
-[![YOLO11n-seg speed on CPU, Steelix WGPU (Vulkan) and ONNX Runtime WebGPU](docs/assets/inference-throughput.png)](docs/performance-comparison.md)
+[![YOLO26n-seg, DINOv3 and Perch v2 on CPU, Steelix WGPU (Vulkan) and ONNX Runtime WebGPU](docs/assets/performance-overview.png)](docs/performance-comparison.md)
 
 ## Quick start
 

@@ -6,7 +6,14 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from performance_report import STEM, backend_name, percentile, publish, trial_row
+from performance_report import (
+    MODELS,
+    STEM,
+    backend_name,
+    percentile,
+    publish,
+    trial_row,
+)
 
 DOCS = Path(__file__).resolve().parents[1] / "docs"
 
@@ -15,6 +22,7 @@ class ReportTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.raw = json.loads((DOCS / f"{STEM}.json").read_bytes())
+        cls.trials = [t for model in cls.raw["models"] for t in model["trials"]]
 
     def test_nearest_rank(self):
         self.assertEqual(percentile(range(1, 201), 95), 190)
@@ -29,12 +37,14 @@ class ReportTests(unittest.TestCase):
         )
         self.assertEqual(backend_name("steelix", "wgpu", "Adapter"), "WGPU")
         self.assertEqual(backend_name("ort", "wgpu", "Adapter"), "WebGPU")
-        for record in self.raw["trials"]:
+        for record in self.trials:
             label = trial_row(record)["backend"]
             if record["backend"] == "cpu":
                 self.assertEqual(label, "CPU")
             elif record["runtime"] == "ort":
-                self.assertEqual(label, "WebGPU")
+                allowed = record["model"] == "dinov3-vits16"
+                self.assertEqual(record["cpu_fallback_allowed"], allowed)
+                self.assertEqual(label, "WebGPU + CPU" if allowed else "WebGPU")
             else:
                 self.assertTrue(label.startswith("WGPU"))
 
@@ -45,27 +55,57 @@ class ReportTests(unittest.TestCase):
             for d in ("cpu", "wgpu")
             for r in ("steelix", "ort")
         }
-        checks = self.raw["checks"]
-        self.assertEqual(
-            expected, {(x["batch"], x["backend"], x["runtime"]) for x in checks}
-        )
-        for check in checks:
-            batch = check["batch"]
+        outputs = {
+            "yolo26n-seg": {"output0": [116, 8400], "output1": [32, 160, 160]},
+            "dinov3-vits16": {"image_embeds": [384]},
+            "perch-v2": {
+                "embedding": [1536],
+                "spatial_embedding": [16, 4, 1536],
+                "spectrogram": [500, 128],
+                "label": [14795],
+            },
+        }
+        self.assertEqual([m["model"] for m in self.raw["models"]], list(outputs))
+        for model in self.raw["models"]:
+            name = model["model"]
+            self.assertEqual(len(model["trials"]), 40)
+            self.assertEqual(model["methodology"]["batch_sizes"], [1, 4])
+            self.assertEqual(model["methodology"]["repeats"], 3)
+            self.assertGreaterEqual(model["methodology"]["runs"], 100)
+            for batch in (1, 4):
+                inputs = model["inputs"][str(batch)]
+                self.assertEqual(inputs["shape"][0], batch)
+                self.assertEqual(len(inputs["samples"]), batch)
+                self.assertRegex(inputs["input_sha256"], r"^[0-9a-f]{64}$")
+            for key in ("host", "binaries", "methodology", "revision", "ort_build"):
+                self.assertEqual(model[key], self.raw["models"][0][key])
+            checks = model["checks"]
+            self.assertEqual(len(checks), len(expected))
             self.assertEqual(
-                [x["name"] for x in check["outputs"]], ["output0", "output1"]
+                expected, {(x["batch"], x["backend"], x["runtime"]) for x in checks}
             )
-            self.assertEqual(
-                [x["shape"] for x in check["outputs"]],
-                [[batch, 116, 8400], [batch, 32, 160, 160]],
-            )
-            self.assertFalse(any(x["outside_tolerance"] for x in check["outputs"]))
+            self.assertEqual({t["model"] for t in model["trials"]}, {name})
+            if name != "yolo26n-seg":
+                self.assertEqual(
+                    model["inputs"]["1"]["model_sha256"],
+                    model["inputs"]["4"]["model_sha256"],
+                )
+            for check in checks:
+                batch = check["batch"]
+                self.assertEqual(
+                    [(x["name"], x["shape"]) for x in check["outputs"]],
+                    [(key, [batch, *dims]) for key, dims in outputs[name].items()],
+                )
+                self.assertFalse(any(x["outside_tolerance"] for x in check["outputs"]))
 
     def test_measurement_scopes(self):
-        for trial in self.raw["trials"]:
+        for trial in self.trials:
             row = trial_row(trial)
             if trial["mode"] == "timing":
                 self.assertIsNone(trial["memory"])
                 self.assertIsNone(trial["allocation_counters"])
+                self.assertGreater(row["load_ms"], 0)
+                self.assertGreaterEqual(row["load_first_ms"], row["load_ms"])
                 self.assertGreaterEqual(row["p99_ms"], row["p95_ms"])
                 self.assertGreaterEqual(row["p95_ms"], row["median_ms"])
             elif trial["mode"] == "allocations":
@@ -88,9 +128,7 @@ class ReportTests(unittest.TestCase):
                     (out / file).read_text(encoding="utf-8"),
                 )
             with (out / f"{STEM}.csv").open(encoding="utf-8") as file:
-                self.assertEqual(
-                    len(list(csv.DictReader(file))), len(self.raw["trials"])
-                )
+                self.assertEqual(len(list(csv.DictReader(file))), len(self.trials))
             report = (out / f"{STEM}.md").read_text(encoding="utf-8")
             for metric in (
                 "throughput",
@@ -101,9 +139,17 @@ class ReportTests(unittest.TestCase):
                 "arena",
                 "accuracy",
             ):
-                name = f"assets/inference-{metric}.png"
-                self.assertIn(f"]({name})", report)
-                self.assertTrue((out / name).is_file())
-                self.assertTrue((DOCS / name).is_file())
+                for *_, stem in MODELS.values():
+                    name = f"assets/{stem}-{metric}.png"
+                    self.assertIn(f"]({name})", report)
+                    self.assertTrue((out / name).is_file())
+                    self.assertTrue((DOCS / name).is_file())
+            self.assertTrue((out / "assets/performance-overview.png").is_file())
+            self.assertIn("assets/performance-overview.png", report)
+            self.assertIn(
+                "assets/performance-load-times.png", report.split("<details>")[0]
+            )
+            self.assertTrue((out / "assets/performance-load-times.png").is_file())
+            self.assertTrue((DOCS / "assets/performance-load-times.png").is_file())
             readme = (DOCS.parent / "README.md").read_text(encoding="utf-8")
-            self.assertIn("docs/assets/inference-throughput.png", readme)
+            self.assertIn("docs/assets/performance-overview.png", readme)
