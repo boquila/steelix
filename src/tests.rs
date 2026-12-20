@@ -1348,6 +1348,57 @@ fn attention_preserves_head_order_and_visible_probabilities() {
 }
 
 fn run_model_ops<B: Backend + 'static>(backend: impl Fn() -> B) {
+    // Each signal has its own zero tail. The implicit and explicit forms
+    // must agree after folding. The STFTs exercise both optional arguments.
+    let graph = model(
+        &[2, 3, 1],
+        vec![
+            node("DFT", &["x", "four"], &["implicit"]).with_int("onesided", 1),
+            node("Pad", &["x", "pad"], &["padded"]),
+            node("DFT", &["padded"], &["explicit"]).with_int("onesided", 1),
+            node("STFT", &["x", "one", "", "two"], &["rect"]),
+            node("STFT", &["x", "one", "window"], &["weighted"]),
+        ],
+        vec![
+            integers("four", &[4]),
+            integers("pad", &[0, 0, 0, 0, 1, 0]),
+            integers("two", &[2]),
+            integers("one", &[1]),
+            floats("window", &[2], &[1., 0.5]),
+        ],
+        &["implicit", "explicit", "rect", "weighted"],
+    );
+    let (plan, _, _) = crate::import::load_batch(graph.as_slice(), None, None).unwrap();
+    assert_eq!(plan.steps.len(), 4);
+    let mut session = Session::builder()
+        .with_backend(backend())
+        .commit_from_memory(&graph)
+        .unwrap();
+    let x = [1., 2., 3., 4., 5., 6.];
+    let actual = session
+        .run(inputs![TensorRef::from_slice([2, 3, 1], &x).unwrap()])
+        .unwrap();
+    let expected = [6., 0., -2., -2., 2., 0., 15., 0., -2., -5., 5., 0.];
+    for i in [0, 1] {
+        assert_eq!(actual[i].shape(), [2, 3, 2]);
+        for (&a, e) in actual[i].as_slice().iter().zip(expected) {
+            assert!((a - e).abs() < 2e-6);
+        }
+    }
+    assert_eq!(actual[2].shape(), [2, 2, 2, 2]);
+    assert_eq!(
+        actual[2].as_slice(),
+        [
+            3., 0., -1., 0., 5., 0., -1., 0., 9., 0., -1., 0., 11., 0., -1., 0.
+        ]
+    );
+    assert_eq!(
+        actual[3].as_slice(),
+        [
+            2., 0., 0., 0., 3.5, 0., 0.5, 0., 6.5, 0., 1.5, 0., 8., 0., 2., 0.
+        ]
+    );
+
     // Audio classification. Each group has a different peak, and
     // the last weight panel contains only four valid output columns.
     let weights: Vec<_> = (0..128 * 68).map(|i| (i % 5) as f32 - 2.).collect();

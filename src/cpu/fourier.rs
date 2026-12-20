@@ -32,7 +32,7 @@ pub(super) fn spectrum(dims: [usize; 4], x: &[f32], window: Option<&[f32]>, dst:
             for (lane, _) in group.chunks_exact(width).enumerate() {
                 let id = i * LANES + lane;
                 let start = id / frames * signal + id % frames * hop;
-                for (j, &v) in x[start..][..len].iter().enumerate() {
+                for (j, &v) in x[start..][..len.min(signal)].iter().enumerate() {
                     let t = j.reverse_bits() >> (usize::BITS - len.ilog2());
                     buf[t][0][lane] = v * window.map_or(1., |w| w[j]);
                 }

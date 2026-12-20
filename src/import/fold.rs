@@ -53,6 +53,37 @@ pub(super) fn fuse(plan: &mut Plan) {
 }
 
 fn fold(last: &mut Step, next: &Step, slots: &mut [Slot], uses: &[usize]) -> bool {
+    // A one-sided DFT already pads the end of each signal with zeros.
+    // Preserve the original row stride when removing an explicit pad.
+    if let Op::Frames {
+        signal,
+        frames: 1,
+        len: padded,
+        left: 0,
+        ..
+    } = last.op
+        && let Op::Fourier {
+            len,
+            hop,
+            frames: 1,
+            signal: stride,
+            window: false,
+        } = next.op
+        && stride == padded
+        && signal <= padded
+        && next.src == [last.dst]
+        && uses[last.dst] == 1
+    {
+        last.op = Op::Fourier {
+            len,
+            hop,
+            frames: 1,
+            signal,
+            window: false,
+        };
+        last.len = next.len;
+        return true;
+    }
     // Collapse only complete, unobserved matrix results. The weighted
     // maximum is taken independently within each sample.
     if let Op::MatMul { m, k, n } = last.op

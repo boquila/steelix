@@ -3,11 +3,16 @@ use super::*;
 // One workgroup per real frame, with an in-place radix-2 transform.
 fn fourier(len: usize, hop: usize, frames: usize, signal: usize, window: bool) -> String {
     let weight = if window { "*b[j]" } else { "" };
+    let sample = if signal < len {
+        format!("var v=0.0;if(j<{signal}u){{v=a[base+j];}}")
+    } else {
+        format!("let v=a[base+j]{weight};")
+    };
     let shift = 32 - len.ilog2();
     format!("var<workgroup> data:array<vec2<f32>,{len}>;
     @compute @workgroup_size(128) fn main(@builtin(workgroup_id) g:vec3<u32>,@builtin(local_invocation_index) tid:u32){{
         let base=(g.x/{frames}u)*{signal}u+(g.x%{frames}u)*{hop}u;
-        for(var j=tid;j<{len}u;j+=128u){{data[reverseBits(j)>>{shift}u]=vec2<f32>(a[base+j]{weight},0.0);}}
+        for(var j=tid;j<{len}u;j+=128u){{{sample}data[reverseBits(j)>>{shift}u]=vec2<f32>(v,0.0);}}
         workgroupBarrier();
         for(var h=1u;h<{len}u;h*=2u){{
             for(var j=tid;j<{len}u/2u;j+=128u){{

@@ -458,13 +458,13 @@ impl Builder {
             "Tile" | "Expand" | "Pad" => return self.reindex(n, x),
             "Where" | "ScatterND" => return self.static_select(n, x),
             "DFT" | "STFT" => {
-                let window = op == "STFT";
-                let length = self.scalar(n, if window { 3 } else { 1 })? as usize;
-                let transform_axis = if window {
+                let framed = op == "STFT";
+                let present = |i: usize| n.input.get(i).is_some_and(|key| !key.is_empty());
+                let transform_axis = if framed {
                     -2
                 } else if self.opset < 20 {
                     n.int("axis", 1)
-                } else if n.input.get(2).is_some_and(|k| !k.is_empty()) {
+                } else if present(2) {
                     self.scalar(n, 2)? as i64
                 } else {
                     -2
@@ -476,33 +476,44 @@ impl Builder {
                     "expected forward transform on penultimate axis"
                 );
                 let signal = x.shape[rank - 2];
+                let window = (framed && present(2))
+                    .then(|| self.get(n.arg(2)?))
+                    .transpose()?;
+                let length_index = if framed { 3 } else { 1 };
+                let length = if present(length_index) {
+                    self.scalar(n, length_index)? as usize
+                } else if let Some(w) = &window {
+                    *w.shape.first().context("missing window length")?
+                } else {
+                    signal
+                };
                 ensure!(
                     x.shape[rank - 1] == 1
                         && length >= 2
                         && length.is_power_of_two()
                         && length <= 1024
-                        && length <= signal
-                        && n.int("onesided", if window { 1 } else { 0 }) == 1,
+                        && (!framed || length <= signal)
+                        && n.int("onesided", i64::from(framed)) == 1,
                     "expected one-sided real transform"
                 );
                 let mut src = vec![x.id];
                 let mut shape = x.shape[..rank - 2].to_vec();
-                let hop = if window {
-                    let w = self.get(n.arg(2)?)?;
-                    ensure!(w.shape == [length], "window size");
-                    src.push(w.id);
+                let hop = if framed {
                     self.scalar(n, 1)? as usize
                 } else {
                     length
                 };
-                ensure!(hop > 0, "invalid frame step");
-                let frames = if window {
-                    (signal - length) / hop + 1
+                ensure!(hop > 0 && hop <= u32::MAX as usize, "invalid frame step");
+                let frames = if framed {
+                    let count = (signal - length) / hop + 1;
+                    shape.push(count);
+                    count
                 } else {
                     1
                 };
-                if window {
-                    shape.push(frames);
+                if let Some(w) = &window {
+                    ensure!(w.shape == [length], "window size");
+                    src.push(w.id);
                 }
                 shape.extend([length / 2 + 1, 2]);
                 (
@@ -512,7 +523,7 @@ impl Builder {
                         hop,
                         frames,
                         signal,
-                        window,
+                        window: window.is_some(),
                     },
                     src,
                 )

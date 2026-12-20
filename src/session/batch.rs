@@ -40,6 +40,7 @@ pub(crate) fn independent(plan: &mut Plan, batch: usize) -> Result<()> {
             "constant input"
         );
         match &mut step.op {
+            Op::Fourier { .. } if shared => {}
             Op::Conv(c) if shared => {
                 c.input[0] *= batch;
                 c.output[0] *= batch;

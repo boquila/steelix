@@ -196,6 +196,7 @@ pub enum Op {
         hop: usize,
         left: usize,
     },
+    /// Real one-sided transform. A short unwindowed signal is zero-extended.
     Fourier {
         len: usize,
         hop: usize,
