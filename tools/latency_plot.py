@@ -25,7 +25,8 @@ def gpu_backends(results, models):
             name = models[data["model"]][0]
             if len(allowed) != len(gpu):
                 name += f" ({', '.join(allowed)})"
-            hybrid.append(name)
+            if name not in hybrid:
+                hybrid.append(name)
     (api,), (baseline,) = apis, baselines
     note = ""
     if hybrid:

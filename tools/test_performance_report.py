@@ -463,32 +463,44 @@ class ReportTests(unittest.TestCase):
             for field in fields:
                 values = []
                 for model, groups in results:
-                    for device, batch, pair in groups:
-                        for rt, row in pair.items():
-                            if metric == "arena" and rt != "ort":
-                                continue
-                            if metric == "memory":
-                                values.append(row[field])
-                            elif metric == "accuracy":
-                                (outputs,) = [
-                                    c["outputs"]
-                                    for c in model["checks"]
-                                    if c["backend"]
-                                    == ("cpu" if device == "CPU" else "wgpu")
-                                    and c["batch"] == batch
-                                    and c["runtime"] == rt
-                                ]
-                                values.append(
-                                    {
-                                        "max_error": max(o["max_abs"] for o in outputs),
-                                        "max_mean": max(o["mean_abs"] for o in outputs),
-                                        "outside": sum(
-                                            o["outside_tolerance"] for o in outputs
-                                        ),
-                                    }[field]
-                                )
-                            else:
-                                values.append(row["alloc"].get(field))
+                    labels = [None]
+                    if metric == "accuracy" and model["model"] == "embeddinggemma-300m":
+                        labels = ["last_hidden_state", "sentence_embedding"]
+                    for label in labels:
+                        for device, batch, pair in groups:
+                            for rt, row in pair.items():
+                                if metric == "arena" and rt != "ort":
+                                    continue
+                                if metric == "memory":
+                                    values.append(row[field])
+                                elif metric == "accuracy":
+                                    (outputs,) = [
+                                        c["outputs"]
+                                        for c in model["checks"]
+                                        if c["backend"]
+                                        == ("cpu" if device == "CPU" else "wgpu")
+                                        and c["batch"] == batch
+                                        and c["runtime"] == rt
+                                    ]
+                                    if label:
+                                        outputs = [
+                                            o for o in outputs if o["name"] == label
+                                        ]
+                                    values.append(
+                                        {
+                                            "max_error": max(
+                                                o["max_abs"] for o in outputs
+                                            ),
+                                            "max_mean": max(
+                                                o["mean_abs"] for o in outputs
+                                            ),
+                                            "outside": sum(
+                                                o["outside_tolerance"] for o in outputs
+                                            ),
+                                        }[field]
+                                    )
+                                else:
+                                    values.append(row["alloc"].get(field))
                 if all(v == 0 for v in values):
                     label = {
                         "outside": "values outside tolerance",

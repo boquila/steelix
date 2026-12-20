@@ -1,6 +1,6 @@
 # Switching from ONNX Runtime to Steelix
 
-**Steelix had higher median throughput in 24/24 comparisons.** 36/48 output checks passed the per-value tolerance. Some EmbeddingGemma token values differed in both runtimes. Every sentence embedding passed.
+**Steelix had higher median throughput in 24/24 comparisons.** All image, audio and sentence outputs passed the per-value check. Some EmbeddingGemma token values differed in both runtimes.
 
 Each pair used the same ONNX file and inputs on the same PC. A batch groups 1, 4 or 8 images, audio clips or text passages into one call.
 
@@ -44,9 +44,9 @@ Both runtimes ran on CPU. The second comparison pairs Steelix WGPU (Vulkan HAL) 
 </details>
 
 <details>
-<summary>Output accuracy</summary>
+<summary>Output accuracy · 36/48 checks passed every value within tolerance</summary>
 
-![Maximum and mean absolute errors and values outside tolerance](assets/performance-accuracy.png)
+![Maximum and mean absolute errors and values outside tolerance, with separate token and sentence results](assets/performance-accuracy.png)
 
 </details>
 

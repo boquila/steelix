@@ -278,7 +278,7 @@ def chart(
                 ax.text(
                     0.014,
                     pos + (len(groups) - 1) / 2,
-                    MODELS[data["model"]][0],
+                    data.get("plot_name", MODELS[data["model"]][0]),
                     transform=blended_transform_factory(fig.transFigure, ax.transData),
                     va="center",
                     size=11.5,
@@ -361,20 +361,40 @@ def chart(
     plt.close(fig)
 
 
-def plots(results, assets):
+def accuracy_rows(results):
+    """Show token and sentence errors separately, including all padded tokens."""
     for data, groups in results:
         checks = {
             (DEVICES[c["backend"]], c["batch"], c["runtime"]): c["outputs"]
             for c in data["checks"]
         }
-        for device, batch, pair in groups:
-            for runtime, metrics in pair.items():
-                errors = checks[device, batch, runtime]
-                metrics.update(
-                    max_error=max(out["max_abs"] for out in errors),
-                    max_mean=max(out["mean_abs"] for out in errors),
-                    outside=sum(out["outside_tolerance"] for out in errors),
-                )
+        parts = [(None, MODELS[data["model"]][0])]
+        if data["model"] == "embeddinggemma-300m":
+            parts = [
+                ("last_hidden_state", "EmbeddingGemma\ntokens"),
+                ("sentence_embedding", "EmbeddingGemma\nsentences"),
+            ]
+        for output, label in parts:
+            rows = []
+            for device, batch, pair in groups:
+                errors = {}
+                for runtime, metrics in pair.items():
+                    outputs = [
+                        o
+                        for o in checks[device, batch, runtime]
+                        if output is None or o["name"] == output
+                    ]
+                    errors[runtime] = dict(
+                        metrics,
+                        max_error=max(out["max_abs"] for out in outputs),
+                        max_mean=max(out["mean_abs"] for out in outputs),
+                        outside=sum(out["outside_tolerance"] for out in outputs),
+                    )
+                rows.append((device, batch, errors))
+            yield dict(data, plot_name=label), rows
+
+
+def plots(results, assets):
     chart(
         results,
         [("ram", "System RAM · MiB", ".1f"), ("vram", "Video memory · MiB", ".1f")],
@@ -409,7 +429,7 @@ def plots(results, assets):
         runtimes=("ort",),
     )
     chart(
-        results,
+        list(accuracy_rows(results)),
         [
             ("max_error", "Largest absolute error", ".3g"),
             ("max_mean", "Largest mean absolute error", ".3g"),
@@ -466,9 +486,20 @@ def document(results):
         pair["steelix"]["samples_per_second"] > pair["ort"]["samples_per_second"]
         for pair in comparisons
     )
+    accuracy = (
+        f"{passed}/{len(checked)} runs passed the per-value check on all outputs."
+    )
+    if misses and all(
+        not o["outside_tolerance"]
+        for outputs in checked
+        for o in outputs
+        if o["name"] != "last_hidden_state"
+    ):
+        accuracy = "All image, audio and sentence outputs passed the per-value check."
+        note = note.removesuffix(" Every sentence embedding passed.")
     return f"""# Switching from ONNX Runtime to Steelix
 
-**Steelix had higher median throughput in {wins}/{len(comparisons)} comparisons.** {passed}/{len(checked)} output checks passed the per-value tolerance.{note}
+**Steelix had higher median throughput in {wins}/{len(comparisons)} comparisons.** {accuracy}{note}
 
 Each pair used the same ONNX file and inputs on the same PC. A batch groups 1, 4 or 8 images, audio clips or text passages into one call.
 
@@ -512,9 +543,9 @@ Both runtimes ran on CPU. The second comparison pairs Steelix {api} with ONNX Ru
 </details>
 
 <details>
-<summary>Output accuracy</summary>
+<summary>Output accuracy · {passed}/{len(checked)} checks passed every value within tolerance</summary>
 
-![Maximum and mean absolute errors and values outside tolerance](assets/performance-accuracy.png)
+![Maximum and mean absolute errors and values outside tolerance, with separate token and sentence results](assets/performance-accuracy.png)
 
 </details>
 
