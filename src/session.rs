@@ -6,6 +6,7 @@ use crate::{
     value::{Outlet, Tensor, TensorRef},
 };
 use anyhow::ensure;
+use prost::bytes::Bytes;
 use std::{ops::Index, path::Path};
 
 pub struct Session {
@@ -35,16 +36,29 @@ impl SessionBuilder {
         self
     }
     pub fn commit_from_file(self, path: impl AsRef<Path>) -> Result<Session> {
-        self.commit_from_memory(&std::fs::read(path)?)
+        // Retain the file handle for a possible single-sample retry, but
+        // release its bytes before the device starts packing weights.
+        use std::io::{Read, Seek};
+        let mut file = std::fs::File::open(path)?;
+        self.commit(|| {
+            file.rewind()?;
+            let mut data = Vec::new();
+            data.try_reserve_exact(usize::try_from(file.metadata()?.len())?)?;
+            file.read_to_end(&mut data)?;
+            Ok(Bytes::from(data))
+        })
     }
     pub fn commit_from_memory(self, bytes: &[u8]) -> Result<Session> {
+        self.commit(|| Ok(Bytes::copy_from_slice(bytes)))
+    }
+    fn commit(self, mut read: impl FnMut() -> Result<Bytes>) -> Result<Session> {
         let batch = self.batch.unwrap_or(1);
-        match self.compile(bytes, self.batch) {
+        match self.compile(read()?, self.batch) {
             Ok(session) => Ok(session),
             Err(error) if batch > 1 => {
                 // Some exports hard-code an intermediate batch or flatten
                 // sample indices. Keep one compiled session and reuse its I/O.
-                let Ok(single) = self.compile(bytes, Some(1)) else {
+                let Ok(single) = self.compile(read()?, Some(1)) else {
                     return Err(error);
                 };
                 let expand = |o: &Outlet| -> Result<Outlet> {
@@ -88,7 +102,7 @@ impl SessionBuilder {
             Err(error) => Err(error),
         }
     }
-    fn compile(&self, bytes: &[u8], batch: Option<usize>) -> Result<Session> {
+    fn compile(&self, bytes: Bytes, batch: Option<usize>) -> Result<Session> {
         let (plan, input, outputs) = import::load_batch(bytes, self.shape.clone(), batch)?;
         if let Some(b) = batch {
             ensure!(
@@ -97,7 +111,7 @@ impl SessionBuilder {
             );
         }
         let execution_batch = input.shape().first().copied().unwrap_or(1);
-        let exec = self.backend.compile(&plan)?;
+        let exec = self.backend.compile_owned(plan)?;
         let values = outputs
             .iter()
             .map(|o| Tensor {

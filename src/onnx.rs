@@ -70,8 +70,8 @@ pub struct Tensor {
     pub ints: Vec<i64>,
     #[prost(string, tag = "8")]
     pub name: String,
-    #[prost(bytes, tag = "9")]
-    pub raw: Vec<u8>,
+    #[prost(bytes = "bytes", tag = "9")]
+    pub raw: prost::bytes::Bytes,
 }
 #[derive(Clone, Message)]
 pub struct Value {

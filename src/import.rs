@@ -81,7 +81,7 @@ impl Node {
 
 #[cfg(test)]
 pub fn load(bytes: &[u8], shape: Option<Dims>) -> Result<(Plan, Outlet, Vec<Outlet>)> {
-    load_batch(bytes, shape, None)
+    load_batch(prost::bytes::Bytes::copy_from_slice(bytes), shape, None)
 }
 
 fn payload(bytes: &[u8]) -> Result<&[u8]> {
@@ -106,11 +106,13 @@ fn payload(bytes: &[u8]) -> Result<&[u8]> {
 }
 
 pub fn load_batch(
-    bytes: &[u8],
+    bytes: prost::bytes::Bytes,
     shape: Option<Dims>,
     batch: Option<usize>,
 ) -> Result<(Plan, Outlet, Vec<Outlet>)> {
-    let m = Model::decode(payload(bytes)?)?;
+    // Prost shares raw tensor bytes with the file until they are converted.
+    let m = Model::decode(bytes.slice_ref(payload(&bytes)?))?;
+    drop(bytes);
     let opset = m
         .opsets
         .iter()
@@ -136,8 +138,8 @@ pub fn load_batch(
         opset,
         integral: HashSet::new(),
     };
-    for t in &g.initializers {
-        b.constant(&t.name, t).with_context(|| t.name.clone())?;
+    for t in g.initializers {
+        b.constant(&t.name, &t).with_context(|| t.name.clone())?;
     }
     let inputs: Vec<_> = g
         .inputs

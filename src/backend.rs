@@ -4,6 +4,11 @@ use crate::{Result, value::Tensor};
 
 pub trait Backend {
     fn compile(&self, plan: &Plan) -> Result<Box<dyn Executable>>;
+
+    /// A backend can take ownership of constant buffers to avoid copying them.
+    fn compile_owned(&self, plan: Plan) -> Result<Box<dyn Executable>> {
+        self.compile(&plan)
+    }
 }
 pub trait Executable: Send {
     fn device_name(&self) -> &str {
@@ -12,6 +17,7 @@ pub trait Executable: Send {
     fn run(&mut self, input: &[f32], outputs: &mut [Tensor]) -> Result<()>;
 }
 
+#[derive(Clone)]
 pub struct Plan {
     pub slots: Vec<Slot>,
     pub steps: Vec<Step>,
@@ -21,6 +27,7 @@ pub struct Plan {
     pub input_shape: Vec<usize>,
     pub output_shapes: Vec<Vec<usize>>,
 }
+#[derive(Clone)]
 pub struct Slot {
     pub size: usize,
     pub initial: Option<Vec<f32>>,

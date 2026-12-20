@@ -25,14 +25,11 @@ struct Runner {
 }
 impl Backend for Cpu {
     fn compile(&self, p: &Plan) -> Result<Box<dyn Executable>> {
-        #[allow(unused_mut)]
+        self.compile_owned(p.clone())
+    }
+    #[allow(unused_mut)]
+    fn compile_owned(&self, mut p: Plan) -> Result<Box<dyn Executable>> {
         let mut packed = vec![false; p.steps.len()];
-        #[allow(unused_mut)]
-        let mut slots: Vec<_> = p
-            .slots
-            .iter()
-            .map(|s| s.initial.clone().unwrap_or_else(|| vec![0.; s.size]))
-            .collect();
         #[cfg(target_arch = "x86_64")]
         if is_x86_feature_detected!("avx512f") {
             let mut uses = vec![0; p.slots.len()];
@@ -60,7 +57,7 @@ impl Backend for Cpu {
                             v[..width].copy_from_slice(&weights[start..start + width]);
                         }
                     }
-                    slots[s.src[1]] = panels;
+                    p.slots[s.src[1]].initial = Some(panels);
                     packed[index] = true;
                 }
                 if let Op::Conv(c) = s.op
@@ -81,24 +78,31 @@ impl Backend for Cpu {
                         8
                     };
                     let rows = weights.len() / n;
-                    for (j, block) in slots[id].chunks_exact_mut(width * rows).enumerate() {
+                    let mut panels = vec![0.; weights.len()];
+                    for (j, block) in panels.chunks_exact_mut(width * rows).enumerate() {
                         for (row, v) in block.chunks_exact_mut(width).enumerate() {
                             let start = row * n + j * width;
                             v.copy_from_slice(&weights[start..start + width]);
                         }
                     }
+                    p.slots[id].initial = Some(panels);
                 }
             }
         }
+        let slots = p
+            .slots
+            .into_iter()
+            .map(|s| s.initial.unwrap_or_else(|| vec![0.; s.size]))
+            .collect();
         Ok(Box::new(Runner {
             pool: rayon::ThreadPoolBuilder::new()
                 .num_threads(self.threads)
                 .build()?,
             slots,
-            steps: p.steps.clone(),
+            steps: p.steps,
             packed,
             input: p.input,
-            outputs: p.outputs.clone(),
+            outputs: p.outputs,
         }))
     }
 }

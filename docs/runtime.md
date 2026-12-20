@@ -77,7 +77,7 @@ Support covers the forms used by the [Hub exports](hub-results.json). Other comb
 | [Planner](../src/backend.rs) | Reuse buffers after the last read. Keep graph outputs alive through readback. |
 | [CPU](../src/cpu) | Reuse the session's Rayon thread pool and tensor buffers |
 | [WGPU](../src/gpu) | Reuse pipelines, bind groups, tensor and transfer buffers. Record one compute pass per call. |
-| New device | Implement `backend::Backend::compile` and return a `backend::Executable`. Allocate once per slot and fill the provided outputs in `run`. |
+| New device | Implement `backend::Backend::compile` and return a `backend::Executable`. Allocate once per slot and fill the provided outputs in `run`. Override `compile_owned` to take ownership of the weights. |
 
 Slot sizes are capacities in floats. Step lengths describe the current output. Copy steps may fill different ranges of one destination.
 
