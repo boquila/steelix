@@ -40,6 +40,16 @@ STEM = "performance-comparison"
 DASH = "—"
 
 
+def cpu_setup(host):
+    note = "The thread count applies to inference. Setup can use additional workers."
+    if host["platform"].startswith("Windows") and not host.get("affinity_disabled"):
+        note += (
+            " Steelix prefers separate cores sharing one cache."
+            " ONNX Runtime uses its default placement."
+        )
+    return note
+
+
 def backend_name(runtime, backend, device):
     if backend == "cpu":
         return "CPU"
@@ -77,7 +87,8 @@ def trial_row(record):
         "runtime": r["runtime"],
         "measurement": r["mode"],
         "trial": r["trial"],
-        "predictions": count,
+        "calls": count,
+        "inputs_processed": count * r["batch"],
     }
     if r["mode"] == "timing":
         row.update(
@@ -187,11 +198,11 @@ def summarize(data, rows):
                 if (
                     sorted(t["trial"] for t in timing)
                     != list(range(1, m["repeats"] + 1))
-                    or any(t["predictions"] != m["runs"] for t in timing)
+                    or any(t["calls"] != m["runs"] for t in timing)
                     or memory["trial"] != 1
                     or alloc["trial"] != 1
-                    or memory["predictions"] != 40
-                    or alloc["predictions"] != 100
+                    or memory["calls"] != 40
+                    or alloc["calls"] != 100
                 ):
                     raise ValueError("Incomplete or duplicate benchmark trials")
                 s = {
@@ -509,6 +520,11 @@ def document(results):
             export_check = " All three ONNX files matched their pinned SHA-256 hashes."
     host, rev, m = data["host"], data["revision"], data["methodology"]
     api, baseline, fallback = latency_plot.gpu_backends(results, MODELS)
+    replay = (
+        " Steelix WGPU replays recorded Vulkan commands."
+        if api == "WGPU (Vulkan HAL)"
+        else ""
+    )
     version = data["ort_build"].split("git-branch=")[-1].split(",")[0]
     checked = [c["outputs"] for item, _ in results for c in item["checks"]]
     passed = sum(
@@ -627,7 +643,8 @@ Both runtimes ran on CPU. The second comparison pairs Steelix {api} with ONNX Ru
 
 | Setting | Details |
 | --- | --- |
-| System | {host["cpu"]} · {m["threads"]} threads · {host["platform"]} |
+| System | {host["cpu"]} · {m["threads"]} CPU inference threads · {host["platform"]} |
+| CPU setup | {cpu_setup(host)} |
 | Steelix [`{rev[:7]}`](https://github.com/boquila/steelix/commit/{rev}) | WGPU · {host["steelix_gpu"]} |
 | ONNX Runtime `{version}` | {baseline} · {host["ort_gpu"]} · graphics API unreported. |
 | Batch setup | Steelix fixes input dimensions at load time. ONNX Runtime uses the original dynamic dimensions for DINOv3, Perch and EmbeddingGemma. |
@@ -642,11 +659,12 @@ Both runtimes ran on CPU. The second comparison pairs Steelix {api} with ONNX Ru
 | Timing | {m["repeats"]} fresh processes per case, alternating runtime order. {m["warmup"]} warm-ups then {m["runs"]} calls each. Other apps were running. |
 | Scope | Preloaded inputs through raw outputs in system memory, including transfers. Images and audio use FP32. Text uses INT64 `input_ids` and `attention_mask`. Excludes decoding, preprocessing and mask reconstruction. |
 | Statistics | Median across trials. Throughput divides inputs by loop time. p95 and p99 use nearest rank within each trial. |
-| Startup | Model read, session and device setup. Both runtimes use the same isolated NVIDIA shader cache, primed by accuracy runs. Warm result is the median after {m["warmup"]} warm-up calls. |
+| Startup | Fresh sessions include model reads and device setup. Process launch and input preparation are excluded. Accuracy runs come first, so caches may be warm. Warm result is the median after {m["warmup"]} warm-up calls. |
+| Shader cache | Both processes receive the same NVIDIA cache path. Cache hits were not measured. |
 | RAM | Windows peak working set including startup. Separate pass with 40 calls after warm-up. |
 | VRAM | Process-local video memory across adapters via DXGI. Sampling every 5 ms can miss short peaks. |
 | Windows heap | Separate [MSVC AddressSanitizer](https://learn.microsoft.com/en-us/cpp/sanitizers/asan-runtime) build, all threads. Each resize counts as a request and a free. Controls check Rust, C, process and private heaps before each run. |
-| Rust allocations | Separate build, all threads. 0.01 means one request in 100 calls. Steelix WGPU replays recorded Vulkan commands. |
+| Rust allocations | Separate build, all threads. 0.01 means one request in 100 calls.{replay} |
 | ONNX Runtime pool | `AllocatorGetStats` counts CPU pool requests. [New backing allocations](https://github.com/microsoft/onnxruntime/blob/402979a/onnxruntime/core/framework/bfc_arena.cc) sum changes in reserves, extensions and shrinkages. [WebGPU counts live buffers](https://github.com/microsoft/onnxruntime/blob/402979a/onnxruntime/core/providers/webgpu/allocator.cc#L47-L72). Pool requests can reuse storage. Growing the pool may allocate more memory. |
 
 </details>

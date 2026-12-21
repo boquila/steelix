@@ -530,6 +530,21 @@ class ReportTests(unittest.TestCase):
 
                 self.assertTrue(valid_outputs(name, batch, check["outputs"]))
 
+    def test_trials_distinguish_calls_from_inputs(self):
+        for trial in self.trials:
+            row = trial_row(trial)
+            count = len(trial["latency_ns"])
+            self.assertEqual(row["calls"], count)
+            self.assertEqual(row["inputs_processed"], trial["batch"] * count)
+
+    def test_placement_note_follows_host_settings(self):
+        from performance_report import cpu_setup
+
+        host = {"platform": "Windows", "affinity_disabled": False}
+        self.assertIn("separate cores", cpu_setup(host))
+        host["affinity_disabled"] = True
+        self.assertNotIn("separate cores", cpu_setup(host))
+
     def test_gate_requires_each_output_name_and_shape(self):
         from performance_gate import valid_outputs
 

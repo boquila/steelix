@@ -55,12 +55,13 @@ AddressSanitizer (ASan) observes Rust and native Windows heap requests. Zero mea
 </details>
 
 <details>
-<summary>Hardware, inputs and measurement method · 2026-12-20</summary>
+<summary>Hardware, inputs and measurement method · 2026-12-21</summary>
 
 | Setting | Details |
 | --- | --- |
-| System | AMD Ryzen 9 9950X3D 16-Core Processor · 8 threads · Windows-11-10.0.26300-SP0 |
-| Steelix [`5d7b432`](https://github.com/boquila/steelix/commit/5d7b432e4411963291ef2a126b02756aa9ef4c2d) | WGPU · NVIDIA GeForce RTX 5080 (Vulkan HAL) |
+| System | AMD Ryzen 9 9950X3D 16-Core Processor · 8 CPU inference threads · Windows-11-10.0.26300-SP0 |
+| CPU setup | The thread count applies to inference. Setup can use additional workers. Steelix prefers separate cores sharing one cache. ONNX Runtime uses its default placement. |
+| Steelix [`1d7490c`](https://github.com/boquila/steelix/commit/1d7490c59d8c154262f036bb7b954d5795f0e5dd) | WGPU · NVIDIA GeForce RTX 5080 (Vulkan HAL) |
 | ONNX Runtime `rel-1.31.0` | WebGPU · NVIDIA GeForce RTX 5080 · graphics API unreported. |
 | Batch setup | Steelix fixes input dimensions at load time. ONNX Runtime uses the original dynamic dimensions for DINOv3, Perch and EmbeddingGemma. |
 | YOLO26n-seg | 640 × 640 RGB. Dense detections and mask prototypes, before ranking. Batches 4 and 8 use temporary copies with updated batch dimensions, reshape and resize constants. All three ONNX files matched their pinned SHA-256 hashes. |
@@ -74,7 +75,8 @@ AddressSanitizer (ASan) observes Rust and native Windows heap requests. Zero mea
 | Timing | 3 fresh processes per case, alternating runtime order. 10 warm-ups then 100 calls each. Other apps were running. |
 | Scope | Preloaded inputs through raw outputs in system memory, including transfers. Images and audio use FP32. Text uses INT64 `input_ids` and `attention_mask`. Excludes decoding, preprocessing and mask reconstruction. |
 | Statistics | Median across trials. Throughput divides inputs by loop time. p95 and p99 use nearest rank within each trial. |
-| Startup | Model read, session and device setup. Both runtimes use the same isolated NVIDIA shader cache, primed by accuracy runs. Warm result is the median after 10 warm-up calls. |
+| Startup | Fresh sessions include model reads and device setup. Process launch and input preparation are excluded. Accuracy runs come first, so caches may be warm. Warm result is the median after 10 warm-up calls. |
+| Shader cache | Both processes receive the same NVIDIA cache path. Cache hits were not measured. |
 | RAM | Windows peak working set including startup. Separate pass with 40 calls after warm-up. |
 | VRAM | Process-local video memory across adapters via DXGI. Sampling every 5 ms can miss short peaks. |
 | Windows heap | Separate [MSVC AddressSanitizer](https://learn.microsoft.com/en-us/cpp/sanitizers/asan-runtime) build, all threads. Each resize counts as a request and a free. Controls check Rust, C, process and private heaps before each run. |

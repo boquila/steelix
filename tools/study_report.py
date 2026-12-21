@@ -9,7 +9,7 @@ from pathlib import Path
 import batch_scaling
 from matplotlib import pyplot as plt
 from matplotlib.patches import Rectangle
-from performance_report import backend_name
+from performance_report import backend_name, cpu_setup
 from study import (
     BACKENDS,
     BATCHES,
@@ -332,9 +332,9 @@ def clear_lead(a, b):
     )
 
 
-def matches(item, runtime="steelix"):
+def matches(item, runtime="steelix", *, backends=BACKENDS):
     signature = None
-    for backend in BACKENDS:
+    for backend in backends:
         for b in BATCHES:
             run = item.get(f"{runtime}-{backend}-{b}", {})
             outputs = run.get("outputs")
@@ -648,7 +648,17 @@ def render(records, directory):
         caveat = f"**Steelix raw outputs outside tolerance** · {titles(different)}."
     if ort_different:
         if set(ort_different) == set(different) and not photo_failures:
-            caveat += " ONNX Runtime also differed on those models."
+            if all(
+                n in PHOTO_MODELS
+                and matches(records[n], "ort", backends=("cpu",))
+                and not matches(records[n], "ort", backends=("wgpu",))
+                and records[n]["photo_checks"]["ort"]["cpu"]["outputs"][0]["outside"] == 0
+                and all(records[n][f"ort-wgpu-{b}"].get("cpu_fallback_allowed") for b in BATCHES)
+                for n in ort_different
+            ):
+                caveat += " ONNX Runtime CPU matched the reference. ONNX Runtime WebGPU + CPU also exceeded tolerance."
+            else:
+                caveat += " ONNX Runtime also differed on those models."
         else:
             caveat += (
                 f" **ORT raw mismatch or missing outputs** · {titles(ort_different)}."
@@ -693,15 +703,25 @@ def render(records, directory):
 </details>"""
         for b in BATCHES[1:]
     )
+    gains = [
+        pair
+        for b in BATCHES[1:]
+        for case in batch_scaling.hub_scaling(records, b)
+        for pair in (case.cpu, case.wgpu)
+    ]
+    scaling = ""
+    if gains:
+        leads = sum(a > b for a, b in gains if a is not None and b is not None)
+        scaling = f"Steelix gained more from batching in {leads}/{len(gains)} comparisons on variable-batch models. "
     summary = f"""# Case study · Switching ONNX runtimes
 
-**Steelix won {wins}/{scheduled} speed comparisons.** A win requires at least 1.10× ONNX Runtime’s median speed, a lead in all five trials and passing output checks.
+**Steelix won {wins}/{scheduled} median latency comparisons.** A win requires at least 1.10× ONNX Runtime’s median speed, a lead in all five trials and passing output checks.
 
 All {total} models ran on Steelix CPU and {api} at batches 1, 2, 4 and 8. {passed}/{total} matched every raw value within tolerance.
 
 {caveat}
 
-**[Batching](#batching)** · {batching}
+**[Batching](#batching)** · {scaling}{batching}
 
 [Model source](https://boquila.org/hub) · [Study inputs](../tools/study.json) · [Raw timings and errors](hub-results.json) · [Four detailed benchmarks](performance-comparison.md)
 
@@ -725,6 +745,7 @@ Gains compare each runtime with its own single-input speed. † marks one call p
 | Timing | Five pairs of fresh processes, alternating runtime order. Each uses two warm-ups and five timed batches. Bars show the median of trial medians. Comparisons use unrounded times. |
 | Clear leads | Both runtimes must pass output checks, allowing verified low-score changes. A ~ marks a smaller or inconsistent lead. |
 | Hardware | {host["cpu"]} · {host["threads"]} CPU inference threads · {host["platform"]} · {adapter} |
+| CPU setup | {cpu_setup(host)} |
 | Devices | Steelix {api} and ORT {version} WebGPU (graphics API unreported) with CPU fallback disabled first. ‡ marks a retry with CPU fallback allowed. A dash means no comparable timing.{paths} |
 | Inputs | Both runtimes used the same ONNX graph and seeded random FP32 inputs. HerdNet uses 512 × 512 pixels. AudioBirds uses 469 time steps. |
 | Reference | Each sample separately in Python ONNX Runtime {host["reference"]} CPU. Check names, shapes and every float against `0.0001 + 0.0001 × abs(reference)`. Integer labels and boolean masks must match exactly. |

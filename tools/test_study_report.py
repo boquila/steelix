@@ -30,6 +30,14 @@ class StudyReportTests(unittest.TestCase):
     def setUpClass(cls):
         cls.rows = json.loads(DATA.read_bytes())
 
+    def test_backend_accuracy_requires_every_batch(self):
+        row = deepcopy(self.rows["dinov3-vits16"])
+        self.assertTrue(matches(row, "ort"))
+        row["ort-wgpu-8"]["outputs"][0]["outside"] = 1
+        self.assertFalse(matches(row, "ort"))
+        self.assertTrue(matches(row, "ort", backends=("cpu",)))
+        self.assertFalse(matches(row, "ort", backends=("wgpu",)))
+
     def test_published_comparisons(self):
         self.assertTrue(self.rows)
         self.assertEqual(BATCHES, (1, 2, 4, 8))
@@ -376,11 +384,19 @@ class StudyReportTests(unittest.TestCase):
             )
             scheduled = len(self.rows) * len(BACKENDS) * len(BATCHES)
             self.assertIn(
-                f"Steelix won {wins}/{scheduled} speed comparisons",
+                f"Steelix won {wins}/{scheduled} median latency comparisons",
                 markdown.split("![")[0],
             )
             intro = markdown.split("![")[0]
             self.assertIn("fixed-size exports", intro)
+            gains = [
+                pair
+                for batch in BATCHES[1:]
+                for case in hub_scaling(self.rows, batch)
+                for pair in (case.cpu, case.wgpu)
+            ]
+            wins = sum(a > b for a, b in gains if a is not None and b is not None)
+            self.assertIn(f"batching in {wins}/{len(gains)} comparisons", intro)
             if any(
                 "native_error" in r[f"ort-{dev}-{b}"]
                 for r in self.rows.values()
