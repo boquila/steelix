@@ -84,7 +84,9 @@ def paired(results, models, path, *, throughput, study=None, aggregate=False):
         )
         note = "Includes transfers between host and device."
     rows = sum(device == "CPU" for _, groups in results for device, _, _ in groups)
-    height = 2.85 + 0.62 * rows
+    # Keep one continuous chart, with the key and units near each set of models.
+    breaks = set(range(5, len(results), 5)) if study and not aggregate else set()
+    height = 2.85 + 0.62 * (rows + len(breaks))
     fig, axes = plt.subplots(1, 2, figsize=(14.8, height))
     fig.subplots_adjust(
         left=0.22, right=0.783, top=1 - 1.83 / height, bottom=1 / height, wspace=1.6
@@ -127,7 +129,21 @@ def paired(results, models, path, *, throughput, study=None, aggregate=False):
             )
         pos = 0
         largest = 0
-        for data, groups in results:
+        for index, (data, groups) in enumerate(results):
+            if index in breaks:
+                ax.axhspan(pos - .5, pos + .5, xmin=-1.34 if ax is axes[0] else 0,
+                           xmax=2.6 if ax is axes[0] else 2.4, color="#f0f5f7", clip_on=False, zorder=2)
+                if ax is axes[0]:
+                    coord = blended_transform_factory(fig.transFigure, ax.transData)
+                    for patch, dy in zip(legend[:2], (-.19, .19), strict=True):
+                        ax.plot(.018, pos + dy, "s", ms=9, color=patch.get_facecolor(),
+                                transform=coord, clip_on=False, zorder=3)
+                        ax.text(.032, pos + dy, patch.get_label(), transform=coord,
+                                va="center", color=INK, size=10)
+                for x, name in [(0, heading), *zip(columns, headings, strict=True)]:
+                    ax.text(x, pos, name, transform=ax.get_yaxis_transform(), va="center",
+                            ha="right" if x else "left", weight="bold", size=10, color=INK)
+                pos += 1
             selected = [g for g in groups if g[0] == device]
             scale = 1
             if study:
@@ -153,6 +169,7 @@ def paired(results, models, path, *, throughput, study=None, aggregate=False):
                         color=color,
                         weight=weight,
                         size=size,
+                        gid=f"model-{data['model']}" if text == model else None,
                     )
             for idx, (_, batch, pair) in enumerate(selected):
                 if pos:
@@ -237,5 +254,9 @@ def paired(results, models, path, *, throughput, study=None, aggregate=False):
     if fallback:
         note += f"\n* {fallback}"
     fig.text(0.012, 0.15 / height, note, color=MUTED, size=10.5)
-    fig.savefig(path, dpi=150, facecolor="white", bbox_inches="tight", pad_inches=0.12)
+    # Long catalogs stay searchable and sharp at any zoom.
+    svg = str(path).endswith(".svg")
+    meta = {"Date": None, "Title": title, "Description": subtitle} if svg else None
+    with plt.rc_context({"svg.fonttype": "none", "svg.hashsalt": "steelix"}):
+        fig.savefig(path, dpi=150, facecolor="white", bbox_inches="tight", pad_inches=0.12, metadata=meta)
     plt.close(fig)

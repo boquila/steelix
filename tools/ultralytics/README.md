@@ -43,6 +43,6 @@ Use the same library for the [detailed benchmarks](../../docs/performance-compar
 | Runtime | The same ONNX file and preprocessed inputs in separate processes. Each result is readable on the host. Timings exclude image decoding, resizing, drawing and file export. |
 | Helpers | Re-identification uses eight person crops. Text recognition and orientation use signs from the bus image. |
 | Accuracy | All outputs against ONNX Runtime CPU. WebGPU traces separate compute, copies and fallback. Raw differences trigger a CPU control using the same binary and threads with graph optimizations disabled. The driver reports strict mismatches with a nonzero exit after finishing the sweep. |
-| Measurement | Separate `--passes verify timing memory allocations heap`. Use `--resume` to reuse matching measurements. Verification always reruns. |
+| Measurement | Separate `--passes verify timing memory allocations heap`. With `--resume`, each model and batch reuses only complete passes in the original order. Verification always reruns. |
 
 The runtime harness needs NumPy, OpenCV, Python ONNX Runtime and Rust. Plotting also needs Matplotlib. The Windows heap pass needs the x64 MSVC AddressSanitizer component. The Rust benchmark uses ONNX Runtime 1.31.0 for every baseline and control. The Ultralytics runner records the Python package version. BoquilaHub also uses it for CPU references and detector checks.

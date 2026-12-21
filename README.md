@@ -10,12 +10,14 @@ Run ONNX models in Rust on CPU or WGPU.
 
 [![YOLO26n-seg, DINOv3, Perch v2 and EmbeddingGemma on CPU, Steelix WGPU (Vulkan HAL) and ONNX Runtime WebGPU](docs/assets/performance-overview.png)](docs/performance-comparison.md)
 
+[**All 110 Ultralytics models in one plot**](docs/assets/ultralytics-all.svg) · [Test setup and individual tasks](docs/ultralytics.md)
+
 <details>
 <summary>Ultralytics preview · 110 models on CPU and Vulkan · batches 1, 4 and 8</summary>
 
 [![Steelix vs ONNX Runtime by task, with all three batch sizes](docs/assets/ultralytics-overview.png)](docs/ultralytics.md)
 
-[See every model and the test setup](docs/ultralytics.md) · Steelix led throughput across the catalog. Five calls per setting.
+Five timed calls per setting. Some raw outputs differ.
 
 </details>
 

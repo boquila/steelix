@@ -1,6 +1,7 @@
 """Audit one complete set of Ultralytics measurements before plotting anything."""
 
 from collections import defaultdict
+from datetime import datetime
 import hashlib
 import json
 import math
@@ -51,6 +52,24 @@ def collect(root, app=None):
     return dict(host=json.loads((root / "host.json").read_bytes()), rows=records, controls=controls,
                 build=json.loads(proof.read_bytes()) if proof.is_file() else None,
                 app=[json.loads(line) for line in app.read_text().splitlines()] if app else [])
+
+
+def reusable(plan):
+    """Reuse a whole pass or rerun it in order, even if only one binary changed."""
+    saved = {}
+    previous = None
+    for run, (key, _, path) in plan.items():
+        if not path.is_file():
+            return {}
+        row = json.loads(path.read_bytes())
+        if row.get("case") != key or "result" not in row or not row.get("utc"):
+            return {}
+        stamp = datetime.fromisoformat(row["utc"])
+        if previous is not None and stamp <= previous:
+            return {}
+        saved[run] = row["result"]
+        previous = stamp
+    return saved
 
 
 def sha(s):
@@ -144,6 +163,7 @@ def audit(data, names=MODELS, batches=BATCHES, passes=PASSES):
                for p, (count, _, _) in passes.items() for i in range(count)}
     cases = defaultdict(dict)
     controls = set()
+    timing = defaultdict(list)
     for entry in data["rows"]:
         c, r = entry["case"], entry["result"]
         n, b, side, p, i = key = (c["model"], c["batch"], c["backend"], c["mode"], c["trial"])
@@ -195,6 +215,8 @@ def audit(data, names=MODELS, batches=BATCHES, passes=PASSES):
                 controls.add((n, b))
         elif len(r["latency_ns"]) != runs:
             raise ValueError(f"Wrong sample count for {key}")
+        if p == "timing":
+            timing[n, b].append((datetime.fromisoformat(entry["utc"]), i, side))
         if p == "heap":
             a = r["allocation_counters"]["heap"]
             same("asan", sha(c["asan"]))
@@ -208,6 +230,14 @@ def audit(data, names=MODELS, batches=BATCHES, passes=PASSES):
         cases[n, b, side][p, i] = r
     if pending:
         raise ValueError(f"{len(pending)} missing measurements, including {min(pending)}")
+    for key, events in timing.items():
+        events.sort()
+        first = [side for _, i, side in events if i == 1]
+        expected = [(i, s) for i in range(1, passes["timing"][0]+1)
+                    for s in (first if i % 2 else first[::-1])]
+        if (len({t for t, _, _ in events}) != len(events)
+                or [(i, s) for _, i, s in events] != expected):
+            raise ValueError(f"Timing trials did not alternate for {key}")
     variants = {"timing", "allocations", "heap"} & set(passes)
     if len({identities[rt, t] for rt in ("ort", "steelix") for t in variants}) != len(variants)*2:
         raise ValueError("Instrumentation builds overlap")

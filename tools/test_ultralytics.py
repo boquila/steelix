@@ -184,7 +184,9 @@ class MeasurementPairs(unittest.TestCase):
                             a["heap"] = dict(runs=runs, collector=records.heap_counts.COLLECTOR,
                                              runtime_sha256=c["asan"], controls=records.heap_counts.CONTROLS,
                                              requests=0, frees=0, bytes=0, rust_requests=0, rust_frees=0)
-                    row = dict(case=c, result=r)
+                    order = records.SIDES[::-1 if i % 2 else 1]
+                    offset = i * len(order) + order.index(side)
+                    row = dict(case=c, result=r, utc=f"2026-01-01T12:00:{offset:02}+00:00")
                     self.data["rows"].append(row)
                     self.rows[side, mode, i+1] = row
 
@@ -205,6 +207,27 @@ class MeasurementPairs(unittest.TestCase):
         self.data["build"]["runtime"] = "d"*64
         binaries["timing"] = "a"*64
         with self.assertRaisesRegex(ValueError, "Different Steelix timing build"):
+            self.audit()
+
+    def test_resume_requires_both_runtimes_in_the_planned_order(self):
+        with TemporaryDirectory() as tmp:
+            plan = {}
+            for side in self.records.SIDES:
+                item = self.rows[side, "timing", 1]
+                path = Path(tmp) / side
+                plan[side] = (item["case"], None, path)
+                self.assertFalse(self.records.reusable(plan))
+                path.write_text(json.dumps(item))
+            self.assertEqual(len(self.records.reusable(plan)), 4)
+            self.assertFalse(self.records.reusable(dict(reversed(plan.items()))))
+            plan["steelix-cpu"][0]["binary"] = "0"*64
+            self.assertFalse(self.records.reusable(plan))
+
+    def test_timing_pairs_must_alternate(self):
+        a = self.rows["steelix-cpu", "timing", 3]
+        b = self.rows["ort-cpu", "timing", 3]
+        a["utc"], b["utc"] = b["utc"], a["utc"]
+        with self.assertRaisesRegex(ValueError, "did not alternate"):
             self.audit()
 
     def test_tail_times_use_every_call(self):
@@ -320,6 +343,25 @@ class MeasurementPairs(unittest.TestCase):
 
 
 class StudyPairs(unittest.TestCase):
+    def test_combined_plot_labels_the_shared_vulkan_api(self):
+        from unittest.mock import patch
+        from tools.ultralytics import summary
+
+        host = dict(cpu="CPU", libraries={"webgpu_dawn.dll": "abc"}, ort_webgpu="Vulkan")
+        row = dict(host=host, **{"steelix-wgpu-1": {"device": "GPU (Vulkan)"}})
+        source = dict(host=dict(cpu="CPU", vulkan="abc"), rows=[])
+        results = [(dict(host=dict(steelix_gpu="GPU (Vulkan HAL)")),
+                    [(d, b, {"steelix": dict(backend="CPU", samples_per_second=1, median_ms=1),
+                             "ort": dict(backend="CPU", samples_per_second=1, median_ms=1)})
+                     for d in ("CPU", "GPU") for b in summary.BATCHES])]
+        with patch.object(summary, "validate_coverage"), patch.object(summary, "split_hub",
+                return_value={"joint": [], "serial": []}):
+            _, plot = summary.cross_study(results, source, {"a": row})
+            self.assertEqual(plot[0][1][-1][2]["steelix"]["backend"], "WGPU (Vulkan)")
+            row["steelix-wgpu-1"]["device"] = "Other (Vulkan)"
+            with self.assertRaisesRegex(ValueError, "adapter changed"):
+                summary.cross_study(results, source, {"a": row})
+
     def test_missing_hub_outputs_fail_the_combined_gate(self):
         from tools.ultralytics.report import exceptions
         failures = list(exceptions([], {}, {"example": {}}))
@@ -360,6 +402,20 @@ class PublishedStudy(unittest.TestCase):
         self.assertEqual(set(labels), set(records.MODELS))
         self.assertEqual(sum(map(len, parts.values())), len(labels))
         _, grouped = summary.overview(parts)
+        from collections import Counter
+        import xml.etree.ElementTree as ET
+        catalog = "assets/ultralytics-all.svg"
+        svg = ET.parse(docs / catalog)
+        self.assertIn(catalog, card)
+        self.assertIn(catalog, (docs.parent / "README.md").read_text(encoding="utf-8"))
+        self.assertCountEqual([e.get("id") for e in svg.iter() if e.get("id", "").startswith("model-")],
+                              ["model-" + name for name in labels])
+        text = [e.text for e in svg.findall(".//{*}text")]
+        for batch in records.BATCHES:
+            self.assertEqual(text.count(f"Batch {batch}"), len(labels))
+        rates = Counter(f"{item['samples_per_second']:.1f}" for _, group in results
+                        for _, _, pair in group for item in pair.values())
+        self.assertFalse(rates - Counter(text))
         for task in [*parts, "overview"]:
             file = f"assets/ultralytics-{task}.png"
             self.assertTrue((docs / file).is_file())

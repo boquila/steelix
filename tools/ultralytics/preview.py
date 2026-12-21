@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 
 from records import audit, collect
+from figures import catalog
 from summary import TASKS, groups, overview, tasks
 from latency_plot import paired
 
@@ -19,6 +20,7 @@ def chart(data):
     parts = tasks(results)
     names, rows = overview(parts)
     assets = DOCS / "assets"
+    catalog(results, labels, assets, "Ultralytics preview")
     paired(rows, names, assets / "ultralytics-overview.png", throughput=True,
            study="Ultralytics preview", aggregate=True)
     for task, values in parts.items():

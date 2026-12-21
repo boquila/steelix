@@ -14,7 +14,7 @@ import accuracy
 from cases import prepare
 from prepare import BATCHES, CACHE, HERE, MODELS, REVISION, digest, runtime_digest
 from providers import summarize
-from records import PASSES, SIDES
+from records import PASSES, SIDES, reusable
 
 sys.path.insert(0, str(HERE.parent))
 import heap_counts
@@ -54,12 +54,9 @@ def write(file, data):
     tmp.replace(file)
 
 
-def execute(args, case, side, mode, trial, folder, ref):
-    name, batch = case["model"], case["batch"]
-    runtime, device = side.split("-")
-    gpu = device != "cpu"
-    api = device if gpu and runtime == "ort" else None
-    kind = "vulkan" if api == "vulkan" else "stock"
+def measurement(args, case, side, mode, trial, folder):
+    runtime = side.split("-")[0]
+    kind = "vulkan" if side == "ort-vulkan" else "stock"
     lib = args.bin / ("raw-" + kind)
     variant = mode if mode in ("allocations", "heap") else "timing"
     binary = lib / f"{runtime}-{variant}.exe"
@@ -75,17 +72,21 @@ def execute(args, case, side, mode, trial, folder, ref):
         key["asan"] = sha(args.asan)
     if verify:
         key["reference"] = sha(args.bin / "raw-stock/ort-timing.exe")
-    # Always save and compare a fresh set of outputs against one reference.
-    if args.resume and dest.is_file() and not verify:
-        row = json.loads(dest.read_bytes())
-        if row.get("case") == key and "result" in row:
-            return row["result"], ref
+    return key, binary, dest
+
+
+def execute(args, key, binary, dest, ref):
+    name, batch, side, mode = key["model"], key["batch"], key["backend"], key["mode"]
+    runtime, device = side.split("-")
+    gpu = device != "cpu"
+    api = device if gpu and runtime == "ort" else None
+    verify = mode == "verify"
     work = args.cache / str(batch)
     try:
         info, version = launch(
             name, binary, batch, "wgpu" if gpu else "cpu", "allocations" if mode == "heap" else mode,
-            runs, verify, cache=args.cache, webgpu=api, profile=verify, allow_cpu=True,
-            asan=args.asan if mode == "heap" else None, warmup=warmup, require_joint=False,
+            key["runs"], verify, cache=args.cache, webgpu=api, profile=verify, allow_cpu=True,
+            asan=args.asan if mode == "heap" else None, warmup=key["warmup"], require_joint=False,
         )
         if runtime == "ort":
             info.update(ort_build=version, execution_batch=batch)
@@ -156,7 +157,8 @@ def main():
     args.host = digest(file)
     failures = 0
     start = time.monotonic()
-    for i, name in enumerate(args.models):
+    for name in args.models:
+        i = MODELS.index(name)
         for batch in args.batches:
             case = prepare(args.dir, args.cache, name, batch)
             dest = args.output / name / str(batch)
@@ -167,32 +169,39 @@ def main():
                     (dest / "control.json").unlink(missing_ok=True)
                 ref = None
                 check_control = False
+                plan = {}
                 for trial in range(1, (args.trials if mode == "timing" else 1) + 1):
                     order = args.backends[::1 if (i + trial) % 2 else -1]
                     if mode == "verify":
                         order = list(dict.fromkeys(["ort-cpu", *order]))
                     for side in order:
-                        print(f"{time.monotonic()-start:6.1f}s", name, batch, side, mode, trial, end=" ", flush=True)
-                        try:
-                            info, ref = execute(args, case, side, mode, trial, dest, ref)
-                            identity = (info["device"], info["execution_batch"], info.get("ort_build"))
-                            if devices.setdefault(side, identity) != identity:
-                                raise ValueError(f"{side} changed device, execution batch or runtime build")
-                            if mode == "timing":
-                                print(f"{statistics.median(info['latency_ns']) / 1e6:.3f} ms", flush=True)
-                            elif mode == "verify":
-                                diff = sum(o["outside"] for o in info["outputs"])
-                                changes = sum(accuracy.decision_changes(o) for o in info["outputs"])
-                                check_control |= bool(diff or changes)
-                                failures += bool(diff or changes)
-                                print(f"DIFF {diff}, decisions {changes}" if diff or changes else "ok", flush=True)
-                            else:
-                                print("ok", flush=True)
-                        except (RuntimeError, ValueError, OSError) as exc:
-                            print("ERROR", str(exc)[-400:], flush=True)
-                            failures += 1
-                            if mode == "verify" and side == "ort-cpu":
-                                break
+                        plan[trial, side] = measurement(args, case, side, mode, trial, dest)
+                cached = reusable(plan) if args.resume and mode != "verify" else {}
+                for (trial, side), job in plan.items():
+                    print(f"{time.monotonic()-start:6.1f}s", name, batch, side, mode, trial, end=" ", flush=True)
+                    try:
+                        if cached:
+                            info = cached[trial, side]
+                        else:
+                            info, ref = execute(args, *job, ref)
+                        identity = (info["device"], info["execution_batch"], info.get("ort_build"))
+                        if devices.setdefault(side, identity) != identity:
+                            raise ValueError(f"{side} changed device, execution batch or runtime build")
+                        if mode == "timing":
+                            print(f"{statistics.median(info['latency_ns']) / 1e6:.3f} ms", flush=True)
+                        elif mode == "verify":
+                            diff = sum(o["outside"] for o in info["outputs"])
+                            changes = sum(accuracy.decision_changes(o) for o in info["outputs"])
+                            check_control |= bool(diff or changes)
+                            failures += bool(diff or changes)
+                            print(f"DIFF {diff}, decisions {changes}" if diff or changes else "ok", flush=True)
+                        else:
+                            print("ok", flush=True)
+                    except (RuntimeError, ValueError, OSError) as exc:
+                        print("ERROR", str(exc)[-400:], flush=True)
+                        failures += 1
+                        if mode == "verify" and side == "ort-cpu":
+                            break
                 if check_control:
                     # Identical CPU binary, inputs and threads. Change only graph optimizations.
                     exe = args.bin / "raw-stock/ort-timing.exe"

@@ -65,10 +65,13 @@ def document(results, cases, hub):
     wins = rates["steelix"]
     headline = ("Steelix led median throughput for every model, backend and batch size." if wins == total
                 else f"Steelix led median throughput in {wins} of {total} comparisons.")
-    issues = [side for (_, _, side), g in cases.items() if records.quality(g) not in
-              ("within tolerance", "control confirms low scores")]
-    quality = ("Some raw outputs differ. [See the checks](#output-checks)." if issues else
-               "The raw checks passed, including confirmed low-score differences.")
+    checks = {records.quality(g) for g in cases.values()}
+    if "decision change" in checks:
+        quality = "Timings include cases with [prediction differences](#output-checks)."
+    elif checks - {"within tolerance", "control confirms low scores"}:
+        quality = "Some [raw outputs differ](#output-checks)."
+    else:
+        quality = "The [output checks](#output-checks) passed."
     n_app = len(IMAGES) * len(records.BATCHES) * 2
     tasks = "\n".join(f"| {name} | [Throughput](assets/ultralytics-{key}.png) | "
                       f"[Median, p95 and p99](assets/ultralytics-{key}-tails.png) |"
@@ -77,7 +80,7 @@ def document(results, cases, hub):
 
 **{headline}** {quality}
 
-{len(results)} models · Both runtimes process the full batch in one call · 100 timed calls per setting
+[**All {len(results)} models in one scrollable plot**](assets/ultralytics-all.svg) · Batches 1, 4 and 8 · 100 timed calls per setting
 
 {plot("overview", "Inputs per second, warm latency and gain at batches 1, 4 and 8")}
 

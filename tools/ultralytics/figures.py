@@ -93,11 +93,17 @@ def outcomes(results, cases, assets):
            names, statuses, [("Model and batch pairs", data)])
 
 
+def catalog(results, labels, assets, study="Ultralytics"):
+    paired(results, labels, assets/"ultralytics-all.svg", throughput=True,
+           study=f"{study}   ·   {len(results)} models")
+
+
 def render(results, labels, comparison, cases, assets):
     parts = tasks(results)
     names, rows = overview(parts)
     api, _, _ = gpu_backends(rows, names)
     assets.mkdir(exist_ok=True)
+    catalog(results, labels, assets)
     paired(rows, names, assets/"ultralytics-overview.png", throughput=True, study="Ultralytics", aggregate=True)
     paired(rows, names, assets/"ultralytics-latency.png", throughput=False, study="Ultralytics", aggregate=True)
     performance_report.overview(rows, assets/"ultralytics-load.png", startup=True, models=names, aggregate=True)

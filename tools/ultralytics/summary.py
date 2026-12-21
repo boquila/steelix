@@ -14,18 +14,18 @@ import batch_scaling
 from performance_gate import matrix, outcome
 from performance_report import backend_name
 from study import MODELS as HUB
-from study_report import latency, validate_coverage
+from study_report import adapter_id, latency, validate_coverage
 
 
 def group_names(info):
     """Use short titles in the plots. Preserve exact file names in the CSV."""
     name, task = info["model"], info["task"]
     if task == "orientation":
-        return "PP-LCNet", "Text orientation"
+        return "PP-LCNet x0.25", "Text orientation"
     if task == "recognition":
         if name.startswith("PP-OCRv6"):
             return "PP-OCRv6", "Medium recognizer"
-        return "PP-OCRv5", name.partition("_")[0] + " · mobile"
+        return name.partition("_")[0] + "_PP-OCRv5", "Mobile recognizer"
     kinds = {"detect": "Detection", "pose": "Pose", "segment": "Instance masks",
              "classify": "Classification", "depth": "Depth", "semantic": "Semantic masks",
              "obb": "Text detection" if name.endswith("-text") else "Rotated boxes",
@@ -56,7 +56,7 @@ def groups(data, cases, passes=PASSES):
 
 TASKS = {
     "detect": "Detection", "segment": "Instance masks", "pose": "Pose",
-    "classify": "Classification", "obb": "Rotated boxes", "semantic": "Semantic masks",
+    "classify": "Classification", "obb": "Rotated boxes & text", "semantic": "Semantic masks",
     "depth": "Depth", "reid": "Re-identification", "recognition": "Read text",
     "orientation": "Text orientation",
 }
@@ -205,6 +205,10 @@ def cross_study(results, archive, hub):
     host["libraries"] = {"webgpu_dawn.dll": host.pop("vulkan")}
     if host != first["host"]:
         raise ValueError("Host or Dawn build changed between studies")
+    # The Hub study can combine Vulkan HAL replay and portable WGPU.
+    gpu = adapter_id("steelix", results[0][0]["host"]["steelix_gpu"])
+    if gpu != adapter_id("steelix", first["steelix-wgpu-1"]["device"]):
+        raise ValueError("Steelix adapter changed between studies")
     for e in archive["rows"]:
         c, r = e["case"], e["result"]
         rt, device = c["backend"].split("-")
@@ -237,7 +241,7 @@ def cross_study(results, archive, hub):
                         group = [one[f"{rt}-{backend}-{b}"] for one in items]
                         rates = [batch_scaling.rate(x, b) for x in group]
                         times = [latency(x) for x in group]
-                    provider = backend_name(rt, backend, results[0][0]["host"]["steelix_gpu"])
+                    provider = backend_name(rt, backend, gpu)
                     if device == "GPU" and rt == "ort" and any(
                         " + CPU" in r["backend"] if key == "ultra" else r["cpu_fallback_allowed"]
                         for r in group
