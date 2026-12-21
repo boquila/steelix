@@ -1,10 +1,39 @@
 use super::*;
 
+// The only packed formats have either 16 or 32 storage words per row
+// of a 32-column panel. Check once before specializing the inner loops.
+pub(super) fn compact(k: usize, n: usize, weights: &[f32]) -> bool {
+    let full = n
+        .checked_next_multiple_of(32)
+        .and_then(|v| v.checked_mul(k))
+        .unwrap();
+    assert!(weights.len() == full || weights.len() == full / 2);
+    weights.len() == full / 2
+}
+
+// SAFETY: p points to WORDS readable f32 values, where WORDS is 16 or 32.
+#[inline]
+#[target_feature(enable = "avx512f")]
+pub(super) unsafe fn load<const WORDS: usize>(p: *const f32) -> [__m512; 2] {
+    const { assert!(WORDS == 16 || WORDS == 32) };
+    unsafe {
+        if WORDS == 16 {
+            let bits = _mm512_loadu_si512(p.cast());
+            [
+                _mm512_castsi512_ps(_mm512_slli_epi32::<16>(bits)),
+                _mm512_castsi512_ps(_mm512_and_si512(bits, _mm512_set1_epi32(-65536))),
+            ]
+        } else {
+            [_mm512_loadu_ps(p), _mm512_loadu_ps(p.add(16))]
+        }
+    }
+}
+
 // For wide projections, a complete weight panel can exceed the private
-// cache. Visit consecutive panels together in 32 KiB strips and reuse the same
+// cache. Visit consecutive panels together in strips of up to 32 KiB and reuse the same
 // input rows across all panels. Accumulate in output storage, in K order.
 #[target_feature(enable = "avx512f")]
-pub(super) unsafe fn blocked<const PANELS: usize>(
+pub(super) unsafe fn blocked<const PANELS: usize, const WORDS: usize>(
     m: usize,
     k: usize,
     n: usize,
@@ -19,7 +48,7 @@ pub(super) unsafe fn blocked<const PANELS: usize>(
         for base in (0..k).step_by(STRIP) {
             let end = (base + STRIP).min(k);
             for panel in first..first + PANELS {
-                let b = &weights[panel * k * 32..(panel + 1) * k * 32];
+                let b = &weights[panel * k * WORDS..(panel + 1) * k * WORDS];
                 let col = panel * 32;
                 // SAFETY: this worker owns these columns for all rows,
                 // including across strips. Each panel holds k full vectors
@@ -31,7 +60,7 @@ pub(super) unsafe fn blocked<const PANELS: usize>(
                         let d = out.ptr().add(i * n + col);
                         if rows <= 2 {
                             for j in 0..rows {
-                                strip::<1>(
+                                strip::<1, WORDS>(
                                     a.add(j * k),
                                     b.as_ptr(),
                                     d.add(j * n),
@@ -42,7 +71,7 @@ pub(super) unsafe fn blocked<const PANELS: usize>(
                                 );
                             }
                         } else {
-                            strip::<8>(a, b.as_ptr(), d, k, n, rows, base..end);
+                            strip::<8, WORDS>(a, b.as_ptr(), d, k, n, rows, base..end);
                         }
                     }
                 }
@@ -53,7 +82,7 @@ pub(super) unsafe fn blocked<const PANELS: usize>(
 
 #[inline]
 #[target_feature(enable = "avx512f")]
-unsafe fn strip<const R: usize>(
+unsafe fn strip<const R: usize, const WORDS: usize>(
     x: *const f32,
     b: *const f32,
     dst: *mut f32,
@@ -74,8 +103,7 @@ unsafe fn strip<const R: usize>(
             }
         }
         for t in range {
-            let w0 = _mm512_loadu_ps(b.add(t * 32));
-            let w1 = _mm512_loadu_ps(b.add(t * 32 + 16));
+            let [w0, w1] = load::<WORDS>(b.add(t * WORDS));
             for (j, a) in acc.iter_mut().enumerate() {
                 let v = _mm512_set1_ps(*x.add(j.min(rows - 1) * k + t));
                 a[0] = _mm512_fmadd_ps(v, w0, a[0]);
@@ -118,9 +146,9 @@ impl Slabs {
 
 // A pair of existing 32-column panels forms one 64-column output band.
 // Use six query rows so all 24 accumulators and four weight vectors can
-// stay in registers. A depth of 128 touches 32 KiB of paired weights.
+// stay in registers. A depth of 128 touches at most 32 KiB of paired weights.
 #[target_feature(enable = "avx512f")]
-pub(super) unsafe fn paired(
+pub(super) unsafe fn paired<const WORDS: usize>(
     slabs: Slabs,
     [m, k, n]: [usize; 3],
     x: &[f32],
@@ -136,7 +164,7 @@ pub(super) unsafe fn paired(
     (0..bands * count).into_par_iter().for_each(|task| {
         let index = task % bands;
         let slab = task / bands;
-        let w = &weights[index * k * 64..(index + 1) * k * 64];
+        let w = &weights[index * k * 2 * WORDS..(index + 1) * k * 2 * WORDS];
         let col = index * 64;
         let final_base = (k - 1) / DEPTH * DEPTH;
         let end = slabs.bounds[slab + 1] as usize;
@@ -147,7 +175,7 @@ pub(super) unsafe fn paired(
             // Intermediate strips store unmodified partial sums.
             unsafe {
                 for base in (0..final_base).step_by(DEPTH) {
-                    band(
+                    band::<WORDS>(
                         [k, n, col],
                         x,
                         w,
@@ -157,7 +185,7 @@ pub(super) unsafe fn paired(
                         |z, _, _| z,
                     );
                 }
-                band(
+                band::<WORDS>(
                     [k, n, col],
                     x,
                     w,
@@ -173,7 +201,7 @@ pub(super) unsafe fn paired(
 
 #[inline]
 #[target_feature(enable = "avx512f")]
-unsafe fn band(
+unsafe fn band<const WORDS: usize>(
     [k, n, col]: [usize; 3],
     x: &[f32],
     w: &[f32],
@@ -187,7 +215,7 @@ unsafe fn band(
     // col..col+64. The short tail must not repeat a partial accumulation.
     unsafe {
         for i in (rows.start..full).step_by(6) {
-            pair::<6>(
+            pair::<6, WORDS>(
                 x.as_ptr().add(i * k),
                 w.as_ptr(),
                 dst.add(i * n + col),
@@ -198,7 +226,7 @@ unsafe fn band(
             );
         }
         for i in full..rows.end {
-            pair::<1>(
+            pair::<1, WORDS>(
                 x.as_ptr().add(i * k),
                 w.as_ptr(),
                 dst.add(i * n + col),
@@ -213,7 +241,7 @@ unsafe fn band(
 
 #[inline]
 #[target_feature(enable = "avx512f")]
-unsafe fn pair<const R: usize>(
+unsafe fn pair<const R: usize, const WORDS: usize>(
     x: *const f32,
     w: *const f32,
     dst: *mut f32,
@@ -232,14 +260,11 @@ unsafe fn pair<const R: usize>(
                 }
             }
         }
-        let hi = w.add(k * 32);
+        let hi = w.add(k * WORDS);
         for t in range {
-            let values = [
-                _mm512_loadu_ps(w.add(t * 32)),
-                _mm512_loadu_ps(w.add(t * 32 + 16)),
-                _mm512_loadu_ps(hi.add(t * 32)),
-                _mm512_loadu_ps(hi.add(t * 32 + 16)),
-            ];
+            let [a, b] = load::<WORDS>(w.add(t * WORDS));
+            let [c, d] = load::<WORDS>(hi.add(t * WORDS));
+            let values = [a, b, c, d];
             for (r, row) in acc.iter_mut().enumerate() {
                 let v = _mm512_set1_ps(*x.add(r * k + t));
                 for j in 0..4 {
@@ -314,12 +339,33 @@ pub(in crate::cpu) fn retained<const INPUT: bool, const OUTPUT: bool>(
             && n >= 256
             && n.is_multiple_of(32)
             && x.len() >= m.checked_mul(k).unwrap()
-            && weights.len() == k.checked_mul(n).unwrap()
             && dst.len() == m.checked_mul(n).unwrap()
     );
+
+    // SAFETY: the checked dimensions and storage length cover every tile.
+    unsafe {
+        if compact(k, n, weights) {
+            retained_packed::<INPUT, OUTPUT, 16>(tiles, k, n, x, weights, dst);
+        } else {
+            retained_packed::<INPUT, OUTPUT, 32>(tiles, k, n, x, weights, dst);
+        }
+    }
+}
+
+#[target_feature(enable = "avx512f")]
+unsafe fn retained_packed<const INPUT: bool, const OUTPUT: bool, const WORDS: usize>(
+    tiles: &Tiles,
+    k: usize,
+    n: usize,
+    x: &[f32],
+    weights: &[f32],
+    dst: &mut [f32],
+) {
+    let active = &tiles.active;
+    let count = tiles.count;
     let output = Output(dst.as_mut_ptr());
     weights
-        .par_chunks_exact(k * 32)
+        .par_chunks_exact(k * WORDS)
         .enumerate()
         .for_each(|(panel, w)| {
             // SAFETY: every worker owns its columns for all rows, and every
@@ -330,7 +376,7 @@ pub(in crate::cpu) fn retained<const INPUT: bool, const OUTPUT: bool>(
                 for (tile, &i) in active[..count].iter().enumerate() {
                     let input = if INPUT { tile * 8 } else { usize::from(i) };
                     let output = if OUTPUT { tile * 8 } else { usize::from(i) };
-                    strip::<8>(
+                    strip::<8, WORDS>(
                         x.as_ptr().add(input * k),
                         w.as_ptr(),
                         col.add(output * n),
@@ -397,7 +443,7 @@ fn repeated_projection_matches_dense_after_uneven_runs_and_slot_reuse() {
                 x.copy_within(start * k..(start + 1) * k, i * k);
             }
         }
-        blocked::<1>(m, k, n, &x, &weights, &mut expected);
+        blocked::<1, 32>(m, k, n, &x, &weights, &mut expected);
         let tiles = Tiles::select(m, k, &x).unwrap();
         retained::<false, false>(&tiles, [m, k, n], &x, &weights, &mut actual);
         assert_eq!(actual, expected);
@@ -460,9 +506,9 @@ fn paired_panels_keep_k_order_and_all_row_tails() {
         let mut actual = vec![f32::NAN; m * n];
         // SAFETY: all rows and both halves of each weight pair are present.
         unsafe {
-            blocked::<1>(m, k, n, &x, &weights, &mut reference);
+            blocked::<1, 32>(m, k, n, &x, &weights, &mut reference);
             let slabs = Slabs::plan(m, n / 64, workers).unwrap();
-            paired(slabs, [m, k, n], &x, &weights, &mut actual, |z, _, _| z);
+            paired::<32>(slabs, [m, k, n], &x, &weights, &mut actual, |z, _, _| z);
         }
         assert!(
             actual

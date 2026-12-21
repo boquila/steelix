@@ -1,5 +1,7 @@
 //! AVX-512 spatial microkernel. Keep eight output pixels and one or two
 //! channel vectors live across the whole reduction. Skip im2col.
+#[cfg(test)]
+mod bfloat_tests;
 pub(super) mod projection;
 pub(super) mod resize;
 pub(super) mod stem;
@@ -645,10 +647,27 @@ fn project<const MAX: bool, const POST: bool>(
             && m.checked_mul(k).is_some_and(|len| x.len() >= len)
             && (!MAX || m.is_multiple_of(64))
             && m.checked_mul(n) == dst.len().checked_mul(if MAX { 64 } else { 1 })
-            && n.checked_next_multiple_of(32)
-                .and_then(|v| v.checked_mul(k))
-                == Some(weights.len())
     );
+    // SAFETY: the checks above cover x and dst. The packed length
+    // determines the number of storage words per 32 output channels.
+    unsafe {
+        if projection::compact(k, n, weights) {
+            project_packed::<MAX, POST, 16>(layout, [m, k, n], x, weights, dst, finish);
+        } else {
+            project_packed::<MAX, POST, 32>(layout, [m, k, n], x, weights, dst, finish);
+        }
+    }
+}
+
+#[target_feature(enable = "avx512f")]
+unsafe fn project_packed<const MAX: bool, const POST: bool, const WORDS: usize>(
+    layout: Panels,
+    [m, k, n]: [usize; 3],
+    x: &[f32],
+    weights: &[f32],
+    dst: &mut [f32],
+    finish: impl Fn(__m512, usize, usize) -> __m512 + Sync,
+) {
     // SAFETY: each tiled route requires complete weight panels and a
     // full-size destination. Only paired panels support a final store op.
     unsafe {
@@ -656,15 +675,15 @@ fn project<const MAX: bool, const POST: bool>(
             Panels::Direct => {}
             Panels::Paired(slabs) => {
                 assert!(!MAX && n.is_multiple_of(64));
-                return projection::paired(slabs, [m, k, n], x, weights, dst, finish);
+                return projection::paired::<WORDS>(slabs, [m, k, n], x, weights, dst, finish);
             }
             Panels::Strip32 => {
                 assert!(!MAX && !POST && n.is_multiple_of(32));
-                return projection::blocked::<1>(m, k, n, x, weights, dst);
+                return projection::blocked::<1, WORDS>(m, k, n, x, weights, dst);
             }
             Panels::Strip128 => {
                 assert!(!MAX && !POST && n.is_multiple_of(128));
-                return projection::blocked::<4>(m, k, n, x, weights, dst);
+                return projection::blocked::<4, WORDS>(m, k, n, x, weights, dst);
             }
         }
     }
@@ -677,7 +696,7 @@ fn project<const MAX: bool, const POST: bool>(
             let panel = tile % panels;
             let start = tile / panels * slab;
             let end = (start + slab).min(m);
-            let b = &weights[panel * k * 32..(panel + 1) * k * 32];
+            let b = &weights[panel * k * WORDS..(panel + 1) * k * WORDS];
             let col = panel * 32;
             // SAFETY: each tile owns [col, min(col+32,n)) on rows start..end. The
             // final stores are masked to the actual column count.
@@ -687,8 +706,7 @@ fn project<const MAX: bool, const POST: bool>(
                     let mut acc = [[_mm512_setzero_ps(); 2]; 8];
                     let rows = (end - i).min(8);
                     for t in 0..k {
-                        let w0 = _mm512_loadu_ps(b.as_ptr().add(t * 32));
-                        let w1 = _mm512_loadu_ps(b.as_ptr().add(t * 32 + 16));
+                        let [w0, w1] = projection::load::<WORDS>(b.as_ptr().add(t * WORDS));
                         for (j, a) in acc.iter_mut().enumerate() {
                             let v = _mm512_set1_ps(*x.as_ptr().add((i + j.min(rows - 1)) * k + t));
                             a[0] = _mm512_fmadd_ps(v, w0, a[0]);

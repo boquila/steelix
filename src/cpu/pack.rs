@@ -5,7 +5,33 @@ const ROWS: usize = 32;
 const WIDTH: usize = 32;
 const TILE: usize = ROWS * WIDTH;
 
+// Pair channels j and j+16. Each f32 is opaque storage for two upper
+// halves, so the kernel recovers both vectors with one shift and one mask.
+fn pair(row: &[f32]) -> [f32; 16] {
+    let v = &row[..WIDTH];
+    std::array::from_fn(|j| f32::from_bits((v[j].to_bits() >> 16) | v[j + 16].to_bits()))
+}
+
+fn compress_in_place(weights: &mut Vec<f32>) {
+    // Compress towards the front so no write clobbers a future row.
+    for i in 0..weights.len() / WIDTH {
+        let v = pair(&weights[i * WIDTH..]);
+        weights[i * 16..][..16].copy_from_slice(&v);
+    }
+    weights.truncate(weights.len() / 2);
+    weights.shrink_to_fit();
+}
+
 pub(super) fn projection(weights: &mut Vec<f32>, k: usize, n: usize, capacity: usize) {
+    // A single nonzero discarded bit requires the entire FP32 layout.
+    // Reject ordinary weights before scheduling a parallel scan.
+    let compact = weights
+        .iter()
+        .take(WIDTH)
+        .all(|x| x.to_bits() & 0xffff == 0)
+        && weights
+            .par_chunks(32 * 1024)
+            .all(|chunk| chunk.iter().fold(0u32, |bits, x| bits | x.to_bits()) & 0xffff == 0);
     // Limit temporary storage to a stripe of at most 32 MiB for large weights.
     // Reallocation would briefly require another complete matrix.
     if weights.len() >= 16 * 1024 * 1024
@@ -15,6 +41,31 @@ pub(super) fn projection(weights: &mut Vec<f32>, k: usize, n: usize, capacity: u
         && weights.capacity() >= capacity
     {
         in_place(weights, k, n);
+        if compact {
+            compress_in_place(weights);
+        }
+        return;
+    }
+    if compact {
+        let mut panels = vec![0.; capacity / 2];
+        panels
+            .par_chunks_exact_mut(16 * k)
+            .with_min_len(8)
+            .enumerate()
+            .for_each(|(i, panel)| {
+                let width = (n - i * WIDTH).min(WIDTH);
+                for (row, v) in panel.as_chunks_mut::<16>().0.iter_mut().enumerate() {
+                    let source = &weights[row * n + i * WIDTH..];
+                    *v = if width == WIDTH {
+                        pair(source)
+                    } else {
+                        let mut padded = [0.; WIDTH];
+                        padded[..width].copy_from_slice(&source[..width]);
+                        pair(&padded)
+                    };
+                }
+            });
+        *weights = panels;
         return;
     }
     let mut panels = vec![0.; capacity];
@@ -85,6 +136,28 @@ fn in_place(weights: &mut Vec<f32>, k: usize, n: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn in_place_compression_keeps_padded_panels_bit_exact() {
+        // Exercise the large-matrix path with a small stripe and partial
+        // panels ending on either side of the 16-channel split.
+        let k = 4 * ROWS;
+        for n in [65usize, 81] {
+            let padded = n.next_multiple_of(WIDTH);
+            let mut weights = Vec::with_capacity(k * padded);
+            weights.extend((0..k * n).map(|i| f32::from_bits((i as u32 * 40503) << 16)));
+            let mut direct = weights.clone();
+            projection(&mut direct, k, n, k * padded);
+            in_place(&mut weights, k, n);
+            compress_in_place(&mut weights);
+            assert_eq!(weights.len(), k * padded / 2);
+            assert_eq!(weights.len(), direct.len());
+            for (a, b) in weights.iter().zip(direct) {
+                assert_eq!(a.to_bits(), b.to_bits());
+            }
+        }
+    }
+
     #[test]
     fn in_place_matches_direct_pack_and_preserves_partial_panels() {
         for groups in [1, 2, 3, 7, 16, 48] {
