@@ -83,20 +83,31 @@ fn staged((text, grid): (String, [u32; 2])) -> Program {
     )
 }
 
+// A large projection stages 64 input rows and 128 weight columns,
+// each 32 floats deep. Smaller adapters retain the portable tiles.
+pub(super) const LARGE_TILE_BYTES: u32 = (64 + 128) * 32 * 4;
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct Target<'a> {
+    pub(super) widths: &'a [usize],
+    pub(super) workgroup_bytes: u32,
+}
+
 impl super::Kernel<'_> {
     #[cfg(test)]
     pub(super) fn generate(&self) -> (String, [u32; 2]) {
         let (source, grid) = self.program();
         (source.text, grid)
     }
+    #[cfg(test)]
     pub(super) fn program(&self) -> Program {
-        self.program_with_grids(&[])
+        self.program_for(Target::default())
     }
 
-    pub(super) fn program_with_grids(&self, widths: &[usize]) -> Program {
+    pub(super) fn program_for(&self, target: Target<'_>) -> Program {
         let plain = match *self {
-            Self::Standard(s) => return standard(s, false),
-            Self::SkipPadding(s) => return standard(s, true),
+            Self::Standard(s) => return standard(s, false, target),
+            Self::SkipPadding(s) => return standard(s, true, target),
             Self::Banded(dims) => return staged(super::band::shader(dims)),
             Self::Winograd(c) => return staged(super::winograd::shader(c)),
             Self::Gated(c, inputs) => return staged(matmul::gated(*c, inputs)),
@@ -110,9 +121,7 @@ impl super::Kernel<'_> {
                 } else {
                     matmul::Weights::F32
                 };
-                return staged(
-                    matmul::projection(m, k, n, s.len, store, weights, !widths.is_empty()).unwrap(),
-                );
+                return staged(matmul::projection(m, k, n, s.len, store, weights, target).unwrap());
             }
             Self::Head(
                 _,
@@ -137,7 +146,7 @@ impl super::Kernel<'_> {
                 heads,
                 hidden,
             } => super::runs::starts(rows, tokens, heads, hidden),
-            Self::RowIndex { rows, tokens } => super::runs::index(rows, tokens, widths),
+            Self::RowIndex { rows, tokens } => super::runs::index(rows, tokens, target.widths),
             Self::NormResidual(s, side) => {
                 let Op::RmsNorm { width, epsilon } = s.op else {
                     unreachable!()
@@ -148,16 +157,8 @@ impl super::Kernel<'_> {
                 Op::MatMul { m, k, n } => {
                     let store = super::projection::Store::Compact;
                     return staged(
-                        matmul::projection(
-                            m,
-                            k,
-                            n,
-                            s.len,
-                            store,
-                            matmul::Weights::F32,
-                            !widths.is_empty(),
-                        )
-                        .unwrap(),
+                        matmul::projection(m, k, n, s.len, store, matmul::Weights::F32, target)
+                            .unwrap(),
                     );
                 }
                 Op::MultiHeadAttention {
@@ -180,7 +181,7 @@ pub(super) fn generate(s: &Step) -> (String, [u32; 2]) {
     super::Kernel::Standard(s).generate()
 }
 
-fn standard(s: &Step, skip_padding: bool) -> Program {
+fn standard(s: &Step, skip_padding: bool, target: Target<'_>) -> Program {
     if let Some(tile) = transpose::tiled(s) {
         return staged(tile);
     }
@@ -232,12 +233,13 @@ fn standard(s: &Step, skip_padding: bool) -> Program {
         return cleared(matmul::heads(m, k, n, s.len));
     }
     if let Op::MaxProjection { rows: 64, k, n } = s.op
-        && let Some(dispatch) = matmul::tiled(s.len / n * 64, k, n, s.len * 64, None, true)
+        && let Some(dispatch) =
+            matmul::tiled([s.len / n * 64, k, n], s.len * 64, None, true, target)
     {
         return staged(dispatch);
     }
     if let Op::MatMul { m, k, n } = s.op
-        && let Some(dispatch) = matmul::tiled(m, k, n, s.len, None, false)
+        && let Some(dispatch) = matmul::tiled([m, k, n], s.len, None, false, target)
     {
         return staged(dispatch);
     }
@@ -268,12 +270,15 @@ fn standard(s: &Step, skip_padding: bool) -> Program {
         && !skip_padding
         && c.groups == 1
         && let Some(dispatch) = matmul::tiled(
-            s.len / c.output[3],
-            c.kernel[0] * c.kernel[1] * c.input[3],
-            c.output[3],
+            [
+                s.len / c.output[3],
+                c.kernel[0] * c.kernel[1] * c.input[3],
+                c.output[3],
+            ],
             s.len,
             Some(c),
             false,
+            target,
         )
     {
         return staged(dispatch);

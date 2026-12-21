@@ -1807,8 +1807,11 @@ fn validate_projection_store(mut p: Plan) {
 }
 
 fn assert_staged_projection(kernel: &super::super::Kernel<'_>) {
+    validate_staged(kernel.program().0);
+}
+
+fn validate_staged(program: super::Source) {
     use wgpu::naga::{front::wgsl, valid};
-    let (program, _) = kernel.program();
     assert!(!program.clear_workgroup);
     assert!(program.text.contains("workgroupBarrier()"));
     let source = program.text;
@@ -1817,6 +1820,32 @@ fn assert_staged_projection(kernel: &super::super::Kernel<'_>) {
     valid::Validator::new(valid::ValidationFlags::all(), valid::Capabilities::empty())
         .validate(&module)
         .unwrap();
+}
+
+#[test]
+fn expanding_tiles_respect_workgroup_limits_and_compact_grids() {
+    use super::{LARGE_TILE_BYTES, Target};
+    use crate::gpu::{Kernel, projection::Store};
+    let (p, _) = post::swiglu_plan(385, 416, 896);
+    let s = &p.steps[0];
+    for (kernel, wide) in [
+        (Kernel::Standard(s), [7, 7]),
+        (Kernel::Bfloat(s, Store::Dense), [7, 7]),
+        (Kernel::Projection(s, Store::SwiGlu), [14, 7]),
+        (Kernel::Compact(s), [14, 13]),
+        (Kernel::Bfloat(s, Store::PackedGate), [14, 13]),
+    ] {
+        for (workgroup_bytes, expected) in
+            [(LARGE_TILE_BYTES - 1, [14, 13]), (LARGE_TILE_BYTES, wide)]
+        {
+            let (program, grid) = kernel.program_for(Target {
+                widths: &[896],
+                workgroup_bytes,
+            });
+            assert_eq!(grid, expected);
+            validate_staged(program);
+        }
+    }
 }
 
 #[test]
@@ -1889,7 +1918,11 @@ fn swiglu_projection_requires_dense_tiles_and_unclaimed_steps() {
 #[ignore = "requires a WGPU adapter"]
 fn swiglu_projection_matches_unfused_on_wgpu() -> crate::Result<()> {
     // Uneven row tiles, distinct weights and biases, repeated submissions.
-    let (m, k, n) = (67, 384, 320);
+    check_swiglu(67, 384, 320)?;
+    check_swiglu(385, 416, 896)
+}
+
+fn check_swiglu(m: usize, k: usize, n: usize) -> crate::Result<()> {
     let (p, mut x) = post::swiglu_plan(m, k, n);
     let mut reference = Wgpu.compile(&p)?;
     let mut fused = Wgpu.compile_imported(ImportedPlan(p))?;

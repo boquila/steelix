@@ -182,6 +182,7 @@ struct Layout {
     ranges: Vec<vk::DescriptorBufferInfo>,
     size: u64,
     weight_bytes: u64,
+    workgroup_bytes: u32,
     barriers: Vec<bool>,
     filters: HashMap<usize, [usize; 2]>,
 }
@@ -197,6 +198,7 @@ impl Layout {
             ranges: vec![vk::DescriptorBufferInfo::default(); p.slots.len()],
             size: 0,
             weight_bytes: 0,
+            workgroup_bytes: limits.max_compute_workgroup_storage_size,
             barriers,
             filters: HashMap::new(),
         };
@@ -671,8 +673,12 @@ impl Replay {
                 } else {
                     None
                 };
-                let (source, grid) =
-                    optimized.unwrap_or_else(|| step.kernel.program_with_grids(&dispatch.widths));
+                let (source, grid) = optimized.unwrap_or_else(|| {
+                    step.kernel.program_for(super::shader::Target {
+                        widths: &dispatch.widths,
+                        workgroup_bytes: layout.workgroup_bytes,
+                    })
+                });
                 ensure!(
                     grid.iter().all(|n| (1..=65535).contains(n)),
                     "invalid Vulkan grid"

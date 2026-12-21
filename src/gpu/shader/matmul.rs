@@ -1,4 +1,4 @@
-use super::{Conv, activate};
+use super::{Conv, LARGE_TILE_BYTES, Target, activate};
 use crate::gpu::join::Layout;
 use crate::gpu::projection::{self, Store, dense};
 use std::fmt::Write;
@@ -8,30 +8,43 @@ use std::fmt::Write;
 // Clamp the last partial tile within its own matrix so every invocation
 // reaches both barriers, then skip stores for rows outside that matrix.
 pub(super) fn tiled(
-    m: usize,
-    k: usize,
-    n: usize,
+    shape: [usize; 3],
     len: usize,
     conv: Option<Conv>,
     maximum: bool,
+    target: Target<'_>,
 ) -> Option<(String, [u32; 2])> {
-    panels(m, k, n, len, conv, maximum, Input::Ordinary)
+    panels(shape, len, conv, maximum, Input::Ordinary, target)
 }
 
 pub(super) fn gated(c: Conv, inputs: usize) -> (String, [u32; 2]) {
     let [batch, h, w, k] = c.input;
     let n = c.output[3];
     let m = batch * h * w;
-    panels(m, k, n, m * n, Some(c), false, Input::Gate(inputs))
-        .expect("gate fusion checked the pointwise grid")
+    panels(
+        [m, k, n],
+        m * n,
+        Some(c),
+        false,
+        Input::Gate(inputs),
+        Target::default(),
+    )
+    .expect("gate fusion checked the pointwise grid")
 }
 
 pub(super) fn joined(c: Conv, parts: Layout) -> (String, [u32; 2]) {
     let [batch, h, w, k] = c.input;
     let n = c.output[3];
     let m = batch * h * w;
-    panels(m, k, n, m * n, Some(c), false, Input::Joined(parts))
-        .expect("join fusion checked the pointwise grid")
+    panels(
+        [m, k, n],
+        m * n,
+        Some(c),
+        false,
+        Input::Joined(parts),
+        Target::default(),
+    )
+    .expect("join fusion checked the pointwise grid")
 }
 
 #[derive(Clone, Copy)]
@@ -42,13 +55,12 @@ enum Input {
 }
 
 fn panels(
-    m: usize,
-    k: usize,
-    n: usize,
+    [m, k, n]: [usize; 3],
     len: usize,
     conv: Option<Conv>,
     maximum: bool,
     input: Input,
+    target: Target<'_>,
 ) -> Option<(String, [u32; 2])> {
     // For narrow convolution outputs, let a group cover exactly one
     // output row's channels. Fewer invocations cooperatively stage A.
@@ -138,10 +150,10 @@ fn panels(
         return None;
     }
     if conv.is_none() && !maximum && dense(k, n) {
-        return projection(m, k, n, len, Store::Dense, Weights::F32, false);
+        return projection(m, k, n, len, Store::Dense, Weights::F32, target);
     }
     if maximum && m.is_multiple_of(64) && n >= 4096 {
-        return projection(m, k, n, len, Store::Maximum, Weights::F32, false);
+        return projection(m, k, n, len, Store::Maximum, Weights::F32, target);
     }
     let (bias_decl, destination, init) = if conv.is_some() {
         (
@@ -459,8 +471,8 @@ pub(super) enum Weights {
     Bfloat16,
 }
 
-// Stage at most 16 KiB per group, including the shared count used by
-// smaller compact tiles. Pooled tiles cover one 64-row window each.
+// Compact tiles must match the indirect dispatch geometry. Pooled
+// tiles each cover one complete 64-row window.
 pub(super) fn projection(
     m: usize,
     k: usize,
@@ -468,16 +480,25 @@ pub(super) fn projection(
     len: usize,
     store: Store,
     weights: Weights,
-    indirect: bool,
+    target: Target<'_>,
 ) -> Option<(String, [u32; 2])> {
     let bfloat = matches!(weights, Weights::Bfloat16);
     let swiglu = matches!(store, Store::SwiGlu);
     let gate = swiglu || matches!(store, Store::PackedGate);
     let compact = store.compact();
     let pool = matches!(store, Store::Maximum);
-    // Two independent weight panels reuse one input tile. Halve the
-    // depth so all three panels still fit in 10 KiB of workgroup memory.
-    let (tm, tn, th, tk) = if compact || gate {
+    // Expanding a tall matrix reuses each input across more columns.
+    // Two gate panels share the same space as one wide weight panel.
+    let (tm, tn, th, tk) = if target.workgroup_bytes >= LARGE_TILE_BYTES
+        && !compact
+        && !pool
+        && m >= 384
+        && n > k
+        && n.is_multiple_of(128)
+        && k.is_multiple_of(32)
+    {
+        (64, if gate { 64 } else { 128 }, 8, 32)
+    } else if compact || gate {
         (
             projection::ROWS,
             projection::COLUMNS,
@@ -621,7 +642,7 @@ pub(super) fn projection(
           let batch=g.y/{blocks}u;
           let start=g.y%{blocks}u*{tm}u;
           let j=g.x*{tw}u+l.x;");
-    if compact && indirect {
+    if compact && !target.widths.is_empty() {
         code.push_str("let runCount=runs[0];");
     } else if compact {
         code.insert_str(0, "var<workgroup> total:u32;");
@@ -878,7 +899,7 @@ pub(super) fn project(
 
 #[cfg(test)]
 mod tests {
-    use super::tiled;
+    use super::{Target, tiled};
 
     #[test]
     fn oversized_tiles_fall_back_to_flat_dispatch() {
@@ -886,10 +907,16 @@ mod tests {
             let m = groups * 32;
             let n = groups * 64;
             let limit = groups == 65_535;
-            assert_eq!(tiled(m, 128, 64, m * 64, None, false).is_some(), limit);
-            assert_eq!(tiled(128, 128, n, 128 * n, None, false).is_some(), limit);
+            assert_eq!(
+                tiled([m, 128, 64], m * 64, None, false, Target::default()).is_some(),
+                limit
+            );
+            assert_eq!(
+                tiled([128, 128, n], 128 * n, None, false, Target::default()).is_some(),
+                limit
+            );
             // Multiple independent matrices also contribute to grid height.
-            assert!(tiled(m, 128, 64, 2 * m * 64, None, false).is_none());
+            assert!(tiled([m, 128, 64], 2 * m * 64, None, false, Target::default()).is_none());
         }
     }
 }

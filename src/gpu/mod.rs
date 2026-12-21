@@ -375,6 +375,9 @@ impl Wgpu {
         let available = adapter.limits();
         required_limits.max_storage_buffer_binding_size = available.max_storage_buffer_binding_size;
         required_limits.max_buffer_size = available.max_buffer_size;
+        if available.max_compute_workgroup_storage_size >= shader::LARGE_TILE_BYTES {
+            required_limits.max_compute_workgroup_storage_size = shader::LARGE_TILE_BYTES;
+        }
         let (device, queue) = pollster::block_on(adapter.request_device(&w::DeviceDescriptor {
             required_limits,
             memory_hints: w::MemoryHints::MemoryUsage,
@@ -438,7 +441,10 @@ impl Wgpu {
         let mut steps = Vec::new();
         let mut cache = HashMap::new();
         for s in commands {
-            let (source, grid) = s.kernel.program();
+            let (source, grid) = s.kernel.program_for(shader::Target {
+                widths: &[],
+                workgroup_bytes: limits.max_compute_workgroup_storage_size,
+            });
             ensure!(
                 grid.iter()
                     .all(|&d| d > 0 && d <= limits.max_compute_workgroups_per_dimension),
