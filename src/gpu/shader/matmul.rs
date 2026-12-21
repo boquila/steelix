@@ -101,40 +101,48 @@ fn panels(
     }
     let cols = n / 4;
     let depth = k / 16 * 4;
-    // A small number of deep pointwise tiles can leave the device idle.
-    // Split each tile in both directions unless its channels already fit.
-    let small = !maximum
-        && conv.is_some_and(|c| c.kernel == [1, 1])
-        && k >= 256
-        && m.div_ceil(16) * n.div_ceil(64) <= 512;
-    let height = if maximum {
-        16
-    } else if small {
-        4
-    } else {
-        8
-    };
-    // When the grid can still fill at least 256 groups, one input
-    // panel can cover twice as many pixels per weight load.
-    let rows = if conv.is_some()
-        && patch.is_none()
-        && gate_inputs == 0
-        && !maximum
-        && (n >= 64 || sliding)
-        && len >= 256 * 64 * 64
+    let pointwise = !maximum && conv.is_some_and(|c| c.kernel == [1, 1]);
+    let deep = pointwise && k >= 256;
+    let (height, tw, rows) = if maximum {
+        (16, 16, 4)
+    } else if deep
+        && m >= 4096
+        && n >= 64
+        && (1..=32).contains(&(n % 64))
+        && n.div_ceil(32) <= 65_535
     {
-        8
+        // Skip the unused half of a short final panel.
+        (8, 8, 8)
+    } else if gate_inputs > 0 && n >= 64 && len >= 256 * 32 * 64 {
+        // Share scaled inputs across 64 columns. Cover more rows per lane
+        // while retaining at least 256 independent groups of pixels.
+        (4, 16, if len >= 256 * 48 * 64 { 12 } else { 8 })
+    } else if deep && m.div_ceil(16) * n.div_ceil(64) <= 512 {
+        // A small number of deep tiles can leave the device idle.
+        (4, if narrow { cols } else { 8 }, 4)
     } else {
-        4
+        let tw = if narrow {
+            cols
+        } else if sliding && n <= 32 {
+            8
+        } else {
+            16
+        };
+        let rows = if pointwise && m >= 1536 && n >= 512 && len >= 2 * 1024 * 1024 {
+            12
+        } else if conv.is_some()
+            && patch.is_none()
+            && gate_inputs == 0
+            && (n >= 64 || sliding)
+            && len >= 256 * 64 * 64
+        {
+            8
+        } else {
+            4
+        };
+        (8, tw, rows)
     };
     let tile = height * rows;
-    let tw = if narrow {
-        cols
-    } else if small || (sliding && n <= 32) {
-        8
-    } else {
-        16
-    };
     let lanes = height * tw;
     let left_len = tile * 4;
     let right_len = 16 * tw;
@@ -335,7 +343,7 @@ fn panels(
                     {prefetch}
                     workgroupBarrier();");
     // Unroll the 16 products in input order. Each lane accumulates
-    // four adjacent columns in each of four or eight rows.
+    // four adjacent columns in each of its output rows.
     for i in 0..4 {
         for r in 0..rows {
             write!(code, "let x{i}_{r}=left[{r}][l.y][{i}];").unwrap();

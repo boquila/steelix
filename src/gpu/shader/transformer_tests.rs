@@ -1602,6 +1602,69 @@ fn channel_gate_bindings_validate() {
 
 #[test]
 #[ignore = "requires a WGPU adapter"]
+fn pointwise_tiles_cover_partial_rows_and_channels_on_wgpu() {
+    use crate::gpu::Kernel;
+    let (b, k) = (3, 256);
+    // Each image ends inside a tile. Select one channel per output,
+    // including the last depth panel, and vary the scale by image.
+    for (h, w, n, gated, rows, columns) in [
+        (31, 35, 176, true, 32, 64),
+        (39, 41, 176, true, 48, 64),
+        (39, 41, 148, true, 64, 32),
+        (39, 41, 512, false, 96, 64),
+    ] {
+        let c = Conv {
+            input: [b, h, w, k],
+            output: [b, h, w, n],
+            kernel: [1, 1],
+            stride: [1, 1],
+            pad: [0, 0],
+            groups: 1,
+            activation: Activation::Identity,
+        };
+        let m = b * h * w;
+        let s = Step {
+            op: Op::Conv(c),
+            src: vec![0, 1, 2],
+            dst: 3,
+            len: m * n,
+        };
+        let kernel = if gated {
+            Kernel::Gated(&c, 4)
+        } else {
+            Kernel::Standard(&s)
+        };
+        assert_eq!(
+            kernel.program().1,
+            [n.div_ceil(columns) as u32, m.div_ceil(rows) as u32]
+        );
+        let x: Vec<_> = (0..m * k).map(|p| (p % 127) as f32 - 60.).collect();
+        let scale: Vec<_> = (0..b * k)
+            .map(|p| if gated { (p % 11) as f32 - 4. } else { 1. })
+            .collect();
+        let bias: Vec<_> = (0..n).map(|j| j as f32).collect();
+        let mut weights = vec![0.; k * n];
+        let select = |j| (j * 17 + k - 1) % k;
+        for j in 0..n {
+            weights[select(j) * n + j] = -2.;
+        }
+        let expected: Vec<_> = (0..m * n)
+            .map(|i| {
+                let (p, j) = (i / n, i % n);
+                let d = select(j);
+                bias[j] - 2. * x[p * k + d] * scale[p / (h * w) * k + d]
+            })
+            .collect();
+        let mut inputs = vec![x.as_slice(), &weights, &bias];
+        if gated {
+            inputs.push(&scale);
+        }
+        check(s.op, &inputs, &expected);
+    }
+}
+
+#[test]
+#[ignore = "requires a WGPU adapter"]
 fn channel_gate_on_wgpu() {
     // Every sample has 35 pixels. Both tile sizes cross sample boundaries.
     for (k, n, residual, flat) in [
