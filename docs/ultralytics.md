@@ -2,7 +2,7 @@
 
 **Throughput preview** · Steelix processed more inputs per second on CPU and Vulkan for every model and batch size.
 
-[**All 110 models in one scrollable plot**](assets/ultralytics-all.svg) · Batches 1, 4 and 8 · Five timed calls per setting · Some raw outputs differ
+[**All 110 models in one scrollable plot**](assets/ultralytics-all.svg?raw=1) · Search with Ctrl+F · Batches 1, 4 and 8 · Five timed calls per setting · Some raw outputs differ
 
 [![Throughput, median time and gain at batches 1, 4 and 8 on CPU and Vulkan](assets/ultralytics-overview.png)](assets/ultralytics-overview.png)
 

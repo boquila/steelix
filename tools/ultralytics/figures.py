@@ -18,7 +18,7 @@ METRICS = {
     "load_ms": "Load ↓", "load_first_ms": "First result ↓",
     "median_ms": "Warm median ↓", "mean_ms": "Warm mean ↓",
     "p95_ms": "Warm p95 ↓", "p99_ms": "Warm p99 ↓",
-    "ram": "Peak RAM ↓", "vram": "Peak VRAM ↓",
+    "ram": "Peak RAM ↓", "vram": "Sampled VRAM ↓",
     "rust_allocations_per_call": "Rust allocations ↓", "rust_reallocations_per_call": "Rust resizes ↓",
     "rust_deallocations_per_call": "Rust frees ↓", "rust_bytes_allocated_per_call": "Rust bytes ↓",
     "asan_requests_per_call": "ASan requests ↓", "asan_frees_per_call": "ASan frees ↓",
@@ -115,12 +115,12 @@ def render(results, labels, comparison, cases, assets):
         paired(group, labels, assets/f"ultralytics-{task}-tails.png", throughput=False, study=TASKS[task])
     outcomes(results, cases, assets)
     for suffix, title, columns in [
-        ("memory", "Peak memory", [("ram", "RAM · MiB"), ("vram", "VRAM · MiB")]),
+        ("memory", "Memory", [("ram", "Peak RAM · MiB"), ("vram", "Highest sampled VRAM · MiB")]),
         ("allocations", "Allocations per call",
          [("rust_allocations_per_call", "Rust allocations"), ("rust_bytes_allocated_per_call", "Rust bytes"),
           ("asan_requests_per_call", "ASan requests"), ("asan_requested_bytes_per_call", "ASan bytes")]),
     ]:
         performance_report.chart(rows, [(k, t, ",.2f") for k, t in columns], title + "   ↓   Lower is better",
                                  "Arithmetic means by task    ·    Rust and ASan counts overlap." if suffix == "allocations"
-                                 else "Arithmetic means by task    ·    Includes startup. VRAM applies to Vulkan only.",
+                                 else "Arithmetic means by task    ·    Includes startup. VRAM sampled about every 5 ms on Vulkan. Brief peaks can be missed.",
                                  assets/f"ultralytics-{suffix}.png", models=names)

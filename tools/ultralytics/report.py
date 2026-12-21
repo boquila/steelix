@@ -80,13 +80,19 @@ def document(results, cases, hub):
 
 **{headline}** {quality}
 
-[**All {len(results)} models in one scrollable plot**](assets/ultralytics-all.svg) · Batches 1, 4 and 8 · 100 timed calls per setting
+[**All {len(results)} models in one scrollable plot**](assets/ultralytics-all.svg?raw=1) · Search with Ctrl+F · Batches 1, 4 and 8 · 100 timed calls per setting
 
 {plot("overview", "Inputs per second, warm latency and gain at batches 1, 4 and 8")}
 
 A batch is one call with several inputs. Compare bars within the same group and backend. Each model gets equal weight.
 
 [Find a model](#find-a-model) · [All metrics](#all-metrics) · [Exact values and exceptions](ultralytics.csv) · [Raw trials and output checks](ultralytics.json.gz) · [Reproduce](../tools/ultralytics/README.md)
+
+## All metrics
+
+{plot("metrics", "Steelix and ONNX Runtime wins, ties and missing results per metric")}
+
+[**Scaling**](#batching-and-memory) compares each runtime with its own batch 1. A runtime can scale better and still process fewer inputs per second.
 
 ## Two case studies
 
@@ -104,11 +110,11 @@ Each trial times 20 calls after 3 warm-ups for Ultralytics and 5 calls after 2 w
 
 ## Startup and slower calls
 
-**First result** includes loading. **Warm** is the median after startup. Each run starts a fresh process. Output checks prime the shared shader cache, so a first run on a new driver can take longer.
+**First result** includes loading. **Warm** is the median after startup. Each run starts a fresh process. Both runtimes can reuse cached shaders. An empty cache can make startup slower.
 
 {plot("load", "Model load, first result and warm result in milliseconds")}
 
-For each model, **p95** and **p99** cover 95 and 99 of 100 timed calls. Each bar combines the models in a task using the geometric mean.
+Sort 100 calls per model from fastest to slowest. **p95** is call 95 and **p99** is the second slowest. Each bar shows the geometric mean across models in one task.
 
 {plot("latency", "Mean, median, p95 and p99 latency per batch")}
 
@@ -118,15 +124,11 @@ For each model, **p95** and **p99** cover 95 and 99 of 100 timed calls. Each bar
 | --- | --- | --- |
 {tasks}
 
-## All metrics
-
-{plot("metrics", "Steelix and ONNX Runtime wins, ties and missing results per metric")}
-
-**Scaling** compares each runtime with its own batch 1. A runtime can scale better and still process fewer inputs per second.
+## Batching and memory
 
 {plot("batching", "Throughput at batches 4 and 8 relative to batch 1")}
 
-{plot("memory", "Peak RAM and dedicated VRAM in MiB")}
+{plot("memory", "Peak RAM and highest sampled VRAM in MiB")}
 
 {plot("allocations", "Rust and Windows heap requests and bytes per call")}
 
@@ -160,7 +162,9 @@ The [CSV](ultralytics.csv) includes score cutoffs, changed decisions, similarity
 - The same standalone FP32 graph and input bytes go to both runtimes. The [catalog](../tools/ultralytics/README.md) includes every ONNX download in the pinned app and both RT-DETR exports. Image models use fixed batches. Tracking and text helpers use their released dynamic graphs.
 - Steelix WGPU and native ONNX Runtime WebGPU both use Vulkan. A separate trace identifies operations WebGPU assigned to CPU. The stock Windows package uses Direct3D 12. [Vulkan build](../tools/ultralytics/README.md#match-the-graphics-api)
 - Five fresh processes per setting alternate runtime order. Each warms up three times before twenty timed calls. Throughput divides all timed inputs by elapsed time. Each summary metric uses the median of its five trial values. Tail percentiles pool all 100 calls. Task plots use geometric means for rates and times and arithmetic means for memory and allocations.
-- Timing includes transfers and ends with outputs available on the host. Loading, image preparation, drawing and profiling are separate. Peak memory includes startup. Separate ten-call passes measure memory, Rust allocations and the Windows heap.
+- Timing includes transfers and ends with outputs available on the host. Loading, image preparation, drawing and profiling are separate. Separate ten-call passes measure memory, Rust allocations and the Windows heap. Memory includes startup.
+- RAM uses the Windows peak working set. DXGI sums process-local video memory across adapters roughly every 5 ms and once at the end. Short VRAM spikes may go unobserved.
+- Each runtime comparison appears on both rows of the CSV. Filter to one runtime to count outcomes.
 
 </details>
 """
