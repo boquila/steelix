@@ -3,6 +3,7 @@
 use super::{Command, Kernel, heads::Transform, projection::Store};
 use crate::backend::{Binary, Map, Op, Plan, Slot, Step, attention::contiguous};
 
+#[derive(Clone)]
 pub(super) struct Schedule {
     first: usize,
     rotary: usize,

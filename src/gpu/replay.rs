@@ -11,6 +11,7 @@ use wgpu::{
     naga,
 };
 
+mod arena;
 mod weights;
 
 struct Staging {
@@ -101,8 +102,8 @@ impl Drop for Staging {
 }
 
 // A compute barrier orders all earlier dispatches. Between barriers
-// only reads may share a slot. Use the final, disjoint descriptor ranges,
-// so reusing a dead tensor's storage still causes an execution dependency.
+// only reads may share a slot. Keep every allocation alive across the
+// entire group so physical reuse cannot introduce new dependencies.
 struct Accesses {
     epoch: usize,
     reads: Vec<usize>,
@@ -171,6 +172,106 @@ impl Drop for Replay {
     }
 }
 
+// Group dispatches between barriers before choosing physical storage.
+// Keeping each value alive for its entire group lets independent dispatches
+// execute in parallel even when an earlier group used overlapping bytes.
+struct Layout {
+    ranges: Vec<vk::DescriptorBufferInfo>,
+    size: u64,
+    barriers: Vec<bool>,
+}
+
+impl Layout {
+    fn plan(p: &Plan, commands: &[Command<'_>], limits: &w::Limits) -> Result<Option<Self>> {
+        let mut group = Accesses::new(p.slots.len());
+        let barriers: Vec<_> = commands
+            .iter()
+            .map(|c| group.needs_barrier(&c.src, c.dst))
+            .collect();
+        let mut layout = Self {
+            ranges: vec![vk::DescriptorBufferInfo::default(); p.slots.len()],
+            size: 0,
+            barriers,
+        };
+        for separate in [false, true] {
+            if separate {
+                // A tight device limit can make it worthwhile to reuse bytes
+                // between adjacent commands instead of dispatching together.
+                if commands.len() < 2 {
+                    break;
+                }
+                layout.barriers[1..].fill(true);
+            }
+            if !layout.assign(p, commands, limits)? {
+                return Ok(None);
+            }
+            if layout.size <= limits.max_buffer_size {
+                return Ok(Some(layout));
+            }
+        }
+        Ok(None)
+    }
+
+    fn assign(&mut self, p: &Plan, commands: &[Command<'_>], limits: &w::Limits) -> Result<bool> {
+        use arena::Lifetime;
+        let alignment = u64::from(limits.min_storage_buffer_offset_alignment);
+        let mut spans = vec![(usize::MAX, 0); p.slots.len()];
+        spans[p.input].0 = 0;
+        let mut group = 0;
+        // A multipart concatenation lives from its first write through
+        // the last consumer of any of its parts.
+        for (c, &wait) in commands.iter().zip(&self.barriers) {
+            group += usize::from(wait);
+            for &id in c.src.iter().chain([&c.dst]) {
+                let (first, last) = &mut spans[id];
+                *first = (*first).min(group);
+                *last = group;
+            }
+        }
+        for &id in &p.outputs {
+            spans[id].0 = spans[id].0.min(group);
+            spans[id].1 = group;
+        }
+        let mut base = 0u64;
+        let mut ids = Vec::new();
+        let mut lives = Vec::new();
+        for (id, (slot, (first, last))) in p.slots.iter().zip(spans).enumerate() {
+            if first == usize::MAX && slot.initial.is_none() {
+                continue;
+            }
+            ensure!(
+                slot.size <= crate::backend::MAX_ELEMENTS,
+                "tensor exceeds storage limit"
+            );
+            let bytes = slot.size as u64 * 4;
+            // Empty constants can be graph outputs. Vulkan descriptors
+            // need a nonempty range, so leave those plans to portable WGPU.
+            if bytes == 0 || bytes > limits.max_storage_buffer_binding_size {
+                return Ok(false);
+            }
+            self.ranges[id].range = bytes;
+            if slot.initial.is_some() {
+                // Weights are immutable across runs. Keep them out of the scratch area.
+                self.ranges[id].offset = base;
+                base = base
+                    .checked_add(bytes)
+                    .and_then(|n| n.checked_next_multiple_of(alignment))
+                    .context("weight overflow")?;
+            } else {
+                ids.push(id);
+                lives.push(Lifetime { first, last, bytes });
+            }
+        }
+        let (offsets, capacity) =
+            arena::place(&lives, alignment).context("invalid activation layout")?;
+        self.size = base.checked_add(capacity).context("storage overflow")?;
+        for (id, offset) in ids.into_iter().zip(offsets) {
+            self.ranges[id].offset = base + offset;
+        }
+        Ok(true)
+    }
+}
+
 pub(super) fn compile(
     p: &mut Plan,
     commands: &[Command<'_>],
@@ -182,29 +283,14 @@ pub(super) fn compile(
         return Ok(None);
     }
     let limits = device.limits();
-    let alignment = u64::from(limits.min_storage_buffer_offset_alignment);
-    let mut total = 0u64;
-    let mut ranges = Vec::with_capacity(p.slots.len());
-    for slot in &p.slots {
-        let size = u64::try_from(slot.size)?
-            .checked_mul(4)
-            .context("tensor overflow")?;
-        if size == 0 || size > limits.max_storage_buffer_binding_size {
-            return Ok(None);
-        }
-        let start = total
-            .checked_next_multiple_of(alignment)
-            .context("offset overflow")?;
-        total = start.checked_add(size).context("storage overflow")?;
-        ranges.push(
-            vk::DescriptorBufferInfo::default()
-                .offset(start)
-                .range(size),
-        );
-    }
-    if total > limits.max_buffer_size {
+    let Some(Layout {
+        mut ranges,
+        size: total,
+        barriers,
+    }) = Layout::plan(p, commands, &limits)?
+    else {
         return Ok(None);
-    }
+    };
     let size = |dims: &[usize]| {
         dims.iter()
             .try_fold(4usize, |v, d| v.checked_mul(*d))
@@ -272,7 +358,7 @@ pub(super) fn compile(
         offset += size / 4;
     }
 
-    // One storage allocation with disjoint, aligned descriptor ranges.
+    // One storage allocation. Simultaneously live ranges are disjoint.
     let oom = device.push_error_scope(w::ErrorFilter::OutOfMemory);
     let validation = device.push_error_scope(w::ErrorFilter::Validation);
     let storage = device.create_buffer(&w::BufferDescriptor {
@@ -327,7 +413,7 @@ pub(super) fn compile(
         _storage: storage,
         _queue: queue.clone(),
     };
-    replay.record(p, commands, &ranges, family)?;
+    replay.record(p, commands, &ranges, &barriers, family)?;
     Ok(Some(Box::new(Runner(Some(Box::new(replay))))))
 }
 
@@ -391,6 +477,7 @@ impl Replay {
         p: &Plan,
         commands: &[Command<'_>],
         ranges: &[vk::DescriptorBufferInfo],
+        barriers: &[bool],
         family: u32,
     ) -> Result<()> {
         use vk::{AccessFlags as Access, PipelineStageFlags as Stage};
@@ -511,8 +598,7 @@ impl Replay {
                     Ok(())
                 },
             )?;
-            let mut accesses = Accesses::new(ranges.len());
-            for (step, (id, grid)) in commands.iter().zip(dispatches) {
+            for ((step, (id, grid)), &wait) in commands.iter().zip(dispatches).zip(barriers) {
                 let pipeline = self.pipelines[id];
                 let group = d.allocate_descriptor_sets(
                     &vk::DescriptorSetAllocateInfo::default()
@@ -527,7 +613,7 @@ impl Replay {
                         .buffer_info(std::slice::from_ref(&ranges[id]));
                     d.update_descriptor_sets(&[bind], &[]);
                 }
-                if accesses.needs_barrier(&step.src, step.dst) {
+                if wait {
                     barrier(
                         Stage::COMPUTE_SHADER,
                         Stage::COMPUTE_SHADER,
@@ -654,4 +740,197 @@ fn independent_dispatches_share_one_barrier() {
     assert!(!seen.needs_barrier(&[5], 6));
     assert!(seen.needs_barrier(&[2], 4)); // repeated destination
     assert!(seen.needs_barrier(&[1, 2, 3, 4], 7));
+}
+
+#[test]
+fn tight_buffer_limit_serializes_only_when_joint_groups_will_not_fit() {
+    use crate::backend::{Map, Op, Slot, Step};
+    // Two independent chains. The first pair can execute concurrently,
+    // as can the second. Both outputs must survive until the readback.
+    let mut p = Plan {
+        slots: (0..6)
+            .map(|id| Slot {
+                size: 16,
+                initial: (id == 1).then(|| vec![0.25; 16]),
+            })
+            .collect(),
+        input: 0,
+        input_shape: vec![16],
+        outputs: vec![4, 5],
+        output_shapes: vec![vec![16], vec![16]],
+        steps: (0..4)
+            .map(|src| Step {
+                op: Op::Map(Map::Neg),
+                src: vec![src],
+                dst: src + 2,
+                len: 16,
+            })
+            .collect(),
+    };
+    // A fused-away temporary needs neither a binding nor scratch storage.
+    p.slots.push(Slot {
+        size: usize::MAX,
+        initial: None,
+    });
+    let commands: Vec<_> = p.steps.iter().map(Command::new).collect();
+    let mut limits = w::Limits {
+        min_storage_buffer_offset_alignment: 64,
+        max_storage_buffer_binding_size: 64,
+        max_buffer_size: 320,
+        ..Default::default()
+    };
+    let plan = |limits: &w::Limits| Layout::plan(&p, &commands, limits).unwrap();
+    let grouped = plan(&limits).unwrap();
+    assert_eq!(grouped.barriers, [false, false, true, false]);
+    assert_eq!(grouped.size, 320);
+    limits.max_buffer_size = 256;
+    let packed = plan(&limits).unwrap();
+    assert_eq!(packed.barriers, [false, true, true, true]);
+    assert_eq!(packed.size, 256);
+    for layout in [grouped, packed] {
+        assert_eq!(layout.ranges[1].offset, 0);
+        assert_eq!(layout.ranges[6].range, 0);
+        assert_ne!(layout.ranges[4].offset, layout.ranges[5].offset);
+        for c in &commands {
+            let from = layout.ranges[c.src[0]].offset;
+            let to = layout.ranges[c.dst].offset;
+            assert!(to >= 64 && to + 64 <= layout.size);
+            assert_ne!(from, to);
+        }
+    }
+    limits.max_buffer_size = 255;
+    assert!(plan(&limits).is_none());
+    limits.max_buffer_size = 320;
+    limits.max_storage_buffer_binding_size = 63;
+    assert!(plan(&limits).is_none());
+}
+
+#[cfg(test)]
+fn empty_constant_output() -> Plan {
+    use crate::backend::{Activation, Op, Slot, Step};
+    Plan {
+        slots: vec![
+            Slot {
+                size: 2,
+                initial: None,
+            },
+            Slot {
+                size: 2,
+                initial: None,
+            },
+            Slot {
+                size: 0,
+                initial: Some(vec![]),
+            },
+        ],
+        steps: vec![Step {
+            op: Op::Unary(Activation::Relu),
+            src: vec![0],
+            dst: 1,
+            len: 2,
+        }],
+        input: 0,
+        outputs: vec![1, 2],
+        input_shape: vec![2],
+        output_shapes: vec![vec![2], vec![0]],
+    }
+}
+
+#[test]
+fn empty_graph_output_declines_replay() {
+    let p = empty_constant_output();
+    let commands = [Command::new(&p.steps[0])];
+    assert!(
+        Layout::plan(&p, &commands, &w::Limits::default())
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+#[ignore = "requires a WGPU adapter"]
+fn mixed_empty_and_live_results_on_wgpu() {
+    use crate::backend::{Backend, ImportedPlan};
+    let plan = empty_constant_output();
+    let mut outputs: Vec<_> = plan
+        .output_shapes
+        .iter()
+        .map(|shape| Tensor {
+            shape: shape.clone(),
+            data: vec![0.; shape[0]],
+            typed: Default::default(),
+        })
+        .collect();
+    let mut exec = super::Wgpu.compile_imported(ImportedPlan(plan)).unwrap();
+    exec.run(&[-2., 3.], &mut outputs).unwrap();
+    assert_eq!(outputs[0].as_slice(), [0., 3.]);
+    assert!(outputs[1].as_slice().is_empty());
+}
+
+#[test]
+#[ignore = "requires a WGPU adapter"]
+fn multipart_and_aliased_results_survive_reuse_on_wgpu() -> Result<()> {
+    use crate::backend::{Backend, ImportedPlan, Map, Op, Slot, Step};
+    let copy = |src, to| Step {
+        op: Op::Copy {
+            rows: 2,
+            width: 2,
+            from: 0,
+            to,
+            src_pitch: 2,
+            dst_pitch: 4,
+        },
+        src: vec![src],
+        dst: 2,
+        len: 8,
+    };
+    let negate = |src, dst| Step {
+        op: Op::Map(Map::Neg),
+        src: vec![src],
+        dst,
+        len: 4,
+    };
+    let outputs = vec![2usize, 0, 1, 2];
+    let slots: Vec<_> = (0..6)
+        .map(|id| Slot {
+            size: if id == 2 { 8 } else { 4 },
+            initial: (id == 1).then(|| vec![10., 20., 30., 40.]),
+        })
+        .collect();
+    let shapes: Vec<_> = outputs.iter().map(|&id| vec![slots[id].size]).collect();
+    let mut buffers: Vec<_> = shapes
+        .iter()
+        .map(|s| Tensor {
+            shape: s.clone(),
+            data: vec![0.; s[0]],
+            typed: Default::default(),
+        })
+        .collect();
+    let plan = Plan {
+        input: 0,
+        input_shape: vec![4],
+        slots,
+        outputs,
+        output_shapes: shapes,
+        steps: vec![
+            negate(0, 3),
+            copy(3, 0),
+            negate(1, 4),
+            negate(4, 5),
+            copy(5, 2),
+        ],
+    };
+    let mut graph = super::Wgpu.compile_imported(ImportedPlan(plan))?;
+    for a in [1., -7., 2.] {
+        let input = [a, a + 1., a + 2., a + 3.];
+        graph.run(&input, &mut buffers)?;
+        assert_eq!(
+            buffers[0].as_slice(),
+            [-a, -input[1], 10., 20., -input[2], -input[3], 30., 40.]
+        );
+        assert_eq!(buffers[1].as_slice(), input);
+        assert_eq!(buffers[2].as_slice(), [10., 20., 30., 40.]);
+        assert_eq!(buffers[3].as_slice(), buffers[0].as_slice());
+    }
+    Ok(())
 }

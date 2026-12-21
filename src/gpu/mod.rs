@@ -128,20 +128,40 @@ impl Backend for Wgpu {
         } else {
             Vec::new()
         };
-        let mut plan = plan.finish()?;
-        let steps = std::mem::take(&mut plan.steps);
-        let mut commands = runs::lower(&steps, &mut plan.slots, schedule, rotated);
-        for (i, store) in stores {
-            commands[i].kernel = Kernel::Projection(&steps[i], store);
+        // Release old weight layouts before creating the WGPU device.
+        let uses = plan.0.uses();
+        for (slot, uses) in plan.0.slots.iter_mut().zip(uses) {
+            if uses == 0 {
+                slot.initial = None;
+            }
         }
         let (adapter, device, queue) = Self::open()?;
         #[cfg(any(target_os = "linux", target_os = "windows"))]
         let info = adapter.get_info();
         #[cfg(any(target_os = "linux", target_os = "windows"))]
-        if info.backend == w::Backend::Vulkan
-            && let Some(exec) = replay::compile(&mut plan, &commands, &device, &queue, &info.name)?
-        {
-            return Ok(exec);
+        if info.backend == w::Backend::Vulkan {
+            // Keep distinct values until Vulkan assigns aligned subranges.
+            // Portable WGPU needs a separate buffer for each live binding.
+            let count = plan.0.slots.len();
+            let steps = std::mem::take(&mut plan.0.steps);
+            let mut commands =
+                runs::lower(&steps, &mut plan.0.slots, schedule.clone(), rotated.clone());
+            for &(i, store) in &stores {
+                commands[i].kernel = Kernel::Projection(&steps[i], store);
+            }
+            if let Some(exec) =
+                replay::compile(&mut plan.0, &commands, &device, &queue, &info.name)?
+            {
+                return Ok(exec);
+            }
+            plan.0.slots.truncate(count);
+            plan.0.steps = steps;
+        }
+        let mut plan = plan.finish()?;
+        let steps = std::mem::take(&mut plan.steps);
+        let mut commands = runs::lower(&steps, &mut plan.slots, schedule, rotated);
+        for (i, store) in stores {
+            commands[i].kernel = Kernel::Projection(&steps[i], store);
         }
         Self::portable(&plan, &commands, adapter, device, queue)
     }
