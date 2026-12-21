@@ -771,9 +771,11 @@ fn conv(c: Conv, types: &mut [&str], count: &mut usize, skip_padding: bool) -> S
     }
     let channels = oc / v;
     *count /= v;
+    // Four outputs per invocation still leave eight full workgroups
+    // at this size. Reuse weights and neighboring input columns.
     if depth
         && vector
-        && *count >= 32768
+        && *count >= 4096
         && w >= 4
         && matches!(c.kernel, [3, 3] | [5, 5])
         && c.stride == [1, 1]

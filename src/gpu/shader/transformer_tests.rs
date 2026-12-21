@@ -1292,8 +1292,17 @@ fn depthwise_case(w: usize, k: usize) -> Conv {
 #[ignore = "requires a WGPU adapter"]
 fn depthwise_strips_on_wgpu() {
     // Odd widths, both halo sizes, a partial tile and independent samples.
-    for (w, k) in [(17, 3), (24, 5), (19, 5)] {
-        let c = depthwise_case(w, k);
+    for (w, k, channels) in [
+        (17, 3, 128),
+        (24, 5, 128),
+        (19, 5, 128),
+        (35, 3, 8),
+        (9, 5, 32),
+    ] {
+        let mut c = depthwise_case(w, k);
+        c.input[3] = channels;
+        c.output[3] = channels;
+        c.groups = channels;
         let [b, h, _, ch] = c.input;
         let values = |n: usize, seed: usize| {
             (0..n)
