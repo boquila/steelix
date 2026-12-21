@@ -3,6 +3,8 @@ use rayon::prelude::*;
 mod dispatch;
 mod fourier;
 #[cfg(target_arch = "x86_64")]
+mod gate;
+#[cfg(target_arch = "x86_64")]
 mod heads;
 mod memory;
 mod ops;
@@ -63,7 +65,9 @@ enum Kernel {
     #[cfg(target_arch = "x86_64")]
     Projection(Panels),
     #[cfg(target_arch = "x86_64")]
-    Repeated(Panels),
+    Compact(gate::Part, Panels),
+    #[cfg(target_arch = "x86_64")]
+    Prefix(usize),
     #[cfg(target_arch = "x86_64")]
     Winograd,
 }
@@ -202,6 +206,7 @@ impl Backend for Cpu {
             stitch::fuse(graph, &mut kernels);
             post::fuse(graph, &mut kernels, self.threads);
             simd::transpose::fuse(graph, &mut kernels);
+            gate::schedule(graph, &mut kernels);
         }
         #[cfg(target_arch = "x86_64")]
         let kernels = heads::fuse(graph, kernels);
@@ -247,7 +252,8 @@ impl Cpu {
         #[cfg(target_arch = "x86_64")]
         if is_x86_feature_detected!("avx512f") {
             // Masked sequences often contain runs of identical padded rows.
-            // Only schedule the comparison for projections in these graphs.
+            // Scan standalone projections only when attention uses a mask.
+            // Multi-projection groups can amortize the scan on their own.
             let masked = p
                 .steps
                 .iter()
@@ -314,14 +320,14 @@ impl Cpu {
                     let panels = panels(m, k, n, pool.current_num_threads());
                     kernels[index] = match s.op {
                         Op::MatMul { .. }
-                            if masked
-                                && (64..=4096).contains(&m)
-                                && m.is_multiple_of(8)
-                                && k >= 128
-                                && n >= 256
-                                && n.is_multiple_of(32) =>
+                            if (masked || matches!(kernels[index], Kernel::Compact(..)))
+                                && gate::eligible(m, k, n) =>
                         {
-                            Kernel::Repeated(panels)
+                            let part = match kernels[index] {
+                                Kernel::Compact(part, _) => part,
+                                _ => gate::Part::First,
+                            };
+                            Kernel::Compact(part, panels)
                         }
                         Op::MatMul { .. } => Kernel::Projection(panels),
                         _ => Kernel::Vectorized,
@@ -492,9 +498,17 @@ impl Executable for Runner {
                 #[cfg(target_arch = "x86_64")]
                 Entry::Planar(filter) => unsafe { filter.run(input, target, &mut self.scratch) },
             }
+            #[cfg(target_arch = "x86_64")]
+            let mut rows: Option<simd::projection::Tiles> = None;
             for (s, &_kernel) in self.steps.iter().zip(&self.kernels) {
                 let (dst, src) = s.split(buffers.slots);
                 match (_kernel, &s.op) {
+                    #[cfg(target_arch = "x86_64")]
+                    (Kernel::Prefix(width), _) => {
+                        let len = rows.as_ref().map_or(s.len, |t| t.rows() * width);
+                        execute(&s.op, src, &mut dst[..len]);
+                        continue;
+                    }
                     (Kernel::Slice(from), Op::Permute { .. }) => {
                         let source = &src(0)[from..];
                         execute(&s.op, |_| source, &mut dst[..s.len]);
@@ -620,8 +634,10 @@ impl Executable for Runner {
                                     continue;
                                 }
                                 let panels = match _kernel {
-                                    Kernel::Repeated(_)
-                                        if simd::projection::repeated(
+                                    Kernel::Compact(part, _)
+                                        if gate::run(
+                                            part,
+                                            &mut rows,
                                             [m, k, n],
                                             src(0),
                                             src(1),
@@ -630,7 +646,9 @@ impl Executable for Runner {
                                     {
                                         continue;
                                     }
-                                    Kernel::Repeated(layout) | Kernel::Projection(layout) => layout,
+                                    Kernel::Compact(_, layout) | Kernel::Projection(layout) => {
+                                        layout
+                                    }
                                     _ => unreachable!("missing projection schedule"),
                                 };
                                 simd::linear::<false>(panels, [m, k, n], src(0), src(1), target);

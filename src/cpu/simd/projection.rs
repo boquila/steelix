@@ -277,16 +277,39 @@ fn representatives(x: &[f32], k: usize, active: &mut [u16]) -> usize {
     count
 }
 
+pub(in crate::cpu) struct Tiles {
+    active: [u16; 4096 / 8 + 1],
+    count: usize,
+}
+
+impl Tiles {
+    pub(in crate::cpu) fn select(m: usize, k: usize, x: &[f32]) -> Option<Self> {
+        assert!((64..=4096).contains(&m) && m.is_multiple_of(8) && k >= 128);
+        let mut active = [0; 4096 / 8 + 1];
+        let count = representatives(&x[..m.checked_mul(k).unwrap()], k, &mut active);
+        // Keep the normal scheduler unless at least one eighth of the work disappears.
+        (count * 8 <= m - m / 8).then_some(Self { active, count })
+    }
+
+    pub(in crate::cpu) fn rows(&self) -> usize {
+        self.count * 8
+    }
+}
+
+// Read or write compact rows only for private edges of a proven row-wise chain.
+// The full row count is also the sentinel following the last retained tile.
 #[target_feature(enable = "avx512f")]
-pub(in crate::cpu) fn repeated(
+pub(in crate::cpu) fn retained<const INPUT: bool, const OUTPUT: bool>(
+    tiles: &Tiles,
     [m, k, n]: [usize; 3],
     x: &[f32],
     weights: &[f32],
     dst: &mut [f32],
-) -> bool {
+) {
+    let active = &tiles.active;
+    let count = tiles.count;
     assert!(
-        (64..=4096).contains(&m)
-            && m.is_multiple_of(8)
+        usize::from(active[count]) == m
             && k >= 128
             && n >= 256
             && n.is_multiple_of(32)
@@ -294,13 +317,6 @@ pub(in crate::cpu) fn repeated(
             && weights.len() == k.checked_mul(n).unwrap()
             && dst.len() == m.checked_mul(n).unwrap()
     );
-    let mut active = [0u16; 4096 / 8 + 1];
-    let count = representatives(&x[..m * k], k, &mut active);
-    // Keep the normal scheduler unless at least one eighth of the work
-    // disappears. Neither multiplication kernel checks for repeated rows.
-    if count * 8 > m - m / 8 {
-        return false;
-    }
     let output = Output(dst.as_mut_ptr());
     weights
         .par_chunks_exact(k * 32)
@@ -311,17 +327,21 @@ pub(in crate::cpu) fn repeated(
             // copies from the last row of the previous retained tile.
             unsafe {
                 let col = output.ptr().add(panel * 32);
-                for &i in &active[..count] {
-                    let i = usize::from(i);
+                for (tile, &i) in active[..count].iter().enumerate() {
+                    let input = if INPUT { tile * 8 } else { usize::from(i) };
+                    let output = if OUTPUT { tile * 8 } else { usize::from(i) };
                     strip::<8>(
-                        x.as_ptr().add(i * k),
+                        x.as_ptr().add(input * k),
                         w.as_ptr(),
-                        col.add(i * n),
+                        col.add(output * n),
                         k,
                         n,
                         8,
                         0..k,
                     );
+                }
+                if OUTPUT {
+                    return;
                 }
                 for pair in active[..=count].windows(2) {
                     let start = usize::from(pair[0]) + 8;
@@ -339,7 +359,6 @@ pub(in crate::cpu) fn repeated(
                 }
             }
         });
-    true
 }
 
 #[test]
@@ -372,14 +391,15 @@ fn repeated_projection_matches_dense_after_uneven_runs_and_slot_reuse() {
     // SAFETY: AVX-512 detected. Each input and output covers the full
     // matrix and the weight buffer consists of complete packed panels.
     unsafe {
-        assert!(!repeated([m, k, n], &x, &weights, &mut actual));
+        assert!(Tiles::select(m, k, &x).is_none());
         for (start, end) in [(7, 41), (63, 128), (183, 256)] {
             for i in start + 1..end {
                 x.copy_within(start * k..(start + 1) * k, i * k);
             }
         }
         blocked::<1>(m, k, n, &x, &weights, &mut expected);
-        assert!(repeated([m, k, n], &x, &weights, &mut actual));
+        let tiles = Tiles::select(m, k, &x).unwrap();
+        retained::<false, false>(&tiles, [m, k, n], &x, &weights, &mut actual);
         assert_eq!(actual, expected);
     }
 }
