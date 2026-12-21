@@ -172,7 +172,7 @@ pub(super) fn fuse(p: &mut Plan, transforms: &mut [(usize, Transform)]) -> Vec<(
             && let Some([gate_bias, up_bias]) = crate::backend::post::swiglu(chain, &p.slots, &uses)
             // Preserve independent lossless packing. A full-size binding
             // could otherwise exceed the device limit for either matrix.
-            && !chain[..2].iter().any(|s|super::bfloat::eligible(s,&p.slots,&uses))
+            && chain[..2].iter().all(|s| super::bfloat::matrices(s, None, &p.slots, &uses).is_none())
         {
             let up = chain[1].src[1];
             let mut gate = old.next().unwrap();

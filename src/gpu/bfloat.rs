@@ -19,56 +19,82 @@ fn exact(slot: &Slot, elements: usize) -> bool {
         && v.iter().fold(0u32, |bits, x| bits | x.to_bits()) & 0xffff == 0
 }
 
-pub(super) fn eligible(s: &Step, slots: &[Slot], uses: &[usize]) -> bool {
+pub(super) fn matrices<'a>(
+    s: &'a Step,
+    store: Option<Store>,
+    slots: &[Slot],
+    uses: &[usize],
+) -> Option<&'a [usize]> {
     let Op::MatMul { m, k, n } = s.op else {
-        return false;
+        return None;
     };
     // Only the staged projection kernel decodes these constants. Prove
     // its dispatch limits even for the smallest tile. A gated product
     // needs both panels in the same format. Bias, residual and shared
     // operands keep their original representation.
-    let Some(elements) = k.checked_mul(n) else {
-        return false;
+    let weights = match store {
+        Some(Store::Bias { .. } | Store::Gelu(_) | Store::Residual { .. }) => s.src.get(1..2)?,
+        None if (2..=3).contains(&s.src.len()) => &s.src[1..],
+        _ => return None,
     };
-    projection::dense(k, n)
+    let elements = k.checked_mul(n)?;
+    (projection::dense(k, n)
         && m >= 64
         && m.div_ceil(16) <= 65_535
         && n / 64 <= 65_535
         && m.checked_mul(n) == Some(s.len)
-        && (2..=3).contains(&s.src.len())
-        && s.src[1..]
+        && weights
             .iter()
-            .all(|&id| uses[id] == 1 && exact(&slots[id], elements))
+            .all(|&id| uses[id] == 1 && exact(&slots[id], elements)))
+    .then_some(weights)
 }
 
-pub(super) fn pack(p: &mut Plan, uses: &[usize]) -> Vec<usize> {
+pub(super) fn pack(p: &mut Plan, uses: &[usize], stores: &[(usize, Store)]) -> Vec<usize> {
     let selected: Vec<_> = p
         .steps
         .par_iter()
         .enumerate()
-        .filter_map(|(i, s)| eligible(s, &p.slots, uses).then_some(i))
+        .filter_map(|(i, s)| {
+            if !matches!(s.op, Op::MatMul { .. }) {
+                return None;
+            }
+            let store = stores
+                .binary_search_by_key(&i, |&(id, _)| id)
+                .ok()
+                .map(|j| stores[j].1);
+            matrices(s, store, &p.slots, uses).map(|ids| (i, ids))
+        })
         .collect();
     if selected.is_empty() {
-        return selected;
+        return Vec::new();
     }
     let mut convert = vec![false; p.slots.len()];
-    for &i in &selected {
-        for &id in &p.steps[i].src[1..] {
-            convert[id] = true;
-        }
-    }
+    let selected = selected
+        .into_iter()
+        .map(|(i, ids)| {
+            for &id in ids {
+                convert[id] = true;
+            }
+            i
+        })
+        .collect();
     p.slots
         .par_iter_mut()
         .zip(convert)
         .for_each(|(slot, pack)| {
             if pack {
                 let v = slot.initial.as_mut().unwrap();
-                *v = v
-                    .as_chunks::<2>()
-                    .0
-                    .iter()
-                    .map(|p| f32::from_bits(p[0].to_bits() | (p[1].to_bits() >> 16)))
-                    .collect();
+                // Each pair fits in the first word. Write toward the front
+                // to avoid a second allocation while uploading the model.
+                for i in 0..v.len() / 32 {
+                    let row = &v[i * 32..][..32];
+                    let packed: [f32; 16] = std::array::from_fn(|j| {
+                        f32::from_bits(row[2 * j].to_bits() | (row[2 * j + 1].to_bits() >> 16))
+                    });
+                    v[i * 16..][..16].copy_from_slice(&packed);
+                }
+                v.truncate(v.len() / 2);
+                v.shrink_to_fit();
                 slot.size = v.len();
             }
         });

@@ -1930,7 +1930,7 @@ fn swiglu_projection_stages_private_panels_and_binds_both_biases() {
     assert_eq!(p.steps[0].src, [0, 1, 2, 3, 4]);
     assert_eq!(p.steps[0].dst, 11);
     let uses = p.uses();
-    assert!(bfloat::pack(&mut p, &uses).is_empty());
+    assert!(bfloat::pack(&mut p, &uses, &schedule.stores).is_empty());
     p.reuse();
     let commands = schedule.lower(&p.steps, &mut p.slots);
     assert_eq!(commands.len(), 1);
@@ -1954,7 +1954,7 @@ fn swiglu_preserves_independent_lossless_packing() {
         }
         assert!(projection::fuse(&mut plan, &mut []).is_empty());
         let uses = plan.uses();
-        bfloat::pack(&mut plan, &uses);
+        bfloat::pack(&mut plan, &uses, &[]);
         for (id, slot) in [1, 2].into_iter().zip(&plan.slots[1..3]) {
             let words = if compressed & id != 0 {
                 384 * 160
@@ -2018,6 +2018,43 @@ fn check_swiglu(m: usize, k: usize, n: usize) -> crate::Result<()> {
         x.reverse();
     }
     Ok(())
+}
+
+#[test]
+fn lossless_packing_skips_fused_bias_scale_and_residual() {
+    use super::super::{Kernel, Schedule, bfloat};
+    let mut bias = projection_residual_plan(false);
+    bias.steps.truncate(2);
+    bias.outputs[0] = 4;
+    let mut gelu = projection_residual_plan(false);
+    gelu.steps[2].op = Op::Map(Map::Gelu);
+    gelu.steps[2].src = vec![4];
+    for mut p in [
+        bias,
+        gelu,
+        projection_residual_plan(false),
+        projection_residual_plan(true),
+    ] {
+        let constants = [3, 5].map(|id| p.slots[id].initial.clone());
+        post::fuse(&mut p);
+        let mut schedule = Schedule::build(&mut p);
+        assert_eq!(schedule.stores.len(), 1);
+        p.outputs.push(1);
+        let uses = p.uses();
+        assert!(bfloat::pack(&mut p, &uses, &schedule.stores).is_empty());
+        p.outputs.pop();
+        let uses = p.uses();
+        p.slots[1].initial.as_mut().unwrap()[77] = f32::from_bits(1);
+        assert!(bfloat::pack(&mut p, &uses, &schedule.stores).is_empty());
+        p.slots[1].initial.as_mut().unwrap()[77] = 0.;
+        schedule.bfloat = bfloat::pack(&mut p, &uses, &schedule.stores);
+        assert_eq!(schedule.bfloat, [0]);
+        assert_eq!(p.slots[1].size, 384 * 384 / 2);
+        assert_eq!(constants, [3, 5].map(|id| p.slots[id].initial.clone()));
+        let commands = schedule.lower(&p.steps, &mut p.slots);
+        assert!(matches!(commands[0].kernel, Kernel::Bfloat(..)));
+        assert_staged_projection(&commands[0].kernel);
+    }
 }
 
 #[test]
@@ -2638,7 +2675,7 @@ fn compact_weights_require_private_lossless_constants() {
     let packed = |mut p: Plan| {
         let mut schedule = Schedule::build(&mut p);
         let uses = p.uses();
-        schedule.bfloat = super::super::bfloat::pack(&mut p, &uses);
+        schedule.bfloat = super::super::bfloat::pack(&mut p, &uses, &schedule.stores);
         p.reuse();
         let commands = schedule.lower(&p.steps, &mut p.slots);
         let mut count = 0;

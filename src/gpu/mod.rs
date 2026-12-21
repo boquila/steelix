@@ -315,7 +315,7 @@ impl Wgpu {
         }
         schedule.winograd = winograd::prepare(&mut plan.0, &uses);
         schedule.bands = band::pack(&mut plan.0, &uses);
-        schedule.bfloat = bfloat::pack(&mut plan.0, &uses);
+        schedule.bfloat = bfloat::pack(&mut plan.0, &uses, &schedule.stores);
         let (adapter, device, queue) = open()?;
         #[cfg(any(target_os = "linux", target_os = "windows"))]
         let info = adapter.get_info();
