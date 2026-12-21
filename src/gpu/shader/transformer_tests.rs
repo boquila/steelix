@@ -646,6 +646,14 @@ fn transformed_filters_require_complete_private_tiles() {
         ],
     };
     let pack = |p: &mut Plan| winograd::pack(p, &p.uses());
+    for bias in [None, Some(vec![-0.; 64])] {
+        let mut guarded = p.clone();
+        guarded.slots[2].initial = bias;
+        assert!(pack(&mut guarded).is_empty());
+        let mut commands = [crate::gpu::Command::new(&guarded.steps[0])];
+        crate::gpu::preserve_padding(&mut commands, &guarded.slots);
+        assert!(matches!(commands[0].kernel, Kernel::SkipPadding(_)));
+    }
     let mut regular = p.clone();
     assert_eq!(pack(&mut regular), [0]);
     assert_eq!(regular.slots[1].size, 16 * 48 * 64);
@@ -821,6 +829,36 @@ fn narrow_convolutions_on_wgpu() {
         let op = Op::Conv(c);
         crate::cpu::execute(&op, |i| args[i], &mut expected);
         check(op, &args, &expected);
+    }
+}
+
+#[test]
+#[ignore = "requires a WGPU adapter"]
+fn padded_convolution_skips_infinite_taps_outside_the_image() {
+    for ic in [20, 32] {
+        let oc = 32;
+        let c = Conv {
+            activation: Activation::Sigmoid,
+            ..narrow_case(ic, oc, 3)
+        };
+        let [b, h, w, _] = c.input;
+        let x = vec![1.; b * h * w * ic];
+        let mut weights = vec![0.; 9 * ic * oc];
+        weights[..oc].fill(f32::INFINITY);
+        let bias = vec![0.; oc];
+        // The upper-left tap misses the image along two edges. Every
+        // other pixel sees infinity before the sigmoid.
+        let expected: Vec<_> = (0..b * h * w * oc)
+            .map(|i| {
+                let p = i / oc;
+                if p.is_multiple_of(w) || (p / w).is_multiple_of(h) {
+                    0.5
+                } else {
+                    1.
+                }
+            })
+            .collect();
+        check(Op::Conv(c), &[&x, &weights, &bias], &expected);
     }
 }
 

@@ -95,7 +95,8 @@ impl super::Kernel<'_> {
 
     pub(super) fn program_with_grids(&self, widths: &[usize]) -> Program {
         let plain = match *self {
-            Self::Standard(s) => return standard(s),
+            Self::Standard(s) => return standard(s, false),
+            Self::SkipPadding(s) => return standard(s, true),
             Self::Banded(dims) => return staged(super::band::shader(dims)),
             Self::Winograd(c) => return staged(super::winograd::shader(c)),
             Self::Gated(c, inputs) => return staged(matmul::gated(*c, inputs)),
@@ -179,7 +180,7 @@ pub(super) fn generate(s: &Step) -> (String, [u32; 2]) {
     super::Kernel::Standard(s).generate()
 }
 
-fn standard(s: &Step) -> Program {
+fn standard(s: &Step, skip_padding: bool) -> Program {
     if let Some(tile) = transpose::tiled(s) {
         return staged(tile);
     }
@@ -241,6 +242,7 @@ fn standard(s: &Step) -> Program {
         return staged(dispatch);
     }
     if let Op::Conv(c) = s.op
+        && !skip_padding
         && c.groups == 1
         && c.kernel == [1, 1]
         && c.pad == [0, 0]
@@ -263,6 +265,7 @@ fn standard(s: &Step) -> Program {
     // A dense convolution multiplies a matrix of pixel neighborhoods
     // by a shared weight matrix. Load the neighborhoods directly in WGSL.
     if let Op::Conv(c) = s.op
+        && !skip_padding
         && c.groups == 1
         && let Some(dispatch) = matmul::tiled(
             s.len / c.output[3],
@@ -650,7 +653,7 @@ fn standard(s: &Step) -> Program {
                 axis * inner
             )
         }
-        Op::Conv(c) => conv(*c, &mut types, &mut count),
+        Op::Conv(c) => conv(*c, &mut types, &mut count, skip_padding),
         _ => ops::body(&s.op, &mut count),
     };
     let mut code = String::new();
@@ -723,7 +726,7 @@ pub(super) fn activate(code: &mut String, var: &str, ty: &str, kind: Activation)
     }
 }
 
-fn conv(c: Conv, types: &mut [&str], count: &mut usize) -> String {
+fn conv(c: Conv, types: &mut [&str], count: &mut usize, skip_padding: bool) -> String {
     let [_, h, w, ic] = c.input;
     let [_, oh, ow, oc] = c.output;
     let [kh, kw] = c.kernel;
@@ -754,7 +757,8 @@ fn conv(c: Conv, types: &mut [&str], count: &mut usize) -> String {
     }
     // A four-pixel tile reduces weight traffic but also reduces the number
     // of parallel invocations. Keep a single pixel on smaller feature maps.
-    if *count >= 131072
+    if !skip_padding
+        && *count >= 131072
         && c.groups == 1
         && cin >= 32
         && cin.is_multiple_of(4)

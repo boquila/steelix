@@ -31,6 +31,7 @@ struct Command<'a> {
 
 enum Kernel<'a> {
     Standard(&'a Step),
+    SkipPadding(&'a Step),
     Banded([usize; 4]),
     Winograd(Conv),
     Gated(&'a Conv, usize),
@@ -105,6 +106,7 @@ impl Schedule {
         bind_packed(&mut commands, self.bands, |c| band::bind(c, slots));
         bind_packed(&mut commands, self.bfloat, bfloat::bind);
         bind_packed(&mut commands, self.winograd, winograd::bind);
+        preserve_padding(&mut commands, slots);
         commands
     }
 }
@@ -131,6 +133,45 @@ fn bind_packed(
         indices.next();
     }
     assert!(indices.next().is_none());
+}
+
+// Adding a zero product can also change the sign of a negative-zero bias.
+fn signed_zero_bias(slot: &Slot) -> bool {
+    slot.initial
+        .as_deref()
+        .is_none_or(|b| b.iter().any(|v| v.to_bits() == (-0.0f32).to_bits()))
+}
+
+// The tiled kernels fill missing pixels with zero. Multiplying that
+// zero by a nonfinite coefficient would turn a skipped tap into NaN.
+// Select the tap-skipping shader once, before any weights are uploaded.
+fn preserve_padding(commands: &mut [Command<'_>], slots: &[Slot]) {
+    for command in commands {
+        let Kernel::Standard(s) = command.kernel else {
+            continue;
+        };
+        let Op::Conv(c) = s.op else { continue };
+        let [_, filter, bias] = s.src[..] else {
+            continue;
+        };
+        if c.groups != 1
+            || !(0..2).any(|axis| {
+                c.pad[axis] != 0
+                    || (c.output[axis + 1] - 1) * c.stride[axis] + c.kernel[axis]
+                        > c.input[axis + 1]
+            })
+        {
+            continue;
+        }
+        if signed_zero_bias(&slots[bias])
+            || slots[filter]
+                .initial
+                .as_deref()
+                .is_none_or(|w| w.iter().any(|v| !v.is_finite()))
+        {
+            command.kernel = Kernel::SkipPadding(s);
+        }
+    }
 }
 
 impl<'a> Command<'a> {
@@ -249,7 +290,8 @@ impl Wgpu {
     ) -> Result<Box<dyn Executable>> {
         let io = p.direct_io()?;
         let (adapter, device, queue) = open()?;
-        let commands: Vec<_> = p.steps.iter().map(Command::new).collect();
+        let mut commands: Vec<_> = p.steps.iter().map(Command::new).collect();
+        preserve_padding(&mut commands, &p.slots);
         Ok(io.wrap(Self::portable(p, &commands, adapter, device, queue)?))
     }
 

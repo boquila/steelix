@@ -93,9 +93,10 @@ pub(super) fn pack(p: &mut Plan, uses: &[usize]) -> Vec<usize> {
     let mut selected = Vec::new();
     for (i, s) in p.steps.iter().enumerate() {
         let Op::Conv(c) = s.op else { continue };
-        let [_, id, _] = s.src[..] else { continue };
+        let [_, id, bias] = s.src[..] else { continue };
         if uses[id] == 1
             && eligible(c)
+            && !super::signed_zero_bias(&p.slots[bias])
             && let Some(data) = p.slots[id].initial.as_deref()
             && let Some(packed) = pack_filter(c.input[3], c.output[3], data)
         {
