@@ -209,6 +209,28 @@ class MeasurementPairs(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Different Steelix timing build"):
             self.audit()
 
+    def test_verify_uses_the_planned_task_and_cpu_output_as_reference(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from tools.ultralytics import benchmark
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "1").mkdir()
+            (root / "1/outputs.json").write_text(json.dumps([["classes", [1, 2]]]))
+            np.array([.3, .7], "<f4").tofile(root / "1/out0.bin")
+            args = SimpleNamespace(cache=root)
+            ref = None
+            for side in ("ort-cpu", "steelix-cpu"):
+                row = self.rows[side, "verify", 1]
+                raw = dict(row["result"], memory=None, allocation_counters=None)
+                dest = root / (side + ".json")
+                with patch.object(benchmark, "launch", return_value=(raw, "Release")):
+                    info, ref = benchmark.execute(args, row["case"], Path(side), dest, ref)
+                self.assertEqual(info["outputs"][0]["changed_decisions"], 0)
+                self.assertEqual(json.loads(dest.read_bytes())["result"]["outputs"], info["outputs"])
+                self.assertEqual(ref["classes"].argmax(), 1)
+
     def test_resume_requires_both_runtimes_in_the_planned_order(self):
         with TemporaryDirectory() as tmp:
             plan = {}

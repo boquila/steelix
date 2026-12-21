@@ -84,7 +84,10 @@ def photos(root, name, task, shape):
 
 def prepare(root, cache, name, batch):
     import json
-    from prepare import FILES, digest
+    if __package__:
+        from .prepare import FILES, digest
+    else:
+        from prepare import FILES, digest
 
     if name in HELPERS:
         file = root / "models" / (name + ".onnx")

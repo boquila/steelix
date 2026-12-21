@@ -10,11 +10,16 @@ import statistics
 import sys
 import time
 
-import accuracy
-from cases import prepare
-from prepare import BATCHES, CACHE, HERE, MODELS, REVISION, digest, runtime_digest
-from providers import summarize
-from records import PASSES, SIDES, reusable
+if __package__:
+    from . import accuracy
+    from .prepare import BATCHES, CACHE, HERE, MODELS, REVISION, digest, runtime_digest
+    from .providers import summarize
+    from .records import PASSES, SIDES, reusable
+else:
+    import accuracy
+    from prepare import BATCHES, CACHE, HERE, MODELS, REVISION, digest, runtime_digest
+    from providers import summarize
+    from records import PASSES, SIDES, reusable
 
 sys.path.insert(0, str(HERE.parent))
 import heap_counts
@@ -104,7 +109,7 @@ def execute(args, key, binary, dest, ref):
                 ref = got
             if any(x.shape[0] != batch for x in got.values()):
                 raise ValueError("Unexpected output batch")
-            info["outputs"] = accuracy.compare(case["task"], got, ref)
+            info["outputs"] = accuracy.compare(key["task"], got, ref)
         if gpu and runtime == "steelix" and "Vulkan" not in info["device"]:
             raise ValueError(f"Unexpected WGPU device {info['device']}")
     except (RuntimeError, ValueError, OSError) as exc:
@@ -115,6 +120,11 @@ def execute(args, key, binary, dest, ref):
 
 
 def main():
+    if __package__:
+        from .cases import prepare
+    else:
+        from cases import prepare
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dir", type=Path, default=CACHE)
     parser.add_argument("--output", type=Path)
