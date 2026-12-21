@@ -38,7 +38,7 @@ class StageTests(unittest.TestCase):
         study.stage(self.spec, self.dest)
         self.fetch.assert_called_once()
 
-    def test_suite_stages_text_files_without_extending_the_study(self):
+    def test_suite_stages_all_four_models_without_extending_the_study(self):
         self.assertNotIn(study.GEMMA, study.MODELS)
         with patch("study.stage") as stage, patch("builtins.print"):
             study.main(["--suite", "--source", str(self.root)])
@@ -47,6 +47,7 @@ class StageTests(unittest.TestCase):
             [
                 study.DIRECTORY / "models/dinov3-vits16.onnx",
                 study.DIRECTORY / "models/perch-v2.onnx",
+                study.SUITE / "yolo26n-seg.pt",
                 study.GEMMA_DIR / "model.onnx",
                 study.GEMMA_DIR / "model.onnx_data",
                 study.GEMMA_DIR / "tokenizer.json",

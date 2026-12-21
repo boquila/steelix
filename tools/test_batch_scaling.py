@@ -6,11 +6,45 @@ from pathlib import Path
 from statistics import median
 from unittest.mock import patch
 
-from batch_scaling import suite_chart
+from batch_scaling import hub_chart, suite_chart
 from performance_report import MODELS, STEM, summarize, trial_row
 
 
 class BatchScalingTests(unittest.TestCase):
+    def test_study_shows_six_gain_columns_and_marks_each_fallback(self):
+        from matplotlib.figure import Figure
+
+        model = {"native": True}
+        for dev in ("cpu", "wgpu"):
+            for b in (1, 2, 4, 8):
+                for rt in ("steelix", "ort"):
+                    elapsed = 100 if rt == "steelix" else 100 * b
+                    model[f"{rt}-{dev}-{b}"] = {
+                        "execution_batch": b,
+                        "trials": [{"latency_ns": [elapsed], "elapsed_ns": elapsed}],
+                    }
+        model["steelix-cpu-4"]["execution_batch"] = 1
+        model["ort-wgpu-2"].update(cpu_fallback_allowed=True, execution_batch=1)
+        model["ort-wgpu-8"] = {"error": "unsupported"}
+        records = {"dynamic": model, "fixed": {"native": False}}
+        with patch.object(Figure, "savefig", autospec=True) as save:
+            hub_chart(records, (2, 4, 8), "WGPU (Vulkan)", None)
+        fig = save.call_args.args[0]
+        self.assertIn("WGPU (Vulkan) vs WebGPU", [t.get_text() for t in fig.texts])
+        for ax, device, batch in zip(
+            fig.axes, ["cpu"] * 3 + ["wgpu"] * 3, (2, 4, 8) * 2, strict=True
+        ):
+            self.assertEqual(ax.get_title(loc="left"), f"Batch {batch}")
+            missing = (device, batch) == ("wgpu", 8)
+            self.assertEqual(
+                [bar.get_width() for bar in ax.patches],
+                [batch] if missing else [batch, 1],
+            )
+            labels = [t.get_text() for t in ax.texts]
+            self.assertEqual("Unavailable" in labels, missing)
+            self.assertEqual("4.00× †" in labels, (device, batch) == ("cpu", 4))
+            self.assertEqual("1.00× ‡ †" in labels, (device, batch) == ("wgpu", 2))
+
     def test_batch_four_and_eight_use_each_runtimes_own_baseline(self):
         from matplotlib.figure import Figure
 
@@ -27,8 +61,14 @@ class BatchScalingTests(unittest.TestCase):
         fig = save.call_args.args[0]
         cpu, wgpu = fig.axes
         self.assertEqual(
-            any("WebGPU + CPU" in t.get_text() for t in fig.texts),
+            any("allows WebGPU + CPU" in t.get_text() for t in fig.texts),
             any(t["cpu_fallback_allowed"] for m in models for t in m["trials"]),
+        )
+        self.assertTrue(
+            any(
+                "Steelix reads token embeddings on CPU" in t.get_text()
+                for t in fig.texts
+            )
         )
         self.assertEqual(cpu.get_xlim(), wgpu.get_xlim())
         self.assertEqual(cpu.get_xlim()[0], 0)

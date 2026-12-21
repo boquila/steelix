@@ -167,6 +167,13 @@ def outcome(a, b, higher=False):
     return "steelix" if (a > b if higher else a < b) else "ort"
 
 
+def sequential_label(steelix, ort):
+    if not (steelix or ort):
+        return ""
+    who = "both" if steelix and ort else "Steelix" if steelix else "ORT"
+    return f" ({who} sequential)"
+
+
 def matrix(results):
     for data, groups in results:
         for device, batch, pair in groups:
@@ -277,7 +284,9 @@ def audit(suite, hub, urls):
         BACKENDS,
         BATCHES,
         clear_lead,
+        adapter_id,
         hub_api,
+        wgpu_api,
         latency,
         output_status,
         validate_coverage,
@@ -296,8 +305,8 @@ def audit(suite, hub, urls):
             raise ValueError("Host or runtime changed between comparisons")
         for rt in ("ort", "steelix"):
             if any(
-                row[f"{rt}-wgpu-{b}"].get("device", host[rt + "_gpu"])
-                != host[rt + "_gpu"]
+                adapter_id(rt, row[f"{rt}-wgpu-{b}"].get("device", host[rt + "_gpu"]))
+                != adapter_id(rt, host[rt + "_gpu"])
                 for row in hub.values()
                 for b in BATCHES
             ):
@@ -372,19 +381,22 @@ def audit(suite, hub, urls):
         for device, _, pair in results[0][1]
         if device == "GPU"
     )
-    catalog_api = hub_api(hub)
     for cases, batch, api in [
         (batch_scaling.suite_scaling(results, MODELS, 4), 4, suite_api),
         (batch_scaling.suite_scaling(results, MODELS, 8), 8, suite_api),
-        (batch_scaling.hub_scaling(hub), 2, catalog_api),
+        *((batch_scaling.hub_scaling(hub, b), b, None) for b in BATCHES[1:]),
     ]:
         for case in cases:
-            gpu = f"{api} vs WebGPU" + (" + CPU" if case.hybrid else "")
-            for device, pair in [("CPU", case.cpu), (gpu, case.wgpu)]:
-                status = outcome(*pair, higher=True)
+            current_api = api or hub_api({case.model: hub[case.model]}, (1, batch))
+            gpu = f"{current_api} vs WebGPU" + (" + CPU" if case.hybrid else "")
+            for device, provider in (("cpu", "CPU"), ("wgpu", gpu)):
+                status = outcome(*getattr(case, device), higher=True)
                 if status != "steelix":
+                    calls = sequential_label(
+                        device in case.sequential, device in case.baseline_sequential
+                    )
                     yield (
-                        f"{case.model} {device} batch 1 to {batch}",
+                        f"{case.model} {provider} batch 1 to {batch}{calls}",
                         "throughput gain",
                         status,
                     )
@@ -400,10 +412,15 @@ def audit(suite, hub, urls):
                 provider = (
                     "CPU"
                     if device == "cpu"
-                    else f"{catalog_api} vs WebGPU"
+                    else f"{wgpu_api(row, batch)} vs WebGPU"
                     + (" + CPU" if baseline.get("cpu_fallback_allowed") else "")
                 )
                 case = f"{name} {provider} batch {batch}"
+                if batch > 1:
+                    case += sequential_label(
+                        candidate.get("execution_batch") == 1,
+                        baseline.get("execution_batch") == 1,
+                    )
                 status = outcome(latency(candidate), latency(baseline))
                 if status == "steelix" and not clear_lead(candidate, baseline):
                     status = "small or inconsistent lead"

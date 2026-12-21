@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import re
 import statistics
 from pathlib import Path
 
@@ -12,9 +13,11 @@ from performance_report import backend_name
 from study import (
     BACKENDS,
     BATCHES,
+    BROADCAST_ERROR,
     CACHE,
     MODELS,
     PHOTO_MODELS,
+    PHOTOS,
     PROTOCOL,
     REPEATS,
     RUNTIMES,
@@ -26,6 +29,44 @@ DOCS = ROOT / "docs"
 DATA = DOCS / "hub-results.json"
 
 
+def _sha256(value):
+    return isinstance(value, str) and re.fullmatch(r"[a-f0-9]{64}", value) is not None
+
+
+def _valid_execution(row, runtime, backend, batch, native):
+    execution = row.get("execution_batch")
+    fallback = row.get("cpu_fallback_allowed")
+    if (
+        type(execution) is not int
+        or execution not in (1, batch)
+        or type(fallback) is not bool
+        or (fallback and (runtime, backend) != ("ort", "wgpu"))
+    ):
+        return False
+    if runtime != "ort" or batch == 1:
+        return "native_error" not in row
+    if not native:
+        return execution == 1 and "native_error" not in row
+    if execution == batch:
+        return "native_error" not in row
+    # Only the benchmark's documented broadcast failure triggers a serial retry.
+    reason = row.get("native_error")
+    return isinstance(reason, str) and BROADCAST_ERROR.fullmatch(reason) is not None
+
+
+def _matching_photo(item, runtime, backend):
+    photo = item.get("photo_checks", {}).get(runtime, {}).get(backend, {})
+    run = item.get(f"{runtime}-{backend}-{len(PHOTOS)}", {})
+    digest = photo.get("input_sha256")
+    return (
+        _sha256(digest)
+        and digest not in item.get("input_sha256", {}).values()
+        and _valid_execution(photo, runtime, backend, len(PHOTOS), item["native"])
+        and photo["execution_batch"] == run.get("execution_batch")
+        and photo["cpu_fallback_allowed"] is run.get("cpu_fallback_allowed")
+    )
+
+
 def validate_coverage(records, urls):
     expected = {Path(u).stem for u in urls}
     if set(records) != expected or not expected:
@@ -34,6 +75,13 @@ def validate_coverage(records, urls):
         )
 
     first = next(iter(records.values()))
+    binaries = first.get("binaries")
+    if (
+        not isinstance(binaries, dict)
+        or set(binaries) != set(RUNTIMES)
+        or not all(_sha256(value) for value in binaries.values())
+    ):
+        raise ValueError("Missing or invalid benchmark executables")
     host = first["host"]
     if (
         host["threads"] != THREADS
@@ -45,9 +93,12 @@ def validate_coverage(records, urls):
     devices = {}
     for name in expected:
         item = records[name]
+        if item.get("binaries") != binaries:
+            raise ValueError(f"Different benchmark executables for {name}")
         if name in MODELS and (
             item.get("sha256") != MODELS[name]["sha256"]
             or item.get("shape") != MODELS[name]["shape"]
+            or item.get("native") is not MODELS[name]["native"]
         ):
             raise ValueError(f"{name} differs from study.json")
         if (
@@ -58,6 +109,26 @@ def validate_coverage(records, urls):
             raise ValueError(
                 "Study measurements use different hosts, builds or protocols"
             )
+        hashes = item.get("input_sha256", {})
+        if (
+            not isinstance(hashes, dict)
+            or set(hashes) != {str(b) for b in BATCHES}
+            or not all(_sha256(digest) for digest in hashes.values())
+            or len(set(hashes.values())) != len(BATCHES)
+        ):
+            raise ValueError(f"Missing or invalid input hashes for {name}")
+        if name in PHOTO_MODELS:
+            checks = item.get("photo_checks", {})
+            digests = set()
+            for rt in RUNTIMES:
+                for dev in BACKENDS:
+                    if not _matching_photo(item, rt, dev):
+                        raise ValueError(
+                            f"Photo inputs differ or execution changed for {name} {rt} {dev}"
+                        )
+                    digests.add(checks[rt][dev]["input_sha256"])
+            if len(digests) != 1:
+                raise ValueError(f"Photo inputs differ for {name}")
         for batch in BATCHES:
             for backend in BACKENDS:
                 for runtime in RUNTIMES:
@@ -70,24 +141,19 @@ def validate_coverage(records, urls):
                             raise ValueError(f"{name} failed on {backend}")
                         continue
                     device = row["device"]
+                    if backend == "wgpu":
+                        device = adapter_id(runtime, device)
                     if (
                         not device
                         or devices.setdefault((runtime, backend), device) != device
                     ):
                         raise ValueError(f"Device changed for {name} {label}")
                     trials = row["trials"]
-                    sequential = row.get("execution_batch") == 1 and batch != 1
                     if (
                         row.get("warmup") != 2
                         or len(trials) != REPEATS
-                        or row.get("execution_batch") not in (1, batch)
-                        or row.get("cpu_fallback_allowed")
-                        and (runtime, backend) != ("ort", "wgpu")
-                        or runtime == "ort"
-                        and batch > 1
-                        and (
-                            sequential
-                            != (not item["native"] or bool(row.get("native_error")))
+                        or not _valid_execution(
+                            row, runtime, backend, batch, item["native"]
                         )
                         or any(
                             len(t["latency_ns"]) != 5
@@ -106,11 +172,7 @@ def validate_coverage(records, urls):
 
     adapter = devices.get(("steelix", "wgpu"), "")
     baseline = devices.get(("ort", "wgpu"))
-    if (
-        baseline
-        and adapter != baseline
-        and not (adapter.startswith(baseline + " (") and adapter.endswith(")"))
-    ):
+    if baseline and adapter != baseline and hardware_name(adapter) != baseline:
         raise ValueError("Steelix and ONNX Runtime used different adapters")
 
 
@@ -162,7 +224,7 @@ def collect():
                     if not (
                         data["sha256"] == item["sha256"]
                         and data["host"] == item["host"]
-                        and data["native"] == item["native"]
+                        and data["native"] is item["native"]
                         and path.stem == name
                         and data["shape"] == [batch, *item["shape"][1:]]
                     ):
@@ -210,7 +272,6 @@ def collect():
     for model in sorted(PHOTO_MODELS):
         item = records[model]
         photos = item["photo_checks"] = {}
-        hashes = set()
         for runtime in RUNTIMES:
             photos[runtime] = {}
             for backend in BACKENDS:
@@ -219,6 +280,7 @@ def collect():
                 if (
                     photo.get("protocol") != PROTOCOL
                     or photo["sha256"] != item["sha256"]
+                    or photo.get("native") is not item["native"]
                     or photo["host"] != item["host"]
                     or photo["device"] != item[f"{runtime}-{backend}-1"]["device"]
                     or photo["model"] != model
@@ -233,7 +295,6 @@ def collect():
                     raise ValueError(
                         f"Inconsistent photo check for {model} {runtime} {backend}"
                     )
-                hashes.add(photo["input_sha256"])
                 photos[runtime][backend] = {
                     k: photo[k]
                     for k in (
@@ -241,10 +302,10 @@ def collect():
                         "outputs",
                         "execution_batch",
                         "cpu_fallback_allowed",
+                        "native_error",
                     )
+                    if k != "native_error" or k in photo
                 }
-        if len(hashes) != 1:
-            raise ValueError(f"Photo inputs differ for {model}")
     validate_coverage(records, [f"{name}.onnx" for name in MODELS])
     return records
 
@@ -312,13 +373,14 @@ def low_score_only(name, item, runtime="steelix"):
 
     hashes = set()
     for device in BACKENDS:
-        photo = item.get("photo_checks", {}).get(runtime, {}).get(device, {})
-        digest = photo.get("input_sha256", "")
-        if len(digest) != 64:
+        if not _matching_photo(item, runtime, device):
             return False
-        hashes.add(digest)
-        for b in (*BATCHES, 4):
-            run = photo if b == 4 else item.get(f"{runtime}-{device}-{b}", {})
+        photo = item["photo_checks"][runtime][device]
+        hashes.add(photo["input_sha256"])
+        # A synthetic four-sample run and the four-photo control are distinct.
+        cases = [(b, item.get(f"{runtime}-{device}-{b}", {}), False) for b in BATCHES]
+        cases.append((len(PHOTOS), photo, True))
+        for b, run, is_photo in cases:
             outputs = run.get("outputs", [])
             if "error" in run or len(outputs) != 1:
                 return False
@@ -326,7 +388,7 @@ def low_score_only(name, item, runtime="steelix"):
             if (
                 out.get("name") != "output0"
                 or out.get("shape") != [b, 300, 6]
-                or not close(out, b == 4)
+                or not close(out, is_photo)
                 or out.get("outside", -1) < 0
                 or not (
                     0
@@ -336,11 +398,11 @@ def low_score_only(name, item, runtime="steelix"):
                 )
             ):
                 return False
-            if b == 4 and device == "cpu":
+            if is_photo and device == "cpu":
                 control = out.get("ort_cpu_control", {})
                 if (
                     control.get("graph_optimizations") != "disabled"
-                    or not control.get("version")
+                    or control.get("version") != item["host"]["reference"]
                     or control.get("outside_rows", 0) <= 0
                     or not close(control, True)
                 ):
@@ -374,16 +436,38 @@ def win_count(records, backend, batch):
     return wins, compared
 
 
-def hub_api(records):
-    (api,) = {
-        backend_name("steelix", "wgpu", row[f"steelix-wgpu-{batch}"]["device"])
-        for row in records.values()
-        for batch in BATCHES
-    }
+def hardware_name(device):
+    # Only the final parenthesis is the API. Adapter names may include parentheses.
+    name, sep, api = device.rpartition(" (")
+    return name if sep and api.endswith(")") else device
+
+
+def adapter_id(runtime, device):
+    # Vulkan HAL replay and portable WGPU can share a physical Vulkan adapter.
+    if runtime == "steelix" and device.endswith(" (Vulkan HAL)"):
+        return device.removesuffix(" (Vulkan HAL)") + " (Vulkan)"
+    return device
+
+
+def wgpu_api(row, batch):
+    return backend_name("steelix", "wgpu", row[f"steelix-wgpu-{batch}"]["device"])
+
+
+def hub_api(records, batches=BATCHES):
+    paths = {wgpu_api(row, b) for row in records.values() for b in batches}
+    if paths == {"WGPU (Vulkan HAL)", "WGPU (Vulkan)"}:
+        return "WGPU (Vulkan)"
+    (api,) = paths
     return api
 
 
+def model_label(name):
+    return MODELS.get(name, {}).get("label", name)
+
+
 def chart(records, batch, path):
+    api = hub_api(records, (batch,))
+    mixed = any(wgpu_api(row, batch) != api for row in records.values())
     ink = "#182734"
     muted = "#506478"
     fig, ax = plt.subplots(figsize=(13, 2.1 + 0.53 * len(records)), dpi=140)
@@ -419,6 +503,22 @@ def chart(records, batch, path):
         ax.add_patch(Rectangle((x, -3.02), 2, 0.42, color=color, lw=0))
         label(x + 2.7, -2.8, name, 9, weight="bold", align="left")
     label(0, -1.00, "Model", 10, weight="bold", align="left")
+    if batch > 1:
+        joint = sum(
+            all(
+                row[f"steelix-{dev}-{batch}"]["execution_batch"] == batch
+                for dev in BACKENDS
+            )
+            for row in records.values()
+        )
+        label(
+            0,
+            -1.9,
+            f"Steelix joint batches   ·   {joint}/{len(records)}",
+            10,
+            weight="bold",
+            align="left",
+        )
     for backend, x, title in (("cpu", 45, "CPU"), ("wgpu", 81, "WGPU vs WebGPU")):
         wins, compared = win_count(records, backend, batch)
         label(
@@ -431,7 +531,7 @@ def chart(records, batch, path):
     for x, head in [
         (27, "CPU time"),
         (56, "Speedup"),
-        (63, f"{hub_api(records)} vs ORT WebGPU"),
+        (63, f"{api} vs ORT WebGPU"),
         (92, "Speedup"),
     ]:
         label(x, -0.95, head, 8.5, muted, weight="bold", align="left")
@@ -441,7 +541,7 @@ def chart(records, batch, path):
         y = i + 0.2
         if i % 2 == 0:
             ax.add_patch(Rectangle((0, y - 0.48), 100, 0.96, color="#f1f5f8", lw=0))
-        title = MODELS.get(name, {}).get("label", name)
+        title = model_label(name)
         if not matches(record):
             title += " *"
         if not matches(record, "ort"):
@@ -458,6 +558,13 @@ def chart(records, batch, path):
             for value, dy, color in zip((s, o), (-0.19, 0.19), colors, strict=True):
                 key = f"{'ort' if dy > 0 else 'steelix'}-{backend}-{batch}"
                 suffix = " ‡" if dy > 0 and hybrid else ""
+                if (
+                    mixed
+                    and dy < 0
+                    and backend == "wgpu"
+                    and wgpu_api(record, batch) == api
+                ):
+                    suffix += " §"
                 if record[key].get("execution_batch", batch) != batch:
                     suffix += " †"
                 if o is None:
@@ -486,9 +593,11 @@ def chart(records, batch, path):
             ):
                 factor += " ~"
             label(x + 32, y, factor, weight="bold")
-    caption = "Raw mismatch or missing result on * Steelix or ° ORT.    ‡ WebGPU + CPU.    ~ Small or variable lead."
+    caption = "Raw mismatch   * Steelix   ° ORT.    ‡ CPU fallback allowed.    ~ Small or variable lead."
+    if mixed:
+        caption += "    § Portable Vulkan, others use Vulkan HAL."
     if batch > 1:
-        caption += "    † Two single calls using one loaded session."
+        caption += f"    † {batch} calls using one loaded session."
     label(0, len(records) + 0.45, caption, 8.5, muted, align="left")
     fig.savefig(path, bbox_inches="tight", pad_inches=0.15)
     plt.close(fig)
@@ -499,28 +608,34 @@ def render(records, directory):
     assets.mkdir(parents=True, exist_ok=True)
     for batch in BATCHES:
         chart(records, batch, assets / f"hub-batch-{batch}.png")
-    batch_scaling.chart(
-        batch_scaling.hub_scaling(records),
-        2,
-        hub_api(records),
+    batch_scaling.hub_chart(
+        records,
+        BATCHES[1:],
+        hub_api({k: r for k, r in records.items() if r["native"]}),
         assets / "hub-batching.png",
+        label=model_label,
     )
     first = next(iter(records.values()))
     host = first["host"]
     version = first["ort_build"].split("git-branch=")[-1].split(",")[0]
-    adapter = first["steelix-wgpu-1"]["device"]
+    adapter = hardware_name(first["steelix-wgpu-1"]["device"])
+    api = hub_api(records)
+    mixed = any(wgpu_api(row, b) != api for row in records.values() for b in BATCHES)
+    paths = (
+        " § marks portable WGPU (Vulkan). Other Steelix WGPU runs used Vulkan HAL replay."
+        if mixed
+        else ""
+    )
+    wins = sum(
+        win_count(records, device, batch)[0] for device in BACKENDS for batch in BATCHES
+    )
+    scheduled = len(records) * len(BACKENDS) * len(BATCHES)
     passed = sum(matches(row) for row in records.values())
     total = len(records)
-    native = sum(
-        row["steelix-cpu-2"]["execution_batch"]
-        == row["steelix-wgpu-2"]["execution_batch"]
-        == 2
-        for row in records.values()
-    )
     different = [name for name, row in records.items() if not matches(row)]
 
     def titles(names):
-        return ", ".join(MODELS.get(n, {}).get("label", n) for n in names)
+        return ", ".join(map(model_label, names))
 
     photo_failures = sorted(
         n
@@ -547,55 +662,80 @@ def render(records, directory):
             n
             for n, item in records.items()
             for device in BACKENDS
-            if item.get(f"ort-{device}-2", {}).get("native_error")
+            for batch in BATCHES[1:]
+            if item.get(f"ort-{device}-{batch}", {}).get("native_error")
         }
     )
-    fallback = (
-        "ONNX Runtime rejected a joint batch on " + ", ".join(rejected) + ". "
-        if rejected
-        else ""
+    joint = all(
+        r[f"steelix-{dev}-{b}"]["execution_batch"] == b
+        for r in records.values()
+        for dev in BACKENDS
+        for b in BATCHES[1:]
+    )
+    batching = (
+        "Steelix processed all larger batches jointly."
+        if joint
+        else "† marks one call per sample."
+    )
+    fixed = sum(not r["native"] for r in records.values())
+    if fixed:
+        batching += (
+            f" ONNX Runtime used one call per sample for {fixed} fixed-size exports."
+        )
+    if rejected:
+        batching += f" It also retried {titles(rejected)} one sample at a time after a batch error."
+    details = "\n\n".join(
+        f"""<details>
+<summary>Batch {b} · Time and speedup for all {total} models</summary>
+
+![Median latency and speedup per batch of {b} inputs](assets/hub-batch-{b}.png)
+
+</details>"""
+        for b in BATCHES[1:]
     )
     summary = f"""# Case study · Switching ONNX runtimes
 
-**{total}/{total} ONNX models ran on Steelix CPU and {hub_api(records)}. {passed}/{total} matched all raw outputs within tolerance at both batch sizes.**
+**Steelix won {wins}/{scheduled} speed comparisons.** A win requires at least 1.10× ONNX Runtime’s median speed, a lead in all five trials and passing output checks.
 
-Each pair uses the same ONNX file and inputs. Shorter bars mean less time waiting for results. A speedup above 1× favors Steelix. A ~ marks a small or inconsistent lead.
+All {total} models ran on Steelix CPU and {api} at batches 1, 2, 4 and 8. {passed}/{total} matched every raw value within tolerance.
+
+{caveat}
+
+**[Batching](#batching)** · {batching}
 
 [Model source](https://boquila.org/hub) · [Study inputs](../tools/study.json) · [Raw timings and errors](hub-results.json) · [Four detailed benchmarks](performance-comparison.md)
 
 ![Median latency and speedup for one sample on Steelix and ONNX Runtime](assets/hub-batch-1.png)
 
-{caveat}
+## Batching
 
-## Two samples
+Gains compare each runtime with its own single-input speed. † marks one call per sample. ‡ means ONNX Runtime allowed CPU fallback with WebGPU at either batch size.
 
-**Steelix processes both samples together on {native}/{total} models.** {fallback}A † marks two calls to the same session.
+![Throughput gain at batches 2, 4 and 8 on models with a variable batch size](assets/hub-batching.png)
 
-![Throughput gain from batching on models with a variable batch size](assets/hub-batching.png)
-
-![Median latency and speedup for two samples on Steelix and ONNX Runtime](assets/hub-batch-2.png)
+{details}
 
 <details>
 <summary>How to read the results</summary>
 
 | Measure | Method |
 | --- | --- |
-| Throughput gain | Inputs per second at batch 2 divided by the same runtime’s rate at batch 1. Rates use the median across trials. Only variable-batch exports appear. |
+| Throughput gain | Inputs per second at batch 2, 4 or 8 divided by the same runtime’s rate at batch 1. Rates use the median across trials. Only variable-batch exports appear. |
 | Speedup | ONNX Runtime (ORT) median time divided by Steelix median time. Above 1× favors Steelix. |
 | Timing | Five pairs of fresh processes, alternating runtime order. Each uses two warm-ups and five timed batches. Bars show the median of trial medians. Comparisons use unrounded times. |
-| Clear leads | Steelix is at least 1.10× faster, wins all five pairs and both runtimes pass output checks, allowing verified low-score changes. A ~ marks a smaller or inconsistent lead. |
+| Clear leads | Both runtimes must pass output checks, allowing verified low-score changes. A ~ marks a smaller or inconsistent lead. |
 | Hardware | {host["cpu"]} · {host["threads"]} threads · {host["platform"]} · {adapter} |
-| Devices | Steelix {hub_api(records)} and ORT {version} WebGPU with CPU fallback disabled first. ‡ marks a retry with WebGPU + CPU. A dash means no comparable timing. |
-| Inputs | FP32, seeded random values. HerdNet uses 512 × 512 pixels. AudioBirds uses 469 time steps. |
+| Devices | Steelix {api} and ORT {version} WebGPU (graphics API unreported) with CPU fallback disabled first. ‡ marks a retry with CPU fallback allowed. A dash means no comparable timing.{paths} |
+| Inputs | Both runtimes used the same ONNX graph and seeded random FP32 inputs. HerdNet uses 512 × 512 pixels. AudioBirds uses 469 time steps. |
 | Reference | Each sample separately in Python ONNX Runtime {host["reference"]} CPU. Check names, shapes and every float against `0.0001 + 0.0001 × abs(reference)`. Integer labels and boolean masks must match exactly. |
-| Batches | Fixed batch-1 exports use two ORT calls. If a dynamic batch fails, the JSON retains the failure under `native_error` and reports the separate calls. |
+| Batches | The joint count requires Steelix to process the whole batch together on both backends. Fixed batch-1 exports use one ORT call per sample. If a dynamic batch hits a known shape error, the JSON retains it under `native_error` and reports separate calls. |
 | Scope | Preloaded input through host-readable outputs. Excludes model load and preprocessing. |
 
 </details>
 
 ## Reproduce
 
-Install the [benchmark dependencies](performance-comparison.md#reproduce). Stage the [pinned graphs](../tools/study.json) once. The sweep tests both backends and batch sizes, then checks the two detectors on photos.
+Install the [benchmark dependencies](performance-comparison.md#reproduce). Stage the [pinned graphs](../tools/study.json) once. The sweep tests both backends at all four batch sizes, then checks the two detectors on four photos.
 
 ```sh
 python tools/study.py

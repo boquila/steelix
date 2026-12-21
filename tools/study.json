@@ -1,6 +1,7 @@
 {
   "models": {
     "Alita": {
+      "native": true,
       "source": "https://huggingface.co/boquila/Alita/resolve/main/Alita.bq",
       "offset": 1087,
       "length": 84109947,
@@ -13,6 +14,7 @@
       ]
     },
     "boquilanet-cl": {
+      "native": false,
       "source": "https://huggingface.co/boquila/boquilanet-0.1/resolve/main/boquilanet-cl.bq",
       "offset": 361,
       "length": 174970067,
@@ -25,6 +27,7 @@
       ]
     },
     "boquilanet-gen": {
+      "native": false,
       "source": "https://huggingface.co/boquila/boquilanet-0.1/resolve/main/boquilanet-gen.bq",
       "offset": 152,
       "length": 174932903,
@@ -37,6 +40,7 @@
       ]
     },
     "SpeciesNetv4.0.0a": {
+      "native": true,
       "source": "https://huggingface.co/boquila/speciesnet/resolve/main/SpeciesNetv4.0.0a.bq",
       "offset": 276301,
       "length": 223927192,
@@ -49,6 +53,7 @@
       ]
     },
     "SpeciesNetv4.0.0b": {
+      "native": true,
       "source": "https://huggingface.co/boquila/speciesnet/resolve/main/SpeciesNetv4.0.0b.bq",
       "offset": 276301,
       "length": 223927561,
@@ -61,6 +66,7 @@
       ]
     },
     "MDv5a": {
+      "native": false,
       "source": "https://huggingface.co/boquila/megadetector-v5/resolve/main/MDv5a.bq",
       "offset": 187,
       "length": 561711916,
@@ -73,6 +79,7 @@
       ]
     },
     "MDv5b": {
+      "native": false,
       "source": "https://huggingface.co/boquila/megadetector-v5/resolve/main/MDv5b.bq",
       "offset": 187,
       "length": 561711916,
@@ -85,6 +92,7 @@
       ]
     },
     "MDv1000-cedar": {
+      "native": true,
       "source": "https://huggingface.co/boquila/megadetector-v1000/resolve/main/MDv1000-cedar.bq",
       "offset": 187,
       "length": 101806679,
@@ -97,6 +105,7 @@
       ]
     },
     "MDv1000-larch": {
+      "native": false,
       "source": "https://huggingface.co/boquila/megadetector-v1000/resolve/main/MDv1000-larch.bq",
       "offset": 187,
       "length": 101464666,
@@ -109,6 +118,7 @@
       ]
     },
     "MDv1000-redwood": {
+      "native": false,
       "source": "https://huggingface.co/boquila/megadetector-v1000/resolve/main/MDv1000-redwood.bq",
       "offset": 187,
       "length": 561707437,
@@ -121,6 +131,7 @@
       ]
     },
     "MDv1000-sorrel": {
+      "native": false,
       "source": "https://huggingface.co/boquila/megadetector-v1000/resolve/main/MDv1000-sorrel.bq",
       "offset": 187,
       "length": 38120728,
@@ -133,6 +144,7 @@
       ]
     },
     "MDv1000-spruce": {
+      "native": false,
       "source": "https://huggingface.co/boquila/megadetector-v1000/resolve/main/MDv1000-spruce.bq",
       "offset": 187,
       "length": 28520638,
@@ -145,6 +157,7 @@
       ]
     },
     "MDV6-yolov9c": {
+      "native": false,
       "source": "https://huggingface.co/boquila/megadetector-v6/resolve/main/MDV6-yolov9c.bq",
       "offset": 187,
       "length": 101603201,
@@ -157,6 +170,7 @@
       ]
     },
     "MDV6-yolov9e": {
+      "native": false,
       "source": "https://huggingface.co/boquila/megadetector-v6/resolve/main/MDV6-yolov9e.bq",
       "offset": 187,
       "length": 229965044,
@@ -169,6 +183,7 @@
       ]
     },
     "MDV6-yolov9-e-1280": {
+      "native": false,
       "source": "https://huggingface.co/boquila/megadetector-v6/resolve/main/MDV6-yolov9-e-1280.bq",
       "offset": 187,
       "length": 230469561,
@@ -181,6 +196,7 @@
       ]
     },
     "flat-bugN": {
+      "native": false,
       "source": "https://huggingface.co/boquila/flat-bug/resolve/main/flat-bugN.bq",
       "offset": 153,
       "length": 12255809,
@@ -193,6 +209,7 @@
       ]
     },
     "flat-bugS": {
+      "native": false,
       "source": "https://huggingface.co/boquila/flat-bug/resolve/main/flat-bugS.bq",
       "offset": 153,
       "length": 42436364,
@@ -205,6 +222,7 @@
       ]
     },
     "flat-bugM": {
+      "native": false,
       "source": "https://huggingface.co/boquila/flat-bug/resolve/main/flat-bugM.bq",
       "offset": 153,
       "length": 98869738,
@@ -217,6 +235,7 @@
       ]
     },
     "flat-bugL": {
+      "native": false,
       "source": "https://huggingface.co/boquila/flat-bug/resolve/main/flat-bugL.bq",
       "offset": 153,
       "length": 167498580,
@@ -229,6 +248,7 @@
       ]
     },
     "yolov11n": {
+      "native": false,
       "source": "https://huggingface.co/boquila/yolov11/resolve/main/yolov11n.bq",
       "offset": 1390,
       "length": 10720330,
@@ -241,6 +261,7 @@
       ]
     },
     "yolo11n-seg": {
+      "native": false,
       "source": "https://huggingface.co/boquila/yolov11/resolve/main/yolo11n-seg.bq",
       "offset": 1391,
       "length": 11740874,
@@ -253,6 +274,7 @@
       ]
     },
     "pyronear-yolov8s": {
+      "native": false,
       "source": "https://huggingface.co/boquila/pyronear/resolve/main/pyronear-yolov8s.bq",
       "offset": 151,
       "length": 44993995,
@@ -265,6 +287,7 @@
       ]
     },
     "pyronear-yolov11s": {
+      "native": false,
       "source": "https://huggingface.co/boquila/pyronear/resolve/main/pyronear-yolov11s.bq",
       "offset": 151,
       "length": 38169439,
@@ -277,6 +300,7 @@
       ]
     },
     "cfd-yolov12x-1.00": {
+      "native": false,
       "source": "https://huggingface.co/boquila/cfd/resolve/main/cfd-yolov12x-1.00.bq",
       "offset": 118,
       "length": 236923873,
@@ -289,6 +313,7 @@
       ]
     },
     "MD_AudioBirds_V1": {
+      "native": true,
       "source": "https://huggingface.co/boquila/md-audio/resolve/main/MD_AudioBirds_V1.bq",
       "offset": 333,
       "length": 85100186,
@@ -301,6 +326,7 @@
       ]
     },
     "perch-v2": {
+      "native": true,
       "source": "https://huggingface.co/boquila/perch/resolve/main/perch-v2.bq",
       "offset": 401771,
       "length": 409148616,
@@ -311,6 +337,7 @@
       ]
     },
     "bioclip2": {
+      "native": true,
       "source": "https://huggingface.co/boquila/clip/resolve/main/bioclip2.bq",
       "offset": 110,
       "length": 1216630864,
@@ -323,6 +350,7 @@
       ]
     },
     "dinov3-vits16": {
+      "native": true,
       "source": "https://huggingface.co/boquila/dino/resolve/main/dinov3-vits16.bq",
       "offset": 112,
       "length": 86474438,
@@ -335,6 +363,7 @@
       ]
     },
     "dinov3-vits16plus": {
+      "native": true,
       "source": "https://huggingface.co/boquila/dino/resolve/main/dinov3-vits16plus.bq",
       "offset": 112,
       "length": 114866228,
@@ -347,6 +376,7 @@
       ]
     },
     "dinov3-vitb16": {
+      "native": true,
       "source": "https://huggingface.co/boquila/dino/resolve/main/dinov3-vitb16.bq",
       "offset": 112,
       "length": 342691625,
@@ -359,6 +389,7 @@
       ]
     },
     "dinov3-vitl16": {
+      "native": true,
       "source": "https://huggingface.co/boquila/dino/resolve/main/dinov3-vitl16.bq",
       "offset": 114,
       "length": 1212941767,
@@ -371,6 +402,7 @@
       ]
     },
     "HerdNet-General": {
+      "native": true,
       "source": "https://huggingface.co/boquila/overhead/resolve/main/HerdNet-General.bq",
       "offset": 191,
       "length": 72470530,
@@ -383,6 +415,7 @@
       ]
     },
     "OWL": {
+      "native": true,
       "source": "https://huggingface.co/boquila/overhead/resolve/main/OWL.bq",
       "offset": 125,
       "length": 118692038,
@@ -395,6 +428,7 @@
       ]
     },
     "cai_uk_mammals_yolo10x_v1.0.0": {
+      "native": false,
       "source": "https://huggingface.co/boquila/cai/resolve/main/cai_uk_mammals_yolo10x_v1.0.0.bq",
       "offset": 1282,
       "length": 117924704,
@@ -409,6 +443,7 @@
       "label": "CAI UK YOLO10x"
     },
     "cai_uk_mammals_yolo26x_v1.0.0": {
+      "native": false,
       "source": "https://huggingface.co/boquila/cai/resolve/main/cai_uk_mammals_yolo26x_v1.0.0.bq",
       "offset": 1282,
       "length": 223060552,
@@ -423,6 +458,7 @@
       "label": "CAI UK YOLO26x"
     },
     "batdetect2-uk": {
+      "native": false,
       "source": "https://huggingface.co/boquila/batdetect/resolve/main/batdetect2-uk.bq",
       "offset": 655,
       "length": 8671941,
@@ -435,6 +471,10 @@
   },
   "suite": {
     "yolo26n-seg": {
+      "weights": {
+        "source": "https://github.com/ultralytics/assets/releases/download/v8.4.0/yolo26n-seg.pt",
+        "sha256": "361fbfabab285c3237700b6bb91d7ecfa602cd945fffda8dbe1242829b71e73f"
+      },
       "shape": [1, 3, 640, 640],
       "ir_version": 9,
       "opsets": [["", 19]],

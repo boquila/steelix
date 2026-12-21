@@ -49,10 +49,13 @@ def rate(run, batch):
     )
 
 
-def hub_scaling(records):
+def hub_scaling(records, batch):
+    """Compare variable-batch exports to the same runtime's batch 1."""
+
     def gain(row, device, runtime):
-        first, second = (rate(row.get(f"{runtime}-{device}-{b}"), b) for b in (1, 2))
-        return second / first if first and second else None
+        first = rate(row.get(f"{runtime}-{device}-1"), 1)
+        larger = rate(row.get(f"{runtime}-{device}-{batch}"), batch)
+        return larger / first if first and larger else None
 
     for name, row in sorted(records.items(), key=lambda item: item[0].lower()):
         if not row["native"]:
@@ -63,17 +66,18 @@ def hub_scaling(records):
             (gain(row, "cpu", "steelix"), gain(row, "cpu", "ort")),
             (gain(row, "wgpu", "steelix"), gain(row, "wgpu", "ort")),
             any(
-                row.get(f"ort-wgpu-{b}", {}).get("cpu_fallback_allowed") for b in (1, 2)
+                row.get(f"ort-wgpu-{b}", {}).get("cpu_fallback_allowed")
+                for b in (1, batch)
             ),
             tuple(
                 device
                 for device in ("cpu", "wgpu")
-                if row[f"steelix-{device}-2"]["execution_batch"] == 1
+                if row[f"steelix-{device}-{batch}"]["execution_batch"] == 1
             ),
             tuple(
                 device
                 for device in ("cpu", "wgpu")
-                if row.get(f"ort-{device}-2", {}).get("execution_batch") == 1
+                if row.get(f"ort-{device}-{batch}", {}).get("execution_batch") == 1
             ),
         )
 
@@ -85,31 +89,50 @@ def suite_chart(results, models, api, path):
     ):
         for batch, case in zip((4, 8), group, strict=True):
             rows.append(replace(case, model=f"{case.model}   ·   B{batch}"))
-    chart(rows, None, api, path)
+    _chart({None: rows}, api, path)
 
 
-def chart(rows, batch, api, path):
+def hub_chart(records, batches, api, path, *, label=str):
+    groups = {
+        b: [replace(r, model=label(r.model)) for r in hub_scaling(records, b)]
+        for b in batches
+    }
+    _chart(groups, api, path)
+
+
+def _chart(groups, api, path):
     from matplotlib import pyplot as plt
     from matplotlib.patches import Patch
-    from matplotlib.ticker import MultipleLocator, StrMethodFormatter
+    from matplotlib.ticker import MaxNLocator, MultipleLocator, StrMethodFormatter
 
-    rows = list(rows)
+    # The long study uses one column per batch. The four-model comparison
+    # already labels every row with its batch and keeps two wide columns.
+    study = None not in groups
+    count = len(next(iter(groups.values())))
+    columns = [
+        (device, batch, rows)
+        for device in ("cpu", "wgpu")
+        for batch, rows in groups.items()
+    ]
     ink, muted = "#172633", "#435568"
     colors = ("#33DA72", "#5754A5")
-    height = 2.3 + len(rows) * (0.65 if len(rows) > 6 else 0.86)
-    fig, axes = plt.subplots(1, 2, figsize=(13, height), sharex=True)
+    top = 1.77 if study else 1.42
+    height = top + 0.88 + count * (0.5 if study else 0.65)
+    fig, axes = plt.subplots(
+        1, len(columns), figsize=(16 if study else 13, height), sharex=True
+    )
     fig.subplots_adjust(
-        left=0.235 if batch else 0.25,
+        left=0.2 if study else 0.25,
         right=0.97,
-        top=1 - 1.42 / height,
+        top=1 - top / height,
         bottom=0.81 / height,
         wspace=0.14,
     )
     fig.text(
         0.014,
         1 - 0.10 / height,
-        f"Batch 1 → {batch}   ·   Throughput gain"
-        if batch
+        "Throughput gain vs batch 1   ·   Variable-batch models"
+        if study
         else "Throughput gain   ·   Batch 4 and 8 vs batch 1",
         size=18,
         weight="bold",
@@ -136,16 +159,28 @@ def chart(rows, batch, api, path):
         fontsize=11,
     )
     largest = 1
-    for ax, device, heading in zip(
-        axes, ("cpu", "wgpu"), ("CPU", f"{api} vs WebGPU"), strict=True
-    ):
+    for ax, (device, batch, rows) in zip(axes, columns, strict=True):
+        heading = "CPU" if device == "cpu" else f"{api} vs WebGPU"
+        if study:
+            if ax in (axes[0], axes[len(groups)]):
+                fig.text(
+                    ax.get_position().x0,
+                    1 - 1.13 / height,
+                    heading,
+                    size=13,
+                    weight="bold",
+                    color=ink,
+                )
+            heading = f"Batch {batch}"
         ax.set_title(heading, loc="left", weight="bold", size=13, pad=10, color=ink)
         ax.spines[:].set_visible(False)
         ax.set_axisbelow(True)
         ax.set_ylim(len(rows) - 0.5, -0.5)
         ax.set_yticks([])
         ax.tick_params(length=0, labelsize=9, colors=muted, pad=7)
-        ax.xaxis.set_major_locator(MultipleLocator(0.5))
+        ax.xaxis.set_major_locator(
+            MaxNLocator(nbins=3) if study else MultipleLocator(0.5)
+        )
         ax.xaxis.set_major_formatter(StrMethodFormatter("{x:g}×"))
         ax.grid(axis="x", color="#e2e8eb", lw=0.8)
         ax.axvline(1, color=muted, lw=1, ls="--", zorder=0)
@@ -158,11 +193,11 @@ def chart(rows, batch, api, path):
                     transform=ax.get_yaxis_transform(),
                     ha="right",
                     va="center",
-                    size=10,
+                    size=9 if study else 10,
                     weight="bold",
                     color=ink,
                 )
-            if i and (batch or not i % 2):
+            if i and (study or not i % 2):
                 ax.axhline(i - 0.5, color="#d8e0e5", lw=0.8)
             for value, dy, color in zip(
                 getattr(row, device), (-0.18, 0.18), colors, strict=True
@@ -186,15 +221,21 @@ def chart(rows, batch, api, path):
                     size=9,
                     color=ink,
                 )
-    axes[0].set_xlim(0, largest * 1.22)
+    axes[0].set_xlim(0, largest * (1.72 if study else 1.22))
+    all_rows = [r for rows in groups.values() for r in rows]
     fig.text(
         0.014,
         0.10 / height,
-        ("‡ ONNX Runtime WebGPU + CPU   ·   " if any(r.hybrid for r in rows) else "")
+        (
+            "‡ ONNX Runtime allows WebGPU + CPU   ·   "
+            if any(r.hybrid for r in all_rows)
+            else ""
+        )
+        + ("" if study else "Steelix reads token embeddings on CPU.   ·   ")
         + "Compare absolute speed separately."
         + (
-            "   ·   † Two single calls."
-            if any(r.sequential or r.baseline_sequential for r in rows)
+            "   ·   † One call per sample."
+            if any(r.sequential or r.baseline_sequential for r in all_rows)
             else ""
         ),
         size=10,

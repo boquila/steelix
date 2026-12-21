@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import platform
+import re
 import tempfile
 import urllib.request
 from pathlib import Path
@@ -14,16 +15,20 @@ DIRECTORY = ROOT / "target/study"
 CACHE = DIRECTORY / "runs"
 RUNTIMES = ("steelix", "ort")
 BACKENDS = ("cpu", "wgpu")
-BATCHES = (1, 2)
+BATCHES = (1, 2, 4, 8)
 REPEATS = 5
 THREADS = 8
 PROTOCOL = 7
+BROADCAST_ERROR = re.compile(
+    r'(?:Attempting to broadcast an axis by a dimension other than 1\.|(?:left|right) operand cannot broadcast on dim )[^"\n\x1b]+'
+)
 PHOTOS = ("img.jpg", "embed/2.jpg", "embed/3.jpg", "embed/4.jpg")
 MANIFEST = json.loads(Path(__file__).with_suffix(".json").read_bytes())
 MODELS = MANIFEST["models"]
 PHOTO_MODELS = {name for name, spec in MODELS.items() if spec.get("photos")}
 GEMMA = "embeddinggemma-300m"
-GEMMA_DIR = ROOT / "target/suite" / GEMMA
+SUITE = ROOT / "target/suite"
+GEMMA_DIR = SUITE / GEMMA
 GEMMA_FILES = MANIFEST["suite"][GEMMA]
 
 
@@ -143,7 +148,7 @@ def main(argv=None):
     selection.add_argument(
         "--suite",
         action="store_true",
-        help="Prepare DINOv3, Perch, EmbeddingGemma and media for the performance suite",
+        help="Prepare all four benchmarks, including YOLO weights for ONNX export",
     )
     selection.add_argument(
         "--only",
@@ -167,6 +172,9 @@ def main(argv=None):
         print(name, flush=True)
         stage(MODELS[name], DIRECTORY / "models" / f"{name}.onnx", args.source)
     if args.suite:
+        print("yolo26n-seg", flush=True)
+        weights = MANIFEST["suite"]["yolo26n-seg"]["weights"]
+        stage(weights, SUITE / "yolo26n-seg.pt", args.source)
         print(GEMMA, flush=True)
         for name, spec in GEMMA_FILES.items():
             stage(spec, GEMMA_DIR / name, args.source)

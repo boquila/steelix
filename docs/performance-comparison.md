@@ -1,12 +1,12 @@
 # Switching from ONNX Runtime to Steelix
 
-**Steelix had higher median throughput in 24/24 comparisons.** All image, audio and sentence outputs passed the per-value check. Some EmbeddingGemma token values differed in both runtimes.
+**Steelix had higher median throughput in 24/24 comparisons.** All image, audio and sentence outputs passed the per-value check. Some EmbeddingGemma token values exceeded tolerance in both runtimes. Every token vector passed the error and similarity checks.
 
 Both runtimes used the same files, inputs and PC. A batch groups multiple inputs into one call. ONNX Runtime gained more from [batching](#batching) in some cases.
 
 Both runtimes ran on CPU. The second comparison pairs Steelix WGPU (Vulkan HAL) with ONNX Runtime WebGPU. ONNX Runtime allows WebGPU + CPU for DINOv3 ViT-S/16, EmbeddingGemma 300M. Steelix reads token embeddings on CPU.
 
-**EmbeddingGemma** uses short passages. Padding fills about half of each 128-token input. Longer text can scale differently.
+**EmbeddingGemma** uses short passages. Padding fills about half the space across all eight passages at 128 tokens each. Longer text can scale differently.
 
 ![Inputs per second, trial ranges and percentage change from ONNX Runtime](assets/performance-overview.png)
 
@@ -89,14 +89,14 @@ AddressSanitizer (ASan) observes Rust and native Windows heap requests. Zero mea
 | --- | --- |
 | Tools | Rust, Python 3.11+, FFmpeg and ONNX Runtime with WebGPU |
 | Windows heap counts | Install the MSVC AddressSanitizer component for x64. Without it the report shows missing values. |
-| Suite assets | `tools/study.py --suite` prepares DINOv3, Perch v2 and media in `target/study/`, and EmbeddingGemma in `target/suite/embeddinggemma-300m/`. |
+| Suite assets | `tools/study.py --suite` verifies DINOv3, Perch v2 and media in `target/study/`, plus EmbeddingGemma and YOLO26n-seg weights in `target/suite/`. |
 | [EmbeddingGemma 300M](https://huggingface.co/onnx-community/embeddinggemma-300m-ONNX) | Pinned FP32 graph `onnx/model.onnx`, external weights `onnx/model.onnx_data` and tokenizer. |
-| YOLO26n-seg | [Weights](https://github.com/ultralytics/assets/releases/download/v8.4.0/yolo26n-seg.pt) in `target/suite/`. Export with Ultralytics 8.4.90 and ONNX Slim 0.1.94. |
+| YOLO26n-seg | [Weights](https://github.com/ultralytics/assets/releases/download/v8.4.0/yolo26n-seg.pt) for the dense ONNX export. Use PyTorch 2.12.1, Ultralytics 8.4.90 and ONNX Slim 0.1.94. |
 
 ```sh
-python -m pip install numpy onnx onnxruntime pillow matplotlib tokenizers==0.23.3 ultralytics==8.4.90 onnxslim==0.1.94
+python -m pip install numpy onnx==1.22.0 onnxruntime==1.27.0 pillow matplotlib tokenizers==0.23.3 torch==2.12.1 ultralytics==8.4.90 onnxslim==0.1.94
 python tools/study.py --suite
-python -c "from ultralytics import YOLO; YOLO('target/suite/yolo26n-seg.pt').export(format='onnx',opset=19,imgsz=640,device='cpu',batch=1,simplify=True,end2end=False)"
+yolo export model=target/suite/yolo26n-seg.pt format=onnx opset=19 imgsz=640 device=cpu batch=1 simplify=True end2end=False
 python tools/benchmark_performance.py
 ```
 

@@ -15,6 +15,7 @@ from study_report import (
     DATA,
     MODELS,
     clear_lead,
+    hub_api,
     latency,
     low_score_only,
     matches,
@@ -31,11 +32,12 @@ class StudyReportTests(unittest.TestCase):
 
     def test_published_comparisons(self):
         self.assertTrue(self.rows)
+        self.assertEqual(BATCHES, (1, 2, 4, 8))
         for name, row in self.rows.items():
             with self.subTest(model=name):
                 self.assertRegex(row["sha256"], r"^[0-9a-f]{64}$")
                 self.assertTrue(row["ops"])
-                self.assertEqual(set(row["input_sha256"]), {"1", "2"})
+                self.assertEqual(set(row["input_sha256"]), {"1", "2", "4", "8"})
                 self.assertEqual(set(row["binaries"]), {"ort", "steelix"})
                 if name == "dinov3-vits16":
                     self.assertTrue(row["ort-wgpu-1"]["cpu_fallback_allowed"])
@@ -57,7 +59,7 @@ class StudyReportTests(unittest.TestCase):
                                 self.assertEqual(v["shape"], [b, *a["shape"][1:]])
                                 self.assertGreaterEqual(v["outside"], 0)
                             self.assertEqual(len(ort["trials"]), 5)
-                            if b == 2 and ort["execution_batch"] == 1 and row["native"]:
+                            if b > 1 and ort["execution_batch"] == 1 and row["native"]:
                                 self.assertIn("native_error", ort)
                         self.assertGreater(latency(case), 0)
                         for a, v in zip(base, case["outputs"], strict=True):
@@ -105,10 +107,31 @@ class StudyReportTests(unittest.TestCase):
             del bad["photo_checks"]["steelix"]["cpu"]["outputs"][0]["ort_cpu_control"]
             self.assertFalse(low_score_only(name, bad))
             bad = deepcopy(row)
+            control = bad["photo_checks"]["steelix"]["cpu"]["outputs"][0][
+                "ort_cpu_control"
+            ]
+            control["version"] = "unrelated build"
+            self.assertFalse(low_score_only(name, bad))
+            bad = deepcopy(row)
             bad["photo_checks"]["ort"]["wgpu"]["outputs"][0]["threshold_crossings"] = 1
             self.assertTrue(low_score_only(name, bad))
             self.assertFalse(low_score_only(name, bad, "ort"))
+            # Clean photo evidence cannot stand in for the synthetic batch of four.
+            for b in (4, 8):
+                for runtime in ("ort", "steelix"):
+                    bad = deepcopy(row)
+                    out = bad[f"{runtime}-wgpu-{b}"]["outputs"][0]
+                    out["threshold_crossings"] = 1
+                    self.assertFalse(low_score_only(name, bad, runtime))
             photos = row["photo_checks"]["steelix"]
+            bad = deepcopy(row)
+            for backend in BACKENDS:
+                bad["photo_checks"]["steelix"][backend]["input_sha256"] = row[
+                    "input_sha256"
+                ]["4"]
+            self.assertFalse(low_score_only(name, bad))
+            with self.assertRaisesRegex(ValueError, "Photo inputs differ"):
+                validate_coverage({name: bad}, [f"{name}.onnx"])
             self.assertEqual(
                 photos["cpu"]["input_sha256"], photos["wgpu"]["input_sha256"]
             )
@@ -177,6 +200,83 @@ class StudyReportTests(unittest.TestCase):
         for key in case:
             self.assertFalse(reusable({**case, key: None}, case))
 
+    def test_partial_batch_coverage_is_rejected(self):
+        names = [f"{n}.onnx" for n in MODELS]
+        for batch in (4, 8):
+            records = deepcopy(self.rows)
+            row = records["dinov3-vits16"]
+            values = row["input_sha256"]
+            saved = values.pop(str(batch))
+            with self.assertRaisesRegex(ValueError, "input hashes"):
+                validate_coverage(records, names)
+            values[str(batch)] = values["2"]
+            with self.assertRaisesRegex(ValueError, "input hashes"):
+                validate_coverage(records, names)
+            values[str(batch)] = saved
+            del row[f"ort-wgpu-{batch}"]
+            with self.assertRaisesRegex(ValueError, f"ort-wgpu-{batch}"):
+                validate_coverage(records, names)
+
+    def test_graph_batch_dimension_is_pinned(self):
+        for name, value in (("OWL", False), ("OWL", 1), ("batdetect2-uk", True)):
+            with self.subTest(model=name, native=value):
+                row = dict(self.rows[name], native=value)
+                with self.assertRaisesRegex(ValueError, "study.json"):
+                    validate_coverage({name: row}, [f"{name}.onnx"])
+
+    def test_explicit_execution_policy_and_serial_retry_reason(self):
+        reason = "right operand cannot broadcast on dim 0"
+        for name, label, key, value in (
+            ("dinov3-vits16", "ort-wgpu-4", "cpu_fallback_allowed", None),
+            ("dinov3-vits16", "ort-wgpu-8", "cpu_fallback_allowed", 1),
+            ("dinov3-vits16", "steelix-wgpu-4", "cpu_fallback_allowed", True),
+            ("dinov3-vits16", "ort-cpu-1", "execution_batch", True),
+            ("dinov3-vits16", "ort-cpu-1", "native_error", reason),
+            ("dinov3-vits16", "steelix-cpu-8", "native_error", reason),
+            ("dinov3-vits16", "ort-cpu-4", "native_error", reason),
+            ("batdetect2-uk", "ort-cpu-4", "native_error", reason),
+            ("batdetect2-uk", "ort-cpu-8", "execution_batch", 8),
+            ("OWL", "ort-cpu-4", "native_error", None),
+            ("OWL", "ort-wgpu-8", "native_error", "unrelated error"),
+        ):
+            with self.subTest(model=name, case=label, key=key, value=value):
+                row = deepcopy(self.rows[name])
+                if value is None:
+                    del row[label][key]
+                else:
+                    row[label][key] = value
+                with self.assertRaisesRegex(ValueError, label):
+                    validate_coverage({name: row}, [f"{name}.onnx"])
+
+    def test_photo_control_must_match_synthetic_execution_policy(self):
+        name = "cai_uk_mammals_yolo26x_v1.0.0"
+        for runtime, key in (
+            ("steelix", "execution_batch"),
+            ("ort", "cpu_fallback_allowed"),
+        ):
+            with self.subTest(runtime=runtime):
+                row = deepcopy(self.rows[name])
+                check = row["photo_checks"][runtime]["wgpu"]
+                if key == "execution_batch":
+                    check[key] = 4 if check[key] == 1 else 1
+                else:
+                    check[key] = not check[key]
+                self.assertFalse(low_score_only(name, row, runtime))
+                with self.assertRaisesRegex(ValueError, "execution changed"):
+                    validate_coverage({name: row}, [f"{name}.onnx"])
+
+    def test_render_requires_consistent_executable_hashes(self):
+        first, second = "OWL", "dinov3-vits16"
+        rows = {name: deepcopy(self.rows[name]) for name in (first, second)}
+        urls = [f"{name}.onnx" for name in rows]
+        rows[second]["binaries"]["ort"] = "0" * 64
+        with self.assertRaisesRegex(ValueError, "executables"):
+            validate_coverage(rows, urls)
+        for row in rows.values():
+            row["binaries"]["ort"] = "malformed"
+        with self.assertRaisesRegex(ValueError, "executables"):
+            validate_coverage(rows, urls)
+
     def test_sequential_execution_with_no_baseline(self):
         row = {"native": True}
         for device in BACKENDS:
@@ -189,7 +289,7 @@ class StudyReportTests(unittest.TestCase):
                 run, trials=[{"elapsed_ns": 20, "latency_ns": [20]}]
             )
             row[f"ort-{device}-2"] = {"error": "unsupported"}
-        (case,) = hub_scaling({"example": row})
+        (case,) = hub_scaling({"example": row}, 2)
         self.assertEqual(case.sequential, BACKENDS)
         self.assertEqual(case.cpu, (1.0, None))
         self.assertEqual(case.wgpu, (1.0, None))
@@ -205,6 +305,20 @@ class StudyReportTests(unittest.TestCase):
         self.assertFalse(clear_lead(case(100, 100, 100, 100, 121), base))
         self.assertFalse(clear_lead(case(115, 115, 115, 115, 115), base))
 
+    def test_vulkan_paths_on_same_adapter_are_labelled_and_other_devices_rejected(self):
+        rows = deepcopy(self.rows)
+        row = next(iter(rows.values()))
+        adapter = row["ort-wgpu-1"]["device"]
+        row["steelix-wgpu-8"]["device"] = f"{adapter} (Vulkan)"
+        row["steelix-wgpu-2"]["device"] = f"{adapter} (Vulkan HAL)"
+        validate_coverage(rows, [f"{n}.onnx" for n in MODELS])
+        self.assertEqual(hub_api(rows), "WGPU (Vulkan)")
+        self.assertEqual(hub_api({"example": row}, (2,)), "WGPU (Vulkan HAL)")
+        for other in (f"{adapter} (Dx12)", "another adapter (Vulkan)"):
+            row["steelix-wgpu-8"]["device"] = other
+            with self.assertRaisesRegex(ValueError, "Device changed"):
+                validate_coverage(rows, [f"{n}.onnx" for n in MODELS])
+
     def test_stable_different_adapters_are_rejected(self):
         rows = deepcopy(self.rows)
         for row in rows.values():
@@ -213,37 +327,71 @@ class StudyReportTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "different adapters"):
             validate_coverage(rows, [f"{n}.onnx" for n in MODELS])
 
+    def test_adapter_name_parentheses_are_significant(self):
+        rows = deepcopy(self.rows)
+        for row in rows.values():
+            for batch in BATCHES:
+                row[f"ort-wgpu-{batch}"]["device"] = "Example"
+                row[f"steelix-wgpu-{batch}"]["device"] = "Example (Mobile) (Vulkan)"
+        with self.assertRaisesRegex(ValueError, "different adapters"):
+            validate_coverage(rows, [f"{n}.onnx" for n in MODELS])
+
     def test_batch_gain(self):
-        rows = {r.model: r for r in hub_scaling(self.rows)}
-        self.assertEqual(
-            set(rows), {name for name, r in self.rows.items() if r["native"]}
-        )
-        for name, result in rows.items():
-            for device in BACKENDS:
-                for rt, value in zip(
-                    ("steelix", "ort"), getattr(result, device), strict=True
-                ):
-                    one, two = [self.rows[name][f"{rt}-{device}-{b}"] for b in BATCHES]
-                    if "error" in one or "error" in two:
-                        self.assertIsNone(value)
-                    else:
-                        self.assertAlmostEqual(
-                            value,
-                            2
-                            * median(t["elapsed_ns"] for t in one["trials"])
-                            / median(t["elapsed_ns"] for t in two["trials"]),
+        for batch in (2, 4, 8):
+            rows = {r.model: r for r in hub_scaling(self.rows, batch)}
+            self.assertEqual(
+                set(rows), {name for name, r in self.rows.items() if r["native"]}
+            )
+            for name, result in rows.items():
+                for device in BACKENDS:
+                    for rt, value in zip(
+                        ("steelix", "ort"), getattr(result, device), strict=True
+                    ):
+                        pair = [
+                            self.rows[name][f"{rt}-{device}-{b}"] for b in (1, batch)
+                        ]
+                        if any("error" in run for run in pair):
+                            self.assertIsNone(value)
+                            continue
+                        one, larger = (
+                            median(t["elapsed_ns"] for t in run["trials"])
+                            for run in pair
                         )
+                        self.assertAlmostEqual(value, batch * one / larger)
 
     def test_regeneration(self):
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp)
             render(self.rows, out)
             self.assertTrue((out / "assets/hub-batching.png").is_file())
+            markdown = (out / "hub.md").read_text(encoding="utf-8")
             self.assertEqual(
-                (out / "hub.md").read_text(encoding="utf-8"),
+                markdown,
                 (DATA.parent / "hub.md").read_text(encoding="utf-8"),
             )
+            wins = sum(
+                win_count(self.rows, device, batch)[0]
+                for device in BACKENDS
+                for batch in BATCHES
+            )
+            scheduled = len(self.rows) * len(BACKENDS) * len(BATCHES)
+            self.assertIn(
+                f"Steelix won {wins}/{scheduled} speed comparisons",
+                markdown.split("![")[0],
+            )
+            intro = markdown.split("![")[0]
+            self.assertIn("fixed-size exports", intro)
+            if any(
+                "native_error" in r[f"ort-{dev}-{b}"]
+                for r in self.rows.values()
+                for dev in BACKENDS
+                for b in BATCHES[1:]
+            ):
+                self.assertIn("after a batch error", intro)
+            self.assertIn("assets/hub-batching.png", markdown.split("<details>")[0])
             for batch in BATCHES:
                 asset = f"assets/hub-batch-{batch}.png"
                 self.assertTrue((out / asset).is_file())
                 self.assertTrue((DATA.parent / asset).is_file())
+                self.assertEqual(markdown.count(asset), 1)
+                self.assertEqual(asset in markdown.split("<details>")[0], batch == 1)

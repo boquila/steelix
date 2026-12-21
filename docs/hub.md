@@ -1,44 +1,65 @@
 # Case study · Switching ONNX runtimes
 
-**36/36 ONNX models ran on Steelix CPU and WGPU (Vulkan HAL). 34/36 matched all raw outputs within tolerance at both batch sizes.**
+**Steelix won 288/288 speed comparisons.** A win requires at least 1.10× ONNX Runtime’s median speed, a lead in all five trials and passing output checks.
 
-Each pair uses the same ONNX file and inputs. Shorter bars mean less time waiting for results. A speedup above 1× favors Steelix. A ~ marks a small or inconsistent lead.
+All 36 models ran on Steelix CPU and WGPU (Vulkan) at batches 1, 2, 4 and 8. 34/36 matched every raw value within tolerance.
+
+**Steelix raw outputs outside tolerance** · CAI UK YOLO10x, CAI UK YOLO26x. ONNX Runtime also differed on those models. Only boxes below 0.001 differed on these detectors. Both runtimes on both backends matched all detections scoring at least 0.001 on four photos. Changing ONNX Runtime CPU graph optimizations also moved low-scoring boxes.
+
+**[Batching](#batching)** · Steelix processed all larger batches jointly. ONNX Runtime used one call per sample for 23 fixed-size exports. It also retried OWL one sample at a time after a batch error.
 
 [Model source](https://boquila.org/hub) · [Study inputs](../tools/study.json) · [Raw timings and errors](hub-results.json) · [Four detailed benchmarks](performance-comparison.md)
 
 ![Median latency and speedup for one sample on Steelix and ONNX Runtime](assets/hub-batch-1.png)
 
-**Steelix raw outputs outside tolerance** · CAI UK YOLO10x, CAI UK YOLO26x. ONNX Runtime also differed on those models. Only boxes below 0.001 differed on these detectors. Both runtimes on both backends matched all detections scoring at least 0.001 on four photos. Changing ONNX Runtime CPU graph optimizations also moved low-scoring boxes.
+## Batching
 
-## Two samples
+Gains compare each runtime with its own single-input speed. † marks one call per sample. ‡ means ONNX Runtime allowed CPU fallback with WebGPU at either batch size.
 
-**Steelix processes both samples together on 36/36 models.** ONNX Runtime rejected a joint batch on OWL. A † marks two calls to the same session.
+![Throughput gain at batches 2, 4 and 8 on models with a variable batch size](assets/hub-batching.png)
 
-![Throughput gain from batching on models with a variable batch size](assets/hub-batching.png)
+<details>
+<summary>Batch 2 · Time and speedup for all 36 models</summary>
 
-![Median latency and speedup for two samples on Steelix and ONNX Runtime](assets/hub-batch-2.png)
+![Median latency and speedup per batch of 2 inputs](assets/hub-batch-2.png)
+
+</details>
+
+<details>
+<summary>Batch 4 · Time and speedup for all 36 models</summary>
+
+![Median latency and speedup per batch of 4 inputs](assets/hub-batch-4.png)
+
+</details>
+
+<details>
+<summary>Batch 8 · Time and speedup for all 36 models</summary>
+
+![Median latency and speedup per batch of 8 inputs](assets/hub-batch-8.png)
+
+</details>
 
 <details>
 <summary>How to read the results</summary>
 
 | Measure | Method |
 | --- | --- |
-| Throughput gain | Inputs per second at batch 2 divided by the same runtime’s rate at batch 1. Rates use the median across trials. Only variable-batch exports appear. |
+| Throughput gain | Inputs per second at batch 2, 4 or 8 divided by the same runtime’s rate at batch 1. Rates use the median across trials. Only variable-batch exports appear. |
 | Speedup | ONNX Runtime (ORT) median time divided by Steelix median time. Above 1× favors Steelix. |
 | Timing | Five pairs of fresh processes, alternating runtime order. Each uses two warm-ups and five timed batches. Bars show the median of trial medians. Comparisons use unrounded times. |
-| Clear leads | Steelix is at least 1.10× faster, wins all five pairs and both runtimes pass output checks, allowing verified low-score changes. A ~ marks a smaller or inconsistent lead. |
-| Hardware | AMD Ryzen 9 9950X3D 16-Core Processor · 8 threads · Windows-11-10.0.26300-SP0 · NVIDIA GeForce RTX 5080 (Vulkan HAL) |
-| Devices | Steelix WGPU (Vulkan HAL) and ORT rel-1.31.0 WebGPU with CPU fallback disabled first. ‡ marks a retry with WebGPU + CPU. A dash means no comparable timing. |
-| Inputs | FP32, seeded random values. HerdNet uses 512 × 512 pixels. AudioBirds uses 469 time steps. |
+| Clear leads | Both runtimes must pass output checks, allowing verified low-score changes. A ~ marks a smaller or inconsistent lead. |
+| Hardware | AMD Ryzen 9 9950X3D 16-Core Processor · 8 threads · Windows-11-10.0.26300-SP0 · NVIDIA GeForce RTX 5080 |
+| Devices | Steelix WGPU (Vulkan) and ORT rel-1.31.0 WebGPU (graphics API unreported) with CPU fallback disabled first. ‡ marks a retry with CPU fallback allowed. A dash means no comparable timing. § marks portable WGPU (Vulkan). Other Steelix WGPU runs used Vulkan HAL replay. |
+| Inputs | Both runtimes used the same ONNX graph and seeded random FP32 inputs. HerdNet uses 512 × 512 pixels. AudioBirds uses 469 time steps. |
 | Reference | Each sample separately in Python ONNX Runtime 1.27.0 CPU. Check names, shapes and every float against `0.0001 + 0.0001 × abs(reference)`. Integer labels and boolean masks must match exactly. |
-| Batches | Fixed batch-1 exports use two ORT calls. If a dynamic batch fails, the JSON retains the failure under `native_error` and reports the separate calls. |
+| Batches | The joint count requires Steelix to process the whole batch together on both backends. Fixed batch-1 exports use one ORT call per sample. If a dynamic batch hits a known shape error, the JSON retains it under `native_error` and reports separate calls. |
 | Scope | Preloaded input through host-readable outputs. Excludes model load and preprocessing. |
 
 </details>
 
 ## Reproduce
 
-Install the [benchmark dependencies](performance-comparison.md#reproduce). Stage the [pinned graphs](../tools/study.json) once. The sweep tests both backends and batch sizes, then checks the two detectors on photos.
+Install the [benchmark dependencies](performance-comparison.md#reproduce). Stage the [pinned graphs](../tools/study.json) once. The sweep tests both backends at all four batch sizes, then checks the two detectors on four photos.
 
 ```sh
 python tools/study.py

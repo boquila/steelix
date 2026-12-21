@@ -13,6 +13,7 @@ import numpy as np
 from study import (
     BACKENDS,
     BATCHES,
+    BROADCAST_ERROR,
     CACHE,
     DIRECTORY,
     MODELS,
@@ -51,6 +52,8 @@ def prepare(path, batch, work, photos=None):
     dimensions = x.type.tensor_type.shape.dim
     shape = list(spec.get("shape", [d.dim_value or 1 for d in dimensions]))
     native = not dimensions[0].HasField("dim_value")
+    if spec and native is not spec["native"]:
+        raise ValueError(f"{path.name} batch dimension differs from study.json")
     shape[0] = batch
     data = np.random.default_rng(42).random(shape, dtype=np.float32)
     if len(shape) == 2:
@@ -224,10 +227,7 @@ def measure(info, exe, work, env, save):
         and "broadcast" in p.stderr.lower()
     ):
         # Preserve the shape error, excluding build directories and heap addresses.
-        error = re.search(
-            r'(?:Attempting to broadcast an axis by a dimension other than 1\.|(?:left|right) operand cannot broadcast on dim )[^"\n\x1b]+',
-            p.stderr,
-        )
+        error = BROADCAST_ERROR.search(p.stderr)
         if error:
             info["native_error"] = error.group().removesuffix("\\n")
             settings["ORT_SEQUENTIAL"] = "1"
@@ -287,7 +287,9 @@ def run(args, backend, batch, runtimes, photos=None):
         and (not photos or pinned_photos)
         else DIRECTORY / "custom"
     )
-    work = directory / f"work-{backend}-{batch}"
+    # Four-photo controls and synthetic batch 4 must never share output files.
+    case_id = f"{backend}-{batch}" + ("-photos" if photos else "")
+    work = directory / f"work-{case_id}"
     work.mkdir(parents=True, exist_ok=True)
     suffix = ".exe" if os.name == "nt" else ""
     bins = {r: BIN / (r + "-bench" + suffix) for r in runtimes}
@@ -316,9 +318,7 @@ def run(args, backend, batch, runtimes, photos=None):
         dest = {}
         runs = {}
         for rt in runtimes:
-            folder = directory / (
-                f"{rt}-{backend}-{batch}" + ("-photos" if photos else "")
-            )
+            folder = directory / f"{rt}-{case_id}"
             folder.mkdir(exist_ok=True)
             dest[rt] = folder / (path.stem + ".json")
             runs[rt] = dict(

@@ -40,6 +40,10 @@ class ReportTests(unittest.TestCase):
             list(audit(self.raw, hub, urls + ["missing.onnx"]))
         first = next(iter(hub.values()))
         first["binaries"] = {}
+        with self.assertRaisesRegex(ValueError, "executables"):
+            list(audit(self.raw, hub, urls))
+        for row in hub.values():
+            row["binaries"] = {"steelix": "a" * 64, "ort": "b" * 64}
         first["steelix-cpu-1"]["outputs"] = []
         gaps = list(audit(self.raw, hub, urls))
         self.assertIn(("Study", "benchmark executables", "different build"), gaps)
@@ -245,7 +249,7 @@ class ReportTests(unittest.TestCase):
         hub = json.loads((DOCS / "hub-results.json").read_bytes())
         name = "cai_uk_mammals_yolo10x_v1.0.0"
         for dev in ("cpu", "wgpu"):
-            for batch in (1, 2):
+            for batch in (1, 2, 4, 8):
                 out = hub[name][f"steelix-{dev}-{batch}"]["outputs"][0]
                 out.update(outside=0, outside_rows=0, highest_affected_score=0)
         hub[name]["photo_checks"]["steelix"]["wgpu"]["outputs"][0][
@@ -267,14 +271,63 @@ class ReportTests(unittest.TestCase):
     def test_gate_compares_rate_even_when_median_latency_wins(self):
         hub = json.loads((DOCS / "hub-results.json").read_bytes())
         name = "dinov3-vits16"
-        for rt, times in (("steelix", [1, 1, 1, 1, 100]), ("ort", [2] * 5)):
-            for trial in hub[name][f"{rt}-cpu-2"]["trials"]:
-                trial.update(latency_ns=times, elapsed_ns=sum(times))
+        for batch in (2, 4, 8):
+            for rt, times in (("steelix", [1, 1, 1, 1, 100]), ("ort", [2] * 5)):
+                for trial in hub[name][f"{rt}-cpu-{batch}"]["trials"]:
+                    trial.update(latency_ns=times, elapsed_ns=sum(times))
         gaps = list(audit(self.raw, hub, [f"{n}.onnx" for n in hub]))
-        self.assertIn((name + " CPU batch 2", "Study throughput", "ort"), gaps)
-        self.assertFalse(
-            any(g[:2] == (name + " CPU batch 2", "Study latency") for g in gaps)
-        )
+        for batch in (2, 4, 8):
+            case = f"{name} CPU batch {batch}"
+            self.assertIn((case, "Study throughput", "ort"), gaps)
+            self.assertFalse(any(g[:2] == (case, "Study latency") for g in gaps))
+
+    def test_study_gate_separates_absolute_speed_from_batch_gain(self):
+        hub = json.loads((DOCS / "hub-results.json").read_bytes())
+        name = "dinov3-vits16"
+        # Steelix is faster at every batch. ORT gains more vs its slower batch 1.
+        for batch in (1, 2, 4, 8):
+            for rt, t in (("steelix", 100), ("ort", 120 if batch == 1 else 109)):
+                for trial in hub[name][f"{rt}-cpu-{batch}"]["trials"]:
+                    trial.update(latency_ns=[t] * 5, elapsed_ns=t * 5)
+        gaps = list(audit(self.raw, hub, [f"{n}.onnx" for n in hub]))
+        for batch in (2, 4, 8):
+            self.assertIn(
+                (f"{name} CPU batch 1 to {batch}", "throughput gain", "ort"), gaps
+            )
+            self.assertIn(
+                (
+                    f"{name} CPU batch {batch}",
+                    "Study latency",
+                    "small or inconsistent lead",
+                ),
+                gaps,
+            )
+
+    def test_gate_counts_sequential_costs_and_labels_each_runtime(self):
+        hub = json.loads((DOCS / "hub-results.json").read_bytes())
+        name = "dinov3-vits16"
+        row = hub[name]
+        labels = {2: "Steelix", 4: "ORT", 8: "both"}
+        for batch in (1, 2, 4, 8):
+            for rt in ("ort", "steelix"):
+                case = row[f"{rt}-cpu-{batch}"]
+                case["execution_batch"] = batch
+                case.pop("native_error", None)
+                if batch > 1 and labels[batch].lower() in (rt, "both"):
+                    case["execution_batch"] = 1
+                    if rt == "ort":
+                        case["native_error"] = "right operand cannot broadcast on dim 0"
+                t = 100 if rt == "ort" or batch == 1 else 120
+                for trial in case["trials"]:
+                    trial.update(latency_ns=[t] * 5, elapsed_ns=t * 5)
+        gaps = list(audit(self.raw, hub, [f"{n}.onnx" for n in hub]))
+        for batch, who in labels.items():
+            end = f"{batch} ({who} sequential)"
+            self.assertIn(
+                (f"{name} CPU batch 1 to {end}", "throughput gain", "ort"), gaps
+            )
+            for metric in ("Study latency", "Study throughput"):
+                self.assertIn((f"{name} CPU batch {end}", metric, "ort"), gaps)
 
     def test_gate_rejects_duplicate_and_missing_outputs(self):
         hub = json.loads((DOCS / "hub-results.json").read_bytes())
@@ -343,6 +396,22 @@ class ReportTests(unittest.TestCase):
                 pair["steelix"]["samples_per_second"] = 10 * batch
         self.assertEqual(set(batch_gains(results, MODELS).values()), {"tie"})
         self.assertNotIn("ONNX Runtime gained more", document(results))
+
+    def test_token_note_distinguishes_individual_values_and_vectors(self):
+        results = [
+            (m, summarize(m, list(map(trial_row, m["trials"]))))
+            for m in deepcopy(self.raw["models"])
+        ]
+        checks = next(m for m, _ in results if m["model"] == "embeddinggemma-300m")[
+            "checks"
+        ]
+        for check in checks:
+            check["outputs"][0]["outside_tolerance"] = int(check["runtime"] == "ort")
+        note = "Every token vector passed the error and similarity checks."
+        self.assertIn("exceeded tolerance in ONNX Runtime.", document(results))
+        self.assertIn(note, document(results))
+        checks[0]["outputs"][0]["min_cosine"] = 0.9
+        self.assertNotIn(note, document(results))
 
     def test_nearest_rank(self):
         self.assertEqual(percentile(range(1, 201), 95), 190)

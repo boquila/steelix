@@ -3,11 +3,12 @@
 import json
 import os
 import subprocess
+import sys
 import tempfile
 import unittest
 from argparse import Namespace
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import benchmark_models as bench
 import numpy as np
@@ -173,6 +174,26 @@ class MeasureTests(unittest.TestCase):
             )
             self.assertEqual([o["outside"] for o in checks], [1, 1])
 
+    def test_reference_runs_each_sample_in_order_even_for_joint_batches(self):
+        work = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        module = Mock()
+        session = module.InferenceSession.return_value
+        session.get_inputs.return_value = [Namespace(name="x")]
+        session.get_outputs.return_value = [Namespace(name="y")]
+        session.run.side_effect = lambda _, feed: [feed["x"] * 2]
+        with patch.dict(sys.modules, onnxruntime=module):
+            for batch in (2, 4, 8):
+                session.run.reset_mock()
+                inputs = np.arange(batch * 3, dtype=np.float32).reshape(batch, 3)
+                inputs.tofile(work / "input.bin")
+                ((name, result, stats),) = bench.reference(work, inputs.shape)
+                self.assertEqual((name, stats), ("y", None))
+                np.testing.assert_array_equal(result, inputs * 2)
+                for call, sample in zip(
+                    session.run.call_args_list, inputs, strict=True
+                ):
+                    np.testing.assert_array_equal(call.args[1]["x"], sample[None])
+
     def test_invalid_times_and_execution_batches_are_not_saved(self):
         for changes in (
             {"latency_ns": [10] * 4},
@@ -302,7 +323,7 @@ class RunTests(unittest.TestCase):
             )
         self.assertEqual(failures, ["sample"])
         self.reference.assert_called_once_with(
-            self.cache / "work-cpu-4", [2, 3], control=True
+            self.cache / "work-cpu-4-photos", [2, 3], control=True
         )
         for rt in bench.RUNTIMES:
             path = self.cache / f"{rt}-cpu-4-photos/sample.json"
