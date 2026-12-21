@@ -286,10 +286,14 @@ impl Cpu {
                     }
                     _ => None,
                 };
+                // Narrow row selections still benefit from parallel packed
+                // columns when both matrix dimensions are wide.
                 if let Some((m, k, n)) = projection
                     && !matches!(kernels[index], Kernel::Window { .. })
                     && n >= 32
-                    && (m >= 8 || matches!(s.op, Op::MaxProjection { .. }))
+                    && (m >= 8
+                        || matches!(s.op, Op::MaxProjection { .. })
+                        || m > 0 && k >= 192 && n >= 192)
                     && uses[s.src[1]] == 1
                     && let Some(weights) = &mut p.slots[s.src[1]].initial
                     && k > 0

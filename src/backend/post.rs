@@ -13,6 +13,7 @@ pub(crate) fn fuse(plan: &mut Plan) {
     }
     let mut skip = skip.into_iter();
     plan.steps.retain(|_| !skip.next().unwrap());
+    super::select::push_gathers(plan);
 }
 
 fn chain(steps: &[Step], uses: &[usize]) -> Option<(Step, usize)> {

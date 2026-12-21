@@ -8,6 +8,8 @@ pub(crate) mod attention;
 pub(crate) mod post;
 #[cfg(any(target_arch = "x86_64", feature = "wgpu"))]
 pub(crate) mod rotary;
+#[cfg(any(target_arch = "x86_64", feature = "wgpu"))]
+mod select;
 
 pub(crate) const MAX_ELEMENTS: usize = 1 << 28;
 
