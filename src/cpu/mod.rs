@@ -57,6 +57,8 @@ enum Kernel {
     #[cfg(target_arch = "x86_64")]
     Rotated(heads::Layout),
     #[cfg(target_arch = "x86_64")]
+    Interleaved(usize),
+    #[cfg(target_arch = "x86_64")]
     Window {
         groups: usize,
         heads: usize,
@@ -208,6 +210,7 @@ impl Backend for Cpu {
             post::fuse(graph, &mut kernels, self.threads);
             simd::transpose::fuse(graph, &mut kernels);
             gate::schedule(graph, &mut kernels);
+            heads::interleave(graph, &mut kernels);
         }
         #[cfg(target_arch = "x86_64")]
         let kernels = heads::fuse(graph, kernels);
@@ -544,6 +547,23 @@ impl Executable for Runner {
                     // SAFETY: only AVX-512 hosts select these kernels at load time.
                     unsafe {
                         match s.op {
+                            Op::Attention64 {
+                                tokens,
+                                queries,
+                                scale,
+                            } => {
+                                let Kernel::Interleaved(heads) = _kernel else {
+                                    unreachable!()
+                                };
+                                simd::attention64::<8>(
+                                    tokens,
+                                    queries,
+                                    heads,
+                                    [src(0), src(1), src(2)],
+                                    scale,
+                                    dst,
+                                )
+                            }
                             Op::DepthTranspose { input, .. } => {
                                 if matches!(_kernel, Kernel::Joined) {
                                     simd::transpose::run::<true>(
@@ -927,9 +947,9 @@ pub(crate) fn execute<'a>(op: &Op, src: impl Fn(usize) -> &'a [f32], dst: &mut [
             // SAFETY: CPU compilation selects this only on AVX-512 hosts.
             unsafe {
                 if queries < 8 {
-                    simd::attention64::<1>(tokens, queries, x, src(1), src(2), scale, dst)
+                    simd::attention64::<1>(tokens, queries, 1, [x, src(1), src(2)], scale, dst)
                 } else {
-                    simd::attention64::<8>(tokens, queries, x, src(1), src(2), scale, dst)
+                    simd::attention64::<8>(tokens, queries, 1, [x, src(1), src(2)], scale, dst)
                 }
             }
         }

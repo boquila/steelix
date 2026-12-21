@@ -519,6 +519,7 @@ unsafe fn product<const ROWS: usize, const V: usize>(
 }
 
 #[target_feature(enable = "avx512f")]
+#[inline]
 unsafe fn product_columns<const ROWS: usize, const V: usize>(
     k: usize,
     n: usize,
@@ -526,6 +527,23 @@ unsafe fn product_columns<const ROWS: usize, const V: usize>(
     a: &[f32],
     b: &[f32],
     out: &mut [f32],
+) {
+    // SAFETY: the caller checked all destination rows.
+    unsafe { write_columns::<ROWS, V>(k, n, columns, a, b, out.as_mut_ptr()) }
+}
+
+// The destination points to the first of ROWS rows with pitch n. Each
+// selected column belongs exclusively to this task. No mutable reference
+// covers the spaces between those rows when other heads write there.
+#[target_feature(enable = "avx512f")]
+#[inline]
+unsafe fn write_columns<const ROWS: usize, const V: usize>(
+    k: usize,
+    n: usize,
+    columns: std::ops::Range<usize>,
+    a: &[f32],
+    b: &[f32],
+    out: *mut f32,
 ) {
     // SAFETY: the column range lies within each row. Paired vectors
     // cover full 32-column panels. A single vector masks partial panels.
@@ -550,7 +568,7 @@ unsafe fn product_columns<const ROWS: usize, const V: usize>(
             }
             for (i, row) in acc.iter().enumerate() {
                 for (v, &z) in row.iter().enumerate() {
-                    _mm512_mask_storeu_ps(out.as_mut_ptr().add(i * n + j + v * 16), mask, z);
+                    _mm512_mask_storeu_ps(out.add(i * n + j + v * 16), mask, z);
                 }
             }
         }
@@ -926,53 +944,64 @@ pub(super) unsafe fn shared_kv(
 pub(super) fn attention64<const R: usize>(
     tokens: usize,
     count: usize,
-    q: &[f32],
-    k: &[f32],
-    v: &[f32],
+    heads: usize,
+    [q, k, v]: [&[f32]; 3],
     scale: f32,
     dst: &mut [f32],
 ) {
     assert!((128..=320).contains(&tokens));
     let stride = tokens * 64;
+    assert!((1..=8).contains(&R) && (R..=320).contains(&count));
     let output = count * 64;
-    assert!((1..=8).contains(&R) && count >= R && dst.len().is_multiple_of(output));
-    let total = dst.len() / output * stride;
-    assert!(q.len() >= dst.len() && k.len() >= total && v.len() >= total);
-    dst.par_chunks_exact_mut(output)
-        .enumerate()
-        .for_each(|(head, out)| {
-            let start = head * stride;
-            let keys = &k[start..start + stride];
-            let vals = &v[start..start + stride];
-            let mut raw = [0.; 8 * 320];
-            let mut scores = [0.; 8 * 320];
-            for row in (0..count).step_by(R) {
-                // Only this worker owns the head. Overlap the last tile
-                // with its predecessor to keep every load within the head.
-                let offset = row.min(count - R) * 64;
-                let queries = &q[head * output + offset..][..R * 64];
-                let raw = &mut raw[..R * tokens];
-                // SAFETY: each tile has R whole rows. Single vectors
-                // mask the key tail. Values have 64 columns, two full pairs.
-                unsafe {
-                    let full = tokens / 32 * 32;
-                    product_columns::<R, 2>(64, tokens, 0..full, queries, keys, raw);
-                    product_columns::<R, 1>(64, tokens, full..tokens, queries, keys, raw);
-                    if scale != 1. {
-                        for x in raw.iter_mut() {
-                            *x *= scale;
-                        }
+    let pitch = heads.checked_mul(64).unwrap();
+    assert!(heads > 0 && dst.len().is_multiple_of(pitch.checked_mul(count).unwrap()));
+    let total = dst.len() / output;
+    let kv = total.checked_mul(stride).unwrap();
+    assert!(q.len() >= dst.len() && k.len() >= kv && v.len() >= kv);
+    let result = Output(dst.as_mut_ptr());
+    (0..total).into_par_iter().for_each(|head| {
+        let start = head * stride;
+        let keys = &k[start..start + stride];
+        // Ordinary head-major V and output are the heads=1 case. For
+        // interleaved rows only the V and result pitch changes. Q and K
+        // are always contiguous per head, even for selected queries.
+        let base = head / heads * heads;
+        let col = head % heads * 64;
+        let vals = &v[base * stride + col..];
+        let mut raw = [0.; 8 * 320];
+        let mut scores = [0.; 8 * 320];
+        for row in (0..count).step_by(R) {
+            // Only this worker owns the head. Overlap the last tile
+            // with its predecessor to keep every load within the head.
+            let row = row.min(count - R);
+            let offset = row * 64;
+            let queries = &q[head * output + offset..][..R * 64];
+            let raw = &mut raw[..R * tokens];
+            // SAFETY: each tile has R whole rows. Single vectors
+            // mask the key tail. Values have 64 columns, two full pairs.
+            unsafe {
+                let full = tokens / 32 * 32;
+                product_columns::<R, 2>(64, tokens, 0..full, queries, keys, raw);
+                product_columns::<R, 1>(64, tokens, full..tokens, queries, keys, raw);
+                if scale != 1. {
+                    for x in raw.iter_mut() {
+                        *x *= scale;
                     }
-                    for (input, output) in raw
-                        .chunks_exact(tokens)
-                        .zip(scores.chunks_exact_mut(tokens))
-                    {
-                        softmax_row::<false>(tokens, input, output);
-                    }
-                    product::<R, 2>(tokens, 64, &scores, vals, &mut out[offset..][..R * 64]);
                 }
+                for (input, output) in raw
+                    .chunks_exact(tokens)
+                    .zip(scores.chunks_exact_mut(tokens))
+                {
+                    softmax_row::<false>(tokens, input, output);
+                }
+                // This worker owns col..col+64 on each query row in its
+                // sample. Distinct heads write disjoint columns. The
+                // final overlapping query tile stays on this worker.
+                let ptr = result.ptr().add(base * output + col + row * pitch);
+                write_columns::<R, 2>(tokens, pitch, 0..64, &scores, vals, ptr);
             }
-        });
+        }
+    });
 }
 
 // Eight query rows fit in L1. Compute one head per task and keep the
