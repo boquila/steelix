@@ -14,7 +14,101 @@ pub(super) fn tiled(
     maximum: bool,
     target: Target<'_>,
 ) -> Option<(String, [u32; 2])> {
+    if let Some(c) = conv
+        && !shape[2].is_multiple_of(4)
+    {
+        return unaligned(c, shape[0], shape[1], shape[2]);
+    }
     panels(shape, len, conv, maximum, Input::Ordinary, target)
+}
+
+// An incomplete vec4 at every pixel prevents vector storage bindings.
+// Stage scalar image lanes and gather four filter columns per thread, so
+// the inner product stays vectorized without padding the feature maps.
+fn unaligned(c: Conv, m: usize, k: usize, n: usize) -> Option<(String, [u32; 2])> {
+    let grid = [n.div_ceil(32), m.div_ceil(32)];
+    if m < 64 || n < 16 || k < 64 || grid.into_iter().any(|d| d > 65_535) {
+        return None;
+    }
+    let [_, h, w, ic] = c.input;
+    let [_, oh, ow, _] = c.output;
+    let [sy, sx] = c.stride;
+    let [py, px] = c.pad;
+    let kw = c.kernel[1];
+    let mut code = format!(
+        "
+        @group(0) @binding(0) var<storage,read> a:array<f32>;
+        @group(0) @binding(1) var<storage,read> b:array<f32>;
+        @group(0) @binding(2) var<storage,read> bias:array<f32>;
+        @group(0) @binding(3) var<storage,read_write> dst:array<f32>;
+        var<workgroup> left:array<array<f32,8>,32>;
+        var<workgroup> right:array<array<vec4<f32>,8>,8>;
+        fn pixel(row:u32,i:u32)->f32{{
+            let tap=i/{ic}u;
+            let y=(row/{ow}u%{oh}u)*{sy}u+tap/{kw}u-{py}u;
+            let x=row%{ow}u*{sx}u+tap%{kw}u-{px}u;
+            if(row>={m}u || i>={k}u || y>={h}u || x>={w}u){{return 0.;}}
+            return a[((row/{oh}u/{ow}u*{h}u+y)*{w}u+x)*{ic}u+i%{ic}u];
+        }}
+        @compute @workgroup_size(8,8)
+        fn main(@builtin(local_invocation_id) l:vec3<u32>, @builtin(workgroup_id) g:vec3<u32>){{
+            let row=g.y*32u+l.y;
+            let start=g.x*32u+l.x*4u;
+            let j=min(start+vec4<u32>(0,1,2,3),vec4<u32>({n}u-1u));
+            var z0=vec4<f32>(bias[j.x],bias[j.y],bias[j.z],bias[j.w]);
+            var z1=z0;var z2=z0;var z3=z0;
+            for(var p=0u;p<{k}u;p+=8u){{
+                for(var r=0u;r<32u;r+=8u){{
+                    left[l.y+r][l.x]=pixel(row+r,p+l.x);
+                }}
+                let offset=(p+l.y)*{n}u;
+                var weights=vec4<f32>(0.);
+                if(p+l.y<{k}u){{
+                    weights=vec4<f32>(b[offset+j.x],b[offset+j.y],b[offset+j.z],b[offset+j.w]);
+                }}
+                right[l.y][l.x]=weights;
+                workgroupBarrier();"
+    );
+    for i in 0..8 {
+        // A padded +0 product can turn a negative-zero sum into +0.
+        // Skip the entire unused suffix with one uniform test per panel.
+        if i != 0 && i == k % 8 {
+            writeln!(code, "if(p+{i}u<{k}u){{").unwrap();
+        }
+        writeln!(code, "let w{i}=right[{i}][l.x];").unwrap();
+        for r in 0..4 {
+            writeln!(
+                code,
+                "z{r}=fma(vec4<f32>(left[l.y+{}u][{i}]),w{i},z{r});",
+                r * 8
+            )
+            .unwrap();
+        }
+    }
+    if !k.is_multiple_of(8) {
+        code.push('}');
+    }
+    code.push_str("workgroupBarrier();}");
+    for r in 0..4 {
+        activate(&mut code, &format!("z{r}"), "vec4<f32>", c.activation);
+        writeln!(
+            code,
+            "if(row+{}u<{m}u){{let out_base=(row+{}u)*{n}u+start;",
+            r * 8,
+            r * 8
+        )
+        .unwrap();
+        for lane in 0..4 {
+            writeln!(
+                code,
+                "if(start+{lane}u<{n}u){{dst[out_base+{lane}u]=z{r}[{lane}];}}"
+            )
+            .unwrap();
+        }
+        code.push('}');
+    }
+    code.push('}');
+    Some((code, grid.map(|d| d as u32)))
 }
 
 pub(super) fn gated(c: Conv, inputs: usize) -> (String, [u32; 2]) {

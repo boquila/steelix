@@ -504,8 +504,7 @@ fn transformer_shaders_validate() {
 
 // Use a single logical step to test the shader independently of importer
 // rewrites. compile_imported also exercises the five-binding Vulkan layout.
-fn check(op: Op, inputs: &[&[f32]], expected: &[f32]) {
-    let len = expected.len();
+fn evaluate(op: Op, inputs: &[&[f32]], len: usize) -> Tensor {
     let dst = inputs.len();
     let mut slots: Vec<_> = inputs
         .iter()
@@ -539,7 +538,13 @@ fn check(op: Op, inputs: &[&[f32]], expected: &[f32]) {
         data: vec![0.; len],
     }];
     runner.run(inputs[0], &mut out).unwrap();
-    for (i, (&a, &b)) in out[0].as_slice().iter().zip(expected).enumerate() {
+    let [result] = out;
+    result
+}
+
+fn check(op: Op, inputs: &[&[f32]], expected: &[f32]) {
+    let output = evaluate(op, inputs, expected.len());
+    for (i, (&a, &b)) in output.as_slice().iter().zip(expected).enumerate() {
         assert!(
             (a - b).abs() <= 2e-5 * (1. + b.abs()),
             "index {i}: got {a}, expected {b}"
@@ -868,6 +873,26 @@ fn narrow_case(ic: usize, oc: usize, k: usize) -> Conv {
 
 #[test]
 #[ignore = "requires a WGPU adapter"]
+fn unaligned_convolution_does_not_accumulate_zero_after_the_final_channel() {
+    let c = Conv {
+        activation: Activation::Identity,
+        ..narrow_case(65, 17, 1)
+    };
+    let x = vec![-0.; c.input.iter().product()];
+    let out = evaluate(
+        Op::Conv(c),
+        &[&x, &[1.; 65 * 17], &[-0.; 17]],
+        c.output.iter().product(),
+    );
+    assert!(
+        out.as_slice()
+            .iter()
+            .all(|v| v.to_bits() == (-0.0f32).to_bits())
+    );
+}
+
+#[test]
+#[ignore = "requires a WGPU adapter"]
 fn narrow_convolutions_on_wgpu() {
     // Include all three possible vec4 tails of a 16-channel panel.
     for (ic, oc, k) in [
@@ -875,6 +900,11 @@ fn narrow_convolutions_on_wgpu() {
         (20, 28, 3),
         (24, 24, 3),
         (28, 68, 3),
+        // Odd output channels and incomplete row, input and weight tiles.
+        (28, 19, 3),
+        (16, 33, 3),
+        (23, 30, 3),
+        (69, 43, 1),
         (64, 32, 3),
         (192, 32, 1),
         (512, 16, 1),
