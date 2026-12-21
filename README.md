@@ -15,7 +15,7 @@ Run ONNX models in Rust on CPU or WGPU.
 
 [![Steelix vs ONNX Runtime by task, with all three batch sizes](docs/assets/ultralytics-overview.png)](docs/ultralytics.md)
 
-[See every model and the test setup](docs/ultralytics.md) · Five timed calls per setting. ONNX Runtime leads on CPU for most text readers.
+[See every model and the test setup](docs/ultralytics.md) · Steelix led throughput across the catalog. Five calls per setting.
 
 </details>
 
