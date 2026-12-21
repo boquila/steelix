@@ -8,6 +8,7 @@ pub(super) mod reduction;
 mod transformer;
 #[cfg(test)]
 mod transformer_tests;
+mod transpose;
 use std::fmt::Write;
 
 fn index(shape: &[usize], strides: &[usize]) -> String {
@@ -168,6 +169,9 @@ pub(super) fn generate(s: &Step) -> (String, [u32; 2]) {
 }
 
 fn standard(s: &Step) -> Program {
+    if let Some(tile) = transpose::tiled(s) {
+        return staged(tile);
+    }
     if let Some(reduce) = reduction::parallel(s) {
         return cleared(reduce);
     }
