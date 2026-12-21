@@ -1,4 +1,5 @@
 #![doc = include_str!("../README.md")]
+mod arena;
 pub mod backend;
 pub mod cpu;
 #[cfg(feature = "wgpu")]

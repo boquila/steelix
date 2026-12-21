@@ -118,7 +118,7 @@ Support covers the forms used by the [tested ONNX graphs](hub-results.json). Oth
 | Stage | Responsibility |
 | --- | --- |
 | [Importer](../src/import.rs) | Resolve shapes, pack weights, fuse Conv/Sigmoid/Mul into Conv with SiLU and use channels-last storage for spatial operations |
-| [Planner](../src/backend.rs) | Reuse buffers after the last read. Keep graph outputs alive through readback. |
+| [Memory planner](../src/arena.rs) | CPU and WGPU (Vulkan HAL) reuse parts of a buffer after the last read. Other backends reuse whole slots. Graph outputs stay live through readback. |
 | [Caller-built plans](../src/backend/direct.rs) | CPU and WGPU check slot sizes, input counts and operand shapes at compile time. Supply valid runtime indices and exact input and output buffers. |
 | [CPU](../src/cpu) | Reuse the session's Rayon thread pool and tensor buffers. AVX-512 kernels reuse packed weights. Eligible 3 × 3 filters share a Winograd scratch buffer across layers. |
 | [WGPU](../src/gpu) | Reuse pipelines, bind groups, tensor and transfer buffers. The portable path records a compute pass per call. Fused attention avoids storing a full table of token scores. |

@@ -4,6 +4,7 @@ mod dispatch;
 mod fourier;
 #[cfg(target_arch = "x86_64")]
 mod heads;
+mod memory;
 mod ops;
 #[cfg(windows)]
 mod placement;
@@ -75,11 +76,11 @@ enum Entry {
 struct Runner {
     pool: dispatch::Dispatch,
     slots: Vec<Vec<f32>>,
-    steps: Vec<Step>,
+    steps: Vec<memory::Command>,
     kernels: Vec<Kernel>,
     #[cfg(target_arch = "x86_64")]
     scratch: Vec<f32>,
-    input: usize,
+    input: memory::Target,
     input_transform: Entry,
     bound: Vec<(usize, usize)>,
     copied: Vec<(usize, usize)>,
@@ -204,7 +205,8 @@ impl Backend for Cpu {
         }
         #[cfg(target_arch = "x86_64")]
         let kernels = heads::fuse(graph, kernels);
-        self.build(plan.finish()?, transform, kernels)
+        let layout = memory::Layout::imported(&mut plan.0)?;
+        self.build(plan.0, transform, kernels, layout)
     }
 
     fn compile(&self, p: &Plan) -> Result<Box<dyn Executable>> {
@@ -213,7 +215,7 @@ impl Backend for Cpu {
     fn compile_owned(&self, p: Plan) -> Result<Box<dyn Executable>> {
         let io = p.direct_io()?;
         let kernels = vec![Kernel::Generic; p.steps.len()];
-        Ok(io.wrap(self.build(p, Entry::Copy, kernels)?))
+        Ok(io.wrap(self.build(p, Entry::Copy, kernels, memory::Layout::default())?))
     }
 }
 impl Cpu {
@@ -223,6 +225,7 @@ impl Cpu {
         mut p: Plan,
         input_transform: Entry,
         mut kernels: Vec<Kernel>,
+        layout: memory::Layout,
     ) -> Result<Box<dyn Executable>> {
         let builder = rayon::ThreadPoolBuilder::new().num_threads(self.threads);
         #[cfg(windows)]
@@ -402,6 +405,7 @@ impl Cpu {
                 }
             }
         }
+        let (input, steps) = layout.lower(&mut p)?;
         // Borrow session-owned result buffers as working storage. Constants,
         // aliases and oversized slots stay in the arena and use a readback copy.
         let (mut bound, mut copied) = (Vec::new(), Vec::new());
@@ -428,11 +432,11 @@ impl Cpu {
         Ok(Box::new(Runner {
             pool: dispatch::Dispatch::new(pool),
             slots,
-            steps: p.steps,
+            steps,
             kernels,
             #[cfg(target_arch = "x86_64")]
             scratch: vec![0.; scratch],
-            input: p.input,
+            input,
             input_transform,
             bound,
             copied,
@@ -481,7 +485,7 @@ impl Executable for Runner {
     fn run(&mut self, input: &[f32], outputs: &mut [Tensor]) -> Result<()> {
         self.pool.infer(|| {
             let buffers = OutputBuffers::bind(&mut self.slots, outputs, &self.bound);
-            let target = &mut buffers.slots[self.input];
+            let target = &mut buffers.slots[self.input.owner][self.input.range.clone()];
             match &self.input_transform {
                 Entry::Copy => copy(&mut target[..input.len()], input),
                 Entry::Permute(op) => execute(op, |_| input, &mut target[..input.len()]),
@@ -489,16 +493,7 @@ impl Executable for Runner {
                 Entry::Planar(filter) => unsafe { filter.run(input, target, &mut self.scratch) },
             }
             for (s, &_kernel) in self.steps.iter().zip(&self.kernels) {
-                let (left, right) = buffers.slots.split_at_mut(s.dst);
-                let (dst, right) = right.split_first_mut().unwrap();
-                let src = |i: usize| -> &[f32] {
-                    let j = s.src[i];
-                    if j < s.dst {
-                        &left[j]
-                    } else {
-                        &right[j - s.dst - 1]
-                    }
-                };
+                let (dst, src) = s.split(buffers.slots);
                 match (_kernel, &s.op) {
                     (Kernel::Slice(from), Op::Permute { .. }) => {
                         let source = &src(0)[from..];

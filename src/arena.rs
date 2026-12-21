@@ -1,4 +1,4 @@
-//! Compile-time placement of temporary storage within an aligned arena.
+//! Plan aligned temporary storage once for the CPU and Vulkan backends.
 use std::cmp::Reverse;
 
 #[derive(Clone, Copy)]
@@ -15,12 +15,18 @@ pub(super) fn place(lives: &[Lifetime], alignment: u64) -> Option<(Vec<u64>, u64
     if alignment == 0 || lives.iter().any(|v| v.bytes == 0 || v.first > v.last) {
         return None;
     }
-    // Reserve large contiguous values before filling holes with smaller ones.
+    // Size order fills holes well. Above two million pair tests per pass,
+    // use time order so long chains only scan their still-live values.
+    let chronological = lives.len() > 2048;
     let mut order: Vec<_> = (0..lives.len()).collect();
-    order.sort_unstable_by_key(|&i| {
-        let v = lives[i];
-        (Reverse(v.bytes.div_ceil(alignment)), v.first, i)
-    });
+    if chronological {
+        order.sort_unstable_by_key(|&i| (lives[i].first, i));
+    } else {
+        order.sort_unstable_by_key(|&i| {
+            let v = lives[i];
+            (Reverse(v.bytes.div_ceil(alignment)), v.first, i)
+        });
+    }
     let mut placed = Vec::<(u64, u64, usize)>::with_capacity(lives.len());
     let mut best = None;
     for _ in 0..2 {
@@ -31,6 +37,9 @@ pub(super) fn place(lives: &[Lifetime], alignment: u64) -> Option<(Vec<u64>, u64
         for (rank, &i) in order.iter().enumerate() {
             let v = lives[i];
             let size = v.bytes.checked_next_multiple_of(alignment)?;
+            if chronological {
+                placed.retain(|&(_, _, rank)| lives[order[rank]].last >= v.first);
+            }
             let mut start = 0;
             let mut blocker = None;
             // Take the first gap among ranges that overlap in time. Those
@@ -60,6 +69,9 @@ pub(super) fn place(lives: &[Lifetime], alignment: u64) -> Option<(Vec<u64>, u64
             }
         }
         best = Some((offsets, total));
+        if chronological {
+            break;
+        }
         // Retry once with the high-water value just ahead of the range
         // that pushed it up. Abandon the retry as soon as it cannot win.
         let Some(range) = peak else { break };
@@ -144,5 +156,13 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn long_chains_release_previous_intermediates() {
+        let values: Vec<_> = (0..50_000).rev().map(|i| life(i, i + 1, 60)).collect();
+        let (offsets, total) = place(&values, 64).unwrap();
+        assert_eq!(total, 128);
+        assert!(offsets.windows(2).all(|pair| pair[0] != pair[1]));
     }
 }

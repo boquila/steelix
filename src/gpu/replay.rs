@@ -2,6 +2,7 @@
 //! storage. Its HAL allows persistent staging maps. Vulkan lets us record
 //! a reusable command buffer, unlike the single-use WebGPU encoder.
 use super::{Command, Executable, Plan, Result, Tensor};
+use crate::arena;
 use anyhow::{Context, ensure};
 use ash::vk;
 use std::{collections::HashMap, sync::Arc};
@@ -11,7 +12,6 @@ use wgpu::{
     naga,
 };
 
-mod arena;
 mod weights;
 
 struct Staging {
