@@ -37,6 +37,23 @@ pub(super) fn supported(device: &wgpu::hal::vulkan::Device) -> bool {
 }
 
 pub(super) fn program(kernel: &Kernel<'_>) -> Option<(Source, [u32; 2])> {
+    if let Kernel::Standard(s) = kernel
+        && let Op::Attention64 {
+            tokens,
+            queries,
+            scale,
+        } = s.op
+    {
+        let (text, grid) = super::super::attention::shader(tokens, queries, scale, s.len, true);
+        return Some((
+            Source {
+                text,
+                clear_workgroup: false,
+                subgroups: true,
+            },
+            grid,
+        ));
+    }
     let (Kernel::Standard(step) | Kernel::Compact(step)) = kernel else {
         return None;
     };
@@ -252,6 +269,33 @@ fn values(code: &mut String, heads: usize, tokens: usize, compact: bool) {
 mod tests {
     use super::*;
     use crate::backend::Step;
+
+    #[test]
+    fn rectangular_subgroup_attention_handles_partial_tiles() {
+        for (heads, queries, tokens, expected) in [
+            (3, 1, 128, [3, 1]),
+            (3, 11, 157, [6, 1]),
+            (3, 319, 320, [120, 1]),
+            // Only the first tile on the second dispatch row is live.
+            (2048, 249, 128, [65535, 2]),
+        ] {
+            let step = Step {
+                op: Op::Attention64 {
+                    tokens,
+                    queries,
+                    scale: 0.125,
+                },
+                src: vec![0, 1, 2],
+                dst: 3,
+                len: heads * queries * 64,
+            };
+            let (source, grid) = program(&Kernel::Standard(&step)).unwrap();
+            assert_eq!(grid, expected);
+            assert!(source.subgroups && !source.clear_workgroup);
+            let spv = super::super::Replay::spirv(&source).unwrap();
+            assert_eq!(spv[1], 0x00010600);
+        }
+    }
 
     #[test]
     fn subgroup_attention_restricts_dispatch_and_validates_spirv() {

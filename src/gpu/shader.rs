@@ -195,7 +195,9 @@ fn standard(s: &Step) -> Program {
         scale,
     } = s.op
     {
-        return cleared(super::attention::shader(tokens, queries, scale, s.len));
+        return cleared(super::attention::shader(
+            tokens, queries, scale, s.len, false,
+        ));
     }
     if let Op::MatMul { m, k, n } = s.op
         && m < 64
