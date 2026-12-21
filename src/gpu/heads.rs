@@ -5,11 +5,27 @@ use crate::backend::{
 };
 use std::fmt::Write;
 
+// Interleaved values and results advance by one token across this many
+// heads. A stride of one gives the ordinary head-major layout. A combined
+// projection stores Q, K, V in that order for each sample of each token.
+#[derive(Clone, Copy)]
+pub(super) enum AttentionLayout {
+    Interleaved(usize),
+    Qkv(usize),
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum Transform {
     Permuted(Layout),
-    Interleaved(usize),
-    Normalized { epsilon: f32 },
+    Attention(AttentionLayout),
+    SplitKeys {
+        groups: usize,
+        heads: usize,
+        tokens: usize,
+    },
+    Normalized {
+        epsilon: f32,
+    },
 }
 
 pub(super) fn fuse(p: &mut Plan) -> Vec<(usize, Transform)> {
@@ -37,14 +53,43 @@ pub(super) fn fuse(p: &mut Plan) -> Vec<(usize, Transform)> {
         if !matches!(actions[i], Action::Keep) {
             continue;
         }
-        if let Some((j, heads)) = attention::interleaved(p, i, &uses, &producer)
+        if let Some(layout) = attention::split(p, i, &uses)
+            && actions[i - 9..=i + 1]
+                .iter()
+                .all(|a| matches!(a, Action::Keep))
+        {
+            let attention::Split {
+                groups,
+                heads,
+                tokens,
+                input,
+                q_scale,
+                k_scale,
+            } = layout;
+            actions[i - 9..i - 1].fill(Action::Skip);
+            let final_dst = p.steps[i + 1].dst;
+            // Only K needs its own transposed buffer. Bind the original
+            // projection twice for vector Q loads and scalar V loads.
+            let keys = p.steps[i - 1].dst;
+            p.steps[i - 1].src = vec![input, k_scale];
+            p.steps[i].src = vec![input, keys, input, q_scale];
+            p.steps[i].dst = final_dst;
+            actions[i - 1] = Action::Transform(Transform::SplitKeys {
+                groups,
+                heads,
+                tokens,
+            });
+            actions[i] = Action::Transform(Transform::Attention(AttentionLayout::Qkv(heads)));
+            actions[i + 1] = Action::Skip;
+        } else if let Some((j, heads)) = attention::interleaved(p, i, &uses, &producer)
             && matches!(actions[j], Action::Keep)
             && matches!(actions[i + 1], Action::Keep)
         {
             p.steps[i].src[2] = p.steps[j].src[0];
             actions[j] = Action::Skip;
             p.steps[i].dst = p.steps[i + 1].dst;
-            actions[i] = Action::Transform(Transform::Interleaved(heads));
+            actions[i] =
+                Action::Transform(Transform::Attention(AttentionLayout::Interleaved(heads)));
             actions[i + 1] = Action::Skip;
         } else if let Some((step, layout, chain)) = rotary::pattern(p, i, &uses, &producer)
             && chain.iter().all(|&j| matches!(actions[j], Action::Keep))
@@ -242,4 +287,41 @@ pub(super) fn normalize(step: &Step, epsilon: f32) -> (String, [u32; 2]) {
         epsilon.to_bits()
     );
     (code, [gx as u32, rows.div_ceil(gx) as u32])
+}
+
+// Transpose and scale only the K panel. Pad each row of the staging
+// tile by one word so column reads hit separate memory banks.
+pub(super) fn split_keys(groups: usize, heads: usize, t: usize) -> (String, [u32; 2]) {
+    let tiles = t.div_ceil(32);
+    let count = groups * 2 * tiles;
+    let gx = count.min(65535);
+    let code = format!(
+        "
+        @group(0) @binding(0) var<storage,read> a:array<f32>;
+        @group(0) @binding(1) var<storage,read> scalek:array<f32>;
+        @group(0) @binding(2) var<storage,read_write> dst:array<f32>;
+        var<workgroup> keys:array<f32,1056>;
+        @compute @workgroup_size(32,8)
+        fn main(@builtin(workgroup_id) g:vec3<u32>, @builtin(local_invocation_id) id:vec3<u32>){{
+            let ix=g.x+g.y*{gx}u;
+            if(ix>={count}u){{return;}}
+            let head=ix/{tiles}u/2u;
+            let col=ix/{tiles}u%2u*32u;
+            let row=ix%{tiles}u*32u;
+            let first=head/{heads}u*3u*{heads}u+head%{heads}u;
+            for(var i=id.y;i<32u;i+=8u){{
+                let pos=min(row+i,{t}u-1u);
+                let base=((pos*{groups}u*3u+first)*64u+col+id.x);
+                keys[i*33u+id.x]=a[base+{stride}u]*scalek[0];
+            }}
+            workgroupBarrier();
+            if(row+id.x<{t}u){{
+                for(var i=id.y;i<32u;i+=8u){{
+                    dst[(head*64u+col+i)*{t}u+row+id.x]=keys[id.x*33u+i];
+                }}
+            }}
+        }}",
+        stride = heads * 64
+    );
+    (code, [gx as u32, count.div_ceil(gx) as u32])
 }

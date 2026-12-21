@@ -59,6 +59,8 @@ enum Kernel {
     #[cfg(target_arch = "x86_64")]
     Rotated(heads::Layout),
     #[cfg(target_arch = "x86_64")]
+    SplitHeads(usize),
+    #[cfg(target_arch = "x86_64")]
     Interleaved(usize),
     #[cfg(target_arch = "x86_64")]
     Pool(usize),
@@ -322,6 +324,14 @@ impl Cpu {
             let uses = p.uses();
             let mut shared = std::collections::HashMap::new();
             for (index, s) in p.steps.iter_mut().enumerate() {
+                if matches!(kernels[index], Kernel::SplitHeads(_))
+                    && let Op::Attention64 { tokens, .. } = s.op
+                {
+                    let head = tokens * 64;
+                    scratch =
+                        scratch.max(3 * head * (s.len / head).min(pool.current_num_threads()));
+                    continue;
+                }
                 if let Op::DepthTranspose {
                     input: [b, h, w, c],
                     output,
@@ -645,6 +655,17 @@ impl Executable for Runner {
                                 queries,
                                 scale,
                             } => {
+                                if let Kernel::SplitHeads(heads) = _kernel {
+                                    simd::split::run(
+                                        tokens,
+                                        heads,
+                                        scale,
+                                        [src(0), src(1), src(2)],
+                                        &mut dst[..s.len],
+                                        &mut self.scratch,
+                                    );
+                                    continue;
+                                }
                                 let Kernel::Interleaved(heads) = _kernel else {
                                     unreachable!()
                                 };

@@ -5,7 +5,7 @@ pub(super) use query::select as select_queries;
 #[cfg(test)]
 mod tests;
 #[cfg(all(test, any(target_arch = "x86_64", feature = "wgpu")))]
-pub(crate) use tests::interleaved_plan;
+pub(crate) use tests::{interleaved_plan, split_plan};
 
 // A private transpose feeds V and the reverse transpose immediately
 // consumes the result. Return the value step and head count. The caller
@@ -72,6 +72,145 @@ pub(crate) fn interleaved(
         return None;
     }
     Some((j, heads))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Split {
+    pub groups: usize,
+    pub heads: usize,
+    pub tokens: usize,
+    pub input: usize,
+    pub q_scale: usize,
+    pub k_scale: usize,
+}
+
+// Match [tokens, batch, 3, heads, 64] before slot reuse. The three
+// copied panels are transposed to group-major order. Q and K are
+// scaled independently before the dot, then the result returns to
+// [tokens, batch, heads, 64]. Keep the post-dot scale on Attention64.
+pub(crate) fn split(p: &Plan, i: usize, uses: &[usize]) -> Option<Split> {
+    let att = p.steps.get(i)?;
+    let Op::Attention64 {
+        tokens: t @ 128..=320,
+        queries,
+        ..
+    } = att.op
+    else {
+        return None;
+    };
+    let start = i.checked_sub(9)?;
+    let chain = p.steps.get(start..=i + 1)?;
+    let [q, k, v, pq, pk, pv, kt, sq, sk, _, out] = chain else {
+        return None;
+    };
+    let Op::Copy { rows, width, .. } = q.op else {
+        return None;
+    };
+    let &[input] = q.src.as_slice() else {
+        return None;
+    };
+    if t != queries
+        || rows == 0
+        || width == 0
+        || !rows.is_multiple_of(t)
+        || !width.is_multiple_of(64)
+    {
+        return None;
+    }
+    let batch = rows / t;
+    let heads = width / 64;
+    let groups = batch.checked_mul(heads)?;
+    let len = rows.checked_mul(width)?;
+    let packed = len.checked_mul(3)?;
+    for (j, s) in chain.iter().enumerate() {
+        let slot = p.slots.get(s.dst)?;
+        if s.len != len
+            || slot.size != len
+            || slot.initial.is_some()
+            || s.dst == p.input
+            || (j < 10 && *uses.get(s.dst)? != 1)
+            || chain[..j].iter().any(|prev| prev.dst == s.dst)
+        {
+            return None;
+        }
+    }
+    let permute = |s: &Step, source: usize, dims: &[usize], layout: &[usize]| {
+        s.src == [source]
+            && matches!(&s.op,Op::Permute{shape,strides} if shape == dims && strides == layout)
+    };
+    for (j, (copy, transpose)) in [(q, pq), (k, pk), (v, pv)].into_iter().enumerate() {
+        if copy.src != [input]
+            || !matches!(copy.op,
+            Op::Copy{rows:r,width:w,from,to:0,src_pitch,dst_pitch}
+            if r==rows && w==width && from==j*width && src_pitch==3*width && dst_pitch==width)
+            || !permute(transpose, copy.dst, &[groups, t, 64], &[64, groups * 64, 1])
+        {
+            return None;
+        }
+    }
+    let stride = t * 64;
+    let sample = heads * stride;
+    let key = permute(kt, pk.dst, &[batch, heads, 64, t], &[sample, stride, 1, 64])
+        || batch == 1 && permute(kt, pk.dst, &[heads, 64, t], &[stride, 1, 64]);
+    let result = permute(
+        out,
+        att.dst,
+        &[t, batch, heads, 64],
+        &[64, sample, stride, 1],
+    ) || batch == 1 && permute(out, att.dst, &[t, heads, 64], &[64, stride, 1]);
+    if !key || !result || att.src != [sq.dst, sk.dst, pv.dst] {
+        return None;
+    }
+    let scalar = |s: &Step, source: usize, r: usize, c: usize| {
+        let Op::Binary {
+            kind: Binary::Mul,
+            shape,
+            a,
+            b,
+        } = &s.op
+        else {
+            return None;
+        };
+        let &[x, id] = s.src.as_slice() else {
+            return None;
+        };
+        (x == source
+            && (shape == &[batch, heads, r, c] || batch == 1 && shape == &[heads, r, c])
+            && contiguous(shape, a, 1)
+            && b.len() == shape.len()
+            && b.iter().all(|&v| v == 0))
+        .then_some(id)
+    };
+    let q_scale = scalar(sq, pq.dst, t, 64)?;
+    let k_scale = scalar(sk, kt.dst, 64, t)?;
+    // No source may depend on the steps being removed or a later write.
+    // In particular a dynamic scalar must have been computed already.
+    for (id, size) in [(input, packed), (q_scale, 1), (k_scale, 1)] {
+        let slot = p.slots.get(id)?;
+        if slot.size != size || p.steps[start..].iter().any(|s| s.dst == id) {
+            return None;
+        }
+        if let Some(data) = &slot.initial {
+            if data.len() != size {
+                return None;
+            }
+        } else if id != p.input {
+            let writer = p.steps[..start].iter().rev().find(|s| s.dst == id)?;
+            if writer.len != size
+                || matches!(writer.op,Op::Copy{width,dst_pitch,..} if width!=dst_pitch)
+            {
+                return None;
+            }
+        }
+    }
+    Some(Split {
+        groups,
+        heads,
+        tokens: t,
+        input,
+        q_scale,
+        k_scale,
+    })
 }
 
 pub(crate) fn fuse(plan: &mut Plan) {

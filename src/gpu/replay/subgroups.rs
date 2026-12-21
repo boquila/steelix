@@ -1,6 +1,10 @@
 //! Specialized attention and normalization for Vulkan replay.
 //! Only the Vulkan replay path can guarantee full groups of 32 lanes.
-use super::super::{Kernel, heads::Transform, shader::Source};
+use super::super::{
+    Kernel,
+    heads::{AttentionLayout, Transform},
+    shader::Source,
+};
 use crate::backend::Op;
 use ash::vk;
 use std::fmt::Write;
@@ -40,12 +44,14 @@ pub(super) fn supported(device: &wgpu::hal::vulkan::Device) -> bool {
 
 pub(super) fn program(kernel: &Kernel<'_>) -> Option<(Source, [u32; 2])> {
     let attention = match kernel {
-        Kernel::Standard(s) if matches!(s.op, Op::Attention64 { .. }) => Some((*s, 1)),
-        Kernel::Head(s, Transform::Interleaved(heads)) => Some((*s, *heads)),
+        Kernel::Standard(s) if matches!(s.op, Op::Attention64 { .. }) => {
+            Some((*s, AttentionLayout::Interleaved(1)))
+        }
+        Kernel::Head(s, Transform::Attention(layout)) => Some((*s, *layout)),
         _ => None,
     };
-    if let Some((s, heads)) = attention {
-        let (text, grid) = super::super::attention::shader(s, heads, true);
+    if let Some((s, layout)) = attention {
+        let (text, grid) = super::super::attention::shader(s, layout, true);
         return Some((
             Source {
                 text,
@@ -283,6 +289,7 @@ mod tests {
         for (heads, queries, tokens, expected) in [
             (3, 1, 128, [3, 1]),
             (3, 11, 157, [6, 1]),
+            (6, 147, 147, [114, 1]),
             (3, 319, 320, [120, 1]),
             // Only the first tile on the second dispatch row is live.
             (2048, 249, 128, [65535, 2]),
@@ -297,10 +304,21 @@ mod tests {
                 dst: 3,
                 len: heads * queries * 64,
             };
-            for kernel in [
+            let mut kernels = vec![
                 Kernel::Standard(&step),
-                Kernel::Head(&step, Transform::Interleaved(heads)),
-            ] {
+                Kernel::Head(
+                    &step,
+                    Transform::Attention(AttentionLayout::Interleaved(heads)),
+                ),
+            ];
+            if queries == tokens {
+                // Two samples of three heads share the packed projection.
+                kernels.push(Kernel::Head(
+                    &step,
+                    Transform::Attention(AttentionLayout::Qkv(heads / 2)),
+                ));
+            }
+            for kernel in kernels {
                 let (source, grid) = program(&kernel).unwrap();
                 assert_eq!(grid, expected);
                 assert!(source.subgroups && !source.clear_workgroup);

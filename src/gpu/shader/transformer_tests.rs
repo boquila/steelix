@@ -125,7 +125,10 @@ fn interleaved_attention_lifetimes_and_portable_shader() {
         let cmd = commands.last().unwrap();
         assert!(matches!(
             cmd.kernel,
-            Kernel::Head(_, heads::Transform::Interleaved(3))
+            Kernel::Head(
+                _,
+                heads::Transform::Attention(heads::AttentionLayout::Interleaved(3))
+            )
         ));
         assert_eq!(cmd.src[2], commands[0].dst);
         assert_eq!(cmd.dst, p.outputs[0]);
@@ -159,6 +162,77 @@ fn interleaved_attention_matches_explicit_permutations_on_wgpu() -> crate::Resul
         let mut actual = [out([batch, q, heads, 64])?];
         for seed in [29, 37] {
             let input: Vec<_> = (0..batch * t * heads * 64)
+                .map(|i| ((i * seed + i / 7) % 137) as f32 * 0.003 - 0.18)
+                .collect();
+            explicit.run(&input, &mut expected)?;
+            fused.run(&input, &mut actual)?;
+            for (&a, &b) in actual[0].as_slice().iter().zip(expected[0].as_slice()) {
+                assert!(a.is_finite());
+                assert_eq!(a.to_bits(), b.to_bits());
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn split_heads_preserve_all_three_inputs_after_storage_reuse() {
+    use super::super::{Kernel, Schedule, heads::Transform};
+    use wgpu::naga::{front::wgsl, valid};
+    for (batch, heads, t) in [(1, 2, 128), (2, 3, 147), (3, 2, 320)] {
+        let mut p = crate::backend::attention::split_plan(batch, heads, t);
+        let schedule = Schedule::build(&mut p);
+        p.reuse();
+        let commands = schedule.lower(&p.steps, &mut p.slots);
+        let [pack, mix] = commands.as_slice() else {
+            panic!("expected two dispatches")
+        };
+        assert!(matches!(
+            pack.kernel,
+            Kernel::Head(_, Transform::SplitKeys { .. })
+        ));
+        assert!(matches!(
+            mix.kernel,
+            Kernel::Head(
+                _,
+                Transform::Attention(super::super::heads::AttentionLayout::Qkv(_))
+            )
+        ));
+        assert_eq!(mix.src[1], pack.dst);
+        assert_eq!(mix.dst, p.outputs[0]);
+        for cmd in &commands {
+            assert!(!cmd.src.contains(&cmd.dst));
+            let (source, grid) = cmd.kernel.generate();
+            assert!(grid.iter().all(|n| (1..=65535).contains(n)));
+            let module = wgsl::parse_str(&source)
+                .unwrap_or_else(|e| panic!("{}", e.emit_to_string(&source)));
+            valid::Validator::new(valid::ValidationFlags::all(), valid::Capabilities::empty())
+                .validate(&module)
+                .unwrap();
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires a WGPU adapter"]
+fn split_heads_match_explicit_scaling_on_wgpu() -> crate::Result<()> {
+    for (batch, heads, t) in [(1, 2, 128), (2, 3, 147), (3, 2, 320)] {
+        let p = crate::backend::attention::split_plan(batch, heads, t);
+        // Returning the untransposed attention result keeps the original steps.
+        let mut visible = p.clone();
+        visible.outputs.push(p.steps[9].dst);
+        visible.output_shapes.push(vec![batch, heads, t, 64]);
+        let make =
+            |shape: Vec<usize>| Tensor::from_array((shape, vec![f32::NAN; batch * heads * t * 64]));
+        let mut expected = [
+            make(p.output_shapes[0].clone())?,
+            make(vec![batch, heads, t, 64])?,
+        ];
+        let mut actual = [make(p.output_shapes[0].clone())?];
+        let mut explicit = Wgpu.compile_imported(ImportedPlan(visible))?;
+        let mut fused = Wgpu.compile_imported(ImportedPlan(p))?;
+        for seed in [29, 37] {
+            let input: Vec<_> = (0..batch * t * 3 * heads * 64)
                 .map(|i| ((i * seed + i / 7) % 137) as f32 * 0.003 - 0.18)
                 .collect();
             explicit.run(&input, &mut expected)?;

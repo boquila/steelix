@@ -544,3 +544,196 @@ fn rectangular_and_prefix_attention_cpu() {
 fn rectangular_and_prefix_attention_on_wgpu() {
     compare(&crate::gpu::Wgpu);
 }
+
+// Q, K and V are the three consecutive panels in each token/sample row.
+// Keep both pre-dot multipliers different and a non-unit post-dot scale.
+pub(crate) fn split_plan(batch: usize, heads: usize, tokens: usize) -> Plan {
+    let groups = batch * heads;
+    let width = heads * 64;
+    let rows = batch * tokens;
+    let len = rows * width;
+    let stride = tokens * 64;
+    let sample = heads * stride;
+    let mut p = Plan {
+        slots: vec![Slot {
+            size: len * 3,
+            initial: None,
+        }],
+        steps: vec![],
+        input: 0,
+        input_shape: vec![tokens, batch, 3, heads, 64],
+        outputs: vec![],
+        output_shapes: vec![vec![tokens, batch, heads, 64]],
+    };
+    let qs = constant(&mut p, vec![0.1875]);
+    let ks = constant(&mut p, vec![-0.625]);
+    let copies = [0, 1, 2].map(|j| {
+        emit(
+            &mut p,
+            Op::Copy {
+                rows,
+                width,
+                from: j * width,
+                to: 0,
+                src_pitch: 3 * width,
+                dst_pitch: width,
+            },
+            vec![0],
+            len,
+        )
+    });
+    let [q, k, v] = copies.map(|id| {
+        emit(
+            &mut p,
+            Op::Permute {
+                shape: vec![groups, tokens, 64],
+                strides: vec![64, groups * 64, 1],
+            },
+            vec![id],
+            len,
+        )
+    });
+    let kt = emit(
+        &mut p,
+        Op::Permute {
+            shape: vec![batch, heads, 64, tokens],
+            strides: vec![sample, stride, 1, 64],
+        },
+        vec![k],
+        len,
+    );
+    let mut mul = |x: usize, factor: usize, r: usize, c: usize| {
+        emit(
+            &mut p,
+            Op::Binary {
+                kind: Binary::Mul,
+                shape: vec![batch, heads, r, c],
+                a: vec![if batch == 1 { 0 } else { sample }, stride, c, 1],
+                b: vec![0; 4],
+            },
+            vec![x, factor],
+            len,
+        )
+    };
+    let q = mul(q, qs, tokens, 64);
+    let k = mul(kt, ks, 64, tokens);
+    let y = emit(
+        &mut p,
+        Op::Attention64 {
+            tokens,
+            queries: tokens,
+            scale: SCALE,
+        },
+        vec![q, k, v],
+        len,
+    );
+    let out = emit(
+        &mut p,
+        Op::Permute {
+            shape: vec![tokens, batch, heads, 64],
+            strides: vec![64, sample, stride, 1],
+        },
+        vec![y],
+        len,
+    );
+    p.outputs.push(out);
+    p
+}
+
+#[test]
+fn split_preserves_token_order_and_independent_or_shared_scales() {
+    for (batch, heads, tokens) in [(1, 3, 128), (2, 3, T), (8, 16, 257), (4, 1, 320)] {
+        let mut p = split_plan(batch, heads, tokens);
+        p.direct_io().unwrap();
+        let layout = Split {
+            groups: batch * heads,
+            heads,
+            tokens,
+            input: 0,
+            q_scale: 1,
+            k_scale: 2,
+        };
+        assert_eq!(split(&p, 9, &p.uses()), Some(layout));
+        if batch == 1 {
+            for (i, d) in [(6, 0), (10, 1)] {
+                let Op::Permute { shape, strides } = &mut p.steps[i].op else {
+                    unreachable!()
+                };
+                shape.remove(d);
+                strides.remove(d);
+            }
+            for s in &mut p.steps[7..=8] {
+                let Op::Binary { shape, a, b, .. } = &mut s.op else {
+                    unreachable!()
+                };
+                shape.remove(0);
+                a.remove(0);
+                b.remove(0);
+            }
+            assert_eq!(split(&p, 9, &p.uses()), Some(layout));
+        }
+        p.steps[8].src[1] = 1;
+        p.direct_io().unwrap();
+        assert_eq!(
+            split(&p, 9, &p.uses()),
+            Some(Split {
+                k_scale: 1,
+                ..layout
+            })
+        );
+    }
+}
+
+#[test]
+fn split_requires_private_exact_intermediates_and_ready_sources() {
+    let p = split_plan(2, 3, T);
+    let rejects = |bad: &Plan| assert!(split(bad, 9, &bad.uses()).is_none());
+    for id in 3..=12 {
+        let mut exposed = p.clone();
+        exposed.outputs.push(id);
+        exposed.output_shapes.push(vec![exposed.slots[id].size]);
+        rejects(&exposed);
+    }
+    for id in 0..p.slots.len() {
+        let mut bad = p.clone();
+        bad.slots[id].size += 1;
+        rejects(&bad);
+    }
+    for i in 0..p.steps.len() {
+        let mut bad = p.clone();
+        bad.steps[i].len -= 1;
+        rejects(&bad);
+        let mut bad = p.clone();
+        match &mut bad.steps[i].op {
+            Op::Copy { from, .. } => *from += 1,
+            Op::Permute { strides, .. } => strides.swap(0, 1),
+            Op::Binary { b, .. } => b[1] = 1,
+            Op::Attention64 { queries, .. } => *queries -= 1,
+            _ => unreachable!(),
+        }
+        rejects(&bad);
+    }
+    let mut bad = p.clone();
+    bad.steps[9].src.swap(0, 1);
+    rejects(&bad);
+    let mut bad = p.clone();
+    bad.steps[10].dst = 3;
+    rejects(&bad);
+    let mut dynamic = p;
+    dynamic.slots[1].initial = None;
+    rejects(&dynamic);
+    dynamic.steps.insert(
+        0,
+        Step {
+            op: Op::Map(crate::backend::Map::Neg),
+            src: vec![2],
+            dst: 1,
+            len: 1,
+        },
+    );
+    dynamic.direct_io().unwrap();
+    assert!(split(&dynamic, 10, &dynamic.uses()).is_some());
+    let late = dynamic.steps.remove(0);
+    dynamic.steps.push(late);
+    rejects(&dynamic);
+}

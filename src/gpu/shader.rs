@@ -113,8 +113,16 @@ impl super::Kernel<'_> {
                     matmul::projection(m, k, n, s.len, store, weights, !widths.is_empty()).unwrap(),
                 );
             }
-            Self::Head(s, super::heads::Transform::Interleaved(heads)) => {
-                super::attention::shader(s, heads, false)
+            Self::Head(
+                _,
+                super::heads::Transform::SplitKeys {
+                    groups,
+                    heads,
+                    tokens,
+                },
+            ) => return staged(super::heads::split_keys(groups, heads, tokens)),
+            Self::Head(s, super::heads::Transform::Attention(layout)) => {
+                super::attention::shader(s, layout, false)
             }
             Self::Head(s, super::heads::Transform::Permuted(layout)) => {
                 super::heads::shader(s, layout)
@@ -198,7 +206,11 @@ fn standard(s: &Step) -> Program {
         return cleared(attention32::shader(tokens, s.len));
     }
     if matches!(s.op, Op::Attention64 { .. }) {
-        return cleared(super::attention::shader(s, 1, false));
+        return cleared(super::attention::shader(
+            s,
+            super::heads::AttentionLayout::Interleaved(1),
+            false,
+        ));
     }
     if let Op::MatMul { m, k, n } = s.op
         && m < 64

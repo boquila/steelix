@@ -180,6 +180,10 @@ pub(super) fn fuse(plan: &mut Plan) -> Vec<Kernel> {
         plan.steps.push(step);
         kernels.push(kernel);
     }
+    #[cfg(target_arch = "x86_64")]
+    if is_x86_feature_detected!("avx512f") {
+        simd::split::fuse(plan, &mut kernels);
+    }
     unpack_heads(plan, &mut kernels);
     kernels
 }
