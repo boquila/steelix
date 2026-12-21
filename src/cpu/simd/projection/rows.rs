@@ -194,9 +194,49 @@ pub(in crate::cpu) fn gate_pair(
 ) {
     selected.scan(m, k, x);
     let selected = (selected.count() != 0).then_some(&*selected);
+    product::<4>(selected, [m, k, n], [x, gate, up], dst, |gate, up, _| {
+        let lhs = map_vector(Map::TanhGelu, gate);
+        if gate_first {
+            _mm512_mul_ps(lhs, up)
+        } else {
+            _mm512_mul_ps(up, lhs)
+        }
+    });
+}
+
+#[target_feature(enable = "avx512f")]
+pub(in crate::cpu) fn swiglu(
+    dims @ [_, _, n]: [usize; 3],
+    [x, gate, up, a, b]: [&[f32]; 5],
+    dst: &mut [f32],
+) {
+    assert!(a.len() >= n && b.len() >= n);
+    product::<1>(None, dims, [x, gate, up], dst, |gate, up, col| {
+        // SAFETY: a and b cover all n columns. The product visits
+        // complete 16-element vectors and requires AVX-512F.
+        unsafe {
+            let value = _mm512_add_ps(gate, _mm512_loadu_ps(a.as_ptr().add(col)));
+            let other = _mm512_add_ps(up, _mm512_loadu_ps(b.as_ptr().add(col)));
+            // Keep the explicit sigmoid rounding before the two products.
+            let scaled = _mm512_mul_ps(value, finish(value, Activation::Sigmoid));
+            _mm512_mul_ps(scaled, other)
+        }
+    });
+}
+
+#[target_feature(enable = "avx512f")]
+fn product<const SLICES: usize>(
+    selected: Option<&RowMap>,
+    [m, k, n]: [usize; 3],
+    [x, gate, up]: [&[f32]; 3],
+    dst: &mut [f32],
+    combine: impl Fn(__m512, __m512, usize) -> __m512 + Sync,
+) {
     assert!(
-        x.len() >= m.checked_mul(k).unwrap()
-            && n >= 256
+        m > 0
+            && k > 0
+            && x.len() >= m.checked_mul(k).unwrap()
+            && n >= 32
             && n.is_multiple_of(32)
             && dst.len() == m.checked_mul(n).unwrap()
     );
@@ -206,32 +246,33 @@ pub(in crate::cpu) fn gate_pair(
     // independent layout checks validate the complete weight buffers.
     unsafe {
         match (compact(k, n, gate), compact(k, n, up)) {
-            (true, true) => gate_panels::<16, 16>(selected, [k, n], x, gate, up, slice, gate_first),
+            (true, true) => {
+                gate_panels::<16, 16, SLICES>(selected, [k, n], x, gate, up, slice, combine)
+            }
             (false, false) => {
-                gate_panels::<32, 32>(selected, [k, n], x, gate, up, slice, gate_first)
+                gate_panels::<32, 32, SLICES>(selected, [k, n], x, gate, up, slice, combine)
             }
             (true, false) => {
-                gate_panels::<16, 32>(selected, [k, n], x, gate, up, slice, gate_first)
+                gate_panels::<16, 32, SLICES>(selected, [k, n], x, gate, up, slice, combine)
             }
             (false, true) => {
-                gate_panels::<32, 16>(selected, [k, n], x, gate, up, slice, gate_first)
+                gate_panels::<32, 16, SLICES>(selected, [k, n], x, gate, up, slice, combine)
             }
         }
     }
 }
 
 #[target_feature(enable = "avx512f")]
-unsafe fn gate_panels<const G: usize, const U: usize>(
+unsafe fn gate_panels<const G: usize, const U: usize, const SLICES: usize>(
     selected: Option<&RowMap>,
     [k, n]: [usize; 2],
     x: &[f32],
     gate: &[f32],
     up: &[f32],
     dst: &mut [f32],
-    first: bool,
+    combine: impl Fn(__m512, __m512, usize) -> __m512 + Sync,
 ) {
     const R: usize = 6;
-    const SLICES: usize = 4;
     let items = dst.len() / n;
     let height = items.div_ceil(SLICES).next_multiple_of(R);
     let panels = n / 32;
@@ -268,13 +309,7 @@ unsafe fn gate_panels<const G: usize, const U: usize>(
                 for (j, a) in acc.iter().take(rows).enumerate() {
                     let d = output.ptr().add((start + j) * n + panel * 32);
                     for i in 0..2 {
-                        let lhs = map_vector(Map::TanhGelu, a[i]);
-                        let rhs = a[i + 2];
-                        let z = if first {
-                            _mm512_mul_ps(lhs, rhs)
-                        } else {
-                            _mm512_mul_ps(rhs, lhs)
-                        };
+                        let z = combine(a[i], a[i + 2], panel * 32 + i * 16);
                         _mm512_storeu_ps(d.add(i * 16), z);
                     }
                 }

@@ -70,6 +70,8 @@ enum Kernel {
     #[cfg(target_arch = "x86_64")]
     Projected(post::Finish, Panels),
     #[cfg(target_arch = "x86_64")]
+    SwiGlu,
+    #[cfg(target_arch = "x86_64")]
     Projection(Panels),
     #[cfg(target_arch = "x86_64")]
     Compact(gate::Part, Panels),
@@ -344,7 +346,7 @@ impl Cpu {
                     kernels[index] = Kernel::Vectorized;
                     continue;
                 }
-                if let Kernel::TanhGeluGate { .. } = kernels[index] {
+                if matches!(kernels[index], Kernel::TanhGeluGate { .. } | Kernel::SwiGlu) {
                     // Both weights are private and both widths fill complete panels.
                     let Op::MatMul { k, n, .. } = s.op else {
                         unreachable!()
@@ -722,6 +724,14 @@ impl Executable for Runner {
                             Op::MatMul { m, k, n } => {
                                 let target = &mut dst[..s.len];
                                 let panels = match _kernel {
+                                    Kernel::SwiGlu => {
+                                        simd::projection::swiglu(
+                                            [m, k, n],
+                                            std::array::from_fn(src),
+                                            target,
+                                        );
+                                        continue;
+                                    }
                                     Kernel::TanhGeluGate { gate_first } => {
                                         simd::projection::gate_pair(
                                             rows,

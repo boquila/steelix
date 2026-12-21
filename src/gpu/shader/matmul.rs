@@ -462,12 +462,13 @@ pub(super) fn projection(
     indirect: bool,
 ) -> Option<(String, [u32; 2])> {
     let bfloat = matches!(weights, Weights::Bfloat16);
-    let gate = matches!(store, Store::PackedGate);
+    let swiglu = matches!(store, Store::SwiGlu);
+    let gate = swiglu || matches!(store, Store::PackedGate);
     let compact = store.compact();
     let pool = matches!(store, Store::Maximum);
     // Two independent weight panels reuse one input tile. Halve the
     // depth so all three panels still fit in 10 KiB of workgroup memory.
-    let (tm, tn, th, tk) = if compact {
+    let (tm, tn, th, tk) = if compact || gate {
         (
             projection::ROWS,
             projection::COLUMNS,
@@ -531,6 +532,11 @@ pub(super) fn projection(
         (weight, "", "")
     };
     let (map, output) = match store {
+        Store::SwiGlu => (
+            "@group(0) @binding(3) var<storage,read> gate_bias:array<vec4<f32>>;
+             @group(0) @binding(4) var<storage,read> up_bias:array<vec4<f32>>;",
+            5,
+        ),
         Store::PackedGate => (
             "@group(0) @binding(3) var<storage,read> runs:array<u32>;",
             4,
@@ -558,7 +564,7 @@ pub(super) fn projection(
     } else {
         ("", output)
     };
-    let activation = if gate {
+    let activation = if matches!(store, Store::PackedGate) {
         format!("fn gelu(x:f32)->f32{{return {};}}", super::ops::TANH_GELU)
     } else if let Store::Gelu(kind) = store {
         format!(
@@ -684,7 +690,25 @@ pub(super) fn projection(
         }
     }
     code.push_str("workgroupBarrier();}");
-    if gate {
+    if swiglu {
+        // Both biases follow the full K reduction. Preserve the explicit
+        // sigmoid, then the two multiplies, including their operand order.
+        code.push_str("let gb=gate_bias[j];let ub=up_bias[j];let one=vec4<f32>(1.0);");
+        for r in 0..rows {
+            write!(
+                code,
+                "{{let idx=start+l.y+{}u;
+                if(idx<{m}u){{
+                    let v=z{r}+gb;
+                    let up=y{r}+ub;
+                    let sigmoid=one/(one+exp(-v));
+                    dst[idx*{pitch}u+j]=(v*sigmoid)*up;
+                }}}}",
+                r * th
+            )
+            .unwrap();
+        }
+    } else if gate {
         for r in 0..rows {
             write!(
                 code,

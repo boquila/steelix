@@ -7,6 +7,7 @@ pub(super) enum Store {
     Dense,
     Maximum,
     Compact,
+    SwiGlu,
     PackedInput,
     PackedOutput,
     PackedBoth,
@@ -138,10 +139,33 @@ pub(super) fn fuse(p: &mut Plan, rotated: &mut [(usize, Transform)]) -> Vec<(usi
     let mut steps = Vec::with_capacity(len);
     let mut stores = Vec::new();
     let mut heads = rotated.iter_mut().peekable();
-    while let Some(mut mat) = old.next() {
+    while let Some(first) = old.as_slice().first() {
+        let i = len - old.len();
+        // Keep the two projections in one dispatch. The shared matcher
+        // checks private intermediates, complete matrices and bias order.
+        if let Op::MatMul { m, k, n } = first.op
+            && m >= 64
+            && dense(k, n)
+            && m.div_ceil(32) <= 65_535
+            && n / 64 <= 65_535
+            && let Some(chain) = old.as_slice().get(..7)
+            && heads.peek().is_none_or(|head| head.0 >= i + 7)
+            && let Some([gate_bias, up_bias]) = crate::backend::post::swiglu(chain, &p.slots, &uses)
+            // Preserve independent lossless packing. A full-size binding
+            // could otherwise exceed the device limit for either matrix.
+            && !chain[..2].iter().any(|s|super::bfloat::eligible(s,&p.slots,&uses))
+        {
+            let up = chain[1].src[1];
+            let mut gate = old.next().unwrap();
+            gate.src.extend([up, gate_bias, up_bias]);
+            gate.dst = old.nth(5).unwrap().dst;
+            stores.push((steps.len(), Store::SwiGlu));
+            steps.push(gate);
+            continue;
+        }
+        let mut mat = old.next().unwrap();
         // Neither kind of annotated rotation can be consumed here.
         // Relocate both in their original ascending order.
-        let i = len - old.len() - 1;
         if let Some((index, _)) = heads.next_if(|head| head.0 == i) {
             *index = steps.len();
         }

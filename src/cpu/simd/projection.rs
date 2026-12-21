@@ -1,6 +1,6 @@
 use super::*;
 mod rows;
-pub(in crate::cpu) use rows::{RowMap, gate_pair, retained};
+pub(in crate::cpu) use rows::{RowMap, gate_pair, retained, swiglu};
 
 // The only packed formats have either 16 or 32 storage words per row
 // of a 32-column panel. Check once before specializing the inner loops.

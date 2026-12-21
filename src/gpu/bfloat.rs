@@ -19,7 +19,7 @@ fn exact(slot: &Slot, elements: usize) -> bool {
         && v.iter().fold(0u32, |bits, x| bits | x.to_bits()) & 0xffff == 0
 }
 
-fn eligible(s: &Step, slots: &[Slot], uses: &[usize]) -> bool {
+pub(super) fn eligible(s: &Step, slots: &[Slot], uses: &[usize]) -> bool {
     let Op::MatMul { m, k, n } = s.op else {
         return false;
     };

@@ -1537,6 +1537,102 @@ fn assert_staged_projection(kernel: &super::super::Kernel<'_>) {
 }
 
 #[test]
+fn swiglu_projection_stages_private_panels_and_binds_both_biases() {
+    use super::super::{Kernel, Schedule, bfloat, projection::Store};
+    let (mut p, _) = post::swiglu_plan(67, 384, 320);
+    post::fuse(&mut p);
+    let schedule = Schedule::build(&mut p);
+    assert_eq!(p.steps.len(), 1);
+    assert_eq!(p.steps[0].src, [0, 1, 2, 3, 4]);
+    assert_eq!(p.steps[0].dst, 11);
+    let uses = p.uses();
+    assert!(bfloat::pack(&mut p, &uses).is_empty());
+    p.reuse();
+    let commands = schedule.lower(&p.steps, &mut p.slots);
+    assert_eq!(commands.len(), 1);
+    let cmd = &commands[0];
+    assert!(matches!(cmd.kernel, Kernel::Projection(_, Store::SwiGlu)));
+    assert_eq!(cmd.src.len(), 5);
+    assert!(!cmd.src.contains(&cmd.dst));
+    assert_eq!(cmd.dst, p.outputs[0]);
+    assert_staged_projection(&cmd.kernel);
+}
+
+#[test]
+fn swiglu_preserves_independent_lossless_packing() {
+    use super::super::{bfloat, projection};
+    for compressed in 1..=3 {
+        let (mut plan, _) = post::swiglu_plan(67, 384, 320);
+        for (id, slot) in [1, 2].into_iter().zip(&mut plan.slots[1..3]) {
+            if compressed & id != 0 {
+                slot.initial.as_mut().unwrap().fill(0.5);
+            }
+        }
+        assert!(projection::fuse(&mut plan, &mut []).is_empty());
+        let uses = plan.uses();
+        bfloat::pack(&mut plan, &uses);
+        for (id, slot) in [1, 2].into_iter().zip(&plan.slots[1..3]) {
+            let words = if compressed & id != 0 {
+                384 * 160
+            } else {
+                384 * 320
+            };
+            assert_eq!(slot.size, words);
+        }
+    }
+}
+
+#[test]
+fn swiglu_projection_requires_dense_tiles_and_unclaimed_steps() {
+    use super::super::{heads::Transform, projection};
+    for (m, k, n) in [
+        (63, 384, 320),
+        (67, 352, 320),
+        (67, 400, 320),
+        (67, 384, 304),
+    ] {
+        let (mut p, _) = post::swiglu_plan(m, k, n);
+        assert!(projection::fuse(&mut p, &mut []).is_empty());
+        assert_eq!(p.steps.len(), 7);
+    }
+    let (mut p, _) = post::swiglu_plan(67, 384, 320);
+    let mut annotation = [(6, Transform::Normalized { epsilon: 1e-5 })];
+    assert!(projection::fuse(&mut p, &mut annotation).is_empty());
+    assert_eq!(p.steps.len(), 7);
+    assert_eq!(annotation[0].0, 6);
+}
+
+#[test]
+#[ignore = "requires a WGPU adapter"]
+fn swiglu_projection_matches_unfused_on_wgpu() -> crate::Result<()> {
+    // Uneven row tiles, distinct weights and biases, repeated submissions.
+    let (m, k, n) = (67, 384, 320);
+    let (p, mut x) = post::swiglu_plan(m, k, n);
+    let mut reference = Wgpu.compile(&p)?;
+    let mut fused = Wgpu.compile_imported(ImportedPlan(p))?;
+    let make = || Tensor::from_array(([m, n], vec![f32::NAN; m * n]));
+    let mut expected = [make()?];
+    let mut actual = [make()?];
+    for _ in 0..2 {
+        reference.run(&x, &mut expected)?;
+        fused.run(&x, &mut actual)?;
+        for (i, (&a, &b)) in actual[0]
+            .as_slice()
+            .iter()
+            .zip(expected[0].as_slice())
+            .enumerate()
+        {
+            assert!(
+                (a - b).abs() <= 2e-6 * (1. + b.abs()),
+                "element {i}: {a} versus {b}"
+            );
+        }
+        x.reverse();
+    }
+    Ok(())
+}
+
+#[test]
 fn projection_residual_shaders_validate() {
     for scaled in [false, true] {
         validate_projection_store(projection_residual_plan(scaled));
