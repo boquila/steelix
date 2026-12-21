@@ -31,7 +31,61 @@ class ReportTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.raw = json.loads((DOCS / f"{STEM}.json").read_bytes())
-        cls.trials = [t for model in cls.raw["models"] for t in model["trials"]]
+        cls.trials = [
+            t for model in cls.raw["models"]
+            for t in model["trials"] + model.get("windows_webgpu", {}).get("trials", [])
+        ]
+
+    def test_windows_webgpu_has_its_own_library_and_rotates_through_every_position(self):
+        from benchmark_performance import routes
+
+        default = {}
+        data = {"host": {"ort_webgpu": "Vulkan"}, "windows_webgpu": default}
+        main, stock = {"version": "Vulkan"}, {"version": "Windows"}
+        trials = [routes(data, main, stock, "wgpu", i) for i in range(3)]
+        self.assertEqual(trials[0], [
+            ("steelix", main, None, data), ("ort", main, "vulkan", data),
+            ("ort", stock, "d3d12", default),
+        ])
+        for column in zip(*trials, strict=True):
+            self.assertCountEqual(column, trials[0])
+        for device, windows in [("cpu", stock), ("wgpu", None)]:
+            first, second = [routes(data, main, windows, device, i) for i in (0, 1)]
+            self.assertEqual([x[0] for x in first], ["steelix", "ort"])
+            self.assertEqual(second, first[::-1])
+            self.assertTrue(all(x[1] is main for x in first))
+
+    def test_webgpu_results_stay_separate_in_the_gate_and_come_from_both_libraries(self):
+        import latency_plot
+        from performance_gate import validate_series, valid_checks
+
+        pair = {k: {"samples_per_second": v, "alloc": {}} for k, v in
+                (("steelix", 100), ("ort", 70), ("windows", 120))}
+        self.assertEqual(latency_plot.best_ort_rate(pair), 120)
+        scores = list(matrix([({"model": "sample"}, [("GPU", 1, pair)])]))
+        self.assertEqual([(d, s["samples_per_second"]) for _, d, _, s in scores],
+                         [("GPU", "steelix"), ("D3D12", "ort")])
+
+        if "windows_webgpu" not in self.raw["models"][0]:
+            return
+        data = deepcopy(self.raw)
+        validate_series(data)
+        for model in data["models"]:
+            extra = model["windows_webgpu"]
+            self.assertEqual(len(extra["trials"]), 15)
+            self.assertEqual(len(extra["checks"]), 3)
+            self.assertTrue(valid_checks(model))
+            rows = list(map(trial_row, model["trials"]))
+            groups = summarize(model, rows)
+            self.assertEqual(sum("windows" in pair for _, _, pair in groups), 3)
+            extra["checks"].pop()
+            self.assertFalse(valid_checks(model))
+            extra["trials"][0]["webgpu_api"] = "vulkan"
+            with self.assertRaisesRegex(ValueError, "mixed WebGPU"):
+                summarize(model, rows)
+        data["models"][0].pop("windows_webgpu")
+        with self.assertRaisesRegex(ValueError, "Windows WebGPU"):
+            validate_series(data)
 
     def test_gate_requires_full_catalog_and_matching_binaries(self):
         hub = json.loads((DOCS / "hub-results.json").read_bytes())
@@ -386,7 +440,8 @@ class ReportTests(unittest.TestCase):
         for _, groups in results:
             for _, batch, pair in groups:
                 pair["steelix"]["samples_per_second"] = 10
-                pair["ort"]["samples_per_second"] = batch
+                for name in pair.keys() - {"steelix"}:
+                    pair[name]["samples_per_second"] = batch
         self.assertEqual(set(batch_gains(results, MODELS).values()), {"ort"})
         self.assertIn("ONNX Runtime gained more", document(results))
         for _, _, _, scores in matrix(results):
@@ -454,6 +509,8 @@ class ReportTests(unittest.TestCase):
                     pair["ort"]["backend"] = "WebGPU + CPU" if allowed else "WebGPU"
         api = results[0][0]["host"].get("ort_webgpu")
         provider = f"WebGPU ({api})" if api else "WebGPU"
+        if "windows_webgpu" in results[0][0]:
+            provider = "WebGPU (Vulkan and D3D12)"
         note = f"{provider} + CPU for EmbeddingGemma 300M (B8)."
         self.assertIn(note, document(results))
         self.assertIn("Steelix reads token embeddings on CPU.", document(results))
@@ -767,7 +824,7 @@ class ReportTests(unittest.TestCase):
                     for _, groups in results
                     for device, _, pair in groups
                     if startup or device == ("CPU", "GPU")[column]
-                    for runtime in ("steelix", "ort")
+                    for runtime in pair
                 ]
                 self.assertEqual([bar.get_width() for bar in ax.patches], expected)
                 self.assertTrue(all(bar.get_x() == 0 for bar in ax.patches))
@@ -806,6 +863,14 @@ class ReportTests(unittest.TestCase):
                         ]
                         rates[rt] = median(values)
                         labels.append(f"{min(values):.1f}–{max(values):.1f}")
+                    if backend == "wgpu" and "windows_webgpu" in model:
+                        values = [
+                            batch * len(t["latency_ns"]) * 1e9 / t["elapsed_ns"]
+                            for t in model["windows_webgpu"]["trials"]
+                            if t["mode"] == "timing" and t["batch"] == batch
+                        ]
+                        labels.append(f"{min(values):.1f}–{max(values):.1f}")
+                        rates["ort"] = max(rates["ort"], median(values))
                     labels.append(f"{rates['steelix'] / rates['ort'] - 1:+.1%}")
             self.assertCountEqual(
                 [
@@ -865,18 +930,19 @@ class ReportTests(unittest.TestCase):
                     for label in labels:
                         for device, batch, pair in groups:
                             for rt, row in pair.items():
-                                if metric == "arena" and rt != "ort":
+                                if metric == "arena" and rt == "steelix":
                                     continue
                                 if metric == "memory":
                                     values.append(row[field])
                                 elif metric == "accuracy":
+                                    source = model["windows_webgpu"] if rt == "windows" else model
                                     (outputs,) = [
                                         c["outputs"]
-                                        for c in model["checks"]
+                                        for c in source["checks"]
                                         if c["backend"]
                                         == ("cpu" if device == "CPU" else "wgpu")
                                         and c["batch"] == batch
-                                        and c["runtime"] == rt
+                                        and c["runtime"] == ("ort" if rt == "windows" else rt)
                                     ]
                                     if label:
                                         outputs = [

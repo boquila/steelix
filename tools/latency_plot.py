@@ -1,8 +1,31 @@
 """Compare speed on CPU and WGPU, with one scale per backend pair."""
 
 INK, MUTED = "#172633", "#435568"
-COLORS = {"steelix": "#33DA72", "ort": "#5754A5"}
+COLORS = {"steelix": "#33DA72", "ort": "#5754A5", "windows": "#0A89B3"}
 P95, P99 = "#FFB536", "#203548"
+
+
+def has_windows(results):
+    return any("windows" in pair for _, groups in results for _, _, pair in groups)
+
+
+def best_ort_rate(pair):
+    return max(row["samples_per_second"] for key, row in pair.items() if key != "steelix")
+
+
+def legend_labels(windows):
+    if windows:
+        return {"steelix": "Steelix", "ort": "ORT · CPU or WebGPU/Vulkan", "windows": "ORT · WebGPU/D3D12"}
+    return {"steelix": "Steelix", "ort": "ONNX Runtime"}
+
+
+def geometry(count):
+    """Bar centers and thickness within a single batch."""
+    if count == 3:
+        return (-.28, 0, .28), .22
+    if count == 2:
+        return (-.19, .19), .30
+    return (0,), .56
 
 
 def chart(results, models, path):
@@ -41,6 +64,8 @@ def gpu_backends(results, models):
         note = f"ONNX Runtime allows {baseline} + CPU for {', '.join(hybrid)}."
     if any(d["model"] == "embeddinggemma-300m" for d, _ in results):
         note = (note + " Steelix reads token embeddings on CPU.").strip()
+    if has_windows(results):
+        note = note.replace("WebGPU (Vulkan)", "WebGPU (Vulkan and D3D12)")
     return api, baseline, note
 
 
@@ -51,13 +76,14 @@ def paired(results, models, path, *, throughput, study=None, aggregate=False):
     from matplotlib.transforms import blended_transform_factory
 
     api, baseline, fallback = gpu_backends(results, models)
-    legend = [
-        Patch(color=COLORS[k], label=v)
-        for k, v in (("steelix", "Steelix"), ("ort", "ONNX Runtime"))
-    ]
+    windows = has_windows(results)
+    names = legend_labels(windows)
+    legend = [Patch(color=COLORS[k], label=v) for k, v in names.items()]
     if throughput:
         title = "Steelix vs ONNX Runtime"
         subtitle = "Median inputs per second   ↑   Higher is better    ·    Each item counts once. Lines show trial ranges. Gain is relative to ONNX Runtime."
+        if windows:
+            subtitle = "Inputs per second   ↑   Higher is better    ·    Lines show trial ranges. Gain compares Steelix with the faster ONNX Runtime (ORT) result in each row."
         headings = ("Median", "Range", "Gain")
         columns = (1.32, 1.97, 2.37)
         if study:
@@ -86,7 +112,7 @@ def paired(results, models, path, *, throughput, study=None, aggregate=False):
     rows = sum(device == "CPU" for _, groups in results for device, _, _ in groups)
     # Keep one continuous chart, with the key and units near each set of models.
     breaks = set(range(5, len(results), 5)) if study and not aggregate else set()
-    height = 2.85 + 0.62 * (rows + len(breaks))
+    height = 2.85 + (.87 if windows else .62) * (rows + len(breaks))
     fig, axes = plt.subplots(1, 2, figsize=(14.8, height))
     fig.subplots_adjust(
         left=0.22, right=0.783, top=1 - 1.83 / height, bottom=1 / height, wspace=1.6
@@ -114,7 +140,8 @@ def paired(results, models, path, *, throughput, study=None, aggregate=False):
             ax.set_xticks([.25, .5, .75, 1], [])
         heading = "CPU"
         if device == "GPU":
-            heading = f"{api}\nvs {baseline}" + ("*" if fallback else "")
+            heading = ("Steelix WGPU/Vulkan\nvs ORT WebGPU" if windows else f"{api}\nvs {baseline}")
+            heading += "*" if fallback else ""
         ax.set_title(heading, loc="left", weight="bold", size=12, pad=12, color=INK)
         for x, name in zip(columns, headings, strict=True):
             ax.text(
@@ -194,13 +221,15 @@ def paired(results, models, path, *, throughput, study=None, aggregate=False):
                         color=MUTED,
                         size=10.5,
                     )
-                for runtime, offset in (("steelix", -0.19), ("ort", 0.19)):
+                order = [rt for rt in names if rt in pair]
+                offsets, width = geometry(len(order))
+                for runtime, offset in zip(order, offsets, strict=True):
                     y = pos + offset
                     row = pair[runtime]
                     color = COLORS[runtime]
                     if throughput:
                         rate = row["samples_per_second"]
-                        ax.barh(y, rate / scale, height=0.30, color=color)
+                        ax.barh(y, rate / scale, height=width, color=color)
                         if study:
                             detail = f"{row['median_ms']:.2f}"
                             largest = 1
@@ -217,7 +246,7 @@ def paired(results, models, path, *, throughput, study=None, aggregate=False):
                                 capsize=3,
                                 lw=1,
                             )
-                        change = rate / pair["ort"]["samples_per_second"] - 1
+                        change = rate / best_ort_rate(pair) - 1
                         labels = (
                             f"{rate:.1f}",
                             detail,
@@ -231,7 +260,7 @@ def paired(results, models, path, *, throughput, study=None, aggregate=False):
                         for value, fill in zip(
                             values[1:], (color, P95, P99), strict=True
                         ):
-                            ax.barh(y, (value - left) / scale, left=left / scale, height=0.30, color=fill)
+                            ax.barh(y, (value - left) / scale, left=left / scale, height=width, color=fill)
                             left = value
                         labels = [f"{value:.2f}" for value in values]
                         largest = 1 if study else max(largest, *values)
@@ -253,6 +282,8 @@ def paired(results, models, path, *, throughput, study=None, aggregate=False):
                 pos += 1
         ax.set_xlim(0, largest * 1.03)
         ax.set_ylim(pos - 0.5, -0.5)
+    if windows:
+        note += "   ·   D3D12 = Direct3D 12 (Windows package)"
     if fallback:
         note += f"\n* {fallback}"
     fig.text(0.012, 0.15 / height, note, color=MUTED, size=10.5)

@@ -46,6 +46,25 @@ Use Python 3.11 with Ultralytics 8.4.208, PyTorch 2.11.0, ONNX 1.24.0 and onnxsl
 
 ## Match the graphics API
 
+| Goal | Command from the repository root |
+| --- | --- |
+| Iterate on one model | `python tools/quick.py dinov3-vits16 --backend wgpu` |
+| Compare both runtimes on Vulkan | `python tools/benchmark_performance.py --dawn-vulkan target/ultralytics/dawn/build/webgpu_dawn.dll` |
+| Publish the final README comparison on Windows | Repeat the Vulkan command with `--windows-control` |
+| Redraw without inference | `python tools/benchmark_performance.py --render docs/performance-comparison.json` |
+
+Prepare the [five-model inputs](../../docs/performance-comparison.md#reproduce) first. Use [Dawn](https://dawn.googlesource.com/dawn/+/refs/heads/main/README.md) to run ONNX Runtime WebGPU on either graphics API.
+
+| Plot label | What runs |
+| --- | --- |
+| Steelix WGPU/Vulkan | Steelix with WGPU on Vulkan |
+| ORT WebGPU/Vulkan | ONNX Runtime with the Vulkan build of Dawn |
+| ORT WebGPU/D3D12 | The same executable with packaged Dawn on [Direct3D 12](https://github.com/microsoft/onnxruntime/blob/402979ac1bef89dcd55add41eaa7277c407599eb/onnxruntime/core/providers/webgpu/webgpu_context.h#L177-L189), the default in this Windows package |
+
+**Gain** compares Steelix with the faster ONNX Runtime median throughput for each model and batch. The three graphics paths take turns going first. CPU runs once per runtime in each trial. The audit scores both graphics comparisons separately, including startup, memory, allocations and batching. In the raw JSON, `windows_webgpu` holds the extra trials and output checks. The CSV identifies each WebGPU trial by `webgpu_api`.
+
+### Build Dawn
+
 Use an x64 MSVC developer shell with CMake, Ninja, Git and Jinja2. The Windows ONNX Runtime package uses Dawn with Direct3D 12. The script builds a separate Vulkan DLL from [ONNX Runtime’s pinned Dawn source](https://github.com/microsoft/onnxruntime/blob/402979ac1bef89dcd55add41eaa7277c407599eb/cmake/deps.txt). It leaves the packaged DLL intact.
 
 Use the same library for the [detailed benchmarks](../../docs/performance-comparison.md) and the [BoquilaHub study](../../docs/hub.md) by adding `--dawn-vulkan target/ultralytics/dawn/build/webgpu_dawn.dll` to both benchmark commands.

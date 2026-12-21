@@ -3,6 +3,8 @@
 from dataclasses import dataclass, replace
 from statistics import median
 
+import latency_plot
+
 
 @dataclass(frozen=True)
 class Scaling:
@@ -12,6 +14,13 @@ class Scaling:
     hybrid: bool
     sequential: tuple[str, ...] = ()
     baseline_sequential: tuple[str, ...] = ()
+    windows: float | None = None
+
+    def comparisons(self):
+        yield "CPU", self.cpu
+        yield "GPU", self.wgpu
+        if self.windows is not None:
+            yield "D3D12", (self.wgpu[0], self.windows)
 
 
 def precision(pair):
@@ -22,21 +31,19 @@ def precision(pair):
 
 
 def suite_scaling(results, models, batch):
-    def gain(rates, device):
-        return tuple(
-            rates[device, batch][rt]["samples_per_second"]
-            / rates[device, 1][rt]["samples_per_second"]
-            for rt in ("steelix", "ort")
-        )
+    def gain(rates, device, rt):
+        return (rates[device, batch][rt]["samples_per_second"]
+                / rates[device, 1][rt]["samples_per_second"])
 
     for model, groups in results:
         rates = {(device, batch): pair for device, batch, pair in groups}
 
         yield Scaling(
             models[model["model"]][0],
-            gain(rates, "CPU"),
-            gain(rates, "GPU"),
+            tuple(gain(rates, "CPU", rt) for rt in ("steelix", "ort")),
+            tuple(gain(rates, "GPU", rt) for rt in ("steelix", "ort")),
             any(" + CPU" in rates["GPU", b]["ort"]["backend"] for b in (1, batch)),
+            windows=gain(rates, "GPU", "windows") if "windows" in rates["GPU", batch] else None,
         )
 
 
@@ -117,11 +124,12 @@ def _chart(groups, api, path, *, graphics=None, embeddings=False):
         for batch, rows in groups.items()
     ]
     ink, muted = "#172633", "#435568"
-    colors = ("#33DA72", "#5754A5")
+    windows = any(r.windows is not None for rows in groups.values() for r in rows)
+    names = latency_plot.legend_labels(windows)
     top = 1.77 if study else 1.42
-    height = top + 0.88 + count * (0.5 if study else 0.65)
+    height = top + 0.88 + count * (0.5 if study else .86 if windows else .65)
     fig, axes = plt.subplots(
-        1, len(columns), figsize=(16 if study else 13, height), sharex=True
+        1, len(columns), figsize=(16 if study or windows else 13, height), sharex=True
     )
     fig.subplots_adjust(
         left=0.2 if study else 0.25,
@@ -151,12 +159,12 @@ def _chart(groups, api, path, *, graphics=None, embeddings=False):
     )
     fig.legend(
         handles=[
-            Patch(color=c, label=t)
-            for c, t in zip(colors, ("Steelix", "ONNX Runtime"), strict=True)
+            Patch(color=latency_plot.COLORS[k], label=t)
+            for k, t in names.items()
         ],
         loc="upper right",
         bbox_to_anchor=(0.995, 1),
-        ncol=2,
+        ncol=len(names),
         frameon=False,
         fontsize=11,
     )
@@ -164,6 +172,8 @@ def _chart(groups, api, path, *, graphics=None, embeddings=False):
     for ax, (device, batch, rows) in zip(axes, columns, strict=True):
         baseline = f"WebGPU ({graphics})" if graphics else "WebGPU"
         heading = "CPU" if device == "cpu" else f"{api} vs {baseline}"
+        if windows and device == "wgpu":
+            heading = "Steelix WGPU/Vulkan vs ONNX Runtime WebGPU"
         if study:
             if ax in (axes[0], axes[len(groups)]):
                 fig.text(
@@ -200,17 +210,19 @@ def _chart(groups, api, path, *, graphics=None, embeddings=False):
                 )
             if i and (study or not i % 2):
                 ax.axhline(i - 0.5, color="#d8e0e5", lw=0.8)
-            for value, dy, color in zip(
-                getattr(row, device), (-0.18, 0.18), colors, strict=True
-            ):
+            values = getattr(row, device)
+            if device == "wgpu" and row.windows is not None:
+                values += (row.windows,)
+            offsets, width = latency_plot.geometry(len(values))
+            for value, dy, rt in zip(values, offsets, list(names)[:len(values)], strict=True):
                 y = i + dy
                 if value is None:
                     ax.text(0.02, y, "Unavailable", size=9, va="center", color=muted)
                     continue
                 largest = max(largest, value)
-                ax.barh(y, value, height=0.30, color=color)
-                suffix = " ‡" if device == "wgpu" and dy > 0 and row.hybrid else ""
-                if device in (row.sequential if dy < 0 else row.baseline_sequential):
+                ax.barh(y, value, height=width, color=latency_plot.COLORS[rt])
+                suffix = " ‡" if device == "wgpu" and rt != "steelix" and row.hybrid else ""
+                if device in (row.sequential if rt == "steelix" else row.baseline_sequential):
                     suffix += " †"
                 ax.annotate(
                     f"{value:.{precision(getattr(row, device))}f}×{suffix}",

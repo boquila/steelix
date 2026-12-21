@@ -5,6 +5,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 from datetime import UTC, datetime
 from hashlib import sha256
 from pathlib import Path
@@ -447,7 +448,17 @@ def check(batch, expected, names, *, classification=False, cache=None):
     return checks
 
 
-def measure(model, args, binaries):
+def routes(data, binaries, windows, backend, trial=0):
+    """Rotate all three graphics paths so each goes first once."""
+    api = "vulkan" if backend == "wgpu" and data["host"].get("ort_webgpu") == "Vulkan" else None
+    paths = [(rt, binaries, api if rt == "ort" else None, data) for rt in RUNTIMES]
+    if backend == "wgpu" and windows:
+        paths.append(("ort", windows, "d3d12", data["windows_webgpu"]))
+    start = trial % len(paths)
+    return paths[start:] + paths[:start]
+
+
+def measure(model, args, binaries, windows=None):
     import numpy as np
     import PIL
     from performance_gate import valid_outputs, validate_inputs
@@ -490,18 +501,28 @@ def measure(model, args, binaries):
         "checks": [],
         "trials": [],
     }
+    if windows:
+        libraries = host_identity(windows["ort", "timing"].parent)["libraries"]
+        if (not libraries.get("webgpu_dawn.dll")
+                or libraries["webgpu_dawn.dll"] == host["libraries"]["webgpu_dawn.dll"]):
+            raise ValueError("The packaged and Vulkan Dawn libraries must be separate")
+        for (rt, mode), exe in windows.items():
+            if rt == "ort" and sha256(exe.read_bytes()).hexdigest() != data["binaries"]["ort-" + mode]:
+                raise ValueError("The two WebGPU paths need identical ONNX Runtime executables")
+        data["windows_webgpu"] = dict(libraries=libraries, api="D3D12", checks=[], trials=[])
     for batch in BATCHES:
         for backend in ("cpu", "wgpu"):
-            for runtime in RUNTIMES:
+            for runtime, runners, graphics, result in routes(data, binaries, windows, backend):
                 info, version = launch(
                     model,
-                    binaries[runtime, "timing"],
+                    runners[runtime, "timing"],
                     batch,
                     backend,
                     "timing",
                     1,
                     True,
-                    webgpu=api,
+                    webgpu=graphics,
+                    profile=bool(graphics),
                 )
                 if (
                     runtime == "ort"
@@ -523,15 +544,16 @@ def measure(model, args, binaries):
                     [(c["name"], c["max_abs"], c["outside_tolerance"]) for c in checks],
                     flush=True,
                 )
-                data["checks"].append(
-                    {
-                        "batch": batch,
-                        "backend": backend,
-                        "runtime": runtime,
-                        "cpu_fallback_allowed": info["cpu_fallback_allowed"],
-                        "outputs": checks,
-                    }
+                check_row = dict(
+                    batch=batch, backend=backend, runtime=runtime,
+                    cpu_fallback_allowed=info["cpu_fallback_allowed"], outputs=checks,
                 )
+                if "profile" in info:
+                    from tools.ultralytics.providers import summarize
+                    trace = Path(info["profile"])
+                    check_row.update(summarize(json.loads(trace.read_bytes())))
+                    trace.unlink()
+                result["checks"].append(check_row)
                 if not valid_outputs(model, batch, checks):
                     raise ValueError(f"{model} reference check failed")
     if args.probe:
@@ -544,11 +566,10 @@ def measure(model, args, binaries):
                 ("allocations", 100),
             ]
             for trial, (mode, runs) in enumerate(passes):
-                order = RUNTIMES if trial % 2 == 0 else reversed(RUNTIMES)
-                for runtime in order:
+                for runtime, runners, graphics, result in routes(data, binaries, windows, backend, trial):
                     build_mode = "allocations" if mode == "allocations" else "timing"
                     record, version = launch(
-                        model, binaries[runtime, build_mode], batch, backend, mode, runs, webgpu=api
+                        model, runners[runtime, build_mode], batch, backend, mode, runs, webgpu=graphics
                     )
                     if runtime == "ort" and data["ort_build"] != version:
                         raise ValueError("ORT build changed during the comparison")
@@ -562,13 +583,13 @@ def measure(model, args, binaries):
                         # ASan uses a different heap and is run in its own process.
                         sample, build_id = launch(
                             model,
-                            binaries[runtime, "heap"],
+                            runners[runtime, "heap"],
                             batch,
                             backend,
                             mode,
                             runs,
                             asan=binaries["msvc", "asan"],
-                            webgpu=api,
+                            webgpu=graphics,
                         )
                         if (
                             build_id != version
@@ -591,12 +612,15 @@ def measure(model, args, binaries):
                         mode=mode,
                         trial=trial + 1 if mode == "timing" else 1,
                     )
-                    data["trials"].append(record)
+                    if graphics and backend == "wgpu":
+                        record["webgpu_api"] = graphics
+                    result["trials"].append(record)
                     print(
                         model,
                         batch,
                         backend,
                         runtime,
+                        graphics if backend == "wgpu" else "",
                         mode,
                         round(record["elapsed_ns"] / runs / 1e6, 3),
                         flush=True,
@@ -608,9 +632,14 @@ def measure(model, args, binaries):
 
 
 if __name__ == "__main__":
+    sys.path.insert(0, str(ROOT))
     parser = argparse.ArgumentParser()
     parser.add_argument("--assets", type=Path, default=ASSETS)
     parser.add_argument("--dawn-vulkan", type=Path, help="Windows Vulkan build of webgpu_dawn.dll")
+    parser.add_argument(
+        "--windows-control", action="store_true",
+        help="final report only: include the packaged Direct3D 12 library alongside Vulkan",
+    )
     parser.add_argument("--text", type=Path, default=GEMMA_DIR)
     parser.add_argument("--render", type=Path, help="regenerate from a saved JSON run")
     parser.add_argument("--models", type=Path, default=ROOT / "target/study/models")
@@ -622,7 +651,10 @@ if __name__ == "__main__":
     if args.render:
         result = json.loads(args.render.read_bytes())
     else:
+        if args.windows_control and (not args.dawn_vulkan or os.name != "nt"):
+            parser.error("--windows-control requires Windows and --dawn-vulkan")
         binaries = build(timing_only=args.probe)
+        windows = binaries.copy() if args.windows_control else None
         if args.dawn_vulkan:
             os.environ["WGPU_BACKEND"] = "vulkan"
             folder = vulkan_runners(CACHE / "release", args.dawn_vulkan)
@@ -630,8 +662,8 @@ if __name__ == "__main__":
                 if key[0] in RUNTIMES:
                     binaries[key] = folder / path.name
         result = {
-            "schema": "steelix-inference-comparison-v2",
-            "models": [measure(model, args, binaries) for model in MODELS],
+            "schema": "steelix-inference-comparison-v3" if windows else "steelix-inference-comparison-v2",
+            "models": [measure(model, args, binaries, windows) for model in MODELS],
         }
         if args.probe:
             raise SystemExit(0)
