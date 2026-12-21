@@ -366,7 +366,9 @@ fn uint8_constant_and_invalid_output() -> crate::Result<()> {
         vec![
             byte_cast("k", "direct"),
             node("Identity", &["k"], &["alias"]),
-            node("Reshape", &["alias", "shape"], &["row"]),
+            node("Transpose", &["alias"], &["view"]),
+            node("Cast", &["view"], &["same"]).with_int("to", 7),
+            node("Reshape", &["same", "shape"], &["row"]),
             byte_cast("row", "out"),
         ],
         vec![literal, integers("shape", &[1, 3])],
@@ -730,4 +732,37 @@ fn resize_argmax_observers_and_virtual_extent() -> crate::Result<()> {
         assert_eq!(plan.output_shapes[1], [1, 3, 4, 4]);
     }
     Ok(())
+}
+
+#[test]
+fn reject_lossy_integer_kernels() {
+    let select = model(
+        &[1],
+        vec![
+            node("Cast", &["x"], &["mask"]).with_int("to", 9),
+            node("Where", &["mask", "large", "small"], &["chosen"]),
+            byte_cast("chosen", "out"),
+        ],
+        vec![integers("large", &[16_777_217]), integers("small", &[2])],
+        &["out"],
+    );
+    assert!(crate::import::load(&select, None).is_err());
+
+    let mut resize = node("Resize", &["int", "", "scales"], &["larger"]);
+    resize.attrs.push(Attr {
+        name: "mode".into(),
+        s: b"linear".to_vec(),
+        ..Default::default()
+    });
+    let graph = model(
+        &[1, 2, 1, 2],
+        vec![
+            node("Cast", &["x"], &["int"]).with_int("to", 6),
+            resize,
+            node("ArgMax", &["larger"], &["out"]).with_int("axis", 1),
+        ],
+        vec![floats("scales", &[4], &[1., 1., 1., 2.])],
+        &["out"],
+    );
+    assert!(crate::import::load(&graph, None).is_err());
 }

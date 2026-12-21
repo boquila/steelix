@@ -751,6 +751,10 @@ impl Builder {
                 let x = self.nhwc(x)?;
                 let input = channels_last(&x.shape)?;
                 let linear = n.string("mode", b"nearest") == b"linear";
+                ensure!(
+                    !linear || !self.integral.contains(n.arg(0)?),
+                    "linear Resize requires a floating-point input"
+                );
                 let transform = n.string("coordinate_transformation_mode", b"half_pixel");
                 ensure!(
                     n.attr("axes").is_none()
@@ -765,8 +769,16 @@ impl Builder {
                 let [b, h, w, c] = input;
                 let [oh, ow] = if let Some(key) = n.input.get(3).filter(|k| !k.is_empty()) {
                     let dst = dims(self.integers(key)?)?;
+                    // Opset 11 exports can name a zero-length scales
+                    // initializer when the output size is explicit.
+                    let scales = &n.input[2];
+                    let no_scales = scales.is_empty()
+                        || !self.integral.contains(scales)
+                            && self.get(scales).is_ok_and(|s| {
+                                s.shape == [0] && self.static_data(s.id).is_ok_and(<[_]>::is_empty)
+                            });
                     ensure!(
-                        n.input[2].is_empty()
+                        no_scales
                             && dst.len() == 4
                             && (dst[0] == b
                                 || dst[0] == 1
@@ -1476,14 +1488,17 @@ impl Builder {
                           window: usize,
                           step: usize|
              -> Result<usize> {
-                let span = (dim + before + after)
+                // With ceil mode even the first window can be partial.
+                let round = if ceil == 1 { step - 1 } else { 0 };
+                let span = (dim + before + after + round)
                     .checked_sub(window)
                     .context("kernel too large")?;
+                let count = span / step + 1;
+                // Ignore a last window that starts entirely in the padding.
                 Ok(if ceil == 1 {
-                    // Ignore a last window that starts entirely in the padding.
-                    (span.div_ceil(step) + 1).min((dim + before).div_ceil(step))
+                    count.min((dim + before).div_ceil(step))
                 } else {
-                    span / step + 1
+                    count
                 })
             };
             (

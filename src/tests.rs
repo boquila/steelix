@@ -646,6 +646,65 @@ fn spatial_zero_padding_combines_with_existing_conv_padding() {
 }
 
 #[test]
+fn ceil_pool_keeps_a_partial_first_window() -> crate::Result<()> {
+    let mut pool = node("MaxPool", &["x"], &["out"]).with_int("ceil_mode", 1);
+    for name in ["strides", "kernel_shape"] {
+        pool.attrs.push(Attr {
+            name: name.into(),
+            ints: vec![2, 2],
+            ..Default::default()
+        });
+    }
+    let bytes = model(&[1, 1, 1, 1], vec![pool], vec![], &["out"]);
+    let mut session = Session::builder().commit_from_memory(&bytes)?;
+    let out = session.run(inputs![TensorRef::from_slice([1, 1, 1, 1], &[-3.])?])?;
+    assert_eq!(out[0].shape(), [1, 1, 1, 1]);
+    assert_eq!(out[0].as_slice(), [-3.]);
+    Ok(())
+}
+
+#[test]
+fn explicit_pad_precedes_automatic_convolution_padding() -> crate::Result<()> {
+    for (mode, shape, expected) in [
+        ("VALID", [2, 2], vec![3., 2., 10., 6.]),
+        (
+            "SAME_UPPER",
+            [3, 3],
+            vec![3., 2., 0., 10., 6., 0., 7., 4., 0.],
+        ),
+        (
+            "SAME_LOWER",
+            [3, 3],
+            vec![0., 0., 0., 1., 3., 2., 4., 10., 6.],
+        ),
+    ] {
+        let mut conv = node("Conv", &["padded", "w"], &["out"]);
+        conv.attrs.push(Attr {
+            name: "auto_pad".into(),
+            s: mode.as_bytes().to_vec(),
+            ..Default::default()
+        });
+        let graph = model(
+            &[1, 1, 2, 2],
+            vec![node("Pad", &["x", "pads"], &["padded"]), conv],
+            vec![
+                integers("pads", &[0, 0, 1, 0, 0, 0, 0, 1]),
+                floats("w", &[1, 1, 2, 2], &[1.; 4]),
+            ],
+            &["out"],
+        );
+        let mut session = Session::builder().commit_from_memory(&graph)?;
+        let out = session.run(inputs![TensorRef::from_slice(
+            [1, 1, 2, 2],
+            &[1., 2., 3., 4.]
+        )?])?;
+        assert_eq!(&out[0].shape()[2..], shape);
+        assert_eq!(out[0].as_slice(), expected);
+    }
+    Ok(())
+}
+
+#[test]
 fn padded_channels_keep_each_images_rows() {
     use crate::backend::Op;
     let graph = model(

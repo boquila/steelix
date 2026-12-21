@@ -105,3 +105,38 @@ fn legacy_rejects_mixed_signatures() {
         invalid(node(op, &["x"], &["out"]), 7);
     }
 }
+
+#[test]
+fn resize_by_size_with_named_empty_scales() -> crate::Result<()> {
+    for version in [11, 12, 19] {
+        let graph = |scales| {
+            let mut resize = node("Resize", &["x", "roi", "scales", "sizes"], &["out"]);
+            resize.attrs.push(Attr {
+                name: "mode".into(),
+                s: b"linear".to_vec(),
+                ..Default::default()
+            });
+            versioned(
+                &model(
+                    &[1, 1, 1, 2],
+                    vec![resize],
+                    vec![
+                        floats("roi", &[0], &[]),
+                        scales,
+                        integers("sizes", &[1, 1, 1, 4]),
+                    ],
+                    &["out"],
+                ),
+                version,
+            )
+        };
+        let mut session =
+            Session::builder().commit_from_memory(&graph(floats("scales", &[0], &[])))?;
+        let out = session.run(inputs![TensorRef::from_slice([1, 1, 1, 2], &[0., 4.])?])?;
+        assert_eq!(out[0].as_slice(), [0., 1., 3., 4.]);
+        for bad in [floats("scales", &[4], &[1.; 4]), integers("scales", &[])] {
+            assert!(crate::import::load(&graph(bad), None).is_err());
+        }
+    }
+    Ok(())
+}

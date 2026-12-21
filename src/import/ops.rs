@@ -181,13 +181,11 @@ impl Builder {
                     && let Some(d) = self.values.get(key)
                     && let Some(v) = &self.plan.slots[d.id].initial
                 {
-                    // A reshape or identity shares its input slot. Keep the
-                    // original integer bits even when FP32 rounded the value.
-                    let values = if matches!(
-                        n.op.as_str(),
-                        "Identity" | "Reshape" | "Flatten" | "Squeeze" | "Unsqueeze"
-                    ) && let Some(input) = n.input.first()
+                    // A view can change the shape without touching storage.
+                    // Keep the original integers even when FP32 rounded them.
+                    let values = if let Some(input) = n.input.first()
                         && let Some(src) = self.ints.get(input)
+                        && src.len() == v.len()
                         && self.values.get(input).is_some_and(|x| x.id == d.id)
                     {
                         src.clone()
@@ -556,6 +554,14 @@ impl Builder {
             "Tile" | "Expand" | "Pad" => return self.reindex(n, x),
             "Where" => {
                 ensure!(n.input.len() == 3, "expected three operands");
+                ensure!(
+                    n.input[1..]
+                        .iter()
+                        .filter_map(|s| self.ints.get(s))
+                        .flatten()
+                        .all(|&v| v as f32 as i128 == i128::from(v)),
+                    "Where integer operand exceeds FP32 precision"
+                );
                 let y = self.standard(self.get(n.arg(1)?)?)?;
                 let z = self.standard(self.get(n.arg(2)?)?)?;
                 let (shape, strides) = broadcast(self, [&x, &y, &z])?;
@@ -748,6 +754,7 @@ impl Builder {
 
     pub(super) fn padded_conv(&self, pad: &Node, conv: &Node) -> Option<Node> {
         if conv.op != "Conv"
+            || conv.string("auto_pad", b"NOTSET") != b"NOTSET"
             || conv.input.first() != pad.output.first()
             || pad.input.len() > 3
             || pad.string("mode", b"constant") != b"constant"
