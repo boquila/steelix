@@ -15,16 +15,17 @@ fn transform([a, b, c]: [f32; 3]) -> [f32; 4] {
     [a, ((a + c) + b) * 0.5, ((a + c) - b) * 0.5, c]
 }
 
-fn pack_filter(k: usize, n: usize, weights: &[f32]) -> Option<Vec<f32>> {
+fn pack_filter<const CHECK: bool>(k: usize, n: usize, weights: &[f32]) -> Option<Vec<f32>> {
     if weights.len() != 9 * k * n {
         return None;
     }
     // A center tap is halved in each dimension and scaled by 2^-14.
     // Avoid losing a tiny nonzero coefficient on devices that flush
     // subnormal values, even if a large input would amplify it later.
-    if weights
-        .iter()
-        .any(|w| *w != 0. && w.abs() < 65_536. * f32::MIN_POSITIVE)
+    if CHECK
+        && weights
+            .iter()
+            .any(|w| *w != 0. && w.abs() < 65_536. * f32::MIN_POSITIVE)
     {
         return None;
     }
@@ -48,7 +49,7 @@ fn pack_filter(k: usize, n: usize, weights: &[f32]) -> Option<Vec<f32>> {
                         for (y, v) in col.into_iter().enumerate() {
                             // Scale by a power of two to leave room for both
                             // the dot product and the inverse transform.
-                            if v != 0. && v.abs() < 16_384. * f32::MIN_POSITIVE {
+                            if CHECK && v != 0. && v.abs() < 16_384. * f32::MIN_POSITIVE {
                                 return false;
                             }
                             dst[((y * 4 + x) * INPUTS + i) * OUTPUTS + j] = v / 16_384.;
@@ -63,7 +64,7 @@ fn pack_filter(k: usize, n: usize, weights: &[f32]) -> Option<Vec<f32>> {
     // bound keeps every intermediate below 9/16 of the FP32 maximum
     // for finite inputs. Restore the factor of 4×16384 at the output.
     let limit = 1. / (16 * k) as f32;
-    (valid && dst.iter().all(|v| v.abs() <= limit)).then_some(dst)
+    (valid && (!CHECK || dst.iter().all(|v| v.abs() <= limit))).then_some(dst)
 }
 
 fn eligible(c: Conv) -> bool {
@@ -127,7 +128,7 @@ pub(super) fn prepare(p: &mut Plan, uses: &[usize]) -> Vec<usize> {
                 continue;
             }
             if !ordinary(k, data) {
-                let Some(packed) = pack_filter(k, n, data) else {
+                let Some(packed) = checked_filter([k, n], data) else {
                     continue;
                 };
                 p.slots[id] = Slot {
@@ -160,8 +161,16 @@ pub(super) fn finish(p: &mut Plan, selected: &[usize]) -> crate::Result<()> {
     Ok(())
 }
 
+pub(super) fn checked_filter([k, n]: [usize; 2], weights: &[f32]) -> Option<Vec<f32>> {
+    pack_filter::<true>(k, n, weights)
+}
+
+// Only raw filters that passed ordinary() in prepare() reach upload.
+// Their input and output bounds have already been established.
 pub(super) fn expand([k, n]: [usize; 2], weights: &[f32]) -> crate::Result<Vec<f32>> {
-    pack_filter(k, n, weights).ok_or_else(|| anyhow::anyhow!("invalid deferred convolution filter"))
+    debug_assert!(ordinary(k, weights));
+    pack_filter::<false>(k, n, weights)
+        .ok_or_else(|| anyhow::anyhow!("invalid deferred convolution filter"))
 }
 
 pub(super) fn bind(cmd: &mut Command<'_>) {

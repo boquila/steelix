@@ -882,11 +882,21 @@ fn deferred_filters_reserve_full_bindings_and_survive_portable_fallback() -> Res
     let mut x = vec![-0.; raw];
     x[0] = f32::from_bits((127 - 80) << 23);
     x[n] = -x[0].next_up();
+    // A one-ULP difference at the lower bound survives both transforms.
+    x[n + 1] = x[0];
+    x[4 * n + 1] = -x[0].next_up();
     x[4 * n + 3] = 8.;
+    for tap in 0..9 {
+        x[tap * n + 7] = -8.;
+    }
     let mut y = vec![0.; raw];
     y[0] = 9.;
-    let expected = winograd::expand([32, 32], &x)?;
-    let eager = winograd::expand([32, 32], &y)?;
+    let expected = winograd::checked_filter([32, 32], &x).unwrap();
+    assert_eq!(
+        expected[5 * 16 * 32 + 1],
+        -f32::from_bits((127 - 119) << 23)
+    );
+    let eager = winograd::checked_filter([32, 32], &y).unwrap();
     let mut p = Plan {
         slots: vec![
             slot(image),
