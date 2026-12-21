@@ -168,3 +168,48 @@ fn short_matrix(m: usize, k: usize, n: usize, len: usize) -> (String, [u32; 2]) 
     code.push_str("if(lane<4u){dst[g.x*4u+lane]=partial[lane*64u];}}");
     (code, [(len / 16) as u32, 1])
 }
+
+// Short projections use a 256-way tree for long rows and a serial fused
+// multiply-add for short rows. Apply the bias only after the final sum.
+pub(super) fn activated(m: usize, k: usize, n: usize, kind: Activation) -> (String, [u32; 2]) {
+    let mut code = String::from(
+        "
+        @group(0) @binding(0) var<storage, read> a:array<f32>;
+        @group(0) @binding(1) var<storage, read> b:array<f32>;
+        @group(0) @binding(2) var<storage, read> bias:array<f32>;
+        @group(0) @binding(3) var<storage, read_write> dst:array<f32>;",
+    );
+    let len = m * n;
+    let grid = if k >= 128 {
+        write!(
+            code,
+            "
+        var<workgroup> partial:array<f32,256>;
+        @compute @workgroup_size(256)
+        fn main(@builtin(workgroup_id) g:vec3<u32>, @builtin(local_invocation_index) lane:u32){{
+            let i=g.x;let row=i/{n}u;let col=i%{n}u;var acc=0.0;
+            for(var j=lane;j<{k}u;j+=256u){{acc=fma(a[row*{k}u+j],b[j*{n}u+col],acc);}}
+            partial[lane]=acc;"
+        )
+        .unwrap();
+        code.push_str(&fold(256, 1, "partial", false));
+        code.push_str("if(lane!=0u){return;}var v=partial[0]+bias[col];");
+        [len as u32, 1]
+    } else {
+        write!(
+            code,
+            "
+        @compute @workgroup_size(128)
+        fn main(@builtin(global_invocation_id) g:vec3<u32>){{
+            let i=g.x;if(i>={len}u){{return;}}
+            let row=i/{n}u;let col=i%{n}u;var acc=0.0;
+            for(var j=0u;j<{k}u;j++){{acc=fma(a[row*{k}u+j],b[j*{n}u+col],acc);}}
+            var v=acc+bias[col];"
+        )
+        .unwrap();
+        [len.div_ceil(128) as u32, 1]
+    };
+    activate(&mut code, "v", "f32", kind);
+    code.push_str("dst[i]=v;}");
+    (code, grid)
+}

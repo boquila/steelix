@@ -163,30 +163,62 @@ struct Runner {
     steps: Vec<Dispatch>,
 }
 
-// Fold a following pointwise activation before reuse, when each slot
-// identifies a distinct value. Keep visible and shared convolutions intact.
-fn fuse_activations(p: &mut Plan) {
-    if !p
-        .steps
-        .iter()
-        .any(|s| matches!(s.op, Op::Unary(Activation::Relu | Activation::Sigmoid)))
-    {
+// When every slot still identifies a distinct value, fold a private
+// convolution's activation or a private sum's final division into its store.
+fn fuse_stores(p: &mut Plan) {
+    if !p.steps.iter().any(|s| {
+        matches!(
+            s.op,
+            Op::Unary(Activation::Relu | Activation::Sigmoid)
+                | Op::Reduce {
+                    kind: Reduction::Sum,
+                    ..
+                }
+        )
+    }) {
         return;
     }
     let uses = p.uses();
     let mut steps = Vec::<Step>::with_capacity(p.steps.len());
     for step in std::mem::take(&mut p.steps) {
-        if let Op::Unary(kind @ (Activation::Relu | Activation::Sigmoid)) = step.op
-            && let Some(last) = steps.last_mut()
-            && let Op::Conv(c) = &mut last.op
-            && matches!(c.activation, Activation::Identity)
-            && step.src == [last.dst]
+        if let Some(last) = steps.last_mut()
             && last.len == step.len
             && uses[last.dst] == 1
+            && step.src.first() == Some(&last.dst)
         {
-            c.activation = kind;
-            last.dst = step.dst;
-            continue;
+            match (&mut last.op, &step.op) {
+                (Op::Conv(c), Op::Unary(kind @ (Activation::Relu | Activation::Sigmoid)))
+                    if step.src.len() == 1 && matches!(c.activation, Activation::Identity) =>
+                {
+                    c.activation = *kind;
+                    last.dst = step.dst;
+                    continue;
+                }
+                // Match the parallel reduction in shader::reduction. Its
+                // mean divides after exactly the same tree of additions.
+                (
+                    Op::Reduce { kind, width, .. },
+                    Op::Binary {
+                        kind: Binary::Div,
+                        shape,
+                        a,
+                        b,
+                    },
+                ) if matches!(kind, Reduction::Sum)
+                    && *width >= 256
+                    && last.len <= 65_535
+                    && step.src.len() == 2
+                    && p.slots[step.src[1]].initial.as_deref() == Some(&[*width as f32])
+                    && crate::backend::attention::contiguous(shape, a, 1)
+                    && b.len() == shape.len()
+                    && b.iter().all(|&s| s == 0) =>
+                {
+                    *kind = Reduction::Mean;
+                    last.dst = step.dst;
+                    continue;
+                }
+                _ => {}
+            }
         }
         steps.push(step);
     }
@@ -228,7 +260,7 @@ impl Wgpu {
         rotary::fuse(&mut plan.0);
         crate::backend::attention::fuse(&mut plan.0);
         crate::backend::attention::fuse_transposed(&mut plan.0);
-        fuse_activations(&mut plan.0);
+        fuse_stores(&mut plan.0);
         gate::fuse(&mut plan.0);
         crate::backend::post::fuse(&mut plan.0);
         let mut schedule = Schedule::build(&mut plan.0);

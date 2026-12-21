@@ -1,6 +1,6 @@
 //! WGPU stores for dense projections. Work on logical values before reuse.
 use super::heads::Transform;
-use crate::backend::{Binary, Map, Op, Plan, Slot, Step, attention::contiguous};
+use crate::backend::{Activation, Binary, Map, Op, Plan, Slot, Step, attention::contiguous};
 
 #[derive(Clone, Copy)]
 pub(super) enum Store {
@@ -8,6 +8,7 @@ pub(super) enum Store {
     Maximum,
     Compact,
     SwiGlu,
+    Activated(Activation),
     PackedInput,
     PackedOutput,
     PackedBoth,
@@ -129,6 +130,42 @@ fn fold(mat: &mut Step, rest: &[Step], slots: &[Slot], uses: &[usize]) -> Option
     Some(Store::Bias { first })
 }
 
+// Keep the reduction order of the unfused shader. Long rows need one
+// workgroup per output. Short rows use one invocation per output.
+fn activated(steps: &[Step], slots: &[Slot], uses: &[usize]) -> Option<(usize, Activation)> {
+    let [mat, add, act, ..] = steps else {
+        return None;
+    };
+    let Op::MatMul { m, k, n } = mat.op else {
+        return None;
+    };
+    let [x, w] = mat.src[..] else {
+        return None;
+    };
+    let Op::Unary(kind) = act.op else {
+        return None;
+    };
+    if !(1..=16).contains(&m)
+        || n == 0
+        || k == 0
+        || mat.len > 65_535
+        || (k >= 128 && n > 512)
+        || uses[mat.dst] != 1
+        || uses[add.dst] != 1
+        || act.src != [add.dst]
+        || act.len != mat.len
+        || mat.len != add.len
+        || mat.len != m.checked_mul(n)?
+        || slots[w].size != k.checked_mul(n)?
+        || slots[x].size != m.checked_mul(k)?
+        || slots[w].initial.is_none()
+    {
+        return None;
+    }
+    let (b, first) = bias(mat, add, n)?;
+    (!first && slots[b].size == n && slots[b].initial.is_some()).then_some((b, kind))
+}
+
 pub(super) fn fuse(p: &mut Plan, transforms: &mut [(usize, Transform)]) -> Vec<(usize, Store)> {
     if !p.steps.iter().any(|s| matches!(s.op, Op::MatMul { .. })) {
         return Vec::new();
@@ -141,6 +178,16 @@ pub(super) fn fuse(p: &mut Plan, transforms: &mut [(usize, Transform)]) -> Vec<(
     let mut heads = transforms.iter_mut().peekable();
     while let Some(first) = old.as_slice().first() {
         let i = len - old.len();
+        if heads.peek().is_none_or(|head| head.0 >= i + 3)
+            && let Some((b, act)) = activated(old.as_slice(), &p.slots, &uses)
+        {
+            let mut mat = old.next().unwrap();
+            mat.src.push(b);
+            mat.dst = old.nth(1).unwrap().dst;
+            stores.push((steps.len(), Store::Activated(act)));
+            steps.push(mat);
+            continue;
+        }
         // Keep the two projections in one dispatch. The shared matcher
         // checks private intermediates, complete matrices and bias order.
         if let Op::MatMul { m, k, n } = first.op

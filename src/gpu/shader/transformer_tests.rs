@@ -50,7 +50,7 @@ fn activation_fusion_preserves_visible_and_shared_convolutions() {
         ],
     };
     let mut single = plan.clone();
-    super::super::fuse_activations(&mut single);
+    super::super::fuse_stores(&mut single);
     assert_eq!(single.steps.len(), 1);
     assert_eq!(single.steps[0].dst, 4);
     assert!(matches!(
@@ -63,7 +63,7 @@ fn activation_fusion_preserves_visible_and_shared_convolutions() {
     let mut visible = plan.clone();
     visible.outputs.push(3);
     visible.output_shapes.push(vec![1]);
-    super::super::fuse_activations(&mut visible);
+    super::super::fuse_stores(&mut visible);
     assert_eq!(visible.steps.len(), 2);
     let mut shared = plan;
     shared.slots.push(Slot {
@@ -76,7 +76,7 @@ fn activation_fusion_preserves_visible_and_shared_convolutions() {
         dst: 5,
         len: 1,
     });
-    super::super::fuse_activations(&mut shared);
+    super::super::fuse_stores(&mut shared);
     assert_eq!(shared.steps.len(), 3);
 }
 
@@ -2745,4 +2745,198 @@ fn short_matrices_preserve_batches_tails_and_cancellation_on_wgpu() {
         &[&x, &vec![1.; 256 * 64]],
         &[1.; 64],
     );
+}
+
+fn short_activation(m: usize, k: usize, n: usize, activation: Activation) -> Plan {
+    let len = m * n;
+    let mut slots = [m * k, k * n, len, n, len, len].map(|size| Slot {
+        size,
+        initial: None,
+    });
+    let bias = [-90.0f32, -1.00001, -1., -0.99999, 0., 1., 90.];
+    slots[1].initial = Some((0..k * n).map(|i| 1. + (i % n % 3) as f32).collect());
+    slots[3].initial = Some(bias.into_iter().cycle().take(n).collect());
+    Plan {
+        input: 0,
+        input_shape: vec![m, k],
+        outputs: vec![5],
+        output_shapes: vec![vec![m, n]],
+        slots: slots.into(),
+        steps: vec![
+            Step {
+                op: Op::MatMul { m, k, n },
+                src: vec![0, 1],
+                dst: 2,
+                len,
+            },
+            Step {
+                op: Op::Binary {
+                    kind: Binary::Add,
+                    shape: vec![m, n],
+                    a: vec![n, 1],
+                    b: vec![0, 1],
+                },
+                src: vec![2, 3],
+                dst: 4,
+                len,
+            },
+            Step {
+                op: Op::Unary(activation),
+                src: vec![4],
+                dst: 5,
+                len,
+            },
+        ],
+    }
+}
+
+fn sum_then_divide(width: usize, inner: usize) -> Plan {
+    let mut slots = [width * inner, inner, 1, inner].map(|size| Slot {
+        size,
+        initial: None,
+    });
+    slots[2].initial = Some(vec![width as f32]);
+    Plan {
+        input: 0,
+        input_shape: vec![width, inner],
+        outputs: vec![3],
+        output_shapes: vec![vec![inner]],
+        slots: slots.into(),
+        steps: vec![
+            Step {
+                op: Op::Reduce {
+                    kind: Reduction::Sum,
+                    width,
+                    inner,
+                },
+                src: vec![0],
+                dst: 1,
+                len: inner,
+            },
+            Step {
+                op: Op::Binary {
+                    kind: Binary::Div,
+                    shape: vec![inner],
+                    a: vec![1],
+                    b: vec![0],
+                },
+                src: vec![1, 2],
+                dst: 3,
+                len: inner,
+            },
+        ],
+    }
+}
+
+#[test]
+fn short_activation_and_mean_grids_validate_after_reuse() {
+    use super::super::Schedule;
+    use wgpu::naga::{front::wgsl, valid};
+    let check = |mut p: Plan, groups: u32| {
+        super::super::fuse_stores(&mut p);
+        let schedule = Schedule::build(&mut p);
+        p.reuse();
+        let commands = schedule.lower(&p.steps, &mut p.slots);
+        assert_eq!(commands.len(), 1);
+        let c = &commands[0];
+        assert!(!c.src.contains(&c.dst));
+        assert_eq!(c.dst, p.outputs[0]);
+        let (source, grid) = c.kernel.generate();
+        assert_eq!(grid, [groups, 1]);
+        let module =
+            wgsl::parse_str(&source).unwrap_or_else(|e| panic!("{}", e.emit_to_string(&source)));
+        valid::Validator::new(valid::ValidationFlags::all(), valid::Capabilities::empty())
+            .validate(&module)
+            .unwrap();
+    };
+    check(short_activation(1, 1, 1, Activation::Identity), 1);
+    check(short_activation(3, 127, 43, Activation::Silu), 2);
+    check(short_activation(1, 1, 65535, Activation::Relu), 512);
+    check(short_activation(16, 128, 512, Activation::Sigmoid), 8192);
+    check(short_activation(5, 259, 65, Activation::Relu), 325);
+    check(sum_then_divide(256, 7), 7);
+    check(sum_then_divide(259, 256), 64);
+}
+
+#[test]
+fn short_activation_and_mean_require_exact_private_edges() {
+    use super::super::projection;
+    for (m, k, n) in [(17, 127, 16), (2, 128, 513), (16, 1, 4096)] {
+        let mut p = short_activation(m, k, n, Activation::Relu);
+        assert!(projection::fuse(&mut p, &mut []).is_empty());
+    }
+    for case in 0..6 {
+        let mut p = short_activation(3, 127, 7, Activation::Silu);
+        match case {
+            0 => p.outputs.push(2),
+            1 => p.outputs.push(4),
+            2 => p.slots[3].initial = None,
+            3 => p.slots[1].initial = None,
+            4 => {
+                p.steps[1].src.reverse();
+                if let Op::Binary { a, b, .. } = &mut p.steps[1].op {
+                    std::mem::swap(a, b);
+                }
+            }
+            _ => p.steps[0].op = Op::MatMul { m: 1, k: 127, n: 7 },
+        }
+        assert!(projection::fuse(&mut p, &mut []).is_empty());
+        assert_eq!(p.steps.len(), 3);
+    }
+    for case in 0..5 {
+        let mut p = sum_then_divide(257, 3);
+        match case {
+            0 => p = sum_then_divide(255, 3),
+            1 => p = sum_then_divide(256, 65536),
+            2 => p.outputs.push(1),
+            3 => p.slots[2].initial = Some(vec![256.]),
+            _ => p.steps[1].src.reverse(),
+        }
+        super::super::fuse_stores(&mut p);
+        assert_eq!(p.steps.len(), 2);
+    }
+}
+
+#[test]
+#[ignore = "requires a WGPU adapter"]
+fn short_activation_and_mean_match_unfused_on_wgpu() -> crate::Result<()> {
+    for p in [
+        short_activation(3, 127, 17, Activation::Relu),
+        short_activation(1, 128, 17, Activation::Sigmoid),
+        short_activation(5, 259, 64, Activation::Silu),
+        sum_then_divide(259, 256),
+    ] {
+        let mut x = vec![0.; p.slots[0].size];
+        let (width, stride) = match p.steps[0].op {
+            Op::MatMul { k, .. } => (k, 1),
+            Op::Reduce { width, inner, .. } => (width, inner),
+            _ => unreachable!(),
+        };
+        // The long tree pairs lanes 0 and 128 before lane 64. Adding the
+        // bias before the tree would round it away on the first row.
+        x[0] = 1.;
+        if width >= 256 {
+            x[0] = 33_554_432.;
+            x[64 * stride] = 1.;
+            x[128 * stride] = -33_554_432.;
+        }
+        if x.len() > width {
+            *x.last_mut().unwrap() = -2.;
+        }
+        let shape = &p.output_shapes[0];
+        let make = || Tensor::from_array((shape.clone(), vec![f32::NAN; shape.iter().product()]));
+        let mut actual = [make()?];
+        let mut expected = [make()?];
+        let mut reference = Wgpu.compile(&p)?;
+        let mut fused = Wgpu.compile_imported(ImportedPlan(p))?;
+        for _ in 0..2 {
+            reference.run(&x, &mut expected)?;
+            fused.run(&x, &mut actual)?;
+            for (&a, &b) in actual[0].as_slice().iter().zip(expected[0].as_slice()) {
+                assert!((a - b).abs() <= 2e-6 * (1. + b.abs()), "{a} versus {b}");
+            }
+            x.reverse();
+        }
+    }
+    Ok(())
 }

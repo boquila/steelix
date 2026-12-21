@@ -532,6 +532,7 @@ pub(super) fn projection(
         (weight, "", "")
     };
     let (map, output) = match store {
+        Store::Activated(kind) => return Some(super::reduction::activated(m, k, n, kind)),
         Store::SwiGlu => (
             "@group(0) @binding(3) var<storage,read> gate_bias:array<vec4<f32>>;
              @group(0) @binding(4) var<storage,read> up_bias:array<vec4<f32>>;",
