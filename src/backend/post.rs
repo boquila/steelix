@@ -29,7 +29,7 @@ fn chain(steps: &[Step], uses: &[usize]) -> Option<(Step, usize)> {
     if width == 0 || !width.is_multiple_of(16) || uses[add.dst] != 1 {
         return None;
     }
-    let bias = other(mat, add, width, Operand::Bias)?;
+    let (bias, _) = row_bias(mat, add, width)?;
     if let Op::Map(kind @ (Map::Gelu | Map::ErfGelu)) = next.op {
         return (next.src == [add.dst] && next.len == add.len).then(|| {
             (
@@ -80,12 +80,24 @@ enum Operand {
     Residual,
 }
 
+// A complete matrix plus one row, preserving the original operand order.
+pub(crate) fn row_bias(mat: &Step, add: &Step, width: usize) -> Option<(usize, bool)> {
+    let bias = other(mat, add, width, Operand::Bias)?;
+    Some((bias, add.src[0] == bias))
+}
+
 // Only the bias and scale may broadcast, both along the last axis.
 fn other(prev: &Step, step: &Step, width: usize, operand: Operand) -> Option<usize> {
     let Op::Binary { kind, shape, a, b } = &step.op else {
         return None;
     };
-    if step.len != prev.len || shape.last() != Some(&width) {
+    if step.src.len() != 2
+        || step.len != prev.len
+        || shape.last() != Some(&width)
+        || shape.len() != a.len()
+        || shape.len() != b.len()
+        || shape.iter().try_fold(1usize, |x, &d| x.checked_mul(d))? != step.len
+    {
         return None;
     }
     let i = step.src.iter().position(|&id| id == prev.dst)?;

@@ -1,6 +1,6 @@
 //! WGPU stores for dense projections. Work on logical values before reuse.
 use super::heads::Transform;
-use crate::backend::{Activation, Binary, Map, Op, Plan, Slot, Step, attention::contiguous};
+use crate::backend::{Activation, Map, Op, Plan, Slot, Step, post::row_bias};
 
 #[derive(Clone, Copy)]
 pub(super) enum Store {
@@ -40,34 +40,6 @@ pub(super) fn swizzled(n: usize) -> bool {
 
 pub(super) fn dense(k: usize, n: usize) -> bool {
     k >= 384 && n >= 256 && k.is_multiple_of(32) && n.is_multiple_of(64)
-}
-
-// A contiguous matrix plus one row of bias in either operand order.
-fn bias(mat: &Step, add: &Step, n: usize) -> Option<(usize, bool)> {
-    let Op::Binary {
-        kind: Binary::Add,
-        shape,
-        a,
-        b,
-    } = &add.op
-    else {
-        return None;
-    };
-    if add.src.len() != 2 || shape.last() != Some(&n) {
-        return None;
-    }
-    let first = add.src[1] == mat.dst;
-    let (id, row, matrix) = if first {
-        (add.src[0], a, b)
-    } else if add.src[0] == mat.dst {
-        (add.src[1], b, a)
-    } else {
-        return None;
-    };
-    (contiguous(shape, matrix, 1)
-        && row.len() == shape.len()
-        && matches!(row.as_slice(), [outer @ .., 1] if outer.iter().all(|&s| s == 0)))
-    .then_some((id, first))
 }
 
 fn fold(mat: &mut Step, rest: &[Step], slots: &[Slot], uses: &[usize]) -> Option<Store> {
@@ -121,7 +93,7 @@ fn fold(mat: &mut Step, rest: &[Step], slots: &[Slot], uses: &[usize]) -> Option
         mat.dst = next.dst;
         return Some(Store::Gelu(kind));
     }
-    let (id, first) = bias(mat, next, n)?;
+    let (id, first) = row_bias(mat, next, n)?;
     if slots[id].size != n || slots[id].initial.is_none() {
         return None;
     }
@@ -162,7 +134,7 @@ fn activated(steps: &[Step], slots: &[Slot], uses: &[usize]) -> Option<(usize, A
     {
         return None;
     }
-    let (b, first) = bias(mat, add, n)?;
+    let (b, first) = row_bias(mat, add, n)?;
     (!first && slots[b].size == n && slots[b].initial.is_some()).then_some((b, kind))
 }
 

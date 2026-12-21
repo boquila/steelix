@@ -564,8 +564,10 @@ fn paired_projection_finishes_only_after_the_last_strip() {
         unsafe {
             linear::<false>(Panels::Strip32, [m, k, n], src(0), src(1), &mut raw);
         }
-        use post::Finish::{Gelu, Residual};
+        use post::Finish::{Bias, Gelu, Residual};
         for op in [
+            Bias { first: true },
+            Bias { first: false },
             Gelu(Map::Gelu),
             Gelu(Map::ErfGelu),
             Residual(true),
@@ -575,6 +577,11 @@ fn paired_projection_finishes_only_after_the_last_strip() {
             let mut actual = vec![f32::NAN; m * n];
             unsafe {
                 match op {
+                    Bias { .. } => {
+                        for (i, y) in expected.iter_mut().enumerate() {
+                            *y = raw[i] + src(2)[i % n];
+                        }
+                    }
                     Gelu(kind) => map_rows::<true>(kind, &raw, src(2), &mut expected),
                     Residual(scaled) => {
                         post::residual(&raw, src(2), src(3), scaled.then(|| src(4)), &mut expected)

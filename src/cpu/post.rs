@@ -27,18 +27,24 @@ pub(super) fn residual(
 
 #[derive(Clone, Copy, Debug)]
 pub(super) enum Finish {
+    Bias { first: bool },
     Gelu(Map),
     Residual(bool),
 }
 
-// Work before slot reuse. The original post-op matcher has already
-// checked the exact broadcast strides and arithmetic order.
+// Combine private projections with their final stores before slot reuse.
 pub(super) fn fuse(plan: &mut Plan, kernels: &mut Vec<Kernel>, workers: usize) {
     if workers == 0
         || !plan.steps.iter().any(|s| {
             matches!(
                 s.op,
-                Op::BiasGelu { .. } | Op::BiasResidual { .. } | Op::Unary(Activation::Sigmoid)
+                Op::BiasGelu { .. }
+                    | Op::BiasResidual { .. }
+                    | Op::Unary(Activation::Sigmoid)
+                    | Op::Binary {
+                        kind: Binary::Add,
+                        ..
+                    }
             )
         })
         || plan
@@ -82,9 +88,10 @@ pub(super) fn fuse(plan: &mut Plan, kernels: &mut Vec<Kernel>, workers: usize) {
             unreachable!()
         };
         if matches!(kernels[i - 1..=i], [Kernel::Generic, Kernel::Generic])
-            && let Some(kernel) = match_store(mat, next, &uses, &plan.slots, workers)
+            && let Some((kernel, bias)) = match_store(mat, next, &uses, &plan.slots, workers)
         {
-            mat.src.extend_from_slice(&next.src[1..]);
+            mat.src.push(bias);
+            mat.src.extend_from_slice(&next.src[2..]);
             mat.dst = next.dst;
             kernels[i - 1] = kernel;
             drop[i] = true;
@@ -102,7 +109,7 @@ fn match_store(
     uses: &[usize],
     slots: &[Slot],
     workers: usize,
-) -> Option<Kernel> {
+) -> Option<(Kernel, usize)> {
     let Op::MatMul { m, k, n } = mat.op else {
         return None;
     };
@@ -114,17 +121,15 @@ fn match_store(
         || k == 0
         || n == 0
         || !n.is_multiple_of(32)
-        || raw != mat.dst
-        || uses[raw] != 1
+        || uses[mat.dst] != 1
         || uses[w] != 1
         || slots[x].size != m.checked_mul(k)?
         || slots[w].initial.as_ref()?.len() != k.checked_mul(n)?
         || slots[w].size != k.checked_mul(n)?
-        || slots[raw].size != mat.len
+        || slots[mat.dst].size != mat.len
         || slots[post.dst].size != mat.len
-        || slots[raw].initial.is_some()
+        || slots[mat.dst].initial.is_some()
         || slots[post.dst].initial.is_some()
-        || slots[bias].size != n
         || mat.len != m.checked_mul(n)?
         || post.len != mat.len
         || mat.src.contains(&post.dst)
@@ -132,23 +137,37 @@ fn match_store(
     {
         return None;
     }
-    let op = match post.op {
+    let (bias, op) = match post.op {
+        Op::Binary {
+            kind: Binary::Add, ..
+        } => {
+            let (id, first) = crate::backend::post::row_bias(mat, post, n)?;
+            if slots[id].initial.as_ref()?.len() != n {
+                return None;
+            }
+            (id, Finish::Bias { first })
+        }
         Op::BiasGelu {
             width,
             kind: kind @ (Map::Gelu | Map::ErfGelu),
-        } if width == n && rest.is_empty() => Finish::Gelu(kind),
+        } if raw == mat.dst && width == n && rest.is_empty() => (bias, Finish::Gelu(kind)),
         Op::BiasResidual { width, scaled }
-            if width == n
+            if raw == mat.dst
+                && width == n
                 && rest.len() == 1 + usize::from(scaled)
                 && slots[rest[0]].size == mat.len
                 && (!scaled || slots[rest[1]].size == n) =>
         {
-            Finish::Residual(scaled)
+            (bias, Finish::Residual(scaled))
         }
         _ => return None,
     };
+    if slots[bias].size != n {
+        return None;
+    }
     let layout = panels(m, k, n, workers);
-    matches!(layout, Panels::Direct | Panels::Paired(_)).then_some(Kernel::Projected(op, layout))
+    matches!(layout, Panels::Direct | Panels::Paired(_))
+        .then_some((Kernel::Projected(op, layout), bias))
 }
 
 #[cfg(test)]

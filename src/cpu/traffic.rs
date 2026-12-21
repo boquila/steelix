@@ -654,6 +654,74 @@ mod tests {
 
     #[cfg(target_arch = "x86_64")]
     #[test]
+    fn projection_bias_checks_broadcast_shape_and_both_operand_orders() {
+        let (m, k, n) = (21, 43, 64);
+        for first in [false, true] {
+            let matrix = vec![7 * n, n, 1];
+            let row = vec![0, 0, 1];
+            let (a, b, src) = if first {
+                (row, matrix, vec![3, 2])
+            } else {
+                (matrix, row, vec![2, 3])
+            };
+            let p = graph(
+                &[m * k, k * n, m * n, n, m * n],
+                &[1, 3],
+                vec![
+                    Step {
+                        op: Op::MatMul { m, k, n },
+                        src: vec![0, 1],
+                        dst: 2,
+                        len: m * n,
+                    },
+                    Step {
+                        op: Op::Binary {
+                            kind: Binary::Add,
+                            shape: vec![3, 7, n],
+                            a,
+                            b,
+                        },
+                        src,
+                        dst: 4,
+                        len: m * n,
+                    },
+                ],
+            );
+            let fused = |mut p: Plan| {
+                let mut kernels = vec![Kernel::Generic; p.steps.len()];
+                post::fuse(&mut p, &mut kernels, 2);
+                matches!(kernels.as_slice(),[Kernel::Projected(post::Finish::Bias{first:f},_)] if *f==first)
+                    && p.steps[0].src == [0, 1, 3]
+                    && p.steps[0].dst == 4
+            };
+            assert!(fused(p.clone()));
+            if is_x86_feature_detected!("avx512f") {
+                parity(&p);
+            }
+            let mut observed = p.clone();
+            observe(&mut observed, 2);
+            assert!(!fused(observed));
+            let mut dynamic = p.clone();
+            dynamic.slots[3].initial = None;
+            assert!(!fused(dynamic));
+            for bad in 0..4 {
+                let mut wrong = p.clone();
+                if let Op::Binary { shape, a, b, .. } = &mut wrong.steps[1].op {
+                    let (matrix, row) = if first { (b, a) } else { (a, b) };
+                    match bad {
+                        0 => shape[0] = 4,
+                        1 => matrix[1] = 1,
+                        2 => row[0] = n,
+                        _ => row[2] = 0,
+                    }
+                }
+                assert!(!fused(wrong));
+            }
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
     fn projection_stores_require_exact_operands_and_no_raw_observer() {
         for (m, k, n, paired) in [(17, 33, 64, false), (385, 769, 512, true)] {
             for (op, src) in [

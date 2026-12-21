@@ -605,14 +605,23 @@ pub(super) fn projected<'a>(
     let bias = &src(2)[..n];
     let x = src(0);
     let weights = src(1);
+    // SAFETY: project validates that every store covers a complete vector
+    // within the bias row. Choose the operand order once per projection.
+    let shift = |col| unsafe { _mm512_loadu_ps(bias.as_ptr().add(col)) };
     match op {
+        post::Finish::Bias { first: true } => {
+            project::<false, true>(panels, dims, x, weights, dst, |value, col, _| {
+                _mm512_add_ps(shift(col), value)
+            });
+        }
+        post::Finish::Bias { first: false } => {
+            project::<false, true>(panels, dims, x, weights, dst, |value, col, _| {
+                _mm512_add_ps(value, shift(col))
+            });
+        }
         post::Finish::Gelu(kind) => {
             project::<false, true>(panels, dims, x, weights, dst, |value, col, _| {
-                // SAFETY: project validates that every column vector is complete.
-                unsafe {
-                    let b = _mm512_loadu_ps(bias.as_ptr().add(col));
-                    map_vector(kind, _mm512_add_ps(value, b))
-                }
+                map_vector(kind, _mm512_add_ps(value, shift(col)))
             });
         }
         post::Finish::Residual(scaled) => {
@@ -621,7 +630,7 @@ pub(super) fn projected<'a>(
             project::<false, true>(panels, dims, x, weights, dst, |value, col, i| {
                 // SAFETY: the three slices cover all complete store vectors.
                 unsafe {
-                    let mut y = _mm512_add_ps(value, _mm512_loadu_ps(bias.as_ptr().add(col)));
+                    let mut y = _mm512_add_ps(value, shift(col));
                     if let Some(s) = scale {
                         y = _mm512_mul_ps(y, _mm512_loadu_ps(s.as_ptr().add(col)));
                     }
