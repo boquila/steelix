@@ -235,11 +235,18 @@ pub(super) fn shader(c: Conv) -> (String, [u32; 2]) {
             load_weights(&mut code, q);
         }
     }
+    // Complete tiles need neither clamped reads nor guarded stores.
+    let mut patch = format!("start+(load/{STRIP}u)%{tile}u");
+    let mut guard = String::new();
+    if !tiles.is_multiple_of(tile) {
+        patch = format!("min({patch},{tiles}u-1u)");
+        guard = format!(" && token<{tiles}u");
+    }
     writeln!(
         code,
         r#"
             for(var load=t;load<{}u;load+={lanes}u){{
-                let patchId=min(start+(load/{STRIP}u)%{tile}u,{tiles}u-1u);
+                let patchId={patch};
                 let x=(patchId%{span}u)*2u-1u;
                 let iy=(patchId/{span}u%{}u)*2u+load/{size}u-1u;
                 let base=patchId/{}u*{}u+p*{STRIP}u+load%{STRIP}u;
@@ -290,7 +297,7 @@ pub(super) fn shader(c: Conv) -> (String, [u32; 2]) {
             "workgroupBarrier();
             let row=t/{tw}u;
             let token=start+row+{}u;
-            if(row<{rows}u && token<{tiles}u){{",
+            if(row<{rows}u{guard}){{",
             group * rows,
         )
         .unwrap();

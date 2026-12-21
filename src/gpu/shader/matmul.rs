@@ -383,14 +383,36 @@ fn panels(
     for row in 1..rows {
         write!(registers, "var z{row}=z0;").unwrap();
     }
+    // For a convolution all images already share the same weight matrix.
+    // Avoid specializing full row tiles on the number of images.
+    let full = conv.is_some() && gy == blocks && m.is_multiple_of(tile);
+    let origin = if full {
+        format!("let batch=0u;let start=g.y*{tile}u;")
+    } else {
+        format!("let batch=g.y/{blocks}u;let start=g.y%{blocks}u*{tile}u;")
+    };
+    let input_row = |offset: usize| {
+        let row = format!("start+(t+{offset}u)/4u");
+        if full {
+            row
+        } else {
+            format!("min({row},{m}u-1u)")
+        }
+    };
+    let first = if full {
+        input_row(0)
+    } else {
+        format!("batch*{m}u+{}", input_row(0))
+    };
     let mut extra_load = String::new();
     let mut extra_store = String::new();
     let mut prefetch = String::new();
     for offset in (lanes..left_len).step_by(lanes) {
         write!(
             extra_load,
-            "let row{offset}=min(start+(t+{offset}u)/4u,{m}u-1u);
-            var x{offset}=load(row{offset},t%4u);"
+            "let row{offset}={};
+            var x{offset}=load(row{offset},t%4u);",
+            input_row(offset)
         )
         .unwrap();
         let row = format!("(t+{offset}u)/4u");
@@ -417,11 +439,10 @@ fn panels(
             var<workgroup> right: array<array<vec4<f32>,{tw}>,16>;
             @compute @workgroup_size({tw},{height}) fn main(@builtin(local_invocation_id) l:vec3<u32>, @builtin(workgroup_id) id:vec3<u32>){{
                 let g={order};
-                let batch=g.y/{blocks}u;
-                let start=g.y%{blocks}u*{tile}u;
+                {origin}
                 {column}
                 let t=l.y*{tw}u+l.x;
-                let row=batch*{m}u+min(start+t/4u,{m}u-1u);
+                let row={first};
                 {registers}
                 let wbase=(batch*{k}u+l.y)*{cols}u+j;
                 var av=load(row,t%4u);
@@ -469,12 +490,13 @@ fn panels(
         if depth < k / 4 {
             write!(code, "for(var p={depth}u;p<{}u;p++){{", k / 4).unwrap();
             for r in 0..rows {
-                write!(
-                    code,
-                    "let x{r}=load(min(start+l.y+{}u,{m}u-1u),p);",
-                    r * height
-                )
-                .unwrap();
+                let pos = format!("start+l.y+{}u", r * height);
+                let read = if full {
+                    pos
+                } else {
+                    format!("min({pos},{m}u-1u)")
+                };
+                write!(code, "let x{r}=load({read},p);").unwrap();
             }
             for q in 0..4 {
                 write!(code, "let w{q}=b[(p*4u+{q}u)*{cols}u+j];").unwrap();
@@ -489,12 +511,16 @@ fn panels(
                 activate(&mut code, &format!("z{r}"), "vec4<f32>", c.activation);
             }
             let add = if gate_inputs == 5 { "+skip[o]" } else { "" };
-            write!(
-                code,
-                "let r{r}=start+l.y+{}u;if(r{r}<{m}u){{let o=(batch*{m}u+r{r})*{cols}u+j;dst[o]=z{r}{add};}}",
-                r * height
-            )
-            .unwrap();
+            write!(code, "let r{r}=start+l.y+{}u;", r * height).unwrap();
+            if full {
+                write!(code, "{{let o=r{r}*{cols}u+j;dst[o]=z{r}{add};}}").unwrap();
+            } else {
+                write!(
+                    code,
+                    "if(r{r}<{m}u){{let o=(batch*{m}u+r{r})*{cols}u+j;dst[o]=z{r}{add};}}"
+                )
+                .unwrap();
+            }
         }
     }
     code.push('}');

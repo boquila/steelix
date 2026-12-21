@@ -721,15 +721,22 @@ fn standard(s: &Step, skip_padding: bool, target: Target<'_>) -> Program {
     let blocks = count.div_ceil(128);
     let gx = blocks.min(65535);
     let gy = blocks.div_ceil(gx);
-    writeln!(
-        code,
-        "@compute @workgroup_size(128) fn main(@builtin(global_invocation_id) id:vec3<u32>){{
-        let i=id.x+id.y*{}u;if(i>={count}u){{return;}}
-        {body}
-    }}",
-        gx * 128
-    )
-    .unwrap();
+    code.push_str(
+        "@compute @workgroup_size(128) fn main(@builtin(global_invocation_id) id:vec3<u32>){",
+    );
+    // Fully covered one-dimensional dispatches can share a pipeline
+    // across batch sizes. The bounds live in the dispatch itself.
+    if gy == 1 && count.is_multiple_of(128) {
+        code.push_str("let i=id.x;");
+    } else {
+        write!(
+            code,
+            "let i=id.x+id.y*{}u;if(i>={count}u){{return;}}",
+            gx * 128
+        )
+        .unwrap();
+    }
+    writeln!(code, "{body}}}").unwrap();
     cleared((code, [gx as u32, gy as u32]))
 }
 

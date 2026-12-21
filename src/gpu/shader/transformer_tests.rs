@@ -3299,3 +3299,48 @@ fn short_activation_and_mean_match_unfused_on_wgpu() -> crate::Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn fully_covered_dispatches_share_pipelines_across_batch_sizes() {
+    use crate::gpu::Kernel;
+    let map = |len| {
+        super::generate(&Step {
+            op: Op::Map(Map::Neg),
+            len,
+            src: vec![0],
+            dst: 1,
+        })
+    };
+    assert_eq!(map(512).0, map(1024).0);
+    assert_ne!(map(512).1, map(1024).1);
+    assert_ne!(map(511).0, map(512).0);
+    assert_ne!(map(512).0, map(128 * 65_536).0);
+
+    let filter = |b, w, side| {
+        let c = Conv {
+            input: [b, 64, w, 128],
+            output: [b, 64, w, 128],
+            stride: [1, 1],
+            pad: [side / 2; 2],
+            groups: 1,
+            activation: Activation::Silu,
+            kernel: [side; 2],
+        };
+        if side == 3 {
+            Kernel::Winograd(c).generate()
+        } else {
+            super::generate(&Step {
+                op: Op::Conv(c),
+                len: c.output.iter().product(),
+                src: vec![0, 1, 2],
+                dst: 3,
+            })
+        }
+    };
+    for side in [1, 3] {
+        let (source, grid) = filter(4, 64, side);
+        let (other, larger) = filter(8, 64, side);
+        assert_eq!(source, other);
+        assert_ne!(grid, larger);
+    }
+}
