@@ -1139,10 +1139,48 @@ fn projection_tiles_do_not_cross_batch_edges() {
 
 #[test]
 #[ignore = "requires a WGPU adapter"]
+fn dense_projections_preserve_cancellation_across_depth_tiles() {
+    // Reducing four depth ranges independently loses the small terms
+    // in even rows and overflows the middle range in odd rows.
+    let (m, k, n) = (129, 1024, 256);
+    let mut x = vec![0.; m * k];
+    let mut expected = vec![0.; m * n];
+    for (i, (row, out)) in x
+        .chunks_exact_mut(k)
+        .zip(expected.chunks_exact_mut(n))
+        .enumerate()
+    {
+        if i % 2 == 0 {
+            row[0] = 16.;
+            row[256] = -16.;
+            row[257..512].fill(-1. / 1_048_576.);
+            out.fill(-255. / 1_048_576.);
+        } else {
+            row[0] = -f32::MAX;
+            row[256] = f32::MAX;
+            row[257] = f32::MAX;
+            row[512] = -f32::MAX;
+        }
+    }
+    let mut w = vec![1.; k * n];
+    check(Op::MatMul { m, k, n }, &[&x, &w], &expected);
+    // A weight on a zero input forces full FP32 storage as well.
+    w[n] = f32::from_bits(1f32.to_bits() + 1);
+    check(Op::MatMul { m, k, n }, &[&x, &w], &expected);
+}
+
+#[test]
+#[ignore = "requires a WGPU adapter"]
 fn projection_stages_each_depth_slice_in_order() {
     // Every output column selects one input element. Cover every depth
     // slice, including the last prefetch, with different rows and batches.
-    for (m, k, n) in [(97, 384, 384), (513, 384, 1024), (833, 384, 640)] {
+    for (m, k, n) in [
+        (97, 384, 384),
+        (341, 416, 320),
+        (513, 384, 1024),
+        (833, 384, 640),
+        (1553, 384, 256),
+    ] {
         let x: Vec<_> = (1..=2 * m * k).map(|i| i as f32).collect();
         let mut w = vec![0.0; 2 * k * n];
         let mut expected = Vec::with_capacity(2 * m * n);

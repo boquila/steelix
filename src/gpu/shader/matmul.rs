@@ -574,13 +574,22 @@ pub(super) fn projection(
     } else {
         String::new()
     };
-    // The pooled tile has exactly one input vector per lane, in
-    // lane order. Other shapes stage rows in the order read below.
+    // Load both tiles in contiguous lane order. For the dot products,
+    // a pair of lanes takes eight columns, then the next pair takes
+    // the same columns in a different row. Adjacent rows of A share
+    // a depth index, so store them side by side in workgroup memory.
+    let lane_coords = if pool {
+        // The pooled reduction expects consecutive output columns.
+        format!("let l=vec2<u32>(t%{tw}u,t/{tw}u);")
+    } else {
+        debug_assert_eq!(tw % 2, 0);
+        format!("let l=vec2<u32>(t/{}u*2u+t%2u,t/2u%{th}u);", th * 2)
+    };
     let left = if pool {
         debug_assert_eq!(tm * step, lanes);
         format!("array<vec4<f32>,{lanes}>")
     } else {
-        format!("array<array<array<vec4<f32>,{step}>,{th}>,{rows}>")
+        format!("array<array<vec4<f32>,{tm}>,{step}>")
     };
     let panel = if gate {
         format!(
@@ -597,12 +606,12 @@ pub(super) fn projection(
       @group(0) @binding({output}) var<storage,read_write> dst:array<vec4<f32>>;
       var<workgroup> left: {left};
       var<workgroup> right: array<array<{cache},{tw}>,{tk}>;
-      @compute @workgroup_size({tw},{th}) fn main(@builtin(local_invocation_id) l:vec3<u32>, @builtin(workgroup_id) id:vec3<u32>){{
+      @compute @workgroup_size({tw},{th}) fn main(@builtin(local_invocation_index) t:u32, @builtin(workgroup_id) id:vec3<u32>){{
+          {lane_coords}
           let g={order};
           let batch=g.y/{blocks}u;
           let start=g.y%{blocks}u*{tm}u;
-          let j=g.x*{tw}u+l.x;
-          let t=l.y*{tw}u+l.x;");
+          let j=g.x*{tw}u+l.x;");
     if compact && indirect {
         code.push_str("let runCount=runs[0];");
     } else if compact {
@@ -639,11 +648,7 @@ pub(super) fn projection(
         if pool {
             writes.push_str("left[t]=av0;");
         } else {
-            write!(
-                writes,
-                "left[{local}/{th}u][{local}%{th}u][t%{step}u]=av{a};"
-            )
-            .unwrap();
+            write!(writes, "left[t%{step}u][{local}]=av{a};").unwrap();
         }
         write!(prefetch, "av{a}=a[p{a}+pn];").unwrap();
     }
@@ -654,11 +659,11 @@ pub(super) fn projection(
             b * lanes,
         )
         .unwrap();
-        write!(writes, "right[l.y+{}u][l.x]=bv{b};", b * th).unwrap();
+        write!(writes, "right[t/{tw}u+{}u][t%{tw}u]=bv{b};", b * th).unwrap();
         write!(prefetch, "bv{b}={read}(b[w{b}+4u*pn*{pitch}u]);").unwrap();
         if gate {
             write!(code, "var cv{b}={read}(extra[w{b}]);").unwrap();
-            write!(writes, "second[l.y+{}u][l.x]=cv{b};", b * th).unwrap();
+            write!(writes, "second[t/{tw}u+{}u][t%{tw}u]=cv{b};", b * th).unwrap();
             write!(prefetch, "cv{b}={read}(extra[w{b}+4u*pn*{pitch}u]);").unwrap();
         }
     }
@@ -673,7 +678,7 @@ pub(super) fn projection(
                 )
                 .unwrap();
             } else {
-                write!(code, "let x{i}_{r}=left[{r}][l.y][{i}];").unwrap();
+                write!(code, "let x{i}_{r}=left[{i}][l.y+{}u];", r * th).unwrap();
             }
         }
         for q in 0..4 {
