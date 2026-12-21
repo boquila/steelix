@@ -127,8 +127,9 @@ fn compact_rows_match_dense_through_both_products() {
         let source = if i < 29 { 0 } else { 29 };
         x.copy_within(source * k..(source + 1) * k, i * k);
     }
-    let tiles = projection::Tiles::select(m, k, &x).unwrap();
-    assert_eq!(tiles.rows(), 16);
+    let mut tiles = projection::RowMap::new(m);
+    tiles.scan(m, k, &x);
+    assert_eq!(tiles.count(), 2);
     let mut hidden = vec![0.; m * n];
     let mut prefix = vec![f32::NAN; m * n];
     let mut expected = vec![0.; m * n];
@@ -139,7 +140,7 @@ fn compact_rows_match_dense_through_both_products() {
         projection::retained::<false, false>(&tiles, [m, k, n], &x, &compact, &mut actual);
         same(&actual, &hidden);
         projection::retained::<false, true>(&tiles, [m, k, n], &x, &compact, &mut prefix);
-        assert!(prefix[tiles.rows() * n..].iter().all(|v| v.is_nan()));
+        assert!(prefix[tiles.count() * n..].iter().all(|v| v.is_nan()));
         linear::<false>(Panels::Direct, [m, n, n], &hidden, &dense2, &mut expected);
         actual.fill(f32::NAN);
         projection::retained::<true, false>(&tiles, [m, n, n], &prefix, &compact2, &mut actual);

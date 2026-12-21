@@ -102,14 +102,48 @@ fn gate_matches_ordinary_projections_when_reused_for_other_runs() {
     if !is_x86_feature_detected!("avx512f") {
         return;
     }
+    for compressed in 0..4 {
+        check_gate(Map::TanhGelu, compressed);
+    }
+    // Other maps still run over the compact prefix.
+    check_gate(Map::Abs, 0);
+}
+
+fn check_gate(map: Map, compressed: usize) {
     let cpu = Cpu { threads: 2 };
-    // No attention mask. Exercise the opposite multiplication order, too.
     let mut p = graph();
     p.steps.remove(0);
     p.steps[0].src[0] = p.input;
     p.steps[1].src[0] = p.input;
-    p.steps[3].src.reverse();
+    p.steps[2].op = Op::Map(map);
+    let reversed = compressed.is_multiple_of(2);
+    if reversed {
+        p.steps[3].src.reverse();
+    }
+    for i in 0..2 {
+        if compressed & (1 << i) != 0 {
+            let weights = p.slots[p.steps[i].src[1]].initial.as_mut().unwrap();
+            for w in weights {
+                *w = f32::from_bits(w.to_bits() & 0xffff0000);
+            }
+        }
+    }
     assert!(marked(&p));
+    let mut lowered = p.clone();
+    let mut kernels = vec![Kernel::Generic; p.steps.len()];
+    fuse(&mut lowered, &mut kernels);
+    if matches!(map, Map::TanhGelu) {
+        assert!(
+            matches!(kernels.as_slice(), [Kernel::TanhGeluGate {gate_first}, Kernel::Compact(Part::Down,_)] if *gate_first!=reversed)
+        );
+        assert_eq!(lowered.steps[0].dst, p.steps[3].dst);
+        assert_eq!(
+            lowered.steps[0].src,
+            [p.input, p.steps[0].src[1], p.steps[1].src[1]]
+        );
+    } else {
+        assert!(matches!(kernels[2], Kernel::Prefix(H)));
+    }
     let mut dense = cpu.compile(&p).unwrap();
     let mut optimized = cpu.compile_imported(ImportedPlan(p)).unwrap();
     let output = || Tensor {

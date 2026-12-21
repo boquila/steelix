@@ -3,7 +3,7 @@
 //! equality, so only the last projection needs to expand skipped rows.
 //! Adjacent independent projections can also share the equality scan.
 use super::{
-    simd::projection::{self, Tiles},
+    simd::projection::{self, RowMap},
     *,
 };
 
@@ -16,7 +16,7 @@ pub(super) enum Part {
     Down,
 }
 
-// Reserve the scan for wide products with enough full tiles to skip.
+// Reserve the scan for wide products with enough full rows to skip.
 pub(super) fn eligible(m: usize, k: usize, n: usize) -> bool {
     (64..=4096).contains(&m) && m.is_multiple_of(8) && k >= 128 && n >= 256 && n.is_multiple_of(32)
 }
@@ -24,6 +24,37 @@ pub(super) fn eligible(m: usize, k: usize, n: usize) -> bool {
 // The weight packer installs the full dense schedule after the graph rewrite.
 fn project(part: Part) -> Kernel {
     Kernel::Compact(part, Panels::Direct)
+}
+
+// Only Gate starts a five-step block proven private by schedule. The
+// tanh approximation can run in registers immediately after both dot
+// products. Other maps still use the ordinary compact prefix path.
+pub(super) fn fuse(p: &mut Plan, kernels: &mut Vec<Kernel>) {
+    schedule(p, kernels);
+    let Some(start) = kernels
+        .iter()
+        .position(|k| matches!(k, Kernel::Compact(Part::Gate, _)))
+    else {
+        return;
+    };
+    let mut skip = vec![false; kernels.len()];
+    for i in start..kernels.len() {
+        if matches!(kernels[i], Kernel::Compact(Part::Gate, _))
+            && matches!(p.steps[i + 2].op, Op::Map(Map::TanhGelu))
+        {
+            let weight = p.steps[i + 1].src[1];
+            let dst = p.steps[i + 3].dst;
+            let gate_first = p.steps[i + 3].src[0] == p.steps[i + 2].dst;
+            p.steps[i].src.push(weight);
+            p.steps[i].dst = dst;
+            kernels[i] = Kernel::TanhGeluGate { gate_first };
+            skip[i + 1..=i + 3].fill(true);
+        }
+    }
+    let mut flags = skip.iter();
+    p.steps.retain(|_| !*flags.next().unwrap());
+    let mut flags = skip.iter();
+    kernels.retain(|_| !*flags.next().unwrap());
 }
 
 pub(super) fn schedule(p: &Plan, kernels: &mut [Kernel]) {
@@ -106,21 +137,26 @@ fn pattern(seq: &[Step], slots: &[Slot], uses: &[usize]) -> Option<usize> {
 #[target_feature(enable = "avx512f")]
 pub(super) fn run(
     part: Part,
-    tiles: &mut Option<Tiles>,
+    rows: &mut RowMap,
     [m, k, n]: [usize; 3],
     x: &[f32],
     weights: &[f32],
     dst: &mut [f32],
 ) -> bool {
     if matches!(part, Part::Gate | Part::First) {
-        *tiles = Tiles::select(m, k, x);
+        rows.scan(m, k, x);
     }
     let dims = [m, k, n];
-    let Some(t) = tiles else { return false };
+    if rows.count() == 0 {
+        return false;
+    }
+
     match part {
-        Part::First | Part::Next => projection::retained::<false, false>(t, dims, x, weights, dst),
-        Part::Down => projection::retained::<true, false>(t, dims, x, weights, dst),
-        Part::Gate | Part::Up => projection::retained::<false, true>(t, dims, x, weights, dst),
+        Part::First | Part::Next => {
+            projection::retained::<false, false>(rows, dims, x, weights, dst)
+        }
+        Part::Down => projection::retained::<true, false>(rows, dims, x, weights, dst),
+        Part::Gate | Part::Up => projection::retained::<false, true>(rows, dims, x, weights, dst),
     }
     true
 }

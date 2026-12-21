@@ -76,6 +76,10 @@ enum Kernel {
     #[cfg(target_arch = "x86_64")]
     Prefix(usize),
     #[cfg(target_arch = "x86_64")]
+    TanhGeluGate {
+        gate_first: bool,
+    },
+    #[cfg(target_arch = "x86_64")]
     Winograd,
 }
 enum Entry {
@@ -91,6 +95,8 @@ struct Runner {
     kernels: Vec<Kernel>,
     #[cfg(target_arch = "x86_64")]
     scratch: Vec<f32>,
+    #[cfg(target_arch = "x86_64")]
+    row_map: simd::projection::RowMap,
     input: memory::Target,
     input_transform: Entry,
     bound: Vec<(usize, usize)>,
@@ -256,7 +262,7 @@ impl Backend for Cpu {
             stitch::fuse(graph, &mut kernels);
             post::fuse(graph, &mut kernels, self.threads);
             simd::transpose::fuse(graph, &mut kernels);
-            gate::schedule(graph, &mut kernels);
+            gate::fuse(graph, &mut kernels);
             heads::interleave(graph, &mut kernels);
         }
         #[cfg(target_arch = "x86_64")]
@@ -336,6 +342,17 @@ impl Cpu {
                     && width.is_multiple_of(16)
                 {
                     kernels[index] = Kernel::Vectorized;
+                    continue;
+                }
+                if let Kernel::TanhGeluGate { .. } = kernels[index] {
+                    // Both weights are private and both widths fill complete panels.
+                    let Op::MatMul { k, n, .. } = s.op else {
+                        unreachable!()
+                    };
+                    for &id in &s.src[1..3] {
+                        let w = p.slots[id].initial.as_mut().unwrap();
+                        pool.install(|| pack::projection(w, k, n, k * n));
+                    }
                     continue;
                 }
                 let projection = match s.op {
@@ -482,6 +499,21 @@ impl Cpu {
         Ok(Box::new(Runner {
             pool: dispatch::Dispatch::new(pool),
             slots,
+            #[cfg(target_arch = "x86_64")]
+            row_map: simd::projection::RowMap::new(
+                steps
+                    .iter()
+                    .zip(&kernels)
+                    .filter_map(|(step, kernel)| match (&step.op, kernel) {
+                        (
+                            Op::MatMul { m, .. },
+                            Kernel::Compact(..) | Kernel::TanhGeluGate { .. },
+                        ) => Some(*m),
+                        _ => None,
+                    })
+                    .max()
+                    .unwrap_or_default(),
+            ),
             steps,
             kernels,
             #[cfg(target_arch = "x86_64")]
@@ -543,13 +575,13 @@ impl Executable for Runner {
                 Entry::Planar(filter) => unsafe { filter.run(input, target, &mut self.scratch) },
             }
             #[cfg(target_arch = "x86_64")]
-            let mut rows: Option<simd::projection::Tiles> = None;
+            let rows = &mut self.row_map;
             for (s, &_kernel) in self.steps.iter().zip(&self.kernels) {
                 let (dst, src) = s.split(buffers.slots);
                 match (_kernel, &s.op) {
                     #[cfg(target_arch = "x86_64")]
                     (Kernel::Prefix(width), _) => {
-                        let len = rows.as_ref().map_or(s.len, |t| t.rows() * width);
+                        let len = rows.prefix(s.len, width);
                         execute(&s.op, src, &mut dst[..len]);
                         continue;
                     }
@@ -689,24 +721,34 @@ impl Executable for Runner {
                             ),
                             Op::MatMul { m, k, n } => {
                                 let target = &mut dst[..s.len];
-                                if let Kernel::Window { groups, heads } = _kernel {
-                                    simd::window::run(
-                                        [groups, heads, m],
-                                        [src(0), src(1), src(2), src(3)],
-                                        (s.src.len() == 5).then(|| src(4)),
-                                        target,
-                                    );
-                                    continue;
-                                }
-                                if let Kernel::Projected(op, layout) = _kernel {
-                                    simd::projected(op, layout, [m, k, n], src, target);
-                                    continue;
-                                }
                                 let panels = match _kernel {
+                                    Kernel::TanhGeluGate { gate_first } => {
+                                        simd::projection::gate_pair(
+                                            rows,
+                                            [m, k, n],
+                                            [src(0), src(1), src(2)],
+                                            gate_first,
+                                            target,
+                                        );
+                                        continue;
+                                    }
+                                    Kernel::Window { groups, heads } => {
+                                        simd::window::run(
+                                            [groups, heads, m],
+                                            [src(0), src(1), src(2), src(3)],
+                                            (s.src.len() == 5).then(|| src(4)),
+                                            target,
+                                        );
+                                        continue;
+                                    }
+                                    Kernel::Projected(op, layout) => {
+                                        simd::projected(op, layout, [m, k, n], src, target);
+                                        continue;
+                                    }
                                     Kernel::Compact(part, _)
                                         if gate::run(
                                             part,
-                                            &mut rows,
+                                            rows,
                                             [m, k, n],
                                             src(0),
                                             src(1),
