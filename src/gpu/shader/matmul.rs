@@ -180,7 +180,19 @@ fn panels(
     } else {
         128
     };
-    if m < 64 || k < min_k || (n < 64 && !narrow && !sliding) || !n.is_multiple_of(4) {
+    // Deep convolutions can reuse the same input across many channels
+    // even when a small feature map supplies fewer than 64 rows.
+    let min_m = if k >= 128
+        && n >= 128
+        && n.is_multiple_of(32)
+        && conv
+            .is_some_and(|c| c.input[3].is_multiple_of(16) && matches!(c.kernel, [1, 1] | [3, 3]))
+    {
+        32
+    } else {
+        64
+    };
+    if m < min_m || k < min_k || (n < 64 && !narrow && !sliding) || !n.is_multiple_of(4) {
         return None;
     }
     // Narrow inputs can still supply entire tiles if the kernel splits
@@ -217,6 +229,9 @@ fn panels(
         // Share scaled inputs across 64 columns. Cover more rows per lane
         // while retaining at least 256 independent groups of pixels.
         (4, 16, if len >= 256 * 48 * 64 { 12 } else { 8 })
+    } else if m < 64 {
+        // Keep more groups busy on short maps.
+        (4, 8, 2)
     } else if deep && m.div_ceil(16) * n.div_ceil(64) <= 512 {
         // A small number of deep tiles can leave the device idle.
         (4, if narrow { cols } else { 8 }, 4)

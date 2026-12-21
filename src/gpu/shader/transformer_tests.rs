@@ -908,6 +908,8 @@ fn narrow_convolutions_on_wgpu() {
         (23, 30, 3),
         (69, 43, 1),
         (64, 32, 3),
+        (256, 128, 1),
+        (128, 256, 3),
         (192, 32, 1),
         (512, 16, 1),
         (512, 32, 1),
@@ -916,6 +918,13 @@ fn narrow_convolutions_on_wgpu() {
         if ic == 28 {
             c.stride = [2, 2];
             c.output = [2, 7, 6, oc];
+        } else if oc >= 128 {
+            // Cover both an image boundary inside a tile and a partial last tile.
+            // The strided case bypasses the Winograd transform for 3×3 filters.
+            let stride = if k == 3 { 2 } else { 1 };
+            c.stride = [stride; 2];
+            c.input = [2, 4 * stride + 1, 4 * stride + 1, ic];
+            c.output = [2, 5, 5, oc];
         }
         let values = |n: usize, seed: usize| {
             (0..n)
@@ -973,9 +982,10 @@ fn tall_case() -> Conv {
 }
 
 #[test]
-fn tall_convolution_covers_partial_tiles() {
+fn tiled_convolution_covers_partial_tiles() {
     use super::super::Kernel;
     for (side, inputs, outputs, columns, tile) in [
+        (5, 128, 256, 8, 8),
         (87, 16, 68, 2, 32),
         (89, 16, 68, 2, 64),
         (45, 36, 76, 2, 32),
