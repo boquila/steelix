@@ -160,7 +160,7 @@ The [CSV](ultralytics.csv) includes score cutoffs, changed decisions, similarity
 - The same standalone FP32 graph and input bytes go to both runtimes. The [catalog](../tools/ultralytics/README.md) includes every ONNX download in the pinned app and both RT-DETR exports. Image models use fixed batches. Tracking and text helpers use their released dynamic graphs.
 - Steelix WGPU and native ONNX Runtime WebGPU both use Vulkan. A separate trace identifies operations WebGPU assigned to CPU. The stock Windows package uses Direct3D 12. [Vulkan build](../tools/ultralytics/README.md#match-the-graphics-api)
 - Five fresh processes per setting alternate runtime order. Each warms up three times before twenty timed calls. Throughput divides all timed inputs by elapsed time. Each summary metric uses the median of its five trial values. Tail percentiles pool all 100 calls. Task plots use geometric means for rates and times and arithmetic means for memory and allocations.
-- Timing includes host transfers and reading outputs. Loading, image preparation, drawing and profiling are separate. Peak memory includes startup. Separate ten-call passes measure memory, Rust allocations and the Windows heap.
+- Timing includes transfers and ends with outputs available on the host. Loading, image preparation, drawing and profiling are separate. Peak memory includes startup. Separate ten-call passes measure memory, Rust allocations and the Windows heap.
 
 </details>
 """

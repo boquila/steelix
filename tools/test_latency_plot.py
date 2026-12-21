@@ -1,6 +1,7 @@
 """Verify the warm latency overview against the individual benchmark calls."""
 
 import json
+import re
 import unittest
 from math import ceil
 from pathlib import Path
@@ -52,7 +53,8 @@ class LatencyPlotTests(unittest.TestCase):
                 self.assertAlmostEqual(bar.get_x(), expected[i - 1] if i % 3 else 0)
                 self.assertAlmostEqual(bar.get_x() + bar.get_width(), value)
             self.assertEqual(
-                [t.get_text() for t in ax.texts if t.get_text()[0].isdigit()], labels
+                [t.get_text() for t in ax.texts if re.fullmatch(r"\d+\.\d{2}", t.get_text())],
+                labels,
             )
         backend = next(
             pair["steelix"]["backend"]
@@ -60,7 +62,10 @@ class LatencyPlotTests(unittest.TestCase):
             if device == "GPU"
         )
         self.assertIn(backend, fig.axes[1].get_title(loc="left"))
-        notes = [t.get_text() for t in fig.texts if "WebGPU + CPU" in t.get_text()]
+        api = models[0]["host"].get("ort_webgpu")
+        provider = f"WebGPU ({api})" if api else "WebGPU"
+        self.assertIn(provider, fig.axes[1].get_title(loc="left"))
+        notes = [t.get_text() for t in fig.texts if f"{provider} + CPU" in t.get_text()]
         for model in models:
             allowed = any(t["cpu_fallback_allowed"] for t in model["trials"])
             name = MODELS[model["model"]][0]

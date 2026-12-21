@@ -9,6 +9,7 @@ import batch_scaling
 import heap_counts
 import latency_plot
 import performance_gate
+from study import SPECIESNET
 
 RUNTIMES = {"steelix": "Steelix", "ort": "ONNX Runtime"}
 DEVICES = {"cpu": "CPU", "wgpu": "GPU"}
@@ -20,6 +21,7 @@ MODELS = {
         "Images",
         "inference",
     ),
+    SPECIESNET: ("SpeciesNet v4.0.0a", "Animal classification", "480 × 480 pixels", "Images", SPECIESNET),
     "dinov3-vits16": (
         "DINOv3 ViT-S/16",
         "Image embeddings",
@@ -27,10 +29,10 @@ MODELS = {
         "Images",
         "dinov3-vits16",
     ),
-    "perch-v2": ("Perch v2", "Bird audio", "5 seconds at 32 kHz", "Clips", "perch-v2"),
+    "perch-v2": ("Perch v2", "5 s of bird audio", "5 seconds at 32 kHz", "Clips", "perch-v2"),
     "embeddinggemma-300m": (
         "EmbeddingGemma 300M",
-        "Short text · padded to 128",
+        "128 tokens",
         "128 tokens",
         "Passages",
         "embeddinggemma-300m",
@@ -567,9 +569,10 @@ def document(results):
         for pair in comparisons
     )
     gains = performance_gate.batch_gains(results, MODELS)
+    ort_gains = sum(value == "ort" for value in gains.values())
     scaling = (
-        " ONNX Runtime gained more from [batching](#batching) in some cases."
-        if "ort" in gains.values()
+        f" ONNX Runtime gained more from [batching](#batching) in {ort_gains}/{len(gains)} comparisons."
+        if ort_gains
         else ""
     )
     accuracy = (
@@ -592,7 +595,7 @@ def document(results):
 
 **Steelix had higher median throughput in {wins}/{len(comparisons)} comparisons.** {accuracy}{note}
 
-Both runtimes used the same files, inputs and PC. A batch groups multiple inputs into one call.{scaling}
+Both runtimes used the same files, inputs and PC. Throughput counts each image, clip or passage once. A batch of four returns four results per call.{scaling}
 
 Both runtimes ran on CPU. The second comparison pairs Steelix {api} with ONNX Runtime {baseline}.{f" {fallback}" if fallback else ""}
 
@@ -653,8 +656,9 @@ Both runtimes ran on CPU. The second comparison pairs Steelix {api} with ONNX Ru
 | CPU setup | {cpu_setup(host)} |
 | Steelix [`{rev[:7]}`](https://github.com/boquila/steelix/commit/{rev}) | WGPU · {host["steelix_gpu"]} |
 | ONNX Runtime `{version}` | {baseline} · {host["ort_gpu"]}{" · [Vulkan build](../tools/ultralytics/README.md#match-the-graphics-api)" if vulkan else " · graphics API unreported."} |
-| Batch setup | Steelix fixes input dimensions at load time. ONNX Runtime uses the original dynamic dimensions for DINOv3, Perch and EmbeddingGemma. |
+| Batch setup | Steelix fixes input dimensions at load time. ONNX Runtime uses the original dynamic dimensions for SpeciesNet, DINOv3, Perch and EmbeddingGemma. |
 | YOLO26n-seg | 640 × 640 RGB. Dense detections and mask prototypes, before ranking. Batches 4 and 8 use temporary copies with updated batch dimensions, reshape and resize constants.{export_check} |
+| SpeciesNet v4.0.0a | 480 × 480 RGB, channels last. We check all 2,498 scores and the top class per image. |
 | DINOv3 ViT-S/16 | 224 × 224 RGB, ImageNet normalization. Produces 384 numbers describing each image. |
 | Perch v2 | Five-second mono clips at 32 kHz. Three from `bird.mp3`, four from `audio.mp3` and one from `combined.mp3`. |
 | EmbeddingGemma 300M | Eight [passages](../tools/passages.json) for text search. The tokenizer pads each passage to 128 tokens before timing. Steelix can reuse work for identical rows, including padding. Steelix reads selected embedding rows on the CPU, including for WGPU. We check all 768 numbers per token (`last_hidden_state`) and per passage (`sentence_embedding`). |
@@ -681,7 +685,7 @@ Both runtimes ran on CPU. The second comparison pairs Steelix {api} with ONNX Ru
 | --- | --- |
 | Tools | Rust, Python 3.11+, FFmpeg and ONNX Runtime with WebGPU |
 | Windows heap counts | Install the MSVC AddressSanitizer component for x64. Without it the report shows missing values. |
-| Suite assets | `tools/study.py --suite` verifies DINOv3, Perch v2 and media in `target/study/`, plus EmbeddingGemma and YOLO26n-seg weights in `target/suite/`. |
+| Suite assets | `tools/study.py --suite` verifies SpeciesNet v4.0.0a, DINOv3, Perch v2 and media in `target/study/`, plus EmbeddingGemma and YOLO26n-seg weights in `target/suite/`. |
 | [EmbeddingGemma 300M](https://huggingface.co/onnx-community/embeddinggemma-300m-ONNX) | Pinned FP32 graph `onnx/model.onnx`, external weights `onnx/model.onnx_data` and tokenizer. |
 | YOLO26n-seg | [Weights](https://github.com/ultralytics/assets/releases/download/v8.4.0/yolo26n-seg.pt) for the dense ONNX export. Use PyTorch 2.12.1, Ultralytics 8.4.90 and ONNX Slim 0.1.94. |
 
@@ -708,6 +712,8 @@ def publish(data, docs):
     if [m["model"] for m in data["models"]] != list(MODELS):
         raise ValueError("Unexpected comparison suite")
     for model in data["models"]:
+        if not performance_gate.valid_checks(model):
+            raise ValueError(f"{model['model']} has missing or failed output checks")
         trials = [trial_row(t) for t in model["trials"]]
         groups = summarize(model, trials)
         results.append((model, groups))

@@ -2,13 +2,13 @@
 
 **Steelix won 288/288 median latency comparisons.** A win requires at least 1.10× ONNX Runtime’s median speed, a lead in all five trials and passing output checks.
 
-All 36 models ran on Steelix CPU and WGPU (Vulkan) at batches 1, 2, 4 and 8. 34/36 matched every raw value within tolerance.
+All 36 models ran on Steelix CPU and WGPU (Vulkan HAL) at batches 1, 2, 4 and 8. 34/36 matched every raw value within tolerance.
 
 **Steelix raw outputs outside tolerance** · CAI UK YOLO10x, CAI UK YOLO26x. ONNX Runtime CPU matched the reference. ONNX Runtime WebGPU + CPU also exceeded tolerance. Only boxes below 0.001 differed on these detectors. Both runtimes on both backends matched all detections scoring at least 0.001 on four photos. Changing ONNX Runtime CPU graph optimizations also moved low-scoring boxes.
 
-**[Batching](#batching)** · Steelix gained more from batching in 42/78 comparisons on variable-batch models. Steelix processed all larger batches jointly. ONNX Runtime used one call per sample for 23 fixed-size exports. It also retried OWL one sample at a time after a batch error.
+**[Batching](#batching)** · Steelix gained more from batching in 39/78 comparisons on variable-batch models. Steelix processed all larger batches jointly. ONNX Runtime used one call per sample for 23 fixed-size exports. It also retried OWL one sample at a time after a batch error.
 
-[Model source](https://boquila.org/hub) · [Study inputs](../tools/study.json) · [Raw timings and errors](hub-results.json) · [Four detailed benchmarks](performance-comparison.md) · [Ultralytics](ultralytics.md)
+[Model source](https://boquila.org/hub) · [Study inputs](../tools/study.json) · [Raw timings and errors](hub-results.json) · [Detailed benchmarks](performance-comparison.md) · [Ultralytics](ultralytics.md)
 
 ![Median latency and speedup for one sample on Steelix and ONNX Runtime](assets/hub-batch-1.png)
 
@@ -50,7 +50,7 @@ Gains compare each runtime with its own single-input speed. † marks one call p
 | Clear leads | Both runtimes must pass output checks, allowing verified low-score changes. A ~ marks a smaller or inconsistent lead. |
 | Hardware | AMD Ryzen 9 9950X3D 16-Core Processor · 8 CPU inference threads · Windows-11-10.0.26300-SP0 · NVIDIA GeForce RTX 5080 |
 | CPU setup | The thread count applies to inference. Setup can use additional workers. Steelix prefers separate cores sharing one cache. ONNX Runtime uses its default placement. |
-| Devices | Steelix WGPU (Vulkan) and ORT rel-1.31.0 WebGPU (graphics API unreported) with CPU fallback disabled first. ‡ marks a retry with CPU fallback allowed. A dash means no comparable timing. § marks portable WGPU (Vulkan). Other Steelix WGPU runs used Vulkan HAL replay. |
+| Devices | Steelix WGPU (Vulkan HAL) and ORT rel-1.31.0 WebGPU (Vulkan) with CPU fallback disabled first. ‡ marks a retry with CPU fallback allowed. A dash means no comparable timing. |
 | Inputs | Both runtimes used the same ONNX graph and seeded random FP32 inputs. HerdNet uses 512 × 512 pixels. AudioBirds uses 469 time steps. |
 | Reference | Each sample separately in Python ONNX Runtime 1.27.0 CPU. Check names, shapes and every float against `0.0001 + 0.0001 × abs(reference)`. Integer labels and boolean masks must match exactly. |
 | Batches | The joint count requires Steelix to process the whole batch together on both backends. Fixed batch-1 exports use one ORT call per sample. If a dynamic batch hits a known shape error, the JSON retains it under `native_error` and reports separate calls. |
@@ -65,7 +65,8 @@ Install the [benchmark dependencies](performance-comparison.md#reproduce). Stage
 ```sh
 python tools/study.py
 cargo build --release --locked --bins --manifest-path tools/benchmark/Cargo.toml --target-dir target/benchmark
-python tools/benchmark_models.py study
+python tools/ultralytics/dawn.py
+python tools/benchmark_models.py study --dawn-vulkan target/ultralytics/dawn/build/webgpu_dawn.dll
 ```
 
 | Task | Command or option |

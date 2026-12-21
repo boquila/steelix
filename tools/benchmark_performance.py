@@ -14,7 +14,9 @@ from study import (
     GEMMA,
     GEMMA_DIR,
     GEMMA_FILES,
+    MANIFEST,
     PHOTOS,
+    SPECIESNET,
     THREADS,
     host_identity,
     ort_build,
@@ -32,7 +34,7 @@ WARMUP = 10
 BATCHES = (1, 4, 8)
 TRIALS = 3
 RUNS = 100
-MODELS = ("yolo26n-seg", "dinov3-vits16", "perch-v2", GEMMA)
+MODELS = tuple(MANIFEST["suite"])
 ASSETS = ROOT / "target/study/assets"
 
 
@@ -154,7 +156,7 @@ def samples(model, assets):
         return np.stack(clips), sources
     verify_assets(assets, PHOTOS)
     names = list(PHOTOS)
-    side = 224 if model == "dinov3-vits16" else 640
+    side = {"dinov3-vits16": 224, SPECIESNET: 480, "yolo26n-seg": 640}[model]
     photos = []
     for name in names:
         with Image.open(assets / name) as image:
@@ -169,11 +171,14 @@ def samples(model, assets):
             photo = (
                 photo - np.array([0.485, 0.456, 0.406], dtype=np.float32)
             ) / np.array([0.229, 0.224, 0.225], dtype=np.float32)
-        photos.append(photo.transpose(2, 0, 1))
+        photos.append(photo)
     # Preserve the original four inputs and use flipped views for batch 8.
-    photos.extend([photo[:, :, ::-1] for photo in photos])
+    photos.extend([photo[:, ::-1] for photo in photos])
     names.extend([f"{name} (horizontal flip)" for name in names])
-    return np.ascontiguousarray(np.stack(photos)), names
+    pixels = np.stack(photos)
+    if model != SPECIESNET:
+        pixels = pixels.transpose(0, 3, 1, 2)
+    return np.ascontiguousarray(pixels), names
 
 
 def prepare_text(path):
@@ -392,7 +397,7 @@ def vector_errors(actual, reference):
     }
 
 
-def check(batch, expected, names):
+def check(batch, expected, names, *, classification=False):
     import numpy as np
 
     checks = []
@@ -427,6 +432,10 @@ def check(batch, expected, names):
                 ),
             }
         )
+        if classification:
+            checks[-1]["changed_labels"] = int(
+                np.count_nonzero(actual.argmax(axis=1) != reference.argmax(axis=1))
+            )
     return checks
 
 
@@ -497,7 +506,7 @@ def measure(model, args, binaries):
                     != info["device"]
                 ):
                     raise ValueError("Selected GPU changed during the comparison")
-                checks = check(batch, expected, names)
+                checks = check(batch, expected, names, classification=model == SPECIESNET)
                 print(
                     model,
                     batch,

@@ -38,13 +38,14 @@ class StageTests(unittest.TestCase):
         study.stage(self.spec, self.dest)
         self.fetch.assert_called_once()
 
-    def test_suite_stages_all_four_models_without_extending_the_study(self):
+    def test_suite_stages_the_models_in_the_study_manifest(self):
         self.assertNotIn(study.GEMMA, study.MODELS)
         with patch("study.stage") as stage, patch("builtins.print"):
             study.main(["--suite", "--source", str(self.root)])
         self.assertEqual(
             [call.args[1] for call in stage.call_args_list],
             [
+                study.DIRECTORY / "models/SpeciesNetv4.0.0a.onnx",
                 study.DIRECTORY / "models/dinov3-vits16.onnx",
                 study.DIRECTORY / "models/perch-v2.onnx",
                 study.SUITE / "yolo26n-seg.pt",
@@ -105,7 +106,7 @@ class StageTests(unittest.TestCase):
                 text_inputs(self.root, 1)
 
     def test_graph_digest_is_checked_again_after_staging(self):
-        for model in ("dinov3-vits16", "perch-v2"):
+        for model in (study.SPECIESNET, "dinov3-vits16", "perch-v2"):
             path = self.root / f"{model}.onnx"
             path.write_bytes(b"changed")
             with (
@@ -116,6 +117,7 @@ class StageTests(unittest.TestCase):
 
     def test_custom_source_media_are_pinned_to_the_same_files(self):
         for model, first in (
+            (study.SPECIESNET, "img.jpg"),
             ("dinov3-vits16", "img.jpg"),
             ("yolo26n-seg", "img.jpg"),
             ("perch-v2", "bird.mp3"),
@@ -123,6 +125,24 @@ class StageTests(unittest.TestCase):
             (self.root / first).write_bytes(b"changed")
             with self.subTest(model=model), self.assertRaisesRegex(ValueError, first):
                 benchmark_performance.samples(model, self.root)
+
+    def test_classifier_uses_channel_last_images_and_horizontal_flips(self):
+        import numpy as np
+        from PIL import Image
+
+        image = Image.new("RGB", (480, 480), "red")
+        image.paste("blue", (240, 0, 480, 480))
+        for path in study.PHOTOS:
+            (self.root / path).parent.mkdir(exist_ok=True, parents=True)
+            image.save(self.root / path, format="PNG")
+        with patch("benchmark_performance.verify_assets"):
+            inputs, names = benchmark_performance.samples(study.SPECIESNET, self.root)
+        self.assertEqual(inputs.shape, (8, 480, 480, 3))
+        self.assertEqual(inputs.dtype, np.float32)
+        self.assertEqual(len(set(names)), 8)
+        np.testing.assert_array_equal(inputs[0, 0, 0], [1, 0, 0])
+        np.testing.assert_array_equal(inputs[0, -1, -1], [0, 0, 1])
+        np.testing.assert_array_equal(inputs[4:], inputs[:4, :, ::-1])
 
     def test_ort_build_ignores_provider_warnings(self):
         version = "ORT Build Info: git-branch=rel-1.31.0"

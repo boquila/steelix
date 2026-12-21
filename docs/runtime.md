@@ -148,4 +148,4 @@ python tools/compare.py yolo11n-seg.onnx --image photo.jpg
 | Include WGPU tests | `cargo test --release -- --include-ignored` |
 | Compare CPU only | `--backend cpu` |
 | Use seeded random pixels | Omit `--image` |
-| Refresh the full comparison | [Prepare the four models](performance-comparison.md#reproduce) and run `python tools/benchmark_performance.py` |
+| Refresh the full comparison | [Prepare the models](performance-comparison.md#reproduce) and run `python tools/benchmark_performance.py` |

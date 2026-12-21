@@ -452,7 +452,9 @@ class ReportTests(unittest.TestCase):
                 if device == "GPU":
                     allowed = model["model"] == "embeddinggemma-300m" and batch == 8
                     pair["ort"]["backend"] = "WebGPU + CPU" if allowed else "WebGPU"
-        note = "WebGPU + CPU for EmbeddingGemma 300M (B8)."
+        api = results[0][0]["host"].get("ort_webgpu")
+        provider = f"WebGPU ({api})" if api else "WebGPU"
+        note = f"{provider} + CPU for EmbeddingGemma 300M (B8)."
         self.assertIn(note, document(results))
         self.assertIn("Steelix reads token embeddings on CPU.", document(results))
         with patch.object(Figure, "savefig", autospec=True) as save:
@@ -466,7 +468,7 @@ class ReportTests(unittest.TestCase):
             for device, _, pair in groups:
                 if device == "GPU":
                     pair["ort"]["backend"] = "WebGPU"
-        self.assertNotIn("WebGPU + CPU", document(results))
+        self.assertNotIn(f"{provider} + CPU", document(results))
 
     def test_reference_matrix(self):
         expected = {
@@ -477,6 +479,7 @@ class ReportTests(unittest.TestCase):
         }
         outputs = {
             "yolo26n-seg": {"output0": [116, 8400], "output1": [32, 160, 160]},
+            "SpeciesNetv4.0.0a": {"Identity:0": [2498]},
             "dinov3-vits16": {"image_embeds": [384]},
             "perch-v2": {
                 "embedding": [1536],
@@ -529,6 +532,37 @@ class ReportTests(unittest.TestCase):
                 from performance_gate import valid_outputs
 
                 self.assertTrue(valid_outputs(name, batch, check["outputs"]))
+
+    def test_speciesnet_must_match_the_top_class_as_well_as_each_score(self):
+        import benchmark_performance
+        import numpy as np
+        from study import SPECIESNET
+
+        expected = np.zeros((1, 2498), np.float32)
+        expected[0, :2] = [0.50001, 0.49999]
+        with tempfile.TemporaryDirectory() as tmp, patch.object(
+            benchmark_performance, "CACHE", Path(tmp)
+        ):
+            folder = Path(tmp) / "1"
+            folder.mkdir()
+            (folder / "outputs.json").write_text('[["Identity:0", [1, 2498]]]')
+            actual = expected.copy()
+            actual[0, :2] = expected[0, 1::-1]
+            actual.tofile(folder / "out0.bin")
+            checks = benchmark_performance.check(
+                1, {1: [expected]}, ["Identity:0"], classification=True
+            )
+            self.assertEqual(checks[0]["outside_tolerance"], 0)
+            self.assertEqual(checks[0]["changed_labels"], 1)
+            raw = deepcopy(self.raw)
+            data = next(m for m in raw["models"] if m["model"] == SPECIESNET)
+            row = next(c for c in data["checks"] if c["batch"] == 1)
+            row["outputs"] = checks
+            with self.assertRaisesRegex(ValueError, SPECIESNET):
+                publish(raw, Path(tmp))
+            del checks[0]["changed_labels"]
+            with self.assertRaisesRegex(ValueError, SPECIESNET):
+                publish(raw, Path(tmp))
 
     def test_trials_distinguish_calls_from_inputs(self):
         for trial in self.trials:

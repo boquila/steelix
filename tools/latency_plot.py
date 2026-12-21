@@ -57,7 +57,7 @@ def paired(results, models, path, *, throughput, study=None, aggregate=False):
     ]
     if throughput:
         title = "Steelix vs ONNX Runtime"
-        subtitle = "Images, five-second clips or passages per second   ↑   Higher is better    ·    Lines show the trial range. Gain is relative to ONNX Runtime."
+        subtitle = "Median inputs per second   ↑   Higher is better    ·    Each item counts once. Lines show trial ranges. Gain is relative to ONNX Runtime."
         headings = ("Median", "Range", "Gain")
         columns = (1.32, 1.97, 2.37)
         if study:
@@ -153,6 +153,8 @@ def paired(results, models, path, *, throughput, study=None, aggregate=False):
                 )
             if ax is axes[0]:
                 model, task, *_ = models[data["model"]]
+                if throughput and not study:
+                    task = f"{models[data['model']][3]}/s · {task}"
                 center = pos + (len(selected) - 1) / 2
                 for text, dy, size, color, weight in [
                     (model, -0.17, 11.5, INK, "bold"),

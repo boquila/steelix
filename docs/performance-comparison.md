@@ -1,10 +1,10 @@
 # Switching from ONNX Runtime to Steelix
 
-**Steelix had higher median throughput in 24/24 comparisons.** All image, audio and sentence outputs passed the per-value check. Some EmbeddingGemma token values exceeded tolerance in both runtimes. Every token vector passed the error and similarity checks.
+**Steelix had higher median throughput in 30/30 comparisons.** All image, audio and sentence outputs passed the per-value check. Some EmbeddingGemma token values exceeded tolerance in both runtimes. Every token vector passed the error and similarity checks.
 
-Both runtimes used the same files, inputs and PC. A batch groups multiple inputs into one call. ONNX Runtime gained more from [batching](#batching) in some cases.
+Both runtimes used the same files, inputs and PC. Throughput counts each image, clip or passage once. A batch of four returns four results per call. ONNX Runtime gained more from [batching](#batching) in 11/20 comparisons.
 
-Both runtimes ran on CPU. The second comparison pairs Steelix WGPU (Vulkan HAL) with ONNX Runtime WebGPU. ONNX Runtime allows WebGPU + CPU for DINOv3 ViT-S/16, EmbeddingGemma 300M. Steelix reads token embeddings on CPU.
+Both runtimes ran on CPU. The second comparison pairs Steelix WGPU (Vulkan HAL) with ONNX Runtime WebGPU (Vulkan). ONNX Runtime allows WebGPU (Vulkan) + CPU for DINOv3 ViT-S/16, EmbeddingGemma 300M. Steelix reads token embeddings on CPU.
 
 **EmbeddingGemma** uses short passages. Padding fills about half the space across all eight passages at 128 tokens each. Longer text can scale differently.
 
@@ -48,7 +48,7 @@ AddressSanitizer (ASan) observes Rust and native Windows heap requests. Zero mea
 </details>
 
 <details>
-<summary>Output accuracy · 36/48 checks passed every value within tolerance</summary>
+<summary>Output accuracy · 48/60 checks passed every value within tolerance</summary>
 
 ![Maximum and mean absolute errors and values outside tolerance, with separate token and sentence results](assets/performance-accuracy.png)
 
@@ -61,10 +61,11 @@ AddressSanitizer (ASan) observes Rust and native Windows heap requests. Zero mea
 | --- | --- |
 | System | AMD Ryzen 9 9950X3D 16-Core Processor · 8 CPU inference threads · Windows-11-10.0.26300-SP0 |
 | CPU setup | The thread count applies to inference. Setup can use additional workers. Steelix prefers separate cores sharing one cache. ONNX Runtime uses its default placement. |
-| Steelix [`1d7490c`](https://github.com/boquila/steelix/commit/1d7490c59d8c154262f036bb7b954d5795f0e5dd) | WGPU · NVIDIA GeForce RTX 5080 (Vulkan HAL) |
-| ONNX Runtime `rel-1.31.0` | WebGPU · NVIDIA GeForce RTX 5080 · graphics API unreported. |
-| Batch setup | Steelix fixes input dimensions at load time. ONNX Runtime uses the original dynamic dimensions for DINOv3, Perch and EmbeddingGemma. |
+| Steelix [`ea2e9ea`](https://github.com/boquila/steelix/commit/ea2e9eae72c5621737cedd96efe43c8f443b127a) | WGPU · NVIDIA GeForce RTX 5080 (Vulkan HAL) |
+| ONNX Runtime `rel-1.31.0` | WebGPU (Vulkan) · NVIDIA GeForce RTX 5080 · [Vulkan build](../tools/ultralytics/README.md#match-the-graphics-api) |
+| Batch setup | Steelix fixes input dimensions at load time. ONNX Runtime uses the original dynamic dimensions for SpeciesNet, DINOv3, Perch and EmbeddingGemma. |
 | YOLO26n-seg | 640 × 640 RGB. Dense detections and mask prototypes, before ranking. Batches 4 and 8 use temporary copies with updated batch dimensions, reshape and resize constants. All three ONNX files matched their pinned SHA-256 hashes. |
+| SpeciesNet v4.0.0a | 480 × 480 RGB, channels last. We check all 2,498 scores and the top class per image. |
 | DINOv3 ViT-S/16 | 224 × 224 RGB, ImageNet normalization. Produces 384 numbers describing each image. |
 | Perch v2 | Five-second mono clips at 32 kHz. Three from `bird.mp3`, four from `audio.mp3` and one from `combined.mp3`. |
 | EmbeddingGemma 300M | Eight [passages](../tools/passages.json) for text search. The tokenizer pads each passage to 128 tokens before timing. Steelix can reuse work for identical rows, including padding. Steelix reads selected embedding rows on the CPU, including for WGPU. We check all 768 numbers per token (`last_hidden_state`) and per passage (`sentence_embedding`). |
@@ -91,7 +92,7 @@ AddressSanitizer (ASan) observes Rust and native Windows heap requests. Zero mea
 | --- | --- |
 | Tools | Rust, Python 3.11+, FFmpeg and ONNX Runtime with WebGPU |
 | Windows heap counts | Install the MSVC AddressSanitizer component for x64. Without it the report shows missing values. |
-| Suite assets | `tools/study.py --suite` verifies DINOv3, Perch v2 and media in `target/study/`, plus EmbeddingGemma and YOLO26n-seg weights in `target/suite/`. |
+| Suite assets | `tools/study.py --suite` verifies SpeciesNet v4.0.0a, DINOv3, Perch v2 and media in `target/study/`, plus EmbeddingGemma and YOLO26n-seg weights in `target/suite/`. |
 | [EmbeddingGemma 300M](https://huggingface.co/onnx-community/embeddinggemma-300m-ONNX) | Pinned FP32 graph `onnx/model.onnx`, external weights `onnx/model.onnx_data` and tokenizer. |
 | YOLO26n-seg | [Weights](https://github.com/ultralytics/assets/releases/download/v8.4.0/yolo26n-seg.pt) for the dense ONNX export. Use PyTorch 2.12.1, Ultralytics 8.4.90 and ONNX Slim 0.1.94. |
 
@@ -99,11 +100,12 @@ AddressSanitizer (ASan) observes Rust and native Windows heap requests. Zero mea
 python -m pip install numpy onnx==1.22.0 onnxruntime==1.27.0 pillow matplotlib tokenizers==0.23.3 torch==2.12.1 ultralytics==8.4.90 onnxslim==0.1.94
 python tools/study.py --suite
 yolo export model=target/suite/yolo26n-seg.pt format=onnx opset=19 imgsz=640 device=cpu batch=1 simplify=True end2end=False
-python tools/benchmark_performance.py
+python tools/ultralytics/dawn.py
+python tools/benchmark_performance.py --dawn-vulkan target/ultralytics/dawn/build/webgpu_dawn.dll
 ```
 
 | Check | Command |
 | --- | --- |
-| Check outputs only | `python tools/benchmark_performance.py --probe` |
+| Check outputs only | `python tools/benchmark_performance.py --probe --dawn-vulkan target/ultralytics/dawn/build/webgpu_dawn.dll` |
 | Redraw with Matplotlib | `python tools/benchmark_performance.py --render docs/performance-comparison.json` |
 | Audit comparisons | `python tools/performance_gate.py` flags losses, nonzero ties and missing measurements. It reports zero allocation ties and verified low-score detector differences separately. |

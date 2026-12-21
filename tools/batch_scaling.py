@@ -105,9 +105,9 @@ def hub_chart(records, batches, api, path, *, label=str):
 def _chart(groups, api, path, *, graphics=None, embeddings=False):
     from matplotlib import pyplot as plt
     from matplotlib.patches import Patch
-    from matplotlib.ticker import MaxNLocator, MultipleLocator, StrMethodFormatter
+    from matplotlib.ticker import MaxNLocator, StrMethodFormatter
 
-    # The long study uses one column per batch. The four-model comparison
+    # The long study uses one column per batch. The detailed comparison
     # already labels every row with its batch and keeps two wide columns.
     study = None not in groups
     count = len(next(iter(groups.values())))
@@ -181,9 +181,7 @@ def _chart(groups, api, path, *, graphics=None, embeddings=False):
         ax.set_ylim(len(rows) - 0.5, -0.5)
         ax.set_yticks([])
         ax.tick_params(length=0, labelsize=9, colors=muted, pad=7)
-        ax.xaxis.set_major_locator(
-            MaxNLocator(nbins=3) if study else MultipleLocator(0.5)
-        )
+        ax.xaxis.set_major_locator(MaxNLocator(nbins=3 if study else 7))
         ax.xaxis.set_major_formatter(StrMethodFormatter("{x:g}×"))
         ax.grid(axis="x", color="#e2e8eb", lw=0.8)
         ax.axvline(1, color=muted, lw=1, ls="--", zorder=0)

@@ -26,6 +26,7 @@ PHOTOS = ("img.jpg", "embed/2.jpg", "embed/3.jpg", "embed/4.jpg")
 MANIFEST = json.loads(Path(__file__).with_suffix(".json").read_bytes())
 MODELS = MANIFEST["models"]
 PHOTO_MODELS = {name for name, spec in MODELS.items() if spec.get("photos")}
+SPECIESNET = "SpeciesNetv4.0.0a"
 GEMMA = "embeddinggemma-300m"
 SUITE = ROOT / "target/suite"
 GEMMA_DIR = SUITE / GEMMA
@@ -164,7 +165,7 @@ def main(argv=None):
     selection.add_argument(
         "--suite",
         action="store_true",
-        help="Prepare all four benchmarks, including YOLO weights for ONNX export",
+        help="Prepare the detailed benchmarks, including YOLO weights for ONNX export",
     )
     selection.add_argument(
         "--only",
@@ -183,7 +184,9 @@ def main(argv=None):
         "--no-media", action="store_true", help="Skip benchmark photos and audio"
     )
     args = parser.parse_args(argv)
-    models = ("dinov3-vits16", "perch-v2") if args.suite else args.only or MODELS
+    models = args.only or MODELS
+    if args.suite:
+        models = [name for name in MANIFEST["suite"] if name in MODELS]
     for name in models:
         print(name, flush=True)
         stage(MODELS[name], DIRECTORY / "models" / f"{name}.onnx", args.source)

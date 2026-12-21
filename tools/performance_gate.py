@@ -130,7 +130,7 @@ def validate_protocol(data):
 
 def valid_outputs(model, batch, outputs):
     """Keep elementwise checks on every task output. Also check each text vector."""
-    from study import GEMMA
+    from study import GEMMA, SPECIESNET
 
     if not outputs:
         return False
@@ -140,6 +140,7 @@ def valid_outputs(model, batch, outputs):
             ("output0", [batch, 116, 8400]),
             ("output1", [batch, 32, 160, 160]),
         ],
+        SPECIESNET: [("Identity:0", [batch, 2498])],
         "dinov3-vits16": [("image_embeds", [batch, 384])],
         "perch-v2": [
             ("embedding", [batch, 1536]),
@@ -154,6 +155,8 @@ def valid_outputs(model, batch, outputs):
     }
     if signatures != expected.get(model):
         return False
+    if model == SPECIESNET and outputs[0].get("changed_labels") != 0:
+        return False
     if model != GEMMA:
         return all(o["outside_tolerance"] == 0 for o in outputs)
     for o, count in zip(outputs, (128 * batch, batch), strict=True):
@@ -166,6 +169,22 @@ def valid_outputs(model, batch, outputs):
         ):
             return False
     return outputs[1]["outside_tolerance"] == 0
+
+
+def valid_checks(data):
+    """Require one checked result for every batch, backend and runtime."""
+    expected = {
+        (batch, device, rt)
+        for batch in (1, 4, 8)
+        for device in ("cpu", "wgpu")
+        for rt in ("ort", "steelix")
+    }
+    checks = data.get("checks", [])
+    return len(checks) == len(expected) and expected == {
+        (c["batch"], c["backend"], c["runtime"])
+        for c in checks
+        if valid_outputs(data["model"], c["batch"], c["outputs"])
+    }
 
 
 def outcome(a, b, higher=False):
@@ -217,7 +236,7 @@ def chart(results, models, path):
     rows = list(matrix(results))
     gains = batch_gains(results, models)
     columns = list(METRICS.items())
-    columns.insert(1, ("batch_gain", "Gain ↑"))
+    columns.insert(1, ("batch_gain", "Scaling ↑"))
     api, baseline, fallback = latency_plot.gpu_backends(results, models)
     fig, ax = plt.subplots(figsize=(18, 2.35 + 0.38 * len(rows)))
     left = -6
@@ -241,7 +260,7 @@ def chart(results, models, path):
     label(
         left,
         -2.55,
-        "S = Steelix    ·    O = ONNX Runtime    ·    = tie    ·    ? missing    ·    ↑ higher wins    ·    ↓ lower wins    ·    Gain = throughput relative to batch 1",
+        "S = Steelix    ·    O = ONNX Runtime    ·    = tie    ·    ? missing    ·    ↑ higher wins    ·    ↓ lower wins    ·    Scaling = throughput relative to each runtime’s own batch 1",
         True,
         10,
     )
@@ -334,31 +353,7 @@ def audit(suite, hub, urls):
         if data["binaries"] != builds:
             raise ValueError("Mixed benchmark executables")
         results.append((data, summarize(data, [trial_row(t) for t in data["trials"]])))
-        expected = {
-            (batch, device, rt)
-            for batch in (1, 4, 8)
-            for device in BACKENDS
-            for rt in ("ort", "steelix")
-        }
-        actual = {
-            (c["batch"], c["backend"], c["runtime"])
-            for c in data["checks"]
-            if valid_outputs(data["model"], c["batch"], c["outputs"])
-        }
-        signatures = {
-            tuple((o["name"], tuple(o["shape"][1:])) for o in c["outputs"])
-            for c in data["checks"]
-        }
-        if (
-            actual != expected
-            or len(data["checks"]) != len(expected)
-            or len(signatures) != 1
-            or any(
-                o["shape"][:1] != [c["batch"]]
-                for c in data["checks"]
-                for o in c["outputs"]
-            )
-        ):
+        if not valid_checks(data):
             yield data["model"], "output check", "missing or failed"
     labels = {
         (

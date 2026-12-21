@@ -8,7 +8,7 @@ Run ONNX models in Rust on CPU or WGPU.
 
 </div>
 
-[![YOLO26n-seg, DINOv3, Perch v2 and EmbeddingGemma on CPU, Steelix WGPU (Vulkan HAL) and ONNX Runtime WebGPU](docs/assets/performance-overview.png)](docs/performance-comparison.md)
+[![YOLO26n-seg, SpeciesNet v4.0.0a, DINOv3, Perch v2 and EmbeddingGemma on CPU, Steelix WGPU (Vulkan HAL) and ONNX Runtime WebGPU (Vulkan)](docs/assets/performance-overview.png)](docs/performance-comparison.md)
 
 [**All 110 Ultralytics models in one plot**](docs/assets/ultralytics-all.svg) · [Test setup and individual tasks](docs/ultralytics.md)
 
