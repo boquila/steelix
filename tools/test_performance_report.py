@@ -530,6 +530,26 @@ class ReportTests(unittest.TestCase):
 
                 self.assertTrue(valid_outputs(name, batch, check["outputs"]))
 
+    def test_gate_requires_each_output_name_and_shape(self):
+        from performance_gate import valid_outputs
+
+        for data in self.raw["models"]:
+            check = data["checks"][0]
+            name = data["model"]
+            batch = check["batch"]
+            outputs = check["outputs"]
+            for i, out in enumerate(outputs):
+                with self.subTest(model=name, output=out["name"]):
+                    rows = deepcopy(outputs)
+                    rows.pop(i)
+                    self.assertFalse(valid_outputs(name, batch, rows))
+                    rows = deepcopy(outputs)
+                    rows[i]["name"] += "_different"
+                    self.assertFalse(valid_outputs(name, batch, rows))
+                    rows = deepcopy(outputs)
+                    rows[i]["shape"][-1] += 1
+                    self.assertFalse(valid_outputs(name, batch, rows))
+
     def test_text_validation_rejects_bad_tokens_and_sentence_values(self):
         from performance_gate import valid_outputs
 

@@ -135,18 +135,27 @@ def valid_outputs(model, batch, outputs):
     if not outputs:
         return False
     signatures = [(o["name"], o["shape"]) for o in outputs]
-    if model == "yolo26n-seg" and signatures != [
-        ("output0", [batch, 116, 8400]),
-        ("output1", [batch, 32, 160, 160]),
-    ]:
+    expected = {
+        "yolo26n-seg": [
+            ("output0", [batch, 116, 8400]),
+            ("output1", [batch, 32, 160, 160]),
+        ],
+        "dinov3-vits16": [("image_embeds", [batch, 384])],
+        "perch-v2": [
+            ("embedding", [batch, 1536]),
+            ("spatial_embedding", [batch, 16, 4, 1536]),
+            ("spectrogram", [batch, 500, 128]),
+            ("label", [batch, 14795]),
+        ],
+        GEMMA: [
+            ("last_hidden_state", [batch, 128, 768]),
+            ("sentence_embedding", [batch, 768]),
+        ],
+    }
+    if signatures != expected.get(model):
         return False
     if model != GEMMA:
         return all(o["outside_tolerance"] == 0 for o in outputs)
-    if signatures != [
-        ("last_hidden_state", [batch, 128, 768]),
-        ("sentence_embedding", [batch, 768]),
-    ]:
-        return False
     for o, count in zip(outputs, (128 * batch, batch), strict=True):
         if not (
             o.get("vectors") == count
