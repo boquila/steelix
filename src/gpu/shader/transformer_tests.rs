@@ -867,6 +867,7 @@ fn projection_tiles_do_not_cross_batch_edges() {
         (7, 288, 68),
         (129, 384, 256),
         (513, 384, 1024),
+        (833, 384, 640),
     ] {
         let x: Vec<_> = (0..2 * m * k).map(|i| (i / k) as f32).collect();
         let w: Vec<_> = (0..2 * k * n)
@@ -1867,6 +1868,22 @@ fn normalization_fusion_keeps_dependencies_and_shared_results() {
     ));
     assert_eq!(p.steps[0].dst, 7);
     assert_eq!(p.steps[1].src, [0, 7, 4, 5, 1]);
+}
+
+#[test]
+fn square_projection_preserves_the_batched_grid() {
+    use super::super::Kernel;
+    let (m, k, n) = (833usize, 384, 640);
+    let step = Step {
+        op: Op::MatMul { m, k, n },
+        src: vec![0, 1],
+        dst: 2,
+        len: 3 * m * n,
+    };
+    let kernel = Kernel::Standard(&step);
+    let (_, grid) = kernel.program();
+    assert_eq!(grid, [10, 3 * 14]);
+    assert_staged_projection(&kernel);
 }
 
 #[test]

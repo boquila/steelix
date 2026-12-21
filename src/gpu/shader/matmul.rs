@@ -104,8 +104,9 @@ fn panels(
     let lanes = height * tw;
     let left_len = tile * 4;
     let right_len = 16 * tw;
-    // No implicit workgroup clear. Lanes write complete, consecutive
-    // sections of both arrays, including at the clamped matrix edges.
+    // Make each tile axis explicit in shared memory. The unrolled
+    // multiply then varies only the lane index on each read. Lanes fill
+    // both panels at clamped edges too, so no workgroup clear is needed.
     assert!(left_len % lanes == 0 && right_len % lanes == 0);
     let blocks = m.div_ceil(tile);
     let gx = cols.div_ceil(tw);
@@ -252,12 +253,17 @@ fn panels(
             var x{offset}=load(row{offset},t%4u);"
         )
         .unwrap();
-        write!(extra_store, "left[t+{offset}u]=x{offset};").unwrap();
+        let row = format!("(t+{offset}u)/4u");
+        write!(
+            extra_store,
+            "left[{row}/{height}u][{row}%{height}u][t%4u]=x{offset};"
+        )
+        .unwrap();
         write!(prefetch, "x{offset}=load(row{offset},t%4u+pn);").unwrap();
     }
     for row in (height..16).step_by(height) {
         write!(extra_load, "var v{row}=b[wbase+{row}u*{cols}u];").unwrap();
-        write!(extra_store, "right[t+{}u]=v{row};", row * tw).unwrap();
+        write!(extra_store, "right[l.y+{row}u][l.x]=v{row};").unwrap();
         write!(prefetch, "v{row}=b[wbase+(4u*pn+{row}u)*{cols}u];").unwrap();
     }
     let mut code = format!("
@@ -267,8 +273,8 @@ fn panels(
             @group(0) @binding({destination}) var<storage,read_write> dst:array<vec4<f32>>;
             {gather}
             fn load(row:u32,col:u32)->vec4<f32>{{{read}}}
-            var<workgroup> left: array<vec4<f32>,{left_len}>;
-            var<workgroup> right: array<vec4<f32>,{right_len}>;
+            var<workgroup> left: array<array<array<vec4<f32>,4>,{height}>,4>;
+            var<workgroup> right: array<array<vec4<f32>,{tw}>,16>;
             @compute @workgroup_size({tw},{height}) fn main(@builtin(local_invocation_id) l:vec3<u32>, @builtin(workgroup_id) id:vec3<u32>){{
                 let g={order};
                 let batch=g.y/{blocks}u;
@@ -282,8 +288,8 @@ fn panels(
                 var bv=b[wbase];
                 {extra_load}
                 for(var p=0u;p<{depth}u;p+=4u){{
-                    left[t]=av;
-                    right[t]=bv;
+                    left[t/4u/{height}u][t/4u%{height}u][t%4u]=av;
+                    right[l.y][l.x]=bv;
                     {extra_store}
                     let pn=min(p+4u,{depth}u-4u);
                     av=load(row,t%4u+pn);
@@ -294,10 +300,10 @@ fn panels(
     // four adjacent columns in each of four rows.
     for i in 0..4 {
         for r in 0..4 {
-            write!(code, "let x{i}_{r}=left[l.y*4u+{}u];", r * tile + i).unwrap();
+            write!(code, "let x{i}_{r}=left[{r}][l.y][{i}];").unwrap();
         }
         for q in 0..4 {
-            write!(code, "let w{i}_{q}=right[l.x+{}u];", (i * 4 + q) * tw).unwrap();
+            write!(code, "let w{i}_{q}=right[{}][l.x];", i * 4 + q).unwrap();
             for r in 0..4 {
                 write!(code, "z{r}=fma(vec4<f32>(x{i}_{r}[{q}]),w{i}_{q},z{r});").unwrap();
             }
@@ -305,17 +311,17 @@ fn panels(
     }
     code.push_str("workgroupBarrier();}");
     if maximum {
-        // Reuse left after the last barrier to reduce 64 scores per
+        // Reuse right after the last barrier to reduce 64 scores per
         // column. All lanes finish the reduction before discarding tails.
         code.push_str(
-            "left[t]=max(max(z0,z1),max(z2,z3));workgroupBarrier();
-        for(var stride=128u;stride>=16u;stride/=2u){
-            if(t<stride){left[t]=max(left[t],left[t+stride]);}
+            "right[l.y][l.x]=max(max(z0,z1),max(z2,z3));workgroupBarrier();
+        for(var stride=8u;stride>=1u;stride/=2u){
+            if(l.y<stride){right[l.y][l.x]=max(right[l.y][l.x],right[l.y+stride][l.x]);}
             workgroupBarrier();
         }",
         );
         code.push_str(tail);
-        write!(code, "if(t<16u){{dst[g.y*{cols}u+j]=left[t];}}").unwrap();
+        write!(code, "if(l.y==0u){{dst[g.y*{cols}u+j]=right[0][l.x];}}").unwrap();
     } else {
         code.push_str(tail);
         // Finish a partial patch depth in registers, keeping the input
@@ -422,8 +428,8 @@ pub(super) fn heads(m: usize, k: usize, n: usize, len: usize) -> (String, [u32; 
     (code, [gx as u32, gy as u32])
 }
 
-// Stage at most 12 KiB of tiles plus one shared counter per group. A wide
-// pooled projection covers one 64-row window and up to 128 columns.
+// Stage at most 16 KiB per group, including the shared count used by
+// smaller compact tiles. Pooled tiles cover one 64-row window each.
 pub(super) fn projection(
     m: usize,
     k: usize,
@@ -443,9 +449,14 @@ pub(super) fn projection(
     } else if pool {
         (64, 128, 8, 16)
     } else if n.is_multiple_of(128) && m.div_ceil(64) * (n / 128) >= 64 {
-        // Wide tiles reuse each input row across twice as many columns.
-        // Reserve them for full panels with enough independent groups.
-        (32, 128, 4, 16)
+        // For tall matrices, a square tile reuses each weight across
+        // twice as many rows and halves the number of barriers. Shorter
+        // matrices benefit from sharing inputs across more columns.
+        if m >= 768 {
+            (64, 64, 8, 32)
+        } else {
+            (32, 128, 4, 16)
+        }
     } else if m <= 256 && n <= 1536 {
         // Smaller output tiles launch enough groups for short sequences.
         (16, 32, 8, 32)
@@ -512,8 +523,16 @@ pub(super) fn projection(
     } else {
         String::new()
     };
+    // The pooled tile has exactly one input vector per lane, in
+    // lane order. Other shapes stage rows in the order read below.
+    let left = if pool {
+        debug_assert_eq!(tm * step, lanes);
+        format!("array<vec4<f32>,{lanes}>")
+    } else {
+        format!("array<array<array<vec4<f32>,{step}>,{th}>,{rows}>")
+    };
     let panel = if gate {
-        format!("var<workgroup> second:array<vec4<f32>,{}>;", tn * step)
+        format!("var<workgroup> second:array<array<vec4<f32>,{tw}>,{tk}>;")
     } else {
         String::new()
     };
@@ -523,14 +542,14 @@ pub(super) fn projection(
       {map}{scale}
       {activation}{panel}
       @group(0) @binding({output}) var<storage,read_write> dst:array<vec4<f32>>;
-      var<workgroup> left: array<vec4<f32>,{}>;
-      var<workgroup> right: array<vec4<f32>,{}>;
+      var<workgroup> left: {left};
+      var<workgroup> right: array<array<vec4<f32>,{tw}>,{tk}>;
       @compute @workgroup_size({tw},{th}) fn main(@builtin(local_invocation_id) l:vec3<u32>, @builtin(workgroup_id) id:vec3<u32>){{
           let g={order};
           let batch=g.y/{blocks}u;
           let start=g.y%{blocks}u*{tm}u;
-          let j=g.x*{}u+l.x;
-          let t=l.y*{tw}u+l.x;",tm*step,tn*step,tn/4);
+          let j=g.x*{tw}u+l.x;
+          let t=l.y*{tw}u+l.x;");
     if compact {
         code.push_str(
             "if(t==0u){total=runs[0];}
@@ -548,19 +567,28 @@ pub(super) fn projection(
     }
     for a in 0..tm * step / lanes {
         let offset = a * lanes;
+        let local = format!("(t+{offset}u)/{step}u");
         let row = if matches!(store, Store::PackedInput) {
-            format!("min(start+(t+{offset}u)/{step}u,runCount-1u)")
+            format!("min(start+{local},runCount-1u)")
         } else if compact {
-            format!("runs[1u+min(start+(t+{offset}u)/{step}u,runCount-1u)]")
+            format!("runs[1u+min(start+{local},runCount-1u)]")
         } else {
-            format!("batch*{m}u+min(start+(t+{offset}u)/{step}u,{m}u-1u)")
+            format!("batch*{m}u+min(start+{local},{m}u-1u)")
         };
         write!(
             code,
             "let p{a}=({row})*{depth}u+t%{step}u;var av{a}=a[p{a}];"
         )
         .unwrap();
-        write!(writes, "left[t+{}u]=av{a};", a * lanes).unwrap();
+        if pool {
+            writes.push_str("left[t]=av0;");
+        } else {
+            write!(
+                writes,
+                "left[{local}/{th}u][{local}%{th}u][t%{step}u]=av{a};"
+            )
+            .unwrap();
+        }
         write!(prefetch, "av{a}=a[p{a}+pn];").unwrap();
     }
     for b in 0..tn * step / lanes {
@@ -570,28 +598,32 @@ pub(super) fn projection(
             b * lanes,
         )
         .unwrap();
-        write!(writes, "right[t+{}u]=bv{b};", b * lanes).unwrap();
+        write!(writes, "right[l.y+{}u][l.x]=bv{b};", b * th).unwrap();
         write!(prefetch, "bv{b}=b[w{b}+4u*pn*{pitch}u];").unwrap();
         if gate {
             write!(code, "var cv{b}=extra[w{b}];").unwrap();
-            write!(writes, "second[t+{}u]=cv{b};", b * lanes).unwrap();
+            write!(writes, "second[l.y+{}u][l.x]=cv{b};", b * th).unwrap();
             write!(prefetch, "cv{b}=extra[w{b}+4u*pn*{pitch}u];").unwrap();
         }
     }
     write!(code,"for(var p=0u;p<{depth}u;p+={step}u){{{writes}let pn=min(p+{step}u,{depth}u-{step}u);{prefetch}workgroupBarrier();").unwrap();
     for i in 0..step {
         for r in 0..rows {
-            write!(
-                code,
-                "let x{i}_{r}=left[l.y*{step}u+{}u];",
-                r * th * step + i
-            )
-            .unwrap();
+            if pool {
+                write!(
+                    code,
+                    "let x{i}_{r}=left[l.y*{step}u+{}u];",
+                    r * th * step + i
+                )
+                .unwrap();
+            } else {
+                write!(code, "let x{i}_{r}=left[{r}][l.y][{i}];").unwrap();
+            }
         }
         for q in 0..4 {
-            write!(code, "let val{i}_{q}=right[l.x+{}u];", (i * 4 + q) * tn / 4).unwrap();
+            write!(code, "let val{i}_{q}=right[{}][l.x];", i * 4 + q).unwrap();
             if gate {
-                write!(code, "let u{i}_{q}=second[l.x+{}u];", (i * 4 + q) * tn / 4).unwrap();
+                write!(code, "let u{i}_{q}=second[{}][l.x];", i * 4 + q).unwrap();
             }
             for r in 0..rows {
                 if gate {
@@ -641,16 +673,16 @@ pub(super) fn projection(
         code.push_str(
             "let amax=max(max(z0,z1),max(z2,z3));
             let bmax=max(max(z4,z5),max(z6,z7));
-            left[t]=max(amax,bmax);
+            right[l.y][l.x]=max(amax,bmax);
             workgroupBarrier();
-            for(var stride=128u;stride>=32u;stride/=2u){
-                if(t<stride){left[t]=max(left[t],left[t+stride]);}
+            for(var stride=4u;stride>=1u;stride/=2u){
+                if(l.y<stride){right[l.y][l.x]=max(right[l.y][l.x],right[l.y+stride][l.x]);}
                 workgroupBarrier();
             }",
         );
         write!(
             code,
-            "if(t<32u && j<{pitch}u){{dst[g.y*{pitch}u+j]=left[t];}}"
+            "if(l.y==0u && j<{pitch}u){{dst[g.y*{pitch}u+j]=right[0][l.x];}}"
         )
         .unwrap();
     } else {
