@@ -2116,7 +2116,7 @@ fn resized_sum_on_wgpu() {
 
 #[test]
 fn normalization_across_full_and_partial_vectors() {
-    for width in [33i64, 64, 384, 1024] {
+    for width in [31i64, 32, 33, 48, 63, 64, 384, 1024] {
         let graph = model(
             &[3, width],
             vec![node(

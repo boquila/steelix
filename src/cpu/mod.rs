@@ -340,7 +340,7 @@ impl Cpu {
                     continue;
                 }
                 if let Op::LayerNorm { width, .. } = s.op
-                    && width >= 64
+                    && width >= 32
                     && width.is_multiple_of(16)
                 {
                     kernels[index] = Kernel::Vectorized;
