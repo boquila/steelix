@@ -144,6 +144,8 @@ fn fuse_residuals(graph: &mut Plan) {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Panels {
     Direct,
+    Whole48,
+    Whole64,
     Strip32,
     Strip128,
     Paired(simd::projection::Slabs),
@@ -166,6 +168,47 @@ fn panels(m: usize, k: usize, n: usize, workers: usize) -> Panels {
         }
     } else {
         Panels::Direct
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+fn packed_projection(
+    kernel: Kernel,
+    [m, k, n]: [usize; 3],
+    workers: usize,
+    masked: bool,
+    words: usize,
+) -> Kernel {
+    // A fused store already chose its layout before the graph was lowered.
+    let mut layout = match kernel {
+        Kernel::Projected(_, layout) => layout,
+        _ => panels(m, k, n, workers),
+    };
+    // For ordinary FP32 panels, keep a whole output band in registers
+    // through K when its weights fit in 512 KiB and bands divide evenly
+    // across workers. Keep row splits, K strips and compressed weights as planned.
+    if layout == Panels::Direct
+        && !masked
+        && m >= 384
+        && (256..=2048).contains(&k)
+        && n >= 256
+        && n.is_multiple_of(32)
+        && k.checked_mul(n) == Some(words)
+        && words < 16 * 1024 * 1024
+    {
+        if n.is_multiple_of(64) && (n / 64).is_multiple_of(workers) {
+            layout = Panels::Whole64;
+        } else if n.is_multiple_of(48) && (n / 48).is_multiple_of(workers) {
+            layout = Panels::Whole48;
+        }
+    }
+    // Skipped rows still use the original packed panels. Only the dense
+    // fallback of a shared row scan takes the new schedule.
+    match kernel {
+        Kernel::Projected(op, _) => Kernel::Projected(op, layout),
+        Kernel::Compact(part, _) => Kernel::Compact(part, layout),
+        _ if masked && gate::eligible(m, k, n) => Kernel::Compact(gate::Part::First, layout),
+        _ => Kernel::Projection(layout),
     }
 }
 
@@ -322,23 +365,16 @@ impl Cpu {
                         .and_then(|v| v.checked_mul(k))
                 {
                     pool.install(|| pack::projection(weights, k, n, capacity));
-                    if matches!(kernels[index], Kernel::Projected(..)) {
-                        continue;
-                    }
-                    let panels = panels(m, k, n, pool.current_num_threads());
-                    kernels[index] = match s.op {
-                        Op::MatMul { .. }
-                            if (masked || matches!(kernels[index], Kernel::Compact(..)))
-                                && gate::eligible(m, k, n) =>
-                        {
-                            let part = match kernels[index] {
-                                Kernel::Compact(part, _) => part,
-                                _ => gate::Part::First,
-                            };
-                            Kernel::Compact(part, panels)
-                        }
-                        Op::MatMul { .. } => Kernel::Projection(panels),
-                        _ => Kernel::Vectorized,
+                    kernels[index] = if matches!(s.op, Op::MatMul { .. }) {
+                        packed_projection(
+                            kernels[index],
+                            [m, k, n],
+                            pool.current_num_threads(),
+                            masked,
+                            weights.len(),
+                        )
+                    } else {
+                        Kernel::Vectorized
                     };
                 }
                 if let Op::Conv(mut c) = s.op {

@@ -670,10 +670,17 @@ unsafe fn project_packed<const MAX: bool, const POST: bool, const WORDS: usize>(
     finish: impl Fn(__m512, usize, usize) -> __m512 + Sync,
 ) {
     // SAFETY: each tiled route requires complete weight panels and a
-    // full-size destination. Only paired panels support a final store op.
+    // full-size destination. Only the K strips exclude a final store op.
     unsafe {
         match layout {
             Panels::Direct => {}
+            Panels::Whole48 | Panels::Whole64 => {
+                assert!(!MAX && WORDS == 32 && n.is_multiple_of(32));
+                if layout == Panels::Whole48 {
+                    return projection::whole::<3>([m, k, n], x, weights, dst, finish);
+                }
+                return projection::whole::<4>([m, k, n], x, weights, dst, finish);
+            }
             Panels::Paired(slabs) => {
                 assert!(!MAX && n.is_multiple_of(64));
                 return projection::paired::<WORDS>(slabs, [m, k, n], x, weights, dst, finish);

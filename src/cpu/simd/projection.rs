@@ -29,6 +29,60 @@ pub(super) unsafe fn load<const WORDS: usize>(p: *const f32) -> [__m512; 2] {
     }
 }
 
+// Only complete 48- or 64-column bands are assigned to a worker.
+// Six rows use 18 or 24 accumulators and at most four weight vectors.
+// Keep the post-op outside the K loop and store each result once.
+#[target_feature(enable = "avx512f")]
+pub(super) unsafe fn whole<const V: usize>(
+    [m, k, n]: [usize; 3],
+    x: &[f32],
+    weights: &[f32],
+    dst: &mut [f32],
+    finish: impl Fn(__m512, usize, usize) -> __m512 + Sync,
+) {
+    const { assert!(V == 3 || V == 4) };
+    let width = V * 16;
+    assert!(n.is_multiple_of(width));
+    let out = Output(dst.as_mut_ptr());
+    (0..n / width).into_par_iter().for_each(|band| {
+        let col = band * width;
+        // SAFETY: project verified complete FP32 panels and m rows of x and dst.
+        // Each task writes just its own columns, including in the short
+        // final tile. Only inactive accumulators repeat a source row.
+        unsafe {
+            // Every 16-lane vector is contained within one physical
+            // 32-column panel, even when a 48-column band starts
+            // mid-panel. Advancing by 32 visits its k rows in order.
+            let ptr: [_; V] = std::array::from_fn(|v| {
+                let c = col + v * 16;
+                weights.as_ptr().add(c / 32 * k * 32 + c % 32)
+            });
+            for start in (0..m).step_by(6) {
+                let rows = (m - start).min(6);
+                let input: [_; 6] =
+                    std::array::from_fn(|r| x.as_ptr().add((start + r.min(rows - 1)) * k));
+                let mut acc = [[_mm512_setzero_ps(); V]; 6];
+                for t in 0..k {
+                    let w: [_; V] = std::array::from_fn(|v| _mm512_loadu_ps(ptr[v].add(t * 32)));
+                    for (r, row) in acc.iter_mut().enumerate() {
+                        let scalar = _mm512_set1_ps(*input[r].add(t));
+                        for j in 0..V {
+                            row[j] = _mm512_fmadd_ps(scalar, w[j], row[j]);
+                        }
+                    }
+                }
+                for (r, row) in acc.iter().take(rows).enumerate() {
+                    for (j, &z) in row.iter().enumerate() {
+                        let column = col + j * 16;
+                        let offset = (start + r) * n + column;
+                        _mm512_storeu_ps(out.ptr().add(offset), finish(z, column, offset));
+                    }
+                }
+            }
+        }
+    });
+}
+
 // For wide projections, a complete weight panel can exceed the private
 // cache. Visit consecutive panels together in strips of up to 32 KiB and reuse the same
 // input rows across all panels. Accumulate in output storage, in K order.
@@ -519,6 +573,105 @@ fn paired_panels_keep_k_order_and_all_row_tails() {
     }
 }
 
+#[test]
+fn whole_bands_only_refine_unmasked_f32_direct_projections() {
+    use Panels::*;
+    let choose = |m, k, n, workers| {
+        let Kernel::Projection(layout) =
+            packed_projection(Kernel::Generic, [m, k, n], workers, false, k * n)
+        else {
+            unreachable!()
+        };
+        layout
+    };
+    assert_eq!(choose(201, 384, 384, 8), Direct);
+    assert_eq!(choose(402, 384, 384, 8), Whole48);
+    assert_eq!(choose(804, 1536, 384, 8), Whole48);
+    assert_eq!(choose(1608, 384, 1536, 8), Whole64);
+    assert_eq!(choose(804, 384, 384, 5), Direct);
+    assert_eq!(choose(804, 384, 385, 8), Direct);
+    assert_eq!(choose(804, 2049, 384, 8), Direct);
+    assert_eq!(choose(804, 512, 32768, 8), Direct);
+    assert_eq!(choose(384, 768, 256, 2), Strip32);
+    for n in [768, 1024] {
+        let expected = panels(804, 768, n, 8);
+        assert!(matches!(expected, Paired(_)));
+        assert_eq!(choose(804, 768, n, 8), expected);
+        let fused = Kernel::Projected(post::Finish::Residual(true), expected);
+        for words in [768 * n, 768 * n / 2] {
+            // The fused plan already owns its row cuts. Do not select them again.
+            let chosen = packed_projection(fused, [804, 768, n], 3, false, words);
+            assert!(matches!(chosen, Kernel::Projected(_, p) if p == expected));
+        }
+    }
+    let choose =
+        |kernel, masked, words| packed_projection(kernel, [384, 384, 384], 8, masked, words);
+    let full = 384 * 384;
+    let sibling = Kernel::Compact(gate::Part::Next, Direct);
+    assert!(matches!(
+        choose(sibling, false, full),
+        Kernel::Compact(gate::Part::Next, Whole48)
+    ));
+    assert!(matches!(
+        choose(sibling, false, full / 2),
+        Kernel::Compact(gate::Part::Next, Direct)
+    ));
+    assert!(matches!(
+        choose(Kernel::Generic, true, full),
+        Kernel::Compact(gate::Part::First, Direct)
+    ));
+    let fused = Kernel::Projected(post::Finish::Gelu(Map::Gelu), Direct);
+    assert!(matches!(
+        choose(fused, false, full),
+        Kernel::Projected(_, Whole48)
+    ));
+    assert!(matches!(
+        choose(fused, false, full / 2),
+        Kernel::Projected(_, Direct)
+    ));
+}
+
+#[test]
+fn whole_bands_keep_k_order_and_finish_every_row_tail() {
+    if !is_x86_feature_detected!("avx512f") {
+        return;
+    }
+    let values = |length: usize| {
+        (0..length)
+            .map(|i| (i * 37 % 127) as f32 * 0.013 - 0.75)
+            .collect::<Vec<_>>()
+    };
+    // 192 columns include several 48-column bands starting halfway through a panel.
+    for m in 6..12 {
+        let (k, n) = (37, 192);
+        let input = [
+            values((m + 1) * k),
+            values(k * n),
+            values(n),
+            values(m * n),
+            values(n),
+        ];
+        let src = |i: usize| input[i].as_slice();
+        let mut reference = vec![0.; m * n];
+        let mut actual = vec![f32::NAN; m * n];
+        for op in [post::Finish::Gelu(Map::Gelu), post::Finish::Residual(true)] {
+            // SAFETY: AVX-512F detected. All routes have complete FP32 panels.
+            unsafe {
+                projected(op, Panels::Direct, [m, k, n], src, &mut reference);
+                for layout in [Panels::Whole48, Panels::Whole64] {
+                    actual.fill(f32::NAN);
+                    projected(op, layout, [m, k, n], src, &mut actual);
+                    assert!(
+                        actual
+                            .iter()
+                            .zip(&reference)
+                            .all(|(a, b)| a.to_bits() == b.to_bits())
+                    );
+                }
+            }
+        }
+    }
+}
 #[test]
 fn plan_splits_only_when_workers_need_more_bands() {
     for (n, expected) in [(1024, 1), (768, 2), (640, 4)] {

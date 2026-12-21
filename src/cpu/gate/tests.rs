@@ -221,8 +221,20 @@ fn shared_scan_returns_to_paired_panels_after_repeated_rows() {
     if !is_x86_feature_detected!("avx512f") {
         return;
     }
-    let (m, k, n) = (384, 768, 512);
-    assert!(matches!(panels(m, k, n, 2), Panels::Paired(_)));
+    assert!(matches!(panels(384, 768, 512, 2), Panels::Paired(_)));
+    check_shared_scan(384, 768, 512, 1.);
+}
+
+#[test]
+fn whole_bands_share_a_scan_with_compressed_weights() {
+    if !is_x86_feature_detected!("avx512f") {
+        return;
+    }
+    // One matrix is losslessly compressible, the other needs all 32 bits.
+    check_shared_scan(392, 337, 288, f32::from_bits(0x3f80_0001));
+}
+
+fn check_shared_scan(m: usize, k: usize, n: usize, scale: f32) {
     let mut p = Plan {
         input: 0,
         input_shape: vec![m, k],
@@ -235,11 +247,12 @@ fn shared_scan_returns_to_paired_panels_after_repeated_rows() {
         steps: vec![],
     };
     // Two independent column selections with an exact scalar oracle.
-    for offset in [0, k - n] {
+    let selections = [(0, 1.), (k - n, scale)];
+    for (offset, factor) in selections {
         let w = p.slots.len();
         let mut weights = vec![0.; k * n];
         for j in 0..n {
-            weights[(offset + j) * n + j] = 1.;
+            weights[(offset + j) * n + j] = factor;
         }
         p.slots.push(Slot {
             size: k * n,
@@ -269,9 +282,11 @@ fn shared_scan_returns_to_paired_panels_after_repeated_rows() {
     let x = values(m * k, 13);
     for input in [x[..k].repeat(m), x] {
         runner.run(&input, &mut out).unwrap();
-        for (tensor, offset) in out.iter().zip([0, k - n]) {
+        for (tensor, (offset, factor)) in out.iter().zip(selections) {
             for (row, source) in tensor.as_slice().chunks_exact(n).zip(input.chunks_exact(k)) {
-                assert_eq!(row, &source[offset..offset + n]);
+                for (&got, &x) in row.iter().zip(&source[offset..offset + n]) {
+                    assert_eq!(got, x * factor);
+                }
             }
         }
     }

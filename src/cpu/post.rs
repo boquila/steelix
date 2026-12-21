@@ -118,8 +118,6 @@ fn match_store(
         }
         _ => return None,
     };
-    match panels(m, k, n, workers) {
-        layout @ (Panels::Direct | Panels::Paired(_)) => Some(Kernel::Projected(op, layout)),
-        Panels::Strip32 | Panels::Strip128 => None,
-    }
+    let layout = panels(m, k, n, workers);
+    matches!(layout, Panels::Direct | Panels::Paired(_)).then_some(Kernel::Projected(op, layout))
 }
