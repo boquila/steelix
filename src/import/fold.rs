@@ -161,6 +161,23 @@ pub(super) fn fuse(plan: &mut Plan) {
 }
 
 fn fold(last: &mut Step, next: &Step, slots: &mut [Slot], uses: &[usize]) -> bool {
+    // HardSwish is x * HardSigmoid(x) only for this exact slope and bias.
+    if let Op::Map(Map::HardSigmoid(alpha, 0.5)) = last.op
+        && alpha == 1. / 6.
+        && uses[last.dst] == 1
+        && last.len == next.len
+        && matches!(
+            next.op,
+            Op::Binary {
+                kind: Binary::Mul,
+                ..
+            }
+        )
+        && (next.src == [last.src[0], last.dst] || next.src == [last.dst, last.src[0]])
+    {
+        last.op = Op::Map(Map::HardSwish);
+        return true;
+    }
     // A one-sided DFT already pads the end of each signal with zeros.
     // Preserve the original row stride when removing an explicit pad.
     if let Op::Frames {

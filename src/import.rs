@@ -704,6 +704,10 @@ impl Builder {
             Ok(d)
         }
     }
+    // Folded constants may later be read in ONNX order as filters or indices.
+    fn live_image(&self, x: &Data) -> bool {
+        x.nhwc && self.plan.slots[x.id].initial.is_none()
+    }
     fn standard(&mut self, mut x: Data) -> Result<Data> {
         if !x.nhwc {
             return Ok(x);
@@ -874,7 +878,13 @@ impl Builder {
                     && y.shape[2..] == [1, 1]
                     && y.shape[1] == x.shape[1]
                     && (y.shape[0] == 1 || y.shape[0] == x.shape[0]);
-                let same = x.nhwc && y.nhwc && x.shape == y.shape || channel;
+                // A scalar has no spatial order. Keep the image contiguous between
+                // convolutions, including when the scalar is the left operand.
+                let scalar = |v: &Data| v.shape.len() <= 4 && self.plan.slots[v.id].size == 1;
+                let same = x.nhwc && y.nhwc && x.shape == y.shape
+                    || channel
+                    || self.live_image(&x) && scalar(&y)
+                    || self.live_image(&y) && scalar(&x);
                 let (x, y) = if same {
                     (x, y)
                 } else {

@@ -847,6 +847,9 @@ fn map_vector(kind: Map, v: __m512) -> __m512 {
     let f = _mm512_set1_ps;
     if matches!(kind, Map::Exp) {
         exp(v)
+    } else if matches!(kind, Map::HardSwish) {
+        let gate = _mm512_add_ps(_mm512_mul_ps(v, f(1. / 6.)), f(0.5));
+        _mm512_mul_ps(v, _mm512_max_ps(f(0.), _mm512_min_ps(f(1.), gate)))
     } else if matches!(kind, Map::TanhGelu) {
         // (1 + tanh(a))/2 = sigmoid(2a).
         let cubic = _mm512_mul_ps(_mm512_mul_ps(v, v), v);

@@ -14,16 +14,18 @@ pub(super) unsafe fn run(
     bias: &[f32],
     dst: &mut [f32],
 ) -> bool {
-    if dst.is_empty() || c.output[3] < 16 || c.pad.iter().any(|&p| p > 5) {
+    if dst.is_empty() || c.output[3] < 8 || c.pad.iter().any(|&p| p > 5) {
         return false;
     }
-    // SAFETY: each specialization exactly matches the kernel and strides.
+    // SAFETY: each specialization matches the kernel and horizontal stride.
+    // pixel() computes row offsets using the actual vertical stride.
     unsafe {
         match (c.kernel, c.stride) {
-            ([3, 3], [1, 1]) => rows::<3, 1>(c, x, weights, bias, dst),
-            ([3, 3], [2, 2]) => rows::<3, 2>(c, x, weights, bias, dst),
-            ([5, 5], [1, 1]) => rows::<5, 1>(c, x, weights, bias, dst),
-            ([5, 5], [2, 2]) => rows::<5, 2>(c, x, weights, bias, dst),
+            ([1, 1], [_, 1]) => rows::<1, 1>(c, x, weights, bias, dst),
+            ([3, 3], [_, 1]) => rows::<3, 1>(c, x, weights, bias, dst),
+            ([3, 3], [_, 2]) => rows::<3, 2>(c, x, weights, bias, dst),
+            ([5, 5], [_, 1]) => rows::<5, 1>(c, x, weights, bias, dst),
+            ([5, 5], [_, 2]) => rows::<5, 2>(c, x, weights, bias, dst),
             _ => false,
         }
     }
@@ -183,6 +185,10 @@ fn depth_strips_respect_asymmetric_padding_and_partial_channels() {
         (24, 31, 3, [2, 2], [0, 4], 2, 13),
         // The vertical stride differs from the horizontal stride.
         (17, 33, 3, [1, 2], [1, 1], 5, 9),
+        (16, 8, 3, [2, 1], [1, 1], 3, 16),
+        (20, 13, 5, [3, 1], [2, 2], 2, 20),
+        (32, 8, 1, [1, 1], [0, 0], 5, 32),
+        (13, 23, 1, [2, 1], [1, 1], 4, 15),
     ] {
         let c = Conv {
             input: [2, 5, width, channels],

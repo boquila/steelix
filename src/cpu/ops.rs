@@ -8,7 +8,7 @@ pub(super) fn execute<'a>(op: &Op, src: impl Fn(usize) -> &'a [f32], dst: &mut [
             if is_x86_feature_detected!("avx512f")
                 && matches!(
                     f,
-                    Map::Erf | Map::Gelu | Map::ErfGelu | Map::TanhGelu | Map::Exp
+                    Map::Erf | Map::Gelu | Map::ErfGelu | Map::TanhGelu | Map::Exp | Map::HardSwish
                 )
                 && dst.len().is_multiple_of(16)
             {

@@ -1399,6 +1399,134 @@ fn gpu_attention_matches_unfused_heads() {
 }
 
 #[test]
+fn scalar_math_on_folded_filters_keeps_onnx_order() {
+    let mut pool = node("MaxPool", &["w"], &["a"]);
+    pool.attrs.push(Attr {
+        name: "kernel_shape".into(),
+        ints: vec![1, 1],
+        ..Default::default()
+    });
+    let bytes = model(
+        &[1, 2, 1, 2],
+        vec![
+            pool,
+            node("Add", &["a", "zero"], &["b"]),
+            node("Conv", &["x", "b"], &["out"]),
+        ],
+        vec![
+            floats("w", &[1, 2, 1, 2], &[1., 2., 3., 4.]),
+            floats("zero", &[], &[0.]),
+        ],
+        &["out"],
+    );
+    let mut session = Session::builder().commit_from_memory(&bytes).unwrap();
+    let x = TensorRef::from_slice([1, 2, 1, 2], &[0., 1., 0., 0.]).unwrap();
+    assert_eq!(session.run(inputs![x]).unwrap()[0].as_slice(), [2.]);
+}
+
+fn run_image_activations(backend: impl Backend + 'static) {
+    use crate::backend::{Map, Op};
+    let mut sigmoid = node("HardSigmoid", &["v"], &["h"]);
+    sigmoid.attrs.push(Attr {
+        name: "alpha".into(),
+        f: 1. / 6.,
+        ..Default::default()
+    });
+    let graph = model(
+        &[2, 2, 3, 8],
+        vec![
+            node("Conv", &["x", "w"], &["a"]),
+            node("Sub", &["one", "a"], &["s"]),
+            node("Div", &["s", "root"], &["d"]),
+            node("Erf", &["d"], &["e"]),
+            node("Add", &["e", "one"], &["sum"]),
+            node("Mul", &["s", "sum"], &["z"]),
+            node("Mul", &["z", "half"], &["v"]),
+            sigmoid,
+            node("Mul", &["h", "v"], &["gated"]),
+            node("Conv", &["gated", "w"], &["out"]),
+        ],
+        vec![
+            floats("w", &[2, 2, 1, 1], &[0., 1., 1., 0.]),
+            floats("one", &[1], &[1.]),
+            floats("half", &[], &[0.5]),
+            floats("root", &[1, 1, 1, 1], &[std::f32::consts::SQRT_2]),
+        ],
+        &["out"],
+    );
+    let (plan, _, _) = crate::import::load_batch(graph.as_slice(), None, None).unwrap();
+    assert_eq!(
+        plan.steps
+            .iter()
+            .filter(|s| matches!(s.op, Op::Permute { .. }))
+            .count(),
+        2
+    );
+    assert!(
+        plan.steps
+            .iter()
+            .any(|s| matches!(s.op, Op::Map(Map::ErfGelu)))
+    );
+    assert!(
+        plan.steps
+            .iter()
+            .any(|s| matches!(s.op, Op::Map(Map::HardSwish)))
+    );
+    let mut session = Session::builder()
+        .with_backend(backend)
+        .commit_from_memory(&graph)
+        .unwrap();
+    let x = std::array::from_fn::<_, 96, _>(|i| i as f32 * 0.125 - 5.);
+    let outputs = session
+        .run(inputs![TensorRef::from_slice([2, 2, 3, 8], &x).unwrap()])
+        .unwrap();
+    for (&y, v) in outputs[0].as_slice().iter().zip(x) {
+        let s = 1. - v;
+        let z = s * (1. + libm::erff(s / std::f32::consts::SQRT_2)) * 0.5;
+        let expected = z * (z / 6. + 0.5).clamp(0., 1.);
+        assert!((y - expected).abs() < 1e-5, "{y} != {expected}");
+    }
+}
+
+#[test]
+fn image_activations_on_cpu() {
+    run_image_activations(Cpu::default());
+}
+
+#[cfg(feature = "wgpu")]
+#[test]
+#[ignore = "requires a WGPU adapter"]
+fn image_activations_on_wgpu() {
+    run_image_activations(crate::gpu::Wgpu);
+}
+
+#[test]
+fn hard_swish_requires_exact_parameters_and_private_gate() {
+    for (alpha, beta, visible) in [
+        (0.2, 0.5, false),
+        (1. / 6., 0.4, false),
+        (1. / 6., 0.5, true),
+    ] {
+        let mut gate = node("HardSigmoid", &["x"], &["h"]);
+        for (name, f) in [("alpha", alpha), ("beta", beta)] {
+            gate.attrs.push(Attr {
+                name: name.into(),
+                f,
+                ..Default::default()
+            });
+        }
+        let bytes = model(
+            &[1, 35],
+            vec![gate, node("Mul", &["x", "h"], &["y"])],
+            vec![],
+            if visible { &["y", "h"] } else { &["y"] },
+        );
+        let (plan, _, _) = crate::import::load_batch(bytes.as_slice(), None, None).unwrap();
+        assert_eq!(plan.steps.len(), 2);
+    }
+}
+
+#[test]
 fn explicit_gelu_keeps_division_and_rounding_order() {
     let run = |show: bool, scale: f32| {
         let mut outputs = vec!["out"];

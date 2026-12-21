@@ -268,7 +268,8 @@ impl Builder {
         }
     }
     pub(super) fn extra(&mut self, n: &Node, x: Data) -> Result<Data> {
-        let mut x = if matches!(n.op.as_str(), "Shape" | "Size" | "Pad") {
+        let map_image = self.live_image(&x) && matches!(n.op.as_str(), "Erf" | "Gelu");
+        let mut x = if map_image || matches!(n.op.as_str(), "Shape" | "Size" | "Pad") {
             x
         } else {
             self.standard(x)?
@@ -680,7 +681,7 @@ impl Builder {
                 (x.shape, Op::Map(f), vec![x.id])
             }
         };
-        let d = self.alloc(shape, false)?;
+        let d = self.alloc(shape, map_image)?;
         self.emit(&d, src, kernel);
         Ok(d)
     }
