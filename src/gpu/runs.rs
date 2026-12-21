@@ -3,11 +3,7 @@
 use super::{Command, Kernel, heads::Transform, projection::Store};
 use crate::backend::{Binary, Map, Op, Plan, Slot, Step, attention::contiguous};
 
-#[derive(Clone, Copy, PartialEq)]
-pub(super) enum Residual {
-    Left,
-    Right,
-}
+pub(super) use crate::backend::post::Residual;
 
 #[derive(Clone)]
 pub(super) struct Schedule {
@@ -499,48 +495,21 @@ fn gated(steps: &[Step], uses: &[usize]) -> bool {
         && contiguous(shape, b, 1)
 }
 
-// The normalized matrix result is a private operand of a contiguous
-// addition. The other operand may differ between equal projected rows.
-// Read that residual at the original row, preserving operand order.
+// A compact projection can stay packed only until its private norm.
 fn residual(s: &[Step], uses: &[usize], slots: &[Slot]) -> Option<(usize, Residual)> {
     let [mat, norm, add, ..] = s else {
         return None;
     };
-    let (
-        Op::MatMul { n, .. },
-        Op::RmsNorm { width, .. },
-        Op::Binary {
-            kind: Binary::Add,
-            shape,
-            a,
-            b,
-        },
-    ) = (&mat.op, &norm.op, &add.op)
-    else {
+    let Op::MatMul { n, .. } = mat.op else {
         return None;
     };
-    if n != width
+    if !matches!(norm.op, Op::RmsNorm { width, .. } if width == n)
         || mat.src.len() != 2
-        || norm.src.len() != 2
-        || norm.src[0] != mat.dst
+        || norm.src.first() != Some(&mat.dst)
         || uses[mat.dst] != 1
-        || uses[norm.dst] != 1
         || norm.len != mat.len
-        || add.len != mat.len
-        || !contiguous(shape, a, 1)
-        || !contiguous(shape, b, 1)
     {
         return None;
     }
-    let &[left, right] = add.src.as_slice() else {
-        return None;
-    };
-    let (skip, side) = if left == norm.dst {
-        (right, Residual::Right)
-    } else if right == norm.dst {
-        (left, Residual::Left)
-    } else {
-        return None;
-    };
-    (slots[skip].size == mat.len).then_some((skip, side))
+    crate::backend::post::rms_residual(norm, add, uses, slots)
 }

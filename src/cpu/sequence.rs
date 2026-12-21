@@ -1,26 +1,65 @@
 //! Sequence operators on contiguous, token-major activations.
 use rayon::prelude::*;
 
+#[cfg(target_arch = "x86_64")]
+use crate::backend::post::Residual;
+
+#[inline]
+fn inverse_rms(row: &[f32], epsilon: f32) -> f32 {
+    // Independent sums let the compiler vectorize across channels.
+    let (blocks, tail) = row.as_chunks::<16>();
+    let mut sums = [0.; 16];
+    for block in blocks {
+        for j in 0..16 {
+            sums[j] += block[j] * block[j];
+        }
+    }
+    let squares = tail
+        .iter()
+        .fold(sums.iter().sum::<f32>(), |acc, &v| acc + v * v);
+    (squares / row.len() as f32 + epsilon).sqrt().recip()
+}
+
 pub(super) fn rms(width: usize, epsilon: f32, x: &[f32], scale: &[f32], dst: &mut [f32]) {
     let scale = &scale[..width];
     dst.par_chunks_exact_mut(width)
         .with_min_len((2048 / width).max(1))
         .zip(x.par_chunks_exact(width))
         .for_each(|(out, row)| {
-            // Independent sums let the compiler vectorize across channels.
-            let (blocks, tail) = row.as_chunks::<16>();
-            let mut sums = [0.; 16];
-            for block in blocks {
-                for j in 0..16 {
-                    sums[j] += block[j] * block[j];
-                }
-            }
-            let squares = tail
-                .iter()
-                .fold(sums.iter().sum::<f32>(), |acc, &v| acc + v * v);
-            let inv = (squares / width as f32 + epsilon).sqrt().recip();
+            let inv = inverse_rms(row, epsilon);
             for j in 0..width {
                 out[j] = row[j] * inv * scale[j];
+            }
+        });
+}
+
+#[cfg(target_arch = "x86_64")]
+pub(super) fn rms_residual(
+    width: usize,
+    epsilon: f32,
+    [x, scale, skip]: [&[f32]; 3],
+    side: Residual,
+    dst: &mut [f32],
+) {
+    let scale = &scale[..width];
+    dst.par_chunks_exact_mut(width)
+        .with_min_len((2048 / width).max(1))
+        .zip(x.par_chunks_exact(width))
+        .zip(skip.par_chunks_exact(width))
+        .for_each(|((out, row), skip)| {
+            let inv = inverse_rms(row, epsilon);
+            let value = |j: usize| row[j] * inv * scale[j];
+            match side {
+                Residual::Left => {
+                    for j in 0..width {
+                        out[j] = skip[j] + value(j);
+                    }
+                }
+                Residual::Right => {
+                    for j in 0..width {
+                        out[j] = value(j) + skip[j];
+                    }
+                }
             }
         });
 }

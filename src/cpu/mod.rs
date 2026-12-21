@@ -78,6 +78,8 @@ enum Kernel {
     #[cfg(target_arch = "x86_64")]
     Prefix(usize),
     #[cfg(target_arch = "x86_64")]
+    NormResidual(crate::backend::post::Residual),
+    #[cfg(target_arch = "x86_64")]
     TanhGeluGate {
         gate_first: bool,
     },
@@ -585,6 +587,17 @@ impl Executable for Runner {
                     (Kernel::Prefix(width), _) => {
                         let len = rows.prefix(s.len, width);
                         execute(&s.op, src, &mut dst[..len]);
+                        continue;
+                    }
+                    #[cfg(target_arch = "x86_64")]
+                    (Kernel::NormResidual(side), Op::RmsNorm { width, epsilon }) => {
+                        sequence::rms_residual(
+                            *width,
+                            *epsilon,
+                            std::array::from_fn(src),
+                            side,
+                            dst,
+                        );
                         continue;
                     }
                     (Kernel::Slice(from), Op::Permute { .. }) => {

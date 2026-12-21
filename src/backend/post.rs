@@ -103,6 +103,59 @@ fn other(prev: &Step, step: &Step, width: usize, operand: Operand) -> Option<usi
     valid.then_some(step.src[1 - i])
 }
 
+// The skip tensor can be either operand. It must remain indexed by the
+// original row even when equal projected rows are evaluated only once.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Residual {
+    Left,
+    Right,
+}
+
+pub(crate) fn rms_residual(
+    norm: &Step,
+    add: &Step,
+    uses: &[usize],
+    slots: &[Slot],
+) -> Option<(usize, Residual)> {
+    let Op::RmsNorm { width, .. } = norm.op else {
+        return None;
+    };
+    let Op::Binary {
+        kind: Binary::Add,
+        shape,
+        a,
+        b,
+    } = &add.op
+    else {
+        return None;
+    };
+    let &[left, right] = add.src.as_slice() else {
+        return None;
+    };
+    if norm.src.len() != 2
+        || width == 0
+        || !norm.len.is_multiple_of(width)
+        || slots[norm.src[0]].size != norm.len
+        || slots[norm.src[1]].size != width
+        || slots[norm.dst].size != norm.len
+        || uses[norm.dst] != 1
+        || add.len != norm.len
+        || shape.iter().try_fold(1usize, |x, &v| x.checked_mul(v))? != norm.len
+        || !attention::contiguous(shape, a, 1)
+        || !attention::contiguous(shape, b, 1)
+    {
+        return None;
+    }
+    let (skip, side) = if left == norm.dst {
+        (right, Residual::Right)
+    } else if right == norm.dst {
+        (left, Residual::Left)
+    } else {
+        return None;
+    };
+    (slots[skip].size == norm.len).then_some((skip, side))
+}
+
 // Two projections share an input. The first is a gate, multiplied by
 // its sigmoid and then by the other projection. Check logical values
 // before slot reuse so even an exposed intermediate prevents fusion.

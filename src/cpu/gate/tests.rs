@@ -325,3 +325,153 @@ fn check_shared_scan(m: usize, k: usize, n: usize, scale: f32) {
         }
     }
 }
+
+fn with_rms(mut p: Plan, width: usize, left: bool) -> Plan {
+    let source = p.steps.last().map_or(p.input, |s| s.dst);
+    let len = p.slots[source].size;
+    let rows = len / width;
+    let scale = p.slots.len();
+    let skip = scale + 1;
+    let norm = scale + 2;
+    let dst = scale + 3;
+    // The skip is deliberately different even when projected rows repeat.
+    p.slots.extend([
+        Slot {
+            size: width,
+            initial: Some(values(width, 29)),
+        },
+        Slot {
+            size: len,
+            initial: Some(values(len, 17)),
+        },
+        Slot {
+            size: len,
+            initial: None,
+        },
+        Slot {
+            size: len,
+            initial: None,
+        },
+    ]);
+    p.steps.push(Step {
+        op: Op::RmsNorm {
+            width,
+            epsilon: 1e-6,
+        },
+        src: vec![source, scale],
+        dst: norm,
+        len,
+    });
+    p.steps.push(Step {
+        op: Op::Binary {
+            kind: Binary::Add,
+            shape: vec![rows, width],
+            a: vec![width, 1],
+            b: vec![width, 1],
+        },
+        src: if left {
+            vec![skip, norm]
+        } else {
+            vec![norm, skip]
+        },
+        dst,
+        len,
+    });
+    p.outputs = vec![dst];
+    p.output_shapes = vec![vec![rows, width]];
+    p
+}
+
+fn compare_rms(p: Plan, runs: &[usize]) -> Result<()> {
+    let cpu = Cpu { threads: 2 };
+    let width = p.input_shape[1];
+    let len = p.slots[p.input].size;
+    let outputs = || {
+        p.output_shapes
+            .iter()
+            .map(|s| Tensor::from_array((s.clone(), vec![f32::NAN; s.iter().product()])))
+            .collect::<Result<Vec<_>>>()
+    };
+    let mut a = outputs()?;
+    let mut b = outputs()?;
+    let mut explicit = cpu.compile(&p)?;
+    let mut fused = cpu.compile_imported(ImportedPlan(p))?;
+    for &distinct in runs {
+        let mut x = values(len, 11);
+        for i in distinct..len / width {
+            x.copy_within((distinct - 1) * width..distinct * width, i * width);
+        }
+        explicit.run(&x, &mut a)?;
+        fused.run(&x, &mut b)?;
+        for (lhs, rhs) in a.iter().zip(&b) {
+            for (&u, &v) in lhs.as_slice().iter().zip(rhs.as_slice()) {
+                assert!(u.is_finite());
+                assert_eq!(u.to_bits(), v.to_bits());
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn rms_residual_requires_a_private_norm_and_ordered_full_rows() -> Result<()> {
+    use crate::backend::post::Residual;
+    for left in [false, true] {
+        let p = with_rms(
+            Plan {
+                input: 0,
+                input_shape: vec![19, 17],
+                outputs: vec![],
+                output_shapes: vec![],
+                slots: vec![Slot {
+                    size: 19 * 17,
+                    initial: None,
+                }],
+                steps: vec![],
+            },
+            17,
+            left,
+        );
+        let mut optimized = p.clone();
+        let k = traffic::fuse(&mut optimized);
+        let side = if left {
+            Residual::Left
+        } else {
+            Residual::Right
+        };
+        assert!(matches!(k.as_slice(),[Kernel::NormResidual(actual)] if *actual==side));
+        assert_eq!(optimized.steps[0].src, [0, 1, 2]);
+        let mut visible = p.clone();
+        visible.outputs.push(3);
+        assert_eq!(traffic::fuse(&mut visible).len(), 2);
+        let mut reordered = p.clone();
+        let Op::Binary { a, b, .. } = &mut reordered.steps[1].op else {
+            unreachable!()
+        };
+        *(if left { a } else { b }) = vec![1, 19];
+        assert_eq!(traffic::fuse(&mut reordered).len(), 2);
+        compare_rms(p, &[19, 1])?;
+    }
+    Ok(())
+}
+
+#[test]
+fn rms_residual_keeps_every_skip_when_runs_change() -> Result<()> {
+    if !is_x86_feature_detected!("avx512f") {
+        return Ok(());
+    }
+    let mut single = graph();
+    single.steps.truncate(2);
+    let mut visible = with_rms(single.clone(), H, true);
+    visible.outputs.push(visible.steps[1].dst);
+    visible.output_shapes.push(vec![M, H]);
+    for p in [
+        with_rms(single, H, true),
+        with_rms(graph(), N, false),
+        visible,
+    ] {
+        // A run spans multiple 16-row tiles, followed by dense and all-equal inputs.
+        compare_rms(p, &[37, M, 1, 17])?;
+    }
+    Ok(())
+}

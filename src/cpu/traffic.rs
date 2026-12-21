@@ -7,6 +7,19 @@ pub(super) fn fuse(plan: &mut Plan) -> Vec<Kernel> {
     let mut remaining = std::mem::take(&mut plan.steps).into_iter();
     while let Some(mut step) = remaining.next() {
         let mut kernel = Kernel::Generic;
+        #[cfg(target_arch = "x86_64")]
+        if matches!(step.op, Op::RmsNorm { .. })
+            && let Some(add) = remaining.as_slice().first()
+            && let Some((skip, side)) =
+                crate::backend::post::rms_residual(&step, add, &uses, &plan.slots)
+        {
+            step.src.push(skip);
+            step.dst = add.dst;
+            remaining.next();
+            plan.steps.push(step);
+            kernels.push(Kernel::NormResidual(side));
+            continue;
+        }
         // The layout conversion may be scheduled after unrelated branches.
         // Match only the exact, private NHWC value before assigning storage.
         #[cfg(target_arch = "x86_64")]
