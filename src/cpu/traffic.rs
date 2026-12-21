@@ -93,7 +93,7 @@ pub(super) fn fuse(plan: &mut Plan) -> Vec<Kernel> {
         if uses[step.dst] == 1 {
             // The final butterfly already has the real and imaginary values.
             // Avoid materializing the complex tensor just to take its norm.
-            if matches!(step.op, Op::Fourier { .. })
+            if let Op::Fourier { len, .. } = step.op
                 && let Some(mag) = remaining.as_slice().first()
                 && matches!(
                     mag.op,
@@ -109,7 +109,7 @@ pub(super) fn fuse(plan: &mut Plan) -> Vec<Kernel> {
                 step.dst = mag.dst;
                 step.len = mag.len;
                 plan.steps.push(step);
-                kernels.push(Kernel::Magnitude);
+                kernels.push(Kernel::Magnitude(fourier::magnitude(len)));
                 remaining.next();
                 continue;
             }

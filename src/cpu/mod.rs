@@ -38,7 +38,7 @@ impl Default for Cpu {
 enum Kernel {
     Generic,
     Slice(usize),
-    Magnitude,
+    Magnitude(fourier::Magnitude),
     ResizeConcat,
     #[cfg(target_arch = "x86_64")]
     Stitch {
@@ -591,7 +591,7 @@ impl Executable for Runner {
                         continue;
                     }
                     (
-                        Kernel::Magnitude,
+                        Kernel::Magnitude(magnitude),
                         Op::Fourier {
                             len,
                             hop,
@@ -600,7 +600,7 @@ impl Executable for Runner {
                             window,
                         },
                     ) => {
-                        fourier::spectrum::<true>(
+                        magnitude(
                             [*len, *hop, *frames, *signal],
                             src(0),
                             window.then(|| src(1)),

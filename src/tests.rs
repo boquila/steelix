@@ -2378,7 +2378,8 @@ fn independent_batch_declines_absolute_index_maps() {
 
 #[test]
 fn magnitude_fusion_preserves_exposed_complex_values() {
-    let run = |visible| {
+    let run = |visible, n: usize| {
+        let bins = n / 2 + 1;
         let outputs = if visible {
             vec!["norm", "bins"]
         } else {
@@ -2390,7 +2391,7 @@ fn magnitude_fusion_preserves_exposed_complex_values() {
                 node("DFT", &["x", "n"], &["bins"]).with_int("onesided", 1),
                 node("ReduceL2", &["bins", "axis"], &["norm"]).with_int("keepdims", 0),
             ],
-            vec![integers("n", &[8]), integers("axis", &[-1])],
+            vec![integers("n", &[n as i64]), integers("axis", &[-1])],
             &outputs,
         );
         let mut session = Session::builder().commit_from_memory(&graph).unwrap();
@@ -2398,9 +2399,9 @@ fn magnitude_fusion_preserves_exposed_complex_values() {
         let y = session
             .run(inputs![TensorRef::from_slice([5, 3, 1], &x).unwrap()])
             .unwrap();
-        assert_eq!(y[0].shape(), [5, 5]);
+        assert_eq!(y[0].shape(), [5, bins]);
         if visible {
-            assert_eq!(y[1].shape(), [5, 5, 2]);
+            assert_eq!(y[1].shape(), [5, bins, 2]);
             for (&v, &[a, b]) in y[0]
                 .as_slice()
                 .iter()
@@ -2411,7 +2412,9 @@ fn magnitude_fusion_preserves_exposed_complex_values() {
         }
         y[0].as_slice().to_vec()
     };
-    assert_eq!(run(false), run(true));
+    for n in [8, 256] {
+        assert_eq!(run(false, n), run(true, n));
+    }
 }
 
 #[test]
