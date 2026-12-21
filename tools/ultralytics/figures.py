@@ -20,7 +20,7 @@ METRICS = {
     "p95_ms": "Warm p95 ↓", "p99_ms": "Warm p99 ↓",
     "ram": "Peak RAM ↓", "vram": "Sampled VRAM ↓",
     "cold_load_ms": "Empty · load ↓", "cold_first_ms": "Empty · first result ↓",
-    "cold_ram_mib": "Empty · RAM ↓", "cold_vram_mib": "Empty · VRAM ↓",
+    "cold_ram_mib": "Empty · RAM ↓", "cold_vram_mib": "Empty · sampled VRAM ↓",
     "rust_allocations_per_call": "Rust allocations ↓", "rust_reallocations_per_call": "Rust resizes ↓",
     "rust_deallocations_per_call": "Rust frees ↓", "rust_bytes_allocated_per_call": "Rust bytes ↓",
     "asan_requests_per_call": "ASan requests ↓", "asan_frees_per_call": "ASan frees ↓",
@@ -100,6 +100,26 @@ def catalog(results, labels, assets, study="Ultralytics"):
            study=f"{study}   ·   {len(results)} models")
 
 
+def cache_rows(results):
+    """Show both driver cache states together without double counting any trial."""
+    expanded = []
+    for data, groups in results:
+        lines = []
+        for device, batch, pair in groups:
+            if device == "CPU":
+                lines.append((device, batch, pair))
+                continue
+            empty = {
+                rt: dict(r, load_ms=r["cold_load_ms"], load_first_ms=r["cold_first_ms"],
+                         ram=r["cold_ram_mib"], vram=r["cold_vram_mib"], median_ms=None)
+                for rt, r in pair.items()
+            }
+            lines.append((device, f"{batch} · Shared", pair))
+            lines.append((device, f"{batch} · Empty", empty))
+        expanded.append((data, lines))
+    return expanded
+
+
 def render(results, labels, comparison, cases, assets):
     parts = tasks(results)
     names, rows = overview(parts)
@@ -108,7 +128,8 @@ def render(results, labels, comparison, cases, assets):
     catalog(results, labels, assets)
     paired(rows, names, assets/"ultralytics-overview.png", throughput=True, study="Ultralytics", aggregate=True)
     paired(rows, names, assets/"ultralytics-latency.png", throughput=False, study="Ultralytics", aggregate=True)
-    performance_report.overview(rows, assets/"ultralytics-load.png", startup=True, models=names, aggregate=True)
+    startup = cache_rows(rows)
+    performance_report.overview(startup, assets/"ultralytics-load.png", startup=True, models=names, aggregate=True)
     batch_scaling.suite_chart(rows, names, api, assets/"ultralytics-batching.png")
     other_names, series = comparison
     paired(series, other_names, assets/"ultralytics-studies.png", throughput=True, study="Case studies", aggregate=True)
@@ -122,7 +143,8 @@ def render(results, labels, comparison, cases, assets):
          [("rust_allocations_per_call", "Rust allocations"), ("rust_bytes_allocated_per_call", "Rust bytes"),
           ("asan_requests_per_call", "ASan requests"), ("asan_requested_bytes_per_call", "ASan bytes")]),
     ]:
-        performance_report.chart(rows, [(k, t, ",.2f") for k, t in columns], title + "   ↓   Lower is better",
+        series = startup if suffix == "memory" else rows
+        performance_report.chart(series, [(k, t, ",.2f") for k, t in columns], title + "   ↓   Lower is better",
                                  "Arithmetic means by task    ·    Rust and ASan counts overlap." if suffix == "allocations"
-                                 else "Shared shader cache   ·   Means by task include startup. Vulkan VRAM sampled about every 5 ms can miss brief peaks.",
+                                 else "WGPU vs WebGPU on Vulkan   ·   Shared or empty shader cache   ·   Means include startup. VRAM samples can miss brief peaks.",
                                  assets/f"ultralytics-{suffix}.png", models=names)

@@ -291,6 +291,27 @@ class MeasurementPairs(unittest.TestCase):
         self.assertEqual(len(cold), 4)
         self.assertIn(("GPU", "cold_load_ms", "steelix"), cold)
 
+    def test_startup_charts_pair_cache_states_without_counting_a_second_warm_run(self):
+        from tools.ultralytics import figures, summary
+
+        row = dict(backend="cpu", load_ms=2., load_first_ms=3., median_ms=1., ram=5., alloc={})
+        models = []
+        for load, first, ram, vram in [(1., 4., 4., 2.), (9., 16., 2., 6.)]:
+            gpu = dict(row, backend="WGPU", vram=1., cold_load_ms=load, cold_first_ms=first,
+                       cold_ram_mib=ram, cold_vram_mib=vram)
+            groups = [("CPU", 1, dict(steelix=row, ort=row)), ("GPU", 1, dict(steelix=gpu, ort=gpu))]
+            models.append((dict(model="sample", host={}), groups))
+        _, rows = summary.overview({"classify": models})
+        cpu, shared, empty = figures.cache_rows(rows)[0][1]
+        self.assertEqual(len(rows[0][1]), 2)
+        self.assertEqual([cpu[1], shared[1], empty[1]], [1, "1 · Shared", "1 · Empty"])
+        for rt, fresh in empty[2].items():
+            self.assertAlmostEqual(fresh["load_ms"], 3.)
+            self.assertAlmostEqual(fresh["load_first_ms"], 8.)
+            self.assertEqual((fresh["ram"], fresh["vram"]), (3., 4.))
+            self.assertIsNone(fresh["median_ms"])
+            self.assertGreater(shared[2][rt]["median_ms"], 0)
+
     def test_tail_times_use_every_call(self):
         pairs = self.audit()
         key = ("yolo26n-cls", 1, "steelix-vulkan")

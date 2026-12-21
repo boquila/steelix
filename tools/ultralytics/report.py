@@ -114,9 +114,9 @@ Each trial times 20 calls after 3 warm-ups for Ultralytics and 5 calls after 2 w
 
 ## Startup and slower calls
 
-**First result** includes loading. **Warm** is the median after startup. These plots allow shaders compiled during validation to be reused.
+**First result** includes loading. **Warm** is the median after warm-up. Compare **Shared** and **Empty** to see how reusing compiled GPU programs affects startup. Each bar shows a geometric mean across models in one task.
 
-{plot("load", "Model load, first result and warm result in milliseconds")}
+{plot("load", "Model load, first result and warm result in milliseconds with shared and empty shader caches")}
 
 Sort 100 calls per model from fastest to slowest. **p95** is call 95 and **p99** is the second slowest. Each bar shows the geometric mean across models in one task.
 
@@ -132,7 +132,7 @@ Sort 100 calls per model from fastest to slowest. **p95** is call 95 and **p99**
 
 {plot("batching", "Throughput at batches 4 and 8 relative to batch 1")}
 
-{plot("memory", "Peak RAM and highest sampled VRAM in MiB")}
+{plot("memory", "Peak RAM and highest sampled VRAM in MiB with shared and empty shader caches")}
 
 {plot("allocations", "Rust and Windows heap requests and bytes per call")}
 
@@ -165,9 +165,9 @@ The [CSV](ultralytics.csv) includes score cutoffs, changed decisions, similarity
 - Windows · {results[0][0]["host"]["cpu"]} · {results[0][0]["host"]["steelix_gpu"]}. Both CPU runners use eight threads.
 - The same standalone FP32 graph and input bytes go to both runtimes. The [catalog](../tools/ultralytics/README.md) includes every ONNX download in the pinned app and both RT-DETR exports. Image models use fixed batches. Tracking and text helpers use their released dynamic graphs.
 - Steelix WGPU and native ONNX Runtime WebGPU both use Vulkan. A separate trace identifies operations WebGPU assigned to CPU. The stock Windows package uses Direct3D 12. [Vulkan build](../tools/ultralytics/README.md#match-the-graphics-api)
-- Five fresh processes per setting alternate runtime order. Each warms up three times before twenty timed calls. Throughput divides all timed inputs by elapsed time. Each summary metric uses the median of its five trial values. Tail percentiles pool all 100 calls. Task plots use geometric means for rates and times and arithmetic means for memory and allocations.
+- The main timing test alternates runtime order across five trials. Each fresh process warms up three times before twenty timed calls. Throughput divides timed inputs by elapsed time. We take the median of five trials for throughput, load, first result, mean and median latency. Tail percentiles pool all 100 calls. Task plots use geometric means for rates and times and arithmetic means for memory and allocations.
 - Timing includes transfers and ends with outputs available on the host. Loading, image preparation, drawing and profiling are separate. Separate ten-call passes measure memory, Rust allocations and the Windows heap. Memory includes startup.
-- The empty-cache test isolates the NVIDIA driver cache. Windows can still cache model files. Three launches measure load and first result. A fourth measures memory. Every process gets its own empty directory and must write cache files.
+- The empty-cache test isolates the NVIDIA driver cache. Windows can still cache model files. Load and first result use the median of three launches. A fourth measures memory. Every process gets its own empty directory and must write cache files.
 - RAM uses the Windows peak working set. DXGI sums process-local video memory across adapters roughly every 5 ms and once at the end. Short VRAM spikes may go unobserved.
 - Each runtime comparison appears on both rows of the CSV. Filter to one runtime to count outcomes.
 

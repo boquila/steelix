@@ -99,7 +99,9 @@ def overview(parts):
                                          for k in set.intersection(*(set(r["alloc"]) for r in rows))}
                     pair[rt]["ram"] = fmean(r["ram"] for r in rows)
                     if device == "GPU":
-                        pair[rt]["vram"] = fmean(r["vram"] for r in rows)
+                        for field in ("vram", "cold_ram_mib", "cold_vram_mib"):
+                            if field in rows[0]:
+                                pair[rt][field] = fmean(r[field] for r in rows)
             values.append((device, b, pair))
         results.append((dict(model=task, host=group[0][0]["host"], traced=group[0][0].get("traced")), values))
     return labels, results
