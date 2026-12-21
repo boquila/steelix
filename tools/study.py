@@ -94,6 +94,19 @@ def host_identity(binaries):
     }
 
 
+def vulkan_runners(release, dawn):
+    """Keep the Windows package untouched and use the exact same executables."""
+    import shutil
+
+    dest = release.parent / "vulkan"
+    dest.mkdir(exist_ok=True)
+    for runtime in RUNTIMES:
+        for path in release.glob(f"{runtime}-*.exe"):
+            shutil.copy2(path, dest / path.name)
+    shutil.copy2(dawn, dest / "webgpu_dawn.dll")
+    return dest
+
+
 def ort_build(stderr):
     """Ignore provider warnings while retaining the actual linked ORT version."""
     for line in stderr.splitlines():

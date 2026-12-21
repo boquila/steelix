@@ -520,6 +520,8 @@ def document(results):
             export_check = " All three ONNX files matched their pinned SHA-256 hashes."
     host, rev, m = data["host"], data["revision"], data["methodology"]
     api, baseline, fallback = latency_plot.gpu_backends(results, MODELS)
+    vulkan = host.get("ort_webgpu") == "Vulkan"
+    dawn = " --dawn-vulkan target/ultralytics/dawn/build/webgpu_dawn.dll" if vulkan else ""
     replay = (
         " Steelix WGPU replays recorded Vulkan commands."
         if api == "WGPU (Vulkan HAL)"
@@ -646,7 +648,7 @@ Both runtimes ran on CPU. The second comparison pairs Steelix {api} with ONNX Ru
 | System | {host["cpu"]} · {m["threads"]} CPU inference threads · {host["platform"]} |
 | CPU setup | {cpu_setup(host)} |
 | Steelix [`{rev[:7]}`](https://github.com/boquila/steelix/commit/{rev}) | WGPU · {host["steelix_gpu"]} |
-| ONNX Runtime `{version}` | {baseline} · {host["ort_gpu"]} · graphics API unreported. |
+| ONNX Runtime `{version}` | {baseline} · {host["ort_gpu"]}{" · [Vulkan build](../tools/ultralytics/README.md#match-the-graphics-api)" if vulkan else " · graphics API unreported."} |
 | Batch setup | Steelix fixes input dimensions at load time. ONNX Runtime uses the original dynamic dimensions for DINOv3, Perch and EmbeddingGemma. |
 | YOLO26n-seg | 640 × 640 RGB. Dense detections and mask prototypes, before ranking. Batches 4 and 8 use temporary copies with updated batch dimensions, reshape and resize constants.{export_check} |
 | DINOv3 ViT-S/16 | 224 × 224 RGB, ImageNet normalization. Produces 384 numbers describing each image. |
@@ -683,12 +685,12 @@ Both runtimes ran on CPU. The second comparison pairs Steelix {api} with ONNX Ru
 python -m pip install numpy onnx==1.22.0 onnxruntime==1.27.0 pillow matplotlib tokenizers==0.23.3 torch==2.12.1 ultralytics==8.4.90 onnxslim==0.1.94
 python tools/study.py --suite
 yolo export model=target/suite/yolo26n-seg.pt format=onnx opset=19 imgsz=640 device=cpu batch=1 simplify=True end2end=False
-python tools/benchmark_performance.py
+{"python tools/ultralytics/dawn.py" + chr(10) if vulkan else ""}python tools/benchmark_performance.py{dawn}
 ```
 
 | Check | Command |
 | --- | --- |
-| Check outputs only | `python tools/benchmark_performance.py --probe` |
+| Check outputs only | `python tools/benchmark_performance.py --probe{dawn}` |
 | Redraw with Matplotlib | `python tools/benchmark_performance.py --render docs/performance-comparison.json` |
 | Audit comparisons | `python tools/performance_gate.py` flags losses, nonzero ties and missing measurements. It reports zero allocation ties and verified low-score detector differences separately. |
 """

@@ -18,7 +18,8 @@ def gpu_backends(results, models):
         for batch, pair in gpu:
             apis.add(pair["steelix"]["backend"])
             provider = pair["ort"]["backend"]
-            baselines.add(provider.removesuffix(" + CPU"))
+            api = data.get("host", {}).get("ort_webgpu")
+            baselines.add(provider.removesuffix(" + CPU") + (f" ({api})" if api else ""))
             if provider.endswith(" + CPU"):
                 allowed.append(f"B{batch}")
         if allowed:

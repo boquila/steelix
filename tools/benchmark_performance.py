@@ -20,6 +20,7 @@ from study import (
     ort_build,
     verify_assets,
     verify_gemma,
+    vulkan_runners,
 )
 from study import MODELS as PINNED_MODELS
 
@@ -295,7 +296,7 @@ def prepare(model, args):
 
 def launch(
     model, binary, batch, backend, mode, runs, save=False, *, asan=None,
-    cache=CACHE, warmup=WARMUP, webgpu=None, profile=False, require_joint=True,
+    cache=CACHE, warmup=WARMUP, webgpu=None, profile=False, require_joint=True, control=False, allow_cpu=False,
 ):
     env = os.environ.copy()
     if asan:
@@ -309,17 +310,21 @@ def launch(
     shader_cache.mkdir(exist_ok=True, parents=True)
     env["__GL_SHADER_DISK_CACHE_PATH"] = str(shader_cache)
     for key in ("SAVE_OUTPUTS", "ORT_ALLOW_CPU_FALLBACK", "ORT_SEQUENTIAL",
-                "ORT_WEBGPU_API", "ORT_PROFILE_PATH"):
+                "ORT_WEBGPU_API", "ORT_PROFILE_PATH", "ORT_CPU_NO_OPT"):
         env.pop(key, None)
     env["BENCH_WARMUP"] = str(1 if save else warmup)
     folder = cache / str(batch)
     if backend == "wgpu" and binary.name.startswith("ort-"):
-        if webgpu or model in ("dinov3-vits16", GEMMA):
+        if allow_cpu or model in ("dinov3-vits16", GEMMA):
             env["ORT_ALLOW_CPU_FALLBACK"] = "1"
         if webgpu:
             env["ORT_WEBGPU_API"] = webgpu
         if profile and save:
             env["ORT_PROFILE_PATH"] = str(folder / "trace")
+    if control:
+        if not (save and backend == "cpu" and binary.name.startswith("ort-")):
+            raise ValueError("Optimizer control requires an ORT CPU accuracy pass")
+        env["ORT_CPU_NO_OPT"] = "1"
     if save:
         env["SAVE_OUTPUTS"] = "1"
         (folder / "outputs.json").unlink(missing_ok=True)
@@ -434,7 +439,10 @@ def measure(model, args, binaries):
 
     sources, expected, names = prepare(model, args)
     methods = validate_inputs(model, {str(b): v for b, v in sources.items()})
-    host = host_identity(CACHE / "release")
+    host = host_identity(binaries["ort", "timing"].parent)
+    api = "vulkan" if args.dawn_vulkan else None
+    if api:
+        host["ort_webgpu"] = "Vulkan"
     data = {
         "model": model,
         "created_utc": datetime.now(UTC).isoformat(),
@@ -476,6 +484,7 @@ def measure(model, args, binaries):
                     "timing",
                     1,
                     True,
+                    webgpu=api,
                 )
                 if (
                     runtime == "ort"
@@ -522,7 +531,7 @@ def measure(model, args, binaries):
                 for runtime in order:
                     build_mode = "allocations" if mode == "allocations" else "timing"
                     record, version = launch(
-                        model, binaries[runtime, build_mode], batch, backend, mode, runs
+                        model, binaries[runtime, build_mode], batch, backend, mode, runs, webgpu=api
                     )
                     if runtime == "ort" and data["ort_build"] != version:
                         raise ValueError("ORT build changed during the comparison")
@@ -542,6 +551,7 @@ def measure(model, args, binaries):
                             mode,
                             runs,
                             asan=binaries["msvc", "asan"],
+                            webgpu=api,
                         )
                         if (
                             build_id != version
@@ -583,6 +593,7 @@ def measure(model, args, binaries):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--assets", type=Path, default=ASSETS)
+    parser.add_argument("--dawn-vulkan", type=Path, help="Windows Vulkan build of webgpu_dawn.dll")
     parser.add_argument("--text", type=Path, default=GEMMA_DIR)
     parser.add_argument("--render", type=Path, help="regenerate from a saved JSON run")
     parser.add_argument("--models", type=Path, default=ROOT / "target/study/models")
@@ -595,6 +606,12 @@ if __name__ == "__main__":
         result = json.loads(args.render.read_bytes())
     else:
         binaries = build()
+        if args.dawn_vulkan:
+            os.environ["WGPU_BACKEND"] = "vulkan"
+            folder = vulkan_runners(CACHE / "release", args.dawn_vulkan)
+            for key, path in binaries.items():
+                if key[0] in RUNTIMES:
+                    binaries[key] = folder / path.name
         result = {
             "schema": "steelix-inference-comparison-v2",
             "models": [measure(model, args, binaries) for model in MODELS],

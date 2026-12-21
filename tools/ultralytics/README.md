@@ -4,13 +4,29 @@
 | --- | --- |
 | Download and export | `python tools/ultralytics/prepare.py` |
 | Build Dawn for Vulkan | `python tools/ultralytics/dawn.py` |
+| Compare the image API | `python tools/ultralytics/verify_app.py --build` |
+| Measure the runtimes | `python tools/ultralytics/benchmark.py --build` |
 
-For a quick check, add `--models yolo26n-seg --batches 1` to the export command. All generated files stay in `target/ultralytics/`.
+For a quick check, add `--models yolo26n-seg --batches 1` to each command except the Dawn build. All generated files stay in `target/ultralytics/`.
 
-### Reproduce the exports
+## Reproduce the exports
 
 Use Python 3.11 with Ultralytics 8.4.208, PyTorch 2.11.0, ONNX 1.24.0 and onnxslim 0.1.101. Each batch size gets its own static FP32 ONNX file. The exporter checks the output shapes against the [released graphs](https://github.com/ultralytics/assets/releases/tag/v8.4.0). RT-DETR ships as weights only. [File hashes](models.sha256) pin the inputs. Each export also records its own hash because the ONNX metadata includes a timestamp.
 
-### Match the graphics API
+## Match the graphics API
 
 Use an x64 MSVC developer shell with CMake, Ninja, Git and Jinja2. The Windows ONNX Runtime package uses Dawn with Direct3D 12. The script builds a separate Vulkan DLL from [ONNX Runtime’s pinned Dawn source](https://github.com/microsoft/onnxruntime/blob/402979ac1bef89dcd55add41eaa7277c407599eb/cmake/deps.txt). It leaves the packaged DLL intact.
+
+Use the same library for the [detailed benchmarks](../../docs/performance-comparison.md) and the [BoquilaHub study](../../docs/hub.md) by adding `--dawn-vulkan target/ultralytics/dawn/build/webgpu_dawn.dll` to both benchmark commands.
+
+## What runs
+
+| Check | Scope |
+| --- | --- |
+| App | Two isolated copies of [Ultralytics Inference](https://github.com/ultralytics/inference/tree/8dae36952d506a974f9b4def561de247bb23df83). The [adapter](steelix.patch) adds `steelix-cpu` and `steelix-wgpu` to the second copy. Both use `YOLOModel::predict_batch` and the same JPEGs. Add `--rect` to exercise dynamic rectangles. |
+| Runtime | The same ONNX file and preprocessed inputs in separate processes. Each result is readable on the host. Timings exclude image decoding, resizing, drawing and file export. |
+| Helpers | Re-identification uses eight person crops. Text recognition and orientation use signs from the bus image. |
+| Accuracy | All outputs against ONNX Runtime CPU. WebGPU traces separate compute, copies and fallback. Raw differences trigger a CPU control using the same binary and threads with graph optimizations disabled. The driver reports strict mismatches with a nonzero exit after finishing the sweep. |
+| Measurement | Separate `--passes verify timing memory allocations heap`. Use `--resume` to reuse matching measurements. Verification always reruns. |
+
+The runtime harness needs NumPy, OpenCV, Python ONNX Runtime and Rust. The Windows heap pass needs the x64 MSVC AddressSanitizer component. The Rust benchmark uses ONNX Runtime 1.31.0 for every baseline and control. The Python package supplies host metadata.

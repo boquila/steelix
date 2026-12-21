@@ -27,6 +27,7 @@ from study import (
     host_identity,
     ort_build,
     verify_assets,
+    vulkan_runners,
 )
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -301,8 +302,11 @@ def run(args, backend, batch, runtimes, photos=None):
     shader_cache = BIN.parent / "shader-cache"
     shader_cache.mkdir(exist_ok=True, parents=True)
     env["__GL_SHADER_DISK_CACHE_PATH"] = str(shader_cache)
-    for key in ("ORT_ALLOW_CPU_FALLBACK", "ORT_SEQUENTIAL", "SAVE_OUTPUTS", "ORT_WEBGPU_API", "ORT_PROFILE_PATH"):
+    for key in ("ORT_ALLOW_CPU_FALLBACK", "ORT_SEQUENTIAL", "SAVE_OUTPUTS", "ORT_WEBGPU_API", "ORT_PROFILE_PATH", "ORT_CPU_NO_OPT"):
         env.pop(key, None)
+    if getattr(args, "dawn_vulkan", None):
+        env["ORT_WEBGPU_API"] = "vulkan"
+        host["ort_webgpu"] = "Vulkan"
     failures = []
     matched = set()
     only = args.only
@@ -410,12 +414,16 @@ if __name__ == "__main__":
     parser.add_argument("--runs", type=int, default=5)
     parser.add_argument("--only", nargs="+")
     parser.add_argument("--resume", action="store_true")
+    parser.add_argument("--dawn-vulkan", type=Path, help="Windows Vulkan build of webgpu_dawn.dll")
     parser.add_argument(
         "--photos",
         type=Path,
         help="Directory of four RGB test images for detector checks",
     )
     args = parser.parse_args()
+    if args.dawn_vulkan:
+        os.environ["WGPU_BACKEND"] = "vulkan"
+        BIN = vulkan_runners(BIN, args.dawn_vulkan)
     if min(args.runs, args.warmup, args.batch) < 1:
         parser.error("Expected positive runs, warm-up and batch")
     failures = []

@@ -713,6 +713,8 @@ def render(records, directory):
     if gains:
         leads = sum(a > b for a, b in gains if a is not None and b is not None)
         scaling = f"Steelix gained more from batching in {leads}/{len(gains)} comparisons on variable-batch models. "
+    vulkan = host.get("ort_webgpu") == "Vulkan"
+    dawn = " --dawn-vulkan target/ultralytics/dawn/build/webgpu_dawn.dll" if vulkan else ""
     summary = f"""# Case study · Switching ONNX runtimes
 
 **Steelix won {wins}/{scheduled} median latency comparisons.** A win requires at least 1.10× ONNX Runtime’s median speed, a lead in all five trials and passing output checks.
@@ -746,7 +748,7 @@ Gains compare each runtime with its own single-input speed. † marks one call p
 | Clear leads | Both runtimes must pass output checks, allowing verified low-score changes. A ~ marks a smaller or inconsistent lead. |
 | Hardware | {host["cpu"]} · {host["threads"]} CPU inference threads · {host["platform"]} · {adapter} |
 | CPU setup | {cpu_setup(host)} |
-| Devices | Steelix {api} and ORT {version} WebGPU (graphics API unreported) with CPU fallback disabled first. ‡ marks a retry with CPU fallback allowed. A dash means no comparable timing.{paths} |
+| Devices | Steelix {api} and ORT {version} WebGPU ({"Vulkan" if vulkan else "graphics API unreported"}) with CPU fallback disabled first. ‡ marks a retry with CPU fallback allowed. A dash means no comparable timing.{paths} |
 | Inputs | Both runtimes used the same ONNX graph and seeded random FP32 inputs. HerdNet uses 512 × 512 pixels. AudioBirds uses 469 time steps. |
 | Reference | Each sample separately in Python ONNX Runtime {host["reference"]} CPU. Check names, shapes and every float against `0.0001 + 0.0001 × abs(reference)`. Integer labels and boolean masks must match exactly. |
 | Batches | The joint count requires Steelix to process the whole batch together on both backends. Fixed batch-1 exports use one ORT call per sample. If a dynamic batch hits a known shape error, the JSON retains it under `native_error` and reports separate calls. |
@@ -761,7 +763,7 @@ Install the [benchmark dependencies](performance-comparison.md#reproduce). Stage
 ```sh
 python tools/study.py
 cargo build --release --locked --bins --manifest-path tools/benchmark/Cargo.toml --target-dir target/benchmark
-python tools/benchmark_models.py study
+{"python tools/ultralytics/dawn.py" + chr(10) if vulkan else ""}python tools/benchmark_models.py study{dawn}
 ```
 
 | Task | Command or option |

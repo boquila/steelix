@@ -155,8 +155,9 @@ fn benchmark<'a, T: Copy, const N: usize>(
 ) -> Result<()> {
     let first = samples.clone().next().ok_or("empty input")?;
     let profile = std::env::var_os("ORT_PROFILE_PATH");
-    if profile.is_some() && std::env::var_os("SAVE_OUTPUTS").is_none() {
-        return Err("profiling is restricted to the accuracy pass".into());
+    let baseline = std::env::var_os("ORT_CPU_NO_OPT").is_some();
+    if (profile.is_some() || baseline) && std::env::var_os("SAVE_OUTPUTS").is_none() {
+        return Err("profiling and optimizer controls require the accuracy pass".into());
     }
     let api = match std::env::var("ORT_WEBGPU_API").as_deref() {
         Err(_) => None,
@@ -177,6 +178,13 @@ fn benchmark<'a, T: Copy, const N: usize>(
         if !fallback {
             builder = builder.with_disable_cpu_fallback()?;
         }
+    }
+    if baseline {
+        if case.gpu {
+            return Err("optimizer control requires CPU".into());
+        }
+        builder = builder
+            .with_optimization_level(ort::session::builder::GraphOptimizationLevel::Disable)?;
     }
     if let Some(path) = &profile {
         builder = builder.with_profiling(path)?;
