@@ -211,8 +211,9 @@ impl Backend for Cpu {
         self.compile_owned(p.clone())
     }
     fn compile_owned(&self, p: Plan) -> Result<Box<dyn Executable>> {
+        let io = p.direct_io()?;
         let kernels = vec![Kernel::Generic; p.steps.len()];
-        self.build(p, Entry::Copy, kernels)
+        Ok(io.wrap(self.build(p, Entry::Copy, kernels)?))
     }
 }
 impl Cpu {
@@ -1166,7 +1167,12 @@ fn broadcast(
                         out[j] = f(v, y[j]);
                     }
                 }
-                _ => out.fill(f(x[0], y[0])),
+                (0, 0) => out.fill(f(x[0], y[0])),
+                _ => {
+                    for (j, value) in out.iter_mut().enumerate() {
+                        *value = f(x[j * sa], y[j * sb]);
+                    }
+                }
             }
         });
 }

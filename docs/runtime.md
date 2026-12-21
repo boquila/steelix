@@ -119,9 +119,10 @@ Support covers the forms used by the [tested ONNX graphs](hub-results.json). Oth
 | --- | --- |
 | [Importer](../src/import.rs) | Resolve shapes, pack weights, fuse Conv/Sigmoid/Mul into Conv with SiLU and use channels-last storage for spatial operations |
 | [Planner](../src/backend.rs) | Reuse buffers after the last read. Keep graph outputs alive through readback. |
+| [Caller-built plans](../src/backend/direct.rs) | CPU and WGPU check slot sizes, input counts and operand shapes at compile time. Supply valid runtime indices and exact input and output buffers. |
 | [CPU](../src/cpu) | Reuse the session's Rayon thread pool and tensor buffers. AVX-512 kernels reuse packed weights. Eligible 3 × 3 filters share a Winograd scratch buffer across layers. |
 | [WGPU](../src/gpu) | Reuse pipelines, bind groups, tensor and transfer buffers. The portable path records a compute pass per call. Fused attention avoids storing a full table of token scores. |
-| [WGPU (Vulkan HAL)](../src/gpu/replay.rs) | Replay a pre-recorded command buffer on compatible Windows and Linux devices. Imported plans share one device allocation and reuse mapped transfer buffers. |
+| [WGPU (Vulkan HAL)](../src/gpu/replay.rs) | Replay a pre-recorded command buffer on compatible Windows and Linux devices. Independent dispatches run together. Later groups reuse their storage. If one device buffer would exceed the limit, Steelix tries a smaller layout before falling back to portable WGPU. |
 | [Classifier fusion](../src/import/fold.rs) | Combine matrix multiplication and maximum selection when only the highest score is needed. Each clip keeps its own scores. |
 | New device | Implement `backend::Backend::compile` and return a `backend::Executable`. Allocate once per slot and fill the provided outputs in `run`. Override `compile_owned` to take ownership of the weights. |
 

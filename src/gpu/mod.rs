@@ -102,9 +102,10 @@ fn fuse_activations(p: &mut Plan) {
 
 impl Backend for Wgpu {
     fn compile(&self, p: &Plan) -> Result<Box<dyn Executable>> {
+        let io = p.direct_io()?;
         let (adapter, device, queue) = Self::open()?;
         let commands: Vec<_> = p.steps.iter().map(Command::new).collect();
-        Self::portable(p, &commands, adapter, device, queue)
+        Ok(io.wrap(Self::portable(p, &commands, adapter, device, queue)?))
     }
 
     fn compile_imported(&self, mut plan: ImportedPlan) -> Result<Box<dyn Executable>> {

@@ -4,6 +4,7 @@ use crate::{Result, value::Tensor};
 
 #[cfg(any(target_arch = "x86_64", feature = "wgpu"))]
 pub(crate) mod attention;
+mod direct;
 #[cfg(any(target_arch = "x86_64", feature = "wgpu"))]
 pub(crate) mod post;
 #[cfg(any(target_arch = "x86_64", feature = "wgpu"))]
