@@ -845,6 +845,16 @@ fn conv(c: Conv, types: &mut [&str], count: &mut usize, skip_padding: bool) -> S
             .unwrap();
         }
         body.push('}');
+    } else if c.groups == 1 && cin == 3 && vector {
+        // RGB pixels span three scalars. Keep the tap loop and expand
+        // just the three channel products in their original order.
+        for k in 0..3 {
+            write!(
+                body,
+                "acc=fma(vec4<f32>(a[pos*3u+{k}u]),b[(tap*3u+{k}u)*{channels}u+j],acc);"
+            )
+            .unwrap();
+        }
     } else {
         let ty = types[1];
         write!(body,"let start=pos*{ic}u+(j/{}u)*{cin}u;

@@ -15,16 +15,17 @@ pub(super) fn tiled(
     target: Target<'_>,
 ) -> Option<(String, [u32; 2])> {
     if let Some(c) = conv
-        && !shape[2].is_multiple_of(4)
+        && (!shape[2].is_multiple_of(4)
+            || (!c.input[3].is_multiple_of(4) && c.stride != c.kernel && shape[1] >= 64))
     {
         return unaligned(c, shape[0], shape[1], shape[2]);
     }
     panels(shape, len, conv, maximum, Input::Ordinary, target)
 }
 
-// An incomplete vec4 at every pixel prevents vector storage bindings.
-// Stage scalar image lanes and gather four filter columns per thread, so
-// the inner product stays vectorized without padding the feature maps.
+// An incomplete input or output vec4 can straddle pixel boundaries.
+// Stage scalar image lanes and gather four filter columns per thread.
+// Disjoint patches already have a vector loader in panels().
 fn unaligned(c: Conv, m: usize, k: usize, n: usize) -> Option<(String, [u32; 2])> {
     let grid = [n.div_ceil(32), m.div_ceil(32)];
     if m < 64 || n < 16 || k < 64 || grid.into_iter().any(|d| d > 65_535) {
@@ -170,7 +171,11 @@ fn panels(
             && n >= 16
     });
     let gate_inputs = if let Input::Gate(n) = input { n } else { 0 };
-    let min_k = if matches!(input, Input::Joined(_)) {
+    // Tall matrices can fill the device with complete column panels
+    // even when each dot product only needs a few depth tiles.
+    let tall =
+        conv.is_none() && !maximum && m >= 4096 && k.is_multiple_of(32) && n.is_multiple_of(64);
+    let min_k = if tall || matches!(input, Input::Joined(_)) {
         32
     } else {
         128
@@ -199,7 +204,8 @@ fn panels(
     let deep = pointwise && k >= 256;
     let (height, tw, rows) = if maximum {
         (16, 16, 4)
-    } else if deep
+    } else if k >= 256
+        && (pointwise || conv.is_some_and(|c| c.kernel == [3, 3]))
         && m >= 4096
         && n >= 64
         && (1..=32).contains(&(n % 64))
@@ -383,9 +389,11 @@ fn panels(
     for row in 1..rows {
         write!(registers, "var z{row}=z0;").unwrap();
     }
-    // For a convolution all images already share the same weight matrix.
-    // Avoid specializing full row tiles on the number of images.
-    let full = conv.is_some() && gy == blocks && m.is_multiple_of(tile);
+    // Clamping a spatial gather to one image bounds the batch index in load().
+    // Otherwise complete convolution tiles can share a shader across batches.
+    let full = conv.is_some_and(|c| c.kernel == [1, 1] || c.input[0] > 1)
+        && gy == blocks
+        && m.is_multiple_of(tile);
     let origin = if full {
         format!("let batch=0u;let start=g.y*{tile}u;")
     } else {

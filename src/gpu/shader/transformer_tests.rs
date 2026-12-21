@@ -896,6 +896,8 @@ fn unaligned_convolution_does_not_accumulate_zero_after_the_final_channel() {
 fn narrow_convolutions_on_wgpu() {
     // Include all three possible vec4 tails of a 16-channel panel.
     for (ic, oc, k) in [
+        (3, 24, 3),
+        (3, 32, 5),
         (16, 16, 3),
         (20, 28, 3),
         (24, 24, 3),
@@ -973,10 +975,18 @@ fn tall_case() -> Conv {
 #[test]
 fn tall_convolution_covers_partial_tiles() {
     use super::super::Kernel;
-    for (side, tile) in [(87, 32), (89, 64)] {
+    for (side, inputs, outputs, columns, tile) in [
+        (87, 16, 68, 2, 32),
+        (89, 16, 68, 2, 64),
+        (45, 36, 76, 2, 32),
+        (47, 36, 64, 1, 32),
+        (47, 36, 76, 3, 64),
+        (47, 36, 96, 3, 64),
+        (47, 36, 100, 2, 32),
+    ] {
         let c = Conv {
-            input: [2, side, side, 16],
-            output: [2, side, side, 68],
+            input: [2, side, side, inputs],
+            output: [2, side, side, outputs],
             ..tall_case()
         };
         let step = Step {
@@ -987,7 +997,7 @@ fn tall_convolution_covers_partial_tiles() {
         };
         let kernel = Kernel::Standard(&step);
         let rows = (2 * side * side).div_ceil(tile) as u32;
-        assert_eq!(kernel.program().1, [2, rows]);
+        assert_eq!(kernel.program().1, [columns, rows]);
         assert_staged_projection(&kernel);
     }
 }
@@ -996,6 +1006,12 @@ fn tall_convolution_covers_partial_tiles() {
 #[ignore = "requires a WGPU adapter"]
 fn tall_convolution_on_wgpu() {
     check_tall_convolution(tall_case());
+    // Cross images and finish partial row, column and depth panels.
+    check_tall_convolution(Conv {
+        input: [2, 47, 45, 36],
+        output: [2, 47, 45, 76],
+        ..tall_case()
+    });
     check_tall_convolution(Conv {
         input: [2, 131, 171, 24],
         output: [2, 131, 171, 24],
@@ -1422,6 +1438,7 @@ fn projection_tiles_do_not_cross_batch_edges() {
     for (m, k, n) in [
         (1, 256, 12),
         (7, 288, 68),
+        (4097, 32, 64),
         (129, 384, 256),
         (513, 384, 1024),
         (833, 384, 640),
@@ -1482,6 +1499,7 @@ fn projection_stages_each_depth_slice_in_order() {
         (1553, 384, 256),
         (1553, 512, 384),
         (2071, 512, 256),
+        (4103, 64, 128),
     ] {
         let x: Vec<_> = (1..=2 * m * k).map(|i| i as f32).collect();
         let mut w = vec![0.0; 2 * k * n];
