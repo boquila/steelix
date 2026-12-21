@@ -52,14 +52,24 @@ fn exact_bits_and_a_single_low_bit_in_the_last_chunk() {
         }
         same(&actual, &expected);
     }
+    // One late low bit must discard every tentative compact panel,
+    // including panels already finished by other workers.
     let k = 1025;
-    let mut w = vec![-0.; k * 33];
-    *w.last_mut().unwrap() = f32::from_bits(1);
-    pack::projection(&mut w, k, 33, k * 64);
-    assert_eq!(w.len(), k * 64);
-    assert_eq!(w[k * 64 - 32].to_bits(), 1);
-    assert_eq!(w[k * 64 - 64].to_bits(), (-0.0f32).to_bits());
-    assert!(w[k * 64 - 31..].iter().all(|v| v.to_bits() == 0));
+    for n in [33usize, 256, 273] {
+        let len = k * n.next_multiple_of(32);
+        let mut w = vec![-0.; k * n];
+        *w.last_mut().unwrap() = f32::from_bits(1);
+        pack::projection(&mut w, k, n, len);
+        assert_eq!(w.len(), len);
+        let last = len - 32 + (n - 1) % 32;
+        assert!(
+            w[..len - 32 * k]
+                .iter()
+                .all(|v| v.to_bits() == (-0.0f32).to_bits())
+        );
+        assert_eq!(w[last].to_bits(), 1);
+        assert!(w[last + 1..].iter().all(|v| v.to_bits() == 0));
+    }
 }
 
 #[test]

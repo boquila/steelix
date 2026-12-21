@@ -24,14 +24,12 @@ fn compress_in_place(weights: &mut Vec<f32>) {
 
 pub(super) fn projection(weights: &mut Vec<f32>, k: usize, n: usize, capacity: usize) {
     // A single nonzero discarded bit requires the entire FP32 layout.
-    // Reject ordinary weights before scheduling a parallel scan.
-    let compact = weights
+    // Reject ordinary weights before allocating a compact panel.
+    let candidate = weights
         .iter()
         .take(WIDTH)
-        .all(|x| x.to_bits() & 0xffff == 0)
-        && weights
-            .par_chunks(32 * 1024)
-            .all(|chunk| chunk.iter().fold(0u32, |bits, x| bits | x.to_bits()) & 0xffff == 0);
+        .all(|x| x.to_bits() & 0xffff == 0);
+
     // Limit temporary storage to a stripe of at most 32 MiB for large weights.
     // Reallocation would briefly require another complete matrix.
     if weights.len() >= 16 * 1024 * 1024
@@ -41,37 +39,52 @@ pub(super) fn projection(weights: &mut Vec<f32>, k: usize, n: usize, capacity: u
         && weights.capacity() >= capacity
     {
         in_place(weights, k, n);
-        if compact {
+        if candidate
+            && weights
+                .par_chunks(32 * 1024)
+                .all(|c| c.iter().fold(0u32, |bits, x| bits | x.to_bits()) & 0xffff == 0)
+        {
             compress_in_place(weights);
         }
         return;
     }
-    if compact {
+
+    // Each worker checks the low bits while it packs its own columns.
+    // The original weights remain intact if any column needs full precision.
+    if candidate {
         let mut panels = vec![0.; capacity / 2];
-        panels
+        let exact = panels
             .par_chunks_exact_mut(16 * k)
-            .with_min_len(8)
+            .with_min_len(2)
             .enumerate()
-            .for_each(|(i, panel)| {
+            .all(|(i, panel)| {
                 let width = (n - i * WIDTH).min(WIDTH);
+                let mut bits = [0u32; WIDTH];
                 for (row, v) in panel.as_chunks_mut::<16>().0.iter_mut().enumerate() {
                     let source = &weights[row * n + i * WIDTH..];
-                    *v = if width == WIDTH {
-                        pair(source)
+                    let mut padded = [0.; WIDTH];
+                    let x = if width == WIDTH {
+                        &source[..WIDTH]
                     } else {
-                        let mut padded = [0.; WIDTH];
                         padded[..width].copy_from_slice(&source[..width]);
-                        pair(&padded)
+                        &padded
                     };
+                    for (seen, x) in bits.iter_mut().zip(x) {
+                        *seen |= x.to_bits();
+                    }
+                    *v = pair(x);
                 }
+                bits.iter().all(|w| w & 0xffff == 0)
             });
-        *weights = panels;
-        return;
+        if exact {
+            *weights = panels;
+            return;
+        }
     }
     let mut panels = vec![0.; capacity];
     panels
         .par_chunks_exact_mut(WIDTH * k)
-        .with_min_len(8)
+        .with_min_len(2)
         .enumerate()
         .for_each(|(i, panel)| {
             let width = (n - i * WIDTH).min(WIDTH);
