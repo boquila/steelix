@@ -465,7 +465,7 @@ def model_label(name):
     return MODELS.get(name, {}).get("label", name)
 
 
-def chart(records, batch, path, *, study="ONNX case study", timing_only=False):
+def chart(records, batch, path):
     api = hub_api(records, (batch,))
     mixed = any(wgpu_api(row, batch) != api for row in records.values())
     (graphics,) = {r.get("host", {}).get("ort_webgpu") for r in records.values()}
@@ -484,7 +484,7 @@ def chart(records, batch, path, *, study="ONNX case study", timing_only=False):
     label(
         0,
         -3.95,
-        f"{study}   ·   Batch {batch}   ·   Milliseconds per batch   ↓",
+        f"ONNX case study   ·   Batch {batch}   ·   Milliseconds per batch   ↓",
         17,
         weight="bold",
         align="left",
@@ -492,8 +492,7 @@ def chart(records, batch, path, *, study="ONNX case study", timing_only=False):
     label(
         0,
         -2.8,
-        "Shorter is faster   ·   Each pair is scaled to its slower runtime"
-        + ("   ·   Warm median" if timing_only else "   ·   Dash = unavailable"),
+        "Shorter is faster   ·   Each pair is scaled to its slower runtime   ·   Dash = unavailable",
         10,
         muted,
         align="left",
@@ -513,32 +512,22 @@ def chart(records, batch, path, *, study="ONNX case study", timing_only=False):
             )
             for row in records.values()
         )
-        grouping = "Both run whole batches" if timing_only else f"Steelix joint batches   ·   {joint}/{len(records)}"
         label(
             0,
             -1.9,
-            grouping,
+            f"Steelix joint batches   ·   {joint}/{len(records)}",
             10,
             weight="bold",
             align="left",
         )
     for backend, x, title in (("cpu", 45, "CPU"), ("wgpu", 81, "WGPU vs WebGPU")):
-        if timing_only:
-            wins = sum(
-                latency(r[f"steelix-{backend}-{batch}"]) < latency(r[f"ort-{backend}-{batch}"])
-                for r in records.values()
-            )
-            compared = len(records)
-            result = "Steelix faster"
-        else:
-            wins, compared = win_count(records, backend, batch)
-            result = "Clear leads"
+        wins, compared = win_count(records, backend, batch)
         if backend == "wgpu" and graphics:
             title += f" · {graphics}"
         label(
             x,
             -1.9,
-            f"{title}   ·   {result} {wins}/{compared}",
+            f"{title}   ·   Clear leads {wins}/{compared}",
             10,
             weight="bold",
         )
@@ -556,9 +545,9 @@ def chart(records, batch, path, *, study="ONNX case study", timing_only=False):
         if i % 2 == 0:
             ax.add_patch(Rectangle((0, y - 0.48), 100, 0.96, color="#f1f5f8", lw=0))
         title = model_label(name)
-        if not timing_only and not matches(record):
+        if not matches(record):
             title += " *"
-        if not timing_only and not matches(record, "ort"):
+        if not matches(record, "ort"):
             title += " °"
         label(0.4, y, title, 9, align="left")
         for backend, x in zip(BACKENDS, (27, 63), strict=True):
@@ -598,8 +587,7 @@ def chart(records, batch, path, *, study="ONNX case study", timing_only=False):
                 )
             factor = "—" if o is None else f"{o / s:.2f}×"
             if (
-                not timing_only
-                and o
+                o
                 and s < o
                 and not clear_lead(
                     record[f"steelix-{backend}-{batch}"],
@@ -609,11 +597,9 @@ def chart(records, batch, path, *, study="ONNX case study", timing_only=False):
                 factor += " ~"
             label(x + 32, y, factor, weight="bold")
     caption = "Raw mismatch   * Steelix   ° ORT.    ‡ CPU fallback allowed.    ~ Small or variable lead."
-    if timing_only:
-        caption = "‡ WebGPU can use the CPU.    Speedup = ONNX Runtime time ÷ Steelix time.    Above 1× favors Steelix."
     if mixed:
         caption += "    § Portable Vulkan, others use Vulkan HAL."
-    if batch > 1 and not timing_only:
+    if batch > 1:
         caption += f"    † {batch} calls using one loaded session."
     label(0, len(records) + 0.45, caption, 8.5, muted, align="left")
     fig.savefig(path, bbox_inches="tight", pad_inches=0.15)

@@ -30,14 +30,19 @@ def gpu_backends(results, models):
                 hybrid.append(name)
     (api,), (baseline,) = apis, baselines
     note = ""
-    if hybrid:
+    if hybrid and len(hybrid) == len(results) and all(
+        p["ort"]["backend"].endswith(" + CPU")
+        for _, groups in results for d, _, p in groups if d == "GPU"
+    ):
+        note = f"ONNX Runtime allows {baseline} to run some operations on CPU."
+    elif hybrid:
         note = f"ONNX Runtime allows {baseline} + CPU for {', '.join(hybrid)}."
     if any(d["model"] == "embeddinggemma-300m" for d, _ in results):
         note = (note + " Steelix reads token embeddings on CPU.").strip()
     return api, baseline, note
 
 
-def paired(results, models, path, *, throughput):
+def paired(results, models, path, *, throughput, study=None):
     from matplotlib import pyplot as plt
     from matplotlib.patches import Patch
     from matplotlib.ticker import MaxNLocator
@@ -53,6 +58,11 @@ def paired(results, models, path, *, throughput):
         subtitle = "Images, five-second clips or passages per second   ↑   Higher is better    ·    Lines show the trial range. Gain is relative to ONNX Runtime."
         headings = ("Median", "Range", "Gain")
         columns = (1.32, 1.97, 2.37)
+        if study:
+            title = f"{title}   ·   {study}"
+            subtitle = "Inputs per second   ↑   Higher is better    ·    Each model and backend has its own scale. Time is the median per batch. Gain compares throughput."
+            headings = ("Inputs/s", "Time (ms)", "Gain")
+            columns = (1.42, 1.94, 2.37)
         host = results[0][0]["host"]
         note = f"{host['cpu']}   ·   {host['steelix_gpu'].rsplit(' (', 1)[0]}"
     else:
@@ -74,7 +84,7 @@ def paired(results, models, path, *, throughput):
     fig.legend(
         handles=legend,
         loc="upper right",
-        bbox_to_anchor=(0.995, 0.978),
+        bbox_to_anchor=(0.995, 1 - 0.2 / height),
         frameon=False,
         ncol=len(legend),
         fontsize=11,
@@ -89,6 +99,8 @@ def paired(results, models, path, *, throughput):
         ax.tick_params(length=0, labelsize=10, colors=MUTED, pad=6)
         ax.xaxis.set_major_locator(MaxNLocator(nbins=4))
         ax.grid(axis="x", color="#e2e8eb", lw=0.8)
+        if study:
+            ax.set_xticks([.25, .5, .75, 1], [])
         heading = "CPU"
         if device == "GPU":
             heading = f"{api}\nvs {baseline}" + ("*" if fallback else "")
@@ -96,7 +108,7 @@ def paired(results, models, path, *, throughput):
         for x, name in zip(columns, headings, strict=True):
             ax.text(
                 x,
-                1.03,
+                1 + .21 / (height - 2.83),
                 name,
                 transform=ax.transAxes,
                 ha="right",
@@ -108,6 +120,12 @@ def paired(results, models, path, *, throughput):
         largest = 0
         for data, groups in results:
             selected = [g for g in groups if g[0] == device]
+            scale = 1
+            if study:
+                scale = max(
+                    r["samples_per_second"] if throughput else r["p99_ms"]
+                    for _, _, pair in selected for r in pair.values()
+                )
             if ax is axes[0]:
                 model, task, *_ = models[data["model"]]
                 center = pos + (len(selected) - 1) / 2
@@ -154,24 +172,29 @@ def paired(results, models, path, *, throughput):
                     color = COLORS[runtime]
                     if throughput:
                         rate = row["samples_per_second"]
-                        low, high = row["range"]
-                        ax.barh(y, rate, height=0.30, color=color)
-                        ax.errorbar(
-                            rate,
-                            y,
-                            xerr=[[rate - low], [high - rate]],
-                            fmt="none",
-                            ecolor=INK,
-                            capsize=3,
-                            lw=1,
-                        )
+                        ax.barh(y, rate / scale, height=0.30, color=color)
+                        if study:
+                            detail = f"{row['median_ms']:.2f}"
+                            largest = 1
+                        else:
+                            low, high = row["range"]
+                            detail = f"{low:.1f}–{high:.1f}"
+                            largest = max(largest, high)
+                            ax.errorbar(
+                                rate,
+                                y,
+                                xerr=[[rate - low], [high - rate]],
+                                fmt="none",
+                                ecolor=INK,
+                                capsize=3,
+                                lw=1,
+                            )
                         change = rate / pair["ort"]["samples_per_second"] - 1
                         labels = (
                             f"{rate:.1f}",
-                            f"{low:.1f}–{high:.1f}",
+                            detail,
                             f"{change:+.1%}" if runtime == "steelix" else "",
                         )
-                        largest = max(largest, high)
                     else:
                         values = [
                             row[k] for k in ("mean_ms", "median_ms", "p95_ms", "p99_ms")
@@ -180,10 +203,10 @@ def paired(results, models, path, *, throughput):
                         for value, fill in zip(
                             values[1:], (color, P95, P99), strict=True
                         ):
-                            ax.barh(y, value - left, left=left, height=0.30, color=fill)
+                            ax.barh(y, (value - left) / scale, left=left / scale, height=0.30, color=fill)
                             left = value
                         labels = [f"{value:.2f}" for value in values]
-                        largest = max(largest, *values)
+                        largest = 1 if study else max(largest, *values)
                     for x, label, name in zip(columns, labels, headings, strict=True):
                         if label:
                             ax.text(
@@ -196,7 +219,7 @@ def paired(results, models, path, *, throughput):
                                 size=10,
                                 color=INK,
                                 weight="bold"
-                                if name in ("Gain", "Median")
+                                if name in ("Gain", "Median", "Inputs/s")
                                 else "normal",
                             )
                 pos += 1

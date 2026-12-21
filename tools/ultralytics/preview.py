@@ -7,7 +7,10 @@ from pathlib import Path
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from study_report import chart as comparison
+from statistics import median
+
+from latency_plot import paired
+from performance_report import backend_name
 
 DOCS = Path(__file__).resolve().parents[2] / "docs"
 DATA = DOCS / "ultralytics-preview.json"
@@ -24,12 +27,17 @@ NAMES = {
     "yolo11n": "YOLO11n",
     "yolov8n": "YOLOv8n",
     "yolo26n-reid": "YOLO26n-reid",
-    "PP-OCRv6_medium_rec": "PP-OCRv6 medium",
-    "te_PP-OCRv5_mobile_rec": "PP-OCRv5 Telugu",
-    "PP-LCNet_x0_25_textline_ori": "PP-LCNet orientation",
+    "PP-OCRv6_medium_rec": "PP-OCRv6 Medium recognizer",
+    "te_PP-OCRv5_mobile_rec": "PP-OCRv5 Telugu recognizer",
+    "PP-LCNet_x0_25_textline_ori": "PP-LCNet Text orientation",
 }
 BATCHES = (1, 4, 8)
 DEVICES = ("cpu", "vulkan")
+LABELS = {
+    "detect": "Detection", "segment": "Instance masks", "pose": "Pose",
+    "semantic": "Semantic masks", "classify": "Classification", "depth": "Depth",
+    "obb": "Rotated boxes", "reid": "Re-identification",
+}
 
 
 def collect(root):
@@ -44,7 +52,7 @@ def collect(root):
 
 
 def chart(data):
-    common, builds, times = {}, {}, {}
+    common, builds, times, models = {}, {}, {}, {}
     host = data["host"]
     valid = {hashlib.sha256((json.dumps(host)+eol).encode()).hexdigest() for eol in ("\r\n", "\n")}
     if host["wgpu_backend"] != "vulkan" or host["threads"] != 8 or not host["vulkan"]:
@@ -70,18 +78,23 @@ def chart(data):
                 or builds.setdefault(rt, c["binary"]) != c["binary"]
                 or builds.setdefault("host", c["host"]) != c["host"]):
             raise ValueError(f"Inconsistent pilot data for {key}")
-        times[key] = dict(trials=[r], device=r["device"], execution_batch=b,
-                          cpu_fallback_allowed=r["cpu_fallback_allowed"])
-    for b in BATCHES:
-        records = {}
-        for name, label in NAMES.items():
-            row = {"host": {"ort_webgpu": "Vulkan"}}
-            for dev, backend in (("cpu", "cpu"), ("vulkan", "wgpu")):
-                for rt in ("ort", "steelix"):
-                    row[f"{rt}-{backend}-{b}"] = times[name, b, rt, dev]
-            records[label] = row
-        comparison(records, b, DOCS / f"assets/ultralytics-batch-{b}.png",
-                   study="Ultralytics preview", timing_only=True)
+        label = NAMES[name]
+        models[name] = (
+            label.split()[0] if name.startswith(("PP-", "te_PP")) else label,
+            LABELS.get(c["task"], label.partition(" ")[-1]),
+        )
+        backend = backend_name(rt, "cpu" if dev == "cpu" else "wgpu", r["device"])
+        times[key] = dict(samples_per_second=b * 5e9 / r["elapsed_ns"],
+                          median_ms=median(r["latency_ns"]) / 1e6,
+                          backend=backend + (" + CPU" if r["cpu_fallback_allowed"] else ""))
+    host = dict(host, ort_webgpu="Vulkan", steelix_gpu=builds["gpu"])
+    results = []
+    for name in NAMES:
+        groups = [(device, b, {rt: times[name, b, rt, dev] for rt in ("ort", "steelix")})
+                  for dev, device in (("cpu", "CPU"), ("vulkan", "GPU")) for b in BATCHES]
+        results.append((dict(model=name, host=host), groups))
+    paired(results, models, DOCS / "assets/ultralytics-overview.png",
+           throughput=True, study="Ultralytics preview")
 
 
 if __name__ == "__main__":
