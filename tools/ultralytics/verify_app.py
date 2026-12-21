@@ -89,12 +89,18 @@ def main():
         build(root)
     os.environ.update(RAYON_NUM_THREADS="8", WGPU_BACKEND="vulkan")
     mode = "rect" if args.rect else "fixed"
+    suffix = ".exe" if os.name == "nt" else ""
+    identity = {key: digest(root / "build-cpu/release" / (key + suffix))
+                for key in ("stock", "adapter")}
+    identity["revision"] = REVISION
+    identity["patch"] = digest(HERE / "steelix.patch")
     failures = 0
     with (args.output or root / f"app-{mode}.jsonl").open("w") as out:
         for name in args.models:
             for b in args.batches:
                 try:
                     row = check(root, name, b, mode)
+                    row["build"] = identity
                     print(name, b, "ok", flush=True)
                 except (ValueError, OSError, sp.SubprocessError) as exc:
                     row = dict(model=name, batch=b, error=str(exc))

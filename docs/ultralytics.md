@@ -1,14 +1,23 @@
 # Ultralytics · Switching ONNX runtimes
 
-**Preview** · Steelix led every Vulkan comparison. ONNX Runtime led on CPU for the three text reading and orientation models.
+**Throughput preview** · Steelix led every Vulkan comparison. ONNX Runtime led most text reading and orientation tests on CPU.
 
-15 of 110 models · One trial of five timed calls per setting · Treat close results as provisional.
+110 models · One trial of five timed calls per setting · Treat close results as provisional.
 
 [![Throughput, median time and gain at batches 1, 4 and 8 on CPU and Vulkan](assets/ultralytics-overview.png)](assets/ultralytics-overview.png)
 
-A batch is one call with several inputs. Compare green and purple within a model. Each backend uses one scale across all three batch sizes. Gain shows how many more inputs Steelix processes per second.
+A batch is one call with several inputs. Gain compares inputs per second. Each group gives every model equal weight using the geometric mean. Compare bars within the same group and backend.
 
-[Raw times, devices and file hashes](ultralytics-preview.json) · [BoquilaHub case study](hub.md) · [Detailed benchmarks](performance-comparison.md) · [Reproduce](../tools/ultralytics/README.md)
+### Find a model
+
+| Vision | Masks and geometry | Text and tracking |
+| --- | --- | --- |
+| [Detection](assets/ultralytics-detect.png) | [Instance masks](assets/ultralytics-segment.png) | [Text reading](assets/ultralytics-recognition.png) |
+| [Classification](assets/ultralytics-classify.png) | [Semantic masks](assets/ultralytics-semantic.png) | [Text orientation](assets/ultralytics-orientation.png) |
+| [Pose](assets/ultralytics-pose.png) | [Depth](assets/ultralytics-depth.png) | [Re-identification](assets/ultralytics-reid.png) |
+| [Rotated boxes and text detection](assets/ultralytics-obb.png) | | |
+
+[Raw times, devices and file hashes](ultralytics-preview.json.gz) · [BoquilaHub case study](hub.md) · [Detailed benchmarks](performance-comparison.md) · [Reproduce](../tools/ultralytics/README.md)
 
 ## What changed between studies?
 
@@ -32,7 +41,7 @@ Use each study to compare runtimes on the same workload. The models differ, so t
 After [preparing the models and Vulkan build](../tools/ultralytics/README.md), reproduce this preview from the repository root.
 
 ```sh
-python tools/ultralytics/benchmark.py --build --passes timing --backends ort-cpu steelix-cpu ort-vulkan steelix-vulkan --trials 1 --warmup 2 --runs 5 --models yolo26n yolo26n-seg yolo26n-obb yolo26n-text yolo26n-pose yolo26n-cls yolo26n-sem yolo26n-depth rtdetr-l yolo11n yolov8n yolo26n-reid PP-OCRv6_medium_rec te_PP-OCRv5_mobile_rec PP-LCNet_x0_25_textline_ori
+python tools/ultralytics/benchmark.py --build --passes timing --backends ort-cpu steelix-cpu ort-vulkan steelix-vulkan --trials 1 --warmup 2 --runs 5
 python tools/ultralytics/preview.py --collect target/ultralytics/results
 ```
 

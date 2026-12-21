@@ -1,0 +1,203 @@
+"""Convert audited paired measurements into the common Steelix plotting format."""
+
+import csv
+from collections import defaultdict
+from io import StringIO
+from statistics import geometric_mean
+
+if __package__:
+    from .records import BATCHES, MODELS, PASSES, decision_changes, measurements
+else:
+    from records import BATCHES, MODELS, PASSES, decision_changes, measurements
+
+import batch_scaling
+from performance_gate import matrix, outcome
+from study import MODELS as HUB
+from study_report import latency, validate_coverage
+
+
+def group_names(info):
+    """Use short titles in the plots. Preserve exact file names in the CSV."""
+    name, task = info["model"], info["task"]
+    if task == "orientation":
+        return "PP-LCNet", "Text orientation"
+    if task == "recognition":
+        if name.startswith("PP-OCRv6"):
+            return "PP-OCRv6", "Medium recognizer"
+        return "PP-OCRv5", name.partition("_")[0] + " · mobile"
+    kinds = {"detect": "Detection", "pose": "Pose", "segment": "Instance masks",
+             "classify": "Classification", "depth": "Depth", "semantic": "Semantic masks",
+             "obb": "Text detection" if name.endswith("-text") else "Rotated boxes",
+             "reid": "Re-identification"}
+    title = name.replace("yolo", "YOLO").replace("rtdetr-", "RT-DETR ")
+    return (title.upper() if name.startswith("rtdetr-") else title), kinds[task]
+
+
+def groups(data, cases, passes=PASSES):
+    info = {(e["case"]["model"], e["case"]["batch"]): e["case"] for e in data["rows"]}
+    first = cases[MODELS[0], 1, "steelix-vulkan"]["timing", 1]
+    host = dict(data["host"], steelix_gpu=first["device"], ort_webgpu="Vulkan")
+    labels, results = {}, []
+    for name in MODELS:
+        labels[name] = group_names(info[name, 1])
+        values = []
+        for backend, dev in (("CPU", "cpu"), ("GPU", "vulkan")):
+            for b in BATCHES:
+                pair = {}
+                for rt in ("steelix", "ort"):
+                    key = (name, b, f"{rt}-{dev}")
+                    pair[rt] = measurements(key, cases[key], passes)
+                values.append((backend, b, pair))
+        results.append((dict(model=name, task=info[name, 1]["task"], host=host), values))
+    return labels, results
+
+
+TASKS = {
+    "detect": "Detection", "segment": "Instance masks", "pose": "Pose",
+    "classify": "Classification", "obb": "Rotated boxes", "semantic": "Semantic masks",
+    "depth": "Depth", "reid": "Re-identification", "recognition": "Read text",
+    "orientation": "Text orientation",
+}
+
+
+def tasks(results):
+    """Keep family members in order from nano to extra large."""
+    def order(item):
+        name = item[0]["model"]
+        base, _, suffix = name.partition("-")
+        if not base.startswith("yolo"):
+            return name, "", 0
+        return base[:-1], suffix, "nsmlx".index(base[-1])
+
+    groups = defaultdict(list)
+    for result in sorted(results, key=order):
+        groups[result[0]["task"]].append(result)
+    return {k: groups[k] for k in TASKS if k in groups}
+
+
+def overview(parts):
+    """Equal weight per model. The ratio of geometric means equals the mean speedup in log space."""
+    labels, results = {}, []
+    for task, group in parts.items():
+        labels[task] = (TASKS[task], f"{len(group)} models" if len(group) > 1 else "1 model")
+        values = []
+        for batch in zip(*(g for _, g in group), strict=True):
+            device, b, _ = batch[0]
+            if any((d, n) != (device, b) for d, n, _ in batch):
+                raise ValueError(f"Unpaired measurements in {task}")
+            pair = {}
+            for rt in ("steelix", "ort"):
+                rows = [p[rt] for _, _, p in batch]
+                fields = [k for k in rows[0] if k.endswith("_ms") or k == "samples_per_second"]
+                pair[rt] = {k: geometric_mean(r[k] for r in rows) for k in fields}
+                pair[rt]["backend"] = rows[0]["backend"]
+            values.append((device, b, pair))
+        results.append((dict(model=task, host=group[0][0]["host"]), values))
+    return labels, results
+
+
+def csv_rows(results, cases):
+    """Pair every summary with its raw quality and resource checks."""
+    for info, entries in results:
+        name = info["model"]
+        for backend, b, runtimes in entries:
+            dev = "cpu" if backend == "CPU" else "vulkan"
+            for rt, r in runtimes.items():
+                group = cases[name, b, f"{rt}-{dev}"]
+                v = group["verify", 1]
+                stats = v["outputs"]
+                refs = group.get(("control", 1), {}).get("outputs", [])
+                providers = v.get("provider_nodes", {})
+                yield {
+                    "model": name, "task": info["task"], "batch": b,
+                    "runtime": rt, "backend": r["backend"], "api": dev,
+                    "inputs_per_second": r["samples_per_second"],
+                    "lowest_rate": min(r["range"]), "highest_rate": max(r["range"]),
+                    **{k: val for k, val in r.items() if k.endswith("_ms")},
+                    "peak_ram_mib": r["ram"], "peak_vram_mib": r["vram"], **r["alloc"],
+                    "values_outside": sum(o["outside"] for o in stats),
+                    "max_abs": max(o["max_abs"] for o in stats),
+                    "changed_decisions": sum(o.get("changed_decisions", 0) for o in stats),
+                    "threshold_crossings": sum(o.get("threshold_crossings", 0) for o in stats),
+                    "unmatched_detections": sum(
+                        decision_changes(o) for o in stats if "max_score_error" in o),
+                    "control_outside": sum(o["outside"] for o in refs) if refs else None,
+                    "webgpu_nodes": providers.get("WebGpuExecutionProvider"),
+                    "cpu_nodes_in_webgpu": providers.get("CPUExecutionProvider", 0) if providers else None,
+                }
+
+
+def csv_text(records):
+    rows = list(records)
+    out = StringIO()
+    columns = dict.fromkeys(k for row in rows for k in row)
+    writer = csv.DictWriter(out, fieldnames=columns, lineterminator="\n")
+    writer.writeheader()
+    writer.writerows(rows)
+    return out.getvalue()
+
+
+def scores(results):
+    """Keep absolute speed, relative batch scaling and zero ties separate."""
+    pairs = {(d["model"], device, b): pair for d, group in results for device, b, pair in group}
+    for model, device, b, fields in matrix(results):
+        pair = pairs[model, device, b]
+        for k, winner in fields.items():
+            a = pair["steelix"]
+            value = a["alloc"].get(k, a.get(k))
+            yield model, device, b, k, "zero tie" if winner == "tie" and value == 0 else winner
+        if b != 1:
+            base = pairs[model, device, 1]
+            ratios = [pair[r]["samples_per_second"]/base[r]["samples_per_second"] for r in ("steelix", "ort")]
+            yield model, device, b, "batch_scaling", outcome(*ratios, higher=True)
+
+
+def cross_study(results, archive, hub):
+    """Show the effect of serial fallback instead of conflating it with joint batches."""
+    validate_coverage(hub, [f"{name}.onnx" for name in HUB])
+    first = next(iter(hub.values()))
+    host = dict(archive["host"])
+    host["ort_webgpu"] = "Vulkan"
+    host["libraries"] = {"webgpu_dawn.dll": host.pop("vulkan")}
+    if host != first["host"]:
+        raise ValueError("Host or Dawn build changed between studies")
+    for e in archive["rows"]:
+        c, r = e["case"], e["result"]
+        rt, device = c["backend"].split("-")
+        if (c["mode"] == "timing" and c["binary"] != first["binaries"][rt]
+                or rt == "ort" and r["ort_build"] != first["ort_build"]
+                or device == "vulkan" and rt == "ort" and r["device"] != first["ort-wgpu-1"]["device"]):
+            raise ValueError("Adapter or binary changed between studies")
+
+    split = {"joint": [], "serial": []}
+    for item in hub.values():
+        native = all(item[f"ort-{dev}-{b}"]["execution_batch"] == b
+                     for dev in ("cpu", "wgpu") for b in BATCHES)
+        split["joint" if native else "serial"].append(item)
+    series = {"ultra": results, "joint": split["joint"], "serial": split["serial"]}
+    labels = {
+        "ultra": ("Ultralytics", f"{len(results)} · joint batches"),
+        "joint": ("BoquilaHub", f"{len(split['joint'])} · joint batches"),
+        "serial": ("BoquilaHub", f"{len(split['serial'])} · ORT serial"),
+    }
+    output = []
+    for key, items in series.items():
+        values = []
+        for device, backend in (("CPU", "cpu"), ("GPU", "wgpu")):
+            for b in BATCHES:
+                pair = {}
+                for rt in ("steelix", "ort"):
+                    if key == "ultra":
+                        group = [p[rt] for _, e in items for d, n, p in e if d == device and n == b]
+                        rates = [x["samples_per_second"] for x in group]
+                        times = [x["median_ms"] for x in group]
+                    else:
+                        group = [one[f"{rt}-{backend}-{b}"] for one in items]
+                        rates = [batch_scaling.rate(x, b) for x in group]
+                        times = [latency(x) for x in group]
+                    provider = "WGPU" if rt == "steelix" else "WebGPU + CPU"
+                    pair[rt] = dict(backend="CPU" if device == "CPU" else provider,
+                                    samples_per_second=geometric_mean(rates), median_ms=geometric_mean(times))
+                values.append((device, b, pair))
+        output.append((dict(model=key, host=results[0][0]["host"]), values))
+    return labels, output

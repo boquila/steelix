@@ -14,14 +14,15 @@ import accuracy
 from cases import prepare
 from prepare import BATCHES, CACHE, HERE, MODELS, REVISION, digest
 from providers import summarize
+from records import PASSES, SIDES
 
 sys.path.insert(0, str(HERE.parent))
 import heap_counts
 from benchmark_performance import build, launch
 from study import THREADS, host_identity
 
-BACKENDS = ("ort-cpu", "steelix-cpu", "ort-vulkan", "steelix-vulkan", "ort-d3d12")
-MODES = ("verify", "timing", "memory", "allocations", "heap")
+BACKENDS = (*SIDES, "ort-d3d12")
+MODES = tuple(PASSES)
 sha = lru_cache(None)(digest)
 
 
@@ -115,12 +116,12 @@ def main():
     parser.add_argument("--dawn", type=Path)
     parser.add_argument("--models", nargs="+", choices=MODELS, default=MODELS)
     parser.add_argument("--batches", nargs="+", type=int, choices=BATCHES, default=BATCHES)
-    parser.add_argument("--backends", nargs="+", choices=BACKENDS, default=BACKENDS)
+    parser.add_argument("--backends", nargs="+", choices=BACKENDS, default=SIDES)
     parser.add_argument("--passes", nargs="+", choices=MODES, default=MODES)
-    parser.add_argument("--trials", type=int, default=3)
-    parser.add_argument("--runs", type=int, default=100)
-    parser.add_argument("--warmup", type=int, default=5)
-    parser.add_argument("--samples", type=int, default=5)
+    parser.add_argument("--trials", type=int, default=PASSES["timing"][0])
+    parser.add_argument("--runs", type=int, default=PASSES["timing"][1])
+    parser.add_argument("--warmup", type=int, default=PASSES["timing"][2])
+    parser.add_argument("--samples", type=int, default=PASSES["memory"][1])
     parser.add_argument("--resume", action="store_true")
     args = parser.parse_args()
     args.dir = args.dir.resolve()

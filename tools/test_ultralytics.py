@@ -142,3 +142,121 @@ class Execution(unittest.TestCase):
         b[0, 0, 5] = 1
         self.assertEqual(sum(detector_matches(b, a).values()), 3)
         self.assertEqual(matching([[1, 2], [1, 3], [1, 3]]), {0: 2, 1: 3, 2: 1})
+
+
+class MeasurementPairs(unittest.TestCase):
+    def setUp(self):
+        import hashlib
+        from tools.ultralytics import records
+
+        self.records = records
+        host = dict(cpu="CPU", threads=8, wgpu_backend="vulkan", vulkan="0"*64,
+                    libraries={"webgpu_dawn.dll": "f"*64})
+        digest = hashlib.sha256((json.dumps(host)+"\n").encode()).hexdigest()
+        self.data = dict(host=host, rows=[], controls=[])
+        self.rows = {}
+        for side in records.SIDES:
+            rt, dev = side.split("-")
+            for mode, (trials, runs, warmup) in records.PASSES.items():
+                target = mode if mode in ("heap", "allocations") else "timing"
+                binary = hashlib.sha256((rt + target).encode()).hexdigest()
+                for i in range(trials):
+                    c = dict(model="yolo26n", batch=1, task="detect", shape=[1, 3, 32, 32],
+                             threads=8, mode=mode, backend=side, trial=i+1, runs=runs, warmup=warmup,
+                             graph="4"*64, input="6"*64, images=records.REVISION, binary=binary, host=digest)
+                    r = dict(execution_batch=1, device="CPU" if dev == "cpu" else
+                             ("GPU" if rt == "ort" else "GPU (Vulkan HAL)"),
+                             cpu_fallback_allowed=side == "ort-vulkan", load_ns=8, load_first_ns=9,
+                             ort_build="Release", elapsed_ns=runs*100,
+                             latency_ns=list(range(i*runs+1, (i+1)*runs+1)))
+                    if mode == "verify":
+                        c["reference"] = hashlib.sha256(b"orttiming").hexdigest()
+                        r.update(outputs=[dict(name="output", shape=[1, 2], outside=0, max_abs=0.)],
+                                 provider_nodes={"WebGpuExecutionProvider": 5}, cpu_ops={})
+                    if mode == "memory":
+                        r["memory"] = dict(peak_rss_bytes=1024, peak_dedicated_vram_bytes=1024,
+                                           gpu_samples=2)
+                    if mode in ("allocations", "heap"):
+                        a = r["allocation_counters"] = dict(allocations=0, deallocations=0, reallocations=0,
+                                                            bytes_allocated=0, native_before=None, native_after=None)
+                        if mode == "heap":
+                            c["asan"] = "b"*64
+                            a["heap"] = dict(runs=runs, collector=records.heap_counts.COLLECTOR,
+                                             runtime_sha256=c["asan"], controls=records.heap_counts.CONTROLS,
+                                             requests=0, frees=0, bytes=0, rust_requests=0, rust_frees=0)
+                    row = dict(case=c, result=r)
+                    self.data["rows"].append(row)
+                    self.rows[side, mode, i+1] = row
+
+    def audit(self):
+        return self.records.audit(self.data, names=["yolo26n"], batches=[1])
+
+    def test_tail_times_use_every_call(self):
+        pairs = self.audit()
+        key = ("yolo26n", 1, "steelix-vulkan")
+        row = self.records.measurements(key, pairs[key])
+        self.assertEqual(row["p95_ms"], 95 / 1e6)
+        self.assertEqual(row["p99_ms"], 99 / 1e6)
+        self.assertEqual(row["alloc"]["asan_requests_per_call"], 0)
+
+    def test_reject_stale_trials_or_mixed_devices(self):
+        import copy
+        for side, mode, section, field, invalid in [
+            ("ort-vulkan", "timing", "case", "input", "f"*64),
+            ("steelix-vulkan", "verify", "case", "binary", "a"*64),
+            ("ort-vulkan", "memory", "result", "device", "another GPU"),
+            ("ort-vulkan", "verify", "result", "provider_nodes", {"CPUExecutionProvider": 1}),
+            ("ort-cpu", "timing", "result", "ort_build", "other"),
+            ("steelix-cpu", "heap", "case", "asan", "d"*64),
+        ]:
+            with self.subTest(field=field):
+                row = self.rows[side, mode, 1][section]
+                original = copy.deepcopy(row[field])
+                row[field] = invalid
+                with self.assertRaises(ValueError):
+                    self.audit()
+                row[field] = original
+        rows = self.data["rows"]
+        rows.append(rows[0])
+        with self.assertRaises(ValueError):
+            self.audit()
+        del rows[-2:]
+        with self.assertRaises(ValueError):
+            self.audit()
+
+    def test_changes_require_a_matching_optimizer_control(self):
+        row = self.rows["steelix-vulkan", "verify", 1]
+        row["result"]["outputs"][0]["changed_decisions"] = 1
+        with self.assertRaisesRegex(ValueError, "optimizer controls"):
+            self.audit()
+        c = dict(self.rows["ort-cpu", "verify", 1]["case"], optimization="disabled")
+        self.data["controls"].append(dict(case=c, result=self.rows["ort-cpu", "verify", 1]["result"]))
+        self.audit()
+        c["binary"] = "d"*64
+        with self.assertRaises(ValueError):
+            self.audit()
+
+
+class PublishedStudy(unittest.TestCase):
+    def test_pilot_covers_every_task_at_each_batch_size(self):
+        import gzip
+        from tools.ultralytics import records, summary
+
+        docs = Path(__file__).resolve().parents[1] / "docs"
+        card = (docs / "ultralytics.md").read_text(encoding="utf-8")
+        data = json.loads(gzip.decompress((docs / "ultralytics-preview.json.gz").read_bytes()))
+        passes = {"timing": (1, 5, 2)}
+        cases = records.audit(data, passes=passes)
+        labels, results = summary.groups(data, cases, passes)
+        parts = summary.tasks(results)
+        self.assertEqual(parts.keys(), summary.TASKS.keys())
+        self.assertEqual(set(labels), set(records.MODELS))
+        self.assertEqual(sum(map(len, parts.values())), len(labels))
+        _, grouped = summary.overview(parts)
+        for task in [*parts, "overview"]:
+            file = f"assets/ultralytics-{task}.png"
+            self.assertTrue((docs / file).is_file())
+            self.assertIn(file, card)
+        for _, group in [*grouped, *results]:
+            self.assertEqual([(d, b) for d, b, _ in group],
+                             [(d, b) for d in ("CPU", "GPU") for b in (1, 4, 8)])

@@ -42,7 +42,7 @@ def gpu_backends(results, models):
     return api, baseline, note
 
 
-def paired(results, models, path, *, throughput, study=None):
+def paired(results, models, path, *, throughput, study=None, aggregate=False):
     from matplotlib import pyplot as plt
     from matplotlib.patches import Patch
     from matplotlib.ticker import MaxNLocator
@@ -61,6 +61,8 @@ def paired(results, models, path, *, throughput, study=None):
         if study:
             title = f"{title}   ·   {study}"
             subtitle = "Inputs per second   ↑   Higher is better    ·    Each model and backend has its own scale. Time is the median per batch. Gain compares throughput."
+            if aggregate:
+                subtitle = "Inputs per second   ↑   Higher is better    ·    Geometric means by group. Time is the median per batch. Each group and backend has its own scale."
             headings = ("Inputs/s", "Time (ms)", "Gain")
             columns = (1.42, 1.94, 2.37)
         host = results[0][0]["host"]
@@ -68,6 +70,11 @@ def paired(results, models, path, *, throughput, study=None):
     else:
         title = "Warm latency per batch"
         subtitle = "Milliseconds per batch after warm-up   ↓   Lower is better    ·    p95 and p99 show slower calls. Each value is the median across trials."
+        if study:
+            title += f"   ·   {study}"
+            subtitle = "Milliseconds after warm-up   ↓   Lower is better    ·    p95 and p99 include every timed call. Each model and backend has its own scale."
+            if aggregate:
+                subtitle = "Milliseconds after warm-up   ↓   Lower is better    ·    Geometric means of per-model times. Each group and backend has its own scale."
         headings = ("Mean", "Median", "p95", "p99")
         columns = (1.34, 1.69, 2.03, 2.37)
         legend.extend(
