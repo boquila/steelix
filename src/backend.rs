@@ -212,6 +212,12 @@ pub enum Op {
         inner: usize,
         indices: usize,
     },
+    /// Independent row indices for each outer block of a batched table.
+    GatherRows {
+        width: usize,
+        inner: usize,
+        indices: usize,
+    },
     GatherElements {
         width: usize,
         inner: usize,
@@ -233,6 +239,13 @@ pub enum Op {
     UpsampleAligned {
         input: [usize; 4],
         output: [usize; 4],
+    },
+    /// Interpolate NHWC pixels and return the first winning channel per pixel.
+    /// The output has shape [batch, height, width, 1].
+    UpsampleArgMax {
+        input: [usize; 4],
+        output: [usize; 4],
+        align_corners: bool,
     },
     DepthTranspose {
         input: [usize; 4],

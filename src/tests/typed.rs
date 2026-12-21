@@ -577,3 +577,157 @@ fn fixed_batch_masks_keep_their_sample_axis() -> crate::Result<()> {
     }
     Ok(())
 }
+
+fn resize_labels(aligned: bool, scale: f32) -> Model {
+    let mut layout = node("Transpose", &["x"], &["nchw"]);
+    layout.attrs.push(Attr {
+        name: "perm".into(),
+        ints: vec![0, 3, 1, 2],
+        ..Default::default()
+    });
+    let mut resize = node("Resize", &["nchw", "", "scales"], &["scores"]);
+    let mode = if aligned {
+        "align_corners"
+    } else {
+        "half_pixel"
+    };
+    for (name, value) in [("mode", "linear"), ("coordinate_transformation_mode", mode)] {
+        resize.attrs.push(Attr {
+            name: name.into(),
+            s: value.as_bytes().into(),
+            ..Default::default()
+        });
+    }
+    let mut max = node("ArgMax", &["scores"], &["index"]);
+    for (name, i) in [
+        ("axis", if aligned { -3 } else { 1 }),
+        ("keepdims", i64::from(aligned)),
+    ] {
+        max.attrs.push(Attr {
+            name: name.into(),
+            i,
+            ..Default::default()
+        });
+    }
+    let graph = model(
+        &[1, 2, 2, 3],
+        vec![layout, resize, max, byte_cast("index", "labels")],
+        vec![floats("scales", &[4], &[1., 1., scale, scale])],
+        &["labels"],
+    );
+    let mut m = Model::decode(graph.as_slice()).unwrap();
+    m.graph.as_mut().unwrap().outputs[0].ty = Some(Type {
+        tensor: Some(TensorType {
+            elem: 2,
+            shape: None,
+        }),
+    });
+    m
+}
+
+fn resize_argmax<B: Backend + 'static>(backend: impl Fn() -> B) -> crate::Result<()> {
+    // At 30% of the distance between pixel centers, the winning channel
+    // changes. The two coordinate transforms cross this boundary at
+    // different pixels. Tied channels must keep the lower index.
+    let x = [
+        -21., -24., -24., -21., -14., -14., -21., -24., -24., -21., -14., -14., -21., -21., -24.,
+        -21., -21., -24., -21., -21., -14., -21., -21., -14.,
+    ];
+    for aligned in [false, true] {
+        let bytes = resize_labels(aligned, 2.).encode_to_vec();
+        let (plan, _, _) = crate::import::load_batch(bytes.as_slice(), None, Some(2))?;
+        assert_eq!(plan.steps.len(), 1);
+        assert!(matches!(
+            plan.steps[0].op,
+            crate::backend::Op::UpsampleArgMax {
+                input: [2, 2, 2, 3],
+                output: [2, 4, 4, 1],
+                ..
+            }
+        ));
+        let mut session = Session::builder()
+            .with_backend(backend())
+            .with_batch_size(2)
+            .commit_from_memory(&bytes)?;
+        assert_eq!(session.execution_batch_size(), 2);
+        let out = session.run(inputs![TensorRef::from_slice([2, 2, 2, 3], &x)?])?;
+        let (shape, mask) = out[0].try_extract_tensor::<u8>()?;
+        let shape_expected: &[usize] = if aligned { &[2, 1, 4, 4] } else { &[2, 4, 4] };
+        assert_eq!(shape, shape_expected);
+        let first = if aligned { 1 } else { 2 };
+        for i in 0..16 {
+            assert_eq!(mask[i], u8::from(i % 4 >= first));
+            assert_eq!(mask[i + 16], 2 * u8::from(i / 4 >= first));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn cpu_resize_argmax() -> crate::Result<()> {
+    resize_argmax(Cpu::default)
+}
+
+#[cfg(feature = "wgpu")]
+#[test]
+#[ignore = "requires a WGPU adapter"]
+fn wgpu_resize_argmax() -> crate::Result<()> {
+    resize_argmax(|| crate::gpu::Wgpu)
+}
+
+#[test]
+fn resize_argmax_observers_and_virtual_extent() -> crate::Result<()> {
+    use crate::backend::Op;
+    // The full interpolated tensor would exceed MAX_ELEMENTS. Import
+    // only the joint plan here, without allocating its output buffer.
+    let big = resize_labels(false, 2048.).encode_to_vec();
+    let (plan, _, _) = crate::import::load_batch(big.as_slice(), None, Some(8))?;
+    assert_eq!(plan.output_shapes[0], [8, 4096, 4096]);
+    assert!(plan.slots.iter().all(|s| s.size <= 8 * 4096 * 4096));
+
+    for name in ["scores", "negated", "captured"] {
+        let mut m = resize_labels(false, 2.);
+        let g = m.graph.as_mut().unwrap();
+        if name == "negated" {
+            g.nodes.push(node("Neg", &["scores"], &[name]));
+        } else if name == "captured" {
+            g.initializers.push(
+                Tensor {
+                    name: "cond".into(),
+                    dtype: 9,
+                    int32_data: vec![1],
+                    ..Default::default()
+                }
+                .into(),
+            );
+            let mut branch = node("If", &["cond"], &[name]);
+            for attr in ["then_branch", "else_branch"] {
+                branch.attrs.push(Attr {
+                    name: attr.into(),
+                    g: Some(Graph {
+                        nodes: vec![node("Identity", &["scores"], &["copy"])],
+                        outputs: vec![Value {
+                            name: "copy".into(),
+                            ty: None,
+                        }],
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                });
+            }
+            g.nodes.push(branch);
+        }
+        g.outputs.push(Value {
+            name: name.into(),
+            ty: None,
+        });
+        let (plan, _, _) = crate::import::load(&m.encode_to_vec(), None)?;
+        assert!(
+            plan.steps
+                .iter()
+                .any(|s| matches!(s.op, Op::Upsample { .. }))
+        );
+        assert_eq!(plan.output_shapes[1], [1, 3, 4, 4]);
+    }
+    Ok(())
+}

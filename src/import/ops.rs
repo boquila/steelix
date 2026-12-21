@@ -66,7 +66,7 @@ impl Builder {
         Ok(())
     }
 
-    pub(super) fn evaluate(&mut self, n: &Node, fused: Option<&String>) -> Result<()> {
+    pub(super) fn evaluate(&mut self, n: &Node, fused: Option<&Node>) -> Result<()> {
         if let Some(batch) = self.batch
             && n.input.iter().any(|key| self.stacked.contains(key))
         {
@@ -83,7 +83,8 @@ impl Builder {
         let start = self.plan.steps.len();
         let name = &n.output[0];
         let first = n.input.first().is_some_and(|s| self.integral.contains(s));
-        let integral = match n.op.as_str() {
+        let result = fused.unwrap_or(n);
+        let integral = match result.op.as_str() {
             "Shape" | "Size" | "ArgMax" | "Greater" | "Equal" | "GreaterOrEqual" | "Not"
             | "Less" | "And" | "Xor" => true,
             "Cast" => n.int("to", 1) != 1,
@@ -173,7 +174,7 @@ impl Builder {
                 self.plan.slots[s.dst].initial = Some(out);
             }
         }
-        for (i, key) in n.output.iter().enumerate() {
+        for (i, key) in result.output.iter().enumerate() {
             if integral || n.op == "TopK" && i == 1 {
                 self.integral.insert(key.clone());
                 if !self.ints.contains_key(key)
@@ -269,7 +270,7 @@ impl Builder {
         }
     }
     pub(super) fn extra(&mut self, n: &Node, x: Data) -> Result<Data> {
-        let mut x = if matches!(n.op.as_str(), "Shape" | "Size") {
+        let mut x = if matches!(n.op.as_str(), "Shape" | "Size" | "Pad") {
             x
         } else {
             self.standard(x)?
@@ -398,6 +399,9 @@ impl Builder {
                         Op::Reduce {
                             kind: Reduction::ArgMax,
                             width: 1..=256,
+                            ..
+                        } | Op::UpsampleArgMax {
+                            input: [_, _, _, 1..=256],
                             ..
                         }
                     )
@@ -838,33 +842,40 @@ impl Builder {
             .unwrap()
             + 1;
         let inner = size(&input[end..])?;
-        // A single padded axis is one contiguous row per outer index.
-        // A single frame can copy that row and fill both margins.
-        let axis = end - 1;
+        // A zero pad copies contiguous spans, one pass per padded axis.
+        // Keep image channels contiguous and avoid a float index per pixel.
         if n.op == "Pad"
             && n.string("mode", b"constant") == b"constant"
-            && origin[..axis].iter().all(|&x| x == 0)
-            && input[..axis] == shape[..axis]
-            && origin[axis] >= 0
-            && target[rank + axis] >= 0
+            && target.iter().all(|&v| v >= 0)
+            && if x.nhwc {
+                input[..2] == shape[..2]
+            } else {
+                input[..end - 1] == shape[..end - 1]
+            }
         {
-            let signal = size(&input[axis..])?;
-            let len = size(&shape[axis..])?;
-            let left = origin[axis] as usize * inner;
-            let d = self.alloc(shape, false)?;
-            self.emit(
-                &d,
-                vec![x.id],
-                Op::Frames {
-                    signal,
-                    frames: 1,
-                    len,
-                    hop: len,
-                    left,
-                },
-            );
-            return Ok(d);
+            let mut out = x;
+            for axis in (0..end).rev().filter(|&i| input[i] != shape[i]) {
+                let mut next = out.shape.clone();
+                next[axis] = shape[axis];
+                let d = self.alloc(next, out.nhwc)?;
+                let inner = size(&shape[axis + 1..])? * if out.nhwc { shape[1] } else { 1 };
+                let len = shape[axis] * inner;
+                self.emit(
+                    &d,
+                    vec![out.id],
+                    Op::Frames {
+                        signal: input[axis] * inner,
+                        frames: 1,
+                        len,
+                        hop: len,
+                        left: origin[axis] as usize * inner,
+                    },
+                );
+                out = d;
+            }
+            return Ok(out);
         }
+        let x = self.standard(x)?;
         let mut map = Vec::with_capacity(size(&shape)? / inner);
         let strides = strides(&input[..end]);
         for mut i in 0..size(&shape[..end])? {

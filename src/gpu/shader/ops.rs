@@ -145,9 +145,21 @@ pub(super) fn body(op: &Op, count: &mut usize) -> String {
             inner,
             width,
             indices,
-        } => format!(
-            "let row=i/{inner}u;let p=i32(b[row%{indices}u]);let j=u32(select(p,p+{width},p<0));dst[i]=a[(row/{indices}u*{width}u+j)*{inner}u+i%{inner}u];"
-        ),
+        }
+        | Op::GatherRows {
+            inner,
+            width,
+            indices,
+        } => {
+            let pos = if matches!(op, Op::GatherRows { .. }) {
+                "row".to_owned()
+            } else {
+                format!("row%{indices}u")
+            };
+            format!(
+                "let row=i/{inner}u;let p=i32(b[{pos}]);let j=u32(select(p,p+{width},p<0));dst[i]=a[(row/{indices}u*{width}u+j)*{inner}u+i%{inner}u];"
+            )
+        }
         Op::GatherElements {
             width,
             inner,
@@ -170,7 +182,7 @@ pub(super) fn body(op: &Op, count: &mut usize) -> String {
         // A lane owns one candidate. Count better entries to get its unique
         // destination. Equal scores keep their original index order. Bound
         // the quadratic work to medium rows with large insertion lists.
-        Op::TopK { width, k } if (64..=16384).contains(&width) && k >= 32 => {
+        Op::TopK { width, k } if (64..=32768).contains(&width) && k >= 32 => {
             *count = *count / k * width;
             format!(
                 "let row=i/{width}u;let base=row*{width}u;
@@ -210,17 +222,29 @@ pub(super) fn body(op: &Op, count: &mut usize) -> String {
         ),
         Op::Upsample {
             input: [_, h, w, c],
-            output: [_, oh, ow, _],
+            output: [_, oh, ow, channels],
         }
         | Op::UpsampleAligned {
             input: [_, h, w, c],
-            output: [_, oh, ow, _],
+            output: [_, oh, ow, channels],
+        }
+        | Op::UpsampleArgMax {
+            input: [_, h, w, c],
+            output: [_, oh, ow, channels],
+            ..
         } => {
             let position = |i: String, n: usize, m: usize| {
                 if n == m {
                     return format!("f32({i})");
                 }
-                let pos = if matches!(op, Op::UpsampleAligned { .. }) {
+                let pos = if matches!(
+                    op,
+                    Op::UpsampleAligned { .. }
+                        | Op::UpsampleArgMax {
+                            align_corners: true,
+                            ..
+                        }
+                ) {
                     format!("f32({i})*{}.0/{}.0", n - 1, (m - 1).max(1))
                 } else {
                     format!("(f32({i})+0.5)*{n}.0/{m}.0-0.5")
@@ -229,11 +253,25 @@ pub(super) fn body(op: &Op, count: &mut usize) -> String {
             };
             let y = position(format!("p/{ow}u%{oh}u"), h, oh);
             let x = position(format!("p%{ow}u"), w, ow);
-            format!("let p=i/{c}u;let j=i%{c}u;let base=p/({oh}u*{ow}u)*{h}u*{w}u;
+            let sample = format!(
+                "mix(mix(a[(a0+x0)*{c}u+j],a[(a0+x1)*{c}u+j],fract(x)),mix(a[(a1+x0)*{c}u+j],a[(a1+x1)*{c}u+j],fract(x)),fract(y))"
+            );
+            let store = if matches!(op, Op::UpsampleArgMax { .. }) {
+                format!(
+                    "var best=0.0;var idx=0u;
+                for(var j=0u;j<{c}u;j++){{let v={sample};if(j==0u || v>best){{best=v;idx=j;}}}}
+                dst[i]=f32(idx);"
+                )
+            } else {
+                format!("let j=i%{c}u;dst[i]={sample};")
+            };
+            format!(
+                "let p=i/{channels}u;let base=p/({oh}u*{ow}u)*{h}u*{w}u;
             let y={y};let x={x};
             let a0=base+u32(y)*{w}u;let a1=base+min(u32(y)+1u,{h}u-1u)*{w}u;
             let x0=u32(x);let x1=min(x0+1u,{w}u-1u);
-            dst[i]=mix(mix(a[(a0+x0)*{c}u+j],a[(a0+x1)*{c}u+j],fract(x)),mix(a[(a1+x0)*{c}u+j],a[(a1+x1)*{c}u+j],fract(x)),fract(y));")
+            {store}"
+            )
         }
         _ => unreachable!(),
     }

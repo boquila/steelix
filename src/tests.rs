@@ -646,6 +646,49 @@ fn spatial_zero_padding_combines_with_existing_conv_padding() {
 }
 
 #[test]
+fn padded_channels_keep_each_images_rows() {
+    use crate::backend::Op;
+    let graph = model(
+        &[1, 1, 2, 2],
+        vec![
+            node("Conv", &["x", "kernel"], &["image"]),
+            node("Pad", &["image", "pads"], &["out"]),
+        ],
+        vec![
+            integers("pads", &[0, 0, 1, 0, 0, 0, 0, 1]),
+            floats("kernel", &[2, 1, 1, 1], &[1., 2.]),
+        ],
+        &["out"],
+    );
+    let (plan, _, _) = crate::import::load_batch(graph.as_slice(), None, Some(2)).unwrap();
+    assert_eq!(
+        plan.steps
+            .iter()
+            .filter(|s| matches!(s.op, Op::Frames { .. }))
+            .count(),
+        2
+    );
+    assert!(!plan.steps.iter().any(|s| matches!(s.op, Op::Remap { .. })));
+    let mut s = Session::builder()
+        .with_batch_size(2)
+        .commit_from_memory(&graph)
+        .unwrap();
+    let result = s
+        .run(inputs![
+            TensorRef::from_slice([2, 1, 2, 2], &[1., 2., 3., 4., 5., 6., 7., 8.]).unwrap()
+        ])
+        .unwrap();
+    assert_eq!(result[0].shape(), [2, 2, 3, 3]);
+    for (i, &p) in result[0].as_slice().as_chunks::<9>().0.iter().enumerate() {
+        let v = (1 + i / 2 * 4) as f32;
+        assert_eq!(
+            p,
+            [0., 0., 0., v, v + 1., 0., v + 2., v + 3., 0.].map(|x| x * (1 + i % 2) as f32)
+        );
+    }
+}
+
+#[test]
 fn oversized_combined_padding_stays_separate() {
     let mut conv = node("Conv", &["padded", "w"], &["out"]);
     conv.attrs.push(Attr {
@@ -780,6 +823,46 @@ fn ranked_gather_graph(divisor: i64) -> Vec<u8> {
     )
 }
 
+fn batched_rows(backend: impl Backend + 'static) {
+    // Each image has its own two winning rows. Use them to read both
+    // feature vectors local to that image and a shared lookup table.
+    let graph = model(
+        &[1, 4, 2],
+        vec![
+            node("ReduceMax", &["x", "last"], &["max"]).with_int("keepdims", 0),
+            node("TopK", &["max", "two"], &["values", "rows"]),
+            node("Reshape", &["x", "dims"], &["features"]),
+            node("Gather", &["features", "rows"], &["out"]),
+            node("Gather", &["table", "rows"], &["labels"]),
+        ],
+        vec![
+            integers("last", &[-1]),
+            integers("two", &[2]),
+            integers("dims", &[4, 2]),
+            floats("table", &[4, 2], &[10., 11., 20., 21., 30., 31., 40., 41.]),
+        ],
+        &["out", "labels"],
+    );
+    let mut session = Session::builder()
+        .with_backend(backend)
+        .with_batch_size(2)
+        .commit_from_memory(&graph)
+        .unwrap();
+    assert_eq!(session.execution_batch_size(), 2);
+    let data = [
+        1., 9., 2., 3., 5., 8., 1., 0., 1., 2., 3., 6., 0., 5., 7., 3.,
+    ];
+    let outputs = session
+        .run(inputs![TensorRef::from_slice([2, 4, 2], &data).unwrap()])
+        .unwrap();
+    assert_eq!(outputs["out"].shape(), [2, 2, 2]);
+    assert_eq!(outputs["out"].as_slice(), [1., 9., 5., 8., 7., 3., 3., 6.]);
+    assert_eq!(
+        outputs["labels"].as_slice(),
+        [10., 11., 30., 31., 40., 41., 20., 21.]
+    );
+}
+
 fn run_ranked_gather(backend: impl Backend + 'static) {
     let graph = ranked_gather_graph(3);
     let mut s = Session::builder()
@@ -806,6 +889,7 @@ fn run_ranked_gather(backend: impl Backend + 'static) {
 
 #[test]
 fn ranked_gather_keeps_samples_independent() {
+    batched_rows(Cpu::default());
     run_ranked_gather(Cpu::default());
     // Nine candidate scores divided by two can address rows three and
     // four, outside a sample's three-row lookup table.
@@ -819,6 +903,7 @@ fn ranked_gather_keeps_samples_independent() {
 #[test]
 #[ignore = "requires a WGPU adapter"]
 fn ranked_gather_on_wgpu() {
+    batched_rows(crate::gpu::Wgpu);
     run_ranked_gather(crate::gpu::Wgpu);
 }
 

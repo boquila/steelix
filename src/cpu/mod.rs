@@ -881,11 +881,13 @@ pub(crate) fn execute<'a>(op: &Op, src: impl Fn(usize) -> &'a [f32], dst: &mut [
         | Op::Reduce { .. }
         | Op::LayerNorm { .. }
         | Op::Gather { .. }
+        | Op::GatherRows { .. }
         | Op::GatherElements { .. }
         | Op::TopK { .. }
         | Op::Remap { .. }
         | Op::Upsample { .. }
         | Op::UpsampleAligned { .. }
+        | Op::UpsampleArgMax { .. }
         | Op::DepthTranspose { .. }
         | Op::Frames { .. }
         | Op::Fourier { .. }

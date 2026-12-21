@@ -355,7 +355,7 @@ pub(crate) fn load_from(
                         .get(s)
                         .is_some_and(|p| p.op == "Sigmoid" && p.input.first() == Some(x))
                 {
-                    activations.insert(x, &n.output[0]);
+                    activations.insert(x, n);
                     skip.insert(s);
                     skip.insert(&n.output[0]);
                 }
@@ -452,7 +452,27 @@ pub(crate) fn load_from(
         if skip.contains(&n.output[0]) {
             continue;
         }
-        let fused = activations.get(&n.output[0]).copied();
+        // Avoid even a logical slot for the full resized tensor. Graph
+        // outputs count as uses, but subgraph captures are implicit.
+        let fused = if n.op == "Resize"
+            && !has_subgraphs
+            && n.string("mode", b"nearest") == b"linear"
+            && !b.stacked.contains(n.arg(0)?)
+            && uses.get(&n.output[0]) == Some(&1)
+            && let Some(next) = nodes.peek()
+            && next.op == "ArgMax"
+            && next.input.len() == 1
+            && next.input == n.output
+            && matches!(next.int("axis", 0), 1 | -3)
+            && next.int("select_last_index", 0) == 0
+            && matches!(next.int("keepdims", 1), 0 | 1)
+        {
+            nodes.next()
+        } else if n.op == "Conv" {
+            activations.get(&n.output[0]).copied()
+        } else {
+            None
+        };
         b.evaluate(n, fused)
             .with_context(|| format!("{} {}", n.op, n.name))?;
     }
@@ -701,8 +721,8 @@ impl Builder {
         y.nhwc = true;
         Ok(y)
     }
-    fn lower(&mut self, n: &Node, fused: Option<&String>) -> Result<()> {
-        let name = fused.unwrap_or(&n.output[0]).clone();
+    fn lower(&mut self, n: &Node, fused: Option<&Node>) -> Result<()> {
+        let name = fused.unwrap_or(n).output[0].clone();
         if n.op == "Constant" {
             return self.constant(
                 &name,
@@ -772,7 +792,15 @@ impl Builder {
                     [extent(h, s[2])?, extent(w, s[3])?]
                 };
                 let output = [b, oh, ow, c];
-                let d = if stacked {
+                let d = if let Some(max) = fused {
+                    ensure!(c <= (1 << 24) + 1, "ArgMax index exceeds FP32 precision");
+                    let shape = if max.int("keepdims", 1) == 0 {
+                        vec![b, oh, ow]
+                    } else {
+                        vec![b, 1, oh, ow]
+                    };
+                    self.alloc(shape, false)?
+                } else if stacked {
                     self.alloc(vec![1, b, oh, ow], false)?
                 } else {
                     self.alloc(vec![b, c, oh, ow], true)?
@@ -782,7 +810,13 @@ impl Builder {
                         h.max(w) <= (1 << 24) + 1,
                         "resize coordinates exceed FP32 precision"
                     );
-                    if transform == b"align_corners" {
+                    if fused.is_some() {
+                        Op::UpsampleArgMax {
+                            input,
+                            output: [b, oh, ow, 1],
+                            align_corners: transform == b"align_corners",
+                        }
+                    } else if transform == b"align_corners" {
                         Op::UpsampleAligned { input, output }
                     } else {
                         Op::Upsample { input, output }

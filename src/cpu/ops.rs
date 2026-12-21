@@ -240,13 +240,23 @@ pub(super) fn execute<'a>(op: &Op, src: impl Fn(usize) -> &'a [f32], dst: &mut [
             inner,
             width,
             indices,
+        }
+        | Op::GatherRows {
+            inner,
+            width,
+            indices,
         } => {
             let ix = src(1);
+            let period = if matches!(op, Op::GatherRows { .. }) {
+                dst.len() / inner
+            } else {
+                indices
+            };
             dst.par_chunks_exact_mut(inner)
                 .with_min_len((4096 / inner).max(1))
                 .enumerate()
                 .for_each(|(i, out)| {
-                    let j = ix[i % indices] as isize;
+                    let j = ix[i % period] as isize;
                     let j = if j < 0 { j + width as isize } else { j } as usize;
                     assert!(j < width, "gather index out of bounds");
                     let off = (i / indices * width + j) * inner;
@@ -298,8 +308,19 @@ pub(super) fn execute<'a>(op: &Op, src: impl Fn(usize) -> &'a [f32], dst: &mut [
                     }
                 });
         }
-        Op::Upsample { input, output } => bilinear::<false>(input, output, x, dst),
-        Op::UpsampleAligned { input, output } => bilinear::<true>(input, output, x, dst),
+        Op::Upsample { input, output } => bilinear::<false, false>(input, output, x, dst),
+        Op::UpsampleAligned { input, output } => bilinear::<true, false>(input, output, x, dst),
+        Op::UpsampleArgMax {
+            input,
+            output,
+            align_corners,
+        } => {
+            if align_corners {
+                bilinear::<true, true>(input, output, x, dst)
+            } else {
+                bilinear::<false, true>(input, output, x, dst)
+            }
+        }
         Op::Fourier {
             len,
             hop,
@@ -318,9 +339,9 @@ pub(super) fn execute<'a>(op: &Op, src: impl Fn(usize) -> &'a [f32], dst: &mut [
     }
 }
 
-fn bilinear<const ALIGNED: bool>(
+fn bilinear<const ALIGNED: bool, const ARGMAX: bool>(
     [_, h, w, c]: [usize; 4],
-    [_, oh, ow, _]: [usize; 4],
+    [_, oh, ow, channels]: [usize; 4],
     x: &[f32],
     dst: &mut [f32],
 ) {
@@ -337,20 +358,33 @@ fn bilinear<const ALIGNED: bool>(
         .clamp(0., (n - 1) as f32);
         (p as usize, (p as usize + 1).min(n - 1), p.fract())
     };
-    dst.par_chunks_exact_mut(ow * c)
+    dst.par_chunks_exact_mut(ow * channels)
         .enumerate()
         .for_each(|(i, row)| {
             let (y0, y1, dy) = pos(i % oh, h, oh);
             let base = i / oh * h * w;
             let source = |y: usize, col: usize| &x[(base + y * w + col) * c..][..c];
-            for (j, out) in row.chunks_exact_mut(c).enumerate() {
+            for (j, out) in row.chunks_exact_mut(channels).enumerate() {
                 let (x0, x1, dx) = pos(j, w, ow);
                 let (a, b) = (source(y0, x0), source(y0, x1));
                 let (d, e) = (source(y1, x0), source(y1, x1));
+                let mut best = f32::NEG_INFINITY;
+                let mut index = 0;
                 for k in 0..c {
                     let top = a[k] * (1. - dx) + b[k] * dx;
                     let bottom = d[k] * (1. - dx) + e[k] * dx;
-                    out[k] = top * (1. - dy) + bottom * dy;
+                    let v = top * (1. - dy) + bottom * dy;
+                    if ARGMAX {
+                        if v > best {
+                            best = v;
+                            index = k;
+                        }
+                    } else {
+                        out[k] = v;
+                    }
+                }
+                if ARGMAX {
+                    out[0] = index as f32;
                 }
             }
         });
