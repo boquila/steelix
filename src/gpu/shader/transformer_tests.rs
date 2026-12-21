@@ -736,7 +736,8 @@ fn transformed_filters_require_complete_private_tiles() {
 #[test]
 #[ignore = "requires a WGPU adapter"]
 fn transformed_filters_handle_partial_groups_on_wgpu() {
-    for (h, w) in [(6, 10), (6, 9), (5, 10), (5, 9)] {
+    // The larger unaligned image exercises the 128-lane grid.
+    for (h, w) in [(6, 10), (6, 9), (5, 10), (5, 9), (25, 26)] {
         check_transformed_filter(Conv {
             input: [3, h, w, 48],
             output: [3, h, w, 64],
