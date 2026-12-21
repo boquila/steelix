@@ -66,20 +66,27 @@ impl Staging {
             };
             let mapped = hal.map_buffer(slot.buffer.as_ref().unwrap(), 0..len as u64);
             drop(hal);
-            slot.mapping = Some(mapped?);
+            let mapped = mapped?;
+            if mapped.is_coherent {
+                // Initialize the entire range before constructing a host view.
+                mapped.ptr.as_ptr().write_bytes(0, len);
+            }
+            slot.mapping = Some(mapped);
             Ok(slot)
         }
     }
 
-    // Reserve the maps before committing to replay so an unsupported map
-    // can still fall back to portable WGPU. Touch their pages only after
-    // the original host weights have been released.
-    fn initialize(&mut self) {
-        let map = self.mapping.as_ref().unwrap();
-        assert!(map.is_coherent);
-        // SAFETY: the session exclusively owns the mapped range. This
-        // initializes every byte before any view or GPU command uses it.
-        unsafe { map.ptr.as_ptr().write_bytes(0, self.len) }
+    fn pair(device: &w::Device, input: usize, output: usize) -> Option<(Self, Self)> {
+        let upload = Self::new(device, input, Uses::MAP_WRITE | Uses::COPY_SRC).ok()?;
+        let readback = Self::new(device, output, Uses::MAP_READ | Uses::COPY_DST).ok()?;
+        let map = readback.mapping.as_ref()?;
+        if !upload.mapping.as_ref()?.is_coherent
+            || !map.is_coherent
+            || !map.ptr.as_ptr().cast::<f32>().is_aligned()
+        {
+            return None;
+        }
+        Some((upload, readback))
     }
 
     fn raw(&self) -> vk::Buffer {
@@ -318,7 +325,15 @@ pub(super) fn compile(
     queue: &w::Queue,
     name: &str,
 ) -> Result<Option<Box<dyn Executable>>> {
-    compile_with_limits(p, commands, device, queue, name, &device.limits())
+    compile_with_limits(
+        p,
+        commands,
+        device,
+        queue,
+        name,
+        &device.limits(),
+        Staging::pair,
+    )
 }
 
 fn compile_with_limits(
@@ -328,6 +343,7 @@ fn compile_with_limits(
     queue: &w::Queue,
     name: &str,
     limits: &w::Limits,
+    staging: impl FnOnce(&w::Device, usize, usize) -> Option<(Staging, Staging)>,
 ) -> Result<Option<Box<dyn Executable>>> {
     if commands.is_empty() {
         return Ok(None);
@@ -369,29 +385,6 @@ fn compile_with_limits(
     {
         return Ok(None);
     }
-    let Ok(mut upload) = Staging::new(device, input, Uses::MAP_WRITE | Uses::COPY_SRC) else {
-        return Ok(None);
-    };
-    let Ok(mut readback) = Staging::new(device, output, Uses::MAP_READ | Uses::COPY_DST) else {
-        return Ok(None);
-    };
-    if !upload.mapping.as_ref().unwrap().is_coherent
-        || !readback.mapping.as_ref().unwrap().is_coherent
-    {
-        return Ok(None);
-    }
-
-    if !readback
-        .mapping
-        .as_ref()
-        .unwrap()
-        .ptr
-        .as_ptr()
-        .cast::<f32>()
-        .is_aligned()
-    {
-        return Ok(None);
-    }
     // A single buffer is enough for most plans. When split, the first
     // part is the immutable prefix and only the scratch offsets change.
     let oom = device.push_error_scope(w::ErrorFilter::OutOfMemory);
@@ -427,17 +420,15 @@ fn compile_with_limits(
         encoder.clear_buffer(b, 0, None);
     }
     queue.submit([encoder.finish()]);
-    weights::upload(
-        p,
-        ranges,
-        &layout.filters,
-        device,
-        queue,
-        weights.as_ref().unwrap_or(&storage),
-    )?;
+    let constants = weights.as_ref().unwrap_or(&storage);
+    weights::upload(p, ranges, &layout.filters, device, queue, constants)?;
 
-    upload.initialize();
-    readback.initialize();
+    // Some Vulkan drivers pin all host buffers at the first submission.
+    // Wait until the model has left host memory before allocating I/O.
+    let Some((upload, readback)) = staging(device, input, output) else {
+        weights::restore(p, ranges, layout.weight_bytes, device, queue, constants)?;
+        return Ok(None);
+    };
     let readback = Arc::new(Readback(readback));
     let mut views = Vec::with_capacity(sizes.len());
     let mut offset = 0;
@@ -1209,7 +1200,142 @@ fn multipart_and_aliased_results_survive_reuse_on_wgpu() -> Result<()> {
     let commands: Vec<_> = steps.iter().map(Command::new).collect();
     let layout = Layout::plan(&plan, &commands, &limits)?.unwrap();
     assert!(layout.size > limits.max_buffer_size);
-    let exec =
-        compile_with_limits(&mut plan, &commands, &device, &queue, &info.name, &limits)?.unwrap();
+    // A device without coherent maps must leave the uploaded constant
+    // intact for the portable path, including when it is also an output.
+    assert!(
+        compile_with_limits(
+            &mut plan,
+            &commands,
+            &device,
+            &queue,
+            &info.name,
+            &limits,
+            |_, _, _| None
+        )?
+        .is_none()
+    );
+    assert_eq!(
+        plan.slots[1].initial.as_deref(),
+        Some([10., 20., 30., 40.].as_slice())
+    );
+    assert!(
+        plan.slots
+            .iter()
+            .enumerate()
+            .all(|(i, s)| i == 1 || s.initial.is_none())
+    );
+    let exec = compile_with_limits(
+        &mut plan,
+        &commands,
+        &device,
+        &queue,
+        &info.name,
+        &limits,
+        Staging::pair,
+    )?
+    .unwrap();
     check(exec, &mut buffers)
+}
+
+#[test]
+#[ignore = "requires a Vulkan WGPU adapter"]
+fn portable_retry_keeps_a_transformed_filter_across_upload_pages() -> Result<()> {
+    use crate::{
+        backend::{Activation, Conv, Op, Slot, Step},
+        gpu::{Wgpu, winograd},
+    };
+    let (adapter, device, queue) = Wgpu::open()?;
+    let info = adapter.get_info();
+    if info.backend != w::Backend::Vulkan {
+        return Ok(());
+    }
+
+    // The full transform spans the eight-MiB page boundary.
+    let (k, n) = (384, 352);
+    let mut weights = vec![0.; 9 * k * n];
+    for i in 0..n {
+        weights[4 * k * n + i * n + i] = 2.;
+    }
+    let expected = winograd::expand([k, n], &weights)?;
+    let c = Conv {
+        input: [1, 8, 8, k],
+        output: [1, 8, 8, n],
+        kernel: [3, 3],
+        stride: [1, 1],
+        pad: [1, 1],
+        groups: 1,
+        activation: Activation::Identity,
+    };
+    let mut p = Plan {
+        slots: vec![
+            Slot {
+                size: 64 * k,
+                initial: None,
+            },
+            Slot {
+                size: weights.len(),
+                initial: Some(weights),
+            },
+            Slot {
+                size: n,
+                initial: Some(vec![0.; n]),
+            },
+            Slot {
+                size: 64 * n,
+                initial: None,
+            },
+        ],
+        input: 0,
+        input_shape: c.input.to_vec(),
+        outputs: vec![3],
+        output_shapes: vec![c.output.to_vec()],
+        steps: vec![Step {
+            op: Op::Conv(c),
+            src: vec![0, 1, 2],
+            dst: 3,
+            len: 64 * n,
+        }],
+    };
+    let selected = winograd::prepare(&p, &p.uses());
+    assert_eq!(selected, [0]);
+    let step = p.steps[0].clone();
+    let mut commands = [Command::new(&step)];
+    winograd::bind(&mut commands[0]);
+    assert!(
+        compile_with_limits(
+            &mut p,
+            &commands,
+            &device,
+            &queue,
+            &info.name,
+            &device.limits(),
+            |_, _, _| None
+        )?
+        .is_none()
+    );
+    winograd::finish(&mut p, &selected)?;
+    assert_eq!(p.slots[1].size, expected.len());
+    assert!(
+        p.slots[1]
+            .initial
+            .as_deref()
+            .unwrap()
+            .iter()
+            .zip(expected)
+            .all(|(a, b)| a.to_bits() == b.to_bits())
+    );
+    let mut graph = Wgpu::portable(&p, &commands, adapter, device, queue)?;
+    let x = (0..64 * k)
+        .map(|i| (i % 31) as f32 - 15.)
+        .collect::<Vec<_>>();
+    let mut outputs = [Tensor {
+        shape: c.output.to_vec(),
+        data: vec![0.; 64 * n],
+        typed: Default::default(),
+    }];
+    graph.run(&x, &mut outputs)?;
+    for (i, &value) in outputs[0].as_slice().iter().enumerate() {
+        assert_eq!(value, 2. * x[i / n * k + i % n]);
+    }
+    Ok(())
 }

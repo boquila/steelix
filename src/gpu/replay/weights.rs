@@ -118,3 +118,52 @@ pub(super) fn upload(
     device.poll(w::PollType::wait_indefinitely())?;
     Ok(())
 }
+
+// Coherent I/O maps are optional. If the driver declines them, recover the
+// uploaded constants for portable WGPU. Winograd slots now contain the full
+// transform and finish() will leave them alone. Never read scratch regions.
+pub(super) fn restore(
+    p: &mut Plan,
+    ranges: &[vk::DescriptorBufferInfo],
+    prefix: u64,
+    device: &w::Device,
+    queue: &w::Queue,
+    storage: &w::Buffer,
+) -> Result<()> {
+    for (slot, region) in p.slots.iter_mut().zip(ranges) {
+        if region.range == 0 || region.offset >= prefix {
+            continue;
+        }
+        ensure!(
+            region.range <= prefix - region.offset,
+            "invalid constant range"
+        );
+        let mut data = vec![0f32; region.range as usize / 4];
+        let mut offset = region.offset;
+        for chunk in bytemuck::cast_slice_mut::<f32, u8>(&mut data).chunks_mut(PAGE) {
+            let end = offset + chunk.len() as u64;
+            let (tx, rx) = sync_channel(1);
+            let oom = device.push_error_scope(w::ErrorFilter::OutOfMemory);
+            let validation = device.push_error_scope(w::ErrorFilter::Validation);
+            w::util::DownloadBuffer::read_buffer(
+                device,
+                queue,
+                &storage.slice(offset..end),
+                move |result| {
+                    let _ = tx.send(result);
+                },
+            );
+            let invalid = pollster::block_on(validation.pop());
+            let exhausted = pollster::block_on(oom.pop());
+            if let Some(error) = invalid.or(exhausted) {
+                return Err(error.into());
+            }
+            device.poll(w::PollType::wait_indefinitely())?;
+            chunk.copy_from_slice(&rx.recv()??);
+            offset = end;
+        }
+        slot.size = data.len();
+        slot.initial = Some(data);
+    }
+    Ok(())
+}

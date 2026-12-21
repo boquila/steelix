@@ -124,9 +124,16 @@ fn scan_dispatches_both_grid_orders_and_updates_on_replay() -> crate::Result<()>
     limits.max_buffer_size = 7 << 20;
     let layout = super::Layout::plan(&p, &commands, &limits)?.unwrap();
     assert!(layout.size > limits.max_buffer_size);
-    let mut exec =
-        super::compile_with_limits(&mut p, &commands, &device, &queue, &info.name, &limits)?
-            .unwrap();
+    let mut exec = super::compile_with_limits(
+        &mut p,
+        &commands,
+        &device,
+        &queue,
+        &info.name,
+        &limits,
+        super::Staging::pair,
+    )?
+    .unwrap();
     assert_eq!(p.slots[4].size, len + 6);
     let mut x = vec![0.; m * k];
     for count in [31usize, 32, 33, 31] {
