@@ -610,8 +610,17 @@ fn transformed_filters_require_complete_private_tiles() {
     use crate::gpu::{Kernel, winograd};
     let c = transform_case();
     let kernel = Kernel::Winograd(c);
-    assert_eq!(kernel.program().1, [2, 3]);
+    assert_eq!(kernel.program().1, [2, 6]);
     assert_staged_projection(&kernel);
+    // 15 tiles per image, two output groups. Cross both grid boundaries.
+    for (batch, rows) in [(34, 64), (68, 64)] {
+        let mut larger = c;
+        larger.input[0] = batch;
+        larger.output[0] = batch;
+        let kernel = Kernel::Winograd(larger);
+        assert_eq!(kernel.program().1, [2, rows]);
+        assert_staged_projection(&kernel);
+    }
     let len = c.output.iter().product();
     let w = 3 * 3 * 48 * 64;
     let input = c.input.iter().product();

@@ -9,7 +9,6 @@ const TILES: usize = 16;
 const OUTPUTS: usize = 32;
 const INPUTS: usize = 16;
 const STRIP: usize = INPUTS / 4;
-const REGISTERS: usize = 8;
 
 fn transform([a, b, c]: [f32; 3]) -> [f32; 4] {
     [a, ((a + c) + b) * 0.5, ((a + c) - b) * 0.5, c]
@@ -181,9 +180,9 @@ pub(super) fn bind(cmd: &mut Command<'_>) {
     cmd.kernel = Kernel::Winograd(c);
 }
 
-// A 256-lane workgroup shares sixteen 4×4 patches. The Z axis selects
-// a transform coordinate. Each lane accumulates eight tiles for four
-// output channels, then reuses the 16 KiB staging area to invert them.
+// The Z axis selects a transform coordinate. Each lane accumulates
+// a strip of tiles for four output channels, then reuses the input
+// staging area to invert them.
 pub(super) fn shader(c: Conv) -> (String, [u32; 2]) {
     let [b, h, w, k] = c.input;
     let n = c.output[3];
@@ -192,13 +191,18 @@ pub(super) fn shader(c: Conv) -> (String, [u32; 2]) {
     let span = w.div_ceil(2);
     let height = h.div_ceil(2);
     let tiles = b * height * span;
+    // Give small grids more independent workgroups. Their shorter
+    // tiles also leave registers for loading filters ahead of the input.
+    let groups = tiles.div_ceil(TILES) * (n / OUTPUTS);
+    let tile = if groups < 128 { TILES / 2 } else { TILES };
+    let registers = if groups < 64 { 4 } else { 8 };
     let strips = k / INPUTS;
     let tw = OUTPUTS / 4;
-    let th = TILES / REGISTERS;
+    let th = tile / registers;
     let lanes = tw * th * 16;
-    let size = TILES * STRIP;
-    debug_assert_eq!(lanes, 256);
-    debug_assert_eq!(16 * size, 1024);
+    let size = tile * STRIP;
+    debug_assert!(lanes <= 256);
+    let shared = 16 * size;
     // Horizontal input transform. Clamp the tail tile so every lane
     // participates in the shared-memory barriers.
     let mut code = format!(
@@ -207,14 +211,14 @@ pub(super) fn shader(c: Conv) -> (String, [u32; 2]) {
         @group(0) @binding(1) var<storage, read> w:array<vec4<f32>>;
         @group(0) @binding(2) var<storage, read> bias:array<vec4<f32>>;
         @group(0) @binding(3) var<storage, read_write> dst:array<vec4<f32>>;
-        var<workgroup> data:array<vec4<f32>,1024>;
+        var<workgroup> data:array<vec4<f32>,{shared}>;
         fn fetch(base:u32, x:u32, y:u32)->vec4<f32>{{
             if(x>={w}u || y>={h}u){{return vec4<f32>(0.0);}}
             return a[base+(y*{w}u+x)*{input}u]*0.25;
         }}
         @compute @workgroup_size({tw},{th},16) fn main(@builtin(workgroup_id) g:vec3<u32>,
             @builtin(local_invocation_index) t:u32,@builtin(local_invocation_id) l:vec3<u32>){{
-            let start=g.y*{TILES}u;
+            let start=g.y*{tile}u;
             let col=g.x*{tw}u+l.x;
             let y=l.z/4u;
             let src=(l.z%4u)*4u;
@@ -223,16 +227,30 @@ pub(super) fn shader(c: Conv) -> (String, [u32; 2]) {
             let f=select(-1.0,1.0,y==1u);
     "#
     );
-    for r in 0..REGISTERS {
+    for r in 0..registers {
         writeln!(code, "var z{r}=vec4<f32>(0.0);").unwrap();
+    }
+    let load_weights = |code: &mut String, q: usize| {
+        for j in 0..4 {
+            writeln!(code, "let b{q}_{j}=w[weight+{}u];", (q * 4 + j) * tw).unwrap();
+        }
+    };
+    writeln!(
+        code,
+        "for(var p=0u;p<{strips}u;p++){{
+            let weight=((g.x*{strips}u+p)*16u+l.z)*{INPUTS}u*{tw}u+l.x;"
+    )
+    .unwrap();
+    if tile < TILES {
+        for q in 0..STRIP {
+            load_weights(&mut code, q);
+        }
     }
     writeln!(
         code,
         r#"
-        for(var p=0u;p<{strips}u;p++){{
-            let weight=((g.x*{strips}u+p)*16u+l.z)*{INPUTS}u*{tw}u+l.x;
             for(var load=t;load<{}u;load+={lanes}u){{
-                let patchId=min(start+(load/{STRIP}u)%{TILES}u,{tiles}u-1u);
+                let patchId=min(start+(load/{STRIP}u)%{tile}u,{tiles}u-1u);
                 let x=(patchId%{span}u)*2u-1u;
                 let iy=(patchId/{span}u%{}u)*2u+load/{size}u-1u;
                 let base=patchId/{}u*{}u+p*{STRIP}u+load%{STRIP}u;
@@ -257,10 +275,10 @@ pub(super) fn shader(c: Conv) -> (String, [u32; 2]) {
     .unwrap();
     // Fuse the vertical transform into the channel reduction.
     for q in 0..STRIP {
-        for j in 0..4 {
-            writeln!(code, "let b{q}_{j}=w[weight+{}u];", (q * 4 + j) * tw).unwrap();
+        if tile == TILES {
+            load_weights(&mut code, q);
         }
-        for r in 0..REGISTERS {
+        for r in 0..registers {
             let at = r * th * STRIP + q;
             writeln!(code, "let x{q}_{r}=data[u+{at}u]+f*data[v+{at}u];").unwrap();
             for j in 0..4 {
@@ -270,10 +288,10 @@ pub(super) fn shader(c: Conv) -> (String, [u32; 2]) {
     }
     code.push_str("workgroupBarrier();}\n");
     // Reassemble each 2×2 output tile in two waves.
-    let rows = (1024 / (16 * tw)).min(TILES);
-    debug_assert_eq!(TILES % rows, 0);
+    let rows = (shared / (16 * tw)).min(tile);
+    debug_assert_eq!(tile % rows, 0);
     let local = format!("(row%{th}u)*{tw}u+l.x+(row/{th}u)*{lanes}u");
-    for group in 0..TILES / rows {
+    for group in 0..tile / rows {
         code.push_str("{\n");
         for j in 0..rows / th {
             writeln!(code, "data[t+{}u]=z{};", j * lanes, group * (rows / th) + j).unwrap();
@@ -342,5 +360,5 @@ pub(super) fn shader(c: Conv) -> (String, [u32; 2]) {
         code.push_str("}workgroupBarrier();}\n");
     }
     code.push('}');
-    (code, [(n / OUTPUTS) as u32, tiles.div_ceil(TILES) as u32])
+    (code, [(n / OUTPUTS) as u32, tiles.div_ceil(tile) as u32])
 }
