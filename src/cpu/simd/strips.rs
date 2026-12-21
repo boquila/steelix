@@ -1,5 +1,5 @@
 //! Evaluate four adjacent depthwise windows together, reusing input
-//! columns. Prefix and suffix pixels keep their individual bounds checks.
+//! columns. Regular padded edges omit out-of-bounds taps in the same strip.
 use super::*;
 
 const STRIP: usize = 4;
@@ -38,6 +38,45 @@ unsafe fn rows<const K: usize, const SX: usize>(
 ) -> bool {
     let [_, h, width, _] = c.input;
     let [_, _, ow, oc] = c.output;
+    // On regular, same-padded rows the edge masks are constant. Group
+    // the first and last four pixels, even if every window hits padding.
+    if ow.is_multiple_of(STRIP) && width == ow * SX && c.pad[1] == (K - SX) / 2 {
+        dst.par_chunks_exact_mut(ow * oc)
+            .enumerate()
+            .for_each(|(i, row)| {
+                let start = i * ow;
+                // SAFETY: the left and right specializations skip exactly
+                // the padded columns. Every middle strip is entirely real.
+                unsafe {
+                    if ow == STRIP {
+                        depth_strip::<K, SX, true, true>(c, x, weights, bias, row, start);
+                    } else {
+                        let (first, rest) = row.split_at_mut(STRIP * oc);
+                        let (middle, last) = rest.split_at_mut((ow - 2 * STRIP) * oc);
+                        depth_strip::<K, SX, true, false>(c, x, weights, bias, first, start);
+                        if !middle.is_empty() {
+                            depth_strip::<K, SX, false, false>(
+                                c,
+                                x,
+                                weights,
+                                bias,
+                                middle,
+                                start + STRIP,
+                            );
+                        }
+                        depth_strip::<K, SX, false, true>(
+                            c,
+                            x,
+                            weights,
+                            bias,
+                            last,
+                            start + ow - STRIP,
+                        );
+                    }
+                }
+            });
+        return true;
+    }
     if h == 0 || width < K {
         return false;
     }
@@ -60,7 +99,7 @@ unsafe fn rows<const K: usize, const SX: usize>(
             // range above keeps every horizontal tap in bounds.
             unsafe {
                 depthwise(c, x, weights, bias, prefix, start);
-                depth_strip::<K, SX>(c, x, weights, bias, middle, start + first);
+                depth_strip::<K, SX, false, false>(c, x, weights, bias, middle, start + first);
                 depthwise(c, x, weights, bias, tail, start + end);
             }
         });
@@ -71,7 +110,7 @@ unsafe fn rows<const K: usize, const SX: usize>(
 // accumulator per output and visit taps in the original row-major FMA order.
 // Caller checks tensor spans, exact square kernel, stride and horizontal range.
 #[target_feature(enable = "avx512f")]
-unsafe fn depth_strip<const K: usize, const SX: usize>(
+unsafe fn depth_strip<const K: usize, const SX: usize, const LEFT: bool, const RIGHT: bool>(
     c: Conv,
     x: &[f32],
     weights: &[f32],
@@ -80,15 +119,17 @@ unsafe fn depth_strip<const K: usize, const SX: usize>(
     start: usize,
 ) {
     let channels = c.input[3];
-    let row_bases: [_; K] = std::array::from_fn(|r| pixel(c, start, r, 0));
-    let span = (STRIP - 1) * SX + K;
+    let left = if LEFT { (K - SX) / 2 } else { 0 };
+    let right = if RIGHT { (K - SX).div_ceil(2) } else { 0 };
+    let row_bases: [_; K] = std::array::from_fn(|r| pixel(c, start, r, left));
+    let span = (STRIP - 1) * SX + K - left - right;
     for (tile, dst) in out.chunks_exact_mut(STRIP * channels).enumerate() {
         let offset = tile * STRIP * SX * channels;
         for j in (0..channels).step_by(16) {
             let mask = ((1u32 << (channels - j).min(16)) - 1) as u16;
-            // SAFETY: pixel rejects vertically padded rows. The final loaded
-            // column is the final tap of the last pixel in this strip. Each
-            // horizontal span is within one sample and row. Every masked
+            // SAFETY: pixel rejects vertically padded rows. The loaded
+            // span excludes both padded edges. Each window is within
+            // one sample and one input row. Every masked
             // load and store touches exactly min(16, channels - j) lanes.
             unsafe {
                 let mut sums = [_mm512_maskz_loadu_ps(mask, bias.as_ptr().add(j)); STRIP];
@@ -105,7 +146,10 @@ unsafe fn depth_strip<const K: usize, const SX: usize>(
                             weights.as_ptr().add((r * K + s) * channels + j),
                         );
                         for (p, sum) in sums.iter_mut().enumerate() {
-                            *sum = _mm512_fmadd_ps(line[p * SX + s], w, *sum);
+                            let col = (p * SX + s).wrapping_sub(left);
+                            if col < span {
+                                *sum = _mm512_fmadd_ps(line[col], w, *sum);
+                            }
                         }
                     }
                 }
@@ -127,6 +171,12 @@ fn depth_strips_respect_asymmetric_padding_and_partial_channels() {
         return;
     }
     for (width, channels, k, stride, pad, oh, ow) in [
+        (8, 35, 5, [2, 2], [2, 1], 3, 4),
+        (16, 24, 3, [2, 2], [1, 0], 3, 8),
+        (24, 17, 5, [2, 2], [4, 1], 4, 12),
+        // A noncanonical horizontal pad and a cropped output.
+        (8, 33, 5, [1, 1], [1, 3], 3, 8),
+        (12, 32, 3, [1, 1], [1, 1], 5, 8),
         // The last lane of the second strip reads the last input column.
         (20, 17, 5, [2, 2], [4, 5], 4, 11),
         // A wide left pad with a three-pixel right tail.
@@ -195,7 +245,15 @@ fn depth_strips_match_individual_windows_and_preserve_padding() {
         ([3, 8, 29, 40], 5, 2, [0, 0], Activation::Relu),
         ([8, 3, 15, 320], 3, 1, [1, 1], Activation::Identity),
         ([2, 3, 8, 33], 5, 1, [2, 2], Activation::Identity),
-        // Entirely padded rows, a map too narrow for a strip, and an
+        // Whole-width strips. Include odd image heights, partial channel
+        // vectors, asymmetric stride-two padding and vertical clipping.
+        ([3, 6, 4, 17], 3, 1, [1, 1], Activation::Silu),
+        ([2, 1, 4, 65], 5, 1, [4, 2], Activation::Identity),
+        ([3, 6, 8, 24], 5, 1, [2, 2], Activation::Sigmoid),
+        ([2, 4, 8, 96], 3, 1, [1, 1], Activation::Identity),
+        ([2, 8, 12, 31], 5, 1, [2, 2], Activation::Silu),
+        ([1, 5, 32, 63], 3, 1, [1, 1], Activation::Identity),
+        // Entirely padded rows, a map narrower than its kernel, and an
         // unsupported kernel must match the independent scalar path too.
         ([2, 1, 17, 49], 3, 1, [3, 1], Activation::Identity),
         ([4, 4, 4, 64], 5, 1, [2, 2], Activation::Identity),
@@ -274,4 +332,36 @@ fn depth_strips_skip_out_of_bounds_taps_even_for_infinite_weights() {
         )
     };
     assert!(result.iter().all(|v| v.to_bits() == (-0f32).to_bits()));
+}
+
+#[test]
+fn narrow_strips_skip_horizontal_padding_instead_of_multiplying_it() {
+    if !is_x86_feature_detected!("avx512f") {
+        return;
+    }
+    for width in [4, 8, 12] {
+        let c = Conv {
+            input: [2, 2, width, 17],
+            output: [2, 2, width, 17],
+            kernel: [5, 5],
+            stride: [1, 1],
+            pad: [2, 2],
+            groups: 17,
+            activation: Activation::Identity,
+        };
+        let mut weights = [-0.; 25 * 17];
+        weights[10 * 17..11 * 17].fill(f32::INFINITY);
+        let x = vec![1.; 4 * width * 17];
+        let mut result = vec![f32::NAN; x.len()];
+        // SAFETY: all input and output lengths match and AVX-512 was detected.
+        unsafe { conv(c, &x, &weights, (&[-0.; 17], None), &mut result) };
+        for (i, &v) in result.iter().enumerate() {
+            let expected = if i / 17 % width < 2 {
+                -0.
+            } else {
+                f32::INFINITY
+            };
+            assert_eq!(v.to_bits(), expected.to_bits());
+        }
+    }
 }
