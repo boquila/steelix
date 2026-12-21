@@ -1,0 +1,186 @@
+//! Pack projection weights once at session creation.
+use rayon::prelude::*;
+
+const ROWS: usize = 32;
+const WIDTH: usize = 32;
+const TILE: usize = ROWS * WIDTH;
+
+// Pair channels j and j+16. Each f32 is opaque storage for two upper
+// halves, so the kernel recovers both vectors with one shift and one mask.
+fn pair(row: &[f32]) -> [f32; 16] {
+    let v = &row[..WIDTH];
+    std::array::from_fn(|j| f32::from_bits((v[j].to_bits() >> 16) | v[j + 16].to_bits()))
+}
+
+fn compress_in_place(weights: &mut Vec<f32>) {
+    // Compress towards the front so no write clobbers a future row.
+    for i in 0..weights.len() / WIDTH {
+        let v = pair(&weights[i * WIDTH..]);
+        weights[i * 16..][..16].copy_from_slice(&v);
+    }
+    weights.truncate(weights.len() / 2);
+    weights.shrink_to_fit();
+}
+
+pub(super) fn projection(weights: &mut Vec<f32>, k: usize, n: usize, capacity: usize) {
+    // A single nonzero discarded bit requires the entire FP32 layout.
+    // Reject ordinary weights before scheduling a parallel scan.
+    let compact = weights
+        .iter()
+        .take(WIDTH)
+        .all(|x| x.to_bits() & 0xffff == 0)
+        && weights
+            .par_chunks(32 * 1024)
+            .all(|chunk| chunk.iter().fold(0u32, |bits, x| bits | x.to_bits()) & 0xffff == 0);
+    // Limit temporary storage to a stripe of at most 32 MiB for large weights.
+    // Reallocation would briefly require another complete matrix.
+    if weights.len() >= 16 * 1024 * 1024
+        && (1024..=256 * 1024).contains(&n)
+        && k >= 4 * ROWS
+        && k.is_multiple_of(ROWS)
+        && weights.capacity() >= capacity
+    {
+        in_place(weights, k, n);
+        if compact {
+            compress_in_place(weights);
+        }
+        return;
+    }
+    if compact {
+        let mut panels = vec![0.; capacity / 2];
+        panels
+            .par_chunks_exact_mut(16 * k)
+            .with_min_len(8)
+            .enumerate()
+            .for_each(|(i, panel)| {
+                let width = (n - i * WIDTH).min(WIDTH);
+                for (row, v) in panel.as_chunks_mut::<16>().0.iter_mut().enumerate() {
+                    let source = &weights[row * n + i * WIDTH..];
+                    *v = if width == WIDTH {
+                        pair(source)
+                    } else {
+                        let mut padded = [0.; WIDTH];
+                        padded[..width].copy_from_slice(&source[..width]);
+                        pair(&padded)
+                    };
+                }
+            });
+        *weights = panels;
+        return;
+    }
+    let mut panels = vec![0.; capacity];
+    panels
+        .par_chunks_exact_mut(WIDTH * k)
+        .with_min_len(8)
+        .enumerate()
+        .for_each(|(i, panel)| {
+            let width = (n - i * WIDTH).min(WIDTH);
+            for (row, v) in panel.as_chunks_mut::<WIDTH>().0.iter_mut().enumerate() {
+                let start = row * n + i * WIDTH;
+                v[..width].copy_from_slice(&weights[start..start + width]);
+            }
+        });
+    *weights = panels;
+}
+
+// Work in stripes so the second pass moves contiguous tiles instead of scalars.
+fn in_place(weights: &mut Vec<f32>, k: usize, n: usize) {
+    assert_eq!(weights.len(), k * n);
+    assert!(k.is_multiple_of(ROWS));
+    let panels = n.div_ceil(WIDTH);
+    let groups = k / ROWS;
+    let stripe = panels * TILE;
+    weights.resize(groups * stripe, 0.);
+    let mut buffer = vec![0.; stripe];
+
+    // Start at the end so padding a row cannot overwrite unread values.
+    for group in (0..groups).rev() {
+        let start = group * ROWS * n;
+        buffer
+            .par_chunks_exact_mut(TILE)
+            .with_min_len(40)
+            .enumerate()
+            .for_each(|(i, panel)| {
+                let count = WIDTH.min(n - i * WIDTH);
+                for (r, columns) in panel.as_chunks_mut::<WIDTH>().0.iter_mut().enumerate() {
+                    let from = start + r * n + i * WIDTH;
+                    columns[..count].copy_from_slice(&weights[from..from + count]);
+                }
+            });
+        weights[group * stripe..(group + 1) * stripe].copy_from_slice(&buffer);
+    }
+
+    // Transpose [groups, panels] to [panels, groups] by following each
+    // permutation cycle once. Only the first tile needs temporary storage.
+    let saved = &mut buffer[..TILE];
+    let mut visited = vec![false; groups * panels];
+    for start in 0..visited.len() {
+        if visited[start] {
+            continue;
+        }
+        let mut dest = start;
+        saved.copy_from_slice(&weights[start * TILE..(start + 1) * TILE]);
+        loop {
+            visited[dest] = true;
+            let source = (dest % groups) * panels + dest / groups;
+            if source == start {
+                break;
+            }
+            weights.copy_within(source * TILE..(source + 1) * TILE, dest * TILE);
+            dest = source;
+        }
+        weights[dest * TILE..(dest + 1) * TILE].copy_from_slice(saved);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn in_place_compression_keeps_padded_panels_bit_exact() {
+        // Exercise the large-matrix path with a small stripe and partial
+        // panels ending on either side of the 16-channel split.
+        let k = 4 * ROWS;
+        for n in [65usize, 81] {
+            let padded = n.next_multiple_of(WIDTH);
+            let mut weights = Vec::with_capacity(k * padded);
+            weights.extend((0..k * n).map(|i| f32::from_bits((i as u32 * 40503) << 16)));
+            let mut direct = weights.clone();
+            projection(&mut direct, k, n, k * padded);
+            in_place(&mut weights, k, n);
+            compress_in_place(&mut weights);
+            assert_eq!(weights.len(), k * padded / 2);
+            assert_eq!(weights.len(), direct.len());
+            for (a, b) in weights.iter().zip(direct) {
+                assert_eq!(a.to_bits(), b.to_bits());
+            }
+        }
+    }
+
+    #[test]
+    fn in_place_matches_direct_pack_and_preserves_partial_panels() {
+        for groups in [1, 2, 3, 7, 16, 48] {
+            for n in [32usize, 33, 63, 64, 96, 123, 128, 256, 269, 513] {
+                let k = ROWS * groups;
+                let padded = n.next_multiple_of(WIDTH);
+                let mut weights = Vec::with_capacity(k * padded);
+                weights.extend((0..k * n).map(|v| v as f32 + 1.));
+                let base = weights.as_ptr();
+                in_place(&mut weights, k, n);
+                assert_eq!(weights.as_ptr(), base);
+                assert_eq!(weights.len(), k * padded);
+                for i in 0..k {
+                    for j in 0..padded {
+                        let spot = (j / WIDTH * k + i) * WIDTH + j % WIDTH;
+                        let expected = if j < n { (i * n + j) as f32 + 1. } else { 0. };
+                        assert_eq!(
+                            weights[spot], expected,
+                            "rows={k}, cols={n}, row={i}, col={j}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}

@@ -4,9 +4,25 @@ import csv
 import json
 import tempfile
 import unittest
+from copy import deepcopy
 from pathlib import Path
+from statistics import median
+from unittest.mock import patch
 
-from performance_report import STEM, backend_name, percentile, publish, trial_row
+from performance_gate import audit, batch_gains, matrix, outcome
+from performance_gate import chart as metric_chart
+from performance_report import (
+    MODELS,
+    STEM,
+    backend_name,
+    document,
+    overview,
+    percentile,
+    plots,
+    publish,
+    summarize,
+    trial_row,
+)
 
 DOCS = Path(__file__).resolve().parents[1] / "docs"
 
@@ -15,6 +31,387 @@ class ReportTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.raw = json.loads((DOCS / f"{STEM}.json").read_bytes())
+        cls.trials = [t for model in cls.raw["models"] for t in model["trials"]]
+
+    def test_gate_requires_full_catalog_and_matching_binaries(self):
+        hub = json.loads((DOCS / "hub-results.json").read_bytes())
+        urls = [f"{name}.onnx" for name in hub]
+        with self.assertRaises(ValueError):
+            list(audit(self.raw, hub, urls + ["missing.onnx"]))
+        first = next(iter(hub.values()))
+        first["binaries"] = {}
+        with self.assertRaisesRegex(ValueError, "executables"):
+            list(audit(self.raw, hub, urls))
+        for row in hub.values():
+            row["binaries"] = {"steelix": "a" * 64, "ort": "b" * 64}
+        first["steelix-cpu-1"]["outputs"] = []
+        gaps = list(audit(self.raw, hub, urls))
+        self.assertIn(("Study", "benchmark executables", "different build"), gaps)
+        self.assertIn((next(iter(hub)), "Study output check", "failed"), gaps)
+
+    def test_gate_rejects_missing_or_changed_suite_feeds(self):
+        from performance_gate import validate_inputs
+
+        for data in self.raw["models"]:
+            name, sources = data["model"], data["inputs"]
+            for keys in ({}, {"1": sources["1"]}, dict(sources, extra=sources["8"])):
+                with (
+                    self.subTest(model=name),
+                    self.assertRaisesRegex(ValueError, "inputs"),
+                ):
+                    validate_inputs(name, keys)
+            for field, value in (
+                ("input_sha256", "0" * 64),
+                ("shape", [4, 3]),
+                ("samples", sources["4"]["samples"][::-1]),
+            ):
+                with (
+                    self.subTest(model=name, field=field),
+                    patch.dict(sources["4"], {field: value}),
+                    self.assertRaises(ValueError),
+                ):
+                    validate_inputs(name, sources)
+
+    def test_yolo_metadata_changes_need_graph_version_feed_and_output_evidence(self):
+        from study import MANIFEST
+
+        hub = json.loads((DOCS / "hub-results.json").read_bytes())
+        urls = [f"{name}.onnx" for name in hub]
+        suite = deepcopy(self.raw)
+        data = suite["models"][0]
+        pin = MANIFEST["suite"][data["model"]]
+        source = data["inputs"]["4"]
+        source.update(
+            model_sha256="a" * 64,
+            graph_sha256=pin["graph_sha256"]["4"],
+            ir_version=pin["ir_version"],
+            opsets=pin["opsets"],
+        )
+        data.setdefault(
+            "graph_validation", dict.fromkeys(data["inputs"], "file_sha256")
+        )
+        for check in data["checks"]:
+            check.setdefault("cpu_fallback_allowed", False)
+        with patch.dict(data["graph_validation"], {"4": "file_sha256"}):
+            with self.assertRaisesRegex(ValueError, "validation method"):
+                list(audit(suite, hub, urls))
+        data["graph_validation"]["4"] = "graph_sha256_ir_opsets"
+        failed = (data["model"], "output check", "missing or failed")
+        self.assertNotIn(failed, list(audit(suite, hub, urls)))
+        for field, value in (
+            ("model_sha256", ""),
+            ("graph_sha256", "0" * 64),
+            ("ir_version", pin["ir_version"] + 1),
+            ("opsets", [["", 20]]),
+            ("input_sha256", "0" * 64),
+        ):
+            with (
+                self.subTest(field=field),
+                patch.dict(source, {field: value}),
+                self.assertRaisesRegex(ValueError, "differs from study.json"),
+            ):
+                list(audit(suite, hub, urls))
+        # A uniformly omitted output cannot be caught by comparing the
+        # signatures across trials alone.
+        for check in data["checks"]:
+            check["outputs"].pop()
+        self.assertIn(failed, list(audit(suite, hub, urls)))
+
+    def test_export_signature_ignores_only_model_metadata(self):
+        try:
+            import onnx
+        except ModuleNotFoundError:
+            self.skipTest("ONNX is optional for rendering")
+        from benchmark_performance import export_signature
+
+        model = onnx.ModelProto(ir_version=9)
+        model.opset_import.add(domain="", version=19)
+        model.graph.name = "before"
+        signature = export_signature(model.SerializeToString())
+        model.metadata_props.add(key="date", value="later")
+        self.assertEqual(export_signature(model.SerializeToString()), signature)
+        model.graph.name = "after"
+        self.assertNotEqual(export_signature(model.SerializeToString()), signature)
+        model.functions.add(name="custom")
+        with self.assertRaisesRegex(ValueError, "outside GraphProto"):
+            export_signature(model.SerializeToString())
+
+    def test_gate_pins_suite_protocol_even_with_internally_consistent_trials(self):
+        hub = json.loads((DOCS / "hub-results.json").read_bytes())
+        urls = [f"{name}.onnx" for name in hub]
+        suite = deepcopy(self.raw)
+        data = suite["models"][0]
+        for field, value in (
+            ("warmup", 1),
+            ("threads", 1),
+            ("precision", "FP16"),
+            ("percentile", "mean"),
+        ):
+            with (
+                self.subTest(field=field),
+                patch.dict(data["methodology"], {field: value}),
+                self.assertRaisesRegex(ValueError, "methodology"),
+            ):
+                list(audit(suite, hub, urls))
+        data["methodology"].update(repeats=1, runs=1)
+        data["trials"] = [t for t in data["trials"] if t["trial"] == 1]
+        for t in data["trials"]:
+            if t["mode"] == "timing":
+                t["latency_ns"] = t["latency_ns"][:1]
+        with self.assertRaisesRegex(ValueError, "methodology"):
+            list(audit(suite, hub, urls))
+
+    def test_gate_rejects_provider_changes_in_both_directions(self):
+        from performance_gate import validate_protocol
+
+        for model in self.raw["models"]:
+            check = next(
+                c
+                for c in model["checks"]
+                if c["runtime"] == "ort" and c["backend"] == "wgpu"
+            )
+            with (
+                patch.dict(check, cpu_fallback_allowed=None),
+                self.assertRaisesRegex(ValueError, "provider policy"),
+            ):
+                validate_protocol(model)
+            for mode in ("timing", "memory", "allocations"):
+                record = next(
+                    r
+                    for r in model["trials"]
+                    if r["mode"] == mode
+                    and r["runtime"] == "ort"
+                    and r["backend"] == "wgpu"
+                )
+                with (
+                    self.subTest(model=model["model"], mode=mode),
+                    patch.dict(
+                        record, cpu_fallback_allowed=not record["cpu_fallback_allowed"]
+                    ),
+                    self.assertRaisesRegex(ValueError, "provider policy"),
+                ):
+                    validate_protocol(model)
+
+    def test_gate_catches_stale_models_and_marginal_leads(self):
+        hub = json.loads((DOCS / "hub-results.json").read_bytes())
+        urls = [f"{name}.onnx" for name in hub]
+        model = "dinov3-vits16"
+        row = hub[model]
+        row["ort-cpu-1"]["outputs"] = []
+        for rt, time in (("ort", 109), ("steelix", 100)):
+            for trial in row[f"{rt}-cpu-1"]["trials"]:
+                trial["latency_ns"] = [time] * 5
+        findings = list(audit(self.raw, hub, urls))
+        self.assertIn((model, "ORT output check", "failed"), findings)
+        self.assertIn(
+            (model + " CPU batch 1", "Study latency", "small or inconsistent lead"),
+            findings,
+        )
+        suite = deepcopy(self.raw)
+        next(m for m in suite["models"] if m["model"] == model)["inputs"]["1"][
+            "model_sha256"
+        ] = "changed"
+        with self.assertRaisesRegex(ValueError, "graph differs"):
+            list(audit(suite, hub, urls))
+
+    def test_gate_requires_eight_and_only_exempts_zero_allocation_ties(self):
+        suite = deepcopy(self.raw)
+        hub = json.loads((DOCS / "hub-results.json").read_bytes())
+        urls = [f"{name}.onnx" for name in hub]
+        model = suite["models"][0]
+        counters = [
+            t["allocation_counters"]
+            for t in model["trials"]
+            if t["mode"] == "allocations" and t["batch"] == 8 and t["backend"] == "cpu"
+        ]
+        self.assertEqual(len(counters), 2)
+        for calls, reason in [(0, "both zero"), (1, "tie")]:
+            for counter in counters:
+                counter["reallocations"] = calls
+            self.assertIn(
+                (
+                    f"{model['model']} CPU vs CPU batch 8",
+                    "rust_reallocations_per_call",
+                    reason,
+                ),
+                list(audit(suite, hub, urls)),
+            )
+        model["checks"] = [check for check in model["checks"] if check["batch"] != 8]
+        self.assertIn(
+            (model["model"], "output check", "missing or failed"),
+            list(audit(suite, hub, urls)),
+        )
+        model["methodology"]["batch_sizes"].remove(8)
+        with self.assertRaisesRegex(ValueError, "Missing benchmark batch"):
+            list(audit(suite, hub, urls))
+
+    def test_matching_synthetic_outputs_cannot_hide_a_photo_error(self):
+        hub = json.loads((DOCS / "hub-results.json").read_bytes())
+        name = "cai_uk_mammals_yolo10x_v1.0.0"
+        for dev in ("cpu", "wgpu"):
+            for batch in (1, 2, 4, 8):
+                out = hub[name][f"steelix-{dev}-{batch}"]["outputs"][0]
+                out.update(outside=0, outside_rows=0, highest_affected_score=0)
+        hub[name]["photo_checks"]["steelix"]["wgpu"]["outputs"][0][
+            "threshold_crossings"
+        ] = 1
+        self.assertIn(
+            (name, "Study output check", "failed"),
+            list(audit(self.raw, hub, [f"{n}.onnx" for n in hub])),
+        )
+
+    def test_reference_provider_cannot_borrow_steelix_photo_evidence(self):
+        hub = json.loads((DOCS / "hub-results.json").read_bytes())
+        name = "cai_uk_mammals_yolo10x_v1.0.0"
+        hub[name]["photo_checks"]["ort"]["cpu"]["outputs"][0]["threshold_crossings"] = 1
+        gaps = list(audit(self.raw, hub, [f"{n}.onnx" for n in hub]))
+        self.assertIn((name, "ORT output check", "failed"), gaps)
+        self.assertNotIn((name, "Study output check", "failed"), gaps)
+
+    def test_gate_compares_rate_even_when_median_latency_wins(self):
+        hub = json.loads((DOCS / "hub-results.json").read_bytes())
+        name = "dinov3-vits16"
+        for batch in (2, 4, 8):
+            for rt, times in (("steelix", [1, 1, 1, 1, 100]), ("ort", [2] * 5)):
+                for trial in hub[name][f"{rt}-cpu-{batch}"]["trials"]:
+                    trial.update(latency_ns=times, elapsed_ns=sum(times))
+        gaps = list(audit(self.raw, hub, [f"{n}.onnx" for n in hub]))
+        for batch in (2, 4, 8):
+            case = f"{name} CPU batch {batch}"
+            self.assertIn((case, "Study throughput", "ort"), gaps)
+            self.assertFalse(any(g[:2] == (case, "Study latency") for g in gaps))
+
+    def test_study_gate_separates_absolute_speed_from_batch_gain(self):
+        hub = json.loads((DOCS / "hub-results.json").read_bytes())
+        name = "dinov3-vits16"
+        # Steelix is faster at every batch. ORT gains more vs its slower batch 1.
+        for batch in (1, 2, 4, 8):
+            for rt, t in (("steelix", 100), ("ort", 120 if batch == 1 else 109)):
+                for trial in hub[name][f"{rt}-cpu-{batch}"]["trials"]:
+                    trial.update(latency_ns=[t] * 5, elapsed_ns=t * 5)
+        gaps = list(audit(self.raw, hub, [f"{n}.onnx" for n in hub]))
+        for batch in (2, 4, 8):
+            self.assertIn(
+                (f"{name} CPU batch 1 to {batch}", "throughput gain", "ort"), gaps
+            )
+            self.assertIn(
+                (
+                    f"{name} CPU batch {batch}",
+                    "Study latency",
+                    "small or inconsistent lead",
+                ),
+                gaps,
+            )
+
+    def test_gate_counts_sequential_costs_and_labels_each_runtime(self):
+        hub = json.loads((DOCS / "hub-results.json").read_bytes())
+        name = "dinov3-vits16"
+        row = hub[name]
+        labels = {2: "Steelix", 4: "ORT", 8: "both"}
+        for batch in (1, 2, 4, 8):
+            for rt in ("ort", "steelix"):
+                case = row[f"{rt}-cpu-{batch}"]
+                case["execution_batch"] = batch
+                case.pop("native_error", None)
+                if batch > 1 and labels[batch].lower() in (rt, "both"):
+                    case["execution_batch"] = 1
+                    if rt == "ort":
+                        case["native_error"] = "right operand cannot broadcast on dim 0"
+                t = 100 if rt == "ort" or batch == 1 else 120
+                for trial in case["trials"]:
+                    trial.update(latency_ns=[t] * 5, elapsed_ns=t * 5)
+        gaps = list(audit(self.raw, hub, [f"{n}.onnx" for n in hub]))
+        for batch, who in labels.items():
+            end = f"{batch} ({who} sequential)"
+            self.assertIn(
+                (f"{name} CPU batch 1 to {end}", "throughput gain", "ort"), gaps
+            )
+            for metric in ("Study latency", "Study throughput"):
+                self.assertIn((f"{name} CPU batch {end}", metric, "ort"), gaps)
+
+    def test_gate_rejects_duplicate_and_missing_outputs(self):
+        hub = json.loads((DOCS / "hub-results.json").read_bytes())
+        for duplicate in (True, False):
+            suite = deepcopy(self.raw)
+            data = suite["models"][0]
+            check = data["checks"][0]
+            if duplicate:
+                extra = deepcopy(check)
+                extra["outputs"][0]["outside_tolerance"] = 1
+                data["checks"].append(extra)
+            else:
+                check["outputs"].pop()
+            self.assertIn(
+                (data["model"], "output check", "missing or failed"),
+                list(audit(suite, hub, [f"{n}.onnx" for n in hub])),
+            )
+
+    def test_heap_counts_require_a_distinct_verified_build(self):
+        for model in self.raw["models"]:
+            for trial in model["trials"]:
+                if trial["mode"] == "allocations":
+                    self.assertIn("heap", trial["allocation_counters"])
+                    self.assertEqual(
+                        trial["allocation_counters"]["heap"]["runtime_sha256"],
+                        model["binaries"]["msvc-asan"],
+                    )
+        for bad in ("runtime_sha256", "binary"):
+            model = deepcopy(self.raw["models"][0])
+            t = next(t for t in model["trials"] if t["mode"] == "allocations")
+            if bad == "binary":
+                rt = t["runtime"]
+                model["binaries"][rt + "-heap"] = model["binaries"][rt + "-timing"]
+            else:
+                t["allocation_counters"]["heap"][bad] = "changed"
+            with self.assertRaisesRegex(ValueError, "heap build"):
+                summarize(model, [trial_row(t) for t in model["trials"]])
+
+    def test_strict_comparisons(self):
+        self.assertEqual(outcome(1, 2), "steelix")
+        self.assertEqual(outcome(1, 2, higher=True), "ort")
+        self.assertEqual(outcome(0, 0), "tie")
+        self.assertEqual(outcome(None, 2), "missing")
+        self.assertEqual(outcome(float("nan"), 2), "missing")
+        for model in self.raw["models"]:
+            groups = summarize(model, [trial_row(t) for t in model["trials"]])
+            for _, device, _, scores in matrix([(model, groups)]):
+                self.assertEqual(len(scores), 15 if device == "CPU" else 16)
+                self.assertEqual("vram" in scores, device != "CPU")
+
+    def test_rate_and_batch_gain_have_independent_winners(self):
+        results = [
+            (m, summarize(m, list(map(trial_row, m["trials"]))))
+            for m in self.raw["models"]
+        ]
+        for _, groups in results:
+            for _, batch, pair in groups:
+                pair["steelix"]["samples_per_second"] = 10
+                pair["ort"]["samples_per_second"] = batch
+        self.assertEqual(set(batch_gains(results, MODELS).values()), {"ort"})
+        self.assertIn("ONNX Runtime gained more", document(results))
+        for _, _, _, scores in matrix(results):
+            self.assertEqual(scores["samples_per_second"], "steelix")
+        for _, groups in results:
+            for _, batch, pair in groups:
+                pair["steelix"]["samples_per_second"] = 10 * batch
+        self.assertEqual(set(batch_gains(results, MODELS).values()), {"tie"})
+        self.assertNotIn("ONNX Runtime gained more", document(results))
+
+    def test_token_note_distinguishes_individual_values_and_vectors(self):
+        results = [
+            (m, summarize(m, list(map(trial_row, m["trials"]))))
+            for m in deepcopy(self.raw["models"])
+        ]
+        checks = next(m for m, _ in results if m["model"] == "embeddinggemma-300m")[
+            "checks"
+        ]
+        for check in checks:
+            check["outputs"][0]["outside_tolerance"] = int(check["runtime"] == "ort")
+        note = "Every token vector passed the error and similarity checks."
+        self.assertIn("exceeded tolerance in ONNX Runtime.", document(results))
+        self.assertIn(note, document(results))
+        checks[0]["outputs"][0]["min_cosine"] = 0.9
+        self.assertNotIn(note, document(results))
 
     def test_nearest_rank(self):
         self.assertEqual(percentile(range(1, 201), 95), 190)
@@ -29,43 +426,279 @@ class ReportTests(unittest.TestCase):
         )
         self.assertEqual(backend_name("steelix", "wgpu", "Adapter"), "WGPU")
         self.assertEqual(backend_name("ort", "wgpu", "Adapter"), "WebGPU")
-        for record in self.raw["trials"]:
+        for record in self.trials:
             label = trial_row(record)["backend"]
+            allowed = record["cpu_fallback_allowed"]
+            if allowed:
+                self.assertEqual(
+                    (record["runtime"], record["backend"]), ("ort", "wgpu")
+                )
             if record["backend"] == "cpu":
                 self.assertEqual(label, "CPU")
             elif record["runtime"] == "ort":
-                self.assertEqual(label, "WebGPU")
+                self.assertEqual(label, "WebGPU + CPU" if allowed else "WebGPU")
             else:
                 self.assertTrue(label.startswith("WGPU"))
+
+    def test_fallback_labels_follow_the_recorded_model_and_batch(self):
+        from matplotlib.figure import Figure
+
+        results = [
+            (m, summarize(m, list(map(trial_row, m["trials"]))))
+            for m in self.raw["models"]
+        ]
+        for model, groups in results:
+            for device, batch, pair in groups:
+                if device == "GPU":
+                    allowed = model["model"] == "embeddinggemma-300m" and batch == 8
+                    pair["ort"]["backend"] = "WebGPU + CPU" if allowed else "WebGPU"
+        note = "WebGPU + CPU for EmbeddingGemma 300M (B8)."
+        self.assertIn(note, document(results))
+        self.assertIn("Steelix reads token embeddings on CPU.", document(results))
+        with patch.object(Figure, "savefig", autospec=True) as save:
+            overview(results, None)
+            overview(results, None, startup=True)
+            metric_chart(results, MODELS, None)
+        for (fig, _), _ in save.call_args_list:
+            texts = fig.texts + [t for ax in fig.axes for t in ax.texts]
+            self.assertTrue(any(note in t.get_text() for t in texts))
+        for _, groups in results:
+            for device, _, pair in groups:
+                if device == "GPU":
+                    pair["ort"]["backend"] = "WebGPU"
+        self.assertNotIn("WebGPU + CPU", document(results))
 
     def test_reference_matrix(self):
         expected = {
             (b, d, r)
-            for b in (1, 4)
+            for b in (1, 4, 8)
             for d in ("cpu", "wgpu")
             for r in ("steelix", "ort")
         }
-        checks = self.raw["checks"]
-        self.assertEqual(
-            expected, {(x["batch"], x["backend"], x["runtime"]) for x in checks}
-        )
-        for check in checks:
+        outputs = {
+            "yolo26n-seg": {"output0": [116, 8400], "output1": [32, 160, 160]},
+            "dinov3-vits16": {"image_embeds": [384]},
+            "perch-v2": {
+                "embedding": [1536],
+                "spatial_embedding": [16, 4, 1536],
+                "spectrogram": [500, 128],
+                "label": [14795],
+            },
+            "embeddinggemma-300m": {
+                "last_hidden_state": [128, 768],
+                "sentence_embedding": [768],
+            },
+        }
+        self.assertEqual([m["model"] for m in self.raw["models"]], list(outputs))
+        for model in self.raw["models"]:
+            name = model["model"]
+            self.assertEqual(len(model["trials"]), 60)
+            self.assertEqual(model["methodology"]["batch_sizes"], [1, 4, 8])
+            self.assertEqual(model["methodology"]["repeats"], 3)
+            self.assertGreaterEqual(model["methodology"]["runs"], 100)
+            samples = model["inputs"]["8"]["samples"]
+            self.assertEqual(len(set(samples)), 8)
+            for batch in (1, 4, 8):
+                inputs = model["inputs"][str(batch)]
+                self.assertEqual(samples[:batch], inputs["samples"])
+                self.assertEqual(inputs["shape"][0], batch)
+                if name == "embeddinggemma-300m":
+                    self.assertEqual(inputs["shape"], [batch, 128])
+                self.assertEqual(len(inputs["samples"]), batch)
+                self.assertRegex(inputs["input_sha256"], r"^[0-9a-f]{64}$")
+            for key in ("host", "binaries", "methodology", "revision", "ort_build"):
+                self.assertEqual(model[key], self.raw["models"][0][key])
+            checks = model["checks"]
+            self.assertEqual(len(checks), len(expected))
+            self.assertEqual(
+                expected, {(x["batch"], x["backend"], x["runtime"]) for x in checks}
+            )
+            self.assertEqual({t["model"] for t in model["trials"]}, {name})
+            if name != "yolo26n-seg":
+                for batch in ("4", "8"):
+                    self.assertEqual(
+                        model["inputs"]["1"]["model_sha256"],
+                        model["inputs"][batch]["model_sha256"],
+                    )
+            for check in checks:
+                batch = check["batch"]
+                self.assertEqual(
+                    [(x["name"], x["shape"]) for x in check["outputs"]],
+                    [(key, [batch, *dims]) for key, dims in outputs[name].items()],
+                )
+                from performance_gate import valid_outputs
+
+                self.assertTrue(valid_outputs(name, batch, check["outputs"]))
+
+    def test_trials_distinguish_calls_from_inputs(self):
+        for trial in self.trials:
+            row = trial_row(trial)
+            count = len(trial["latency_ns"])
+            self.assertEqual(row["calls"], count)
+            self.assertEqual(row["inputs_processed"], trial["batch"] * count)
+
+    def test_placement_note_follows_host_settings(self):
+        from performance_report import cpu_setup
+
+        host = {"platform": "Windows", "affinity_disabled": False}
+        self.assertIn("separate cores", cpu_setup(host))
+        host["affinity_disabled"] = True
+        self.assertNotIn("separate cores", cpu_setup(host))
+
+    def test_gate_requires_each_output_name_and_shape(self):
+        from performance_gate import valid_outputs
+
+        for data in self.raw["models"]:
+            check = data["checks"][0]
+            name = data["model"]
             batch = check["batch"]
-            self.assertEqual(
-                [x["name"] for x in check["outputs"]], ["output0", "output1"]
-            )
-            self.assertEqual(
-                [x["shape"] for x in check["outputs"]],
-                [[batch, 116, 8400], [batch, 32, 160, 160]],
-            )
-            self.assertFalse(any(x["outside_tolerance"] for x in check["outputs"]))
+            outputs = check["outputs"]
+            for i, out in enumerate(outputs):
+                with self.subTest(model=name, output=out["name"]):
+                    rows = deepcopy(outputs)
+                    rows.pop(i)
+                    self.assertFalse(valid_outputs(name, batch, rows))
+                    rows = deepcopy(outputs)
+                    rows[i]["name"] += "_different"
+                    self.assertFalse(valid_outputs(name, batch, rows))
+                    rows = deepcopy(outputs)
+                    rows[i]["shape"][-1] += 1
+                    self.assertFalse(valid_outputs(name, batch, rows))
+
+    def test_text_validation_rejects_bad_tokens_and_sentence_values(self):
+        from performance_gate import valid_outputs
+
+        for data in self.raw["models"]:
+            if data["model"] != "embeddinggemma-300m":
+                continue
+            check = data["checks"][0]
+            for i, key, bad in (
+                (0, "vectors", 0),
+                (0, "outside_vector_tolerance", 1),
+                (0, "max_vector_error_fraction", 1.01),
+                (0, "min_cosine", 0.9),
+                (1, "outside_tolerance", 1),
+            ):
+                rows = [dict(x) for x in check["outputs"]]
+                rows[i][key] = bad
+                self.assertFalse(valid_outputs(data["model"], check["batch"], rows))
+
+    def test_webgpu_live_buffers_are_not_request_counts(self):
+        record = next(t for t in self.trials if t["mode"] == "allocations")
+        counters = dict(
+            record["allocation_counters"],
+            native_before={"webgpu": {"NumAllocs": 31}},
+            native_after={"webgpu": {"NumAllocs": 28}},
+        )
+        row = trial_row(dict(record, allocation_counters=counters))
+        self.assertNotIn("ort_webgpu_NumAllocs_per_call", row)
+
+    def test_heap_census_requires_matching_controls_and_run_count(self):
+        import heap_counts
+
+        record = next(t for t in self.trials if t["mode"] == "allocations")
+        sample = dict(
+            collector=heap_counts.COLLECTOR,
+            controls=heap_counts.CONTROLS,
+            runs=100,
+            requests=20,
+            frees=17,
+            bytes=4500,
+            rust_requests=5,
+            rust_frees=3,
+        )
+
+        def row(heap):
+            a = dict(record["allocation_counters"], heap=heap)
+            return trial_row(dict(record, allocation_counters=a))
+
+        self.assertNotIn("asan_requests_per_call", row(None))
+        self.assertEqual(row(sample)["asan_requests_per_call"], 0.2)
+        self.assertEqual(row(sample)["asan_frees_per_call"], 0.17)
+        self.assertEqual(row(sample)["asan_requested_bytes_per_call"], 45)
+        for change in (
+            dict(collector="unknown"),
+            dict(runs=99),
+            dict(controls={}),
+            dict(controls=dict(heap_counts.CONTROLS, private=[0, 0, 0])),
+            dict(bytes=-1),
+            dict(requests=4),
+            dict(frees=2),
+            dict(bytes=1.5),
+            dict(rust_requests=False),
+            dict(requests=0, rust_requests=0),
+        ):
+            with self.assertRaisesRegex(ValueError, "heap calibration"):
+                row(dict(sample, **change))
+
+    def test_missing_heap_evidence_blocks_a_win(self):
+        suite = deepcopy(self.raw)
+        hub = json.loads((DOCS / "hub-results.json").read_bytes())
+        urls = [f"{name}.onnx" for name in hub]
+        model = suite["models"][0]
+        record = next(
+            t
+            for t in model["trials"]
+            if t["mode"] == "allocations" and t["batch"] == 1 and t["backend"] == "cpu"
+        )
+        record["allocation_counters"].pop("heap", None)
+        self.assertIn(
+            (
+                f"{model['model']} CPU vs CPU batch 1",
+                "asan_requests_per_call",
+                "missing",
+            ),
+            list(audit(suite, hub, urls)),
+        )
+
+    def test_unverified_allocation_total_is_rejected(self):
+        record = next(t for t in self.trials if t["mode"] == "allocations")
+        counters = dict(record["allocation_counters"], total_allocations=0)
+        with self.assertRaisesRegex(ValueError, "Unverified process allocation"):
+            trial_row(dict(record, allocation_counters=counters))
+
+    def test_saved_trials_keep_their_device_order_and_measurements(self):
+        model = deepcopy(self.raw["models"][0])
+        gpu = next(
+            t
+            for t in model["trials"]
+            if t["backend"] == "wgpu" and t["mode"] == "timing" and t["trial"] == 2
+        )
+        for key, bad in [
+            ("trial", 1),
+            ("device", "another adapter"),
+            ("elapsed_ns", sum(gpu["latency_ns"]) - 1),
+            ("latency_ns", [0] * len(gpu["latency_ns"])),
+        ]:
+            with (
+                self.subTest(key=key),
+                patch.dict(gpu, {key: bad}),
+                self.assertRaises(ValueError),
+            ):
+                summarize(model, list(map(trial_row, model["trials"])))
+
+    def test_text_inputs_are_pinned_to_passages_and_token_ids(self):
+        hub = json.loads((DOCS / "hub-results.json").read_bytes())
+        urls = [f"{name}.onnx" for name in hub]
+        data = next(
+            m for m in self.raw["models"] if m["model"] == "embeddinggemma-300m"
+        )
+        for key, bad in [("samples", ["unknown"]), ("input_sha256", "0" * 64)]:
+            with (
+                self.subTest(key=key),
+                patch.dict(data["inputs"]["1"], {key: bad}),
+                self.assertRaisesRegex(ValueError, "Text benchmark"),
+            ):
+                list(audit(self.raw, hub, urls))
 
     def test_measurement_scopes(self):
-        for trial in self.raw["trials"]:
+        for trial in self.trials:
             row = trial_row(trial)
             if trial["mode"] == "timing":
                 self.assertIsNone(trial["memory"])
                 self.assertIsNone(trial["allocation_counters"])
+                self.assertGreater(row["load_ms"], 0)
+                self.assertGreaterEqual(row["load_first_ms"], row["load_ms"])
                 self.assertGreaterEqual(row["p99_ms"], row["p95_ms"])
                 self.assertGreaterEqual(row["p95_ms"], row["median_ms"])
             elif trial["mode"] == "allocations":
@@ -77,6 +710,219 @@ class ReportTests(unittest.TestCase):
                 self.assertIsNone(trial["allocation_counters"])
                 self.assertNotIn("median_ms", row)
 
+    def test_overview_bars_match_trials(self):
+        from matplotlib.figure import Figure
+
+        results = [
+            (model, summarize(model, list(map(trial_row, model["trials"]))))
+            for model in self.raw["models"]
+        ]
+        for startup in (False, True):
+            with patch.object(Figure, "savefig", autospec=True) as save:
+                overview(results, None, startup=startup)
+            axes = save.call_args.args[0].axes
+            fields = (
+                ("load_ms", "load_first_ms", "median_ms")
+                if startup
+                else ("samples_per_second", "samples_per_second")
+            )
+            self.assertEqual(len(axes), len(fields))
+            for column, (ax, field) in enumerate(zip(axes, fields, strict=True)):
+                expected = [
+                    pair[runtime][field]
+                    for _, groups in results
+                    for device, _, pair in groups
+                    if startup or device == ("CPU", "GPU")[column]
+                    for runtime in ("steelix", "ort")
+                ]
+                self.assertEqual([bar.get_width() for bar in ax.patches], expected)
+                self.assertTrue(all(bar.get_x() == 0 for bar in ax.patches))
+                self.assertEqual(ax.get_xlim()[0], 0)
+                if startup:
+                    self.assertIn("ms", ax.get_title(loc="left"))
+            if startup:
+                self.assertEqual(axes[0].get_xlim(), axes[1].get_xlim())
+                self.assertIn("Warm result", axes[2].get_title(loc="left"))
+                self.assertNotEqual(axes[1].get_xlim(), axes[2].get_xlim())
+
+    def test_trial_ranges_and_gains(self):
+        from matplotlib.figure import Figure
+
+        results = [
+            (m, summarize(m, list(map(trial_row, m["trials"]))))
+            for m in self.raw["models"]
+        ]
+        with patch.object(Figure, "savefig", autospec=True) as save:
+            overview(results, None)
+        for ax, backend in zip(
+            save.call_args.args[0].axes, ("cpu", "wgpu"), strict=True
+        ):
+            labels = []
+            for model, _ in results:
+                for batch in (1, 4, 8):
+                    rates = {}
+                    for rt in ("steelix", "ort"):
+                        values = [
+                            batch * len(t["latency_ns"]) * 1e9 / t["elapsed_ns"]
+                            for t in model["trials"]
+                            if t["mode"] == "timing"
+                            and t["backend"] == backend
+                            and t["batch"] == batch
+                            and t["runtime"] == rt
+                        ]
+                        rates[rt] = median(values)
+                        labels.append(f"{min(values):.1f}–{max(values):.1f}")
+                    labels.append(f"{rates['steelix'] / rates['ort'] - 1:+.1%}")
+            self.assertCountEqual(
+                [
+                    t.get_text()
+                    for t in ax.texts
+                    if "–" in t.get_text() or "%" in t.get_text()
+                ],
+                labels,
+            )
+
+    def test_detail_charts_keep_all_measurements(self):
+        from matplotlib.figure import Figure
+
+        results = [
+            (m, summarize(m, list(map(trial_row, m["trials"]))))
+            for m in self.raw["models"]
+        ]
+        with patch.object(Figure, "savefig", autospec=True) as save:
+            plots(results, Path("."))
+        charts = {path.stem: fig for (fig, path), _ in save.call_args_list}
+        for metric, fields in [
+            ("memory", ("ram", "vram")),
+            (
+                "heap",
+                (
+                    "asan_requests_per_call",
+                    "asan_frees_per_call",
+                    "asan_requested_bytes_per_call",
+                ),
+            ),
+            (
+                "allocations",
+                tuple(
+                    f"rust_{k}_per_call"
+                    for k in (
+                        "allocations",
+                        "reallocations",
+                        "deallocations",
+                        "bytes_allocated",
+                    )
+                ),
+            ),
+            (
+                "arena",
+                ("ort_cpu_NumAllocs_per_call", "ort_cpu_backing_allocations_per_call"),
+            ),
+            ("accuracy", ("max_error", "max_mean", "outside")),
+        ]:
+            chart = charts[f"performance-{metric}"]
+            axes = iter(chart.axes)
+            for field in fields:
+                values = []
+                for model, groups in results:
+                    labels = [None]
+                    if metric == "accuracy" and model["model"] == "embeddinggemma-300m":
+                        labels = ["last_hidden_state", "sentence_embedding"]
+                    for label in labels:
+                        for device, batch, pair in groups:
+                            for rt, row in pair.items():
+                                if metric == "arena" and rt != "ort":
+                                    continue
+                                if metric == "memory":
+                                    values.append(row[field])
+                                elif metric == "accuracy":
+                                    (outputs,) = [
+                                        c["outputs"]
+                                        for c in model["checks"]
+                                        if c["backend"]
+                                        == ("cpu" if device == "CPU" else "wgpu")
+                                        and c["batch"] == batch
+                                        and c["runtime"] == rt
+                                    ]
+                                    if label:
+                                        outputs = [
+                                            o for o in outputs if o["name"] == label
+                                        ]
+                                    values.append(
+                                        {
+                                            "max_error": max(
+                                                o["max_abs"] for o in outputs
+                                            ),
+                                            "max_mean": max(
+                                                o["mean_abs"] for o in outputs
+                                            ),
+                                            "outside": sum(
+                                                o["outside_tolerance"] for o in outputs
+                                            ),
+                                        }[field]
+                                    )
+                                else:
+                                    values.append(row["alloc"].get(field))
+                if len(chart.axes) < len(fields) and all(v == 0 for v in values):
+                    label = {
+                        "outside": "values outside tolerance",
+                        "asan_requests_per_call": "requests including resizes",
+                        "asan_frees_per_call": "frees",
+                        "asan_requested_bytes_per_call": "bytes requested",
+                        "rust_reallocations_per_call": "resizes",
+                        "ort_cpu_backing_allocations_per_call": "new backing allocations",
+                    }[field]
+                    self.assertTrue(
+                        any(
+                            f"0 {label} in every case" in t.get_text()
+                            for t in chart.texts
+                        )
+                    )
+                    continue
+                ax = next(axes)
+                self.assertEqual(
+                    [bar.get_width() for bar in ax.patches],
+                    [v for v in values if v is not None],
+                )
+                self.assertEqual(
+                    sum(t.get_text() == "—" for t in ax.texts), values.count(None)
+                )
+                if metric == "heap":
+                    from matplotlib.text import Annotation
+
+                    self.assertEqual(
+                        [t.get_text() for t in ax.texts if isinstance(t, Annotation)],
+                        [
+                            "—" if v is None else f"{v:,.2f}".rstrip("0").rstrip(".")
+                            for v in values
+                        ],
+                    )
+            self.assertIsNone(next(axes, None))
+
+    def test_ort_backing_requests_include_reserves_and_regions_freed(self):
+        trial = deepcopy(
+            next(
+                t
+                for t in self.trials
+                if t["runtime"] == "ort" and t["mode"] == "allocations"
+            )
+        )
+        counters = trial["allocation_counters"]
+        start, end = [counters["native_" + side]["cpu"] for side in ("before", "after")]
+        for field, delta in {
+            "NumReserves": 2,
+            "NumArenaExtensions": -1,
+            "NumArenaShrinkages": 4,
+        }.items():
+            end[field] = str(int(start[field]) + delta)
+        key = "ort_cpu_backing_allocations_per_call"
+        self.assertEqual(trial_row(trial)[key], 5 / len(trial["latency_ns"]))
+        end["NumArenaShrinkages"] = start["NumArenaShrinkages"]
+        with self.assertRaisesRegex(ValueError, "arena deltas"):
+            trial_row(trial)
+        del end["NumArenaShrinkages"]
+        self.assertNotIn(key, trial_row(trial))
+
     def test_regeneration(self):
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp) / "docs"
@@ -87,23 +933,41 @@ class ReportTests(unittest.TestCase):
                     (DOCS / file).read_text(encoding="utf-8"),
                     (out / file).read_text(encoding="utf-8"),
                 )
+            self.assertEqual(json.loads((out / f"{STEM}.json").read_bytes()), self.raw)
             with (out / f"{STEM}.csv").open(encoding="utf-8") as file:
+                rows = list(csv.DictReader(file))
+            for row, trial in zip(rows, self.trials, strict=True):
                 self.assertEqual(
-                    len(list(csv.DictReader(file))), len(self.raw["trials"])
+                    {k: v for k, v in row.items() if v},
+                    {k: str(v) for k, v in trial_row(trial).items() if v is not None},
                 )
             report = (out / f"{STEM}.md").read_text(encoding="utf-8")
-            for metric in (
-                "throughput",
-                "latency",
-                "startup",
-                "memory",
-                "allocations",
-                "arena",
-                "accuracy",
-            ):
-                name = f"assets/inference-{metric}.png"
-                self.assertIn(f"]({name})", report)
-                self.assertTrue((out / name).is_file())
-                self.assertTrue((DOCS / name).is_file())
+            expected = {
+                f"performance-{metric}.png"
+                for metric in (
+                    "overview",
+                    "load-times",
+                    "latency",
+                    "batching",
+                    "by-metric",
+                    "memory",
+                    "allocations",
+                    "heap",
+                    "arena",
+                    "accuracy",
+                )
+            }
+            self.assertEqual({p.name for p in (out / "assets").glob("*.png")}, expected)
+            for name in expected:
+                self.assertEqual(report.count(f"](assets/{name})"), 1)
+                self.assertTrue((DOCS / "assets" / name).is_file())
+            for metric in ("overview", "load-times", "latency", "batching"):
+                self.assertIn(
+                    f"assets/performance-{metric}.png", report.split("<details>")[0]
+                )
+            self.assertIn("[ONNX case study](hub.md)", report)
+            self.assertIn("python tools/study.py --suite", report)
+            self.assertIn("onnx/model.onnx_data", report)
+            self.assertIn("INT64 `input_ids` and `attention_mask`", report)
             readme = (DOCS.parent / "README.md").read_text(encoding="utf-8")
-            self.assertIn("docs/assets/inference-throughput.png", readme)
+            self.assertIn("docs/assets/performance-overview.png", readme)

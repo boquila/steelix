@@ -1,71 +1,109 @@
-# Steelix vs ONNX Runtime
+# Switching from ONNX Runtime to Steelix
 
-**YOLO11n-seg · 640 × 640 · 2026-12-20**
+**Steelix had higher median throughput in 24/24 comparisons.** All image, audio and sentence outputs passed the per-value check. Some EmbeddingGemma token values exceeded tolerance in both runtimes. Every token vector passed the error and similarity checks.
 
-![Batch 1: Steelix CPU 94.7 vs ONNX Runtime CPU 78.7 images/s. Batch 4: Steelix CPU 88.0 vs ONNX Runtime CPU 73.6 images/s. Batch 1: Steelix WGPU (Vulkan) 264.0 vs ONNX Runtime WebGPU 170.9 images/s. Batch 4: Steelix WGPU (Vulkan) 452.9 vs ONNX Runtime WebGPU 276.9 images/s](assets/inference-throughput.png)
+Both runtimes used the same files, inputs and PC. A batch groups multiple inputs into one call. ONNX Runtime gained more from [batching](#batching) in some cases.
 
-![Median, p95 and p99 per batch in milliseconds.](assets/inference-latency.png)
+Both runtimes ran on CPU. The second comparison pairs Steelix WGPU (Vulkan HAL) with ONNX Runtime WebGPU. ONNX Runtime allows WebGPU + CPU for DINOv3 ViT-S/16, EmbeddingGemma 300M. Steelix reads token embeddings on CPU.
 
-![Peak system RAM and GPU memory in MiB.](assets/inference-memory.png)
+**EmbeddingGemma** uses short passages. Padding fills about half the space across all eight passages at 128 tokens each. Longer text can scale differently.
 
-![Load time, time to first result and average prediction time.](assets/inference-startup.png)
+![Inputs per second, trial ranges and percentage change from ONNX Runtime](assets/performance-overview.png)
 
-## Allocations
+[Startup](#model-load-times) · [Latency](#warm-latency) · [Batching](#batching) · [Memory](#memory) · [All metrics](#all-metrics) · [ONNX case study](hub.md)
 
-**Rust counts only.** ONNX Runtime's native code and GPU drivers use separate allocators. These counts cannot rank total allocations.
+## Model load times
 
-![Rust heap allocations, resizes, frees and bytes per call.](assets/inference-allocations.png)
+![Load, first result including loading and median warm result in milliseconds](assets/performance-load-times.png)
+
+## Warm latency
+
+![Mean, median, p95 and p99 milliseconds per batch after warm-up](assets/performance-latency.png)
+
+## Batching
+
+![Throughput at batches 4 and 8 relative to each runtime’s own batch 1](assets/performance-batching.png)
+
+## Memory
+
+![Peak system RAM and video memory in MiB](assets/performance-memory.png)
+
+## All metrics
+
+AddressSanitizer (ASan) observes Rust and native Windows heap requests. Zero means no events observed in 100 calls. Custom allocators, driver activity and device memory may be outside its scope. Rust and ASan counts overlap.
+
+![Which runtime leads in each case, including ties and missing data](assets/performance-by-metric.png)
+
+[Trials (CSV)](performance-comparison.csv) · [Raw timings, counters and output errors (JSON)](performance-comparison.json) · [Reproduce](#reproduce)
 
 <details>
-<summary>How to read allocations · ONNX Runtime native counters</summary>
+<summary>Heap allocations and memory reuse</summary>
 
-| Counter | What it counts |
-| --- | --- |
-| New allocations | Heap requests averaged over 100 calls. 0.01 means one request in 100 calls. |
-| Steelix WGPU | Includes command recording. Image and model buffers are reused. |
-| ONNX Runtime Rust | Covers the Rust binding only. |
-| ONNX Runtime arena | Requests to the native memory pool. It can reuse existing space. |
+![Windows heap requests, including resizes, frees and requested bytes per call](assets/performance-heap.png)
 
-![Native CPU pool requests and expansions for ONNX Runtime CPU and WebGPU.](assets/inference-arena.png)
+![Rust heap requests, resizes, frees and bytes per call](assets/performance-allocations.png)
+
+![ONNX Runtime native CPU pool requests and new backing allocations per call](assets/performance-arena.png)
 
 </details>
 
-## Accuracy
+<details>
+<summary>Output accuracy · 36/48 checks passed every value within tolerance</summary>
 
-![Maximum absolute errors and number of output values outside tolerance.](assets/inference-accuracy.png)
+![Maximum and mean absolute errors and values outside tolerance, with separate token and sentence results](assets/performance-accuracy.png)
+
+</details>
 
 <details>
-<summary>Hardware and methodology</summary>
+<summary>Hardware, inputs and measurement method · 2026-12-21</summary>
 
 | Setting | Details |
 | --- | --- |
-| System | AMD Ryzen 9 9950X3D 16-Core Processor · 8 threads · Windows-11-10.0.26300-SP0 |
-| Steelix [`5d2573e`](https://github.com/boquila/steelix/commit/5d2573edc5b46166d00ff7400a420aae5c9b34da) | WGPU · NVIDIA GeForce RTX 5080 (Vulkan) |
-| ONNX Runtime `rel-1.31.0` | WebGPU execution provider · NVIDIA GeForce RTX 5080 · CPU fallback disabled · underlying graphics API unreported |
-| Model | BoquilaHub YOLO11n-seg · opset 19 · 32-bit floats |
-| 1 image | Original model and `img.jpg` |
-| 4 images | Adds `embed/2.jpg`, `embed/3.jpg`, `embed/4.jpg`. A temporary copy changes only batch dimensions and reshape constants. |
-| Reference | Each photo separately on the original model with Python ORT 1.27.0 CPU. Check names, shapes and every output value. |
-| Tolerance | Absolute error ≤ `0.0001 + 0.0001 × abs(reference)` |
-| Timing | 3 fresh processes per runtime and workload, alternating order. 10 warm-ups then 200 calls per process. Other apps were running. |
-| Scope | Preloaded RGB images through raw outputs in system memory, including GPU transfers. Excludes image processing and mask reconstruction. |
-| Statistics | Median across trials. Typical time is the median within each trial. p95 and p99 use nearest rank. Throughput divides images by total loop time. |
-| Startup | Model file read, session creation and device setup. Output checks prime driver caches before timing. |
-| RAM | Windows peak process working set, including startup. Separate pass with 40 calls after warm-up. |
-| GPU memory | DXGI local usage for the process across adapters, sampled every 5 ms at best. Short peaks may be missed. |
-| Allocations | Separate build with Rust heap counters across all threads. Native ORT pool counters use `AllocatorGetStats`. |
+| System | AMD Ryzen 9 9950X3D 16-Core Processor · 8 CPU inference threads · Windows-11-10.0.26300-SP0 |
+| CPU setup | The thread count applies to inference. Setup can use additional workers. Steelix prefers separate cores sharing one cache. ONNX Runtime uses its default placement. |
+| Steelix [`1d7490c`](https://github.com/boquila/steelix/commit/1d7490c59d8c154262f036bb7b954d5795f0e5dd) | WGPU · NVIDIA GeForce RTX 5080 (Vulkan HAL) |
+| ONNX Runtime `rel-1.31.0` | WebGPU · NVIDIA GeForce RTX 5080 · graphics API unreported. |
+| Batch setup | Steelix fixes input dimensions at load time. ONNX Runtime uses the original dynamic dimensions for DINOv3, Perch and EmbeddingGemma. |
+| YOLO26n-seg | 640 × 640 RGB. Dense detections and mask prototypes, before ranking. Batches 4 and 8 use temporary copies with updated batch dimensions, reshape and resize constants. All three ONNX files matched their pinned SHA-256 hashes. |
+| DINOv3 ViT-S/16 | 224 × 224 RGB, ImageNet normalization. Produces 384 numbers describing each image. |
+| Perch v2 | Five-second mono clips at 32 kHz. Three from `bird.mp3`, four from `audio.mp3` and one from `combined.mp3`. |
+| EmbeddingGemma 300M | Eight [passages](../tools/passages.json) for text search. The tokenizer pads each passage to 128 tokens before timing. Steelix can reuse work for identical rows, including padding. Steelix reads selected embedding rows on the CPU, including for WGPU. We check all 768 numbers per token (`last_hidden_state`) and per passage (`sentence_embedding`). |
+| Images | `img.jpg`, then `embed/2.jpg`, `embed/3.jpg`, `embed/4.jpg` for batch 4. Batch 8 adds horizontal flips of those four. |
+| Accuracy | Python ONNX Runtime 1.27.0 CPU on the original graph. Check each image and clip separately. Text uses the same batch because the graph sums the padding mask across passages. |
+| Tolerance | The chart counts every value outside `0.0001 + 0.0001 × abs(reference)`. All task outputs, including sentence embeddings, must meet that limit. |
+| Token vectors | Each token, including padding, must pass the same formula on the root mean square of its 768 values. Every vector must also have cosine similarity ≥ 0.9999999. The [raw data](performance-comparison.json) includes the worst token and sentence errors. |
+| Timing | 3 fresh processes per case, alternating runtime order. 10 warm-ups then 100 calls each. Other apps were running. |
+| Scope | Preloaded inputs through raw outputs in system memory, including transfers. Images and audio use FP32. Text uses INT64 `input_ids` and `attention_mask`. Excludes decoding, preprocessing and mask reconstruction. |
+| Statistics | Median across trials. Throughput divides inputs by loop time. p95 and p99 use nearest rank within each trial. |
+| Startup | Fresh sessions include model reads and device setup. Process launch and input preparation are excluded. Accuracy runs come first, so caches may be warm. Warm result is the median after 10 warm-up calls. |
+| Shader cache | Both processes receive the same NVIDIA cache path. Cache hits were not measured. |
+| RAM | Windows peak working set including startup. Separate pass with 40 calls after warm-up. |
+| VRAM | Process-local video memory across adapters via DXGI. Sampling every 5 ms can miss short peaks. |
+| Windows heap | Separate [MSVC AddressSanitizer](https://learn.microsoft.com/en-us/cpp/sanitizers/asan-runtime) build, all threads. Each resize counts as a request and a free. Controls check Rust, C, process and private heaps before each run. |
+| Rust allocations | Separate build, all threads. 0.01 means one request in 100 calls. Steelix WGPU replays recorded Vulkan commands. |
+| ONNX Runtime pool | `AllocatorGetStats` counts CPU pool requests. [New backing allocations](https://github.com/microsoft/onnxruntime/blob/402979a/onnxruntime/core/framework/bfc_arena.cc) sum changes in reserves, extensions and shrinkages. [WebGPU counts live buffers](https://github.com/microsoft/onnxruntime/blob/402979a/onnxruntime/core/providers/webgpu/allocator.cc#L47-L72). Pool requests can reuse storage. Growing the pool may allocate more memory. |
 
 </details>
 
 ## Reproduce
 
-[Trial data (CSV)](performance-comparison.csv) · [Raw samples (JSON)](performance-comparison.json) · [Benchmark code](../tools/benchmark)
-
-Use Python 3.11+, Rust, a WebGPU-capable ORT build and the BoquilaHub test assets.
+| Required | Source |
+| --- | --- |
+| Tools | Rust, Python 3.11+, FFmpeg and ONNX Runtime with WebGPU |
+| Windows heap counts | Install the MSVC AddressSanitizer component for x64. Without it the report shows missing values. |
+| Suite assets | `tools/study.py --suite` verifies DINOv3, Perch v2 and media in `target/study/`, plus EmbeddingGemma and YOLO26n-seg weights in `target/suite/`. |
+| [EmbeddingGemma 300M](https://huggingface.co/onnx-community/embeddinggemma-300m-ONNX) | Pinned FP32 graph `onnx/model.onnx`, external weights `onnx/model.onnx_data` and tokenizer. |
+| YOLO26n-seg | [Weights](https://github.com/ultralytics/assets/releases/download/v8.4.0/yolo26n-seg.pt) for the dense ONNX export. Use PyTorch 2.12.1, Ultralytics 8.4.90 and ONNX Slim 0.1.94. |
 
 ```sh
-python -m pip install numpy onnx onnxruntime pillow matplotlib
-python tools/benchmark_performance.py --assets ../boquilahub/tests/assets
+python -m pip install numpy onnx==1.22.0 onnxruntime==1.27.0 pillow matplotlib tokenizers==0.23.3 torch==2.12.1 ultralytics==8.4.90 onnxslim==0.1.94
+python tools/study.py --suite
+yolo export model=target/suite/yolo26n-seg.pt format=onnx opset=19 imgsz=640 device=cpu batch=1 simplify=True end2end=False
+python tools/benchmark_performance.py
 ```
 
-Rebuild the report from saved samples with `python tools/benchmark_performance.py --render docs/performance-comparison.json`.
+| Check | Command |
+| --- | --- |
+| Check outputs only | `python tools/benchmark_performance.py --probe` |
+| Redraw with Matplotlib | `python tools/benchmark_performance.py --render docs/performance-comparison.json` |
+| Audit comparisons | `python tools/performance_gate.py` flags losses, nonzero ties and missing measurements. It reports zero allocation ties and verified low-score detector differences separately. |

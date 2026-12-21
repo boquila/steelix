@@ -1,0 +1,176 @@
+//! Batch a verified single-sample plan when ONNX shape inference rejects
+//! a larger batch. A sample is always a contiguous outer block, even when
+//! an internal transpose or reshape moved the model's original leading axis.
+use crate::{
+    Result,
+    backend::{Op, Plan},
+};
+use anyhow::{bail, ensure};
+
+pub(crate) fn independent(plan: &mut Plan, batch: usize) -> Result<()> {
+    let slots = &plan.slots;
+    let stride = |id: usize| {
+        if slots[id].initial.is_some() {
+            0
+        } else {
+            slots[id].size
+        }
+    };
+    ensure!(
+        batch > 1
+            && !plan.steps.is_empty()
+            && plan.input_shape.first() == Some(&1)
+            && plan.outputs.iter().all(|&id| stride(id) > 0)
+            && plan.output_shapes.iter().all(|s| s.first() == Some(&1))
+            // Before fusion, only logical indices must fit. ImportedPlan::finish
+            // checks every physical buffer against the original storage limit.
+            && slots
+                .iter()
+                .all(|s| s.initial.is_some() || s.size <= u32::MAX as usize / batch),
+        "sample outputs or allocation limits prevent joint execution"
+    );
+    // Rewrite descriptors only. Unsupported steps leave the original plan
+    // intact for sequential execution, without cloning weights or tensors.
+    let mut steps = plan.steps.clone();
+    for step in &mut steps {
+        let x = stride(step.src[0]);
+        let shared = step.src[1..].iter().all(|&id| stride(id) == 0);
+        ensure!(
+            x != 0 || matches!(step.op, Op::Binary { .. }),
+            "constant input"
+        );
+        match &mut step.op {
+            Op::Fourier { .. } if shared => {}
+            Op::Conv(c) if shared => {
+                c.input[0] *= batch;
+                c.output[0] *= batch;
+            }
+            Op::MaxPool { input, output, .. }
+            | Op::DepthTranspose { input, output }
+            | Op::Upsample { input, output }
+                if shared =>
+            {
+                input[0] *= batch;
+                output[0] *= batch;
+            }
+            Op::Resize { input, .. } => input[0] *= batch,
+            Op::Copy {
+                rows,
+                src_pitch,
+                dst_pitch,
+                ..
+            } if *rows * *src_pitch == x && *rows * *dst_pitch == step.len => *rows *= batch,
+            // Replace an unused singleton axis where possible to retain
+            // rank-specific fast paths, including the RGB input transform.
+            Op::Permute { shape, strides } if shape.first() == Some(&1) => {
+                shape[0] = batch;
+                strides[0] = x;
+            }
+            Op::Permute { shape, strides } if shape.len() < 8 => {
+                shape.insert(0, batch);
+                strides.insert(0, x);
+            }
+            Op::Binary { shape, a, b, .. } if shape.first() == Some(&1) => {
+                shape[0] = batch;
+                a[0] = x;
+                b[0] = stride(step.src[1]);
+            }
+            Op::Binary { shape, a, b, .. } if shape.len() < 8 => {
+                shape.insert(0, batch);
+                a.insert(0, x);
+                b.insert(0, stride(step.src[1]));
+            }
+            // A shared matrix projects more rows. Two dynamic operands
+            // repeat the entire original list of matrix products.
+            Op::MatMul { m, k, n }
+                if shared && step.len == *m * *n && slots[step.src[1]].size == *k * *n =>
+            {
+                *m *= batch
+            }
+            Op::MatMul { .. } if !shared => {}
+            Op::LayerNorm { .. } | Op::Gather { .. } if shared => {}
+            Op::GatherElements { .. } if !shared => {}
+            // One index vector per sample. Keep indices relative to the
+            // singleton lookup table, even when the exporter flattened it.
+            Op::Gather {
+                width,
+                indices,
+                inner: 1,
+            } if !shared && x == *width && stride(step.src[1]) == *indices => {
+                step.op = Op::GatherElements {
+                    width: *width,
+                    count: *indices,
+                    inner: 1,
+                };
+            }
+            // A static tile map repeats unchanged in every sample. Negative
+            // indices denote padding and must keep the original zero fill.
+            Op::Remap { inner }
+                if shared
+                    && slots[step.src[1]]
+                        .initial
+                        .as_deref()
+                        .is_some_and(|indices| indices.iter().all(|&v| v >= 0.)) =>
+            {
+                step.op = Op::Gather {
+                    width: x / *inner,
+                    indices: step.len / *inner,
+                    inner: *inner,
+                };
+            }
+            Op::Unary(_)
+            | Op::Map(_)
+            | Op::Softmax { .. }
+            | Op::Frames { .. }
+            | Op::GlobalAveragePool { .. }
+            | Op::Reduce { .. }
+            | Op::TopK { .. } => {}
+            _ => bail!("unsupported independent step {:?}", step.op),
+        }
+        step.len *= batch;
+    }
+    plan.steps = steps;
+    for slot in &mut plan.slots {
+        if slot.initial.is_none() {
+            slot.size *= batch;
+        }
+    }
+    plan.input_shape[0] = batch;
+    for shape in &mut plan.output_shapes {
+        shape[0] = batch;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::{Activation, ImportedPlan, MAX_ELEMENTS, Slot, Step};
+
+    #[test]
+    fn expanding_metadata_never_allocates_an_oversized_buffer() {
+        let n = MAX_ELEMENTS / 4 + 1;
+        let mut p = Plan {
+            input: 0,
+            input_shape: vec![1, n],
+            outputs: vec![1],
+            output_shapes: vec![vec![1, n]],
+            slots: vec![
+                Slot {
+                    size: n,
+                    initial: None
+                };
+                2
+            ],
+            steps: vec![Step {
+                op: Op::Unary(Activation::Relu),
+                src: vec![0],
+                dst: 1,
+                len: n,
+            }],
+        };
+        assert!(independent(&mut p, 128).is_err());
+        independent(&mut p, 4).unwrap();
+        assert!(ImportedPlan(p).finish().is_err());
+    }
+}

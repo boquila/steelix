@@ -1,0 +1,216 @@
+use super::*;
+
+fn extension(op: &str, inputs: &[&str], out: &str) -> Node {
+    let mut n = node(op, inputs, &[out]);
+    n.domain = "com.microsoft".into();
+    n
+}
+
+fn int(name: &str, value: i64) -> Attr {
+    Attr {
+        name: name.into(),
+        i: value,
+        ..Default::default()
+    }
+}
+
+fn encode(feeds: &[(&str, i32, &[i64])], nodes: Vec<Node>, weights: Vec<Tensor>) -> Model {
+    let mut m = Model::decode(&*feeds::graph(feeds, nodes)).unwrap();
+    m.opsets.push(Opset {
+        domain: "com.microsoft".into(),
+        version: 1,
+    });
+    m.graph.as_mut().unwrap().initializers = weights.into_iter().map(Initializer::from).collect();
+    m
+}
+
+#[test]
+fn cumulative_positions_and_rotary_embeddings() {
+    let mut axis = integers("axis", &[1]);
+    axis.dims.clear();
+    let mut m = encode(
+        &[("x", 1, &[1, 2, 4]), ("mask", 7, &[1, 2])],
+        vec![
+            node("CumSum", &["mask", "axis"], &["pos"]),
+            extension("RotaryEmbedding", &["x", "pos", "cos", "sin"], "out"),
+        ],
+        vec![
+            axis,
+            floats("cos", &[2, 1], &[1., 0.]),
+            floats("sin", &[2, 1], &[0., 1.]),
+        ],
+    );
+    let mut session = Session::builder()
+        .commit_from_memory(&m.encode_to_vec())
+        .unwrap();
+    let x = TensorRef::from_slice([1, 2, 4], &[1., 2., 3., 4., 5., 6., 7., 8.]).unwrap();
+    let mask = TensorRef::from_i64_slice([1, 2], &[0, 1]).unwrap();
+    let out = session.run(inputs![x, mask]).unwrap();
+    assert_eq!(out[0].as_slice(), [1., 2., 3., 4., -6., 5., -8., 7.]);
+    m.graph.as_mut().unwrap().nodes[1]
+        .attrs
+        .push(int("interleaved", 1));
+    assert!(
+        Session::builder()
+            .commit_from_memory(&m.encode_to_vec())
+            .is_err()
+    );
+    m.graph.as_mut().unwrap().nodes[1].attrs.clear();
+    m.opsets.pop();
+    assert!(
+        Session::builder()
+            .commit_from_memory(&m.encode_to_vec())
+            .is_err()
+    );
+}
+
+#[test]
+fn additive_attention_masks_apply_per_head() {
+    let mut op = extension(
+        "MultiHeadAttention",
+        &["q", "k", "v", "", "", "mask", "", ""],
+        "out",
+    );
+    op.attrs.push(int("num_heads", 2));
+    let mut m = encode(
+        &[("q", 1, &[1, 2, 4])],
+        vec![op],
+        vec![
+            floats("k", &[1, 2, 4], &[0.; 8]),
+            floats("v", &[1, 2, 4], &[1., 2., 3., 4., 5., 6., 7., 8.]),
+            floats(
+                "mask",
+                &[1, 2, 2, 2],
+                &[0., -1000., 0., 0., -1000., 0., 0., -1000.],
+            ),
+        ],
+    );
+    let mut session = Session::builder()
+        .commit_from_memory(&m.encode_to_vec())
+        .unwrap();
+    let x = TensorRef::from_slice([1, 2, 4], &[0.; 8]).unwrap();
+    let out = session.run(inputs![x]).unwrap();
+    assert_eq!(out[0].as_slice(), [1., 2., 7., 8., 3., 4., 3., 4.]);
+    m.graph.as_mut().unwrap().nodes[0].input[3] = "k".into();
+    assert!(
+        Session::builder()
+            .commit_from_memory(&m.encode_to_vec())
+            .is_err()
+    );
+}
+
+#[test]
+fn simplified_normalization_and_tanh_gelu() {
+    let mut gelu = node("Gelu", &["norm"], &["out"]);
+    gelu.attrs.push(Attr {
+        name: "approximate".into(),
+        s: b"tanh".to_vec(),
+        ..Default::default()
+    });
+    let mut m = encode(
+        &[("input", 1, &[1, 2])],
+        vec![
+            node(
+                "SimplifiedLayerNormalization",
+                &["input", "scale"],
+                &["norm"],
+            ),
+            gelu,
+        ],
+        vec![floats("scale", &[2], &[2., -3.])],
+    );
+    let mut session = Session::builder()
+        .commit_from_memory(&m.encode_to_vec())
+        .unwrap();
+    let x = TensorRef::from_slice([1, 2], &[3., 4.]).unwrap();
+    let out = session.run(inputs![x]).unwrap();
+    for (&actual, value) in out[0].as_slice().iter().zip([6., -12.]) {
+        let z = value / 12.50001f32.sqrt();
+        let expected = 0.5 * z * (1. + (0.7978846 * (z + 0.044715 * z * z * z)).tanh());
+        assert!((actual - expected).abs() < 2e-6);
+    }
+    m.graph.as_mut().unwrap().nodes[1].attrs[0].s = b"unknown".to_vec();
+    assert!(
+        Session::builder()
+            .commit_from_memory(&m.encode_to_vec())
+            .is_err()
+    );
+}
+
+#[test]
+fn repeated_head_uses_the_original_key_and_value_rows() {
+    // Two batches, two heads, two positions. A true broadcast can share
+    // K/V storage without mixing different batches or positions.
+    let mut transpose = node("Transpose", &["heads"], &["order"]);
+    transpose.attrs.push(Attr {
+        name: "perm".into(),
+        ints: vec![0, 2, 1, 3],
+        ..Default::default()
+    });
+    let mut op = extension(
+        "MultiHeadAttention",
+        &["q", "kv", "kv", "", "", "mask"],
+        "out",
+    );
+    op.attrs.push(int("num_heads", 2));
+    let m = encode(
+        &[("q", 1, &[2, 2, 4]), ("x", 1, &[2, 1, 1, 2, 2])],
+        vec![
+            node("Expand", &["x", "expanded"], &["rows"]),
+            node("Reshape", &["rows", "head_shape"], &["heads"]),
+            transpose,
+            node("Reshape", &["order", "kv_shape"], &["kv"]),
+            op,
+        ],
+        vec![
+            integers("expanded", &[2, 1, 2, 2, 2]),
+            integers("head_shape", &[2, 2, 2, 2]),
+            integers("kv_shape", &[2, 2, 4]),
+            floats("mask", &[2, 2, 2, 2], &[0.; 16]),
+        ],
+    )
+    .encode_to_vec();
+    let (plan, _, _) = crate::import::load(&m, None).unwrap();
+    assert!(matches!(
+        plan.steps.last().unwrap().op,
+        crate::backend::Op::MultiHeadAttention {
+            heads: 2,
+            kv_heads: 1,
+            ..
+        }
+    ));
+    assert!(!plan.steps.iter().any(|s| matches!(
+        s.op,
+        crate::backend::Op::Remap { .. } | crate::backend::Op::Permute { .. }
+    )));
+    let mut session = Session::builder().commit_from_memory(&m).unwrap();
+    let q = TensorRef::from_slice([2, 2, 4], &[0.; 16]).unwrap();
+    let x = TensorRef::from_slice([2, 1, 1, 2, 2], &[1., 2., 3., 4., 5., 6., 7., 8.]).unwrap();
+    let out = session.run(inputs![q, x]).unwrap();
+    assert_eq!(
+        out[0].as_slice(),
+        [
+            2., 3., 2., 3., 2., 3., 2., 3., 6., 7., 6., 7., 6., 7., 6., 7.
+        ]
+    );
+}
+
+#[test]
+fn rejects_empty_rotation_tables_at_load_time() {
+    for shape in [[1, 0], [0, 1]] {
+        let m = encode(
+            &[("x", 1, &[1, 1, 2]), ("index", 7, &[1, 1])],
+            vec![extension(
+                "RotaryEmbedding",
+                &["x", "index", "cos", "sin"],
+                "out",
+            )],
+            vec![floats("cos", &shape, &[]), floats("sin", &shape, &[])],
+        );
+        assert!(
+            Session::builder()
+                .commit_from_memory(&m.encode_to_vec())
+                .is_err()
+        );
+    }
+}

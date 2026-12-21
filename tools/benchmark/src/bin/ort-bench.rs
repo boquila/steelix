@@ -1,8 +1,12 @@
-use ort::{ep::WebGPU, session::Session, value::TensorRef};
+use ort::{
+    ep::WebGPU,
+    session::{Session, SessionInputValue},
+    value::TensorRef,
+};
 use std::{hint::black_box, time::Instant};
-use steelix_benchmark::{Case, Result};
+use steelix_benchmark::{Case, Input, Result};
 
-// Inspect the device assigned to the graph outputs, as in BoquilaHub's GPU probe.
+// Inspect the device assigned to the graph outputs.
 fn gpu_name(session: &Session) -> Result<String> {
     use ort::{AsPointer, sys::OrtHardwareDeviceType};
     use std::{ffi::CStr, ptr};
@@ -91,51 +95,156 @@ fn arena_counters(session: &Session, gpu: bool) -> impl Fn() -> serde_json::Valu
     move || serde_json::json!({"cpu":cpu.as_ref().and_then(stats),"webgpu":webgpu.as_ref().and_then(stats)})
 }
 fn main() -> Result<()> {
-    let mut case = Case::read()?;
-    let shape = [case.batch, 3, 640, 640];
+    let (case, input) = Case::read(
+        #[cfg(msvc_heap)]
+        // SAFETY: first action on the main thread, before starting workers.
+        unsafe {
+            steelix_benchmark::heap::install()?
+        },
+    )?;
+    let mut shape = case.shape.clone();
+    let sequential = std::env::var_os("ORT_SEQUENTIAL").is_some();
+    if sequential {
+        shape[0] = 1;
+    }
+    let stride = shape.iter().product();
+    let dims = shape.as_slice();
+    match &input {
+        Input::Float(data) => benchmark(case, sequential, data.chunks_exact(stride), |x| {
+            Ok(ort::inputs![TensorRef::from_array_view((dims, x))?])
+        }),
+        Input::Tokens { ids, mask } => benchmark(
+            case,
+            sequential,
+            ids.chunks_exact(stride).zip(mask.chunks_exact(stride)),
+            |(ids, mask)| {
+                Ok(ort::inputs![
+                    TensorRef::from_array_view((dims, ids))?,
+                    TensorRef::from_array_view((dims, mask))?,
+                ])
+            },
+        ),
+    }
+}
+
+fn benchmark<'a, T: Copy, const N: usize>(
+    mut case: Case,
+    sequential: bool,
+    samples: impl Iterator<Item = T> + Clone,
+    feeds: impl Fn(T) -> Result<[SessionInputValue<'a>; N]>,
+) -> Result<()> {
+    let first = samples.clone().next().ok_or("empty input")?;
     let start = Instant::now();
     let env = ort::init().build()?;
     let mut builder = Session::builder(&env)?.with_intra_threads(case.threads)?;
     if case.gpu {
-        builder = builder
-            .with_execution_providers([WebGPU::default().build().error_on_failure()])?
-            .with_disable_cpu_fallback()?;
+        builder =
+            builder.with_execution_providers([WebGPU::default().build().error_on_failure()])?;
+        // Allow CPU fallback only for explicitly selected comparisons.
+        if std::env::var_os("ORT_ALLOW_CPU_FALLBACK").is_none() {
+            builder = builder.with_disable_cpu_fallback()?;
+        }
     }
     let mut session = builder.commit_from_file(case.dir.join("model.onnx"))?;
+    if N == 2
+        && session
+            .inputs()
+            .iter()
+            .map(|input| input.name())
+            .ne(["input_ids", "attention_mask"])
+    {
+        return Err("expected input_ids followed by attention_mask".into());
+    }
     let load_ns = start.elapsed().as_nanos();
     #[cfg(feature = "allocations")]
     let counters = arena_counters(&session, case.gpu);
     #[cfg(not(feature = "allocations"))]
     let counters = || serde_json::Value::Null;
+    // A fixed single-sample model can serve a batch by reusing the
+    // session for each sample. Choose the workload outside the timed loop.
+    let measurement = if sequential {
+        case.measure(
+            start,
+            load_ns,
+            || {
+                for sample in samples.clone() {
+                    let out = session.run(feeds(sample)?)?;
+                    black_box(&out);
+                }
+                Ok(())
+            },
+            counters,
+        )?
+    } else {
+        case.measure(
+            start,
+            load_ns,
+            || {
+                let out = session.run(feeds(first)?)?;
+                black_box(&out);
+                Ok(())
+            },
+            counters,
+        )?
+    };
     let device = if case.gpu {
         gpu_name(&session)?
     } else {
         "CPU".to_string()
     };
-    case.measure(
-        &device,
-        start,
-        load_ns,
-        |input| {
-            let tensor = TensorRef::from_array_view((shape, input))?;
-            let out = session.run(ort::inputs![tensor])?;
-            black_box(out[0].try_extract_tensor::<f32>()?);
-            black_box(out[1].try_extract_tensor::<f32>()?);
-            Ok(())
-        },
-        counters,
-    )?;
+    measurement.print(&device);
     eprintln!("{}", ort::info());
     if std::env::var_os("SAVE_OUTPUTS").is_some() {
-        let out = session.run(ort::inputs![TensorRef::from_array_view((
-            shape,
-            case.input.as_slice()
-        ))?])?;
-        let mut metadata = Vec::new();
-        for (i, (name, t)) in out.iter().enumerate() {
-            let (shape, data) = t.try_extract_tensor::<f32>()?;
-            metadata.push(serde_json::json!([name, shape.to_vec()]));
-            case.save(i, data)?;
+        // Repeat the measured workload after all timers and counters stop.
+        // Keep every sample in order, even when ORT runs them one at a time.
+        let mut metadata: Vec<(String, Vec<i64>)> = Vec::new();
+        let mut outputs = vec![Vec::new(); session.outputs().len()];
+        for (sample, input) in samples.enumerate() {
+            let out = session.run(feeds(input)?)?;
+            for (i, (name, t)) in out.iter().enumerate() {
+                // Save labels and masks in the same float storage that Steelix
+                // exposes. Reject lossy integer conversions after timing.
+                use ort::value::TensorElementType;
+                let dims = match t.dtype().tensor_type() {
+                    Some(TensorElementType::Int64) => {
+                        let (dims, labels) = t.try_extract_tensor::<i64>()?;
+                        for &value in labels {
+                            let f = value as f32;
+                            if f as i128 != i128::from(value) {
+                                return Err(
+                                    "integer output cannot be saved losslessly as f32".into()
+                                );
+                            }
+                            outputs[i].push(f);
+                        }
+                        dims
+                    }
+                    Some(TensorElementType::Bool) => {
+                        let (dims, mask) = t.try_extract_tensor::<bool>()?;
+                        outputs[i].extend(mask.iter().map(|&v| u8::from(v) as f32));
+                        dims
+                    }
+                    _ => {
+                        let (dims, data) = t.try_extract_tensor::<f32>()?;
+                        outputs[i].extend_from_slice(data);
+                        dims
+                    }
+                };
+                if sequential && dims.first() != Some(&1) {
+                    return Err("expected one sample per sequential output".into());
+                }
+                if sample == 0 {
+                    metadata.push((name.to_owned(), dims.to_vec()));
+                } else if metadata[i].0 != name || metadata[i].1 != dims[..] {
+                    return Err("output changed between samples".into());
+                }
+            }
+        }
+        for (i, (_, dims)) in metadata.iter_mut().enumerate() {
+            if sequential {
+                dims[0] = case.shape[0].try_into()?;
+            }
+            case.save(i, &outputs[i])?;
         }
         std::fs::write(
             case.dir.join("outputs.json"),

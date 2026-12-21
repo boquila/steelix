@@ -4,31 +4,29 @@
 
 Run ONNX models in Rust on CPU or WGPU.
 
-**[Quick start](#quick-start) · [Performance](docs/performance-comparison.md) · [23 operators](docs/runtime.md#23-supported-onnx-operators)**
+**[Quick start](#quick-start) · [Performance](docs/performance-comparison.md) · [36-model case study](docs/hub.md) · [Operators](docs/runtime.md#onnx-operators)**
 
 </div>
 
-[![YOLO11n-seg speed on CPU, Steelix WGPU (Vulkan) and ONNX Runtime WebGPU](docs/assets/inference-throughput.png)](docs/performance-comparison.md)
+[![YOLO26n-seg, DINOv3, Perch v2 and EmbeddingGemma on CPU, Steelix WGPU (Vulkan HAL) and ONNX Runtime WebGPU](docs/assets/performance-overview.png)](docs/performance-comparison.md)
 
 ## Quick start
 
-With Steelix checked out next to your Rust project, run these commands from your project.
-
 ```sh
-cargo add --path ../steelix
-cargo add ndarray@0.17
+cargo add steelix --git https://github.com/boquila/steelix
 ```
 
-Try one blank image with a local YOLO11n-seg model.
+Run [YOLO11n-seg](docs/runtime.md#verify-a-model) on a blank 640 × 640 image.
 
 ```rust,no_run
-use steelix::{Session, inputs, value::TensorRef};
+use steelix::{Session, TensorRef, inputs};
 
 fn main() -> steelix::Result<()> {
     let mut session = Session::builder().commit_from_file("yolo11n-seg.onnx")?;
-    let image = ndarray::Array4::zeros((1, 3, 640, 640));
-    let input = TensorRef::from_array_view(image.view())?;
+    let pixels = vec![0.0; 3 * 640 * 640];
+    let input = TensorRef::from_slice([1, 3, 640, 640], &pixels)?;
     let outputs = session.run(inputs!["images" => input])?;
+
     println!("Detections: {:?}", outputs["output0"].shape());
     println!("Mask prototypes: {:?}", outputs["output1"].shape());
     Ok(())

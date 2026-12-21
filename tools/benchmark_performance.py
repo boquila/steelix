@@ -1,25 +1,38 @@
-"""Rebuild the FP32 YOLO11n-seg comparison using separate native executables."""
+"""Rebuild the FP32 image, audio and text comparison using separate native executables."""
 
 import argparse
 import json
 import os
-import platform
 import shutil
 import subprocess
 from datetime import UTC, datetime
 from hashlib import sha256
 from pathlib import Path
 
+import heap_counts
+from study import (
+    GEMMA,
+    GEMMA_DIR,
+    GEMMA_FILES,
+    PHOTOS,
+    THREADS,
+    host_identity,
+    ort_build,
+    verify_assets,
+    verify_gemma,
+)
+from study import MODELS as PINNED_MODELS
+
 ROOT = Path(__file__).resolve().parents[1]
 CACHE = ROOT / "target/benchmark"
 RAW = CACHE / "measurements.json"
 RUNTIMES = ("steelix", "ort")
 WARMUP = 10
-THREADS = 8
-BATCHES = (1, 4)
+BATCHES = (1, 4, 8)
 TRIALS = 3
-RUNS = 200
-ASSETS = ROOT.parent / "boquilahub/tests/assets"
+RUNS = 100
+MODELS = ("yolo26n-seg", "dinov3-vits16", "perch-v2", GEMMA)
+ASSETS = ROOT / "target/study/assets"
 
 
 def command(*args):
@@ -29,8 +42,19 @@ def command(*args):
 def build():
     suffix = ".exe" if os.name == "nt" else ""
     binaries = {}
-    for mode in ("allocations", "timing"):
-        flags = ["--features", "allocations"] if mode == "allocations" else []
+    dll = heap_counts.runtime()
+    # Leave the uninstrumented executables in place for the larger study.
+    modes = ["allocations", "timing"]
+    if dll:
+        modes.insert(0, "heap")
+        binaries["msvc", "asan"] = dll
+    else:
+        print("MSVC AddressSanitizer unavailable. Windows heap counts will be missing.")
+    for mode in modes:
+        flags = [] if mode == "timing" else ["--features", mode]
+        env = os.environ.copy()
+        if mode == "heap":
+            env["STEELIX_ASAN_LIB"] = str(heap_counts.library_dir(dll))
         subprocess.run(
             [
                 "cargo",
@@ -45,6 +69,7 @@ def build():
                 *flags,
             ],
             cwd=ROOT,
+            env=env,
             check=True,
         )
         for runtime in RUNTIMES:
@@ -58,7 +83,7 @@ def build():
 
 
 def specialize(data, batch):
-    """Only for the fixed 640px YOLO11n-seg export. Never rewrite the source."""
+    """Only for the fixed 640px YOLO26n-seg export. Never rewrite the source."""
     import onnx
 
     if batch == 1:
@@ -74,6 +99,11 @@ def specialize(data, batch):
         ):
             t.shape.dim[0].dim_value = batch
     shapes = {n.input[1] for n in graph.node if n.op_type == "Reshape"}
+    shapes.update(
+        n.input[3]
+        for n in graph.node
+        if n.op_type == "Resize" and len(n.input) > 3 and n.input[3]
+    )
     for tensor in graph.initializer:
         if tensor.name in shapes:
             shape = onnx.numpy_helper.to_array(tensor).copy()
@@ -83,56 +113,211 @@ def specialize(data, batch):
             tensor.CopyFrom(onnx.numpy_helper.from_array(shape, tensor.name))
             shapes.remove(tensor.name)
     if shapes:
-        raise ValueError(f"Expected constant reshape initializers: {shapes}")
+        raise ValueError(f"Expected constant shape initializers: {shapes}")
     onnx.checker.check_model(model, full_check=True)
     return model.SerializeToString()
 
 
-def prepare(assets):
+def samples(model, assets):
     import numpy as np
-    import onnxruntime as rt
     from PIL import Image
 
-    raw = (assets / "yolo11n-seg.bq").read_bytes()
-    if not raw.startswith(b"BQMODEL\x01"):
-        raise ValueError("Expected BoquilaHub v1 fixture")
-    pos = 12 + int.from_bytes(raw[8:12], "little")
-    data = raw[pos + 4 : pos + 4 + int.from_bytes(raw[pos : pos + 4], "little")]
-    names = ["img.jpg", "embed/2.jpg", "embed/3.jpg", "embed/4.jpg"]
-    photos = [
-        np.asarray(
-            Image.open(assets / name).convert("RGB").resize((640, 640)),
-            dtype=np.float32,
-        ).transpose(2, 0, 1)
-        / 255
-        for name in names
-    ]
-    x = np.ascontiguousarray(np.stack(photos))
+    if model == "perch-v2":
+        clips = []
+        sources = []
+        clips_per_source = {"bird.mp3": 3, "audio.mp3": 4, "combined.mp3": 1}
+        verify_assets(assets, clips_per_source)
+        for name, count in clips_per_source.items():
+            pcm = subprocess.check_output(
+                [
+                    "ffmpeg",
+                    "-v",
+                    "error",
+                    "-i",
+                    assets / name,
+                    "-ac",
+                    "1",
+                    "-ar",
+                    "32000",
+                    "-f",
+                    "f32le",
+                    "-",
+                ]
+            )
+            clips.extend(
+                np.frombuffer(pcm, dtype="<f4", count=count * 160000).reshape(
+                    count, 160000
+                )
+            )
+            sources.extend(f"{name} @ {i * 5}s" for i in range(count))
+        return np.stack(clips), sources
+    verify_assets(assets, PHOTOS)
+    names = list(PHOTOS)
+    side = 224 if model == "dinov3-vits16" else 640
+    photos = []
+    for name in names:
+        with Image.open(assets / name) as image:
+            photo = (
+                np.asarray(
+                    image.convert("RGB").resize((side, side), Image.Resampling.BICUBIC),
+                    dtype=np.float32,
+                )
+                / 255
+            )
+        if model == "dinov3-vits16":
+            photo = (
+                photo - np.array([0.485, 0.456, 0.406], dtype=np.float32)
+            ) / np.array([0.229, 0.224, 0.225], dtype=np.float32)
+        photos.append(photo.transpose(2, 0, 1))
+    # Preserve the original four inputs and use flipped views for batch 8.
+    photos.extend([photo[:, :, ::-1] for photo in photos])
+    names.extend([f"{name} (horizontal flip)" for name in names])
+    return np.ascontiguousarray(np.stack(photos)), names
+
+
+def prepare_text(path):
+    import onnxruntime as rt
+    from text_inputs import text_inputs
+
+    verify_gemma(path)
+    ids, mask, names = text_inputs(path, max(BATCHES))
     opts = rt.SessionOptions()
     opts.intra_op_num_threads = THREADS
-    ref = rt.InferenceSession(data, opts, providers=["CPUExecutionProvider"])
-    # Check every batch against independent predictions from the original graph.
-    expected = [ref.run(None, {"images": photo[None]}) for photo in x]
-    sources = {}
+    ref = rt.InferenceSession(
+        str(path / "model.onnx"), opts, providers=["CPUExecutionProvider"]
+    )
+    if [v.name for v in ref.get_inputs()] != ["input_ids", "attention_mask"]:
+        raise ValueError("Unexpected text input names or order")
+    sources, expected = {}, {}
     for batch in BATCHES:
         folder = CACHE / str(batch)
         folder.mkdir(exist_ok=True, parents=True)
-        model = specialize(data, batch)
-        (folder / "model.onnx").write_bytes(model)
-        x[:batch].tofile(folder / "input.bin")
+        shutil.copyfile(path / "model.onnx", folder / "model.onnx")
+        weights = folder / "model.onnx_data"
+        weights.unlink(missing_ok=True)
+        try:
+            weights.hardlink_to(path / weights.name)
+        except OSError:
+            shutil.copyfile(path / weights.name, weights)
+        (folder / "input.bin").unlink(missing_ok=True)
+        x, m = ids[:batch], mask[:batch]
+        (folder / "input-shape.json").write_text(json.dumps(list(x.shape)))
+        x.tofile(folder / "input-ids.bin")
+        m.tofile(folder / "attention-mask.bin")
+        expected[batch] = ref.run(None, {"input_ids": x, "attention_mask": m})
         sources[batch] = {
-            "model_sha256": sha256(model).hexdigest(),
-            "input_sha256": sha256(x[:batch].tobytes()).hexdigest(),
-            "photos": names[:batch],
+            "model_sha256": GEMMA_FILES["model.onnx"]["sha256"],
+            "external_sha256": GEMMA_FILES[weights.name]["sha256"],
+            "tokenizer_sha256": GEMMA_FILES["tokenizer.json"]["sha256"],
+            "input_sha256": sha256(x.tobytes() + m.tobytes()).hexdigest(),
+            "samples": names[:batch],
+            "shape": list(x.shape),
+            "inputs": ["input_ids", "attention_mask"],
+            "tokens_per_passage": m.sum(axis=1).tolist(),
+            "dtype": "int64",
         }
     return sources, expected, [out.name for out in ref.get_outputs()]
 
 
-def launch(binary, batch, backend, mode, runs, save=False):
+def export_signature(blob):
+    """Keep operator definitions, initializers, types and IR semantics in the pin."""
+    import onnx
+
+    model = onnx.load_from_string(blob)
+    # Definitions outside GraphProto could change execution under the same
+    # graph digest. This export only carries descriptive metadata alongside it.
+    descriptive = {
+        "producer_name",
+        "producer_version",
+        "domain",
+        "model_version",
+        "doc_string",
+        "metadata_props",
+    }
+    if (
+        {f.name for f, _ in model.ListFields()}
+        - descriptive
+        - {"graph", "ir_version", "opset_import"}
+    ):
+        raise ValueError("Unexpected ONNX model definitions outside GraphProto")
+    return {
+        "graph_sha256": sha256(
+            model.graph.SerializeToString(deterministic=True)
+        ).hexdigest(),
+        "ir_version": model.ir_version,
+        "opsets": sorted([o.domain, o.version] for o in model.opset_import),
+    }
+
+
+def prepare(model, args):
+    if model == GEMMA:
+        return prepare_text(args.text)
+
+    path = args.yolo if model == "yolo26n-seg" else args.models / f"{model}.onnx"
+    data = path.read_bytes()
+    if (
+        model != "yolo26n-seg"
+        and sha256(data).hexdigest() != PINNED_MODELS[model]["sha256"]
+    ):
+        raise ValueError(f"{path.name} differs from study.json")
+    x, names = samples(model, args.assets)
+    import onnxruntime as rt
+
+    opts = rt.SessionOptions()
+    opts.intra_op_num_threads = THREADS
+    ref = rt.InferenceSession(data, opts, providers=["CPUExecutionProvider"])
+    import numpy as np
+
+    single = [ref.run(None, {ref.get_inputs()[0].name: sample[None]}) for sample in x]
+    expected = {
+        b: [np.concatenate(parts) for parts in zip(*single[:b])] for b in BATCHES
+    }
+    sources = {}
+    for batch in BATCHES:
+        folder = CACHE / str(batch)
+        folder.mkdir(exist_ok=True, parents=True)
+        graph = specialize(data, batch) if model == "yolo26n-seg" else data
+        (folder / "model.onnx").write_bytes(graph)
+        (folder / "input-shape.json").write_text(json.dumps(list(x[:batch].shape)))
+        for filename in ("input-ids.bin", "attention-mask.bin", "model.onnx_data"):
+            (folder / filename).unlink(missing_ok=True)
+        x[:batch].tofile(folder / "input.bin")
+        sources[batch] = {
+            "model_sha256": sha256(graph).hexdigest(),
+            "input_sha256": sha256(x[:batch].tobytes()).hexdigest(),
+            "samples": names[:batch],
+            "shape": list(x[:batch].shape),
+        }
+        if model == "yolo26n-seg":
+            sources[batch].update(export_signature(graph))
+    return sources, expected, [out.name for out in ref.get_outputs()]
+
+
+def launch(model, binary, batch, backend, mode, runs, save=False, *, asan=None):
     env = os.environ.copy()
+    if asan:
+        env["PATH"] = str(asan.parent) + os.pathsep + env["PATH"]
+        # The heap pass counts requests. Stack traces would dominate its cost.
+        env["ASAN_OPTIONS"] = "malloc_context_size=1"
+        env.pop("ASAN_WIN_CONTINUE_ON_INTERCEPTION_FAILURE", None)
+    # Isolate test shader caches from a full desktop driver cache. Both
+    # runners inherit this path, including the accuracy pass that primes it.
+    shader_cache = CACHE / "shader-cache"
+    shader_cache.mkdir(exist_ok=True, parents=True)
+    env["__GL_SHADER_DISK_CACHE_PATH"] = str(shader_cache)
     env.pop("SAVE_OUTPUTS", None)
+    env.pop("ORT_ALLOW_CPU_FALLBACK", None)
+    env.pop("ORT_SEQUENTIAL", None)
+    env["BENCH_WARMUP"] = str(1 if save else WARMUP)
+    if (
+        model in ("dinov3-vits16", GEMMA)
+        and backend == "wgpu"
+        and binary.name.startswith("ort-")
+    ):
+        env["ORT_ALLOW_CPU_FALLBACK"] = "1"
     if save:
         env["SAVE_OUTPUTS"] = "1"
+        (CACHE / str(batch) / "outputs.json").unlink(missing_ok=True)
     result = subprocess.run(
         [binary, CACHE / str(batch), backend, str(THREADS), str(runs), mode],
         cwd=ROOT,
@@ -144,9 +329,45 @@ def launch(binary, batch, backend, mode, runs, save=False):
     if result.returncode:
         raise RuntimeError(f"{result.args}: {result.stderr}")
     info = json.loads(result.stdout)
-    if len(info["latency_ns"]) != runs:
+    times = info["latency_ns"]
+    if (
+        len(times) != runs
+        or any(t <= 0 for t in times)
+        or info["elapsed_ns"] < sum(times)
+    ):
         raise ValueError("Incomplete trial")
-    return info, result.stderr.strip()
+    info["cpu_fallback_allowed"] = "ORT_ALLOW_CPU_FALLBACK" in env
+    if (
+        binary.name.startswith("steelix-")
+        and f"execution_batch={batch}" not in result.stderr.splitlines()
+    ):
+        raise ValueError("Expected native batch execution")
+    return info, ort_build(result.stderr) if binary.name.startswith("ort-") else None
+
+
+def vector_errors(actual, reference):
+    """Apply the FP32 allowance to each vector, including padding positions."""
+    import numpy as np
+
+    x = actual.astype(np.float64)
+    y = reference.astype(np.float64)
+
+    def rms(a):
+        return np.sqrt(np.mean(a * a, axis=-1))
+
+    errors = rms(x - y)
+    allowance = 1e-4 + 1e-4 * rms(y)
+    norm = np.linalg.norm(x, axis=-1) * np.linalg.norm(y, axis=-1)
+    if np.any(norm == 0):
+        raise ValueError("Unexpected empty embedding")
+    similarity = np.sum(x * y, axis=-1) / norm
+    return {
+        "vectors": int(errors.size),
+        "outside_vector_tolerance": int(np.count_nonzero(errors > allowance)),
+        "max_vector_rms_error": float(errors.max()),
+        "max_vector_error_fraction": float((errors / allowance).max()),
+        "min_cosine": float(np.clip(similarity.min(), -1.0, 1.0)),
+    }
 
 
 def check(batch, expected, names):
@@ -156,8 +377,7 @@ def check(batch, expected, names):
     outputs = json.loads((CACHE / str(batch) / "outputs.json").read_bytes())
     if [name for name, _ in outputs] != names:
         raise ValueError(f"Unexpected output order or names: {outputs}")
-    for i, parts in enumerate(zip(*expected[:batch])):
-        reference = np.concatenate(parts)
+    for i, reference in enumerate(expected[batch]):
         name, shape = outputs[i]
         if shape != list(reference.shape):
             raise ValueError(
@@ -166,6 +386,8 @@ def check(batch, expected, names):
         actual = np.fromfile(CACHE / str(batch) / f"out{i}.bin", dtype="<f4").reshape(
             shape
         )
+        if not np.isfinite(actual).all() or not np.isfinite(reference).all():
+            raise ValueError(f"Non-finite output for {name}")
         errors = np.abs(actual - reference)
         bad = int((~np.isclose(actual, reference, rtol=1e-4, atol=1e-4)).sum())
         checks.append(
@@ -175,38 +397,38 @@ def check(batch, expected, names):
                 "max_abs": float(errors.max()),
                 "mean_abs": float(errors.mean()),
                 "outside_tolerance": bad,
+                **(
+                    vector_errors(actual, reference)
+                    if name in ("last_hidden_state", "sentence_embedding")
+                    and names == ["last_hidden_state", "sentence_embedding"]
+                    else {}
+                ),
             }
         )
     return checks
 
 
-def measure(assets):
+def measure(model, args, binaries):
     import numpy as np
-    import onnx
-    import onnxruntime as rt
     import PIL
+    from performance_gate import valid_outputs, validate_inputs
 
-    binaries = build()
-    sources, expected, names = prepare(assets)
-    cpu = platform.processor()
-    if os.name == "nt":
-        import winreg
+    import onnx
 
-        with winreg.OpenKey(
-            winreg.HKEY_LOCAL_MACHINE, r"HARDWARE\DESCRIPTION\System\CentralProcessor\0"
-        ) as key:
-            cpu = winreg.QueryValueEx(key, "ProcessorNameString")[0].strip()
+    sources, expected, names = prepare(model, args)
+    methods = validate_inputs(model, {str(b): v for b, v in sources.items()})
+    host = host_identity(CACHE / "release")
     data = {
-        "schema": "steelix-inference-comparison-v1",
+        "model": model,
         "created_utc": datetime.now(UTC).isoformat(),
         "revision": command("git", "rev-parse", "HEAD"),
         "host": {
-            "platform": platform.platform(),
-            "cpu": cpu,
+            **host,
             "rust": command("rustc", "-V"),
         },
         "inputs": sources,
-        "reference": rt.__version__,
+        "graph_validation": methods,
+        "reference": host["reference"],
         "onnx": onnx.__version__,
         "numpy": np.__version__,
         "pillow": PIL.__version__,
@@ -217,7 +439,6 @@ def measure(assets):
             "threads": THREADS,
             "batch_sizes": BATCHES,
             "precision": "FP32",
-            "input_px": 640,
             "percentile": "nearest rank within trial, then median across trials",
         },
         "binaries": {
@@ -231,24 +452,47 @@ def measure(assets):
         for backend in ("cpu", "wgpu"):
             for runtime in RUNTIMES:
                 info, version = launch(
-                    binaries[runtime, "timing"], batch, backend, "timing", 1, True
+                    model,
+                    binaries[runtime, "timing"],
+                    batch,
+                    backend,
+                    "timing",
+                    1,
+                    True,
                 )
-                if runtime == "ort":
-                    data["ort_build"] = version
-                if backend == "wgpu":
-                    data["host"][runtime + "_gpu"] = info["device"]
+                if (
+                    runtime == "ort"
+                    and data.setdefault("ort_build", version) != version
+                ):
+                    raise ValueError("ORT build changed during the comparison")
+                if (
+                    backend == "wgpu"
+                    and data["host"].setdefault(runtime + "_gpu", info["device"])
+                    != info["device"]
+                ):
+                    raise ValueError("Selected GPU changed during the comparison")
                 checks = check(batch, expected, names)
-                print("Reference", batch, backend, runtime, checks, flush=True)
+                print(
+                    model,
+                    batch,
+                    backend,
+                    runtime,
+                    [(c["name"], c["max_abs"], c["outside_tolerance"]) for c in checks],
+                    flush=True,
+                )
                 data["checks"].append(
                     {
                         "batch": batch,
                         "backend": backend,
                         "runtime": runtime,
+                        "cpu_fallback_allowed": info["cpu_fallback_allowed"],
                         "outputs": checks,
                     }
                 )
-                if any(c["outside_tolerance"] for c in checks):
-                    raise ValueError("Reference check failed")
+                if not valid_outputs(model, batch, checks):
+                    raise ValueError(f"{model} reference check failed")
+    if args.probe:
+        return data
     del expected
     for batch in BATCHES:
         for backend in ("cpu", "wgpu"):
@@ -260,15 +504,49 @@ def measure(assets):
                 order = RUNTIMES if trial % 2 == 0 else reversed(RUNTIMES)
                 for runtime in order:
                     build_mode = "allocations" if mode == "allocations" else "timing"
-                    record, _ = launch(
-                        binaries[runtime, build_mode], batch, backend, mode, runs
+                    record, version = launch(
+                        model, binaries[runtime, build_mode], batch, backend, mode, runs
                     )
+                    if runtime == "ort" and data["ort_build"] != version:
+                        raise ValueError("ORT build changed during the comparison")
                     if (
                         backend == "wgpu"
                         and record["device"] != data["host"][runtime + "_gpu"]
                     ):
                         raise ValueError("Selected GPU changed during the comparison")
+                    if mode == "allocations" and ("msvc", "asan") in binaries:
+                        # Keep Rust and provider pool counts from the regular build.
+                        # ASan uses a different heap and is run in its own process.
+                        sample, build_id = launch(
+                            model,
+                            binaries[runtime, "heap"],
+                            batch,
+                            backend,
+                            mode,
+                            runs,
+                            asan=binaries["msvc", "asan"],
+                        )
+                        if (
+                            build_id != version
+                            or sample["device"] != record["device"]
+                            or sample["cpu_fallback_allowed"]
+                            != record["cpu_fallback_allowed"]
+                        ):
+                            raise ValueError(
+                                "Windows heap pass changed provider or device"
+                            )
+                        counts = sample["allocation_counters"]["heap"]
+                        # Windows may resolve a DLL from the executable directory
+                        # before searching PATH. Publish only the hash, never a user path.
+                        dll = Path(counts.pop("module"))
+                        counts["runtime_sha256"] = sha256(dll.read_bytes()).hexdigest()
+                        if counts["runtime_sha256"] != data["binaries"]["msvc-asan"]:
+                            raise ValueError("Unexpected ASan library loaded")
+                        counts["collector"] = heap_counts.COLLECTOR
+                        heap_counts.counts(counts, runs)
+                        record["allocation_counters"]["heap"] = counts
                     record.update(
+                        model=model,
                         runtime=runtime,
                         backend=backend,
                         batch=batch,
@@ -277,6 +555,7 @@ def measure(assets):
                     )
                     data["trials"].append(record)
                     print(
+                        model,
                         batch,
                         backend,
                         runtime,
@@ -284,18 +563,34 @@ def measure(assets):
                         round(record["elapsed_ns"] / runs / 1e6, 3),
                         flush=True,
                     )
-                    RAW.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+                    (CACHE / f"{model}.json").write_text(
+                        json.dumps(data, indent=2) + "\n", encoding="utf-8"
+                    )
     return data
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--assets", type=Path, default=ASSETS)
+    parser.add_argument("--text", type=Path, default=GEMMA_DIR)
     parser.add_argument("--render", type=Path, help="regenerate from a saved JSON run")
-    args = parser.parse_args()
-    result = (
-        json.loads(args.render.read_bytes()) if args.render else measure(args.assets)
+    parser.add_argument("--models", type=Path, default=ROOT / "target/study/models")
+    parser.add_argument(
+        "--yolo", type=Path, default=ROOT / "target/suite/yolo26n-seg.onnx"
     )
+    parser.add_argument("--probe", action="store_true", help="only compare outputs")
+    args = parser.parse_args()
+    if args.render:
+        result = json.loads(args.render.read_bytes())
+    else:
+        binaries = build()
+        result = {
+            "schema": "steelix-inference-comparison-v2",
+            "models": [measure(model, args, binaries) for model in MODELS],
+        }
+        if args.probe:
+            raise SystemExit(0)
+        RAW.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
     from performance_report import publish
 
     publish(result, ROOT / "docs")

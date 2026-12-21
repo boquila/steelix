@@ -1,4 +1,5 @@
 #![doc = include_str!("../README.md")]
+mod arena;
 pub mod backend;
 pub mod cpu;
 #[cfg(feature = "wgpu")]
@@ -9,6 +10,7 @@ pub mod session;
 pub mod value;
 pub use anyhow::{Error, Result};
 pub use session::Session;
+pub use value::{Tensor, TensorRef};
 
 #[macro_export]
 macro_rules! inputs {
@@ -17,6 +19,12 @@ macro_rules! inputs {
     };
     ($input:expr $(,)?) => {
         (None, $input)
+    };
+    ($($name:expr => $input:expr),+ $(,)?) => {
+        [$( (Some(::core::convert::AsRef::<str>::as_ref(&$name)), $input) ),+]
+    };
+    ($($input:expr),+ $(,)?) => {
+        [$( (None, $input) ),+]
     };
 }
 

@@ -1,5 +1,7 @@
 //! Wire-compatible subset of ONNX's onnx.proto. Prost skips unknown fields.
 use prost::Message;
+mod initializer;
+pub use initializer::Initializer;
 
 #[derive(Clone, Message)]
 pub struct Model {
@@ -20,7 +22,7 @@ pub struct Graph {
     #[prost(message, repeated, tag = "1")]
     pub nodes: Vec<Node>,
     #[prost(message, repeated, tag = "5")]
-    pub initializers: Vec<Tensor>,
+    pub initializers: Vec<Initializer>,
     #[prost(message, repeated, tag = "11")]
     pub inputs: Vec<Value>,
     #[prost(message, repeated, tag = "12")]
@@ -53,6 +55,8 @@ pub struct Attr {
     pub s: Vec<u8>,
     #[prost(message, optional, tag = "5")]
     pub t: Option<Tensor>,
+    #[prost(message, optional, tag = "6")]
+    pub g: Option<Graph>,
     #[prost(int64, repeated, tag = "8")]
     pub ints: Vec<i64>,
 }
@@ -68,8 +72,19 @@ pub struct Tensor {
     pub ints: Vec<i64>,
     #[prost(string, tag = "8")]
     pub name: String,
-    #[prost(bytes, tag = "9")]
-    pub raw: Vec<u8>,
+    #[prost(bytes = "bytes", tag = "9")]
+    pub raw: prost::bytes::Bytes,
+    #[prost(message, repeated, tag = "13")]
+    pub external: Vec<StringEntry>,
+    #[prost(int32, tag = "14")]
+    pub location: i32,
+}
+#[derive(Clone, Message)]
+pub struct StringEntry {
+    #[prost(string, tag = "1")]
+    pub key: String,
+    #[prost(string, tag = "2")]
+    pub value: String,
 }
 #[derive(Clone, Message)]
 pub struct Value {

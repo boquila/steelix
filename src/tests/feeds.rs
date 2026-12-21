@@ -1,0 +1,453 @@
+use super::*;
+use std::{fs, path::PathBuf};
+
+pub(super) fn graph(feeds: &[(&str, i32, &[i64])], nodes: Vec<Node>) -> Vec<u8> {
+    let inputs = feeds
+        .iter()
+        .map(|&(name, elem, shape)| Value {
+            name: name.into(),
+            ty: Some(Type {
+                tensor: Some(TensorType {
+                    elem,
+                    shape: Some(Shape {
+                        dims: shape
+                            .iter()
+                            .map(|&n| Dim {
+                                value: (n > 0).then_some(n),
+                            })
+                            .collect(),
+                    }),
+                }),
+            }),
+        })
+        .collect();
+    Model {
+        graph: Some(Graph {
+            nodes,
+            inputs,
+            outputs: vec![Value {
+                name: "out".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }),
+        opsets: vec![Opset {
+            version: 19,
+            ..Default::default()
+        }],
+    }
+    .encode_to_vec()
+}
+
+fn cast(input: &str, output: &str) -> Node {
+    let mut op = node("Cast", &[input], &[output]);
+    op.attrs.push(Attr {
+        name: "to".into(),
+        i: 1,
+        ..Default::default()
+    });
+    op
+}
+
+fn difference() -> Vec<u8> {
+    graph(
+        &[("left", 7, &[-1, 2]), ("right", 7, &[-1, 2])],
+        vec![
+            node("Sub", &["left", "right"], &["delta"]),
+            cast("delta", "out"),
+        ],
+    )
+}
+
+#[test]
+fn dynamic_feeds_reorder_by_name_and_reuse_output_storage() {
+    let bytes = difference();
+    assert!(
+        Session::builder()
+            .with_input_shape([2, 2])
+            .commit_from_memory(&bytes)
+            .is_err()
+    );
+    for shapes in [
+        [("right", [2, 2]), ("unknown", [2, 2])],
+        [("left", [2, 2]), ("right", [2, 1])],
+        [("left", [2, 2]), ("right", [0, 2])],
+    ] {
+        assert!(
+            Session::builder()
+                .with_input_shape([2, 2])
+                .with_input_shapes(shapes)
+                .commit_from_memory(&bytes)
+                .is_err()
+        );
+    }
+
+    let mut session = Session::builder()
+        .with_input_shapes([("right", [2, 2]), ("left", [2, 2])])
+        .commit_from_memory(&bytes)
+        .unwrap();
+    assert_eq!(session.inputs()[0].name(), "left");
+    assert_eq!(session.inputs()[1].name(), "right");
+    assert!(
+        session
+            .inputs()
+            .iter()
+            .all(|v| v.is_i64() && v.shape() == [2, 2])
+    );
+    assert_eq!(session.execution_batch_size(), 2);
+    let a = array![[9i64, 4], [0, -1]];
+    let b = [2, 0, 3, -7];
+    assert!(TensorRef::from_i64_array_view(a.t()).is_err());
+    let left = || TensorRef::from_i64_array_view(a.view()).unwrap();
+    let right = || TensorRef::from_i64_slice([2, 2], &b).unwrap();
+    assert!(matches!(left().data, crate::value::InputData::Int64(v) if v.as_ptr()==a.as_ptr()));
+    let output = session
+        .run(inputs!["right"=>right(),"left"=>left()])
+        .unwrap();
+    assert_eq!(output["out"].shape(), [2, 2]);
+    assert_eq!(output["out"].as_slice(), [7., 4., -3., 6.]);
+    let ptr = output[0].as_slice().as_ptr();
+    let output = session.run(inputs![right(), left()]).unwrap();
+    assert_eq!(output[0].as_slice(), [-7., -4., 3., -6.]);
+    assert_eq!(output[0].as_slice().as_ptr(), ptr);
+}
+
+#[test]
+fn rejects_bad_feeds_without_leaving_stale_values() {
+    let mut session = Session::builder()
+        .with_batch_size(2)
+        .commit_from_memory(&difference())
+        .unwrap();
+    let ids = || TensorRef::from_i64_slice([2, 2], &[2, 3, 4, 5]).unwrap();
+    let floats = || TensorRef::from_slice([2, 2], &[1.; 4]).unwrap();
+    let wrong_shape = || TensorRef::from_i64_slice([1, 4], &[0; 4]).unwrap();
+    assert!(session.run(inputs![ids()]).is_err());
+    assert!(session.run(inputs![ids(), ids(), ids()]).is_err());
+    assert!(session.run(inputs!["left"=>ids(),"left"=>ids()]).is_err());
+    assert!(session.run(inputs!["left"=>ids(),"other"=>ids()]).is_err());
+    assert!(session.run([(Some("left"), ids()), (None, ids())]).is_err());
+    assert!(session.run(inputs![ids(), floats()]).is_err());
+    assert!(session.run(inputs![ids(), wrong_shape()]).is_err());
+    for lossy in [16_777_217, -16_777_217, i64::MAX] {
+        let values = [8, 7, 6, lossy];
+        let bad = TensorRef::from_i64_slice([2, 2], &values).unwrap();
+        assert!(session.run(inputs![ids(), bad]).is_err());
+    }
+    let zeros = TensorRef::from_i64_slice([2, 2], &[0; 4]).unwrap();
+    assert_eq!(
+        session.run(inputs![zeros, ids()]).unwrap()[0].as_slice(),
+        [-2., -3., -4., -5.]
+    );
+}
+
+#[test]
+fn single_int64_input_uses_exact_round_trip_not_a_magnitude_limit() {
+    let bytes = graph(&[("ids", 7, &[2])], vec![cast("ids", "out")]);
+    let mut session = Session::builder().commit_from_memory(&bytes).unwrap();
+    let ids = TensorRef::from_i64_slice([2], &[16_777_218, i64::MIN]).unwrap();
+    assert_eq!(
+        session.run(inputs!["ids"=>ids]).unwrap()[0].as_slice(),
+        [16_777_218., i64::MIN as f32]
+    );
+    let lossy = TensorRef::from_i64_slice([2], &[0, i64::MAX]).unwrap();
+    assert!(session.run(inputs![lossy]).is_err());
+}
+
+#[test]
+fn integer_and_float_feeds_can_have_different_lengths() {
+    let bytes = graph(
+        &[("ids", 7, &[-1, 2]), ("scale", 1, &[-1, 1])],
+        vec![
+            cast("ids", "values"),
+            node("Mul", &["values", "scale"], &["out"]),
+        ],
+    );
+    let mut session = Session::builder()
+        .with_input_shape([2, 2])
+        .with_input_shapes([("scale", [2, 1])])
+        .commit_from_memory(&bytes)
+        .unwrap();
+    assert!(session.inputs()[0].is_i64());
+    assert!(!session.inputs()[1].is_i64());
+    let ids = || TensorRef::from_i64_slice([2, 2], &[1, 2, 3, 4]).unwrap();
+    let wrong = TensorRef::from_i64_slice([2, 1], &[2, 3]).unwrap();
+    assert!(session.run(inputs![ids(), wrong]).is_err());
+    let scale = TensorRef::from_slice([2, 1], &[0.5, -2.]).unwrap();
+    assert_eq!(
+        session.run(inputs!["scale"=>scale,"ids"=>ids()]).unwrap()[0].as_slice(),
+        [0.5, 1., -6., -8.]
+    );
+}
+
+fn external_graph(location: &str, offset: u64) -> Vec<u8> {
+    let field = |key: &str, value: &str| StringEntry {
+        key: key.into(),
+        value: value.into(),
+    };
+    let weight = |name: &str, dtype, start: u64, length: Option<&str>| {
+        let mut external = vec![
+            field("location", location),
+            field("offset", &start.to_string()),
+        ];
+        if let Some(length) = length {
+            external.push(field("length", length));
+        }
+        Tensor {
+            name: name.into(),
+            dtype,
+            dims: vec![2],
+            location: 1,
+            external,
+            ..Default::default()
+        }
+    };
+    model(
+        &[2],
+        vec![
+            node("Add", &["x", "bias"], &["sum"]),
+            node("Gather", &["sum", "indices"], &["out"]),
+        ],
+        vec![
+            weight("bias", 1, offset, Some("8")),
+            weight("indices", 7, 11, None),
+        ],
+        &["out"],
+    )
+}
+
+struct Fixture(PathBuf);
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn external_initializers_share_a_bounded_model_relative_file() {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!("steelix-weights-{}-{stamp}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    let fixture = Fixture(root);
+    let directory = fixture.0.join("model");
+    fs::create_dir(&directory).unwrap();
+    let path = directory.join("net.onnx");
+    let weights = directory.join("weights.bin");
+    // Unaligned FP32 data followed by INT64 indices extending to EOF.
+    let mut data = vec![0xaa, 0xbb, 0xcc];
+    data.extend([1.5f32, -4.].into_iter().flat_map(f32::to_le_bytes));
+    data.extend([1i64, 0].into_iter().flat_map(i64::to_le_bytes));
+    fs::write(&weights, &data).unwrap();
+    fs::write(fixture.0.join("weights.bin"), &data).unwrap();
+    let bytes = external_graph("weights.bin", 3);
+    let error = Session::builder().commit_from_memory(&bytes).err().unwrap();
+    assert!(format!("{error:#}").contains("commit_from_file"));
+    let open = |bytes: &[u8]| {
+        fs::write(&path, bytes).unwrap();
+        Session::builder().commit_from_file(&path)
+    };
+    let mut session = open(&bytes).unwrap();
+    let x = TensorRef::from_slice([2], &[2., 9.]).unwrap();
+    assert_eq!(
+        session.run(inputs![x]).unwrap()["out"].as_slice(),
+        [5., 3.5]
+    );
+    assert!(open(&external_graph("../weights.bin", 3)).is_err());
+    assert!(open(&external_graph(weights.to_str().unwrap(), 3)).is_err());
+    assert!(open(&external_graph("weights.bin", u64::MAX)).is_err());
+    fs::write(&weights, &data[..data.len() - 1]).unwrap();
+    assert!(open(&bytes).is_err());
+}
+
+#[test]
+fn external_input_gather_validates_rows_and_recovers_after_errors() {
+    let path = std::env::temp_dir().join(format!("steelix-table-{}", std::process::id()));
+    fs::create_dir(&path).unwrap();
+    let fixture = Fixture(path);
+    let bytes = graph(
+        &[("idx", 7, &[1, 3])],
+        vec![node("Gather", &["table", "idx"], &["out"])],
+    );
+    let mut m = Model::decode(&*bytes).unwrap();
+    let mut t = floats("table", &[3, 2], &[]);
+    t.location = 1;
+    t.external = vec![
+        StringEntry {
+            key: "location".into(),
+            value: "data.bin".into(),
+        },
+        StringEntry {
+            key: "offset".into(),
+            value: "3".into(),
+        },
+    ];
+    m.graph.as_mut().unwrap().initializers.push(t.into());
+    let mut data = vec![1, 2, 3];
+    data.extend(
+        [1f32, 2., 3., 4., 5., 6.]
+            .into_iter()
+            .flat_map(f32::to_le_bytes),
+    );
+    fs::write(fixture.0.join("data.bin"), data).unwrap();
+    let file = fixture.0.join("graph.onnx");
+    fs::write(&file, m.encode_to_vec()).unwrap();
+    let mut session = Session::builder().commit_from_file(&file).unwrap();
+    for invalid in [3, -4] {
+        let ids = [1, invalid, 0];
+        let input = TensorRef::from_i64_slice([1, 3], &ids).unwrap();
+        assert!(session.run(inputs![input]).is_err());
+    }
+    let input = TensorRef::from_i64_slice([1, 3], &[-1, 0, 1]).unwrap();
+    let out = session.run(inputs![input]).unwrap();
+    assert_eq!(out["out"].shape(), [1, 3, 2]);
+    assert_eq!(out["out"].as_slice(), [5., 6., 1., 2., 3., 4.]);
+}
+
+#[test]
+fn initialized_indices_are_constants_even_when_listed_as_inputs() {
+    let root = std::env::temp_dir().join(format!("steelix-indices-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    let fixture = Fixture(root);
+    let bytes = graph(
+        &[("idx", 7, &[1]), ("x", 1, &[1, 2])],
+        vec![
+            node("Gather", &["table", "idx"], &["selected"]),
+            node("Add", &["x", "selected"], &["out"]),
+        ],
+    );
+    let mut m = Model::decode(&*bytes).unwrap();
+    let mut t = floats("table", &[3, 2], &[]);
+    t.location = 1;
+    t.external.push(StringEntry {
+        key: "location".into(),
+        value: "data.bin".into(),
+    });
+    m.graph.as_mut().unwrap().initializers = vec![t.into(), integers("idx", &[1]).into()];
+    fs::write(
+        fixture.0.join("data.bin"),
+        [1f32, 2., 3., 4., 5., 6.]
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect::<Vec<_>>(),
+    )
+    .unwrap();
+    let file = fixture.0.join("graph.onnx");
+    fs::write(&file, m.encode_to_vec()).unwrap();
+    let mut session = Session::builder().commit_from_file(&file).unwrap();
+    assert_eq!(session.inputs().len(), 1);
+    let x = TensorRef::from_slice([1, 2], &[10., 20.]).unwrap();
+    let out = session.run(inputs![x]).unwrap();
+    assert_eq!(out[0].as_slice(), [13., 24.]);
+}
+
+#[test]
+fn rejects_out_of_range_index_feeds_before_dispatch() {
+    for op in ["Gather", "GatherElements"] {
+        let bytes = graph(
+            &[("idx", 7, &[1, 2])],
+            vec![node(op, &["table", "idx"], &["out"])],
+        );
+        let mut m = Model::decode(&*bytes).unwrap();
+        m.graph
+            .as_mut()
+            .unwrap()
+            .initializers
+            .push(floats("table", &[3, 2], &[1., 2., 3., 4., 5., 6.]).into());
+        let mut s = Session::builder()
+            .commit_from_memory(&m.encode_to_vec())
+            .unwrap();
+        for bad in [3, -4] {
+            let ids = [bad, 0];
+            assert!(
+                s.run(inputs![TensorRef::from_i64_slice([1, 2], &ids).unwrap()])
+                    .is_err()
+            );
+        }
+        assert!(
+            s.run(inputs![
+                TensorRef::from_i64_slice([1, 2], &[-3, 2]).unwrap()
+            ])
+            .is_ok()
+        );
+    }
+}
+
+#[test]
+fn rejects_lossy_integer_prefixes() {
+    let bytes = graph(
+        &[("x", 7, &[3])],
+        vec![node("CumSum", &["x", "axis"], &["out"])],
+    );
+    let mut m = Model::decode(&*bytes).unwrap();
+    let mut a = integers("axis", &[0]);
+    a.dims.clear();
+    m.graph.as_mut().unwrap().initializers.push(a.into());
+    let mut s = Session::builder()
+        .commit_from_memory(&m.encode_to_vec())
+        .unwrap();
+    let values = [16777216, 1, -16777216];
+    assert!(
+        s.run(inputs![TensorRef::from_i64_slice([3], &values).unwrap()])
+            .is_err()
+    );
+}
+
+#[test]
+fn owned_inputs_move_the_vector_and_can_be_borrowed_again() -> crate::Result<()> {
+    use crate::value::Tensor;
+    let bytes = model(
+        &[2],
+        vec![node("Mul", &["x", "x"], &["out"])],
+        vec![],
+        &["out"],
+    );
+    let mut session = Session::builder().commit_from_memory(&bytes)?;
+    let v = vec![2.0_f32, -3.0];
+    let ptr = v.as_ptr();
+    let input = Tensor::from_array(([2], v))?;
+    assert_eq!(input.as_slice().as_ptr(), ptr);
+    assert_eq!(session.run(inputs!["x" => &input])?[0].as_slice(), [4., 9.]);
+    assert!(session.run(inputs!["missing" => &input]).is_err());
+    let mut other = Session::builder().commit_from_memory(&bytes)?;
+    let out = session.run(inputs![input])?;
+    assert_eq!(other.run(inputs![&out[0]])?[0].as_slice(), [16., 81.]);
+    let invalid = Tensor::from_array(([1, 2], vec![1., 2.]))?;
+    assert!(other.run(inputs![invalid]).is_err());
+    for shape in [vec![3], vec![2, usize::MAX], vec![1; 9]] {
+        assert!(Tensor::from_array((shape, vec![1., 2.])).is_err());
+    }
+    assert!(Tensor::from_array(([0], vec![])).is_err());
+    Ok(())
+}
+
+#[test]
+fn owned_inputs_with_padding_and_multiple_feeds() -> crate::Result<()> {
+    use crate::value::Tensor;
+    let bytes = model(
+        &[3, 2],
+        vec![node("Relu", &["x"], &["out"])],
+        vec![],
+        &["out"],
+    );
+    let mut session = Session::builder()
+        .commit_from_memory(&bytes)?
+        .into_padded_batches()?;
+    let x = Tensor::from_array(([1, 2], vec![-2., 4.]))?;
+    assert_eq!(session.run(inputs![&x])?[0].as_slice(), [0., 4.]);
+    let y = Tensor::from_array(([3, 2], vec![2.; 6]))?;
+    assert_eq!(session.run(inputs![y])?[0].as_slice(), [2.; 6]);
+
+    let bytes = graph(
+        &[("a", 1, &[1, 2]), ("b", 1, &[1, 2])],
+        vec![node("Sub", &["a", "b"], &["out"])],
+    );
+    let mut multi = Session::builder().commit_from_memory(&bytes)?;
+    let other = TensorRef::from_slice([1, 2], &[1., 2.])?;
+    assert_eq!(
+        multi.run(inputs!["b"=>other,"a"=>x.view()?])?[0].as_slice(),
+        [-3., 2.]
+    );
+    Ok(())
+}

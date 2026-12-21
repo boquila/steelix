@@ -1,11 +1,188 @@
 //! Native WebGPU. Build all pipelines, bind groups and storage at load time.
 //! Submit one compute pass and one contiguous host readback per run.
+mod attention;
+mod band;
+mod bfloat;
+mod gate;
+mod heads;
+mod join;
+#[cfg(not(target_family = "wasm"))]
+mod opening;
+mod projection;
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+mod replay;
+mod runs;
 mod shader;
+mod winograd;
 use crate::{Result, backend::*, value::Tensor};
 use anyhow::{Context, ensure};
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use wgpu::{self as w, util::DeviceExt};
+
+// Bind shader-only work here so no other backend has to interpret it.
+// Standard dispatches borrow all bindings from the original plan.
+struct Command<'a> {
+    kernel: Kernel<'a>,
+    src: Cow<'a, [usize]>,
+    dst: usize,
+}
+
+enum Kernel<'a> {
+    Standard(&'a Step),
+    SkipPadding(&'a Step),
+    Banded([usize; 4]),
+    Winograd(Conv),
+    Gated(&'a Conv, usize),
+    Joined(&'a Conv, join::Layout),
+    Compact(&'a Step),
+    NormResidual(&'a Step, runs::Residual),
+    Projection(&'a Step, projection::Store),
+    Bfloat(&'a Step, projection::Store),
+    Head(&'a Step, heads::Transform),
+    RowStarts {
+        rows: usize,
+        tokens: usize,
+        heads: usize,
+        hidden: usize,
+    },
+    RowIndex {
+        rows: usize,
+        tokens: usize,
+    },
+}
+
+// Match while logical values still have distinct slots. Both the Vulkan
+// replay path and portable WGPU resolve the same schedule after planning.
+#[derive(Clone, Default)]
+struct Schedule {
+    rows: Option<runs::Schedule>,
+    transforms: Vec<(usize, heads::Transform)>,
+    stores: Vec<(usize, projection::Store)>,
+    joins: Vec<(usize, join::Layout)>,
+    bands: Vec<usize>,
+    winograd: Vec<usize>,
+    bfloat: Vec<usize>,
+}
+
+impl Schedule {
+    fn build(p: &mut Plan) -> Self {
+        let mut transforms = heads::fuse(p);
+        if let Some(mut rows) = runs::schedule(p) {
+            rows.pack(p, &mut transforms);
+            return Self {
+                rows: Some(rows),
+                transforms,
+                ..Self::default()
+            };
+        }
+        let mut stores = projection::fuse(p, &mut transforms);
+        // Consume private copies last. Their sources now remain live until
+        // the convolution reads them, even across intervening operations.
+        let joins = join::fuse(p, &mut transforms, &mut stores);
+        Self {
+            rows: None,
+            transforms,
+            stores,
+            joins,
+            bands: Vec::new(),
+            bfloat: Vec::new(),
+            winograd: Vec::new(),
+        }
+    }
+
+    fn lower<'a>(self, steps: &'a [Step], slots: &mut Vec<Slot>) -> Vec<Command<'a>> {
+        let mut commands = runs::lower(steps, slots, self.rows, self.transforms);
+        for (i, store) in self.stores {
+            commands[i].kernel = Kernel::Projection(&steps[i], store);
+        }
+        for (i, parts) in self.joins {
+            let Op::Conv(c) = &steps[i].op else {
+                unreachable!()
+            };
+            commands[i].kernel = Kernel::Joined(c, parts);
+        }
+        bind_packed(&mut commands, self.bands, |c| band::bind(c, slots));
+        bind_packed(&mut commands, self.bfloat, bfloat::bind);
+        bind_packed(&mut commands, self.winograd, winograd::bind);
+        preserve_padding(&mut commands, slots);
+        commands
+    }
+}
+
+// The portable allocator renumbers slots. Track original step indices
+// through lowering, skipping the two synthetic row-index commands.
+fn bind_packed(
+    commands: &mut [Command<'_>],
+    selected: Vec<usize>,
+    bind: impl Fn(&mut Command<'_>),
+) {
+    if selected.is_empty() {
+        return;
+    }
+    let mut indices = selected.into_iter().peekable();
+    let steps = commands
+        .iter_mut()
+        .filter(|c| !matches!(c.kernel, Kernel::RowStarts { .. } | Kernel::RowIndex { .. }));
+    for (i, c) in steps.enumerate() {
+        if indices.peek() != Some(&i) {
+            continue;
+        }
+        bind(c);
+        indices.next();
+    }
+    assert!(indices.next().is_none());
+}
+
+// Adding a zero product can also change the sign of a negative-zero bias.
+fn signed_zero_bias(slot: &Slot) -> bool {
+    slot.initial
+        .as_deref()
+        .is_none_or(|b| b.iter().any(|v| v.to_bits() == (-0.0f32).to_bits()))
+}
+
+// The tiled kernels fill missing pixels with zero. Multiplying that
+// zero by a nonfinite coefficient would turn a skipped tap into NaN.
+// Select the tap-skipping shader once, before any weights are uploaded.
+fn preserve_padding(commands: &mut [Command<'_>], slots: &[Slot]) {
+    for command in commands {
+        let Kernel::Standard(s) = command.kernel else {
+            continue;
+        };
+        let Op::Conv(c) = s.op else { continue };
+        let [_, filter, bias] = s.src[..] else {
+            continue;
+        };
+        if c.groups != 1
+            || !(0..2).any(|axis| {
+                c.pad[axis] != 0
+                    || (c.output[axis + 1] - 1) * c.stride[axis] + c.kernel[axis]
+                        > c.input[axis + 1]
+            })
+        {
+            continue;
+        }
+        if signed_zero_bias(&slots[bias])
+            || slots[filter]
+                .initial
+                .as_deref()
+                .is_none_or(|w| w.iter().any(|v| !v.is_finite()))
+        {
+            command.kernel = Kernel::SkipPadding(s);
+        }
+    }
+}
+
+impl<'a> Command<'a> {
+    fn new(step: &'a Step) -> Self {
+        Self {
+            kernel: Kernel::Standard(step),
+            src: Cow::Borrowed(&step.src),
+            dst: step.dst,
+        }
+    }
+}
 
 pub struct Wgpu;
 struct Dispatch {
@@ -27,17 +204,195 @@ struct Runner {
     steps: Vec<Dispatch>,
 }
 
+// When every slot still identifies a distinct value, fold a private
+// convolution's activation or a private sum's final division into its store.
+fn fuse_stores(p: &mut Plan) {
+    if !p.steps.iter().any(|s| {
+        matches!(
+            s.op,
+            Op::Unary(Activation::Relu | Activation::Sigmoid)
+                | Op::Reduce {
+                    kind: Reduction::Sum,
+                    ..
+                }
+        )
+    }) {
+        return;
+    }
+    let uses = p.uses();
+    let mut steps = Vec::<Step>::with_capacity(p.steps.len());
+    for step in std::mem::take(&mut p.steps) {
+        if let Some(last) = steps.last_mut()
+            && last.len == step.len
+            && uses[last.dst] == 1
+            && step.src.first() == Some(&last.dst)
+        {
+            match (&mut last.op, &step.op) {
+                (Op::Conv(c), Op::Unary(kind @ (Activation::Relu | Activation::Sigmoid)))
+                    if step.src.len() == 1 && matches!(c.activation, Activation::Identity) =>
+                {
+                    c.activation = *kind;
+                    last.dst = step.dst;
+                    continue;
+                }
+                // Match the parallel reduction in shader::reduction. Its
+                // mean divides after exactly the same tree of additions.
+                (
+                    Op::Reduce { kind, width, .. },
+                    Op::Binary {
+                        kind: Binary::Div,
+                        shape,
+                        a,
+                        b,
+                    },
+                ) if matches!(kind, Reduction::Sum)
+                    && *width >= 256
+                    && last.len <= 65_535
+                    && step.src.len() == 2
+                    && p.slots[step.src[1]].initial.as_deref() == Some(&[*width as f32])
+                    && crate::backend::attention::contiguous(shape, a, 1)
+                    && b.len() == shape.len()
+                    && b.iter().all(|&s| s == 0) =>
+                {
+                    *kind = Reduction::Mean;
+                    last.dst = step.dst;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        steps.push(step);
+    }
+    p.steps = steps;
+}
+
 impl Backend for Wgpu {
+    #[cfg(not(target_family = "wasm"))]
+    fn prepare(&self) -> Option<Box<dyn Backend>> {
+        opening::start()
+    }
+
     fn compile(&self, p: &Plan) -> Result<Box<dyn Executable>> {
-        let instance =
-            w::Instance::new(w::InstanceDescriptor::new_without_display_handle_from_env());
+        Self::direct(p, Self::open)
+    }
+
+    fn compile_imported(&self, plan: ImportedPlan) -> Result<Box<dyn Executable>> {
+        Self::imported(plan, Self::open)
+    }
+}
+
+type DeviceContext = (w::Adapter, w::Device, w::Queue);
+
+impl Wgpu {
+    fn direct(
+        p: &Plan,
+        open: impl FnOnce() -> Result<DeviceContext>,
+    ) -> Result<Box<dyn Executable>> {
+        let io = p.direct_io()?;
+        let (adapter, device, queue) = open()?;
+        let mut commands: Vec<_> = p.steps.iter().map(Command::new).collect();
+        preserve_padding(&mut commands, &p.slots);
+        Ok(io.wrap(Self::portable(p, &commands, adapter, device, queue)?))
+    }
+
+    fn imported(
+        mut plan: ImportedPlan,
+        open: impl FnOnce() -> Result<DeviceContext>,
+    ) -> Result<Box<dyn Executable>> {
+        rotary::fuse(&mut plan.0);
+        crate::backend::attention::fuse(&mut plan.0);
+        crate::backend::attention::fuse_transposed(&mut plan.0);
+        fuse_stores(&mut plan.0);
+        gate::fuse(&mut plan.0);
+        crate::backend::post::fuse(&mut plan.0);
+        let mut schedule = Schedule::build(&mut plan.0);
+        // Release old weight layouts before allocating device buffers.
+        let uses = plan.0.uses();
+        for (slot, uses) in plan.0.slots.iter_mut().zip(uses.iter().copied()) {
+            if uses == 0 {
+                slot.initial = None;
+            }
+        }
+        schedule.winograd = winograd::prepare(&mut plan.0, &uses);
+        schedule.bands = band::pack(&mut plan.0, &uses);
+        schedule.bfloat = bfloat::pack(&mut plan.0, &uses, &schedule.stores);
+        let (adapter, device, queue) = open()?;
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
+        let info = adapter.get_info();
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
+        if info.backend == w::Backend::Vulkan {
+            // Keep distinct values until Vulkan assigns aligned subranges.
+            // Portable WGPU needs a separate buffer for each live binding.
+            let count = plan.0.slots.len();
+            let steps = std::mem::take(&mut plan.0.steps);
+            let commands = schedule.clone().lower(&steps, &mut plan.0.slots);
+            if let Some(exec) =
+                replay::compile(&mut plan.0, &commands, &device, &queue, &info.name)?
+            {
+                return Ok(exec);
+            }
+            plan.0.slots.truncate(count);
+            plan.0.steps = steps;
+        }
+        winograd::finish(&mut plan.0, &schedule.winograd)?;
+        let mut plan = plan.finish()?;
+        let steps = std::mem::take(&mut plan.steps);
+        let commands = schedule.lower(&steps, &mut plan.slots);
+        Self::portable(&plan, &commands, adapter, device, queue)
+    }
+
+    fn open() -> Result<DeviceContext> {
+        let desc = w::InstanceDescriptor::new_without_display_handle_from_env();
+        // On Windows probing DX12 as well can dominate small model startup.
+        // Respect explicit backend selection and retain high-performance
+        // adapter selection if Vulkan exposes only integrated/software GPUs.
+        #[cfg(target_os = "windows")]
+        if std::env::var_os("WGPU_BACKEND").is_none() {
+            let mut first = w::InstanceDescriptor::new_without_display_handle_from_env();
+            first.backends = w::Backends::VULKAN;
+            if let Ok(result) = Self::request(first, true) {
+                return Ok(result);
+            }
+        }
+        Self::request(desc, false)
+    }
+
+    fn request(
+        desc: w::InstanceDescriptor,
+        discrete: bool,
+    ) -> Result<(w::Adapter, w::Device, w::Queue)> {
+        let instance = w::Instance::new(desc);
         let adapter = pollster::block_on(instance.request_adapter(&w::RequestAdapterOptions {
             power_preference: w::PowerPreference::HighPerformance,
             ..Default::default()
         }))
         .context("requesting a WGPU adapter")?;
-        let (device, queue) =
-            pollster::block_on(adapter.request_device(&w::DeviceDescriptor::default()))?;
+        ensure!(
+            !discrete || adapter.get_info().device_type == w::DeviceType::DiscreteGpu,
+            "no discrete Vulkan adapter"
+        );
+        let mut required_limits = w::Limits::default();
+        let available = adapter.limits();
+        required_limits.max_storage_buffer_binding_size = available.max_storage_buffer_binding_size;
+        required_limits.max_buffer_size = available.max_buffer_size;
+        if available.max_compute_workgroup_storage_size >= shader::LARGE_TILE_BYTES {
+            required_limits.max_compute_workgroup_storage_size = shader::LARGE_TILE_BYTES;
+        }
+        let (device, queue) = pollster::block_on(adapter.request_device(&w::DeviceDescriptor {
+            required_limits,
+            memory_hints: w::MemoryHints::MemoryUsage,
+            ..Default::default()
+        }))?;
+        Ok((adapter, device, queue))
+    }
+
+    fn portable(
+        p: &Plan,
+        commands: &[Command<'_>],
+        adapter: w::Adapter,
+        device: w::Device,
+        queue: w::Queue,
+    ) -> Result<Box<dyn Executable>> {
         let limits = device.limits();
         let scope = device.push_error_scope(w::ErrorFilter::Validation);
         let mut buffers = Vec::new();
@@ -85,21 +440,32 @@ impl Backend for Wgpu {
         let (tx, rx) = sync_channel(2);
         let mut steps = Vec::new();
         let mut cache = HashMap::new();
-        for s in &p.steps {
-            let (source, grid) = shader::generate(s);
+        for s in commands {
+            let (source, grid) = s.kernel.program_for(shader::Target {
+                widths: &[],
+                workgroup_bytes: limits.max_compute_workgroup_storage_size,
+            });
+            ensure!(
+                grid.iter()
+                    .all(|&d| d > 0 && d <= limits.max_compute_workgroups_per_dimension),
+                "dispatch exceeds WGPU limit"
+            );
             let pipeline = if let Some(cached) = cache.get(&source) {
                 w::ComputePipeline::clone(cached)
             } else {
                 let module = device.create_shader_module(w::ShaderModuleDescriptor {
                     label: None,
-                    source: w::ShaderSource::Wgsl(source.as_str().into()),
+                    source: w::ShaderSource::Wgsl(source.text.as_str().into()),
                 });
                 let pipeline = device.create_compute_pipeline(&w::ComputePipelineDescriptor {
                     label: None,
                     layout: None,
                     module: &module,
                     entry_point: Some("main"),
-                    compilation_options: Default::default(),
+                    compilation_options: w::PipelineCompilationOptions {
+                        zero_initialize_workgroup_memory: source.clear_workgroup,
+                        ..Default::default()
+                    },
                     cache: None,
                 });
                 cache.insert(source, pipeline.clone());

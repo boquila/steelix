@@ -1,0 +1,208 @@
+"""Compare speed on CPU and WGPU, with one scale per backend pair."""
+
+INK, MUTED = "#172633", "#435568"
+COLORS = {"steelix": "#33DA72", "ort": "#5754A5"}
+P95, P99 = "#FFB536", "#203548"
+
+
+def chart(results, models, path):
+    paired(results, models, path, throughput=False)
+
+
+def gpu_backends(results, models):
+    """Keep the same provider labels in every chart and in the report."""
+    apis, baselines, hybrid = set(), set(), []
+    for data, groups in results:
+        gpu = [(b, p) for device, b, p in groups if device == "GPU"]
+        allowed = []
+        for batch, pair in gpu:
+            apis.add(pair["steelix"]["backend"])
+            provider = pair["ort"]["backend"]
+            baselines.add(provider.removesuffix(" + CPU"))
+            if provider.endswith(" + CPU"):
+                allowed.append(f"B{batch}")
+        if allowed:
+            name = models[data["model"]][0]
+            if len(allowed) != len(gpu):
+                name += f" ({', '.join(allowed)})"
+            if name not in hybrid:
+                hybrid.append(name)
+    (api,), (baseline,) = apis, baselines
+    note = ""
+    if hybrid:
+        note = f"ONNX Runtime allows {baseline} + CPU for {', '.join(hybrid)}."
+    if any(d["model"] == "embeddinggemma-300m" for d, _ in results):
+        note = (note + " Steelix reads token embeddings on CPU.").strip()
+    return api, baseline, note
+
+
+def paired(results, models, path, *, throughput):
+    from matplotlib import pyplot as plt
+    from matplotlib.patches import Patch
+    from matplotlib.ticker import MaxNLocator
+    from matplotlib.transforms import blended_transform_factory
+
+    api, baseline, fallback = gpu_backends(results, models)
+    legend = [
+        Patch(color=COLORS[k], label=v)
+        for k, v in (("steelix", "Steelix"), ("ort", "ONNX Runtime"))
+    ]
+    if throughput:
+        title = "Steelix vs ONNX Runtime"
+        subtitle = "Images, five-second clips or passages per second   ↑   Higher is better    ·    Lines show the trial range. Gain is relative to ONNX Runtime."
+        headings = ("Median", "Range", "Gain")
+        columns = (1.32, 1.97, 2.37)
+        host = results[0][0]["host"]
+        note = f"{host['cpu']}   ·   {host['steelix_gpu'].rsplit(' (', 1)[0]}"
+    else:
+        title = "Warm latency per batch"
+        subtitle = "Milliseconds per batch after warm-up   ↓   Lower is better    ·    p95 and p99 show slower calls. Each value is the median across trials."
+        headings = ("Mean", "Median", "p95", "p99")
+        columns = (1.34, 1.69, 2.03, 2.37)
+        legend.extend(
+            [Patch(color=P95, label="To p95"), Patch(color=P99, label="To p99")]
+        )
+        note = "Includes transfers between host and device."
+    rows = sum(device == "CPU" for _, groups in results for device, _, _ in groups)
+    height = 2.85 + 0.62 * rows
+    fig, axes = plt.subplots(1, 2, figsize=(14.8, height))
+    fig.subplots_adjust(
+        left=0.22, right=0.783, top=1 - 1.83 / height, bottom=1 / height, wspace=1.6
+    )
+    fig.text(0.012, 1 - 0.5 / height, title, size=19, weight="bold", color=INK)
+    fig.legend(
+        handles=legend,
+        loc="upper right",
+        bbox_to_anchor=(0.995, 0.978),
+        frameon=False,
+        ncol=len(legend),
+        fontsize=11,
+        columnspacing=1.4,
+        handlelength=1.4,
+    )
+    fig.text(0.012, 1 - 0.95 / height, subtitle, color=MUTED, size=11)
+    for ax, device in zip(axes, ("CPU", "GPU"), strict=True):
+        ax.set_axisbelow(True)
+        ax.spines[:].set_visible(False)
+        ax.set_yticks([])
+        ax.tick_params(length=0, labelsize=10, colors=MUTED, pad=6)
+        ax.xaxis.set_major_locator(MaxNLocator(nbins=4))
+        ax.grid(axis="x", color="#e2e8eb", lw=0.8)
+        heading = "CPU"
+        if device == "GPU":
+            heading = f"{api}\nvs {baseline}" + ("*" if fallback else "")
+        ax.set_title(heading, loc="left", weight="bold", size=12, pad=12, color=INK)
+        for x, name in zip(columns, headings, strict=True):
+            ax.text(
+                x,
+                1.03,
+                name,
+                transform=ax.transAxes,
+                ha="right",
+                color=INK,
+                size=10.5,
+                weight="bold",
+            )
+        pos = 0
+        largest = 0
+        for data, groups in results:
+            selected = [g for g in groups if g[0] == device]
+            if ax is axes[0]:
+                model, task, *_ = models[data["model"]]
+                center = pos + (len(selected) - 1) / 2
+                for text, dy, size, color, weight in [
+                    (model, -0.17, 11.5, INK, "bold"),
+                    (task, 0.20, 9.5, MUTED, "normal"),
+                ]:
+                    ax.text(
+                        0.012,
+                        center + dy,
+                        text,
+                        transform=blended_transform_factory(
+                            fig.transFigure, ax.transData
+                        ),
+                        va="center",
+                        color=color,
+                        weight=weight,
+                        size=size,
+                    )
+            for idx, (_, batch, pair) in enumerate(selected):
+                if pos:
+                    ax.axhline(
+                        pos - 0.5,
+                        xmin=-1.34 if ax is axes[0] and not idx else 0,
+                        xmax=2.4,
+                        color="#e5ebef" if idx else "#bdcbd5",
+                        lw=0.7 if idx else 1.1,
+                        clip_on=False,
+                    )
+                if ax is axes[0]:
+                    ax.text(
+                        -0.06,
+                        pos,
+                        f"Batch {batch}",
+                        transform=ax.get_yaxis_transform(),
+                        va="center",
+                        ha="right",
+                        color=MUTED,
+                        size=10.5,
+                    )
+                for runtime, offset in (("steelix", -0.19), ("ort", 0.19)):
+                    y = pos + offset
+                    row = pair[runtime]
+                    color = COLORS[runtime]
+                    if throughput:
+                        rate = row["samples_per_second"]
+                        low, high = row["range"]
+                        ax.barh(y, rate, height=0.30, color=color)
+                        ax.errorbar(
+                            rate,
+                            y,
+                            xerr=[[rate - low], [high - rate]],
+                            fmt="none",
+                            ecolor=INK,
+                            capsize=3,
+                            lw=1,
+                        )
+                        change = rate / pair["ort"]["samples_per_second"] - 1
+                        labels = (
+                            f"{rate:.1f}",
+                            f"{low:.1f}–{high:.1f}",
+                            f"{change:+.1%}" if runtime == "steelix" else "",
+                        )
+                        largest = max(largest, high)
+                    else:
+                        values = [
+                            row[k] for k in ("mean_ms", "median_ms", "p95_ms", "p99_ms")
+                        ]
+                        left = 0
+                        for value, fill in zip(
+                            values[1:], (color, P95, P99), strict=True
+                        ):
+                            ax.barh(y, value - left, left=left, height=0.30, color=fill)
+                            left = value
+                        labels = [f"{value:.2f}" for value in values]
+                        largest = max(largest, *values)
+                    for x, label, name in zip(columns, labels, headings, strict=True):
+                        if label:
+                            ax.text(
+                                x,
+                                y,
+                                label,
+                                transform=ax.get_yaxis_transform(),
+                                ha="right",
+                                va="center",
+                                size=10,
+                                color=INK,
+                                weight="bold"
+                                if name in ("Gain", "Median")
+                                else "normal",
+                            )
+                pos += 1
+        ax.set_xlim(0, largest * 1.03)
+        ax.set_ylim(pos - 0.5, -0.5)
+    if fallback:
+        note += f"\n* {fallback}"
+    fig.text(0.012, 0.15 / height, note, color=MUTED, size=10.5)
+    fig.savefig(path, dpi=150, facecolor="white", bbox_inches="tight", pad_inches=0.12)
+    plt.close(fig)

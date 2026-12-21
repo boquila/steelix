@@ -8,6 +8,7 @@ Use **Steelix** as the short name and **Steelix runtime** as the full name.
 - Lead with the result or decision. A first-time reader should understand what matters in five seconds.
 - Use a plot whenever a comparison can be plotted. Label values, units, backends and whether higher or lower is better. Use Markdown tables for nonnumeric lookups and instructions.
 - Use plain language. Assume the reader has never worked with machine learning. Explain unfamiliar terms where they first appear.
+- Compare numeric values with bars or another quantitative plot. Show the difference through length or position. Use text labels for the exact values. Reserve colored grids for categories such as wins and ties.
 - Keep caveats that change the conclusion next to the result. Put methodology, long explanations and raw data in a linked deep dive or a collapsed section.
 - Cut filler. Avoid repeating a plot as a table or restating its numbers in prose.
 
@@ -16,12 +17,19 @@ Use **Steelix** as the short name and **Steelix runtime** as the full name.
 - **Every change to `main` must enter through a squash-merged pull request.** Never push directly to `main`, create a merge commit, or use rebase-and-merge. This also applies to docs, CI, and small fixes.
 - Start work on a dedicated branch from the latest `main`. Keep unrelated work on separate branches.
 - When the change is complete and tested, open a pull request targeting `main`.
+- Split independent chart and benchmark verification tasks across agents. Run hardware benchmarks serially so they do not compete for resources.
 - Prefer independent reviews by multiple subagents before merging. Have each reviewer examine the PR separately, then address any confirmed issues.
 - Wait for all required CI checks on the latest PR commit to pass before merging. Report relevant local checks in the PR.
 - Once the PR is ready, squash and merge it into `main`.
 
 ## Performance comparisons
 
+- Frame comparisons as case studies of switching ONNX runtimes. Keep model sources and dataset metadata in the study manifest. Both runtimes must open the same verified standalone ONNX graph. Keep application-specific packaging and model names out of the runtime.
+- Select kernels by operator semantics, tensor layout, dimensions and hardware capabilities. Never dispatch by model identity, node names, graph fingerprints or benchmark inputs. Exercise optimizations with independent graphs and shapes.
+- Combine plots that answer the same question. Preserve all measurements, exact values in the source files, and visible exceptions.
 - Name each runtime's actual execution backend in tables, charts and summaries. For example, compare Steelix WGPU (Vulkan) with ONNX Runtime WebGPU. A GPU model alone does not identify the backend. Include the underlying graphics API only when verified.
 - For inference, backend or memory changes, rerun `python tools/benchmark_performance.py` and update `docs/performance-comparison.md`, the charts, CSV and raw JSON together. Report any missing hardware or counters.
-- Keep timing, memory sampling and allocation counting in separate benchmark passes. Keep profiling logic out of runtime hot paths.
+- Show throughput, load time, first result and warm result up front. First result includes loading. Warm result is the median after warm-up. Keep the median, p95 and p99 latency plot visible without expanding a section. Include RAM, VRAM and allocations for each model and backend at batches 1, 4 and 8. Show throughput gains from batch 1 to both larger batches.
+- Keep timing, memory sampling and allocation counting in separate benchmark passes. Keep profiling logic out of runtime hot paths. Verify the loaded collector and its controls before publishing Windows heap counts. Label Rust, AddressSanitizer and runtime memory pool activity separately. They overlap.
+- Run `python tools/performance_gate.py` and report every loss, nonzero tie or missing comparison. Show zero allocation ties as ties. Keep relative batch scaling separate from absolute throughput. Never slow down batch 1 to improve a ratio.
+- Keep raw detector differences visible. Only accept small score differences when all detections scoring at least 0.001 match on both backends and the independent ONNX Runtime CPU control confirms low-score instability.

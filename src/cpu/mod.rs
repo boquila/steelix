@@ -1,6 +1,26 @@
 use crate::{Result, backend::*, value::Tensor};
 use rayon::prelude::*;
+mod dispatch;
+mod fourier;
+#[cfg(target_arch = "x86_64")]
+mod gate;
+#[cfg(target_arch = "x86_64")]
+mod heads;
+mod memory;
+mod ops;
+mod pipeline;
+#[cfg(windows)]
+mod placement;
+#[cfg(target_arch = "x86_64")]
+pub(crate) mod post;
+mod sequence;
+#[cfg(target_arch = "x86_64")]
+mod stitch;
+mod traffic;
+mod transform;
 
+#[cfg(target_arch = "x86_64")]
+mod pack;
 #[cfg(target_arch = "x86_64")]
 mod simd;
 
@@ -14,57 +34,808 @@ impl Default for Cpu {
         }
     }
 }
-struct Runner {
-    pool: rayon::ThreadPool,
-    slots: Vec<Vec<f32>>,
-    steps: Vec<Step>,
-    input: usize,
-    outputs: Vec<usize>,
+#[derive(Clone, Copy)]
+enum Kernel {
+    Generic,
+    Slice(usize),
+    Magnitude(fourier::Magnitude),
+    ResizeConcat,
+    #[cfg(target_arch = "x86_64")]
+    Stitch {
+        start: usize,
+        pitch: usize,
+        sigmoid: bool,
+    },
+    #[cfg(target_arch = "x86_64")]
+    Joined,
+    #[cfg(target_arch = "x86_64")]
+    Upsample(usize),
+    #[cfg(target_arch = "x86_64")]
+    Subpixel(usize),
+    #[cfg(target_arch = "x86_64")]
+    ChannelsFirst,
+    #[cfg(target_arch = "x86_64")]
+    Vectorized,
+    #[cfg(target_arch = "x86_64")]
+    Rotated(heads::Layout),
+    #[cfg(target_arch = "x86_64")]
+    SplitHeads(usize),
+    #[cfg(target_arch = "x86_64")]
+    Interleaved(usize),
+    #[cfg(target_arch = "x86_64")]
+    Pool(usize),
+    #[cfg(target_arch = "x86_64")]
+    Window {
+        groups: usize,
+        heads: usize,
+    },
+    #[cfg(target_arch = "x86_64")]
+    Projected(post::Finish, Panels),
+    #[cfg(target_arch = "x86_64")]
+    SwiGlu,
+    #[cfg(target_arch = "x86_64")]
+    Projection(Panels),
+    #[cfg(target_arch = "x86_64")]
+    Compact(gate::Part, Panels),
+    #[cfg(target_arch = "x86_64")]
+    Prefix(usize),
+    #[cfg(target_arch = "x86_64")]
+    NormResidual(crate::backend::post::Residual),
+    #[cfg(target_arch = "x86_64")]
+    TanhGeluGate {
+        gate_first: bool,
+    },
+    #[cfg(target_arch = "x86_64")]
+    Winograd,
 }
+enum Entry {
+    Copy,
+    Permute(Op),
+    #[cfg(target_arch = "x86_64")]
+    Planar(Box<simd::stem::Planar>),
+}
+struct Runner {
+    pool: dispatch::Dispatch,
+    slots: Vec<Vec<f32>>,
+    steps: Vec<memory::Command>,
+    kernels: Vec<Kernel>,
+    #[cfg(target_arch = "x86_64")]
+    scratch: Vec<f32>,
+    #[cfg(target_arch = "x86_64")]
+    row_map: simd::projection::RowMap,
+    input: memory::Target,
+    input_transform: Entry,
+    bound: Vec<(usize, usize)>,
+    copied: Vec<(usize, usize)>,
+}
+// A fourth input on imported CPU convolutions supplies a residual in
+// output order. Keep the sum after the convolution and before ReLU.
+#[cfg(target_arch = "x86_64")]
+fn fuse_residuals(graph: &mut Plan) {
+    let uses = graph.uses();
+    let mut steps = Vec::<Step>::with_capacity(graph.steps.len());
+    for step in std::mem::take(&mut graph.steps) {
+        if let Some(last) = steps.last_mut()
+            && let Op::Conv(c) = &mut last.op
+            && matches!(c.activation, Activation::Identity)
+            && uses[last.dst] == 1
+            && step.len == last.len
+        {
+            if let Op::Binary {
+                kind: Binary::Add,
+                shape,
+                a,
+                b,
+            } = &step.op
+                && simd::wide(*c)
+                && graph.slots[last.src[1]].initial.is_some()
+                && last.src.len() == 3
+                && a == b
+                && shape
+                    .iter()
+                    .zip(a)
+                    .all(|(&n, &stride)| n == 1 || stride != 0)
+                && let Some(i) = step.src.iter().position(|&id| id == last.dst)
+            {
+                last.src.push(step.src[1 - i]);
+                last.dst = step.dst;
+                continue;
+            }
+            if matches!(step.op, Op::Unary(Activation::Relu)) && step.src[0] == last.dst {
+                c.activation = Activation::Relu;
+                last.dst = step.dst;
+                continue;
+            }
+        }
+        steps.push(step);
+    }
+    graph.steps = steps;
+}
+
+#[cfg(target_arch = "x86_64")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Panels {
+    Direct,
+    Whole48,
+    Whole64,
+    Strip32,
+    Strip128,
+    Paired(simd::projection::Slabs),
+}
+
+#[cfg(target_arch = "x86_64")]
+fn panels(m: usize, k: usize, n: usize, workers: usize) -> Panels {
+    if m >= 384
+        && k >= 768
+        && n >= 512
+        && n.is_multiple_of(64)
+        && let Some(rows) = simd::projection::Slabs::plan(m, n / 64, workers)
+    {
+        Panels::Paired(rows)
+    } else if (128..512).contains(&m) && k >= 768 && n.is_multiple_of(256) {
+        if k >= 1024 && n.is_multiple_of(1024) {
+            Panels::Strip128
+        } else {
+            Panels::Strip32
+        }
+    } else {
+        Panels::Direct
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+fn packed_projection(
+    kernel: Kernel,
+    [m, k, n]: [usize; 3],
+    workers: usize,
+    masked: bool,
+    words: usize,
+) -> Kernel {
+    // A fused store already chose its layout before the graph was lowered.
+    let mut layout = match kernel {
+        Kernel::Projected(_, layout) => layout,
+        _ => panels(m, k, n, workers),
+    };
+    // For ordinary FP32 panels, keep a whole output band in registers
+    // through K when its weights fit in 512 KiB and bands divide evenly
+    // across workers. Keep row splits, K strips and compressed weights as planned.
+    if layout == Panels::Direct
+        && !masked
+        && m >= 384
+        && (256..=2048).contains(&k)
+        && n >= 256
+        && n.is_multiple_of(32)
+        && k.checked_mul(n) == Some(words)
+        && words < 16 * 1024 * 1024
+    {
+        if n.is_multiple_of(64) && (n / 64).is_multiple_of(workers) {
+            layout = Panels::Whole64;
+        } else if n.is_multiple_of(48) && (n / 48).is_multiple_of(workers) {
+            layout = Panels::Whole48;
+        }
+    }
+    // Skipped rows still use the original packed panels. Only the dense
+    // fallback of a shared row scan takes the new schedule.
+    match kernel {
+        Kernel::Projected(op, _) => Kernel::Projected(op, layout),
+        Kernel::Compact(part, _) => Kernel::Compact(part, layout),
+        _ if masked && gate::eligible(m, k, n) => Kernel::Compact(gate::Part::First, layout),
+        _ => Kernel::Projection(layout),
+    }
+}
+
 impl Backend for Cpu {
-    fn compile(&self, p: &Plan) -> Result<Box<dyn Executable>> {
-        Ok(Box::new(Runner {
-            pool: rayon::ThreadPoolBuilder::new()
-                .num_threads(self.threads)
-                .build()?,
-            slots: p
-                .slots
+    fn compile_imported(&self, mut plan: ImportedPlan) -> Result<Box<dyn Executable>> {
+        #[cfg(target_arch = "x86_64")]
+        if is_x86_feature_detected!("avx512f") {
+            attention::fuse_transposed(&mut plan.0);
+            rotary::fuse(&mut plan.0);
+            crate::backend::attention::fuse(&mut plan.0);
+            crate::backend::post::fuse(&mut plan.0);
+            fuse_residuals(&mut plan.0);
+        }
+        // A sole input permutation can read the caller's slice directly.
+        // Match before reuse, when input and temporary slots are distinct.
+        let graph = &mut plan.0;
+        let transform = if let Some(first) = graph.steps.first()
+            && matches!(first.op, Op::Permute { .. })
+            && first.src == [graph.input]
+            && !graph.outputs.contains(&graph.input)
+            && !graph.steps[1..]
                 .iter()
-                .map(|s| s.initial.clone().unwrap_or_else(|| vec![0.; s.size]))
-                .collect(),
-            steps: p.steps.clone(),
-            input: p.input,
-            outputs: p.outputs.clone(),
+                .any(|s| s.src.contains(&graph.input))
+        {
+            graph.input = first.dst;
+            let op = graph.steps.remove(0).op;
+            #[cfg(target_arch = "x86_64")]
+            let entry = if is_x86_feature_detected!("avx512f")
+                && let Some(filter) = simd::stem::Planar::take(graph, &op)
+            {
+                Entry::Planar(Box::new(filter))
+            } else {
+                Entry::Permute(op)
+            };
+            #[cfg(not(target_arch = "x86_64"))]
+            let entry = Entry::Permute(op);
+            entry
+        } else {
+            Entry::Copy
+        };
+        let mut kernels = traffic::fuse(graph);
+        #[cfg(target_arch = "x86_64")]
+        if is_x86_feature_detected!("avx512f") {
+            stitch::fuse(graph, &mut kernels);
+            post::fuse(graph, &mut kernels, self.threads);
+            simd::transpose::fuse(graph, &mut kernels);
+            gate::fuse(graph, &mut kernels);
+            heads::interleave(graph, &mut kernels);
+        }
+        #[cfg(target_arch = "x86_64")]
+        let mut kernels = heads::fuse(graph, kernels);
+        pipeline::group(graph, &mut kernels);
+        let layout = memory::Layout::imported(&mut plan.0, &kernels)?;
+        self.build(plan.0, transform, kernels, layout)
+    }
+
+    fn compile(&self, p: &Plan) -> Result<Box<dyn Executable>> {
+        self.compile_owned(p.clone())
+    }
+    fn compile_owned(&self, p: Plan) -> Result<Box<dyn Executable>> {
+        let io = p.direct_io()?;
+        let kernels = vec![Kernel::Generic; p.steps.len()];
+        Ok(io.wrap(self.build(p, Entry::Copy, kernels, memory::Layout::default())?))
+    }
+}
+impl Cpu {
+    #[allow(unused_mut)]
+    fn build(
+        &self,
+        mut p: Plan,
+        input_transform: Entry,
+        mut kernels: Vec<Kernel>,
+        layout: memory::Layout,
+    ) -> Result<Box<dyn Executable>> {
+        let builder = rayon::ThreadPoolBuilder::new().num_threads(self.threads);
+        #[cfg(windows)]
+        let builder = {
+            let preferred = placement::preferred_cores(self.threads);
+            builder.start_handler(move |i| {
+                if let Some(&cpu) = preferred.get(i) {
+                    placement::prefer(cpu);
+                }
+            })
+        };
+        let pool = builder.build()?;
+        #[cfg(target_arch = "x86_64")]
+        let mut scratch = if let Entry::Planar(ref plan) = input_transform {
+            plan.scratch_len(pool.current_num_threads())
+        } else {
+            0
+        };
+        #[cfg(target_arch = "x86_64")]
+        if is_x86_feature_detected!("avx512f") {
+            // Masked sequences often contain runs of identical padded rows.
+            // Scan standalone projections only when attention uses a mask.
+            // Multi-projection groups can amortize the scan on their own.
+            let masked = p
+                .steps
+                .iter()
+                .any(|s| matches!(s.op, Op::MultiHeadAttention { .. }));
+            let uses = p.uses();
+            let mut shared = std::collections::HashMap::new();
+            for (index, s) in p.steps.iter_mut().enumerate() {
+                if matches!(kernels[index], Kernel::SplitHeads(_))
+                    && let Op::Attention64 { tokens, .. } = s.op
+                {
+                    let head = tokens * 64;
+                    scratch =
+                        scratch.max(3 * head * (s.len / head).min(pool.current_num_threads()));
+                    continue;
+                }
+                if let Op::DepthTranspose {
+                    input: [b, h, w, c],
+                    output,
+                } = s.op
+                    && c.is_multiple_of(16)
+                    && h.checked_mul(2) == Some(output[1])
+                    && w.checked_mul(2) == Some(output[2])
+                    && output[0] == b
+                    && output[3] == c
+                    && uses[s.src[1]] == 1
+                    && let Some(weights) = &mut p.slots[s.src[1]].initial
+                    && c.checked_mul(16) == Some(weights.len())
+                {
+                    simd::transpose::pack(weights);
+                    if !matches!(kernels[index], Kernel::Joined) {
+                        kernels[index] = Kernel::Vectorized;
+                    }
+                    continue;
+                }
+                if let Op::LayerNorm { width, .. } = s.op
+                    && width >= 32
+                    && width.is_multiple_of(16)
+                {
+                    kernels[index] = Kernel::Vectorized;
+                    continue;
+                }
+                if matches!(kernels[index], Kernel::TanhGeluGate { .. } | Kernel::SwiGlu) {
+                    // Both weights are private and both widths fill complete panels.
+                    let Op::MatMul { k, n, .. } = s.op else {
+                        unreachable!()
+                    };
+                    for &id in &s.src[1..3] {
+                        let w = p.slots[id].initial.as_mut().unwrap();
+                        pool.install(|| pack::projection(w, k, n, k * n));
+                    }
+                    continue;
+                }
+                let projection = match s.op {
+                    Op::MatMul { m, k, n } => Some((m, k, n)),
+                    Op::MaxProjection { rows, k, n }
+                        if n > 0 && rows == 64 && s.len.is_multiple_of(n) =>
+                    {
+                        Some((s.len / n, k, n))
+                    }
+                    _ => None,
+                };
+                // Narrow row selections still benefit from parallel packed
+                // columns when both matrix dimensions are wide.
+                if let Some((m, k, n)) = projection
+                    && !matches!(kernels[index], Kernel::Window { .. })
+                    && n >= 32
+                    && (m >= 8
+                        || matches!(s.op, Op::MaxProjection { .. })
+                        || m > 0 && k >= 192 && n >= 192)
+                    && uses[s.src[1]] == 1
+                    && let Some(weights) = &mut p.slots[s.src[1]].initial
+                    && k > 0
+                    && k.checked_mul(n) == Some(weights.len())
+                    && m.checked_mul(n) == Some(s.len)
+                    && let Some(capacity) = n
+                        .checked_next_multiple_of(32)
+                        .and_then(|v| v.checked_mul(k))
+                {
+                    pool.install(|| pack::projection(weights, k, n, capacity));
+                    kernels[index] = if matches!(s.op, Op::MatMul { .. }) {
+                        packed_projection(
+                            kernels[index],
+                            [m, k, n],
+                            pool.current_num_threads(),
+                            masked,
+                            weights.len(),
+                        )
+                    } else {
+                        Kernel::Vectorized
+                    };
+                }
+                if let Op::Conv(mut c) = s.op {
+                    // In NHWC a complete row of non-overlapping patches is already
+                    // contiguous. Fold its horizontal kernel into the channel axis.
+                    let kw = c.kernel[1];
+                    if c.groups == 1
+                        && kw > 1
+                        && kw == c.stride[1]
+                        && c.pad[1] == 0
+                        && c.output[2].checked_mul(kw) == Some(c.input[2])
+                        && c.input[3] <= 4096 / kw
+                    {
+                        c.input[2] = c.output[2];
+                        c.input[3] *= kw;
+                        c.kernel[1] = 1;
+                        c.stride[1] = 1;
+                        s.op = Op::Conv(c);
+                    }
+                    if c.groups != 1 {
+                        if c.groups == c.input[3] && c.groups == c.output[3] {
+                            kernels[index] = Kernel::Vectorized;
+                        }
+                        continue;
+                    }
+                    if !c.output[3].is_multiple_of(8) && !simd::wide(c) {
+                        continue;
+                    }
+                    let id = s.src[1];
+                    let Some(weights) = p.slots[id].initial.as_deref() else {
+                        // Custom plans may supply weights at runtime. Keep their original layout.
+                        continue;
+                    };
+                    if matches!(kernels[index], Kernel::Generic) {
+                        kernels[index] = Kernel::Vectorized;
+                    }
+                    if uses[id] == 1
+                        && simd::winograd::eligible(c)
+                        && let Some(packed) = pool.install(|| simd::winograd::pack(c, weights))
+                    {
+                        p.slots[id].initial = Some(packed);
+                        scratch = scratch.max(simd::winograd::size(c));
+                        kernels[index] = Kernel::Winograd;
+                        continue;
+                    }
+                    if let Some(&slot) = shared.get(&(id, c.output[3], simd::wide(c))) {
+                        s.src[1] = slot;
+                        continue;
+                    }
+                    let n = c.output[3];
+                    let width = if (simd::wide(c) && n > 16) || n.is_multiple_of(32) {
+                        32
+                    } else if n.is_multiple_of(16) {
+                        16
+                    } else {
+                        8
+                    };
+                    let rows = weights.len() / n;
+                    let mut panels = vec![0.; rows * n.next_multiple_of(width)];
+                    for (j, block) in panels.chunks_exact_mut(width * rows).enumerate() {
+                        for (row, v) in block.chunks_exact_mut(width).enumerate() {
+                            let start = row * n + j * width;
+                            let len = (n - j * width).min(width);
+                            v[..len].copy_from_slice(&weights[start..start + len]);
+                        }
+                    }
+                    if uses[id] == 1 {
+                        p.slots[id].initial = Some(panels);
+                    } else {
+                        // Other consumers may require the original layout.
+                        s.src[1] = p.slots.len();
+                        shared.insert((id, n, simd::wide(c)), s.src[1]);
+                        p.slots.push(Slot {
+                            size: panels.len(),
+                            initial: Some(panels),
+                        });
+                    }
+                }
+            }
+        }
+        let (input, steps) = layout.lower(&mut p, &mut kernels)?;
+        // Borrow session-owned result buffers as working storage. Constants,
+        // aliases and oversized slots stay in the arena and use a readback copy.
+        let (mut bound, mut copied) = (Vec::new(), Vec::new());
+        for (i, &id) in p.outputs.iter().enumerate() {
+            let slot = &mut p.slots[id];
+            if slot.initial.is_none()
+                && p.outputs.iter().filter(|&&s| s == id).count() == 1
+                && p.output_shapes
+                    .get(i)
+                    .and_then(|shape| shape.iter().try_fold(1usize, |x, &v| x.checked_mul(v)))
+                    == Some(slot.size)
+            {
+                slot.size = 0;
+                bound.push((i, id));
+            } else {
+                copied.push((i, id));
+            }
+        }
+        let slots = p
+            .slots
+            .into_iter()
+            .map(|s| s.initial.unwrap_or_else(|| vec![0.; s.size]))
+            .collect();
+        Ok(Box::new(Runner {
+            pool: dispatch::Dispatch::new(pool),
+            slots,
+            #[cfg(target_arch = "x86_64")]
+            row_map: simd::projection::RowMap::new(
+                steps
+                    .iter()
+                    .zip(&kernels)
+                    .filter_map(|(step, kernel)| match (&step.op, kernel) {
+                        (
+                            Op::MatMul { m, .. },
+                            Kernel::Compact(..) | Kernel::TanhGeluGate { .. },
+                        ) => Some(*m),
+                        _ => None,
+                    })
+                    .max()
+                    .unwrap_or_default(),
+            ),
+            steps,
+            kernels,
+            #[cfg(target_arch = "x86_64")]
+            scratch: vec![0.; scratch],
+            input,
+            input_transform,
+            bound,
+            copied,
         }))
     }
 }
+// A kernel can unwind while the output vectors serve as temporary slots.
+// Track only the completed swaps so even a failed binding is reversible.
+struct OutputBuffers<'a> {
+    slots: &'a mut [Vec<f32>],
+    outputs: &'a mut [Tensor],
+    bound: &'a [(usize, usize)],
+}
+
+impl<'a> OutputBuffers<'a> {
+    fn bind(
+        slots: &'a mut [Vec<f32>],
+        outputs: &'a mut [Tensor],
+        pairs: &'a [(usize, usize)],
+    ) -> Self {
+        let mut buffers = Self {
+            slots,
+            outputs,
+            bound: &[],
+        };
+        for (k, &(i, id)) in pairs.iter().enumerate() {
+            std::mem::swap(&mut buffers.slots[id], &mut buffers.outputs[i].data);
+            buffers.bound = &pairs[..=k];
+        }
+        buffers
+    }
+}
+
+impl Drop for OutputBuffers<'_> {
+    fn drop(&mut self) {
+        for &(i, id) in self.bound.iter().rev() {
+            std::mem::swap(&mut self.slots[id], &mut self.outputs[i].data);
+        }
+    }
+}
+
 impl Executable for Runner {
     fn device_name(&self) -> &str {
         "CPU"
     }
     fn run(&mut self, input: &[f32], outputs: &mut [Tensor]) -> Result<()> {
-        self.pool.install(|| {
-            self.slots[self.input][..input.len()].copy_from_slice(input);
-            for s in &self.steps {
-                let (left, right) = self.slots.split_at_mut(s.dst);
-                let (dst, right) = right.split_first_mut().unwrap();
-                let src = |i: usize| -> &[f32] {
-                    let j = s.src[i];
-                    if j < s.dst {
-                        &left[j]
-                    } else {
-                        &right[j - s.dst - 1]
+        self.pool.infer(|| {
+            let buffers = OutputBuffers::bind(&mut self.slots, outputs, &self.bound);
+            let target = &mut buffers.slots[self.input.owner][self.input.range.clone()];
+            match &self.input_transform {
+                Entry::Copy => copy(&mut target[..input.len()], input),
+                Entry::Permute(op) => execute(op, |_| input, &mut target[..input.len()]),
+                #[cfg(target_arch = "x86_64")]
+                Entry::Planar(filter) => unsafe { filter.run(input, target, &mut self.scratch) },
+            }
+            #[cfg(target_arch = "x86_64")]
+            let rows = &mut self.row_map;
+            for (s, &_kernel) in self.steps.iter().zip(&self.kernels) {
+                let (dst, src) = s.split(buffers.slots);
+                match (_kernel, &s.op) {
+                    #[cfg(target_arch = "x86_64")]
+                    (Kernel::Prefix(width), _) => {
+                        let len = rows.prefix(s.len, width);
+                        execute(&s.op, src, &mut dst[..len]);
+                        continue;
                     }
-                };
+                    #[cfg(target_arch = "x86_64")]
+                    (Kernel::NormResidual(side), Op::RmsNorm { width, epsilon }) => {
+                        sequence::rms_residual(
+                            *width,
+                            *epsilon,
+                            std::array::from_fn(src),
+                            side,
+                            dst,
+                        );
+                        continue;
+                    }
+                    (Kernel::Slice(from), Op::Permute { .. }) => {
+                        let source = &src(0)[from..];
+                        execute(&s.op, |_| source, &mut dst[..s.len]);
+                        continue;
+                    }
+                    (
+                        Kernel::Magnitude(magnitude),
+                        Op::Fourier {
+                            len,
+                            hop,
+                            frames,
+                            signal,
+                            window,
+                        },
+                    ) => {
+                        magnitude(
+                            [*len, *hop, *frames, *signal],
+                            src(0),
+                            window.then(|| src(1)),
+                            &mut dst[..s.len],
+                        );
+                        continue;
+                    }
+                    (Kernel::ResizeConcat, Op::Resize { input, scale }) => {
+                        traffic::resize_concat(*input, *scale, src(0), src(1), &mut dst[..s.len]);
+                        continue;
+                    }
+                    _ => {}
+                }
+                #[cfg(target_arch = "x86_64")]
+                if !matches!(_kernel, Kernel::Generic) {
+                    // SAFETY: only AVX-512 hosts select these kernels at load time.
+                    unsafe {
+                        match s.op {
+                            Op::MaxPool { .. } => {
+                                let Kernel::Pool(from) = _kernel else {
+                                    unreachable!()
+                                };
+                                simd::pool::run(&s.op, from, src(0), dst);
+                            }
+                            Op::Attention64 {
+                                tokens,
+                                queries,
+                                scale,
+                            } => {
+                                if let Kernel::SplitHeads(heads) = _kernel {
+                                    simd::split::run(
+                                        tokens,
+                                        heads,
+                                        scale,
+                                        [src(0), src(1), src(2)],
+                                        &mut dst[..s.len],
+                                        &mut self.scratch,
+                                    );
+                                    continue;
+                                }
+                                let Kernel::Interleaved(heads) = _kernel else {
+                                    unreachable!()
+                                };
+                                simd::attention64::<8>(
+                                    tokens,
+                                    queries,
+                                    heads,
+                                    [src(0), src(1), src(2)],
+                                    scale,
+                                    dst,
+                                )
+                            }
+                            Op::DepthTranspose { input, .. } => {
+                                if matches!(_kernel, Kernel::Joined) {
+                                    simd::transpose::run::<true>(
+                                        input,
+                                        src(0),
+                                        src(1),
+                                        src(2),
+                                        &mut dst[..s.len],
+                                    );
+                                } else {
+                                    simd::transpose::run::<false>(
+                                        input,
+                                        src(0),
+                                        src(1),
+                                        &[],
+                                        &mut dst[..s.len],
+                                    );
+                                }
+                            }
+                            Op::Copy { .. } => {
+                                stitch::write(&s.op, _kernel, src(0), &mut dst[..s.len])
+                            }
+                            Op::Conv(c) => {
+                                let params = (src(2), (s.src.len() == 4).then(|| src(3)));
+                                let dst = &mut dst[..s.len];
+                                if let Kernel::Upsample(width) = _kernel {
+                                    simd::resize::upsample(
+                                        c,
+                                        width,
+                                        [src(0), src(3)],
+                                        src(1),
+                                        src(2),
+                                        dst,
+                                    )
+                                } else if matches!(_kernel, Kernel::Joined) {
+                                    let mut parts = [src(0); 4];
+                                    for i in 3..s.src.len() {
+                                        parts[i - 2] = src(i);
+                                    }
+                                    simd::joined(c, &parts[..s.src.len() - 2], src(1), src(2), dst)
+                                } else if let Kernel::Subpixel(rows) = _kernel {
+                                    simd::subpixel(c, rows, src(0), src(1), src(2), dst);
+                                } else if matches!(_kernel, Kernel::ChannelsFirst) {
+                                    simd::channels_first(c, src(0), src(1), src(2), dst);
+                                } else if matches!(_kernel, Kernel::Winograd) {
+                                    simd::winograd::run(
+                                        c,
+                                        src(0),
+                                        src(1),
+                                        params,
+                                        dst,
+                                        &mut self.scratch,
+                                    );
+                                } else {
+                                    simd::conv(c, src(0), src(1), params, dst);
+                                }
+                            }
+                            Op::Rotary { prefix, period, .. } => {
+                                let Kernel::Rotated(layout) = _kernel else {
+                                    unreachable!()
+                                };
+                                heads::run(
+                                    layout,
+                                    prefix,
+                                    period,
+                                    [src(0), src(1), src(2)],
+                                    &mut dst[..s.len],
+                                )
+                            }
+                            Op::LayerNorm { width, epsilon } => simd::normalize(
+                                width,
+                                epsilon,
+                                src(0),
+                                src(1),
+                                src(2),
+                                &mut dst[..s.len],
+                            ),
+                            Op::MatMul { m, k, n } => {
+                                let target = &mut dst[..s.len];
+                                let panels = match _kernel {
+                                    Kernel::SwiGlu => {
+                                        simd::projection::swiglu(
+                                            [m, k, n],
+                                            std::array::from_fn(src),
+                                            target,
+                                        );
+                                        continue;
+                                    }
+                                    Kernel::TanhGeluGate { gate_first } => {
+                                        simd::projection::gate_pair(
+                                            rows,
+                                            [m, k, n],
+                                            [src(0), src(1), src(2)],
+                                            gate_first,
+                                            target,
+                                        );
+                                        continue;
+                                    }
+                                    Kernel::Window { groups, heads } => {
+                                        simd::window::run(
+                                            [groups, heads, m],
+                                            [src(0), src(1), src(2), src(3)],
+                                            (s.src.len() == 5).then(|| src(4)),
+                                            target,
+                                        );
+                                        continue;
+                                    }
+                                    Kernel::Projected(op, layout) => {
+                                        simd::projected(op, layout, [m, k, n], src, target);
+                                        continue;
+                                    }
+                                    Kernel::Compact(part, _)
+                                        if gate::run(
+                                            part,
+                                            rows,
+                                            [m, k, n],
+                                            src(0),
+                                            src(1),
+                                            target,
+                                        ) =>
+                                    {
+                                        continue;
+                                    }
+                                    Kernel::Compact(_, layout) | Kernel::Projection(layout) => {
+                                        layout
+                                    }
+                                    _ => unreachable!("missing projection schedule"),
+                                };
+                                simd::linear::<false>(panels, [m, k, n], src(0), src(1), target);
+                            }
+                            Op::MaxProjection { rows, k, n } => simd::linear::<true>(
+                                Panels::Direct,
+                                [s.len / n * rows, k, n],
+                                src(0),
+                                src(1),
+                                &mut dst[..s.len],
+                            ),
+                            _ => unreachable!(),
+                        }
+                    }
+                    continue;
+                }
                 execute(&s.op, src, &mut dst[..s.len]);
             }
-            for (out, &id) in outputs.iter_mut().zip(&self.outputs) {
-                let n = out.data.len();
-                out.data.copy_from_slice(&self.slots[id][..n]);
+            for &(i, id) in &self.copied {
+                let out = &mut buffers.outputs[i].data;
+                let n = out.len();
+                copy(out, &buffers.slots[id][..n]);
             }
         });
         Ok(())
     }
+}
+
+fn copy(dst: &mut [f32], src: &[f32]) {
+    dst.par_chunks_mut(32768)
+        .zip(src.par_chunks(32768))
+        .for_each(|(o, v)| o.copy_from_slice(v));
 }
 
 fn activate(a: Activation, v: f32) -> f32 {
@@ -83,11 +854,51 @@ fn index(mut i: usize, shape: &[usize], strides: &[usize]) -> usize {
     }
     j
 }
-fn execute<'a>(op: &Op, src: impl Fn(usize) -> &'a [f32], dst: &mut [f32]) {
+pub(crate) fn execute<'a>(op: &Op, src: impl Fn(usize) -> &'a [f32], dst: &mut [f32]) {
     let x = src(0);
     match *op {
+        Op::RmsNorm { width, epsilon } => sequence::rms(width, epsilon, x, src(1), dst),
+        Op::CumSum { width, inner } => sequence::cumsum(width, inner, x, dst),
+        Op::RotaryEmbedding {
+            heads,
+            width,
+            positions,
+        } => sequence::rotary(heads, width, positions, [x, src(1), src(2), src(3)], dst),
+        Op::MultiHeadAttention {
+            batch,
+            tokens,
+            heads,
+            kv_heads,
+            width,
+            scale,
+        } => sequence::attention(
+            [batch, tokens, heads, kv_heads, width],
+            scale,
+            [x, src(1), src(2), src(3)],
+            dst,
+        ),
+        Op::Reduce { .. }
+        | Op::LayerNorm { .. }
+        | Op::Gather { .. }
+        | Op::GatherElements { .. }
+        | Op::TopK { .. }
+        | Op::Remap { .. }
+        | Op::Upsample { .. }
+        | Op::DepthTranspose { .. }
+        | Op::Frames { .. }
+        | Op::Fourier { .. }
+        | Op::Map(_) => ops::execute(op, src, dst),
         Op::Conv(c) => conv(c, x, src(1), src(2), dst),
         Op::Unary(a) => {
+            #[cfg(target_arch = "x86_64")]
+            if matches!(a, Activation::Silu | Activation::Sigmoid)
+                && dst.len().is_multiple_of(16)
+                && is_x86_feature_detected!("avx512f")
+            {
+                // SAFETY: CPU capability checked above, full vectors only.
+                unsafe { simd::sigmoid(a, x, dst) };
+                return;
+            }
             dst.par_iter_mut()
                 .with_min_len(16384)
                 .zip(x)
@@ -105,35 +916,51 @@ fn execute<'a>(op: &Op, src: impl Fn(usize) -> &'a [f32], dst: &mut [f32]) {
                 Binary::Sub => v - w,
                 Binary::Mul => v * w,
                 Binary::Div => v / w,
+                Binary::IntDiv => (v / w).trunc(),
+                Binary::Max => v.max(w),
+                Binary::Pow => {
+                    if w == 2. {
+                        v * v
+                    } else {
+                        v.powf(w)
+                    }
+                }
+                Binary::GreaterEqual => (v >= w) as u8 as f32,
+                Binary::Equal => (v == w) as u8 as f32,
+                Binary::Mod => v - w * (v / w).floor(),
+                Binary::Fmod => v % w,
+                Binary::Greater => (v > w) as u8 as f32,
+                Binary::Less => (v < w) as u8 as f32,
             };
-            let direct = |s: &[usize]| {
-                s.iter()
-                    .zip(shape)
-                    .all(|(&stride, &len)| stride != 0 || len == 1)
-            };
-            if direct(a) && direct(b) {
-                dst.par_iter_mut()
-                    .with_min_len(16384)
-                    .zip(x)
-                    .zip(y)
-                    .for_each(|((o, &v), &w)| *o = f(v, w));
-            } else if direct(a) && b.iter().all(|&i| i == 0) {
-                let w = y[0];
-                dst.par_iter_mut()
-                    .with_min_len(16384)
-                    .zip(x)
-                    .for_each(|(o, &v)| *o = f(v, w));
-            } else {
-                dst.par_iter_mut()
-                    .with_min_len(2048)
-                    .enumerate()
-                    .for_each(|(i, o)| *o = f(x[index(i, shape, a)], y[index(i, shape, b)]));
+            match kind {
+                Binary::Add => broadcast(x, y, dst, shape, a, b, |x, y| x + y),
+                Binary::Mul => broadcast(x, y, dst, shape, a, b, |x, y| x * y),
+                Binary::Sub => broadcast(x, y, dst, shape, a, b, |x, y| x - y),
+                Binary::Div => broadcast(x, y, dst, shape, a, b, |x, y| x / y),
+                _ => broadcast(x, y, dst, shape, a, b, f),
             }
         }
         Op::Permute {
             ref shape,
             ref strides,
         } => {
+            if let [_, h, w, 3] = shape.as_slice()
+                && strides.as_slice() == [3 * h * w, *w, 1, h * w]
+            {
+                let plane = h * w;
+                dst.par_chunks_exact_mut(w * 3)
+                    .enumerate()
+                    .for_each(|(i, row)| {
+                        let start = i / h * 3 * plane + i % h * w;
+                        let r = &x[start..][..*w];
+                        let g = &x[start + plane..][..*w];
+                        let b = &x[start + 2 * plane..][..*w];
+                        for (j, pixel) in row.as_chunks_mut::<3>().0.iter_mut().enumerate() {
+                            *pixel = [r[j], g[j], b[j]];
+                        }
+                    });
+                return;
+            }
             let last = shape.len().saturating_sub(1);
             let width = shape.last().copied().unwrap_or(1);
             let stride = strides.last().copied().unwrap_or(1);
@@ -160,10 +987,7 @@ fn execute<'a>(op: &Op, src: impl Fn(usize) -> &'a [f32], dst: &mut [f32]) {
             dst_pitch,
         } => {
             if rows == 1 {
-                dst[to..to + width]
-                    .par_chunks_mut(32768)
-                    .zip(x[from..from + width].par_chunks(32768))
-                    .for_each(|(o, v)| o.copy_from_slice(v));
+                copy(&mut dst[to..to + width], &x[from..from + width]);
             } else {
                 dst.par_chunks_mut(dst_pitch)
                     .with_min_len((8192 / dst_pitch).max(1))
@@ -173,6 +997,35 @@ fn execute<'a>(op: &Op, src: impl Fn(usize) -> &'a [f32], dst: &mut [f32]) {
                         row[to..to + width].copy_from_slice(&x[start..start + width]);
                     });
             }
+        }
+        Op::ResizeSum {
+            output: [_, _, w, c],
+            ref scales,
+        } => {
+            let inputs = [x, src(1), if scales.len() == 3 { src(2) } else { &[] }];
+            dst.par_chunks_exact_mut(w * c)
+                .enumerate()
+                .for_each(|(row, out)| {
+                    let pixel = |i: usize, j: usize| {
+                        let [sy, sx] = scales[i];
+                        let start = (row / sy * (w / sx) + j / sx) * c;
+                        &inputs[i][start..start + c]
+                    };
+                    for (j, p) in out.chunks_exact_mut(c).enumerate() {
+                        let a = pixel(0, j);
+                        let b = pixel(1, j);
+                        if scales.len() == 3 {
+                            let d = pixel(2, j);
+                            for k in 0..c {
+                                p[k] = a[k] + b[k] + d[k];
+                            }
+                        } else {
+                            for k in 0..c {
+                                p[k] = a[k] + b[k];
+                            }
+                        }
+                    }
+                });
         }
         Op::Resize {
             input: [_, _, w, c],
@@ -189,6 +1042,7 @@ fn execute<'a>(op: &Op, src: impl Fn(usize) -> &'a [f32], dst: &mut [f32]) {
                 });
         }
         Op::MaxPool {
+            average,
             input: [_, h, w, c],
             output: [_, oh, ow, _],
             kernel: [kh, kw],
@@ -197,7 +1051,7 @@ fn execute<'a>(op: &Op, src: impl Fn(usize) -> &'a [f32], dst: &mut [f32]) {
         } => {
             dst.par_chunks_mut(ow * c).enumerate().for_each(|(i, row)| {
                 for (j, p) in row.chunks_exact_mut(c).enumerate() {
-                    p.fill(f32::NEG_INFINITY);
+                    p.fill(if average { 0. } else { f32::NEG_INFINITY });
                     for y in (i % oh * sy).saturating_sub(py)
                         ..(i % oh * sy + kh).saturating_sub(py).min(h)
                     {
@@ -206,15 +1060,117 @@ fn execute<'a>(op: &Op, src: impl Fn(usize) -> &'a [f32], dst: &mut [f32]) {
                         {
                             let k = ((i / oh * h + y) * w + u) * c;
                             for (v, &t) in p.iter_mut().zip(&x[k..k + c]) {
-                                *v = v.max(t)
+                                // Match the vector kernel on equal zeros and NaNs.
+                                if average {
+                                    *v += t;
+                                } else if t > *v {
+                                    *v = t;
+                                }
                             }
+                        }
+                    }
+                    if average {
+                        for v in p {
+                            *v /= (kh * kw) as f32;
                         }
                     }
                 }
             });
         }
+        #[cfg(target_arch = "x86_64")]
+        Op::Attention64 {
+            tokens,
+            queries,
+            scale,
+        } => {
+            // SAFETY: CPU compilation selects this only on AVX-512 hosts.
+            unsafe {
+                if queries < 8 {
+                    simd::attention64::<1>(tokens, queries, 1, [x, src(1), src(2)], scale, dst)
+                } else {
+                    simd::attention64::<8>(tokens, queries, 1, [x, src(1), src(2)], scale, dst)
+                }
+            }
+        }
+        #[cfg(all(feature = "wgpu", not(target_arch = "x86_64")))]
+        Op::Attention64 { .. } => unreachable!("only the WGPU backend fuses Attention64"),
+        #[cfg(all(feature = "wgpu", not(target_arch = "x86_64")))]
+        Op::Attention32 { .. } => unreachable!("only the WGPU backend fuses Attention32"),
+        Op::Rotary {
+            width,
+            period,
+            prefix,
+        } => transform::rotate(width, period, prefix, x, src(1), src(2), dst),
+        #[cfg(target_arch = "x86_64")]
+        Op::Attention32 { tokens } => {
+            // SAFETY: only the AVX-512 importer creates this internal step.
+            // The kernel checks the buffer lengths before loading vectors.
+            unsafe {
+                simd::attention(tokens, x, src(1), src(2), src(3)[0], dst);
+            }
+        }
+        #[cfg(all(feature = "wgpu", not(target_arch = "x86_64")))]
+        Op::BiasGelu { .. } | Op::BiasResidual { .. } => {
+            unreachable!("only WGPU fuses projection post-ops on this target")
+        }
+        #[cfg(target_arch = "x86_64")]
+        Op::BiasGelu { width, kind } => {
+            // SAFETY: this internal step is only created on AVX-512 hosts.
+            unsafe { simd::map_rows::<true>(kind, x, &src(1)[..width], dst) }
+        }
+        #[cfg(target_arch = "x86_64")]
+        Op::BiasResidual { width, scaled } => {
+            post::residual(
+                x,
+                &src(1)[..width],
+                src(2),
+                scaled.then(|| &src(3)[..width]),
+                dst,
+            );
+        }
+        Op::MaxProjection { rows, k, n } => {
+            let weights = src(1);
+            // Keep a small tile on the stack. Each weight load contributes
+            // to four rows, even when packing or AVX-512 is unavailable.
+            const TILE: usize = 128;
+            dst.par_chunks_exact_mut(n)
+                .enumerate()
+                .for_each(|(batch, output)| {
+                    let base = batch * rows * k;
+                    output
+                        .par_chunks_mut(TILE)
+                        .enumerate()
+                        .for_each(|(panel, peak)| {
+                            let col = panel * TILE;
+                            peak.fill(f32::NEG_INFINITY);
+                            for block in x[base..base + rows * k].chunks(4 * k) {
+                                let mut acc = [[0f32; TILE]; 4];
+                                for t in 0..k {
+                                    let w = &weights[t * n + col..][..peak.len()];
+                                    for (row, sum) in block.chunks_exact(k).zip(&mut acc) {
+                                        let a = row[t];
+                                        for (v, &b) in sum.iter_mut().zip(w) {
+                                            *v += a * b;
+                                        }
+                                    }
+                                }
+                                for row in &acc[..block.len() / k] {
+                                    for (v, &a) in peak.iter_mut().zip(row) {
+                                        *v = v.max(a);
+                                    }
+                                }
+                            }
+                        });
+                });
+        }
         Op::MatMul { m, k, n } => {
             let y = src(1);
+            #[cfg(target_arch = "x86_64")]
+            if is_x86_feature_detected!("avx512f") && n >= 16 {
+                // SAFETY: CPU capability checked above. The kernel checks all buffer lengths.
+                unsafe { simd::matmul(m, k, n, x, y, dst) };
+                return;
+            }
             dst.par_chunks_mut(n).enumerate().for_each(|(i, row)| {
                 row.fill(0.);
                 for l in 0..k {
@@ -234,6 +1190,12 @@ fn execute<'a>(op: &Op, src: impl Fn(usize) -> &'a [f32], dst: &mut [f32]) {
                 });
         }
         Op::Softmax { axis, inner } => {
+            #[cfg(target_arch = "x86_64")]
+            if is_x86_feature_detected!("avx512f") && inner == 1 && axis >= 16 {
+                // SAFETY: the CPU supports AVX-512 and the kernel handles tails.
+                unsafe { simd::softmax(axis, x, dst) };
+                return;
+            }
             dst.par_chunks_mut(axis * inner)
                 .enumerate()
                 .for_each(|(i, row)| {
@@ -278,15 +1240,6 @@ fn conv(c: Conv, x: &[f32], weights: &[f32], bias: &[f32], dst: &mut [f32]) {
             });
         return;
     }
-    #[cfg(target_arch = "x86_64")]
-    if is_x86_feature_detected!("avx512f")
-        && (oc.is_multiple_of(16) && (c.groups == 1 || c.groups == ic && ic == oc)
-            || oc == 8 && c.groups == 1)
-    {
-        // SAFETY: the CPU supports the target feature and the kernel masks 8-channel tails.
-        unsafe { simd::conv(c, x, weights, bias, dst) }
-        return;
-    }
     let cin = ic / c.groups;
     let cout = oc / c.groups;
     dst.par_chunks_mut(ow * oc)
@@ -306,6 +1259,20 @@ fn conv(c: Conv, x: &[f32], weights: &[f32], bias: &[f32], dst: &mut [f32]) {
                         }
                         let base = ((i / oh * h + y) * w + u) * ic;
                         for g in 0..c.groups {
+                            if cout == 16 {
+                                let mut acc: [f32; 16] =
+                                    p[g * 16..(g + 1) * 16].try_into().unwrap();
+                                for k in 0..cin {
+                                    let a = x[base + g * cin + k];
+                                    let off = ((r * kw + s) * cin + k) * oc + g * 16;
+                                    let row = &weights[off..off + 16];
+                                    for q in 0..16 {
+                                        acc[q] += a * row[q];
+                                    }
+                                }
+                                p[g * 16..(g + 1) * 16].copy_from_slice(&acc);
+                                continue;
+                            }
                             for k in 0..cin {
                                 let a = x[base + g * cin + k];
                                 let off = ((r * kw + s) * cin + k) * oc + g * cout;
@@ -324,4 +1291,91 @@ fn conv(c: Conv, x: &[f32], weights: &[f32], bias: &[f32], dst: &mut [f32]) {
                 }
             }
         });
+}
+
+fn broadcast(
+    x: &[f32],
+    y: &[f32],
+    dst: &mut [f32],
+    shape: &[usize],
+    a: &[usize],
+    b: &[usize],
+    f: impl Fn(f32, f32) -> f32 + Sync,
+) {
+    // Collapse a contiguous or scalar suffix so ordinary broadcasts
+    // only need to calculate offsets once per row.
+    let mut end = shape.len();
+    let mut width = 1;
+    let last = shape.iter().rposition(|&n| n > 1);
+    let sa = last.map_or(0, |i| a[i]);
+    let sb = last.map_or(0, |i| b[i]);
+    while end > 0 && (shape[end - 1] == 1 || a[end - 1] == width * sa && b[end - 1] == width * sb) {
+        end -= 1;
+        width *= shape[end];
+    }
+    let chunk = if end == 0 { 16384 } else { width };
+    dst.par_chunks_mut(chunk)
+        .with_min_len((4096 / chunk).max(1))
+        .enumerate()
+        .for_each(|(i, out)| {
+            let base = |s: &[usize], step| {
+                if end == 0 {
+                    i * chunk * step
+                } else {
+                    index(i, &shape[..end], &s[..end])
+                }
+            };
+            let x = &x[base(a, sa)..];
+            let y = &y[base(b, sb)..];
+            let len = out.len();
+            match (sa, sb) {
+                (1, 1) => {
+                    let x = &x[..len];
+                    let y = &y[..len];
+                    for j in 0..len {
+                        out[j] = f(x[j], y[j]);
+                    }
+                }
+                (1, 0) => {
+                    let x = &x[..len];
+                    let w = y[0];
+                    for j in 0..len {
+                        out[j] = f(x[j], w);
+                    }
+                }
+                (0, 1) => {
+                    let y = &y[..len];
+                    let v = x[0];
+                    for j in 0..len {
+                        out[j] = f(v, y[j]);
+                    }
+                }
+                (0, 0) => out.fill(f(x[0], y[0])),
+                _ => {
+                    for (j, value) in out.iter_mut().enumerate() {
+                        *value = f(x[j * sa], y[j * sb]);
+                    }
+                }
+            }
+        });
+}
+
+#[test]
+fn output_bindings_reverse_on_unwind() {
+    let mut slots = vec![vec![1.], vec![2.]];
+    let mut tensors = [Tensor {
+        typed: Default::default(),
+        shape: vec![1],
+        data: vec![3.],
+    }];
+    for pairs in [&[(0, 1)][..], &[(0, 1), (1, 0)]] {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let buffers = OutputBuffers::bind(&mut slots, &mut tensors, pairs);
+            assert_eq!(buffers.slots[1], [3.]);
+            panic!("simulated kernel failure");
+        }));
+        assert!(result.is_err());
+        assert_eq!(slots, [vec![1.], vec![2.]]);
+        assert_eq!(tensors[0].as_slice(), [3.]);
+    }
 }

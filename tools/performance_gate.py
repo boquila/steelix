@@ -1,0 +1,466 @@
+"""Audit every benchmark case. Report losses, ties, missing measurements and verified exceptions."""
+
+import json
+from collections import Counter
+from math import isfinite
+from pathlib import Path
+
+import batch_scaling
+import latency_plot
+
+METRICS = {
+    "samples_per_second": "Rate ↑",
+    "load_ms": "Load ↓",
+    "load_first_ms": "First ↓",
+    "mean_ms": "Mean ↓",
+    "median_ms": "Median ↓",
+    "p95_ms": "p95 ↓",
+    "p99_ms": "p99 ↓",
+    "ram": "RAM ↓",
+    "vram": "VRAM ↓",
+    "asan_requests_per_call": "Requests ↓",
+    "asan_frees_per_call": "Frees ↓",
+    "asan_requested_bytes_per_call": "Bytes ↓",
+    "rust_allocations_per_call": "Allocs ↓",
+    "rust_reallocations_per_call": "Resize ↓",
+    "rust_deallocations_per_call": "Frees ↓",
+    "rust_bytes_allocated_per_call": "Bytes ↓",
+}
+
+
+def validate_inputs(model, inputs):
+    """Verify the exact graph and feed represented by each suite batch."""
+    import re
+
+    from study import GEMMA, GEMMA_FILES, MANIFEST, MODELS, PHOTOS
+    from text_inputs import PASSAGES, TEXT_HASHES
+
+    if not isinstance(inputs, dict) or set(inputs) != {"1", "4", "8"}:
+        raise ValueError(f"{model} has missing or extra benchmark inputs")
+    spec = MANIFEST["suite"][model]
+    photos = [*PHOTOS, *(f"{name} (horizontal flip)" for name in PHOTOS)]
+    methods = {}
+    for key, source in inputs.items():
+        if not isinstance(source, dict):
+            raise ValueError(f"Missing {model} batch {key} input details")
+        batch = int(key)
+        methods[key] = "file_sha256"
+        if model == GEMMA:
+            required = {
+                "model_sha256": GEMMA_FILES["model.onnx"]["sha256"],
+                "external_sha256": GEMMA_FILES["model.onnx_data"]["sha256"],
+                "tokenizer_sha256": GEMMA_FILES["tokenizer.json"]["sha256"],
+                "samples": list(PASSAGES)[:batch],
+                "tokens_per_passage": [63, 43, 77, 42, 62, 44, 90, 37][:batch],
+                "input_sha256": TEXT_HASHES[batch],
+                "shape": [batch, 128],
+                "inputs": ["input_ids", "attention_mask"],
+                "dtype": "int64",
+            }
+            if any(source.get(k) != v for k, v in required.items()):
+                raise ValueError("Text benchmark differs from study.json")
+            continue
+        pinned = MODELS.get(model, spec)
+        if (
+            source.get("shape") != [batch, *pinned["shape"][1:]]
+            or source.get("samples") != spec.get("samples", photos)[:batch]
+            or source.get("input_sha256") != spec["input_sha256"][key]
+            or source.get("dtype", "float32") != "float32"
+        ):
+            raise ValueError(f"{model} batch {batch} feed differs from study.json")
+        digest = source.get("model_sha256")
+        if model == "yolo26n-seg":
+            # A fresh export can change ModelProto metadata. Existing records
+            # without a GraphProto digest must match the complete file exactly.
+            signature = {
+                "graph_sha256": spec["graph_sha256"][key],
+                "ir_version": spec["ir_version"],
+                "opsets": spec["opsets"],
+            }
+            changed = digest != spec["model_sha256"][key]
+            if changed:
+                methods[key] = "graph_sha256_ir_opsets"
+            if not isinstance(digest, str) or not re.fullmatch(r"[a-f0-9]{64}", digest):
+                raise ValueError("Benchmark graph differs from study.json")
+            if (changed or signature.keys() & source.keys()) and any(
+                source.get(k) != v for k, v in signature.items()
+            ):
+                raise ValueError("Benchmark graph differs from study.json")
+        elif digest != pinned["sha256"]:
+            raise ValueError("Benchmark graph differs from study.json")
+    return methods
+
+
+def validate_protocol(data):
+    """Only the official comparison needs these settings. Rendering stays portable."""
+    from study import GEMMA
+
+    settings = data.get("methodology", {})
+    if settings.get("batch_sizes") != [1, 4, 8]:
+        raise ValueError("Missing benchmark batch")
+    if (
+        settings
+        != {
+            "batch_sizes": [1, 4, 8],
+            "repeats": 3,
+            "runs": 100,
+            "warmup": 10,
+            "threads": 8,
+            "precision": "FP32",
+            "percentile": "nearest rank within trial, then median across trials",
+        }
+        or data["host"].get("threads") != 8
+    ):
+        raise ValueError("Changed benchmark methodology")
+    # Older, byte-identical records did not repeat the policy in checks.
+    checks = [
+        row
+        for row in data["checks"]
+        if "graph_validation" in data or "cpu_fallback_allowed" in row
+    ]
+    for row in data["trials"] + checks:
+        fallback = (
+            data["model"] in ("dinov3-vits16", GEMMA)
+            and row["runtime"] == "ort"
+            and row["backend"] == "wgpu"
+        )
+        if row.get("cpu_fallback_allowed") is not fallback:
+            raise ValueError("Changed benchmark provider policy")
+
+
+def valid_outputs(model, batch, outputs):
+    """Keep elementwise checks on every task output. Also check each text vector."""
+    from study import GEMMA
+
+    if not outputs:
+        return False
+    signatures = [(o["name"], o["shape"]) for o in outputs]
+    expected = {
+        "yolo26n-seg": [
+            ("output0", [batch, 116, 8400]),
+            ("output1", [batch, 32, 160, 160]),
+        ],
+        "dinov3-vits16": [("image_embeds", [batch, 384])],
+        "perch-v2": [
+            ("embedding", [batch, 1536]),
+            ("spatial_embedding", [batch, 16, 4, 1536]),
+            ("spectrogram", [batch, 500, 128]),
+            ("label", [batch, 14795]),
+        ],
+        GEMMA: [
+            ("last_hidden_state", [batch, 128, 768]),
+            ("sentence_embedding", [batch, 768]),
+        ],
+    }
+    if signatures != expected.get(model):
+        return False
+    if model != GEMMA:
+        return all(o["outside_tolerance"] == 0 for o in outputs)
+    for o, count in zip(outputs, (128 * batch, batch), strict=True):
+        if not (
+            o.get("vectors") == count
+            and o.get("outside_vector_tolerance") == 0
+            and 0 <= o.get("max_vector_error_fraction", float("inf")) <= 1
+            and 0 <= o.get("max_vector_rms_error", float("inf")) < float("inf")
+            and 0.9999999 <= o.get("min_cosine", -1) <= 1
+        ):
+            return False
+    return outputs[1]["outside_tolerance"] == 0
+
+
+def outcome(a, b, higher=False):
+    if a is None or b is None or not isfinite(a) or not isfinite(b):
+        return "missing"
+    if a == b:
+        return "tie"
+    return "steelix" if (a > b if higher else a < b) else "ort"
+
+
+def sequential_label(steelix, ort):
+    if not (steelix or ort):
+        return ""
+    who = "both" if steelix and ort else "Steelix" if steelix else "ORT"
+    return f" ({who} sequential)"
+
+
+def matrix(results):
+    for data, groups in results:
+        for device, batch, pair in groups:
+            a, b = pair["steelix"], pair["ort"]
+            scores = {}
+            for key in METRICS:
+                if key == "vram" and device == "CPU":
+                    continue
+                left, right = (
+                    p["alloc"] if key.startswith(("rust_", "asan_")) else p
+                    for p in (a, b)
+                )
+                scores[key] = outcome(
+                    left.get(key), right.get(key), key == "samples_per_second"
+                )
+            yield data["model"], device, batch, scores
+
+
+def batch_gains(results, models):
+    return {
+        (case.model, device, batch): outcome(*pair, higher=True)
+        for batch in (4, 8)
+        for case in batch_scaling.suite_scaling(results, models, batch)
+        for device, pair in [("CPU", case.cpu), ("GPU", case.wgpu)]
+    }
+
+
+def chart(results, models, path):
+    from matplotlib import pyplot as plt
+    from matplotlib.patches import Rectangle
+
+    rows = list(matrix(results))
+    gains = batch_gains(results, models)
+    columns = list(METRICS.items())
+    columns.insert(1, ("batch_gain", "Gain ↑"))
+    api, baseline, fallback = latency_plot.gpu_backends(results, models)
+    fig, ax = plt.subplots(figsize=(18, 2.35 + 0.38 * len(rows)))
+    left = -6
+    ax.set_xlim(left - 0.1, len(columns))
+    ax.set_ylim(len(rows) + (1.7 if fallback else 0.95), -4)
+    ax.axis("off")
+
+    def label(x, y, t, left=False, size=9, bold=False):
+        ax.text(
+            x,
+            y,
+            t,
+            ha="left" if left else "center",
+            va="center",
+            color="#172633",
+            fontsize=size,
+            weight="bold" if bold else "normal",
+        )
+
+    label(left, -3.5, "Which runtime leads?", True, 16, True)
+    label(
+        left,
+        -2.55,
+        "S = Steelix    ·    O = ONNX Runtime    ·    = tie    ·    ? missing    ·    ↑ higher wins    ·    ↓ lower wins    ·    Gain = throughput relative to batch 1",
+        True,
+        10,
+    )
+    label(11.5, -1.68, "ASan heap", size=9, bold=True)
+    label(15, -1.68, "Rust only", size=9, bold=True)
+    for x in (10, 13):
+        ax.axvline(x, color="white", linewidth=3)
+    for j, (_, title) in enumerate(columns):
+        label(j + 0.5, -0.75, title.replace(" ", "\n"), size=8.5, bold=True)
+    colors = {
+        "steelix": ("#bcf4d0", "S"),
+        "ort": ("#ded9fa", "O"),
+        "tie": ("#eceff2", "="),
+        "missing": ("#ffdea2", "?"),
+    }
+    for i, (name, device, batch, scores) in enumerate(rows):
+        if i == 0 or name != rows[i - 1][0]:
+            label(left, i + 0.5, models[name][0], True, 10, True)
+        label(-2.05, i + 0.5, "CPU" if device == "CPU" else "WGPU*", True)
+        label(-0.72, i + 0.5, f"B{batch}")
+        if batch != 1:
+            scores["batch_gain"] = gains[models[name][0], device, batch]
+        for j, (key, _) in enumerate(columns):
+            if key not in scores:
+                continue
+            color, symbol = colors[scores[key]]
+            ax.add_patch(
+                Rectangle(
+                    (j + 0.025, i + 0.04), 0.95, 0.92, facecolor=color, edgecolor="none"
+                )
+            )
+            label(j + 0.5, i + 0.5, symbol, bold=True)
+    label(
+        left,
+        len(rows) + 0.55,
+        f"B = batch size   ·   * Steelix {api} vs ONNX Runtime {baseline}   ·   CPU has no VRAM measurement",
+        True,
+        10,
+    )
+    if fallback:
+        label(left, len(rows) + 1.3, fallback, True, 10)
+    fig.savefig(path, dpi=150, bbox_inches="tight", pad_inches=0.12)
+    plt.close(fig)
+
+
+def audit(suite, hub, urls):
+    from performance_report import MODELS, summarize, trial_row
+    from study_report import (
+        BACKENDS,
+        BATCHES,
+        clear_lead,
+        adapter_id,
+        hub_api,
+        wgpu_api,
+        latency,
+        output_status,
+        validate_coverage,
+    )
+
+    if [m["model"] for m in suite["models"]] != list(MODELS) or not hub:
+        raise ValueError("Incomplete comparison")
+    validate_coverage(hub, urls)
+    first = next(iter(hub.values()))
+    for model in suite["models"]:
+        host = model["host"]
+        if (
+            any(host.get(k) != v for k, v in first["host"].items())
+            or model["ort_build"] != first["ort_build"]
+        ):
+            raise ValueError("Host or runtime changed between comparisons")
+        for rt in ("ort", "steelix"):
+            if any(
+                adapter_id(rt, row[f"{rt}-wgpu-{b}"].get("device", host[rt + "_gpu"]))
+                != adapter_id(rt, host[rt + "_gpu"])
+                for row in hub.values()
+                for b in BATCHES
+            ):
+                raise ValueError("Adapter changed between comparisons")
+        validate_protocol(model)
+        methods = validate_inputs(model["model"], model.get("inputs"))
+        legacy = dict.fromkeys(methods, "file_sha256")
+        if model.get("graph_validation", legacy) != methods:
+            raise ValueError("Missing or incorrect graph validation method")
+    builds = suite["models"][0]["binaries"]
+    expected_binaries = {r: builds[r + "-timing"] for r in ("steelix", "ort")}
+    if any(v.get("binaries") != expected_binaries for v in hub.values()):
+        yield "Study", "benchmark executables", "different build"
+    results = []
+    for data in suite["models"]:
+        if data["binaries"] != builds:
+            raise ValueError("Mixed benchmark executables")
+        results.append((data, summarize(data, [trial_row(t) for t in data["trials"]])))
+        expected = {
+            (batch, device, rt)
+            for batch in (1, 4, 8)
+            for device in BACKENDS
+            for rt in ("ort", "steelix")
+        }
+        actual = {
+            (c["batch"], c["backend"], c["runtime"])
+            for c in data["checks"]
+            if valid_outputs(data["model"], c["batch"], c["outputs"])
+        }
+        signatures = {
+            tuple((o["name"], tuple(o["shape"][1:])) for o in c["outputs"])
+            for c in data["checks"]
+        }
+        if (
+            actual != expected
+            or len(data["checks"]) != len(expected)
+            or len(signatures) != 1
+            or any(
+                o["shape"][:1] != [c["batch"]]
+                for c in data["checks"]
+                for o in c["outputs"]
+            )
+        ):
+            yield data["model"], "output check", "missing or failed"
+    labels = {
+        (
+            model["model"],
+            device,
+            batch,
+        ): f"{model['model']} {pair['steelix']['backend']} vs {pair['ort']['backend']} batch {batch}"
+        for model, groups in results
+        for device, batch, pair in groups
+    }
+    at_floor = {
+        (model["model"], device, batch, key)
+        for model, groups in results
+        for device, batch, pair in groups
+        for key in METRICS
+        if key.startswith(("rust_", "asan_"))
+        and all(v["alloc"].get(key) == 0 for v in pair.values())
+    }
+    for name, device, batch, scores in matrix(results):
+        for key, status in scores.items():
+            if status != "steelix":
+                yield (
+                    labels[name, device, batch],
+                    key,
+                    "both zero" if (name, device, batch, key) in at_floor else status,
+                )
+    suite_api = next(
+        pair["steelix"]["backend"]
+        for device, _, pair in results[0][1]
+        if device == "GPU"
+    )
+    for cases, batch, api in [
+        (batch_scaling.suite_scaling(results, MODELS, 4), 4, suite_api),
+        (batch_scaling.suite_scaling(results, MODELS, 8), 8, suite_api),
+        *((batch_scaling.hub_scaling(hub, b), b, None) for b in BATCHES[1:]),
+    ]:
+        for case in cases:
+            current_api = api or hub_api({case.model: hub[case.model]}, (1, batch))
+            gpu = f"{current_api} vs WebGPU" + (" + CPU" if case.hybrid else "")
+            for device, provider in (("cpu", "CPU"), ("wgpu", gpu)):
+                status = outcome(*getattr(case, device), higher=True)
+                if status != "steelix":
+                    calls = sequential_label(
+                        device in case.sequential, device in case.baseline_sequential
+                    )
+                    yield (
+                        f"{case.model} {provider} batch 1 to {batch}{calls}",
+                        "throughput gain",
+                        status,
+                    )
+    for name, row in hub.items():
+        for runtime, label in (("steelix", "Study"), ("ort", "ORT")):
+            check = output_status(name, row, runtime)
+            if check != "matched":
+                yield name, f"{label} output check", check
+        for batch in BATCHES:
+            for device in BACKENDS:
+                key = f"{device}-{batch}"
+                candidate, baseline = row[f"steelix-{key}"], row[f"ort-{key}"]
+                provider = (
+                    "CPU"
+                    if device == "cpu"
+                    else f"{wgpu_api(row, batch)} vs WebGPU"
+                    + (" + CPU" if baseline.get("cpu_fallback_allowed") else "")
+                )
+                case = f"{name} {provider} batch {batch}"
+                if batch > 1:
+                    case += sequential_label(
+                        candidate.get("execution_batch") == 1,
+                        baseline.get("execution_batch") == 1,
+                    )
+                status = outcome(latency(candidate), latency(baseline))
+                if status == "steelix" and not clear_lead(candidate, baseline):
+                    status = "small or inconsistent lead"
+                if status != "steelix":
+                    yield case, "Study latency", status
+                rate = outcome(
+                    batch_scaling.rate(candidate, batch),
+                    batch_scaling.rate(baseline, batch),
+                    higher=True,
+                )
+                if rate != "steelix":
+                    yield case, "Study throughput", rate
+
+
+if __name__ == "__main__":
+    from study import MODELS
+
+    docs = Path(__file__).resolve().parents[1] / "docs"
+    findings = list(
+        audit(
+            json.loads((docs / "performance-comparison.json").read_bytes()),
+            json.loads((docs / "hub-results.json").read_bytes()),
+            [f"{name}.onnx" for name in MODELS],
+        )
+    )
+    failures = []
+    for case, key, status in findings:
+        print(case, key, status, sep="\t")
+        if status not in {"both zero", "low scores only"}:
+            failures.append((case, key, status))
+    if failures:
+        raise SystemExit(
+            f"Merge blocked. {dict(Counter(reason for _, _, reason in failures))}"
+        )

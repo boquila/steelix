@@ -2,16 +2,84 @@
 //! to reusable storage slots, including packed weights and the input.
 use crate::{Result, value::Tensor};
 
+#[cfg(any(target_arch = "x86_64", feature = "wgpu"))]
+pub(crate) mod attention;
+mod direct;
+#[cfg(any(target_arch = "x86_64", feature = "wgpu"))]
+pub(crate) mod post;
+#[cfg(any(target_arch = "x86_64", feature = "wgpu"))]
+pub(crate) mod rotary;
+#[cfg(any(target_arch = "x86_64", feature = "wgpu"))]
+mod select;
+
+pub(crate) const MAX_ELEMENTS: usize = 1 << 28;
+
+/// A plan constructed and shape-checked by the ONNX importer. User-built
+/// plans always go through the public, validated backend entry points.
+#[doc(hidden)]
+pub struct ImportedPlan(pub(crate) Plan);
+
+impl ImportedPlan {
+    // Each backend can finish fusing operations before temporary buffers alias.
+    pub(crate) fn finish(mut self) -> Result<Plan> {
+        self.0.reuse();
+        // Only live buffers need storage. In particular, fused attention
+        // does not materialize its quadratic matrix of probabilities.
+        anyhow::ensure!(
+            self.0.slots.iter().all(|s| s.size <= MAX_ELEMENTS),
+            "tensor exceeds storage limit"
+        );
+        Ok(self.0)
+    }
+}
+
 pub trait Backend {
+    /// Optionally start device setup during model import. The returned
+    /// backend owns this session's setup and any batch fallback attempts.
+    fn prepare(&self) -> Option<Box<dyn Backend>> {
+        None
+    }
+
+    #[doc(hidden)]
+    fn compile_imported(&self, plan: ImportedPlan) -> Result<Box<dyn Executable>> {
+        self.compile_owned(plan.finish()?)
+    }
+
     fn compile(&self, plan: &Plan) -> Result<Box<dyn Executable>>;
+
+    /// A backend can take ownership of constant buffers to avoid copying them.
+    fn compile_owned(&self, plan: Plan) -> Result<Box<dyn Executable>> {
+        self.compile(&plan)
+    }
 }
 pub trait Executable: Send {
     fn device_name(&self) -> &str {
         std::any::type_name::<Self>()
     }
+    /// Write every output in ONNX order into the supplied FP32 buffers
+    /// using [Tensor::as_mut_slice].
     fn run(&mut self, input: &[f32], outputs: &mut [Tensor]) -> Result<()>;
+
+    /// A backend owning host-readable results can opt out of session
+    /// scratch buffers. [Self::run_borrowed] must then also accept an
+    /// empty output slice. [Self::run] must still support caller buffers.
+    fn lends_outputs(&self) -> bool {
+        false
+    }
+
+    /// Return every tensor in ONNX order and shape, readable until the
+    /// next call. The default lends the buffers filled by [Self::run].
+    fn run_borrowed<'a>(
+        &'a mut self,
+        input: &[f32],
+        outputs: &'a mut [Tensor],
+    ) -> Result<&'a [Tensor]> {
+        self.run(input, outputs)?;
+        Ok(outputs)
+    }
 }
 
+#[derive(Clone)]
 pub struct Plan {
     pub slots: Vec<Slot>,
     pub steps: Vec<Step>,
@@ -21,6 +89,7 @@ pub struct Plan {
     pub input_shape: Vec<usize>,
     pub output_shapes: Vec<Vec<usize>>,
 }
+#[derive(Clone)]
 pub struct Slot {
     pub size: usize,
     pub initial: Option<Vec<f32>>,
@@ -46,6 +115,44 @@ pub enum Binary {
     Sub,
     Mul,
     Div,
+    IntDiv,
+    Pow,
+    Max,
+    Equal,
+    GreaterEqual,
+    Mod,
+    Fmod,
+    Greater,
+    Less,
+}
+#[derive(Debug, Clone, Copy)]
+pub enum Map {
+    Neg,
+    Abs,
+    Cos,
+    Sin,
+    Exp,
+    Log,
+    Sqrt,
+    Floor,
+    Ceil,
+    Trunc,
+    Erf,
+    Gelu,
+    TanhGelu,
+    /// Fused x * (1 + erf(x / sqrt(2))) * 0.5 with the original operation order.
+    ErfGelu,
+    Not,
+    Bool,
+    Clip(f32, f32),
+}
+#[derive(Debug, Clone, Copy)]
+pub enum Reduction {
+    Sum,
+    Mean,
+    L2,
+    Max,
+    ArgMax,
 }
 
 #[derive(Debug, Clone)]
@@ -53,6 +160,82 @@ pub enum Op {
     /// NHWC, kernel `[ky,kx,input/group,output]`, bias `[output]`.
     Conv(Conv),
     Unary(Activation),
+    Map(Map),
+    Reduce {
+        kind: Reduction,
+        width: usize,
+        inner: usize,
+    },
+    /// Normalize the last dimension and multiply by a learned scale.
+    RmsNorm {
+        width: usize,
+        epsilon: f32,
+    },
+    CumSum {
+        width: usize,
+        inner: usize,
+    },
+    /// Split-half rotary embeddings for [batch, tokens, heads, width].
+    RotaryEmbedding {
+        heads: usize,
+        width: usize,
+        positions: usize,
+    },
+    /// Scaled dot product attention with an additive bias and optional shared K/V heads.
+    MultiHeadAttention {
+        batch: usize,
+        tokens: usize,
+        heads: usize,
+        kv_heads: usize,
+        width: usize,
+        scale: f32,
+    },
+    LayerNorm {
+        width: usize,
+        epsilon: f32,
+    },
+    Gather {
+        width: usize,
+        inner: usize,
+        indices: usize,
+    },
+    GatherElements {
+        width: usize,
+        inner: usize,
+        count: usize,
+    },
+    TopK {
+        width: usize,
+        k: usize,
+    },
+    Remap {
+        inner: usize,
+    },
+    Upsample {
+        input: [usize; 4],
+        output: [usize; 4],
+    },
+    DepthTranspose {
+        input: [usize; 4],
+        output: [usize; 4],
+    },
+    /// Contiguous windows with zero padding. One frame pads one axis.
+    Frames {
+        signal: usize,
+        frames: usize,
+        len: usize,
+        hop: usize,
+        left: usize,
+    },
+    /// Real one-sided transform. A short unwindowed signal is zero-extended.
+    Fourier {
+        len: usize,
+        hop: usize,
+        frames: usize,
+        signal: usize,
+        window: bool,
+    },
+
     Binary {
         kind: Binary,
         shape: Vec<usize>,
@@ -80,12 +263,58 @@ pub enum Op {
     GlobalAveragePool {
         spatial: usize,
     },
+    /// Split-half rotary embedding. Each period of rotated elements
+    /// follows a prefix of unrotated elements in the same attention head.
+    #[doc(hidden)]
+    #[non_exhaustive]
+    Rotary {
+        width: usize,
+        period: usize,
+        prefix: usize,
+    },
+    /// Internal kernel for softmax((Q @ transpose(K)) * scale) @ V.
+    #[cfg(any(target_arch = "x86_64", feature = "wgpu"))]
+    #[doc(hidden)]
+    #[non_exhaustive]
+    Attention64 {
+        tokens: usize,
+        queries: usize,
+        scale: f32,
+    },
+    /// Attention with 32 channels per head, producing transposed values.
+    #[cfg(any(target_arch = "x86_64", feature = "wgpu"))]
+    #[doc(hidden)]
+    #[non_exhaustive]
+    Attention32 {
+        tokens: usize,
+    },
+    #[cfg(any(target_arch = "x86_64", feature = "wgpu"))]
+    #[doc(hidden)]
+    #[non_exhaustive]
+    BiasGelu {
+        width: usize,
+        kind: Map,
+    },
+    #[cfg(any(target_arch = "x86_64", feature = "wgpu"))]
+    #[doc(hidden)]
+    #[non_exhaustive]
+    BiasResidual {
+        width: usize,
+        scaled: bool,
+    },
+    /// Shared matrix projection followed by a maximum over each group of rows.
+    MaxProjection {
+        rows: usize,
+        k: usize,
+        n: usize,
+    },
     MatMul {
         m: usize,
         k: usize,
         n: usize,
     },
     MaxPool {
+        average: bool,
         input: [usize; 4],
         output: [usize; 4],
         kernel: [usize; 2],
@@ -95,6 +324,11 @@ pub enum Op {
     Resize {
         input: [usize; 4],
         scale: [usize; 2],
+    },
+    /// Add two or three NHWC maps after nearest-neighbor upsampling.
+    ResizeSum {
+        output: [usize; 4],
+        scales: Vec<[usize; 2]>,
     },
 }
 #[derive(Debug, Clone, Copy)]
@@ -109,6 +343,24 @@ pub struct Conv {
 }
 
 impl Plan {
+    /// Count consumers, including outputs retained by the caller.
+    pub(crate) fn uses(&self) -> Vec<usize> {
+        let mut uses = vec![0; self.slots.len()];
+        for &id in self.steps.iter().flat_map(|s| &s.src).chain(&self.outputs) {
+            uses[id] += 1;
+        }
+        uses
+    }
+
+    /// The last writer of a value, including multi-part concatenations.
+    #[cfg(any(target_arch = "x86_64", feature = "wgpu"))]
+    pub(crate) fn producers(&self) -> Vec<Option<usize>> {
+        let mut producer = vec![None; self.slots.len()];
+        for (i, s) in self.steps.iter().enumerate() {
+            producer[s.dst] = Some(i);
+        }
+        producer
+    }
     // At load time each value first has a unique slot. Reuse an expired
     // activation with the closest capacity. Constants live across runs.
     pub(crate) fn reuse(&mut self) {
