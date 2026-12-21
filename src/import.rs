@@ -391,22 +391,7 @@ pub(crate) fn load_from(
         outputs.push(Outlet::typed(out.name, d.shape, element));
     }
     ensure!(!outputs.is_empty(), "graph has no outputs");
-    fold::unpack(&mut b.plan);
-    // Layout rewrites may leave unused gathers or transposes. Walk
-    // backward from every observable output, keeping all partial writers.
-    let mut live = vec![false; b.plan.slots.len()];
-    for &id in &b.plan.outputs {
-        live[id] = true;
-    }
-    for s in b.plan.steps.iter().rev() {
-        if live[s.dst] {
-            for &id in &s.src {
-                live[id] = true;
-            }
-        }
-    }
-    b.plan.steps.retain(|s| live[s.dst]);
-    fold::fuse(&mut b.plan);
+    simplify(&mut b.plan);
     let checks = b.checks(&inputs)?;
     Ok(Loaded {
         plan: b.plan,
@@ -415,6 +400,26 @@ pub(crate) fn load_from(
         lookups,
         checks,
     })
+}
+
+/// Apply layout rewrites before specializing the batch or reusing storage.
+pub(crate) fn simplify(plan: &mut Plan) {
+    fold::unpack(plan);
+    // Layout rewrites may leave unused gathers or transposes. Walk
+    // backward from every observable output, keeping all partial writers.
+    let mut live = vec![false; plan.slots.len()];
+    for &id in &plan.outputs {
+        live[id] = true;
+    }
+    for s in plan.steps.iter().rev() {
+        if live[s.dst] {
+            for &id in &s.src {
+                live[id] = true;
+            }
+        }
+    }
+    plan.steps.retain(|s| live[s.dst]);
+    fold::fuse(plan);
 }
 
 impl Builder {
