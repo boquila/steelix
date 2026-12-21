@@ -880,6 +880,28 @@ fn projection_tiles_do_not_cross_batch_edges() {
     }
 }
 
+#[test]
+#[ignore = "requires a WGPU adapter"]
+fn projection_stages_each_depth_slice_in_order() {
+    // Every output column selects one input element. Cover every depth
+    // slice, including the last prefetch, with different rows and batches.
+    for (m, k, n) in [(97, 384, 384), (513, 384, 1024), (833, 384, 640)] {
+        let x: Vec<_> = (1..=2 * m * k).map(|i| i as f32).collect();
+        let mut w = vec![0.0; 2 * k * n];
+        let mut expected = Vec::with_capacity(2 * m * n);
+        for b in 0..2 {
+            let select = |j| (j + b * 31) % k;
+            for j in 0..n {
+                w[(b * k + select(j)) * n + j] = 1.0;
+            }
+            for row in b * m..(b + 1) * m {
+                expected.extend((0..n).map(|j| x[row * k + select(j)]));
+            }
+        }
+        check(Op::MatMul { m, k, n }, &[&x, &w], &expected);
+    }
+}
+
 fn channel_gate_plan(k: usize, n: usize, residual: bool, flat: bool) -> Plan {
     let (b, h, w) = (3, 5, 7);
     let rows = b * h * w;
