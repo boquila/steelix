@@ -65,6 +65,13 @@ pub(super) fn rotary(
         });
 }
 
+#[cfg(target_arch = "x86_64")]
+fn identical_rows(values: &[f32], width: usize) -> bool {
+    // Bitwise comparisons preserve signed zeros and NaN payloads.
+    let bits: &[u32] = bytemuck::cast_slice(values);
+    bits[width..] == bits[..bits.len() - width]
+}
+
 pub(super) fn attention(
     [batch, tokens, heads, kv_heads, width]: [usize; 5],
     scale: f32,
@@ -102,32 +109,69 @@ pub(super) fn attention(
         && width.is_multiple_of(32)
         && is_x86_feature_detected!("avx512f")
     {
-        dst.par_chunks_exact_mut(8 * width)
-            .enumerate()
-            .for_each(|(i, out)| {
-                let first = i * 8;
-                let b = first / (tokens * heads);
-                let start = b * tokens * width;
-                // Each tile stays within a batch. All eight queries use the same
-                // key and value rows, even when the tile spans several heads.
-                let rows = [
-                    &q[first * width..][..8 * width],
-                    &k[start..][..tokens * width],
-                    &v[start..][..tokens * width],
-                    &bias[b * heads * tokens * tokens..][..heads * tokens * tokens],
-                ];
-                // SAFETY: AVX-512 is available. The slices above contain a full
-                // tile, complete key/value panels, and every bias row in the batch.
-                unsafe {
-                    super::simd::shared_kv(
-                        [tokens, heads, width],
-                        first % (tokens * heads),
-                        scale,
-                        rows,
-                        out,
-                    )
-                };
-            });
+        let process = |first: usize, out: &mut [f32]| {
+            let b = first / (tokens * heads);
+            let start = b * tokens * width;
+            // Each tile stays within a batch. All eight queries use the same
+            // key and value rows, even when the tile spans several heads.
+            let rows = [
+                &q[first * width..][..8 * width],
+                &k[start..][..tokens * width],
+                &v[start..][..tokens * width],
+                &bias[b * heads * tokens * tokens..][..heads * tokens * tokens],
+            ];
+            // SAFETY: AVX-512 is available. The slices above contain a full
+            // tile, complete key/value panels, and every bias row in the batch.
+            unsafe {
+                super::simd::shared_kv(
+                    [tokens, heads, width],
+                    first % (tokens * heads),
+                    scale,
+                    rows,
+                    out,
+                )
+            };
+        };
+        const GROUP: usize = 8;
+        // Group only when an eight-query tile covers all heads and at
+        // least 32 independent groups remain for the worker pool.
+        if tokens.is_multiple_of(GROUP)
+            && (2..=8).contains(&heads)
+            && width >= 64
+            && batch * tokens >= 32 * GROUP
+        {
+            let step = heads * width;
+            dst.par_chunks_exact_mut(GROUP * step)
+                .enumerate()
+                .for_each(|(i, out)| {
+                    let b = i / (tokens / GROUP);
+                    let from = i * GROUP % tokens;
+                    let start = i * GROUP * heads;
+                    let queries = &q[start * width..][..GROUP * step];
+                    let duplicate = identical_rows(queries, step)
+                        && (0..heads).all(|head| {
+                            let first = ((b * heads + head) * tokens + from) * tokens;
+                            let scores = &bias[first..][..GROUP * tokens];
+                            identical_rows(scores, tokens)
+                        });
+                    if duplicate {
+                        // The first complete tile contains at least one result per head.
+                        process(start, &mut out[..8 * width]);
+                        let (seed, tail) = out.split_at_mut(step);
+                        for row in tail.chunks_exact_mut(step) {
+                            row.copy_from_slice(seed);
+                        }
+                    } else {
+                        for (r, chunk) in out.chunks_exact_mut(8 * width).enumerate() {
+                            process(start + r * 8, chunk);
+                        }
+                    }
+                });
+        } else {
+            dst.par_chunks_exact_mut(8 * width)
+                .enumerate()
+                .for_each(|(i, out)| process(i * 8, out));
+        }
         return;
     }
     portable([tokens, heads, kv_heads, width], scale, inputs, dst);
@@ -274,6 +318,63 @@ mod tests {
         attention([b, t, h, 1, w], 0.0625, inputs, &mut actual);
         for (a, e) in actual.iter().zip(expected) {
             assert!((a - e).abs() < 1e-5);
+        }
+    }
+
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn repeated_queries_need_equal_bias_for_every_head_and_token() {
+        let nan = f32::from_bits(0x7fc00000);
+        assert!(identical_rows(&[nan, nan], 1));
+        assert!(!identical_rows(
+            &[nan, f32::from_bits(nan.to_bits() + 1)],
+            1
+        ));
+        assert!(!identical_rows(&[0., -0.], 1));
+        if !is_x86_feature_detected!("avx512f") {
+            return;
+        }
+        for h in [2, 3, 8] {
+            let [b, t, w] = [4, 64, 64];
+            let data = |n: usize, seed: usize| {
+                (0..n)
+                    .map(|i| ((i * seed % 97) as f32 - 48.) / 64.)
+                    .collect::<Vec<_>>()
+            };
+            let mut q = data(b * t * h * w, 7);
+            let k = data(b * t * w, 11);
+            let v = data(b * t * w, 19);
+            let mut bias = vec![0.; b * h * t * t];
+            for group in q.chunks_exact_mut(8 * h * w) {
+                for i in 1..8 {
+                    group.copy_within(..h * w, i * h * w);
+                }
+            }
+            // One group differs only in the last head's final mask entry.
+            // A second differs only in its last query channel.
+            bias[((b * h - 1) * t + 7) * t + t - 1] = 7.;
+            q[16 * h * w - 1] += 6.;
+            let mut expected = vec![f32::NAN; q.len()];
+            let mut actual = vec![f32::NAN; q.len()];
+            for sample in 0..b {
+                // Smaller calls take the original eight-query path.
+                let a = sample * t * h * w;
+                let d = sample * t * w;
+                let e = sample * h * t * t;
+                attention(
+                    [1, t, h, 1, w],
+                    0.125,
+                    [&q[a..], &k[d..], &v[d..], &bias[e..]],
+                    &mut expected[a..a + t * h * w],
+                );
+            }
+            attention([b, t, h, 1, w], 0.125, [&q, &k, &v, &bias], &mut actual);
+            assert!(
+                actual
+                    .iter()
+                    .zip(expected)
+                    .all(|(a, b)| a.to_bits() == b.to_bits())
+            );
         }
     }
 
