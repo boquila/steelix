@@ -152,6 +152,7 @@ struct Replay {
     views: Vec<Tensor>,
     sizes: Vec<usize>,
     _storage: w::Buffer,
+    _weights: Option<w::Buffer>,
     _queue: w::Queue,
 }
 
@@ -180,6 +181,7 @@ impl Drop for Replay {
 struct Layout {
     ranges: Vec<vk::DescriptorBufferInfo>,
     size: u64,
+    weight_bytes: u64,
     barriers: Vec<bool>,
 }
 
@@ -193,6 +195,7 @@ impl Layout {
         let mut layout = Self {
             ranges: vec![vk::DescriptorBufferInfo::default(); p.slots.len()],
             size: 0,
+            weight_bytes: 0,
             barriers,
         };
         for separate in [false, true] {
@@ -210,6 +213,13 @@ impl Layout {
             if layout.size <= limits.max_buffer_size {
                 return Ok(Some(layout));
             }
+        }
+        // Prefer one allocation. If even the serialized layout
+        // is too large, put immutable constants in their own buffer.
+        if layout.weight_bytes <= limits.max_buffer_size
+            && layout.size - layout.weight_bytes <= limits.max_buffer_size
+        {
+            return Ok(Some(layout));
         }
         Ok(None)
     }
@@ -266,6 +276,7 @@ impl Layout {
         }
         let (offsets, capacity) =
             arena::place(&lives, alignment).context("invalid activation layout")?;
+        self.weight_bytes = base;
         self.size = base.checked_add(capacity).context("storage overflow")?;
         for (id, offset) in ids.into_iter().zip(offsets) {
             self.ranges[id].offset = base + offset;
@@ -281,12 +292,22 @@ pub(super) fn compile(
     queue: &w::Queue,
     name: &str,
 ) -> Result<Option<Box<dyn Executable>>> {
+    compile_with_limits(p, commands, device, queue, name, &device.limits())
+}
+
+fn compile_with_limits(
+    p: &mut Plan,
+    commands: &[Command<'_>],
+    device: &w::Device,
+    queue: &w::Queue,
+    name: &str,
+    limits: &w::Limits,
+) -> Result<Option<Box<dyn Executable>>> {
     if commands.is_empty() {
         return Ok(None);
     }
-    let limits = device.limits();
     let dispatch = indirect::Dispatches::reserve(p, commands);
-    let Some(mut layout) = Layout::plan(p, commands, &limits)? else {
+    let Some(mut layout) = Layout::plan(p, commands, limits)? else {
         return Ok(None);
     };
     let ranges = &mut layout.ranges;
@@ -357,7 +378,8 @@ pub(super) fn compile(
         offset += size / 4;
     }
 
-    // One storage allocation. Simultaneously live ranges are disjoint.
+    // A single buffer is enough for most plans. When split, the first
+    // part is the immutable prefix and only the scratch offsets change.
     let oom = device.push_error_scope(w::ErrorFilter::OutOfMemory);
     let validation = device.push_error_scope(w::ErrorFilter::Validation);
     let mut usage =
@@ -365,12 +387,21 @@ pub(super) fn compile(
     if !dispatch.widths.is_empty() {
         usage |= w::BufferUsages::INDIRECT;
     }
-    let storage = device.create_buffer(&w::BufferDescriptor {
-        label: None,
-        size: layout.size,
-        usage,
-        mapped_at_creation: false,
-    });
+    let split = if layout.size > limits.max_buffer_size {
+        layout.weight_bytes
+    } else {
+        0
+    };
+    let allocate = |size| {
+        device.create_buffer(&w::BufferDescriptor {
+            label: None,
+            size,
+            usage,
+            mapped_at_creation: false,
+        })
+    };
+    let weights = (split != 0).then(|| allocate(split));
+    let storage = allocate(layout.size - split);
     let invalid = pollster::block_on(validation.pop());
     let exhausted = pollster::block_on(oom.pop());
     if invalid.is_some() || exhausted.is_some() {
@@ -378,27 +409,45 @@ pub(super) fn compile(
     }
     let mut encoder = device.create_command_encoder(&Default::default());
     encoder.clear_buffer(&storage, 0, None);
+    if let Some(b) = &weights {
+        encoder.clear_buffer(b, 0, None);
+    }
     queue.submit([encoder.finish()]);
-    weights::upload(p, ranges, device, queue, &storage)?;
+    weights::upload(
+        p,
+        ranges,
+        device,
+        queue,
+        weights.as_ref().unwrap_or(&storage),
+    )?;
 
     // SAFETY: WGPU has finished all writes. The session exclusively owns
-    // this device, queue and buffer for the rest of their lifetimes.
-    let (raw, q, family, buffer, groups) = unsafe {
-        let b = storage
-            .as_hal::<Vulkan>()
-            .context("missing storage")?
-            .raw_handle();
+    // this device, queue and storage buffers for the rest of their lifetimes.
+    let (raw, q, family, buffer, constants, groups) = unsafe {
+        let handle = |b: &w::Buffer| -> Result<_> {
+            Ok(b.as_hal::<Vulkan>()
+                .context("missing storage")?
+                .raw_handle())
+        };
+        let b = handle(&storage)?;
+        let constants = weights.as_ref().map(handle).transpose()?.unwrap_or(b);
         let d = device.as_hal::<Vulkan>().context("missing Vulkan device")?;
         (
             d.raw_device().clone(),
             d.raw_queue(),
             d.queue_family_index(),
             b,
+            constants,
             subgroups::supported(&d),
         )
     };
     for r in ranges {
-        r.buffer = buffer;
+        if r.offset < split {
+            r.buffer = constants;
+        } else {
+            r.buffer = buffer;
+            r.offset -= split;
+        }
     }
     let mut replay = Replay {
         name: format!("{name} (Vulkan HAL)"),
@@ -416,6 +465,7 @@ pub(super) fn compile(
         views,
         sizes,
         _storage: storage,
+        _weights: weights,
         _queue: queue.clone(),
     };
     replay.record(p, commands, &layout, &dispatch, family, groups)?;
@@ -684,7 +734,7 @@ impl Replay {
             for (&id, &n) in p.outputs.iter().zip(&self.sizes) {
                 d.cmd_copy_buffer(
                     cmd,
-                    storage,
+                    ranges[id].buffer,
                     self.readback.0.raw(),
                     &[vk::BufferCopy::default()
                         .src_offset(ranges[id].offset)
@@ -841,10 +891,19 @@ fn tight_buffer_limit_serializes_only_when_joint_groups_will_not_fit() {
         }
     }
     limits.max_buffer_size = 255;
+    let split = plan(&limits).unwrap();
+    assert_eq!((split.size, split.weight_bytes), (256, 64));
+    // Neither the transient region nor the immutable prefix may
+    // exceed the device's per-buffer limit.
+    limits.max_buffer_size = 191;
     assert!(plan(&limits).is_none());
     limits.max_buffer_size = 320;
     limits.max_storage_buffer_binding_size = 63;
     assert!(plan(&limits).is_none());
+
+    limits.max_storage_buffer_binding_size = 64;
+    p.slots.extend(vec![p.slots[1].clone(); 5]);
+    assert!(Layout::plan(&p, &commands, &limits).unwrap().is_none());
 }
 
 #[cfg(test)]
@@ -948,7 +1007,7 @@ fn multipart_and_aliased_results_survive_reuse_on_wgpu() -> Result<()> {
             typed: Default::default(),
         })
         .collect();
-    let plan = Plan {
+    let mut plan = Plan {
         input: 0,
         input_shape: vec![4],
         slots,
@@ -962,17 +1021,41 @@ fn multipart_and_aliased_results_survive_reuse_on_wgpu() -> Result<()> {
             copy(5, 2),
         ],
     };
-    let mut graph = super::Wgpu.compile_imported(ImportedPlan(plan))?;
-    for a in [1., -7., 2.] {
-        let input = [a, a + 1., a + 2., a + 3.];
-        graph.run(&input, &mut buffers)?;
-        assert_eq!(
-            buffers[0].as_slice(),
-            [-a, -input[1], 10., 20., -input[2], -input[3], 30., 40.]
-        );
-        assert_eq!(buffers[1].as_slice(), input);
-        assert_eq!(buffers[2].as_slice(), [10., 20., 30., 40.]);
-        assert_eq!(buffers[3].as_slice(), buffers[0].as_slice());
+    let check = |mut graph: Box<dyn Executable>, buffers: &mut [Tensor]| -> Result<()> {
+        for a in [1., -7., 2.] {
+            let input = [a, a + 1., a + 2., a + 3.];
+            graph.run(&input, buffers)?;
+            assert_eq!(
+                buffers[0].as_slice(),
+                [-a, -input[1], 10., 20., -input[2], -input[3], 30., 40.]
+            );
+            assert_eq!(buffers[1].as_slice(), input);
+            assert_eq!(buffers[2].as_slice(), [10., 20., 30., 40.]);
+            assert_eq!(buffers[3].as_slice(), buffers[0].as_slice());
+        }
+        Ok(())
+    };
+    check(
+        super::Wgpu.compile_imported(ImportedPlan(plan.clone()))?,
+        &mut buffers,
+    )?;
+
+    let (adapter, device, queue) = super::Wgpu::open()?;
+    let info = adapter.get_info();
+    if info.backend != w::Backend::Vulkan {
+        return Ok(());
     }
-    Ok(())
+    // Four live activations fit, but the fifth (constant) span must
+    // use a separate buffer. Outputs include both input and constant.
+    let mut limits = device.limits();
+    let alignment = limits.min_storage_buffer_offset_alignment.max(256);
+    limits.min_storage_buffer_offset_alignment = alignment;
+    limits.max_buffer_size = 4 * u64::from(alignment);
+    let steps = std::mem::take(&mut plan.steps);
+    let commands: Vec<_> = steps.iter().map(Command::new).collect();
+    let layout = Layout::plan(&plan, &commands, &limits)?.unwrap();
+    assert!(layout.size > limits.max_buffer_size);
+    let exec =
+        compile_with_limits(&mut plan, &commands, &device, &queue, &info.name, &limits)?.unwrap();
+    check(exec, &mut buffers)
 }
