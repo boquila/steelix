@@ -1,9 +1,11 @@
-//! Attention with eight queries sharing each tile of keys and values.
+//! Specialized attention and normalization for Vulkan replay.
 //! Only the Vulkan replay path can guarantee full groups of 32 lanes.
 use super::super::{Kernel, shader::Source};
 use crate::backend::Op;
 use ash::vk;
 use std::fmt::Write;
+
+mod norm;
 
 pub(super) fn supported(device: &wgpu::hal::vulkan::Device) -> bool {
     let instance = device.shared_instance();
@@ -53,6 +55,9 @@ pub(super) fn program(kernel: &Kernel<'_>) -> Option<(Source, [u32; 2])> {
             },
             grid,
         ));
+    }
+    if let Some(program) = norm::program(kernel) {
+        return Some(program);
     }
     let (Kernel::Standard(step) | Kernel::Compact(step)) = kernel else {
         return None;
@@ -185,6 +190,12 @@ fn scores(code: &mut String, tokens: usize) {
     code.push_str("}workgroupBarrier();");
 }
 
+fn sum(code: &mut String, var: &str) {
+    for shift in [16, 8, 4, 2, 1] {
+        write!(code, "{var}+=subgroupShuffleXor({var},{shift}u);").unwrap();
+    }
+}
+
 fn normalize(code: &mut String, heads: usize, tokens: usize) {
     // One subgroup owns each query. Its lanes replace their own scores
     // with normalized weights before sharing those weights with other lanes.
@@ -211,9 +222,7 @@ fn normalize(code: &mut String, heads: usize, tokens: usize) {
         write!(code, "let e{i}=select(0.0,exp(s{i}-peak),j{i}<{tokens}u);").unwrap();
     }
     code.push_str("var sum=(e0+e2)+(e1+e3);");
-    for shift in [16, 8, 4, 2, 1] {
-        write!(code, "sum+=subgroupShuffleXor(sum,{shift}u);").unwrap();
-    }
+    sum(code, "sum");
     code.push_str("let denom=select(1.0,sum,sum>0.0);");
     for i in 0..4 {
         write!(code, "scores[at+{}u]=e{i}/denom;", i * 32).unwrap();

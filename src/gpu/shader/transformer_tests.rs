@@ -2128,6 +2128,8 @@ fn row_compaction_stops_after_unproved_residual() {
 fn row_compaction_normalized_residual_on_wgpu() {
     // Compare every result bitwise to the unfused graph, alternating
     // repeated, all-distinct and repeated inputs on the same sessions.
+    check_row_compaction(row_residual_plan(256, false, false));
+    check_row_compaction(row_residual_plan(512, true, true));
     check_row_compaction(row_residual_plan(320, false, false));
     check_row_compaction(row_residual_plan(576, true, true));
 }
@@ -2492,4 +2494,39 @@ fn only_fully_staged_tiles_omit_the_workgroup_clear() {
         len: 384 * 33,
     };
     assert!(Kernel::Standard(&reduction).program().0.clear_workgroup);
+}
+
+#[test]
+#[ignore = "requires a WGPU adapter"]
+fn short_matrices_preserve_batches_tails_and_cancellation_on_wgpu() {
+    for (m, k, n) in [(1, 256, 64), (5, 513, 80), (2, 319, 128), (3, 512, 512)] {
+        let x: Vec<_> = (0..2 * m * k).map(|i| (i % 31) as f32 - 15.).collect();
+        let b: Vec<_> = (0..2 * k * n)
+            .map(|i| ((i * 3 + i / 5) % 17) as f32 - 8.)
+            .collect();
+        let expected: Vec<f32> = (0..2 * m * n)
+            .map(|i| {
+                let row = i / n;
+                (0..k)
+                    .map(|j| x[row * k + j] * b[(row / m * k + j) * n + i % n])
+                    .sum()
+            })
+            .collect();
+        check(Op::MatMul { m, k, n }, &[&x, &b], &expected);
+    }
+    // Pair lane 0 with lane 128 before adding lane 64. The other
+    // order loses the small term in every output column.
+    let mut x = vec![0.; 256];
+    x[0] = 33_554_432.;
+    x[64] = 1.;
+    x[128] = -33_554_432.;
+    check(
+        Op::MatMul {
+            m: 1,
+            k: 256,
+            n: 64,
+        },
+        &[&x, &vec![1.; 256 * 64]],
+        &[1.; 64],
+    );
 }

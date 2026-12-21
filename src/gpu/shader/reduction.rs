@@ -1,10 +1,18 @@
 //! Small outputs with long reductions need more parallelism than one lane
-//! per result. Each workgroup accumulates one output, then reduces in shared memory.
+//! per result. Reduce each group of partial sums in shared memory.
 use super::*;
 
 pub(super) fn parallel(step: &Step) -> Option<(String, [u32; 2])> {
     if step.len > 65535 {
         return None;
+    }
+    if let Op::MatMul { m, k, n } = step.op
+        && (1..=16).contains(&m)
+        && k >= 256
+        && (64..=512).contains(&n)
+        && n.is_multiple_of(16)
+    {
+        return Some(short_matrix(m, k, n, step.len));
     }
     // Read neighboring channels together, preserving the original 256-lane
     // reduction tree independently in every component of the vector.
@@ -113,4 +121,50 @@ pub(in crate::gpu) fn fold(lanes: usize, packs: usize, name: &str, maximum: bool
         size = width;
     }
     code
+}
+
+// Cover 16 adjacent columns per workgroup. Each lane holds four of
+// the original 256 partial sums. Keep the two largest reduction strides
+// in registers, then cooperate on the remaining six.
+fn short_matrix(m: usize, k: usize, n: usize, len: usize) -> (String, [u32; 2]) {
+    let pitch = n / 4;
+    let blocks = n / 16;
+    let mut code = format!(
+        "
+        @group(0) @binding(0) var<storage,read> a:array<f32>;
+        @group(0) @binding(1) var<storage,read> b:array<vec4<f32>>;
+        @group(0) @binding(2) var<storage,read_write> dst:array<vec4<f32>>;
+        var<workgroup> partial:array<vec4<f32>,256>;
+        @compute @workgroup_size(256)
+        fn main(@builtin(workgroup_id) g:vec3<u32>, @builtin(local_invocation_index) lane:u32){{
+            let row=g.x/{blocks}u;
+            let col=(g.x%{blocks}u)*4u+lane%4u;
+            let r=lane/4u;
+            let a0=row*{k}u;
+            let b0=(row/{m}u)*{k}u*{pitch}u+col;
+            var z0=vec4<f32>(0.0);
+            var z1=vec4<f32>(0.0);
+            var z2=vec4<f32>(0.0);
+            var z3=vec4<f32>(0.0);
+            for(var p=r;p<{k}u;p+=256u){{"
+    );
+    for i in 0..4 {
+        write!(code, "{{let j=p+{}u;", 64 * i).unwrap();
+        let tail = i != 0 && !k.is_multiple_of(256);
+        if tail {
+            write!(code, "if(j<{k}u){{").unwrap();
+        }
+        write!(code, "z{i}=fma(vec4<f32>(a[a0+j]),b[b0+j*{pitch}u],z{i});").unwrap();
+        if tail {
+            code.push('}');
+        }
+        code.push('}');
+    }
+    code.push_str(
+        "}
+        partial[(lane%4u)*64u+r]=(z0+z2)+(z1+z3);",
+    );
+    code.push_str(&fold(64, 4, "partial", false));
+    code.push_str("if(lane<4u){dst[g.x*4u+lane]=partial[lane*64u];}}");
+    (code, [(len / 16) as u32, 1])
 }
