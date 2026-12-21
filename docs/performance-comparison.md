@@ -60,10 +60,10 @@ AddressSanitizer (ASan) observes Rust and native Windows heap requests. Zero mea
 | Setting | Details |
 | --- | --- |
 | System | AMD Ryzen 9 9950X3D 16-Core Processor · 8 threads · Windows-11-10.0.26300-SP0 |
-| Steelix [`b26d287`](https://github.com/boquila/steelix/commit/b26d2872a15d037c4cfed1e84f3ca958d1dc3ac3) | WGPU · NVIDIA GeForce RTX 5080 (Vulkan HAL) |
+| Steelix [`5d7b432`](https://github.com/boquila/steelix/commit/5d7b432e4411963291ef2a126b02756aa9ef4c2d) | WGPU · NVIDIA GeForce RTX 5080 (Vulkan HAL) |
 | ONNX Runtime `rel-1.31.0` | WebGPU · NVIDIA GeForce RTX 5080 · graphics API unreported. |
 | Batch setup | Steelix fixes input dimensions at load time. ONNX Runtime uses the original dynamic dimensions for DINOv3, Perch and EmbeddingGemma. |
-| YOLO26n-seg | 640 × 640 RGB. Dense detections and mask prototypes, before ranking. Batches 4 and 8 use temporary copies with updated batch dimensions, reshape and resize constants. |
+| YOLO26n-seg | 640 × 640 RGB. Dense detections and mask prototypes, before ranking. Batches 4 and 8 use temporary copies with updated batch dimensions, reshape and resize constants. All three ONNX files matched their pinned SHA-256 hashes. |
 | DINOv3 ViT-S/16 | 224 × 224 RGB, ImageNet normalization. Produces 384 numbers describing each image. |
 | Perch v2 | Five-second mono clips at 32 kHz. Three from `bird.mp3`, four from `audio.mp3` and one from `combined.mp3`. |
 | EmbeddingGemma 300M | Eight [passages](../tools/passages.json) for text search. The tokenizer pads each passage to 128 tokens before timing. Steelix can reuse work for identical rows, including padding. Steelix reads selected embedding rows on the CPU, including for WGPU. We check all 768 numbers per token (`last_hidden_state`) and per passage (`sentence_embedding`). |
