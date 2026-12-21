@@ -302,8 +302,7 @@ unsafe fn tile_wide<const WIDTH: usize>(
             }
             (depth, kh * cols)
         };
-        // SAFETY: both paths filled all eight pointers of each live tap.
-        let taps = taps[..count].assume_init_ref();
+        let taps = &taps[..count];
         let mask = |count: usize| ((1u32 << count.min(16)) - 1) as u16;
         for j in columns.step_by(WIDTH) {
             let rem = oc - j;
@@ -315,6 +314,8 @@ unsafe fn tile_wide<const WIDTH: usize>(
             };
             let mut acc = [[a, b]; 8];
             for (tap, ptrs) in taps.iter().enumerate() {
+                // Both paths initialized all eight pointers of every live tap.
+                let ptrs = ptrs.assume_init_ref();
                 let wptr = w.as_ptr().add(j * kh * kw * ic + tap * WIDTH * depth);
 
                 for k in 0..depth {
