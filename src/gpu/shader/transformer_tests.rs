@@ -481,6 +481,68 @@ fn narrow_convolutions_on_wgpu() {
     }
 }
 
+fn tall_case() -> Conv {
+    Conv {
+        input: [2, 89, 89, 16],
+        output: [2, 89, 89, 68],
+        activation: Activation::Relu,
+        ..narrow_case(16, 68, 3)
+    }
+}
+
+#[test]
+fn tall_convolution_covers_partial_tiles() {
+    use super::super::Kernel;
+    for (side, tile) in [(87, 32), (89, 64)] {
+        let c = Conv {
+            input: [2, side, side, 16],
+            output: [2, side, side, 68],
+            ..tall_case()
+        };
+        let step = Step {
+            op: Op::Conv(c),
+            src: vec![0, 1, 2],
+            dst: 3,
+            len: c.output.iter().product(),
+        };
+        let kernel = Kernel::Standard(&step);
+        let rows = (2 * side * side).div_ceil(tile) as u32;
+        assert_eq!(kernel.program().1, [2, rows]);
+        assert_staged_projection(&kernel);
+    }
+}
+
+#[test]
+#[ignore = "requires a WGPU adapter"]
+fn tall_convolution_on_wgpu() {
+    let c = tall_case();
+    let [batch, h, w, ic] = c.input;
+    let n = c.output[3];
+    let x: Vec<_> = (0..batch * h * w * ic)
+        .map(|i| (i % 79) as f32 - 40.)
+        .collect();
+    let bias: Vec<_> = (0..n).map(|i| i as f32 - 20.).collect();
+    let mut weights = vec![0.; 9 * ic * n];
+    // Center and upper-left taps exercise both axes of padding and
+    // verify that the second image never pulls pixels from the first.
+    for j in 0..n {
+        weights[(4 * ic + j % ic) * n + j] = 2.;
+        weights[(j % ic) * n + j] = -1.;
+    }
+    let mut expected = Vec::with_capacity(batch * h * w * n);
+    for row in 0..batch * h * w {
+        for (j, b) in bias.iter().enumerate() {
+            let p = row * ic + j % ic;
+            let mut y = 2. * x[p] + b;
+            if !(row / w).is_multiple_of(h) && !row.is_multiple_of(w) {
+                y -= x[p - (w + 1) * ic];
+            }
+            expected.push(y.max(0.));
+        }
+    }
+    check(Op::Conv(c), &[&x, &weights, &bias], &expected);
+}
+
 #[test]
 #[ignore = "requires a WGPU adapter"]
 fn transformer_ops_on_wgpu() {

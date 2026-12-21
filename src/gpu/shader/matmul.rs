@@ -93,7 +93,20 @@ fn panels(
     } else {
         8
     };
-    let tile = height * 4;
+    // When the grid can still fill at least 256 groups, one input
+    // panel can cover twice as many pixels per weight load.
+    let rows = if conv.is_some()
+        && patch.is_none()
+        && gate_inputs == 0
+        && !maximum
+        && n >= 64
+        && len >= 256 * 64 * 64
+    {
+        8
+    } else {
+        4
+    };
+    let tile = height * rows;
     let tw = if narrow {
         cols
     } else if small {
@@ -243,6 +256,10 @@ fn panels(
     };
     let swizzle = n >= 4096 && gy > 1;
     let order = if swizzle { "id.yxz" } else { "id" };
+    let mut registers = format!("var z0={init};");
+    for row in 1..rows {
+        write!(registers, "var z{row}=z0;").unwrap();
+    }
     let mut extra_load = String::new();
     let mut extra_store = String::new();
     let mut prefetch = String::new();
@@ -273,7 +290,7 @@ fn panels(
             @group(0) @binding({destination}) var<storage,read_write> dst:array<vec4<f32>>;
             {gather}
             fn load(row:u32,col:u32)->vec4<f32>{{{read}}}
-            var<workgroup> left: array<array<array<vec4<f32>,4>,{height}>,4>;
+            var<workgroup> left: array<array<array<vec4<f32>,4>,{height}>,{rows}>;
             var<workgroup> right: array<array<vec4<f32>,{tw}>,16>;
             @compute @workgroup_size({tw},{height}) fn main(@builtin(local_invocation_id) l:vec3<u32>, @builtin(workgroup_id) id:vec3<u32>){{
                 let g={order};
@@ -282,7 +299,7 @@ fn panels(
                 {column}
                 let t=l.y*{tw}u+l.x;
                 let row=batch*{m}u+min(start+t/4u,{m}u-1u);
-                var z0={init}; var z1=z0; var z2=z0; var z3=z0;
+                {registers}
                 let wbase=(batch*{k}u+l.y)*{cols}u+j;
                 var av=load(row,t%4u);
                 var bv=b[wbase];
@@ -297,14 +314,14 @@ fn panels(
                     {prefetch}
                     workgroupBarrier();");
     // Unroll the 16 products in input order. Each lane accumulates
-    // four adjacent columns in each of four rows.
+    // four adjacent columns in each of four or eight rows.
     for i in 0..4 {
-        for r in 0..4 {
+        for r in 0..rows {
             write!(code, "let x{i}_{r}=left[{r}][l.y][{i}];").unwrap();
         }
         for q in 0..4 {
             write!(code, "let w{i}_{q}=right[{}][l.x];", i * 4 + q).unwrap();
-            for r in 0..4 {
+            for r in 0..rows {
                 write!(code, "z{r}=fma(vec4<f32>(x{i}_{r}[{q}]),w{i}_{q},z{r});").unwrap();
             }
         }
@@ -328,7 +345,7 @@ fn panels(
         // order and never prefetching beyond the last weight.
         if depth < k / 4 {
             write!(code, "for(var p={depth}u;p<{}u;p++){{", k / 4).unwrap();
-            for r in 0..4 {
+            for r in 0..rows {
                 write!(
                     code,
                     "let x{r}=load(min(start+l.y+{}u,{m}u-1u),p);",
@@ -338,13 +355,13 @@ fn panels(
             }
             for q in 0..4 {
                 write!(code, "let w{q}=b[(p*4u+{q}u)*{cols}u+j];").unwrap();
-                for r in 0..4 {
+                for r in 0..rows {
                     write!(code, "z{r}=fma(vec4<f32>(x{r}[{q}]),w{q},z{r});").unwrap();
                 }
             }
             code.push('}');
         }
-        for r in 0..4 {
+        for r in 0..rows {
             if let Some(c) = conv {
                 activate(&mut code, &format!("z{r}"), "vec4<f32>", c.activation);
             }
