@@ -66,13 +66,20 @@ impl Staging {
             };
             let mapped = hal.map_buffer(slot.buffer.as_ref().unwrap(), 0..len as u64);
             drop(hal);
-            let mapped = mapped?;
-            if mapped.is_coherent {
-                mapped.ptr.as_ptr().write_bytes(0, len);
-            }
-            slot.mapping = Some(mapped);
+            slot.mapping = Some(mapped?);
             Ok(slot)
         }
+    }
+
+    // Reserve the maps before committing to replay so an unsupported map
+    // can still fall back to portable WGPU. Touch their pages only after
+    // the original host weights have been released.
+    fn initialize(&mut self) {
+        let map = self.mapping.as_ref().unwrap();
+        assert!(map.is_coherent);
+        // SAFETY: the session exclusively owns the mapped range. This
+        // initializes every byte before any view or GPU command uses it.
+        unsafe { map.ptr.as_ptr().write_bytes(0, self.len) }
     }
 
     fn raw(&self) -> vk::Buffer {
@@ -362,10 +369,10 @@ fn compile_with_limits(
     {
         return Ok(None);
     }
-    let Ok(upload) = Staging::new(device, input, Uses::MAP_WRITE | Uses::COPY_SRC) else {
+    let Ok(mut upload) = Staging::new(device, input, Uses::MAP_WRITE | Uses::COPY_SRC) else {
         return Ok(None);
     };
-    let Ok(readback) = Staging::new(device, output, Uses::MAP_READ | Uses::COPY_DST) else {
+    let Ok(mut readback) = Staging::new(device, output, Uses::MAP_READ | Uses::COPY_DST) else {
         return Ok(None);
     };
     if !upload.mapping.as_ref().unwrap().is_coherent
@@ -385,18 +392,6 @@ fn compile_with_limits(
     {
         return Ok(None);
     }
-    let readback = Arc::new(Readback(readback));
-    let mut views = Vec::with_capacity(sizes.len());
-    let mut offset = 0;
-    for (shape, &size) in p.output_shapes.iter().zip(&sizes) {
-        views.push(Tensor::from_shared(
-            shape.clone(),
-            readback.clone(),
-            offset,
-        )?);
-        offset += size / 4;
-    }
-
     // A single buffer is enough for most plans. When split, the first
     // part is the immutable prefix and only the scratch offsets change.
     let oom = device.push_error_scope(w::ErrorFilter::OutOfMemory);
@@ -440,6 +435,20 @@ fn compile_with_limits(
         queue,
         weights.as_ref().unwrap_or(&storage),
     )?;
+
+    upload.initialize();
+    readback.initialize();
+    let readback = Arc::new(Readback(readback));
+    let mut views = Vec::with_capacity(sizes.len());
+    let mut offset = 0;
+    for (shape, &size) in p.output_shapes.iter().zip(&sizes) {
+        views.push(Tensor::from_shared(
+            shape.clone(),
+            readback.clone(),
+            offset,
+        )?);
+        offset += size / 4;
+    }
 
     // SAFETY: WGPU has finished all writes. The session exclusively owns
     // this device, queue and storage buffers for the rest of their lifetimes.
@@ -890,13 +899,13 @@ fn deferred_filters_reserve_full_bindings_and_survive_portable_fallback() -> Res
         x[tap * n + 7] = -8.;
     }
     let mut y = vec![0.; raw];
-    y[0] = 9.;
-    let expected = winograd::checked_filter([32, 32], &x).unwrap();
+    y[0] = 20.;
+    let expected = winograd::expand([32, 32], &x)?;
     assert_eq!(
         expected[5 * 16 * 32 + 1],
         -f32::from_bits((127 - 119) << 23)
     );
-    let eager = winograd::checked_filter([32, 32], &y).unwrap();
+    let outlier = winograd::expand([32, 32], &y)?;
     let mut p = Plan {
         slots: vec![
             slot(image),
@@ -914,10 +923,10 @@ fn deferred_filters_reserve_full_bindings_and_survive_portable_fallback() -> Res
         steps: vec![conv(vec![0, 1, 2], 3), conv(vec![3, 4, 2], 5)],
     };
     let uses = p.uses();
-    let selected = winograd::prepare(&mut p, &uses);
+    let selected = winograd::prepare(&p, &uses);
     assert_eq!(selected, [0, 1]);
     assert_eq!(p.slots[1].size, raw);
-    assert_eq!(p.slots[4].size, expanded);
+    assert_eq!(p.slots[4].size, raw);
     assert_eq!(p.slots[1].initial.as_deref(), Some(x.as_slice()));
     let layout = |p: &Plan, limit| {
         let mut commands: Vec<_> = p.steps.iter().map(Command::new).collect();
@@ -938,7 +947,8 @@ fn deferred_filters_reserve_full_bindings_and_survive_portable_fallback() -> Res
     single.slots[4].initial = None;
     assert!(layout(&single, bytes - 4).is_none());
     let deferred = layout(&p, bytes).unwrap();
-    assert_eq!(deferred.filters.len(), 1);
+    assert_eq!(deferred.filters.len(), 2);
+    assert_eq!(deferred.filters[&4], [32, 32]);
     assert_eq!(deferred.filters[&1], [32, 32]);
     assert_eq!(deferred.ranges[1].range, bytes);
     assert_eq!(deferred.ranges[2].range, 32 * 4);
@@ -949,7 +959,7 @@ fn deferred_filters_reserve_full_bindings_and_survive_portable_fallback() -> Res
     let finished = layout(&p, bytes).unwrap();
     assert!(finished.filters.is_empty());
     assert_eq!(finished.weight_bytes, deferred.weight_bytes);
-    for (id, values) in [(1, expected), (4, eager)] {
+    for (id, values) in [(1, expected), (4, outlier)] {
         assert_eq!(p.slots[id].size, expanded);
         let actual = p.slots[id].initial.as_ref().unwrap();
         assert_eq!(actual.len(), expanded);

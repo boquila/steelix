@@ -14,56 +14,38 @@ fn transform([a, b, c]: [f32; 3]) -> [f32; 4] {
     [a, ((a + c) + b) * 0.5, ((a + c) - b) * 0.5, c]
 }
 
-fn pack_filter<const CHECK: bool>(k: usize, n: usize, weights: &[f32]) -> Option<Vec<f32>> {
+// Transform one channel pair along rows and then columns. The preflight
+// and the upload must see exactly the same order of FP32 operations.
+fn coefficients(weights: &[f32], stride: usize, at: usize) -> [[f32; 4]; 4] {
+    let rows: [[f32; 4]; 3] = std::array::from_fn(|r| {
+        transform(std::array::from_fn(|s| weights[at + (r * 3 + s) * stride]))
+    });
+    std::array::from_fn(|x| transform([rows[0][x], rows[1][x], rows[2][x]]))
+}
+
+fn pack_filter(k: usize, n: usize, weights: &[f32]) -> Option<Vec<f32>> {
     if weights.len() != 9 * k * n {
-        return None;
-    }
-    // A center tap is halved in each dimension and scaled by 2^-14.
-    // Avoid losing a tiny nonzero coefficient on devices that flush
-    // subnormal values, even if a large input would amplify it later.
-    if CHECK
-        && weights
-            .iter()
-            .any(|w| *w != 0. && w.abs() < 65_536. * f32::MIN_POSITIVE)
-    {
         return None;
     }
     const PANEL: usize = 16 * INPUTS * OUTPUTS;
     let mut dst = vec![0.; 16 * k * n];
-    let valid = dst
-        .par_chunks_exact_mut(PANEL)
+    dst.par_chunks_exact_mut(PANEL)
         .enumerate()
-        .all(|(panel, dst)| {
+        .for_each(|(panel, dst)| {
             let start = panel / (k / INPUTS) * OUTPUTS;
             let row = panel % (k / INPUTS) * INPUTS;
             for i in 0..INPUTS {
                 for j in 0..OUTPUTS {
-                    // Apply the same 1D transform first to rows, then to columns.
                     let at = (row + i) * n + start + j;
-                    let rows: [[f32; 4]; 3] = std::array::from_fn(|r| {
-                        transform(std::array::from_fn(|s| weights[at + (r * 3 + s) * k * n]))
-                    });
-                    for x in 0..4 {
-                        let col = transform([rows[0][x], rows[1][x], rows[2][x]]);
+                    for (x, col) in coefficients(weights, k * n, at).into_iter().enumerate() {
                         for (y, v) in col.into_iter().enumerate() {
-                            // Scale by a power of two to leave room for both
-                            // the dot product and the inverse transform.
-                            if CHECK && v != 0. && v.abs() < 16_384. * f32::MIN_POSITIVE {
-                                return false;
-                            }
                             dst[((y * 4 + x) * INPUTS + i) * OUTPUTS + j] = v / 16_384.;
                         }
                     }
                 }
             }
-            true
         });
-    // The input transform combines at most four quarter-scaled
-    // values. Each inverse combines at most nine dot products. The
-    // bound keeps every intermediate below 9/16 of the FP32 maximum
-    // for finite inputs. Restore the factor of 4×16384 at the output.
-    let limit = 1. / (16 * k) as f32;
-    (valid && (!CHECK || dst.iter().all(|v| v.abs() <= limit))).then_some(dst)
+    Some(dst)
 }
 
 fn eligible(c: Conv) -> bool {
@@ -89,18 +71,38 @@ fn eligible(c: Conv) -> bool {
         && k * n <= 2 * 1024 * 1024
 }
 
-// A sufficient bound allows deferring conversion without transforming twice.
-// Ordinary nonzero FP32 coefficients here are integer multiples of 2^-103.
-// Two halvings and the final 2^-14 scaling leave even cancellation residues
-// at least 2^-119. The largest linear combination has magnitude at most
-// 2.25 times the largest coefficient (well below the 1024/k limit).
-// Exceptional filters still go through the full numerical checks eagerly.
-fn ordinary(k: usize, weights: &[f32]) -> bool {
+// Rule out overflow and underflow before selecting a shader. Keep only
+// the nine original taps on the host until each filter is uploaded.
+fn admissible(k: usize, weights: &[f32]) -> bool {
+    // At most 2.25 times the largest coefficient, leaving headroom
+    // below 1024/k. Ordinary values are multiples of 2^-103. Halving
+    // twice and scaling by 2^-14 leaves residues of at least 2^-119.
     const MIN: u32 = (127 - 80) << 23;
-    let max = (256. / k as f32).to_bits();
-    weights.iter().all(|v| {
+    let max = (448. / k as f32).to_bits();
+    if weights.iter().all(|v| {
         let w = v.abs().to_bits();
         w == 0 || (MIN..=max).contains(&w)
+    }) {
+        return true;
+    }
+    // A tiny center tap can be halved twice before scaling. Reject
+    // subnormal results, even if a large input could amplify them later.
+    if weights
+        .iter()
+        .any(|w| *w != 0. && w.abs() < 65_536. * f32::MIN_POSITIVE)
+    {
+        return false;
+    }
+    // For outliers check the transform without storing an expanded filter.
+    // The input transform combines four quarter-scaled values and each
+    // inverse combines up to nine dots. Limit them to 9/16 of FP32::MAX.
+    let stride = weights.len() / 9;
+    let limit = 1024. / k as f32;
+    (0..stride).into_par_iter().all(|at| {
+        coefficients(weights, stride, at)
+            .into_iter()
+            .flatten()
+            .all(|v| v == 0. || (16_384. * f32::MIN_POSITIVE..=limit).contains(&v.abs()))
     })
 }
 
@@ -112,7 +114,7 @@ pub(super) fn pack(p: &mut Plan, uses: &[usize]) -> Vec<usize> {
 }
 
 // Keep raw slot lengths intact while deciding whether replay is possible.
-pub(super) fn prepare(p: &mut Plan, uses: &[usize]) -> Vec<usize> {
+pub(super) fn prepare(p: &Plan, uses: &[usize]) -> Vec<usize> {
     let mut selected = Vec::new();
     for (i, s) in p.steps.iter().enumerate() {
         let Op::Conv(c) = s.op else { continue };
@@ -126,16 +128,9 @@ pub(super) fn prepare(p: &mut Plan, uses: &[usize]) -> Vec<usize> {
             if data.len() != 9 * k * n || p.slots[id].size != data.len() {
                 continue;
             }
-            if !ordinary(k, data) {
-                let Some(packed) = checked_filter([k, n], data) else {
-                    continue;
-                };
-                p.slots[id] = Slot {
-                    size: packed.len(),
-                    initial: Some(packed),
-                };
+            if admissible(k, data) {
+                selected.push(i);
             }
-            selected.push(i);
         }
     }
     selected
@@ -160,16 +155,10 @@ pub(super) fn finish(p: &mut Plan, selected: &[usize]) -> crate::Result<()> {
     Ok(())
 }
 
-pub(super) fn checked_filter([k, n]: [usize; 2], weights: &[f32]) -> Option<Vec<f32>> {
-    pack_filter::<true>(k, n, weights)
-}
-
-// Only raw filters that passed ordinary() in prepare() reach upload.
-// Their input and output bounds have already been established.
+// Only filters that passed admissible() reach upload.
 pub(super) fn expand([k, n]: [usize; 2], weights: &[f32]) -> crate::Result<Vec<f32>> {
-    debug_assert!(ordinary(k, weights));
-    pack_filter::<false>(k, n, weights)
-        .ok_or_else(|| anyhow::anyhow!("invalid deferred convolution filter"))
+    debug_assert!(admissible(k, weights));
+    pack_filter(k, n, weights).ok_or_else(|| anyhow::anyhow!("invalid deferred convolution filter"))
 }
 
 pub(super) fn bind(cmd: &mut Command<'_>) {

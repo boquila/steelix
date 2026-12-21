@@ -313,7 +313,7 @@ impl Wgpu {
                 slot.initial = None;
             }
         }
-        schedule.winograd = winograd::prepare(&mut plan.0, &uses);
+        schedule.winograd = winograd::prepare(&plan.0, &uses);
         schedule.bands = band::pack(&mut plan.0, &uses);
         schedule.bfloat = bfloat::pack(&mut plan.0, &uses, &schedule.stores);
         let (adapter, device, queue) = open()?;
