@@ -201,7 +201,7 @@ pub(super) fn lower<'a>(
     // These small buffers span the entire stack of projections. Add them
     // after reuse so they can't pin a much larger expired activation.
     let flags = slots.len();
-    for size in [rows, sequence_offset(rows) + rows / tokens + 1] {
+    for size in [rows, index_size(rows, tokens)] {
         slots.push(Slot {
             size,
             initial: None,
@@ -316,12 +316,42 @@ pub(super) fn sequence_offset(rows: usize) -> usize {
     inverse_offset(rows) + rows
 }
 
+pub(super) fn index_size(rows: usize, tokens: usize) -> usize {
+    sequence_offset(rows) + rows / tokens + 1
+}
+
+// Each distinct projection width needs just one (x, y, z) dispatch
+// record. The scan counts at most one run per row. Both axes are
+// therefore bounded by the ordinary full-sized grid checked at load.
+fn grids(rows: usize, tokens: usize, widths: &[usize]) -> String {
+    use super::projection::{COLUMNS, ROWS, swizzled};
+    use std::fmt::Write;
+    let mut program = String::new();
+    for (i, &n) in widths.iter().enumerate() {
+        let start = index_size(rows, tokens) + 3 * i;
+        let x = usize::from(swizzled(n));
+        let y = 1 - x;
+        let columns = n.div_ceil(COLUMNS);
+        writeln!(
+            program,
+            "runs[{}u]={columns}u; runs[{}u]=(count+{}u)/{ROWS}u; runs[{}u]=1u;",
+            start + x,
+            start + y,
+            ROWS - 1,
+            start + 2
+        )
+        .unwrap();
+    }
+    program
+}
+
 // A single prefix scan builds all three tables. While walking a chunk
 // backwards, count includes the run containing i until we cross its start.
-pub(super) fn index(rows: usize, tokens: usize) -> (String, [u32; 2]) {
+pub(super) fn index(rows: usize, tokens: usize, widths: &[usize]) -> (String, [u32; 2]) {
     let chunk = rows / 128;
     let inverse = inverse_offset(rows);
     let sequences = sequence_offset(rows);
+    let dispatches = grids(rows, tokens, widths);
     let code = format!(
         "
     @group(0) @binding(0) var<storage, read> flags:array<u32>;
@@ -341,6 +371,7 @@ pub(super) fn index(rows: usize, tokens: usize) -> (String, [u32; 2]) {
         }}
         if(lane==127u){{
             runs[0]=count;
+            {dispatches}
             runs[1u+count]={rows}u;
             runs[{sequences}u+{rows}u/{tokens}u]=count;
         }}

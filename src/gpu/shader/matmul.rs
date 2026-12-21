@@ -1,6 +1,6 @@
 use super::{Conv, activate};
 use crate::gpu::join::Layout;
-use crate::gpu::projection::{Store, dense};
+use crate::gpu::projection::{self, Store, dense};
 use std::fmt::Write;
 
 // Compute up to 64 output channels per workgroup. Stage 16 columns of A and
@@ -129,10 +129,10 @@ fn panels(
         return None;
     }
     if conv.is_none() && !maximum && dense(k, n) {
-        return projection(m, k, n, len, Store::Dense, Weights::F32);
+        return projection(m, k, n, len, Store::Dense, Weights::F32, false);
     }
     if maximum && m.is_multiple_of(64) && n >= 4096 {
-        return projection(m, k, n, len, Store::Maximum, Weights::F32);
+        return projection(m, k, n, len, Store::Maximum, Weights::F32, false);
     }
     let (bias_decl, destination, init) = if conv.is_some() {
         (
@@ -459,21 +459,21 @@ pub(super) fn projection(
     len: usize,
     store: Store,
     weights: Weights,
+    indirect: bool,
 ) -> Option<(String, [u32; 2])> {
     let bfloat = matches!(weights, Weights::Bfloat16);
     let gate = matches!(store, Store::PackedGate);
-    let compact = gate
-        || matches!(
-            store,
-            Store::Compact | Store::PackedInput | Store::PackedOutput | Store::PackedBoth
-        );
+    let compact = store.compact();
     let pool = matches!(store, Store::Maximum);
     // Two independent weight panels reuse one input tile. Halve the
     // depth so all three panels still fit in 10 KiB of workgroup memory.
-    let (tm, tn, th, tk) = if gate {
-        (32, 64, 8, 16)
-    } else if compact {
-        (32, 64, 8, 32)
+    let (tm, tn, th, tk) = if compact {
+        (
+            projection::ROWS,
+            projection::COLUMNS,
+            8,
+            if gate { 16 } else { 32 },
+        )
     } else if pool {
         (64, 128, 8, 16)
     } else if n.is_multiple_of(128) && m.div_ceil(64) * (n / 128) >= 64 {
@@ -511,7 +511,7 @@ pub(super) fn projection(
     if gx > 65_535 || gy > 65_535 {
         return None;
     }
-    let swizzle = n >= 4096;
+    let swizzle = projection::swizzled(n);
     let order = if swizzle { "id.yxz" } else { "id" };
     // For tall matrices each weight is reused by many lanes. Decode
     // it once during the load. Short matrices benefit more from keeping
@@ -532,11 +532,11 @@ pub(super) fn projection(
     };
     let (map, output) = match store {
         Store::PackedGate => (
-            "@group(0) @binding(3) var<storage,read> runs:array<u32>;var<workgroup> total:u32;",
+            "@group(0) @binding(3) var<storage,read> runs:array<u32>;",
             4,
         ),
         Store::Compact | Store::PackedInput | Store::PackedOutput | Store::PackedBoth => (
-            "@group(0) @binding(2) var<storage,read> runs:array<u32>;var<workgroup> total:u32;",
+            "@group(0) @binding(2) var<storage,read> runs:array<u32>;",
             3,
         ),
         Store::Dense | Store::Maximum => ("", 2),
@@ -597,7 +597,10 @@ pub(super) fn projection(
           let start=g.y%{blocks}u*{tm}u;
           let j=g.x*{tw}u+l.x;
           let t=l.y*{tw}u+l.x;");
-    if compact {
+    if compact && indirect {
+        code.push_str("let runCount=runs[0];");
+    } else if compact {
+        code.insert_str(0, "var<workgroup> total:u32;");
         code.push_str(
             "if(t==0u){total=runs[0];}
             let runCount=workgroupUniformLoad(&total);

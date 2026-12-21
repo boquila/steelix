@@ -1,7 +1,7 @@
 //! Vulkan replay for fixed WGPU plans. WGPU owns the device, queue and
 //! storage. Its HAL allows persistent staging maps. Vulkan lets us record
 //! a reusable command buffer, unlike the single-use WebGPU encoder.
-use super::{Command, Executable, Plan, Result, Tensor};
+use super::{Command, Executable, Kernel, Plan, Result, Tensor};
 use crate::arena;
 use anyhow::{Context, ensure};
 use ash::vk;
@@ -12,6 +12,7 @@ use wgpu::{
     naga,
 };
 
+mod indirect;
 mod subgroups;
 mod weights;
 
@@ -284,14 +285,11 @@ pub(super) fn compile(
         return Ok(None);
     }
     let limits = device.limits();
-    let Some(Layout {
-        mut ranges,
-        size: total,
-        barriers,
-    }) = Layout::plan(p, commands, &limits)?
-    else {
+    let dispatch = indirect::Dispatches::reserve(p, commands);
+    let Some(mut layout) = Layout::plan(p, commands, &limits)? else {
         return Ok(None);
     };
+    let ranges = &mut layout.ranges;
     let size = |dims: &[usize]| {
         dims.iter()
             .try_fold(4usize, |v, d| v.checked_mul(*d))
@@ -362,10 +360,15 @@ pub(super) fn compile(
     // One storage allocation. Simultaneously live ranges are disjoint.
     let oom = device.push_error_scope(w::ErrorFilter::OutOfMemory);
     let validation = device.push_error_scope(w::ErrorFilter::Validation);
+    let mut usage =
+        w::BufferUsages::STORAGE | w::BufferUsages::COPY_SRC | w::BufferUsages::COPY_DST;
+    if !dispatch.widths.is_empty() {
+        usage |= w::BufferUsages::INDIRECT;
+    }
     let storage = device.create_buffer(&w::BufferDescriptor {
         label: None,
-        size: total,
-        usage: w::BufferUsages::STORAGE | w::BufferUsages::COPY_SRC | w::BufferUsages::COPY_DST,
+        size: layout.size,
+        usage,
         mapped_at_creation: false,
     });
     let invalid = pollster::block_on(validation.pop());
@@ -376,7 +379,7 @@ pub(super) fn compile(
     let mut encoder = device.create_command_encoder(&Default::default());
     encoder.clear_buffer(&storage, 0, None);
     queue.submit([encoder.finish()]);
-    weights::upload(p, &ranges, device, queue, &storage)?;
+    weights::upload(p, ranges, device, queue, &storage)?;
 
     // SAFETY: WGPU has finished all writes. The session exclusively owns
     // this device, queue and buffer for the rest of their lifetimes.
@@ -394,7 +397,7 @@ pub(super) fn compile(
             subgroups::supported(&d),
         )
     };
-    for r in &mut ranges {
+    for r in ranges {
         r.buffer = buffer;
     }
     let mut replay = Replay {
@@ -415,7 +418,7 @@ pub(super) fn compile(
         _storage: storage,
         _queue: queue.clone(),
     };
-    replay.record(p, commands, &ranges, &barriers, family, groups)?;
+    replay.record(p, commands, &layout, &dispatch, family, groups)?;
     Ok(Some(Box::new(Runner(Some(Box::new(replay))))))
 }
 
@@ -491,14 +494,20 @@ impl Replay {
         &mut self,
         p: &Plan,
         commands: &[Command<'_>],
-        ranges: &[vk::DescriptorBufferInfo],
-        barriers: &[bool],
+        layout: &Layout,
+        dispatch: &indirect::Dispatches,
         family: u32,
         groups: bool,
     ) -> Result<()> {
         use vk::{AccessFlags as Access, PipelineStageFlags as Stage};
         let d = &self.raw;
         let count = u32::try_from(commands.len())?;
+        let ranges = &layout.ranges;
+        let barriers = &layout.barriers;
+        let mut readers = Stage::COMPUTE_SHADER;
+        if !dispatch.widths.is_empty() {
+            readers |= Stage::DRAW_INDIRECT;
+        }
         // A compacted attention dispatch also reads a row map.
         let bindings_per_step = if commands.iter().any(|s| s.src.len() == 5) {
             6
@@ -594,7 +603,8 @@ impl Replay {
                 } else {
                     None
                 };
-                let (source, grid) = optimized.unwrap_or_else(|| step.kernel.program());
+                let (source, grid) =
+                    optimized.unwrap_or_else(|| step.kernel.program_with_grids(&dispatch.widths));
                 ensure!(
                     grid.iter().all(|n| (1..=65535).contains(n)),
                     "invalid Vulkan grid"
@@ -635,12 +645,7 @@ impl Replay {
                     d.update_descriptor_sets(&[bind], &[]);
                 }
                 if wait {
-                    barrier(
-                        Stage::COMPUTE_SHADER,
-                        Stage::COMPUTE_SHADER,
-                        Access::SHADER_WRITE,
-                        access,
-                    );
+                    barrier(readers, Stage::COMPUTE_SHADER, Access::SHADER_WRITE, access);
                 }
                 d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, pipeline);
                 d.cmd_bind_descriptor_sets(
@@ -651,7 +656,23 @@ impl Replay {
                     &[group],
                     &[],
                 );
-                d.cmd_dispatch(cmd, grid[0], grid[1], 1);
+                if let Some(offset) = dispatch.offset(step, ranges) {
+                    // The map's aligned range includes all three words.
+                    // It stays live until the last compact projection.
+                    d.cmd_dispatch_indirect(cmd, storage, offset);
+                } else {
+                    d.cmd_dispatch(cmd, grid[0], grid[1], 1);
+                    if !dispatch.widths.is_empty() && matches!(step.kernel, Kernel::RowIndex { .. })
+                    {
+                        // Publish the dispatch table once for all its readers.
+                        barrier(
+                            Stage::COMPUTE_SHADER,
+                            Stage::DRAW_INDIRECT,
+                            Access::SHADER_WRITE,
+                            Access::INDIRECT_COMMAND_READ,
+                        );
+                    }
+                }
             }
             barrier(
                 Stage::COMPUTE_SHADER | Stage::TRANSFER,

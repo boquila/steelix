@@ -89,6 +89,10 @@ impl super::Kernel<'_> {
         (source.text, grid)
     }
     pub(super) fn program(&self) -> Program {
+        self.program_with_grids(&[])
+    }
+
+    pub(super) fn program_with_grids(&self, widths: &[usize]) -> Program {
         let plain = match *self {
             Self::Standard(s) => return standard(s),
             Self::Gated(c, inputs) => return staged(matmul::gated(*c, inputs)),
@@ -102,7 +106,9 @@ impl super::Kernel<'_> {
                 } else {
                     matmul::Weights::F32
                 };
-                return staged(matmul::projection(m, k, n, s.len, store, weights).unwrap());
+                return staged(
+                    matmul::projection(m, k, n, s.len, store, weights, !widths.is_empty()).unwrap(),
+                );
             }
             Self::Rotated(s, super::heads::Transform::Permuted(layout)) => {
                 super::heads::shader(s, layout)
@@ -116,7 +122,7 @@ impl super::Kernel<'_> {
                 heads,
                 hidden,
             } => super::runs::starts(rows, tokens, heads, hidden),
-            Self::RowIndex { rows, tokens } => super::runs::index(rows, tokens),
+            Self::RowIndex { rows, tokens } => super::runs::index(rows, tokens, widths),
             Self::NormResidual(s, side) => {
                 let Op::RmsNorm { width, epsilon } = s.op else {
                     unreachable!()
@@ -127,7 +133,16 @@ impl super::Kernel<'_> {
                 Op::MatMul { m, k, n } => {
                     let store = super::projection::Store::Compact;
                     return staged(
-                        matmul::projection(m, k, n, s.len, store, matmul::Weights::F32).unwrap(),
+                        matmul::projection(
+                            m,
+                            k,
+                            n,
+                            s.len,
+                            store,
+                            matmul::Weights::F32,
+                            !widths.is_empty(),
+                        )
+                        .unwrap(),
                     );
                 }
                 Op::MultiHeadAttention {

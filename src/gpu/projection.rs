@@ -16,6 +16,26 @@ pub(super) enum Store {
     Residual { scaled: bool },
 }
 
+impl Store {
+    pub(super) fn compact(self) -> bool {
+        matches!(
+            self,
+            Self::Compact
+                | Self::PackedGate
+                | Self::PackedInput
+                | Self::PackedOutput
+                | Self::PackedBoth
+        )
+    }
+}
+
+// Both the shader and the indirect grid writer need the same geometry.
+pub(super) const ROWS: usize = 32;
+pub(super) const COLUMNS: usize = 64;
+pub(super) fn swizzled(n: usize) -> bool {
+    n >= 4096
+}
+
 pub(super) fn dense(k: usize, n: usize) -> bool {
     k >= 384 && n >= 256 && k.is_multiple_of(32) && n.is_multiple_of(64)
 }
