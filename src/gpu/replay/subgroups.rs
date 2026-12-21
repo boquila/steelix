@@ -66,7 +66,7 @@ pub(super) fn program(kernel: &Kernel<'_>) -> Option<(Source, [u32; 2])> {
                 if(id==0u){{span=vec2<u32>(runs[p]+first,runs[p+1u]);}}
                 let group=workgroupUniformLoad(&span);
                 if(group.x>=group.y){{return;}}",
-                batch * tokens + 2
+                super::super::runs::sequence_offset(batch * tokens)
             ),
             5,
         )

@@ -112,6 +112,12 @@ impl super::Kernel<'_> {
                 hidden,
             } => super::runs::starts(rows, tokens, heads, hidden),
             Self::RowIndex { rows, tokens } => super::runs::index(rows, tokens),
+            Self::NormResidual(s, side) => {
+                let Op::RmsNorm { width, epsilon } = s.op else {
+                    unreachable!()
+                };
+                return staged(transformer::rms(width, epsilon, s.len, Some(side)));
+            }
             Self::Compact(s) => match s.op {
                 Op::MatMul { m, k, n } => {
                     let store = super::projection::Store::Compact;
@@ -142,7 +148,7 @@ fn standard(s: &Step) -> Program {
         return cleared(reduce);
     }
     if let Op::RmsNorm { width, epsilon } = s.op {
-        return cleared(transformer::rms(width, epsilon, s.len));
+        return cleared(transformer::rms(width, epsilon, s.len, None));
     }
     if let Op::MultiHeadAttention {
         batch,

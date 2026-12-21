@@ -438,7 +438,11 @@ pub(super) fn projection(
     store: Store,
 ) -> Option<(String, [u32; 2])> {
     let gate = matches!(store, Store::PackedGate);
-    let compact = gate || matches!(store, Store::Compact | Store::PackedInput);
+    let compact = gate
+        || matches!(
+            store,
+            Store::Compact | Store::PackedInput | Store::PackedOutput | Store::PackedBoth
+        );
     let pool = matches!(store, Store::Maximum);
     // Two independent weight panels reuse one input tile. Halve the
     // depth so all three panels still fit in 10 KiB of workgroup memory.
@@ -490,7 +494,7 @@ pub(super) fn projection(
              @group(0) @binding(3) var<storage,read> runs:array<u32>;var<workgroup> total:u32;",
             4,
         ),
-        Store::Compact | Store::PackedInput => (
+        Store::Compact | Store::PackedInput | Store::PackedOutput | Store::PackedBoth => (
             "@group(0) @binding(2) var<storage,read> runs:array<u32>;var<workgroup> total:u32;",
             3,
         ),
@@ -568,7 +572,7 @@ pub(super) fn projection(
     for a in 0..tm * step / lanes {
         let offset = a * lanes;
         let local = format!("(t+{offset}u)/{step}u");
-        let row = if matches!(store, Store::PackedInput) {
+        let row = if matches!(store, Store::PackedInput | Store::PackedBoth) {
             format!("min(start+{local},runCount-1u)")
         } else if compact {
             format!("runs[1u+min(start+{local},runCount-1u)]")
@@ -645,6 +649,15 @@ pub(super) fn projection(
                     let activated=vec4<f32>(gelu(v.x),gelu(v.y),gelu(v.z),gelu(v.w));
                     dst[o]=activated*y{r};
                 }}}}",
+                r * th
+            )
+            .unwrap();
+        }
+    } else if matches!(store, Store::PackedOutput | Store::PackedBoth) {
+        for r in 0..rows {
+            write!(
+                code,
+                "{{let idx=start+l.y+{}u;if(idx<runCount){{dst[idx*{pitch}u+j]=z{r};}}}}",
                 r * th
             )
             .unwrap();

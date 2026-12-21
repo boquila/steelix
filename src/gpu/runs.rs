@@ -3,6 +3,12 @@
 use super::{Command, Kernel, heads::Transform, projection::Store};
 use crate::backend::{Binary, Map, Op, Plan, Slot, Step, attention::contiguous};
 
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Residual {
+    Left,
+    Right,
+}
+
 #[derive(Clone)]
 pub(super) struct Schedule {
     first: usize,
@@ -14,6 +20,7 @@ pub(super) struct Schedule {
     tokens: usize,
     selected: Vec<usize>,
     packed: Vec<(usize, Store)>,
+    sums: Vec<(usize, Residual)>,
 }
 
 pub(super) fn schedule(p: &Plan) -> Option<Schedule> {
@@ -151,6 +158,7 @@ pub(super) fn schedule(p: &Plan) -> Option<Schedule> {
         tokens,
         selected,
         packed: Vec::new(),
+        sums: Vec::new(),
     })
 }
 
@@ -185,6 +193,7 @@ pub(super) fn lower<'a>(
         tokens,
         selected,
         packed,
+        sums,
     }) = schedule
     else {
         return commands;
@@ -192,7 +201,7 @@ pub(super) fn lower<'a>(
     // These small buffers span the entire stack of projections. Add them
     // after reuse so they can't pin a much larger expired activation.
     let flags = slots.len();
-    for size in [rows, rows + 3 + rows / tokens] {
+    for size in [rows, sequence_offset(rows) + rows / tokens + 1] {
         slots.push(Slot {
             size,
             initial: None,
@@ -204,6 +213,17 @@ pub(super) fn lower<'a>(
     }
     for (i, store) in packed {
         commands[i].kernel = Kernel::Projection(&steps[i], store);
+    }
+    for (i, side) in sums {
+        let j = i - 1;
+        let store = match commands[j].kernel {
+            Kernel::Compact(_) => Store::PackedOutput,
+            Kernel::Projection(_, Store::PackedInput) => Store::PackedBoth,
+            _ => unreachable!("expected a compact matrix"),
+        };
+        commands[j].kernel = Kernel::Projection(&steps[j], store);
+        commands[i].src.to_mut().push(flags + 1);
+        commands[i].kernel = Kernel::NormResidual(&steps[i], side);
     }
     let inputs = [steps[seed].dst, steps[rotary].src[1], steps[first].src[3]];
     commands.splice(
@@ -285,11 +305,23 @@ pub(super) fn starts(
     (code, [rows as u32, 1])
 }
 
-// Prefix scan once per inference. The index holds the run count, original
-// row starts and an end sentinel. A second table gives the run range for
-// each sequence so grouped attention never shares keys across samples.
+// The count, run starts and end sentinel occupy at most rows + 2 words.
+pub(super) fn inverse_offset(rows: usize) -> usize {
+    rows + 2
+}
+
+// An inverse index maps each original row to its run. A final table
+// gives the run range for each sequence, including an end sentinel.
+pub(super) fn sequence_offset(rows: usize) -> usize {
+    inverse_offset(rows) + rows
+}
+
+// A single prefix scan builds all three tables. While walking a chunk
+// backwards, count includes the run containing i until we cross its start.
 pub(super) fn index(rows: usize, tokens: usize) -> (String, [u32; 2]) {
     let chunk = rows / 128;
+    let inverse = inverse_offset(rows);
+    let sequences = sequence_offset(rows);
     let code = format!(
         "
     @group(0) @binding(0) var<storage, read> flags:array<u32>;
@@ -310,14 +342,15 @@ pub(super) fn index(rows: usize, tokens: usize) -> (String, [u32; 2]) {
         if(lane==127u){{
             runs[0]=count;
             runs[1u+count]={rows}u;
-            runs[{rows}u+2u+{rows}u/{tokens}u]=count;
+            runs[{sequences}u+{rows}u/{tokens}u]=count;
         }}
         for(var j=stop;j>start;j--){{
             let i=j-1u;
+            runs[{inverse}u+i]=count-1u;
             if(flags[i]!=0u){{
                 runs[count]=i;
                 count--;
-                if(i%{tokens}u==0u){{runs[{rows}u+2u+i/{tokens}u]=count;}}
+                if(i%{tokens}u==0u){{runs[{sequences}u+i/{tokens}u]=count;}}
             }}
         }}
     }}"
@@ -325,11 +358,10 @@ pub(super) fn index(rows: usize, tokens: usize) -> (String, [u32; 2]) {
     (code, [1, 1])
 }
 
-// All three projections must already have the same proven row map. Keep
-// the private intermediate packed by run index until the last projection,
-// which expands its result to every original row, including long runs.
 impl Schedule {
-    pub(super) fn pack_gates(&mut self, p: &mut Plan, rotated: &mut [(usize, Transform)]) {
+    // All participating projections already share the row map. Keep a
+    // private intermediate packed through its last compatible reader.
+    pub(super) fn pack(&mut self, p: &mut Plan, rotated: &mut [(usize, Transform)]) {
         let uses = p.uses();
         let mut keep = vec![true; p.steps.len()];
         for triple in self.selected.windows(3) {
@@ -351,7 +383,19 @@ impl Schedule {
             keep[up..down].fill(false);
             self.packed.push((down, Store::PackedInput));
         }
-        if self.packed.is_empty() {
+        for &i in &self.selected {
+            if keep[i]
+                && let Some((skip, side)) = residual(&p.steps[i..], &uses, &p.slots)
+            {
+                let dst = p.steps[i + 2].dst;
+                let norm = &mut p.steps[i + 1];
+                norm.dst = dst;
+                norm.src.push(skip);
+                keep[i + 2] = false;
+                self.sums.push((i + 1, side));
+            }
+        }
+        if self.packed.is_empty() && self.sums.is_empty() {
             return;
         }
         // Every change follows the seed. Rotation and projection indices
@@ -370,6 +414,9 @@ impl Schedule {
             *i = remap[*i];
         }
         for (i, _) in &mut self.packed {
+            *i = remap[*i];
+        }
+        for (i, _) in &mut self.sums {
             *i = remap[*i];
         }
         for (i, _) in rotated {
@@ -419,4 +466,50 @@ fn gated(steps: &[Step], uses: &[usize]) -> bool {
             .all(|s| s.len == gate.len && uses[s.dst] == 1)
         && contiguous(shape, a, 1)
         && contiguous(shape, b, 1)
+}
+
+// The normalized matrix result is a private operand of a contiguous
+// addition. The other operand may differ between equal projected rows.
+// Read that residual at the original row, preserving operand order.
+fn residual(s: &[Step], uses: &[usize], slots: &[Slot]) -> Option<(usize, Residual)> {
+    let [mat, norm, add, ..] = s else {
+        return None;
+    };
+    let (
+        Op::MatMul { n, .. },
+        Op::RmsNorm { width, .. },
+        Op::Binary {
+            kind: Binary::Add,
+            shape,
+            a,
+            b,
+        },
+    ) = (&mat.op, &norm.op, &add.op)
+    else {
+        return None;
+    };
+    if n != width
+        || mat.src.len() != 2
+        || norm.src.len() != 2
+        || norm.src[0] != mat.dst
+        || uses[mat.dst] != 1
+        || uses[norm.dst] != 1
+        || norm.len != mat.len
+        || add.len != mat.len
+        || !contiguous(shape, a, 1)
+        || !contiguous(shape, b, 1)
+    {
+        return None;
+    }
+    let &[left, right] = add.src.as_slice() else {
+        return None;
+    };
+    let (skip, side) = if left == norm.dst {
+        (right, Residual::Right)
+    } else if right == norm.dst {
+        (left, Residual::Left)
+    } else {
+        return None;
+    };
+    (slots[skip].size == mat.len).then_some((skip, side))
 }

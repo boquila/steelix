@@ -29,6 +29,7 @@ enum Kernel<'a> {
     Gated(&'a Conv, usize),
     Joined(&'a Conv, join::Layout),
     Compact(&'a Step),
+    NormResidual(&'a Step, runs::Residual),
     Projection(&'a Step, projection::Store),
     Rotated(&'a Step, heads::Transform),
     RowStarts {
@@ -57,7 +58,7 @@ impl Schedule {
     fn build(p: &mut Plan) -> Self {
         let mut rotated = heads::fuse(p);
         if let Some(mut rows) = runs::schedule(p) {
-            rows.pack_gates(p, &mut rotated);
+            rows.pack(p, &mut rotated);
             return Self {
                 rows: Some(rows),
                 rotated,

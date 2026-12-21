@@ -1508,7 +1508,7 @@ fn row_compaction_guards_and_shaders() {
     let storage = |p: &Plan| p.slots.iter().map(|s| s.size).sum::<usize>();
     let original = storage(&p);
     let commands = runs::lower(&p.steps, &mut p.slots, schedule, Vec::new());
-    assert_eq!(storage(&p), original + 2 * 384 + 3 + 3);
+    assert_eq!(storage(&p), original + 3 * 384 + 3 + 3);
     for s in &commands {
         let (source, _) = s.kernel.generate();
         let module =
@@ -1587,7 +1587,7 @@ fn row_compaction_private_gate() {
     let first = p.steps.len() - 5;
     let reject = |mut p: Plan| {
         let mut s = runs::schedule(&p).unwrap();
-        s.pack_gates(&mut p, &mut []);
+        s.pack(&mut p, &mut []);
         assert_eq!(p.steps.len(), first + 5);
     };
     for i in first..first + 4 {
@@ -1605,7 +1605,7 @@ fn row_compaction_private_gate() {
         len: 384 * 512,
     });
     let mut s = runs::schedule(&shared).unwrap();
-    s.pack_gates(&mut shared, &mut []);
+    s.pack(&mut shared, &mut []);
     assert_eq!(shared.steps.len(), first + 6);
     let mut broadcast = p.clone();
     if let Op::Binary { b, .. } = &mut broadcast.steps[first + 3].op {
@@ -1623,7 +1623,7 @@ fn row_compaction_private_gate() {
     reject(different);
     let mut p = p;
     let mut s = runs::schedule(&p).unwrap();
-    s.pack_gates(&mut p, &mut []);
+    s.pack(&mut p, &mut []);
     assert_eq!(p.steps.len(), first + 2);
     p.reuse();
     let commands = runs::lower(&p.steps, &mut p.slots, Some(s), vec![]);
@@ -1661,7 +1661,228 @@ fn row_compaction_on_wgpu() {
     check_row_compaction(row_plan_width(256));
 }
 
+// The smallest schedulable row count. The last projection may read
+// either a complete matrix or the compact output of a gated product.
+fn row_residual_plan(width: usize, first: bool, gated: bool) -> Plan {
+    let mut p = if gated {
+        packed_gate_plan()
+    } else {
+        row_plan()
+    };
+    let projection = p.steps.last_mut().unwrap();
+    let Op::MatMul { m, k, .. } = projection.op else {
+        unreachable!()
+    };
+    let len = m * width;
+    let mut constant = |data: Vec<f32>| {
+        let id = p.slots.len();
+        p.slots.push(Slot {
+            size: data.len(),
+            initial: Some(data),
+        });
+        id
+    };
+    let mut weights = vec![0.; k * width];
+    for j in 0..width {
+        weights[(j * 11 % k) * width + j] = 0.625;
+        weights[((j * 7 + 1) % k) * width + j] = -0.375;
+    }
+    projection.op = Op::MatMul { m, k, n: width };
+    projection.src[1] = constant(weights);
+    projection.len = len;
+    let scale = constant((0..width).map(|j| (j % 17) as f32 / 8. - 0.75).collect());
+    // Each original row has its own residual, even when the projection
+    // input repeats. A run index must never replace this row offset.
+    let skip = constant(
+        (0..len)
+            .map(|i| (i / width) as f32 / 512. + (i % width % 5) as f32 / 16.)
+            .collect(),
+    );
+    p.slots[projection.dst].size = len;
+    let norm = p.slots.len();
+    let sum = norm + 1;
+    p.slots.extend([
+        Slot {
+            size: len,
+            initial: None,
+        },
+        Slot {
+            size: len,
+            initial: None,
+        },
+    ]);
+    let input = projection.dst;
+    p.steps.push(Step {
+        op: Op::RmsNorm {
+            width,
+            epsilon: 0.00029,
+        },
+        src: vec![input, scale],
+        dst: norm,
+        len,
+    });
+    let shape = vec![3, 128, width];
+    let strides = vec![128 * width, width, 1];
+    p.steps.push(Step {
+        op: Op::Binary {
+            kind: Binary::Add,
+            shape: shape.clone(),
+            a: strides.clone(),
+            b: strides,
+        },
+        src: if first {
+            vec![skip, norm]
+        } else {
+            vec![norm, skip]
+        },
+        dst: sum,
+        len,
+    });
+    p.outputs[3] = sum;
+    p.output_shapes[3] = shape;
+    p
+}
+
+#[test]
+fn row_compaction_normalized_residual() {
+    use super::super::{Kernel, projection::Store, runs};
+    for (width, first, gated) in [
+        (256, false, false),
+        (320, true, false),
+        (448, false, true),
+        (576, true, true),
+    ] {
+        let mut p = row_residual_plan(width, first, gated);
+        let mut schedule = runs::schedule(&p).unwrap();
+        schedule.pack(&mut p, &mut []);
+        p.reuse();
+        let commands = runs::lower(&p.steps, &mut p.slots, Some(schedule), vec![]);
+        let tail = &commands[commands.len() - 2..];
+        let (mat, sum) = (&tail[0], &tail[1]);
+        assert!(matches!(
+            (&mat.kernel, gated),
+            (Kernel::Projection(_, Store::PackedOutput), false)
+                | (Kernel::Projection(_, Store::PackedBoth), true)
+        ));
+        let expected = if first {
+            runs::Residual::Left
+        } else {
+            runs::Residual::Right
+        };
+        assert!(matches!(sum.kernel, Kernel::NormResidual(_, side) if side == expected));
+        assert_eq!(mat.dst, sum.src[0]);
+        assert_eq!(sum.src.len(), 4);
+        assert_eq!(mat.src.last(), sum.src.last());
+        assert_eq!(sum.dst, p.outputs[3]);
+        assert_eq!(p.slots[sum.src[2]].size, 384 * width);
+        for cmd in tail {
+            assert!(!cmd.src.contains(&cmd.dst));
+            assert_staged_projection(&cmd.kernel);
+        }
+        let (shader, grid) = sum.kernel.program();
+        let source = shader.text;
+        assert_eq!(grid, [384, 1]);
+        assert_eq!(p.slots[sum.src[3]].size, 2 * 384 + 3 + 3);
+        assert!(source.contains(if first { "skip[o]+y" } else { "y+skip[o]" }));
+    }
+}
+
+#[test]
+fn row_compaction_residual_requires_private_full_rows() {
+    use super::super::{Kernel, runs};
+    let p = row_residual_plan(320, false, false);
+    let add = p.steps.len() - 1;
+    let reject = |mut p: Plan| {
+        let mut schedule = runs::schedule(&p).unwrap();
+        let len = p.steps.len();
+        schedule.pack(&mut p, &mut []);
+        assert_eq!(p.steps.len(), len);
+        p.reuse();
+        let commands = runs::lower(&p.steps, &mut p.slots, Some(schedule), vec![]);
+        assert!(
+            !commands
+                .iter()
+                .any(|c| matches!(c.kernel, Kernel::NormResidual(..)))
+        );
+    };
+    for i in [add - 2, add - 1] {
+        let id = p.steps[i].dst;
+        let mut visible = p.clone();
+        visible.outputs.push(id);
+        visible.output_shapes.push(vec![384, 320]);
+        reject(visible);
+        let mut shared = p.clone();
+        let dst = shared.slots.len();
+        shared.slots.push(p.slots[id].clone());
+        shared.steps.push(Step {
+            op: Op::Map(Map::Abs),
+            src: vec![id],
+            dst,
+            len: p.slots[id].size,
+        });
+        reject(shared);
+    }
+    for i in [add - 1, add] {
+        let mut short = p.clone();
+        short.steps[i].len -= 1;
+        reject(short);
+    }
+    let mut parts = p.clone();
+    if let Op::RmsNorm { width, .. } = &mut parts.steps[add - 1].op {
+        *width = 160;
+    }
+    reject(parts);
+    let mut broadcast = p.clone();
+    if let Op::Binary { b, .. } = &mut broadcast.steps[add].op {
+        b[0] = 0;
+    }
+    reject(broadcast);
+    let mut short = p;
+    let skip = short.steps[add].src[1];
+    short.slots[skip].size -= 1;
+    reject(short);
+}
+
+#[test]
+fn row_compaction_stops_after_unproved_residual() {
+    use super::super::{Kernel, runs};
+    let mut p = row_residual_plan(384, true, false);
+    let mut last = p.steps[p.steps.len() - 3].clone();
+    last.src[0] = p.outputs[3];
+    last.dst = p.slots.len();
+    p.slots.push(Slot {
+        size: last.len,
+        initial: None,
+    });
+    p.outputs.push(last.dst);
+    p.output_shapes.push(vec![384, 384]);
+    p.steps.push(last);
+    let mut schedule = runs::schedule(&p).unwrap();
+    schedule.pack(&mut p, &mut []);
+    p.reuse();
+    let commands = runs::lower(&p.steps, &mut p.slots, Some(schedule), vec![]);
+    let sum = &commands[commands.len() - 2];
+    let next = commands.last().unwrap();
+    assert!(matches!(
+        sum.kernel,
+        Kernel::NormResidual(_, runs::Residual::Left)
+    ));
+    assert!(matches!(next.kernel, Kernel::Standard(_)));
+    assert_eq!(sum.dst, p.outputs[3]);
+    assert_eq!(next.src[0], sum.dst);
+}
+
+#[test]
+#[ignore = "requires a WGPU adapter"]
+fn row_compaction_normalized_residual_on_wgpu() {
+    // Compare every result bitwise to the unfused graph, alternating
+    // repeated, all-distinct and repeated inputs on the same sessions.
+    check_row_compaction(row_residual_plan(320, false, false));
+    check_row_compaction(row_residual_plan(576, true, true));
+}
+
 fn check_row_compaction(p: Plan) {
+    let shapes = p.output_shapes.clone();
     let width = p.input_shape[1];
     let schedule = super::super::runs::schedule(&p);
     assert!(schedule.is_some());
@@ -1683,11 +1904,12 @@ fn check_row_compaction(p: Plan) {
             })
             .collect();
         let outputs = || {
-            (0..4)
-                .map(|_| Tensor {
+            shapes
+                .iter()
+                .map(|shape| Tensor {
                     typed: Default::default(),
-                    shape: vec![384, width],
-                    data: vec![0.; x.len()],
+                    shape: shape.clone(),
+                    data: vec![f32::NAN; shape.iter().product()],
                 })
                 .collect::<Vec<_>>()
         };
@@ -1697,6 +1919,7 @@ fn check_row_compaction(p: Plan) {
         compact.run(&x, &mut actual).unwrap();
         for (lhs, rhs) in actual.iter().zip(&expected) {
             for (a, b) in lhs.as_slice().iter().zip(rhs.as_slice()) {
+                assert!(a.is_finite() && b.is_finite());
                 assert_eq!(a.to_bits(), b.to_bits());
             }
         }
@@ -1709,7 +1932,7 @@ fn row_compaction_distinguishes_signed_zero_on_wgpu() {
     // Read the integer map back directly. A later FP32 projection could
     // erase the sign and hide an incorrectly merged pair of rows.
     let (rows, t, heads, hidden) = (384, 128, 3, 4);
-    let len = rows + 3 + rows / t;
+    let len = 2 * rows + 3 + rows / t;
     let mut pos = vec![0.; rows];
     let mut bias = vec![0.; rows * heads * t];
     pos[t + 29] = -0.;
@@ -1753,10 +1976,15 @@ fn row_compaction_distinguishes_signed_zero_on_wgpu() {
     let starts = [0, 15, 16, 128, 157, 158, 256, 349, 350, rows];
     assert_eq!(get(0), starts.len() - 1);
     for (i, offset) in [0, 3, 6, 9].into_iter().enumerate() {
-        assert_eq!(get(rows + 2 + i), offset);
+        assert_eq!(get(2 * rows + 2 + i), offset);
     }
     for (i, &start) in starts.iter().enumerate() {
         assert_eq!(get(1 + i), start);
+    }
+    for (run, span) in starts.windows(2).enumerate() {
+        for row in span[0]..span[1] {
+            assert_eq!(get(rows + 2 + row), run, "inverse row {row}");
+        }
     }
 }
 

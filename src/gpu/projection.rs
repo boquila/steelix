@@ -8,6 +8,8 @@ pub(super) enum Store {
     Maximum,
     Compact,
     PackedInput,
+    PackedOutput,
+    PackedBoth,
     PackedGate,
     Bias { first: bool },
     Gelu(Map),

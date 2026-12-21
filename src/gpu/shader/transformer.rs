@@ -1,6 +1,12 @@
+use super::super::runs::{Residual, inverse_offset};
 use std::fmt::Write;
 
-pub(super) fn rms(width: usize, epsilon: f32, len: usize) -> (String, [u32; 2]) {
+pub(super) fn rms(
+    width: usize,
+    epsilon: f32,
+    len: usize,
+    skip: Option<Residual>,
+) -> (String, [u32; 2]) {
     let rows = len / width;
     let gx = rows.min(65535);
     let (ty, cols, square) = if width.is_multiple_of(4) {
@@ -9,17 +15,47 @@ pub(super) fn rms(width: usize, epsilon: f32, len: usize) -> (String, [u32; 2]) 
         ("f32", width, "x*x")
     };
     let rms_fold = super::reduction::fold(64, 1, "scratch", false);
+    let (bindings, out, origin, store) = if let Some(side) = skip {
+        let sum = match side {
+            Residual::Left => "skip[o]+y",
+            Residual::Right => "y+skip[o]",
+        };
+        // One group per original row reads a compact projection and
+        // its own residual. FMA with negative zero rounds the product
+        // before the add and preserves the sign of a zero product.
+        (
+            format!(
+                "@group(0) @binding(2) var<storage,read> skip:array<{ty}>;
+                 @group(0) @binding(3) var<storage,read> runs:array<u32>;"
+            ),
+            4,
+            format!("runs[{}u+row]", inverse_offset(rows)),
+            format!(
+                "let y=fma(a[base+j]*inv,scale[j],{ty}(-0.0));
+                 let o=row*{cols}u+j;
+                 dst[o]={sum};"
+            ),
+        )
+    } else {
+        (
+            String::new(),
+            2,
+            "row".to_owned(),
+            "dst[base+j]=a[base+j]*inv*scale[j];".to_owned(),
+        )
+    };
     let code = format!(
         "
     @group(0) @binding(0) var<storage,read> a:array<{ty}>;
     @group(0) @binding(1) var<storage,read> scale:array<{ty}>;
-    @group(0) @binding(2) var<storage,read_write> dst:array<{ty}>;
+    {bindings}
+    @group(0) @binding({out}) var<storage,read_write> dst:array<{ty}>;
     var<workgroup> scratch:array<f32,64>;
     @compute @workgroup_size(64)
     fn main(@builtin(workgroup_id) g:vec3<u32>, @builtin(local_invocation_index) lane:u32){{
         let row=g.x+g.y*{gx}u;
         if(row>={rows}u){{return;}}
-        let base=row*{cols}u;
+        let base={origin}*{cols}u;
         var sum=0.0;
         for(var j=lane;j<{cols}u;j+=64u){{
             let x=a[base+j];sum+={square};
@@ -28,7 +64,7 @@ pub(super) fn rms(width: usize, epsilon: f32, len: usize) -> (String, [u32; 2]) 
         {rms_fold}
         let inv=inverseSqrt(scratch[0]/{width}.0+bitcast<f32>({}u));
         for(var j=lane;j<{cols}u;j+=64u){{
-            dst[base+j]=a[base+j]*inv*scale[j];
+            {store}
         }}
     }}",
         epsilon.to_bits()
