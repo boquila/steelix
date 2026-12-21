@@ -158,6 +158,8 @@ class MeasurementPairs(unittest.TestCase):
         for side in records.SIDES:
             rt, dev = side.split("-")
             for mode, (trials, runs, warmup) in records.PASSES.items():
+                if mode in records.COLD and dev != "vulkan":
+                    continue
                 target = mode if mode in ("heap", "allocations") else "timing"
                 binary = hashlib.sha256((rt + target).encode()).hexdigest()
                 for i in range(trials):
@@ -173,7 +175,9 @@ class MeasurementPairs(unittest.TestCase):
                         c["reference"] = hashlib.sha256(b"orttiming").hexdigest()
                         r.update(outputs=[dict(name="output", shape=[1, 2], outside=0, max_abs=0., changed_decisions=0)],
                                  provider_nodes={"WebGpuExecutionProvider": 5}, cpu_ops={})
-                    if mode == "memory":
+                    if mode in records.COLD:
+                        r["shader_cache_bytes"] = 512
+                    if mode in ("memory", "cold-memory"):
                         r["memory"] = dict(peak_rss_bytes=1024, peak_dedicated_vram_bytes=1024,
                                            gpu_samples=2)
                     if mode in ("allocations", "heap"):
@@ -251,6 +255,41 @@ class MeasurementPairs(unittest.TestCase):
         a["utc"], b["utc"] = b["utc"], a["utc"]
         with self.assertRaisesRegex(ValueError, "did not alternate"):
             self.audit()
+
+    def test_first_use_requires_separate_active_caches_and_alternating_order(self):
+        item = self.rows["ort-vulkan", "cold-memory", 1]
+        item["result"]["shader_cache_bytes"] = 0
+        with self.assertRaisesRegex(ValueError, "driver writes"):
+            self.audit()
+        item["result"]["shader_cache_bytes"] = 1024
+        a = self.rows["steelix-vulkan", "cold-load", 2]
+        b = self.rows["ort-vulkan", "cold-load", 2]
+        a["utc"], b["utc"] = b["utc"], a["utc"]
+        with self.assertRaisesRegex(ValueError, "did not alternate"):
+            self.audit()
+
+    def test_first_use_is_scored_separately_and_only_for_vulkan(self):
+        from tools.ultralytics import summary
+
+        self.rows["ort-vulkan", "cold-load", 2]["result"]["load_ns"] = 20
+        self.rows["ort-vulkan", "cold-load", 3]["result"]["load_ns"] = 15
+        for i in (2, 3):
+            self.rows["ort-vulkan", "cold-load", i]["result"]["load_first_ns"] = 24
+        pairs = self.audit()
+        entries = []
+        for label, device in (("CPU", "cpu"), ("GPU", "vulkan")):
+            pair = {}
+            for rt in ("ort", "steelix"):
+                key = "yolo26n-cls", 1, f"{rt}-{device}"
+                pair[rt] = self.records.measurements(key, pairs[key])
+            entries.append((label, 1, pair))
+        self.assertEqual(entries[1][2]["ort"]["cold_load_ms"], 15 / 1e6)
+        self.assertEqual(entries[1][2]["ort"]["load_ms"], 8 / 1e6)
+        results = [(dict(model="yolo26n-cls"), entries)]
+        cold = [(device, key, winner) for _, device, _, key, winner in summary.scores(results)
+                if key.startswith("cold_")]
+        self.assertEqual(len(cold), 4)
+        self.assertIn(("GPU", "cold_load_ms", "steelix"), cold)
 
     def test_tail_times_use_every_call(self):
         pairs = self.audit()

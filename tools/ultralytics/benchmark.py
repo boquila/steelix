@@ -1,5 +1,6 @@
 """Run one native process per pass. The two runtimes share a graph and FP32 input file."""
 import argparse
+from contextlib import nullcontext
 from datetime import datetime, timezone
 from functools import lru_cache
 import json
@@ -8,18 +9,19 @@ from pathlib import Path
 import shutil
 import statistics
 import sys
+from tempfile import TemporaryDirectory
 import time
 
 if __package__:
     from . import accuracy
     from .prepare import BATCHES, CACHE, HERE, MODELS, REVISION, digest, runtime_digest
     from .providers import summarize
-    from .records import PASSES, SIDES, reusable
+    from .records import COLD, PASSES, SIDES, reusable
 else:
     import accuracy
     from prepare import BATCHES, CACHE, HERE, MODELS, REVISION, digest, runtime_digest
     from providers import summarize
-    from records import PASSES, SIDES, reusable
+    from records import COLD, PASSES, SIDES, reusable
 
 sys.path.insert(0, str(HERE.parent))
 import heap_counts
@@ -67,8 +69,8 @@ def measurement(args, case, side, mode, trial, folder):
     binary = lib / f"{runtime}-{variant}.exe"
     runs, warmup = (args.runs, args.warmup) if mode == "timing" else (args.samples, args.warmup)
     verify = mode == "verify"
-    if verify:
-        runs = warmup = 1
+    if verify or mode in COLD:
+        _, runs, warmup = PASSES[mode]
     dest = folder / f"{side}-{mode}-{trial}.json"
     key = dict(**case, backend=side, mode=mode, trial=trial, threads=THREADS, images=REVISION,
                runs=runs, warmup=warmup, binary=sha(binary))
@@ -88,11 +90,22 @@ def execute(args, key, binary, dest, ref):
     verify = mode == "verify"
     work = args.cache / str(batch)
     try:
-        info, version = launch(
-            name, binary, batch, "wgpu" if gpu else "cpu", "allocations" if mode == "heap" else mode,
-            key["runs"], verify, cache=args.cache, webgpu=api, profile=verify, allow_cpu=True,
-            asan=args.asan if mode == "heap" else None, warmup=key["warmup"], require_joint=False,
-        )
+        # A separate empty driver directory per process also keeps validation
+        # and memory sampling from warming the first-use timing pass.
+        with TemporaryDirectory(dir=args.cache) if mode in COLD else nullcontext() as empty:
+            driver = Path(empty) if empty else None
+            info, version = launch(
+                name, binary, batch, "wgpu" if gpu else "cpu",
+                "allocations" if mode == "heap" else COLD.get(mode, mode),
+                key["runs"], verify, cache=args.cache, webgpu=api, profile=verify, allow_cpu=True,
+                asan=args.asan if mode == "heap" else None, warmup=key["warmup"], require_joint=False,
+                shader_cache=driver,
+            )
+            if driver:
+                written = sum(f.stat().st_size for f in driver.rglob("*") if f.is_file())
+                if not written:
+                    raise ValueError("The driver did not populate the empty shader cache")
+                info["shader_cache_bytes"] = written
         if runtime == "ort":
             info.update(ort_build=version, execution_batch=batch)
         if info["execution_batch"] not in (1, batch):
@@ -141,6 +154,8 @@ def main():
     parser.add_argument("--samples", type=int, default=PASSES["memory"][1])
     parser.add_argument("--resume", action="store_true")
     args = parser.parse_args()
+    if all(mode in COLD for mode in args.passes) and not any(s.endswith("-vulkan") for s in args.backends):
+        parser.error("Empty shader cache passes need a Vulkan backend")
     args.dir = args.dir.resolve()
     args.bin = (args.bin or args.dir).resolve()
     if args.build:
@@ -180,11 +195,13 @@ def main():
                 ref = None
                 check_control = False
                 plan = {}
-                for trial in range(1, (args.trials if mode == "timing" else 1) + 1):
+                for trial in range(1, (args.trials if mode == "timing" else PASSES[mode][0]) + 1):
                     order = args.backends[::1 if (i + trial) % 2 else -1]
                     if mode == "verify":
                         order = list(dict.fromkeys(["ort-cpu", *order]))
                     for side in order:
+                        if mode in COLD and not side.endswith("-vulkan"):
+                            continue
                         plan[trial, side] = measurement(args, case, side, mode, trial, dest)
                 cached = reusable(plan) if args.resume and mode != "verify" else {}
                 for (trial, side), job in plan.items():

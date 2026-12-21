@@ -33,7 +33,11 @@ PASSES = {
     "memory": (1, 10, 3),
     "allocations": (1, 10, 3),
     "heap": (1, 10, 3),
+    "cold-load": (3, 1, 1),
+    "cold-memory": (1, 10, 3),
 }
+COLD = {"cold-load": "timing", "cold-memory": "memory"}
+COLD_FIELDS = ("cold_load_ms", "cold_first_ms", "cold_ram_mib", "cold_vram_mib")
 
 
 def collect(root, app=None):
@@ -160,7 +164,8 @@ def audit(data, names=MODELS, batches=BATCHES, passes=PASSES):
         raise ValueError("Expected distinct stock and Vulkan builds")
     hashes = {hashlib.sha256((json.dumps(host) + end).encode()).hexdigest() for end in ("\n", "\r\n")}
     pending = {(n, b, side, p, i+1) for n in names for b in batches for side in SIDES
-               for p, (count, _, _) in passes.items() for i in range(count)}
+               for p, (count, _, _) in passes.items() if p not in COLD or side.endswith("-vulkan")
+               for i in range(count)}
     cases = defaultdict(dict)
     controls = set()
     timing = defaultdict(list)
@@ -215,14 +220,19 @@ def audit(data, names=MODELS, batches=BATCHES, passes=PASSES):
                 controls.add((n, b))
         elif len(r["latency_ns"]) != runs:
             raise ValueError(f"Wrong sample count for {key}")
-        if p == "timing":
-            timing[n, b].append((datetime.fromisoformat(entry["utc"]), i, side))
+        if p in COLD:
+            if type(r.get("shader_cache_bytes")) is not int or r["shader_cache_bytes"] <= 0:
+                raise ValueError(f"No driver writes to the fresh shader cache for {key}")
+            if not 0 < r["load_ns"] <= r["load_first_ns"] or (p == "cold-load" and r.get("memory")):
+                raise ValueError(f"Invalid first-use trial for {key}")
+        if p in ("timing", "cold-load"):
+            timing[n, b, p].append((datetime.fromisoformat(entry["utc"]), i, side))
         if p == "heap":
             a = r["allocation_counters"]["heap"]
             same("asan", sha(c["asan"]))
             same("asan", a["runtime_sha256"])
             heap_counts.counts(a, runs)
-        if p == "memory":
+        if p in ("memory", "cold-memory"):
             m = r["memory"]
             if not m or not m.get("peak_rss_bytes") or (device == "vulkan" and (
                     not m.get("peak_dedicated_vram_bytes") or not m.get("gpu_samples"))):
@@ -233,7 +243,7 @@ def audit(data, names=MODELS, batches=BATCHES, passes=PASSES):
     for key, events in timing.items():
         events.sort()
         first = [side for _, i, side in events if i == 1]
-        expected = [(i, s) for i in range(1, passes["timing"][0]+1)
+        expected = [(i, s) for i in range(1, passes[key[2]][0]+1)
                     for s in (first if i % 2 else first[::-1])]
         if (len({t for t, _, _ in events}) != len(events)
                 or [(i, s) for _, i, s in events] != expected):
@@ -314,6 +324,13 @@ def measurements(key, rows, passes=PASSES):
         return summary
     if side == "ort-vulkan" and not rows["verify", 1]["cpu_ops"]:
         summary["backend"] = "WebGPU"
+    if dev == "vulkan" and "cold-load" in passes:
+        fresh = [rows["cold-load", i+1] for i in range(passes["cold-load"][0])]
+        mem = rows["cold-memory", 1]["memory"]
+        summary.update(cold_load_ms=median(r["load_ns"] for r in fresh)/1e6,
+                       cold_first_ms=median(r["load_first_ns"] for r in fresh)/1e6,
+                       cold_ram_mib=mem["peak_rss_bytes"]/2**20,
+                       cold_vram_mib=mem["peak_dedicated_vram_bytes"]/2**20)
     memory = convert("memory")
     alloc = {k: v for k, v in convert("allocations").items() if k.endswith("_per_call")}
     heap = rows["heap", 1]["allocation_counters"]["heap"]

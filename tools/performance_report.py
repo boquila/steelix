@@ -500,7 +500,7 @@ def overview(results, path, *, startup=False, models=MODELS, aggregate=False):
             ("median_ms", "Warm result · ms", ",.2f"),
         ],
         "Time to a result  ↓  Lower is better",
-        ("Geometric means. First includes loading. Warm uses median latency and a separate scale."
+        ("Shared shader cache   ·   Geometric means   ·   First includes loading. Warm medians use a separate scale."
          if aggregate else
          "First result includes loading and device setup. Warm result is the median after warm-up and uses a separate scale."),
         path,

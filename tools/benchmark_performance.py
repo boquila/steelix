@@ -310,6 +310,7 @@ def prepare(model, args, *, batches=None, cache=None):
 def launch(
     model, binary, batch, backend, mode, runs, save=False, *, asan=None,
     cache=CACHE, warmup=WARMUP, webgpu=None, profile=False, require_joint=True, control=False, allow_cpu=False,
+    shader_cache=None,
 ):
     env = os.environ.copy()
     if asan:
@@ -319,7 +320,7 @@ def launch(
         env.pop("ASAN_WIN_CONTINUE_ON_INTERCEPTION_FAILURE", None)
     # Isolate test shader caches from a full desktop driver cache. Both
     # runners inherit this path, including the accuracy pass that primes it.
-    shader_cache = cache / "shader-cache"
+    shader_cache = shader_cache or cache / "shader-cache"
     shader_cache.mkdir(exist_ok=True, parents=True)
     env["__GL_SHADER_DISK_CACHE_PATH"] = str(shader_cache)
     for key in ("SAVE_OUTPUTS", "ORT_ALLOW_CPU_FALLBACK", "ORT_SEQUENTIAL",

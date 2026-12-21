@@ -6,9 +6,9 @@ from io import StringIO
 from statistics import fmean, geometric_mean
 
 if __package__:
-    from .records import BATCHES, MODELS, PASSES, decision_changes, measurements, quality
+    from .records import BATCHES, COLD_FIELDS, MODELS, PASSES, decision_changes, measurements, quality
 else:
-    from records import BATCHES, MODELS, PASSES, decision_changes, measurements, quality
+    from records import BATCHES, COLD_FIELDS, MODELS, PASSES, decision_changes, measurements, quality
 
 import batch_scaling
 from performance_gate import matrix, outcome
@@ -134,6 +134,7 @@ def csv_rows(results, cases):
                         ("missing_metrics", "missing"))},
                     "lowest_rate": min(r["range"]), "highest_rate": max(r["range"]),
                     **{k: val for k, val in r.items() if k.endswith("_ms")},
+                    "cold_ram_mib": r.get("cold_ram_mib"), "cold_vram_mib": r.get("cold_vram_mib"),
                     "peak_ram_mib": r["ram"], "peak_vram_mib": r["vram"], **r["alloc"],
                     "values_outside": sum(o["outside"] for o in stats),
                     "max_abs": max(o["max_abs"] for o in stats),
@@ -165,6 +166,9 @@ def scores(results):
     pairs = {(d["model"], device, b): pair for d, group in results for device, b, pair in group}
     for model, device, b, fields in matrix(results):
         pair = pairs[model, device, b]
+        for key in COLD_FIELDS:
+            if key in pair["steelix"] or key in pair["ort"]:
+                fields[key] = outcome(pair["steelix"].get(key), pair["ort"].get(key))
         for k, winner in fields.items():
             a = pair["steelix"]
             value = a["alloc"].get(k, a.get(k))

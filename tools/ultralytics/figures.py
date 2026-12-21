@@ -19,6 +19,8 @@ METRICS = {
     "median_ms": "Warm median ↓", "mean_ms": "Warm mean ↓",
     "p95_ms": "Warm p95 ↓", "p99_ms": "Warm p99 ↓",
     "ram": "Peak RAM ↓", "vram": "Sampled VRAM ↓",
+    "cold_load_ms": "Empty · load ↓", "cold_first_ms": "Empty · first result ↓",
+    "cold_ram_mib": "Empty · RAM ↓", "cold_vram_mib": "Empty · VRAM ↓",
     "rust_allocations_per_call": "Rust allocations ↓", "rust_reallocations_per_call": "Rust resizes ↓",
     "rust_deallocations_per_call": "Rust frees ↓", "rust_bytes_allocated_per_call": "Rust bytes ↓",
     "asan_requests_per_call": "ASan requests ↓", "asan_frees_per_call": "ASan frees ↓",
@@ -77,7 +79,7 @@ def outcomes(results, cases, assets):
     data = [(label, {k: Counter(o for _, d, _, m, o in totals if m == k and d == dev) for k in METRICS})
             for label, dev in (("CPU", "CPU"), ("Vulkan¹", "GPU"))]
     counts(assets/"ultralytics-metrics.png", "Which runtime leads?",
-           "All measured pairs    ·    ORT = ONNX Runtime    ·    ¹ Steelix WGPU vs ORT WebGPU, both on Vulkan    ·    Batch scaling compares each runtime with its batch 1.",
+           "ORT = ONNX Runtime    ·    ¹ Steelix WGPU vs ORT WebGPU, both on Vulkan    ·    Empty = first use with an empty NVIDIA shader cache.",
            METRICS, columns, data, pairs=True)
 
     statuses = [("within tolerance", "Match", COLORS["steelix"]),
@@ -122,5 +124,5 @@ def render(results, labels, comparison, cases, assets):
     ]:
         performance_report.chart(rows, [(k, t, ",.2f") for k, t in columns], title + "   ↓   Lower is better",
                                  "Arithmetic means by task    ·    Rust and ASan counts overlap." if suffix == "allocations"
-                                 else "Arithmetic means by task    ·    Includes startup. VRAM sampled about every 5 ms on Vulkan. Brief peaks can be missed.",
+                                 else "Shared shader cache   ·   Means by task include startup. Vulkan VRAM sampled about every 5 ms can miss brief peaks.",
                                  assets/f"ultralytics-{suffix}.png", models=names)
