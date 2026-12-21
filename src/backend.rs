@@ -119,6 +119,8 @@ pub enum Binary {
     Pow,
     Max,
     Equal,
+    And,
+    Xor,
     GreaterEqual,
     Mod,
     Fmod,
@@ -137,6 +139,8 @@ pub enum Map {
     Floor,
     Ceil,
     Trunc,
+    /// Truncate toward zero and retain the low eight bits.
+    UInt8,
     Erf,
     Gelu,
     TanhGelu,
@@ -145,6 +149,8 @@ pub enum Map {
     Not,
     Bool,
     Clip(f32, f32),
+    HardSigmoid(f32, f32),
+    HardSwish,
 }
 #[derive(Debug, Clone, Copy)]
 pub enum Reduction {
@@ -194,6 +200,13 @@ pub enum Op {
         width: usize,
         epsilon: f32,
     },
+    /// Zero-padded bilinear sampling of NCHW planes at normalized (x, y)
+    /// coordinates. Each batch shares its grid across all channels.
+    GridSample {
+        image: [usize; 3], // C, H, W
+        points: usize,
+        align_corners: bool,
+    },
     Gather {
         width: usize,
         inner: usize,
@@ -211,7 +224,13 @@ pub enum Op {
     Remap {
         inner: usize,
     },
+    /// Bilinear interpolation using half-pixel coordinates.
     Upsample {
+        input: [usize; 4],
+        output: [usize; 4],
+    },
+    /// Bilinear interpolation with the first and last pixel centers aligned.
+    UpsampleAligned {
         input: [usize; 4],
         output: [usize; 4],
     },
@@ -241,6 +260,11 @@ pub enum Op {
         shape: Vec<usize>,
         a: Vec<usize>,
         b: Vec<usize>,
+    },
+    /// Condition, true value, false value, with one broadcast stride vector per input.
+    Where {
+        shape: Vec<usize>,
+        strides: [Vec<usize>; 3],
     },
     /// Output dimensions and corresponding input strides.
     Permute {

@@ -10,6 +10,22 @@ use std::{collections::HashSet, fs::File, path::Path};
 pub struct ModelInfo {
     pub inputs: Vec<TensorInfo>,
     pub outputs: Vec<TensorInfo>,
+    pub metadata: ModelMetadata,
+}
+
+/// Custom properties saved by the exporter in ONNX `metadata_props`.
+/// Values are strings. The runtime never interprets them.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ModelMetadata(pub(super) std::collections::HashMap<String, String>);
+
+impl ModelMetadata {
+    /// Read a property using the same API as Rust ONNX Runtime.
+    pub fn custom(&self, key: &str) -> Option<String> {
+        self.0.get(key).cloned()
+    }
+    pub fn custom_keys(&self) -> Result<Vec<String>> {
+        Ok(self.0.keys().cloned().collect())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -78,6 +94,7 @@ fn inspect(mut model: Header) -> Result<ModelInfo> {
         );
     }
     Ok(ModelInfo {
+        metadata: ModelMetadata(model.properties),
         inputs: tensors(graph.inputs, &weights)?,
         outputs: tensors(graph.outputs, &HashSet::new())?,
     })
@@ -131,6 +148,8 @@ fn dimension(d: Dim) -> Result<Dimension> {
 struct Header {
     #[prost(message, repeated, tag = "7")]
     graphs: Vec<Graph>,
+    #[prost(map = "string, string", tag = "14")]
+    properties: std::collections::HashMap<String, String>,
 }
 #[derive(Message)]
 struct Graph {

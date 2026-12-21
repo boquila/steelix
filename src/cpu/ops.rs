@@ -31,6 +31,11 @@ pub(super) fn execute<'a>(op: &Op, src: impl Fn(usize) -> &'a [f32], dst: &mut [
                         Map::Floor => v.floor(),
                         Map::Ceil => v.ceil(),
                         Map::Trunc => v.trunc(),
+                        Map::UInt8 => {
+                            // Power-of-two scaling stays exact even outside the i32 range.
+                            let t = v.trunc();
+                            t - (t / 256.).floor() * 256.
+                        }
                         Map::Erf => libm::erff(v),
                         Map::Gelu => {
                             0.5 * v * (1. + libm::erff(v * std::f32::consts::FRAC_1_SQRT_2))
@@ -42,6 +47,8 @@ pub(super) fn execute<'a>(op: &Op, src: impl Fn(usize) -> &'a [f32], dst: &mut [
                         Map::Bool => (v != 0.) as u8 as f32,
                         Map::Not => (v == 0.) as u8 as f32,
                         Map::Clip(lo, hi) => v.max(lo).min(hi),
+                        Map::HardSigmoid(alpha, beta) => (v * alpha + beta).clamp(0., 1.),
+                        Map::HardSwish => v * (v * (1. / 6.) + 0.5).clamp(0., 1.),
                     }
                 });
         }
@@ -182,6 +189,53 @@ pub(super) fn execute<'a>(op: &Op, src: impl Fn(usize) -> &'a [f32], dst: &mut [
                     }
                 });
         }
+        Op::GridSample {
+            image: [c, h, w],
+            points,
+            align_corners,
+        } => {
+            let area = h * w;
+            let grid = src(1);
+            let position = |g: f32, n: usize| {
+                if align_corners {
+                    (g + 1.) * (n - 1) as f32 * 0.5
+                } else {
+                    ((g + 1.) * n as f32 - 1.) * 0.5
+                }
+            };
+            // Compute corners once per point. Keep the two adjacent pixels
+            // independent so boundary samples still include their in-bounds part.
+            dst.par_chunks_exact_mut(c * points)
+                .enumerate()
+                .for_each(|(batch, out)| {
+                    let image = &x[batch * c * area..];
+                    let coords = &grid[batch * points * 2..][..points * 2];
+                    for (p, &[gx, gy]) in coords.as_chunks::<2>().0.iter().enumerate() {
+                        let column = out[p..].iter_mut().step_by(points);
+                        let (u, v) = (position(gx, w), position(gy, h));
+                        if !(u > -1. && u < w as f32 && v > -1. && v < h as f32) {
+                            column.for_each(|y| *y = 0.);
+                            continue;
+                        }
+                        let (left, top) = (u.floor() as i32, v.floor() as i32);
+                        let (dx, dy) = (u - left as f32, v - top as f32);
+                        let pixel = |col: i32, row: i32| {
+                            let (col, row) = (col as usize, row as usize);
+                            (col < w && row < h).then(|| row * w + col)
+                        };
+                        let a = pixel(left, top);
+                        let b = pixel(left + 1, top);
+                        let d = pixel(left, top + 1);
+                        let e = pixel(left + 1, top + 1);
+                        for (y, plane) in column.zip(image.chunks_exact(area)) {
+                            let sample = |j: Option<usize>| j.map_or(0., |i| plane[i]);
+                            let upper = sample(a) * (1. - dx) + sample(b) * dx;
+                            let lower = sample(d) * (1. - dx) + sample(e) * dx;
+                            *y = upper * (1. - dy) + lower * dy;
+                        }
+                    }
+                });
+        }
         Op::Gather {
             inner,
             width,
@@ -244,30 +298,8 @@ pub(super) fn execute<'a>(op: &Op, src: impl Fn(usize) -> &'a [f32], dst: &mut [
                     }
                 });
         }
-        Op::Upsample {
-            input: [_, h, w, c],
-            output: [_, oh, ow, _],
-        } => {
-            let pos = |i: usize, n: usize, m: usize| {
-                let p = ((i as f32 + 0.5) * n as f32 / m as f32 - 0.5).clamp(0., (n - 1) as f32);
-                (p as usize, (p as usize + 1).min(n - 1), p.fract())
-            };
-            dst.par_chunks_exact_mut(c)
-                .with_min_len(64)
-                .enumerate()
-                .for_each(|(i, out)| {
-                    let (y0, y1, dy) = pos(i / ow % oh, h, oh);
-                    let (x0, x1, dx) = pos(i % ow, w, ow);
-                    let base = i / (oh * ow) * h * w;
-                    for (j, v) in out.iter_mut().enumerate() {
-                        let sample = |y: usize| {
-                            x[(base + y * w + x0) * c + j] * (1. - dx)
-                                + x[(base + y * w + x1) * c + j] * dx
-                        };
-                        *v = sample(y0) * (1. - dy) + sample(y1) * dy;
-                    }
-                });
-        }
+        Op::Upsample { input, output } => bilinear::<false>(input, output, x, dst),
+        Op::UpsampleAligned { input, output } => bilinear::<true>(input, output, x, dst),
         Op::Fourier {
             len,
             hop,
@@ -284,6 +316,44 @@ pub(super) fn execute<'a>(op: &Op, src: impl Fn(usize) -> &'a [f32], dst: &mut [
         }
         _ => unreachable!(),
     }
+}
+
+fn bilinear<const ALIGNED: bool>(
+    [_, h, w, c]: [usize; 4],
+    [_, oh, ow, _]: [usize; 4],
+    x: &[f32],
+    dst: &mut [f32],
+) {
+    let pos = |i: usize, n: usize, m: usize| {
+        // Preserve unchanged axes exactly, even when i*n would round.
+        if n == m {
+            return (i, i, 0.);
+        }
+        let p = if ALIGNED {
+            i as f32 * (n - 1) as f32 / (m - 1).max(1) as f32
+        } else {
+            (i as f32 + 0.5) * n as f32 / m as f32 - 0.5
+        }
+        .clamp(0., (n - 1) as f32);
+        (p as usize, (p as usize + 1).min(n - 1), p.fract())
+    };
+    dst.par_chunks_exact_mut(ow * c)
+        .enumerate()
+        .for_each(|(i, row)| {
+            let (y0, y1, dy) = pos(i % oh, h, oh);
+            let base = i / oh * h * w;
+            let source = |y: usize, col: usize| &x[(base + y * w + col) * c..][..c];
+            for (j, out) in row.chunks_exact_mut(c).enumerate() {
+                let (x0, x1, dx) = pos(j, w, ow);
+                let (a, b) = (source(y0, x0), source(y0, x1));
+                let (d, e) = (source(y1, x0), source(y1, x1));
+                for k in 0..c {
+                    let top = a[k] * (1. - dx) + b[k] * dx;
+                    let bottom = d[k] * (1. - dx) + e[k] * dx;
+                    out[k] = top * (1. - dy) + bottom * dy;
+                }
+            }
+        });
 }
 
 #[test]

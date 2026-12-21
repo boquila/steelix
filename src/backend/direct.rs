@@ -223,6 +223,15 @@ impl Step {
                     && need(&[elements(&c.input)?, weights, oc])
                     && live[self.src[1]] == weights
             }
+            GridSample {
+                image: [c, h, w],
+                points,
+                ..
+            } => {
+                let batch = rows(c.checked_mul(points)?)?;
+                h.max(w) <= 1 << 24
+                    && need(&[elements(&[batch, c, h, w])?, elements(&[batch, points, 2])?])
+            }
             LayerNorm { width, .. } => rows(width).is_some() && need(&[n, width, width]),
             RmsNorm { width, .. } => rows(width).is_some() && need(&[n, width]),
             Softmax { axis: width, inner } | CumSum { width, inner } => {
@@ -237,6 +246,17 @@ impl Step {
                 ref shape,
                 ref strides,
             } => elements(shape)? == n && need(&[span(shape, strides)?]),
+            Where {
+                ref shape,
+                strides: ref s,
+            } => {
+                elements(shape)? == n
+                    && need(&[
+                        span(shape, &s[0])?,
+                        span(shape, &s[1])?,
+                        span(shape, &s[2])?,
+                    ])
+            }
             Binary {
                 ref shape,
                 ref a,
@@ -261,6 +281,7 @@ impl Step {
                         .checked_add(width)?])
             }
             Upsample { input, output }
+            | UpsampleAligned { input, output }
             | MaxPool { input, output, .. }
             | DepthTranspose { input, output } => {
                 let x = elements(&input)?;

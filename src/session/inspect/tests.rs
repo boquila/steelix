@@ -17,6 +17,7 @@ fn read(graph: Graph) -> Result<ModelInfo> {
     Session::inspect_from_memory(
         &Header {
             graphs: vec![graph],
+            ..Default::default()
         }
         .encode_to_vec(),
     )

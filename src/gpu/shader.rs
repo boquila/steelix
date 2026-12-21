@@ -447,6 +447,15 @@ fn standard(s: &Step, skip_padding: bool, target: Target<'_>) -> Program {
             Activation::Identity => "dst[i]=a[i];",
         }
         .into(),
+        Op::Where {
+            shape,
+            strides: [mask, yes, no],
+        } => format!(
+            "dst[i]=select(bias[{}],b[{}],a[{}]!=0.0);",
+            index(shape, no),
+            index(shape, yes),
+            index(shape, mask)
+        ),
         Op::Binary { kind, shape, a, b } => {
             let symbol = match kind {
                 Binary::Add => "+",
@@ -474,6 +483,8 @@ fn standard(s: &Step, skip_padding: bool, target: Target<'_>) -> Program {
                     Binary::Greater => "select(0.0,1.0,x>y)".into(),
                     Binary::Less => "select(0.0,1.0,x<y)".into(),
                     Binary::Equal => "select(0.0,1.0,x==y)".into(),
+                    Binary::And => "select(0.0,1.0,x!=0.0 && y!=0.0)".into(),
+                    Binary::Xor => "select(0.0,1.0,(x!=0.0)!=(y!=0.0))".into(),
                     _ => format!("x {symbol} y"),
                 };
                 format!(

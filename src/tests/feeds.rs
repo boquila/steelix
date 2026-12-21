@@ -22,6 +22,7 @@ pub(super) fn graph(feeds: &[(&str, i32, &[i64])], nodes: Vec<Node>) -> Vec<u8> 
         })
         .collect();
     Model {
+        properties: Default::default(),
         graph: Some(Graph {
             nodes,
             inputs,

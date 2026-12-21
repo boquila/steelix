@@ -5,6 +5,7 @@
 | Use the CPU | Default, up to 8 threads. AVX-512 when supported. |
 | CPU placement on Windows | With multiple L3 caches, Steelix prefers separate cores sharing one cache. Larger pools can span caches with equal core counts. Set `STEELIX_NO_AFFINITY=1` to leave placement to Windows. |
 | Use WGPU | Insert `.with_backend(steelix::gpu::Wgpu)` after `Session::builder()` |
+| Read an exporter setting | `session.metadata()?.custom("task")` returns the saved string when present. Use `Session::inspect_from_file(path)?.metadata` before loading. |
 | Check the backend | `session.device_name()` reports the CPU or graphics adapter and API. On Windows, Steelix tries discrete Vulkan first unless you set `WGPU_BACKEND`. |
 | Build without WGPU | `--no-default-features` |
 | Supply a YOLO11n-seg photo | 640 × 640 RGB, values from 0 to 1, all red pixels then green then blue |
@@ -17,9 +18,10 @@
 
 | Requirement | Supported |
 | --- | --- |
-| Model | Trusted ONNX, opset 11+, nodes in dependency order, embedded weights or external FP32 and INT64 files relative to the graph |
+| Model | Trusted ONNX, opset 11+ or a limited subset of 7–10, nodes in dependency order, embedded weights or external FP32, INT64 and Boolean files relative to the graph |
+| Opsets 7–10 | Common image and matrix operations with the original attribute rules. Slice accepts one axis and unit steps. Unsupported signatures fail during import. |
 | Input | Contiguous FP32 arrays or INT64 IDs and masks, up to 8 dimensions each |
-| Output | FP32, INT32, INT64 and Boolean. Use `outputs["name"].try_extract_array::<i64>()?` for class IDs. |
+| Output | FP32, UINT8, INT32, INT64 and Boolean. Use `outputs["name"].try_extract_array::<i64>()?` for class IDs. |
 | Image count and size | Fixed per session. Set symbolic dimensions with `.with_input_shape([1, 3, 640, 640])` |
 | Limitations | No runtime shape changes, quantized models or full schema validation. IDs and intermediate integers must fit exactly in FP32. Integer outputs must lie strictly between −2²⁴ and 2²⁴ |
 
@@ -96,22 +98,23 @@ Support covers the forms used by the [tested ONNX graphs](hub-results.json). Oth
 
 | Operators | Limits |
 | --- | --- |
-| Conv, ConvTranspose | 2D with explicit padding and unit dilation. Grouped Conv. Non-overlapping ConvTranspose or depthwise 4 × 4 with stride 2 and padding 1. |
-| AveragePool, MaxPool, GlobalAveragePool, BatchNormalization | 2D local pooling. Padded averages include padding. MaxPool returns values only. Constant channel parameters for batch normalization. |
+| Conv, ConvTranspose | 2D with unit dilation. Grouped Conv with explicit, VALID or SAME padding. Non-overlapping ConvTranspose or depthwise 4 × 4 with stride 2 and padding 1. |
+| AveragePool, MaxPool, GlobalAveragePool, GlobalMaxPool, BatchNormalization | 2D local pooling. Padded averages include padding. MaxPool returns values only and supports ceiling mode. Batch normalization accepts feature matrices or images with constant channel parameters. |
 | MatMul, Gemm | Matching batch dimensions or a shared right matrix. Gemm supports transpose flags, unit alpha and beta, optional row bias. |
-| LayerNormalization, Softmax, Gelu, Erf, Relu, Sigmoid | Last-axis layer normalization. GELU supports the error function and tanh approximation. |
+| LayerNormalization, Softmax, Gelu, Erf, Relu, Sigmoid, HardSigmoid, HardSwish | Last-axis layer normalization. GELU supports the error function and tanh approximation. |
 | SimplifiedLayerNormalization, CumSum | Last-axis RMS normalization with FP32 scale. Forward inclusive sums with a constant axis. |
 | RotaryEmbedding, MultiHeadAttention | `com.microsoft` v1. Full split-half rotation and self-attention with dense additive masks. No past or present key/value cache. |
 | Add, Sub, Mul, Div, Max, Mod, Pow | Two operands with broadcasting. Integer indices must fit exactly in FP32. |
 | Abs, Ceil, Clip, Cos, Exp, Floor, Log, Neg, Sin, Sqrt | Elementwise floating-point math with static clip limits. |
-| Greater, GreaterOrEqual, Less, Equal, Not, Cast | Numeric comparisons. Cast to FP32, small integer indices or boolean values. |
+| Greater, GreaterOrEqual, Less, Equal, And, Xor, Not, Where, Cast | Elementwise comparisons and selection with broadcasting. Cast to FP32, small integer indices, UINT8 or Boolean. Return UINT8 labels directly or widen them with Cast before arithmetic. |
 | ReduceL2, ReduceMax, ReduceMean, ReduceSum, ArgMax | Consecutive reduction axes. ArgMax chooses the first maximum. |
 | Gather, GatherElements, TopK | GatherElements requires matching non-indexed dimensions. TopK selects the largest values on the last axis. Indices must fit exactly in FP32 (maximum 2²⁴). |
 | Concat, Split, Slice, Reshape, Flatten, Transpose, Squeeze, Unsqueeze, Expand, Tile | Static sizes, axes and slice bounds. |
-| Pad, Resize | Zero or reflect padding. Integer asymmetric nearest-floor upsampling or 2D half-pixel linear interpolation with explicit sizes. |
+| Pad, Resize | Zero or reflect padding. Integer asymmetric nearest-floor upsampling or bilinear interpolation with half-pixel or aligned-corner coordinates. Supply sizes or scales giving whole output dimensions. |
+| GridSample | 2D bilinear with zero padding, either corner alignment. |
 | DFT, STFT | One-sided real forward transforms with power-of-two lengths from 2 to 1024. STFT requires a matching window. |
-| Shape, Size, Range, Constant, ConstantOfShape, Identity | Resolved at load time when all inputs are known. FP32 and int64 tensor constants. |
-| If, Where, ScatterND, SplitToSequence, SequenceAt | Static conditions, indices and updates for shape calculations. Explicit split lengths and constant sequence positions. |
+| Shape, Size, Range, Constant, ConstantOfShape, Identity | Resolved at load time when all inputs are known. FP32, INT64 and Boolean tensor constants. |
+| If, ScatterND, SplitToSequence, SequenceAt | Static conditions, indices and updates for shape calculations. Explicit split lengths and constant sequence positions. |
 
 ## Backend development and memory reuse
 

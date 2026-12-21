@@ -266,3 +266,314 @@ fn short_batches_repeat_an_in_domain_sample() -> crate::Result<()> {
     assert_eq!(outputs["value"].try_extract_tensor::<i64>()?.1, [1, 2]);
     Ok(())
 }
+
+fn byte_cast(input: &str, output: &str) -> Node {
+    let mut cast = node("Cast", &[input], &[output]);
+    cast.attrs.push(Attr {
+        name: "to".into(),
+        i: 2,
+        ..Default::default()
+    });
+    cast
+}
+
+fn uint8_outputs(backend: impl Backend + 'static, width: usize) -> crate::Result<()> {
+    let mut argmax = node("ArgMax", &["x"], &["index"]);
+    argmax.attrs.push(Attr {
+        name: "axis".into(),
+        i: 1,
+        ..Default::default()
+    });
+    let bytes = model(
+        &[-1, width as i64],
+        vec![argmax, byte_cast("index", "mask"), byte_cast("x", "bytes")],
+        vec![],
+        &["mask", "bytes"],
+    );
+    let mut graph = Model::decode(bytes.as_slice())?;
+    for out in &mut graph.graph.as_mut().unwrap().outputs {
+        out.ty = Some(Type {
+            tensor: Some(TensorType {
+                elem: 2,
+                shape: None,
+            }),
+        });
+    }
+    let bytes = graph.encode_to_vec();
+    assert_eq!(
+        Session::inspect_from_memory(&bytes)?.outputs[0].element_type,
+        ElementType::UInt8
+    );
+    let mut session = Session::builder()
+        .with_backend(backend)
+        .with_batch_size(2)
+        .commit_from_memory(&bytes)?
+        .into_padded_batches()?;
+    assert_eq!(
+        session.session().outputs()[0].element_type(),
+        ElementType::UInt8
+    );
+
+    // The highest index fits at width 256 and must wrap at width 257.
+    let mut x = vec![0.; 2 * width];
+    x[..6].copy_from_slice(&[-257.5, -1.9, -0.5, 255.9, 256., 257.9]);
+    x[width - 1] = 258.;
+    x[width + 1] = 16_777_215.;
+    x[width + 2] = -4_294_967_296.;
+    let mut storage = None;
+    for n in [2, 1, 2] {
+        let out = session.run(inputs![TensorRef::from_slice([n, width], &x[..n * width])?])?;
+        let (shape, mask) = out["mask"].try_extract_tensor::<u8>()?;
+        assert_eq!(shape, [n, 1]);
+        assert_eq!(mask, &[(width - 1) as u8, 1][..n]);
+        let (shape, values) = out["bytes"].try_extract_tensor::<u8>()?;
+        assert_eq!(shape, [n, width]);
+        assert_eq!(&values[..6], [255, 255, 0, 255, 0, 1]);
+        assert_eq!(values[width - 1], 2);
+        if n == 2 {
+            assert_eq!(&values[width + 1..width + 3], [255, 0]);
+        }
+        assert!(out["bytes"].try_extract_tensor::<f32>().is_err());
+        let pointers = (mask.as_ptr(), values.as_ptr());
+        assert_eq!(*storage.get_or_insert(pointers), pointers);
+    }
+    Ok(())
+}
+
+#[test]
+fn cpu_uint8_cast() -> crate::Result<()> {
+    for width in [256, 257] {
+        uint8_outputs(Cpu::default(), width)?;
+    }
+    Ok(())
+}
+
+#[cfg(feature = "wgpu")]
+#[test]
+#[ignore = "requires a WGPU adapter"]
+fn wgpu_uint8_cast() -> crate::Result<()> {
+    for width in [256, 257] {
+        uint8_outputs(crate::gpu::Wgpu, width)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn uint8_constant_and_invalid_output() -> crate::Result<()> {
+    let literal = integers("k", &[16_777_217, -16_777_217, i64::MAX]);
+    let bytes = model(
+        &[1],
+        vec![
+            byte_cast("k", "direct"),
+            node("Identity", &["k"], &["alias"]),
+            node("Reshape", &["alias", "shape"], &["row"]),
+            byte_cast("row", "out"),
+        ],
+        vec![literal, integers("shape", &[1, 3])],
+        &["direct", "out"],
+    );
+    let (plan, _, _) = crate::import::load_batch(bytes.as_slice(), None, None)?;
+    for &id in &plan.outputs {
+        assert_eq!(plan.slots[id].initial.as_deref().unwrap(), [1., 255., 255.]);
+    }
+
+    // The cast wraps. The typed output boundary must reject invalid backend results.
+    let mut t = crate::value::Tensor::from_array(([1], vec![0.]))?;
+    t.prepare(ElementType::UInt8);
+    for v in [-1., 0.5, 256., f32::NAN, f32::INFINITY] {
+        t.as_mut_slice()[0] = v;
+        assert!(t.convert().is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn uint8_rejects_unsupported_argmax() {
+    for (width, last) in [(2, 1), ((1 << 24) + 2, 0)] {
+        let mut argmax = node("ArgMax", &["x"], &["i"]);
+        argmax.attrs.push(Attr {
+            name: "select_last_index".into(),
+            i: last,
+            ..Default::default()
+        });
+        let bytes = model(
+            &[width],
+            vec![argmax, byte_cast("i", "out")],
+            vec![],
+            &["out"],
+        );
+        assert!(crate::import::load(&bytes, None).is_err());
+    }
+}
+
+fn mask3(name: &str, raw: &[u8], packed: &[i32]) -> Tensor {
+    Tensor {
+        name: name.into(),
+        dtype: 9,
+        dims: vec![3],
+        raw: raw.to_vec().into(),
+        int32_data: packed.to_vec(),
+        ..Default::default()
+    }
+}
+
+fn logical_masks(backend: impl Backend + 'static) -> crate::Result<()> {
+    let bytes = model(
+        &[-1, 3],
+        vec![
+            node("Greater", &["x", "zero"], &["positive"]),
+            node("And", &["positive", "gate"], &["both"]),
+            node("Xor", &["both", "flip"], &["mask"]),
+            node("Neg", &["x"], &["neg"]),
+            node("Where", &["mask", "x", "neg"], &["signed"]),
+            node("Where", &["gate", "rows", "x"], &["broadcast"]),
+        ],
+        vec![
+            mask3("gate", &[1, 0, 1], &[]),
+            mask3("flip", &[], &[1, 1, 0]),
+            floats("zero", &[], &[0.]),
+            floats("rows", &[2, 1], &[10., 20.]),
+        ],
+        &["mask", "signed", "broadcast"],
+    );
+    let mut m = Model::decode(bytes.as_slice())?;
+    m.graph.as_mut().unwrap().outputs[0].ty = Some(Type {
+        tensor: Some(TensorType {
+            elem: 9,
+            shape: None,
+        }),
+    });
+    let mut session = Session::builder()
+        .with_backend(backend)
+        .with_batch_size(2)
+        .commit_from_memory(&m.encode_to_vec())?;
+    let x = [2., 3., -4., -1., -2., 3.];
+    let out = session.run(inputs![TensorRef::from_slice([2, 3], &x)?])?;
+    assert_eq!(
+        out["mask"].try_extract_tensor::<bool>()?.1,
+        [false, true, false, true, true, true]
+    );
+    assert_eq!(out["signed"].as_slice(), [-2., 3., 4., -1., -2., 3.]);
+    assert_eq!(out["broadcast"].as_slice(), [10., 3., 10., 20., -2., 20.]);
+    Ok(())
+}
+
+#[test]
+fn cpu_logical_masks() -> crate::Result<()> {
+    logical_masks(Cpu::default())
+}
+
+#[cfg(feature = "wgpu")]
+#[test]
+#[ignore = "requires a WGPU adapter"]
+fn wgpu_logical_masks() -> crate::Result<()> {
+    logical_masks(crate::gpu::Wgpu)
+}
+
+#[test]
+fn logical_constants_and_invalid_masks() -> crate::Result<()> {
+    let select = |mask, values| {
+        model(
+            &[1],
+            vec![node("Where", &["m", "v", "zero"], &["out"])],
+            vec![mask, values, floats("zero", &[], &[0.])],
+            &["out"],
+        )
+    };
+    let valid = || mask3("m", &[1, 0, 1], &[]);
+    let v = || floats("v", &[3], &[1., 2., 3.]);
+    let (plan, _, _) = crate::import::load(&select(valid(), v()), None)?;
+    assert!(plan.steps.is_empty());
+    assert_eq!(
+        plan.slots[plan.outputs[0]].initial.as_deref().unwrap(),
+        [1., 0., 3.]
+    );
+    for bad in [
+        mask3("m", &[1, 0], &[]),
+        mask3("m", &[1, 2, 0], &[]),
+        mask3("m", &[1], &[1, 0]),
+        mask3("m", &[], &[1, -1, 0]),
+    ] {
+        assert!(crate::import::load(&select(bad, v()), None).is_err());
+    }
+    let incompatible = floats("v", &[2], &[1., 2.]);
+    assert!(crate::import::load(&select(valid(), incompatible), None).is_err());
+    Ok(())
+}
+
+#[test]
+fn byte_arithmetic_requires_a_cast_out() -> crate::Result<()> {
+    let cast = byte_cast("x", "byte");
+    let bytes = model(
+        &[1],
+        vec![
+            cast.clone(),
+            node("Add", &["byte", "byte"], &["sum"]),
+            node("Cast", &["sum"], &["out"]).with_int("to", 1),
+        ],
+        vec![],
+        &["out"],
+    );
+    assert!(Session::builder().commit_from_memory(&bytes).is_err());
+    let bytes = model(
+        &[1],
+        vec![
+            cast,
+            node("Cast", &["byte"], &["wide"]).with_int("to", 1),
+            node("Add", &["wide", "wide"], &["out"]),
+        ],
+        vec![],
+        &["out"],
+    );
+    let mut session = Session::builder().commit_from_memory(&bytes)?;
+    let result = session.run(inputs![TensorRef::from_slice([1], &[511.])?])?;
+    assert_eq!(result[0].as_slice(), [510.]);
+    Ok(())
+}
+
+#[test]
+fn fixed_batch_masks_keep_their_sample_axis() -> crate::Result<()> {
+    // At B=2 the vector of sample means happens to fit the two columns.
+    // The exported B=1 graph still applies one mask per sample.
+    for (op, expected) in [
+        ("Where", [-1., 3., 0., 0.]),
+        ("And", [0., 1., 0., 0.]),
+        ("Xor", [1., 0., 1., 0.]),
+    ] {
+        let last = if op == "Where" {
+            node(op, &["mask", "x", "zero"], &["out"])
+        } else {
+            node(op, &["mask", "positive"], &["out"])
+        };
+        let bytes = |batch| {
+            model(
+                &[batch, 2],
+                vec![
+                    node("ReduceMean", &["x", "axis"], &["mean"]).with_int("keepdims", 0),
+                    node("Greater", &["mean", "zero"], &["mask"]),
+                    node("Greater", &["x", "zero"], &["positive"]),
+                    last.clone(),
+                ],
+                vec![integers("axis", &[1]), floats("zero", &[], &[0.])],
+                &["out"],
+            )
+        };
+        let mut session = Session::builder()
+            .with_batch_size(2)
+            .commit_from_memory(&bytes(1))?;
+        assert_eq!(session.execution_batch_size(), 2);
+        let y = session.run(inputs![TensorRef::from_slice([2, 2], &[-1., 3., 1., -3.])?])?;
+        assert_eq!(y[0].shape(), [2, 2]);
+        assert_eq!(y[0].as_slice(), expected, "{op}");
+        if op == "Where" {
+            // With a real dynamic axis the export requests column broadcasting.
+            let mut native = Session::builder()
+                .with_batch_size(2)
+                .commit_from_memory(&bytes(-1))?;
+            let result =
+                native.run(inputs![TensorRef::from_slice([2, 2], &[-1., 3., 1., -3.])?])?;
+            assert_eq!(result[0].as_slice(), [-1., 0., 1., 0.]);
+        }
+    }
+    Ok(())
+}

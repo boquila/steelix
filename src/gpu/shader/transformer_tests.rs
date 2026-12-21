@@ -390,6 +390,15 @@ fn transformer_shaders_validate() {
             1,
             1920,
         ),
+        (
+            Op::GridSample {
+                image: [2, 2, 3],
+                points: 4,
+                align_corners: false,
+            },
+            2,
+            16,
+        ),
         (Op::GlobalAveragePool { spatial: 257 }, 1, 3),
         (Op::MatMul { m: 3, k: 385, n: 7 }, 2, 42),
         (

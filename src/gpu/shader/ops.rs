@@ -49,60 +49,131 @@ pub(super) fn erf(kind: Map, target: &str) -> String {
 pub(super) const TANH_GELU: &str = "0.5*x*(1.0+tanh(0.7978845608028654*(x+0.044715*x*x*x)))";
 
 pub(super) fn body(op: &Op, count: &mut usize) -> String {
-    match *op{
-        Op::Map(f)|Op::BiasGelu{kind:f,..}=>{
-            let expr=match f{
-                Map::Neg=>"-x",Map::Abs=>"abs(x)",Map::Sin=>"sin(x)",Map::Cos=>"cos(x)",Map::Exp=>"exp(x)",Map::Log=>"log(x)",Map::Sqrt=>"sqrt(x)",Map::Ceil=>"ceil(x)",Map::Floor=>"floor(x)",Map::Trunc=>"trunc(x)",Map::Bool=>"select(0.0,1.0,x!=0.0)",Map::Not=>"select(0.0,1.0,x==0.0)",
-                Map::TanhGelu=>TANH_GELU,
-                Map::Clip(lo,hi)=>return format!("dst[i]=clamp(a[i],{lo:?},{hi:?});"),
-                Map::Gelu|Map::ErfGelu|Map::Erf=>{
-                    let input=if let Op::BiasGelu {width,..}=op {
+    match *op {
+        Op::Map(f) | Op::BiasGelu { kind: f, .. } => {
+            let expr = match f {
+                Map::Neg => "-x",
+                Map::Abs => "abs(x)",
+                Map::Sin => "sin(x)",
+                Map::Cos => "cos(x)",
+                Map::Exp => "exp(x)",
+                Map::Log => "log(x)",
+                Map::Sqrt => "sqrt(x)",
+                Map::Ceil => "ceil(x)",
+                Map::Floor => "floor(x)",
+                Map::Trunc => "trunc(x)",
+                Map::Bool => "select(0.0,1.0,x!=0.0)",
+                Map::Not => "select(0.0,1.0,x==0.0)",
+                Map::UInt8 => "trunc(x)-floor(trunc(x)/256.0)*256.0",
+                Map::TanhGelu => TANH_GELU,
+                Map::HardSwish => "x*clamp(x*(1.0/6.0)+0.5,0.0,1.0)",
+                Map::HardSigmoid(alpha, beta) => {
+                    return format!(
+                        "dst[i]=clamp(a[i]*bitcast<f32>({}u)+bitcast<f32>({}u),0.0,1.0);",
+                        alpha.to_bits(),
+                        beta.to_bits()
+                    );
+                }
+                Map::Clip(lo, hi) => return format!("dst[i]=clamp(a[i],{lo:?},{hi:?});"),
+                Map::Gelu | Map::ErfGelu | Map::Erf => {
+                    let input = if let Op::BiasGelu { width, .. } = op {
                         format!("a[i]+b[i%{width}u]")
                     } else {
                         "a[i]".into()
                     };
-                    return format!("let v={input};{}", erf(f, "dst[i]="))
+                    return format!("let v={input};{}", erf(f, "dst[i]="));
                 }
             };
             format!("let x=a[i];dst[i]={expr};")
         }
-        Op::Fourier{len,hop,frames,signal,window}=>{*count/=len+2;fourier(len,hop,frames,signal,window)}
-        Op::LayerNorm{width,epsilon}=>{
-            *count/=width;
-            format!("let base=i*{width}u;var sum=0.0;
+        Op::Fourier {
+            len,
+            hop,
+            frames,
+            signal,
+            window,
+        } => {
+            *count /= len + 2;
+            fourier(len, hop, frames, signal, window)
+        }
+        Op::LayerNorm { width, epsilon } => {
+            *count /= width;
+            format!(
+                "let base=i*{width}u;var sum=0.0;
             for(var j=0u;j<{width}u;j++){{sum+=a[base+j];}}
             let mean=sum/{width}.0;var v=0.0;
             for(var j=0u;j<{width}u;j++){{let t=a[base+j]-mean;v+=t*t;}}
             let inv=inverseSqrt(v/{width}.0+{epsilon:?});
-            for(var j=0u;j<{width}u;j++){{dst[base+j]=(a[base+j]-mean)*inv*b[j]+bias[j];}}")
+            for(var j=0u;j<{width}u;j++){{dst[base+j]=(a[base+j]-mean)*inv*b[j]+bias[j];}}"
+            )
         }
-        Op::Reduce{kind,width,inner}=>{
-            let (update,result)=match kind{
-                Reduction::L2=>("acc+=v*v;","sqrt(acc)"),
-                Reduction::Sum=>("acc+=v;","acc"),
-                Reduction::Mean=>("acc+=v;",&*format!("acc/{width}.0")),
-                Reduction::Max=>("m=max(m,v);","m"),
-                Reduction::ArgMax=>("if(v>m){m=v;idx=j;}","f32(idx)"),
+        Op::GridSample {
+            image: [c, h, w],
+            points,
+            align_corners,
+        } => {
+            let align = usize::from(align_corners);
+            let shift = 1 - align;
+            format!(
+                "let plane=i/{points}u;let index=(plane/{c}u*{points}u+i%{points}u)*2u;
+            let xy=vec2<f32>(b[index],b[index+1u]);
+            let size=vec2<f32>({w}.0,{h}.0);
+            let p=((xy+vec2<f32>(1.0))*(size-vec2<f32>({align}.0))-vec2<f32>({shift}.0))*0.5;
+            if(!all(p>vec2<f32>(-1.0)) || !all(p<size)){{dst[i]=0.0;return;}}
+            let corner=vec2<i32>(floor(p));let f=p-vec2<f32>(corner);
+            let lo=vec2<u32>(corner);let hi=vec2<u32>(corner+vec2<i32>(1));
+            let base=plane*{h}u*{w}u;var v=vec4<f32>(0.0);
+            if(lo.x<{w}u && lo.y<{h}u){{v.x=a[base+lo.y*{w}u+lo.x];}}
+            if(hi.x<{w}u && lo.y<{h}u){{v.y=a[base+lo.y*{w}u+hi.x];}}
+            if(lo.x<{w}u && hi.y<{h}u){{v.z=a[base+hi.y*{w}u+lo.x];}}
+            if(hi.x<{w}u && hi.y<{h}u){{v.w=a[base+hi.y*{w}u+hi.x];}}
+            dst[i]=mix(mix(v.x,v.y,f.x),mix(v.z,v.w,f.x),f.y);"
+            )
+        }
+        Op::Reduce { kind, width, inner } => {
+            let (update, result) = match kind {
+                Reduction::L2 => ("acc+=v*v;", "sqrt(acc)"),
+                Reduction::Sum => ("acc+=v;", "acc"),
+                Reduction::Mean => ("acc+=v;", &*format!("acc/{width}.0")),
+                Reduction::Max => ("m=max(m,v);", "m"),
+                Reduction::ArgMax => ("if(v>m){m=v;idx=j;}", "f32(idx)"),
             };
             format!("let base=(i/{inner}u)*{width}u*{inner}u+i%{inner}u;var acc=0.0;var m=a[base];var idx=0u;
             for(var j=0u;j<{width}u;j++){{let v=a[base+j*{inner}u];{update}}}dst[i]={result};")
         }
-        Op::Gather{inner,width,indices}=>format!("let row=i/{inner}u;let p=i32(b[row%{indices}u]);let j=u32(select(p,p+{width},p<0));dst[i]=a[(row/{indices}u*{width}u+j)*{inner}u+i%{inner}u];"),
-        Op::GatherElements{width,inner,count}=>format!("let p=i32(b[i]);let j=u32(select(p,p+{width},p<0));dst[i]=a[(i/{inner}u/{count}u*{width}u+j)*{inner}u+i%{inner}u];"),
-        Op::MaxProjection{rows,k,n}=>format!("let base=i/{n}u*{rows}u;let col=i%{n}u;
+        Op::Gather {
+            inner,
+            width,
+            indices,
+        } => format!(
+            "let row=i/{inner}u;let p=i32(b[row%{indices}u]);let j=u32(select(p,p+{width},p<0));dst[i]=a[(row/{indices}u*{width}u+j)*{inner}u+i%{inner}u];"
+        ),
+        Op::GatherElements {
+            width,
+            inner,
+            count,
+        } => format!(
+            "let p=i32(b[i]);let j=u32(select(p,p+{width},p<0));dst[i]=a[(i/{inner}u/{count}u*{width}u+j)*{inner}u+i%{inner}u];"
+        ),
+        Op::MaxProjection { rows, k, n } => format!(
+            "let base=i/{n}u*{rows}u;let col=i%{n}u;
             var peak=bitcast<f32>(0xff800000u);
             for(var row=0u;row<{rows}u;row++){{
                 var sum=0.0;
                 for(var j=0u;j<{k}u;j++){{sum=fma(a[(base+row)*{k}u+j],b[j*{n}u+col],sum);}}
                 peak=max(peak,sum);
-            }}dst[i]=peak;"),
-        Op::Remap{inner}=>format!("let j=b[i/{inner}u];dst[i]=select(a[u32(max(0.0,j))*{inner}u+i%{inner}u],0.0,j<0.0);"),
+            }}dst[i]=peak;"
+        ),
+        Op::Remap { inner } => format!(
+            "let j=b[i/{inner}u];dst[i]=select(a[u32(max(0.0,j))*{inner}u+i%{inner}u],0.0,j<0.0);"
+        ),
         // A lane owns one candidate. Count better entries to get its unique
         // destination. Equal scores keep their original index order. Bound
         // the quadratic work to medium rows with large insertion lists.
-        Op::TopK{width,k} if (64..=16384).contains(&width) && k>=32=>{
-            *count=*count/k*width;
-            format!("let row=i/{width}u;let base=row*{width}u;
+        Op::TopK { width, k } if (64..=16384).contains(&width) && k >= 32 => {
+            *count = *count / k * width;
+            format!(
+                "let row=i/{width}u;let base=row*{width}u;
             let v=score(i);
             var rank=0u;
             for(var j=0u;j<{width}u;j++){{
@@ -110,10 +181,11 @@ pub(super) fn body(op: &Op, count: &mut usize) -> String {
                 rank+=u32(u>v || (u==v && base+j<i));
                 if(rank>={k}u){{return;}}
             }}
-            dst[row*{k}u+rank]=f32(i-base);")
+            dst[row*{k}u+rank]=f32(i-base);"
+            )
         }
-        Op::TopK{width,k}=>{
-            *count/=k;
+        Op::TopK { width, k } => {
+            *count /= k;
             format!("let base=i*{width}u;let out=i*{k}u;var used=0u;
             for(var j=0u;j<{width}u;j++){{
                 let v=score(base+j);
@@ -123,21 +195,47 @@ pub(super) fn body(op: &Op, count: &mut usize) -> String {
                 dst[out+p]=f32(j);used=min(used+1u,{k}u);
             }}")
         }
-        Op::DepthTranspose{input:[_,h,w,c],output:[_,oh,ow,_]}=>format!("let p=i/{c}u;let j=i%{c}u;
+        Op::DepthTranspose {
+            input: [_, h, w, c],
+            output: [_, oh, ow, _],
+        } => format!(
+            "let p=i/{c}u;let j=i%{c}u;
             let base=p/({oh}u*{ow}u)*{h}u*{w}u;let y=p/{ow}u%{oh}u+1u;let x=p%{ow}u+1u;var sum=0.0;
             for(var r=y%2u;r<4u;r+=2u){{
                 let v=(y-r)/2u;if(v>={h}u){{continue;}}
                 for(var q=x%2u;q<4u;q+=2u){{
                     let u=(x-q)/2u;if(u<{w}u){{sum+=a[(base+v*{w}u+u)*{c}u+j]*b[j*16u+r*4u+q];}}
                 }}
-            }}dst[i]=sum;"),
-        Op::Upsample{input:[_,h,w,c],output:[_,oh,ow,_]}=>format!("let p=i/{c}u;let j=i%{c}u;let base=p/({oh}u*{ow}u)*{h}u*{w}u;
-            let y=clamp((f32(p/{ow}u%{oh}u)+0.5)*{h}.0/{oh}.0-0.5,0.0,{h}.0-1.0);
-            let x=clamp((f32(p%{ow}u)+0.5)*{w}.0/{ow}.0-0.5,0.0,{w}.0-1.0);
+            }}dst[i]=sum;"
+        ),
+        Op::Upsample {
+            input: [_, h, w, c],
+            output: [_, oh, ow, _],
+        }
+        | Op::UpsampleAligned {
+            input: [_, h, w, c],
+            output: [_, oh, ow, _],
+        } => {
+            let position = |i: String, n: usize, m: usize| {
+                if n == m {
+                    return format!("f32({i})");
+                }
+                let pos = if matches!(op, Op::UpsampleAligned { .. }) {
+                    format!("f32({i})*{}.0/{}.0", n - 1, (m - 1).max(1))
+                } else {
+                    format!("(f32({i})+0.5)*{n}.0/{m}.0-0.5")
+                };
+                format!("clamp({pos},0.0,{}.0)", n - 1)
+            };
+            let y = position(format!("p/{ow}u%{oh}u"), h, oh);
+            let x = position(format!("p%{ow}u"), w, ow);
+            format!("let p=i/{c}u;let j=i%{c}u;let base=p/({oh}u*{ow}u)*{h}u*{w}u;
+            let y={y};let x={x};
             let a0=base+u32(y)*{w}u;let a1=base+min(u32(y)+1u,{h}u-1u)*{w}u;
             let x0=u32(x);let x1=min(x0+1u,{w}u-1u);
-            dst[i]=mix(mix(a[(a0+x0)*{c}u+j],a[(a0+x1)*{c}u+j],fract(x)),mix(a[(a1+x0)*{c}u+j],a[(a1+x1)*{c}u+j],fract(x)),fract(y));"),
-        _=>unreachable!(),
+            dst[i]=mix(mix(a[(a0+x0)*{c}u+j],a[(a0+x1)*{c}u+j],fract(x)),mix(a[(a1+x0)*{c}u+j],a[(a1+x1)*{c}u+j],fract(x)),fract(y));")
+        }
+        _ => unreachable!(),
     }
 }
 

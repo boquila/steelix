@@ -29,6 +29,7 @@ struct Builder {
     batch: Option<usize>,
     opset: i64,
     integral: HashSet<String>,
+    bytes: HashSet<String>,
     private_weights: HashSet<usize>,
 }
 
@@ -55,6 +56,47 @@ fn strides(s: &[usize]) -> Dims {
     }
     v
 }
+// ONNX multidirectional broadcasting aligns trailing axes. A zero
+// stride repeats a single value along the corresponding output axis.
+fn broadcast<const N: usize>(builder: &Builder, operands: [&Data; N]) -> Result<(Dims, [Dims; N])> {
+    let inputs = operands.map(|d| d.shape.as_slice());
+    let rank = inputs.iter().map(|s| s.len()).max().unwrap_or(0);
+    let mut shape = vec![1; rank];
+    for input in inputs {
+        for (d, &n) in shape.iter_mut().rev().zip(input.iter().rev()) {
+            ensure!(
+                n > 0 && (*d == 1 || n == 1 || n == *d),
+                "invalid broadcast {inputs:?}"
+            );
+            *d = n.max(*d);
+        }
+    }
+    size(&shape)?;
+    // Expanding a fixed singleton can accidentally align one sample axis
+    // with another operand's channels. In that case batch the original
+    // single-sample plan instead. Native dynamic shapes keep ONNX semantics.
+    if builder.batch.is_some() {
+        ensure!(
+            operands
+                .iter()
+                .all(|d| shape[..rank - d.shape.len()].iter().all(|&n| n == 1)
+                    || builder.plan.slots[d.id].initial.is_some()),
+            "broadcast across samples"
+        );
+    }
+    let strides = inputs.map(|dims| {
+        let mut offsets = vec![0; rank];
+        let mut stride = 1;
+        for (s, &n) in offsets.iter_mut().rev().zip(dims.iter().rev()) {
+            if n > 1 {
+                *s = stride;
+                stride *= n;
+            }
+        }
+        offsets
+    });
+    Ok((shape, strides))
+}
 fn dims(s: &[i64]) -> Result<Dims> {
     s.iter().map(|&x| Ok(usize::try_from(x)?)).collect()
 }
@@ -66,6 +108,38 @@ fn channels_last(s: &[usize]) -> Result<[usize; 4]> {
     Ok([b, h, w, c])
 }
 impl Node {
+    // Older schemas can store parameters in attributes that later became
+    // inputs. Check the subset before fusing or skipping any nodes.
+    fn legacy(&self, opset: i64) -> bool {
+        let keys: &[&str] = match (self.op.as_str(), self.input.len()) {
+            ("Add" | "Sub" | "Mul" | "Div" | "Pow" | "MatMul" | "Reshape", 2)
+            | ("Identity" | "Shape" | "Sqrt" | "Relu" | "Sigmoid" | "GlobalAveragePool", 1) => &[],
+            ("Constant", 0) => &["value"],
+            ("HardSigmoid", 1) => &["alpha", "beta"],
+            ("Softmax", 1) => &["axis"],
+            ("Concat", 1..) if self.attr("axis").is_some() => &["axis"],
+            ("Transpose", 1) => &["perm"],
+            ("Squeeze" | "Unsqueeze", 1)
+                if self.attr("axes").is_some_and(|a| !a.ints.is_empty()) =>
+            {
+                &["axes"]
+            }
+            ("ReduceMean", 1) => &["axes", "keepdims"],
+            ("Slice", 1) if opset < 10 => &["axes", "starts", "ends"],
+            ("Slice", 3..=5) if opset == 10 => &[],
+            ("Conv", 2 | 3) => &["dilations", "group", "kernel_shape", "pads", "strides"],
+            ("AveragePool", 1) if self.list("pads", &[0; 4]) == [0; 4] => {
+                &["kernel_shape", "strides", "pads", "count_include_pad"]
+            }
+            _ => return false,
+        };
+        self.output.len() == 1
+            && self.attrs.len() <= keys.len()
+            && self.attrs.iter().enumerate().all(|(i, a)| {
+                keys.contains(&a.name.as_str()) && !self.attrs[..i].iter().any(|b| b.name == a.name)
+            })
+    }
+
     fn attr(&self, key: &str) -> Option<&Attr> {
         self.attrs.iter().find(|a| a.name == key)
     }
@@ -133,8 +207,17 @@ pub(crate) fn load_from(
         .find(|o| o.domain.is_empty() || o.domain == "ai.onnx")
         .context("missing ONNX opset")?
         .version;
-    ensure!(opset >= 11, "requires ONNX opset >= 11");
+    ensure!(opset >= 7, "requires ONNX opset >= 7");
     let g = m.graph.context("missing ONNX graph")?;
+    if opset < 11 {
+        for n in &g.nodes {
+            ensure!(
+                n.legacy(opset),
+                "unsupported {} signature in ONNX opset {opset}",
+                n.op
+            );
+        }
+    }
     let mut b = Builder {
         plan: Plan {
             slots: vec![],
@@ -151,6 +234,7 @@ pub(crate) fn load_from(
         batch: None,
         opset,
         integral: HashSet::new(),
+        bytes: HashSet::new(),
         private_weights: HashSet::new(),
     };
     let mut uses = HashMap::new();
@@ -439,8 +523,24 @@ impl Builder {
         let shape = dims(&t.dims)?;
         let len = if shape.contains(&0) { 0 } else { size(&shape)? };
         match t.dtype {
-            1 => {
-                let v = if t.raw.is_empty() {
+            1 | 9 => {
+                let v = if t.dtype == 9 {
+                    ensure!(
+                        (t.raw.is_empty() || t.int32_data.is_empty())
+                            && t.floats.is_empty()
+                            && t.ints.is_empty()
+                            && t.raw.len() + t.int32_data.len() == len
+                            && t.raw.iter().all(|&b| b <= 1)
+                            && t.int32_data.iter().all(|&x| matches!(x, 0 | 1)),
+                        "invalid BOOL initializer"
+                    );
+                    self.integral.insert(key.to_owned());
+                    t.raw
+                        .iter()
+                        .map(|&v| f32::from(v))
+                        .chain(t.int32_data.into_iter().map(|v| v as f32))
+                        .collect()
+                } else if t.raw.is_empty() {
                     t.floats
                 } else {
                     ensure!(t.raw.len() == len * 4, "bad float data");
@@ -630,81 +730,97 @@ impl Builder {
                 }
                 let x = self.nhwc(x)?;
                 let input = channels_last(&x.shape)?;
+                let linear = n.string("mode", b"nearest") == b"linear";
+                let transform = n.string("coordinate_transformation_mode", b"half_pixel");
                 ensure!(
-                    n.string("mode", b"nearest") == b"linear"
-                        && n.string("coordinate_transformation_mode", b"half_pixel")
-                            == b"half_pixel"
-                        && n.input.len() == 4
-                        && !n.input[3].is_empty()
-                        && n.attr("axes").is_none()
+                    n.attr("axes").is_none()
                         && n.int("antialias", 0) == 0
-                        || n.string("mode", b"nearest") == b"nearest"
-                            && n.string("coordinate_transformation_mode", b"half_pixel")
-                                == b"asymmetric"
-                            && n.string("nearest_mode", b"round_prefer_floor") == b"floor"
-                            && n.attr("axes").is_none(),
-                    "requires asymmetric floor nearest resize"
+                        && n.string("keep_aspect_ratio_policy", b"stretch") == b"stretch"
+                        && (linear && matches!(transform, b"half_pixel" | b"align_corners")
+                            || n.string("mode", b"nearest") == b"nearest"
+                                && transform == b"asymmetric"
+                                && n.string("nearest_mode", b"round_prefer_floor") == b"floor"),
+                    "expected linear half_pixel or align_corners, or asymmetric floor nearest resize"
                 );
-                let sizes;
-                let s = if let Some(key) = n.input.get(3).filter(|k| !k.is_empty()) {
+                let [b, h, w, c] = input;
+                let [oh, ow] = if let Some(key) = n.input.get(3).filter(|k| !k.is_empty()) {
                     let dst = dims(self.integers(key)?)?;
                     ensure!(
-                        dst.len() == 4
-                            && (dst[0] == input[0] || dst[0] == 1 && self.batch == Some(input[0]))
-                            && dst[1] == input[3],
+                        n.input[2].is_empty()
+                            && dst.len() == 4
+                            && (dst[0] == b
+                                || dst[0] == 1
+                                    && self.batch == Some(b)
+                                    && self.plan.slots[x.id].initial.is_none())
+                            && dst[1] == c,
                         "resize sizes"
                     );
-                    if n.string("mode", b"nearest") == b"linear" {
-                        let output = [input[0], dst[2], dst[3], input[3]];
-                        let d = if stacked {
-                            self.alloc(vec![1, input[0], dst[2], dst[3]], false)?
-                        } else {
-                            self.alloc(vec![input[0], input[3], dst[2], dst[3]], true)?
-                        };
-                        self.emit(&d, vec![x.id], Op::Upsample { input, output });
-                        self.values.insert(name, d);
-                        return Ok(());
-                    }
-                    sizes = [
-                        1.,
-                        1.,
-                        dst[2] as f32 / input[1] as f32,
-                        dst[3] as f32 / input[2] as f32,
-                    ];
-                    &sizes[..]
+                    [dst[2], dst[3]]
                 } else {
-                    self.static_data(self.get(n.arg(2)?)?.id)?
+                    let s = self.static_data(self.get(n.arg(2)?)?.id)?;
+                    ensure!(s.len() == 4 && s[..2] == [1., 1.], "spatial scales only");
+                    // The kernels derive the scale from the two extents. A
+                    // fractional extent would change half-pixel coordinates.
+                    let extent = |len: usize, scale: f32| -> Result<usize> {
+                        let out = len as f64 * f64::from(scale);
+                        ensure!(
+                            out.fract() == 0. && (1.0..=MAX_ELEMENTS as f64).contains(&out),
+                            "resize extent"
+                        );
+                        Ok(out as usize)
+                    };
+                    [extent(h, s[2])?, extent(w, s[3])?]
                 };
-                ensure!(
-                    s.len() == 4
-                        && s[..2] == [1., 1.]
-                        && s.iter()
-                            .all(|v| v.fract() == 0. && *v >= 1. && *v <= 65536.),
-                    "expected integer scales"
-                );
-                let scale = [s[2] as usize, s[3] as usize];
-                let [b, h, w, c] = input;
-                let d = self.alloc(vec![b, c, h * scale[0], w * scale[1]], true)?;
-                self.emit(&d, vec![x.id], Op::Resize { input, scale });
+                let output = [b, oh, ow, c];
+                let d = if stacked {
+                    self.alloc(vec![1, b, oh, ow], false)?
+                } else {
+                    self.alloc(vec![b, c, oh, ow], true)?
+                };
+                let op = if linear {
+                    ensure!(
+                        h.max(w) <= (1 << 24) + 1,
+                        "resize coordinates exceed FP32 precision"
+                    );
+                    if transform == b"align_corners" {
+                        Op::UpsampleAligned { input, output }
+                    } else {
+                        Op::Upsample { input, output }
+                    }
+                } else {
+                    ensure!(
+                        oh.is_multiple_of(h)
+                            && ow.is_multiple_of(w)
+                            && oh / h <= 65_536
+                            && ow / w <= 65_536,
+                        "expected integer scales"
+                    );
+                    Op::Resize {
+                        input,
+                        scale: [oh / h, ow / w],
+                    }
+                };
+                self.emit(&d, vec![x.id], op);
                 d
             }
             "Concat" | "Split" | "Slice" => return self.copy(n, x),
             "Identity" => x,
-            "Relu" | "Sigmoid" => {
+            "Relu" | "Sigmoid" | "HardSigmoid" | "HardSwish" => {
+                let op = match n.op.as_str() {
+                    "Relu" => Op::Unary(Activation::Relu),
+                    "Sigmoid" => Op::Unary(Activation::Sigmoid),
+                    "HardSigmoid" => Op::Map(Map::HardSigmoid(
+                        n.attr("alpha").map_or(0.2, |a| a.f),
+                        n.attr("beta").map_or(0.5, |a| a.f),
+                    )),
+                    _ => Op::Map(Map::HardSwish),
+                };
                 let d = self.alloc(x.shape, x.nhwc)?;
-                self.emit(
-                    &d,
-                    vec![x.id],
-                    Op::Unary(if n.op == "Relu" {
-                        Activation::Relu
-                    } else {
-                        Activation::Sigmoid
-                    }),
-                );
+                self.emit(&d, vec![x.id], op);
                 d
             }
             "Add" | "Sub" | "Mul" | "Div" | "Max" | "Pow" | "Equal" | "GreaterOrEqual"
-            | "Greater" | "Less" | "Mod" => {
+            | "Greater" | "Less" | "Mod" | "And" | "Xor" => {
                 ensure!(n.input.len() == 2, "expected two operands");
                 let y = self.get(n.arg(1)?)?;
                 let channel = x.nhwc
@@ -718,30 +834,11 @@ impl Builder {
                 } else {
                     (self.standard(x)?, self.standard(y)?)
                 };
-                let rank = x.shape.len().max(y.shape.len());
-                let pad = |s: Dims| {
-                    let mut p = vec![1; rank - s.len()];
-                    p.extend(s);
-                    p
-                };
-                let (a, b) = (pad(x.shape), pad(y.shape));
-                let shape: Dims = a.iter().zip(&b).map(|(&a, &b)| a.max(b)).collect();
-                let broadcast = |s: &Dims| -> Result<Dims> {
-                    let mut v = strides(s);
-                    for i in 0..rank {
-                        if s[i] == 1 {
-                            v[i] = 0
-                        } else {
-                            ensure!(s[i] == shape[i], "invalid broadcast {a:?} {b:?}")
-                        }
-                    }
-                    Ok(v)
-                };
-                let (mut sa, mut sb) = (broadcast(&a)?, broadcast(&b)?);
+                let (shape, [mut sa, mut sb]) = broadcast(self, [&x, &y])?;
                 if channel {
                     let [_, c, h, w] = four(&shape)?;
                     sa = vec![h * w * c, c, 1];
-                    sb = vec![if b[0] == 1 { 0 } else { c }, 0, 1];
+                    sb = vec![if y.shape[0] == 1 { 0 } else { c }, 0, 1];
                 }
                 let d = self.alloc(shape.clone(), same)?;
                 let kind = match n.op.as_str() {
@@ -751,6 +848,8 @@ impl Builder {
                     "Max" => Binary::Max,
                     "Pow" => Binary::Pow,
                     "Equal" => Binary::Equal,
+                    "And" => Binary::And,
+                    "Xor" => Binary::Xor,
                     "GreaterOrEqual" => Binary::GreaterEqual,
                     "Greater" => Binary::Greater,
                     "Less" => Binary::Less,
@@ -771,6 +870,29 @@ impl Builder {
                         },
                         a: sa,
                         b: sb,
+                    },
+                );
+                d
+            }
+            "GlobalMaxPool" => {
+                let mut shape = x.shape;
+                ensure!(
+                    n.input.len() == 1 && shape.len() >= 3,
+                    "expected one spatial tensor"
+                );
+                let width = size(&shape[2..])?;
+                // Convolution stores channels together. Once the spatial
+                // dimensions collapse, both layouts have the same order.
+                let inner = if x.nhwc { shape[1] } else { 1 };
+                shape[2..].fill(1);
+                let d = self.alloc(shape, false)?;
+                self.emit(
+                    &d,
+                    vec![x.id],
+                    Op::Reduce {
+                        kind: Reduction::Max,
+                        width,
+                        inner,
                     },
                 );
                 d
@@ -807,8 +929,15 @@ impl Builder {
                     n.int("training_mode", 0) == 0,
                     "training mode is unsupported"
                 );
-                let x = self.nhwc(x)?;
-                let input = channels_last(&x.shape)?;
+                // A rank-two feature matrix already stores contiguous
+                // channels. View each row as a single spatial position.
+                let (x, input) = if let &[b, c] = x.shape.as_slice() {
+                    (x, [b, 1, 1, c])
+                } else {
+                    let x = self.nhwc(x)?;
+                    let input = channels_last(&x.shape)?;
+                    (x, input)
+                };
                 let c = input[3];
                 let param = |i| -> Result<&[f32]> {
                     let p = self.get(n.arg(i)?)?;
@@ -821,7 +950,7 @@ impl Builder {
                 let b = (0..c).map(|i| bias[i] - mean[i] * a[i]).collect();
                 let weights = self.buffer(a);
                 let bias = self.buffer(b);
-                let d = self.alloc(x.shape, true)?;
+                let d = self.alloc(x.shape, x.nhwc)?;
                 self.emit(
                     &d,
                     vec![x.id, weights, bias],
@@ -1009,28 +1138,40 @@ impl Builder {
         let mut start = 0;
         let mut stop = 0;
         let ax = if n.op == "Slice" {
-            let arg = |i| self.integers(n.arg(i)?);
-            let one = |i| -> Result<i64> {
-                let v = arg(i)?;
+            let one = |i, key| -> Result<i64> {
+                let v = if self.opset < 10 {
+                    n.attr(key)
+                        .context("missing slice attribute")?
+                        .ints
+                        .as_slice()
+                } else {
+                    self.integers(n.arg(i)?)?
+                };
                 ensure!(v.len() == 1, "only one sliced axis supported");
                 Ok(v[0])
             };
             ensure!(
-                n.input.len() < 5 || n.input[4].is_empty() || one(4)? == 1,
+                n.input.len() < 5 || n.input[4].is_empty() || one(4, "steps")? == 1,
                 "unsupported slice step"
             );
             let a = axis(
-                if n.input.len() > 3 && !n.input[3].is_empty() {
-                    one(3)?
+                if self.opset < 10 && n.attr("axes").is_some()
+                    || n.input.len() > 3 && !n.input[3].is_empty()
+                {
+                    one(3, "axes")?
                 } else {
+                    ensure!(
+                        self.opset >= 11 || rank == 1,
+                        "expected explicit legacy slice axis"
+                    );
                     0
                 },
                 rank,
             )?;
             let len = x.shape[a] as i64;
             let bound = |i: i64| if i < 0 { (i + len).max(0) } else { i.min(len) } as usize;
-            start = bound(one(1)?);
-            stop = bound(one(2)?);
+            start = bound(one(1, "starts")?);
+            stop = bound(one(2, "ends")?);
             if start >= stop && self.plan.slots[x.id].initial.is_some() {
                 let mut shape = x.shape;
                 shape[a] = 0;
@@ -1201,26 +1342,26 @@ impl Builder {
         let x = self.nhwc(x)?;
         let input = channels_last(&x.shape)?;
         let [b, h, w, c] = input;
+        let ceil = n.int("ceil_mode", 0);
         ensure!(
-            n.string("auto_pad", b"NOTSET") == b"NOTSET"
-                && n.list("dilations", &[1, 1]) == [1, 1]
-                && n.int("ceil_mode", 0) == 0,
-            "unsupported padding, dilation or ceil mode"
+            n.list("dilations", &[1, 1]) == [1, 1] && (ceil == 0 || ceil == 1 && n.op == "MaxPool"),
+            "unsupported dilation or ceil mode"
         );
         let stride: [usize; 2] = dims(&n.list("strides", &[1, 1]))?
             .try_into()
             .ok()
             .context("expected two strides")?;
-        let [pt, pl, pb, pr] = four(&dims(&n.list("pads", &[0; 4]))?)?;
-        let pad = [pt, pl];
         let pool = matches!(n.op.as_str(), "MaxPool" | "AveragePool");
         let trans = n.op == "ConvTranspose";
+        let auto = n.string("auto_pad", b"NOTSET");
         ensure!(
-            n.op != "AveragePool"
-                || [pt, pl, pb, pr] == [0; 4]
-                || n.int("count_include_pad", 0) == 1,
-            "padded AveragePool requires count_include_pad=1"
+            auto == b"NOTSET"
+                || !trans
+                    && n.attr("pads").is_none()
+                    && matches!(auto, b"VALID" | b"SAME_UPPER" | b"SAME_LOWER"),
+            "invalid automatic padding"
         );
+        let mut pads = four(&dims(&n.list("pads", &[0; 4]))?)?;
         ensure!(
             !trans
                 || n.list("output_padding", &[0, 0]) == [0, 0] && n.attr("output_shape").is_none(),
@@ -1231,7 +1372,7 @@ impl Builder {
             groups > 0
                 && c % groups == 0
                 && stride.iter().all(|&s| s > 0 && s <= 65536)
-                && [pt, pl, pb, pr].iter().all(|&v| v <= MAX_PADDING),
+                && pads.iter().all(|&v| v <= MAX_PADDING),
             "invalid convolution attributes"
         );
         let (oc, kh, kw, weight) = if pool {
@@ -1251,7 +1392,7 @@ impl Builder {
                 && ci == 1
                 && [kh, kw] == [4, 4]
                 && stride == [2, 2]
-                && [pt, pl, pb, pr] == [1; 4]
+                && pads == [1; 4]
                 && n.input.len() == 2
             {
                 let output = [b, h * 2, w * 2, c];
@@ -1261,7 +1402,7 @@ impl Builder {
             }
             if trans {
                 ensure!(
-                    groups == 1 && co == c && [kh, kw] == stride && [pt, pl, pb, pr] == [0; 4],
+                    groups == 1 && co == c && [kh, kw] == stride && pads == [0; 4],
                     "requires non-overlapping ConvTranspose"
                 );
                 (ci, kh, kw, wt.id)
@@ -1274,13 +1415,46 @@ impl Builder {
             kh > 0 && kw > 0 && kh <= 65536 && kw <= 65536,
             "invalid kernel"
         );
+        if matches!(auto, b"SAME_UPPER" | b"SAME_LOWER") {
+            // The final window starts at the last stride inside the input.
+            for (axis, (dim, kernel)) in [(h, kh), (w, kw)].into_iter().enumerate() {
+                let total = kernel.saturating_sub(1 + (dim - 1) % stride[axis]);
+                pads[axis] = if auto == b"SAME_UPPER" {
+                    total / 2
+                } else {
+                    total.div_ceil(2)
+                };
+                pads[axis + 2] = total - pads[axis];
+            }
+        }
+        let [pt, pl, pb, pr] = pads;
+        let pad = [pt, pl];
+        ensure!(
+            n.op != "AveragePool" || pads == [0; 4] || n.int("count_include_pad", 0) == 1,
+            "padded AveragePool requires count_include_pad=1"
+        );
         let (oh, ow) = if trans {
             (h * kh, w * kw)
         } else {
-            ensure!(h + pt + pb >= kh && w + pl + pr >= kw, "kernel too large");
+            let extent = |dim: usize,
+                          before: usize,
+                          after: usize,
+                          window: usize,
+                          step: usize|
+             -> Result<usize> {
+                let span = (dim + before + after)
+                    .checked_sub(window)
+                    .context("kernel too large")?;
+                Ok(if ceil == 1 {
+                    // Ignore a last window that starts entirely in the padding.
+                    (span.div_ceil(step) + 1).min((dim + before).div_ceil(step))
+                } else {
+                    span / step + 1
+                })
+            };
             (
-                (h + pt + pb - kh) / stride[0] + 1,
-                (w + pl + pr - kw) / stride[1] + 1,
+                extent(h, pt, pb, kh, stride[0])?,
+                extent(w, pl, pr, kw, stride[1])?,
             )
         };
         let shape = vec![b, oc, oh, ow];

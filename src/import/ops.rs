@@ -72,17 +72,25 @@ impl Builder {
         {
             self.stacked_input(n, batch)?;
         }
+        // The kernels store bytes in FP32. Byte arithmetic would need
+        // narrowing after each operation, so require a cast before reuse.
+        ensure!(
+            self.bytes.is_empty()
+                || n.op == "Cast"
+                || !n.input.iter().any(|key| self.bytes.contains(key)),
+            "UINT8 values require an explicit Cast before use"
+        );
         let start = self.plan.steps.len();
         let name = &n.output[0];
         let first = n.input.first().is_some_and(|s| self.integral.contains(s));
         let integral = match n.op.as_str() {
             "Shape" | "Size" | "ArgMax" | "Greater" | "Equal" | "GreaterOrEqual" | "Not"
-            | "Less" => true,
+            | "Less" | "And" | "Xor" => true,
             "Cast" => n.int("to", 1) != 1,
             "ConstantOfShape" => n
                 .attr("value")
                 .and_then(|v| v.t.as_ref())
-                .is_some_and(|t| t.dtype == 7),
+                .is_some_and(|t| matches!(t.dtype, 7 | 9)),
             "Where" => self.integral.contains(n.arg(1)?),
             _ => first,
         };
@@ -102,6 +110,10 @@ impl Builder {
                 }
                 let key = &g.outputs.first().context("missing branch result")?.name;
                 self.values.insert(name.clone(), self.get(key)?);
+                if self.bytes.contains(key) {
+                    self.bytes.insert(name.clone());
+                    self.integral.insert(name.clone());
+                }
                 if let Some(v) = self.ints.get(key) {
                     self.ints.insert(name.clone(), v.clone());
                 }
@@ -129,10 +141,11 @@ impl Builder {
                 return Ok(());
             }
             "Slice"
-                if n.input.len() > 4
-                    && !n.input[4].is_empty()
-                    && self.integers(n.arg(4)?)? != [1]
-                    || self.integers(n.arg(1)?)?.len() != 1 =>
+                if self.opset >= 11
+                    && (n.input.len() > 4
+                        && !n.input[4].is_empty()
+                        && self.integers(n.arg(4)?)? != [1]
+                        || self.integers(n.arg(1)?)?.len() != 1) =>
             {
                 let x = self.get(n.arg(0)?)?;
                 let d = self.strided_slice(n, x)?;
@@ -167,8 +180,20 @@ impl Builder {
                     && let Some(d) = self.values.get(key)
                     && let Some(v) = &self.plan.slots[d.id].initial
                 {
-                    self.ints
-                        .insert(key.clone(), v.iter().map(|&x| x as i64).collect());
+                    // A reshape or identity shares its input slot. Keep the
+                    // original integer bits even when FP32 rounded the value.
+                    let values = if matches!(
+                        n.op.as_str(),
+                        "Identity" | "Reshape" | "Flatten" | "Squeeze" | "Unsqueeze"
+                    ) && let Some(input) = n.input.first()
+                        && let Some(src) = self.ints.get(input)
+                        && self.values.get(input).is_some_and(|x| x.id == d.id)
+                    {
+                        src.clone()
+                    } else {
+                        v.iter().map(|&x| x as i64).collect()
+                    };
+                    self.ints.insert(key.clone(), values);
                 }
             }
         }
@@ -271,12 +296,48 @@ impl Builder {
                 let v = if let Some(t) = n.attr("value").and_then(|a| a.t.as_ref()) {
                     let key = format!("{}/fill", n.output[0]);
                     self.constant(&key, t.clone())?;
-                    self.static_data(self.get(&key)?.id)?[0]
+                    let &[value] = self.static_data(self.get(&key)?.id)? else {
+                        bail!("expected a single fill value");
+                    };
+                    value
                 } else {
                     0.
                 };
                 let len = if shape.contains(&0) { 0 } else { size(&shape)? };
                 return self.fixed(shape, vec![v; len]);
+            }
+            "GridSample" => {
+                let align = n.int("align_corners", 0);
+                let mode = n.string("mode", b"linear");
+                ensure!(
+                    self.opset >= 16
+                        && n.input.len() == 2
+                        && !n.input.iter().any(|key| self.integral.contains(key))
+                        && matches!(align, 0 | 1)
+                        && (mode == b"linear" || mode == b"bilinear")
+                        && n.string("padding_mode", b"zeros") == b"zeros",
+                    "expected FP32 bilinear GridSample with zero padding"
+                );
+                let grid = self.standard(self.get(n.arg(1)?)?)?;
+                let [batch, c, h, w] = four(&x.shape)?;
+                let [b, oh, ow, pair] = four(&grid.shape)?;
+                ensure!(
+                    h.max(w) <= 1 << 24,
+                    "GridSample extent exceeds FP32 precision"
+                );
+                ensure!(
+                    batch == b && pair == 2,
+                    "expected an [N,H,W,2] sampling grid"
+                );
+                (
+                    vec![batch, c, oh, ow],
+                    Op::GridSample {
+                        image: [c, h, w],
+                        points: size(&[oh, ow])?,
+                        align_corners: align == 1,
+                    },
+                    vec![x.id, grid.id],
+                )
             }
             "Range" => {
                 let (a, b, step) = (self.scalar(n, 0)?, self.scalar(n, 1)?, self.scalar(n, 2)?);
@@ -321,6 +382,29 @@ impl Builder {
                     }
                 }
                 return Ok(x);
+            }
+            "Cast" if n.int("to", 0) == 2 => {
+                self.bytes.insert(n.output[0].clone());
+                // INT64 literals may lose their low bits in the FP32 buffer.
+                if let Some(values) = self.ints.get(n.arg(0)?) {
+                    let bytes = values.iter().map(|&v| f32::from(v as u8)).collect();
+                    return self.fixed(x.shape, bytes);
+                }
+                // A byte already represents every possible index in this case.
+                if let Some(step) = self.plan.steps.last()
+                    && step.dst == x.id
+                    && matches!(
+                        step.op,
+                        Op::Reduce {
+                            kind: Reduction::ArgMax,
+                            width: 1..=256,
+                            ..
+                        }
+                    )
+                {
+                    return Ok(x);
+                }
+                (x.shape, Op::Map(Map::UInt8), vec![x.id])
             }
             "Cast"
                 if n.int("to", 0) == 1
@@ -451,12 +535,33 @@ impl Builder {
                     "ReduceMean" => Reduction::Mean,
                     "ReduceMax" => Reduction::Max,
                     "ReduceL2" => Reduction::L2,
-                    _ => Reduction::ArgMax,
+                    _ => {
+                        ensure!(
+                            n.int("select_last_index", 0) == 0,
+                            "last-index ArgMax unsupported"
+                        );
+                        ensure!(
+                            width <= (1 << 24) + 1,
+                            "ArgMax index exceeds FP32 precision"
+                        );
+                        Reduction::ArgMax
+                    }
                 };
                 (x.shape, Op::Reduce { kind, width, inner }, vec![x.id])
             }
             "Tile" | "Expand" | "Pad" => return self.reindex(n, x),
-            "Where" | "ScatterND" => return self.static_select(n, x),
+            "Where" => {
+                ensure!(n.input.len() == 3, "expected three operands");
+                let y = self.standard(self.get(n.arg(1)?)?)?;
+                let z = self.standard(self.get(n.arg(2)?)?)?;
+                let (shape, strides) = broadcast(self, [&x, &y, &z])?;
+                (
+                    shape.clone(),
+                    Op::Where { shape, strides },
+                    vec![x.id, y.id, z.id],
+                )
+            }
+            "ScatterND" => return self.scatter(n, x),
             "DFT" | "STFT" => {
                 let framed = op == "STFT";
                 let present = |i: usize| n.input.get(i).is_some_and(|key| !key.is_empty());
@@ -786,57 +891,25 @@ impl Builder {
         }
         self.remap(x, shape, map, inner)
     }
-    fn static_select(&mut self, n: &Node, x: Data) -> Result<Data> {
+    fn scatter(&mut self, n: &Node, x: Data) -> Result<Data> {
         let y = self.get(n.arg(1)?)?;
         let z = self.get(n.arg(2)?)?;
         let a = self.static_data(x.id)?;
         let b = self.static_data(y.id)?;
         let c = self.static_data(z.id)?;
-        if n.op == "ScatterND" {
-            let width = *y.shape.last().context("missing scatter dimensions")?;
-            ensure!(width > 0 && width <= x.shape.len(), "bad scatter rank");
-            let inner = size(&x.shape[width..])?;
-            let strides = strides(&x.shape);
-            let mut values = a.to_vec();
-            ensure!(c.len() == b.len() / width * inner, "bad updates");
-            for (p, updates) in b.chunks_exact(width).zip(c.chunks_exact(inner)) {
-                let mut off = 0;
-                for (i, &j) in p.iter().enumerate() {
-                    off += axis(j as i64, x.shape[i])? * strides[i];
-                }
-                values[off..off + inner].copy_from_slice(updates);
+        let width = *y.shape.last().context("missing scatter dimensions")?;
+        ensure!(width > 0 && width <= x.shape.len(), "bad scatter rank");
+        let inner = size(&x.shape[width..])?;
+        let strides = strides(&x.shape);
+        let mut values = a.to_vec();
+        ensure!(c.len() == b.len() / width * inner, "bad updates");
+        for (p, updates) in b.chunks_exact(width).zip(c.chunks_exact(inner)) {
+            let mut off = 0;
+            for (i, &j) in p.iter().enumerate() {
+                off += axis(j as i64, x.shape[i])? * strides[i];
             }
-            self.fixed(x.shape, values)
-        } else {
-            let mut shape = vec![1; x.shape.len().max(y.shape.len()).max(z.shape.len())];
-            for v in [&x, &y, &z] {
-                for (a, &b) in shape.iter_mut().rev().zip(v.shape.iter().rev()) {
-                    ensure!(*a == b || *a == 1 || b == 1, "invalid where broadcast");
-                    *a = (*a).max(b);
-                }
-            }
-            let at = |mut i: usize, v: &Data| {
-                let mut offset = 0;
-                let mut s = 1;
-                for (&w, &d) in shape.iter().rev().zip(v.shape.iter().rev()) {
-                    if d > 1 {
-                        offset += i % w * s;
-                    }
-                    s *= d;
-                    i /= w;
-                }
-                offset
-            };
-            let values = (0..size(&shape)?)
-                .map(|i| {
-                    if a[at(i, &x)] != 0. {
-                        b[at(i, &y)]
-                    } else {
-                        c[at(i, &z)]
-                    }
-                })
-                .collect();
-            self.fixed(shape, values)
+            values[off..off + inner].copy_from_slice(updates);
         }
+        self.fixed(x.shape, values)
     }
 }

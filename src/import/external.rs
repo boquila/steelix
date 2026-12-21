@@ -97,7 +97,11 @@ impl Files {
             return Ok(None);
         }
         ensure!(
-            t.location == 1 && t.raw.is_empty() && t.floats.is_empty() && t.ints.is_empty(),
+            t.location == 1
+                && t.raw.is_empty()
+                && t.floats.is_empty()
+                && t.ints.is_empty()
+                && t.int32_data.is_empty(),
             "expected one source for external tensor data"
         );
         let directory = directory.context("external weights require commit_from_file")?;
@@ -127,6 +131,7 @@ impl Files {
             * match t.dtype {
                 1 => 4,
                 7 => 8,
+                9 => 1,
                 other => bail!("unsupported external tensor type {other}"),
             };
         let file = match self.opened.entry(name.to_string()) {
@@ -166,10 +171,11 @@ impl Files {
             )?));
         }
         file.seek(SeekFrom::Start(start))?;
-        if t.dtype == 1 {
-            t.floats = values(file, len)?;
-        } else {
-            t.ints = values(file, len)?;
+        match t.dtype {
+            1 => t.floats = values(file, len)?,
+            7 => t.ints = values(file, len)?,
+            9 => t.raw = values::<u8>(file, len)?.into(),
+            _ => unreachable!(),
         }
         Ok(None)
     }

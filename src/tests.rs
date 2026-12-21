@@ -4,6 +4,8 @@ use prost::Message;
 
 mod borrowed;
 mod feeds;
+mod grid;
+mod legacy;
 mod sequence;
 mod typed;
 mod unpack;
@@ -54,6 +56,7 @@ fn model(shape: &[i64], nodes: Vec<Node>, initializers: Vec<Tensor>, outputs: &[
             .collect(),
     };
     Model {
+        properties: Default::default(),
         graph: Some(graph),
         opsets: vec![Opset {
             domain: String::new(),
@@ -61,6 +64,30 @@ fn model(shape: &[i64], nodes: Vec<Node>, initializers: Vec<Tensor>, outputs: &[
         }],
     }
     .encode_to_vec()
+}
+
+#[test]
+fn custom_properties_match_before_and_after_loading() -> crate::Result<()> {
+    let bytes = model(
+        &[1, 2],
+        vec![node("Relu", &["x"], &["out"])],
+        vec![],
+        &["out"],
+    );
+    let mut m = Model::decode(bytes.as_slice())?;
+    let graph = m.graph.as_mut().unwrap();
+    graph.outputs[0].ty = graph.inputs[0].ty.clone();
+    m.properties.insert("classes".into(), "海, rive".into());
+    let bytes = m.encode_to_vec();
+    let info = Session::inspect_from_memory(&bytes)?;
+    assert_eq!(info.metadata.custom("classes").as_deref(), Some("海, rive"));
+    assert_eq!(info.metadata.custom_keys()?, ["classes"]);
+    assert_eq!(info.metadata.custom("absent"), None);
+    let s = Session::builder()
+        .with_batch_size(2)
+        .commit_from_memory(&bytes)?;
+    assert_eq!(&info.metadata, s.metadata()?);
+    Ok(())
 }
 
 #[test]
@@ -446,6 +473,64 @@ fn logical_io_survives_slot_reuse() {
     assert_eq!(plan.input_shape, [1, 1, 4096, 6144]);
     assert_eq!(plan.outputs, [plan.input; 3]);
     assert_eq!(plan.output_shapes, vec![vec![1, 1, 1, 1]; 3]);
+}
+
+fn run_global_max_pool(backend: impl Backend + 'static) {
+    let graph = model(
+        &[1, 2, 2, 2],
+        vec![
+            node("Reshape", &["x", "line"], &["a"]),
+            node("GlobalMaxPool", &["a"], &["one"]),
+            node("Reshape", &["x", "volume"], &["b"]),
+            node("GlobalMaxPool", &["b"], &["three"]),
+            node("Conv", &["x", "w"], &["map"]),
+            node("GlobalMaxPool", &["map"], &["two"]),
+        ],
+        vec![
+            integers("line", &[0, 2, 4]),
+            integers("volume", &[0, 2, 2, 1, 2]),
+            floats("w", &[3, 2, 1, 1], &[1., 0., 0., 1., 2., 0.]),
+        ],
+        &["one", "three", "two"],
+    );
+    let mut session = Session::builder()
+        .with_backend(backend)
+        .with_batch_size(2)
+        .commit_from_memory(&graph)
+        .unwrap();
+    assert_eq!(session.execution_batch_size(), 2);
+    // Negative peaks in different positions in each channel and sample.
+    let x = [
+        -11., -8., -7., -13., -5., -9., -6., -12., -16., -10., -15., -1., -22., -8., -5., -4.,
+    ];
+    let out = session
+        .run(inputs![TensorRef::from_slice([2, 2, 2, 2], &x).unwrap()])
+        .unwrap();
+    assert_eq!(out[0].shape(), [2, 2, 1]);
+    assert_eq!(out[1].shape(), [2, 2, 1, 1, 1]);
+    assert_eq!(out[2].shape(), [2, 3, 1, 1]);
+    assert_eq!(out[0].as_slice(), [-7., -5., -1., -4.]);
+    assert_eq!(out[1].as_slice(), out[0].as_slice());
+    assert_eq!(out[2].as_slice(), [-7., -5., -14., -1., -4., -2.]);
+}
+
+#[test]
+fn global_max_pool_on_cpu() {
+    run_global_max_pool(Cpu::default());
+    let graph = model(
+        &[1, 2],
+        vec![node("GlobalMaxPool", &["x"], &["out"])],
+        vec![],
+        &["out"],
+    );
+    assert!(crate::import::load(&graph, None).is_err());
+}
+
+#[cfg(feature = "wgpu")]
+#[test]
+#[ignore = "requires a WGPU adapter"]
+fn global_max_pool_on_wgpu() {
+    run_global_max_pool(crate::gpu::Wgpu);
 }
 
 #[test]
@@ -1355,6 +1440,220 @@ fn attention_preserves_head_order_and_visible_probabilities() {
 }
 
 fn run_model_ops<B: Backend + 'static>(backend: impl Fn() -> B) {
+    let mut custom = node("HardSigmoid", &["x"], &["custom"]);
+    for (name, f) in [("alpha", -0.25), ("beta", 0.25)] {
+        custom.attrs.push(Attr {
+            name: name.into(),
+            f,
+            ..Default::default()
+        });
+    }
+    let graph = model(
+        &[1, 7],
+        vec![
+            node("HardSigmoid", &["x"], &["default"]),
+            custom,
+            node("HardSwish", &["x"], &["swish"]),
+        ],
+        vec![],
+        &["default", "custom", "swish"],
+    );
+    let mut session = Session::builder()
+        .with_backend(backend())
+        .commit_from_memory(&graph)
+        .unwrap();
+    let x = [-6., -3., -1.5, 0., 1.5, 3., 6.];
+    let actual = session
+        .run(inputs![TensorRef::from_slice([1, 7], &x).unwrap()])
+        .unwrap();
+    for (i, expected) in [
+        [0., 0., 0.2, 0.5, 0.8, 1., 1.],
+        [1., 1., 0.625, 0.25, 0., 0., 0.],
+        [0., 0., -0.375, 0., 1.125, 3., 6.],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_eq!(actual[i].shape(), [1, 7]);
+        for (&a, e) in actual[i].as_slice().iter().zip(expected) {
+            assert!((a - e).abs() < 1e-6);
+        }
+    }
+
+    let linear = |args: &[&str], out: &str, transform: &str| {
+        let mut op = node("Resize", args, &[out]);
+        for (name, value) in [
+            ("mode", "linear"),
+            ("coordinate_transformation_mode", transform),
+        ] {
+            op.attrs.push(Attr {
+                name: name.into(),
+                s: value.as_bytes().to_vec(),
+                ..Default::default()
+            });
+        }
+        op
+    };
+    let graph = model(
+        &[2, 2, 2, 2],
+        vec![
+            linear(&["x", "", "scales"], "half", "half_pixel"),
+            linear(&["x", "", "", "sizes"], "corners", "align_corners"),
+            linear(&["x", "", "", "one"], "point", "align_corners"),
+        ],
+        vec![
+            floats("scales", &[4], &[1., 1., 2., 2.]),
+            integers("sizes", &[2, 2, 3, 3]),
+            integers("one", &[2, 2, 1, 1]),
+        ],
+        &["half", "corners", "point"],
+    );
+    let mut session = Session::builder()
+        .with_backend(backend())
+        .commit_from_memory(&graph)
+        .unwrap();
+    // Different offsets for every batch and channel. The single-pixel
+    // case must select the first corner without dividing by zero.
+    let x = std::array::from_fn::<_, 16, _>(|i| (4 * i) as f32);
+    let result = session
+        .run(inputs![TensorRef::from_slice([2, 2, 2, 2], &x).unwrap()])
+        .unwrap();
+    for (name, coords) in [
+        ("half", &[0., 1., 3., 4.][..]),
+        ("corners", &[0., 2., 4.]),
+        ("point", &[0.]),
+    ] {
+        let w = coords.len();
+        assert_eq!(result[name].shape(), [2, 2, w, w]);
+        for (i, &value) in result[name].as_slice().iter().enumerate() {
+            let base = (i / (w * w) * 16) as f32;
+            assert_eq!(value, base + 2. * coords[i / w % w] + coords[i % w]);
+        }
+    }
+
+    // At these widths a round trip through i * width / width can
+    // shift a pixel even when the transform only scales the height.
+    for (width, mode) in [(4098, "half_pixel"), (4100, "align_corners")] {
+        let graph = model(
+            &[1, 1, 1, width],
+            vec![linear(&["x", "", "scales"], "out", mode)],
+            vec![floats("scales", &[4], &[1., 1., 2., 1.])],
+            &["out"],
+        );
+        let mut session = Session::builder()
+            .with_backend(backend())
+            .commit_from_memory(&graph)
+            .unwrap();
+        let data: Vec<f32> = (0..width).map(|i| (i % 2) as f32).collect();
+        let result = session
+            .run(inputs![
+                TensorRef::from_slice([1, 1, 1, width as usize], &data).unwrap()
+            ])
+            .unwrap();
+        assert_eq!(result[0].as_slice(), data.repeat(2));
+    }
+
+    let graph = model(
+        &[1, 1, 1, 1],
+        vec![
+            linear(&["constant", "", "", "sizes"], "bias", "half_pixel"),
+            node("Add", &["x", "bias"], &["out"]),
+        ],
+        vec![
+            floats("constant", &[2, 1, 1, 1], &[2., 3.]),
+            integers("sizes", &[1, 1, 1, 1]),
+        ],
+        &["out"],
+    );
+    assert!(crate::import::load_batch(graph.as_slice(), None, Some(2)).is_err());
+
+    let mut norm = node(
+        "BatchNormalization",
+        &["x", "scale", "bias", "mean", "var"],
+        &["out"],
+    );
+    norm.attrs.push(Attr {
+        name: "epsilon".into(),
+        f: 0.,
+        ..Default::default()
+    });
+    let graph = model(
+        &[2, 2],
+        vec![norm],
+        vec![
+            floats("scale", &[2], &[2., 3.]),
+            floats("bias", &[2], &[0., 1.]),
+            floats("mean", &[2], &[1., -1.]),
+            floats("var", &[2], &[4., 9.]),
+        ],
+        &["out"],
+    );
+    let mut s = Session::builder()
+        .with_backend(backend())
+        .commit_from_memory(&graph)
+        .unwrap();
+    let result = s
+        .run(inputs![
+            TensorRef::from_slice([2, 2], &[2., 3., 6., 7.]).unwrap()
+        ])
+        .unwrap();
+    assert_eq!(result[0].shape(), [2, 2]);
+    assert_eq!(result[0].as_slice(), [1., 5., 5., 9.]);
+
+    // The odd trailing row and column distinguish SAME_UPPER from
+    // SAME_LOWER. Zero fill must never win a maximum over negative data.
+    let window = |name: &str, op: &str, mode: &str| {
+        let mut n = if op == "Conv" {
+            node(op, &["x", "w"], &[name])
+        } else {
+            node(op, &["x"], &[name])
+        };
+        for attr in ["strides", "kernel_shape"] {
+            n.attrs.push(Attr {
+                name: attr.into(),
+                ints: vec![2, 2],
+                ..Default::default()
+            });
+        }
+        if mode.is_empty() {
+            return n.with_int("ceil_mode", 1);
+        }
+        n.attrs.push(Attr {
+            name: "auto_pad".into(),
+            s: mode.as_bytes().to_vec(),
+            ..Default::default()
+        });
+        n
+    };
+    let graph = model(
+        &[1, 1, 3, 3],
+        vec![
+            window("tail", "MaxPool", ""),
+            window("upper", "MaxPool", "SAME_UPPER"),
+            window("lower", "MaxPool", "SAME_LOWER"),
+            window("conv", "Conv", "SAME_LOWER"),
+        ],
+        vec![floats("w", &[1, 1, 2, 2], &[1.; 4])],
+        &["tail", "upper", "lower", "conv"],
+    );
+    let mut s = Session::builder()
+        .with_backend(backend())
+        .commit_from_memory(&graph)
+        .unwrap();
+    let x = [-1., -2., -3., -4., -5., -6., -7., -8., -9.];
+    let result = s
+        .run(inputs![TensorRef::from_slice([1, 1, 3, 3], &x).unwrap()])
+        .unwrap();
+    for (name, expected) in [
+        ("tail", [-1., -3., -7., -9.]),
+        ("upper", [-1., -3., -7., -9.]),
+        ("lower", [-1., -2., -4., -5.]),
+        ("conv", [-1., -5., -11., -28.]),
+    ] {
+        assert_eq!(result[name].shape(), [1, 1, 2, 2]);
+        assert_eq!(result[name].as_slice(), expected);
+    }
+
     // Each signal has its own zero tail. The implicit and explicit forms
     // must agree after folding. The STFTs exercise both optional arguments.
     let graph = model(

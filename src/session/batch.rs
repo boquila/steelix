@@ -36,7 +36,7 @@ pub(crate) fn independent(plan: &mut Plan, batch: usize) -> Result<()> {
         let x = stride(step.src[0]);
         let shared = step.src[1..].iter().all(|&id| stride(id) == 0);
         ensure!(
-            x != 0 || matches!(step.op, Op::Binary { .. }),
+            x != 0 || matches!(step.op, Op::Binary { .. } | Op::Where { .. }),
             "constant input"
         );
         match &mut step.op {
@@ -48,6 +48,7 @@ pub(crate) fn independent(plan: &mut Plan, batch: usize) -> Result<()> {
             Op::MaxPool { input, output, .. }
             | Op::DepthTranspose { input, output }
             | Op::Upsample { input, output }
+            | Op::UpsampleAligned { input, output }
                 if shared =>
             {
                 input[0] *= batch;
@@ -70,6 +71,18 @@ pub(crate) fn independent(plan: &mut Plan, batch: usize) -> Result<()> {
                 shape.insert(0, batch);
                 strides.insert(0, x);
             }
+            Op::Where { shape, strides } if shape.first() == Some(&1) => {
+                shape[0] = batch;
+                for (s, &id) in strides.iter_mut().zip(&step.src) {
+                    s[0] = stride(id);
+                }
+            }
+            Op::Where { shape, strides } if shape.len() < 8 => {
+                shape.insert(0, batch);
+                for (s, &id) in strides.iter_mut().zip(&step.src) {
+                    s.insert(0, stride(id));
+                }
+            }
             Op::Binary { shape, a, b, .. } if shape.first() == Some(&1) => {
                 shape[0] = batch;
                 a[0] = x;
@@ -89,7 +102,7 @@ pub(crate) fn independent(plan: &mut Plan, batch: usize) -> Result<()> {
             }
             Op::MatMul { .. } if !shared => {}
             Op::LayerNorm { .. } | Op::Gather { .. } if shared => {}
-            Op::GatherElements { .. } if !shared => {}
+            Op::GatherElements { .. } | Op::GridSample { .. } if !shared => {}
             // One index vector per sample. Keep indices relative to the
             // singleton lookup table, even when the exporter flattened it.
             Op::Gather {

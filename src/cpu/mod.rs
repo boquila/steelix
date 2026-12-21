@@ -877,13 +877,15 @@ pub(crate) fn execute<'a>(op: &Op, src: impl Fn(usize) -> &'a [f32], dst: &mut [
             [x, src(1), src(2), src(3)],
             dst,
         ),
-        Op::Reduce { .. }
+        Op::GridSample { .. }
+        | Op::Reduce { .. }
         | Op::LayerNorm { .. }
         | Op::Gather { .. }
         | Op::GatherElements { .. }
         | Op::TopK { .. }
         | Op::Remap { .. }
         | Op::Upsample { .. }
+        | Op::UpsampleAligned { .. }
         | Op::DepthTranspose { .. }
         | Op::Frames { .. }
         | Op::Fourier { .. }
@@ -903,6 +905,22 @@ pub(crate) fn execute<'a>(op: &Op, src: impl Fn(usize) -> &'a [f32], dst: &mut [
                 .with_min_len(16384)
                 .zip(x)
                 .for_each(|(o, &v)| *o = activate(a, v));
+        }
+        Op::Where {
+            ref shape,
+            ref strides,
+        } => {
+            let (yes, no) = (src(1), src(2));
+            dst.par_iter_mut()
+                .with_min_len(4096)
+                .enumerate()
+                .for_each(|(i, v)| {
+                    *v = if x[index(i, shape, &strides[0])] != 0. {
+                        yes[index(i, shape, &strides[1])]
+                    } else {
+                        no[index(i, shape, &strides[2])]
+                    }
+                });
         }
         Op::Binary {
             kind,
@@ -927,6 +945,8 @@ pub(crate) fn execute<'a>(op: &Op, src: impl Fn(usize) -> &'a [f32], dst: &mut [
                 }
                 Binary::GreaterEqual => (v >= w) as u8 as f32,
                 Binary::Equal => (v == w) as u8 as f32,
+                Binary::And => (v != 0. && w != 0.) as u8 as f32,
+                Binary::Xor => ((v != 0.) ^ (w != 0.)) as u8 as f32,
                 Binary::Mod => v - w * (v / w).floor(),
                 Binary::Fmod => v % w,
                 Binary::Greater => (v > w) as u8 as f32,
