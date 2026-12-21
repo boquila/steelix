@@ -348,6 +348,7 @@ fn operators_require_exact_source_counts_and_complete_spans() {
         check(
             Op::Attention64 {
                 tokens: 128,
+                queries: 128,
                 scale: 1.,
             },
             8192,

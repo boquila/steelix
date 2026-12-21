@@ -923,8 +923,9 @@ pub(super) unsafe fn shared_kv(
 // K is already [64, tokens]. Keep only eight rows of scores and probabilities
 // per worker. The two products and softmax use the same order as separate ops.
 #[target_feature(enable = "avx512f")]
-pub(super) fn attention64(
+pub(super) fn attention64<const R: usize>(
     tokens: usize,
+    count: usize,
     q: &[f32],
     k: &[f32],
     v: &[f32],
@@ -933,8 +934,11 @@ pub(super) fn attention64(
 ) {
     assert!((128..=320).contains(&tokens));
     let stride = tokens * 64;
-    assert!(dst.len().is_multiple_of(stride) && [q, k, v].iter().all(|x| x.len() >= dst.len()));
-    dst.par_chunks_exact_mut(stride)
+    let output = count * 64;
+    assert!((1..=8).contains(&R) && count >= R && dst.len().is_multiple_of(output));
+    let total = dst.len() / output * stride;
+    assert!(q.len() >= dst.len() && k.len() >= total && v.len() >= total);
+    dst.par_chunks_exact_mut(output)
         .enumerate()
         .for_each(|(head, out)| {
             let start = head * stride;
@@ -942,18 +946,18 @@ pub(super) fn attention64(
             let vals = &v[start..start + stride];
             let mut raw = [0.; 8 * 320];
             let mut scores = [0.; 8 * 320];
-            for row in (0..tokens).step_by(8) {
+            for row in (0..count).step_by(R) {
                 // Only this worker owns the head. Overlap the last tile
                 // with its predecessor to keep every load within the head.
-                let offset = row.min(tokens - 8) * 64;
-                let queries = &q[start + offset..][..8 * 64];
-                let raw = &mut raw[..8 * tokens];
-                // SAFETY: each tile has eight whole rows. Single vectors
+                let offset = row.min(count - R) * 64;
+                let queries = &q[head * output + offset..][..R * 64];
+                let raw = &mut raw[..R * tokens];
+                // SAFETY: each tile has R whole rows. Single vectors
                 // mask the key tail. Values have 64 columns, two full pairs.
                 unsafe {
                     let full = tokens / 32 * 32;
-                    product_columns::<8, 2>(64, tokens, 0..full, queries, keys, raw);
-                    product_columns::<8, 1>(64, tokens, full..tokens, queries, keys, raw);
+                    product_columns::<R, 2>(64, tokens, 0..full, queries, keys, raw);
+                    product_columns::<R, 1>(64, tokens, full..tokens, queries, keys, raw);
                     if scale != 1. {
                         for x in raw.iter_mut() {
                             *x *= scale;
@@ -965,7 +969,7 @@ pub(super) fn attention64(
                     {
                         softmax_row::<false>(tokens, input, output);
                     }
-                    product::<8, 2>(tokens, 64, &scores, vals, &mut out[offset..][..8 * 64]);
+                    product::<R, 2>(tokens, 64, &scores, vals, &mut out[offset..][..R * 64]);
                 }
             }
         });

@@ -919,9 +919,19 @@ pub(crate) fn execute<'a>(op: &Op, src: impl Fn(usize) -> &'a [f32], dst: &mut [
             });
         }
         #[cfg(target_arch = "x86_64")]
-        Op::Attention64 { tokens, scale } => {
+        Op::Attention64 {
+            tokens,
+            queries,
+            scale,
+        } => {
             // SAFETY: CPU compilation selects this only on AVX-512 hosts.
-            unsafe { simd::attention64(tokens, x, src(1), src(2), scale, dst) }
+            unsafe {
+                if queries < 8 {
+                    simd::attention64::<1>(tokens, queries, x, src(1), src(2), scale, dst)
+                } else {
+                    simd::attention64::<8>(tokens, queries, x, src(1), src(2), scale, dst)
+                }
+            }
         }
         #[cfg(all(feature = "wgpu", not(target_arch = "x86_64")))]
         Op::Attention64 { .. } => unreachable!("only the WGPU backend fuses Attention64"),

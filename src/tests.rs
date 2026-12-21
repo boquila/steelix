@@ -1107,7 +1107,11 @@ fn attention64_respects_scales_and_observed_scores() {
         let (mut plan, _, _) = crate::import::load_batch(graph.as_slice(), None, None).unwrap();
         crate::backend::attention::fuse(&mut plan);
         let found = plan.steps.iter().find_map(|s| match s.op {
-            Op::Attention64 { tokens, scale } if tokens == t => Some(scale),
+            Op::Attention64 {
+                tokens,
+                queries,
+                scale,
+            } if tokens == t && queries == t => Some(scale),
             _ => None,
         });
         assert_eq!(found, expected);

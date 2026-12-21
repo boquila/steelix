@@ -389,8 +389,13 @@ impl Step {
                     && need(&[n, period, period])
             }
             #[cfg(any(target_arch = "x86_64", feature = "wgpu"))]
-            Attention64 { tokens, .. } => {
-                (128..=320).contains(&tokens) && n.is_multiple_of(tokens * 64) && need(&[n, n, n])
+            Attention64 {
+                tokens, queries, ..
+            } => {
+                let kv = rows(queries.checked_mul(64)?)?
+                    .checked_mul(tokens)?
+                    .checked_mul(64)?;
+                (128..=320).contains(&tokens) && (1..=320).contains(&queries) && need(&[n, kv, kv])
             }
             #[cfg(any(target_arch = "x86_64", feature = "wgpu"))]
             Attention32 { tokens } => {

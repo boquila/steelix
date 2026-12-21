@@ -272,6 +272,7 @@ pub enum Op {
     #[non_exhaustive]
     Attention64 {
         tokens: usize,
+        queries: usize,
         scale: f32,
     },
     /// Attention with 32 channels per head, producing transposed values.

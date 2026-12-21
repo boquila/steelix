@@ -1,5 +1,5 @@
 //! One workgroup evaluates a tile of queries without materializing either
-//! square matrix. K arrives transposed, so adjacent lanes read adjacent keys.
+//! score matrix. K arrives transposed, so adjacent lanes read adjacent keys.
 
 use std::fmt::Write;
 
@@ -8,10 +8,10 @@ const ROWS: usize = PACKS * 4;
 
 // The supported range spans 2..=5 keys per lane. At most 12 KiB of
 // workgroup memory: 8 rows of 320 probabilities plus 8 x 64 partials.
-pub(super) fn shader(t: usize, scale: f32, len: usize) -> (String, [u32; 2]) {
+pub(super) fn shader(t: usize, queries: usize, scale: f32, len: usize) -> (String, [u32; 2]) {
     let columns = t.div_ceil(64);
-    let blocks = t.div_ceil(ROWS);
-    let groups = len / 64 / t * blocks;
+    let blocks = queries.div_ceil(ROWS);
+    let groups = len / 64 / queries * blocks;
     let gx = groups.min(65535);
     let mut code = format!(
         "
@@ -26,6 +26,7 @@ pub(super) fn shader(t: usize, scale: f32, len: usize) -> (String, [u32; 2]) {
         let tile = g.x+g.y*{gx}u;
         if(tile>={groups}u){{return;}}
         let base=tile/{blocks}u*{t}u;
+        let qb=tile/{blocks}u*{queries}u;
         let row=tile%{blocks}u*{ROWS}u;
         let factor=vec4<f32>(bitcast<f32>({}u));",
         PACKS * 64,
@@ -41,7 +42,11 @@ pub(super) fn shader(t: usize, scale: f32, len: usize) -> (String, [u32; 2]) {
     }
     code.push_str("for(var p=0u;p<16u;p++){");
     for r in 0..ROWS {
-        write!(code, "let q{r}=query[(base+min(row+{r}u,{t}u-1u))*16u+p];").unwrap();
+        write!(
+            code,
+            "let q{r}=query[(qb+min(row+{r}u,{queries}u-1u))*16u+p];"
+        )
+        .unwrap();
     }
     for j in 0..4 {
         for r in 0..PACKS {
@@ -124,7 +129,7 @@ pub(super) fn shader(t: usize, scale: f32, len: usize) -> (String, [u32; 2]) {
     for r in 0..ROWS {
         write!(
             code,
-            "if(row+{r}u<{t}u){{dst[(base+row+{r}u)*64u+lane]=v{}[{}];}}",
+            "if(row+{r}u<{queries}u){{dst[(qb+row+{r}u)*64u+lane]=v{}[{}];}}",
             r / 4,
             r % 4
         )

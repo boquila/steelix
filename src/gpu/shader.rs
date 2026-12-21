@@ -160,8 +160,13 @@ fn standard(s: &Step) -> Program {
     if let Op::Attention32 { tokens } = s.op {
         return cleared(attention32::shader(tokens, s.len));
     }
-    if let Op::Attention64 { tokens, scale } = s.op {
-        return cleared(super::attention::shader(tokens, scale, s.len));
+    if let Op::Attention64 {
+        tokens,
+        queries,
+        scale,
+    } = s.op
+    {
+        return cleared(super::attention::shader(tokens, queries, scale, s.len));
     }
     if let Op::MatMul { m, k, n } = s.op
         && m < 64

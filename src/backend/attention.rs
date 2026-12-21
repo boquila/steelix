@@ -1,5 +1,9 @@
 //! Fuse softmax((Q @ K-transposed) * scale) @ V before temporary slots alias.
 use super::{Binary, Op, Plan, Step};
+mod query;
+pub(super) use query::select as select_queries;
+#[cfg(test)]
+mod tests;
 
 pub(crate) fn fuse(plan: &mut Plan) {
     if !plan.steps.iter().any(|s| {
@@ -18,17 +22,28 @@ pub(crate) fn fuse(plan: &mut Plan) {
     let mut skip = vec![false; plan.steps.len()];
     for i in 0..plan.steps.len() {
         let out = &plan.steps[i];
-        let Op::MatMul { m: t, k, n: 64 } = out.op else {
+        let Op::MatMul {
+            m: queries,
+            k: t,
+            n: 64,
+        } = out.op
+        else {
             continue;
         };
-        if !(128..=320).contains(&t) || k != t {
+        if !(128..=320).contains(&t)
+            || !(1..=320).contains(&queries)
+            || !out.len.is_multiple_of(64 * queries)
+        {
             continue;
         }
-        let heads = out.len / (64 * t);
+        let heads = out.len / (64 * queries);
+        let Some(scores_len) = heads.checked_mul(queries * t).filter(|&n| n > 0) else {
+            continue;
+        };
         let source = |step: usize| {
             let id = plan.steps[step].src[0];
             let j = producer[id]?;
-            (j < step && uses[id] == 1 && plan.steps[j].len == heads * t * t).then_some(j)
+            (j < step && uses[id] == 1 && plan.steps[j].len == scores_len).then_some(j)
         };
         let Some(norm) = source(i) else { continue };
         if !matches!(plan.steps[norm].op, Op::Softmax { axis, inner: 1 } if axis == t) {
@@ -48,13 +63,7 @@ pub(crate) fn fuse(plan: &mut Plan) {
             let Some([factor]) = plan.slots[score.src[1]].initial.as_deref() else {
                 continue;
             };
-            if !factor.is_finite()
-                || b.iter().any(|&v| v != 0)
-                || shape
-                    .iter()
-                    .zip(a)
-                    .any(|(&n, &stride)| n > 1 && stride == 0)
-            {
+            if !factor.is_finite() || b.iter().any(|&v| v != 0) || !contiguous(shape, a, 1) {
                 continue;
             }
             let Some(dots) = source(scores) else { continue };
@@ -63,15 +72,24 @@ pub(crate) fn fuse(plan: &mut Plan) {
             (scores, 1.)
         };
         let qk = &plan.steps[dots];
-        if !matches!(qk.op, Op::MatMul { m, k: 64, n } if m == t && n == t) {
+        if !matches!(qk.op, Op::MatMul { m, k: 64, n } if m == queries && n == t) {
             continue;
         }
         let src = vec![qk.src[0], qk.src[1], out.src[1]];
-        if src.iter().any(|&id| plan.slots[id].size != out.len) {
+        let Some(kv) = heads.checked_mul(t * 64) else {
+            continue;
+        };
+        if plan.slots[src[0]].size != out.len
+            || src[1..].iter().any(|&id| plan.slots[id].size != kv)
+        {
             continue;
         }
         plan.steps[i] = Step {
-            op: Op::Attention64 { tokens: t, scale },
+            op: Op::Attention64 {
+                tokens: t,
+                queries,
+                scale,
+            },
             src,
             dst: out.dst,
             len: out.len,
