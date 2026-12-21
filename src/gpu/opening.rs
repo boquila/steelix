@@ -64,3 +64,14 @@ fn failed_device_setup_is_not_repeated_for_smaller_batches() {
     let retry = pending.take().err().unwrap();
     assert_eq!(retry.to_string(), "WGPU device setup already failed");
 }
+
+#[test]
+fn dropping_setup_joins_the_worker() {
+    let (done, completed) = std::sync::mpsc::channel();
+    let job = std::thread::spawn(move || {
+        done.send(()).unwrap();
+        anyhow::bail!("import cancelled")
+    });
+    drop(Opening(Cell::new(Setup::Pending(job))));
+    completed.try_recv().unwrap();
+}
