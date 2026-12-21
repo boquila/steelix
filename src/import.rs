@@ -103,6 +103,73 @@ fn dims(s: &[i64]) -> Result<Dims> {
 fn four(s: &[usize]) -> Result<[usize; 4]> {
     Ok(s.try_into()?)
 }
+// Convert ONNX filters to contiguous output channels. Wide input rows
+// can evict each other from cache before the next tap is read. Transpose
+// those filters one cache line of outputs at a time.
+fn pack_filter(weights: &[f32], ic: usize, oc: usize, taps: usize, transposed: bool) -> Vec<f32> {
+    let mut packed = vec![0.; weights.len()];
+    if transposed {
+        for (src, dst) in weights
+            .chunks_exact(oc * taps)
+            .zip(packed.chunks_exact_mut(oc * taps))
+        {
+            for q in 0..taps {
+                for o in 0..oc {
+                    dst[q * oc + o] = src[o * taps + q];
+                }
+            }
+        }
+        return packed;
+    }
+    let stride = ic * taps;
+    let block = if stride.is_multiple_of(32) || stride >= 2048 {
+        16
+    } else {
+        oc
+    };
+    for first in (0..oc).step_by(block) {
+        let channels = &weights[first * stride..oc.min(first + block) * stride];
+        for q in 0..taps {
+            for i in 0..ic {
+                let start = (q * ic + i) * oc + first;
+                for (value, row) in packed[start..]
+                    .iter_mut()
+                    .zip(channels.chunks_exact(stride))
+                {
+                    *value = row[i * taps + q];
+                }
+            }
+        }
+    }
+    packed
+}
+
+#[test]
+fn filters_keep_taps_and_partial_panels_in_channel_order() {
+    for (ic, oc, taps) in [
+        (1, 3, 7),
+        (33, 23, 1),
+        (32, 47, 9),
+        (64, 19, 4),
+        (1, 4, 1),
+        (3, 21, 256),
+    ] {
+        let weights: Vec<_> = (0..ic * oc * taps).map(|i| i as f32).collect();
+        for transposed in [false, true] {
+            let got = pack_filter(&weights, ic, oc, taps, transposed);
+            for (j, &value) in got.iter().enumerate() {
+                let (outer, o) = (j / oc, j % oc);
+                let idx = if transposed {
+                    (outer / taps * oc + o) * taps + outer % taps
+                } else {
+                    (o * ic + outer % ic) * taps + outer / ic
+                };
+                assert_eq!(weights[idx], value);
+            }
+        }
+    }
+}
+
 fn channels_last(s: &[usize]) -> Result<[usize; 4]> {
     let [b, c, h, w] = four(s)?;
     Ok([b, h, w, c])
@@ -1438,6 +1505,7 @@ impl Builder {
         } else {
             let wt = self.get(n.arg(1)?)?;
             let [co, ci, kh, kw] = four(&wt.shape)?;
+            ensure!(co > 0 && ci > 0, "empty convolution filter");
             ensure!(
                 n.list("kernel_shape", &[kh as i64, kw as i64]) == [kh as i64, kw as i64],
                 "weight shape mismatch"
@@ -1574,20 +1642,7 @@ impl Builder {
             return Ok(d);
         }
         let ic = c / groups;
-        let mut packed = vec![0.; weights.len()];
-        for q in 0..kh * kw {
-            for i in 0..ic {
-                for o in 0..oc {
-                    let dst = if trans {
-                        (i * kh * kw + q) * oc + o
-                    } else {
-                        (q * ic + i) * oc + o
-                    };
-                    let src = if trans { i * oc + o } else { o * ic + i };
-                    packed[dst] = weights[src * kh * kw + q];
-                }
-            }
-        }
+        let packed = pack_filter(weights, ic, oc, kh * kw, trans);
         let w_id = self.repack(weight, packed);
         let b_id = self.buffer(if trans { bias.repeat(kh * kw) } else { bias });
         let activation = if fuse {

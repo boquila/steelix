@@ -375,6 +375,19 @@ fn residual_relu_with_shared_input_and_partial_panels() {
 }
 
 #[test]
+fn empty_filter_channels_are_rejected_before_packing() {
+    for (op, dims) in [("Conv", [0, 3, 1, 1]), ("ConvTranspose", [3, 0, 1, 1])] {
+        let bytes = model(
+            &[1, 3, 2, 2],
+            vec![node(op, &["x", "w"], &["out"])],
+            vec![floats("w", &dims, &[])],
+            &["out"],
+        );
+        assert!(Session::builder().commit_from_memory(&bytes).is_err());
+    }
+}
+
+#[test]
 fn convolution_padding_tail_and_fusion() {
     run_convolution(Cpu::default);
 }
@@ -1424,6 +1437,155 @@ fn scalar_math_on_folded_filters_keeps_onnx_order() {
     assert_eq!(session.run(inputs![x]).unwrap()[0].as_slice(), [2.]);
 }
 
+fn run_scaled_swish(backend: impl Backend + 'static) {
+    use crate::backend::{Activation, Map, Op};
+    let graph = |outputs: &[&str]| {
+        let mut conv = node("Conv", &["x", "weights"], &["linear"]);
+        conv.attrs.push(Attr {
+            name: "group".into(),
+            i: 8,
+            ..Default::default()
+        });
+        let mut sigmoid = node("HardSigmoid", &["shifted"], &["h"]);
+        sigmoid.attrs.push(Attr {
+            name: "alpha".into(),
+            f: 1. / 6.,
+            ..Default::default()
+        });
+        model(
+            &[2, 8, 2, 7],
+            vec![
+                conv,
+                node("HardSwish", &["linear"], &["first"]),
+                node("Mul", &["a", "first"], &["scaled"]),
+                node("Add", &["scaled", "b"], &["shifted"]),
+                sigmoid,
+                node("Mul", &["h", "shifted"], &["gate"]),
+                node("Mul", &["gate", "c"], &["gain"]),
+                node("Add", &["d", "gain"], &["out"]),
+            ],
+            vec![
+                floats("weights", &[8, 1, 1, 1], &[1.; 8]),
+                floats("a", &[], &[-1.3]),
+                floats("b", &[1], &[0.25]),
+                floats("c", &[1, 1, 1, 1], &[-0.4]),
+                floats("d", &[], &[0.13]),
+            ],
+            outputs,
+        )
+    };
+    for extra in [
+        None,
+        Some("scaled"),
+        Some("shifted"),
+        Some("h"),
+        Some("gate"),
+        Some("gain"),
+    ] {
+        let mut outputs = vec!["out"];
+        outputs.extend(extra);
+        let bytes = graph(&outputs);
+        let (mut plan, _, _) = crate::import::load_batch(bytes.as_slice(), None, None).unwrap();
+        crate::cpu::fuse_scales(&mut plan);
+        assert!(
+            plan.steps.iter().any(
+                |s| matches!(s.op,Op::Conv(c) if matches!(c.activation, Activation::HardSwish))
+            )
+        );
+        assert_eq!(
+            plan.steps
+                .iter()
+                .any(|s| matches!(s.op, Op::Map(Map::AffineHardSwish(_)))),
+            extra.is_none()
+        );
+    }
+    let mut session = Session::builder()
+        .with_backend(backend)
+        .commit_from_memory(&graph(&["out"]))
+        .unwrap();
+    let swish = |v: f32| v * (v * (1. / 6.) + 0.5).clamp(0., 1.);
+    for sign in [1., -1.] {
+        let input = std::array::from_fn::<_, 224, _>(|i| sign * (i as f32 / 17. - 6.));
+        let out = session
+            .run(inputs![
+                TensorRef::from_slice([2, 8, 2, 7], &input).unwrap()
+            ])
+            .unwrap();
+        for (&y, x) in out[0].as_slice().iter().zip(input) {
+            let expected = swish(swish(x) * -1.3 + 0.25) * -0.4 + 0.13;
+            assert!((y - expected).abs() < 2e-6, "{y} != {expected}");
+        }
+    }
+}
+
+// Rounding 4097 * 4097 before adding -16785408 gives zero. Contracting
+// across these two ONNX operations would produce one instead.
+fn run_swish_cancellation(backend: impl Backend + 'static) {
+    use crate::backend::{Activation, Op};
+    let mut conv = node("Conv", &["x", "weights"], &["v"]);
+    conv.attrs.extend([
+        Attr {
+            name: "group".into(),
+            i: 16,
+            ..Default::default()
+        },
+        Attr {
+            name: "pads".into(),
+            ints: vec![1; 4],
+            ..Default::default()
+        },
+    ]);
+    let mut sigmoid = node("HardSigmoid", &["v"], &["h"]);
+    sigmoid.attrs.push(Attr {
+        name: "alpha".into(),
+        f: 1. / 6.,
+        ..Default::default()
+    });
+    let bytes = model(
+        &[1, 16, 64, 129],
+        vec![
+            conv,
+            sigmoid,
+            node("Mul", &["v", "h"], &["first"]),
+            node("Mul", &["first", "a"], &["scaled"]),
+            node("Add", &["scaled", "b"], &["shifted"]),
+            node("HardSwish", &["shifted"], &["gate"]),
+            node("Mul", &["gate", "c"], &["gain"]),
+            node("Add", &["gain", "d"], &["out"]),
+        ],
+        vec![
+            floats(
+                "weights",
+                &[16, 1, 3, 3],
+                &[0., 0., 0., 0., 1., 0., 0., 0., 0.].repeat(16),
+            ),
+            floats("a", &[], &[4097.]),
+            floats("b", &[], &[-16785408.]),
+            floats("c", &[], &[1.]),
+            floats("d", &[], &[0.]),
+        ],
+        &["first", "out"],
+    );
+    let (plan, _, _) = crate::import::load_batch(bytes.as_slice(), None, None).unwrap();
+    assert!(
+        plan.steps
+            .iter()
+            .any(|s| matches!(s.op, Op::Conv(c) if matches!(c.activation, Activation::HardSwish)))
+    );
+    let mut session = Session::builder()
+        .with_backend(backend)
+        .commit_from_memory(&bytes)
+        .unwrap();
+    let x = vec![4097.; 16 * 64 * 129];
+    let outputs = session
+        .run(inputs![
+            TensorRef::from_slice([1, 16, 64, 129], &x).unwrap()
+        ])
+        .unwrap();
+    assert!(outputs[0].as_slice().iter().all(|&v| v == 4097.));
+    assert!(outputs[1].as_slice().iter().all(|&v| v == 0.));
+}
+
 fn run_image_activations(backend: impl Backend + 'static) {
     use crate::backend::{Map, Op};
     let mut sigmoid = node("HardSigmoid", &["v"], &["h"]);
@@ -1491,6 +1653,8 @@ fn run_image_activations(backend: impl Backend + 'static) {
 #[test]
 fn image_activations_on_cpu() {
     run_image_activations(Cpu::default());
+    run_scaled_swish(Cpu::default());
+    run_swish_cancellation(Cpu::default());
 }
 
 #[cfg(feature = "wgpu")]
@@ -1498,6 +1662,8 @@ fn image_activations_on_cpu() {
 #[ignore = "requires a WGPU adapter"]
 fn image_activations_on_wgpu() {
     run_image_activations(crate::gpu::Wgpu);
+    run_scaled_swish(crate::gpu::Wgpu);
+    run_swish_cancellation(crate::gpu::Wgpu);
 }
 
 #[test]

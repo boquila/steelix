@@ -445,6 +445,7 @@ fn standard(s: &Step, skip_padding: bool, target: Target<'_>) -> Program {
             Activation::Relu => "dst[i]=max(0.0,a[i]);",
             Activation::Silu => "dst[i]=a[i]/(1.0+exp(-a[i]));",
             Activation::Identity => "dst[i]=a[i];",
+            Activation::HardSwish => "dst[i]=a[i]*clamp(a[i]*(1.0/6.0)+0.5,0.0,1.0);",
         }
         .into(),
         Op::Where {
@@ -739,6 +740,11 @@ pub(super) fn activate(code: &mut String, var: &str, ty: &str, kind: Activation)
         Activation::Relu => write!(code, "{var}=max({ty}(0.0),{var});").unwrap(),
         Activation::Sigmoid => write!(code, "{var}={ty}(1.0)/({ty}(1.0)+exp(-{var}));").unwrap(),
         Activation::Silu => write!(code, "{var}={var}/(1.0+exp(-{var}));").unwrap(),
+        Activation::HardSwish => write!(
+            code,
+            "{var}={var}*clamp({var}*(1.0/6.0)+{ty}(0.5),{ty}(0.0),{ty}(1.0));"
+        )
+        .unwrap(),
     }
 }
 
@@ -766,7 +772,10 @@ fn conv(c: Conv, types: &mut [&str], count: &mut usize, skip_padding: bool) -> S
         && c.stride == [1, 1]
         && c.pad == [kh / 2, kw / 2]
         && c.input == c.output
-        && matches!(c.activation, Activation::Identity | Activation::Silu)
+        && matches!(
+            c.activation,
+            Activation::Identity | Activation::Silu | Activation::HardSwish
+        )
     {
         types[0] = "vec4<f32>";
         return depthwise(c, count);
@@ -950,9 +959,7 @@ fn depthwise(c: Conv, count: &mut usize) -> String {
         if !w.is_multiple_of(TILE) {
             write!(body, "if(x+{p}u<{w}u){{").unwrap();
         }
-        if matches!(c.activation, Activation::Silu) {
-            write!(body, "z{p}=z{p}/(1.0+exp(-z{p}));").unwrap();
-        }
+        activate(&mut body, &format!("z{p}"), "vec4<f32>", c.activation);
         write!(body, "dst[(row*{w}u+x+{p}u)*{channels}u+j]=z{p};").unwrap();
         if !w.is_multiple_of(TILE) {
             body.push('}');

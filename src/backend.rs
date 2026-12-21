@@ -106,6 +106,7 @@ pub struct Step {
 pub enum Activation {
     Identity,
     Silu,
+    HardSwish,
     Sigmoid,
     Relu,
 }
@@ -151,6 +152,8 @@ pub enum Map {
     Clip(f32, f32),
     HardSigmoid(f32, f32),
     HardSwish,
+    /// HardSwish between two scalar affine transforms.
+    AffineHardSwish([f32; 4]),
 }
 #[derive(Debug, Clone, Copy)]
 pub enum Reduction {

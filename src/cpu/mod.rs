@@ -8,6 +8,8 @@ mod gate;
 mod heads;
 mod memory;
 mod ops;
+#[cfg(test)]
+pub(crate) use ops::fuse_scales;
 mod pipeline;
 #[cfg(windows)]
 mod placement;
@@ -226,6 +228,7 @@ fn packed_projection(
 
 impl Backend for Cpu {
     fn compile_imported(&self, mut plan: ImportedPlan) -> Result<Box<dyn Executable>> {
+        ops::fuse_scales(&mut plan.0);
         #[cfg(target_arch = "x86_64")]
         if is_x86_feature_detected!("avx512f") {
             attention::fuse_transposed(&mut plan.0);
@@ -843,6 +846,7 @@ fn activate(a: Activation, v: f32) -> f32 {
         Activation::Identity => v,
         Activation::Sigmoid => 1. / (1. + (-v).exp()),
         Activation::Silu => v / (1. + (-v).exp()),
+        Activation::HardSwish => v * (v * (1. / 6.) + 0.5).clamp(0., 1.),
         Activation::Relu => v.max(0.),
     }
 }
@@ -1188,7 +1192,7 @@ pub(crate) fn execute<'a>(op: &Op, src: impl Fn(usize) -> &'a [f32], dst: &mut [
         Op::MatMul { m, k, n } => {
             let y = src(1);
             #[cfg(target_arch = "x86_64")]
-            if is_x86_feature_detected!("avx512f") && n >= 16 {
+            if is_x86_feature_detected!("avx512f") && (n >= 16 || n > 0 && k >= 64) {
                 // SAFETY: CPU capability checked above. The kernel checks all buffer lengths.
                 unsafe { simd::matmul(m, k, n, x, y, dst) };
                 return;

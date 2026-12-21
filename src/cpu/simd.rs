@@ -22,6 +22,7 @@ fn finish(x: __m512, act: Activation) -> __m512 {
         Activation::Identity => return x,
         Activation::Relu => return _mm512_max_ps(x, _mm512_setzero_ps()),
         Activation::Silu => x,
+        Activation::HardSwish => return hard_swish(x),
         Activation::Sigmoid => _mm512_set1_ps(1.),
     };
     let v = _mm512_sub_ps(_mm512_setzero_ps(), x);
@@ -476,7 +477,7 @@ unsafe fn depthwise(c: Conv, x: &[f32], w: &[f32], bias: &[f32], out: &mut [f32]
 
 #[target_feature(enable = "avx512f")]
 pub(super) fn matmul(m: usize, k: usize, n: usize, x: &[f32], y: &[f32], dst: &mut [f32]) {
-    assert!(m > 0 && k > 0 && n >= 16);
+    assert!(m > 0 && k > 0 && n > 0);
     let rows = dst.len() / n;
     assert!(
         dst.len().is_multiple_of(n)
@@ -487,6 +488,26 @@ pub(super) fn matmul(m: usize, k: usize, n: usize, x: &[f32], y: &[f32], dst: &m
                 .and_then(|v| v.checked_mul(n))
                 .is_some_and(|len| y.len() >= len)
     );
+    if n < 16 {
+        let mask = ((1u32 << n) - 1) as u16;
+        dst.par_chunks_exact_mut(n)
+            .enumerate()
+            .for_each(|(i, row)| {
+                let weights = &y[i / m * k * n..];
+                // SAFETY: the checks above cover k inputs and k complete
+                // rows of n weights. The mask selects those n lanes only.
+                unsafe {
+                    let mut acc = _mm512_setzero_ps();
+                    for (j, &v) in x[i * k..][..k].iter().enumerate() {
+                        let w = _mm512_maskz_loadu_ps(mask, weights.as_ptr().add(j * n));
+                        // Narrow products previously used separate rounding.
+                        acc = _mm512_add_ps(acc, _mm512_mul_ps(_mm512_set1_ps(v), w));
+                    }
+                    _mm512_mask_storeu_ps(row.as_mut_ptr(), mask, acc);
+                }
+            });
+        return;
+    }
     let tile = 8;
     dst.par_chunks_mut(n.checked_mul(tile).unwrap())
         .enumerate()
@@ -843,13 +864,23 @@ pub(super) fn map_rows<const BIASED: bool>(kind: Map, x: &[f32], bias: &[f32], d
 
 #[inline]
 #[target_feature(enable = "avx512f")]
+fn hard_swish(v: __m512) -> __m512 {
+    let f = _mm512_set1_ps;
+    let gate = _mm512_add_ps(_mm512_mul_ps(v, f(1. / 6.)), f(0.5));
+    _mm512_mul_ps(v, _mm512_max_ps(f(0.), _mm512_min_ps(f(1.), gate)))
+}
+
+#[inline]
+#[target_feature(enable = "avx512f")]
 fn map_vector(kind: Map, v: __m512) -> __m512 {
     let f = _mm512_set1_ps;
     if matches!(kind, Map::Exp) {
         exp(v)
     } else if matches!(kind, Map::HardSwish) {
-        let gate = _mm512_add_ps(_mm512_mul_ps(v, f(1. / 6.)), f(0.5));
-        _mm512_mul_ps(v, _mm512_max_ps(f(0.), _mm512_min_ps(f(1.), gate)))
+        hard_swish(v)
+    } else if let Map::AffineHardSwish([a, b, c, d]) = kind {
+        let u = _mm512_add_ps(_mm512_mul_ps(v, f(a)), f(b));
+        _mm512_add_ps(_mm512_mul_ps(hard_swish(u), f(c)), f(d))
     } else if matches!(kind, Map::TanhGelu) {
         // (1 + tanh(a))/2 = sigmoid(2a).
         let cubic = _mm512_mul_ps(_mm512_mul_ps(v, v), v);
@@ -1372,6 +1403,35 @@ fn narrow_panels_match_pixel_tiles_at_edges_and_batch_tails() {
             assert!(out[0].is_nan() && out[n + 1].is_nan());
             for (i, (a, e)) in out[1..=n].iter().zip(expected).enumerate() {
                 assert_eq!(a.to_bits(), e.to_bits(), "index {i} of {:?}", c.output);
+            }
+        }
+    }
+}
+
+#[test]
+fn narrow_products_mask_the_last_column_and_preserve_batch_boundaries() {
+    if !is_x86_feature_detected!("avx512f") {
+        return;
+    }
+    for (m, k, n) in [
+        (1, 65, 1),
+        (3, 77, 2),
+        (4, 95, 13),
+        (8, 129, 3),
+        (9, 64, 15),
+        (16, 72, 8),
+    ] {
+        let x: Vec<_> = (0..3 * m * k).map(|i| (i % 31) as f32 / 13. - 1.).collect();
+        let y: Vec<_> = (0..3 * k * n).map(|i| (i % 23) as f32 / 9. - 1.).collect();
+        let len = 3 * m * n;
+        let mut out = vec![991.; len + 2];
+        // SAFETY: feature detected, three complete batches with a sentinel at each end.
+        unsafe { matmul(m, k, n, &x, &y, &mut out[1..=len]) };
+        assert_eq!([out[0], out[len + 1]], [991.; 2]);
+        for i in 0..3 * m {
+            for j in 0..n {
+                let v = (0..k).fold(0., |s, t| s + x[i * k + t] * y[(i / m * k + t) * n + j]);
+                assert_eq!(out[1 + i * n + j].to_bits(), v.to_bits());
             }
         }
     }

@@ -1,5 +1,70 @@
 use super::*;
 
+// Apply this only on CPU, where multiplication and addition keep their
+// separate roundings. A WGSL driver may contract them across a large offset.
+pub(crate) fn fuse_scales(plan: &mut Plan) {
+    if !plan
+        .steps
+        .iter()
+        .any(|s| matches!(s.op, Op::Map(Map::HardSwish)))
+    {
+        return;
+    }
+    let uses = plan.uses();
+    let mut steps = Vec::with_capacity(plan.steps.len());
+    for step in std::mem::take(&mut plan.steps) {
+        if let Some(fused) = affine_swish(&steps, &step, &plan.slots, &uses) {
+            steps.truncate(steps.len() - 4);
+            steps.push(fused);
+        } else {
+            steps.push(step);
+        }
+    }
+    plan.steps = steps;
+}
+
+// Keep the scale and offset on either side of the activation separate.
+// Folding them into neighboring filters would change rounding at the clamp.
+fn affine_swish(previous: &[Step], end: &Step, slots: &[Slot], uses: &[usize]) -> Option<Step> {
+    let [.., scale, shift, swish, gain] = previous else {
+        return None;
+    };
+    if !matches!(swish.op, Op::Map(Map::HardSwish))
+        || ![scale, shift, swish, gain]
+            .iter()
+            .all(|s| uses[s.dst] == 1 && s.len == end.len)
+        || swish.src != [shift.dst]
+    {
+        return None;
+    }
+    let factor = |s: &Step, add: bool| {
+        let Op::Binary { kind, .. } = s.op else {
+            return None;
+        };
+        if !matches!((kind, add), (Binary::Mul, false) | (Binary::Add, true)) {
+            return None;
+        }
+        let &[a, b] = s.src.as_slice() else {
+            return None;
+        };
+        let (input, scalar) = if slots[a].size == 1 { (b, a) } else { (a, b) };
+        let &[value] = slots[scalar].initial.as_deref()? else {
+            return None;
+        };
+        (slots[input].size == end.len && value.is_finite()).then_some((input, value))
+    };
+    let (input, a) = factor(scale, false)?;
+    let (x, b) = factor(shift, true)?;
+    let (y, c) = factor(gain, false)?;
+    let (z, d) = factor(end, true)?;
+    (x == scale.dst && y == swish.dst && z == gain.dst).then(|| Step {
+        op: Op::Map(Map::AffineHardSwish([a, b, c, d])),
+        src: vec![input],
+        len: end.len,
+        dst: end.dst,
+    })
+}
+
 pub(super) fn execute<'a>(op: &Op, src: impl Fn(usize) -> &'a [f32], dst: &mut [f32]) {
     let x = src(0);
     match *op {
@@ -8,7 +73,13 @@ pub(super) fn execute<'a>(op: &Op, src: impl Fn(usize) -> &'a [f32], dst: &mut [
             if is_x86_feature_detected!("avx512f")
                 && matches!(
                     f,
-                    Map::Erf | Map::Gelu | Map::ErfGelu | Map::TanhGelu | Map::Exp | Map::HardSwish
+                    Map::Erf
+                        | Map::Gelu
+                        | Map::ErfGelu
+                        | Map::TanhGelu
+                        | Map::Exp
+                        | Map::HardSwish
+                        | Map::AffineHardSwish(_)
                 )
                 && dst.len().is_multiple_of(16)
             {
@@ -48,7 +119,10 @@ pub(super) fn execute<'a>(op: &Op, src: impl Fn(usize) -> &'a [f32], dst: &mut [
                         Map::Not => (v == 0.) as u8 as f32,
                         Map::Clip(lo, hi) => v.max(lo).min(hi),
                         Map::HardSigmoid(alpha, beta) => (v * alpha + beta).clamp(0., 1.),
-                        Map::HardSwish => v * (v * (1. / 6.) + 0.5).clamp(0., 1.),
+                        Map::HardSwish => activate(Activation::HardSwish, v),
+                        Map::AffineHardSwish([a, b, c, d]) => {
+                            activate(Activation::HardSwish, v * a + b) * c + d
+                        }
                     }
                 });
         }

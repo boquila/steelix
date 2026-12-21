@@ -138,10 +138,37 @@ fn erf_gelu(previous: &[Step], scale: &Step, slots: &[Slot], uses: &[usize]) -> 
     .then(|| div.src[0])
 }
 
+fn hard_swish(steps: &mut Vec<Step>, step: Step, uses: &mut [usize]) -> Step {
+    // HardSwish is x * HardSigmoid(x) only for this exact slope and bias.
+    if let Some(last) = steps.last_mut()
+        && let Op::Map(Map::HardSigmoid(alpha, 0.5)) = last.op
+        && alpha == 1. / 6.
+        && uses[last.dst] == 1
+        && last.len == step.len
+        && matches!(
+            step.op,
+            Op::Binary {
+                kind: Binary::Mul,
+                ..
+            }
+        )
+        && (step.src == [last.src[0], last.dst] || step.src == [last.dst, last.src[0]])
+    {
+        // The folded gate reads x once, allowing a private input scale
+        // to fuse as well. Other consumers and exposed graph outputs remain.
+        uses[last.src[0]] -= 1;
+        last.op = Op::Map(Map::HardSwish);
+        last.dst = step.dst;
+        return steps.pop().unwrap();
+    }
+    step
+}
+
 pub(super) fn fuse(plan: &mut Plan) {
-    let uses = plan.uses();
+    let mut uses = plan.uses();
     let mut steps = Vec::with_capacity(plan.steps.len());
     for step in std::mem::take(&mut plan.steps) {
+        let step = hard_swish(&mut steps, step, &mut uses);
         if let Some(input) = erf_gelu(&steps, &step, &plan.slots, &uses) {
             steps.truncate(steps.len() - 4);
             steps.push(Step {
@@ -161,23 +188,6 @@ pub(super) fn fuse(plan: &mut Plan) {
 }
 
 fn fold(last: &mut Step, next: &Step, slots: &mut [Slot], uses: &[usize]) -> bool {
-    // HardSwish is x * HardSigmoid(x) only for this exact slope and bias.
-    if let Op::Map(Map::HardSigmoid(alpha, 0.5)) = last.op
-        && alpha == 1. / 6.
-        && uses[last.dst] == 1
-        && last.len == next.len
-        && matches!(
-            next.op,
-            Op::Binary {
-                kind: Binary::Mul,
-                ..
-            }
-        )
-        && (next.src == [last.src[0], last.dst] || next.src == [last.dst, last.src[0]])
-    {
-        last.op = Op::Map(Map::HardSwish);
-        return true;
-    }
     // A one-sided DFT already pads the end of each signal with zeros.
     // Preserve the original row stride when removing an explicit pad.
     if let Op::Frames {
@@ -246,6 +256,10 @@ fn fold(last: &mut Step, next: &Step, slots: &mut [Slot], uses: &[usize]) -> boo
         || uses[last.dst] != 1
     {
         return false;
+    }
+    if matches!(next.op, Op::Map(Map::HardSwish)) {
+        c.activation = Activation::HardSwish;
+        return true;
     }
     if matches!(next.op, Op::Unary(Activation::Silu)) {
         c.activation = Activation::Silu;

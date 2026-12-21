@@ -67,6 +67,11 @@ pub(super) fn body(op: &Op, count: &mut usize) -> String {
                 Map::UInt8 => "trunc(x)-floor(trunc(x)/256.0)*256.0",
                 Map::TanhGelu => TANH_GELU,
                 Map::HardSwish => "x*clamp(x*(1.0/6.0)+0.5,0.0,1.0)",
+                Map::AffineHardSwish(factors) => {
+                    let [a, b, c, d] = factors.map(f32::to_bits);
+                    return format!("let x=a[i]*bitcast<f32>({a}u)+bitcast<f32>({b}u);
+                        dst[i]=(x*clamp(x*(1.0/6.0)+0.5,0.0,1.0))*bitcast<f32>({c}u)+bitcast<f32>({d}u);");
+                }
                 Map::HardSigmoid(alpha, beta) => {
                     return format!(
                         "dst[i]=clamp(a[i]*bitcast<f32>({}u)+bitcast<f32>({}u),0.0,1.0);",
