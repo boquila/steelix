@@ -6,6 +6,62 @@ use std::ops::Range;
 const PIXELS: usize = 8192;
 const MIN_ELEMENTS: usize = 4 << 20;
 
+pub(super) fn group(plan: &mut Plan, kernels: &mut Vec<Kernel>) {
+    let Some(batch) = batch_size(plan) else {
+        return;
+    };
+    let uses = plan.uses();
+    let mut writers = vec![(0usize, 0usize); plan.slots.len()];
+    for (i, step) in plan.steps.iter().enumerate() {
+        let (count, last) = &mut writers[step.dst];
+        *count += 1;
+        *last = i;
+    }
+
+    // Only advance a private, full tensor's sole consumer. Its weights
+    // and bias are constants, so no other producer has to move with it.
+    // Each chain has one root and retains the original dependency order.
+    let mut root: Vec<_> = (0..plan.steps.len()).collect();
+    for (i, s) in plan.steps.iter().enumerate() {
+        let [input, _, _] = s.src[..] else { continue };
+        let (1, j) = writers[input] else { continue };
+        if j < i
+            && uses[input] == 1
+            && writers[s.dst].0 == 1
+            && matches!(s.op, Op::Conv(_))
+            && independent(s, kernels[i], &plan.slots, batch)
+            && matches!(plan.steps[j].op, Op::Conv(_))
+            && independent(&plan.steps[j], kernels[j], &plan.slots, batch)
+        {
+            root[i] = root[j];
+        }
+    }
+    if root.is_sorted() {
+        return;
+    }
+    let mut paired: Vec<_> = plan
+        .steps
+        .drain(..)
+        .zip(kernels.drain(..))
+        .enumerate()
+        .collect();
+    paired.sort_unstable_by_key(|(i, _)| (root[*i], *i));
+    for (_, (s, k)) in paired {
+        plan.steps.push(s);
+        kernels.push(k);
+    }
+}
+
+fn batch_size(p: &Plan) -> Option<usize> {
+    let batch = p.input_shape.first().copied()?;
+    ((2..=16).contains(&batch)
+        && p.slots.iter().all(|slot| slot.size <= MAX_ELEMENTS)
+        && p.steps
+            .iter()
+            .any(|s| matches!(s.op, Op::Conv(_)) && s.len >= MIN_ELEMENTS))
+    .then_some(batch)
+}
+
 #[derive(Default)]
 pub(super) struct Schedule {
     groups: Vec<Range<usize>>,
@@ -15,17 +71,9 @@ pub(super) struct Schedule {
 
 impl Schedule {
     pub(super) fn plan(p: &mut Plan, kernels: &[Kernel], spans: &mut [(usize, usize)]) -> Self {
-        let batch = p.input_shape.first().copied().unwrap_or(1);
-        // Bound command growth. Each loop iteration handles one sample.
-        if !(2..=16).contains(&batch)
-            || p.slots.iter().any(|slot| slot.size > MAX_ELEMENTS)
-            || !p
-                .steps
-                .iter()
-                .any(|s| matches!(s.op, Op::Conv(_)) && s.len >= MIN_ELEMENTS)
-        {
+        let Some(batch) = batch_size(p) else {
             return Self::default();
-        }
+        };
         let parts = batch;
         let mut groups = Vec::new();
         let mut end = 0;
@@ -150,7 +198,8 @@ fn independent(s: &Step, kernel: Kernel, slots: &[Slot], batch: usize) -> bool {
             if c.input[0] == batch
                 && c.output[0] == batch
                 && len(c.output) == s.len
-                && (c.input[1] * c.input[2]).max(c.output[1] * c.output[2]) >= PIXELS
+                && ((c.input[1] * c.input[2]).max(c.output[1] * c.output[2]) >= PIXELS
+                    || s.len / batch >= PIXELS * 128)
                 && constant(1)
                 && constant(2)
                 && !constant(0) =>
@@ -167,7 +216,7 @@ fn independent(s: &Step, kernel: Kernel, slots: &[Slot], batch: usize) -> bool {
                         .all(|i| !constant(i) && size(i) == len(c.input) / pieces);
             }
             #[cfg(target_arch = "x86_64")]
-            let generic = generic || matches!(kernel, Kernel::ChannelsFirst);
+            let generic = generic || matches!(kernel, Kernel::ChannelsFirst | Kernel::Subpixel(_));
             generic
                 && size(0) == len(c.input)
                 && (s.src.len() == 3 || s.src.len() == 4 && !constant(3) && size(3) == s.len)

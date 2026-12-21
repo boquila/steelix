@@ -183,3 +183,129 @@ fn joined_needs_complete_pixel_tiles_in_each_part() {
         assert_eq!(independent(step, Kernel::Joined, &p.slots, B), eligible);
     }
 }
+
+fn branched() -> Plan {
+    let mut p = graph();
+    p.steps.truncate(4);
+    p.steps.remove(2);
+    p.slots[4].size = ROWS;
+    p.slots[5] = Slot {
+        size: 64 * 8,
+        initial: Some(vec![1.; 64 * 8]),
+    };
+    p.steps[1] = Step {
+        op: Op::Map(Map::Neg),
+        src: vec![0],
+        dst: 4,
+        len: ROWS,
+    };
+    p.steps[2].src[0] = 3;
+    let Op::Conv(c) = &mut p.steps[2].op else {
+        unreachable!()
+    };
+    c.input[3] = 64;
+    p.outputs = vec![4, 7];
+    p.output_shapes = vec![vec![B, H, W, 1], vec![B, H, W, 8]];
+    p
+}
+
+#[test]
+fn private_convolutions_cross_an_independent_branch() -> Result<()> {
+    let p = branched();
+    let mut planned = p.clone();
+    let mut kernels = vec![Kernel::Generic; planned.steps.len()];
+    group(&mut planned, &mut kernels);
+    assert_eq!(planned.steps[1].dst, 7);
+    assert_eq!(planned.steps[2].dst, 4);
+    let _ = memory::Layout::imported(&mut planned, &kernels)?;
+    assert_eq!(planned.steps[0].len, ROWS * 64 / B);
+    let mut runner = Cpu { threads: 2 }.compile_imported(ImportedPlan(p))?;
+    let mut out = [
+        Tensor::from_array(([B, H, W, 1], vec![f32::NAN; ROWS]))?,
+        Tensor::from_array(([B, H, W, 8], vec![f32::NAN; ROWS * 8]))?,
+    ];
+    let input: Vec<_> = (0..ROWS).map(|i| (i / (H * W) + i % 5) as f32).collect();
+    runner.run(&input, &mut out)?;
+    for (i, &x) in input.iter().enumerate() {
+        assert_eq!(out[0].as_slice()[i], -x);
+        assert_eq!(&out[1].as_slice()[8 * i..][..8], &[2080. * x; 8]);
+    }
+    Ok(())
+}
+
+#[test]
+fn preserve_observed_multipart_and_dynamic_edges() {
+    let check = |mut p: Plan| {
+        let mut kernels = vec![Kernel::Generic; p.steps.len()];
+        group(&mut p, &mut kernels);
+        assert_eq!(p.steps[1].dst, 4);
+    };
+    let mut p = branched();
+    p.outputs.push(3);
+    check(p);
+    for id in [5, 6] {
+        let mut p = branched();
+        p.slots[id].initial = None;
+        check(p);
+    }
+    // A second writer prevents reordering even when the last write
+    // looks like a complete convolution.
+    let mut p = branched();
+    p.steps.push(p.steps[2].clone());
+    check(p);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn reordered_steps_keep_their_kernel_and_sample_boundaries() -> Result<()> {
+    let mut p = branched();
+    // The subpixel convolution maps pairs of 32-channel runs to
+    // adjacent output rows. The consumer writes planar channels.
+    let Op::Conv(c) = &mut p.steps[2].op else {
+        unreachable!()
+    };
+    c.input = [B, 2 * H, W, 32];
+    c.output = c.input;
+    p.steps[2].len = ROWS * 64;
+    p.slots[5] = Slot {
+        size: 1024,
+        initial: Some(vec![1.; 1024]),
+    };
+    p.slots[6] = Slot {
+        size: 32,
+        initial: Some(vec![0.; 32]),
+    };
+    p.slots[7].size = ROWS * 64;
+    p.output_shapes[1] = vec![B, 32, 2 * H, W];
+    let mut kernels = vec![Kernel::Subpixel(2), Kernel::Generic, Kernel::ChannelsFirst];
+    group(&mut p, &mut kernels);
+    assert!(matches!(
+        kernels.as_slice(),
+        [Kernel::Subpixel(2), Kernel::ChannelsFirst, Kernel::Generic]
+    ));
+    let layout = memory::Layout::imported(&mut p, &kernels)?;
+    let (input, commands) = layout.lower(&mut p, &mut kernels)?;
+    assert_eq!(commands.len(), B * 2 + 1);
+    let mut slots: Vec<_> = p.slots.iter().map(|s| vec![0.; s.size]).collect();
+    let pixels = H * W;
+    let width = pixels * 64;
+    let start = slots[input.owner][input.range].as_ptr();
+    let output = slots[p.outputs[1]].as_ptr();
+    let mut scratch = None;
+    for (i, pair) in kernels.as_chunks::<2>().0.iter().enumerate() {
+        assert!(matches!(pair, [Kernel::Subpixel(2), Kernel::ChannelsFirst]));
+        {
+            let (dst, src) = commands[2 * i].split(&mut slots);
+            assert_eq!(src(0).as_ptr(), start.wrapping_add(i * pixels));
+            assert_eq!(src(0).len(), pixels);
+            assert_eq!(dst.len(), width);
+            assert_eq!(dst.as_ptr(), *scratch.get_or_insert(dst.as_ptr()));
+        }
+        let (dst, src) = commands[2 * i + 1].split(&mut slots);
+        assert_eq!(Some(src(0).as_ptr()), scratch);
+        assert_eq!(src(0).len(), width);
+        assert_eq!(dst.as_ptr(), output.wrapping_add(i * width));
+        assert_eq!(dst.len(), width);
+    }
+    Ok(())
+}

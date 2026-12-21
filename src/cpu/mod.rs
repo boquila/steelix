@@ -255,7 +255,6 @@ impl Backend for Cpu {
         } else {
             Entry::Copy
         };
-        #[allow(unused_mut)]
         let mut kernels = traffic::fuse(graph);
         #[cfg(target_arch = "x86_64")]
         if is_x86_feature_detected!("avx512f") {
@@ -266,7 +265,8 @@ impl Backend for Cpu {
             heads::interleave(graph, &mut kernels);
         }
         #[cfg(target_arch = "x86_64")]
-        let kernels = heads::fuse(graph, kernels);
+        let mut kernels = heads::fuse(graph, kernels);
+        pipeline::group(graph, &mut kernels);
         let layout = memory::Layout::imported(&mut plan.0, &kernels)?;
         self.build(plan.0, transform, kernels, layout)
     }
