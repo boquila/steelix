@@ -3,15 +3,16 @@
 import csv
 from collections import defaultdict
 from io import StringIO
-from statistics import geometric_mean
+from statistics import fmean, geometric_mean
 
 if __package__:
-    from .records import BATCHES, MODELS, PASSES, decision_changes, measurements
+    from .records import BATCHES, MODELS, PASSES, decision_changes, measurements, quality
 else:
-    from records import BATCHES, MODELS, PASSES, decision_changes, measurements
+    from records import BATCHES, MODELS, PASSES, decision_changes, measurements, quality
 
 import batch_scaling
 from performance_gate import matrix, outcome
+from performance_report import backend_name
 from study import MODELS as HUB
 from study_report import latency, validate_coverage
 
@@ -48,7 +49,8 @@ def groups(data, cases, passes=PASSES):
                     key = (name, b, f"{rt}-{dev}")
                     pair[rt] = measurements(key, cases[key], passes)
                 values.append((backend, b, pair))
-        results.append((dict(model=name, task=info[name, 1]["task"], host=host), values))
+        results.append((dict(model=name, task=info[name, 1]["task"], size=info[name, 1]["shape"][2:],
+                             host=host, traced="verify" in passes), values))
     return labels, results
 
 
@@ -90,9 +92,16 @@ def overview(parts):
                 rows = [p[rt] for _, _, p in batch]
                 fields = [k for k in rows[0] if k.endswith("_ms") or k == "samples_per_second"]
                 pair[rt] = {k: geometric_mean(r[k] for r in rows) for k in fields}
-                pair[rt]["backend"] = rows[0]["backend"]
+                pair[rt]["backend"] = next((r["backend"] for r in rows if r["backend"].endswith(" + CPU")),
+                                           rows[0]["backend"])
+                if "alloc" in rows[0]:
+                    pair[rt]["alloc"] = {k: fmean(r["alloc"][k] for r in rows)
+                                         for k in set.intersection(*(set(r["alloc"]) for r in rows))}
+                    pair[rt]["ram"] = fmean(r["ram"] for r in rows)
+                    if device == "GPU":
+                        pair[rt]["vram"] = fmean(r["vram"] for r in rows)
             values.append((device, b, pair))
-        results.append((dict(model=task, host=group[0][0]["host"]), values))
+        results.append((dict(model=task, host=group[0][0]["host"], traced=group[0][0].get("traced")), values))
     return labels, results
 
 
@@ -110,7 +119,8 @@ def csv_rows(results, cases):
                 providers = v.get("provider_nodes", {})
                 yield {
                     "model": name, "task": info["task"], "batch": b,
-                    "runtime": rt, "backend": r["backend"], "api": dev,
+                    "height": info["size"][0], "width": info["size"][1],
+                    "runtime": rt, "backend": r["backend"], "api": dev, "accuracy": quality(group),
                     "inputs_per_second": r["samples_per_second"],
                     "lowest_rate": min(r["range"]), "highest_rate": max(r["range"]),
                     **{k: val for k, val in r.items() if k.endswith("_ms")},
@@ -119,6 +129,9 @@ def csv_rows(results, cases):
                     "max_abs": max(o["max_abs"] for o in stats),
                     "changed_decisions": sum(o.get("changed_decisions", 0) for o in stats),
                     "threshold_crossings": sum(o.get("threshold_crossings", 0) for o in stats),
+                    "max_score_error": max((o["max_score_error"] for o in stats if "max_score_error" in o), default=None),
+                    "ordered_misses_above_0.001": sum(o.get("rows_outside_above_0.001", 0) for o in stats),
+                    "min_cosine": min((o["min_cosine"] for o in stats if "min_cosine" in o), default=None),
                     "unmatched_detections": sum(
                         decision_changes(o) for o in stats if "max_score_error" in o),
                     "control_outside": sum(o["outside"] for o in refs) if refs else None,
@@ -195,7 +208,12 @@ def cross_study(results, archive, hub):
                         group = [one[f"{rt}-{backend}-{b}"] for one in items]
                         rates = [batch_scaling.rate(x, b) for x in group]
                         times = [latency(x) for x in group]
-                    provider = "WGPU" if rt == "steelix" else "WebGPU + CPU"
+                    provider = backend_name(rt, backend, results[0][0]["host"]["steelix_gpu"])
+                    if device == "GPU" and rt == "ort" and any(
+                        " + CPU" in r["backend"] if key == "ultra" else r["cpu_fallback_allowed"]
+                        for r in group
+                    ):
+                        provider += " + CPU"
                     pair[rt] = dict(backend="CPU" if device == "CPU" else provider,
                                     samples_per_second=geometric_mean(rates), median_ms=geometric_mean(times))
                 values.append((device, b, pair))

@@ -18,7 +18,7 @@ from records import PASSES, SIDES
 
 sys.path.insert(0, str(HERE.parent))
 import heap_counts
-from benchmark_performance import build, launch
+from benchmark_performance import CACHE as BUILD_CACHE, build, launch
 from study import THREADS, host_identity
 
 BACKENDS = (*SIDES, "ort-d3d12")
@@ -28,7 +28,7 @@ sha = lru_cache(None)(digest)
 
 def binaries(root, dawn):
     """Use one build for the stock and Vulkan variants. Isolate the loader DLLs."""
-    files = build(root / "build")
+    files = build()
     for kind in ("stock", "vulkan"):
         dest = root / ("raw-" + kind)
         dest.mkdir(exist_ok=True)
@@ -38,7 +38,7 @@ def binaries(root, dawn):
         if kind == "vulkan":
             shutil.copy2(dawn, dest / "webgpu_dawn.dll")
         else:
-            for file in (root / "build/release").glob("*.dll"):
+            for file in (BUILD_CACHE / "release").glob("*.dll"):
                 shutil.copy2(file, dest / file.name)
 
 

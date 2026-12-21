@@ -8,7 +8,7 @@ All 36 models ran on Steelix CPU and WGPU (Vulkan) at batches 1, 2, 4 and 8. 34/
 
 **[Batching](#batching)** · Steelix gained more from batching in 42/78 comparisons on variable-batch models. Steelix processed all larger batches jointly. ONNX Runtime used one call per sample for 23 fixed-size exports. It also retried OWL one sample at a time after a batch error.
 
-[Model source](https://boquila.org/hub) · [Study inputs](../tools/study.json) · [Raw timings and errors](hub-results.json) · [Four detailed benchmarks](performance-comparison.md)
+[Model source](https://boquila.org/hub) · [Study inputs](../tools/study.json) · [Raw timings and errors](hub-results.json) · [Four detailed benchmarks](performance-comparison.md) · [Ultralytics](ultralytics.md)
 
 ![Median latency and speedup for one sample on Steelix and ONNX Runtime](assets/hub-batch-1.png)
 

@@ -10,7 +10,7 @@ Both runtimes ran on CPU. The second comparison pairs Steelix WGPU (Vulkan HAL) 
 
 ![Inputs per second, trial ranges and percentage change from ONNX Runtime](assets/performance-overview.png)
 
-[Startup](#model-load-times) · [Latency](#warm-latency) · [Batching](#batching) · [Memory](#memory) · [All metrics](#all-metrics) · [ONNX case study](hub.md)
+[Startup](#model-load-times) · [Latency](#warm-latency) · [Batching](#batching) · [Memory](#memory) · [All metrics](#all-metrics) · [ONNX case study](hub.md) · [Ultralytics](ultralytics.md)
 
 ## Model load times
 

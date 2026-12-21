@@ -1,5 +1,6 @@
 """Compare predictions from the unmodified Ultralytics app and the optional Steelix adapter."""
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -8,9 +9,22 @@ import subprocess as sp
 from tempfile import TemporaryDirectory
 
 from compare import LIMITS, compare
-from prepare import BATCHES, CACHE, FILES, HERE, IMAGES, REPO, REVISION, digest, sources
+from prepare import BATCHES, CACHE, FILES, HERE, IMAGES, REPO, REVISION, digest, sources, text_digest
 
 BACKENDS = ("cpu", "steelix-cpu", "steelix-wgpu")
+
+
+def identity(root):
+    suffix = ".exe" if os.name == "nt" else ""
+    files = [REPO / "Cargo.toml", *sorted((REPO / "src").rglob("*.rs"))]
+    sources = hashlib.sha256()
+    for path in files:
+        sources.update(path.relative_to(REPO).as_posix().encode())
+        sources.update(bytes.fromhex(text_digest(path)))
+    return dict(revision=REVISION, patch=text_digest(HERE / "steelix.patch"),
+                runtime=sources.hexdigest(), verifier=text_digest(HERE / "verify.rs"),
+                manifest=text_digest(HERE / "Cargo.toml.in"),
+                **{k: digest(root / "build-cpu/release" / (k + suffix)) for k in ("stock", "adapter")})
 
 
 def build(root):
@@ -21,13 +35,20 @@ def build(root):
     git = ["git", "-C", adapter]
     if sp.check_output([*git, "rev-parse", "HEAD"], text=True).strip() != REVISION:
         raise ValueError(f"Unexpected revision in {adapter}")
-    patch = (HERE / "steelix.patch").read_text().replace(
+    patch = (HERE / "steelix.patch").read_text(encoding="utf-8").replace(
         'path = "../../.."', "path = " + json.dumps(os.path.relpath(REPO, adapter).replace("\\", "/"))
     ).encode()
     apply = [*git, "apply", "--unidiff-zero"]
     if sp.run([*apply, "--check", "--reverse"], input=patch, capture_output=True).returncode:
         sp.run([*git, "diff", "--quiet", "HEAD"], check=True)
         sp.run(apply, input=patch, check=True)
+    # The relative dependency path changes the Git blob ID on each machine.
+    def changes(data):
+        return [s for s in data.splitlines() if not s.startswith(b"index ")]
+
+    actual = sp.check_output([*git, "diff", "--no-color", "--no-ext-diff", "-U0", "HEAD"])
+    if changes(patch) != changes(actual):
+        raise ValueError(f"{adapter} differs from the checked-in adapter patch")
     for app in (stock, adapter):
         package = root / ("check-" + app.name)
         package.mkdir(exist_ok=True)
@@ -43,6 +64,7 @@ def build(root):
         out = target / "release"
         suffix = ".exe" if os.name == "nt" else ""
         shutil.copy2(out / f"ultra-study{suffix}", out / (app.name + suffix))
+    (root / "build-cpu/identity.json").write_text(json.dumps(identity(root)))
 
 
 def check(root, name, batch, mode):
@@ -89,18 +111,18 @@ def main():
         build(root)
     os.environ.update(RAYON_NUM_THREADS="8", WGPU_BACKEND="vulkan")
     mode = "rect" if args.rect else "fixed"
-    suffix = ".exe" if os.name == "nt" else ""
-    identity = {key: digest(root / "build-cpu/release" / (key + suffix))
-                for key in ("stock", "adapter")}
-    identity["revision"] = REVISION
-    identity["patch"] = digest(HERE / "steelix.patch")
+    stamp = root / "build-cpu/identity.json"
+    if not stamp.is_file() or (proof := json.loads(stamp.read_bytes())) != identity(root):
+        parser.error("Build both applications from the current sources with --build")
+    if not args.build:
+        sources(root)
     failures = 0
     with (args.output or root / f"app-{mode}.jsonl").open("w") as out:
         for name in args.models:
             for b in args.batches:
                 try:
                     row = check(root, name, b, mode)
-                    row["build"] = identity
+                    row["build"] = proof
                     print(name, b, "ok", flush=True)
                 except (ValueError, OSError, sp.SubprocessError) as exc:
                     row = dict(model=name, batch=b, error=str(exc))

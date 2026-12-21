@@ -161,7 +161,7 @@ class MeasurementPairs(unittest.TestCase):
                 target = mode if mode in ("heap", "allocations") else "timing"
                 binary = hashlib.sha256((rt + target).encode()).hexdigest()
                 for i in range(trials):
-                    c = dict(model="yolo26n", batch=1, task="detect", shape=[1, 3, 32, 32],
+                    c = dict(model="yolo26n-cls", batch=1, task="classify", shape=[1, 3, 32, 32],
                              threads=8, mode=mode, backend=side, trial=i+1, runs=runs, warmup=warmup,
                              graph="4"*64, input="6"*64, images=records.REVISION, binary=binary, host=digest)
                     r = dict(execution_batch=1, device="CPU" if dev == "cpu" else
@@ -171,7 +171,7 @@ class MeasurementPairs(unittest.TestCase):
                              latency_ns=list(range(i*runs+1, (i+1)*runs+1)))
                     if mode == "verify":
                         c["reference"] = hashlib.sha256(b"orttiming").hexdigest()
-                        r.update(outputs=[dict(name="output", shape=[1, 2], outside=0, max_abs=0.)],
+                        r.update(outputs=[dict(name="output", shape=[1, 2], outside=0, max_abs=0., changed_decisions=0)],
                                  provider_nodes={"WebGpuExecutionProvider": 5}, cpu_ops={})
                     if mode == "memory":
                         r["memory"] = dict(peak_rss_bytes=1024, peak_dedicated_vram_bytes=1024,
@@ -189,11 +189,11 @@ class MeasurementPairs(unittest.TestCase):
                     self.rows[side, mode, i+1] = row
 
     def audit(self):
-        return self.records.audit(self.data, names=["yolo26n"], batches=[1])
+        return self.records.audit(self.data, names=["yolo26n-cls"], batches=[1])
 
     def test_tail_times_use_every_call(self):
         pairs = self.audit()
-        key = ("yolo26n", 1, "steelix-vulkan")
+        key = ("yolo26n-cls", 1, "steelix-vulkan")
         row = self.records.measurements(key, pairs[key])
         self.assertEqual(row["p95_ms"], 95 / 1e6)
         self.assertEqual(row["p99_ms"], 99 / 1e6)
@@ -235,6 +235,69 @@ class MeasurementPairs(unittest.TestCase):
         c["binary"] = "d"*64
         with self.assertRaises(ValueError):
             self.audit()
+
+
+    def test_control_must_confirm_instability_on_the_same_output(self):
+        from tools.ultralytics.records import quality, validate_outputs
+
+        row = dict(name="boxes", shape=[1, 300, 6], outside=4, max_abs=.01,
+                   missing_above_0_001=0, extra_above_0_001=0,
+                   max_score_error=1.e-6, outside_rows=2, threshold_crossings=0,
+                   highest_affected_score=.0003,
+                   **{"rows_outside_above_0.001": 0, "rows_above_0.001": 2})
+        check = {"outputs": [row]}
+        pair = {("verify", 1): check}
+        self.assertEqual(quality(pair), "raw difference")
+        pair["control", 1] = {"outputs": [dict(row, outside=0, outside_rows=0)]}
+        self.assertEqual(quality(pair), "raw difference")
+        pair["control", 1] = {"outputs": [dict(row, name="different")]}
+        self.assertEqual(quality(pair), "raw difference")
+        pair["control", 1] = {"outputs": [dict(row)]}
+        self.assertEqual(quality(pair), "control confirms low scores")
+        validate_outputs([row], 1, "detect")
+        for field in ("missing_above_0_001", "max_score_error", "threshold_crossings"):
+            corrupt = row.copy()
+            del corrupt[field]
+            with self.assertRaises(ValueError):
+                validate_outputs([corrupt], 1, "detect")
+        row["rows_outside_above_0.001"] = 2
+        self.assertEqual(quality(pair), "reordered detections")
+        row["missing_above_0_001"] = 1
+        self.assertEqual(quality(pair), "decision change")
+
+    def test_image_api_needs_the_expected_fields_and_real_batch_size(self):
+        from tools.ultralytics import records
+
+        name = "yolo26n-seg"
+        spec = dict(shape=[1, 3, 640, 640], task="segment", graph="f"*64)
+        build = dict(stock="a"*64, adapter="b"*64, runtime="d"*64, revision=records.REVISION)
+        for key, file in (("patch", "steelix.patch"), ("verifier", "verify.rs"), ("manifest", "Cargo.toml.in")):
+            build[key] = records.text_digest(records.HERE / file)
+        rows = []
+        order = ["bus.jpg", "zidane.jpg", "boats.jpg"]
+        for b in records.BATCHES:
+            cpu = dict(batch=b, shape=[640, 640], provider="CPUExecutionProvider")
+            row = dict(model=name, batch=b, graph=records.FILES[f"{name}.onnx"],
+                       build=build, padding="fixed", images=(order*3)[:b], cpu=cpu)
+            for backend, device in [("cpu", "CPU"), ("wgpu", "GPU (Vulkan)")]:
+                row["steelix-"+backend] = dict(cpu, provider=f"Steelix {device} (batch {b})",
+                                              errors=dict(box_px=0, score=0, mask_error=0))
+            rows.append(row)
+
+        def validate():
+            records.validate_app(rows, {name: spec}, "GPU (Vulkan)", [name])
+
+        validate()
+        for change in ({"provider": "Steelix CPU (batch 1)"}, {"errors": {"box_px": 0}},
+                       {"errors": dict(box_px=0, score=0, mask_error=.01)}):
+            old = rows[-1]["steelix-cpu"]
+            rows[-1]["steelix-cpu"] = dict(old, **change)
+            with self.assertRaises(ValueError):
+                validate()
+            rows[-1]["steelix-cpu"] = old
+        build["patch"] = "0"*64
+        with self.assertRaises(ValueError):
+            validate()
 
 
 class PublishedStudy(unittest.TestCase):

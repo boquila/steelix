@@ -30,7 +30,9 @@ def gpu_backends(results, models):
                 hybrid.append(name)
     (api,), (baseline,) = apis, baselines
     note = ""
-    if hybrid and len(hybrid) == len(results) and all(
+    if hybrid and all(d.get("traced") for d, _ in results):
+        note = f"Provider traces show some {baseline} operations running on CPU. The CSV includes node counts for each model and batch."
+    elif hybrid and len(hybrid) == len(results) and all(
         p["ort"]["backend"].endswith(" + CPU")
         for _, groups in results for d, _, p in groups if d == "GPU"
     ):

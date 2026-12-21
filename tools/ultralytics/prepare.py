@@ -26,6 +26,11 @@ def digest(path):
         return hashlib.file_digest(f, "sha256").hexdigest()
 
 
+def text_digest(path):
+    # Preserve the same proof across checkouts with LF or CRLF line endings.
+    return hashlib.sha256(path.read_text(encoding="utf-8").encode()).hexdigest()
+
+
 def sources(root):
     path = root / "stock"
     git = ["git", "-C", str(path)]

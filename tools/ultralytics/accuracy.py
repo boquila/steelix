@@ -39,7 +39,8 @@ def detector_matches(actual, expected):
     missing = extra = 0
     for x, y in zip(expected, actual, strict=True):
         x, y = x[x[:, 4] >= .001], y[y[:, 4] >= .001]
-        if x.shape == y.shape and np.allclose(y, x, rtol=1e-4, atol=1e-4):
+        if (x.shape == y.shape and np.array_equal(x[:, 5], y[:, 5])
+                and np.allclose(y, x, rtol=1e-4, atol=1e-4)):
             continue
         edges = []
         for row in x:

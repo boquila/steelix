@@ -244,6 +244,7 @@ def chart(
     *,
     runtimes=("steelix", "ort"),
     startup=False,
+    models=MODELS,
 ):
     """Align the same model, backend and batch across every detail chart."""
     from matplotlib import pyplot as plt
@@ -268,7 +269,7 @@ def chart(
         zeros = []
     columns = [c for c in columns if c not in zeros]
     count = sum(len(groups) for _, groups in results)
-    api, baseline, fallback = latency_plot.gpu_backends(results, MODELS)
+    api, baseline, fallback = latency_plot.gpu_backends(results, models)
     bottom = 1.03 if fallback else 0.83
     height = 1.62 + bottom + count * (0.54 if len(runtimes) == 2 else 0.34)
     fig, grid = plt.subplots(1, len(columns), figsize=(14.8, height), squeeze=False)
@@ -311,7 +312,7 @@ def chart(
                 ax.text(
                     0.014,
                     pos + (len(groups) - 1) / 2,
-                    data.get("plot_name", MODELS[data["model"]][0]),
+                    data.get("plot_name", models[data["model"]][0]),
                     transform=blended_transform_factory(fig.transFigure, ax.transData),
                     va="center",
                     size=11.5,
@@ -486,9 +487,9 @@ def plots(results, assets):
     )
 
 
-def overview(results, path, *, startup=False):
+def overview(results, path, *, startup=False, models=MODELS, aggregate=False):
     if not startup:
-        return latency_plot.paired(results, MODELS, path, throughput=True)
+        return latency_plot.paired(results, models, path, throughput=True)
     chart(
         results,
         [
@@ -497,9 +498,12 @@ def overview(results, path, *, startup=False):
             ("median_ms", "Warm result · ms", ",.2f"),
         ],
         "Time to a result  ↓  Lower is better",
-        "First result includes loading and device setup. Warm result is the median after warm-up and uses a separate scale.",
+        ("Geometric means. First includes loading. Warm uses median latency and a separate scale."
+         if aggregate else
+         "First result includes loading and device setup. Warm result is the median after warm-up and uses a separate scale."),
         path,
         startup=True,
+        models=models,
     )
 
 
@@ -596,7 +600,7 @@ Both runtimes ran on CPU. The second comparison pairs Steelix {api} with ONNX Ru
 
 ![Inputs per second, trial ranges and percentage change from ONNX Runtime](assets/performance-overview.png)
 
-[Startup](#model-load-times) · [Latency](#warm-latency) · [Batching](#batching) · [Memory](#memory) · [All metrics](#all-metrics) · [ONNX case study](hub.md)
+[Startup](#model-load-times) · [Latency](#warm-latency) · [Batching](#batching) · [Memory](#memory) · [All metrics](#all-metrics) · [ONNX case study](hub.md) · [Ultralytics](ultralytics.md)
 
 ## Model load times
 

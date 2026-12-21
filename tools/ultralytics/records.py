@@ -12,11 +12,11 @@ import sys
 if __package__:
     from .accuracy import decision_changes
     from .compare import LIMITS
-    from .prepare import BATCHES, FILES, IMAGES, MODELS, REVISION
+    from .prepare import BATCHES, FILES, HERE, IMAGES, MODELS, REVISION, text_digest
 else:
     from accuracy import decision_changes
     from compare import LIMITS
-    from prepare import BATCHES, FILES, IMAGES, MODELS, REVISION
+    from prepare import BATCHES, FILES, HERE, IMAGES, MODELS, REVISION, text_digest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import heap_counts
@@ -57,11 +57,27 @@ def sha(s):
     return s
 
 
-def validate_outputs(outputs, b):
+def validate_outputs(outputs, b, task):
+    required = {
+        "reid": {"min_cosine"}, "semantic": {"changed_decisions"},
+        "recognition": {"changed_decisions", "changed_steps"},
+        "orientation": {"changed_decisions"}, "classify": {"changed_decisions"},
+    }
     if not outputs or len({o["name"] for o in outputs}) != len(outputs):
         raise ValueError("Missing or repeated outputs")
     for o in outputs:
         shape = o["shape"]
+        fields = required.get(task, set())
+        if task in ("detect", "segment", "pose", "obb") and len(shape) == 3:
+            fields = {"max_score_error", "outside_rows", "highest_affected_score", "rows_above_0.001",
+                      "threshold_crossings", "rows_outside_above_0.001"}
+            if shape[1] == 300:
+                fields.update(("missing_above_0_001", "extra_above_0_001"))
+            else:
+                fields.update(("unmatched_anchors", "changed_decisions"))
+        if not fields <= o.keys() or not all(math.isfinite(o[k]) and
+                (-1 <= o[k] <= 1 if k == "min_cosine" else 0 <= o[k] <= math.prod(shape)) for k in fields):
+            raise ValueError(f"Incomplete {task} quality check")
         if (not o["name"] or not shape or shape[0] != b or min(shape) <= 0
                 or not math.isfinite(o["max_abs"]) or o["max_abs"] < 0
                 or not 0 <= o["outside"] <= math.prod(shape)):
@@ -69,32 +85,41 @@ def validate_outputs(outputs, b):
     return [(o["name"], o["shape"]) for o in outputs]
 
 
-def validate_app(rows, names=IMAGES):
+def validate_app(rows, specs, device, names=IMAGES):
+    fields = {
+        "detect": {"box_px", "score"}, "pose": {"box_px", "score", "keypoint_px", "visibility"},
+        "obb": {"angle_rad", "box_px", "score"}, "segment": {"box_px", "score", "mask_error"},
+        "depth": {"depth_abs", "depth_error"}, "semantic": {"changed_labels"}, "classify": {"probability"},
+    }
     missing = {(name, b) for name in names for b in BATCHES}
-    graphs = {}
     identity = rows[0]["build"] if rows else {}
     if identity:
-        sha(identity["patch"])
+        sha(identity["runtime"])
+        for key, file in (("patch", "steelix.patch"), ("verifier", "verify.rs"), ("manifest", "Cargo.toml.in")):
+            if identity[key] != text_digest(HERE / file):
+                raise ValueError(f"Image API source changed for {file}")
     for row in rows:
         name, b = key = row["model"], row["batch"]
         if key not in missing or "error" in row or row.get("padding") != "fixed":
             raise ValueError(f"Unexpected or failed image API check {key}")
         missing.remove(key)
-        expected = FILES.get(name + ".onnx", graphs.setdefault(name, sha(row["graph"])))
+        spec = specs[name]
+        expected = FILES.get(name + ".onnx", spec["graph"])
         order = ["boats", "zidane", "bus"] if name.endswith("-obb") else ["bus", "zidane", "boats"]
         if (row["build"] != identity or identity["revision"] != REVISION
                 or sha(identity["stock"]) == sha(identity["adapter"])
                 or expected != row["graph"] or row["cpu"]["provider"] != "CPUExecutionProvider"
                 or row["images"] != [order[i % 3] + ".jpg" for i in range(b)]
-                or row["cpu"]["batch"] != b):
+                or row["cpu"]["batch"] != b or row["cpu"]["shape"] != spec["shape"][2:]):
             raise ValueError(f"Image API source changed for {key}")
         for side in ("steelix-cpu", "steelix-wgpu"):
             x = row[side]
-            if (x["batch"] != b or x["shape"] != row["cpu"]["shape"] or not x["provider"].startswith("Steelix ")
-                    or (side == "steelix-wgpu") != ("Vulkan" in x["provider"])
-                    or not x["errors"] or any(
-                        not math.isfinite(v) or not 0 <= v <= LIMITS.get(k, -1)
-                        for k, v in x["errors"].items() if k != "depth_abs")):
+            adapter = "CPU" if side == "steelix-cpu" else device
+            if (x["batch"] != b or x["shape"] != row["cpu"]["shape"]
+                    or x["provider"] != f"Steelix {adapter} (batch {b})"
+                    or x["errors"].keys() != fields[spec["task"]]
+                    or any(not math.isfinite(v) or not 0 <= v <= LIMITS.get(k, math.inf)
+                           for k, v in x["errors"].items())):
                 raise ValueError(f"Invalid {side} app prediction for {key}")
     if missing:
         raise ValueError(f"Missing image API checks {sorted(missing)}")
@@ -132,6 +157,9 @@ def audit(data, names=MODELS, batches=BATCHES, passes=PASSES):
             raise ValueError(f"Invalid benchmark setup {key}")
         same("host", c["host"])
         same(("graph", n, b), (sha(c["graph"]), sha(c["input"]), c["shape"], c["task"]))
+        same(("model", n), (c["task"], c["shape"][1:]))
+        # Vision graphs are static per batch. Only the helper exports are dynamic.
+        same(("owner", c["graph"]), (n, b if n in IMAGES else None))
         if n not in IMAGES and FILES[n + ".onnx"] != c["graph"]:
             raise ValueError(f"Unverified helper model {n}")
         variant = p if p in ("allocations", "heap") else "timing"
@@ -150,10 +178,12 @@ def audit(data, names=MODELS, batches=BATCHES, passes=PASSES):
         same(device, adapter)
         if p == "verify":
             same(("ort", "timing"), sha(c["reference"]))
-            same(("outputs", n, b), validate_outputs(r["outputs"], b))
+            same(("outputs", n, b), validate_outputs(r["outputs"], b, c["task"]))
             if side == "ort-vulkan":
                 counts = r["provider_nodes"]
-                if (counts.get("WebGpuExecutionProvider", 0) <= 0
+                if (counts.keys() - {"CPUExecutionProvider", "WebGpuExecutionProvider"}
+                        or any(type(v) is not int or v < 1 for v in [*counts.values(), *r["cpu_ops"].values()])
+                        or counts.get("WebGpuExecutionProvider", 0) <= 0
                         or counts.get("CPUExecutionProvider", 0) != sum(r["cpu_ops"].values())):
                     raise ValueError(f"Missing compute trace {key}")
             if any(o["outside"] or decision_changes(o) for o in r["outputs"]):
@@ -188,12 +218,39 @@ def audit(data, names=MODELS, batches=BATCHES, passes=PASSES):
         same(("graph", n, b), (c["graph"], c["input"], c["shape"], c["task"]))
         same(("ort", "timing"), c["binary"])
         same("ORT", r["ort_build"])
-        same(("outputs", n, b), validate_outputs(r["outputs"], b))
+        same(("outputs", n, b), validate_outputs(r["outputs"], b, c["task"]))
         for side in SIDES:
             cases[n, b, side]["control", 1] = r
     if controls:
         raise ValueError(f"Missing optimizer controls for {sorted(controls)}")
     return cases
+
+
+def quality(group):
+    """Report order-sensitive differences even if thresholded predictions agree.
+
+    Never convert a clean independent control into evidence of unstable scores.
+    """
+    outputs = group["verify", 1]["outputs"]
+    if any(decision_changes(o) for o in outputs):
+        return "decision change"
+    outside = [o for o in outputs if o["outside"]]
+    if not outside:
+        return "within tolerance"
+    control = {o["name"]: o for o in group.get(("control", 1), {}).get("outputs", [])}
+
+    def unstable(o):
+        return ("max_score_error" in o and o["max_score_error"] <= 1e-4 and not decision_changes(o)
+                and not o["threshold_crossings"] and o["outside_rows"] > o["rows_outside_above_0.001"])
+
+    if all("missing_above_0_001" in o and o["outside_rows"] == o["rows_outside_above_0.001"]
+           and o["outside_rows"] > 0 and not o["threshold_crossings"] for o in outside):
+        # The one-to-one matcher compared all fields in these rows. Raw
+        # output order still differs and remains visible in the archive.
+        return "reordered detections"
+    if all(unstable(o) and unstable(control.get(o["name"], {})) for o in outside):
+        return "control confirms low scores"
+    return "raw difference"
 
 
 def measurements(key, rows, passes=PASSES):
@@ -215,6 +272,8 @@ def measurements(key, rows, passes=PASSES):
     summary.update(range=[min(rates), max(rates)], backend=times[0]["backend"])
     if set(passes) == {"timing"}:
         return summary
+    if side == "ort-vulkan" and not rows["verify", 1]["cpu_ops"]:
+        summary["backend"] = "WebGPU"
     memory = convert("memory")
     alloc = {k: v for k, v in convert("allocations").items() if k.endswith("_per_call")}
     heap = rows["heap", 1]["allocation_counters"]["heap"]

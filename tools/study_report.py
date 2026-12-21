@@ -728,7 +728,7 @@ All {total} models ran on Steelix CPU and {api} at batches 1, 2, 4 and 8. {passe
 
 **[Batching](#batching)** · {scaling}{batching}
 
-[Model source](https://boquila.org/hub) · [Study inputs](../tools/study.json) · [Raw timings and errors](hub-results.json) · [Four detailed benchmarks](performance-comparison.md)
+[Model source](https://boquila.org/hub) · [Study inputs](../tools/study.json) · [Raw timings and errors](hub-results.json) · [Four detailed benchmarks](performance-comparison.md) · [Ultralytics](ultralytics.md)
 
 ![Median latency and speedup for one sample on Steelix and ONNX Runtime](assets/hub-batch-1.png)
 
