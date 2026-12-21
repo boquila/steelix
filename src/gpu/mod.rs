@@ -1,6 +1,7 @@
 //! Native WebGPU. Build all pipelines, bind groups and storage at load time.
 //! Submit one compute pass and one contiguous host readback per run.
 mod attention;
+mod band;
 mod bfloat;
 mod gate;
 mod heads;
@@ -30,6 +31,7 @@ struct Command<'a> {
 
 enum Kernel<'a> {
     Standard(&'a Step),
+    Banded([usize; 4]),
     Winograd(Conv),
     Gated(&'a Conv, usize),
     Joined(&'a Conv, join::Layout),
@@ -58,6 +60,7 @@ struct Schedule {
     rotated: Vec<(usize, heads::Transform)>,
     stores: Vec<(usize, projection::Store)>,
     joins: Vec<(usize, join::Layout)>,
+    bands: Vec<usize>,
     winograd: Vec<usize>,
     bfloat: Vec<usize>,
 }
@@ -82,6 +85,7 @@ impl Schedule {
             rotated,
             stores,
             joins,
+            bands: Vec::new(),
             bfloat: Vec::new(),
             winograd: Vec::new(),
         }
@@ -98,6 +102,7 @@ impl Schedule {
             };
             commands[i].kernel = Kernel::Joined(c, parts);
         }
+        bind_packed(&mut commands, self.bands, |c| band::bind(c, slots));
         bind_packed(&mut commands, self.bfloat, bfloat::bind);
         bind_packed(&mut commands, self.winograd, winograd::bind);
         commands
@@ -106,7 +111,11 @@ impl Schedule {
 
 // The portable allocator renumbers slots. Track original step indices
 // through lowering, skipping the two synthetic row-index commands.
-fn bind_packed(commands: &mut [Command<'_>], selected: Vec<usize>, bind: fn(&mut Command<'_>)) {
+fn bind_packed(
+    commands: &mut [Command<'_>],
+    selected: Vec<usize>,
+    bind: impl Fn(&mut Command<'_>),
+) {
     if selected.is_empty() {
         return;
     }
@@ -231,6 +240,7 @@ impl Wgpu {
             }
         }
         schedule.winograd = winograd::pack(&mut plan.0, &uses);
+        schedule.bands = band::pack(&mut plan.0, &uses);
         schedule.bfloat = bfloat::pack(&mut plan.0, &uses);
         let (adapter, device, queue) = open()?;
         #[cfg(any(target_os = "linux", target_os = "windows"))]

@@ -95,6 +95,7 @@ impl super::Kernel<'_> {
     pub(super) fn program_with_grids(&self, widths: &[usize]) -> Program {
         let plain = match *self {
             Self::Standard(s) => return standard(s),
+            Self::Banded(dims) => return staged(super::band::shader(dims)),
             Self::Winograd(c) => return staged(super::winograd::shader(c)),
             Self::Gated(c, inputs) => return staged(matmul::gated(*c, inputs)),
             Self::Joined(c, parts) => return staged(matmul::joined(*c, parts)),
