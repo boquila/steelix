@@ -4,6 +4,75 @@ mod query;
 pub(super) use query::select as select_queries;
 #[cfg(test)]
 mod tests;
+#[cfg(all(test, any(target_arch = "x86_64", feature = "wgpu")))]
+pub(crate) use tests::interleaved_plan;
+
+// A private transpose feeds V and the reverse transpose immediately
+// consumes the result. Return the value step and head count. The caller
+// checks that no earlier backend rewrite claimed any of the three steps.
+#[cfg(any(target_arch = "x86_64", feature = "wgpu"))]
+pub(crate) fn interleaved(
+    p: &Plan,
+    i: usize,
+    uses: &[usize],
+    producer: &[Option<usize>],
+) -> Option<(usize, usize)> {
+    let s = &p.steps[i];
+    let Op::Attention64 {
+        tokens,
+        queries: count @ 8..,
+        ..
+    } = s.op
+    else {
+        return None;
+    };
+    let &[_, _, v] = s.src.as_slice() else {
+        return None;
+    };
+    let j = producer[v]?;
+    let value = &p.steps[j];
+    let result = p.steps.get(i + 1)?;
+    let (
+        Op::Permute {
+            shape: x,
+            strides: a,
+        },
+        Op::Permute {
+            shape: y,
+            strides: b,
+        },
+    ) = (&value.op, &result.op)
+    else {
+        return None;
+    };
+    let &[batch, heads, t, 64] = x.as_slice() else {
+        return None;
+    };
+    let &[input] = value.src.as_slice() else {
+        return None;
+    };
+    let total = batch.checked_mul(heads)?;
+    if j >= i
+        || uses[v] != 1
+        || uses[s.dst] != 1
+        || result.src != [s.dst]
+        || producer[input].is_some_and(|last| last >= j)
+        || t != tokens
+        || t == 0
+        || heads < 2
+        || batch == 0
+        || y.as_slice() != [batch, count, heads, 64]
+        || value.len != p.slots[input].size
+        || result.len != s.len
+        || total.checked_mul(t)?.checked_mul(64)? != value.len
+        || total.checked_mul(count)?.checked_mul(64)? != s.len
+        || a.as_slice() != [heads * t * 64, 64, heads * 64, 1]
+        || b.as_slice() != [heads * count * 64, 64, count * 64, 1]
+    {
+        return None;
+    }
+    Some((j, heads))
+}
 
 pub(crate) fn fuse(plan: &mut Plan) {
     if !plan.steps.iter().any(|s| {

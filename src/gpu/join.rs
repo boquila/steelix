@@ -142,7 +142,7 @@ fn pattern(
 
 pub(super) fn fuse(
     p: &mut Plan,
-    rotated: &mut [(usize, Transform)],
+    transforms: &mut [(usize, Transform)],
     stores: &mut [(usize, Store)],
 ) -> Vec<(usize, Layout)> {
     if !p
@@ -183,7 +183,7 @@ pub(super) fn fuse(
             i
         })
         .collect();
-    for (i, _) in rotated {
+    for (i, _) in transforms {
         *i = remap[*i];
     }
     for (i, _) in stores {

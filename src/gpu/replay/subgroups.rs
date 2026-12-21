@@ -1,6 +1,6 @@
 //! Specialized attention and normalization for Vulkan replay.
 //! Only the Vulkan replay path can guarantee full groups of 32 lanes.
-use super::super::{Kernel, shader::Source};
+use super::super::{Kernel, heads::Transform, shader::Source};
 use crate::backend::Op;
 use ash::vk;
 use std::fmt::Write;
@@ -39,14 +39,13 @@ pub(super) fn supported(device: &wgpu::hal::vulkan::Device) -> bool {
 }
 
 pub(super) fn program(kernel: &Kernel<'_>) -> Option<(Source, [u32; 2])> {
-    if let Kernel::Standard(s) = kernel
-        && let Op::Attention64 {
-            tokens,
-            queries,
-            scale,
-        } = s.op
-    {
-        let (text, grid) = super::super::attention::shader(tokens, queries, scale, s.len, true);
+    let attention = match kernel {
+        Kernel::Standard(s) if matches!(s.op, Op::Attention64 { .. }) => Some((*s, 1)),
+        Kernel::Head(s, Transform::Interleaved(heads)) => Some((*s, *heads)),
+        _ => None,
+    };
+    if let Some((s, heads)) = attention {
+        let (text, grid) = super::super::attention::shader(s, heads, true);
         return Some((
             Source {
                 text,
@@ -298,11 +297,16 @@ mod tests {
                 dst: 3,
                 len: heads * queries * 64,
             };
-            let (source, grid) = program(&Kernel::Standard(&step)).unwrap();
-            assert_eq!(grid, expected);
-            assert!(source.subgroups && !source.clear_workgroup);
-            let spv = super::super::Replay::spirv(&source).unwrap();
-            assert_eq!(spv[1], 0x00010600);
+            for kernel in [
+                Kernel::Standard(&step),
+                Kernel::Head(&step, Transform::Interleaved(heads)),
+            ] {
+                let (source, grid) = program(&kernel).unwrap();
+                assert_eq!(grid, expected);
+                assert!(source.subgroups && !source.clear_workgroup);
+                let spv = super::super::Replay::spirv(&source).unwrap();
+                assert_eq!(spv[1], 0x00010600);
+            }
         }
     }
 

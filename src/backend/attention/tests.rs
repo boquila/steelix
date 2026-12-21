@@ -40,6 +40,62 @@ fn emit(p: &mut Plan, op: Op, src: Vec<usize>, len: usize) -> usize {
     dst
 }
 
+// Nonadjacent value producer and unequal query/key lengths exercise
+// both the lifetimes and independent pitches of interleaved attention.
+#[cfg(any(target_arch = "x86_64", feature = "wgpu"))]
+pub(crate) fn interleaved_plan(batch: usize, heads: usize, t: usize, q: usize, scale: f32) -> Plan {
+    use crate::backend::Map;
+    let v = batch * heads * t * 64;
+    let n = batch * heads * q * 64;
+    let mut p = Plan {
+        slots: vec![Slot {
+            size: v,
+            initial: None,
+        }],
+        steps: vec![],
+        input: 0,
+        input_shape: vec![batch, t, heads, 64],
+        outputs: vec![],
+        output_shapes: vec![vec![batch, q, heads, 64]],
+    };
+    let x = constant(&mut p, data(n, 3));
+    let key = constant(&mut p, data(v, 13));
+    let permute = |shape, strides| Op::Permute { shape, strides };
+    let raw = emit(&mut p, Op::Map(Map::Neg), vec![0], v);
+    let value = emit(
+        &mut p,
+        permute(
+            vec![batch, heads, t, 64],
+            vec![heads * t * 64, 64, heads * 64, 1],
+        ),
+        vec![raw],
+        v,
+    );
+    // If raw expires too early, this write may overwrite it.
+    let query = emit(&mut p, Op::Map(Map::Abs), vec![x], n);
+    let a = emit(
+        &mut p,
+        Op::Attention64 {
+            tokens: t,
+            queries: q,
+            scale,
+        },
+        vec![query, key, value],
+        n,
+    );
+    let result = emit(
+        &mut p,
+        permute(
+            vec![batch, q, heads, 64],
+            vec![heads * q * 64, 64, q * 64, 1],
+        ),
+        vec![a],
+        n,
+    );
+    p.outputs.push(result);
+    p
+}
+
 // K is [heads,64,tokens] and V is [heads,tokens,64].
 fn attention(p: &mut Plan, query: usize, m: usize, t: usize) -> usize {
     let len = p.slots[query].size;

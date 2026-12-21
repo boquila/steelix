@@ -39,7 +39,7 @@ enum Kernel<'a> {
     NormResidual(&'a Step, runs::Residual),
     Projection(&'a Step, projection::Store),
     Bfloat(&'a Step, projection::Store),
-    Rotated(&'a Step, heads::Transform),
+    Head(&'a Step, heads::Transform),
     RowStarts {
         rows: usize,
         tokens: usize,
@@ -57,7 +57,7 @@ enum Kernel<'a> {
 #[derive(Clone, Default)]
 struct Schedule {
     rows: Option<runs::Schedule>,
-    rotated: Vec<(usize, heads::Transform)>,
+    transforms: Vec<(usize, heads::Transform)>,
     stores: Vec<(usize, projection::Store)>,
     joins: Vec<(usize, join::Layout)>,
     bands: Vec<usize>,
@@ -67,22 +67,22 @@ struct Schedule {
 
 impl Schedule {
     fn build(p: &mut Plan) -> Self {
-        let mut rotated = heads::fuse(p);
+        let mut transforms = heads::fuse(p);
         if let Some(mut rows) = runs::schedule(p) {
-            rows.pack(p, &mut rotated);
+            rows.pack(p, &mut transforms);
             return Self {
                 rows: Some(rows),
-                rotated,
+                transforms,
                 ..Self::default()
             };
         }
-        let mut stores = projection::fuse(p, &mut rotated);
+        let mut stores = projection::fuse(p, &mut transforms);
         // Consume private copies last. Their sources now remain live until
         // the convolution reads them, even across intervening operations.
-        let joins = join::fuse(p, &mut rotated, &mut stores);
+        let joins = join::fuse(p, &mut transforms, &mut stores);
         Self {
             rows: None,
-            rotated,
+            transforms,
             stores,
             joins,
             bands: Vec::new(),
@@ -92,7 +92,7 @@ impl Schedule {
     }
 
     fn lower<'a>(self, steps: &'a [Step], slots: &mut Vec<Slot>) -> Vec<Command<'a>> {
-        let mut commands = runs::lower(steps, slots, self.rows, self.rotated);
+        let mut commands = runs::lower(steps, slots, self.rows, self.transforms);
         for (i, store) in self.stores {
             commands[i].kernel = Kernel::Projection(&steps[i], store);
         }

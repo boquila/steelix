@@ -53,68 +53,18 @@ pub(super) fn interleave(p: &mut Plan, kernels: &mut Vec<Kernel>) {
     let producer = p.producers();
     let mut drop = vec![false; p.steps.len()];
     for i in 0..p.steps.len() - 1 {
-        let s = &p.steps[i];
-        let Op::Attention64 {
-            tokens,
-            queries: count @ 8..,
-            ..
-        } = s.op
-        else {
+        let Some((j, heads)) = attention::interleaved(p, i, &uses, &producer) else {
             continue;
         };
-        let &[_, _, v] = s.src.as_slice() else {
-            continue;
-        };
-        let Some(j) = producer[v] else {
-            continue;
-        };
-        let value = &p.steps[j];
-        let result = &p.steps[i + 1];
-        let (
-            Op::Permute {
-                shape: x,
-                strides: a,
-            },
-            Op::Permute {
-                shape: y,
-                strides: b,
-            },
-        ) = (&value.op, &result.op)
-        else {
-            continue;
-        };
-        let &[batch, heads, t, 64] = x.as_slice() else {
-            continue;
-        };
-        let &[input] = value.src.as_slice() else {
-            continue;
-        };
-        if j >= i
-            || drop[j]
-            || uses[v] != 1
-            || uses[s.dst] != 1
-            || result.src != [s.dst]
-            || producer[input].is_some_and(|last| last >= j)
+        if drop[j]
             || [j, i, i + 1]
                 .iter()
                 .any(|&id| !matches!(kernels[id], Kernel::Generic))
-            || t != tokens
-            || heads < 2
-            || batch == 0
-            || y.as_slice() != [batch, count, heads, 64]
-            || value.len != p.slots[input].size
-            || result.len != s.len
-            || batch.checked_mul(heads).and_then(|h| h.checked_mul(t * 64)) != Some(value.len)
-            || batch
-                .checked_mul(heads)
-                .and_then(|h| h.checked_mul(count * 64))
-                != Some(s.len)
-            || a.as_slice() != [heads * t * 64, 64, heads * 64, 1]
-            || b.as_slice() != [heads * count * 64, 64, count * 64, 1]
         {
             continue;
         }
-        let dst = result.dst;
+        let input = p.steps[j].src[0];
+        let dst = p.steps[i + 1].dst;
         p.steps[i].src[2] = input;
         p.steps[i].dst = dst;
         kernels[i] = Kernel::Interleaved(heads);

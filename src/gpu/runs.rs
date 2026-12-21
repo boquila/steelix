@@ -166,7 +166,7 @@ pub(super) fn lower<'a>(
     steps: &'a [Step],
     slots: &mut Vec<Slot>,
     schedule: Option<Schedule>,
-    rotated: Vec<(usize, super::heads::Transform)>,
+    transforms: Vec<(usize, super::heads::Transform)>,
 ) -> Vec<Command<'a>> {
     let mut commands: Vec<_> = steps
         .iter()
@@ -180,8 +180,8 @@ pub(super) fn lower<'a>(
             command
         })
         .collect();
-    for (i, layout) in rotated {
-        commands[i].kernel = Kernel::Rotated(&steps[i], layout);
+    for (i, layout) in transforms {
+        commands[i].kernel = Kernel::Head(&steps[i], layout);
     }
     let Some(Schedule {
         first,
@@ -392,7 +392,7 @@ pub(super) fn index(rows: usize, tokens: usize, widths: &[usize]) -> (String, [u
 impl Schedule {
     // All participating projections already share the row map. Keep a
     // private intermediate packed through its last compatible reader.
-    pub(super) fn pack(&mut self, p: &mut Plan, rotated: &mut [(usize, Transform)]) {
+    pub(super) fn pack(&mut self, p: &mut Plan, transforms: &mut [(usize, Transform)]) {
         let uses = p.uses();
         let mut keep = vec![true; p.steps.len()];
         for triple in self.selected.windows(3) {
@@ -450,7 +450,7 @@ impl Schedule {
         for (i, _) in &mut self.sums {
             *i = remap[*i];
         }
-        for (i, _) in rotated {
+        for (i, _) in transforms {
             *i = remap[*i];
         }
         let mut keep = keep.into_iter();

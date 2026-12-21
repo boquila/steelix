@@ -1,6 +1,6 @@
-//! Write rotated queries or transposed keys from token-major projections.
+//! Fuse per-head transforms and avoid permutations around attention.
 use crate::backend::{
-    Op, Plan, Step,
+    Op, Plan, Step, attention,
     rotary::{self, Layout},
 };
 use std::fmt::Write;
@@ -8,6 +8,7 @@ use std::fmt::Write;
 #[derive(Clone, Copy)]
 pub(super) enum Transform {
     Permuted(Layout),
+    Interleaved(usize),
     Normalized { epsilon: f32 },
 }
 
@@ -15,7 +16,9 @@ pub(super) fn fuse(p: &mut Plan) -> Vec<(usize, Transform)> {
     if !p.steps.iter().any(|s| {
         matches!(
             s.op,
-            Op::Rotary { width: 64, .. } | Op::RotaryEmbedding { width: 256, .. }
+            Op::Rotary { width: 64, .. }
+                | Op::RotaryEmbedding { width: 256, .. }
+                | Op::Attention64 { queries: 8.., .. }
         )
     }) {
         return Vec::new();
@@ -26,7 +29,7 @@ pub(super) fn fuse(p: &mut Plan) -> Vec<(usize, Transform)> {
     enum Action {
         Keep,
         Skip,
-        Rotate(Transform),
+        Transform(Transform),
     }
     let mut actions = vec![Action::Keep; p.steps.len()];
     // Match the longest chain first, including any final scale.
@@ -34,11 +37,20 @@ pub(super) fn fuse(p: &mut Plan) -> Vec<(usize, Transform)> {
         if !matches!(actions[i], Action::Keep) {
             continue;
         }
-        if let Some((step, layout, chain)) = rotary::pattern(p, i, &uses, &producer)
+        if let Some((j, heads)) = attention::interleaved(p, i, &uses, &producer)
+            && matches!(actions[j], Action::Keep)
+            && matches!(actions[i + 1], Action::Keep)
+        {
+            p.steps[i].src[2] = p.steps[j].src[0];
+            actions[j] = Action::Skip;
+            p.steps[i].dst = p.steps[i + 1].dst;
+            actions[i] = Action::Transform(Transform::Interleaved(heads));
+            actions[i + 1] = Action::Skip;
+        } else if let Some((step, layout, chain)) = rotary::pattern(p, i, &uses, &producer)
             && chain.iter().all(|&j| matches!(actions[j], Action::Keep))
         {
             p.steps[i] = step;
-            actions[i] = Action::Rotate(Transform::Permuted(layout));
+            actions[i] = Action::Transform(Transform::Permuted(layout));
             for j in chain {
                 actions[j] = Action::Skip;
             }
@@ -59,25 +71,25 @@ pub(super) fn fuse(p: &mut Plan) -> Vec<(usize, Transform)> {
             let (x, scale) = (p.steps[j].src[0], p.steps[j].src[1]);
             p.steps[i].src[0] = x;
             p.steps[i].src.push(scale);
-            actions[i] = Action::Rotate(Transform::Normalized { epsilon });
+            actions[i] = Action::Transform(Transform::Normalized { epsilon });
             actions[j] = Action::Skip;
         }
     }
     // Several chains can be interleaved. Assign indices only once all
     // removed producers are known, retaining metadata for fused steps only.
-    let mut rotated = Vec::new();
+    let mut transforms = Vec::new();
     let mut index = 0;
     let mut actions = actions.into_iter();
     p.steps.retain(|_| {
         match actions.next().unwrap() {
             Action::Skip => return false,
-            Action::Rotate(layout) => rotated.push((index, layout)),
+            Action::Transform(layout) => transforms.push((index, layout)),
             Action::Keep => {}
         }
         index += 1;
         true
     });
-    rotated
+    transforms
 }
 
 pub(super) fn shader(

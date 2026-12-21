@@ -1,6 +1,7 @@
 //! One workgroup evaluates a tile of queries without materializing either
 //! score matrix. K arrives transposed, so adjacent lanes read adjacent keys.
 
+use crate::backend::{Op, Step};
 use std::fmt::Write;
 
 const PACKS: usize = 2; // Each vec4 holds four independent query rows.
@@ -8,13 +9,19 @@ const ROWS: usize = PACKS * 4;
 
 // The supported range spans 2..=5 keys per lane. At most 12 KiB of
 // workgroup memory: 8 rows of 320 probabilities plus 8 x 64 partials.
-pub(super) fn shader(
-    t: usize,
-    queries: usize,
-    scale: f32,
-    len: usize,
-    subgroups: bool,
-) -> (String, [u32; 2]) {
+pub(super) fn shader(s: &Step, heads: usize, subgroups: bool) -> (String, [u32; 2]) {
+    let Op::Attention64 {
+        tokens: t,
+        queries,
+        scale,
+    } = s.op
+    else {
+        unreachable!()
+    };
+    let len = s.len;
+    // Q and K are contiguous per head. A pitch of 64 also covers the
+    // ordinary head-major layout, without a branch inside the shader.
+    let pitch = heads * 64;
     let (lane, index) = if subgroups {
         (
             "@builtin(subgroup_invocation_id) local:u32,@builtin(subgroup_id) wave:u32",
@@ -40,8 +47,13 @@ pub(super) fn shader(
         {index}
         let tile = g.x+g.y*{gx}u;
         if(tile>={groups}u){{return;}}
-        let base=tile/{blocks}u*{t}u;
-        let qb=tile/{blocks}u*{queries}u;
+        let h=tile/{blocks}u;
+        let base=h*{t}u;
+        let qb=h*{queries}u;
+        let col=h%{heads}u;
+        let first=h-col;
+        let vb=(first*{t}u+col)*64u+lane;
+        let outbase=(first*{queries}u+col)*64u+lane;
         let row=tile%{blocks}u*{ROWS}u;
         let factor=vec4<f32>(bitcast<f32>({}u));",
         PACKS * 64,
@@ -126,14 +138,14 @@ pub(super) fn shader(
     let bound = t / unroll * unroll;
     write!(code, "for(var j=0u;j<{bound}u;j+={unroll}u){{").unwrap();
     for i in 0..unroll {
-        write!(code, "let a{i}=vec4<f32>(value[(base+j+{i}u)*64u+lane]);").unwrap();
+        write!(code, "let a{i}=vec4<f32>(value[vb+(j+{i}u)*{pitch}u]);").unwrap();
         for r in 0..PACKS {
             write!(code, "v{r}=fma(weights[{}u+j],a{i},v{r});", r * t + i).unwrap();
         }
     }
     code.push('}');
     for i in bound..t {
-        write!(code, "let a{i}=vec4<f32>(value[(base+{i}u)*64u+lane]);").unwrap();
+        write!(code, "let a{i}=vec4<f32>(value[vb+{i}u*{pitch}u]);").unwrap();
         for r in 0..PACKS {
             write!(code, "v{r}=fma(weights[{}u],a{i},v{r});", r * t + i).unwrap();
         }
@@ -141,7 +153,7 @@ pub(super) fn shader(
     for r in 0..ROWS {
         write!(
             code,
-            "if(row+{r}u<{queries}u){{dst[(qb+row+{r}u)*64u+lane]=v{}[{}];}}",
+            "if(row+{r}u<{queries}u){{dst[outbase+(row+{r}u)*{pitch}u]=v{}[{}];}}",
             r / 4,
             r % 4
         )

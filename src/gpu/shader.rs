@@ -113,10 +113,13 @@ impl super::Kernel<'_> {
                     matmul::projection(m, k, n, s.len, store, weights, !widths.is_empty()).unwrap(),
                 );
             }
-            Self::Rotated(s, super::heads::Transform::Permuted(layout)) => {
+            Self::Head(s, super::heads::Transform::Interleaved(heads)) => {
+                super::attention::shader(s, heads, false)
+            }
+            Self::Head(s, super::heads::Transform::Permuted(layout)) => {
                 super::heads::shader(s, layout)
             }
-            Self::Rotated(s, super::heads::Transform::Normalized { epsilon }) => {
+            Self::Head(s, super::heads::Transform::Normalized { epsilon }) => {
                 super::heads::normalize(s, epsilon)
             }
             Self::RowStarts {
@@ -194,15 +197,8 @@ fn standard(s: &Step) -> Program {
     if let Op::Attention32 { tokens } = s.op {
         return cleared(attention32::shader(tokens, s.len));
     }
-    if let Op::Attention64 {
-        tokens,
-        queries,
-        scale,
-    } = s.op
-    {
-        return cleared(super::attention::shader(
-            tokens, queries, scale, s.len, false,
-        ));
+    if matches!(s.op, Op::Attention64 { .. }) {
+        return cleared(super::attention::shader(s, 1, false));
     }
     if let Op::MatMul { m, k, n } = s.op
         && m < 64

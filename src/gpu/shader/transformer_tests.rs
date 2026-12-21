@@ -106,6 +106,73 @@ fn rotated_heads_do_not_consume_a_previous_scale() {
 }
 
 #[test]
+fn interleaved_attention_lifetimes_and_portable_shader() {
+    use super::super::{Kernel, Schedule, heads};
+    use wgpu::naga::{front::wgsl, valid};
+    for (t, q) in [(157, 11), (201, 201)] {
+        let mut p = crate::backend::attention::interleaved_plan(2, 3, t, q, -0.125);
+        for id in [4, 6] {
+            let mut observed = p.clone();
+            observed.outputs.push(id);
+            assert!(heads::fuse(&mut observed).is_empty());
+            assert_eq!(observed.steps.len(), 5);
+        }
+        let schedule = Schedule::build(&mut p);
+        assert_eq!(p.steps.len(), 3);
+        assert_eq!(p.steps[2].src, [5, 2, 3]);
+        p.reuse();
+        let commands = schedule.lower(&p.steps, &mut p.slots);
+        let cmd = commands.last().unwrap();
+        assert!(matches!(
+            cmd.kernel,
+            Kernel::Head(_, heads::Transform::Interleaved(3))
+        ));
+        assert_eq!(cmd.src[2], commands[0].dst);
+        assert_eq!(cmd.dst, p.outputs[0]);
+        assert!(!cmd.src.contains(&cmd.dst));
+        assert_ne!(cmd.src[0], cmd.src[2]);
+        let (source, grid) = cmd.kernel.generate();
+        assert_eq!(grid, [(6 * q.div_ceil(8)) as u32, 1]);
+        let module =
+            wgsl::parse_str(&source).unwrap_or_else(|e| panic!("{}", e.emit_to_string(&source)));
+        valid::Validator::new(valid::ValidationFlags::all(), valid::Capabilities::empty())
+            .validate(&module)
+            .unwrap();
+    }
+}
+
+#[test]
+#[ignore = "requires a WGPU adapter"]
+fn interleaved_attention_matches_explicit_permutations_on_wgpu() -> crate::Result<()> {
+    for (batch, heads, t, q) in [(2, 3, 157, 11), (2, 6, 201, 201)] {
+        let p = crate::backend::attention::interleaved_plan(batch, heads, t, q, -0.125);
+        // Keep both kernels on the same backend. Exposing the original
+        // attention output forces the reference to retain both permutes.
+        let mut visible = p.clone();
+        visible.outputs.push(6);
+        visible.output_shapes.push(vec![batch, heads, q, 64]);
+        let mut explicit = Wgpu.compile_imported(ImportedPlan(visible))?;
+        let mut fused = Wgpu.compile_imported(ImportedPlan(p))?;
+        let out =
+            |shape: [usize; 4]| Tensor::from_array((shape, vec![f32::NAN; batch * q * heads * 64]));
+        let mut expected = [out([batch, q, heads, 64])?, out([batch, heads, q, 64])?];
+        let mut actual = [out([batch, q, heads, 64])?];
+        for seed in [29, 37] {
+            let input: Vec<_> = (0..batch * t * heads * 64)
+                .map(|i| ((i * seed + i / 7) % 137) as f32 * 0.003 - 0.18)
+                .collect();
+            explicit.run(&input, &mut expected)?;
+            fused.run(&input, &mut actual)?;
+            for (&a, &b) in actual[0].as_slice().iter().zip(expected[0].as_slice()) {
+                assert!(a.is_finite());
+                assert_eq!(a.to_bits(), b.to_bits());
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn rotated_head_shaders_validate() {
     use super::super::{Kernel, heads, runs};
     use wgpu::naga::{front::wgsl, valid};
@@ -141,7 +208,7 @@ fn rotated_head_shaders_validate() {
         let schedule = runs::schedule(&p);
         p.reuse();
         let commands = runs::lower(&p.steps, &mut p.slots, schedule, rotated);
-        let Kernel::Rotated(step, heads::Transform::Permuted(layout)) = commands[1].kernel else {
+        let Kernel::Head(step, heads::Transform::Permuted(layout)) = commands[1].kernel else {
             panic!("head fusion was lost during lowering")
         };
         assert_eq!(layout.transpose, transpose);
@@ -1185,7 +1252,8 @@ fn projection_stages_each_depth_slice_in_order() {
         let mut w = vec![0.0; 2 * k * n];
         let mut expected = Vec::with_capacity(2 * m * n);
         for b in 0..2 {
-            let select = |j| (j + b * 31) % k;
+            // The two half-depth offsets cover every tile even when n < k.
+            let select = |j| (j + b * (k / 2)) % k;
             for j in 0..n {
                 w[(b * k + select(j)) * n + j] = 1.0;
             }
@@ -1553,7 +1621,7 @@ fn validate_projection_store(mut p: Plan) {
     cmds[0].kernel = Kernel::Projection(&p.steps[0], stores[0].1);
     assert!(matches!(
         cmds[1].kernel,
-        Kernel::Rotated(_, heads::Transform::Permuted(_))
+        Kernel::Head(_, heads::Transform::Permuted(_))
     ));
     assert_eq!(cmds[0].src[0], cmds[0].src[3]);
     assert!(!cmds[0].src.contains(&cmds[0].dst));
@@ -1742,7 +1810,7 @@ fn projection_residual_keeps_normalized_rotation() {
     let commands = runs::lower(&p.steps, &mut p.slots, None, rotated);
     assert!(matches!(
         commands[1].kernel,
-        Kernel::Rotated(_, heads::Transform::Normalized { .. })
+        Kernel::Head(_, heads::Transform::Normalized { .. })
     ));
     assert_eq!(commands[1].src.len(), 5);
     assert_eq!(commands[1].dst, p.outputs[1]);

@@ -15,7 +15,7 @@ const ROW: &str = "
 
 pub(super) fn program(kernel: &Kernel<'_>) -> Option<(Source, [u32; 2])> {
     let step = match kernel {
-        Kernel::Standard(s) | Kernel::NormResidual(s, _) | Kernel::Rotated(s, _) => *s,
+        Kernel::Standard(s) | Kernel::NormResidual(s, _) | Kernel::Head(s, _) => *s,
         _ => return None,
     };
     let width = match step.op {
@@ -50,7 +50,7 @@ pub(super) fn program(kernel: &Kernel<'_>) -> Option<(Source, [u32; 2])> {
                 width: 256,
                 positions,
             },
-            Kernel::Rotated(_, heads::Transform::Normalized { epsilon }),
+            Kernel::Head(_, heads::Transform::Normalized { epsilon }),
         ) => rotary(*heads, *positions, *epsilon),
         _ => return None,
     };
@@ -286,7 +286,7 @@ mod tests {
             width: 256,
             positions: 32,
         };
-        check(Kernel::Rotated(
+        check(Kernel::Head(
             &step,
             heads::Transform::Normalized { epsilon },
         ));

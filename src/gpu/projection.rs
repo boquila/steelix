@@ -129,7 +129,7 @@ fn fold(mat: &mut Step, rest: &[Step], slots: &[Slot], uses: &[usize]) -> Option
     Some(Store::Bias { first })
 }
 
-pub(super) fn fuse(p: &mut Plan, rotated: &mut [(usize, Transform)]) -> Vec<(usize, Store)> {
+pub(super) fn fuse(p: &mut Plan, transforms: &mut [(usize, Transform)]) -> Vec<(usize, Store)> {
     if !p.steps.iter().any(|s| matches!(s.op, Op::MatMul { .. })) {
         return Vec::new();
     }
@@ -138,7 +138,7 @@ pub(super) fn fuse(p: &mut Plan, rotated: &mut [(usize, Transform)]) -> Vec<(usi
     let len = old.len();
     let mut steps = Vec::with_capacity(len);
     let mut stores = Vec::new();
-    let mut heads = rotated.iter_mut().peekable();
+    let mut heads = transforms.iter_mut().peekable();
     while let Some(first) = old.as_slice().first() {
         let i = len - old.len();
         // Keep the two projections in one dispatch. The shared matcher
@@ -164,8 +164,8 @@ pub(super) fn fuse(p: &mut Plan, rotated: &mut [(usize, Transform)]) -> Vec<(usi
             continue;
         }
         let mut mat = old.next().unwrap();
-        // Neither kind of annotated rotation can be consumed here.
-        // Relocate both in their original ascending order.
+        // Head transforms survive projection folding. Carry their indices
+        // forward in the original order as earlier steps disappear.
         if let Some((index, _)) = heads.next_if(|head| head.0 == i) {
             *index = steps.len();
         }
