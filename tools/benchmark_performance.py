@@ -39,7 +39,7 @@ def command(*args):
     return subprocess.check_output(args, cwd=ROOT, text=True).strip()
 
 
-def build():
+def build(cache=CACHE):
     suffix = ".exe" if os.name == "nt" else ""
     binaries = {}
     dll = heap_counts.runtime()
@@ -65,7 +65,7 @@ def build():
                 "--manifest-path",
                 "tools/benchmark/Cargo.toml",
                 "--target-dir",
-                CACHE,
+                cache,
                 *flags,
             ],
             cwd=ROOT,
@@ -73,7 +73,7 @@ def build():
             check=True,
         )
         for runtime in RUNTIMES:
-            exe = CACHE / "release" / (runtime + "-bench" + suffix)
+            exe = cache / "release" / (runtime + "-bench" + suffix)
             # Keep both builds next to the provider libraries.
             binaries[runtime, mode] = shutil.copyfile(
                 exe, exe.with_name(f"{runtime}-{mode}{suffix}")
@@ -293,7 +293,10 @@ def prepare(model, args):
     return sources, expected, [out.name for out in ref.get_outputs()]
 
 
-def launch(model, binary, batch, backend, mode, runs, save=False, *, asan=None):
+def launch(
+    model, binary, batch, backend, mode, runs, save=False, *, asan=None,
+    cache=CACHE, warmup=WARMUP, webgpu=None, profile=False, require_joint=True,
+):
     env = os.environ.copy()
     if asan:
         env["PATH"] = str(asan.parent) + os.pathsep + env["PATH"]
@@ -302,24 +305,26 @@ def launch(model, binary, batch, backend, mode, runs, save=False, *, asan=None):
         env.pop("ASAN_WIN_CONTINUE_ON_INTERCEPTION_FAILURE", None)
     # Isolate test shader caches from a full desktop driver cache. Both
     # runners inherit this path, including the accuracy pass that primes it.
-    shader_cache = CACHE / "shader-cache"
+    shader_cache = cache / "shader-cache"
     shader_cache.mkdir(exist_ok=True, parents=True)
     env["__GL_SHADER_DISK_CACHE_PATH"] = str(shader_cache)
-    env.pop("SAVE_OUTPUTS", None)
-    env.pop("ORT_ALLOW_CPU_FALLBACK", None)
-    env.pop("ORT_SEQUENTIAL", None)
-    env["BENCH_WARMUP"] = str(1 if save else WARMUP)
-    if (
-        model in ("dinov3-vits16", GEMMA)
-        and backend == "wgpu"
-        and binary.name.startswith("ort-")
-    ):
-        env["ORT_ALLOW_CPU_FALLBACK"] = "1"
+    for key in ("SAVE_OUTPUTS", "ORT_ALLOW_CPU_FALLBACK", "ORT_SEQUENTIAL",
+                "ORT_WEBGPU_API", "ORT_PROFILE_PATH"):
+        env.pop(key, None)
+    env["BENCH_WARMUP"] = str(1 if save else warmup)
+    folder = cache / str(batch)
+    if backend == "wgpu" and binary.name.startswith("ort-"):
+        if webgpu or model in ("dinov3-vits16", GEMMA):
+            env["ORT_ALLOW_CPU_FALLBACK"] = "1"
+        if webgpu:
+            env["ORT_WEBGPU_API"] = webgpu
+        if profile and save:
+            env["ORT_PROFILE_PATH"] = str(folder / "trace")
     if save:
         env["SAVE_OUTPUTS"] = "1"
-        (CACHE / str(batch) / "outputs.json").unlink(missing_ok=True)
+        (folder / "outputs.json").unlink(missing_ok=True)
     result = subprocess.run(
-        [binary, CACHE / str(batch), backend, str(THREADS), str(runs), mode],
+        [binary, folder, backend, str(THREADS), str(runs), mode],
         cwd=ROOT,
         env=env,
         check=False,
@@ -337,11 +342,23 @@ def launch(model, binary, batch, backend, mode, runs, save=False, *, asan=None):
     ):
         raise ValueError("Incomplete trial")
     info["cpu_fallback_allowed"] = "ORT_ALLOW_CPU_FALLBACK" in env
-    if (
-        binary.name.startswith("steelix-")
-        and f"execution_batch={batch}" not in result.stderr.splitlines()
-    ):
-        raise ValueError("Expected native batch execution")
+    if "ORT_PROFILE_PATH" in env:
+        (trace,) = [line.removeprefix("profile=") for line in result.stderr.splitlines() if line.startswith("profile=")]
+        info["profile"] = trace
+    if binary.name.startswith("steelix-"):
+        (n,) = [int(line.removeprefix("execution_batch=")) for line in result.stderr.splitlines() if line.startswith("execution_batch=")]
+        if require_joint and n != batch:
+            raise ValueError("Expected native batch execution")
+        if not require_joint:
+            info["execution_batch"] = n
+    if asan:
+        counts = info["allocation_counters"]["heap"]
+        # Windows can load a DLL from the executable directory before PATH.
+        counts["runtime_sha256"] = sha256(Path(counts.pop("module")).read_bytes()).hexdigest()
+        if counts["runtime_sha256"] != sha256(asan.read_bytes()).hexdigest():
+            raise ValueError("Unexpected ASan library loaded")
+        counts["collector"] = heap_counts.COLLECTOR
+        heap_counts.counts(counts, runs)
     return info, ort_build(result.stderr) if binary.name.startswith("ort-") else None
 
 
@@ -536,14 +553,8 @@ def measure(model, args, binaries):
                                 "Windows heap pass changed provider or device"
                             )
                         counts = sample["allocation_counters"]["heap"]
-                        # Windows may resolve a DLL from the executable directory
-                        # before searching PATH. Publish only the hash, never a user path.
-                        dll = Path(counts.pop("module"))
-                        counts["runtime_sha256"] = sha256(dll.read_bytes()).hexdigest()
                         if counts["runtime_sha256"] != data["binaries"]["msvc-asan"]:
-                            raise ValueError("Unexpected ASan library loaded")
-                        counts["collector"] = heap_counts.COLLECTOR
-                        heap_counts.counts(counts, runs)
+                            raise ValueError("ASan library changed during the comparison")
                         record["allocation_counters"]["heap"] = counts
                     record.update(
                         model=model,

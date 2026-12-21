@@ -301,7 +301,7 @@ def run(args, backend, batch, runtimes, photos=None):
     shader_cache = BIN.parent / "shader-cache"
     shader_cache.mkdir(exist_ok=True, parents=True)
     env["__GL_SHADER_DISK_CACHE_PATH"] = str(shader_cache)
-    for key in ("ORT_ALLOW_CPU_FALLBACK", "ORT_SEQUENTIAL", "SAVE_OUTPUTS"):
+    for key in ("ORT_ALLOW_CPU_FALLBACK", "ORT_SEQUENTIAL", "SAVE_OUTPUTS", "ORT_WEBGPU_API", "ORT_PROFILE_PATH"):
         env.pop(key, None)
     failures = []
     matched = set()
