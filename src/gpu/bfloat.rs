@@ -75,25 +75,12 @@ pub(super) fn pack(p: &mut Plan, uses: &[usize]) -> Vec<usize> {
     selected
 }
 
-// The portable allocator renumbers slots. Track original step indices
-// through lowering, skipping the two synthetic row-index commands.
-pub(super) fn bind(commands: &mut [Command<'_>], selected: Vec<usize>) {
-    let mut indices = selected.into_iter().peekable();
-    let steps = commands
-        .iter_mut()
-        .filter(|c| !matches!(c.kernel, Kernel::RowStarts { .. } | Kernel::RowIndex { .. }));
-    for (i, c) in steps.enumerate() {
-        if indices.peek() != Some(&i) {
-            continue;
-        }
-        let (s, store) = match c.kernel {
-            Kernel::Standard(s) => (s, Store::Dense),
-            Kernel::Compact(s) => (s, Store::Compact),
-            Kernel::Projection(s, store) => (s, store),
-            _ => unreachable!("expected a matrix projection"),
-        };
-        c.kernel = Kernel::Bfloat(s, store);
-        indices.next();
-    }
-    assert!(indices.next().is_none());
+pub(super) fn bind(c: &mut Command<'_>) {
+    let (s, store) = match c.kernel {
+        Kernel::Standard(s) => (s, Store::Dense),
+        Kernel::Compact(s) => (s, Store::Compact),
+        Kernel::Projection(s, store) => (s, store),
+        _ => unreachable!("expected a matrix projection"),
+    };
+    c.kernel = Kernel::Bfloat(s, store);
 }

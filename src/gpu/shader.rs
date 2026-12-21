@@ -95,6 +95,7 @@ impl super::Kernel<'_> {
     pub(super) fn program_with_grids(&self, widths: &[usize]) -> Program {
         let plain = match *self {
             Self::Standard(s) => return standard(s),
+            Self::Winograd(c) => return staged(super::winograd::shader(c)),
             Self::Gated(c, inputs) => return staged(matmul::gated(*c, inputs)),
             Self::Joined(c, parts) => return staged(matmul::joined(*c, parts)),
             Self::Projection(s, store) | Self::Bfloat(s, store) => {
@@ -698,7 +699,7 @@ fn standard(s: &Step) -> Program {
 }
 
 // Reuse the standalone unary formulas at the final convolution store.
-fn activate(code: &mut String, var: &str, ty: &str, kind: Activation) {
+pub(super) fn activate(code: &mut String, var: &str, ty: &str, kind: Activation) {
     match kind {
         Activation::Identity => (),
         Activation::Relu => write!(code, "{var}=max({ty}(0.0),{var});").unwrap(),

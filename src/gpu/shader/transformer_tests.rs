@@ -441,6 +441,187 @@ fn projection_bias_and_skip_on_wgpu() {
     );
 }
 
+fn transform_case() -> Conv {
+    Conv {
+        input: [3, 6, 10, 48],
+        output: [3, 6, 10, 64],
+        activation: Activation::Relu,
+        ..narrow_case(48, 64, 3)
+    }
+}
+
+#[test]
+fn transformed_filters_require_complete_private_tiles() {
+    use crate::gpu::{Kernel, winograd};
+    let c = transform_case();
+    let kernel = Kernel::Winograd(c);
+    assert_eq!(kernel.program().1, [2, 3]);
+    assert_staged_projection(&kernel);
+    let len = c.output.iter().product();
+    let w = 3 * 3 * 48 * 64;
+    let input = c.input.iter().product();
+    let p = Plan {
+        input: 0,
+        input_shape: c.input.to_vec(),
+        outputs: vec![3],
+        output_shapes: vec![c.output.to_vec()],
+        steps: vec![Step {
+            op: Op::Conv(c),
+            src: vec![0, 1, 2],
+            dst: 3,
+            len,
+        }],
+        slots: vec![
+            Slot {
+                size: input,
+                initial: None,
+            },
+            Slot {
+                size: w,
+                initial: Some(vec![0.25; w]),
+            },
+            Slot {
+                size: 64,
+                initial: Some(vec![0.; 64]),
+            },
+            Slot {
+                size: len,
+                initial: None,
+            },
+        ],
+    };
+    let pack = |p: &mut Plan| winograd::pack(p, &p.uses());
+    let mut regular = p.clone();
+    assert_eq!(pack(&mut regular), [0]);
+    assert_eq!(regular.slots[1].size, 16 * 48 * 64);
+    let mut visible = p.clone();
+    visible.outputs.push(1);
+    visible.output_shapes.push(vec![3, 3, 48, 64]);
+    assert!(pack(&mut visible).is_empty());
+    let mut shared = p.clone();
+    shared.slots.push(Slot {
+        size: len,
+        initial: None,
+    });
+    shared.steps.push(Step {
+        dst: 4,
+        ..p.steps[0].clone()
+    });
+    assert!(pack(&mut shared).is_empty());
+    let mut overflow = p.clone();
+    overflow.slots[1].initial.as_mut().unwrap()[0] = f32::MAX;
+    assert!(pack(&mut overflow).is_empty());
+    assert_eq!(overflow.slots[1].initial.as_ref().unwrap()[0], f32::MAX);
+    let mut tiny = p.clone();
+    let weights = tiny.slots[1].initial.as_mut().unwrap();
+    weights.fill(0.);
+    // An input of 2^126 amplifies this normal center tap to 1 + 1/256.
+    // Dividing the transformed tap by 16384 would erase the low bit.
+    weights[4 * 48 * 64] = f32::MIN_POSITIVE * (1. + 1. / 256.);
+    assert!(pack(&mut tiny).is_empty());
+    let mut cancel = p.clone();
+    let weights = cancel.slots[1].initial.as_mut().unwrap();
+    weights.fill(0.);
+    weights[0] = 65_536. * f32::MIN_POSITIVE;
+    weights[48 * 64] = -weights[0] * (1. + 1. / 256.);
+    assert!(pack(&mut cancel).is_empty());
+    for (h, w, k, n) in [
+        (2, 2, 48, 64),
+        (5, 10, 48, 64),
+        (6, 9, 48, 64),
+        (6, 10, 40, 64),
+        (6, 10, 48, 48),
+    ] {
+        let mut other = p.clone();
+        let size = 9 * k * n;
+        other.slots[1] = Slot {
+            size,
+            initial: Some(vec![1.; size]),
+        };
+        other.steps[0].op = Op::Conv(Conv {
+            input: [3, h, w, k],
+            output: [3, h, w, n],
+            ..c
+        });
+        assert!(pack(&mut other).is_empty());
+    }
+}
+
+#[test]
+#[ignore = "requires a WGPU adapter"]
+fn transformed_filters_handle_partial_groups_on_wgpu() {
+    let c = transform_case();
+    let [b, h, w, k] = c.input;
+    let n = c.output[3];
+    let x: Vec<_> = (0..b * h * w * k).map(|i| (i % 37) as f32 - 18.).collect();
+    let weights: Vec<_> = (0..9 * k * n)
+        .map(|i| ((i * 3 + i / 137) % 13) as f32 - 6.)
+        .collect();
+    let bias: Vec<_> = (0..n).map(|i| i as f32 - 26.).collect();
+    let mut expected = Vec::with_capacity(b * h * w * n);
+    // Exact integer products. Test all nine taps, including zeros outside
+    // each image and partial 16-tile groups spanning sample boundaries.
+    for sample in 0..b {
+        for y in 0..h {
+            for x0 in 0..w {
+                for (col, &offset) in bias.iter().enumerate() {
+                    let mut sum = offset;
+                    for t in 0..9 {
+                        let iy = (y + t / 3).wrapping_sub(1);
+                        let ix = (x0 + t % 3).wrapping_sub(1);
+                        if iy < h && ix < w {
+                            let p = ((sample * h + iy) * w + ix) * k;
+                            for d in 0..k {
+                                sum += x[p + d] * weights[(t * k + d) * n + col];
+                            }
+                        }
+                    }
+                    expected.push(sum.max(0.));
+                }
+            }
+        }
+    }
+    check(Op::Conv(c), &[&x, &weights, &bias], &expected);
+}
+
+#[test]
+#[ignore = "requires a WGPU adapter"]
+fn transformed_filters_preserve_finite_large_and_signed_results_on_wgpu() {
+    let c = Conv {
+        activation: Activation::Identity,
+        ..transform_case()
+    };
+    let [b, h, w, k] = c.input;
+    let n = c.output[3];
+    let mut x = vec![0.; b * h * w * k];
+    let mut weights = vec![0.; 9 * k * n];
+    let large = f32::from_bits(254 << 23);
+    for p in [0, 1, w, w + 1] {
+        x[p * k] = large;
+    }
+    weights[0] = 1.;
+    weights[8 * k * n] = 1.;
+    let bias = vec![0.; n];
+    let mut expected = vec![0.; b * h * w * n];
+    // Opposite corners of the filter cannot both hit the 2×2 input
+    // block. The forward transform can nevertheless reach twice 2^127
+    // if its products are not scaled.
+    for p in [0, w + 1, w + 2, 2 * w + 1, 2 * w + 2] {
+        expected[p * n] = large;
+    }
+    check(Op::Conv(c), &[&x, &weights, &bias], &expected);
+    for (i, v) in x.iter_mut().enumerate() {
+        *v = (i % 59) as f32 / 79. - 0.3;
+    }
+    for (i, v) in weights.iter_mut().enumerate() {
+        *v = ((i + i / 101) % 43) as f32 / 211. - 0.1;
+    }
+    let op = Op::Conv(c);
+    let inputs = [x.as_slice(), weights.as_slice(), bias.as_slice()];
+    crate::cpu::execute(&op, |i| inputs[i], &mut expected);
+    check(op, &inputs, &expected);
+}
+
 fn narrow_case(ic: usize, oc: usize, k: usize) -> Conv {
     Conv {
         input: [2, 13, 11, ic],

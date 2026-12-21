@@ -12,6 +12,7 @@ mod projection;
 mod replay;
 mod runs;
 mod shader;
+mod winograd;
 use crate::{Result, backend::*, value::Tensor};
 use anyhow::{Context, ensure};
 use std::borrow::Cow;
@@ -29,6 +30,7 @@ struct Command<'a> {
 
 enum Kernel<'a> {
     Standard(&'a Step),
+    Winograd(Conv),
     Gated(&'a Conv, usize),
     Joined(&'a Conv, join::Layout),
     Compact(&'a Step),
@@ -56,6 +58,7 @@ struct Schedule {
     rotated: Vec<(usize, heads::Transform)>,
     stores: Vec<(usize, projection::Store)>,
     joins: Vec<(usize, join::Layout)>,
+    winograd: Vec<usize>,
     bfloat: Vec<usize>,
 }
 
@@ -80,6 +83,7 @@ impl Schedule {
             stores,
             joins,
             bfloat: Vec::new(),
+            winograd: Vec::new(),
         }
     }
 
@@ -94,11 +98,30 @@ impl Schedule {
             };
             commands[i].kernel = Kernel::Joined(c, parts);
         }
-        if !self.bfloat.is_empty() {
-            bfloat::bind(&mut commands, self.bfloat);
-        }
+        bind_packed(&mut commands, self.bfloat, bfloat::bind);
+        bind_packed(&mut commands, self.winograd, winograd::bind);
         commands
     }
+}
+
+// The portable allocator renumbers slots. Track original step indices
+// through lowering, skipping the two synthetic row-index commands.
+fn bind_packed(commands: &mut [Command<'_>], selected: Vec<usize>, bind: fn(&mut Command<'_>)) {
+    if selected.is_empty() {
+        return;
+    }
+    let mut indices = selected.into_iter().peekable();
+    let steps = commands
+        .iter_mut()
+        .filter(|c| !matches!(c.kernel, Kernel::RowStarts { .. } | Kernel::RowIndex { .. }));
+    for (i, c) in steps.enumerate() {
+        if indices.peek() != Some(&i) {
+            continue;
+        }
+        bind(c);
+        indices.next();
+    }
+    assert!(indices.next().is_none());
 }
 
 impl<'a> Command<'a> {
@@ -207,6 +230,7 @@ impl Wgpu {
                 slot.initial = None;
             }
         }
+        schedule.winograd = winograd::pack(&mut plan.0, &uses);
         schedule.bfloat = bfloat::pack(&mut plan.0, &uses);
         let (adapter, device, queue) = open()?;
         #[cfg(any(target_os = "linux", target_os = "windows"))]
