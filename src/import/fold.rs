@@ -1,5 +1,49 @@
 use super::*;
 
+// Compare the physical permutations across reshapes. Each run of
+// adjacent axes has the same order in the source and destination.
+// A reshape may split or join such a run without moving the data.
+pub(super) fn inverse(first: &Op, second: &Op) -> bool {
+    let (
+        Op::Permute {
+            shape: a,
+            strides: x,
+        },
+        Op::Permute {
+            shape: b,
+            strides: y,
+        },
+    ) = (first, second)
+    else {
+        return false;
+    };
+    // Visit fastest-changing axes first. Record extent and the two
+    // strides in elements. The importer already checked both shapes.
+    let runs = |shape: &[usize], strides: &[usize]| {
+        let mut spans = Vec::<(usize, usize, usize)>::new();
+        let mut output = 1;
+        for (&extent, &input) in shape.iter().zip(strides).rev() {
+            if extent == 1 {
+                continue;
+            }
+            if let Some((len, step, _)) = spans.last_mut()
+                && input == *len * *step
+            {
+                *len *= extent;
+            } else {
+                spans.push((extent, input, output));
+            }
+            output *= extent;
+        }
+        spans
+    };
+    let mut before = runs(a, x);
+    before.sort_unstable_by_key(|&(_, input, _)| input);
+    before.into_iter().eq(runs(b, y)
+        .into_iter()
+        .map(|(len, input, output)| (len, output, input)))
+}
+
 // A leading-axis gather from [part, ..., channel] can copy a column
 // range directly from [..., part, channel]. Match the physical strides
 // even across reshapes. The liveness walk retains exposed intermediates.

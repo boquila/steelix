@@ -1903,6 +1903,69 @@ fn independent_batch_pads_each_flattened_sample() {
 }
 
 #[test]
+fn inverse_transposes_across_a_reshape_keep_visible_intermediates() {
+    let transpose = |src: &str, dst: &str, axes: &[i64]| {
+        let mut op = node("Transpose", &[src], &[dst]);
+        op.attrs.push(Attr {
+            name: "perm".into(),
+            ints: axes.to_vec(),
+            ..Default::default()
+        });
+        op
+    };
+    let x = Array4::from_shape_fn((2, 3, 2, 5), |(b, h, w, c)| {
+        (b * 30 + h * 10 + w * 5 + c) as f32
+    });
+    let flat: Vec<_> = x
+        .view()
+        .permuted_axes([0, 3, 1, 2])
+        .iter()
+        .copied()
+        .collect();
+    for (shape, cancels) in [([2, 5, 6], true), ([2, 6, 5], false)] {
+        for visible in [false, true] {
+            let outputs = if visible {
+                &["out", "flat"][..]
+            } else {
+                &["out"][..]
+            };
+            let graph = model(
+                &[2, 3, 2, 5],
+                vec![
+                    transpose("x", "planes", &[0, 3, 1, 2]),
+                    node("Reshape", &["planes", "shape"], &["flat"]),
+                    transpose("flat", "out", &[0, 2, 1]),
+                ],
+                vec![integers("shape", &shape)],
+                outputs,
+            );
+            // Compare logical slots before the arena reuses the input buffer.
+            let (plan, _, _) = crate::import::load_batch(graph.as_slice(), None, None).unwrap();
+            assert_eq!(plan.outputs[0] == plan.input, cancels);
+            assert_eq!(
+                plan.steps.len(),
+                if cancels { usize::from(visible) } else { 2 }
+            );
+            let mut session = Session::builder().commit_from_memory(&graph).unwrap();
+            let out = session
+                .run(inputs!["x"=>TensorRef::from_array_view(x.view()).unwrap()])
+                .unwrap();
+            let [b, a, c] = shape.map(|n| n as usize);
+            let expected: Vec<_> = ndarray::ArrayView3::from_shape((b, a, c), &flat)
+                .unwrap()
+                .permuted_axes([0, 2, 1])
+                .iter()
+                .copied()
+                .collect();
+            assert_eq!(out[0].as_slice(), expected);
+            if visible {
+                assert_eq!(out[1].as_slice(), flat);
+            }
+        }
+    }
+}
+
+#[test]
 fn specialization_keeps_samples_independent() {
     let mut transpose = node("Transpose", &["x"], &["t"]);
     transpose.attrs.push(Attr {

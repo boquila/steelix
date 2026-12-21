@@ -556,6 +556,20 @@ impl Builder {
             shape: shape.clone(),
             strides: p.iter().map(|&i| s[i]).collect(),
         };
+        if let Some(prev) = self.plan.steps.last()
+            && prev.dst == x.id
+            && fold::inverse(&prev.op, &op)
+        {
+            // The liveness pass keeps the first transpose if it has
+            // another use or is itself a graph output.
+            let id = prev.src[0];
+            self.private_weights.remove(&id);
+            return Ok(Data {
+                id,
+                shape,
+                nhwc: false,
+            });
+        }
         if let Some(data) = &self.plan.slots[x.id].initial {
             let mut out = vec![0.; size(&shape)?];
             crate::cpu::execute(&op, |_| data, &mut out);
