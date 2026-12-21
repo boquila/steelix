@@ -701,11 +701,11 @@ fn adjacent_wide_projections_pool_separately_on_wgpu() {
     // Partial final column tile. Every sample has its maximum at a
     // different end of the window in even and odd columns.
     let n = 4100;
-    let x: Vec<_> = (0..4 * 64 * 128).map(|i| (i / 128) as f32).collect();
+    let x: Vec<_> = (0..3 * 64 * 128).map(|i| (i / 128) as f32).collect();
     let b: Vec<_> = (0..128 * n)
         .map(|i| if i % 2 == 0 { 1. } else { -1. })
         .collect();
-    let expected: Vec<_> = (0..4 * n)
+    let expected: Vec<_> = (0..3 * n)
         .map(|i| {
             let start = (i / n * 64) as f32;
             if i % 2 == 0 {
@@ -1013,6 +1013,8 @@ fn channel_gate_bindings_validate() {
         (144, 32, false, false),
         (128, 68, true, false),
         (192, 100, true, false),
+        (256, 96, false, false),
+        (320, 100, false, true),
         (512, 128, true, true),
     ] {
         let mut p = channel_gate_plan(k, n, residual, flat);
@@ -1043,6 +1045,8 @@ fn channel_gate_on_wgpu() {
         (144, 32, false, false),
         (128, 68, true, false),
         (192, 100, true, false),
+        (256, 96, false, false),
+        (320, 100, false, true),
         (512, 128, true, true),
     ] {
         let p = channel_gate_plan(k, n, residual, flat);

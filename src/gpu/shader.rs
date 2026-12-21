@@ -90,6 +90,7 @@ impl super::Kernel<'_> {
         let plain = match *self {
             Self::Standard(s) => return standard(s),
             Self::Gated(c, inputs) => return staged(matmul::gated(*c, inputs)),
+            Self::Joined(c, parts) => return staged(matmul::joined(*c, parts)),
             Self::Projection(s, store) => {
                 let Op::MatMul { m, k, n } = s.op else {
                     unreachable!("only a dense matrix has a fused store");

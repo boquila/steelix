@@ -1,4 +1,5 @@
 use super::{Conv, activate};
+use crate::gpu::join::Layout;
 use crate::gpu::projection::{Store, dense};
 use std::fmt::Write;
 
@@ -14,14 +15,30 @@ pub(super) fn tiled(
     conv: Option<Conv>,
     maximum: bool,
 ) -> Option<(String, [u32; 2])> {
-    panels(m, k, n, len, conv, maximum, 0)
+    panels(m, k, n, len, conv, maximum, Input::Ordinary)
 }
 
 pub(super) fn gated(c: Conv, inputs: usize) -> (String, [u32; 2]) {
     let [batch, h, w, k] = c.input;
     let n = c.output[3];
     let m = batch * h * w;
-    panels(m, k, n, m * n, Some(c), false, inputs).expect("gate fusion checked the pointwise grid")
+    panels(m, k, n, m * n, Some(c), false, Input::Gate(inputs))
+        .expect("gate fusion checked the pointwise grid")
+}
+
+pub(super) fn joined(c: Conv, parts: Layout) -> (String, [u32; 2]) {
+    let [batch, h, w, k] = c.input;
+    let n = c.output[3];
+    let m = batch * h * w;
+    panels(m, k, n, m * n, Some(c), false, Input::Joined(parts))
+        .expect("join fusion checked the pointwise grid")
+}
+
+#[derive(Clone, Copy)]
+enum Input {
+    Ordinary,
+    Gate(usize),
+    Joined(Layout),
 }
 
 fn panels(
@@ -31,13 +48,19 @@ fn panels(
     len: usize,
     conv: Option<Conv>,
     maximum: bool,
-    gate_inputs: usize,
+    input: Input,
 ) -> Option<(String, [u32; 2])> {
     // For narrow convolution outputs, let a group cover exactly one
     // output row's channels. Fewer invocations cooperatively stage A.
     let narrow =
         !maximum && conv.is_some_and(|c| c.input[3].is_multiple_of(16)) && matches!(n, 16 | 32);
-    if m < 64 || k < 128 || (n < 64 && !narrow) || !n.is_multiple_of(4) {
+    let gate_inputs = if let Input::Gate(n) = input { n } else { 0 };
+    let min_k = if matches!(input, Input::Joined(_)) {
+        32
+    } else {
+        128
+    };
+    if m < 64 || k < min_k || (n < 64 && !narrow) || !n.is_multiple_of(4) {
         return None;
     }
     // Narrow inputs can still supply entire tiles if the kernel splits
@@ -57,20 +80,27 @@ fn panels(
     }
     let cols = n / 4;
     let depth = k / 16 * 4;
-    // Deep pointwise layers on small feature maps can launch too few
-    // workgroups to keep the device busy. Halve the output rows per group.
+    // A small number of deep pointwise tiles can leave the device idle.
+    // Split each tile in both directions unless its channels already fit.
+    let small = !maximum
+        && conv.is_some_and(|c| c.kernel == [1, 1])
+        && k >= 256
+        && m.div_ceil(16) * n.div_ceil(64) <= 512;
     let height = if maximum {
         16
-    } else if conv.is_some_and(|c| c.kernel == [1, 1])
-        && k >= 512
-        && m.div_ceil(32) * n.div_ceil(64) <= 128
-    {
+    } else if small {
         4
     } else {
         8
     };
     let tile = height * 4;
-    let tw = if narrow { cols } else { 16 };
+    let tw = if narrow {
+        cols
+    } else if small {
+        8
+    } else {
+        16
+    };
     let lanes = height * tw;
     let left_len = tile * 4;
     let right_len = 16 * tw;
@@ -78,7 +108,7 @@ fn panels(
     // sections of both arrays, including at the clamped matrix edges.
     assert!(left_len % lanes == 0 && right_len % lanes == 0);
     let blocks = m.div_ceil(tile);
-    let gx = n.div_ceil(64);
+    let gx = cols.div_ceil(tw);
     let gy = blocks * (len / m / n);
     // Fall back to the flat dispatch for very long or very wide matrices.
     if gx > 65535 || gy > 65535 {
@@ -87,7 +117,7 @@ fn panels(
     if conv.is_none() && !maximum && dense(k, n) {
         return projection(m, k, n, len, Store::Dense);
     }
-    if maximum && m.is_multiple_of(128) && n >= 4096 {
+    if maximum && m.is_multiple_of(64) && n >= 4096 {
         return projection(m, k, n, len, Store::Maximum);
     }
     let (bias_decl, destination, init) = if conv.is_some() {
@@ -99,7 +129,18 @@ fn panels(
     } else {
         ("", 2, "vec4<f32>(0.0)")
     };
-    let (gate_decl, residual_decl, destination) = if gate_inputs > 0 {
+    let (gate_decl, residual_decl, destination) = if let Input::Joined(parts) = input {
+        let second = "@group(0) @binding(3) var<storage,read> piece1:array<vec4<f32>>;";
+        if parts.widths[2] == 0 {
+            (second, "", 4)
+        } else {
+            (
+                second,
+                "@group(0) @binding(4) var<storage,read> piece2:array<vec4<f32>>;",
+                5,
+            )
+        }
+    } else if gate_inputs > 0 {
         let residual = if gate_inputs == 5 {
             "@group(0) @binding(4) var<storage,read> skip:array<vec4<f32>>;"
         } else {
@@ -115,7 +156,25 @@ fn panels(
     };
     let mut input_type = "vec4<f32>";
     let mut gather = String::new();
-    let read = if gate_inputs > 0 {
+    let read = if let Input::Joined(parts) = input {
+        // Each 16-channel panel lies entirely in one source. Clamp the
+        // row first, then map its pixel back to the original image.
+        let [x, y, z] = parts.widths.map(|v| v / 4);
+        let first = if parts.resize {
+            let width = conv.unwrap().input[2];
+            format!("(row/{width}u/2u*{}u+row%{width}u/2u)", width / 2)
+        } else {
+            "row".to_owned()
+        };
+        let second = format!("return piece1[row*{y}u+(col-{x}u)];");
+        let rest = if z > 0 {
+            let start = x + y;
+            format!("if(col<{start}u){{{second}}}return piece2[row*{z}u+(col-{start}u)];")
+        } else {
+            second
+        };
+        format!("if(col<{x}u){{return a[{first}*{x}u+col];}}{rest}")
+    } else if gate_inputs > 0 {
         let c = conv.unwrap();
         let pixels = c.input[1] * c.input[2];
         format!(
@@ -173,11 +232,11 @@ fn panels(
     };
     let (column, tail) = if narrow {
         ("let j=l.x;".to_owned(), "")
-    } else if n.is_multiple_of(64) {
-        ("let j=g.x*16u+l.x;".to_owned(), "")
+    } else if cols.is_multiple_of(tw) {
+        (format!("let j=g.x*{tw}u+l.x;"), "")
     } else {
         (
-            format!("let col=g.x*16u+l.x;let j=min(col,{cols}u-1u);"),
+            format!("let col=g.x*{tw}u+l.x;let j=min(col,{cols}u-1u);"),
             "if(col!=j){return;}",
         )
     };
@@ -364,7 +423,7 @@ pub(super) fn heads(m: usize, k: usize, n: usize, len: usize) -> (String, [u32; 
 }
 
 // Stage at most 12 KiB of tiles plus one shared counter per group. A wide
-// pooled projection shares weights across two 64-row samples.
+// pooled projection covers one 64-row window and up to 128 columns.
 pub(super) fn projection(
     m: usize,
     k: usize,
@@ -382,7 +441,7 @@ pub(super) fn projection(
     } else if compact {
         (32, 64, 8, 32)
     } else if pool {
-        (128, 64, 16, 16)
+        (64, 128, 8, 16)
     } else if n.is_multiple_of(128) && m.div_ceil(64) * (n / 128) >= 64 {
         // Wide tiles reuse each input row across twice as many columns.
         // Reserve them for full panels with enough independent groups.
@@ -576,25 +635,24 @@ pub(super) fn projection(
             .unwrap();
         }
     } else if pool {
-        // The last group can span fewer than 64 columns. All lanes
-        // participate in both reductions, only valid lanes may store.
-        for sample in 0..2 {
-            let start = sample * 4;
-            write!(
-                code,
-                "left[t]=max(max(z{start},z{}),max(z{},z{}));workgroupBarrier();
-                for(var stride=128u;stride>=16u;stride/=2u){{
-                    if(t<stride){{left[t]=max(left[t],left[t+stride]);}}
-                    workgroupBarrier();
-                }}
-                if(t<16u && j<{pitch}u){{dst[(2u*g.y+{sample}u)*{pitch}u+j]=left[t];}}
-                workgroupBarrier();",
-                start + 1,
-                start + 2,
-                start + 3
-            )
-            .unwrap();
-        }
+        // A group covers one 64-row window. Each lane reduces eight rows
+        // locally before the shared reduction. Invalid final columns still
+        // participate in every barrier but never write to the output.
+        code.push_str(
+            "let amax=max(max(z0,z1),max(z2,z3));
+            let bmax=max(max(z4,z5),max(z6,z7));
+            left[t]=max(amax,bmax);
+            workgroupBarrier();
+            for(var stride=128u;stride>=32u;stride/=2u){
+                if(t<stride){left[t]=max(left[t],left[t+stride]);}
+                workgroupBarrier();
+            }",
+        );
+        write!(
+            code,
+            "if(t<32u && j<{pitch}u){{dst[g.y*{pitch}u+j]=left[t];}}"
+        )
+        .unwrap();
     } else {
         // Bias belongs after the last FMA. All dense tiles span whole
         // columns, so one bias vector is safe even on the final row tile.

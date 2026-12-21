@@ -3,6 +3,7 @@
 mod attention;
 mod gate;
 mod heads;
+mod join;
 mod projection;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 mod replay;
@@ -26,6 +27,7 @@ struct Command<'a> {
 enum Kernel<'a> {
     Standard(&'a Step),
     Gated(&'a Conv, usize),
+    Joined(&'a Conv, join::Layout),
     Compact(&'a Step),
     Projection(&'a Step, projection::Store),
     Rotated(&'a Step, heads::Transform),
@@ -38,6 +40,54 @@ enum Kernel<'a> {
     RowIndex {
         rows: usize,
     },
+}
+
+// Match while logical values still have distinct slots. Both the Vulkan
+// replay path and portable WGPU resolve the same schedule after planning.
+#[derive(Clone, Default)]
+struct Schedule {
+    rows: Option<runs::Schedule>,
+    rotated: Vec<(usize, heads::Transform)>,
+    stores: Vec<(usize, projection::Store)>,
+    joins: Vec<(usize, join::Layout)>,
+}
+
+impl Schedule {
+    fn build(p: &mut Plan) -> Self {
+        let mut rotated = heads::fuse(p);
+        if let Some(mut rows) = runs::schedule(p) {
+            rows.pack_gates(p, &mut rotated);
+            return Self {
+                rows: Some(rows),
+                rotated,
+                ..Self::default()
+            };
+        }
+        let mut stores = projection::fuse(p, &mut rotated);
+        // Consume private copies last. Their sources now remain live until
+        // the convolution reads them, even across intervening operations.
+        let joins = join::fuse(p, &mut rotated, &mut stores);
+        Self {
+            rows: None,
+            rotated,
+            stores,
+            joins,
+        }
+    }
+
+    fn lower<'a>(self, steps: &'a [Step], slots: &mut Vec<Slot>) -> Vec<Command<'a>> {
+        let mut commands = runs::lower(steps, slots, self.rows, self.rotated);
+        for (i, store) in self.stores {
+            commands[i].kernel = Kernel::Projection(&steps[i], store);
+        }
+        for (i, parts) in self.joins {
+            let Op::Conv(c) = &steps[i].op else {
+                unreachable!()
+            };
+            commands[i].kernel = Kernel::Joined(c, parts);
+        }
+        commands
+    }
 }
 
 impl<'a> Command<'a> {
@@ -115,20 +165,7 @@ impl Backend for Wgpu {
         fuse_activations(&mut plan.0);
         gate::fuse(&mut plan.0);
         crate::backend::post::fuse(&mut plan.0);
-        // Prove row equivalence while every value still has a unique slot.
-        // Resolve its bindings only after the arena assigns physical slots.
-        let mut rotated = heads::fuse(&mut plan.0);
-        let mut schedule = runs::schedule(&plan.0);
-        if let Some(rows) = &mut schedule {
-            rows.pack_gates(&mut plan.0, &mut rotated);
-        }
-        // Keep the compact row schedule intact. Otherwise only slot IDs
-        // change after we assign indices to fused projection stores.
-        let stores = if schedule.is_none() {
-            projection::fuse(&mut plan.0, &mut rotated)
-        } else {
-            Vec::new()
-        };
+        let schedule = Schedule::build(&mut plan.0);
         // Release old weight layouts before creating the WGPU device.
         let uses = plan.0.uses();
         for (slot, uses) in plan.0.slots.iter_mut().zip(uses) {
@@ -145,11 +182,7 @@ impl Backend for Wgpu {
             // Portable WGPU needs a separate buffer for each live binding.
             let count = plan.0.slots.len();
             let steps = std::mem::take(&mut plan.0.steps);
-            let mut commands =
-                runs::lower(&steps, &mut plan.0.slots, schedule.clone(), rotated.clone());
-            for &(i, store) in &stores {
-                commands[i].kernel = Kernel::Projection(&steps[i], store);
-            }
+            let commands = schedule.clone().lower(&steps, &mut plan.0.slots);
             if let Some(exec) =
                 replay::compile(&mut plan.0, &commands, &device, &queue, &info.name)?
             {
@@ -160,10 +193,7 @@ impl Backend for Wgpu {
         }
         let mut plan = plan.finish()?;
         let steps = std::mem::take(&mut plan.steps);
-        let mut commands = runs::lower(&steps, &mut plan.slots, schedule, rotated);
-        for (i, store) in stores {
-            commands[i].kernel = Kernel::Projection(&steps[i], store);
-        }
+        let commands = schedule.lower(&steps, &mut plan.slots);
         Self::portable(&plan, &commands, adapter, device, queue)
     }
 }
