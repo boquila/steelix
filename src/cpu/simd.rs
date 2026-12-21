@@ -3,6 +3,7 @@
 pub(super) mod projection;
 pub(super) mod resize;
 pub(super) mod stem;
+mod strips;
 pub(super) mod transpose;
 pub(super) mod window;
 pub(super) mod winograd;
@@ -124,6 +125,10 @@ pub(super) fn conv(
         }
         // SAFETY: the full padded 32-channel weight rows are present.
         unsafe { panel_rows::<32>(c, x, weights, params, dst) };
+        return;
+    }
+    // SAFETY: the checks above cover all depthwise input and output spans.
+    if c.groups > 1 && unsafe { strips::run(c, x, weights, bias, dst) } {
         return;
     }
     dst.par_chunks_mut(oc * 8)
