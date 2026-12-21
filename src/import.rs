@@ -28,6 +28,7 @@ struct Builder {
     batch: Option<usize>,
     opset: i64,
     integral: HashSet<String>,
+    private_weights: HashSet<usize>,
 }
 
 fn size(shape: &[usize]) -> Result<usize> {
@@ -150,6 +151,7 @@ pub(crate) fn load_from(
         batch: None,
         opset,
         integral: HashSet::new(),
+        private_weights: HashSet::new(),
     };
     let mut uses = HashMap::new();
     for key in g
@@ -242,6 +244,23 @@ pub(crate) fn load_from(
             "unsupported outputs for {}",
             n.op
         );
+        // Before lowering, the only static values are direct initializers.
+        // Count graph outputs as uses and exclude subgraph captures. An
+        // Identity or reshape can later give a single slot several names.
+        if !has_subgraphs {
+            let weight = match n.op.as_str() {
+                "Conv" | "ConvTranspose" | "Gemm" => n.input.get(1),
+                "Transpose" => n.input.first(),
+                _ => None,
+            };
+            if let Some(key) = weight
+                && uses.get(key) == Some(&1)
+                && let Some(data) = b.values.get(key)
+                && b.plan.slots[data.id].initial.is_some()
+            {
+                b.private_weights.insert(data.id);
+            }
+        }
         if n.op == "Mul" && n.input.len() == 2 {
             for i in 0..2 {
                 let (x, s) = (&n.input[i], &n.input[1 - i]);
@@ -475,6 +494,17 @@ impl Builder {
         });
         id
     }
+    // A private initializer can hold its replacement layout. Reuse its
+    // slot and release the old allocation before converting another tensor.
+    fn repack(&mut self, id: usize, data: Vec<f32>) -> usize {
+        if self.private_weights.remove(&id) {
+            debug_assert_eq!(self.plan.slots[id].size, data.len());
+            self.plan.slots[id].initial = Some(data);
+            id
+        } else {
+            self.buffer(data)
+        }
+    }
     fn static_data(&self, id: usize) -> Result<&[f32]> {
         self.plan.slots[id]
             .initial
@@ -509,25 +539,31 @@ impl Builder {
         // Singleton dimensions can move freely without changing the linear storage order.
         if p.iter().copied().filter(|&i| x.shape[i] != 1).is_sorted() {
             size(&shape)?;
+            // This is an alias. Its output can have additional consumers.
+            self.private_weights.remove(&x.id);
             return Ok(Data {
                 id: x.id,
                 shape,
                 nhwc: false,
             });
         }
-        let d = self.alloc(shape.clone(), false)?;
         let op = Op::Permute {
-            shape,
+            shape: shape.clone(),
             strides: p.iter().map(|&i| s[i]).collect(),
         };
         if let Some(data) = &self.plan.slots[x.id].initial {
-            let mut out = vec![0.; data.len()];
+            let mut out = vec![0.; size(&shape)?];
             crate::cpu::execute(&op, |_| data, &mut out);
-            self.plan.slots[d.id].initial = Some(out);
+            Ok(Data {
+                id: self.repack(x.id, out),
+                shape,
+                nhwc: false,
+            })
         } else {
+            let d = self.alloc(shape, false)?;
             self.emit(&d, vec![x.id], op);
+            Ok(d)
         }
-        Ok(d)
     }
     fn standard(&mut self, mut x: Data) -> Result<Data> {
         if !x.nhwc {
@@ -1300,7 +1336,7 @@ impl Builder {
                 }
             }
         }
-        let w_id = self.buffer(packed);
+        let w_id = self.repack(weight, packed);
         let b_id = self.buffer(if trans { bias.repeat(kh * kw) } else { bias });
         let activation = if fuse {
             Activation::Silu

@@ -2413,3 +2413,82 @@ fn magnitude_fusion_preserves_exposed_complex_values() {
     };
     assert_eq!(run(false), run(true));
 }
+
+#[test]
+fn import_releases_only_replaced_private_layouts() {
+    let source = [1., 2., 3., 4., 5., 6.];
+    let packed = [1., 3., 5., 2., 4., 6.];
+    let layouts = |shape: &[i64], weights: &[i64], nodes: Vec<Node>, outputs: &[&str]| {
+        let wire = model(shape, nodes, vec![floats("w", weights, &source)], outputs);
+        // Inspect before any backend or slot reuse can discard old layouts.
+        let (p, _, _) = crate::import::load_batch(&wire[..], None, None).unwrap();
+        p.slots
+            .into_iter()
+            .filter_map(|s| s.initial)
+            .filter(|v| v.len() == source.len())
+            .collect::<Vec<_>>()
+    };
+    let conv = node("Conv", &["x", "w"], &["y"]);
+    let run = |nodes, outputs: &[&str]| layouts(&[1, 2, 1, 1], &[3, 2, 1, 1], nodes, outputs);
+    assert_eq!(run(vec![conv.clone()], &["y"]), [packed]);
+    assert_eq!(run(vec![conv.clone()], &["y", "w"]), [source, packed]);
+    let mut swap = node("Transpose", &["w"], &["alias"]);
+    swap.attrs.push(Attr {
+        name: "perm".into(),
+        ints: vec![0, 1, 3, 2],
+        ..Default::default()
+    });
+    let from_alias = node("Conv", &["x", "alias"], &["y"]);
+    assert_eq!(
+        run(vec![swap, from_alias], &["y", "alias"]),
+        [source, packed]
+    );
+    let alias = node("Identity", &["w"], &["alias"]);
+    assert_eq!(run(vec![conv, alias], &["y", "alias"]), [source, packed]);
+    let gemm = node("Gemm", &["x", "w"], &["y"]).with_int("transB", 1);
+    assert_eq!(layouts(&[1, 2], &[3, 2], vec![gemm], &["y"]), [packed]);
+    let transpose = node("Transpose", &["w"], &["y"]);
+    for (dims, expected) in [([3, 2], packed), ([1, 6], source)] {
+        assert_eq!(
+            layouts(&[1], &dims, vec![transpose.clone()], &["y"]),
+            [expected]
+        );
+    }
+}
+
+#[test]
+fn import_preserves_weights_captured_by_a_branch() {
+    let mut branch = node("If", &["condition"], &["saved"]);
+    for name in ["then_branch", "else_branch"] {
+        branch.attrs.push(Attr {
+            name: name.into(),
+            g: Some(Graph {
+                nodes: vec![node("Identity", &["w"], &["result"])],
+                outputs: vec![Value {
+                    name: "result".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+    }
+    let wire = model(
+        &[1, 2, 1, 1],
+        vec![
+            node("Conv", &["x", "w"], &["y"]),
+            node("Equal", &["flag", "flag"], &["condition"]),
+            branch,
+        ],
+        vec![
+            floats("w", &[2, 2, 1, 1], &[1., 2., 3., 4.]),
+            floats("flag", &[], &[1.]),
+        ],
+        &["y", "saved"],
+    );
+    let (p, _, _) = crate::import::load_batch(&wire[..], None, None).unwrap();
+    assert_eq!(
+        p.slots[p.outputs[1]].initial.as_deref().unwrap(),
+        [1., 2., 3., 4.]
+    );
+}
