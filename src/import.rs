@@ -2,6 +2,7 @@
 //! before handing the graph to any backend.
 use crate::{Result, backend::*, onnx::*, value::Outlet};
 use anyhow::{Context, bail, ensure};
+#[cfg(test)]
 use prost::{Message, bytes::Buf};
 use std::collections::{HashMap, HashSet};
 
@@ -107,7 +108,7 @@ pub fn load_batch(
         inputs,
         outputs,
         ..
-    } = load_from(bytes, shape, batch, None, &HashMap::new())?;
+    } = load_from(Model::decode(bytes)?, shape, batch, None, &HashMap::new())?;
     Ok((plan, inputs, outputs))
 }
 
@@ -120,13 +121,12 @@ pub(crate) struct Loaded {
 }
 
 pub(crate) fn load_from(
-    bytes: impl Buf,
+    m: Model,
     shape: Option<Dims>,
     batch: Option<usize>,
     directory: Option<&std::path::Path>,
     named: &HashMap<String, Dims>,
 ) -> Result<Loaded> {
-    let m = Model::decode(bytes)?;
     let opset = m
         .opsets
         .iter()

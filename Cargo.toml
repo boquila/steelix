@@ -6,7 +6,7 @@ description = "Steelix runtime for static ONNX inference on CPU and WGPU"
 
 [features]
 default = ["wgpu"]
-wgpu = ["dep:wgpu","dep:ash", "dep:pollster", "dep:bytemuck"]
+wgpu = ["dep:wgpu","dep:ash", "dep:pollster"]
 
 [dependencies]
 anyhow = "1"
@@ -14,7 +14,7 @@ ndarray = "0.17"
 prost = "0.14"
 rayon = "1.12"
 libm = "0.2"
-bytemuck = { version = "1", optional = true }
+bytemuck = { version = "1.25", features = ["extern_crate_alloc"] }
 pollster = { version = "1", optional = true }
 wgpu = { version = "30", default-features = false, features = ["std", "wgsl", "vulkan", "dx12", "metal"], optional = true }
 

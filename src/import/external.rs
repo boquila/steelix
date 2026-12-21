@@ -11,7 +11,20 @@ use std::{
 #[derive(Default)]
 pub(super) struct Files {
     opened: HashMap<String, File>,
-    scratch: Vec<u8>,
+}
+
+// The file offset can be unaligned. Read directly into aligned storage
+// for the final FP32 or INT64 tensor and handle ONNX byte order in place.
+fn values<T: bytemuck::Pod>(mut source: impl Read, len: usize) -> Result<Vec<T>> {
+    let mut dst = bytemuck::allocation::try_zeroed_vec(len)
+        .map_err(|_| anyhow::anyhow!("could not allocate external initializer"))?;
+    let bytes = bytemuck::cast_slice_mut(&mut dst);
+    source.read_exact(bytes)?;
+    #[cfg(target_endian = "big")]
+    for x in bytes.chunks_exact_mut(size_of::<T>()) {
+        x.reverse();
+    }
+    Ok(dst)
 }
 
 /// Only the rows addressed by a direct input Gather are needed on the device.
@@ -50,20 +63,7 @@ impl Table {
         #[cfg(not(windows))]
         {
             file.seek(SeekFrom::Start(start))?;
-            let mut values = Vec::with_capacity(rows * width);
-            let mut buffer = vec![0u8; 1 << 20];
-            while values.len() < rows * width {
-                let n = ((rows * width - values.len()) * 4).min(buffer.len());
-                file.read_exact(&mut buffer[..n])?;
-                values.extend(
-                    buffer[..n]
-                        .as_chunks::<4>()
-                        .0
-                        .iter()
-                        .copied()
-                        .map(f32::from_le_bytes),
-                );
-            }
+            let values = values(file, rows * width)?;
             Ok(Self {
                 rows,
                 width,
@@ -166,38 +166,25 @@ impl Files {
             )?));
         }
         file.seek(SeekFrom::Start(start))?;
-        let mut remaining = usize::try_from(bytes)?;
         if t.dtype == 1 {
-            t.floats.try_reserve_exact(len)?
+            t.floats = values(file, len)?;
         } else {
-            t.ints.try_reserve_exact(len)?
-        }
-        if self.scratch.is_empty() {
-            self.scratch.resize(1 << 20, 0);
-        }
-        while remaining > 0 {
-            let count = remaining.min(self.scratch.len());
-            let buf = &mut self.scratch[..count];
-            file.read_exact(buf)?;
-            if t.dtype == 1 {
-                t.floats.extend(
-                    buf.as_chunks::<4>()
-                        .0
-                        .iter()
-                        .copied()
-                        .map(f32::from_le_bytes),
-                );
-            } else {
-                t.ints.extend(
-                    buf.as_chunks::<8>()
-                        .0
-                        .iter()
-                        .copied()
-                        .map(i64::from_le_bytes),
-                );
-            }
-            remaining -= count;
+            t.ints = values(file, len)?;
         }
         Ok(None)
     }
+}
+
+#[test]
+fn external_words_preserve_bits_and_reject_short_or_oversized_reads() {
+    let bits = [0x80000000_u32, 0x7fc01234, 1];
+    let bytes: Vec<_> = bits.into_iter().flat_map(u32::to_le_bytes).collect();
+    let data: Vec<f32> = values(bytes.as_slice(), bits.len()).unwrap();
+    assert!(data.into_iter().map(f32::to_bits).eq(bits));
+    assert_eq!(
+        values::<i64>(&i64::MIN.to_le_bytes()[..], 1).unwrap(),
+        [i64::MIN]
+    );
+    assert!(values::<i64>(bytes.as_slice(), 2).is_err());
+    assert!(values::<f32>(bytes.as_slice(), usize::MAX).is_err());
 }

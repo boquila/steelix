@@ -3,10 +3,11 @@ use crate::{
     backend::{Backend, Executable, Plan},
     cpu::Cpu,
     import,
+    onnx::Model,
     value::{ElementType, InputData, Outlet, Tensor, TensorRef},
 };
 use anyhow::ensure;
-use prost::bytes::Buf;
+use prost::Message;
 pub(crate) mod batch;
 mod blocks;
 mod inspect;
@@ -64,14 +65,14 @@ impl SessionBuilder {
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or(Path::new("."));
-        self.commit(|| blocks::Blocks::read(&mut file), Some(directory))
+        self.commit(|| blocks::decode(&mut file), Some(directory))
     }
     pub fn commit_from_memory(self, bytes: &[u8]) -> Result<Session> {
-        self.commit(|| Ok(bytes), None)
+        self.commit(|| Ok(Model::decode(bytes)?), None)
     }
-    fn commit<B: Buf>(
+    fn commit(
         mut self,
-        read: impl FnMut() -> Result<B>,
+        read: impl FnMut() -> Result<Model>,
         directory: Option<&Path>,
     ) -> Result<Session> {
         if let Some(ready) = self.backend.prepare() {
@@ -93,9 +94,9 @@ impl SessionBuilder {
         }
         Ok(session)
     }
-    fn specialize<B: Buf>(
+    fn specialize(
         self,
-        mut read: impl FnMut() -> Result<B>,
+        mut read: impl FnMut() -> Result<Model>,
         directory: Option<&Path>,
     ) -> Result<Session> {
         let batch = self.batch.unwrap_or(1);
@@ -177,7 +178,7 @@ impl SessionBuilder {
     }
     fn compile(
         &self,
-        bytes: impl Buf,
+        model: Model,
         batch: Option<usize>,
         directory: Option<&Path>,
     ) -> Result<Session> {
@@ -187,7 +188,7 @@ impl SessionBuilder {
             outputs,
             lookups,
             checks,
-        } = import::load_from(bytes, self.shape.clone(), batch, directory, &self.shapes)?;
+        } = import::load_from(model, self.shape.clone(), batch, directory, &self.shapes)?;
         if let Some(b) = batch {
             ensure!(
                 outputs.iter().all(|o| o.shape().first() == Some(&b)),

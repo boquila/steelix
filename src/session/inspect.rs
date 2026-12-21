@@ -1,8 +1,8 @@
 //! Read declared graph I/O without importing operators or decoding weights.
-use super::{Session, blocks::Blocks};
+use super::{Session, blocks};
 use crate::{Result, value::ElementType};
 use anyhow::{Context, bail, ensure};
-use prost::{Message, bytes::Buf};
+use prost::Message;
 use std::{collections::HashSet, fs::File, path::Path};
 
 /// Declarations in graph order, excluding initializers listed as inputs.
@@ -53,18 +53,17 @@ impl Session {
     /// # }
     /// ```
     pub fn inspect_from_memory(bytes: &[u8]) -> Result<ModelInfo> {
-        inspect(bytes)
+        inspect(Header::decode(bytes)?)
     }
 
-    /// Like [Self::inspect_from_memory]. Buffers the ONNX file once and
-    /// releases blocks as it scans. External tensor files are never opened.
+    /// Like [Self::inspect_from_memory]. Reads the graph in bounded blocks
+    /// without opening any external tensor files.
     pub fn inspect_from_file(path: impl AsRef<Path>) -> Result<ModelInfo> {
-        inspect(Blocks::read(&mut File::open(path)?)?)
+        inspect(blocks::decode(&mut File::open(path)?)?)
     }
 }
 
-fn inspect(buf: impl Buf) -> Result<ModelInfo> {
-    let mut model = Header::decode(buf)?;
+fn inspect(mut model: Header) -> Result<ModelInfo> {
     ensure!(model.graphs.len() == 1, "expected one ONNX graph");
     let graph = model.graphs.pop().unwrap();
     let mut weights = HashSet::new();
