@@ -11,27 +11,49 @@ struct Layer {
 impl Layer {
     fn check<'a>(p: &'a Plan, s: &Step) -> Option<(Conv, &'a [f32], &'a [f32])> {
         let Op::Conv(c) = s.op else { return None };
-        let &[_, w, b] = s.src.as_slice() else {
+        let &[x, w, b] = s.src.as_slice() else {
             return None;
         };
         let [batch, h, width, ic] = c.input;
         let oc = c.output[3];
-        let w = p.slots[w].initial.as_ref()?;
-        let b = p.slots[b].initial.as_ref()?;
+        let w = p.slots.get(w)?.initial.as_deref()?;
+        let b = p.slots.get(b)?.initial.as_deref()?;
+        let size = |dims: [usize; 4]| dims.into_iter().try_fold(1usize, usize::checked_mul);
         (c.groups == 1
-            && c.kernel == [3, 3]
+            && matches!((c.kernel, c.pad), ([3, 3], [1, 1]) | ([6, 6], [2, 2]))
             && c.stride == [2, 2]
-            && c.pad == [1, 1]
             && c.output == [batch, h / 2, width / 2, oc]
-            && s.len == c.output.iter().product::<usize>()
-            && w.len() == 9 * ic * oc
+            && p.slots.get(x)?.size == size(c.input)?
+            && s.len == size(c.output)?
+            && p.slots.get(s.dst)?.size == s.len
+            && w.len() == size([c.kernel[0], c.kernel[1], ic, oc])?
             && b.len() == oc)
             .then_some((c, w, b))
+    }
+
+    // Store each output panel in tap, input channel, output lane order.
+    fn pack((c, w, b): (Conv, &[f32], &[f32]), lanes: usize) -> Self {
+        let mut packed = Vec::with_capacity(w.len());
+        if b.len() == lanes {
+            packed.extend_from_slice(w);
+        } else {
+            for col in (0..b.len()).step_by(lanes) {
+                for row in w.chunks_exact(b.len()) {
+                    packed.extend_from_slice(&row[col..col + lanes]);
+                }
+            }
+        }
+        Self {
+            w: packed,
+            b: b.to_vec(),
+            act: c.activation,
+        }
     }
 }
 
 pub(in crate::cpu) struct Planar {
     shape: [usize; 4],
+    kernel: usize,
     first: Layer,
     second: Layer,
 }
@@ -47,17 +69,21 @@ impl Planar {
         let (one, w1, b1) = Layer::check(plan, a)?;
         let (two, w2, b2) = Layer::check(plan, b)?;
         let [_, h, w, ic] = one.input;
+        let middle = one.output[3];
         if a.src[0] != plan.input
             || b.src[0] != a.dst
             || ic != 3
             || one.output != two.input
-            || one.output[3] != 16
-            || two.output[3] != 32
-            || !(w / 2).is_multiple_of(PIXELS)
+            || two.kernel != [3, 3]
+            || !(16..=4096).contains(&middle)
+            || !middle.is_multiple_of(16)
+            || two.output[3] == 0
+            || !two.output[3].is_multiple_of(32)
+            || w < 32
             || !h.is_multiple_of(4)
             || one.input[0] * (h / 4) < 2
             || !w.is_multiple_of(32)
-            || (w / 2 + 1) * 16 * 3 > MAX_ELEMENTS
+            || (w / 2 + 1).checked_mul(middle)?.checked_mul(3)? > MAX_ELEMENTS
             || shape.as_slice() != one.input
             || strides.as_slice() != [3 * h * w, w, 1, h * w]
         {
@@ -67,20 +93,13 @@ impl Planar {
         if uses[plan.input] != 1 || uses[a.dst] != 1 {
             return None;
         }
-        let first = Layer {
-            w: w1.to_vec(),
-            b: b1.to_vec(),
-            act: one.activation,
-        };
-        let second = Layer {
-            w: w2.to_vec(),
-            b: b2.to_vec(),
-            act: two.activation,
-        };
+        let first = Layer::pack((one, w1, b1), 16);
+        let second = Layer::pack((two, w2, b2), 32);
         plan.input = b.dst;
         plan.steps.drain(..2);
         Some(Self {
             shape: one.input,
+            kernel: one.kernel[0],
             first,
             second,
         })
@@ -89,7 +108,7 @@ impl Planar {
     // Very short images may have fewer useful stripes than pool threads.
     fn workers(&self, available: usize) -> usize {
         let [b, h, w, _] = self.shape;
-        let eliminated = b * (h / 2) * (w / 2) * 16;
+        let eliminated = b * (h / 2) * (w / 2) * self.first.b.len();
         available.min(eliminated.min(MAX_ELEMENTS) / self.work())
     }
 
@@ -98,53 +117,96 @@ impl Planar {
     }
 
     fn work(&self) -> usize {
-        (self.shape[2] / 2 + 1) * 16 * 3
+        (self.shape[2] / 2 + 1) * self.first.b.len() * 3
     }
     #[target_feature(enable = "avx512f")]
     fn outer(&self, x: &[f32], y: usize, dst: &mut [f32]) {
+        match (self.kernel, self.first.b.len()) {
+            (3, 16) => self.outer_panels::<3, 1, true>(x, y, dst, 0),
+            (3, _) => self.outer_wide::<3>(x, y, dst),
+            (6, _) => self.outer_wide::<6>(x, y, dst),
+            _ => unreachable!(),
+        }
+    }
+
+    #[target_feature(enable = "avx512f")]
+    fn outer_wide<const K: usize>(&self, x: &[f32], y: usize, dst: &mut [f32]) {
+        // Pair adjacent 16-channel panels to share RGB broadcasts. One
+        // complete panel can remain when the width is not divisible by 32.
+        let channels = self.first.b.len();
+        let end = channels / 32 * 32;
+        for channel in (0..end).step_by(32) {
+            self.outer_panels::<K, 2, false>(x, y, dst, channel);
+        }
+        if end != channels {
+            self.outer_panels::<K, 1, false>(x, y, dst, end);
+        }
+    }
+
+    #[target_feature(enable = "avx512f")]
+    fn outer_panels<const K: usize, const V: usize, const SINGLE: bool>(
+        &self,
+        x: &[f32],
+        y: usize,
+        dst: &mut [f32],
+        channel: usize,
+    ) {
         let [_, h, w, _] = self.shape;
         let plane = h * w;
-        for a in (0..w / 2).step_by(PIXELS) {
-            // SAFETY: take() verified even H, W divisible by 32 and
-            // complete vectors of 16 channels at every kernel tap.
-            unsafe {
-                let mut sums = [_mm512_loadu_ps(self.first.b.as_ptr()); PIXELS];
-                for r in 0..3 {
-                    let iy = (2 * y + r).wrapping_sub(1);
-                    for t in 0..3 {
-                        let ix = 2 * a + t;
+        let channels = if SINGLE { 16 } else { self.first.b.len() };
+        let pad = if K == 3 { 1 } else { 2 };
+        // SAFETY: take verified full 16-channel panels, W divisible by
+        // 32 and exactly three input planes. Check both ends of a strip
+        // because the six-tap window can extend past the right edge.
+        unsafe {
+            let init: [_; V] = std::array::from_fn(|v| {
+                _mm512_loadu_ps(self.first.b.as_ptr().add(channel + 16 * v))
+            });
+            for a in (0..w / 2).step_by(PIXELS) {
+                let mut sums = [init; PIXELS];
+                for r in 0..K {
+                    let iy = (2 * y + r).wrapping_sub(pad);
+                    for t in 0..K {
+                        let ix = (2 * a + t).wrapping_sub(pad);
                         for c in 0..3 {
-                            let kernel = _mm512_loadu_ps(
-                                self.first.w.as_ptr().add(((r * 3 + t) * 3 + c) * 16),
-                            );
-                            if iy >= h || ix == 0 {
+                            let kernel: [_; V] = std::array::from_fn(|v| {
+                                _mm512_loadu_ps(self.first.w.as_ptr().add(
+                                    (channel + 16 * v) * K * K * 3 + ((r * K + t) * 3 + c) * 16,
+                                ))
+                            });
+                            if iy >= h || ix >= w - 2 * (PIXELS - 1) {
                                 for (p, s) in sums.iter_mut().enumerate() {
-                                    let col = (ix + 2 * p).wrapping_sub(1);
+                                    let col = ix.wrapping_add(2 * p);
                                     let value = if iy < h && col < w {
                                         x[c * plane + iy * w + col]
                                     } else {
                                         0.
                                     };
-                                    *s = _mm512_fmadd_ps(_mm512_set1_ps(value), kernel, *s);
+                                    let value = _mm512_set1_ps(value);
+                                    for i in 0..V {
+                                        s[i] = _mm512_fmadd_ps(value, kernel[i], s[i]);
+                                    }
                                 }
                             } else {
-                                let ptr = x.as_ptr().add(c * plane + iy * w + (ix - 1));
+                                let ptr = x.as_ptr().add(c * plane + iy * w + ix);
                                 for (p, s) in sums.iter_mut().enumerate() {
-                                    *s = _mm512_fmadd_ps(
-                                        _mm512_set1_ps(*ptr.add(2 * p)),
-                                        kernel,
-                                        *s,
-                                    );
+                                    let value = _mm512_set1_ps(*ptr.add(2 * p));
+                                    for i in 0..V {
+                                        s[i] = _mm512_fmadd_ps(value, kernel[i], s[i]);
+                                    }
                                 }
                             }
                         }
                     }
                 }
                 for (p, s) in sums.into_iter().enumerate() {
-                    _mm512_storeu_ps(
-                        dst.as_mut_ptr().add((a + p + 1) * 16),
-                        finish(s, self.first.act),
-                    );
+                    for (i, value) in s.into_iter().enumerate() {
+                        _mm512_storeu_ps(
+                            dst.as_mut_ptr()
+                                .add((a + p + 1) * channels + channel + 16 * i),
+                            finish(value, self.first.act),
+                        );
+                    }
                 }
             }
         }
@@ -152,29 +214,46 @@ impl Planar {
 
     #[target_feature(enable = "avx512f")]
     fn inner(&self, window: &[&mut [f32]; 3], dst: &mut [f32]) {
+        if self.first.b.len() == 16 && self.second.b.len() == 32 {
+            self.inner_panels::<true>(window, dst);
+        } else {
+            self.inner_panels::<false>(window, dst);
+        }
+    }
+
+    #[target_feature(enable = "avx512f")]
+    fn inner_panels<const SINGLE: bool>(&self, window: &[&mut [f32]; 3], dst: &mut [f32]) {
+        let ic = if SINGLE { 16 } else { self.first.b.len() };
+        let oc = if SINGLE { 32 } else { self.second.b.len() };
+        let depth = 3 * ic;
         // SAFETY: rows are prefixed with a zero pixel. Width is a multiple of
         // eight, so the final three-pixel tap ends at the end of the last row.
+        // Each packed filter panel holds 3 * depth full vectors of 32 values.
         unsafe {
-            let b = self.second.b.as_ptr();
-            let init = [_mm512_loadu_ps(b), _mm512_loadu_ps(b.add(16))];
-            for (p, out) in dst.as_chunks_mut::<{ 8 * 32 }>().0.iter_mut().enumerate() {
-                let mut acc = [init; 8];
-                for (r, src) in window.iter().enumerate() {
-                    let x = src.as_ptr().add(p * 8 * 32);
-                    for i in 0..48 {
-                        let ptr = self.second.w.as_ptr().add((r * 48 + i) * 32);
-                        let lo = _mm512_loadu_ps(ptr);
-                        let hi = _mm512_loadu_ps(ptr.add(16));
-                        for (j, a) in acc.iter_mut().enumerate() {
-                            let v = _mm512_set1_ps(*x.add(j * 32 + i));
-                            a[0] = _mm512_fmadd_ps(lo, v, a[0]);
-                            a[1] = _mm512_fmadd_ps(hi, v, a[1]);
+            for col in (0..oc).step_by(32) {
+                let b = self.second.b.as_ptr().add(col);
+                let init = [_mm512_loadu_ps(b), _mm512_loadu_ps(b.add(16))];
+                let weights = self.second.w.as_ptr().add(col * 3 * depth);
+                for (p, out) in dst.chunks_exact_mut(8 * oc).enumerate() {
+                    let mut acc = [init; 8];
+                    for (r, src) in window.iter().enumerate() {
+                        let x = src.as_ptr().add(p * 8 * 2 * ic);
+                        for i in 0..depth {
+                            let ptr = weights.add((r * depth + i) * 32);
+                            let lo = _mm512_loadu_ps(ptr);
+                            let hi = _mm512_loadu_ps(ptr.add(16));
+                            for (j, a) in acc.iter_mut().enumerate() {
+                                let v = _mm512_set1_ps(*x.add(j * 2 * ic + i));
+                                a[0] = _mm512_fmadd_ps(lo, v, a[0]);
+                                a[1] = _mm512_fmadd_ps(hi, v, a[1]);
+                            }
                         }
                     }
-                }
-                for (sums, chunk) in acc.into_iter().zip(out.as_chunks_mut::<32>().0.iter_mut()) {
-                    _mm512_storeu_ps(chunk.as_mut_ptr(), finish(sums[0], self.second.act));
-                    _mm512_storeu_ps(chunk.as_mut_ptr().add(16), finish(sums[1], self.second.act));
+                    for (sums, chunk) in acc.into_iter().zip(out.chunks_exact_mut(oc)) {
+                        let ptr = chunk.as_mut_ptr().add(col);
+                        _mm512_storeu_ps(ptr, finish(sums[0], self.second.act));
+                        _mm512_storeu_ps(ptr.add(16), finish(sums[1], self.second.act));
+                    }
                 }
             }
         }
@@ -185,7 +264,7 @@ impl Planar {
         let [batch, h, w, _] = self.shape;
         let plane = h * w;
         assert_eq!(x.len(), batch * 3 * plane);
-        let line = w / 4 * 32;
+        let line = w / 4 * self.second.b.len();
         let rows = batch * (h / 4);
         let workers = self.workers(rayon::current_num_threads());
         let stripe = rows.div_ceil(workers);
@@ -226,11 +305,12 @@ const PIXELS: usize = 8;
 fn stripes_cannot_exceed_tensor_limit_after_batch_expansion() {
     let empty = || Layer {
         w: vec![],
-        b: vec![],
+        b: vec![0.; 16],
         act: Activation::Identity,
     };
     let stem = Planar {
         shape: [8, 4, 2_621_440, 3],
+        kernel: 3,
         first: empty(),
         second: empty(),
     };
