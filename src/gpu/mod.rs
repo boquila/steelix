@@ -1,6 +1,7 @@
 //! Native WebGPU. Build all pipelines, bind groups and storage at load time.
 //! Submit one compute pass and one contiguous host readback per run.
 mod attention;
+mod bfloat;
 mod gate;
 mod heads;
 mod join;
@@ -31,6 +32,7 @@ enum Kernel<'a> {
     Compact(&'a Step),
     NormResidual(&'a Step, runs::Residual),
     Projection(&'a Step, projection::Store),
+    Bfloat(&'a Step, projection::Store),
     Rotated(&'a Step, heads::Transform),
     RowStarts {
         rows: usize,
@@ -52,6 +54,7 @@ struct Schedule {
     rotated: Vec<(usize, heads::Transform)>,
     stores: Vec<(usize, projection::Store)>,
     joins: Vec<(usize, join::Layout)>,
+    bfloat: Vec<usize>,
 }
 
 impl Schedule {
@@ -74,6 +77,7 @@ impl Schedule {
             rotated,
             stores,
             joins,
+            bfloat: Vec::new(),
         }
     }
 
@@ -87,6 +91,9 @@ impl Schedule {
                 unreachable!()
             };
             commands[i].kernel = Kernel::Joined(c, parts);
+        }
+        if !self.bfloat.is_empty() {
+            bfloat::bind(&mut commands, self.bfloat);
         }
         commands
     }
@@ -167,14 +174,15 @@ impl Backend for Wgpu {
         fuse_activations(&mut plan.0);
         gate::fuse(&mut plan.0);
         crate::backend::post::fuse(&mut plan.0);
-        let schedule = Schedule::build(&mut plan.0);
+        let mut schedule = Schedule::build(&mut plan.0);
         // Release old weight layouts before creating the WGPU device.
         let uses = plan.0.uses();
-        for (slot, uses) in plan.0.slots.iter_mut().zip(uses) {
+        for (slot, uses) in plan.0.slots.iter_mut().zip(uses.iter().copied()) {
             if uses == 0 {
                 slot.initial = None;
             }
         }
+        schedule.bfloat = bfloat::pack(&mut plan.0, &uses);
         let (adapter, device, queue) = Self::open()?;
         #[cfg(any(target_os = "linux", target_os = "windows"))]
         let info = adapter.get_info();

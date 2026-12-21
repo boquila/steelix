@@ -1683,7 +1683,9 @@ fn row_residual_plan(width: usize, first: bool, gated: bool) -> Plan {
         id
     };
     let mut weights = vec![0.; k * width];
-    for j in 0..width {
+    // Column zero is +0 before normalization. Its negative scale and
+    // -0 residual exercise the sign of a rounded zero product.
+    for j in 1..width {
         weights[(j * 11 % k) * width + j] = 0.625;
         weights[((j * 7 + 1) % k) * width + j] = -0.375;
     }
@@ -1695,7 +1697,13 @@ fn row_residual_plan(width: usize, first: bool, gated: bool) -> Plan {
     // input repeats. A run index must never replace this row offset.
     let skip = constant(
         (0..len)
-            .map(|i| (i / width) as f32 / 512. + (i % width % 5) as f32 / 16.)
+            .map(|i| {
+                if i % width == 0 {
+                    -0.0
+                } else {
+                    (i / width) as f32 / 512. + (i % width % 5) as f32 / 16.
+                }
+            })
             .collect(),
     );
     p.slots[projection.dst].size = len;
@@ -1879,6 +1887,80 @@ fn row_compaction_normalized_residual_on_wgpu() {
     // repeated, all-distinct and repeated inputs on the same sessions.
     check_row_compaction(row_residual_plan(320, false, false));
     check_row_compaction(row_residual_plan(576, true, true));
+}
+
+#[test]
+fn compact_weights_require_private_lossless_constants() {
+    use super::super::{Kernel, Schedule, projection::Store};
+    let packed = |mut p: Plan| {
+        let mut schedule = Schedule::build(&mut p);
+        let uses = p.uses();
+        schedule.bfloat = super::super::bfloat::pack(&mut p, &uses);
+        p.reuse();
+        let commands = schedule.lower(&p.steps, &mut p.slots);
+        let mut count = 0;
+        for c in commands {
+            if let Kernel::Bfloat(step, store) = c.kernel {
+                let Op::MatMul { k, n, .. } = step.op else {
+                    unreachable!()
+                };
+                let panels = if matches!(store, Store::PackedGate) {
+                    2
+                } else {
+                    1
+                };
+                for &w in &step.src[1..=panels] {
+                    assert_eq!(p.slots[w].size, k * n / 2);
+                    assert_eq!(p.slots[w].initial.as_ref().unwrap().len(), k * n / 2);
+                }
+                assert_staged_projection(&c.kernel);
+                count += panels;
+            }
+        }
+        count
+    };
+    let p = packed_gate_plan();
+    // The repeated projections share a matrix. Only the two gated
+    // projections and their private output matrix own their constants.
+    assert_eq!(packed(p.clone()), 3);
+    let last = p.steps.len() - 1;
+    let down = p.steps[last].src[1];
+    let up = p.steps[last - 3].src[1];
+    let mut visible = p.clone();
+    visible.outputs.push(down);
+    visible.output_shapes.push(vec![512, 384]);
+    assert_eq!(packed(visible), 2);
+    // One bit in the last element prevents packing both gate weights.
+    let mut mixed = p;
+    *mixed.slots[up]
+        .initial
+        .as_mut()
+        .unwrap()
+        .last_mut()
+        .unwrap() = f32::from_bits(1.0f32.to_bits() + 1);
+    assert_eq!(packed(mixed), 1);
+}
+
+#[test]
+#[ignore = "requires a WGPU adapter"]
+fn compact_weights_preserve_every_component_on_wgpu() {
+    // Exercise decoding during the shared-memory read and during prefetch.
+    for m in [67, 257] {
+        let (k, n) = (384, 256);
+        let x: Vec<_> = (0..m * k).map(|i| (i % 29) as f32 - 14.0).collect();
+        let w: Vec<_> = (0..k * n)
+            .map(|i| ((i * 11 + i / 7) % 47) as f32 / 64.0 - 0.25)
+            .collect();
+        let mut expected = vec![0.0; m * n];
+        for r in 0..m {
+            for p in 0..k {
+                for j in 0..n {
+                    expected[r * n + j] += x[r * k + p] * w[p * n + j];
+                }
+            }
+        }
+        check(Op::MatMul { m, k, n }, &[&x, &w], &expected);
+    }
 }
 
 fn check_row_compaction(p: Plan) {

@@ -93,11 +93,16 @@ impl super::Kernel<'_> {
             Self::Standard(s) => return standard(s),
             Self::Gated(c, inputs) => return staged(matmul::gated(*c, inputs)),
             Self::Joined(c, parts) => return staged(matmul::joined(*c, parts)),
-            Self::Projection(s, store) => {
+            Self::Projection(s, store) | Self::Bfloat(s, store) => {
                 let Op::MatMul { m, k, n } = s.op else {
                     unreachable!("only a dense matrix has a fused store");
                 };
-                return staged(matmul::projection(m, k, n, s.len, store).unwrap());
+                let weights = if matches!(self, Self::Bfloat(..)) {
+                    matmul::Weights::Bfloat16
+                } else {
+                    matmul::Weights::F32
+                };
+                return staged(matmul::projection(m, k, n, s.len, store, weights).unwrap());
             }
             Self::Rotated(s, super::heads::Transform::Permuted(layout)) => {
                 super::heads::shader(s, layout)
@@ -121,7 +126,9 @@ impl super::Kernel<'_> {
             Self::Compact(s) => match s.op {
                 Op::MatMul { m, k, n } => {
                     let store = super::projection::Store::Compact;
-                    return staged(matmul::projection(m, k, n, s.len, store).unwrap());
+                    return staged(
+                        matmul::projection(m, k, n, s.len, store, matmul::Weights::F32).unwrap(),
+                    );
                 }
                 Op::MultiHeadAttention {
                     batch,

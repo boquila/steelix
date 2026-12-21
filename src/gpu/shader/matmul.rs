@@ -116,10 +116,10 @@ fn panels(
         return None;
     }
     if conv.is_none() && !maximum && dense(k, n) {
-        return projection(m, k, n, len, Store::Dense);
+        return projection(m, k, n, len, Store::Dense, Weights::F32);
     }
     if maximum && m.is_multiple_of(64) && n >= 4096 {
-        return projection(m, k, n, len, Store::Maximum);
+        return projection(m, k, n, len, Store::Maximum, Weights::F32);
     }
     let (bias_decl, destination, init) = if conv.is_some() {
         (
@@ -428,6 +428,11 @@ pub(super) fn heads(m: usize, k: usize, n: usize, len: usize) -> (String, [u32; 
     (code, [gx as u32, gy as u32])
 }
 
+pub(super) enum Weights {
+    F32,
+    Bfloat16,
+}
+
 // Stage at most 16 KiB per group, including the shared count used by
 // smaller compact tiles. Pooled tiles cover one 64-row window each.
 pub(super) fn projection(
@@ -436,7 +441,9 @@ pub(super) fn projection(
     n: usize,
     len: usize,
     store: Store,
+    weights: Weights,
 ) -> Option<(String, [u32; 2])> {
+    let bfloat = matches!(weights, Weights::Bfloat16);
     let gate = matches!(store, Store::PackedGate);
     let compact = gate
         || matches!(
@@ -462,8 +469,9 @@ pub(super) fn projection(
             (32, 128, 4, 16)
         }
     } else if m <= 256 && n <= 1536 {
-        // Smaller output tiles launch enough groups for short sequences.
-        (16, 32, 8, 32)
+        // Short sequences stage compressed weights, so a group can
+        // cover twice the columns at the same shared memory cost.
+        (16, if bfloat { 64 } else { 32 }, 8, 32)
     } else if m >= 1536 || (m >= 512 && n >= 1024 && k >= 1024) {
         (32, 64, 4, 16)
     } else {
@@ -488,10 +496,26 @@ pub(super) fn projection(
     }
     let swizzle = n >= 4096;
     let order = if swizzle { "id.yxz" } else { "id" };
+    // For tall matrices each weight is reused by many lanes. Decode
+    // it once during the load. Short matrices benefit more from keeping
+    // both the prefetch registers and shared memory compact.
+    let (weight, decode) = if bfloat {
+        ("vec2<u32>", "fn upper(v:vec2<u32>)->vec4<f32>{
+            return bitcast<vec4<f32>>(vec4<u32>(v.x & 0xffff0000u,v.x<<16u,v.y & 0xffff0000u,v.y<<16u));
+        }")
+    } else {
+        ("vec4<f32>", "")
+    };
+    let (cache, read, expand) = if bfloat && m <= 256 {
+        (weight, "", "upper")
+    } else if bfloat {
+        ("vec4<f32>", "upper", "")
+    } else {
+        (weight, "", "")
+    };
     let (map, output) = match store {
         Store::PackedGate => (
-            "@group(0) @binding(2) var<storage,read> extra:array<vec4<f32>>;
-             @group(0) @binding(3) var<storage,read> runs:array<u32>;var<workgroup> total:u32;",
+            "@group(0) @binding(3) var<storage,read> runs:array<u32>;var<workgroup> total:u32;",
             4,
         ),
         Store::Compact | Store::PackedInput | Store::PackedOutput | Store::PackedBoth => (
@@ -536,18 +560,20 @@ pub(super) fn projection(
         format!("array<array<array<vec4<f32>,{step}>,{th}>,{rows}>")
     };
     let panel = if gate {
-        format!("var<workgroup> second:array<array<vec4<f32>,{tw}>,{tk}>;")
+        format!(
+            "@group(0) @binding(2) var<storage,read> extra:array<{weight}>;\n        var<workgroup> second:array<array<{cache},{tw}>,{tk}>;"
+        )
     } else {
         String::new()
     };
     let mut code=format!("
       @group(0) @binding(0) var<storage,read> a:array<vec4<f32>>;
-      @group(0) @binding(1) var<storage,read> b:array<vec4<f32>>;
+      @group(0) @binding(1) var<storage,read> b:array<{weight}>;\n      {decode}
       {map}{scale}
       {activation}{panel}
       @group(0) @binding({output}) var<storage,read_write> dst:array<vec4<f32>>;
       var<workgroup> left: {left};
-      var<workgroup> right: array<array<vec4<f32>,{tw}>,{tk}>;
+      var<workgroup> right: array<array<{cache},{tw}>,{tk}>;
       @compute @workgroup_size({tw},{th}) fn main(@builtin(local_invocation_id) l:vec3<u32>, @builtin(workgroup_id) id:vec3<u32>){{
           let g={order};
           let batch=g.y/{blocks}u;
@@ -598,16 +624,16 @@ pub(super) fn projection(
     for b in 0..tn * step / lanes {
         write!(
             code,
-            "let w{b}=(batch*{k}u+(t+{}u)/{tw}u)*{pitch}u+min(g.x*{tw}u+t%{tw}u,{pitch}u-1u); var bv{b}=b[w{b}];",
+            "let w{b}=(batch*{k}u+(t+{}u)/{tw}u)*{pitch}u+min(g.x*{tw}u+t%{tw}u,{pitch}u-1u); var bv{b}={read}(b[w{b}]);",
             b * lanes,
         )
         .unwrap();
         write!(writes, "right[l.y+{}u][l.x]=bv{b};", b * th).unwrap();
-        write!(prefetch, "bv{b}=b[w{b}+4u*pn*{pitch}u];").unwrap();
+        write!(prefetch, "bv{b}={read}(b[w{b}+4u*pn*{pitch}u]);").unwrap();
         if gate {
-            write!(code, "var cv{b}=extra[w{b}];").unwrap();
+            write!(code, "var cv{b}={read}(extra[w{b}]);").unwrap();
             write!(writes, "second[l.y+{}u][l.x]=cv{b};", b * th).unwrap();
-            write!(prefetch, "cv{b}=extra[w{b}+4u*pn*{pitch}u];").unwrap();
+            write!(prefetch, "cv{b}={read}(extra[w{b}+4u*pn*{pitch}u]);").unwrap();
         }
     }
     write!(code,"for(var p=0u;p<{depth}u;p+={step}u){{{writes}let pn=min(p+{step}u,{depth}u-{step}u);{prefetch}workgroupBarrier();").unwrap();
@@ -625,9 +651,9 @@ pub(super) fn projection(
             }
         }
         for q in 0..4 {
-            write!(code, "let val{i}_{q}=right[{}][l.x];", i * 4 + q).unwrap();
+            write!(code, "let val{i}_{q}={expand}(right[{}][l.x]);", i * 4 + q).unwrap();
             if gate {
-                write!(code, "let u{i}_{q}=second[{}][l.x];", i * 4 + q).unwrap();
+                write!(code, "let u{i}_{q}={expand}(second[{}][l.x]);", i * 4 + q).unwrap();
             }
             for r in 0..rows {
                 if gate {
