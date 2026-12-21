@@ -1,4 +1,5 @@
 //! Resolve temporary storage and read locations once at load time.
+use super::{Kernel, pipeline};
 use crate::backend::{MAX_ELEMENTS, Op, Plan, Slot};
 use crate::{Result, arena};
 use anyhow::{Context, ensure};
@@ -8,11 +9,12 @@ use std::ops::Range;
 #[derive(Default)]
 pub(super) struct Layout {
     arena: usize,
+    pipeline: pipeline::Schedule,
     ranges: Vec<Option<Range<usize>>>,
 }
 
 impl Layout {
-    pub(super) fn imported(p: &mut Plan) -> Result<Self> {
+    pub(super) fn imported(p: &mut Plan, kernels: &[Kernel]) -> Result<Self> {
         let mut spans = vec![(usize::MAX, 0); p.slots.len()];
         spans[p.input].0 = 0;
         // All writes of a multipart concat belong to one lifetime.
@@ -26,6 +28,7 @@ impl Layout {
             spans[id].0 = spans[id].0.min(p.steps.len());
             spans[id].1 = usize::MAX;
         }
+        let pipeline = pipeline::Schedule::plan(p, kernels, &mut spans);
         let mut ids = Vec::new();
         let mut lives = Vec::new();
         for (id, (slot, (first, last))) in p.slots.iter_mut().zip(spans).enumerate() {
@@ -59,11 +62,19 @@ impl Layout {
             size: bytes as usize / 4,
             initial: None,
         });
-        Ok(Self { arena, ranges })
+        Ok(Self {
+            arena,
+            ranges,
+            pipeline,
+        })
     }
 
     // Called after packing, when new constants and padded lengths are final.
-    pub(super) fn lower(self, p: &mut Plan) -> Result<(Target, Vec<Command>)> {
+    pub(super) fn lower(
+        self,
+        p: &mut Plan,
+        kernels: &mut Vec<Kernel>,
+    ) -> Result<(Target, Vec<Command>)> {
         let locate = |id: usize| -> Result<Target> {
             if let Some(Some(range)) = self.ranges.get(id) {
                 return Ok(Target {
@@ -77,8 +88,18 @@ impl Layout {
                 range: 0..slot.initial.as_ref().map_or(slot.size, Vec::len),
             })
         };
+        let parts = self.pipeline.expand(&mut p.steps, kernels);
         let mut commands = Vec::with_capacity(p.steps.len());
-        for s in std::mem::take(&mut p.steps) {
+        for (i, s) in std::mem::take(&mut p.steps).into_iter().enumerate() {
+            let locate = |id: usize| -> Result<Target> {
+                let mut target = locate(id)?;
+                if let Some(&Some(part)) = parts.get(i)
+                    && p.slots[id].initial.is_none()
+                {
+                    self.pipeline.slice(id, part, &mut target.range);
+                }
+                Ok(target)
+            };
             let mut dst = locate(s.dst)?;
             ensure!(s.len <= dst.range.len(), "short CPU destination");
             dst.range.end = dst.range.start + s.len;
@@ -238,13 +259,13 @@ mod tests {
             size: usize::MAX,
             initial: None,
         });
-        let mut layout = Layout::imported(&mut p).unwrap();
+        let mut layout = Layout::imported(&mut p, &[]).unwrap();
         assert_eq!(p.slots[7].size, 0);
         assert_eq!(p.slots[layout.arena].size, 48);
         assert_eq!(layout.ranges[0], layout.ranges[3]);
         assert!(layout.ranges[4..7].iter().all(Option::is_none));
         layout.ranges[1] = layout.ranges[0].clone();
-        assert!(layout.lower(&mut p).is_err());
+        assert!(layout.lower(&mut p, &mut Vec::new()).is_err());
     }
 
     #[test]
@@ -269,11 +290,11 @@ mod tests {
         }
         second.src = vec![2];
         p.steps.insert(2, second);
-        let layout = Layout::imported(&mut p).unwrap();
+        let layout = Layout::imported(&mut p, &[]).unwrap();
         // The first write is simultaneous with the read of the input.
         assert_ne!(layout.ranges[0], layout.ranges[1]);
         p.slots[6].initial.as_mut().unwrap().resize(32, 0.);
-        let (_, steps) = layout.lower(&mut p).unwrap();
+        let (_, steps) = layout.lower(&mut p, &mut Vec::new()).unwrap();
         assert_eq!(steps[4].src[1].range.len(), 32);
     }
 
@@ -351,6 +372,111 @@ mod tests {
                 let x = input[i / 128 * 8 + i % 8];
                 assert_eq!(value, if i % 128 < 64 { -x } else { x });
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn tiled_groups_keep_skip_and_packed_filter_live() -> Result<()> {
+        use crate::backend::{Activation, Conv};
+        let shape = [8, 64, 128, 65];
+        let len = shape.iter().product();
+        let constant = |size| Slot {
+            size,
+            initial: Some(vec![0.; size]),
+        };
+        let mut slots = vec![
+            Slot {
+                size: len,
+                initial: None
+            };
+            10
+        ];
+        slots[1] = constant(65 * 65);
+        slots[2] = constant(65);
+        let conv = |src, dst| Step {
+            op: Op::Conv(Conv {
+                input: shape,
+                output: shape,
+                kernel: [1, 1],
+                stride: [1, 1],
+                pad: [0, 0],
+                groups: 1,
+                activation: Activation::Identity,
+            }),
+            src: vec![src, 1, 2],
+            dst,
+            len,
+        };
+        // Slot 5 crosses the untiled map, then feeds the first residual.
+        let mut p = Plan {
+            slots,
+            input: 0,
+            input_shape: shape.to_vec(),
+            outputs: vec![9],
+            output_shapes: vec![shape.to_vec()],
+            steps: vec![
+                conv(0, 3),
+                conv(3, 4),
+                conv(4, 5),
+                Step {
+                    op: Op::Map(Map::Neg),
+                    src: vec![5],
+                    dst: 6,
+                    len,
+                },
+                conv(6, 7),
+                conv(7, 8),
+                conv(8, 9),
+            ],
+        };
+        p.steps[4].src.push(5);
+        let mut kernels = vec![Kernel::Generic; p.steps.len()];
+        let layout = Layout::imported(&mut p, &kernels)?;
+        let tile = p.steps[0].len;
+        assert!(tile < len);
+        let parts = len / tile;
+        let skip = layout.ranges[5].clone().unwrap();
+        assert_eq!(skip.len(), len);
+        for id in [0, 3, 4, 6, 7, 8] {
+            let other = layout.ranges[id].as_ref().unwrap();
+            assert!(other.end <= skip.start || other.start >= skip.end);
+        }
+
+        // Simulate the shared 32-channel packer appending a padded constant
+        // after arena placement. Only metadata and the filter need storage.
+        let packed = p.slots.len();
+        p.slots.push(constant(65 * 96));
+        for step in &mut p.steps {
+            if matches!(step.op, Op::Conv(_)) {
+                step.src[1] = packed;
+            }
+        }
+        let (_, commands) = layout.lower(&mut p, &mut kernels)?;
+        assert_eq!(commands.len(), 6 * parts + 1);
+        assert_eq!(commands[3 * parts].len, len);
+        for cmd in &commands {
+            if matches!(cmd.op, Op::Conv(_)) {
+                let filter = &cmd.src[1];
+                assert_eq!(filter.range, 0..65 * 96);
+                assert!(filter.right);
+                assert_eq!(filter.index, Some(packed - cmd.dst.owner - 1));
+            }
+        }
+        for i in 0..parts {
+            let written = &commands[3 * i + 2].dst.range;
+            let start = skip.start + i * tile;
+            assert_eq!(written, &(start..start + tile));
+            let residual = &commands[3 * parts + 1 + 3 * i];
+            let read = &residual.src[3];
+            assert_eq!(read.index, None);
+            // Same-arena reads to the right are relative to the write end.
+            let base = if read.right {
+                residual.dst.range.end
+            } else {
+                0
+            };
+            assert_eq!(base + read.range.start..base + read.range.end, *written);
         }
         Ok(())
     }

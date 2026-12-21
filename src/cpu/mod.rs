@@ -8,6 +8,7 @@ mod gate;
 mod heads;
 mod memory;
 mod ops;
+mod pipeline;
 #[cfg(windows)]
 mod placement;
 #[cfg(target_arch = "x86_64")]
@@ -210,7 +211,7 @@ impl Backend for Cpu {
         }
         #[cfg(target_arch = "x86_64")]
         let kernels = heads::fuse(graph, kernels);
-        let layout = memory::Layout::imported(&mut plan.0)?;
+        let layout = memory::Layout::imported(&mut plan.0, &kernels)?;
         self.build(plan.0, transform, kernels, layout)
     }
 
@@ -411,7 +412,7 @@ impl Cpu {
                 }
             }
         }
-        let (input, steps) = layout.lower(&mut p)?;
+        let (input, steps) = layout.lower(&mut p, &mut kernels)?;
         // Borrow session-owned result buffers as working storage. Constants,
         // aliases and oversized slots stay in the arena and use a readback copy.
         let (mut bound, mut copied) = (Vec::new(), Vec::new());
