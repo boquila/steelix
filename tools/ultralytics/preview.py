@@ -4,9 +4,10 @@ import argparse
 import hashlib
 import json
 from pathlib import Path
-from statistics import median
+import sys
 
-from plots import speed_chart
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from study_report import chart as comparison
 
 DOCS = Path(__file__).resolve().parents[2] / "docs"
 DATA = DOCS / "ultralytics-preview.json"
@@ -43,7 +44,7 @@ def collect(root):
 
 
 def chart(data):
-    common, builds, times, ratios = {}, {}, {}, {}
+    common, builds, times = {}, {}, {}
     host = data["host"]
     valid = {hashlib.sha256((json.dumps(host)+eol).encode()).hexdigest() for eol in ("\r\n", "\n")}
     if host["wgpu_backend"] != "vulkan" or host["threads"] != 8 or not host["vulkan"]:
@@ -69,19 +70,18 @@ def chart(data):
                 or builds.setdefault(rt, c["binary"]) != c["binary"]
                 or builds.setdefault("host", c["host"]) != c["host"]):
             raise ValueError(f"Inconsistent pilot data for {key}")
-        times[key] = median(r["latency_ns"])
-    for model, label in NAMES.items():
-        for dev in DEVICES:
-            for b in BATCHES:
-                ratios[label, dev, b] = times[model, b, "ort", dev] / times[model, b, "steelix", dev]
-    cpu = data["host"]["cpu"].removesuffix(" 16-Core Processor").removeprefix("AMD ")
-    gpu = builds["gpu"].removeprefix("NVIDIA ")
-    speed_chart(
-        list(NAMES.values()), ratios, DOCS / "assets/ultralytics-preview.png",
-        title="Ultralytics   /   Steelix vs ONNX Runtime",
-        subtitle="Warm ONNX inference only   ·   Higher is better   ·   1× means equal time   ·   B1, B4 and B8 process 1, 4 and 8 inputs together",
-        note=f"Preview   ·   One trial, median of 5 calls   ·   {cpu}   ·   {gpu}   ·   WebGPU can run some operations on CPU.",
-    )
+        times[key] = dict(trials=[r], device=r["device"], execution_batch=b,
+                          cpu_fallback_allowed=r["cpu_fallback_allowed"])
+    for b in BATCHES:
+        records = {}
+        for name, label in NAMES.items():
+            row = {"host": {"ort_webgpu": "Vulkan"}}
+            for dev, backend in (("cpu", "cpu"), ("vulkan", "wgpu")):
+                for rt in ("ort", "steelix"):
+                    row[f"{rt}-{backend}-{b}"] = times[name, b, rt, dev]
+            records[label] = row
+        comparison(records, b, DOCS / f"assets/ultralytics-batch-{b}.png",
+                   study="Ultralytics preview", timing_only=True)
 
 
 if __name__ == "__main__":

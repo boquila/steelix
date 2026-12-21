@@ -465,9 +465,10 @@ def model_label(name):
     return MODELS.get(name, {}).get("label", name)
 
 
-def chart(records, batch, path):
+def chart(records, batch, path, *, study="ONNX case study", timing_only=False):
     api = hub_api(records, (batch,))
     mixed = any(wgpu_api(row, batch) != api for row in records.values())
+    (graphics,) = {r.get("host", {}).get("ort_webgpu") for r in records.values()}
     ink = "#182734"
     muted = "#506478"
     fig, ax = plt.subplots(figsize=(13, 2.1 + 0.53 * len(records)), dpi=140)
@@ -483,7 +484,7 @@ def chart(records, batch, path):
     label(
         0,
         -3.95,
-        f"ONNX case study   ·   Batch {batch}   ·   Milliseconds per batch   ↓",
+        f"{study}   ·   Batch {batch}   ·   Milliseconds per batch   ↓",
         17,
         weight="bold",
         align="left",
@@ -491,7 +492,8 @@ def chart(records, batch, path):
     label(
         0,
         -2.8,
-        "Shorter is faster   ·   Each pair is scaled to its slower runtime   ·   Dash = unavailable",
+        "Shorter is faster   ·   Each pair is scaled to its slower runtime"
+        + ("   ·   Warm median" if timing_only else "   ·   Dash = unavailable"),
         10,
         muted,
         align="left",
@@ -511,20 +513,32 @@ def chart(records, batch, path):
             )
             for row in records.values()
         )
+        grouping = "Both run whole batches" if timing_only else f"Steelix joint batches   ·   {joint}/{len(records)}"
         label(
             0,
             -1.9,
-            f"Steelix joint batches   ·   {joint}/{len(records)}",
+            grouping,
             10,
             weight="bold",
             align="left",
         )
     for backend, x, title in (("cpu", 45, "CPU"), ("wgpu", 81, "WGPU vs WebGPU")):
-        wins, compared = win_count(records, backend, batch)
+        if timing_only:
+            wins = sum(
+                latency(r[f"steelix-{backend}-{batch}"]) < latency(r[f"ort-{backend}-{batch}"])
+                for r in records.values()
+            )
+            compared = len(records)
+            result = "Steelix faster"
+        else:
+            wins, compared = win_count(records, backend, batch)
+            result = "Clear leads"
+        if backend == "wgpu" and graphics:
+            title += f" · {graphics}"
         label(
             x,
             -1.9,
-            f"{title}   ·   Clear leads {wins}/{compared}",
+            f"{title}   ·   {result} {wins}/{compared}",
             10,
             weight="bold",
         )
@@ -542,9 +556,9 @@ def chart(records, batch, path):
         if i % 2 == 0:
             ax.add_patch(Rectangle((0, y - 0.48), 100, 0.96, color="#f1f5f8", lw=0))
         title = model_label(name)
-        if not matches(record):
+        if not timing_only and not matches(record):
             title += " *"
-        if not matches(record, "ort"):
+        if not timing_only and not matches(record, "ort"):
             title += " °"
         label(0.4, y, title, 9, align="left")
         for backend, x in zip(BACKENDS, (27, 63), strict=True):
@@ -584,7 +598,8 @@ def chart(records, batch, path):
                 )
             factor = "—" if o is None else f"{o / s:.2f}×"
             if (
-                o
+                not timing_only
+                and o
                 and s < o
                 and not clear_lead(
                     record[f"steelix-{backend}-{batch}"],
@@ -594,9 +609,11 @@ def chart(records, batch, path):
                 factor += " ~"
             label(x + 32, y, factor, weight="bold")
     caption = "Raw mismatch   * Steelix   ° ORT.    ‡ CPU fallback allowed.    ~ Small or variable lead."
+    if timing_only:
+        caption = "‡ WebGPU can use the CPU.    Speedup = ONNX Runtime time ÷ Steelix time.    Above 1× favors Steelix."
     if mixed:
         caption += "    § Portable Vulkan, others use Vulkan HAL."
-    if batch > 1:
+    if batch > 1 and not timing_only:
         caption += f"    † {batch} calls using one loaded session."
     label(0, len(records) + 0.45, caption, 8.5, muted, align="left")
     fig.savefig(path, bbox_inches="tight", pad_inches=0.15)

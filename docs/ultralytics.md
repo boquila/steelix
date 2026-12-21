@@ -2,13 +2,23 @@
 
 **Preview** · Steelix led every Vulkan comparison. ONNX Runtime led on CPU for the three text reading and orientation models.
 
-15 of 110 models, five timed calls per setting. Treat close results as provisional.
+15 of 110 models · One trial of five timed calls per setting · Treat close results as provisional.
 
-![Warm speed on Steelix CPU vs ONNX Runtime CPU and Steelix WGPU vs ONNX Runtime WebGPU, both with Vulkan](assets/ultralytics-preview.png)
+![Warm speed on Steelix CPU vs ONNX Runtime CPU and Steelix WGPU vs ONNX Runtime WebGPU, both with Vulkan](assets/ultralytics-batch-1.png)
 
-**Read the plot** · Divide ONNX Runtime’s median time by Steelix’s. At 2×, Steelix took half as long. Below 1×, ONNX Runtime was faster. Each tick doubles the speed ratio.
+[Batch 4](#batch-4) · [Batch 8](#batch-8) · [Study differences](#what-changed-between-studies)
+
+A batch is one call with several inputs. At 2×, Steelix takes half as long. Below 1×, ONNX Runtime is faster.
 
 [Raw times, devices and file hashes](ultralytics-preview.json) · [BoquilaHub case study](hub.md) · [Detailed benchmarks](performance-comparison.md) · [Reproduce](../tools/ultralytics/README.md)
+
+## Batch 4
+
+![Median time and speedup for four inputs](assets/ultralytics-batch-4.png)
+
+## Batch 8
+
+![Median time and speedup for eight inputs](assets/ultralytics-batch-8.png)
 
 ## What changed between studies?
 
