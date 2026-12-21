@@ -294,7 +294,7 @@ impl Cpu {
         let builder = rayon::ThreadPoolBuilder::new().num_threads(self.threads);
         #[cfg(windows)]
         let builder = {
-            let preferred = placement::shared_cache(self.threads);
+            let preferred = placement::preferred_cores(self.threads);
             builder.start_handler(move |i| {
                 if let Some(&cpu) = preferred.get(i) {
                     placement::prefer(cpu);

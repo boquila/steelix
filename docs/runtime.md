@@ -3,7 +3,7 @@
 | Goal | How |
 | --- | --- |
 | Use the CPU | Default, up to 8 threads. AVX-512 when supported. |
-| CPU placement on Windows | When multiple L3 caches are present and a pool fits, workers use separate cores on one cache. Set `STEELIX_NO_AFFINITY=1` to leave placement to Windows. |
+| CPU placement on Windows | With multiple L3 caches, Steelix prefers separate cores sharing one cache. Larger pools can span caches with equal core counts. Set `STEELIX_NO_AFFINITY=1` to leave placement to Windows. |
 | Use WGPU | Insert `.with_backend(steelix::gpu::Wgpu)` after `Session::builder()` |
 | Check the backend | `session.device_name()` reports the CPU or graphics adapter and API. On Windows, Steelix tries discrete Vulkan first unless you set `WGPU_BACKEND`. |
 | Build without WGPU | `--no-default-features` |
