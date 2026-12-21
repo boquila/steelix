@@ -99,6 +99,26 @@ pub struct Tensor {
     pub(crate) typed: OutputData,
 }
 impl Tensor {
+    /// Take ownership of contiguous, row-major FP32 values without copying.
+    /// Use the tensor directly as a single input, or borrow it with [Self::view].
+    pub fn from_array((shape, data): (impl Into<Vec<usize>>, Vec<f32>)) -> Result<Self> {
+        let shape = shape.into();
+        TensorRef::from_slice(&shape, &data)?;
+        Ok(Self {
+            shape,
+            data,
+            typed: OutputData::Float,
+        })
+    }
+
+    /// Borrow an FP32 or INT64 tensor as a session input.
+    pub fn view(&self) -> Result<TensorRef<'_>> {
+        match &self.typed {
+            OutputData::Int64(values) => TensorRef::from_i64_slice(&self.shape, values),
+            _ => TensorRef::from_slice(&self.shape, f32::view(self)?),
+        }
+    }
+
     pub(crate) fn buffer(outlet: &Outlet) -> Self {
         Self {
             shape: outlet.shape().to_vec(),

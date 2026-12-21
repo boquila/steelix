@@ -8,6 +8,8 @@
 | Check the backend | `session.device_name()` reports the CPU or graphics adapter and API. On Windows, Steelix tries discrete Vulkan first unless you set `WGPU_BACKEND`. |
 | Build without WGPU | `--no-default-features` |
 | Supply a YOLO11n-seg photo | 640 × 640 RGB, values from 0 to 1, all red pixels then green then blue |
+| Take ownership of an FP32 vector | `let x = steelix::Tensor::from_array(([1, 3, 640, 640], pixels))?;` moves the values without copying. |
+| Reuse an owned input | Update `x.as_mut_slice()` on a mutable tensor and pass `inputs![&x]`. For multiple inputs, use `x.view()?` in the input list. |
 | Run again | Reuse the same mutable session. Copy outputs you want to keep. |
 | Get final detections | Your app filters duplicate boxes and builds masks from the raw outputs. |
 

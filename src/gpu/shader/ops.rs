@@ -4,7 +4,7 @@ use super::*;
 fn fourier(len: usize, hop: usize, frames: usize, signal: usize, window: bool) -> String {
     let weight = if window { "*b[j]" } else { "" };
     let sample = if signal < len {
-        format!("var v=0.0;if(j<{signal}u){{v=a[base+j];}}")
+        format!("var v=0.0;if(j<{signal}u){{v=a[base+j]{weight};}}")
     } else {
         format!("let v=a[base+j]{weight};")
     };
@@ -232,4 +232,68 @@ pub(super) fn wide_topk(width: usize, k: usize) -> String {
     }}
 }}
 ")
+}
+
+#[test]
+#[ignore = "requires a WGPU adapter"]
+fn windowed_fourier_pads_after_multiplying_real_samples() {
+    use crate::{cpu::Cpu, gpu::Wgpu, value::Tensor};
+    let (len, frames, signal) = (64, 1, 21);
+    let count = 3 * (len + 2);
+    let plan = Plan {
+        input: 0,
+        outputs: vec![2],
+        input_shape: vec![3, signal],
+        output_shapes: vec![vec![3, len / 2 + 1, 2]],
+        slots: vec![
+            Slot {
+                size: 3 * signal,
+                initial: None,
+            },
+            Slot {
+                size: len,
+                initial: Some((0..len).map(|j| (j % 7) as f32 * 0.125).collect()),
+            },
+            Slot {
+                size: count,
+                initial: None,
+            },
+        ],
+        steps: vec![Step {
+            op: Op::Fourier {
+                len,
+                hop: len,
+                frames,
+                signal,
+                window: true,
+            },
+            src: vec![0, 1],
+            dst: 2,
+            len: count,
+        }],
+    };
+    let x: Vec<_> = (0..3 * signal)
+        .map(|i| (i % 11) as f32 * 0.25 - 1.0)
+        .collect();
+    let run = |backend: &dyn Backend| {
+        let mut out = Tensor {
+            typed: Default::default(),
+            shape: plan.output_shapes[0].clone(),
+            data: vec![0.; count],
+        };
+        backend
+            .compile(&plan)
+            .unwrap()
+            .run(&x, std::slice::from_mut(&mut out))
+            .unwrap();
+        out.data
+    };
+    let expected = run(&Cpu::default());
+    let actual = run(&Wgpu);
+    for (i, (a, b)) in expected.iter().zip(actual).enumerate() {
+        assert!(
+            (a - b).abs() < 2e-5,
+            "frequency component {i}: expected {a} got {b}"
+        );
+    }
 }

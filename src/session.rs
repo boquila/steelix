@@ -268,7 +268,8 @@ impl Session {
     /// # Ok(()) }
     /// ```
     pub fn run<'a>(&mut self, values: impl SessionInputs<'a>) -> Result<SessionOutputs<'_>> {
-        let feeds = values.as_feeds();
+        let feeds = values.as_feeds()?;
+        let feeds = feeds.as_ref();
         ensure!(
             feeds.len() == self.inputs.len(),
             "expected {} inputs, got {}",
@@ -307,23 +308,37 @@ impl Session {
     }
 }
 
+type Feed<'a> = (Option<&'a str>, TensorRef<'a>);
+
 /// A single feed or a list of feeds, as produced by the inputs macro.
+/// Borrowed feeds pass through unchanged. An owned tensor lends a one-item
+/// array on the stack, keeping the values alive until execution finishes.
 pub trait SessionInputs<'a> {
-    fn as_feeds(&self) -> &[(Option<&'a str>, TensorRef<'a>)];
+    fn as_feeds(&self) -> Result<impl AsRef<[Feed<'_>]>>;
 }
-impl<'a> SessionInputs<'a> for (Option<&'a str>, TensorRef<'a>) {
-    fn as_feeds(&self) -> &[Self] {
-        std::slice::from_ref(self)
+impl<'a> SessionInputs<'a> for Feed<'a> {
+    fn as_feeds(&self) -> Result<impl AsRef<[Feed<'_>]>> {
+        Ok(std::slice::from_ref(self))
     }
 }
-impl<'a, const N: usize> SessionInputs<'a> for [(Option<&'a str>, TensorRef<'a>); N] {
-    fn as_feeds(&self) -> &[(Option<&'a str>, TensorRef<'a>)] {
-        self
+impl<'a, const N: usize> SessionInputs<'a> for [Feed<'a>; N] {
+    fn as_feeds(&self) -> Result<impl AsRef<[Feed<'_>]>> {
+        Ok(self)
     }
 }
-impl<'a> SessionInputs<'a> for &[(Option<&'a str>, TensorRef<'a>)] {
-    fn as_feeds(&self) -> &[(Option<&'a str>, TensorRef<'a>)] {
-        self
+impl<'a> SessionInputs<'a> for &[Feed<'a>] {
+    fn as_feeds(&self) -> Result<impl AsRef<[Feed<'_>]>> {
+        Ok(*self)
+    }
+}
+impl<'a> SessionInputs<'a> for (Option<&'a str>, Tensor) {
+    fn as_feeds(&self) -> Result<impl AsRef<[Feed<'_>]>> {
+        Ok([(self.0, self.1.view()?)])
+    }
+}
+impl<'a> SessionInputs<'a> for (Option<&'a str>, &Tensor) {
+    fn as_feeds(&self) -> Result<impl AsRef<[Feed<'_>]>> {
+        Ok([(self.0, self.1.view()?)])
     }
 }
 

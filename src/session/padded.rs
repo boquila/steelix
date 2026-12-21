@@ -85,12 +85,13 @@ impl PaddedSession {
     /// A short batch returns only the rows supplied by the caller.
     pub fn run<'a>(&mut self, values: impl SessionInputs<'a>) -> Result<SessionOutputs<'_>> {
         self.restore();
-        let [(name, x)] = values.as_feeds() else {
+        let feeds = values.as_feeds()?;
+        let [(name, x)] = feeds.as_ref() else {
             bail!("expected a single input")
         };
         let shape = self.inner.inputs[0].shape();
         if x.shape() == shape {
-            return self.inner.run(values);
+            return self.inner.run(feeds.as_ref());
         }
         let [rows, tail @ ..] = x.shape() else {
             bail!("expected a leading batch dimension")

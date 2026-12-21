@@ -393,3 +393,61 @@ fn rejects_lossy_integer_prefixes() {
             .is_err()
     );
 }
+
+#[test]
+fn owned_inputs_move_the_vector_and_can_be_borrowed_again() -> crate::Result<()> {
+    use crate::value::Tensor;
+    let bytes = model(
+        &[2],
+        vec![node("Mul", &["x", "x"], &["out"])],
+        vec![],
+        &["out"],
+    );
+    let mut session = Session::builder().commit_from_memory(&bytes)?;
+    let v = vec![2.0_f32, -3.0];
+    let ptr = v.as_ptr();
+    let input = Tensor::from_array(([2], v))?;
+    assert_eq!(input.as_slice().as_ptr(), ptr);
+    assert_eq!(session.run(inputs!["x" => &input])?[0].as_slice(), [4., 9.]);
+    assert!(session.run(inputs!["missing" => &input]).is_err());
+    let mut other = Session::builder().commit_from_memory(&bytes)?;
+    let out = session.run(inputs![input])?;
+    assert_eq!(other.run(inputs![&out[0]])?[0].as_slice(), [16., 81.]);
+    let invalid = Tensor::from_array(([1, 2], vec![1., 2.]))?;
+    assert!(other.run(inputs![invalid]).is_err());
+    for shape in [vec![3], vec![2, usize::MAX], vec![1; 9]] {
+        assert!(Tensor::from_array((shape, vec![1., 2.])).is_err());
+    }
+    assert!(Tensor::from_array(([0], vec![])).is_err());
+    Ok(())
+}
+
+#[test]
+fn owned_inputs_with_padding_and_multiple_feeds() -> crate::Result<()> {
+    use crate::value::Tensor;
+    let bytes = model(
+        &[3, 2],
+        vec![node("Relu", &["x"], &["out"])],
+        vec![],
+        &["out"],
+    );
+    let mut session = Session::builder()
+        .commit_from_memory(&bytes)?
+        .into_padded_batches()?;
+    let x = Tensor::from_array(([1, 2], vec![-2., 4.]))?;
+    assert_eq!(session.run(inputs![&x])?[0].as_slice(), [0., 4.]);
+    let y = Tensor::from_array(([3, 2], vec![2.; 6]))?;
+    assert_eq!(session.run(inputs![y])?[0].as_slice(), [2.; 6]);
+
+    let bytes = graph(
+        &[("a", 1, &[1, 2]), ("b", 1, &[1, 2])],
+        vec![node("Sub", &["a", "b"], &["out"])],
+    );
+    let mut multi = Session::builder().commit_from_memory(&bytes)?;
+    let other = TensorRef::from_slice([1, 2], &[1., 2.])?;
+    assert_eq!(
+        multi.run(inputs!["b"=>other,"a"=>x.view()?])?[0].as_slice(),
+        [-3., 2.]
+    );
+    Ok(())
+}
