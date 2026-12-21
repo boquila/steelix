@@ -216,12 +216,12 @@ fn rotation(
     ))
 }
 
-// Projected tokens -> per-head rotation -> optional key transpose -> scalar.
+// Projected tokens -> per-head rotation -> optional key transpose and scale.
 #[derive(Clone, Copy)]
 pub(crate) struct Layout {
     pub(crate) heads: usize,
     pub(crate) transpose: bool,
-    pub(crate) scale: f32,
+    pub(crate) scale: Option<f32>,
 }
 
 pub(crate) fn pattern(
@@ -230,29 +230,38 @@ pub(crate) fn pattern(
     uses: &[usize],
     producer: &[Option<usize>],
 ) -> Option<(Step, Layout, Vec<usize>)> {
-    let mul = &p.steps[i];
-    let Op::Binary {
-        kind: Binary::Mul,
-        shape,
-        a,
-        b,
-    } = &mul.op
-    else {
-        return None;
-    };
-    let &[scale] = p.slots[mul.src[1]].initial.as_deref()? else {
-        return None;
-    };
-    if !scale.is_finite() || b.iter().any(|&v| v != 0) || !super::attention::contiguous(shape, a, 1)
-    {
-        return None;
-    }
+    let out = &p.steps[i];
     let prev = |k: usize| {
-        let id = p.steps[k].src[0];
+        let &id = p.steps[k].src.first()?;
         let j = producer[id]?;
-        (j < k && uses[id] == 1 && p.steps[j].len == mul.len).then_some(j)
+        (j < k && uses[id] == 1 && p.steps[j].len == out.len).then_some(j)
     };
-    let last = prev(i)?;
+    let (last, scale) = match &out.op {
+        Op::Binary {
+            kind: Binary::Mul,
+            shape,
+            a,
+            b,
+        } => {
+            let &[_, factor] = out.src.as_slice() else {
+                return None;
+            };
+            let &[scale] = p.slots[factor].initial.as_deref()? else {
+                return None;
+            };
+            if !scale.is_finite()
+                || b.iter().any(|&v| v != 0)
+                || !super::attention::contiguous(shape, a, 1)
+            {
+                return None;
+            }
+            (prev(i)?, Some(scale))
+        }
+        // Some graphs apply the scale after the dot product. Leave that
+        // operation intact and fold just the layout changes.
+        Op::Rotary { width: 64, .. } | Op::Permute { .. } => (i, None),
+        _ => return None,
+    };
     let transpose = matches!(p.steps[last].op, Op::Permute { .. });
     let rot = if transpose { prev(last)? } else { last };
     let Op::Rotary {
@@ -270,28 +279,39 @@ pub(crate) fn pattern(
     let &[batch, heads, tokens, 64] = shape.as_slice() else {
         return None;
     };
-    let stride = tokens * 64;
-    if strides.as_slice() != [heads * stride, 64, heads * 64, 1]
-        || batch * heads * stride != mul.len
-        || prefix + period != stride
+    let stride = tokens.checked_mul(64)?;
+    let per_batch = heads.checked_mul(stride)?;
+    if batch == 0
+        || heads == 0
+        || tokens == 0
+        || batch.checked_mul(per_batch)? != out.len
+        || strides.as_slice() != [per_batch, 64, heads * 64, 1]
+        || prefix.checked_add(period)? != stride
         || !prefix.is_multiple_of(64)
         || period == 0
     {
         return None;
     }
-    let mut chain = vec![input, rot];
+    let mut chain = vec![input];
+    if rot != i {
+        chain.push(rot);
+    }
     if transpose {
         let Op::Permute { shape, strides } = &p.steps[last].op else {
             return None;
         };
-        if shape != &[batch * heads, 64, tokens] || strides != &[stride, 1, 64] {
+        let flat = shape == &[batch * heads, 64, tokens] && strides == &[stride, 1, 64];
+        let split = shape == &[batch, heads, 64, tokens] && strides == &[per_batch, stride, 1, 64];
+        if !flat && !split {
             return None;
         }
-        chain.push(last);
+        if last != i {
+            chain.push(last);
+        }
     }
     let mut step = p.steps[rot].clone();
     step.src[0] = p.steps[input].src[0];
-    step.dst = mul.dst;
+    step.dst = out.dst;
     Some((
         step,
         Layout {
@@ -393,4 +413,30 @@ pub(crate) fn head_plan(tokens: usize, prefix: usize, transpose: bool) -> (Plan,
         output_shapes: vec![vec![2, 3, r, c]],
     };
     (p, values(len, 19))
+}
+
+#[cfg(test)]
+pub(crate) fn head_cases() -> impl Iterator<Item = (Plan, Vec<f32>)> {
+    let unscaled = |transpose| {
+        let tokens = 21;
+        let (mut plan, x) = head_plan(tokens, 192, transpose);
+        plan.outputs[0] = plan.steps.pop().unwrap().src[0];
+        if transpose {
+            let stride = tokens * 64;
+            plan.steps.last_mut().unwrap().op = Op::Permute {
+                shape: vec![2, 3, 64, tokens],
+                strides: vec![3 * stride, stride, 1, 64],
+            };
+        }
+        (plan, x)
+    };
+    [
+        head_plan(17, 0, false),
+        head_plan(17, 320, false),
+        head_plan(9, 64, true),
+        head_plan(201, 320, true),
+        unscaled(false),
+        unscaled(true),
+    ]
+    .into_iter()
 }

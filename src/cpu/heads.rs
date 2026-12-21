@@ -1,5 +1,5 @@
 //! Read projected tokens in [batch, token, head, channel] order and write
-//! rotated, scaled query or transposed key heads directly to the consumer.
+//! rotated query or transposed key heads directly to the consumer.
 use super::*;
 use std::arch::x86_64::*;
 
@@ -17,8 +17,10 @@ pub(super) fn fuse(p: &mut Plan, mut kernels: Vec<Kernel>) -> Vec<Kernel> {
     let uses = p.uses();
     let producer = p.producers();
     let mut drop = vec![false; p.steps.len()];
-    for i in 0..p.steps.len() {
-        if let Some((step, layout, chain)) = pattern(p, i, &uses, &producer)
+    // Match the longest chain first, including any final scale.
+    for i in (0..p.steps.len()).rev() {
+        if !drop[i]
+            && let Some((step, layout, chain)) = pattern(p, i, &uses, &producer)
             && matches!(kernels[i], Kernel::Generic)
             && chain.iter().all(|&j| matches!(kernels[j], Kernel::Generic))
         {
@@ -149,6 +151,9 @@ pub(super) fn run(
             && sin.len() >= period
     );
     let tokens = stride / 64;
+    // With no scale the prefix is a byte-for-byte copy. Multiplying
+    // it by one would change signaling NaNs into quiet NaNs.
+    let mask = if scale.is_some() { u16::MAX } else { 0 };
     dst.par_chunks_exact_mut(stride)
         .enumerate()
         .for_each(|(h, out)| {
@@ -156,7 +161,7 @@ pub(super) fn run(
             // SAFETY: base selects one head of a complete sample. Every token
             // has 64 contiguous channels and every rotated token has a table row.
             unsafe {
-                let factor = _mm512_set1_ps(scale);
+                let factor = _mm512_set1_ps(scale.unwrap_or(1.));
                 let mut tile = [[_mm512_setzero_ps(); 16]; 4];
                 for t in (0..tokens).step_by(16) {
                     let count = (tokens - t).min(16);
@@ -186,8 +191,8 @@ pub(super) fn run(
                                 );
                                 (a, b)
                             };
-                            let lo = _mm512_mul_ps(lo, factor);
-                            let hi = _mm512_mul_ps(hi, factor);
+                            let lo = _mm512_mask_mul_ps(lo, mask, lo, factor);
+                            let hi = _mm512_mask_mul_ps(hi, mask, hi, factor);
                             if transpose {
                                 tile[j][r] = lo;
                                 tile[j + 2][r] = hi;
@@ -243,13 +248,15 @@ pub(super) fn transpose16(rows: &mut [__m512; 16]) {
 }
 
 #[test]
-fn scaled_heads_preserve_prefix_and_odd_final_key_tiles() {
+fn rotated_heads_preserve_prefix_and_odd_final_key_tiles() {
     let cpu = Cpu { threads: 2 };
-    for (tokens, prefix, transpose) in [(17, 0, false), (9, 64, true), (201, 320, true)] {
-        let (mut p, x) = crate::backend::rotary::head_plan(tokens, prefix, transpose);
+    for (mut p, mut x) in crate::backend::rotary::head_cases() {
         let len = x.len();
         let matches = |p: &Plan| pattern(p, p.steps.len() - 1, &p.uses(), &p.producers()).is_some();
         assert!(matches(&p));
+        if !matches!(p.steps.last().unwrap().op, Op::Binary { .. }) {
+            x[0] = f32::from_bits(0x7f800001);
+        }
         if is_x86_feature_detected!("avx512f") {
             let eval = |mut exec: Box<dyn Executable>| {
                 let mut out = Tensor {
@@ -258,14 +265,14 @@ fn scaled_heads_preserve_prefix_and_odd_final_key_tiles() {
                     data: vec![f32::NAN; len],
                 };
                 exec.run(&x, std::slice::from_mut(&mut out)).unwrap();
-                out.data
+                out.data.into_iter().map(f32::to_bits).collect::<Vec<_>>()
             };
             assert_eq!(
                 eval(cpu.compile(&p).unwrap()),
                 eval(cpu.compile_imported(ImportedPlan(p.clone())).unwrap())
             );
         }
-        p.outputs.push(6);
+        p.outputs.push(5);
         assert!(!matches(&p));
         p.outputs.pop();
         if let Op::Permute { strides, .. } = &mut p.steps[1].op {

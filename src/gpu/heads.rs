@@ -1,4 +1,4 @@
-//! Write scaled queries or transposed keys from token-major projections.
+//! Write rotated queries or transposed keys from token-major projections.
 use crate::backend::{
     Op, Plan, Step,
     rotary::{self, Layout},
@@ -29,10 +29,12 @@ pub(super) fn fuse(p: &mut Plan) -> Vec<(usize, Transform)> {
         Rotate(Transform),
     }
     let mut actions = vec![Action::Keep; p.steps.len()];
-    for i in 0..p.steps.len() {
+    // Match the longest chain first, including any final scale.
+    for i in (0..p.steps.len()).rev() {
+        if !matches!(actions[i], Action::Keep) {
+            continue;
+        }
         if let Some((step, layout, chain)) = rotary::pattern(p, i, &uses, &producer)
-            // A previous replacement still has Op::Rotary until lowering.
-            // Never match through it and silently drop its scale or transpose.
             && chain.iter().all(|&j| matches!(actions[j], Action::Keep))
         {
             p.steps[i] = step;
@@ -130,11 +132,16 @@ pub(super) fn shader(
             let j=(t-{prefix}u)*16u+col;
             lo=a*cosine[j]+(-b)*sine[j];
             hi=b*cosine[j+8u]+a*sine[j+8u];
-        }}
-        let factor=vec4<f32>(bitcast<f32>({}u));
-        lo*=factor;hi*=factor;",
-        scale.to_bits()
+        }}"
     );
+    if let Some(scale) = scale {
+        write!(
+            code,
+            "let factor=vec4<f32>(bitcast<f32>({}u));lo*=factor;hi*=factor;",
+            scale.to_bits()
+        )
+        .unwrap();
+    }
     if transpose {
         // All lanes supply a tile entry before any tail lane exits.
         write!(

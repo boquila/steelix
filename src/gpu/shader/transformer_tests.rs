@@ -112,9 +112,29 @@ fn rotated_head_shaders_validate() {
     for transpose in [false, true] {
         let (mut p, _) = rotary::head_plan(201, 320, transpose);
         let mut visible = p.clone();
-        visible.outputs.push(6);
+        visible.outputs.push(5);
         assert!(heads::fuse(&mut visible).is_empty());
         assert_eq!(visible.steps.len(), p.steps.len());
+
+        // Publishing the unscaled rotation permits only the input
+        // permutation to be folded. Keep the transpose and scale.
+        visible.outputs[1] = 6;
+        let visible_heads = heads::fuse(&mut visible);
+        assert_eq!(visible_heads.len(), 1);
+        let heads::Transform::Permuted(short) = visible_heads[0].1 else {
+            unreachable!()
+        };
+        assert_eq!(short.scale, None);
+        assert!(!short.transpose);
+        assert_eq!(visible.steps.len(), p.steps.len() - 1);
+        assert_eq!(visible.steps[1].dst, 6);
+        assert!(matches!(
+            visible.steps.last().unwrap().op,
+            Op::Binary {
+                kind: Binary::Mul,
+                ..
+            }
+        ));
 
         let rotated = heads::fuse(&mut p);
         assert_eq!(p.steps.len(), 2);
@@ -140,13 +160,7 @@ fn rotated_head_shaders_validate() {
 #[test]
 #[ignore = "requires a WGPU adapter"]
 fn rotated_heads_on_wgpu() {
-    for (tokens, prefix, transpose) in [
-        (17, 0, false),
-        (17, 320, false),
-        (9, 64, true),
-        (201, 320, true),
-    ] {
-        let (p, x) = rotary::head_plan(tokens, prefix, transpose);
+    for (p, x) in rotary::head_cases() {
         let shape = p.output_shapes[0].clone();
         let eval = |mut exec: Box<dyn Executable>| {
             let mut out = Tensor {
@@ -1478,7 +1492,7 @@ fn validate_projection_store(mut p: Plan) {
         heads::Transform::Permuted(rotary::Layout {
             heads: 6,
             transpose: false,
-            scale: 1.,
+            scale: Some(1.),
         }),
     )];
     p.steps.push(Step {
