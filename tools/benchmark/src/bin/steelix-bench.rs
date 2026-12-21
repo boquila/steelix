@@ -59,11 +59,8 @@ fn benchmark<'a, T: SessionInputs<'a>>(
     {
         return Err("expected input_ids followed by attention_mask".into());
     }
-    eprintln!("execution_batch={}", session.execution_batch_size());
     let load_ns = start.elapsed().as_nanos();
-    let device = session.device_name().to_owned();
-    case.measure(
-        &device,
+    let measurement = case.measure(
         start,
         load_ns,
         || {
@@ -73,6 +70,8 @@ fn benchmark<'a, T: SessionInputs<'a>>(
         },
         || serde_json::Value::Null,
     )?;
+    eprintln!("execution_batch={}", session.execution_batch_size());
+    measurement.print(session.device_name());
     if std::env::var_os("SAVE_OUTPUTS").is_some() {
         let out = session.run(feeds()?)?;
         let mut metadata = Vec::new();

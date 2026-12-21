@@ -48,12 +48,12 @@ Gains compare each runtime with its own single-input speed. † marks one call p
 | Speedup | ONNX Runtime (ORT) median time divided by Steelix median time. Above 1× favors Steelix. |
 | Timing | Five pairs of fresh processes, alternating runtime order. Each uses two warm-ups and five timed batches. Bars show the median of trial medians. Comparisons use unrounded times. |
 | Clear leads | Both runtimes must pass output checks, allowing verified low-score changes. A ~ marks a smaller or inconsistent lead. |
-| Hardware | AMD Ryzen 9 9950X3D 16-Core Processor · 8 threads · Windows-11-10.0.26300-SP0 · NVIDIA GeForce RTX 5080 |
+| Hardware | AMD Ryzen 9 9950X3D 16-Core Processor · 8 CPU inference threads · Windows-11-10.0.26300-SP0 · NVIDIA GeForce RTX 5080 |
 | Devices | Steelix WGPU (Vulkan) and ORT rel-1.31.0 WebGPU (graphics API unreported) with CPU fallback disabled first. ‡ marks a retry with CPU fallback allowed. A dash means no comparable timing. § marks portable WGPU (Vulkan). Other Steelix WGPU runs used Vulkan HAL replay. |
 | Inputs | Both runtimes used the same ONNX graph and seeded random FP32 inputs. HerdNet uses 512 × 512 pixels. AudioBirds uses 469 time steps. |
 | Reference | Each sample separately in Python ONNX Runtime 1.27.0 CPU. Check names, shapes and every float against `0.0001 + 0.0001 × abs(reference)`. Integer labels and boolean masks must match exactly. |
 | Batches | The joint count requires Steelix to process the whole batch together on both backends. Fixed batch-1 exports use one ORT call per sample. If a dynamic batch hits a known shape error, the JSON retains it under `native_error` and reports separate calls. |
-| Scope | Preloaded input through host-readable outputs. Excludes model load and preprocessing. |
+| Scope | Preloaded input through host-readable outputs. Excludes model load and preprocessing. When ORT runs one sample at a time, it releases each result before the next call. We assemble those results for validation outside the timer. |
 
 </details>
 

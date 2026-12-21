@@ -16,6 +16,16 @@ mod memory;
 static ALLOC: &stats_alloc::StatsAlloc<std::alloc::System> = &stats_alloc::INSTRUMENTED_SYSTEM;
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+/// Attach device diagnostics only after all timers and counters stop.
+pub struct Measurement(Value);
+
+impl Measurement {
+    pub fn print(mut self, device: &str) {
+        self.0["device"] = json!(device);
+        println!("{}", self.0);
+    }
+}
+
 pub enum Input {
     Float(Vec<f32>),
     Tokens { ids: Vec<i64>, mask: Vec<i64> },
@@ -130,12 +140,11 @@ impl Case {
     }
     pub fn measure(
         &mut self,
-        device: &str,
         start: Instant,
         load_ns: u128,
         mut infer: impl FnMut() -> Result<()>,
         _native: impl Fn() -> Value,
-    ) -> Result<()> {
+    ) -> Result<Measurement> {
         infer()?;
         let load_first = start.elapsed().as_nanos();
         for _ in 1..self.warmup {
@@ -180,11 +189,13 @@ impl Case {
             });
             counters
         };
-        println!(
-            "{}",
-            json!({"device":device,"load_ns":load_ns,"load_first_ns":load_first,
-            "elapsed_ns":elapsed,"latency_ns":times,"memory":memory,"allocation_counters":allocations})
-        );
-        Ok(())
+        Ok(Measurement(json!({
+            "load_ns": load_ns,
+            "load_first_ns": load_first,
+            "elapsed_ns": elapsed,
+            "latency_ns": times,
+            "memory": memory,
+            "allocation_counters": allocations
+        })))
     }
 }

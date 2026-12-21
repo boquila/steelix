@@ -160,16 +160,10 @@ fn benchmark<'a, T: Copy, const N: usize>(
     let counters = arena_counters(&session, case.gpu);
     #[cfg(not(feature = "allocations"))]
     let counters = || serde_json::Value::Null;
-    let device = if case.gpu {
-        gpu_name(&session)?
-    } else {
-        "CPU".to_string()
-    };
     // A fixed single-sample model can serve a batch by reusing the
     // session for each sample. Choose the workload outside the timed loop.
-    if sequential {
+    let measurement = if sequential {
         case.measure(
-            &device,
             start,
             load_ns,
             || {
@@ -180,10 +174,9 @@ fn benchmark<'a, T: Copy, const N: usize>(
                 Ok(())
             },
             counters,
-        )?;
+        )?
     } else {
         case.measure(
-            &device,
             start,
             load_ns,
             || {
@@ -192,8 +185,14 @@ fn benchmark<'a, T: Copy, const N: usize>(
                 Ok(())
             },
             counters,
-        )?;
-    }
+        )?
+    };
+    let device = if case.gpu {
+        gpu_name(&session)?
+    } else {
+        "CPU".to_string()
+    };
+    measurement.print(&device);
     eprintln!("{}", ort::info());
     if std::env::var_os("SAVE_OUTPUTS").is_some() {
         // Repeat the measured workload after all timers and counters stop.
