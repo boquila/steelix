@@ -792,15 +792,22 @@ fn narrow_case(ic: usize, oc: usize, k: usize) -> Conv {
 #[test]
 #[ignore = "requires a WGPU adapter"]
 fn narrow_convolutions_on_wgpu() {
-    // All four supported workgroup shapes, including image and tile tails.
+    // Include all three possible vec4 tails of a 16-channel panel.
     for (ic, oc, k) in [
         (16, 16, 3),
+        (20, 28, 3),
+        (24, 24, 3),
+        (28, 68, 3),
         (64, 32, 3),
         (192, 32, 1),
         (512, 16, 1),
         (512, 32, 1),
     ] {
-        let c = narrow_case(ic, oc, k);
+        let mut c = narrow_case(ic, oc, k);
+        if ic == 28 {
+            c.stride = [2, 2];
+            c.output = [2, 7, 6, oc];
+        }
         let values = |n: usize, seed: usize| {
             (0..n)
                 .map(|i| ((i * seed + i / 11) % 37) as f32 / 64. - 0.25)
@@ -851,7 +858,15 @@ fn tall_convolution_covers_partial_tiles() {
 #[test]
 #[ignore = "requires a WGPU adapter"]
 fn tall_convolution_on_wgpu() {
-    let c = tall_case();
+    check_tall_convolution(tall_case());
+    check_tall_convolution(Conv {
+        input: [2, 131, 171, 24],
+        output: [2, 131, 171, 24],
+        ..tall_case()
+    });
+}
+
+fn check_tall_convolution(c: Conv) {
     let [batch, h, w, ic] = c.input;
     let n = c.output[3];
     let x: Vec<_> = (0..batch * h * w * ic)
@@ -861,9 +876,11 @@ fn tall_convolution_on_wgpu() {
     let mut weights = vec![0.; 9 * ic * n];
     // Center and upper-left taps exercise both axes of padding and
     // verify that the second image never pulls pixels from the first.
+    // The bottom-right tap also exercises the final depth panel.
     for j in 0..n {
         weights[(4 * ic + j % ic) * n + j] = 2.;
         weights[(j % ic) * n + j] = -1.;
+        weights[(8 * ic + j % ic) * n + j] = 3.;
     }
     let mut expected = Vec::with_capacity(batch * h * w * n);
     for row in 0..batch * h * w {
@@ -872,6 +889,9 @@ fn tall_convolution_on_wgpu() {
             let mut y = 2. * x[p] + b;
             if !(row / w).is_multiple_of(h) && !row.is_multiple_of(w) {
                 y -= x[p - (w + 1) * ic];
+            }
+            if row / w % h + 1 < h && row % w + 1 < w {
+                y += 3. * x[p + (w + 1) * ic];
             }
             expected.push(y.max(0.));
         }

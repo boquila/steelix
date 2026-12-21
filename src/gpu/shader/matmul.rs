@@ -54,18 +54,27 @@ fn panels(
     // output row's channels. Fewer invocations cooperatively stage A.
     let narrow =
         !maximum && conv.is_some_and(|c| c.input[3].is_multiple_of(16)) && matches!(n, 16 | 32);
+    // A sliding 3x3 window can end inside a 16-channel panel. The
+    // loader addresses each vec4 by tap, including the final short panel.
+    let sliding = conv.is_some_and(|c| {
+        c.kernel == [3, 3]
+            && c.input[3] >= 16
+            && c.input[3].is_multiple_of(4)
+            && !c.input[3].is_multiple_of(16)
+            && n >= 16
+    });
     let gate_inputs = if let Input::Gate(n) = input { n } else { 0 };
     let min_k = if matches!(input, Input::Joined(_)) {
         32
     } else {
         128
     };
-    if m < 64 || k < min_k || (n < 64 && !narrow) || !n.is_multiple_of(4) {
+    if m < 64 || k < min_k || (n < 64 && !narrow && !sliding) || !n.is_multiple_of(4) {
         return None;
     }
     // Narrow inputs can still supply entire tiles if the kernel splits
     // the image into disjoint patches. Flatten the patch, not the image.
-    let patch = conv.filter(|c| !c.input[3].is_multiple_of(16));
+    let patch = conv.filter(|c| !sliding && !c.input[3].is_multiple_of(16));
     if let Some(c) = patch {
         if c.stride != c.kernel
             || c.pad != [0, 0]
@@ -75,7 +84,7 @@ fn panels(
         {
             return None;
         }
-    } else if !k.is_multiple_of(16) {
+    } else if !sliding && !k.is_multiple_of(16) {
         return None;
     }
     let cols = n / 4;
@@ -99,7 +108,7 @@ fn panels(
         && patch.is_none()
         && gate_inputs == 0
         && !maximum
-        && n >= 64
+        && (n >= 64 || sliding)
         && len >= 256 * 64 * 64
     {
         8
@@ -109,7 +118,7 @@ fn panels(
     let tile = height * rows;
     let tw = if narrow {
         cols
-    } else if small {
+    } else if small || (sliding && n <= 32) {
         8
     } else {
         16
@@ -341,7 +350,7 @@ fn panels(
         write!(code, "if(l.y==0u){{dst[g.y*{cols}u+j]=right[0][l.x];}}").unwrap();
     } else {
         code.push_str(tail);
-        // Finish a partial patch depth in registers, keeping the input
+        // Finish a partial depth panel in registers, keeping the input
         // order and never prefetching beyond the last weight.
         if depth < k / 4 {
             write!(code, "for(var p={depth}u;p<{}u;p++){{", k / 4).unwrap();
