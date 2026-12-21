@@ -55,6 +55,7 @@ fn vector_operand(
 pub(super) struct Source {
     pub(super) text: String,
     pub(super) clear_workgroup: bool,
+    pub(super) subgroups: bool,
 }
 type Program = (Source, [u32; 2]);
 
@@ -62,18 +63,19 @@ fn cleared((text, grid): (String, [u32; 2])) -> Program {
     (
         Source {
             text,
+            subgroups: false,
             clear_workgroup: true,
         },
         grid,
     )
 }
 
-// The matrix generators write every shared tile before their first
-// barrier. Keep the default clear for all other generated programs.
+// The matrix generators write every shared tile before their first barrier.
 fn staged((text, grid): (String, [u32; 2])) -> Program {
     (
         Source {
             text,
+            subgroups: false,
             clear_workgroup: false,
         },
         grid,
@@ -109,7 +111,7 @@ impl super::Kernel<'_> {
                 heads,
                 hidden,
             } => super::runs::starts(rows, tokens, heads, hidden),
-            Self::RowIndex { rows } => super::runs::index(rows),
+            Self::RowIndex { rows, tokens } => super::runs::index(rows, tokens),
             Self::Compact(s) => match s.op {
                 Op::MatMul { m, k, n } => {
                     let store = super::projection::Store::Compact;

@@ -192,7 +192,7 @@ pub(super) fn lower<'a>(
     // These small buffers span the entire stack of projections. Add them
     // after reuse so they can't pin a much larger expired activation.
     let flags = slots.len();
-    for size in [rows, rows + 2] {
+    for size in [rows, rows + 3 + rows / tokens] {
         slots.push(Slot {
             size,
             initial: None,
@@ -233,7 +233,7 @@ pub(super) fn map(
             dst: flags,
         },
         Command {
-            kernel: Kernel::RowIndex { rows },
+            kernel: Kernel::RowIndex { rows, tokens },
             src: vec![flags].into(),
             dst: flags + 1,
         },
@@ -286,8 +286,9 @@ pub(super) fn starts(
 }
 
 // Prefix scan once per inference. The index holds the run count, original
-// row starts and an end sentinel, so every run has a half-open range.
-pub(super) fn index(rows: usize) -> (String, [u32; 2]) {
+// row starts and an end sentinel. A second table gives the run range for
+// each sequence so grouped attention never shares keys across samples.
+pub(super) fn index(rows: usize, tokens: usize) -> (String, [u32; 2]) {
     let chunk = rows / 128;
     let code = format!(
         "
@@ -306,10 +307,18 @@ pub(super) fn index(rows: usize) -> (String, [u32; 2]) {
             if(lane>=s){{count+=sums[lane-s];}}
             workgroupBarrier();
         }}
-        if(lane==127u){{runs[0]=count;runs[1u+count]={rows}u;}}
+        if(lane==127u){{
+            runs[0]=count;
+            runs[1u+count]={rows}u;
+            runs[{rows}u+2u+{rows}u/{tokens}u]=count;
+        }}
         for(var j=stop;j>start;j--){{
             let i=j-1u;
-            if(flags[i]!=0u){{runs[count]=i;count--;}}
+            if(flags[i]!=0u){{
+                runs[count]=i;
+                count--;
+                if(i%{tokens}u==0u){{runs[{rows}u+2u+i/{tokens}u]=count;}}
+            }}
         }}
     }}"
     );

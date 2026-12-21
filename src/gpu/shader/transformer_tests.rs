@@ -600,6 +600,7 @@ fn paired_reductions_preserve_the_layer_norm_sum_on_wgpu() {
 fn grouped_attention_on_wgpu() {
     for (t, h, kh, w) in [
         (64, 3, 1, 256),
+        (65, 2, 1, 256),
         (85, 4, 2, 256),
         (128, 1, 1, 256),
         (129, 2, 1, 256),
@@ -1360,7 +1361,11 @@ fn projection_bias_and_gelu_shaders_validate() {
 }
 
 fn row_plan() -> Plan {
-    let (b, t, h, w) = (3, 128, 3, 128);
+    row_plan_width(128)
+}
+
+fn row_plan_width(w: usize) -> Plan {
+    let (b, t, h) = (3, 128, 3);
     let (m, d) = (b * t, h * w);
     let len = m * d;
     let mut p = Plan {
@@ -1480,7 +1485,7 @@ fn row_compaction_guards_and_shaders() {
     let storage = |p: &Plan| p.slots.iter().map(|s| s.size).sum::<usize>();
     let original = storage(&p);
     let commands = runs::lower(&p.steps, &mut p.slots, schedule, Vec::new());
-    assert_eq!(storage(&p), original + 2 * 384 + 2);
+    assert_eq!(storage(&p), original + 2 * 384 + 3 + 3);
     for s in &commands {
         let (source, _) = s.kernel.generate();
         let module =
@@ -1630,9 +1635,13 @@ fn row_compaction_packed_gate_on_wgpu() {
 #[ignore = "requires a WGPU adapter"]
 fn row_compaction_on_wgpu() {
     check_row_compaction(row_plan());
+    check_row_compaction(row_plan_width(256));
 }
 
 fn check_row_compaction(p: Plan) {
+    let width = p.input_shape[1];
+    let schedule = super::super::runs::schedule(&p);
+    assert!(schedule.is_some());
     let mut dense = p.clone();
     // Remove only the unused leading attention to disable scheduling.
     // Keep every operation contributing to an output identical, including
@@ -1640,12 +1649,13 @@ fn check_row_compaction(p: Plan) {
     dense.steps.remove(1);
     let mut baseline = Wgpu.compile_imported(ImportedPlan(dense)).unwrap();
     let mut compact = Wgpu.compile_imported(ImportedPlan(p)).unwrap();
-    for repeats in [true, false, true] {
-        let x: Vec<_> = (0..384 * 384)
+    // Unequal run counts, complete sequences, then a short final tile.
+    for lengths in [[33, 42, 87], [128, 128, 128], [0, 3, 4]] {
+        let x: Vec<_> = (0..384 * width)
             .map(|i| {
-                let r = i / 384;
-                let col = i % 384;
-                let key = if repeats && r % 128 >= 33 { 0 } else { r };
+                let r = i / width;
+                let col = i % width;
+                let key = if r % 128 >= lengths[r / 128] { 0 } else { r };
                 ((key * 7 + col * 3 + key / 13) % 29) as f32 / 32. - 0.5
             })
             .collect();
@@ -1653,7 +1663,7 @@ fn check_row_compaction(p: Plan) {
             (0..4)
                 .map(|_| Tensor {
                     typed: Default::default(),
-                    shape: vec![384, 384],
+                    shape: vec![384, width],
                     data: vec![0.; x.len()],
                 })
                 .collect::<Vec<_>>()
@@ -1676,7 +1686,7 @@ fn row_compaction_distinguishes_signed_zero_on_wgpu() {
     // Read the integer map back directly. A later FP32 projection could
     // erase the sign and hide an incorrectly merged pair of rows.
     let (rows, t, heads, hidden) = (384, 128, 3, 4);
-    let len = rows + 2;
+    let len = rows + 3 + rows / t;
     let mut pos = vec![0.; rows];
     let mut bias = vec![0.; rows * heads * t];
     pos[t + 29] = -0.;
@@ -1719,6 +1729,9 @@ fn row_compaction_distinguishes_signed_zero_on_wgpu() {
     let get = |i: usize| out.data[i].to_bits() as usize;
     let starts = [0, 15, 16, 128, 157, 158, 256, 349, 350, rows];
     assert_eq!(get(0), starts.len() - 1);
+    for (i, offset) in [0, 3, 6, 9].into_iter().enumerate() {
+        assert_eq!(get(rows + 2 + i), offset);
+    }
     for (i, &start) in starts.iter().enumerate() {
         assert_eq!(get(1 + i), start);
     }

@@ -39,6 +39,7 @@ enum Kernel<'a> {
     },
     RowIndex {
         rows: usize,
+        tokens: usize,
     },
 }
 

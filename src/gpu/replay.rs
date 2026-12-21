@@ -12,6 +12,7 @@ use wgpu::{
     naga,
 };
 
+mod subgroups;
 mod weights;
 
 struct Staging {
@@ -379,7 +380,7 @@ pub(super) fn compile(
 
     // SAFETY: WGPU has finished all writes. The session exclusively owns
     // this device, queue and buffer for the rest of their lifetimes.
-    let (raw, q, family, buffer) = unsafe {
+    let (raw, q, family, buffer, groups) = unsafe {
         let b = storage
             .as_hal::<Vulkan>()
             .context("missing storage")?
@@ -390,6 +391,7 @@ pub(super) fn compile(
             d.raw_queue(),
             d.queue_family_index(),
             b,
+            subgroups::supported(&d),
         )
     };
     for r in &mut ranges {
@@ -413,25 +415,29 @@ pub(super) fn compile(
         _storage: storage,
         _queue: queue.clone(),
     };
-    replay.record(p, commands, &ranges, &barriers, family)?;
+    replay.record(p, commands, &ranges, &barriers, family, groups)?;
     Ok(Some(Box::new(Runner(Some(Box::new(replay))))))
 }
 
 impl Replay {
-    fn pipeline(
-        d: &ash::Device,
-        layout: vk::PipelineLayout,
-        source: &super::shader::Source,
-    ) -> Result<vk::Pipeline> {
+    fn spirv(source: &super::shader::Source) -> Result<Vec<u32>> {
         use naga::{back::spv, valid};
         let module = naga::front::wgsl::parse_str(&source.text)?;
+        // SPIR-V 1.6 guarantees full compute subgroups when the X
+        // dimension is a multiple of the subgroup size. Other shaders
+        // retain the baseline Vulkan requirements.
+        let (lang_version, capabilities) = if source.subgroups {
+            ((1, 6), valid::Capabilities::SUBGROUP)
+        } else {
+            ((1, 0), valid::Capabilities::empty())
+        };
         let info =
-            valid::Validator::new(valid::ValidationFlags::all(), valid::Capabilities::empty())
-                .validate(&module)?;
+            valid::Validator::new(valid::ValidationFlags::all(), capabilities).validate(&module)?;
         let code = spv::write_vec(
             &module,
             &info,
             &spv::Options {
+                lang_version,
                 zero_initialize_workgroup_memory: if source.clear_workgroup {
                     spv::ZeroInitializeWorkgroupMemoryMode::Polyfill
                 } else {
@@ -446,6 +452,15 @@ impl Replay {
             },
             None,
         )?;
+        Ok(code)
+    }
+
+    fn pipeline(
+        d: &ash::Device,
+        layout: vk::PipelineLayout,
+        source: &super::shader::Source,
+    ) -> Result<vk::Pipeline> {
+        let code = Self::spirv(source)?;
         // SAFETY: Naga validated this WGSL. All shaders use only storage
         // buffers in set 0, and a single compute entry point called main.
         unsafe {
@@ -479,6 +494,7 @@ impl Replay {
         ranges: &[vk::DescriptorBufferInfo],
         barriers: &[bool],
         family: u32,
+        groups: bool,
     ) -> Result<()> {
         use vk::{AccessFlags as Access, PipelineStageFlags as Stage};
         let d = &self.raw;
@@ -573,7 +589,12 @@ impl Replay {
                         && !step.src.contains(&step.dst),
                     "invalid shader arguments"
                 );
-                let (source, grid) = step.kernel.program();
+                let optimized = if groups {
+                    subgroups::program(&step.kernel)
+                } else {
+                    None
+                };
+                let (source, grid) = optimized.unwrap_or_else(|| step.kernel.program());
                 ensure!(
                     grid.iter().all(|n| (1..=65535).contains(n)),
                     "invalid Vulkan grid"
