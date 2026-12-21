@@ -1097,32 +1097,25 @@ fn long_parallel_reductions_and_independent_matrices_on_wgpu() {
 #[test]
 #[ignore = "requires a WGPU adapter"]
 fn adjacent_wide_projections_pool_separately_on_wgpu() {
-    // Partial final column tile. Every sample has its maximum at a
-    // different end of the window in even and odd columns.
-    let n = 4100;
-    let x: Vec<_> = (0..3 * 64 * 128).map(|i| (i / 128) as f32).collect();
-    let b: Vec<_> = (0..128 * n)
-        .map(|i| if i % 2 == 0 { 1. } else { -1. })
-        .collect();
-    let expected: Vec<_> = (0..3 * n)
-        .map(|i| {
-            let start = (i / n * 64) as f32;
-            if i % 2 == 0 {
-                128. * (start + 63.)
-            } else {
-                -128. * start
-            }
-        })
-        .collect();
-    check(
-        Op::MaxProjection {
-            rows: 64,
-            k: 128,
-            n,
-        },
-        &[&x, &b],
-        &expected,
-    );
+    // Cover both panel depths and a partial final column tile.
+    // Every sample peaks at opposite ends in even and odd columns.
+    for (k, n) in [(128, 4100), (144, 4096), (160, 4100)] {
+        let x: Vec<_> = (0..3 * 64 * k).map(|i| (i / k) as f32).collect();
+        let b: Vec<_> = (0..k * n)
+            .map(|i| if i % 2 == 0 { 1. } else { -1. })
+            .collect();
+        let expected: Vec<_> = (0..3 * n)
+            .map(|i| {
+                let start = (i / n * 64) as f32;
+                if i % 2 == 0 {
+                    k as f32 * (start + 63.)
+                } else {
+                    -(k as f32) * start
+                }
+            })
+            .collect();
+        check(Op::MaxProjection { rows: 64, k, n }, &[&x, &b], &expected);
+    }
 }
 
 fn depthwise_case(w: usize, k: usize) -> Conv {
@@ -1321,6 +1314,8 @@ fn projection_stages_each_depth_slice_in_order() {
         (513, 384, 1024),
         (833, 384, 640),
         (1553, 384, 256),
+        (1553, 512, 384),
+        (2071, 512, 256),
     ] {
         let x: Vec<_> = (1..=2 * m * k).map(|i| i as f32).collect();
         let mut w = vec![0.0; 2 * k * n];

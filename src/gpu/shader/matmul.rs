@@ -476,13 +476,22 @@ pub(super) fn projection(
             if gate { 16 } else { 32 },
         )
     } else if pool {
-        (64, 128, 8, 16)
+        // Each group owns a complete window. Keep a 16-deep tile
+        // available for reductions whose depth ends between panels.
+        (64, 64, 8, if k.is_multiple_of(32) { 32 } else { 16 })
     } else if n.is_multiple_of(128) && m.div_ceil(64) * (n / 128) >= 64 {
         // For tall matrices, a square tile reuses each weight across
         // twice as many rows and halves the number of barriers. Shorter
         // matrices benefit from sharing inputs across more columns.
         if m >= 768 {
-            (64, 64, 8, 32)
+            // Tall, narrow results have few column tiles. Share the
+            // rows between more lanes when the inner loop is long.
+            let height = if m >= 1536 && n <= 512 && k > n {
+                16
+            } else {
+                8
+            };
+            (64, 64, height, 32)
         } else {
             (32, 128, 4, 16)
         }
@@ -579,19 +588,9 @@ pub(super) fn projection(
     // a pair of lanes takes eight columns, then the next pair takes
     // the same columns in a different row. Adjacent rows of A share
     // a depth index, so store them side by side in workgroup memory.
-    let lane_coords = if pool {
-        // The pooled reduction expects consecutive output columns.
-        format!("let l=vec2<u32>(t%{tw}u,t/{tw}u);")
-    } else {
-        debug_assert_eq!(tw % 2, 0);
-        format!("let l=vec2<u32>(t/{}u*2u+t%2u,t/2u%{th}u);", th * 2)
-    };
-    let left = if pool {
-        debug_assert_eq!(tm * step, lanes);
-        format!("array<vec4<f32>,{lanes}>")
-    } else {
-        format!("array<array<vec4<f32>,{tm}>,{step}>")
-    };
+    debug_assert_eq!(tw % 2, 0);
+    let lane_coords = format!("let l=vec2<u32>(t/{}u*2u+t%2u,t/2u%{th}u);", th * 2);
+    let left = format!("array<array<vec4<f32>,{tm}>,{step}>");
     let panel = if gate {
         format!(
             "@group(0) @binding(2) var<storage,read> extra:array<{weight}>;\n        var<workgroup> second:array<array<{cache},{tw}>,{tk}>;"
@@ -646,11 +645,7 @@ pub(super) fn projection(
             "let p{a}=({row})*{depth}u+t%{step}u;var av{a}=a[p{a}];"
         )
         .unwrap();
-        if pool {
-            writes.push_str("left[t]=av0;");
-        } else {
-            write!(writes, "left[t%{step}u][{local}]=av{a};").unwrap();
-        }
+        write!(writes, "left[t%{step}u][{local}]=av{a};").unwrap();
         write!(prefetch, "av{a}=a[p{a}+pn];").unwrap();
     }
     for b in 0..tn * step / lanes {
@@ -671,16 +666,7 @@ pub(super) fn projection(
     write!(code,"for(var p=0u;p<{depth}u;p+={step}u){{{writes}let pn=min(p+{step}u,{depth}u-{step}u);{prefetch}workgroupBarrier();").unwrap();
     for i in 0..step {
         for r in 0..rows {
-            if pool {
-                write!(
-                    code,
-                    "let x{i}_{r}=left[l.y*{step}u+{}u];",
-                    r * th * step + i
-                )
-                .unwrap();
-            } else {
-                write!(code, "let x{i}_{r}=left[{i}][l.y+{}u];", r * th).unwrap();
-            }
+            write!(code, "let x{i}_{r}=left[{i}][l.y+{}u];", r * th).unwrap();
         }
         for q in 0..4 {
             write!(code, "let val{i}_{q}={expand}(right[{}][l.x]);", i * 4 + q).unwrap();
@@ -757,21 +743,22 @@ pub(super) fn projection(
         }
     } else if pool {
         // A group covers one 64-row window. Each lane reduces eight rows
-        // locally before the shared reduction. Invalid final columns still
-        // participate in every barrier but never write to the output.
-        code.push_str(
+        // locally. One lane per column then reads the eight partials,
+        // keeping the same reduction order with one shared barrier.
+        debug_assert_eq!((th, rows), (8, 8));
+        write!(
+            code,
             "let amax=max(max(z0,z1),max(z2,z3));
             let bmax=max(max(z4,z5),max(z6,z7));
             right[l.y][l.x]=max(amax,bmax);
             workgroupBarrier();
-            for(var stride=4u;stride>=1u;stride/=2u){
-                if(l.y<stride){right[l.y][l.x]=max(right[l.y][l.x],right[l.y+stride][l.x]);}
-                workgroupBarrier();
-            }",
-        );
-        write!(
-            code,
-            "if(l.y==0u && j<{pitch}u){{dst[g.y*{pitch}u+j]=right[0][l.x];}}"
+            if(l.y==0u && j<{pitch}u){{
+                let a=max(right[0][l.x],right[4][l.x]);
+                let b=max(right[2][l.x],right[6][l.x]);
+                let c=max(right[1][l.x],right[5][l.x]);
+                let d=max(right[3][l.x],right[7][l.x]);
+                dst[g.y*{pitch}u+j]=max(max(a,b),max(c,d));
+            }}"
         )
         .unwrap();
     } else {
