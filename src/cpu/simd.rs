@@ -262,30 +262,48 @@ unsafe fn tile_wide<const WIDTH: usize>(
     // Merge adjacent columns only when every complete row lies inside the image.
     static ZERO: [f32; 4096] = [0.; 4096];
     unsafe {
-        let mut spatial = [(0, 0, 0); 8];
-        let mut merge = kw <= wid && kw * ic <= ZERO.len();
-        for (p, coords) in spatial.iter_mut().take(valid).enumerate() {
-            let i = start + p;
-            let y = (i / ow % oh * c.stride[0]).wrapping_sub(c.pad[0]);
-            let u = (i % ow * c.stride[1]).wrapping_sub(c.pad[1]);
-            merge &= u <= wid.saturating_sub(kw);
-            *coords = ((i / ow / oh) * h, y, u);
-        }
-        let cols = if merge { 1 } else { kw };
-        let depth = if merge { kw * ic } else { ic };
-        let mut taps = [[ZERO.as_ptr(); 8]; 49];
-        for r in 0..kh {
-            for s in 0..cols {
-                for p in 0..valid {
-                    let (batch, y0, u0) = spatial[p];
-                    let y = y0.wrapping_add(r);
-                    let u = u0.wrapping_add(s);
-                    if y < h && u < wid {
-                        taps[r * cols + s][p] = x.as_ptr().add(((batch + y) * wid + u) * ic);
+        // A 1x1 filter needs just one row of pointers. Build only the
+        // live prefix of the 7x7 workspace, even for padded edge tiles.
+        let mut taps = [std::mem::MaybeUninit::uninit(); 49];
+        let (depth, count) = if valid == 8
+            && c.kernel == [1, 1]
+            && c.pad == [0, 0]
+            && c.stride == [1, 1]
+            && [h, wid] == [oh, ow]
+        {
+            // Consecutive output pixels select consecutive input pixels,
+            // including tiles that straddle rows or batches.
+            taps[0].write(std::array::from_fn(|p| x.as_ptr().add((start + p) * ic)));
+            (ic, 1)
+        } else {
+            let mut spatial = [(0, 0, 0); 8];
+            let mut merge = kw <= wid && kw * ic <= ZERO.len();
+            for (p, coords) in spatial.iter_mut().take(valid).enumerate() {
+                let i = start + p;
+                let y = (i / ow % oh * c.stride[0]).wrapping_sub(c.pad[0]);
+                let u = (i % ow * c.stride[1]).wrapping_sub(c.pad[1]);
+                merge &= u <= wid.saturating_sub(kw);
+                *coords = ((i / ow / oh) * h, y, u);
+            }
+            let cols = if merge { 1 } else { kw };
+            let depth = if merge { kw * ic } else { ic };
+            for (r, row) in taps[..kh * cols].chunks_exact_mut(cols).enumerate() {
+                for (s, slot) in row.iter_mut().enumerate() {
+                    let ptrs = slot.write([ZERO.as_ptr(); 8]);
+                    for p in 0..valid {
+                        let (batch, y0, u0) = spatial[p];
+                        let y = y0.wrapping_add(r);
+                        let u = u0.wrapping_add(s);
+                        if y < h && u < wid {
+                            ptrs[p] = x.as_ptr().add(((batch + y) * wid + u) * ic);
+                        }
                     }
                 }
             }
-        }
+            (depth, kh * cols)
+        };
+        // SAFETY: both paths filled all eight pointers of each live tap.
+        let taps = taps[..count].assume_init_ref();
         let mask = |count: usize| ((1u32 << count.min(16)) - 1) as u16;
         for j in columns.step_by(WIDTH) {
             let rem = oc - j;
@@ -296,7 +314,7 @@ unsafe fn tile_wide<const WIDTH: usize>(
                 _mm512_setzero_ps()
             };
             let mut acc = [[a, b]; 8];
-            for (tap, ptrs) in taps.iter().take(kh * cols).enumerate() {
+            for (tap, ptrs) in taps.iter().enumerate() {
                 let wptr = w.as_ptr().add(j * kh * kw * ic + tap * WIDTH * depth);
 
                 for k in 0..depth {
@@ -1344,6 +1362,9 @@ fn narrow_panels_match_pixel_tiles_at_edges_and_batch_tails() {
         ([2, 7, 67, 3], [3, 3], [1, 2], [0, 0], Activation::Relu),
         ([1, 5, 39, 1], [3, 3], [2, 1], [1, 0], Activation::Identity),
         ([2, 1, 1, 17], [7, 7], [1, 1], [3, 3], Activation::Identity),
+        // One direct tile crosses a batch boundary. The last is partial.
+        ([3, 1, 7, 11], [1, 1], [1, 1], [0, 0], Activation::Identity),
+        ([2, 4, 9, 17], [1, 1], [2, 1], [0, 1], Activation::Relu),
         (
             [1, 1, 1, 4096],
             [1, 1],
