@@ -172,8 +172,7 @@ def main():
                                 print(f"{statistics.median(info['latency_ns']) / 1e6:.3f} ms", flush=True)
                             elif mode == "verify":
                                 diff = sum(o["outside"] for o in info["outputs"])
-                                changes = sum(o.get("changed_decisions", 0) + o.get("threshold_crossings", 0)
-                                              for o in info["outputs"])
+                                changes = sum(accuracy.decision_changes(o) for o in info["outputs"])
                                 check_control |= bool(diff or changes)
                                 failures += bool(diff or changes)
                                 print(f"DIFF {diff}, decisions {changes}" if diff or changes else "ok", flush=True)

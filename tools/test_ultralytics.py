@@ -6,6 +6,7 @@ import unittest
 
 import numpy as np
 
+from tools.ultralytics import accuracy
 from tools.ultralytics.compare import compare
 from tools.ultralytics.providers import summarize
 from tools.ultralytics.accuracy import detector_matches, matching
@@ -84,6 +85,38 @@ class Predictions(unittest.TestCase):
 
 
 class Execution(unittest.TestCase):
+    def test_dense_detection_checks_small_class_and_confidence_changes(self):
+        ref = np.zeros((2, 6, 8), np.float32)
+        ref[0, 4:, 0] = .5
+        ref[1, 4:, 6] = .00099
+        candidate = ref.copy()
+        candidate[0, 5, 0] += .00001
+        candidate[1, 4, 6] += .00002
+        row, = accuracy.compare("detect", {"out": candidate}, {"out": ref})
+        self.assertEqual(row["outside"], 0)
+        self.assertEqual(row["changed_decisions"], 1)
+        self.assertEqual(row["threshold_crossings"], 1)
+        self.assertEqual(accuracy.decision_changes(row), 2)
+
+    def test_dense_head_keeps_masks_angles_and_keypoints_out_of_the_score(self):
+        for task, tail in (("pose", 51), ("segment", 32), ("obb", 1)):
+            ref = np.zeros((1, 5+tail, 64), np.float32)
+            ref[0, 4, 5] = .8
+            candidate = ref.copy()
+            candidate[0, -1, :] = 4
+            row, = accuracy.compare(task, {"out": candidate}, {"out": ref})
+            self.assertEqual(row["rows_above_0.001"], 1)
+            self.assertEqual(row["threshold_crossings"], 0)
+            self.assertEqual(accuracy.decision_changes(row), 1)
+
+    def test_raw_classification_matches_app_ties(self):
+        ref = {"out": np.array([[.5, .5]], np.float32)}
+        out = {"out": np.array([[.50001, .49999]], np.float32)}
+        row, = accuracy.compare("classify", out, ref)
+        self.assertEqual(accuracy.decision_changes(row), 1)
+        row, = accuracy.compare("orientation", out, ref)
+        self.assertEqual(accuracy.decision_changes(row), 0)
+
     def test_transfers_do_not_count_as_compute(self):
         def event(provider, op):
             return dict(cat="Node", name=f"{op}_kernel_time",

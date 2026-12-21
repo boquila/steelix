@@ -52,6 +52,43 @@ def detector_matches(actual, expected):
     return dict(missing_above_0_001=missing, extra_above_0_001=extra)
 
 
+def dense_errors(task, actual, expected, outside):
+    """Check all aligned anchors before filtering, including changes below FP32 tolerance."""
+    # The pinned dense heads have four coordinates, class scores, then
+    # either 17 xyz joints, 32 mask coefficients or one rotation angle.
+    extras = {"detect": 0, "pose": 51, "segment": 32, "obb": 1}[task]
+    end = expected.shape[1] - extras
+    if end <= 4 or expected.shape[1] >= expected.shape[2]:
+        raise ValueError(f"Unknown dense {task} layout {expected.shape}")
+    a, b = actual[:, 4:end], expected[:, 4:end]
+    scores, reference = a.max(axis=1), b.max(axis=1)
+    high = np.maximum(scores, reference) >= .001
+    crossed = (scores >= .001) != (reference >= .001)
+    # The detector retains the first winning class in a tie.
+    changed = (a.argmax(axis=1) != b.argmax(axis=1)) & high
+    different = outside.any(axis=1)
+    wrong = (different & high) | changed | crossed
+    return {
+        "max_score_error": float(np.abs(scores - reference).max()),
+        "outside_rows": int(different.sum()),
+        "highest_affected_score": float(np.maximum(scores, reference)[different].max(initial=0)),
+        "rows_above_0.001": int(high.sum()),
+        "threshold_crossings": int(crossed.sum()),
+        "changed_decisions": int(changed.sum()),
+        "rows_outside_above_0.001": int((different & high).sum()),
+        "unmatched_anchors": int(wrong.sum()),
+    }
+
+
+def decision_changes(row):
+    """Count cases even when every scalar lies within the FP32 allowance."""
+    if "unmatched_anchors" in row:
+        return row["unmatched_anchors"]
+    if "missing_above_0_001" in row:
+        return row["missing_above_0_001"] + row["extra_above_0_001"]
+    return row.get("changed_decisions", 0)
+
+
 def compare(task, got, ref):
     from benchmark_models import detection_errors
 
@@ -65,8 +102,11 @@ def compare(task, got, ref):
         error = np.abs(x - y.astype(np.float32, copy=False))
         outside = error > 1e-4 + 1e-4 * np.abs(x)
         row = dict(name=name, shape=list(x.shape), max_abs=float(error.max()), outside=int(outside.sum()))
-        if x.ndim == 3 and x.shape[1] == 300 and task in ("detect", "segment", "pose", "obb"):
-            row.update(detection_errors(y, x), **detector_matches(y, x))
+        if x.ndim == 3 and task in ("detect", "segment", "pose", "obb"):
+            if x.shape[1] == 300:
+                row.update(detection_errors(y, x), **detector_matches(y, x))
+            else:
+                row.update(dense_errors(task, y, x, outside))
         elif task == "reid":
             def unit(vec):
                 v = vec.astype(np.float64)
@@ -76,6 +116,9 @@ def compare(task, got, ref):
                 return v / norm
             row["min_cosine"] = float(np.clip(np.sum(unit(x) * unit(y), axis=1).min(), -1, 1))
         elif task in ("recognition", "orientation", "classify"):
+            # Classification resolves ties to the last class. OCR uses the first.
+            if task == "classify":
+                x, y = x[..., ::-1], y[..., ::-1]
             a, b = x.argmax(axis=-1), y.argmax(axis=-1)
             if task == "recognition":
                 def ctc(seq):
