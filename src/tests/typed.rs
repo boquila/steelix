@@ -124,6 +124,30 @@ fn sequential_batch_preserves_output_types() -> crate::Result<()> {
 }
 
 #[test]
+fn prepared_backend_survives_batch_fallback() -> crate::Result<()> {
+    struct Pending;
+    struct Ready;
+    impl Backend for Pending {
+        fn prepare(&self) -> Option<Box<dyn Backend>> {
+            Some(Box::new(Ready))
+        }
+        fn compile(&self, _: &Plan) -> crate::Result<Box<dyn Executable>> {
+            unreachable!("the session must use the prepared backend")
+        }
+    }
+    impl Backend for Ready {
+        fn prepare(&self) -> Option<Box<dyn Backend>> {
+            unreachable!("prepare only once per session")
+        }
+        fn compile(&self, plan: &Plan) -> crate::Result<Box<dyn Executable>> {
+            anyhow::ensure!(plan.input_shape[0] == 1, "joint batches unavailable");
+            Cpu::default().compile(plan)
+        }
+    }
+    typed_outputs(Pending, 1)
+}
+
+#[test]
 fn rejects_unsupported_types_and_ambiguous_indices() -> crate::Result<()> {
     assert!(Session::builder().commit_from_memory(&graph(11)).is_err());
     let mut session = Session::builder()

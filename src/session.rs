@@ -70,10 +70,13 @@ impl SessionBuilder {
         self.commit(|| Ok(bytes), None)
     }
     fn commit<B: Buf>(
-        self,
+        mut self,
         read: impl FnMut() -> Result<B>,
         directory: Option<&Path>,
     ) -> Result<Session> {
+        if let Some(ready) = self.backend.prepare() {
+            self.backend = ready;
+        }
         let mut session = self.specialize(read, directory)?;
         let mut slots = Vec::new();
         for (i, outlet) in session.outputs.iter().enumerate() {

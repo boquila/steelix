@@ -34,6 +34,12 @@ impl ImportedPlan {
 }
 
 pub trait Backend {
+    /// Optionally start device setup during model import. The returned
+    /// backend owns this session's setup and any batch fallback attempts.
+    fn prepare(&self) -> Option<Box<dyn Backend>> {
+        None
+    }
+
     #[doc(hidden)]
     fn compile_imported(&self, plan: ImportedPlan) -> Result<Box<dyn Executable>> {
         self.compile_owned(plan.finish()?)

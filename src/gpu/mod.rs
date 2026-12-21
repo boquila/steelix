@@ -5,6 +5,8 @@ mod bfloat;
 mod gate;
 mod heads;
 mod join;
+#[cfg(not(target_family = "wasm"))]
+mod opening;
 mod projection;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 mod replay;
@@ -160,14 +162,37 @@ fn fuse_activations(p: &mut Plan) {
 }
 
 impl Backend for Wgpu {
+    #[cfg(not(target_family = "wasm"))]
+    fn prepare(&self) -> Option<Box<dyn Backend>> {
+        opening::start()
+    }
+
     fn compile(&self, p: &Plan) -> Result<Box<dyn Executable>> {
+        Self::direct(p, Self::open)
+    }
+
+    fn compile_imported(&self, plan: ImportedPlan) -> Result<Box<dyn Executable>> {
+        Self::imported(plan, Self::open)
+    }
+}
+
+type DeviceContext = (w::Adapter, w::Device, w::Queue);
+
+impl Wgpu {
+    fn direct(
+        p: &Plan,
+        open: impl FnOnce() -> Result<DeviceContext>,
+    ) -> Result<Box<dyn Executable>> {
         let io = p.direct_io()?;
-        let (adapter, device, queue) = Self::open()?;
+        let (adapter, device, queue) = open()?;
         let commands: Vec<_> = p.steps.iter().map(Command::new).collect();
         Ok(io.wrap(Self::portable(p, &commands, adapter, device, queue)?))
     }
 
-    fn compile_imported(&self, mut plan: ImportedPlan) -> Result<Box<dyn Executable>> {
+    fn imported(
+        mut plan: ImportedPlan,
+        open: impl FnOnce() -> Result<DeviceContext>,
+    ) -> Result<Box<dyn Executable>> {
         rotary::fuse(&mut plan.0);
         crate::backend::attention::fuse(&mut plan.0);
         crate::backend::attention::fuse_transposed(&mut plan.0);
@@ -175,7 +200,7 @@ impl Backend for Wgpu {
         gate::fuse(&mut plan.0);
         crate::backend::post::fuse(&mut plan.0);
         let mut schedule = Schedule::build(&mut plan.0);
-        // Release old weight layouts before creating the WGPU device.
+        // Release old weight layouts before allocating device buffers.
         let uses = plan.0.uses();
         for (slot, uses) in plan.0.slots.iter_mut().zip(uses.iter().copied()) {
             if uses == 0 {
@@ -183,7 +208,7 @@ impl Backend for Wgpu {
             }
         }
         schedule.bfloat = bfloat::pack(&mut plan.0, &uses);
-        let (adapter, device, queue) = Self::open()?;
+        let (adapter, device, queue) = open()?;
         #[cfg(any(target_os = "linux", target_os = "windows"))]
         let info = adapter.get_info();
         #[cfg(any(target_os = "linux", target_os = "windows"))]
@@ -206,10 +231,8 @@ impl Backend for Wgpu {
         let commands = schedule.lower(&steps, &mut plan.slots);
         Self::portable(&plan, &commands, adapter, device, queue)
     }
-}
 
-impl Wgpu {
-    fn open() -> Result<(w::Adapter, w::Device, w::Queue)> {
+    fn open() -> Result<DeviceContext> {
         let desc = w::InstanceDescriptor::new_without_display_handle_from_env();
         // On Windows probing DX12 as well can dominate small model startup.
         // Respect explicit backend selection and retain high-performance
