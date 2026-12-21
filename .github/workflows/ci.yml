@@ -66,8 +66,10 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           if ! compgen -G '/usr/share/vulkan/icd.d/lvp_icd*.json' > /dev/null; then
-            sudo apt-get update
-            sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers libvulkan1
+            # Mesa comes from Ubuntu. Unrelated runner feeds can fail independently.
+            ubuntu=(-o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=-)
+            sudo apt-get "${ubuntu[@]}" update
+            sudo apt-get "${ubuntu[@]}" install -y --no-install-recommends mesa-vulkan-drivers libvulkan1
           fi
           driver=(/usr/share/vulkan/icd.d/lvp_icd*.json)
           test -f "${driver[0]}"
