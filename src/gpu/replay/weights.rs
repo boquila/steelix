@@ -24,6 +24,7 @@ fn page(device: &w::Device) -> Option<w::Buffer> {
 pub(super) fn upload(
     p: &mut Plan,
     ranges: &[vk::DescriptorBufferInfo],
+    filters: &std::collections::HashMap<usize, [usize; 2]>,
     device: &w::Device,
     queue: &w::Queue,
     storage: &w::Buffer,
@@ -37,6 +38,23 @@ pub(super) fn upload(
         }
     }
 
+    // Take and transform just the current filter. Drop it before
+    // advancing to the next slot, also on the queue-write fallback.
+    let constants = p
+        .slots
+        .iter_mut()
+        .zip(ranges)
+        .enumerate()
+        .filter_map(|(id, (slot, region))| slot.initial.take().map(|data| (id, data, region)))
+        .map(|(id, data, region)| -> Result<_> {
+            let data = if let Some(&dims) = filters.get(&id) {
+                crate::gpu::winograd::expand(dims, &data)?
+            } else {
+                data
+            };
+            ensure!(data.len() as u64 * 4 == region.range, "wrong upload size");
+            Ok((data, region))
+        });
     if total > PAGE as u64
         && let Some(staging) = page(device)
     {
@@ -44,10 +62,8 @@ pub(super) fn upload(
         let mut view = staging.get_mapped_range_mut(..)?;
         let mut encoder = device.create_command_encoder(&Default::default());
         let mut used = 0;
-        for (slot, region) in p.slots.iter_mut().zip(ranges) {
-            let Some(data) = slot.initial.take() else {
-                continue;
-            };
+        for entry in constants {
+            let (data, region) = entry?;
             let mut offset = region.offset;
             let mut bytes = bytemuck::cast_slice::<f32, u8>(&data);
             while !bytes.is_empty() {
@@ -83,18 +99,17 @@ pub(super) fn upload(
         queue.submit([encoder.finish()]);
     } else {
         let mut pending = 0;
-        for (slot, region) in p.slots.iter_mut().zip(ranges) {
-            if let Some(data) = slot.initial.take() {
-                let mut offset = region.offset;
-                for chunk in bytemuck::cast_slice::<f32, u8>(&data).chunks(PAGE) {
-                    queue.write_buffer(storage, offset, chunk);
-                    offset += chunk.len() as u64;
-                    pending += chunk.len();
-                    if pending >= PAGE {
-                        queue.submit([]);
-                        device.poll(w::PollType::wait_indefinitely())?;
-                        pending = 0;
-                    }
+        for entry in constants {
+            let (data, region) = entry?;
+            let mut offset = region.offset;
+            for chunk in bytemuck::cast_slice::<f32, u8>(&data).chunks(PAGE) {
+                queue.write_buffer(storage, offset, chunk);
+                offset += chunk.len() as u64;
+                pending += chunk.len();
+                if pending >= PAGE {
+                    queue.submit([]);
+                    device.poll(w::PollType::wait_indefinitely())?;
+                    pending = 0;
                 }
             }
         }

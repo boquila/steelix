@@ -657,6 +657,20 @@ fn transformed_filters_require_complete_private_tiles() {
     let mut regular = p.clone();
     assert_eq!(pack(&mut regular), [0]);
     assert_eq!(regular.slots[1].size, 16 * 48 * 64);
+    for (h, width) in [(5, 10), (6, 9), (5, 9)] {
+        let mut odd = p.clone();
+        odd.steps[0].op = Op::Conv(Conv {
+            input: [3, h, width, 48],
+            output: [3, h, width, 64],
+            ..c
+        });
+        odd.slots[0].size = 3 * h * width * 48;
+        odd.steps[0].len = 3 * h * width * 64;
+        odd.slots[3].size = odd.steps[0].len;
+        odd.input_shape = vec![3, h, width, 48];
+        odd.output_shapes[0] = vec![3, h, width, 64];
+        assert_eq!(pack(&mut odd), [0]);
+    }
     let mut visible = p.clone();
     visible.outputs.push(1);
     visible.output_shapes.push(vec![3, 3, 48, 64]);
@@ -690,8 +704,8 @@ fn transformed_filters_require_complete_private_tiles() {
     assert!(pack(&mut cancel).is_empty());
     for (h, w, k, n) in [
         (2, 2, 48, 64),
-        (5, 10, 48, 64),
-        (6, 9, 48, 64),
+        (1, 16, 48, 64),
+        (16, 1, 48, 64),
         (6, 10, 40, 64),
         (6, 10, 48, 48),
     ] {
@@ -713,7 +727,16 @@ fn transformed_filters_require_complete_private_tiles() {
 #[test]
 #[ignore = "requires a WGPU adapter"]
 fn transformed_filters_handle_partial_groups_on_wgpu() {
-    let c = transform_case();
+    for (h, w) in [(6, 10), (6, 9), (5, 10), (5, 9)] {
+        check_transformed_filter(Conv {
+            input: [3, h, w, 48],
+            output: [3, h, w, 64],
+            ..transform_case()
+        });
+    }
+}
+
+fn check_transformed_filter(c: Conv) {
     let [b, h, w, k] = c.input;
     let n = c.output[3];
     let x: Vec<_> = (0..b * h * w * k).map(|i| (i % 37) as f32 - 18.).collect();
@@ -783,6 +806,33 @@ fn transformed_filters_preserve_finite_large_and_signed_results_on_wgpu() {
     let inputs = [x.as_slice(), weights.as_slice(), bias.as_slice()];
     crate::cpu::execute(&op, |i| inputs[i], &mut expected);
     check(op, &inputs, &expected);
+}
+
+#[test]
+#[ignore = "requires a WGPU adapter"]
+fn transformed_filter_crosses_an_upload_page_on_wgpu() {
+    // The source is below 8 MiB. Its sixteen transformed coefficients
+    // per channel pair cross the staging page in the last output panels.
+    let (b, h, w, k, n) = (2, 5, 7, 320, 448);
+    let c = Conv {
+        input: [b, h, w, k],
+        output: [b, h, w, n],
+        activation: Activation::Identity,
+        ..transform_case()
+    };
+    let x: Vec<_> = (0..b * h * w * k).map(|i| (i % 113) as f32 - 50.).collect();
+    let mut weights = vec![0.; 9 * k * n];
+    let bias: Vec<_> = (0..n).map(|j| (j % 7) as f32).collect();
+    for j in 0..n {
+        weights[(4 * k + j % k) * n + j] = 0.5;
+    }
+    let expected: Vec<_> = (0..b * h * w * n)
+        .map(|i| {
+            let j = i % n;
+            x[i / n * k + j % k] * 0.5 + bias[j]
+        })
+        .collect();
+    check(Op::Conv(c), &[&x, &weights, &bias], &expected);
 }
 
 fn narrow_case(ic: usize, oc: usize, k: usize) -> Conv {

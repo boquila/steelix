@@ -183,6 +183,7 @@ struct Layout {
     size: u64,
     weight_bytes: u64,
     barriers: Vec<bool>,
+    filters: HashMap<usize, [usize; 2]>,
 }
 
 impl Layout {
@@ -197,7 +198,19 @@ impl Layout {
             size: 0,
             weight_bytes: 0,
             barriers,
+            filters: HashMap::new(),
         };
+        // The shader consumes sixteen coefficients per channel pair,
+        // even when the host still owns just the original nine.
+        for c in commands {
+            if let Kernel::Winograd(conv) = c.kernel {
+                let (k, n) = (conv.input[3], conv.output[3]);
+                let id = c.src[1];
+                if p.slots[id].size == 9 * k * n {
+                    layout.filters.insert(id, [k, n]);
+                }
+            }
+        }
         for separate in [false, true] {
             if separate {
                 // A tight device limit can make it worthwhile to reuse bytes
@@ -255,7 +268,11 @@ impl Layout {
                 slot.size <= crate::backend::MAX_ELEMENTS,
                 "tensor exceeds storage limit"
             );
-            let bytes = slot.size as u64 * 4;
+            let elements = self
+                .filters
+                .get(&id)
+                .map_or(slot.size, |&[k, n]| 16 * k * n);
+            let bytes = elements as u64 * 4;
             // Empty constants can be graph outputs. Vulkan descriptors
             // need a nonempty range, so leave those plans to portable WGPU.
             if bytes == 0 || bytes > limits.max_storage_buffer_binding_size {
@@ -416,6 +433,7 @@ fn compile_with_limits(
     weights::upload(
         p,
         ranges,
+        &layout.filters,
         device,
         queue,
         weights.as_ref().unwrap_or(&storage),
@@ -817,6 +835,116 @@ impl Executable for Runner {
         }
         Ok(())
     }
+}
+
+#[test]
+fn deferred_filters_reserve_full_bindings_and_survive_portable_fallback() -> Result<()> {
+    use crate::{
+        backend::{Activation, Conv, Op, Slot, Step},
+        gpu::winograd,
+    };
+
+    let c = Conv {
+        input: [1, 8, 8, 32],
+        output: [1, 8, 8, 32],
+        kernel: [3, 3],
+        stride: [1, 1],
+        pad: [1, 1],
+        groups: 1,
+        activation: Activation::Identity,
+    };
+    let n = 32 * 32;
+    let raw = 9 * n;
+    let expanded = 16 * n;
+    let image = 8 * 8 * 32;
+    let slot = |size| Slot {
+        size,
+        initial: None,
+    };
+    let constant = |data: Vec<f32>| Slot {
+        size: data.len(),
+        initial: Some(data),
+    };
+    let conv = |src, dst| Step {
+        op: Op::Conv(c),
+        src,
+        dst,
+        len: image,
+    };
+    // The first filter includes cancellation at the lower end of the
+    // sufficient interval. The second requires the exact check but passes.
+    let mut x = vec![-0.; raw];
+    x[0] = f32::from_bits((127 - 80) << 23);
+    x[n] = -x[0].next_up();
+    x[4 * n + 3] = 8.;
+    let mut y = vec![0.; raw];
+    y[0] = 9.;
+    let expected = winograd::expand([32, 32], &x)?;
+    let eager = winograd::expand([32, 32], &y)?;
+    let mut p = Plan {
+        slots: vec![
+            slot(image),
+            constant(x.clone()),
+            constant(vec![0.; 32]),
+            slot(image),
+            constant(y),
+            slot(image),
+            constant(vec![1.]),
+        ],
+        input: 0,
+        input_shape: c.input.to_vec(),
+        outputs: vec![5],
+        output_shapes: vec![c.output.to_vec()],
+        steps: vec![conv(vec![0, 1, 2], 3), conv(vec![3, 4, 2], 5)],
+    };
+    let uses = p.uses();
+    let selected = winograd::prepare(&mut p, &uses);
+    assert_eq!(selected, [0, 1]);
+    assert_eq!(p.slots[1].size, raw);
+    assert_eq!(p.slots[4].size, expanded);
+    assert_eq!(p.slots[1].initial.as_deref(), Some(x.as_slice()));
+    let layout = |p: &Plan, limit| {
+        let mut commands: Vec<_> = p.steps.iter().map(Command::new).collect();
+        for cmd in &mut commands {
+            winograd::bind(cmd);
+        }
+        let limits = w::Limits {
+            max_storage_buffer_binding_size: limit,
+            ..Default::default()
+        };
+        Layout::plan(p, &commands, &limits).unwrap()
+    };
+    let bytes = expanded as u64 * 4;
+    // Only the deferred filter exceeds this artificial binding limit.
+    let mut single = p.clone();
+    single.steps.pop();
+    single.outputs[0] = 3;
+    single.slots[4].initial = None;
+    assert!(layout(&single, bytes - 4).is_none());
+    let deferred = layout(&p, bytes).unwrap();
+    assert_eq!(deferred.filters.len(), 1);
+    assert_eq!(deferred.filters[&1], [32, 32]);
+    assert_eq!(deferred.ranges[1].range, bytes);
+    assert_eq!(deferred.ranges[2].range, 32 * 4);
+    assert_eq!(deferred.ranges[4].range, bytes);
+    assert_eq!(deferred.ranges[6].range, 4);
+    assert!(deferred.ranges[2].offset >= deferred.ranges[1].offset + bytes);
+    winograd::finish(&mut p, &selected)?;
+    let finished = layout(&p, bytes).unwrap();
+    assert!(finished.filters.is_empty());
+    assert_eq!(finished.weight_bytes, deferred.weight_bytes);
+    for (id, values) in [(1, expected), (4, eager)] {
+        assert_eq!(p.slots[id].size, expanded);
+        let actual = p.slots[id].initial.as_ref().unwrap();
+        assert_eq!(actual.len(), expanded);
+        assert!(
+            actual
+                .iter()
+                .zip(values)
+                .all(|(a, b)| a.to_bits() == b.to_bits())
+        );
+    }
+    Ok(())
 }
 
 #[test]

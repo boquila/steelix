@@ -69,7 +69,7 @@ fn pack_filter(k: usize, n: usize, weights: &[f32]) -> Option<Vec<f32>> {
 fn eligible(c: Conv) -> bool {
     let [batch, h, w, k] = c.input;
     let n = c.output[3];
-    let tiles = batch * (h / 2) * (w / 2);
+    let tiles = batch * h.div_ceil(2) * w.div_ceil(2);
     // Keep each expanded binding within 128 MiB. Direct convolution
     // also avoids padding tiny maps to a full group of 16 tiles.
     c.groups == 1
@@ -77,8 +77,8 @@ fn eligible(c: Conv) -> bool {
         && c.pad == [1, 1]
         && c.kernel == [3, 3]
         && c.input[..3] == c.output[..3]
-        && h.is_multiple_of(2)
-        && w.is_multiple_of(2)
+        && h >= 2
+        && w >= 2
         && k >= 32
         && k.is_multiple_of(INPUTS)
         && n >= OUTPUTS
@@ -89,7 +89,30 @@ fn eligible(c: Conv) -> bool {
         && k * n <= 2 * 1024 * 1024
 }
 
+// A sufficient bound allows deferring conversion without transforming twice.
+// Ordinary nonzero FP32 coefficients here are integer multiples of 2^-103.
+// Two halvings and the final 2^-14 scaling leave even cancellation residues
+// at least 2^-119. The largest linear combination has magnitude at most
+// 2.25 times the largest coefficient (well below the 1024/k limit).
+// Exceptional filters still go through the full numerical checks eagerly.
+fn ordinary(k: usize, weights: &[f32]) -> bool {
+    const MIN: u32 = (127 - 80) << 23;
+    let max = (256. / k as f32).to_bits();
+    weights.iter().all(|v| {
+        let w = v.abs().to_bits();
+        w == 0 || (MIN..=max).contains(&w)
+    })
+}
+
+#[cfg(test)]
 pub(super) fn pack(p: &mut Plan, uses: &[usize]) -> Vec<usize> {
+    let selected = prepare(p, uses);
+    finish(p, &selected).unwrap();
+    selected
+}
+
+// Keep raw slot lengths intact while deciding whether replay is possible.
+pub(super) fn prepare(p: &mut Plan, uses: &[usize]) -> Vec<usize> {
     let mut selected = Vec::new();
     for (i, s) in p.steps.iter().enumerate() {
         let Op::Conv(c) = s.op else { continue };
@@ -98,16 +121,47 @@ pub(super) fn pack(p: &mut Plan, uses: &[usize]) -> Vec<usize> {
             && eligible(c)
             && !super::signed_zero_bias(&p.slots[bias])
             && let Some(data) = p.slots[id].initial.as_deref()
-            && let Some(packed) = pack_filter(c.input[3], c.output[3], data)
         {
-            p.slots[id] = Slot {
-                size: packed.len(),
-                initial: Some(packed),
-            };
+            let (k, n) = (c.input[3], c.output[3]);
+            if data.len() != 9 * k * n || p.slots[id].size != data.len() {
+                continue;
+            }
+            if !ordinary(k, data) {
+                let Some(packed) = pack_filter(k, n, data) else {
+                    continue;
+                };
+                p.slots[id] = Slot {
+                    size: packed.len(),
+                    initial: Some(packed),
+                };
+            }
             selected.push(i);
         }
     }
     selected
+}
+
+pub(super) fn finish(p: &mut Plan, selected: &[usize]) -> crate::Result<()> {
+    // Replay has not consumed any weights. Portable WGPU needs
+    // all deferred filters materialized before it renumbers slots.
+    for &i in selected {
+        let s = &p.steps[i];
+        let Op::Conv(c) = s.op else { unreachable!() };
+        let slot = &mut p.slots[s.src[1]];
+        let (k, n) = (c.input[3], c.output[3]);
+        if slot.size == 9 * k * n {
+            let packed = expand([k, n], slot.initial.as_deref().unwrap())?;
+            *slot = Slot {
+                size: packed.len(),
+                initial: Some(packed),
+            };
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn expand([k, n]: [usize; 2], weights: &[f32]) -> crate::Result<Vec<f32>> {
+    pack_filter(k, n, weights).ok_or_else(|| anyhow::anyhow!("invalid deferred convolution filter"))
 }
 
 pub(super) fn bind(cmd: &mut Command<'_>) {
@@ -126,8 +180,9 @@ pub(super) fn shader(c: Conv) -> (String, [u32; 2]) {
     let n = c.output[3];
     let input = k / 4;
     let cols = n / 4;
-    let span = w / 2;
-    let tiles = b * h * span / 2;
+    let span = w.div_ceil(2);
+    let height = h.div_ceil(2);
+    let tiles = b * height * span;
     let strips = k / INPUTS;
     let tw = OUTPUTS / 4;
     let th = TILES / REGISTERS;
@@ -183,8 +238,8 @@ pub(super) fn shader(c: Conv) -> (String, [u32; 2]) {
             }}
             workgroupBarrier();"#,
         4 * size,
-        h / 2,
-        h * w / 4,
+        height,
+        height * span,
         h * w * input,
         4 * size,
         8 * size,
@@ -238,12 +293,21 @@ pub(super) fn shader(c: Conv) -> (String, [u32; 2]) {
             )
             .unwrap();
         }
-        writeln!(
-            code,
-            "let base=(token/{span}u*{}u+token%{span}u*2u)*{cols}u+col;",
-            w * 2
-        )
-        .unwrap();
+        if h.is_multiple_of(2) && w.is_multiple_of(2) {
+            writeln!(
+                code,
+                "let base=(token/{span}u*{}u+token%{span}u*2u)*{cols}u+col;",
+                w * 2
+            )
+            .unwrap();
+        } else {
+            writeln!(
+                code,
+                "let r=token/{span}u;let y0=r%{height}u*2u;let x0=token%{span}u*2u;
+            let base=((r/{height}u*{h}u+y0)*{w}u+x0)*{cols}u+col;"
+            )
+            .unwrap();
+        }
         for x in 0..2 {
             writeln!(
                 code,
@@ -254,7 +318,16 @@ pub(super) fn shader(c: Conv) -> (String, [u32; 2]) {
             for r in 0..2 {
                 let v = format!("o{r}{x}");
                 super::shader::activate(&mut code, &v, "vec4<f32>", c.activation);
-                writeln!(code, "dst[base+{}u]={v};", (r * w + x) * cols).unwrap();
+                if (r == 1 && h % 2 == 1) || (x == 1 && w % 2 == 1) {
+                    writeln!(
+                        code,
+                        "if(y0+{r}u<{h}u && x0+{x}u<{w}u){{dst[base+{}u]={v};}}",
+                        (r * w + x) * cols
+                    )
+                    .unwrap();
+                } else {
+                    writeln!(code, "dst[base+{}u]={v};", (r * w + x) * cols).unwrap();
+                }
             }
         }
         code.push_str("}workgroupBarrier();}\n");

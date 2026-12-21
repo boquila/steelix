@@ -313,7 +313,7 @@ impl Wgpu {
                 slot.initial = None;
             }
         }
-        schedule.winograd = winograd::pack(&mut plan.0, &uses);
+        schedule.winograd = winograd::prepare(&mut plan.0, &uses);
         schedule.bands = band::pack(&mut plan.0, &uses);
         schedule.bfloat = bfloat::pack(&mut plan.0, &uses);
         let (adapter, device, queue) = open()?;
@@ -334,6 +334,7 @@ impl Wgpu {
             plan.0.slots.truncate(count);
             plan.0.steps = steps;
         }
+        winograd::finish(&mut plan.0, &schedule.winograd)?;
         let mut plan = plan.finish()?;
         let steps = std::mem::take(&mut plan.steps);
         let commands = schedule.lower(&steps, &mut plan.slots);
