@@ -13,7 +13,7 @@ Run ONNX models in Rust on CPU or WGPU.
 ## Quick start
 
 ```sh
-cargo add steelix --git https://github.com/boquila/steelix --branch feature/hub-models
+cargo add steelix --git https://github.com/boquila/steelix
 ```
 
 Run [YOLO11n-seg](docs/runtime.md#verify-a-model) on a blank 640 × 640 image.
