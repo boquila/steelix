@@ -7,6 +7,7 @@ from pathlib import Path
 
 import batch_scaling
 import latency_plot
+import webgpu_trace
 
 METRICS = {
     "samples_per_second": "Rate ↑",
@@ -129,9 +130,11 @@ def validate_protocol(data):
             raise ValueError("Changed benchmark provider policy")
 
 
-def validate_series(suite):
+def validate_series(suite, *, final=False):
     models = suite["models"]
     windows = models[0].get("windows_webgpu", {}).get("libraries")
+    if final and models[0]["host"]["platform"].startswith("Windows") and not windows:
+        raise ValueError("Final Windows comparison requires --dawn-vulkan and --windows-control")
     if suite.get("schema") == "steelix-inference-comparison-v3" and not windows:
         raise ValueError("Missing Windows WebGPU results")
     if any(m.get("windows_webgpu", {}).get("libraries") != windows for m in models):
@@ -158,8 +161,10 @@ def validate_webgpu(data):
         if len(trials) != 15 or any(t.get("webgpu_api") != api for t in trials):
             raise ValueError(f"Incomplete or mixed WebGPU trials for {api}")
         for row in record["checks"]:
-            if gpu(row) and not row.get("provider_nodes", {}).get("WebGpuExecutionProvider"):
-                raise ValueError(f"Missing WebGPU compute trace for {api}")
+            if gpu(row):
+                if row.get("webgpu_api") != api:
+                    raise ValueError(f"Mislabeled WebGPU check for {api}")
+                webgpu_trace.validate(row, (data["model"], row["batch"], api))
 
 
 def valid_outputs(model, batch, outputs):
@@ -501,9 +506,11 @@ if __name__ == "__main__":
     from study import MODELS
 
     docs = Path(__file__).resolve().parents[1] / "docs"
+    suite = json.loads((docs / "performance-comparison.json").read_bytes())
+    validate_series(suite, final=True)
     findings = list(
         audit(
-            json.loads((docs / "performance-comparison.json").read_bytes()),
+            suite,
             json.loads((docs / "hub-results.json").read_bytes()),
             [f"{name}.onnx" for name in MODELS],
         )

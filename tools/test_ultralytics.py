@@ -8,7 +8,7 @@ import numpy as np
 
 from tools.ultralytics import accuracy
 from tools.ultralytics.compare import compare
-from tools.ultralytics.providers import summarize
+from tools.webgpu_trace import summarize
 from tools.ultralytics.accuracy import detector_matches, matching
 
 

@@ -27,10 +27,13 @@ class LatencyPlotTests(unittest.TestCase):
             labels = []
             for model in models:
                 for batch in (1, 4, 8):
-                    for runtime in ("steelix", "ort"):
+                    series = [("steelix", model), ("ort", model)]
+                    if backend == "wgpu" and "windows_webgpu" in model:
+                        series.append(("ort", model["windows_webgpu"]))
+                    for runtime, record in series:
                         trials = [
                             sorted(t["latency_ns"])
-                            for t in model["trials"]
+                            for t in record["trials"]
                             if t["mode"] == "timing"
                             and t["batch"] == batch
                             and t["backend"] == backend
@@ -61,10 +64,19 @@ class LatencyPlotTests(unittest.TestCase):
             for device, _, pair in results[0][1]
             if device == "GPU"
         )
-        self.assertIn(backend, fig.axes[1].get_title(loc="left"))
+        heading = fig.axes[1].get_title(loc="left")
         api = models[0]["host"].get("ort_webgpu")
         provider = f"WebGPU ({api})" if api else "WebGPU"
-        self.assertIn(provider, fig.axes[1].get_title(loc="left"))
+        if "windows_webgpu" in models[0]:
+            self.assertIn("Steelix WGPU/Vulkan", heading)
+            self.assertIn("ORT WebGPU", heading)
+            legend = " ".join(t.get_text() for t in fig.legends[0].get_texts())
+            self.assertIn("WebGPU/Vulkan", legend)
+            self.assertIn("WebGPU/D3D12", legend)
+            provider = "WebGPU (Vulkan and D3D12)"
+        else:
+            self.assertIn(backend, heading)
+            self.assertIn(provider, heading)
         notes = [t.get_text() for t in fig.texts if f"{provider} + CPU" in t.get_text()]
         for model in models:
             allowed = any(t["cpu_fallback_allowed"] for t in model["trials"])

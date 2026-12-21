@@ -23,3 +23,15 @@ def summarize(events):
     if not compute["WebGpuExecutionProvider"]:
         raise ValueError("Trace has no WebGPU computation")
     return dict(provider_nodes=dict(compute), transfer_nodes=dict(transfers), cpu_ops=dict(cpu))
+
+
+def validate(row, case):
+    """Check compute placement separately from data transfers."""
+    counts = row.get("provider_nodes", {})
+    cpu = row.get("cpu_ops", {})
+    if (counts.keys() - {"CPUExecutionProvider", "WebGpuExecutionProvider"}
+            or any(type(v) is not int or v < 1 for v in [*counts.values(), *cpu.values()])
+            or "WebGpuExecutionProvider" not in counts
+            or counts.get("CPUExecutionProvider", 0) != sum(cpu.values())
+            or (cpu and not row["cpu_fallback_allowed"])):
+        raise ValueError(f"Invalid WebGPU compute trace for {case}")

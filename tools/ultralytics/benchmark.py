@@ -15,18 +15,17 @@ import time
 if __package__:
     from . import accuracy
     from .prepare import BATCHES, CACHE, HERE, MODELS, REVISION, digest, runtime_digest
-    from .providers import summarize
     from .records import COLD, PASSES, SIDES, reusable
 else:
     import accuracy
     from prepare import BATCHES, CACHE, HERE, MODELS, REVISION, digest, runtime_digest
-    from providers import summarize
     from records import COLD, PASSES, SIDES, reusable
 
 sys.path.insert(0, str(HERE.parent))
 import heap_counts
 from benchmark_performance import CACHE as BUILD_CACHE, build, launch
 from study import THREADS, host_identity
+from webgpu_trace import summarize
 
 BACKENDS = (*SIDES, "ort-d3d12")
 MODES = tuple(PASSES)

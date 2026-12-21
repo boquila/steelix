@@ -5,12 +5,12 @@ import json
 import os
 import shutil
 import subprocess
-import sys
 from datetime import UTC, datetime
 from hashlib import sha256
 from pathlib import Path
 
 import heap_counts
+import webgpu_trace
 from study import (
     GEMMA,
     GEMMA_DIR,
@@ -541,6 +541,7 @@ def measure(model, args, binaries, windows=None):
                     batch,
                     backend,
                     runtime,
+                    graphics or "",
                     [(c["name"], c["max_abs"], c["outside_tolerance"]) for c in checks],
                     flush=True,
                 )
@@ -549,9 +550,10 @@ def measure(model, args, binaries, windows=None):
                     cpu_fallback_allowed=info["cpu_fallback_allowed"], outputs=checks,
                 )
                 if "profile" in info:
-                    from tools.ultralytics.providers import summarize
+                    check_row["webgpu_api"] = graphics
                     trace = Path(info["profile"])
-                    check_row.update(summarize(json.loads(trace.read_bytes())))
+                    check_row.update(webgpu_trace.summarize(json.loads(trace.read_bytes())))
+                    webgpu_trace.validate(check_row, (model, batch, graphics))
                     trace.unlink()
                 result["checks"].append(check_row)
                 if not valid_outputs(model, batch, checks):
@@ -620,7 +622,7 @@ def measure(model, args, binaries, windows=None):
                         batch,
                         backend,
                         runtime,
-                        graphics if backend == "wgpu" else "",
+                        graphics or "",
                         mode,
                         round(record["elapsed_ns"] / runs / 1e6, 3),
                         flush=True,
@@ -632,7 +634,6 @@ def measure(model, args, binaries, windows=None):
 
 
 if __name__ == "__main__":
-    sys.path.insert(0, str(ROOT))
     parser = argparse.ArgumentParser()
     parser.add_argument("--assets", type=Path, default=ASSETS)
     parser.add_argument("--dawn-vulkan", type=Path, help="Windows Vulkan build of webgpu_dawn.dll")
@@ -670,4 +671,7 @@ if __name__ == "__main__":
         RAW.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
     from performance_report import publish
 
-    publish(result, ROOT / "docs")
+    # Local comparisons must not overwrite the final three-path study.
+    out = ROOT / "docs" if args.render or args.windows_control else CACHE / "report"
+    publish(result, out)
+    print(out / "performance-comparison.md")

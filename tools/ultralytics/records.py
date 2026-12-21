@@ -21,6 +21,7 @@ else:
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import heap_counts
+import webgpu_trace
 from performance_report import percentile, trial_row
 from study import THREADS
 
@@ -208,12 +209,7 @@ def audit(data, names=MODELS, batches=BATCHES, passes=PASSES):
             same(("ort", "timing"), sha(c["reference"]))
             same(("outputs", n, b), validate_outputs(r["outputs"], b, c["task"]))
             if side == "ort-vulkan":
-                counts = r["provider_nodes"]
-                if (counts.keys() - {"CPUExecutionProvider", "WebGpuExecutionProvider"}
-                        or any(type(v) is not int or v < 1 for v in [*counts.values(), *r["cpu_ops"].values()])
-                        or counts.get("WebGpuExecutionProvider", 0) <= 0
-                        or counts.get("CPUExecutionProvider", 0) != sum(r["cpu_ops"].values())):
-                    raise ValueError(f"Missing compute trace {key}")
+                webgpu_trace.validate(r, key)
             if any(o["outside"] or decision_changes(o) for o in r["outputs"]):
                 if side == "ort-cpu":
                     raise ValueError("Reference did not match itself")

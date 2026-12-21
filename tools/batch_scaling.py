@@ -23,11 +23,9 @@ class Scaling:
             yield "D3D12", (self.wgpu[0], self.windows)
 
 
-def precision(pair):
-    a, b = pair
-    if a is not None and b is not None and a != b and round(a, 2) == round(b, 2):
-        return 3
-    return 2
+def precision(values):
+    distinct = {v for v in values if v is not None}
+    return 3 if len({round(v, 2) for v in distinct}) < len(distinct) else 2
 
 
 def suite_scaling(results, models, batch):
@@ -213,6 +211,7 @@ def _chart(groups, api, path, *, graphics=None, embeddings=False):
             values = getattr(row, device)
             if device == "wgpu" and row.windows is not None:
                 values += (row.windows,)
+            digits = precision(values)
             offsets, width = latency_plot.geometry(len(values))
             for value, dy, rt in zip(values, offsets, list(names)[:len(values)], strict=True):
                 y = i + dy
@@ -225,7 +224,7 @@ def _chart(groups, api, path, *, graphics=None, embeddings=False):
                 if device in (row.sequential if rt == "steelix" else row.baseline_sequential):
                     suffix += " †"
                 ax.annotate(
-                    f"{value:.{precision(getattr(row, device))}f}×{suffix}",
+                    f"{value:.{digits}f}×{suffix}",
                     (value, y),
                     xytext=(5, 0),
                     textcoords="offset points",

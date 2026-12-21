@@ -90,7 +90,13 @@ class BatchScalingTests(unittest.TestCase):
         self.assertEqual(cpu.get_xlim(), wgpu.get_xlim())
         self.assertEqual(cpu.get_xlim()[0], 0)
         self.assertEqual(cpu.get_title(loc="left"), "CPU")
-        self.assertIn(api, wgpu.get_title(loc="left"))
+        if "windows_webgpu" in models[0]:
+            self.assertIn("Steelix WGPU/Vulkan", wgpu.get_title(loc="left"))
+            legend = " ".join(t.get_text() for t in fig.legends[0].get_texts())
+            self.assertIn("WebGPU/Vulkan", legend)
+            self.assertIn("WebGPU/D3D12", legend)
+        else:
+            self.assertIn(api, wgpu.get_title(loc="left"))
         self.assertIn("WebGPU", wgpu.get_title(loc="left"))
         self.assertEqual(
             [
@@ -105,10 +111,15 @@ class BatchScalingTests(unittest.TestCase):
             labels = []
             for model in models:
                 for batch in (4, 8):
-                    for runtime in ("steelix", "ort"):
+                    series = [("steelix", model), ("ort", model)]
+                    if backend == "wgpu" and "windows_webgpu" in model:
+                        series.append(("ort", model["windows_webgpu"]))
+                    start = len(values)
+                    suffixes = []
+                    for runtime, record in series:
                         trials = [
                             t
-                            for t in model["trials"]
+                            for t in record["trials"]
                             if t["mode"] == "timing"
                             and t["backend"] == backend
                             and t["runtime"] == runtime
@@ -129,15 +140,11 @@ class BatchScalingTests(unittest.TestCase):
                             if any(t["cpu_fallback_allowed"] for t in trials)
                             else ""
                         )
-                        if (
-                            runtime == "ort"
-                            and values[-2] != gain
-                            and round(values[-2], 2) == round(gain, 2)
-                        ):
-                            labels[-1] = f"{values[-2]:.3f}×"
-                            labels.append(f"{gain:.3f}×{suffix}")
-                        else:
-                            labels.append(f"{gain:.2f}×{suffix}")
+                        suffixes.append(suffix)
+                    gains = values[start:]
+                    digits = 3 if len({f"{x:.2f}" for x in gains}) < len(set(gains)) else 2
+                    labels.extend(f"{x:.{digits}f}×{suffix}"
+                                  for x, suffix in zip(gains, suffixes, strict=True))
             self.assertGreaterEqual(ax.get_xlim()[1], max(values))
             for bar, value in zip(ax.patches, values, strict=True):
                 self.assertEqual(bar.get_x(), 0)

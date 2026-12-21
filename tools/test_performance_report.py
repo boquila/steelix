@@ -55,6 +55,27 @@ class ReportTests(unittest.TestCase):
             self.assertEqual(second, first[::-1])
             self.assertTrue(all(x[1] is main for x in first))
 
+    def test_final_windows_audit_requires_both_apis_and_real_webgpu_compute(self):
+        import webgpu_trace
+        from performance_gate import validate_series
+
+        suite = {"models": [{"host": {"platform": "Windows-11"}}]}
+        validate_series(suite)
+        with self.assertRaisesRegex(ValueError, "windows-control"):
+            validate_series(suite, final=True)
+
+        row = dict(cpu_ops={}, cpu_fallback_allowed=False)
+        for count in (0, -1, True, 1.5):
+            row["provider_nodes"] = {"WebGpuExecutionProvider": count}
+            with self.assertRaisesRegex(ValueError, "compute trace"):
+                webgpu_trace.validate(row, "invalid count")
+        row.update(provider_nodes={"WebGpuExecutionProvider": 5, "CPUExecutionProvider": 1},
+                   cpu_ops={"Shape": 1})
+        with self.assertRaisesRegex(ValueError, "compute trace"):
+            webgpu_trace.validate(row, "unexpected fallback")
+        row["cpu_fallback_allowed"] = True
+        webgpu_trace.validate(row, "allowed fallback")
+
     def test_webgpu_results_stay_separate_in_the_gate_and_come_from_both_libraries(self):
         import latency_plot
         from performance_gate import validate_series, valid_checks
@@ -78,6 +99,9 @@ class ReportTests(unittest.TestCase):
             rows = list(map(trial_row, model["trials"]))
             groups = summarize(model, rows)
             self.assertEqual(sum("windows" in pair for _, _, pair in groups), 3)
+            with patch.dict(extra["checks"][0], webgpu_api="vulkan"):
+                with self.assertRaisesRegex(ValueError, "Mislabeled WebGPU"):
+                    summarize(model, rows)
             extra["checks"].pop()
             self.assertFalse(valid_checks(model))
             extra["trials"][0]["webgpu_api"] = "vulkan"
