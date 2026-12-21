@@ -23,7 +23,9 @@ The study covers every ONNX model the [pinned application downloads](https://git
 | Plot the complete studies | `python tools/ultralytics/report.py --collect target/ultralytics/results` |
 | List losses and output differences | `python tools/ultralytics/report.py --gate` |
 
-For a quick check, add `--models yolo26n-seg --batches 1` to the download, image API and measurement steps. Local runs stay in `target/ultralytics/`. The combined report checks that both studies used the same host and executables. Keep the timing builds in place between runs.
+After preparing the assets, run `python tools/quick.py yolo26n-pose --batch 8 --backend wgpu` to try a change. It builds only the Steelix runner, checks outputs against ONNX Runtime CPU and keeps experimental timings out of both studies. Use `--study ultralytics` for names shared with the README suite.
+
+For a single-model comparison, add `--models yolo26n-seg --batches 1` to the download, image API and measurement steps. Local runs stay in `target/ultralytics/`. The combined report checks that both studies used the same host and executables. Keep the timing builds in place between runs.
 
 ## Try the adapter
 

@@ -106,7 +106,7 @@ def detection_errors(actual, expected):
     }
 
 
-def reference(work, shape, *, control=False):
+def reference(work, shape, *, control=False, joint=False):
     import onnxruntime as ort
 
     opt = ort.SessionOptions()
@@ -116,10 +116,11 @@ def reference(work, shape, *, control=False):
     )
     x = ref.get_inputs()[0].name
     data = np.fromfile(work / "input.bin", np.float32).reshape(shape)
-    samples = [ref.run(None, {x: v[None]}) for v in data]
+    feeds = (data,) if joint else tuple(v[None] for v in data)
+    samples = [ref.run(None, {x: feed}) for feed in feeds]
     expected = []
     for meta, values in zip(ref.get_outputs(), zip(*samples), strict=True):
-        merged = np.concatenate(values)
+        merged = values[0] if joint else np.concatenate(values)
         if not np.isfinite(merged).all():
             raise ValueError(f"non-finite reference output {meta.name}")
         stats = None
@@ -129,7 +130,7 @@ def reference(work, shape, *, control=False):
                 str(work / "model.onnx"), opt, providers=["CPUExecutionProvider"]
             )
             other = np.concatenate(
-                [plain.run([meta.name], {x: v[None]})[0] for v in data]
+                [plain.run([meta.name], {x: feed})[0] for feed in feeds]
             )
             stats = {
                 "version": ort.__version__,

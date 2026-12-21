@@ -42,17 +42,18 @@ def command(*args):
     return subprocess.check_output(args, cwd=ROOT, text=True).strip()
 
 
-def build(cache=CACHE):
+def build(cache=CACHE, *, timing_only=False):
     suffix = ".exe" if os.name == "nt" else ""
     binaries = {}
-    dll = heap_counts.runtime()
     # Leave the uninstrumented executables in place for the larger study.
-    modes = ["allocations", "timing"]
-    if dll:
-        modes.insert(0, "heap")
-        binaries["msvc", "asan"] = dll
-    else:
-        print("MSVC AddressSanitizer unavailable. Windows heap counts will be missing.")
+    modes = ["timing"]
+    if not timing_only:
+        modes.insert(0, "allocations")
+        if dll := heap_counts.runtime():
+            modes.insert(0, "heap")
+            binaries["msvc", "asan"] = dll
+        else:
+            print("MSVC AddressSanitizer unavailable. Windows heap counts will be missing.")
     for mode in modes:
         flags = [] if mode == "timing" else ["--features", mode]
         env = os.environ.copy()
@@ -181,12 +182,14 @@ def samples(model, assets):
     return np.ascontiguousarray(pixels), names
 
 
-def prepare_text(path):
+def prepare_text(path, batches=None, cache=None):
     import onnxruntime as rt
     from text_inputs import text_inputs
 
+    cache = cache or CACHE
+    batches = BATCHES if batches is None else batches
     verify_gemma(path)
-    ids, mask, names = text_inputs(path, max(BATCHES))
+    ids, mask, names = text_inputs(path, max(batches))
     opts = rt.SessionOptions()
     opts.intra_op_num_threads = THREADS
     ref = rt.InferenceSession(
@@ -195,8 +198,8 @@ def prepare_text(path):
     if [v.name for v in ref.get_inputs()] != ["input_ids", "attention_mask"]:
         raise ValueError("Unexpected text input names or order")
     sources, expected = {}, {}
-    for batch in BATCHES:
-        folder = CACHE / str(batch)
+    for batch in batches:
+        folder = cache / str(batch)
         folder.mkdir(exist_ok=True, parents=True)
         shutil.copyfile(path / "model.onnx", folder / "model.onnx")
         weights = folder / "model.onnx_data"
@@ -255,9 +258,11 @@ def export_signature(blob):
     }
 
 
-def prepare(model, args):
+def prepare(model, args, *, batches=None, cache=None):
+    cache = cache or CACHE
+    batches = BATCHES if batches is None else batches
     if model == GEMMA:
-        return prepare_text(args.text)
+        return prepare_text(args.text, batches, cache)
 
     path = args.yolo if model == "yolo26n-seg" else args.models / f"{model}.onnx"
     data = path.read_bytes()
@@ -274,13 +279,16 @@ def prepare(model, args):
     ref = rt.InferenceSession(data, opts, providers=["CPUExecutionProvider"])
     import numpy as np
 
-    single = [ref.run(None, {ref.get_inputs()[0].name: sample[None]}) for sample in x]
+    single = [
+        ref.run(None, {ref.get_inputs()[0].name: sample[None]})
+        for sample in x[: max(batches)]
+    ]
     expected = {
-        b: [np.concatenate(parts) for parts in zip(*single[:b])] for b in BATCHES
+        b: [np.concatenate(parts) for parts in zip(*single[:b])] for b in batches
     }
     sources = {}
-    for batch in BATCHES:
-        folder = CACHE / str(batch)
+    for batch in batches:
+        folder = cache / str(batch)
         folder.mkdir(exist_ok=True, parents=True)
         graph = specialize(data, batch) if model == "yolo26n-seg" else data
         (folder / "model.onnx").write_bytes(graph)
@@ -397,11 +405,12 @@ def vector_errors(actual, reference):
     }
 
 
-def check(batch, expected, names, *, classification=False):
+def check(batch, expected, names, *, classification=False, cache=None):
     import numpy as np
 
     checks = []
-    outputs = json.loads((CACHE / str(batch) / "outputs.json").read_bytes())
+    folder = (cache or CACHE) / str(batch)
+    outputs = json.loads((folder / "outputs.json").read_bytes())
     if [name for name, _ in outputs] != names:
         raise ValueError(f"Unexpected output order or names: {outputs}")
     for i, reference in enumerate(expected[batch]):
@@ -410,9 +419,7 @@ def check(batch, expected, names, *, classification=False):
             raise ValueError(
                 f"Incorrect shape for {name}: {shape}, expected {reference.shape}"
             )
-        actual = np.fromfile(CACHE / str(batch) / f"out{i}.bin", dtype="<f4").reshape(
-            shape
-        )
+        actual = np.fromfile(folder / f"out{i}.bin", dtype="<f4").reshape(shape)
         if not np.isfinite(actual).all() or not np.isfinite(reference).all():
             raise ValueError(f"Non-finite output for {name}")
         errors = np.abs(actual - reference)
@@ -614,7 +621,7 @@ if __name__ == "__main__":
     if args.render:
         result = json.loads(args.render.read_bytes())
     else:
-        binaries = build()
+        binaries = build(timing_only=args.probe)
         if args.dawn_vulkan:
             os.environ["WGPU_BACKEND"] = "vulkan"
             folder = vulkan_runners(CACHE / "release", args.dawn_vulkan)

@@ -28,14 +28,14 @@ METRICS = {
 }
 
 
-def validate_inputs(model, inputs):
+def validate_inputs(model, inputs, *, batches=(1, 4, 8)):
     """Verify the exact graph and feed represented by each suite batch."""
     import re
 
     from study import GEMMA, GEMMA_FILES, MANIFEST, MODELS, PHOTOS
     from text_inputs import PASSAGES, TEXT_HASHES
 
-    if not isinstance(inputs, dict) or set(inputs) != {"1", "4", "8"}:
+    if not isinstance(inputs, dict) or set(inputs) != {str(b) for b in batches}:
         raise ValueError(f"{model} has missing or extra benchmark inputs")
     spec = MANIFEST["suite"][model]
     photos = [*PHOTOS, *(f"{name} (horizontal flip)" for name in PHOTOS)]

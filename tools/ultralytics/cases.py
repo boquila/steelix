@@ -1,5 +1,6 @@
 """Real image, tracking and OCR inputs, materialized once for both runtimes."""
 import math
+import shutil
 
 import cv2
 import numpy as np
@@ -106,7 +107,11 @@ def prepare(root, cache, name, batch):
     folder.mkdir(exist_ok=True, parents=True)
     graph = folder / "model.onnx"
     graph.unlink(missing_ok=True)
-    graph.hardlink_to(file)
+    try:
+        graph.hardlink_to(file)
+    except OSError:
+        # The model cache may be on a different volume from the run directory.
+        shutil.copyfile(file, graph)
     (folder / "input-shape.json").write_text(json.dumps(x.shape))
     x.tofile(folder / "input.bin")
     return dict(model=name, batch=batch, task=task, shape=list(x.shape),

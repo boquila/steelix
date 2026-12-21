@@ -698,6 +698,7 @@ yolo export model=target/suite/yolo26n-seg.pt format=onnx opset=19 imgsz=640 dev
 
 | Check | Command |
 | --- | --- |
+| Try one change locally | `python tools/quick.py SpeciesNetv4.0.0a --batch 1` uses an isolated incremental build. It checks outputs against ONNX Runtime CPU and leaves this report untouched. |
 | Check outputs only | `python tools/benchmark_performance.py --probe{dawn}` |
 | Redraw with Matplotlib | `python tools/benchmark_performance.py --render docs/performance-comparison.json` |
 | Audit comparisons | `python tools/performance_gate.py` flags losses, nonzero ties and missing measurements. It reports zero allocation ties and verified low-score detector differences separately. |
