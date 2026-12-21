@@ -4,7 +4,7 @@
 
 Run ONNX models in Rust on CPU or WGPU.
 
-**[Quick start](#quick-start) · [Performance](docs/performance-comparison.md) · [36-model case study](docs/hub.md) · [Operators](docs/runtime.md#onnx-operators)**
+**[Quick start](#quick-start) · [Performance](docs/performance-comparison.md) · [BoquilaHub](docs/hub.md) · [Ultralytics](docs/ultralytics.md) · [Operators](docs/runtime.md#onnx-operators)**
 
 </div>
 
