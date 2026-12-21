@@ -205,6 +205,7 @@ class MeasurementPairs(unittest.TestCase):
             ("ort-vulkan", "timing", "case", "input", "f"*64),
             ("steelix-vulkan", "verify", "case", "binary", "a"*64),
             ("ort-vulkan", "memory", "result", "device", "another GPU"),
+            ("steelix-vulkan", "timing", "result", "device", "GPU (Vulkan)"),
             ("ort-vulkan", "verify", "result", "provider_nodes", {"CPUExecutionProvider": 1}),
             ("ort-cpu", "timing", "result", "ort_build", "other"),
             ("steelix-cpu", "heap", "case", "asan", "d"*64),
@@ -260,6 +261,8 @@ class MeasurementPairs(unittest.TestCase):
             del corrupt[field]
             with self.assertRaises(ValueError):
                 validate_outputs([corrupt], 1, "detect")
+        row["rows_outside_above_0.001"] = 1
+        self.assertEqual(quality(pair), "raw difference")
         row["rows_outside_above_0.001"] = 2
         self.assertEqual(quality(pair), "reordered detections")
         row["missing_above_0_001"] = 1
@@ -298,6 +301,24 @@ class MeasurementPairs(unittest.TestCase):
         build["patch"] = "0"*64
         with self.assertRaises(ValueError):
             validate()
+
+
+class StudyPairs(unittest.TestCase):
+    def test_incomplete_pairs_and_silent_serial_fallbacks_never_look_joint(self):
+        from tools.ultralytics.summary import split_hub
+
+        item = {f"{rt}-{dev}-{b}": {"execution_batch": b, "trials": [1]}
+                for rt in ("ort", "steelix") for dev in ("cpu", "wgpu") for b in (1, 4, 8)}
+        hub = {"example": item}
+        self.assertEqual(split_hub(hub), {"joint": [item], "serial": []})
+        item["ort-wgpu-8"]["execution_batch"] = 1
+        self.assertEqual(split_hub(hub), {"joint": [], "serial": [item]})
+        item["steelix-cpu-4"]["execution_batch"] = 1
+        with self.assertRaisesRegex(ValueError, "example steelix-cpu-4"):
+            split_hub(hub)
+        item["ort-cpu-4"]["error"] = "run failed"
+        with self.assertRaisesRegex(ValueError, "example ort-cpu-4"):
+            split_hub(hub)
 
 
 class PublishedStudy(unittest.TestCase):

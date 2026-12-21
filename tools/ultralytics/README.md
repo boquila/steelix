@@ -8,8 +8,10 @@
 | Build Dawn for Vulkan | `python tools/ultralytics/dawn.py` |
 | Compare the image API | `python tools/ultralytics/verify_app.py --build` |
 | Measure the runtimes | `python tools/ultralytics/benchmark.py --build` |
+| Plot the complete studies | `python tools/ultralytics/report.py --collect target/ultralytics/results` |
+| List losses and output differences | `python tools/ultralytics/report.py --gate` |
 
-For a quick check, add `--models yolo26n-seg --batches 1` to each command except the Dawn build. All generated files stay in `target/ultralytics/`.
+For a quick check, add `--models yolo26n-seg --batches 1` to the download, image API and measurement steps. Local runs stay in `target/ultralytics/`. The full report writes to `docs/` and requires a complete [BoquilaHub run](../../docs/hub.md) with the same binaries.
 
 ## Reproduce the exports
 
@@ -31,4 +33,4 @@ Use the same library for the [detailed benchmarks](../../docs/performance-compar
 | Accuracy | All outputs against ONNX Runtime CPU. WebGPU traces separate compute, copies and fallback. Raw differences trigger a CPU control using the same binary and threads with graph optimizations disabled. The driver reports strict mismatches with a nonzero exit after finishing the sweep. |
 | Measurement | Separate `--passes verify timing memory allocations heap`. Use `--resume` to reuse matching measurements. Verification always reruns. |
 
-The runtime harness needs NumPy, OpenCV, Python ONNX Runtime and Rust. The Windows heap pass needs the x64 MSVC AddressSanitizer component. The Rust benchmark uses ONNX Runtime 1.31.0 for every baseline and control. The Python package supplies host metadata.
+The runtime harness needs NumPy, OpenCV, Python ONNX Runtime and Rust. Plotting also needs Matplotlib. The Windows heap pass needs the x64 MSVC AddressSanitizer component. The Rust benchmark uses ONNX Runtime 1.31.0 for every baseline and control. The Python package supplies host metadata.

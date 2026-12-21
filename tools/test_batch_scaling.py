@@ -45,6 +45,19 @@ class BatchScalingTests(unittest.TestCase):
             self.assertEqual("4.00× †" in labels, (device, batch) == ("cpu", 4))
             self.assertEqual("1.00× ‡ †" in labels, (device, batch) == ("wgpu", 2))
 
+    def test_catalog_names_the_api_and_has_no_unrelated_text_note(self):
+        from matplotlib.figure import Figure
+
+        model = {"model": "detect", "host": {"ort_webgpu": "Vulkan"}}
+        pairs = [(d, b, {rt: {"samples_per_second": 10, "backend": "WebGPU"}
+                         for rt in ("ort", "steelix")})
+                 for d in ("CPU", "GPU") for b in (1, 4, 8)]
+        with patch.object(Figure, "savefig", autospec=True) as save:
+            suite_chart([(model, pairs)], {"detect": ("Detection", "")}, "WGPU (Vulkan HAL)", None)
+        fig = save.call_args.args[0]
+        self.assertIn("WebGPU (Vulkan)", fig.axes[1].get_title(loc="left"))
+        self.assertFalse(any("embeddings" in t.get_text() for t in fig.texts))
+
     def test_batch_four_and_eight_use_each_runtimes_own_baseline(self):
         from matplotlib.figure import Figure
 

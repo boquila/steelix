@@ -172,6 +172,7 @@ def audit(data, names=MODELS, batches=BATCHES, passes=PASSES):
         if side == "steelix-vulkan":
             if not adapter.endswith((" (Vulkan)", " (Vulkan HAL)")):
                 raise ValueError(f"Unknown WGPU backend {adapter}")
+            same("Steelix execution path", adapter)
             adapter = adapter.rsplit(" (", 1)[0]
         if not adapter or (device == "cpu") != (adapter == "CPU"):
             raise ValueError(f"Unexpected device {adapter}")
@@ -241,7 +242,7 @@ def quality(group):
 
     def unstable(o):
         return ("max_score_error" in o and o["max_score_error"] <= 1e-4 and not decision_changes(o)
-                and not o["threshold_crossings"] and o["outside_rows"] > o["rows_outside_above_0.001"])
+                and not o["threshold_crossings"] and o["outside_rows"] > 0 and not o["rows_outside_above_0.001"])
 
     if all("missing_above_0_001" in o and o["outside_rows"] == o["rows_outside_above_0.001"]
            and o["outside_rows"] > 0 and not o["threshold_crossings"] for o in outside):

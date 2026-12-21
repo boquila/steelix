@@ -89,7 +89,8 @@ def suite_chart(results, models, api, path):
     ):
         for batch, case in zip((4, 8), group, strict=True):
             rows.append(replace(case, model=f"{case.model}   ·   B{batch}"))
-    _chart({None: rows}, api, path)
+    _chart({None: rows}, api, path, graphics=results[0][0].get("host", {}).get("ort_webgpu"),
+           embeddings=any(m["model"] == "embeddinggemma-300m" for m, _ in results))
 
 
 def hub_chart(records, batches, api, path, *, label=str):
@@ -97,10 +98,11 @@ def hub_chart(records, batches, api, path, *, label=str):
         b: [replace(r, model=label(r.model)) for r in hub_scaling(records, b)]
         for b in batches
     }
-    _chart(groups, api, path)
+    host = next(iter(records.values())).get("host", {})
+    _chart(groups, api, path, graphics=host.get("ort_webgpu"))
 
 
-def _chart(groups, api, path):
+def _chart(groups, api, path, *, graphics=None, embeddings=False):
     from matplotlib import pyplot as plt
     from matplotlib.patches import Patch
     from matplotlib.ticker import MaxNLocator, MultipleLocator, StrMethodFormatter
@@ -160,7 +162,8 @@ def _chart(groups, api, path):
     )
     largest = 1
     for ax, (device, batch, rows) in zip(axes, columns, strict=True):
-        heading = "CPU" if device == "cpu" else f"{api} vs WebGPU"
+        baseline = f"WebGPU ({graphics})" if graphics else "WebGPU"
+        heading = "CPU" if device == "cpu" else f"{api} vs {baseline}"
         if study:
             if ax in (axes[0], axes[len(groups)]):
                 fig.text(
@@ -231,7 +234,7 @@ def _chart(groups, api, path):
             if any(r.hybrid for r in all_rows)
             else ""
         )
-        + ("" if study else "Steelix reads token embeddings on CPU.   ·   ")
+        + ("Steelix reads token embeddings on CPU.   ·   " if embeddings else "")
         + "Compare absolute speed separately."
         + (
             "   ·   † One call per sample."

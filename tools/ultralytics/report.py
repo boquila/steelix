@@ -1,0 +1,179 @@
+"""Audit, summarize and plot the full matched Vulkan and CPU catalog."""
+
+import argparse
+from collections import Counter
+import gzip
+import json
+from pathlib import Path
+
+if __package__:
+    from . import figures, records, summary
+    from .prepare import CACHE, IMAGES, REPO, REVISION
+else:
+    import figures
+    import records
+    import summary
+    from prepare import CACHE, IMAGES, REPO, REVISION
+
+DOCS = REPO / "docs"
+DATA = DOCS / "ultralytics.json.gz"
+
+
+def study(archive, hub):
+    cases = records.audit(archive)
+    labels, results = summary.groups(archive, cases)
+    specs = {e["case"]["model"]: e["case"] for e in archive["rows"] if e["case"]["batch"] == 1}
+    records.validate_app(archive["app"], specs, results[0][0]["host"]["steelix_gpu"])
+    comparison = summary.cross_study(results, archive, hub)
+    return results, labels, comparison, cases
+
+
+def exceptions(results, cases):
+    for model, device, b, field, winner in summary.scores(results):
+        if winner not in ("steelix", "zero tie"):
+            label = "CPU" if device == "CPU" else "WGPU vs WebGPU (Vulkan)"
+            yield f"{model} · {label} · batch {b} · {field} · {winner}"
+    for (model, b, backend), group in sorted(cases.items()):
+        status = records.quality(group)
+        if status not in ("within tolerance", "control confirms low scores"):
+            yield f"{model} · {backend} · batch {b} · {status}"
+
+
+def plot(name, label):
+    path = f"assets/ultralytics-{name}.png"
+    return f"[![{label}]({path})]({path})"
+
+
+def document(results, cases):
+    scores = list(summary.scores(results))
+    rates = Counter(o for *_, key, o in scores if key == "samples_per_second")
+    total = sum(rates.values())
+    wins = rates["steelix"]
+    headline = ("Steelix processed more inputs per second in every test." if wins == total
+                else f"Steelix led throughput in {wins} of {total} comparisons.")
+    issues = [side for (_, _, side), g in cases.items() if records.quality(g) not in
+              ("within tolerance", "control confirms low scores")]
+    quality = ("Some raw outputs differ. [See the checks](#output-checks)." if issues else
+               "The raw checks passed, including confirmed low-score differences.")
+    n_app = len(IMAGES) * len(records.BATCHES) * 2
+    tasks = "\n".join(f"| {name} | [Throughput](assets/ultralytics-{key}.png) | "
+                      f"[Median, p95 and p99](assets/ultralytics-{key}-tails.png) |"
+                      for key, name in summary.TASKS.items())
+    return f"""# Ultralytics · Switching ONNX runtimes
+
+**{headline}** {quality}
+
+{len(results)} models · Both runtimes process the full batch in one call · 100 timed calls per setting
+
+{plot("overview", "Inputs per second, warm latency and gain at batches 1, 4 and 8")}
+
+A batch is one call with several inputs. Compare bars within the same group and backend. Each model gets equal weight.
+
+[Find a model](#find-a-model) · [All metrics](#all-metrics) · [Exact values and exceptions](ultralytics.csv) · [Raw trials and output checks](ultralytics.json.gz) · [Reproduce](../tools/ultralytics/README.md)
+
+## Two case studies
+
+{plot("studies", "Ultralytics and BoquilaHub throughput by batch strategy")}
+
+Both studies use the same hardware, executables and Vulkan library. Compare gains within each group. The models and timing windows differ.
+
+| Group | Larger batches |
+| --- | --- |
+| Ultralytics | One call on both runtimes |
+| [BoquilaHub](hub.md) · joint | Both runtimes process the full batch together |
+| BoquilaHub · ORT serial | ONNX Runtime processes inputs one at a time for at least one setting |
+
+Each trial times 20 calls after 3 warm-ups for Ultralytics and 5 calls after 2 warm-ups for BoquilaHub.
+
+## Startup and slower calls
+
+**First result** includes loading. **Warm** is the median after startup. Fresh processes share a shader cache directory. The output checks run first.
+
+{plot("load", "Model load, first result and warm result in milliseconds")}
+
+For each model, **p95** and **p99** cover 95 and 99 of 100 timed calls. Each bar combines the models in a task using the geometric mean.
+
+{plot("latency", "Mean, median, p95 and p99 latency per batch")}
+
+## Find a model
+
+| Task | Inputs per second | Milliseconds per batch |
+| --- | --- | --- |
+{tasks}
+
+## All metrics
+
+{plot("metrics", "Steelix and ONNX Runtime wins, ties and missing results per metric")}
+
+**Scaling** compares each runtime with its own batch 1. A runtime can scale better and still process fewer inputs per second.
+
+{plot("batching", "Throughput at batches 4 and 8 relative to batch 1")}
+
+{plot("memory", "Peak RAM and dedicated VRAM in MiB")}
+
+{plot("allocations", "Rust and Windows heap requests and bytes per call")}
+
+The Rust allocator and AddressSanitizer (ASan) observe overlapping requests. Do not add them. The CSV separates ONNX Runtime’s memory pool.
+
+## Output checks
+
+{plot("accuracy", "Raw output checks against ONNX Runtime CPU")}
+
+**Image API** · All {n_app} decoded checks across {len(IMAGES)} models met the [application tolerances](../tools/ultralytics/compare.py). The [adapter](../tools/ultralytics/steelix.patch) and [original application](https://github.com/ultralytics/inference/tree/{REVISION}) used the same photos. This check is separate from runtime timing.
+
+<details>
+<summary>How to read the differences</summary>
+
+| Check | Meaning |
+| --- | --- |
+| Within tolerance | All outputs agree within absolute and relative tolerances of 0.0001. Task decisions match. |
+| Low scores | Detections scoring at least 0.001 match. Small differences below the cutoff also occurred in the CPU control with optimizations disabled. |
+| Reordered | The same detections appeared in a different order. The raw comparison still records a mismatch. |
+| Raw difference | Values exceeded tolerance, including mixed reordering and score differences. |
+| Prediction Δ | A decision changed, or a detection at or above 0.001 had a field outside tolerance after matching. Even a single changed pixel counts. |
+
+The [CSV](ultralytics.csv) includes score cutoffs, changed decisions, similarity of tracking features and WebGPU node counts. The [archive](ultralytics.json.gz) keeps per-output checks, controls and image API errors.
+
+</details>
+
+<details>
+<summary>Hardware, inputs and timing</summary>
+
+- Windows · {results[0][0]["host"]["cpu"]} · {results[0][0]["host"]["steelix_gpu"]}. Both CPU runners use eight threads.
+- The same standalone FP32 graph and input bytes go to both runtimes. The [catalog](../tools/ultralytics/models.sha256) covers the pinned Ultralytics release. Image models use fixed batches. Tracking and text helpers use their original dynamic graphs.
+- Steelix WGPU and native ONNX Runtime WebGPU both use Vulkan. A separate trace identifies operations WebGPU assigned to CPU. The stock Windows package uses Direct3D 12. [Vulkan build](../tools/ultralytics/README.md#match-the-graphics-api)
+- Five fresh processes per setting alternate runtime order. Each warms up three times before twenty timed calls. Throughput divides all timed inputs by elapsed time. Each summary metric uses the median of its five trial values. Tail percentiles pool all 100 calls. Task plots use geometric means for rates and times and arithmetic means for memory and allocations.
+- Timing includes host transfers and reading outputs. Loading, image preparation, drawing and profiling are separate. Peak memory includes startup. Separate ten-call passes measure memory, Rust allocations and the Windows heap.
+
+</details>
+"""
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--collect", type=Path, help="directory with the complete benchmark sweep")
+    parser.add_argument("--app", type=Path, default=CACHE / "app-fixed.jsonl")
+    parser.add_argument("--gate", action="store_true", help="report all exceptions without rendering")
+    args = parser.parse_args()
+    data = (records.collect(args.collect, args.app) if args.collect
+            else json.loads(gzip.decompress(DATA.read_bytes())))
+    hub = json.loads((DOCS / "hub-results.json").read_bytes())
+    results, labels, comparison, cases = study(data, hub)
+    if args.gate:
+        failures = list(exceptions(results, cases))
+        for failure in failures:
+            print(failure)
+        print(f"{len(failures)} exceptions")
+        return int(bool(failures))
+    figures.render(results, labels, comparison, cases, DOCS / "assets")
+    csv = summary.csv_text(summary.csv_rows(results, cases))
+    (DOCS / "ultralytics.csv").write_text(csv, encoding="utf-8", newline="\n")
+    (DOCS / "ultralytics.md").write_text(document(results, cases), encoding="utf-8", newline="\n")
+    if args.collect:
+        source = json.dumps(data, allow_nan=False, separators=(",", ":")).encode()
+        DATA.write_bytes(gzip.compress(source, mtime=0))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

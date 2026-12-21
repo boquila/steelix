@@ -107,9 +107,14 @@ def overview(parts):
 
 def csv_rows(results, cases):
     """Pair every summary with its raw quality and resource checks."""
+    leads = defaultdict(lambda: defaultdict(list))
+    for model, device, b, field, winner in scores(results):
+        leads[model, device, b][winner].append(field)
     for info, entries in results:
         name = info["model"]
+        first = {d: pair for d, b, pair in entries if b == 1}
         for backend, b, runtimes in entries:
+            outcome = leads[name, backend, b]
             dev = "cpu" if backend == "CPU" else "vulkan"
             for rt, r in runtimes.items():
                 group = cases[name, b, f"{rt}-{dev}"]
@@ -122,6 +127,11 @@ def csv_rows(results, cases):
                     "height": info["size"][0], "width": info["size"][1],
                     "runtime": rt, "backend": r["backend"], "api": dev, "accuracy": quality(group),
                     "inputs_per_second": r["samples_per_second"],
+                    "rate_vs_batch_1": r["samples_per_second"] / first[backend][rt]["samples_per_second"],
+                    "throughput_leader": next(k for k, v in outcome.items() if "samples_per_second" in v),
+                    **{label: " ".join(outcome[key]) for label, key in (
+                        ("ort_leads", "ort"), ("nonzero_ties", "tie"), ("zero_ties", "zero tie"),
+                        ("missing_metrics", "missing"))},
                     "lowest_rate": min(r["range"]), "highest_rate": max(r["range"]),
                     **{k: val for k, val in r.items() if k.endswith("_ms")},
                     "peak_ram_mib": r["ram"], "peak_vram_mib": r["vram"], **r["alloc"],
@@ -165,9 +175,30 @@ def scores(results):
             yield model, device, b, "batch_scaling", outcome(*ratios, higher=True)
 
 
+def split_hub(hub):
+    """Refuse to silently drop an error or give a serial run a joint label."""
+    split = {"joint": [], "serial": []}
+    for model, record in hub.items():
+        native = True
+        for rt in ("ort", "steelix"):
+            for device in ("cpu", "wgpu"):
+                for b in BATCHES:
+                    key = f"{rt}-{device}-{b}"
+                    row = record.get(key, {})
+                    if "error" in row or not row.get("trials"):
+                        raise ValueError(f"Missing paired BoquilaHub measurements for {model} {key}")
+                    if row["execution_batch"] != b:
+                        if rt != "ort":
+                            raise ValueError(f"Unexpected serial Steelix measurement for {model} {key}")
+                        native = False
+        split["joint" if native else "serial"].append(record)
+    return split
+
+
 def cross_study(results, archive, hub):
     """Show the effect of serial fallback instead of conflating it with joint batches."""
     validate_coverage(hub, [f"{name}.onnx" for name in HUB])
+    split = split_hub(hub)
     first = next(iter(hub.values()))
     host = dict(archive["host"])
     host["ort_webgpu"] = "Vulkan"
@@ -182,12 +213,7 @@ def cross_study(results, archive, hub):
                 or device == "vulkan" and rt == "ort" and r["device"] != first["ort-wgpu-1"]["device"]):
             raise ValueError("Adapter or binary changed between studies")
 
-    split = {"joint": [], "serial": []}
-    for item in hub.values():
-        native = all(item[f"ort-{dev}-{b}"]["execution_batch"] == b
-                     for dev in ("cpu", "wgpu") for b in BATCHES)
-        split["joint" if native else "serial"].append(item)
-    series = {"ultra": results, "joint": split["joint"], "serial": split["serial"]}
+    series = {"ultra": results, **split}
     labels = {
         "ultra": ("Ultralytics", f"{len(results)} · joint batches"),
         "joint": ("BoquilaHub", f"{len(split['joint'])} · joint batches"),
@@ -195,6 +221,9 @@ def cross_study(results, archive, hub):
     }
     output = []
     for key, items in series.items():
+        if not items:
+            del labels[key]
+            continue
         values = []
         for device, backend in (("CPU", "cpu"), ("GPU", "wgpu")):
             for b in BATCHES:
