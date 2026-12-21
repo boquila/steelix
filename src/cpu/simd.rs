@@ -2,6 +2,7 @@
 //! channel vectors live across the whole reduction. Skip im2col.
 #[cfg(test)]
 mod bfloat_tests;
+pub(super) mod pool;
 pub(super) mod projection;
 pub(super) mod resize;
 pub(super) mod stem;
@@ -1118,6 +1119,96 @@ pub(super) fn normalize(
         })
 }
 
+// Accumulate the same 8x32 pointwise tile for both output layouts.
+#[inline]
+#[target_feature(enable = "avx512f")]
+unsafe fn pointwise(
+    input: &[&[f32]],
+    first: usize,
+    width: usize,
+    weights: *const f32,
+    bias: [__m512; 2],
+) -> [[__m512; 2]; 8] {
+    let mut acc = [bias; 8];
+    // SAFETY: the caller supplies eight complete input pixels in each
+    // fragment and a full packed 32-column panel for all channels.
+    unsafe {
+        for (s, x) in input.iter().enumerate() {
+            let xp = x.as_ptr().add(first * width);
+            let wp = weights.add(s * width * 32);
+            for k in 0..width {
+                let lo = _mm512_loadu_ps(wp.add(k * 32));
+                let hi = _mm512_loadu_ps(wp.add(k * 32 + 16));
+                for (p, a) in acc.iter_mut().enumerate() {
+                    let v = _mm512_set1_ps(*xp.add(p * width + k));
+                    a[0] = _mm512_fmadd_ps(v, lo, a[0]);
+                    a[1] = _mm512_fmadd_ps(v, hi, a[1]);
+                }
+            }
+        }
+    }
+    acc
+}
+
+// Keep only sixteen pixels in flight. Two consecutive 8x32 products
+// become two 16x16 transposes instead of a full NHWC intermediate.
+#[target_feature(enable = "avx512f")]
+pub(super) fn channels_first(c: Conv, x: &[f32], weights: &[f32], bias: &[f32], dst: &mut [f32]) {
+    const SLAB: usize = 256;
+    let [batch, h, w, n] = c.output;
+    let depth = c.input[3];
+    let pixels = h.checked_mul(w).unwrap();
+    let rows = batch.checked_mul(pixels).unwrap();
+    assert!(pixels > 0 && pixels.is_multiple_of(16) && n >= 32 && n.is_multiple_of(16));
+    assert!(depth > 0 && x.len() >= rows.checked_mul(depth).unwrap() && bias.len() >= n);
+    assert_eq!(dst.len(), rows.checked_mul(n).unwrap());
+    assert!(
+        weights.len()
+            >= n.checked_next_multiple_of(32)
+                .unwrap()
+                .checked_mul(depth)
+                .unwrap()
+    );
+    let slabs = pixels.div_ceil(SLAB);
+    let panels = n.div_ceil(32);
+    let out = Output(dst.as_mut_ptr());
+    (0..batch * panels * slabs)
+        .into_par_iter()
+        .for_each(|task| {
+            let b = task / slabs / panels;
+            let j = task / slabs % panels * 32;
+            let start = task % slabs * SLAB;
+            let end = (start + SLAB).min(pixels);
+            let blocks = (n - j).min(32) / 16;
+            // SAFETY: tasks partition each sample into disjoint channel panels
+            // and whole 16-pixel groups. Only the weights have a padded tail.
+            unsafe {
+                let panel = weights.as_ptr().add(j * depth);
+                let mut initial = [_mm512_setzero_ps(); 2];
+                for (v, a) in initial.iter_mut().take(blocks).enumerate() {
+                    *a = _mm512_loadu_ps(bias.as_ptr().add(j + v * 16));
+                }
+                for p in (start..end).step_by(16) {
+                    let mut tile = [[_mm512_setzero_ps(); 16]; 2];
+                    for base in [0, 8] {
+                        let acc = pointwise(&[x], b * pixels + p + base, depth, panel, initial);
+                        for (r, values) in acc.iter().enumerate() {
+                            tile[0][base + r] = finish(values[0], c.activation);
+                            tile[1][base + r] = finish(values[1], c.activation);
+                        }
+                    }
+                    for (v, group) in tile.iter_mut().take(blocks).enumerate() {
+                        heads::transpose16(group);
+                        for (r, &values) in group.iter().enumerate() {
+                            let offset = (b * n + j + v * 16 + r) * pixels + p;
+                            _mm512_storeu_ps(out.ptr().add(offset), values);
+                        }
+                    }
+                }
+            }
+        });
+}
+
 // 1x1 matrix product over one or more adjacent channel fragments.
 #[target_feature(enable = "avx512f")]
 pub(super) fn joined(c: Conv, input: &[&[f32]], weights: &[f32], bias: &[f32], dst: &mut [f32]) {
@@ -1143,20 +1234,8 @@ pub(super) fn joined(c: Conv, input: &[&[f32]], weights: &[f32], bias: &[f32], d
             unsafe {
                 for j in (0..oc).step_by(32) {
                     let b = bias.as_ptr().add(j);
-                    let mut acc = [[_mm512_loadu_ps(b), _mm512_loadu_ps(b.add(16))]; 8];
-                    for (s, x) in input.iter().enumerate() {
-                        let xp = x.as_ptr().add(i * 8 * width);
-                        let wp = weights.as_ptr().add(j * ic + s * width * 32);
-                        for k in 0..width {
-                            let lo = _mm512_loadu_ps(wp.add(k * 32));
-                            let hi = _mm512_loadu_ps(wp.add(k * 32 + 16));
-                            for (p, a) in acc.iter_mut().enumerate() {
-                                let v = _mm512_set1_ps(*xp.add(p * width + k));
-                                a[0] = _mm512_fmadd_ps(v, lo, a[0]);
-                                a[1] = _mm512_fmadd_ps(v, hi, a[1]);
-                            }
-                        }
-                    }
+                    let initial = [_mm512_loadu_ps(b), _mm512_loadu_ps(b.add(16))];
+                    let acc = pointwise(input, i * 8, width, weights.as_ptr().add(j * ic), initial);
                     for (r, vals) in acc.iter().enumerate() {
                         let ptr = out.as_mut_ptr().add(r * oc + j);
                         _mm512_storeu_ps(ptr, finish(vals[0], c.activation));

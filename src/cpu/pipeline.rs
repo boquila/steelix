@@ -166,11 +166,16 @@ fn independent(s: &Step, kernel: Kernel, slots: &[Slot], batch: usize) -> bool {
                         .chain(3..s.src.len())
                         .all(|i| !constant(i) && size(i) == len(c.input) / pieces);
             }
+            #[cfg(target_arch = "x86_64")]
+            let generic = generic || matches!(kernel, Kernel::ChannelsFirst);
             generic
                 && size(0) == len(c.input)
                 && (s.src.len() == 3 || s.src.len() == 4 && !constant(3) && size(3) == s.len)
         }
         Op::MaxPool { input, output, .. } => {
+            // Pool channel offsets are local to a pixel and independent of the batch.
+            #[cfg(target_arch = "x86_64")]
+            let generic = generic || matches!(kernel, Kernel::Pool(_));
             generic
                 && !constant(0)
                 && input[0] == batch

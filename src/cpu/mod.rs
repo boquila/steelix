@@ -53,11 +53,15 @@ enum Kernel {
     #[cfg(target_arch = "x86_64")]
     Subpixel(usize),
     #[cfg(target_arch = "x86_64")]
+    ChannelsFirst,
+    #[cfg(target_arch = "x86_64")]
     Vectorized,
     #[cfg(target_arch = "x86_64")]
     Rotated(heads::Layout),
     #[cfg(target_arch = "x86_64")]
     Interleaved(usize),
+    #[cfg(target_arch = "x86_64")]
+    Pool(usize),
     #[cfg(target_arch = "x86_64")]
     Window {
         groups: usize,
@@ -547,6 +551,12 @@ impl Executable for Runner {
                     // SAFETY: only AVX-512 hosts select these kernels at load time.
                     unsafe {
                         match s.op {
+                            Op::MaxPool { .. } => {
+                                let Kernel::Pool(from) = _kernel else {
+                                    unreachable!()
+                                };
+                                simd::pool::run(&s.op, from, src(0), dst);
+                            }
                             Op::Attention64 {
                                 tokens,
                                 queries,
@@ -606,6 +616,8 @@ impl Executable for Runner {
                                     simd::joined(c, &parts[..s.src.len() - 2], src(1), src(2), dst)
                                 } else if let Kernel::Subpixel(rows) = _kernel {
                                     simd::subpixel(c, rows, src(0), src(1), src(2), dst);
+                                } else if matches!(_kernel, Kernel::ChannelsFirst) {
+                                    simd::channels_first(c, src(0), src(1), src(2), dst);
                                 } else if matches!(_kernel, Kernel::Winograd) {
                                     simd::winograd::run(
                                         c,
@@ -926,7 +938,12 @@ pub(crate) fn execute<'a>(op: &Op, src: impl Fn(usize) -> &'a [f32], dst: &mut [
                         {
                             let k = ((i / oh * h + y) * w + u) * c;
                             for (v, &t) in p.iter_mut().zip(&x[k..k + c]) {
-                                *v = if average { *v + t } else { v.max(t) }
+                                // Match the vector kernel on equal zeros and NaNs.
+                                if average {
+                                    *v += t;
+                                } else if t > *v {
+                                    *v = t;
+                                }
                             }
                         }
                     }

@@ -7,6 +7,36 @@ pub(super) fn fuse(plan: &mut Plan) -> Vec<Kernel> {
     let mut remaining = std::mem::take(&mut plan.steps).into_iter();
     while let Some(mut step) = remaining.next() {
         let mut kernel = Kernel::Generic;
+        // The layout conversion may be scheduled after unrelated branches.
+        // Match only the exact, private NHWC value before assigning storage.
+        #[cfg(target_arch = "x86_64")]
+        if let Op::Permute { shape, strides } = &step.op
+            && let &[b, n, h, w] = shape.as_slice()
+            && strides.as_slice() == [h * w * n, 1, w * n, n]
+            && let [src] = step.src[..]
+            && uses[src] == 1
+            && n >= 32
+            && n.is_multiple_of(16)
+            && (h * w).is_multiple_of(16)
+            && is_x86_feature_detected!("avx512f")
+            && let Some(i) = plan.steps.iter().rposition(|s| s.dst == src)
+            && matches!(kernels[i], Kernel::Generic)
+            && let Op::Conv(c) = plan.steps[i].op
+            && c.output == [b, h, w, n]
+            && c.input[..3] == [b, h, w]
+            && c.kernel == [1, 1]
+            && c.stride == [1, 1]
+            && c.pad == [0, 0]
+            && simd::wide(c)
+            && let [_, weight, _] = plan.steps[i].src[..]
+            && plan.slots[weight].initial.is_some()
+            && step.len == plan.steps[i].len
+            && step.len == b * h * w * n
+        {
+            plan.steps[i].dst = step.dst;
+            kernels[i] = Kernel::ChannelsFirst;
+            continue;
+        }
         #[cfg(target_arch = "x86_64")]
         if matches!(
             step.op,
@@ -32,6 +62,33 @@ pub(super) fn fuse(plan: &mut Plan) -> Vec<Kernel> {
             plan.steps.push(conv);
             kernels.push(Kernel::Joined);
             continue;
+        }
+        #[cfg(target_arch = "x86_64")]
+        if let Op::MaxPool {
+            input: [b, _, _, c],
+            output: [batch, _, _, n],
+            ..
+        } = step.op
+            && b == batch
+            && c == n
+            && c > 0
+            && step.src.len() == 1
+            && step.src[0] != step.dst
+            && is_x86_feature_detected!("avx512f")
+        {
+            if let Some(count) = split_pool(
+                &step,
+                remaining.as_slice(),
+                uses[step.dst],
+                plan,
+                &mut kernels,
+            ) {
+                let _ = remaining.nth(count - 1);
+                continue;
+            }
+            if c.is_multiple_of(16) {
+                kernel = Kernel::Pool(0);
+            }
         }
         if uses[step.dst] == 1 {
             // The final butterfly already has the real and imaginary values.
@@ -178,6 +235,77 @@ fn unpack_heads(plan: &mut Plan, kernels: &mut Vec<Kernel>) {
     plan.steps.retain(|_| !*remove.next().unwrap());
     let mut remove = skip.into_iter();
     kernels.retain(|_| !remove.next().unwrap());
+}
+
+// Each channel is independent. Pool directly into private channel slices
+// only when these adjacent copies account for every use, including outputs.
+#[cfg(target_arch = "x86_64")]
+fn split_pool(
+    pool: &Step,
+    rest: &[Step],
+    count: usize,
+    plan: &mut Plan,
+    kernels: &mut Vec<Kernel>,
+) -> Option<usize> {
+    let Op::MaxPool {
+        output: [b, h, w, c],
+        ..
+    } = pool.op
+    else {
+        return None;
+    };
+    let pixels = b.checked_mul(h)?.checked_mul(w)?;
+    if !(1..=8).contains(&count)
+        || pixels.checked_mul(c)? != pool.len
+        || plan.slots[pool.dst].size != pool.len
+    {
+        return None;
+    }
+    let parts = rest.get(..count)?;
+    for (i, s) in parts.iter().enumerate() {
+        let Op::Copy {
+            rows,
+            width,
+            from,
+            to: 0,
+            src_pitch,
+            dst_pitch,
+        } = s.op
+        else {
+            return None;
+        };
+        if s.src != [pool.dst]
+            || rows != pixels
+            || src_pitch != c
+            || dst_pitch != width
+            || width == 0
+            || !width.is_multiple_of(16)
+            || from.checked_add(width)? > c
+            || s.len != pixels.checked_mul(width)?
+            || plan.slots[s.dst].size != s.len
+            || plan.slots[s.dst].initial.is_some()
+            || s.dst == pool.dst
+            || pool.src.contains(&s.dst)
+            || parts[..i].iter().any(|other| other.dst == s.dst)
+        {
+            return None;
+        }
+    }
+    for s in parts {
+        let Op::Copy { from, width, .. } = s.op else {
+            unreachable!()
+        };
+        let mut step = pool.clone();
+        let Op::MaxPool { output, .. } = &mut step.op else {
+            unreachable!()
+        };
+        output[3] = width;
+        step.dst = s.dst;
+        step.len = s.len;
+        plan.steps.push(step);
+        kernels.push(Kernel::Pool(from));
+    }
+    Some(count)
 }
 
 // Require two full, adjacent channel spans that exactly cover every pixel.
@@ -367,6 +495,144 @@ mod tests {
     fn observe(p: &mut Plan, id: usize) {
         p.outputs.push(id);
         p.output_shapes.push(vec![p.slots[id].size]);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn pooling_writes_private_channel_slices_and_keeps_observers() {
+        if !is_x86_feature_detected!("avx512f") {
+            return;
+        }
+        for (average, c) in [(true, 48), (false, 35)] {
+            let rows = 2 * 4 * 3;
+            let part = |dst, from, width| Step {
+                op: Op::Copy {
+                    rows,
+                    width,
+                    from,
+                    to: 0,
+                    src_pitch: c,
+                    dst_pitch: width,
+                },
+                src: vec![1],
+                dst,
+                len: rows * width,
+            };
+            let mut p = graph(
+                &[2 * 5 * 4 * c, rows * c, rows * 16, rows * 16],
+                &[],
+                vec![
+                    Step {
+                        op: Op::MaxPool {
+                            average,
+                            input: [2, 5, 4, c],
+                            output: [2, 4, 3, c],
+                            kernel: [2, 2],
+                            stride: [1, 1],
+                            pad: [0, 0],
+                        },
+                        src: vec![0],
+                        dst: 1,
+                        len: rows * c,
+                    },
+                    part(2, c - 16, 16),
+                    part(3, 0, 16),
+                ],
+            );
+            observe(&mut p, 2);
+            parity(&p);
+            let mut q = p.clone();
+            assert!(
+                matches!(fuse(&mut q).as_slice(), [Kernel::Pool(from), Kernel::Pool(0)] if *from == c - 16)
+            );
+            assert_eq!(q.steps[0].dst, 2);
+            assert_eq!(q.steps[1].src, [0]);
+            assert!(matches!(
+                q.steps[0].op,
+                Op::MaxPool {
+                    output: [2, 4, 3, 16],
+                    ..
+                }
+            ));
+            // A malformed second copy must leave the entire pool intact.
+            let mut wrong = p.clone();
+            if let Op::Copy { from, .. } = &mut wrong.steps[2].op {
+                *from = usize::MAX;
+            }
+            assert_eq!(fuse(&mut wrong).len(), 3);
+            let mut alias = p.clone();
+            alias.steps[2].dst = 2;
+            assert_eq!(fuse(&mut alias).len(), 3);
+            observe(&mut p, 1);
+            parity(&p);
+            let kernels = fuse(&mut p);
+            assert_eq!(kernels.len(), 3);
+            assert_eq!(matches!(kernels[0], Kernel::Pool(0)), c.is_multiple_of(16));
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn pooling_preserves_padded_divisors_nans_and_signed_zeros() {
+        if !is_x86_feature_detected!("avx512f") {
+            return;
+        }
+        let mut x = values(2 * 4 * 5 * 35);
+        for (i, p) in x.as_chunks_mut::<35>().0.iter_mut().enumerate() {
+            p[3] = -0.;
+            p[4] = f32::NAN;
+            p[5] = if i.is_multiple_of(3) { f32::NAN } else { -42. };
+            p[6] = f32::NEG_INFINITY;
+            p[7] = if i.is_multiple_of(2) {
+                f32::INFINITY
+            } else {
+                -1.
+            };
+            p[8] = if i.is_multiple_of(2) { -0. } else { 0. };
+            p[9] = -p[8];
+            p[34] = 1.;
+        }
+        for (kernel, stride, pad, [oh, ow]) in [
+            ([2, 2], [1, 1], [0, 0], [3, 4]),
+            ([3, 2], [2, 1], [1, 1], [2, 6]),
+            ([2, 2], [2, 2], [2, 2], [4, 4]),
+        ] {
+            for average in [true, false] {
+                let mut op = Op::MaxPool {
+                    average,
+                    input: [2, 4, 5, 35],
+                    output: [2, oh, ow, 35],
+                    kernel,
+                    stride,
+                    pad,
+                };
+                let mut full = vec![0.; 2 * oh * ow * 35];
+                execute(&op, |_| &x, &mut full);
+                let Op::MaxPool { output, .. } = &mut op else {
+                    unreachable!()
+                };
+                output[3] = 32;
+                let mut actual = vec![f32::NAN; 2 * oh * ow * 32];
+                // SAFETY: AVX-512F detected. The unaligned slice ends at the last input lane.
+                unsafe {
+                    simd::pool::run(&op, 3, &x, &mut actual);
+                }
+                for (a, b) in actual
+                    .as_chunks::<32>()
+                    .0
+                    .iter()
+                    .zip(full.as_chunks::<35>().0)
+                {
+                    for (&got, &expected) in a.iter().zip(&b[3..]) {
+                        if expected.is_nan() {
+                            assert!(got.is_nan());
+                        } else {
+                            assert_eq!(got.to_bits(), expected.to_bits());
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[cfg(target_arch = "x86_64")]
@@ -675,6 +941,80 @@ mod tests {
         observe(&mut p, 2);
         assert_eq!(fuse(&mut p.clone()).len(), 4);
         parity(&p);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn channels_first_keeps_planes_and_independent_branches() {
+        if !is_x86_feature_detected!("avx512f") {
+            return;
+        }
+        // The last tile in every sample contains just sixteen pixels.
+        // Only the packed filter is padded in the final 16-channel panel.
+        let [b, h, w, k] = [2, 17, 16, 13];
+        for (n, activation) in [
+            (32, Activation::Silu),
+            (48, Activation::Relu),
+            (80, Activation::Identity),
+        ] {
+            let c = Conv {
+                input: [b, h, w, k],
+                output: [b, h, w, n],
+                kernel: [1, 1],
+                stride: [1, 1],
+                pad: [0, 0],
+                groups: 1,
+                activation,
+            };
+            let input = b * h * w * k;
+            let len = b * h * w * n;
+            let mut p = graph(
+                &[input, k * n, n, len, input, len],
+                &[1, 2],
+                vec![
+                    Step {
+                        op: Op::Conv(c),
+                        src: vec![0, 1, 2],
+                        dst: 3,
+                        len,
+                    },
+                    Step {
+                        op: Op::Map(Map::Neg),
+                        src: vec![0],
+                        dst: 4,
+                        len: input,
+                    },
+                    Step {
+                        op: Op::Permute {
+                            shape: vec![b, n, h, w],
+                            strides: vec![h * w * n, 1, w * n, n],
+                        },
+                        src: vec![3],
+                        dst: 5,
+                        len,
+                    },
+                ],
+            );
+            observe(&mut p, 4);
+            parity(&p);
+            let mut q = p.clone();
+            assert!(matches!(
+                fuse(&mut q).as_slice(),
+                [Kernel::ChannelsFirst, Kernel::Generic]
+            ));
+            assert_eq!(q.steps[0].dst, 5);
+            let mut wrong = p.clone();
+            if let Op::Permute { strides, .. } = &mut wrong.steps[2].op {
+                strides.swap(1, 3);
+            }
+            assert_eq!(fuse(&mut wrong).len(), 3);
+            let mut residual = p.clone();
+            residual.steps[0].src.push(0);
+            assert_eq!(fuse(&mut residual).len(), 3);
+            observe(&mut p, 3);
+            parity(&p);
+            assert_eq!(fuse(&mut p).len(), 3);
+        }
     }
 
     #[test]
