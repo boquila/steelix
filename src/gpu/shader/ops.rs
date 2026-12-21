@@ -144,11 +144,10 @@ pub(super) fn body(op: &Op, count: &mut usize) -> String {
 // A workgroup owns a whole row. Every lane crosses every barrier,
 // including the ones beyond the final element of an uneven row.
 pub(super) fn row_reduction(width: usize, epsilon: Option<f32>, rows: usize, gx: usize) -> String {
-    let (init, collect, combine, center, second, output) = if let Some(eps) = epsilon {
+    let (init, collect, center, second, output) = if let Some(eps) = epsilon {
         (
             "0.0",
             "v+=a[base+j];",
-            "u+w",
             format!("scratch[0]/{width}.0"),
             "let d=a[base+j]-center;v+=d*d;",
             format!("(a[base+j]-center)*inverseSqrt(scratch[0]/{width}.0+{eps:?})*b[j]+bias[j]"),
@@ -157,12 +156,13 @@ pub(super) fn row_reduction(width: usize, epsilon: Option<f32>, rows: usize, gx:
         (
             "a[base]",
             "v=max(v,a[base+j]);",
-            "max(u,w)",
             "scratch[0]".to_string(),
             "v+=exp(a[base+j]-center);",
             "exp(a[base+j]-center)/scratch[0]".to_string(),
         )
     };
+    let first = super::reduction::fold(128, 1, "scratch", epsilon.is_none());
+    let second_fold = super::reduction::fold(128, 1, "scratch", false);
     format!("var<workgroup> scratch:array<f32,128>;
     @compute @workgroup_size(128) fn main(@builtin(workgroup_id) g:vec3<u32>,@builtin(local_invocation_index) lane:u32){{
         let row=g.x+g.y*{gx}u;
@@ -171,21 +171,13 @@ pub(super) fn row_reduction(width: usize, epsilon: Option<f32>, rows: usize, gx:
         var v={init};
         for(var j=lane;j<{width}u;j+=128u){{{collect}}}
         scratch[lane]=v;
-        workgroupBarrier();
-        for(var s=64u;s>0u;s/=2u){{
-            if(lane<s){{let u=scratch[lane];let w=scratch[lane+s];scratch[lane]={combine};}}
-            workgroupBarrier();
-        }}
+        {first}
         let center={center};
         workgroupBarrier();
         v=0.0;
         for(var j=lane;j<{width}u;j+=128u){{{second}}}
         scratch[lane]=v;
-        workgroupBarrier();
-        for(var s=64u;s>0u;s/=2u){{
-            if(lane<s){{scratch[lane]+=scratch[lane+s];}}
-            workgroupBarrier();
-        }}
+        {second_fold}
         for(var j=lane;j<{width}u;j+=128u){{dst[base+j]={output};}}
     }}")
 }

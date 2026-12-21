@@ -78,3 +78,39 @@ pub(super) fn parallel(step: &Step) -> Option<(String, [u32; 2])> {
     );
     Some((code, [(step.len / pack) as u32, 1]))
 }
+
+// Two levels of a halving reduction share one barrier. The same lane now
+// evaluates (a+c) + (b+d), keeping the order of the original floating-point
+// operations. No other lane reads the value it overwrites in this round.
+pub(in crate::gpu) fn fold(lanes: usize, packs: usize, name: &str, maximum: bool) -> String {
+    use std::fmt::Write;
+
+    debug_assert!(lanes.is_power_of_two());
+    let mut code = "workgroupBarrier();".to_owned();
+    let mut size = lanes;
+    while size > 1 {
+        let span = size.min(4);
+        let width = size / span;
+        write!(code, "if(lane<{width}u){{").unwrap();
+        for pack in 0..packs {
+            let item = |n: usize| format!("{name}[lane+{}u]", pack * lanes + n * width);
+            let join = |a: String, b: String| {
+                if maximum {
+                    format!("max({a},{b})")
+                } else {
+                    format!("({a}+{b})")
+                }
+            };
+            let pair = |i| join(item(i), item(i + span / 2));
+            let result = if span == 4 {
+                join(pair(0), pair(1))
+            } else {
+                pair(0)
+            };
+            write!(code, "{}={result};", item(0)).unwrap();
+        }
+        code.push_str("}workgroupBarrier();");
+        size = width;
+    }
+    code
+}

@@ -569,10 +569,40 @@ fn spatial_reduction_order_on_wgpu() {
 
 #[test]
 #[ignore = "requires a WGPU adapter"]
+fn paired_reductions_preserve_the_layer_norm_sum_on_wgpu() {
+    // At 2^25, adding 1 before cancellation would lose the entire mean.
+    // The original tree combines lanes 0 and 64 before adding lane 32.
+    let width = 128;
+    let mut input = vec![0.0; 2 * width];
+    let mut scale = vec![0.0; width];
+    let mut expected = vec![0.0; input.len()];
+    // Two entries of magnitude 2^25 give a standard deviation of 2^22.
+    // Read the negated mean back at a zero lane in each row.
+    scale[1] = 4_194_304.0;
+    for (offset, value) in [(0, 1.0), (width, -1.0)] {
+        input[offset] = 33_554_432.0;
+        input[offset + 32] = value;
+        input[offset + 64] = -33_554_432.0;
+        expected[offset + 1] = -value / width as f32;
+    }
+    check(
+        Op::LayerNorm {
+            width,
+            epsilon: 1e-5,
+        },
+        &[&input, &scale, &vec![0.0; width]],
+        &expected,
+    );
+}
+
+#[test]
+#[ignore = "requires a WGPU adapter"]
 fn grouped_attention_on_wgpu() {
     for (t, h, kh, w) in [
         (64, 3, 1, 256),
         (85, 4, 2, 256),
+        (128, 1, 1, 256),
+        (129, 2, 1, 256),
         (129, 4, 2, 7),
         (7, 2, 2, 12),
         (5, 2, 1, 67),

@@ -4,7 +4,7 @@ use crate::backend::*;
 mod attention32;
 mod matmul;
 mod ops;
-mod reduction;
+pub(super) mod reduction;
 mod transformer;
 #[cfg(test)]
 mod transformer_tests;

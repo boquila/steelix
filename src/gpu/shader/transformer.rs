@@ -8,6 +8,7 @@ pub(super) fn rms(width: usize, epsilon: f32, len: usize) -> (String, [u32; 2]) 
     } else {
         ("f32", width, "x*x")
     };
+    let rms_fold = super::reduction::fold(64, 1, "scratch", false);
     let code = format!(
         "
     @group(0) @binding(0) var<storage,read> a:array<{ty}>;
@@ -24,11 +25,7 @@ pub(super) fn rms(width: usize, epsilon: f32, len: usize) -> (String, [u32; 2]) 
             let x=a[base+j];sum+={square};
         }}
         scratch[lane]=sum;
-        workgroupBarrier();
-        for(var s=32u;s>0u;s/=2u){{
-            if(lane<s){{scratch[lane]+=scratch[lane+s];}}
-            workgroupBarrier();
-        }}
+        {rms_fold}
         let inv=inverseSqrt(scratch[0]/{width}.0+bitcast<f32>({}u));
         for(var j=lane;j<{cols}u;j+=64u){{
             dst[base+j]=a[base+j]*inv*scale[j];
@@ -57,14 +54,23 @@ pub(super) fn attention(
         ("f32", width, "acc")
     };
     let lanes = if tokens <= 64 { 64 } else { 128 };
-    let strips = cols.div_ceil(lanes);
+    let wide = width == 256 && tokens <= lanes;
+    // Wide queries and keys are read as vec4. Give each lane an equal
+    // share of the value row even when the workgroup has 128 lanes.
+    let (value_type, out_cols) = if wide && lanes == 128 {
+        ("vec2<f32>", width / 2)
+    } else {
+        (ty, cols)
+    };
+    let strips = out_cols.div_ceil(lanes);
     let groups = batch * tokens * heads * strips;
     let gx = groups.min(65535);
-    let wide = width == 256 && tokens <= lanes;
+
     // At most (8 + 1) * 128 floats = 4.5 KiB of workgroup storage.
     let scratch = if wide { lanes * 8 } else { lanes };
     let repeats = heads / kv_heads;
     let pitch = kv_heads * cols;
+    let value_pitch = kv_heads * out_cols;
     // Keep every key and value in its original place and visit in the
     // original order. Only equal queries with equal biases share an output.
     let (map, output, query_row, store) = if compact {
@@ -82,7 +88,7 @@ pub(super) fn attention(
             format!(
                 "let endRow=runs[2u+idx];
                 for(var i=firstRow;i<endRow;i++){{
-                    dst[(i*{heads}u+head)*{cols}u+col]=out;
+                    dst[(i*{heads}u+head)*{out_cols}u+col]=out;
                 }}"
             ),
         )
@@ -91,17 +97,17 @@ pub(super) fn attention(
             "",
             4,
             format!("let row=tile/{strips}u;"),
-            "dst[qbase+col]=out;".to_owned(),
+            format!("dst[row*{out_cols}u+col]=out;"),
         )
     };
     let mut code = format!(
         "
     @group(0) @binding(0) var<storage,read> query:array<{ty}>;
     @group(0) @binding(1) var<storage,read> key:array<{ty}>;
-    @group(0) @binding(2) var<storage,read> value:array<{ty}>;
+    @group(0) @binding(2) var<storage,read> value:array<{value_type}>;
     @group(0) @binding(3) var<storage,read> bias:array<f32>;
     {map}
-    @group(0) @binding({output}) var<storage,read_write> dst:array<{ty}>;
+    @group(0) @binding({output}) var<storage,read_write> dst:array<{value_type}>;
     var<workgroup> scratch:array<f32,{scratch}>;
     var<workgroup> weights:array<f32,{lanes}>;
     @compute @workgroup_size({lanes})
@@ -114,12 +120,13 @@ pub(super) fn attention(
         let head=row%{heads}u;
         let t=row/{heads}u%{tokens}u;
         let qbase=row*{cols}u;
-        let kv=(b*{tokens}u*{kv_heads}u+head/{repeats}u)*{cols}u;
+        let offset=b*{tokens}u*{kv_heads}u+head/{repeats}u;
+        let kv=offset*{cols}u;
         let mask=((b*{heads}u+head)*{tokens}u+t)*{tokens}u;
         let factor=bitcast<f32>({}u);
         var peak=bitcast<f32>(0xff7fffffu);
         var norm=0.0;
-        var out={ty}(0.0);
+        var out={value_type}(0.0);
         for(var start=0u;start<{tokens}u;start+={lanes}u){{
             let count=min({tokens}u-start,{lanes}u);
             var score=bitcast<f32>(0xff7fffffu);",
@@ -141,53 +148,47 @@ pub(super) fn attention(
         )
         .unwrap();
     }
-    let half = lanes / 2;
+    let unroll = if wide { 8 } else { 4 };
+    let max_fold = super::reduction::fold(lanes, 1, "scratch", true);
+    let sum_fold = super::reduction::fold(lanes, 1, "scratch", false);
     write!(
         code,
         "scratch[lane]=score;
-        workgroupBarrier();
-        for(var s={half}u;s>0u;s/=2u){{
-            if(lane<s){{scratch[lane]=max(scratch[lane],scratch[lane+s]);}}
-            workgroupBarrier();
-        }}
+        {max_fold}
         let next=max(peak,scratch[0]);
         let rescale=exp(peak-next);
         peak=next;
         let e=select(0.0,exp(score-peak),lane<count);
         workgroupBarrier();
         scratch[lane]=e;
-        workgroupBarrier();
-        for(var s={half}u;s>0u;s/=2u){{
-            if(lane<s){{scratch[lane]+=scratch[lane+s];}}
-            workgroupBarrier();
-        }}
+        {sum_fold}
         let prior=norm*rescale;
         norm=prior+scratch[0];
         let denom=select(1.0,norm,norm>0.0);
         weights[lane]=e/denom;
         workgroupBarrier();
-        if(col<{cols}u){{
+        if(col<{out_cols}u){{
             out*=prior/denom;
-            let base=kv+start*{pitch}u+col;
+            let base=offset*{out_cols}u+start*{value_pitch}u+col;
             var j=0u;
-            for(;j+4u<=count;j+=4u){{"
+            for(;j+{unroll}u<=count;j+={unroll}u){{"
     )
     .unwrap();
-    for i in 0..4 {
+    for i in 0..unroll {
         write!(
             code,
-            "out=fma({ty}(weights[j+{i}u]),value[base+(j+{i}u)*{pitch}u],out);"
+            "out=fma({value_type}(weights[j+{i}u]),value[base+(j+{i}u)*{value_pitch}u],out);"
         )
         .unwrap();
     }
     write!(
         code,
         "}}
-            for(;j<count;j++){{out=fma({ty}(weights[j]),value[base+j*{pitch}u],out);}}
+            for(;j<count;j++){{out=fma({value_type}(weights[j]),value[base+j*{value_pitch}u],out);}}
         }}
         workgroupBarrier();
     }}
-    if(col<{cols}u){{{store}}}
+    if(col<{out_cols}u){{{store}}}
     }}"
     )
     .unwrap();
@@ -220,22 +221,16 @@ fn wide_scores(code: &mut String, tokens: usize, lanes: usize, pitch: usize) {
         )
         .unwrap();
     }
+    // One lane now owns the eight partial sums of one score. Read the
+    // whole tree before any lane reuses scratch for the maximum.
     code.push_str(
         "workgroupBarrier();
-        for(var s=4u;s>0u;s/=2u){
-            if(lane%8u<s){",
-    );
-    for i in 0..8 {
-        write!(
-            code,
-            "{{let j=lane+{}u;scratch[j]+=scratch[j+s];}}",
-            i * lanes
-        )
-        .unwrap();
-    }
-    code.push_str(
-        "}workgroupBarrier();}
-        if(lane<count){score=scratch[lane*8u]*factor+bias[mask+lane];}
+        let base=lane*8u;
+        if(lane<count){
+            let x=(scratch[base]+scratch[base+4u])+(scratch[base+2u]+scratch[base+6u]);
+            let y=(scratch[base+1u]+scratch[base+5u])+(scratch[base+3u]+scratch[base+7u]);
+            score=(x+y)*factor+bias[mask+lane];
+        }
         workgroupBarrier();",
     );
 }

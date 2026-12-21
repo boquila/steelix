@@ -135,15 +135,7 @@ pub(super) fn shader(t: usize, scale: f32, len: usize) -> (String, [u32; 2]) {
 }
 
 fn reduce(code: &mut String, maximum: bool) {
-    let combine = if maximum { "max(a,b)" } else { "a+b" };
-    code.push_str("workgroupBarrier();for(var s=32u;s>0u;s/=2u){if(lane<s){");
-    for r in 0..PACKS {
-        write!(
-            code,
-            "{{let i={}u+lane;let a=partial[i];let b=partial[i+s];partial[i]={combine};}}",
-            r * 64
-        )
-        .unwrap();
-    }
-    code.push_str("}workgroupBarrier();}");
+    code.push_str(&super::shader::reduction::fold(
+        64, PACKS, "partial", maximum,
+    ));
 }
