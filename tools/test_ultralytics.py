@@ -191,6 +191,22 @@ class MeasurementPairs(unittest.TestCase):
     def audit(self):
         return self.records.audit(self.data, names=["yolo26n-cls"], batches=[1])
 
+    def test_image_api_and_benchmark_must_use_the_same_runtime(self):
+        binaries = {m: self.rows["steelix-cpu", m, 1]["case"]["binary"]
+                    for m in ("timing", "allocations", "heap")}
+        self.data["app"] = [dict(build=dict(runtime="d"*64))]
+        with self.assertRaisesRegex(ValueError, "same Steelix sources"):
+            self.audit()
+        self.data["build"] = dict(runtime="d"*64, binaries=binaries)
+        self.audit()
+        self.data["build"]["runtime"] = "b"*64
+        with self.assertRaisesRegex(ValueError, "same Steelix sources"):
+            self.audit()
+        self.data["build"]["runtime"] = "d"*64
+        binaries["timing"] = "a"*64
+        with self.assertRaisesRegex(ValueError, "Different Steelix timing build"):
+            self.audit()
+
     def test_tail_times_use_every_call(self):
         pairs = self.audit()
         key = ("yolo26n-cls", 1, "steelix-vulkan")
@@ -304,6 +320,13 @@ class MeasurementPairs(unittest.TestCase):
 
 
 class StudyPairs(unittest.TestCase):
+    def test_missing_hub_outputs_fail_the_combined_gate(self):
+        from tools.ultralytics.report import exceptions
+        failures = list(exceptions([], {}, {"example": {}}))
+        self.assertEqual(len(failures), 2)
+        self.assertIn("example (Steelix)", failures[0])
+        self.assertIn("example (ONNX Runtime)", failures[1])
+
     def test_incomplete_pairs_and_silent_serial_fallbacks_never_look_joint(self):
         from tools.ultralytics.summary import split_hub
 

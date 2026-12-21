@@ -1,6 +1,5 @@
 """Compare predictions from the unmodified Ultralytics app and the optional Steelix adapter."""
 import argparse
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -9,20 +8,15 @@ import subprocess as sp
 from tempfile import TemporaryDirectory
 
 from compare import LIMITS, compare
-from prepare import BATCHES, CACHE, FILES, HERE, IMAGES, REPO, REVISION, digest, sources, text_digest
+from prepare import BATCHES, CACHE, FILES, HERE, IMAGES, REPO, REVISION, digest, runtime_digest, sources, text_digest
 
 BACKENDS = ("cpu", "steelix-cpu", "steelix-wgpu")
 
 
 def identity(root):
     suffix = ".exe" if os.name == "nt" else ""
-    files = [REPO / "Cargo.toml", *sorted((REPO / "src").rglob("*.rs"))]
-    sources = hashlib.sha256()
-    for path in files:
-        sources.update(path.relative_to(REPO).as_posix().encode())
-        sources.update(bytes.fromhex(text_digest(path)))
     return dict(revision=REVISION, patch=text_digest(HERE / "steelix.patch"),
-                runtime=sources.hexdigest(), verifier=text_digest(HERE / "verify.rs"),
+                runtime=runtime_digest(), verifier=text_digest(HERE / "verify.rs"),
                 manifest=text_digest(HERE / "Cargo.toml.in"),
                 **{k: digest(root / "build-cpu/release" / (k + suffix)) for k in ("stock", "adapter")})
 

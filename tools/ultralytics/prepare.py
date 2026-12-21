@@ -31,6 +31,16 @@ def text_digest(path):
     return hashlib.sha256(path.read_text(encoding="utf-8").encode()).hexdigest()
 
 
+def runtime_digest():
+    """Identify the Steelix sources used by both application and timing builds."""
+    files = [REPO / "Cargo.toml", *sorted((REPO / "src").rglob("*.rs"), key=Path.as_posix)]
+    sources = hashlib.sha256()
+    for path in files:
+        sources.update(path.relative_to(REPO).as_posix().encode())
+        sources.update(bytes.fromhex(text_digest(path)))
+    return sources.hexdigest()
+
+
 def sources(root):
     path = root / "stock"
     git = ["git", "-C", str(path)]

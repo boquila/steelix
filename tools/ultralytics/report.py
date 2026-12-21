@@ -15,6 +15,8 @@ else:
     import summary
     from prepare import CACHE, IMAGES, REPO, REVISION
 
+from study_report import output_status
+
 DOCS = REPO / "docs"
 DATA = DOCS / "ultralytics.json.gz"
 
@@ -28,7 +30,16 @@ def study(archive, hub):
     return results, labels, comparison, cases
 
 
-def exceptions(results, cases):
+def hub_failures(hub):
+    for name, row in hub.items():
+        for rt, title in (("steelix", "Steelix"), ("ort", "ONNX Runtime")):
+            if output_status(name, row, rt) == "failed":
+                yield f"{name} ({title})"
+
+
+def exceptions(results, cases, hub):
+    for check in hub_failures(hub):
+        yield f"BoquilaHub · {check} · failed output check"
     for model, device, b, field, winner in summary.scores(results):
         if winner not in ("steelix", "zero tie"):
             label = "CPU" if device == "CPU" else "WGPU vs WebGPU (Vulkan)"
@@ -44,13 +55,16 @@ def plot(name, label):
     return f"[![{label}]({path})]({path})"
 
 
-def document(results, cases):
+def document(results, cases, hub):
+    failures = list(hub_failures(hub))
+    warning = ("**Failed BoquilaHub output checks** · " + ", ".join(failures) +
+               ". These timings remain in the plot.\n\n") if failures else ""
     scores = list(summary.scores(results))
     rates = Counter(o for *_, key, o in scores if key == "samples_per_second")
     total = sum(rates.values())
     wins = rates["steelix"]
-    headline = ("Steelix processed more inputs per second in every test." if wins == total
-                else f"Steelix led throughput in {wins} of {total} comparisons.")
+    headline = ("Steelix led median throughput for every model, backend and batch size." if wins == total
+                else f"Steelix led median throughput in {wins} of {total} comparisons.")
     issues = [side for (_, _, side), g in cases.items() if records.quality(g) not in
               ("within tolerance", "control confirms low scores")]
     quality = ("Some raw outputs differ. [See the checks](#output-checks)." if issues else
@@ -73,7 +87,7 @@ A batch is one call with several inputs. Compare bars within the same group and 
 
 ## Two case studies
 
-{plot("studies", "Ultralytics and BoquilaHub throughput by batch strategy")}
+{warning}{plot("studies", "Ultralytics and BoquilaHub throughput by batch strategy")}
 
 Both studies use the same hardware, executables and Vulkan library. Compare gains within each group. The models and timing windows differ.
 
@@ -87,7 +101,7 @@ Each trial times 20 calls after 3 warm-ups for Ultralytics and 5 calls after 2 w
 
 ## Startup and slower calls
 
-**First result** includes loading. **Warm** is the median after startup. Fresh processes share a shader cache directory. The output checks run first.
+**First result** includes loading. **Warm** is the median after startup. Each run starts a fresh process. Output checks prime the shared shader cache, so a first run on a new driver can take longer.
 
 {plot("load", "Model load, first result and warm result in milliseconds")}
 
@@ -140,7 +154,7 @@ The [CSV](ultralytics.csv) includes score cutoffs, changed decisions, similarity
 <summary>Hardware, inputs and timing</summary>
 
 - Windows · {results[0][0]["host"]["cpu"]} · {results[0][0]["host"]["steelix_gpu"]}. Both CPU runners use eight threads.
-- The same standalone FP32 graph and input bytes go to both runtimes. The [catalog](../tools/ultralytics/models.sha256) covers the pinned Ultralytics release. Image models use fixed batches. Tracking and text helpers use their original dynamic graphs.
+- The same standalone FP32 graph and input bytes go to both runtimes. The [catalog](../tools/ultralytics/README.md) includes every ONNX download in the pinned app and both RT-DETR exports. Image models use fixed batches. Tracking and text helpers use their released dynamic graphs.
 - Steelix WGPU and native ONNX Runtime WebGPU both use Vulkan. A separate trace identifies operations WebGPU assigned to CPU. The stock Windows package uses Direct3D 12. [Vulkan build](../tools/ultralytics/README.md#match-the-graphics-api)
 - Five fresh processes per setting alternate runtime order. Each warms up three times before twenty timed calls. Throughput divides all timed inputs by elapsed time. Each summary metric uses the median of its five trial values. Tail percentiles pool all 100 calls. Task plots use geometric means for rates and times and arithmetic means for memory and allocations.
 - Timing includes host transfers and reading outputs. Loading, image preparation, drawing and profiling are separate. Peak memory includes startup. Separate ten-call passes measure memory, Rust allocations and the Windows heap.
@@ -160,7 +174,7 @@ def main():
     hub = json.loads((DOCS / "hub-results.json").read_bytes())
     results, labels, comparison, cases = study(data, hub)
     if args.gate:
-        failures = list(exceptions(results, cases))
+        failures = list(exceptions(results, cases, hub))
         for failure in failures:
             print(failure)
         print(f"{len(failures)} exceptions")
@@ -168,7 +182,7 @@ def main():
     figures.render(results, labels, comparison, cases, DOCS / "assets")
     csv = summary.csv_text(summary.csv_rows(results, cases))
     (DOCS / "ultralytics.csv").write_text(csv, encoding="utf-8", newline="\n")
-    (DOCS / "ultralytics.md").write_text(document(results, cases), encoding="utf-8", newline="\n")
+    (DOCS / "ultralytics.md").write_text(document(results, cases, hub), encoding="utf-8", newline="\n")
     if args.collect:
         source = json.dumps(data, allow_nan=False, separators=(",", ":")).encode()
         DATA.write_bytes(gzip.compress(source, mtime=0))

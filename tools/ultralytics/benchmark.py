@@ -12,7 +12,7 @@ import time
 
 import accuracy
 from cases import prepare
-from prepare import BATCHES, CACHE, HERE, MODELS, REVISION, digest
+from prepare import BATCHES, CACHE, HERE, MODELS, REVISION, digest, runtime_digest
 from providers import summarize
 from records import PASSES, SIDES
 
@@ -28,10 +28,11 @@ sha = lru_cache(None)(digest)
 
 def binaries(root, dawn):
     """Use one build for the stock and Vulkan variants. Isolate the loader DLLs."""
+    source = runtime_digest()
     files = build()
     for kind in ("stock", "vulkan"):
         dest = root / ("raw-" + kind)
-        dest.mkdir(exist_ok=True)
+        dest.mkdir(parents=True, exist_ok=True)
         for (runtime, _), file in files.items():
             if runtime != "msvc":
                 shutil.copy2(file, dest / file.name)
@@ -40,6 +41,11 @@ def binaries(root, dawn):
         else:
             for file in (BUILD_CACHE / "release").glob("*.dll"):
                 shutil.copy2(file, dest / file.name)
+    if source != runtime_digest():
+        raise ValueError("Steelix changed during the benchmark build")
+    write(root / "steelix-build.json", dict(runtime=source, binaries={
+        mode: digest(file) for (rt, mode), file in files.items() if rt == "steelix"
+    }))
 
 
 def write(file, data):
@@ -144,6 +150,9 @@ def main():
     if file.exists() and json.loads(file.read_bytes()) != host:
         raise ValueError("Hardware, drivers or libraries changed. Use a fresh output directory.")
     write(file, host)
+    proof = args.bin / "steelix-build.json"
+    if proof.is_file():
+        write(args.output / proof.name, json.loads(proof.read_bytes()))
     args.host = digest(file)
     failures = 0
     start = time.monotonic()

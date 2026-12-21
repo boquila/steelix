@@ -47,7 +47,9 @@ def collect(root, app=None):
         if path != root / c["model"] / str(c["batch"]) / filename or "error" in row:
             raise ValueError(f"Unexpected or failed measurement {path}")
         (controls if control else records).append(row)
+    proof = root / "steelix-build.json"
     return dict(host=json.loads((root / "host.json").read_bytes()), rows=records, controls=controls,
+                build=json.loads(proof.read_bytes()) if proof.is_file() else None,
                 app=[json.loads(line) for line in app.read_text().splitlines()] if app else [])
 
 
@@ -209,6 +211,13 @@ def audit(data, names=MODELS, batches=BATCHES, passes=PASSES):
     variants = {"timing", "allocations", "heap"} & set(passes)
     if len({identities[rt, t] for rt in ("ort", "steelix") for t in variants}) != len(variants)*2:
         raise ValueError("Instrumentation builds overlap")
+    if data.get("app"):
+        build = data.get("build")
+        if not build or sha(build["runtime"]) != data["app"][0]["build"]["runtime"]:
+            raise ValueError("Image API and benchmark need the same Steelix sources. Rebuild both with --build.")
+        for mode in variants:
+            if build["binaries"].get(mode) != identities["steelix", mode]:
+                raise ValueError(f"Different Steelix {mode} build in the timed study")
     for entry in data["controls"]:
         c, r = entry["case"], entry["result"]
         n, b = key = c["model"], c["batch"]
