@@ -309,3 +309,183 @@ fn reordered_steps_keep_their_kernel_and_sample_boundaries() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn permutations_and_normalization_must_fit_complete_samples() {
+    let mut p = graph();
+    let mut s = Step {
+        op: Op::Permute {
+            shape: vec![B * 2, 64, 64],
+            strides: vec![4096, 1, 64],
+        },
+        src: vec![0],
+        dst: 4,
+        len: ROWS,
+    };
+    p.slots[s.dst].size = ROWS;
+    let accepts = |s: &Step, p: &Plan| independent(s, Kernel::Generic, &p.slots, B);
+    assert!(accepts(&s, &p));
+    // Same total size, but this valid transpose moves the batch axis.
+    s.op = Op::Permute {
+        shape: vec![B * 2, 64, 64],
+        strides: vec![1, B * 2, B * 2 * 64],
+    };
+    assert!(!accepts(&s, &p));
+    s.src.extend([1, 2]);
+    for width in [64, H * W * 2] {
+        for slot in &mut p.slots[1..3] {
+            slot.size = width;
+            slot.initial = Some(vec![1.; width]);
+        }
+        // Both divide the whole buffer. The larger one joins two images.
+        s.op = Op::LayerNorm {
+            width,
+            epsilon: 1e-5,
+        };
+        assert_eq!(accepts(&s, &p), width == 64);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+fn window_group() -> (Plan, Vec<Kernel>) {
+    // One large, private convolution activates the memory threshold.
+    // The following projection folds the batch into m. Window attention
+    // stores the per-head token count there instead.
+    let mut p = graph();
+    p.steps.truncate(1);
+    p.slots.truncate(4);
+    let mut push = |size: usize, seed: usize| {
+        let id = p.slots.len();
+        let initial = (seed != 0).then(|| {
+            (0..size)
+                .map(|i| ((i * seed + 5) % 79) as f32 / 128. - 0.25)
+                .collect()
+        });
+        p.slots.push(Slot { size, initial });
+        id
+    };
+    let [gain, bias, weights] = [push(32, 5), push(32, 7), push(192, 11)];
+    let [shift, scale, relative, mask] = [
+        push(192, 13),
+        push(1, 17),
+        push(2 * 16 * 16, 19),
+        push(32 * 16 * 16, 23),
+    ];
+    let mut add = |op, src, len| {
+        let dst = push(len, 0);
+        p.steps.push(Step { op, src, dst, len });
+        dst
+    };
+    let x = add(
+        Op::Copy {
+            rows: B,
+            width: 2048,
+            from: 0,
+            to: 0,
+            src_pitch: H * W * 64,
+            dst_pitch: 2048,
+        },
+        vec![3],
+        B * 2048,
+    );
+    let x = add(
+        Op::Permute {
+            shape: vec![2 * B, 32, 32],
+            strides: vec![1024, 1, 32],
+        },
+        vec![x],
+        B * 2048,
+    );
+    let x = add(
+        Op::LayerNorm {
+            width: 32,
+            epsilon: 1e-5,
+        },
+        vec![x, gain, bias],
+        B * 2048,
+    );
+    let x = add(
+        Op::MatMul {
+            m: B * 1024,
+            k: 2,
+            n: 96,
+        },
+        vec![x, weights],
+        B * 1024 * 96,
+    );
+    let dst = add(
+        Op::MatMul {
+            m: 16,
+            k: 16,
+            n: 32,
+        },
+        vec![x, shift, scale, relative, mask],
+        B * 1024 * 32,
+    );
+    p.outputs = vec![dst];
+    p.output_shapes = vec![vec![B, 32, 2, 16, 32]];
+    let mut kernels = vec![Kernel::Generic; 5];
+    kernels.push(Kernel::Window {
+        groups: 32,
+        heads: 2,
+    });
+    (p, kernels)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn windows_require_a_complete_cycle_of_constant_masks() {
+    let (mut p, kernels) = window_group();
+    let s = &mut p.steps[5];
+    assert!(independent(s, kernels[5], &p.slots, B));
+    // A flattened window axis spanning the batch cannot restart at zero.
+    let flat = Kernel::Window {
+        groups: 32 * B,
+        heads: 2,
+    };
+    assert!(!independent(s, flat, &p.slots, B));
+    p.slots[s.src[4]].initial = None;
+    assert!(!independent(s, kernels[5], &p.slots, B));
+    s.src.pop();
+    assert!(independent(s, kernels[5], &p.slots, B));
+    p.slots[s.src[3]].initial = None;
+    assert!(!independent(s, kernels[5], &p.slots, B));
+}
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn split_window_pipeline_matches_full_batch_after_reuse() -> Result<()> {
+    let (mut p, kernels) = window_group();
+    let whole = p.clone();
+    let layout = memory::Layout::imported(&mut p, &kernels)?;
+    assert_eq!(p.steps[0].len, H * W * 64);
+    assert!(matches!(&p.steps[2].op, Op::Permute { shape, .. } if shape[0] == 2));
+    assert!(matches!(p.steps[4].op, Op::MatMul { m: 1024, .. }));
+    assert!(matches!(p.steps[5].op, Op::MatMul { m: 16, .. }));
+    if !is_x86_feature_detected!("avx512f") {
+        return Ok(());
+    }
+    // Both runners use the window kernel. Only the second splits the
+    // batch, avoiding dependence on the unfused implementation's rounding.
+    let cpu = Cpu { threads: 2 };
+    let mut reference = cpu.build(
+        whole,
+        Entry::Copy,
+        kernels.clone(),
+        memory::Layout::default(),
+    )?;
+    let mut split = cpu.build(p, Entry::Copy, kernels, layout)?;
+    let output = || Tensor::from_array(([B, 32, 2, 16, 32], vec![f32::NAN; B * 1024 * 32]));
+    let mut a = [output()?];
+    let mut b = [output()?];
+    for seed in [11, 23] {
+        let x: Vec<_> = (0..ROWS).map(|i| (i * seed % 97) as f32 - 40.).collect();
+        reference.run(&x, &mut a)?;
+        split.run(&x, &mut b)?;
+        for (&v, &w) in a[0].as_slice().iter().zip(b[0].as_slice()) {
+            assert!(v.is_finite());
+            assert_eq!(v.to_bits(), w.to_bits());
+        }
+    }
+    Ok(())
+}

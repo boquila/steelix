@@ -85,7 +85,13 @@ impl Schedule {
                 convs += usize::from(matches!(s.op, Op::Conv(_) | Op::DepthTranspose { .. }));
                 end += 1;
             }
-            if convs >= 2
+            let worthwhile = convs >= 2;
+            #[cfg(target_arch = "x86_64")]
+            let worthwhile = worthwhile
+                || kernels[start..end]
+                    .iter()
+                    .any(|k| matches!(k, Kernel::Window { .. }));
+            if worthwhile
                 && p.steps[start..end].iter().any(|s| {
                     s.len >= MIN_ELEMENTS && spans[s.dst].0 >= start && spans[s.dst].1 < end
                 })
@@ -99,7 +105,10 @@ impl Schedule {
         }
         let mut local = vec![false; p.slots.len()];
         for group in &groups {
-            for s in &mut p.steps[group.clone()] {
+            for (s, _kernel) in p.steps[group.clone()]
+                .iter_mut()
+                .zip(&kernels[group.clone()])
+            {
                 // A private slot has the same lifetime within every part.
                 // Keep all external reads and writes live for the whole loop.
                 for &id in s.src.iter().chain([&s.dst]) {
@@ -125,6 +134,14 @@ impl Schedule {
                         output[0] = 1;
                     }
                     Op::Copy { rows, .. } => *rows /= parts,
+                    Op::Permute { shape, .. } => shape[0] /= parts,
+                    Op::LayerNorm { .. } => {}
+                    // A window stores tokens per head in m. Only an
+                    // ordinary projection folds its samples into m.
+                    #[cfg(target_arch = "x86_64")]
+                    Op::MatMul { .. } if matches!(_kernel, Kernel::Window { .. }) => {}
+                    #[cfg(target_arch = "x86_64")]
+                    Op::MatMul { m, .. } => *m /= parts,
                     Op::Binary { shape, .. } => shape[0] = 1,
                     _ => unreachable!(),
                 }
@@ -256,6 +273,86 @@ fn independent(s: &Step, kernel: Kernel, slots: &[Slot], batch: usize) -> bool {
                 && rows.is_multiple_of(batch)
                 && rows.checked_mul(*src_pitch) == Some(size(0))
                 && rows.checked_mul(*dst_pitch) == Some(s.len)
+        }
+        Op::Permute { shape, strides } => {
+            // The leading axis can contain several rows per sample.
+            // Every trailing address must stay within one such row.
+            generic
+                && s.src.len() == 1
+                && !constant(0)
+                && size(0) == s.len
+                && !shape.is_empty()
+                && shape.len() == strides.len()
+                && shape[0] > 0
+                && shape[0].is_multiple_of(batch)
+                && strides[0] == s.len / shape[0]
+                && shape.iter().try_fold(1usize, |x, &v| x.checked_mul(v)) == Some(s.len)
+                && shape[1..]
+                    .iter()
+                    .zip(&strides[1..])
+                    .try_fold(0usize, |x, (&n, &a)| {
+                        x.checked_add(n.checked_sub(1)?.checked_mul(a)?)
+                    })
+                    .is_some_and(|max| max < strides[0])
+        }
+        Op::LayerNorm { width, .. } => {
+            generic
+                && s.src.len() == 3
+                && !constant(0)
+                && size(0) == s.len
+                && *width > 0
+                && (s.len / batch).is_multiple_of(*width)
+                && constant(1)
+                && constant(2)
+                && size(1) == *width
+                && size(2) == *width
+        }
+        #[cfg(target_arch = "x86_64")]
+        Op::MatMul { m, k, n } if let Kernel::Window { groups, heads } = kernel => {
+            // The mask repeats once per group of windows. Starting that
+            // cycle at zero must select the same mask in every part.
+            (4..=5).contains(&s.src.len())
+                && !constant(0)
+                && (1..s.src.len()).all(constant)
+                && m == k
+                && *n == 32
+                && matches!(*m, 16 | 32 | 64)
+                && groups
+                    .checked_mul(heads)
+                    .and_then(|v| v.checked_mul(*m * 32))
+                    .and_then(|v| v.checked_mul(batch))
+                    == Some(s.len)
+                && s.len.checked_mul(3) == Some(size(0))
+        }
+        #[cfg(target_arch = "x86_64")]
+        Op::MatMul { m, k, n }
+            if (*m / batch) >= 1024
+                && m.is_multiple_of(batch)
+                && m.checked_mul(*n) == Some(s.len)
+                && *k > 0
+                && *n >= 32
+                && s.src.len() >= 2
+                && !constant(0)
+                && m.checked_mul(*k) == Some(size(0))
+                && constant(1)
+                && k.checked_mul(*n) == Some(size(1)) =>
+        {
+            // post::fuse checked the broadcast widths. Only split direct
+            // panels because paired panels already carry full-batch row bounds.
+            match kernel {
+                Kernel::Generic => s.src.len() == 2,
+                Kernel::Projected(post::Finish::Gelu(_), Panels::Direct) => {
+                    s.src.len() == 3 && constant(2)
+                }
+                Kernel::Projected(post::Finish::Residual(scaled), Panels::Direct) => {
+                    s.src.len() == 4 + usize::from(scaled)
+                        && constant(2)
+                        && !constant(3)
+                        && size(3) == s.len
+                        && (!scaled || constant(4))
+                }
+                _ => false,
+            }
         }
         Op::Binary { shape, a, b, .. } => {
             generic
