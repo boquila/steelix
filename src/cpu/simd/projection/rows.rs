@@ -98,83 +98,87 @@ unsafe fn retained_packed<const INPUT: bool, const OUTPUT: bool, const WORDS: us
     weights: &[f32],
     dst: &mut [f32],
 ) {
-    let active = &tiles.active;
+    // Six rows keep both weight panels and all 24 sums in registers.
+    // Use a single panel on shorter ranges to expose more parallel work.
+    // SAFETY: retained checked all spans. A second 32-column panel
+    // is present in every band only if n is divisible by 64.
+    unsafe {
+        if tiles.count >= 256 && k >= 512 && n.is_multiple_of(64) {
+            retained_tiles::<INPUT, OUTPUT, WORDS, 6, 4>(tiles, k, n, x, weights, dst);
+        } else {
+            retained_tiles::<INPUT, OUTPUT, WORDS, 8, 2>(tiles, k, n, x, weights, dst);
+        }
+    }
+}
+
+#[inline]
+#[target_feature(enable = "avx512f")]
+unsafe fn retained_tiles<
+    const INPUT: bool,
+    const OUTPUT: bool,
+    const WORDS: usize,
+    const R: usize,
+    const C: usize,
+>(
+    tiles: &RowMap,
+    k: usize,
+    n: usize,
+    x: &[f32],
+    weights: &[f32],
+    dst: &mut [f32],
+) {
+    const {
+        assert!(C == 2 || C == 4);
+    }
     let count = tiles.count;
+    let active = &tiles.active;
     let output = Output(dst.as_mut_ptr());
-    let panels = n / 32;
-    // Give workers a second strip when there are at least 16 full
-    // tiles. This shares the last few panels across more workers.
+    let bands = n / (C * 16);
+    let groups = count.div_ceil(R);
     let parts = if count >= 128 { 2 } else { 1 };
-    let groups = count.div_ceil(8);
-    assert!(groups > 0);
-    (0..panels * parts).into_par_iter().for_each(|index| {
-        let panel = index % panels;
-        let part = index / panels;
-        let first = (part * groups / parts * 8).min(count);
-        let last = ((part + 1) * groups / parts * 8).min(count);
-        let pitch = k * WORDS;
-        let w = &weights[panel * pitch..][..pitch];
-        // SAFETY: each task owns complete columns for a disjoint range
-        // of runs. A tail repeats one valid input only for unused lanes.
+    (0..bands * parts).into_par_iter().for_each(|task| {
+        let band = task % bands;
+        let part = task / bands;
+        let first = (part * groups / parts * R).min(count);
+        let last = ((part + 1) * groups / parts * R).min(count);
+        // SAFETY: Each task owns disjoint columns of runs first..last.
+        // The last expansion ends at active[last], exclusive. Compact
+        // layouts read and write only the first count rows.
         unsafe {
-            let col = output.ptr().add(panel * 32);
-            for (chunk, rows) in active[first..last].chunks(8).enumerate() {
-                let pos = first + chunk * 8;
-                let start = usize::from(rows[0]);
-                // Consecutive runs use the same microkernel as dense matrices.
-                if rows.len() == 8 && start + 7 == usize::from(rows[7]) {
-                    strip::<8, WORDS>(
-                        x.as_ptr().add((if INPUT { pos } else { start }) * k),
-                        w.as_ptr(),
-                        col.add((if OUTPUT { pos } else { start }) * n),
-                        k,
-                        n,
-                        8,
-                        0..k,
-                    );
-                    continue;
-                }
-                let input: [_; 8] = std::array::from_fn(|r| {
-                    let row = r.min(rows.len() - 1);
-                    x.as_ptr().add(
-                        (if INPUT {
-                            pos + row
-                        } else {
-                            usize::from(rows[row])
-                        }) * k,
-                    )
+            let lo = weights.as_ptr().add(band * (C / 2) * k * WORDS);
+            let col = output.ptr().add(band * C * 16);
+            let row = |i: usize| if OUTPUT { i } else { usize::from(active[i]) };
+            for pos in (first..last).step_by(R) {
+                let live = (last - pos).min(R);
+                // Only unused tail vectors repeat the final input.
+                let rows: [_; R] = std::array::from_fn(|r| {
+                    let i = pos + r.min(live - 1);
+                    x.as_ptr()
+                        .add((if INPUT { i } else { usize::from(active[i]) }) * k)
                 });
-                let mut acc = [[_mm512_setzero_ps(); 2]; 8];
+
+                let mut acc = [[_mm512_setzero_ps(); C]; R];
                 for t in 0..k {
-                    let [a, b] = load::<WORDS>(w.as_ptr().add(t * WORDS));
-                    for r in 0..8 {
-                        let f = _mm512_set1_ps(*input[r].add(t));
-                        acc[r][0] = _mm512_fmadd_ps(f, a, acc[r][0]);
-                        acc[r][1] = _mm512_fmadd_ps(f, b, acc[r][1]);
+                    let [a, b] = load::<WORDS>(lo.add(t * WORDS));
+                    let [c, d] = if C == 4 {
+                        load::<WORDS>(lo.add((k + t) * WORDS))
+                    } else {
+                        [a, b]
+                    };
+                    let w = [a, b, c, d];
+                    for (r, values) in acc.iter_mut().enumerate() {
+                        let f = _mm512_set1_ps(*rows[r].add(t));
+                        for j in 0..C {
+                            values[j] = _mm512_fmadd_ps(f, w[j], values[j]);
+                        }
                     }
                 }
-                for (r, &i) in rows.iter().enumerate() {
-                    let ptr = col.add((if OUTPUT { pos + r } else { usize::from(i) }) * n);
-                    _mm512_storeu_ps(ptr, acc[r][0]);
-                    _mm512_storeu_ps(ptr.add(16), acc[r][1]);
-                }
-            }
-            if OUTPUT {
-                return;
-            }
-            // The final sentinel of this task is the first row owned by
-            // the next task. Expand only rows before that boundary.
-            for pair in active[first..=last].windows(2) {
-                let start = usize::from(pair[0]) + 1;
-                let end = usize::from(pair[1]);
-                if start < end {
-                    let src = col.add((start - 1) * n);
-                    let lo = _mm512_loadu_ps(src);
-                    let hi = _mm512_loadu_ps(src.add(16));
-                    for row in start..end {
-                        let ptr = col.add(row * n);
-                        _mm512_storeu_ps(ptr, lo);
-                        _mm512_storeu_ps(ptr.add(16), hi);
+                for (r, values) in acc.iter().take(live).enumerate() {
+                    for i in row(pos + r)..row(pos + r + 1) {
+                        let d = col.add(i * n);
+                        for (j, &z) in values.iter().enumerate() {
+                            _mm512_storeu_ps(d.add(j * 16), z);
+                        }
                     }
                 }
             }
@@ -422,4 +426,85 @@ fn split_row_ranges_share_no_expanded_outputs() {
         retained::<true, false>(&map, [m, n, n], &packed, &down, &mut actual);
     }
     same(&actual, &expected);
+}
+
+#[test]
+fn paired_rows_cover_odd_depth_and_expand_to_the_next_worker_boundary() {
+    if !is_x86_feature_detected!("avx512f") {
+        return;
+    }
+    for n in [256, 288] {
+        check_packed_rows(n);
+    }
+}
+
+#[cfg(test)]
+fn check_packed_rows(n: usize) {
+    let [m, k] = [384usize, 515];
+    let mut x = (0..m * k)
+        .map(|i| ((i * 37 + i / 7) % 131) as f32 * 0.017 - 1.)
+        .collect::<Vec<_>>();
+    for (first, end) in [(59, 95), (160, 199), (264, 319)] {
+        for i in first + 1..end {
+            x.copy_within(first * k..(first + 1) * k, i * k);
+        }
+    }
+    let mut rows = RowMap::new(m);
+    rows.scan(m, k, &x);
+    assert_eq!(rows.count, 257);
+    for (cut, boundary) in [(60, [59, 95]), (126, [160, 199]), (192, [264, 319])] {
+        assert_eq!(&rows.active[cut - 1..=cut], &boundary);
+    }
+    let mut prefix = vec![f32::NAN; m * k];
+    for (i, &id) in rows.active[..rows.count].iter().enumerate() {
+        let src = usize::from(id) * k;
+        prefix[i * k..(i + 1) * k].copy_from_slice(&x[src..src + k]);
+    }
+    for compact in [false, true] {
+        let mut weights = (0..k * n)
+            .map(|i| {
+                let v = ((i * 19 + i / 11) % 71) as f32 * 0.013 - 0.4;
+                if compact {
+                    f32::from_bits(v.to_bits() & 0xffff0000)
+                } else {
+                    v
+                }
+            })
+            .collect::<Vec<_>>();
+        pack::projection(&mut weights, k, n, k * n);
+        assert_eq!(weights.len(), if compact { k * n / 2 } else { k * n });
+        let mut reference = vec![f32::NAN; m * n];
+        let mut actual = reference.clone();
+        let same = |a: &[f32], b: &[f32]| {
+            assert_eq!(a.len(), b.len());
+            assert!(
+                a.iter()
+                    .zip(b)
+                    .all(|(&x, &y)| x.is_finite() && x.to_bits() == y.to_bits())
+            );
+        };
+        // SAFETY: AVX-512F is detected. The maps and both physical layouts
+        // are built by the regular scanner and packer for these dimensions.
+        unsafe {
+            linear::<false>(Panels::Direct, [m, k, n], &x, &weights, &mut reference);
+            retained::<false, false>(&rows, [m, k, n], &x, &weights, &mut actual);
+            same(&actual, &reference);
+            actual.fill(f32::NAN);
+            retained::<true, false>(&rows, [m, k, n], &prefix, &weights, &mut actual);
+            same(&actual, &reference);
+            for input_packed in [false, true] {
+                actual.fill(f32::NAN);
+                if input_packed {
+                    retained::<true, true>(&rows, [m, k, n], &prefix, &weights, &mut actual);
+                } else {
+                    retained::<false, true>(&rows, [m, k, n], &x, &weights, &mut actual);
+                }
+                for (i, &id) in rows.active[..rows.count].iter().enumerate() {
+                    let start = usize::from(id) * n;
+                    same(&actual[i * n..(i + 1) * n], &reference[start..start + n]);
+                }
+                assert!(actual[rows.count * n..].iter().all(|v| v.is_nan()));
+            }
+        }
+    }
 }
