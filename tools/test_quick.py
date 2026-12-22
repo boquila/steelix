@@ -101,7 +101,7 @@ class QuickCheck(unittest.TestCase):
             self.assertEqual(run.call_count, 2)
             predict.assert_called_once_with()
 
-    def test_batch_two_selects_the_hub_study(self):
+    def test_batch_and_asset_directory_select_the_right_graph_for_shared_names(self):
         with patch.object(quick, "build"), patch.object(quick, "prepare") as prepare, \
                 patch.dict("sys.modules", onnxruntime=stub_ort()), \
                 patch.object(quick.suite, "launch") as run, patch("sys.stdout", new_callable=io.StringIO):
@@ -109,6 +109,35 @@ class QuickCheck(unittest.TestCase):
             run.return_value = dict(load_ns=100, elapsed_ns=1e9, latency_ns=[1e6] * quick.RUNS), None
             self.assertEqual(quick.main([quick.study.SPECIESNET, "--batch", "2", "--backend", "cpu"]), 0)
             self.assertEqual(prepare.call_args.args[0], "hub")
+            args = ["yolo26n-seg", "--dir", "assets", "--backend", "cpu"]
+            self.assertEqual(quick.main(args), 0)
+            self.assertEqual(prepare.call_args.args[0], "ultralytics")
+            self.assertEqual(prepare.call_args.args[-1], Path("assets").resolve())
+            with patch("sys.stderr"), self.assertRaises(SystemExit):
+                quick.main([*args, "--study", "suite"])
+
+    def test_quick_hub_inputs_are_pinned_without_reparsing_or_overwriting_models(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(quick.study, "DIRECTORY", Path(tmp)), \
+                patch.dict(quick.study.MODELS, {}):
+            models, work = Path(tmp) / "models", Path(tmp) / "work"
+            models.mkdir()
+            work.mkdir()
+            for name, dims in [("audio", [1, 8]), ("image", [1, 3, 5, 5])]:
+                path = models / f"{name}.onnx"
+                path.write_bytes(name.encode())
+                quick.study.MODELS[name] = dict(shape=dims, sha256=quick.study.digest(path))
+                case = quick.stage_hub(name, 4, work)
+                self.assertEqual(case["shape"], [4, *dims[1:]])
+                self.assertEqual(dims[0], 1)
+                self.assertEqual(case["input_sha256"], quick.study.digest(work / "input.bin"))
+                self.assertEqual((work / "model.onnx").read_bytes(), path.read_bytes())
+            with patch.object(Path, "hardlink_to", side_effect=OSError):
+                quick.stage_hub("audio", 1, work)
+            self.assertEqual((models / "image.onnx").read_bytes(), b"image")
+            self.assertEqual((work / "model.onnx").read_bytes(), b"audio")
+            (models / "audio.onnx").write_bytes(b"changed")
+            with self.assertRaisesRegex(ValueError, "study.json"):
+                quick.stage_hub("audio", 1, work)
 
     def test_static_export_reference_receives_one_whole_batch(self):
         ort = Mock(__version__="test")

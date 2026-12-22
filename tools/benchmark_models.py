@@ -56,6 +56,17 @@ def prepare(path, batch, work, photos=None):
     if spec and native is not spec["native"]:
         raise ValueError(f"{path.name} batch dimension differs from study.json")
     shape[0] = batch
+    return {
+        "model": path.stem,
+        "input_sha256": write_input(work, shape, photos),
+        "sha256": signature,
+        "shape": shape,
+        "native": native,
+        "ops": sorted({n.op_type for n in graph.node}),
+    }
+
+
+def write_input(work, shape, photos=None):
     data = np.random.default_rng(42).random(shape, dtype=np.float32)
     if len(shape) == 2:
         data = data * 2 - 1
@@ -78,14 +89,7 @@ def prepare(path, batch, work, photos=None):
         )
     data.tofile(work / "input.bin")
     (work / "input-shape.json").write_text(json.dumps(shape))
-    return {
-        "model": path.stem,
-        "input_sha256": hashlib.sha256(data.tobytes()).hexdigest(),
-        "sha256": signature,
-        "shape": shape,
-        "native": native,
-        "ops": sorted({n.op_type for n in graph.node}),
-    }
+    return hashlib.sha256(data).hexdigest()
 
 
 def detection_errors(actual, expected):

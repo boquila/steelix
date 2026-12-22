@@ -63,6 +63,18 @@ def cached_reference(path, case, run):
     return rows
 
 
+def stage_hub(name, batch, folder):
+    # The pinned shape is enough for the quick check. The full study also
+    # parses the graph to verify its batch dimension and list its operators.
+    spec = study.MODELS[name]
+    graph = folder / "model.onnx"
+    suite.link_or_copy(study.DIRECTORY / "models" / f"{name}.onnx", graph)
+    if study.digest(graph) != spec["sha256"]:
+        raise ValueError(f"{name}.onnx differs from study.json")
+    shape = [batch, *spec["shape"][1:]]
+    return dict(model=name, sha256=spec["sha256"], shape=shape, input_sha256=hub.write_input(folder, shape))
+
+
 def prepare(source, name, batch, cache, assets):
     """Reuse the full study's graph, inputs and output checks for just one batch."""
     folder = cache / str(batch)
@@ -95,7 +107,7 @@ def prepare(source, name, batch, cache, assets):
 
         case = images(assets, cache, name, batch)
     else:
-        case = hub.prepare(study.DIRECTORY / "models" / f"{name}.onnx", batch, folder)
+        case = stage_hub(name, batch, folder)
 
     def run():
         return [(k, v) for k, v, _ in hub.reference(folder, case["shape"], joint=joint)]
@@ -123,22 +135,27 @@ def main(argv=None):
         "ultralytics": (catalog.MODELS, catalog.BATCHES),
     }
     parser.add_argument("--study", choices=sources, help="default: first matching study")
-    parser.add_argument("--dir", type=Path, default=catalog.CACHE, help="Ultralytics assets")
+    parser.add_argument("--dir", type=Path, help="select Ultralytics and use this asset directory")
     args = parser.parse_args(argv)
+    if args.dir is not None:
+        if args.study and args.study != "ultralytics":
+            parser.error("--dir is only for the Ultralytics study")
+        args.study = "ultralytics"
     name, batch = args.model, args.batch
     matches = [s for s, (models, batches) in sources.items() if name in models and batch in batches]
     if not matches or (args.study and args.study not in matches):
         parser.error(f"unknown model or unsupported batch for the selected study: {name} batch {batch}")
     source = args.study or matches[0]
-    # Keep the catalog's hard-linked graphs separate from writable copies.
-    cache = CACHE / source
+    # Avoid writing through graph links, including with older tools that
+    # staged writable Hub copies directly under the study directory.
+    cache = CACHE / source / name if source == "hub" else CACHE / source
     print(f"Quick check · {source} · {name} · batch {batch} · {RUNS} calls · incremental build", flush=True)
     # Overlap Cargo and native library loading with input preparation.
     # Join both workers before timing even when using a cached CPU answer.
     with ThreadPoolExecutor(max_workers=2) as pool:
         compiled = pool.submit(build)
         provider = pool.submit(import_module, "onnxruntime")
-        verify = prepare(source, name, batch, cache, args.dir.resolve())
+        verify = prepare(source, name, batch, cache, (args.dir or catalog.CACHE).resolve())
         provider.result()
         binary = compiled.result()
     failed = False

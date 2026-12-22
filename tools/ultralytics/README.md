@@ -26,8 +26,6 @@ The study covers every ONNX model the [pinned application downloads](https://git
 
 Run the two measurements separately with the same binaries and output directory. Output differences (`DIFF`) make the first command exit with status 1. Keep them and run the second command too. Resolve any `ERROR` entries before reporting.
 
-After preparing the assets, run `python tools/quick.py yolo26n-pose --batch 8 --backend wgpu` to try a change. Cargo builds only the Steelix runner and skips the Rust ONNX Runtime dependencies. Python caches ONNX Runtime CPU answers in `target/quick` by graph, inputs, thread count and ONNX Runtime build. Published results never use this cache. Use `--study ultralytics` for names shared with the README suite.
-
 The combined report checks that both studies used the same host and executables. Keep the timing builds in place between runs.
 
 For one model, add `--models yolo26n-seg --batches 1` to the download, image API and both measurement steps. Use separate outputs to preserve the full study.
@@ -36,6 +34,20 @@ For one model, add `--models yolo26n-seg --batches 1` to the download, image API
 | --- | --- |
 | Compare the image API | `--output target/ultralytics/yolo26n-seg-app.jsonl` |
 | Both measurements | `--output target/ultralytics/yolo26n-seg-results` |
+
+## Try one change
+
+After preparing the assets, pick a graph. Add `--backend cpu` or `--backend wgpu` to check just one backend.
+
+| Model source | Run from the Steelix root |
+| --- | --- |
+| Ultralytics export | `python tools/quick.py yolo26n-seg --study ultralytics --batch 8` |
+| BoquilaHub graph | `python tools/quick.py dinov3-vitl16 --study hub` |
+| Five-model README | `python tools/quick.py yolo26n-seg` |
+
+`--dir PATH` also selects Ultralytics and uses that asset directory.
+
+Cargo builds only the incremental Steelix runner. Hub checks verify the file hash before using its saved shape. Python reuses ONNX Runtime CPU answers in `target/quick` for the same graph, inputs, thread count and ONNX Runtime build. Published runs bypass this cache.
 
 ## Try the adapter
 
@@ -66,7 +78,6 @@ The [five-model study](../../docs/performance-comparison.md) also tests the pack
 
 | Goal | Command from the repository root |
 | --- | --- |
-| Iterate on one model | `python tools/quick.py dinov3-vits16 --backend wgpu` |
 | Compare on Vulkan locally in `target/benchmark/report/` | `python tools/benchmark_performance.py --dawn-vulkan target/ultralytics/dawn/build/webgpu_dawn.dll` |
 | Publish the final README comparison on Windows | Repeat the Vulkan command with `--windows-control` |
 

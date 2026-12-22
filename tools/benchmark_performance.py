@@ -187,6 +187,15 @@ def samples(model, assets, limit=max(BATCHES)):
     return np.ascontiguousarray(pixels), names
 
 
+def link_or_copy(source, destination):
+    """Stage a read-only asset. Never write through a link left by another run."""
+    destination.unlink(missing_ok=True)
+    try:
+        destination.hardlink_to(source)
+    except OSError:
+        shutil.copyfile(source, destination)
+
+
 def stage_text(path, batches, cache):
     from text_inputs import text_inputs
 
@@ -198,11 +207,7 @@ def stage_text(path, batches, cache):
         folder.mkdir(exist_ok=True, parents=True)
         shutil.copyfile(path / "model.onnx", folder / "model.onnx")
         weights = folder / "model.onnx_data"
-        weights.unlink(missing_ok=True)
-        try:
-            weights.hardlink_to(path / weights.name)
-        except OSError:
-            shutil.copyfile(path / weights.name, weights)
+        link_or_copy(path / weights.name, weights)
         (folder / "input.bin").unlink(missing_ok=True)
         x, m = ids[:batch], mask[:batch]
         (folder / "input-shape.json").write_text(json.dumps(list(x.shape)))
