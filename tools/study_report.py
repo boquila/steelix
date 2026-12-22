@@ -1,6 +1,7 @@
 """Publish measured ONNX coverage and latency. Rendering needs only the JSON file."""
 
 import argparse
+import hashlib
 import json
 import re
 import statistics
@@ -613,7 +614,9 @@ def paired_snapshot(records, directory):
                 or any(model["host"].get(k) != v for k, v in first["host"].items())
                 or any(model["binaries"][rt + "-timing"] != binaries[rt] for rt in RUNTIMES)):
             return None
-    return dict(revision=revision, binaries=binaries)
+    # Pin the actual trials too. A new run can use the same executables.
+    encoded = json.dumps(records, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+    return dict(revision=revision, binaries=binaries, hub_sha256=hashlib.sha256(encoded).hexdigest())
 
 
 def render(records, directory):

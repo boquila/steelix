@@ -397,7 +397,11 @@ class StudyReportTests(unittest.TestCase):
                 (out / "performance-comparison.json").write_text(json.dumps(suite))
                 return paired_snapshot(self.rows, out)
 
-            self.assertEqual(snapshot()["revision"], models[0]["revision"])
+            original = snapshot()
+            self.assertEqual(original["revision"], models[0]["revision"])
+            row = next(iter(self.rows.values()))
+            with patch.dict(row["steelix-cpu-1"]["trials"][0], elapsed_ns=12345):
+                self.assertNotEqual(snapshot()["hub_sha256"], original["hub_sha256"])
             with patch.dict(models[-1], revision="a" * 40):
                 self.assertIsNone(snapshot())
             with patch.dict(models[-1]["binaries"], {"ort-timing": "f" * 64}):
