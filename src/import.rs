@@ -107,7 +107,8 @@ fn four(s: &[usize]) -> Result<[usize; 4]> {
 // can evict each other from cache before the next tap is read. Transpose
 // those filters one cache line of outputs at a time.
 fn pack_filter(weights: &[f32], ic: usize, oc: usize, taps: usize, transposed: bool) -> Vec<f32> {
-    let mut packed = vec![0.; weights.len()];
+    let mut packed = vec![0.; crate::arena::weight_capacity(weights.len())];
+    packed.truncate(weights.len());
     if transposed {
         for (src, dst) in weights
             .chunks_exact(oc * taps)

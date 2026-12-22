@@ -25,10 +25,19 @@ pub(in crate::cpu) fn eligible(c: Conv) -> bool {
         && (oh, ow) == (h, w)
         && c.pad == [1, 1]
 }
-pub(in crate::cpu) fn size(c: Conv) -> usize {
+// Small convolutions keep a few transformed groups per worker. Reserve
+// exactly what the worker schedule will touch, even for an uneven tail.
+#[inline]
+fn local_task(c: Conv, groups: usize, workers: usize) -> Option<usize> {
+    (groups >= workers * 2 && c.input[3] * c.output[3] <= 16384)
+        .then(|| (groups.min(PASS) / workers).min(4))
+}
+pub(in crate::cpu) fn size(c: Conv, threads: usize) -> usize {
     let [b, h, w, ic] = c.input;
-    let tiles = b * h.div_ceil(2) * w.div_ceil(2);
-    tiles.div_ceil(PACK).min(PASS) * PACK * 16 * ic
+    let groups = (b * h.div_ceil(2) * w.div_ceil(2)).div_ceil(PACK);
+    let workers = threads.min(PASS);
+    let blocks = local_task(c, groups, workers).map_or(groups.min(PASS), |task| task * workers);
+    blocks * PACK * 16 * ic
 }
 // G g Gᵀ, packed in panels of 32 consecutive output channels.
 pub(in crate::cpu) fn pack(c: Conv, w: &[f32]) -> Option<Vec<f32>> {
@@ -233,10 +242,8 @@ pub(in crate::cpu) unsafe fn run(
     );
     let groups = tiles.div_ceil(PACK);
     let workers = rayon::current_num_threads().min(PASS);
-    if groups >= workers * 2 && ic * oc <= 16384 {
-        let span = 4usize.min(PASS / workers);
+    if let Some(task) = local_task(c, groups, workers) {
         let chunk = groups.div_ceil(workers);
-        let task = chunk.min(span).min(groups / workers);
         // Keep each group's transform and all its output channels on
         // one worker while the transformed input is still in private cache.
         scratch[..workers * task * block]
@@ -358,7 +365,9 @@ fn batched_tail_tiles_use_their_own_input_and_weight_strips() {
         }
         let weights = pack(c, &w).unwrap();
         let mut dst = vec![f32::NAN; 162 * 64];
-        let mut scratch = vec![f32::NAN; size(c)];
+        let mut scratch = vec![f32::NAN; size(c, pool.current_num_threads())];
+        let blocks = if ic == 48 { 6 } else { 7 };
+        assert_eq!(scratch.len(), blocks * PACK * 16 * ic);
         pool.install(|| {
             // SAFETY: AVX-512 was detected and all buffers match the convolution.
             unsafe { run(c, &x, &weights, (&[0.; 64], None), &mut dst, &mut scratch) };
@@ -401,7 +410,7 @@ fn odd_edges_and_residuals_match_direct_convolution() {
     let residual = values(expected.len());
     crate::cpu::conv(c, &x, &w, &b, &mut expected);
     let mut actual = vec![0.; expected.len()];
-    let mut scratch = vec![0.; size(c)];
+    let mut scratch = vec![0.; size(c, rayon::current_num_threads())];
     let weights = pack(c, &w).unwrap();
     // SAFETY: the CPU check above enables the AVX-512 kernels.
     unsafe {
@@ -439,7 +448,7 @@ fn finite_pixels_do_not_overflow_the_input_transform() {
     let w = pack(c, &vec![0.; 9 * 48 * 64]).unwrap();
     let x = vec![f32::MAX; 7 * 7 * 48];
     let mut dst = vec![0.; 7 * 7 * 64];
-    let mut scratch = vec![0.; size(c)];
+    let mut scratch = vec![0.; size(c, rayon::current_num_threads())];
     // SAFETY: all buffers have the expected lengths and AVX-512 is available.
     unsafe {
         run(c, &x, &w, (&[3.; 64], None), &mut dst, &mut scratch);

@@ -38,7 +38,7 @@ pub(super) fn projection(
 
     // Limit temporary storage to a stripe of at most 32 MiB for large weights.
     // Reallocation would briefly require another complete matrix.
-    if weights.len() >= 16 * 1024 * 1024
+    if weights.len() >= crate::arena::LARGE_MATRIX
         && (1024..=256 * 1024).contains(&n)
         && k >= 4 * ROWS
         && k.is_multiple_of(ROWS)
@@ -98,7 +98,7 @@ pub(super) fn dense<const WIDTH: usize>(weights: &[f32], n: usize) -> (Vec<f32>,
     let panel_len = WIDTH.checked_mul(weights.len() / n).unwrap();
     let capacity = panel_len.checked_mul(n.div_ceil(WIDTH)).unwrap();
     // Align the first row so each 16-float load fits in one cache line.
-    let mut panels = Vec::<f32>::with_capacity(capacity + 15);
+    let mut panels = Vec::<f32>::with_capacity(capacity + crate::arena::WEIGHT_PADDING);
     let start = panels.as_ptr().align_offset(64);
     panels.resize(start, 0.);
     let dest = &mut panels.spare_capacity_mut()[..capacity];

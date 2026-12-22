@@ -16,7 +16,7 @@ pub struct Initializer {
 // Large projections can pack 32-column CPU panels in place. Reserve only the
 // missing columns, keeping the logical tensor length identical on every backend.
 fn initializer_capacity(dims: &[i64], len: usize) -> usize {
-    if len >= 16 * 1024 * 1024
+    if len >= crate::arena::LARGE_MATRIX
         && let &[k, n] = dims
         && let (Ok(k), Ok(n)) = (usize::try_from(k), usize::try_from(n))
         && k >= 128
@@ -90,7 +90,8 @@ impl Message for Initializer {
         }
         self.tensor.raw = Default::default();
         let mut data = buf.take(bytes);
-        let mut values = Vec::with_capacity(initializer_capacity(&self.tensor.dims, bytes / 4));
+        let capacity = initializer_capacity(&self.tensor.dims, bytes / 4);
+        let mut values = Vec::with_capacity(crate::arena::weight_capacity(capacity));
         while data.has_remaining() {
             let words = data.chunk().as_chunks::<4>().0;
             if words.is_empty() {
@@ -173,6 +174,22 @@ mod tests {
         let decoded = Initializer::decode(&wire[..]).unwrap().into_tensor();
         assert_eq!(decoded.floats, [1.]);
         assert!(decoded.raw.is_empty());
+    }
+
+    #[test]
+    fn panel_alignment_reserves_space_without_extending_the_tensor() {
+        let wire = Tensor {
+            dims: vec![32, 32],
+            dtype: 1,
+            raw: vec![0; 4096].into(),
+            ..Default::default()
+        }
+        .encode_to_vec();
+        let decoded = Initializer::decode(&wire[..]).unwrap();
+        assert_eq!(decoded.encode_to_vec(), wire);
+        let values = decoded.into_tensor().floats;
+        assert_eq!(values.len(), 1024);
+        assert!(values.capacity() >= 1024 + crate::arena::WEIGHT_PADDING);
     }
 
     #[test]

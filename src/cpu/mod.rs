@@ -458,7 +458,7 @@ impl Cpu {
                         && let Some(packed) = simd::winograd::pack(c, weights)
                     {
                         p.slots[id].initial = Some(packed);
-                        scratch = scratch.max(simd::winograd::size(c));
+                        scratch = scratch.max(simd::winograd::size(c, pool.current_num_threads()));
                         kernels[index] = Kernel::Winograd;
                         continue;
                     }
