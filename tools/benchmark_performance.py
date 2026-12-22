@@ -11,6 +11,7 @@ from pathlib import Path
 
 import heap_counts
 import webgpu_trace
+from benchmark_io import checked_outputs, valid_timing
 from study import (
     GEMMA,
     GEMMA_DIR,
@@ -389,12 +390,7 @@ def launch(
     if result.returncode:
         raise RuntimeError(f"{result.args}: {result.stderr}")
     info = json.loads(result.stdout)
-    times = info["latency_ns"]
-    if (
-        len(times) != runs
-        or any(t <= 0 for t in times)
-        or info["elapsed_ns"] < sum(times)
-    ):
+    if not valid_timing(info, runs):
         raise ValueError("Incomplete trial")
     info["cpu_fallback_allowed"] = "ORT_ALLOW_CPU_FALLBACK" in env
     if "ORT_PROFILE_PATH" in env:
@@ -408,8 +404,8 @@ def launch(
     if asan:
         counts = info["allocation_counters"]["heap"]
         # Windows can load a DLL from the executable directory before PATH.
-        counts["runtime_sha256"] = sha256(Path(counts.pop("module")).read_bytes()).hexdigest()
-        if counts["runtime_sha256"] != sha256(asan.read_bytes()).hexdigest():
+        counts["runtime_sha256"] = file_digest(Path(counts.pop("module")))
+        if counts["runtime_sha256"] != file_digest(asan):
             raise ValueError("Unexpected ASan library loaded")
         counts["collector"] = heap_counts.COLLECTOR
         heap_counts.counts(counts, runs)
@@ -446,18 +442,11 @@ def check(batch, expected, names, *, classification=False, cache=None):
 
     checks = []
     folder = (cache or CACHE) / str(batch)
-    outputs = json.loads((folder / "outputs.json").read_bytes())
-    if [name for name, _ in outputs] != names:
-        raise ValueError(f"Unexpected output order or names: {outputs}")
-    for i, reference in enumerate(expected[batch]):
-        name, shape = outputs[i]
-        if shape != list(reference.shape):
-            raise ValueError(
-                f"Incorrect shape for {name}: {shape}, expected {reference.shape}"
-            )
-        actual = np.fromfile(folder / f"out{i}.bin", dtype="<f4").reshape(shape)
-        if not np.isfinite(actual).all() or not np.isfinite(reference).all():
-            raise ValueError(f"Non-finite output for {name}")
+    references = zip(names, expected[batch], strict=True)
+    for (name, reference), actual in checked_outputs(folder, references):
+        shape = list(actual.shape)
+        if not np.isfinite(reference).all():
+            raise ValueError(f"Non-finite reference for {name}")
         errors = np.abs(actual - reference)
         bad = int((~np.isclose(actual, reference, rtol=1e-4, atol=1e-4)).sum())
         checks.append(
@@ -529,7 +518,7 @@ def measure(model, args, binaries, windows=None):
             "percentile": "nearest rank within trial, then median across trials",
         },
         "binaries": {
-            f"{k}-{m}": sha256(p.read_bytes()).hexdigest()
+            f"{k}-{m}": file_digest(p)
             for (k, m), p in binaries.items()
         },
         "checks": [],
@@ -541,7 +530,7 @@ def measure(model, args, binaries, windows=None):
                 or libraries["webgpu_dawn.dll"] == host["libraries"]["webgpu_dawn.dll"]):
             raise ValueError("The packaged and Vulkan Dawn libraries must be separate")
         for (rt, mode), exe in windows.items():
-            if rt == "ort" and sha256(exe.read_bytes()).hexdigest() != data["binaries"]["ort-" + mode]:
+            if rt == "ort" and file_digest(exe) != data["binaries"]["ort-" + mode]:
                 raise ValueError("The two WebGPU paths need identical ONNX Runtime executables")
         data["windows_webgpu"] = dict(libraries=libraries, api="D3D12", checks=[], trials=[])
     for batch in BATCHES:

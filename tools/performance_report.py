@@ -1,6 +1,5 @@
 """Render the comparison from raw records without running model inference."""
 
-import csv
 import json
 from math import ceil
 from statistics import median
@@ -9,6 +8,7 @@ import batch_scaling
 import heap_counts
 import latency_plot
 import performance_gate
+from benchmark_io import valid_timing, write_csv
 from study import SPECIESNET
 
 RUNTIMES = {"steelix": "Steelix", "ort": "ONNX Runtime"}
@@ -69,17 +69,11 @@ def percentile(values, p):
 
 
 def trial_row(record):
+    if not valid_timing(record):
+        raise ValueError("Invalid benchmark timings")
     r = record
     samples = r["latency_ns"]
     count = len(samples)
-    if (
-        not count
-        or any(type(t) is not int or t <= 0 for t in samples)
-        or type(r["elapsed_ns"]) is not int
-        or r["elapsed_ns"] < sum(samples)
-        or not 0 < r["load_ns"] <= r["load_first_ns"]
-    ):
-        raise ValueError("Invalid benchmark timings")
     row = {
         "model": r["model"],
         "device": DEVICES[r["backend"]],
@@ -765,10 +759,7 @@ def publish(data, docs):
     overview(results, assets / "performance-load-times.png", startup=True)
     latency_plot.chart(results, MODELS, assets / "performance-latency.png")
     with (docs / f"{STEM}.csv").open("w", encoding="utf-8", newline="") as file:
-        fields = dict.fromkeys(k for row in rows for k in row)
-        writer = csv.DictWriter(file, fieldnames=list(fields), lineterminator="\n")
-        writer.writeheader()
-        writer.writerows(rows)
+        write_csv(file, rows)
     (docs / f"{STEM}.json").write_text(
         json.dumps(data, indent=2) + "\n", encoding="utf-8", newline="\n"
     )

@@ -12,6 +12,7 @@ from latency_plot import bar_keys
 from matplotlib import pyplot as plt
 from matplotlib.patches import Rectangle
 from performance_report import backend_name, cpu_setup
+from benchmark_io import valid_timing
 from study import (
     BACKENDS,
     BATCHES,
@@ -158,16 +159,7 @@ def validate_coverage(records, urls):
                         or not _valid_execution(
                             row, runtime, backend, batch, item["native"]
                         )
-                        or any(
-                            len(t["latency_ns"]) != 5
-                            or any(
-                                type(v) is not int or v <= 0 for v in t["latency_ns"]
-                            )
-                            or type(t["elapsed_ns"]) is not int
-                            or t["elapsed_ns"] < sum(t["latency_ns"])
-                            or not 0 < t["load_ns"] <= t["load_first_ns"]
-                            for t in trials
-                        )
+                        or not all(valid_timing(t, runs=5) for t in trials)
                     ):
                         raise ValueError(
                             f"Incomplete or inconsistent trials for {name} {label}"

@@ -24,6 +24,7 @@ else:
 
 sys.path.insert(0, str(HERE.parent))
 import heap_counts
+from benchmark_io import read_outputs
 from benchmark_performance import CACHE as BUILD_CACHE, build, launch
 from study import THREADS, host_identity
 from webgpu_trace import summarize
@@ -127,7 +128,7 @@ def execute(args, key, binary, dest, ref):
                 trace = Path(info.pop("profile"))
                 info.update(summarize(json.loads(trace.read_bytes())))
                 trace.unlink()
-            got = accuracy.outputs(work)
+            got = dict(read_outputs(work))
             if side == "ort-cpu":
                 ref = got
             if any(x.shape[0] != batch for x in got.values()):
@@ -245,7 +246,7 @@ def main():
                     key = dict(**case, host=args.host, binary=sha(exe), threads=THREADS, optimization="disabled")
                     try:
                         _, version = launch(name, exe, batch, "cpu", "timing", 1, True, control=True, cache=args.cache)
-                        got = accuracy.outputs(args.cache / str(batch))
+                        got = dict(read_outputs(args.cache / str(batch)))
                         checks = accuracy.compare(case["task"], got, ref)
                         write(dest / "control.json", dict(case=key, result=dict(ort_build=version, outputs=checks)))
                     except (RuntimeError, ValueError, OSError) as exc:
