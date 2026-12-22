@@ -4,7 +4,7 @@
 
 All 36 models ran on Steelix CPU and WGPU (Vulkan HAL) at batches 1, 2, 4 and 8. 34/36 matched every raw value within tolerance.
 
-**Steelix raw outputs outside tolerance** · CAI UK YOLO10x, CAI UK YOLO26x. ONNX Runtime CPU matched the reference. ONNX Runtime WebGPU + CPU also exceeded tolerance. Only boxes below 0.001 differed on these detectors. Both runtimes on both backends matched all detections scoring at least 0.001 on four photos. Changing ONNX Runtime CPU graph optimizations also moved low-scoring boxes.
+**Steelix raw outputs outside tolerance** · CAI UK YOLO10x, CAI UK YOLO26x. ONNX Runtime CPU matched the reference. ONNX Runtime WebGPU/Vulkan also exceeded tolerance with CPU fallback allowed. Only boxes below 0.001 differed on these detectors. Both runtimes on both backends matched all detections scoring at least 0.001 on four photos. Changing ONNX Runtime CPU graph optimizations also moved low-scoring boxes.
 
 **[Batching](#batching)** · Steelix gained more from batching in 39/78 comparisons on variable-batch models. Steelix processed all larger batches jointly. ONNX Runtime used one call per sample for 23 fixed-size exports. It also retried OWL one sample at a time after a batch error.
 
