@@ -14,6 +14,7 @@ import numpy as np
 
 import benchmark_models as hub
 import benchmark_performance as suite
+from benchmark_io import read_outputs
 from performance_gate import valid_outputs, validate_inputs
 import study
 
@@ -128,7 +129,7 @@ def check(source, name, batch, cache, case, expected):
                            classification=name == study.SPECIESNET)
         return valid_outputs(name, batch, rows), rows
     if source == "ultralytics":
-        rows = accuracy.compare(case["task"], accuracy.outputs(folder), dict(expected))
+        rows = accuracy.compare(case["task"], dict(read_outputs(folder)), dict(expected))
         return not any(r["outside"] or accuracy.decision_changes(r) for r in rows), rows
     rows = hub.compare(folder, [(k, v, None) for k, v in expected])
     return not hub.failed({"outputs": rows}), rows

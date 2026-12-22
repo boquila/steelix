@@ -1,7 +1,6 @@
 """Audit, summarize and plot the full matched Vulkan and CPU catalog."""
 
 import argparse
-from collections import Counter
 import gzip
 import json
 from pathlib import Path
@@ -70,10 +69,10 @@ def document(results, cases, hub):
     version = next(iter(hub.values()))["ort_build"].partition("git-branch=")[2].partition(",")[0]
     warning = ("**Failed BoquilaHub output checks** · " + ", ".join(failures) +
                ". These timings remain in the plot.\n\n") if failures else ""
-    scores = list(summary.scores(results))
+    totals = summary.score_counts(results)
 
     def leaders(metric):
-        return Counter(winner for *_, key, winner in scores if key == metric)
+        return totals["CPU"][metric] + totals["GPU"][metric]
 
     rates = leaders("samples_per_second")
     total = rates.total()

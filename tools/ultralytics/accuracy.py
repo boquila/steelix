@@ -1,19 +1,5 @@
 """Compare every output in order. Keep detector rows and decoded decisions separate."""
-import json
 import numpy as np
-
-
-def outputs(folder):
-    meta = json.loads((folder / "outputs.json").read_bytes())
-    if not meta or len({name for name, _ in meta}) != len(meta):
-        raise ValueError("Missing or repeated output names")
-    result = {}
-    for i, (name, dims) in enumerate(meta):
-        values = np.fromfile(folder / f"out{i}.bin", "<f4").reshape(dims)
-        if not values.size or not np.isfinite(values).all():
-            raise ValueError(f"Empty or nonfinite output {name}")
-        result[name] = values
-    return result
 
 
 def matching(edges):

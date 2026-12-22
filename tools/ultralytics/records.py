@@ -22,6 +22,7 @@ else:
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import heap_counts
 import webgpu_trace
+from benchmark_io import valid_timing
 from performance_report import percentile, trial_row
 from study import THREADS
 
@@ -70,9 +71,7 @@ def validate_run(case, result):
     samples = result.get("latency_ns")
     if not isinstance(samples, list) or len(samples) != case["runs"]:
         raise ValueError(f"Wrong sample count for {label}")
-    if (any(type(t) is not int or t <= 0 for t in samples)
-            or result.get("elapsed_ns", 0) < sum(samples)
-            or not 0 < result.get("load_ns", 0) <= result.get("load_first_ns", 0)):
+    if not valid_timing(result):
         raise ValueError(f"Inconsistent timing for {label}")
     if mode in COLD:
         if type(result.get("shader_cache_bytes")) is not int or result["shader_cache_bytes"] <= 0:

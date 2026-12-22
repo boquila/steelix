@@ -10,6 +10,7 @@ import subprocess
 from pathlib import Path
 
 import numpy as np
+from benchmark_io import checked_outputs, valid_timing
 from study import (
     BACKENDS,
     BATCHES,
@@ -146,16 +147,9 @@ def reference(work, shape, *, control=False, joint=False):
 
 
 def compare(directory, reference_outputs):
-    outputs = json.loads((directory / "outputs.json").read_text())
     results = []
-    for i, ((key, expected, stats), (name, dims)) in enumerate(
-        zip(reference_outputs, outputs, strict=True)
-    ):
-        if name != key or dims != list(expected.shape):
-            raise ValueError(f"{name} {dims} != {key} {expected.shape}")
-        actual = np.fromfile(directory / f"out{i}.bin", np.float32).reshape(dims)
-        if not np.isfinite(actual).all():
-            raise ValueError(f"non-finite output {name}")
+    for (name, expected, stats), actual in checked_outputs(directory, reference_outputs):
+        dims = list(actual.shape)
         err = np.abs(actual - expected)
         bad = (
             actual != expected
@@ -241,12 +235,7 @@ def measure(info, exe, work, env, save):
     if p.returncode:
         raise RuntimeError(p.stderr[-450:])
     data = json.loads(p.stdout)
-    times = data.get("latency_ns", [])
-    if (
-        len(times) != info["runs"]
-        or any(t <= 0 for t in times)
-        or data.get("elapsed_ns", 0) < sum(times)
-    ):
+    if not valid_timing(data, info["runs"]):
         raise ValueError("Incomplete trial")
     execution = batch
     if runtime == "steelix":

@@ -1,7 +1,6 @@
 """Numerical and timing comparison. Run from the repository root."""
 
 import argparse
-import json
 import subprocess
 import sys
 import time
@@ -9,6 +8,11 @@ from pathlib import Path
 
 import numpy as np
 import onnxruntime as ort
+
+if __package__:
+    from .benchmark_io import checked_outputs
+else:
+    from benchmark_io import checked_outputs
 
 
 def main():
@@ -48,7 +52,7 @@ def main():
         f"ORT {ort.__version__} CPU ({args.threads} threads) median {np.median(times[5:]):.3f} ms",
         flush=True,
     )
-    metadata = [[o.name, list(y.shape)] for o, y in zip(ref.get_outputs(), expected)]
+    names = [o.name for o in ref.get_outputs()]
     del ref
     binary = Path(
         "target/release/examples/bench" + (".exe" if sys.platform == "win32" else "")
@@ -58,11 +62,8 @@ def main():
         subprocess.run(
             [binary, args.dir, backend, str(args.threads), str(args.runs)], check=True
         )
-        outputs = json.loads((args.dir / "outputs.json").read_text())
-        if outputs != metadata:
-            raise ValueError(f"{backend} returned {outputs}, expected {metadata}")
-        for i, y in enumerate(expected):
-            actual = np.fromfile(args.dir / f"out{i}.bin", dtype="<f4").reshape(y.shape)
+        references = zip(names, expected, strict=True)
+        for i, ((_, y), actual) in enumerate(checked_outputs(args.dir, references)):
             err = np.abs(actual - y)
             bad = ~np.isclose(actual, y, atol=1e-4, rtol=1e-4)
             print(

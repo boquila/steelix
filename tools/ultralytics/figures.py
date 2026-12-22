@@ -4,10 +4,10 @@ from collections import Counter
 
 if __package__:
     from .records import quality
-    from .summary import TASKS, overview, scores, tasks
+    from .summary import TASKS, overview, score_counts, tasks
 else:
     from records import quality
-    from summary import TASKS, overview, scores, tasks
+    from summary import TASKS, overview, score_counts, tasks
 
 import batch_scaling
 from latency_plot import COLORS, INK, MUTED, bar_keys, gpu_backends, paired
@@ -78,16 +78,14 @@ def counts(path, title, caption, keys, columns, rows, *, pairs=False):
 
 
 def outcomes(results, cases, assets):
-    totals = list(scores(results))
+    totals = score_counts(results)
     columns = [("steelix", "Steelix", COLORS["steelix"]), ("ort", "ORT", COLORS["ort"]),
                ("tie", "Tie", "#8ea5b7"), ("zero tie", "Both 0", "#d0dbe2"), ("missing", "Gap", "#ee9622")]
-    data = [(dev, {k: Counter(o for _, d, _, m, o in totals if m == k and d == dev) for k in METRICS})
-            for dev in ("CPU", "GPU")]
-    cpu = data[0][1]
+    cpu = totals["CPU"]
     counts(assets/"ultralytics-metrics.png", "Which runtime leads?",
            f"{cpu['samples_per_second'].total()} comparisons per bar, {cpu['batch_scaling'].total()} for scaling"
            "    ·    Empty = fresh shader cache    ·    ORT = ONNX Runtime",
-           METRICS, columns, data, pairs=True)
+           METRICS, columns, totals.items(), pairs=True)
 
     statuses = [("within tolerance", "Match", COLORS["steelix"]),
                 ("control confirms low scores", "Low scores¹", "#53acce"),

@@ -1,7 +1,6 @@
 """Convert audited paired measurements into the common Steelix plotting format."""
 
-import csv
-from collections import defaultdict
+from collections import Counter, defaultdict
 from io import StringIO
 from statistics import fmean, geometric_mean
 
@@ -11,6 +10,7 @@ else:
     from records import BATCHES, COLD_FIELDS, MODELS, PASSES, decision_changes, measurements, quality
 
 import batch_scaling
+from benchmark_io import write_csv
 from performance_gate import matrix, outcome
 from performance_report import backend_name
 from study import MODELS as HUB
@@ -156,13 +156,16 @@ def csv_rows(results, cases):
 
 
 def csv_text(records):
-    rows = list(records)
     out = StringIO()
-    columns = dict.fromkeys(k for row in rows for k in row)
-    writer = csv.DictWriter(out, fieldnames=columns, lineterminator="\n")
-    writer.writeheader()
-    writer.writerows(rows)
+    write_csv(out, list(records))
     return out.getvalue()
+
+
+def score_counts(results):
+    counts = {device: defaultdict(Counter) for device in ("CPU", "GPU")}
+    for _, device, _, metric, winner in scores(results):
+        counts[device][metric][winner] += 1
+    return counts
 
 
 def scores(results):

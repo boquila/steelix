@@ -159,6 +159,27 @@ class MeasureTests(unittest.TestCase):
         check = bench.compare(work / "ort", [("y", data, None)])
         self.assertEqual(check[0]["outside"], 6)
 
+    def test_rejects_bad_runner_outputs(self):
+        path = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        values = np.array([1, 2], dtype="<f4")
+        data = values.tobytes()
+        for meta, raw in (
+            ([], data),
+            ([["", [2]]], data),
+            ([["y", [2]], ["y", [2]]], data),
+            ([["x", [2]]], data),
+            ([["y", [1, 2]]], data),
+            ([["y", None]], data),
+            ([["y", [-1]]], data),
+            ([["y", [2]]], data + b"x"),
+            ([["y", [2]]], data[:4]),
+            ([["y", [2]]], np.array([1, np.nan], dtype="<f4").tobytes()),
+        ):
+            (path / "outputs.json").write_text(json.dumps(meta))
+            (path / "out0.bin").write_bytes(raw)
+            with self.subTest(meta=meta, raw=raw), self.assertRaises(ValueError):
+                bench.compare(path, [("y", values, None)])
+
     def test_labels_and_masks_require_exact_values(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp)
@@ -199,7 +220,14 @@ class MeasureTests(unittest.TestCase):
             {"latency_ns": [10] * 4},
             {"latency_ns": [10] * 4 + [0]},
             {"latency_ns": [-1] * 5},
+            {"latency_ns": [True] * 5},
             {"elapsed_ns": 59},
+            {"elapsed_ns": 65.0},
+            {"load_ns": 0},
+            {"load_ns": True},
+            {"load_ns": None},
+            {"load_first_ns": 101.5},
+            {"load_first_ns": 99},
         ):
             with self.subTest(changes=changes), self.assertRaises(ValueError):
                 self.simulate(success(**changes))
