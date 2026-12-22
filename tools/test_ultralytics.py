@@ -560,16 +560,32 @@ class StudyPairs(unittest.TestCase):
 
 
 class PublishedStudy(unittest.TestCase):
-    def test_pilot_covers_every_task_at_each_batch_size(self):
+    def test_archive_reproduces_the_catalog_and_every_plotted_rate(self):
         import gzip
-        from tools.ultralytics import records, summary
+        import re
+        from tools.ultralytics import records, report, summary
 
         docs = Path(__file__).resolve().parents[1] / "docs"
         card = (docs / "ultralytics.md").read_text(encoding="utf-8")
-        data = json.loads(gzip.decompress((docs / "ultralytics-preview.json.gz").read_bytes()))
-        passes = {"timing": (1, 5, 2)}
-        cases = records.audit(data, passes=passes)
-        labels, results = summary.groups(data, cases, passes)
+        data = json.loads(gzip.decompress(report.DATA.read_bytes()))
+        hub = json.loads((docs / "hub-results.json").read_bytes())
+        results, labels, _, cases = report.study(data, hub)
+        self.assertEqual(len(cases), 1_320)
+        self.assertEqual(len(data["rows"]), 14_520)
+        self.assertEqual(len(data["app"]), 276)
+        scores = list(summary.scores(results))
+        self.assertEqual(len(scores), 11_990)
+        self.assertEqual(sum(m == "batch_scaling" for _, _, _, m, _ in scores), 440)
+        self.assertEqual(sum(m in records.COLD_FIELDS for _, _, _, m, _ in scores), 1_320)
+        rows = list(summary.csv_rows(results, cases))
+        self.assertEqual(len(rows), 1_320)
+        self.assertEqual(card, report.document(results, cases, hub))
+        self.assertEqual(
+            (docs / "ultralytics.csv").read_text(encoding="utf-8"),
+            summary.csv_text(rows),
+        )
+        for asset in re.findall(r"\((assets/[^)]+)\)", card):
+            self.assertTrue((docs / asset.partition("?")[0]).is_file(), asset)
         parts = summary.tasks(results)
         self.assertEqual(parts.keys(), summary.TASKS.keys())
         self.assertEqual(set(labels), set(records.MODELS))

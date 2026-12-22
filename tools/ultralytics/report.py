@@ -71,12 +71,24 @@ def document(results, cases, hub):
     warning = ("**Failed BoquilaHub output checks** · " + ", ".join(failures) +
                ". These timings remain in the plot.\n\n") if failures else ""
     scores = list(summary.scores(results))
-    rates = Counter(o for *_, key, o in scores if key == "samples_per_second")
-    total = sum(rates.values())
+
+    def leaders(metric):
+        return Counter(winner for *_, key, winner in scores if key == metric)
+
+    rates = leaders("samples_per_second")
+    total = rates.total()
     wins = rates["steelix"]
     headline = ("Steelix led median throughput on CPU and Vulkan for every model and batch size." if wins == total
                 else f"Steelix led median throughput in {wins} of {total} CPU and Vulkan comparisons.")
+    startup = "Steelix compiles GPU programs while loading. This can increase load time and peak RAM."
+    if set(leaders("cold_load_ms")) == {"ort"} and set(leaders("cold_first_ms")) == {"steelix"}:
+        startup = "Steelix took longer to load and delivered the first prediction sooner for every model and batch."
+        ram = leaders("cold_ram_mib")
+        if ram["ort"] > ram.total() / 2:
+            startup += " Peak RAM was usually higher in Steelix."
     checks = {records.quality(g) for g in cases.values()}
+    cpu_ops = any(g["verify", 1].get("cpu_ops") for g in cases.values())
+    fallback = " Some WebGPU operations ran on CPU." if cpu_ops else ""
     if "decision change" in checks:
         quality = "Timings include cases with [prediction differences](#output-checks)."
     elif checks - {"within tolerance", "control confirms low scores"}:
@@ -91,9 +103,9 @@ def document(results, cases, hub):
 
 **{headline}** {quality}
 
-Steelix WGPU and ONNX Runtime WebGPU both use Vulkan here. The [five-model comparison](performance-comparison.md) also tests Direct3D 12.
+Steelix WGPU and ONNX Runtime WebGPU both use Vulkan here.{fallback} The [five-model comparison](performance-comparison.md) also tests Direct3D 12.
 
-[First use](#all-metrics) can take longer and use more RAM in Steelix while the driver compiles GPU programs.
+**[Empty Vulkan shader cache](#all-metrics)** · {startup}
 
 [**All {len(results)} models in one scrollable plot**](assets/ultralytics-all.svg?raw=1) · Search with Ctrl+F · Batches 1, 4 and 8 · 100 timed calls per setting
 
@@ -151,7 +163,7 @@ Sort 100 calls per model from fastest to slowest. **p95** is call 95 and **p99**
 
 {plot("allocations", "Rust and Windows heap requests and bytes per call")}
 
-The Rust allocator and AddressSanitizer (ASan) observe overlapping requests. Do not add them. The CSV separates ONNX Runtime’s memory pool.
+The Rust allocator and AddressSanitizer (ASan) can count the same request. The [CSV](ultralytics.csv) lists these and ONNX Runtime’s memory pool separately.
 
 ## Output checks
 

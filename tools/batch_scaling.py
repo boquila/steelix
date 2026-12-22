@@ -206,6 +206,7 @@ def _chart(groups, api, path, *, graphics=None, embeddings=False):
                     (value, y),
                     xytext=(5, 0),
                     textcoords="offset points",
+                    bbox=dict(boxstyle="square,pad=0.1", facecolor="white", edgecolor="none"),
                     va="center",
                     weight="bold",
                     size=9,

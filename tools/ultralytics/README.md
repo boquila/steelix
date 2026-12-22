@@ -101,7 +101,7 @@ Prepare the [five-model inputs](../../docs/performance-comparison.md#reproduce) 
 | --- | --- |
 | Five-model README | `python tools/benchmark_performance.py --render docs/performance-comparison.json` |
 | BoquilaHub | `python tools/study_report.py --render` |
-| Ultralytics preview | `python tools/ultralytics/preview.py` |
+| Ultralytics | `python tools/ultralytics/report.py` |
 
 ### Build Dawn
 

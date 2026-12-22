@@ -13,11 +13,11 @@ Run ONNX models in Rust on CPU or WGPU.
 Five models measured on [Steelix `5e9a057`](https://github.com/boquila/steelix/commit/5e9a0577dff2589317635bb6ad2791bae84a106a) · [**All 110 Ultralytics models in one plot**](docs/assets/ultralytics-all.svg?raw=1) · [Test setup and individual tasks](docs/ultralytics.md)
 
 <details>
-<summary>Ultralytics preview · 110 models on CPU and Vulkan · batches 1, 4 and 8</summary>
+<summary>Ultralytics · 110 models on CPU and Vulkan · batches 1, 4 and 8</summary>
 
 [![Steelix vs ONNX Runtime by task, with all three batch sizes](docs/assets/ultralytics-overview.png)](docs/ultralytics.md)
 
-Five timed calls per setting. Some raw outputs differ.
+100 timed calls per setting on [Steelix `825631b`](https://github.com/boquila/steelix/commit/825631bad23047416ba9f589386c563dcd4d55d8) · [Startup costs](docs/ultralytics.md#all-metrics) · [Output differences](docs/ultralytics.md#output-checks)
 
 </details>
 
