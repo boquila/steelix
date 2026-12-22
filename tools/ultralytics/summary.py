@@ -50,7 +50,8 @@ def groups(data, cases, passes=PASSES):
                     pair[rt] = measurements(key, cases[key], passes)
                 values.append((backend, b, pair))
         results.append((dict(model=name, task=info[name, 1]["task"], size=info[name, 1]["shape"][2:],
-                             host=host, traced="verify" in passes), values))
+                             host=host, traced="verify" in passes,
+                             revision=(data.get("build") or {}).get("revision")), values))
     return labels, results
 
 

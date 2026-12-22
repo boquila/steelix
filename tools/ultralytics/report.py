@@ -57,14 +57,18 @@ def plot(name, label):
 
 def document(results, cases, hub):
     failures = list(hub_failures(hub))
+    revision = results[0][0].get("revision")
+    steelix = (f"Steelix [`{revision[:7]}`](https://github.com/boquila/steelix/commit/{revision})"
+               if revision else "Steelix (source hash in the archive)")
+    version = next(iter(hub.values()))["ort_build"].partition("git-branch=")[2].partition(",")[0]
     warning = ("**Failed BoquilaHub output checks** · " + ", ".join(failures) +
                ". These timings remain in the plot.\n\n") if failures else ""
     scores = list(summary.scores(results))
     rates = Counter(o for *_, key, o in scores if key == "samples_per_second")
     total = sum(rates.values())
     wins = rates["steelix"]
-    headline = ("Steelix led median throughput for every model, backend and batch size." if wins == total
-                else f"Steelix led median throughput in {wins} of {total} comparisons.")
+    headline = ("Steelix led median throughput on CPU and Vulkan for every model and batch size." if wins == total
+                else f"Steelix led median throughput in {wins} of {total} CPU and Vulkan comparisons.")
     checks = {records.quality(g) for g in cases.values()}
     if "decision change" in checks:
         quality = "Timings include cases with [prediction differences](#output-checks)."
@@ -80,7 +84,9 @@ def document(results, cases, hub):
 
 **{headline}** {quality}
 
-[First use](#all-metrics) can take longer and use more RAM in Steelix while Vulkan compiles GPU programs.
+Steelix WGPU and ONNX Runtime WebGPU both use Vulkan here. The [five-model comparison](performance-comparison.md) also tests Direct3D 12.
+
+[First use](#all-metrics) can take longer and use more RAM in Steelix while the driver compiles GPU programs.
 
 [**All {len(results)} models in one scrollable plot**](assets/ultralytics-all.svg?raw=1) · Search with Ctrl+F · Batches 1, 4 and 8 · 100 timed calls per setting
 
@@ -102,7 +108,9 @@ A batch is one call with several inputs. Compare bars within the same group and 
 
 {warning}{plot("studies", "Ultralytics and BoquilaHub throughput by batch strategy")}
 
-Both studies use the same hardware, executables and Vulkan library. Compare gains within each group. The models and timing windows differ.
+Both studies use the same hardware, executables and Vulkan library. Compare gains within each group.
+
+Ultralytics uses [preprocessed photos and crops](../tools/ultralytics/cases.py). BoquilaHub uses [random inputs from a fixed seed](../tools/benchmark_models.py) for timing and photos for separate detector checks.
 
 | Group | Larger batches |
 | --- | --- |
@@ -162,9 +170,10 @@ The [CSV](ultralytics.csv) includes score cutoffs, changed decisions, similarity
 <details>
 <summary>Hardware, inputs and timing</summary>
 
+- {steelix} · ONNX Runtime `{version}`
 - Windows · {results[0][0]["host"]["cpu"]} · {results[0][0]["host"]["steelix_gpu"]}. Both CPU runners use eight threads.
 - The same standalone FP32 graph and input bytes go to both runtimes. The [catalog](../tools/ultralytics/README.md) includes every ONNX download in the pinned app and both RT-DETR exports. Image models use fixed batches. Tracking and text helpers use their released dynamic graphs.
-- Steelix WGPU and native ONNX Runtime WebGPU both use Vulkan. A separate trace identifies operations WebGPU assigned to CPU. The stock Windows package uses Direct3D 12. [Vulkan build](../tools/ultralytics/README.md#match-the-graphics-api)
+- A separate trace identifies operations that ONNX Runtime WebGPU assigned to the CPU with the [Vulkan build](../tools/ultralytics/README.md#match-the-graphics-api).
 - The main timing test alternates runtime order across five trials. Each fresh process warms up three times before twenty timed calls. Throughput divides timed inputs by elapsed time. We take the median of five trials for throughput, load, first result, mean and median latency. Tail percentiles pool all 100 calls. Task plots use geometric means for rates and times and arithmetic means for memory and allocations.
 - Timing includes transfers and ends with outputs available on the host. Loading, image preparation, drawing and profiling are separate. Separate ten-call passes measure memory, Rust allocations and the Windows heap. Memory includes startup.
 - The empty-cache test isolates the NVIDIA driver cache. Windows can still cache model files. Load and first result use the median of three launches. A fourth measures memory. Every process gets its own empty directory and must write cache files.

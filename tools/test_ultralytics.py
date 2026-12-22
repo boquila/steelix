@@ -205,6 +205,11 @@ class MeasurementPairs(unittest.TestCase):
             self.audit()
         self.data["build"] = dict(runtime="d"*64, binaries=binaries)
         self.audit()
+        self.data["build"]["revision"] = "untagged"
+        with self.assertRaisesRegex(ValueError, "Steelix revision"):
+            self.audit()
+        self.data["build"]["revision"] = "e"*40
+        self.audit()
         self.data["build"]["runtime"] = "b"*64
         with self.assertRaisesRegex(ValueError, "same Steelix sources"):
             self.audit()

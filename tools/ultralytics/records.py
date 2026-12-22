@@ -249,6 +249,8 @@ def audit(data, names=MODELS, batches=BATCHES, passes=PASSES):
         raise ValueError("Instrumentation builds overlap")
     if data.get("app"):
         build = data.get("build")
+        if build and build.get("revision") is not None and not re.fullmatch("[a-f0-9]{40}", build["revision"]):
+            raise ValueError("Invalid Steelix revision")
         if not build or sha(build["runtime"]) != data["app"][0]["build"]["runtime"]:
             raise ValueError("Image API and benchmark need the same Steelix sources. Rebuild both with --build.")
         for mode in variants:

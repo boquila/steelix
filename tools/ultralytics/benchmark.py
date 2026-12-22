@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import shutil
 import statistics
+import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import time
@@ -32,6 +33,20 @@ MODES = tuple(PASSES)
 sha = lru_cache(None)(digest)
 
 
+def runtime_revision():
+    """Only credit a Git revision when the compiled runtime matches the checkout."""
+    git = ["git", "-C", str(HERE.parents[1])]
+    try:
+        paths = ["--", "src", "Cargo.toml"]
+        if subprocess.check_output([*git, "status", "--porcelain", *paths]):
+            return None
+        return subprocess.check_output(
+            [*git, "log", "-1", "--format=%H", *paths], text=True
+        ).strip() or None
+    except (OSError, subprocess.CalledProcessError):
+        return None
+
+
 def binaries(root, dawn):
     """Use one build for the stock and Vulkan variants. Isolate the loader DLLs."""
     source = runtime_digest()
@@ -49,7 +64,7 @@ def binaries(root, dawn):
                 shutil.copy2(file, dest / file.name)
     if source != runtime_digest():
         raise ValueError("Steelix changed during the benchmark build")
-    write(root / "steelix-build.json", dict(runtime=source, binaries={
+    write(root / "steelix-build.json", dict(runtime=source, revision=runtime_revision(), binaries={
         mode: digest(file) for (rt, mode), file in files.items() if rt == "steelix"
     }))
 

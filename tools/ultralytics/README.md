@@ -25,7 +25,14 @@ The study covers every ONNX model the [pinned application downloads](https://git
 
 After preparing the assets, run `python tools/quick.py yolo26n-pose --batch 8 --backend wgpu` to try a change. It builds only the Steelix runner, checks outputs against ONNX Runtime CPU and keeps experimental timings out of both studies. Use `--study ultralytics` for names shared with the README suite.
 
-For a single-model comparison, add `--models yolo26n-seg --batches 1` to the download, image API and measurement steps. Local runs stay in `target/ultralytics/`. The combined report checks that both studies used the same host and executables. Keep the timing builds in place between runs.
+The combined report checks that both studies used the same host and executables. Keep the timing builds in place between runs.
+
+For one model, add `--models yolo26n-seg --batches 1` to the download, image API and runtime steps. Use separate outputs to preserve the full study.
+
+| Step | Additional option |
+| --- | --- |
+| Compare the image API | `--output target/ultralytics/yolo26n-seg-app.jsonl` |
+| Measure the runtimes | `--output target/ultralytics/yolo26n-seg-results` |
 
 ## Try the adapter
 
@@ -45,6 +52,12 @@ let mut model = YOLOModel::load_with_config("target/ultralytics/models/yolo26n-s
 Use Python 3.11 with Ultralytics 8.4.208, PyTorch 2.11.0, ONNX 1.24.0 and onnxslim 0.1.101. Each batch size gets its own static FP32 ONNX file. The exporter checks the output shapes against the [released graphs](https://github.com/ultralytics/assets/releases/tag/v8.4.0). RT-DETR ships as weights only. [File hashes](models.sha256) pin the inputs. Each export also records its own hash because the ONNX metadata includes a timestamp.
 
 ## Match the graphics API
+
+Ultralytics and BoquilaHub compare Steelix WGPU with ONNX Runtime WebGPU on Vulkan.
+
+### Five-model README comparison
+
+The [five-model study](../../docs/performance-comparison.md) also tests the packaged Direct3D 12 backend.
 
 | Goal | Command from the repository root |
 | --- | --- |
