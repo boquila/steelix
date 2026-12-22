@@ -111,11 +111,11 @@ These operators cover the ONNX graphs in the [BoquilaHub](hub.md) and [Ultralyti
 | ReduceL2, ReduceMax, ReduceMean, ReduceSum, ArgMax | Consecutive reduction axes. ArgMax chooses the first maximum. |
 | Gather, GatherElements, TopK | GatherElements requires matching non-indexed dimensions. TopK selects the largest values on the last axis. Indices must fit exactly in FP32 (maximum 2²⁴). |
 | Concat, Split, Slice, Reshape, Flatten, Transpose, Squeeze, Unsqueeze, Expand, Tile | Static sizes, axes and slice bounds. |
-| Pad, Resize | Zero or reflect padding. Integer asymmetric nearest-floor upsampling or bilinear interpolation with half-pixel or aligned-corner coordinates. Supply sizes or scales giving whole output dimensions. |
+| Pad, Resize | Zero or reflect padding in dimension order. Omit the optional axes input. Integer asymmetric nearest-floor upsampling or bilinear interpolation with half-pixel or aligned-corner coordinates. Supply sizes or scales giving whole output dimensions. |
 | GridSample | 2D bilinear with zero padding, either corner alignment. |
 | DFT, STFT | One-sided real forward transforms with power-of-two lengths from 2 to 1024. STFT requires a matching window. |
 | Shape, Size, Range, Constant, ConstantOfShape, Identity | Resolved at load time when all inputs are known. FP32, INT64 and Boolean tensor constants. |
-| If, ScatterND, SplitToSequence, SequenceAt | Static conditions, indices and updates for shape calculations. Explicit split lengths and constant sequence positions. |
+| If, ScatterND, SplitToSequence, SequenceAt | Static conditions, indices and updates for shape calculations. ScatterND accepts assignment only. Explicit split lengths and constant sequence positions. |
 
 ## Backend development and memory reuse
 
