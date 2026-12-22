@@ -52,8 +52,13 @@ fn main() -> Result<()> {
     let config = InferenceConfig::default()
         .with_device(provider.parse::<Device>()?)
         .with_threads(8)
-        .with_rect(mode == "rect")
-        .with_batch(paths.len());
+        .with_rect(mode == "rect");
+    // Mixed image sizes must share a target even with the default batch.
+    let config = if mode == "rect" {
+        config
+    } else {
+        config.with_batch(paths.len())
+    };
     let mut model = YOLOModel::load_with_config(model, config)?;
     let mut previous = images.clone();
     previous.reverse();

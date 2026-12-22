@@ -26,24 +26,25 @@ index c92cf07..c7ed2be 100644
 +            #[cfg(feature = "steelix")]
 +            "steelix-wgpu" => Ok(Self::SteelixWgpu),
 diff --git a/src/model.rs b/src/model.rs
-index 5c6c87f..6efac3d 100644
+index 5c6c87f..877bab4 100644
 --- a/src/model.rs
 +++ b/src/model.rs
-@@ -58,0 +59,7 @@ enum Backend {
+@@ -58,0 +59,8 @@ enum Backend {
 +    #[cfg(feature = "steelix")]
 +    Steelix {
 +        session: Box<std::sync::Mutex<steelix::Session>>,
 +        input: Box<ndarray::Array4<f32>>,
++        fixed_batch: Option<usize>,
 +        mask: bool,
 +        resize: Option<Box<Path>>,
 +    },
-@@ -72,0 +80,2 @@ impl Backend {
+@@ -72,0 +81,2 @@ impl Backend {
 +            #[cfg(feature = "steelix")]
 +            Self::Steelix { .. } => unreachable!("a Steelix model has no ONNX Runtime session"),
-@@ -81,0 +91,2 @@ impl Backend {
+@@ -81,0 +92,2 @@ impl Backend {
 +            #[cfg(feature = "steelix")]
 +            Self::Steelix { .. } => unreachable!("a Steelix model has no ONNX Runtime session"),
-@@ -303,0 +315,8 @@ impl YOLOModel {
+@@ -303,0 +316,8 @@ impl YOLOModel {
 +        #[cfg(feature = "steelix")]
 +        if matches!(
 +            config.device,
@@ -52,7 +53,7 @@ index 5c6c87f..6efac3d 100644
 +            return Self::load_steelix(path, config);
 +        }
 +
-@@ -845,0 +865,89 @@ impl YOLOModel {
+@@ -845,0 +866,96 @@ impl YOLOModel {
 +        Self::native(
 +            Backend::OpenVino(std::sync::Mutex::new(ov)),
 +            config,
@@ -69,7 +70,7 @@ index 5c6c87f..6efac3d 100644
 +        config: &InferenceConfig,
 +        batch: usize,
 +        (h, w): (usize, usize),
-+    ) -> Result<steelix::Session> {
++    ) -> Result<(steelix::Session, String)> {
 +        Self::check_size((h, w))?;
 +        let builder = steelix::Session::builder();
 +        let builder = if config.device == Some(crate::Device::SteelixWgpu) {
@@ -79,11 +80,17 @@ index 5c6c87f..6efac3d 100644
 +                threads: intra_threads(config),
 +            })
 +        };
-+        builder
++        let session = builder
 +            .with_input_shape([batch, 3, h, w])
 +            .with_batch_size(batch)
 +            .commit_from_file(path)
-+            .map_err(|e| InferenceError::ModelLoadError(e.to_string()))
++            .map_err(|e| InferenceError::ModelLoadError(e.to_string()))?;
++        let provider = format!(
++            "Steelix {} (batch {})",
++            session.device_name(),
++            session.execution_batch_size()
++        );
++        Ok((session, provider))
 +    }
 +
 +    #[cfg(feature = "steelix")]
@@ -103,7 +110,12 @@ index 5c6c87f..6efac3d 100644
 +            Dimension::Known(v) if *v > 0 => Some(*v),
 +            _ => None,
 +        };
-+        let batch = known(n).filter(|&b| b > 1).or(config.batch).unwrap_or(1);
++        // Warm up at one without pinning a dynamic input to single images.
++        let fixed_batch = match known(n) {
++            Some(b) if b > 1 => Some(b),
++            declared => config.batch.or(declared),
++        };
++        let batch = fixed_batch.unwrap_or(1);
 +        let mut metadata = Self::read_properties(|key| info.metadata.custom(key))?;
 +        let (h, w) = config.imgsz.map_or_else(
 +            || metadata.imgsz_or_default(),
@@ -114,20 +126,16 @@ index 5c6c87f..6efac3d 100644
 +        if let Some(requested) = config.imgsz {
 +            warn_imgsz(requested, size, metadata.stride);
 +        }
-+        let session = Self::steelix_session(path, &config, batch, size)?;
++        let (session, provider) = Self::steelix_session(path, &config, batch, size)?;
 +        let mask = matches!(session.outputs(), [out]
 +            if out.element_type() == ElementType::UInt8 && out.shape().len() == 3);
-+        let provider = format!(
-+            "Steelix {} (batch {})",
-+            session.device_name(),
-+            session.execution_batch_size()
-+        );
 +        metadata.imgsz = Some(size);
 +        let backend = Backend::Steelix {
 +            session: Box::new(std::sync::Mutex::new(session)),
 +            input: Box::new(ndarray::Array4::zeros((batch, 3, size.0, size.1))),
++            fixed_batch,
 +            mask,
-+            resize: dynamic.then(|| path.into()),
++            resize: (dynamic || fixed_batch.is_none()).then(|| path.into()),
 +        };
 +        Self::native(backend, config, metadata, size, provider, dynamic)
 +    }
@@ -142,15 +150,15 @@ index 5c6c87f..6efac3d 100644
 +        is_dynamic: bool,
 +    ) -> Result<Self> {
 +        let quantize = metadata.quantize;
-@@ -847 +955 @@ impl YOLOModel {
+@@ -847 +963 @@ impl YOLOModel {
 -            backend: Backend::OpenVino(std::sync::Mutex::new(ov)),
 +            backend,
-@@ -864,2 +972,2 @@ impl YOLOModel {
+@@ -864,2 +980,2 @@ impl YOLOModel {
 -            execution_provider: "OpenVINO".to_owned(),
 -            is_dynamic: false,
 +            execution_provider,
 +            is_dynamic,
-@@ -1098,0 +1207,15 @@ impl YOLOModel {
+@@ -1098,0 +1215,15 @@ impl YOLOModel {
 +    #[cfg(feature = "steelix")]
 +    fn steelix_forward<'s>(
 +        session: &'s mut std::sync::Mutex<steelix::Session>,
@@ -166,15 +174,15 @@ index 5c6c87f..6efac3d 100644
 +        Ok((outputs, start.elapsed().as_secs_f64() * 1000.0))
 +    }
 +
-@@ -1315,0 +1439,4 @@ impl YOLOModel {
+@@ -1315,0 +1447,4 @@ impl YOLOModel {
 +        #[cfg(feature = "steelix")]
 +        if let Backend::Steelix { mask, .. } = &self.backend {
 +            return *mask;
 +        }
-@@ -1341,0 +1469,2 @@ impl YOLOModel {
+@@ -1341,0 +1477,2 @@ impl YOLOModel {
 +            #[cfg(feature = "steelix")]
-+            Backend::Steelix { input, .. } => Some(input.shape()[0]),
-@@ -1361,0 +1491,14 @@ impl YOLOModel {
++            Backend::Steelix { fixed_batch, .. } => *fixed_batch,
+@@ -1361,0 +1499,14 @@ impl YOLOModel {
 +    fn check_size(target_size: (usize, usize)) -> Result<()> {
 +        // Sanity check to prevent huge allocations from invalid imgsz
 +        if target_size.0 > Self::MAX_IMGSZ || target_size.1 > Self::MAX_IMGSZ {
@@ -189,7 +197,7 @@ index 5c6c87f..6efac3d 100644
 +        Ok(())
 +    }
 +
-@@ -1375,10 +1518 @@ impl YOLOModel {
+@@ -1375,10 +1526 @@ impl YOLOModel {
 -        // Sanity check to prevent huge allocations from invalid imgsz
 -        if target_size.0 > Self::MAX_IMGSZ || target_size.1 > Self::MAX_IMGSZ {
 -            return Err(InferenceError::ConfigError(format!(
@@ -201,54 +209,52 @@ index 5c6c87f..6efac3d 100644
 -            )));
 -        }
 +        Self::check_size(target_size)?;
-@@ -1400,0 +1535,4 @@ impl YOLOModel {
+@@ -1400,0 +1543,4 @@ impl YOLOModel {
 +            #[cfg(feature = "steelix")]
 +            Backend::Steelix { session, input, .. } => {
 +                Self::steelix_forward(session, input).map(drop)
 +            }
-@@ -1439,0 +1578,4 @@ impl YOLOModel {
+@@ -1439,0 +1586,4 @@ impl YOLOModel {
 +        Self::read_properties(|key| model_metadata.custom(key))
 +    }
 +
 +    fn read_properties(custom: impl Fn(&str) -> Option<String>) -> Result<ModelMetadata> {
-@@ -1469,2 +1611 @@ impl YOLOModel {
+@@ -1469,2 +1619 @@ impl YOLOModel {
 -                model_metadata
 -                    .custom(key)
 +                custom(key)
-@@ -1481 +1622 @@ impl YOLOModel {
+@@ -1481 +1630 @@ impl YOLOModel {
 -            if let Some(value) = model_metadata.custom(key)
 +            if let Some(value) = custom(key)
-@@ -2232,0 +2374,78 @@ impl YOLOModel {
+@@ -2232,0 +2382,76 @@ impl YOLOModel {
 +        #[cfg(feature = "steelix")]
 +        if let Backend::Steelix {
 +            session,
 +            input,
 +            mask,
 +            resize,
++            ..
 +        } = &mut self.backend
 +        {
 +            use rayon::prelude::*;
-+            let (n, c, h, w) = input.dim();
-+            // Specialize only when a dynamic rectangular target changes.
-+            if let Some(path) = resize
-+                && target != (h, w)
-+            {
-+                let next = Self::steelix_session(path, &self.config, n, target)?;
++            let (h, w) = target;
++            let shape = (images.len(), 3, h, w);
++            if input.dim() != shape {
++                let path = resize.as_deref().ok_or_else(|| {
++                    InferenceError::InferenceError("Input shape changed after load".to_owned())
++                })?;
++                let (next, provider) =
++                    Self::steelix_session(path, &self.config, images.len(), target)?;
++                self.execution_provider = provider;
 +                **session = std::sync::Mutex::new(next);
-+                **input = ndarray::Array4::zeros((n, c, target.0, target.1));
-+            }
-+            let (_, _, h, w) = input.dim();
-+            if images.len() != n || target != (h, w) {
-+                return Err(InferenceError::InferenceError(
-+                    "Input shape changed after load".to_owned(),
-+                ));
++                **input = ndarray::Array4::zeros(shape);
 +            }
 +            let task = self.metadata.task;
 +            let stretch = self.metadata.scale_fill();
 +            let (preprocessed_results, image_arrays): (Vec<_>, Vec<_>) = input
 +                .as_slice_mut()
 +                .unwrap()
-+                .par_chunks_exact_mut(c * h * w)
++                .par_chunks_exact_mut(3 * h * w)
 +                .zip(images.par_iter())
 +                .map(|(slot, image)| {
 +                    let rgb = DynamicImage::ImageRgb8(image.to_rgb8());

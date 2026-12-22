@@ -47,6 +47,8 @@ let config = InferenceConfig::default()
 let mut model = YOLOModel::load_with_config("target/ultralytics/models/yolo26n-seg.onnx", config)?;
 ```
 
+For a dynamic batch, omit `with_batch` to run the whole request together. If requests usually have the same size, set it up front to reuse the compiled session and input buffer. Changing the input shape rebuilds them.
+
 ## Reproduce the exports
 
 Use Python 3.11 with Ultralytics 8.4.208, PyTorch 2.11.0, ONNX 1.24.0 and onnxslim 0.1.101. Each batch size gets its own static FP32 ONNX file. The exporter checks the output shapes against the [released graphs](https://github.com/ultralytics/assets/releases/tag/v8.4.0). RT-DETR ships as weights only. [File hashes](models.sha256) pin the inputs. Each export also records its own hash because the ONNX metadata includes a timestamp.
@@ -86,7 +88,7 @@ Use the same library for the [detailed benchmarks](../../docs/performance-compar
 
 | Check | Scope |
 | --- | --- |
-| App | Two isolated copies of [Ultralytics Inference](https://github.com/ultralytics/inference/tree/8dae36952d506a974f9b4def561de247bb23df83). The [adapter](steelix.patch) adds `steelix-cpu` and `steelix-wgpu` to the second copy. Both use `YOLOModel::predict_batch` and the same JPEGs. Add `--rect` to exercise dynamic rectangles. |
+| App | Two isolated copies of [Ultralytics Inference](https://github.com/ultralytics/inference/tree/8dae36952d506a974f9b4def561de247bb23df83). The [adapter](steelix.patch) adds `steelix-cpu` and `steelix-wgpu` to the second copy. Both use `YOLOModel::predict_batch` and the same JPEGs. Add `--rect` to test mixed image sizes without setting a batch size. |
 | Runtime | The same ONNX file and preprocessed inputs in separate processes. Each result is readable on the host. Timings exclude image decoding, resizing, drawing and file export. |
 | Helpers | Re-identification uses eight person crops. Text recognition and orientation use signs from the bus image. |
 | Accuracy | All outputs against ONNX Runtime CPU. WebGPU traces separate compute, copies and fallback. Raw differences trigger a CPU control using the same binary and threads with graph optimizations disabled. The driver reports strict mismatches with a nonzero exit after finishing the sweep. |
