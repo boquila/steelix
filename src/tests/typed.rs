@@ -757,6 +757,34 @@ fn resize_argmax_observers_and_virtual_extent() -> crate::Result<()> {
 }
 
 #[test]
+fn integer_data_must_round_trip_through_folded_kernels() -> crate::Result<()> {
+    for op in [
+        node("Slice", &["k", "zero", "end"], &["part"]),
+        node("Split", &["k"], &["part", "other"]),
+        node("Concat", &["zero", "k"], &["part"]).with_int("axis", 0),
+        node("Gather", &["k", "zero"], &["part"]),
+    ] {
+        let graph = |v| {
+            model(
+                &[1],
+                vec![op.clone(), byte_cast("part", "out")],
+                vec![
+                    integers("k", &[v, 2]),
+                    integers("zero", &[0]),
+                    integers("end", &[i64::MAX]),
+                ],
+                &["out"],
+            )
+        };
+        // Slice's end sentinel is a shape parameter, never FP32 data.
+        crate::import::load(&graph(16_777_215), None)?;
+        let error = crate::import::load(&graph(16_777_217), None).err().unwrap();
+        assert!(format!("{error:#}").contains("exceeds FP32 precision"));
+    }
+    Ok(())
+}
+
+#[test]
 fn reject_lossy_integer_kernels() {
     let select = model(
         &[1],

@@ -154,9 +154,26 @@ impl Builder {
             }
             _ => self.lower(n, fused)?,
         }
+        // A step reads FP32 storage, even when folded here. Exact integer
+        // views, byte casts and shape parameters bypass that storage.
+        let steps = &self.plan.steps[start..];
+        if !steps.is_empty() {
+            for key in &n.input {
+                if let Some(values) = self.ints.get(key)
+                    && let Some(data) = self.values.get(key)
+                    && steps.iter().any(|s| s.src.contains(&data.id))
+                {
+                    ensure!(
+                        values.iter().all(|&v| v as f32 as i128 == i128::from(v)),
+                        "{} integer operand exceeds FP32 precision",
+                        n.op
+                    );
+                }
+            }
+        }
         // Keep constants out of the execution plan, including shape arithmetic
         // and generated positional embeddings. Concats may write several spans.
-        if self.plan.steps[start..].iter().all(|s| {
+        if steps.iter().all(|s| {
             s.src
                 .iter()
                 .all(|&id| self.plan.slots[id].initial.is_some())
@@ -555,14 +572,6 @@ impl Builder {
             "Tile" | "Expand" | "Pad" => return self.reindex(n, x),
             "Where" => {
                 ensure!(n.input.len() == 3, "expected three operands");
-                ensure!(
-                    n.input[1..]
-                        .iter()
-                        .filter_map(|s| self.ints.get(s))
-                        .flatten()
-                        .all(|&v| v as f32 as i128 == i128::from(v)),
-                    "Where integer operand exceeds FP32 precision"
-                );
                 let y = self.standard(self.get(n.arg(1)?)?)?;
                 let z = self.standard(self.get(n.arg(2)?)?)?;
                 let (shape, strides) = broadcast(self, [&x, &y, &z])?;
