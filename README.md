@@ -4,11 +4,22 @@
 
 Run ONNX models in Rust on CPU or WGPU.
 
-**[Quick start](#quick-start) · [Performance](docs/performance-comparison.md) · [36-model case study](docs/hub.md) · [Operators](docs/runtime.md#onnx-operators)**
+**[Quick start](#quick-start) · [Performance](docs/performance-comparison.md) · [BoquilaHub](docs/hub.md) · [Ultralytics](docs/ultralytics.md) · [Operators](docs/runtime.md#onnx-operators)**
 
 </div>
 
-[![YOLO26n-seg, DINOv3, Perch v2 and EmbeddingGemma on CPU, Steelix WGPU (Vulkan HAL) and ONNX Runtime WebGPU](docs/assets/performance-overview.png)](docs/performance-comparison.md)
+[![YOLO26n-seg, SpeciesNet v4.0.0a, DINOv3, Perch v2 and EmbeddingGemma on CPU, Steelix WGPU/Vulkan and ONNX Runtime WebGPU on Vulkan and Direct3D 12](docs/assets/performance-overview.png)](docs/performance-comparison.md)
+
+Five models measured on [Steelix `5e9a057`](https://github.com/boquila/steelix/commit/5e9a0577dff2589317635bb6ad2791bae84a106a) · [**All 110 Ultralytics models in one plot**](docs/assets/ultralytics-all.svg?raw=1) · [Test setup and individual tasks](docs/ultralytics.md)
+
+<details>
+<summary>Ultralytics · 110 models on CPU and Vulkan · batches 1, 4 and 8</summary>
+
+[![Steelix vs ONNX Runtime by task, with all three batch sizes](docs/assets/ultralytics-overview.png)](docs/ultralytics.md)
+
+100 timed calls per setting on [Steelix `825631b`](https://github.com/boquila/steelix/commit/825631bad23047416ba9f589386c563dcd4d55d8) · [Startup costs](docs/ultralytics.md#all-metrics) · [Output differences](docs/ultralytics.md#output-checks)
+
+</details>
 
 ## Quick start
 

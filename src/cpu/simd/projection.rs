@@ -46,7 +46,7 @@ pub(super) unsafe fn whole<const V: usize>(
     let width = V * 16;
     assert!(n.is_multiple_of(width));
     let out = Output(dst.as_mut_ptr());
-    (0..n / width).into_par_iter().for_each(|band| {
+    tile_tasks(n / width, &|band| {
         let col = band * width;
         // SAFETY: project verified complete FP32 panels and m rows of x and dst.
         // Each task writes just its own columns, including in the short
@@ -99,7 +99,7 @@ pub(super) unsafe fn blocked<const PANELS: usize, const WORDS: usize>(
 ) {
     const STRIP: usize = 256;
     let out = Output(dst.as_mut_ptr());
-    (0..n / (PANELS * 32)).into_par_iter().for_each(|group| {
+    tile_tasks(n / (PANELS * 32), &|group| {
         let first = group * PANELS;
         for base in (0..k).step_by(STRIP) {
             let end = (base + STRIP).min(k);
@@ -174,8 +174,7 @@ unsafe fn strip<const R: usize, const WORDS: usize>(
     }
 }
 
-// Split only when whole bands would leave workers idle. At 384 or more
-// rows, even four slabs retain at least one full 96-row cache block each.
+// Split only when whole bands would leave workers idle.
 // The cuts are multiples of six, so only the last slab has a row tail.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::cpu) struct Slabs {
@@ -184,6 +183,11 @@ pub(in crate::cpu) struct Slabs {
 }
 
 impl Slabs {
+    // Each slab needs at least one 96-row block to amortize the split.
+    pub(in crate::cpu) fn has_full_blocks(self) -> bool {
+        self.bounds[self.count as usize] >= self.count * 96
+    }
+
     pub(in crate::cpu) fn plan(m: usize, bands: usize, workers: usize) -> Option<Self> {
         let count = [1, 2, 4]
             .into_iter()
@@ -217,7 +221,7 @@ pub(super) unsafe fn paired<const WORDS: usize>(
     let count = slabs.count as usize;
     assert_eq!(slabs.bounds[count] as usize, m);
     let bands = n / 64;
-    (0..bands * count).into_par_iter().for_each(|task| {
+    tile_tasks(bands * count, &|task| {
         let index = task % bands;
         let slab = task / bands;
         let w = &weights[index * k * 2 * WORDS..(index + 1) * k * 2 * WORDS];
@@ -416,7 +420,10 @@ fn whole_bands_only_refine_unmasked_f32_direct_projections() {
         };
         layout
     };
-    assert_eq!(choose(201, 384, 384, 8), Direct);
+    assert_eq!(choose(127, 384, 384, 8), Direct);
+    assert_eq!(choose(128, 384, 384, 8), Whole48);
+    assert_eq!(choose(128, 512, 512, 8), Whole64);
+    assert_eq!(choose(201, 384, 384, 8), Whole48);
     assert_eq!(choose(402, 384, 384, 8), Whole48);
     assert_eq!(choose(804, 1536, 384, 8), Whole48);
     assert_eq!(choose(1608, 384, 1536, 8), Whole64);
@@ -507,7 +514,9 @@ fn whole_bands_keep_k_order_and_finish_every_row_tail() {
 #[test]
 fn plan_splits_only_when_workers_need_more_bands() {
     for (n, expected) in [(1024, 1), (768, 2), (640, 4)] {
-        for m in 384..=421 {
+        let first = (96 * expected).max(128);
+        assert!(!matches!(panels(first - 1, 768, n, 8), Panels::Paired(_)));
+        for m in first..=first + 37 {
             let Panels::Paired(slabs) = panels(m, 768, n, 8) else {
                 panic!("expected paired panels")
             };
@@ -523,7 +532,7 @@ fn plan_splits_only_when_workers_need_more_bands() {
         }
     }
     for (m, k, n) in [
-        (383, 768, 768),
+        (191, 768, 768),
         (401, 767, 768),
         (401, 1536, 384),
         (401, 768, 576),

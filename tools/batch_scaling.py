@@ -3,6 +3,8 @@
 from dataclasses import dataclass, replace
 from statistics import median
 
+import latency_plot
+
 
 @dataclass(frozen=True)
 class Scaling:
@@ -12,31 +14,34 @@ class Scaling:
     hybrid: bool
     sequential: tuple[str, ...] = ()
     baseline_sequential: tuple[str, ...] = ()
+    windows: float | None = None
+
+    def comparisons(self):
+        yield "CPU", self.cpu
+        yield "GPU", self.wgpu
+        if self.windows is not None:
+            yield "D3D12", (self.wgpu[0], self.windows)
 
 
-def precision(pair):
-    a, b = pair
-    if a is not None and b is not None and a != b and round(a, 2) == round(b, 2):
-        return 3
-    return 2
+def precision(values):
+    distinct = {v for v in values if v is not None}
+    return 3 if len({round(v, 2) for v in distinct}) < len(distinct) else 2
 
 
 def suite_scaling(results, models, batch):
-    def gain(rates, device):
-        return tuple(
-            rates[device, batch][rt]["samples_per_second"]
-            / rates[device, 1][rt]["samples_per_second"]
-            for rt in ("steelix", "ort")
-        )
+    def gain(rates, device, rt):
+        return (rates[device, batch][rt]["samples_per_second"]
+                / rates[device, 1][rt]["samples_per_second"])
 
     for model, groups in results:
         rates = {(device, batch): pair for device, batch, pair in groups}
 
         yield Scaling(
             models[model["model"]][0],
-            gain(rates, "CPU"),
-            gain(rates, "GPU"),
+            tuple(gain(rates, "CPU", rt) for rt in ("steelix", "ort")),
+            tuple(gain(rates, "GPU", rt) for rt in ("steelix", "ort")),
             any(" + CPU" in rates["GPU", b]["ort"]["backend"] for b in (1, batch)),
+            windows=gain(rates, "GPU", "windows") if "windows" in rates["GPU", batch] else None,
         )
 
 
@@ -89,7 +94,8 @@ def suite_chart(results, models, api, path):
     ):
         for batch, case in zip((4, 8), group, strict=True):
             rows.append(replace(case, model=f"{case.model}   ·   B{batch}"))
-    _chart({None: rows}, api, path)
+    _chart({None: rows}, api, path, graphics=results[0][0].get("host", {}).get("ort_webgpu"),
+           embeddings=any(m["model"] == "embeddinggemma-300m" for m, _ in results))
 
 
 def hub_chart(records, batches, api, path, *, label=str):
@@ -97,15 +103,15 @@ def hub_chart(records, batches, api, path, *, label=str):
         b: [replace(r, model=label(r.model)) for r in hub_scaling(records, b)]
         for b in batches
     }
-    _chart(groups, api, path)
+    host = next(iter(records.values())).get("host", {})
+    _chart(groups, api, path, graphics=host.get("ort_webgpu"))
 
 
-def _chart(groups, api, path):
+def _chart(groups, api, path, *, graphics=None, embeddings=False):
     from matplotlib import pyplot as plt
-    from matplotlib.patches import Patch
-    from matplotlib.ticker import MaxNLocator, MultipleLocator, StrMethodFormatter
+    from matplotlib.ticker import MaxNLocator, StrMethodFormatter
 
-    # The long study uses one column per batch. The four-model comparison
+    # The long study uses one column per batch. The detailed comparison
     # already labels every row with its batch and keeps two wide columns.
     study = None not in groups
     count = len(next(iter(groups.values())))
@@ -115,11 +121,13 @@ def _chart(groups, api, path):
         for batch, rows in groups.items()
     ]
     ink, muted = "#172633", "#435568"
-    colors = ("#33DA72", "#5754A5")
-    top = 1.77 if study else 1.42
-    height = top + 0.88 + count * (0.5 if study else 0.65)
+    windows = any(r.windows is not None for rows in groups.values() for r in rows)
+    baseline = f"WebGPU ({graphics})" if graphics else "WebGPU"
+    keys = latency_plot.bar_keys(api, baseline, windows)
+    top = 1.98 if study else 1.75 if windows else 1.53
+    height = top + 0.88 + count * (0.5 if study else .86 if windows else .65)
     fig, axes = plt.subplots(
-        1, len(columns), figsize=(16 if study else 13, height), sharex=True
+        1, len(columns), figsize=(16 if study or windows else 13, height), sharex=True
     )
     fig.subplots_adjust(
         left=0.2 if study else 0.25,
@@ -147,40 +155,19 @@ def _chart(groups, api, path):
         va="top",
         color=muted,
     )
-    fig.legend(
-        handles=[
-            Patch(color=c, label=t)
-            for c, t in zip(colors, ("Steelix", "ONNX Runtime"), strict=True)
-        ],
-        loc="upper right",
-        bbox_to_anchor=(0.995, 1),
-        ncol=2,
-        frameon=False,
-        fontsize=11,
-    )
     largest = 1
     for ax, (device, batch, rows) in zip(axes, columns, strict=True):
-        heading = "CPU" if device == "cpu" else f"{api} vs WebGPU"
+        names = keys["CPU" if device == "cpu" else "GPU"]
+        if ax in (axes[0], axes[len(groups)]):
+            latency_plot.panel_key(ax, names, 1 - (top - (.55 if study else .14)) / height)
         if study:
-            if ax in (axes[0], axes[len(groups)]):
-                fig.text(
-                    ax.get_position().x0,
-                    1 - 1.13 / height,
-                    heading,
-                    size=13,
-                    weight="bold",
-                    color=ink,
-                )
-            heading = f"Batch {batch}"
-        ax.set_title(heading, loc="left", weight="bold", size=13, pad=10, color=ink)
+            ax.set_title(f"Batch {batch}", loc="left", weight="bold", size=13, pad=10, color=ink)
         ax.spines[:].set_visible(False)
         ax.set_axisbelow(True)
         ax.set_ylim(len(rows) - 0.5, -0.5)
         ax.set_yticks([])
         ax.tick_params(length=0, labelsize=9, colors=muted, pad=7)
-        ax.xaxis.set_major_locator(
-            MaxNLocator(nbins=3) if study else MultipleLocator(0.5)
-        )
+        ax.xaxis.set_major_locator(MaxNLocator(nbins=3 if study else 7))
         ax.xaxis.set_major_formatter(StrMethodFormatter("{x:g}×"))
         ax.grid(axis="x", color="#e2e8eb", lw=0.8)
         ax.axvline(1, color=muted, lw=1, ls="--", zorder=0)
@@ -199,23 +186,27 @@ def _chart(groups, api, path):
                 )
             if i and (study or not i % 2):
                 ax.axhline(i - 0.5, color="#d8e0e5", lw=0.8)
-            for value, dy, color in zip(
-                getattr(row, device), (-0.18, 0.18), colors, strict=True
-            ):
+            values = getattr(row, device)
+            if device == "wgpu" and row.windows is not None:
+                values += (row.windows,)
+            digits = precision(values)
+            offsets, width = latency_plot.geometry(len(values))
+            for value, dy, rt in zip(values, offsets, list(names)[:len(values)], strict=True):
                 y = i + dy
                 if value is None:
                     ax.text(0.02, y, "Unavailable", size=9, va="center", color=muted)
                     continue
                 largest = max(largest, value)
-                ax.barh(y, value, height=0.30, color=color)
-                suffix = " ‡" if device == "wgpu" and dy > 0 and row.hybrid else ""
-                if device in (row.sequential if dy < 0 else row.baseline_sequential):
+                ax.barh(y, value, height=width, color=names[rt][1])
+                suffix = " ‡" if device == "wgpu" and rt != "steelix" and row.hybrid else ""
+                if device in (row.sequential if rt == "steelix" else row.baseline_sequential):
                     suffix += " †"
                 ax.annotate(
-                    f"{value:.{precision(getattr(row, device))}f}×{suffix}",
+                    f"{value:.{digits}f}×{suffix}",
                     (value, y),
                     xytext=(5, 0),
                     textcoords="offset points",
+                    bbox=dict(boxstyle="square,pad=0.1", facecolor="white", edgecolor="none"),
                     va="center",
                     weight="bold",
                     size=9,
@@ -231,7 +222,7 @@ def _chart(groups, api, path):
             if any(r.hybrid for r in all_rows)
             else ""
         )
-        + ("" if study else "Steelix reads token embeddings on CPU.   ·   ")
+        + ("Steelix reads token embeddings on CPU.   ·   " if embeddings else "")
         + "Compare absolute speed separately."
         + (
             "   ·   † One call per sample."

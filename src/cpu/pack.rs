@@ -1,5 +1,6 @@
-//! Pack projection weights once at session creation.
+//! Pack projection and convolution weights once at session creation.
 use rayon::prelude::*;
+use std::{mem::MaybeUninit, ops::Range};
 
 const ROWS: usize = 32;
 const WIDTH: usize = 32;
@@ -22,65 +23,105 @@ fn compress_in_place(weights: &mut Vec<f32>) {
     weights.shrink_to_fit();
 }
 
-pub(super) fn projection(weights: &mut Vec<f32>, k: usize, n: usize, capacity: usize) {
+pub(super) fn projection(
+    weights: &mut Vec<f32>,
+    k: usize,
+    n: usize,
+    capacity: usize,
+) -> Range<usize> {
     // A single nonzero discarded bit requires the entire FP32 layout.
-    // Reject ordinary weights before scheduling a parallel scan.
-    let compact = weights
+    // Reject ordinary weights before allocating a compact panel.
+    let candidate = weights
         .iter()
         .take(WIDTH)
-        .all(|x| x.to_bits() & 0xffff == 0)
-        && weights
-            .par_chunks(32 * 1024)
-            .all(|chunk| chunk.iter().fold(0u32, |bits, x| bits | x.to_bits()) & 0xffff == 0);
+        .all(|x| x.to_bits() & 0xffff == 0);
+
     // Limit temporary storage to a stripe of at most 32 MiB for large weights.
     // Reallocation would briefly require another complete matrix.
-    if weights.len() >= 16 * 1024 * 1024
+    if weights.len() >= crate::arena::LARGE_MATRIX
         && (1024..=256 * 1024).contains(&n)
         && k >= 4 * ROWS
         && k.is_multiple_of(ROWS)
         && weights.capacity() >= capacity
     {
         in_place(weights, k, n);
-        if compact {
+        if candidate
+            && weights
+                .par_chunks(32 * 1024)
+                .all(|c| c.iter().fold(0u32, |bits, x| bits | x.to_bits()) & 0xffff == 0)
+        {
             compress_in_place(weights);
         }
-        return;
+        return 0..weights.len();
     }
-    if compact {
+
+    // Each worker checks the low bits while it packs its own columns.
+    // The original weights remain intact if any column needs full precision.
+    if candidate {
         let mut panels = vec![0.; capacity / 2];
-        panels
+        let exact = panels
             .par_chunks_exact_mut(16 * k)
-            .with_min_len(8)
+            .with_min_len(2)
             .enumerate()
-            .for_each(|(i, panel)| {
+            .all(|(i, panel)| {
                 let width = (n - i * WIDTH).min(WIDTH);
+                let mut bits = [0u32; WIDTH];
                 for (row, v) in panel.as_chunks_mut::<16>().0.iter_mut().enumerate() {
                     let source = &weights[row * n + i * WIDTH..];
-                    *v = if width == WIDTH {
-                        pair(source)
+                    let mut padded = [0.; WIDTH];
+                    let x = if width == WIDTH {
+                        &source[..WIDTH]
                     } else {
-                        let mut padded = [0.; WIDTH];
                         padded[..width].copy_from_slice(&source[..width]);
-                        pair(&padded)
+                        &padded
                     };
+                    for (seen, x) in bits.iter_mut().zip(x) {
+                        *seen |= x.to_bits();
+                    }
+                    *v = pair(x);
                 }
+                bits.iter().all(|w| w & 0xffff == 0)
             });
-        *weights = panels;
-        return;
+        if exact {
+            *weights = panels;
+            return 0..weights.len();
+        }
     }
-    let mut panels = vec![0.; capacity];
-    panels
-        .par_chunks_exact_mut(WIDTH * k)
-        .with_min_len(8)
+    let (panels, range) = dense::<WIDTH>(weights, n);
+    *weights = panels;
+    range
+}
+
+// The input is row-major. Group each worker's columns together and pad
+// the last panel so every repeated scan can load complete vectors.
+pub(super) fn dense<const WIDTH: usize>(weights: &[f32], n: usize) -> (Vec<f32>, Range<usize>) {
+    let panel_len = WIDTH.checked_mul(weights.len() / n).unwrap();
+    let capacity = panel_len.checked_mul(n.div_ceil(WIDTH)).unwrap();
+    // Align the first row so each 16-float load fits in one cache line.
+    let mut panels = Vec::<f32>::with_capacity(capacity + crate::arena::WEIGHT_PADDING);
+    let start = panels.as_ptr().align_offset(64);
+    panels.resize(start, 0.);
+    let dest = &mut panels.spare_capacity_mut()[..capacity];
+    // Avoid splitting small filters into tiny tasks.
+    dest.par_chunks_exact_mut(panel_len)
+        .with_min_len((16384 / panel_len).max(2))
         .enumerate()
         .for_each(|(i, panel)| {
             let width = (n - i * WIDTH).min(WIDTH);
             for (row, v) in panel.as_chunks_mut::<WIDTH>().0.iter_mut().enumerate() {
                 let start = row * n + i * WIDTH;
-                v[..width].copy_from_slice(&weights[start..start + width]);
+                if width == WIDTH {
+                    v.write_copy_of_slice(&weights[start..start + WIDTH]);
+                } else {
+                    v[..width].write_copy_of_slice(&weights[start..start + width]);
+                    v[width..].fill(MaybeUninit::new(0.));
+                }
             }
         });
-    *weights = panels;
+    // SAFETY: resize initialized the prefix. The remaining length is an
+    // exact multiple of panel_len, and every row includes its tail padding.
+    unsafe { panels.set_len(start + capacity) }
+    (panels, start..start + capacity)
 }
 
 // Work in stripes so the second pass moves contiguous tiles instead of scalars.
@@ -138,6 +179,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn dense_panels_are_aligned_and_pad_only_missing_channels() {
+        fn check<const W: usize>() {
+            let rows = 97;
+            for n in [W + 1, 2 * W, 33 * W - 1] {
+                let input: Vec<_> = (1..=rows * n).map(|i| i as f32).collect();
+                let (data, range) = dense::<W>(&input, n);
+                let packed = &data[range];
+                assert_eq!(packed.as_ptr().align_offset(64), 0);
+                assert_eq!(packed.len(), rows * n.next_multiple_of(W));
+                for (i, panel) in packed.chunks_exact(W * rows).enumerate() {
+                    for (src, dst) in input.chunks_exact(n).zip(panel.as_chunks::<W>().0) {
+                        let live = &src[i * W..n.min((i + 1) * W)];
+                        assert_eq!(&dst[..live.len()], live);
+                        assert!(dst[live.len()..].iter().all(|v| v.to_bits() == 0));
+                    }
+                }
+            }
+        }
+        check::<8>();
+        check::<16>();
+        check::<32>();
+    }
+
+    #[test]
     fn in_place_compression_keeps_padded_panels_bit_exact() {
         // Exercise the large-matrix path with a small stripe and partial
         // panels ending on either side of the 16-channel split.
@@ -147,7 +212,7 @@ mod tests {
             let mut weights = Vec::with_capacity(k * padded);
             weights.extend((0..k * n).map(|i| f32::from_bits((i as u32 * 40503) << 16)));
             let mut direct = weights.clone();
-            projection(&mut direct, k, n, k * padded);
+            assert_eq!(projection(&mut direct, k, n, k * padded), 0..k * padded / 2);
             in_place(&mut weights, k, n);
             compress_in_place(&mut weights);
             assert_eq!(weights.len(), k * padded / 2);

@@ -1,0 +1,421 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index 85da8f4..478e3f4 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -142,0 +143 @@ unicode-bidi = { version = "^0.3", optional = true }
++steelix = { path = "../../..", optional = true }
+diff --git a/src/device.rs b/src/device.rs
+index c92cf07..c7ed2be 100644
+--- a/src/device.rs
++++ b/src/device.rs
+@@ -11,0 +12,6 @@ pub enum Device {
++    /// Steelix on CPU.
++    #[cfg(feature = "steelix")]
++    SteelixCpu,
++    /// Steelix on WGPU.
++    #[cfg(feature = "steelix")]
++    SteelixWgpu,
+@@ -40,0 +47,4 @@ impl fmt::Display for Device {
++            #[cfg(feature = "steelix")]
++            Self::SteelixCpu => write!(f, "steelix-cpu"),
++            #[cfg(feature = "steelix")]
++            Self::SteelixWgpu => write!(f, "steelix-wgpu"),
+@@ -82,0 +93,4 @@ impl FromStr for Device {
++            #[cfg(feature = "steelix")]
++            "steelix-cpu" => Ok(Self::SteelixCpu),
++            #[cfg(feature = "steelix")]
++            "steelix-wgpu" => Ok(Self::SteelixWgpu),
+diff --git a/src/model.rs b/src/model.rs
+index 5c6c87f..877bab4 100644
+--- a/src/model.rs
++++ b/src/model.rs
+@@ -58,0 +59,8 @@ enum Backend {
++    #[cfg(feature = "steelix")]
++    Steelix {
++        session: Box<std::sync::Mutex<steelix::Session>>,
++        input: Box<ndarray::Array4<f32>>,
++        fixed_batch: Option<usize>,
++        mask: bool,
++        resize: Option<Box<Path>>,
++    },
+@@ -72,0 +81,2 @@ impl Backend {
++            #[cfg(feature = "steelix")]
++            Self::Steelix { .. } => unreachable!("a Steelix model has no ONNX Runtime session"),
+@@ -81,0 +92,2 @@ impl Backend {
++            #[cfg(feature = "steelix")]
++            Self::Steelix { .. } => unreachable!("a Steelix model has no ONNX Runtime session"),
+@@ -303,0 +316,8 @@ impl YOLOModel {
++        #[cfg(feature = "steelix")]
++        if matches!(
++            config.device,
++            Some(crate::Device::SteelixCpu | crate::Device::SteelixWgpu)
++        ) {
++            return Self::load_steelix(path, config);
++        }
++
+@@ -845,0 +866,96 @@ impl YOLOModel {
++        Self::native(
++            Backend::OpenVino(std::sync::Mutex::new(ov)),
++            config,
++            metadata,
++            imgsz,
++            "OpenVINO".to_owned(),
++            false,
++        )
++    }
++
++    #[cfg(feature = "steelix")]
++    fn steelix_session(
++        path: &Path,
++        config: &InferenceConfig,
++        batch: usize,
++        (h, w): (usize, usize),
++    ) -> Result<(steelix::Session, String)> {
++        Self::check_size((h, w))?;
++        let builder = steelix::Session::builder();
++        let builder = if config.device == Some(crate::Device::SteelixWgpu) {
++            builder.with_backend(steelix::gpu::Wgpu)
++        } else {
++            builder.with_backend(steelix::cpu::Cpu {
++                threads: intra_threads(config),
++            })
++        };
++        let session = builder
++            .with_input_shape([batch, 3, h, w])
++            .with_batch_size(batch)
++            .commit_from_file(path)
++            .map_err(|e| InferenceError::ModelLoadError(e.to_string()))?;
++        let provider = format!(
++            "Steelix {} (batch {})",
++            session.device_name(),
++            session.execution_batch_size()
++        );
++        Ok((session, provider))
++    }
++
++    #[cfg(feature = "steelix")]
++    fn load_steelix(path: &Path, config: InferenceConfig) -> Result<Self> {
++        use steelix::{session::Dimension, value::ElementType};
++        let info = steelix::Session::inspect_from_file(path)
++            .map_err(|e| InferenceError::ModelLoadError(e.to_string()))?;
++        let [input] = info.inputs.as_slice() else {
++            return Err(InferenceError::ModelLoadError("Expected one input".into()));
++        };
++        let Some([n, Dimension::Known(3), height, width]) = input.shape.as_deref() else {
++            return Err(InferenceError::ModelLoadError(
++                "Expected NCHW RGB input".into(),
++            ));
++        };
++        let known = |d: &Dimension| match d {
++            Dimension::Known(v) if *v > 0 => Some(*v),
++            _ => None,
++        };
++        // Warm up at one without pinning a dynamic input to single images.
++        let fixed_batch = match known(n) {
++            Some(b) if b > 1 => Some(b),
++            declared => config.batch.or(declared),
++        };
++        let batch = fixed_batch.unwrap_or(1);
++        let mut metadata = Self::read_properties(|key| info.metadata.custom(key))?;
++        let (h, w) = config.imgsz.map_or_else(
++            || metadata.imgsz_or_default(),
++            |size| stride_imgsz(size, metadata.stride),
++        );
++        let dynamic = known(height).is_none() || known(width).is_none();
++        let size = (known(height).unwrap_or(h), known(width).unwrap_or(w));
++        if let Some(requested) = config.imgsz {
++            warn_imgsz(requested, size, metadata.stride);
++        }
++        let (session, provider) = Self::steelix_session(path, &config, batch, size)?;
++        let mask = matches!(session.outputs(), [out]
++            if out.element_type() == ElementType::UInt8 && out.shape().len() == 3);
++        metadata.imgsz = Some(size);
++        let backend = Backend::Steelix {
++            session: Box::new(std::sync::Mutex::new(session)),
++            input: Box::new(ndarray::Array4::zeros((batch, 3, size.0, size.1))),
++            fixed_batch,
++            mask,
++            resize: (dynamic || fixed_batch.is_none()).then(|| path.into()),
++        };
++        Self::native(backend, config, metadata, size, provider, dynamic)
++    }
++
++    #[cfg(any(feature = "openvino-native", feature = "steelix"))]
++    fn native(
++        backend: Backend,
++        config: InferenceConfig,
++        metadata: ModelMetadata,
++        imgsz: (usize, usize),
++        execution_provider: String,
++        is_dynamic: bool,
++    ) -> Result<Self> {
++        let quantize = metadata.quantize;
+@@ -847 +963 @@ impl YOLOModel {
+-            backend: Backend::OpenVino(std::sync::Mutex::new(ov)),
++            backend,
+@@ -864,2 +980,2 @@ impl YOLOModel {
+-            execution_provider: "OpenVINO".to_owned(),
+-            is_dynamic: false,
++            execution_provider,
++            is_dynamic,
+@@ -1098,0 +1215,15 @@ impl YOLOModel {
++    #[cfg(feature = "steelix")]
++    fn steelix_forward<'s>(
++        session: &'s mut std::sync::Mutex<steelix::Session>,
++        x: &ndarray::Array4<f32>,
++    ) -> Result<(steelix::session::SessionOutputs<'s>, f64)> {
++        let error = |e: steelix::Error| InferenceError::InferenceError(e.to_string());
++        let session = session
++            .get_mut()
++            .unwrap_or_else(std::sync::PoisonError::into_inner);
++        let input = steelix::TensorRef::from_array_view(x.view()).map_err(error)?;
++        let start = Instant::now();
++        let outputs = session.run(steelix::inputs![input]).map_err(error)?;
++        Ok((outputs, start.elapsed().as_secs_f64() * 1000.0))
++    }
++
+@@ -1315,0 +1447,4 @@ impl YOLOModel {
++        #[cfg(feature = "steelix")]
++        if let Backend::Steelix { mask, .. } = &self.backend {
++            return *mask;
++        }
+@@ -1341,0 +1477,2 @@ impl YOLOModel {
++            #[cfg(feature = "steelix")]
++            Backend::Steelix { fixed_batch, .. } => *fixed_batch,
+@@ -1361,0 +1499,14 @@ impl YOLOModel {
++    fn check_size(target_size: (usize, usize)) -> Result<()> {
++        // Sanity check to prevent huge allocations from invalid imgsz
++        if target_size.0 > Self::MAX_IMGSZ || target_size.1 > Self::MAX_IMGSZ {
++            return Err(InferenceError::ConfigError(format!(
++                "Image size {}x{} exceeds maximum allowed {}x{}",
++                target_size.0,
++                target_size.1,
++                Self::MAX_IMGSZ,
++                Self::MAX_IMGSZ
++            )));
++        }
++        Ok(())
++    }
++
+@@ -1375,10 +1526 @@ impl YOLOModel {
+-        // Sanity check to prevent huge allocations from invalid imgsz
+-        if target_size.0 > Self::MAX_IMGSZ || target_size.1 > Self::MAX_IMGSZ {
+-            return Err(InferenceError::ConfigError(format!(
+-                "Image size {}x{} exceeds maximum allowed {}x{}",
+-                target_size.0,
+-                target_size.1,
+-                Self::MAX_IMGSZ,
+-                Self::MAX_IMGSZ
+-            )));
+-        }
++        Self::check_size(target_size)?;
+@@ -1400,0 +1543,4 @@ impl YOLOModel {
++            #[cfg(feature = "steelix")]
++            Backend::Steelix { session, input, .. } => {
++                Self::steelix_forward(session, input).map(drop)
++            }
+@@ -1439,0 +1586,4 @@ impl YOLOModel {
++        Self::read_properties(|key| model_metadata.custom(key))
++    }
++
++    fn read_properties(custom: impl Fn(&str) -> Option<String>) -> Result<ModelMetadata> {
+@@ -1469,2 +1619 @@ impl YOLOModel {
+-                model_metadata
+-                    .custom(key)
++                custom(key)
+@@ -1481 +1630 @@ impl YOLOModel {
+-            if let Some(value) = model_metadata.custom(key)
++            if let Some(value) = custom(key)
+@@ -2232,0 +2382,76 @@ impl YOLOModel {
++        #[cfg(feature = "steelix")]
++        if let Backend::Steelix {
++            session,
++            input,
++            mask,
++            resize,
++            ..
++        } = &mut self.backend
++        {
++            use rayon::prelude::*;
++            let (h, w) = target;
++            let shape = (images.len(), 3, h, w);
++            if input.dim() != shape {
++                let path = resize.as_deref().ok_or_else(|| {
++                    InferenceError::InferenceError("Input shape changed after load".to_owned())
++                })?;
++                let (next, provider) =
++                    Self::steelix_session(path, &self.config, images.len(), target)?;
++                self.execution_provider = provider;
++                **session = std::sync::Mutex::new(next);
++                **input = ndarray::Array4::zeros(shape);
++            }
++            let task = self.metadata.task;
++            let stretch = self.metadata.scale_fill();
++            let (preprocessed_results, image_arrays): (Vec<_>, Vec<_>) = input
++                .as_slice_mut()
++                .unwrap()
++                .par_chunks_exact_mut(3 * h * w)
++                .zip(images.par_iter())
++                .map(|(slot, image)| {
++                    let rgb = DynamicImage::ImageRgb8(image.to_rgb8());
++                    let pre = crate::preprocessing::prepare_slot(&rgb, target, task, stretch, slot);
++                    (pre, rgb_to_array(rgb.into_rgb8()))
++                })
++                .unzip();
++            let preprocess_time =
++                start_preprocess.elapsed().as_secs_f64() * 1000.0 / images.len() as f64;
++            let inference_shape = (h as u32, w as u32);
++            let semantic_mask_output = *mask;
++            let (outputs, ms) = Self::steelix_forward(session, input)?;
++            let speed = Speed::new(preprocess_time, ms / images.len() as f64, 0.0);
++            let error = |e: steelix::Error| InferenceError::InferenceError(e.to_string());
++            if semantic_mask_output {
++                let (shape, mask) = outputs[0].try_extract_tensor::<u8>().map_err(error)?;
++                return Ok(Self::semantic_mask_batch_results(
++                    &[(mask, shape.to_vec())],
++                    &self.metadata,
++                    image_arrays,
++                    paths,
++                    &speed,
++                    inference_shape,
++                    &self.config,
++                ));
++            }
++            let views = outputs
++                .values()
++                .map(|t| {
++                    let (shape, data) = t.try_extract_tensor::<f32>().map_err(error)?;
++                    Ok((data, shape.to_vec()))
++                })
++                .collect::<Result<Vec<_>>>()?;
++            let (main, features) = views.split_at(views.len().saturating_sub(self.metadata.embed));
++            return Ok(Self::postprocess_batch_results(
++                main,
++                &self.metadata,
++                &self.config,
++                &preprocessed_results,
++                image_arrays,
++                paths,
++                &speed,
++                inference_shape,
++                self.loose_iou,
++                features.first().filter(|_| self.track_features),
++            ));
++        }
++
+diff --git a/src/preprocessing.rs b/src/preprocessing.rs
+index bb88e5c..9e4a750 100644
+--- a/src/preprocessing.rs
++++ b/src/preprocessing.rs
+@@ -333,0 +334,24 @@ pub(crate) fn fused_zerocopy_preprocess<const CH: usize>(
++    let (h, w) = target_size;
++    let mut tensor = Array4::<f32>::uninit((1, 3, h, w));
++    fill_letterbox::<CH, _>(
++        src_raw,
++        src_w,
++        src_h,
++        target_size,
++        geom,
++        tensor.as_slice_mut().unwrap(),
++        std::mem::MaybeUninit::new,
++    );
++    // SAFETY: Every row in each plane has been filled, including padding.
++    unsafe { tensor.assume_init() }
++}
++
++fn fill_letterbox<const CH: usize, T: Copy + Send + Sync>(
++    src_raw: &[u8],
++    src_w: u32,
++    src_h: u32,
++    target_size: (usize, usize),
++    geom: &LetterboxGeometry,
++    out: &mut [T],
++    store: impl Fn(f32) -> T + Sync,
++) {
+@@ -336 +359,0 @@ pub(crate) fn fused_zerocopy_preprocess<const CH: usize>(
+-    use std::mem::MaybeUninit;
+@@ -346,0 +370 @@ pub(crate) fn fused_zerocopy_preprocess<const CH: usize>(
++    assert_eq!(out.len(), 3 * dst_h * dst_w);
+@@ -352 +376,2 @@ pub(crate) fn fused_zerocopy_preprocess<const CH: usize>(
+-        return Array4::from_elem((1, 3, dst_h, dst_w), LETTERBOX_NORM);
++        out.fill(store(LETTERBOX_NORM));
++        return;
+@@ -358,3 +383 @@ pub(crate) fn fused_zerocopy_preprocess<const CH: usize>(
+-    // ALLOCATE UNINITIALIZED: Saves ~0.2ms by not zeroing memory
+-    let mut tensor: Array4<MaybeUninit<f32>> = Array4::uninit((1, 3, dst_h, dst_w));
+-    let out_ptr = tensor.as_mut_ptr() as *mut f32;
++    let out_ptr = out.as_mut_ptr();
+@@ -382 +405,2 @@ pub(crate) fn fused_zerocopy_preprocess<const CH: usize>(
+-                    std::slice::from_raw_parts_mut(row.add(from), to - from).fill(LETTERBOX_NORM);
++                    std::slice::from_raw_parts_mut(row.add(from), to - from)
++                        .fill(store(LETTERBOX_NORM));
+@@ -423 +447 @@ pub(crate) fn fused_zerocopy_preprocess<const CH: usize>(
+-                        *o = f32::from(*p0.add(CH * x + c)) * INV_255;
++                        *o = store(f32::from(*p0.add(CH * x + c)) * INV_255);
+@@ -446 +470 @@ pub(crate) fn fused_zerocopy_preprocess<const CH: usize>(
+-                            *o = ((v + 2) >> 2) as f32 * INV_255;
++                            *o = store(((v + 2) >> 2) as f32 * INV_255);
+@@ -453,3 +476,0 @@ pub(crate) fn fused_zerocopy_preprocess<const CH: usize>(
+-
+-    // SAFETY: All elements have been initialized
+-    unsafe { tensor.assume_init() }
+@@ -524,0 +546,30 @@ pub fn preprocess_for_task(
++/// Write directly into one image slot of a reusable model input.
++#[cfg(feature = "steelix")]
++pub(crate) fn prepare_slot(
++    image: &DynamicImage,
++    target: (usize, usize),
++    task: Task,
++    stretch: bool,
++    out: &mut [f32],
++) -> PreprocessResult {
++    let (w, h) = image.dimensions();
++    let (scale, padding) = if task == Task::Classify {
++        let (resized, crop, scale) = center_crop_image(image, target);
++        fill_crop(&resized, crop, out, |v| f32::from(v) / 255.0);
++        (scale, (0., 0.))
++    } else {
++        let (geom, scale) = LetterboxGeometry::compute(w, h, target, stretch);
++        let rgb = as_rgb8(image);
++        fill_letterbox::<3, _>(rgb.as_raw(), w, h, target, &geom, out, |x| x);
++        (scale, (geom.pad_top as f32, geom.pad_left as f32))
++    };
++    PreprocessResult {
++        tensor: Array4::zeros((0, 0, 0, 0)),
++        tensor_f16: None,
++        orig_shape: (h, w),
++        scale,
++        padding,
++        stretched: task != Task::Classify && stretch,
++    }
++}
++
+@@ -536 +587 @@ fn image_to_tensor<T: Clone>(
+-    mut convert: impl FnMut(u8) -> T,
++    convert: impl FnMut(u8) -> T,
+@@ -537,0 +589,16 @@ fn image_to_tensor<T: Clone>(
++    let mut tensor = Array4::from_elem((1, 3, height, width), zero);
++    fill_crop(
++        image,
++        (left, top, width, height),
++        tensor.as_slice_mut().unwrap(),
++        convert,
++    );
++    tensor
++}
++
++fn fill_crop<T>(
++    image: &RgbImage,
++    (left, top, width, height): (usize, usize, usize, usize),
++    out: &mut [T],
++    mut convert: impl FnMut(u8) -> T,
++) {
+@@ -541,2 +607,0 @@ fn image_to_tensor<T: Clone>(
+-    let mut tensor = Array4::from_elem((1, 3, height, width), zero);
+-
+@@ -544 +609 @@ fn image_to_tensor<T: Clone>(
+-    let (r_slice, rest) = tensor.as_slice_mut().unwrap().split_at_mut(height * width);
++    let (r_slice, rest) = out.split_at_mut(height * width);
+@@ -557,2 +621,0 @@ fn image_to_tensor<T: Clone>(
+-
+-    tensor

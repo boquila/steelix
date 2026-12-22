@@ -7,6 +7,7 @@ from pathlib import Path
 
 import batch_scaling
 import latency_plot
+import webgpu_trace
 
 METRICS = {
     "samples_per_second": "Rate ↑",
@@ -28,14 +29,14 @@ METRICS = {
 }
 
 
-def validate_inputs(model, inputs):
+def validate_inputs(model, inputs, *, batches=(1, 4, 8)):
     """Verify the exact graph and feed represented by each suite batch."""
     import re
 
     from study import GEMMA, GEMMA_FILES, MANIFEST, MODELS, PHOTOS
     from text_inputs import PASSAGES, TEXT_HASHES
 
-    if not isinstance(inputs, dict) or set(inputs) != {"1", "4", "8"}:
+    if not isinstance(inputs, dict) or set(inputs) != {str(b) for b in batches}:
         raise ValueError(f"{model} has missing or extra benchmark inputs")
     spec = MANIFEST["suite"][model]
     photos = [*PHOTOS, *(f"{name} (horizontal flip)" for name in PHOTOS)]
@@ -113,12 +114,13 @@ def validate_protocol(data):
     ):
         raise ValueError("Changed benchmark methodology")
     # Older, byte-identical records did not repeat the policy in checks.
+    windows = data.get("windows_webgpu", {})
     checks = [
         row
-        for row in data["checks"]
+        for row in data["checks"] + windows.get("checks", [])
         if "graph_validation" in data or "cpu_fallback_allowed" in row
     ]
-    for row in data["trials"] + checks:
+    for row in data["trials"] + windows.get("trials", []) + checks:
         fallback = (
             data["model"] in ("dinov3-vits16", GEMMA)
             and row["runtime"] == "ort"
@@ -128,9 +130,46 @@ def validate_protocol(data):
             raise ValueError("Changed benchmark provider policy")
 
 
+def validate_series(suite, *, final=False):
+    models = suite["models"]
+    windows = models[0].get("windows_webgpu", {}).get("libraries")
+    if final and models[0]["host"]["platform"].startswith("Windows") and not windows:
+        raise ValueError("Final Windows comparison requires --dawn-vulkan and --windows-control")
+    if suite.get("schema") == "steelix-inference-comparison-v3" and not windows:
+        raise ValueError("Missing Windows WebGPU results")
+    if any(m.get("windows_webgpu", {}).get("libraries") != windows for m in models):
+        raise ValueError("Mixed Windows WebGPU libraries")
+
+
+def validate_webgpu(data):
+    """The extra Windows series must be a complete second ONNX Runtime path."""
+    win = data["windows_webgpu"]
+    dll = "webgpu_dawn.dll"
+    vk = data["host"]["libraries"].get(dll, "")
+    stock = win["libraries"].get(dll, "")
+    if (win["api"] != "D3D12" or data["host"].get("ort_webgpu") != "Vulkan"
+            or vk == stock or any(len(h) != 64 or set(h) - set("0123456789abcdef") for h in (stock, vk))):
+        raise ValueError("Missing or identical WebGPU libraries")
+
+    def gpu(row):
+        return row["runtime"] == "ort" and row["backend"] == "wgpu"
+
+    if not all(gpu(t) for t in win["trials"] + win["checks"]):
+        raise ValueError("Packaged WebGPU series contains another backend")
+    for record, api in [(data, "vulkan"), (win, "d3d12")]:
+        trials = [r for r in record["trials"] if gpu(r)]
+        if len(trials) != 15 or any(t.get("webgpu_api") != api for t in trials):
+            raise ValueError(f"Incomplete or mixed WebGPU trials for {api}")
+        for row in record["checks"]:
+            if gpu(row):
+                if row.get("webgpu_api") != api:
+                    raise ValueError(f"Mislabeled WebGPU check for {api}")
+                webgpu_trace.validate(row, (data["model"], row["batch"], api))
+
+
 def valid_outputs(model, batch, outputs):
     """Keep elementwise checks on every task output. Also check each text vector."""
-    from study import GEMMA
+    from study import GEMMA, SPECIESNET
 
     if not outputs:
         return False
@@ -140,6 +179,7 @@ def valid_outputs(model, batch, outputs):
             ("output0", [batch, 116, 8400]),
             ("output1", [batch, 32, 160, 160]),
         ],
+        SPECIESNET: [("Identity:0", [batch, 2498])],
         "dinov3-vits16": [("image_embeds", [batch, 384])],
         "perch-v2": [
             ("embedding", [batch, 1536]),
@@ -154,6 +194,8 @@ def valid_outputs(model, batch, outputs):
     }
     if signatures != expected.get(model):
         return False
+    if model == SPECIESNET and outputs[0].get("changed_labels") != 0:
+        return False
     if model != GEMMA:
         return all(o["outside_tolerance"] == 0 for o in outputs)
     for o, count in zip(outputs, (128 * batch, batch), strict=True):
@@ -166,6 +208,27 @@ def valid_outputs(model, batch, outputs):
         ):
             return False
     return outputs[1]["outside_tolerance"] == 0
+
+
+def valid_checks(data):
+    """Require one checked result for every batch, backend and runtime."""
+    expected = {
+        (batch, device, rt)
+        for batch in (1, 4, 8)
+        for device in ("cpu", "wgpu")
+        for rt in ("ort", "steelix")
+    }
+    checks = data.get("checks", [])
+    if "windows_webgpu" in data:
+        stock = data["windows_webgpu"]["checks"]
+        if (len(stock) != 3 or {c["batch"] for c in stock} != {1, 4, 8}
+                or not all(valid_outputs(data["model"], c["batch"], c["outputs"]) for c in stock)):
+            return False
+    return len(checks) == len(expected) and expected == {
+        (c["batch"], c["backend"], c["runtime"])
+        for c in checks
+        if valid_outputs(data["model"], c["batch"], c["outputs"])
+    }
 
 
 def outcome(a, b, higher=False):
@@ -183,9 +246,17 @@ def sequential_label(steelix, ort):
     return f" ({who} sequential)"
 
 
+def comparisons(groups):
+    """Count CPU once and evaluate each WebGPU implementation separately."""
+    for device, batch, pair in groups:
+        yield device, batch, {"steelix": pair["steelix"], "ort": pair["ort"]}
+        if "windows" in pair:
+            yield "D3D12", batch, {"steelix": pair["steelix"], "ort": pair["windows"]}
+
+
 def matrix(results):
     for data, groups in results:
-        for device, batch, pair in groups:
+        for device, batch, pair in comparisons(groups):
             a, b = pair["steelix"], pair["ort"]
             scores = {}
             for key in METRICS:
@@ -206,7 +277,7 @@ def batch_gains(results, models):
         (case.model, device, batch): outcome(*pair, higher=True)
         for batch in (4, 8)
         for case in batch_scaling.suite_scaling(results, models, batch)
-        for device, pair in [("CPU", case.cpu), ("GPU", case.wgpu)]
+        for device, pair in case.comparisons()
     }
 
 
@@ -217,7 +288,7 @@ def chart(results, models, path):
     rows = list(matrix(results))
     gains = batch_gains(results, models)
     columns = list(METRICS.items())
-    columns.insert(1, ("batch_gain", "Gain ↑"))
+    columns.insert(1, ("batch_gain", "Scaling ↑"))
     api, baseline, fallback = latency_plot.gpu_backends(results, models)
     fig, ax = plt.subplots(figsize=(18, 2.35 + 0.38 * len(rows)))
     left = -6
@@ -237,11 +308,14 @@ def chart(results, models, path):
             weight="bold" if bold else "normal",
         )
 
+    windows = latency_plot.has_windows(results)
     label(left, -3.5, "Which runtime leads?", True, 16, True)
+    if windows:
+        label(0, -3.5, "Steelix WGPU/Vulkan vs ONNX Runtime WebGPU on the listed graphics API", True, 11, True)
     label(
         left,
         -2.55,
-        "S = Steelix    ·    O = ONNX Runtime    ·    = tie    ·    ? missing    ·    ↑ higher wins    ·    ↓ lower wins    ·    Gain = throughput relative to batch 1",
+        "S = Steelix    ·    O = ONNX Runtime    ·    = tie    ·    ? missing    ·    ↑ higher wins    ·    ↓ lower wins    ·    Scaling = throughput relative to each runtime’s own batch 1",
         True,
         10,
     )
@@ -260,7 +334,8 @@ def chart(results, models, path):
     for i, (name, device, batch, scores) in enumerate(rows):
         if i == 0 or name != rows[i - 1][0]:
             label(left, i + 0.5, models[name][0], True, 10, True)
-        label(-2.05, i + 0.5, "CPU" if device == "CPU" else "WGPU*", True)
+        graphics = "Vulkan" if windows else "WGPU*"
+        label(-2.05, i + 0.5, graphics if device == "GPU" else device, True)
         label(-0.72, i + 0.5, f"B{batch}")
         if batch != 1:
             scores["batch_gain"] = gains[models[name][0], device, batch]
@@ -277,7 +352,9 @@ def chart(results, models, path):
     label(
         left,
         len(rows) + 0.55,
-        f"B = batch size   ·   * Steelix {api} vs ONNX Runtime {baseline}   ·   CPU has no VRAM measurement",
+        ("B = batch size   ·   D3D12 = Direct3D 12 (Windows package)   ·   CPU has no VRAM measurement"
+         if windows else
+         f"B = batch size   ·   * Steelix {api} vs ONNX Runtime {baseline}   ·   CPU has no VRAM measurement"),
         True,
         10,
     )
@@ -325,6 +402,7 @@ def audit(suite, hub, urls):
         legacy = dict.fromkeys(methods, "file_sha256")
         if model.get("graph_validation", legacy) != methods:
             raise ValueError("Missing or incorrect graph validation method")
+    validate_series(suite)
     builds = suite["models"][0]["binaries"]
     expected_binaries = {r: builds[r + "-timing"] for r in ("steelix", "ort")}
     if any(v.get("binaries") != expected_binaries for v in hub.values()):
@@ -334,45 +412,22 @@ def audit(suite, hub, urls):
         if data["binaries"] != builds:
             raise ValueError("Mixed benchmark executables")
         results.append((data, summarize(data, [trial_row(t) for t in data["trials"]])))
-        expected = {
-            (batch, device, rt)
-            for batch in (1, 4, 8)
-            for device in BACKENDS
-            for rt in ("ort", "steelix")
-        }
-        actual = {
-            (c["batch"], c["backend"], c["runtime"])
-            for c in data["checks"]
-            if valid_outputs(data["model"], c["batch"], c["outputs"])
-        }
-        signatures = {
-            tuple((o["name"], tuple(o["shape"][1:])) for o in c["outputs"])
-            for c in data["checks"]
-        }
-        if (
-            actual != expected
-            or len(data["checks"]) != len(expected)
-            or len(signatures) != 1
-            or any(
-                o["shape"][:1] != [c["batch"]]
-                for c in data["checks"]
-                for o in c["outputs"]
-            )
-        ):
+        if not valid_checks(data):
             yield data["model"], "output check", "missing or failed"
-    labels = {
-        (
-            model["model"],
-            device,
-            batch,
-        ): f"{model['model']} {pair['steelix']['backend']} vs {pair['ort']['backend']} batch {batch}"
-        for model, groups in results
-        for device, batch, pair in groups
-    }
+    labels = {}
+    for model, groups in results:
+        for device, batch, pair in comparisons(groups):
+            api = "D3D12" if device == "D3D12" else model["host"].get("ort_webgpu")
+            backend = pair["ort"]["backend"]
+            if device != "CPU" and api:
+                backend = backend.replace("WebGPU", f"WebGPU/{api}")
+            labels[model["model"], device, batch] = (
+                f"{model['model']} {pair['steelix']['backend']} vs {backend} batch {batch}"
+            )
     at_floor = {
         (model["model"], device, batch, key)
         for model, groups in results
-        for device, batch, pair in groups
+        for device, batch, pair in comparisons(groups)
         for key in METRICS
         if key.startswith(("rust_", "asan_"))
         and all(v["alloc"].get(key) == 0 for v in pair.values())
@@ -397,9 +452,12 @@ def audit(suite, hub, urls):
     ]:
         for case in cases:
             current_api = api or hub_api({case.model: hub[case.model]}, (1, batch))
-            gpu = f"{current_api} vs WebGPU" + (" + CPU" if case.hybrid else "")
-            for device, provider in (("cpu", "CPU"), ("wgpu", gpu)):
-                status = outcome(*getattr(case, device), higher=True)
+            for kind, rates in case.comparisons():
+                device = "cpu" if kind == "CPU" else "wgpu"
+                graphics = "D3D12" if kind == "D3D12" else first["host"].get("ort_webgpu")
+                gpu = f"{current_api} vs WebGPU" + (f"/{graphics}" if graphics else "")
+                provider = "CPU" if device == "cpu" else gpu + (" + CPU" if case.hybrid else "")
+                status = outcome(*rates, higher=True)
                 if status != "steelix":
                     calls = sequential_label(
                         device in case.sequential, device in case.baseline_sequential
@@ -448,9 +506,11 @@ if __name__ == "__main__":
     from study import MODELS
 
     docs = Path(__file__).resolve().parents[1] / "docs"
+    suite = json.loads((docs / "performance-comparison.json").read_bytes())
+    validate_series(suite, final=True)
     findings = list(
         audit(
-            json.loads((docs / "performance-comparison.json").read_bytes()),
+            suite,
             json.loads((docs / "hub-results.json").read_bytes()),
             [f"{name}.onnx" for name in MODELS],
         )

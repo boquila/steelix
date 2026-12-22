@@ -9,6 +9,8 @@ pub struct Model {
     pub graph: Option<Graph>,
     #[prost(message, repeated, tag = "8")]
     pub opsets: Vec<Opset>,
+    #[prost(map = "string, string", tag = "14")]
+    pub properties: std::collections::HashMap<String, String>,
 }
 #[derive(Clone, Message)]
 pub struct Opset {
@@ -68,6 +70,8 @@ pub struct Tensor {
     pub dtype: i32,
     #[prost(float, repeated, tag = "4")]
     pub floats: Vec<f32>,
+    #[prost(int32, repeated, tag = "5")]
+    pub int32_data: Vec<i32>,
     #[prost(int64, repeated, tag = "7")]
     pub ints: Vec<i64>,
     #[prost(string, tag = "8")]

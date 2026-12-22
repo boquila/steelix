@@ -308,25 +308,26 @@ fn independent(s: &Step, kernel: Kernel, slots: &[Slot], batch: usize) -> bool {
                 && size(2) == *width
         }
         #[cfg(target_arch = "x86_64")]
-        Op::MatMul { m, k, n } if let Kernel::Window { groups, heads } = kernel => {
-            // The mask repeats once per group of windows. Starting that
-            // cycle at zero must select the same mask in every part.
-            (4..=5).contains(&s.src.len())
-                && !constant(0)
-                && (1..s.src.len()).all(constant)
-                && m == k
-                && *n == 32
-                && matches!(*m, 16 | 32 | 64)
-                && groups
-                    .checked_mul(heads)
-                    .and_then(|v| v.checked_mul(*m * 32))
-                    .and_then(|v| v.checked_mul(batch))
-                    == Some(s.len)
-                && s.len.checked_mul(3) == Some(size(0))
-        }
-        #[cfg(target_arch = "x86_64")]
-        Op::MatMul { m, k, n }
-            if (*m / batch) >= 1024
+        Op::MatMul { m, k, n } => {
+            if let Kernel::Window { groups, heads } = kernel {
+                // The mask repeats once per group of windows. Starting that
+                // cycle at zero must select the same mask in every part.
+                return (4..=5).contains(&s.src.len())
+                    && !constant(0)
+                    && (1..s.src.len()).all(constant)
+                    && m == k
+                    && *n == 32
+                    && matches!(*m, 16 | 32 | 64)
+                    && groups
+                        .checked_mul(heads)
+                        .and_then(|v| v.checked_mul(*m * 32))
+                        .and_then(|v| v.checked_mul(batch))
+                        == Some(s.len)
+                    && s.len.checked_mul(3) == Some(size(0));
+            }
+            // post::fuse checked the broadcast widths. Only split direct
+            // panels because paired panels already carry full-batch row bounds.
+            (*m / batch) >= 1024
                 && m.is_multiple_of(batch)
                 && m.checked_mul(*n) == Some(s.len)
                 && *k > 0
@@ -335,24 +336,21 @@ fn independent(s: &Step, kernel: Kernel, slots: &[Slot], batch: usize) -> bool {
                 && !constant(0)
                 && m.checked_mul(*k) == Some(size(0))
                 && constant(1)
-                && k.checked_mul(*n) == Some(size(1)) =>
-        {
-            // post::fuse checked the broadcast widths. Only split direct
-            // panels because paired panels already carry full-batch row bounds.
-            match kernel {
-                Kernel::Generic => s.src.len() == 2,
-                Kernel::Projected(post::Finish::Gelu(_), Panels::Direct) => {
-                    s.src.len() == 3 && constant(2)
+                && k.checked_mul(*n) == Some(size(1))
+                && match kernel {
+                    Kernel::Generic => s.src.len() == 2,
+                    Kernel::Projected(post::Finish::Gelu(_), Panels::Direct) => {
+                        s.src.len() == 3 && constant(2)
+                    }
+                    Kernel::Projected(post::Finish::Residual(scaled), Panels::Direct) => {
+                        s.src.len() == 4 + usize::from(scaled)
+                            && constant(2)
+                            && !constant(3)
+                            && size(3) == s.len
+                            && (!scaled || constant(4))
+                    }
+                    _ => false,
                 }
-                Kernel::Projected(post::Finish::Residual(scaled), Panels::Direct) => {
-                    s.src.len() == 4 + usize::from(scaled)
-                        && constant(2)
-                        && !constant(3)
-                        && size(3) == s.len
-                        && (!scaled || constant(4))
-                }
-                _ => false,
-            }
         }
         Op::Binary { shape, a, b, .. } => {
             generic

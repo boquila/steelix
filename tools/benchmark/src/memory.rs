@@ -31,6 +31,7 @@ impl Monitor {
                 .filter_map(|adapter| adapter.cast().ok())
                 .collect();
             let (mut peak, mut samples) = (0, 0);
+            let mut finished = false;
             loop {
                 let mut total = 0;
                 for adapter in &adapters {
@@ -45,12 +46,15 @@ impl Monitor {
                 }
                 samples += 1;
                 peak = peak.max(total);
-                if !matches!(
-                    rx.recv_timeout(Duration::from_millis(5)),
-                    Err(mpsc::RecvTimeoutError::Timeout)
-                ) {
+                // One last query while the session is still live. Small
+                // graphs can finish every call between periodic samples.
+                if finished {
                     break;
                 }
+                finished = !matches!(
+                    rx.recv_timeout(Duration::from_millis(5)),
+                    Err(mpsc::RecvTimeoutError::Timeout)
+                );
             }
             (peak, samples)
         });

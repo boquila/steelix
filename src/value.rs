@@ -61,6 +61,7 @@ impl<'a> TensorRef<'a> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ElementType {
     Float32,
+    UInt8,
     Int32,
     Int64,
     Bool,
@@ -70,6 +71,7 @@ impl TryFrom<i32> for ElementType {
     fn try_from(value: i32) -> Result<Self> {
         Ok(match value {
             1 => Self::Float32,
+            2 => Self::UInt8,
             6 => Self::Int32,
             7 => Self::Int64,
             9 => Self::Bool,
@@ -84,6 +86,7 @@ impl TryFrom<i32> for ElementType {
 pub(crate) enum OutputData {
     #[default]
     Float,
+    UInt8(Vec<u8>),
     Int32(Vec<i32>),
     Int64(Vec<i64>),
     Bool(Vec<bool>),
@@ -155,6 +158,7 @@ impl Tensor {
         let n = self.data.len();
         self.typed = match ty {
             ElementType::Float32 => OutputData::Float,
+            ElementType::UInt8 => OutputData::UInt8(vec![0; n]),
             ElementType::Int32 => OutputData::Int32(vec![0; n]),
             ElementType::Int64 => OutputData::Int64(vec![0; n]),
             ElementType::Bool => OutputData::Bool(vec![false; n]),
@@ -177,6 +181,13 @@ impl Tensor {
         match &mut self.typed {
             OutputData::Int64(dst) => indices(dst, &self.data)?,
             OutputData::Int32(dst) => indices(dst, &self.data)?,
+            OutputData::UInt8(dst) => {
+                for (out, &v) in dst.iter_mut().zip(&self.data) {
+                    let byte = v as u8;
+                    ensure!(f32::from(byte) == v, "invalid UINT8 output");
+                    *out = byte;
+                }
+            }
             OutputData::Bool(dst) => {
                 for (out, &v) in dst.iter_mut().zip(&self.data) {
                     ensure!(v == 0. || v == 1., "invalid boolean output");
@@ -196,6 +207,7 @@ impl Tensor {
         self.shape[0] = rows;
         self.data.resize(n, 0.);
         match &mut self.typed {
+            OutputData::UInt8(v) => v.resize(n, 0),
             OutputData::Int32(v) => v.resize(n, 0),
             OutputData::Int64(v) => v.resize(n, 0),
             OutputData::Bool(v) => v.resize(n, false),
@@ -255,6 +267,7 @@ macro_rules! element {
         }
     };
 }
+element!(u8, UInt8);
 element!(i32, Int32);
 element!(i64, Int64);
 element!(bool, Bool);
@@ -263,6 +276,7 @@ element!(bool, Bool);
 pub enum ValueType {
     Tensor { shape: Vec<usize> },
     Int64Tensor { shape: Vec<usize> },
+    UInt8Tensor { shape: Vec<usize> },
     Int32Tensor { shape: Vec<usize> },
     BoolTensor { shape: Vec<usize> },
 }
@@ -282,6 +296,7 @@ impl Outlet {
         match &self.dtype {
             ValueType::Tensor { shape }
             | ValueType::Int64Tensor { shape }
+            | ValueType::UInt8Tensor { shape }
             | ValueType::Int32Tensor { shape }
             | ValueType::BoolTensor { shape } => shape,
         }
@@ -290,6 +305,7 @@ impl Outlet {
         match self.dtype {
             ValueType::Tensor { .. } => ElementType::Float32,
             ValueType::Int64Tensor { .. } => ElementType::Int64,
+            ValueType::UInt8Tensor { .. } => ElementType::UInt8,
             ValueType::Int32Tensor { .. } => ElementType::Int32,
             ValueType::BoolTensor { .. } => ElementType::Bool,
         }
@@ -303,6 +319,7 @@ impl Outlet {
             dtype: match element {
                 ElementType::Float32 => ValueType::Tensor { shape },
                 ElementType::Int64 => ValueType::Int64Tensor { shape },
+                ElementType::UInt8 => ValueType::UInt8Tensor { shape },
                 ElementType::Int32 => ValueType::Int32Tensor { shape },
                 ElementType::Bool => ValueType::BoolTensor { shape },
             },

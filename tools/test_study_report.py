@@ -6,6 +6,7 @@ import unittest
 from copy import deepcopy
 from pathlib import Path
 from statistics import median
+from unittest.mock import patch
 
 from batch_scaling import hub_scaling
 from benchmark_models import detection_errors, failed, reusable
@@ -14,11 +15,13 @@ from study_report import (
     BATCHES,
     DATA,
     MODELS,
+    chart,
     clear_lead,
     hub_api,
     latency,
     low_score_only,
     matches,
+    paired_snapshot,
     render,
     validate_coverage,
     win_count,
@@ -367,9 +370,50 @@ class StudyReportTests(unittest.TestCase):
                         )
                         self.assertAlmostEqual(value, batch * one / larger)
 
+    def test_hub_legend_identifies_each_backend_and_its_bars(self):
+        from matplotlib.colors import to_hex
+        from latency_plot import bar_keys
+
+        records = {"dinov3-vits16": self.rows["dinov3-vits16"]}
+        with patch("matplotlib.figure.Figure.savefig", autospec=True) as save:
+            chart(records, 1, None)
+        ax = save.call_args.args[0].axes[0]
+        keys = bar_keys("WGPU (Vulkan)", "WebGPU (Vulkan)", windows=False)
+        entries = [item for panel in keys.values() for item in panel.values()]
+        self.assertTrue({name for name, _ in entries} <= {t.get_text() for t in ax.texts})
+        expected = [to_hex(color) for _, color in entries]
+        self.assertEqual(len(set(expected)), 4)
+        colors = [to_hex(p.get_facecolor()) for p in ax.patches]
+        self.assertEqual(colors[:4], expected)
+        self.assertEqual(colors[-4:], expected)
+
+    def test_snapshot_requires_one_matching_pair_of_executables(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            suite = json.loads((DATA.parent / "performance-comparison.json").read_bytes())
+            models = suite["models"]
+
+            def snapshot():
+                (out / "performance-comparison.json").write_text(json.dumps(suite))
+                return paired_snapshot(self.rows, out)
+
+            original = snapshot()
+            self.assertEqual(original["revision"], models[0]["revision"])
+            row = next(iter(self.rows.values()))
+            with patch.dict(row["steelix-cpu-1"]["trials"][0], elapsed_ns=12345):
+                self.assertNotEqual(snapshot()["hub_sha256"], original["hub_sha256"])
+            with patch.dict(models[-1], revision="a" * 40):
+                self.assertIsNone(snapshot())
+            with patch.dict(models[-1]["binaries"], {"ort-timing": "f" * 64}):
+                self.assertIsNone(snapshot())
+            with patch.dict(next(iter(self.rows.values()))["binaries"], steelix="0" * 64):
+                self.assertIsNone(snapshot())
+
     def test_regeneration(self):
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp)
+            file = DATA.parent / "performance-comparison.json"
+            (out / file.name).write_bytes(file.read_bytes())
             render(self.rows, out)
             self.assertTrue((out / "assets/hub-batching.png").is_file())
             markdown = (out / "hub.md").read_text(encoding="utf-8")

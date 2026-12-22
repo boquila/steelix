@@ -69,6 +69,18 @@ impl Layout {
         })
     }
 
+    // A packed constant still lives in its own Vec. Resolve any alignment
+    // padding here so inference reads the exact panel slice without a branch.
+    #[cfg(target_arch = "x86_64")]
+    pub(super) fn packed(&mut self, id: usize, range: Range<usize>) {
+        if range.start != 0 {
+            if self.ranges.len() <= id {
+                self.ranges.resize(id + 1, None);
+            }
+            self.ranges[id] = Some(range);
+        }
+    }
+
     // Called after packing, when new constants and padded lengths are final.
     pub(super) fn lower(
         self,
@@ -76,13 +88,17 @@ impl Layout {
         kernels: &mut Vec<Kernel>,
     ) -> Result<(Target, Vec<Command>)> {
         let locate = |id: usize| -> Result<Target> {
+            let slot = p.slots.get(id).context("invalid CPU slot")?;
             if let Some(Some(range)) = self.ranges.get(id) {
                 return Ok(Target {
-                    owner: self.arena,
+                    owner: if slot.initial.is_some() {
+                        id
+                    } else {
+                        self.arena
+                    },
                     range: range.clone(),
                 });
             }
-            let slot = p.slots.get(id).context("invalid CPU slot")?;
             Ok(Target {
                 owner: id,
                 range: 0..slot.initial.as_ref().map_or(slot.size, Vec::len),
@@ -227,6 +243,31 @@ mod tests {
         }
     }
 
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn aligned_constants_skip_padding_in_imported_and_direct_plans() {
+        for imported in [false, true] {
+            let mut p = graph();
+            let mut layout = if imported {
+                Layout::imported(&mut p, &[]).unwrap()
+            } else {
+                Layout::default()
+            };
+            let mut padded = vec![-7.; 3];
+            padded.extend_from_slice(&[2.; 16]);
+            p.slots[6].initial = Some(padded);
+            layout.packed(6, 3..19);
+            let (_, steps) = layout.lower(&mut p, &mut vec![]).unwrap();
+            let mut slots: Vec<_> = p
+                .slots
+                .into_iter()
+                .map(|s| s.initial.unwrap_or_else(|| vec![0.; s.size]))
+                .collect();
+            let (_, src) = steps[3].split(&mut slots);
+            assert_eq!(src(1), [2.; 16]);
+        }
+    }
+
     #[test]
     fn arena_splits_keep_output_swaps_and_direct_plans_intact() {
         let cpu = Cpu { threads: 2 };
@@ -301,76 +342,86 @@ mod tests {
     #[test]
     fn shared_projection_and_multipart_concat_survive_repeated_calls() -> Result<()> {
         use crate::backend::{Activation, Conv};
-        let weights: Vec<f32> = (0..8 * 64).map(|i| f32::from(i / 64 == i % 8)).collect();
-        let mut slots: Vec<_> = [64, 512, 64, 512, 1024, 64, 512, 1024]
-            .into_iter()
-            .map(|size| Slot {
-                size,
-                initial: None,
-            })
-            .collect();
-        slots[1].initial = Some(weights.clone());
-        slots[2].initial = Some(vec![0.; 64]);
-        let conv = |input, dst| Step {
-            op: Op::Conv(Conv {
-                input: [1, 2, 4, 8],
-                output: [1, 2, 4, 64],
-                kernel: [1, 1],
-                stride: [1, 1],
-                pad: [0, 0],
-                groups: 1,
-                activation: Activation::Identity,
-            }),
-            src: vec![input, 1, 2],
-            dst,
-            len: 512,
-        };
-        let copy = |src, to| Step {
-            op: Op::Copy {
-                rows: 8,
-                width: 64,
-                from: 0,
-                to,
-                src_pitch: 64,
-                dst_pitch: 128,
-            },
-            src: vec![src],
-            dst: 4,
-            len: 1024,
-        };
-        let neg = |src, dst, len| Step {
-            op: Op::Map(Map::Neg),
-            src: vec![src],
-            dst,
-            len,
-        };
-        let p = Plan {
-            slots,
-            input: 0,
-            input_shape: vec![1, 2, 4, 8],
-            outputs: vec![7, 1],
-            output_shapes: vec![vec![1024], vec![512]],
-            steps: vec![
-                conv(0, 3),
-                copy(3, 0),
-                neg(0, 5, 64),
-                conv(5, 6),
-                copy(6, 64),
-                neg(4, 7, 1024),
-            ],
-        };
-        let mut exec = Cpu { threads: 2 }.compile_imported(ImportedPlan(p))?;
-        let mut out = [
-            Tensor::from_array(([1024], vec![0.; 1024]))?,
-            Tensor::from_array(([512], vec![0.; 512]))?,
-        ];
-        for shift in [4., -7., 2.] {
-            let input: Vec<_> = (0..64).map(|i| i as f32 + shift).collect();
-            exec.run(&input, &mut out)?;
-            assert_eq!(out[1].as_slice(), weights);
-            for (i, &value) in out[0].as_slice().iter().enumerate() {
-                let x = input[i / 128 * 8 + i % 8];
-                assert_eq!(value, if i % 128 < 64 { -x } else { x });
+        // Full single panels, a padded tail and multiple panels.
+        for channels in [8, 16, 17, 32, 64] {
+            let pitch = channels * 2;
+            let len = 8 * channels;
+            let joined = 8 * pitch;
+            let weights: Vec<f32> = (0..len)
+                .map(|i| f32::from(i / channels == i % channels % 8))
+                .collect();
+            let mut slots: Vec<_> = [64, len, channels, len, joined, 64, len, joined]
+                .into_iter()
+                .map(|size| Slot {
+                    size,
+                    initial: None,
+                })
+                .collect();
+            slots[1].initial = Some(weights.clone());
+            slots[2].initial = Some(vec![0.; channels]);
+            let conv = |input, dst| Step {
+                op: Op::Conv(Conv {
+                    input: [1, 2, 4, 8],
+                    output: [1, 2, 4, channels],
+                    kernel: [1, 1],
+                    stride: [1, 1],
+                    pad: [0, 0],
+                    groups: 1,
+                    activation: Activation::Identity,
+                }),
+                src: vec![input, 1, 2],
+                dst,
+                len,
+            };
+            let copy = |src, to| Step {
+                op: Op::Copy {
+                    rows: 8,
+                    width: channels,
+                    from: 0,
+                    to,
+                    src_pitch: channels,
+                    dst_pitch: pitch,
+                },
+                src: vec![src],
+                dst: 4,
+                len: joined,
+            };
+            let neg = |src, dst, len| Step {
+                op: Op::Map(Map::Neg),
+                src: vec![src],
+                dst,
+                len,
+            };
+            let p = Plan {
+                slots,
+                input: 0,
+                input_shape: vec![1, 2, 4, 8],
+                outputs: vec![7, 1],
+                output_shapes: vec![vec![joined], vec![len]],
+                steps: vec![
+                    conv(0, 3),
+                    copy(3, 0),
+                    neg(0, 5, 64),
+                    conv(5, 6),
+                    copy(6, channels),
+                    neg(4, 7, joined),
+                ],
+            };
+            let cpu = Cpu { threads: 2 };
+            for mut exec in [cpu.compile(&p)?, cpu.compile_imported(ImportedPlan(p))?] {
+                let mut out = [
+                    Tensor::from_array(([joined], vec![0.; joined]))?,
+                    Tensor::from_array(([len], vec![0.; len]))?,
+                ];
+                for shift in [4., -7., 2.] {
+                    let input: Vec<_> = (0..64).map(|i| i as f32 + shift).collect();
+                    exec.run(&input, &mut out)?;
+                    assert_eq!(out[1].as_slice(), weights);
+                    for (i, &value) in out[0].as_slice().iter().enumerate() {
+                        let x = input[i / pitch * 8 + i % channels % 8];
+                        assert_eq!(value, if i % pitch < channels { -x } else { x });
+                    }
+                }
             }
         }
         Ok(())

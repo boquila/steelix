@@ -390,6 +390,15 @@ fn transformer_shaders_validate() {
             1,
             1920,
         ),
+        (
+            Op::GridSample {
+                image: [2, 2, 3],
+                points: 4,
+                align_corners: false,
+            },
+            2,
+            16,
+        ),
         (Op::GlobalAveragePool { spatial: 257 }, 1, 3),
         (Op::MatMul { m: 3, k: 385, n: 7 }, 2, 42),
         (
@@ -495,8 +504,7 @@ fn transformer_shaders_validate() {
 
 // Use a single logical step to test the shader independently of importer
 // rewrites. compile_imported also exercises the five-binding Vulkan layout.
-fn check(op: Op, inputs: &[&[f32]], expected: &[f32]) {
-    let len = expected.len();
+fn evaluate(op: Op, inputs: &[&[f32]], len: usize) -> Tensor {
     let dst = inputs.len();
     let mut slots: Vec<_> = inputs
         .iter()
@@ -530,7 +538,13 @@ fn check(op: Op, inputs: &[&[f32]], expected: &[f32]) {
         data: vec![0.; len],
     }];
     runner.run(inputs[0], &mut out).unwrap();
-    for (i, (&a, &b)) in out[0].as_slice().iter().zip(expected).enumerate() {
+    let [result] = out;
+    result
+}
+
+fn check(op: Op, inputs: &[&[f32]], expected: &[f32]) {
+    let output = evaluate(op, inputs, expected.len());
+    for (i, (&a, &b)) in output.as_slice().iter().zip(expected).enumerate() {
         assert!(
             (a - b).abs() <= 2e-5 * (1. + b.abs()),
             "index {i}: got {a}, expected {b}"
@@ -859,14 +873,43 @@ fn narrow_case(ic: usize, oc: usize, k: usize) -> Conv {
 
 #[test]
 #[ignore = "requires a WGPU adapter"]
+fn unaligned_convolution_does_not_accumulate_zero_after_the_final_channel() {
+    let c = Conv {
+        activation: Activation::Identity,
+        ..narrow_case(65, 17, 1)
+    };
+    let x = vec![-0.; c.input.iter().product()];
+    let out = evaluate(
+        Op::Conv(c),
+        &[&x, &[1.; 65 * 17], &[-0.; 17]],
+        c.output.iter().product(),
+    );
+    assert!(
+        out.as_slice()
+            .iter()
+            .all(|v| v.to_bits() == (-0.0f32).to_bits())
+    );
+}
+
+#[test]
+#[ignore = "requires a WGPU adapter"]
 fn narrow_convolutions_on_wgpu() {
     // Include all three possible vec4 tails of a 16-channel panel.
     for (ic, oc, k) in [
+        (3, 24, 3),
+        (3, 32, 5),
         (16, 16, 3),
         (20, 28, 3),
         (24, 24, 3),
         (28, 68, 3),
+        // Odd output channels and incomplete row, input and weight tiles.
+        (28, 19, 3),
+        (16, 33, 3),
+        (23, 30, 3),
+        (69, 43, 1),
         (64, 32, 3),
+        (256, 128, 1),
+        (128, 256, 3),
         (192, 32, 1),
         (512, 16, 1),
         (512, 32, 1),
@@ -875,6 +918,13 @@ fn narrow_convolutions_on_wgpu() {
         if ic == 28 {
             c.stride = [2, 2];
             c.output = [2, 7, 6, oc];
+        } else if oc >= 128 {
+            // Cover both an image boundary inside a tile and a partial last tile.
+            // The strided case bypasses the Winograd transform for 3×3 filters.
+            let stride = if k == 3 { 2 } else { 1 };
+            c.stride = [stride; 2];
+            c.input = [2, 4 * stride + 1, 4 * stride + 1, ic];
+            c.output = [2, 5, 5, oc];
         }
         let values = |n: usize, seed: usize| {
             (0..n)
@@ -932,12 +982,21 @@ fn tall_case() -> Conv {
 }
 
 #[test]
-fn tall_convolution_covers_partial_tiles() {
+fn tiled_convolution_covers_partial_tiles() {
     use super::super::Kernel;
-    for (side, tile) in [(87, 32), (89, 64)] {
+    for (side, inputs, outputs, columns, tile) in [
+        (5, 128, 256, 8, 8),
+        (87, 16, 68, 2, 32),
+        (89, 16, 68, 2, 64),
+        (45, 36, 76, 2, 32),
+        (47, 36, 64, 1, 32),
+        (47, 36, 76, 3, 64),
+        (47, 36, 96, 3, 64),
+        (47, 36, 100, 2, 32),
+    ] {
         let c = Conv {
-            input: [2, side, side, 16],
-            output: [2, side, side, 68],
+            input: [2, side, side, inputs],
+            output: [2, side, side, outputs],
             ..tall_case()
         };
         let step = Step {
@@ -948,7 +1007,7 @@ fn tall_convolution_covers_partial_tiles() {
         };
         let kernel = Kernel::Standard(&step);
         let rows = (2 * side * side).div_ceil(tile) as u32;
-        assert_eq!(kernel.program().1, [2, rows]);
+        assert_eq!(kernel.program().1, [columns, rows]);
         assert_staged_projection(&kernel);
     }
 }
@@ -957,6 +1016,12 @@ fn tall_convolution_covers_partial_tiles() {
 #[ignore = "requires a WGPU adapter"]
 fn tall_convolution_on_wgpu() {
     check_tall_convolution(tall_case());
+    // Cross images and finish partial row, column and depth panels.
+    check_tall_convolution(Conv {
+        input: [2, 47, 45, 36],
+        output: [2, 47, 45, 76],
+        ..tall_case()
+    });
     check_tall_convolution(Conv {
         input: [2, 131, 171, 24],
         output: [2, 131, 171, 24],
@@ -1253,8 +1318,17 @@ fn depthwise_case(w: usize, k: usize) -> Conv {
 #[ignore = "requires a WGPU adapter"]
 fn depthwise_strips_on_wgpu() {
     // Odd widths, both halo sizes, a partial tile and independent samples.
-    for (w, k) in [(17, 3), (24, 5), (19, 5)] {
-        let c = depthwise_case(w, k);
+    for (w, k, channels) in [
+        (17, 3, 128),
+        (24, 5, 128),
+        (19, 5, 128),
+        (35, 3, 8),
+        (9, 5, 32),
+    ] {
+        let mut c = depthwise_case(w, k);
+        c.input[3] = channels;
+        c.output[3] = channels;
+        c.groups = channels;
         let [b, h, _, ch] = c.input;
         let values = |n: usize, seed: usize| {
             (0..n)
@@ -1374,6 +1448,7 @@ fn projection_tiles_do_not_cross_batch_edges() {
     for (m, k, n) in [
         (1, 256, 12),
         (7, 288, 68),
+        (4097, 32, 64),
         (129, 384, 256),
         (513, 384, 1024),
         (833, 384, 640),
@@ -1434,6 +1509,7 @@ fn projection_stages_each_depth_slice_in_order() {
         (1553, 384, 256),
         (1553, 512, 384),
         (2071, 512, 256),
+        (4103, 64, 128),
     ] {
         let x: Vec<_> = (1..=2 * m * k).map(|i| i as f32).collect();
         let mut w = vec![0.0; 2 * k * n];
@@ -3259,4 +3335,49 @@ fn short_activation_and_mean_match_unfused_on_wgpu() -> crate::Result<()> {
         }
     }
     Ok(())
+}
+
+#[test]
+fn fully_covered_dispatches_share_pipelines_across_batch_sizes() {
+    use crate::gpu::Kernel;
+    let map = |len| {
+        super::generate(&Step {
+            op: Op::Map(Map::Neg),
+            len,
+            src: vec![0],
+            dst: 1,
+        })
+    };
+    assert_eq!(map(512).0, map(1024).0);
+    assert_ne!(map(512).1, map(1024).1);
+    assert_ne!(map(511).0, map(512).0);
+    assert_ne!(map(512).0, map(128 * 65_536).0);
+
+    let filter = |b, w, side| {
+        let c = Conv {
+            input: [b, 64, w, 128],
+            output: [b, 64, w, 128],
+            stride: [1, 1],
+            pad: [side / 2; 2],
+            groups: 1,
+            activation: Activation::Silu,
+            kernel: [side; 2],
+        };
+        if side == 3 {
+            Kernel::Winograd(c).generate()
+        } else {
+            super::generate(&Step {
+                op: Op::Conv(c),
+                len: c.output.iter().product(),
+                src: vec![0, 1, 2],
+                dst: 3,
+            })
+        }
+    };
+    for side in [1, 3] {
+        let (source, grid) = filter(4, 64, side);
+        let (other, larger) = filter(8, 64, side);
+        assert_eq!(source, other);
+        assert_ne!(grid, larger);
+    }
 }

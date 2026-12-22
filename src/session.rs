@@ -12,7 +12,7 @@ pub(crate) mod batch;
 mod blocks;
 mod inspect;
 mod padded;
-pub use inspect::{Dimension, ModelInfo, TensorInfo};
+pub use inspect::{Dimension, ModelInfo, ModelMetadata, TensorInfo};
 pub use padded::PaddedSession;
 use std::{collections::HashMap, ops::Index, path::Path};
 
@@ -25,6 +25,7 @@ pub struct Session {
     values: Vec<Tensor>,
     exec: Box<dyn Executable>,
     execution_batch: usize,
+    metadata: ModelMetadata,
 }
 pub struct SessionBuilder {
     backend: Box<dyn Backend>,
@@ -72,13 +73,23 @@ impl SessionBuilder {
     }
     fn commit(
         mut self,
-        read: impl FnMut() -> Result<Model>,
+        mut read: impl FnMut() -> Result<Model>,
         directory: Option<&Path>,
     ) -> Result<Session> {
         if let Some(ready) = self.backend.prepare() {
             self.backend = ready;
         }
-        let mut session = self.specialize(read, directory)?;
+        // Preserve the properties on the same pass that loads the weights.
+        let mut metadata = ModelMetadata::default();
+        let mut session = self.specialize(
+            || {
+                let mut model = read()?;
+                metadata.0 = std::mem::take(&mut model.properties);
+                Ok(model)
+            },
+            directory,
+        )?;
+        session.metadata = metadata;
         let mut slots = Vec::new();
         for (i, outlet) in session.outputs.iter().enumerate() {
             if outlet.element_type() != ElementType::Float32 {
@@ -170,6 +181,7 @@ impl SessionBuilder {
                     outputs,
                     values,
                     execution_batch: 1,
+                    metadata: ModelMetadata::default(),
                     exec: Box::new(Independent(single)),
                 })
             }
@@ -231,6 +243,7 @@ impl SessionBuilder {
             lookups,
             checks,
             execution_batch,
+            metadata: ModelMetadata::default(),
             outputs,
             values,
             exec,
@@ -245,6 +258,10 @@ impl Session {
             shapes: HashMap::new(),
             batch: None,
         }
+    }
+    /// Custom model properties, available without reopening the file.
+    pub fn metadata(&self) -> Result<&ModelMetadata> {
+        Ok(&self.metadata)
     }
     pub fn inputs(&self) -> &[Outlet] {
         &self.inputs

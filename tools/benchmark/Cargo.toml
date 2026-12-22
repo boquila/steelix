@@ -5,15 +5,21 @@ edition = "2024"
 publish = false
 
 [features]
+default = ["ort"]
 allocations = ["dep:stats_alloc"]
 heap = ["allocations"]
+
+[[bin]]
+name = "ort-bench"
+path = "src/bin/ort-bench.rs"
+required-features = ["ort"]
 
 [dependencies]
 steelix = { path = "../.." }
 ndarray = "0.17"
 serde_json = "1"
 stats_alloc = {version = "0.1",optional = true}
-ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "download-binaries", "copy-dylibs", "tls-rustls", "api-24", "webgpu"] }
+ort = { version = "=2.0.0-rc.15", optional = true, default-features = false, features = ["std", "download-binaries", "copy-dylibs", "tls-rustls", "api-24", "webgpu"] }
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = ["Win32_Graphics_Dxgi","Win32_System_Threading","Win32_System_ProcessStatus"] }

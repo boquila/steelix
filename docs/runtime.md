@@ -5,6 +5,7 @@
 | Use the CPU | Default, up to 8 threads. AVX-512 when supported. |
 | CPU placement on Windows | With multiple L3 caches, Steelix prefers separate cores sharing one cache. Larger pools can span caches with equal core counts. Set `STEELIX_NO_AFFINITY=1` to leave placement to Windows. |
 | Use WGPU | Insert `.with_backend(steelix::gpu::Wgpu)` after `Session::builder()` |
+| Read an exporter setting | `session.metadata()?.custom("task")` returns the saved string when present. Use `Session::inspect_from_file(path)?.metadata` before loading. |
 | Check the backend | `session.device_name()` reports the CPU or graphics adapter and API. On Windows, Steelix tries discrete Vulkan first unless you set `WGPU_BACKEND`. |
 | Build without WGPU | `--no-default-features` |
 | Supply a YOLO11n-seg photo | 640 × 640 RGB, values from 0 to 1, all red pixels then green then blue |
@@ -17,9 +18,10 @@
 
 | Requirement | Supported |
 | --- | --- |
-| Model | Trusted ONNX, opset 11+, nodes in dependency order, embedded weights or external FP32 and INT64 files relative to the graph |
+| Model | Trusted ONNX, opset 11+ or a limited subset of 7–10, nodes in dependency order, embedded weights or external FP32, INT64 and Boolean files relative to the graph |
+| Opsets 7–10 | Common image and matrix operations with the original attribute rules. Slice accepts one axis and unit steps. Unsupported signatures fail during import. |
 | Input | Contiguous FP32 arrays or INT64 IDs and masks, up to 8 dimensions each |
-| Output | FP32, INT32, INT64 and Boolean. Use `outputs["name"].try_extract_array::<i64>()?` for class IDs. |
+| Output | FP32, UINT8, INT32, INT64 and Boolean. Use `outputs["name"].try_extract_array::<i64>()?` for class IDs. |
 | Image count and size | Fixed per session. Set symbolic dimensions with `.with_input_shape([1, 3, 640, 640])` |
 | Limitations | No runtime shape changes, quantized models or full schema validation. IDs and intermediate integers must fit exactly in FP32. Integer outputs must lie strictly between −2²⁴ and 2²⁴ |
 
@@ -41,6 +43,7 @@ Inspection skips operators and external weights. It cannot confirm that a model 
 | Model | Input | Preparation | Output |
 | --- | --- | --- | --- |
 | YOLO26n-seg | `[B, 3, 640, 640]` | Red, green and blue planes scaled to 0–1 | Raw detections and mask prototypes for the [dense export](performance-comparison.md#reproduce) |
+| SpeciesNet v4.0.0a | `[B, 480, 480, 3]` | RGB values scaled to 0–1, with the three colors together for each pixel | `Identity:0` contains 2,498 class scores per image |
 | DINOv3 ViT-S/16 | `[B, 3, 224, 224]` | Scale RGB to 0–1, subtract `[0.485, 0.456, 0.406]` and divide by `[0.229, 0.224, 0.225]` per channel | `image_embeds` describes each image with 384 values |
 | Perch v2 | `[B, 160000]` | Five seconds of mono audio at 32 kHz per clip | Labels, audio embeddings and spectrogram |
 | EmbeddingGemma 300M | Two INT64 arrays `[B, 128]` | Token IDs and a mask with 1 for text and 0 for padding | 768 values per token and 768 per passage |
@@ -88,30 +91,31 @@ let session = steelix::Session::builder()
 | Set other dimensions | Call `.with_input_shape([2, 3, 512, 512])` for HerdNet or `.with_input_shape([2, 1, 224, 469])` for AudioBirds. |
 | Use a fixed batch-1 graph | Only enable batch specialization for independent samples with a leading batch dimension. Verify new exports against single-sample runs. |
 | Read outputs | `try_extract_tensor::<T>()` preserves the declared ONNX type. `as_slice()` exposes the underlying FP32 values. |
-| Compare models | [36-model ONNX case study](hub.md) |
+| Compare batching | [BoquilaHub](hub.md) · [Ultralytics](ultralytics.md) |
 
 ## ONNX operators
 
-Support covers the forms used by the [tested ONNX graphs](hub-results.json). Other combinations of attributes and types may be unsupported.
+These operators cover the ONNX graphs in the [BoquilaHub](hub.md) and [Ultralytics](ultralytics.md) case studies. Other combinations of attributes and types may be unsupported.
 
 | Operators | Limits |
 | --- | --- |
-| Conv, ConvTranspose | 2D with explicit padding and unit dilation. Grouped Conv. Non-overlapping ConvTranspose or depthwise 4 × 4 with stride 2 and padding 1. |
-| AveragePool, MaxPool, GlobalAveragePool, BatchNormalization | 2D local pooling. Padded averages include padding. MaxPool returns values only. Constant channel parameters for batch normalization. |
+| Conv, ConvTranspose | 2D with unit dilation. Grouped Conv with explicit, VALID or SAME padding. Non-overlapping ConvTranspose or depthwise 4 × 4 with stride 2 and padding 1. |
+| AveragePool, MaxPool, GlobalAveragePool, GlobalMaxPool, BatchNormalization | 2D local pooling. Padded averages include padding. MaxPool returns values only and supports ceiling mode. Batch normalization accepts feature matrices or images with constant channel parameters. |
 | MatMul, Gemm | Matching batch dimensions or a shared right matrix. Gemm supports transpose flags, unit alpha and beta, optional row bias. |
-| LayerNormalization, Softmax, Gelu, Erf, Relu, Sigmoid | Last-axis layer normalization. GELU supports the error function and tanh approximation. |
+| LayerNormalization, Softmax, Gelu, Erf, Relu, Sigmoid, HardSigmoid, HardSwish | Last-axis layer normalization. GELU supports the error function and tanh approximation. |
 | SimplifiedLayerNormalization, CumSum | Last-axis RMS normalization with FP32 scale. Forward inclusive sums with a constant axis. |
 | RotaryEmbedding, MultiHeadAttention | `com.microsoft` v1. Full split-half rotation and self-attention with dense additive masks. No past or present key/value cache. |
 | Add, Sub, Mul, Div, Max, Mod, Pow | Two operands with broadcasting. Integer indices must fit exactly in FP32. |
 | Abs, Ceil, Clip, Cos, Exp, Floor, Log, Neg, Sin, Sqrt | Elementwise floating-point math with static clip limits. |
-| Greater, GreaterOrEqual, Less, Equal, Not, Cast | Numeric comparisons. Cast to FP32, small integer indices or boolean values. |
+| Greater, GreaterOrEqual, Less, Equal, And, Xor, Not, Where, Cast | Elementwise comparisons and selection with broadcasting. Cast to FP32, small integer indices, UINT8 or Boolean. Return UINT8 labels directly or widen them with Cast before arithmetic. |
 | ReduceL2, ReduceMax, ReduceMean, ReduceSum, ArgMax | Consecutive reduction axes. ArgMax chooses the first maximum. |
 | Gather, GatherElements, TopK | GatherElements requires matching non-indexed dimensions. TopK selects the largest values on the last axis. Indices must fit exactly in FP32 (maximum 2²⁴). |
 | Concat, Split, Slice, Reshape, Flatten, Transpose, Squeeze, Unsqueeze, Expand, Tile | Static sizes, axes and slice bounds. |
-| Pad, Resize | Zero or reflect padding. Integer asymmetric nearest-floor upsampling or 2D half-pixel linear interpolation with explicit sizes. |
+| Pad, Resize | Zero or reflect padding in dimension order. Omit the optional axes input. Integer asymmetric nearest-floor upsampling or bilinear interpolation with half-pixel or aligned-corner coordinates. Supply sizes or scales giving whole output dimensions. |
+| GridSample | 2D bilinear with zero padding, either corner alignment. |
 | DFT, STFT | One-sided real forward transforms with power-of-two lengths from 2 to 1024. STFT requires a matching window. |
-| Shape, Size, Range, Constant, ConstantOfShape, Identity | Resolved at load time when all inputs are known. FP32 and int64 tensor constants. |
-| If, Where, ScatterND, SplitToSequence, SequenceAt | Static conditions, indices and updates for shape calculations. Explicit split lengths and constant sequence positions. |
+| Shape, Size, Range, Constant, ConstantOfShape, Identity | Resolved at load time when all inputs are known. FP32, INT64 and Boolean tensor constants. |
+| If, ScatterND, SplitToSequence, SequenceAt | Static conditions, indices and updates for shape calculations. ScatterND accepts assignment only. Explicit split lengths and constant sequence positions. |
 
 ## Backend development and memory reuse
 
@@ -122,9 +126,11 @@ Support covers the forms used by the [tested ONNX graphs](hub-results.json). Oth
 | [Caller-built plans](../src/backend/direct.rs) | CPU and WGPU check slot sizes, input counts and operand shapes at compile time. Supply valid runtime indices and exact input and output buffers. |
 | [CPU](../src/cpu) | Reuse the session's Rayon thread pool and tensor buffers. AVX-512 kernels reuse packed weights. Eligible 3 × 3 filters share a Winograd scratch buffer across layers. |
 | [WGPU](../src/gpu) | Reuse pipelines, bind groups, tensor and transfer buffers. The portable path records a compute pass per call. Fused attention avoids storing a full table of token scores. |
+| [WGPU/Vulkan weight upload](../src/gpu/replay/weights.rs) | During loading, the CPU reuses one buffer to transform filters. For large uploads it can fill one page while the GPU copies the other. The two pages use 8 MiB total and are released before inference. |
 | [WGPU (Vulkan HAL)](../src/gpu/replay.rs) | Replay a pre-recorded command buffer on compatible Windows and Linux devices. Independent dispatches run together. Later groups reuse their storage. If one device buffer would exceed the limit, Steelix tries a smaller layout before falling back to portable WGPU. |
 | [Classifier fusion](../src/import/fold.rs) | Combine matrix multiplication and maximum selection when only the highest score is needed. Each clip keeps its own scores. |
-| New device | Implement `backend::Backend::compile` and return a `backend::Executable`. Allocate once per slot and fill the provided outputs in `run`. Override `compile_owned` to take ownership of the weights. |
+| [New device](../src/backend.rs) | Implement `backend::Backend::compile` and return a `backend::Executable`. Allocate buffers once and fill the provided outputs in `run`. |
+| [Device startup](../src/gpu/opening.rs) | Use `prepare` to start device setup during model import. Override `compile_owned` to take ownership of the weights. Both hooks are optional. |
 
 Slot sizes are capacities in floats. Step lengths describe the current output. Copy steps may fill different ranges of one destination.
 
@@ -145,4 +151,7 @@ python tools/compare.py yolo11n-seg.onnx --image photo.jpg
 | Include WGPU tests | `cargo test --release -- --include-ignored` |
 | Compare CPU only | `--backend cpu` |
 | Use seeded random pixels | Omit `--image` |
-| Refresh the full comparison | [Prepare the four models](performance-comparison.md#reproduce) and run `python tools/benchmark_performance.py` |
+| Check one change | `python tools/quick.py yolo11n-seg --study hub` reuses the model downloaded above. It times both Steelix backends and checks outputs against ONNX Runtime CPU. |
+| Check several sizes | Add `--batches 1 4 8` to build once and test all three sizes. |
+| Focus on one backend | Add `--backend cpu` or `--backend wgpu`. [Choose another model or batch](../tools/ultralytics/README.md#try-one-change). |
+| Publish the README plot | [Prepare the models](performance-comparison.md#reproduce) and run the [final Windows comparison](../tools/ultralytics/README.md#match-the-graphics-api) with `--windows-control`. |

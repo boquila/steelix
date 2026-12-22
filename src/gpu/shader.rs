@@ -445,8 +445,18 @@ fn standard(s: &Step, skip_padding: bool, target: Target<'_>) -> Program {
             Activation::Relu => "dst[i]=max(0.0,a[i]);",
             Activation::Silu => "dst[i]=a[i]/(1.0+exp(-a[i]));",
             Activation::Identity => "dst[i]=a[i];",
+            Activation::HardSwish => "dst[i]=a[i]*clamp(a[i]*(1.0/6.0)+0.5,0.0,1.0);",
         }
         .into(),
+        Op::Where {
+            shape,
+            strides: [mask, yes, no],
+        } => format!(
+            "dst[i]=select(bias[{}],b[{}],a[{}]!=0.0);",
+            index(shape, no),
+            index(shape, yes),
+            index(shape, mask)
+        ),
         Op::Binary { kind, shape, a, b } => {
             let symbol = match kind {
                 Binary::Add => "+",
@@ -474,6 +484,8 @@ fn standard(s: &Step, skip_padding: bool, target: Target<'_>) -> Program {
                     Binary::Greater => "select(0.0,1.0,x>y)".into(),
                     Binary::Less => "select(0.0,1.0,x<y)".into(),
                     Binary::Equal => "select(0.0,1.0,x==y)".into(),
+                    Binary::And => "select(0.0,1.0,x!=0.0 && y!=0.0)".into(),
+                    Binary::Xor => "select(0.0,1.0,(x!=0.0)!=(y!=0.0))".into(),
                     _ => format!("x {symbol} y"),
                 };
                 format!(
@@ -709,15 +721,22 @@ fn standard(s: &Step, skip_padding: bool, target: Target<'_>) -> Program {
     let blocks = count.div_ceil(128);
     let gx = blocks.min(65535);
     let gy = blocks.div_ceil(gx);
-    writeln!(
-        code,
-        "@compute @workgroup_size(128) fn main(@builtin(global_invocation_id) id:vec3<u32>){{
-        let i=id.x+id.y*{}u;if(i>={count}u){{return;}}
-        {body}
-    }}",
-        gx * 128
-    )
-    .unwrap();
+    code.push_str(
+        "@compute @workgroup_size(128) fn main(@builtin(global_invocation_id) id:vec3<u32>){",
+    );
+    // Fully covered one-dimensional dispatches can share a pipeline
+    // across batch sizes. The bounds live in the dispatch itself.
+    if gy == 1 && count.is_multiple_of(128) {
+        code.push_str("let i=id.x;");
+    } else {
+        write!(
+            code,
+            "let i=id.x+id.y*{}u;if(i>={count}u){{return;}}",
+            gx * 128
+        )
+        .unwrap();
+    }
+    writeln!(code, "{body}}}").unwrap();
     cleared((code, [gx as u32, gy as u32]))
 }
 
@@ -728,6 +747,11 @@ pub(super) fn activate(code: &mut String, var: &str, ty: &str, kind: Activation)
         Activation::Relu => write!(code, "{var}=max({ty}(0.0),{var});").unwrap(),
         Activation::Sigmoid => write!(code, "{var}={ty}(1.0)/({ty}(1.0)+exp(-{var}));").unwrap(),
         Activation::Silu => write!(code, "{var}={var}/(1.0+exp(-{var}));").unwrap(),
+        Activation::HardSwish => write!(
+            code,
+            "{var}={var}*clamp({var}*(1.0/6.0)+{ty}(0.5),{ty}(0.0),{ty}(1.0));"
+        )
+        .unwrap(),
     }
 }
 
@@ -747,15 +771,20 @@ fn conv(c: Conv, types: &mut [&str], count: &mut usize, skip_padding: bool) -> S
     }
     let channels = oc / v;
     *count /= v;
+    // Four outputs per invocation still leave eight full workgroups
+    // at this size. Reuse weights and neighboring input columns.
     if depth
         && vector
-        && *count >= 32768
+        && *count >= 4096
         && w >= 4
         && matches!(c.kernel, [3, 3] | [5, 5])
         && c.stride == [1, 1]
         && c.pad == [kh / 2, kw / 2]
         && c.input == c.output
-        && matches!(c.activation, Activation::Identity | Activation::Silu)
+        && matches!(
+            c.activation,
+            Activation::Identity | Activation::Silu | Activation::HardSwish
+        )
     {
         types[0] = "vec4<f32>";
         return depthwise(c, count);
@@ -816,6 +845,16 @@ fn conv(c: Conv, types: &mut [&str], count: &mut usize, skip_padding: bool) -> S
             .unwrap();
         }
         body.push('}');
+    } else if c.groups == 1 && cin == 3 && vector {
+        // RGB pixels span three scalars. Keep the tap loop and expand
+        // just the three channel products in their original order.
+        for k in 0..3 {
+            write!(
+                body,
+                "acc=fma(vec4<f32>(a[pos*3u+{k}u]),b[(tap*3u+{k}u)*{channels}u+j],acc);"
+            )
+            .unwrap();
+        }
     } else {
         let ty = types[1];
         write!(body,"let start=pos*{ic}u+(j/{}u)*{cin}u;
@@ -939,9 +978,7 @@ fn depthwise(c: Conv, count: &mut usize) -> String {
         if !w.is_multiple_of(TILE) {
             write!(body, "if(x+{p}u<{w}u){{").unwrap();
         }
-        if matches!(c.activation, Activation::Silu) {
-            write!(body, "z{p}=z{p}/(1.0+exp(-z{p}));").unwrap();
-        }
+        activate(&mut body, &format!("z{p}"), "vec4<f32>", c.activation);
         write!(body, "dst[(row*{w}u+x+{p}u)*{channels}u+j]=z{p};").unwrap();
         if !w.is_multiple_of(TILE) {
             body.push('}');

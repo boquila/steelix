@@ -14,7 +14,102 @@ pub(super) fn tiled(
     maximum: bool,
     target: Target<'_>,
 ) -> Option<(String, [u32; 2])> {
+    if let Some(c) = conv
+        && (!shape[2].is_multiple_of(4)
+            || (!c.input[3].is_multiple_of(4) && c.stride != c.kernel && shape[1] >= 64))
+    {
+        return unaligned(c, shape[0], shape[1], shape[2]);
+    }
     panels(shape, len, conv, maximum, Input::Ordinary, target)
+}
+
+// An incomplete input or output vec4 can straddle pixel boundaries.
+// Stage scalar image lanes and gather four filter columns per thread.
+// Disjoint patches already have a vector loader in panels().
+fn unaligned(c: Conv, m: usize, k: usize, n: usize) -> Option<(String, [u32; 2])> {
+    let grid = [n.div_ceil(32), m.div_ceil(32)];
+    if m < 64 || n < 16 || k < 64 || grid.into_iter().any(|d| d > 65_535) {
+        return None;
+    }
+    let [_, h, w, ic] = c.input;
+    let [_, oh, ow, _] = c.output;
+    let [sy, sx] = c.stride;
+    let [py, px] = c.pad;
+    let kw = c.kernel[1];
+    let mut code = format!(
+        "
+        @group(0) @binding(0) var<storage,read> a:array<f32>;
+        @group(0) @binding(1) var<storage,read> b:array<f32>;
+        @group(0) @binding(2) var<storage,read> bias:array<f32>;
+        @group(0) @binding(3) var<storage,read_write> dst:array<f32>;
+        var<workgroup> left:array<array<f32,8>,32>;
+        var<workgroup> right:array<array<vec4<f32>,8>,8>;
+        fn pixel(row:u32,i:u32)->f32{{
+            let tap=i/{ic}u;
+            let y=(row/{ow}u%{oh}u)*{sy}u+tap/{kw}u-{py}u;
+            let x=row%{ow}u*{sx}u+tap%{kw}u-{px}u;
+            if(row>={m}u || i>={k}u || y>={h}u || x>={w}u){{return 0.;}}
+            return a[((row/{oh}u/{ow}u*{h}u+y)*{w}u+x)*{ic}u+i%{ic}u];
+        }}
+        @compute @workgroup_size(8,8)
+        fn main(@builtin(local_invocation_id) l:vec3<u32>, @builtin(workgroup_id) g:vec3<u32>){{
+            let row=g.y*32u+l.y;
+            let start=g.x*32u+l.x*4u;
+            let j=min(start+vec4<u32>(0,1,2,3),vec4<u32>({n}u-1u));
+            var z0=vec4<f32>(bias[j.x],bias[j.y],bias[j.z],bias[j.w]);
+            var z1=z0;var z2=z0;var z3=z0;
+            for(var p=0u;p<{k}u;p+=8u){{
+                for(var r=0u;r<32u;r+=8u){{
+                    left[l.y+r][l.x]=pixel(row+r,p+l.x);
+                }}
+                let offset=(p+l.y)*{n}u;
+                var weights=vec4<f32>(0.);
+                if(p+l.y<{k}u){{
+                    weights=vec4<f32>(b[offset+j.x],b[offset+j.y],b[offset+j.z],b[offset+j.w]);
+                }}
+                right[l.y][l.x]=weights;
+                workgroupBarrier();"
+    );
+    for i in 0..8 {
+        // A padded +0 product can turn a negative-zero sum into +0.
+        // Skip the entire unused suffix with one uniform test per panel.
+        if i != 0 && i == k % 8 {
+            writeln!(code, "if(p+{i}u<{k}u){{").unwrap();
+        }
+        writeln!(code, "let w{i}=right[{i}][l.x];").unwrap();
+        for r in 0..4 {
+            writeln!(
+                code,
+                "z{r}=fma(vec4<f32>(left[l.y+{}u][{i}]),w{i},z{r});",
+                r * 8
+            )
+            .unwrap();
+        }
+    }
+    if !k.is_multiple_of(8) {
+        code.push('}');
+    }
+    code.push_str("workgroupBarrier();}");
+    for r in 0..4 {
+        activate(&mut code, &format!("z{r}"), "vec4<f32>", c.activation);
+        writeln!(
+            code,
+            "if(row+{}u<{m}u){{let out_base=(row+{}u)*{n}u+start;",
+            r * 8,
+            r * 8
+        )
+        .unwrap();
+        for lane in 0..4 {
+            writeln!(
+                code,
+                "if(start+{lane}u<{n}u){{dst[out_base+{lane}u]=z{r}[{lane}];}}"
+            )
+            .unwrap();
+        }
+        code.push('}');
+    }
+    code.push('}');
+    Some((code, grid.map(|d| d as u32)))
 }
 
 pub(super) fn gated(c: Conv, inputs: usize) -> (String, [u32; 2]) {
@@ -76,12 +171,28 @@ fn panels(
             && n >= 16
     });
     let gate_inputs = if let Input::Gate(n) = input { n } else { 0 };
-    let min_k = if matches!(input, Input::Joined(_)) {
+    // Tall matrices can fill the device with complete column panels
+    // even when each dot product only needs a few depth tiles.
+    let tall =
+        conv.is_none() && !maximum && m >= 4096 && k.is_multiple_of(32) && n.is_multiple_of(64);
+    let min_k = if tall || matches!(input, Input::Joined(_)) {
         32
     } else {
         128
     };
-    if m < 64 || k < min_k || (n < 64 && !narrow && !sliding) || !n.is_multiple_of(4) {
+    // Deep convolutions can reuse the same input across many channels
+    // even when a small feature map supplies fewer than 64 rows.
+    let min_m = if k >= 128
+        && n >= 128
+        && n.is_multiple_of(32)
+        && conv
+            .is_some_and(|c| c.input[3].is_multiple_of(16) && matches!(c.kernel, [1, 1] | [3, 3]))
+    {
+        32
+    } else {
+        64
+    };
+    if m < min_m || k < min_k || (n < 64 && !narrow && !sliding) || !n.is_multiple_of(4) {
         return None;
     }
     // Narrow inputs can still supply entire tiles if the kernel splits
@@ -105,7 +216,8 @@ fn panels(
     let deep = pointwise && k >= 256;
     let (height, tw, rows) = if maximum {
         (16, 16, 4)
-    } else if deep
+    } else if k >= 256
+        && (pointwise || conv.is_some_and(|c| c.kernel == [3, 3]))
         && m >= 4096
         && n >= 64
         && (1..=32).contains(&(n % 64))
@@ -117,6 +229,9 @@ fn panels(
         // Share scaled inputs across 64 columns. Cover more rows per lane
         // while retaining at least 256 independent groups of pixels.
         (4, 16, if len >= 256 * 48 * 64 { 12 } else { 8 })
+    } else if m < 64 {
+        // Keep more groups busy on short maps.
+        (4, 8, 2)
     } else if deep && m.div_ceil(16) * n.div_ceil(64) <= 512 {
         // A small number of deep tiles can leave the device idle.
         (4, if narrow { cols } else { 8 }, 4)
@@ -289,14 +404,38 @@ fn panels(
     for row in 1..rows {
         write!(registers, "var z{row}=z0;").unwrap();
     }
+    // Clamping a spatial gather to one image bounds the batch index in load().
+    // Otherwise complete convolution tiles can share a shader across batches.
+    let full = conv.is_some_and(|c| c.kernel == [1, 1] || c.input[0] > 1)
+        && gy == blocks
+        && m.is_multiple_of(tile);
+    let origin = if full {
+        format!("let batch=0u;let start=g.y*{tile}u;")
+    } else {
+        format!("let batch=g.y/{blocks}u;let start=g.y%{blocks}u*{tile}u;")
+    };
+    let input_row = |offset: usize| {
+        let row = format!("start+(t+{offset}u)/4u");
+        if full {
+            row
+        } else {
+            format!("min({row},{m}u-1u)")
+        }
+    };
+    let first = if full {
+        input_row(0)
+    } else {
+        format!("batch*{m}u+{}", input_row(0))
+    };
     let mut extra_load = String::new();
     let mut extra_store = String::new();
     let mut prefetch = String::new();
     for offset in (lanes..left_len).step_by(lanes) {
         write!(
             extra_load,
-            "let row{offset}=min(start+(t+{offset}u)/4u,{m}u-1u);
-            var x{offset}=load(row{offset},t%4u);"
+            "let row{offset}={};
+            var x{offset}=load(row{offset},t%4u);",
+            input_row(offset)
         )
         .unwrap();
         let row = format!("(t+{offset}u)/4u");
@@ -323,11 +462,10 @@ fn panels(
             var<workgroup> right: array<array<vec4<f32>,{tw}>,16>;
             @compute @workgroup_size({tw},{height}) fn main(@builtin(local_invocation_id) l:vec3<u32>, @builtin(workgroup_id) id:vec3<u32>){{
                 let g={order};
-                let batch=g.y/{blocks}u;
-                let start=g.y%{blocks}u*{tile}u;
+                {origin}
                 {column}
                 let t=l.y*{tw}u+l.x;
-                let row=batch*{m}u+min(start+t/4u,{m}u-1u);
+                let row={first};
                 {registers}
                 let wbase=(batch*{k}u+l.y)*{cols}u+j;
                 var av=load(row,t%4u);
@@ -375,12 +513,13 @@ fn panels(
         if depth < k / 4 {
             write!(code, "for(var p={depth}u;p<{}u;p++){{", k / 4).unwrap();
             for r in 0..rows {
-                write!(
-                    code,
-                    "let x{r}=load(min(start+l.y+{}u,{m}u-1u),p);",
-                    r * height
-                )
-                .unwrap();
+                let pos = format!("start+l.y+{}u", r * height);
+                let read = if full {
+                    pos
+                } else {
+                    format!("min({pos},{m}u-1u)")
+                };
+                write!(code, "let x{r}=load({read},p);").unwrap();
             }
             for q in 0..4 {
                 write!(code, "let w{q}=b[(p*4u+{q}u)*{cols}u+j];").unwrap();
@@ -395,12 +534,16 @@ fn panels(
                 activate(&mut code, &format!("z{r}"), "vec4<f32>", c.activation);
             }
             let add = if gate_inputs == 5 { "+skip[o]" } else { "" };
-            write!(
-                code,
-                "let r{r}=start+l.y+{}u;if(r{r}<{m}u){{let o=(batch*{m}u+r{r})*{cols}u+j;dst[o]=z{r}{add};}}",
-                r * height
-            )
-            .unwrap();
+            write!(code, "let r{r}=start+l.y+{}u;", r * height).unwrap();
+            if full {
+                write!(code, "{{let o=r{r}*{cols}u+j;dst[o]=z{r}{add};}}").unwrap();
+            } else {
+                write!(
+                    code,
+                    "if(r{r}<{m}u){{let o=(batch*{m}u+r{r})*{cols}u+j;dst[o]=z{r}{add};}}"
+                )
+                .unwrap();
+            }
         }
     }
     code.push('}');

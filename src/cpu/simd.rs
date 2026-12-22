@@ -22,6 +22,7 @@ fn finish(x: __m512, act: Activation) -> __m512 {
         Activation::Identity => return x,
         Activation::Relu => return _mm512_max_ps(x, _mm512_setzero_ps()),
         Activation::Silu => x,
+        Activation::HardSwish => return hard_swish(x),
         Activation::Sigmoid => _mm512_set1_ps(1.),
     };
     let v = _mm512_sub_ps(_mm512_setzero_ps(), x);
@@ -261,30 +262,47 @@ unsafe fn tile_wide<const WIDTH: usize>(
     // Merge adjacent columns only when every complete row lies inside the image.
     static ZERO: [f32; 4096] = [0.; 4096];
     unsafe {
-        let mut spatial = [(0, 0, 0); 8];
-        let mut merge = kw <= wid && kw * ic <= ZERO.len();
-        for (p, coords) in spatial.iter_mut().take(valid).enumerate() {
-            let i = start + p;
-            let y = (i / ow % oh * c.stride[0]).wrapping_sub(c.pad[0]);
-            let u = (i % ow * c.stride[1]).wrapping_sub(c.pad[1]);
-            merge &= u <= wid.saturating_sub(kw);
-            *coords = ((i / ow / oh) * h, y, u);
-        }
-        let cols = if merge { 1 } else { kw };
-        let depth = if merge { kw * ic } else { ic };
-        let mut taps = [[ZERO.as_ptr(); 8]; 49];
-        for r in 0..kh {
-            for s in 0..cols {
-                for p in 0..valid {
-                    let (batch, y0, u0) = spatial[p];
-                    let y = y0.wrapping_add(r);
-                    let u = u0.wrapping_add(s);
-                    if y < h && u < wid {
-                        taps[r * cols + s][p] = x.as_ptr().add(((batch + y) * wid + u) * ic);
+        // A 1x1 filter needs just one row of pointers. Build only the
+        // live prefix of the 7x7 workspace, even for padded edge tiles.
+        let mut taps = [std::mem::MaybeUninit::uninit(); 49];
+        let (depth, count) = if valid == 8
+            && c.kernel == [1, 1]
+            && c.pad == [0, 0]
+            && c.stride == [1, 1]
+            && [h, wid] == [oh, ow]
+        {
+            // Consecutive output pixels select consecutive input pixels,
+            // including tiles that straddle rows or batches.
+            taps[0].write(std::array::from_fn(|p| x.as_ptr().add((start + p) * ic)));
+            (ic, 1)
+        } else {
+            let mut spatial = [(0, 0, 0); 8];
+            let mut merge = kw <= wid && kw * ic <= ZERO.len();
+            for (p, coords) in spatial.iter_mut().take(valid).enumerate() {
+                let i = start + p;
+                let y = (i / ow % oh * c.stride[0]).wrapping_sub(c.pad[0]);
+                let u = (i % ow * c.stride[1]).wrapping_sub(c.pad[1]);
+                merge &= u <= wid.saturating_sub(kw);
+                *coords = ((i / ow / oh) * h, y, u);
+            }
+            let cols = if merge { 1 } else { kw };
+            let depth = if merge { kw * ic } else { ic };
+            for (r, row) in taps[..kh * cols].chunks_exact_mut(cols).enumerate() {
+                for (s, slot) in row.iter_mut().enumerate() {
+                    let ptrs = slot.write([ZERO.as_ptr(); 8]);
+                    for p in 0..valid {
+                        let (batch, y0, u0) = spatial[p];
+                        let y = y0.wrapping_add(r);
+                        let u = u0.wrapping_add(s);
+                        if y < h && u < wid {
+                            ptrs[p] = x.as_ptr().add(((batch + y) * wid + u) * ic);
+                        }
                     }
                 }
             }
-        }
+            (depth, kh * cols)
+        };
+        let taps = &taps[..count];
         let mask = |count: usize| ((1u32 << count.min(16)) - 1) as u16;
         for j in columns.step_by(WIDTH) {
             let rem = oc - j;
@@ -295,7 +313,9 @@ unsafe fn tile_wide<const WIDTH: usize>(
                 _mm512_setzero_ps()
             };
             let mut acc = [[a, b]; 8];
-            for (tap, ptrs) in taps.iter().take(kh * cols).enumerate() {
+            for (tap, ptrs) in taps.iter().enumerate() {
+                // Both paths initialized all eight pointers of every live tap.
+                let ptrs = ptrs.assume_init_ref();
                 let wptr = w.as_ptr().add(j * kh * kw * ic + tap * WIDTH * depth);
 
                 for k in 0..depth {
@@ -476,7 +496,7 @@ unsafe fn depthwise(c: Conv, x: &[f32], w: &[f32], bias: &[f32], out: &mut [f32]
 
 #[target_feature(enable = "avx512f")]
 pub(super) fn matmul(m: usize, k: usize, n: usize, x: &[f32], y: &[f32], dst: &mut [f32]) {
-    assert!(m > 0 && k > 0 && n >= 16);
+    assert!(m > 0 && k > 0 && n > 0);
     let rows = dst.len() / n;
     assert!(
         dst.len().is_multiple_of(n)
@@ -487,6 +507,26 @@ pub(super) fn matmul(m: usize, k: usize, n: usize, x: &[f32], y: &[f32], dst: &m
                 .and_then(|v| v.checked_mul(n))
                 .is_some_and(|len| y.len() >= len)
     );
+    if n < 16 {
+        let mask = ((1u32 << n) - 1) as u16;
+        dst.par_chunks_exact_mut(n)
+            .enumerate()
+            .for_each(|(i, row)| {
+                let weights = &y[i / m * k * n..];
+                // SAFETY: the checks above cover k inputs and k complete
+                // rows of n weights. The mask selects those n lanes only.
+                unsafe {
+                    let mut acc = _mm512_setzero_ps();
+                    for (j, &v) in x[i * k..][..k].iter().enumerate() {
+                        let w = _mm512_maskz_loadu_ps(mask, weights.as_ptr().add(j * n));
+                        // Narrow products previously used separate rounding.
+                        acc = _mm512_add_ps(acc, _mm512_mul_ps(_mm512_set1_ps(v), w));
+                    }
+                    _mm512_mask_storeu_ps(row.as_mut_ptr(), mask, acc);
+                }
+            });
+        return;
+    }
     let tile = 8;
     dst.par_chunks_mut(n.checked_mul(tile).unwrap())
         .enumerate()
@@ -549,11 +589,11 @@ unsafe fn write_columns<const ROWS: usize, const V: usize>(
     b: &[f32],
     out: *mut f32,
 ) {
-    // SAFETY: the column range lies within each row. Paired vectors
-    // cover full 32-column panels. A single vector masks partial panels.
+    // SAFETY: each multi-vector tile covers V * 16 full columns. Only a
+    // single vector may extend past the row, and its tail is masked.
     unsafe {
         for j in columns.step_by(V * 16) {
-            let mask = if V == 2 {
+            let mask = if V > 1 {
                 u16::MAX
             } else {
                 ((1u32 << (n - j).min(16)) - 1) as u16
@@ -577,6 +617,12 @@ unsafe fn write_columns<const ROWS: usize, const V: usize>(
             }
         }
     }
+}
+
+// Share the Rayon scheduler across specializations. Each indirect call
+// handles a whole tile, keeping the inner loops statically dispatched.
+fn tile_tasks(count: usize, work: &(dyn Fn(usize) + Sync)) {
+    (0..count).into_par_iter().for_each(work);
 }
 
 // Keep each weight panel hot across rows. Also split narrow projections
@@ -620,8 +666,9 @@ pub(super) fn projected<'a>(
             });
         }
         post::Finish::Gelu(kind) => {
+            let divide = matches!(kind, Map::ErfGelu);
             project::<false, true>(panels, dims, x, weights, dst, |value, col, _| {
-                map_vector(kind, _mm512_add_ps(value, shift(col)))
+                gelu(divide, _mm512_add_ps(value, shift(col)))
             });
         }
         post::Finish::Residual(scaled) => {
@@ -708,63 +755,61 @@ unsafe fn project_packed<const MAX: bool, const POST: bool, const WORDS: usize>(
     let out = Output(dst.as_mut_ptr());
     let slab = if n < 1024 { 64 } else { m };
     let panels = n.div_ceil(32);
-    (0..panels * m.div_ceil(slab))
-        .into_par_iter()
-        .for_each(|tile| {
-            let panel = tile % panels;
-            let start = tile / panels * slab;
-            let end = (start + slab).min(m);
-            let b = &weights[panel * k * WORDS..(panel + 1) * k * WORDS];
-            let col = panel * 32;
-            // SAFETY: each tile owns [col, min(col+32,n)) on rows start..end. The
-            // final stores are masked to the actual column count.
-            unsafe {
-                let mut peak = [_mm512_set1_ps(f32::NEG_INFINITY); 2];
-                for i in (start..end).step_by(8) {
-                    let mut acc = [[_mm512_setzero_ps(); 2]; 8];
-                    let rows = (end - i).min(8);
-                    for t in 0..k {
-                        let [w0, w1] = projection::load::<WORDS>(b.as_ptr().add(t * WORDS));
-                        for (j, a) in acc.iter_mut().enumerate() {
-                            let v = _mm512_set1_ps(*x.as_ptr().add((i + j.min(rows - 1)) * k + t));
-                            a[0] = _mm512_fmadd_ps(v, w0, a[0]);
-                            a[1] = _mm512_fmadd_ps(v, w1, a[1]);
+    tile_tasks(panels * m.div_ceil(slab), &|tile| {
+        let panel = tile % panels;
+        let start = tile / panels * slab;
+        let end = (start + slab).min(m);
+        let b = &weights[panel * k * WORDS..(panel + 1) * k * WORDS];
+        let col = panel * 32;
+        // SAFETY: each tile owns [col, min(col+32,n)) on rows start..end. The
+        // final stores are masked to the actual column count.
+        unsafe {
+            let mut peak = [_mm512_set1_ps(f32::NEG_INFINITY); 2];
+            for i in (start..end).step_by(8) {
+                let mut acc = [[_mm512_setzero_ps(); 2]; 8];
+                let rows = (end - i).min(8);
+                for t in 0..k {
+                    let [w0, w1] = projection::load::<WORDS>(b.as_ptr().add(t * WORDS));
+                    for (j, a) in acc.iter_mut().enumerate() {
+                        let v = _mm512_set1_ps(*x.as_ptr().add((i + j.min(rows - 1)) * k + t));
+                        a[0] = _mm512_fmadd_ps(v, w0, a[0]);
+                        a[1] = _mm512_fmadd_ps(v, w1, a[1]);
+                    }
+                }
+                if MAX {
+                    for row in acc {
+                        for v in 0..2 {
+                            peak[v] = _mm512_max_ps(row[v], peak[v]);
                         }
                     }
-                    if MAX {
-                        for row in acc {
-                            for v in 0..2 {
-                                peak[v] = _mm512_max_ps(row[v], peak[v]);
-                            }
-                        }
-                        if (i + 8).is_multiple_of(64) {
-                            for (v, z) in peak.iter_mut().enumerate() {
-                                let p = col + v * 16;
-                                if p < n {
-                                    let mask = ((1u32 << (n - p).min(16)) - 1) as u16;
-                                    _mm512_mask_storeu_ps(out.ptr().add(i / 64 * n + p), mask, *z);
-                                }
-                                *z = _mm512_set1_ps(f32::NEG_INFINITY);
-                            }
-                        }
-                        continue;
-                    }
-                    for (j, a) in acc.iter().take(rows).enumerate() {
-                        for (v, &z) in a.iter().enumerate() {
+                    if (i + 8).is_multiple_of(64) {
+                        for (v, z) in peak.iter_mut().enumerate() {
                             let p = col + v * 16;
-                            if POST {
-                                // All epilogues operate on complete panels.
-                                let index = (i + j) * n + p;
-                                _mm512_storeu_ps(out.ptr().add(index), finish(z, p, index));
-                            } else if p < n {
+                            if p < n {
                                 let mask = ((1u32 << (n - p).min(16)) - 1) as u16;
-                                _mm512_mask_storeu_ps(out.ptr().add((i + j) * n + p), mask, z);
+                                _mm512_mask_storeu_ps(out.ptr().add(i / 64 * n + p), mask, *z);
                             }
+                            *z = _mm512_set1_ps(f32::NEG_INFINITY);
+                        }
+                    }
+                    continue;
+                }
+                for (j, a) in acc.iter().take(rows).enumerate() {
+                    for (v, &z) in a.iter().enumerate() {
+                        let p = col + v * 16;
+                        if POST {
+                            // All epilogues operate on complete panels.
+                            let index = (i + j) * n + p;
+                            _mm512_storeu_ps(out.ptr().add(index), finish(z, p, index));
+                        } else if p < n {
+                            let mask = ((1u32 << (n - p).min(16)) - 1) as u16;
+                            _mm512_mask_storeu_ps(out.ptr().add((i + j) * n + p), mask, z);
                         }
                     }
                 }
             }
-        })
+        }
+    })
 }
 
 #[target_feature(enable = "avx512f")]
@@ -815,74 +860,101 @@ pub(super) fn map_rows<const BIASED: bool>(kind: Map, x: &[f32], bias: &[f32], d
     let width = if BIASED { bias.len() } else { 16 };
     assert!(width > 0 && width.is_multiple_of(16));
     assert!(x.len() >= dst.len() && dst.len().is_multiple_of(width));
-    dst.par_chunks_exact_mut(width)
-        .with_min_len((8192 / width).max(1))
-        .zip(x.par_chunks_exact(width))
-        .flat_map_iter(|(out, row)| {
-            out.as_chunks_mut::<16>()
-                .0
-                .iter_mut()
-                .zip(row.as_chunks::<16>().0)
-                .enumerate()
-        })
-        .for_each(|(i, (out, input))| {
-            // SAFETY: each slice has exactly 16 elements. A biased row
-            // has the same number of complete vectors as the bias.
-            unsafe {
-                let v = _mm512_loadu_ps(input.as_ptr());
-                let v = if BIASED {
-                    let b = _mm512_loadu_ps(bias.as_ptr().add(i * 16));
-                    _mm512_add_ps(v, b)
-                } else {
-                    v
-                };
-                _mm512_storeu_ps(out.as_mut_ptr(), map_vector(kind, v));
+    // Give each task complete rows and walk its vectors sequentially.
+    let block = width * (8192 / width).max(1);
+    dst.par_chunks_mut(block)
+        .zip(x.par_chunks(block))
+        .for_each(|(out, input)| {
+            for (out, row) in out.chunks_exact_mut(width).zip(input.chunks_exact(width)) {
+                let pairs = out
+                    .as_chunks_mut::<16>()
+                    .0
+                    .iter_mut()
+                    .zip(row.as_chunks::<16>().0);
+                for (i, (dst, src)) in pairs.enumerate() {
+                    // SAFETY: all rows and the optional bias contain full vectors.
+                    unsafe {
+                        let v = _mm512_loadu_ps(src.as_ptr());
+                        let v = if BIASED {
+                            _mm512_add_ps(v, _mm512_loadu_ps(bias.as_ptr().add(16 * i)))
+                        } else {
+                            v
+                        };
+                        _mm512_storeu_ps(dst.as_mut_ptr(), map_vector(kind, v));
+                    }
+                }
             }
         })
 }
 
 #[inline]
 #[target_feature(enable = "avx512f")]
+fn hard_swish(v: __m512) -> __m512 {
+    let f = _mm512_set1_ps;
+    let gate = _mm512_add_ps(_mm512_mul_ps(v, f(1. / 6.)), f(0.5));
+    _mm512_mul_ps(v, _mm512_max_ps(f(0.), _mm512_min_ps(f(1.), gate)))
+}
+
+#[inline]
+#[target_feature(enable = "avx512f")]
 fn map_vector(kind: Map, v: __m512) -> __m512 {
     let f = _mm512_set1_ps;
-    if matches!(kind, Map::Exp) {
-        exp(v)
-    } else if matches!(kind, Map::TanhGelu) {
-        // (1 + tanh(a))/2 = sigmoid(2a).
-        let cubic = _mm512_mul_ps(_mm512_mul_ps(v, v), v);
-        let a = _mm512_fmadd_ps(f(0.044715), cubic, v);
-        let e = exp(_mm512_mul_ps(f(-2. * 0.7978846), a));
-        _mm512_div_ps(v, _mm512_add_ps(f(1.), e))
+    match kind {
+        Map::Exp => exp(v),
+        Map::HardSwish => hard_swish(v),
+        Map::AffineHardSwish([a, b, c, d]) => {
+            let u = _mm512_add_ps(_mm512_mul_ps(v, f(a)), f(b));
+            _mm512_add_ps(_mm512_mul_ps(hard_swish(u), f(c)), f(d))
+        }
+        Map::TanhGelu => {
+            // (1 + tanh(a))/2 = sigmoid(2a).
+            let cubic = _mm512_mul_ps(_mm512_mul_ps(v, v), v);
+            let a = _mm512_fmadd_ps(f(0.044715), cubic, v);
+            let e = exp(_mm512_mul_ps(f(-2. * 0.7978846), a));
+            _mm512_div_ps(v, _mm512_add_ps(f(1.), e))
+        }
+        Map::Gelu => gelu(false, v),
+        Map::ErfGelu => gelu(true, v),
+        Map::Erf => erf(v),
+        _ => unreachable!("unsupported vector operation"),
+    }
+}
+
+#[inline]
+#[target_feature(enable = "avx512f")]
+fn erf(a: __m512) -> __m512 {
+    let f = _mm512_set1_ps;
+    // Abramowitz and Stegun 7.1.26, also used in the WGPU kernel.
+    let t = _mm512_div_ps(
+        f(1.),
+        _mm512_fmadd_ps(f(0.3275911), _mm512_abs_ps(a), f(1.)),
+    );
+    let mut p = f(1.0614054);
+    for c in [-1.4531521, 1.4214138, -0.28449672, 0.2548296] {
+        p = _mm512_fmadd_ps(p, t, f(c));
+    }
+    let u = _mm512_fnmadd_ps(
+        _mm512_mul_ps(p, t),
+        exp(_mm512_fnmadd_ps(a, a, f(0.))),
+        f(1.),
+    );
+    _mm512_mask_sub_ps(u, _mm512_cmp_ps_mask::<_CMP_LT_OQ>(a, f(0.)), f(0.), u)
+}
+
+#[inline]
+#[target_feature(enable = "avx512f")]
+fn gelu(divide: bool, v: __m512) -> __m512 {
+    let f = _mm512_set1_ps;
+    // Keep the division and multiplication order of the original graph.
+    let e = if divide {
+        erf(_mm512_div_ps(v, f(std::f32::consts::SQRT_2)))
     } else {
-        // Abramowitz and Stegun 7.1.26, also used in the WGPU kernel.
-        let a = if matches!(kind, Map::ErfGelu) {
-            _mm512_div_ps(v, f(std::f32::consts::SQRT_2))
-        } else if matches!(kind, Map::Gelu) {
-            _mm512_mul_ps(v, f(std::f32::consts::FRAC_1_SQRT_2))
-        } else {
-            v
-        };
-        let t = _mm512_div_ps(
-            f(1.),
-            _mm512_fmadd_ps(f(0.3275911), _mm512_abs_ps(a), f(1.)),
-        );
-        let mut p = f(1.0614054);
-        for c in [-1.4531521, 1.4214138, -0.28449672, 0.2548296] {
-            p = _mm512_fmadd_ps(p, t, f(c));
-        }
-        let u = _mm512_fnmadd_ps(
-            _mm512_mul_ps(p, t),
-            exp(_mm512_fnmadd_ps(a, a, f(0.))),
-            f(1.),
-        );
-        let e = _mm512_mask_sub_ps(u, _mm512_cmp_ps_mask::<_CMP_LT_OQ>(a, f(0.)), f(0.), u);
-        if matches!(kind, Map::ErfGelu) {
-            _mm512_mul_ps(_mm512_mul_ps(v, _mm512_add_ps(f(1.), e)), f(0.5))
-        } else if matches!(kind, Map::Gelu) {
-            _mm512_mul_ps(_mm512_mul_ps(v, f(0.5)), _mm512_add_ps(f(1.), e))
-        } else {
-            e
-        }
+        erf(_mm512_mul_ps(v, f(std::f32::consts::FRAC_1_SQRT_2)))
+    };
+    if divide {
+        _mm512_mul_ps(_mm512_mul_ps(v, _mm512_add_ps(f(1.), e)), f(0.5))
+    } else {
+        _mm512_mul_ps(_mm512_mul_ps(v, f(0.5)), _mm512_add_ps(f(1.), e))
     }
 }
 
@@ -903,13 +975,13 @@ unsafe fn softmax_row<const MASKED: bool>(axis: usize, input: &[f32], out: &mut 
     // is masked when the axis is not divisible by 16.
     unsafe {
         let mut max = _mm512_set1_ps(f32::NEG_INFINITY);
-        let mask = |i: usize| ((1u32 << (axis - i).min(16)) - 1) as u16;
-        for i in (0..axis).step_by(16) {
-            max = _mm512_max_ps(
-                max,
-                _mm512_mask_loadu_ps(max, mask(i), input.as_ptr().add(i)),
-            );
+        let tail = (axis - 1) / 16 * 16;
+        let mask = ((1_u32 << (axis - tail)) - 1) as u16;
+        for i in (0..tail).step_by(16) {
+            max = _mm512_max_ps(max, _mm512_loadu_ps(input.as_ptr().add(i)));
         }
+        let last = _mm512_mask_loadu_ps(max, mask, input.as_ptr().add(tail));
+        max = _mm512_max_ps(max, last);
         let peak = _mm512_reduce_max_ps(max);
         if MASKED && peak == f32::NEG_INFINITY {
             out.fill(0.);
@@ -917,14 +989,17 @@ unsafe fn softmax_row<const MASKED: bool>(axis: usize, input: &[f32], out: &mut 
         }
         let peak = _mm512_set1_ps(peak);
         let mut sum = _mm512_setzero_ps();
-        for i in (0..axis).step_by(16) {
-            let v = exp(_mm512_sub_ps(
-                _mm512_maskz_loadu_ps(mask(i), input.as_ptr().add(i)),
-                peak,
-            ));
-            sum = _mm512_mask_add_ps(sum, mask(i), sum, v);
-            _mm512_mask_storeu_ps(out.as_mut_ptr().add(i), mask(i), v);
+        for i in (0..tail).step_by(16) {
+            let v = exp(_mm512_sub_ps(_mm512_loadu_ps(input.as_ptr().add(i)), peak));
+            sum = _mm512_add_ps(sum, v);
+            _mm512_storeu_ps(out.as_mut_ptr().add(i), v);
         }
+        let v = exp(_mm512_sub_ps(
+            _mm512_maskz_loadu_ps(mask, input.as_ptr().add(tail)),
+            peak,
+        ));
+        sum = _mm512_mask_add_ps(sum, mask, sum, v);
+        _mm512_mask_storeu_ps(out.as_mut_ptr().add(tail), mask, v);
         let scale = 1. / _mm512_reduce_add_ps(sum);
         for v in out {
             *v *= scale;
@@ -947,17 +1022,24 @@ pub(super) unsafe fn shared_kv(
     // SAFETY: attention supplies eight complete queries in the same batch,
     // 1..=128 keys and values of width divisible by 32, and eight output rows.
     unsafe {
-        for j in 0..tokens {
-            let mut sums = [_mm512_setzero_ps(); 8];
+        // Reuse each query vector for two keys. With an odd number of
+        // tokens the final key is its own partner, with the same result.
+        for j in (0..tokens).step_by(2) {
+            let columns = [j, (j + 1).min(tokens - 1)];
+            let mut sums = [[_mm512_setzero_ps(); 2]; 8];
             for d in (0..width).step_by(16) {
-                let key = _mm512_loadu_ps(k.as_ptr().add(j * width + d));
-                for (i, sum) in sums.iter_mut().enumerate() {
+                let keys = columns.map(|col| _mm512_loadu_ps(k.as_ptr().add(col * width + d)));
+                for (i, pair) in sums.iter_mut().enumerate() {
                     let x = _mm512_loadu_ps(q.as_ptr().add(i * width + d));
-                    *sum = _mm512_fmadd_ps(x, key, *sum);
+                    for c in 0..2 {
+                        pair[c] = _mm512_fmadd_ps(x, keys[c], pair[c]);
+                    }
                 }
             }
-            for (i, sum) in sums.into_iter().enumerate() {
-                raw[i * tokens + j] = _mm512_reduce_add_ps(sum);
+            for (i, pair) in sums.into_iter().enumerate() {
+                for c in 0..2 {
+                    raw[i * tokens + columns[c]] = _mm512_reduce_add_ps(pair[c]);
+                }
             }
         }
         for i in 0..8 {
@@ -974,7 +1056,7 @@ pub(super) unsafe fn shared_kv(
     }
 }
 
-// K is already [64, tokens]. Keep only eight rows of scores and probabilities
+// K is already [64, tokens]. Keep six rows of scores and probabilities
 // per worker. The two products and softmax use the same order as separate ops.
 #[target_feature(enable = "avx512f")]
 pub(super) fn attention64<const R: usize>(
@@ -987,7 +1069,7 @@ pub(super) fn attention64<const R: usize>(
 ) {
     assert!((128..=320).contains(&tokens));
     let stride = tokens * 64;
-    assert!((1..=8).contains(&R) && (R..=320).contains(&count));
+    assert!((1..=6).contains(&R) && (R..=320).contains(&count));
     let output = count * 64;
     let pitch = heads.checked_mul(64).unwrap();
     assert!(heads > 0 && dst.len().is_multiple_of(pitch.checked_mul(count).unwrap()));
@@ -1032,8 +1114,8 @@ unsafe fn attention_head<const R: usize>(
     scale: f32,
     dst: *mut f32,
 ) {
-    let mut raw = [0.; 8 * 320];
-    let mut scores = [0.; 8 * 320];
+    let mut raw = [0.; 6 * 320];
+    let mut scores = [0.; 6 * 320];
     for row in (0..count).step_by(R) {
         // Only this worker owns the head. Overlap the last tile
         // with its predecessor to keep every load within the head.
@@ -1042,10 +1124,10 @@ unsafe fn attention_head<const R: usize>(
         let queries = &q[offset..][..R * 64];
         let raw = &mut raw[..R * tokens];
         // SAFETY: each tile has R whole rows. Single vectors
-        // mask the key tail. Values have 64 columns, two full pairs.
+        // mask the key tail. Values fill one 64-column tile.
         unsafe {
-            let full = tokens / 32 * 32;
-            product_columns::<R, 2>(64, tokens, 0..full, queries, keys, raw);
+            let full = tokens / 64 * 64;
+            product_columns::<R, 4>(64, tokens, 0..full, queries, keys, raw);
             product_columns::<R, 1>(64, tokens, full..tokens, queries, keys, raw);
             if scale != 1. {
                 for x in raw.iter_mut() {
@@ -1059,7 +1141,7 @@ unsafe fn attention_head<const R: usize>(
                 softmax_row::<false>(tokens, input, output);
             }
             let ptr = dst.add(row * output_pitch);
-            write_columns::<R, 2>(
+            write_columns::<R, 4>(
                 tokens,
                 [value_pitch, output_pitch],
                 0..64,
@@ -1310,6 +1392,9 @@ fn narrow_panels_match_pixel_tiles_at_edges_and_batch_tails() {
         ([2, 7, 67, 3], [3, 3], [1, 2], [0, 0], Activation::Relu),
         ([1, 5, 39, 1], [3, 3], [2, 1], [1, 0], Activation::Identity),
         ([2, 1, 1, 17], [7, 7], [1, 1], [3, 3], Activation::Identity),
+        // One direct tile crosses a batch boundary. The last is partial.
+        ([3, 1, 7, 11], [1, 1], [1, 1], [0, 0], Activation::Identity),
+        ([2, 4, 9, 17], [1, 1], [2, 1], [0, 1], Activation::Relu),
         (
             [1, 1, 1, 4096],
             [1, 1],
@@ -1369,6 +1454,35 @@ fn narrow_panels_match_pixel_tiles_at_edges_and_batch_tails() {
             assert!(out[0].is_nan() && out[n + 1].is_nan());
             for (i, (a, e)) in out[1..=n].iter().zip(expected).enumerate() {
                 assert_eq!(a.to_bits(), e.to_bits(), "index {i} of {:?}", c.output);
+            }
+        }
+    }
+}
+
+#[test]
+fn narrow_products_mask_the_last_column_and_preserve_batch_boundaries() {
+    if !is_x86_feature_detected!("avx512f") {
+        return;
+    }
+    for (m, k, n) in [
+        (1, 65, 1),
+        (3, 77, 2),
+        (4, 95, 13),
+        (8, 129, 3),
+        (9, 64, 15),
+        (16, 72, 8),
+    ] {
+        let x: Vec<_> = (0..3 * m * k).map(|i| (i % 31) as f32 / 13. - 1.).collect();
+        let y: Vec<_> = (0..3 * k * n).map(|i| (i % 23) as f32 / 9. - 1.).collect();
+        let len = 3 * m * n;
+        let mut out = vec![991.; len + 2];
+        // SAFETY: feature detected, three complete batches with a sentinel at each end.
+        unsafe { matmul(m, k, n, &x, &y, &mut out[1..=len]) };
+        assert_eq!([out[0], out[len + 1]], [991.; 2]);
+        for i in 0..3 * m {
+            for j in 0..n {
+                let v = (0..k).fold(0., |s, t| s + x[i * k + t] * y[(i / m * k + t) * n + j]);
+                assert_eq!(out[1 + i * n + j].to_bits(), v.to_bits());
             }
         }
     }

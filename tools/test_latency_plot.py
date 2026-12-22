@@ -1,6 +1,7 @@
 """Verify the warm latency overview against the individual benchmark calls."""
 
 import json
+import re
 import unittest
 from math import ceil
 from pathlib import Path
@@ -26,10 +27,13 @@ class LatencyPlotTests(unittest.TestCase):
             labels = []
             for model in models:
                 for batch in (1, 4, 8):
-                    for runtime in ("steelix", "ort"):
+                    series = [("steelix", model), ("ort", model)]
+                    if backend == "wgpu" and "windows_webgpu" in model:
+                        series.append(("ort", model["windows_webgpu"]))
+                    for runtime, record in series:
                         trials = [
                             sorted(t["latency_ns"])
-                            for t in model["trials"]
+                            for t in record["trials"]
                             if t["mode"] == "timing"
                             and t["batch"] == batch
                             and t["backend"] == backend
@@ -52,15 +56,22 @@ class LatencyPlotTests(unittest.TestCase):
                 self.assertAlmostEqual(bar.get_x(), expected[i - 1] if i % 3 else 0)
                 self.assertAlmostEqual(bar.get_x() + bar.get_width(), value)
             self.assertEqual(
-                [t.get_text() for t in ax.texts if t.get_text()[0].isdigit()], labels
+                [t.get_text() for t in ax.texts if re.fullmatch(r"\d+\.\d{2}", t.get_text())],
+                labels,
             )
-        backend = next(
-            pair["steelix"]["backend"]
-            for device, _, pair in results[0][1]
-            if device == "GPU"
-        )
-        self.assertIn(backend, fig.axes[1].get_title(loc="left"))
-        notes = [t.get_text() for t in fig.texts if "WebGPU + CPU" in t.get_text()]
+        cpu, graphics = [ax.get_legend() for ax in fig.axes]
+        self.assertEqual([t.get_text() for t in cpu.get_texts()], ["Steelix CPU", "ONNX Runtime CPU"])
+        self.assertEqual([t.get_text() for t in graphics.get_texts()], [
+            "Steelix WGPU/Vulkan", "ONNX Runtime WebGPU/Vulkan", "ONNX Runtime WebGPU/D3D12",
+        ])
+        colors = set()
+        for ax, key in zip(fig.axes, (cpu, graphics), strict=True):
+            for i, swatch in enumerate(key.get_patches()):
+                self.assertEqual(swatch.get_facecolor(), ax.patches[3 * i].get_facecolor())
+                colors.add(swatch.get_facecolor())
+        self.assertEqual(len(colors), 5)
+        provider = "WebGPU (Vulkan and D3D12)"
+        notes = [t.get_text() for t in fig.texts if f"{provider} + CPU" in t.get_text()]
         for model in models:
             allowed = any(t["cpu_fallback_allowed"] for t in model["trials"])
             name = MODELS[model["model"]][0]

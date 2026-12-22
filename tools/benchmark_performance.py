@@ -10,16 +10,21 @@ from hashlib import sha256
 from pathlib import Path
 
 import heap_counts
+import webgpu_trace
 from study import (
     GEMMA,
     GEMMA_DIR,
     GEMMA_FILES,
+    MANIFEST,
     PHOTOS,
+    SPECIESNET,
     THREADS,
+    digest as file_digest,
     host_identity,
     ort_build,
     verify_assets,
     verify_gemma,
+    vulkan_runners,
 )
 from study import MODELS as PINNED_MODELS
 
@@ -31,7 +36,7 @@ WARMUP = 10
 BATCHES = (1, 4, 8)
 TRIALS = 3
 RUNS = 100
-MODELS = ("yolo26n-seg", "dinov3-vits16", "perch-v2", GEMMA)
+MODELS = tuple(MANIFEST["suite"])
 ASSETS = ROOT / "target/study/assets"
 
 
@@ -39,17 +44,18 @@ def command(*args):
     return subprocess.check_output(args, cwd=ROOT, text=True).strip()
 
 
-def build():
+def build(cache=CACHE, *, timing_only=False):
     suffix = ".exe" if os.name == "nt" else ""
     binaries = {}
-    dll = heap_counts.runtime()
     # Leave the uninstrumented executables in place for the larger study.
-    modes = ["allocations", "timing"]
-    if dll:
-        modes.insert(0, "heap")
-        binaries["msvc", "asan"] = dll
-    else:
-        print("MSVC AddressSanitizer unavailable. Windows heap counts will be missing.")
+    modes = ["timing"]
+    if not timing_only:
+        modes.insert(0, "allocations")
+        if dll := heap_counts.runtime():
+            modes.insert(0, "heap")
+            binaries["msvc", "asan"] = dll
+        else:
+            print("MSVC AddressSanitizer unavailable. Windows heap counts will be missing.")
     for mode in modes:
         flags = [] if mode == "timing" else ["--features", mode]
         env = os.environ.copy()
@@ -65,7 +71,7 @@ def build():
                 "--manifest-path",
                 "tools/benchmark/Cargo.toml",
                 "--target-dir",
-                CACHE,
+                cache,
                 *flags,
             ],
             cwd=ROOT,
@@ -73,7 +79,7 @@ def build():
             check=True,
         )
         for runtime in RUNTIMES:
-            exe = CACHE / "release" / (runtime + "-bench" + suffix)
+            exe = cache / "release" / (runtime + "-bench" + suffix)
             # Keep both builds next to the provider libraries.
             binaries[runtime, mode] = shutil.copyfile(
                 exe, exe.with_name(f"{runtime}-{mode}{suffix}")
@@ -118,7 +124,7 @@ def specialize(data, batch):
     return model.SerializeToString()
 
 
-def samples(model, assets):
+def samples(model, assets, limit=max(BATCHES)):
     import numpy as np
     from PIL import Image
 
@@ -126,8 +132,11 @@ def samples(model, assets):
         clips = []
         sources = []
         clips_per_source = {"bird.mp3": 3, "audio.mp3": 4, "combined.mp3": 1}
-        verify_assets(assets, clips_per_source)
         for name, count in clips_per_source.items():
+            if len(clips) >= limit:
+                break
+            verify_assets(assets, (name,))
+            count = min(count, limit - len(clips))
             pcm = subprocess.check_output(
                 [
                     "ffmpeg",
@@ -151,9 +160,9 @@ def samples(model, assets):
             )
             sources.extend(f"{name} @ {i * 5}s" for i in range(count))
         return np.stack(clips), sources
-    verify_assets(assets, PHOTOS)
-    names = list(PHOTOS)
-    side = 224 if model == "dinov3-vits16" else 640
+    names = list(PHOTOS[:limit])
+    verify_assets(assets, names)
+    side = {"dinov3-vits16": 224, SPECIESNET: 480, "yolo26n-seg": 640}[model]
     photos = []
     for name in names:
         with Image.open(assets / name) as image:
@@ -168,43 +177,44 @@ def samples(model, assets):
             photo = (
                 photo - np.array([0.485, 0.456, 0.406], dtype=np.float32)
             ) / np.array([0.229, 0.224, 0.225], dtype=np.float32)
-        photos.append(photo.transpose(2, 0, 1))
+        photos.append(photo)
     # Preserve the original four inputs and use flipped views for batch 8.
-    photos.extend([photo[:, :, ::-1] for photo in photos])
-    names.extend([f"{name} (horizontal flip)" for name in names])
-    return np.ascontiguousarray(np.stack(photos)), names
+    extra = limit - len(photos)
+    photos.extend([photo[:, ::-1] for photo in photos[:extra]])
+    names.extend([f"{name} (horizontal flip)" for name in names[:extra]])
+    pixels = np.stack(photos)
+    if model != SPECIESNET:
+        pixels = pixels.transpose(0, 3, 1, 2)
+    return np.ascontiguousarray(pixels), names
 
 
-def prepare_text(path):
-    import onnxruntime as rt
+def link_or_copy(source, destination):
+    """Stage a read-only asset. Never write through a link left by another run."""
+    destination.unlink(missing_ok=True)
+    try:
+        destination.hardlink_to(source)
+    except OSError:
+        shutil.copyfile(source, destination)
+
+
+def stage_text(path, batches, cache):
     from text_inputs import text_inputs
 
     verify_gemma(path)
-    ids, mask, names = text_inputs(path, max(BATCHES))
-    opts = rt.SessionOptions()
-    opts.intra_op_num_threads = THREADS
-    ref = rt.InferenceSession(
-        str(path / "model.onnx"), opts, providers=["CPUExecutionProvider"]
-    )
-    if [v.name for v in ref.get_inputs()] != ["input_ids", "attention_mask"]:
-        raise ValueError("Unexpected text input names or order")
-    sources, expected = {}, {}
-    for batch in BATCHES:
-        folder = CACHE / str(batch)
+    ids, mask, names = text_inputs(path, max(batches))
+    sources = {}
+    for batch in batches:
+        folder = cache / str(batch)
         folder.mkdir(exist_ok=True, parents=True)
+        (folder / "model.onnx").unlink(missing_ok=True)
         shutil.copyfile(path / "model.onnx", folder / "model.onnx")
         weights = folder / "model.onnx_data"
-        weights.unlink(missing_ok=True)
-        try:
-            weights.hardlink_to(path / weights.name)
-        except OSError:
-            shutil.copyfile(path / weights.name, weights)
+        link_or_copy(path / weights.name, weights)
         (folder / "input.bin").unlink(missing_ok=True)
         x, m = ids[:batch], mask[:batch]
         (folder / "input-shape.json").write_text(json.dumps(list(x.shape)))
         x.tofile(folder / "input-ids.bin")
         m.tofile(folder / "attention-mask.bin")
-        expected[batch] = ref.run(None, {"input_ids": x, "attention_mask": m})
         sources[batch] = {
             "model_sha256": GEMMA_FILES["model.onnx"]["sha256"],
             "external_sha256": GEMMA_FILES[weights.name]["sha256"],
@@ -216,7 +226,24 @@ def prepare_text(path):
             "tokens_per_passage": m.sum(axis=1).tolist(),
             "dtype": "int64",
         }
-    return sources, expected, [out.name for out in ref.get_outputs()]
+
+    def reference(batches=batches):
+        import onnxruntime as rt
+
+        opts = rt.SessionOptions()
+        opts.intra_op_num_threads = THREADS
+        ref = rt.InferenceSession(
+            str(path / "model.onnx"), opts, providers=["CPUExecutionProvider"]
+        )
+        if [v.name for v in ref.get_inputs()] != ["input_ids", "attention_mask"]:
+            raise ValueError("Unexpected text input names or order")
+        expected = {
+            b: ref.run(None, {"input_ids": ids[:b], "attention_mask": mask[:b]})
+            for b in batches
+        }
+        return expected, [out.name for out in ref.get_outputs()]
+
+    return sources, reference
 
 
 def export_signature(blob):
@@ -249,51 +276,78 @@ def export_signature(blob):
     }
 
 
-def prepare(model, args):
+def stage(model, args, *, batches=None, cache=None, link=False):
+    """Prepare the exact input bytes before deciding whether to run the CPU reference."""
+    cache = cache or CACHE
+    batches = BATCHES if batches is None else batches
     if model == GEMMA:
-        return prepare_text(args.text)
+        return stage_text(args.text, batches, cache)
 
     path = args.yolo if model == "yolo26n-seg" else args.models / f"{model}.onnx"
-    data = path.read_bytes()
-    if (
-        model != "yolo26n-seg"
-        and sha256(data).hexdigest() != PINNED_MODELS[model]["sha256"]
-    ):
-        raise ValueError(f"{path.name} differs from study.json")
-    x, names = samples(model, args.assets)
-    import onnxruntime as rt
-
-    opts = rt.SessionOptions()
-    opts.intra_op_num_threads = THREADS
-    ref = rt.InferenceSession(data, opts, providers=["CPUExecutionProvider"])
-    import numpy as np
-
-    single = [ref.run(None, {ref.get_inputs()[0].name: sample[None]}) for sample in x]
-    expected = {
-        b: [np.concatenate(parts) for parts in zip(*single[:b])] for b in BATCHES
-    }
+    exported = model == "yolo26n-seg"
+    # Quick checks can stage a pinned graph without reading it into a Python
+    # bytes object or writing another copy for every batch.
+    data = path if link and not exported else path.read_bytes()
+    if not exported:
+        digest = file_digest(data) if isinstance(data, Path) else sha256(data).hexdigest()
+        if digest != PINNED_MODELS[model]["sha256"]:
+            raise ValueError(f"{path.name} differs from study.json")
+    x, names = samples(model, args.assets, max(batches))
     sources = {}
-    for batch in BATCHES:
-        folder = CACHE / str(batch)
+    for batch in batches:
+        folder = cache / str(batch)
         folder.mkdir(exist_ok=True, parents=True)
-        graph = specialize(data, batch) if model == "yolo26n-seg" else data
-        (folder / "model.onnx").write_bytes(graph)
+        graph = specialize(data, batch) if exported else data
+        destination = folder / "model.onnx"
+        if isinstance(graph, Path):
+            link_or_copy(graph, destination)
+        else:
+            destination.unlink(missing_ok=True)
+            destination.write_bytes(graph)
         (folder / "input-shape.json").write_text(json.dumps(list(x[:batch].shape)))
         for filename in ("input-ids.bin", "attention-mask.bin", "model.onnx_data"):
             (folder / filename).unlink(missing_ok=True)
         x[:batch].tofile(folder / "input.bin")
         sources[batch] = {
-            "model_sha256": sha256(graph).hexdigest(),
+            "model_sha256": sha256(graph).hexdigest() if exported else digest,
             "input_sha256": sha256(x[:batch].tobytes()).hexdigest(),
             "samples": names[:batch],
             "shape": list(x[:batch].shape),
         }
-        if model == "yolo26n-seg":
+        if exported:
             sources[batch].update(export_signature(graph))
-    return sources, expected, [out.name for out in ref.get_outputs()]
+
+    def reference(batches=batches):
+        import numpy as np
+        import onnxruntime as rt
+
+        opts = rt.SessionOptions()
+        opts.intra_op_num_threads = THREADS
+        ref = rt.InferenceSession(data, opts, providers=["CPUExecutionProvider"])
+
+        single = [
+            ref.run(None, {ref.get_inputs()[0].name: sample[None]})
+            for sample in x[: max(batches)]
+        ]
+        expected = {
+            b: [np.concatenate(parts) for parts in zip(*single[:b])] for b in batches
+        }
+        return expected, [out.name for out in ref.get_outputs()]
+
+    return sources, reference
 
 
-def launch(model, binary, batch, backend, mode, runs, save=False, *, asan=None):
+def prepare(model, args, *, batches=None, cache=None):
+    sources, reference = stage(model, args, batches=batches, cache=cache)
+    expected, names = reference()
+    return sources, expected, names
+
+
+def launch(
+    model, binary, batch, backend, mode, runs, save=False, *, asan=None,
+    cache=CACHE, warmup=WARMUP, webgpu=None, profile=False, require_joint=True, control=False, allow_cpu=False,
+    shader_cache=None,
+):
     env = os.environ.copy()
     if asan:
         env["PATH"] = str(asan.parent) + os.pathsep + env["PATH"]
@@ -302,24 +356,30 @@ def launch(model, binary, batch, backend, mode, runs, save=False, *, asan=None):
         env.pop("ASAN_WIN_CONTINUE_ON_INTERCEPTION_FAILURE", None)
     # Isolate test shader caches from a full desktop driver cache. Both
     # runners inherit this path, including the accuracy pass that primes it.
-    shader_cache = CACHE / "shader-cache"
+    shader_cache = shader_cache or cache / "shader-cache"
     shader_cache.mkdir(exist_ok=True, parents=True)
     env["__GL_SHADER_DISK_CACHE_PATH"] = str(shader_cache)
-    env.pop("SAVE_OUTPUTS", None)
-    env.pop("ORT_ALLOW_CPU_FALLBACK", None)
-    env.pop("ORT_SEQUENTIAL", None)
-    env["BENCH_WARMUP"] = str(1 if save else WARMUP)
-    if (
-        model in ("dinov3-vits16", GEMMA)
-        and backend == "wgpu"
-        and binary.name.startswith("ort-")
-    ):
-        env["ORT_ALLOW_CPU_FALLBACK"] = "1"
+    for key in ("SAVE_OUTPUTS", "ORT_ALLOW_CPU_FALLBACK", "ORT_SEQUENTIAL",
+                "ORT_WEBGPU_API", "ORT_PROFILE_PATH", "ORT_CPU_NO_OPT"):
+        env.pop(key, None)
+    env["BENCH_WARMUP"] = str(1 if save else warmup)
+    folder = cache / str(batch)
+    if backend == "wgpu" and binary.name.startswith("ort-"):
+        if allow_cpu or model in ("dinov3-vits16", GEMMA):
+            env["ORT_ALLOW_CPU_FALLBACK"] = "1"
+        if webgpu:
+            env["ORT_WEBGPU_API"] = webgpu
+        if profile and save:
+            env["ORT_PROFILE_PATH"] = str(folder / "trace")
+    if control:
+        if not (save and backend == "cpu" and binary.name.startswith("ort-")):
+            raise ValueError("Optimizer control requires an ORT CPU accuracy pass")
+        env["ORT_CPU_NO_OPT"] = "1"
     if save:
         env["SAVE_OUTPUTS"] = "1"
-        (CACHE / str(batch) / "outputs.json").unlink(missing_ok=True)
+        (folder / "outputs.json").unlink(missing_ok=True)
     result = subprocess.run(
-        [binary, CACHE / str(batch), backend, str(THREADS), str(runs), mode],
+        [binary, folder, backend, str(THREADS), str(runs), mode],
         cwd=ROOT,
         env=env,
         check=False,
@@ -337,11 +397,22 @@ def launch(model, binary, batch, backend, mode, runs, save=False, *, asan=None):
     ):
         raise ValueError("Incomplete trial")
     info["cpu_fallback_allowed"] = "ORT_ALLOW_CPU_FALLBACK" in env
-    if (
-        binary.name.startswith("steelix-")
-        and f"execution_batch={batch}" not in result.stderr.splitlines()
-    ):
-        raise ValueError("Expected native batch execution")
+    if "ORT_PROFILE_PATH" in env:
+        (trace,) = [line.removeprefix("profile=") for line in result.stderr.splitlines() if line.startswith("profile=")]
+        info["profile"] = trace
+    if binary.name.startswith("steelix-"):
+        (n,) = [int(line.removeprefix("execution_batch=")) for line in result.stderr.splitlines() if line.startswith("execution_batch=")]
+        if require_joint and n != batch:
+            raise ValueError("Expected native batch execution")
+        info["execution_batch"] = n
+    if asan:
+        counts = info["allocation_counters"]["heap"]
+        # Windows can load a DLL from the executable directory before PATH.
+        counts["runtime_sha256"] = sha256(Path(counts.pop("module")).read_bytes()).hexdigest()
+        if counts["runtime_sha256"] != sha256(asan.read_bytes()).hexdigest():
+            raise ValueError("Unexpected ASan library loaded")
+        counts["collector"] = heap_counts.COLLECTOR
+        heap_counts.counts(counts, runs)
     return info, ort_build(result.stderr) if binary.name.startswith("ort-") else None
 
 
@@ -370,11 +441,12 @@ def vector_errors(actual, reference):
     }
 
 
-def check(batch, expected, names):
+def check(batch, expected, names, *, classification=False, cache=None):
     import numpy as np
 
     checks = []
-    outputs = json.loads((CACHE / str(batch) / "outputs.json").read_bytes())
+    folder = (cache or CACHE) / str(batch)
+    outputs = json.loads((folder / "outputs.json").read_bytes())
     if [name for name, _ in outputs] != names:
         raise ValueError(f"Unexpected output order or names: {outputs}")
     for i, reference in enumerate(expected[batch]):
@@ -383,9 +455,7 @@ def check(batch, expected, names):
             raise ValueError(
                 f"Incorrect shape for {name}: {shape}, expected {reference.shape}"
             )
-        actual = np.fromfile(CACHE / str(batch) / f"out{i}.bin", dtype="<f4").reshape(
-            shape
-        )
+        actual = np.fromfile(folder / f"out{i}.bin", dtype="<f4").reshape(shape)
         if not np.isfinite(actual).all() or not np.isfinite(reference).all():
             raise ValueError(f"Non-finite output for {name}")
         errors = np.abs(actual - reference)
@@ -405,10 +475,24 @@ def check(batch, expected, names):
                 ),
             }
         )
+        if classification:
+            checks[-1]["changed_labels"] = int(
+                np.count_nonzero(actual.argmax(axis=1) != reference.argmax(axis=1))
+            )
     return checks
 
 
-def measure(model, args, binaries):
+def routes(data, binaries, windows, backend, trial=0):
+    """Rotate all three graphics paths so each goes first once."""
+    api = "vulkan" if backend == "wgpu" and data["host"].get("ort_webgpu") == "Vulkan" else None
+    paths = [(rt, binaries, api if rt == "ort" else None, data) for rt in RUNTIMES]
+    if backend == "wgpu" and windows:
+        paths.append(("ort", windows, "d3d12", data["windows_webgpu"]))
+    start = trial % len(paths)
+    return paths[start:] + paths[:start]
+
+
+def measure(model, args, binaries, windows=None):
     import numpy as np
     import PIL
     from performance_gate import valid_outputs, validate_inputs
@@ -417,7 +501,10 @@ def measure(model, args, binaries):
 
     sources, expected, names = prepare(model, args)
     methods = validate_inputs(model, {str(b): v for b, v in sources.items()})
-    host = host_identity(CACHE / "release")
+    host = host_identity(binaries["ort", "timing"].parent)
+    api = "vulkan" if args.dawn_vulkan else None
+    if api:
+        host["ort_webgpu"] = "Vulkan"
     data = {
         "model": model,
         "created_utc": datetime.now(UTC).isoformat(),
@@ -448,17 +535,28 @@ def measure(model, args, binaries):
         "checks": [],
         "trials": [],
     }
+    if windows:
+        libraries = host_identity(windows["ort", "timing"].parent)["libraries"]
+        if (not libraries.get("webgpu_dawn.dll")
+                or libraries["webgpu_dawn.dll"] == host["libraries"]["webgpu_dawn.dll"]):
+            raise ValueError("The packaged and Vulkan Dawn libraries must be separate")
+        for (rt, mode), exe in windows.items():
+            if rt == "ort" and sha256(exe.read_bytes()).hexdigest() != data["binaries"]["ort-" + mode]:
+                raise ValueError("The two WebGPU paths need identical ONNX Runtime executables")
+        data["windows_webgpu"] = dict(libraries=libraries, api="D3D12", checks=[], trials=[])
     for batch in BATCHES:
         for backend in ("cpu", "wgpu"):
-            for runtime in RUNTIMES:
+            for runtime, runners, graphics, result in routes(data, binaries, windows, backend):
                 info, version = launch(
                     model,
-                    binaries[runtime, "timing"],
+                    runners[runtime, "timing"],
                     batch,
                     backend,
                     "timing",
                     1,
                     True,
+                    webgpu=graphics,
+                    profile=bool(graphics),
                 )
                 if (
                     runtime == "ort"
@@ -471,24 +569,27 @@ def measure(model, args, binaries):
                     != info["device"]
                 ):
                     raise ValueError("Selected GPU changed during the comparison")
-                checks = check(batch, expected, names)
+                checks = check(batch, expected, names, classification=model == SPECIESNET)
                 print(
                     model,
                     batch,
                     backend,
                     runtime,
+                    graphics or "",
                     [(c["name"], c["max_abs"], c["outside_tolerance"]) for c in checks],
                     flush=True,
                 )
-                data["checks"].append(
-                    {
-                        "batch": batch,
-                        "backend": backend,
-                        "runtime": runtime,
-                        "cpu_fallback_allowed": info["cpu_fallback_allowed"],
-                        "outputs": checks,
-                    }
+                check_row = dict(
+                    batch=batch, backend=backend, runtime=runtime,
+                    cpu_fallback_allowed=info["cpu_fallback_allowed"], outputs=checks,
                 )
+                if "profile" in info:
+                    check_row["webgpu_api"] = graphics
+                    trace = Path(info["profile"])
+                    check_row.update(webgpu_trace.summarize(json.loads(trace.read_bytes())))
+                    webgpu_trace.validate(check_row, (model, batch, graphics))
+                    trace.unlink()
+                result["checks"].append(check_row)
                 if not valid_outputs(model, batch, checks):
                     raise ValueError(f"{model} reference check failed")
     if args.probe:
@@ -501,11 +602,10 @@ def measure(model, args, binaries):
                 ("allocations", 100),
             ]
             for trial, (mode, runs) in enumerate(passes):
-                order = RUNTIMES if trial % 2 == 0 else reversed(RUNTIMES)
-                for runtime in order:
+                for runtime, runners, graphics, result in routes(data, binaries, windows, backend, trial):
                     build_mode = "allocations" if mode == "allocations" else "timing"
                     record, version = launch(
-                        model, binaries[runtime, build_mode], batch, backend, mode, runs
+                        model, runners[runtime, build_mode], batch, backend, mode, runs, webgpu=graphics
                     )
                     if runtime == "ort" and data["ort_build"] != version:
                         raise ValueError("ORT build changed during the comparison")
@@ -519,12 +619,13 @@ def measure(model, args, binaries):
                         # ASan uses a different heap and is run in its own process.
                         sample, build_id = launch(
                             model,
-                            binaries[runtime, "heap"],
+                            runners[runtime, "heap"],
                             batch,
                             backend,
                             mode,
                             runs,
                             asan=binaries["msvc", "asan"],
+                            webgpu=graphics,
                         )
                         if (
                             build_id != version
@@ -536,14 +637,8 @@ def measure(model, args, binaries):
                                 "Windows heap pass changed provider or device"
                             )
                         counts = sample["allocation_counters"]["heap"]
-                        # Windows may resolve a DLL from the executable directory
-                        # before searching PATH. Publish only the hash, never a user path.
-                        dll = Path(counts.pop("module"))
-                        counts["runtime_sha256"] = sha256(dll.read_bytes()).hexdigest()
                         if counts["runtime_sha256"] != data["binaries"]["msvc-asan"]:
-                            raise ValueError("Unexpected ASan library loaded")
-                        counts["collector"] = heap_counts.COLLECTOR
-                        heap_counts.counts(counts, runs)
+                            raise ValueError("ASan library changed during the comparison")
                         record["allocation_counters"]["heap"] = counts
                     record.update(
                         model=model,
@@ -553,12 +648,15 @@ def measure(model, args, binaries):
                         mode=mode,
                         trial=trial + 1 if mode == "timing" else 1,
                     )
-                    data["trials"].append(record)
+                    if graphics and backend == "wgpu":
+                        record["webgpu_api"] = graphics
+                    result["trials"].append(record)
                     print(
                         model,
                         batch,
                         backend,
                         runtime,
+                        graphics or "",
                         mode,
                         round(record["elapsed_ns"] / runs / 1e6, 3),
                         flush=True,
@@ -572,6 +670,11 @@ def measure(model, args, binaries):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--assets", type=Path, default=ASSETS)
+    parser.add_argument("--dawn-vulkan", type=Path, help="Windows Vulkan build of webgpu_dawn.dll")
+    parser.add_argument(
+        "--windows-control", action="store_true",
+        help="final report only: include the packaged Direct3D 12 library alongside Vulkan",
+    )
     parser.add_argument("--text", type=Path, default=GEMMA_DIR)
     parser.add_argument("--render", type=Path, help="regenerate from a saved JSON run")
     parser.add_argument("--models", type=Path, default=ROOT / "target/study/models")
@@ -583,14 +686,26 @@ if __name__ == "__main__":
     if args.render:
         result = json.loads(args.render.read_bytes())
     else:
-        binaries = build()
+        if args.windows_control and (not args.dawn_vulkan or os.name != "nt"):
+            parser.error("--windows-control requires Windows and --dawn-vulkan")
+        binaries = build(timing_only=args.probe)
+        windows = binaries.copy() if args.windows_control else None
+        if args.dawn_vulkan:
+            os.environ["WGPU_BACKEND"] = "vulkan"
+            folder = vulkan_runners(CACHE / "release", args.dawn_vulkan)
+            for key, path in binaries.items():
+                if key[0] in RUNTIMES:
+                    binaries[key] = folder / path.name
         result = {
-            "schema": "steelix-inference-comparison-v2",
-            "models": [measure(model, args, binaries) for model in MODELS],
+            "schema": "steelix-inference-comparison-v3" if windows else "steelix-inference-comparison-v2",
+            "models": [measure(model, args, binaries, windows) for model in MODELS],
         }
         if args.probe:
             raise SystemExit(0)
         RAW.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
     from performance_report import publish
 
-    publish(result, ROOT / "docs")
+    # Local comparisons must not overwrite the final three-path study.
+    out = ROOT / "docs" if args.render or args.windows_control else CACHE / "report"
+    publish(result, out)
+    print(out / "performance-comparison.md")

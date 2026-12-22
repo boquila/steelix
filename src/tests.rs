@@ -4,9 +4,12 @@ use prost::Message;
 
 mod borrowed;
 mod feeds;
+mod grid;
+mod legacy;
 mod sequence;
 mod typed;
 mod unpack;
+mod vision;
 
 fn node(op: &str, inputs: &[&str], outputs: &[&str]) -> Node {
     Node {
@@ -54,6 +57,7 @@ fn model(shape: &[i64], nodes: Vec<Node>, initializers: Vec<Tensor>, outputs: &[
             .collect(),
     };
     Model {
+        properties: Default::default(),
         graph: Some(graph),
         opsets: vec![Opset {
             domain: String::new(),
@@ -61,6 +65,30 @@ fn model(shape: &[i64], nodes: Vec<Node>, initializers: Vec<Tensor>, outputs: &[
         }],
     }
     .encode_to_vec()
+}
+
+#[test]
+fn custom_properties_match_before_and_after_loading() -> crate::Result<()> {
+    let bytes = model(
+        &[1, 2],
+        vec![node("Relu", &["x"], &["out"])],
+        vec![],
+        &["out"],
+    );
+    let mut m = Model::decode(bytes.as_slice())?;
+    let graph = m.graph.as_mut().unwrap();
+    graph.outputs[0].ty = graph.inputs[0].ty.clone();
+    m.properties.insert("classes".into(), "海, rive".into());
+    let bytes = m.encode_to_vec();
+    let info = Session::inspect_from_memory(&bytes)?;
+    assert_eq!(info.metadata.custom("classes").as_deref(), Some("海, rive"));
+    assert_eq!(info.metadata.custom_keys()?, ["classes"]);
+    assert_eq!(info.metadata.custom("absent"), None);
+    let s = Session::builder()
+        .with_batch_size(2)
+        .commit_from_memory(&bytes)?;
+    assert_eq!(&info.metadata, s.metadata()?);
+    Ok(())
 }
 
 #[test]
@@ -348,6 +376,19 @@ fn residual_relu_with_shared_input_and_partial_panels() {
 }
 
 #[test]
+fn empty_filter_channels_are_rejected_before_packing() {
+    for (op, dims) in [("Conv", [0, 3, 1, 1]), ("ConvTranspose", [3, 0, 1, 1])] {
+        let bytes = model(
+            &[1, 3, 2, 2],
+            vec![node(op, &["x", "w"], &["out"])],
+            vec![floats("w", &dims, &[])],
+            &["out"],
+        );
+        assert!(Session::builder().commit_from_memory(&bytes).is_err());
+    }
+}
+
+#[test]
 fn convolution_padding_tail_and_fusion() {
     run_convolution(Cpu::default);
 }
@@ -446,6 +487,64 @@ fn logical_io_survives_slot_reuse() {
     assert_eq!(plan.input_shape, [1, 1, 4096, 6144]);
     assert_eq!(plan.outputs, [plan.input; 3]);
     assert_eq!(plan.output_shapes, vec![vec![1, 1, 1, 1]; 3]);
+}
+
+fn run_global_max_pool(backend: impl Backend + 'static) {
+    let graph = model(
+        &[1, 2, 2, 2],
+        vec![
+            node("Reshape", &["x", "line"], &["a"]),
+            node("GlobalMaxPool", &["a"], &["one"]),
+            node("Reshape", &["x", "volume"], &["b"]),
+            node("GlobalMaxPool", &["b"], &["three"]),
+            node("Conv", &["x", "w"], &["map"]),
+            node("GlobalMaxPool", &["map"], &["two"]),
+        ],
+        vec![
+            integers("line", &[0, 2, 4]),
+            integers("volume", &[0, 2, 2, 1, 2]),
+            floats("w", &[3, 2, 1, 1], &[1., 0., 0., 1., 2., 0.]),
+        ],
+        &["one", "three", "two"],
+    );
+    let mut session = Session::builder()
+        .with_backend(backend)
+        .with_batch_size(2)
+        .commit_from_memory(&graph)
+        .unwrap();
+    assert_eq!(session.execution_batch_size(), 2);
+    // Negative peaks in different positions in each channel and sample.
+    let x = [
+        -11., -8., -7., -13., -5., -9., -6., -12., -16., -10., -15., -1., -22., -8., -5., -4.,
+    ];
+    let out = session
+        .run(inputs![TensorRef::from_slice([2, 2, 2, 2], &x).unwrap()])
+        .unwrap();
+    assert_eq!(out[0].shape(), [2, 2, 1]);
+    assert_eq!(out[1].shape(), [2, 2, 1, 1, 1]);
+    assert_eq!(out[2].shape(), [2, 3, 1, 1]);
+    assert_eq!(out[0].as_slice(), [-7., -5., -1., -4.]);
+    assert_eq!(out[1].as_slice(), out[0].as_slice());
+    assert_eq!(out[2].as_slice(), [-7., -5., -14., -1., -4., -2.]);
+}
+
+#[test]
+fn global_max_pool_on_cpu() {
+    run_global_max_pool(Cpu::default());
+    let graph = model(
+        &[1, 2],
+        vec![node("GlobalMaxPool", &["x"], &["out"])],
+        vec![],
+        &["out"],
+    );
+    assert!(crate::import::load(&graph, None).is_err());
+}
+
+#[cfg(feature = "wgpu")]
+#[test]
+#[ignore = "requires a WGPU adapter"]
+fn global_max_pool_on_wgpu() {
+    run_global_max_pool(crate::gpu::Wgpu);
 }
 
 #[test]
@@ -557,6 +656,108 @@ fn spatial_zero_padding_combines_with_existing_conv_padding() {
                 );
             }
         }
+    }
+}
+
+#[test]
+fn ceil_pool_keeps_a_partial_first_window() -> crate::Result<()> {
+    let mut pool = node("MaxPool", &["x"], &["out"]).with_int("ceil_mode", 1);
+    for name in ["strides", "kernel_shape"] {
+        pool.attrs.push(Attr {
+            name: name.into(),
+            ints: vec![2, 2],
+            ..Default::default()
+        });
+    }
+    let bytes = model(&[1, 1, 1, 1], vec![pool], vec![], &["out"]);
+    let mut session = Session::builder().commit_from_memory(&bytes)?;
+    let out = session.run(inputs![TensorRef::from_slice([1, 1, 1, 1], &[-3.])?])?;
+    assert_eq!(out[0].shape(), [1, 1, 1, 1]);
+    assert_eq!(out[0].as_slice(), [-3.]);
+    Ok(())
+}
+
+#[test]
+fn explicit_pad_precedes_automatic_convolution_padding() -> crate::Result<()> {
+    for (mode, shape, expected) in [
+        ("VALID", [2, 2], vec![3., 2., 10., 6.]),
+        (
+            "SAME_UPPER",
+            [3, 3],
+            vec![3., 2., 0., 10., 6., 0., 7., 4., 0.],
+        ),
+        (
+            "SAME_LOWER",
+            [3, 3],
+            vec![0., 0., 0., 1., 3., 2., 4., 10., 6.],
+        ),
+    ] {
+        let mut conv = node("Conv", &["padded", "w"], &["out"]);
+        conv.attrs.push(Attr {
+            name: "auto_pad".into(),
+            s: mode.as_bytes().to_vec(),
+            ..Default::default()
+        });
+        let graph = model(
+            &[1, 1, 2, 2],
+            vec![node("Pad", &["x", "pads"], &["padded"]), conv],
+            vec![
+                integers("pads", &[0, 0, 1, 0, 0, 0, 0, 1]),
+                floats("w", &[1, 1, 2, 2], &[1.; 4]),
+            ],
+            &["out"],
+        );
+        let mut session = Session::builder().commit_from_memory(&graph)?;
+        let out = session.run(inputs![TensorRef::from_slice(
+            [1, 1, 2, 2],
+            &[1., 2., 3., 4.]
+        )?])?;
+        assert_eq!(&out[0].shape()[2..], shape);
+        assert_eq!(out[0].as_slice(), expected);
+    }
+    Ok(())
+}
+
+#[test]
+fn padded_channels_keep_each_images_rows() {
+    use crate::backend::Op;
+    let graph = model(
+        &[1, 1, 2, 2],
+        vec![
+            node("Conv", &["x", "kernel"], &["image"]),
+            node("Pad", &["image", "pads"], &["out"]),
+        ],
+        vec![
+            integers("pads", &[0, 0, 1, 0, 0, 0, 0, 1]),
+            floats("kernel", &[2, 1, 1, 1], &[1., 2.]),
+        ],
+        &["out"],
+    );
+    let (plan, _, _) = crate::import::load_batch(graph.as_slice(), None, Some(2)).unwrap();
+    assert_eq!(
+        plan.steps
+            .iter()
+            .filter(|s| matches!(s.op, Op::Frames { .. }))
+            .count(),
+        2
+    );
+    assert!(!plan.steps.iter().any(|s| matches!(s.op, Op::Remap { .. })));
+    let mut s = Session::builder()
+        .with_batch_size(2)
+        .commit_from_memory(&graph)
+        .unwrap();
+    let result = s
+        .run(inputs![
+            TensorRef::from_slice([2, 1, 2, 2], &[1., 2., 3., 4., 5., 6., 7., 8.]).unwrap()
+        ])
+        .unwrap();
+    assert_eq!(result[0].shape(), [2, 2, 3, 3]);
+    for (i, &p) in result[0].as_slice().as_chunks::<9>().0.iter().enumerate() {
+        let v = (1 + i / 2 * 4) as f32;
+        assert_eq!(
+            p,
+            [0., 0., 0., v, v + 1., 0., v + 2., v + 3., 0.].map(|x| x * (1 + i % 2) as f32)
+        );
     }
 }
 
@@ -695,6 +896,46 @@ fn ranked_gather_graph(divisor: i64) -> Vec<u8> {
     )
 }
 
+fn batched_rows(backend: impl Backend + 'static) {
+    // Each image has its own two winning rows. Use them to read both
+    // feature vectors local to that image and a shared lookup table.
+    let graph = model(
+        &[1, 4, 2],
+        vec![
+            node("ReduceMax", &["x", "last"], &["max"]).with_int("keepdims", 0),
+            node("TopK", &["max", "two"], &["values", "rows"]),
+            node("Reshape", &["x", "dims"], &["features"]),
+            node("Gather", &["features", "rows"], &["out"]),
+            node("Gather", &["table", "rows"], &["labels"]),
+        ],
+        vec![
+            integers("last", &[-1]),
+            integers("two", &[2]),
+            integers("dims", &[4, 2]),
+            floats("table", &[4, 2], &[10., 11., 20., 21., 30., 31., 40., 41.]),
+        ],
+        &["out", "labels"],
+    );
+    let mut session = Session::builder()
+        .with_backend(backend)
+        .with_batch_size(2)
+        .commit_from_memory(&graph)
+        .unwrap();
+    assert_eq!(session.execution_batch_size(), 2);
+    let data = [
+        1., 9., 2., 3., 5., 8., 1., 0., 1., 2., 3., 6., 0., 5., 7., 3.,
+    ];
+    let outputs = session
+        .run(inputs![TensorRef::from_slice([2, 4, 2], &data).unwrap()])
+        .unwrap();
+    assert_eq!(outputs["out"].shape(), [2, 2, 2]);
+    assert_eq!(outputs["out"].as_slice(), [1., 9., 5., 8., 7., 3., 3., 6.]);
+    assert_eq!(
+        outputs["labels"].as_slice(),
+        [10., 11., 30., 31., 40., 41., 20., 21.]
+    );
+}
+
 fn run_ranked_gather(backend: impl Backend + 'static) {
     let graph = ranked_gather_graph(3);
     let mut s = Session::builder()
@@ -721,6 +962,7 @@ fn run_ranked_gather(backend: impl Backend + 'static) {
 
 #[test]
 fn ranked_gather_keeps_samples_independent() {
+    batched_rows(Cpu::default());
     run_ranked_gather(Cpu::default());
     // Nine candidate scores divided by two can address rows three and
     // four, outside a sample's three-row lookup table.
@@ -734,6 +976,7 @@ fn ranked_gather_keeps_samples_independent() {
 #[test]
 #[ignore = "requires a WGPU adapter"]
 fn ranked_gather_on_wgpu() {
+    batched_rows(crate::gpu::Wgpu);
     run_ranked_gather(crate::gpu::Wgpu);
 }
 
@@ -1120,7 +1363,13 @@ fn attention64_respects_scales_and_observed_scores() {
 
 #[cfg(any(target_arch = "x86_64", feature = "wgpu"))]
 fn run_attention64<B: Backend + 'static>(backend: impl Fn() -> B, exact: bool) {
-    for (t, post) in [(128, false), (201, true), (257, false), (320, true)] {
+    for (t, post) in [
+        (128, false),
+        (201, true),
+        (257, false),
+        (319, false),
+        (320, true),
+    ] {
         let data: Vec<_> = (0..2 * 3 * t * 64)
             .map(|i| ((i * 43 + i / 79) % 113) as f32 / 47. - 1.)
             .collect();

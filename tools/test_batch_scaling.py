@@ -30,7 +30,8 @@ class BatchScalingTests(unittest.TestCase):
         with patch.object(Figure, "savefig", autospec=True) as save:
             hub_chart(records, (2, 4, 8), "WGPU (Vulkan)", None)
         fig = save.call_args.args[0]
-        self.assertIn("WGPU (Vulkan) vs WebGPU", [t.get_text() for t in fig.texts])
+        self.assertEqual([t.get_text() for t in fig.axes[3].get_legend().get_texts()],
+                         ["Steelix WGPU/Vulkan", "ONNX Runtime WebGPU"])
         for ax, device, batch in zip(
             fig.axes, ["cpu"] * 3 + ["wgpu"] * 3, (2, 4, 8) * 2, strict=True
         ):
@@ -44,6 +45,24 @@ class BatchScalingTests(unittest.TestCase):
             self.assertEqual("Unavailable" in labels, missing)
             self.assertEqual("4.00× †" in labels, (device, batch) == ("cpu", 4))
             self.assertEqual("1.00× ‡ †" in labels, (device, batch) == ("wgpu", 2))
+
+    def test_catalog_names_the_api_and_has_no_unrelated_text_note(self):
+        from matplotlib.figure import Figure
+
+        model = {"model": "detect", "host": {"ort_webgpu": "Vulkan"}}
+        pairs = [(d, b, {rt: {"samples_per_second": 10 * b, "backend": "WebGPU"}
+                         for rt in ("ort", "steelix")})
+                 for d in ("CPU", "GPU") for b in (1, 4, 8)]
+        with patch.object(Figure, "savefig", autospec=True) as save:
+            suite_chart([(model, pairs)], {"detect": ("Detection", "")}, "WGPU (Vulkan HAL)", None)
+        fig = save.call_args.args[0]
+        self.assertEqual([t.get_text() for t in fig.axes[1].get_legend().get_texts()],
+                         ["Steelix WGPU/Vulkan", "ONNX Runtime WebGPU/Vulkan"])
+        # Leave room for complete tick labels even at close to 8× the rate.
+        for ax in fig.axes:
+            visible = [v for v in ax.get_xticks() if 0 <= v <= ax.get_xlim()[1]]
+            self.assertLessEqual(len(visible), 8)
+        self.assertFalse(any("embeddings" in t.get_text() for t in fig.texts))
 
     def test_batch_four_and_eight_use_each_runtimes_own_baseline(self):
         from matplotlib.figure import Figure
@@ -72,9 +91,11 @@ class BatchScalingTests(unittest.TestCase):
         )
         self.assertEqual(cpu.get_xlim(), wgpu.get_xlim())
         self.assertEqual(cpu.get_xlim()[0], 0)
-        self.assertEqual(cpu.get_title(loc="left"), "CPU")
-        self.assertIn(api, wgpu.get_title(loc="left"))
-        self.assertIn("WebGPU", wgpu.get_title(loc="left"))
+        self.assertEqual([t.get_text() for t in cpu.get_legend().get_texts()],
+                         ["Steelix CPU", "ONNX Runtime CPU"])
+        self.assertEqual([t.get_text() for t in wgpu.get_legend().get_texts()], [
+            "Steelix WGPU/Vulkan", "ONNX Runtime WebGPU/Vulkan", "ONNX Runtime WebGPU/D3D12",
+        ])
         self.assertEqual(
             [
                 " ".join(t.get_text().split())
@@ -88,10 +109,15 @@ class BatchScalingTests(unittest.TestCase):
             labels = []
             for model in models:
                 for batch in (4, 8):
-                    for runtime in ("steelix", "ort"):
+                    series = [("steelix", model), ("ort", model)]
+                    if backend == "wgpu" and "windows_webgpu" in model:
+                        series.append(("ort", model["windows_webgpu"]))
+                    start = len(values)
+                    suffixes = []
+                    for runtime, record in series:
                         trials = [
                             t
-                            for t in model["trials"]
+                            for t in record["trials"]
                             if t["mode"] == "timing"
                             and t["backend"] == backend
                             and t["runtime"] == runtime
@@ -112,15 +138,11 @@ class BatchScalingTests(unittest.TestCase):
                             if any(t["cpu_fallback_allowed"] for t in trials)
                             else ""
                         )
-                        if (
-                            runtime == "ort"
-                            and values[-2] != gain
-                            and round(values[-2], 2) == round(gain, 2)
-                        ):
-                            labels[-1] = f"{values[-2]:.3f}×"
-                            labels.append(f"{gain:.3f}×{suffix}")
-                        else:
-                            labels.append(f"{gain:.2f}×{suffix}")
+                        suffixes.append(suffix)
+                    gains = values[start:]
+                    digits = 3 if len({f"{x:.2f}" for x in gains}) < len(set(gains)) else 2
+                    labels.extend(f"{x:.{digits}f}×{suffix}"
+                                  for x, suffix in zip(gains, suffixes, strict=True))
             self.assertGreaterEqual(ax.get_xlim()[1], max(values))
             for bar, value in zip(ax.patches, values, strict=True):
                 self.assertEqual(bar.get_x(), 0)

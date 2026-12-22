@@ -1,0 +1,197 @@
+"""Time one Steelix change and check the outputs against ONNX Runtime CPU."""
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+from importlib import import_module
+import json
+import os
+from pathlib import Path
+import statistics
+import subprocess
+import sys
+from zipfile import BadZipFile
+
+import numpy as np
+
+import benchmark_models as hub
+import benchmark_performance as suite
+from performance_gate import valid_outputs, validate_inputs
+import study
+
+# The installed Ultralytics package and this project's study share a name.
+sys.path.insert(0, str(study.ROOT))
+from tools.ultralytics import accuracy, prepare as catalog
+
+CACHE = study.ROOT / "target/quick"
+RUNS = 10
+
+
+def build():
+    # Keep incremental code generation and its executables out of release results.
+    subprocess.run(
+        [
+            "cargo", "build", "--release", "--locked", "--no-default-features",
+            "--bin", "steelix-bench",
+            "--manifest-path", "tools/benchmark/Cargo.toml", "--target-dir", CACHE,
+        ],
+        cwd=study.ROOT,
+        env=dict(os.environ, CARGO_INCREMENTAL="1"),
+        check=True,
+    )
+    return CACHE / "release" / ("steelix-bench.exe" if os.name == "nt" else "steelix-bench")
+
+
+def cached_references(cache, name, cases, run):
+    """Reuse CPU answers per input. Run only the missing batches together."""
+    import onnxruntime as ort
+
+    build = [study.THREADS, ort.__version__, ort.get_build_info()]
+    answers, missing = {}, {}
+    for batch, case in cases.items():
+        key = json.dumps([case, *build], sort_keys=True)
+        path = cache / str(batch) / f"{name}.ort-cpu.npz"
+        try:
+            with np.load(path, allow_pickle=False) as data:
+                if data["key"].item() == key:
+                    names = data["names"].tolist()
+                    answers[batch] = [(n, data[f"arr_{i}"]) for i, n in enumerate(names)]
+                    print(f"Reusing ONNX Runtime CPU outputs · batch {batch}", flush=True)
+                    continue
+        except (BadZipFile, EOFError, KeyError, OSError, ValueError):
+            pass  # Recompute missing or incomplete local caches.
+        missing[batch] = path, key
+
+    if missing:
+        fresh = run(tuple(missing))
+        for batch, (path, key) in missing.items():
+            answers[batch] = list(fresh[batch])
+            names, arrays = zip(*answers[batch], strict=True)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_suffix(".tmp.npz")
+            np.savez(tmp, *arrays, key=key, names=names)
+            tmp.replace(path)
+    return answers
+
+
+def stage_hub(name, batches, cache):
+    # The full study also parses the graph and lists its operators.
+    spec = study.MODELS[name]
+    graph = study.DIRECTORY / "models" / f"{name}.onnx"
+    if study.digest(graph) != spec["sha256"]:
+        raise ValueError(f"{name}.onnx differs from study.json")
+    cases = {}
+    for batch in batches:
+        folder = cache / str(batch)
+        folder.mkdir(exist_ok=True, parents=True)
+        suite.link_or_copy(graph, folder / "model.onnx")
+        shape = [batch, *spec["shape"][1:]]
+        cases[batch] = dict(model=name, sha256=spec["sha256"], shape=shape,
+                            input_sha256=hub.write_input(folder, shape))
+    return cases
+
+
+def prepare(source, name, batches, cache, assets):
+    if source == "suite":
+        paths = argparse.Namespace(
+            assets=suite.ASSETS, models=study.DIRECTORY / "models",
+            yolo=study.SUITE / "yolo26n-seg.onnx", text=study.GEMMA_DIR,
+        )
+        cases, reference = suite.stage(name, paths, batches=batches, cache=cache, link=True)
+        validate_inputs(name, {str(b): cases[b] for b in batches}, batches=batches)
+
+        def run(missing):
+            expected, names = reference(missing)
+            return {b: zip(names, expected[b], strict=True) for b in missing}
+
+        # Keep the existing CPU answers separate from the per-model linked graphs.
+        return cases, cached_references(cache.parent, name, cases, run)
+
+    joint = source == "ultralytics"
+    if joint:
+        from tools.ultralytics.cases import prepare as images
+
+        cases = {b: images(assets, cache, name, b) for b in batches}
+    else:
+        cases = stage_hub(name, batches, cache)
+
+    def run(missing):
+        return {b: [(k, v) for k, v, _ in hub.reference(cache / str(b), cases[b]["shape"], joint=joint)]
+                for b in missing}
+
+    return cases, cached_references(cache, name, cases, run)
+
+
+def check(source, name, batch, cache, case, expected):
+    folder = cache / str(batch)
+    if source == "suite":
+        names, arrays = zip(*expected, strict=True)
+        rows = suite.check(batch, {batch: arrays}, list(names), cache=cache,
+                           classification=name == study.SPECIESNET)
+        return valid_outputs(name, batch, rows), rows
+    if source == "ultralytics":
+        rows = accuracy.compare(case["task"], accuracy.outputs(folder), dict(expected))
+        return not any(r["outside"] or accuracy.decision_changes(r) for r in rows), rows
+    rows = hub.compare(folder, [(k, v, None) for k, v in expected])
+    return not hub.failed({"outputs": rows}), rows
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("model")
+    sizes = parser.add_mutually_exclusive_group()
+    sizes.add_argument("--batch", type=int, nargs=1, dest="batches", choices=study.BATCHES)
+    sizes.add_argument("--batches", type=int, nargs="+", choices=study.BATCHES)
+    parser.add_argument("--backend", choices=study.BACKENDS, help="default: both")
+    sources = {
+        "suite": (suite.MODELS, suite.BATCHES),
+        "hub": (study.MODELS, study.BATCHES),
+        "ultralytics": (catalog.MODELS, catalog.BATCHES),
+    }
+    parser.add_argument("--study", choices=sources, help="default: first matching study")
+    parser.add_argument("--dir", type=Path, help="select Ultralytics and use this asset directory")
+    args = parser.parse_args(argv)
+    if args.dir is not None:
+        if args.study and args.study != "ultralytics":
+            parser.error("--dir is only for the Ultralytics study")
+        args.study = "ultralytics"
+    name, batches = args.model, tuple(dict.fromkeys(args.batches or [1]))
+    matches = [s for s, (models, sizes) in sources.items() if name in models and set(batches) <= set(sizes)]
+    if not matches or (args.study and args.study not in matches):
+        parser.error(f"unknown model or unsupported batch for the selected study: {name} {batches}")
+    source = args.study or matches[0]
+    # Older tools staged writable copies directly under the study directory.
+    # Isolate links from those writes, even when switching branches.
+    cache = CACHE / source if source == "ultralytics" else CACHE / source / name
+    label = "hub · seeded random inputs" if source == "hub" else source
+    print(f"Quick check · {label} · {name} · {RUNS} calls per batch size · incremental build", flush=True)
+    # Overlap Cargo and native library loading with input preparation.
+    # Join both workers before timing even when using a cached CPU answer.
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        compiled = pool.submit(build)
+        provider = pool.submit(import_module, "onnxruntime")
+        assets = (args.dir or catalog.CACHE).resolve()
+        cases, answers = prepare(source, name, batches, cache, assets)
+        provider.result()
+        binary = compiled.result()
+    failed = False
+    for batch in batches:
+        for backend in [args.backend] if args.backend else study.BACKENDS:
+            info, _ = suite.launch(
+                name, binary, batch, backend, "timing", RUNS, save=True,
+                cache=cache, require_joint=source != "hub",
+            )
+            ok, rows = check(source, name, batch, cache, cases[batch], answers[batch])
+            label = "CPU" if backend == "cpu" else f"WGPU {info['device']}"
+            if info.get("execution_batch", batch) != batch:
+                label += f" (execution batch {info['execution_batch']})"
+            rate = batch * RUNS * 1e9 / info["elapsed_ns"]
+            ms = statistics.median(info["latency_ns"]) / 1e6
+            print(f"{label} · batch {batch} · {rate:.1f} inputs/s · {ms:.2f} ms/batch median · "
+                  f"{info['load_ns']/1e6:.2f} ms load · {'outputs passed' if ok else 'outputs differ'}")
+            if not ok:
+                failed = True
+                print(rows)
+    return int(failed)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

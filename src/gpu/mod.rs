@@ -313,7 +313,7 @@ impl Wgpu {
                 slot.initial = None;
             }
         }
-        schedule.winograd = winograd::prepare(&mut plan.0, &uses);
+        schedule.winograd = winograd::prepare(&plan.0, &uses);
         schedule.bands = band::pack(&mut plan.0, &uses);
         schedule.bfloat = bfloat::pack(&mut plan.0, &uses, &schedule.stores);
         let (adapter, device, queue) = open()?;
@@ -380,7 +380,15 @@ impl Wgpu {
         }
         let (device, queue) = pollster::block_on(adapter.request_device(&w::DeviceDescriptor {
             required_limits,
-            memory_hints: w::MemoryHints::MemoryUsage,
+            // Vulkan replay packs almost everything into one arena. Large
+            // reservations for the few small buffers just pin unused VRAM.
+            memory_hints: if adapter.get_info().backend == w::Backend::Vulkan {
+                w::MemoryHints::Manual {
+                    suballocated_device_memory_block_size: (4 << 20)..(8 << 20),
+                }
+            } else {
+                w::MemoryHints::MemoryUsage
+            },
             ..Default::default()
         }))?;
         Ok((adapter, device, queue))

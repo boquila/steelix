@@ -1,14 +1,84 @@
 use super::*;
 
-pub(super) fn execute<'a>(op: &Op, src: impl Fn(usize) -> &'a [f32], dst: &mut [f32]) {
-    let x = src(0);
+// Apply this only on CPU, where multiplication and addition keep their
+// separate roundings. A WGSL driver may contract them across a large offset.
+pub(crate) fn fuse_scales(plan: &mut Plan) {
+    if !plan
+        .steps
+        .iter()
+        .any(|s| matches!(s.op, Op::Map(Map::HardSwish)))
+    {
+        return;
+    }
+    let uses = plan.uses();
+    let mut steps = Vec::with_capacity(plan.steps.len());
+    for step in std::mem::take(&mut plan.steps) {
+        if let Some(fused) = affine_swish(&steps, &step, &plan.slots, &uses) {
+            steps.truncate(steps.len() - 4);
+            steps.push(fused);
+        } else {
+            steps.push(step);
+        }
+    }
+    plan.steps = steps;
+}
+
+// Keep the scale and offset on either side of the activation separate.
+// Folding them into neighboring filters would change rounding at the clamp.
+fn affine_swish(previous: &[Step], end: &Step, slots: &[Slot], uses: &[usize]) -> Option<Step> {
+    let [.., scale, shift, swish, gain] = previous else {
+        return None;
+    };
+    if !matches!(swish.op, Op::Map(Map::HardSwish))
+        || ![scale, shift, swish, gain]
+            .iter()
+            .all(|s| uses[s.dst] == 1 && s.len == end.len)
+        || swish.src != [shift.dst]
+    {
+        return None;
+    }
+    let factor = |s: &Step, add: bool| {
+        let Op::Binary { kind, .. } = s.op else {
+            return None;
+        };
+        if !matches!((kind, add), (Binary::Mul, false) | (Binary::Add, true)) {
+            return None;
+        }
+        let &[a, b] = s.src.as_slice() else {
+            return None;
+        };
+        let (input, scalar) = if slots[a].size == 1 { (b, a) } else { (a, b) };
+        let &[value] = slots[scalar].initial.as_deref()? else {
+            return None;
+        };
+        (slots[input].size == end.len && value.is_finite()).then_some((input, value))
+    };
+    let (input, a) = factor(scale, false)?;
+    let (x, b) = factor(shift, true)?;
+    let (y, c) = factor(gain, false)?;
+    let (z, d) = factor(end, true)?;
+    (x == scale.dst && y == swish.dst && z == gain.dst).then(|| Step {
+        op: Op::Map(Map::AffineHardSwish([a, b, c, d])),
+        src: vec![input],
+        len: end.len,
+        dst: end.dst,
+    })
+}
+
+pub(super) fn execute<'a>(op: &Op, x: &[f32], src: &dyn Fn(usize) -> &'a [f32], dst: &mut [f32]) {
     match *op {
         Op::Map(f) => {
             #[cfg(target_arch = "x86_64")]
             if is_x86_feature_detected!("avx512f")
                 && matches!(
                     f,
-                    Map::Erf | Map::Gelu | Map::ErfGelu | Map::TanhGelu | Map::Exp
+                    Map::Erf
+                        | Map::Gelu
+                        | Map::ErfGelu
+                        | Map::TanhGelu
+                        | Map::Exp
+                        | Map::HardSwish
+                        | Map::AffineHardSwish(_)
                 )
                 && dst.len().is_multiple_of(16)
             {
@@ -31,6 +101,11 @@ pub(super) fn execute<'a>(op: &Op, src: impl Fn(usize) -> &'a [f32], dst: &mut [
                         Map::Floor => v.floor(),
                         Map::Ceil => v.ceil(),
                         Map::Trunc => v.trunc(),
+                        Map::UInt8 => {
+                            // Power-of-two scaling stays exact even outside the i32 range.
+                            let t = v.trunc();
+                            t - (t / 256.).floor() * 256.
+                        }
                         Map::Erf => libm::erff(v),
                         Map::Gelu => {
                             0.5 * v * (1. + libm::erff(v * std::f32::consts::FRAC_1_SQRT_2))
@@ -42,6 +117,11 @@ pub(super) fn execute<'a>(op: &Op, src: impl Fn(usize) -> &'a [f32], dst: &mut [
                         Map::Bool => (v != 0.) as u8 as f32,
                         Map::Not => (v == 0.) as u8 as f32,
                         Map::Clip(lo, hi) => v.max(lo).min(hi),
+                        Map::HardSigmoid(alpha, beta) => (v * alpha + beta).clamp(0., 1.),
+                        Map::HardSwish => activate(Activation::HardSwish, v),
+                        Map::AffineHardSwish([a, b, c, d]) => {
+                            activate(Activation::HardSwish, v * a + b) * c + d
+                        }
                     }
                 });
         }
@@ -182,17 +262,74 @@ pub(super) fn execute<'a>(op: &Op, src: impl Fn(usize) -> &'a [f32], dst: &mut [
                     }
                 });
         }
+        Op::GridSample {
+            image: [c, h, w],
+            points,
+            align_corners,
+        } => {
+            let area = h * w;
+            let grid = src(1);
+            let position = |g: f32, n: usize| {
+                if align_corners {
+                    (g + 1.) * (n - 1) as f32 * 0.5
+                } else {
+                    ((g + 1.) * n as f32 - 1.) * 0.5
+                }
+            };
+            // Compute corners once per point. Keep the two adjacent pixels
+            // independent so boundary samples still include their in-bounds part.
+            dst.par_chunks_exact_mut(c * points)
+                .enumerate()
+                .for_each(|(batch, out)| {
+                    let image = &x[batch * c * area..];
+                    let coords = &grid[batch * points * 2..][..points * 2];
+                    for (p, &[gx, gy]) in coords.as_chunks::<2>().0.iter().enumerate() {
+                        let column = out[p..].iter_mut().step_by(points);
+                        let (u, v) = (position(gx, w), position(gy, h));
+                        if !(u > -1. && u < w as f32 && v > -1. && v < h as f32) {
+                            column.for_each(|y| *y = 0.);
+                            continue;
+                        }
+                        let (left, top) = (u.floor() as i32, v.floor() as i32);
+                        let (dx, dy) = (u - left as f32, v - top as f32);
+                        let pixel = |col: i32, row: i32| {
+                            let (col, row) = (col as usize, row as usize);
+                            (col < w && row < h).then(|| row * w + col)
+                        };
+                        let a = pixel(left, top);
+                        let b = pixel(left + 1, top);
+                        let d = pixel(left, top + 1);
+                        let e = pixel(left + 1, top + 1);
+                        for (y, plane) in column.zip(image.chunks_exact(area)) {
+                            let sample = |j: Option<usize>| j.map_or(0., |i| plane[i]);
+                            let upper = sample(a) * (1. - dx) + sample(b) * dx;
+                            let lower = sample(d) * (1. - dx) + sample(e) * dx;
+                            *y = upper * (1. - dy) + lower * dy;
+                        }
+                    }
+                });
+        }
         Op::Gather {
+            inner,
+            width,
+            indices,
+        }
+        | Op::GatherRows {
             inner,
             width,
             indices,
         } => {
             let ix = src(1);
+            let period = if matches!(op, Op::GatherRows { .. }) {
+                dst.len() / inner
+            } else {
+                indices
+            };
             dst.par_chunks_exact_mut(inner)
                 .with_min_len((4096 / inner).max(1))
                 .enumerate()
                 .for_each(|(i, out)| {
-                    let j = ix[i % indices] as isize;
+                    let j = ix[i % period] as isize;
                     let j = if j < 0 { j + width as isize } else { j } as usize;
                     assert!(j < width, "gather index out of bounds");
                     let off = (i / indices * width + j) * inner;
@@ -244,29 +381,18 @@ pub(super) fn execute<'a>(op: &Op, src: impl Fn(usize) -> &'a [f32], dst: &mut [
                     }
                 });
         }
-        Op::Upsample {
-            input: [_, h, w, c],
-            output: [_, oh, ow, _],
+        Op::Upsample { input, output } => bilinear::<false, false>(input, output, x, dst),
+        Op::UpsampleAligned { input, output } => bilinear::<true, false>(input, output, x, dst),
+        Op::UpsampleArgMax {
+            input,
+            output,
+            align_corners,
         } => {
-            let pos = |i: usize, n: usize, m: usize| {
-                let p = ((i as f32 + 0.5) * n as f32 / m as f32 - 0.5).clamp(0., (n - 1) as f32);
-                (p as usize, (p as usize + 1).min(n - 1), p.fract())
-            };
-            dst.par_chunks_exact_mut(c)
-                .with_min_len(64)
-                .enumerate()
-                .for_each(|(i, out)| {
-                    let (y0, y1, dy) = pos(i / ow % oh, h, oh);
-                    let (x0, x1, dx) = pos(i % ow, w, ow);
-                    let base = i / (oh * ow) * h * w;
-                    for (j, v) in out.iter_mut().enumerate() {
-                        let sample = |y: usize| {
-                            x[(base + y * w + x0) * c + j] * (1. - dx)
-                                + x[(base + y * w + x1) * c + j] * dx
-                        };
-                        *v = sample(y0) * (1. - dy) + sample(y1) * dy;
-                    }
-                });
+            if align_corners {
+                bilinear::<true, true>(input, output, x, dst)
+            } else {
+                bilinear::<false, true>(input, output, x, dst)
+            }
         }
         Op::Fourier {
             len,
@@ -286,6 +412,57 @@ pub(super) fn execute<'a>(op: &Op, src: impl Fn(usize) -> &'a [f32], dst: &mut [
     }
 }
 
+fn bilinear<const ALIGNED: bool, const ARGMAX: bool>(
+    [_, h, w, c]: [usize; 4],
+    [_, oh, ow, channels]: [usize; 4],
+    x: &[f32],
+    dst: &mut [f32],
+) {
+    let pos = |i: usize, n: usize, m: usize| {
+        // Preserve unchanged axes exactly, even when i*n would round.
+        if n == m {
+            return (i, i, 0.);
+        }
+        let p = if ALIGNED {
+            i as f32 * (n - 1) as f32 / (m - 1).max(1) as f32
+        } else {
+            (i as f32 + 0.5) * n as f32 / m as f32 - 0.5
+        }
+        .clamp(0., (n - 1) as f32);
+        (p as usize, (p as usize + 1).min(n - 1), p.fract())
+    };
+    dst.par_chunks_exact_mut(ow * channels)
+        .enumerate()
+        .for_each(|(i, row)| {
+            let (y0, y1, dy) = pos(i % oh, h, oh);
+            let base = i / oh * h * w;
+            let source = |y: usize, col: usize| &x[(base + y * w + col) * c..][..c];
+            for (j, out) in row.chunks_exact_mut(channels).enumerate() {
+                let (x0, x1, dx) = pos(j, w, ow);
+                let (a, b) = (source(y0, x0), source(y0, x1));
+                let (d, e) = (source(y1, x0), source(y1, x1));
+                let mut best = f32::NEG_INFINITY;
+                let mut index = 0;
+                for k in 0..c {
+                    let top = a[k] * (1. - dx) + b[k] * dx;
+                    let bottom = d[k] * (1. - dx) + e[k] * dx;
+                    let v = top * (1. - dy) + bottom * dy;
+                    if ARGMAX {
+                        if v > best {
+                            best = v;
+                            index = k;
+                        }
+                    } else {
+                        out[k] = v;
+                    }
+                }
+                if ARGMAX {
+                    out[0] = index as f32;
+                }
+            }
+        });
+}
+
 #[test]
 fn full_and_partial_sum_panels_keep_the_reduction_order() {
     for inner in [7, 64, 127, 128, 200] {
@@ -294,7 +471,7 @@ fn full_and_partial_sum_panels_keep_the_reduction_order() {
             .collect();
         let mut y = vec![f32::NAN; 2 * inner];
         for kind in [Reduction::Sum, Reduction::Mean] {
-            execute(
+            super::execute(
                 &Op::Reduce {
                     kind,
                     width: 5,

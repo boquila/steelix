@@ -27,6 +27,7 @@ from study import (
     host_identity,
     ort_build,
     verify_assets,
+    vulkan_runners,
 )
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -55,6 +56,17 @@ def prepare(path, batch, work, photos=None):
     if spec and native is not spec["native"]:
         raise ValueError(f"{path.name} batch dimension differs from study.json")
     shape[0] = batch
+    return {
+        "model": path.stem,
+        "input_sha256": write_input(work, shape, photos),
+        "sha256": signature,
+        "shape": shape,
+        "native": native,
+        "ops": sorted({n.op_type for n in graph.node}),
+    }
+
+
+def write_input(work, shape, photos=None):
     data = np.random.default_rng(42).random(shape, dtype=np.float32)
     if len(shape) == 2:
         data = data * 2 - 1
@@ -77,14 +89,7 @@ def prepare(path, batch, work, photos=None):
         )
     data.tofile(work / "input.bin")
     (work / "input-shape.json").write_text(json.dumps(shape))
-    return {
-        "model": path.stem,
-        "input_sha256": hashlib.sha256(data.tobytes()).hexdigest(),
-        "sha256": signature,
-        "shape": shape,
-        "native": native,
-        "ops": sorted({n.op_type for n in graph.node}),
-    }
+    return hashlib.sha256(data).hexdigest()
 
 
 def detection_errors(actual, expected):
@@ -105,7 +110,7 @@ def detection_errors(actual, expected):
     }
 
 
-def reference(work, shape, *, control=False):
+def reference(work, shape, *, control=False, joint=False):
     import onnxruntime as ort
 
     opt = ort.SessionOptions()
@@ -115,10 +120,11 @@ def reference(work, shape, *, control=False):
     )
     x = ref.get_inputs()[0].name
     data = np.fromfile(work / "input.bin", np.float32).reshape(shape)
-    samples = [ref.run(None, {x: v[None]}) for v in data]
+    feeds = (data,) if joint else tuple(v[None] for v in data)
+    samples = [ref.run(None, {x: feed}) for feed in feeds]
     expected = []
     for meta, values in zip(ref.get_outputs(), zip(*samples), strict=True):
-        merged = np.concatenate(values)
+        merged = values[0] if joint else np.concatenate(values)
         if not np.isfinite(merged).all():
             raise ValueError(f"non-finite reference output {meta.name}")
         stats = None
@@ -128,7 +134,7 @@ def reference(work, shape, *, control=False):
                 str(work / "model.onnx"), opt, providers=["CPUExecutionProvider"]
             )
             other = np.concatenate(
-                [plain.run([meta.name], {x: v[None]})[0] for v in data]
+                [plain.run([meta.name], {x: feed})[0] for feed in feeds]
             )
             stats = {
                 "version": ort.__version__,
@@ -301,8 +307,11 @@ def run(args, backend, batch, runtimes, photos=None):
     shader_cache = BIN.parent / "shader-cache"
     shader_cache.mkdir(exist_ok=True, parents=True)
     env["__GL_SHADER_DISK_CACHE_PATH"] = str(shader_cache)
-    for key in ("ORT_ALLOW_CPU_FALLBACK", "ORT_SEQUENTIAL", "SAVE_OUTPUTS"):
+    for key in ("ORT_ALLOW_CPU_FALLBACK", "ORT_SEQUENTIAL", "SAVE_OUTPUTS", "ORT_WEBGPU_API", "ORT_PROFILE_PATH", "ORT_CPU_NO_OPT"):
         env.pop(key, None)
+    if getattr(args, "dawn_vulkan", None):
+        env["ORT_WEBGPU_API"] = "vulkan"
+        host["ort_webgpu"] = "Vulkan"
     failures = []
     matched = set()
     only = args.only
@@ -410,12 +419,16 @@ if __name__ == "__main__":
     parser.add_argument("--runs", type=int, default=5)
     parser.add_argument("--only", nargs="+")
     parser.add_argument("--resume", action="store_true")
+    parser.add_argument("--dawn-vulkan", type=Path, help="Windows Vulkan build of webgpu_dawn.dll")
     parser.add_argument(
         "--photos",
         type=Path,
         help="Directory of four RGB test images for detector checks",
     )
     args = parser.parse_args()
+    if args.dawn_vulkan:
+        os.environ["WGPU_BACKEND"] = "vulkan"
+        BIN = vulkan_runners(BIN, args.dawn_vulkan)
     if min(args.runs, args.warmup, args.batch) < 1:
         parser.error("Expected positive runs, warm-up and batch")
     failures = []

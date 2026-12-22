@@ -125,6 +125,7 @@ impl Plan {
             let lookup = match s.op {
                 Op::Remap { inner } => Some((s.len / inner, live[s.src[0]] / inner)),
                 Op::Gather { indices, width, .. } => Some((indices, width)),
+                Op::GatherRows { width, inner, .. } => Some((s.len / inner, width)),
                 Op::GatherElements { width, .. } => Some((s.len, width)),
                 _ => None,
             };
@@ -223,6 +224,15 @@ impl Step {
                     && need(&[elements(&c.input)?, weights, oc])
                     && live[self.src[1]] == weights
             }
+            GridSample {
+                image: [c, h, w],
+                points,
+                ..
+            } => {
+                let batch = rows(c.checked_mul(points)?)?;
+                h.max(w) <= 1 << 24
+                    && need(&[elements(&[batch, c, h, w])?, elements(&[batch, points, 2])?])
+            }
             LayerNorm { width, .. } => rows(width).is_some() && need(&[n, width, width]),
             RmsNorm { width, .. } => rows(width).is_some() && need(&[n, width]),
             Softmax { axis: width, inner } | CumSum { width, inner } => {
@@ -237,6 +247,17 @@ impl Step {
                 ref shape,
                 ref strides,
             } => elements(shape)? == n && need(&[span(shape, strides)?]),
+            Where {
+                ref shape,
+                strides: ref s,
+            } => {
+                elements(shape)? == n
+                    && need(&[
+                        span(shape, &s[0])?,
+                        span(shape, &s[1])?,
+                        span(shape, &s[2])?,
+                    ])
+            }
             Binary {
                 ref shape,
                 ref a,
@@ -260,7 +281,15 @@ impl Step {
                         .checked_add(from)?
                         .checked_add(width)?])
             }
+            UpsampleArgMax { input, output, .. } => {
+                input[0] == output[0]
+                    && output[3] == 1
+                    && input[1].max(input[2]).max(input[3]) <= (1 << 24) + 1
+                    && elements(&output)? == n
+                    && need(&[elements(&input)?])
+            }
             Upsample { input, output }
+            | UpsampleAligned { input, output }
             | MaxPool { input, output, .. }
             | DepthTranspose { input, output } => {
                 let x = elements(&input)?;
@@ -305,15 +334,20 @@ impl Step {
                 inner,
                 indices,
             }
+            | GatherRows {
+                width,
+                inner,
+                indices,
+            }
             | GatherElements {
                 width,
                 inner,
                 count: indices,
             } => {
-                let ix = if matches!(self.op, Gather { .. }) {
-                    indices
-                } else {
-                    n
+                let ix = match self.op {
+                    Gather { .. } => indices,
+                    GatherRows { .. } => rows(inner)?,
+                    _ => n,
                 };
                 need(&[
                     elements(&[rows(inner.checked_mul(indices)?)?, width, inner])?,

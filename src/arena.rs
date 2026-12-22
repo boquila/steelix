@@ -1,5 +1,19 @@
-//! Plan aligned temporary storage once for the CPU and Vulkan backends.
+//! Plan weight and temporary storage for the CPU and Vulkan backends.
 use std::cmp::Reverse;
+
+pub(super) const WEIGHT_PADDING: usize = 64 / size_of::<f32>() - 1;
+pub(super) const LARGE_MATRIX: usize = 16 * 1024 * 1024;
+
+// Request the same capacity before and after aligning a CPU panel so
+// the allocator can reuse each released matrix for the next one. Skip
+// buffers under 4 KiB and large matrices eligible for in-place packing.
+pub(super) fn weight_capacity(words: usize) -> usize {
+    if (1024..LARGE_MATRIX).contains(&words) {
+        words + WEIGHT_PADDING
+    } else {
+        words
+    }
+}
 
 #[derive(Clone, Copy)]
 pub(super) struct Lifetime {

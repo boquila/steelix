@@ -494,6 +494,13 @@
         "8": "5ee1d741b9f389f952f78c96c9c30493108cbb7522537af0f66a4e2b0f110d8b"
       }
     },
+    "SpeciesNetv4.0.0a": {
+      "input_sha256": {
+        "1": "e57d5d809a016f23a36fba83d8125d3da2adb518e81eb824f247e6d99180143d",
+        "4": "fbb2e8852a595f378aaf86276e0d77e08acb570663796de4d881468133b50ac1",
+        "8": "06b7b63fe8132f5fc700981eb6ff0b1ac3bcf249e58ce0dde16685d4a61331ea"
+      }
+    },
     "dinov3-vits16": {
       "input_sha256": {
         "1": "894c17cae91b6973d57b54c9fcc6594ee4886f3632293198a5156d63be7cd784",

@@ -15,7 +15,7 @@ fn packed(k: usize, n: usize) -> (Vec<f32>, Vec<f32>) {
         let col = i % n;
         dense[(col / 32 * k + i / n) * 32 + col % 32] = *w;
     }
-    pack::projection(&mut weights, k, n, len);
+    assert_eq!(pack::projection(&mut weights, k, n, len), 0..len / 2);
     assert_eq!(weights.len(), len / 2);
     (dense, weights)
 }
@@ -36,7 +36,7 @@ fn exact_bits_and_a_single_low_bit_in_the_last_chunk() {
         .map(|i| f32::from_bits(special[i % special.len()] << 16))
         .collect();
     let expected = weights.clone();
-    pack::projection(&mut weights, 1, 32, 32);
+    assert_eq!(pack::projection(&mut weights, 1, 32, 32), 0..16);
     assert_eq!(weights.len(), 16);
     for (i, word) in weights.iter().enumerate() {
         assert_eq!(word.to_bits() << 16, expected[i].to_bits());
@@ -52,14 +52,26 @@ fn exact_bits_and_a_single_low_bit_in_the_last_chunk() {
         }
         same(&actual, &expected);
     }
+    // One late low bit must discard every tentative compact panel,
+    // including panels already finished by other workers.
     let k = 1025;
-    let mut w = vec![-0.; k * 33];
-    *w.last_mut().unwrap() = f32::from_bits(1);
-    pack::projection(&mut w, k, 33, k * 64);
-    assert_eq!(w.len(), k * 64);
-    assert_eq!(w[k * 64 - 32].to_bits(), 1);
-    assert_eq!(w[k * 64 - 64].to_bits(), (-0.0f32).to_bits());
-    assert!(w[k * 64 - 31..].iter().all(|v| v.to_bits() == 0));
+    for n in [33usize, 256, 273] {
+        let len = k * n.next_multiple_of(32);
+        let mut w = vec![-0.; k * n];
+        *w.last_mut().unwrap() = f32::from_bits(1);
+        let range = pack::projection(&mut w, k, n, len);
+        let w = &w[range];
+        assert_eq!(w.as_ptr().align_offset(64), 0);
+        assert_eq!(w.len(), len);
+        let last = len - 32 + (n - 1) % 32;
+        assert!(
+            w[..len - 32 * k]
+                .iter()
+                .all(|v| v.to_bits() == (-0.0f32).to_bits())
+        );
+        assert_eq!(w[last].to_bits(), 1);
+        assert!(w[last + 1..].iter().all(|v| v.to_bits() == 0));
+    }
 }
 
 #[test]

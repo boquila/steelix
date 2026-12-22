@@ -36,7 +36,9 @@ pub(crate) fn independent(plan: &mut Plan, batch: usize) -> Result<()> {
         let x = stride(step.src[0]);
         let shared = step.src[1..].iter().all(|&id| stride(id) == 0);
         ensure!(
-            x != 0 || matches!(step.op, Op::Binary { .. }),
+            x != 0
+                || matches!(step.op, Op::Binary { .. } | Op::Where { .. })
+                || (!shared && matches!(step.op, Op::Gather { .. })),
             "constant input"
         );
         match &mut step.op {
@@ -48,6 +50,8 @@ pub(crate) fn independent(plan: &mut Plan, batch: usize) -> Result<()> {
             Op::MaxPool { input, output, .. }
             | Op::DepthTranspose { input, output }
             | Op::Upsample { input, output }
+            | Op::UpsampleAligned { input, output }
+            | Op::UpsampleArgMax { input, output, .. }
                 if shared =>
             {
                 input[0] *= batch;
@@ -70,6 +74,18 @@ pub(crate) fn independent(plan: &mut Plan, batch: usize) -> Result<()> {
                 shape.insert(0, batch);
                 strides.insert(0, x);
             }
+            Op::Where { shape, strides } if shape.first() == Some(&1) => {
+                shape[0] = batch;
+                for (s, &id) in strides.iter_mut().zip(&step.src) {
+                    s[0] = stride(id);
+                }
+            }
+            Op::Where { shape, strides } if shape.len() < 8 => {
+                shape.insert(0, batch);
+                for (s, &id) in strides.iter_mut().zip(&step.src) {
+                    s.insert(0, stride(id));
+                }
+            }
             Op::Binary { shape, a, b, .. } if shape.first() == Some(&1) => {
                 shape[0] = batch;
                 a[0] = x;
@@ -89,19 +105,32 @@ pub(crate) fn independent(plan: &mut Plan, batch: usize) -> Result<()> {
             }
             Op::MatMul { .. } if !shared => {}
             Op::LayerNorm { .. } | Op::Gather { .. } if shared => {}
-            Op::GatherElements { .. } if !shared => {}
-            // One index vector per sample. Keep indices relative to the
-            // singleton lookup table, even when the exporter flattened it.
+            Op::GatherElements { .. } | Op::GridSample { .. } if !shared => {}
+            // The input is one table per sample. A fixed table shares
+            // all rows, while a variable table needs batch-relative indices.
             Op::Gather {
                 width,
                 indices,
-                inner: 1,
-            } if !shared && x == *width && stride(step.src[1]) == *indices => {
-                step.op = Op::GatherElements {
-                    width: *width,
-                    count: *indices,
-                    inner: 1,
-                };
+                inner,
+            } if !shared
+                && stride(step.src[1]) == *indices
+                && slots[step.src[0]].size == *width * *inner =>
+            {
+                if x == 0 {
+                    *indices *= batch;
+                } else if *inner == 1 {
+                    step.op = Op::GatherElements {
+                        width: *width,
+                        count: *indices,
+                        inner: 1,
+                    };
+                } else {
+                    step.op = Op::GatherRows {
+                        width: *width,
+                        indices: *indices,
+                        inner: *inner,
+                    };
+                }
             }
             // A static tile map repeats unchanged in every sample. Negative
             // indices denote padding and must keep the original zero fill.
