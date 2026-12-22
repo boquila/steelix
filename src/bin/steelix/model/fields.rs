@@ -41,8 +41,12 @@ struct Entry {
 pub struct External(Entry);
 
 impl External {
+    pub fn is_location(&self) -> bool {
+        self.0.key.as_deref() == Some("location")
+    }
+
     pub fn location(&self) -> Option<&str> {
-        if self.0.key.as_deref() != Some("location") || self.0.value.is_empty() {
+        if self.0.value.is_empty() {
             return None;
         }
         std::str::from_utf8(&self.0.value).ok()

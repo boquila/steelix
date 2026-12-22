@@ -45,6 +45,41 @@ fn weights_prints_only_a_number_on_success() {
 }
 
 #[test]
+fn check_loads_a_session_with_resolved_shapes() {
+    let output = cli()
+        .args(["check", LINEAR, "--shape", "x=4,2", "--batch", "4"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let text = String::from_utf8(output.stdout).unwrap();
+    for field in [
+        "Loaded on CPU (no inference)",
+        "Requested batch   4",
+        "Execution batch   4",
+        "\"x\"  Float32 [4, 2]",
+        "\"y\"  Float32 [4, 3]",
+    ] {
+        assert!(text.contains(field), "{text}");
+    }
+
+    for flags in [
+        &["--batch", "0"][..],
+        &["--batch", "1", "--batch", "2"],
+        &["--shape", "x=0,2"],
+        &["--shape", "x=2,"],
+        &["--shape", "x=1,2", "--shape", "x=1,2"],
+        &["--batch", "4", "--shape", "x=2,2"],
+        &["--shape", "x=1,3"],
+        &["--shape", "missing=1,2"],
+    ] {
+        let output = cli().args(["check", LINEAR]).args(flags).output().unwrap();
+        assert!(!output.status.success(), "{flags:?}");
+        assert!(output.stdout.is_empty());
+        assert!(!output.stderr.is_empty());
+    }
+}
+
+#[test]
 fn json_summary_lists_names_usable_by_focus() {
     let report = |extra: &[&str]| {
         let output = cli()

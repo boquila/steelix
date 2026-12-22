@@ -18,6 +18,11 @@ fn external_files_are_deduplicated_and_keep_sparse_indices_separate() {
         }
         Weight::decode(wire.as_slice()).unwrap()
     };
+    for other in ["a", "b", "", &"x".repeat(65_537)] {
+        let mut duplicate = external("a");
+        duplicate.external.extend(external(other).external);
+        assert!(duplicate.external_file().is_none());
+    }
     let mut graph = Graph::default();
     graph
         .weights

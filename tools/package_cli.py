@@ -1,6 +1,7 @@
 """Package a native Steelix CLI build and verify it outside the build tree."""
 
 from hashlib import file_digest
+import json
 import os
 from pathlib import Path
 import shutil
@@ -38,10 +39,13 @@ def package(target, platform):
         model = Path("tests/fixtures/identity.onnx").resolve()
         if (
             "Identity" not in run("summary", model)
+            or json.loads(run("summary", model, "--json", "--full"))["nodes"][0]["op_type"] != "Identity"
+            or "Loaded on CPU" not in run("check", model)
             or run("weights", model) != "0\n"
+            or run("weights", model.with_name("linear.onnx")) != "9\n"
             or "digraph steelix" not in run("plot", model)
         ):
-            raise SystemExit("Packaged CLI failed to inspect the Identity model")
+            raise SystemExit("Packaged CLI failed its model checks")
 
     with archive.open("rb") as file:
         digest = file_digest(file, "sha256").hexdigest()

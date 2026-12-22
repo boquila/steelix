@@ -235,9 +235,9 @@ impl Weight {
         if self.location != 1 {
             return None;
         }
-        let mut files = self.external.iter().filter_map(External::location);
-        let file = files.next()?;
-        files.all(|other| other == file).then_some(file)
+        let mut entries = self.external.iter().filter(|e| e.is_location());
+        let file = entries.next()?.location()?;
+        entries.next().is_none().then_some(file)
     }
 
     pub fn count(&self) -> Option<u64> {
