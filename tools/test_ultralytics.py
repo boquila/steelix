@@ -85,6 +85,29 @@ class Predictions(unittest.TestCase):
 
 
 class Execution(unittest.TestCase):
+    def test_timing_keeps_and_checks_the_execution_batch(self):
+        from argparse import Namespace
+        from unittest.mock import patch
+        from tools.ultralytics import benchmark
+
+        case = dict(model="example", batch=4, backend="steelix-cpu", mode="timing", runs=1, warmup=1)
+        with TemporaryDirectory() as tmp, patch("subprocess.run") as run:
+            args = Namespace(cache=Path(tmp))
+            dest = args.cache / "trial.json"
+            binary = Path("steelix-timing.exe")
+            run.return_value.returncode = 0
+            run.return_value.stdout = json.dumps(dict(
+                latency_ns=[2], elapsed_ns=3, load_ns=12, load_first_ns=16,
+            ))
+            run.return_value.stderr = "execution_batch=4\n"
+            benchmark.execute(args, case, binary, dest, None)
+            self.assertEqual(json.loads(dest.read_bytes())["result"]["execution_batch"], 4)
+
+            run.return_value.stderr = "execution_batch=1\n"
+            with self.assertRaisesRegex(ValueError, "batch"):
+                benchmark.execute(args, case, binary, dest, None)
+            self.assertIn("error", json.loads(dest.read_bytes()))
+
     def test_dense_detection_checks_small_class_and_confidence_changes(self):
         ref = np.zeros((2, 6, 8), np.float32)
         ref[0, 4:, 0] = .5

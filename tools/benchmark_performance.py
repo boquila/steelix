@@ -404,8 +404,7 @@ def launch(
         (n,) = [int(line.removeprefix("execution_batch=")) for line in result.stderr.splitlines() if line.startswith("execution_batch=")]
         if require_joint and n != batch:
             raise ValueError("Expected native batch execution")
-        if not require_joint:
-            info["execution_batch"] = n
+        info["execution_batch"] = n
     if asan:
         counts = info["allocation_counters"]["heap"]
         # Windows can load a DLL from the executable directory before PATH.
