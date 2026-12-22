@@ -21,6 +21,7 @@ from study_report import (
     latency,
     low_score_only,
     matches,
+    paired_snapshot,
     render,
     validate_coverage,
     win_count,
@@ -386,9 +387,29 @@ class StudyReportTests(unittest.TestCase):
         self.assertEqual(colors[:4], expected)
         self.assertEqual(colors[-4:], expected)
 
+    def test_snapshot_requires_one_matching_pair_of_executables(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            suite = json.loads((DATA.parent / "performance-comparison.json").read_bytes())
+            models = suite["models"]
+
+            def snapshot():
+                (out / "performance-comparison.json").write_text(json.dumps(suite))
+                return paired_snapshot(self.rows, out)
+
+            self.assertEqual(snapshot()["revision"], models[0]["revision"])
+            with patch.dict(models[-1], revision="a" * 40):
+                self.assertIsNone(snapshot())
+            with patch.dict(models[-1]["binaries"], {"ort-timing": "f" * 64}):
+                self.assertIsNone(snapshot())
+            with patch.dict(next(iter(self.rows.values()))["binaries"], steelix="0" * 64):
+                self.assertIsNone(snapshot())
+
     def test_regeneration(self):
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp)
+            file = DATA.parent / "performance-comparison.json"
+            (out / file.name).write_bytes(file.read_bytes())
             render(self.rows, out)
             self.assertTrue((out / "assets/hub-batching.png").is_file())
             markdown = (out / "hub.md").read_text(encoding="utf-8")

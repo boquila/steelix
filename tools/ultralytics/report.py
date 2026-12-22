@@ -15,7 +15,7 @@ else:
     import summary
     from prepare import CACHE, IMAGES, REPO, REVISION
 
-from study_report import output_status
+from study_report import output_status, paired_snapshot
 
 DOCS = REPO / "docs"
 DATA = DOCS / "ultralytics.json.gz"
@@ -26,7 +26,8 @@ def study(archive, hub):
     labels, results = summary.groups(archive, cases)
     specs = {e["case"]["model"]: e["case"] for e in archive["rows"] if e["case"]["batch"] == 1}
     records.validate_app(archive["app"], specs, results[0][0]["host"]["steelix_gpu"])
-    comparison = summary.cross_study(results, archive, hub)
+    paired = paired_snapshot(hub, DOCS) if "hub_snapshot" in archive else None
+    comparison = summary.cross_study(results, archive, hub, paired_snapshot=paired)
     return results, labels, comparison, cases
 
 
@@ -60,6 +61,12 @@ def document(results, cases, hub):
     revision = results[0][0].get("revision")
     steelix = (f"Steelix [`{revision[:7]}`](https://github.com/boquila/steelix/commit/{revision})"
                if revision else "Steelix (source hash in the archive)")
+    provenance = "Both studies use the same hardware, executables and Vulkan library."
+    if snapshot := results[0][0].get("hub_snapshot"):
+        rev = snapshot["revision"]
+        provenance = (f"Ultralytics used {steelix}. BoquilaHub used "
+                      f"[Steelix `{rev[:7]}`](https://github.com/boquila/steelix/commit/{rev}). "
+                      "Both runs used the same PC, ONNX Runtime release and Vulkan library.")
     version = next(iter(hub.values()))["ort_build"].partition("git-branch=")[2].partition(",")[0]
     warning = ("**Failed BoquilaHub output checks** · " + ", ".join(failures) +
                ". These timings remain in the plot.\n\n") if failures else ""
@@ -108,7 +115,7 @@ Each Ultralytics batch takes one call, whether it contains 1, 4 or 8 inputs. Com
 
 {warning}{plot("studies", "Ultralytics and BoquilaHub throughput by batch strategy")}
 
-Both studies use the same hardware, executables and Vulkan library. Compare gains within each group.
+{provenance} Each gain compares the two runtimes within one study.
 
 Ultralytics uses [preprocessed photos and crops](../tools/ultralytics/cases.py). BoquilaHub uses [random inputs from a fixed seed](../tools/benchmark_models.py) for timing and photos for separate detector checks.
 
@@ -188,11 +195,19 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--collect", type=Path, help="directory with the complete benchmark sweep")
     parser.add_argument("--app", type=Path, default=CACHE / "app-fixed.jsonl")
+    parser.add_argument("--hub-snapshot", action="store_true",
+                        help="keep the published Hub and five-model run together at their measured revision")
     parser.add_argument("--gate", action="store_true", help="report all exceptions without rendering")
     args = parser.parse_args()
     data = (records.collect(args.collect, args.app) if args.collect
             else json.loads(gzip.decompress(DATA.read_bytes())))
     hub = json.loads((DOCS / "hub-results.json").read_bytes())
+    if args.hub_snapshot:
+        if not args.collect:
+            parser.error("--hub-snapshot requires --collect")
+        data["hub_snapshot"] = paired_snapshot(hub, DOCS)
+        if not data["hub_snapshot"]:
+            parser.error("Hub and README measurements must share one verified build")
     results, labels, comparison, cases = study(data, hub)
     if args.gate:
         failures = list(exceptions(results, cases, hub))

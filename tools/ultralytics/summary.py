@@ -51,7 +51,8 @@ def groups(data, cases, passes=PASSES):
                 values.append((backend, b, pair))
         results.append((dict(model=name, task=info[name, 1]["task"], size=info[name, 1]["shape"][2:],
                              host=host, traced="verify" in passes,
-                             revision=(data.get("build") or {}).get("revision")), values))
+                             revision=(data.get("build") or {}).get("revision"),
+                             hub_snapshot=data.get("hub_snapshot")), values))
     return labels, results
 
 
@@ -202,7 +203,7 @@ def split_hub(hub):
     return split
 
 
-def cross_study(results, archive, hub):
+def cross_study(results, archive, hub, *, paired_snapshot=None):
     """Show the effect of serial fallback instead of conflating it with joint batches."""
     validate_coverage(hub, [f"{name}.onnx" for name in HUB])
     split = split_hub(hub)
@@ -216,10 +217,15 @@ def cross_study(results, archive, hub):
     gpu = adapter_id("steelix", results[0][0]["host"]["steelix_gpu"])
     if gpu != adapter_id("steelix", first["steelix-wgpu-1"]["device"]):
         raise ValueError("Steelix adapter changed between studies")
+    # An archived comparison keeps both halves of each original pair.
+    # Require the published Hub and README runs to establish its provenance.
+    saved = archive.get("hub_snapshot")
+    if saved is not None and (saved != paired_snapshot or not results[0][0].get("revision")):
+        raise ValueError("Unverified BoquilaHub snapshot or missing Ultralytics revision")
     for e in archive["rows"]:
         c, r = e["case"], e["result"]
         rt, device = c["backend"].split("-")
-        if (c["mode"] == "timing" and c["binary"] != first["binaries"][rt]
+        if (saved is None and c["mode"] == "timing" and c["binary"] != first["binaries"][rt]
                 or rt == "ort" and r["ort_build"] != first["ort_build"]
                 or device == "vulkan" and rt == "ort" and r["device"] != first["ort-wgpu-1"]["device"]):
             raise ValueError("Adapter or binary changed between studies")
@@ -230,6 +236,11 @@ def cross_study(results, archive, hub):
         "joint": ("BoquilaHub", f"{len(split['joint'])} · joint batches"),
         "serial": ("BoquilaHub", f"{len(split['serial'])} · ORT serial"),
     }
+    if saved:
+        for key, (title, _) in labels.items():
+            revision = results[0][0]["revision"] if key == "ultra" else saved["revision"]
+            kind = "ORT serial" if key == "serial" else "joint"
+            labels[key] = (title, f"{len(series[key])} {kind} · {revision[:7]}")
     output = []
     for key, items in series.items():
         if not items:

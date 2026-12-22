@@ -515,6 +515,22 @@ class StudyPairs(unittest.TestCase):
                 return_value={"joint": [], "serial": []}):
             _, plot = summary.cross_study(results, source, {"a": row})
             self.assertEqual(plot[0][1][-1][2]["steelix"]["backend"], "WGPU (Vulkan)")
+            row["binaries"] = {"steelix": "a" * 64, "ort": "b" * 64}
+            source["rows"] = [dict(case=dict(backend="steelix-cpu", mode="timing", binary="c" * 64), result={})]
+            with self.assertRaisesRegex(ValueError, "binary changed"):
+                summary.cross_study(results, source, {"a": row})
+            results[0][0]["revision"] = "e" * 40
+            snapshot = dict(revision="d" * 40, binaries=row["binaries"])
+            source["hub_snapshot"] = snapshot
+            with self.assertRaisesRegex(ValueError, "Unverified"):
+                summary.cross_study(results, source, {"a": row})
+            labels, _ = summary.cross_study(results, source, {"a": row}, paired_snapshot=snapshot)
+            self.assertIn("eeeeeee", labels["ultra"][1])
+            source["rows"] = [dict(case=dict(backend="ort-cpu", mode="timing", binary="c" * 64),
+                                   result=dict(ort_build="changed"))]
+            row["ort_build"] = "old"
+            with self.assertRaisesRegex(ValueError, "binary changed"):
+                summary.cross_study(results, source, {"a": row}, paired_snapshot=snapshot)
             row["steelix-wgpu-1"]["device"] = "Other (Vulkan)"
             with self.assertRaisesRegex(ValueError, "adapter changed"):
                 summary.cross_study(results, source, {"a": row})

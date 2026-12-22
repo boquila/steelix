@@ -26,7 +26,9 @@ The study covers every ONNX model the [pinned application downloads](https://git
 
 Run the two measurements separately with the same binaries and output directory. Output differences (`DIFF`) make the first command exit with status 1. Keep them and run the second command too. Resolve any `ERROR` entries before reporting.
 
-To resume, repeat the interrupted command with `--resume` and omit `--build`. Keep the same binaries and output directory. Both runtimes repeat the affected pass if a trial or memory sample is missing. The combined report checks that both studies used the same host and executables.
+To resume, repeat the interrupted command with `--resume` and omit `--build`. Keep the same binaries and output directory. Both runtimes repeat the affected pass if a trial or memory sample is missing. The combined report checks that both studies used the same host and executables by default.
+
+To keep the published BoquilaHub results, skip the two BoquilaHub steps and add `--hub-snapshot` to `--collect`. This requires matching BoquilaHub and five-model executable hashes, plus the same PC, drivers, ONNX Runtime release and Vulkan library as the new study. The combined plot labels both revisions. Each speedup uses the original pair of runs.
 
 For one model, add `--models yolo26n-seg --batches 1` to the download, image API and both measurement steps. Use separate outputs to preserve the full study.
 

@@ -16,6 +16,7 @@ from study import (
     BATCHES,
     BROADCAST_ERROR,
     CACHE,
+    MANIFEST,
     MODELS,
     PHOTO_MODELS,
     PHOTOS,
@@ -592,6 +593,29 @@ def chart(records, batch, path):
     plt.close(fig)
 
 
+def paired_snapshot(records, directory):
+    """Credit a Hub revision only if every timing executable matches the README run."""
+    file = directory / "performance-comparison.json"
+    if not file.is_file() or not records:
+        return None
+    models = json.loads(file.read_bytes())["models"]
+    if [m["model"] for m in models] != list(MANIFEST["suite"]):
+        return None
+    first = next(iter(records.values()))
+    revision = models[0].get("revision")
+    binaries = first["binaries"]
+    if not revision or not re.fullmatch(r"[a-f0-9]{40}", revision):
+        return None
+    if any(row["binaries"] != binaries for row in records.values()):
+        return None
+    for model in models:
+        if (model.get("revision") != revision or model["ort_build"] != first["ort_build"]
+                or any(model["host"].get(k) != v for k, v in first["host"].items())
+                or any(model["binaries"][rt + "-timing"] != binaries[rt] for rt in RUNTIMES)):
+            return None
+    return dict(revision=revision, binaries=binaries)
+
+
 def render(records, directory):
     assets = directory / "assets"
     assets.mkdir(parents=True, exist_ok=True)
@@ -708,6 +732,11 @@ def render(records, directory):
         leads = sum(a > b for a, b in gains if a is not None and b is not None)
         scaling = f"Steelix gained more from batching in {leads}/{len(gains)} comparisons on variable-batch models. "
     dawn = " --dawn-vulkan target/ultralytics/dawn/build/webgpu_dawn.dll" if vulkan else ""
+    snapshot = paired_snapshot(records, directory)
+    source = ""
+    if snapshot:
+        rev = snapshot["revision"]
+        source = f"[Steelix `{rev[:7]}`](https://github.com/boquila/steelix/commit/{rev}) · "
     summary = f"""# Case study · Switching ONNX runtimes
 
 **Steelix won {wins}/{scheduled} median latency comparisons.** A win requires at least 1.10× ONNX Runtime’s median speed, a lead in all five trials and passing output checks.
@@ -718,7 +747,7 @@ All {total} models ran on Steelix CPU and {api} at batches 1, 2, 4 and 8. {passe
 
 **[Batching](#batching)** · {scaling}{batching}
 
-[Model source](https://boquila.org/hub) · [Study inputs](../tools/study.json) · [Raw timings and errors](hub-results.json) · [Detailed benchmarks](performance-comparison.md) · [Ultralytics](ultralytics.md)
+{source}[Model source](https://boquila.org/hub) · [Study inputs](../tools/study.json) · [Raw timings and errors](hub-results.json) · [Detailed benchmarks](performance-comparison.md) · [Ultralytics](ultralytics.md)
 
 ![Median latency and speedup for one sample on Steelix and ONNX Runtime](assets/hub-batch-1.png)
 
