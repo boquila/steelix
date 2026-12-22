@@ -16,11 +16,11 @@ import time
 if __package__:
     from . import accuracy
     from .prepare import BATCHES, CACHE, HERE, MODELS, REVISION, digest, runtime_digest
-    from .records import COLD, PASSES, SIDES, reusable
+    from .records import COLD, PASSES, SIDES, reusable, validate_run
 else:
     import accuracy
     from prepare import BATCHES, CACHE, HERE, MODELS, REVISION, digest, runtime_digest
-    from records import COLD, PASSES, SIDES, reusable
+    from records import COLD, PASSES, SIDES, reusable, validate_run
 
 sys.path.insert(0, str(HERE.parent))
 import heap_counts
@@ -112,18 +112,14 @@ def execute(args, key, binary, dest, ref):
                 name, binary, batch, "wgpu" if gpu else "cpu",
                 "allocations" if mode == "heap" else COLD.get(mode, mode),
                 key["runs"], verify, cache=args.cache, webgpu=api, profile=verify, allow_cpu=True,
-                asan=args.asan if mode == "heap" else None, warmup=key["warmup"], require_joint=False,
+                asan=args.asan if mode == "heap" else None, warmup=key["warmup"],
                 shader_cache=driver,
             )
             if driver:
-                written = sum(f.stat().st_size for f in driver.rglob("*") if f.is_file())
-                if not written:
-                    raise ValueError("The driver did not populate the empty shader cache")
-                info["shader_cache_bytes"] = written
+                info["shader_cache_bytes"] = sum(f.stat().st_size for f in driver.rglob("*") if f.is_file())
         if runtime == "ort":
             info.update(ort_build=version, execution_batch=batch)
-        if info["execution_batch"] not in (1, batch):
-            raise ValueError(f"Invalid execution batch for {name}")
+        validate_run(key, info)
         if verify:
             for k in ("elapsed_ns", "latency_ns", "load_ns", "load_first_ns", "memory", "allocation_counters"):
                 del info[k]

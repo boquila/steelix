@@ -59,6 +59,35 @@ def collect(root, app=None):
                 app=[json.loads(line) for line in app.read_text().splitlines()] if app else [])
 
 
+def validate_run(case, result):
+    """Apply the same per-process checks when saving, resuming and publishing."""
+    mode, side = case["mode"], case["backend"]
+    label = f"{case['model']} batch {case['batch']} {side} {mode}"
+    if not isinstance(result, dict) or result.get("execution_batch") != case["batch"]:
+        raise ValueError(f"Expected one call for the full batch in {label}")
+    if mode == "verify":
+        return
+    samples = result.get("latency_ns")
+    if not isinstance(samples, list) or len(samples) != case["runs"]:
+        raise ValueError(f"Wrong sample count for {label}")
+    if (any(type(t) is not int or t <= 0 for t in samples)
+            or result.get("elapsed_ns", 0) < sum(samples)
+            or not 0 < result.get("load_ns", 0) <= result.get("load_first_ns", 0)):
+        raise ValueError(f"Inconsistent timing for {label}")
+    if mode in COLD:
+        if type(result.get("shader_cache_bytes")) is not int or result["shader_cache_bytes"] <= 0:
+            raise ValueError(f"No driver writes to the fresh shader cache for {label}")
+        if mode == "cold-load" and result.get("memory"):
+            raise ValueError(f"Invalid first-use trial for {label}")
+    if mode in ("memory", "cold-memory"):
+        memory = result.get("memory") or {}
+        required = ["peak_rss_bytes"]
+        if not side.endswith("-cpu"):
+            required.extend(("peak_dedicated_vram_bytes", "gpu_samples"))
+        if not isinstance(memory, dict) or any(type(memory.get(k)) is not int or memory[k] <= 0 for k in required):
+            raise ValueError(f"Missing RAM or VRAM for {label}")
+
+
 def reusable(plan):
     """Reuse a whole pass or rerun it in order, even if only one binary changed."""
     saved = {}
@@ -66,11 +95,15 @@ def reusable(plan):
     for run, (key, _, path) in plan.items():
         if not path.is_file():
             return {}
-        row = json.loads(path.read_bytes())
-        if row.get("case") != key or "result" not in row or not row.get("utc"):
+        try:
+            row = json.loads(path.read_bytes())
+            if row["case"] != key or "error" in row:
+                return {}
+            validate_run(key, row["result"])
+            stamp = datetime.fromisoformat(row["utc"])
+        except (KeyError, TypeError, ValueError):
             return {}
-        stamp = datetime.fromisoformat(row["utc"])
-        if previous is not None and stamp <= previous:
+        if stamp.tzinfo is None or (previous is not None and stamp <= previous):
             return {}
         saved[run] = row["result"]
         previous = stamp
@@ -180,9 +213,10 @@ def audit(data, names=MODELS, batches=BATCHES, passes=PASSES):
         _, runs, warmup = passes[p]
         if (c["host"] not in hashes or c["images"] != REVISION or c["threads"] != THREADS
                 or c["shape"][:2] != [b, 3] or len(c["shape"]) != 4 or min(c["shape"]) < 1
-                or c["runs"] != runs or c["warmup"] != warmup or r["execution_batch"] != b
+                or c["runs"] != runs or c["warmup"] != warmup
                 or r["cpu_fallback_allowed"] != (side == "ort-vulkan")):
             raise ValueError(f"Invalid benchmark setup {key}")
+        validate_run(c, r)
         same("host", c["host"])
         same(("graph", n, b), (sha(c["graph"]), sha(c["input"]), c["shape"], c["task"]))
         same(("model", n), (c["task"], c["shape"][1:]))
@@ -214,13 +248,6 @@ def audit(data, names=MODELS, batches=BATCHES, passes=PASSES):
                 if side == "ort-cpu":
                     raise ValueError("Reference did not match itself")
                 controls.add((n, b))
-        elif len(r["latency_ns"]) != runs:
-            raise ValueError(f"Wrong sample count for {key}")
-        if p in COLD:
-            if type(r.get("shader_cache_bytes")) is not int or r["shader_cache_bytes"] <= 0:
-                raise ValueError(f"No driver writes to the fresh shader cache for {key}")
-            if not 0 < r["load_ns"] <= r["load_first_ns"] or (p == "cold-load" and r.get("memory")):
-                raise ValueError(f"Invalid first-use trial for {key}")
         if p in ("timing", "cold-load"):
             timing[n, b, p].append((datetime.fromisoformat(entry["utc"]), i, side))
         if p == "heap":
@@ -228,11 +255,6 @@ def audit(data, names=MODELS, batches=BATCHES, passes=PASSES):
             same("asan", sha(c["asan"]))
             same("asan", a["runtime_sha256"])
             heap_counts.counts(a, runs)
-        if p in ("memory", "cold-memory"):
-            m = r["memory"]
-            if not m or not m.get("peak_rss_bytes") or (device == "vulkan" and (
-                    not m.get("peak_dedicated_vram_bytes") or not m.get("gpu_samples"))):
-                raise ValueError(f"Missing RAM or VRAM for {key}")
         cases[n, b, side][p, i] = r
     if pending:
         raise ValueError(f"{len(pending)} missing measurements, including {min(pending)}")

@@ -26,7 +26,7 @@ The study covers every ONNX model the [pinned application downloads](https://git
 
 Run the two measurements separately with the same binaries and output directory. Output differences (`DIFF`) make the first command exit with status 1. Keep them and run the second command too. Resolve any `ERROR` entries before reporting.
 
-The combined report checks that both studies used the same host and executables. Keep the timing builds in place between runs.
+To resume, repeat the interrupted command with `--resume` and omit `--build`. Keep the same binaries and output directory. Both runtimes repeat the affected pass if a trial or memory sample is missing. The combined report checks that both studies used the same host and executables.
 
 For one model, add `--models yolo26n-seg --batches 1` to the download, image API and both measurement steps. Use separate outputs to preserve the full study.
 

@@ -254,11 +254,58 @@ class MeasurementPairs(unittest.TestCase):
             plan["steelix-cpu"][0]["binary"] = "0"*64
             self.assertFalse(self.records.reusable(plan))
 
+    def test_incomplete_measurements_are_neither_saved_as_success_nor_reused(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from tools.ultralytics import benchmark
+
+        with TemporaryDirectory() as tmp:
+            dest = Path(tmp) / "trial.json"
+            args = SimpleNamespace(cache=dest.parent)
+            for mode, error in (("timing", "full batch"), ("memory", "RAM or VRAM")):
+                row = self.rows["steelix-vulkan", mode, 1]
+                case, result = row["case"], row["result"]
+                if mode == "timing":
+                    case["batch"] = 4
+                else:
+                    result["memory"]["gpu_samples"] = 0
+                plan = {1: (case, None, dest)}
+                with patch.object(benchmark, "launch", return_value=(result, None)):
+                    with self.assertRaisesRegex(ValueError, error):
+                        benchmark.execute(args, *plan[1], None)
+                self.assertIn(error, json.loads(dest.read_bytes())["error"])
+                dest.write_text(json.dumps(row))  # Earlier runners saved these as successes.
+                self.assertFalse(self.records.reusable(plan))
+
+    def test_resume_needs_complete_timings_and_memory_samples(self):
+        with TemporaryDirectory() as tmp:
+            for side, mode, field in (("ort-cpu", "timing", "latency_ns"),
+                                      ("steelix-cpu", "memory", "peak_rss_bytes"),
+                                      ("ort-vulkan", "cold-memory", "peak_dedicated_vram_bytes")):
+                row = self.rows[side, mode, 1]
+                path = Path(tmp) / "trial.json"
+                plan = {1: (row["case"], None, path)}
+                path.write_text(json.dumps(row))
+                self.assertTrue(self.records.reusable(plan))
+                fields = row["result"].get("memory", row["result"])
+                value = fields.pop(field)
+                path.write_text(json.dumps(row))
+                self.assertFalse(self.records.reusable(plan))
+                with self.assertRaisesRegex(ValueError, "RAM or VRAM|sample count"):
+                    self.audit()
+                fields[field] = value
+
     def test_timing_pairs_must_alternate(self):
         a = self.rows["steelix-cpu", "timing", 3]
         b = self.rows["ort-cpu", "timing", 3]
         a["utc"], b["utc"] = b["utc"], a["utc"]
         with self.assertRaisesRegex(ValueError, "did not alternate"):
+            self.audit()
+
+    def test_timed_calls_have_to_fit_the_clock(self):
+        result = self.rows["ort-vulkan", "timing", 2]["result"]
+        result["elapsed_ns"] = sum(result["latency_ns"]) - 1
+        with self.assertRaisesRegex(ValueError, "Inconsistent timing"):
             self.audit()
 
     def test_first_use_requires_separate_active_caches_and_alternating_order(self):
