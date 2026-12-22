@@ -359,6 +359,28 @@ fn wgpu_uint8_cast() -> crate::Result<()> {
 }
 
 #[test]
+fn uint8_after_transposed_integer_initializer() -> crate::Result<()> {
+    for shared in [false, true] {
+        let mut literal = integers("k", &[1, 16_777_217, -16_777_217, 4, 5, 6]);
+        literal.dims = vec![2, 3];
+        let mut nodes = vec![node("Transpose", &["k"], &["t"]), byte_cast("t", "out")];
+        let mut outputs = vec!["out"];
+        if shared {
+            nodes.push(byte_cast("k", "direct"));
+            outputs.push("direct");
+        }
+        let bytes = model(&[1], nodes, vec![literal], &outputs);
+        let (plan, _, _) = crate::import::load_batch(bytes.as_slice(), None, None)?;
+        let result = |i: usize| plan.slots[plan.outputs[i]].initial.as_deref().unwrap();
+        assert_eq!(result(0), [1., 4., 1., 5., 255., 6.]);
+        if shared {
+            assert_eq!(result(1), [1., 1., 255., 4., 5., 6.]);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn uint8_constant_and_invalid_output() -> crate::Result<()> {
     let literal = integers("k", &[16_777_217, -16_777_217, i64::MAX]);
     let bytes = model(

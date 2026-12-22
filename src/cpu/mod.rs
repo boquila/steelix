@@ -850,7 +850,7 @@ fn activate(a: Activation, v: f32) -> f32 {
         Activation::Relu => v.max(0.),
     }
 }
-fn index(mut i: usize, shape: &[usize], strides: &[usize]) -> usize {
+pub(crate) fn index(mut i: usize, shape: &[usize], strides: &[usize]) -> usize {
     let mut j = 0;
     for (&d, &s) in shape.iter().zip(strides).rev() {
         j += i % d * s;

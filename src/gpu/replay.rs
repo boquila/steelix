@@ -394,10 +394,14 @@ fn compile_with_limits(
     if !dispatch.widths.is_empty() {
         usage |= w::BufferUsages::INDIRECT;
     }
-    // Vulkan starts with 4 MiB blocks. Leave room for smaller buffers
-    // and let scratch share a block when the weights alone exceed 8 MiB.
+    // Scratch can share an existing 4 MiB block. Keep one buffer when
+    // splitting would save less than 1/32 of the weights. Small savings
+    // on weight-heavy workloads can cost more in dispatch time.
+    let scratch = layout.size - layout.weight_bytes;
     let split = if layout.size > limits.max_buffer_size
-        || (layout.weight_bytes > 8 << 20 && layout.size - layout.weight_bytes <= 3 << 20)
+        || (layout.weight_bytes > 8 << 20
+            && scratch <= 3 << 20
+            && scratch >= layout.weight_bytes / 32)
     {
         layout.weight_bytes
     } else {

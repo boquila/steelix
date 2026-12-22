@@ -1172,7 +1172,19 @@ impl Builder {
                     }
                 } else {
                     let x = self.standard(x)?;
-                    self.permute(x, &p)?
+                    let y = self.permute(x, &p)?;
+                    // Repacking can reuse the same slot. Preserve the integer
+                    // order and low bits even when the FP32 copy rounded them.
+                    let input = n.arg(0)?;
+                    if let Some(values) = self.ints.get(input) {
+                        let s = strides(&self.values[input].shape);
+                        let steps: Dims = p.iter().map(|&i| s[i]).collect();
+                        let exact = (0..values.len())
+                            .map(|i| values[crate::cpu::index(i, &y.shape, &steps)])
+                            .collect();
+                        self.ints.insert(n.output[0].clone(), exact);
+                    }
+                    y
                 }
             }
             "Softmax" => {
