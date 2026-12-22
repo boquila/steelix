@@ -96,6 +96,11 @@ fn typed_outputs(backend: impl Backend + 'static, execution_batch: usize) -> cra
     assert_eq!(labels, [0, 1]);
     assert_eq!(mask, [true, false, false, false, true, false]);
     assert_eq!(indices, [3, -2, -1, 0, 4, -7]);
+    let [labels, mask, indices, scores] = session.infer(&x)?;
+    assert_eq!(labels.try_extract_tensor::<i64>()?.1, [1, 2]);
+    assert_eq!(mask.try_extract_tensor::<bool>()?.1, x.map(|v| v > 0.));
+    assert_eq!(indices.try_extract_tensor::<i32>()?.1, x.map(|v| v as i32));
+    assert_eq!(scores.try_extract_tensor::<f32>()?.1, x.map(f32::abs));
     Ok(())
 }
 

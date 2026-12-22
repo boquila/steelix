@@ -20,6 +20,49 @@ fn graph() -> Vec<u8> {
 }
 
 #[test]
+fn infer_borrows_in_graph_order_and_reuses_run_storage() -> Result<()> {
+    let mut session = Session::builder().commit_from_memory(&graph())?;
+    let x = [-3., 2., 1., 0., 4., -7., 2., 1., -1.];
+    let out = session.run(inputs![TensorRef::from_slice([3, 3], &x)?])?;
+    assert!(out.as_array::<2>().is_err());
+    let [abs, sum, alias] = out.as_array()?;
+    assert!(std::ptr::eq(abs, &out["a"]));
+    assert!(std::ptr::eq(sum, &out["sum"]));
+    assert!(std::ptr::eq(alias, &out["alias"]));
+    let ptr = sum.as_slice().as_ptr();
+
+    let [abs, sum, alias] = session.infer(&x.map(|v| -v))?;
+    assert_eq!(sum.as_slice().as_ptr(), ptr);
+    assert_eq!(sum.as_slice(), x.map(|v| v.abs() - v));
+    assert_eq!(abs.as_slice(), x.map(f32::abs));
+    assert_eq!(alias.as_slice(), abs.as_slice());
+    Ok(())
+}
+
+#[test]
+fn infer_checks_input_length_and_output_count_before_execution() -> Result<()> {
+    struct NeverRun;
+    impl Backend for NeverRun {
+        fn compile(&self, _: &Plan) -> Result<Box<dyn Executable>> {
+            Ok(Box::new(Self))
+        }
+    }
+    impl Executable for NeverRun {
+        fn run(&mut self, _: &[f32], _: &mut [Tensor]) -> Result<()> {
+            unreachable!("invalid arguments must fail before inference")
+        }
+    }
+    let mut session = Session::builder()
+        .with_backend(NeverRun)
+        .commit_from_memory(&graph())?;
+    assert!(session.infer::<2>(&[0.; 9]).is_err());
+    assert!(session.infer::<4>(&[0.; 9]).is_err());
+    assert!(session.infer::<3>(&[0.; 8]).is_err());
+    assert!(session.infer::<3>(&[0.; 10]).is_err());
+    Ok(())
+}
+
+#[test]
 fn shared_output_bounds_and_ownership() -> Result<()> {
     fn check_traits<T: Send + Sync + std::panic::RefUnwindSafe + std::panic::UnwindSafe>() {}
     check_traits::<Tensor>();
@@ -71,6 +114,7 @@ fn reject_missing_borrowed_outputs() -> Result<()> {
         s.run(inputs![TensorRef::from_slice([3, 3], &[0.; 9])?])
             .is_err()
     );
+    assert!(s.infer::<3>(&[0.; 9]).is_err());
     Ok(())
 }
 

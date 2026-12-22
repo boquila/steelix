@@ -96,6 +96,7 @@ fn dynamic_feeds_reorder_by_name_and_reuse_output_storage() {
             .all(|v| v.is_i64() && v.shape() == [2, 2])
     );
     assert_eq!(session.execution_batch_size(), 2);
+    assert!(session.infer::<1>(&[0.; 4]).is_err());
     let a = array![[9i64, 4], [0, -1]];
     let b = [2, 0, 3, -7];
     assert!(TensorRef::from_i64_array_view(a.t()).is_err());
@@ -108,9 +109,13 @@ fn dynamic_feeds_reorder_by_name_and_reuse_output_storage() {
     assert_eq!(output["out"].shape(), [2, 2]);
     assert_eq!(output["out"].as_slice(), [7., 4., -3., 6.]);
     let ptr = output[0].as_slice().as_ptr();
-    let output = session.run(inputs![right(), left()]).unwrap();
-    assert_eq!(output[0].as_slice(), [-7., -4., 3., -6.]);
-    assert_eq!(output[0].as_slice().as_ptr(), ptr);
+    let [output] = session
+        .run(inputs![right(), left()])
+        .unwrap()
+        .as_array()
+        .unwrap();
+    assert_eq!(output.as_slice(), [-7., -4., 3., -6.]);
+    assert_eq!(output.as_slice().as_ptr(), ptr);
 }
 
 #[test]
@@ -145,6 +150,7 @@ fn rejects_bad_feeds_without_leaving_stale_values() {
 fn single_int64_input_uses_exact_round_trip_not_a_magnitude_limit() {
     let bytes = graph(&[("ids", 7, &[2])], vec![cast("ids", "out")]);
     let mut session = Session::builder().commit_from_memory(&bytes).unwrap();
+    assert!(session.infer::<1>(&[0.; 2]).is_err());
     let ids = TensorRef::from_i64_slice([2], &[16_777_218, i64::MIN]).unwrap();
     assert_eq!(
         session.run(inputs!["ids"=>ids]).unwrap()[0].as_slice(),
@@ -247,9 +253,11 @@ fn external_initializers_share_a_bounded_model_relative_file() {
     assert!(format!("{error:#}").contains("commit_from_file"));
     let open = |bytes: &[u8]| {
         fs::write(&path, bytes).unwrap();
-        Session::builder().commit_from_file(&path)
+        Session::from_file(&path)
     };
     let mut session = open(&bytes).unwrap();
+    let [out] = session.infer(&[2., 9.]).unwrap();
+    assert_eq!(out.as_slice(), [5., 3.5]);
     let x = TensorRef::from_slice([2], &[2., 9.]).unwrap();
     assert_eq!(
         session.run(inputs![x]).unwrap()["out"].as_slice(),

@@ -2,17 +2,29 @@
 
 | Goal | How |
 | --- | --- |
-| Use the CPU | Default, up to 8 threads. AVX-512 when supported. |
+| Use the CPU | `Session::from_file(path)?` uses up to 8 threads and AVX-512 when supported. |
 | CPU placement on Windows | With multiple L3 caches, Steelix prefers separate cores sharing one cache. Larger pools can span caches with equal core counts. Set `STEELIX_NO_AFFINITY=1` to leave placement to Windows. |
-| Use WGPU | Insert `.with_backend(steelix::gpu::Wgpu)` after `Session::builder()` |
+| Use WGPU | `Session::builder().with_backend(steelix::gpu::Wgpu).commit_from_file(path)?` |
 | Read an exporter setting | `session.metadata()?.custom("task")` returns the saved string when present. Use `Session::inspect_from_file(path)?.metadata` before loading. |
 | Check the backend | `session.device_name()` reports the CPU or graphics adapter and API. On Windows, Steelix tries discrete Vulkan first unless you set `WGPU_BACKEND`. |
 | Build without WGPU | `--no-default-features` |
 | Supply a YOLO11n-seg photo | 640 × 640 RGB, values from 0 to 1, all red pixels then green then blue |
 | Take ownership of an FP32 vector | `let x = steelix::Tensor::from_array(([1, 3, 640, 640], pixels))?;` moves the values without copying. |
 | Reuse an owned input | Update `x.as_mut_slice()` on a mutable tensor and pass `inputs![&x]`. For multiple inputs, use `x.view()?` in the input list. |
-| Run again | Reuse the same mutable session. Copy outputs you want to keep. |
 | Get final detections | Your app filters duplicate boxes and builds masks from the raw outputs. |
+
+## Run a model
+
+| What you have | Rust |
+| --- | --- |
+| One contiguous `f32` input | `let [boxes, masks] = session.infer(&pixels)?;` |
+| Names, explicit dimensions or multiple inputs | `let out = session.run(inputs!["images" => input])?;` with a `TensorRef` for each input |
+| A known output order | `let [boxes, masks] = out.as_array()?;` checks the exact count and borrows the results |
+| A known output name | `out.get("output0")` scans names without allocating. `out["output0"]` panics if absent. |
+
+`infer` checks the number of values and outputs before running. Lay out values in the row-major order of `session.inputs()[0].shape()`, including the batch. A flat slice cannot detect swapped axes. Both array patterns follow `session.outputs()` order, regardless of the names you give the variables.
+
+**Why `mut`?** Each run overwrites the session's working memory and output buffers. Rust keeps those buffers borrowed until the last use of the results. Copy only values you need after the next run.
 
 ## Model support
 
