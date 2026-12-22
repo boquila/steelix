@@ -1,4 +1,7 @@
 //! Read declared graph I/O without importing operators or decoding weights.
+mod declaration;
+use declaration::*;
+
 use super::{Session, blocks};
 use crate::{Result, value::ElementType};
 use anyhow::{Context, bail, ensure};
@@ -142,8 +145,8 @@ fn dimension(d: Dim) -> Result<Dimension> {
 }
 
 // Keep the projection separate from the importer. Prost skips NodeProto
-// and all TensorProto fields except the initializer name. Only this path
-// needs the original dim_param strings.
+// and all TensorProto fields except the initializer name. The shared
+// declarations preserve the original dim_param strings.
 #[derive(Message)]
 struct Header {
     #[prost(message, repeated, tag = "7")]
@@ -171,37 +174,6 @@ struct Sparse {
 struct Weight {
     #[prost(string, tag = "8")]
     name: String,
-}
-#[derive(Message)]
-struct Value {
-    #[prost(string, tag = "1")]
-    name: String,
-    #[prost(message, optional, tag = "2")]
-    ty: Option<Type>,
-}
-#[derive(Message)]
-struct Type {
-    #[prost(message, optional, tag = "1")]
-    tensor: Option<Tensor>,
-}
-#[derive(Message)]
-struct Tensor {
-    #[prost(int32, tag = "1")]
-    elem: i32,
-    #[prost(message, optional, tag = "2")]
-    shape: Option<Shape>,
-}
-#[derive(Message)]
-struct Shape {
-    #[prost(message, repeated, tag = "1")]
-    dims: Vec<Dim>,
-}
-#[derive(Message)]
-struct Dim {
-    #[prost(int64, optional, tag = "1")]
-    value: Option<i64>,
-    #[prost(string, optional, tag = "2")]
-    symbol: Option<String>,
 }
 
 #[cfg(test)]
