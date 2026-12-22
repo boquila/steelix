@@ -1,0 +1,201 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1190" height="969" viewBox="0 0 1190 969" style="font-family:Segoe UI,Arial,sans-serif;font-variant-numeric:tabular-nums">
+<title>Ultralytics progress. 33 of 330 model and batch combinations completed. Provisional.</title>
+<rect x="0.00" y="0" width="1190.00" height="969" fill="white"/>
+<text x="27" y="40" font-size="29" font-weight="700" text-anchor="start" fill="#172633">Steelix vs ONNX Runtime</text>
+<text x="1162" y="37" font-size="14" font-weight="700" text-anchor="end" fill="#44586D">IN PROGRESS   ·   2026-12-22   11:07 UTC</text>
+<text x="29" y="70" font-size="17" font-weight="400" text-anchor="start" fill="#44586D">Ultralytics   ·   110 models × batches 1, 4 and 8   ·   100 timed calls per setting   ·   Same FP32 model and inputs</text>
+<text x="29" y="111" font-size="17" font-weight="600" text-anchor="start" fill="#172633">Shared shader cache</text>
+<text x="576" y="111" font-size="18" font-weight="700" text-anchor="end" fill="#172633">33 / 330</text>
+<rect x="29.00" y="124" width="547.00" height="12" fill="#e8eef3"/>
+<rect x="29.00" y="124" width="54.70" height="12" fill="#32da73"/>
+<text x="613" y="111" font-size="17" font-weight="600" text-anchor="start" fill="#172633">Empty Vulkan shader cache</text>
+<text x="1160" y="111" font-size="18" font-weight="700" text-anchor="end" fill="#172633">0 / 330</text>
+<rect x="613.00" y="124" width="547.00" height="12" fill="#e8eef3"/>
+<text x="29" y="182" font-size="22" font-weight="700" text-anchor="start" fill="#172633">Who leads?</text>
+<rect x="735.00" y="168" width="24.00" height="14" fill="#d3dce6"/>
+<text x="770" y="181" font-size="15" font-weight="600" text-anchor="start" fill="#172633">Tie (includes zero)</text>
+<rect x="970.00" y="168" width="24.00" height="14" fill="#ffb535"/>
+<text x="1005" y="181" font-size="15" font-weight="600" text-anchor="start" fill="#172633">Missing</text>
+<rect x="229.00" y="211" width="17.00" height="13" fill="#17AD60"/>
+<text x="253" y="223" font-size="14.4" font-weight="650" text-anchor="start" fill="#172633">Steelix CPU</text>
+<rect x="370.00" y="211" width="17.00" height="13" fill="#516D89"/>
+<text x="394" y="223" font-size="14.4" font-weight="650" text-anchor="start" fill="#172633">ONNX Runtime CPU</text>
+<text x="229" y="255" font-size="14" font-weight="600" text-anchor="start" fill="#44586D">Share of completed pairs</text>
+<text x="540" y="255" font-size="14" font-weight="600" text-anchor="end" fill="#44586D">Steelix</text>
+<text x="607" y="255" font-size="14" font-weight="600" text-anchor="end" fill="#44586D">ORT</text>
+<text x="675" y="255" font-size="14" font-weight="600" text-anchor="end" fill="#44586D">Tie</text>
+<rect x="707.00" y="211" width="17.00" height="13" fill="#32da73"/>
+<text x="731" y="223" font-size="14.4" font-weight="650" text-anchor="start" fill="#172633">Steelix WGPU/Vulkan</text>
+<rect x="900.00" y="211" width="17.00" height="13" fill="#5754a5"/>
+<text x="924" y="223" font-size="14.4" font-weight="650" text-anchor="start" fill="#172633">ONNX Runtime WebGPU/Vulkan</text>
+<text x="707" y="255" font-size="14" font-weight="600" text-anchor="start" fill="#44586D">Share of completed pairs</text>
+<text x="1018" y="255" font-size="14" font-weight="600" text-anchor="end" fill="#44586D">Steelix</text>
+<text x="1085" y="255" font-size="14" font-weight="600" text-anchor="end" fill="#44586D">ORT</text>
+<text x="1153" y="255" font-size="14" font-weight="600" text-anchor="end" fill="#44586D">Tie</text>
+<rect x="27.00" y="269" width="1136.00" height="1" fill="#dbe3eb"/>
+<text x="29" y="293" font-size="15" font-weight="600" text-anchor="start" fill="#172633">Inputs per second</text>
+<rect x="229.00" y="279" width="235.00" height="16" fill="#17AD60"/>
+<text x="540" y="293" font-size="16" font-weight="600" text-anchor="end" fill="#172633">33</text>
+<text x="607" y="293" font-size="16" font-weight="600" text-anchor="end" fill="#172633">0</text>
+<text x="675" y="293" font-size="16" font-weight="600" text-anchor="end" fill="#172633">0</text>
+<rect x="707.00" y="279" width="235.00" height="16" fill="#32da73"/>
+<text x="1018" y="293" font-size="16" font-weight="600" text-anchor="end" fill="#172633">33</text>
+<text x="1085" y="293" font-size="16" font-weight="600" text-anchor="end" fill="#172633">0</text>
+<text x="1153" y="293" font-size="16" font-weight="600" text-anchor="end" fill="#172633">0</text>
+<rect x="23.00" y="303" width="1144.00" height="31" fill="#f6f9fc"/>
+<text x="29" y="324" font-size="15" font-weight="600" text-anchor="start" fill="#172633">Warm · median</text>
+<rect x="229.00" y="310" width="235.00" height="16" fill="#17AD60"/>
+<text x="540" y="324" font-size="16" font-weight="600" text-anchor="end" fill="#172633">33</text>
+<text x="607" y="324" font-size="16" font-weight="600" text-anchor="end" fill="#172633">0</text>
+<text x="675" y="324" font-size="16" font-weight="600" text-anchor="end" fill="#172633">0</text>
+<rect x="707.00" y="310" width="235.00" height="16" fill="#32da73"/>
+<text x="1018" y="324" font-size="16" font-weight="600" text-anchor="end" fill="#172633">33</text>
+<text x="1085" y="324" font-size="16" font-weight="600" text-anchor="end" fill="#172633">0</text>
+<text x="1153" y="324" font-size="16" font-weight="600" text-anchor="end" fill="#172633">0</text>
+<text x="29" y="355" font-size="15" font-weight="600" text-anchor="start" fill="#172633">Warm · mean</text>
+<rect x="229.00" y="341" width="235.00" height="16" fill="#17AD60"/>
+<text x="540" y="355" font-size="16" font-weight="600" text-anchor="end" fill="#172633">33</text>
+<text x="607" y="355" font-size="16" font-weight="600" text-anchor="end" fill="#172633">0</text>
+<text x="675" y="355" font-size="16" font-weight="600" text-anchor="end" fill="#172633">0</text>
+<rect x="707.00" y="341" width="235.00" height="16" fill="#32da73"/>
+<text x="1018" y="355" font-size="16" font-weight="600" text-anchor="end" fill="#172633">33</text>
+<text x="1085" y="355" font-size="16" font-weight="600" text-anchor="end" fill="#172633">0</text>
+<text x="1153" y="355" font-size="16" font-weight="600" text-anchor="end" fill="#172633">0</text>
+<rect x="23.00" y="365" width="1144.00" height="31" fill="#f6f9fc"/>
+<text x="29" y="386" font-size="15" font-weight="600" text-anchor="start" fill="#172633">Warm · p95</text>
+<rect x="229.00" y="372" width="235.00" height="16" fill="#17AD60"/>
+<text x="540" y="386" font-size="16" font-weight="600" text-anchor="end" fill="#172633">33</text>
+<text x="607" y="386" font-size="16" font-weight="600" text-anchor="end" fill="#172633">0</text>
+<text x="675" y="386" font-size="16" font-weight="600" text-anchor="end" fill="#172633">0</text>
+<rect x="707.00" y="372" width="235.00" height="16" fill="#32da73"/>
+<text x="1018" y="386" font-size="16" font-weight="600" text-anchor="end" fill="#172633">33</text>
+<text x="1085" y="386" font-size="16" font-weight="600" text-anchor="end" fill="#172633">0</text>
+<text x="1153" y="386" font-size="16" font-weight="600" text-anchor="end" fill="#172633">0</text>
+<text x="29" y="417" font-size="15" font-weight="600" text-anchor="start" fill="#172633">Warm · p99</text>
+<rect x="229.00" y="403" width="235.00" height="16" fill="#17AD60"/>
+<text x="540" y="417" font-size="16" font-weight="600" text-anchor="end" fill="#172633">33</text>
+<text x="607" y="417" font-size="16" font-weight="600" text-anchor="end" fill="#172633">0</text>
+<text x="675" y="417" font-size="16" font-weight="600" text-anchor="end" fill="#172633">0</text>
+<rect x="707.00" y="403" width="235.00" height="16" fill="#32da73"/>
+<text x="1018" y="417" font-size="16" font-weight="600" text-anchor="end" fill="#172633">33</text>
+<text x="1085" y="417" font-size="16" font-weight="600" text-anchor="end" fill="#172633">0</text>
+<text x="1153" y="417" font-size="16" font-weight="600" text-anchor="end" fill="#172633">0</text>
+<rect x="23.00" y="427" width="1144.00" height="31" fill="#f6f9fc"/>
+<text x="29" y="448" font-size="15" font-weight="600" text-anchor="start" fill="#172633">Model load</text>
+<rect x="229.00" y="434" width="235.00" height="16" fill="#17AD60"/>
+<text x="540" y="448" font-size="16" font-weight="600" text-anchor="end" fill="#172633">33</text>
+<text x="607" y="448" font-size="16" font-weight="600" text-anchor="end" fill="#172633">0</text>
+<text x="675" y="448" font-size="16" font-weight="600" text-anchor="end" fill="#172633">0</text>
+<rect x="707.00" y="434" width="235.00" height="16" fill="#32da73"/>
+<text x="1018" y="448" font-size="16" font-weight="600" text-anchor="end" fill="#172633">33</text>
+<text x="1085" y="448" font-size="16" font-weight="600" text-anchor="end" fill="#172633">0</text>
+<text x="1153" y="448" font-size="16" font-weight="600" text-anchor="end" fill="#172633">0</text>
+<text x="29" y="479" font-size="15" font-weight="600" text-anchor="start" fill="#172633">First result</text>
+<rect x="229.00" y="465" width="235.00" height="16" fill="#17AD60"/>
+<text x="540" y="479" font-size="16" font-weight="600" text-anchor="end" fill="#172633">33</text>
+<text x="607" y="479" font-size="16" font-weight="600" text-anchor="end" fill="#172633">0</text>
+<text x="675" y="479" font-size="16" font-weight="600" text-anchor="end" fill="#172633">0</text>
+<rect x="707.00" y="465" width="235.00" height="16" fill="#32da73"/>
+<text x="1018" y="479" font-size="16" font-weight="600" text-anchor="end" fill="#172633">33</text>
+<text x="1085" y="479" font-size="16" font-weight="600" text-anchor="end" fill="#172633">0</text>
+<text x="1153" y="479" font-size="16" font-weight="600" text-anchor="end" fill="#172633">0</text>
+<rect x="23.00" y="489" width="1144.00" height="31" fill="#f6f9fc"/>
+<text x="29" y="510" font-size="15" font-weight="600" text-anchor="start" fill="#172633">Peak RAM</text>
+<rect x="229.00" y="496" width="235.00" height="16" fill="#17AD60"/>
+<text x="540" y="510" font-size="16" font-weight="600" text-anchor="end" fill="#172633">33</text>
+<text x="607" y="510" font-size="16" font-weight="600" text-anchor="end" fill="#172633">0</text>
+<text x="675" y="510" font-size="16" font-weight="600" text-anchor="end" fill="#172633">0</text>
+<rect x="707.00" y="496" width="235.00" height="16" fill="#32da73"/>
+<text x="1018" y="510" font-size="16" font-weight="600" text-anchor="end" fill="#172633">33</text>
+<text x="1085" y="510" font-size="16" font-weight="600" text-anchor="end" fill="#172633">0</text>
+<text x="1153" y="510" font-size="16" font-weight="600" text-anchor="end" fill="#172633">0</text>
+<text x="29" y="541" font-size="15" font-weight="600" text-anchor="start" fill="#172633">Sampled VRAM</text>
+<text x="229" y="541" font-size="15" font-weight="500" text-anchor="start" fill="#44586D">—</text>
+<rect x="707.00" y="527" width="227.88" height="16" fill="#32da73"/>
+<rect x="934.88" y="527" width="7.12" height="16" fill="#d3dce6"/>
+<text x="1018" y="541" font-size="16" font-weight="600" text-anchor="end" fill="#172633">32</text>
+<text x="1085" y="541" font-size="16" font-weight="600" text-anchor="end" fill="#172633">0</text>
+<text x="1153" y="541" font-size="16" font-weight="600" text-anchor="end" fill="#172633">1</text>
+<rect x="23.00" y="551" width="1144.00" height="31" fill="#f6f9fc"/>
+<text x="29" y="572" font-size="15" font-weight="600" text-anchor="start" fill="#172633">ASan heap requests</text>
+<rect x="229.00" y="558" width="235.00" height="16" fill="#17AD60"/>
+<text x="540" y="572" font-size="16" font-weight="600" text-anchor="end" fill="#172633">33</text>
+<text x="607" y="572" font-size="16" font-weight="600" text-anchor="end" fill="#172633">0</text>
+<text x="675" y="572" font-size="16" font-weight="600" text-anchor="end" fill="#172633">0</text>
+<rect x="707.00" y="558" width="235.00" height="16" fill="#32da73"/>
+<text x="1018" y="572" font-size="16" font-weight="600" text-anchor="end" fill="#172633">33</text>
+<text x="1085" y="572" font-size="16" font-weight="600" text-anchor="end" fill="#172633">0</text>
+<text x="1153" y="572" font-size="16" font-weight="600" text-anchor="end" fill="#172633">0</text>
+<text x="29" y="603" font-size="15" font-weight="600" text-anchor="start" fill="#172633">ASan heap frees</text>
+<rect x="229.00" y="589" width="235.00" height="16" fill="#17AD60"/>
+<text x="540" y="603" font-size="16" font-weight="600" text-anchor="end" fill="#172633">33</text>
+<text x="607" y="603" font-size="16" font-weight="600" text-anchor="end" fill="#172633">0</text>
+<text x="675" y="603" font-size="16" font-weight="600" text-anchor="end" fill="#172633">0</text>
+<rect x="707.00" y="589" width="235.00" height="16" fill="#32da73"/>
+<text x="1018" y="603" font-size="16" font-weight="600" text-anchor="end" fill="#172633">33</text>
+<text x="1085" y="603" font-size="16" font-weight="600" text-anchor="end" fill="#172633">0</text>
+<text x="1153" y="603" font-size="16" font-weight="600" text-anchor="end" fill="#172633">0</text>
+<rect x="23.00" y="613" width="1144.00" height="31" fill="#f6f9fc"/>
+<text x="29" y="634" font-size="15" font-weight="600" text-anchor="start" fill="#172633">ASan heap bytes</text>
+<rect x="229.00" y="620" width="235.00" height="16" fill="#17AD60"/>
+<text x="540" y="634" font-size="16" font-weight="600" text-anchor="end" fill="#172633">33</text>
+<text x="607" y="634" font-size="16" font-weight="600" text-anchor="end" fill="#172633">0</text>
+<text x="675" y="634" font-size="16" font-weight="600" text-anchor="end" fill="#172633">0</text>
+<rect x="707.00" y="620" width="235.00" height="16" fill="#32da73"/>
+<text x="1018" y="634" font-size="16" font-weight="600" text-anchor="end" fill="#172633">33</text>
+<text x="1085" y="634" font-size="16" font-weight="600" text-anchor="end" fill="#172633">0</text>
+<text x="1153" y="634" font-size="16" font-weight="600" text-anchor="end" fill="#172633">0</text>
+<text x="29" y="665" font-size="15" font-weight="600" text-anchor="start" fill="#172633">Rust allocations</text>
+<rect x="229.00" y="651" width="235.00" height="16" fill="#17AD60"/>
+<text x="540" y="665" font-size="16" font-weight="600" text-anchor="end" fill="#172633">33</text>
+<text x="607" y="665" font-size="16" font-weight="600" text-anchor="end" fill="#172633">0</text>
+<text x="675" y="665" font-size="16" font-weight="600" text-anchor="end" fill="#172633">0</text>
+<rect x="707.00" y="651" width="235.00" height="16" fill="#32da73"/>
+<text x="1018" y="665" font-size="16" font-weight="600" text-anchor="end" fill="#172633">33</text>
+<text x="1085" y="665" font-size="16" font-weight="600" text-anchor="end" fill="#172633">0</text>
+<text x="1153" y="665" font-size="16" font-weight="600" text-anchor="end" fill="#172633">0</text>
+<rect x="23.00" y="675" width="1144.00" height="31" fill="#f6f9fc"/>
+<text x="29" y="696" font-size="15" font-weight="600" text-anchor="start" fill="#172633">Rust resizes</text>
+<rect x="229.00" y="682" width="235.00" height="16" fill="#d3dce6"/>
+<text x="540" y="696" font-size="16" font-weight="600" text-anchor="end" fill="#172633">0</text>
+<text x="607" y="696" font-size="16" font-weight="600" text-anchor="end" fill="#172633">0</text>
+<text x="675" y="696" font-size="16" font-weight="600" text-anchor="end" fill="#172633">33</text>
+<rect x="707.00" y="682" width="235.00" height="16" fill="#d3dce6"/>
+<text x="1018" y="696" font-size="16" font-weight="600" text-anchor="end" fill="#172633">0</text>
+<text x="1085" y="696" font-size="16" font-weight="600" text-anchor="end" fill="#172633">0</text>
+<text x="1153" y="696" font-size="16" font-weight="600" text-anchor="end" fill="#172633">33</text>
+<text x="29" y="727" font-size="15" font-weight="600" text-anchor="start" fill="#172633">Rust frees</text>
+<rect x="229.00" y="713" width="235.00" height="16" fill="#17AD60"/>
+<text x="540" y="727" font-size="16" font-weight="600" text-anchor="end" fill="#172633">33</text>
+<text x="607" y="727" font-size="16" font-weight="600" text-anchor="end" fill="#172633">0</text>
+<text x="675" y="727" font-size="16" font-weight="600" text-anchor="end" fill="#172633">0</text>
+<rect x="707.00" y="713" width="235.00" height="16" fill="#32da73"/>
+<text x="1018" y="727" font-size="16" font-weight="600" text-anchor="end" fill="#172633">33</text>
+<text x="1085" y="727" font-size="16" font-weight="600" text-anchor="end" fill="#172633">0</text>
+<text x="1153" y="727" font-size="16" font-weight="600" text-anchor="end" fill="#172633">0</text>
+<rect x="23.00" y="737" width="1144.00" height="31" fill="#f6f9fc"/>
+<text x="29" y="758" font-size="15" font-weight="600" text-anchor="start" fill="#172633">Rust bytes</text>
+<rect x="229.00" y="744" width="235.00" height="16" fill="#17AD60"/>
+<text x="540" y="758" font-size="16" font-weight="600" text-anchor="end" fill="#172633">33</text>
+<text x="607" y="758" font-size="16" font-weight="600" text-anchor="end" fill="#172633">0</text>
+<text x="675" y="758" font-size="16" font-weight="600" text-anchor="end" fill="#172633">0</text>
+<rect x="707.00" y="744" width="235.00" height="16" fill="#32da73"/>
+<text x="1018" y="758" font-size="16" font-weight="600" text-anchor="end" fill="#172633">33</text>
+<text x="1085" y="758" font-size="16" font-weight="600" text-anchor="end" fill="#172633">0</text>
+<text x="1153" y="758" font-size="16" font-weight="600" text-anchor="end" fill="#172633">0</text>
+<text x="29" y="789" font-size="15" font-weight="600" text-anchor="start" fill="#172633">Gain vs batch 1</text>
+<rect x="229.00" y="775" width="235.00" height="16" fill="#516D89"/>
+<text x="540" y="789" font-size="16" font-weight="600" text-anchor="end" fill="#172633">0</text>
+<text x="607" y="789" font-size="16" font-weight="600" text-anchor="end" fill="#172633">22</text>
+<text x="675" y="789" font-size="16" font-weight="600" text-anchor="end" fill="#172633">0</text>
+<rect x="707.00" y="775" width="21.36" height="16" fill="#32da73"/>
+<rect x="728.36" y="775" width="213.64" height="16" fill="#5754a5"/>
+<text x="1018" y="789" font-size="16" font-weight="600" text-anchor="end" fill="#172633">2</text>
+<text x="1085" y="789" font-size="16" font-weight="600" text-anchor="end" fill="#172633">20</text>
+<text x="1153" y="789" font-size="16" font-weight="600" text-anchor="end" fill="#172633">0</text>
+<rect x="27.00" y="814" width="1136.00" height="1" fill="#dbe3eb"/>
+<text x="28" y="842" font-size="16" font-weight="700" text-anchor="start" fill="#172633">Raw outputs    ·    92 / 99 checks within tolerance    ·    0 with decision or detection differences</text>
+<text x="28" y="869" font-size="14" font-weight="400" text-anchor="start" fill="#44586D">Outputs checked against ONNX Runtime CPU. All timings included. Fresh = empty driver shader cache, 3 startup trials and 1 memory check.</text>
+<text x="28" y="893" font-size="14" font-weight="400" text-anchor="start" fill="#44586D">Batch gains compare each runtime with its own batch 1. ASan and Rust counts overlap. A dash means not applicable or still pending.</text>
+<text x="28" y="932" font-size="15" font-weight="600" text-anchor="start" fill="#44586D">Ryzen 9 9950X3D, 8 threads    ·    RTX 5080    ·    Windows 11    ·    Steelix 274fc85    ·    ONNX Runtime 1.31.0</text>
+</svg>
