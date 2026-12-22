@@ -13,8 +13,22 @@ impl Builder {
             nhwc: false,
         })
     }
+    // Both constant evaluation and runtime kernels read FP32 storage.
+    // Integer-only views, byte casts and shape parameters can use exact INT64s.
+    fn check_fp32_operand(&self, n: &Node, key: &str) -> Result<()> {
+        if let Some(values) = self.ints.get(key) {
+            ensure!(
+                values.iter().all(|&v| v as f32 as i128 == i128::from(v)),
+                "{} integer operand exceeds FP32 precision",
+                n.op
+            );
+        }
+        Ok(())
+    }
     fn scalar(&self, n: &Node, i: usize) -> Result<f32> {
-        let d = self.get(n.arg(i)?)?;
+        let key = n.arg(i)?;
+        self.check_fp32_operand(n, key)?;
+        let d = self.get(key)?;
         self.static_data(d.id)?
             .first()
             .copied()
@@ -154,20 +168,13 @@ impl Builder {
             }
             _ => self.lower(n, fused)?,
         }
-        // A step reads FP32 storage, even when folded here. Exact integer
-        // views, byte casts and shape parameters bypass that storage.
         let steps = &self.plan.steps[start..];
-        if !steps.is_empty() {
+        if !steps.is_empty() && !self.ints.is_empty() {
             for key in &n.input {
-                if let Some(values) = self.ints.get(key)
-                    && let Some(data) = self.values.get(key)
+                if let Some(data) = self.values.get(key)
                     && steps.iter().any(|s| s.src.contains(&data.id))
                 {
-                    ensure!(
-                        values.iter().all(|&v| v as f32 as i128 == i128::from(v)),
-                        "{} integer operand exceeds FP32 precision",
-                        n.op
-                    );
+                    self.check_fp32_operand(n, key)?;
                 }
             }
         }
@@ -313,6 +320,7 @@ impl Builder {
                 let v = if let Some(t) = n.attr("value").and_then(|a| a.t.as_ref()) {
                     let key = format!("{}/fill", n.output[0]);
                     self.constant(&key, t.clone())?;
+                    self.check_fp32_operand(n, &key)?;
                     let &[value] = self.static_data(self.get(&key)?.id)? else {
                         bail!("expected a single fill value");
                     };
@@ -807,6 +815,10 @@ impl Builder {
         let shape = match n.op.as_str() {
             "Pad" => {
                 ensure!(
+                    n.input.get(3).is_none_or(String::is_empty),
+                    "unsupported Pad axes"
+                );
+                ensure!(
                     target.len() == 2 * rank
                         && matches!(n.string("mode", b"constant"), b"constant" | b"reflect")
                         && (n.input.len() < 3 || n.input[2].is_empty() || self.scalar(n, 2)? == 0.),
@@ -920,6 +932,13 @@ impl Builder {
         self.remap(x, shape, map, inner)
     }
     fn scatter(&mut self, n: &Node, x: Data) -> Result<Data> {
+        ensure!(
+            n.string("reduction", b"none") == b"none",
+            "unsupported ScatterND reduction"
+        );
+        for key in &n.input {
+            self.check_fp32_operand(n, key)?;
+        }
         let y = self.get(n.arg(1)?)?;
         let z = self.get(n.arg(2)?)?;
         let a = self.static_data(x.id)?;

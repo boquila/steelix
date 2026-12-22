@@ -785,6 +785,69 @@ fn integer_data_must_round_trip_through_folded_kernels() -> crate::Result<()> {
 }
 
 #[test]
+fn integer_data_must_round_trip_through_static_operators() -> crate::Result<()> {
+    for (data, update, reduction, message) in [
+        (16_777_216, 1, "none", None),
+        (16_777_217, 1, "none", Some("exceeds FP32 precision")),
+        (1, 16_777_217, "none", Some("exceeds FP32 precision")),
+        (1, 1, "add", Some("unsupported ScatterND reduction")),
+    ] {
+        let mut scatter = node("ScatterND", &["data", "indices", "update"], &["part"]);
+        scatter.attrs.push(Attr {
+            name: "reduction".into(),
+            s: reduction.as_bytes().into(),
+            ..Default::default()
+        });
+        let mut indices = integers("indices", &[1]);
+        indices.dims = vec![1, 1];
+        let graph = model(
+            &[1],
+            vec![scatter, byte_cast("part", "out")],
+            vec![
+                integers("data", &[data, 0]),
+                indices,
+                integers("update", &[update]),
+            ],
+            &["out"],
+        );
+        let result = crate::import::load(&graph, None);
+        if let Some(message) = message {
+            assert!(format!("{:#}", result.err().unwrap()).contains(message));
+        } else {
+            result?;
+        }
+    }
+
+    let mut fill = node("ConstantOfShape", &["shape"], &["part"]);
+    fill.attrs.push(Attr {
+        name: "value".into(),
+        t: Some(integers("", &[16_777_217])),
+        ..Default::default()
+    });
+    let graph = model(
+        &[1],
+        vec![fill, byte_cast("part", "out")],
+        vec![integers("shape", &[1])],
+        &["out"],
+    );
+    let error = crate::import::load(&graph, None).err().unwrap();
+    assert!(format!("{error:#}").contains("exceeds FP32 precision"));
+    Ok(())
+}
+
+#[test]
+fn explicit_pad_axes_are_not_silently_ignored() {
+    let graph = model(
+        &[1, 3],
+        vec![node("Pad", &["x", "pads", "", "axes"], &["out"])],
+        vec![integers("pads", &[1, 0, 0, 0]), integers("axes", &[1, 0])],
+        &["out"],
+    );
+    let error = crate::import::load(&graph, None).err().unwrap();
+    assert!(format!("{error:#}").contains("unsupported Pad axes"));
+}
+
+#[test]
 fn reject_lossy_integer_kernels() {
     let select = model(
         &[1],
