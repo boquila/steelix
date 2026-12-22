@@ -25,14 +25,13 @@ fn check_both_apis(mut session: Session) -> Result<()> {
             assert_eq!(*storage.get_or_insert(y.as_ptr()), y.as_ptr());
         }
 
-        let outputs = session.infer(&values)?;
-        assert_eq!(outputs.len(), 1);
-        for (name, tensor) in outputs {
-            assert_eq!(name, "y");
-            assert_eq!(tensor.shape(), [1, 3]);
-            assert_eq!(tensor.data(), TensorData::Float32(&expected));
-            assert_eq!(Some(tensor.as_slice().as_ptr()), storage);
-        }
+        let mut outputs = session.infer(&values)?.into_iter();
+        let (name, tensor) = outputs.next().expect("expected output y");
+        assert_eq!(name, "y");
+        assert_eq!(tensor.shape(), [1, 3]);
+        assert_eq!(tensor.data(), TensorData::Float32(&expected));
+        assert_eq!(Some(tensor.as_slice().as_ptr()), storage);
+        assert!(outputs.next().is_none());
     }
     Ok(())
 }

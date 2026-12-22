@@ -27,7 +27,7 @@ Five models measured on [Steelix `5e9a057`](https://github.com/boquila/steelix/c
 cargo add steelix --git https://github.com/boquila/steelix
 ```
 
-Save [the sample model](tests/fixtures/linear.onnx) as `tests/fixtures/linear.onnx` in your project. Both examples print `y [-9.0, -11.0, -13.0]`.
+Save [the sample model](https://raw.githubusercontent.com/boquila/steelix/main/tests/fixtures/linear.onnx) as `tests/fixtures/linear.onnx` in your project. Both examples print `y [-9.0, -11.0, -13.0]`.
 
 ### Steelix · one flat input
 
