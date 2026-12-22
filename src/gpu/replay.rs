@@ -66,12 +66,7 @@ impl Staging {
             };
             let mapped = hal.map_buffer(slot.buffer.as_ref().unwrap(), 0..len as u64);
             drop(hal);
-            let mapped = mapped?;
-            if mapped.is_coherent {
-                // Initialize the entire range before constructing a host view.
-                mapped.ptr.as_ptr().write_bytes(0, len);
-            }
-            slot.mapping = Some(mapped);
+            slot.mapping = Some(mapped?);
             Ok(slot)
         }
     }
@@ -87,6 +82,14 @@ impl Staging {
             return None;
         }
         Some((upload, readback))
+    }
+
+    fn initialize(&mut self) {
+        let map = self.mapping.as_ref().unwrap();
+        assert!(map.is_coherent);
+        // SAFETY: this mapping spans the whole buffer. The runner has not
+        // submitted work or constructed any host slices yet.
+        unsafe { map.ptr.as_ptr().write_bytes(0, self.len) }
     }
 
     fn raw(&self) -> vk::Buffer {
@@ -437,17 +440,6 @@ fn compile_with_limits(
         weights::restore(p, ranges, layout.weight_bytes, device, queue, constants)?;
         return Ok(None);
     };
-    let readback = Arc::new(Readback(readback));
-    let mut views = Vec::with_capacity(sizes.len());
-    let mut offset = 0;
-    for (shape, &size) in p.output_shapes.iter().zip(&sizes) {
-        views.push(Tensor::from_shared(
-            shape.clone(),
-            readback.clone(),
-            offset,
-        )?);
-        offset += size / 4;
-    }
 
     // SAFETY: WGPU has finished all writes. The session exclusively owns
     // this device, queue and storage buffers for the rest of their lifetimes.
@@ -489,14 +481,29 @@ fn compile_with_limits(
         pipeline_layout: vk::PipelineLayout::null(),
         pipelines: vec![],
         upload,
-        readback,
-        views,
+        readback: Arc::new(Readback(readback)),
+        views: Vec::with_capacity(sizes.len()),
         sizes,
         _storage: storage,
         _weights: weights,
         _queue: queue.clone(),
     };
     replay.record(p, commands, &layout, &dispatch, family, groups)?;
+
+    // Recording doesn't submit any work. Touch the mapped pages after
+    // compilation releases its scratch memory, before creating host views.
+    replay.upload.initialize();
+    Arc::get_mut(&mut replay.readback).unwrap().0.initialize();
+    let mut offset = 0;
+    for (shape, &size) in p.output_shapes.iter().zip(&replay.sizes) {
+        replay.views.push(Tensor::from_shared(
+            shape.clone(),
+            replay.readback.clone(),
+            offset,
+        )?);
+        offset += size / 4;
+    }
+
     Ok(Some(Box::new(Runner(Some(Box::new(replay))))))
 }
 
