@@ -89,6 +89,11 @@ enum Kernel {
     },
     #[cfg(target_arch = "x86_64")]
     Winograd,
+    #[cfg(target_arch = "x86_64")]
+    Transpose {
+        rows: usize,
+        cols: usize,
+    },
 }
 enum Entry {
     Copy,
@@ -332,6 +337,13 @@ impl Cpu {
             let uses = p.uses();
             let mut shared = std::collections::HashMap::new();
             for (index, s) in p.steps.iter_mut().enumerate() {
+                if matches!(kernels[index], Kernel::Generic)
+                    && let Op::Permute { shape, strides } = &s.op
+                    && let Some(kernel) = heads::transpose_layout(shape, strides, s.len)
+                {
+                    kernels[index] = kernel;
+                    continue;
+                }
                 if matches!(kernels[index], Kernel::SplitHeads(_))
                     && let Op::Attention64 { tokens, .. } = s.op
                 {
@@ -651,6 +663,12 @@ impl Executable for Runner {
                     // SAFETY: only AVX-512 hosts select these kernels at load time.
                     unsafe {
                         match s.op {
+                            Op::Permute { .. } => {
+                                let Kernel::Transpose { rows, cols } = _kernel else {
+                                    unreachable!()
+                                };
+                                heads::transpose(rows, cols, src(0), dst);
+                            }
                             Op::MaxPool { .. } => {
                                 let Kernel::Pool(from) = _kernel else {
                                     unreachable!()

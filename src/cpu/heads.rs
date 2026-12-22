@@ -169,6 +169,101 @@ pub(super) fn run(
         });
 }
 
+// Matrix transposes sometimes split the channel axis into heads. Only
+// flatten adjacent axes when they cover exactly one contiguous input row.
+pub(super) fn transpose_layout(shape: &[usize], strides: &[usize], len: usize) -> Option<Kernel> {
+    let (&rows, axes) = shape.split_last()?;
+    let (&cols, pitches) = strides.split_last()?;
+    if axes.len() != pitches.len()
+        || rows < 32
+        || cols < 16
+        || !rows.is_multiple_of(16)
+        || !cols.is_multiple_of(16)
+    {
+        return None;
+    }
+    let mut left = cols;
+    let mut span = 1usize;
+    for (&dim, &pitch) in axes.iter().zip(pitches).rev() {
+        if dim == 0 {
+            return None;
+        }
+        if left > 1 {
+            if pitch != span || !left.is_multiple_of(dim) {
+                return None;
+            }
+            left /= dim;
+        } else if pitch != span.checked_mul(rows)? {
+            return None;
+        }
+        span = span.checked_mul(dim)?;
+    }
+    (left == 1 && span.checked_mul(rows)? == len).then_some(Kernel::Transpose { rows, cols })
+}
+
+// SAFETY: rows and cols must be the whole-tile dimensions returned
+// by transpose_layout for this destination.
+#[target_feature(enable = "avx512f")]
+pub(super) unsafe fn transpose(rows: usize, cols: usize, src: &[f32], dst: &mut [f32]) {
+    assert!(src.len() >= dst.len());
+    dst.par_chunks_exact_mut(16 * rows)
+        .enumerate()
+        .for_each(|(i, block)| {
+            let base = i * 16 / cols * rows * cols + i * 16 % cols;
+            // Each worker reads 16 consecutive columns from one matrix
+            // and owns the corresponding 16 complete destination rows.
+            for r in (0..rows).step_by(16) {
+                // SAFETY: transpose_layout checks both dimensions are
+                // multiples of 16 and the matrices cover the full output.
+                unsafe {
+                    let mut tile = std::array::from_fn(|j| {
+                        _mm512_loadu_ps(src.as_ptr().add(base + (r + j) * cols))
+                    });
+                    transpose16(&mut tile);
+                    for (j, &v) in tile.iter().enumerate() {
+                        _mm512_storeu_ps(block.as_mut_ptr().add(j * rows + r), v);
+                    }
+                }
+            }
+        });
+}
+
+#[test]
+fn transpose_accepts_only_whole_matrices_and_preserves_every_lane() {
+    let len = 3 * 48 * 80;
+    for (shape, strides) in [
+        (&[3, 3, 16, 80][..], &[3840, 16, 1, 48][..]),
+        (&[3, 48, 80][..], &[3840, 1, 48][..]),
+    ] {
+        assert!(matches!(
+            transpose_layout(shape, strides, len),
+            Some(Kernel::Transpose { rows: 80, cols: 48 })
+        ));
+        assert!(transpose_layout(shape, strides, len - 1).is_none());
+    }
+    for (n, p) in [
+        ([3, 3, 16, 80], [3840, 1, 3, 48]),
+        ([3, 2, 24, 80], [3840, 24, 1, 32]),
+        ([3, 3, 16, 79], [3792, 16, 1, 48]),
+        ([3, 3, 16, 80], [0, 16, 1, 48]),
+    ] {
+        assert!(transpose_layout(&n, &p, n.iter().product()).is_none());
+    }
+    if !is_x86_feature_detected!("avx512f") {
+        return;
+    }
+    let x = (0..len)
+        .map(|i| f32::from_bits(0x7f800000 + i as u32))
+        .collect::<Vec<_>>();
+    let mut y = vec![0.; len];
+    // SAFETY: checked above.
+    unsafe { transpose(80, 48, &x, &mut y) };
+    for (i, v) in y.iter().enumerate() {
+        let j = i / 3840 * 3840 + i % 80 * 48 + i / 80 % 48;
+        assert_eq!(v.to_bits(), x[j].to_bits());
+    }
+}
+
 #[target_feature(enable = "avx512f")]
 pub(super) fn transpose16(rows: &mut [__m512; 16]) {
     for group in rows.as_chunks_mut::<4>().0 {
