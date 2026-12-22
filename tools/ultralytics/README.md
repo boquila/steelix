@@ -26,7 +26,7 @@ The study covers every ONNX model the [pinned application downloads](https://git
 
 Run the two measurements separately with the same binaries and output directory. Output differences (`DIFF`) make the first command exit with status 1. Keep them and run the second command too. Resolve any `ERROR` entries before reporting.
 
-After preparing the assets, run `python tools/quick.py yolo26n-pose --batch 8 --backend wgpu` to try a change. It builds only the Steelix runner, checks outputs against ONNX Runtime CPU and keeps experimental timings out of both studies. Use `--study ultralytics` for names shared with the README suite.
+After preparing the assets, run `python tools/quick.py yolo26n-pose --batch 8 --backend wgpu` to try a change. It builds and times only Steelix. It reuses ONNX Runtime CPU outputs under `target/quick` when the graph, inputs, thread count and ONNX Runtime build match. Published results never use this cache. Use `--study ultralytics` for names shared with the README suite.
 
 The combined report checks that both studies used the same host and executables. Keep the timing builds in place between runs.
 

@@ -1,10 +1,14 @@
 """Time one Steelix change and check the outputs against ONNX Runtime CPU."""
 import argparse
+import json
 import os
 from pathlib import Path
 import statistics
 import subprocess
 import sys
+from zipfile import BadZipFile
+
+import numpy as np
 
 import benchmark_models as hub
 import benchmark_performance as suite
@@ -33,39 +37,74 @@ def build():
     return CACHE / "release" / ("steelix-bench.exe" if os.name == "nt" else "steelix-bench")
 
 
+def cached_reference(path, case, run):
+    """Cache CPU answers only. Always run Steelix on the freshly prepared input."""
+    import onnxruntime as ort
+
+    # The study provides graph, input and any external weight digests.
+    key = json.dumps([case, study.THREADS, ort.__version__, ort.get_build_info()], sort_keys=True)
+    if path.is_file():
+        try:
+            with np.load(path, allow_pickle=False) as data:
+                if data["key"].item() == key:
+                    rows = [(name, data[f"arr_{i}"]) for i, name in enumerate(data["names"].tolist())]
+                    print("Reusing ONNX Runtime CPU outputs", flush=True)
+                    return rows
+        except (BadZipFile, EOFError, KeyError, OSError, ValueError):
+            pass  # Recompute incomplete local caches.
+    rows = list(run())
+    names, arrays = zip(*rows, strict=True)
+    tmp = path.with_suffix(".tmp.npz")
+    np.savez(tmp, *arrays, key=key, names=names)
+    tmp.replace(path)
+    return rows
+
+
 def prepare(source, name, batch, cache, assets):
     """Reuse the full study's graph, inputs and output checks for just one batch."""
     folder = cache / str(batch)
     folder.mkdir(exist_ok=True, parents=True)
+    saved = folder / f"{name}.ort-cpu.npz"
     if source == "suite":
         paths = argparse.Namespace(
             assets=suite.ASSETS, models=study.DIRECTORY / "models",
             yolo=study.SUITE / "yolo26n-seg.onnx", text=study.GEMMA_DIR,
         )
-        inputs, expected, names = suite.prepare(name, paths, batches=(batch,), cache=cache)
+        inputs, reference = suite.stage(name, paths, batches=(batch,), cache=cache)
         validate_inputs(name, {str(batch): inputs[batch]}, batches=(batch,))
 
+        def run():
+            expected, names = reference()
+            return zip(names, expected[batch], strict=True)
+
+        names, arrays = zip(*cached_reference(saved, inputs[batch], run), strict=True)
+
         def verify():
-            rows = suite.check(batch, expected, names, cache=cache, classification=name == study.SPECIESNET)
+            rows = suite.check(batch, {batch: arrays}, list(names), cache=cache,
+                               classification=name == study.SPECIESNET)
             return valid_outputs(name, batch, rows), rows
 
-    elif source == "ultralytics":
+        return verify
+
+    joint = source == "ultralytics"
+    if joint:
         from tools.ultralytics.cases import prepare as images
 
         case = images(assets, cache, name, batch)
-        ref = {k: v for k, v, _ in hub.reference(folder, case["shape"], joint=True)}
-
-        def verify():
-            rows = accuracy.compare(case["task"], accuracy.outputs(folder), ref)
-            return not any(r["outside"] or accuracy.decision_changes(r) for r in rows), rows
-
     else:
         case = hub.prepare(study.DIRECTORY / "models" / f"{name}.onnx", batch, folder)
-        expected = hub.reference(folder, case["shape"])
 
-        def verify():
-            rows = hub.compare(folder, expected)
-            return not hub.failed({"outputs": rows}), rows
+    def run():
+        return [(k, v) for k, v, _ in hub.reference(folder, case["shape"], joint=joint)]
+
+    expected = cached_reference(saved, case, run)
+
+    def verify():
+        if joint:
+            rows = accuracy.compare(case["task"], accuracy.outputs(folder), dict(expected))
+            return not any(r["outside"] or accuracy.decision_changes(r) for r in rows), rows
+        rows = hub.compare(folder, [(k, v, None) for k, v in expected])
+        return not hub.failed({"outputs": rows}), rows
 
     return verify
 

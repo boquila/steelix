@@ -183,22 +183,12 @@ def samples(model, assets):
     return np.ascontiguousarray(pixels), names
 
 
-def prepare_text(path, batches=None, cache=None):
-    import onnxruntime as rt
+def stage_text(path, batches, cache):
     from text_inputs import text_inputs
 
-    cache = cache or CACHE
-    batches = BATCHES if batches is None else batches
     verify_gemma(path)
     ids, mask, names = text_inputs(path, max(batches))
-    opts = rt.SessionOptions()
-    opts.intra_op_num_threads = THREADS
-    ref = rt.InferenceSession(
-        str(path / "model.onnx"), opts, providers=["CPUExecutionProvider"]
-    )
-    if [v.name for v in ref.get_inputs()] != ["input_ids", "attention_mask"]:
-        raise ValueError("Unexpected text input names or order")
-    sources, expected = {}, {}
+    sources = {}
     for batch in batches:
         folder = cache / str(batch)
         folder.mkdir(exist_ok=True, parents=True)
@@ -214,7 +204,6 @@ def prepare_text(path, batches=None, cache=None):
         (folder / "input-shape.json").write_text(json.dumps(list(x.shape)))
         x.tofile(folder / "input-ids.bin")
         m.tofile(folder / "attention-mask.bin")
-        expected[batch] = ref.run(None, {"input_ids": x, "attention_mask": m})
         sources[batch] = {
             "model_sha256": GEMMA_FILES["model.onnx"]["sha256"],
             "external_sha256": GEMMA_FILES[weights.name]["sha256"],
@@ -226,7 +215,24 @@ def prepare_text(path, batches=None, cache=None):
             "tokens_per_passage": m.sum(axis=1).tolist(),
             "dtype": "int64",
         }
-    return sources, expected, [out.name for out in ref.get_outputs()]
+
+    def reference():
+        import onnxruntime as rt
+
+        opts = rt.SessionOptions()
+        opts.intra_op_num_threads = THREADS
+        ref = rt.InferenceSession(
+            str(path / "model.onnx"), opts, providers=["CPUExecutionProvider"]
+        )
+        if [v.name for v in ref.get_inputs()] != ["input_ids", "attention_mask"]:
+            raise ValueError("Unexpected text input names or order")
+        expected = {
+            b: ref.run(None, {"input_ids": ids[:b], "attention_mask": mask[:b]})
+            for b in batches
+        }
+        return expected, [out.name for out in ref.get_outputs()]
+
+    return sources, reference
 
 
 def export_signature(blob):
@@ -259,11 +265,12 @@ def export_signature(blob):
     }
 
 
-def prepare(model, args, *, batches=None, cache=None):
+def stage(model, args, *, batches=None, cache=None):
+    """Prepare the exact input bytes before deciding whether to run the CPU reference."""
     cache = cache or CACHE
     batches = BATCHES if batches is None else batches
     if model == GEMMA:
-        return prepare_text(args.text, batches, cache)
+        return stage_text(args.text, batches, cache)
 
     path = args.yolo if model == "yolo26n-seg" else args.models / f"{model}.onnx"
     data = path.read_bytes()
@@ -273,20 +280,6 @@ def prepare(model, args, *, batches=None, cache=None):
     ):
         raise ValueError(f"{path.name} differs from study.json")
     x, names = samples(model, args.assets)
-    import onnxruntime as rt
-
-    opts = rt.SessionOptions()
-    opts.intra_op_num_threads = THREADS
-    ref = rt.InferenceSession(data, opts, providers=["CPUExecutionProvider"])
-    import numpy as np
-
-    single = [
-        ref.run(None, {ref.get_inputs()[0].name: sample[None]})
-        for sample in x[: max(batches)]
-    ]
-    expected = {
-        b: [np.concatenate(parts) for parts in zip(*single[:b])] for b in batches
-    }
     sources = {}
     for batch in batches:
         folder = cache / str(batch)
@@ -305,7 +298,31 @@ def prepare(model, args, *, batches=None, cache=None):
         }
         if model == "yolo26n-seg":
             sources[batch].update(export_signature(graph))
-    return sources, expected, [out.name for out in ref.get_outputs()]
+
+    def reference():
+        import numpy as np
+        import onnxruntime as rt
+
+        opts = rt.SessionOptions()
+        opts.intra_op_num_threads = THREADS
+        ref = rt.InferenceSession(data, opts, providers=["CPUExecutionProvider"])
+
+        single = [
+            ref.run(None, {ref.get_inputs()[0].name: sample[None]})
+            for sample in x[: max(batches)]
+        ]
+        expected = {
+            b: [np.concatenate(parts) for parts in zip(*single[:b])] for b in batches
+        }
+        return expected, [out.name for out in ref.get_outputs()]
+
+    return sources, reference
+
+
+def prepare(model, args, *, batches=None, cache=None):
+    sources, reference = stage(model, args, batches=batches, cache=cache)
+    expected, names = reference()
+    return sources, expected, names
 
 
 def launch(

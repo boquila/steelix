@@ -11,7 +11,36 @@ import numpy as np
 import quick
 
 
+def stub_ort():
+    ort = Mock(__version__="test")
+    ort.get_build_info.return_value = "build 1"
+    return ort
+
+
 class QuickCheck(unittest.TestCase):
+    def test_reference_cache_invalidates_without_reusing_stale_answers(self):
+        ort = stub_ort()
+        x = np.arange(6, dtype=np.float32).reshape(2, 3)
+        compute = Mock(return_value=[("z", x), ("a", x.astype(np.uint8))])
+        with tempfile.TemporaryDirectory() as tmp, patch.dict("sys.modules", onnxruntime=ort):
+            path = Path(tmp) / "reference.npz"
+            case = dict(model_sha256="graph", input_sha256="pixels", external_sha256="weights")
+            quick.cached_reference(path, case, compute)
+            with patch("sys.stdout", new_callable=io.StringIO):
+                rows = quick.cached_reference(path, case, compute)
+            for original, cached in zip(compute.return_value, rows, strict=True):
+                self.assertEqual(original[0], cached[0])
+                np.testing.assert_array_equal(original[1], cached[1], strict=True)
+            compute.assert_called_once_with()
+            for field in case:
+                case[field] += "-new"
+                quick.cached_reference(path, case, compute)
+            ort.get_build_info.return_value = "build 2"
+            quick.cached_reference(path, case, compute)
+            path.write_bytes(b"partial")
+            quick.cached_reference(path, case, compute)
+            self.assertEqual(compute.call_count, 6)
+
     def test_build_only_the_incremental_steelix_runner_in_its_own_directory(self):
         with patch.object(quick.subprocess, "run") as build:
             exe = quick.build()
@@ -45,9 +74,11 @@ class QuickCheck(unittest.TestCase):
         scores = np.zeros((4, 2498), np.float32)
         scores[:, :2] = [0.50001, 0.49999]
         with tempfile.TemporaryDirectory() as tmp, patch.object(quick, "CACHE", Path(tmp)), \
-                patch.object(quick, "build"), patch.object(quick.suite, "prepare") as stage, \
+                patch.object(quick, "build"), patch.object(quick.suite, "stage") as stage, \
+                patch.dict("sys.modules", onnxruntime=stub_ort()), \
                 patch.object(quick.suite, "launch") as run, patch("sys.stdout", new_callable=io.StringIO) as out:
-            stage.return_value = {4: source}, {4: [scores]}, ["Identity:0"]
+            predict = Mock(return_value=({4: [scores]}, ["Identity:0"]))
+            stage.return_value = {4: source}, predict
             cache = Path(tmp) / "suite"
             work = cache / "4"
             work.mkdir(parents=True)
@@ -66,6 +97,8 @@ class QuickCheck(unittest.TestCase):
             changed.tofile(work / "out0.bin")
             self.assertEqual(quick.main(args), 1)
             self.assertIn("outputs differ", out.getvalue())
+            self.assertEqual(run.call_count, 2)
+            predict.assert_called_once_with()
 
     def test_batch_two_selects_the_hub_study(self):
         with patch.object(quick, "build"), patch.object(quick, "prepare") as prepare, \
