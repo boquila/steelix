@@ -294,7 +294,7 @@ impl Session {
     /// # use steelix::Session;
     /// # fn inspect(values: &[f32]) -> steelix::Result<()> {
     /// let mut session = Session::from_file("model.onnx")?;
-    /// for (name, tensor) in session.infer(values)?.iter() {
+    /// for (name, tensor) in session.infer(values)? {
     ///     println!("{name} {:?}", tensor.shape());
     /// }
     /// # Ok(()) }
@@ -468,26 +468,51 @@ impl<'a> SessionOutputs<'a> {
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
-    pub fn keys(&self) -> impl ExactSizeIterator<Item = &str> {
+    pub fn keys(&self) -> impl ExactSizeIterator<Item = &'a str> + use<'a> {
         self.1.iter().map(Outlet::name)
     }
-    pub fn values(&self) -> std::slice::Iter<'_, Tensor> {
+    pub fn values(&self) -> std::slice::Iter<'a, Tensor> {
         self.0.iter()
     }
     pub fn contains_key(&self, key: &str) -> bool {
         self.get(key).is_some()
     }
     /// Scan output names without allocating. Returns `None` if the name is absent.
-    pub fn get(&self, key: &str) -> Option<&Tensor> {
+    pub fn get(&self, key: &str) -> Option<&'a Tensor> {
         self.1
             .iter()
             .position(|o| o.name() == key)
             .and_then(|i| self.0.get(i))
     }
-    pub fn iter(&self) -> impl Iterator<Item = (&str, &Tensor)> {
-        self.keys().zip(self.values())
+    pub fn iter(&self) -> SessionOutputsIter<'a> {
+        SessionOutputsIter(self.1.iter().zip(self.values()))
     }
 }
+
+/// Output names and borrowed tensors in ONNX graph order.
+pub struct SessionOutputsIter<'a>(
+    std::iter::Zip<std::slice::Iter<'a, Outlet>, std::slice::Iter<'a, Tensor>>,
+);
+impl<'a> Iterator for SessionOutputsIter<'a> {
+    type Item = (&'a str, &'a Tensor);
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        let (output, tensor) = self.0.next()?;
+        Some((output.name(), tensor))
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.0.size_hint()
+    }
+}
+impl ExactSizeIterator for SessionOutputsIter<'_> {}
+impl<'a> IntoIterator for SessionOutputs<'a> {
+    type Item = (&'a str, &'a Tensor);
+    type IntoIter = SessionOutputsIter<'a>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
 impl Index<usize> for SessionOutputs<'_> {
     type Output = Tensor;
     fn index(&self, i: usize) -> &Tensor {

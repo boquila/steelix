@@ -217,7 +217,7 @@ fn discover_inputs_and_outputs_at_runtime() -> crate::Result<()> {
         for _ in 0..2 {
             let out = session.run(feeds.as_slice())?;
             assert_eq!(out.len(), expected.len());
-            for ((name, tensor), (key, values)) in out.iter().zip(expected) {
+            for ((name, tensor), (key, values)) in out.into_iter().zip(expected) {
                 assert_eq!(name, *key);
                 assert_eq!(tensor.as_slice(), values);
             }

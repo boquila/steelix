@@ -42,6 +42,24 @@ fn infer_borrows_in_graph_order_and_reuses_run_storage() -> Result<()> {
 }
 
 #[test]
+fn borrowed_results_outlive_the_outputs_wrapper() -> Result<()> {
+    let mut session = Session::builder().commit_from_memory(&graph())?;
+    let input = [2.; 9];
+    let sum = session.infer(&input)?.get("sum").unwrap();
+    assert_eq!(sum.as_slice(), [4.; 9]);
+    let keys = session.infer(&input)?.keys();
+    assert!(keys.eq(["a", "sum", "alias"]));
+    let mut values = session.infer(&input)?.values();
+    assert_eq!(values.next().unwrap().as_slice(), input);
+    let mut outputs = session.infer(&input)?.iter();
+    let (name, tensor) = outputs.next().unwrap();
+    assert_eq!(name, "a");
+    assert_eq!(tensor.as_slice(), input);
+    assert_eq!(outputs.len(), 2);
+    Ok(())
+}
+
+#[test]
 fn infer_checks_the_full_input_length() -> Result<()> {
     let mut session = Session::builder().commit_from_memory(&graph())?;
     assert!(session.infer(&[0.; 8]).is_err());

@@ -232,7 +232,7 @@ impl Tensor {
     /// ```
     /// # use steelix::{Session, TensorData};
     /// # fn inspect(session: &mut Session, input: &[f32]) -> steelix::Result<()> {
-    /// for (name, output) in session.infer(input)?.iter() {
+    /// for (name, output) in session.infer(input)? {
     ///     match output.data() {
     ///         TensorData::Float32(values) => println!("{name} has {} floats", values.len()),
     ///         TensorData::Int64(ids) => println!("{name} has {} integers", ids.len()),

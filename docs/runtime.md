@@ -19,8 +19,8 @@
 | --- | --- |
 | One contiguous `f32` input | `let out = session.infer(&pixels)?;` checks the value count |
 | Names, explicit dimensions or multiple inputs | `let out = session.run(inputs!["images" => input])?;` with a `TensorRef` for each input |
-| Any output count | `out.iter()` yields each `(name, tensor)` in model order |
-| An unknown output type | Match `tensor.data()` on `TensorData::Float32(values)`, `Int64`, `Int32`, `UInt8` or `Bool`. Each holds a borrowed slice. |
+| Any output count | `for (name, tensor) in out` visits results in model order. Use `out.iter()` to keep the wrapper. |
+| An unknown output type | Match `tensor.data()` on `TensorData::Float32(values)`, `Int64`, `Int32`, `UInt8` or `Bool`. Each holds a borrowed slice. Include `_` for future types. |
 | Two outputs in a known order | `let [boxes, masks] = out.as_array()?;` checks the exact count and follows `session.outputs()` order |
 | A known output name | `out.get("output0")` scans names without allocating. `out["output0"]` panics if absent. |
 
@@ -44,7 +44,7 @@ for input in session.inputs() {
     };
     feeds.push(inputs![data]);
 }
-for (name, tensor) in session.run(feeds.as_slice())?.iter() {
+for (name, tensor) in session.run(feeds.as_slice())? {
     println!("{name} {:?}", tensor.shape());
 }
 ```
