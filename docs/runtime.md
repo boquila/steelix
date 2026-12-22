@@ -174,7 +174,26 @@ Slot sizes are capacities in floats. Step lengths describe the current output. C
 
 ## Verify a model
 
-For the README example, run `python tools/study.py --only yolo11n-seg --no-media` in the repository. Copy `target/study/models/yolo11n-seg.onnx` into your project directory.
+Run `python tools/study.py --only yolo11n-seg --no-media` in the repository. Copy `target/study/models/yolo11n-seg.onnx` into your project directory.
+
+Run YOLO11n-seg on a blank 640 × 640 image and check both output shapes.
+
+```rust
+use steelix::{Session, TensorRef, inputs};
+
+fn main() -> steelix::Result<()> {
+    let mut session = Session::builder().commit_from_file("yolo11n-seg.onnx")?;
+    let pixels = vec![0.0; 3 * 640 * 640];
+    let input = TensorRef::from_slice([1, 3, 640, 640], &pixels)?;
+    let outputs = session.run(inputs!["images" => input])?;
+
+    println!("Detections {:?}", outputs["output0"].shape());
+    println!("Mask prototypes {:?}", outputs["output1"].shape());
+    Ok(())
+}
+```
+
+For the same results without naming the input, replace the `input` and `outputs` lines with `let outputs = session.infer(&pixels)?;`.
 
 Install NumPy, ONNX Runtime and Pillow to compare a local model on a photo.
 

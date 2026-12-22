@@ -27,22 +27,39 @@ Five models measured on [Steelix `5e9a057`](https://github.com/boquila/steelix/c
 cargo add steelix --git https://github.com/boquila/steelix
 ```
 
-Run [YOLO11n-seg](docs/runtime.md#verify-a-model) on a blank 640 × 640 image and list every output.
+Save [the sample model](tests/fixtures/linear.onnx) as `tests/fixtures/linear.onnx` in your project. Both examples print `y [-9.0, -11.0, -13.0]`.
 
-```rust,no_run
+### Steelix · one flat input
+
+```rust
 use steelix::Session;
 
 fn main() -> steelix::Result<()> {
-    let mut session = Session::from_file("yolo11n-seg.onnx")?;
-    let pixels = vec![0.0; 3 * 640 * 640];
-
-    for (name, tensor) in session.infer(&pixels)? {
-        println!("{name} {:?}", tensor.shape());
+    let mut session = Session::from_file("tests/fixtures/linear.onnx")?;
+    let values = [2.0, -3.0];
+    for (name, tensor) in session.infer(&values)? {
+        println!("{name} {:?}", tensor.as_slice());
     }
     Ok(())
 }
 ```
 
-`infer` takes one flat `f32` input. Use [`run` for named, integer or multiple inputs](docs/runtime.md#run-a-model). Each call reuses the session’s buffers.
+### ONNX Runtime style · named inputs and outputs
 
-[CPU and WGPU setup](docs/runtime.md) · [Run the benchmarks](docs/performance-comparison.md#reproduce) · [AGPL-3.0-only](https://github.com/boquila/steelix/blob/main/LICENSE)
+```rust
+use steelix::{Session, TensorRef, inputs};
+
+fn main() -> steelix::Result<()> {
+    let mut session = Session::builder().commit_from_file("tests/fixtures/linear.onnx")?;
+    let values = [2.0, -3.0];
+    let input = TensorRef::from_slice([1, 2], &values)?;
+    let outputs = session.run(inputs!["x" => input])?;
+    let (_, y) = outputs["y"].try_extract_tensor::<f32>()?;
+    println!("y {y:?}");
+    Ok(())
+}
+```
+
+`infer` takes one flat `f32` input. Use [`run` for named, integer or multiple inputs](docs/runtime.md#run-a-model). Both reuse the session’s buffers.
+
+[CPU and WGPU setup](docs/runtime.md) · [YOLO11n-seg example](docs/runtime.md#verify-a-model) · [Run the benchmarks](docs/performance-comparison.md#reproduce) · [AGPL-3.0-only](https://github.com/boquila/steelix/blob/main/LICENSE)
