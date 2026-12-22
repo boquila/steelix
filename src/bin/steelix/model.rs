@@ -12,6 +12,12 @@ pub struct Model {
     pub producer: String,
     #[prost(string, tag = "3")]
     pub version: String,
+    #[prost(string, tag = "4")]
+    pub domain: String,
+    #[prost(int64, optional, tag = "5")]
+    pub model_version: Option<i64>,
+    #[prost(string, tag = "6")]
+    pub description: String,
     #[prost(message, repeated, tag = "7")]
     pub graphs: Vec<Graph>,
     #[prost(message, repeated, tag = "8")]
@@ -36,6 +42,8 @@ pub struct Graph {
     pub name: String,
     #[prost(message, repeated, tag = "5")]
     pub weights: Vec<Weight>,
+    #[prost(string, tag = "10")]
+    pub description: String,
     #[prost(message, repeated, tag = "11")]
     pub inputs: Vec<Value>,
     #[prost(message, repeated, tag = "12")]
@@ -82,21 +90,52 @@ pub struct Sparse {
     pub dims: Vec<i64>,
 }
 
+// A sparse initializer has a logical shape and two stored arrays. Count only
+// the stored values as weights, but include indices in its storage cost.
+#[derive(Clone, Copy)]
+pub struct Initializer<'a> {
+    pub values: &'a Weight,
+    pub indices: Option<&'a Weight>,
+    pub shape: &'a [i64],
+}
+
+impl Initializer<'_> {
+    pub fn bytes(self) -> Option<u64> {
+        let bytes = self.values.bytes()?;
+        match self.indices {
+            Some(indices) => bytes.checked_add(indices.bytes()?),
+            None => Some(bytes),
+        }
+    }
+
+    pub fn external_tensors(self) -> usize {
+        usize::from(self.values.location == 1)
+            + usize::from(self.indices.is_some_and(|t| t.location == 1))
+    }
+}
+
 impl Graph {
-    pub fn initializers(&self) -> impl Iterator<Item = &Weight> + Clone {
-        self.weights
-            .iter()
-            .chain(self.sparse.iter().map(|s| &s.values))
+    pub fn initializers(&self) -> impl Iterator<Item = Initializer<'_>> {
+        let dense = self.weights.iter().map(|w| Initializer {
+            values: w,
+            indices: None,
+            shape: &w.dims,
+        });
+        dense.chain(self.sparse.iter().map(|s| Initializer {
+            values: &s.values,
+            indices: Some(&s.indices),
+            shape: &s.dims,
+        }))
     }
 
     pub fn weight_count(&self) -> Option<u64> {
         self.initializers()
-            .try_fold(0_u64, |sum, t| sum.checked_add(t.count()?))
+            .try_fold(0_u64, |sum, t| sum.checked_add(t.values.count()?))
     }
 
     pub fn inputs(&self) -> impl Iterator<Item = &Value> {
         // Older ONNX exports also list initializers as graph inputs.
-        let weights: HashSet<_> = self.initializers().map(|w| &w.name).collect();
+        let weights: HashSet<_> = self.initializers().map(|w| &w.values.name).collect();
         self.inputs
             .iter()
             .filter(move |v| !weights.contains(&v.name))
@@ -104,8 +143,18 @@ impl Graph {
 }
 
 impl Node {
+    // Both spellings refer to the standard operator set. Keep the original
+    // wire domain for per-node inspection.
+    pub fn operator_domain(&self) -> &str {
+        if self.domain == "ai.onnx" {
+            ""
+        } else {
+            &self.domain
+        }
+    }
+
     pub fn operator(&self) -> String {
-        if self.domain.is_empty() || self.domain == "ai.onnx" {
+        if self.operator_domain().is_empty() {
             self.op.clone()
         } else {
             format!("{}::{}", self.domain, self.op)
@@ -176,7 +225,7 @@ pub fn element(code: i32) -> String {
 }
 
 impl Weight {
-    fn count(&self) -> Option<u64> {
+    pub fn count(&self) -> Option<u64> {
         self.dims
             .iter()
             .try_fold(1_u64, |n, &d| n.checked_mul(d.try_into().ok()?))

@@ -1,9 +1,49 @@
-use crate::model::{Graph, Model, description};
+use crate::model::{Graph, Initializer, Model, Node, description, element};
 use std::{
     cmp::Reverse,
     collections::BTreeMap,
     io::{self, Write},
 };
+mod json;
+pub use json::report;
+
+struct Stats<'a> {
+    operators: Vec<(&'a Node, usize)>,
+    bytes: Option<u64>,
+    external: usize,
+    largest: Vec<(u64, Initializer<'a>)>,
+}
+
+fn stats(graph: &Graph) -> Stats<'_> {
+    let mut ops = BTreeMap::new();
+    for node in &graph.nodes {
+        ops.entry((node.operator_domain(), &node.op))
+            .or_insert((node, 0_usize))
+            .1 += 1;
+    }
+    let mut operators: Vec<_> = ops.into_values().collect();
+    operators.sort_by_key(|(_, n)| Reverse(*n));
+
+    let mut bytes = Some(0_u64);
+    let mut external = 0;
+    let mut largest = Vec::with_capacity(6);
+    for w in graph.initializers() {
+        external += w.external_tensors();
+        let size = w.bytes();
+        bytes = bytes.and_then(|total| total.checked_add(size?));
+        if let Some(n) = size {
+            largest.push((n, w));
+            largest.sort_unstable_by_key(|(n, w)| (Reverse(*n), &w.values.name));
+            largest.truncate(5);
+        }
+    }
+    Stats {
+        operators,
+        bytes,
+        external,
+        largest,
+    }
+}
 
 pub fn write(
     out: &mut impl Write,
@@ -28,7 +68,16 @@ pub fn write(
         writeln!(out, "Opset             {} {}", clean(domain), opset.version)?;
     }
 
-    initializers(out, graph)?;
+    for (label, text) in [
+        ("Model notes", &model.description),
+        ("Graph notes", &graph.description),
+    ] {
+        if !text.is_empty() {
+            writeln!(out, "{label:<18}{}", preview(text, full))?;
+        }
+    }
+    let stats = stats(graph);
+    initializers(out, graph, &stats)?;
     let inputs: Vec<_> = graph.inputs().collect();
     for (heading, values) in [
         ("Inputs", inputs),
@@ -40,7 +89,20 @@ pub fn write(
         }
     }
 
-    operators(out, graph)?;
+    if let Some(&(peak, _)) = stats.largest.first() {
+        writeln!(out, "\nLargest initializers (known bytes)")?;
+        for &(bytes, w) in &stats.largest {
+            let bar = bar(bytes, peak);
+            writeln!(
+                out,
+                "  {bar:<24} {bytes:>10}  {}  {} {:?}",
+                clean(&w.values.name),
+                element(w.values.elem),
+                w.shape
+            )?;
+        }
+    }
+    operators(out, graph, &stats)?;
     if !model.metadata.is_empty() {
         writeln!(out, "\nMetadata")?;
         for (key, value) in &model.metadata {
@@ -50,25 +112,19 @@ pub fn write(
     Ok(())
 }
 
-fn initializers(out: &mut impl Write, graph: &Graph) -> io::Result<()> {
-    let values = graph.initializers();
-    let mut arrays = values
-        .clone()
-        .chain(graph.sparse.iter().map(|s| &s.indices));
-    let external = arrays.clone().filter(|t| t.location == 1).count();
-    let bytes = arrays.try_fold(0_u64, |sum, t| sum.checked_add(t.bytes()?));
+fn initializers(out: &mut impl Write, graph: &Graph, stats: &Stats<'_>) -> io::Result<()> {
     let count = graph.weight_count();
     writeln!(
         out,
         "Initializers      {} ({} sparse)",
-        values.count(),
+        graph.weights.len() + graph.sparse.len(),
         graph.sparse.len()
     )?;
     let count = count.map_or_else(|| "?".into(), |n| n.to_string());
     writeln!(out, "Stored values     {count}")?;
-    let bytes = bytes.map_or_else(|| "?".into(), size);
+    let bytes = stats.bytes.map_or_else(|| "?".into(), size);
     writeln!(out, "Initializer data  {bytes}")?;
-    writeln!(out, "External tensors  {external}")
+    writeln!(out, "External tensors  {}", stats.external)
 }
 
 fn size(bytes: u64) -> String {
@@ -79,23 +135,22 @@ fn size(bytes: u64) -> String {
     }
 }
 
-fn operators(out: &mut impl Write, graph: &Graph) -> io::Result<()> {
-    let mut ops = BTreeMap::new();
-    for node in &graph.nodes {
-        *ops.entry(node.operator()).or_insert(0_usize) += 1;
-    }
+fn bar(value: u64, peak: u64) -> String {
+    let width = (24 * u128::from(value)).div_ceil(u128::from(peak.max(1)));
+    "#".repeat(width as usize)
+}
+
+fn operators(out: &mut impl Write, graph: &Graph, stats: &Stats<'_>) -> io::Result<()> {
     writeln!(
         out,
         "\nOperators ({} total, {} distinct)",
         graph.nodes.len(),
-        ops.len()
+        stats.operators.len()
     )?;
-    let mut rows: Vec<_> = ops.into_iter().collect();
-    rows.sort_by_key(|(_, n)| Reverse(*n));
-    let peak = rows.first().map_or(1, |(_, n)| *n);
-    for (op, n) in rows {
-        let bar = "#".repeat((24 * n).div_ceil(peak));
-        writeln!(out, "  {bar:<24} {n:>5}  {}", clean(&op))?;
+    let peak = stats.operators.first().map_or(1, |(_, n)| *n);
+    for &(node, n) in &stats.operators {
+        let bar = bar(n as u64, peak as u64);
+        writeln!(out, "  {bar:<24} {n:>5}  {}", clean(&node.operator()))?;
     }
 
     Ok(())
