@@ -12,6 +12,7 @@ on:
       - src/session/blocks.rs
       - src/session/inspect/**
       - tests/fixtures/identity.onnx
+      - tests/fixtures/linear.onnx
       - LICENSE
   workflow_dispatch:
   release:
