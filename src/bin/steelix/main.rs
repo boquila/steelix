@@ -23,6 +23,7 @@ const HELP: &str = "\
 Steelix | Inspect ONNX models without running them
 
   steelix summary MODEL.onnx [--full]
+  steelix weights MODEL.onnx          Print only the number of stored values
   steelix plot MODEL.onnx [-o graph.dot]
 
   -m, --model-path PATH   Alternative to the positional model path
@@ -31,12 +32,18 @@ Steelix | Inspect ONNX models without running them
   -h, --help              Show this help
   -V, --version           Show the Steelix version";
 
+enum Command {
+    Summary,
+    Weights,
+    Plot,
+}
+
 fn main() -> Result<()> {
     let mut args = env::args_os().skip(1);
-    let command = args.next();
-    let plot = match command.as_deref().and_then(|s| s.to_str()) {
-        Some("summary") => false,
-        Some("plot") => true,
+    let command = match args.next().as_deref().and_then(|s| s.to_str()) {
+        Some("summary") => Command::Summary,
+        Some("weights") => Command::Weights,
+        Some("plot") => Command::Plot,
         Some("-V" | "--version") => {
             return writeln!(io::stdout(), "steelix {}", env!("CARGO_PKG_VERSION"))
                 .map_err(Into::into);
@@ -44,7 +51,7 @@ fn main() -> Result<()> {
         Some("-h" | "--help") | None => {
             return writeln!(io::stdout(), "{HELP}").map_err(Into::into);
         }
-        _ => bail!("expected summary or plot\n\n{HELP}"),
+        _ => bail!("expected summary, weights or plot\n\n{HELP}"),
     };
 
     let mut input = None;
@@ -53,11 +60,11 @@ fn main() -> Result<()> {
     while let Some(arg) = args.next() {
         let path = match arg.to_str() {
             Some("-h" | "--help") => return writeln!(io::stdout(), "{HELP}").map_err(Into::into),
-            Some("--full") if !plot => {
+            Some("--full") if matches!(command, Command::Summary) => {
                 full = true;
                 continue;
             }
-            Some("-o" | "--output-path") if plot => {
+            Some("-o" | "--output-path") if matches!(command, Command::Plot) => {
                 ensure!(output.is_none(), "expected one output path");
                 let path = PathBuf::from(args.next().context("missing .dot output path")?);
                 ensure!(
@@ -93,10 +100,15 @@ fn main() -> Result<()> {
         None => Box::new(io::stdout().lock()),
     };
     let mut out = BufWriter::new(writer);
-    if plot {
-        plot::write(&mut out, graph)?;
-    } else {
-        summary::write(&mut out, &model, graph, file.metadata()?.len(), full)?;
+    match command {
+        Command::Summary => summary::write(&mut out, &model, graph, file.metadata()?.len(), full)?,
+        Command::Weights => {
+            let count = graph
+                .weight_count()
+                .context("invalid initializer dimensions or weight count overflow")?;
+            writeln!(out, "{count}")?;
+        }
+        Command::Plot => plot::write(&mut out, graph)?,
     }
     out.flush()?;
     Ok(())

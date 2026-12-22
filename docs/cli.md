@@ -9,13 +9,18 @@
 | Get a prebuilt CLI | [Windows, Linux and macOS downloads](releases.md) |
 | Build from this checkout | `cargo build --locked --release --no-default-features --bin steelix` |
 | Try the [model shown above](../tests/fixtures/identity.onnx) | `target/release/steelix summary tests/fixtures/identity.onnx` |
+| Print just the number of stored values | `steelix weights model.onnx` |
 | See full metadata, including long class lists | `steelix summary model.onnx --full` |
 | Save the graph as text | `steelix plot model.onnx -o graph.dot` |
 | Render the graph with [Graphviz](https://graphviz.org/download/) | `dot -Tsvg graph.dot -o graph.svg` |
 
-The last three commands assume the tools are on your PATH. Without `-o`, `plot` prints Graphviz DOT. A file destination must be a new `.dot` file.
+Use the full path to each tool if it is outside your PATH. Without `-o`, `plot` prints Graphviz DOT. A file destination must be a new `.dot` file.
 
 ## Read the summary
+
+`weights` prints **Stored values** as one integer. The [linear example](../tests/fixtures/linear.onnx) has six weights and three biases, so it prints `9`.
+
+This estimates the parameter count. It counts all main-graph initializers, even fixed constants. It skips values embedded in `Constant` nodes and nested graphs.
 
 | Field | Meaning |
 | --- | --- |

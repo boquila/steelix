@@ -60,6 +60,7 @@ fn summaries_handle_custom_ops_symbols_external_and_sparse_weights() {
         ..Default::default()
     });
     let mut bytes = vec![];
+    assert_eq!(graph.weight_count(), Some(8));
     summary::write(&mut bytes, &model, &graph, 1024, false).unwrap();
     let text = String::from_utf8(bytes).unwrap();
     for field in [
@@ -78,6 +79,27 @@ fn summaries_handle_custom_ops_symbols_external_and_sparse_weights() {
     let mut bytes = vec![];
     summary::write(&mut bytes, &model, &graph, 1024, true).unwrap();
     assert!(String::from_utf8(bytes).unwrap().contains(&"α".repeat(150)));
+}
+
+#[test]
+fn weight_count_treats_scalars_as_one_and_rejects_bad_totals() {
+    let count = |dims: Vec<Vec<i64>>| {
+        Graph {
+            weights: dims
+                .into_iter()
+                .map(|dims| Weight {
+                    dims,
+                    ..Weight::default()
+                })
+                .collect(),
+            ..Graph::default()
+        }
+        .weight_count()
+    };
+    assert_eq!(count(vec![vec![], vec![2, 3], vec![0]]), Some(7));
+    assert_eq!(count(vec![vec![-1]]), None);
+    assert_eq!(count(vec![vec![i64::MAX, 3]]), None);
+    assert_eq!(count(vec![vec![i64::MAX, 2], vec![2]]), None);
 }
 
 #[test]
