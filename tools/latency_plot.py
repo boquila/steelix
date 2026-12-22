@@ -13,10 +13,37 @@ def best_ort_rate(pair):
     return max(row["samples_per_second"] for key, row in pair.items() if key != "steelix")
 
 
-def legend_labels(windows):
+def bar_keys(api, baseline, windows):
+    """Use one key per measured runtime and backend, even in a shared legend."""
+    def label(name):
+        return name.replace(" (Vulkan HAL)", "/Vulkan").replace(" (Vulkan)", "/Vulkan")
+
+    graphics = {
+        "steelix": (f"Steelix {label(api)}", COLORS["steelix"]),
+        "ort": (f"ONNX Runtime {label(baseline)}", COLORS["ort"]),
+    }
     if windows:
-        return {"steelix": "Steelix", "ort": "ORT · CPU or WebGPU/Vulkan", "windows": "ORT · WebGPU/D3D12"}
-    return {"steelix": "Steelix", "ort": "ONNX Runtime"}
+        graphics["windows"] = ("ONNX Runtime WebGPU/D3D12", COLORS["windows"])
+    return {
+        "CPU": {
+            "steelix": ("Steelix CPU", "#17AD60"),
+            "ort": ("ONNX Runtime CPU", "#516D89"),
+        },
+        "GPU": graphics,
+    }
+
+
+def panel_key(ax, entries, bottom):
+    from matplotlib.patches import Patch
+
+    ax.legend(
+        handles=[Patch(color=color, label=label) for label, color in entries.values()],
+        loc="lower left",
+        bbox_to_anchor=(ax.get_position().x0, bottom),
+        bbox_transform=ax.figure.transFigure,
+        borderpad=0, borderaxespad=0, frameon=False, handlelength=1.3,
+        labelspacing=.35, handletextpad=.55, fontsize=10.1, labelcolor=INK,
+    )
 
 
 def geometry(count):
@@ -77,15 +104,14 @@ def paired(results, models, path, *, throughput, study=None, aggregate=False):
 
     api, baseline, fallback = gpu_backends(results, models)
     windows = has_windows(results)
-    names = legend_labels(windows)
-    legend = [Patch(color=COLORS[k], label=v) for k, v in names.items()]
+    keys = bar_keys(api, baseline, windows)
     if throughput:
         title = "Steelix vs ONNX Runtime"
         subtitle = "Median inputs per second   ↑   Higher is better    ·    Each item counts once. Lines show trial ranges. Gain is relative to ONNX Runtime."
         if windows:
-            subtitle = "Inputs per second   ↑   Higher is better    ·    Lines show trial ranges. Gain compares Steelix with the faster ONNX Runtime (ORT) result in each row."
+            subtitle = "Inputs per second   ↑   Higher is better    ·    Lines show trial ranges. Gain compares Steelix with the faster ONNX Runtime result in each row."
         headings = ("Median", "Range", "Gain")
-        columns = (1.32, 1.97, 2.37)
+        columns = (1.43, 1.97, 2.37)
         if study:
             title = f"{title}   ·   {study}"
             subtitle = "Inputs per second   ↑   Higher is better    ·    Each model and backend has its own scale. Time is the median per batch. Gain compares throughput."
@@ -104,30 +130,24 @@ def paired(results, models, path, *, throughput, study=None, aggregate=False):
             if aggregate:
                 subtitle = "Milliseconds after warm-up   ↓   Lower is better    ·    Geometric means of per-model times. Each group and backend has its own scale."
         headings = ("Mean", "Median", "p95", "p99")
-        columns = (1.34, 1.69, 2.03, 2.37)
-        legend.extend(
-            [Patch(color=P95, label="To p95"), Patch(color=P99, label="To p99")]
-        )
+        columns = (1.4, 1.73, 2.05, 2.37)
         note = "Includes transfers between host and device."
     rows = sum(device == "CPU" for _, groups in results for device, _, _ in groups)
     # Keep one continuous chart, with the key and units near each set of models.
     breaks = set(range(5, len(results), 5)) if study and not aggregate else set()
-    height = 2.85 + (.87 if windows else .62) * (rows + len(breaks))
+    top = 2.02 if windows else 1.83
+    height = top + 1.02 + (.87 if windows else .62) * (rows + len(breaks))
     fig, axes = plt.subplots(1, 2, figsize=(14.8, height))
     fig.subplots_adjust(
-        left=0.22, right=0.783, top=1 - 1.83 / height, bottom=1 / height, wspace=1.6
+        left=0.22, right=0.783, top=1 - top / height, bottom=1 / height, wspace=1.6
     )
     fig.text(0.012, 1 - 0.5 / height, title, size=19, weight="bold", color=INK)
-    fig.legend(
-        handles=legend,
-        loc="upper right",
-        bbox_to_anchor=(0.995, 1 - 0.2 / height),
-        frameon=False,
-        ncol=len(legend),
-        fontsize=11,
-        columnspacing=1.4,
-        handlelength=1.4,
-    )
+    if not throughput:
+        fig.legend(
+            handles=[Patch(color=P95, label="To p95"), Patch(color=P99, label="To p99")],
+            loc="upper right", bbox_to_anchor=(0.995, 1 - 0.2 / height),
+            frameon=False, ncol=2, fontsize=11, handlelength=1.4,
+        )
     fig.text(0.012, 1 - 0.95 / height, subtitle, color=MUTED, size=11)
     for ax, device in zip(axes, ("CPU", "GPU"), strict=True):
         ax.set_axisbelow(True)
@@ -138,15 +158,12 @@ def paired(results, models, path, *, throughput, study=None, aggregate=False):
         ax.grid(axis="x", color="#e2e8eb", lw=0.8)
         if study:
             ax.set_xticks([.25, .5, .75, 1], [])
-        heading = "CPU"
-        if device == "GPU":
-            heading = ("Steelix WGPU/Vulkan\nvs ORT WebGPU" if windows else f"{api}\nvs {baseline}")
-            heading += "*" if fallback else ""
-        ax.set_title(heading, loc="left", weight="bold", size=12, pad=12, color=INK)
+        names = keys[device]
+        panel_key(ax, names, 1 - (top - .12) / height)
         for x, name in zip(columns, headings, strict=True):
             ax.text(
                 x,
-                1 + .21 / (height - 2.83),
+                1 + .28 / (height - top - 1),
                 name,
                 transform=ax.transAxes,
                 ha="right",
@@ -160,16 +177,15 @@ def paired(results, models, path, *, throughput, study=None, aggregate=False):
             if index in breaks:
                 ax.axhspan(pos - .5, pos + .5, xmin=-1.34 if ax is axes[0] else 0,
                            xmax=2.6 if ax is axes[0] else 2.4, color="#f0f5f7", clip_on=False, zorder=2)
-                if ax is axes[0]:
-                    coord = blended_transform_factory(fig.transFigure, ax.transData)
-                    for patch, dy in zip(legend[:2], (-.19, .19), strict=True):
-                        ax.plot(.018, pos + dy, "s", ms=9, color=patch.get_facecolor(),
-                                transform=coord, clip_on=False, zorder=3)
-                        ax.text(.032, pos + dy, patch.get_label(), transform=coord,
-                                va="center", color=INK, size=10)
-                for x, name in [(0, heading), *zip(columns, headings, strict=True)]:
+                offsets, _ = geometry(len(names))
+                for (name, color), dy in zip(names.values(), offsets, strict=True):
+                    ax.plot(.03, pos + dy, "s", ms=8, color=color,
+                            transform=ax.get_yaxis_transform(), clip_on=False, zorder=3)
+                    ax.text(.092, pos + dy, name, transform=ax.get_yaxis_transform(),
+                            va="center", color=INK, size=9.7)
+                for x, name in zip(columns, headings, strict=True):
                     ax.text(x, pos, name, transform=ax.get_yaxis_transform(), va="center",
-                            ha="right" if x else "left", weight="bold", size=10, color=INK)
+                            ha="right", weight="bold", size=10, color=INK)
                 pos += 1
             selected = [g for g in groups if g[0] == device]
             scale = 1
@@ -226,7 +242,7 @@ def paired(results, models, path, *, throughput, study=None, aggregate=False):
                 for runtime, offset in zip(order, offsets, strict=True):
                     y = pos + offset
                     row = pair[runtime]
-                    color = COLORS[runtime]
+                    color = names[runtime][1]
                     if throughput:
                         rate = row["samples_per_second"]
                         ax.barh(y, rate / scale, height=width, color=color)
@@ -285,7 +301,7 @@ def paired(results, models, path, *, throughput, study=None, aggregate=False):
     if windows:
         note += "   ·   D3D12 = Direct3D 12 (Windows package)"
     if fallback:
-        note += f"\n* {fallback}"
+        note += f"\n{fallback}"
     fig.text(0.012, 0.15 / height, note, color=MUTED, size=10.5)
     # Long catalogs stay searchable and sharp at any zoom.
     svg = str(path).endswith(".svg")

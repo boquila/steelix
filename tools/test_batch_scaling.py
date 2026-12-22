@@ -30,7 +30,8 @@ class BatchScalingTests(unittest.TestCase):
         with patch.object(Figure, "savefig", autospec=True) as save:
             hub_chart(records, (2, 4, 8), "WGPU (Vulkan)", None)
         fig = save.call_args.args[0]
-        self.assertIn("WGPU (Vulkan) vs WebGPU", [t.get_text() for t in fig.texts])
+        self.assertEqual([t.get_text() for t in fig.axes[3].get_legend().get_texts()],
+                         ["Steelix WGPU/Vulkan", "ONNX Runtime WebGPU"])
         for ax, device, batch in zip(
             fig.axes, ["cpu"] * 3 + ["wgpu"] * 3, (2, 4, 8) * 2, strict=True
         ):
@@ -55,7 +56,8 @@ class BatchScalingTests(unittest.TestCase):
         with patch.object(Figure, "savefig", autospec=True) as save:
             suite_chart([(model, pairs)], {"detect": ("Detection", "")}, "WGPU (Vulkan HAL)", None)
         fig = save.call_args.args[0]
-        self.assertIn("WebGPU (Vulkan)", fig.axes[1].get_title(loc="left"))
+        self.assertEqual([t.get_text() for t in fig.axes[1].get_legend().get_texts()],
+                         ["Steelix WGPU/Vulkan", "ONNX Runtime WebGPU/Vulkan"])
         # Leave room for complete tick labels even at close to 8× the rate.
         for ax in fig.axes:
             visible = [v for v in ax.get_xticks() if 0 <= v <= ax.get_xlim()[1]]
@@ -89,15 +91,11 @@ class BatchScalingTests(unittest.TestCase):
         )
         self.assertEqual(cpu.get_xlim(), wgpu.get_xlim())
         self.assertEqual(cpu.get_xlim()[0], 0)
-        self.assertEqual(cpu.get_title(loc="left"), "CPU")
-        if "windows_webgpu" in models[0]:
-            self.assertIn("Steelix WGPU/Vulkan", wgpu.get_title(loc="left"))
-            legend = " ".join(t.get_text() for t in fig.legends[0].get_texts())
-            self.assertIn("WebGPU/Vulkan", legend)
-            self.assertIn("WebGPU/D3D12", legend)
-        else:
-            self.assertIn(api, wgpu.get_title(loc="left"))
-        self.assertIn("WebGPU", wgpu.get_title(loc="left"))
+        self.assertEqual([t.get_text() for t in cpu.get_legend().get_texts()],
+                         ["Steelix CPU", "ONNX Runtime CPU"])
+        self.assertEqual([t.get_text() for t in wgpu.get_legend().get_texts()], [
+            "Steelix WGPU/Vulkan", "ONNX Runtime WebGPU/Vulkan", "ONNX Runtime WebGPU/D3D12",
+        ])
         self.assertEqual(
             [
                 " ".join(t.get_text().split())

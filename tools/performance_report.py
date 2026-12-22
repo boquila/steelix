@@ -263,9 +263,8 @@ def chart(
     from matplotlib.ticker import MaxNLocator
     from matplotlib.transforms import blended_transform_factory
 
-    ink, muted, colors = latency_plot.INK, latency_plot.MUTED, latency_plot.COLORS
+    ink, muted = latency_plot.INK, latency_plot.MUTED
     windows = latency_plot.has_windows(results)
-    legends = latency_plot.legend_labels(windows)
     if windows:
         runtimes = (*runtimes, "windows")
     # One common zero is easier to read than a column of identical labels.
@@ -285,14 +284,15 @@ def chart(
     columns = [c for c in columns if c not in zeros]
     count = sum(len(groups) for _, groups in results)
     api, baseline, fallback = latency_plot.gpu_backends(results, models)
+    keys = latency_plot.bar_keys(api, baseline, windows)
     bottom = 1.03 if fallback else 0.83
-    height = 1.62 + bottom + count * (0.14 + 0.2 * len(runtimes))
+    height = 1.99 + bottom + count * (0.14 + 0.2 * len(runtimes))
     fig, grid = plt.subplots(1, len(columns), figsize=(14.8, height), squeeze=False)
     axes = grid[0]
     fig.subplots_adjust(
         left=0.277,
         right=0.985,
-        top=1 - 1.48 / height,
+        top=1 - 1.85 / height,
         bottom=bottom / height,
         wspace=0.16,
     )
@@ -300,16 +300,13 @@ def chart(
         0.014, 1 - 0.10 / height, title, size=18, weight="bold", va="top", color=ink
     )
     fig.text(0.014, 1 - 0.54 / height, caption, size=11, va="top", color=muted)
+    legend = [Patch(color=color, label=label) for panel in keys.values()
+              for rt, (label, color) in panel.items() if rt in runtimes]
     fig.legend(
-        handles=[Patch(color=colors[k], label=legends[k]) for k in runtimes],
-        loc="upper right",
-        ncol=len(runtimes),
-        frameon=False,
-        bbox_to_anchor=(0.995, 1),
-        fontsize=11,
+        handles=legend, loc="upper left", ncol=len(legend),
+        frameon=False, borderpad=0, borderaxespad=0, handlelength=1.3,
+        bbox_to_anchor=(.014, 1 - .97 / height), fontsize=10.4,
     )
-    both = "steelix" in runtimes
-    gpu_label = "WGPU*" if both else "WebGPU*"
     for ax, (field, heading, fmt) in zip(axes, columns, strict=True):
         ax.set_title(heading, loc="left", weight="bold", size=12, pad=10, color=ink)
         if field == "median_ms":
@@ -346,7 +343,7 @@ def chart(
                     ax.text(
                         0.264,
                         pos,
-                        f"{'CPU' if backend == 'CPU' else gpu_label}   ·   B{batch}",
+                        f"{'CPU' if backend == 'CPU' else 'Graphics'}   ·   B{batch}",
                         ha="right",
                         va="center",
                         transform=blended_transform_factory(
@@ -369,7 +366,7 @@ def chart(
                             y,
                             value,
                             height=width,
-                            color=colors[runtime],
+                            color=keys[backend][runtime][1],
                         )
                         largest = max(largest, value)
                     ax.annotate(
@@ -394,14 +391,11 @@ def chart(
         limit = max(ax.get_xlim()[1] for ax in axes[:2])
         for ax in axes[:2]:
             ax.set_xlim(0, limit)
-    if windows:
-        baseline = "WebGPU/Vulkan and WebGPU/D3D12"
-        api = "WGPU/Vulkan"
-    provider = (f"Steelix {api} vs " if both else "") + f"ONNX Runtime {baseline}"
     fig.text(
         0.014,
         0.10 / height,
-        f"B = batch size    ·    * {provider}"
+        "B = batch size"
+        + ("    ·    D3D12 = Direct3D 12 (Windows package)" if windows else "")
         + "".join(f"    ·    0 {label.lower()} in every case" for _, label, _ in zeros)
         + (f"\n{fallback}" if fallback else ""),
         size=10.5,

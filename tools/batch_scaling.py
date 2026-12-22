@@ -109,7 +109,6 @@ def hub_chart(records, batches, api, path, *, label=str):
 
 def _chart(groups, api, path, *, graphics=None, embeddings=False):
     from matplotlib import pyplot as plt
-    from matplotlib.patches import Patch
     from matplotlib.ticker import MaxNLocator, StrMethodFormatter
 
     # The long study uses one column per batch. The detailed comparison
@@ -123,8 +122,9 @@ def _chart(groups, api, path, *, graphics=None, embeddings=False):
     ]
     ink, muted = "#172633", "#435568"
     windows = any(r.windows is not None for rows in groups.values() for r in rows)
-    names = latency_plot.legend_labels(windows)
-    top = 1.77 if study else 1.42
+    baseline = f"WebGPU ({graphics})" if graphics else "WebGPU"
+    keys = latency_plot.bar_keys(api, baseline, windows)
+    top = 1.98 if study else 1.75 if windows else 1.53
     height = top + 0.88 + count * (0.5 if study else .86 if windows else .65)
     fig, axes = plt.subplots(
         1, len(columns), figsize=(16 if study or windows else 13, height), sharex=True
@@ -155,35 +155,13 @@ def _chart(groups, api, path, *, graphics=None, embeddings=False):
         va="top",
         color=muted,
     )
-    fig.legend(
-        handles=[
-            Patch(color=latency_plot.COLORS[k], label=t)
-            for k, t in names.items()
-        ],
-        loc="upper right",
-        bbox_to_anchor=(0.995, 1),
-        ncol=len(names),
-        frameon=False,
-        fontsize=11,
-    )
     largest = 1
     for ax, (device, batch, rows) in zip(axes, columns, strict=True):
-        baseline = f"WebGPU ({graphics})" if graphics else "WebGPU"
-        heading = "CPU" if device == "cpu" else f"{api} vs {baseline}"
-        if windows and device == "wgpu":
-            heading = "Steelix WGPU/Vulkan vs ONNX Runtime WebGPU"
+        names = keys["CPU" if device == "cpu" else "GPU"]
+        if ax in (axes[0], axes[len(groups)]):
+            latency_plot.panel_key(ax, names, 1 - (top - (.55 if study else .14)) / height)
         if study:
-            if ax in (axes[0], axes[len(groups)]):
-                fig.text(
-                    ax.get_position().x0,
-                    1 - 1.13 / height,
-                    heading,
-                    size=13,
-                    weight="bold",
-                    color=ink,
-                )
-            heading = f"Batch {batch}"
-        ax.set_title(heading, loc="left", weight="bold", size=13, pad=10, color=ink)
+            ax.set_title(f"Batch {batch}", loc="left", weight="bold", size=13, pad=10, color=ink)
         ax.spines[:].set_visible(False)
         ax.set_axisbelow(True)
         ax.set_ylim(len(rows) - 0.5, -0.5)
@@ -219,7 +197,7 @@ def _chart(groups, api, path, *, graphics=None, embeddings=False):
                     ax.text(0.02, y, "Unavailable", size=9, va="center", color=muted)
                     continue
                 largest = max(largest, value)
-                ax.barh(y, value, height=width, color=latency_plot.COLORS[rt])
+                ax.barh(y, value, height=width, color=names[rt][1])
                 suffix = " ‡" if device == "wgpu" and rt != "steelix" and row.hybrid else ""
                 if device in (row.sequential if rt == "steelix" else row.baseline_sequential):
                     suffix += " †"

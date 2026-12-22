@@ -59,24 +59,18 @@ class LatencyPlotTests(unittest.TestCase):
                 [t.get_text() for t in ax.texts if re.fullmatch(r"\d+\.\d{2}", t.get_text())],
                 labels,
             )
-        backend = next(
-            pair["steelix"]["backend"]
-            for device, _, pair in results[0][1]
-            if device == "GPU"
-        )
-        heading = fig.axes[1].get_title(loc="left")
-        api = models[0]["host"].get("ort_webgpu")
-        provider = f"WebGPU ({api})" if api else "WebGPU"
-        if "windows_webgpu" in models[0]:
-            self.assertIn("Steelix WGPU/Vulkan", heading)
-            self.assertIn("ORT WebGPU", heading)
-            legend = " ".join(t.get_text() for t in fig.legends[0].get_texts())
-            self.assertIn("WebGPU/Vulkan", legend)
-            self.assertIn("WebGPU/D3D12", legend)
-            provider = "WebGPU (Vulkan and D3D12)"
-        else:
-            self.assertIn(backend, heading)
-            self.assertIn(provider, heading)
+        cpu, graphics = [ax.get_legend() for ax in fig.axes]
+        self.assertEqual([t.get_text() for t in cpu.get_texts()], ["Steelix CPU", "ONNX Runtime CPU"])
+        self.assertEqual([t.get_text() for t in graphics.get_texts()], [
+            "Steelix WGPU/Vulkan", "ONNX Runtime WebGPU/Vulkan", "ONNX Runtime WebGPU/D3D12",
+        ])
+        colors = set()
+        for ax, key in zip(fig.axes, (cpu, graphics), strict=True):
+            for i, swatch in enumerate(key.get_patches()):
+                self.assertEqual(swatch.get_facecolor(), ax.patches[3 * i].get_facecolor())
+                colors.add(swatch.get_facecolor())
+        self.assertEqual(len(colors), 5)
+        provider = "WebGPU (Vulkan and D3D12)"
         notes = [t.get_text() for t in fig.texts if f"{provider} + CPU" in t.get_text()]
         for model in models:
             allowed = any(t["cpu_fallback_allowed"] for t in model["trials"])
