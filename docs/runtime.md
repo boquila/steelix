@@ -90,11 +90,11 @@ let session = steelix::Session::builder()
 | Set other dimensions | Call `.with_input_shape([2, 3, 512, 512])` for HerdNet or `.with_input_shape([2, 1, 224, 469])` for AudioBirds. |
 | Use a fixed batch-1 graph | Only enable batch specialization for independent samples with a leading batch dimension. Verify new exports against single-sample runs. |
 | Read outputs | `try_extract_tensor::<T>()` preserves the declared ONNX type. `as_slice()` exposes the underlying FP32 values. |
-| Compare models | [36-model ONNX case study](hub.md) |
+| Compare batching | [BoquilaHub](hub.md) · [Ultralytics](ultralytics.md) |
 
 ## ONNX operators
 
-Support covers the forms used by the [tested ONNX graphs](hub-results.json). Other combinations of attributes and types may be unsupported.
+These operators cover the ONNX graphs in the [BoquilaHub](hub.md) and [Ultralytics](ultralytics.md) case studies. Other combinations of attributes and types may be unsupported.
 
 | Operators | Limits |
 | --- | --- |
@@ -148,4 +148,5 @@ python tools/compare.py yolo11n-seg.onnx --image photo.jpg
 | Include WGPU tests | `cargo test --release -- --include-ignored` |
 | Compare CPU only | `--backend cpu` |
 | Use seeded random pixels | Omit `--image` |
-| Refresh the full comparison | [Prepare the models](performance-comparison.md#reproduce) and run `python tools/benchmark_performance.py` |
+| Check one change | `python tools/quick.py yolo26n-seg --batch 1` checks both Steelix backends against ONNX Runtime CPU. |
+| Publish the README plot | [Prepare the models](performance-comparison.md#reproduce) and run the [final Windows comparison](../tools/ultralytics/README.md#match-the-graphics-api) with `--windows-control`. |

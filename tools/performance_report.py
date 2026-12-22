@@ -450,7 +450,7 @@ def accuracy_rows(results):
 def plots(results, assets):
     chart(
         results,
-        [("ram", "System RAM · MiB", ".1f"), ("vram", "Video memory · MiB", ".1f")],
+        [("ram", "System RAM · MiB", ".1f"), ("vram", "Highest sampled VRAM · MiB", ".1f")],
         "Peak memory  ↓  Lower is better",
         "Includes startup    ·    A dash means unavailable or inapplicable",
         assets / "performance-memory.png",
@@ -545,8 +545,6 @@ def document(results):
     api, baseline, fallback = latency_plot.gpu_backends(results, MODELS)
     vulkan = host.get("ort_webgpu") == "Vulkan"
     dawn = " --dawn-vulkan target/ultralytics/dawn/build/webgpu_dawn.dll" if vulkan else ""
-    if latency_plot.has_windows(results):
-        dawn += " --windows-control"
     replay = (
         " Steelix WGPU replays recorded Vulkan commands."
         if api == "WGPU (Vulkan HAL)"
@@ -621,10 +619,20 @@ def document(results):
         graphics = (
             "**CPU** compares eight threads on each runtime. **Graphics** compares Steelix WGPU/Vulkan "
             "with ONNX Runtime WebGPU on Direct3D 12 (Windows package) and Vulkan. "
-            "**Gain** uses the faster ONNX Runtime bar for each model and batch."
+            "**Gain** uses the faster ONNX Runtime bar for each model and batch. "
+            "Batch scaling scores each WebGPU path separately."
             "\n\nBoth WebGPU paths use [Dawn](../tools/ultralytics/README.md#match-the-graphics-api). "
             f"{fallback}"
         )
+    splits = ""
+    if windows:
+        dino = next(item for item, _ in results if item["model"] == "dinov3-vits16")
+        gpu = [c for c in checks(dino) if c["runtime"] == "ort" and c["backend"] == "wgpu"]
+        if gpu and all(c.get("cpu_ops", {}).get("SplitToSequence") for c in gpu):
+            splits = (
+                " Both ONNX Runtime WebGPU paths move data to the CPU for `SplitToSequence`. "
+                "Steelix [resolves these splits at import](../src/import/ops.rs)."
+            )
     return f"""# Switching from ONNX Runtime to Steelix
 
 **Steelix had higher median throughput in {wins}/{len(comparisons)} comparisons.** {accuracy}{note}
@@ -653,7 +661,7 @@ Both runtimes used the same files, inputs and PC. Throughput counts each image, 
 
 ## Memory
 
-![Peak system RAM and video memory in MiB](assets/performance-memory.png)
+![Peak system RAM and highest sampled VRAM in MiB](assets/performance-memory.png)
 
 ## All metrics
 
@@ -693,7 +701,7 @@ Both runtimes used the same files, inputs and PC. Throughput counts each image, 
 | Batch setup | Steelix fixes input dimensions at load time. ONNX Runtime uses the original dynamic dimensions for SpeciesNet, DINOv3, Perch and EmbeddingGemma. |
 | YOLO26n-seg | 640 × 640 RGB. Dense detections and mask prototypes, before ranking. Batches 4 and 8 use temporary copies with updated batch dimensions, reshape and resize constants.{export_check} |
 | SpeciesNet v4.0.0a | 480 × 480 RGB, channels last. We check all 2,498 scores and the top class per image. |
-| DINOv3 ViT-S/16 | 224 × 224 RGB, ImageNet normalization. Produces 384 numbers describing each image. |
+| DINOv3 ViT-S/16 | 224 × 224 RGB, ImageNet normalization. Produces 384 numbers describing each image.{splits} |
 | Perch v2 | Five-second mono clips at 32 kHz. Three from `bird.mp3`, four from `audio.mp3` and one from `combined.mp3`. |
 | EmbeddingGemma 300M | Eight [passages](../tools/passages.json) for text search. The tokenizer pads each passage to 128 tokens before timing. Steelix can reuse work for identical rows, including padding. Steelix reads selected embedding rows on the CPU, including for WGPU. We check all 768 numbers per token (`last_hidden_state`) and per passage (`sentence_embedding`). |
 | Images | `img.jpg`, then `embed/2.jpg`, `embed/3.jpg`, `embed/4.jpg` for batch 4. Batch 8 adds horizontal flips of those four. |
@@ -727,12 +735,12 @@ Both runtimes used the same files, inputs and PC. Throughput counts each image, 
 python -m pip install numpy onnx==1.22.0 onnxruntime==1.27.0 pillow matplotlib tokenizers==0.23.3 torch==2.12.1 ultralytics==8.4.90 onnxslim==0.1.94
 python tools/study.py --suite
 yolo export model=target/suite/yolo26n-seg.pt format=onnx opset=19 imgsz=640 device=cpu batch=1 simplify=True end2end=False
-{"python tools/ultralytics/dawn.py" + chr(10) if vulkan else ""}python tools/benchmark_performance.py{dawn}
+{"python tools/ultralytics/dawn.py" + chr(10) if vulkan else ""}python tools/benchmark_performance.py{dawn}{" --windows-control" if windows else ""}
 ```
 
 | Check | Command |
 | --- | --- |
-{("| Final Windows comparison | Add `--windows-control` to the Vulkan command. Each WebGPU path gets separate output, timing, memory and allocation checks. |" + chr(10)) if windows else ""}| Try one change locally | `python tools/quick.py SpeciesNetv4.0.0a --batch 1` uses an isolated incremental build. It checks outputs against ONNX Runtime CPU and leaves this report untouched. |
+{("| Compare on Vulkan while developing | Omit `--windows-control`. The local plots go to `target/benchmark/report/`. Only the final run needs both WebGPU paths. |" + chr(10)) if windows else ""}| Try one change locally | `python tools/quick.py SpeciesNetv4.0.0a --batch 1` uses an isolated incremental build. It checks outputs against ONNX Runtime CPU and leaves this report untouched. |
 | Check outputs only | `python tools/benchmark_performance.py --probe{dawn}` |
 | Redraw with Matplotlib | `python tools/benchmark_performance.py --render docs/performance-comparison.json` |
 | Audit comparisons | `python tools/performance_gate.py` flags losses, nonzero ties and missing measurements. It reports zero allocation ties and verified low-score detector differences separately. |
