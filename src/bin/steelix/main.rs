@@ -23,7 +23,7 @@ mod tests;
 const HELP: &str = "\
 Steelix | Inspect ONNX models without running them
 
-  steelix summary MODEL.onnx [--json] [--full]
+  steelix summary MODEL.onnx [--full]
   steelix weights MODEL.onnx          Print only the number of stored values
   steelix plot MODEL.onnx [--focus NAME] [-o graph.dot]
 
@@ -31,8 +31,7 @@ Steelix | Inspect ONNX models without running them
     Load a trusted model and its weights on CPU without running inference.
 
   -m, --model-path PATH   Alternative to the positional model path
-      --json              Write a structured summary for scripts
-      --full              Show all files and metadata. JSON adds nodes, settings and weights
+      --full              Show all declared weight files and unabridged metadata
       --batch N           Set the batch size when loading
       --shape NAME=DIMS   Resolve one input, e.g. --shape images=1,3,224,224
       --focus NAME        Plot a tensor's producer and consumers or a named node
@@ -67,7 +66,6 @@ fn main() -> Result<()> {
     let mut input = None;
     let mut output = None;
     let mut full = false;
-    let mut json = false;
     let mut focus = None;
     let mut check = check::Options::default();
     while let Some(arg) = args.next() {
@@ -75,10 +73,6 @@ fn main() -> Result<()> {
             Some("-h" | "--help") => return writeln!(io::stdout(), "{HELP}").map_err(Into::into),
             Some("--full") if matches!(command, Command::Summary) => {
                 full = true;
-                continue;
-            }
-            Some("--json") if matches!(command, Command::Summary) => {
-                json = true;
                 continue;
             }
             Some(flag @ ("--batch" | "--shape")) if matches!(command, Command::Check) => {
@@ -141,10 +135,6 @@ fn main() -> Result<()> {
     };
     let mut out = BufWriter::new(writer);
     match command {
-        Command::Summary if json => {
-            let report = summary::report(&model, graph, file.metadata()?.len(), full);
-            writeln!(out, "{report}")?;
-        }
         Command::Summary => summary::write(&mut out, &model, graph, file.metadata()?.len(), full)?,
         Command::Weights => {
             let count = graph

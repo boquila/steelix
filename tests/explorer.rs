@@ -80,37 +80,29 @@ fn check_loads_a_session_with_resolved_shapes() {
 }
 
 #[test]
-fn json_summary_lists_names_usable_by_focus() {
-    let report = |extra: &[&str]| {
-        let output = cli()
-            .args(["summary", LINEAR, "--json"])
-            .args(extra)
-            .output()
-            .unwrap();
-        assert!(output.status.success(), "{output:?}");
-        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()
-    };
-    let summary = report(&[]);
-    assert_eq!(summary["schema_version"], 1);
-    assert_eq!(summary["inputs"][0]["shape"], serde_json::json!([1, 2]));
-    assert_eq!(summary["stored_values"], 9);
-    assert_eq!(summary["initializer_bytes"], 36);
-    assert_eq!(summary["largest_initializers"][0]["bytes"], 24);
-    assert!(summary.get("nodes").is_none());
-    assert!(summary.get("initializers").is_none());
-    let full = report(&["--full"]);
-    assert_eq!(
-        full["nodes"][0]["inputs"],
-        serde_json::json!(["x", "W", "b"])
-    );
-    let weight = full["initializers"][0]["name"].as_str().unwrap();
+fn summary_lists_weights_usable_by_focus() {
+    let output = cli().args(["summary", LINEAR, "--full"]).output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(text.contains("x  float32 [1, 2]"));
+    assert!(text.contains("Stored values     9"));
+    assert!(text.contains("Initializer data  36 bytes"));
+    assert!(text.contains("24 bytes  W  float32 [2, 3]"));
     let output = cli()
-        .args(["plot", LINEAR, "--focus", weight])
+        .args(["plot", LINEAR, "--focus", "W"])
         .output()
         .unwrap();
     assert!(output.status.success(), "{output:?}");
     let dot = String::from_utf8(output.stdout).unwrap();
     assert!(dot.contains("Gemm") && dot.contains(r"Weight W\nfloat32 [2, 3]"));
+}
+
+#[test]
+fn unsupported_summary_format_fails_without_writing_text() {
+    let output = cli().args(["summary", LINEAR, "--json"]).output().unwrap();
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("unknown option"));
 }
 
 #[test]

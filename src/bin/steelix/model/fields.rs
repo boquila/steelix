@@ -5,7 +5,6 @@ use prost::{
     bytes::{Buf, BufMut, buf::Take},
     encoding::{DecodeContext, WireType, skip_field},
 };
-use serde_json::Value;
 
 fn payload<B: Buf>(buf: &mut B) -> Result<Take<&mut B>, DecodeError> {
     let len = prost::decode_length_delimiter(&mut *buf)?;
@@ -111,33 +110,21 @@ pub struct Attribute {
 }
 
 impl Attribute {
-    pub fn name(&self) -> &str {
-        &self.data.name
-    }
-
-    pub fn value(&self) -> Option<Value> {
+    pub fn label(&self) -> Option<String> {
         if self.oversized {
             return None;
         }
-        let float = |x: f32| match x {
-            _ if x.is_nan() => Value::from("NaN"),
-            f32::INFINITY => Value::from("Infinity"),
-            f32::NEG_INFINITY => Value::from("-Infinity"),
-            _ => Value::from(x),
-        };
         let d = &self.data;
-        match d.kind {
-            0 | 1 if d.float.is_some() => d.float.map(float),
-            0 | 2 if d.int.is_some() => d.int.map(Value::from),
-            0 | 3 if d.text.is_some() => std::str::from_utf8(d.text.as_deref()?)
-                .ok()
-                .map(Value::from),
-            0 | 6 if d.kind == 6 || !d.floats.is_empty() => {
-                Some(d.floats.iter().copied().map(float).collect())
-            }
-            0 | 7 if d.kind == 7 || !d.ints.is_empty() => Some(Value::from(&d.ints[..])),
-            _ => None,
-        }
+        let line = |value: &dyn std::fmt::Debug| format!("\n{}={value:?}", d.name);
+        let label = match d.kind {
+            0 | 1 if d.float.is_some() => line(&d.float?),
+            0 | 2 if d.int.is_some() => line(&d.int?),
+            0 | 3 if d.text.is_some() => line(&std::str::from_utf8(d.text.as_deref()?).ok()?),
+            0 | 6 if d.kind == 6 || !d.floats.is_empty() => line(&d.floats),
+            0 | 7 if d.kind == 7 || !d.ints.is_empty() => line(&d.ints),
+            _ => return None,
+        };
+        (label.len() <= 64).then_some(label)
     }
 
     fn full(&self) -> bool {

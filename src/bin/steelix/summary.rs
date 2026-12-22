@@ -4,8 +4,6 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     io::{self, Write},
 };
-mod json;
-pub use json::report;
 
 struct Stats<'a> {
     operators: Vec<(&'a Node, usize)>,
