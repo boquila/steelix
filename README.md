@@ -2,9 +2,9 @@
 
 <img src="docs/logo.svg" alt="Steelix" width="38%">
 
-Run ONNX models in Rust on CPU or WGPU.
+Run ONNX models in Rust on CPU or WGPU. [Inspect ONNX files from the terminal](docs/cli.md).
 
-**[Quick start](#quick-start) · [ONNX explorer](docs/cli.md) · [Performance](docs/performance-comparison.md) · [BoquilaHub](docs/hub.md) · [Ultralytics](docs/ultralytics.md) · [Operators](docs/runtime.md#onnx-operators)**
+**[Quick start](#quick-start) · [CLI downloads](docs/releases.md) · [Performance](docs/performance-comparison.md) · [BoquilaHub](docs/hub.md) · [Ultralytics](docs/ultralytics.md) · [Operators](docs/runtime.md#onnx-operators)**
 
 </div>
 

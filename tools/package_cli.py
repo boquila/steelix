@@ -35,8 +35,9 @@ def package(target, platform):
 
         if run("--version").strip() != f"steelix {version}":
             raise SystemExit("Packaged CLI version differs from Cargo.toml")
-        if "Identity" not in run("summary", Path("tests/fixtures/identity.onnx").resolve()):
-            raise SystemExit("Packaged CLI failed to identify the Identity operator")
+        model = Path("tests/fixtures/identity.onnx").resolve()
+        if "Identity" not in run("summary", model) or "digraph steelix" not in run("plot", model):
+            raise SystemExit("Packaged CLI failed to inspect the Identity model")
 
     with archive.open("rb") as file:
         digest = file_digest(file, "sha256").hexdigest()

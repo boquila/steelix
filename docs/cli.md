@@ -6,6 +6,7 @@
 
 | Goal | Command |
 | --- | --- |
+| Get a prebuilt CLI | [Windows, Linux and macOS downloads](releases.md) |
 | Build from this checkout | `cargo build --locked --release --no-default-features --bin steelix` |
 | Try the [model shown above](../tests/fixtures/identity.onnx) | `target/release/steelix summary tests/fixtures/identity.onnx` |
 | See full metadata, including long class lists | `steelix summary model.onnx --full` |
