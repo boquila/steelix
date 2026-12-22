@@ -29,11 +29,12 @@ def build():
     # Keep incremental code generation and its executables out of release results.
     subprocess.run(
         [
-            "cargo", "build", "--release", "--locked", "--bin", "steelix-bench",
+            "cargo", "build", "--release", "--locked", "--no-default-features",
+            "--bin", "steelix-bench",
             "--manifest-path", "tools/benchmark/Cargo.toml", "--target-dir", CACHE,
         ],
         cwd=study.ROOT,
-        env=dict(os.environ, CARGO_INCREMENTAL="1", ORT_SKIP_DOWNLOAD="1"),
+        env=dict(os.environ, CARGO_INCREMENTAL="1"),
         check=True,
     )
     return CACHE / "release" / ("steelix-bench.exe" if os.name == "nt" else "steelix-bench")

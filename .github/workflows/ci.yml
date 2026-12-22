@@ -81,13 +81,14 @@ jobs:
         run: cargo test --locked ${{ matrix.test_args }}
 
       # Windows also compiles the RAM and video memory counters.
-      - name: Check benchmark binaries with and without allocation counters
+      - name: Check the quick build and full benchmark binaries
         if: runner.os == 'Windows'
         shell: bash
         env:
           ORT_SKIP_DOWNLOAD: '1'
           CARGO_TARGET_DIR: ${{ github.workspace }}/target
         run: |
+          cargo clippy --locked --manifest-path tools/benchmark/Cargo.toml --no-default-features --bin steelix-bench -- -D warnings
           cargo clippy --locked --manifest-path tools/benchmark/Cargo.toml --all-targets -- -D warnings
           cargo clippy --locked --manifest-path tools/benchmark/Cargo.toml --all-targets --features allocations -- -D warnings
           cargo clippy --locked --manifest-path tools/benchmark/Cargo.toml --all-targets --features heap -- -D warnings

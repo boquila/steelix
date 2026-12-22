@@ -46,6 +46,7 @@ class QuickCheck(unittest.TestCase):
             exe = quick.build()
         command = build.call_args.args[0]
         self.assertEqual(command[command.index("--bin") + 1], "steelix-bench")
+        self.assertIn("--no-default-features", command)
         self.assertEqual(command[command.index("--target-dir") + 1], quick.CACHE)
         self.assertEqual(build.call_args.kwargs["env"]["CARGO_INCREMENTAL"], "1")
         self.assertTrue(exe.is_relative_to(quick.CACHE))
