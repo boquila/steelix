@@ -1,0 +1,57 @@
+use std::{fs, path::Path, process::Command};
+
+const MODEL: &str = "tests/fixtures/identity.onnx";
+
+fn cli() -> Command {
+    Command::new(env!("CARGO_BIN_EXE_steelix"))
+}
+
+#[test]
+fn summary_reads_a_real_onnx_file() {
+    let output = cli().args(["summary", MODEL]).output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let text = String::from_utf8(output.stdout).unwrap();
+    for field in [
+        "ai.onnx 17",
+        "Inputs (1)",
+        "x  float32 [1]",
+        "Outputs (1)",
+        "y  float32 [1]",
+        "Identity",
+    ] {
+        assert!(text.contains(field), "{text}");
+    }
+}
+
+#[test]
+fn plot_accepts_legacy_flags_and_only_creates_new_dot_files() {
+    let path =
+        Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("model-{}.dot", std::process::id()));
+    let mut command = cli();
+    command
+        .args(["plot", "--model-path", MODEL, "--output-path"])
+        .arg(&path);
+    let output = command.output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let dot = fs::read_to_string(&path).unwrap();
+    assert!(dot.contains("digraph steelix") && dot.contains(r"Input x\nfloat32 [1]"));
+    assert!(dot.contains("v0 -> n0") && dot.contains("n0 -> v1"));
+    assert!(!command.output().unwrap().status.success());
+    assert_eq!(dot, fs::read_to_string(&path).unwrap());
+    fs::remove_file(path).unwrap();
+
+    let output = cli()
+        .args(["plot", MODEL, "-o", "model.svg"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("Graphviz DOT"));
+}
+
+#[test]
+fn malformed_file_fails_before_printing_any_graph() {
+    let output = cli().args(["plot", "Cargo.toml"]).output().unwrap();
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("cannot decode"));
+}
