@@ -1,5 +1,5 @@
 [workspace]
-members = ["capi"]
+members = ["src/capi"]
 default-members = ["."]
 exclude = ["tools/benchmark", "target"]
 resolver = "3"
@@ -16,6 +16,7 @@ repository = "https://github.com/boquila/steelix"
 description = "Steelix runtime for ONNX inference on CPU and WGPU, with a command-line model explorer"
 include = [
     "/src/**",
+    "!/src/capi/**",
     "/tests/**",
     "/examples/**",
     "/docs/cli.md",

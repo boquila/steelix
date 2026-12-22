@@ -3,8 +3,10 @@ name: CI
 on:
   pull_request:
     branches: [main]
+    paths: ['src/**']
   push:
     branches: [main]
+    paths: ['src/**']
   workflow_dispatch:
 
 permissions:
@@ -84,11 +86,11 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           cargo build --locked -p steelix-c
-          flags=(-Wall -Wextra -Werror -Icapi/include -Ltarget/debug -lsteelix_c -Wl,-rpath,'$ORIGIN')
-          cc -std=c11 capi/tests/contract.c "${flags[@]}" -o target/debug/contract
+          flags=(-Wall -Wextra -Werror -Isrc/capi/include -Ltarget/debug -lsteelix_c -Wl,-rpath,'$ORIGIN')
+          cc -std=c11 src/capi/tests/contract.c "${flags[@]}" -o target/debug/contract
           target/debug/contract tests/fixtures/linear.onnx
           target/debug/contract tests/fixtures/linear.onnx wgpu
-          c++ -std=c++17 -x c++ capi/examples/infer.c "${flags[@]}" -o target/debug/example_cpp
+          c++ -std=c++17 -x c++ src/capi/examples/infer.c "${flags[@]}" -o target/debug/example_cpp
           target/debug/example_cpp tests/fixtures/linear.onnx
 
       # Windows also compiles the RAM and video memory counters.

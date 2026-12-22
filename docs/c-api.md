@@ -46,6 +46,6 @@ Zero-initialized options select CPU and the model's dimensions. A nonzero batch 
 
 ## Build from the repository
 
-Run `cargo build --locked --release -p steelix-c` for CPU and WGPU. Add `--no-default-features` for CPU only. The header is `capi/include/steelix.h`. Libraries go in `target/release`. On Windows, link `steelix_c.dll.lib` and keep `steelix_c.dll` beside your executable. The downloadable kit calls the import library `steelix_c.lib`.
+Run `cargo build --locked --release -p steelix-c` for CPU and WGPU. Add `--no-default-features` for CPU only. The header is `src/capi/include/steelix.h`. Libraries go in `target/release`. On Windows, link `steelix_c.dll.lib` and keep `steelix_c.dll` beside your executable. The downloadable kit calls the import library `steelix_c.lib`.
 
-[Source and example](https://github.com/boquila/steelix/tree/main/capi) · [Supported ONNX operations](https://github.com/boquila/steelix/blob/main/docs/runtime.md#onnx-operators) · [AGPL-3.0-only](https://github.com/boquila/steelix/blob/main/LICENSE)
+[Source and example](https://github.com/boquila/steelix/tree/main/src/capi) · [Supported ONNX operations](https://github.com/boquila/steelix/blob/main/docs/runtime.md#onnx-operators) · [AGPL-3.0-only](https://github.com/boquila/steelix/blob/main/LICENSE)
