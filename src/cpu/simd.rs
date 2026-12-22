@@ -1022,17 +1022,24 @@ pub(super) unsafe fn shared_kv(
     // SAFETY: attention supplies eight complete queries in the same batch,
     // 1..=128 keys and values of width divisible by 32, and eight output rows.
     unsafe {
-        for j in 0..tokens {
-            let mut sums = [_mm512_setzero_ps(); 8];
+        // Reuse each query vector for two keys. With an odd number of
+        // tokens the final key is its own partner, with the same result.
+        for j in (0..tokens).step_by(2) {
+            let columns = [j, (j + 1).min(tokens - 1)];
+            let mut sums = [[_mm512_setzero_ps(); 2]; 8];
             for d in (0..width).step_by(16) {
-                let key = _mm512_loadu_ps(k.as_ptr().add(j * width + d));
-                for (i, sum) in sums.iter_mut().enumerate() {
+                let keys = columns.map(|col| _mm512_loadu_ps(k.as_ptr().add(col * width + d)));
+                for (i, pair) in sums.iter_mut().enumerate() {
                     let x = _mm512_loadu_ps(q.as_ptr().add(i * width + d));
-                    *sum = _mm512_fmadd_ps(x, key, *sum);
+                    for c in 0..2 {
+                        pair[c] = _mm512_fmadd_ps(x, keys[c], pair[c]);
+                    }
                 }
             }
-            for (i, sum) in sums.into_iter().enumerate() {
-                raw[i * tokens + j] = _mm512_reduce_add_ps(sum);
+            for (i, pair) in sums.into_iter().enumerate() {
+                for c in 0..2 {
+                    raw[i * tokens + columns[c]] = _mm512_reduce_add_ps(pair[c]);
+                }
             }
         }
         for i in 0..8 {

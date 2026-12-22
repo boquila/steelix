@@ -4,6 +4,10 @@ use rayon::prelude::*;
 #[cfg(target_arch = "x86_64")]
 use crate::backend::post::Residual;
 
+// Keep about 32 KiB of contiguous output per task before splitting it.
+// Tiny jobs on short sequences cost more to schedule than to compute.
+const MIN_ELEMENTS: usize = 8192;
+
 #[inline]
 fn inverse_rms(row: &[f32], epsilon: f32) -> f32 {
     // Independent sums let the compiler vectorize across channels.
@@ -23,7 +27,7 @@ fn inverse_rms(row: &[f32], epsilon: f32) -> f32 {
 pub(super) fn rms(width: usize, epsilon: f32, x: &[f32], scale: &[f32], dst: &mut [f32]) {
     let scale = &scale[..width];
     dst.par_chunks_exact_mut(width)
-        .with_min_len((2048 / width).max(1))
+        .with_min_len((MIN_ELEMENTS / width).max(1))
         .zip(x.par_chunks_exact(width))
         .for_each(|(out, row)| {
             let inv = inverse_rms(row, epsilon);
@@ -43,7 +47,7 @@ pub(super) fn rms_residual(
 ) {
     let scale = &scale[..width];
     dst.par_chunks_exact_mut(width)
-        .with_min_len((2048 / width).max(1))
+        .with_min_len((MIN_ELEMENTS / width).max(1))
         .zip(x.par_chunks_exact(width))
         .zip(skip.par_chunks_exact(width))
         .for_each(|((out, row), skip)| {
@@ -87,7 +91,7 @@ pub(super) fn rotary(
     assert!(positions > 0 && heads > 0 && width > 0 && width.is_multiple_of(2));
     let half = width / 2;
     dst.par_chunks_exact_mut(width)
-        .with_min_len((2048 / width).max(1))
+        .with_min_len((MIN_ELEMENTS / width).max(1))
         .zip(x.par_chunks_exact(width))
         .enumerate()
         .for_each(|(i, (out, input))| {
@@ -340,23 +344,24 @@ mod tests {
 
     #[test]
     fn shared_kv_matches_portable_across_batches_and_query_tiles() {
-        let [b, t, h, w] = [2, 64, 3, 256];
-        let values = |n: usize, seed: usize| {
-            (0..n)
-                .map(|i| ((i * seed % 97) as f32 - 48.) / 64.)
-                .collect::<Vec<_>>()
-        };
-        let q = values(b * t * h * w, 7);
-        let k = values(b * t * w, 11);
-        let v = values(b * t * w, 19);
-        let bias = values(b * h * t * t, 31);
-        let inputs = [q.as_slice(), &k, &v, &bias];
-        let mut expected = vec![0.; q.len()];
-        let mut actual = vec![0.; q.len()];
-        portable([t, h, 1, w], 0.0625, inputs, &mut expected);
-        attention([b, t, h, 1, w], 0.0625, inputs, &mut actual);
-        for (a, e) in actual.iter().zip(expected) {
-            assert!((a - e).abs() < 1e-5);
+        for [b, t, h, w] in [[2, 64, 3, 256], [1, 1, 8, 32], [2, 31, 8, 64]] {
+            let values = |n: usize, seed: usize| {
+                (0..n)
+                    .map(|i| ((i * seed % 97) as f32 - 48.) / 64.)
+                    .collect::<Vec<_>>()
+            };
+            let q = values(b * t * h * w, 7);
+            let k = values(b * t * w, 11);
+            let v = values(b * t * w, 19);
+            let bias = values(b * h * t * t, 31);
+            let inputs = [q.as_slice(), &k, &v, &bias];
+            let mut expected = vec![0.; q.len()];
+            let mut actual = vec![0.; q.len()];
+            portable([t, h, 1, w], 0.0625, inputs, &mut expected);
+            attention([b, t, h, 1, w], 0.0625, inputs, &mut actual);
+            for (a, e) in actual.iter().zip(expected) {
+                assert!((a - e).abs() < 1e-5);
+            }
         }
     }
 
