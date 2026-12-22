@@ -31,17 +31,20 @@ fn summaries_handle_custom_ops_symbols_external_and_sparse_weights() {
     ]);
     graph.weights.push(Weight {
         name: "w".into(),
+        elem: 1,
         dims: vec![2, 3],
         location: 1,
-        ..Default::default()
     });
     graph.sparse.push(Sparse {
         values: Weight {
             name: "s".into(),
+            elem: 10,
             dims: vec![2],
             ..Default::default()
         },
         indices: Weight {
+            elem: 7,
+            dims: vec![2],
             location: 1,
             ..Default::default()
         },
@@ -63,6 +66,7 @@ fn summaries_handle_custom_ops_symbols_external_and_sparse_weights() {
         "Inputs (1)",
         "float16 [batch, ?]",
         "Stored values     8",
+        "Initializer data  44 bytes",
         "External tensors  2",
         "2 distinct",
         "example::Add",
@@ -74,6 +78,26 @@ fn summaries_handle_custom_ops_symbols_external_and_sparse_weights() {
     let mut bytes = vec![];
     summary::write(&mut bytes, &model, &graph, 1024, true).unwrap();
     assert!(String::from_utf8(bytes).unwrap().contains(&"α".repeat(150)));
+}
+
+#[test]
+fn initializer_size_respects_packing_and_unknowns() {
+    let size = |elem, dims| {
+        Weight {
+            elem,
+            dims,
+            ..Weight::default()
+        }
+        .bytes()
+    };
+    assert_eq!(size(1, vec![]), Some(4));
+    assert_eq!(size(21, vec![3]), Some(2));
+    assert_eq!(size(26, vec![5]), Some(2));
+    assert_eq!(size(27, vec![5]), Some(4));
+    assert_eq!(size(8, vec![4]), None);
+    assert_eq!(size(999, vec![4]), None);
+    assert_eq!(size(1, vec![-1]), None);
+    assert_eq!(size(1, vec![i64::MAX]), None);
 }
 
 #[test]

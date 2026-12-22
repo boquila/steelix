@@ -129,40 +129,60 @@ pub fn description(v: &Value) -> String {
     format!("{} {shape}", element(tensor.elem))
 }
 
+// TensorProto.DataType and the bit width in ONNX raw_data. Strings have
+// variable length. Inspection never opens external files to measure them.
+const TYPES: &[(&str, u8)] = &[
+    ("undefined", 0),
+    ("float32", 32),
+    ("uint8", 8),
+    ("int8", 8),
+    ("uint16", 16),
+    ("int16", 16),
+    ("int32", 32),
+    ("int64", 64),
+    ("string", 0),
+    ("bool", 8),
+    ("float16", 16),
+    ("float64", 64),
+    ("uint32", 32),
+    ("uint64", 64),
+    ("complex64", 64),
+    ("complex128", 128),
+    ("bfloat16", 16),
+    ("float8e4m3fn", 8),
+    ("float8e4m3fnuz", 8),
+    ("float8e5m2", 8),
+    ("float8e5m2fnuz", 8),
+    ("uint4", 4),
+    ("int4", 4),
+    ("float4e2m1", 4),
+    ("float8e8m0", 8),
+    ("uint2", 2),
+    ("int2", 2),
+    ("float6e2m3", 6),
+    ("float6e3m2", 6),
+];
+
 pub fn element(code: i32) -> String {
-    // TensorProto.DataType covers more types than the runtime can execute.
-    const NAMES: &[&str] = &[
-        "undefined",
-        "float32",
-        "uint8",
-        "int8",
-        "uint16",
-        "int16",
-        "int32",
-        "int64",
-        "string",
-        "bool",
-        "float16",
-        "float64",
-        "uint32",
-        "uint64",
-        "complex64",
-        "complex128",
-        "bfloat16",
-        "float8e4m3fn",
-        "float8e4m3fnuz",
-        "float8e5m2",
-        "float8e5m2fnuz",
-        "uint4",
-        "int4",
-        "float4e2m1",
-        "float8e8m0",
-        "uint2",
-        "int2",
-        "float6e2m3",
-        "float6e3m2",
-    ];
-    NAMES
+    TYPES
         .get(code as usize)
-        .map_or_else(|| format!("unknown({code})"), |s| s.to_string())
+        .map_or_else(|| format!("unknown({code})"), |&(name, _)| name.to_owned())
+}
+
+impl Weight {
+    pub fn count(&self) -> Option<u64> {
+        self.dims
+            .iter()
+            .try_fold(1_u64, |n, &d| n.checked_mul(d.try_into().ok()?))
+    }
+
+    pub fn bytes(&self) -> Option<u64> {
+        let &(_, width) = TYPES.get(self.elem as usize)?;
+        if width == 0 {
+            return None;
+        }
+        // A partial byte is padded separately for each initializer.
+        let bits = u128::from(self.count()?) * u128::from(width);
+        bits.div_ceil(8).try_into().ok()
+    }
 }

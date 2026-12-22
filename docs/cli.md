@@ -23,6 +23,7 @@ The last three commands assume the tools are on your PATH. Without `-o`, `plot` 
 | Opset | The version of each set of operations the model uses |
 | Operators | Bars count operations in the main graph only. A prefix like `vendor::` identifies a custom set. |
 | Initializers · stored values | Saved arrays such as weights · the number of entries they store, excluding sparse index positions |
+| Initializer data | Size of all saved arrays in [ONNX raw format](https://github.com/onnx/onnx/blob/main/onnx/onnx.proto), including external arrays and sparse indices. `?` means the size is unknown, for example with strings. Runtime RAM and VRAM use can differ. |
 | ONNX file · external tensors | Size of the graph file alone · number of initializer arrays stored separately, including sparse indices |
 
 Inspection also works with operations Steelix cannot execute. Check [runtime support](runtime.md#onnx-operators) before running inference.

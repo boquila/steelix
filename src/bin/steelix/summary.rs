@@ -14,7 +14,7 @@ pub fn write(
 ) -> io::Result<()> {
     let name = clean(&graph.name);
     writeln!(out, "Graph             {name}  (ONNX IR {})", model.ir)?;
-    writeln!(out, "ONNX file         {bytes} bytes")?;
+    writeln!(out, "ONNX file         {}", size(bytes))?;
     if !model.producer.is_empty() {
         let producer = format!("{} {}", model.producer, model.version);
         writeln!(out, "Producer          {}", clean(producer.trim()))?;
@@ -55,18 +55,14 @@ fn initializers(out: &mut impl Write, graph: &Graph) -> io::Result<()> {
         .weights
         .iter()
         .chain(graph.sparse.iter().map(|s| &s.values));
-    let external = values
+    let mut arrays = values
         .clone()
-        .chain(graph.sparse.iter().map(|s| &s.indices))
-        .filter(|t| t.location == 1)
-        .count();
-    let count = values.clone().try_fold(0_u64, |sum, t| {
-        let n = t
-            .dims
-            .iter()
-            .try_fold(1_u64, |n, &d| n.checked_mul(d.try_into().ok()?))?;
-        sum.checked_add(n)
-    });
+        .chain(graph.sparse.iter().map(|s| &s.indices));
+    let external = arrays.clone().filter(|t| t.location == 1).count();
+    let bytes = arrays.try_fold(0_u64, |sum, t| sum.checked_add(t.bytes()?));
+    let count = values
+        .clone()
+        .try_fold(0_u64, |sum, t| sum.checked_add(t.count()?));
     writeln!(
         out,
         "Initializers      {} ({} sparse)",
@@ -75,7 +71,17 @@ fn initializers(out: &mut impl Write, graph: &Graph) -> io::Result<()> {
     )?;
     let count = count.map_or_else(|| "?".into(), |n| n.to_string());
     writeln!(out, "Stored values     {count}")?;
+    let bytes = bytes.map_or_else(|| "?".into(), size);
+    writeln!(out, "Initializer data  {bytes}")?;
     writeln!(out, "External tensors  {external}")
+}
+
+fn size(bytes: u64) -> String {
+    if bytes < 1024 * 1024 {
+        format!("{bytes} bytes")
+    } else {
+        format!("{bytes} bytes ({:.1} MiB)", bytes as f64 / 1_048_576.)
+    }
 }
 
 fn operators(out: &mut impl Write, graph: &Graph) -> io::Result<()> {
