@@ -705,12 +705,32 @@ impl Replay {
                 sources[i] = Some(source);
             }
             self.pipelines.resize(sources.len(), vk::Pipeline::null());
-            self.pipelines.par_iter_mut().zip(sources).try_for_each(
-                |(handle, source)| -> Result<()> {
-                    *handle = Self::pipeline(d, layout, source.unwrap())?;
-                    Ok(())
-                },
-            )?;
+            // Driver compiler state is expensive per worker. On large pools,
+            // aim for four shaders per worker, with room for 16 in parallel.
+            let workers = sources.len().div_ceil(4).max(16);
+            let compile = |(handle, source): (&mut _, Option<_>)| -> Result<()> {
+                *handle = Self::pipeline(d, layout, source.unwrap())?;
+                Ok(())
+            };
+            if workers >= rayon::current_num_threads() {
+                self.pipelines
+                    .par_iter_mut()
+                    .zip(sources)
+                    .try_for_each(compile)?;
+            } else {
+                // A few long shaders can dominate a static partition. Hold the
+                // lock only to claim a job, never during compilation.
+                let jobs = std::sync::Mutex::new(self.pipelines.iter_mut().zip(sources));
+                (0..workers)
+                    .into_par_iter()
+                    .try_for_each(|_| -> Result<()> {
+                        loop {
+                            let job = jobs.lock().unwrap().next();
+                            let Some(job) = job else { return Ok(()) };
+                            compile(job)?;
+                        }
+                    })?;
+            }
             for ((step, (id, grid)), &wait) in commands.iter().zip(dispatches).zip(barriers) {
                 let pipeline = self.pipelines[id];
                 let group = d.allocate_descriptor_sets(
