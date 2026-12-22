@@ -835,7 +835,15 @@ class ReportTests(unittest.TestCase):
         for startup in (False, True):
             with patch.object(Figure, "savefig", autospec=True) as save:
                 overview(results, None, startup=startup)
-            axes = save.call_args.args[0].axes
+            fig = save.call_args.args[0]
+            axes = fig.axes
+            legends = fig.legends if startup else [ax.get_legend() for ax in axes]
+            entries = [p for key in legends for p in key.get_patches()]
+            self.assertEqual([p.get_label() for p in entries], [
+                "Steelix CPU", "ONNX Runtime CPU", "Steelix WGPU/Vulkan",
+                "ONNX Runtime WebGPU/Vulkan", "ONNX Runtime WebGPU/D3D12",
+            ])
+            self.assertEqual(len({p.get_facecolor() for p in entries}), 5)
             fields = (
                 ("load_ms", "load_first_ms", "median_ms")
                 if startup

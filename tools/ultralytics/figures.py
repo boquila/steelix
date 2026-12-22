@@ -10,7 +10,7 @@ else:
     from summary import TASKS, overview, scores, tasks
 
 import batch_scaling
-from latency_plot import COLORS, INK, MUTED, gpu_backends, paired
+from latency_plot import COLORS, INK, MUTED, bar_keys, gpu_backends, paired
 import performance_report
 
 METRICS = {
@@ -38,9 +38,12 @@ def counts(path, title, caption, keys, columns, rows, *, pairs=False):
     fig.subplots_adjust(left=.20, right=.985, bottom=.38/height, top=1-1.32/height)
     fig.text(.017, 1-.34/height, title, weight="bold", color=INK, fontsize=17)
     fig.text(.017, 1-.75/height, caption, fontsize=10.5, color=MUTED)
-    fig.legend(handles=[Patch(color=c, label=name) for _, name, c in columns],
-               bbox_to_anchor=(.99, 1-.03/height), loc="upper right",
-               ncol=len(columns), frameon=False, handlelength=1, columnspacing=1.1)
+    panels = bar_keys("WGPU/Vulkan", "WebGPU/Vulkan", False) if pairs else {}
+    legend = [entry for panel in panels.values() for entry in panel.values()]
+    legend += [(name, color) for k, name, color in columns if k not in panels.get("CPU", {})]
+    fig.legend(handles=[Patch(color=c, label=name) for name, c in legend],
+               bbox_to_anchor=(.99, 1-.03/height), loc="upper right", fontsize=9.4,
+               ncol=len(legend), frameon=False, handlelength=1, columnspacing=1.1)
     ax.set_xlim(0, 1)
     ax.set_ylim(len(keys)-.4, -.6)
     ax.axis("off")
@@ -49,7 +52,7 @@ def counts(path, title, caption, keys, columns, rows, *, pairs=False):
         x = section*width
         bar = (.38 if pairs else .30)*width
         col = (width - bar - .02)/len(columns)
-        ax.text(x, -.77, heading, weight="bold", color=INK, size=11)
+        ax.text(x, -.77, "Vulkan" if heading == "GPU" else heading, weight="bold", color=INK, size=11)
         for j, (field, name, _) in enumerate(columns, 1):
             ax.text(x+bar+(j-.5)*col, -.77, name, ha="center", color=INK, size=9.5, weight="bold")
         for i, (metric, label) in enumerate(keys.items()):
@@ -64,6 +67,8 @@ def counts(path, title, caption, keys, columns, rows, *, pairs=False):
                 n = tallies[field]
                 if n:
                     size = n/total*bar
+                    if pairs and field in panels[heading]:
+                        color = panels[heading][field][1]
                     ax.barh(i, size, left=left, height=.54, color=color)
                     left += size
                 ax.text(x+bar+(j-.5)*col, i, str(n) if total else "—", ha="center", va="center",
@@ -76,10 +81,10 @@ def outcomes(results, cases, assets):
     totals = list(scores(results))
     columns = [("steelix", "Steelix", COLORS["steelix"]), ("ort", "ORT", COLORS["ort"]),
                ("tie", "Tie", "#8ea5b7"), ("zero tie", "Both 0", "#d0dbe2"), ("missing", "Gap", "#ee9622")]
-    data = [(label, {k: Counter(o for _, d, _, m, o in totals if m == k and d == dev) for k in METRICS})
-            for label, dev in (("CPU", "CPU"), ("Vulkan¹", "GPU"))]
+    data = [(dev, {k: Counter(o for _, d, _, m, o in totals if m == k and d == dev) for k in METRICS})
+            for dev in ("CPU", "GPU")]
     counts(assets/"ultralytics-metrics.png", "Which runtime leads?",
-           "ORT = ONNX Runtime    ·    ¹ Steelix WGPU vs ORT WebGPU, both on Vulkan    ·    Empty = first use with an empty NVIDIA shader cache.",
+           "ORT = ONNX Runtime    ·    Empty = first use with an empty NVIDIA shader cache. Each model and batch counts once.",
            METRICS, columns, data, pairs=True)
 
     statuses = [("within tolerance", "Match", COLORS["steelix"]),
