@@ -2,18 +2,22 @@
 
 <img src="docs/logo.svg" alt="Steelix" width="38%">
 
-Run ONNX models in Rust or [C and C++](docs/c-api.md) on CPU or WGPU. [Inspect ONNX files from the terminal](docs/cli.md).
+The evolution of ONNX Runtime
 
-**[Quick start](#quick-start) · [Downloads](docs/releases.md) · [Performance](docs/performance-comparison.md) · [BoquilaHub](docs/hub.md) · [Ultralytics](docs/ultralytics.md) · [Operators](docs/runtime.md#onnx-operators)**
+**[Quick start](#quick-start) · [Downloads](docs/releases.md) · [Performance](docs/performance-comparison.md) · [Case studies](#case-studies) · [80 Operators](docs/runtime.md#onnx-operators)**
 
 </div>
 
 [![YOLO26n-seg, SpeciesNet v4.0.0a, DINOv3, Perch v2 and EmbeddingGemma on CPU, Steelix WGPU/Vulkan and ONNX Runtime WebGPU on Vulkan and Direct3D 12](docs/assets/performance-overview.png)](docs/performance-comparison.md)
 
-Five models measured on [Steelix `5e9a057`](https://github.com/boquila/steelix/commit/5e9a0577dff2589317635bb6ad2791bae84a106a) · [**All 110 Ultralytics models in one plot**](docs/assets/ultralytics-all.svg?raw=1) · [Test setup and individual tasks](docs/ultralytics.md)
+Five models measured on [Steelix `5e9a057`](https://github.com/boquila/steelix/commit/5e9a0577dff2589317635bb6ad2791bae84a106a)
+
+## Case studies
+
+[BoquilaHub · 36 models](docs/hub.md) · [Ultralytics · 110 models](docs/ultralytics.md) · [All 110 in one plot](docs/assets/ultralytics-all.svg?raw=1)
 
 <details>
-<summary>Ultralytics · 110 models on CPU and Vulkan · batches 1, 4 and 8</summary>
+<summary>Ultralytics by task · CPU and Vulkan · batches 1, 4 and 8</summary>
 
 [![Steelix vs ONNX Runtime by task, with all three batch sizes](docs/assets/ultralytics-overview.png)](docs/ultralytics.md)
 
@@ -27,9 +31,9 @@ Five models measured on [Steelix `5e9a057`](https://github.com/boquila/steelix/c
 cargo add steelix --git https://github.com/boquila/steelix
 ```
 
-Save [the sample model](https://raw.githubusercontent.com/boquila/steelix/main/tests/fixtures/linear.onnx) as `tests/fixtures/linear.onnx`. Put either example in `src/main.rs` and run `cargo run` from your project root. Both print `y [-9.0, -11.0, -13.0]`.
+[Example model](https://raw.githubusercontent.com/boquila/steelix/main/tests/fixtures/linear.onnx)
 
-### Steelix · one flat input
+### Steelix API
 
 ```rust
 use steelix::Session;
@@ -38,13 +42,13 @@ fn main() -> steelix::Result<()> {
     let mut session = Session::from_file("tests/fixtures/linear.onnx")?;
     let values = [2.0, -3.0];
     for (name, tensor) in session.infer(&values)? {
-        println!("{name} {:?}", tensor.as_slice());
+        println!("{name} {:?}", tensor.as_slice()); // y [-9.0, -11.0, -13.0]
     }
     Ok(())
 }
 ```
 
-### ONNX Runtime style · named inputs and outputs
+### Legacy API
 
 ```rust
 use steelix::{Session, TensorRef, inputs};
@@ -55,7 +59,7 @@ fn main() -> steelix::Result<()> {
     let input = TensorRef::from_slice([1, 2], &values)?;
     let outputs = session.run(inputs!["x" => input])?;
     let (_, y) = outputs["y"].try_extract_tensor::<f32>()?;
-    println!("y {y:?}");
+    println!("y {y:?}"); // y [-9.0, -11.0, -13.0]
     Ok(())
 }
 ```
