@@ -1,6 +1,7 @@
 """Package and test a native CLI or C SDK outside the build tree."""
 
 from hashlib import file_digest
+import json
 import os
 from pathlib import Path
 import shutil
@@ -19,6 +20,7 @@ def stage_sdk(build, stage):
     for directory in ("include", "lib", "examples"):
         (stage / directory).mkdir()
     shutil.copy2("capi/include/steelix.h", stage / "include")
+    shutil.copy2("docs/c-api.md", stage / "README.md")
     shutil.copy2("capi/examples/infer.c", stage / "examples")
     shutil.copy2("tests/fixtures/linear.onnx", stage / "examples")
     if WINDOWS:
@@ -47,7 +49,10 @@ def check_sdk(root, version):
         command += ["-Llib", "-lsteelix_c", f"-Wl,-rpath,{origin}/lib"]
     subprocess.run([*command, "-o", exe], cwd=root, check=True)
     # Run from outside the SDK so finding the library cannot depend on the working directory.
-    output = subprocess.check_output([exe, root / "examples/linear.onnx"], cwd=root.parent, text=True)
+    model = root / "examples/linear.onnx"
+    if WINDOWS:
+        model = model.rename(model.with_name("模型 test.onnx"))
+    output = subprocess.check_output([exe, model], cwd=root.parent, text=True)
     if output.splitlines() != [f"Steelix {version}", "y [-9, -11, -13]"]:
         raise SystemExit(f"Unexpected SDK example output: {output}")
 
@@ -61,10 +66,13 @@ def check_cli(root, version):
     model = Path("tests/fixtures/identity.onnx").resolve()
     if (
         "Identity" not in run("summary", model)
+        or json.loads(run("summary", model, "--json", "--full"))["nodes"][0]["op_type"] != "Identity"
+        or "Loaded on CPU" not in run("check", model)
         or run("weights", model) != "0\n"
+        or run("weights", model.with_name("linear.onnx")) != "9\n"
         or "digraph steelix" not in run("plot", model)
     ):
-        raise SystemExit("Packaged CLI failed to inspect the Identity model")
+        raise SystemExit("Packaged CLI failed its model checks")
 
 
 def package(kind, target, platform):

@@ -54,13 +54,13 @@ jobs:
         run: |
           cargo fmt --all --check
           cargo fmt --manifest-path tools/benchmark/Cargo.toml --all --check
-          cargo clippy --locked --all-targets --no-default-features -- -D warnings
-          cargo clippy --locked --all-targets -- -D warnings
+          cargo clippy --locked --workspace --all-targets --no-default-features -- -D warnings
+          cargo clippy --locked --workspace --all-targets -- -D warnings
           cargo doc --locked --no-deps
 
       - name: Check CPU-only builds on Apple silicon
         if: runner.os == 'macOS'
-        run: cargo check --locked --all-targets --no-default-features
+        run: cargo check --locked --workspace --all-targets --no-default-features
 
       - name: Select Mesa software Vulkan
         if: runner.os == 'Linux'
@@ -77,8 +77,19 @@ jobs:
           echo "WGPU_BACKEND=vulkan" >> "$GITHUB_ENV"
           echo "XDG_RUNTIME_DIR=$(mktemp -d)" >> "$GITHUB_ENV"
 
-      - name: Run unit tests and documentation examples
-        run: cargo test --locked ${{ matrix.test_args }}
+      - name: Run workspace tests and both Rust quick starts
+        run: cargo test --workspace --locked ${{ matrix.test_args }}
+
+      - name: Check C11 on CPU and WGPU, and C++17 on CPU
+        if: runner.os == 'Linux'
+        run: |
+          cargo build --locked -p steelix-c
+          flags=(-Wall -Wextra -Werror -Icapi/include -Ltarget/debug -lsteelix_c -Wl,-rpath,'$ORIGIN')
+          cc -std=c11 capi/tests/contract.c "${flags[@]}" -o target/debug/contract
+          target/debug/contract tests/fixtures/linear.onnx
+          target/debug/contract tests/fixtures/linear.onnx wgpu
+          c++ -std=c++17 -x c++ capi/examples/infer.c "${flags[@]}" -o target/debug/example_cpp
+          target/debug/example_cpp tests/fixtures/linear.onnx
 
       # Windows also compiles the RAM and video memory counters.
       - name: Check the quick build and full benchmark binaries
