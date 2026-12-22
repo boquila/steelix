@@ -25,12 +25,13 @@ pub(in crate::cpu) fn eligible(c: Conv) -> bool {
         && (oh, ow) == (h, w)
         && c.pad == [1, 1]
 }
-// Small convolutions keep a few transformed groups per worker. Reserve
-// exactly what the worker schedule will touch, even for an uneven tail.
+// With just two output panels, one group per worker is enough to keep
+// the transform local. Wider outputs benefit from more weight reuse.
 #[inline]
 fn local_task(c: Conv, groups: usize, workers: usize) -> Option<usize> {
-    (groups >= workers * 2 && c.input[3] * c.output[3] <= 16384)
-        .then(|| (groups.min(PASS) / workers).min(4))
+    let min_groups = 1 + usize::from(c.output[3] > 64);
+    (groups >= workers * min_groups && c.input[3] * c.output[3] <= 16384)
+        .then(|| (groups.min(PASS) / workers).min(2 * min_groups))
 }
 pub(in crate::cpu) fn size(c: Conv, threads: usize) -> usize {
     let [b, h, w, ic] = c.input;
@@ -339,14 +340,14 @@ fn batched_tail_tiles_use_their_own_input_and_weight_strips() {
         return;
     }
     // Two 5x5 tile grids yield seven packs, the last containing two tiles.
-    // Three workers force an uneven local schedule at 48 channels. At 272
-    // channels a four-pack product is followed by three individual packs,
-    // and the last reduction strip contains just 16 channels.
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(3)
-        .build()
-        .unwrap();
-    for ic in [48, 272] {
+    // At 48 channels, cover both the two-pack cap and one pack per worker.
+    // At 272 channels a four-pack product is followed by three individual
+    // packs, and the last reduction strip contains just 16 channels.
+    for (ic, workers, blocks) in [(48, 2, 4), (48, 3, 6), (48, 5, 5), (272, 3, 7)] {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(workers)
+            .build()
+            .unwrap();
         let c = Conv {
             input: [2, 9, 9, ic],
             output: [2, 9, 9, 64],
@@ -366,7 +367,6 @@ fn batched_tail_tiles_use_their_own_input_and_weight_strips() {
         let weights = pack(c, &w).unwrap();
         let mut dst = vec![f32::NAN; 162 * 64];
         let mut scratch = vec![f32::NAN; size(c, pool.current_num_threads())];
-        let blocks = if ic == 48 { 6 } else { 7 };
         assert_eq!(scratch.len(), blocks * PACK * 16 * ic);
         pool.install(|| {
             // SAFETY: AVX-512 was detected and all buffers match the convolution.
