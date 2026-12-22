@@ -57,13 +57,13 @@ AddressSanitizer (ASan) observes Rust and native Windows heap requests. Zero mea
 </details>
 
 <details>
-<summary>Hardware, inputs and measurement method · 2026-12-21</summary>
+<summary>Hardware, inputs and measurement method · 2026-12-22</summary>
 
 | Setting | Details |
 | --- | --- |
 | System | AMD Ryzen 9 9950X3D 16-Core Processor · 8 CPU inference threads · Windows-11-10.0.26300-SP0 |
 | CPU setup | The thread count applies to inference. Setup can use additional workers. Steelix prefers separate cores sharing one cache. ONNX Runtime uses its default placement. |
-| Steelix [`4702c48`](https://github.com/boquila/steelix/commit/4702c4849fe71a25bc73dc45c019165effe3dfff) | WGPU · NVIDIA GeForce RTX 5080 (Vulkan HAL) |
+| Steelix [`5e9a057`](https://github.com/boquila/steelix/commit/5e9a0577dff2589317635bb6ad2791bae84a106a) | WGPU · NVIDIA GeForce RTX 5080 (Vulkan HAL) |
 | ONNX Runtime `rel-1.31.0` | WebGPU/Vulkan and WebGPU/Direct3D 12 · NVIDIA GeForce RTX 5080 · [Vulkan build](../tools/ultralytics/README.md#match-the-graphics-api) |
 | Batch setup | Steelix fixes input dimensions at load time. ONNX Runtime uses the original dynamic dimensions for SpeciesNet, DINOv3, Perch and EmbeddingGemma. |
 | YOLO26n-seg | 640 × 640 RGB. Dense detections and mask prototypes, before ranking. Batches 4 and 8 use temporary copies with updated batch dimensions, reshape and resize constants. All three ONNX files matched their pinned SHA-256 hashes. |
