@@ -92,7 +92,7 @@ Steelix WGPU and ONNX Runtime WebGPU both use Vulkan here. The [five-model compa
 
 {plot("overview", "Inputs per second, warm latency and gain at batches 1, 4 and 8")}
 
-A batch is one call with several inputs. Compare bars within the same group and backend. Each model gets equal weight.
+Each Ultralytics batch takes one call, whether it contains 1, 4 or 8 inputs. Compare bars within the same group and backend. Each model gets equal weight.
 
 [Find a model](#find-a-model) · [All metrics](#all-metrics) · [Exact values and exceptions](ultralytics.csv) · [Raw trials and output checks](ultralytics.json.gz) · [Reproduce](../tools/ultralytics/README.md)
 
@@ -118,7 +118,7 @@ Ultralytics uses [preprocessed photos and crops](../tools/ultralytics/cases.py).
 | [BoquilaHub](hub.md) · joint | Both runtimes process the full batch together |
 | BoquilaHub · ORT serial | ONNX Runtime processes inputs one at a time for at least one setting |
 
-Each trial times 20 calls after 3 warm-ups for Ultralytics and 5 calls after 2 warm-ups for BoquilaHub.
+Each trial times 20 batches after 3 warm-ups for Ultralytics and 5 batches after 2 warm-ups for BoquilaHub. With serial execution, a batch of 8 takes 8 calls.
 
 ## Startup and slower calls
 
@@ -176,7 +176,7 @@ The [CSV](ultralytics.csv) includes score cutoffs, changed decisions, similarity
 - A separate trace identifies operations that ONNX Runtime WebGPU assigned to the CPU with the [Vulkan build](../tools/ultralytics/README.md#match-the-graphics-api).
 - The main timing test alternates runtime order across five trials. Each fresh process warms up three times before twenty timed calls. Throughput divides timed inputs by elapsed time. We take the median of five trials for throughput, load, first result, mean and median latency. Tail percentiles pool all 100 calls. Task plots use geometric means for rates and times and arithmetic means for memory and allocations.
 - Timing includes transfers and ends with outputs available on the host. Loading, image preparation, drawing and profiling are separate. Separate ten-call passes measure memory, Rust allocations and the Windows heap. Memory includes startup.
-- The [published procedure](../tools/ultralytics/README.md#reproduce-both-studies) measures shared caches first. Each launch must write to its own new NVIDIA shader cache. Windows may reuse model files. Startup uses the median of three launches. A fourth measures memory through startup, three warm-ups and ten calls.
+- The [published procedure](../tools/ultralytics/README.md#reproduce-both-studies) measures **Shared** first. For **Empty**, each launch must write to a fresh NVIDIA shader cache. Startup uses the median of three launches. A fourth measures memory through startup, three warm-ups and ten calls. Windows may reuse model files in both tests.
 - RAM uses the Windows peak working set. DXGI sums process-local video memory across adapters roughly every 5 ms and once at the end. Short VRAM spikes may go unobserved.
 - Each runtime comparison appears on both rows of the CSV. Filter to one runtime to count outcomes.
 

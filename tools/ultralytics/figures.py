@@ -83,8 +83,10 @@ def outcomes(results, cases, assets):
                ("tie", "Tie", "#8ea5b7"), ("zero tie", "Both 0", "#d0dbe2"), ("missing", "Gap", "#ee9622")]
     data = [(dev, {k: Counter(o for _, d, _, m, o in totals if m == k and d == dev) for k in METRICS})
             for dev in ("CPU", "GPU")]
+    cpu = data[0][1]
     counts(assets/"ultralytics-metrics.png", "Which runtime leads?",
-           "ORT = ONNX Runtime    ·    Empty = first use with an empty NVIDIA shader cache. Each model and batch counts once.",
+           f"{cpu['samples_per_second'].total()} comparisons per bar, {cpu['batch_scaling'].total()} for scaling"
+           "    ·    Empty = fresh shader cache    ·    ORT = ONNX Runtime",
            METRICS, columns, data, pairs=True)
 
     statuses = [("within tolerance", "Match", COLORS["steelix"]),
