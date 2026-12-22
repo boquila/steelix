@@ -13,4 +13,4 @@ default = ["wgpu"]
 wgpu = ["steelix/wgpu"]
 
 [dependencies]
-steelix = { path = "..", default-features = false }
+steelix = { path = "../..", default-features = false }

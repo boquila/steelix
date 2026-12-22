@@ -18,9 +18,9 @@ CLI = "steelix.exe" if WINDOWS else "steelix"
 def stage_sdk(build, stage):
     for directory in ("include", "lib", "examples"):
         (stage / directory).mkdir()
-    shutil.copy2("capi/include/steelix.h", stage / "include")
+    shutil.copy2("src/capi/include/steelix.h", stage / "include")
     shutil.copy2("docs/c-api.md", stage / "README.md")
-    shutil.copy2("capi/examples/infer.c", stage / "examples")
+    shutil.copy2("src/capi/examples/infer.c", stage / "examples")
     shutil.copy2("tests/fixtures/linear.onnx", stage / "examples")
     if WINDOWS:
         (stage / "bin").mkdir()

@@ -9,7 +9,7 @@ on:
       - Cargo.toml
       - Cargo.lock
       - LICENSE
-      - capi/**
+      - src/capi/**
       - docs/c-api.md
       - tests/fixtures/linear.onnx
       - src/bin/steelix/**
@@ -52,6 +52,8 @@ jobs:
             sdk_flags: -- -C link-arg=-Wl,-install_name,@rpath/libsteelix_c.dylib
     env:
       RUSTUP_TOOLCHAIN: '1.100.0'
+      CARGO_PROFILE_RELEASE_LTO: fat
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '1'
       CARGO_PROFILE_RELEASE_STRIP: symbols
       CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-feature=+crt-static
       CLI_TARGET: ${{ matrix.cli || matrix.target }}
@@ -69,7 +71,7 @@ jobs:
             [[ "$GITHUB_EVENT_NAME" != pull_request ]] || ! git diff --quiet HEAD^1 HEAD -- \
               .github/workflows/release.yml tools/package_release.py Cargo.toml Cargo.lock LICENSE "$@"
           }
-          if affected capi docs/c-api.md tests/fixtures/linear.onnx; then echo "sdk=true" >> "$GITHUB_OUTPUT"; fi
+          if affected src/capi docs/c-api.md tests/fixtures/linear.onnx; then echo "sdk=true" >> "$GITHUB_OUTPUT"; fi
           if affected src/bin/steelix src/session/blocks.rs src/session/inspect tests/fixtures/identity.onnx tests/fixtures/linear.onnx; then
             echo "cli=true" >> "$GITHUB_OUTPUT"
           fi
