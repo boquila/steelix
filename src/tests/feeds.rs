@@ -204,7 +204,7 @@ fn discover_inputs_and_outputs_at_runtime() -> crate::Result<()> {
         (single, &[("relu", [0., 4.]), ("positive", [3., 4.])][..]),
         (mixed, &[("out", [-6., 12.])][..]),
     ] {
-        let mut session = Session::builder().commit_from_memory(&bytes)?;
+        let mut session = Session::from_memory(&bytes)?;
         let mut feeds = Vec::with_capacity(session.inputs().len());
         for input in session.inputs() {
             let data = if input.is_i64() {

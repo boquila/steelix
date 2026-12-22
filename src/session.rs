@@ -256,6 +256,11 @@ impl Session {
         Self::builder().commit_from_file(path)
     }
 
+    /// Load a model with embedded weights on the CPU. For external weights, use [Self::from_file].
+    pub fn from_memory(bytes: &[u8]) -> Result<Self> {
+        Self::builder().commit_from_memory(bytes)
+    }
+
     pub fn builder() -> SessionBuilder {
         SessionBuilder {
             backend: Box::new(Cpu::default()),
@@ -506,6 +511,14 @@ impl<'a> Iterator for SessionOutputsIter<'a> {
 }
 impl ExactSizeIterator for SessionOutputsIter<'_> {}
 impl<'a> IntoIterator for SessionOutputs<'a> {
+    type Item = (&'a str, &'a Tensor);
+    type IntoIter = SessionOutputsIter<'a>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+impl<'a> IntoIterator for &SessionOutputs<'a> {
     type Item = (&'a str, &'a Tensor);
     type IntoIter = SessionOutputsIter<'a>;
     fn into_iter(self) -> Self::IntoIter {

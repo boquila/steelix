@@ -32,7 +32,12 @@ fn infer_borrows_in_graph_order_and_reuses_run_storage() -> Result<()> {
     let ptr = sum.as_slice().as_ptr();
 
     let out = session.infer(&x.map(|v| -v))?;
-    assert!(out.iter().map(|(name, _)| name).eq(["a", "sum", "alias"]));
+    assert!(
+        (&out)
+            .into_iter()
+            .map(|(name, _)| name)
+            .eq(["a", "sum", "alias"])
+    );
     let [abs, sum, alias] = out.as_array()?;
     assert_eq!(sum.as_slice().as_ptr(), ptr);
     assert_eq!(sum.as_slice(), x.map(|v| v.abs() - v));
