@@ -1,6 +1,6 @@
 use super::{model, node};
 use crate::{
-    Result, Session, TensorRef,
+    Result, Session, TensorData, TensorRef,
     backend::{Backend, Executable, Plan},
     value::Tensor,
 };
@@ -20,11 +20,69 @@ fn graph() -> Vec<u8> {
 }
 
 #[test]
+fn infer_borrows_in_graph_order_and_reuses_run_storage() -> Result<()> {
+    let mut session = Session::builder().commit_from_memory(&graph())?;
+    let x = [-3., 2., 1., 0., 4., -7., 2., 1., -1.];
+    let out = session.run(inputs![TensorRef::from_slice([3, 3], &x)?])?;
+    assert!(out.as_array::<2>().is_err());
+    let [abs, sum, alias] = out.as_array()?;
+    assert!(std::ptr::eq(abs, &out["a"]));
+    assert!(std::ptr::eq(sum, &out["sum"]));
+    assert!(std::ptr::eq(alias, &out["alias"]));
+    let ptr = sum.as_slice().as_ptr();
+
+    let out = session.infer(&x.map(|v| -v))?;
+    assert!(
+        (&out)
+            .into_iter()
+            .map(|(name, _)| name)
+            .eq(["a", "sum", "alias"])
+    );
+    let [abs, sum, alias] = out.as_array()?;
+    assert_eq!(sum.as_slice().as_ptr(), ptr);
+    assert_eq!(sum.as_slice(), x.map(|v| v.abs() - v));
+    assert_eq!(abs.as_slice(), x.map(f32::abs));
+    assert_eq!(alias.as_slice(), abs.as_slice());
+    Ok(())
+}
+
+#[test]
+fn borrowed_results_outlive_the_outputs_wrapper() -> Result<()> {
+    let mut session = Session::builder().commit_from_memory(&graph())?;
+    let input = [2.; 9];
+    let sum = session.infer(&input)?.get("sum").unwrap();
+    assert_eq!(sum.as_slice(), [4.; 9]);
+    let keys = session.infer(&input)?.keys();
+    assert!(keys.eq(["a", "sum", "alias"]));
+    let mut values = session.infer(&input)?.values();
+    assert_eq!(values.next().unwrap().as_slice(), input);
+    let mut outputs = session.infer(&input)?.iter();
+    let (name, tensor) = outputs.next().unwrap();
+    assert_eq!(name, "a");
+    assert_eq!(tensor.as_slice(), input);
+    assert_eq!(outputs.len(), 2);
+    Ok(())
+}
+
+#[test]
+fn infer_checks_the_full_input_length() -> Result<()> {
+    let mut session = Session::builder().commit_from_memory(&graph())?;
+    assert!(session.infer(&[0.; 8]).is_err());
+    assert!(session.infer(&[0.; 10]).is_err());
+    assert_eq!(session.infer(&[0.; 9])?.len(), 3);
+    Ok(())
+}
+
+#[test]
 fn shared_output_bounds_and_ownership() -> Result<()> {
     fn check_traits<T: Send + Sync + std::panic::RefUnwindSafe + std::panic::UnwindSafe>() {}
     check_traits::<Tensor>();
     let storage = Arc::new(vec![1., 2., 3., 4.]);
     let mut x = Tensor::from_shared(vec![1, 3], storage.clone(), 1)?;
+    let TensorData::Float32(values) = x.data() else {
+        panic!("expected shared floats")
+    };
+    assert!(std::ptr::eq(values, &storage[1..]));
     assert_eq!(x.try_extract_tensor::<f32>()?, (&[1, 3][..], &storage[1..]));
     assert_eq!(
         x.try_extract_array::<f32>()?.as_ptr(),
@@ -71,6 +129,7 @@ fn reject_missing_borrowed_outputs() -> Result<()> {
         s.run(inputs![TensorRef::from_slice([3, 3], &[0.; 9])?])
             .is_err()
     );
+    assert!(s.infer(&[0.; 9]).is_err());
     Ok(())
 }
 

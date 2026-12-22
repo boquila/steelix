@@ -251,6 +251,16 @@ impl SessionBuilder {
     }
 }
 impl Session {
+    /// Load a model on the CPU. Use [Self::builder] to choose a backend or set input shapes.
+    pub fn from_file(path: impl AsRef<Path>) -> Result<Self> {
+        Self::builder().commit_from_file(path)
+    }
+
+    /// Load a model with embedded weights on the CPU. For external weights, use [Self::from_file].
+    pub fn from_memory(bytes: &[u8]) -> Result<Self> {
+        Self::builder().commit_from_memory(bytes)
+    }
+
     pub fn builder() -> SessionBuilder {
         SessionBuilder {
             backend: Box::new(Cpu::default()),
@@ -276,6 +286,33 @@ impl Session {
     pub fn outputs(&self) -> &[Outlet] {
         &self.outputs
     }
+
+    /// Run one contiguous FP32 input and borrow all outputs in ONNX graph order.
+    ///
+    /// Arrange values in row-major order for the session's input shape, including
+    /// the batch. Steelix checks the value count before running.
+    /// Use [Self::run] for explicit shapes, names, multiple inputs or INT64 data.
+    ///
+    /// The next run reuses the output buffers. Copy only results you need to keep.
+    ///
+    /// ```no_run
+    /// # use steelix::Session;
+    /// # fn inspect(values: &[f32]) -> steelix::Result<()> {
+    /// let mut session = Session::from_file("model.onnx")?;
+    /// for (name, tensor) in session.infer(values)? {
+    ///     println!("{name} {:?}", tensor.shape());
+    /// }
+    /// # Ok(()) }
+    /// ```
+    pub fn infer(&mut self, data: &[f32]) -> Result<SessionOutputs<'_>> {
+        let input = match self.inputs.as_slice() {
+            [input] if input.element_type() == ElementType::Float32 => input,
+            _ => anyhow::bail!("infer requires one FP32 input. Use Session::run for other inputs"),
+        };
+        let input = TensorRef::from_slice(input.shape(), data)?;
+        self.run((None, input))
+    }
+
     /// Run positional or named feeds. Input data is borrowed for this call.
     /// The output borrows the session. Copy any values needed after the next run.
     ///
@@ -414,32 +451,81 @@ fn pack(
 }
 
 pub struct SessionOutputs<'a>(&'a [Tensor], &'a [Outlet]);
-impl SessionOutputs<'_> {
+impl<'a> SessionOutputs<'a> {
+    /// Borrow the outputs in ONNX graph order. Returns an error unless there are exactly `N`.
+    ///
+    /// ```
+    /// # use steelix::{Session, TensorRef, inputs};
+    /// # fn classify(session: &mut Session, input: TensorRef<'_>) -> steelix::Result<()> {
+    /// let [scores] = session.run(inputs![input])?.as_array()?;
+    /// let (shape, values) = scores.try_extract_tensor::<f32>()?;
+    /// # Ok(()) }
+    /// ```
+    pub fn as_array<const N: usize>(&self) -> Result<&'a [Tensor; N]> {
+        self.0
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("expected {N} outputs, model has {}", self.len()))
+    }
+
     pub fn len(&self) -> usize {
         self.0.len()
     }
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
-    pub fn keys(&self) -> impl ExactSizeIterator<Item = &str> {
+    pub fn keys(&self) -> impl ExactSizeIterator<Item = &'a str> + use<'a> {
         self.1.iter().map(Outlet::name)
     }
-    pub fn values(&self) -> std::slice::Iter<'_, Tensor> {
+    pub fn values(&self) -> std::slice::Iter<'a, Tensor> {
         self.0.iter()
     }
     pub fn contains_key(&self, key: &str) -> bool {
         self.get(key).is_some()
     }
-    pub fn get(&self, key: &str) -> Option<&Tensor> {
+    /// Scan output names without allocating. Returns `None` if the name is absent.
+    pub fn get(&self, key: &str) -> Option<&'a Tensor> {
         self.1
             .iter()
             .position(|o| o.name() == key)
             .and_then(|i| self.0.get(i))
     }
-    pub fn iter(&self) -> impl Iterator<Item = (&str, &Tensor)> {
-        self.keys().zip(self.values())
+    pub fn iter(&self) -> SessionOutputsIter<'a> {
+        SessionOutputsIter(self.1.iter().zip(self.values()))
     }
 }
+
+/// Output names and borrowed tensors in ONNX graph order.
+pub struct SessionOutputsIter<'a>(
+    std::iter::Zip<std::slice::Iter<'a, Outlet>, std::slice::Iter<'a, Tensor>>,
+);
+impl<'a> Iterator for SessionOutputsIter<'a> {
+    type Item = (&'a str, &'a Tensor);
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        let (output, tensor) = self.0.next()?;
+        Some((output.name(), tensor))
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.0.size_hint()
+    }
+}
+impl ExactSizeIterator for SessionOutputsIter<'_> {}
+impl<'a> IntoIterator for SessionOutputs<'a> {
+    type Item = (&'a str, &'a Tensor);
+    type IntoIter = SessionOutputsIter<'a>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+impl<'a> IntoIterator for &SessionOutputs<'a> {
+    type Item = (&'a str, &'a Tensor);
+    type IntoIter = SessionOutputsIter<'a>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
 impl Index<usize> for SessionOutputs<'_> {
     type Output = Tensor;
     fn index(&self, i: usize) -> &Tensor {

@@ -27,23 +27,22 @@ Five models measured on [Steelix `5e9a057`](https://github.com/boquila/steelix/c
 cargo add steelix --git https://github.com/boquila/steelix
 ```
 
-Run [YOLO11n-seg](docs/runtime.md#verify-a-model) on a blank 640 × 640 image.
+Run [YOLO11n-seg](docs/runtime.md#verify-a-model) on a blank 640 × 640 image and list every output.
 
 ```rust,no_run
-use steelix::{Session, TensorRef, inputs};
+use steelix::Session;
 
 fn main() -> steelix::Result<()> {
-    let mut session = Session::builder().commit_from_file("yolo11n-seg.onnx")?;
+    let mut session = Session::from_file("yolo11n-seg.onnx")?;
     let pixels = vec![0.0; 3 * 640 * 640];
-    let input = TensorRef::from_slice([1, 3, 640, 640], &pixels)?;
-    let outputs = session.run(inputs!["images" => input])?;
 
-    println!("Detections: {:?}", outputs["output0"].shape());
-    println!("Mask prototypes: {:?}", outputs["output1"].shape());
+    for (name, tensor) in session.infer(&pixels)? {
+        println!("{name} {:?}", tensor.shape());
+    }
     Ok(())
 }
 ```
 
-CPU is the default. For WGPU, add `.with_backend(steelix::gpu::Wgpu)` before loading the model.
+`infer` takes one flat `f32` input. Use [`run` for named, integer or multiple inputs](docs/runtime.md#run-a-model). Each call reuses the session’s buffers.
 
-[Runtime guide](docs/runtime.md) · [Run the benchmarks](docs/performance-comparison.md#reproduce)
+[CPU and WGPU setup](docs/runtime.md) · [Run the benchmarks](docs/performance-comparison.md#reproduce)

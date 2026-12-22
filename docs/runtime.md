@@ -2,17 +2,55 @@
 
 | Goal | How |
 | --- | --- |
-| Use the CPU | Default, up to 8 threads. AVX-512 when supported. |
+| Use the CPU | `Session::from_file(path)?` uses up to 8 threads and AVX-512 when supported. |
+| Load embedded model bytes | `Session::from_memory(bytes)?` on CPU. Use a file path for models with external weights. |
 | CPU placement on Windows | With multiple L3 caches, Steelix prefers separate cores sharing one cache. Larger pools can span caches with equal core counts. Set `STEELIX_NO_AFFINITY=1` to leave placement to Windows. |
-| Use WGPU | Insert `.with_backend(steelix::gpu::Wgpu)` after `Session::builder()` |
+| Use WGPU | `Session::builder().with_backend(steelix::gpu::Wgpu).commit_from_file(path)?` |
 | Read an exporter setting | `session.metadata()?.custom("task")` returns the saved string when present. Use `Session::inspect_from_file(path)?.metadata` before loading. |
 | Check the backend | `session.device_name()` reports the CPU or graphics adapter and API. On Windows, Steelix tries discrete Vulkan first unless you set `WGPU_BACKEND`. |
 | Build without WGPU | `--no-default-features` |
 | Supply a YOLO11n-seg photo | 640 × 640 RGB, values from 0 to 1, all red pixels then green then blue |
 | Take ownership of an FP32 vector | `let x = steelix::Tensor::from_array(([1, 3, 640, 640], pixels))?;` moves the values without copying. |
 | Reuse an owned input | Update `x.as_mut_slice()` on a mutable tensor and pass `inputs![&x]`. For multiple inputs, use `x.view()?` in the input list. |
-| Run again | Reuse the same mutable session. Copy outputs you want to keep. |
 | Get final detections | Your app filters duplicate boxes and builds masks from the raw outputs. |
+
+## Run a model
+
+| What you have | Rust |
+| --- | --- |
+| One contiguous `f32` input | `let out = session.infer(&pixels)?;` checks the value count |
+| Names, explicit dimensions or multiple inputs | `let out = session.run(inputs!["images" => input])?;` with a `TensorRef` for each input |
+| Any output count | `for (name, tensor) in out` visits results in model order. Use `&out` to keep the results available after the loop. |
+| An unknown output type | Match `tensor.data()` on `TensorData::Float32(values)`, `Int64`, `Int32`, `UInt8` or `Bool`. Each holds a borrowed slice. Include `_` for future types. |
+| Two outputs in a known order | `let [boxes, masks] = out.as_array()?;` checks the exact count and follows `session.outputs()` order |
+| A known output name | `out.get("output0")` scans names without allocating. `out["output0"]` panics if absent. |
+
+Lay out values in the row-major order of `session.inputs()[0].shape()`, including the batch. A flat slice cannot detect swapped axes.
+
+**Why `mut`?** Each run overwrites the session's working memory and output buffers. Rust prevents another run while you still use those results, without a lock or a copy. Copy only the values you need to keep. For concurrent runs, use one session per worker and budget for each session’s memory.
+
+### Discover inputs and outputs at runtime
+
+Build a list in model order. Here `integers(name)` and `floats(name)` look up your app's input slices by name.
+
+```rust
+use steelix::{TensorRef, inputs};
+
+let mut feeds = Vec::with_capacity(session.inputs().len());
+for input in session.inputs() {
+    let data = if input.is_i64() {
+        TensorRef::from_i64_slice(input.shape(), integers(input.name())?)?
+    } else {
+        TensorRef::from_slice(input.shape(), floats(input.name())?)?
+    };
+    feeds.push(inputs![data]);
+}
+for (name, tensor) in session.run(feeds.as_slice())? {
+    println!("{name} {:?}", tensor.shape());
+}
+```
+
+`TensorRef` copies the dimensions and borrows your data. Positional inputs keep the list independent of the session, so you can reuse it while those slices stay valid.
 
 ## Model support
 
@@ -34,7 +72,7 @@
 | Borrow a typed slice and its shape | `let (shape, scores) = outputs[0].try_extract_tensor::<f32>()?;` |
 | List results in graph order | `outputs.keys()` or `outputs.iter()` |
 
-Inspection skips operators and external weights. It cannot confirm that a model will run. The file API buffers the graph file once.
+Inspection skips operators and external weights. It cannot confirm that a model will run. The file API reads the graph in bounded blocks.
 
 ## Benchmark inputs
 
