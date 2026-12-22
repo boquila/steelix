@@ -1363,7 +1363,13 @@ fn attention64_respects_scales_and_observed_scores() {
 
 #[cfg(any(target_arch = "x86_64", feature = "wgpu"))]
 fn run_attention64<B: Backend + 'static>(backend: impl Fn() -> B, exact: bool) {
-    for (t, post) in [(128, false), (201, true), (257, false), (320, true)] {
+    for (t, post) in [
+        (128, false),
+        (201, true),
+        (257, false),
+        (319, false),
+        (320, true),
+    ] {
         let data: Vec<_> = (0..2 * 3 * t * 64)
             .map(|i| ((i * 43 + i / 79) % 113) as f32 / 47. - 1.)
             .collect();

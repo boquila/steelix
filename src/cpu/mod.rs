@@ -203,7 +203,7 @@ fn packed_projection(
     // across workers. Keep row splits, K strips and compressed weights as planned.
     if layout == Panels::Direct
         && !masked
-        && m >= 384
+        && m >= 128
         && (256..=2048).contains(&k)
         && n >= 256
         && n.is_multiple_of(32)
@@ -296,7 +296,7 @@ impl Cpu {
         mut p: Plan,
         input_transform: Entry,
         mut kernels: Vec<Kernel>,
-        layout: memory::Layout,
+        mut layout: memory::Layout,
     ) -> Result<Box<dyn Executable>> {
         let builder = rayon::ThreadPoolBuilder::new().num_threads(self.threads);
         #[cfg(windows)]
@@ -368,7 +368,8 @@ impl Cpu {
                     };
                     for &id in &s.src[1..3] {
                         let w = p.slots[id].initial.as_mut().unwrap();
-                        pool.install(|| pack::projection(w, k, n, k * n));
+                        let range = pool.install(|| pack::projection(w, k, n, k * n));
+                        layout.packed(id, range);
                     }
                     continue;
                 }
@@ -398,14 +399,16 @@ impl Cpu {
                         .checked_next_multiple_of(32)
                         .and_then(|v| v.checked_mul(k))
                 {
-                    pool.install(|| pack::projection(weights, k, n, capacity));
+                    let range = pool.install(|| pack::projection(weights, k, n, capacity));
+                    let words = range.len();
+                    layout.packed(s.src[1], range);
                     kernels[index] = if matches!(s.op, Op::MatMul { .. }) {
                         packed_projection(
                             kernels[index],
                             [m, k, n],
                             pool.current_num_threads(),
                             masked,
-                            weights.len(),
+                            words,
                         )
                     } else {
                         Kernel::Vectorized
@@ -672,7 +675,7 @@ impl Executable for Runner {
                                 let Kernel::Interleaved(heads) = _kernel else {
                                     unreachable!()
                                 };
-                                simd::attention64::<8>(
+                                simd::attention64::<6>(
                                     tokens,
                                     queries,
                                     heads,
@@ -859,7 +862,12 @@ pub(crate) fn index(mut i: usize, shape: &[usize], strides: &[usize]) -> usize {
     j
 }
 pub(crate) fn execute<'a>(op: &Op, src: impl Fn(usize) -> &'a [f32], dst: &mut [f32]) {
-    let x = src(0);
+    evaluate(op, src(0), &src, dst);
+}
+
+// Read the first input directly. Share one operator implementation and
+// its Rayon jobs across the different closures used by import and inference.
+fn evaluate<'a>(op: &Op, x: &[f32], src: &dyn Fn(usize) -> &'a [f32], dst: &mut [f32]) {
     match *op {
         Op::RmsNorm { width, epsilon } => sequence::rms(width, epsilon, x, src(1), dst),
         Op::CumSum { width, inner } => sequence::cumsum(width, inner, x, dst),
@@ -895,7 +903,7 @@ pub(crate) fn execute<'a>(op: &Op, src: impl Fn(usize) -> &'a [f32], dst: &mut [
         | Op::DepthTranspose { .. }
         | Op::Frames { .. }
         | Op::Fourier { .. }
-        | Op::Map(_) => ops::execute(op, src, dst),
+        | Op::Map(_) => ops::execute(op, x, src, dst),
         Op::Conv(c) => conv(c, x, src(1), src(2), dst),
         Op::Unary(a) => {
             #[cfg(target_arch = "x86_64")]
@@ -1114,7 +1122,7 @@ pub(crate) fn execute<'a>(op: &Op, src: impl Fn(usize) -> &'a [f32], dst: &mut [
                 if queries < 8 {
                     simd::attention64::<1>(tokens, queries, 1, [x, src(1), src(2)], scale, dst)
                 } else {
-                    simd::attention64::<8>(tokens, queries, 1, [x, src(1), src(2)], scale, dst)
+                    simd::attention64::<6>(tokens, queries, 1, [x, src(1), src(2)], scale, dst)
                 }
             }
         }

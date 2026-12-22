@@ -106,7 +106,7 @@ pub(in crate::cpu) fn run(
                             }
                         }
                     }
-                    attention_head::<8>(
+                    attention_head::<6>(
                         tokens,
                         tokens,
                         [64, pitch],
@@ -128,6 +128,7 @@ fn split_heads_match_visible_permutations_on_reused_scratch() -> Result<()> {
         (1, 2, 128, 1),
         (2, 3, 145, 4),
         (2, 5, 257, 3),
+        (1, 3, 319, 4),
         (1, 3, 320, 8),
     ] {
         let p = attention::split_plan(batch, heads, tokens);

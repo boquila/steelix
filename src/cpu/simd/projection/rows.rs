@@ -136,7 +136,7 @@ unsafe fn retained_tiles<
     let bands = n / (C * 16);
     let groups = count.div_ceil(R);
     let parts = if count >= 128 { 2 } else { 1 };
-    (0..bands * parts).into_par_iter().for_each(|task| {
+    tile_tasks(bands * parts, &|task| {
         let band = task % bands;
         let part = task / bands;
         let first = (part * groups / parts * R).min(count);
@@ -281,7 +281,7 @@ unsafe fn gate_panels<const G: usize, const U: usize, const SLICES: usize>(
     let height = items.div_ceil(SLICES).next_multiple_of(R);
     let panels = n / 32;
     let output = Output(dst.as_mut_ptr());
-    (0..panels * SLICES).into_par_iter().for_each(|task| {
+    tile_tasks(panels * SLICES, &|task| {
         let panel = task % panels;
         let begin = task / panels * height;
         let end = items.min(begin + height);
@@ -471,7 +471,8 @@ fn check_packed_rows(n: usize) {
                 }
             })
             .collect::<Vec<_>>();
-        pack::projection(&mut weights, k, n, k * n);
+        let range = pack::projection(&mut weights, k, n, k * n);
+        let weights = &weights[range];
         assert_eq!(weights.len(), if compact { k * n / 2 } else { k * n });
         let mut reference = vec![f32::NAN; m * n];
         let mut actual = reference.clone();
@@ -486,18 +487,18 @@ fn check_packed_rows(n: usize) {
         // SAFETY: AVX-512F is detected. The maps and both physical layouts
         // are built by the regular scanner and packer for these dimensions.
         unsafe {
-            linear::<false>(Panels::Direct, [m, k, n], &x, &weights, &mut reference);
-            retained::<false, false>(&rows, [m, k, n], &x, &weights, &mut actual);
+            linear::<false>(Panels::Direct, [m, k, n], &x, weights, &mut reference);
+            retained::<false, false>(&rows, [m, k, n], &x, weights, &mut actual);
             same(&actual, &reference);
             actual.fill(f32::NAN);
-            retained::<true, false>(&rows, [m, k, n], &prefix, &weights, &mut actual);
+            retained::<true, false>(&rows, [m, k, n], &prefix, weights, &mut actual);
             same(&actual, &reference);
             for input_packed in [false, true] {
                 actual.fill(f32::NAN);
                 if input_packed {
-                    retained::<true, true>(&rows, [m, k, n], &prefix, &weights, &mut actual);
+                    retained::<true, true>(&rows, [m, k, n], &prefix, weights, &mut actual);
                 } else {
-                    retained::<false, true>(&rows, [m, k, n], &x, &weights, &mut actual);
+                    retained::<false, true>(&rows, [m, k, n], &x, weights, &mut actual);
                 }
                 for (i, &id) in rows.active[..rows.count].iter().enumerate() {
                     let start = usize::from(id) * n;

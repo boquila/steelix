@@ -69,6 +69,18 @@ impl Layout {
         })
     }
 
+    // A packed constant still lives in its own Vec. Resolve any alignment
+    // padding here so inference reads the exact panel slice without a branch.
+    #[cfg(target_arch = "x86_64")]
+    pub(super) fn packed(&mut self, id: usize, range: Range<usize>) {
+        if range.start != 0 {
+            if self.ranges.len() <= id {
+                self.ranges.resize(id + 1, None);
+            }
+            self.ranges[id] = Some(range);
+        }
+    }
+
     // Called after packing, when new constants and padded lengths are final.
     pub(super) fn lower(
         self,
@@ -76,13 +88,17 @@ impl Layout {
         kernels: &mut Vec<Kernel>,
     ) -> Result<(Target, Vec<Command>)> {
         let locate = |id: usize| -> Result<Target> {
+            let slot = p.slots.get(id).context("invalid CPU slot")?;
             if let Some(Some(range)) = self.ranges.get(id) {
                 return Ok(Target {
-                    owner: self.arena,
+                    owner: if slot.initial.is_some() {
+                        id
+                    } else {
+                        self.arena
+                    },
                     range: range.clone(),
                 });
             }
-            let slot = p.slots.get(id).context("invalid CPU slot")?;
             Ok(Target {
                 owner: id,
                 range: 0..slot.initial.as_ref().map_or(slot.size, Vec::len),
@@ -224,6 +240,31 @@ mod tests {
                 step(sub(), vec![3, 6], 4),
                 step(Op::Map(Map::Neg), vec![4], 5),
             ],
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn aligned_constants_skip_padding_in_imported_and_direct_plans() {
+        for imported in [false, true] {
+            let mut p = graph();
+            let mut layout = if imported {
+                Layout::imported(&mut p, &[]).unwrap()
+            } else {
+                Layout::default()
+            };
+            let mut padded = vec![-7.; 3];
+            padded.extend_from_slice(&[2.; 16]);
+            p.slots[6].initial = Some(padded);
+            layout.packed(6, 3..19);
+            let (_, steps) = layout.lower(&mut p, &mut vec![]).unwrap();
+            let mut slots: Vec<_> = p
+                .slots
+                .into_iter()
+                .map(|s| s.initial.unwrap_or_else(|| vec![0.; s.size]))
+                .collect();
+            let (_, src) = steps[3].split(&mut slots);
+            assert_eq!(src(1), [2.; 16]);
         }
     }
 

@@ -46,7 +46,7 @@ pub(super) unsafe fn whole<const V: usize>(
     let width = V * 16;
     assert!(n.is_multiple_of(width));
     let out = Output(dst.as_mut_ptr());
-    (0..n / width).into_par_iter().for_each(|band| {
+    tile_tasks(n / width, &|band| {
         let col = band * width;
         // SAFETY: project verified complete FP32 panels and m rows of x and dst.
         // Each task writes just its own columns, including in the short
@@ -99,7 +99,7 @@ pub(super) unsafe fn blocked<const PANELS: usize, const WORDS: usize>(
 ) {
     const STRIP: usize = 256;
     let out = Output(dst.as_mut_ptr());
-    (0..n / (PANELS * 32)).into_par_iter().for_each(|group| {
+    tile_tasks(n / (PANELS * 32), &|group| {
         let first = group * PANELS;
         for base in (0..k).step_by(STRIP) {
             let end = (base + STRIP).min(k);
@@ -217,7 +217,7 @@ pub(super) unsafe fn paired<const WORDS: usize>(
     let count = slabs.count as usize;
     assert_eq!(slabs.bounds[count] as usize, m);
     let bands = n / 64;
-    (0..bands * count).into_par_iter().for_each(|task| {
+    tile_tasks(bands * count, &|task| {
         let index = task % bands;
         let slab = task / bands;
         let w = &weights[index * k * 2 * WORDS..(index + 1) * k * 2 * WORDS];
@@ -416,7 +416,10 @@ fn whole_bands_only_refine_unmasked_f32_direct_projections() {
         };
         layout
     };
-    assert_eq!(choose(201, 384, 384, 8), Direct);
+    assert_eq!(choose(127, 384, 384, 8), Direct);
+    assert_eq!(choose(128, 384, 384, 8), Whole48);
+    assert_eq!(choose(128, 512, 512, 8), Whole64);
+    assert_eq!(choose(201, 384, 384, 8), Whole48);
     assert_eq!(choose(402, 384, 384, 8), Whole48);
     assert_eq!(choose(804, 1536, 384, 8), Whole48);
     assert_eq!(choose(1608, 384, 1536, 8), Whole64);

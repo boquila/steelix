@@ -65,8 +65,7 @@ fn affine_swish(previous: &[Step], end: &Step, slots: &[Slot], uses: &[usize]) -
     })
 }
 
-pub(super) fn execute<'a>(op: &Op, src: impl Fn(usize) -> &'a [f32], dst: &mut [f32]) {
-    let x = src(0);
+pub(super) fn execute<'a>(op: &Op, x: &[f32], src: &dyn Fn(usize) -> &'a [f32], dst: &mut [f32]) {
     match *op {
         Op::Map(f) => {
             #[cfg(target_arch = "x86_64")]
@@ -472,7 +471,7 @@ fn full_and_partial_sum_panels_keep_the_reduction_order() {
             .collect();
         let mut y = vec![f32::NAN; 2 * inner];
         for kind in [Reduction::Sum, Reduction::Mean] {
-            execute(
+            super::execute(
                 &Op::Reduce {
                     kind,
                     width: 5,

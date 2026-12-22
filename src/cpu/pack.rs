@@ -22,7 +22,12 @@ fn compress_in_place(weights: &mut Vec<f32>) {
     weights.shrink_to_fit();
 }
 
-pub(super) fn projection(weights: &mut Vec<f32>, k: usize, n: usize, capacity: usize) {
+pub(super) fn projection(
+    weights: &mut Vec<f32>,
+    k: usize,
+    n: usize,
+    capacity: usize,
+) -> std::ops::Range<usize> {
     // A single nonzero discarded bit requires the entire FP32 layout.
     // Reject ordinary weights before allocating a compact panel.
     let candidate = weights
@@ -46,7 +51,7 @@ pub(super) fn projection(weights: &mut Vec<f32>, k: usize, n: usize, capacity: u
         {
             compress_in_place(weights);
         }
-        return;
+        return 0..weights.len();
     }
 
     // Each worker checks the low bits while it packs its own columns.
@@ -78,22 +83,36 @@ pub(super) fn projection(weights: &mut Vec<f32>, k: usize, n: usize, capacity: u
             });
         if exact {
             *weights = panels;
-            return;
+            return 0..weights.len();
         }
     }
-    let mut panels = vec![0.; capacity];
-    panels
-        .par_chunks_exact_mut(WIDTH * k)
+    // Each row contains two 64-byte vectors. Align the first one so
+    // neither vector straddles two cache lines on the repeated K scans.
+    let mut panels = Vec::<f32>::with_capacity(capacity + 15);
+    let start = panels.as_ptr().align_offset(64);
+    panels.resize(start, 0.);
+    let dest = &mut panels.spare_capacity_mut()[..capacity];
+    assert!(capacity.is_multiple_of(WIDTH * k));
+    dest.par_chunks_exact_mut(WIDTH * k)
         .with_min_len(2)
         .enumerate()
         .for_each(|(i, panel)| {
             let width = (n - i * WIDTH).min(WIDTH);
             for (row, v) in panel.as_chunks_mut::<WIDTH>().0.iter_mut().enumerate() {
                 let start = row * n + i * WIDTH;
-                v[..width].copy_from_slice(&weights[start..start + width]);
+                if width == WIDTH {
+                    v.write_copy_of_slice(&weights[start..start + WIDTH]);
+                } else {
+                    v[..width].write_copy_of_slice(&weights[start..start + width]);
+                    v[width..].fill(std::mem::MaybeUninit::new(0.));
+                }
             }
         });
+    // SAFETY: the prefix was initialized by resize. Each complete panel
+    // writes all k rows, including the zero padding of the final panel.
+    unsafe { panels.set_len(start + capacity) }
     *weights = panels;
+    start..start + capacity
 }
 
 // Work in stripes so the second pass moves contiguous tiles instead of scalars.
@@ -160,7 +179,7 @@ mod tests {
             let mut weights = Vec::with_capacity(k * padded);
             weights.extend((0..k * n).map(|i| f32::from_bits((i as u32 * 40503) << 16)));
             let mut direct = weights.clone();
-            projection(&mut direct, k, n, k * padded);
+            assert_eq!(projection(&mut direct, k, n, k * padded), 0..k * padded / 2);
             in_place(&mut weights, k, n);
             compress_in_place(&mut weights);
             assert_eq!(weights.len(), k * padded / 2);
