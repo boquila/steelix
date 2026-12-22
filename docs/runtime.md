@@ -43,6 +43,7 @@ Inspection skips operators and external weights. It cannot confirm that a model 
 | Model | Input | Preparation | Output |
 | --- | --- | --- | --- |
 | YOLO26n-seg | `[B, 3, 640, 640]` | Red, green and blue planes scaled to 0–1 | Raw detections and mask prototypes for the [dense export](performance-comparison.md#reproduce) |
+| SpeciesNet v4.0.0a | `[B, 480, 480, 3]` | RGB values scaled to 0–1, with the three colors together for each pixel | `Identity:0` contains 2,498 class scores per image |
 | DINOv3 ViT-S/16 | `[B, 3, 224, 224]` | Scale RGB to 0–1, subtract `[0.485, 0.456, 0.406]` and divide by `[0.229, 0.224, 0.225]` per channel | `image_embeds` describes each image with 384 values |
 | Perch v2 | `[B, 160000]` | Five seconds of mono audio at 32 kHz per clip | Labels, audio embeddings and spectrogram |
 | EmbeddingGemma 300M | Two INT64 arrays `[B, 128]` | Token IDs and a mask with 1 for text and 0 for padding | 768 values per token and 768 per passage |
@@ -151,5 +152,6 @@ python tools/compare.py yolo11n-seg.onnx --image photo.jpg
 | Compare CPU only | `--backend cpu` |
 | Use seeded random pixels | Omit `--image` |
 | Check one change | `python tools/quick.py yolo11n-seg --study hub` reuses the model downloaded above. It times both Steelix backends and checks outputs against ONNX Runtime CPU. |
+| Check several sizes | Add `--batches 1 4 8` to build once and test all three sizes. |
 | Focus on one backend | Add `--backend cpu` or `--backend wgpu`. [Choose another model or batch](../tools/ultralytics/README.md#try-one-change). |
 | Publish the README plot | [Prepare the models](performance-comparison.md#reproduce) and run the [final Windows comparison](../tools/ultralytics/README.md#match-the-graphics-api) with `--windows-control`. |

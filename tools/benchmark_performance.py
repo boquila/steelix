@@ -19,6 +19,7 @@ from study import (
     PHOTOS,
     SPECIESNET,
     THREADS,
+    digest as file_digest,
     host_identity,
     ort_build,
     verify_assets,
@@ -205,6 +206,7 @@ def stage_text(path, batches, cache):
     for batch in batches:
         folder = cache / str(batch)
         folder.mkdir(exist_ok=True, parents=True)
+        (folder / "model.onnx").unlink(missing_ok=True)
         shutil.copyfile(path / "model.onnx", folder / "model.onnx")
         weights = folder / "model.onnx_data"
         link_or_copy(path / weights.name, weights)
@@ -225,7 +227,7 @@ def stage_text(path, batches, cache):
             "dtype": "int64",
         }
 
-    def reference():
+    def reference(batches=batches):
         import onnxruntime as rt
 
         opts = rt.SessionOptions()
@@ -274,7 +276,7 @@ def export_signature(blob):
     }
 
 
-def stage(model, args, *, batches=None, cache=None):
+def stage(model, args, *, batches=None, cache=None, link=False):
     """Prepare the exact input bytes before deciding whether to run the CPU reference."""
     cache = cache or CACHE
     batches = BATCHES if batches is None else batches
@@ -282,24 +284,32 @@ def stage(model, args, *, batches=None, cache=None):
         return stage_text(args.text, batches, cache)
 
     path = args.yolo if model == "yolo26n-seg" else args.models / f"{model}.onnx"
-    data = path.read_bytes()
     exported = model == "yolo26n-seg"
-    digest = None if exported else sha256(data).hexdigest()
-    if not exported and digest != PINNED_MODELS[model]["sha256"]:
-        raise ValueError(f"{path.name} differs from study.json")
+    # Quick checks can stage a pinned graph without reading it into a Python
+    # bytes object or writing another copy for every batch.
+    data = path if link and not exported else path.read_bytes()
+    if not exported:
+        digest = file_digest(data) if isinstance(data, Path) else sha256(data).hexdigest()
+        if digest != PINNED_MODELS[model]["sha256"]:
+            raise ValueError(f"{path.name} differs from study.json")
     x, names = samples(model, args.assets, max(batches))
     sources = {}
     for batch in batches:
         folder = cache / str(batch)
         folder.mkdir(exist_ok=True, parents=True)
         graph = specialize(data, batch) if exported else data
-        (folder / "model.onnx").write_bytes(graph)
+        destination = folder / "model.onnx"
+        if isinstance(graph, Path):
+            link_or_copy(graph, destination)
+        else:
+            destination.unlink(missing_ok=True)
+            destination.write_bytes(graph)
         (folder / "input-shape.json").write_text(json.dumps(list(x[:batch].shape)))
         for filename in ("input-ids.bin", "attention-mask.bin", "model.onnx_data"):
             (folder / filename).unlink(missing_ok=True)
         x[:batch].tofile(folder / "input.bin")
         sources[batch] = {
-            "model_sha256": digest or sha256(graph).hexdigest(),
+            "model_sha256": sha256(graph).hexdigest() if exported else digest,
             "input_sha256": sha256(x[:batch].tobytes()).hexdigest(),
             "samples": names[:batch],
             "shape": list(x[:batch].shape),
@@ -307,7 +317,7 @@ def stage(model, args, *, batches=None, cache=None):
         if exported:
             sources[batch].update(export_signature(graph))
 
-    def reference():
+    def reference(batches=batches):
         import numpy as np
         import onnxruntime as rt
 

@@ -43,11 +43,13 @@ After preparing the assets, pick a graph. Add `--backend cpu` or `--backend wgpu
 | --- | --- |
 | Ultralytics export | `python tools/quick.py yolo26n-seg --study ultralytics --batch 8` |
 | BoquilaHub graph | `python tools/quick.py dinov3-vitl16 --study hub` |
-| Five-model README | `python tools/quick.py yolo26n-seg` |
+| Five-model README | `python tools/quick.py yolo26n-seg --batches 1 4 8` |
 
 `--dir PATH` also selects Ultralytics and uses that asset directory.
 
-Cargo builds only the incremental Steelix runner. Hub checks verify the file hash before using its saved shape. Python reuses ONNX Runtime CPU answers in `target/quick` for the same graph, inputs, thread count and ONNX Runtime build. Published runs bypass this cache.
+Cargo builds the incremental Steelix runner once for all requested batch sizes. The checks run in sequence. For shared model names, choose `--study suite` for the README samples or `--study hub` for seeded random inputs.
+
+Python runs ONNX Runtime CPU only for missing answers. The cache in `target/quick` checks the graph, inputs, thread count and ONNX Runtime build. Published runs bypass it.
 
 ## Try the adapter
 
