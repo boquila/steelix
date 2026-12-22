@@ -98,7 +98,7 @@ A batch is one call with several inputs. Compare bars within the same group and 
 
 ## All metrics
 
-**Empty** starts with a new NVIDIA shader cache for each launch. Other startup and memory results use fresh processes that share a shader cache. Validation can populate that cache.
+**Shared** lets the driver reuse GPU programs cached during validation. **Empty** measures first use in a separate sweep with a new NVIDIA shader cache for each launch. Both use fresh processes.
 
 {plot("metrics", "Steelix and ONNX Runtime wins, ties and missing results per metric")}
 
@@ -122,7 +122,7 @@ Each trial times 20 calls after 3 warm-ups for Ultralytics and 5 calls after 2 w
 
 ## Startup and slower calls
 
-**First result** includes loading. **Warm** is the median after warm-up. Compare **Shared** and **Empty** to see how reusing compiled GPU programs affects startup. Each bar shows a geometric mean across models in one task.
+**First result** includes loading and one inference. **Warm** is the median after warm-up. Bars show the geometric mean across models in each task.
 
 {plot("load", "Model load, first result and warm result in milliseconds with shared and empty shader caches")}
 
@@ -176,7 +176,7 @@ The [CSV](ultralytics.csv) includes score cutoffs, changed decisions, similarity
 - A separate trace identifies operations that ONNX Runtime WebGPU assigned to the CPU with the [Vulkan build](../tools/ultralytics/README.md#match-the-graphics-api).
 - The main timing test alternates runtime order across five trials. Each fresh process warms up three times before twenty timed calls. Throughput divides timed inputs by elapsed time. We take the median of five trials for throughput, load, first result, mean and median latency. Tail percentiles pool all 100 calls. Task plots use geometric means for rates and times and arithmetic means for memory and allocations.
 - Timing includes transfers and ends with outputs available on the host. Loading, image preparation, drawing and profiling are separate. Separate ten-call passes measure memory, Rust allocations and the Windows heap. Memory includes startup.
-- The empty-cache test isolates the NVIDIA driver cache. Windows can still cache model files. Load and first result use the median of three launches. A fourth measures memory. Every process gets its own empty directory and must write cache files.
+- The [published procedure](../tools/ultralytics/README.md#reproduce-both-studies) measures shared caches first. Each launch must write to its own new NVIDIA shader cache. Windows may reuse model files. Startup uses the median of three launches. A fourth measures memory through startup, three warm-ups and ten calls.
 - RAM uses the Windows peak working set. DXGI sums process-local video memory across adapters roughly every 5 ms and once at the end. Short VRAM spikes may go unobserved.
 - Each runtime comparison appears on both rows of the CSV. Filter to one runtime to count outcomes.
 

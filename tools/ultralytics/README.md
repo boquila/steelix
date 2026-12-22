@@ -17,22 +17,25 @@ The study covers every ONNX model the [pinned application downloads](https://git
 | Download and export | `python tools/ultralytics/prepare.py` |
 | Build Dawn for Vulkan | `python tools/ultralytics/dawn.py` |
 | Compare the image API | `python tools/ultralytics/verify_app.py --build` |
-| Measure the runtimes | `python tools/ultralytics/benchmark.py --build` |
+| Measure with a shared shader cache | `python tools/ultralytics/benchmark.py --build --passes verify timing memory allocations heap` |
+| Measure first use on Vulkan | `python tools/ultralytics/benchmark.py --passes cold-load cold-memory` |
 | Measure BoquilaHub with those binaries | `python tools/study.py`, then `python tools/benchmark_models.py study --dawn-vulkan target/ultralytics/dawn/build/webgpu_dawn.dll` |
 | Plot BoquilaHub | `python tools/study_report.py` |
 | Plot the complete studies | `python tools/ultralytics/report.py --collect target/ultralytics/results` |
 | List losses and output differences | `python tools/ultralytics/report.py --gate` |
 
+Run the two measurements separately with the same binaries and output directory. Output differences (`DIFF`) make the first command exit with status 1. Keep them and run the second command too. Resolve any `ERROR` entries before reporting.
+
 After preparing the assets, run `python tools/quick.py yolo26n-pose --batch 8 --backend wgpu` to try a change. It builds only the Steelix runner, checks outputs against ONNX Runtime CPU and keeps experimental timings out of both studies. Use `--study ultralytics` for names shared with the README suite.
 
 The combined report checks that both studies used the same host and executables. Keep the timing builds in place between runs.
 
-For one model, add `--models yolo26n-seg --batches 1` to the download, image API and runtime steps. Use separate outputs to preserve the full study.
+For one model, add `--models yolo26n-seg --batches 1` to the download, image API and both measurement steps. Use separate outputs to preserve the full study.
 
 | Step | Additional option |
 | --- | --- |
 | Compare the image API | `--output target/ultralytics/yolo26n-seg-app.jsonl` |
-| Measure the runtimes | `--output target/ultralytics/yolo26n-seg-results` |
+| Both measurements | `--output target/ultralytics/yolo26n-seg-results` |
 
 ## Try the adapter
 
@@ -99,7 +102,7 @@ Use the same library for the [detailed benchmarks](../../docs/performance-compar
 | Runtime | The same ONNX file and preprocessed inputs in separate processes. Each result is readable on the host. Timings exclude image decoding, resizing, drawing and file export. |
 | Helpers | Re-identification uses eight person crops. Text recognition and orientation use signs from the bus image. |
 | Accuracy | All outputs against ONNX Runtime CPU. WebGPU traces separate compute, copies and fallback. Raw differences trigger a CPU control using the same binary and threads with graph optimizations disabled. The driver reports strict mismatches with a nonzero exit after finishing the sweep. |
-| Measurement | Omit `--passes` to run all seven passes. With `--resume`, each model and batch reuses only complete passes in the original order. The default order runs validation first to prime the shared shader cache. Validation reruns even with `--resume`. Use a fresh output directory when comparing builds so an older cache cannot favor one runtime. |
+| Measurement | Start each build with a fresh output directory. `--resume` reuses complete passes in the original order. Validation always reruns when selected. Omitting `--passes` interleaves all seven passes per model and batch. |
 | First use | The Vulkan passes `cold-load` and `cold-memory` give each process an empty NVIDIA shader cache. The test verifies driver writes. The OS file cache stays intact. |
 
 The runtime harness needs NumPy, OpenCV, Python ONNX Runtime and Rust. Plotting also needs Matplotlib. The Windows heap pass needs the x64 MSVC AddressSanitizer component. The Rust benchmark uses ONNX Runtime 1.31.0 for every baseline and control. The Ultralytics runner records the Python package version. BoquilaHub also uses it for CPU references and detector checks.
