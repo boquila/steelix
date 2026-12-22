@@ -137,12 +137,27 @@ class StageTests(unittest.TestCase):
             image.save(self.root / path, format="PNG")
         with patch("benchmark_performance.verify_assets"):
             inputs, names = benchmark_performance.samples(study.SPECIESNET, self.root)
+            small, sources = benchmark_performance.samples(study.SPECIESNET, self.root, 1)
+        np.testing.assert_array_equal(small, inputs[:1])
+        self.assertEqual(sources, names[:1])
         self.assertEqual(inputs.shape, (8, 480, 480, 3))
         self.assertEqual(inputs.dtype, np.float32)
         self.assertEqual(len(set(names)), 8)
         np.testing.assert_array_equal(inputs[0, 0, 0], [1, 0, 0])
         np.testing.assert_array_equal(inputs[0, -1, -1], [0, 0, 1])
         np.testing.assert_array_equal(inputs[4:], inputs[:4, :, ::-1])
+
+    def test_single_clip_uses_only_the_first_audio_decoder(self):
+        import numpy as np
+
+        clip = np.zeros(160000, dtype="<f4")
+        with patch("benchmark_performance.verify_assets"), patch(
+            "benchmark_performance.subprocess.check_output", return_value=clip.tobytes()
+        ) as decode:
+            x, names = benchmark_performance.samples("perch-v2", self.root, 1)
+        decode.assert_called_once()
+        np.testing.assert_array_equal(x, clip[None])
+        self.assertEqual(names, ["bird.mp3 @ 0s"])
 
     def test_ort_build_ignores_provider_warnings(self):
         version = "ORT Build Info: git-branch=rel-1.31.0"

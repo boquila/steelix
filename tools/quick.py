@@ -1,5 +1,7 @@
 """Time one Steelix change and check the outputs against ONNX Runtime CPU."""
 import argparse
+from concurrent.futures import ThreadPoolExecutor
+from importlib import import_module
 import json
 import os
 from pathlib import Path
@@ -130,8 +132,14 @@ def main(argv=None):
     # Keep the catalog's hard-linked graphs separate from writable copies.
     cache = CACHE / source
     print(f"Quick check · {source} · {name} · batch {batch} · {RUNS} calls · incremental build", flush=True)
-    binary = build()
-    verify = prepare(source, name, batch, cache, args.dir.resolve())
+    # Overlap Cargo and native library loading with input preparation.
+    # Join both workers before timing even when using a cached CPU answer.
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        compiled = pool.submit(build)
+        provider = pool.submit(import_module, "onnxruntime")
+        verify = prepare(source, name, batch, cache, args.dir.resolve())
+        provider.result()
+        binary = compiled.result()
     failed = False
     for backend in [args.backend] if args.backend else study.BACKENDS:
         info, _ = suite.launch(

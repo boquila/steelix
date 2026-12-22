@@ -123,7 +123,7 @@ def specialize(data, batch):
     return model.SerializeToString()
 
 
-def samples(model, assets):
+def samples(model, assets, limit=max(BATCHES)):
     import numpy as np
     from PIL import Image
 
@@ -131,8 +131,11 @@ def samples(model, assets):
         clips = []
         sources = []
         clips_per_source = {"bird.mp3": 3, "audio.mp3": 4, "combined.mp3": 1}
-        verify_assets(assets, clips_per_source)
         for name, count in clips_per_source.items():
+            if len(clips) >= limit:
+                break
+            verify_assets(assets, (name,))
+            count = min(count, limit - len(clips))
             pcm = subprocess.check_output(
                 [
                     "ffmpeg",
@@ -156,8 +159,8 @@ def samples(model, assets):
             )
             sources.extend(f"{name} @ {i * 5}s" for i in range(count))
         return np.stack(clips), sources
-    verify_assets(assets, PHOTOS)
-    names = list(PHOTOS)
+    names = list(PHOTOS[:limit])
+    verify_assets(assets, names)
     side = {"dinov3-vits16": 224, SPECIESNET: 480, "yolo26n-seg": 640}[model]
     photos = []
     for name in names:
@@ -175,8 +178,9 @@ def samples(model, assets):
             ) / np.array([0.229, 0.224, 0.225], dtype=np.float32)
         photos.append(photo)
     # Preserve the original four inputs and use flipped views for batch 8.
-    photos.extend([photo[:, ::-1] for photo in photos])
-    names.extend([f"{name} (horizontal flip)" for name in names])
+    extra = limit - len(photos)
+    photos.extend([photo[:, ::-1] for photo in photos[:extra]])
+    names.extend([f"{name} (horizontal flip)" for name in names[:extra]])
     pixels = np.stack(photos)
     if model != SPECIESNET:
         pixels = pixels.transpose(0, 3, 1, 2)
@@ -274,29 +278,28 @@ def stage(model, args, *, batches=None, cache=None):
 
     path = args.yolo if model == "yolo26n-seg" else args.models / f"{model}.onnx"
     data = path.read_bytes()
-    if (
-        model != "yolo26n-seg"
-        and sha256(data).hexdigest() != PINNED_MODELS[model]["sha256"]
-    ):
+    exported = model == "yolo26n-seg"
+    digest = None if exported else sha256(data).hexdigest()
+    if not exported and digest != PINNED_MODELS[model]["sha256"]:
         raise ValueError(f"{path.name} differs from study.json")
-    x, names = samples(model, args.assets)
+    x, names = samples(model, args.assets, max(batches))
     sources = {}
     for batch in batches:
         folder = cache / str(batch)
         folder.mkdir(exist_ok=True, parents=True)
-        graph = specialize(data, batch) if model == "yolo26n-seg" else data
+        graph = specialize(data, batch) if exported else data
         (folder / "model.onnx").write_bytes(graph)
         (folder / "input-shape.json").write_text(json.dumps(list(x[:batch].shape)))
         for filename in ("input-ids.bin", "attention-mask.bin", "model.onnx_data"):
             (folder / filename).unlink(missing_ok=True)
         x[:batch].tofile(folder / "input.bin")
         sources[batch] = {
-            "model_sha256": sha256(graph).hexdigest(),
+            "model_sha256": digest or sha256(graph).hexdigest(),
             "input_sha256": sha256(x[:batch].tobytes()).hexdigest(),
             "samples": names[:batch],
             "shape": list(x[:batch].shape),
         }
-        if model == "yolo26n-seg":
+        if exported:
             sources[batch].update(export_signature(graph))
 
     def reference():

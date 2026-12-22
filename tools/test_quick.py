@@ -102,6 +102,7 @@ class QuickCheck(unittest.TestCase):
 
     def test_batch_two_selects_the_hub_study(self):
         with patch.object(quick, "build"), patch.object(quick, "prepare") as prepare, \
+                patch.dict("sys.modules", onnxruntime=stub_ort()), \
                 patch.object(quick.suite, "launch") as run, patch("sys.stdout", new_callable=io.StringIO):
             prepare.return_value.return_value = True, []
             run.return_value = dict(load_ns=100, elapsed_ns=1e9, latency_ns=[1e6] * quick.RUNS), None
