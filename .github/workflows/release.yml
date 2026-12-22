@@ -1,19 +1,20 @@
-name: CLI release
+name: Release downloads
 
 on:
   pull_request:
     branches: [main]
     paths:
       - .github/workflows/release.yml
-      - tools/package_cli.py
+      - tools/package_release.py
       - Cargo.toml
       - Cargo.lock
+      - LICENSE
+      - capi/**
+      - tests/fixtures/linear.onnx
       - src/bin/steelix/**
       - src/session/blocks.rs
       - src/session/inspect/**
       - tests/fixtures/identity.onnx
-      - tests/fixtures/linear.onnx
-      - LICENSE
   workflow_dispatch:
   release:
     types: [published]
@@ -25,39 +26,62 @@ jobs:
   build:
     name: Package ${{ matrix.platform }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
         include:
           - platform: linux-x86_64
             os: ubuntu-24.04
-            target: x86_64-unknown-linux-musl
+            target: x86_64-unknown-linux-gnu
+            cli: x86_64-unknown-linux-musl
           - platform: windows-x86_64
             os: windows-latest
             target: x86_64-pc-windows-msvc
           - platform: macos-arm64
             os: macos-15
             target: aarch64-apple-darwin
+            sdk_flags: -- -C link-arg=-Wl,-install_name,@rpath/libsteelix_c.dylib
     env:
       RUSTUP_TOOLCHAIN: '1.100.0'
       CARGO_PROFILE_RELEASE_STRIP: symbols
       CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-feature=+crt-static
+      CLI_TARGET: ${{ matrix.cli || matrix.target }}
+      RELEASE_TAG: ${{ github.event.release.tag_name }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 2
+      - name: Select affected downloads on pull requests
+        id: scope
+        shell: bash
+        run: |
+          affected() {
+            [[ "$GITHUB_EVENT_NAME" != pull_request ]] || ! git diff --quiet HEAD^1 HEAD -- \
+              .github/workflows/release.yml tools/package_release.py Cargo.toml Cargo.lock LICENSE "$@"
+          }
+          if affected capi tests/fixtures/linear.onnx; then echo "sdk=true" >> "$GITHUB_OUTPUT"; fi
+          if affected src/bin/steelix src/session/blocks.rs src/session/inspect tests/fixtures/identity.onnx; then
+            echo "cli=true" >> "$GITHUB_OUTPUT"
+          fi
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.12'
       - name: Install Rust
-        run: rustup toolchain install ${{ env.RUSTUP_TOOLCHAIN }} --profile minimal --target ${{ matrix.target }} --no-self-update
-      - name: Build standalone CLI
-        run: cargo build --locked --release --no-default-features --bin steelix --target ${{ matrix.target }}
-      - name: Package and inspect a model with the extracted CLI
-        env:
-          RELEASE_TAG: ${{ github.event.release.tag_name }}
-        run: python tools/package_cli.py ${{ matrix.target }} ${{ matrix.platform }}
+        run: rustup toolchain install ${{ env.RUSTUP_TOOLCHAIN }} --profile minimal --target ${{ env.CLI_TARGET }} --no-self-update
+      - name: Build and verify the standalone CLI
+        if: steps.scope.outputs.cli == 'true'
+        shell: bash
+        run: |
+          cargo build --locked --release --no-default-features --bin steelix --target "$CLI_TARGET"
+          python tools/package_release.py cli "$CLI_TARGET" ${{ matrix.platform }}
+      - name: Build the C SDK and run its packaged example
+        if: steps.scope.outputs.sdk == 'true'
+        shell: bash
+        run: |
+          cargo rustc --locked --release -p steelix-c --lib --target ${{ matrix.target }} ${{ matrix.sdk_flags }}
+          python tools/package_release.py sdk ${{ matrix.target }} ${{ matrix.platform }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: steelix-${{ matrix.platform }}
@@ -80,14 +104,19 @@ jobs:
           pattern: steelix-*
           merge-multiple: true
           path: dist
-      - name: Verify checksums
+      - name: Verify all six downloads before uploading
         working-directory: dist
-        run: |
-          checksums=(steelix-*.sha256)
-          test "${#checksums[@]}" -eq 3
-          sha256sum --check --strict "${checksums[@]}"
-      - name: Upload to the published release
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ github.event.release.tag_name }}
-        run: gh release upload "$RELEASE_TAG" dist/steelix-* --repo "$GITHUB_REPOSITORY"
+        run: |
+          files=()
+          for platform in linux-x86_64.tar.gz macos-arm64.tar.gz windows-x86_64.zip; do
+            for file in "steelix-$platform" "steelix-c-$platform"; do
+              digest=$(sha256sum "$file" | cut -d ' ' -f 1)
+              echo "$digest  $file" | diff -u "$file.sha256" -
+              files+=("$file" "$file.sha256")
+            done
+          done
+          gh release upload "$RELEASE_TAG" "${files[@]}" --repo "$GITHUB_REPOSITORY"
