@@ -2,7 +2,21 @@
 name = "steelix"
 version = "0.1.0"
 edition = "2024"
-description = "Steelix runtime for static ONNX inference on CPU and WGPU"
+license = "AGPL-3.0-only"
+repository = "https://github.com/boquila/steelix"
+description = "Steelix runtime for ONNX inference on CPU and WGPU, with a command-line model explorer"
+include = [
+    "/src/**",
+    "/tests/**",
+    "/examples/**",
+    "/docs/cli.md",
+    "/docs/logo.svg",
+    "/docs/assets/identity.svg",
+    "/docs/releases.md",
+    "/docs/runtime.md",
+    "/README.md",
+    "/LICENSE",
+]
 
 [features]
 default = ["wgpu"]

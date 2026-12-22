@@ -1,0 +1,92 @@
+name: CLI release
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - .github/workflows/release.yml
+      - tools/package_cli.py
+      - Cargo.toml
+      - Cargo.lock
+      - src/bin/steelix/**
+      - src/session/blocks.rs
+      - src/session/inspect/**
+      - tests/fixtures/identity.onnx
+      - LICENSE
+  workflow_dispatch:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Package ${{ matrix.platform }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-x86_64
+            os: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
+          - platform: windows-x86_64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+          - platform: macos-arm64
+            os: macos-15
+            target: aarch64-apple-darwin
+    env:
+      RUSTUP_TOOLCHAIN: '1.100.0'
+      CARGO_PROFILE_RELEASE_STRIP: symbols
+      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-feature=+crt-static
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - name: Install Rust
+        run: rustup toolchain install ${{ env.RUSTUP_TOOLCHAIN }} --profile minimal --target ${{ matrix.target }} --no-self-update
+      - name: Build standalone CLI
+        run: cargo build --locked --release --no-default-features --bin steelix --target ${{ matrix.target }}
+      - name: Package and inspect a model with the extracted CLI
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: python tools/package_cli.py ${{ matrix.target }} ${{ matrix.platform }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: steelix-${{ matrix.platform }}
+          path: target/dist/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+  publish:
+    name: Attach verified downloads
+    needs: build
+    if: github.event_name == 'release'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: steelix-*
+          merge-multiple: true
+          path: dist
+      - name: Verify checksums
+        working-directory: dist
+        run: |
+          checksums=(steelix-*.sha256)
+          test "${#checksums[@]}" -eq 3
+          sha256sum --check --strict "${checksums[@]}"
+      - name: Upload to the published release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: gh release upload "$RELEASE_TAG" dist/steelix-* --repo "$GITHUB_REPOSITORY"
