@@ -1,4 +1,95 @@
 use super::{declaration::*, model::*, plot, summary};
+use prost::{
+    Message,
+    encoding::{bytes, float, int32, int64, string},
+};
+
+#[test]
+fn external_files_are_deduplicated_and_keep_sparse_indices_separate() {
+    let external = |file: &str| {
+        let mut wire = vec![];
+        int32::encode(14, &1, &mut wire);
+        for (key, value) in [("location", file), ("private", "secret")] {
+            // Protobuf fields can be in either order. The value comes first here.
+            let mut field = vec![];
+            string::encode(2, &value.to_owned(), &mut field);
+            string::encode(1, &key.to_owned(), &mut field);
+            bytes::encode(13, &field, &mut wire);
+        }
+        Weight::decode(wire.as_slice()).unwrap()
+    };
+    let mut graph = Graph::default();
+    graph
+        .weights
+        .extend(["f", "b", "c", "a", "d", ""].map(external));
+    graph.sparse.push(Sparse {
+        values: external("a"),
+        indices: external("e"),
+        dims: vec![100],
+    });
+    let report = |full| summary::report(&Model::default(), &graph, 0, full);
+    let compact = report(false);
+    assert_eq!(
+        compact["external_files"],
+        serde_json::json!(["a", "b", "c", "d", "e"])
+    );
+    assert_eq!(compact["external_file_count"], 6);
+    assert_eq!(compact["unknown_external_locations"], 1);
+    let full = report(true);
+    assert_eq!(full["external_files"][5], "f");
+    assert_eq!(full["initializers"][6]["external_file"], "a");
+    assert_eq!(full["initializers"][6]["indices_external_file"], "e");
+    assert!(!full.to_string().contains("secret"));
+}
+
+#[test]
+fn detailed_settings_preserve_zero_and_skip_large_payloads() {
+    let mut wire = vec![];
+    let mut add = |name: &str, kind, value: &[u8]| {
+        let mut field = vec![];
+        string::encode(1, &name.into(), &mut field);
+        int32::encode(20, &kind, &mut field);
+        field.extend_from_slice(value);
+        bytes::encode(5, &field, &mut wire);
+    };
+    add("axis", 2, b"\x18\x00");
+    add("alpha", 1, b"\x15\0\0\0\0");
+    add("mode", 3, b"\x22\x07nearest");
+    add("axes", 7, b"\x40\x01\x42\x02\x00\x02"); // Mixed unpacked and packed values.
+    let mut data = vec![];
+    float::encode_packed(
+        7,
+        &[0.5, f32::NAN, f32::INFINITY, f32::NEG_INFINITY],
+        &mut data,
+    );
+    add("scales", 6, &data);
+    data.clear();
+    int64::encode_packed(8, &[1; 1000], &mut data);
+    add("long", 7, &data);
+    data.clear();
+    bytes::encode(4, &vec![b'a'; 257], &mut data);
+    add("long_text", 3, &data);
+    add("tensor", 4, b"\x2a\x01\xff"); // A deliberately opaque TensorProto.
+    let node = Node::decode(wire.as_slice()).unwrap();
+    let graph = Graph {
+        nodes: vec![node],
+        ..Default::default()
+    };
+    let report = summary::report(&Model::default(), &graph, 0, true);
+    let attrs = &report["nodes"][0]["attributes"];
+    assert_eq!(attrs["axis"], 0);
+    assert_eq!(attrs["mode"], "nearest");
+    assert_eq!(attrs["alpha"], 0.0);
+    assert_eq!(attrs["axes"], serde_json::json!([1, 0, 2]));
+    assert_eq!(
+        attrs["scales"],
+        serde_json::json!([0.5, "NaN", "Infinity", "-Infinity"])
+    );
+    assert_eq!(
+        report["nodes"][0]["omitted_attributes"],
+        serde_json::json!(["long", "long_text", "tensor"])
+    );
+}
 
 #[test]
 fn summaries_handle_custom_ops_symbols_external_and_sparse_weights() {
@@ -40,6 +131,7 @@ fn summaries_handle_custom_ops_symbols_external_and_sparse_weights() {
         elem: 1,
         dims: vec![2, 3],
         location: 1,
+        ..Default::default()
     });
     graph.sparse.push(Sparse {
         values: Weight {

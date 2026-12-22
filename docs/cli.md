@@ -19,7 +19,7 @@
 
 Use the full path to each tool if it is outside your PATH. Without `-o`, `plot` prints Graphviz DOT. A file destination must be a new `.dot` file.
 
-**For a large graph**, copy a name from the summary into `--focus`. Steelix outlines that value and draws the operations that produce or use it, with their inputs and outputs. A unique node name selects just that operation. Tensor names take priority.
+**For a large graph**, copy a name from the summary into `--focus`. Steelix outlines that value and draws its producer, consumers and up to three short settings per operation. A unique node name selects just that operation. Tensor names take priority.
 
 ## Read the summary
 
@@ -37,6 +37,7 @@ This estimates the parameter count. It counts all main-graph initializers, even 
 | Initializer data | Size of all saved arrays in [ONNX raw format](https://github.com/onnx/onnx/blob/main/onnx/onnx.proto), including external arrays and sparse indices. `?` means the size is unknown, for example with strings. Runtime RAM and VRAM use can differ. |
 | Largest initializers | Up to five saved arrays with known sizes, sorted by bytes. A sparse array shows its full shape and the bytes used by its stored values and indices. |
 | ONNX file · external tensors | Size of the graph file alone · number of initializer arrays stored separately, including sparse indices |
+| Declared files | Up to five distinct filenames from main-graph initializers. Use `--full` for all names. Steelix never checks the filesystem for these files. |
 
 Inspection also works with operations Steelix cannot execute. Check [runtime support](runtime.md#onnx-operators) before running inference.
 
@@ -44,11 +45,22 @@ Inspection also works with operations Steelix cannot execute. Check [runtime sup
 
 `--json` writes one object with `schema_version` set to `1`. It includes model metadata and exporter notes. Missing sizes are `null`.
 
+In PowerShell, inspect the first operation and trace its first output by name.
+
+```powershell
+$model = steelix summary model.onnx --json --full | ConvertFrom-Json
+$model.external_files
+$model.nodes[0].attributes
+steelix plot model.onnx --focus $model.nodes[0].outputs[0] -o layer.dot
+```
+
 | Field | How to read it |
 | --- | --- |
 | `inputs`, `outputs` | Each has a name, an element type, its ONNX type ID and a shape. `["batch", 3, null]` combines a named dimension, a fixed size and an unknown dimension. `[]` means a scalar and `null` means unknown rank. |
 | `operators`, `opsets` | Counts by operation and versions by domain. Counts group `ai.onnx` and the empty domain under `""`. Nodes and opsets keep the original spelling. |
 | `stored_values`, `initializer_bytes`, `largest_initializers` | The same totals and ranked arrays as the text summary. |
 | `--full` adds `nodes`, `intermediates`, `initializers` | Nodes follow graph order, indexed from zero. Match names across inputs and outputs to trace connections. Empty names preserve skipped optional slots. Only declared intermediate shapes appear. |
+| `external_files`, `unknown_external_locations` | Sorted filenames and a count of external tensors without a usable declaration. In `--full`, an initializer’s `external_file` or `indices_external_file` is `null` for absent, conflicting, invalid or oversized locations (over 64 KiB). |
+| `attributes`, `omitted_attributes` | Settings include numbers, numeric lists of up to 16 values and UTF-8 strings up to 256 bytes. Nonfinite numbers use `"NaN"`, `"Infinity"` or `"-Infinity"`. The second list names skipped settings, including tensor payloads. |
 
 The [original Steelix CLI](https://github.com/FL33TW00D/steelix) flags `--model-path` and `--output-path` still work. SVG rendering now runs separately. For speed and memory use, see [measured results](performance-comparison.md).

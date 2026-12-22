@@ -1,7 +1,7 @@
 use crate::model::{Graph, Initializer, Model, Node, description, element};
 use std::{
     cmp::Reverse,
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     io::{self, Write},
 };
 mod json;
@@ -11,6 +11,8 @@ struct Stats<'a> {
     operators: Vec<(&'a Node, usize)>,
     bytes: Option<u64>,
     external: usize,
+    files: BTreeSet<&'a str>,
+    unknown_locations: usize,
     largest: Vec<(u64, Initializer<'a>)>,
 }
 
@@ -26,9 +28,18 @@ fn stats(graph: &Graph) -> Stats<'_> {
 
     let mut bytes = Some(0_u64);
     let mut external = 0;
+    let mut files = BTreeSet::new();
+    let mut unknown_locations = 0;
     let mut largest = Vec::with_capacity(6);
     for w in graph.initializers() {
         external += w.external_tensors();
+        for array in std::iter::once(w.values).chain(w.indices) {
+            if let Some(file) = array.external_file() {
+                files.insert(file);
+            } else if array.location == 1 {
+                unknown_locations += 1;
+            }
+        }
         let size = w.bytes();
         bytes = bytes.and_then(|total| total.checked_add(size?));
         if let Some(n) = size {
@@ -41,6 +52,8 @@ fn stats(graph: &Graph) -> Stats<'_> {
         operators,
         bytes,
         external,
+        files,
+        unknown_locations,
         largest,
     }
 }
@@ -78,6 +91,18 @@ pub fn write(
     }
     let stats = stats(graph);
     initializers(out, graph, &stats)?;
+    if !stats.files.is_empty() {
+        writeln!(out, "Declared files    {}", stats.files.len())?;
+        for file in stats.files.iter().take(if full { usize::MAX } else { 5 }) {
+            writeln!(out, "  {}", preview(file, full))?;
+        }
+        if !full && stats.files.len() > 5 {
+            writeln!(out, "  … {} more (--full)", stats.files.len() - 5)?;
+        }
+    }
+    if stats.unknown_locations != 0 {
+        writeln!(out, "Unknown locations  {}", stats.unknown_locations)?;
+    }
     let inputs: Vec<_> = graph.inputs().collect();
     for (heading, values) in [
         ("Inputs", inputs),
@@ -90,12 +115,13 @@ pub fn write(
     }
 
     if let Some(&(peak, _)) = stats.largest.first() {
-        writeln!(out, "\nLargest initializers (known bytes)")?;
+        writeln!(out, "\nLargest initializers (known size)")?;
         for &(bytes, w) in &stats.largest {
             let bar = bar(bytes, peak);
             writeln!(
                 out,
-                "  {bar:<24} {bytes:>10}  {}  {} {:?}",
+                "  {bar:<24} {:>12}  {}  {} {:?}",
+                size(bytes),
                 clean(&w.values.name),
                 element(w.values.elem),
                 w.shape

@@ -132,7 +132,19 @@ pub fn write(out: &mut impl Write, graph: &Graph, focus: Option<&Focus<'_>>) -> 
         writeln!(out, "  v{i} [{style}label=\"{}\"]", escape(&label))?;
     }
     for (i, node) in nodes {
-        let label = format!("{}\n{}", node.operator(), node.name);
+        let mut label = node.operator();
+        if !node.name.is_empty() {
+            label.push('\n');
+            label.push_str(&node.name);
+        }
+        if focus.is_some() {
+            let settings = node.attributes.iter().filter_map(|attr| {
+                let value = attr.value()?;
+                let line = format!("\n{}={value}", attr.name());
+                (line.len() <= 64).then_some(line)
+            });
+            label.extend(settings.take(3));
+        }
         writeln!(
             out,
             "  n{i} [style=filled, fillcolor=\"#33DA72\", color=\"#1CB459\", label=\"{}\"]",

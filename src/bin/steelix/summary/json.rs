@@ -2,7 +2,7 @@
 use super::stats;
 use crate::{
     declaration::Value,
-    model::{Graph, Initializer, Model, element},
+    model::{Graph, Initializer, Model, Node, Weight, element},
 };
 use serde_json::{Value as Json, json};
 
@@ -24,9 +24,17 @@ pub fn report(model: &Model, graph: &Graph, bytes: u64, full: bool) -> Json {
         "initializer_count": graph.weights.len() + graph.sparse.len(),
         "sparse_count": graph.sparse.len(),
         "external_tensors": stats.external,
+        "external_file_count": stats.files.len(),
+        "unknown_external_locations": stats.unknown_locations,
         "initializer_bytes": stats.bytes,
         "stored_values": graph.weight_count(),
     });
+    result["external_files"] = stats
+        .files
+        .into_iter()
+        .take(if full { usize::MAX } else { 5 })
+        .map(Json::from)
+        .collect();
     result["opsets"] = model
         .opsets
         .iter()
@@ -41,19 +49,43 @@ pub fn report(model: &Model, graph: &Graph, bytes: u64, full: bool) -> Json {
     result["outputs"] = graph.outputs.iter().map(tensor).collect();
     result["largest_initializers"] = stats.largest.iter().map(|&(_, w)| initializer(w)).collect();
     if full {
-        result["initializers"] = graph.initializers().map(initializer).collect();
+        result["initializers"] = graph
+            .initializers()
+            .map(|w| {
+                let mut item = initializer(w);
+                if w.values.location == 1 {
+                    item["external_file"] = json!(w.values.external_file());
+                }
+                if w.indices.is_some_and(|t| t.location == 1) {
+                    item["indices_external_file"] =
+                        json!(w.indices.and_then(Weight::external_file));
+                }
+                item
+            })
+            .collect();
         result["intermediates"] = graph.intermediate.iter().map(tensor).collect();
         result["nodes"] = graph
             .nodes
             .iter()
             .enumerate()
-            .map(|(index, n)| {
-                json!({"index": index, "name": n.name, "domain": n.domain, "op_type": n.op,
-                "inputs": n.inputs, "outputs": n.outputs})
-            })
+            .map(|(index, n)| node(index, n))
             .collect();
     }
     result
+}
+
+fn node(index: usize, n: &Node) -> Json {
+    let mut attributes = serde_json::Map::new();
+    let mut omitted = vec![];
+    for attr in &n.attributes {
+        if let Some(value) = attr.value() {
+            attributes.insert(attr.name().to_owned(), value);
+        } else {
+            omitted.push(attr.name());
+        }
+    }
+    json!({"index": index, "name": n.name, "domain": n.domain, "op_type": n.op,
+        "inputs": n.inputs, "outputs": n.outputs, "attributes": attributes, "omitted_attributes": omitted})
 }
 
 fn tensor(v: &Value) -> Json {

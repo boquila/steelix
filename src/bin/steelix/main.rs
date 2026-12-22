@@ -28,7 +28,7 @@ Steelix | Inspect ONNX models without running them
 
   -m, --model-path PATH   Alternative to the positional model path
       --json              Write a structured summary for scripts
-      --full              Show all metadata in text or list nodes and weights in JSON
+      --full              Show all files and metadata. JSON adds nodes, settings and weights
       --focus NAME        Plot a tensor's producer and consumers or a named node
   -o, --output-path PATH  Save Graphviz DOT to a new .dot file (default stdout)
   -h, --help              Show this help

@@ -1,6 +1,8 @@
-//! Projection of ONNX ModelProto. Prost skips node attributes and tensor
-//! payloads, including external file paths. No operator registry is involved.
+//! Projection of ONNX ModelProto. Skip tensor payloads and keep external
+//! locations as labels only. No operator registry is involved.
+mod fields;
 use crate::declaration::Value;
+use fields::{Attribute, External};
 use prost::Message;
 use std::collections::{BTreeMap, HashSet};
 
@@ -64,6 +66,8 @@ pub struct Node {
     pub name: String,
     #[prost(string, tag = "4")]
     pub op: String,
+    #[prost(message, repeated, tag = "5")]
+    pub attributes: Vec<Attribute>,
     #[prost(string, tag = "7")]
     pub domain: String,
 }
@@ -76,6 +80,8 @@ pub struct Weight {
     pub elem: i32,
     #[prost(string, tag = "8")]
     pub name: String,
+    #[prost(message, repeated, tag = "13")]
+    pub external: Vec<External>,
     #[prost(int32, tag = "14")]
     pub location: i32,
 }
@@ -225,6 +231,15 @@ pub fn element(code: i32) -> String {
 }
 
 impl Weight {
+    pub fn external_file(&self) -> Option<&str> {
+        if self.location != 1 {
+            return None;
+        }
+        let mut files = self.external.iter().filter_map(External::location);
+        let file = files.next()?;
+        files.all(|other| other == file).then_some(file)
+    }
+
     pub fn count(&self) -> Option<u64> {
         self.dims
             .iter()
