@@ -1,0 +1,16 @@
+[package]
+name = "steelix-c"
+version.workspace = true
+edition = "2024"
+license = "AGPL-3.0-only"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[features]
+default = ["wgpu"]
+wgpu = ["steelix/wgpu"]
+
+[dependencies]
+steelix = { path = "..", default-features = false }

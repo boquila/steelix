@@ -75,6 +75,9 @@ int main(int argc, char **argv) {
     CHECK(steelix_open(argv[1], &options, &session) != STEELIX_OK && !session);
 
     dims[1] = 2;
+    options.batch_size = 3;
+    CHECK(steelix_open(argv[1], &options, &session) == STEELIX_INVALID_ARGUMENT && !session);
+    options.batch_size = 0;
     options.backend = argc == 3 ? STEELIX_WGPU : STEELIX_CPU;
     CHECK(steelix_open(argv[1], &options, &session) == STEELIX_OK && session);
     CHECK(exercise(session, options.backend) == 0);

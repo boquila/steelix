@@ -24,11 +24,27 @@ static int infer(SteelixSession *session) {
     return 0;
 }
 
+#ifdef _WIN32
+#include <windows.h>
+int wmain(int argc, wchar_t **argv) {
+#else
 int main(int argc, char **argv) {
+#endif
     if (argc != 2) {
         fprintf(stderr, "Usage: infer linear.onnx\n");
         return 1;
     }
+#ifdef _WIN32
+    // Allow three UTF-8 bytes for every UTF-16 code unit on the command line.
+    char path[3 * 32768];
+    if (!WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, argv[1], -1,
+                             path, sizeof(path), NULL, NULL)) {
+        fprintf(stderr, "Cannot convert path to UTF-8\n");
+        return 1;
+    }
+#else
+    const char *path = argv[1];
+#endif
     if (steelix_abi_version() != STEELIX_ABI_VERSION) {
         fprintf(stderr, "Steelix library and header are incompatible\n");
         return 1;
@@ -36,7 +52,7 @@ int main(int argc, char **argv) {
     printf("Steelix %s\n", steelix_version());
 
     SteelixSession *session = NULL;
-    if (steelix_open(argv[1], NULL, &session) != STEELIX_OK) {
+    if (steelix_open(path, NULL, &session) != STEELIX_OK) {
         fprintf(stderr, "%s\n", steelix_last_error());
         return 1;
     }

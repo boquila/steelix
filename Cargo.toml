@@ -1,6 +1,15 @@
+[workspace]
+members = ["capi"]
+default-members = ["."]
+exclude = ["tools/benchmark", "target"]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+
 [package]
 name = "steelix"
-version = "0.1.0"
+version.workspace = true
 edition = "2024"
 license = "AGPL-3.0-only"
 repository = "https://github.com/boquila/steelix"
@@ -10,6 +19,7 @@ include = [
     "/tests/**",
     "/examples/**",
     "/docs/cli.md",
+    "/docs/c-api.md",
     "/docs/logo.svg",
     "/docs/assets/identity.svg",
     "/docs/releases.md",
