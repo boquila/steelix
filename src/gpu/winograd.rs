@@ -23,12 +23,19 @@ fn coefficients(weights: &[f32], stride: usize, at: usize) -> [[f32; 4]; 4] {
     std::array::from_fn(|x| transform([rows[0][x], rows[1][x], rows[2][x]]))
 }
 
-fn pack_filter(k: usize, n: usize, weights: &[f32]) -> Option<Vec<f32>> {
-    if weights.len() != 9 * k * n {
-        return None;
-    }
+// Reuse a single transform buffer across filter uploads.
+pub(super) fn expand_into(
+    [k, n]: [usize; 2],
+    weights: &[f32],
+    dst: &mut Vec<f32>,
+) -> crate::Result<()> {
+    anyhow::ensure!(
+        weights.len() == 9 * k * n,
+        "invalid deferred convolution filter"
+    );
+    debug_assert!(admissible(k, weights));
     const PANEL: usize = 16 * INPUTS * OUTPUTS;
-    let mut dst = vec![0.; 16 * k * n];
+    dst.resize(16 * k * n, 0.);
     dst.par_chunks_exact_mut(PANEL)
         .enumerate()
         .for_each(|(panel, dst)| {
@@ -45,7 +52,7 @@ fn pack_filter(k: usize, n: usize, weights: &[f32]) -> Option<Vec<f32>> {
                 }
             }
         });
-    Some(dst)
+    Ok(())
 }
 
 fn eligible(c: Conv) -> bool {
@@ -156,9 +163,10 @@ pub(super) fn finish(p: &mut Plan, selected: &[usize]) -> crate::Result<()> {
 }
 
 // Only filters that passed admissible() reach upload.
-pub(super) fn expand([k, n]: [usize; 2], weights: &[f32]) -> crate::Result<Vec<f32>> {
-    debug_assert!(admissible(k, weights));
-    pack_filter(k, n, weights).ok_or_else(|| anyhow::anyhow!("invalid deferred convolution filter"))
+pub(super) fn expand(shape: [usize; 2], weights: &[f32]) -> crate::Result<Vec<f32>> {
+    let mut dst = Vec::new();
+    expand_into(shape, weights, &mut dst)?;
+    Ok(dst)
 }
 
 pub(super) fn bind(cmd: &mut Command<'_>) {

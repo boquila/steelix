@@ -1285,7 +1285,7 @@ fn portable_retry_keeps_a_transformed_filter_across_upload_pages() -> Result<()>
         return Ok(());
     }
 
-    // The full transform spans the eight-MiB page boundary.
+    // The full transform needs a third page, so the first must be reused.
     let (k, n) = (384, 352);
     let mut weights = vec![0.; 9 * k * n];
     for i in 0..n {
