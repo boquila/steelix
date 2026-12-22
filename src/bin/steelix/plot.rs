@@ -48,7 +48,7 @@ pub fn focus<'a>(graph: &'a Graph, name: &'a str) -> Result<Focus<'a>> {
         );
         ensure!(
             !nodes.is_empty(),
-            "unknown tensor or node {name:?}. List names with summary --json --full"
+            "unknown tensor or node {name:?}. Use plot without --focus to see the full graph"
         );
         ensure!(
             nodes.len() == 1,
@@ -138,12 +138,12 @@ pub fn write(out: &mut impl Write, graph: &Graph, focus: Option<&Focus<'_>>) -> 
             label.push_str(&node.name);
         }
         if focus.is_some() {
-            let settings = node.attributes.iter().filter_map(|attr| {
-                let value = attr.value()?;
-                let line = format!("\n{}={value}", attr.name());
-                (line.len() <= 64).then_some(line)
-            });
-            label.extend(settings.take(3));
+            label.extend(
+                node.attributes
+                    .iter()
+                    .filter_map(|attr| attr.label())
+                    .take(3),
+            );
         }
         writeln!(
             out,

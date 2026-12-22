@@ -14,10 +14,6 @@ pub struct Model {
     pub producer: String,
     #[prost(string, tag = "3")]
     pub version: String,
-    #[prost(string, tag = "4")]
-    pub domain: String,
-    #[prost(int64, optional, tag = "5")]
-    pub model_version: Option<i64>,
     #[prost(string, tag = "6")]
     pub description: String,
     #[prost(message, repeated, tag = "7")]
@@ -149,8 +145,7 @@ impl Graph {
 }
 
 impl Node {
-    // Both spellings refer to the standard operator set. Keep the original
-    // wire domain for per-node inspection.
+    // Both spellings refer to the standard operator set.
     pub fn operator_domain(&self) -> &str {
         if self.domain == "ai.onnx" {
             ""
@@ -240,7 +235,7 @@ impl Weight {
         entries.next().is_none().then_some(file)
     }
 
-    pub fn count(&self) -> Option<u64> {
+    fn count(&self) -> Option<u64> {
         self.dims
             .iter()
             .try_fold(1_u64, |n, &d| n.checked_mul(d.try_into().ok()?))

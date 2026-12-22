@@ -4,8 +4,21 @@ use prost::{
     encoding::{bytes, float, int32, int64, string},
 };
 
+fn summary_text(model: &Model, graph: &Graph, full: bool) -> String {
+    let mut bytes = vec![];
+    summary::write(&mut bytes, model, graph, 1024, full).unwrap();
+    String::from_utf8(bytes).unwrap()
+}
+
+fn focused_dot(graph: &Graph, name: &str) -> String {
+    let selection = plot::focus(graph, name).unwrap();
+    let mut bytes = vec![];
+    plot::write(&mut bytes, graph, Some(&selection)).unwrap();
+    String::from_utf8(bytes).unwrap()
+}
+
 #[test]
-fn external_files_are_deduplicated_and_keep_sparse_indices_separate() {
+fn external_files_are_deduplicated_and_include_sparse_indices() {
     let external = |file: &str| {
         let mut wire = vec![];
         int32::encode(14, &1, &mut wire);
@@ -32,23 +45,16 @@ fn external_files_are_deduplicated_and_keep_sparse_indices_separate() {
         indices: external("e"),
         dims: vec![100],
     });
-    let report = |full| summary::report(&Model::default(), &graph, 0, full);
-    let compact = report(false);
-    assert_eq!(
-        compact["external_files"],
-        serde_json::json!(["a", "b", "c", "d", "e"])
-    );
-    assert_eq!(compact["external_file_count"], 6);
-    assert_eq!(compact["unknown_external_locations"], 1);
-    let full = report(true);
-    assert_eq!(full["external_files"][5], "f");
-    assert_eq!(full["initializers"][6]["external_file"], "a");
-    assert_eq!(full["initializers"][6]["indices_external_file"], "e");
-    assert!(!full.to_string().contains("secret"));
+    let compact = summary_text(&Model::default(), &graph, false);
+    assert!(compact.contains("Declared files    6\n  a\n  b\n  c\n  d\n  e\n  … 1 more (--full)"));
+    assert!(compact.contains("Unknown locations  1"));
+    let full = summary_text(&Model::default(), &graph, true);
+    assert!(full.contains("  e\n  f\n"));
+    assert!(!full.contains("secret"));
 }
 
 #[test]
-fn detailed_settings_preserve_zero_and_skip_large_payloads() {
+fn focused_plots_show_short_settings_and_skip_large_payloads() {
     let mut wire = vec![];
     let mut add = |name: &str, kind, value: &[u8]| {
         let mut field = vec![];
@@ -75,25 +81,31 @@ fn detailed_settings_preserve_zero_and_skip_large_payloads() {
     bytes::encode(4, &vec![b'a'; 257], &mut data);
     add("long_text", 3, &data);
     add("tensor", 4, b"\x2a\x01\xff"); // A deliberately opaque TensorProto.
-    let node = Node::decode(wire.as_slice()).unwrap();
-    let graph = Graph {
-        nodes: vec![node],
+    // Focus both nodes so each has room for three settings.
+    let mut first = Node::decode(wire.as_slice()).unwrap();
+    first.outputs.push("mid".into());
+    let second = Node {
+        inputs: vec!["mid".into()],
+        attributes: first.attributes.split_off(3),
         ..Default::default()
     };
-    let report = summary::report(&Model::default(), &graph, 0, true);
-    let attrs = &report["nodes"][0]["attributes"];
-    assert_eq!(attrs["axis"], 0);
-    assert_eq!(attrs["mode"], "nearest");
-    assert_eq!(attrs["alpha"], 0.0);
-    assert_eq!(attrs["axes"], serde_json::json!([1, 0, 2]));
-    assert_eq!(
-        attrs["scales"],
-        serde_json::json!([0.5, "NaN", "Infinity", "-Infinity"])
-    );
-    assert_eq!(
-        report["nodes"][0]["omitted_attributes"],
-        serde_json::json!(["long", "long_text", "tensor"])
-    );
+    let graph = Graph {
+        nodes: vec![first, second],
+        ..Default::default()
+    };
+    let dot = focused_dot(&graph, "mid");
+    for setting in [
+        "axis=0",
+        "alpha=0.0",
+        r#"mode=\"nearest\""#,
+        "axes=[1, 0, 2]",
+        "scales=[0.5, NaN, inf, -inf]",
+    ] {
+        assert!(dot.contains(setting), "{dot}");
+    }
+    for omitted in ["long=", "long_text=", "tensor="] {
+        assert!(!dot.contains(omitted), "{dot}");
+    }
 }
 
 #[test]
@@ -160,51 +172,29 @@ fn summaries_handle_custom_ops_symbols_external_and_sparse_weights() {
             ..Default::default()
         });
     }
-    let mut bytes = vec![];
     assert_eq!(graph.weight_count(), Some(8));
-    summary::write(&mut bytes, &model, &graph, 1024, false).unwrap();
-    let text = String::from_utf8(bytes).unwrap();
+    let text = summary_text(&model, &graph, false);
     for field in [
+        r#"A model\nwith "notes""#,
+        "α → β",
         "Inputs (1)",
         "float16 [batch, ?]",
         "Stored values     8",
         "Initializer data  44 bytes",
         "External tensors  2",
+        "20 bytes  s  float16 [100]",
         "2 distinct",
+        "2  Add",
         "example::Add",
         "… (--full)",
     ] {
         assert!(text.contains(field), "{text}");
     }
-    assert_eq!(element(999), "unknown(999)");
-    let mut bytes = vec![];
-    summary::write(&mut bytes, &model, &graph, 1024, true).unwrap();
-    assert!(String::from_utf8(bytes).unwrap().contains(&"α".repeat(150)));
-
-    let report = summary::report(&model, &graph, 1024, true);
-    assert_eq!(report["model_description"], model.description);
-    assert_eq!(report["graph_description"], graph.description);
-    assert_eq!(report["metadata"]["classes"], "α".repeat(150));
-    assert_eq!(
-        report["inputs"][0]["shape"],
-        serde_json::json!(["batch", null])
-    );
-    assert_eq!(report["operators"][0]["count"], 2);
-    assert_eq!(report["operators"][0]["domain"], "");
-    assert_eq!(report["operators"][1]["domain"], "example");
-    assert_eq!(report["nodes"][1]["domain"], "ai.onnx");
-    assert_eq!(report["initializer_bytes"], 44);
-    assert_eq!(report["external_tensors"], 2);
-    let sparse = &report["largest_initializers"][1];
-    assert_eq!(sparse["bytes"], 20);
-    assert_eq!(sparse["shape"], serde_json::json!([100]));
-    assert_eq!(sparse["stored_values"], 2);
-    assert_eq!(sparse["external"], true);
-    assert_eq!(sparse["sparse"], true);
+    assert!(summary_text(&model, &graph, true).contains(&"α".repeat(150)));
 }
 
 #[test]
-fn json_preserves_unknowns_and_ranks_only_known_sizes() {
+fn summary_preserves_unknowns_and_ranks_only_known_sizes() {
     let output = |name: &str, shape| Value {
         name: name.into(),
         ty: Some(Type {
@@ -231,15 +221,18 @@ fn json_preserves_unknowns_and_ranks_only_known_sizes() {
             ..Default::default()
         });
     }
-    let result = summary::report(&Model::default(), &graph, 0, true);
-    assert!(result["outputs"][0]["shape"].is_null());
-    assert_eq!(result["outputs"][0]["element_type_id"], 999);
-    assert_eq!(result["outputs"][1]["shape"], serde_json::json!([]));
-    assert!(result["initializer_bytes"].is_null());
-    let largest = result["largest_initializers"].as_array().unwrap();
-    assert_eq!(largest.len(), 5);
-    assert_eq!(largest[0]["name"], "a");
-    assert_eq!(largest[4]["name"], "e");
+    let text = summary_text(&Model::default(), &graph, false);
+    assert!(text.contains("rank?  unknown(999) ?"));
+    assert!(text.contains("scalar  unknown(999) []"));
+    assert!(text.contains("Initializer data  ?"));
+    let largest: Vec<_> = text
+        .lines()
+        .filter_map(|row| row.split_once(" bytes  ").map(|(_, label)| label))
+        .collect();
+    assert_eq!(
+        largest,
+        ["a", "b", "c", "d", "e"].map(|name| format!("{name}  float32 []"))
+    );
 }
 
 #[test]
@@ -259,18 +252,12 @@ fn focus_follows_one_tensor_across_fanout_or_selects_a_unique_node() {
             ..Default::default()
         });
     }
-    let render = |name| {
-        let selection = plot::focus(&graph, name).unwrap();
-        let mut bytes = vec![];
-        plot::write(&mut bytes, &graph, Some(&selection)).unwrap();
-        String::from_utf8(bytes).unwrap()
-    };
-    let mid = render("mid");
+    let mid = focused_dot(&graph, "mid");
     assert!(mid.contains("first"));
     assert_eq!(mid.matches("dup").count(), 2);
     assert!(!mid.contains("last"));
     assert!(mid.contains("penwidth=3"));
-    assert_eq!(render("last").matches("Abs").count(), 1);
+    assert_eq!(focused_dot(&graph, "last").matches("Abs").count(), 1);
     assert!(plot::focus(&graph, "dup").is_err());
 }
 

@@ -10,9 +10,7 @@
 | Build from this checkout | `cargo build --locked --release --no-default-features --bin steelix` |
 | Try the [model shown above](../tests/fixtures/identity.onnx) | `target/release/steelix summary tests/fixtures/identity.onnx` |
 | Print just the number of stored values | `steelix weights model.onnx` |
-| See full model metadata, including long class lists | `steelix summary model.onnx --full` |
-| Read shapes, sizes and metadata in a script | `steelix summary model.onnx --json` |
-| List the main graph’s operations, connections and saved arrays | `steelix summary model.onnx --json --full` |
+| See all weight filenames and full metadata | `steelix summary model.onnx --full` |
 | Check whether a trusted model loads on CPU | `steelix check model.onnx` |
 | Check a batch of four | `steelix check model.onnx --batch 4` |
 | Fill in two inputs with unknown dimensions | `steelix check model.onnx --shape input_ids=2,128 --shape attention_mask=2,128` |
@@ -47,27 +45,5 @@ This estimates the parameter count. It counts all main-graph initializers, even 
 `summary`, `weights` and `plot` can inspect models with missing weights or unsupported operations. **`check` loads a real Steelix CPU session** and may use substantial memory. Use trusted files only. It reads external weights, resolves the shapes and exits with a nonzero status on failure. No predictions are made. [Operator support](runtime.md#onnx-operators) can vary by backend.
 
 With `--batch`, compare the requested batch with the execution batch. A request for four and an execution batch of one means the CPU processes each sample separately. Include the same batch size in every supplied shape.
-
-## JSON for scripts
-
-`--json` writes one object with `schema_version` set to `1`. It includes model metadata and exporter notes. Missing sizes are `null`.
-
-In PowerShell, inspect the first operation and trace its first output by name.
-
-```powershell
-$model = steelix summary model.onnx --json --full | ConvertFrom-Json
-$model.external_files
-$model.nodes[0].attributes
-steelix plot model.onnx --focus $model.nodes[0].outputs[0] -o layer.dot
-```
-
-| Field | How to read it |
-| --- | --- |
-| `inputs`, `outputs` | Each has a name, an element type, its ONNX type ID and a shape. `["batch", 3, null]` combines a named dimension, a fixed size and an unknown dimension. `[]` means a scalar and `null` means unknown rank. |
-| `operators`, `opsets` | Counts by operation and versions by domain. Counts group `ai.onnx` and the empty domain under `""`. Nodes and opsets keep the original spelling. |
-| `stored_values`, `initializer_bytes`, `largest_initializers` | The same totals and ranked arrays as the text summary. |
-| `--full` adds `nodes`, `intermediates`, `initializers` | Nodes follow graph order, indexed from zero. Match names across inputs and outputs to trace connections. Empty names preserve skipped optional slots. Only declared intermediate shapes appear. |
-| `external_files`, `unknown_external_locations` | Sorted filenames and a count of external tensors without a usable declaration. In `--full`, an initializer’s `external_file` or `indices_external_file` is `null` for absent, duplicate, invalid or oversized locations (over 64 KiB). |
-| `attributes`, `omitted_attributes` | Settings include numbers, numeric lists of up to 16 values and UTF-8 strings up to 256 bytes. Nonfinite numbers use `"NaN"`, `"Infinity"` or `"-Infinity"`. The second list names skipped settings, including tensor payloads. |
 
 The [original Steelix CLI](https://github.com/FL33TW00D/steelix) flags `--model-path` and `--output-path` still work. SVG rendering now runs separately. For speed and memory use, see [measured results](performance-comparison.md).
