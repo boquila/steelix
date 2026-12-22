@@ -167,11 +167,12 @@ enum Panels {
 
 #[cfg(target_arch = "x86_64")]
 fn panels(m: usize, k: usize, n: usize, workers: usize) -> Panels {
-    if m >= 384
+    if m >= 128
         && k >= 768
         && n >= 512
         && n.is_multiple_of(64)
         && let Some(rows) = simd::projection::Slabs::plan(m, n / 64, workers)
+        && rows.has_full_blocks()
     {
         Panels::Paired(rows)
     } else if (128..512).contains(&m) && k >= 768 && n.is_multiple_of(256) {
@@ -316,7 +317,11 @@ impl Cpu {
             0
         };
         #[cfg(target_arch = "x86_64")]
-        if is_x86_feature_detected!("avx512f") {
+        // Enter the session pool once for the full packing pass.
+        pool.install(|| {
+            if !is_x86_feature_detected!("avx512f") {
+                return;
+            }
             // Masked sequences often contain runs of identical padded rows.
             // Scan standalone projections only when attention uses a mask.
             // Multi-projection groups can amortize the scan on their own.
@@ -368,7 +373,7 @@ impl Cpu {
                     };
                     for &id in &s.src[1..3] {
                         let w = p.slots[id].initial.as_mut().unwrap();
-                        let range = pool.install(|| pack::projection(w, k, n, k * n));
+                        let range = pack::projection(w, k, n, k * n);
                         layout.packed(id, range);
                     }
                     continue;
@@ -399,7 +404,7 @@ impl Cpu {
                         .checked_next_multiple_of(32)
                         .and_then(|v| v.checked_mul(k))
                 {
-                    let range = pool.install(|| pack::projection(weights, k, n, capacity));
+                    let range = pack::projection(weights, k, n, capacity);
                     let words = range.len();
                     layout.packed(s.src[1], range);
                     kernels[index] = if matches!(s.op, Op::MatMul { .. }) {
@@ -450,34 +455,29 @@ impl Cpu {
                     }
                     if uses[id] == 1
                         && simd::winograd::eligible(c)
-                        && let Some(packed) = pool.install(|| simd::winograd::pack(c, weights))
+                        && let Some(packed) = simd::winograd::pack(c, weights)
                     {
                         p.slots[id].initial = Some(packed);
                         scratch = scratch.max(simd::winograd::size(c));
                         kernels[index] = Kernel::Winograd;
                         continue;
                     }
-                    if let Some(&slot) = shared.get(&(id, c.output[3], simd::wide(c))) {
+                    let n = c.output[3];
+                    // A single complete panel already has the required order.
+                    if matches!(n, 8 | 16 | 32) {
+                        continue;
+                    }
+                    if let Some(&slot) = shared.get(&(id, n, simd::wide(c))) {
                         s.src[1] = slot;
                         continue;
                     }
-                    let n = c.output[3];
-                    let width = if (simd::wide(c) && n > 16) || n.is_multiple_of(32) {
-                        32
+                    let (panels, range) = if (simd::wide(c) && n > 16) || n.is_multiple_of(32) {
+                        pack::dense::<32>(weights, n)
                     } else if n.is_multiple_of(16) {
-                        16
+                        pack::dense::<16>(weights, n)
                     } else {
-                        8
+                        pack::dense::<8>(weights, n)
                     };
-                    let rows = weights.len() / n;
-                    let mut panels = vec![0.; rows * n.next_multiple_of(width)];
-                    for (j, block) in panels.chunks_exact_mut(width * rows).enumerate() {
-                        for (row, v) in block.chunks_exact_mut(width).enumerate() {
-                            let start = row * n + j * width;
-                            let len = (n - j * width).min(width);
-                            v[..len].copy_from_slice(&weights[start..start + len]);
-                        }
-                    }
                     if uses[id] == 1 {
                         p.slots[id].initial = Some(panels);
                     } else {
@@ -485,13 +485,14 @@ impl Cpu {
                         s.src[1] = p.slots.len();
                         shared.insert((id, n, simd::wide(c)), s.src[1]);
                         p.slots.push(Slot {
-                            size: panels.len(),
+                            size: range.len(),
                             initial: Some(panels),
                         });
                     }
+                    layout.packed(s.src[1], range);
                 }
             }
-        }
+        });
         let (input, steps) = layout.lower(&mut p, &mut kernels)?;
         // Borrow session-owned result buffers as working storage. Constants,
         // aliases and oversized slots stay in the arena and use a readback copy.

@@ -1,5 +1,6 @@
-//! Pack projection weights once at session creation.
+//! Pack projection and convolution weights once at session creation.
 use rayon::prelude::*;
+use std::{mem::MaybeUninit, ops::Range};
 
 const ROWS: usize = 32;
 const WIDTH: usize = 32;
@@ -27,7 +28,7 @@ pub(super) fn projection(
     k: usize,
     n: usize,
     capacity: usize,
-) -> std::ops::Range<usize> {
+) -> Range<usize> {
     // A single nonzero discarded bit requires the entire FP32 layout.
     // Reject ordinary weights before allocating a compact panel.
     let candidate = weights
@@ -86,15 +87,24 @@ pub(super) fn projection(
             return 0..weights.len();
         }
     }
-    // Each row contains two 64-byte vectors. Align the first one so
-    // neither vector straddles two cache lines on the repeated K scans.
+    let (panels, range) = dense::<WIDTH>(weights, n);
+    *weights = panels;
+    range
+}
+
+// The input is row-major. Group each worker's columns together and pad
+// the last panel so every repeated scan can load complete vectors.
+pub(super) fn dense<const WIDTH: usize>(weights: &[f32], n: usize) -> (Vec<f32>, Range<usize>) {
+    let panel_len = WIDTH.checked_mul(weights.len() / n).unwrap();
+    let capacity = panel_len.checked_mul(n.div_ceil(WIDTH)).unwrap();
+    // Align the first row so each 16-float load fits in one cache line.
     let mut panels = Vec::<f32>::with_capacity(capacity + 15);
     let start = panels.as_ptr().align_offset(64);
     panels.resize(start, 0.);
     let dest = &mut panels.spare_capacity_mut()[..capacity];
-    assert!(capacity.is_multiple_of(WIDTH * k));
-    dest.par_chunks_exact_mut(WIDTH * k)
-        .with_min_len(2)
+    // Avoid splitting small filters into tiny tasks.
+    dest.par_chunks_exact_mut(panel_len)
+        .with_min_len((16384 / panel_len).max(2))
         .enumerate()
         .for_each(|(i, panel)| {
             let width = (n - i * WIDTH).min(WIDTH);
@@ -104,15 +114,14 @@ pub(super) fn projection(
                     v.write_copy_of_slice(&weights[start..start + WIDTH]);
                 } else {
                     v[..width].write_copy_of_slice(&weights[start..start + width]);
-                    v[width..].fill(std::mem::MaybeUninit::new(0.));
+                    v[width..].fill(MaybeUninit::new(0.));
                 }
             }
         });
-    // SAFETY: the prefix was initialized by resize. Each complete panel
-    // writes all k rows, including the zero padding of the final panel.
+    // SAFETY: resize initialized the prefix. The remaining length is an
+    // exact multiple of panel_len, and every row includes its tail padding.
     unsafe { panels.set_len(start + capacity) }
-    *weights = panels;
-    start..start + capacity
+    (panels, start..start + capacity)
 }
 
 // Work in stripes so the second pass moves contiguous tiles instead of scalars.
@@ -168,6 +177,30 @@ fn in_place(weights: &mut Vec<f32>, k: usize, n: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dense_panels_are_aligned_and_pad_only_missing_channels() {
+        fn check<const W: usize>() {
+            let rows = 97;
+            for n in [W + 1, 2 * W, 33 * W - 1] {
+                let input: Vec<_> = (1..=rows * n).map(|i| i as f32).collect();
+                let (data, range) = dense::<W>(&input, n);
+                let packed = &data[range];
+                assert_eq!(packed.as_ptr().align_offset(64), 0);
+                assert_eq!(packed.len(), rows * n.next_multiple_of(W));
+                for (i, panel) in packed.chunks_exact(W * rows).enumerate() {
+                    for (src, dst) in input.chunks_exact(n).zip(panel.as_chunks::<W>().0) {
+                        let live = &src[i * W..n.min((i + 1) * W)];
+                        assert_eq!(&dst[..live.len()], live);
+                        assert!(dst[live.len()..].iter().all(|v| v.to_bits() == 0));
+                    }
+                }
+            }
+        }
+        check::<8>();
+        check::<16>();
+        check::<32>();
+    }
 
     #[test]
     fn in_place_compression_keeps_padded_panels_bit_exact() {

@@ -860,28 +860,29 @@ pub(super) fn map_rows<const BIASED: bool>(kind: Map, x: &[f32], bias: &[f32], d
     let width = if BIASED { bias.len() } else { 16 };
     assert!(width > 0 && width.is_multiple_of(16));
     assert!(x.len() >= dst.len() && dst.len().is_multiple_of(width));
-    dst.par_chunks_exact_mut(width)
-        .with_min_len((8192 / width).max(1))
-        .zip(x.par_chunks_exact(width))
-        .flat_map_iter(|(out, row)| {
-            out.as_chunks_mut::<16>()
-                .0
-                .iter_mut()
-                .zip(row.as_chunks::<16>().0)
-                .enumerate()
-        })
-        .for_each(|(i, (out, input))| {
-            // SAFETY: each slice has exactly 16 elements. A biased row
-            // has the same number of complete vectors as the bias.
-            unsafe {
-                let v = _mm512_loadu_ps(input.as_ptr());
-                let v = if BIASED {
-                    let b = _mm512_loadu_ps(bias.as_ptr().add(i * 16));
-                    _mm512_add_ps(v, b)
-                } else {
-                    v
-                };
-                _mm512_storeu_ps(out.as_mut_ptr(), map_vector(kind, v));
+    // Give each task complete rows and walk its vectors sequentially.
+    let block = width * (8192 / width).max(1);
+    dst.par_chunks_mut(block)
+        .zip(x.par_chunks(block))
+        .for_each(|(out, input)| {
+            for (out, row) in out.chunks_exact_mut(width).zip(input.chunks_exact(width)) {
+                let pairs = out
+                    .as_chunks_mut::<16>()
+                    .0
+                    .iter_mut()
+                    .zip(row.as_chunks::<16>().0);
+                for (i, (dst, src)) in pairs.enumerate() {
+                    // SAFETY: all rows and the optional bias contain full vectors.
+                    unsafe {
+                        let v = _mm512_loadu_ps(src.as_ptr());
+                        let v = if BIASED {
+                            _mm512_add_ps(v, _mm512_loadu_ps(bias.as_ptr().add(16 * i)))
+                        } else {
+                            v
+                        };
+                        _mm512_storeu_ps(dst.as_mut_ptr(), map_vector(kind, v));
+                    }
+                }
             }
         })
 }
