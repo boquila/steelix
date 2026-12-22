@@ -4,7 +4,7 @@
 
 The evolution of ONNX Runtime
 
-**[Quick start](#quick-start) · [Downloads](docs/releases.md) · [Performance](docs/performance-comparison.md) · [Study cases](#study-cases) · [80 Operators](docs/runtime.md#onnx-operators)**
+**[Quick start](#quick-start) · [Downloads](docs/releases.md) · [Performance](docs/performance-comparison.md) · [Case studies](#case-studies) · [80 Operators](docs/runtime.md#onnx-operators)**
 
 </div>
 
@@ -12,7 +12,7 @@ The evolution of ONNX Runtime
 
 Five models measured on [Steelix `5e9a057`](https://github.com/boquila/steelix/commit/5e9a0577dff2589317635bb6ad2791bae84a106a)
 
-## Study cases
+## Case studies
 
 [BoquilaHub · 36 models](docs/hub.md) · [Ultralytics · 110 models](docs/ultralytics.md) · [All 110 in one plot](docs/assets/ultralytics-all.svg?raw=1)
 
