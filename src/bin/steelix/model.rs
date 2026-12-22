@@ -83,14 +83,20 @@ pub struct Sparse {
 }
 
 impl Graph {
+    pub fn initializers(&self) -> impl Iterator<Item = &Weight> + Clone {
+        self.weights
+            .iter()
+            .chain(self.sparse.iter().map(|s| &s.values))
+    }
+
+    pub fn weight_count(&self) -> Option<u64> {
+        self.initializers()
+            .try_fold(0_u64, |sum, t| sum.checked_add(t.count()?))
+    }
+
     pub fn inputs(&self) -> impl Iterator<Item = &Value> {
         // Older ONNX exports also list initializers as graph inputs.
-        let weights: HashSet<_> = self
-            .weights
-            .iter()
-            .map(|w| &w.name)
-            .chain(self.sparse.iter().map(|s| &s.values.name))
-            .collect();
+        let weights: HashSet<_> = self.initializers().map(|w| &w.name).collect();
         self.inputs
             .iter()
             .filter(move |v| !weights.contains(&v.name))
@@ -170,7 +176,7 @@ pub fn element(code: i32) -> String {
 }
 
 impl Weight {
-    pub fn count(&self) -> Option<u64> {
+    fn count(&self) -> Option<u64> {
         self.dims
             .iter()
             .try_fold(1_u64, |n, &d| n.checked_mul(d.try_into().ok()?))

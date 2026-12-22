@@ -24,6 +24,26 @@ fn summary_reads_a_real_onnx_file() {
 }
 
 #[test]
+fn weights_prints_only_a_number_on_success() {
+    // Gemm has a 2 × 3 weight matrix and three biases.
+    for (model, expected) in [(MODEL, "0\n"), ("tests/fixtures/linear.onnx", "9\n")] {
+        let output = cli().args(["weights", model]).output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(output.stdout, expected.as_bytes());
+        assert!(output.stderr.is_empty());
+    }
+
+    for args in [
+        vec!["weights", "Cargo.toml"],
+        vec!["weights", MODEL, "--full"],
+    ] {
+        let output = cli().args(args).output().unwrap();
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+    }
+}
+
+#[test]
 fn plot_accepts_legacy_flags_and_only_creates_new_dot_files() {
     let path =
         Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("model-{}.dot", std::process::id()));

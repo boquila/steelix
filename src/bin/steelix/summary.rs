@@ -51,18 +51,13 @@ pub fn write(
 }
 
 fn initializers(out: &mut impl Write, graph: &Graph) -> io::Result<()> {
-    let values = graph
-        .weights
-        .iter()
-        .chain(graph.sparse.iter().map(|s| &s.values));
+    let values = graph.initializers();
     let mut arrays = values
         .clone()
         .chain(graph.sparse.iter().map(|s| &s.indices));
     let external = arrays.clone().filter(|t| t.location == 1).count();
     let bytes = arrays.try_fold(0_u64, |sum, t| sum.checked_add(t.bytes()?));
-    let count = values
-        .clone()
-        .try_fold(0_u64, |sum, t| sum.checked_add(t.count()?));
+    let count = graph.weight_count();
     writeln!(
         out,
         "Initializers      {} ({} sparse)",

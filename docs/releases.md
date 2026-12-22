@@ -19,4 +19,4 @@ Compare the result with the matching `.sha256` file. Extract the archive and run
 | Recover an interrupted upload | Upload only the missing files from the same workflow run. The workflow preserves existing assets. |
 | Check the Rust package locally | `cargo package --locked` builds the packaged source without publishing it. |
 
-Each build extracts its archive, checks the license and version, and tests both commands on a sample ONNX file. Publishing the Rust library to crates.io is a separate step.
+Each build extracts its archive, checks the license and version, and tests all three commands on a sample ONNX file. Publishing the Rust library to crates.io is a separate step.
