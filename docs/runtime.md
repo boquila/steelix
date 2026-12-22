@@ -125,9 +125,11 @@ These operators cover the ONNX graphs in the [BoquilaHub](hub.md) and [Ultralyti
 | [Caller-built plans](../src/backend/direct.rs) | CPU and WGPU check slot sizes, input counts and operand shapes at compile time. Supply valid runtime indices and exact input and output buffers. |
 | [CPU](../src/cpu) | Reuse the session's Rayon thread pool and tensor buffers. AVX-512 kernels reuse packed weights. Eligible 3 × 3 filters share a Winograd scratch buffer across layers. |
 | [WGPU](../src/gpu) | Reuse pipelines, bind groups, tensor and transfer buffers. The portable path records a compute pass per call. Fused attention avoids storing a full table of token scores. |
+| [WGPU/Vulkan weight upload](../src/gpu/replay/weights.rs) | During loading, the CPU reuses one buffer to transform filters. For large uploads it can fill one page while the GPU copies the other. The two pages use 8 MiB total and are released before inference. |
 | [WGPU (Vulkan HAL)](../src/gpu/replay.rs) | Replay a pre-recorded command buffer on compatible Windows and Linux devices. Independent dispatches run together. Later groups reuse their storage. If one device buffer would exceed the limit, Steelix tries a smaller layout before falling back to portable WGPU. |
 | [Classifier fusion](../src/import/fold.rs) | Combine matrix multiplication and maximum selection when only the highest score is needed. Each clip keeps its own scores. |
-| New device | Implement `backend::Backend::compile` and return a `backend::Executable`. Allocate once per slot and fill the provided outputs in `run`. Override `compile_owned` to take ownership of the weights. |
+| [New device](../src/backend.rs) | Implement `backend::Backend::compile` and return a `backend::Executable`. Allocate buffers once and fill the provided outputs in `run`. |
+| [Device startup](../src/gpu/opening.rs) | Use `prepare` to start device setup during model import. Override `compile_owned` to take ownership of the weights. Both hooks are optional. |
 
 Slot sizes are capacities in floats. Step lengths describe the current output. Copy steps may fill different ranges of one destination.
 
@@ -148,5 +150,6 @@ python tools/compare.py yolo11n-seg.onnx --image photo.jpg
 | Include WGPU tests | `cargo test --release -- --include-ignored` |
 | Compare CPU only | `--backend cpu` |
 | Use seeded random pixels | Omit `--image` |
-| Check one change | `python tools/quick.py yolo26n-seg --batch 1` checks both Steelix backends against ONNX Runtime CPU. |
+| Check one change | `python tools/quick.py yolo11n-seg --study hub` reuses the model downloaded above. It times both Steelix backends and checks outputs against ONNX Runtime CPU. |
+| Focus on one backend | Add `--backend cpu` or `--backend wgpu`. [Choose another model or batch](../tools/ultralytics/README.md#try-one-change). |
 | Publish the README plot | [Prepare the models](performance-comparison.md#reproduce) and run the [final Windows comparison](../tools/ultralytics/README.md#match-the-graphics-api) with `--windows-control`. |
