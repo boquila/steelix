@@ -96,6 +96,17 @@ pub(crate) enum OutputData {
     ),
 }
 
+/// A tensor's contiguous values, borrowed in their declared ONNX type.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
+pub enum TensorData<'a> {
+    Float32(&'a [f32]),
+    UInt8(&'a [u8]),
+    Int32(&'a [i32]),
+    Int64(&'a [i64]),
+    Bool(&'a [bool]),
+}
+
 pub struct Tensor {
     pub(crate) shape: Vec<usize>,
     pub(crate) data: Vec<f32>,
@@ -216,7 +227,31 @@ impl Tensor {
         }
     }
 
-    /// Backend FP32 values. For declared ONNX types, use try_extract_tensor.
+    /// Borrow the typed values without copying, even when the type is known only at runtime.
+    ///
+    /// ```
+    /// # use steelix::{Session, TensorData};
+    /// # fn inspect(session: &mut Session, input: &[f32]) -> steelix::Result<()> {
+    /// for (name, output) in session.infer(input)?.iter() {
+    ///     match output.data() {
+    ///         TensorData::Float32(values) => println!("{name} has {} floats", values.len()),
+    ///         TensorData::Int64(ids) => println!("{name} has {} integers", ids.len()),
+    ///         _ => {}
+    ///     }
+    /// }
+    /// # Ok(()) }
+    /// ```
+    pub fn data(&self) -> TensorData<'_> {
+        match &self.typed {
+            OutputData::Float | OutputData::Shared(..) => TensorData::Float32(self.as_slice()),
+            OutputData::UInt8(v) => TensorData::UInt8(v),
+            OutputData::Int32(v) => TensorData::Int32(v),
+            OutputData::Int64(v) => TensorData::Int64(v),
+            OutputData::Bool(v) => TensorData::Bool(v),
+        }
+    }
+
+    /// Backend FP32 values. For declared ONNX types, use [Self::data] or [Self::try_extract_tensor].
     pub fn as_slice(&self) -> &[f32] {
         match &self.typed {
             OutputData::Shared(storage, range) => &storage.as_ref().as_ref()[range.clone()],

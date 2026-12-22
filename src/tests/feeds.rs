@@ -96,7 +96,7 @@ fn dynamic_feeds_reorder_by_name_and_reuse_output_storage() {
             .all(|v| v.is_i64() && v.shape() == [2, 2])
     );
     assert_eq!(session.execution_batch_size(), 2);
-    assert!(session.infer::<1>(&[0.; 4]).is_err());
+    assert!(session.infer(&[0.; 4]).is_err());
     let a = array![[9i64, 4], [0, -1]];
     let b = [2, 0, 3, -7];
     assert!(TensorRef::from_i64_array_view(a.t()).is_err());
@@ -109,13 +109,9 @@ fn dynamic_feeds_reorder_by_name_and_reuse_output_storage() {
     assert_eq!(output["out"].shape(), [2, 2]);
     assert_eq!(output["out"].as_slice(), [7., 4., -3., 6.]);
     let ptr = output[0].as_slice().as_ptr();
-    let [output] = session
-        .run(inputs![right(), left()])
-        .unwrap()
-        .as_array()
-        .unwrap();
-    assert_eq!(output.as_slice(), [-7., -4., 3., -6.]);
-    assert_eq!(output.as_slice().as_ptr(), ptr);
+    let output = session.run(inputs![right(), left()]).unwrap();
+    assert_eq!(output[0].as_slice(), [-7., -4., 3., -6.]);
+    assert_eq!(output[0].as_slice().as_ptr(), ptr);
 }
 
 #[test]
@@ -150,7 +146,7 @@ fn rejects_bad_feeds_without_leaving_stale_values() {
 fn single_int64_input_uses_exact_round_trip_not_a_magnitude_limit() {
     let bytes = graph(&[("ids", 7, &[2])], vec![cast("ids", "out")]);
     let mut session = Session::builder().commit_from_memory(&bytes).unwrap();
-    assert!(session.infer::<1>(&[0.; 2]).is_err());
+    assert!(session.infer(&[0.; 2]).is_err());
     let ids = TensorRef::from_i64_slice([2], &[16_777_218, i64::MIN]).unwrap();
     assert_eq!(
         session.run(inputs!["ids"=>ids]).unwrap()[0].as_slice(),
@@ -184,6 +180,50 @@ fn integer_and_float_feeds_can_have_different_lengths() {
         session.run(inputs!["scale"=>scale,"ids"=>ids()]).unwrap()[0].as_slice(),
         [0.5, 1., -6., -8.]
     );
+}
+
+#[test]
+fn discover_inputs_and_outputs_at_runtime() -> crate::Result<()> {
+    let single = model(
+        &[2],
+        vec![
+            node("Abs", &["x"], &["positive"]),
+            node("Relu", &["x"], &["relu"]),
+        ],
+        vec![],
+        &["relu", "positive"],
+    );
+    let mixed = graph(
+        &[("indices", 7, &[2]), ("weight", 1, &[2])],
+        vec![
+            cast("indices", "v"),
+            node("Mul", &["v", "weight"], &["out"]),
+        ],
+    );
+    for (bytes, expected) in [
+        (single, &[("relu", [0., 4.]), ("positive", [3., 4.])][..]),
+        (mixed, &[("out", [-6., 12.])][..]),
+    ] {
+        let mut session = Session::builder().commit_from_memory(&bytes)?;
+        let mut feeds = Vec::with_capacity(session.inputs().len());
+        for input in session.inputs() {
+            let data = if input.is_i64() {
+                TensorRef::from_i64_slice(input.shape(), &[2, 3])?
+            } else {
+                TensorRef::from_slice(input.shape(), &[-3., 4.])?
+            };
+            feeds.push(inputs![data]);
+        }
+        for _ in 0..2 {
+            let out = session.run(feeds.as_slice())?;
+            assert_eq!(out.len(), expected.len());
+            for ((name, tensor), (key, values)) in out.iter().zip(expected) {
+                assert_eq!(name, *key);
+                assert_eq!(tensor.as_slice(), values);
+            }
+        }
+    }
+    Ok(())
 }
 
 fn external_graph(location: &str, offset: u64) -> Vec<u8> {
@@ -256,7 +296,7 @@ fn external_initializers_share_a_bounded_model_relative_file() {
         Session::from_file(&path)
     };
     let mut session = open(&bytes).unwrap();
-    let [out] = session.infer(&[2., 9.]).unwrap();
+    let [out] = session.infer(&[2., 9.]).unwrap().as_array().unwrap();
     assert_eq!(out.as_slice(), [5., 3.5]);
     let x = TensorRef::from_slice([2], &[2., 9.]).unwrap();
     assert_eq!(

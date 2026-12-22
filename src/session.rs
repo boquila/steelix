@@ -282,34 +282,30 @@ impl Session {
         &self.outputs
     }
 
-    /// Run one contiguous FP32 input and borrow exactly `N` outputs in ONNX graph order.
+    /// Run one contiguous FP32 input and borrow all outputs in ONNX graph order.
     ///
     /// Arrange values in row-major order for the session's input shape, including
-    /// the batch. Steelix checks the value count and output count before running.
+    /// the batch. Steelix checks the value count before running.
     /// Use [Self::run] for explicit shapes, names, multiple inputs or INT64 data.
     ///
     /// The next run reuses the output buffers. Copy only results you need to keep.
     ///
     /// ```no_run
     /// # use steelix::Session;
-    /// # fn detect(pixels: &[f32]) -> steelix::Result<()> {
+    /// # fn inspect(values: &[f32]) -> steelix::Result<()> {
     /// let mut session = Session::from_file("model.onnx")?;
-    /// let [boxes, masks] = session.infer(pixels)?;
-    /// println!("{:?} {:?}", boxes.shape(), masks.shape());
+    /// for (name, tensor) in session.infer(values)?.iter() {
+    ///     println!("{name} {:?}", tensor.shape());
+    /// }
     /// # Ok(()) }
     /// ```
-    pub fn infer<const N: usize>(&mut self, data: &[f32]) -> Result<&[Tensor; N]> {
+    pub fn infer(&mut self, data: &[f32]) -> Result<SessionOutputs<'_>> {
         let input = match self.inputs.as_slice() {
             [input] if input.element_type() == ElementType::Float32 => input,
             _ => anyhow::bail!("infer requires one FP32 input. Use Session::run for other inputs"),
         };
-        ensure!(
-            self.outputs.len() == N,
-            "expected {N} outputs, model has {}",
-            self.outputs.len()
-        );
         let input = TensorRef::from_slice(input.shape(), data)?;
-        self.run((None, input))?.as_array()
+        self.run((None, input))
     }
 
     /// Run positional or named feeds. Input data is borrowed for this call.

@@ -17,14 +17,39 @@
 
 | What you have | Rust |
 | --- | --- |
-| One contiguous `f32` input | `let [boxes, masks] = session.infer(&pixels)?;` |
+| One contiguous `f32` input | `let out = session.infer(&pixels)?;` checks the value count |
 | Names, explicit dimensions or multiple inputs | `let out = session.run(inputs!["images" => input])?;` with a `TensorRef` for each input |
-| A known output order | `let [boxes, masks] = out.as_array()?;` checks the exact count and borrows the results |
+| Any output count | `out.iter()` yields each `(name, tensor)` in model order |
+| An unknown output type | Match `tensor.data()` on `TensorData::Float32(values)`, `Int64`, `Int32`, `UInt8` or `Bool`. Each holds a borrowed slice. |
+| Two outputs in a known order | `let [boxes, masks] = out.as_array()?;` checks the exact count and follows `session.outputs()` order |
 | A known output name | `out.get("output0")` scans names without allocating. `out["output0"]` panics if absent. |
 
-`infer` checks the number of values and outputs before running. Lay out values in the row-major order of `session.inputs()[0].shape()`, including the batch. A flat slice cannot detect swapped axes. Both array patterns follow `session.outputs()` order, regardless of the names you give the variables.
+Lay out values in the row-major order of `session.inputs()[0].shape()`, including the batch. A flat slice cannot detect swapped axes.
 
 **Why `mut`?** Each run overwrites the session's working memory and output buffers. Rust keeps those buffers borrowed until the last use of the results. Copy only values you need after the next run.
+
+### Discover inputs and outputs at runtime
+
+Build a list in model order. Here `integers(name)` and `floats(name)` look up your app's input slices by name.
+
+```rust
+use steelix::{TensorRef, inputs};
+
+let mut feeds = Vec::with_capacity(session.inputs().len());
+for input in session.inputs() {
+    let data = if input.is_i64() {
+        TensorRef::from_i64_slice(input.shape(), integers(input.name())?)?
+    } else {
+        TensorRef::from_slice(input.shape(), floats(input.name())?)?
+    };
+    feeds.push(inputs![data]);
+}
+for (name, tensor) in session.run(feeds.as_slice())?.iter() {
+    println!("{name} {:?}", tensor.shape());
+}
+```
+
+`TensorRef` copies the dimensions and borrows your data. Positional inputs keep the list independent of the session, so you can reuse it while those slices stay valid.
 
 ## Model support
 

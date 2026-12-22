@@ -1,6 +1,6 @@
 use super::{model, node};
 use crate::{
-    Result, Session, TensorRef,
+    Result, Session, TensorData, TensorRef,
     backend::{Backend, Executable, Plan},
     value::Tensor,
 };
@@ -31,7 +31,9 @@ fn infer_borrows_in_graph_order_and_reuses_run_storage() -> Result<()> {
     assert!(std::ptr::eq(alias, &out["alias"]));
     let ptr = sum.as_slice().as_ptr();
 
-    let [abs, sum, alias] = session.infer(&x.map(|v| -v))?;
+    let out = session.infer(&x.map(|v| -v))?;
+    assert!(out.iter().map(|(name, _)| name).eq(["a", "sum", "alias"]));
+    let [abs, sum, alias] = out.as_array()?;
     assert_eq!(sum.as_slice().as_ptr(), ptr);
     assert_eq!(sum.as_slice(), x.map(|v| v.abs() - v));
     assert_eq!(abs.as_slice(), x.map(f32::abs));
@@ -40,25 +42,11 @@ fn infer_borrows_in_graph_order_and_reuses_run_storage() -> Result<()> {
 }
 
 #[test]
-fn infer_checks_input_length_and_output_count_before_execution() -> Result<()> {
-    struct NeverRun;
-    impl Backend for NeverRun {
-        fn compile(&self, _: &Plan) -> Result<Box<dyn Executable>> {
-            Ok(Box::new(Self))
-        }
-    }
-    impl Executable for NeverRun {
-        fn run(&mut self, _: &[f32], _: &mut [Tensor]) -> Result<()> {
-            unreachable!("invalid arguments must fail before inference")
-        }
-    }
-    let mut session = Session::builder()
-        .with_backend(NeverRun)
-        .commit_from_memory(&graph())?;
-    assert!(session.infer::<2>(&[0.; 9]).is_err());
-    assert!(session.infer::<4>(&[0.; 9]).is_err());
-    assert!(session.infer::<3>(&[0.; 8]).is_err());
-    assert!(session.infer::<3>(&[0.; 10]).is_err());
+fn infer_checks_the_full_input_length() -> Result<()> {
+    let mut session = Session::builder().commit_from_memory(&graph())?;
+    assert!(session.infer(&[0.; 8]).is_err());
+    assert!(session.infer(&[0.; 10]).is_err());
+    assert_eq!(session.infer(&[0.; 9])?.len(), 3);
     Ok(())
 }
 
@@ -68,6 +56,10 @@ fn shared_output_bounds_and_ownership() -> Result<()> {
     check_traits::<Tensor>();
     let storage = Arc::new(vec![1., 2., 3., 4.]);
     let mut x = Tensor::from_shared(vec![1, 3], storage.clone(), 1)?;
+    let TensorData::Float32(values) = x.data() else {
+        panic!("expected shared floats")
+    };
+    assert!(std::ptr::eq(values, &storage[1..]));
     assert_eq!(x.try_extract_tensor::<f32>()?, (&[1, 3][..], &storage[1..]));
     assert_eq!(
         x.try_extract_array::<f32>()?.as_ptr(),
@@ -114,7 +106,7 @@ fn reject_missing_borrowed_outputs() -> Result<()> {
         s.run(inputs![TensorRef::from_slice([3, 3], &[0.; 9])?])
             .is_err()
     );
-    assert!(s.infer::<3>(&[0.; 9]).is_err());
+    assert!(s.infer(&[0.; 9]).is_err());
     Ok(())
 }
 
