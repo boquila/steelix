@@ -45,4 +45,4 @@ fn main() -> steelix::Result<()> {
 
 `infer` takes one flat `f32` input. Use [`run` for named, integer or multiple inputs](docs/runtime.md#run-a-model). Each call reuses the session’s buffers.
 
-[CPU and WGPU setup](docs/runtime.md) · [Run the benchmarks](docs/performance-comparison.md#reproduce)
+[CPU and WGPU setup](docs/runtime.md) · [Run the benchmarks](docs/performance-comparison.md#reproduce) · [AGPL-3.0-only](LICENSE)
