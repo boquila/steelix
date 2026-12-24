@@ -104,6 +104,12 @@ The program verifies SHA-256 on downloads and cached files. Interrupted transfer
 
 **Pushes run the existing binary.** Open **Run YOLO11n at batch 1** for throughput and warm latency. The JSON field `build.revision` identifies the tested code. Changes to the source take effect after a new [manual package build](.github/workflows/build-steelix-bench.yml). Packaging uses [PowerShell and Python](tools/portable/build.ps1) and produces one ZIP per platform. These builds have no publisher signature or Apple notarization.
 
+### Test a CPU change on Apple Silicon
+
+Push the runtime commit to this repository. From a clean `steelix-bench` checkout with Node and GitHub CLI, run `node tools/mac/try.mjs COMMIT`. The command commits and pushes only the test settings here, waits for [Mac CPU](https://github.com/boquila/steelix/actions/workflows/mac-cpu.yml) and prints the results.
+
+The quick run compares the candidate, current main and ONNX Runtime on one Mac using YOLO11n at batch 1 with two threads. Add a second commit to include a previous candidate. Add `--full` for batches 1, 4 and 8 with separate peak memory and allocation passes. Both modes verify the graph, inputs and outputs, rotate the execution order and keep the raw trials in `mac-cpu.json`. The virtual Mac shares hardware. Repeat close results and treat p95 and p99 from five calls as the trial maximum.
+
 <details>
 <summary>Original Steelix runtime README</summary>
 
