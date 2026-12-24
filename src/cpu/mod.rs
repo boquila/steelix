@@ -41,6 +41,8 @@ impl Default for Cpu {
 #[derive(Clone, Copy)]
 enum Kernel {
     Generic,
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    NeonConv,
     Slice(usize),
     Magnitude(fourier::Magnitude),
     ResizeConcat,
@@ -285,6 +287,8 @@ impl Backend for Cpu {
         let mut kernels = heads::fuse(graph, kernels);
         pipeline::group(graph, &mut kernels);
         let layout = memory::Layout::imported(&mut plan.0, &kernels)?;
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+        neon::select(&plan.0, &mut kernels);
         self.build(plan.0, transform, kernels, layout)
     }
 
@@ -614,6 +618,11 @@ impl Executable for Runner {
             for (s, &_kernel) in self.steps.iter().zip(&self.kernels) {
                 let (dst, src) = s.split(buffers.slots);
                 match (_kernel, &s.op) {
+                    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+                    (Kernel::NeonConv, Op::Conv(c)) => {
+                        neon::run(*c, src(0), src(1), src(2), &mut dst[..s.len]);
+                        continue;
+                    }
                     #[cfg(target_arch = "x86_64")]
                     (Kernel::Prefix(width), _) => {
                         let len = rows.prefix(s.len, width);
@@ -925,13 +934,7 @@ fn evaluate<'a>(op: &Op, x: &[f32], src: &dyn Fn(usize) -> &'a [f32], dst: &mut 
         | Op::Frames { .. }
         | Op::Fourier { .. }
         | Op::Map(_) => ops::execute(op, x, src, dst),
-        Op::Conv(c) => {
-            #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
-            if neon::eligible(c) {
-                return neon::run(c, x, src(1), src(2), dst);
-            }
-            conv(c, x, src(1), src(2), dst)
-        }
+        Op::Conv(c) => conv(c, x, src(1), src(2), dst),
         Op::Unary(a) => {
             #[cfg(target_arch = "x86_64")]
             if matches!(a, Activation::Silu | Activation::Sigmoid)

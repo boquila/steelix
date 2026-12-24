@@ -40,6 +40,12 @@ fn conv(ic: usize, oc: usize) -> Conv {
 
 #[test]
 fn dense_tiles_cross_rows_and_batches() {
+    compare(conv(6, 16));
+    compare(Conv {
+        input: [1, 1, 1, 4096],
+        output: [1, 1, 1, 8],
+        ..conv(4096, 8)
+    });
     for (ic, oc) in [(3, 8), (5, 16), (7, 24), (12, 32), (48, 80)] {
         let c = conv(ic, oc);
         compare(c);
@@ -83,8 +89,14 @@ fn depthwise_and_small_padded_image() {
 
 #[test]
 fn activation_extremes() {
-    for activation in [Activation::Silu, Activation::Sigmoid] {
+    for activation in [
+        Activation::Silu,
+        Activation::Sigmoid,
+        Activation::Relu,
+        Activation::HardSwish,
+    ] {
         for input in [
+            [f32::NEG_INFINITY, f32::INFINITY, f32::NAN, -0.],
             [-1e18, -88., -87., -9.],
             [-0.3, 0., 0.35, 1.],
             [9., 87., 88., 1e18],
@@ -99,7 +111,11 @@ fn activation_extremes() {
             }
             for (x, y) in input.into_iter().zip(out) {
                 let expected = crate::cpu::activate(activation, x);
-                assert!((y - expected).abs() <= 1e-6 * (1. + expected.abs()));
+                if expected.is_nan() {
+                    assert!(y.is_nan());
+                } else {
+                    assert!(y == expected || (y - expected).abs() <= 1e-6 * (1. + expected.abs()));
+                }
             }
         }
     }
@@ -107,6 +123,7 @@ fn activation_extremes() {
 
 #[test]
 fn unsupported_shapes_stay_generic() {
+    assert!(!eligible(conv(4097, 8)));
     assert!(!eligible(conv(4, 17)));
     assert!(!eligible(Conv {
         groups: 2,
@@ -116,4 +133,46 @@ fn unsupported_shapes_stay_generic() {
         kernel: [3, 1],
         ..conv(3, 16)
     }));
+}
+
+#[test]
+fn padding_skips_unknown_or_exceptional_weights() {
+    use crate::backend::{Slot, Step};
+    let c = Conv {
+        input: [1, 1, 1, 1],
+        output: [1, 1, 1, 8],
+        ..conv(1, 8)
+    };
+    let slot = |size| Slot {
+        size,
+        initial: None,
+    };
+    let mut plan = Plan {
+        input: 0,
+        input_shape: c.input.to_vec(),
+        outputs: vec![3],
+        output_shapes: vec![c.output.to_vec()],
+        slots: vec![slot(1), slot(72), slot(8), slot(8)],
+        steps: vec![Step {
+            op: Op::Conv(c),
+            src: vec![0, 1, 2],
+            dst: 3,
+            len: 8,
+        }],
+    };
+    let selected = |p: &Plan| {
+        let mut kernels = [Kernel::Generic];
+        select(p, &mut kernels);
+        matches!(kernels[0], Kernel::NeonConv)
+    };
+    plan.slots[2].initial = Some(vec![0.; 8]);
+    assert!(!selected(&plan));
+    let mut weights = vec![1.; 72];
+    weights[0] = f32::INFINITY;
+    plan.slots[1].initial = Some(weights);
+    assert!(!selected(&plan));
+    plan.slots[1].initial = Some(vec![1.; 72]);
+    assert!(selected(&plan));
+    plan.slots[2].initial = Some(vec![-0.; 8]);
+    assert!(!selected(&plan));
 }

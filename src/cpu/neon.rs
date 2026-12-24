@@ -1,12 +1,43 @@
 //! Direct NHWC convolution. Reuse each weight vector across multiple pixels.
-use super::{Activation, Conv};
+use super::{Activation, Conv, Kernel, Op, Plan};
 use rayon::prelude::*;
 use std::arch::aarch64::*;
 
 #[cfg(test)]
 mod tests;
 
-pub(super) fn eligible(c: Conv) -> bool {
+pub(super) fn select(plan: &Plan, kernels: &mut [Kernel]) {
+    for (s, k) in plan.steps.iter().zip(kernels) {
+        let (Op::Conv(c), [_, filter, bias]) = (&s.op, s.src.as_slice()) else {
+            continue;
+        };
+        if !matches!(k, Kernel::Generic) || !eligible(*c) {
+            continue;
+        }
+        if c.groups == 1
+            && (0..2).any(|axis| {
+                c.pad[axis] != 0
+                    || (c.output[axis + 1] - 1) * c.stride[axis] + c.kernel[axis]
+                        > c.input[axis + 1]
+            })
+        {
+            // Dense tiles use a zero row for padding. Skip taps instead
+            // when zero products can introduce NaN or erase a negative zero.
+            let (Some(w), Some(b)) = (&plan.slots[*filter].initial, &plan.slots[*bias].initial)
+            else {
+                continue;
+            };
+            if b.iter().any(|v| v.to_bits() == (-0.0f32).to_bits())
+                || w.iter().any(|v| !v.is_finite())
+            {
+                continue;
+            }
+        }
+        *k = Kernel::NeonConv;
+    }
+}
+
+fn eligible(c: Conv) -> bool {
     let [b, h, width, ic] = c.input;
     let [n, oh, ow, oc] = c.output;
     let depthwise = c.groups == ic && ic == oc;
@@ -50,7 +81,7 @@ fn finish(x: float32x4_t, act: Activation) -> float32x4_t {
     let f = vdupq_n_f32;
     let a = match act {
         Activation::Identity => return x,
-        Activation::Relu => return vmaxq_f32(x, f(0.)),
+        Activation::Relu => return vmaxnmq_f32(x, f(0.)),
         Activation::HardSwish => {
             return vmulq_f32(
                 x,
@@ -74,7 +105,7 @@ fn finish(x: float32x4_t, act: Activation) -> float32x4_t {
         vdupq_n_s32(127),
     )));
     let y = vdivq_f32(a, vfmaq_f32(f(1.), pow, p));
-    vbslq_f32(vcltq_f32(x, f(-87.)), f(0.), y)
+    vbslq_f32(vcltq_f32(x, f(-87.)), vmulq_n_f32(a, 0.), y)
 }
 
 fn dense<const P: usize, const V: usize>(
