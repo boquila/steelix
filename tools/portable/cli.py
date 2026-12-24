@@ -122,6 +122,25 @@ def utc():
     return datetime.now(timezone.utc).isoformat()
 
 
+def print_result(result):
+    rows = result["measurements"]
+    fastest = max(row["summary"]["inputs_per_second"] for row in rows.values())
+    print("Outputs differ" if result["different"] else "Outputs within tolerance", file=sys.stderr)
+    print("Higher inputs/s and lower warm median are better.", file=sys.stderr)
+    for side, row in rows.items():
+        runtime, backend = side.split("-")
+        name = "Steelix" if runtime == "steelix" else "ONNX Runtime"
+        api = {"metal": "Metal", "vulkan": "Vulkan", "d3d12": "D3D12"}.get(backend)
+        if api:
+            name += (" WGPU " if runtime == "steelix" else " WebGPU ") + api
+        else:
+            name += " CPU"
+        summary = row["summary"]
+        rate = summary["inputs_per_second"]
+        bar = "#" * max(1, round(18 * rate / fastest))
+        print(f"{name:28} {bar:18} {rate:9.2f} inputs/s  {summary['warm_median_ms']:8.2f} ms", file=sys.stderr)
+
+
 def execute(args, report):
     if str(args.output) != "-" and args.output.exists() and not args.resume:
         raise ValueError(f"{args.output} already exists. Use --resume or choose a new --output.")
@@ -149,6 +168,7 @@ def execute(args, report):
                       files=sorted(set().union(*(assets.required(c) for c in cases))))
         return 0
     args.hardware = report["hardware"]
+    print(f"CPU: {args.hardware['cpu']}", file=sys.stderr)
     if args.backend == "auto":
         available = any(a["type"] != "cpu" or args.allow_software for a in args.hardware["adapters"])
         args.backend = "both" if available or args.expect_gpu or args.d3d12 else "cpu"
@@ -243,6 +263,8 @@ def execute(args, report):
                 print(f"ERROR {exc}", file=sys.stderr)
             result["duration_seconds"] = time.monotonic() - start
             report["results"].append(result)
+            if "error" not in result:
+                print_result(result)
             done = len(report["results"]) - report["resumed_cases"]
             eta = (time.monotonic() - progress) / done * (len(remaining) - done)
             print(f"{done}/{len(remaining)} attempted this run, about {eta/60:.1f} min left", file=sys.stderr)

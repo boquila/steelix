@@ -3,7 +3,6 @@ name: steelix-bench
 on:
   push:
     branches: [steelix-bench]
-    paths: [.github/workflows/steelix-bench.yml]
   workflow_dispatch:
 
 permissions:
@@ -35,8 +34,17 @@ jobs:
           chmod +x ./steelix-bench*
 
       - name: Run YOLO11n at batch 1
-        shell: bash
-        run: ./steelix-bench --study hub --models yolov11n --backend auto --threads 2 --trials 3 -o ${{ matrix.platform }}.json
+        shell: pwsh
+        run: |
+          $file = '${{ matrix.platform }}.json'
+          ./steelix-bench --study hub --models yolov11n --backend auto --threads 2 --trials 3 -o $file
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $report = Get-Content -Raw $file | ConvertFrom-Json
+          Write-Host "$($report.hardware.cpu) | $($report.different_cases) cases outside tolerance"
+          foreach ($side in $report.results[0].measurements.PSObject.Properties) {
+            $s = $side.Value.summary
+            '{0,-18} {1,8:F2} inputs/s   {2,8:F2} ms warm median' -f $side.Name, $s.inputs_per_second, $s.warm_median_ms
+          }
 
       - name: Upload JSON
         if: always()

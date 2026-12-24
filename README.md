@@ -102,7 +102,7 @@ The program verifies SHA-256 on downloads and cached files. Interrupted transfer
 
 **[Open a benchmark run](https://github.com/boquila/steelix/actions/workflows/steelix-bench.yml?query=branch%3Asteelix-bench) and download the JSON under Artifacts.** Each runner downloads the latest successful build, runs YOLO11n at batch 1 and uploads a single JSON. Both runtimes run on CPU. The executable adds graphics when available and records any skipped GPU. Apple runners may expose a virtual Metal device.
 
-After a [package build](.github/workflows/build-steelix-bench.yml) finishes, choose **Re-run all jobs** on the [benchmark workflow](.github/workflows/steelix-bench.yml) to test it. The JSON field `build.revision` identifies the executable. Only the package build uses Python and produces ZIPs. These builds have no publisher signature or Apple notarization.
+**Pushes run the existing binary.** Open **Run YOLO11n at batch 1** for throughput and warm latency. The JSON field `build.revision` identifies the tested code. Changes to the source take effect after a new [manual package build](.github/workflows/build-steelix-bench.yml). Packaging uses [PowerShell and Python](tools/portable/build.ps1) and produces one ZIP per platform. These builds have no publisher signature or Apple notarization.
 
 <details>
 <summary>Original Steelix runtime README</summary>
