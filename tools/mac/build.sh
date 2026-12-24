@@ -15,7 +15,7 @@ for side in baseline candidate; do
   cp -R tools/benchmark "$dir/tools/"
   opts=(--manifest-path "$dir/tools/benchmark/Cargo.toml" --locked --release --no-default-features)
   if [[ $side = baseline ]]; then
-    cargo build "${opts[@]}" --features ort --bin ort-bench
+    cargo rustc "${opts[@]}" --features ort --bin ort-bench -- -C link-arg=-Wl,-rpath,@loader_path
   fi
   cargo build "${opts[@]}" --bin steelix-bench
   cp "$CARGO_TARGET_DIR/release/steelix-bench" "$CARGO_TARGET_DIR/release/$side"
