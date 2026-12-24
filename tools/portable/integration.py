@@ -17,7 +17,7 @@ NAME = "steelix-bench" + (".exe" if os.name == "nt" else "")
 PLATFORM = {"win32": "windows-x64", "linux": "linux-x64", "darwin": "macos-arm64"}[sys.platform]
 
 
-class Distribution(unittest.TestCase):
+class PackagedBinary(unittest.TestCase):
     def setUp(self):
         d = tempfile.TemporaryDirectory()
         self.addCleanup(d.cleanup)
@@ -31,17 +31,19 @@ class Distribution(unittest.TestCase):
                 # Python's extract() ignores the executable bit stored in the ZIP.
                 self.exe.chmod(mode & 0o777)
 
-    def invoke(self, *args, status=0, output="-", env=None):
+    def invoke(self, *args, status=0, output="-", env=None, timeout=180):
         variables = os.environ.copy()
         for key in ("PYTHONPATH", "PYTHONHOME", "STEELIX_BENCH_URL"):
             variables.pop(key, None)
         proc = subprocess.run([self.exe, *args, "--cache", "cache", "-o", output],
-                              cwd=self.root, capture_output=True, timeout=180, env=variables | (env or {}))
+                              cwd=self.root, capture_output=True, timeout=timeout, env=variables | (env or {}))
         self.assertEqual(proc.returncode, status, proc.stderr.decode(errors="replace"))
         if output != "-":
             self.assertFalse(proc.stdout)
         return json.loads(proc.stdout if output == "-" else (self.root / output).read_bytes())
 
+
+class Distribution(PackagedBinary):
     def test_scopes(self):
         plan = self.invoke("--plan", "--study", "all", "--batches", "all")
         self.assertEqual(len(plan["cases"]), 489)
