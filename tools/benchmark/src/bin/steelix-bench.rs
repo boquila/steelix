@@ -33,7 +33,12 @@ fn benchmark<'a, T: SessionInputs<'a>>(
     let start = Instant::now();
     let builder = Session::builder();
     let builder = if case.gpu {
-        builder.with_backend(steelix::gpu::Wgpu)
+        #[cfg(not(feature = "gpu"))]
+        return Err("CPU-only worker".into());
+        #[cfg(feature = "gpu")]
+        {
+            builder.with_backend(steelix::gpu::Wgpu)
+        }
     } else {
         builder.with_backend(Cpu {
             threads: case.threads,
