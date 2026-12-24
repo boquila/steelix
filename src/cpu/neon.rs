@@ -1,49 +1,12 @@
-//! Direct NHWC convolution. Reuse each weight vector across six output pixels.
-use super::{Activation, Conv, Kernel, Op, Plan};
+//! Direct NHWC convolution. Reuse each weight vector across multiple pixels.
+use super::{Activation, Conv};
 use rayon::prelude::*;
 use std::arch::aarch64::*;
 
-pub(super) fn prepare(plan: &mut Plan, kernels: &mut [Kernel]) {
-    let uses = plan.uses();
-    for (s, k) in plan.steps.iter().zip(kernels) {
-        let Op::Conv(c) = s.op else { continue };
-        if !matches!(k, Kernel::Generic) || !eligible(c) || s.src.len() != 3 {
-            continue;
-        }
-        let id = s.src[1];
-        if c.groups == 1 && c.output[3] > 16 {
-            // A second consumer may still expect the original layout.
-            if uses[id] != 1 {
-                continue;
-            }
-            let Some(w) = plan.slots[id].initial.as_mut() else {
-                continue;
-            };
-            if (c.kernel[0] * c.kernel[1] * c.input[3]).checked_mul(c.output[3]) != Some(w.len()) {
-                continue;
-            }
-            pack(w, c.output[3]);
-        }
-        *k = Kernel::NeonConv;
-    }
-}
+#[cfg(test)]
+mod tests;
 
-fn pack(w: &mut Vec<f32>, oc: usize) {
-    let width = if oc.is_multiple_of(16) { 16 } else { 8 };
-    let rows = w.len() / oc;
-    let mut panels = vec![0.; w.len()];
-    panels
-        .par_chunks_exact_mut(rows * width)
-        .enumerate()
-        .for_each(|(i, panel)| {
-            for (row, src) in panel.chunks_exact_mut(width).zip(w.chunks_exact(oc)) {
-                row.copy_from_slice(&src[i * width..(i + 1) * width]);
-            }
-        });
-    *w = panels;
-}
-
-fn eligible(c: Conv) -> bool {
+pub(super) fn eligible(c: Conv) -> bool {
     let [b, h, width, ic] = c.input;
     let [n, oh, ow, oc] = c.output;
     let depthwise = c.groups == ic && ic == oc;
@@ -75,7 +38,7 @@ pub(super) fn run(c: Conv, x: &[f32], w: &[f32], bias: &[f32], dst: &mut [f32]) 
     if c.groups != 1 {
         depth(c, x, w, bias, dst);
     } else if oc.is_multiple_of(16) {
-        dense::<6, 4>(c, x, w, bias, dst);
+        dense::<5, 4>(c, x, w, bias, dst);
     } else {
         dense::<8, 2>(c, x, w, bias, dst);
     }
@@ -158,10 +121,30 @@ fn dense<const P: usize, const V: usize>(
                         std::array::from_fn(|v| vld1q_f32(bias.as_ptr().add(j + v * 4)));
                     let mut sums = [init; P];
                     for (i, tap) in taps[..kh * kw].iter().enumerate() {
-                        let filter = w.as_ptr().add(j * kh * kw * ic + i * ic * 4 * V);
-                        for k in 0..ic {
+                        let filter = w.as_ptr().add(i * ic * oc + j);
+                        // Four lanes per input load. Five pixels and sixteen
+                        // output channels leave space for the weights in registers.
+                        for k in (0..ic / 4 * 4).step_by(4) {
+                            let a: [_; P] = std::array::from_fn(|p| vld1q_f32(tap[p].add(k)));
+                            macro_rules! lane {
+                                ($lane:literal) => {
+                                    for v in 0..V {
+                                        let b = vld1q_f32(filter.add((k + $lane) * oc + v * 4));
+                                        for p in 0..P {
+                                            sums[p][v] =
+                                                vfmaq_laneq_f32::<$lane>(sums[p][v], b, a[p]);
+                                        }
+                                    }
+                                };
+                            }
+                            lane!(0);
+                            lane!(1);
+                            lane!(2);
+                            lane!(3);
+                        }
+                        for k in ic / 4 * 4..ic {
                             let weights: [_; V] =
-                                std::array::from_fn(|v| vld1q_f32(filter.add(k * 4 * V + 4 * v)));
+                                std::array::from_fn(|v| vld1q_f32(filter.add(k * oc + 4 * v)));
                             for p in 0..P {
                                 let a = *tap[p].add(k);
                                 for (sum, &weight) in sums[p].iter_mut().zip(&weights) {

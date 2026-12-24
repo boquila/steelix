@@ -1,0 +1,119 @@
+use super::*;
+
+fn values(n: usize, seed: usize) -> Vec<f32> {
+    (0..n)
+        .map(|i| ((i * seed + 17) % 103) as f32 / 96. - 0.5)
+        .collect()
+}
+
+fn compare(c: Conv) {
+    let n = c.output.iter().product();
+    let x = values(c.input.iter().product(), 53);
+    let weights = values(
+        c.kernel[0] * c.kernel[1] * c.input[3] / c.groups * c.output[3],
+        31,
+    );
+    let bias = values(c.output[3], 13);
+    let mut expected = vec![0.; n];
+    crate::cpu::conv(c, &x, &weights, &bias, &mut expected);
+    let mut actual = vec![f32::NAN; n];
+    run(c, &x, &weights, &bias, &mut actual);
+    for (i, (&a, &b)) in actual.iter().zip(&expected).enumerate() {
+        assert!(
+            (a - b).abs() <= 1e-4 * (1. + b.abs()),
+            "{c:?} at {i}: {a} vs {b}"
+        );
+    }
+}
+
+fn conv(ic: usize, oc: usize) -> Conv {
+    Conv {
+        input: [2, 5, 7, ic],
+        output: [2, 5, 7, oc],
+        kernel: [3, 3],
+        stride: [1, 1],
+        pad: [1, 1],
+        activation: Activation::Silu,
+        groups: 1,
+    }
+}
+
+#[test]
+fn dense_tiles_cross_rows_and_batches() {
+    for (ic, oc) in [(3, 8), (5, 16), (7, 24), (12, 32), (48, 80)] {
+        let c = conv(ic, oc);
+        compare(c);
+        compare(Conv {
+            kernel: [1, 1],
+            pad: [0, 0],
+            activation: Activation::Identity,
+            ..c
+        });
+        compare(Conv {
+            output: [2, 3, 4, oc],
+            stride: [2, 2],
+            activation: Activation::Relu,
+            ..c
+        });
+    }
+}
+
+#[test]
+fn depthwise_and_small_padded_image() {
+    for channels in [8, 24, 64] {
+        let c = Conv {
+            groups: channels,
+            activation: Activation::HardSwish,
+            ..conv(channels, channels)
+        };
+        compare(c);
+        compare(Conv {
+            input: [1, 1, 1, channels],
+            output: [1, 1, 1, channels],
+            activation: Activation::Sigmoid,
+            ..c
+        });
+    }
+    compare(Conv {
+        input: [1, 1, 1, 3],
+        output: [1, 1, 1, 32],
+        ..conv(3, 32)
+    });
+}
+
+#[test]
+fn activation_extremes() {
+    for activation in [Activation::Silu, Activation::Sigmoid] {
+        for input in [
+            [-1e18, -88., -87., -9.],
+            [-0.3, 0., 0.35, 1.],
+            [9., 87., 88., 1e18],
+        ] {
+            let mut out = [0.; 4];
+            // SAFETY: NEON is enabled and each array holds four f32 values.
+            unsafe {
+                vst1q_f32(
+                    out.as_mut_ptr(),
+                    finish(vld1q_f32(input.as_ptr()), activation),
+                );
+            }
+            for (x, y) in input.into_iter().zip(out) {
+                let expected = crate::cpu::activate(activation, x);
+                assert!((y - expected).abs() <= 1e-6 * (1. + expected.abs()));
+            }
+        }
+    }
+}
+
+#[test]
+fn unsupported_shapes_stay_generic() {
+    assert!(!eligible(conv(4, 17)));
+    assert!(!eligible(Conv {
+        groups: 2,
+        ..conv(8, 16)
+    }));
+    assert!(!eligible(Conv {
+        kernel: [3, 1],
+        ..conv(3, 16)
+    }));
+}
