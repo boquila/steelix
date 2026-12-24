@@ -1,4 +1,4 @@
-"""Paired CPU and Vulkan benchmarking in one executable."""
+"""Paired CPU and GPU benchmarks. Uses Metal on Apple Silicon and Vulkan on Windows and Linux."""
 import argparse
 from datetime import datetime, timezone
 import json
@@ -62,6 +62,8 @@ def arguments(argv):
     args.no_arguments = not argv
     if args.d3d12 and (os.name != "nt" or args.backend == "cpu"):
         p.error("--d3d12 requires Windows and GPU measurements")
+    if args.vulkan_only and runner.API == "Metal":
+        p.error("--vulkan-only is unavailable on macOS, which uses Metal")
     if args.expect_gpu and args.backend == "cpu":
         p.error("--expect-gpu requires GPU measurements")
     if args.threads > 1024:
@@ -176,7 +178,7 @@ def execute(args, report):
         start = time.monotonic()
         assets.stage(fixture, args.cache, probe, args.bundle / "linear.onnx")
         if args.backend != "cpu" and not args.hardware["adapters"]:
-            raise RuntimeError("No Vulkan GPU. Check graphics drivers or use --backend cpu.")
+            raise RuntimeError(f"No {runner.API} GPU. Check graphics drivers or use --backend cpu.")
         # Validate both GPU APIs before the large downloads if the five-model study needs them.
         original = args.d3d12
         if any("ort-d3d12" in runner.routes(c, args) for c in cases):
@@ -187,7 +189,7 @@ def execute(args, report):
             raise ValueError("The offline linear graph failed its output check")
         args.checked = report["preflight"]["adapter"]
         if args.checked:
-            print(f"Verified Vulkan adapter: {args.checked['name']}", file=sys.stderr)
+            print(f"Verified {runner.API} adapter: {args.checked['name']}", file=sys.stderr)
         report["stages_seconds"]["preflight"] = time.monotonic() - start
         if args.check:
             report["status"] = "checked"

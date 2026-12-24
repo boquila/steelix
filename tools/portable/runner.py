@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 import statistics
 import subprocess
+import sys
 import tempfile
 import time
 
@@ -21,6 +22,7 @@ from ultralytics import accuracy, compare
 import webgpu_trace
 
 EXE = ".exe" if os.name == "nt" else ""
+API = "Metal" if sys.platform == "darwin" else "Vulkan"
 # Fresh processes, timed calls, warm-ups, memory samples, allocation samples.
 DEFAULTS = {"smoke": (1, 3, 1, 2, 2), "five": (3, 100, 10, 40, 100),
             "hub": (5, 5, 2, 10, 10), "ultralytics": (5, 20, 3, 10, 10)}
@@ -32,7 +34,7 @@ ENV_FLAGS = ("SAVE_OUTPUTS", "ORT_PROFILE_PATH", "ORT_ALLOW_CPU_FALLBACK", "ORT_
 def routes(case, args):
     sides = ["ort-cpu", "steelix-cpu"] if args.backend != "gpu" else []
     if args.backend != "cpu":
-        sides.extend(["steelix-vulkan", "ort-vulkan"])
+        sides.extend([f"steelix-{API.lower()}", f"ort-{API.lower()}"])
         if args.d3d12 or (os.name == "nt" and case["study"] == "five" and not args.vulkan_only):
             sides.append("ort-d3d12")
     return sides
@@ -54,7 +56,7 @@ def canonical(name):
 
 
 def check_adapter(devices, adapters, args):
-    names = {canonical(re.sub(r" \(Vulkan(?: HAL)?\)$", "", name)) for key, name in devices.items()
+    names = {canonical(re.sub(r" \((?:Vulkan(?: HAL)?|Metal)\)$", "", name)) for key, name in devices.items()
              if not key.endswith("-cpu")}
     if not names:
         return None
@@ -62,7 +64,7 @@ def check_adapter(devices, adapters, args):
         raise ValueError(f"Different GPU adapters: {devices}")
     matches = [a for a in adapters if canonical(a["name"]) in names]
     if len(matches) != 1:
-        raise ValueError(f"Cannot uniquely match the GPU to Vulkan inventory: {devices}")
+        raise ValueError(f"Cannot uniquely match the GPU to {API} inventory: {devices}")
     gpu = matches[0]
     if args.expect_gpu and args.expect_gpu.casefold() not in gpu["name"].casefold():
         raise ValueError(f"Expected {args.expect_gpu}, got {gpu['name']}")
@@ -73,7 +75,7 @@ def check_adapter(devices, adapters, args):
 
 
 def run_child(cmd, env, work, sample=False):
-    # Process-local peak RSS on Linux is sampled only in the dedicated memory pass.
+    # Sample process peak RSS on Linux and macOS only in the dedicated memory pass.
     if not sample or os.name == "nt":
         return subprocess.run(cmd, env=env, cwd=work, capture_output=True, timeout=600), None
     with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
@@ -101,8 +103,10 @@ def run_child(cmd, env, work, sample=False):
 
 def child_env(folder):
     env = {k: v for k, v in os.environ.items() if k not in ENV_FLAGS}
-    env["WGPU_BACKEND"] = "vulkan"
-    if os.name != "nt":
+    env["WGPU_BACKEND"] = API.lower()
+    if sys.platform == "darwin":
+        env["DYLD_LIBRARY_PATH"] = str(folder)
+    elif os.name != "nt":
         env["LD_LIBRARY_PATH"] = str(folder) + os.pathsep + env.get("LD_LIBRARY_PATH_ORIG", "")
     return env
 
@@ -129,8 +133,11 @@ def run(case, side, mode, runs, warmup, work, args, policy, control=False, shade
         if policy.get("sequential"):
             env["ORT_SEQUENTIAL"] = "1"
         if gpu:
-            env["ORT_WEBGPU_API"] = device
-            if os.name == "posix":
+            # Dawn selects Metal automatically. Its native worker verifies the
+            # selected backend and device directly from the live ORT context.
+            if device != "metal":
+                env["ORT_WEBGPU_API"] = device
+            if sys.platform == "linux":
                 env["VK_LOADER_DEBUG"] = "driver"
                 env["BENCH_VERIFY_VULKAN_LOADER"] = "1"
             if case["study"] == "ultralytics" or policy.get("allow_cpu") or (
@@ -161,7 +168,11 @@ def run(case, side, mode, runs, warmup, work, args, policy, control=False, shade
         data["memory"] = {"peak_rss_bytes": peak or None, "method": "sampled_5ms",
                           "peak_dedicated_vram_bytes": None}
     if runtime == "ort":
-        if gpu and os.name == "posix":
+        if device == "metal":
+            if not data["device"].endswith(" (Metal)"):
+                raise ValueError("ONNX Runtime did not use Metal")
+            data["device_source"] = "Dawn wgpuDeviceGetAdapterInfo"
+        if gpu and sys.platform == "linux":
             devices = set(re.findall(r'Using "([^"]+)" with driver:', stderr))
             if data["device"] != "Vulkan (verify loader)" or len(devices) != 1:
                 raise ValueError(f"Vulkan loader did not identify one ORT device: {sorted(devices)}")
@@ -181,8 +192,8 @@ def run(case, side, mode, runs, warmup, work, args, policy, control=False, shade
         data["execution_batch"] = int(batch)
         if data["execution_batch"] != case["batch"]:
             raise ValueError("Steelix did not execute the requested batch jointly")
-        if gpu and "Vulkan" not in data["device"]:
-            raise ValueError("Steelix did not use Vulkan")
+        if gpu and API not in data["device"]:
+            raise ValueError(f"Steelix did not use {API}")
     if not gpu and data["device"] != "CPU":
         raise ValueError(f"Unexpected CPU device: {data['device']}")
     if mode == "heap":
@@ -275,7 +286,7 @@ def application(case, cache, work, args):
         if proc.returncode:
             raise RuntimeError(proc.stderr.decode("utf8", "replace")[-1200:])
         row = json.loads(proc.stdout.splitlines()[-1])
-        if row["batch"] != case["batch"] or (side == "steelix-wgpu" and "Vulkan" not in row["provider"]):
+        if row["batch"] != case["batch"] or (side == "steelix-wgpu" and API not in row["provider"]):
             raise ValueError("Unexpected application device or batch")
         if side != "cpu":
             row["errors"] = compare.compare(work / "cpu", work / side)
@@ -328,9 +339,9 @@ def measure(case, work, args, index, verify_only=False):
     for side, data in measurements.items():
         data["summary"] = summarize(data["timing"], case["batch"])
     ratios = report["throughput_ratios"] = {}
-    for api in ("cpu", "vulkan", "d3d12"):
+    for api in ("cpu", API.lower(), "d3d12"):
         if "ort-" + api in measurements:
-            steelix = "steelix-cpu" if api == "cpu" else "steelix-vulkan"
+            steelix = "steelix-cpu" if api == "cpu" else f"steelix-{API.lower()}"
             ratios[f"{steelix}/ort-{api}"] = (measurements[steelix]["summary"]["inputs_per_second"] /
                                               measurements["ort-" + api]["summary"]["inputs_per_second"])
     if "ort-d3d12" in sides:
@@ -350,7 +361,9 @@ def measure(case, work, args, index, verify_only=False):
                     report["missing"].append(f"{side} peak RAM")
                 if not side.endswith("-cpu") and not memory.get("peak_dedicated_vram_bytes"):
                     report["missing"].append(f"{side} peak VRAM")
-    if case["study"] == "ultralytics" and report["adapter"]:
+    if case["study"] == "ultralytics" and report["adapter"] and API == "Metal":
+        report["missing"].append("Metal cold shader cache: no isolated driver cache")
+    if case["study"] == "ultralytics" and report["adapter"] and API == "Vulkan":
         for side in (s for s in sides if s.endswith("-vulkan")):
             cold = []
             for mode in ("timing", "timing", "timing", "memory"):

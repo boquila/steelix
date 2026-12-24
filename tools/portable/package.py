@@ -40,12 +40,12 @@ def stage(payload):
 
 
 def archive():
-    platform = "windows" if os.name == "nt" else "linux"
+    platform = {"win32": "windows-x64", "linux": "linux-x64", "darwin": "macos-arm64"}[sys.platform]
     executable = dist / ("steelix-bench.exe" if os.name == "nt" else "steelix-bench")
     entry = zipfile.ZipInfo.from_file(executable, executable.name)
     entry.create_system = 3
     entry.external_attr = 0o100755 << 16
-    with zipfile.ZipFile(dist / f"steelix-bench-{platform}-x64.zip", "w") as package:
+    with zipfile.ZipFile(dist / f"steelix-bench-{platform}.zip", "w") as package:
         with executable.open("rb") as src, package.open(entry, "w") as dst:
             shutil.copyfileobj(src, dst)
 

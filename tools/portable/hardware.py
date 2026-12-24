@@ -4,6 +4,7 @@ import ctypes as c
 import os
 from pathlib import Path
 import platform
+import subprocess
 import sys
 
 import psutil
@@ -101,11 +102,60 @@ def _linux():
     return cpu, drivers
 
 
+def metal():
+    """Names from MTLDevice.name, the same property that WGPU and Dawn read."""
+    frameworks = "/System/Library/Frameworks/"
+    api = c.CDLL(frameworks + "Metal.framework/Metal")
+    core = c.CDLL(frameworks + "CoreFoundation.framework/CoreFoundation")
+    objc = c.CDLL("/usr/lib/libobjc.A.dylib")
+    ptr = c.c_void_p
+    api.MTLCopyAllDevices.restype = ptr
+    core.CFArrayGetCount.argtypes, core.CFArrayGetCount.restype = [ptr], c.c_long
+    core.CFArrayGetValueAtIndex.argtypes, core.CFArrayGetValueAtIndex.restype = [ptr, c.c_long], ptr
+    core.CFRelease.argtypes, core.CFRelease.restype = [ptr], None
+    objc.sel_registerName.argtypes, objc.sel_registerName.restype = [c.c_char_p], ptr
+
+    def get(obj, name, result=ptr):
+        send = c.CFUNCTYPE(result, ptr, ptr)(("objc_msgSend", objc))
+        return send(obj, objc.sel_registerName(name))
+
+    devices = api.MTLCopyAllDevices()
+    if not devices:
+        return []
+    try:
+        found = []
+        for i in range(core.CFArrayGetCount(devices)):
+            dev = core.CFArrayGetValueAtIndex(devices, i)
+            name = get(get(dev, b"name"), b"UTF8String", c.c_char_p).decode()
+            unified = get(dev, b"hasUnifiedMemory", c.c_bool)
+            found.append(dict(name=name, api="Metal", unified_memory=unified,
+                              type="integrated" if unified else "discrete",
+                              recommended_working_set_bytes=get(dev, b"recommendedMaxWorkingSetSize", c.c_uint64)))
+        return found
+    finally:
+        core.CFRelease(devices)
+
+
 def snapshot():
     data = dict(os=platform.system(), os_version=platform.version(), architecture=platform.machine(),
                 platform=platform.platform(), cpu=platform.processor(), physical_cores=psutil.cpu_count(False),
                 logical_cpus=psutil.cpu_count(), ram_bytes=psutil.virtual_memory().total,
                 adapters=[], display_drivers=[], warnings=[])
+    if sys.platform == "darwin":
+        data["os"] = "macOS"
+        data["os_version"] = platform.mac_ver()[0]
+        data["available_cpus"] = os.cpu_count()
+        data["display_drivers"] = [{"api": "Metal", "os_build": platform.version()}]
+        try:
+            data["cpu"] = subprocess.check_output(
+                ["/usr/sbin/sysctl", "-n", "machdep.cpu.brand_string"], text=True).strip()
+        except (OSError, subprocess.SubprocessError) as exc:
+            data["warnings"].append(str(exc))
+        try:
+            data["adapters"] = metal()
+        except (OSError, AttributeError) as exc:
+            data["warnings"].append(f"Metal unavailable: {exc}")
+        return data
     if sys.platform == "linux":
         try:
             data["distribution"] = platform.freedesktop_os_release().get("PRETTY_NAME")

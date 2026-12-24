@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import unittest
@@ -13,7 +14,7 @@ import zipfile
 
 ROOT = Path(__file__).resolve().parents[2]
 NAME = "steelix-bench" + (".exe" if os.name == "nt" else "")
-PLATFORM = "windows" if os.name == "nt" else "linux"
+PLATFORM = {"win32": "windows-x64", "linux": "linux-x64", "darwin": "macos-arm64"}[sys.platform]
 
 
 class Distribution(unittest.TestCase):
@@ -21,7 +22,7 @@ class Distribution(unittest.TestCase):
         d = tempfile.TemporaryDirectory()
         self.addCleanup(d.cleanup)
         self.root = Path(d.name)
-        with zipfile.ZipFile(ROOT / f"target/dist/steelix-bench-{PLATFORM}-x64.zip") as package:
+        with zipfile.ZipFile(ROOT / f"target/dist/steelix-bench-{PLATFORM}.zip") as package:
             self.assertEqual(package.namelist(), [NAME])
             mode = package.getinfo(NAME).external_attr >> 16
             self.assertEqual(mode, 0o100755)
@@ -98,12 +99,34 @@ class Distribution(unittest.TestCase):
                 server.shutdown()
         self.assertEqual(self.invoke(*args, "--base-url", url)["assets"]["downloaded_bytes"], 0)
 
-    @unittest.skipIf(os.name == "nt", "Linux Vulkan loader")
+    @unittest.skipUnless(sys.platform == "linux", "Linux Vulkan loader")
     def test_driver_missing(self):
         report = self.invoke("--check", status=2, env={"VK_DRIVER_FILES": "/missing.json",
                                                       "VK_ICD_FILENAMES": "/missing.json"})
         self.assertEqual(report["hardware"]["adapters"], [])
         self.assertIn("No Vulkan GPU", report["error"])
+
+    @unittest.skipUnless(sys.platform == "darwin", "Apple Silicon")
+    def test_metal(self):
+        cpu = self.invoke("--check", "--backend", "cpu")
+        hardware = cpu["hardware"]
+        self.assertEqual(hardware["architecture"], "arm64")
+        self.assertEqual(hardware["os"], "macOS")
+        self.assertFalse(hardware["warnings"], hardware)
+        if not hardware["adapters"]:
+            report = self.invoke("--check", "--backend", "gpu", status=2)
+            self.assertIn("No Metal GPU", report["error"])
+            self.skipTest("Host exposes no MTLDevice. Confirmed explicit GPU failure.")
+        report = self.invoke("--study", "smoke")
+        case, = report["results"]
+        self.assertEqual(set(case["measurements"]), {"ort-cpu", "steelix-cpu", "ort-metal", "steelix-metal"})
+        self.assertIn(case["adapter"], hardware["adapters"])
+        self.assertIn("WebGpuExecutionProvider", case["checks"]["ort-metal"]["provider_nodes"])
+        for side in ("ort-metal", "steelix-metal"):
+            self.assertTrue(case["checks"][side]["device"].endswith(" (Metal)"))
+            self.assertEqual(case["checks"][side]["outputs"][0]["max_abs"], 0)
+        self.assertGreater(case["throughput_ratios"]["steelix-metal/ort-metal"], 0)
+        print("Verified both Metal paths on", case["adapter"]["name"])
 
 
 if __name__ == "__main__":

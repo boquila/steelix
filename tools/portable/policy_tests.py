@@ -1,6 +1,7 @@
 """Checks for decisions that must not depend on the CI runner's actual GPU."""
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 from cli import arguments, select
 import runner
@@ -33,8 +34,14 @@ class Policy(unittest.TestCase):
             runner.check_adapter(devices, [adapter], self.args)
 
     def test_gpu_pair_is_mandatory(self):
-        args = arguments(["--backend", "gpu", "--vulkan-only"])
-        self.assertEqual(runner.routes({"study": "five"}, args), ["steelix-vulkan", "ort-vulkan"])
+        for api in ("Vulkan", "Metal"):
+            with patch.object(runner, "API", api):
+                args = arguments(["--backend", "gpu"])
+                self.assertEqual(runner.routes({"study": "smoke"}, args),
+                                 [f"steelix-{api.lower()}", f"ort-{api.lower()}"])
+        device = {"name": "Apple M4", "type": "integrated"}
+        sides = {"ort-metal": "Apple M4 (Metal)", "steelix-metal": "Apple M4 (Metal)"}
+        self.assertEqual(runner.check_adapter(sides, [device], self.args), device)
         cpu = {"cat": "Node", "name": "Add_kernel_time",
                "args": {"provider": "CPUExecutionProvider", "op_name": "Add"}}
         with self.assertRaisesRegex(ValueError, "no WebGPU"):

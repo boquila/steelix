@@ -7,6 +7,7 @@ use std::{hint::black_box, time::Instant};
 use steelix_benchmark::{Case, Input, Result};
 
 // Inspect the devices assigned to the graph boundaries.
+#[cfg(not(target_os = "macos"))]
 fn gpu_name(session: &Session, allow_cpu_outputs: bool) -> Result<String> {
     use ort::{AsPointer, sys::OrtHardwareDeviceType};
     use std::{ffi::CStr, ptr};
@@ -49,8 +50,7 @@ fn gpu_name(session: &Session, allow_cpu_outputs: bool) -> Result<String> {
             }
             // Linux ORT can omit Description. The portable supervisor checks the
             // Vulkan loader's actual device creation in this same process.
-            if cfg!(target_os = "linux")
-                && std::env::var_os("BENCH_VERIFY_VULKAN_LOADER").is_some()
+            if cfg!(target_os = "linux") && std::env::var_os("BENCH_VERIFY_VULKAN_LOADER").is_some()
             {
                 names.push("Vulkan (verify loader)".to_owned());
                 continue;
@@ -76,6 +76,69 @@ fn gpu_name(session: &Session, allow_cpu_outputs: bool) -> Result<String> {
         names.sort();
         names.dedup();
         Ok(names.join(", "))
+    }
+}
+
+// On Apple Silicon ORT chooses Dawn's backend automatically. Read the actual
+// device of the live session after timing instead of assuming it chose Metal.
+#[cfg(target_os = "macos")]
+fn gpu_name(_session: &Session, _allow_cpu_outputs: bool) -> Result<String> {
+    use std::ffi::c_void;
+
+    // Pinned ABI: ORT 1.31.0 webgpu_context.cc and Dawn v20260916.214021
+    // webgpu.h. Recheck both declarations when upgrading the worker.
+    #[repr(C)]
+    #[derive(Default)]
+    struct StringView {
+        data: *const u8,
+        length: usize,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct AdapterInfo {
+        next: *mut c_void,
+        vendor: StringView,
+        architecture: StringView,
+        device: StringView,
+        description: StringView,
+        backend: u32,
+        adapter: u32,
+        vendor_id: u32,
+        device_id: u32,
+        subgroup_min_size: u32,
+        subgroup_max_size: u32,
+    }
+
+    unsafe extern "C" {
+        #[link_name = "_ZN11onnxruntime6webgpu9GetDeviceEi"]
+        fn ort_webgpu_device(context: i32) -> *mut c_void;
+        fn wgpuDeviceGetAdapterInfo(device: *mut c_void, info: *mut AdapterInfo) -> u32;
+        fn wgpuAdapterInfoFreeMembers(info: AdapterInfo);
+    }
+
+    let mut info = AdapterInfo::default();
+    // SAFETY: this worker owns one live WebGPU session using ORT's default
+    // context 0. Dawn owns the returned strings until FreeMembers below.
+    unsafe {
+        let device = ort_webgpu_device(0);
+        if device.is_null() || wgpuDeviceGetAdapterInfo(device, &mut info) != 1 {
+            return Err("cannot inspect ORT WebGPU device".into());
+        }
+        let name = if info.backend == 5 // WGPUBackendType_Metal
+            && !info.device.data.is_null()
+            && (1..=4096).contains(&info.device.length)
+        {
+            let bytes = std::slice::from_raw_parts(info.device.data, info.device.length);
+            Some(String::from_utf8_lossy(bytes).into_owned())
+        } else {
+            None
+        };
+        wgpuAdapterInfoFreeMembers(info);
+        Ok(format!(
+            "{} (Metal)",
+            name.ok_or("expected a named Metal adapter")?
+        ))
     }
 }
 

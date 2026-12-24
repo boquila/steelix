@@ -20,17 +20,35 @@ jobs:
       - run: python -m pip install matplotlib==3.10.8 onnx==1.22.0
       - run: python -m unittest discover tools
 
+  macos-tests:
+    name: Apple Silicon CPU tests and Metal build
+    if: github.ref == 'refs/heads/steelix-bench'
+    runs-on: macos-15
+    timeout-minutes: 30
+    env:
+      RUSTUP_TOOLCHAIN: '1.100.0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - run: rustup toolchain install 1.100.0 --profile minimal --no-self-update
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+      - run: cargo check --locked --workspace --all-targets --no-default-features
+      - run: cargo test --workspace --locked
+
   package:
-    name: steelix-bench-${{ matrix.platform }}-x64.zip
+    name: steelix-bench-${{ matrix.platform }}.zip
     if: github.ref == 'refs/heads/steelix-bench'
     strategy:
       fail-fast: false
       matrix:
         include:
           - os: ubuntu-24.04
-            platform: linux
+            platform: linux-x64
           - os: windows-2025
-            platform: windows
+            platform: windows-x64
+          - os: macos-15
+            platform: macos-arm64
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
     env:
@@ -45,12 +63,12 @@ jobs:
         shell: bash
         run: echo "key=${{ hashFiles('tools/portable/native.py', 'tools/ultralytics/verify*', 'tools/ultralytics/prepare.py', 'tools/ultralytics/steelix.patch', 'tools/ultralytics/Cargo.toml.in', 'src/**/*.rs', 'Cargo.*', 'tools/benchmark/**', 'tools/benchmark_performance.py', 'tools/heap_counts.py') }}" >> "$GITHUB_OUTPUT"
       - id: runners
-        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25
         with:
           path: target/portable/runners
           key: bench-v2-${{ matrix.os }}-runners-${{ steps.sources.outputs.key }}
       - id: applications
-        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25
         with:
           path: target/portable/applications
           key: bench-v2-${{ matrix.os }}-applications-${{ steps.sources.outputs.key }}
@@ -65,8 +83,18 @@ jobs:
         run: rustup toolchain install 1.100.0 --profile minimal --no-self-update
       - if: steps.runners.outputs.cache-hit != 'true'
         run: python tools/portable/native.py runners
+      - if: steps.runners.outputs.cache-hit != 'true'
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25
+        with:
+          path: target/portable/runners
+          key: ${{ steps.runners.outputs.cache-primary-key }}
       - if: steps.applications.outputs.cache-hit != 'true'
         run: python tools/portable/native.py applications
+      - if: steps.applications.outputs.cache-hit != 'true'
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25
+        with:
+          path: target/portable/applications
+          key: ${{ steps.applications.outputs.cache-primary-key }}
       - if: runner.os == 'Windows' && steps.dawn.outputs.cache-hit != 'true'
         shell: cmd
         run: |
@@ -94,13 +122,14 @@ jobs:
           ./steelix-bench --study smoke --allow-software --expect-gpu llvmpipe
           python -c "import json; r=json.load(open('steelix-bench.json')); assert r['status']=='complete' and len(r['results'][0]['measurements'])==4"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[publish-bench]')
         with:
-          path: target/dist/steelix-bench-${{ matrix.platform }}-x64.zip
+          path: target/dist/steelix-bench-${{ matrix.platform }}.zip
           archive: false
           if-no-files-found: error
 
   publish:
-    needs: [tests, package]
+    needs: [tests, macos-tests, package]
     if: github.ref == 'refs/heads/steelix-bench' && (github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[publish-bench]'))
     runs-on: ubuntu-24.04
     permissions:
@@ -108,10 +137,10 @@ jobs:
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
-          pattern: steelix-bench-*-x64.zip
+          pattern: steelix-bench-*.zip
           merge-multiple: true
           skip-decompress: true
-      - name: Publish the two tested ZIPs
+      - name: Publish the tested ZIPs
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -121,8 +150,10 @@ jobs:
           fi
           windows=steelix-bench-windows-x64.zip
           linux=steelix-bench-linux-x64.zip
+          mac=steelix-bench-macos-arm64.zip
           test "$(unzip -Z1 "$windows")" = steelix-bench.exe
           test "$(unzip -Z1 "$linux")" = steelix-bench
+          test "$(unzip -Z1 "$mac")" = steelix-bench
           {
             echo "Download the ZIP for your operating system, extract it and run steelix-bench."
             echo
@@ -130,8 +161,8 @@ jobs:
             echo
             echo 'SHA-256'
             echo
-            sha256sum "$windows" "$linux" | sed 's/^/    /'
+            sha256sum "$windows" "$linux" "$mac" | sed 's/^/    /'
           } > notes.md
           gh release create "steelix-bench-${GITHUB_SHA:0:12}" --repo "$GITHUB_REPOSITORY" \
             --target "$GITHUB_SHA" --prerelease --latest=false --title "steelix-bench ${GITHUB_SHA:0:12}" \
-            --notes-file notes.md "$windows" "$linux"
+            --notes-file notes.md "$windows" "$linux" "$mac"
