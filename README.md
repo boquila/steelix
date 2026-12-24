@@ -1,28 +1,23 @@
 # steelix-bench
 
-**Download one executable and get one JSON report with your hardware and paired Steelix and ONNX Runtime results.** This standalone distribution branch stays separate from `main`.
+**[Download the ZIP for your operating system](https://github.com/boquila/steelix/releases?q=steelix-bench), unzip it and run the one file inside.** Both Steelix and ONNX Runtime are included.
 
-Pick [a tested benchmark prerelease](https://github.com/boquila/steelix/releases?q=steelix-bench) for x86-64. Download `steelix-bench` on Linux or `steelix-bench.exe` on Windows. The binary includes both runtimes, Dawn, the application checks, a tiny ONNX test and the study catalog. There is no Python, Rust, Git, Vulkan SDK or ONNX Runtime installation step.
+| Download | Run |
+| --- | --- |
+| `steelix-bench-windows-x64.zip` | Double-click `steelix-bench.exe` |
+| `steelix-bench-linux-x64.zip` | Run `./steelix-bench` in the extracted folder |
 
-**The model mirror is separate.** Until a public mirror is configured, use `--study smoke` offline or point `--base-url` at a prepared mirror. The default benchmark runs 110 Ultralytics models at batch 1. A batch is the number of inputs in one request.
+**Your report is `steelix-bench.json`.** It includes hardware and paired CPU and Vulkan measurements. You need a working Vulkan driver for GPU tests. Linux builds target Ubuntu 24.04 x86-64. The temporary directory must allow execution.
 
-## Run it
-
-On Linux, copy the asset URL from the prerelease into `BENCH_URL`. Use a machine with a working Vulkan driver and loader. Linux builds target Ubuntu 24.04 x86-64. Windows builds target modern x64 Windows. The temporary directory must allow execution.
+With no arguments, a fresh machine runs the bundled **one-model smoke test** until a mirror is configured. With a mirror or a complete verified cache, it runs **110 Ultralytics models at batch 1**. A batch is the number of inputs in one request. To use your own mirror, run the following command in the extracted folder.
 
 ```bash
-wget -O steelix-bench "$BENCH_URL"
-chmod +x steelix-bench
-./steelix-bench --base-url "$MODEL_URL"
+./steelix-bench --base-url https://example.org/models
 ```
 
-On Windows, run the downloaded file from PowerShell.
+On Windows use `.\steelix-bench.exe` in PowerShell. Progress goes to standard error. Results stay on the machine. The program caches verified downloads for reuse.
 
-```powershell
-.\steelix-bench.exe --base-url $env:MODEL_URL
-```
-
-Progress goes to standard error. Take **`steelix-bench.json`** off the machine. The program sends no results anywhere. It extracts private workers to temporary storage and caches verified downloads for reuse.
+## Choose a study
 
 | Goal | Arguments after the executable name |
 | --- | --- |
@@ -103,7 +98,7 @@ The program verifies SHA-256 on downloads and cached files. Interrupted transfer
 
 ## Build and verification
 
-[GitHub Actions](.github/workflows/steelix-bench.yml) builds the native release workers and separate instrumented versions, compiles Vulkan Dawn for Windows and packages one executable per OS. It tests the binaries in empty directories, exercises a local HTTP mirror, corrupt inputs, offline cache reuse, checkpoints and missing drivers, and runs both Vulkan paths through Linux software rendering. A passing branch head publishes a commit-specific prerelease with `SHA256SUMS`. These builds are unsigned. The [source](tools/portable/) is maintained on this branch under the repository [license](LICENSE).
+[GitHub Actions](.github/workflows/steelix-bench.yml) builds the native release workers and separate instrumented versions, compiles Vulkan Dawn for Windows and packages one executable per OS. It tests the binaries in empty directories, exercises a local HTTP mirror, corrupt inputs, offline cache reuse, checkpoints and missing drivers, and runs both Vulkan paths through Linux software rendering. Only the two finished ZIPs appear in Actions. A branch commit marked `[publish-bench]` or a manual run publishes a tested prerelease with SHA-256 checksums in its notes. These builds are unsigned. The [source](tools/portable/) is maintained on this branch under the repository [license](LICENSE).
 
 <details>
 <summary>Original Steelix runtime README</summary>

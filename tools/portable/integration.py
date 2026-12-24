@@ -9,9 +9,11 @@ import subprocess
 import tempfile
 import threading
 import unittest
+import zipfile
 
 ROOT = Path(__file__).resolve().parents[2]
 NAME = "steelix-bench" + (".exe" if os.name == "nt" else "")
+PLATFORM = "windows" if os.name == "nt" else "linux"
 
 
 class Distribution(unittest.TestCase):
@@ -19,8 +21,14 @@ class Distribution(unittest.TestCase):
         d = tempfile.TemporaryDirectory()
         self.addCleanup(d.cleanup)
         self.root = Path(d.name)
-        self.exe = self.root / NAME
-        shutil.copy2(ROOT / "target/dist" / NAME, self.exe)
+        with zipfile.ZipFile(ROOT / f"target/dist/steelix-bench-{PLATFORM}-x64.zip") as package:
+            self.assertEqual(package.namelist(), [NAME])
+            mode = package.getinfo(NAME).external_attr >> 16
+            self.assertEqual(mode, 0o100755)
+            self.exe = Path(package.extract(NAME, self.root))
+            if os.name != "nt":
+                # Python's extract() ignores the executable bit stored in the ZIP.
+                self.exe.chmod(mode & 0o777)
 
     def invoke(self, *args, status=0, output="-", env=None):
         variables = os.environ.copy()

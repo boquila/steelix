@@ -9,54 +9,6 @@ permissions:
   contents: read
 
 jobs:
-  native:
-    name: Build ${{ matrix.part }} on ${{ matrix.os }}
-    if: github.ref == 'refs/heads/steelix-bench'
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 90
-    concurrency: bench-${{ matrix.os }}-${{ matrix.part }}-${{ github.ref }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [windows-2025, ubuntu-24.04]
-        part: [runners, applications]
-        include:
-          - os: windows-2025
-            part: dawn
-    env:
-      RUSTUP_TOOLCHAIN: '1.100.0'
-      CARGO_INCREMENTAL: '0'
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
-        with:
-          python-version: '3.12'
-      - id: cache
-        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25
-        with:
-          path: target/portable/${{ matrix.part }}
-          key: bench-v2-${{ matrix.os }}-${{ matrix.part }}-${{ matrix.part == 'dawn' && hashFiles('tools/ultralytics/dawn.py') || hashFiles('tools/portable/native.py', 'tools/ultralytics/verify*', 'tools/ultralytics/prepare.py', 'tools/ultralytics/steelix.patch', 'tools/ultralytics/Cargo.toml.in', 'src/**/*.rs', 'Cargo.*', 'tools/benchmark/**', 'tools/benchmark_performance.py', 'tools/heap_counts.py') }}
-      - if: steps.cache.outputs.cache-hit != 'true'
-        run: python -m pip install numpy jinja2 ninja
-      - if: steps.cache.outputs.cache-hit != 'true' && matrix.part != 'dawn'
-        run: rustup toolchain install 1.100.0 --profile minimal --no-self-update
-      - if: steps.cache.outputs.cache-hit != 'true' && matrix.part != 'dawn'
-        run: python tools/portable/native.py ${{ matrix.part }}
-      - if: steps.cache.outputs.cache-hit != 'true' && matrix.part == 'dawn'
-        shell: cmd
-        run: |
-          for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VSROOT=%%i"
-          call "%VSROOT%\Common7\Tools\VsDevCmd.bat" -arch=x64 -host_arch=x64 || exit /b 1
-          set CC=cl
-          set CXX=cl
-          python tools/portable/native.py dawn
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        with:
-          name: ${{ matrix.os }}-${{ matrix.part }}
-          path: target/portable/${{ matrix.part }}
-          if-no-files-found: error
-          retention-days: 3
-
   tests:
     runs-on: ubuntu-24.04
     if: github.ref == 'refs/heads/steelix-bench'
@@ -69,32 +21,61 @@ jobs:
       - run: python -m unittest discover tools
 
   package:
-    needs: native
+    name: steelix-bench-${{ matrix.platform }}-x64.zip
+    if: github.ref == 'refs/heads/steelix-bench'
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-2025, ubuntu-24.04]
+        include:
+          - os: ubuntu-24.04
+            platform: linux
+          - os: windows-2025
+            platform: windows
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
+    timeout-minutes: 90
+    env:
+      RUSTUP_TOOLCHAIN: '1.100.0'
+      CARGO_INCREMENTAL: '0'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
         with:
           python-version: '3.12'
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+      - id: sources
+        shell: bash
+        run: echo "key=${{ hashFiles('tools/portable/native.py', 'tools/ultralytics/verify*', 'tools/ultralytics/prepare.py', 'tools/ultralytics/steelix.patch', 'tools/ultralytics/Cargo.toml.in', 'src/**/*.rs', 'Cargo.*', 'tools/benchmark/**', 'tools/benchmark_performance.py', 'tools/heap_counts.py') }}" >> "$GITHUB_OUTPUT"
+      - id: runners
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25
         with:
-          name: ${{ matrix.os }}-runners
           path: target/portable/runners
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+          key: bench-v2-${{ matrix.os }}-runners-${{ steps.sources.outputs.key }}
+      - id: applications
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25
         with:
-          name: ${{ matrix.os }}-applications
           path: target/portable/applications
-      - if: runner.os == 'Windows'
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+          key: bench-v2-${{ matrix.os }}-applications-${{ steps.sources.outputs.key }}
+      - id: dawn
+        if: runner.os == 'Windows'
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25
         with:
-          name: windows-2025-dawn
           path: target/portable/dawn
+          key: bench-v2-${{ matrix.os }}-dawn-${{ hashFiles('tools/ultralytics/dawn.py') }}
       - run: python -m pip install numpy==2.4.6 certifi psutil==7.2.2 pyinstaller==6.22.3
+      - if: steps.runners.outputs.cache-hit != 'true' || steps.applications.outputs.cache-hit != 'true'
+        run: rustup toolchain install 1.100.0 --profile minimal --no-self-update
+      - if: steps.runners.outputs.cache-hit != 'true'
+        run: python tools/portable/native.py runners
+      - if: steps.applications.outputs.cache-hit != 'true'
+        run: python tools/portable/native.py applications
+      - if: runner.os == 'Windows' && steps.dawn.outputs.cache-hit != 'true'
+        shell: cmd
+        run: |
+          python -m pip install jinja2 ninja || exit /b 1
+          for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VSROOT=%%i"
+          call "%VSROOT%\Common7\Tools\VsDevCmd.bat" -arch=x64 -host_arch=x64 || exit /b 1
+          set CC=cl
+          set CXX=cl
+          python tools/portable/native.py dawn
       - run: python tools/portable/policy_tests.py
       - run: python tools/portable/package.py
         env:
@@ -109,27 +90,28 @@ jobs:
           export VK_DRIVER_FILES=$(ls /usr/share/vulkan/icd.d/lvp_icd*.json | head -1)
           export XDG_RUNTIME_DIR="$RUNNER_TEMP"
           cd "$RUNNER_TEMP"
-          "$GITHUB_WORKSPACE/target/dist/steelix-bench" --study smoke --allow-software --expect-gpu llvmpipe
+          unzip "$GITHUB_WORKSPACE/target/dist/steelix-bench-linux-x64.zip"
+          ./steelix-bench --study smoke --allow-software --expect-gpu llvmpipe
           python -c "import json; r=json.load(open('steelix-bench.json')); assert r['status']=='complete' and len(r['results'][0]['measurements'])==4"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: dist-${{ matrix.os }}
-          path: target/dist/steelix-bench*
+          path: target/dist/steelix-bench-${{ matrix.platform }}-x64.zip
+          archive: false
           if-no-files-found: error
-          compression-level: 0
 
   publish:
     needs: [tests, package]
-    if: github.ref == 'refs/heads/steelix-bench'
+    if: github.ref == 'refs/heads/steelix-bench' && (github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[publish-bench]'))
     runs-on: ubuntu-24.04
     permissions:
       contents: write
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
-          pattern: dist-*
+          pattern: steelix-bench-*-x64.zip
           merge-multiple: true
-      - name: Publish tested executables for direct downloads from the branch
+          skip-decompress: true
+      - name: Publish the two tested ZIPs
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -137,8 +119,19 @@ jobs:
             echo "A newer build supersedes this commit"
             exit 0
           fi
-          sha256sum steelix-bench steelix-bench.exe > SHA256SUMS
+          windows=steelix-bench-windows-x64.zip
+          linux=steelix-bench-linux-x64.zip
+          test "$(unzip -Z1 "$windows")" = steelix-bench.exe
+          test "$(unzip -Z1 "$linux")" = steelix-bench
+          {
+            echo "Download the ZIP for your operating system, extract it and run steelix-bench."
+            echo
+            echo "[Instructions](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_SHA/README.md)"
+            echo
+            echo 'SHA-256'
+            echo
+            sha256sum "$windows" "$linux" | sed 's/^/    /'
+          } > notes.md
           gh release create "steelix-bench-${GITHUB_SHA:0:12}" --repo "$GITHUB_REPOSITORY" \
             --target "$GITHUB_SHA" --prerelease --latest=false --title "steelix-bench ${GITHUB_SHA:0:12}" \
-            --notes "Standalone x86-64 benchmark for Linux and Windows. See https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_SHA/README.md" \
-            steelix-bench steelix-bench.exe SHA256SUMS
+            --notes-file notes.md "$windows" "$linux"

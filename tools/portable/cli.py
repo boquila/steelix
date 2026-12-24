@@ -30,6 +30,7 @@ def positive(text):
 
 
 def arguments(argv):
+    argv = sys.argv[1:] if argv is None else argv
     p = argparse.ArgumentParser(prog="steelix-bench", description=__doc__)
     mode = p.add_mutually_exclusive_group()
     mode.add_argument("--check", action="store_true", help="offline hardware and paired inference check")
@@ -58,6 +59,7 @@ def arguments(argv):
     p.add_argument("--allow-software", action="store_true", help="allow software Vulkan for CI only")
     p.add_argument("--asan", type=Path, help="locally installed matching MSVC x64 ASan DLL for heap counts")
     args = p.parse_args(argv)
+    args.no_arguments = not argv
     if args.d3d12 and (os.name != "nt" or args.backend == "cpu"):
         p.error("--d3d12 requires Windows and GPU measurements")
     if args.expect_gpu and args.backend == "cpu":
@@ -125,6 +127,10 @@ def execute(args, report):
     mirror_smoke = bool(args.base_url)
     args.base_url = args.base_url or public
     cases = select(catalog, args) if not args.check else []
+    if args.no_arguments and not args.base_url and any(
+            not (args.cache / sha).is_file() for case in cases for sha in assets.required(case)):
+        print("No model mirror or complete cache. Running the bundled smoke test.", file=sys.stderr)
+        cases = [next(c for c in catalog if c["study"] == "smoke")]
     report["build"] = build
     if args.list or args.plan:
         report.update(status="catalog" if args.list else "plan", cases=cases,
