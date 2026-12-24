@@ -16,6 +16,7 @@ import urllib.request
 
 import certifi
 import numpy as np
+import study
 
 
 def digest(path):
@@ -30,12 +31,27 @@ def required(case):
     return {case[k] for k in keys if k in case}
 
 
-def fetch(base, cache, sha):
+def fetch(base, cache, sha, sources):
     dest = cache / sha
     if dest.is_file() and digest(dest) == sha:
         return 0
     if not base:
-        raise ValueError("No mirror configured. Supply --base-url or use --study smoke.")
+        if sha not in sources:
+            raise ValueError(f"No public source for {sha}. Supply --base-url or use --study smoke.")
+        # Hub files wrap the ONNX graph. Extract and verify the manifest byte range.
+        context = ssl.create_default_context(cafile=certifi.where())
+        with tempfile.TemporaryDirectory(dir=cache) as tmp:
+            graph = Path(tmp) / sha
+            for attempt in range(3):
+                try:
+                    study.stage(sources[sha], graph, context=context)
+                    break
+                except (urllib.error.URLError, ConnectionError, TimeoutError, http.client.HTTPException):
+                    if attempt == 2:
+                        raise
+                    time.sleep(2**attempt)
+            graph.replace(dest)
+        return dest.stat().st_size
     remote = urllib.parse.urlsplit(base).scheme in ("https", "http")
     # A temporary file per transfer avoids cross-talk between concurrent invocations.
     with tempfile.NamedTemporaryFile(dir=cache, delete=False) as out:
@@ -90,9 +106,10 @@ def transfer(source, out, sha):
 def download(cases, base, cache):
     cache.mkdir(parents=True, exist_ok=True)
     ids = sorted(set().union(*(required(case) for case in cases)))
+    sources = {c["graph"]: study.MODELS[c["model"]] for c in cases if c["study"] == "hub"}
     total = 0
     with ThreadPoolExecutor(max_workers=4) as pool:
-        for i, size in enumerate(pool.map(lambda key: fetch(base, cache, key), ids), 1):
+        for i, size in enumerate(pool.map(lambda key: fetch(base, cache, key, sources), ids), 1):
             total += size
             print(f"Verified {i}/{len(ids)} files", file=sys.stderr)
     return dict(files=len(ids), downloaded_bytes=total)

@@ -1,6 +1,6 @@
 # steelix-bench
 
-**[Download the ZIP for your operating system](https://github.com/boquila/steelix/releases?q=steelix-bench), unzip it and run the one file inside.** Both Steelix and ONNX Runtime are included.
+**[Download the ZIP for your operating system](https://github.com/boquila/steelix/releases?q=steelix-bench), unzip it and run the one file inside.** Steelix, ONNX Runtime and the Python interpreter are bundled. No Python installation is needed.
 
 | Download | Run |
 | --- | --- |
@@ -8,12 +8,12 @@
 | `steelix-bench-macos-arm64.zip` | On Apple Silicon, run `./steelix-bench` in Terminal from the extracted folder |
 | `steelix-bench-linux-x64.zip` | Run `./steelix-bench` in the extracted folder |
 
-**Your report is `steelix-bench.json`.** It includes hardware and paired CPU and GPU measurements. GPU tests use Metal on Apple Silicon and Vulkan on Windows and Linux. Linux builds target Ubuntu 24.04 x86-64. The temporary directory must allow execution.
+**Your report is `steelix-bench.json`.** With no arguments, the executable measures both runtimes on CPU and adds GPU measurements when available. It records the hardware and any skipped GPU in the report. GPU tests use Metal on Apple Silicon and Vulkan on Windows and Linux. Linux builds target Ubuntu 24.04 x86-64. The temporary directory must allow execution.
 
-With no arguments, a fresh machine runs the bundled **one-model smoke test** until a mirror is configured. With a mirror or a complete verified cache, it runs **110 Ultralytics models at batch 1**. A batch is the number of inputs in one request. To use your own mirror, run the following command in the extracted folder.
+With no arguments, a fresh machine runs the bundled **one-model smoke test** until a mirror is configured. With a mirror or a complete verified cache, it runs **110 Ultralytics models at batch 1**. A batch is the number of inputs in one request. To try a real model without a mirror, run **YOLO11n at batch 1**. The executable downloads and verifies the graph.
 
 ```bash
-./steelix-bench --base-url https://example.org/models
+./steelix-bench --study hub --models yolov11n --backend auto
 ```
 
 On Windows use `.\steelix-bench.exe` in PowerShell. Progress goes to standard error. Results stay on the machine. The program caches verified downloads for reuse.
@@ -50,7 +50,7 @@ On Windows use `.\steelix-bench.exe` in PowerShell. Progress goes to standard er
 
 ### Know what ran
 
-Every timed pair opens the same verified ONNX graph and inputs. **CPU pairs** compare Steelix CPU with ONNX Runtime CPU. **GPU pairs** compare Steelix WGPU with ONNX Runtime WebGPU (Dawn). On macOS both use [Metal](https://onnxruntime.ai/docs/execution-providers/WebGPU-ExecutionProvider.html), reported as `steelix-metal` and `ort-metal`. Both use Vulkan on Windows and Linux. `--backend both` is the default. Windows adds ONNX Runtime WebGPU (Dawn Direct3D 12) for `five`. Choose `--d3d12` to include that control everywhere or `--vulkan-only` to omit it.
+Every timed pair opens the same verified ONNX graph and inputs. **CPU pairs** compare Steelix CPU with ONNX Runtime CPU. **GPU pairs** compare Steelix WGPU with ONNX Runtime WebGPU (Dawn). On macOS both use [Metal](https://onnxruntime.ai/docs/execution-providers/WebGPU-ExecutionProvider.html), reported as `steelix-metal` and `ort-metal`. Both use Vulkan on Windows and Linux. `--backend auto` skips graphics if there is no eligible adapter. Explicit study selections default to `--backend both`, which requires graphics. Windows adds ONNX Runtime WebGPU (Dawn Direct3D 12) for `five`. Choose `--d3d12` to include that control everywhere or `--vulkan-only` to omit it.
 
 The offline check runs a known matrix multiplication through the selected paths before downloading models. GPU runs require matching adapter identities, the requested graphics API and an ONNX Runtime trace with actual WebGPU computation. On macOS the worker checks the backend and device name on the live Dawn device. Linux uses the Vulkan loader's device creation log. Ambiguous devices, CPU-only fallback and software Vulkan fail the check. `--allow-software` is for testing the pipeline on software Vulkan. It cannot predict GPU speed.
 
@@ -84,7 +84,7 @@ Exit **0** means success, **1** means completed with differences, and **2** mean
 
 ## Prepare a mirror once
 
-The binary accepts a local directory, an HTTPS base URL or the `STEELIX_BENCH_URL` environment variable. To enable zero-argument downloads in future builds, set the GitHub Actions repository variable `STEELIX_BENCH_PUBLIC_URL` to a **public** base URL before building. It is embedded in the binary. Never put credentials there.
+Hub models download directly from the sources in the [study manifest](tools/study.json) when no mirror is configured. The two batch 4 photo checks still need the prepared photo input. For other studies or to override the Hub sources, use `--base-url https://example.org/models`. The binary accepts a local directory, an HTTPS base URL or the `STEELIX_BENCH_URL` environment variable. To enable zero-argument downloads in future builds, set the GitHub Actions repository variable `STEELIX_BENCH_PUBLIC_URL` to a **public** base URL before building. It is embedded in the binary. Never put credentials there.
 
 Serve each file at `<base-url>/<sha256>` with no extension. The executable's `--plan` lists the exact objects under `files`. Each case identifies its inference graph, any external weights, original application graph and input bytes. Hub inputs use a local seeded generator except for the shared photo control. Five and Ultralytics use prepared inputs to keep preprocessing identical. Text feeds concatenate little-endian 64-bit token IDs and attention masks.
 
@@ -100,11 +100,9 @@ The program verifies SHA-256 on downloads and cached files. Interrupted transfer
 
 ## Build and verification
 
-Each CI build extracts the ZIP and runs **YOLO11n at batch 1**. The test fetches the [BoquilaHub model](https://huggingface.co/boquila/yolov11), verifies the ONNX graph against [the study manifest](tools/study.json), and serves it to the executable over local HTTP. The CPU pair downloads the model. The GPU pair reuses it offline when the runner exposes a device. Both use the same seeded input. Open the Actions run summary for the measurements and expandable JSON reports. These short tests check correctness and packaging. Use your target machine for speed comparisons.
+**[Open a CI run](https://github.com/boquila/steelix/actions/workflows/steelix-bench.yml?query=branch%3Asteelix-bench) and download the JSON under Artifacts.** Each platform unzips the package and runs YOLO11n at batch 1 once. The executable writes `windows-x64.json`, `linux-x64.json` or `macos-arm64.json` directly. Each report includes both CPU paths and any graphics measurements. Linux allows software Vulkan, which runs on the CPU. Apple runners may expose a virtual Metal device. Use physical hardware for speed comparisons.
 
-The [Apple Silicon package test](https://github.com/boquila/steelix/actions/runs/51676568705/job/159741466023) ran both Metal paths on an Apple Paravirtual device. This checks execution and output agreement. Measure speed on the physical Mac you plan to use.
-
-[GitHub Actions](.github/workflows/steelix-bench.yml) builds the native release workers and separate instrumented versions, compiles Vulkan Dawn for Windows and packages one executable per OS. It tests the binaries in empty directories, exercises a local HTTP mirror, corrupt inputs, offline cache reuse, checkpoints and missing drivers, and runs both Vulkan paths through Linux software rendering. On Apple Silicon it checks the CPU build, runs the workspace tests and tests the packaged CPU pair. The Metal comparison runs when the host exposes a Metal device. A host without one must report a GPU error in JSON. Only the finished ZIPs appear in Actions for release builds. A branch commit marked `[publish-bench]` or a manual run publishes a tested prerelease with SHA-256 checksums in its notes. These builds have no publisher signature or Apple notarization. The [source](tools/portable/) is maintained on this branch under the repository [license](LICENSE).
+The [workflow](.github/workflows/steelix-bench.yml) uses Python to build and check the package. A branch commit marked `[publish-bench]` or a manual run also publishes the tested ZIPs with SHA-256 checksums. These builds have no publisher signature or Apple notarization. The [source](tools/portable/) is maintained on this branch under the repository [license](LICENSE).
 
 <details>
 <summary>Original Steelix runtime README</summary>

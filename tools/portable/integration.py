@@ -129,10 +129,13 @@ class Distribution(PackagedBinary):
 
     @unittest.skipUnless(sys.platform == "linux", "Linux Vulkan loader")
     def test_driver_missing(self):
-        report = self.invoke("--check", status=2, env={"VK_DRIVER_FILES": "/missing.json",
-                                                      "VK_ICD_FILENAMES": "/missing.json"})
+        env = {"VK_DRIVER_FILES": "/missing.json", "VK_ICD_FILENAMES": "/missing.json"}
+        report = self.invoke("--check", status=2, env=env)
         self.assertEqual(report["hardware"]["adapters"], [])
         self.assertIn("No Vulkan GPU", report["error"])
+        auto = self.invoke("--study", "smoke", "--backend", "auto", env=env)
+        self.assertIn("Vulkan", auto["gpu_skipped"])
+        self.assertEqual(set(auto["results"][0]["measurements"]), {"ort-cpu", "steelix-cpu"})
 
     @unittest.skipUnless(sys.platform == "darwin", "Apple Silicon")
     def test_metal(self):

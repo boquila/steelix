@@ -116,7 +116,7 @@ def ort_build(stderr):
     raise ValueError("Missing ORT build information")
 
 
-def stage(spec, dest, sources=()):
+def stage(spec, dest, sources=(), *, context=None):
     """Copy a whole file or a byte range. Never install a partial or changed graph."""
     expected = spec["sha256"]
     if dest.exists():
@@ -136,7 +136,7 @@ def stage(spec, dest, sources=()):
         remaining = spec.get("length")
         with (
             (
-                local.open("rb") if local else urllib.request.urlopen(url, timeout=180)
+                local.open("rb") if local else urllib.request.urlopen(url, timeout=180, context=context)
             ) as src,
             pending.open("wb") as out,
         ):

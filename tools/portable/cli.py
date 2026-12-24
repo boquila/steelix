@@ -39,8 +39,8 @@ def arguments(argv):
     p.add_argument("--study", "--group", nargs="+", choices=(*GROUPS, "all", "smoke"), default=["ultralytics"])
     p.add_argument("--models", nargs="+", help="exact model names within the selected studies")
     p.add_argument("--batches", nargs="+", default=["1"], help="batch sizes, or all supported sizes")
-    p.add_argument("--backend", choices=("both", "cpu", "gpu"), default="both",
-                   help="each selected backend always measures both runtimes")
+    p.add_argument("--backend", choices=("both", "cpu", "gpu", "auto"), default="both",
+                   help="auto runs both runtimes on CPU and adds graphics when available")
     graphics = p.add_mutually_exclusive_group()
     graphics.add_argument("--d3d12", action="store_true", help="add the Windows ORT control for every group")
     graphics.add_argument("--vulkan-only", action="store_true", help="omit the additional five-model D3D12 control")
@@ -60,6 +60,8 @@ def arguments(argv):
     p.add_argument("--asan", type=Path, help="locally installed matching MSVC x64 ASan DLL for heap counts")
     args = p.parse_args(argv)
     args.no_arguments = not argv or argv == ["--resume"]
+    if args.no_arguments:
+        args.backend = "auto"
     if args.d3d12 and (os.name != "nt" or args.backend == "cpu"):
         p.error("--d3d12 requires Windows and GPU measurements")
     if args.vulkan_only and runner.API == "Metal":
@@ -147,6 +149,12 @@ def execute(args, report):
                       files=sorted(set().union(*(assets.required(c) for c in cases))))
         return 0
     args.hardware = report["hardware"]
+    if args.backend == "auto":
+        available = any(a["type"] != "cpu" or args.allow_software for a in args.hardware["adapters"])
+        args.backend = "both" if available or args.expect_gpu or args.d3d12 else "cpu"
+        if args.backend == "cpu":
+            report["gpu_skipped"] = f"No eligible {runner.API} adapter"
+            print(report["gpu_skipped"], file=sys.stderr)
     if os.name != "nt":
         for name in ("runners", "applications"):
             for path in (args.bundle / name).iterdir():
