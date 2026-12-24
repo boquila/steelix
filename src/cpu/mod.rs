@@ -287,8 +287,6 @@ impl Backend for Cpu {
         let mut kernels = heads::fuse(graph, kernels);
         pipeline::group(graph, &mut kernels);
         let layout = memory::Layout::imported(&mut plan.0, &kernels)?;
-        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
-        neon::select(&plan.0, &mut kernels);
         self.build(plan.0, transform, kernels, layout)
     }
 
@@ -511,6 +509,8 @@ impl Cpu {
                 }
             }
         });
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+        neon::select(&p, &mut kernels);
         let (input, steps) = layout.lower(&mut p, &mut kernels)?;
         // Borrow session-owned result buffers as working storage. Constants,
         // aliases and oversized slots stay in the arena and use a readback copy.
