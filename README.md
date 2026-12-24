@@ -81,7 +81,7 @@ Use `--trials`, `--warmup`, `--runs` and `--threads` to override counts. The def
 | `results[].missing` | Unavailable counters. Linux samples process RAM every 5 ms and has no dedicated GPU memory counter. Windows heap counts require an optional matching local MSVC AddressSanitizer DLL via `--asan`. Rust allocation counts and runtime pool activity overlap. |
 | `stages_seconds`, `duration_seconds`, `invocation_seconds` | Preflight and download time, elapsed time per case, and time for this invocation after self-extraction |
 
-First-result latency includes load. Warm median, p95 and p99 exclude warm-up. Percentiles use nearest rank within a trial and the median across trials. Raw differences remain visible even for low detector scores. Standard floating-point tolerance is `0.0001 + 0.0001 × abs(reference)`. Decision checks also cover detections at scores of 0.001 and above.
+First-result latency includes load. Warm median, p95 and p99 exclude warm-up. Percentiles use nearest rank within a trial and the median across trials. Raw differences remain visible even for low detector scores. Standard floating-point tolerance is `0.0001 + 0.0001 × abs(reference)`. For EmbeddingGemma, the intermediate activations use the [vector tolerance](tools/benchmark_performance.py). The final embedding must also pass the elementwise check. Decision checks also cover detections at scores of 0.001 and above.
 
 Exit **0** means success, **1** means completed with differences, and **2** means execution failed or some cases are incomplete. An interrupted run leaves a checkpoint after each finished case. Resume checks the build, machine, settings and selection and repeats unfinished pairs. Keep the same cache or mirror available. Use a new output file when changing hardware.
 
@@ -91,7 +91,7 @@ The binary accepts a local directory, an HTTPS base URL or the `STEELIX_BENCH_UR
 
 Serve each file at `<base-url>/<sha256>` with no extension. The executable's `--plan` lists the exact objects under `files`. Each case identifies its inference graph, any external weights, original application graph and input bytes. Hub inputs use a local seeded generator except for the shared photo control. Five and Ultralytics use prepared inputs to keep preprocessing identical. Text feeds concatenate little-endian 64-bit token IDs and attention masks.
 
-On the preparation machine only, the optional helper below reads the [five-model](tools/benchmark_performance.py), [Hub](tools/study.py) and [Ultralytics](tools/ultralytics/README.md) study caches. It checks hashes and copies the selected files into a directory you can host. It never uploads files. Use the original study dependencies and prepared exports. Set `--study`, `--suite` and `--ultralytics` on the helper to override its default cache directories under `target/`.
+On the preparation machine only, the optional helper below reads the [five-model](tools/benchmark_performance.py), [Hub](tools/study.py) and [Ultralytics](tools/ultralytics/README.md) study caches. It checks hashes and copies the selected files into a directory you can host. It never uploads files. Use the original study dependencies and prepared exports. For the five-model inputs, use Pillow, FFmpeg, ONNX 1.22.0 and tokenizers 0.23.3. Ultralytics input preparation uses OpenCV. Set `--study`, `--suite` and `--ultralytics` on the helper to override its default cache directories under `target/`.
 
 ```bash
 ./steelix-bench --study ultralytics --batches 1 --plan -o plan.json

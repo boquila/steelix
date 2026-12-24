@@ -211,6 +211,19 @@ def differences(case, actual, reference):
     return results
 
 
+def differs(case, check):
+    rows = check["outputs"]
+    if "external" in case:
+        # Match the five-model gate. Intermediate text activations use a
+        # vector test. The final embedding must also pass element by element.
+        if [r["name"] for r in rows] != ["last_hidden_state", "sentence_embedding"]:
+            raise ValueError("Unexpected text outputs")
+        return bool(rows[1]["outside"] or any(
+            r["outside_vector_tolerance"] or r["min_cosine"] < .9999999 for r in rows))
+    return any(row["outside"] or accuracy.decision_changes(row) or row.get("threshold_crossings")
+               for row in rows)
+
+
 def validate(case, work, args, policies):
     checks = {}
     devices = {}
@@ -237,17 +250,11 @@ def validate(case, work, args, policies):
     adapter = check_adapter(devices, args.hardware["adapters"], args)
     if getattr(args, "checked", None) and adapter != args.checked:
         raise ValueError("Adapter changed after preflight")
-    def differs(check):
-        return any(row["outside"] or accuracy.decision_changes(row) or row.get("threshold_crossings")
-                   or row.get("outside_vector_tolerance")
-                   or row.get("min_cosine", 1) < .9999999 and "external" in case
-                   for row in check["outputs"])
-
-    different = any(map(differs, checks.values()))
+    different = any(differs(case, check) for check in checks.values())
     if different or case["study"] in ("five", "hub"):
         run(case, "ort-cpu", "verify", 1, 1, work, args, cpu_policy, control=True)
         control = {"outputs": differences(case, dict(read_outputs(work)), reference)}
-        control["different"] = differs(control)
+        control["different"] = differs(case, control)
         checks["ort-cpu-unoptimized"] = control
         different |= control["different"]
     return dict(adapter=adapter, checks=checks, different=different, reference="ort-cpu")
