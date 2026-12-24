@@ -1,0 +1,35 @@
+name: Mac CPU
+
+on:
+  push:
+    branches: [steelix-bench]
+    paths: ['tools/mac/**', '.github/workflows/mac-cpu.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mac-cpu
+  cancel-in-progress: true
+
+jobs:
+  compare:
+    runs-on: macos-15
+    timeout-minutes: 18
+    steps:
+      - name: Build CPU workers
+        run: |
+          git init -q
+          git fetch -q --depth=1 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" "$GITHUB_SHA"
+          git checkout -q --detach FETCH_HEAD
+          bash tools/mac/build.sh
+      - name: Compare Steelix revisions and ONNX Runtime
+        run: node tools/mac/compare.mjs
+      - name: Upload JSON
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          path: mac-cpu.json
+          archive: false
+          if-no-files-found: error

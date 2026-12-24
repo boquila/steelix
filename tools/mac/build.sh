@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+# The checkout is disposable. Keep each runtime in a separate source directory.
+set -euo pipefail
+export RUSTUP_TOOLCHAIN=1.100.0
+rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
+export CARGO_TARGET_DIR="$PWD/target/mac"
+mkdir -p "$CARGO_TARGET_DIR"
+for side in baseline candidate; do
+  rev=$(jq -er ".$side" tools/mac/run.json)
+  [[ $rev =~ ^[0-9a-f]{40}$ ]]
+  git fetch -q --depth=1 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" "$rev"
+  dir="$CARGO_TARGET_DIR/$side"
+  mkdir -p "$dir/tools"
+  git archive "$rev" src Cargo.toml Cargo.lock README.md | tar -xf - -C "$dir"
+  cp -R tools/benchmark "$dir/tools/"
+  opts=(--manifest-path "$dir/tools/benchmark/Cargo.toml" --locked --release --no-default-features)
+  if [[ $side = baseline ]]; then
+    cargo build "${opts[@]}" --features ort --bin ort-bench
+  fi
+  cargo build "${opts[@]}" --bin steelix-bench
+  cp "$CARGO_TARGET_DIR/release/steelix-bench" "$CARGO_TARGET_DIR/release/$side"
+  if jq -e .full tools/mac/run.json >/dev/null; then
+    cargo build "${opts[@]}" --features allocations --bin steelix-bench
+    cp "$CARGO_TARGET_DIR/release/steelix-bench" "$CARGO_TARGET_DIR/release/$side-alloc"
+  fi
+done
+cargo test --locked --manifest-path "$dir/Cargo.toml" --release --no-default-features --lib cpu::
