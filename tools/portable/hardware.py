@@ -1,0 +1,120 @@
+"""Read the host at the start of the run. Do not collect serials, hostnames or account names."""
+
+import ctypes as c
+import os
+from pathlib import Path
+import platform
+import sys
+
+import psutil
+
+
+def _text(raw):
+    return bytes(raw).split(b"\0", 1)[0].decode("utf-8", "replace")
+
+
+def _version(number):
+    return f"{(number >> 22) & 127}.{(number >> 12) & 1023}.{number & 4095}"
+
+
+def vulkan():
+    """Query the system loader without requiring a Vulkan SDK or vulkaninfo (64-bit ABI)."""
+    if c.sizeof(c.c_void_p) != 8:
+        raise OSError("requires a 64-bit OS")
+    ptr, u32 = c.c_void_p, c.c_uint32
+
+    class CreateInfo(c.Structure):
+        _fields_ = [("type", u32), ("next", ptr), ("flags", u32), ("application", ptr),
+                    ("layer_count", u32), ("layers", ptr), ("extension_count", u32), ("extensions", ptr)]
+
+    class Heap(c.Structure):
+        _fields_ = [("size", c.c_uint64), ("flags", u32)]
+
+    class Memory(c.Structure):
+        _fields_ = [("types", u32), ("type_data", u32 * 64), ("count", u32), ("heaps", Heap * 16)]
+
+    class Properties(c.Structure):
+        # The v1.0 header through deviceName, with aligned space for the UUID, limits and sparse properties.
+        _fields_ = [("api", u32), ("driver", u32), ("vendor", u32), ("device", u32),
+                    ("kind", u32), ("name", c.c_char * 256), ("rest", c.c_uint64 * 512)]
+
+    vk = (c.WinDLL("vulkan-1.dll", winmode=0x800) if os.name == "nt" else c.CDLL("libvulkan.so.1"))
+    vk.vkCreateInstance.argtypes = [ptr, ptr, ptr]
+    vk.vkDestroyInstance.argtypes = [ptr, ptr]
+    vk.vkEnumeratePhysicalDevices.argtypes = [ptr, ptr, ptr]
+    vk.vkGetPhysicalDeviceProperties.argtypes = [ptr, ptr]
+    vk.vkGetPhysicalDeviceMemoryProperties.argtypes = [ptr, ptr]
+    instance = ptr()
+    if err := vk.vkCreateInstance(c.byref(CreateInfo(type=1)), None, c.byref(instance)):
+        raise OSError(f"vkCreateInstance failed ({err})")
+    try:
+        count = u32()
+        if vk.vkEnumeratePhysicalDevices(instance, c.byref(count), None) or not count.value:
+            raise OSError("no Vulkan adapters")
+        handles = (ptr * count.value)()
+        if vk.vkEnumeratePhysicalDevices(instance, c.byref(count), handles):
+            raise OSError("Vulkan adapter list changed")
+        adapters = []
+        for handle in handles[:count.value]:
+            info, memory = Properties(), Memory()
+            vk.vkGetPhysicalDeviceProperties(handle, c.byref(info))
+            vk.vkGetPhysicalDeviceMemoryProperties(handle, c.byref(memory))
+            kinds = {1: "integrated", 2: "discrete", 3: "virtual", 4: "cpu"}
+            adapters.append(dict(name=_text(info.name), type=kinds.get(info.kind, "other"),
+                                 vendor_id=hex(info.vendor), device_id=hex(info.device),
+                                 vulkan_api=_version(info.api), driver_version_raw=info.driver,
+                                 device_local_heap_bytes=sum(h.size for h in memory.heaps[:memory.count]
+                                                             if h.flags & 1)))
+        return adapters
+    finally:
+        vk.vkDestroyInstance(instance, None)
+
+
+def _windows():
+    import winreg
+
+    hive = winreg.HKEY_LOCAL_MACHINE
+    with winreg.OpenKey(hive, r"HARDWARE\DESCRIPTION\System\CentralProcessor\0") as key:
+        cpu = winreg.QueryValueEx(key, "ProcessorNameString")[0].strip()
+    path = r"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}"
+    drivers = []
+    with winreg.OpenKey(hive, path) as root:
+        for i in range(winreg.QueryInfoKey(root)[0]):
+            sub = winreg.EnumKey(root, i)
+            if sub.isdecimal():
+                try:
+                    with winreg.OpenKey(root, sub) as key:
+                        drivers.append({k: winreg.QueryValueEx(key, k)[0] for k in ("DriverDesc", "DriverVersion")})
+                except OSError:
+                    continue
+    return cpu, drivers
+
+
+def _linux():
+    cpu = next((line.split(":", 1)[1].strip() for line in Path("/proc/cpuinfo").read_text().splitlines()
+                if line.startswith("model name")), platform.processor())
+    drivers = []
+    for path in sorted(Path("/sys/class/drm").glob("card[0-9]*/device/driver")):
+        version = path / "module/version"
+        drivers.append(dict(module=path.resolve().name,
+                            version=version.read_text().strip() if version.exists() else platform.release()))
+    return cpu, drivers
+
+
+def snapshot():
+    data = dict(os=platform.system(), os_version=platform.version(), architecture=platform.machine(),
+                platform=platform.platform(), cpu=platform.processor(), physical_cores=psutil.cpu_count(False),
+                logical_cpus=psutil.cpu_count(), ram_bytes=psutil.virtual_memory().total,
+                adapters=[], display_drivers=[], warnings=[])
+    if sys.platform == "linux":
+        data["distribution"] = platform.freedesktop_os_release().get("PRETTY_NAME")
+    try:
+        data["cpu"], data["display_drivers"] = _windows() if os.name == "nt" else _linux()
+        data["available_cpus"] = len(psutil.Process().cpu_affinity())
+    except (OSError, psutil.Error, AttributeError) as exc:
+        data["warnings"].append(str(exc))
+    try:
+        data["adapters"] = vulkan()
+    except (OSError, AttributeError) as exc:
+        data["warnings"].append(f"Vulkan unavailable: {exc}")
+    return data

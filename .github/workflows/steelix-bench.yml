@@ -14,6 +14,7 @@ jobs:
     if: github.ref == 'refs/heads/steelix-bench'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
+    concurrency: bench-${{ matrix.os }}-${{ matrix.part }}-${{ github.ref }}
     strategy:
       fail-fast: false
       matrix:
@@ -55,3 +56,86 @@ jobs:
           path: target/portable/${{ matrix.part }}
           if-no-files-found: error
           retention-days: 3
+
+  tests:
+    runs-on: ubuntu-24.04
+    if: github.ref == 'refs/heads/steelix-bench'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.12'
+      - run: python -m pip install matplotlib==3.10.8 onnx==1.22.0
+      - run: python -m unittest discover tools
+
+  package:
+    needs: native
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2025, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: ${{ matrix.os }}-runners
+          path: target/portable/runners
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: ${{ matrix.os }}-applications
+          path: target/portable/applications
+      - if: runner.os == 'Windows'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: windows-2025-dawn
+          path: target/portable/dawn
+      - run: python -m pip install numpy==2.4.6 certifi psutil==7.2.2 pyinstaller==6.22.3
+      - run: python tools/portable/package.py
+      - name: Test standalone binary, downloads, CPU measurements, resume and errors
+        run: python tools/portable/integration.py
+      - if: runner.os == 'Linux'
+        name: Exercise both Vulkan paths with explicit software rendering
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y mesa-vulkan-drivers libvulkan1
+          export VK_DRIVER_FILES=$(ls /usr/share/vulkan/icd.d/lvp_icd*.json | head -1)
+          export XDG_RUNTIME_DIR="$RUNNER_TEMP"
+          cd "$RUNNER_TEMP"
+          "$GITHUB_WORKSPACE/target/dist/steelix-bench" --study smoke --allow-software --expect-gpu llvmpipe
+          python -c "import json; r=json.load(open('steelix-bench.json')); assert r['status']=='complete' and len(r['results'][0]['measurements'])==4"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: dist-${{ matrix.os }}
+          path: target/dist/steelix-bench*
+          if-no-files-found: error
+          compression-level: 0
+
+  publish:
+    needs: [tests, package]
+    if: github.ref == 'refs/heads/steelix-bench'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          pattern: dist-*
+          merge-multiple: true
+      - name: Publish tested executables for direct downloads from the branch
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ "$(gh api "repos/$GITHUB_REPOSITORY/branches/steelix-bench" --jq .commit.sha)" != "$GITHUB_SHA" ]; then
+            echo "A newer build supersedes this commit"
+            exit 0
+          fi
+          sha256sum steelix-bench steelix-bench.exe > SHA256SUMS
+          gh release create "steelix-bench-${GITHUB_SHA:0:12}" --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" --prerelease --latest=false --title "steelix-bench ${GITHUB_SHA:0:12}" \
+            --notes "Standalone x86-64 benchmark for Linux and Windows. See https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_SHA/README.md" \
+            steelix-bench steelix-bench.exe SHA256SUMS

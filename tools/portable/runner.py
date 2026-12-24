@@ -1,0 +1,343 @@
+"""Launch the same instrumented and release workers as the repository studies."""
+import json
+import math
+import os
+from pathlib import Path
+import re
+import statistics
+import subprocess
+import tempfile
+import time
+
+import numpy as np
+import psutil
+
+from assets import digest, link
+from benchmark_io import read_outputs, valid_timing
+from benchmark_performance import vector_errors
+import heap_counts
+from study import BROADCAST_ERROR, ort_build
+from ultralytics import accuracy, compare
+import webgpu_trace
+
+EXE = ".exe" if os.name == "nt" else ""
+# Fresh processes, timed calls, warm-ups, memory samples, allocation samples.
+DEFAULTS = {"smoke": (1, 3, 1, 2, 2), "five": (3, 100, 10, 40, 100),
+            "hub": (5, 5, 2, 10, 10), "ultralytics": (5, 20, 3, 10, 10)}
+ENV_FLAGS = ("SAVE_OUTPUTS", "ORT_PROFILE_PATH", "ORT_ALLOW_CPU_FALLBACK", "ORT_CPU_NO_OPT",
+             "ORT_SEQUENTIAL", "ORT_WEBGPU_API", "ASAN_OPTIONS", "ASAN_WIN_CONTINUE_ON_INTERCEPTION_FAILURE",
+             "VK_LOADER_DEBUG", "BENCH_VERIFY_VULKAN_LOADER")
+
+
+def routes(case, args):
+    sides = ["ort-cpu", "steelix-cpu"] if args.backend != "gpu" else []
+    if args.backend != "cpu":
+        sides.extend(["steelix-vulkan", "ort-vulkan"])
+        if args.d3d12 or (os.name == "nt" and case["study"] == "five" and not args.vulkan_only):
+            sides.append("ort-d3d12")
+    return sides
+
+
+def order(sides, index):
+    cpu = [s for s in sides if s.endswith("-cpu")]
+    gpu = [s for s in sides if not s.endswith("-cpu")]
+    if index % 2:
+        cpu.reverse()
+    if gpu:
+        start = index % len(gpu)
+        gpu = gpu[start:] + gpu[:start]
+    return cpu + gpu
+
+
+def canonical(name):
+    return re.sub(r"\s+|\(tm\)|\(r\)|®|™", "", name.casefold())
+
+
+def check_adapter(devices, adapters, args):
+    names = {canonical(re.sub(r" \(Vulkan(?: HAL)?\)$", "", name)) for key, name in devices.items()
+             if not key.endswith("-cpu")}
+    if not names:
+        return None
+    if len(names) != 1:
+        raise ValueError(f"Different GPU adapters: {devices}")
+    matches = [a for a in adapters if canonical(a["name"]) in names]
+    if len(matches) != 1:
+        raise ValueError(f"Cannot uniquely match the GPU to Vulkan inventory: {devices}")
+    gpu = matches[0]
+    if args.expect_gpu and args.expect_gpu.casefold() not in gpu["name"].casefold():
+        raise ValueError(f"Expected {args.expect_gpu}, got {gpu['name']}")
+    if gpu["type"] == "cpu" or re.search("swiftshader|llvmpipe|lavapipe|basic render", gpu["name"], re.I):
+        if not args.allow_software:
+            raise ValueError("Software Vulkan device rejected. Use --allow-software only for testing.")
+    return gpu
+
+
+def run_child(cmd, env, work, sample=False):
+    # Process-local peak RSS on Linux is sampled only in the dedicated memory pass.
+    if not sample or os.name == "nt":
+        return subprocess.run(cmd, env=env, cwd=work, capture_output=True, timeout=600), None
+    with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
+        proc = subprocess.Popen(cmd, cwd=work, env=env, stdout=out, stderr=err)
+        peak = 0
+        start = time.monotonic()
+        try:
+            p = psutil.Process(proc.pid)
+            while proc.poll() is None:
+                if time.monotonic() - start > 600:
+                    raise subprocess.TimeoutExpired(cmd, 600)
+                try:
+                    peak = max(peak, p.memory_info().rss)
+                except psutil.NoSuchProcess:
+                    break
+                time.sleep(.005)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+            proc.wait()
+        out.seek(0)
+        err.seek(0)
+        return subprocess.CompletedProcess(cmd, proc.returncode, out.read(), err.read()), peak
+
+
+def child_env(folder):
+    env = {k: v for k, v in os.environ.items() if k not in ENV_FLAGS}
+    env["WGPU_BACKEND"] = "vulkan"
+    if os.name != "nt":
+        env["LD_LIBRARY_PATH"] = str(folder) + os.pathsep + env.get("LD_LIBRARY_PATH_ORIG", "")
+    return env
+
+
+def run(case, side, mode, runs, warmup, work, args, policy, control=False, shader=None):
+    runtime, device = side.split("-")
+    gpu = device != "cpu"
+    verify = mode == "verify"
+    variant = mode if mode in ("heap", "allocations") else "timing"
+    folder = args.bundle / ("dawn" if os.name == "nt" and side == "ort-vulkan" else "runners")
+    exe = folder / f"{runtime}-{variant}{EXE}"
+    env = child_env(folder)
+    env["BENCH_WARMUP"] = str(warmup)
+    env["__GL_SHADER_DISK_CACHE_PATH"] = str(shader or args.shaders)
+    if mode == "heap":
+        env["PATH"] = str(args.asan.parent) + os.pathsep + env["PATH"]
+        env["ASAN_OPTIONS"] = "malloc_context_size=1"
+    if verify:
+        env["SAVE_OUTPUTS"] = "1"
+        (work / "outputs.json").unlink(missing_ok=True)
+    if control:
+        env["ORT_CPU_NO_OPT"] = "1"
+    if runtime == "ort":
+        if policy.get("sequential"):
+            env["ORT_SEQUENTIAL"] = "1"
+        if gpu:
+            env["ORT_WEBGPU_API"] = device
+            if os.name == "posix":
+                env["VK_LOADER_DEBUG"] = "driver"
+                env["BENCH_VERIFY_VULKAN_LOADER"] = "1"
+            if case["study"] != "smoke":
+                env["ORT_ALLOW_CPU_FALLBACK"] = "1"
+            if verify:
+                env["ORT_PROFILE_PATH"] = "trace"
+    worker_mode = {"heap": "allocations", "verify": "timing"}.get(mode, mode)
+    cmd = [exe, work, "wgpu" if gpu else "cpu", str(args.threads), str(runs), worker_mode]
+    proc, peak = run_child(cmd, env, work, mode == "memory")
+    stderr = proc.stderr.decode("utf-8", "replace")
+    if proc.returncode:
+        # Only the known Hub broadcasting failure may switch to sample-at-a-time ORT.
+        match = BROADCAST_ERROR.search(stderr)
+        if (match and verify and runtime == "ort" and case["study"] == "hub"
+                and case["batch"] > 1 and not policy.get("sequential") and not control):
+            policy.update(sequential=True, native_error=match.group().strip())
+            return run(case, side, mode, runs, warmup, work, args, policy)
+        raise RuntimeError(f"{side} {mode} exited {proc.returncode}: {stderr[-1800:]}")
+    data = json.loads(proc.stdout)
+    if not valid_timing(data, runs):
+        raise ValueError(f"Invalid timing from {side}")
+    if peak is not None:
+        data["memory"] = {"peak_rss_bytes": peak or None, "method": "sampled_5ms",
+                          "peak_dedicated_vram_bytes": None}
+    if runtime == "ort":
+        if gpu and os.name == "posix":
+            devices = set(re.findall(r'Using "([^"]+)" with driver:', stderr))
+            if data["device"] != "Vulkan (verify loader)" or len(devices) != 1:
+                raise ValueError(f"Vulkan loader did not identify one ORT device: {sorted(devices)}")
+            data["device"] = devices.pop()
+            data["device_source"] = "Vulkan loader device creation"
+        data["ort_build"] = ort_build(stderr)
+        data["execution_batch"] = 1 if policy.get("sequential") else case["batch"]
+        data["cpu_fallback_allowed"] = "ORT_ALLOW_CPU_FALLBACK" in env
+        if gpu and verify:
+            filename, = [l[8:].strip() for l in stderr.splitlines() if l.startswith("profile=")]
+            trace = work / Path(filename).name
+            data.update(webgpu_trace.summarize(json.loads(trace.read_bytes())))
+            webgpu_trace.validate(data, side)
+            trace.unlink()
+    else:
+        batch, = [l.split("=")[1] for l in stderr.splitlines() if l.startswith("execution_batch=")]
+        data["execution_batch"] = int(batch)
+        if data["execution_batch"] != case["batch"]:
+            raise ValueError("Steelix did not execute the requested batch jointly")
+        if gpu and "Vulkan" not in data["device"]:
+            raise ValueError("Steelix did not use Vulkan")
+    if not gpu and data["device"] != "CPU":
+        raise ValueError(f"Unexpected CPU device: {data['device']}")
+    if mode == "heap":
+        counts = data["allocation_counters"]["heap"]
+        counts["runtime_sha256"] = digest(Path(counts.pop("module")))
+        if counts["runtime_sha256"] != digest(args.asan):
+            raise ValueError("Unexpected heap collector")
+        counts["collector"] = heap_counts.COLLECTOR
+        heap_counts.counts(counts, runs)
+    return data
+
+
+def differences(case, actual, reference):
+    results = accuracy.compare(case.get("task"), actual, reference)
+    for row in results:
+        name = row["name"]
+        x, y = actual[name], reference[name]
+        row["mean_abs"] = float(np.mean(np.abs(x - y), dtype=np.float64))
+        if "external" in case:
+            row.update(vector_errors(x, y))
+        if case["model"] == "SpeciesNetv4.0.0a":
+            row["changed_decisions"] = int(np.count_nonzero(x.argmax(-1) != y.argmax(-1)))
+        if case["study"] == "hub" and x.shape[1:] == (300, 6):
+            row.update(accuracy.detector_matches(x, y))
+    return results
+
+
+def validate(case, work, args, policies):
+    checks = {}
+    devices = {}
+    reference = None
+    sides = list(dict.fromkeys(["ort-cpu", *policies]))
+    cpu_policy = policies.get('ort-cpu', {})
+    for side in sides:
+        policy = policies.get(side, cpu_policy)
+        if side.startswith("ort-") and case["batch"] > 1 and not case.get("native", True):
+            policy["sequential"] = True
+        data = run(case, side, "verify", 1, 1, work, args, policy)
+        devices[side] = data["device"]
+        values = dict(read_outputs(work))
+        if side == "ort-cpu":
+            reference = values
+            if case["study"] == "smoke":
+                np.testing.assert_allclose(reference["y"], [[10, 12, 14]])
+        errors = differences(case, values, reference)
+        checks[side] = {k: v for k, v in data.items() if k not in
+                        ("elapsed_ns", "load_ns", "load_first_ns", "latency_ns", "memory", "allocation_counters")}
+        checks[side]["outputs"] = errors
+    adapter = check_adapter(devices, args.hardware["adapters"], args)
+    if getattr(args, "checked", None) and adapter != args.checked:
+        raise ValueError("Adapter changed after preflight")
+    different = any(row["outside"] or accuracy.decision_changes(row) or row.get("outside_vector_tolerance")
+                    or row.get("min_cosine", 1) < .9999999 and "external" in case
+                    for check in checks.values() for row in check["outputs"])
+    if different:
+        run(case, "ort-cpu", "verify", 1, 1, work, args, cpu_policy, control=True)
+        checks["ort-cpu-unoptimized"] = {"outputs": differences(case, dict(read_outputs(work)), reference)}
+    return dict(adapter=adapter, checks=checks, different=different)
+
+
+def application(case, cache, work, args):
+    folder = args.bundle / "applications"
+    graph = work / (case["model"] + ".onnx")
+    link(cache / case["app"], graph)
+    names = ("boats", "zidane", "bus") if case["model"].endswith("-obb") else ("bus", "zidane", "boats")
+    photos = [folder / (names[i % 3] + ".jpg") for i in range(case["batch"])]
+    result = {}
+    for side in ("cpu", "steelix-cpu", "steelix-wgpu"):
+        if args.backend == "cpu" and side == "steelix-wgpu":
+            continue
+        exe = folder / (("stock" if side == "cpu" else "adapter") + EXE)
+        proc, _ = run_child([exe, graph, side, work / side, "fixed", *photos], child_env(folder), work)
+        if proc.returncode:
+            raise RuntimeError(proc.stderr.decode("utf8", "replace")[-1200:])
+        row = json.loads(proc.stdout.splitlines()[-1])
+        if row["batch"] != case["batch"] or (side == "steelix-wgpu" and "Vulkan" not in row["provider"]):
+            raise ValueError("Unexpected application device or batch")
+        if side != "cpu":
+            row["errors"] = compare.compare(work / "cpu", work / side)
+            row["different"] = any(v > compare.LIMITS[k] for k, v in row["errors"].items()
+                                   if k in compare.LIMITS)
+        result[side] = row
+    return result
+
+
+def summarize(trials, batch):
+    def median(key):
+        return statistics.median(t[key] for t in trials) / 1e6
+
+    def percentile(p):
+        return statistics.median(sorted(t["latency_ns"])[math.ceil(len(t["latency_ns"]) * p) - 1]
+                                 for t in trials) / 1e6
+
+    return dict(inputs_per_second=statistics.median(
+                    batch * len(t["latency_ns"]) * 1e9 / t["elapsed_ns"] for t in trials),
+                load_ms=median("load_ns"), first_including_load_ms=median("load_first_ns"),
+                warm_median_ms=statistics.median(statistics.median(t["latency_ns"]) for t in trials) / 1e6,
+                p95_ms=percentile(.95), p99_ms=percentile(.99))
+
+
+def measure(case, work, args, index, verify_only=False):
+    sides = routes(case, args)
+    policies = {s: {} for s in sides}
+    report = validate(case, work, args, policies)
+    report["execution"] = policies
+    if verify_only:
+        return report
+    defaults = DEFAULTS[case["study"]]
+    trials, runs, warmup = (arg or default for arg, default in
+                            zip((args.trials, args.runs, args.warmup), defaults[:3]))
+    report["settings"] = dict(trials=trials, runs=runs, warmup=warmup, threads=args.threads)
+    report["missing"] = []
+    measurements = report["measurements"] = {s: {"timing": []} for s in sides}
+
+    def sample(side, mode, n, shader=None):
+        data = run(case, side, mode, n, warmup if not shader else 1, work, args, policies[side], shader=shader)
+        for field in ("device", "execution_batch", "ort_build"):
+            if data.get(field) != report["checks"][side].get(field):
+                raise ValueError(f"{side}: {field} changed during measurement")
+        return data
+
+    for trial in range(trials):
+        for side in order(sides, index + trial):
+            measurements[side]["timing"].append(sample(side, "timing", runs))
+    for side, data in measurements.items():
+        data["summary"] = summarize(data["timing"], case["batch"])
+    ratios = report["throughput_ratios"] = {}
+    for api in ("cpu", "vulkan", "d3d12"):
+        if "ort-" + api in measurements:
+            steelix = "steelix-cpu" if api == "cpu" else "steelix-vulkan"
+            ratios[f"{steelix}/ort-{api}"] = (measurements[steelix]["summary"]["inputs_per_second"] /
+                                              measurements["ort-" + api]["summary"]["inputs_per_second"])
+    if "ort-d3d12" in sides:
+        ratios["steelix-vulkan/faster-ort-gpu"] = min(v for k, v in ratios.items() if k.startswith("steelix-vulkan"))
+    if args.timing_only:
+        return report
+
+    for mode, n in (("memory", defaults[3]), ("allocations", defaults[4]), ("heap", defaults[4])):
+        if mode == "heap" and not args.asan:
+            report["missing"].append("Windows heap: no matching MSVC AddressSanitizer runtime")
+            continue
+        for side in order(sides, index):
+            data = measurements[side][mode] = sample(side, mode, n)
+            if mode == "memory":
+                memory = data["memory"] or {}
+                if not memory.get("peak_rss_bytes"):
+                    report["missing"].append(f"{side} peak RAM")
+                if not side.endswith("-cpu") and not memory.get("peak_dedicated_vram_bytes"):
+                    report["missing"].append(f"{side} peak VRAM")
+    if case["study"] == "ultralytics" and report["adapter"]:
+        for side in (s for s in sides if s.endswith("-vulkan")):
+            cold = []
+            for mode in ("timing", "timing", "timing", "memory"):
+                with tempfile.TemporaryDirectory(dir=work) as tmp:
+                    data = sample(side, mode, 1 if mode == "timing" else 10, Path(tmp))
+                    written = sum(f.stat().st_size for f in Path(tmp).rglob("*") if f.is_file())
+                    if not written:
+                        report["missing"].append(f"{side} empty shader cache: no verified writes")
+                        break
+                    cold.append(dict(data, shader_cache_bytes=written))
+            else:
+                measurements[side]["cold"] = cold
+    return report

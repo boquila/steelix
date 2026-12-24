@@ -47,6 +47,14 @@ fn gpu_name(session: &Session, allow_cpu_outputs: bool) -> Result<String> {
                 }
                 return Err("ORT output is not assigned to a GPU".into());
             }
+            // Linux ORT can omit Description. The portable supervisor checks the
+            // Vulkan loader's actual device creation in this same process.
+            if cfg!(target_os = "linux")
+                && std::env::var_os("BENCH_VERIFY_VULKAN_LOADER").is_some()
+            {
+                names.push("Vulkan (verify loader)".to_owned());
+                continue;
+            }
             let metadata = (api.HardwareDevice_Metadata)(hw);
             if metadata.is_null() {
                 return Err("missing GPU metadata".into());
