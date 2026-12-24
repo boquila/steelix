@@ -5,7 +5,9 @@ export RUSTUP_TOOLCHAIN=1.100.0
 rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
 export CARGO_TARGET_DIR="$PWD/target/mac"
 mkdir -p "$CARGO_TARGET_DIR"
-for side in baseline candidate; do
+sides=(baseline)
+if jq -e .previous tools/mac/run.json >/dev/null; then sides+=(previous); fi
+for side in "${sides[@]}" candidate; do
   rev=$(jq -er ".$side" tools/mac/run.json)
   [[ $rev =~ ^[0-9a-f]{40}$ ]]
   git fetch -q --depth=1 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" "$rev"
@@ -16,6 +18,12 @@ for side in baseline candidate; do
   opts=(--manifest-path "$dir/tools/benchmark/Cargo.toml" --locked --release --no-default-features)
   if [[ $side = baseline ]]; then
     cargo rustc "${opts[@]}" --features ort --bin ort-bench -- -C link-arg=-Wl,-rpath,@loader_path
+    if jq -e .full tools/mac/run.json >/dev/null; then
+      cp "$CARGO_TARGET_DIR/release/ort-bench" "$CARGO_TARGET_DIR/release/ort-timing"
+      cargo rustc "${opts[@]}" --features ort,allocations --bin ort-bench -- -C link-arg=-Wl,-rpath,@loader_path
+      cp "$CARGO_TARGET_DIR/release/ort-bench" "$CARGO_TARGET_DIR/release/ort-bench-alloc"
+      cp "$CARGO_TARGET_DIR/release/ort-timing" "$CARGO_TARGET_DIR/release/ort-bench"
+    fi
   fi
   cargo build "${opts[@]}" --bin steelix-bench
   cp "$CARGO_TARGET_DIR/release/steelix-bench" "$CARGO_TARGET_DIR/release/$side"

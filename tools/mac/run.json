@@ -1,10 +1,11 @@
 {
   "baseline": "134dc4080416f47c1800ceb4fb834d7cb802390c",
-  "candidate": "0df292bc16df31222e8b11a9b8e1e01f94c2e172",
+  "candidate": "e82c12b0f0408814ba81712f7c90b64df82a3071",
   "models": ["yolov11n"],
   "batches": [1],
   "threads": 2,
-  "trials": 3,
-  "runs": 5,
-  "full": false
+  "trials": 4,
+  "runs": 7,
+  "full": false,
+  "previous": "0df292bc16df31222e8b11a9b8e1e01f94c2e172"
 }

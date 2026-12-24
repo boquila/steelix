@@ -1,5 +1,5 @@
 // Run from the repository root. The workers own all timers.
-import { readFileSync, writeFileSync, mkdirSync } from 'node:fs';
+import { readFileSync, writeFileSync, mkdirSync, rmSync, readdirSync } from 'node:fs';
 import { spawnSync, execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import assert from 'node:assert/strict';
@@ -13,6 +13,7 @@ const feeds = read('docs/hub-results.json');
 const dir = 'target/mac/input';
 const bin = 'target/mac/release/';
 const sides = ['baseline', 'candidate', 'ort-bench'];
+if (config.previous) sides.push('previous');
 const report = { config, hardware: { cpu: os.cpus()[0].model, arch: os.arch(), cores: os.cpus().length,
   ram: os.totalmem(), os: os.version() }, cases: [] };
 const save = () => writeFileSync('mac-cpu.json', JSON.stringify(report, null, 2));
@@ -53,9 +54,12 @@ function run(row, side, mode) {
   const env = {...process.env, BENCH_WARMUP:'2'};
   const ort = side === 'ort-bench';
   if (ort && row.batch > 1 && !catalog[row.model].native) env.ORT_SEQUENTIAL = '1';
-  if (mode === 'check') env.SAVE_OUTPUTS = '1';
+  if (mode === 'check') {
+    env.SAVE_OUTPUTS = '1';
+    for (const f of readdirSync(dir)) if (/^(outputs\.json|out\d+\.bin)$/.test(f)) rmSync(dir+'/'+f);
+  }
   const worker = bin+side+(mode === 'allocations' ? '-alloc' : '');
-  const args = [worker,dir,'cpu',String(config.threads),mode === 'timing' ? String(config.runs) : '2',
+  const args = [worker,dir,'cpu',String(config.threads),mode === 'timing' ? String(config.runs) : mode === 'check' ? '1' : '10',
     mode === 'allocations' ? mode : 'timing'];
   if (mode === 'memory') args.unshift('/usr/bin/time','-l');
   const p = spawnSync(args.shift(),args,{env, encoding:'utf8',timeout:180000});
@@ -64,7 +68,10 @@ function run(row, side, mode) {
   if (mode === 'memory') return Number(p.stderr.match(/(\d+)\s+maximum resident set size/)[1]);
   const result = JSON.parse(p.stdout);
   assert.equal(result.device,'CPU');
-  if (mode === 'timing') assert.equal(result.latency_ns.length,config.runs);
+  if (mode === 'timing') {
+    assert.equal(result.latency_ns.length,config.runs);
+    assert.ok(result.elapsed_ns > 0 && result.latency_ns.every(t=>t>0));
+  }
   if (mode !== 'check') return result;
   return read(dir+'/outputs.json').map(([name,shape],i)=>{
     const data = readFileSync(dir+'/out'+i+'.bin');
@@ -74,6 +81,7 @@ function run(row, side, mode) {
 }
 
 function compare(outputs, ref) {
+  assert.ok(ref.length > 0);
   assert.equal(outputs.length,ref.length);
   return outputs.map(({name,shape,values},i)=>{
     assert.deepEqual([name,shape],[ref[i].name,ref[i].shape]);
@@ -101,12 +109,14 @@ function summarize(row,side) {
 mkdirSync(dir,{recursive:true});
 console.log(report.hardware);
 try {
+  assert.equal(os.arch(),'arm64');
+  report.workers = Object.fromEntries(sides.map(s=>[s,hash(readFileSync(bin+s))]));
   for (const model of config.models) for (const batch of config.batches) {
     const row = prepare(model,batch);
     report.cases.push(row);
     console.log(model,'batch',batch,'CPU,',config.threads,'threads');
     const ref = run(row,'ort-bench','check');
-    for (const side of sides.slice(0,2)) {
+    for (const side of sides.filter(s=>s!=='ort-bench')) {
       row.checks[side] = compare(run(row,side,'check'),ref);
       if (row.checks[side].some(r=>r.outside)) {
         console.error(side,row.checks[side]);
@@ -114,7 +124,9 @@ try {
       }
     }
     for (let t=0;t<config.trials;t++) {
-      const order = [sides, ['candidate','ort-bench','baseline'], ['ort-bench','baseline','candidate']][t%3];
+      const start = t % sides.length;
+      const order = sides.slice(start).concat(sides.slice(0,start));
+      if (Math.floor(t / sides.length) % 2) order.reverse();
       for (const side of order) (row.trials[side] ??= []).push(run(row,side,'timing'));
       save();
     }
@@ -122,7 +134,7 @@ try {
       const s = row.summary[side] = summarize(row,side);
       if (config.full) {
         s.peak_rss_bytes = run(row,side,'memory');
-        if (side !== 'ort-bench') s.allocations = run(row,side,'allocations').allocation_counters;
+        s.allocations = run(row,side,'allocations').allocation_counters;
       }
     }
     const best = Math.max(...Object.values(row.summary).map(s=>s.inputs_s));
