@@ -16,7 +16,6 @@ import urllib.request
 
 import certifi
 import numpy as np
-import study
 
 
 def digest(path):
@@ -36,6 +35,8 @@ def fetch(base, cache, sha, sources):
     if dest.is_file() and digest(dest) == sha:
         return 0
     if not base:
+        from study import stage as stage_graph
+
         if sha not in sources:
             raise ValueError(f"No public source for {sha}. Supply --base-url or use --study smoke.")
         # Hub files wrap the ONNX graph. Extract and verify the manifest byte range.
@@ -44,7 +45,7 @@ def fetch(base, cache, sha, sources):
             graph = Path(tmp) / sha
             for attempt in range(3):
                 try:
-                    study.stage(sources[sha], graph, context=context)
+                    stage_graph(sources[sha], graph, context=context)
                     break
                 except (urllib.error.URLError, ConnectionError, TimeoutError, http.client.HTTPException):
                     if attempt == 2:
@@ -104,9 +105,11 @@ def transfer(source, out, sha):
 
 
 def download(cases, base, cache):
+    from study import MODELS
+
     cache.mkdir(parents=True, exist_ok=True)
     ids = sorted(set().union(*(required(case) for case in cases)))
-    sources = {c["graph"]: study.MODELS[c["model"]] for c in cases if c["study"] == "hub"}
+    sources = {c["graph"]: MODELS[c["model"]] for c in cases if c["study"] == "hub"}
     total = 0
     with ThreadPoolExecutor(max_workers=4) as pool:
         for i, size in enumerate(pool.map(lambda key: fetch(base, cache, key, sources), ids), 1):
