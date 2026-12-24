@@ -7,6 +7,8 @@ mod gate;
 #[cfg(target_arch = "x86_64")]
 mod heads;
 mod memory;
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+mod neon;
 mod ops;
 #[cfg(test)]
 pub(crate) use ops::fuse_scales;
@@ -1274,6 +1276,10 @@ fn evaluate<'a>(op: &Op, x: &[f32], src: &dyn Fn(usize) -> &'a [f32], dst: &mut 
 }
 
 fn conv(c: Conv, x: &[f32], weights: &[f32], bias: &[f32], dst: &mut [f32]) {
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    if neon::run(c, x, weights, bias, dst) {
+        return;
+    }
     let [_, h, w, ic] = c.input;
     let [_, oh, ow, oc] = c.output;
     let [kh, kw] = c.kernel;
