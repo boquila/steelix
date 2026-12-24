@@ -91,8 +91,10 @@ fn finish(x: float32x4_t, act: Activation) -> float32x4_t {
         Activation::Silu => x,
         Activation::Sigmoid => f(1.),
     };
-    // exp(-x) = 2^n exp(r), with |r| <= ln(2)/2. Keep the exponent normal.
-    let v = vmaxq_f32(f(-87.), vminq_f32(f(87.), vnegq_f32(x)));
+    // exp(-x) = 2^(n-1) * (2 exp(r)), |r| <= ln(2)/2. Splitting
+    // the scale keeps n=128 representable through the FP32 overflow
+    // boundary. For x >= 86 the denominator already rounds to one.
+    let v = vmaxq_f32(f(-86.), vminq_f32(f(89.), vnegq_f32(x)));
     let n = vrndnq_f32(vmulq_n_f32(v, std::f32::consts::LOG2_E));
     let r = vfmsq_n_f32(v, n, 0.6933594);
     let r = vfmsq_n_f32(r, n, -0.00021219444);
@@ -102,10 +104,9 @@ fn finish(x: float32x4_t, act: Activation) -> float32x4_t {
     }
     let pow = vreinterpretq_f32_s32(vshlq_n_s32::<23>(vaddq_s32(
         vcvtq_s32_f32(n),
-        vdupq_n_s32(127),
+        vdupq_n_s32(126),
     )));
-    let y = vdivq_f32(a, vfmaq_f32(f(1.), pow, p));
-    vbslq_f32(vcltq_f32(x, f(-87.)), vmulq_n_f32(a, 0.), y)
+    vdivq_f32(a, vfmaq_f32(f(1.), pow, vaddq_f32(p, p)))
 }
 
 fn dense<const P: usize, const V: usize>(

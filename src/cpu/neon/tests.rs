@@ -98,6 +98,7 @@ fn activation_extremes() {
         for input in [
             [f32::NEG_INFINITY, f32::INFINITY, f32::NAN, -0.],
             [-1e18, -88., -87., -9.],
+            [-89., -88.7, -88.5, -87.5],
             [-0.3, 0., 0.35, 1.],
             [9., 87., 88., 1e18],
         ] {
@@ -113,8 +114,13 @@ fn activation_extremes() {
                 let expected = crate::cpu::activate(activation, x);
                 if expected.is_nan() {
                     assert!(y.is_nan());
+                } else if !expected.is_finite() || expected == 0. {
+                    assert_eq!(y, expected);
                 } else {
-                    assert!(y == expected || (y - expected).abs() <= 1e-6 * (1. + expected.abs()));
+                    assert!(
+                        (y - expected).abs() <= 1e-6 * expected.abs(),
+                        "{activation:?}({x}) returned {y} vs {expected}"
+                    );
                 }
             }
         }
