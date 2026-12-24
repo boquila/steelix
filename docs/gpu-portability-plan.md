@@ -1,61 +1,87 @@
 # Does Steelix keep its speed advantage on AMD, Intel and NVIDIA GPUs?
 
-**Start with 5 models at batches 1, 4 and 8.** Allow **6 h 32 min and $14** to test the local RTX 5080, an AMD Radeon Pro V710, a borrowed Intel Arc B580 and an NVIDIA RTX 3090, one at a time. This samples three vendors before spending time on a second AMD or NVIDIA card.
+**Allow about 3 h 07 min for 110 Ultralytics models at batch 1 on one new Windows PC.** With the proposed single executable, allow about **15 minutes for setup and export** and **2 h 53 min for the benchmark**. Reserve 4 hours. The old 90-minute setup allowance gave 4 h 23 min and a 5-hour reservation. Both are projections from the same RTX 5080 data.
 
-Every test compares **Steelix WGPU (Vulkan) with ONNX Runtime WebGPU (Vulkan)** on the same GPU. Measure throughput in inputs per second. A batch is the number of inputs processed together. The Windows tests also compare both CPU runtimes. The five-model Windows study adds ONNX Runtime WebGPU (Direct3D 12).
+**Design only.** The launcher has not been built. The estimate assumes prepared downloads, a working graphics driver, a sustained 250 Mbps connection and a machine taking 2.5 times the local benchmark time. Totals use unrounded minutes. No other GPU has been timed for this plan.
 
-These are **planning estimates** from saved RTX 5080 runs. No other GPU has been timed for this plan. The clock starts with prepared builds and models. The Intel loan is unconfirmed. [The Intel rental](#intel-access) was booked out when checked and requires Linux validation first.
+Every test compares **Steelix WGPU (Vulkan) with ONNX Runtime WebGPU (Vulkan)** on the same GPU. Measure throughput in inputs per second. A batch is the number of inputs processed together. The Windows studies include Steelix CPU and ONNX Runtime CPU. The five-model study also tests ONNX Runtime WebGPU (Direct3D 12).
 
-## Which GPU to test first
+## Proposed one-command setup
 
-Each row adds one machine running the same 5 models at batches 1, 4 and 8. Times include both runtimes. The cumulative column shows when you can stop. Skip unavailable hardware and subtract its slot.
+**The first version would run 110 models at batch 1 on Windows x64.** A user downloads one signed executable and runs it. No Git checkout, compiler, Python installation or model export on the rental. These are proposed commands.
 
-| Order | GPU | Test objective | Time to allow | Cumulative time |
-| --- | --- | --- | ---: | --- |
-| 1 | NVIDIA RTX 5080 · Blackwell | Establish the local reference on the chosen build | 32 min | `▌` 0 h 32 min |
-| 2 | AMD Radeon Pro V710 · RDNA 3 | Check a different graphics driver and GPU vendor | 2 h | `██▌` 2 h 32 min |
-| 3 | Intel Arc B580 · Xe2 | Check a third vendor on Windows | 2 h | `████▌` 4 h 32 min |
-| 4 | NVIDIA RTX 3090 · Ampere | Test an older NVIDIA architecture | 2 h | `██████▌` 6 h 32 min |
-| 5 | AMD Radeon Pro V620 · RDNA 2 | Check whether AMD results persist on an older generation | 2 h | `████████▌` 8 h 32 min |
-| 6 | NVIDIA RTX 4080 · Ada Lovelace | Hold back a second NVIDIA generation to verify later changes | 2 h | `██████████▌` 10 h 32 min |
+```powershell
+.\steelix-bench.exe
+.\steelix-bench.exe --check
+.\steelix-bench.exe --study ultralytics --batches 1 --resume
+```
 
-Shorter bars take less time. One block is one hour. If the V710 or B580 produces wrong answers, falls back to software rendering or repeatedly loses on Vulkan, investigate that case before broadening coverage. The two professional AMD cards leave desktop Radeon drivers untested.
+The first command runs the full 110-model batch-1 study including application checks. The second runs only the hardware check. The third resumes the same study after an interruption. Later versions would add `--study five`, `--study hub` and `--study all`. With all studies selected, each would keep its own supported batch sizes.
+
+| When | What the executable does |
+| --- | --- |
+| Before renting | Build the launcher once per release. Bundle the existing release runners, separate measurement builds, CPU reference, Vulkan and packaged Dawn libraries, app verifiers and their dependencies. Prepare the exact ONNX files, input generation steps and checksums outside the rental. Pin a signed file list with versions, byte sizes, hashes and permitted download locations. Keep restricted assets in authorized storage. |
+| First minute | Validate the signed file list and unpack into a versioned user cache. Show OS, driver, GPU, available GPU memory and free disk space. Choose the hardware adapter automatically on a single-GPU PC. List adapters and require an explicit choice if ambiguous. Check the required scratch space, cache hits, missing bytes and estimated finish time before bulk downloads. |
+| Before model downloads | Run a tiny bundled graph through ONNX Runtime CPU and both Vulkan paths. Verify adapter identity, actual Vulkan execution, GPU work in the ONNX Runtime trace and agreement with the CPU output. Fail early on software rendering, a wrong device, CPU-only fallback or an incorrect result. Show the failing check and remedy. Test Direct3D 12 when requested. |
+| Download | Fetch only missing files for the selected studies and batches. Resume partial transfers when supported. Check SHA-256 while streaming, move verified files into the cache and retry corrupt files. Recheck cached content before reuse. Finish all transfers before timing. |
+| Measure | Use isolated processes for each pass. Give both runtimes the same verified standalone graph and input bytes. Keep accuracy, timing, memory and allocation passes separate. Retain the application checks. Mark missing counters and unsupported first-use tests explicitly. Show completed cases, estimated remaining time and the first error. |
+| Resume | Save each completed pair atomically. Reuse it only if the release, binaries, files, inputs, settings, GPU, OS and driver match. Repeat both sides of an interrupted pair. On a replacement machine, reuse verified assets and start fresh measurements. |
+| Finish | Produce one local archive containing a readable summary, CSV, raw trials, accuracy differences, traces, hardware, hashes, missing measurements and stage durations. Use distinct exit states for complete, differences, incomplete and execution failure. Print its path. If a persistent folder is configured, write checkpoints there throughout the run. |
+
+**Keep one benchmark implementation.** Package the existing [study driver](../tools/ultralytics/benchmark.py) and its private dependencies behind the launcher. Keep the timing executables unchanged. Use separate library directories for Vulkan and Direct3D 12. Pass only the requested study, batches, files and results directory to the driver. Name the local archive `steelix-results-<run-id>.zip`. A partial run must list unfinished cases and never count them as wins.
+
+**Release check.** On a clean Windows PC with the vendor driver installed, compare a small run with the existing scripts on the same build. Check graph and input hashes, outputs, backends, counts and trial order. Test a corrupt file, missing Vulkan, interrupted download, interrupted trial, changed driver and offline rerun with a complete cache. Before trusting the time budget, log setup, transfer and export separately on the first rental. Confirm that all 110 timing cases and 92 application checks finish for batch 1.
 
 ## Choose the workload
 
-**Use all three batches to run the five models without changing the runner.** Batch 1 alone saves about an hour per new machine but requires a harness change. For wider coverage, start with the 36 BoquilaHub models. The 110-model Ultralytics sweep accounts for most of the full run.
+**For a quick portability check, start with 5 models at batches 1, 4 and 8.** Choose 110 at batch 1 for broad vision coverage. All 146 names at batch 1 fit the same four-hour reservation by less than two minutes. Use the smaller study if a hard stop matters.
 
-| Models | Batch sizes | Cases per machine | Benchmark time on one new machine | Setup and export | Reserve per new machine |
-| --- | --- | ---: | ---: | ---: | --- |
-| 5 | 1 | 5 | 15 min | 40 min | `▌` 1 h |
-| **5** | **1, 4, 8** | **15** | **1 h 19 min** | **40 min** | **`█` 2 h** |
-| 36 BoquilaHub | 1 | 36 | 31 min | 90 min | `█▌` 3 h |
-| 36 BoquilaHub | 1, 2, 4, 8 | 144 | 5 h 41 min | 90 min | `████` 8 h |
-| 110 Ultralytics | 1 | 110 | 2 h 53 min | 90 min | `██▌` 5 h |
-| 110 Ultralytics | 1, 4, 8 | 330 | 22 h 56 min | 90 min | `████████████▌` 25 h |
-| 146 distinct model names | 1 | 151 | 3 h 39 min | 90 min | `███` 6 h |
-| 146 distinct model names | 1, 4, 8 plus batch 2 for 36 | 489 | 29 h 56 min | 90 min | `████████████████` 32 h |
+| Models | Batch sizes | Cases | Download | Setup and export | Benchmark | Total per new PC | Reserve |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | --- |
+| 5 | 1 | 5 | 2.5 GB | 6.3 min | 15.4 min | 22 min | `▌` 1 h |
+| 5 | 1, 4, 8 | 15 | 2.6 GB | 6.4 min | 79.4 min | 1 h 26 min | `█` 2 h |
+| 36 BoquilaHub | 1 | 36 | 8.6 GB | 9.6 min | 30.6 min | 40 min | `▌` 1 h |
+| 36 BoquilaHub | 1, 2, 4, 8 | 144 | 8.6 GB | 9.6 min | 340.8 min | 5 h 50 min | `███` 6 h |
+| **110 Ultralytics** | **1** | **110** | **18.5 GB** | **14.9 min** | **172.5 min** | **3 h 07 min** | **`██` 4 h** |
+| 110 Ultralytics | 1, 4, 8 | 330 | 36.5 GB | 24.5 min | 1,376.0 min | 23 h 20 min | `████████████` 24 h |
+| 146 distinct names | 1 | 151 | 27.9 GB | 19.9 min | 218.5 min | 3 h 58 min | `██` 4 h |
+| 146 distinct names | 1, 4, 8 plus batch 2 for 36 | 489 | 45.9 GB | 29.5 min | 1,796.2 min | 30 h 26 min | `███████████████▌` 31 h |
 
-One block is two reserved hours. Shorter is faster. Choose a row. The 146-name options combine all three studies with one setup per machine. Each new GPU gets the same conservative allowance because only the local machine has measurements. Recalculate after the first trial on each host.
+One block is two reserved hours. Shorter is faster. Choose a row. The 146-name options combine all three studies with one setup per machine. Each new GPU gets the same allowance until a pilot measures its speed. The estimates for other studies assume the launcher design has been extended to them.
 
 **Why 151 cases for 146 names?** A case is one model, batch size and study before counting runtimes or trials. The [5-model study](performance-comparison.md), [36 BoquilaHub models](hub.md) and [110 Ultralytics models](ultralytics.md) share five names. SpeciesNet, DINOv3 ViT-S/16, Perch, YOLO26n-seg and YOLO11n-seg each appear twice. Keep both tests because the inputs or exports can differ. The full count is 5 × 3 + 36 × 4 + 110 × 3 = 489.
+
+## Which GPU to test first
+
+**Allow about 4 h 54 min and $14 for the first four machines running 5 models at batches 1, 4 and 8.** Reserve 6 h 37 min if using whole-hour slots. This assumes a borrowed Intel PC, which is unconfirmed. The [Intel rental](#intel-access) was booked out when checked and requires a Linux port.
+
+| Order | GPU | Test objective | Expected time | Cumulative time |
+| --- | --- | --- | ---: | --- |
+| 1 | NVIDIA RTX 5080 · Blackwell | Establish the local reference using cached files | 37 min | `▋` 37 min |
+| 2 | AMD Radeon Pro V710 · RDNA 3 | Check a different graphics driver and GPU vendor | 1 h 26 min | `██` 2 h 03 min |
+| 3 | Intel Arc B580 · Xe2 | Check a third vendor on Windows | 1 h 26 min | `███▌` 3 h 28 min |
+| 4 | NVIDIA RTX 3090 · Ampere | Test an older NVIDIA architecture | 1 h 26 min | `████▉` 4 h 54 min |
+| 5 | AMD Radeon Pro V620 · RDNA 2 | Check whether AMD results persist on an older generation | 1 h 26 min | `██████▍` 6 h 20 min |
+| 6 | NVIDIA RTX 4080 · Ada Lovelace | Hold back a second NVIDIA generation to verify later changes | 1 h 26 min | `███████▊` 7 h 46 min |
+
+Shorter bars take less time. One block is one hour. Round after summing. If a GPU produces wrong answers, falls back to software rendering or repeatedly loses on Vulkan, investigate that case before broadening coverage. The two professional AMD cards leave desktop Radeon drivers untested.
 
 ## Total time and cash budget
 
 The first two prices cover Windows rentals. The last column assumes the two AMD and two NVIDIA rentals, one borrowed Intel PC and the local RTX 5080. It includes a fresh local control. The local machine and borrowed PC add no rental fees.
 
-| Models and batches | 2 AMD GPUs | 2 AMD + 2 NVIDIA GPUs | Intel B70 rental instead of a loan, extra | All 6 machines, serial |
+| Models and batches | 2 AMD GPUs | 2 AMD + 2 NVIDIA GPUs | Intel B70 rental instead of a loan, extra | All 6 machines, reserved serially |
 | --- | ---: | ---: | ---: | ---: |
-| 5 · 1 | $4 | $16 | €1.10 | `▌` 5 h 07 min |
-| 5 · 1, 4, 8 | $6 | $18 | €1.65 | `█` 10 h 32 min |
-| 36 · 1 | $15 | $35 | €2.20 | `█▌` 15 h 13 min |
-| 36 · 1, 2, 4, 8 | $24 | $47 | €5.50 | `████▎` 42 h 17 min |
-| 110 · 1 | $19 | $39 | €3.85 | `██▋` 26 h 10 min |
-| 110 · 1, 4, 8 | $52 | $103 | €17.60 | `█████████████▍` 134 h 11 min |
-| 146 names · 1 | $20 | $40 | €4.40 | `███▏` 31 h 28 min |
-| 146 names · 1, 4, 8 plus 2 for 36 | $63 | $126 | €22.00 | `█████████████████▎` 171 h 59 min |
+| 5 · 1 | $4 | $16 | €1.10 | `▌` 5 h 12 min |
+| 5 · 1, 4, 8 | $6 | $18 | €1.65 | `█` 10 h 37 min |
+| 36 · 1 | $12 | $32 | €1.10 | `▌` 5 h 18 min |
+| 36 · 1, 2, 4, 8 | $20 | $40 | €4.40 | `███▎` 32 h 22 min |
+| **110 · 1** | **$17** | **$37** | **€2.75** | **`██▏` 21 h 15 min** |
+| 110 · 1, 4, 8 | $50 | $100 | €16.50 | `████████████▉` 129 h 16 min |
+| 146 names · 1 | $17 | $37 | €2.75 | `██▏` 21 h 33 min |
+| 146 names · 1, 4, 8 plus 2 for 36 | $61 | $123 | €21.45 | `████████████████▊` 167 h 04 min |
 
-One block is ten hours. Shorter is faster. USD and EUR are separate. The Intel column includes whole prepaid hours for repeats. For the AMD pair alone, allow twice the per-machine slot plus the local control. For the four Windows rentals, allow four slots plus the local control. **A 32-hour slot per GPU means about a week for all six machines.** Queue time, interruptions, engineering work and actual reruns can extend these totals.
+One block is ten hours. Shorter is faster. USD and EUR are separate. The Intel column includes whole prepaid hours for repeats. For the AMD pair alone, allow twice the per-machine slot plus the local control. For the four Windows rentals, allow four slots plus the local control. **A 31-hour slot per GPU means about a week for all six machines.** Queue time, interruptions, engineering work and actual reruns can extend these totals.
 
 ### Intel access
 
@@ -292,13 +318,32 @@ The [five-model][fivedata] and [BoquilaHub][hubdata] measurements used Steelix `
 
 The individual model times approximate each model’s share. Round totals only after summing unrounded times. Fixed overhead, cache state and the missing interval before the first timestamp can affect individual estimates. The tables use a **2.5× planning factor** for slower CPUs, GPUs and drivers. This is an assumption. For a better estimate, time the same paired cases on the new machine and divide by their local run time. Substitute that ratio for 2.5.
 
+Prepare the build and model exports once before renting. The launcher would download the selected graphs and generate the same inputs locally. The estimate assumes **5 minutes of fixed work** per machine, including cached runs. Allow one minute to start and unpack, two for preflight, one for file checks beyond the transfer and one to package results. These are targets. Compiling, exporting models, obtaining access or installing drivers on the rented PC falls outside this estimate.
+
+**How much to download.** Count unique graph files by hash. Use decimal GB and add 0.5 GB per machine as an unmeasured allowance for the launcher, tools, images and metadata. Round the total up to 0.1 GB. Local file sizes give the following estimates.
+
+- **110 models, batch 1.** The [timing inputs](../tools/ultralytics/cases.py) use 92 fixed exports (8.973 GB) and 18 helper graphs (0.446 GB). The [application checks](../tools/ultralytics/verify_app.py) reuse RT-DETR L and X and add 90 [released graphs](../tools/ultralytics/models.sha256) totaling 8.575 GB. That gives 200 distinct graphs, 17.994 GB before tools and **18.5 GB** with the allowance. Batches 4 and 8 add about 8.973 GB each. Preserve the separate app checks even when only timing batch 1.
+- **36 models.** The [study manifest](../tools/study.json) contains 8.071 GB of standalone graphs shared across batches.
+- **5 models.** Three graphs shared with BoquilaHub total 0.720 GB. EmbeddingGemma files add 1.255 GB. YOLO26n-seg adds about 0.011 GB per batch. Combined studies reuse identical files and pay the tool allowance once. The combined estimates include up to 0.1 GB extra rounding margin.
+
 ```text
-Benchmark minutes = local minutes × 2.5
-Reserved hours    = round_up((benchmark minutes + setup minutes) / 60)
-Serial minutes    = 60 × reserved hours × new machines + round_up(local minutes)
+Transfer minutes   = uncached GB × 8,000 / sustained Mbps / 60
+New host minutes   = 5 + transfer minutes + local benchmark minutes × 2.5
+Local control      = 5 + local benchmark minutes, with a verified warm file cache
+Reserved hours     = round_up(new host minutes / 60)
+Serial reservation = 60 × reserved hours × new machines + round_up(local control)
 ```
 
-Use 40 minutes for staging, checks and export on the five-model run or 90 minutes on larger runs. Combined studies share that allowance. For 5 models at batches 1, 4 and 8, 31.76 × 2.5 + 40 = 119.4 minutes per new machine. A 4× slowdown would raise that slot to 3 hours. The ready local machine needs no extra staging.
+**Worked example for 110 models at batch 1.** At 250 Mbps, 18.5 × 8,000 / 250 / 60 = 9.87 minutes. Add 5 minutes for fixed work and 69.00586 × 2.5 ≈ 172.51 minutes for both runtimes and app checks. Total 187.38 minutes, about 3 h 07 min. Four Windows rentals plus a borrowed Intel PC and the cached local control would take about 16 h 51 min of actual running time, or 21 h 15 min reserved.
+
+| Effective download rate | Setup and export, lower is better | Total per new PC |
+| --- | --- | ---: |
+| 50 Mbps | `██████████████████` 54.3 min | 3 h 47 min |
+| 100 Mbps | `█████████▉` 29.7 min | 3 h 22 min |
+| 250 Mbps | `█████` 14.9 min | 3 h 07 min |
+| Verified local cache | `█▋` 5.0 min | 2 h 58 min |
+
+One block is about three minutes. A warm file cache saves transfer time. It does not replace the first-use shader-cache checks. At 250 Mbps, a machine taking 4× the local benchmark time would need about 4 h 51 min instead of 3 h 07 min. Use the launcher’s measured transfer rate and completed pair times to update the estimate.
 
 </details>
 
@@ -313,9 +358,9 @@ Use 40 minutes for staging, checks and export on the five-model run or 90 minute
 For the five-model comparison, report throughput, load time, first result including loading, warm median and 95th and 99th percentile latency. Measure RAM, GPU memory and allocations in separate passes. Verify Windows heap counters before reporting them.
 
 <details>
-<summary><strong>Windows commands and limits of the batch 1 option</strong></summary>
+<summary><strong>Current manual workflow and limits of the batch 1 option</strong></summary>
 
-Use a separate checkout per machine because the final comparison writes to `docs/`. Prepare the [five-model inputs](performance-comparison.md#reproduce) and [Dawn graphics library][instructions] before renting. Install the [Azure AMD driver][drivers] where applicable.
+Until the launcher exists, keep the previous manual setup allowances of 40 minutes for 5 models or 90 minutes for larger studies when budgeting. Use a separate checkout per machine because the final comparison writes to `docs/`. Prepare the [five-model inputs](performance-comparison.md#reproduce) and [Dawn graphics library][instructions] before renting. Install the [Azure AMD driver][drivers] where applicable.
 
 ```sh
 python tools/benchmark_performance.py --dawn-vulkan target/ultralytics/dawn/build/webgpu_dawn.dll --windows-control
