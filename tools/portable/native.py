@@ -28,13 +28,17 @@ def runners(dest):
 
 
 def applications(dest):
-    from ultralytics import verify_app
+    sys.path.insert(0, str(TOOLS / "ultralytics"))
+    import verify_app
 
     work = ROOT / "target/app"
     work.mkdir(parents=True, exist_ok=True)
     verify_app.build(work)
     for name in ("stock", "adapter"):
         shutil.copy2(work / "build-cpu/release" / (name + SUFFIX), dest)
+    for lib in (work / "build-cpu/release").iterdir():
+        if lib.name.endswith(".dll") or ".so" in lib.name:
+            shutil.copy2(lib, dest / lib.name)
     for name in ("bus", "zidane", "boats"):
         shutil.copy2(work / "stock/assets" / (name + ".jpg"), dest)
 
@@ -51,7 +55,6 @@ if __name__ == "__main__":
     part = parser.parse_args().part
     folder = OUT / part
     folder.mkdir(parents=True, exist_ok=True)
-    sys.path.insert(1, str(TOOLS / "ultralytics"))
     parts[part](folder)
     for file in sorted(folder.iterdir()):
         print(file.name, file.stat().st_size)
