@@ -128,8 +128,10 @@ def metal():
             dev = core.CFArrayGetValueAtIndex(devices, i)
             name = get(get(dev, b"name"), b"UTF8String", c.c_char_p).decode()
             unified = get(dev, b"hasUnifiedMemory", c.c_bool)
-            found.append(dict(name=name, api="Metal", unified_memory=unified,
-                              type="integrated" if unified else "discrete",
+            kind = "integrated" if unified else "discrete"
+            if "paravirtual" in name.casefold():
+                kind = "virtual"
+            found.append(dict(name=name, api="Metal", unified_memory=unified, type=kind,
                               recommended_working_set_bytes=get(dev, b"recommendedMaxWorkingSetSize", c.c_uint64)))
         return found
     finally:

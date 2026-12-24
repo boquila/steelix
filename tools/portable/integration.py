@@ -160,7 +160,12 @@ FileHandle.standardOutput.write(try JSONEncoder().encode(names))
             self.assertTrue(case["checks"][side]["device"].endswith(" (Metal)"))
             self.assertEqual(case["checks"][side]["outputs"][0]["max_abs"], 0)
         self.assertGreater(case["throughput_ratios"]["steelix-metal/ort-metal"], 0)
+        if "paravirtual" in case["adapter"]["name"].casefold():
+            self.assertEqual(case["adapter"]["type"], "virtual")
         print("Verified both Metal paths on", case["adapter"]["name"])
+        gpu = self.invoke("--study", "smoke", "--backend", "gpu", "--timing-only", "--trials", "2")
+        self.assertEqual(set(gpu["results"][0]["measurements"]), {"ort-metal", "steelix-metal"})
+        self.assertEqual(gpu["results"][0]["adapter"], case["adapter"])
         self.assertIn("Expected", self.invoke("--check", "--expect-gpu", "wrong-device", status=2)["error"])
 
 

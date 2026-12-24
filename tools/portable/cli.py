@@ -124,6 +124,10 @@ def execute(args, report):
     if str(args.output) != "-" and args.output.exists() and not args.resume:
         raise ValueError(f"{args.output} already exists. Use --resume or choose a new --output.")
     build = json.loads((args.bundle / "build.json").read_bytes())
+    if sys.platform == "darwin":
+        # PyInstaller can rewrite Mach-O library paths and ad-hoc signatures.
+        # Identify the workers actually extracted on this Mac in the report.
+        build["files_sha256"] = {name: assets.digest(args.bundle / name) for name in build["files_sha256"]}
     catalog = build.pop("cases")
     public = build.pop("public_mirror", "")
     mirror_smoke = bool(args.base_url)

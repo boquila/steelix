@@ -100,6 +100,8 @@ The program verifies SHA-256 on downloads and cached files. Interrupted transfer
 
 ## Build and verification
 
+The [Apple Silicon package test](https://github.com/boquila/steelix/actions/runs/51676568705/job/159741466023) ran both Metal paths on an Apple Paravirtual device. This checks execution and output agreement. Measure speed on the physical Mac you plan to use.
+
 [GitHub Actions](.github/workflows/steelix-bench.yml) builds the native release workers and separate instrumented versions, compiles Vulkan Dawn for Windows and packages one executable per OS. It tests the binaries in empty directories, exercises a local HTTP mirror, corrupt inputs, offline cache reuse, checkpoints and missing drivers, and runs both Vulkan paths through Linux software rendering. On Apple Silicon it checks the CPU build, runs the workspace tests and tests the packaged CPU pair. The Metal comparison runs when the host exposes a Metal device. A host without one must report a GPU error in JSON. Only the finished ZIPs appear in Actions for release builds. A branch commit marked `[publish-bench]` or a manual run publishes a tested prerelease with SHA-256 checksums in its notes. These builds have no publisher signature or Apple notarization. The [source](tools/portable/) is maintained on this branch under the repository [license](LICENSE).
 
 <details>
