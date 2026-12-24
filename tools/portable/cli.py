@@ -4,6 +4,7 @@ from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
+import shutil
 import sys
 import tempfile
 import time
@@ -64,7 +65,7 @@ def arguments(argv):
     if args.threads > 1024:
         p.error("too many threads")
     if args.output is None:
-        args.output = Path("-" if args.list or args.plan else "steelix-bench.json")
+        args.output = Path("-" if args.list or args.plan or args.check else "steelix-bench.json")
     if args.resume and (str(args.output) == "-" or args.list or args.plan or args.check):
         p.error("--resume requires a benchmark output file")
     if args.asan and (os.name != "nt" or not args.asan.is_file()
@@ -116,8 +117,13 @@ def utc():
 
 
 def execute(args, report):
+    if str(args.output) != "-" and args.output.exists() and not args.resume:
+        raise ValueError(f"{args.output} already exists. Use --resume or choose a new --output.")
     build = json.loads((args.bundle / "build.json").read_bytes())
     catalog = build.pop("cases")
+    public = build.pop("public_mirror", "")
+    mirror_smoke = bool(args.base_url)
+    args.base_url = args.base_url or public
     cases = select(catalog, args) if not args.check else []
     report["build"] = build
     if args.list or args.plan:
@@ -141,12 +147,22 @@ def execute(args, report):
         for field in ("schema", "build", "hardware", "settings", "selected"):
             if previous.get(field) != report[field]:
                 raise ValueError(f"Cannot resume: {field} changed. Use a new --output.")
-        report["results"] = [r for r in previous["results"] if "error" not in r]
-    elif str(args.output) != "-" and args.output.exists():
-        raise ValueError(f"{args.output} already exists. Use --resume or choose a new --output.")
+        for result in previous["results"]:
+            if "error" in result:
+                continue
+            case = result["case"]
+            if (case not in cases or any(r["case"] == case for r in report["results"])
+                    or set(result["measurements"]) != set(runner.routes(case, args))
+                    or not isinstance(result["different"], bool)
+                    or ("app" in case and "application" not in result)
+                    or ("photo_feed" in case and "photo_check" not in result)):
+                raise ValueError("Invalid benchmark checkpoint")
+            report["results"].append(result)
+    report["resumed_cases"] = len(report["results"])
 
     with tempfile.TemporaryDirectory(prefix="steelix-bench-") as tmp:
         temp = Path(tmp)
+        report["scratch_free_bytes"] = shutil.disk_usage(temp).free
         args.shaders = temp / "shaders"
         args.shaders.mkdir()
         fixture = next(c for c in catalog if c["study"] == "smoke")
@@ -164,6 +180,8 @@ def execute(args, report):
         if report["preflight"]["different"]:
             raise ValueError("The offline linear graph failed its output check")
         args.checked = report["preflight"]["adapter"]
+        if args.checked:
+            print(f"Verified Vulkan adapter: {args.checked['name']}", file=sys.stderr)
         report["stages_seconds"]["preflight"] = time.monotonic() - start
         if args.check:
             report["status"] = "checked"
@@ -171,10 +189,13 @@ def execute(args, report):
         start = time.monotonic()
         remaining = [(i, c) for i, c in enumerate(cases)
                      if not any(r["case"] == c for r in report["results"])]
-        files = [c for _, c in remaining if c["study"] != "smoke" or args.base_url]
+        files = [c for _, c in remaining if c["study"] != "smoke" or mirror_smoke]
         report["assets"] = assets.download(files, args.base_url, args.cache) if files else {"downloaded_bytes": 0}
         report["stages_seconds"]["download"] = time.monotonic() - start
         report["status"] = "running"
+        progress = time.monotonic()
+        if str(args.output) != "-":
+            write(args.output, report)
         for i, case in remaining:
             print(f"{i+1}/{len(cases)} {case['study']} {case['model']} batch {case['batch']}", file=sys.stderr)
             start = time.monotonic()
@@ -182,9 +203,16 @@ def execute(args, report):
             try:
                 with tempfile.TemporaryDirectory(dir=temp) as td:
                     work = Path(td) / "run"
-                    offline = case["study"] == "smoke" and not args.base_url
+                    offline = case["study"] == "smoke" and not mirror_smoke
                     assets.stage(case, args.cache, work, args.bundle / "linear.onnx" if offline else None)
                     result.update(runner.measure(case, work, args, i))
+                    if "photo_feed" in case:
+                        photos = dict(case, feed=case["photo_feed"])
+                        folder = Path(td) / "photos"
+                        assets.stage(photos, args.cache, folder)
+                        photo = runner.measure(photos, folder, args, i, verify_only=True)
+                        result["photo_check"] = photo
+                        result["different"] |= photo["different"]
                     if case.get("app"):
                         app = runner.application(case, args.cache, work, args)
                         result["application"] = app
@@ -194,6 +222,9 @@ def execute(args, report):
                 print(f"ERROR {exc}", file=sys.stderr)
             result["duration_seconds"] = time.monotonic() - start
             report["results"].append(result)
+            done = len(report["results"]) - report["resumed_cases"]
+            eta = (time.monotonic() - progress) / done * (len(remaining) - done)
+            print(f"{done}/{len(remaining)} attempted this run, about {eta/60:.1f} min left", file=sys.stderr)
             if str(args.output) != "-":
                 write(args.output, report)
         errors = sum("error" in r for r in report["results"])

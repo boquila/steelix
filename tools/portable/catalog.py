@@ -25,6 +25,8 @@ def catalog():
         for batch, feed in result["input_sha256"].items():
             cases.append(dict(study="hub", model=name, batch=int(batch), graph=spec["sha256"],
                               shape=[int(batch), *spec["shape"][1:]], native=spec["native"], feed=feed))
+            if batch == "4" and "photo_checks" in result:
+                cases[-1]["photo_feed"] = result["photo_checks"]["steelix"]["cpu"]["input_sha256"]
     with gzip.open(docs / "ultralytics.json.gz") as stream:
         study = json.load(stream)
     app = {(x["model"], x["batch"]): x["graph"] for x in study["app"]}

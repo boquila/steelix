@@ -36,6 +36,8 @@ class Distribution(unittest.TestCase):
     def test_scopes(self):
         plan = self.invoke("--plan", "--study", "all", "--batches", "all")
         self.assertEqual(len(plan["cases"]), 489)
+        self.assertEqual(sum("app" in c for c in plan["cases"]), 276)
+        self.assertEqual(sum("photo_feed" in c for c in plan["cases"]), 2)
         self.assertTrue(all(len(key) == 64 for key in plan["files"]))
         self.assertEqual(len(self.invoke("--plan")["cases"]), 110)
         self.assertEqual(len(self.invoke("--plan", "--group", "hub", "--batches", "2")["cases"]), 36)
@@ -60,6 +62,10 @@ class Distribution(unittest.TestCase):
         self.assertEqual(self.invoke(*args, "--resume", output="bench.json")["results"], report["results"])
         self.assertEqual(self.invoke(*args, "--resume", "--runs", "7", status=2,
                                      output="bench.json")["results"], report["results"])
+        self.assertEqual(self.invoke("--plan", status=2, output="bench.json")["results"], report["results"])
+        report["hardware"]["cpu"] = "another computer"
+        (self.root / "bench.json").write_text(json.dumps(report))
+        self.assertEqual(self.invoke(*args, "--resume", status=2, output="bench.json"), report)
 
     def test_mirror(self):
         args = ["--study", "smoke", "--backend", "cpu", "--timing-only"]

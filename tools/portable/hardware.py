@@ -107,7 +107,10 @@ def snapshot():
                 logical_cpus=psutil.cpu_count(), ram_bytes=psutil.virtual_memory().total,
                 adapters=[], display_drivers=[], warnings=[])
     if sys.platform == "linux":
-        data["distribution"] = platform.freedesktop_os_release().get("PRETTY_NAME")
+        try:
+            data["distribution"] = platform.freedesktop_os_release().get("PRETTY_NAME")
+        except OSError as exc:
+            data["warnings"].append(str(exc))
     try:
         data["cpu"], data["display_drivers"] = _windows() if os.name == "nt" else _linux()
         data["available_cpus"] = len(psutil.Process().cpu_affinity())

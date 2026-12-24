@@ -16,7 +16,7 @@ from assets import digest, link
 from benchmark_io import read_outputs, valid_timing
 from benchmark_performance import vector_errors
 import heap_counts
-from study import BROADCAST_ERROR, ort_build
+from study import BROADCAST_ERROR, GEMMA, ort_build
 from ultralytics import accuracy, compare
 import webgpu_trace
 
@@ -133,7 +133,8 @@ def run(case, side, mode, runs, warmup, work, args, policy, control=False, shade
             if os.name == "posix":
                 env["VK_LOADER_DEBUG"] = "driver"
                 env["BENCH_VERIFY_VULKAN_LOADER"] = "1"
-            if case["study"] != "smoke":
+            if case["study"] == "ultralytics" or policy.get("allow_cpu") or (
+                    case["study"] == "five" and case["model"] in ("dinov3-vits16", GEMMA)):
                 env["ORT_ALLOW_CPU_FALLBACK"] = "1"
             if verify:
                 env["ORT_PROFILE_PATH"] = "trace"
@@ -142,6 +143,10 @@ def run(case, side, mode, runs, warmup, work, args, policy, control=False, shade
     proc, peak = run_child(cmd, env, work, mode == "memory")
     stderr = proc.stderr.decode("utf-8", "replace")
     if proc.returncode:
+        if (case["study"] == "hub" and verify and runtime == "ort" and gpu and
+                not policy.get("allow_cpu") and "fallback to CPU" in stderr):
+            policy["allow_cpu"] = True
+            return run(case, side, mode, runs, warmup, work, args, policy)
         # Only the known Hub broadcasting failure may switch to sample-at-a-time ORT.
         match = BROADCAST_ERROR.search(stderr)
         if (match and verify and runtime == "ort" and case["study"] == "hub"
@@ -201,7 +206,8 @@ def differences(case, actual, reference):
         if case["model"] == "SpeciesNetv4.0.0a":
             row["changed_decisions"] = int(np.count_nonzero(x.argmax(-1) != y.argmax(-1)))
         if case["study"] == "hub" and x.shape[1:] == (300, 6):
-            row.update(accuracy.detector_matches(x, y))
+            from benchmark_models import detection_errors
+            row.update(detection_errors(x, y), **accuracy.detector_matches(x, y))
     return results
 
 
@@ -218,6 +224,8 @@ def validate(case, work, args, policies):
         data = run(case, side, "verify", 1, 1, work, args, policy)
         devices[side] = data["device"]
         values = dict(read_outputs(work))
+        if case["study"] == "ultralytics" and any(v.shape[:1] != (case["batch"],) for v in values.values()):
+            raise ValueError(f"{side} returned an unexpected batch size")
         if side == "ort-cpu":
             reference = values
             if case["study"] == "smoke":
@@ -229,13 +237,20 @@ def validate(case, work, args, policies):
     adapter = check_adapter(devices, args.hardware["adapters"], args)
     if getattr(args, "checked", None) and adapter != args.checked:
         raise ValueError("Adapter changed after preflight")
-    different = any(row["outside"] or accuracy.decision_changes(row) or row.get("outside_vector_tolerance")
-                    or row.get("min_cosine", 1) < .9999999 and "external" in case
-                    for check in checks.values() for row in check["outputs"])
-    if different:
+    def differs(check):
+        return any(row["outside"] or accuracy.decision_changes(row) or row.get("threshold_crossings")
+                   or row.get("outside_vector_tolerance")
+                   or row.get("min_cosine", 1) < .9999999 and "external" in case
+                   for row in check["outputs"])
+
+    different = any(map(differs, checks.values()))
+    if different or case["study"] in ("five", "hub"):
         run(case, "ort-cpu", "verify", 1, 1, work, args, cpu_policy, control=True)
-        checks["ort-cpu-unoptimized"] = {"outputs": differences(case, dict(read_outputs(work)), reference)}
-    return dict(adapter=adapter, checks=checks, different=different)
+        control = {"outputs": differences(case, dict(read_outputs(work)), reference)}
+        control["different"] = differs(control)
+        checks["ort-cpu-unoptimized"] = control
+        different |= control["different"]
+    return dict(adapter=adapter, checks=checks, different=different, reference="ort-cpu")
 
 
 def application(case, cache, work, args):
@@ -293,7 +308,8 @@ def measure(case, work, args, index, verify_only=False):
     measurements = report["measurements"] = {s: {"timing": []} for s in sides}
 
     def sample(side, mode, n, shader=None):
-        data = run(case, side, mode, n, warmup if not shader else 1, work, args, policies[side], shader=shader)
+        count = (1 if mode == "timing" else 3) if shader else warmup
+        data = run(case, side, mode, n, count, work, args, policies[side], shader=shader)
         for field in ("device", "execution_batch", "ort_build"):
             if data.get(field) != report["checks"][side].get(field):
                 raise ValueError(f"{side}: {field} changed during measurement")

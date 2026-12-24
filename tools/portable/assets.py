@@ -3,12 +3,14 @@ from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import math
-import os
+import http.client
 from pathlib import Path
 import shutil
 import ssl
 import sys
 import tempfile
+import time
+import urllib.error
 import urllib.parse
 import urllib.request
 
@@ -22,7 +24,7 @@ def digest(path):
 
 
 def required(case):
-    keys = ["graph", "external", "app"]
+    keys = ["graph", "external", "app", "photo_feed"]
     if case["study"] != "hub":
         keys.append("feed")
     return {case[k] for k in keys if k in case}
@@ -34,29 +36,55 @@ def fetch(base, cache, sha):
         return 0
     if not base:
         raise ValueError("No mirror configured. Supply --base-url or use --study smoke.")
-    source = base.rstrip("/") + "/" + sha
-    # Each transfer has a private temporary file, including concurrent invocations.
-    if urllib.parse.urlsplit(base).scheme in ("https", "http"):
-        context = ssl.create_default_context(cafile=certifi.where())
-        stream = urllib.request.urlopen(source, context=context, timeout=120)
-    else:
-        stream = (Path(base) / sha).open("rb")
-    with stream, tempfile.NamedTemporaryFile(dir=cache, delete=False) as out:
+    remote = urllib.parse.urlsplit(base).scheme in ("https", "http")
+    # A temporary file per transfer avoids cross-talk between concurrent invocations.
+    with tempfile.NamedTemporaryFile(dir=cache, delete=False) as out:
         tmp = Path(out.name)
         try:
-            checksum = hashlib.sha256()
-            while chunk := stream.read(1024 * 1024):
-                checksum.update(chunk)
-                out.write(chunk)
-            size = out.tell()
-            if not size or checksum.hexdigest() != sha:
-                raise ValueError(f"SHA-256 mismatch for {sha}")
+            if remote:
+                size = transfer(base.rstrip("/") + "/" + sha, out, sha)
+            else:
+                with (Path(base) / sha).open("rb") as stream:
+                    shutil.copyfileobj(stream, out)
+                size = out.tell()
             out.close()
+            if not size or digest(tmp) != sha:
+                raise ValueError(f"SHA-256 mismatch for {sha}")
             tmp.replace(dest)
             return size
         finally:
             out.close()
             tmp.unlink(missing_ok=True)
+
+
+def transfer(source, out, sha):
+    """Retry a broken connection from the last received byte if the server supports ranges."""
+    context = ssl.create_default_context(cafile=certifi.where())
+    transferred = 0
+    for attempt in range(3):
+        offset = out.tell()
+        headers = {"Range": f"bytes={offset}-"} if offset else {}
+        request = urllib.request.Request(source, headers=headers)
+        try:
+            with urllib.request.urlopen(request, context=context, timeout=120) as stream:
+                if stream.status == 206:
+                    if not stream.headers.get("Content-Range", "").startswith(f"bytes {offset}-"):
+                        raise ValueError(f"Unexpected download range for {sha}")
+                else:
+                    out.seek(0)
+                    out.truncate()
+                before = out.tell()
+                while chunk := stream.read(1024 * 1024):
+                    out.write(chunk)
+                    transferred += len(chunk)
+                length = stream.headers.get("Content-Length")
+                if length is not None and out.tell() - before != int(length):
+                    raise ConnectionError("Server closed the connection early")
+                return transferred
+        except (urllib.error.URLError, ConnectionError, TimeoutError, http.client.HTTPException) as exc:
+            if attempt == 2 or (isinstance(exc, urllib.error.HTTPError) and exc.code < 500 and exc.code != 429):
+                raise RuntimeError(f"Download failed for {sha}: {exc}") from exc
+            time.sleep(2**attempt)
 
 
 def download(cases, base, cache):
@@ -90,7 +118,7 @@ def stage(case, cache, work, bundled=None):
             raise ValueError("Damaged preflight graph")
     else:
         link(cache / case["graph"], graph)
-        if case["study"] == "hub":
+        if case["study"] == "hub" and case["feed"] != case.get("photo_feed"):
             # Same seed and normalization as tools/benchmark_models.py.
             x = np.random.default_rng(42).random(shape, dtype=np.float32)
             if len(shape) == 2:

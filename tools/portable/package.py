@@ -31,7 +31,8 @@ def stage():
     files = {f.relative_to(payload).as_posix(): digest(f)
              for f in payload.rglob("*") if f.is_file() and f.name != "build.json"}
     revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
-    manifest = dict(revision=revision, files_sha256=files, cases=[fixture(), *catalog()])
+    manifest = dict(revision=revision, files_sha256=files, cases=[fixture(), *catalog()],
+                    public_mirror=os.environ.get("STEELIX_BENCH_PUBLIC_URL", ""))
     (payload / "build.json").write_text(json.dumps(manifest), encoding="utf-8")
 
 
