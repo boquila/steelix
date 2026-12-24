@@ -1,6 +1,6 @@
 # steelix-bench
 
-**[Download the ZIP for your operating system](https://github.com/boquila/steelix/releases?q=steelix-bench), unzip it and run the one file inside.** Steelix, ONNX Runtime and the Python interpreter are bundled. No Python installation is needed.
+**[Open the latest successful build](https://github.com/boquila/steelix/actions/workflows/build-steelix-bench.yml?query=branch%3Asteelix-bench+is%3Asuccess), download your ZIP under Artifacts and run the one file inside.** Sign in to GitHub to download it. Steelix, ONNX Runtime and the Python interpreter are bundled. No Python installation is needed.
 
 | Download | Run |
 | --- | --- |
@@ -100,9 +100,9 @@ The program verifies SHA-256 on downloads and cached files. Interrupted transfer
 
 ## Build and verification
 
-**[Open a CI run](https://github.com/boquila/steelix/actions/workflows/steelix-bench.yml?query=branch%3Asteelix-bench) and download the JSON under Artifacts.** Each platform unzips the package and runs YOLO11n at batch 1 once. The executable writes `windows-x64.json`, `linux-x64.json` or `macos-arm64.json` directly. Each report includes both CPU paths and any graphics measurements. Linux allows software Vulkan, which runs on the CPU. Apple runners may expose a virtual Metal device. Use physical hardware for speed comparisons.
+**[Open a benchmark run](https://github.com/boquila/steelix/actions/workflows/steelix-bench.yml?query=branch%3Asteelix-bench) and download the JSON under Artifacts.** Each runner downloads the latest successful build, runs YOLO11n at batch 1 and uploads a single JSON. Both runtimes run on CPU. The executable adds graphics when available and records any skipped GPU. Apple runners may expose a virtual Metal device.
 
-The [workflow](.github/workflows/steelix-bench.yml) uses Python to build and check the package. A branch commit marked `[publish-bench]` or a manual run also publishes the tested ZIPs with SHA-256 checksums. These builds have no publisher signature or Apple notarization. The [source](tools/portable/) is maintained on this branch under the repository [license](LICENSE).
+After a [package build](.github/workflows/build-steelix-bench.yml) finishes, choose **Re-run all jobs** on the [benchmark workflow](.github/workflows/steelix-bench.yml) to test it. The JSON field `build.revision` identifies the executable. Only the package build uses Python and produces ZIPs. These builds have no publisher signature or Apple notarization.
 
 <details>
 <summary>Original Steelix runtime README</summary>

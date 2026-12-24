@@ -1,0 +1,47 @@
+name: steelix-bench
+
+on:
+  push:
+    branches: [steelix-bench]
+    paths: [.github/workflows/steelix-bench.yml]
+  workflow_dispatch:
+
+permissions:
+  actions: read
+
+jobs:
+  benchmark:
+    name: ${{ matrix.platform }}
+    if: github.ref == 'refs/heads/steelix-bench'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-24.04, platform: linux-x64 }
+          - { os: windows-2025, platform: windows-x64 }
+          - { os: macos-15, platform: macos-arm64 }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - name: Download steelix-bench
+        shell: bash
+        env:
+          GH_REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          build=$(gh run list --workflow build-steelix-bench.yml --branch steelix-bench \
+            --status success --limit 1 --json databaseId --jq '.[0].databaseId')
+          gh run download "${build:?No successful build}" --name steelix-bench-${{ matrix.platform }}.zip
+          chmod +x ./steelix-bench*
+
+      - name: Run YOLO11n at batch 1
+        shell: bash
+        run: ./steelix-bench --study hub --models yolov11n --backend auto --threads 2 --trials 3 -o ${{ matrix.platform }}.json
+
+      - name: Upload JSON
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          path: ${{ matrix.platform }}.json
+          archive: false
+          if-no-files-found: error
