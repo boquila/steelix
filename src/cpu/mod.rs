@@ -41,6 +41,8 @@ impl Default for Cpu {
 #[derive(Clone, Copy)]
 enum Kernel {
     Generic,
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    NeonConv,
     Slice(usize),
     Magnitude(fourier::Magnitude),
     ResizeConcat,
@@ -507,6 +509,8 @@ impl Cpu {
                 }
             }
         });
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+        pool.install(|| neon::prepare(&mut p, &mut kernels));
         let (input, steps) = layout.lower(&mut p, &mut kernels)?;
         // Borrow session-owned result buffers as working storage. Constants,
         // aliases and oversized slots stay in the arena and use a readback copy.
@@ -614,6 +618,11 @@ impl Executable for Runner {
             for (s, &_kernel) in self.steps.iter().zip(&self.kernels) {
                 let (dst, src) = s.split(buffers.slots);
                 match (_kernel, &s.op) {
+                    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+                    (Kernel::NeonConv, Op::Conv(c)) => {
+                        neon::run(*c, src(0), src(1), src(2), &mut dst[..s.len]);
+                        continue;
+                    }
                     #[cfg(target_arch = "x86_64")]
                     (Kernel::Prefix(width), _) => {
                         let len = rows.prefix(s.len, width);
@@ -1276,10 +1285,6 @@ fn evaluate<'a>(op: &Op, x: &[f32], src: &dyn Fn(usize) -> &'a [f32], dst: &mut 
 }
 
 fn conv(c: Conv, x: &[f32], weights: &[f32], bias: &[f32], dst: &mut [f32]) {
-    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
-    if neon::run(c, x, weights, bias, dst) {
-        return;
-    }
     let [_, h, w, ic] = c.input;
     let [_, oh, ow, oc] = c.output;
     let [kh, kw] = c.kernel;

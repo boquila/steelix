@@ -1,25 +1,69 @@
 //! Direct NHWC convolution. Reuse each weight vector across six output pixels.
-use super::{Activation, Conv};
+use super::{Activation, Conv, Kernel, Op, Plan};
 use rayon::prelude::*;
 use std::arch::aarch64::*;
 
-pub(super) fn run(c: Conv, x: &[f32], w: &[f32], bias: &[f32], dst: &mut [f32]) -> bool {
+pub(super) fn prepare(plan: &mut Plan, kernels: &mut [Kernel]) {
+    let uses = plan.uses();
+    for (s, k) in plan.steps.iter().zip(kernels) {
+        let Op::Conv(c) = s.op else { continue };
+        if !matches!(k, Kernel::Generic) || !eligible(c) || s.src.len() != 3 {
+            continue;
+        }
+        let id = s.src[1];
+        if c.groups == 1 && c.output[3] > 16 {
+            // A second consumer may still expect the original layout.
+            if uses[id] != 1 {
+                continue;
+            }
+            let Some(w) = plan.slots[id].initial.as_mut() else {
+                continue;
+            };
+            if (c.kernel[0] * c.kernel[1] * c.input[3]).checked_mul(c.output[3]) != Some(w.len()) {
+                continue;
+            }
+            pack(w, c.output[3]);
+        }
+        *k = Kernel::NeonConv;
+    }
+}
+
+fn pack(w: &mut Vec<f32>, oc: usize) {
+    let width = if oc.is_multiple_of(16) { 16 } else { 8 };
+    let rows = w.len() / oc;
+    let mut panels = vec![0.; w.len()];
+    panels
+        .par_chunks_exact_mut(rows * width)
+        .enumerate()
+        .for_each(|(i, panel)| {
+            for (row, src) in panel.chunks_exact_mut(width).zip(w.chunks_exact(oc)) {
+                row.copy_from_slice(&src[i * width..(i + 1) * width]);
+            }
+        });
+    *w = panels;
+}
+
+fn eligible(c: Conv) -> bool {
     let [b, h, width, ic] = c.input;
     let [n, oh, ow, oc] = c.output;
     let depthwise = c.groups == ic && ic == oc;
-    if !(c.groups == 1 || depthwise)
-        || !matches!(c.kernel, [1, 1] | [3, 3])
-        || !(1..=4096).contains(&ic)
-        || oc == 0
-        || !oc.is_multiple_of(8)
-        || b != n
-        || h == 0
-        || width == 0
-        || oh == 0
-        || ow == 0
-    {
-        return false;
-    }
+    (c.groups == 1 || depthwise)
+        && matches!(c.kernel, [1, 1] | [3, 3])
+        && (1..=4096).contains(&ic)
+        && oc > 0
+        && oc.is_multiple_of(8)
+        && b == n
+        && b > 0
+        && h > 0
+        && width > 0
+        && oh > 0
+        && ow > 0
+}
+
+pub(super) fn run(c: Conv, x: &[f32], w: &[f32], bias: &[f32], dst: &mut [f32]) {
+    let ic = c.input[3];
+    let oc = c.output[3];
+    assert!(eligible(c));
     let size = |shape: [usize; 4]| {
         shape
             .into_iter()
@@ -28,14 +72,13 @@ pub(super) fn run(c: Conv, x: &[f32], w: &[f32], bias: &[f32], dst: &mut [f32]) 
     };
     assert!(x.len() >= size(c.input) && dst.len() == size(c.output));
     assert!(bias.len() >= oc && w.len() >= size([c.kernel[0], c.kernel[1], ic / c.groups, oc]));
-    if depthwise {
+    if c.groups != 1 {
         depth(c, x, w, bias, dst);
     } else if oc.is_multiple_of(16) {
         dense::<6, 4>(c, x, w, bias, dst);
     } else {
         dense::<8, 2>(c, x, w, bias, dst);
     }
-    true
 }
 
 #[inline]
@@ -88,7 +131,7 @@ fn dense<const P: usize, const V: usize>(
         .for_each(|(tile, out)| {
             let start = tile * P;
             let mut taps = [[ZERO.as_ptr(); P]; 9];
-            for p in 0..out.len() / oc {
+            for (p, _) in out.chunks_exact(oc).enumerate() {
                 let pixel = start + p;
                 let y0 = (pixel / ow % oh) * c.stride[0];
                 let x0 = (pixel % ow) * c.stride[1];
@@ -115,10 +158,10 @@ fn dense<const P: usize, const V: usize>(
                         std::array::from_fn(|v| vld1q_f32(bias.as_ptr().add(j + v * 4)));
                     let mut sums = [init; P];
                     for (i, tap) in taps[..kh * kw].iter().enumerate() {
-                        let filter = w.as_ptr().add(i * ic * oc + j);
+                        let filter = w.as_ptr().add(j * kh * kw * ic + i * ic * 4 * V);
                         for k in 0..ic {
                             let weights: [_; V] =
-                                std::array::from_fn(|v| vld1q_f32(filter.add(k * oc + 4 * v)));
+                                std::array::from_fn(|v| vld1q_f32(filter.add(k * 4 * V + 4 * v)));
                             for p in 0..P {
                                 let a = *tap[p].add(k);
                                 for (sum, &weight) in sums[p].iter_mut().zip(&weights) {
