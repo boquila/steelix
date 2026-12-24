@@ -106,7 +106,7 @@ The program verifies SHA-256 on downloads and cached files. Interrupted transfer
 
 ### Test a CPU change on Apple Silicon
 
-Push the runtime commit to this repository. From a clean `steelix-bench` checkout with Node and GitHub CLI, run `node tools/mac/try.mjs COMMIT`. The command commits and pushes only the test settings here, waits for [Mac CPU](https://github.com/boquila/steelix/actions/workflows/mac-cpu.yml) and prints the results.
+Push the runtime commit to this repository. From a clean `steelix-bench` checkout with Node and GitHub CLI, run `node tools/mac/try.mjs COMMIT`. The command commits and pushes only the test settings here, waits for [Mac CPU](https://github.com/boquila/steelix/actions/workflows/mac-cpu.yml), prints the comparisons and saves `target/mac-RUN_ID.json`. To retrieve an existing report while its artifact is available, run `node tools/mac/try.mjs --result RUN_ID`.
 
 The quick run compares the candidate, current main and ONNX Runtime on one Mac using YOLO11n at batch 1 with two threads. Add a second commit to include a previous candidate. Add `--full` for batches 1, 4 and 8 with separate peak memory and allocation passes. Both modes verify the graph, inputs and outputs, rotate the execution order and keep the raw trials in `mac-cpu.json`. The virtual Mac shares hardware. Repeat close results and treat p95 and p99 from five calls as the trial maximum.
 

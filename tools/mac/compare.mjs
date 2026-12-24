@@ -51,7 +51,7 @@ function prepare(model, batch) {
 }
 
 function run(row, side, mode) {
-  const env = {...process.env, BENCH_WARMUP:'2'};
+  const env = {...process.env, BENCH_WARMUP:config.startup ? '1' : '2'};
   const ort = side === 'ort-bench';
   if (ort && row.batch > 1 && !catalog[row.model].native) env.ORT_SEQUENTIAL = '1';
   if (mode === 'check') {
@@ -59,7 +59,7 @@ function run(row, side, mode) {
     for (const f of readdirSync(dir)) if (/^(outputs\.json|out\d+\.bin)$/.test(f)) rmSync(dir+'/'+f);
   }
   const worker = bin+side+(mode === 'allocations' ? '-alloc' : '');
-  const args = [worker,dir,'cpu',String(config.threads),mode === 'timing' ? String(config.runs) : mode === 'check' ? '1' : '10',
+  const args = [worker,dir,'cpu',String(config.threads),mode === 'timing' ? String(config.runs) : mode === 'check' || config.startup ? '1' : '10',
     mode === 'allocations' ? mode : 'timing'];
   if (mode === 'memory') args.unshift('/usr/bin/time','-l');
   const p = spawnSync(args.shift(),args,{env, encoding:'utf8',timeout:180000});
@@ -128,10 +128,15 @@ try {
       const order = sides.slice(start).concat(sides.slice(0,start));
       if (Math.floor(t / sides.length) % 2) order.reverse();
       for (const side of order) (row.trials[side] ??= []).push(run(row,side,'timing'));
+      if (config.startup) {
+        row.peak_rss_bytes ??= {};
+        for (const side of order) (row.peak_rss_bytes[side] ??= []).push(run(row,side,'memory'));
+      }
       save();
     }
     for (const side of sides) {
       const s = row.summary[side] = summarize(row,side);
+      if (config.startup) s.peak_rss_bytes = median([...row.peak_rss_bytes[side]]);
       if (config.full) {
         s.peak_rss_bytes = run(row,side,'memory');
         s.allocations = run(row,side,'allocations').allocation_counters;
