@@ -88,6 +88,13 @@ jobs:
         with:
           path: target/portable/runners
           key: ${{ steps.runners.outputs.cache-primary-key }}
+      - name: Link Apple's version checks used by the stock ONNX Runtime application
+        if: runner.os == 'macOS' && steps.applications.outputs.cache-hit != 'true'
+        run: |
+          runtime="$(xcrun clang -print-resource-dir)/lib/darwin/libclang_rt.osx.a"
+          test -f "$runtime"
+          echo "MACOSX_DEPLOYMENT_TARGET=13.4" >> "$GITHUB_ENV"
+          echo "RUSTFLAGS=-C link-arg=$runtime" >> "$GITHUB_ENV"
       - if: steps.applications.outputs.cache-hit != 'true'
         run: python tools/portable/native.py applications
       - if: steps.applications.outputs.cache-hit != 'true'

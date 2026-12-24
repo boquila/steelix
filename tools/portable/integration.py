@@ -50,7 +50,25 @@ class Distribution(unittest.TestCase):
         self.assertTrue(all(len(key) == 64 for key in plan["files"]))
         self.assertEqual(len(self.invoke("--plan")["cases"]), 110)
         self.assertEqual(len(self.invoke("--plan", "--group", "hub", "--batches", "2")["cases"]), 36)
+        subset = self.invoke("--plan", "--study", "ultralytics", "--models", "yolo11n", "--batches", "4", "8")
+        self.assertCountEqual([(c["model"], c["batch"]) for c in subset["cases"]],
+                              [("yolo11n", 4), ("yolo11n", 8)])
         self.assertIn("No matching", self.invoke("--plan", "--models", "unknown", status=2)["error"])
+
+    def test_explicit_run_settings_and_failure_json(self):
+        args = ["--backend", "cpu", "--threads", "2", "--runs", "5", "--trials", "2", "--warmup", "3"]
+        report = self.invoke(*args, "--study", "smoke", "--timing-only")
+        self.assertEqual(report["status"], "complete")
+        case, = report["results"]
+        self.assertEqual(case["settings"], dict(threads=2, runs=5, trials=2, warmup=3))
+        for side in ("ort-cpu", "steelix-cpu"):
+            self.assertEqual([len(t["latency_ns"]) for t in case["measurements"][side]["timing"]], [5, 5])
+        report = self.invoke(*args, "--study", "ultralytics", "--models", "yolo11n",
+                             "--base-url", str(self.root / "missing"), status=2, output="failure.json")
+        self.assertEqual(report["status"], "error")
+        self.assertIn("cpu", report["hardware"])
+        self.assertEqual(report["selected"][0]["model"], "yolo11n")
+        self.assertEqual(report["results"], [])
 
     def test_cpu_and_resume(self):
         args = ["--study", "smoke", "--backend", "cpu", "--threads", "2"]
@@ -68,10 +86,18 @@ class Distribution(unittest.TestCase):
             self.assertEqual(len(data["timing"][0]["latency_ns"]), 3)
             self.assertIn("allocations", data)
             self.assertIn("memory", data)
-        self.assertEqual(self.invoke(*args, "--resume", output="bench.json")["results"], report["results"])
+        resumed = self.invoke(*args, "--resume", output="bench.json")
+        self.assertEqual(resumed["resumed_cases"], 1)
+        self.assertEqual(resumed["results"], report["results"])
         self.assertEqual(self.invoke(*args, "--resume", "--runs", "7", status=2,
                                      output="bench.json")["results"], report["results"])
         self.assertEqual(self.invoke("--plan", status=2, output="bench.json")["results"], report["results"])
+        case["measurements"]["steelix-cpu"]["timing"] = []
+        (self.root / "bench.json").write_text(json.dumps(report))
+        repaired = self.invoke(*args, "--resume", output="bench.json")
+        self.assertEqual(repaired["resumed_cases"], 0)
+        for side in ("ort-cpu", "steelix-cpu"):
+            self.assertEqual(len(repaired["results"][0]["measurements"][side]["timing"]), 1)
         report["hardware"]["cpu"] = "another computer"
         (self.root / "bench.json").write_text(json.dumps(report))
         self.assertEqual(self.invoke(*args, "--resume", status=2, output="bench.json"), report)
@@ -113,7 +139,15 @@ class Distribution(unittest.TestCase):
         self.assertEqual(hardware["architecture"], "arm64")
         self.assertEqual(hardware["os"], "macOS")
         self.assertFalse(hardware["warnings"], hardware)
-        if not hardware["adapters"]:
+        # Verify the packaged Python inventory independently using Apple's Swift API.
+        swift = """import Foundation
+import Metal
+let names = MTLCopyAllDevices().map { $0.name }
+FileHandle.standardOutput.write(try JSONEncoder().encode(names))
+"""
+        names = json.loads(subprocess.check_output(["xcrun", "swift", "-e", swift], timeout=120))
+        self.assertCountEqual([a["name"] for a in hardware["adapters"]], names)
+        if not names:
             report = self.invoke("--check", "--backend", "gpu", status=2)
             self.assertIn("No Metal GPU", report["error"])
             self.skipTest("Host exposes no MTLDevice. Confirmed explicit GPU failure.")
@@ -127,6 +161,7 @@ class Distribution(unittest.TestCase):
             self.assertEqual(case["checks"][side]["outputs"][0]["max_abs"], 0)
         self.assertGreater(case["throughput_ratios"]["steelix-metal/ort-metal"], 0)
         print("Verified both Metal paths on", case["adapter"]["name"])
+        self.assertIn("Expected", self.invoke("--check", "--expect-gpu", "wrong-device", status=2)["error"])
 
 
 if __name__ == "__main__":

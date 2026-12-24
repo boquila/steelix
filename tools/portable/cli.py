@@ -59,7 +59,7 @@ def arguments(argv):
     p.add_argument("--allow-software", action="store_true", help="allow software Vulkan for CI only")
     p.add_argument("--asan", type=Path, help="locally installed matching MSVC x64 ASan DLL for heap counts")
     args = p.parse_args(argv)
-    args.no_arguments = not argv
+    args.no_arguments = not argv or argv == ["--resume"]
     if args.d3d12 and (os.name != "nt" or args.backend == "cpu"):
         p.error("--d3d12 requires Windows and GPU measurements")
     if args.vulkan_only and runner.API == "Metal":
@@ -129,10 +129,14 @@ def execute(args, report):
     mirror_smoke = bool(args.base_url)
     args.base_url = args.base_url or public
     cases = select(catalog, args) if not args.check else []
-    if args.no_arguments and not args.base_url and any(
+    previous = json.loads(args.output.read_bytes()) if args.resume and args.output.is_file() else None
+    fixture = next(c for c in catalog if c["study"] == "smoke")
+    if args.no_arguments and previous and previous.get("selected") == [fixture]:
+        cases = [fixture]
+    elif args.no_arguments and not previous and not args.base_url and any(
             not (args.cache / sha).is_file() for case in cases for sha in assets.required(case)):
         print("No model mirror or complete cache. Running the bundled smoke test.", file=sys.stderr)
-        cases = [next(c for c in catalog if c["study"] == "smoke")]
+        cases = [fixture]
     report["build"] = build
     if args.list or args.plan:
         report.update(status="catalog" if args.list else "plan", cases=cases,
@@ -150,8 +154,7 @@ def execute(args, report):
                                             "vulkan_only", "timing_only", "skip_app", "allow_software", "expect_gpu")}
     config["asan_sha256"] = assets.digest(args.asan) if args.asan else None
     report.update(settings=config, selected=cases, results=[], total_cases=len(cases), stages_seconds={})
-    if args.resume and args.output.exists():
-        previous = json.loads(args.output.read_bytes())
+    if previous is not None:
         for field in ("schema", "build", "hardware", "settings", "selected"):
             if previous.get(field) != report[field]:
                 raise ValueError(f"Cannot resume: {field} changed. Use a new --output.")
@@ -159,12 +162,11 @@ def execute(args, report):
             if "error" in result:
                 continue
             case = result["case"]
-            if (case not in cases or any(r["case"] == case for r in report["results"])
-                    or set(result["measurements"]) != set(runner.routes(case, args))
-                    or not isinstance(result["different"], bool)
-                    or ("app" in case and "application" not in result)
-                    or ("photo_feed" in case and "photo_check" not in result)):
+            if case not in cases or any(r["case"] == case for r in report["results"]):
                 raise ValueError("Invalid benchmark checkpoint")
+            if not runner.complete(result, args):
+                print(f"Repeating incomplete pair: {case['model']} batch {case['batch']}", file=sys.stderr)
+                continue
             report["results"].append(result)
     report["resumed_cases"] = len(report["results"])
 
@@ -173,7 +175,6 @@ def execute(args, report):
         report["scratch_free_bytes"] = shutil.disk_usage(temp).free
         args.shaders = temp / "shaders"
         args.shaders.mkdir()
-        fixture = next(c for c in catalog if c["study"] == "smoke")
         probe = temp / "probe"
         start = time.monotonic()
         assets.stage(fixture, args.cache, probe, args.bundle / "linear.onnx")

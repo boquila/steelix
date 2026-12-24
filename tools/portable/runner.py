@@ -311,6 +311,67 @@ def summarize(trials, batch):
                 p95_ms=percentile(.95), p99_ms=percentile(.99))
 
 
+def settings(case, args):
+    trials, runs, warmup = DEFAULTS[case["study"]][:3]
+    return dict(trials=args.trials or trials, runs=args.runs or runs,
+                warmup=args.warmup or warmup, threads=args.threads)
+
+
+def ratios_for(measurements):
+    ratios = {}
+    for api in ("cpu", API.lower(), "d3d12"):
+        if "ort-" + api in measurements:
+            steelix = "steelix-cpu" if api == "cpu" else f"steelix-{API.lower()}"
+            ratios[f"{steelix}/ort-{api}"] = (measurements[steelix]["summary"]["inputs_per_second"] /
+                                              measurements["ort-" + api]["summary"]["inputs_per_second"])
+    if "ort-d3d12" in measurements:
+        ratios["steelix-vulkan/faster-ort-gpu"] = min(v for k, v in ratios.items() if k.startswith("steelix-vulkan"))
+    return ratios
+
+
+def complete(result, args):
+    """Only reuse entire pairs with the requested raw trials and separate passes."""
+    case = result["case"]
+    expected = settings(case, args)
+    sides = set(routes(case, args))
+    try:
+        data = result["measurements"]
+        if (set(data) != sides or result["settings"] != expected or type(result["different"]) is not bool
+                or not result["checks"]["ort-cpu"]["outputs"]):
+            return False
+        if "app" in case and not result.get("application"):
+            return False
+        if "photo_feed" in case and not result.get("photo_check", {}).get("checks"):
+            return False
+        for side, values in data.items():
+            check = result["checks"][side]
+            trials = values["timing"]
+            if not check["outputs"] or len(trials) != expected["trials"]:
+                return False
+            if side in ("ort-vulkan", "ort-metal", "ort-d3d12"):
+                webgpu_trace.validate(check, side)
+            for trial in trials:
+                if not valid_timing(trial, expected["runs"]) or any(
+                        trial.get(k) != check.get(k) for k in ("device", "execution_batch", "ort_build")):
+                    return False
+            if values["summary"] != summarize(trials, case["batch"]):
+                return False
+            if not args.timing_only:
+                memory_runs, alloc_runs = DEFAULTS[case["study"]][3:]
+                if not valid_timing(values["memory"], memory_runs) or not values["memory"]["memory"]:
+                    return False
+                counters = values["allocations"]["allocation_counters"]
+                if not valid_timing(values["allocations"], alloc_runs) or any(
+                        type(counters[k]) is not int or counters[k] < 0
+                        for k in ("allocations", "deallocations", "reallocations", "bytes_allocated")):
+                    return False
+                if args.asan and not heap_counts.counts(values["heap"]["allocation_counters"]["heap"], alloc_runs):
+                    return False
+        return result["throughput_ratios"] == ratios_for(data)
+    except (AttributeError, KeyError, TypeError, ValueError, ArithmeticError):
+        return False
+
+
 def measure(case, work, args, index, verify_only=False):
     sides = routes(case, args)
     policies = {s: {} for s in sides}
@@ -319,33 +380,24 @@ def measure(case, work, args, index, verify_only=False):
     if verify_only:
         return report
     defaults = DEFAULTS[case["study"]]
-    trials, runs, warmup = (arg or default for arg, default in
-                            zip((args.trials, args.runs, args.warmup), defaults[:3]))
-    report["settings"] = dict(trials=trials, runs=runs, warmup=warmup, threads=args.threads)
+    config = report["settings"] = settings(case, args)
     report["missing"] = []
     measurements = report["measurements"] = {s: {"timing": []} for s in sides}
 
     def sample(side, mode, n, shader=None):
-        count = (1 if mode == "timing" else 3) if shader else warmup
+        count = (1 if mode == "timing" else 3) if shader else config["warmup"]
         data = run(case, side, mode, n, count, work, args, policies[side], shader=shader)
         for field in ("device", "execution_batch", "ort_build"):
             if data.get(field) != report["checks"][side].get(field):
                 raise ValueError(f"{side}: {field} changed during measurement")
         return data
 
-    for trial in range(trials):
+    for trial in range(config["trials"]):
         for side in order(sides, index + trial):
-            measurements[side]["timing"].append(sample(side, "timing", runs))
+            measurements[side]["timing"].append(sample(side, "timing", config["runs"]))
     for side, data in measurements.items():
         data["summary"] = summarize(data["timing"], case["batch"])
-    ratios = report["throughput_ratios"] = {}
-    for api in ("cpu", API.lower(), "d3d12"):
-        if "ort-" + api in measurements:
-            steelix = "steelix-cpu" if api == "cpu" else f"steelix-{API.lower()}"
-            ratios[f"{steelix}/ort-{api}"] = (measurements[steelix]["summary"]["inputs_per_second"] /
-                                              measurements["ort-" + api]["summary"]["inputs_per_second"])
-    if "ort-d3d12" in sides:
-        ratios["steelix-vulkan/faster-ort-gpu"] = min(v for k, v in ratios.items() if k.startswith("steelix-vulkan"))
+    report["throughput_ratios"] = ratios_for(measurements)
     if args.timing_only:
         return report
 

@@ -5,9 +5,10 @@
 | Download | Run |
 | --- | --- |
 | `steelix-bench-windows-x64.zip` | Double-click `steelix-bench.exe` |
+| `steelix-bench-macos-arm64.zip` | On Apple Silicon, run `./steelix-bench` in Terminal from the extracted folder |
 | `steelix-bench-linux-x64.zip` | Run `./steelix-bench` in the extracted folder |
 
-**Your report is `steelix-bench.json`.** It includes hardware and paired CPU and Vulkan measurements. You need a working Vulkan driver for GPU tests. Linux builds target Ubuntu 24.04 x86-64. The temporary directory must allow execution.
+**Your report is `steelix-bench.json`.** It includes hardware and paired CPU and GPU measurements. GPU tests use Metal on Apple Silicon and Vulkan on Windows and Linux. Linux builds target Ubuntu 24.04 x86-64. The temporary directory must allow execution.
 
 With no arguments, a fresh machine runs the bundled **one-model smoke test** until a mirror is configured. With a mirror or a complete verified cache, it runs **110 Ultralytics models at batch 1**. A batch is the number of inputs in one request. To use your own mirror, run the following command in the extracted folder.
 
@@ -23,13 +24,14 @@ On Windows use `.\steelix-bench.exe` in PowerShell. Progress goes to standard er
 | --- | --- |
 | Check hardware and compare known outputs offline before renting more time | `--check` |
 | Run a complete tiny benchmark offline | `--study smoke -o smoke.json` |
-| Use CPU only on a host without working Vulkan | `--study smoke --backend cpu -o cpu.json` |
+| Use CPU only on a host without a supported GPU | `--study smoke --backend cpu -o cpu.json` |
 | Run the 110-model comparison at batch 1 | `--study ultralytics --batches 1` |
 | Run one named model at two sizes | `--study ultralytics --models yolo11n --batches 4 8` |
 | Run the full catalog | `--study all --batches all` |
 | Select several groups | `--study five hub --batches 1 4 8` |
 | Require a particular GPU name | `--expect-gpu "RTX 5080"` |
-| Measure only the two Vulkan paths | `--backend gpu --vulkan-only` |
+| Measure only the two Metal paths on Apple Silicon | `--backend gpu` |
+| Measure only the two Vulkan paths on Windows or Linux | `--backend gpu --vulkan-only` |
 | List exact model names, hashes and shapes | `--list` |
 | List required downloads without network access | `--study all --batches all --plan -o plan.json` |
 | Resume a partial run | Repeat the original command with `--resume` and the same output path |
@@ -48,9 +50,9 @@ On Windows use `.\steelix-bench.exe` in PowerShell. Progress goes to standard er
 
 ### Know what ran
 
-Every timed pair opens the same verified ONNX graph and inputs. **CPU pairs** compare Steelix CPU with ONNX Runtime CPU. **GPU pairs** compare Steelix WGPU (Vulkan) with ONNX Runtime WebGPU (Dawn Vulkan). `--backend both` is the default. Windows adds ONNX Runtime WebGPU (Dawn Direct3D 12) for `five`. Choose `--d3d12` to include that control everywhere or `--vulkan-only` to omit it.
+Every timed pair opens the same verified ONNX graph and inputs. **CPU pairs** compare Steelix CPU with ONNX Runtime CPU. **GPU pairs** compare Steelix WGPU with ONNX Runtime WebGPU (Dawn). On macOS both use [Metal](https://onnxruntime.ai/docs/execution-providers/WebGPU-ExecutionProvider.html), reported as `steelix-metal` and `ort-metal`. Both use Vulkan on Windows and Linux. `--backend both` is the default. Windows adds ONNX Runtime WebGPU (Dawn Direct3D 12) for `five`. Choose `--d3d12` to include that control everywhere or `--vulkan-only` to omit it.
 
-The offline check runs a known matrix multiplication through the selected paths before downloading models. GPU runs require matching adapter identities, Vulkan execution and an ONNX Runtime trace with actual WebGPU computation. Linux uses the Vulkan loader's device creation log. Ambiguous devices, CPU-only fallback and software Vulkan fail the check. `--allow-software` is for testing the pipeline on software Vulkan. It cannot predict GPU speed.
+The offline check runs a known matrix multiplication through the selected paths before downloading models. GPU runs require matching adapter identities, the requested graphics API and an ONNX Runtime trace with actual WebGPU computation. On macOS the worker checks the backend and device name on the live Dawn device. Linux uses the Vulkan loader's device creation log. Ambiguous devices, CPU-only fallback and software Vulkan fail the check. `--allow-software` is for testing the pipeline on software Vulkan. It cannot predict GPU speed.
 
 The JSON records CPU work left in a WebGPU graph under `checks.*.cpu_ops`. Check `execution_batch` before comparing larger batches. Some Hub graphs require ONNX Runtime to process one input at a time. Steelix must process the requested batch jointly. The trial order alternates within each pair and rotates across the Windows graphics paths.
 
@@ -66,14 +68,14 @@ Use `--trials`, `--warmup`, `--runs` and `--threads` to override counts. The def
 
 | Field | Meaning |
 | --- | --- |
-| `hardware` | OS and version, architecture, CPU name, physical and logical core counts, available CPUs, RAM bytes, display drivers and the Vulkan inventory. Each adapter includes its name, type, vendor and device IDs, API version, raw driver version and local memory heap size. Integrated GPUs can share system memory. |
+| `hardware` | OS and version, architecture, CPU name, physical and logical core counts, available CPUs, RAM bytes, display drivers and GPU inventory. Metal records the device name, unified memory status and recommended working set in bytes. Vulkan records the name, type, vendor and device IDs, API version, raw driver version and local memory heap size. |
 | `build`, `settings`, `selected` | Git revision, worker and library hashes, run options, graph hashes, input hashes, shapes and batch sizes |
-| `preflight`, `results[].adapter` | Known-answer checks and the matched measured Vulkan device |
+| `preflight`, `results[].adapter` | Known-answer checks and the GPU used for the comparison |
 | `results[].checks` | Output errors against the bundled ONNX Runtime CPU reference, device placement and linked ONNX Runtime build. The reference row compares to itself. Five and Hub also run an unoptimized ONNX Runtime CPU control, as do Ultralytics cases with differences. |
 | `results[].photo_check`, `application` | Extra four-photo detector checks on two Hub models at batch 4, and decoded Ultralytics predictions against the stock CPU application where supported |
 | `results[].measurements` | Each path's raw timings in ns, summaries in ms and inputs/s, separate memory and allocation passes, and Ultralytics cold-cache samples when writes were verified |
 | `results[].throughput_ratios` | Steelix inputs/s divided by the named ONNX Runtime baseline. Above 1 means Steelix was faster. Check output differences before interpreting speed. |
-| `results[].missing` | Unavailable counters. Linux samples process RAM every 5 ms and has no dedicated GPU memory counter. Windows heap counts require an optional matching local MSVC AddressSanitizer DLL via `--asan`. Rust allocation counts and runtime pool activity overlap. |
+| `results[].missing` | Unavailable counters. Linux and macOS sample process RAM every 5 ms and have no dedicated GPU memory counter. Metal has no isolated shader cache test. Windows heap counts require an optional matching local MSVC AddressSanitizer DLL via `--asan`. Rust allocation counts and runtime pool activity overlap. |
 | `stages_seconds`, `duration_seconds`, `invocation_seconds` | Preflight and download time, elapsed time per case, and time for this invocation after self-extraction |
 
 First-result latency includes load. Warm median, p95 and p99 exclude warm-up. Percentiles use nearest rank within a trial and the median across trials. Raw differences remain visible even for low detector scores. Standard floating-point tolerance is `0.0001 + 0.0001 × abs(reference)`. For EmbeddingGemma, the intermediate activations use the [vector tolerance](tools/benchmark_performance.py). The final embedding must also pass the elementwise check. Decision checks also cover detections at scores of 0.001 and above.
@@ -98,7 +100,7 @@ The program verifies SHA-256 on downloads and cached files. Interrupted transfer
 
 ## Build and verification
 
-[GitHub Actions](.github/workflows/steelix-bench.yml) builds the native release workers and separate instrumented versions, compiles Vulkan Dawn for Windows and packages one executable per OS. It tests the binaries in empty directories, exercises a local HTTP mirror, corrupt inputs, offline cache reuse, checkpoints and missing drivers, and runs both Vulkan paths through Linux software rendering. Only the two finished ZIPs appear in Actions. A branch commit marked `[publish-bench]` or a manual run publishes a tested prerelease with SHA-256 checksums in its notes. These builds are unsigned. The [source](tools/portable/) is maintained on this branch under the repository [license](LICENSE).
+[GitHub Actions](.github/workflows/steelix-bench.yml) builds the native release workers and separate instrumented versions, compiles Vulkan Dawn for Windows and packages one executable per OS. It tests the binaries in empty directories, exercises a local HTTP mirror, corrupt inputs, offline cache reuse, checkpoints and missing drivers, and runs both Vulkan paths through Linux software rendering. On Apple Silicon it checks the CPU build, runs the workspace tests and tests the packaged CPU pair. The Metal comparison runs when the host exposes a Metal device. A host without one must report a GPU error in JSON. Only the finished ZIPs appear in Actions for release builds. A branch commit marked `[publish-bench]` or a manual run publishes a tested prerelease with SHA-256 checksums in its notes. These builds have no publisher signature or Apple notarization. The [source](tools/portable/) is maintained on this branch under the repository [license](LICENSE).
 
 <details>
 <summary>Original Steelix runtime README</summary>
