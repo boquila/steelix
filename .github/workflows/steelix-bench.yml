@@ -1,0 +1,54 @@
+name: steelix-bench
+
+on:
+  push:
+    branches: [steelix-bench]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  native:
+    name: Build ${{ matrix.part }} on ${{ matrix.os }}
+    if: github.ref == 'refs/heads/steelix-bench'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2025, ubuntu-24.04]
+        part: [runners, applications]
+        include:
+          - os: windows-2025
+            part: dawn
+    env:
+      RUSTUP_TOOLCHAIN: '1.100.0'
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.12'
+      - id: cache
+        uses: actions/cache@v4
+        with:
+          path: target/portable/${{ matrix.part }}
+          key: bench-v1-${{ matrix.os }}-${{ matrix.part }}-${{ hashFiles('tools/portable/native.py', 'tools/ultralytics/dawn.py', 'tools/ultralytics/verify*', 'tools/ultralytics/prepare.py', 'tools/ultralytics/steelix.patch', 'tools/ultralytics/Cargo.toml.in', 'src/**/*.rs', 'Cargo.*', 'tools/benchmark/**', 'tools/benchmark_performance.py', 'tools/heap_counts.py') }}
+      - if: steps.cache.outputs.cache-hit != 'true'
+        run: python -m pip install numpy jinja2 ninja
+      - if: steps.cache.outputs.cache-hit != 'true' && matrix.part != 'dawn'
+        run: rustup toolchain install 1.100.0 --profile minimal --no-self-update
+      - if: steps.cache.outputs.cache-hit != 'true' && matrix.part != 'dawn'
+        run: python tools/portable/native.py ${{ matrix.part }}
+      - if: steps.cache.outputs.cache-hit != 'true' && matrix.part == 'dawn'
+        shell: cmd
+        run: |
+          call "%ProgramFiles%\Microsoft Visual Studio\2022\Enterprise\Common7\Tools\VsDevCmd.bat" -arch=x64 -host_arch=x64
+          python tools/portable/native.py dawn
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: ${{ matrix.os }}-${{ matrix.part }}
+          path: target/portable/${{ matrix.part }}
+          if-no-files-found: error
+          retention-days: 3

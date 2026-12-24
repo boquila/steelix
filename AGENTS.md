@@ -14,13 +14,10 @@ Use **Steelix** as the short name and **Steelix runtime** as the full name.
 
 ## Development workflow
 
-- **Every change to `main` must enter through a squash-merged pull request.** Never push directly to `main`, create a merge commit, or use rebase-and-merge. This also applies to docs, CI, and small fixes.
-- Start work on a dedicated branch from the latest `main`. Keep unrelated work on separate branches.
-- When the change is complete and tested, open a pull request targeting `main`.
+- **`steelix-bench` is a standalone distribution branch.** Commit and push its changes here. Never open a PR into `main` or merge this branch into `main`.
+- Build and test the single-file benchmark through the branch's GitHub Actions workflow. Keep its artifacts separate from normal Steelix releases.
 - Split independent chart and benchmark verification tasks across agents. Run hardware benchmarks serially so they do not compete for resources.
-- Prefer independent reviews by multiple subagents before merging. Have each reviewer examine the PR separately, then address any confirmed issues.
-- Wait for all required CI checks on the latest PR commit to pass before merging. Report relevant local checks in the PR.
-- Once the PR is ready, squash and merge it into `main`.
+- Check the workflow on the latest commit before distributing a binary.
 
 ## Performance comparisons
 
