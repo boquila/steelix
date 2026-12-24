@@ -36,7 +36,9 @@ def runtime():
     candidates = subprocess.check_output(
         [finder, "-utf8", "-products", "*", "-find", pattern], encoding="utf-8-sig"
     )
-    for dll in map(Path, candidates.splitlines()):
+    # vswhere also returns older side-by-side toolsets. Their /LIBPATH can
+    # shadow the C++ standard library required by the pinned ORT build.
+    for dll in sorted(map(Path, candidates.splitlines()), key=lambda p: p.parents[3].name, reverse=True):
         lib = library_dir(dll)
         if dll.is_file() and (lib / dll.with_suffix(".lib").name).is_file():
             return dll

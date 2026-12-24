@@ -48,7 +48,14 @@ def sources(root):
     run("git", "-C", src, "init", "-q")
     # Other ORT patches target the DirectX and Emscripten builds.
     path = root / "dawn_binskim.patch"
-    fetch(path, f"https://raw.githubusercontent.com/microsoft/onnxruntime/{REVISION}/cmake/patches/dawn/{path.name}")
+    try:
+        fetch(path, f"https://raw.githubusercontent.com/microsoft/onnxruntime/{REVISION}/cmake/patches/dawn/{path.name}")
+    except sp.CalledProcessError:
+        run("curl.exe", "--retry", "3", "-fsSL", "-H", "Accept: application/vnd.github.raw+json",
+            f"https://api.github.com/repos/microsoft/onnxruntime/contents/cmake/patches/dawn/{path.name}?ref={REVISION}",
+            "-o", path)
+    if hashlib.sha256(path.read_bytes()).hexdigest() != "e9904ba1dfcfc090774a4d266cdb11d2c2f8f9cb436e900faa39a0b5cdf239a2":
+        raise ValueError("Unexpected Dawn patch")
     run("git", "-C", src, "apply", "--ignore-space-change", path)
     deps = (src / "DEPS").read_text(encoding="utf-8")
     for lib in ("abseil-cpp", "spirv-headers", "spirv-tools", "vulkan-headers", "vulkan-utility-libraries"):
@@ -79,5 +86,5 @@ if __name__ == "__main__":
     build = root / "build"
     run("cmake", "-S", root / "source", "-B", build, "-G", "Ninja",
         f"-DPython3_EXECUTABLE={sys.executable}", *("-D" + s for s in OPTIONS.split()))
-    run("cmake", "--build", build, "--parallel", "12", "--target", "webgpu_dawn")
+    run("cmake", "--build", build, "--parallel", "5", "--target", "webgpu_dawn")
     print(build / "webgpu_dawn.dll")
