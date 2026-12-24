@@ -1,6 +1,6 @@
 {
   "baseline": "134dc4080416f47c1800ceb4fb834d7cb802390c",
-  "candidate": "e605b49f1589603b137cab61aa1fb8b2b7dd3bbb",
+  "candidate": "e916a721736480a8e48ed93487e2dfb12fba196b",
   "models": [
     "yolov11n"
   ],
