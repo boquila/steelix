@@ -25,7 +25,7 @@ The new CPU path uses NEON, Arm instructions that calculate several values at on
 
 The [final revision](https://github.com/boquila/steelix/commit/254792063dad0faf7c68bd42dc92fd53474f768f) also checks several filter weights at once during loading. In its [startup run](https://github.com/boquila/steelix/actions/runs/51690734998), median batch 8 load time was 1.21 ms higher than before NEON. Peak RAM rose by 0.10 MiB at batch 4 and 0.17 MiB at batch 8. The first batch finished sooner at all three sizes. On the single timed call after startup, ONNX Runtime won batch 4 in the first repeat and batch 1 in the final startup run.
 
-[Trial CSV](apple-cpu.csv) · [Raw JSON](apple-cpu.json) · [Mac run](https://github.com/boquila/steelix/actions/runs/51688502146) · [Test code and settings](https://github.com/boquila/steelix/tree/1c6c5f0eb153cc75192d4e8278a75a97d8ee1b64/tools/mac)
+[Trial CSV](apple-cpu.csv) · [Raw JSON](apple-cpu.json) · [Full study](https://github.com/boquila/steelix/actions/runs/51688502146) · [Full study settings](https://github.com/boquila/steelix/tree/1c6c5f0eb153cc75192d4e8278a75a97d8ee1b64/tools/mac) · [Final batch 1 settings](https://github.com/boquila/steelix/tree/454ff59b7f5b263e1d6789ed0ab5b68d498b032c/tools/mac)
 
 <details>
 <summary>How the comparison works</summary>
