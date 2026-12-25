@@ -1,10 +1,11 @@
 {
   "baseline": "134dc4080416f47c1800ceb4fb834d7cb802390c",
-  "candidate": "e916a721736480a8e48ed93487e2dfb12fba196b",
+  "candidate": "254792063dad0faf7c68bd42dc92fd53474f768f",
   "models": [
     "yolov11n"
   ],
   "batches": [
+    1,
     4,
     8
   ],
