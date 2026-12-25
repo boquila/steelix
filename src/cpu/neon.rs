@@ -27,8 +27,11 @@ pub(super) fn select(plan: &Plan, kernels: &mut [Kernel]) {
             else {
                 continue;
             };
-            if b.iter().any(|v| v.to_bits() == (-0.0f32).to_bits())
-                || w.iter().any(|v| !v.is_finite())
+            // After clearing the sign bit, every NaN and infinity sorts
+            // above all finite magnitudes. Integer max vectorizes on Arm.
+            let largest = w.iter().map(|v| v.abs().to_bits()).fold(0, u32::max);
+            if largest >= f32::INFINITY.to_bits()
+                || b.iter().any(|v| v.to_bits() == (-0.0f32).to_bits())
             {
                 continue;
             }
