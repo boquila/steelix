@@ -5,13 +5,10 @@
     "yolov11n"
   ],
   "batches": [
-    1,
-    4,
-    8
+    1
   ],
   "threads": 2,
-  "trials": 6,
-  "runs": 1,
-  "full": false,
-  "startup": true
+  "trials": 3,
+  "runs": 5,
+  "full": false
 }
