@@ -173,11 +173,13 @@ fn padding_skips_unknown_or_exceptional_weights() {
     };
     plan.slots[2].initial = Some(vec![0.; 8]);
     assert!(!selected(&plan));
-    let mut weights = vec![1.; 72];
-    weights[0] = f32::INFINITY;
-    plan.slots[1].initial = Some(weights);
-    assert!(!selected(&plan));
-    plan.slots[1].initial = Some(vec![1.; 72]);
+    for (i, v) in [(0, f32::INFINITY), (33, f32::NEG_INFINITY), (71, -f32::NAN)] {
+        let mut weights = vec![1.; 72];
+        weights[i] = v;
+        plan.slots[1].initial = Some(weights);
+        assert!(!selected(&plan));
+    }
+    plan.slots[1].initial = Some(vec![-f32::MAX; 72]);
     assert!(selected(&plan));
     plan.slots[2].initial = Some(vec![-0.; 8]);
     assert!(!selected(&plan));

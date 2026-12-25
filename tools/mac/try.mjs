@@ -43,7 +43,7 @@ plan.candidate = resolve(candidate);
 plan.previous = previous ? resolve(previous) : undefined;
 plan.full = full;
 plan.startup = startup || undefined;
-plan.batches = full ? [1,4,8] : startup ? [4,8] : [1];
+plan.batches = full || startup ? [1,4,8] : [1];
 plan.trials = (previous ? 4 : 3) * (startup ? 2 : 1);
 plan.runs = startup ? 1 : 5;
 writeFileSync(path,JSON.stringify(plan,null,2)+'\n');
