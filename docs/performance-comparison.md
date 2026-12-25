@@ -12,7 +12,7 @@ Both WebGPU paths use [Dawn](../tools/ultralytics/README.md#match-the-graphics-a
 
 ![Inputs per second, trial ranges and percentage change from ONNX Runtime](assets/performance-overview.png)
 
-[Startup](#model-load-times) · [Latency](#warm-latency) · [Batching](#batching) · [Memory](#memory) · [All metrics](#all-metrics) · [ONNX case study](hub.md) · [Ultralytics](ultralytics.md)
+[Startup](#model-load-times) · [Latency](#warm-latency) · [Batching](#batching) · [Memory](#memory) · [All metrics](#all-metrics) · [ONNX case study](hub.md) · [Ultralytics](ultralytics.md) · [Apple Silicon CPU](apple-cpu.md)
 
 ## Model load times
 

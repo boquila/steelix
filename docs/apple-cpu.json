@@ -1,0 +1,986 @@
+{
+  "51688502146": {
+    "config": {
+      "baseline": "134dc4080416f47c1800ceb4fb834d7cb802390c",
+      "candidate": "e916a721736480a8e48ed93487e2dfb12fba196b",
+      "models": [
+        "yolov11n"
+      ],
+      "batches": [1,4,8],
+      "threads": 2,
+      "trials": 3,
+      "runs": 5,
+      "full": true
+    },
+    "hardware": {
+      "cpu": "Apple M1 (Virtual)",
+      "arch": "arm64",
+      "cores": 3,
+      "ram": 7516192768,
+      "os": "Darwin Kernel Version 24.6.0: Sun Oct 11 23:44:11 PDT 2026; root:xnu-11417.140.69.713.47~2/RELEASE_ARM64_VMAPPLE"
+    },
+    "cases": [
+      {
+        "model": "yolov11n",
+        "batch": 1,
+        "shape": [1,3,640,640],
+        "graph": "1e72e561b9ed8c6f10586a78dd67d2415dc17121670d1fd91b1077650353b79b",
+        "input": "89822a5d4bef612b66d4ab3100dc2b24e8f41be615682608c8c0d4a29ac47228",
+        "trials": {
+          "baseline": [
+            {"allocation_counters":null,"device":"CPU","elapsed_ns":2081920750,"latency_ns":[408527416,418453292,425567541,408318334,421052958],"load_first_ns":395026667,"load_ns":10026334,"memory":null},
+            {"allocation_counters":null,"device":"CPU","elapsed_ns":5828448959,"latency_ns":[1056329250,1190862500,1094102833,1294246333,1192903666],"load_first_ns":1179396250,"load_ns":15507875,"memory":null},
+            {"allocation_counters":null,"device":"CPU","elapsed_ns":2894153125,"latency_ns":[629546417,479393792,738258584,515455500,531497584],"load_first_ns":973297666,"load_ns":14830291,"memory":null}
+          ],
+          "candidate": [
+            {"allocation_counters":null,"device":"CPU","elapsed_ns":527367458,"latency_ns":[107462291,106284000,107146333,103840125,102633333],"load_first_ns":104944750,"load_ns":10926375,"memory":null},
+            {"allocation_counters":null,"device":"CPU","elapsed_ns":510913209,"latency_ns":[113805792,130682084,90631000,85281709,90510791],"load_first_ns":347940667,"load_ns":25189167,"memory":null},
+            {"allocation_counters":null,"device":"CPU","elapsed_ns":1038837625,"latency_ns":[296082125,186052834,203524417,227588875,125588000],"load_first_ns":124730583,"load_ns":7177458,"memory":null}
+          ],
+          "ort-bench": [
+            {"allocation_counters":null,"device":"CPU","elapsed_ns":634337042,"latency_ns":[122604250,144313541,120750209,115883000,130785666],"load_first_ns":577501750,"load_ns":362513917,"memory":null},
+            {"allocation_counters":null,"device":"CPU","elapsed_ns":673638292,"latency_ns":[137494209,128562833,138937250,148459750,120183250],"load_first_ns":367245250,"load_ns":237982875,"memory":null},
+            {"allocation_counters":null,"device":"CPU","elapsed_ns":763920458,"latency_ns":[140263250,137306042,125975292,140670000,219705292],"load_first_ns":512347750,"load_ns":357682958,"memory":null}
+          ]
+        },
+        "checks": {
+          "baseline": [
+            {
+              "name": "output0",
+              "shape": [1,84,8400],
+              "outside": 0,
+              "max_abs": 0.002838134765625
+            }
+          ],
+          "candidate": [
+            {
+              "name": "output0",
+              "shape": [1,84,8400],
+              "outside": 0,
+              "max_abs": 0.0035400390625
+            }
+          ]
+        },
+        "summary": {
+          "baseline": {
+            "inputs_s": 1.7276210981407558,
+            "load_ms": 14.830291,
+            "first_ms": 973.297666,
+            "warm_ms": 531.497584,
+            "p95_ms": 738.258584,
+            "p99_ms": 738.258584,
+            "peak_rss_bytes": 46039040,
+            "allocations": {
+              "allocations": 0,
+              "bytes_allocated": 0,
+              "deallocations": 0,
+              "native_after": null,
+              "native_before": null,
+              "reallocations": 0
+            }
+          },
+          "candidate": {
+            "inputs_s": 9.481055237958957,
+            "load_ms": 10.926375,
+            "first_ms": 124.730583,
+            "warm_ms": 106.284,
+            "p95_ms": 130.682084,
+            "p99_ms": 130.682084,
+            "peak_rss_bytes": 41123840,
+            "allocations": {
+              "allocations": 0,
+              "bytes_allocated": 0,
+              "deallocations": 0,
+              "native_after": null,
+              "native_before": null,
+              "reallocations": 0
+            }
+          },
+          "ort-bench": {
+            "inputs_s": 7.422380911802443,
+            "load_ms": 357.682958,
+            "first_ms": 512.34775,
+            "warm_ms": 137.494209,
+            "p95_ms": 148.45975,
+            "p99_ms": 148.45975,
+            "peak_rss_bytes": 226082816,
+            "allocations": {
+              "allocations": 30,
+              "bytes_allocated": 5040,
+              "deallocations": 30,
+              "native_after": {
+                "cpu": {
+                  "InUse": "0",
+                  "Limit": "-1",
+                  "MaxAllocSize": "16777216",
+                  "MaxInUse": "20971520",
+                  "NumAllocs": "43",
+                  "NumArenaExtensions": "5",
+                  "NumArenaShrinkages": "0",
+                  "NumReserves": "0",
+                  "RequestedInUse": "0",
+                  "TotalAllocated": "32505856"
+                },
+                "webgpu": null
+              },
+              "native_before": {
+                "cpu": {
+                  "InUse": "0",
+                  "Limit": "-1",
+                  "MaxAllocSize": "16777216",
+                  "MaxInUse": "20971520",
+                  "NumAllocs": "23",
+                  "NumArenaExtensions": "5",
+                  "NumArenaShrinkages": "0",
+                  "NumReserves": "0",
+                  "RequestedInUse": "0",
+                  "TotalAllocated": "32505856"
+                },
+                "webgpu": null
+              },
+              "reallocations": 0
+            }
+          }
+        }
+      },
+      {
+        "model": "yolov11n",
+        "batch": 4,
+        "shape": [4,3,640,640],
+        "graph": "1e72e561b9ed8c6f10586a78dd67d2415dc17121670d1fd91b1077650353b79b",
+        "input": "2b3ef67096b2f890585f88ec2152810c4808e402b8fd299f2fa85aaeea30c519",
+        "trials": {
+          "baseline": [
+            {"allocation_counters":null,"device":"CPU","elapsed_ns":8978988125,"latency_ns":[1652952667,1954967875,1863525125,1820060167,1687481667],"load_first_ns":1730216708,"load_ns":12250333,"memory":null},
+            {"allocation_counters":null,"device":"CPU","elapsed_ns":8539182792,"latency_ns":[1574874125,1686725875,1740089250,1668471042,1869021375],"load_first_ns":1850035917,"load_ns":22878917,"memory":null},
+            {"allocation_counters":null,"device":"CPU","elapsed_ns":8271150833,"latency_ns":[1613581417,1708092833,1672758916,1618623917,1658092959],"load_first_ns":1958372042,"load_ns":21775250,"memory":null}
+          ],
+          "candidate": [
+            {"allocation_counters":null,"device":"CPU","elapsed_ns":1852652583,"latency_ns":[381714792,354124583,313680333,395711625,407419166],"load_first_ns":385564708,"load_ns":15607083,"memory":null},
+            {"allocation_counters":null,"device":"CPU","elapsed_ns":1791046792,"latency_ns":[377309583,389868083,378009750,329979708,315878292],"load_first_ns":459232375,"load_ns":10010042,"memory":null},
+            {"allocation_counters":null,"device":"CPU","elapsed_ns":1643603542,"latency_ns":[326473875,355882458,317096209,321322708,322827208],"load_first_ns":377936084,"load_ns":24049750,"memory":null}
+          ],
+          "ort-bench": [
+            {"allocation_counters":null,"device":"CPU","elapsed_ns":2633920000,"latency_ns":[540996958,502678375,484936291,536578083,568729916],"load_first_ns":897963166,"load_ns":364002541,"memory":null},
+            {"allocation_counters":null,"device":"CPU","elapsed_ns":3011290083,"latency_ns":[563902583,657338666,609102500,600433166,580512625],"load_first_ns":716600167,"load_ns":205411917,"memory":null},
+            {"allocation_counters":null,"device":"CPU","elapsed_ns":2869201000,"latency_ns":[561063625,552751542,513862542,617876167,623646541],"load_first_ns":1168353208,"load_ns":365838500,"memory":null}
+          ]
+        },
+        "checks": {
+          "baseline": [
+            {
+              "name": "output0",
+              "shape": [4,84,8400],
+              "outside": 0,
+              "max_abs": 0.006591796875
+            }
+          ],
+          "candidate": [
+            {
+              "name": "output0",
+              "shape": [4,84,8400],
+              "outside": 0,
+              "max_abs": 0.004425048828125
+            }
+          ]
+        },
+        "summary": {
+          "baseline": {
+            "inputs_s": 2.3421444987378837,
+            "load_ms": 21.77525,
+            "first_ms": 1850.035917,
+            "warm_ms": 1686.725875,
+            "p95_ms": 1869.021375,
+            "p99_ms": 1869.021375,
+            "peak_rss_bytes": 105299968,
+            "allocations": {
+              "allocations": 0,
+              "bytes_allocated": 0,
+              "deallocations": 0,
+              "native_after": null,
+              "native_before": null,
+              "reallocations": 0
+            }
+          },
+          "candidate": {
+            "inputs_s": 11.166654098225257,
+            "load_ms": 15.607083,
+            "first_ms": 385.564708,
+            "warm_ms": 377.309583,
+            "p95_ms": 389.868083,
+            "p99_ms": 389.868083,
+            "peak_rss_bytes": 107757568,
+            "allocations": {
+              "allocations": 0,
+              "bytes_allocated": 0,
+              "deallocations": 0,
+              "native_after": null,
+              "native_before": null,
+              "reallocations": 0
+            }
+          },
+          "ort-bench": {
+            "inputs_s": 6.970581705499196,
+            "load_ms": 364.002541,
+            "first_ms": 897.963166,
+            "warm_ms": 561.063625,
+            "p95_ms": 623.646541,
+            "p99_ms": 623.646541,
+            "peak_rss_bytes": 254787584,
+            "allocations": {
+              "allocations": 120,
+              "bytes_allocated": 20160,
+              "deallocations": 120,
+              "native_after": {
+                "cpu": {
+                  "InUse": "0",
+                  "Limit": "-1",
+                  "MaxAllocSize": "16777216",
+                  "MaxInUse": "20971520",
+                  "NumAllocs": "115",
+                  "NumArenaExtensions": "5",
+                  "NumArenaShrinkages": "0",
+                  "NumReserves": "0",
+                  "RequestedInUse": "0",
+                  "TotalAllocated": "32505856"
+                },
+                "webgpu": null
+              },
+              "native_before": {
+                "cpu": {
+                  "InUse": "0",
+                  "Limit": "-1",
+                  "MaxAllocSize": "16777216",
+                  "MaxInUse": "20971520",
+                  "NumAllocs": "35",
+                  "NumArenaExtensions": "5",
+                  "NumArenaShrinkages": "0",
+                  "NumReserves": "0",
+                  "RequestedInUse": "0",
+                  "TotalAllocated": "32505856"
+                },
+                "webgpu": null
+              },
+              "reallocations": 0
+            }
+          }
+        }
+      },
+      {
+        "model": "yolov11n",
+        "batch": 8,
+        "shape": [8,3,640,640],
+        "graph": "1e72e561b9ed8c6f10586a78dd67d2415dc17121670d1fd91b1077650353b79b",
+        "input": "d1e63272ec186e17f4d8ce297c5bbad71be79b147fdc4ef4028e9917d40ecf20",
+        "trials": {
+          "baseline": [
+            {"allocation_counters":null,"device":"CPU","elapsed_ns":15848646916,"latency_ns":[3210773875,3270713292,2763981917,3186948292,3416228625],"load_first_ns":3800306542,"load_ns":19428084,"memory":null},
+            {"allocation_counters":null,"device":"CPU","elapsed_ns":13100584583,"latency_ns":[2321898084,2500051250,2402649625,2649146959,3226837792],"load_first_ns":2335778125,"load_ns":10939458,"memory":null},
+            {"allocation_counters":null,"device":"CPU","elapsed_ns":16287050500,"latency_ns":[3171819708,3104038000,3344320291,3525194208,3141677416],"load_first_ns":3074537875,"load_ns":11093583,"memory":null}
+          ],
+          "candidate": [
+            {"allocation_counters":null,"device":"CPU","elapsed_ns":3441230708,"latency_ns":[686579083,667927667,651901167,659713250,775108167],"load_first_ns":901822500,"load_ns":32659542,"memory":null},
+            {"allocation_counters":null,"device":"CPU","elapsed_ns":2867232584,"latency_ns":[507654167,537274042,573163292,581848667,667291000],"load_first_ns":739453792,"load_ns":9782667,"memory":null},
+            {"allocation_counters":null,"device":"CPU","elapsed_ns":2680570500,"latency_ns":[611129417,513099834,531059417,488390167,536890500],"load_first_ns":649650875,"load_ns":24354709,"memory":null}
+          ],
+          "ort-bench": [
+            {"allocation_counters":null,"device":"CPU","elapsed_ns":4898562958,"latency_ns":[886369416,975699666,1121522708,897654791,1017315833],"load_first_ns":1011645375,"load_ns":275997250,"memory":null},
+            {"allocation_counters":null,"device":"CPU","elapsed_ns":4149487667,"latency_ns":[826868791,776627292,916084500,861421541,768485083],"load_first_ns":1118919459,"load_ns":227722667,"memory":null},
+            {"allocation_counters":null,"device":"CPU","elapsed_ns":4900316875,"latency_ns":[1054919458,1017905750,994175458,910066750,923249042],"load_first_ns":1175103334,"load_ns":212723792,"memory":null}
+          ]
+        },
+        "checks": {
+          "baseline": [
+            {
+              "name": "output0",
+              "shape": [8,84,8400],
+              "outside": 0,
+              "max_abs": 0.006591796875
+            }
+          ],
+          "candidate": [
+            {
+              "name": "output0",
+              "shape": [8,84,8400],
+              "outside": 0,
+              "max_abs": 0.004425048828125
+            }
+          ]
+        },
+        "summary": {
+          "baseline": {
+            "inputs_s": 2.5238747643256536,
+            "load_ms": 11.093583,
+            "first_ms": 3074.537875,
+            "warm_ms": 3171.819708,
+            "p95_ms": 3416.228625,
+            "p99_ms": 3416.228625,
+            "peak_rss_bytes": 189038592,
+            "allocations": {
+              "allocations": 0,
+              "bytes_allocated": 0,
+              "deallocations": 0,
+              "native_after": null,
+              "native_before": null,
+              "reallocations": 0
+            }
+          },
+          "candidate": {
+            "inputs_s": 13.95073431545517,
+            "load_ms": 24.354709,
+            "first_ms": 739.453792,
+            "warm_ms": 573.163292,
+            "p95_ms": 667.291,
+            "p99_ms": 667.291,
+            "peak_rss_bytes": 196706304,
+            "allocations": {
+              "allocations": 0,
+              "bytes_allocated": 0,
+              "deallocations": 0,
+              "native_after": null,
+              "native_before": null,
+              "reallocations": 0
+            }
+          },
+          "ort-bench": {
+            "inputs_s": 8.165660080917144,
+            "load_ms": 227.722667,
+            "first_ms": 1118.919459,
+            "warm_ms": 975.699666,
+            "p95_ms": 1054.919458,
+            "p99_ms": 1054.919458,
+            "peak_rss_bytes": 307609600,
+            "allocations": {
+              "allocations": 240,
+              "bytes_allocated": 40320,
+              "deallocations": 240,
+              "native_after": {
+                "cpu": {
+                  "InUse": "0",
+                  "Limit": "-1",
+                  "MaxAllocSize": "16777216",
+                  "MaxInUse": "20971520",
+                  "NumAllocs": "211",
+                  "NumArenaExtensions": "5",
+                  "NumArenaShrinkages": "0",
+                  "NumReserves": "0",
+                  "RequestedInUse": "0",
+                  "TotalAllocated": "32505856"
+                },
+                "webgpu": null
+              },
+              "native_before": {
+                "cpu": {
+                  "InUse": "0",
+                  "Limit": "-1",
+                  "MaxAllocSize": "16777216",
+                  "MaxInUse": "20971520",
+                  "NumAllocs": "51",
+                  "NumArenaExtensions": "5",
+                  "NumArenaShrinkages": "0",
+                  "NumReserves": "0",
+                  "RequestedInUse": "0",
+                  "TotalAllocated": "32505856"
+                },
+                "webgpu": null
+              },
+              "reallocations": 0
+            }
+          }
+        }
+      }
+    ],
+    "workers": {
+      "baseline": "78b30ee6fcd1f7643fe845470c883810f2b4adb085a9b5f33ce46b9e02eba5dd",
+      "candidate": "0174785330521fa4b7de2a7b6ae8346e26e455af53fae2cedbd39373259760d8",
+      "ort-bench": "ca568f51024a91d70597478f14af742178ede5cf36ed8953b9bddfb332e32763"
+    },
+    "ort": "ORT Build Info: git-branch=rel-1.31.0, git-commit-id=402979a, fp8-kv-cache=1, build type=Release",
+    "status": "complete"
+  },
+  "51689757103": {
+    "config": {
+      "baseline": "134dc4080416f47c1800ceb4fb834d7cb802390c",
+      "candidate": "e916a721736480a8e48ed93487e2dfb12fba196b",
+      "models": [
+        "yolov11n"
+      ],
+      "batches": [4,8],
+      "threads": 2,
+      "trials": 6,
+      "runs": 1,
+      "full": false,
+      "startup": true
+    },
+    "hardware": {
+      "cpu": "Apple M1 (Virtual)",
+      "arch": "arm64",
+      "cores": 3,
+      "ram": 7516192768,
+      "os": "Darwin Kernel Version 24.6.0: Sun Oct 11 23:44:11 PDT 2026; root:xnu-11417.140.69.713.47~2/RELEASE_ARM64_VMAPPLE"
+    },
+    "cases": [
+      {
+        "model": "yolov11n",
+        "batch": 4,
+        "shape": [4,3,640,640],
+        "graph": "1e72e561b9ed8c6f10586a78dd67d2415dc17121670d1fd91b1077650353b79b",
+        "input": "2b3ef67096b2f890585f88ec2152810c4808e402b8fd299f2fa85aaeea30c519",
+        "trials": {
+          "baseline": [
+            {"allocation_counters":null,"device":"CPU","elapsed_ns":1320098542,"latency_ns":[1320098333],"load_first_ns":1946875000,"load_ns":12337125,"memory":null},
+            {"allocation_counters":null,"device":"CPU","elapsed_ns":1505815916,"latency_ns":[1505815666],"load_first_ns":1577787667,"load_ns":10356833,"memory":null},
+            {"allocation_counters":null,"device":"CPU","elapsed_ns":1574550625,"latency_ns":[1574550500],"load_first_ns":1729060500,"load_ns":13007625,"memory":null},
+            {"allocation_counters":null,"device":"CPU","elapsed_ns":1485513292,"latency_ns":[1485512834],"load_first_ns":1887156959,"load_ns":6865250,"memory":null},
+            {"allocation_counters":null,"device":"CPU","elapsed_ns":1573990000,"latency_ns":[1573989667],"load_first_ns":1424323500,"load_ns":6854500,"memory":null},
+            {"allocation_counters":null,"device":"CPU","elapsed_ns":1454929458,"latency_ns":[1454929250],"load_first_ns":1608100125,"load_ns":6082291,"memory":null}
+          ],
+          "candidate": [
+            {"allocation_counters":null,"device":"CPU","elapsed_ns":744134250,"latency_ns":[744134000],"load_first_ns":356138500,"load_ns":7789542,"memory":null},
+            {"allocation_counters":null,"device":"CPU","elapsed_ns":340952625,"latency_ns":[340952459],"load_first_ns":667030292,"load_ns":10448833,"memory":null},
+            {"allocation_counters":null,"device":"CPU","elapsed_ns":320449500,"latency_ns":[320449250],"load_first_ns":368505208,"load_ns":8594708,"memory":null},
+            {"allocation_counters":null,"device":"CPU","elapsed_ns":906756208,"latency_ns":[906756041],"load_first_ns":605299709,"load_ns":10083167,"memory":null},
+            {"allocation_counters":null,"device":"CPU","elapsed_ns":537380834,"latency_ns":[537380583],"load_first_ns":625387208,"load_ns":18313375,"memory":null},
+            {"allocation_counters":null,"device":"CPU","elapsed_ns":451410375,"latency_ns":[451410084],"load_first_ns":232554667,"load_ns":5626292,"memory":null}
+          ],
+          "ort-bench": [
+            {"allocation_counters":null,"device":"CPU","elapsed_ns":450044125,"latency_ns":[450043833],"load_first_ns":738153000,"load_ns":244142458,"memory":null},
+            {"allocation_counters":null,"device":"CPU","elapsed_ns":515716959,"latency_ns":[515716708],"load_first_ns":746303542,"load_ns":205180792,"memory":null},
+            {"allocation_counters":null,"device":"CPU","elapsed_ns":420798875,"latency_ns":[420798833],"load_first_ns":765995458,"load_ns":235311208,"memory":null},
+            {"allocation_counters":null,"device":"CPU","elapsed_ns":577873500,"latency_ns":[577873417],"load_first_ns":815154125,"load_ns":258623000,"memory":null},
+            {"allocation_counters":null,"device":"CPU","elapsed_ns":492740833,"latency_ns":[492740708],"load_first_ns":553509917,"load_ns":200756834,"memory":null},
+            {"allocation_counters":null,"device":"CPU","elapsed_ns":332203500,"latency_ns":[332203416],"load_first_ns":451294042,"load_ns":142820875,"memory":null}
+          ]
+        },
+        "checks": {
+          "baseline": [
+            {
+              "name": "output0",
+              "shape": [4,84,8400],
+              "outside": 0,
+              "max_abs": 0.006591796875
+            }
+          ],
+          "candidate": [
+            {
+              "name": "output0",
+              "shape": [4,84,8400],
+              "outside": 0,
+              "max_abs": 0.004425048828125
+            }
+          ]
+        },
+        "summary": {
+          "baseline": {
+            "inputs_s": 2.6745195813593154,
+            "load_ms": 8.611041499999999,
+            "first_ms": 1668.5803125,
+            "warm_ms": 1495.66425,
+            "p95_ms": 1495.66425,
+            "p99_ms": 1495.66425,
+            "peak_rss_bytes": 105283584
+          },
+          "candidate": {
+            "inputs_s": 8.152313697493609,
+            "load_ms": 9.3389375,
+            "first_ms": 486.90245849999997,
+            "warm_ms": 494.3953335,
+            "p95_ms": 494.3953335,
+            "p99_ms": 494.3953335,
+            "peak_rss_bytes": 105439232
+          },
+          "ort-bench": {
+            "inputs_s": 8.502937569942107,
+            "load_ms": 220.24599999999998,
+            "first_ms": 742.228271,
+            "warm_ms": 471.3922705,
+            "p95_ms": 471.3922705,
+            "p99_ms": 471.3922705,
+            "peak_rss_bytes": 239673344
+          }
+        },
+        "peak_rss_bytes": {
+          "baseline": [105283584,105414656,105332736,105283584,104235008,105267200],
+          "candidate": [105431040,105463808,111476736,105365504,105447424,105381888],
+          "ort-bench": [235225088,239714304,241074176,237568000,240353280,239632384]
+        }
+      },
+      {
+        "model": "yolov11n",
+        "batch": 8,
+        "shape": [8,3,640,640],
+        "graph": "1e72e561b9ed8c6f10586a78dd67d2415dc17121670d1fd91b1077650353b79b",
+        "input": "d1e63272ec186e17f4d8ce297c5bbad71be79b147fdc4ef4028e9917d40ecf20",
+        "trials": {
+          "baseline": [
+            {"allocation_counters":null,"device":"CPU","elapsed_ns":3192858541,"latency_ns":[3192858375],"load_first_ns":3928453667,"load_ns":16875750,"memory":null},
+            {"allocation_counters":null,"device":"CPU","elapsed_ns":3530590959,"latency_ns":[3530590625],"load_first_ns":2816364583,"load_ns":13862708,"memory":null},
+            {"allocation_counters":null,"device":"CPU","elapsed_ns":2722586000,"latency_ns":[2722585875],"load_first_ns":2521779333,"load_ns":6530416,"memory":null},
+            {"allocation_counters":null,"device":"CPU","elapsed_ns":3367554000,"latency_ns":[3367553750],"load_first_ns":3464683209,"load_ns":8710667,"memory":null},
+            {"allocation_counters":null,"device":"CPU","elapsed_ns":3198097709,"latency_ns":[3198097500],"load_first_ns":3599010833,"load_ns":7396458,"memory":null},
+            {"allocation_counters":null,"device":"CPU","elapsed_ns":4311470834,"latency_ns":[4311463583],"load_first_ns":3438255291,"load_ns":6479500,"memory":null}
+          ],
+          "candidate": [
+            {"allocation_counters":null,"device":"CPU","elapsed_ns":723057875,"latency_ns":[723057416],"load_first_ns":698199958,"load_ns":24043875,"memory":null},
+            {"allocation_counters":null,"device":"CPU","elapsed_ns":624188458,"latency_ns":[624188333],"load_first_ns":608353792,"load_ns":8680625,"memory":null},
+            {"allocation_counters":null,"device":"CPU","elapsed_ns":751780875,"latency_ns":[751780500],"load_first_ns":657425083,"load_ns":8807833,"memory":null},
+            {"allocation_counters":null,"device":"CPU","elapsed_ns":681457250,"latency_ns":[681457041],"load_first_ns":647842667,"load_ns":12229000,"memory":null},
+            {"allocation_counters":null,"device":"CPU","elapsed_ns":770725667,"latency_ns":[770725291],"load_first_ns":671640791,"load_ns":11024833,"memory":null},
+            {"allocation_counters":null,"device":"CPU","elapsed_ns":748435250,"latency_ns":[748435125],"load_first_ns":863825750,"load_ns":10039792,"memory":null}
+          ],
+          "ort-bench": [
+            {"allocation_counters":null,"device":"CPU","elapsed_ns":751338917,"latency_ns":[751338792],"load_first_ns":1206956416,"load_ns":225483125,"memory":null},
+            {"allocation_counters":null,"device":"CPU","elapsed_ns":831865375,"latency_ns":[831865166],"load_first_ns":951806958,"load_ns":155555166,"memory":null},
+            {"allocation_counters":null,"device":"CPU","elapsed_ns":690953958,"latency_ns":[690953834],"load_first_ns":982828000,"load_ns":172281000,"memory":null},
+            {"allocation_counters":null,"device":"CPU","elapsed_ns":1170087958,"latency_ns":[1170087875],"load_first_ns":1284583000,"load_ns":270183542,"memory":null},
+            {"allocation_counters":null,"device":"CPU","elapsed_ns":1009779083,"latency_ns":[1009779000],"load_first_ns":1385518708,"load_ns":344510917,"memory":null},
+            {"allocation_counters":null,"device":"CPU","elapsed_ns":1231544000,"latency_ns":[1231543917],"load_first_ns":1696974583,"load_ns":388316958,"memory":null}
+          ]
+        },
+        "checks": {
+          "baseline": [
+            {
+              "name": "output0",
+              "shape": [8,84,8400],
+              "outside": 0,
+              "max_abs": 0.006591796875
+            }
+          ],
+          "candidate": [
+            {
+              "name": "output0",
+              "shape": [8,84,8400],
+              "outside": 0,
+              "max_abs": 0.004425048828125
+            }
+          ]
+        },
+        "summary": {
+          "baseline": {
+            "inputs_s": 2.4385492730452993,
+            "load_ms": 8.0535625,
+            "first_ms": 3451.46925,
+            "warm_ms": 3282.825625,
+            "p95_ms": 3282.825625,
+            "p99_ms": 3282.825625,
+            "peak_rss_bytes": 188997632
+          },
+          "candidate": {
+            "inputs_s": 10.876544333003345,
+            "load_ms": 10.5323125,
+            "first_ms": 664.532937,
+            "warm_ms": 735.7462705,
+            "p95_ms": 735.7462705,
+            "p99_ms": 735.7462705,
+            "peak_rss_bytes": 190439424
+          },
+          "ort-bench": {
+            "inputs_s": 8.76973284633513,
+            "load_ms": 247.83333349999998,
+            "first_ms": 1245.769708,
+            "warm_ms": 920.822083,
+            "p95_ms": 920.822083,
+            "p99_ms": 920.822083,
+            "peak_rss_bytes": 295149568
+          }
+        },
+        "peak_rss_bytes": {
+          "baseline": [197345280,189054976,188973056,187940864,189022208,187236352],
+          "candidate": [189087744,189923328,197361664,189120512,190955520,194953216],
+          "ort-bench": [290914304,290865152,302874624,290029568,299663360,299384832]
+        }
+      }
+    ],
+    "workers": {
+      "baseline": "78b30ee6fcd1f7643fe845470c883810f2b4adb085a9b5f33ce46b9e02eba5dd",
+      "candidate": "0174785330521fa4b7de2a7b6ae8346e26e455af53fae2cedbd39373259760d8",
+      "ort-bench": "ca568f51024a91d70597478f14af742178ede5cf36ed8953b9bddfb332e32763"
+    },
+    "ort": "ORT Build Info: git-branch=rel-1.31.0, git-commit-id=402979a, fp8-kv-cache=1, build type=Release",
+    "status": "complete"
+  },
+  "51690734998": {
+    "config": {
+      "baseline": "134dc4080416f47c1800ceb4fb834d7cb802390c",
+      "candidate": "254792063dad0faf7c68bd42dc92fd53474f768f",
+      "models": [
+        "yolov11n"
+      ],
+      "batches": [1,4,8],
+      "threads": 2,
+      "trials": 6,
+      "runs": 1,
+      "full": false,
+      "startup": true
+    },
+    "hardware": {
+      "cpu": "Apple M1 (Virtual)",
+      "arch": "arm64",
+      "cores": 3,
+      "ram": 7516192768,
+      "os": "Darwin Kernel Version 24.6.0: Sun Oct 11 23:44:11 PDT 2026; root:xnu-11417.140.69.713.47~2/RELEASE_ARM64_VMAPPLE"
+    },
+    "cases": [
+      {
+        "model": "yolov11n",
+        "batch": 1,
+        "shape": [1,3,640,640],
+        "graph": "1e72e561b9ed8c6f10586a78dd67d2415dc17121670d1fd91b1077650353b79b",
+        "input": "89822a5d4bef612b66d4ab3100dc2b24e8f41be615682608c8c0d4a29ac47228",
+        "trials": {
+          "baseline": [
+            {"allocation_counters":null,"device":"CPU","elapsed_ns":367268792,"latency_ns":[367268417],"load_first_ns":401530709,"load_ns":6065292,"memory":null},
+            {"allocation_counters":null,"device":"CPU","elapsed_ns":445705333,"latency_ns":[445705084],"load_first_ns":816667584,"load_ns":4586792,"memory":null},
+            {"allocation_counters":null,"device":"CPU","elapsed_ns":451614792,"latency_ns":[451614500],"load_first_ns":524717500,"load_ns":9789750,"memory":null},
+            {"allocation_counters":null,"device":"CPU","elapsed_ns":448675292,"latency_ns":[448675042],"load_first_ns":564801333,"load_ns":13174916,"memory":null},
+            {"allocation_counters":null,"device":"CPU","elapsed_ns":436387083,"latency_ns":[436386458],"load_first_ns":577945709,"load_ns":10976084,"memory":null},
+            {"allocation_counters":null,"device":"CPU","elapsed_ns":314919083,"latency_ns":[314918917],"load_first_ns":483283208,"load_ns":4876458,"memory":null}
+          ],
+          "candidate": [
+            {"allocation_counters":null,"device":"CPU","elapsed_ns":136961541,"latency_ns":[136961209],"load_first_ns":73051417,"load_ns":6357625,"memory":null},
+            {"allocation_counters":null,"device":"CPU","elapsed_ns":235770792,"latency_ns":[235770667],"load_first_ns":77018042,"load_ns":6611125,"memory":null},
+            {"allocation_counters":null,"device":"CPU","elapsed_ns":123204041,"latency_ns":[123203792],"load_first_ns":105685333,"load_ns":5946708,"memory":null},
+            {"allocation_counters":null,"device":"CPU","elapsed_ns":202452292,"latency_ns":[202452041],"load_first_ns":425331542,"load_ns":8496542,"memory":null},
+            {"allocation_counters":null,"device":"CPU","elapsed_ns":68994167,"latency_ns":[68993916],"load_first_ns":226094791,"load_ns":9055208,"memory":null},
+            {"allocation_counters":null,"device":"CPU","elapsed_ns":60324250,"latency_ns":[60324000],"load_first_ns":66948208,"load_ns":4842000,"memory":null}
+          ],
+          "ort-bench": [
+            {"allocation_counters":null,"device":"CPU","elapsed_ns":114239875,"latency_ns":[114239750],"load_first_ns":465017500,"load_ns":288897500,"memory":null},
+            {"allocation_counters":null,"device":"CPU","elapsed_ns":79405167,"latency_ns":[79405083],"load_first_ns":231567875,"load_ns":153391500,"memory":null},
+            {"allocation_counters":null,"device":"CPU","elapsed_ns":138666833,"latency_ns":[138666708],"load_first_ns":430198000,"load_ns":252323292,"memory":null},
+            {"allocation_counters":null,"device":"CPU","elapsed_ns":113087125,"latency_ns":[113086958],"load_first_ns":293636375,"load_ns":199768500,"memory":null},
+            {"allocation_counters":null,"device":"CPU","elapsed_ns":89675625,"latency_ns":[89675584],"load_first_ns":303698042,"load_ns":218982250,"memory":null},
+            {"allocation_counters":null,"device":"CPU","elapsed_ns":85731708,"latency_ns":[85731625],"load_first_ns":225832541,"load_ns":140139041,"memory":null}
+          ]
+        },
+        "checks": {
+          "baseline": [
+            {
+              "name": "output0",
+              "shape": [1,84,8400],
+              "outside": 0,
+              "max_abs": 0.002838134765625
+            }
+          ],
+          "candidate": [
+            {
+              "name": "output0",
+              "shape": [1,84,8400],
+              "outside": 0,
+              "max_abs": 0.0035400390625
+            }
+          ]
+        },
+        "summary": {
+          "baseline": {
+            "inputs_s": 2.2675891737316345,
+            "load_ms": 7.9275210000000005,
+            "first_ms": 544.7594165,
+            "warm_ms": 441.045771,
+            "p95_ms": 441.045771,
+            "p99_ms": 441.045771,
+            "peak_rss_bytes": 46841856
+          },
+          "candidate": {
+            "inputs_s": 7.708968303931977,
+            "load_ms": 6.484375,
+            "first_ms": 91.3516875,
+            "warm_ms": 130.0825005,
+            "p95_ms": 130.0825005,
+            "p99_ms": 130.0825005,
+            "peak_rss_bytes": 42590208
+          },
+          "ort-bench": {
+            "inputs_s": 9.997020938195359,
+            "load_ms": 209.375375,
+            "first_ms": 298.6672085,
+            "warm_ms": 101.381271,
+            "p95_ms": 101.381271,
+            "p99_ms": 101.381271,
+            "peak_rss_bytes": 211689472
+          }
+        },
+        "peak_rss_bytes": {
+          "baseline": [47677440,50266112,49528832,45989888,41058304,46006272],
+          "candidate": [44056576,44908544,41123840,46137344,41074688,41107456],
+          "ort-bench": [212041728,213925888,209698816,227000320,211337216,205996032]
+        }
+      },
+      {
+        "model": "yolov11n",
+        "batch": 4,
+        "shape": [4,3,640,640],
+        "graph": "1e72e561b9ed8c6f10586a78dd67d2415dc17121670d1fd91b1077650353b79b",
+        "input": "2b3ef67096b2f890585f88ec2152810c4808e402b8fd299f2fa85aaeea30c519",
+        "trials": {
+          "baseline": [
+            {"allocation_counters":null,"device":"CPU","elapsed_ns":2068291417,"latency_ns":[2068291125],"load_first_ns":1625642042,"load_ns":5511542,"memory":null},
+            {"allocation_counters":null,"device":"CPU","elapsed_ns":2628056417,"latency_ns":[2628056083],"load_first_ns":2114499292,"load_ns":16313834,"memory":null},
+            {"allocation_counters":null,"device":"CPU","elapsed_ns":1401472417,"latency_ns":[1401469625],"load_first_ns":1430051750,"load_ns":6867334,"memory":null},
+            {"allocation_counters":null,"device":"CPU","elapsed_ns":1390136083,"latency_ns":[1390135791],"load_first_ns":1669242417,"load_ns":14193917,"memory":null},
+            {"allocation_counters":null,"device":"CPU","elapsed_ns":1471755750,"latency_ns":[1471755667],"load_first_ns":1286011541,"load_ns":6859291,"memory":null},
+            {"allocation_counters":null,"device":"CPU","elapsed_ns":1620752708,"latency_ns":[1620752500],"load_first_ns":1880101208,"load_ns":6591792,"memory":null}
+          ],
+          "candidate": [
+            {"allocation_counters":null,"device":"CPU","elapsed_ns":490658709,"latency_ns":[490658416],"load_first_ns":831600916,"load_ns":6005833,"memory":null},
+            {"allocation_counters":null,"device":"CPU","elapsed_ns":791978917,"latency_ns":[791978541],"load_first_ns":839771250,"load_ns":10996375,"memory":null},
+            {"allocation_counters":null,"device":"CPU","elapsed_ns":357596792,"latency_ns":[357596458],"load_first_ns":270225083,"load_ns":8772500,"memory":null},
+            {"allocation_counters":null,"device":"CPU","elapsed_ns":308837833,"latency_ns":[308837625],"load_first_ns":432655916,"load_ns":7464916,"memory":null},
+            {"allocation_counters":null,"device":"CPU","elapsed_ns":456991250,"latency_ns":[456991166],"load_first_ns":462033125,"load_ns":5849791,"memory":null},
+            {"allocation_counters":null,"device":"CPU","elapsed_ns":314395667,"latency_ns":[314395417],"load_first_ns":373851959,"load_ns":5212292,"memory":null}
+          ],
+          "ort-bench": [
+            {"allocation_counters":null,"device":"CPU","elapsed_ns":481253458,"latency_ns":[481253333],"load_first_ns":862458667,"load_ns":273893209,"memory":null},
+            {"allocation_counters":null,"device":"CPU","elapsed_ns":507540709,"latency_ns":[507540625],"load_first_ns":795959833,"load_ns":269982875,"memory":null},
+            {"allocation_counters":null,"device":"CPU","elapsed_ns":339628000,"latency_ns":[339627875],"load_first_ns":573885667,"load_ns":199293417,"memory":null},
+            {"allocation_counters":null,"device":"CPU","elapsed_ns":419949750,"latency_ns":[419949667],"load_first_ns":630806542,"load_ns":182554250,"memory":null},
+            {"allocation_counters":null,"device":"CPU","elapsed_ns":320335875,"latency_ns":[320335500],"load_first_ns":457396541,"load_ns":154992541,"memory":null},
+            {"allocation_counters":null,"device":"CPU","elapsed_ns":489929542,"latency_ns":[489929458],"load_first_ns":727754750,"load_ns":223845625,"memory":null}
+          ]
+        },
+        "checks": {
+          "baseline": [
+            {
+              "name": "output0",
+              "shape": [4,84,8400],
+              "outside": 0,
+              "max_abs": 0.006591796875
+            }
+          ],
+          "candidate": [
+            {
+              "name": "output0",
+              "shape": [4,84,8400],
+              "outside": 0,
+              "max_abs": 0.004425048828125
+            }
+          ]
+        },
+        "summary": {
+          "baseline": {
+            "inputs_s": 2.592915683631094,
+            "load_ms": 6.863312499999999,
+            "first_ms": 1647.4422295,
+            "warm_ms": 1546.2540835,
+            "p95_ms": 1546.2540835,
+            "p99_ms": 1546.2540835,
+            "peak_rss_bytes": 105332736
+          },
+          "candidate": {
+            "inputs_s": 9.969342745756787,
+            "load_ms": 6.7353745,
+            "first_ms": 447.3445205,
+            "warm_ms": 407.293812,
+            "p95_ms": 407.293812,
+            "p99_ms": 407.293812,
+            "peak_rss_bytes": 105439232
+          },
+          "ort-bench": {
+            "inputs_s": 8.918288852397392,
+            "load_ms": 211.569521,
+            "first_ms": 679.2806459999999,
+            "warm_ms": 450.6015,
+            "p95_ms": 450.6015,
+            "p99_ms": 450.6015,
+            "peak_rss_bytes": 239689728
+          }
+        },
+        "peak_rss_bytes": {
+          "baseline": [105218048,108593152,104218624,105365504,105299968,108331008],
+          "candidate": [109281280,105316352,105545728,105398272,105480192,105283584],
+          "ort-bench": [236126208,239337472,233259008,248446976,240041984,245088256]
+        }
+      },
+      {
+        "model": "yolov11n",
+        "batch": 8,
+        "shape": [8,3,640,640],
+        "graph": "1e72e561b9ed8c6f10586a78dd67d2415dc17121670d1fd91b1077650353b79b",
+        "input": "d1e63272ec186e17f4d8ce297c5bbad71be79b147fdc4ef4028e9917d40ecf20",
+        "trials": {
+          "baseline": [
+            {"allocation_counters":null,"device":"CPU","elapsed_ns":2918959708,"latency_ns":[2918959208],"load_first_ns":3068208875,"load_ns":6177333,"memory":null},
+            {"allocation_counters":null,"device":"CPU","elapsed_ns":3305485834,"latency_ns":[3305483292],"load_first_ns":3264151375,"load_ns":10936166,"memory":null},
+            {"allocation_counters":null,"device":"CPU","elapsed_ns":2881111208,"latency_ns":[2881110958],"load_first_ns":2977678583,"load_ns":6436083,"memory":null},
+            {"allocation_counters":null,"device":"CPU","elapsed_ns":2978157958,"latency_ns":[2978157666],"load_first_ns":2492529584,"load_ns":7213750,"memory":null},
+            {"allocation_counters":null,"device":"CPU","elapsed_ns":3080370666,"latency_ns":[3080368292],"load_first_ns":2929286792,"load_ns":24292250,"memory":null},
+            {"allocation_counters":null,"device":"CPU","elapsed_ns":2629296917,"latency_ns":[2629296625],"load_first_ns":2529041375,"load_ns":7837792,"memory":null}
+          ],
+          "candidate": [
+            {"allocation_counters":null,"device":"CPU","elapsed_ns":780310875,"latency_ns":[780310667],"load_first_ns":629210000,"load_ns":6560459,"memory":null},
+            {"allocation_counters":null,"device":"CPU","elapsed_ns":642005708,"latency_ns":[642005542],"load_first_ns":900669375,"load_ns":11486584,"memory":null},
+            {"allocation_counters":null,"device":"CPU","elapsed_ns":625275167,"latency_ns":[625275042],"load_first_ns":682448875,"load_ns":10431209,"memory":null},
+            {"allocation_counters":null,"device":"CPU","elapsed_ns":566474041,"latency_ns":[566473917],"load_first_ns":720406333,"load_ns":8866500,"memory":null},
+            {"allocation_counters":null,"device":"CPU","elapsed_ns":487487958,"latency_ns":[487487667],"load_first_ns":607986625,"load_ns":8173708,"memory":null},
+            {"allocation_counters":null,"device":"CPU","elapsed_ns":579993000,"latency_ns":[579992459],"load_first_ns":595403125,"load_ns":8613333,"memory":null}
+          ],
+          "ort-bench": [
+            {"allocation_counters":null,"device":"CPU","elapsed_ns":1061930666,"latency_ns":[1061930584],"load_first_ns":1357429500,"load_ns":311492834,"memory":null},
+            {"allocation_counters":null,"device":"CPU","elapsed_ns":981020042,"latency_ns":[981019958],"load_first_ns":1141519291,"load_ns":177521583,"memory":null},
+            {"allocation_counters":null,"device":"CPU","elapsed_ns":843683625,"latency_ns":[843683542],"load_first_ns":1191576375,"load_ns":191383292,"memory":null},
+            {"allocation_counters":null,"device":"CPU","elapsed_ns":843334750,"latency_ns":[843334542],"load_first_ns":1334833750,"load_ns":199937625,"memory":null},
+            {"allocation_counters":null,"device":"CPU","elapsed_ns":830474250,"latency_ns":[830474083],"load_first_ns":1371893417,"load_ns":325111167,"memory":null},
+            {"allocation_counters":null,"device":"CPU","elapsed_ns":642359083,"latency_ns":[642358959],"load_first_ns":952338083,"load_ns":229219000,"memory":null}
+          ]
+        },
+        "checks": {
+          "baseline": [
+            {
+              "name": "output0",
+              "shape": [8,84,8400],
+              "outside": 0,
+              "max_abs": 0.006591796875
+            }
+          ],
+          "candidate": [
+            {
+              "name": "output0",
+              "shape": [8,84,8400],
+              "outside": 0,
+              "max_abs": 0.004425048828125
+            }
+          ]
+        },
+        "summary": {
+          "baseline": {
+            "inputs_s": 2.7134633246912676,
+            "load_ms": 7.525771000000001,
+            "first_ms": 2953.4826875,
+            "warm_ms": 2948.558437,
+            "p95_ms": 2948.558437,
+            "p99_ms": 2948.558437,
+            "peak_rss_bytes": 188997632
+          },
+          "candidate": {
+            "inputs_s": 13.293818489306837,
+            "load_ms": 8.7399165,
+            "first_ms": 655.8294375,
+            "warm_ms": 602.6337505,
+            "p95_ms": 602.6337505,
+            "p99_ms": 602.6337505,
+            "peak_rss_bytes": 189177856
+          },
+          "ort-bench": {
+            "inputs_s": 9.484188744688865,
+            "load_ms": 214.57831249999998,
+            "first_ms": 1263.2050625000002,
+            "warm_ms": 843.509042,
+            "p95_ms": 843.509042,
+            "p99_ms": 843.509042,
+            "peak_rss_bytes": 296140800
+          }
+        },
+        "peak_rss_bytes": {
+          "baseline": [187842560,189022208,193757184,189104128,188973056,188956672],
+          "candidate": [194494464,189005824,195543040,189300736,188563456,189054976],
+          "ort-bench": [292683776,301547520,301645824,295305216,296976384,294502400]
+        }
+      }
+    ],
+    "workers": {
+      "baseline": "78b30ee6fcd1f7643fe845470c883810f2b4adb085a9b5f33ce46b9e02eba5dd",
+      "candidate": "1790adc4c00d8754b3f3bd694582f335b42eb2eed1c4421ec620e5cc5f231de4",
+      "ort-bench": "ca568f51024a91d70597478f14af742178ede5cf36ed8953b9bddfb332e32763"
+    },
+    "ort": "ORT Build Info: git-branch=rel-1.31.0, git-commit-id=402979a, fp8-kv-cache=1, build type=Release",
+    "status": "complete"
+  },
+  "51691606897": {
+    "config": {
+      "baseline": "134dc4080416f47c1800ceb4fb834d7cb802390c",
+      "candidate": "254792063dad0faf7c68bd42dc92fd53474f768f",
+      "models": [
+        "yolov11n"
+      ],
+      "batches": [1],
+      "threads": 2,
+      "trials": 3,
+      "runs": 5,
+      "full": false
+    },
+    "hardware": {
+      "cpu": "Apple M1 (Virtual)",
+      "arch": "arm64",
+      "cores": 3,
+      "ram": 7516192768,
+      "os": "Darwin Kernel Version 24.6.0: Sun Oct 11 23:44:11 PDT 2026; root:xnu-11417.140.69.713.47~2/RELEASE_ARM64_VMAPPLE"
+    },
+    "cases": [
+      {
+        "model": "yolov11n",
+        "batch": 1,
+        "shape": [1,3,640,640],
+        "graph": "1e72e561b9ed8c6f10586a78dd67d2415dc17121670d1fd91b1077650353b79b",
+        "input": "89822a5d4bef612b66d4ab3100dc2b24e8f41be615682608c8c0d4a29ac47228",
+        "trials": {
+          "baseline": [
+            {"allocation_counters":null,"device":"CPU","elapsed_ns":2403141000,"latency_ns":[423463000,515257416,570640416,460197042,433581792],"load_first_ns":549955167,"load_ns":8496833,"memory":null},
+            {"allocation_counters":null,"device":"CPU","elapsed_ns":2171575917,"latency_ns":[432141625,481227792,393892208,433497834,430815833],"load_first_ns":643285250,"load_ns":8661542,"memory":null},
+            {"allocation_counters":null,"device":"CPU","elapsed_ns":2121943500,"latency_ns":[408457750,453850083,449456083,411905708,398272750],"load_first_ns":1217194584,"load_ns":8956667,"memory":null}
+          ],
+          "candidate": [
+            {"allocation_counters":null,"device":"CPU","elapsed_ns":483785500,"latency_ns":[87658708,106925750,94897417,96111333,98191375],"load_first_ns":138542750,"load_ns":11952000,"memory":null},
+            {"allocation_counters":null,"device":"CPU","elapsed_ns":959752625,"latency_ns":[168314958,122846583,167905583,292498042,208186250],"load_first_ns":112561500,"load_ns":7215167,"memory":null},
+            {"allocation_counters":null,"device":"CPU","elapsed_ns":524061792,"latency_ns":[99338417,75797625,108659667,159563375,80701416],"load_first_ns":101306834,"load_ns":9313125,"memory":null}
+          ],
+          "ort-bench": [
+            {"allocation_counters":null,"device":"CPU","elapsed_ns":612615542,"latency_ns":[119867333,128377875,118623542,118137917,127608209],"load_first_ns":369125291,"load_ns":237554250,"memory":null},
+            {"allocation_counters":null,"device":"CPU","elapsed_ns":644440375,"latency_ns":[130750167,112252417,142756750,118905042,139775458],"load_first_ns":314381584,"load_ns":189614042,"memory":null},
+            {"allocation_counters":null,"device":"CPU","elapsed_ns":643426750,"latency_ns":[129546833,134824542,124040292,127696250,127318334],"load_first_ns":340850000,"load_ns":208234458,"memory":null}
+          ]
+        },
+        "checks": {
+          "baseline": [
+            {
+              "name": "output0",
+              "shape": [1,84,8400],
+              "outside": 0,
+              "max_abs": 0.002838134765625
+            }
+          ],
+          "candidate": [
+            {
+              "name": "output0",
+              "shape": [1,84,8400],
+              "outside": 0,
+              "max_abs": 0.0035400390625
+            }
+          ]
+        },
+        "summary": {
+          "baseline": {
+            "inputs_s": 2.3024753409990963,
+            "load_ms": 8.661542,
+            "first_ms": 643.28525,
+            "warm_ms": 432.141625,
+            "p95_ms": 481.227792,
+            "p99_ms": 481.227792
+          },
+          "candidate": {
+            "inputs_s": 9.540859639696839,
+            "load_ms": 9.313125,
+            "first_ms": 112.5615,
+            "warm_ms": 99.338417,
+            "p95_ms": 159.563375,
+            "p99_ms": 159.563375
+          },
+          "ort-bench": {
+            "inputs_s": 7.770892335452326,
+            "load_ms": 208.234458,
+            "first_ms": 340.85,
+            "warm_ms": 127.69625,
+            "p95_ms": 134.824542,
+            "p99_ms": 134.824542
+          }
+        }
+      }
+    ],
+    "workers": {
+      "baseline": "78b30ee6fcd1f7643fe845470c883810f2b4adb085a9b5f33ce46b9e02eba5dd",
+      "candidate": "1790adc4c00d8754b3f3bd694582f335b42eb2eed1c4421ec620e5cc5f231de4",
+      "ort-bench": "ca568f51024a91d70597478f14af742178ede5cf36ed8953b9bddfb332e32763"
+    },
+    "ort": "ORT Build Info: git-branch=rel-1.31.0, git-commit-id=402979a, fp8-kv-cache=1, build type=Release",
+    "status": "complete"
+  }
+}

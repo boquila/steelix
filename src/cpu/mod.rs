@@ -7,6 +7,8 @@ mod gate;
 #[cfg(target_arch = "x86_64")]
 mod heads;
 mod memory;
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+mod neon;
 mod ops;
 #[cfg(test)]
 pub(crate) use ops::fuse_scales;
@@ -39,6 +41,8 @@ impl Default for Cpu {
 #[derive(Clone, Copy)]
 enum Kernel {
     Generic,
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    NeonConv,
     Slice(usize),
     Magnitude(fourier::Magnitude),
     ResizeConcat,
@@ -505,6 +509,8 @@ impl Cpu {
                 }
             }
         });
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+        neon::select(&p, &mut kernels);
         let (input, steps) = layout.lower(&mut p, &mut kernels)?;
         // Borrow session-owned result buffers as working storage. Constants,
         // aliases and oversized slots stay in the arena and use a readback copy.
@@ -612,6 +618,11 @@ impl Executable for Runner {
             for (s, &_kernel) in self.steps.iter().zip(&self.kernels) {
                 let (dst, src) = s.split(buffers.slots);
                 match (_kernel, &s.op) {
+                    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+                    (Kernel::NeonConv, Op::Conv(c)) => {
+                        neon::run(*c, src(0), src(1), src(2), &mut dst[..s.len]);
+                        continue;
+                    }
                     #[cfg(target_arch = "x86_64")]
                     (Kernel::Prefix(width), _) => {
                         let len = rows.prefix(s.len, width);
