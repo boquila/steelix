@@ -3,6 +3,7 @@ import { readFileSync, writeFileSync, mkdirSync, rmSync, readdirSync } from 'nod
 import { spawnSync, execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import assert from 'node:assert/strict';
+import { printCase } from './print.mjs';
 import os from 'node:os';
 
 const read = path => JSON.parse(readFileSync(path));
@@ -142,13 +143,7 @@ try {
         s.allocations = run(row,side,'allocations').allocation_counters;
       }
     }
-    const best = Math.max(...Object.values(row.summary).map(s=>s.inputs_s));
-    console.log('CPU inputs/s (higher is better), warm median ms (lower is better)');
-    for (const side of sides) {
-      const s = row.summary[side];
-      console.log(side.padEnd(12),'#'.repeat(Math.round(s.inputs_s/best*24)).padEnd(24),
-        s.inputs_s.toFixed(2),s.warm_ms.toFixed(2)+' ms');
-    }
+    printCase(row,config);
     save();
   }
   report.status = process.exitCode ? 'differences' : 'complete';

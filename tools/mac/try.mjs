@@ -2,6 +2,7 @@
 import { execFileSync } from 'node:child_process';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import assert from 'node:assert/strict';
+import { printCase } from './print.mjs';
 
 const git = (...args) => execFileSync('git', args, {encoding:'utf8'}).trim();
 const gh = (...args) => execFileSync('gh', args, {encoding:'utf8'}).trim();
@@ -18,20 +19,7 @@ function results(id) {
   const file = 'target/mac-'+id+'.json';
   writeFileSync(file,raw+'\n');
   console.log(file, report.hardware.cpu, report.config.threads+' threads');
-  for (const row of report.cases) {
-    console.log(row.model,'batch',row.batch,'· CPU inputs/s ↑  warm median ms ↓');
-    const best = Math.max(...Object.values(row.summary).map(s=>s.inputs_s));
-    for (const [side,s] of Object.entries(row.summary)) {
-      const name = side === 'ort-bench' ? 'ONNX Runtime' : 'Steelix '+side;
-      console.log(name.padEnd(18),'#'.repeat(Math.round(s.inputs_s/best*24)).padEnd(24),
-        s.inputs_s.toFixed(2),s.warm_ms.toFixed(2)+' ms');
-    }
-    if (row.summary.candidate) {
-      const ratios = Object.entries(row.summary).filter(([side])=>side!=='candidate')
-        .map(([side,s])=>(row.summary.candidate.inputs_s/s.inputs_s).toFixed(2)+'× vs '+(side==='ort-bench'?'ONNX Runtime':side));
-      console.log('Candidate throughput',ratios.join(', '));
-    }
-  }
+  for (const row of report.cases) printCase(row,report.config);
   assert.equal(report.status,'complete',report.error || 'Check output differences in '+file);
 }
 const args = process.argv.slice(2);
