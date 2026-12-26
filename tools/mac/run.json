@@ -1,8 +1,9 @@
 {
   "baseline": "74097df250466fc97209e92a1aabf1ef9d486f36",
-  "candidate": "f36dadf9842c1bfc20f5b5b811ce055bb899d212",
+  "candidate": "8c45a9f205ab7e39235949f4f885254aa543e463",
   "models": [
-    "yolov11n"
+    "yolov11n",
+    "dinov3-vits16"
   ],
   "batches": [
     1,
@@ -10,8 +11,9 @@
     8
   ],
   "threads": 2,
-  "trials": 6,
+  "trials": 4,
   "runs": 5,
-  "full": false,
-  "cpu_isa": "neon"
+  "full": true,
+  "cpu_isa": "avx2",
+  "previous": "f36dadf9842c1bfc20f5b5b811ce055bb899d212"
 }
