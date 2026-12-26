@@ -2,7 +2,8 @@
   "baseline": "74097df250466fc97209e92a1aabf1ef9d486f36",
   "candidate": "074e23da4c4dc56628213b833369b49bd6d77439",
   "models": [
-    "yolov11n"
+    "yolov11n",
+    "dinov3-vits16"
   ],
   "batches": [
     1,
@@ -10,8 +11,9 @@
     8
   ],
   "threads": 2,
-  "trials": 3,
-  "runs": 5,
-  "full": true,
-  "cpu_isa": "avx2"
+  "trials": 6,
+  "runs": 1,
+  "full": false,
+  "cpu_isa": "auto",
+  "startup": true
 }
