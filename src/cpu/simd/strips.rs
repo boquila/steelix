@@ -6,27 +6,28 @@ const STRIP: usize = 4;
 
 // SAFETY: conv checks all input spans, equal input and output channel
 // counts, and that each group contains one input channel.
-#[target_feature(enable = "avx512f")]
-pub(super) unsafe fn run(
-    c: Conv,
-    x: &[f32],
-    weights: &[f32],
-    bias: &[f32],
-    dst: &mut [f32],
-) -> bool {
-    if dst.is_empty() || c.output[3] < 8 || c.pad.iter().any(|&p| p > 5) {
-        return false;
-    }
-    // SAFETY: each specialization matches the kernel and horizontal stride.
-    // pixel() computes row offsets using the actual vertical stride.
-    unsafe {
-        match (c.kernel, c.stride) {
-            ([1, 1], [_, 1]) => rows::<1, 1>(c, x, weights, bias, dst),
-            ([3, 3], [_, 1]) => rows::<3, 1>(c, x, weights, bias, dst),
-            ([3, 3], [_, 2]) => rows::<3, 2>(c, x, weights, bias, dst),
-            ([5, 5], [_, 1]) => rows::<5, 1>(c, x, weights, bias, dst),
-            ([5, 5], [_, 2]) => rows::<5, 2>(c, x, weights, bias, dst),
-            _ => false,
+vectorized! {
+    pub(super) unsafe fn run(
+        c: Conv,
+        x: &[f32],
+        weights: &[f32],
+        bias: &[f32],
+        dst: &mut [f32],
+    ) -> bool {
+        if dst.is_empty() || c.output[3] < 8 || c.pad.iter().any(|&p| p > 5) {
+            return false;
+        }
+        // SAFETY: each specialization matches the kernel and horizontal stride.
+        // pixel() computes row offsets using the actual vertical stride.
+        unsafe {
+            match (c.kernel, c.stride) {
+                ([1, 1], [_, 1]) => rows::<1, 1>(c, x, weights, bias, dst),
+                ([3, 3], [_, 1]) => rows::<3, 1>(c, x, weights, bias, dst),
+                ([3, 3], [_, 2]) => rows::<3, 2>(c, x, weights, bias, dst),
+                ([5, 5], [_, 1]) => rows::<5, 1>(c, x, weights, bias, dst),
+                ([5, 5], [_, 2]) => rows::<5, 2>(c, x, weights, bias, dst),
+                _ => false,
+            }
         }
     }
 }
@@ -111,56 +112,57 @@ unsafe fn rows<const K: usize, const SX: usize>(
 // Adjacent depthwise windows share both weights and input columns. Keep one
 // accumulator per output and visit taps in the original row-major FMA order.
 // Caller checks tensor spans, exact square kernel, stride and horizontal range.
-#[target_feature(enable = "avx512f")]
-unsafe fn depth_strip<const K: usize, const SX: usize, const LEFT: bool, const RIGHT: bool>(
-    c: Conv,
-    x: &[f32],
-    weights: &[f32],
-    bias: &[f32],
-    out: &mut [f32],
-    start: usize,
-) {
-    let channels = c.input[3];
-    let left = if LEFT { (K - SX) / 2 } else { 0 };
-    let right = if RIGHT { (K - SX).div_ceil(2) } else { 0 };
-    let row_bases: [_; K] = std::array::from_fn(|r| pixel(c, start, r, left));
-    let span = (STRIP - 1) * SX + K - left - right;
-    for (tile, dst) in out.chunks_exact_mut(STRIP * channels).enumerate() {
-        let offset = tile * STRIP * SX * channels;
-        for j in (0..channels).step_by(16) {
-            let mask = ((1u32 << (channels - j).min(16)) - 1) as u16;
-            // SAFETY: pixel rejects vertically padded rows. The loaded
-            // span excludes both padded edges. Each window is within
-            // one sample and one input row. Every masked
-            // load and store touches exactly min(16, channels - j) lanes.
-            unsafe {
-                let mut sums = [_mm512_maskz_loadu_ps(mask, bias.as_ptr().add(j)); STRIP];
-                for (r, &base) in row_bases.iter().enumerate() {
-                    let Some(base) = base else { continue };
-                    let input = x.as_ptr().add(base + offset + j);
-                    let mut line = [_mm512_setzero_ps(); (STRIP - 1) * 2 + 5];
-                    for (i, v) in line[..span].iter_mut().enumerate() {
-                        *v = _mm512_maskz_loadu_ps(mask, input.add(i * channels));
-                    }
-                    for s in 0..K {
-                        let w = _mm512_maskz_loadu_ps(
-                            mask,
-                            weights.as_ptr().add((r * K + s) * channels + j),
-                        );
-                        for (p, sum) in sums.iter_mut().enumerate() {
-                            let col = (p * SX + s).wrapping_sub(left);
-                            if col < span {
-                                *sum = _mm512_fmadd_ps(line[col], w, *sum);
+vectorized! {
+    unsafe fn depth_strip<const K: usize, const SX: usize, const LEFT: bool, const RIGHT: bool>(
+        c: Conv,
+        x: &[f32],
+        weights: &[f32],
+        bias: &[f32],
+        out: &mut [f32],
+        start: usize,
+    ) {
+        let channels = c.input[3];
+        let left = if LEFT { (K - SX) / 2 } else { 0 };
+        let right = if RIGHT { (K - SX).div_ceil(2) } else { 0 };
+        let row_bases: [_; K] = std::array::from_fn(|r| pixel(c, start, r, left));
+        let span = (STRIP - 1) * SX + K - left - right;
+        for (tile, dst) in out.chunks_exact_mut(STRIP * channels).enumerate() {
+            let offset = tile * STRIP * SX * channels;
+            for j in (0..channels).step_by(16) {
+                let mask = ((1u32 << (channels - j).min(16)) - 1) as u16;
+                // SAFETY: pixel rejects vertically padded rows. The loaded
+                // span excludes both padded edges. Each window is within
+                // one sample and one input row. Every masked
+                // load and store touches exactly min(16, channels - j) lanes.
+                unsafe {
+                    let mut sums = [v::maskz_load(mask, bias.as_ptr().add(j)); STRIP];
+                    for (r, &base) in row_bases.iter().enumerate() {
+                        let Some(base) = base else { continue };
+                        let input = x.as_ptr().add(base + offset + j);
+                        let mut line = [v::zero(); (STRIP - 1) * 2 + 5];
+                        for (i, v) in line[..span].iter_mut().enumerate() {
+                            *v = v::maskz_load(mask, input.add(i * channels));
+                        }
+                        for s in 0..K {
+                            let w = v::maskz_load(
+                                mask,
+                                weights.as_ptr().add((r * K + s) * channels + j),
+                            );
+                            for (p, sum) in sums.iter_mut().enumerate() {
+                                let col = (p * SX + s).wrapping_sub(left);
+                                if col < span {
+                                    *sum = v::fmadd(line[col], w, *sum);
+                                }
                             }
                         }
                     }
-                }
-                for (p, sum) in sums.into_iter().enumerate() {
-                    _mm512_mask_storeu_ps(
-                        dst.as_mut_ptr().add(p * channels + j),
-                        mask,
-                        finish(sum, c.activation),
-                    );
+                    for (p, sum) in sums.into_iter().enumerate() {
+                        v::mask_store(
+                            dst.as_mut_ptr().add(p * channels + j),
+                            mask,
+                            finish(sum, c.activation),
+                        );
+                    }
                 }
             }
         }
@@ -169,7 +171,7 @@ unsafe fn depth_strip<const K: usize, const SX: usize, const LEFT: bool, const R
 
 #[test]
 fn depth_strips_respect_asymmetric_padding_and_partial_channels() {
-    if !is_x86_feature_detected!("avx512f") {
+    if !v::enabled() {
         return;
     }
     for (width, channels, k, stride, pad, oh, ow) in [
@@ -208,7 +210,7 @@ fn depth_strips_respect_asymmetric_padding_and_partial_channels() {
         let weights = values(k * k * channels);
         let bias = values(channels);
         let mut y = vec![f32::NAN; 2 * oh * ow * channels];
-        // SAFETY: all tensor spans are exact. AVX-512 was detected.
+        // SAFETY: all tensor spans are exact. SIMD was detected.
         unsafe { conv(c, &x, &weights, (&bias, None), &mut y) };
         for (i, &v) in y.iter().enumerate() {
             let (sample, row, col, ch) = (
@@ -235,7 +237,7 @@ fn depth_strips_respect_asymmetric_padding_and_partial_channels() {
 
 #[test]
 fn depth_strips_match_individual_windows_and_preserve_padding() {
-    if !is_x86_feature_detected!("avx512f") {
+    if !v::enabled() {
         return;
     }
     let data = |len: usize, seed: usize| {
@@ -283,7 +285,7 @@ fn depth_strips_match_individual_windows_and_preserve_padding() {
         let n = b * oh * ow * c;
         let mut actual = vec![f32::NAN; n + 2];
         let mut expected = vec![0.; n];
-        // SAFETY: all slices have exact lengths, all workers support AVX-512.
+        // SAFETY: all slices have exact lengths, all workers support SIMD.
         unsafe {
             conv(plan, &x, &weights, (&bias, None), &mut actual[1..=n]);
             depthwise(plan, &x, &weights, &bias, &mut expected, 0);
@@ -312,7 +314,7 @@ fn depth_strips_match_individual_windows_and_preserve_padding() {
 
 #[test]
 fn depth_strips_skip_out_of_bounds_taps_even_for_infinite_weights() {
-    if !is_x86_feature_detected!("avx512f") {
+    if !v::enabled() {
         return;
     }
     let c = Conv {
@@ -327,7 +329,7 @@ fn depth_strips_skip_out_of_bounds_taps_even_for_infinite_weights() {
     let mut weights = [f32::INFINITY; 9 * 24];
     weights[3 * 24..6 * 24].fill(-0.);
     let mut result = [f32::NAN; 2 * 16 * 24];
-    // SAFETY: detected AVX-512, all input and output lengths match.
+    // SAFETY: detected SIMD, all input and output lengths match.
     unsafe {
         conv(
             c,
@@ -342,7 +344,7 @@ fn depth_strips_skip_out_of_bounds_taps_even_for_infinite_weights() {
 
 #[test]
 fn narrow_strips_skip_horizontal_padding_instead_of_multiplying_it() {
-    if !is_x86_feature_detected!("avx512f") {
+    if !v::enabled() {
         return;
     }
     for width in [4, 8, 12] {
@@ -359,7 +361,7 @@ fn narrow_strips_skip_horizontal_padding_instead_of_multiplying_it() {
         weights[10 * 17..11 * 17].fill(f32::INFINITY);
         let x = vec![1.; 4 * width * 17];
         let mut result = vec![f32::NAN; x.len()];
-        // SAFETY: all input and output lengths match and AVX-512 was detected.
+        // SAFETY: all input and output lengths match and SIMD was detected.
         unsafe { conv(c, &x, &weights, (&[-0.; 17], None), &mut result) };
         for (i, &v) in result.iter().enumerate() {
             let expected = if i / 17 % width < 2 {

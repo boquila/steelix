@@ -1,46 +1,12 @@
 //! Direct NHWC convolution. Reuse each weight vector across multiple pixels.
-use super::{Activation, Conv, Kernel, Op, Plan};
+use super::{Activation, Conv};
 use rayon::prelude::*;
 use std::arch::aarch64::*;
 
 #[cfg(test)]
 mod tests;
 
-pub(super) fn select(plan: &Plan, kernels: &mut [Kernel]) {
-    for (s, k) in plan.steps.iter().zip(kernels) {
-        let (Op::Conv(c), [_, filter, bias]) = (&s.op, s.src.as_slice()) else {
-            continue;
-        };
-        if !matches!(k, Kernel::Generic) || !eligible(*c) {
-            continue;
-        }
-        if c.groups == 1
-            && (0..2).any(|axis| {
-                c.pad[axis] != 0
-                    || (c.output[axis + 1] - 1) * c.stride[axis] + c.kernel[axis]
-                        > c.input[axis + 1]
-            })
-        {
-            // Dense tiles use a zero row for padding. Skip taps instead
-            // when zero products can introduce NaN or erase a negative zero.
-            let (Some(w), Some(b)) = (&plan.slots[*filter].initial, &plan.slots[*bias].initial)
-            else {
-                continue;
-            };
-            // After clearing the sign bit, every NaN and infinity sorts
-            // above all finite magnitudes. Integer max vectorizes on Arm.
-            let largest = w.iter().map(|v| v.abs().to_bits()).fold(0, u32::max);
-            if largest >= f32::INFINITY.to_bits()
-                || b.iter().any(|v| v.to_bits() == (-0.0f32).to_bits())
-            {
-                continue;
-            }
-        }
-        *k = Kernel::NeonConv;
-    }
-}
-
-fn eligible(c: Conv) -> bool {
+pub(super) fn eligible(c: Conv) -> bool {
     let [b, h, width, ic] = c.input;
     let [n, oh, ow, oc] = c.output;
     let depthwise = c.groups == ic && ic == oc;

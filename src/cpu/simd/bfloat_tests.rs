@@ -15,7 +15,10 @@ fn packed(k: usize, n: usize) -> (Vec<f32>, Vec<f32>) {
         let col = i % n;
         dense[(col / 32 * k + i / n) * 32 + col % 32] = *w;
     }
-    assert_eq!(pack::projection(&mut weights, k, n, len), 0..len / 2);
+    assert_eq!(
+        pack::projection::<{ v::NARROW }>(&mut weights, k, n, len),
+        0..len / 2
+    );
     assert_eq!(weights.len(), len / 2);
     (dense, weights)
 }
@@ -36,19 +39,22 @@ fn exact_bits_and_a_single_low_bit_in_the_last_chunk() {
         .map(|i| f32::from_bits(special[i % special.len()] << 16))
         .collect();
     let expected = weights.clone();
-    assert_eq!(pack::projection(&mut weights, 1, 32, 32), 0..16);
+    assert_eq!(
+        pack::projection::<{ v::NARROW }>(&mut weights, 1, 32, 32),
+        0..16
+    );
     assert_eq!(weights.len(), 16);
     for (i, word) in weights.iter().enumerate() {
         assert_eq!(word.to_bits() << 16, expected[i].to_bits());
         assert_eq!(word.to_bits() & 0xffff_0000, expected[i + 16].to_bits());
     }
-    if is_x86_feature_detected!("avx512f") {
+    if v::enabled() {
         let mut actual = [0.; 32];
         // SAFETY: the packed input has 16 words and both destinations have 16 lanes.
         unsafe {
             let [lo, hi] = projection::load::<16>(weights.as_ptr());
-            _mm512_storeu_ps(actual.as_mut_ptr(), lo);
-            _mm512_storeu_ps(actual.as_mut_ptr().add(16), hi);
+            v::store(actual.as_mut_ptr(), lo);
+            v::store(actual.as_mut_ptr().add(16), hi);
         }
         same(&actual, &expected);
     }
@@ -59,7 +65,7 @@ fn exact_bits_and_a_single_low_bit_in_the_last_chunk() {
         let len = k * n.next_multiple_of(32);
         let mut w = vec![-0.; k * n];
         *w.last_mut().unwrap() = f32::from_bits(1);
-        let range = pack::projection(&mut w, k, n, len);
+        let range = pack::projection::<{ v::NARROW }>(&mut w, k, n, len);
         let w = &w[range];
         assert_eq!(w.as_ptr().align_offset(64), 0);
         assert_eq!(w.len(), len);
@@ -76,7 +82,7 @@ fn exact_bits_and_a_single_low_bit_in_the_last_chunk() {
 
 #[test]
 fn every_projection_schedule_matches_packed_f32() {
-    if !is_x86_feature_detected!("avx512f") {
+    if !v::enabled() {
         return;
     }
     let [m, k, n] = [97, 257, 128];
@@ -86,7 +92,7 @@ fn every_projection_schedule_matches_packed_f32() {
     let layout = Panels::Paired(projection::Slabs::plan(m, n / 64, 4).unwrap());
     let mut expected = vec![0.; m * n];
     let mut actual = vec![0.; m * n];
-    // SAFETY: AVX-512F detected. All schedules have complete panels and rows.
+    // SAFETY: SIMD support was checked. All schedules have complete panels and rows.
     unsafe {
         linear::<false>(Panels::Direct, dims, &x, &dense, &mut expected);
         for route in [Panels::Direct, Panels::Strip32, Panels::Strip128, layout] {
@@ -110,7 +116,7 @@ fn every_projection_schedule_matches_packed_f32() {
 
 #[test]
 fn masked_columns_and_max_reduction_match_packed_f32() {
-    if !is_x86_feature_detected!("avx512f") {
+    if !v::enabled() {
         return;
     }
     let [m, k, n] = [128, 19, 49];
@@ -128,7 +134,7 @@ fn masked_columns_and_max_reduction_match_packed_f32() {
 
 #[test]
 fn compact_rows_match_dense_through_both_products() {
-    if !is_x86_feature_detected!("avx512f") {
+    if !v::enabled() {
         return;
     }
     let [m, k, n] = [64, 128, 256];
@@ -162,7 +168,7 @@ fn compact_rows_match_dense_through_both_products() {
 
 #[test]
 fn mixed_projections_preserve_visible_weights_and_switch_row_schedules() {
-    if !is_x86_feature_detected!("avx512f") {
+    if !v::enabled() {
         return;
     }
     let (m, k, n) = (64, 128, 256);

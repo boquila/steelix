@@ -39,89 +39,87 @@ pub(in crate::cpu) fn fuse(p: &mut Plan, kernels: &mut Vec<Kernel>) {
     kernels.retain(|_| !keep.next().unwrap());
 }
 
-#[target_feature(enable = "avx512f")]
-pub(in crate::cpu) fn run(
-    tokens: usize,
-    heads: usize,
-    scale: f32,
-    [x, q_scale, k_scale]: [&[f32]; 3],
-    dst: &mut [f32],
-    scratch: &mut [f32],
-) {
-    assert!((128..=320).contains(&tokens) && heads > 0);
-    let stride = tokens * 64;
-    let groups = dst.len() / stride;
-    assert!(
-        groups > 0
-            && groups.is_multiple_of(heads)
-            && dst.len() == groups * stride
-            && x.len() >= dst.len().checked_mul(3).unwrap()
-    );
-    let pitch = groups * 64;
-    let size = 3 * stride;
-    let parts = groups.min(scratch.len() / size);
-    assert!(parts > 0);
-    let factors = [q_scale[0], k_scale[0]];
-    let output = Output(dst.as_mut_ptr());
-    scratch[..parts * size]
-        .par_chunks_exact_mut(size)
-        .enumerate()
-        .for_each(|(part, tmp)| {
-            let (q, kv) = tmp.split_at_mut(stride);
-            let (k, v) = kv.split_at_mut(stride);
-            // SAFETY: each group selects one valid batch and head. All input
-            // rows have three head blocks and each output group owns disjoint
-            // columns for every token, even in the final overlapping query tile.
-            unsafe {
-                let qs = _mm512_set1_ps(factors[0]);
-                let ks = _mm512_set1_ps(factors[1]);
-                for g in part * groups / parts..(part + 1) * groups / parts {
-                    let col = (g / heads * 3 * heads + g % heads) * 64;
-                    let mut tile = [[_mm512_setzero_ps(); 16]; 4];
-                    for base in (0..tokens).step_by(16) {
-                        let count = (tokens - base).min(16);
-                        for i in 0..count {
-                            let t = base + i;
-                            let src = x.as_ptr().add(t * 3 * pitch + col);
+vectorized! {
+    pub(in crate::cpu) fn run(
+        tokens: usize,
+        heads: usize,
+        scale: f32,
+        [x, q_scale, k_scale]: [&[f32]; 3],
+        dst: &mut [f32],
+        scratch: &mut [f32],
+    ) {
+        assert!((128..=320).contains(&tokens) && heads > 0);
+        let stride = tokens * 64;
+        let groups = dst.len() / stride;
+        assert!(
+            groups > 0
+                && groups.is_multiple_of(heads)
+                && dst.len() == groups * stride
+                && x.len() >= dst.len().checked_mul(3).unwrap()
+        );
+        let pitch = groups * 64;
+        let size = 3 * stride;
+        let parts = groups.min(scratch.len() / size);
+        assert!(parts > 0);
+        let factors = [q_scale[0], k_scale[0]];
+        let output = Output(dst.as_mut_ptr());
+        scratch[..parts * size]
+            .par_chunks_exact_mut(size)
+            .enumerate()
+            .for_each(|(part, tmp)| {
+                let (q, kv) = tmp.split_at_mut(stride);
+                let (k, v) = kv.split_at_mut(stride);
+                // SAFETY: each group selects one valid batch and head. All input
+                // rows have three head blocks and each output group owns disjoint
+                // columns for every token, even in the final overlapping query tile.
+                unsafe {
+                    let qs = v::splat(factors[0]);
+                    let ks = v::splat(factors[1]);
+                    for g in part * groups / parts..(part + 1) * groups / parts {
+                        let col = (g / heads * 3 * heads + g % heads) * 64;
+                        let mut tile = [[v::zero(); 16]; 4];
+                        for base in (0..tokens).step_by(16) {
+                            let count = (tokens - base).min(16);
+                            for i in 0..count {
+                                let t = base + i;
+                                let src = x.as_ptr().add(t * 3 * pitch + col);
+                                for (j, block) in tile.iter_mut().enumerate() {
+                                    let p = src.add(j * 16);
+                                    let offset = t * 64 + j * 16;
+                                    v::store(q.as_mut_ptr().add(offset), v::mul(v::load(p), qs));
+                                    block[i] = v::mul(v::load(p.add(heads * 64)), ks);
+                                    v::store(
+                                        v.as_mut_ptr().add(offset),
+                                        v::load(p.add(heads * 128)),
+                                    );
+                                }
+                            }
+                            let mask = ((1u32 << count) - 1) as u16;
                             for (j, block) in tile.iter_mut().enumerate() {
-                                let p = src.add(j * 16);
-                                let offset = t * 64 + j * 16;
-                                _mm512_storeu_ps(
-                                    q.as_mut_ptr().add(offset),
-                                    _mm512_mul_ps(_mm512_loadu_ps(p), qs),
-                                );
-                                block[i] = _mm512_mul_ps(_mm512_loadu_ps(p.add(heads * 64)), ks);
-                                _mm512_storeu_ps(
-                                    v.as_mut_ptr().add(offset),
-                                    _mm512_loadu_ps(p.add(heads * 128)),
-                                );
+                                heads::transpose16(block);
+                                for (i, &value) in block.iter().enumerate() {
+                                    let p = k.as_mut_ptr().add((j * 16 + i) * tokens + base);
+                                    v::mask_store(p, mask, value);
+                                }
                             }
                         }
-                        let mask = ((1u32 << count) - 1) as u16;
-                        for (j, block) in tile.iter_mut().enumerate() {
-                            heads::transpose16(block);
-                            for (i, &value) in block.iter().enumerate() {
-                                let p = k.as_mut_ptr().add((j * 16 + i) * tokens + base);
-                                _mm512_mask_storeu_ps(p, mask, value);
-                            }
-                        }
+                        attention_head::<6>(
+                            tokens,
+                            tokens,
+                            [64, pitch],
+                            [q, k, v],
+                            scale,
+                            output.ptr().add(g * 64),
+                        );
                     }
-                    attention_head::<6>(
-                        tokens,
-                        tokens,
-                        [64, pitch],
-                        [q, k, v],
-                        scale,
-                        output.ptr().add(g * 64),
-                    );
                 }
-            }
-        });
+            });
+    }
 }
 
 #[test]
 fn split_heads_match_visible_permutations_on_reused_scratch() -> Result<()> {
-    if !is_x86_feature_detected!("avx512f") {
+    if !v::enabled() {
         return Ok(());
     }
     for (batch, heads, tokens, threads) in [

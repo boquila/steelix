@@ -102,7 +102,7 @@ fn planar_pairs_keep_batch_edges_and_tile_order() {
         assert_eq!(candidate.input, p.outputs[0]);
         assert!(candidate.steps.is_empty());
         assert!(stem.scratch_len(64) > 0 && stem.scratch_len(64) <= p.slots[4].size);
-        if !is_x86_feature_detected!("avx512f") {
+        if !v::enabled() {
             continue;
         }
         // Direct compile keeps the permutation and both conventional kernels.

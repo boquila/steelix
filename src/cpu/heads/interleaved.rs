@@ -61,7 +61,7 @@ fn keep_observable_values_and_nonmatching_strides() {
 
 #[test]
 fn strided_values_match_explicit_layouts_across_samples_and_tails() -> Result<()> {
-    if !is_x86_feature_detected!("avx512f") {
+    if !v::enabled() {
         return Ok(());
     }
     let cpu = Cpu { threads: 4 };

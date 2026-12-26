@@ -15,7 +15,7 @@ fn compare(c: Conv) {
     );
     let bias = values(c.output[3], 13);
     let mut expected = vec![0.; n];
-    crate::cpu::conv(c, &x, &weights, &bias, &mut expected);
+    super::super::conv(c, &x, &weights, &bias, &mut expected);
     let mut actual = vec![f32::NAN; n];
     run(c, &x, &weights, &bias, &mut actual);
     for (i, (&a, &b)) in actual.iter().zip(&expected).enumerate() {
@@ -111,7 +111,7 @@ fn activation_extremes() {
                 );
             }
             for (x, y) in input.into_iter().zip(out) {
-                let expected = crate::cpu::activate(activation, x);
+                let expected = super::super::activate(activation, x);
                 if expected.is_nan() {
                     assert!(y.is_nan());
                 } else if !expected.is_finite() || expected == 0. {
@@ -139,48 +139,4 @@ fn unsupported_shapes_stay_generic() {
         kernel: [3, 1],
         ..conv(3, 16)
     }));
-}
-
-#[test]
-fn padding_skips_unknown_or_exceptional_weights() {
-    use crate::backend::{Slot, Step};
-    let c = Conv {
-        input: [1, 1, 1, 1],
-        output: [1, 1, 1, 8],
-        ..conv(1, 8)
-    };
-    let slot = |size| Slot {
-        size,
-        initial: None,
-    };
-    let mut plan = Plan {
-        input: 0,
-        input_shape: c.input.to_vec(),
-        outputs: vec![3],
-        output_shapes: vec![c.output.to_vec()],
-        slots: vec![slot(1), slot(72), slot(8), slot(8)],
-        steps: vec![Step {
-            op: Op::Conv(c),
-            src: vec![0, 1, 2],
-            dst: 3,
-            len: 8,
-        }],
-    };
-    let selected = |p: &Plan| {
-        let mut kernels = [Kernel::Generic];
-        select(p, &mut kernels);
-        matches!(kernels[0], Kernel::NeonConv)
-    };
-    plan.slots[2].initial = Some(vec![0.; 8]);
-    assert!(!selected(&plan));
-    for (i, v) in [(0, f32::INFINITY), (33, f32::NEG_INFINITY), (71, -f32::NAN)] {
-        let mut weights = vec![1.; 72];
-        weights[i] = v;
-        plan.slots[1].initial = Some(weights);
-        assert!(!selected(&plan));
-    }
-    plan.slots[1].initial = Some(vec![-f32::MAX; 72]);
-    assert!(selected(&plan));
-    plan.slots[2].initial = Some(vec![-0.; 8]);
-    assert!(!selected(&plan));
 }

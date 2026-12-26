@@ -633,7 +633,7 @@ Both runtimes used the same files, inputs and PC. Throughput counts each image, 
 
 ![Inputs per second, trial ranges and percentage change from ONNX Runtime](assets/performance-overview.png)
 
-[Startup](#model-load-times) · [Latency](#warm-latency) · [Batching](#batching) · [Memory](#memory) · [All metrics](#all-metrics) · [ONNX case study](hub.md) · [Ultralytics](ultralytics.md) · [Apple Silicon CPU](apple-cpu.md)
+[Startup](#model-load-times) · [Latency](#warm-latency) · [Batching](#batching) · [Memory](#memory) · [All metrics](#all-metrics) · [ONNX case study](hub.md) · [Ultralytics](ultralytics.md) · [Apple Silicon CPU](apple-cpu.md) · [AVX2 and NEON](cpu-simd.md)
 
 ## Model load times
 

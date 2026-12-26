@@ -422,7 +422,7 @@ impl Step {
                     && rows(period.checked_add(prefix)?).is_some()
                     && need(&[n, period, period])
             }
-            #[cfg(any(target_arch = "x86_64", feature = "wgpu"))]
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64", feature = "wgpu"))]
             Attention64 {
                 tokens, queries, ..
             } => {
@@ -431,18 +431,18 @@ impl Step {
                     .checked_mul(64)?;
                 (128..=320).contains(&tokens) && (1..=320).contains(&queries) && need(&[n, kv, kv])
             }
-            #[cfg(any(target_arch = "x86_64", feature = "wgpu"))]
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64", feature = "wgpu"))]
             Attention32 { tokens } => {
                 (32..=1024).contains(&tokens)
                     && tokens.is_multiple_of(32)
                     && n.is_multiple_of(tokens * 32)
                     && need(&[n, n, n, 1])
             }
-            #[cfg(any(target_arch = "x86_64", feature = "wgpu"))]
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64", feature = "wgpu"))]
             BiasGelu { width, .. } => {
                 width.is_multiple_of(16) && rows(width).is_some() && need(&[n, width])
             }
-            #[cfg(any(target_arch = "x86_64", feature = "wgpu"))]
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64", feature = "wgpu"))]
             BiasResidual { width, scaled } => {
                 width.is_multiple_of(16)
                     && rows(width).is_some()

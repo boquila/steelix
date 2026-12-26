@@ -2,14 +2,14 @@
 //! to reusable storage slots, including packed weights and the input.
 use crate::{Result, value::Tensor};
 
-#[cfg(any(target_arch = "x86_64", feature = "wgpu"))]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", feature = "wgpu"))]
 pub(crate) mod attention;
 mod direct;
-#[cfg(any(target_arch = "x86_64", feature = "wgpu"))]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", feature = "wgpu"))]
 pub(crate) mod post;
-#[cfg(any(target_arch = "x86_64", feature = "wgpu"))]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", feature = "wgpu"))]
 pub(crate) mod rotary;
-#[cfg(any(target_arch = "x86_64", feature = "wgpu"))]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", feature = "wgpu"))]
 mod select;
 
 pub(crate) const MAX_ELEMENTS: usize = 1 << 28;
@@ -313,7 +313,7 @@ pub enum Op {
         prefix: usize,
     },
     /// Internal kernel for softmax((Q @ transpose(K)) * scale) @ V.
-    #[cfg(any(target_arch = "x86_64", feature = "wgpu"))]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64", feature = "wgpu"))]
     #[doc(hidden)]
     #[non_exhaustive]
     Attention64 {
@@ -322,20 +322,20 @@ pub enum Op {
         scale: f32,
     },
     /// Attention with 32 channels per head, producing transposed values.
-    #[cfg(any(target_arch = "x86_64", feature = "wgpu"))]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64", feature = "wgpu"))]
     #[doc(hidden)]
     #[non_exhaustive]
     Attention32 {
         tokens: usize,
     },
-    #[cfg(any(target_arch = "x86_64", feature = "wgpu"))]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64", feature = "wgpu"))]
     #[doc(hidden)]
     #[non_exhaustive]
     BiasGelu {
         width: usize,
         kind: Map,
     },
-    #[cfg(any(target_arch = "x86_64", feature = "wgpu"))]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64", feature = "wgpu"))]
     #[doc(hidden)]
     #[non_exhaustive]
     BiasResidual {
@@ -393,7 +393,7 @@ impl Plan {
     }
 
     /// The last writer of a value, including multi-part concatenations.
-    #[cfg(any(target_arch = "x86_64", feature = "wgpu"))]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64", feature = "wgpu"))]
     pub(crate) fn producers(&self) -> Vec<Option<usize>> {
         let mut producer = vec![None; self.slots.len()];
         for (i, s) in self.steps.iter().enumerate() {

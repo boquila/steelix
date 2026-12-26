@@ -7,7 +7,7 @@ pub(super) fn fuse(plan: &mut Plan) -> Vec<Kernel> {
     let mut remaining = std::mem::take(&mut plan.steps).into_iter();
     while let Some(mut step) = remaining.next() {
         let mut kernel = Kernel::Generic;
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         if matches!(step.op, Op::RmsNorm { .. })
             && let Some(add) = remaining.as_slice().first()
             && let Some((skip, side)) =
@@ -22,7 +22,7 @@ pub(super) fn fuse(plan: &mut Plan) -> Vec<Kernel> {
         }
         // The layout conversion may be scheduled after unrelated branches.
         // Match only the exact, private NHWC value before assigning storage.
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         if let Op::Permute { shape, strides } = &step.op
             && let &[b, n, h, w] = shape.as_slice()
             && strides.as_slice() == [h * w * n, 1, w * n, n]
@@ -31,7 +31,7 @@ pub(super) fn fuse(plan: &mut Plan) -> Vec<Kernel> {
             && n >= 32
             && n.is_multiple_of(16)
             && (h * w).is_multiple_of(16)
-            && is_x86_feature_detected!("avx512f")
+            && v::enabled()
             && let Some(i) = plan.steps.iter().rposition(|s| s.dst == src)
             && matches!(kernels[i], Kernel::Generic)
             && let Op::Conv(c) = plan.steps[i].op
@@ -50,14 +50,14 @@ pub(super) fn fuse(plan: &mut Plan) -> Vec<Kernel> {
             kernels[i] = Kernel::ChannelsFirst;
             continue;
         }
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         if matches!(
             step.op,
             Op::Binary {
                 kind: Binary::Add,
                 ..
             }
-        ) && is_x86_feature_detected!("avx512f")
+        ) && v::enabled()
             && let Some((out, op, n)) =
                 simd::window::pattern(&step, remaining.as_slice(), &uses, &plan.slots)
         {
@@ -66,9 +66,9 @@ pub(super) fn fuse(plan: &mut Plan) -> Vec<Kernel> {
             kernels.push(op);
             continue;
         }
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         if uses[step.dst] == 1
-            && is_x86_feature_detected!("avx512f")
+            && v::enabled()
             && let Some((conv, n)) = joined(&step, remaining.as_slice(), &plan.slots)
         {
             let _ = remaining.nth(n - 1);
@@ -76,7 +76,7 @@ pub(super) fn fuse(plan: &mut Plan) -> Vec<Kernel> {
             kernels.push(Kernel::Joined);
             continue;
         }
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         if let Op::MaxPool {
             input: [b, _, _, c],
             output: [batch, _, _, n],
@@ -87,7 +87,7 @@ pub(super) fn fuse(plan: &mut Plan) -> Vec<Kernel> {
             && c > 0
             && step.src.len() == 1
             && step.src[0] != step.dst
-            && is_x86_feature_detected!("avx512f")
+            && v::enabled()
         {
             if let Some(count) = split_pool(
                 &step,
@@ -129,8 +129,8 @@ pub(super) fn fuse(plan: &mut Plan) -> Vec<Kernel> {
             if let [a, b, ..] = remaining.as_slice()
                 && resize_pair(&step, a, b)
             {
-                #[cfg(target_arch = "x86_64")]
-                if is_x86_feature_detected!("avx512f")
+                #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+                if v::enabled()
                     && uses[a.dst] == 1
                     && let Some(conv) = remaining.as_slice().get(2)
                     && let Op::Resize {
@@ -166,11 +166,11 @@ pub(super) fn fuse(plan: &mut Plan) -> Vec<Kernel> {
                 kernel = Kernel::ResizeConcat;
                 let _ = remaining.nth(1);
             }
-            #[cfg(target_arch = "x86_64")]
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
             if let Some(next) = remaining.as_slice().first()
                 && let Some(rows) = shuffle_rows(&step, next)
                 && plan.slots[step.src[1]].initial.is_some()
-                && is_x86_feature_detected!("avx512f")
+                && v::enabled()
             {
                 step.dst = next.dst;
                 kernel = Kernel::Subpixel(rows);
@@ -180,8 +180,8 @@ pub(super) fn fuse(plan: &mut Plan) -> Vec<Kernel> {
         plan.steps.push(step);
         kernels.push(kernel);
     }
-    #[cfg(target_arch = "x86_64")]
-    if is_x86_feature_detected!("avx512f") {
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    if v::enabled() {
         simd::split::fuse(plan, &mut kernels);
     }
     unpack_heads(plan, &mut kernels);
@@ -256,7 +256,7 @@ fn unpack_heads(plan: &mut Plan, kernels: &mut Vec<Kernel>) {
 
 // Each channel is independent. Pool directly into private channel slices
 // only when these adjacent copies account for every use, including outputs.
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn split_pool(
     pool: &Step,
     rest: &[Step],
@@ -375,7 +375,7 @@ pub(super) fn resize_concat(
 // The importer lowers a non-overlapping transposed convolution to a
 // pointwise convolution and [B,H,W,Y,X,C] -> [B,H,Y,W,X,C]. Each Y
 // subrow must consist entirely of complete packed channel panels.
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn shuffle_rows(step: &Step, next: &Step) -> Option<usize> {
     let Op::Conv(c) = step.op else { return None };
     let Op::Permute { shape, strides } = &next.op else {
@@ -403,7 +403,7 @@ fn shuffle_rows(step: &Step, next: &Step) -> Option<usize> {
 
 // Fold a contiguous channel concatenation into its only 1x1 consumer.
 // Keep the original fragment order so every accumulator sees the same K order.
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn joined(first: &Step, rest: &[Step], slots: &[Slot]) -> Option<(Step, usize)> {
     let Op::Copy {
         rows,
@@ -514,10 +514,10 @@ mod tests {
         p.output_shapes.push(vec![p.slots[id].size]);
     }
 
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     #[test]
     fn pooling_writes_private_channel_slices_and_keeps_observers() {
-        if !is_x86_feature_detected!("avx512f") {
+        if !v::enabled() {
             return;
         }
         for (average, c) in [(true, 48), (false, 35)] {
@@ -588,10 +588,10 @@ mod tests {
         }
     }
 
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     #[test]
     fn pooling_preserves_padded_divisors_nans_and_signed_zeros() {
-        if !is_x86_feature_detected!("avx512f") {
+        if !v::enabled() {
             return;
         }
         let mut x = values(2 * 4 * 5 * 35);
@@ -630,7 +630,7 @@ mod tests {
                 };
                 output[3] = 32;
                 let mut actual = vec![f32::NAN; 2 * oh * ow * 32];
-                // SAFETY: AVX-512F detected. The unaligned slice ends at the last input lane.
+                // SAFETY: SIMD support was checked. The unaligned slice ends at the last input lane.
                 unsafe {
                     simd::pool::run(&op, 3, &x, &mut actual);
                 }
@@ -652,7 +652,7 @@ mod tests {
         }
     }
 
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     #[test]
     fn projection_bias_checks_broadcast_shape_and_both_operand_orders() {
         let (m, k, n) = (21, 43, 64);
@@ -695,7 +695,7 @@ mod tests {
                     && p.steps[0].dst == 4
             };
             assert!(fused(p.clone()));
-            if is_x86_feature_detected!("avx512f") {
+            if v::enabled() {
                 parity(&p);
             }
             let mut observed = p.clone();
@@ -720,7 +720,7 @@ mod tests {
         }
     }
 
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     #[test]
     fn projection_stores_require_exact_operands_and_no_raw_observer() {
         for (m, k, n, paired) in [(17, 33, 64, false), (385, 769, 512, true)] {
@@ -798,14 +798,14 @@ mod tests {
                 let mut alias = p.clone();
                 alias.steps[1].src[1] = 2;
                 assert!(!fused(alias));
-                if is_x86_feature_detected!("avx512f") && (!paired || p.steps[1].src.len() == 4) {
+                if v::enabled() && (!paired || p.steps[1].src.len() == 4) {
                     parity(&p);
                 }
             }
         }
     }
 
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     #[test]
     fn projection_stores_reject_batched_matrices_and_partial_panels() {
         for (batch, n) in [(2, 64), (1, 48)] {
@@ -955,9 +955,9 @@ mod tests {
         let mut observed = p.clone();
         observe(&mut observed, 4);
         parity(&observed);
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         {
-            // Matching itself is safe to exercise without AVX-512.
+            // Matching itself is safe to exercise without SIMD.
             let take = |mut plan: Plan, wrong_layout: bool| {
                 plan.input = 1;
                 let mut transform = plan.steps.remove(0).op;
@@ -1010,8 +1010,8 @@ mod tests {
             ],
         );
         parity(&p);
-        #[cfg(target_arch = "x86_64")]
-        if is_x86_feature_detected!("avx512f") {
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        if v::enabled() {
             assert!(matches!(
                 fuse(&mut p.clone()).as_slice(),
                 [Kernel::Upsample(5)]
@@ -1028,10 +1028,10 @@ mod tests {
         parity(&p);
     }
 
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     #[test]
     fn channels_first_keeps_planes_and_independent_branches() {
-        if !is_x86_feature_detected!("avx512f") {
+        if !v::enabled() {
             return;
         }
         // The last tile in every sample contains just sixteen pixels.
@@ -1134,7 +1134,7 @@ mod tests {
                 slot.initial.as_mut().unwrap().rotate_left(11 * i);
             }
             parity(&p);
-            #[cfg(target_arch = "x86_64")]
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
             {
                 let matches = |q: &Plan| joined(&q.steps[0], &q.steps[1..], &q.slots).is_some();
                 assert!(matches(&p));
@@ -1144,7 +1144,7 @@ mod tests {
                 let mut residual = p.clone();
                 residual.steps[parts].src.push(0);
                 assert!(!matches(&residual));
-                if is_x86_feature_detected!("avx512f") {
+                if v::enabled() {
                     assert!(matches!(fuse(&mut p.clone()).as_slice(), [Kernel::Joined]));
                 }
             }
@@ -1176,7 +1176,7 @@ mod tests {
             ]);
             let p = graph(&[64, 16320, 16384, 16384, 10, 6, 16400], &[1, 4, 5], steps);
             parity(&p);
-            #[cfg(target_arch = "x86_64")]
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
             let count = |mut plan: Plan| {
                 let mut kernels = fuse(&mut plan);
                 stitch::fuse(&mut plan, &mut kernels);
@@ -1198,7 +1198,7 @@ mod tests {
                     })
                     .count()
             };
-            #[cfg(target_arch = "x86_64")]
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
             {
                 assert_eq!(count(p.clone()), 2);
                 let mut unaligned = p.clone();
@@ -1209,7 +1209,7 @@ mod tests {
             for id in 2..=mid {
                 let mut observed = p.clone();
                 observe(&mut observed, id);
-                #[cfg(target_arch = "x86_64")]
+                #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
                 assert_eq!(count(observed.clone()), 0);
                 parity(&observed);
             }
@@ -1257,7 +1257,7 @@ mod tests {
         assert_eq!(fuse(&mut p).len(), 3);
     }
 
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     #[test]
     fn subpixel_matches_packed_conv_with_partial_final_tile() {
         let c = Conv {
@@ -1295,7 +1295,7 @@ mod tests {
         };
         assert_eq!(shuffle_rows(&trailing_pad, &perm), None);
         let mut p = graph(&[220, 960, 192, 8448, 8448], &[1, 2], vec![conv, perm]);
-        if is_x86_feature_detected!("avx512f") {
+        if v::enabled() {
             assert!(matches!(
                 fuse(&mut p.clone()).as_slice(),
                 [Kernel::Subpixel(3)]

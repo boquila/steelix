@@ -342,7 +342,7 @@ fn operators_require_exact_source_counts_and_complete_spans() {
         48,
         &[48, 16, 16],
     );
-    #[cfg(any(target_arch = "x86_64", feature = "wgpu"))]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64", feature = "wgpu"))]
     {
         check(Op::Attention32 { tokens: 32 }, 1024, &[1024, 1024, 1024, 1]);
         check(
