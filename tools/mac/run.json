@@ -1,6 +1,6 @@
 {
   "baseline": "74097df250466fc97209e92a1aabf1ef9d486f36",
-  "candidate": "50be6d88b18a9ad8067b80926b8073c3b9c59f8d",
+  "candidate": "f36dadf9842c1bfc20f5b5b811ce055bb899d212",
   "models": [
     "yolov11n",
     "dinov3-vits16"
@@ -14,5 +14,5 @@
   "trials": 3,
   "runs": 5,
   "full": true,
-  "cpu_isa": "avx2"
+  "cpu_isa": "neon"
 }
