@@ -1,12 +1,12 @@
 //! Read projected tokens in [batch, token, head, channel] order and write
 //! rotated query or transposed key heads directly to the consumer.
 use super::*;
-use std::arch::x86_64::*;
+use v::Block;
 
 pub(super) use crate::backend::rotary::{Layout, pattern};
 
 pub(super) fn fuse(p: &mut Plan, mut kernels: Vec<Kernel>) -> Vec<Kernel> {
-    if !is_x86_feature_detected!("avx512f")
+    if !v::enabled()
         || !p
             .steps
             .iter()
@@ -77,7 +77,7 @@ pub(super) fn interleave(p: &mut Plan, kernels: &mut Vec<Kernel>) {
     kernels.retain(|_| !skip.next().unwrap());
 }
 
-#[target_feature(enable = "avx512f")]
+vectorized! {
 pub(super) fn run(
     Layout {
         heads,
@@ -111,8 +111,8 @@ pub(super) fn run(
             // SAFETY: base selects one head of a complete sample. Every token
             // has 64 contiguous channels and every rotated token has a table row.
             unsafe {
-                let factor = _mm512_set1_ps(scale.unwrap_or(1.));
-                let mut tile = [[_mm512_setzero_ps(); 16]; 4];
+                let factor = v::splat(scale.unwrap_or(1.));
+                let mut tile = [[v::zero(); 16]; 4];
                 for t in (0..tokens).step_by(16) {
                     let count = (tokens - t).min(16);
                     for r in 0..count {
@@ -120,8 +120,8 @@ pub(super) fn run(
                         let src = x.as_ptr().add(base + offset * heads);
                         for j in 0..2 {
                             let col = j * 16;
-                            let lo = _mm512_loadu_ps(src.add(col));
-                            let hi = _mm512_loadu_ps(src.add(col + 32));
+                            let lo = v::load(src.add(col));
+                            let hi = v::load(src.add(col + 32));
                             let (lo, hi) = if offset < prefix {
                                 (lo, hi)
                             } else {
@@ -130,26 +130,26 @@ pub(super) fn run(
                                 let s = sin.as_ptr().add(d);
                                 // Keep the original two products and the addition
                                 // separate. Apply the scalar only after rotation.
-                                let neg = _mm512_mul_ps(hi, _mm512_set1_ps(-1.));
-                                let a = _mm512_add_ps(
-                                    _mm512_mul_ps(lo, _mm512_loadu_ps(c)),
-                                    _mm512_mul_ps(neg, _mm512_loadu_ps(s)),
+                                let neg = v::mul(hi, v::splat(-1.));
+                                let a = v::add(
+                                    v::mul(lo, v::load(c)),
+                                    v::mul(neg, v::load(s)),
                                 );
-                                let b = _mm512_add_ps(
-                                    _mm512_mul_ps(hi, _mm512_loadu_ps(c.add(32))),
-                                    _mm512_mul_ps(lo, _mm512_loadu_ps(s.add(32))),
+                                let b = v::add(
+                                    v::mul(hi, v::load(c.add(32))),
+                                    v::mul(lo, v::load(s.add(32))),
                                 );
                                 (a, b)
                             };
-                            let lo = _mm512_mask_mul_ps(lo, mask, lo, factor);
-                            let hi = _mm512_mask_mul_ps(hi, mask, hi, factor);
+                            let lo = v::scale_masked(lo, mask, factor);
+                            let hi = v::scale_masked(hi, mask, factor);
                             if transpose {
                                 tile[j][r] = lo;
                                 tile[j + 2][r] = hi;
                             } else {
                                 let ptr = out.as_mut_ptr().add(offset + col);
-                                _mm512_storeu_ps(ptr, lo);
-                                _mm512_storeu_ps(ptr.add(32), hi);
+                                v::store(ptr, lo);
+                                v::store(ptr.add(32), hi);
                             }
                         }
                     }
@@ -160,13 +160,14 @@ pub(super) fn run(
                             // Only the first count lanes were supplied in the last tile.
                             for (c, &v) in rows.iter().enumerate() {
                                 let ptr = out.as_mut_ptr().add((16 * j + c) * tokens + t);
-                                _mm512_mask_storeu_ps(ptr, mask, v);
+                                v::mask_store(ptr, mask, v);
                             }
                         }
                     }
                 }
             }
         });
+}
 }
 
 // Matrix transposes sometimes split the channel axis into heads. Only
@@ -203,7 +204,7 @@ pub(super) fn transpose_layout(shape: &[usize], strides: &[usize], len: usize) -
 
 // SAFETY: rows and cols must be the whole-tile dimensions returned
 // by transpose_layout for this destination.
-#[target_feature(enable = "avx512f")]
+vectorized! {
 pub(super) unsafe fn transpose(rows: usize, cols: usize, src: &[f32], dst: &mut [f32]) {
     assert!(src.len() >= dst.len());
     dst.par_chunks_exact_mut(16 * rows)
@@ -217,15 +218,16 @@ pub(super) unsafe fn transpose(rows: usize, cols: usize, src: &[f32], dst: &mut 
                 // multiples of 16 and the matrices cover the full output.
                 unsafe {
                     let mut tile = std::array::from_fn(|j| {
-                        _mm512_loadu_ps(src.as_ptr().add(base + (r + j) * cols))
+                        v::load(src.as_ptr().add(base + (r + j) * cols))
                     });
                     transpose16(&mut tile);
                     for (j, &v) in tile.iter().enumerate() {
-                        _mm512_storeu_ps(block.as_mut_ptr().add(j * rows + r), v);
+                        v::store(block.as_mut_ptr().add(j * rows + r), v);
                     }
                 }
             }
         });
+}
 }
 
 #[test]
@@ -249,7 +251,7 @@ fn transpose_accepts_only_whole_matrices_and_preserves_every_lane() {
     ] {
         assert!(transpose_layout(&n, &p, n.iter().product()).is_none());
     }
-    if !is_x86_feature_detected!("avx512f") {
+    if !v::enabled() {
         return;
     }
     let x = (0..len)
@@ -264,32 +266,33 @@ fn transpose_accepts_only_whole_matrices_and_preserves_every_lane() {
     }
 }
 
-#[target_feature(enable = "avx512f")]
-pub(super) fn transpose16(rows: &mut [__m512; 16]) {
+vectorized! {
+pub(super) fn transpose16(rows: &mut [Block; 16]) {
     for group in rows.as_chunks_mut::<4>().0 {
         let [a, b, c, d] = *group;
-        let ab0 = _mm512_unpacklo_ps(a, b);
-        let ab1 = _mm512_unpackhi_ps(a, b);
-        let cd0 = _mm512_unpacklo_ps(c, d);
-        let cd1 = _mm512_unpackhi_ps(c, d);
+        let ab0 = v::unpacklo(a, b);
+        let ab1 = v::unpackhi(a, b);
+        let cd0 = v::unpacklo(c, d);
+        let cd1 = v::unpackhi(c, d);
         *group = [
-            _mm512_shuffle_ps::<0x44>(ab0, cd0),
-            _mm512_shuffle_ps::<0xee>(ab0, cd0),
-            _mm512_shuffle_ps::<0x44>(ab1, cd1),
-            _mm512_shuffle_ps::<0xee>(ab1, cd1),
+            v::shuffle::<0x44>(ab0, cd0),
+            v::shuffle::<0xee>(ab0, cd0),
+            v::shuffle::<0x44>(ab1, cd1),
+            v::shuffle::<0xee>(ab1, cd1),
         ];
     }
     for i in 0..4 {
         let [a, b, c, d] = [rows[i], rows[i + 4], rows[i + 8], rows[i + 12]];
-        let ab0 = _mm512_shuffle_f32x4::<0x88>(a, b);
-        let ab1 = _mm512_shuffle_f32x4::<0xdd>(a, b);
-        let cd0 = _mm512_shuffle_f32x4::<0x88>(c, d);
-        let cd1 = _mm512_shuffle_f32x4::<0xdd>(c, d);
-        rows[i] = _mm512_shuffle_f32x4::<0x88>(ab0, cd0);
-        rows[i + 4] = _mm512_shuffle_f32x4::<0x88>(ab1, cd1);
-        rows[i + 8] = _mm512_shuffle_f32x4::<0xdd>(ab0, cd0);
-        rows[i + 12] = _mm512_shuffle_f32x4::<0xdd>(ab1, cd1);
+        let ab0 = v::groups::<0x88>(a, b);
+        let ab1 = v::groups::<0xdd>(a, b);
+        let cd0 = v::groups::<0x88>(c, d);
+        let cd1 = v::groups::<0xdd>(c, d);
+        rows[i] = v::groups::<0x88>(ab0, cd0);
+        rows[i + 4] = v::groups::<0x88>(ab1, cd1);
+        rows[i + 8] = v::groups::<0xdd>(ab0, cd0);
+        rows[i + 12] = v::groups::<0xdd>(ab1, cd1);
     }
+}
 }
 
 #[test]
@@ -302,7 +305,7 @@ fn rotated_heads_preserve_prefix_and_odd_final_key_tiles() {
         if !matches!(p.steps.last().unwrap().op, Op::Binary { .. }) {
             x[0] = f32::from_bits(0x7f800001);
         }
-        if is_x86_feature_detected!("avx512f") {
+        if v::enabled() {
             let eval = |mut exec: Box<dyn Executable>| {
                 let mut out = Tensor {
                     typed: Default::default(),

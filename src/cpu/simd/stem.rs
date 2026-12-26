@@ -119,7 +119,7 @@ impl Planar {
     fn work(&self) -> usize {
         (self.shape[2] / 2 + 1) * self.first.b.len() * 3
     }
-    #[target_feature(enable = "avx512f")]
+    vectorized! {
     fn outer(&self, x: &[f32], y: usize, dst: &mut [f32]) {
         match (self.kernel, self.first.b.len()) {
             (3, 16) => self.outer_panels::<3, 1, true>(x, y, dst, 0),
@@ -128,8 +128,9 @@ impl Planar {
             _ => unreachable!(),
         }
     }
+    }
 
-    #[target_feature(enable = "avx512f")]
+    vectorized! {
     fn outer_wide<const K: usize>(&self, x: &[f32], y: usize, dst: &mut [f32]) {
         // Pair adjacent 16-channel panels to share RGB broadcasts. One
         // complete panel can remain when the width is not divisible by 32.
@@ -142,8 +143,9 @@ impl Planar {
             self.outer_panels::<K, 1, false>(x, y, dst, end);
         }
     }
+    }
 
-    #[target_feature(enable = "avx512f")]
+    vectorized! {
     fn outer_panels<const K: usize, const V: usize, const SINGLE: bool>(
         &self,
         x: &[f32],
@@ -160,7 +162,7 @@ impl Planar {
         // because the six-tap window can extend past the right edge.
         unsafe {
             let init: [_; V] = std::array::from_fn(|v| {
-                _mm512_loadu_ps(self.first.b.as_ptr().add(channel + 16 * v))
+                v::load(self.first.b.as_ptr().add(channel + 16 * v))
             });
             for a in (0..w / 2).step_by(PIXELS) {
                 let mut sums = [init; PIXELS];
@@ -170,7 +172,7 @@ impl Planar {
                         let ix = (2 * a + t).wrapping_sub(pad);
                         for c in 0..3 {
                             let kernel: [_; V] = std::array::from_fn(|v| {
-                                _mm512_loadu_ps(self.first.w.as_ptr().add(
+                                v::load(self.first.w.as_ptr().add(
                                     (channel + 16 * v) * K * K * 3 + ((r * K + t) * 3 + c) * 16,
                                 ))
                             });
@@ -182,17 +184,17 @@ impl Planar {
                                     } else {
                                         0.
                                     };
-                                    let value = _mm512_set1_ps(value);
+                                    let value = v::splat(value);
                                     for i in 0..V {
-                                        s[i] = _mm512_fmadd_ps(value, kernel[i], s[i]);
+                                        s[i] = v::fmadd(value, kernel[i], s[i]);
                                     }
                                 }
                             } else {
                                 let ptr = x.as_ptr().add(c * plane + iy * w + ix);
                                 for (p, s) in sums.iter_mut().enumerate() {
-                                    let value = _mm512_set1_ps(*ptr.add(2 * p));
+                                    let value = v::splat(*ptr.add(2 * p));
                                     for i in 0..V {
-                                        s[i] = _mm512_fmadd_ps(value, kernel[i], s[i]);
+                                        s[i] = v::fmadd(value, kernel[i], s[i]);
                                     }
                                 }
                             }
@@ -201,7 +203,7 @@ impl Planar {
                 }
                 for (p, s) in sums.into_iter().enumerate() {
                     for (i, value) in s.into_iter().enumerate() {
-                        _mm512_storeu_ps(
+                        v::store(
                             dst.as_mut_ptr()
                                 .add((a + p + 1) * channels + channel + 16 * i),
                             finish(value, self.first.act),
@@ -211,8 +213,9 @@ impl Planar {
             }
         }
     }
+    }
 
-    #[target_feature(enable = "avx512f")]
+    vectorized! {
     fn inner(&self, window: &[&mut [f32]; 3], dst: &mut [f32]) {
         if self.first.b.len() == 16 && self.second.b.len() == 32 {
             self.inner_panels::<true>(window, dst);
@@ -220,8 +223,9 @@ impl Planar {
             self.inner_panels::<false>(window, dst);
         }
     }
+    }
 
-    #[target_feature(enable = "avx512f")]
+    vectorized! {
     fn inner_panels<const SINGLE: bool>(&self, window: &[&mut [f32]; 3], dst: &mut [f32]) {
         let ic = if SINGLE { 16 } else { self.first.b.len() };
         let oc = if SINGLE { 32 } else { self.second.b.len() };
@@ -232,7 +236,7 @@ impl Planar {
         unsafe {
             for col in (0..oc).step_by(32) {
                 let b = self.second.b.as_ptr().add(col);
-                let init = [_mm512_loadu_ps(b), _mm512_loadu_ps(b.add(16))];
+                let init = [v::load(b), v::load(b.add(16))];
                 let weights = self.second.w.as_ptr().add(col * 3 * depth);
                 for (p, out) in dst.chunks_exact_mut(8 * oc).enumerate() {
                     let mut acc = [init; 8];
@@ -240,26 +244,27 @@ impl Planar {
                         let x = src.as_ptr().add(p * 8 * 2 * ic);
                         for i in 0..depth {
                             let ptr = weights.add((r * depth + i) * 32);
-                            let lo = _mm512_loadu_ps(ptr);
-                            let hi = _mm512_loadu_ps(ptr.add(16));
+                            let lo = v::load(ptr);
+                            let hi = v::load(ptr.add(16));
                             for (j, a) in acc.iter_mut().enumerate() {
-                                let v = _mm512_set1_ps(*x.add(j * 2 * ic + i));
-                                a[0] = _mm512_fmadd_ps(lo, v, a[0]);
-                                a[1] = _mm512_fmadd_ps(hi, v, a[1]);
+                                let v = v::splat(*x.add(j * 2 * ic + i));
+                                a[0] = v::fmadd(lo, v, a[0]);
+                                a[1] = v::fmadd(hi, v, a[1]);
                             }
                         }
                     }
                     for (sums, chunk) in acc.into_iter().zip(out.chunks_exact_mut(oc)) {
                         let ptr = chunk.as_mut_ptr().add(col);
-                        _mm512_storeu_ps(ptr, finish(sums[0], self.second.act));
-                        _mm512_storeu_ps(ptr.add(16), finish(sums[1], self.second.act));
+                        v::store(ptr, finish(sums[0], self.second.act));
+                        v::store(ptr.add(16), finish(sums[1], self.second.act));
                     }
                 }
             }
         }
     }
+    }
 
-    #[target_feature(enable = "avx512f")]
+    vectorized! {
     pub(in crate::cpu) fn run(&self, x: &[f32], dst: &mut [f32], scratch: &mut [f32]) {
         let [batch, h, w, _] = self.shape;
         let plane = h * w;
@@ -297,6 +302,7 @@ impl Planar {
                     window.swap(0, 2);
                 }
             });
+    }
     }
 }
 const PIXELS: usize = 8;

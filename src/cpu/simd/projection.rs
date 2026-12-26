@@ -14,33 +14,30 @@ pub(super) fn compact(k: usize, n: usize, weights: &[f32]) -> bool {
 }
 
 // SAFETY: p points to WORDS readable f32 values, where WORDS is 16 or 32.
+vectorized! {
 #[inline]
-#[target_feature(enable = "avx512f")]
-pub(super) unsafe fn load<const WORDS: usize>(p: *const f32) -> [__m512; 2] {
+pub(super) unsafe fn load<const WORDS: usize>(p: *const f32) -> [Block; 2] {
     const { assert!(WORDS == 16 || WORDS == 32) };
     unsafe {
         if WORDS == 16 {
-            let bits = _mm512_loadu_si512(p.cast());
-            [
-                _mm512_castsi512_ps(_mm512_slli_epi32::<16>(bits)),
-                _mm512_castsi512_ps(_mm512_and_si512(bits, _mm512_set1_epi32(-65536))),
-            ]
+            v::unpack_bfloat(p)
         } else {
-            [_mm512_loadu_ps(p), _mm512_loadu_ps(p.add(16))]
+            [v::load(p), v::load(p.add(16))]
         }
     }
+}
 }
 
 // Only complete 48- or 64-column bands are assigned to a worker.
 // Six rows use 18 or 24 accumulators and at most four weight vectors.
 // Keep the post-op outside the K loop and store each result once.
-#[target_feature(enable = "avx512f")]
+vectorized! {
 pub(super) unsafe fn whole<const V: usize>(
     [m, k, n]: [usize; 3],
     x: &[f32],
     weights: &[f32],
     dst: &mut [f32],
-    finish: impl Fn(__m512, usize, usize) -> __m512 + Sync,
+    finish: impl Fn(Block, usize, usize) -> Block + Sync,
 ) {
     const { assert!(V == 3 || V == 4) };
     let width = V * 16;
@@ -63,13 +60,13 @@ pub(super) unsafe fn whole<const V: usize>(
                 let rows = (m - start).min(6);
                 let input: [_; 6] =
                     std::array::from_fn(|r| x.as_ptr().add((start + r.min(rows - 1)) * k));
-                let mut acc = [[_mm512_setzero_ps(); V]; 6];
+                let mut acc = [[v::zero(); V]; 6];
                 for t in 0..k {
-                    let w: [_; V] = std::array::from_fn(|v| _mm512_loadu_ps(ptr[v].add(t * 32)));
+                    let w: [_; V] = std::array::from_fn(|v| v::load(ptr[v].add(t * 32)));
                     for (r, row) in acc.iter_mut().enumerate() {
-                        let scalar = _mm512_set1_ps(*input[r].add(t));
+                        let scalar = v::splat(*input[r].add(t));
                         for j in 0..V {
-                            row[j] = _mm512_fmadd_ps(scalar, w[j], row[j]);
+                            row[j] = v::fmadd(scalar, w[j], row[j]);
                         }
                     }
                 }
@@ -77,18 +74,19 @@ pub(super) unsafe fn whole<const V: usize>(
                     for (j, &z) in row.iter().enumerate() {
                         let column = col + j * 16;
                         let offset = (start + r) * n + column;
-                        _mm512_storeu_ps(out.ptr().add(offset), finish(z, column, offset));
+                        v::store(out.ptr().add(offset), finish(z, column, offset));
                     }
                 }
             }
         }
     });
 }
+}
 
 // For wide projections, a complete weight panel can exceed the private
 // cache. Visit consecutive panels together in strips of up to 32 KiB and reuse the same
 // input rows across all panels. Accumulate in output storage, in K order.
-#[target_feature(enable = "avx512f")]
+vectorized! {
 pub(super) unsafe fn blocked<const PANELS: usize, const WORDS: usize>(
     m: usize,
     k: usize,
@@ -135,9 +133,10 @@ pub(super) unsafe fn blocked<const PANELS: usize, const WORDS: usize>(
         }
     });
 }
+}
 
+vectorized! {
 #[inline]
-#[target_feature(enable = "avx512f")]
 unsafe fn strip<const R: usize, const WORDS: usize>(
     x: *const f32,
     b: *const f32,
@@ -147,31 +146,32 @@ unsafe fn strip<const R: usize, const WORDS: usize>(
     rows: usize,
     range: std::ops::Range<usize>,
 ) {
-    let mut acc = [[_mm512_setzero_ps(); 2]; R];
+    let mut acc = [[v::zero(); 2]; R];
     // SAFETY: blocked() passes 1..=R valid rows and the strip never
     // crosses k. Replicate the last input for any unused accumulator.
     unsafe {
         if range.start != 0 {
             for (j, a) in acc.iter_mut().take(rows).enumerate() {
                 let p = dst.add(j * n);
-                a[0] = _mm512_loadu_ps(p);
-                a[1] = _mm512_loadu_ps(p.add(16));
+                a[0] = v::load(p);
+                a[1] = v::load(p.add(16));
             }
         }
         for t in range {
             let [w0, w1] = load::<WORDS>(b.add(t * WORDS));
             for (j, a) in acc.iter_mut().enumerate() {
-                let v = _mm512_set1_ps(*x.add(j.min(rows - 1) * k + t));
-                a[0] = _mm512_fmadd_ps(v, w0, a[0]);
-                a[1] = _mm512_fmadd_ps(v, w1, a[1]);
+                let v = v::splat(*x.add(j.min(rows - 1) * k + t));
+                a[0] = v::fmadd(v, w0, a[0]);
+                a[1] = v::fmadd(v, w1, a[1]);
             }
         }
         for (j, a) in acc.iter().take(rows).enumerate() {
             let p = dst.add(j * n);
-            _mm512_storeu_ps(p, a[0]);
-            _mm512_storeu_ps(p.add(16), a[1]);
+            v::store(p, a[0]);
+            v::store(p.add(16), a[1]);
         }
     }
+}
 }
 
 // Split only when whole bands would leave workers idle.
@@ -207,14 +207,14 @@ impl Slabs {
 // A pair of existing 32-column panels forms one 64-column output band.
 // Use six query rows so all 24 accumulators and four weight vectors can
 // stay in registers. A depth of 128 touches at most 32 KiB of paired weights.
-#[target_feature(enable = "avx512f")]
+vectorized! {
 pub(super) unsafe fn paired<const WORDS: usize>(
     slabs: Slabs,
     [m, k, n]: [usize; 3],
     x: &[f32],
     weights: &[f32],
     dst: &mut [f32],
-    finish: impl Fn(__m512, usize, usize) -> __m512 + Sync,
+    finish: impl Fn(Block, usize, usize) -> Block + Sync,
 ) {
     const DEPTH: usize = 128;
     let out = Output(dst.as_mut_ptr());
@@ -258,9 +258,10 @@ pub(super) unsafe fn paired<const WORDS: usize>(
         }
     });
 }
+}
 
+vectorized! {
 #[inline]
-#[target_feature(enable = "avx512f")]
 unsafe fn band<const WORDS: usize>(
     [k, n, col]: [usize; 3],
     x: &[f32],
@@ -268,7 +269,7 @@ unsafe fn band<const WORDS: usize>(
     dst: *mut f32,
     rows: std::ops::Range<usize>,
     depth: std::ops::Range<usize>,
-    finish: impl Fn(__m512, usize, usize) -> __m512,
+    finish: impl Fn(Block, usize, usize) -> Block,
 ) {
     let full = rows.start + rows.len() / 6 * 6;
     // SAFETY: paired supplies complete rows, and the two panels cover
@@ -298,9 +299,10 @@ unsafe fn band<const WORDS: usize>(
         }
     }
 }
+}
 
+vectorized! {
 #[inline]
-#[target_feature(enable = "avx512f")]
 unsafe fn pair<const R: usize, const WORDS: usize>(
     x: *const f32,
     w: *const f32,
@@ -308,15 +310,15 @@ unsafe fn pair<const R: usize, const WORDS: usize>(
     k: usize,
     n: usize,
     range: std::ops::Range<usize>,
-    finish: impl Fn(__m512, usize, usize) -> __m512,
+    finish: impl Fn(Block, usize, usize) -> Block,
 ) {
-    let mut acc = [[_mm512_setzero_ps(); 4]; R];
+    let mut acc = [[v::zero(); 4]; R];
     // SAFETY: paired supplies R full rows and two adjacent k-by-32 panels.
     unsafe {
         if range.start != 0 {
             for (r, row) in acc.iter_mut().enumerate() {
                 for (j, a) in row.iter_mut().enumerate() {
-                    *a = _mm512_loadu_ps(dst.add(r * n + j * 16));
+                    *a = v::load(dst.add(r * n + j * 16));
                 }
             }
         }
@@ -326,23 +328,24 @@ unsafe fn pair<const R: usize, const WORDS: usize>(
             let [c, d] = load::<WORDS>(hi.add(t * WORDS));
             let values = [a, b, c, d];
             for (r, row) in acc.iter_mut().enumerate() {
-                let v = _mm512_set1_ps(*x.add(r * k + t));
+                let v = v::splat(*x.add(r * k + t));
                 for j in 0..4 {
-                    row[j] = _mm512_fmadd_ps(v, values[j], row[j]);
+                    row[j] = v::fmadd(v, values[j], row[j]);
                 }
             }
         }
         for (r, row) in acc.iter().enumerate() {
             for (j, &a) in row.iter().enumerate() {
-                _mm512_storeu_ps(dst.add(r * n + j * 16), finish(a, r, j * 16));
+                v::store(dst.add(r * n + j * 16), finish(a, r, j * 16));
             }
         }
     }
 }
+}
 
 #[test]
 fn strips_match_unblocked_panels_for_full_and_partial_rows() {
-    if !is_x86_feature_detected!("avx512f") {
+    if !v::enabled() {
         return;
     }
     let (k, n) = (531, 256);
@@ -370,7 +373,7 @@ fn strips_match_unblocked_panels_for_full_and_partial_rows() {
 
 #[test]
 fn paired_panels_keep_k_order_and_all_row_tails() {
-    if !is_x86_feature_detected!("avx512f") {
+    if !v::enabled() {
         return;
     }
     let values = |length: usize| {
@@ -472,7 +475,7 @@ fn whole_bands_only_refine_unmasked_f32_direct_projections() {
 
 #[test]
 fn whole_bands_keep_k_order_and_finish_every_row_tail() {
-    if !is_x86_feature_detected!("avx512f") {
+    if !v::enabled() {
         return;
     }
     let values = |length: usize| {
@@ -494,7 +497,7 @@ fn whole_bands_keep_k_order_and_finish_every_row_tail() {
         let mut reference = vec![0.; m * n];
         let mut actual = vec![f32::NAN; m * n];
         for op in [post::Finish::Gelu(Map::Gelu), post::Finish::Residual(true)] {
-            // SAFETY: AVX-512F detected. All routes have complete FP32 panels.
+            // SAFETY: the selected SIMD features detected. All routes have complete FP32 panels.
             unsafe {
                 projected(op, Panels::Direct, [m, k, n], src, &mut reference);
                 for layout in [Panels::Whole48, Panels::Whole64] {
@@ -543,7 +546,7 @@ fn plan_splits_only_when_workers_need_more_bands() {
 
 #[test]
 fn paired_projection_finishes_only_after_the_last_strip() {
-    if !is_x86_feature_detected!("avx512f") {
+    if !v::enabled() {
         return;
     }
     let values = |length: usize| {
@@ -569,7 +572,7 @@ fn paired_projection_finishes_only_after_the_last_strip() {
         ];
         let src = |i: usize| input[i].as_slice();
         let mut raw = vec![0.; m * n];
-        // SAFETY: the CPU supports AVX-512 and all matrices have whole panel pairs.
+        // SAFETY: the CPU supports SIMD and all matrices have whole panel pairs.
         unsafe {
             linear::<false>(Panels::Strip32, [m, k, n], src(0), src(1), &mut raw);
         }

@@ -147,7 +147,7 @@ pub(in crate::cpu) fn pattern(
     Some((out, Kernel::Window { groups, heads }, n))
 }
 
-#[target_feature(enable = "avx512f")]
+vectorized! {
 pub(in crate::cpu) fn run(
     [groups, heads, t]: [usize; 3],
     [packed, bias, scale, relative]: [&[f32]; 4],
@@ -167,7 +167,7 @@ pub(in crate::cpu) fn run(
             let qkv = &packed[window * span..][..span];
             let relative = &relative[h * t * t..][..t * t];
             let mask = mask.map(|x| &x[(window % groups) * t * t..][..t * t]);
-            // SAFETY: this kernel runs only on AVX-512 workers. The slices
+            // SAFETY: this kernel runs only on SIMD workers. The slices
             // above cover a complete window, including every head.
             unsafe {
                 match t {
@@ -179,8 +179,9 @@ pub(in crate::cpu) fn run(
             }
         });
 }
+}
 
-#[target_feature(enable = "avx512f")]
+vectorized! {
 unsafe fn head<const T: usize>(
     [h, pitch]: [usize; 2],
     [packed, bias, relative]: [&[f32]; 3],
@@ -195,27 +196,27 @@ unsafe fn head<const T: usize>(
     // bias contain three pitches. T is a multiple of 16. Transpose
     // complete 16x16 key tiles and process eight queries at a time.
     unsafe {
-        let factor = _mm512_set1_ps(scale);
+        let factor = v::splat(scale);
         for col in [0, 16] {
             let start = h * 32 + col;
-            let load = |offset| _mm512_loadu_ps(bias.as_ptr().add(start + offset));
+            let load = |offset| v::load(bias.as_ptr().add(start + offset));
             let (bq, bk, bv) = (load(0), load(pitch), load(2 * pitch));
             for base in (0..T).step_by(16) {
-                let mut tile = [_mm512_setzero_ps(); 16];
+                let mut tile = [v::zero(); 16];
                 for (j, key) in tile.iter_mut().enumerate() {
                     let i = base + j;
                     let p = packed.as_ptr().add(i * 3 * pitch + start);
-                    let x = _mm512_add_ps(bq, _mm512_loadu_ps(p));
-                    _mm512_storeu_ps(q[i].as_mut_ptr().add(col), _mm512_mul_ps(x, factor));
-                    *key = _mm512_add_ps(bk, _mm512_loadu_ps(p.add(pitch)));
-                    _mm512_storeu_ps(
+                    let x = v::add(bq, v::load(p));
+                    v::store(q[i].as_mut_ptr().add(col), v::mul(x, factor));
+                    *key = v::add(bk, v::load(p.add(pitch)));
+                    v::store(
                         v[i].as_mut_ptr().add(col),
-                        _mm512_add_ps(bv, _mm512_loadu_ps(p.add(2 * pitch))),
+                        v::add(bv, v::load(p.add(2 * pitch))),
                     );
                 }
                 heads::transpose16(&mut tile);
                 for (j, key) in tile.into_iter().enumerate() {
-                    _mm512_storeu_ps(k[col + j].as_mut_ptr().add(base), key);
+                    v::store(k[col + j].as_mut_ptr().add(base), key);
                 }
             }
         }
@@ -243,6 +244,7 @@ unsafe fn head<const T: usize>(
             product::<8, 2>(T, 32, prob.as_flattened(), v.as_flattened(), out);
         }
     }
+}
 }
 
 #[cfg(test)]
@@ -510,7 +512,7 @@ mod tests {
     fn check(mut p: Plan, dynamic_bias: bool) {
         let cpu = Cpu { threads: 2 };
         assert!(eligible(&p));
-        if !is_x86_feature_detected!("avx512f") {
+        if !v::enabled() {
             return;
         }
         let mut fused = p.clone();

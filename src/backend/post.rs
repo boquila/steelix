@@ -171,7 +171,12 @@ pub(crate) fn rms_residual(
 // Two projections share an input. The first is a gate, multiplied by
 // its sigmoid and then by the other projection. Check logical values
 // before slot reuse so even an exposed intermediate prevents fusion.
-#[cfg(any(test, target_arch = "x86_64", feature = "wgpu"))]
+#[cfg(any(
+    test,
+    target_arch = "x86_64",
+    target_arch = "aarch64",
+    feature = "wgpu"
+))]
 pub(crate) fn swiglu(steps: &[Step], slots: &[Slot], uses: &[usize]) -> Option<[usize; 2]> {
     let [gate, up, a, b, sigmoid, scaled, out, ..] = steps else {
         return None;

@@ -198,7 +198,7 @@ mod swiglu_tests {
 
     #[test]
     fn swiglu_matches_separate_sigmoid_and_multiply_bitwise() -> Result<()> {
-        if !is_x86_feature_detected!("avx512f") {
+        if !v::enabled() {
             return Ok(());
         }
         let cpu = Cpu { threads: 2 };

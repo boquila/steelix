@@ -99,7 +99,7 @@ fn compact_groups_require_private_values_and_contiguous_inputs() {
 
 #[test]
 fn gate_matches_ordinary_projections_when_reused_for_other_runs() {
-    if !is_x86_feature_detected!("avx512f") {
+    if !v::enabled() {
         return;
     }
     for compressed in 0..4 {
@@ -217,7 +217,7 @@ fn siblings_share_rows_only_for_the_same_source_and_shape() {
     k.fill(Kernel::Generic);
     schedule(&changed, &mut k);
     assert!(k.iter().all(|op| matches!(op, Kernel::Generic)));
-    if !is_x86_feature_detected!("avx512f") {
+    if !v::enabled() {
         return;
     }
     let cpu = Cpu { threads: 2 };
@@ -252,7 +252,7 @@ fn siblings_share_rows_only_for_the_same_source_and_shape() {
 
 #[test]
 fn shared_scan_returns_to_paired_panels_after_repeated_rows() {
-    if !is_x86_feature_detected!("avx512f") {
+    if !v::enabled() {
         return;
     }
     assert!(matches!(panels(384, 768, 512, 2), Panels::Paired(_)));
@@ -261,7 +261,7 @@ fn shared_scan_returns_to_paired_panels_after_repeated_rows() {
 
 #[test]
 fn whole_bands_share_a_scan_with_compressed_weights() {
-    if !is_x86_feature_detected!("avx512f") {
+    if !v::enabled() {
         return;
     }
     // One matrix is losslessly compressible, the other needs all 32 bits.
@@ -457,7 +457,7 @@ fn rms_residual_requires_a_private_norm_and_ordered_full_rows() -> Result<()> {
 
 #[test]
 fn rms_residual_keeps_every_skip_when_runs_change() -> Result<()> {
-    if !is_x86_feature_detected!("avx512f") {
+    if !v::enabled() {
         return Ok(());
     }
     let mut single = graph();

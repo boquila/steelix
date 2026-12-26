@@ -116,7 +116,7 @@ pub(in crate::cpu) fn pack(weights: &mut Vec<f32>) {
     *weights = packed;
 }
 
-#[target_feature(enable = "avx512f")]
+vectorized! {
 pub(in crate::cpu) fn run<const JOIN: bool>(
     dims: [usize; 4],
     x: &[f32],
@@ -164,27 +164,28 @@ pub(in crate::cpu) fn run<const JOIN: bool>(
                 // Full vectors fit, and the output row belongs to this worker.
                 unsafe {
                     for j in (0..c).step_by(16) {
-                        let mut sum = _mm512_setzero_ps();
+                        let mut sum = v::zero();
                         for &(pixel, filter) in &taps[..count] {
-                            let a = _mm512_loadu_ps(pixel.add(j));
-                            let b = _mm512_loadu_ps(filter.add(j));
+                            let a = v::load(pixel.add(j));
+                            let b = v::load(filter.add(j));
                             // Keep the scalar path's two rounding steps.
-                            sum = _mm512_add_ps(sum, _mm512_mul_ps(a, b));
+                            sum = v::add(sum, v::mul(a, b));
                         }
                         if JOIN {
                             let s = skip.as_ptr().add((i * 2 * w + u) * c + j);
-                            _mm512_storeu_ps(out.as_mut_ptr().add(j), _mm512_loadu_ps(s));
+                            v::store(out.as_mut_ptr().add(j), v::load(s));
                         }
-                        _mm512_storeu_ps(out.as_mut_ptr().add(pitch - c + j), sum);
+                        v::store(out.as_mut_ptr().add(pitch - c + j), sum);
                     }
                 }
             }
         });
 }
+}
 
 #[test]
 fn packed_transpose_keeps_edges_and_batches_separate() {
-    if !is_x86_feature_detected!("avx512f") {
+    if !v::enabled() {
         return;
     }
     for input in [[1, 1, 1, 16], [2, 3, 4, 32], [3, 4, 3, 48], [2, 1, 5, 64]] {
@@ -316,7 +317,7 @@ fn depth_join_skips_observed_results_and_misaligned_spans() {
 
 #[test]
 fn depth_join_matches_scalar_at_all_edges_and_batches() {
-    if !is_x86_feature_detected!("avx512f") {
+    if !v::enabled() {
         return;
     }
     for input in [

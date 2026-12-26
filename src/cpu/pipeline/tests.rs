@@ -157,7 +157,7 @@ fn exposed_activations_without_private_savings_stay_full_size() -> Result<()> {
     Ok(())
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[test]
 fn joined_needs_complete_pixel_tiles_in_each_part() {
     // Both batches fit eight-pixel tiles. Only the second still fits
@@ -255,7 +255,7 @@ fn preserve_observed_multipart_and_dynamic_edges() {
     check(p);
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[test]
 fn reordered_steps_keep_their_kernel_and_sample_boundaries() -> Result<()> {
     let mut p = branched();
@@ -346,7 +346,7 @@ fn permutations_and_normalization_must_fit_complete_samples() {
     }
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn window_group() -> (Plan, Vec<Kernel>) {
     // One large, private convolution activates the memory threshold.
     // The following projection folds the batch into m. Window attention
@@ -432,7 +432,7 @@ fn window_group() -> (Plan, Vec<Kernel>) {
     (p, kernels)
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[test]
 fn windows_require_a_complete_cycle_of_constant_masks() {
     let (mut p, kernels) = window_group();
@@ -452,7 +452,7 @@ fn windows_require_a_complete_cycle_of_constant_masks() {
     assert!(!independent(s, kernels[5], &p.slots, B));
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[test]
 fn split_window_pipeline_matches_full_batch_after_reuse() -> Result<()> {
     let (mut p, kernels) = window_group();
@@ -462,7 +462,7 @@ fn split_window_pipeline_matches_full_batch_after_reuse() -> Result<()> {
     assert!(matches!(&p.steps[2].op, Op::Permute { shape, .. } if shape[0] == 2));
     assert!(matches!(p.steps[4].op, Op::MatMul { m: 1024, .. }));
     assert!(matches!(p.steps[5].op, Op::MatMul { m: 16, .. }));
-    if !is_x86_feature_detected!("avx512f") {
+    if !v::enabled() {
         return Ok(());
     }
     // Both runners use the window kernel. Only the second splits the

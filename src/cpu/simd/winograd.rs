@@ -74,12 +74,12 @@ pub(in crate::cpu) fn pack(c: Conv, w: &[f32]) -> Option<Vec<f32>> {
         })?;
     Some(result)
 }
-#[target_feature(enable = "avx512f")]
+vectorized! {
 unsafe fn prepare(c: Conv, x: &[f32], first: usize, tiles: usize, dst: &mut [f32]) {
     let [_, h, w, ic] = c.input;
     let row = w.div_ceil(2);
     let batch = h.div_ceil(2) * row;
-    let z = _mm512_setzero_ps();
+    let z = v::zero();
     for p in 0..PACK {
         let t = (first + p).min(tiles - 1);
         let b = t / batch;
@@ -102,28 +102,28 @@ unsafe fn prepare(c: Conv, x: &[f32], first: usize, tiles: usize, dst: &mut [f32
                             // A transformed value sums up to four input pixels.
                             // Leave exponent headroom even near f32::MAX.
                             let pixel =
-                                _mm512_loadu_ps(x.as_ptr().add(((b * h + r) * w + j) * ic + i));
-                            *value = _mm512_mul_ps(pixel, _mm512_set1_ps(0.25));
+                                v::load(x.as_ptr().add(((b * h + r) * w + j) * ic + i));
+                            *value = v::mul(pixel, v::splat(0.25));
                         }
                     }
                     let [s, t, u, q] = *line;
                     *line = [
-                        _mm512_sub_ps(s, u),
-                        _mm512_add_ps(t, u),
-                        _mm512_sub_ps(u, t),
-                        _mm512_sub_ps(t, q),
+                        v::sub(s, u),
+                        v::add(t, u),
+                        v::sub(u, t),
+                        v::sub(t, q),
                     ];
                 }
                 for u in 0..4 {
                     let [s, t, v, q] = patch.map(|xs| xs[u]);
                     let col = [
-                        _mm512_sub_ps(s, v),
-                        _mm512_add_ps(t, v),
-                        _mm512_sub_ps(v, t),
-                        _mm512_sub_ps(t, q),
+                        v::sub(s, v),
+                        v::add(t, v),
+                        v::sub(v, t),
+                        v::sub(t, q),
                     ];
                     for (j, value) in col.into_iter().enumerate() {
-                        _mm512_storeu_ps(
+                        v::store(
                             dst.as_mut_ptr().add(((j * 4 + u) * PACK + p) * ic + i),
                             value,
                         );
@@ -133,7 +133,8 @@ unsafe fn prepare(c: Conv, x: &[f32], first: usize, tiles: usize, dst: &mut [f32
         }
     }
 }
-#[target_feature(enable = "avx512f")]
+}
+vectorized! {
 unsafe fn gemm<const GROUPS: usize>(
     c: Conv,
     x: &[f32],
@@ -148,7 +149,7 @@ unsafe fn gemm<const GROUPS: usize>(
     let oc = c.output[3];
     let row = width.div_ceil(2);
     let batch = h.div_ceil(2) * row;
-    let z = _mm512_setzero_ps();
+    let z = v::zero();
     // SAFETY: one input block holds 16 × PACK × ic values. Each panel
     // of weights holds 16 × ic × 32 floats. The final row and column
     // are clipped before accessing the residual or writing the output.
@@ -161,12 +162,12 @@ unsafe fn gemm<const GROUPS: usize>(
                     let xp = x.as_ptr().add((g * 16 + t) * PACK * ic);
                     let mut acc = m[t];
                     for k in start..(start + 128).min(ic) {
-                        let wa = _mm512_loadu_ps(wp.add(k * 32));
-                        let wb = _mm512_loadu_ps(wp.add(k * 32 + 16));
+                        let wa = v::load(wp.add(k * 32));
+                        let wb = v::load(wp.add(k * 32 + 16));
                         for (p, part) in acc.iter_mut().enumerate() {
-                            let b = _mm512_set1_ps(*xp.add(ic * p + k));
-                            part[0] = _mm512_fmadd_ps(b, wa, part[0]);
-                            part[1] = _mm512_fmadd_ps(b, wb, part[1]);
+                            let b = v::splat(*xp.add(ic * p + k));
+                            part[0] = v::fmadd(b, wa, part[0]);
+                            part[1] = v::fmadd(b, wb, part[1]);
                         }
                     }
                     m[t] = acc;
@@ -189,35 +190,36 @@ unsafe fn gemm<const GROUPS: usize>(
                         let a2 = m[4 * k + 2][p][v];
                         let a3 = m[4 * k + 3][p][v];
                         q[k] = [
-                            _mm512_add_ps(a0, _mm512_add_ps(a1, a2)),
-                            _mm512_sub_ps(_mm512_sub_ps(a1, a2), a3),
+                            v::add(a0, v::add(a1, a2)),
+                            v::sub(v::sub(a1, a2), a3),
                         ];
                     }
-                    let bias = _mm512_loadu_ps(params.0.as_ptr().add(j + 16 * v));
+                    let bias = v::load(params.0.as_ptr().add(j + 16 * v));
                     for u in 0..2 {
                         if a + u >= width {
                             continue;
                         }
                         let r = [
-                            _mm512_add_ps(q[0][u], _mm512_add_ps(q[1][u], q[2][u])),
-                            _mm512_sub_ps(_mm512_sub_ps(q[1][u], q[2][u]), q[3][u]),
+                            v::add(q[0][u], v::add(q[1][u], q[2][u])),
+                            v::sub(v::sub(q[1][u], q[2][u]), q[3][u]),
                         ];
                         for (d, result) in r.into_iter().enumerate() {
                             if y + d >= h {
                                 continue;
                             }
                             let off = (((b * h + y + d) * width + a + u) * oc) + j + 16 * v;
-                            let mut val = _mm512_add_ps(bias, result);
+                            let mut val = v::add(bias, result);
                             if let Some(res) = params.1 {
-                                val = _mm512_add_ps(val, _mm512_loadu_ps(res.as_ptr().add(off)));
+                                val = v::add(val, v::load(res.as_ptr().add(off)));
                             }
-                            _mm512_storeu_ps(out.add(off), finish(val, c.activation));
+                            v::store(out.add(off), finish(val, c.activation));
                         }
                     }
                 }
             }
         }
     }
+}
 }
 pub(in crate::cpu) unsafe fn run(
     c: Conv,
@@ -287,7 +289,7 @@ pub(in crate::cpu) unsafe fn run(
     for base in (0..tiles).step_by(PASS * PACK) {
         let groups = (tiles - base).div_ceil(PACK).min(PASS);
         let work = &mut scratch[..groups * block];
-        // SAFETY: selected only after AVX-512 detection. Input lengths
+        // SAFETY: selected only after SIMD detection. Input lengths
         // were checked above, and each transform owns a complete block.
         work.par_chunks_exact_mut(block)
             .enumerate()
@@ -336,7 +338,7 @@ pub(in crate::cpu) unsafe fn run(
 
 #[test]
 fn batched_tail_tiles_use_their_own_input_and_weight_strips() {
-    if !is_x86_feature_detected!("avx512f") {
+    if !v::enabled() {
         return;
     }
     // Two 5x5 tile grids yield seven packs, the last containing two tiles.
@@ -369,7 +371,7 @@ fn batched_tail_tiles_use_their_own_input_and_weight_strips() {
         let mut scratch = vec![f32::NAN; size(c, pool.current_num_threads())];
         assert_eq!(scratch.len(), blocks * PACK * 16 * ic);
         pool.install(|| {
-            // SAFETY: AVX-512 was detected and all buffers match the convolution.
+            // SAFETY: SIMD was detected and all buffers match the convolution.
             unsafe { run(c, &x, &weights, (&[0.; 64], None), &mut dst, &mut scratch) };
         });
         for (row, pixel) in dst.as_chunks::<64>().0.iter().zip(x.chunks_exact(ic)) {
@@ -386,7 +388,7 @@ fn batched_tail_tiles_use_their_own_input_and_weight_strips() {
 
 #[test]
 fn odd_edges_and_residuals_match_direct_convolution() {
-    if !is_x86_feature_detected!("avx512f") {
+    if !v::enabled() {
         return;
     }
     let c = Conv {
@@ -408,11 +410,11 @@ fn odd_edges_and_residuals_match_direct_convolution() {
     let b = values(64);
     let mut expected = vec![0.; c.output.iter().product()];
     let residual = values(expected.len());
-    crate::cpu::conv(c, &x, &w, &b, &mut expected);
+    super::super::conv(c, &x, &w, &b, &mut expected);
     let mut actual = vec![0.; expected.len()];
     let mut scratch = vec![0.; size(c, rayon::current_num_threads())];
     let weights = pack(c, &w).unwrap();
-    // SAFETY: the CPU check above enables the AVX-512 kernels.
+    // SAFETY: the CPU check above enables the SIMD kernels.
     unsafe {
         run(
             Conv {
@@ -433,7 +435,7 @@ fn odd_edges_and_residuals_match_direct_convolution() {
 
 #[test]
 fn finite_pixels_do_not_overflow_the_input_transform() {
-    if !is_x86_feature_detected!("avx512f") {
+    if !v::enabled() {
         return;
     }
     let c = Conv {
@@ -449,7 +451,7 @@ fn finite_pixels_do_not_overflow_the_input_transform() {
     let x = vec![f32::MAX; 7 * 7 * 48];
     let mut dst = vec![0.; 7 * 7 * 64];
     let mut scratch = vec![0.; size(c, rayon::current_num_threads())];
-    // SAFETY: all buffers have the expected lengths and AVX-512 is available.
+    // SAFETY: all buffers have the expected lengths and SIMD is available.
     unsafe {
         run(c, &x, &w, (&[3.; 64], None), &mut dst, &mut scratch);
     }
