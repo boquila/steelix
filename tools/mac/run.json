@@ -11,9 +11,9 @@
     8
   ],
   "threads": 2,
-  "trials": 6,
-  "runs": 1,
-  "full": false,
-  "cpu_isa": "auto",
-  "startup": true
+  "trials": 4,
+  "runs": 5,
+  "full": true,
+  "cpu_isa": "neon",
+  "previous": "f36dadf9842c1bfc20f5b5b811ce055bb899d212"
 }
