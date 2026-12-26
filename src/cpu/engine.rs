@@ -115,7 +115,21 @@ struct Runner {
 // Integer max over magnitudes vectorizes and catches NaNs as well as infinities.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn magnitude_bits(values: &[f32]) -> u32 {
-    values.iter().map(|x| x.abs().to_bits()).fold(0, u32::max)
+    #[inline]
+    fn scan(values: &[f32]) -> u32 {
+        values.iter().map(|x| x.abs().to_bits()).fold(0, u32::max)
+    }
+    vectorized! {
+        fn native(values: &[f32]) -> u32 {
+            scan(values)
+        }
+    }
+    if v::enabled() {
+        // SAFETY: the CPU supports the vector width used by this engine.
+        unsafe { native(values) }
+    } else {
+        scan(values)
+    }
 }
 
 // Dense tiles multiply by zero at the border. Fall back to skipping taps

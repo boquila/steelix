@@ -44,35 +44,61 @@ pub(in crate::cpu) fn size(c: Conv, threads: usize) -> usize {
 pub(in crate::cpu) fn pack(c: Conv, w: &[f32]) -> Option<Vec<f32>> {
     let ic = c.input[3];
     let oc = c.output[3];
+    if !v::enabled() {
+        return None;
+    }
+    assert!(eligible(c));
     assert_eq!(w.len(), 9 * ic * oc);
     let mut result = vec![0.; 16 * ic * oc];
     result
         .par_chunks_exact_mut(ic * 16 * 32)
         .enumerate()
         .try_for_each(|(panel, dst)| {
-            for i in 0..ic {
-                let transform =
-                    |[a, b, c]: [f32; 3]| [a, ((a + c) + b) * 0.5, ((a + c) - b) * 0.5, c];
-                for j in 0..32 {
-                    let a: [[_; 4]; 3] = std::array::from_fn(|r| {
-                        transform(std::array::from_fn(|s| {
-                            w[((r * 3 + s) * ic + i) * oc + panel * 32 + j]
-                        }))
-                    });
-                    for x in 0..4 {
-                        let t = transform([a[0][x], a[1][x], a[2][x]]);
-                        for y in 0..4 {
-                            // Compensate for the input transform's power-of-two scale.
-                            dst[((y * 4 + x) * ic + i) * 32 + j] = 4. * t[y];
-                        }
-                    }
-                }
-            }
+            // SAFETY: pack checked the required CPU features. The worker
+            // owns this 32-channel panel and reads only complete blocks.
+            unsafe { transform_panel(ic, oc, panel, w, dst) };
             // Reserve room for products and the inverse transform. Larger
             // coefficients, including infinities and NaNs, use direct convolution.
             (magnitude_bits(dst) <= 2.0f32.powi(30).to_bits()).then_some(())
         })?;
     Some(result)
+}
+
+// Transform sixteen filters together at load time. Retain the scalar
+// addition order and power-of-two scales in both dimensions.
+vectorized! {
+    fn transform_panel(ic: usize, oc: usize, panel: usize, w: &[f32], dst: &mut [f32]) {
+        let transform = |[a, b, c]: [Block; 3]| {
+            let outer = v::add(a, c);
+            [
+                a,
+                v::mul(v::add(outer, b), v::splat(0.5)),
+                v::mul(v::sub(outer, b), v::splat(0.5)),
+                c,
+            ]
+        };
+        let filters = w.as_chunks::<16>().0;
+        let output = dst.as_chunks_mut::<16>().0;
+        for i in 0..ic {
+            for half in 0..2 {
+                let rows: [[_; 4]; 3] = std::array::from_fn(|r| {
+                    transform(std::array::from_fn(|s| {
+                        let j = ((r * 3 + s) * ic + i) * (oc / 16) + panel * 2 + half;
+                        // SAFETY: each indexed block contains exactly 16 floats.
+                        unsafe { v::load(filters[j].as_ptr()) }
+                    }))
+                });
+                for x in 0..4 {
+                    let col = transform([rows[0][x], rows[1][x], rows[2][x]]);
+                    for (y, value) in col.into_iter().enumerate() {
+                        let block = &mut output[((y * 4 + x) * ic + i) * 2 + half];
+                        // SAFETY: each indexed block contains exactly 16 floats.
+                        unsafe { v::store(block.as_mut_ptr(), v::mul(value, v::splat(4.))) };
+                    }
+                }
+            }
+        }
+    }
 }
 
 vectorized! {
@@ -531,4 +557,38 @@ fn extreme_image_preserves_other_images_and_residuals() {
     unsafe { run(c, &x, &w, (&[0.; 64], Some(&skip)), &mut dst, &mut scratch) };
     assert_eq!(dst[0], x[0]);
     assert_eq!(dst[7 * 7 * 64], 2. * x[7 * 7 * 48]);
+}
+#[test]
+fn filter_transform_is_bit_exact_across_panels() {
+    if !v::enabled() {
+        return;
+    }
+    let c = Conv {
+        input: [1, 7, 7, 48],
+        output: [1, 7, 7, 96],
+        kernel: [3, 3],
+        stride: [1, 1],
+        pad: [1, 1],
+        groups: 1,
+        activation: Activation::Identity,
+    };
+    let w: Vec<_> = (0..9 * 48 * 96)
+        .map(|i| (i % 173) as f32 * 0.037 - 2.)
+        .collect();
+    let packed = pack(c, &w).unwrap();
+    let transform = |[a, b, c]: [f32; 3]| [a, ((a + c) + b) * 0.5, ((a + c) - b) * 0.5, c];
+    for i in 0..48 {
+        for j in 0..96 {
+            let rows: [[_; 4]; 3] = std::array::from_fn(|r| {
+                transform(std::array::from_fn(|s| w[((r * 3 + s) * 48 + i) * 96 + j]))
+            });
+            for x in 0..4 {
+                let col = transform([rows[0][x], rows[1][x], rows[2][x]]);
+                for (y, value) in col.into_iter().enumerate() {
+                    let offset = (((j / 32 * 16 + y * 4 + x) * 48 + i) * 32) + j % 32;
+                    assert_eq!(packed[offset].to_bits(), (value * 4.).to_bits());
+                }
+            }
+        }
+    }
 }
