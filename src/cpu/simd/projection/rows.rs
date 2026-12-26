@@ -481,7 +481,7 @@ fn check_packed_rows(n: usize) {
                 }
             })
             .collect::<Vec<_>>();
-        let range = pack::projection(&mut weights, k, n, k * n);
+        let range = pack::projection::<{ v::NARROW }>(&mut weights, k, n, k * n);
         let weights = &weights[range];
         assert_eq!(weights.len(), if compact { k * n / 2 } else { k * n });
         let mut reference = vec![f32::NAN; m * n];
