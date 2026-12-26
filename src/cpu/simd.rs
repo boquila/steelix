@@ -1367,6 +1367,26 @@ vectorized! {
         // SAFETY: the caller supplies eight complete input pixels in each
         // fragment and a full packed 32-column panel for all channels.
         unsafe {
+            if v::NARROW {
+                // Each half-panel fits four rows in native registers. Keep
+                // the 8x32 result layout shared with the transpose below.
+                for half in 0..2 {
+                    for row in [0, 4] {
+                        let mut sums = [bias[half]; 4];
+                        for (s, x) in input.iter().enumerate() {
+                            let pixels = std::array::from_fn(|r| {
+                                x.as_ptr().add((first + row + r) * width)
+                            });
+                            let w = weights.add(s * width * 32 + half * 16);
+                            column(&mut sums, pixels, width, |k| v::load(w.add(k * 32)));
+                        }
+                        for (r, value) in sums.into_iter().enumerate() {
+                            acc[row + r][half] = value;
+                        }
+                    }
+                }
+                return acc;
+            }
             for (s, x) in input.iter().enumerate() {
                 let xp = x.as_ptr().add(first * width);
                 let wp = weights.add(s * width * 32);

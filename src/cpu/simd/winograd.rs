@@ -254,6 +254,23 @@ pub(in crate::cpu) unsafe fn run(
     // leaving headroom for the sum even when a finite pixel is near MAX.
     // Undo the exact power-of-two scale at the bias addition.
     let scale = if magnitude_bits(&x[..b * h * width * ic]) >= 2.0f32.powi(80).to_bits() {
+        // An extreme pixel must not cause another image's small values
+        // to underflow. Only the exceptional case needs independent scales.
+        if b > 1 {
+            let mut image = c;
+            image.input[0] = 1;
+            image.output[0] = 1;
+            let pixels = h * width;
+            let inputs = x.chunks_exact(pixels * ic);
+            let outputs = dst.chunks_exact_mut(pixels * oc);
+            for (i, (input, output)) in inputs.zip(outputs).enumerate() {
+                let skip = params.1.map(|s| &s[i * pixels * oc..][..pixels * oc]);
+                // SAFETY: disjoint full images use the same packed filter.
+                // Each call finishes before the scratch buffer is reused.
+                unsafe { run(image, input, w, (params.0, skip), output, scratch) };
+            }
+            return;
+        }
         2.0f32.powi(48)
     } else {
         1.
@@ -303,8 +320,11 @@ pub(in crate::cpu) unsafe fn run(
             });
         return;
     }
-    for base in (0..tiles).step_by(PASS * PACK) {
-        let groups = (tiles - base).div_ceil(PACK).min(PASS);
+    // A single image may inherit the smaller per-worker scratch allocation
+    // of a batched schedule when handling extreme values.
+    let pass = PASS.min(scratch.len() / block);
+    for base in (0..tiles).step_by(pass * PACK) {
+        let groups = (tiles - base).div_ceil(PACK).min(pass);
         let work = &mut scratch[..groups * block];
         // SAFETY: selected only after SIMD detection. Input lengths
         // were checked above, and each transform owns a complete block.
@@ -483,4 +503,32 @@ fn finite_pixels_do_not_overflow_the_input_transform() {
     unsafe { run(c, &x, &w, (&[0.; 64], None), &mut dst, &mut scratch) };
     assert!((dst[0] / x[0] - 1.).abs() < 1e-6);
     assert!(pack(c, &vec![1e30; 9 * 48 * 64]).is_none());
+}
+
+#[test]
+fn extreme_image_preserves_other_images_and_residuals() {
+    if !v::enabled() {
+        return;
+    }
+    let c = Conv {
+        input: [2, 7, 7, 48],
+        output: [2, 7, 7, 64],
+        kernel: [3, 3],
+        stride: [1, 1],
+        pad: [1, 1],
+        groups: 1,
+        activation: Activation::Identity,
+    };
+    let w = pack(c, &vec![1.; 9 * 48 * 64]).unwrap();
+    let mut x = vec![0.; 2 * 7 * 7 * 48];
+    x[0] = 2.0f32.powi(-101);
+    x[7 * 7 * 48] = 2.0f32.powi(80);
+    let mut dst = vec![0.; 2 * 7 * 7 * 64];
+    let mut skip = vec![0.; dst.len()];
+    skip[7 * 7 * 64] = x[7 * 7 * 48];
+    let mut scratch = vec![0.; size(c, rayon::current_num_threads())];
+    // SAFETY: all buffers cover the full batch and SIMD was detected.
+    unsafe { run(c, &x, &w, (&[0.; 64], Some(&skip)), &mut dst, &mut scratch) };
+    assert_eq!(dst[0], x[0]);
+    assert_eq!(dst[7 * 7 * 64], 2. * x[7 * 7 * 48]);
 }
