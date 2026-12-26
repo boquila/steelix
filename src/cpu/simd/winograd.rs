@@ -160,6 +160,23 @@ unsafe fn gemm<const GROUPS: usize>(
             for start in (0..ic).step_by(128) {
                 for (g, m) in blocks.iter_mut().enumerate() {
                     let xp = x.as_ptr().add((g * 16 + t) * PACK * ic);
+                    if v::NARROW {
+                        // Keep four tiles of sixteen channels in registers at once.
+                        let depth = (ic - start).min(128);
+                        for first in (0..PACK).step_by(4) {
+                            let input = std::array::from_fn(|r| xp.add((first + r) * ic + start));
+                            for half in 0..2 {
+                                let mut sums: [_; 4] = std::array::from_fn(|r| m[t][first + r][half]);
+                                column(&mut sums, input, depth, |k| {
+                                    v::load(wp.add((start + k) * 32 + half * 16))
+                                });
+                                for (r, sum) in sums.into_iter().enumerate() {
+                                    m[t][first + r][half] = sum;
+                                }
+                            }
+                        }
+                        continue;
+                    }
                     let mut acc = m[t];
                     for k in start..(start + 128).min(ic) {
                         let wa = v::load(wp.add(k * 32));

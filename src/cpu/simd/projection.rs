@@ -32,7 +32,7 @@ pub(super) unsafe fn load<const WORDS: usize>(p: *const f32) -> [Block; 2] {
 // and NEON. Distribute pairs of columns together to keep writes on
 // separate cache lines. Each pass retains the original reduction order.
 vectorized! {
-pub(super) unsafe fn columns(
+pub(super) unsafe fn columns<const WORDS: usize>(
     [m, k, n]: [usize; 3],
     x: &[f32],
     weights: &[f32],
@@ -51,14 +51,21 @@ pub(super) unsafe fn columns(
             // SAFETY: task owns rows first..end and columns col..col+16;
             // inactive rows repeat the last input and are never stored.
             unsafe {
-                let w = weights.as_ptr().add(panel * k * 32 + half);
+                let w = weights.as_ptr().add(panel * k * WORDS);
                 for i in (first..end).step_by(6) {
-                    let input = std::array::from_fn(|r| x.as_ptr().add((i+r).min(end-1) * k));
+                    let input = std::array::from_fn(|r| x.as_ptr().add((i + r).min(end - 1) * k));
                     let mut sums = [v::zero(); 6];
-                    column(&mut sums, input, k, |t| v::load(w.add(t * 32)));
-                    for (r, &sum) in sums.iter().take(end-i).enumerate() {
-                        let offset = (i+r) * n + col;
-                        v::store(out.ptr().add(offset),finish(sum,col,offset));
+                    column(&mut sums, input, k, |t| {
+                        let ptr = w.add(t * WORDS);
+                        if WORDS == 16 {
+                            v::unpack_bfloat(ptr)[half / 16]
+                        } else {
+                            v::load(ptr.add(half))
+                        }
+                    });
+                    for (r, &sum) in sums.iter().take(end - i).enumerate() {
+                        let offset = (i + r) * n + col;
+                        v::store(out.ptr().add(offset), finish(sum, col, offset));
                     }
                 }
             }
@@ -401,10 +408,10 @@ fn strips_match_unblocked_panels_for_full_and_partial_rows() {
         // SAFETY: the feature check above covers all linear variants.
         unsafe {
             linear::<false>(Panels::Direct, [m, k, n], &x, &w, &mut reference);
-            linear::<false>(Panels::Strip32, [m, k, n], &x, &w, &mut actual);
+            blocked::<1, 32>(m, k, n, &x, &w, &mut actual);
             assert_eq!(actual, reference);
             actual.fill(f32::NAN);
-            linear::<false>(Panels::Strip128, [m, k, n], &x, &w, &mut actual);
+            blocked::<4, 32>(m, k, n, &x, &w, &mut actual);
         }
         assert_eq!(actual, reference);
     }

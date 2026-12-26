@@ -27,8 +27,9 @@ impl Layer {
             && s.len == size(c.output)?
             && p.slots.get(s.dst)?.size == s.len
             && w.len() == size([c.kernel[0], c.kernel[1], ic, oc])?
-            && b.len() == oc)
-            .then_some((c, w, b))
+            && b.len() == oc
+            && safe_padding(c, &p.slots, &s.src))
+        .then_some((c, w, b))
     }
 
     // Store each output panel in tap, input channel, output lane order.

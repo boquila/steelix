@@ -104,7 +104,9 @@ unsafe fn retained_packed<const INPUT: bool, const OUTPUT: bool, const WORDS: us
     // SAFETY: retained checked all spans. A second 32-column panel
     // is present in every band only if n is divisible by 64.
     unsafe {
-        if tiles.count >= 256 && k >= 512 && n.is_multiple_of(64) {
+        if v::NARROW {
+            retained_tiles::<INPUT, OUTPUT, WORDS, 3, 2>(tiles, k, n, x, weights, dst);
+        } else if tiles.count >= 256 && k >= 512 && n.is_multiple_of(64) {
             retained_tiles::<INPUT, OUTPUT, WORDS, 6, 4>(tiles, k, n, x, weights, dst);
         } else {
             retained_tiles::<INPUT, OUTPUT, WORDS, 8, 2>(tiles, k, n, x, weights, dst);
@@ -282,7 +284,8 @@ unsafe fn gate_panels<const G: usize, const U: usize, const SLICES: usize>(
     dst: &mut [f32],
     combine: impl Fn(Block, Block, usize) -> Block + Sync,
 ) {
-    const R: usize = 6;
+    // Each row needs four accumulators plus the two pairs of weights.
+    const R: usize = if v::NARROW { 2 } else { 6 };
     let items = dst.len() / n;
     let height = items.div_ceil(SLICES).next_multiple_of(R);
     let panels = n / 32;

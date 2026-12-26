@@ -112,6 +112,30 @@ struct Runner {
     bound: Vec<(usize, usize)>,
     copied: Vec<(usize, usize)>,
 }
+// Dense tiles multiply by zero at the border. Fall back to skipping taps
+// if that product could introduce NaN or erase a negative zero.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+fn safe_padding(c: Conv, slots: &[Slot], src: &[usize]) -> bool {
+    if c.groups != 1
+        || (0..2).all(|axis| {
+            c.pad[axis] == 0
+                && c.output[axis + 1]
+                    .saturating_sub(1)
+                    .saturating_mul(c.stride[axis])
+                    .saturating_add(c.kernel[axis])
+                    <= c.input[axis + 1]
+        })
+    {
+        return true;
+    }
+    let (Some(w), Some(b)) = (&slots[src[1]].initial, &slots[src[2]].initial) else {
+        return false;
+    };
+    // Integer max over magnitudes vectorizes and catches NaNs as well as infinities.
+    let largest = w.iter().map(|v| v.abs().to_bits()).fold(0, u32::max);
+    largest < f32::INFINITY.to_bits() && b.iter().all(|v| v.to_bits() != (-0.0f32).to_bits())
+}
+
 // A fourth input on imported CPU convolutions supplies a residual in
 // output order. Keep the sum after the convolution and before ReLU.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
@@ -140,6 +164,7 @@ fn fuse_residuals(graph: &mut Plan) {
                     .zip(a)
                     .all(|(&n, &stride)| n == 1 || stride != 0)
                 && let Some(i) = step.src.iter().position(|&id| id == last.dst)
+                && safe_padding(*c, &graph.slots, &last.src)
             {
                 last.src.push(step.src[1 - i]);
                 last.dst = step.dst;
@@ -312,8 +337,6 @@ impl Cpu {
             })
         };
         let pool = builder.build()?;
-        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
-        neon::select(&p, &mut kernels);
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         let mut scratch = if let Entry::Planar(ref plan) = input_transform {
             plan.scratch_len(pool.current_num_threads())
@@ -430,11 +453,17 @@ impl Cpu {
                         Kernel::Vectorized
                     };
                 }
-                #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
-                if matches!(kernels[index], Kernel::NeonConv) {
-                    continue;
-                }
                 if let Op::Conv(mut c) = s.op {
+                    if matches!(kernels[index], Kernel::Generic) && s.src.len() == 3 {
+                        if !safe_padding(c, &p.slots, &s.src) {
+                            continue;
+                        }
+                        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+                        if neon::eligible(c) {
+                            kernels[index] = Kernel::NeonConv;
+                            continue;
+                        }
+                    }
                     // In NHWC a complete row of non-overlapping patches is already
                     // contiguous. Fold its horizontal kernel into the channel axis.
                     let kw = c.kernel[1];

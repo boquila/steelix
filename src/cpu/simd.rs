@@ -2,6 +2,8 @@
 //! channel vectors live across the whole reduction. Skip im2col.
 #[cfg(test)]
 mod bfloat_tests;
+#[cfg(test)]
+mod boundary_tests;
 pub(super) mod pool;
 pub(super) mod projection;
 pub(super) mod resize;
@@ -34,9 +36,9 @@ vectorized! {
 fn exp(v: Block) -> Block {
     // exp(v) = 2^n exp(r), |r| <= ln(2)/2. Split ln(2) for range reduction.
     let f = v::splat;
-    // Outside this range FP32 SiLU is already saturated. Keep the range
-    // reduction finite even when x * log2(e) would overflow.
-    let v = v::max(f(-100.), v::min(f(100.), v));
+    // Keep reduction finite. At -104 even the smallest FP32 subnormal
+    // rounds to zero, including for masked attention scores of -infinity.
+    let v = v::max(f(-104.), v::min(f(100.), v));
     let n = v::round(v::mul(v, f(std::f32::consts::LOG2_E)));
     let r = v::fnmadd(n, f(0.6933594), v);
     let r = v::fnmadd(n, f(-0.00021219444), r);
@@ -800,9 +802,9 @@ unsafe fn project_packed<const MAX: bool, const POST: bool, const WORDS: usize>(
     dst: &mut [f32],
     finish: impl Fn(Block, usize, usize) -> Block + Sync,
 ) {
-    if v::NARROW && !MAX && WORDS == 32 && n.is_multiple_of(32) {
-        // SAFETY: project verified the full input, output and FP32 panels.
-        return unsafe { projection::columns([m,k,n], x, weights, dst, finish) };
+    if v::NARROW && !MAX && n.is_multiple_of(32) {
+        // SAFETY: project verified full input, output and packed panels.
+        return unsafe { projection::columns::<WORDS>([m, k, n], x, weights, dst, finish) };
     }
     // SAFETY: each tiled route requires complete weight panels and a
     // full-size destination. Only the K strips exclude a final store op.
