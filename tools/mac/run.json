@@ -1,8 +1,10 @@
 {
-  "baseline": "134dc4080416f47c1800ceb4fb834d7cb802390c",
-  "candidate": "254792063dad0faf7c68bd42dc92fd53474f768f",
+  "baseline": "74097df250466fc97209e92a1aabf1ef9d486f36",
+  "candidate": "a9210cbbfd54e486f38623dee6a79f08e7b6e1d6",
   "models": [
-    "yolov11n"
+    "yolov11n",
+    "dinov3-vits16",
+    "MD_AudioBirds_V1"
   ],
   "batches": [
     1
