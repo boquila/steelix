@@ -58,6 +58,28 @@ impl Output {
     }
 }
 
+// Keep one 16-channel column live for four or six rows. Six sums use
+// twelve YMM or twenty-four NEON registers, leaving room for the weight
+// and broadcast. Accumulate in K order, including across strip boundaries.
+vectorized! {
+#[inline]
+unsafe fn column<const ROWS: usize>(
+    sums: &mut [Block; ROWS],
+    input: [*const f32; ROWS],
+    depth: usize,
+    weight: impl Fn(usize) -> Block,
+) {
+    for t in 0..depth {
+        let w = weight(t);
+        for r in 0..ROWS {
+            // SAFETY: callers supply depth readable floats for every row.
+            let a = v::splat(unsafe { *input[r].add(t) });
+            sums[r] = v::fmadd(a, w, sums[r]);
+        }
+    }
+}
+}
+
 // Keep at most 49 kernel taps and one padded input pixel in the fast path.
 pub(super) fn wide(c: Conv) -> bool {
     c.groups == 1
@@ -310,6 +332,29 @@ unsafe fn tile_wide<const WIDTH: usize>(
         let mask = |count: usize| ((1u32 << count.min(16)) - 1) as u16;
         for j in columns.step_by(WIDTH) {
             let rem = oc - j;
+            if v::NARROW && WIDTH >= 16 {
+                for d in (0..WIDTH.min(rem)).step_by(16) {
+                    let live = mask(rem - d);
+                    let initial = v::maskz_load(live, bias.as_ptr().add(j + d));
+                    for first in (0..valid).step_by(4) {
+                        let mut sums = [initial; 4];
+                        for (tap, ptrs) in taps.iter().enumerate() {
+                            let ptrs = ptrs.assume_init_ref();
+                            let w = w.as_ptr().add(j * kh * kw * ic + tap * WIDTH * depth + d);
+                            column(&mut sums, std::array::from_fn(|r| ptrs[first + r]), depth,
+                                   |t| v::load(w.add(t * WIDTH)));
+                        }
+                        for (r, &sum) in sums.iter().take(valid - first).enumerate() {
+                            let offset = (first + r) * oc + j + d;
+                            let z = if let Some(extra) = residual {
+                                v::add(sum, v::maskz_load(live, extra.as_ptr().add(start * oc + offset)))
+                            } else { sum };
+                            v::mask_store(out.0.add(offset), live, finish(z, c.activation));
+                        }
+                    }
+                }
+                continue;
+            }
             let a = v::maskz_load(mask(rem), bias.as_ptr().add(j));
             let b = if WIDTH > 16 && rem > 16 {
                 v::maskz_load(mask(rem - 16), bias.as_ptr().add(j + 16))
@@ -602,6 +647,21 @@ unsafe fn write_columns<const ROWS: usize, const V: usize>(
     // SAFETY: each multi-vector tile covers V * 16 full columns. Only a
     // single vector may extend past the row, and its tail is masked.
     unsafe {
+        if v::NARROW {
+            for j in columns.step_by(16) {
+                let mask = ((1u32 << (n - j).min(16)) - 1) as u16;
+                let w = b.as_ptr().add(j);
+                for first in (0..ROWS).step_by(4) {
+                    let input = std::array::from_fn(|r| a.as_ptr().add((first+r).min(ROWS-1) * k));
+                    let mut sums = [v::zero(); 4];
+                    column(&mut sums, input, k, |t| v::maskz_load(mask,w.add(t*n)));
+                    for (r, &sum) in sums.iter().take(ROWS-first).enumerate() {
+                        v::mask_store(out.add((first+r)*dst_pitch+j),mask,sum);
+                    }
+                }
+            }
+            return;
+        }
         for j in columns.step_by(V * 16) {
             let mask = if V > 1 {
                 u16::MAX
@@ -740,6 +800,10 @@ unsafe fn project_packed<const MAX: bool, const POST: bool, const WORDS: usize>(
     dst: &mut [f32],
     finish: impl Fn(Block, usize, usize) -> Block + Sync,
 ) {
+    if v::NARROW && !MAX && WORDS == 32 && n.is_multiple_of(32) {
+        // SAFETY: project verified the full input, output and FP32 panels.
+        return unsafe { projection::columns([m,k,n], x, weights, dst, finish) };
+    }
     // SAFETY: each tiled route requires complete weight panels and a
     // full-size destination. Only the K strips exclude a final store op.
     unsafe {

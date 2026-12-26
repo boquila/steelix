@@ -28,6 +28,45 @@ pub(super) unsafe fn load<const WORDS: usize>(p: *const f32) -> [Block; 2] {
 }
 }
 
+// Four 16-column passes replace a register-heavy 6x64 tile on AVX2
+// and NEON. Distribute pairs of columns together to keep writes on
+// separate cache lines. Each pass retains the original reduction order.
+vectorized! {
+pub(super) unsafe fn columns(
+    [m, k, n]: [usize; 3],
+    x: &[f32],
+    weights: &[f32],
+    dst: &mut [f32],
+    finish: impl Fn(Block, usize, usize) -> Block + Sync,
+) {
+    let out = Output(dst.as_mut_ptr());
+    let panels = n / 32;
+    let slab = if panels < rayon::current_num_threads() { 48 } else { m };
+    tile_tasks(panels * m.div_ceil(slab), &|task| {
+        let panel = task % panels;
+        let first = task / panels * slab;
+        let end = m.min(first + slab);
+        for half in [0, 16] {
+            let col = panel * 32 + half;
+            // SAFETY: task owns rows first..end and columns col..col+16;
+            // inactive rows repeat the last input and are never stored.
+            unsafe {
+                let w = weights.as_ptr().add(panel * k * 32 + half);
+                for i in (first..end).step_by(6) {
+                    let input = std::array::from_fn(|r| x.as_ptr().add((i+r).min(end-1) * k));
+                    let mut sums = [v::zero(); 6];
+                    column(&mut sums, input, k, |t| v::load(w.add(t * 32)));
+                    for (r, &sum) in sums.iter().take(end-i).enumerate() {
+                        let offset = (i+r) * n + col;
+                        v::store(out.ptr().add(offset),finish(sum,col,offset));
+                    }
+                }
+            }
+        }
+    });
+}
+}
+
 // Only complete 48- or 64-column bands are assigned to a worker.
 // Six rows use 18 or 24 accumulators and at most four weight vectors.
 // Keep the post-op outside the K loop and store each result once.

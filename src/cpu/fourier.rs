@@ -7,6 +7,13 @@ use rayon::prelude::*;
 const LANES: usize = 4;
 const MAX_LEN: usize = 1024;
 
+// A constant-folded sin_cos and the platform libm can differ by one
+// bit. Generate the same coefficients for the table and scalar oracle.
+#[inline(never)]
+fn root(j: usize, half: usize) -> (f32, f32) {
+    (-std::f32::consts::PI * j as f32 / half as f32).sin_cos()
+}
+
 // All supported lengths are powers of two up to 1024. The table for
 // half-width h begins at h. Each frequency uses the original f32 formula.
 static ROOTS: std::sync::LazyLock<[[f32; MAX_LEN]; 2]> = std::sync::LazyLock::new(|| {
@@ -14,7 +21,7 @@ static ROOTS: std::sync::LazyLock<[[f32; MAX_LEN]; 2]> = std::sync::LazyLock::ne
     let mut half = 1;
     while half < MAX_LEN {
         for j in 0..half {
-            let (s, c) = (-std::f32::consts::PI * j as f32 / half as f32).sin_cos();
+            let (s, c) = root(j, half);
             table[0][half + j] = s;
             table[1][half + j] = c;
         }
@@ -223,7 +230,7 @@ mod tests {
         let mut half = 1;
         while half < n {
             for j in 0..half {
-                let (s, c) = (-std::f32::consts::PI * j as f32 / half as f32).sin_cos();
+                let (s, c) = root(j, half);
                 for i in (j..n).step_by(2 * half) {
                     let [a, b] = buf[i + half];
                     let [u, v] = buf[i];
