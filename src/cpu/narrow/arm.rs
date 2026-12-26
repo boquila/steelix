@@ -10,8 +10,8 @@ pub(in crate::cpu) fn enabled() -> bool {
 macro_rules! op {
     ($name:ident, $intrinsic:ident, $($x:ident),+) => {
         #[inline]
-        #[target_feature(enable="neon")]
-        pub(in crate::cpu) fn $name($($x: Block),+)->Block {
+        #[target_feature(enable = "neon")]
+        pub(in crate::cpu) fn $name($($x: Block),+) -> Block {
             std::array::from_fn(|i| $intrinsic($($x[i]),+))
         }
     };

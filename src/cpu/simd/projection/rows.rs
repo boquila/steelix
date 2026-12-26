@@ -223,7 +223,7 @@ pub(in crate::cpu) fn swiglu(
     assert!(a.len() >= n && b.len() >= n);
     product::<1>(None, dims, [x, gate, up], dst, |gate, up, col| {
         // SAFETY: a and b cover all n columns. The product visits
-        // complete 16-element vectors and requires the selected SIMD features.
+        // complete 16-element vectors and requires the required CPU features.
         unsafe {
             let value = v::add(gate, v::load(a.as_ptr().add(col)));
             let other = v::add(up, v::load(b.as_ptr().add(col)));
@@ -494,7 +494,7 @@ fn check_packed_rows(n: usize) {
                     .all(|(&x, &y)| x.is_finite() && x.to_bits() == y.to_bits())
             );
         };
-        // SAFETY: the selected SIMD features is detected. The maps and both physical layouts
+        // SAFETY: SIMD support was checked. The maps and both physical layouts
         // are built by the regular scanner and packer for these dimensions.
         unsafe {
             linear::<false>(Panels::Direct, [m, k, n], &x, weights, &mut reference);

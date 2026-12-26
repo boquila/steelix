@@ -68,14 +68,15 @@ pub(in crate::cpu) fn pack(c: Conv, w: &[f32]) -> Option<Vec<f32>> {
                     }
                 }
             }
-            // Large finite coefficients can overflow the transform. Preserve the
-            // direct convolution in that case, even if its inputs will be zero.
-            dst.iter().all(|v| v.is_finite()).then_some(())
+            // Reserve room for products and the inverse transform. Larger
+            // coefficients, including infinities and NaNs, use direct convolution.
+            (magnitude_bits(dst) <= 2.0f32.powi(30).to_bits()).then_some(())
         })?;
     Some(result)
 }
+
 vectorized! {
-unsafe fn prepare(c: Conv, x: &[f32], first: usize, tiles: usize, dst: &mut [f32]) {
+unsafe fn prepare(c: Conv, x: &[f32], first: usize, tiles: usize, dst: &mut [f32], scale: f32) {
     let [_, h, w, ic] = c.input;
     let row = w.div_ceil(2);
     let batch = h.div_ceil(2) * row;
@@ -103,7 +104,7 @@ unsafe fn prepare(c: Conv, x: &[f32], first: usize, tiles: usize, dst: &mut [f32
                             // Leave exponent headroom even near f32::MAX.
                             let pixel =
                                 v::load(x.as_ptr().add(((b * h + r) * w + j) * ic + i));
-                            *value = v::mul(pixel, v::splat(0.25));
+                            *value = v::mul(pixel, v::splat(0.25 / scale));
                         }
                     }
                     let [s, t, u, q] = *line;
@@ -139,7 +140,7 @@ unsafe fn gemm<const GROUPS: usize>(
     c: Conv,
     x: &[f32],
     w: &[f32],
-    params: (&[f32], Option<&[f32]>),
+    params: (&[f32], Option<&[f32]>, f32),
     out: *mut f32,
     range: std::ops::Range<usize>,
     j: usize,
@@ -225,7 +226,7 @@ unsafe fn gemm<const GROUPS: usize>(
                                 continue;
                             }
                             let off = (((b * h + y + d) * width + a + u) * oc) + j + 16 * v;
-                            let mut val = v::add(bias, result);
+                            let mut val = v::fmadd(result, v::splat(params.2), bias);
                             if let Some(res) = params.1 {
                                 val = v::add(val, v::load(res.as_ptr().add(off)));
                             }
@@ -260,6 +261,16 @@ pub(in crate::cpu) unsafe fn run(
             && params.1.is_none_or(|v| v.len() >= dst.len())
             && dst.len() == b * h * width * oc
     );
+    // At most 2048 channels and nine transformed products contribute to
+    // one output. Keep inputs below 2^80 and packed weights at most 2^30,
+    // leaving headroom for the sum even when a finite pixel is near MAX.
+    // Undo the exact power-of-two scale at the bias addition.
+    let scale = if magnitude_bits(&x[..b * h * width * ic]) >= 2.0f32.powi(80).to_bits() {
+        2.0f32.powi(48)
+    } else {
+        1.
+    };
+    let params = (params.0, params.1, scale);
     let groups = tiles.div_ceil(PACK);
     let workers = rayon::current_num_threads().min(PASS);
     if let Some(task) = local_task(c, groups, workers) {
@@ -283,6 +294,7 @@ pub(in crate::cpu) unsafe fn run(
                                 (start + i) * PACK,
                                 tiles,
                                 &mut d[i * block..(i + 1) * block],
+                                scale,
                             );
                         }
                         for p in 0..panels {
@@ -310,7 +322,7 @@ pub(in crate::cpu) unsafe fn run(
         // were checked above, and each transform owns a complete block.
         work.par_chunks_exact_mut(block)
             .enumerate()
-            .for_each(|(group, d)| unsafe { prepare(c, x, base + group * PACK, tiles, d) });
+            .for_each(|(group, d)| unsafe { prepare(c, x, base + group * PACK, tiles, d, scale) });
         const MANY: usize = 4;
         let span = if ic >= 256
             && groups >= MANY
@@ -473,4 +485,14 @@ fn finite_pixels_do_not_overflow_the_input_transform() {
         run(c, &x, &w, (&[3.; 64], None), &mut dst, &mut scratch);
     }
     assert!(dst.iter().all(|&v| v == 3.));
+
+    // The corner tap is finite even though the transformed product alone
+    // would exceed f32::MAX before the inverse transform cancels terms.
+    let w = pack(c, &vec![1.; 9 * 48 * 64]).unwrap();
+    let mut x = vec![0.; 7 * 7 * 48];
+    x[0] = 2e38;
+    // SAFETY: the same shape, scratch size and feature checks apply.
+    unsafe { run(c, &x, &w, (&[0.; 64], None), &mut dst, &mut scratch) };
+    assert!((dst[0] / x[0] - 1.).abs() < 1e-6);
+    assert!(pack(c, &vec![1e30; 9 * 48 * 64]).is_none());
 }

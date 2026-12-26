@@ -114,7 +114,7 @@ mod wide {
             .enumerate()
             .for_each(|(id, out)| {
                 let start = id / frames * signal + id % frames * hop;
-                // SAFETY: magnitude selects this path only with the selected SIMD features.
+                // SAFETY: magnitude selects this path only with the required CPU features.
                 unsafe { frame(len, &x[start..][..valid], window, out, roots) }
             });
     }

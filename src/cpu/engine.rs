@@ -112,6 +112,12 @@ struct Runner {
     bound: Vec<(usize, usize)>,
     copied: Vec<(usize, usize)>,
 }
+// Integer max over magnitudes vectorizes and catches NaNs as well as infinities.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+fn magnitude_bits(values: &[f32]) -> u32 {
+    values.iter().map(|x| x.abs().to_bits()).fold(0, u32::max)
+}
+
 // Dense tiles multiply by zero at the border. Fall back to skipping taps
 // if that product could introduce NaN or erase a negative zero.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
@@ -131,9 +137,8 @@ fn safe_padding(c: Conv, slots: &[Slot], src: &[usize]) -> bool {
     let (Some(w), Some(b)) = (&slots[src[1]].initial, &slots[src[2]].initial) else {
         return false;
     };
-    // Integer max over magnitudes vectorizes and catches NaNs as well as infinities.
-    let largest = w.iter().map(|v| v.abs().to_bits()).fold(0, u32::max);
-    largest < f32::INFINITY.to_bits() && b.iter().all(|v| v.to_bits() != (-0.0f32).to_bits())
+    magnitude_bits(w) < f32::INFINITY.to_bits()
+        && b.iter().all(|v| v.to_bits() != (-0.0f32).to_bits())
 }
 
 // A fourth input on imported CPU convolutions supplies a residual in

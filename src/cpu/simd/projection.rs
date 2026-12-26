@@ -543,7 +543,7 @@ fn whole_bands_keep_k_order_and_finish_every_row_tail() {
         let mut reference = vec![0.; m * n];
         let mut actual = vec![f32::NAN; m * n];
         for op in [post::Finish::Gelu(Map::Gelu), post::Finish::Residual(true)] {
-            // SAFETY: the selected SIMD features detected. All routes have complete FP32 panels.
+            // SAFETY: SIMD support was checked. All routes have complete FP32 panels.
             unsafe {
                 projected(op, Panels::Direct, [m, k, n], src, &mut reference);
                 for layout in [Panels::Whole48, Panels::Whole64] {

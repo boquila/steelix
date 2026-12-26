@@ -86,7 +86,7 @@ fn every_projection_schedule_matches_packed_f32() {
     let layout = Panels::Paired(projection::Slabs::plan(m, n / 64, 4).unwrap());
     let mut expected = vec![0.; m * n];
     let mut actual = vec![0.; m * n];
-    // SAFETY: the selected SIMD features detected. All schedules have complete panels and rows.
+    // SAFETY: SIMD support was checked. All schedules have complete panels and rows.
     unsafe {
         linear::<false>(Panels::Direct, dims, &x, &dense, &mut expected);
         for route in [Panels::Direct, Panels::Strip32, Panels::Strip128, layout] {

@@ -112,7 +112,7 @@ pub(super) fn conv(
 
     if wide(c) {
         // SAFETY: eight and sixteen channels use exact, unpadded panels.
-        // The checks above cover every row and the host supports the selected SIMD features.
+        // The checks above cover every row and the host supports the required CPU features.
         match oc {
             8 => return unsafe { panel_rows::<8>(c, x, weights, params, dst) },
             16 => return unsafe { panel_rows::<16>(c, x, weights, params, dst) },
@@ -196,7 +196,7 @@ pub(super) fn conv(
 }
 }
 
-// Caller verifies the selected SIMD features, tensor lengths and the packed panel width.
+// Caller verifies the required CPU features, tensor lengths and the packed panel width.
 unsafe fn panel_rows<const WIDTH: usize>(
     c: Conv,
     x: &[f32],
