@@ -31,7 +31,7 @@ const { parseArgs } = await import('node:util');
 const { values, positionals } = parseArgs({args,allowPositionals:true,options:{
   'cpu-isa':{type:'string',default:'neon'}, models:{type:'string',default:'yolov11n'},
   full:{type:'boolean'}, startup:{type:'boolean'}, repeat:{type:'boolean'},
-  batches:{type:'string'}, rotations:{type:'string'}, runs:{type:'string'}
+  batches:{type:'string'}, rotations:{type:'string'}
 }});
 const isa = values['cpu-isa'], full=!!values.full, startup=!!values.startup;
 const [candidate, previous] = positionals;
@@ -64,8 +64,7 @@ plan.full = full;
 plan.startup = startup || undefined;
 plan.batches = batches;
 plan.trials = (previous ? 4 : 3) * rotations;
-plan.runs = startup ? 1 : Number(values.runs ?? 5);
-assert(Number.isSafeInteger(plan.runs) && plan.runs>0, 'Use a positive number of timed calls');
+plan.runs = startup ? 1 : 5;
 writeFileSync(path,JSON.stringify(plan,null,2)+'\n');
 git('add',path);
 assert(git('diff','--cached','--name-only'), 'Same settings. Use --repeat to run again.');

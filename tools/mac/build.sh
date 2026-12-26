@@ -30,19 +30,10 @@ for side in "${sides[@]}" candidate; do
       cp "$CARGO_TARGET_DIR/release/ort-timing" "$CARGO_TARGET_DIR/release/ort-bench"
     fi
   fi
-  # Apply a runtime revision's optional Linux layout at the final link only.
-  link=()
-  layout="$dir/src/cpu/linux-x86_64.ld"
-  if [[ $(uname) == Linux && -f $layout ]]; then
-    link=(-C "link-arg=-Wl,-T,$layout")
-  fi
-  cargo rustc "${opts[@]}" --bin steelix-bench -- "${link[@]}"
+  cargo build "${opts[@]}" --bin steelix-bench
   cp "$CARGO_TARGET_DIR/release/steelix-bench" "$CARGO_TARGET_DIR/release/$side"
-  if (( ${#link[@]} )); then
-    size -A "$CARGO_TARGET_DIR/release/$side" | grep '^\.steelix\.'
-  fi
   if jq -e .full tools/mac/run.json >/dev/null; then
-    cargo rustc "${opts[@]}" --features allocations --bin steelix-bench -- "${link[@]}"
+    cargo build "${opts[@]}" --features allocations --bin steelix-bench
     cp "$CARGO_TARGET_DIR/release/steelix-bench" "$CARGO_TARGET_DIR/release/$side-alloc"
   fi
 done
