@@ -15,7 +15,9 @@ for side in "${sides[@]}" candidate; do
   git fetch -q --depth=1 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" "$rev"
   dir="$CARGO_TARGET_DIR/$side"
   mkdir -p "$dir/tools"
-  git archive "$rev" src Cargo.toml Cargo.lock README.md | tar -xf - -C "$dir"
+  # BSD tar may close a pipe before Git finishes writing the archive padding.
+  git archive -o "$CARGO_TARGET_DIR/runtime.tar" "$rev" src Cargo.toml Cargo.lock README.md
+  tar -xf "$CARGO_TARGET_DIR/runtime.tar" -C "$dir"
   node tools/mac/instrument.mjs "$dir" "$rev"
   cp -R tools/benchmark "$dir/tools/"
   opts=(--manifest-path "$dir/tools/benchmark/Cargo.toml" --locked --release --no-default-features)
