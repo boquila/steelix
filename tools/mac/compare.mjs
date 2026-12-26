@@ -52,9 +52,10 @@ function prepare(model, batch) {
   return {model, batch, shape, graph:spec.sha256, input:hash(input), trials:{}, checks:{}, summary:{}};
 }
 
-function run(row, side, mode) {
+function run(row, side, mode, control=false) {
   const env = {...process.env, BENCH_WARMUP:config.startup ? '1' : '2'};
   const ort = side === 'ort-bench';
+  if (control) env.ORT_CPU_NO_OPT = '1';
   delete env.STEELIX_BENCH_CPU_ISA;
   if (!ort && config.cpu_isa === 'avx2') env.STEELIX_BENCH_CPU_ISA = 'avx2';
   if (ort && row.batch > 1 && !catalog[row.model].native) env.ORT_SEQUENTIAL = '1';
@@ -103,7 +104,7 @@ function compare(outputs, ref) {
       if (!Number.isFinite(d) || d>0.0001+0.0001*Math.abs(expected)) outside++;
       max_abs = Math.max(max_abs,d);
     }
-    return {name,shape,outside,max_abs};
+    return {name,shape,outside,max_abs,...(values.length<=4 ? {actual:[...values],reference:[...ref[i].values]} : {})};
   });
 }
 function median(list) {
@@ -134,9 +135,14 @@ try {
     report.cases.push(row);
     console.log(model,'batch',batch,'CPU,',config.threads,'threads');
     const ref = run(row,'ort-bench','check');
+    let control;
     for (const side of sides.filter(s=>s!=='ort-bench')) {
-      row.checks[side] = compare(run(row,side,'check'),ref);
+      const actual = run(row,side,'check');
+      row.checks[side] = compare(actual,ref);
       if (row.checks[side].some(r=>r.outside)) {
+        control ??= run(row,'ort-bench','check',true);
+        row.control ??= {ort_vs_unoptimized:compare(ref,control)};
+        row.control[side] = compare(actual,control);
         console.error(side,row.checks[side]);
         process.exitCode = 1;
       }
