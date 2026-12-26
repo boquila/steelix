@@ -104,6 +104,28 @@ class Distribution(PackagedBinary):
         (self.root / "bench.json").write_text(json.dumps(report))
         self.assertEqual(self.invoke(*args, "--resume", status=2, output="bench.json"), report)
 
+    def test_avx2_cap(self):
+        args = ["--study", "smoke", "--cpu-isa", "avx2"]
+        if sys.platform == "darwin":
+            self.assertIn("AVX2 and FMA", self.invoke(*args, status=2)["error"])
+            return
+        out = "avx2.json"
+        report = self.invoke(*args, output=out)
+        self.assertEqual(report["status"], "complete")
+        self.assertEqual(report["preflight"]["checks"]["steelix-cpu"]["cpu_isa"], "avx2")
+        case, = report["results"]
+        self.assertEqual(set(case["measurements"]), {"ort-cpu", "steelix-cpu"})
+        data = case["measurements"]["steelix-cpu"]
+        for sample in [case["checks"]["steelix-cpu"], *data["timing"], data["memory"], data["allocations"]]:
+            self.assertEqual(sample["cpu_isa"], "avx2")
+        data["memory"]["cpu_isa"] = "avx512"
+        (self.root / out).write_text(json.dumps(report))
+        repaired = self.invoke(*args, "--resume", output=out)
+        self.assertEqual(repaired["resumed_cases"], 0)
+        self.assertEqual(repaired["status"], "complete")
+        self.assertEqual(self.invoke("--study", "smoke", "--backend", "cpu", "--resume",
+                                     output=out, status=2), repaired)
+
     def test_mirror(self):
         args = ["--study", "smoke", "--backend", "cpu", "--timing-only"]
         case, = self.invoke(*args, "--plan")["cases"]

@@ -3,7 +3,7 @@ name: steelix-bench
 on:
   push:
     branches: [steelix-bench]
-    paths-ignore: ['tools/mac/**', '.github/workflows/mac-cpu.yml']
+    paths-ignore: ['tools/mac/**', '.github/workflows/mac-cpu.yml', '.github/workflows/build-steelix-bench.yml']
   workflow_dispatch:
 
 permissions:

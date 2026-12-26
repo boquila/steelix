@@ -135,31 +135,33 @@ fn pattern(seq: &[Step], slots: &[Slot], uses: &[usize]) -> Option<usize> {
 }
 
 vectorized! {
-pub(super) fn run(
-    part: Part,
-    rows: &mut RowMap,
-    [m, k, n]: [usize; 3],
-    x: &[f32],
-    weights: &[f32],
-    dst: &mut [f32],
-) -> bool {
-    if matches!(part, Part::Gate | Part::First) {
-        rows.scan(m, k, x);
-    }
-    let dims = [m, k, n];
-    if rows.count() == 0 {
-        return false;
-    }
-
-    match part {
-        Part::First | Part::Next => {
-            projection::retained::<false, false>(rows, dims, x, weights, dst)
+    pub(super) fn run(
+        part: Part,
+        rows: &mut RowMap,
+        [m, k, n]: [usize; 3],
+        x: &[f32],
+        weights: &[f32],
+        dst: &mut [f32],
+    ) -> bool {
+        if matches!(part, Part::Gate | Part::First) {
+            rows.scan(m, k, x);
         }
-        Part::Down => projection::retained::<true, false>(rows, dims, x, weights, dst),
-        Part::Gate | Part::Up => projection::retained::<false, true>(rows, dims, x, weights, dst),
+        let dims = [m, k, n];
+        if rows.count() == 0 {
+            return false;
+        }
+
+        match part {
+            Part::First | Part::Next => {
+                projection::retained::<false, false>(rows, dims, x, weights, dst)
+            }
+            Part::Down => projection::retained::<true, false>(rows, dims, x, weights, dst),
+            Part::Gate | Part::Up => {
+                projection::retained::<false, true>(rows, dims, x, weights, dst)
+            }
+        }
+        true
     }
-    true
-}
 }
 
 fn product(s: &Step, slots: &[Slot], uses: &[usize]) -> Option<[usize; 3]> {

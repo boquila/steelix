@@ -7,29 +7,29 @@ const STRIP: usize = 4;
 // SAFETY: conv checks all input spans, equal input and output channel
 // counts, and that each group contains one input channel.
 vectorized! {
-pub(super) unsafe fn run(
-    c: Conv,
-    x: &[f32],
-    weights: &[f32],
-    bias: &[f32],
-    dst: &mut [f32],
-) -> bool {
-    if dst.is_empty() || c.output[3] < 8 || c.pad.iter().any(|&p| p > 5) {
-        return false;
-    }
-    // SAFETY: each specialization matches the kernel and horizontal stride.
-    // pixel() computes row offsets using the actual vertical stride.
-    unsafe {
-        match (c.kernel, c.stride) {
-            ([1, 1], [_, 1]) => rows::<1, 1>(c, x, weights, bias, dst),
-            ([3, 3], [_, 1]) => rows::<3, 1>(c, x, weights, bias, dst),
-            ([3, 3], [_, 2]) => rows::<3, 2>(c, x, weights, bias, dst),
-            ([5, 5], [_, 1]) => rows::<5, 1>(c, x, weights, bias, dst),
-            ([5, 5], [_, 2]) => rows::<5, 2>(c, x, weights, bias, dst),
-            _ => false,
+    pub(super) unsafe fn run(
+        c: Conv,
+        x: &[f32],
+        weights: &[f32],
+        bias: &[f32],
+        dst: &mut [f32],
+    ) -> bool {
+        if dst.is_empty() || c.output[3] < 8 || c.pad.iter().any(|&p| p > 5) {
+            return false;
+        }
+        // SAFETY: each specialization matches the kernel and horizontal stride.
+        // pixel() computes row offsets using the actual vertical stride.
+        unsafe {
+            match (c.kernel, c.stride) {
+                ([1, 1], [_, 1]) => rows::<1, 1>(c, x, weights, bias, dst),
+                ([3, 3], [_, 1]) => rows::<3, 1>(c, x, weights, bias, dst),
+                ([3, 3], [_, 2]) => rows::<3, 2>(c, x, weights, bias, dst),
+                ([5, 5], [_, 1]) => rows::<5, 1>(c, x, weights, bias, dst),
+                ([5, 5], [_, 2]) => rows::<5, 2>(c, x, weights, bias, dst),
+                _ => false,
+            }
         }
     }
-}
 }
 
 unsafe fn rows<const K: usize, const SX: usize>(
@@ -113,60 +113,60 @@ unsafe fn rows<const K: usize, const SX: usize>(
 // accumulator per output and visit taps in the original row-major FMA order.
 // Caller checks tensor spans, exact square kernel, stride and horizontal range.
 vectorized! {
-unsafe fn depth_strip<const K: usize, const SX: usize, const LEFT: bool, const RIGHT: bool>(
-    c: Conv,
-    x: &[f32],
-    weights: &[f32],
-    bias: &[f32],
-    out: &mut [f32],
-    start: usize,
-) {
-    let channels = c.input[3];
-    let left = if LEFT { (K - SX) / 2 } else { 0 };
-    let right = if RIGHT { (K - SX).div_ceil(2) } else { 0 };
-    let row_bases: [_; K] = std::array::from_fn(|r| pixel(c, start, r, left));
-    let span = (STRIP - 1) * SX + K - left - right;
-    for (tile, dst) in out.chunks_exact_mut(STRIP * channels).enumerate() {
-        let offset = tile * STRIP * SX * channels;
-        for j in (0..channels).step_by(16) {
-            let mask = ((1u32 << (channels - j).min(16)) - 1) as u16;
-            // SAFETY: pixel rejects vertically padded rows. The loaded
-            // span excludes both padded edges. Each window is within
-            // one sample and one input row. Every masked
-            // load and store touches exactly min(16, channels - j) lanes.
-            unsafe {
-                let mut sums = [v::maskz_load(mask, bias.as_ptr().add(j)); STRIP];
-                for (r, &base) in row_bases.iter().enumerate() {
-                    let Some(base) = base else { continue };
-                    let input = x.as_ptr().add(base + offset + j);
-                    let mut line = [v::zero(); (STRIP - 1) * 2 + 5];
-                    for (i, v) in line[..span].iter_mut().enumerate() {
-                        *v = v::maskz_load(mask, input.add(i * channels));
-                    }
-                    for s in 0..K {
-                        let w = v::maskz_load(
-                            mask,
-                            weights.as_ptr().add((r * K + s) * channels + j),
-                        );
-                        for (p, sum) in sums.iter_mut().enumerate() {
-                            let col = (p * SX + s).wrapping_sub(left);
-                            if col < span {
-                                *sum = v::fmadd(line[col], w, *sum);
+    unsafe fn depth_strip<const K: usize, const SX: usize, const LEFT: bool, const RIGHT: bool>(
+        c: Conv,
+        x: &[f32],
+        weights: &[f32],
+        bias: &[f32],
+        out: &mut [f32],
+        start: usize,
+    ) {
+        let channels = c.input[3];
+        let left = if LEFT { (K - SX) / 2 } else { 0 };
+        let right = if RIGHT { (K - SX).div_ceil(2) } else { 0 };
+        let row_bases: [_; K] = std::array::from_fn(|r| pixel(c, start, r, left));
+        let span = (STRIP - 1) * SX + K - left - right;
+        for (tile, dst) in out.chunks_exact_mut(STRIP * channels).enumerate() {
+            let offset = tile * STRIP * SX * channels;
+            for j in (0..channels).step_by(16) {
+                let mask = ((1u32 << (channels - j).min(16)) - 1) as u16;
+                // SAFETY: pixel rejects vertically padded rows. The loaded
+                // span excludes both padded edges. Each window is within
+                // one sample and one input row. Every masked
+                // load and store touches exactly min(16, channels - j) lanes.
+                unsafe {
+                    let mut sums = [v::maskz_load(mask, bias.as_ptr().add(j)); STRIP];
+                    for (r, &base) in row_bases.iter().enumerate() {
+                        let Some(base) = base else { continue };
+                        let input = x.as_ptr().add(base + offset + j);
+                        let mut line = [v::zero(); (STRIP - 1) * 2 + 5];
+                        for (i, v) in line[..span].iter_mut().enumerate() {
+                            *v = v::maskz_load(mask, input.add(i * channels));
+                        }
+                        for s in 0..K {
+                            let w = v::maskz_load(
+                                mask,
+                                weights.as_ptr().add((r * K + s) * channels + j),
+                            );
+                            for (p, sum) in sums.iter_mut().enumerate() {
+                                let col = (p * SX + s).wrapping_sub(left);
+                                if col < span {
+                                    *sum = v::fmadd(line[col], w, *sum);
+                                }
                             }
                         }
                     }
-                }
-                for (p, sum) in sums.into_iter().enumerate() {
-                    v::mask_store(
-                        dst.as_mut_ptr().add(p * channels + j),
-                        mask,
-                        finish(sum, c.activation),
-                    );
+                    for (p, sum) in sums.into_iter().enumerate() {
+                        v::mask_store(
+                            dst.as_mut_ptr().add(p * channels + j),
+                            mask,
+                            finish(sum, c.activation),
+                        );
+                    }
                 }
             }
         }
     }
-}
 }
 
 #[test]

@@ -630,7 +630,7 @@ mod tests {
                 };
                 output[3] = 32;
                 let mut actual = vec![f32::NAN; 2 * oh * ow * 32];
-                // SAFETY: the selected SIMD features detected. The unaligned slice ends at the last input lane.
+                // SAFETY: SIMD support was checked. The unaligned slice ends at the last input lane.
                 unsafe {
                     simd::pool::run(&op, 3, &x, &mut actual);
                 }

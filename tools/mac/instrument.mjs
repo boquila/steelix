@@ -13,7 +13,7 @@ if (existsSync(join(cpu,'benchmark.rs'))) {
   process.exit(0);
 }
 const legacy = !existsSync(join(cpu,'avx512.rs'));
-let adapter = read('src/cpu/benchmark.rs');
+let adapter = read('src/cpu/benchmark.rs').replaceAll('\r\n','\n');
 if (legacy) {
   assert.equal(process.argv[3],'74097df250466fc97209e92a1aabf1ef9d486f36','Unknown legacy CPU dispatch');
   adapter = adapter.replace('if super::narrow::enabled() {\n            return Ok("avx2");\n        }','return Ok("generic");')

@@ -39,7 +39,7 @@ def arguments(argv):
     p.add_argument("--study", "--group", nargs="+", choices=(*GROUPS, "all", "smoke"), default=["ultralytics"])
     p.add_argument("--models", nargs="+", help="exact model names within the selected studies")
     p.add_argument("--batches", nargs="+", default=["1"], help="batch sizes, or all supported sizes")
-    p.add_argument("--backend", choices=("both", "cpu", "gpu", "auto"), default="both",
+    p.add_argument("--backend", choices=("both", "cpu", "gpu", "auto"),
                    help="auto runs both runtimes on CPU and adds graphics when available")
     graphics = p.add_mutually_exclusive_group()
     graphics.add_argument("--d3d12", action="store_true", help="add the Windows ORT control for every group")
@@ -64,8 +64,10 @@ def arguments(argv):
     if args.cpu_isa == "avx2" and args.backend == "gpu":
         p.error("--cpu-isa avx2 requires CPU measurements")
     args.no_arguments = not argv or argv == ["--resume"]
-    if args.no_arguments:
-        args.backend = "auto"
+    if args.cpu_isa == "avx2":
+        args.no_arguments = all(arg in ("--cpu-isa", "avx2", "--cpu-isa=avx2", "--resume") for arg in argv)
+    if args.backend is None:
+        args.backend = "cpu" if args.cpu_isa == "avx2" else "auto" if args.no_arguments else "both"
     if args.d3d12 and (os.name != "nt" or args.backend == "cpu"):
         p.error("--d3d12 requires Windows and GPU measurements")
     if args.vulkan_only and runner.API == "Metal":

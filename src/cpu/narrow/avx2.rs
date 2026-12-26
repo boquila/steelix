@@ -10,9 +10,9 @@ pub(in crate::cpu) fn enabled() -> bool {
 macro_rules! op {
     ($name:ident, $intrinsic:ident, $($x:ident),+) => {
         #[inline]
-        #[target_feature(enable="avx2,fma")]
-        pub(in crate::cpu) fn $name($($x: Block),+)->Block {
-            [$intrinsic($($x[0]),+),$intrinsic($($x[1]),+)]
+        #[target_feature(enable = "avx2,fma")]
+        pub(in crate::cpu) fn $name($($x: Block),+) -> Block {
+            [$intrinsic($($x[0]),+), $intrinsic($($x[1]),+)]
         }
     };
 }
@@ -61,7 +61,7 @@ pub(in crate::cpu) fn copy_sign_if_negative(u: Block, a: Block) -> Block {
     })
 }
 
-// In exp the integral exponent lies in [-144,144]. Split it so each
+// In exp the integral exponent lies in [-150,144]. Split it so each
 // power of two is normal, even for an overflowing or subnormal product.
 #[inline]
 #[target_feature(enable = "avx2,fma")]

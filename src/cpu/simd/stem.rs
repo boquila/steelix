@@ -27,8 +27,9 @@ impl Layer {
             && s.len == size(c.output)?
             && p.slots.get(s.dst)?.size == s.len
             && w.len() == size([c.kernel[0], c.kernel[1], ic, oc])?
-            && b.len() == oc)
-            .then_some((c, w, b))
+            && b.len() == oc
+            && safe_padding(c, &p.slots, &s.src))
+        .then_some((c, w, b))
     }
 
     // Store each output panel in tap, input channel, output lane order.
@@ -120,189 +121,188 @@ impl Planar {
         (self.shape[2] / 2 + 1) * self.first.b.len() * 3
     }
     vectorized! {
-    fn outer(&self, x: &[f32], y: usize, dst: &mut [f32]) {
-        match (self.kernel, self.first.b.len()) {
-            (3, 16) => self.outer_panels::<3, 1, true>(x, y, dst, 0),
-            (3, _) => self.outer_wide::<3>(x, y, dst),
-            (6, _) => self.outer_wide::<6>(x, y, dst),
-            _ => unreachable!(),
+        fn outer(&self, x: &[f32], y: usize, dst: &mut [f32]) {
+            match (self.kernel, self.first.b.len()) {
+                (3, 16) => self.outer_panels::<3, 1, true>(x, y, dst, 0),
+                (3, _) => self.outer_wide::<3>(x, y, dst),
+                (6, _) => self.outer_wide::<6>(x, y, dst),
+                _ => unreachable!(),
+            }
         }
-    }
     }
 
     vectorized! {
-    fn outer_wide<const K: usize>(&self, x: &[f32], y: usize, dst: &mut [f32]) {
-        // Pair adjacent 16-channel panels to share RGB broadcasts. One
-        // complete panel can remain when the width is not divisible by 32.
-        let channels = self.first.b.len();
-        let end = channels / 32 * 32;
-        for channel in (0..end).step_by(32) {
-            self.outer_panels::<K, 2, false>(x, y, dst, channel);
+        fn outer_wide<const K: usize>(&self, x: &[f32], y: usize, dst: &mut [f32]) {
+            // Pair adjacent 16-channel panels to share RGB broadcasts. One
+            // complete panel can remain when the width is not divisible by 32.
+            let channels = self.first.b.len();
+            let end = channels / 32 * 32;
+            for channel in (0..end).step_by(32) {
+                self.outer_panels::<K, 2, false>(x, y, dst, channel);
+            }
+            if end != channels {
+                self.outer_panels::<K, 1, false>(x, y, dst, end);
+            }
         }
-        if end != channels {
-            self.outer_panels::<K, 1, false>(x, y, dst, end);
-        }
-    }
     }
 
     vectorized! {
-    fn outer_panels<const K: usize, const V: usize, const SINGLE: bool>(
-        &self,
-        x: &[f32],
-        y: usize,
-        dst: &mut [f32],
-        channel: usize,
-    ) {
-        let [_, h, w, _] = self.shape;
-        let plane = h * w;
-        let channels = if SINGLE { 16 } else { self.first.b.len() };
-        let pad = if K == 3 { 1 } else { 2 };
-        // SAFETY: take verified full 16-channel panels, W divisible by
-        // 32 and exactly three input planes. Check both ends of a strip
-        // because the six-tap window can extend past the right edge.
-        unsafe {
-            let init: [_; V] = std::array::from_fn(|v| {
-                v::load(self.first.b.as_ptr().add(channel + 16 * v))
-            });
-            for a in (0..w / 2).step_by(PIXELS) {
-                let mut sums = [init; PIXELS];
-                for r in 0..K {
-                    let iy = (2 * y + r).wrapping_sub(pad);
-                    for t in 0..K {
-                        let ix = (2 * a + t).wrapping_sub(pad);
-                        for c in 0..3 {
-                            let kernel: [_; V] = std::array::from_fn(|v| {
-                                v::load(self.first.w.as_ptr().add(
-                                    (channel + 16 * v) * K * K * 3 + ((r * K + t) * 3 + c) * 16,
-                                ))
-                            });
-                            if iy >= h || ix >= w - 2 * (PIXELS - 1) {
-                                for (p, s) in sums.iter_mut().enumerate() {
-                                    let col = ix.wrapping_add(2 * p);
-                                    let value = if iy < h && col < w {
-                                        x[c * plane + iy * w + col]
-                                    } else {
-                                        0.
-                                    };
-                                    let value = v::splat(value);
-                                    for i in 0..V {
-                                        s[i] = v::fmadd(value, kernel[i], s[i]);
+        fn outer_panels<const K: usize, const V: usize, const SINGLE: bool>(
+            &self,
+            x: &[f32],
+            y: usize,
+            dst: &mut [f32],
+            channel: usize,
+        ) {
+            let [_, h, w, _] = self.shape;
+            let plane = h * w;
+            let channels = if SINGLE { 16 } else { self.first.b.len() };
+            let pad = if K == 3 { 1 } else { 2 };
+            // SAFETY: take verified full 16-channel panels, W divisible by
+            // 32 and exactly three input planes. Check both ends of a strip
+            // because the six-tap window can extend past the right edge.
+            unsafe {
+                let init: [_; V] =
+                    std::array::from_fn(|v| v::load(self.first.b.as_ptr().add(channel + 16 * v)));
+                for a in (0..w / 2).step_by(PIXELS) {
+                    let mut sums = [init; PIXELS];
+                    for r in 0..K {
+                        let iy = (2 * y + r).wrapping_sub(pad);
+                        for t in 0..K {
+                            let ix = (2 * a + t).wrapping_sub(pad);
+                            for c in 0..3 {
+                                let kernel: [_; V] = std::array::from_fn(|v| {
+                                    v::load(self.first.w.as_ptr().add(
+                                        (channel + 16 * v) * K * K * 3 + ((r * K + t) * 3 + c) * 16,
+                                    ))
+                                });
+                                if iy >= h || ix >= w - 2 * (PIXELS - 1) {
+                                    for (p, s) in sums.iter_mut().enumerate() {
+                                        let col = ix.wrapping_add(2 * p);
+                                        let value = if iy < h && col < w {
+                                            x[c * plane + iy * w + col]
+                                        } else {
+                                            0.
+                                        };
+                                        let value = v::splat(value);
+                                        for i in 0..V {
+                                            s[i] = v::fmadd(value, kernel[i], s[i]);
+                                        }
                                     }
-                                }
-                            } else {
-                                let ptr = x.as_ptr().add(c * plane + iy * w + ix);
-                                for (p, s) in sums.iter_mut().enumerate() {
-                                    let value = v::splat(*ptr.add(2 * p));
-                                    for i in 0..V {
-                                        s[i] = v::fmadd(value, kernel[i], s[i]);
+                                } else {
+                                    let ptr = x.as_ptr().add(c * plane + iy * w + ix);
+                                    for (p, s) in sums.iter_mut().enumerate() {
+                                        let value = v::splat(*ptr.add(2 * p));
+                                        for i in 0..V {
+                                            s[i] = v::fmadd(value, kernel[i], s[i]);
+                                        }
                                     }
                                 }
                             }
                         }
                     }
-                }
-                for (p, s) in sums.into_iter().enumerate() {
-                    for (i, value) in s.into_iter().enumerate() {
-                        v::store(
-                            dst.as_mut_ptr()
-                                .add((a + p + 1) * channels + channel + 16 * i),
-                            finish(value, self.first.act),
-                        );
+                    for (p, s) in sums.into_iter().enumerate() {
+                        for (i, value) in s.into_iter().enumerate() {
+                            v::store(
+                                dst.as_mut_ptr()
+                                    .add((a + p + 1) * channels + channel + 16 * i),
+                                finish(value, self.first.act),
+                            );
+                        }
                     }
                 }
             }
         }
     }
-    }
 
     vectorized! {
-    fn inner(&self, window: &[&mut [f32]; 3], dst: &mut [f32]) {
-        if self.first.b.len() == 16 && self.second.b.len() == 32 {
-            self.inner_panels::<true>(window, dst);
-        } else {
-            self.inner_panels::<false>(window, dst);
+        fn inner(&self, window: &[&mut [f32]; 3], dst: &mut [f32]) {
+            if self.first.b.len() == 16 && self.second.b.len() == 32 {
+                self.inner_panels::<true>(window, dst);
+            } else {
+                self.inner_panels::<false>(window, dst);
+            }
         }
     }
-    }
 
     vectorized! {
-    fn inner_panels<const SINGLE: bool>(&self, window: &[&mut [f32]; 3], dst: &mut [f32]) {
-        let ic = if SINGLE { 16 } else { self.first.b.len() };
-        let oc = if SINGLE { 32 } else { self.second.b.len() };
-        let depth = 3 * ic;
-        // SAFETY: rows are prefixed with a zero pixel. Width is a multiple of
-        // eight, so the final three-pixel tap ends at the end of the last row.
-        // Each packed filter panel holds 3 * depth full vectors of 32 values.
-        unsafe {
-            for col in (0..oc).step_by(32) {
-                let b = self.second.b.as_ptr().add(col);
-                let init = [v::load(b), v::load(b.add(16))];
-                let weights = self.second.w.as_ptr().add(col * 3 * depth);
-                for (p, out) in dst.chunks_exact_mut(8 * oc).enumerate() {
-                    let mut acc = [init; 8];
-                    for (r, src) in window.iter().enumerate() {
-                        let x = src.as_ptr().add(p * 8 * 2 * ic);
-                        for i in 0..depth {
-                            let ptr = weights.add((r * depth + i) * 32);
-                            let lo = v::load(ptr);
-                            let hi = v::load(ptr.add(16));
-                            for (j, a) in acc.iter_mut().enumerate() {
-                                let v = v::splat(*x.add(j * 2 * ic + i));
-                                a[0] = v::fmadd(lo, v, a[0]);
-                                a[1] = v::fmadd(hi, v, a[1]);
+        fn inner_panels<const SINGLE: bool>(&self, window: &[&mut [f32]; 3], dst: &mut [f32]) {
+            let ic = if SINGLE { 16 } else { self.first.b.len() };
+            let oc = if SINGLE { 32 } else { self.second.b.len() };
+            let depth = 3 * ic;
+            // SAFETY: rows are prefixed with a zero pixel. Width is a multiple of
+            // eight, so the final three-pixel tap ends at the end of the last row.
+            // Each packed filter panel holds 3 * depth full vectors of 32 values.
+            unsafe {
+                for col in (0..oc).step_by(32) {
+                    let b = self.second.b.as_ptr().add(col);
+                    let init = [v::load(b), v::load(b.add(16))];
+                    let weights = self.second.w.as_ptr().add(col * 3 * depth);
+                    for (p, out) in dst.chunks_exact_mut(8 * oc).enumerate() {
+                        let mut acc = [init; 8];
+                        for (r, src) in window.iter().enumerate() {
+                            let x = src.as_ptr().add(p * 8 * 2 * ic);
+                            for i in 0..depth {
+                                let ptr = weights.add((r * depth + i) * 32);
+                                let lo = v::load(ptr);
+                                let hi = v::load(ptr.add(16));
+                                for (j, a) in acc.iter_mut().enumerate() {
+                                    let v = v::splat(*x.add(j * 2 * ic + i));
+                                    a[0] = v::fmadd(lo, v, a[0]);
+                                    a[1] = v::fmadd(hi, v, a[1]);
+                                }
                             }
                         }
-                    }
-                    for (sums, chunk) in acc.into_iter().zip(out.chunks_exact_mut(oc)) {
-                        let ptr = chunk.as_mut_ptr().add(col);
-                        v::store(ptr, finish(sums[0], self.second.act));
-                        v::store(ptr.add(16), finish(sums[1], self.second.act));
+                        for (sums, chunk) in acc.into_iter().zip(out.chunks_exact_mut(oc)) {
+                            let ptr = chunk.as_mut_ptr().add(col);
+                            v::store(ptr, finish(sums[0], self.second.act));
+                            v::store(ptr.add(16), finish(sums[1], self.second.act));
+                        }
                     }
                 }
             }
         }
     }
-    }
 
     vectorized! {
-    pub(in crate::cpu) fn run(&self, x: &[f32], dst: &mut [f32], scratch: &mut [f32]) {
-        let [batch, h, w, _] = self.shape;
-        let plane = h * w;
-        assert_eq!(x.len(), batch * 3 * plane);
-        let line = w / 4 * self.second.b.len();
-        let rows = batch * (h / 4);
-        let workers = self.workers(rayon::current_num_threads());
-        let stripe = rows.div_ceil(workers);
-        let dst = &mut dst[..rows * line];
-        let span = self.work();
-        assert!(scratch.len() >= span * workers);
-        dst.par_chunks_mut(stripe * line)
-            .zip(scratch.par_chunks_exact_mut(span))
-            .enumerate()
-            .for_each(|(i, (part, temp))| {
-                temp.fill(0.);
-                let (top, rest) = temp.split_at_mut(span / 3);
-                let (mid, bot) = rest.split_at_mut(span / 3);
-                let mut window = [top, mid, bot];
-                for (j, out) in part.chunks_exact_mut(line).enumerate() {
-                    let row = i * stripe + j;
-                    let y = row % (h / 4);
-                    let sample = row / (h / 4);
-                    let input = &x[sample * 3 * plane..];
-                    {
-                        if y == 0 {
-                            window[0].fill(0.);
-                        } else if j == 0 {
-                            self.outer(input, 2 * y - 1, window[0]);
+        pub(in crate::cpu) fn run(&self, x: &[f32], dst: &mut [f32], scratch: &mut [f32]) {
+            let [batch, h, w, _] = self.shape;
+            let plane = h * w;
+            assert_eq!(x.len(), batch * 3 * plane);
+            let line = w / 4 * self.second.b.len();
+            let rows = batch * (h / 4);
+            let workers = self.workers(rayon::current_num_threads());
+            let stripe = rows.div_ceil(workers);
+            let dst = &mut dst[..rows * line];
+            let span = self.work();
+            assert!(scratch.len() >= span * workers);
+            dst.par_chunks_mut(stripe * line)
+                .zip(scratch.par_chunks_exact_mut(span))
+                .enumerate()
+                .for_each(|(i, (part, temp))| {
+                    temp.fill(0.);
+                    let (top, rest) = temp.split_at_mut(span / 3);
+                    let (mid, bot) = rest.split_at_mut(span / 3);
+                    let mut window = [top, mid, bot];
+                    for (j, out) in part.chunks_exact_mut(line).enumerate() {
+                        let row = i * stripe + j;
+                        let y = row % (h / 4);
+                        let sample = row / (h / 4);
+                        let input = &x[sample * 3 * plane..];
+                        {
+                            if y == 0 {
+                                window[0].fill(0.);
+                            } else if j == 0 {
+                                self.outer(input, 2 * y - 1, window[0]);
+                            }
+                            self.outer(input, 2 * y, window[1]);
+                            self.outer(input, 2 * y + 1, window[2]);
+                            self.inner(&window, out);
                         }
-                        self.outer(input, 2 * y, window[1]);
-                        self.outer(input, 2 * y + 1, window[2]);
-                        self.inner(&window, out);
+                        window.swap(0, 2);
                     }
-                    window.swap(0, 2);
-                }
-            });
-    }
+                });
+        }
     }
 }
 const PIXELS: usize = 8;

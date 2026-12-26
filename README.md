@@ -50,7 +50,11 @@ On Windows use `.\steelix-bench.exe` in PowerShell. Progress goes to standard er
 
 ### Know what ran
 
-Every timed pair opens the same verified ONNX graph and inputs. **CPU pairs** compare Steelix CPU with ONNX Runtime CPU. **GPU pairs** compare Steelix WGPU with ONNX Runtime WebGPU (Dawn). On macOS both use [Metal](https://onnxruntime.ai/docs/execution-providers/WebGPU-ExecutionProvider.html), reported as `steelix-metal` and `ort-metal`. Both use Vulkan on Windows and Linux. `--backend auto` skips graphics if there is no eligible adapter. Explicit study selections default to `--backend both`, which requires graphics. Windows adds ONNX Runtime WebGPU (Dawn Direct3D 12) for `five`. Choose `--d3d12` to include that control everywhere or `--vulkan-only` to omit it.
+**Run `./steelix-bench --cpu-isa avx2` to test the AVX2 path on x86-64.** This selects CPU only by default. For a real model use `./steelix-bench --study hub --models yolov11n --cpu-isa avx2`. Add `--backend both` to include graphics. Without `--cpu-isa`, Steelix picks the fastest supported path automatically.
+
+The cap applies to Steelix CPU kernels, including checks, timing, memory, allocations and the application adapter. It requires AVX2 and FMA, which combines multiplication and addition with one rounding. ONNX Runtime chooses its own instructions. This does not emulate another processor?s caches, clock speed or core count. The JSON stores the request in `settings.cpu_isa` and the selected path in `results[].checks["steelix-cpu"].cpu_isa`.
+
+Every timed pair opens the same verified ONNX graph and inputs. **CPU pairs** compare Steelix CPU with ONNX Runtime CPU. **GPU pairs** compare Steelix WGPU with ONNX Runtime WebGPU (Dawn). On macOS both use [Metal](https://onnxruntime.ai/docs/execution-providers/WebGPU-ExecutionProvider.html), reported as `steelix-metal` and `ort-metal`. Both use Vulkan on Windows and Linux. `--backend auto` skips graphics if there is no eligible adapter. Without an instruction cap, explicit study selections default to `--backend both`, which requires graphics. Windows adds ONNX Runtime WebGPU (Dawn Direct3D 12) for `five`. Choose `--d3d12` to include that control everywhere or `--vulkan-only` to omit it.
 
 The offline check runs a known matrix multiplication through the selected paths before downloading models. GPU runs require matching adapter identities, the requested graphics API and an ONNX Runtime trace with actual WebGPU computation. On macOS the worker checks the backend and device name on the live Dawn device. Linux uses the Vulkan loader's device creation log. Ambiguous devices, CPU-only fallback and software Vulkan fail the check. `--allow-software` is for testing the pipeline on software Vulkan. It cannot predict GPU speed.
 
@@ -104,13 +108,23 @@ The program verifies SHA-256 on downloads and cached files. Interrupted transfer
 
 **Pushes run the existing binary.** Open **Run YOLO11n at batch 1** for throughput and warm latency. The JSON field `build.revision` identifies the tested code. Changes to the source take effect after a new [manual package build](.github/workflows/build-steelix-bench.yml). Packaging uses [PowerShell and Python](tools/portable/build.ps1) and produces one ZIP per platform. These builds have no publisher signature or Apple notarization.
 
-### Test a CPU change on Apple Silicon
+### Compare a runtime commit with main
 
-Push the runtime commit to this repository. From a clean `steelix-bench` checkout with Node and GitHub CLI, run `node tools/mac/try.mjs COMMIT`. The command commits and pushes only the test settings here, waits for [Mac CPU](https://github.com/boquila/steelix/actions/workflows/mac-cpu.yml), prints the comparisons and saves `target/mac-RUN_ID.json`. To retrieve an existing report while its artifact is available, run `node tools/mac/try.mjs --result RUN_ID`.
+Push a runtime branch. From a clean `steelix-bench` checkout with Node and GitHub CLI, choose one command. Replace `COMMIT` with that branch or SHA.
 
-The quick run compares the candidate, current main and ONNX Runtime on one Mac using YOLO11n at batch 1 with two threads. Add a second commit to include a previous candidate. Add `--full` for batches 1, 4 and 8 with separate peak memory and allocation passes. Both modes verify the graph, inputs and outputs, rotate the execution order and keep the raw trials in `mac-cpu.json`. The virtual Mac shares hardware. Repeat close results and treat p95 and p99 from five calls as the trial maximum.
+| CPU test | Command |
+| --- | --- |
+| Linux, cap Steelix at AVX2 and FMA | `node tools/mac/try.mjs COMMIT --cpu-isa avx2` |
+| Linux, use the fastest supported instructions | `node tools/mac/try.mjs COMMIT --cpu-isa auto` |
+| Apple Silicon, use NEON | `node tools/mac/try.mjs COMMIT --cpu-isa neon` |
+| Two models, batches 1, 4 and 8 with memory and allocation passes | `node tools/mac/try.mjs COMMIT --cpu-isa avx2 --models yolov11n,dinov3-vits16 --full` |
+| Retrieve one existing report | `node tools/mac/try.mjs --result RUN_ID` |
 
-Use `--startup` to investigate model load time and peak RAM at batches 1, 4 and 8. This runs two rotations per worker, reversing the second rotation. Timing and memory use separate processes with two calls each. Use the quick or full run for sustained throughput.
+The command pushes only the settings on this branch, watches [CPU comparison](https://github.com/boquila/steelix/actions/workflows/mac-cpu.yml), prints results and saves `target/linux-RUN_ID.json` or `target/mac-RUN_ID.json`. GitHub retains a single `cpu.json` per run. A failed accuracy check still leaves the differences in the JSON.
+
+The default compares YOLO11n at batch 1 with two threads per runtime. Each job tests current main, your candidate and ONNX Runtime CPU on one machine using the same verified graph and input. Give a second commit after the first to include a previous candidate. Use `--repeat` to repeat unchanged settings. The command rotates the execution order. Shared runners can be noisy. With five calls, p95 and p99 both equal the maximum per trial.
+
+Use `--startup` for two rotations at batches 1, 4 and 8, reversing the second rotation. Timing and memory use separate processes. Check `hardware` and `engines` in the JSON before interpreting results. A Linux runner may lack AVX-512.
 
 <details>
 <summary>Original Steelix runtime README</summary>

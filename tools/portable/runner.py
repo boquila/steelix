@@ -113,6 +113,12 @@ def child_env(folder, side=None, cpu_isa="auto"):
     return env
 
 
+def check_cpu_isa(data, requested):
+    if (data.get("cpu_isa") not in {"avx512", "avx2", "neon", "generic"}
+            or requested == "avx2" and data["cpu_isa"] != requested):
+        raise ValueError(f"Unexpected Steelix CPU instructions for --cpu-isa {requested}")
+
+
 def run(case, side, mode, runs, warmup, work, args, policy, control=False, shader=None):
     runtime, device = side.split("-")
     gpu = device != "cpu"
@@ -164,9 +170,8 @@ def run(case, side, mode, runs, warmup, work, args, policy, control=False, shade
             return run(case, side, mode, runs, warmup, work, args, policy)
         raise RuntimeError(f"{side} {mode} exited {proc.returncode}: {stderr[-1800:]}")
     data = json.loads(proc.stdout)
-    if side == "steelix-cpu" and (data.get("cpu_isa") not in {"avx512", "avx2", "neon", "generic"}
-                                  or args.cpu_isa == "avx2" and data["cpu_isa"] != "avx2"):
-        raise ValueError(f"Unexpected Steelix CPU instructions for --cpu-isa {args.cpu_isa}")
+    if side == "steelix-cpu":
+        check_cpu_isa(data, args.cpu_isa)
     if not valid_timing(data, runs):
         raise ValueError(f"Invalid timing from {side}")
     if peak is not None:
@@ -292,6 +297,8 @@ def application(case, cache, work, args):
         if proc.returncode:
             raise RuntimeError(proc.stderr.decode("utf8", "replace")[-1200:])
         row = json.loads(proc.stdout.splitlines()[-1])
+        if side == "steelix-cpu":
+            check_cpu_isa(row, args.cpu_isa)
         if row["batch"] != case["batch"] or (side == "steelix-wgpu" and API not in row["provider"]):
             raise ValueError("Unexpected application device or batch")
         if side != "cpu":
@@ -345,17 +352,25 @@ def complete(result, args):
         if (set(data) != sides or result["settings"] != expected or type(result["different"]) is not bool
                 or not result["checks"]["ort-cpu"]["outputs"]):
             return False
-        if "app" in case and not result.get("application"):
-            return False
+        if "app" in case:
+            app = result["application"]
+            check_cpu_isa(app["steelix-cpu"], args.cpu_isa)
+            if any(app[s]["batch"] != case["batch"] for s in
+                   (["cpu", "steelix-cpu"] if args.backend == "cpu" else ["cpu", "steelix-cpu", "steelix-wgpu"])):
+                return False
         if "photo_feed" in case and not result.get("photo_check", {}).get("checks"):
             return False
         for side, values in data.items():
             check = result["checks"][side]
-            if side == "steelix-cpu" and (not check.get("cpu_isa") or
-                    args.cpu_isa == "avx2" and check["cpu_isa"] != "avx2" or
-                    any(values[k].get("cpu_isa") != check["cpu_isa"] for k in
-                        ("memory", "allocations", "heap") if k in values)):
-                return False
+            if side == "steelix-cpu":
+                check_cpu_isa(check, args.cpu_isa)
+                passes = [values[k] for k in ("memory", "allocations", "heap") if k in values]
+                if "photo_feed" in case:
+                    passes.append(result["photo_check"]["checks"][side])
+                if "app" in case:
+                    passes.append(result["application"][side])
+                if any(p.get("cpu_isa") != check["cpu_isa"] for p in passes):
+                    return False
             trials = values["timing"]
             if not check["outputs"] or len(trials) != expected["trials"]:
                 return False

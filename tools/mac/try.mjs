@@ -68,7 +68,8 @@ for (let i=0; i<30; i++) {
   const [run] = JSON.parse(gh('run','list','--workflow','mac-cpu.yml','--commit',sha,'--json','databaseId,url'));
   if (!run) continue;
   console.log(run.url);
-  execFileSync('gh',['run','watch',String(run.databaseId),'--exit-status','--compact','--interval','15'],{stdio:'inherit'});
+  // Keep the measurements and raw differences even when accuracy fails.
+  execFileSync('gh',['run','watch',String(run.databaseId),'--compact','--interval','15'],{stdio:'inherit'});
   results(run.databaseId);
   process.exit(0);
 }

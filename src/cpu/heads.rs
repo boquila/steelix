@@ -78,96 +78,93 @@ pub(super) fn interleave(p: &mut Plan, kernels: &mut Vec<Kernel>) {
 }
 
 vectorized! {
-pub(super) fn run(
-    Layout {
-        heads,
-        transpose,
-        scale,
-    }: Layout,
-    prefix: usize,
-    period: usize,
-    [x, cos, sin]: [&[f32]; 3],
-    dst: &mut [f32],
-) {
-    let stride = prefix.checked_add(period).unwrap();
-    assert!(
-        heads > 0
-            && period > 0
-            && period.is_multiple_of(64)
-            && prefix.is_multiple_of(64)
-            && dst.len().is_multiple_of(heads.checked_mul(stride).unwrap())
-            && x.len() >= dst.len()
-            && cos.len() >= period
-            && sin.len() >= period
-    );
-    let tokens = stride / 64;
-    // With no scale the prefix is a byte-for-byte copy. Multiplying
-    // it by one would change signaling NaNs into quiet NaNs.
-    let mask = if scale.is_some() { u16::MAX } else { 0 };
-    dst.par_chunks_exact_mut(stride)
-        .enumerate()
-        .for_each(|(h, out)| {
-            let base = ((h / heads) * tokens * heads + (h % heads)) * 64;
-            // SAFETY: base selects one head of a complete sample. Every token
-            // has 64 contiguous channels and every rotated token has a table row.
-            unsafe {
-                let factor = v::splat(scale.unwrap_or(1.));
-                let mut tile = [[v::zero(); 16]; 4];
-                for t in (0..tokens).step_by(16) {
-                    let count = (tokens - t).min(16);
-                    for r in 0..count {
-                        let offset = (t + r) * 64;
-                        let src = x.as_ptr().add(base + offset * heads);
-                        for j in 0..2 {
-                            let col = j * 16;
-                            let lo = v::load(src.add(col));
-                            let hi = v::load(src.add(col + 32));
-                            let (lo, hi) = if offset < prefix {
-                                (lo, hi)
-                            } else {
-                                let d = offset - prefix + col;
-                                let c = cos.as_ptr().add(d);
-                                let s = sin.as_ptr().add(d);
-                                // Keep the original two products and the addition
-                                // separate. Apply the scalar only after rotation.
-                                let neg = v::mul(hi, v::splat(-1.));
-                                let a = v::add(
-                                    v::mul(lo, v::load(c)),
-                                    v::mul(neg, v::load(s)),
-                                );
-                                let b = v::add(
-                                    v::mul(hi, v::load(c.add(32))),
-                                    v::mul(lo, v::load(s.add(32))),
-                                );
-                                (a, b)
-                            };
-                            let lo = v::scale_masked(lo, mask, factor);
-                            let hi = v::scale_masked(hi, mask, factor);
-                            if transpose {
-                                tile[j][r] = lo;
-                                tile[j + 2][r] = hi;
-                            } else {
-                                let ptr = out.as_mut_ptr().add(offset + col);
-                                v::store(ptr, lo);
-                                v::store(ptr.add(32), hi);
+    pub(super) fn run(
+        Layout {
+            heads,
+            transpose,
+            scale,
+        }: Layout,
+        prefix: usize,
+        period: usize,
+        [x, cos, sin]: [&[f32]; 3],
+        dst: &mut [f32],
+    ) {
+        let stride = prefix.checked_add(period).unwrap();
+        assert!(
+            heads > 0
+                && period > 0
+                && period.is_multiple_of(64)
+                && prefix.is_multiple_of(64)
+                && dst.len().is_multiple_of(heads.checked_mul(stride).unwrap())
+                && x.len() >= dst.len()
+                && cos.len() >= period
+                && sin.len() >= period
+        );
+        let tokens = stride / 64;
+        // With no scale the prefix is a byte-for-byte copy. Multiplying
+        // it by one would change signaling NaNs into quiet NaNs.
+        let mask = if scale.is_some() { u16::MAX } else { 0 };
+        dst.par_chunks_exact_mut(stride)
+            .enumerate()
+            .for_each(|(h, out)| {
+                let base = ((h / heads) * tokens * heads + (h % heads)) * 64;
+                // SAFETY: base selects one head of a complete sample. Every token
+                // has 64 contiguous channels and every rotated token has a table row.
+                unsafe {
+                    let factor = v::splat(scale.unwrap_or(1.));
+                    let mut tile = [[v::zero(); 16]; 4];
+                    for t in (0..tokens).step_by(16) {
+                        let count = (tokens - t).min(16);
+                        for r in 0..count {
+                            let offset = (t + r) * 64;
+                            let src = x.as_ptr().add(base + offset * heads);
+                            for j in 0..2 {
+                                let col = j * 16;
+                                let lo = v::load(src.add(col));
+                                let hi = v::load(src.add(col + 32));
+                                let (lo, hi) = if offset < prefix {
+                                    (lo, hi)
+                                } else {
+                                    let d = offset - prefix + col;
+                                    let c = cos.as_ptr().add(d);
+                                    let s = sin.as_ptr().add(d);
+                                    // Keep the original two products and the addition
+                                    // separate. Apply the scalar only after rotation.
+                                    let neg = v::mul(hi, v::splat(-1.));
+                                    let a = v::add(v::mul(lo, v::load(c)), v::mul(neg, v::load(s)));
+                                    let b = v::add(
+                                        v::mul(hi, v::load(c.add(32))),
+                                        v::mul(lo, v::load(s.add(32))),
+                                    );
+                                    (a, b)
+                                };
+                                let lo = v::scale_masked(lo, mask, factor);
+                                let hi = v::scale_masked(hi, mask, factor);
+                                if transpose {
+                                    tile[j][r] = lo;
+                                    tile[j + 2][r] = hi;
+                                } else {
+                                    let ptr = out.as_mut_ptr().add(offset + col);
+                                    v::store(ptr, lo);
+                                    v::store(ptr.add(32), hi);
+                                }
                             }
                         }
-                    }
-                    if transpose {
-                        let mask = ((1u32 << count) - 1) as u16;
-                        for (j, rows) in tile.iter_mut().enumerate() {
-                            transpose16(rows);
-                            // Only the first count lanes were supplied in the last tile.
-                            for (c, &v) in rows.iter().enumerate() {
-                                let ptr = out.as_mut_ptr().add((16 * j + c) * tokens + t);
-                                v::mask_store(ptr, mask, v);
+                        if transpose {
+                            let mask = ((1u32 << count) - 1) as u16;
+                            for (j, rows) in tile.iter_mut().enumerate() {
+                                transpose16(rows);
+                                // Only the first count lanes were supplied in the last tile.
+                                for (c, &v) in rows.iter().enumerate() {
+                                    let ptr = out.as_mut_ptr().add((16 * j + c) * tokens + t);
+                                    v::mask_store(ptr, mask, v);
+                                }
                             }
                         }
                     }
                 }
-            }
-        });
-}
+            });
+    }
 }
 
 // Matrix transposes sometimes split the channel axis into heads. Only
@@ -205,29 +202,29 @@ pub(super) fn transpose_layout(shape: &[usize], strides: &[usize], len: usize) -
 // SAFETY: rows and cols must be the whole-tile dimensions returned
 // by transpose_layout for this destination.
 vectorized! {
-pub(super) unsafe fn transpose(rows: usize, cols: usize, src: &[f32], dst: &mut [f32]) {
-    assert!(src.len() >= dst.len());
-    dst.par_chunks_exact_mut(16 * rows)
-        .enumerate()
-        .for_each(|(i, block)| {
-            let base = i * 16 / cols * rows * cols + i * 16 % cols;
-            // Each worker reads 16 consecutive columns from one matrix
-            // and owns the corresponding 16 complete destination rows.
-            for r in (0..rows).step_by(16) {
-                // SAFETY: transpose_layout checks both dimensions are
-                // multiples of 16 and the matrices cover the full output.
-                unsafe {
-                    let mut tile = std::array::from_fn(|j| {
-                        v::load(src.as_ptr().add(base + (r + j) * cols))
-                    });
-                    transpose16(&mut tile);
-                    for (j, &v) in tile.iter().enumerate() {
-                        v::store(block.as_mut_ptr().add(j * rows + r), v);
+    pub(super) unsafe fn transpose(rows: usize, cols: usize, src: &[f32], dst: &mut [f32]) {
+        assert!(src.len() >= dst.len());
+        dst.par_chunks_exact_mut(16 * rows)
+            .enumerate()
+            .for_each(|(i, block)| {
+                let base = i * 16 / cols * rows * cols + i * 16 % cols;
+                // Each worker reads 16 consecutive columns from one matrix
+                // and owns the corresponding 16 complete destination rows.
+                for r in (0..rows).step_by(16) {
+                    // SAFETY: transpose_layout checks both dimensions are
+                    // multiples of 16 and the matrices cover the full output.
+                    unsafe {
+                        let mut tile = std::array::from_fn(|j| {
+                            v::load(src.as_ptr().add(base + (r + j) * cols))
+                        });
+                        transpose16(&mut tile);
+                        for (j, &v) in tile.iter().enumerate() {
+                            v::store(block.as_mut_ptr().add(j * rows + r), v);
+                        }
                     }
                 }
-            }
-        });
-}
+            });
+    }
 }
 
 #[test]
@@ -267,32 +264,32 @@ fn transpose_accepts_only_whole_matrices_and_preserves_every_lane() {
 }
 
 vectorized! {
-pub(super) fn transpose16(rows: &mut [Block; 16]) {
-    for group in rows.as_chunks_mut::<4>().0 {
-        let [a, b, c, d] = *group;
-        let ab0 = v::unpacklo(a, b);
-        let ab1 = v::unpackhi(a, b);
-        let cd0 = v::unpacklo(c, d);
-        let cd1 = v::unpackhi(c, d);
-        *group = [
-            v::shuffle::<0x44>(ab0, cd0),
-            v::shuffle::<0xee>(ab0, cd0),
-            v::shuffle::<0x44>(ab1, cd1),
-            v::shuffle::<0xee>(ab1, cd1),
-        ];
+    pub(super) fn transpose16(rows: &mut [Block; 16]) {
+        for group in rows.as_chunks_mut::<4>().0 {
+            let [a, b, c, d] = *group;
+            let ab0 = v::unpacklo(a, b);
+            let ab1 = v::unpackhi(a, b);
+            let cd0 = v::unpacklo(c, d);
+            let cd1 = v::unpackhi(c, d);
+            *group = [
+                v::shuffle::<0x44>(ab0, cd0),
+                v::shuffle::<0xee>(ab0, cd0),
+                v::shuffle::<0x44>(ab1, cd1),
+                v::shuffle::<0xee>(ab1, cd1),
+            ];
+        }
+        for i in 0..4 {
+            let [a, b, c, d] = [rows[i], rows[i + 4], rows[i + 8], rows[i + 12]];
+            let ab0 = v::groups::<0x88>(a, b);
+            let ab1 = v::groups::<0xdd>(a, b);
+            let cd0 = v::groups::<0x88>(c, d);
+            let cd1 = v::groups::<0xdd>(c, d);
+            rows[i] = v::groups::<0x88>(ab0, cd0);
+            rows[i + 4] = v::groups::<0x88>(ab1, cd1);
+            rows[i + 8] = v::groups::<0xdd>(ab0, cd0);
+            rows[i + 12] = v::groups::<0xdd>(ab1, cd1);
+        }
     }
-    for i in 0..4 {
-        let [a, b, c, d] = [rows[i], rows[i + 4], rows[i + 8], rows[i + 12]];
-        let ab0 = v::groups::<0x88>(a, b);
-        let ab1 = v::groups::<0xdd>(a, b);
-        let cd0 = v::groups::<0x88>(c, d);
-        let cd1 = v::groups::<0xdd>(c, d);
-        rows[i] = v::groups::<0x88>(ab0, cd0);
-        rows[i + 4] = v::groups::<0x88>(ab1, cd1);
-        rows[i + 8] = v::groups::<0xdd>(ab0, cd0);
-        rows[i + 12] = v::groups::<0xdd>(ab1, cd1);
-    }
-}
 }
 
 #[test]

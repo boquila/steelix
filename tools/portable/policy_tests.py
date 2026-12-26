@@ -1,5 +1,6 @@
 """Checks for decisions that must not depend on the CI runner's actual GPU."""
 from types import SimpleNamespace
+import os
 import unittest
 from unittest.mock import patch
 
@@ -11,6 +12,22 @@ import webgpu_trace
 class Policy(unittest.TestCase):
     def setUp(self):
         self.args = SimpleNamespace(allow_software=False, expect_gpu=None)
+
+    def test_cpu_isa_is_scoped_to_steelix_cpu(self):
+        args = arguments(["--cpu-isa", "avx2"])
+        self.assertTrue(args.no_arguments)
+        self.assertEqual(args.backend, "cpu")
+        self.assertEqual(arguments(["--cpu-isa=avx2", "--backend", "both"]).backend, "both")
+        self.assertEqual(arguments([]).backend, "auto")
+        key = "STEELIX_BENCH_CPU_ISA"
+        with patch.dict(os.environ, {key: "avx2"}):
+            self.assertNotIn(key, runner.child_env(".", "steelix-cpu", "auto"))
+            for side in ("ort-cpu", "ort-vulkan", "steelix-wgpu"):
+                self.assertNotIn(key, runner.child_env(".", side, args.cpu_isa))
+            self.assertEqual(runner.child_env(".", "steelix-cpu", args.cpu_isa)[key], "avx2")
+        for value in (None, "generic", "avx512", "neon"):
+            with self.assertRaises(ValueError):
+                runner.check_cpu_isa({"cpu_isa": value}, args.cpu_isa)
 
     def test_device_names(self):
         for name in ("AMD Radeon RX 7900 XTX", "Intel(R) Arc(TM) B580 Graphics", "NVIDIA GeForce RTX 5080"):

@@ -4,7 +4,6 @@ on:
   push:
     branches: [steelix-bench]
     paths: ['tools/mac/**', '.github/workflows/mac-cpu.yml']
-  workflow_dispatch:
 
 permissions:
   contents: read

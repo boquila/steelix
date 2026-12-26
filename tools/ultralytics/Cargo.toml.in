@@ -9,10 +9,15 @@ name = "ultra-study"
 path = "@TOOLS@/ultralytics/verify.rs"
 
 [dependencies]
+steelix = { path = "@TOOLS@/..", optional = true }
 ultralytics-inference = { path = "../@APP@", default-features = false@ADAPTER@ }
 image = { version = "0.25", default-features = false, features = ["jpeg"] }
 serde_json = "1"
 bytemuck = "1"
+
+[features]
+default = [@CHECK@]
+adapter = ["dep:steelix"]
 
 # Match the pinned application's release profile.
 [profile.release]
