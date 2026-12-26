@@ -1,5 +1,6 @@
 //! Native sixteen-lane operations for the wide engine.
 use std::arch::x86_64::*;
+pub(super) const NARROW: bool = false;
 pub(super) use std::arch::x86_64::{
     __m512 as Block, _mm512_abs_ps as abs, _mm512_add_ps as add, _mm512_div_ps as div,
     _mm512_fmadd_ps as fmadd, _mm512_fnmadd_ps as fnmadd, _mm512_loadu_ps as load,
