@@ -412,7 +412,7 @@ impl Cpu {
                     };
                     for &id in &s.src[1..3] {
                         let w = p.slots[id].initial.as_mut().unwrap();
-                        let range = pack::projection(w, k, n, k * n);
+                        let range = pack::projection::<{ v::NARROW }>(w, k, n, k * n);
                         layout.packed(id, range);
                     }
                     continue;
@@ -443,7 +443,7 @@ impl Cpu {
                         .checked_next_multiple_of(32)
                         .and_then(|v| v.checked_mul(k))
                 {
-                    let range = pack::projection(weights, k, n, capacity);
+                    let range = pack::projection::<{ v::NARROW }>(weights, k, n, capacity);
                     let words = range.len();
                     layout.packed(s.src[1], range);
                     kernels[index] = if matches!(s.op, Op::MatMul { .. }) {

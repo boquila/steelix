@@ -23,7 +23,7 @@ fn compress_in_place(weights: &mut Vec<f32>) {
     weights.shrink_to_fit();
 }
 
-pub(super) fn projection(
+pub(super) fn projection<const NARROW: bool>(
     weights: &mut Vec<f32>,
     k: usize,
     n: usize,
@@ -36,6 +36,23 @@ pub(super) fn projection(
         .take(WIDTH)
         .all(|x| x.to_bits() & 0xffff == 0);
 
+    // Reuse the importer's alignment slack for medium-size FP32 panels.
+    // Packing each filter into a fresh allocation can retain a second
+    // copy of the weights across allocator arenas on threaded loaders.
+    if NARROW
+        && !candidate
+        && (128 * 1024..crate::arena::LARGE_MATRIX).contains(&weights.len())
+        && (128..=16 * 1024).contains(&n)
+        && k >= 4 * ROWS
+        && k.is_multiple_of(ROWS)
+    {
+        let start = weights.as_ptr().align_offset(64);
+        if weights.capacity() >= capacity + start {
+            in_place(weights, k, n, start);
+            return start..start + capacity;
+        }
+    }
+
     // Limit temporary storage to a stripe of at most 32 MiB for large weights.
     // Reallocation would briefly require another complete matrix.
     if weights.len() >= crate::arena::LARGE_MATRIX
@@ -44,7 +61,7 @@ pub(super) fn projection(
         && k.is_multiple_of(ROWS)
         && weights.capacity() >= capacity
     {
-        in_place(weights, k, n);
+        in_place(weights, k, n, 0);
         if candidate
             && weights
                 .par_chunks(32 * 1024)
@@ -125,13 +142,13 @@ pub(super) fn dense<const WIDTH: usize>(weights: &[f32], n: usize) -> (Vec<f32>,
 }
 
 // Work in stripes so the second pass moves contiguous tiles instead of scalars.
-fn in_place(weights: &mut Vec<f32>, k: usize, n: usize) {
+fn in_place(weights: &mut Vec<f32>, k: usize, n: usize, offset: usize) {
     assert_eq!(weights.len(), k * n);
     assert!(k.is_multiple_of(ROWS));
     let panels = n.div_ceil(WIDTH);
     let groups = k / ROWS;
     let stripe = panels * TILE;
-    weights.resize(groups * stripe, 0.);
+    weights.resize(offset + groups * stripe, 0.);
     let mut buffer = vec![0.; stripe];
 
     // Start at the end so padding a row cannot overwrite unread values.
@@ -148,11 +165,12 @@ fn in_place(weights: &mut Vec<f32>, k: usize, n: usize) {
                     columns[..count].copy_from_slice(&weights[from..from + count]);
                 }
             });
-        weights[group * stripe..(group + 1) * stripe].copy_from_slice(&buffer);
+        weights[offset + group * stripe..offset + (group + 1) * stripe].copy_from_slice(&buffer);
     }
 
     // Transpose [groups, panels] to [panels, groups] by following each
     // permutation cycle once. Only the first tile needs temporary storage.
+    let weights = &mut weights[offset..];
     let saved = &mut buffer[..TILE];
     let mut visited = vec![false; groups * panels];
     for start in 0..visited.len() {
@@ -212,14 +230,32 @@ mod tests {
             let mut weights = Vec::with_capacity(k * padded);
             weights.extend((0..k * n).map(|i| f32::from_bits((i as u32 * 40503) << 16)));
             let mut direct = weights.clone();
-            assert_eq!(projection(&mut direct, k, n, k * padded), 0..k * padded / 2);
-            in_place(&mut weights, k, n);
+            assert_eq!(
+                projection::<false>(&mut direct, k, n, k * padded),
+                0..k * padded / 2
+            );
+            in_place(&mut weights, k, n, 0);
             compress_in_place(&mut weights);
             assert_eq!(weights.len(), k * padded / 2);
             assert_eq!(weights.len(), direct.len());
             for (a, b) in weights.iter().zip(direct) {
                 assert_eq!(a.to_bits(), b.to_bits());
             }
+        }
+    }
+
+    #[test]
+    fn narrow_panels_keep_the_imported_allocation() {
+        for (k, n) in [(512usize, 256usize), (320, 511), (1024, 257)] {
+            let capacity = k * n.next_multiple_of(WIDTH);
+            let mut weights = Vec::with_capacity(crate::arena::weight_capacity(capacity));
+            weights.extend((0..k * n).map(|i| i as f32 * 0.0031));
+            let original = weights.as_ptr();
+            let (expected, range) = dense::<WIDTH>(&weights, n);
+            let packed = projection::<true>(&mut weights, k, n, capacity);
+            assert_eq!(weights.as_ptr(), original);
+            assert_eq!(weights[packed.clone()].as_ptr().align_offset(64), 0);
+            assert_eq!(weights[packed], expected[range]);
         }
     }
 
@@ -232,7 +268,7 @@ mod tests {
                 let mut weights = Vec::with_capacity(k * padded);
                 weights.extend((0..k * n).map(|v| v as f32 + 1.));
                 let base = weights.as_ptr();
-                in_place(&mut weights, k, n);
+                in_place(&mut weights, k, n, 0);
                 assert_eq!(weights.as_ptr(), base);
                 assert_eq!(weights.len(), k * padded);
                 for i in 0..k {
