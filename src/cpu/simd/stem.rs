@@ -238,10 +238,12 @@ impl Planar {
                     let b = self.second.b.as_ptr().add(col);
                     let init = [v::load(b), v::load(b.add(16))];
                     let weights = self.second.w.as_ptr().add(col * 3 * depth);
-                    for (p, out) in dst.chunks_exact_mut(8 * oc).enumerate() {
-                        let mut acc = [init; 8];
+                    // A 32-channel pixel occupies four YMM or eight NEON registers.
+                    const ROWS: usize = if v::NARROW { 2 } else { 8 };
+                    for (p, out) in dst.chunks_exact_mut(ROWS * oc).enumerate() {
+                        let mut acc = [init; ROWS];
                         for (r, src) in window.iter().enumerate() {
-                            let x = src.as_ptr().add(p * 8 * 2 * ic);
+                            let x = src.as_ptr().add(p * ROWS * 2 * ic);
                             for i in 0..depth {
                                 let ptr = weights.add((r * depth + i) * 32);
                                 let lo = v::load(ptr);
@@ -305,7 +307,7 @@ impl Planar {
         }
     }
 }
-const PIXELS: usize = 8;
+const PIXELS: usize = if v::NARROW { 4 } else { 8 };
 
 #[test]
 fn stripes_cannot_exceed_tensor_limit_after_batch_expansion() {
