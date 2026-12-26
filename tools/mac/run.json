@@ -12,5 +12,6 @@
   "threads": 2,
   "trials": 3,
   "runs": 5,
-  "full": false
+  "full": false,
+  "cpu_isa": "avx2"
 }
