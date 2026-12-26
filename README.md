@@ -117,6 +117,7 @@ Push a runtime branch. From a clean `steelix-bench` checkout with Node and GitHu
 | Linux, cap Steelix at AVX2 and FMA | `node tools/mac/try.mjs COMMIT --cpu-isa avx2` |
 | Linux, use the fastest supported instructions | `node tools/mac/try.mjs COMMIT --cpu-isa auto` |
 | Apple Silicon, use NEON | `node tools/mac/try.mjs COMMIT --cpu-isa neon` |
+| Recheck one noisy Mac result in both orders | `node tools/mac/try.mjs COMMIT --batches 4 --rotations 2` |
 | Two models, batches 1, 4 and 8 with memory and allocation passes | `node tools/mac/try.mjs COMMIT --cpu-isa avx2 --models yolov11n,dinov3-vits16 --full` |
 | Retrieve one existing report | `node tools/mac/try.mjs --result RUN_ID` |
 

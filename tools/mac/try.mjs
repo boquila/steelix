@@ -30,15 +30,23 @@ if (args[0] === '--result') {
 const { parseArgs } = await import('node:util');
 const { values, positionals } = parseArgs({args,allowPositionals:true,options:{
   'cpu-isa':{type:'string',default:'neon'}, models:{type:'string',default:'yolov11n'},
-  full:{type:'boolean'}, startup:{type:'boolean'}, repeat:{type:'boolean'}
+  full:{type:'boolean'}, startup:{type:'boolean'}, repeat:{type:'boolean'},
+  batches:{type:'string'}, rotations:{type:'string'}
 }});
 const isa = values['cpu-isa'], full=!!values.full, startup=!!values.startup;
 const [candidate, previous] = positionals;
 assert(candidate && positionals.length<=2 && !(full && startup) && ['neon','avx2','auto'].includes(isa),
-  'Usage: node tools/mac/try.mjs CANDIDATE [PREVIOUS] [--cpu-isa neon|avx2|auto] [--models name,name] [--full | --startup] [--repeat]');
+  'Usage: node tools/mac/try.mjs CANDIDATE [PREVIOUS] [--cpu-isa neon|avx2|auto] [--models name,name] [--batches 1,4,8] [--rotations 2] [--full | --startup] [--repeat]');
 const models = values.models.split(',');
 const catalog = JSON.parse(readFileSync('tools/study.json')).models;
 assert(models.every(m=>Object.hasOwn(catalog,m)),'Use Hub model IDs from tools/study.json');
+const batches = values.batches?.split(',').map(Number) ?? (full || startup ? [1,4,8] : [1]);
+const feeds = JSON.parse(readFileSync('docs/hub-results.json'));
+assert(new Set(batches).size === batches.length && batches.every(b =>
+  Number.isSafeInteger(b) && b>0 && models.every(m=>feeds[m]?.input_sha256?.[b])),
+  'Provide distinct batches with verified inputs for each model');
+const rotations = Number(values.rotations ?? (startup ? 2 : 1));
+assert(Number.isSafeInteger(rotations) && rotations>0, 'Use a positive number of rotations');
 assert.equal(git('branch','--show-current'), 'steelix-bench');
 assert.equal(git('status','--porcelain'), '', 'Commit or stash local edits first');
 git('fetch','origin','main','steelix-bench');
@@ -54,12 +62,12 @@ plan.candidate = resolve(candidate);
 plan.previous = previous ? resolve(previous) : undefined;
 plan.full = full;
 plan.startup = startup || undefined;
-plan.batches = full || startup ? [1,4,8] : [1];
-plan.trials = (previous ? 4 : 3) * (startup ? 2 : 1);
+plan.batches = batches;
+plan.trials = (previous ? 4 : 3) * rotations;
 plan.runs = startup ? 1 : 5;
 writeFileSync(path,JSON.stringify(plan,null,2)+'\n');
 git('add',path);
-assert(git('diff','--cached','--name-only'), 'Same inputs. Use Re-run all jobs on the previous Mac CPU run.');
+assert(git('diff','--cached','--name-only'), 'Same settings. Use --repeat to run again.');
 git('commit','-m',(isa==='neon'?'Mac':'Linux')+' CPU '+isa+' comparison for '+plan.candidate.slice(0,10));
 git('push','origin','steelix-bench');
 const sha = resolve('HEAD');
