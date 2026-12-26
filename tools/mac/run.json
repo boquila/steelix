@@ -14,7 +14,7 @@
   "trials": 8,
   "runs": 6,
   "full": true,
-  "cpu_isa": "auto",
+  "cpu_isa": "avx2",
   "previous": "8b67c27412807ade96935720ef69c915342a44f3",
-  "repeat": 1798309043822
+  "repeat": 1798309753586
 }
