@@ -108,41 +108,41 @@ pub(super) fn fuse(p: &mut Plan, kernels: &mut Vec<Kernel>) {
 }
 
 vectorized! {
-pub(super) fn write(op: &Op, kernel: Kernel, x: &[f32], dst: &mut [f32]) {
-    let Op::Copy {
-        rows,
-        width,
-        to,
-        dst_pitch,
-        ..
-    } = *op
-    else {
-        unreachable!()
-    };
-    let Kernel::Stitch {
-        start,
-        pitch,
-        sigmoid,
-    } = kernel
-    else {
-        unreachable!()
-    };
-    let channels = rows / (dst.len() / pitch);
-    dst.par_chunks_exact_mut(pitch)
-        .zip(x.par_chunks_exact(channels * width))
-        .for_each(|(batch, input)| {
-            batch[start..][..channels * dst_pitch]
-                .par_chunks_exact_mut(dst_pitch)
-                .zip(input.par_chunks_exact(width))
-                .with_min_len((4096 / width).max(1))
-                .for_each(|(row, v)| {
-                    let part = &mut row[to..to + width];
-                    if sigmoid {
-                        simd::sigmoid_strip(v, part)
-                    } else {
-                        part.copy_from_slice(v);
-                    }
-                });
-        });
-}
+    pub(super) fn write(op: &Op, kernel: Kernel, x: &[f32], dst: &mut [f32]) {
+        let Op::Copy {
+            rows,
+            width,
+            to,
+            dst_pitch,
+            ..
+        } = *op
+        else {
+            unreachable!()
+        };
+        let Kernel::Stitch {
+            start,
+            pitch,
+            sigmoid,
+        } = kernel
+        else {
+            unreachable!()
+        };
+        let channels = rows / (dst.len() / pitch);
+        dst.par_chunks_exact_mut(pitch)
+            .zip(x.par_chunks_exact(channels * width))
+            .for_each(|(batch, input)| {
+                batch[start..][..channels * dst_pitch]
+                    .par_chunks_exact_mut(dst_pitch)
+                    .zip(input.par_chunks_exact(width))
+                    .with_min_len((4096 / width).max(1))
+                    .for_each(|(row, v)| {
+                        let part = &mut row[to..to + width];
+                        if sigmoid {
+                            simd::sigmoid_strip(v, part)
+                        } else {
+                            part.copy_from_slice(v);
+                        }
+                    });
+            });
+    }
 }

@@ -76,161 +76,47 @@ pub(in crate::cpu) fn pack(c: Conv, w: &[f32]) -> Option<Vec<f32>> {
 }
 
 vectorized! {
-unsafe fn prepare(c: Conv, x: &[f32], first: usize, tiles: usize, dst: &mut [f32], scale: f32) {
-    let [_, h, w, ic] = c.input;
-    let row = w.div_ceil(2);
-    let batch = h.div_ceil(2) * row;
-    let z = v::zero();
-    for p in 0..PACK {
-        let t = (first + p).min(tiles - 1);
-        let b = t / batch;
-        let y = t % batch / row * 2;
-        let a = t % row * 2;
-        for i in (0..ic).step_by(16) {
-            // SAFETY: this tile starts inside its sample. Out-of-bounds
-            // pixels stay zero and every channel group holds 16 values.
-            unsafe {
-                // Bᵀ d B, with one SIMD lane per input channel.
-                let mut patch = [[z; 4]; 4];
-                for (v, line) in patch.iter_mut().enumerate() {
-                    let r = (y + v).wrapping_sub(1);
-                    if r >= h {
-                        continue;
-                    }
-                    for (u, value) in line.iter_mut().enumerate() {
-                        let j = (a + u).wrapping_sub(1);
-                        if j < w {
-                            // A transformed value sums up to four input pixels.
-                            // Leave exponent headroom even near f32::MAX.
-                            let pixel =
-                                v::load(x.as_ptr().add(((b * h + r) * w + j) * ic + i));
-                            *value = v::mul(pixel, v::splat(0.25 / scale));
-                        }
-                    }
-                    let [s, t, u, q] = *line;
-                    *line = [
-                        v::sub(s, u),
-                        v::add(t, u),
-                        v::sub(u, t),
-                        v::sub(t, q),
-                    ];
-                }
-                for u in 0..4 {
-                    let [s, t, v, q] = patch.map(|xs| xs[u]);
-                    let col = [
-                        v::sub(s, v),
-                        v::add(t, v),
-                        v::sub(v, t),
-                        v::sub(t, q),
-                    ];
-                    for (j, value) in col.into_iter().enumerate() {
-                        v::store(
-                            dst.as_mut_ptr().add(((j * 4 + u) * PACK + p) * ic + i),
-                            value,
-                        );
-                    }
-                }
-            }
-        }
-    }
-}
-}
-vectorized! {
-unsafe fn gemm<const GROUPS: usize>(
-    c: Conv,
-    x: &[f32],
-    w: &[f32],
-    params: (&[f32], Option<&[f32]>, f32),
-    out: *mut f32,
-    range: std::ops::Range<usize>,
-    j: usize,
-) {
-    let (first, tiles) = (range.start, range.end);
-    let [_, h, width, ic] = c.input;
-    let oc = c.output[3];
-    let row = width.div_ceil(2);
-    let batch = h.div_ceil(2) * row;
-    let z = v::zero();
-    // SAFETY: one input block holds 16 × PACK × ic values. Each panel
-    // of weights holds 16 × ic × 32 floats. The final row and column
-    // are clipped before accessing the residual or writing the output.
-    unsafe {
-        let mut blocks = [[[[z; 2]; PACK]; 16]; GROUPS];
-        for t in 0..16 {
-            let wp = w.as_ptr().add((j * 16 + t * 32) * ic);
-            for start in (0..ic).step_by(128) {
-                for (g, m) in blocks.iter_mut().enumerate() {
-                    let xp = x.as_ptr().add((g * 16 + t) * PACK * ic);
-                    if v::NARROW {
-                        // Keep four tiles of sixteen channels in registers at once.
-                        let depth = (ic - start).min(128);
-                        for first in (0..PACK).step_by(4) {
-                            let input = std::array::from_fn(|r| xp.add((first + r) * ic + start));
-                            for half in 0..2 {
-                                let mut sums: [_; 4] = std::array::from_fn(|r| m[t][first + r][half]);
-                                column(&mut sums, input, depth, |k| {
-                                    v::load(wp.add((start + k) * 32 + half * 16))
-                                });
-                                for (r, sum) in sums.into_iter().enumerate() {
-                                    m[t][first + r][half] = sum;
-                                }
-                            }
-                        }
-                        continue;
-                    }
-                    let mut acc = m[t];
-                    for k in start..(start + 128).min(ic) {
-                        let wa = v::load(wp.add(k * 32));
-                        let wb = v::load(wp.add(k * 32 + 16));
-                        for (p, part) in acc.iter_mut().enumerate() {
-                            let b = v::splat(*xp.add(ic * p + k));
-                            part[0] = v::fmadd(b, wa, part[0]);
-                            part[1] = v::fmadd(b, wb, part[1]);
-                        }
-                    }
-                    m[t] = acc;
-                }
-            }
-        }
-        for (g, m) in blocks.iter().enumerate() {
-            let first = first + g * PACK;
-            // Aᵀ m A followed by bias, optional residual, then activation.
-            for p in 0..PACK.min(tiles - first) {
-                let t = first + p;
-                let b = t / batch;
-                let y = t % batch / row * 2;
-                let a = t % row * 2;
-                for v in 0..2 {
-                    let mut q = [[z; 2]; 4];
-                    for k in 0..4 {
-                        let a0 = m[4 * k][p][v];
-                        let a1 = m[4 * k + 1][p][v];
-                        let a2 = m[4 * k + 2][p][v];
-                        let a3 = m[4 * k + 3][p][v];
-                        q[k] = [
-                            v::add(a0, v::add(a1, a2)),
-                            v::sub(v::sub(a1, a2), a3),
-                        ];
-                    }
-                    let bias = v::load(params.0.as_ptr().add(j + 16 * v));
-                    for u in 0..2 {
-                        if a + u >= width {
+    unsafe fn prepare(c: Conv, x: &[f32], first: usize, tiles: usize, dst: &mut [f32], scale: f32) {
+        let [_, h, w, ic] = c.input;
+        let row = w.div_ceil(2);
+        let batch = h.div_ceil(2) * row;
+        let z = v::zero();
+        for p in 0..PACK {
+            let t = (first + p).min(tiles - 1);
+            let b = t / batch;
+            let y = t % batch / row * 2;
+            let a = t % row * 2;
+            for i in (0..ic).step_by(16) {
+                // SAFETY: this tile starts inside its sample. Out-of-bounds
+                // pixels stay zero and every channel group holds 16 values.
+                unsafe {
+                    // Bᵀ d B, with one SIMD lane per input channel.
+                    let mut patch = [[z; 4]; 4];
+                    for (v, line) in patch.iter_mut().enumerate() {
+                        let r = (y + v).wrapping_sub(1);
+                        if r >= h {
                             continue;
                         }
-                        let r = [
-                            v::add(q[0][u], v::add(q[1][u], q[2][u])),
-                            v::sub(v::sub(q[1][u], q[2][u]), q[3][u]),
-                        ];
-                        for (d, result) in r.into_iter().enumerate() {
-                            if y + d >= h {
-                                continue;
+                        for (u, value) in line.iter_mut().enumerate() {
+                            let j = (a + u).wrapping_sub(1);
+                            if j < w {
+                                // A transformed value sums up to four input pixels.
+                                // Leave exponent headroom even near f32::MAX.
+                                let pixel = v::load(x.as_ptr().add(((b * h + r) * w + j) * ic + i));
+                                *value = v::mul(pixel, v::splat(0.25 / scale));
                             }
-                            let off = (((b * h + y + d) * width + a + u) * oc) + j + 16 * v;
-                            let mut val = v::fmadd(result, v::splat(params.2), bias);
-                            if let Some(res) = params.1 {
-                                val = v::add(val, v::load(res.as_ptr().add(off)));
-                            }
-                            v::store(out.add(off), finish(val, c.activation));
+                        }
+                        let [s, t, u, q] = *line;
+                        *line = [v::sub(s, u), v::add(t, u), v::sub(u, t), v::sub(t, q)];
+                    }
+                    for u in 0..4 {
+                        let [s, t, v, q] = patch.map(|xs| xs[u]);
+                        let col = [v::sub(s, v), v::add(t, v), v::sub(v, t), v::sub(t, q)];
+                        for (j, value) in col.into_iter().enumerate() {
+                            v::store(
+                                dst.as_mut_ptr().add(((j * 4 + u) * PACK + p) * ic + i),
+                                value,
+                            );
                         }
                     }
                 }
@@ -238,6 +124,108 @@ unsafe fn gemm<const GROUPS: usize>(
         }
     }
 }
+vectorized! {
+    unsafe fn gemm<const GROUPS: usize>(
+        c: Conv,
+        x: &[f32],
+        w: &[f32],
+        params: (&[f32], Option<&[f32]>, f32),
+        out: *mut f32,
+        range: std::ops::Range<usize>,
+        j: usize,
+    ) {
+        let (first, tiles) = (range.start, range.end);
+        let [_, h, width, ic] = c.input;
+        let oc = c.output[3];
+        let row = width.div_ceil(2);
+        let batch = h.div_ceil(2) * row;
+        let z = v::zero();
+        // SAFETY: one input block holds 16 × PACK × ic values. Each panel
+        // of weights holds 16 × ic × 32 floats. The final row and column
+        // are clipped before accessing the residual or writing the output.
+        unsafe {
+            let mut blocks = [[[[z; 2]; PACK]; 16]; GROUPS];
+            for t in 0..16 {
+                let wp = w.as_ptr().add((j * 16 + t * 32) * ic);
+                for start in (0..ic).step_by(128) {
+                    for (g, m) in blocks.iter_mut().enumerate() {
+                        let xp = x.as_ptr().add((g * 16 + t) * PACK * ic);
+                        if v::NARROW {
+                            // Keep four tiles of sixteen channels in registers at once.
+                            let depth = (ic - start).min(128);
+                            for first in (0..PACK).step_by(4) {
+                                let input =
+                                    std::array::from_fn(|r| xp.add((first + r) * ic + start));
+                                for half in 0..2 {
+                                    let mut sums: [_; 4] =
+                                        std::array::from_fn(|r| m[t][first + r][half]);
+                                    column(&mut sums, input, depth, |k| {
+                                        v::load(wp.add((start + k) * 32 + half * 16))
+                                    });
+                                    for (r, sum) in sums.into_iter().enumerate() {
+                                        m[t][first + r][half] = sum;
+                                    }
+                                }
+                            }
+                            continue;
+                        }
+                        let mut acc = m[t];
+                        for k in start..(start + 128).min(ic) {
+                            let wa = v::load(wp.add(k * 32));
+                            let wb = v::load(wp.add(k * 32 + 16));
+                            for (p, part) in acc.iter_mut().enumerate() {
+                                let b = v::splat(*xp.add(ic * p + k));
+                                part[0] = v::fmadd(b, wa, part[0]);
+                                part[1] = v::fmadd(b, wb, part[1]);
+                            }
+                        }
+                        m[t] = acc;
+                    }
+                }
+            }
+            for (g, m) in blocks.iter().enumerate() {
+                let first = first + g * PACK;
+                // Aᵀ m A followed by bias, optional residual, then activation.
+                for p in 0..PACK.min(tiles - first) {
+                    let t = first + p;
+                    let b = t / batch;
+                    let y = t % batch / row * 2;
+                    let a = t % row * 2;
+                    for v in 0..2 {
+                        let mut q = [[z; 2]; 4];
+                        for k in 0..4 {
+                            let a0 = m[4 * k][p][v];
+                            let a1 = m[4 * k + 1][p][v];
+                            let a2 = m[4 * k + 2][p][v];
+                            let a3 = m[4 * k + 3][p][v];
+                            q[k] = [v::add(a0, v::add(a1, a2)), v::sub(v::sub(a1, a2), a3)];
+                        }
+                        let bias = v::load(params.0.as_ptr().add(j + 16 * v));
+                        for u in 0..2 {
+                            if a + u >= width {
+                                continue;
+                            }
+                            let r = [
+                                v::add(q[0][u], v::add(q[1][u], q[2][u])),
+                                v::sub(v::sub(q[1][u], q[2][u]), q[3][u]),
+                            ];
+                            for (d, result) in r.into_iter().enumerate() {
+                                if y + d >= h {
+                                    continue;
+                                }
+                                let off = (((b * h + y + d) * width + a + u) * oc) + j + 16 * v;
+                                let mut val = v::fmadd(result, v::splat(params.2), bias);
+                                if let Some(res) = params.1 {
+                                    val = v::add(val, v::load(res.as_ptr().add(off)));
+                                }
+                                v::store(out.add(off), finish(val, c.activation));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 pub(in crate::cpu) unsafe fn run(
     c: Conv,

@@ -148,103 +148,103 @@ pub(in crate::cpu) fn pattern(
 }
 
 vectorized! {
-pub(in crate::cpu) fn run(
-    [groups, heads, t]: [usize; 3],
-    [packed, bias, scale, relative]: [&[f32]; 4],
-    mask: Option<&[f32]>,
-    dst: &mut [f32],
-) {
-    assert!(groups > 0 && heads > 0 && matches!(t, 16 | 32 | 64));
-    let pitch = heads.checked_mul(32).unwrap();
-    let row = pitch.checked_mul(3).unwrap();
-    let span = row.checked_mul(t).unwrap();
-    assert!(bias.len() >= row && dst.len().is_multiple_of(t * 32));
-    dst.par_chunks_exact_mut(t * 32)
-        .enumerate()
-        .for_each(|(i, out)| {
-            let h = i % heads;
-            let window = i / heads;
-            let qkv = &packed[window * span..][..span];
-            let relative = &relative[h * t * t..][..t * t];
-            let mask = mask.map(|x| &x[(window % groups) * t * t..][..t * t]);
-            // SAFETY: this kernel runs only on SIMD workers. The slices
-            // above cover a complete window, including every head.
-            unsafe {
-                match t {
-                    16 => head::<16>([h, pitch], [qkv, bias, relative], scale[0], mask, out),
-                    32 => head::<32>([h, pitch], [qkv, bias, relative], scale[0], mask, out),
-                    64 => head::<64>([h, pitch], [qkv, bias, relative], scale[0], mask, out),
-                    _ => unreachable!(),
+    pub(in crate::cpu) fn run(
+        [groups, heads, t]: [usize; 3],
+        [packed, bias, scale, relative]: [&[f32]; 4],
+        mask: Option<&[f32]>,
+        dst: &mut [f32],
+    ) {
+        assert!(groups > 0 && heads > 0 && matches!(t, 16 | 32 | 64));
+        let pitch = heads.checked_mul(32).unwrap();
+        let row = pitch.checked_mul(3).unwrap();
+        let span = row.checked_mul(t).unwrap();
+        assert!(bias.len() >= row && dst.len().is_multiple_of(t * 32));
+        dst.par_chunks_exact_mut(t * 32)
+            .enumerate()
+            .for_each(|(i, out)| {
+                let h = i % heads;
+                let window = i / heads;
+                let qkv = &packed[window * span..][..span];
+                let relative = &relative[h * t * t..][..t * t];
+                let mask = mask.map(|x| &x[(window % groups) * t * t..][..t * t]);
+                // SAFETY: this kernel runs only on SIMD workers. The slices
+                // above cover a complete window, including every head.
+                unsafe {
+                    match t {
+                        16 => head::<16>([h, pitch], [qkv, bias, relative], scale[0], mask, out),
+                        32 => head::<32>([h, pitch], [qkv, bias, relative], scale[0], mask, out),
+                        64 => head::<64>([h, pitch], [qkv, bias, relative], scale[0], mask, out),
+                        _ => unreachable!(),
+                    }
                 }
-            }
-        });
-}
+            });
+    }
 }
 
 vectorized! {
-unsafe fn head<const T: usize>(
-    [h, pitch]: [usize; 2],
-    [packed, bias, relative]: [&[f32]; 3],
-    scale: f32,
-    mask: Option<&[f32]>,
-    dst: &mut [f32],
-) {
-    let mut q = [[0.; 32]; T];
-    let mut k = [[0.; T]; 32];
-    let mut v = [[0.; 32]; T];
-    // SAFETY: pitch covers h+1 complete heads. Each QKV row and its
-    // bias contain three pitches. T is a multiple of 16. Transpose
-    // complete 16x16 key tiles and process eight queries at a time.
-    unsafe {
-        let factor = v::splat(scale);
-        for col in [0, 16] {
-            let start = h * 32 + col;
-            let load = |offset| v::load(bias.as_ptr().add(start + offset));
-            let (bq, bk, bv) = (load(0), load(pitch), load(2 * pitch));
-            for base in (0..T).step_by(16) {
-                let mut tile = [v::zero(); 16];
-                for (j, key) in tile.iter_mut().enumerate() {
-                    let i = base + j;
-                    let p = packed.as_ptr().add(i * 3 * pitch + start);
-                    let x = v::add(bq, v::load(p));
-                    v::store(q[i].as_mut_ptr().add(col), v::mul(x, factor));
-                    *key = v::add(bk, v::load(p.add(pitch)));
-                    v::store(
-                        v[i].as_mut_ptr().add(col),
-                        v::add(bv, v::load(p.add(2 * pitch))),
-                    );
-                }
-                heads::transpose16(&mut tile);
-                for (j, key) in tile.into_iter().enumerate() {
-                    v::store(k[col + j].as_mut_ptr().add(base), key);
-                }
-            }
-        }
-        let mut raw = [[0.; T]; 8];
-        let mut prob = [[0.; T]; 8];
-        for (i, out) in dst.as_chunks_mut::<{ 8 * 32 }>().0.iter_mut().enumerate() {
-            let rows = q[i * 8..].as_flattened();
-            if T == 16 {
-                product::<8, 1>(32, T, rows, k.as_flattened(), raw.as_flattened_mut());
-            } else {
-                product::<8, 2>(32, T, rows, k.as_flattened(), raw.as_flattened_mut());
-            }
-            for j in 0..8 {
-                let start = (i * 8 + j) * T;
-                for (x, y) in raw[j].iter_mut().zip(&relative[start..][..T]) {
-                    *x += y;
-                }
-                if let Some(mask) = mask {
-                    for (x, y) in raw[j].iter_mut().zip(&mask[start..][..T]) {
-                        *x += y;
+    unsafe fn head<const T: usize>(
+        [h, pitch]: [usize; 2],
+        [packed, bias, relative]: [&[f32]; 3],
+        scale: f32,
+        mask: Option<&[f32]>,
+        dst: &mut [f32],
+    ) {
+        let mut q = [[0.; 32]; T];
+        let mut k = [[0.; T]; 32];
+        let mut v = [[0.; 32]; T];
+        // SAFETY: pitch covers h+1 complete heads. Each QKV row and its
+        // bias contain three pitches. T is a multiple of 16. Transpose
+        // complete 16x16 key tiles and process eight queries at a time.
+        unsafe {
+            let factor = v::splat(scale);
+            for col in [0, 16] {
+                let start = h * 32 + col;
+                let load = |offset| v::load(bias.as_ptr().add(start + offset));
+                let (bq, bk, bv) = (load(0), load(pitch), load(2 * pitch));
+                for base in (0..T).step_by(16) {
+                    let mut tile = [v::zero(); 16];
+                    for (j, key) in tile.iter_mut().enumerate() {
+                        let i = base + j;
+                        let p = packed.as_ptr().add(i * 3 * pitch + start);
+                        let x = v::add(bq, v::load(p));
+                        v::store(q[i].as_mut_ptr().add(col), v::mul(x, factor));
+                        *key = v::add(bk, v::load(p.add(pitch)));
+                        v::store(
+                            v[i].as_mut_ptr().add(col),
+                            v::add(bv, v::load(p.add(2 * pitch))),
+                        );
+                    }
+                    heads::transpose16(&mut tile);
+                    for (j, key) in tile.into_iter().enumerate() {
+                        v::store(k[col + j].as_mut_ptr().add(base), key);
                     }
                 }
-                softmax_row::<false>(T, &raw[j], &mut prob[j]);
             }
-            product::<8, 2>(T, 32, prob.as_flattened(), v.as_flattened(), out);
+            let mut raw = [[0.; T]; 8];
+            let mut prob = [[0.; T]; 8];
+            for (i, out) in dst.as_chunks_mut::<{ 8 * 32 }>().0.iter_mut().enumerate() {
+                let rows = q[i * 8..].as_flattened();
+                if T == 16 {
+                    product::<8, 1>(32, T, rows, k.as_flattened(), raw.as_flattened_mut());
+                } else {
+                    product::<8, 2>(32, T, rows, k.as_flattened(), raw.as_flattened_mut());
+                }
+                for j in 0..8 {
+                    let start = (i * 8 + j) * T;
+                    for (x, y) in raw[j].iter_mut().zip(&relative[start..][..T]) {
+                        *x += y;
+                    }
+                    if let Some(mask) = mask {
+                        for (x, y) in raw[j].iter_mut().zip(&mask[start..][..T]) {
+                            *x += y;
+                        }
+                    }
+                    softmax_row::<false>(T, &raw[j], &mut prob[j]);
+                }
+                product::<8, 2>(T, 32, prob.as_flattened(), v.as_flattened(), out);
+            }
         }
     }
-}
 }
 
 #[cfg(test)]

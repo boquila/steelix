@@ -117,70 +117,70 @@ pub(in crate::cpu) fn pack(weights: &mut Vec<f32>) {
 }
 
 vectorized! {
-pub(in crate::cpu) fn run<const JOIN: bool>(
-    dims: [usize; 4],
-    x: &[f32],
-    weights: &[f32],
-    skip: &[f32],
-    dst: &mut [f32],
-) {
-    let [_, h, w, c] = dims;
-    let n = dims
-        .into_iter()
-        .try_fold(1usize, usize::checked_mul)
-        .unwrap();
-    assert!(n > 0 && c.is_multiple_of(16) && x.len() >= n);
-    assert_eq!(n.checked_mul(if JOIN { 8 } else { 4 }), Some(dst.len()));
-    let pitch = if JOIN { 2 * c } else { c };
-    assert!(!JOIN || skip.len() >= dst.len() / 2);
-    assert_eq!(c.checked_mul(16), Some(weights.len()));
+    pub(in crate::cpu) fn run<const JOIN: bool>(
+        dims: [usize; 4],
+        x: &[f32],
+        weights: &[f32],
+        skip: &[f32],
+        dst: &mut [f32],
+    ) {
+        let [_, h, w, c] = dims;
+        let n = dims
+            .into_iter()
+            .try_fold(1usize, usize::checked_mul)
+            .unwrap();
+        assert!(n > 0 && c.is_multiple_of(16) && x.len() >= n);
+        assert_eq!(n.checked_mul(if JOIN { 8 } else { 4 }), Some(dst.len()));
+        let pitch = if JOIN { 2 * c } else { c };
+        assert!(!JOIN || skip.len() >= dst.len() / 2);
+        assert_eq!(c.checked_mul(16), Some(weights.len()));
 
-    dst.par_chunks_exact_mut(2 * w * pitch)
-        .enumerate()
-        .for_each(|(i, row)| {
-            let y = i % (2 * h);
-            let image = &x[i / (2 * h) * h * w * c..][..h * w * c];
-            for (u, out) in row.chunks_exact_mut(pitch).enumerate() {
-                let mut taps = [(image.as_ptr(), weights.as_ptr()); 4];
-                let mut count = 0;
-                for r in ((y + 1) % 2..4).step_by(2) {
-                    let a = (y + 1).wrapping_sub(r) / 2;
-                    if a >= h {
-                        continue;
+        dst.par_chunks_exact_mut(2 * w * pitch)
+            .enumerate()
+            .for_each(|(i, row)| {
+                let y = i % (2 * h);
+                let image = &x[i / (2 * h) * h * w * c..][..h * w * c];
+                for (u, out) in row.chunks_exact_mut(pitch).enumerate() {
+                    let mut taps = [(image.as_ptr(), weights.as_ptr()); 4];
+                    let mut count = 0;
+                    for r in ((y + 1) % 2..4).step_by(2) {
+                        let a = (y + 1).wrapping_sub(r) / 2;
+                        if a >= h {
+                            continue;
+                        }
+                        for q in ((u + 1) % 2..4).step_by(2) {
+                            let b = (u + 1).wrapping_sub(q) / 2;
+                            if b < w {
+                                taps[count] = (
+                                    image[(a * w + b) * c..].as_ptr(),
+                                    weights[(4 * r + q) * c..].as_ptr(),
+                                );
+                                count += 1;
+                            }
+                        }
                     }
-                    for q in ((u + 1) % 2..4).step_by(2) {
-                        let b = (u + 1).wrapping_sub(q) / 2;
-                        if b < w {
-                            taps[count] = (
-                                image[(a * w + b) * c..].as_ptr(),
-                                weights[(4 * r + q) * c..].as_ptr(),
-                            );
-                            count += 1;
+                    // SAFETY: every in-bounds pixel and tap contains c channels.
+                    // For JOIN, skip spans every output pixel at half the pitch.
+                    // Full vectors fit, and the output row belongs to this worker.
+                    unsafe {
+                        for j in (0..c).step_by(16) {
+                            let mut sum = v::zero();
+                            for &(pixel, filter) in &taps[..count] {
+                                let a = v::load(pixel.add(j));
+                                let b = v::load(filter.add(j));
+                                // Keep the scalar path's two rounding steps.
+                                sum = v::add(sum, v::mul(a, b));
+                            }
+                            if JOIN {
+                                let s = skip.as_ptr().add((i * 2 * w + u) * c + j);
+                                v::store(out.as_mut_ptr().add(j), v::load(s));
+                            }
+                            v::store(out.as_mut_ptr().add(pitch - c + j), sum);
                         }
                     }
                 }
-                // SAFETY: every in-bounds pixel and tap contains c channels.
-                // For JOIN, skip spans every output pixel at half the pitch.
-                // Full vectors fit, and the output row belongs to this worker.
-                unsafe {
-                    for j in (0..c).step_by(16) {
-                        let mut sum = v::zero();
-                        for &(pixel, filter) in &taps[..count] {
-                            let a = v::load(pixel.add(j));
-                            let b = v::load(filter.add(j));
-                            // Keep the scalar path's two rounding steps.
-                            sum = v::add(sum, v::mul(a, b));
-                        }
-                        if JOIN {
-                            let s = skip.as_ptr().add((i * 2 * w + u) * c + j);
-                            v::store(out.as_mut_ptr().add(j), v::load(s));
-                        }
-                        v::store(out.as_mut_ptr().add(pitch - c + j), sum);
-                    }
-                }
-            }
-        });
-}
+            });
+    }
 }
 
 #[test]
