@@ -1,17 +1,18 @@
 {
   "baseline": "74097df250466fc97209e92a1aabf1ef9d486f36",
-  "candidate": "36ce71c52454c63ddf37e2342b90c0453479ecf5",
+  "candidate": "50be6d88b18a9ad8067b80926b8073c3b9c59f8d",
   "models": [
     "yolov11n",
-    "dinov3-vits16",
-    "MD_AudioBirds_V1"
+    "dinov3-vits16"
   ],
   "batches": [
-    1
+    1,
+    4,
+    8
   ],
   "threads": 2,
   "trials": 3,
   "runs": 5,
-  "full": false,
-  "cpu_isa": "neon"
+  "full": true,
+  "cpu_isa": "avx2"
 }
