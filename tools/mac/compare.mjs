@@ -152,7 +152,7 @@ try {
       const order = sides.slice(start).concat(sides.slice(0,start));
       if (Math.floor(t / sides.length) % 2) order.reverse();
       for (const side of order) (row.trials[side] ??= []).push(run(row,side,'timing'));
-      if (config.startup) {
+      if (config.startup || (config.full && t < sides.length)) {
         row.peak_rss_bytes ??= {};
         for (const side of order) (row.peak_rss_bytes[side] ??= []).push(run(row,side,'memory'));
       }
@@ -162,7 +162,7 @@ try {
       const s = row.summary[side] = summarize(row,side);
       if (config.startup) s.peak_rss_bytes = median([...row.peak_rss_bytes[side]]);
       if (config.full) {
-        s.peak_rss_bytes = run(row,side,'memory');
+        s.peak_rss_bytes = median([...row.peak_rss_bytes[side]]);
         s.allocations = run(row,side,'allocations').allocation_counters;
       }
     }

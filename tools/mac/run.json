@@ -1,16 +1,20 @@
 {
-  "baseline": "74097df250466fc97209e92a1aabf1ef9d486f36",
-  "candidate": "1d11fa6b7ac5162750df5d92e80d784bf47973c1",
+  "baseline": "e6eaaad48d2930a5d52bc9f1e8f507e3473d5c1e",
+  "candidate": "1160ce8947ca531b372084400bd13a0cc6434c93",
   "models": [
     "yolov11n",
     "dinov3-vits16"
   ],
   "batches": [
-    1
+    1,
+    4,
+    8
   ],
   "threads": 2,
-  "trials": 12,
-  "runs": 5,
-  "full": false,
-  "cpu_isa": "neon"
+  "trials": 8,
+  "runs": 6,
+  "full": true,
+  "cpu_isa": "auto",
+  "previous": "8b67c27412807ade96935720ef69c915342a44f3",
+  "repeat": 1798309043822
 }
