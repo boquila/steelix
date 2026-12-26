@@ -14,5 +14,5 @@
   "trials": 3,
   "runs": 5,
   "full": true,
-  "cpu_isa": "neon"
+  "cpu_isa": "auto"
 }
