@@ -4,13 +4,16 @@ mod query;
 pub(super) use query::select as select_queries;
 #[cfg(test)]
 mod tests;
-#[cfg(all(test, any(target_arch = "x86_64", feature = "wgpu")))]
+#[cfg(all(
+    test,
+    any(target_arch = "x86_64", target_arch = "aarch64", feature = "wgpu")
+))]
 pub(crate) use tests::{interleaved_plan, split_plan};
 
 // A private transpose feeds V and the reverse transpose immediately
 // consumes the result. Return the value step and head count. The caller
 // checks that no earlier backend rewrite claimed any of the three steps.
-#[cfg(any(target_arch = "x86_64", feature = "wgpu"))]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", feature = "wgpu"))]
 pub(crate) fn interleaved(
     p: &Plan,
     i: usize,

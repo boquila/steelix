@@ -10,13 +10,13 @@ function results(id) {
   assert(/^\d+$/.test(id), 'Expected a numeric run ID');
   const api = 'repos/{owner}/{repo}/actions/';
   const list = JSON.parse(gh('api',api+'runs/'+id+'/artifacts'));
-  const artifact = list.artifacts.find(a => a.name === 'mac-cpu.json' && !a.expired);
-  assert(artifact, 'No available mac-cpu.json for run '+id);
+  const artifact = list.artifacts.find(a => ['cpu.json','mac-cpu.json'].includes(a.name) && !a.expired);
+  assert(artifact, 'No available CPU report for run '+id);
   // The workflow uploads one unarchived JSON file.
   const raw = gh('api',api+'artifacts/'+artifact.id+'/zip');
   const report = JSON.parse(raw);
   mkdirSync('target',{recursive:true});
-  const file = 'target/mac-'+id+'.json';
+  const file = 'target/'+(report.hardware.arch==='arm64'?'mac':'linux')+'-'+id+'.json';
   writeFileSync(file,raw+'\n');
   console.log(file, report.hardware.cpu, report.config.threads+' threads');
   for (const row of report.cases) printCase(row,report.config);
@@ -27,10 +27,18 @@ if (args[0] === '--result') {
   results(args[1]);
   process.exit(0);
 }
-const full = args.includes('--full');
-const startup = args.includes('--startup');
-const [candidate, previous] = args.filter(a => !['--full','--startup'].includes(a));
-assert(candidate && !(full && startup), 'Usage: node tools/mac/try.mjs CANDIDATE [PREVIOUS] [--full | --startup]');
+const { parseArgs } = await import('node:util');
+const { values, positionals } = parseArgs({args,allowPositionals:true,options:{
+  'cpu-isa':{type:'string',default:'neon'}, models:{type:'string',default:'yolov11n'},
+  full:{type:'boolean'}, startup:{type:'boolean'}, repeat:{type:'boolean'}
+}});
+const isa = values['cpu-isa'], full=!!values.full, startup=!!values.startup;
+const [candidate, previous] = positionals;
+assert(candidate && positionals.length<=2 && !(full && startup) && ['neon','avx2','auto'].includes(isa),
+  'Usage: node tools/mac/try.mjs CANDIDATE [PREVIOUS] [--cpu-isa neon|avx2|auto] [--models name,name] [--full | --startup] [--repeat]');
+const models = values.models.split(',');
+const catalog = JSON.parse(readFileSync('tools/study.json')).models;
+assert(models.every(m=>Object.hasOwn(catalog,m)),'Use Hub model IDs from tools/study.json');
 assert.equal(git('branch','--show-current'), 'steelix-bench');
 assert.equal(git('status','--porcelain'), '', 'Commit or stash local edits first');
 git('fetch','origin','main','steelix-bench');
@@ -38,6 +46,9 @@ assert.equal(git('rev-parse','HEAD'), git('rev-parse','origin/steelix-bench'));
 const resolve = ref => git('rev-parse','--verify','--end-of-options',ref+'^{commit}');
 const path = 'tools/mac/run.json';
 const plan = JSON.parse(readFileSync(path));
+plan.models = models;
+plan.cpu_isa = isa;
+plan.repeat = values.repeat ? Date.now() : undefined;
 plan.baseline = resolve('origin/main');
 plan.candidate = resolve(candidate);
 plan.previous = previous ? resolve(previous) : undefined;
@@ -49,7 +60,7 @@ plan.runs = startup ? 1 : 5;
 writeFileSync(path,JSON.stringify(plan,null,2)+'\n');
 git('add',path);
 assert(git('diff','--cached','--name-only'), 'Same inputs. Use Re-run all jobs on the previous Mac CPU run.');
-git('commit','-m','Mac CPU comparison for '+plan.candidate.slice(0,10));
+git('commit','-m',(isa==='neon'?'Mac':'Linux')+' CPU '+isa+' comparison for '+plan.candidate.slice(0,10));
 git('push','origin','steelix-bench');
 const sha = resolve('HEAD');
 for (let i=0; i<30; i++) {
@@ -61,4 +72,4 @@ for (let i=0; i<30; i++) {
   results(run.databaseId);
   process.exit(0);
 }
-throw Error('No Mac run found for '+sha);
+throw Error('No CPU run found for '+sha);

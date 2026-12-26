@@ -1,6 +1,7 @@
 export function printCase(row, config) {
   const entries = Object.entries(row.summary);
-  const label = side => side === 'ort-bench' ? 'ONNX Runtime' : 'Steelix '+side;
+  const label = side => side === 'ort-bench' ? 'ONNX Runtime auto' :
+    'Steelix '+side+' '+(row.trials[side]?.[0]?.cpu_isa || '');
   const bar = (value,best) => '#'.repeat(Math.round(value/best*20)).padEnd(20);
   console.log(row.model,'batch',row.batch,'· CPU',config.threads,'threads');
   if (config.startup) {

@@ -5,6 +5,8 @@ export RUSTUP_TOOLCHAIN=1.100.0
 rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
 export CARGO_TARGET_DIR="$PWD/target/mac"
 mkdir -p "$CARGO_TARGET_DIR"
+rpath='@loader_path'
+if [[ $(uname) == Linux ]]; then rpath='$ORIGIN'; fi
 sides=(baseline)
 if jq -e .previous tools/mac/run.json >/dev/null; then sides+=(previous); fi
 for side in "${sides[@]}" candidate; do
@@ -14,13 +16,14 @@ for side in "${sides[@]}" candidate; do
   dir="$CARGO_TARGET_DIR/$side"
   mkdir -p "$dir/tools"
   git archive "$rev" src Cargo.toml Cargo.lock README.md | tar -xf - -C "$dir"
+  node tools/mac/instrument.mjs "$dir" "$rev"
   cp -R tools/benchmark "$dir/tools/"
   opts=(--manifest-path "$dir/tools/benchmark/Cargo.toml" --locked --release --no-default-features)
   if [[ $side = baseline ]]; then
-    cargo rustc "${opts[@]}" --features ort --bin ort-bench -- -C link-arg=-Wl,-rpath,@loader_path
+    cargo rustc "${opts[@]}" --features ort --bin ort-bench -- -C "link-arg=-Wl,-rpath,$rpath"
     if jq -e .full tools/mac/run.json >/dev/null; then
       cp "$CARGO_TARGET_DIR/release/ort-bench" "$CARGO_TARGET_DIR/release/ort-timing"
-      cargo rustc "${opts[@]}" --features ort,allocations --bin ort-bench -- -C link-arg=-Wl,-rpath,@loader_path
+      cargo rustc "${opts[@]}" --features ort,allocations --bin ort-bench -- -C "link-arg=-Wl,-rpath,$rpath"
       cp "$CARGO_TARGET_DIR/release/ort-bench" "$CARGO_TARGET_DIR/release/ort-bench-alloc"
       cp "$CARGO_TARGET_DIR/release/ort-timing" "$CARGO_TARGET_DIR/release/ort-bench"
     fi
@@ -32,4 +35,5 @@ for side in "${sides[@]}" candidate; do
     cp "$CARGO_TARGET_DIR/release/steelix-bench" "$CARGO_TARGET_DIR/release/$side-alloc"
   fi
 done
-cargo test --locked --manifest-path "$dir/Cargo.toml" --release --no-default-features --lib cpu::
+if [[ $(jq -r .cpu_isa tools/mac/run.json) == avx2 ]]; then export STEELIX_BENCH_CPU_ISA=avx2; fi
+cargo test --locked --manifest-path "$dir/Cargo.toml" --release --no-default-features --lib

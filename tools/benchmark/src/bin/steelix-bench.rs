@@ -30,6 +30,11 @@ fn benchmark<'a, T: SessionInputs<'a>>(
     tokens: bool,
     feeds: impl Fn() -> Result<T>,
 ) -> Result<()> {
+    let isa = if case.gpu {
+        None
+    } else {
+        Some(steelix::cpu::benchmark::selected()?)
+    };
     let start = Instant::now();
     let builder = Session::builder();
     let builder = if case.gpu {
@@ -76,7 +81,11 @@ fn benchmark<'a, T: SessionInputs<'a>>(
         || serde_json::Value::Null,
     )?;
     eprintln!("execution_batch={}", session.execution_batch_size());
-    measurement.print(session.device_name());
+    match isa {
+        Some(isa) => measurement.cpu_isa(isa),
+        None => measurement,
+    }
+    .print(session.device_name());
     if std::env::var_os("SAVE_OUTPUTS").is_some() {
         let out = session.run(feeds()?)?;
         let mut metadata = Vec::new();

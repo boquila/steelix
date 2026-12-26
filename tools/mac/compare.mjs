@@ -17,7 +17,8 @@ const sides = ['baseline', 'candidate', 'ort-bench'];
 if (config.previous) sides.push('previous');
 const report = { config, hardware: { cpu: os.cpus()[0].model, arch: os.arch(), cores: os.cpus().length,
   ram: os.totalmem(), os: os.version() }, cases: [] };
-const save = () => writeFileSync('mac-cpu.json', JSON.stringify(report, null, 2));
+const linux = process.platform === 'linux';
+const save = () => writeFileSync('cpu.json', JSON.stringify(report, null, 2));
 
 // PCG64 state for the Hub study's seed 42. Check every feed against the published hash.
 function feed(shape) {
@@ -54,6 +55,8 @@ function prepare(model, batch) {
 function run(row, side, mode) {
   const env = {...process.env, BENCH_WARMUP:config.startup ? '1' : '2'};
   const ort = side === 'ort-bench';
+  delete env.STEELIX_BENCH_CPU_ISA;
+  if (!ort && config.cpu_isa === 'avx2') env.STEELIX_BENCH_CPU_ISA = 'avx2';
   if (ort && row.batch > 1 && !catalog[row.model].native) env.ORT_SEQUENTIAL = '1';
   if (mode === 'check') {
     env.SAVE_OUTPUTS = '1';
@@ -62,13 +65,21 @@ function run(row, side, mode) {
   const worker = bin+side+(mode === 'allocations' ? '-alloc' : '');
   const args = [worker,dir,'cpu',String(config.threads),mode === 'timing' ? String(config.runs) : mode === 'check' || config.startup ? '1' : '10',
     mode === 'allocations' ? mode : 'timing'];
-  if (mode === 'memory') args.unshift('/usr/bin/time','-l');
+  if (mode === 'memory') args.unshift('/usr/bin/time',...(linux ? ['-f','rss-kib=%M'] : ['-l']));
   const p = spawnSync(args.shift(),args,{env, encoding:'utf8',timeout:180000});
   if (p.status !== 0) throw Error(side+': '+ (p.error || p.stderr));
   if (ort) report.ort = p.stderr.split('\n').find(s=>s.includes('ORT Build Info'));
-  if (mode === 'memory') return Number(p.stderr.match(/(\d+)\s+maximum resident set size/)[1]);
   const result = JSON.parse(p.stdout);
   assert.equal(result.device,'CPU');
+  if (!ort) {
+    const expected = config.cpu_isa === 'avx2' && config[side] === '74097df250466fc97209e92a1aabf1ef9d486f36'
+      ? 'generic' : config.cpu_isa;
+    if (expected !== 'auto') assert.equal(result.cpu_isa,expected);
+    report.engines[side] ??= result.cpu_isa;
+    assert.equal(result.cpu_isa, report.engines[side]);
+  }
+  if (mode === 'memory') return linux ? Number(p.stderr.match(/rss-kib=(\d+)/)[1])*1024
+    : Number(p.stderr.match(/(\d+)\s+maximum resident set size/)[1]);
   if (mode === 'timing') {
     assert.equal(result.latency_ns.length,config.runs);
     assert.ok(result.elapsed_ns > 0 && result.latency_ns.every(t=>t>0));
@@ -110,7 +121,13 @@ function summarize(row,side) {
 mkdirSync(dir,{recursive:true});
 console.log(report.hardware);
 try {
-  assert.equal(os.arch(),'arm64');
+  assert.equal(os.arch(), config.cpu_isa === 'neon' ? 'arm64' : 'x64');
+  if (linux) {
+    const flags = readFileSync('/proc/cpuinfo','utf8').match(/^flags\s+: (.*)$/m)[1].split(' ');
+    report.hardware.features = flags.filter(f=>['avx2','fma','avx512f'].includes(f));
+    if (config.cpu_isa==='avx2') assert(flags.includes('avx2') && flags.includes('fma'));
+  }
+  report.engines = {'ort-bench':'auto'};
   report.workers = Object.fromEntries(sides.map(s=>[s,hash(readFileSync(bin+s))]));
   for (const model of config.models) for (const batch of config.batches) {
     const row = prepare(model,batch);

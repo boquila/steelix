@@ -15,7 +15,7 @@ fn compare(c: Conv) {
     );
     let bias = values(c.output[3], 13);
     let mut expected = vec![0.; n];
-    crate::cpu::conv(c, &x, &weights, &bias, &mut expected);
+    super::super::conv(c, &x, &weights, &bias, &mut expected);
     let mut actual = vec![f32::NAN; n];
     run(c, &x, &weights, &bias, &mut actual);
     for (i, (&a, &b)) in actual.iter().zip(&expected).enumerate() {
@@ -111,7 +111,7 @@ fn activation_extremes() {
                 );
             }
             for (x, y) in input.into_iter().zip(out) {
-                let expected = crate::cpu::activate(activation, x);
+                let expected = super::super::activate(activation, x);
                 if expected.is_nan() {
                     assert!(y.is_nan());
                 } else if !expected.is_finite() || expected == 0. {

@@ -42,7 +42,7 @@ fn emit(p: &mut Plan, op: Op, src: Vec<usize>, len: usize) -> usize {
 
 // Nonadjacent value producer and unequal query/key lengths exercise
 // both the lifetimes and independent pitches of interleaved attention.
-#[cfg(any(target_arch = "x86_64", feature = "wgpu"))]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", feature = "wgpu"))]
 pub(crate) fn interleaved_plan(batch: usize, heads: usize, t: usize, q: usize, scale: f32) -> Plan {
     use crate::backend::Map;
     let v = batch * heads * t * 64;

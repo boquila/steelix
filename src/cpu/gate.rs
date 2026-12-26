@@ -134,7 +134,7 @@ fn pattern(seq: &[Step], slots: &[Slot], uses: &[usize]) -> Option<usize> {
     .then_some(n)
 }
 
-#[target_feature(enable = "avx512f")]
+vectorized! {
 pub(super) fn run(
     part: Part,
     rows: &mut RowMap,
@@ -159,6 +159,7 @@ pub(super) fn run(
         Part::Gate | Part::Up => projection::retained::<false, true>(rows, dims, x, weights, dst),
     }
     true
+}
 }
 
 fn product(s: &Step, slots: &[Slot], uses: &[usize]) -> Option<[usize; 3]> {

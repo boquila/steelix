@@ -107,7 +107,7 @@ pub(super) fn fuse(p: &mut Plan, kernels: &mut Vec<Kernel>) {
     kernels.retain(|_| !*keep.next().unwrap());
 }
 
-#[target_feature(enable = "avx512f")]
+vectorized! {
 pub(super) fn write(op: &Op, kernel: Kernel, x: &[f32], dst: &mut [f32]) {
     let Op::Copy {
         rows,
@@ -144,4 +144,5 @@ pub(super) fn write(op: &Op, kernel: Kernel, x: &[f32], dst: &mut [f32]) {
                     }
                 });
         });
+}
 }

@@ -71,7 +71,7 @@ impl Layout {
 
     // A packed constant still lives in its own Vec. Resolve any alignment
     // padding here so inference reads the exact panel slice without a branch.
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     pub(super) fn packed(&mut self, id: usize, range: Range<usize>) {
         if range.start != 0 {
             if self.ranges.len() <= id {
@@ -243,7 +243,7 @@ mod tests {
         }
     }
 
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     #[test]
     fn aligned_constants_skip_padding_in_imported_and_direct_plans() {
         for imported in [false, true] {

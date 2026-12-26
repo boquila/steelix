@@ -20,6 +20,11 @@ pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 pub struct Measurement(Value);
 
 impl Measurement {
+    pub fn cpu_isa(mut self, isa: &str) -> Self {
+        self.0["cpu_isa"] = json!(isa);
+        self
+    }
+
     pub fn print(mut self, device: &str) {
         self.0["device"] = json!(device);
         println!("{}", self.0);

@@ -42,13 +42,13 @@ fn exact_bits_and_a_single_low_bit_in_the_last_chunk() {
         assert_eq!(word.to_bits() << 16, expected[i].to_bits());
         assert_eq!(word.to_bits() & 0xffff_0000, expected[i + 16].to_bits());
     }
-    if is_x86_feature_detected!("avx512f") {
+    if v::enabled() {
         let mut actual = [0.; 32];
         // SAFETY: the packed input has 16 words and both destinations have 16 lanes.
         unsafe {
             let [lo, hi] = projection::load::<16>(weights.as_ptr());
-            _mm512_storeu_ps(actual.as_mut_ptr(), lo);
-            _mm512_storeu_ps(actual.as_mut_ptr().add(16), hi);
+            v::store(actual.as_mut_ptr(), lo);
+            v::store(actual.as_mut_ptr().add(16), hi);
         }
         same(&actual, &expected);
     }
@@ -76,7 +76,7 @@ fn exact_bits_and_a_single_low_bit_in_the_last_chunk() {
 
 #[test]
 fn every_projection_schedule_matches_packed_f32() {
-    if !is_x86_feature_detected!("avx512f") {
+    if !v::enabled() {
         return;
     }
     let [m, k, n] = [97, 257, 128];
@@ -86,7 +86,7 @@ fn every_projection_schedule_matches_packed_f32() {
     let layout = Panels::Paired(projection::Slabs::plan(m, n / 64, 4).unwrap());
     let mut expected = vec![0.; m * n];
     let mut actual = vec![0.; m * n];
-    // SAFETY: AVX-512F detected. All schedules have complete panels and rows.
+    // SAFETY: the selected SIMD features detected. All schedules have complete panels and rows.
     unsafe {
         linear::<false>(Panels::Direct, dims, &x, &dense, &mut expected);
         for route in [Panels::Direct, Panels::Strip32, Panels::Strip128, layout] {
@@ -110,7 +110,7 @@ fn every_projection_schedule_matches_packed_f32() {
 
 #[test]
 fn masked_columns_and_max_reduction_match_packed_f32() {
-    if !is_x86_feature_detected!("avx512f") {
+    if !v::enabled() {
         return;
     }
     let [m, k, n] = [128, 19, 49];
@@ -128,7 +128,7 @@ fn masked_columns_and_max_reduction_match_packed_f32() {
 
 #[test]
 fn compact_rows_match_dense_through_both_products() {
-    if !is_x86_feature_detected!("avx512f") {
+    if !v::enabled() {
         return;
     }
     let [m, k, n] = [64, 128, 256];
@@ -162,7 +162,7 @@ fn compact_rows_match_dense_through_both_products() {
 
 #[test]
 fn mixed_projections_preserve_visible_weights_and_switch_row_schedules() {
-    if !is_x86_feature_detected!("avx512f") {
+    if !v::enabled() {
         return;
     }
     let (m, k, n) = (64, 128, 256);

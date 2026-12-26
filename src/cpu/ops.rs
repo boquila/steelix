@@ -68,8 +68,8 @@ fn affine_swish(previous: &[Step], end: &Step, slots: &[Slot], uses: &[usize]) -
 pub(super) fn execute<'a>(op: &Op, x: &[f32], src: &dyn Fn(usize) -> &'a [f32], dst: &mut [f32]) {
     match *op {
         Op::Map(f) => {
-            #[cfg(target_arch = "x86_64")]
-            if is_x86_feature_detected!("avx512f")
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+            if v::enabled()
                 && matches!(
                     f,
                     Map::Erf

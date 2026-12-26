@@ -45,6 +45,8 @@ def arguments(argv):
     graphics.add_argument("--d3d12", action="store_true", help="add the Windows ORT control for every group")
     graphics.add_argument("--vulkan-only", action="store_true", help="omit the additional five-model D3D12 control")
     p.add_argument("--threads", type=positive, default=8)
+    p.add_argument("--cpu-isa", choices=("auto", "avx2"), default="auto",
+                   help="limit Steelix CPU to AVX2 + FMA. ONNX Runtime selects its own instructions")
     for name in ("trials", "runs", "warmup"):
         p.add_argument("--" + name, type=positive, help="override this study's count")
     p.add_argument("--timing-only", action="store_true", help="keep accuracy, skip memory and allocation passes")
@@ -59,6 +61,8 @@ def arguments(argv):
     p.add_argument("--allow-software", action="store_true", help="allow software Vulkan for CI only")
     p.add_argument("--asan", type=Path, help="locally installed matching MSVC x64 ASan DLL for heap counts")
     args = p.parse_args(argv)
+    if args.cpu_isa == "avx2" and args.backend == "gpu":
+        p.error("--cpu-isa avx2 requires CPU measurements")
     args.no_arguments = not argv or argv == ["--resume"]
     if args.no_arguments:
         args.backend = "auto"
@@ -182,7 +186,7 @@ def execute(args, report):
                     path.chmod(0o755)
     if args.asan and not (args.bundle / "runners/ort-heap.exe").is_file():
         raise ValueError("This build has no heap worker")
-    config = {k: getattr(args, k) for k in ("backend", "threads", "trials", "runs", "warmup", "d3d12",
+    config = {k: getattr(args, k) for k in ("backend", "cpu_isa", "threads", "trials", "runs", "warmup", "d3d12",
                                             "vulkan_only", "timing_only", "skip_app", "allow_software", "expect_gpu")}
     config["asan_sha256"] = assets.digest(args.asan) if args.asan else None
     report.update(settings=config, selected=cases, results=[], total_cases=len(cases), stages_seconds={})
@@ -221,6 +225,9 @@ def execute(args, report):
         if report["preflight"]["different"]:
             raise ValueError("The offline linear graph failed its output check")
         args.checked = report["preflight"]["adapter"]
+        if args.backend != "gpu":
+            isa = report["preflight"]["checks"]["steelix-cpu"]["cpu_isa"]
+            print(f"Steelix CPU {isa} | ONNX Runtime CPU auto", file=sys.stderr)
         if args.checked:
             print(f"Verified {runner.API} adapter: {args.checked['name']}", file=sys.stderr)
         report["stages_seconds"]["preflight"] = time.monotonic() - start

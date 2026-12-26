@@ -1192,7 +1192,7 @@ fn unpacked_projection_tail() {
     }
 }
 
-#[cfg(any(target_arch = "x86_64", feature = "wgpu"))]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", feature = "wgpu"))]
 fn run_rotary<B: Backend + 'static>(backend: impl Fn() -> B) {
     use crate::backend::Op;
     // The final case has unequal halves and must keep the original graph.
@@ -1283,7 +1283,7 @@ fn run_rotary<B: Backend + 'static>(backend: impl Fn() -> B) {
     }
 }
 
-#[cfg(any(target_arch = "x86_64", feature = "wgpu"))]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", feature = "wgpu"))]
 #[test]
 fn rotary_preserves_prefix_and_observed_slices() {
     run_rotary(Cpu::default);
@@ -1296,7 +1296,7 @@ fn rotary_on_wgpu() {
     run_rotary(|| crate::gpu::Wgpu);
 }
 
-#[cfg(any(target_arch = "x86_64", feature = "wgpu"))]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", feature = "wgpu"))]
 fn head_graph(t: usize, post: bool, outputs: &[&str]) -> Vec<u8> {
     let mut transpose = node("Transpose", &["k"], &["kt"]);
     transpose.attrs.push(Attr {
@@ -1329,7 +1329,7 @@ fn head_graph(t: usize, post: bool, outputs: &[&str]) -> Vec<u8> {
     )
 }
 
-#[cfg(any(target_arch = "x86_64", feature = "wgpu"))]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", feature = "wgpu"))]
 #[test]
 fn attention64_respects_scales_and_observed_scores() {
     use crate::backend::Op;
@@ -1361,7 +1361,7 @@ fn attention64_respects_scales_and_observed_scores() {
     }
 }
 
-#[cfg(any(target_arch = "x86_64", feature = "wgpu"))]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", feature = "wgpu"))]
 fn run_attention64<B: Backend + 'static>(backend: impl Fn() -> B, exact: bool) {
     for (t, post) in [
         (128, false),
@@ -1403,10 +1403,10 @@ fn run_attention64<B: Backend + 'static>(backend: impl Fn() -> B, exact: bool) {
     }
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[test]
 fn cpu_attention64_matches_unfused_heads_bitwise() {
-    if is_x86_feature_detected!("avx512f") {
+    if crate::cpu::vector_support() {
         run_attention64(Cpu::default, true);
     }
 }
@@ -1459,7 +1459,7 @@ fn explicit_gelu_keeps_division_and_rounding_order() {
     assert_ne!(run(false, 0.25), run(false, 0.5));
 }
 
-#[cfg(any(target_arch = "x86_64", feature = "wgpu"))]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", feature = "wgpu"))]
 #[test]
 fn projection_post_ops_preserve_rounding_and_visible_outputs() {
     use crate::backend::{Op, post};
@@ -1533,7 +1533,7 @@ fn projection_post_ops_preserve_rounding_and_visible_outputs() {
     }
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[test]
 fn attention_preserves_head_order_and_visible_probabilities() {
     use crate::backend::Op;
@@ -2585,7 +2585,7 @@ fn patch_convolution_on_wgpu() {
     }
 }
 
-#[cfg(any(target_arch = "x86_64", feature = "wgpu"))]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", feature = "wgpu"))]
 #[test]
 fn fused_attention_can_batch_without_a_score_buffer() {
     // At eight samples, the logical attention matrix would need 1.5 GiB.

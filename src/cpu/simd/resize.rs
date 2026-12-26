@@ -3,7 +3,7 @@
 //! original accumulation order and avoids an expanded concatenation.
 use super::*;
 
-#[target_feature(enable = "avx512f")]
+vectorized! {
 pub(in crate::cpu) fn upsample(
     c: Conv,
     wide: usize,
@@ -39,37 +39,38 @@ pub(in crate::cpu) fn upsample(
                     let b = bias.as_ptr().add(j);
                     let wp = weights.as_ptr().add(ic * j);
                     for base in (0..w).step_by(8) {
-                        let mut low = [[_mm512_loadu_ps(b), _mm512_loadu_ps(b.add(16))]; 4];
+                        let mut low = [[v::load(b), v::load(b.add(16))]; 4];
                         let left = input.add(base / 2 * wide);
                         for k in 0..wide {
-                            let lo = _mm512_loadu_ps(wp.add(32 * k));
-                            let hi = _mm512_loadu_ps(wp.add(32 * k + 16));
+                            let lo = v::load(wp.add(32 * k));
+                            let hi = v::load(wp.add(32 * k + 16));
                             for (pixel, sum) in low.iter_mut().enumerate() {
-                                let v = _mm512_set1_ps(*left.add(pixel * wide + k));
-                                sum[0] = _mm512_fmadd_ps(v, lo, sum[0]);
-                                sum[1] = _mm512_fmadd_ps(v, hi, sum[1]);
+                                let v = v::splat(*left.add(pixel * wide + k));
+                                sum[0] = v::fmadd(v, lo, sum[0]);
+                                sum[1] = v::fmadd(v, hi, sum[1]);
                             }
                         }
                         for row in 0..2 {
                             let mut acc: [[_; 2]; 8] = std::array::from_fn(|pixel| low[pixel / 2]);
                             let right = skip.as_ptr().add(((2 * i + row) * w + base) * other);
                             for k in 0..other {
-                                let lo = _mm512_loadu_ps(wp.add(32 * (wide + k)));
-                                let hi = _mm512_loadu_ps(wp.add(32 * (wide + k) + 16));
+                                let lo = v::load(wp.add(32 * (wide + k)));
+                                let hi = v::load(wp.add(32 * (wide + k) + 16));
                                 for (pixel, sum) in acc.iter_mut().enumerate() {
-                                    let v = _mm512_set1_ps(*right.add(pixel * other + k));
-                                    sum[0] = _mm512_fmadd_ps(v, lo, sum[0]);
-                                    sum[1] = _mm512_fmadd_ps(v, hi, sum[1]);
+                                    let v = v::splat(*right.add(pixel * other + k));
+                                    sum[0] = v::fmadd(v, lo, sum[0]);
+                                    sum[1] = v::fmadd(v, hi, sum[1]);
                                 }
                             }
                             for (pixel, sum) in acc.iter().enumerate() {
                                 let dest = out.as_mut_ptr().add((row * w + base + pixel) * oc + j);
-                                _mm512_storeu_ps(dest, finish(sum[0], c.activation));
-                                _mm512_storeu_ps(dest.add(16), finish(sum[1], c.activation));
+                                v::store(dest, finish(sum[0], c.activation));
+                                v::store(dest.add(16), finish(sum[1], c.activation));
                             }
                         }
                     }
                 }
             }
         });
+}
 }

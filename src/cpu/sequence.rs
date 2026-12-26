@@ -1,7 +1,9 @@
 //! Sequence operators on contiguous, token-major activations.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+use super::v;
 use rayon::prelude::*;
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 use crate::backend::post::Residual;
 
 // Keep about 32 KiB of contiguous output per task before splitting it.
@@ -37,7 +39,7 @@ pub(super) fn rms(width: usize, epsilon: f32, x: &[f32], scale: &[f32], dst: &mu
         });
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pub(super) fn rms_residual(
     width: usize,
     epsilon: f32,
@@ -108,7 +110,7 @@ pub(super) fn rotary(
         });
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn identical_rows(values: &[f32], width: usize) -> bool {
     // Bitwise comparisons preserve signed zeros and NaN payloads.
     let bits: &[u32] = bytemuck::cast_slice(values);
@@ -145,12 +147,12 @@ pub(super) fn attention(
             && bias.len() >= size(heads, tokens)
     );
 
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     if kv_heads == 1
         && tokens <= 128
         && (tokens * heads).is_multiple_of(8)
         && width.is_multiple_of(32)
-        && is_x86_feature_detected!("avx512f")
+        && v::enabled()
     {
         let process = |first: usize, out: &mut [f32]| {
             let b = first / (tokens * heads);
@@ -163,7 +165,7 @@ pub(super) fn attention(
                 &v[start..][..tokens * width],
                 &bias[b * heads * tokens * tokens..][..heads * tokens * tokens],
             ];
-            // SAFETY: AVX-512 is available. The slices above contain a full
+            // SAFETY: SIMD is available. The slices above contain a full
             // tile, complete key/value panels, and every bias row in the batch.
             unsafe {
                 super::simd::shared_kv(
@@ -366,7 +368,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     fn repeated_queries_need_equal_bias_for_every_head_and_token() {
         let nan = f32::from_bits(0x7fc00000);
         assert!(identical_rows(&[nan, nan], 1));
@@ -375,7 +377,7 @@ mod tests {
             1
         ));
         assert!(!identical_rows(&[0., -0.], 1));
-        if !is_x86_feature_detected!("avx512f") {
+        if !v::enabled() {
             return;
         }
         for h in [2, 3, 8] {

@@ -1,7 +1,7 @@
 //! NHWC pooling over complete vectors from a contiguous channel range.
 use super::*;
 
-#[target_feature(enable = "avx512f")]
+vectorized! {
 pub(in crate::cpu) fn run(op: &Op, from: usize, input: &[f32], dst: &mut [f32]) {
     let Op::MaxPool {
         average,
@@ -41,13 +41,13 @@ pub(in crate::cpu) fn run(op: &Op, from: usize, input: &[f32], dst: &mut [f32]) 
                     for j in (0..n).step_by(16) {
                         let p = input.as_ptr().add(base + col * c + j);
                         // Start at positive zero just like the scalar sum, even for -0 inputs.
-                        let mut v = _mm512_add_ps(_mm512_setzero_ps(), _mm512_loadu_ps(p));
-                        v = _mm512_add_ps(v, _mm512_loadu_ps(p.add(c)));
-                        v = _mm512_add_ps(v, _mm512_loadu_ps(p.add(vertical)));
-                        v = _mm512_add_ps(v, _mm512_loadu_ps(p.add(vertical + c)));
-                        _mm512_storeu_ps(
+                        let mut v = v::add(v::zero(), v::load(p));
+                        v = v::add(v, v::load(p.add(c)));
+                        v = v::add(v, v::load(p.add(vertical)));
+                        v = v::add(v, v::load(p.add(vertical + c)));
+                        v::store(
                             out.as_mut_ptr().add(j),
-                            _mm512_mul_ps(v, _mm512_set1_ps(0.25)),
+                            v::mul(v, v::splat(0.25)),
                         );
                     }
                 }
@@ -68,28 +68,29 @@ pub(in crate::cpu) fn run(op: &Op, from: usize, input: &[f32], dst: &mut [f32]) 
             unsafe {
                 for d in (0..n).step_by(16) {
                     let mut v = if average {
-                        _mm512_setzero_ps()
+                        v::zero()
                     } else {
-                        _mm512_set1_ps(f32::NEG_INFINITY)
+                        v::splat(f32::NEG_INFINITY)
                     };
                     for y in first..last {
                         for x in x0..end {
                             let off = ((i / oh * h + y) * w + x) * c + from + d;
-                            let a = _mm512_loadu_ps(input.as_ptr().add(off));
+                            let a = v::load(input.as_ptr().add(off));
                             // MAXPS keeps its second operand on NaN or equal zeros.
                             v = if average {
-                                _mm512_add_ps(v, a)
+                                v::add(v, a)
                             } else {
-                                _mm512_max_ps(a, v)
+                                v::max(a, v)
                             };
                         }
                     }
                     if average {
-                        v = _mm512_div_ps(v, _mm512_set1_ps(area));
+                        v = v::div(v, v::splat(area));
                     }
-                    _mm512_storeu_ps(out.as_mut_ptr().add(d), v);
+                    v::store(out.as_mut_ptr().add(d), v);
                 }
             }
         }
     })
+}
 }

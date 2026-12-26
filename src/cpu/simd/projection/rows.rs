@@ -60,7 +60,7 @@ impl RowMap {
 
 // Read or write compact rows only for private edges of a proven row-wise chain.
 // The full row count is also the sentinel following the last retained row.
-#[target_feature(enable = "avx512f")]
+vectorized! {
 pub(in crate::cpu) fn retained<const INPUT: bool, const OUTPUT: bool>(
     tiles: &RowMap,
     [m, k, n]: [usize; 3],
@@ -88,8 +88,9 @@ pub(in crate::cpu) fn retained<const INPUT: bool, const OUTPUT: bool>(
         }
     }
 }
+}
 
-#[target_feature(enable = "avx512f")]
+vectorized! {
 unsafe fn retained_packed<const INPUT: bool, const OUTPUT: bool, const WORDS: usize>(
     tiles: &RowMap,
     k: usize,
@@ -110,9 +111,10 @@ unsafe fn retained_packed<const INPUT: bool, const OUTPUT: bool, const WORDS: us
         }
     }
 }
+}
 
+vectorized! {
 #[inline]
-#[target_feature(enable = "avx512f")]
 unsafe fn retained_tiles<
     const INPUT: bool,
     const OUTPUT: bool,
@@ -157,7 +159,7 @@ unsafe fn retained_tiles<
                         .add((if INPUT { i } else { usize::from(active[i]) }) * k)
                 });
 
-                let mut acc = [[_mm512_setzero_ps(); C]; R];
+                let mut acc = [[v::zero(); C]; R];
                 for t in 0..k {
                     let [a, b] = load::<WORDS>(lo.add(t * WORDS));
                     let [c, d] = if C == 4 {
@@ -167,9 +169,9 @@ unsafe fn retained_tiles<
                     };
                     let w = [a, b, c, d];
                     for (r, values) in acc.iter_mut().enumerate() {
-                        let f = _mm512_set1_ps(*rows[r].add(t));
+                        let f = v::splat(*rows[r].add(t));
                         for j in 0..C {
-                            values[j] = _mm512_fmadd_ps(f, w[j], values[j]);
+                            values[j] = v::fmadd(f, w[j], values[j]);
                         }
                     }
                 }
@@ -177,7 +179,7 @@ unsafe fn retained_tiles<
                     for i in row(pos + r)..row(pos + r + 1) {
                         let d = col.add(i * n);
                         for (j, &z) in values.iter().enumerate() {
-                            _mm512_storeu_ps(d.add(j * 16), z);
+                            v::store(d.add(j * 16), z);
                         }
                     }
                 }
@@ -185,10 +187,11 @@ unsafe fn retained_tiles<
         }
     });
 }
+}
 
 // The two projections consume the same rows, the same hidden width,
 // and one 32-column panel from each packed weight matrix.
-#[target_feature(enable = "avx512f")]
+vectorized! {
 pub(in crate::cpu) fn gate_pair(
     selected: &mut RowMap,
     [m, k, n]: [usize; 3],
@@ -201,14 +204,15 @@ pub(in crate::cpu) fn gate_pair(
     product::<4>(selected, [m, k, n], [x, gate, up], dst, |gate, up, _| {
         let lhs = map_vector(Map::TanhGelu, gate);
         if gate_first {
-            _mm512_mul_ps(lhs, up)
+            v::mul(lhs, up)
         } else {
-            _mm512_mul_ps(up, lhs)
+            v::mul(up, lhs)
         }
     });
 }
+}
 
-#[target_feature(enable = "avx512f")]
+vectorized! {
 pub(in crate::cpu) fn swiglu(
     dims @ [_, _, n]: [usize; 3],
     [x, gate, up, a, b]: [&[f32]; 5],
@@ -217,24 +221,25 @@ pub(in crate::cpu) fn swiglu(
     assert!(a.len() >= n && b.len() >= n);
     product::<1>(None, dims, [x, gate, up], dst, |gate, up, col| {
         // SAFETY: a and b cover all n columns. The product visits
-        // complete 16-element vectors and requires AVX-512F.
+        // complete 16-element vectors and requires the selected SIMD features.
         unsafe {
-            let value = _mm512_add_ps(gate, _mm512_loadu_ps(a.as_ptr().add(col)));
-            let other = _mm512_add_ps(up, _mm512_loadu_ps(b.as_ptr().add(col)));
+            let value = v::add(gate, v::load(a.as_ptr().add(col)));
+            let other = v::add(up, v::load(b.as_ptr().add(col)));
             // Keep the explicit sigmoid rounding before the two products.
-            let scaled = _mm512_mul_ps(value, finish(value, Activation::Sigmoid));
-            _mm512_mul_ps(scaled, other)
+            let scaled = v::mul(value, finish(value, Activation::Sigmoid));
+            v::mul(scaled, other)
         }
     });
 }
+}
 
-#[target_feature(enable = "avx512f")]
+vectorized! {
 fn product<const SLICES: usize>(
     selected: Option<&RowMap>,
     [m, k, n]: [usize; 3],
     [x, gate, up]: [&[f32]; 3],
     dst: &mut [f32],
-    combine: impl Fn(__m512, __m512, usize) -> __m512 + Sync,
+    combine: impl Fn(Block, Block, usize) -> Block + Sync,
 ) {
     assert!(
         m > 0
@@ -265,8 +270,9 @@ fn product<const SLICES: usize>(
         }
     }
 }
+}
 
-#[target_feature(enable = "avx512f")]
+vectorized! {
 unsafe fn gate_panels<const G: usize, const U: usize, const SLICES: usize>(
     selected: Option<&RowMap>,
     [k, n]: [usize; 2],
@@ -274,7 +280,7 @@ unsafe fn gate_panels<const G: usize, const U: usize, const SLICES: usize>(
     gate: &[f32],
     up: &[f32],
     dst: &mut [f32],
-    combine: impl Fn(__m512, __m512, usize) -> __m512 + Sync,
+    combine: impl Fn(Block, Block, usize) -> Block + Sync,
 ) {
     const R: usize = 6;
     let items = dst.len() / n;
@@ -293,7 +299,7 @@ unsafe fn gate_panels<const G: usize, const U: usize, const SLICES: usize>(
             let u = up.as_ptr().add(panel * k * U);
             for start in (begin..end).step_by(R) {
                 let rows = (end - start).min(R);
-                let mut acc = [[_mm512_setzero_ps(); 4]; R];
+                let mut acc = [[v::zero(); 4]; R];
                 let p: [_; R] = std::array::from_fn(|r| {
                     let i = start + r.min(rows - 1);
                     let row = selected.map_or(i, |t| usize::from(t.active[i]));
@@ -303,23 +309,24 @@ unsafe fn gate_panels<const G: usize, const U: usize, const SLICES: usize>(
                     let [g0, g1] = load::<G>(g.add(j * G));
                     let [u0, u1] = load::<U>(u.add(j * U));
                     for r in 0..R {
-                        let a = _mm512_set1_ps(*p[r].add(j));
-                        acc[r][0] = _mm512_fmadd_ps(a, g0, acc[r][0]);
-                        acc[r][1] = _mm512_fmadd_ps(a, g1, acc[r][1]);
-                        acc[r][2] = _mm512_fmadd_ps(a, u0, acc[r][2]);
-                        acc[r][3] = _mm512_fmadd_ps(a, u1, acc[r][3]);
+                        let a = v::splat(*p[r].add(j));
+                        acc[r][0] = v::fmadd(a, g0, acc[r][0]);
+                        acc[r][1] = v::fmadd(a, g1, acc[r][1]);
+                        acc[r][2] = v::fmadd(a, u0, acc[r][2]);
+                        acc[r][3] = v::fmadd(a, u1, acc[r][3]);
                     }
                 }
                 for (j, a) in acc.iter().take(rows).enumerate() {
                     let d = output.ptr().add((start + j) * n + panel * 32);
                     for i in 0..2 {
                         let z = combine(a[i], a[i + 2], panel * 32 + i * 16);
-                        _mm512_storeu_ps(d.add(i * 16), z);
+                        v::store(d.add(i * 16), z);
                     }
                 }
             }
         }
     })
+}
 }
 
 #[test]
@@ -336,7 +343,7 @@ fn representatives_require_equal_bits_in_every_channel() {
 
 #[test]
 fn repeated_projection_matches_dense_after_uneven_runs_and_slot_reuse() {
-    if !is_x86_feature_detected!("avx512f") {
+    if !v::enabled() {
         return;
     }
     let [m, k, n] = [256, 192, 256];
@@ -349,7 +356,7 @@ fn repeated_projection_matches_dense_after_uneven_runs_and_slot_reuse() {
     let weights = values(n * k);
     let mut expected = vec![0.; m * n];
     let mut actual = vec![f32::NAN; m * n];
-    // SAFETY: AVX-512 detected. Each input and output covers the full
+    // SAFETY: SIMD detected. Each input and output covers the full
     // matrix and the weight buffer consists of complete packed panels.
     unsafe {
         let mut tiles = RowMap::new(m);
@@ -370,7 +377,7 @@ fn repeated_projection_matches_dense_after_uneven_runs_and_slot_reuse() {
 
 #[test]
 fn split_row_ranges_share_no_expanded_outputs() {
-    if !is_x86_feature_detected!("avx512f") {
+    if !v::enabled() {
         return;
     }
     let [m, k, n] = [512, 159, 288];
@@ -393,7 +400,7 @@ fn split_row_ranges_share_no_expanded_outputs() {
         .collect::<Vec<_>>();
     let mut expected = vec![0.0; m * n];
     let mut actual = vec![f32::NAN; m * n];
-    // SAFETY: AVX-512 detected. All rows and panels are complete.
+    // SAFETY: SIMD detected. All rows and panels are complete.
     unsafe {
         blocked::<1, 32>(m, k, n, &x, &weights, &mut expected);
         retained::<false, false>(&map, [m, k, n], &x, &weights, &mut actual);
@@ -407,7 +414,7 @@ fn split_row_ranges_share_no_expanded_outputs() {
     let mut hidden = vec![f32::NAN; m * n];
     let mut packed = vec![f32::NAN; m * n];
     let down = vec![0.125; n * n];
-    // SAFETY: AVX-512 detected. Each matrix has complete 32-column panels.
+    // SAFETY: SIMD detected. Each matrix has complete 32-column panels.
     unsafe {
         super::super::map(Map::TanhGelu, &expected, &mut hidden);
         for (lhs, rhs) in hidden.iter_mut().zip(&expected) {
@@ -430,7 +437,7 @@ fn split_row_ranges_share_no_expanded_outputs() {
 
 #[test]
 fn paired_rows_cover_odd_depth_and_expand_to_the_next_worker_boundary() {
-    if !is_x86_feature_detected!("avx512f") {
+    if !v::enabled() {
         return;
     }
     for n in [256, 288] {
@@ -484,7 +491,7 @@ fn check_packed_rows(n: usize) {
                     .all(|(&x, &y)| x.is_finite() && x.to_bits() == y.to_bits())
             );
         };
-        // SAFETY: AVX-512F is detected. The maps and both physical layouts
+        // SAFETY: the selected SIMD features is detected. The maps and both physical layouts
         // are built by the regular scanner and packer for these dimensions.
         unsafe {
             linear::<false>(Panels::Direct, [m, k, n], &x, weights, &mut reference);

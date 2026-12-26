@@ -1,5 +1,7 @@
 //! Keep the scalar order of operations when processing four frames
-//! together or using 16 AVX-512 lanes within a single frame.
+//! together or using 16 SIMD lanes within a single frame.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+use super::v;
 use rayon::prelude::*;
 
 const LANES: usize = 4;
@@ -82,17 +84,17 @@ pub(super) type Magnitude = fn([usize; 4], &[f32], Option<&[f32]>, &mut [f32]);
 
 pub(super) fn magnitude(len: usize) -> Magnitude {
     debug_assert!(len.is_power_of_two() && len <= MAX_LEN);
-    #[cfg(target_arch = "x86_64")]
-    if len >= 256 && is_x86_feature_detected!("avx512f") {
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    if len >= 256 && v::enabled() {
         return wide::magnitudes;
     }
     spectrum::<true>
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 mod wide {
+    use super::v::Block;
     use super::*;
-    use std::arch::x86_64::*;
 
     // Selected once when the graph pairs a real transform with L2.
     pub(super) fn magnitudes(dims: [usize; 4], x: &[f32], window: Option<&[f32]>, dst: &mut [f32]) {
@@ -105,23 +107,24 @@ mod wide {
             .enumerate()
             .for_each(|(id, out)| {
                 let start = id / frames * signal + id % frames * hop;
-                // SAFETY: magnitude selects this path only with AVX-512F.
+                // SAFETY: magnitude selects this path only with the selected SIMD features.
                 unsafe { frame(len, &x[start..][..valid], window, out, roots) }
             });
     }
 
+    vectorized! {
     #[inline]
-    #[target_feature(enable = "avx512f")]
-    fn butterfly(re: &mut [__m512], im: &mut [__m512], a: usize, b: usize, s: __m512, c: __m512) {
-        let x = _mm512_sub_ps(_mm512_mul_ps(re[b], c), _mm512_mul_ps(im[b], s));
-        let y = _mm512_add_ps(_mm512_mul_ps(re[b], s), _mm512_mul_ps(im[b], c));
-        re[b] = _mm512_sub_ps(re[a], x);
-        im[b] = _mm512_sub_ps(im[a], y);
-        re[a] = _mm512_add_ps(re[a], x);
-        im[a] = _mm512_add_ps(im[a], y);
+    fn butterfly(re: &mut [Block], im: &mut [Block], a: usize, b: usize, s: Block, c: Block) {
+        let x = v::sub(v::mul(re[b], c), v::mul(im[b], s));
+        let y = v::add(v::mul(re[b], s), v::mul(im[b], c));
+        re[b] = v::sub(re[a], x);
+        im[b] = v::sub(im[a], y);
+        re[a] = v::add(re[a], x);
+        im[a] = v::add(im[a], y);
+    }
     }
 
-    #[target_feature(enable = "avx512f")]
+    vectorized! {
     fn frame(
         len: usize,
         data: &[f32],
@@ -132,7 +135,7 @@ mod wide {
         let [sine, cosine] = roots;
         let block = len / 16;
         let shift = usize::BITS - block.ilog2();
-        let zero = _mm512_setzero_ps();
+        let zero = v::zero();
         let mut real = [zero; MAX_LEN / 16];
         let mut imag = [zero; MAX_LEN / 16];
         // The first four stages run across sixteen small transforms.
@@ -148,11 +151,11 @@ mod wide {
                     // SAFETY: window and data have equal length. The
                     // mask excludes any samples beyond the input frame.
                     unsafe {
-                        *a = _mm512_maskz_loadu_ps(mask, data.as_ptr().add(at));
+                        *a = v::maskz_load(mask, data.as_ptr().add(at));
                         if let Some(window) = window {
-                            *a = _mm512_mul_ps(
+                            *a = v::mul(
                                 *a,
-                                _mm512_maskz_loadu_ps(mask, window.as_ptr().add(at)),
+                                v::maskz_load(mask, window.as_ptr().add(at)),
                             );
                         }
                     }
@@ -162,13 +165,13 @@ mod wide {
                 for i in 0..8 {
                     let j = i % h;
                     let a = i / h * 2 * h + j;
-                    let s = _mm512_set1_ps(sine[h + j]);
-                    let c = _mm512_set1_ps(cosine[h + j]);
+                    let s = v::splat(sine[h + j]);
+                    let c = v::splat(cosine[h + j]);
                     butterfly(&mut re, &mut im, a, a + h, s, c);
                 }
             }
-            crate::cpu::heads::transpose16(&mut re);
-            crate::cpu::heads::transpose16(&mut im);
+            super::super::heads::transpose16(&mut re);
+            super::super::heads::transpose16(&mut im);
             for i in 0..16 {
                 let at = (start + i).reverse_bits() >> shift;
                 real[at] = re[i];
@@ -183,8 +186,8 @@ mod wide {
                     // for each block of frequencies up to MAX_LEN.
                     let (s, c) = unsafe {
                         (
-                            _mm512_loadu_ps(sine.as_ptr().add(16 * (h + j))),
-                            _mm512_loadu_ps(cosine.as_ptr().add(16 * (h + j))),
+                            v::load(sine.as_ptr().add(16 * (h + j))),
+                            v::load(cosine.as_ptr().add(16 * (h + j))),
                         )
                     };
                     butterfly(&mut real, &mut imag, start + j, start + h + j, s, c);
@@ -195,12 +198,13 @@ mod wide {
         for (i, tile) in out.chunks_mut(16).enumerate() {
             let a = real[i];
             let b = imag[i];
-            let mag = _mm512_sqrt_ps(_mm512_add_ps(_mm512_mul_ps(a, a), _mm512_mul_ps(b, b)));
+            let mag = v::sqrt(v::add(v::mul(a, a), v::mul(b, b)));
             // SAFETY: the last partial tile writes only its live lane.
             unsafe {
-                _mm512_mask_storeu_ps(tile.as_mut_ptr(), ((1u32 << tile.len()) - 1) as u16, mag);
+                v::mask_store(tile.as_mut_ptr(), ((1u32 << tile.len()) - 1) as u16, mag);
             }
         }
+    }
     }
 }
 

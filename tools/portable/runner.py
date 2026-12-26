@@ -26,7 +26,7 @@ API = "Metal" if sys.platform == "darwin" else "Vulkan"
 # Fresh processes, timed calls, warm-ups, memory samples, allocation samples.
 DEFAULTS = {"smoke": (1, 3, 1, 2, 2), "five": (3, 100, 10, 40, 100),
             "hub": (5, 5, 2, 10, 10), "ultralytics": (5, 20, 3, 10, 10)}
-ENV_FLAGS = ("SAVE_OUTPUTS", "ORT_PROFILE_PATH", "ORT_ALLOW_CPU_FALLBACK", "ORT_CPU_NO_OPT",
+ENV_FLAGS = ("STEELIX_BENCH_CPU_ISA", "SAVE_OUTPUTS", "ORT_PROFILE_PATH", "ORT_ALLOW_CPU_FALLBACK", "ORT_CPU_NO_OPT",
              "ORT_SEQUENTIAL", "ORT_WEBGPU_API", "ASAN_OPTIONS", "ASAN_WIN_CONTINUE_ON_INTERCEPTION_FAILURE",
              "VK_LOADER_DEBUG", "BENCH_VERIFY_VULKAN_LOADER")
 
@@ -101,8 +101,10 @@ def run_child(cmd, env, work, sample=False):
         return subprocess.CompletedProcess(cmd, proc.returncode, out.read(), err.read()), peak
 
 
-def child_env(folder):
+def child_env(folder, side=None, cpu_isa="auto"):
     env = {k: v for k, v in os.environ.items() if k not in ENV_FLAGS}
+    if side == "steelix-cpu" and cpu_isa == "avx2":
+        env["STEELIX_BENCH_CPU_ISA"] = cpu_isa
     env["WGPU_BACKEND"] = API.lower()
     if sys.platform == "darwin":
         env["DYLD_LIBRARY_PATH"] = str(folder)
@@ -118,7 +120,7 @@ def run(case, side, mode, runs, warmup, work, args, policy, control=False, shade
     variant = mode if mode in ("heap", "allocations") else "timing"
     folder = args.bundle / ("dawn" if os.name == "nt" and side == "ort-vulkan" else "runners")
     exe = folder / f"{runtime}-{variant}{EXE}"
-    env = child_env(folder)
+    env = child_env(folder, side, args.cpu_isa)
     env["BENCH_WARMUP"] = str(warmup)
     env["__GL_SHADER_DISK_CACHE_PATH"] = str(shader or args.shaders)
     if mode == "heap":
@@ -162,6 +164,9 @@ def run(case, side, mode, runs, warmup, work, args, policy, control=False, shade
             return run(case, side, mode, runs, warmup, work, args, policy)
         raise RuntimeError(f"{side} {mode} exited {proc.returncode}: {stderr[-1800:]}")
     data = json.loads(proc.stdout)
+    if side == "steelix-cpu" and (data.get("cpu_isa") not in {"avx512", "avx2", "neon", "generic"}
+                                  or args.cpu_isa == "avx2" and data["cpu_isa"] != "avx2"):
+        raise ValueError(f"Unexpected Steelix CPU instructions for --cpu-isa {args.cpu_isa}")
     if not valid_timing(data, runs):
         raise ValueError(f"Invalid timing from {side}")
     if peak is not None:
@@ -282,7 +287,8 @@ def application(case, cache, work, args):
         if args.backend == "cpu" and side == "steelix-wgpu":
             continue
         exe = folder / (("stock" if side == "cpu" else "adapter") + EXE)
-        proc, _ = run_child([exe, graph, side, work / side, "fixed", *photos], child_env(folder), work)
+        proc, _ = run_child([exe, graph, side, work / side, "fixed", *photos],
+                            child_env(folder, side, args.cpu_isa), work)
         if proc.returncode:
             raise RuntimeError(proc.stderr.decode("utf8", "replace")[-1200:])
         row = json.loads(proc.stdout.splitlines()[-1])
@@ -345,6 +351,11 @@ def complete(result, args):
             return False
         for side, values in data.items():
             check = result["checks"][side]
+            if side == "steelix-cpu" and (not check.get("cpu_isa") or
+                    args.cpu_isa == "avx2" and check["cpu_isa"] != "avx2" or
+                    any(values[k].get("cpu_isa") != check["cpu_isa"] for k in
+                        ("memory", "allocations", "heap") if k in values)):
+                return False
             trials = values["timing"]
             if not check["outputs"] or len(trials) != expected["trials"]:
                 return False
@@ -352,7 +363,7 @@ def complete(result, args):
                 webgpu_trace.validate(check, side)
             for trial in trials:
                 if not valid_timing(trial, expected["runs"]) or any(
-                        trial.get(k) != check.get(k) for k in ("device", "execution_batch", "ort_build")):
+                        trial.get(k) != check.get(k) for k in ("device", "execution_batch", "ort_build", "cpu_isa")):
                     return False
             if values["summary"] != summarize(trials, case["batch"]):
                 return False
@@ -387,7 +398,7 @@ def measure(case, work, args, index, verify_only=False):
     def sample(side, mode, n, shader=None):
         count = (1 if mode == "timing" else 3) if shader else config["warmup"]
         data = run(case, side, mode, n, count, work, args, policies[side], shader=shader)
-        for field in ("device", "execution_batch", "ort_build"):
+        for field in ("device", "execution_batch", "ort_build", "cpu_isa"):
             if data.get(field) != report["checks"][side].get(field):
                 raise ValueError(f"{side}: {field} changed during measurement")
         return data

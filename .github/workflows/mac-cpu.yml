@@ -1,4 +1,4 @@
-name: Mac CPU
+name: CPU comparison
 
 on:
   push:
@@ -15,8 +15,8 @@ concurrency:
 
 jobs:
   compare:
-    runs-on: macos-15
-    timeout-minutes: 18
+    runs-on: ${{ startsWith(github.event.head_commit.message, 'Linux CPU') && 'ubuntu-24.04' || 'macos-15' }}
+    timeout-minutes: 35
     steps:
       - name: Build CPU workers
         run: |
@@ -30,6 +30,6 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          path: mac-cpu.json
+          path: cpu.json
           archive: false
           if-no-files-found: error

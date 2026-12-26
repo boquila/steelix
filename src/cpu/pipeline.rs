@@ -86,7 +86,7 @@ impl Schedule {
                 end += 1;
             }
             let worthwhile = convs >= 2;
-            #[cfg(target_arch = "x86_64")]
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
             let worthwhile = worthwhile
                 || kernels[start..end]
                     .iter()
@@ -138,9 +138,9 @@ impl Schedule {
                     Op::LayerNorm { .. } => {}
                     // A window stores tokens per head in m. Only an
                     // ordinary projection folds its samples into m.
-                    #[cfg(target_arch = "x86_64")]
+                    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
                     Op::MatMul { .. } if matches!(_kernel, Kernel::Window { .. }) => {}
-                    #[cfg(target_arch = "x86_64")]
+                    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
                     Op::MatMul { m, .. } => *m /= parts,
                     Op::Binary { shape, .. } => shape[0] = 1,
                     _ => unreachable!(),
@@ -221,7 +221,7 @@ fn independent(s: &Step, kernel: Kernel, slots: &[Slot], batch: usize) -> bool {
                 && constant(2)
                 && !constant(0) =>
         {
-            #[cfg(target_arch = "x86_64")]
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
             if matches!(kernel, Kernel::Joined) {
                 // The joined kernel has no partial eight-pixel tile.
                 let pixels = c.output[1] * c.output[2];
@@ -232,7 +232,7 @@ fn independent(s: &Step, kernel: Kernel, slots: &[Slot], batch: usize) -> bool {
                         .chain(3..s.src.len())
                         .all(|i| !constant(i) && size(i) == len(c.input) / pieces);
             }
-            #[cfg(target_arch = "x86_64")]
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
             let generic = generic || matches!(kernel, Kernel::ChannelsFirst | Kernel::Subpixel(_));
             generic
                 && size(0) == len(c.input)
@@ -240,7 +240,7 @@ fn independent(s: &Step, kernel: Kernel, slots: &[Slot], batch: usize) -> bool {
         }
         Op::MaxPool { input, output, .. } => {
             // Pool channel offsets are local to a pixel and independent of the batch.
-            #[cfg(target_arch = "x86_64")]
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
             let generic = generic || matches!(kernel, Kernel::Pool(_));
             generic
                 && !constant(0)
@@ -256,7 +256,7 @@ fn independent(s: &Step, kernel: Kernel, slots: &[Slot], batch: usize) -> bool {
                 && constant(1)
                 && len(*input) == size(0) =>
         {
-            #[cfg(target_arch = "x86_64")]
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
             if matches!(kernel, Kernel::Joined) {
                 return !constant(2) && size(2) == len(*output) && s.len == 2 * size(2);
             }
@@ -307,7 +307,7 @@ fn independent(s: &Step, kernel: Kernel, slots: &[Slot], batch: usize) -> bool {
                 && size(1) == *width
                 && size(2) == *width
         }
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         Op::MatMul { m, k, n } => {
             if let Kernel::Window { groups, heads } = kernel {
                 // The mask repeats once per group of windows. Starting that
