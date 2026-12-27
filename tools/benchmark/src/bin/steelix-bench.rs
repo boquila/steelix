@@ -40,7 +40,7 @@ fn main() -> Result<()> {
     };
     let builder = if input.len() > 1 || !matches!(input[0].values, Values::Float(_)) {
         builder.with_input_shapes(input.iter().map(|i| (i.name.as_str(), i.shape.clone())))
-    } else if unbatched {
+    } else if unbatched || input[0].shape.is_empty() {
         builder.with_input_shape(input[0].shape.clone())
     } else {
         builder

@@ -2,6 +2,15 @@
 
 import csv
 import json
+import os
+
+
+def runner_env():
+    env = os.environ.copy()
+    for key in ("SAVE_OUTPUTS", "ORT_SEQUENTIAL", "ORT_WEBGPU_API", "ORT_PROFILE_PATH",
+                "ORT_CPU_NO_OPT", "ORT_WEBGPU_DEFAULTS"):
+        env.pop(key, None)
+    return env
 
 
 def valid_timing(record, runs=None):

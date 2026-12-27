@@ -11,7 +11,7 @@ from pathlib import Path
 
 import heap_counts
 import webgpu_trace
-from benchmark_io import checked_outputs, valid_timing
+from benchmark_io import checked_outputs, runner_env, valid_timing
 from study import (
     GEMMA,
     GEMMA_DIR,
@@ -353,7 +353,7 @@ def launch(
     cache=CACHE, warmup=WARMUP, webgpu=None, profile=False, require_joint=True, control=False,
     shader_cache=None, webgpu_defaults=False, sequential=False,
 ):
-    env = os.environ.copy()
+    env = runner_env()
     if asan:
         env["PATH"] = str(asan.parent) + os.pathsep + env["PATH"]
         # The heap pass counts requests. Stack traces would dominate its cost.
@@ -364,9 +364,6 @@ def launch(
     shader_cache = shader_cache or cache / "shader-cache"
     shader_cache.mkdir(exist_ok=True, parents=True)
     env["__GL_SHADER_DISK_CACHE_PATH"] = str(shader_cache)
-    for key in ("SAVE_OUTPUTS", "ORT_SEQUENTIAL",
-                "ORT_WEBGPU_API", "ORT_PROFILE_PATH", "ORT_CPU_NO_OPT", "ORT_WEBGPU_DEFAULTS"):
-        env.pop(key, None)
     env["BENCH_WARMUP"] = str(1 if save else warmup)
     folder = cache / str(batch)
     if sequential and binary.name.startswith("ort-"):
@@ -406,8 +403,6 @@ def launch(
         info["profile"] = trace
     if "ORT_WEBGPU_DEFAULTS" in env:
         info["cpu_fallback_allowed"] = True
-    if binary.name.startswith("ort-"):
-        info["execution_batch"] = 1 if sequential else batch
     if binary.name.startswith("steelix-"):
         (n,) = [int(line.removeprefix("execution_batch=")) for line in result.stderr.splitlines() if line.startswith("execution_batch=")]
         if require_joint and n != batch:
@@ -536,8 +531,11 @@ def measure(model, args, binaries, windows=None):
 
     def run(model, binary, batch, *args, **kw):
         fixed = bool(spec and spec.get("fixed") and batch > 1)
-        return launch(model, binary, batch, *args, cache=cache,
-                      sequential=fixed, require_joint=not fixed, webgpu_defaults=True, **kw)
+        info, version = launch(model, binary, batch, *args, cache=cache,
+                               sequential=fixed, require_joint=not fixed, webgpu_defaults=True, **kw)
+        if binary.name.startswith("ort-"):
+            info["execution_batch"] = 1 if fixed else batch
+        return info, version
 
     host = host_identity(binaries["ort", "timing"].parent)
     api = "vulkan" if args.dawn_vulkan else None

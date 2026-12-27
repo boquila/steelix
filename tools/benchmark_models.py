@@ -11,7 +11,7 @@ from pathlib import Path
 
 import numpy as np
 import webgpu_trace
-from benchmark_io import checked_outputs, valid_timing
+from benchmark_io import checked_outputs, runner_env, valid_timing
 from study import (
     BACKENDS,
     BATCHES,
@@ -288,12 +288,11 @@ def run(args, backend, batch, runtimes, photos=None):
     host = host_identity(BIN)
     paired = len(runtimes) > 1
     repeats = REPEATS if paired and not photos else 1
-    env = dict(os.environ, BENCH_WARMUP=str(1 if photos else args.warmup))
+    env = runner_env()
+    env["BENCH_WARMUP"] = str(1 if photos else args.warmup)
     shader_cache = BIN.parent / "shader-cache"
     shader_cache.mkdir(exist_ok=True, parents=True)
     env["__GL_SHADER_DISK_CACHE_PATH"] = str(shader_cache)
-    for key in ("ORT_SEQUENTIAL", "SAVE_OUTPUTS", "ORT_WEBGPU_API", "ORT_PROFILE_PATH", "ORT_CPU_NO_OPT"):
-        env.pop(key, None)
     if getattr(args, "dawn_vulkan", None):
         env["ORT_WEBGPU_API"] = "vulkan"
         host["ort_webgpu"] = "Vulkan"
