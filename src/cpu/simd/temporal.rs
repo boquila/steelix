@@ -3,6 +3,43 @@
 use super::v;
 use rayon::prelude::*;
 
+vectorized! {
+    pub(in crate::cpu) fn snake_row([frequency, gain]: [f32; 2], x: &[f32], dst: &mut [f32]) {
+        use std::f32::consts::{FRAC_1_PI,PI};
+        assert_eq!(x.len(),dst.len());
+        let f = v::splat;
+        for (src,out) in x.chunks(16).zip(dst.chunks_mut(16)) {
+            let mask = ((1u32 << src.len())-1) as u16;
+            // SAFETY: the same mask covers exactly the two equal-length views.
+            unsafe {
+                let a = v::maskz_load(mask,src.as_ptr());
+                let phase = v::mul(a,f(frequency));
+                let peak = v::reduce_max(v::max(v::abs(phase),v::zero()));
+                if !peak.is_finite() || peak >= 8192. {
+                    for (&u,y) in src.iter().zip(out) {
+                        let s = (u*frequency).sin();
+                        *y = u + gain*(s*s);
+                    }
+                    continue;
+                }
+                // Squaring removes the sign. Subtract the nearest multiple
+                // of pi in two parts and expand sine on [-pi/2, pi/2].
+                let q = v::round(v::mul(phase,f(FRAC_1_PI)));
+                let r = v::fnmadd(q,f(PI),phase);
+                let r = v::fmadd(q,f((PI as f64 - std::f64::consts::PI) as f32),r);
+                let t = v::mul(r,r);
+                let mut p = f(1./6227020800.);
+                for c in [-1./39916800., 1./362880., -1./5040., 1./120., -1./6.] {
+                    p = v::fmadd(p,t,f(c));
+                }
+                let s = v::fmadd(v::mul(r,t),p,r);
+                let y = v::add(a,v::mul(f(gain),v::mul(s,s)));
+                v::mask_store(out.as_mut_ptr(), mask, y);
+            }
+        }
+    }
+}
+
 #[test]
 fn grouped_dilated_windows_and_masked_tails() {
     if !v::enabled() {

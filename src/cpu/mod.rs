@@ -177,4 +177,5 @@ row_kernels! {
     fn gather_rows(dims: [usize; 2], rows: &[(usize, usize)], x: &[f32], w: &[f32], dst: &mut [f32]);
     fn attention_rows(dims: [usize; 3], scale: f32, inputs: [&[f32]; 3], dst: &mut [f32]);
     fn convolve_rows(dims: [usize; 5], x: &[f32], w: &[f32], b: Option<&[f32]>, dst: &mut [f32]);
+    fn snake_row(params: [f32; 2], x: &[f32], dst: &mut [f32]);
 }

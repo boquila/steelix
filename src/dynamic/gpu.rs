@@ -21,7 +21,7 @@ const OPS: &[&str] = &[
     "Not", "Or", "Pad", "Pow", "Range", "Relu",
     "Reshape", "Shape", "Sigmoid", "Sin", "Slice", "Split",
     "Squeeze", "Sub", "Tile", "Transpose", "Trilu", "Unsqueeze",
-    "Where", "Loop", "Atan", "Exp", "Round", "Sqrt", "Tanh", "LSTM", "Conv", "ConvTranspose", "STFT", "Resize",
+    "Where", "Loop", "Atan", "Exp", "Round", "Sqrt", "Tanh", "LSTM", "Conv", "ConvTranspose", "STFT", "Resize", "Snake",
 ];
 
 fn attributes(step: &Step) -> Result<[u32; 19]> {
@@ -29,7 +29,7 @@ fn attributes(step: &Step) -> Result<[u32; 19]> {
     let get = |key: &str, default| attr(node, key, default) as u32;
     let mut a = [0; 19];
     let op = node.op.as_str();
-    if let Some((axis, epsilon)) = step.kernel.standardize {
+    if let Some(math::RowOp::Standardize(axis, epsilon)) = step.kernel.row {
         a[0] = axis as u32;
         a[5] = epsilon.to_bits();
         return Ok(a);
@@ -134,10 +134,10 @@ struct Command {
 }
 
 fn encode(code: &mut Vec<u32>, step: &Step, previous: u32) -> Result<Command> {
-    let op = if step.kernel.standardize.is_some() {
-        "LayerNormalization"
-    } else {
-        step.node.op.as_str()
+    let op = match step.kernel.row {
+        Some(math::RowOp::Standardize(..)) => "LayerNormalization",
+        Some(math::RowOp::Snake) => "Snake",
+        None => step.node.op.as_str(),
     };
     let id = OPS
         .iter()
@@ -151,7 +151,8 @@ fn encode(code: &mut Vec<u32>, step: &Step, previous: u32) -> Result<Command> {
             "TopK" => m == 2,
             "Unique" => m <= 4,
             "LSTM" => m <= 3,
-            "LayerNormalization" => m == 1 && (n >= 2 || step.kernel.standardize.is_some()),
+            "LayerNormalization" => m == 1 && (n >= 2 || step.kernel.row.is_some()),
+            "Snake" => m == 1 && step.kernel.row.is_some(),
             "Loop" | "Split" => true,
             _ => m == 1,
         },

@@ -780,6 +780,57 @@ fn standardize_strided_rows_on_wgpu() -> Result<()> {
     check_standardize(open_gpu)
 }
 
+fn check_periodic_activation(open: impl Fn(&[u8]) -> Result<Session>) -> Result<()> {
+    let mut x = (0..606)
+        .map(|i| (i - 303) as f32 * 0.03125)
+        .collect::<Vec<_>>();
+    x[305] = 10000.;
+    let f = [0.25, -2., 3.75];
+    for (dims, g) in [
+        (vec![3, 1], vec![2., 1., -0.5]),
+        (vec![101], x[..101].to_vec()),
+    ] {
+        let bytes = model(Graph {
+            inputs: vec![value("x", 1, &[2, 3, 101])],
+            outputs: vec![value("y", 1, &[2, 3, 101]), value("items", 1, &[-1])],
+            initializers: vec![
+                real("f", &[1, 3, 1], f.to_vec()),
+                real("g", &dims, g.clone()),
+                real("two", &[], vec![2.]),
+            ],
+            nodes: vec![
+                node("Mul", &["x", "f"], &["phase"]),
+                node("Sin", &["phase"], &["s"]),
+                node("Unique", &["x"], &["items"]),
+                node("Pow", &["s", "two"], &["square"]),
+                node("Mul", &["square", "g"], &["term"]),
+                node("Add", &["term", "x"], &["y"]),
+            ],
+        });
+        let mut session = open(&bytes)?;
+        let y = session.infer(&x)?;
+        for (i, &v) in y["y"].as_slice().iter().enumerate() {
+            let channel = i / 101 % 3;
+            let s = (x[i] * f[channel]).sin();
+            let gain = g[if g.len() == 3 { channel } else { i % 101 }];
+            assert!((v - (x[i] + gain * (s * s))).abs() < 5e-6);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn periodic_activation_broadcasts() -> Result<()> {
+    check_periodic_activation(Session::from_memory)
+}
+
+#[cfg(all(feature = "wgpu", not(target_family = "wasm")))]
+#[test]
+#[ignore = "requires a WGPU adapter"]
+fn periodic_activation_broadcasts_on_wgpu() -> Result<()> {
+    check_periodic_activation(open_gpu)
+}
+
 fn attention_graph(publish_scores: bool) -> Graph {
     let data = |len: usize| {
         (0..len)

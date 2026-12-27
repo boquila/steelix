@@ -266,6 +266,10 @@ fn prepare_ops(op: u32) {
             }
         }
         case OP_Expand: { t = ops_broadcast(a, ops_dims(b)); }
+        case OP_Snake: {
+            if a.kind != F32 || b.kind != F32 || c.kind != F32 { fail(); return; }
+            t = ops_broadcast(ops_broadcast(a,b),c);
+        }
         case OP_Where: {
             if a.kind != BOOL || b.kind != c.kind { fail(); return; }
             t = ops_broadcast(ops_broadcast(b, c), a);
@@ -575,6 +579,20 @@ fn eval_ops(op: u32, i: u32) {
         case OP_Cast: { ops_cast(a, t, i); }
         case OP_ConstantOfShape: { ops_fill(t, i, b); }
         case OP_Expand: { copy_elem(t, i, a, ops_index(a, t, i)); }
+        case OP_Snake: {
+            let c = arg(2u);
+            let x = read_f(a,ops_index(a,t,i));
+            var phase = x*read_f(b,ops_index(b,t,i));
+            // Some devices reduce large angles in FP32. Keep the low
+            // bits of the phase before evaluating the periodic square.
+            if abs(phase) > 3.0 && abs(phase) < 268435456.0 {
+                let pi = f64(3.141592653589793);
+                let a64 = f64(phase);
+                phase = f32(a64 - round(a64/pi)*pi);
+            }
+            let s = sin(phase);
+            put_f(t,i,x+read_f(c,ops_index(c,t,i))*(s*s));
+        }
         case OP_Concat, OP_Split: { ops_join(op == OP_Split, a, t, i); }
         case OP_Gather, OP_GatherElements: { ops_gather(op == OP_GatherElements, a, b, t, i); }
         case OP_Slice, OP_Pad: { ops_slice(op == OP_Pad, a, b, t, i); }

@@ -458,6 +458,43 @@ fn resize(node: &Node, x: &[&Value], scratch: &mut Scratch) -> Result<Value> {
     Ok(scratch.value(shape, dst))
 }
 
+fn snake(x: &[&Value], scratch: &mut Scratch) -> Result<Value> {
+    use rayon::prelude::*;
+    let shape = broadcast(x)?;
+    let (a, f, g) = (x[0].floats()?, x[1].floats()?, x[2].floats()?);
+    let mut out = scratch.buffer(size(&shape)?);
+    let activate = |v: f32, frequency: f32, gain: f32| {
+        let s = (v * frequency).sin();
+        v + gain * (s * s)
+    };
+    let width = shape.last().copied().unwrap_or(1);
+    let uniform = |v: &Value| v.len() == 1 || v.shape.ends_with(&[v.len(), 1]);
+    if shape == x[0].shape && width > 0 && uniform(x[1]) && uniform(x[2]) {
+        out.par_chunks_exact_mut(width)
+            .zip(a.par_chunks_exact(width))
+            .enumerate()
+            .with_min_len((4096 / width).max(1))
+            .for_each(|(i, (dst, row))| {
+                let (frequency, gain) = (f[i % f.len()], g[i % g.len()]);
+                #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+                if width >= 32 && crate::cpu::snake_row([frequency, gain], row, dst) {
+                    return;
+                }
+                for (to, &v) in dst.iter_mut().zip(row) {
+                    *to = activate(v, frequency, gain);
+                }
+            });
+    } else {
+        let dst = ndarray::ArrayViewMutD::from_shape(IxDyn(&shape), &mut out)?;
+        Zip::from(dst)
+            .and_broadcast(ArrayViewD::from_shape(IxDyn(&x[0].shape), a)?)
+            .and_broadcast(ArrayViewD::from_shape(IxDyn(&x[1].shape), f)?)
+            .and_broadcast(ArrayViewD::from_shape(IxDyn(&x[2].shape), g)?)
+            .for_each(|to, &v, &freq, &gain| *to = activate(v, freq, gain));
+    }
+    Ok(scratch.value(shape, out))
+}
+
 pub(super) fn eval(
     n: &Node,
     x: &[&Value],
@@ -468,8 +505,12 @@ pub(super) fn eval(
     if let Some(conv) = &kernel.conv {
         return Ok(smallvec![conv.run(x, scratch)?]);
     }
-    if let Some(norm) = kernel.standardize {
-        return Ok(smallvec![reduce::standardize(v, norm, scratch)?]);
+    if let Some(row) = kernel.row {
+        return Ok(smallvec![match row {
+            math::RowOp::Standardize(axis, epsilon) =>
+                reduce::standardize(v, (axis, epsilon), scratch)?,
+            math::RowOp::Snake => snake(x, scratch)?,
+        }]);
     }
     if let Some(rotation) = &kernel.rotary {
         return Ok(smallvec![rotation.run(x, scratch)?]);

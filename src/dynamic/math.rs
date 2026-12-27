@@ -1,14 +1,31 @@
 use super::*;
 use crate::backend::Op;
 
+#[derive(Clone, Copy)]
+pub(super) enum RowOp {
+    Standardize(i64, f32),
+    Snake,
+}
+
 #[derive(Default)]
 pub(super) struct Kernel {
     pub(super) conv: Option<Box<conv::Plan>>,
-    pub(super) standardize: Option<(i64, f32)>,
+    pub(super) row: Option<RowOp>,
     gather: bool,
     attention: Option<f32>,
     pub(super) gelu: bool,
     pub(super) rotary: Option<rotary::Rotation>,
+}
+
+fn scalar(slots: &Slots, id: usize) -> Option<f32> {
+    let v = &slots.values[id];
+    if v.shape.is_empty()
+        && let Ok(&[x]) = v.floats()
+    {
+        Some(x)
+    } else {
+        None
+    }
 }
 
 // Follow private edges, not instruction order. Other branches can run
@@ -52,17 +69,43 @@ pub(super) fn fuse_rows(steps: &mut Vec<Step>, uses: &HashMap<usize, usize>, slo
             && let &[sum] = sqrt.inputs.as_slice()
             && let Some(add) = source(sum, "Add", 1)
             && let &[var, eps] = add.inputs.as_slice()
-            && slots.values[eps].shape.is_empty()
-            && let Ok(&[epsilon]) = slots.values[eps].floats()
+            && let Some(epsilon) = scalar(slots, eps)
             && let Some((square, d)) = mean(var)
             && d == axis
             && let Some(mul) = source(square, "Mul", 1)
             && mul.inputs == [centered, centered]
         {
             step.inputs = vec![x];
-            step.kernel.standardize = Some((axis, epsilon));
+            step.kernel.row = Some(RowOp::Standardize(axis, epsilon));
             for id in [avg, centered, square, var, sum, root] {
                 remove[id] = true;
+            }
+        }
+        // Snake activation: x + gain * sin(frequency * x)^2.
+        if step.node.op == "Add"
+            && let &[a, b] = step.inputs.as_slice()
+        {
+            for (x, residual) in [(a, b), (b, a)] {
+                if let Some(scale) = source(residual, "Mul", 1)
+                    && let &[p, q] = scale.inputs.as_slice()
+                    && let Some((square, gain, pow)) = [(p, q), (q, p)]
+                        .into_iter()
+                        .find_map(|(id, g)| Some((id, g, source(id, "Pow", 1)?)))
+                    && let &[sine, power] = pow.inputs.as_slice()
+                    && scalar(slots, power) == Some(2.)
+                    && let Some(sin) = source(sine, "Sin", 1)
+                    && let &[phase] = sin.inputs.as_slice()
+                    && let Some(mul) = source(phase, "Mul", 1)
+                    && let &[u, v] = mul.inputs.as_slice()
+                    && (u == x || v == x)
+                {
+                    step.inputs = vec![x, if u == x { v } else { u }, gain];
+                    step.kernel.row = Some(RowOp::Snake);
+                    for id in [phase, sine, square, residual] {
+                        remove[id] = true;
+                    }
+                    break;
+                }
             }
         }
     }
@@ -298,16 +341,6 @@ pub(super) fn fuse(steps: &mut Vec<Step>, uses: &HashMap<usize, usize>, slots: &
         }
         i += 1;
     }
-    let scalar = |id: usize| {
-        let v = &slots.values[id];
-        if v.shape.is_empty()
-            && let Ok(&[x]) = v.floats()
-        {
-            Some(x)
-        } else {
-            None
-        }
-    };
     let mut i = 0;
     while i + 5 <= steps.len() {
         let [div, erf, add, mul, half] = &steps[i..i + 5] else {
@@ -324,9 +357,9 @@ pub(super) fn fuse(steps: &mut Vec<Step>, uses: &HashMap<usize, usize>, slots: &
             && div.inputs.len() == 2
             && add.inputs.len() == 2
             && half.inputs.len() == 2
-            && scalar(div.inputs[1]) == Some(std::f32::consts::SQRT_2)
-            && scalar(add.inputs[1]) == Some(1.)
-            && scalar(half.inputs[1]) == Some(0.5)
+            && scalar(slots, div.inputs[1]) == Some(std::f32::consts::SQRT_2)
+            && scalar(slots, add.inputs[1]) == Some(1.)
+            && scalar(slots, half.inputs[1]) == Some(0.5)
             && erf.inputs == div.outputs
             && add.inputs[0] == erf.outputs[0]
             && mul.inputs == [div.inputs[0], add.outputs[0]]
