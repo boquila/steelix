@@ -7,7 +7,7 @@ from statistics import median
 from unittest.mock import patch
 
 from batch_scaling import hub_chart, suite_chart
-from performance_report import MODELS, STEM, missing_gpu, summarize, trial_row
+from performance_report import MODELS, STEM, summarize, trial_row
 
 
 class BatchScalingTests(unittest.TestCase):
@@ -36,7 +36,7 @@ class BatchScalingTests(unittest.TestCase):
             fig.axes, ["cpu"] * 3 + ["wgpu"] * 3, (2, 4, 8) * 2, strict=True
         ):
             self.assertEqual(ax.get_title(loc="left"), f"Batch {batch}")
-            missing = device == "wgpu" and batch in (2, 8)
+            missing = device == "wgpu" and batch == 8
             self.assertEqual(
                 [bar.get_width() for bar in ax.patches],
                 [batch] if missing else [batch, 1],
@@ -111,7 +111,7 @@ class BatchScalingTests(unittest.TestCase):
                             and t["runtime"] == runtime
                             and t["batch"] in (1, batch)
                         ]
-                        if not trials or any(missing_gpu(model, t) for t in trials):
+                        if {t["batch"] for t in trials} != {1, batch}:
                             continue
                         rates = [
                             median(

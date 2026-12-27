@@ -16,7 +16,6 @@ from performance_report import (
     STEM,
     backend_name,
     document,
-    missing_gpu,
     overview,
     percentile,
     plots,
@@ -75,8 +74,10 @@ class ReportTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "compute trace"):
             webgpu_trace.validate(row, "unexpected fallback")
         row["cpu_fallback_allowed"] = True
+        webgpu_trace.validate(row, "recorded WebGPU session")
+        row["cpu_ops"]["Shape"] = 2
         with self.assertRaisesRegex(ValueError, "compute trace"):
-            webgpu_trace.validate(row, "mixed providers")
+            webgpu_trace.validate(row, "inconsistent CPU count")
         row.update(cpu_ops={}, provider_nodes={"WebGpuExecutionProvider": 5})
         webgpu_trace.validate(row, "only WebGPU nodes")
 
@@ -551,16 +552,20 @@ class ReportTests(unittest.TestCase):
                     source = model["windows_webgpu"] if rt == "windows" else model
                     check, = (c for c in source["checks"] if c["backend"] == "wgpu"
                               and c["batch"] == batch and c["runtime"] == ("ort" if rt == "windows" else rt))
-                    self.assertEqual("samples_per_second" not in pair[rt], missing_gpu(model, check))
+                    self.assertEqual("samples_per_second" not in pair[rt], "error" in check)
                 if all("samples_per_second" not in row for rt, row in pair.items() if rt != "steelix"):
                     self.assertIsNone(latency_plot.best_ort_rate(pair))
 
-    def test_gpu_filter_uses_placement_for_every_pass(self):
-        model = next(m for m in self.raw["models"] if m["model"] == "embeddinggemma-300m")
-        for row in model["checks"] + model["trials"]:
-            if row["backend"] == "wgpu":
-                strict = {k: v for k, v in row.items() if k != "cpu_fallback_allowed"}
-                self.assertTrue(missing_gpu(model, strict))
+    def test_measured_webgpu_sessions_include_host_operations(self):
+        for model in self.raw["models"]:
+            groups = summarize(model, list(map(trial_row, model["trials"])))
+            for device, batch, pair in groups:
+                if device != "GPU":
+                    continue
+                for route, series in (("ort", model), ("windows", model["windows_webgpu"])):
+                    if any(c.get("cpu_ops") and c["batch"] == batch for c in series["checks"]):
+                        self.assertGreater(pair[route]["samples_per_second"], 0)
+                        self.assertGreater(pair["steelix"]["samples_per_second"], 0)
 
     def test_reference_matrix(self):
         expected = {
@@ -915,7 +920,7 @@ class ReportTests(unittest.TestCase):
                             if t["mode"] == "timing"
                             and t["backend"] == backend
                             and t["batch"] == batch
-                            and t["runtime"] == rt and not missing_gpu(model, t)
+                            and t["runtime"] == rt
                         ]
                         if not values:
                             continue
@@ -925,7 +930,7 @@ class ReportTests(unittest.TestCase):
                         values = [
                             batch * len(t["latency_ns"]) * 1e9 / t["elapsed_ns"]
                             for t in model["windows_webgpu"]["trials"]
-                            if t["mode"] == "timing" and t["batch"] == batch and not missing_gpu(model, t)
+                            if t["mode"] == "timing" and t["batch"] == batch
                         ]
                         if values:
                             labels.append(f"{min(values):.1f}–{max(values):.1f}")
@@ -1098,9 +1103,7 @@ class ReportTests(unittest.TestCase):
             self.assertEqual(json.loads((out / f"{STEM}.json").read_bytes()), self.raw)
             with (out / f"{STEM}.csv").open(encoding="utf-8") as file:
                 rows = list(csv.DictReader(file))
-            models = {m["model"]: m for m in self.raw["models"]}
-            visible = [t for t in self.trials if not missing_gpu(models[t["model"]], t)]
-            for row, trial in zip(rows, visible, strict=True):
+            for row, trial in zip(rows, self.trials, strict=True):
                 self.assertEqual(
                     {k: v for k, v in row.items() if v},
                     {k: str(v) for k, v in trial_row(trial).items() if v is not None},

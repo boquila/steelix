@@ -345,7 +345,7 @@ def profile_rows(results, records):
 
 
 def latency(row):
-    if not row or webgpu_trace.unavailable(row):
+    if not row or webgpu_trace.missing(row):
         return None
     return statistics.median(trial_times(row)) / 1e6
 
@@ -356,7 +356,7 @@ def trial_times(row):
 
 def clear_lead(a, b):
     """Report a practical margin only when every matched trial agrees."""
-    if not a or not b or webgpu_trace.unavailable(a) or webgpu_trace.unavailable(b):
+    if not a or not b or webgpu_trace.missing(a) or webgpu_trace.missing(b):
         return False
     x, y = trial_times(a), trial_times(b)
     return (
@@ -452,7 +452,7 @@ def tested(row, runtime):
     batches = (1,) if row.get("profile") else BATCHES
     return tuple(
         dev for dev in BACKENDS
-        if all(not webgpu_trace.unavailable(row.get(f"{runtime}-{dev}-{b}", {})) for b in batches)
+        if all(not webgpu_trace.missing(row.get(f"{runtime}-{dev}-{b}", {})) for b in batches)
     )
 
 
@@ -619,9 +619,11 @@ def chart(records, batch, path):
             label(x + 32, y, factor, weight="bold")
     caption = "Raw mismatch   * Steelix   ° ORT.    ~ Small or variable lead."
     if missing:
-        caption += "    — No result on this device alone."
+        caption += "    — No measurement."
     if portable:
-        caption += "    § Portable Vulkan."
+        caption += "    § Vulkan without command replay."
+    if any(row[f"ort-wgpu-{batch}"].get("cpu_fallback_allowed") for row in records.values()):
+        caption += "    WebGPU may use CPU operations."
     if batch > 1:
         caption += f"    † {batch} calls using one loaded session."
     label(0, len(records) + 0.45, caption, 8.5, muted, align="left")
@@ -729,7 +731,7 @@ def render(records, directory, profiles_file=None):
             for device in BACKENDS
             for batch in BATCHES[1:]
             if item.get(f"ort-{device}-{batch}", {}).get("native_error")
-            and not webgpu_trace.unavailable(item[f"ort-{device}-{batch}"])
+            and not webgpu_trace.missing(item[f"ort-{device}-{batch}"])
         }
     )
     joint = all(
@@ -771,7 +773,7 @@ def render(records, directory, profiles_file=None):
     exceptions = "\n".join(filter(None, [" ".join(caveats), profiles.notes(results)]))
     summary = f"""# BoquilaHub · {total} ONNX models
 
-**Steelix won {wins}/{compared} median latency comparisons** on CPU and {graphics} (Steelix WGPU vs ONNX Runtime WebGPU).{gaps} Wins require ≥1.10× speedup, a lead every trial and passing output checks.
+**Steelix won {wins}/{compared} median latency comparisons** on CPU and {graphics} (Steelix WGPU vs ONNX Runtime WebGPU).{gaps} Timings include any CPU operations used by WebGPU. Wins require ≥1.10× speedup, a lead every trial and passing output checks.
 
 {exceptions}
 
@@ -797,7 +799,7 @@ def render(records, directory, profiles_file=None):
 | Speedup | ONNX Runtime ÷ Steelix time, median of trial medians |
 | Checks | Steelix on both backends, ONNX Runtime on the tested backend. Exact names, shapes, integers and masks. Float tolerance `0.0001 × (1 + abs(reference))`. |
 | Reference | ONNX Runtime CPU per input (Python {host["reference"]} for batches). The species sample also appeared in training. |
-| — | No result on the selected device alone. |
+| — | No measurement. |
 
 [Inputs](../tools/study.json) · [Reproduce](../tools/ultralytics/README.md#boquilahub) · Redraw with `python tools/study_report.py --render`.
 

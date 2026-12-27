@@ -281,6 +281,10 @@ def paired(results, models, path, *, throughput, study=None, aggregate=False):
         ax.set_ylim(pos - 0.5, -0.5)
     if windows:
         note += "   ·   D3D12 = Direct3D 12 (Windows package)"
+        if any(c.get("cpu_ops") for data, _ in results for c in data.get("checks", [])):
+            note += "   ·   WebGPU ran some operations on CPU."
+    if study == "Case studies":
+        note += "   ·   BoquilaHub WebGPU may use CPU operations."
     if any("samples_per_second" not in row for _, groups in results
            for _, _, pair in groups for row in pair.values()):
         note += "   ·   — GPU-only result unavailable"
