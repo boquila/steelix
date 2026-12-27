@@ -60,6 +60,11 @@ pub(super) fn body(op: &Op, count: &mut usize) -> String {
                 Map::Log => "log(x)",
                 Map::Sqrt => "sqrt(x)",
                 Map::Tanh => "tanh(x)",
+                Map::ClassIndex(k) => {
+                    return format!(
+                        "let x=a[i];dst[i]=select(-1.0,x,x>=0.0 && x<{k}.0 && x==trunc(x));"
+                    );
+                }
                 Map::Reciprocal => "1.0/x",
                 Map::Ceil => "ceil(x)",
                 Map::Floor => "floor(x)",

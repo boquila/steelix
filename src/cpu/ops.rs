@@ -100,6 +100,13 @@ pub(super) fn execute<'a>(op: &Op, x: &[f32], src: &dyn Fn(usize) -> &'a [f32], 
                         Map::Log => v.ln(),
                         Map::Sqrt => v.sqrt(),
                         Map::Tanh => v.tanh(),
+                        Map::ClassIndex(k) => {
+                            if v >= 0. && v < k as f32 && v == v.trunc() {
+                                v
+                            } else {
+                                -1.
+                            }
+                        }
                         Map::Reciprocal => v.recip(),
                         Map::Floor => v.floor(),
                         Map::Ceil => v.ceil(),

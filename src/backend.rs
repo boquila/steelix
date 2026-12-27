@@ -158,6 +158,8 @@ pub enum Map {
     Sqrt,
     Reciprocal,
     Tanh,
+    /// An exact class index or the negative padding marker for Remap.
+    ClassIndex(u32),
     Floor,
     Ceil,
     Trunc,

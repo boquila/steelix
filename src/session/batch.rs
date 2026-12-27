@@ -38,7 +38,7 @@ pub(crate) fn independent(plan: &mut Plan, batch: usize) -> Result<()> {
         ensure!(
             x != 0
                 || matches!(step.op, Op::Binary { .. } | Op::Where { .. })
-                || (!shared && matches!(step.op, Op::Gather { .. })),
+                || (!shared && matches!(step.op, Op::Gather { .. } | Op::Remap { .. })),
             "constant input"
         );
         match &mut step.op {
@@ -132,6 +132,9 @@ pub(crate) fn independent(plan: &mut Plan, batch: usize) -> Result<()> {
                     };
                 }
             }
+            // A fixed table is shared across the full list of sample indices.
+            Op::Remap { inner }
+                if x == 0 && !shared && stride(step.src[1]) == step.len / *inner => {}
             // A static tile map repeats unchanged in every sample. Negative
             // indices denote padding and must keep the original zero fill.
             Op::Remap { inner }
