@@ -9,8 +9,7 @@ pub(super) struct Kernel {
     pub(super) rotary: Option<rotary::Rotation>,
 }
 
-pub(super) fn prepare(n: &mut Node, ids: &mut [usize], slots: &mut Slots) -> Result<Kernel> {
-    let kernel = Kernel::default();
+pub(super) fn prepare(n: &Node, ids: &mut [usize], slots: &mut Slots) -> Result<()> {
     if matches!(n.op.as_str(), "Gemm" | "MatMul") {
         ensure!(
             ids.len() == 2 || (n.op == "Gemm" && ids.len() == 3),
@@ -45,20 +44,43 @@ pub(super) fn prepare(n: &mut Node, ids: &mut [usize], slots: &mut Slots) -> Res
             }
         }
     }
-    Ok(kernel)
+    Ok(())
 }
 
-pub(super) fn column(v: &Value, n: usize) -> bool {
-    v.shape.as_slice() == [n] || v.shape.as_slice() == [1, n]
+// Gemm broadcasts C to [m, n]. A fused gather may be working on a row tile.
+pub(super) fn add_bias(
+    bias: Option<&Value>,
+    out: &mut [f32],
+    [m, n]: [usize; 2],
+    first: usize,
+) -> Result<()> {
+    let Some(b) = bias else { return Ok(()) };
+    let (rows, cols) = match *b.shape {
+        [] => (1, 1),
+        [cols] => (1, cols),
+        [rows, cols] => (rows, cols),
+        _ => bail!("expected a scalar, vector or matrix bias"),
+    };
+    ensure!(
+        (rows == 1 || rows == m) && (cols == 1 || cols == n),
+        "incompatible Gemm bias"
+    );
+    let data = b.floats()?;
+    for (i, row) in out.chunks_exact_mut(n.max(1)).enumerate() {
+        let start = if rows == 1 { 0 } else { (first + i) * cols };
+        if cols == 1 {
+            row.iter_mut().for_each(|v| *v += data[start]);
+        } else {
+            for (v, &offset) in row.iter_mut().zip(&data[start..]) {
+                *v += offset;
+            }
+        }
+    }
+    Ok(())
 }
 
 impl Kernel {
-    pub(super) fn run(
-        &mut self,
-        node: &Node,
-        x: &[&Value],
-        scratch: &mut Scratch,
-    ) -> Result<Value> {
+    pub(super) fn run(&self, node: &Node, x: &[&Value], scratch: &mut Scratch) -> Result<Value> {
         if self.gather {
             if x[0].shape.len() == 2 && x[1].shape.len() == 2 {
                 return gather::product(x[0], x[1], x[2], x.get(3).copied(), scratch);
@@ -73,7 +95,7 @@ impl Kernel {
             rows.shape = smallvec![rows.shape[0], size(&rows.shape[1..])?];
             let mut args = vec![&rows];
             args.extend_from_slice(&x[2..]);
-            return self.matmul(node, &args, scratch);
+            return Self::matmul(node, &args, scratch);
         }
         if let Some(scale) = self.attention {
             let [q, kt, v] = x else {
@@ -86,8 +108,7 @@ impl Kernel {
                 || q.shape.last() == Some(&0)
                 || v.shape.last() == Some(&0)
             {
-                let mut kernel = Kernel::default();
-                let mut scores = kernel.matmul(node, &[q, kt], scratch)?;
+                let mut scores = Self::matmul(node, &[q, kt], scratch)?;
                 let width = *scores.shape.last().context("missing softmax axis")?;
                 ensure!(width > 0, "invalid softmax axis");
                 let Data::F(data) = &mut scores.data else {
@@ -106,7 +127,7 @@ impl Kernel {
                     &mut probs,
                 );
                 let weights = Value::new(scores.shape, probs);
-                return kernel.matmul(node, &[&weights, v], scratch);
+                return Self::matmul(node, &[&weights, v], scratch);
             }
             ensure!(
                 q.shape[..rank - 2] == kt.shape[..rank - 2]
@@ -138,9 +159,9 @@ impl Kernel {
             )?;
             return Ok(scratch.value(shape, out));
         }
-        self.matmul(node, x, scratch)
+        Self::matmul(node, x, scratch)
     }
-    fn matmul(&mut self, node: &Node, x: &[&Value], scratch: &mut Scratch) -> Result<Value> {
+    fn matmul(node: &Node, x: &[&Value], scratch: &mut Scratch) -> Result<Value> {
         let (a, b) = (x[0], x[1]);
         let (u, v) = (a.floats()?, b.floats()?);
         ensure!(
@@ -178,17 +199,7 @@ impl Kernel {
                 &mut out,
             );
         }
-        if let Some(bias) = x.get(2) {
-            ensure!(column(bias, n), "expected Gemm column bias");
-            let bias = bias.floats()?;
-            if n > 0 {
-                for row in out.chunks_exact_mut(n) {
-                    for (v, b) in row.iter_mut().zip(bias) {
-                        *v += b;
-                    }
-                }
-            }
-        }
+        add_bias(x.get(2).copied(), &mut out, [m, n], 0)?;
         Ok(scratch.value(shape, out))
     }
 }

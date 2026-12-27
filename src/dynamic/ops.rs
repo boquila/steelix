@@ -285,12 +285,6 @@ fn view(n: &Node, x: &[&Value]) -> Result<Value> {
     );
     Ok(Value::new(shape, v.data.clone()))
 }
-fn float_attr(n: &Node, key: &str, default: f32) -> f32 {
-    n.attrs
-        .iter()
-        .find(|a| a.name == key)
-        .map_or(default, |a| a.f)
-}
 fn mapped(n: &Node, x: &[&Value], scratch: &mut Scratch) -> Result<Value> {
     let v = x[0];
     let a = v.floats()?;
@@ -330,7 +324,7 @@ fn mapped(n: &Node, x: &[&Value], scratch: &mut Scratch) -> Result<Value> {
                 let mut dst = ndarray::ArrayViewMutD::from_shape(IxDyn(&v.shape), &mut out)?;
                 let scale = ArrayViewD::from_shape(IxDyn(&x[1].shape), x[1].floats()?)?;
                 dst *= &scale;
-                if let Some(b) = x.get(2).filter(|b| !matches!(b.data, Data::Missing)) {
+                if let Some(b) = optional(x, 2) {
                     dst += &ArrayViewD::from_shape(IxDyn(&b.shape), b.floats()?)?;
                 }
                 return Ok(scratch.value(v.shape.clone(), out));
@@ -394,7 +388,7 @@ fn mapped(n: &Node, x: &[&Value], scratch: &mut Scratch) -> Result<Value> {
 pub(super) fn eval(
     n: &Node,
     x: &[&Value],
-    kernel: &mut math::Kernel,
+    kernel: &math::Kernel,
     scratch: &mut Scratch,
 ) -> Result<Results> {
     let v = x[0];
@@ -409,11 +403,15 @@ pub(super) fn eval(
     }
     Ok(smallvec![match n.op.as_str() {
         "Shape" => {
-            ensure!(n.attrs.is_empty(), "unsupported Shape bounds");
+            let rank = v.shape.len() as i64;
+            let bound = |i: i64| (if i < 0 { rank + i } else { i }).clamp(0, rank) as usize;
+            let start = bound(attr(n, "start", 0));
+            let end = bound(attr(n, "end", rank)).max(start);
+            let dims = &v.shape[start..end];
             output(
                 scratch,
-                smallvec![v.shape.len()],
-                v.shape.iter().map(|&d| d as i64),
+                smallvec![dims.len()],
+                dims.iter().map(|&d| d as i64),
             )
         }
         "ConstantOfShape" => {
@@ -443,20 +441,14 @@ pub(super) fn eval(
         | "LessOrEqual" | "GreaterOrEqual" | "Equal" | "And" | "Or" => pair(n, x, scratch)?,
         "Where" => select(x, scratch)?,
         "Clip" if matches!(v.data, Data::F(_)) => {
-            let bound = |i: usize, default| -> Result<f32> {
-                match x.get(i).copied() {
-                    None
-                    | Some(Value {
-                        data: Data::Missing,
-                        ..
-                    }) => Ok(default),
-                    Some(v) => {
-                        let &[f] = v.floats()? else {
-                            bail!("expected scalar bound")
-                        };
-                        Ok(f)
-                    }
-                }
+            let bound = |i, default| -> Result<f32> {
+                let Some(v) = optional(x, i) else {
+                    return Ok(default);
+                };
+                let &[f] = v.floats()? else {
+                    bail!("expected scalar bound")
+                };
+                Ok(f)
             };
             let (lo, hi) = (bound(1, f32::NEG_INFINITY)?, bound(2, f32::INFINITY)?);
             output(
@@ -466,16 +458,7 @@ pub(super) fn eval(
             )
         }
         "Clip" => {
-            let bound = |i: usize, default| -> Result<i64> {
-                match x.get(i).copied() {
-                    None
-                    | Some(Value {
-                        data: Data::Missing,
-                        ..
-                    }) => Ok(default),
-                    Some(v) => v.int(),
-                }
-            };
+            let bound = |i, default| optional(x, i).map_or(Ok(default), Value::int);
             let (lo, hi) = (bound(1, i64::MIN)?, bound(2, i64::MAX)?);
             output(
                 scratch,

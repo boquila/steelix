@@ -9,7 +9,7 @@ pub(super) fn eval(node: &Node, x: &[&Value], scratch: &mut Scratch) -> Result<V
         "ArgMax" => smallvec![axis(attr(node, "axis", 0), rank)?],
         "CumSum" => smallvec![axis(x.get(1).context("missing CumSum axis")?.int()?, rank)?],
         _ => {
-            let raw = if let Some(a) = x.get(1).filter(|a| !matches!(a.data, Data::Missing)) {
+            let raw = if let Some(a) = optional(x, 1) {
                 a.ints()?
             } else {
                 node.attrs

@@ -29,24 +29,13 @@ pub(super) fn product(
             && size(&weights.shape)? == w.len(),
         "invalid indexed matrix dimensions"
     );
-    ensure!(
-        bias.is_none_or(|b| math::column(b, k)),
-        "expected Gemm column bias"
-    );
-    let bias = bias.map(Value::floats).transpose()?;
     let shape = Shape::from_slice(&[m, k]);
     let mut out = scratch.buffer::<f32>(size(&shape)?);
     if out.is_empty() || depth == 0 {
         for &idx in ids {
             axis(idx, n)?;
         }
-        if let Some(b) = bias
-            && k > 0
-        {
-            for row in out.chunks_exact_mut(k) {
-                row.copy_from_slice(b);
-            }
-        }
+        math::add_bias(bias, &mut out, [m, k], 0)?;
         return Ok(scratch.value(shape, out));
     }
 
@@ -81,14 +70,7 @@ pub(super) fn product(
                     accumulate([c, k], &active[..count], x, panel, dst);
                 }
             }
-            if let Some(b) = bias {
-                for row in dst.chunks_exact_mut(k) {
-                    for (v, &offset) in row.iter_mut().zip(b) {
-                        *v += offset;
-                    }
-                }
-            }
-            Ok(())
+            math::add_bias(bias, dst, [m, k], tile * TILE)
         })?;
     scratch.recycle(skip);
     Ok(scratch.value(shape, out))
@@ -158,6 +140,19 @@ mod tests {
                 assert_eq!(v, expected + b[i % k]);
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn row_bias_spans_multiple_tiles() -> Result<()> {
+        let bias: Vec<_> = (0..259).map(|i| i as f32).collect();
+        let y = run(
+            &Value::new(vec![1, 1], vec![1f32]),
+            &Value::new(vec![259, 1], vec![0i64; 259]),
+            &Value::new(vec![1, 2], vec![2f32, 3.]),
+            Some(&Value::new(vec![259, 1], bias)),
+        )?;
+        assert_eq!(&y.floats()?[516..], [260., 261.]);
         Ok(())
     }
 

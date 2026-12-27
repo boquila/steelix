@@ -98,7 +98,9 @@ fn store_row(y: Tensor, bias: Tensor, n: u32, at: u32, x: u32, values: vec4f) {
             var value = values[j];
             if bias.kind != 0u {
                 var idx = x+j*16u;
-                if bias.len != n { idx = ops_index(bias,y,at+j*16u); }
+                if bias.len != n || (bias.rank == 2u && bias.dims[0] != 1u) {
+                    idx = ops_index(bias,y,at+j*16u);
+                }
                 value += read_f(bias,idx);
             }
             put_f(y, at+j*16u, value);

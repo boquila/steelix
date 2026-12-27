@@ -146,6 +146,23 @@ fn attr(node: &Node, key: &str, default: i64) -> i64 {
         .find(|a| a.name == key)
         .map_or(default, |a| a.i)
 }
+fn float_attr(n: &Node, key: &str, default: f32) -> f32 {
+    n.attrs
+        .iter()
+        .find(|a| a.name == key)
+        .map_or(default, |a| a.f)
+}
+fn reduction(node: &Node) -> &[u8] {
+    node.attrs
+        .iter()
+        .find(|a| a.name == "reduction")
+        .map_or(b"none", |a| a.s.as_slice())
+}
+fn optional<'a>(x: &[&'a Value], i: usize) -> Option<&'a Value> {
+    x.get(i)
+        .copied()
+        .filter(|v| !matches!(v.data, Data::Missing))
+}
 fn axis(i: i64, rank: usize) -> Result<usize> {
     let a = usize::try_from(if i < 0 { rank as i64 + i } else { i })?;
     ensure!(a < rank, "axis {i} outside rank {rank}");
@@ -221,8 +238,15 @@ impl Slots {
             names.insert(input.name, id);
         }
         for t in graph.initializers {
-            let t = t.into_tensor();
-            names.insert(t.name.clone(), self.add(Some(Value::constant(t)?)));
+            let mut t = t.into_tensor();
+            // A graph input with an initializer accepts an explicit override.
+            if names.get(&t.name).is_some_and(|id| inputs.contains(id)) {
+                continue;
+            }
+            names.insert(
+                std::mem::take(&mut t.name),
+                self.add(Some(Value::constant(t)?)),
+            );
         }
         for mut node in graph.nodes {
             ensure!(
@@ -249,12 +273,14 @@ impl Slots {
                 continue;
             }
             ensure!(!node.input.is_empty(), "missing input for {}", node.op);
+            // After resolving names, only the original arities are needed.
             let mut ids = node
                 .input
-                .iter()
+                .iter_mut()
+                .map(std::mem::take)
                 .map(|key| {
                     names
-                        .get(key)
+                        .get(&key)
                         .copied()
                         .with_context(|| format!("unknown input {key}"))
                 })
@@ -277,20 +303,28 @@ impl Slots {
                     .find(|a| a.name == "body")
                     .and_then(|a| a.g.take())
                     .context("missing loop body")?;
+                let n = ids.len();
+                ensure!(
+                    n >= 2
+                        && n == body.inputs.len()
+                        && node.output.len() + 2 == n
+                        && body.outputs.len() == n - 1,
+                    "expected bounded loop without scan outputs"
+                );
                 Some(self.program(body, names.clone(), cpu)?)
             } else {
                 None
             };
-            let kernel = math::prepare(&mut node, &mut ids, self)?;
+            math::prepare(&node, &mut ids, self)?;
 
             let outputs = node
                 .output
-                .iter()
+                .iter_mut()
                 .map(|name| {
                     let id = self.add(None);
 
                     if !name.is_empty() {
-                        names.insert(name.clone(), id);
+                        names.insert(std::mem::take(name), id);
                     }
                     id
                 })
@@ -301,7 +335,7 @@ impl Slots {
                 outputs,
                 body,
                 release: vec![],
-                kernel,
+                kernel: math::Kernel::default(),
             });
         }
         let outputs = graph
@@ -368,7 +402,7 @@ impl Program {
                 body.iterate(slots, &step.inputs)
             } else {
                 let args: SmallVec<[_; 32]> = step.inputs.iter().map(|&id| &slots[id]).collect();
-                ops::eval(&step.node, &args, &mut step.kernel, &mut self.scratch)
+                ops::eval(&step.node, &args, &step.kernel, &mut self.scratch)
             }
             .with_context(|| format!("{} {}", step.node.op, step.node.name))?;
             ensure!(
@@ -388,10 +422,6 @@ impl Program {
     }
 
     fn iterate(&mut self, slots: &mut [Value], ids: &[usize]) -> Result<Results> {
-        ensure!(
-            ids.len() >= 2 && self.inputs.len() == ids.len() && self.outputs.len() == ids.len() - 1,
-            "expected bounded loop without scan outputs"
-        );
         let count = slots[ids[0]].int()?;
         // A missing condition makes this a counted loop. The body still
         // receives the condition but its result cannot end the loop early.

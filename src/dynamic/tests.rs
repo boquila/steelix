@@ -314,6 +314,64 @@ fn nested_loops_keep_outer_values_and_return_constants_across_calls() -> Result<
     Ok(())
 }
 
+fn check_gemm_bias(open: impl Fn(&[u8]) -> Result<Session>) -> Result<()> {
+    let mut shape = node("Shape", &["nz"], &["count"]);
+    for (name, i) in [("start", -1), ("end", i64::MAX)] {
+        shape.attrs.push(Attr {
+            name: name.into(),
+            i,
+            ..Default::default()
+        });
+    }
+    let bytes = model(Graph {
+        inputs: vec![value("x", 1, &[2, 2])],
+        outputs: vec![
+            value("rows", 1, &[2, 2]),
+            value("cols", 1, &[2, 2]),
+            value("count", 7, &[1]),
+        ],
+        initializers: vec![
+            real("x", &[2, 2], vec![0.; 4]),
+            real("w", &[2, 2], vec![0.; 4]),
+            real("column", &[2, 1], vec![3., 7.]),
+            real("row", &[1, 2], vec![3., 7.]),
+        ],
+        nodes: vec![
+            node("Gemm", &["x", "w", "column"], &["rows"]),
+            node("Gemm", &["x", "w", "row"], &["cols"]),
+            node("NonZero", &["x"], &["nz"]),
+            shape,
+        ],
+    });
+    let mut session = open(&bytes)?;
+    let y = session.infer(&[1.; 4])?;
+    assert_eq!(y["rows"].as_slice(), [3., 3., 7., 7.]);
+    assert_eq!(y["cols"].as_slice(), [3., 7., 3., 7.]);
+    // Explicit feeds override the initializer of the same name.
+    assert_eq!(y["count"].as_slice(), [4.]);
+    assert_eq!(session.infer(&[0., 0., 1., 0.])?["count"].as_slice(), [1.]);
+    Ok(())
+}
+
+#[test]
+fn gemm_bias_uses_shape_on_square_outputs() -> Result<()> {
+    check_gemm_bias(Session::from_memory)
+}
+
+#[cfg(all(feature = "wgpu", not(target_family = "wasm")))]
+fn open_gpu(bytes: &[u8]) -> Result<Session> {
+    Session::builder()
+        .with_backend(crate::gpu::Wgpu)
+        .commit_from_memory(bytes)
+}
+
+#[cfg(all(feature = "wgpu", not(target_family = "wasm")))]
+#[test]
+#[ignore = "requires a WGPU adapter"]
+fn gemm_bias_on_wgpu() -> Result<()> {
+    check_gemm_bias(open_gpu)
+}
+
 #[test]
 fn bounded_loop_reads_captured_values_and_honors_early_exit() -> Result<()> {
     check_loop(Session::from_memory)
@@ -323,11 +381,7 @@ fn bounded_loop_reads_captured_values_and_honors_early_exit() -> Result<()> {
 #[test]
 #[ignore = "requires a WGPU adapter"]
 fn bounded_loop_on_wgpu() -> Result<()> {
-    check_loop(|bytes| {
-        Session::builder()
-            .with_backend(crate::gpu::Wgpu)
-            .commit_from_memory(bytes)
-    })
+    check_loop(open_gpu)
 }
 
 fn check_loop(open: impl Fn(&[u8]) -> Result<Session>) -> Result<()> {
@@ -499,9 +553,7 @@ fn changing_projection_rows_match_cpu_on_wgpu() -> Result<()> {
             ],
         });
         let mut cpu = Session::from_memory(&bytes)?;
-        let mut gpu = Session::builder()
-            .with_backend(crate::gpu::Wgpu)
-            .commit_from_memory(&bytes)?;
+        let mut gpu = open_gpu(&bytes)?;
         for rows in [1152, 1, 1024, 1152] {
             if rows == 1 {
                 // A failed gather must not contaminate the next dispatch.

@@ -88,12 +88,6 @@ fn fuse_rows(steps: &mut Vec<Step>, uses: &HashMap<usize, usize>, slots: &Slots)
     }
 }
 
-fn optional<'a>(x: &[&'a Value], i: usize) -> Option<&'a Value> {
-    x.get(i)
-        .copied()
-        .filter(|v| !matches!(v.data, Data::Missing))
-}
-
 pub(super) fn eval(node: &Node, x: &[&Value]) -> Result<Results> {
     with_scratch(node, x, &mut Scratch::default())
 }
@@ -279,13 +273,6 @@ fn expand_shape(s: &[usize], dims: &[i64]) -> Result<Shape> {
         }
     }
     Ok(target)
-}
-
-fn reduction(node: &Node) -> &[u8] {
-    node.attrs
-        .iter()
-        .find(|a| a.name == "reduction")
-        .map_or(b"none", |a| a.s.as_slice())
 }
 
 fn compare<T: PartialOrd>(a: T, b: T) -> Ordering {

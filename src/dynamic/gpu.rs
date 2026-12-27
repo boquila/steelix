@@ -26,13 +26,6 @@ const OPS: &[&str] = &[
 
 fn attributes(node: &Node) -> Result<[u32; 19]> {
     let get = |key: &str, default| attr(node, key, default) as u32;
-    let float = |key: &str, default: f32| {
-        node.attrs
-            .iter()
-            .find(|a| a.name == key)
-            .map_or(default, |a| a.f)
-            .to_bits()
-    };
     let mut a = [0; 19];
     let op = node.op.as_str();
     ensure!(
@@ -54,22 +47,17 @@ fn attributes(node: &Node) -> Result<[u32; 19]> {
     );
     a[1] = get("keepdims", 1);
     a[2] = get("to", 0);
-    a[3] = match node
-        .attrs
-        .iter()
-        .find(|a| a.name == "reduction")
-        .map(|a| a.s.as_slice())
-    {
-        None | Some(b"none") => 0,
-        Some(b"min") => 1,
-        Some(b"max") => 2,
-        Some(b"add") => 3,
-        Some(b"mul") => 4,
+    a[3] = match reduction(node) {
+        b"none" => 0,
+        b"min" => 1,
+        b"max" => 2,
+        b"add" => 3,
+        b"mul" => 4,
         _ => bail!("unsupported scatter reduction"),
     };
     a[4] = get("largest", 1);
-    a[5] = float("epsilon", 1e-5);
-    a[6] = float("alpha", 0.01);
+    a[5] = float_attr(node, "epsilon", 1e-5).to_bits();
+    a[6] = float_attr(node, "alpha", 0.01).to_bits();
     for (i, key) in [
         "exclusive",
         "reverse",
@@ -88,8 +76,9 @@ fn attributes(node: &Node) -> Result<[u32; 19]> {
     if node.attrs.iter().any(|a| a.name == "axis") {
         a[7] |= 256;
     }
-    a[8] = get("start", 0);
-    a[9] = get("end", i32::MAX.into());
+    // Clamp Shape bounds before packing ONNX's signed 64-bit sentinels.
+    a[8] = attr(node, "start", 0).clamp(-8, 8) as u32;
+    a[9] = attr(node, "end", 8).clamp(-8, 8) as u32;
     if let Some(list) = node
         .attrs
         .iter()
@@ -147,10 +136,6 @@ fn encode(code: &mut Vec<u32>, step: &Step, previous: u32) -> Result<Command> {
         "Identity" | "Shape" | "Flatten" | "Reshape" | "Unsqueeze" | "Squeeze" => ("", 0..0),
         "Loop" => {
             let body = step.body.as_ref().context("missing loop body")?;
-            ensure!(
-                n >= 2 && n == body.inputs.len() && m + 2 == n && body.outputs.len() == n - 1,
-                "expected bounded loop without scan outputs"
-            );
             ensure!(!body.steps.is_empty(), "empty WGPU loop body");
             code.extend(ids(&body.inputs));
             code.extend(ids(&body.outputs));
@@ -258,14 +243,6 @@ pub(super) fn compile(
         label: None,
         source: w::ShaderSource::Wgsl(shader().into()),
     });
-    let buffer = |usage, size| {
-        device.create_buffer(&w::BufferDescriptor {
-            label: None,
-            usage,
-            size,
-            mapped_at_creation: false,
-        })
-    };
     let init = |words: &[u32]| {
         device.create_buffer_init(&w::util::BufferInitDescriptor {
             label: None,
@@ -282,7 +259,11 @@ pub(super) fn compile(
         bytes >= heap as u64 * 4 + 16,
         "graph exceeds WGPU storage limit"
     );
-    let arena = buffer(Usage::STORAGE | Usage::COPY_DST | Usage::COPY_SRC, bytes);
+    let arena = buffer(
+        &device,
+        Usage::STORAGE | Usage::COPY_DST | Usage::COPY_SRC,
+        bytes,
+    );
     // Pack constants directly into the transfer buffer.
     let mut upload = w::BufferSize::new(weight_words as u64 * 4)
         .and_then(|n| queue.write_buffer_with(&arena, input_len as u64 * 4, n));
@@ -331,6 +312,7 @@ pub(super) fn compile(
     let code = init(&code);
     let (indirect, readback) = output_buffers(&device, 17 * 12);
     let tmp = buffer(
+        &device,
         Usage::STORAGE,
         if commands.iter().any(|c| c.kernel == "sort_index") {
             (input_len as u64 * 16).clamp(64 << 10, limit)
@@ -436,18 +418,23 @@ fn bind(device: &w::Device, buffers: &[w::Buffer]) -> (w::BindGroupLayout, w::Bi
     (layout, group)
 }
 
+fn buffer(device: &w::Device, usage: Usage, size: u64) -> w::Buffer {
+    device.create_buffer(&w::BufferDescriptor {
+        label: None,
+        usage,
+        size,
+        mapped_at_creation: false,
+    })
+}
+
 fn output_buffers(device: &w::Device, size: u64) -> (w::Buffer, w::Buffer) {
-    let make = |usage| {
-        device.create_buffer(&w::BufferDescriptor {
-            label: None,
-            usage,
-            size,
-            mapped_at_creation: false,
-        })
-    };
     (
-        make(Usage::STORAGE | Usage::INDIRECT | Usage::COPY_SRC),
-        make(Usage::COPY_DST | Usage::MAP_READ),
+        buffer(
+            device,
+            Usage::STORAGE | Usage::INDIRECT | Usage::COPY_SRC,
+            size,
+        ),
+        buffer(device, Usage::COPY_DST | Usage::MAP_READ, size),
     )
 }
 
@@ -626,12 +613,7 @@ impl Executable for Gpu {
                     size > old.size(),
                     "dynamic tensors exceed WGPU storage limit"
                 );
-                let new = self.device.create_buffer(&w::BufferDescriptor {
-                    label: None,
-                    size,
-                    usage: old.usage(),
-                    mapped_at_creation: false,
-                });
+                let new = buffer(&self.device, old.usage(), size);
                 if index == 0 {
                     let mut encoder = self.device.create_command_encoder(&Default::default());
                     encoder.copy_buffer_to_buffer(old, 0, &new, 0, self.permanent);

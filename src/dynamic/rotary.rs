@@ -122,7 +122,7 @@ impl Rotation {
             let y = ops::eval(
                 node,
                 &[&values[a], &values[b]],
-                &mut math::Kernel::default(),
+                &math::Kernel::default(),
                 scratch,
             )?;
             values.extend(y);
