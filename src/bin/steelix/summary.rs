@@ -16,10 +16,14 @@ struct Stats<'a> {
 
 fn stats(graph: &Graph) -> Stats<'_> {
     let mut ops = BTreeMap::new();
-    for node in &graph.nodes {
-        ops.entry((node.operator_domain(), &node.op))
-            .or_insert((node, 0_usize))
-            .1 += 1;
+    let mut pending = vec![graph];
+    while let Some(g) = pending.pop() {
+        for node in &g.nodes {
+            ops.entry((node.operator_domain(), &node.op))
+                .or_insert((node, 0_usize))
+                .1 += 1;
+            pending.extend(node.attributes.iter().flat_map(|a| a.graphs()));
+        }
     }
     let mut operators: Vec<_> = ops.into_values().collect();
     operators.sort_by_key(|(_, n)| Reverse(*n));
@@ -165,12 +169,16 @@ fn bar(value: u64, peak: u64) -> String {
 }
 
 fn operators(out: &mut impl Write, graph: &Graph, stats: &Stats<'_>) -> io::Result<()> {
+    let total: usize = stats.operators.iter().map(|(_, n)| n).sum();
     writeln!(
         out,
-        "\nOperators ({} total, {} distinct)",
-        graph.nodes.len(),
+        "\nOperators ({total} total, {} distinct)",
         stats.operators.len()
     )?;
+    let nested = total - graph.nodes.len();
+    if nested > 0 {
+        writeln!(out, "  Subgraph nodes    {nested}")?;
+    }
     let peak = stats.operators.first().map_or(1, |(_, n)| *n);
     for &(node, n) in &stats.operators {
         let bar = bar(n as u64, peak as u64);

@@ -109,6 +109,39 @@ fn focused_plots_show_short_settings_and_skip_large_payloads() {
 }
 
 #[test]
+fn summary_counts_nested_graphs_once_without_adding_their_weights() {
+    let wrap = |op: &str, tag, body: Graph| {
+        let mut attr = vec![];
+        prost::encoding::message::encode(tag, &body, &mut attr);
+        let mut wire = vec![];
+        string::encode(4, &op.to_owned(), &mut wire);
+        bytes::encode(5, &attr, &mut wire);
+        Graph {
+            nodes: vec![Node::decode(wire.as_slice()).unwrap()],
+            ..Default::default()
+        }
+    };
+    let body = Graph {
+        nodes: vec![Node {
+            op: "Min".into(),
+            ..Default::default()
+        }],
+        weights: vec![Weight {
+            dims: vec![4],
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    // AttributeProto.g (6) and AttributeProto.graphs (11).
+    let graph = wrap("Branches", 11, wrap("Loop", 6, body));
+    let text = summary_text(&Model::default(), &graph, false);
+    assert!(text.contains("Operators (3 total, 3 distinct)"));
+    assert!(text.contains("Subgraph nodes    2"));
+    assert!(text.contains("1  Min"));
+    assert!(text.contains("Stored values     0"));
+}
+
+#[test]
 fn summaries_handle_custom_ops_symbols_external_and_sparse_weights() {
     let mut model = Model {
         description: "A model\nwith \"notes\"".into(),
