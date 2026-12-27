@@ -76,6 +76,7 @@ pub(super) fn execute<'a>(op: &Op, x: &[f32], src: &dyn Fn(usize) -> &'a [f32], 
                         | Map::Gelu
                         | Map::ErfGelu
                         | Map::TanhGelu
+                        | Map::Tanh
                         | Map::Exp
                         | Map::HardSwish
                         | Map::AffineHardSwish(_)

@@ -1040,6 +1040,15 @@ vectorized! {
         let f = v::splat;
         match kind {
             Map::Exp => exp(v),
+            Map::Tanh => {
+                let a = v::abs(v);
+                let e = exp(v::mul(f(-2.), a));
+                let t = v::div(v::sub(f(1.), e), v::add(f(1.), e));
+                // Below 2^-12, tanh(x) rounds to x. Keep those values
+                // when subtracting exp(-2|x|) from one would lose them.
+                let small = v::min(a, f(1. / 4096.));
+                v::copy_sign_if_negative(v::min(a, v::max(small, t)), v)
+            }
             Map::HardSwish => hard_swish(v),
             Map::AffineHardSwish([a, b, c, d]) => {
                 let u = v::add(v::mul(v, f(a)), f(b));
