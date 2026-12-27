@@ -42,6 +42,12 @@ COLD = {"cold-load": "timing", "cold-memory": "memory"}
 COLD_FIELDS = ("cold_load_ms", "cold_first_ms", "cold_ram_mib", "cold_vram_mib")
 
 
+def unsupported(row):
+    c = row["case"]
+    return (c["backend"] == "ort-vulkan" and c["mode"] == "verify"
+            and row.get("error") == webgpu_trace.UNSUPPORTED and "result" not in row)
+
+
 def collect(root, app=None):
     records, controls = [], []
     for path in sorted(root.glob("*/*/*.json")):
@@ -51,7 +57,7 @@ def collect(root, app=None):
         c = row["case"]
         control = "optimization" in c
         filename = "control.json" if control else f"{c['backend']}-{c['mode']}-{c['trial']}.json"
-        if path != root / c["model"] / str(c["batch"]) / filename or "error" in row:
+        if path != root / c["model"] / str(c["batch"]) / filename or ("error" in row and not unsupported(row)):
             raise ValueError(f"Unexpected or failed measurement {path}")
         (controls if control else records).append(row)
     proof = root / "steelix-build.json"
@@ -203,7 +209,7 @@ def audit(data, names=MODELS, batches=BATCHES, passes=PASSES):
     controls = set()
     timing = defaultdict(list)
     for entry in data["rows"]:
-        c, r = entry["case"], entry["result"]
+        c, r = entry["case"], entry.get("result", {})
         n, b, side, p, i = key = (c["model"], c["batch"], c["backend"], c["mode"], c["trial"])
         if key not in pending:
             raise ValueError(f"Unexpected or repeated trial {key}")
@@ -213,9 +219,8 @@ def audit(data, names=MODELS, batches=BATCHES, passes=PASSES):
         if (c["host"] not in hashes or c["images"] != REVISION or c["threads"] != THREADS
                 or c["shape"][:2] != [b, 3] or len(c["shape"]) != 4 or min(c["shape"]) < 1
                 or c["runs"] != runs or c["warmup"] != warmup
-                or r["cpu_fallback_allowed"] != (side == "ort-vulkan")):
+                or (r.get("cpu_fallback_allowed") and side != "ort-vulkan")):
             raise ValueError(f"Invalid benchmark setup {key}")
-        validate_run(c, r)
         same("host", c["host"])
         same(("graph", n, b), (sha(c["graph"]), sha(c["input"]), c["shape"], c["task"]))
         same(("model", n), (c["task"], c["shape"][1:]))
@@ -225,6 +230,14 @@ def audit(data, names=MODELS, batches=BATCHES, passes=PASSES):
             raise ValueError(f"Unverified helper model {n}")
         variant = p if p in ("allocations", "heap") else "timing"
         same((rt, variant), sha(c["binary"]))
+        if unsupported(entry):
+            same(("ort", "timing"), sha(c["reference"]))
+            if cases[n, b, side]:
+                raise ValueError(f"Unexpected trials for {key}")
+            pending = {t for t in pending if t[:3] != key[:3]}
+            cases[n, b, side][p, i] = {"error": entry["error"]}
+            continue
+        validate_run(c, r)
         if rt == "ort":
             same("ORT", r["ort_build"])
             if not r["ort_build"]:
@@ -241,7 +254,10 @@ def audit(data, names=MODELS, batches=BATCHES, passes=PASSES):
         if p == "verify":
             same(("ort", "timing"), sha(c["reference"]))
             same(("outputs", n, b), validate_outputs(r["outputs"], b, c["task"]))
-            if side == "ort-vulkan":
+            if side == "ort-vulkan" and not (
+                r.get("cpu_fallback_allowed") and r.get("cpu_ops")
+                and r.get("provider_nodes", {}).get("WebGpuExecutionProvider")
+            ):
                 webgpu_trace.validate(r, key)
             if any(o["outside"] or decision_changes(o) for o in r["outputs"]):
                 if side == "ort-cpu":
@@ -300,6 +316,8 @@ def quality(group):
 
     Never convert a clean independent control into evidence of unstable scores.
     """
+    if webgpu_trace.unavailable(group["verify", 1]):
+        return "missing"
     outputs = group["verify", 1]["outputs"]
     if any(decision_changes(o) for o in outputs):
         return "decision change"
@@ -326,6 +344,9 @@ def measurements(key, rows, passes=PASSES):
     """Pool tail samples, retaining the median trial for rate and typical latency."""
     name, batch, side = key
     rt, dev = side.split("-")
+    check = rows.get(("verify", 1))
+    if side == "ort-vulkan" and any(webgpu_trace.unavailable(r, check) for r in rows.values()):
+        return dict(backend="WebGPU", alloc={}, status="missing")
 
     def convert(mode, i=1):
         return trial_row(dict(rows[mode, i], model=name, batch=batch, trial=i, mode=mode,
@@ -341,8 +362,6 @@ def measurements(key, rows, passes=PASSES):
     summary.update(range=[min(rates), max(rates)], backend=times[0]["backend"])
     if set(passes) == {"timing"}:
         return summary
-    if side == "ort-vulkan" and not rows["verify", 1]["cpu_ops"]:
-        summary["backend"] = "WebGPU"
     if dev == "vulkan" and "cold-load" in passes:
         fresh = [rows["cold-load", i+1] for i in range(passes["cold-load"][0])]
         mem = rows["cold-memory", 1]["memory"]

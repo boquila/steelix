@@ -16,18 +16,18 @@ import time
 if __package__:
     from . import accuracy
     from .prepare import BATCHES, CACHE, HERE, MODELS, REVISION, digest, runtime_digest
-    from .records import COLD, PASSES, SIDES, reusable, validate_run
+    from .records import COLD, PASSES, SIDES, reusable, unsupported, validate_run
 else:
     import accuracy
     from prepare import BATCHES, CACHE, HERE, MODELS, REVISION, digest, runtime_digest
-    from records import COLD, PASSES, SIDES, reusable, validate_run
+    from records import COLD, PASSES, SIDES, reusable, unsupported, validate_run
 
 sys.path.insert(0, str(HERE.parent))
 import heap_counts
 from benchmark_io import read_outputs
-from benchmark_performance import CACHE as BUILD_CACHE, build, launch
+from benchmark_performance import CACHE as BUILD_CACHE, UnsupportedGpu, build, launch
 from study import THREADS, host_identity
-from webgpu_trace import summarize
+import webgpu_trace
 
 BACKENDS = (*SIDES, "ort-d3d12")
 MODES = tuple(PASSES)
@@ -97,6 +97,15 @@ def measurement(args, case, side, mode, trial, folder):
     return key, binary, dest
 
 
+def skip_gpu(args, case, dest):
+    # Cold-cache passes run separately. Only reuse a refusal from the same build and input.
+    key, _, path = measurement(args, case, "ort-vulkan", "verify", 1, dest)
+    if not path.is_file():
+        return False
+    row = json.loads(path.read_bytes())
+    return row["case"] == key and unsupported(row)
+
+
 def execute(args, key, binary, dest, ref):
     name, batch, side, mode = key["model"], key["batch"], key["backend"], key["mode"]
     runtime, device = side.split("-")
@@ -112,7 +121,7 @@ def execute(args, key, binary, dest, ref):
             info, version = launch(
                 name, binary, batch, "wgpu" if gpu else "cpu",
                 "allocations" if mode == "heap" else COLD.get(mode, mode),
-                key["runs"], verify, cache=args.cache, webgpu=api, profile=verify, allow_cpu=True,
+                key["runs"], verify, cache=args.cache, webgpu=api, profile=verify,
                 asan=args.asan if mode == "heap" else None, warmup=key["warmup"],
                 shader_cache=driver,
             )
@@ -125,9 +134,7 @@ def execute(args, key, binary, dest, ref):
             for k in ("elapsed_ns", "latency_ns", "load_ns", "load_first_ns", "memory", "allocation_counters"):
                 del info[k]
             if api:
-                trace = Path(info.pop("profile"))
-                info.update(summarize(json.loads(trace.read_bytes())))
-                trace.unlink()
+                webgpu_trace.consume(info.pop("profile"), info, (name, batch, api))
             got = dict(read_outputs(work))
             if side == "ort-cpu":
                 ref = got
@@ -200,6 +207,9 @@ def main():
             dest = args.output / name / str(batch)
             dest.mkdir(exist_ok=True, parents=True)
             devices = {}
+            skipped = set()
+            if "verify" not in args.passes and "ort-vulkan" in args.backends and skip_gpu(args, case, dest):
+                skipped.add("ort-vulkan")
             for mode in args.passes:
                 if mode == "verify":
                     (dest / "control.json").unlink(missing_ok=True)
@@ -211,7 +221,7 @@ def main():
                     if mode == "verify":
                         order = list(dict.fromkeys(["ort-cpu", *order]))
                     for side in order:
-                        if mode in COLD and not side.endswith("-vulkan"):
+                        if side in skipped or (mode in COLD and not side.endswith("-vulkan")):
                             continue
                         plan[trial, side] = measurement(args, case, side, mode, trial, dest)
                 cached = reusable(plan) if args.resume and mode != "verify" else {}
@@ -235,6 +245,9 @@ def main():
                             print(f"DIFF {diff}, decisions {changes}" if diff or changes else "ok", flush=True)
                         else:
                             print("ok", flush=True)
+                    except UnsupportedGpu as exc:
+                        print(exc, flush=True)
+                        skipped.add(side)
                     except (RuntimeError, ValueError, OSError) as exc:
                         print("ERROR", str(exc)[-400:], flush=True)
                         failures += 1

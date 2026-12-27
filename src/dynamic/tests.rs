@@ -1,0 +1,605 @@
+//! Exercise the public session boundary with small, unrelated ONNX graphs.
+use crate::{Result, Session, TensorData, onnx::*};
+use prost::Message;
+
+fn value(name: &str, elem: i32, dims: &[i64]) -> Value {
+    Value {
+        name: name.into(),
+        ty: Some(Type {
+            tensor: Some(TensorType {
+                elem,
+                shape: Some(Shape {
+                    dims: dims
+                        .iter()
+                        .map(|&v| Dim {
+                            value: (v >= 0).then_some(v),
+                        })
+                        .collect(),
+                }),
+            }),
+        }),
+    }
+}
+fn node(op: &str, inputs: &[&str], outputs: &[&str]) -> Node {
+    Node {
+        op: op.into(),
+        input: inputs.iter().map(|k| k.to_string()).collect(),
+        output: outputs.iter().map(|k| k.to_string()).collect(),
+        ..Default::default()
+    }
+}
+fn int(name: &str, n: i64) -> Initializer {
+    Tensor {
+        name: name.into(),
+        dtype: 7,
+        ints: vec![n],
+        ..Default::default()
+    }
+    .into()
+}
+fn real(name: &str, dims: &[i64], floats: Vec<f32>) -> Initializer {
+    Tensor {
+        name: name.into(),
+        dtype: 1,
+        dims: dims.to_vec(),
+        floats,
+        ..Default::default()
+    }
+    .into()
+}
+fn cast_indices() -> Node {
+    let mut cast = node("Cast", &["x"], &["indices"]);
+    cast.attrs.push(Attr {
+        name: "to".into(),
+        i: 7,
+        ..Default::default()
+    });
+    cast
+}
+fn model(graph: Graph) -> Vec<u8> {
+    Model {
+        graph: Some(graph),
+        opsets: vec![Opset {
+            version: 18,
+            domain: String::new(),
+        }],
+        ..Default::default()
+    }
+    .encode_to_vec()
+}
+
+#[test]
+fn unique_recomputes_extents_and_keeps_adjacent_large_keys() -> Result<()> {
+    let base = 1i64 << 54;
+    let bytes = model(Graph {
+        inputs: vec![value("x", 1, &[-1])],
+        initializers: vec![int("offset", base)],
+        nodes: vec![
+            cast_indices(),
+            node("Add", &["indices", "offset"], &["keys"]),
+            node(
+                "Unique",
+                &["keys"],
+                &["values", "first", "inverse", "counts"],
+            ),
+            node("Gather", &["values", "inverse"], &["restored"]),
+            node("Gather", &["x", "first"], &["samples"]),
+        ],
+        outputs: vec![
+            value("values", 7, &[-1]),
+            value("counts", 7, &[-1]),
+            value("restored", 7, &[-1]),
+            value("samples", 1, &[-1]),
+        ],
+    });
+    let mut session = Session::builder()
+        .with_input_shape([6])
+        .commit_from_memory(&bytes)?;
+    let result = session.infer(&[3., 1., 1., 2., -1., 3.])?;
+    assert_eq!(result["values"].shape(), [4]);
+    assert_eq!(
+        result["values"].data(),
+        TensorData::Int64(&[base - 1, base + 1, base + 2, base + 3])
+    );
+    assert_eq!(result["counts"].data(), TensorData::Int64(&[1, 2, 1, 2]));
+    assert_eq!(
+        result["restored"].data(),
+        TensorData::Int64(&[base + 3, base + 1, base + 1, base + 2, base - 1, base + 3])
+    );
+    assert_eq!(result["samples"].as_slice(), [-1., 1., 2., 3.]);
+    let result = session.infer(&[5.; 6])?;
+    assert_eq!(result["values"].shape(), [1]);
+    assert_eq!(result["values"].data(), TensorData::Int64(&[base + 5]));
+    assert_eq!(result["counts"].data(), TensorData::Int64(&[6]));
+    let result = session.infer(&[-1., 2., 3., 4., 5., 6.])?;
+    assert_eq!(result["values"].shape(), [6]);
+    assert_eq!(result["counts"].data(), TensorData::Int64(&[1; 6]));
+    let mut shorter = Session::builder()
+        .with_input_shapes([("x", vec![2])])
+        .commit_from_memory(&bytes)?;
+    assert_eq!(shorter.infer(&[1., 2.])?["samples"].as_slice(), [1., 2.]);
+    assert!(
+        Session::builder()
+            .with_input_shape([2])
+            .with_batch_size(2)
+            .commit_from_memory(&bytes)
+            .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+fn dynamic_output_contract_checks_rank_extents_and_type() -> Result<()> {
+    let graph = |elem, dims: &[i64]| {
+        model(Graph {
+            inputs: vec![value("x", 1, &[2])],
+            nodes: vec![node("NonZero", &["x"], &["positions"])],
+            outputs: vec![value("positions", elem, dims)],
+            ..Default::default()
+        })
+    };
+    for unsupported in [2, 6, 9] {
+        assert!(Session::from_memory(&graph(unsupported, &[1, -1])).is_err());
+    }
+    for (elem, dims) in [(7, &[-1][..]), (7, &[2, -1]), (1, &[1, -1])] {
+        let mut session = Session::from_memory(&graph(elem, dims))?;
+        assert!(session.infer(&[1., 1.]).is_err());
+    }
+    let mut empty = Session::from_memory(&graph(7, &[1, 0]))?;
+    assert!(empty.infer(&[1., 0.]).is_err());
+    assert_eq!(empty.infer(&[0., 0.])?[0].shape(), [1, 0]);
+    let mut dynamic = Session::from_memory(&graph(7, &[1, -1]))?;
+    assert_eq!(dynamic.infer(&[0., 0.])?[0].shape(), [1, 0]);
+    assert_eq!(dynamic.infer(&[1., 1.])?[0].shape(), [1, 2]);
+    Ok(())
+}
+
+#[test]
+fn normalization_broadcasts_scale_and_optional_bias_by_shape() -> Result<()> {
+    let bytes = model(Graph {
+        inputs: vec![value("x", 1, &[2, 2])],
+        outputs: vec![
+            value("items", 1, &[-1]),
+            value("scaled", 1, &[2, 2]),
+            value("shifted", 1, &[2, 2]),
+        ],
+        initializers: vec![
+            real("scale", &[2, 1], vec![2., 3.]),
+            real("bias", &[2, 1], vec![-1., 1.]),
+        ],
+        nodes: vec![
+            node("Unique", &["x"], &["items"]),
+            node("LayerNormalization", &["x", "scale"], &["scaled", "", ""]),
+            node("LayerNormalization", &["x", "scale", "bias"], &["shifted"]),
+        ],
+    });
+    let mut session = Session::from_memory(&bytes)?;
+    let output = session.infer(&[1., 3., 1., 3.])?;
+    for (name, expected) in [
+        ("scaled", [-2., 2., -3., 3.]),
+        ("shifted", [-3., 1., -2., 4.]),
+    ] {
+        for (&actual, target) in output[name].as_slice().iter().zip(expected) {
+            assert!((actual - target).abs() < 2e-5);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn repeated_outputs_keep_direct_constants_and_reuse_large_temporaries() -> Result<()> {
+    let graph = Graph {
+        inputs: vec![value("x", 1, &[16384])],
+        initializers: vec![real("fixed", &[2], vec![4., 7.])],
+        nodes: vec![node("Unique", &["x"], &["items"])],
+        outputs: vec![value("items", 1, &[-1]), value("fixed", 1, &[2])],
+    };
+    let mut duplicate = graph.clone();
+    duplicate.outputs.push(value("items", 1, &[-1]));
+    assert!(Session::from_memory(&model(duplicate)).is_err());
+    let mut session = Session::from_memory(&model(graph))?;
+    let mut input: Vec<_> = (0..16384).map(|i| i as f32).collect();
+    for expected in [16384, 1, 1] {
+        let result = session.infer(&input)?;
+        assert_eq!(result["items"].as_slice(), &input[..expected]);
+        assert_eq!(result["fixed"].as_slice(), [4., 7.]);
+        input.fill(13.);
+    }
+    Ok(())
+}
+
+#[test]
+fn repeated_projection_reuses_the_previous_output_buffer() -> Result<()> {
+    let graph = Graph {
+        inputs: vec![value("x", 1, &[1, 2])],
+        initializers: vec![real("w", &[2, 4096], vec![1.; 8192])],
+        nodes: vec![
+            node("Unique", &["x"], &["items"]),
+            node("MatMul", &["x", "w"], &["scores"]),
+        ],
+        outputs: vec![value("scores", 1, &[1, 4096]), value("items", 1, &[-1])],
+    };
+    let mut session = Session::from_memory(&model(graph))?;
+    let first = session.infer(&[1., 2.])?["scores"].as_slice().as_ptr();
+    let next = session.infer(&[3., 3.])?;
+    assert_eq!(next["scores"].as_slice().as_ptr(), first);
+    assert!(next["scores"].as_slice().iter().all(|&x| x == 6.));
+    assert_eq!(next["items"].as_slice(), [3.]);
+    Ok(())
+}
+
+#[test]
+fn omitted_and_empty_trailing_inputs_are_equivalent() -> Result<()> {
+    let mut graph = Graph {
+        inputs: vec![value("x", 1, &[1, 2])],
+        outputs: vec![value("y", 1, &[-1]), value("b", 1, &[2])],
+        initializers: vec![real("w", &[2, 2], vec![1., 0., 0., 2.])],
+        nodes: vec![
+            node("Gemm", &["x", "w"], &["a"]),
+            node("Squeeze", &["a"], &["b"]),
+            node("Unique", &["b"], &["y"]),
+        ],
+    };
+    let mut omitted = Session::from_memory(&model(graph.clone()))?;
+    graph.nodes[0].input.push(String::new());
+    graph.nodes[1].input.push(String::new());
+    let mut empty = Session::from_memory(&model(graph))?;
+    for session in [&mut omitted, &mut empty] {
+        assert_eq!(session.infer(&[3., 1.])?[0].as_slice(), [2., 3.]);
+    }
+    Ok(())
+}
+
+#[test]
+fn nested_loops_keep_outer_values_and_return_constants_across_calls() -> Result<()> {
+    let repeat = |body: Graph, initial: &str, output: &str| {
+        let mut n = node("Loop", &["one", "start", initial], &[output]);
+        n.attrs.push(Attr {
+            name: "body".into(),
+            g: Some(body),
+            ..Default::default()
+        });
+        n
+    };
+    let inner = Graph {
+        inputs: vec![
+            value("j", 7, &[]),
+            value("running", 9, &[]),
+            value("prior", 1, &[]),
+        ],
+        initializers: vec![real("fixed", &[], vec![17.])],
+        nodes: vec![
+            node("Gather", &["items", "j"], &["first"]),
+            node("Greater", &["first", "prior"], &["again"]),
+            node("Identity", &["fixed"], &["result"]),
+        ],
+        outputs: vec![value("again", 9, &[]), value("result", 1, &[])],
+    };
+    let outer = Graph {
+        inputs: vec![
+            value("i", 7, &[]),
+            value("cond", 9, &[]),
+            value("old", 1, &[]),
+        ],
+        nodes: vec![
+            repeat(inner, "old", "next"),
+            node("Identity", &["cond"], &["continue"]),
+        ],
+        outputs: vec![value("continue", 9, &[]), value("next", 1, &[])],
+        ..Default::default()
+    };
+    let graph = Graph {
+        inputs: vec![value("x", 1, &[3])],
+        initializers: vec![
+            int("one", 1),
+            real("zero", &[], vec![0.]),
+            Tensor {
+                name: "start".into(),
+                dtype: 9,
+                int32_data: vec![1],
+                ..Default::default()
+            }
+            .into(),
+        ],
+        nodes: vec![
+            node("Identity", &["x"], &["items"]),
+            repeat(outer, "zero", "answer"),
+        ],
+        outputs: vec![value("answer", 1, &[])],
+    };
+    let mut session = Session::from_memory(&model(graph))?;
+    for input in [[1., 1., 1.], [3., 4., 5.]] {
+        assert_eq!(session.infer(&input)?[0].as_slice(), [17.]);
+    }
+    Ok(())
+}
+
+fn check_gemm_bias(open: impl Fn(&[u8]) -> Result<Session>) -> Result<()> {
+    let mut shape = node("Shape", &["nz"], &["count"]);
+    for (name, i) in [("start", -1), ("end", i64::MAX)] {
+        shape.attrs.push(Attr {
+            name: name.into(),
+            i,
+            ..Default::default()
+        });
+    }
+    let bytes = model(Graph {
+        inputs: vec![value("x", 1, &[2, 2])],
+        outputs: vec![
+            value("rows", 1, &[2, 2]),
+            value("cols", 1, &[2, 2]),
+            value("count", 7, &[1]),
+        ],
+        initializers: vec![
+            real("x", &[2, 2], vec![0.; 4]),
+            real("w", &[2, 2], vec![0.; 4]),
+            real("column", &[2, 1], vec![3., 7.]),
+            real("row", &[1, 2], vec![3., 7.]),
+        ],
+        nodes: vec![
+            node("Gemm", &["x", "w", "column"], &["rows"]),
+            node("Gemm", &["x", "w", "row"], &["cols"]),
+            node("NonZero", &["x"], &["nz"]),
+            shape,
+        ],
+    });
+    let mut session = open(&bytes)?;
+    let y = session.infer(&[1.; 4])?;
+    assert_eq!(y["rows"].as_slice(), [3., 3., 7., 7.]);
+    assert_eq!(y["cols"].as_slice(), [3., 7., 3., 7.]);
+    // Explicit feeds override the initializer of the same name.
+    assert_eq!(y["count"].as_slice(), [4.]);
+    assert_eq!(session.infer(&[0., 0., 1., 0.])?["count"].as_slice(), [1.]);
+    Ok(())
+}
+
+#[test]
+fn gemm_bias_uses_shape_on_square_outputs() -> Result<()> {
+    check_gemm_bias(Session::from_memory)
+}
+
+#[cfg(all(feature = "wgpu", not(target_family = "wasm")))]
+fn open_gpu(bytes: &[u8]) -> Result<Session> {
+    Session::builder()
+        .with_backend(crate::gpu::Wgpu)
+        .commit_from_memory(bytes)
+}
+
+#[cfg(all(feature = "wgpu", not(target_family = "wasm")))]
+#[test]
+#[ignore = "requires a WGPU adapter"]
+fn gemm_bias_on_wgpu() -> Result<()> {
+    check_gemm_bias(open_gpu)
+}
+
+#[test]
+fn bounded_loop_reads_captured_values_and_honors_early_exit() -> Result<()> {
+    check_loop(Session::from_memory)
+}
+
+#[cfg(all(feature = "wgpu", not(target_family = "wasm")))]
+#[test]
+#[ignore = "requires a WGPU adapter"]
+fn bounded_loop_on_wgpu() -> Result<()> {
+    check_loop(open_gpu)
+}
+
+fn check_loop(open: impl Fn(&[u8]) -> Result<Session>) -> Result<()> {
+    let body = Graph {
+        inputs: vec![
+            value("i", 7, &[]),
+            value("running", 9, &[]),
+            value("previous", 1, &[]),
+        ],
+        outputs: vec![value("again", 9, &[]), value("next", 1, &[])],
+        nodes: vec![
+            node("Gather", &["items", "i"], &["item"]),
+            node("Add", &["previous", "item"], &["next"]),
+            node("Less", &["i", "last"], &["again"]),
+        ],
+        ..Default::default()
+    };
+    let mut repeat = node("Loop", &["count", "start", "zero"], &["total"]);
+    repeat.attrs.push(Attr {
+        name: "body".into(),
+        g: Some(body),
+        ..Default::default()
+    });
+    let mut graph = Graph {
+        inputs: vec![value("x", 1, &[4])],
+        outputs: vec![value("total", 1, &[])],
+        initializers: vec![
+            int("index", 0),
+            int("last", 1),
+            real("zero", &[], vec![0.]),
+            Tensor {
+                name: "start".into(),
+                dtype: 9,
+                int32_data: vec![1],
+                ..Default::default()
+            }
+            .into(),
+        ],
+        nodes: vec![
+            node("Unique", &["x"], &["items"]),
+            node("Shape", &["items"], &["extent"]),
+            node("Gather", &["extent", "index"], &["count"]),
+            repeat,
+        ],
+    };
+    let mut session = open(&model(graph.clone()))?;
+    // The first input stops by condition and the second by trip count.
+    assert_eq!(session.infer(&[9., 2., 8., 1.])?["total"].as_slice(), [3.]);
+    assert_eq!(session.infer(&[7.; 4])?["total"].as_slice(), [7.]);
+    graph.nodes[3].input[1].clear();
+    let mut counted = open(&model(graph.clone()))?;
+    assert_eq!(counted.infer(&[9., 2., 8., 1.])?["total"].as_slice(), [20.]);
+
+    // Fill the initial 64 KiB of GPU scratch space. Growing it for the
+    // loop scalars must preserve the input when the graph runs again.
+    graph.inputs = vec![value("x", 1, &[1])];
+    graph.initializers.push(int("count", 1));
+    graph.initializers.push(
+        Tensor {
+            name: "shape".into(),
+            dtype: 7,
+            dims: vec![1],
+            ints: vec![16382],
+            ..Default::default()
+        }
+        .into(),
+    );
+    graph
+        .nodes
+        .splice(..3, [node("Expand", &["x", "shape"], &["items"])]);
+    let mut full = open(&model(graph))?;
+    assert_eq!(full.infer(&[7.])?["total"].as_slice(), [7.]);
+    Ok(())
+}
+
+fn attention_graph(publish_scores: bool) -> Graph {
+    let data = |len: usize| {
+        (0..len)
+            .map(|p| ((p * 17 % 29) as f32 - 14.) / 8.)
+            .collect::<Vec<_>>()
+    };
+    let mut outputs = vec![
+        value("attended", 1, &[2, 3, 11, 19]),
+        value("distinct", 1, &[-1]),
+    ];
+    if publish_scores {
+        outputs.push(value("probabilities", 1, &[2, 3, 11, 23]));
+    }
+    Graph {
+        inputs: vec![value("x", 1, &[2, 3, 11, 7])],
+        initializers: vec![
+            real("keys", &[2, 3, 7, 23], data(2 * 3 * 7 * 23)),
+            real("scale", &[], vec![0.25]),
+            real("values", &[2, 3, 23, 19], data(2 * 3 * 23 * 19)),
+        ],
+        outputs,
+        nodes: vec![
+            node("Unique", &["x"], &["distinct"]),
+            node("MatMul", &["x", "keys"], &["dot"]),
+            node("Mul", &["dot", "scale"], &["scaled"]),
+            node("Softmax", &["scaled"], &["probabilities"]),
+            node("MatMul", &["probabilities", "values"], &["attended"]),
+        ],
+    }
+}
+
+#[test]
+fn attention_chain_preserves_visible_intermediates() -> Result<()> {
+    // Both versions must exercise different plans. The chain collapses to
+    // one step only if its intermediate probabilities have no other reader.
+    for (visible, expected_steps) in [(false, 2), (true, 5)] {
+        let mut slots = super::Slots {
+            values: vec![],
+            constants: vec![],
+        };
+        let program = slots.program(attention_graph(visible), Default::default(), true)?;
+        assert_eq!(program.steps.len(), expected_steps);
+    }
+    let mut fused = Session::from_memory(&model(attention_graph(false)))?;
+    let mut visible = Session::from_memory(&model(attention_graph(true)))?;
+    let input: Vec<_> = (0..2 * 3 * 11 * 7).map(|i| (i % 11) as f32 - 5.).collect();
+    let a = fused.infer(&input)?;
+    let b = visible.infer(&input)?;
+    assert_eq!(a["attended"].shape(), [2, 3, 11, 19]);
+    assert_eq!(a["distinct"].shape(), [11]);
+    assert_eq!(b["probabilities"].shape(), [2, 3, 11, 23]);
+    for row in b["probabilities"].as_slice().as_chunks::<23>().0 {
+        assert!((row.iter().sum::<f32>() - 1.).abs() < 1e-5);
+    }
+    for (&x, &y) in a["attended"]
+        .as_slice()
+        .iter()
+        .zip(b["attended"].as_slice())
+    {
+        assert!((x - y).abs() < 2e-5, "{x} vs {y}");
+    }
+    Ok(())
+}
+
+#[cfg(all(feature = "wgpu", not(target_family = "wasm")))]
+#[test]
+#[ignore = "requires a WGPU adapter"]
+fn changing_projection_rows_match_cpu_on_wgpu() -> Result<()> {
+    for (depth, width) in [(256, 256), (259, 260)] {
+        let matrix = |name: &str, rows: usize, cols: usize, d: usize| {
+            real(
+                name,
+                &[rows as i64, cols as i64],
+                (0..rows * cols)
+                    .map(|i| ((i * d % 31) as f32 - 15.) / 32.)
+                    .collect(),
+            )
+        };
+        let bytes = model(Graph {
+            inputs: vec![value("x", 1, &[1152])],
+            outputs: vec![value("keys", 7, &[-1]), value("y", 1, &[-1, width as i64])],
+            initializers: vec![
+                int("offset", 1 << 54),
+                matrix("table", 1152, depth, 3),
+                matrix("weights", depth, width, 11),
+            ],
+            nodes: vec![
+                cast_indices(),
+                node("Add", &["indices", "offset"], &["shifted"]),
+                node("Unique", &["shifted"], &["keys"]),
+                node("Sub", &["keys", "offset"], &["rows"]),
+                node("Gather", &["table", "rows"], &["selected"]),
+                node("MatMul", &["selected", "weights"], &["y"]),
+            ],
+        });
+        let mut cpu = Session::from_memory(&bytes)?;
+        let mut gpu = open_gpu(&bytes)?;
+        for rows in [1152, 1, 1024, 1152] {
+            if rows == 1 {
+                // A failed gather must not contaminate the next dispatch.
+                assert!(cpu.infer(&[1152.; 1152]).is_err());
+                assert!(gpu.infer(&[1152.; 1152]).is_err());
+            }
+            let input: Vec<_> = (0..1152).map(|i| (i % rows) as f32).collect();
+            let a = cpu.infer(&input)?;
+            let b = gpu.infer(&input)?;
+            assert_eq!(b["keys"].shape(), [rows]);
+            assert_eq!(b["keys"].data(), a["keys"].data());
+            assert_eq!(a["y"].shape(), [rows, width]);
+            assert_eq!(b["y"].shape(), a["y"].shape());
+            for (&x, &y) in a["y"].as_slice().iter().zip(b["y"].as_slice()) {
+                assert!((x - y).abs() < 1e-5, "{x} vs {y}");
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn shared_and_empty_attention_projections_preserve_the_unfused_result() -> Result<()> {
+    for empty in [true, false] {
+        let graph = |visible| {
+            let mut g = attention_graph(visible);
+            if empty {
+                g.initializers[0] = real("keys", &[2, 3, 7, 23], vec![0.; 2 * 3 * 7 * 23]);
+                g.initializers[2] = real("values", &[2, 3, 23, 0], vec![]);
+                g.outputs[0] = value("attended", 1, &[2, 3, 11, 0]);
+            } else {
+                g.initializers[0] = real("keys", &[7, 23], vec![1.; 7 * 23]);
+                g.initializers[2] = real("values", &[23, 19], vec![3.; 23 * 19]);
+            }
+            Session::from_memory(&model(g))
+        };
+        let mut a = graph(false)?;
+        let mut b = graph(true)?;
+        let x = vec![0.5; 2 * 3 * 11 * 7];
+        let fused = a.infer(&x)?;
+        let reference = b.infer(&x)?;
+        assert_eq!(fused["attended"].shape(), reference["attended"].shape());
+        assert_eq!(
+            fused["attended"].as_slice(),
+            reference["attended"].as_slice()
+        );
+    }
+    Ok(())
+}

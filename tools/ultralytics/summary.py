@@ -11,6 +11,7 @@ else:
 
 import batch_scaling
 from benchmark_io import write_csv
+from webgpu_trace import UNSUPPORTED
 from performance_gate import matrix, outcome
 from performance_report import backend_name
 from study import MODELS as HUB
@@ -92,10 +93,12 @@ def overview(parts):
             pair = {}
             for rt in ("steelix", "ort"):
                 rows = [p[rt] for _, _, p in batch]
+                if any(r.get("status") == "missing" for r in rows):
+                    pair[rt] = dict(backend=rows[0]["backend"], alloc={}, status="missing")
+                    continue
                 fields = [k for k in rows[0] if k.endswith("_ms") or k == "samples_per_second"]
                 pair[rt] = {k: geometric_mean(r[k] for r in rows) for k in fields}
-                pair[rt]["backend"] = next((r["backend"] for r in rows if r["backend"].endswith(" + CPU")),
-                                           rows[0]["backend"])
+                pair[rt]["backend"] = rows[0]["backend"]
                 if "alloc" in rows[0]:
                     pair[rt]["alloc"] = {k: fmean(r["alloc"][k] for r in rows)
                                          for k in set.intersection(*(set(r["alloc"]) for r in rows))}
@@ -121,17 +124,20 @@ def csv_rows(results, cases):
             outcome = leads[name, backend, b]
             dev = "cpu" if backend == "CPU" else "vulkan"
             for rt, r in runtimes.items():
+                if r.get("status") == "missing":
+                    continue
                 group = cases[name, b, f"{rt}-{dev}"]
                 v = group["verify", 1]
                 stats = v["outputs"]
                 refs = group.get(("control", 1), {}).get("outputs", [])
                 providers = v.get("provider_nodes", {})
+                base = first[backend][rt].get("samples_per_second")
                 yield {
                     "model": name, "task": info["task"], "batch": b,
                     "height": info["size"][0], "width": info["size"][1],
                     "runtime": rt, "backend": r["backend"], "api": dev, "accuracy": quality(group),
                     "inputs_per_second": r["samples_per_second"],
-                    "rate_vs_batch_1": r["samples_per_second"] / first[backend][rt]["samples_per_second"],
+                    "rate_vs_batch_1": r["samples_per_second"] / base if base else None,
                     "throughput_leader": next(k for k, v in outcome.items() if "samples_per_second" in v),
                     **{label: " ".join(outcome[key]) for label, key in (
                         ("ort_leads", "ort"), ("nonzero_ties", "tie"), ("zero_ties", "zero tie"),
@@ -182,7 +188,11 @@ def scores(results):
             yield model, device, b, k, "zero tie" if winner == "tie" and value == 0 else winner
         if b != 1:
             base = pairs[model, device, 1]
-            ratios = [pair[r]["samples_per_second"]/base[r]["samples_per_second"] for r in ("steelix", "ort")]
+            ratios = [
+                pair[r]["samples_per_second"]/base[r]["samples_per_second"]
+                if "samples_per_second" in pair[r] and "samples_per_second" in base[r] else None
+                for r in ("steelix", "ort")
+            ]
             yield model, device, b, "batch_scaling", outcome(*ratios, higher=True)
 
 
@@ -196,6 +206,8 @@ def split_hub(hub):
                 for b in BATCHES:
                     key = f"{rt}-{device}-{b}"
                     row = record.get(key, {})
+                    if rt == "ort" and device == "wgpu" and row.get("error") == UNSUPPORTED:
+                        continue
                     if "error" in row or not row.get("trials"):
                         raise ValueError(f"Missing paired BoquilaHub measurements for {model} {key}")
                     if row["execution_batch"] != b:
@@ -226,11 +238,13 @@ def cross_study(results, archive, hub, *, paired_snapshot=None):
     if saved is not None and (saved != paired_snapshot or not results[0][0].get("revision")):
         raise ValueError("Unverified BoquilaHub snapshot or missing Ultralytics revision")
     for e in archive["rows"]:
+        if "error" in e:
+            continue
         c, r = e["case"], e["result"]
         rt, device = c["backend"].split("-")
         if (saved is None and c["mode"] == "timing" and c["binary"] != first["binaries"][rt]
                 or rt == "ort" and r["ort_build"] != first["ort_build"]
-                or device == "vulkan" and rt == "ort" and r["device"] != first["ort-wgpu-1"]["device"]):
+                or device == "vulkan" and rt == "ort" and r["device"] != gpu.removesuffix(" (Vulkan)")):
             raise ValueError("Adapter or binary changed between studies")
 
     series = {"ultra": results, **split}
@@ -254,22 +268,20 @@ def cross_study(results, archive, hub, *, paired_snapshot=None):
             for b in BATCHES:
                 pair = {}
                 for rt in ("steelix", "ort"):
+                    provider = backend_name(rt, backend, gpu)
                     if key == "ultra":
                         group = [p[rt] for _, e in items for d, n, p in e if d == device and n == b]
-                        rates = [x["samples_per_second"] for x in group]
-                        times = [x["median_ms"] for x in group]
+                        rates = [x.get("samples_per_second") for x in group]
+                        times = [x.get("median_ms") for x in group]
                     else:
                         group = [one[f"{rt}-{backend}-{b}"] for one in items]
                         rates = [batch_scaling.rate(x, b) for x in group]
-                        times = [latency(x) for x in group]
-                    provider = backend_name(rt, backend, gpu)
-                    if device == "GPU" and rt == "ort" and any(
-                        " + CPU" in r["backend"] if key == "ultra" else r["cpu_fallback_allowed"]
-                        for r in group
-                    ):
-                        provider += " + CPU"
-                    pair[rt] = dict(backend="CPU" if device == "CPU" else provider,
-                                    samples_per_second=geometric_mean(rates), median_ms=geometric_mean(times))
+                        times = [latency(x) for x in group] if all(rates) else []
+                    if all(rates):
+                        pair[rt] = dict(backend=provider, samples_per_second=geometric_mean(rates),
+                                        median_ms=geometric_mean(times))
+                    else:
+                        pair[rt] = dict(backend=provider, alloc={}, status="missing")
                 values.append((device, b, pair))
         output.append((dict(model=key, host=results[0][0]["host"]), values))
     return labels, output

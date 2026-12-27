@@ -895,6 +895,7 @@ dependencies = [
  "prost",
  "rayon",
  "serde_json",
+ "smallvec",
  "wasm-bindgen-test",
  "wgpu",
  "windows-sys",

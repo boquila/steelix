@@ -4,17 +4,17 @@
 
 The evolution of ONNX Runtime
 
-**[Quick start](#quick-start) · [Downloads](docs/releases.md) · [Performance](docs/performance-comparison.md) · [Case studies](#case-studies) · [80 Operators](docs/runtime.md#onnx-operators)**
+**[Quick start](#quick-start) · [Downloads](docs/releases.md) · [Performance](docs/performance-comparison.md) · [Case studies](#case-studies) · [Operators](docs/runtime.md#onnx-operators)**
 
 </div>
 
 [![YOLO26n-seg, SpeciesNet v4.0.0a, DINOv3, Perch v2 and EmbeddingGemma on CPU, Steelix WGPU/Vulkan and ONNX Runtime WebGPU on Vulkan and Direct3D 12](docs/assets/performance-overview.png)](docs/performance-comparison.md)
 
-Five models measured on [Steelix `5e9a057`](https://github.com/boquila/steelix/commit/5e9a0577dff2589317635bb6ad2791bae84a106a)
+Five models measured on [Steelix `6beae00`](https://github.com/boquila/steelix/commit/6beae006f9a64b5f189ff5b36fce57a95b6bb7cd)
 
 ## Case studies
 
-[BoquilaHub · 36 models](docs/hub.md) · [Ultralytics · 110 models](docs/ultralytics.md) · [All 110 in one plot](docs/assets/ultralytics-all.svg?raw=1)
+[BoquilaHub · 54 models](docs/hub.md) · [Ultralytics · 110 models](docs/ultralytics.md) · [All 110 in one plot](docs/assets/ultralytics-all.svg?raw=1)
 
 <details>
 <summary>Ultralytics by task · CPU and Vulkan · batches 1, 4 and 8</summary>
@@ -64,6 +64,6 @@ fn main() -> steelix::Result<()> {
 }
 ```
 
-`infer` takes one flat `f32` input. Use [`run` for named, integer or multiple inputs](docs/runtime.md#run-a-model). Both reuse the session’s buffers.
+Use `infer` for one flat `f32` input or [`run` for named, integer or multiple inputs](docs/runtime.md#run-a-model). Both reuse buffers.
 
 [Browser CPU and WebGPU](docs/runtime.md#browser) · [CPU and WGPU setup](docs/runtime.md) · [YOLO11n-seg example](docs/runtime.md#verify-a-model) · [Run the benchmarks](docs/performance-comparison.md#reproduce) · [AGPL-3.0-only](https://github.com/boquila/steelix/blob/main/LICENSE)

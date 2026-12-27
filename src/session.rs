@@ -84,31 +84,70 @@ impl SessionBuilder {
     }
     fn commit(
         mut self,
-        read: impl FnMut() -> Result<Model>,
+        mut read: impl FnMut() -> Result<Model>,
         weights: import::Weights<'_>,
     ) -> Result<Session> {
         if let Some(ready) = self.backend.prepare() {
             self.backend = ready;
         }
-        let (mut session, metadata) = self.specialize(read, weights, |graph, repeats| {
-            let single = self.build(graph)?;
-            if repeats == 1 {
-                return Ok(single);
-            }
-            let inputs = expand(&single.inputs.outlets, repeats)?;
-            let outputs = expand(&single.outputs, repeats)?;
-            Ok(Session {
+        let mut model = read()?;
+        if crate::dynamic::required(&model) {
+            ensure!(
+                self.batch.is_none(),
+                "cannot split a data-dependent graph into independent samples"
+            );
+            let metadata = ModelMetadata(std::mem::take(&mut model.properties));
+            let (input, outputs, exec) = crate::dynamic::compile(
+                model,
+                self.shape,
+                &self.shapes,
+                self.backend.dynamic_device()?,
+            )?;
+            return Ok(Session {
                 inputs: Inputs {
-                    outlets: inputs,
+                    outlets: vec![input],
                     ..Default::default()
                 },
-                values: outputs.iter().map(Tensor::buffer).collect(),
+                // Allocate output storage only after the graph has produced
+                // and validated its actual extents.
+                values: outputs
+                    .iter()
+                    .map(|o| Tensor {
+                        shape: o.shape().to_vec(),
+                        data: Vec::new(),
+                        typed: Default::default(),
+                    })
+                    .collect(),
                 outputs,
+                exec,
+                metadata,
                 execution_batch: 1,
-                metadata: ModelMetadata::default(),
-                exec: Box::new(Independent(single)),
-            })
-        })?;
+            });
+        }
+        let mut first = Some(model);
+        let (mut session, metadata) = self.specialize(
+            || first.take().map_or_else(&mut read, Ok),
+            weights,
+            |graph, repeats| {
+                let single = self.build(graph)?;
+                if repeats == 1 {
+                    return Ok(single);
+                }
+                let inputs = expand(&single.inputs.outlets, repeats)?;
+                let outputs = expand(&single.outputs, repeats)?;
+                Ok(Session {
+                    inputs: Inputs {
+                        outlets: inputs,
+                        ..Default::default()
+                    },
+                    values: outputs.iter().map(Tensor::buffer).collect(),
+                    outputs,
+                    execution_batch: 1,
+                    metadata: ModelMetadata::default(),
+                    exec: Box::new(Independent(single)),
+                })
+            },
+        )?;
         session.metadata = metadata;
         let mut slots = Vec::new();
         for (i, outlet) in session.outputs.iter().enumerate() {

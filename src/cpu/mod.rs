@@ -91,7 +91,26 @@ pub(crate) fn vector_support() -> bool {
     narrow::enabled()
 }
 
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn pool(threads: usize) -> Result<rayon::ThreadPool> {
+    let builder = rayon::ThreadPoolBuilder::new().num_threads(threads);
+    #[cfg(windows)]
+    let builder = {
+        let preferred = placement::preferred_cores(threads);
+        builder.start_handler(move |i| {
+            if let Some(&cpu) = preferred.get(i) {
+                placement::prefer(cpu);
+            }
+        })
+    };
+    Ok(builder.build()?)
+}
+
 impl Backend for Cpu {
+    fn dynamic_device(&self) -> Result<crate::backend::DynamicDevice> {
+        Ok(crate::backend::DynamicDevice::Cpu(self.threads))
+    }
+
     fn compile_imported(&self, plan: ImportedPlan) -> Result<Box<dyn Executable>> {
         #[cfg(target_arch = "x86_64")]
         if use_wide() {
@@ -130,4 +149,47 @@ pub(crate) fn execute<'a>(op: &Op, src: impl Fn(usize) -> &'a [f32], dst: &mut [
         return wide::execute(op, src, dst);
     }
     standard::execute(op, src, dst)
+}
+
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+pub(crate) fn gather_rows(
+    dims: [usize; 2],
+    rows: &[(usize, usize)],
+    x: &[f32],
+    w: &[f32],
+    dst: &mut [f32],
+) -> bool {
+    // SAFETY: Each implementation checks all row indices before issuing
+    // vector loads. Select only instructions supported on this processor.
+    #[cfg(target_arch = "x86_64")]
+    if use_wide() {
+        unsafe { wide::gather_rows(dims, rows, x, w, dst) };
+        return true;
+    }
+    if narrow::enabled() {
+        unsafe { standard::gather_rows(dims, rows, x, w, dst) };
+        return true;
+    }
+    false
+}
+
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+pub(crate) fn attention_rows(
+    dims: [usize; 3],
+    scale: f32,
+    inputs: [&[f32]; 3],
+    dst: &mut [f32],
+) -> bool {
+    // SAFETY: Each engine checks the slice lengths before using vector loads.
+    // Only select its entry point if the processor supports its instructions.
+    #[cfg(target_arch = "x86_64")]
+    if use_wide() {
+        unsafe { wide::attention_rows(dims, scale, inputs, dst) };
+        return true;
+    }
+    if narrow::enabled() {
+        unsafe { standard::attention_rows(dims, scale, inputs, dst) };
+        return true;
+    }
+    false
 }

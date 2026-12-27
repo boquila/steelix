@@ -24,7 +24,9 @@ BROADCAST_ERROR = re.compile(
 )
 PHOTOS = ("img.jpg", "embed/2.jpg", "embed/3.jpg", "embed/4.jpg")
 MANIFEST = json.loads(Path(__file__).with_suffix(".json").read_bytes())
-MODELS = MANIFEST["models"]
+# A prepared sample is one input. Only the remaining graphs use the batch sweep.
+MODELS = {name: spec for name, spec in MANIFEST["models"].items() if "sample" not in spec}
+PROFILE_MODELS = {name: spec for name, spec in MANIFEST["models"].items() if "sample" in spec}
 PHOTO_MODELS = {name for name, spec in MODELS.items() if spec.get("photos")}
 SPECIESNET = "SpeciesNetv4.0.0a"
 GEMMA = "embeddinggemma-300m"
@@ -47,6 +49,12 @@ def verify_assets(directory, names, specs=MANIFEST["assets"]):
 def verify_gemma(directory):
     """Verify the graph and its external weights before opening the session."""
     verify_assets(directory, ("model.onnx", "model.onnx_data"), GEMMA_FILES)
+
+
+def hardware_name(device):
+    # Only the final parenthesis is the API. Adapter names may include parentheses.
+    name, sep, api = device.rpartition(" (")
+    return name if sep and api.endswith(")") else device
 
 
 def host_identity(binaries):

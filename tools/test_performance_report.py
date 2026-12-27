@@ -16,6 +16,7 @@ from performance_report import (
     STEM,
     backend_name,
     document,
+    missing_gpu,
     overview,
     percentile,
     plots,
@@ -74,7 +75,10 @@ class ReportTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "compute trace"):
             webgpu_trace.validate(row, "unexpected fallback")
         row["cpu_fallback_allowed"] = True
-        webgpu_trace.validate(row, "allowed fallback")
+        with self.assertRaisesRegex(ValueError, "compute trace"):
+            webgpu_trace.validate(row, "mixed providers")
+        row.update(cpu_ops={}, provider_nodes={"WebGpuExecutionProvider": 5})
+        webgpu_trace.validate(row, "only WebGPU nodes")
 
     def test_webgpu_results_stay_separate_in_the_gate_and_come_from_both_libraries(self):
         import latency_plot
@@ -93,7 +97,7 @@ class ReportTests(unittest.TestCase):
         validate_series(data)
         for model in data["models"]:
             extra = model["windows_webgpu"]
-            self.assertEqual(len(extra["trials"]), 15)
+            self.assertEqual(len(extra["trials"]), 5 * sum("error" not in c for c in extra["checks"]))
             self.assertEqual(len(extra["checks"]), 3)
             self.assertTrue(valid_checks(model))
             rows = list(map(trial_row, model["trials"]))
@@ -104,12 +108,30 @@ class ReportTests(unittest.TestCase):
                     summarize(model, rows)
             extra["checks"].pop()
             self.assertFalse(valid_checks(model))
-            extra["trials"][0]["webgpu_api"] = "vulkan"
-            with self.assertRaisesRegex(ValueError, "mixed WebGPU"):
-                summarize(model, rows)
+            if extra["trials"]:
+                extra["trials"][0]["webgpu_api"] = "vulkan"
+                with self.assertRaisesRegex(ValueError, "mixed WebGPU"):
+                    summarize(model, rows)
         data["models"][0].pop("windows_webgpu")
         with self.assertRaisesRegex(ValueError, "Windows WebGPU"):
             validate_series(data)
+
+    def test_unavailable_graphics_path_is_never_scored(self):
+        from performance_gate import valid_checks
+        from webgpu_trace import UNSUPPORTED
+
+        model = deepcopy(self.raw["models"][0])
+        series = model["windows_webgpu"]
+        row = series["checks"][0]
+        batch = row["batch"]
+        row.clear()
+        row.update(backend="wgpu", runtime="ort", batch=batch, webgpu_api="d3d12", error=UNSUPPORTED)
+        series["trials"] = [t for t in series["trials"] if t["batch"] != batch]
+        self.assertTrue(valid_checks(model))
+        groups = summarize(model, [trial_row(t) for t in model["trials"]])
+        scores = {(dev, b): result for _, dev, b, result in matrix([(model, groups)])}
+        self.assertEqual(set(scores["D3D12", batch].values()), {"missing"})
+        self.assertNotEqual(scores["GPU", batch]["samples_per_second"], "missing")
 
     def test_gate_requires_full_catalog_and_matching_binaries(self):
         hub = json.loads((DOCS / "hub-results.json").read_bytes())
@@ -253,6 +275,8 @@ class ReportTests(unittest.TestCase):
                 self.assertRaisesRegex(ValueError, "provider policy"),
             ):
                 validate_protocol(model)
+            if not any(t["runtime"] == "ort" and t["backend"] == "wgpu" for t in model["trials"]):
+                continue
             for mode in ("timing", "memory", "allocations"):
                 record = next(
                     r
@@ -264,7 +288,7 @@ class ReportTests(unittest.TestCase):
                 with (
                     self.subTest(model=model["model"], mode=mode),
                     patch.dict(
-                        record, cpu_fallback_allowed=not record["cpu_fallback_allowed"]
+                        record, cpu_fallback_allowed=not record.get("cpu_fallback_allowed", False)
                     ),
                     self.assertRaisesRegex(ValueError, "provider policy"),
                 ):
@@ -485,7 +509,8 @@ class ReportTests(unittest.TestCase):
             "checks"
         ]
         for check in checks:
-            check["outputs"][0]["outside_tolerance"] = int(check["runtime"] == "ort")
+            if "error" not in check:
+                check["outputs"][0]["outside_tolerance"] = int(check["runtime"] == "ort")
         note = "Every token vector passed the error and similarity checks."
         self.assertIn("exceeded tolerance in ONNX Runtime.", document(results))
         self.assertIn(note, document(results))
@@ -507,49 +532,35 @@ class ReportTests(unittest.TestCase):
         self.assertEqual(backend_name("ort", "wgpu", "Adapter"), "WebGPU")
         for record in self.trials:
             label = trial_row(record)["backend"]
-            allowed = record["cpu_fallback_allowed"]
-            if allowed:
-                self.assertEqual(
-                    (record["runtime"], record["backend"]), ("ort", "wgpu")
-                )
             if record["backend"] == "cpu":
                 self.assertEqual(label, "CPU")
             elif record["runtime"] == "ort":
-                self.assertEqual(label, "WebGPU + CPU" if allowed else "WebGPU")
+                self.assertEqual(label, "WebGPU")
             else:
                 self.assertTrue(label.startswith("WGPU"))
 
-    def test_fallback_labels_follow_the_recorded_model_and_batch(self):
-        from matplotlib.figure import Figure
+    def test_missing_gpu_runs_have_no_speedup(self):
+        import latency_plot
 
-        results = [
-            (m, summarize(m, list(map(trial_row, m["trials"]))))
-            for m in self.raw["models"]
-        ]
-        for model, groups in results:
+        for model in self.raw["models"]:
+            groups = summarize(model, list(map(trial_row, model["trials"])))
             for device, batch, pair in groups:
-                if device == "GPU":
-                    allowed = model["model"] == "embeddinggemma-300m" and batch == 8
-                    pair["ort"]["backend"] = "WebGPU + CPU" if allowed else "WebGPU"
-        api = results[0][0]["host"].get("ort_webgpu")
-        provider = f"WebGPU ({api})" if api else "WebGPU"
-        if "windows_webgpu" in results[0][0]:
-            provider = "WebGPU (Vulkan and D3D12)"
-        note = f"{provider} + CPU for EmbeddingGemma 300M (B8)."
-        self.assertIn(note, document(results))
-        self.assertIn("Steelix reads token embeddings on CPU.", document(results))
-        with patch.object(Figure, "savefig", autospec=True) as save:
-            overview(results, None)
-            overview(results, None, startup=True)
-            metric_chart(results, MODELS, None)
-        for (fig, _), _ in save.call_args_list:
-            texts = fig.texts + [t for ax in fig.axes for t in ax.texts]
-            self.assertTrue(any(note in t.get_text() for t in texts))
-        for _, groups in results:
-            for device, _, pair in groups:
-                if device == "GPU":
-                    pair["ort"]["backend"] = "WebGPU"
-        self.assertNotIn(f"{provider} + CPU", document(results))
+                if device != "GPU":
+                    continue
+                for rt in pair:
+                    source = model["windows_webgpu"] if rt == "windows" else model
+                    check, = (c for c in source["checks"] if c["backend"] == "wgpu"
+                              and c["batch"] == batch and c["runtime"] == ("ort" if rt == "windows" else rt))
+                    self.assertEqual("samples_per_second" not in pair[rt], missing_gpu(model, check))
+                if all("samples_per_second" not in row for rt, row in pair.items() if rt != "steelix"):
+                    self.assertIsNone(latency_plot.best_ort_rate(pair))
+
+    def test_gpu_filter_uses_placement_for_every_pass(self):
+        model = next(m for m in self.raw["models"] if m["model"] == "embeddinggemma-300m")
+        for row in model["checks"] + model["trials"]:
+            if row["backend"] == "wgpu":
+                strict = {k: v for k, v in row.items() if k != "cpu_fallback_allowed"}
+                self.assertTrue(missing_gpu(model, strict))
 
     def test_reference_matrix(self):
         expected = {
@@ -573,10 +584,20 @@ class ReportTests(unittest.TestCase):
                 "sentence_embedding": [768],
             },
         }
+        from performance_gate import valid_checks
+
         self.assertEqual([m["model"] for m in self.raw["models"]], list(outputs))
+        hosts = [m["host"] for m in self.raw["models"]]
+        self.assertLessEqual(len({h["ort_gpu"] for h in hosts if "ort_gpu" in h}), 1)
+        self.assertTrue(all(dict(h, ort_gpu=None) == dict(hosts[0], ort_gpu=None) for h in hosts))
         for model in self.raw["models"]:
             name = model["model"]
-            self.assertEqual(len(model["trials"]), 60)
+            self.assertTrue(valid_checks(model))
+            self.assertEqual(len(model["trials"]), 5 * sum("error" not in c for c in model["checks"]))
+            gpu = any(t["runtime"] == "ort" and t["backend"] == "wgpu"
+                      for series in (model, model.get("windows_webgpu", {}))
+                      for t in series.get("trials", []))
+            self.assertEqual("ort_gpu" in model["host"], gpu)
             self.assertEqual(model["methodology"]["batch_sizes"], [1, 4, 8])
             self.assertEqual(model["methodology"]["repeats"], 3)
             self.assertGreaterEqual(model["methodology"]["runs"], 100)
@@ -590,7 +611,7 @@ class ReportTests(unittest.TestCase):
                     self.assertEqual(inputs["shape"], [batch, 128])
                 self.assertEqual(len(inputs["samples"]), batch)
                 self.assertRegex(inputs["input_sha256"], r"^[0-9a-f]{64}$")
-            for key in ("host", "binaries", "methodology", "revision", "ort_build"):
+            for key in ("binaries", "methodology", "revision", "ort_build"):
                 self.assertEqual(model[key], self.raw["models"][0][key])
             checks = model["checks"]
             self.assertEqual(len(checks), len(expected))
@@ -605,6 +626,9 @@ class ReportTests(unittest.TestCase):
                         model["inputs"][batch]["model_sha256"],
                     )
             for check in checks:
+                if "error" in check:
+                    self.assertNotIn("outputs", check)
+                    continue
                 batch = check["batch"]
                 self.assertEqual(
                     [(x["name"], x["shape"]) for x in check["outputs"]],
@@ -856,7 +880,7 @@ class ReportTests(unittest.TestCase):
                     for _, groups in results
                     for device, _, pair in groups
                     if startup or device == ("CPU", "GPU")[column]
-                    for runtime in pair
+                    for runtime in pair if field in pair[runtime]
                 ]
                 self.assertEqual([bar.get_width() for bar in ax.patches], expected)
                 self.assertTrue(all(bar.get_x() == 0 for bar in ax.patches))
@@ -891,19 +915,23 @@ class ReportTests(unittest.TestCase):
                             if t["mode"] == "timing"
                             and t["backend"] == backend
                             and t["batch"] == batch
-                            and t["runtime"] == rt
+                            and t["runtime"] == rt and not missing_gpu(model, t)
                         ]
+                        if not values:
+                            continue
                         rates[rt] = median(values)
                         labels.append(f"{min(values):.1f}–{max(values):.1f}")
                     if backend == "wgpu" and "windows_webgpu" in model:
                         values = [
                             batch * len(t["latency_ns"]) * 1e9 / t["elapsed_ns"]
                             for t in model["windows_webgpu"]["trials"]
-                            if t["mode"] == "timing" and t["batch"] == batch
+                            if t["mode"] == "timing" and t["batch"] == batch and not missing_gpu(model, t)
                         ]
-                        labels.append(f"{min(values):.1f}–{max(values):.1f}")
-                        rates["ort"] = max(rates["ort"], median(values))
-                    labels.append(f"{rates['steelix'] / rates['ort'] - 1:+.1%}")
+                        if values:
+                            labels.append(f"{min(values):.1f}–{max(values):.1f}")
+                            rates["ort"] = max(rates.get("ort", 0), median(values))
+                    if len(rates) == 2:
+                        labels.append(f"{rates['steelix'] / rates['ort'] - 1:+.1%}")
             self.assertCountEqual(
                 [
                     t.get_text()
@@ -964,7 +992,9 @@ class ReportTests(unittest.TestCase):
                             for rt, row in pair.items():
                                 if metric == "arena" and rt == "steelix":
                                     continue
-                                if metric == "memory":
+                                if row.get("status") == "missing":
+                                    values.append(None)
+                                elif metric == "memory":
                                     values.append(row[field])
                                 elif metric == "accuracy":
                                     source = model["windows_webgpu"] if rt == "windows" else model
@@ -1068,7 +1098,9 @@ class ReportTests(unittest.TestCase):
             self.assertEqual(json.loads((out / f"{STEM}.json").read_bytes()), self.raw)
             with (out / f"{STEM}.csv").open(encoding="utf-8") as file:
                 rows = list(csv.DictReader(file))
-            for row, trial in zip(rows, self.trials, strict=True):
+            models = {m["model"]: m for m in self.raw["models"]}
+            visible = [t for t in self.trials if not missing_gpu(models[t["model"]], t)]
+            for row, trial in zip(rows, visible, strict=True):
                 self.assertEqual(
                     {k: v for k, v in row.items() if v},
                     {k: str(v) for k, v in trial_row(trial).items() if v is not None},
@@ -1097,7 +1129,7 @@ class ReportTests(unittest.TestCase):
                 self.assertIn(
                     f"assets/performance-{metric}.png", report.split("<details>")[0]
                 )
-            self.assertIn("[ONNX case study](hub.md)", report)
+            self.assertIn("[BoquilaHub](hub.md)", report)
             self.assertIn("python tools/study.py --suite", report)
             self.assertIn("onnx/model.onnx_data", report)
             self.assertIn("INT64 `input_ids` and `attention_mask`", report)

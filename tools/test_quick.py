@@ -1,8 +1,10 @@
 """Quick checks must be isolated from the published release benchmarks."""
+from hashlib import sha256
 import io
 import json
 from pathlib import Path
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
@@ -167,6 +169,43 @@ class QuickCheck(unittest.TestCase):
             (models / "audio.onnx").write_bytes(b"changed")
             with self.assertRaisesRegex(ValueError, "study.json"):
                 quick.stage_hub("audio", (1, 4), work)
+
+    def test_prepared_hub_sample_runs_whole_and_reuses_reference(self):
+        ort = stub_ort()
+        ref = ort.InferenceSession.return_value
+        ref.get_inputs.return_value = [SimpleNamespace(name="xyz")]
+        ref.get_outputs.return_value = [SimpleNamespace(name="logits")]
+        scores = np.array([0.5, 0.50001], np.float32)
+        ref.run.return_value = [scores]
+        xyz = np.arange(6, dtype=np.float32).reshape(2, 3)
+        with tempfile.TemporaryDirectory() as tmp, patch.object(quick, "CACHE", Path(tmp) / "quick"), \
+                patch.object(quick, "build") as build, patch.dict("sys.modules", onnxruntime=ort), \
+                patch.object(quick.suite, "launch") as run, patch("sys.stdout", new_callable=io.StringIO):
+            root = Path(tmp)
+            graph, sample = root / "example.onnx", root / "xyz.npy"
+            graph.write_bytes(b"graph")
+            np.save(sample, xyz)
+            spec = dict(source=graph.name, sha256=quick.study.digest(graph), sample="xyz")
+            case = dict(file=sample.name, sha256=quick.study.digest(sample), shape=[2, 3],
+                        input_sha256=sha256(xyz.tobytes()).hexdigest())
+            work = quick.CACHE / "hub/example/1"
+            work.mkdir(parents=True)
+            (work / "outputs.json").write_text('[["logits", [2]]]')
+            run.return_value = dict(load_ns=100, elapsed_ns=1e9, latency_ns=[1e6]), None
+            args = ["example", "--study", "hub", "--dir", tmp, "--backend", "cpu"]
+            with patch.dict(quick.study.PROFILE_MODELS, example=spec), \
+                    patch.dict(quick.study.MANIFEST["models"], example=spec), \
+                    patch.dict(quick.study.MANIFEST["samples"], xyz=case):
+                with patch("sys.stderr"), self.assertRaises(SystemExit):
+                    quick.main([*args, "--batch", "4"])
+                build.assert_not_called()
+                scores.tofile(work / "out0.bin")
+                self.assertEqual(quick.main(args), 0)
+                self.assertTrue((work / "unbatched").exists())
+                scores[::-1].tofile(work / "out0.bin")
+                self.assertEqual(quick.main(args), 1)
+                ref.run.assert_called_once()
+                np.testing.assert_array_equal(ref.run.call_args.args[1]["xyz"], xyz)
 
     def test_pinned_suite_links_never_receive_another_graph(self):
         with tempfile.TemporaryDirectory() as tmp, patch.dict(quick.suite.PINNED_MODELS, {}), \

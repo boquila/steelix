@@ -10,6 +10,7 @@ import subprocess
 from pathlib import Path
 
 import numpy as np
+import webgpu_trace
 from benchmark_io import checked_outputs, valid_timing
 from study import (
     BACKENDS,
@@ -171,6 +172,8 @@ def compare(directory, reference_outputs):
 
 
 def failed(row):
+    if row.get("error") == webgpu_trace.UNSUPPORTED:
+        return row.get("runtime") != "ort" or row.get("backend") != "wgpu" or bool(row.get("trials"))
     return (
         "error" in row
         or not row.get("outputs")
@@ -183,7 +186,7 @@ def reusable(cached, current):
 
 
 def measure(info, exe, work, env, save):
-    """Retry only known provider or graph shape errors. Keep the failed joint result."""
+    """Retry only known graph shape errors. Keep the failed joint result."""
     backend = info["backend"]
     runtime = info["runtime"]
     batch = info["shape"][0]
@@ -197,8 +200,6 @@ def measure(info, exe, work, env, save):
         and (not info["native"] or info.get("native_error"))
     ):
         settings["ORT_SEQUENTIAL"] = "1"
-    if info.get("cpu_fallback_allowed"):
-        settings["ORT_ALLOW_CPU_FALLBACK"] = "1"
 
     def launch():
         return subprocess.run(
@@ -213,14 +214,6 @@ def measure(info, exe, work, env, save):
     p = launch()
     if (
         runtime == "ort"
-        and backend == "wgpu"
-        and p.returncode
-        and "fallback to CPU" in p.stderr
-    ):
-        settings["ORT_ALLOW_CPU_FALLBACK"] = "1"
-        p = launch()
-    if (
-        runtime == "ort"
         and batch > 1
         and p.returncode
         and "ORT_SEQUENTIAL" not in settings
@@ -233,6 +226,10 @@ def measure(info, exe, work, env, save):
             settings["ORT_SEQUENTIAL"] = "1"
             p = launch()
     if p.returncode:
+        if (runtime == "ort" and backend == "wgpu" and not info.get("trials")
+                and webgpu_trace.ORT_CPU_REQUIRED in p.stderr):
+            info["error"] = webgpu_trace.UNSUPPORTED
+            return
         raise RuntimeError(p.stderr[-450:])
     data = json.loads(p.stdout)
     if not valid_timing(data, info["runs"]):
@@ -252,7 +249,6 @@ def measure(info, exe, work, env, save):
     for key, value in (
         ("device", data["device"]),
         ("execution_batch", execution),
-        ("cpu_fallback_allowed", "ORT_ALLOW_CPU_FALLBACK" in settings),
     ):
         if info.setdefault(key, value) != value:
             raise ValueError(f"{key} changed between trials")
@@ -296,7 +292,7 @@ def run(args, backend, batch, runtimes, photos=None):
     shader_cache = BIN.parent / "shader-cache"
     shader_cache.mkdir(exist_ok=True, parents=True)
     env["__GL_SHADER_DISK_CACHE_PATH"] = str(shader_cache)
-    for key in ("ORT_ALLOW_CPU_FALLBACK", "ORT_SEQUENTIAL", "SAVE_OUTPUTS", "ORT_WEBGPU_API", "ORT_PROFILE_PATH", "ORT_CPU_NO_OPT"):
+    for key in ("ORT_SEQUENTIAL", "SAVE_OUTPUTS", "ORT_WEBGPU_API", "ORT_PROFILE_PATH", "ORT_CPU_NO_OPT"):
         env.pop(key, None)
     if getattr(args, "dawn_vulkan", None):
         env["ORT_WEBGPU_API"] = "vulkan"
@@ -372,7 +368,7 @@ def run(args, backend, batch, runtimes, photos=None):
                     backend,
                     batch,
                     rt,
-                    "FAILED",
+                    "UNAVAILABLE" if case["error"] == webgpu_trace.UNSUPPORTED else "FAILED",
                     case["error"][:150],
                     flush=True,
                 )

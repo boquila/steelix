@@ -1,80 +1,80 @@
-# Case study · Switching ONNX runtimes
+# BoquilaHub · 54 ONNX models
 
-**Steelix won 288/288 median latency comparisons.** A win requires at least 1.10× ONNX Runtime’s median speed, a lead in all five trials and passing output checks.
+**Steelix won 262/262 median latency comparisons** on CPU and Vulkan (Steelix WGPU vs ONNX Runtime WebGPU). 62 Vulkan pairs unavailable. Wins require ≥1.10× speedup, a lead every trial and passing output checks.
 
-All 36 models ran on Steelix CPU and WGPU (Vulkan HAL) at batches 1, 2, 4 and 8. 34/36 matched every raw value within tolerance.
+Steelix differed on CAI UK YOLO10x, CAI UK YOLO26x. All measured paths matched detections scoring ≥0.001 on four photos. ONNX Runtime CPU optimizations also shifted lower scores.
+- **ONNX Runtime WebGPU/Vulkan and ONNX Runtime WebGPU/D3D12 unavailable** on 18 profiled models.
 
-**Steelix raw outputs outside tolerance** · CAI UK YOLO10x, CAI UK YOLO26x. ONNX Runtime CPU matched the reference. ONNX Runtime WebGPU/Vulkan also exceeded tolerance with CPU fallback allowed. Only boxes below 0.001 differed on these detectors. Both runtimes on both backends matched all detections scoring at least 0.001 on four photos. Changing ONNX Runtime CPU graph optimizations also moved low-scoring boxes.
+![Time and speedup per input](assets/hub-batch-1.png)
 
-**[Batching](#batching)** · Steelix gained more from batching in 39/78 comparisons on variable-batch models. Steelix processed all larger batches jointly. ONNX Runtime used one call per sample for 23 fixed-size exports. It also retried OWL one sample at a time after a batch error.
+## Startup and latency
 
-[Steelix `5e9a057`](https://github.com/boquila/steelix/commit/5e9a0577dff2589317635bb6ad2791bae84a106a) · [Model source](https://boquila.org/hub) · [Study inputs](../tools/study.json) · [Raw timings and errors](hub-results.json) · [Detailed benchmarks](performance-comparison.md) · [Ultralytics](ultralytics.md)
+![Throughput, load, first and warm times](assets/hub-profiles-speed.png)
 
-![Median latency and speedup for one sample on Steelix and ONNX Runtime](assets/hub-batch-1.png)
+p95 and p99 both measure each trial’s slowest call.
+
+![Warm latency](assets/hub-profiles-latency.png)
+
+## Memory and allocations
+
+Separate 5-call passes. Rust and Windows heap counts overlap. Pool requests can reuse storage.
+
+![Peak RAM and graphics memory](assets/hub-profiles-memory.png)
+
+![Rust allocations](assets/hub-profiles-allocations.png)
+
+![Windows heap counts](assets/hub-profiles-heap.png)
+
+<details>
+<summary>Output checks and profiles</summary>
+
+![Differences from ONNX Runtime CPU](assets/hub-profiles-errors.png)
+
+[Trials](hub-profiles.json) · [Measurements](hub-profiles.csv) · [Losses, ties and gaps](hub-profiles-audit.csv)
+
+Steelix `6beae006f9a6` · 3 trials × 10 calls after 2 warm-ups, rotating order.
+
+</details>
 
 ## Batching
 
-Gains compare each runtime with its own single-input speed. † marks one call per sample. ‡ means ONNX Runtime allowed CPU fallback with WebGPU at either batch size.
+Steelix ran whole batches. ONNX Runtime ran 23 fixed-size exports sequentially. It retried OWL sequentially after a batch error. Steelix gained more from batching in 35/54 comparisons. Gains compare each runtime’s throughput with batch 1. One scan counts as one input.
 
-![Throughput gain at batches 2, 4 and 8 on models with a variable batch size](assets/hub-batching.png)
+![Throughput gains on variable batches](assets/hub-batching.png)
 
 <details>
-<summary>Batch 2 · Time and speedup for all 36 models</summary>
+<summary>Batch 2</summary>
 
-![Median latency and speedup per batch of 2 inputs](assets/hub-batch-2.png)
+![Time and speedup at batch 2](assets/hub-batch-2.png)
 
 </details>
 
 <details>
-<summary>Batch 4 · Time and speedup for all 36 models</summary>
+<summary>Batch 4</summary>
 
-![Median latency and speedup per batch of 4 inputs](assets/hub-batch-4.png)
-
-</details>
-
-<details>
-<summary>Batch 8 · Time and speedup for all 36 models</summary>
-
-![Median latency and speedup per batch of 8 inputs](assets/hub-batch-8.png)
+![Time and speedup at batch 4](assets/hub-batch-4.png)
 
 </details>
 
 <details>
-<summary>How to read the results</summary>
+<summary>Batch 8</summary>
 
-| Measure | Method |
+![Time and speedup at batch 8](assets/hub-batch-8.png)
+
+</details>
+
+<details>
+<summary>Method and reproduction</summary>
+
+| Setting | Value |
 | --- | --- |
-| Throughput gain | Inputs per second at batch 2, 4 or 8 divided by the same runtime’s rate at batch 1. Rates use the median across trials. Only variable-batch exports appear. |
-| Speedup | ONNX Runtime (ORT) median time divided by Steelix median time. Above 1× favors Steelix. |
-| Timing | Five pairs of fresh processes, alternating runtime order. Each uses two warm-ups and five timed batches. Bars show the median of trial medians. Comparisons use unrounded times. |
-| Clear leads | Both runtimes must pass output checks, allowing verified low-score changes. A ~ marks a smaller or inconsistent lead. |
-| Hardware | AMD Ryzen 9 9950X3D 16-Core Processor · 8 CPU inference threads · Windows-11-10.0.26300-SP0 · NVIDIA GeForce RTX 5080 |
-| CPU setup | The thread count applies to inference. Setup can use additional workers. Steelix prefers separate cores sharing one cache. ONNX Runtime uses its default placement. |
-| Devices | Steelix WGPU (Vulkan HAL) and ORT rel-1.31.0 WebGPU (Vulkan) with CPU fallback disabled first. ‡ marks a retry with CPU fallback allowed. A dash means no comparable timing. |
-| Inputs | Both runtimes used the same ONNX graph and seeded random FP32 inputs. HerdNet uses 512 × 512 pixels. AudioBirds uses 469 time steps. |
-| Reference | Each sample separately in Python ONNX Runtime 1.27.0 CPU. Check names, shapes and every float against `0.0001 + 0.0001 × abs(reference)`. Integer labels and boolean masks must match exactly. |
-| Batches | The joint count requires Steelix to process the whole batch together on both backends. Fixed batch-1 exports use one ORT call per sample. If a dynamic batch hits a known shape error, the JSON retains it under `native_error` and reports separate calls. |
-| Scope | Preloaded input through host-readable outputs. Excludes model load and preprocessing. When ORT runs one sample at a time, it releases each result before the next call. We assemble those results for validation outside the timer. |
+| Hardware | AMD Ryzen 9 9950X3D 16-Core Processor · 8 inference threads · NVIDIA GeForce RTX 5080 · Windows-11-10.0.26300-SP0 |
+| [Batch timings](hub-results.json) | ONNX Runtime rel-1.31.0 · [Steelix `5e9a057`](https://github.com/boquila/steelix/commit/5e9a0577dff2589317635bb6ad2791bae84a106a) · 5 trials × 5 calls after 2 warm-ups. Preloaded inputs to readable outputs. |
+| Speedup | ONNX Runtime ÷ Steelix time, median of trial medians |
+| Checks | Steelix on both backends, ONNX Runtime on the tested backend. Exact names, shapes, integers and masks. Float tolerance `0.0001 × (1 + abs(reference))`. |
+| Reference | ONNX Runtime CPU per input (Python 1.27.0 for batches). The species sample also appeared in training. |
+| — | No result on the selected device alone. |
+
+[Inputs](../tools/study.json) · [Reproduce](../tools/ultralytics/README.md#boquilahub) · Redraw with `python tools/study_report.py --render`.
 
 </details>
-
-## Reproduce
-
-Install the [benchmark dependencies](performance-comparison.md#reproduce). Stage the [pinned graphs](../tools/study.json) once. The sweep tests both backends at all four batch sizes, then checks the two detectors on four photos.
-
-```sh
-python tools/study.py
-cargo build --release --locked --bins --manifest-path tools/benchmark/Cargo.toml --target-dir target/benchmark
-python tools/ultralytics/dawn.py
-python tools/benchmark_models.py study --dawn-vulkan target/ultralytics/dawn/build/webgpu_dawn.dll
-```
-
-| Task | Command or option |
-| --- | --- |
-| Compare your own graphs | `python tools/benchmark_models.py pair cpu --models DIRECTORY --batch 1` |
-| One model | Add `--only dinov3-vits16` |
-| Detector photos | Included in the study. Add `--photos DIRECTORY` to `pair cpu` or `pair wgpu` to check your own photos. |
-| Publish | `python tools/study_report.py` |
-| Redraw saved results | `python tools/study_report.py --render` |
-
-Execution failures and raw mismatches return a nonzero exit code after the sweep.

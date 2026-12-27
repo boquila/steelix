@@ -33,7 +33,19 @@ impl ImportedPlan {
     }
 }
 
+#[doc(hidden)]
+pub enum DynamicDevice {
+    Cpu(usize),
+    #[cfg(all(feature = "wgpu", not(target_family = "wasm")))]
+    Gpu(crate::gpu::DeviceContext),
+}
+
 pub trait Backend {
+    #[doc(hidden)]
+    fn dynamic_device(&self) -> Result<DynamicDevice> {
+        anyhow::bail!("backend does not support data-dependent shapes")
+    }
+
     /// Optionally start device setup during model import. The returned
     /// backend owns this session's setup and any batch fallback attempts.
     fn prepare(&self) -> Option<Box<dyn Backend>> {

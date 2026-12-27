@@ -2,6 +2,7 @@
 mod arena;
 pub mod backend;
 pub mod cpu;
+mod dynamic;
 #[cfg(feature = "wgpu")]
 pub mod gpu;
 mod import;

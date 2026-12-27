@@ -1,110 +1,94 @@
 # Ultralytics · Switching ONNX runtimes
 
-**Steelix led median throughput on CPU and Vulkan for every model and batch size.** Timings include cases with [prediction differences](#output-checks).
+**Steelix led 510/510 CPU and Vulkan throughput comparisons.** Some [predictions differed](#output-checks).
 
-Steelix WGPU and ONNX Runtime WebGPU both use Vulkan here. Some WebGPU operations ran on CPU. The [five-model comparison](performance-comparison.md) also tests Direct3D 12.
+Steelix WGPU vs ONNX Runtime WebGPU on Vulkan. 150 GPU-only comparisons unavailable.
 
-**[Empty Vulkan shader cache](#all-metrics)** · Steelix took longer to load and delivered the first prediction sooner for every model and batch. Peak RAM was usually higher in Steelix.
+[Empty shader cache](#all-metrics) · Steelix loaded slower and returned the first prediction sooner. Peak RAM was usually higher.
 
-[**All 110 models in one scrollable plot**](assets/ultralytics-all.svg?raw=1) · Search with Ctrl+F · Batches 1, 4 and 8 · 100 timed calls per setting
+[All 110 models](assets/ultralytics-all.svg?raw=1) · [By task](#find-a-model) · [CSV](ultralytics.csv) · [Raw trials](ultralytics.json.gz) · [Reproduce](../tools/ultralytics/README.md)
 
-[![Inputs per second, warm latency and gain at batches 1, 4 and 8](assets/ultralytics-overview.png)](assets/ultralytics-overview.png)
-
-Each Ultralytics batch takes one call, whether it contains 1, 4 or 8 inputs. Compare bars within the same group and backend. Each model gets equal weight.
-
-[Find a model](#find-a-model) · [All metrics](#all-metrics) · [Exact values and exceptions](ultralytics.csv) · [Raw trials and output checks](ultralytics.json.gz) · [Reproduce](../tools/ultralytics/README.md)
-
-## All metrics
-
-**Shared** lets the driver reuse GPU programs cached during validation. **Empty** measures first use in a separate sweep with a new NVIDIA shader cache for each launch. Both use fresh processes.
-
-[![Steelix and ONNX Runtime wins, ties and missing results per metric](assets/ultralytics-metrics.png)](assets/ultralytics-metrics.png)
-
-[**Scaling**](#batching-and-memory) compares each runtime with its own batch 1. A runtime can scale better and still process fewer inputs per second.
-
-## Two case studies
-
-[![Ultralytics and BoquilaHub throughput by batch strategy](assets/ultralytics-studies.png)](assets/ultralytics-studies.png)
-
-Ultralytics used Steelix [`825631b`](https://github.com/boquila/steelix/commit/825631bad23047416ba9f589386c563dcd4d55d8). BoquilaHub used [Steelix `5e9a057`](https://github.com/boquila/steelix/commit/5e9a0577dff2589317635bb6ad2791bae84a106a). Both runs used the same PC, ONNX Runtime release and Vulkan library. Each gain compares the two runtimes within one study.
-
-Ultralytics uses [preprocessed photos and crops](../tools/ultralytics/cases.py). BoquilaHub uses [random inputs from a fixed seed](../tools/benchmark_models.py) for timing and photos for separate detector checks.
-
-| Group | Larger batches |
-| --- | --- |
-| Ultralytics | One call on both runtimes |
-| [BoquilaHub](hub.md) · joint | Both runtimes process the full batch together |
-| BoquilaHub · ORT serial | ONNX Runtime processes inputs one at a time for at least one setting |
-
-Each trial times 20 batches after 3 warm-ups for Ultralytics and 5 batches after 2 warm-ups for BoquilaHub. With serial execution, a batch of 8 takes 8 calls.
+[![Inputs per second, warm latency and gain by batch](assets/ultralytics-overview.png)](assets/ultralytics-overview.png)
 
 ## Startup and slower calls
 
-**First result** includes loading and one inference. **Warm** is the median after warm-up. Bars show the geometric mean across models in each task.
+**First** includes loading. **Warm** is the median after warm-up.
 
-[![Model load, first result and warm result in milliseconds with shared and empty shader caches](assets/ultralytics-load.png)](assets/ultralytics-load.png)
+[![Load, first and warm times in milliseconds](assets/ultralytics-load.png)](assets/ultralytics-load.png)
 
-Sort 100 calls per model from fastest to slowest. **p95** is call 95 and **p99** is the second slowest. Each bar shows the geometric mean across models in one task.
+**p95** and **p99** are calls 95 and 99 of 100, fastest first.
 
-[![Mean, median, p95 and p99 latency per batch](assets/ultralytics-latency.png)](assets/ultralytics-latency.png)
+[![Mean, median, p95 and p99 milliseconds per batch](assets/ultralytics-latency.png)](assets/ultralytics-latency.png)
+
+## All metrics
+
+**Shared** can reuse GPU programs from validation. **Empty** starts with a fresh NVIDIA shader cache.
+
+[![Wins, ties and missing results by metric](assets/ultralytics-metrics.png)](assets/ultralytics-metrics.png)
+
+## Two case studies
+
+[![Throughput by batch strategy](assets/ultralytics-studies.png)](assets/ultralytics-studies.png)
+
+Ultralytics · Steelix [`825631b`](https://github.com/boquila/steelix/commit/825631bad23047416ba9f589386c563dcd4d55d8) · [BoquilaHub batch sweep](hub.md#batching) · [Steelix `5e9a057`](https://github.com/boquila/steelix/commit/5e9a0577dff2589317635bb6ad2791bae84a106a). Same PC, ONNX Runtime and Vulkan library. Gains compare runtimes within each study.
+
+**Joint** runs one batch per call. **ORT serial** runs one input per call in some ONNX Runtime tests.
 
 ## Find a model
 
-| Task | Inputs per second | Milliseconds per batch |
+| Task | Inputs/s | ms/batch |
 | --- | --- | --- |
-| Detection | [Throughput](assets/ultralytics-detect.png) | [Median, p95 and p99](assets/ultralytics-detect-tails.png) |
-| Instance masks | [Throughput](assets/ultralytics-segment.png) | [Median, p95 and p99](assets/ultralytics-segment-tails.png) |
-| Pose | [Throughput](assets/ultralytics-pose.png) | [Median, p95 and p99](assets/ultralytics-pose-tails.png) |
-| Classification | [Throughput](assets/ultralytics-classify.png) | [Median, p95 and p99](assets/ultralytics-classify-tails.png) |
-| Rotated boxes & text | [Throughput](assets/ultralytics-obb.png) | [Median, p95 and p99](assets/ultralytics-obb-tails.png) |
-| Semantic masks | [Throughput](assets/ultralytics-semantic.png) | [Median, p95 and p99](assets/ultralytics-semantic-tails.png) |
-| Depth | [Throughput](assets/ultralytics-depth.png) | [Median, p95 and p99](assets/ultralytics-depth-tails.png) |
-| Re-identification | [Throughput](assets/ultralytics-reid.png) | [Median, p95 and p99](assets/ultralytics-reid-tails.png) |
-| Read text | [Throughput](assets/ultralytics-recognition.png) | [Median, p95 and p99](assets/ultralytics-recognition-tails.png) |
-| Text orientation | [Throughput](assets/ultralytics-orientation.png) | [Median, p95 and p99](assets/ultralytics-orientation-tails.png) |
+| Detection | [Rate](assets/ultralytics-detect.png) | [Latency](assets/ultralytics-detect-tails.png) |
+| Instance masks | [Rate](assets/ultralytics-segment.png) | [Latency](assets/ultralytics-segment-tails.png) |
+| Pose | [Rate](assets/ultralytics-pose.png) | [Latency](assets/ultralytics-pose-tails.png) |
+| Classification | [Rate](assets/ultralytics-classify.png) | [Latency](assets/ultralytics-classify-tails.png) |
+| Rotated boxes & text | [Rate](assets/ultralytics-obb.png) | [Latency](assets/ultralytics-obb-tails.png) |
+| Semantic masks | [Rate](assets/ultralytics-semantic.png) | [Latency](assets/ultralytics-semantic-tails.png) |
+| Depth | [Rate](assets/ultralytics-depth.png) | [Latency](assets/ultralytics-depth-tails.png) |
+| Re-identification | [Rate](assets/ultralytics-reid.png) | [Latency](assets/ultralytics-reid-tails.png) |
+| Read text | [Rate](assets/ultralytics-recognition.png) | [Latency](assets/ultralytics-recognition-tails.png) |
+| Text orientation | [Rate](assets/ultralytics-orientation.png) | [Latency](assets/ultralytics-orientation-tails.png) |
 
 ## Batching and memory
 
-[![Throughput at batches 4 and 8 relative to batch 1](assets/ultralytics-batching.png)](assets/ultralytics-batching.png)
+Scaling compares each runtime with its own batch 1.
 
-[![Peak RAM and highest sampled VRAM in MiB with shared and empty shader caches](assets/ultralytics-memory.png)](assets/ultralytics-memory.png)
+[![Throughput gains at batches 4 and 8](assets/ultralytics-batching.png)](assets/ultralytics-batching.png)
+
+[![Peak RAM and sampled VRAM in MiB](assets/ultralytics-memory.png)](assets/ultralytics-memory.png)
 
 [![Rust and Windows heap requests and bytes per call](assets/ultralytics-allocations.png)](assets/ultralytics-allocations.png)
 
-The Rust allocator and AddressSanitizer (ASan) can count the same request. The [CSV](ultralytics.csv) lists these and ONNX Runtime’s memory pool separately.
+Rust and AddressSanitizer counts overlap. The CSV separates ONNX Runtime pool activity.
 
 ## Output checks
 
-[![Raw output checks against ONNX Runtime CPU](assets/ultralytics-accuracy.png)](assets/ultralytics-accuracy.png)
+[![Raw outputs vs ONNX Runtime CPU](assets/ultralytics-accuracy.png)](assets/ultralytics-accuracy.png)
 
-**Image API** · All 552 decoded checks across 92 models met the [application tolerances](../tools/ultralytics/compare.py). The [adapter](../tools/ultralytics/steelix.patch) and [original application](https://github.com/ultralytics/inference/tree/8dae36952d506a974f9b4def561de247bb23df83) used the same photos. This check is separate from runtime timing.
+The [adapter](../tools/ultralytics/steelix.patch) passed all 552 [prediction checks](../tools/ultralytics/compare.py) against the [original app](https://github.com/ultralytics/inference/tree/8dae36952d506a974f9b4def561de247bb23df83) on identical photos across 92 models. These checks are untimed.
 
 <details>
-<summary>How to read the differences</summary>
+<summary>Raw differences</summary>
 
-| Check | Meaning |
+| Label | Meaning |
 | --- | --- |
-| Within tolerance | All outputs agree within absolute and relative tolerances of 0.0001. Task decisions match. |
-| Low scores | Detections scoring at least 0.001 match. Small differences below the cutoff also occurred in the CPU control with optimizations disabled. |
-| Reordered | The same detections appeared in a different order. The raw comparison still records a mismatch. |
-| Raw difference | Values exceeded tolerance, including mixed reordering and score differences. |
-| Prediction Δ | A decision changed, or a detection at or above 0.001 had a field outside tolerance after matching. Even a single changed pixel counts. |
-
-The [CSV](ultralytics.csv) includes score cutoffs, changed decisions, similarity of tracking features and WebGPU node counts. The [archive](ultralytics.json.gz) keeps per-output checks, controls and image API errors.
+| Within tolerance | Decisions match. Absolute and relative tolerances are 0.0001. |
+| Low scores | Detections scoring ≥0.001 match. Disabling CPU optimizations also changed lower scores. |
+| Reordered | Same detections, different order. |
+| Raw difference | Values outside tolerance, possibly reordered. |
+| Prediction Δ | Changed decision, even one pixel, or mismatched detection field at ≥0.001. |
 
 </details>
 
 <details>
-<summary>Hardware, inputs and timing</summary>
+<summary>Method</summary>
 
-- Steelix [`825631b`](https://github.com/boquila/steelix/commit/825631bad23047416ba9f589386c563dcd4d55d8) · ONNX Runtime `rel-1.31.0`
-- Windows · AMD Ryzen 9 9950X3D 16-Core Processor · NVIDIA GeForce RTX 5080 (Vulkan HAL). Both CPU runners use eight threads.
-- The same standalone FP32 graph and input bytes go to both runtimes. The [catalog](../tools/ultralytics/README.md) includes every ONNX download in the pinned app and both RT-DETR exports. Image models use fixed batches. Tracking and text helpers use their released dynamic graphs.
-- A separate trace identifies operations that ONNX Runtime WebGPU assigned to the CPU with the [Vulkan build](../tools/ultralytics/README.md#match-the-graphics-api).
-- The main timing test alternates runtime order across five trials. Each fresh process warms up three times before twenty timed calls. Throughput divides timed inputs by elapsed time. We take the median of five trials for throughput, load, first result, mean and median latency. Tail percentiles pool all 100 calls. Task plots use geometric means for rates and times and arithmetic means for memory and allocations.
-- Timing includes transfers and ends with outputs available on the host. Loading, image preparation, drawing and profiling are separate. Separate ten-call passes measure memory, Rust allocations and the Windows heap. Memory includes startup.
-- The [published procedure](../tools/ultralytics/README.md#reproduce-both-studies) measures **Shared** first. For **Empty**, each launch must write to a fresh NVIDIA shader cache. Startup uses the median of three launches. A fourth measures memory through startup, three warm-ups and ten calls. Windows may reuse model files in both tests.
-- RAM uses the Windows peak working set. DXGI sums process-local video memory across adapters roughly every 5 ms and once at the end. Short VRAM spikes may go unobserved.
-- Each runtime comparison appears on both rows of the CSV. Filter to one runtime to count outcomes.
+- Windows · AMD Ryzen 9 9950X3D 16-Core Processor · NVIDIA GeForce RTX 5080 (Vulkan HAL) · 8 CPU threads · ONNX Runtime `rel-1.31.0`
+- Identical FP32 graphs and inputs. Timing includes transfers to host memory. Loading, preprocessing, drawing and profiling excluded.
+- Five alternating trials in fresh processes. Ultralytics uses 3 warm-ups and 20 [photo batches](../tools/ultralytics/cases.py). The BoquilaHub sweep uses 2 warm-ups and 5 [seeded batches](../tools/benchmark_models.py), with separate detector photos.
+- Median across trials except pooled p95 and p99. Task means are geometric for rates and times, arithmetic for memory and allocations. Averages require complete groups.
+- [Shared first](../tools/ultralytics/README.md#reproduce-both-studies). Empty uses three launches for median startup and a fourth for memory. Windows may cache model files throughout.
+- Separate 10-call memory, Rust and heap passes. Peak RAM includes startup. DXGI samples process VRAM every ~5 ms and at exit. Brief peaks can be missed.
+- Count outcomes on one runtime’s CSV rows.
 
 </details>

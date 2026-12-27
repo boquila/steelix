@@ -278,6 +278,10 @@ fn fuse_stores(p: &mut Plan) {
 
 #[cfg(not(target_family = "wasm"))]
 impl Backend for Wgpu {
+    fn dynamic_device(&self) -> Result<DynamicDevice> {
+        Ok(DynamicDevice::Gpu(Self::open()?))
+    }
+
     fn prepare(&self) -> Option<Box<dyn Backend>> {
         opening::start()
     }
@@ -298,7 +302,7 @@ type Compiled = Box<Runner>;
 #[cfg(not(target_family = "wasm"))]
 type Compiled = Box<dyn Executable>;
 
-type DeviceContext = (w::Adapter, w::Device, w::Queue);
+pub(crate) type DeviceContext = (w::Adapter, w::Device, w::Queue);
 
 impl Wgpu {
     #[cfg(not(target_family = "wasm"))]
@@ -398,7 +402,16 @@ impl Wgpu {
         if available.max_compute_workgroup_storage_size >= shader::LARGE_TILE_BYTES {
             required_limits.max_compute_workgroup_storage_size = shader::LARGE_TILE_BYTES;
         }
+        // Open once, including optional shape arithmetic when supported.
+        let mut required_features = w::Features::empty();
+        if adapter.features().contains(crate::dynamic::gpu::FEATURES)
+            && available.max_immediate_size >= 16
+        {
+            required_features = crate::dynamic::gpu::FEATURES;
+            required_limits.max_immediate_size = 16;
+        }
         let (device, queue) = pollster::block_on(adapter.request_device(&w::DeviceDescriptor {
+            required_features,
             required_limits,
             // Vulkan replay packs almost everything into one arena. Large
             // reservations for the few small buffers just pin unused VRAM.

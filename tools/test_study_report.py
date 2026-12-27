@@ -10,6 +10,9 @@ from unittest.mock import patch
 
 from batch_scaling import hub_scaling
 from benchmark_models import detection_errors, failed, reusable
+import point_cloud_report as profiles
+import webgpu_trace
+from study import MANIFEST, PROFILE_MODELS
 from study_report import (
     BACKENDS,
     BATCHES,
@@ -22,6 +25,7 @@ from study_report import (
     low_score_only,
     matches,
     paired_snapshot,
+    profile_rows,
     render,
     validate_coverage,
     win_count,
@@ -238,7 +242,6 @@ class StudyReportTests(unittest.TestCase):
     def test_explicit_execution_policy_and_serial_retry_reason(self):
         reason = "right operand cannot broadcast on dim 0"
         for name, label, key, value in (
-            ("dinov3-vits16", "ort-wgpu-4", "cpu_fallback_allowed", None),
             ("dinov3-vits16", "ort-wgpu-8", "cpu_fallback_allowed", 1),
             ("dinov3-vits16", "steelix-wgpu-4", "cpu_fallback_allowed", True),
             ("dinov3-vits16", "ort-cpu-1", "execution_batch", True),
@@ -316,6 +319,23 @@ class StudyReportTests(unittest.TestCase):
         self.assertFalse(clear_lead(case(100, 100, 100, 100, 121), base))
         self.assertFalse(clear_lead(case(115, 115, 115, 115, 115), base))
 
+    def test_profile_checks_are_backend_specific_for_the_baseline(self):
+        from test_point_cloud_report import fixture
+
+        raw, models = fixture()
+        results, _ = profiles.collect(raw, models)
+        model = raw["models"][0]
+        baseline = dict(model, **{"steelix-wgpu-1": {"device": "GPU (Vulkan)"}})
+        case = profile_rows(results, {"other": baseline})["instance"]
+        for key in ("steelix-cpu-1", "steelix-wgpu-1", "ort-cpu-1", "ort-wgpu-1"):
+            row = case[key]
+            row["status"] = "different" if key == "ort-wgpu-1" else "matched"
+            row["trials"] = [{"latency_ns": [1 if key.startswith("steelix") else 2]}] * row["repeats"]
+        self.assertEqual(win_count({"instance": case}, "cpu", 1), (1, 1))
+        self.assertEqual(win_count({"instance": case}, "wgpu", 1), (0, 1))
+        case["steelix-cpu-1"]["trials"].pop()
+        self.assertEqual(win_count({"instance": case}, "cpu", 1), (0, 1))
+
     def test_vulkan_paths_on_same_adapter_are_labelled_and_other_devices_rejected(self):
         rows = deepcopy(self.rows)
         row = next(iter(rows.values()))
@@ -329,6 +349,18 @@ class StudyReportTests(unittest.TestCase):
             row["steelix-wgpu-8"]["device"] = other
             with self.assertRaisesRegex(ValueError, "Device changed"):
                 validate_coverage(rows, [f"{n}.onnx" for n in MODELS])
+
+    def test_gpu_rejection_keeps_cpu_and_photo_controls(self):
+        name = "cai_uk_mammals_yolo10x_v1.0.0"
+        row = deepcopy(self.rows[name])
+        for batch in BATCHES:
+            row[f"ort-wgpu-{batch}"] = {"error": webgpu_trace.UNSUPPORTED}
+        row["photo_checks"]["ort"]["wgpu"] = {"error": webgpu_trace.UNSUPPORTED}
+        validate_coverage({name: row}, [name + ".onnx"])
+        self.assertEqual(win_count({name: row}, "wgpu", 1), (0, 0))
+        self.assertEqual(win_count({name: row}, "cpu", 1), (1, 1))
+        row["photo_checks"]["ort"]["cpu"]["outputs"][0]["threshold_crossings"] = 1
+        self.assertEqual(win_count({name: row}, "cpu", 1), (0, 1))
 
     def test_stable_different_adapters_are_rejected(self):
         rows = deepcopy(self.rows)
@@ -361,7 +393,7 @@ class StudyReportTests(unittest.TestCase):
                         pair = [
                             self.rows[name][f"{rt}-{device}-{b}"] for b in (1, batch)
                         ]
-                        if any("error" in run for run in pair):
+                        if any(map(webgpu_trace.unavailable, pair)):
                             self.assertIsNone(value)
                             continue
                         one, larger = (
@@ -374,7 +406,7 @@ class StudyReportTests(unittest.TestCase):
         from matplotlib.colors import to_hex
         from latency_plot import bar_keys
 
-        records = {"dinov3-vits16": self.rows["dinov3-vits16"]}
+        records = {"perch-v2": self.rows["perch-v2"]}
         with patch("matplotlib.figure.Figure.savefig", autospec=True) as save:
             chart(records, 1, None)
         ax = save.call_args.args[0].axes[0]
@@ -387,27 +419,49 @@ class StudyReportTests(unittest.TestCase):
         self.assertEqual(colors[:4], expected)
         self.assertEqual(colors[-4:], expected)
 
+    def test_unverified_gpu_measurements_never_produce_a_bar_or_speedup(self):
+        row = deepcopy(self.rows["dinov3-vits16"])
+        row["steelix-wgpu-1"]["device"] = row["ort-wgpu-1"]["device"] + " (Vulkan HAL)"
+        for hybrid in (True, False):
+            extra = deepcopy(row)
+            device = row["ort-wgpu-1"]["device"] + " (Vulkan)"
+            extra["steelix-wgpu-1"]["device"] = device + (" + CPU" if hybrid else "")
+            records = {"original": row, "extra": extra}
+            with patch("matplotlib.figure.Figure.savefig", autospec=True) as saved:
+                chart(records, 1, None)
+            labels = [t.get_text() for t in saved.call_args.args[0].axes[0].texts]
+            self.assertEqual(any("§" in t for t in labels), not hybrid)
+            self.assertEqual(win_count(records, "wgpu", 1), (0, 0))
+            self.assertEqual(labels.count("—"), 5 if hybrid else 4)
+
     def test_snapshot_requires_one_matching_pair_of_executables(self):
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp)
             suite = json.loads((DATA.parent / "performance-comparison.json").read_bytes())
             models = suite["models"]
+            row = next(iter(self.rows.values()))
+            pin = MANIFEST["batch_snapshot"]
+            self.assertEqual(paired_snapshot(self.rows, out), dict(pin, binaries=row["binaries"]))
+            with patch.dict(row["steelix-cpu-1"]["trials"][0], elapsed_ns=12345):
+                self.assertIsNone(paired_snapshot(self.rows, out))
+
+            # A new run can use the current suite's provenance only if both binaries match.
+            for model in models:
+                for rt in ("ort", "steelix"):
+                    model["binaries"][rt + "-timing"] = row["binaries"][rt]
 
             def snapshot():
                 (out / "performance-comparison.json").write_text(json.dumps(suite))
                 return paired_snapshot(self.rows, out)
 
-            original = snapshot()
-            self.assertEqual(original["revision"], models[0]["revision"])
-            row = next(iter(self.rows.values()))
-            with patch.dict(row["steelix-cpu-1"]["trials"][0], elapsed_ns=12345):
-                self.assertNotEqual(snapshot()["hub_sha256"], original["hub_sha256"])
-            with patch.dict(models[-1], revision="a" * 40):
-                self.assertIsNone(snapshot())
-            with patch.dict(models[-1]["binaries"], {"ort-timing": "f" * 64}):
-                self.assertIsNone(snapshot())
-            with patch.dict(next(iter(self.rows.values()))["binaries"], steelix="0" * 64):
-                self.assertIsNone(snapshot())
+            with patch.dict(pin, hub_sha256="0" * 64):
+                self.assertEqual(snapshot()["revision"], models[0]["revision"])
+                with patch.dict(models[-1], revision="a" * 40):
+                    self.assertIsNone(snapshot())
+                with patch.dict(models[-1]["binaries"], {"ort-timing": "f" * 64}):
+                    self.assertIsNone(snapshot())
+                with patch.dict(row["binaries"], steelix="0" * 64):
+                    self.assertIsNone(snapshot())
 
     def test_regeneration(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -421,34 +475,48 @@ class StudyReportTests(unittest.TestCase):
                 markdown,
                 (DATA.parent / "hub.md").read_text(encoding="utf-8"),
             )
+            results, _ = profiles.collect(json.loads(profiles.DATA.read_bytes()))
+            singles = profile_rows(results, self.rows)
+            self.assertEqual(singles.keys(), PROFILE_MODELS.keys())
             wins = sum(
                 win_count(self.rows, device, batch)[0]
                 for device in BACKENDS
                 for batch in BATCHES
-            )
-            scheduled = len(self.rows) * len(BACKENDS) * len(BATCHES)
+            ) + sum(win_count(singles, device, 1)[0] for device in BACKENDS)
+            compared = sum(
+                win_count(self.rows, device, batch)[1]
+                for device in BACKENDS
+                for batch in BATCHES
+            ) + sum(win_count(singles, device, 1)[1] for device in BACKENDS)
             self.assertIn(
-                f"Steelix won {wins}/{scheduled} median latency comparisons",
+                f"Steelix won {wins}/{compared} median latency comparisons",
                 markdown.split("![")[0],
             )
             intro = markdown.split("![")[0]
-            self.assertIn("fixed-size exports", intro)
+            models = MANIFEST["models"]
+            self.assertEqual(self.rows.keys() | PROFILE_MODELS.keys(), set(models))
+            self.assertIn(f"{len(models)} ONNX models", intro)
+            readme = (DATA.parents[1] / "README.md").read_text(encoding="utf-8")
+            self.assertIn(f"[BoquilaHub · {len(models)} models](docs/hub.md)", readme)
+            batching = markdown.split("## Batching")[1].split("<details>")[0]
+            self.assertIn("fixed-size exports", batching)
             gains = [
                 pair
                 for batch in BATCHES[1:]
                 for case in hub_scaling(self.rows, batch)
                 for pair in (case.cpu, case.wgpu)
+                if None not in pair
             ]
             wins = sum(a > b for a, b in gains if a is not None and b is not None)
-            self.assertIn(f"batching in {wins}/{len(gains)} comparisons", intro)
+            self.assertIn(f"batching in {wins}/{len(gains)} comparisons", batching)
             if any(
                 "native_error" in r[f"ort-{dev}-{b}"]
                 for r in self.rows.values()
                 for dev in BACKENDS
                 for b in BATCHES[1:]
             ):
-                self.assertIn("after a batch error", intro)
-            self.assertIn("assets/hub-batching.png", markdown.split("<details>")[0])
+                self.assertIn("after a batch error", batching)
+            self.assertIn("assets/hub-batching.png", batching)
             for batch in BATCHES:
                 asset = f"assets/hub-batch-{batch}.png"
                 self.assertTrue((out / asset).is_file())

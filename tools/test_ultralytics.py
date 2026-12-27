@@ -191,7 +191,7 @@ class MeasurementPairs(unittest.TestCase):
                              graph="4"*64, input="6"*64, images=records.REVISION, binary=binary, host=digest)
                     r = dict(execution_batch=1, device="CPU" if dev == "cpu" else
                              ("GPU" if rt == "ort" else "GPU (Vulkan HAL)"),
-                             cpu_fallback_allowed=side == "ort-vulkan", load_ns=8, load_first_ns=9,
+                             load_ns=8, load_first_ns=9,
                              ort_build="Release", elapsed_ns=runs*100,
                              latency_ns=list(range(i*runs+1, (i+1)*runs+1)))
                     if mode == "verify":
@@ -239,6 +239,31 @@ class MeasurementPairs(unittest.TestCase):
         self.data["build"]["runtime"] = "d"*64
         binaries["timing"] = "a"*64
         with self.assertRaisesRegex(ValueError, "Different Steelix timing build"):
+            self.audit()
+
+    def test_gpu_only_unavailable_does_not_create_a_timing(self):
+        from unittest.mock import patch
+        from tools.ultralytics import benchmark
+        from tools.webgpu_trace import UNSUPPORTED
+        key = ("yolo26n-cls", 1, "ort-vulkan")
+        row = self.rows["ort-vulkan", "verify", 1]
+        row.pop("result")
+        row["error"] = UNSUPPORTED
+        with self.assertRaises(ValueError):
+            self.audit()
+        self.data["rows"] = [r for r in self.data["rows"] if r is row or r["case"]["backend"] != "ort-vulkan"]
+        cases = self.audit()
+        self.assertEqual(self.records.quality(cases[key]), "missing")
+        self.assertNotIn("samples_per_second", self.records.measurements(key, cases[key]))
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "ort-vulkan-verify-1.json"
+            benchmark.write(path, row)
+            with patch.object(benchmark, "measurement", return_value=(row["case"], None, path)):
+                self.assertTrue(benchmark.skip_gpu(None, None, path.parent))
+                benchmark.write(path, dict(row, case=dict(row["case"], binary="different")))
+                self.assertFalse(benchmark.skip_gpu(None, None, path.parent))
+        row["error"] = "unexpected"
+        with self.assertRaises(ValueError):
             self.audit()
 
     def test_verify_uses_the_planned_task_and_cpu_output_as_reference(self):
@@ -578,7 +603,9 @@ class PublishedStudy(unittest.TestCase):
         self.assertEqual(sum(m == "batch_scaling" for _, _, _, m, _ in scores), 440)
         self.assertEqual(sum(m in records.COLD_FIELDS for _, _, _, m, _ in scores), 1_320)
         rows = list(summary.csv_rows(results, cases))
-        self.assertEqual(len(rows), 1_320)
+        missing = sum(records.quality(g) == "missing" for g in cases.values())
+        self.assertEqual(len(rows), len(cases) - missing)
+        self.assertTrue(all(not r["cpu_nodes_in_webgpu"] for r in rows))
         self.assertEqual(card, report.document(results, cases, hub))
         self.assertEqual(
             (docs / "ultralytics.csv").read_text(encoding="utf-8"),
@@ -603,7 +630,7 @@ class PublishedStudy(unittest.TestCase):
         for batch in records.BATCHES:
             self.assertEqual(text.count(f"Batch {batch}"), len(labels))
         rates = Counter(f"{item['samples_per_second']:.1f}" for _, group in results
-                        for _, _, pair in group for item in pair.values())
+                        for _, _, pair in group for item in pair.values() if "samples_per_second" in item)
         self.assertFalse(rates - Counter(text))
         for task in [*parts, "overview"]:
             file = f"assets/ultralytics-{task}.png"

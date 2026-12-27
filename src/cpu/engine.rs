@@ -13,8 +13,6 @@ mod memory;
 mod neon;
 pub(super) mod ops;
 mod pipeline;
-#[cfg(windows)]
-use super::placement;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 mod post;
 mod sequence;
@@ -29,6 +27,8 @@ mod wasm;
 use super::pack;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 mod simd;
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+pub(super) use simd::{attention_rows, gather::gather_rows};
 
 pub(super) struct Cpu {
     pub threads: usize,
@@ -348,18 +348,7 @@ impl Cpu {
         mut layout: memory::Layout,
     ) -> Result<Box<dyn Executable>> {
         #[cfg(not(target_family = "wasm"))]
-        let builder = rayon::ThreadPoolBuilder::new().num_threads(self.threads);
-        #[cfg(windows)]
-        let builder = {
-            let preferred = placement::preferred_cores(self.threads);
-            builder.start_handler(move |i| {
-                if let Some(&cpu) = preferred.get(i) {
-                    placement::prefer(cpu);
-                }
-            })
-        };
-        #[cfg(not(target_family = "wasm"))]
-        let pool = builder.build()?;
+        let pool = super::pool(self.threads)?;
         #[cfg(target_family = "wasm")]
         anyhow::ensure!(self.threads <= 1, "browser CPU supports one thread");
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
