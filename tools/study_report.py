@@ -736,7 +736,7 @@ def render(records, directory):
 
 **Steelix won {wins}/{scheduled} median latency comparisons.** A win requires at least 1.10× ONNX Runtime’s median speed, a lead in all five trials and passing output checks.
 
-All {total} models ran on Steelix CPU and {api} at batches 1, 2, 4 and 8. {passed}/{total} matched every raw value within tolerance.
+All {total} models ran on Steelix CPU and {api} at batches 1, 2, 4 and 8. {passed}/{total} matched every raw value within tolerance. The [ForPT study](hub-point-clouds.md) measures one tree or forest sample per call separately.
 
 {caveat}
 

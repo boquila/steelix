@@ -143,6 +143,21 @@ def trial_row(record):
     return row
 
 
+def metrics(timing, memory, alloc):
+    """Keep the per-trial reduction and units identical across studies."""
+    result = {}
+    if timing:
+        for key in ("samples_per_second", "median_ms", "mean_ms", "p95_ms",
+                    "p99_ms", "load_ms", "load_first_ms"):
+            result[key] = median(t[key] for t in timing)
+        rates = [t["samples_per_second"] for t in timing]
+        result["range"] = [min(rates), max(rates)]
+    for key, field in (("ram", "peak_rss_bytes"), ("vram", "peak_dedicated_vram_bytes")):
+        result[key] = memory[field] / 2**20 if memory.get(field) is not None else None
+    result["alloc"] = alloc
+    return result
+
+
 def summarize(data, rows):
     groups = []
     m = data["methodology"]
@@ -210,31 +225,8 @@ def summarize(data, rows):
                     or alloc["calls"] != 100
                 ):
                     raise ValueError("Incomplete or duplicate benchmark trials")
-                s = {
-                    k: median(t[k] for t in timing)
-                    for k in (
-                        "samples_per_second",
-                        "median_ms",
-                        "mean_ms",
-                        "p95_ms",
-                        "p99_ms",
-                        "load_ms",
-                        "load_first_ms",
-                    )
-                }
-                s["range"] = [
-                    min(t["samples_per_second"] for t in timing),
-                    max(t["samples_per_second"] for t in timing),
-                ]
-                for k, field in [
-                    ("ram", "peak_rss_bytes"),
-                    ("vram", "peak_dedicated_vram_bytes"),
-                ]:
-                    s[k] = (
-                        memory[field] / 2**20 if memory.get(field) is not None else None
-                    )
+                s = metrics(timing, memory, alloc)
                 (s["backend"],) = {r["backend"] for r in selected}
-                s["alloc"] = alloc
                 pair[runtime] = s
             groups.append((device_name, batch, pair))
     return groups

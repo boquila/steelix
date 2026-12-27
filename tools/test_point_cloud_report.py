@@ -1,0 +1,191 @@
+"""Verify whole-cloud comparison rules offline, without model weights."""
+
+import json
+import unittest
+from copy import deepcopy
+from unittest.mock import patch
+
+import point_cloud_report as report
+from study import MANIFEST
+
+
+def fixture():
+    study = MANIFEST["point_clouds"]
+    model = "instance"
+    graph = study["models"][model]
+    sample = study["samples"][graph["sample"]]
+    inputs = {
+        "model_sha256": graph["sha256"],
+        "input_sha256": sample["input_sha256"],
+        "shape": sample["shape"],
+        "samples": [sample["file"]],
+    }
+    host = {
+        "cpu": "CPU",
+        "threads": 8,
+        "ort_webgpu": "Vulkan",
+        "ort_gpu": "GPU",
+        "steelix_gpu": "GPU (Vulkan) + CPU",
+        "libraries": {"webgpu_dawn.dll": "a" * 64},
+    }
+    method = {
+        "batch_sizes": [1],
+        "threads": 8,
+        "precision": "FP32",
+        "repeats": 3,
+        "runs": 10,
+        "samples": 5,
+        "warmup": 2,
+        "windows_control": True,
+    }
+    windows = {"api": "D3D12", "libraries": {"webgpu_dawn.dll": "b" * 64}, "trials": [], "checks": []}
+    data = {
+        "model": model,
+        "inputs": {"1": inputs},
+        "revision": "f" * 40,
+        "ort_build": "test",
+        "host": host,
+        "methodology": method,
+        "windows_webgpu": windows,
+        "checks": [],
+        "trials": [],
+        "binaries": {},
+    }
+    for runtime in ("ort", "steelix"):
+        for mode in ("timing", "allocations"):
+            data["binaries"][runtime + "-" + mode] = "0" * 64
+        for backend in ("cpu", "wgpu"):
+            info = {
+                "runtime": runtime,
+                "batch": 1,
+                "backend": backend,
+                "device": "CPU" if backend == "cpu" else host[runtime + "_gpu"],
+                "cpu_fallback_allowed": backend == "wgpu" and runtime == "ort",
+            }
+            outputs = [
+                {"name": k, "shape": v, "max_abs": 0, "mean_abs": 0, "outside_tolerance": 0}
+                for k, v in graph["outputs"].items()
+            ]
+            if info["cpu_fallback_allowed"]:
+                info.update(webgpu_api="vulkan", provider_nodes={"WebGpuExecutionProvider": 3})
+            data["checks"].append(dict(info, outputs=outputs))
+            for mode in ("timing", "memory", "allocations"):
+                count = 10 if mode == "timing" else 5
+                ns = 1000000 if runtime == "steelix" else 2000000
+                for i in range(3 if mode == "timing" else 1):
+                    data["trials"].append(
+                        dict(
+                            info,
+                            model=model,
+                            trial=i + 1,
+                            mode=mode,
+                            load_ns=100,
+                            load_first_ns=ns + 100,
+                            elapsed_ns=ns * count,
+                            latency_ns=[ns] * count,
+                            memory={"peak_rss_bytes": 1000000, "peak_dedicated_vram_bytes": 1200000},
+                            allocation_counters={
+                                "allocations": 0,
+                                "reallocations": 0,
+                                "deallocations": 0,
+                                "bytes_allocated": 0,
+                                "native_before": {},
+                                "native_after": {},
+                            },
+                        )
+                    )
+    for key in ("trials", "checks"):
+        windows[key] = [
+            dict(deepcopy(t), webgpu_api="d3d12") for t in data[key] if t.get("webgpu_api") == "vulkan"
+        ]
+    return ({"schema": "steelix-point-clouds-v1", "models": [data]}, dict(study, models={model: graph}))
+
+
+class PointCloudReportTests(unittest.TestCase):
+    def setUp(self):
+        self.raw, self.study = fixture()
+        self.model = self.raw["models"][0]
+
+    def read(self):
+        return report.collect(self.raw, self.study)[0]
+
+    def test_graph_shape_and_input_are_bound_to_the_manifest(self):
+        for key in ("model_sha256", "input_sha256", "shape", "samples"):
+            with (
+                patch.dict(self.model["inputs"]["1"], {key: None}),
+                self.assertRaisesRegex(ValueError, "study.json"),
+            ):
+                self.read()
+
+    def test_faster_control_and_all_outputs_count(self):
+        self.assertIn("1/1 graphics", report.summary(self.read()))
+        win = self.model["windows_webgpu"]
+        for trial in win["trials"]:
+            trial["elapsed_ns"] //= 4
+            trial["latency_ns"] = [t // 4 for t in trial["latency_ns"]]
+        self.assertIn("0/1 graphics", report.summary(self.read()))
+        win["checks"][0]["outputs"][1]["outside_tolerance"] = 1
+        results = self.read()
+        findings = list(report.audit(results))
+        self.assertTrue(any("D3D12" in name and status == "different" for name, _, status in findings))
+        self.assertTrue(any(status == "both zero" for _, _, status in findings))
+        self.assertIn("GPU output differences", report.summary(results))
+
+    def test_no_incomplete_timing_pair(self):
+        self.model["trials"].pop()
+        with self.assertRaisesRegex(ValueError, "Incomplete"):
+            self.read()
+
+    def test_graphics_controls_cannot_share_a_library_or_swap_apis(self):
+        windows = self.model["windows_webgpu"]
+        with (
+            patch.dict(windows, libraries=self.model["host"]["libraries"]),
+            self.assertRaisesRegex(ValueError, "Direct3D 12"),
+        ):
+            self.read()
+        with (
+            patch.dict(windows["checks"][0], webgpu_api="vulkan"),
+            self.assertRaisesRegex(ValueError, "Direct3D 12"),
+        ):
+            self.read()
+
+    def test_one_changed_label_disqualifies_an_otherwise_close_result(self):
+        output = {"name": "logits", "shape": [33], "max_abs": 1e-6, "mean_abs": 1e-7, "outside_tolerance": 0}
+        check = {"outputs": [output]}
+        with self.assertRaisesRegex(ValueError, "output errors"):
+            report.check_outputs(check, {"logits": [33]})
+        output["changed_labels"] = 1
+        self.assertEqual(report.check_outputs(check, {"logits": [33]}), "different")
+
+    def test_chart_names_all_backends(self):
+        from pathlib import Path
+
+        with patch("matplotlib.figure.Figure.savefig", autospec=True) as saved:
+            report.plots(self.read(), Path("."))
+        figure = saved.call_args_list[0].args[0]
+        self.assertEqual(
+            [x.get_text() for x in figure.legends[0].get_texts()],
+            [
+                "Steelix CPU",
+                "ONNX Runtime CPU",
+                "Steelix WGPU/Vulkan + CPU",
+                "ONNX Runtime WebGPU/Vulkan",
+                "ONNX Runtime WebGPU/D3D12",
+            ],
+        )
+
+    def test_explicit_error_keeps_a_missing_bar(self):
+        self.model["windows_webgpu"]["checks"][0]["error"] = "check failed"
+        self.model["windows_webgpu"]["trials"] = []
+        results = self.read()
+        self.assertIn("GPU unavailable", report.summary(results))
+        self.assertTrue(
+            any("D3D12" in name and status == "missing" for name, _, status in report.audit(results))
+        )
+
+    def test_published_results(self):
+        if report.DATA.exists():
+            results, _ = report.collect(json.loads(report.DATA.read_bytes()))
+            self.assertEqual(
+                report.summary(results), report.DATA.with_suffix(".md").read_text(encoding="utf-8")
+            )

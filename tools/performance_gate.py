@@ -503,6 +503,7 @@ def audit(suite, hub, urls):
 
 
 if __name__ == "__main__":
+    import point_cloud_report
     from study import MODELS
 
     docs = Path(__file__).resolve().parents[1] / "docs"
@@ -515,6 +516,11 @@ if __name__ == "__main__":
             [f"{name}.onnx" for name in MODELS],
         )
     )
+    if point_cloud_report.DATA.is_file():
+        clouds, _ = point_cloud_report.collect(json.loads(point_cloud_report.DATA.read_bytes()))
+        findings.extend(point_cloud_report.audit(clouds))
+    else:
+        findings.append(("BoquilaHub point clouds", "paired measurements", "missing"))
     failures = []
     for case, key, status in findings:
         print(case, key, status, sep="\t")
