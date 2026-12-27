@@ -1271,6 +1271,15 @@ fn mixed_empty_and_live_results_on_wgpu() {
     exec.run(&[-2., 3.], &mut outputs).unwrap();
     assert_eq!(outputs[0].as_slice(), [0., 3.]);
     assert!(outputs[1].as_slice().is_empty());
+
+    // An entirely empty result needs no dispatch and uses portable readback.
+    let mut plan = empty_constant_output();
+    plan.steps.clear();
+    plan.outputs.remove(0);
+    plan.output_shapes.remove(0);
+    let mut exec = super::Wgpu.compile_imported(ImportedPlan(plan)).unwrap();
+    exec.run(&[-2., 3.], &mut outputs[1..]).unwrap();
+    assert!(outputs[1].as_slice().is_empty());
 }
 
 #[test]

@@ -88,7 +88,8 @@ impl DynamicReplay {
             self.record(plan, publish_only)?;
             self.recorded = !publish_only;
         }
-        self.runner.submit(input, &[])?;
+        self.runner
+            .submit(if publish_only { &[] } else { input }, &[])?;
         if publish_only {
             // Complete the resize here so the next run only submits work.
             self.record(plan, false)?;

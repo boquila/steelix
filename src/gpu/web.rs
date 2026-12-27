@@ -217,17 +217,7 @@ impl Runner {
             anyhow::bail!("WebGPU validation: {error}")
         }
         ready.await??;
-        {
-            let view = slice.get_mapped_range()?;
-            let mut bytes = &view[..];
-            for out in outputs {
-                let n = out.data.len() / repeats;
-                let dst = bytemuck::cast_slice_mut(&mut out.data[sample * n..(sample + 1) * n]);
-                let (data, rest) = bytes.split_at(dst.len());
-                dst.copy_from_slice(data);
-                bytes = rest;
-            }
-        }
+        super::read_outputs(&slice.get_mapped_range()?, outputs, sample, repeats);
         Ok(())
     }
 }

@@ -588,12 +588,27 @@ impl Runner {
         }
         let mut offset = 0;
         for (&id, len) in self.outputs.iter().zip(lengths) {
+            if len == 0 {
+                continue;
+            }
             let size = len as u64 * 4;
             encoder.copy_buffer_to_buffer(&self.buffers[id], 0, &self.readback, offset, size);
             offset += size;
         }
         self.queue.submit([encoder.finish()]);
         self.readback.slice(..offset)
+    }
+}
+
+// An empty mapping need not be aligned for f32. Copy into the typed
+// destinations as bytes, including when a batch is split across submissions.
+fn read_outputs(mut bytes: &[u8], outputs: &mut [Tensor], sample: usize, repeats: usize) {
+    for out in outputs {
+        let n = out.data.len() / repeats;
+        let dst = bytemuck::cast_slice_mut(&mut out.data[sample * n..(sample + 1) * n]);
+        let (data, rest) = bytes.split_at(dst.len());
+        dst.copy_from_slice(data);
+        bytes = rest;
     }
 }
 
@@ -657,15 +672,7 @@ impl Executable for Runner {
         let second = self.rx.recv()?;
         first?;
         second?;
-        {
-            let view = slice.get_mapped_range()?;
-            let mut data: &[f32] = bytemuck::cast_slice(&view);
-            for out in outputs.iter_mut() {
-                let (head, rest) = data.split_at(out.data.len());
-                out.data.copy_from_slice(head);
-                data = rest;
-            }
-        }
+        read_outputs(&slice.get_mapped_range()?, outputs, 0, 1);
         self.readback.unmap();
         Ok(outputs)
     }
