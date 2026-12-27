@@ -273,6 +273,10 @@ impl Layout {
             }
         }
         for &id in &p.outputs {
+            // Empty results have a shape but need no descriptor or readback.
+            if p.slots[id].size == 0 {
+                continue;
+            }
             spans[id].0 = spans[id].0.min(group);
             spans[id].1 = group;
         }
@@ -280,7 +284,7 @@ impl Layout {
         let mut ids = Vec::new();
         let mut lives = Vec::new();
         for (id, (slot, (first, last))) in p.slots.iter().zip(spans).enumerate() {
-            if first == usize::MAX && slot.initial.is_none() {
+            if first == usize::MAX && (slot.initial.is_none() || slot.size == 0) {
                 continue;
             }
             ensure!(
@@ -292,8 +296,7 @@ impl Layout {
                 .get(&id)
                 .map_or(slot.size, |&[k, n]| 16 * k * n);
             let bytes = elements as u64 * 4;
-            // Empty constants can be graph outputs. Vulkan descriptors
-            // need a nonempty range, so leave those plans to portable WGPU.
+            // Storage bindings used by shaders must still be nonempty.
             if bytes == 0 || bytes > limits.max_storage_buffer_binding_size {
                 return Ok(false);
             }
@@ -379,12 +382,11 @@ fn compile_with_limits(
         "invalid plan I/O"
     );
     for (&id, &n) in p.outputs.iter().zip(&sizes) {
-        ensure!(
-            n > 0 && n as u64 <= ranges[id].range,
-            "invalid output range"
-        );
+        ensure!(n as u64 <= ranges[id].range, "invalid output range");
     }
-    if input.max(output) > isize::MAX as usize || input.max(output) as u64 > limits.max_buffer_size
+    if output == 0
+        || input.max(output) > isize::MAX as usize
+        || input.max(output) as u64 > limits.max_buffer_size
     {
         return Ok(None);
     }
@@ -791,6 +793,9 @@ impl Replay {
             );
             let mut offset = 0;
             for (&id, &n) in p.outputs.iter().zip(&self.sizes) {
+                if n == 0 {
+                    continue;
+                }
                 d.cmd_copy_buffer(
                     cmd,
                     ranges[id].buffer,
@@ -1118,14 +1123,13 @@ fn empty_constant_output() -> Plan {
 }
 
 #[test]
-fn empty_graph_output_declines_replay() {
+fn empty_graph_output_does_not_bind_zero_bytes() {
     let p = empty_constant_output();
     let commands = [Command::new(&p.steps[0])];
-    assert!(
-        Layout::plan(&p, &commands, &w::Limits::default())
-            .unwrap()
-            .is_none()
-    );
+    let plan = Layout::plan(&p, &commands, &w::Limits::default())
+        .unwrap()
+        .unwrap();
+    assert_eq!(plan.ranges[2].range, 0);
 }
 
 #[test]

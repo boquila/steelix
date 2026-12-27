@@ -61,6 +61,7 @@ pub(super) fn upload(
         .iter_mut()
         .zip(ranges)
         .enumerate()
+        .filter(|(_, (_, region))| region.range > 0)
         .filter_map(|(id, (slot, region))| slot.initial.take().map(|data| (id, data, region)));
     let mut scratch = Vec::new();
     if total > STAGING_BYTES as u64
