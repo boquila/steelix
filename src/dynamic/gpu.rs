@@ -11,7 +11,7 @@ pub(crate) const FEATURES: w::Features = w::Features::SHADER_INT64
 // The order defines the index, math and elementwise ranges in run.wgsl.
 #[rustfmt::skip]
 const OPS: &[&str] = &[
-    "Unique", "ScatterElements", "CumSum", "NonZero", "TopK", "MatMul",
+    "Unique", "ScatterElements", "ScatterND", "CumSum", "NonZero", "TopK", "MatMul",
     "Gemm", "LayerNormalization", "BatchNormalization", "ReduceSum", "ReduceMin", "ReduceMax",
     "ReduceL2", "ReduceMean", "ArgMax", "Softmax", "Add", "And",
     "Cast", "Clip", "Concat", "ConstantOfShape", "Cos", "Div",
@@ -21,7 +21,7 @@ const OPS: &[&str] = &[
     "Not", "Or", "Pad", "Pow", "Range", "Relu",
     "Reshape", "Shape", "Sigmoid", "Sin", "Slice", "Split",
     "Squeeze", "Sub", "Tile", "Transpose", "Trilu", "Unsqueeze",
-    "Where", "Loop",
+    "Where", "Loop", "Atan", "Exp", "Round", "Sqrt", "Tanh",
 ];
 
 fn attributes(node: &Node) -> Result<[u32; 19]> {
@@ -29,12 +29,7 @@ fn attributes(node: &Node) -> Result<[u32; 19]> {
     let mut a = [0; 19];
     let op = node.op.as_str();
     ensure!(
-        get("training_mode", 0) == 0
-            && get("stash_type", 1) == 1
-            && !node
-                .attrs
-                .iter()
-                .any(|a| a.name == "mode" && a.s != b"constant"),
+        get("training_mode", 0) == 0 && get("stash_type", 1) == 1,
         "unsupported {op} attributes"
     );
     a[0] = get(
@@ -75,6 +70,13 @@ fn attributes(node: &Node) -> Result<[u32; 19]> {
     }
     if node.attrs.iter().any(|a| a.name == "axis") {
         a[7] |= 256;
+    }
+    if op == "Pad" {
+        a[7] |= match node.string("mode", b"constant") {
+            b"constant" => 0,
+            b"reflect" => 512,
+            _ => bail!("unsupported padding mode"),
+        };
     }
     // Clamp Shape bounds before packing ONNX's signed 64-bit sentinels.
     a[8] = attr(node, "start", 0).clamp(-8, 8) as u32;
@@ -132,7 +134,7 @@ fn encode(code: &mut Vec<u32>, step: &Step, previous: u32) -> Result<Command> {
         "Unique" => ("sort_index", 0..17),
         "NonZero" => ("sort_index", 13..17),
         "TopK" => ("sort_index", 0..14),
-        "ScatterElements" => ("sort_index", 1..4),
+        "ScatterElements" | "ScatterND" => ("sort_index", 1..4),
         "Identity" | "Shape" | "Flatten" | "Reshape" | "Unsqueeze" | "Squeeze" => ("", 0..0),
         "Loop" => {
             let body = step.body.as_ref().context("missing loop body")?;

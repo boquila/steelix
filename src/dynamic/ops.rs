@@ -375,6 +375,23 @@ fn mapped(n: &Node, x: &[&Value], scratch: &mut Scratch) -> Result<Value> {
         "Sigmoid" => Op::Unary(Activation::Sigmoid),
         "Cos" => Op::Map(Map::Cos),
         "Sin" => Op::Map(Map::Sin),
+        "Tanh" => Op::Map(Map::Tanh),
+        "Sqrt" => Op::Map(Map::Sqrt),
+        "Exp" => Op::Map(Map::Exp),
+        "Atan" => {
+            return Ok(output(
+                scratch,
+                v.shape.clone(),
+                a.iter().copied().map(f32::atan),
+            ));
+        }
+        "Round" => {
+            return Ok(output(
+                scratch,
+                v.shape.clone(),
+                a.iter().copied().map(f32::round_ties_even),
+            ));
+        }
         "Erf" => Op::Map(Map::Erf),
         "Floor" => Op::Map(Map::Floor),
         "Neg" => Op::Map(Map::Neg),
@@ -478,7 +495,8 @@ pub(super) fn eval(
         }
         "MatMul" | "Gemm" => kernel.run(n, x, scratch)?,
         "LayerNormalization" | "BatchNormalization" | "Relu" | "LeakyRelu" | "Softmax" | "Cos"
-        | "Sin" | "Erf" | "Sigmoid" | "Neg" | "Floor" => mapped(n, x, scratch)?,
+        | "Sin" | "Erf" | "Sigmoid" | "Neg" | "Floor" | "Tanh" | "Sqrt" | "Exp" | "Atan"
+        | "Round" => mapped(n, x, scratch)?,
         "ReduceMin" | "ReduceMax" | "ReduceSum" | "ReduceL2" | "ReduceMean" | "ArgMax"
         | "CumSum" => reduce::eval(n, x, scratch)?,
         _ => return index::with_scratch(n, x, scratch),

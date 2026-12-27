@@ -31,20 +31,32 @@ fn prepare_index(op: u32) {
         dispatch(n / max(1u, x.dims[a]));
         return;
     }
-    if op == OP_ScatterElements {
+    if op == OP_ScatterElements || op == OP_ScatterND {
         let idx = arg(1u);
         let updates = arg(2u);
-        let a = axis(attr(0u), x.rank);
-        if idx.rank != x.rank || updates.rank != x.rank || idx.kind != I64 ||
-            updates.kind != x.kind { fail(); return; }
-        for (var d = 0u; d < x.rank; d++) {
-            if updates.dims[d] != idx.dims[d] || (a != d && idx.dims[d] > x.dims[d]) { fail(); return; }
+        if idx.kind != I64 || updates.kind != x.kind ||
+           (x.kind == BOOL && attr(3u) != 0) { fail(); return; }
+        if op == OP_ScatterND {
+            let p = max(1u,idx.rank)-1u;
+            let k = idx.dims[p];
+            if idx.rank == 0u || k == 0u || k > x.rank || updates.rank != p+x.rank-k { fail(); return; }
+            for (var d = 0u; d < updates.rank; d++) {
+                if d < p {
+                    if updates.dims[d] != idx.dims[d] { fail(); return; }
+                } else if updates.dims[d] != x.dims[d-p+k] { fail(); return; }
+            }
+        } else {
+            let a = axis(attr(0u), x.rank);
+            if idx.rank != x.rank || updates.rank != x.rank { fail(); return; }
+            for (var d = 0u; d < x.rank; d++) {
+                if updates.dims[d] != idx.dims[d] || (a != d && idx.dims[d] > x.dims[d]) { fail(); return; }
+            }
         }
         _ = alloc(0u, x);
         if in_loop() { dispatch(n); return; }
-        if !index_fits(n + idx.len) { return; }
-        index_grid(1u, (n + idx.len + 127u)/128u);
-        index_grid(2u, (idx.len + 127u)/128u);
+        if !index_fits(n + updates.len) { return; }
+        index_grid(1u, (n + updates.len + 127u)/128u);
+        index_grid(2u, (updates.len + 127u)/128u);
         index_grid(3u, (n + 127u)/128u);
         return;
     }
@@ -298,6 +310,18 @@ fn index_nonzero(x: Tensor, i: u32) {
 }
 
 fn index_destination(x: Tensor, idx: Tensor, i: u32) -> u32 {
+    if op_code() == OP_ScatterND {
+        let k = idx.dims[idx.rank-1u];
+        let inner = product(x,k,x.rank);
+        var row = 0u;
+        for (var d = 0u; d < k; d++) {
+            let n = i64(x.dims[d]);
+            let j = ops_bound(read_i(idx,i/inner*k+d),n);
+            if j < 0 || j >= n { fail(); return INDEX_END; }
+            row = row*x.dims[d]+u32(j);
+        }
+        return row*inner+i%inner;
+    }
     let a = axis(attr(0u), x.rank);
     let extent = i64(x.dims[a]);
     let index = read_i(idx, i);
@@ -340,7 +364,7 @@ fn index_scatter(x: Tensor, idx: Tensor, i: u32) {
     else { iv = read_i(x, i); }
     var j = 0u;
     if !in_loop() { j = atomicLoad(&tmp[i]); }
-    while j < idx.len {
+    while j < updates.len {
         if in_loop() && index_destination(x, idx, j) != i { j++; continue; }
         if x.kind == F32 {
             let v = read_f(updates, j);
@@ -381,7 +405,7 @@ fn index_scatter(x: Tensor, idx: Tensor, i: u32) {
 fn eval_index(op: u32, i: u32) {
     let x = arg(0u);
     let y = dst(0u);
-    if op == OP_ScatterElements { index_scatter(x, arg(1u), i); return; }
+    if op == OP_ScatterElements || op == OP_ScatterND { index_scatter(x, arg(1u), i); return; }
     let a = axis(i32(read_i(arg(1u), 0u)), x.rank);
     let width = x.dims[a];
     let stride = product(x, a+1u, x.rank);
@@ -429,10 +453,11 @@ fn sort_index(@builtin(workgroup_id) g: vec3u, @builtin(local_invocation_index) 
     if s == 0u { index_sort(x, width, stride, desc, group, lane); }
     else if s == 14u { index_scan(x.len, i, lane); }
     else if s == 15u { index_offsets(op, x.len, lane); }
-    else if op == OP_ScatterElements {
+    else if op == OP_ScatterElements || op == OP_ScatterND {
         let idx = arg(1u);
-        if s == 1u && i < x.len+idx.len { atomicStore(&tmp[i], INDEX_END); }
-        if s == 2u && i < idx.len { index_insert(x, idx, i); }
+        let count = arg(2u).len;
+        if s == 1u && i < x.len+count { atomicStore(&tmp[i], INDEX_END); }
+        if s == 2u && i < count { index_insert(x, idx, i); }
         if s == 3u && i < x.len { index_scatter(x, idx, i); }
     } else if i < x.len {
         if s <= 12u { index_merge(x, width, desc, s, i); }

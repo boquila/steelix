@@ -153,10 +153,7 @@ fn float_attr(n: &Node, key: &str, default: f32) -> f32 {
         .map_or(default, |a| a.f)
 }
 fn reduction(node: &Node) -> &[u8] {
-    node.attrs
-        .iter()
-        .find(|a| a.name == "reduction")
-        .map_or(b"none", |a| a.s.as_slice())
+    node.string("reduction", b"none")
 }
 fn optional<'a>(x: &[&'a Value], i: usize) -> Option<&'a Value> {
     x.get(i)

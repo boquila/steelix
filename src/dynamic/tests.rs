@@ -29,10 +29,14 @@ fn node(op: &str, inputs: &[&str], outputs: &[&str]) -> Node {
     }
 }
 fn int(name: &str, n: i64) -> Initializer {
+    ints(name, &[], &[n])
+}
+fn ints(name: &str, dims: &[i64], data: &[i64]) -> Initializer {
     Tensor {
         name: name.into(),
         dtype: 7,
-        ints: vec![n],
+        dims: dims.to_vec(),
+        ints: data.to_vec(),
         ..Default::default()
     }
     .into()
@@ -390,6 +394,57 @@ fn typed_feeds_preserve_integer_bits() -> Result<()> {
 #[ignore = "requires a WGPU adapter"]
 fn typed_feeds_on_wgpu() -> Result<()> {
     check_typed_feeds(open_gpu)
+}
+
+fn check_scatter_rows(open: impl Fn(&[u8]) -> Result<Session>) -> Result<()> {
+    let mut pad = node("Pad", &["rows", "pads"], &["padded"]);
+    pad.attrs.push(Attr {
+        name: "mode".into(),
+        s: b"reflect".to_vec(),
+        ..Default::default()
+    });
+    let bytes = model(Graph {
+        inputs: vec![value("x", 1, &[2, 3])],
+        initializers: vec![
+            ints("pads", &[4], &[0, 1, 0, 2]),
+            ints("mask", &[2], &[0, 1]),
+            real("updates", &[1, 3], vec![7., 8., 9.]),
+        ],
+        nodes: vec![
+            node("Round", &["x"], &["rounded"]),
+            node("NonZero", &["mask"], &["indices"]),
+            node("ScatterND", &["rounded", "indices", "updates"], &["rows"]),
+            pad,
+            node("Tanh", &["x"], &["t"]),
+            node("Atan", &["t"], &["a"]),
+            node("Exp", &["a"], &["e"]),
+            node("Sqrt", &["e"], &["y"]),
+        ],
+        outputs: vec![value("padded", 1, &[2, 6]), value("y", 1, &[2, 3])],
+    });
+    let mut session = open(&bytes)?;
+    let x = [0.5, 1.5, 2.5, -1.5, -2.5, 3.5];
+    let y = session.infer(&x)?;
+    assert_eq!(
+        y[0].as_slice(),
+        [2., 0., 2., 2., 2., 0., 8., 7., 8., 9., 8., 7.]
+    );
+    for (&actual, v) in y[1].as_slice().iter().zip(x) {
+        assert!((actual - v.tanh().atan().exp().sqrt()).abs() < 1e-5);
+    }
+    Ok(())
+}
+
+#[test]
+fn scatter_rows_and_reflect() -> Result<()> {
+    check_scatter_rows(Session::from_memory)
+}
+
+#[cfg(all(feature = "wgpu", not(target_family = "wasm")))]
+#[test]
+#[ignore = "requires a WGPU adapter"]
+fn scatter_rows_and_reflect_on_wgpu() -> Result<()> {
+    check_scatter_rows(open_gpu)
 }
 
 #[cfg(all(feature = "wgpu", not(target_family = "wasm")))]

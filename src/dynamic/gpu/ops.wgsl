@@ -245,6 +245,7 @@ fn prepare_ops(op: u32) {
             let n = select(b.len, b.len/2u, pad);
             let axes = arg(3u);
             let steps = arg(4u);
+            if pad && (attr(7u) & 512) != 0 && a.len == 0u { fail(); return; }
             if n > a.rank || b.kind != I64 || (axes.kind != 0u && (axes.len != n || axes.kind != I64)) ||
                (pad && (b.len != n*2u || (axes.kind == 0u && n != a.rank) ||
                         (c.kind != 0u && (c.kind != a.kind || c.len != 1u)))) ||
@@ -276,7 +277,8 @@ fn prepare_ops(op: u32) {
                (c.kind != 0u && (c.kind != a.kind || c.len != 1u)) { fail(); return; }
         }
         case OP_Not: { if a.kind != BOOL { fail(); return; } }
-        case OP_Relu, OP_LeakyRelu, OP_Sigmoid, OP_Cos, OP_Sin, OP_Erf, OP_Neg, OP_Floor: {
+        case OP_Relu, OP_LeakyRelu, OP_Sigmoid, OP_Cos, OP_Sin, OP_Erf, OP_Neg, OP_Floor,
+             OP_Tanh, OP_Exp, OP_Atan, OP_Sqrt, OP_Round: {
             if a.kind != F32 && !(op == OP_Floor && a.kind == F64) { fail(); return; }
         }
         default: {
@@ -378,8 +380,12 @@ fn ops_slice(pad: bool, a: Tensor, b: Tensor, t: Tensor, i: u32) {
         var src: u32;
         if pad {
             let x = i64(col) - read_i(b, k);
-            if x < 0 || x >= i64(a.dims[d]) { ops_fill(t, i, arg(2u)); return; }
-            src = u32(x);
+            if x >= 0 && x < i64(a.dims[d]) { src = u32(x); }
+            else if (attr(7u) & 512) != 0 {
+                let period = max(1u, 2u*(a.dims[d]-1u));
+                let pos = u32(abs(x % i64(period)));
+                src = min(pos, period-pos);
+            } else { ops_fill(t, i, arg(2u)); return; }
         } else {
             let bounds = ops_interval(a.dims[d], k);
             src = u32(bounds.x+i32(col)*bounds.y);
@@ -418,6 +424,11 @@ fn ops_unary(op: u32, x: f32) -> f32 {
         case OP_Floor: { return floor(x); }
         case OP_Cos: { return cos(x); }
         case OP_Sin: { return sin(x); }
+        case OP_Atan: { return atan(x); }
+        case OP_Exp: { return exp(x); }
+        case OP_Sqrt: { return sqrt(x); }
+        case OP_Tanh: { return tanh(x); }
+        case OP_Round: { return round(x); }
         case OP_Relu: { return max(x, 0.0); }
         case OP_LeakyRelu: { return select(x, x*bitcast<f32>(attr(6u)), x < 0.0); }
         case OP_Sigmoid: { return 1.0/(1.0+exp(-x)); }
@@ -563,7 +574,8 @@ fn eval_ops(op: u32, i: u32) {
             }
         }
         case OP_Not: { put_i(t, i, 1-read_i(a, i)); }
-        case OP_Relu, OP_LeakyRelu, OP_Sigmoid, OP_Cos, OP_Sin, OP_Erf, OP_Neg, OP_Floor: {
+        case OP_Relu, OP_LeakyRelu, OP_Sigmoid, OP_Cos, OP_Sin, OP_Erf, OP_Neg, OP_Floor,
+             OP_Tanh, OP_Exp, OP_Atan, OP_Sqrt, OP_Round: {
             if a.kind == F64 { put_d(t, i, floor(read_d(a, i))); }
             else { put_f(t, i, ops_unary(op, read_f(a, i))); }
         }

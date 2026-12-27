@@ -94,7 +94,7 @@ pub(super) fn eval(node: &Node, x: &[&Value]) -> Result<Results> {
 pub(super) fn with_scratch(node: &Node, x: &[&Value], scratch: &mut Scratch) -> Result<Results> {
     let v = x.first().context("missing input")?;
     let count = match node.op.as_str() {
-        "Range" | "ScatterElements" | "Slice" => 3,
+        "Range" | "ScatterElements" | "ScatterND" | "Slice" => 3,
         "Gather" | "GatherElements" | "TopK" | "Expand" | "Tile" | "Pad" => 2,
         _ => 1,
     };
@@ -128,7 +128,8 @@ pub(super) fn with_scratch(node: &Node, x: &[&Value], scratch: &mut Scratch) -> 
         Data::B(a) => {
             ensure!(
                 node.op != "GatherConcatMean"
-                    && (node.op != "ScatterElements" || reduction(node) == b"none"),
+                    && (!matches!(node.op.as_str(), "ScatterElements" | "ScatterND")
+                        || reduction(node) == b"none"),
                 "invalid boolean reduction"
             );
             typed!(
@@ -524,7 +525,39 @@ fn apply<'a, T: Element + PartialOrd>(
                 }
             }
         }
-        "GatherElements" | "ScatterElements" => {
+        "GatherElements" | "ScatterElements" | "ScatterND" => {
+            let mode = reduction(node);
+            let combine: fn(T, T) -> T = match mode {
+                b"none" => |_, b| b,
+                b"add" => add,
+                b"mul" => mul,
+                b"min" => |a, b| if a < b { a } else { b },
+                b"max" => |a, b| if a > b { a } else { b },
+                _ => bail!("unsupported reduction"),
+            };
+            if node.op == "ScatterND" {
+                let (&k, prefix) = x[1].shape.split_last().context("missing index tuple")?;
+                ensure!(
+                    k > 0 && k <= rank && x[2].shape.strip_prefix(prefix) == Some(&s[k..]),
+                    "invalid ScatterND shapes"
+                );
+                let inner = size(&s[k..])?;
+                let updates = read(x[2])?;
+                out = scratch.copy(src);
+                for (i, tuple) in x[1].ints()?.chunks_exact(k).enumerate() {
+                    let mut row = 0;
+                    for (&j, &width) in tuple.iter().zip(s) {
+                        row = row * width + axis(j, width)?;
+                    }
+                    for (dst, &v) in out[row * inner..][..inner]
+                        .iter_mut()
+                        .zip(&updates[i * inner..])
+                    {
+                        *dst = combine(*dst, v);
+                    }
+                }
+                return Ok(smallvec![scratch.value(shape, out)]);
+            }
             let scatter = node.op == "ScatterElements";
             let a = axis_of(0)?;
             let indices = x[1].ints()?;
@@ -555,15 +588,6 @@ fn apply<'a, T: Element + PartialOrd>(
                 shape = dims.clone();
                 out = scratch.take(indices.len());
                 &[][..]
-            };
-            let mode = reduction(node);
-            let combine: fn(T, T) -> T = match mode {
-                b"none" => |_, b| b,
-                b"add" => add,
-                b"mul" => mul,
-                b"min" => |a, b| if a < b { a } else { b },
-                b"max" => |a, b| if a > b { a } else { b },
-                _ => bail!("unsupported reduction"),
             };
             // A broadcast column selects a whole row without storing an
             // integer for every channel. Other layouts use the general loop.
@@ -912,14 +936,11 @@ fn apply<'a, T: Element + PartialOrd>(
             let spec = x[1].ints()?;
             let mut before = [0i64; 8];
             let mut fill = T::default();
+            let mode = node.string("mode", b"constant");
+            let reflect = mode == b"reflect";
             if pad {
-                ensure!(
-                    node.attrs
-                        .iter()
-                        .find(|a| a.name == "mode")
-                        .is_none_or(|a| a.s == b"constant"),
-                    "expected constant padding"
-                );
+                ensure!(reflect || mode == b"constant", "unsupported padding mode");
+                ensure!(!reflect || !s.contains(&0), "cannot reflect empty axis");
                 let axes = optional(x, 3).map(|v| v.ints()).transpose()?;
                 let n = axes.map_or(rank, |v| v.len());
                 ensure!(spec.len() == 2 * n, "invalid padding");
@@ -952,11 +973,14 @@ fn apply<'a, T: Element + PartialOrd>(
                     let p = rem % shape[d];
                     let pos = if pad {
                         let q = p as i128 - before[d] as i128;
-                        if !(0..s[d] as i128).contains(&q) {
+                        if (0..s[d] as i128).contains(&q) {
+                            q as usize
+                        } else if reflect {
+                            crate::backend::reflect(i64::try_from(q)?, s[d])
+                        } else {
                             out.push(fill);
                             continue 'write;
                         }
-                        q as usize
                     } else {
                         p % s[d]
                     };

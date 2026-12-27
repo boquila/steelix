@@ -249,7 +249,7 @@ impl Node {
         self.attr(key)
             .map_or_else(|| default.to_vec(), |a| a.ints.clone())
     }
-    fn string<'a>(&'a self, key: &str, default: &'a [u8]) -> &'a [u8] {
+    pub(crate) fn string<'a>(&'a self, key: &str, default: &'a [u8]) -> &'a [u8] {
         self.attr(key).map_or(default, |a| &a.s)
     }
     fn arg(&self, i: usize) -> Result<&str> {
