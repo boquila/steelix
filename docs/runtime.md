@@ -24,17 +24,20 @@ Each run overwrites buffers. Rust prevents another run while results are borrowe
 
 ### Discover inputs and outputs at runtime
 
-Your app supplies `integers(name)` and `floats(name)`. `TensorRef` copies dimensions and borrows reusable slices.
+Choose a slice by input type. `TensorRef` borrows the values.
 
 ```rust
-use steelix::{TensorRef, inputs};
+use steelix::{TensorRef, inputs, value::ElementType};
 
 let mut feeds = Vec::with_capacity(session.inputs().len());
 for input in session.inputs() {
-    let data = if input.is_i64() {
-        TensorRef::from_i64_slice(input.shape(), integers(input.name())?)?
-    } else {
-        TensorRef::from_slice(input.shape(), floats(input.name())?)?
+    let (name, shape) = (input.name(), input.shape());
+    let data = match input.element_type() {
+        ElementType::Float32 => TensorRef::from_slice(shape, floats(name)?)?,
+        ElementType::Int32 => TensorRef::from_i32_slice(shape, ints(name)?)?,
+        ElementType::Int64 => TensorRef::from_i64_slice(shape, longs(name)?)?,
+        ElementType::Bool => TensorRef::from_bool_slice(shape, flags(name)?)?,
+        _ => return Err(unsupported(name)),
     };
     feeds.push(inputs![data]);
 }
@@ -71,19 +74,19 @@ CI runs [Chromium tests](../tests/inference.rs) on Wasm CPU and WebGPU with Swif
 
 ## Model support
 
-Use trusted ONNX graphs with nodes in dependency order. Steelix skips full schema validation. Quantized models are unsupported.
+Use trusted ONNX graphs with nodes in dependency order. Steelix skips full schema validation.
 
 | Feature | Limits |
 | --- | --- |
 | Opset | 11+. Opsets 7–10 support common image and matrix operations with original attributes. Slice requires one axis and unit steps. Unsupported signatures fail on import. |
-| Weights | Embedded, or external FP32, INT64 and Boolean files relative to the graph. Use `commit_from_file` for external files. |
-| Inputs | Contiguous FP32 arrays or INT64 IDs and masks. Up to 8 dimensions, fixed per session. Set symbolic sizes with `.with_input_shape([1, 3, 640, 640])`. |
+| Weights | Embedded, or external FP32, INT32, INT64, byte and Boolean files relative to the graph. Use `commit_from_file` for external files. |
+| Inputs | Contiguous FP32, INT32, INT64 or Boolean tensors. Up to 8 dimensions, fixed per session. Use `with_input_shapes` for named sizes. |
 | Outputs | FP32, UINT8, INT32, INT64 and Boolean |
 | Fixed-shape graphs | IDs and intermediate integers must fit exactly in FP32. Integer outputs must lie strictly between −2²⁴ and 2²⁴. |
 
 ### Data-dependent shapes
 
-`Unique`, `NonZero`, `ScatterElements` and bounded `Loop` support changing shapes and exact INT64 indices. Use opset 13+, embedded weights, one FP32 input and FP32 or INT64 outputs. Set `with_input_shape` and omit `with_batch_size`. Read actual shapes after inference.
+`Unique`, `NonZero`, `ScatterElements`, bounded `Loop` and time-major `LSTM` use the dynamic executor. Use opset 13+, embedded weights and FP32 or INT64 tensors. Omit `with_batch_size`. Read actual shapes after inference.
 
 Select CPU or native WGPU. WGPU keeps intermediates on the GPU and requires 64-bit integer and floating-point shaders plus immediate data. Unsupported operations return an error. Browser WebGPU requires fixed intermediate shapes.
 
@@ -115,7 +118,7 @@ Select CPU or native WGPU. WGPU keeps intermediates on the GPU and requires 64-b
 
 ## Multiple inputs
 
-Named inputs accept any order. Positional inputs follow `session.inputs()`.
+Named inputs accept any order. Positional inputs follow `session.inputs()`. [Match the input type](#discover-inputs-and-outputs-at-runtime).
 
 Place [EmbeddingGemma 300M](https://huggingface.co/onnx-community/embeddinggemma-300m-ONNX/tree/main/onnx) weights in `model.onnx_data` beside `model.onnx`. Keep external files unchanged until you drop the session. Use the [benchmark tokenizer and prefix](../tools/text_inputs.py).
 
@@ -149,9 +152,9 @@ let session = steelix::Session::builder()
 | Goal | How |
 | --- | --- |
 | Short final batch | For one FP32 input, call `session.into_padded_batches()?` once. Steelix repeats the last sample and omits padded results. |
-| Check parallelism | `session.execution_batch_size()` reports samples per call. Steelix tries batching fixed single-sample plans, then falls back to sequential calls reusing buffers. |
+| Check parallelism | `session.execution_batch_size()` reports how many samples run together. Large image batches can reuse buffers in smaller groups. |
 | Set dimensions | HerdNet `.with_input_shape([2, 3, 512, 512])` or AudioBirds `.with_input_shape([2, 1, 224, 469])` |
-| Compare batching | [BoquilaHub](hub.md) · [Ultralytics](ultralytics.md) |
+| Compare batching | [BoquilaHub](hub.md) · [Ultralytics](ultralytics.md) · [Other models](other.md) |
 
 ## ONNX operators
 
@@ -159,23 +162,25 @@ These limits apply to fixed-shape graphs. See also [data-dependent shapes](#data
 
 | Operators | Limits |
 | --- | --- |
-| Conv, ConvTranspose | 2D, unit dilation. Grouped Conv with explicit, VALID or SAME padding. ConvTranspose requires non-overlap or depthwise 4×4, stride 2, padding 1. |
-| AveragePool, MaxPool, GlobalAveragePool, GlobalMaxPool, BatchNormalization | 2D local pooling. Averages include padding. MaxPool supports ceiling mode and returns values only. BatchNormalization requires matrices or images and constant channel parameters. |
+| Conv, ConvTranspose | 1D or 2D. Grouped and dilated Conv with explicit, VALID or SAME padding. ConvTranspose requires non-overlap or depthwise 4×4, stride 2, padding 1. |
+| AveragePool, MaxPool, GlobalAveragePool, GlobalMaxPool, BatchNormalization | 1D and 2D local pooling. Averages include padding. MaxPool supports ceiling mode and returns values only. BatchNormalization requires matrices or images and constant channel parameters. |
 | MatMul, Gemm | Matching batches or shared right matrix. Gemm supports transpose flags, unit alpha and beta, optional row bias. |
-| LayerNormalization, Softmax, Gelu, Erf, Relu, Sigmoid, HardSigmoid, HardSwish | Last-axis normalization. GELU via error function or tanh approximation. |
-| SimplifiedLayerNormalization, CumSum | Last-axis RMS normalization with FP32 scale. Forward inclusive sums on a constant axis. |
-| RotaryEmbedding, MultiHeadAttention | `com.microsoft` v1. Full split-half rotation. Self-attention with dense additive masks, no key/value cache. |
+| LayerNormalization, Softmax, Gelu, Erf, Relu, PRelu, Sigmoid, HardSigmoid, HardSwish | Last-axis normalization. GELU via error function or tanh approximation. |
+| SimplifiedLayerNormalization, SkipSimplifiedLayerNormalization, CumSum | Last-axis RMS normalization with FP32 scale. Forward inclusive sums on a constant axis. |
+| RotaryEmbedding, MultiHeadAttention, GroupQueryAttention | `com.microsoft` v1. Split-half rotation, dense self-attention or causal grouped attention with cached keys and values. |
+| QuantizeLinear, DequantizeLinear, DynamicQuantizeLinear, MatMulInteger | Byte quantization and integer matrix products |
+| MatMulNBits | `com.microsoft` v1. Packed 2-, 4- or 8-bit weights |
 | Add, Sub, Mul, Div, Max, Mod, Pow | Two broadcastable operands |
-| Abs, Ceil, Clip, Cos, Exp, Floor, Log, Neg, Sin, Sqrt | Elementwise floating-point math. Static clip limits. |
+| Abs, Ceil, Clip, Cos, Exp, Floor, Log, Neg, Reciprocal, Sin, Sqrt, Tanh | Elementwise floating-point math. Static clip limits. |
 | Greater, GreaterOrEqual, Less, Equal, And, Xor, Not, Where, Cast | Broadcast comparisons and selection. Cast to FP32, small integer indices, UINT8 or Boolean. Widen UINT8 before arithmetic. |
 | ReduceL2, ReduceMax, ReduceMean, ReduceSum, ArgMax | Consecutive axes. ArgMax chooses the first maximum. |
 | Gather, GatherElements, TopK | Exact FP32 indices up to 2²⁴. GatherElements requires matching non-indexed dimensions. TopK selects largest values on the last axis. |
-| Concat, Split, Slice, Reshape, Flatten, Transpose, Squeeze, Unsqueeze, Expand, Tile | Static sizes, axes and slice bounds |
+| Concat, Split, Slice, Reshape, Flatten, Transpose, Squeeze, Unsqueeze, Expand, Tile, DepthToSpace | Static sizes, axes and slice bounds |
 | Pad, Resize | Zero or reflect padding in dimension order, no axes input. Integer asymmetric nearest-floor upsampling or bilinear interpolation with half-pixel or aligned-corner coordinates. Sizes or scales must yield whole dimensions. |
 | GridSample | 2D bilinear, zero padding, either corner alignment |
 | DFT, STFT | One-sided real forward transforms, power-of-two lengths 2–1024. STFT requires a matching window. |
-| Shape, Size, Range, Constant, ConstantOfShape, Identity | Resolved during loading for known inputs. FP32, INT64 and Boolean constants. |
-| If, ScatterND, SplitToSequence, SequenceAt | Static conditions, indices and updates for shapes. ScatterND assignment only. Explicit split lengths and constant sequence positions. |
+| Shape, Size, Range, Constant, ConstantOfShape, Identity | Resolved during loading for known inputs. FP32, INT32, INT64, byte and Boolean constants. |
+| If, ScatterND, SplitToSequence, SequenceAt | `If` accepts a constant, a Boolean input or scalar input equality. Static ScatterND assignments. Explicit split lengths and constant sequence positions. |
 
 ## Backend development and memory reuse
 

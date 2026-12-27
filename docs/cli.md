@@ -44,4 +44,4 @@ The [original CLI](https://github.com/FL33TW00D/steelix) flags `--model-path` an
 
 **Use trusted files only.** `check` opens a CPU session, reads external weights and resolves shapes without inference. It can consume substantial memory and exits nonzero on failure. [Operator support](runtime.md#onnx-operators) varies by backend.
 
-With `--batch`, start every supplied shape with that size. If a larger batch reports execution batch 1, Steelix runs one input at a time. See [measured performance](performance-comparison.md).
+Use a zero dimension for an empty cache. With `--batch`, start every supplied shape with that size. The execution batch shows how many samples run together. See [measured performance](performance-comparison.md).
