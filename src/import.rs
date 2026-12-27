@@ -207,6 +207,25 @@ fn channels_last(s: &[usize]) -> Result<[usize; 4]> {
     let [b, c, h, w] = nchw(s)?;
     Ok([b, h, w, c])
 }
+fn spatial_axes(rank: usize, to_nhwc: bool) -> &'static [usize] {
+    match (rank, to_nhwc) {
+        (3, _) => &[0, 2, 1],
+        (_, true) => &[0, 2, 3, 1],
+        (_, false) => &[0, 3, 1, 2],
+    }
+}
+// Per-channel values can be shared or supplied per sample.
+fn channel_stride(x: &Data, bias: &Data) -> Option<usize> {
+    if !x.nhwc {
+        return None;
+    }
+    let tail = &[x.shape[1], 1, 1][..x.shape.len() - 1];
+    match bias.shape.strip_suffix(tail)? {
+        [] | [1] => Some(0),
+        [n] if *n == x.shape[0] => Some(x.shape[1]),
+        _ => None,
+    }
+}
 impl Node {
     // Older schemas can store parameters in attributes that later became
     // inputs. Check the subset before fusing or skipping any nodes.
@@ -886,11 +905,7 @@ impl Builder {
             return Ok(x);
         }
         x.shape[1..].rotate_left(1);
-        let order: &[_] = if x.shape.len() == 3 {
-            &[0, 2, 1]
-        } else {
-            &[0, 3, 1, 2]
-        };
+        let order = spatial_axes(x.shape.len(), false);
         self.permute(x, order)
     }
     fn nhwc(&mut self, x: Data) -> Result<Data> {
@@ -898,12 +913,7 @@ impl Builder {
             return Ok(x);
         }
         let shape = x.shape.clone();
-        let order: &[_] = if shape.len() == 3 {
-            &[0, 2, 1]
-        } else {
-            &[0, 2, 3, 1]
-        };
-        let mut y = self.permute(x, order)?;
+        let mut y = self.permute(x, spatial_axes(shape.len(), true))?;
         y.shape = shape;
         y.nhwc = true;
         Ok(y)
@@ -1114,19 +1124,14 @@ impl Builder {
             | "Greater" | "Less" | "Mod" | "And" | "Xor" | "PRelu" => {
                 ensure!(n.input.len() == 2, "expected two operands");
                 let y = self.get(n.arg(1)?)?;
-                let channel = x.nhwc
-                    && x.shape.len() == 4
-                    && (y.shape == [x.shape[1], 1, 1]
-                        || y.shape.len() == 4
-                            && y.shape[1..] == [x.shape[1], 1, 1]
-                            && (y.shape[0] == 1 || y.shape[0] == x.shape[0]));
+                let channel = channel_stride(&x, &y);
                 // A scalar has no spatial order. Keep the image contiguous between
                 // convolutions, including when the scalar is the left operand.
                 let scalar = |v: &Data, image: &Data| {
                     v.shape.len() <= image.shape.len() && self.plan.slots[v.id].size == 1
                 };
                 let same = x.nhwc && y.nhwc && x.shape == y.shape
-                    || channel
+                    || channel.is_some()
                     || self.live_image(&x) && scalar(&y, &x)
                     || self.live_image(&y) && scalar(&x, &y);
                 let (x, y) = if same {
@@ -1134,15 +1139,15 @@ impl Builder {
                 } else {
                     (self.standard(x)?, self.standard(y)?)
                 };
-                let (shape, [mut sa, mut sb]) = broadcast(self, [&x, &y])?;
+                let (mut shape, [mut sa, mut sb]) = broadcast(self, [&x, &y])?;
                 ensure!(n.op != "PRelu" || shape == x.shape, "slope expands input");
-                if channel {
-                    let [_, c, h, w] = four(&shape)?;
-                    sa = vec![h * w * c, c, 1];
-                    let shared = y.shape.len() == 3 || y.shape[0] == 1;
-                    sb = vec![if shared { 0 } else { c }, 0, 1];
-                }
                 let d = self.alloc(shape.clone(), same)?;
+                if let Some(stride) = channel {
+                    let [batch, c, h, w] = nchw(&shape)?;
+                    shape = vec![batch, h * w, c];
+                    sa = vec![h * w * c, c, 1];
+                    sb = vec![stride, 0, 1];
+                }
                 let kind = match n.op.as_str() {
                     "Add" => Binary::Add,
                     "Sub" => Binary::Sub,
@@ -1166,11 +1171,7 @@ impl Builder {
                     vec![x.id, y.id],
                     Op::Binary {
                         kind,
-                        shape: if channel {
-                            vec![shape[0], shape[2] * shape[3], shape[1]]
-                        } else {
-                            shape
-                        },
+                        shape,
                         a: sa,
                         b: sb,
                     },
@@ -1178,12 +1179,10 @@ impl Builder {
                 d
             }
             "GlobalMaxPool" | "GlobalAveragePool" | "ReduceMean"
-                if n.op == "GlobalMaxPool"
+                if n.op != "ReduceMean"
                     || x.nhwc
-                        && (n.op == "GlobalAveragePool"
-                            || x.shape.len() == 4
-                                && n.list("axes", &[]) == [2, 3]
-                                && n.int("keepdims", 1) == 1) =>
+                        && n.list("axes", &[]) == [2, 3][..x.shape.len() - 2]
+                        && n.int("keepdims", 1) == 1 =>
             {
                 let mut shape = x.shape;
                 ensure!(
@@ -1193,12 +1192,9 @@ impl Builder {
                 let width = size(&shape[2..])?;
                 // Convolution stores channels together. Once the spatial
                 // dimensions collapse, both layouts have the same order.
-                let inner = if x.nhwc { shape[1] } else { 1 };
-                shape[2..].fill(1);
-                let d = self.alloc(shape, false)?;
-                self.emit(
-                    &d,
-                    vec![x.id],
+                let op = if !x.nhwc && n.op == "GlobalAveragePool" {
+                    Op::GlobalAveragePool { spatial: width }
+                } else {
                     Op::Reduce {
                         kind: if n.op == "GlobalMaxPool" {
                             Reduction::Max
@@ -1206,18 +1202,12 @@ impl Builder {
                             Reduction::Mean
                         },
                         width,
-                        inner,
-                    },
-                );
-                d
-            }
-            "GlobalAveragePool" => {
-                let mut x = self.standard(x)?;
-                ensure!(x.shape.len() >= 3, "expected spatial dimensions");
-                let spatial = x.shape[2..].iter().product();
-                x.shape[2..].fill(1);
-                let d = self.alloc(x.shape, false)?;
-                self.emit(&d, vec![x.id], Op::GlobalAveragePool { spatial });
+                        inner: if x.nhwc { shape[1] } else { 1 },
+                    }
+                };
+                shape[2..].fill(1);
+                let d = self.alloc(shape, false)?;
+                self.emit(&d, vec![x.id], op);
                 d
             }
             "BatchNormalization" => {
@@ -1319,10 +1309,10 @@ impl Builder {
                 );
                 // Convolution buffers already store channels last. An
                 // explicit ONNX layout change can reuse the same storage.
-                if x.shape.len() == 4
+                if (x.nhwc || x.shape.len() == 4)
                     && self.plan.slots[x.id].initial.is_none()
                     && !self.integral.contains(n.arg(0)?)
-                    && (x.nhwc && p == [0, 2, 3, 1] || !x.nhwc && p == [0, 3, 1, 2])
+                    && p == spatial_axes(x.shape.len(), x.nhwc)
                 {
                     Data {
                         id: x.id,
@@ -1574,7 +1564,7 @@ impl Builder {
         let (s, a) = if x.nhwc {
             let mut s = x.shape.clone();
             s[1..].rotate_left(1);
-            (s, [0, rank - 1, 1, 2][ax])
+            (s, spatial_axes(rank, false)[ax])
         } else {
             (x.shape.clone(), ax)
         };
@@ -1693,7 +1683,7 @@ impl Builder {
             let [kh, kw] = pair("kernel_shape")?;
             (c, kh, kw, 0)
         } else {
-            let wt = self.get(n.arg(1)?)?;
+            let wt = self.standard(self.get(n.arg(1)?)?)?;
             ensure!(wt.shape.len() == x.shape.len(), "weight rank mismatch");
             let [co, ci, kh, kw] = nchw(&wt.shape)?;
             ensure!(co > 0 && ci > 0, "empty convolution filter");

@@ -1,29 +1,35 @@
 use super::*;
 
-#[test]
-fn scalar_math_on_folded_filters_keeps_onnx_order() {
-    let mut pool = node("MaxPool", &["w"], &["a"]);
-    pool.attrs.push(Attr {
-        name: "kernel_shape".into(),
-        ints: vec![1, 1],
+fn with_ints(mut node: Node, name: &str, values: &[i64]) -> Node {
+    node.attrs.push(Attr {
+        name: name.into(),
+        ints: values.to_vec(),
         ..Default::default()
     });
+    node
+}
+
+#[test]
+fn folded_filters_keep_onnx_order() {
     let bytes = model(
         &[1, 2, 1, 2],
         vec![
-            pool,
+            with_ints(node("MaxPool", &["w"], &["a"]), "kernel_shape", &[1, 1]),
             node("Add", &["a", "zero"], &["b"]),
             node("Conv", &["x", "b"], &["out"]),
+            node("Conv", &["x", "a"], &["direct"]),
         ],
         vec![
             floats("w", &[1, 2, 1, 2], &[1., 2., 3., 4.]),
             floats("zero", &[], &[0.]),
         ],
-        &["out"],
+        &["out", "direct"],
     );
     let mut session = Session::builder().commit_from_memory(&bytes).unwrap();
     let x = TensorRef::from_slice([1, 2, 1, 2], &[0., 1., 0., 0.]).unwrap();
-    assert_eq!(session.run(inputs![x]).unwrap()[0].as_slice(), [2.]);
+    let output = session.run(inputs![x]).unwrap();
+    assert_eq!(output[0].as_slice(), [2.]);
+    assert_eq!(output[1].as_slice(), [2.]);
 }
 
 fn run_scaled_swish(backend: impl Backend + 'static) {
@@ -294,30 +300,23 @@ fn image_operators_on_wgpu() {
 }
 
 fn check_images<B: Backend + 'static>(backend: impl Fn() -> B) {
-    let mut conv = node("Conv", &["x", "w"], &["y"]).with_int("group", 2);
-    for (name, ints) in [("pads", vec![1, 0]), ("strides", vec![2])] {
-        conv.attrs.push(Attr {
-            name: name.into(),
-            ints,
-            ..Default::default()
-        });
-    }
-    let mut spread = conv.clone();
+    let conv = node("Conv", &["x", "w"], &["y"]).with_int("group", 2);
+    let conv = with_ints(with_ints(conv, "pads", &[1, 0]), "strides", &[2]);
+    let mut spread = with_ints(conv.clone(), "dilations", &[2]);
     spread.output[0] = "dilated".into();
-    spread.attrs.push(Attr {
-        name: "dilations".into(),
-        ints: vec![2],
-        ..Default::default()
-    });
     let graph = model(
         &[1, 2, 5],
         vec![
             conv,
             spread,
-            node("Split", &["y"], &["a", "b"]).with_int("axis", 1),
+            node("PRelu", &["y", "s"], &["p"]),
+            node("Split", &["p"], &["a", "b"]).with_int("axis", 1),
             node("Concat", &["b", "a"], &["out"]).with_int("axis", 1),
         ],
-        vec![floats("w", &[2, 1, 2], &[1., 2., -1., 3.])],
+        vec![
+            floats("w", &[2, 1, 2], &[-1., -2., -1., 3.]),
+            floats("s", &[2, 1], &[-1., 0.5]),
+        ],
         &["out", "dilated"],
     );
     let mut session = Session::builder()
@@ -331,20 +330,10 @@ fn check_images<B: Backend + 'static>(backend: impl Fn() -> B) {
     assert_eq!(output[0].shape(), [1, 2, 3]);
     assert_eq!(output[0].as_slice(), [18., 17., 21., 2., 8., 14.]);
     assert_eq!(output[1].shape(), [1, 2, 2]);
-    assert_eq!(output[1].as_slice(), [4., 10., 21., 20.]);
+    assert_eq!(output[1].as_slice(), [-4., -10., 21., 20.]);
 
-    let mut pool = node("MaxPool", &["x"], &["a"]);
-    pool.attrs.push(Attr {
-        name: "kernel_shape".into(),
-        ints: vec![1, 1],
-        ..Default::default()
-    });
-    let mut dcr = node("DepthToSpace", &["p"], &["dcr"]);
-    dcr.attrs.push(Attr {
-        name: "blocksize".into(),
-        i: 2,
-        ..Default::default()
-    });
+    let pool = with_ints(node("MaxPool", &["x"], &["a"]), "kernel_shape", &[1, 1]);
+    let dcr = node("DepthToSpace", &["p"], &["dcr"]).with_int("blocksize", 2);
     let mut crd = dcr.clone();
     crd.output[0] = "crd".into();
     crd.attrs.push(Attr {
