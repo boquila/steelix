@@ -1,35 +1,32 @@
 use std::{hint::black_box, time::Instant};
-use steelix::{Session, cpu::Cpu, inputs, session::SessionInputs, value::TensorRef};
-use steelix_benchmark::{Case, Input, Result};
+use steelix::{Session, cpu::Cpu, value::TensorRef};
+use steelix_benchmark::{Case, Input, Result, Values, check_order};
+
+type View<'a> = (Option<&'a str>, TensorRef<'a>);
+
+fn feeds<'a, 'b>(input: &'a [Input], views: &'b mut Vec<View<'a>>) -> Result<&'b [View<'a>]> {
+    views.clear();
+    for x in input {
+        let view = match &x.values {
+            Values::Float(v) => TensorRef::from_slice(&x.shape, v)?,
+            Values::Int32(v) => TensorRef::from_i32_slice(&x.shape, v)?,
+            Values::Int64(v) => TensorRef::from_i64_slice(&x.shape, v)?,
+            Values::Bool(v) => TensorRef::from_bool_slice(&x.shape, v)?,
+        };
+        views.push((None, view));
+    }
+    Ok(views)
+}
 
 fn main() -> Result<()> {
-    let (case, input) = Case::read(
+    let (mut case, input) = Case::read(
         #[cfg(msvc_heap)]
         // SAFETY: first action on the main thread, before starting workers.
         unsafe {
             steelix_benchmark::heap::install()?
         },
     )?;
-    let shape = case.shape.clone();
-    match &input {
-        Input::Float(data) => benchmark(case, false, || {
-            let view = ndarray::ArrayViewD::from_shape(shape.as_slice(), data.as_slice())?;
-            Ok(inputs![TensorRef::from_array_view(view)?])
-        }),
-        Input::Tokens { ids, mask } => benchmark(case, true, || {
-            Ok(inputs![
-                TensorRef::from_i64_slice(&shape, ids)?,
-                TensorRef::from_i64_slice(&shape, mask)?,
-            ])
-        }),
-    }
-}
-
-fn benchmark<'a, T: SessionInputs<'a>>(
-    mut case: Case,
-    tokens: bool,
-    feeds: impl Fn() -> Result<T>,
-) -> Result<()> {
+    let mut views = Vec::with_capacity(input.len());
     // Some inputs describe one sample with a variable number of rows.
     let unbatched = case.dir.join("unbatched").try_exists()?;
     let start = Instant::now();
@@ -41,34 +38,23 @@ fn benchmark<'a, T: SessionInputs<'a>>(
             threads: case.threads,
         })
     };
-    let builder = if tokens {
-        builder.with_input_shapes([
-            ("input_ids", case.shape.clone()),
-            ("attention_mask", case.shape.clone()),
-        ])
+    let builder = if input.len() > 1 || !matches!(input[0].values, Values::Float(_)) {
+        builder.with_input_shapes(input.iter().map(|i| (i.name.as_str(), i.shape.clone())))
     } else if unbatched {
-        builder.with_input_shape(case.shape.clone())
+        builder.with_input_shape(input[0].shape.clone())
     } else {
         builder
-            .with_input_shape(case.shape.clone())
-            .with_batch_size(case.shape[0])
+            .with_input_shape(input[0].shape.clone())
+            .with_batch_size(input[0].shape[0])
     };
     let mut session = builder.commit_from_file(case.dir.join("model.onnx"))?;
-    if tokens
-        && session
-            .inputs()
-            .iter()
-            .map(|input| input.name())
-            .ne(["input_ids", "attention_mask"])
-    {
-        return Err("expected input_ids followed by attention_mask".into());
-    }
+    check_order(&input, session.inputs().iter().map(|input| input.name()))?;
     let load_ns = start.elapsed().as_nanos();
     let measurement = case.measure(
         start,
         load_ns,
         || {
-            let out = session.run(feeds()?)?;
+            let out = session.run(feeds(&input, &mut views)?)?;
             black_box(&out);
             Ok(())
         },
@@ -77,7 +63,7 @@ fn benchmark<'a, T: SessionInputs<'a>>(
     eprintln!("execution_batch={}", session.execution_batch_size());
     measurement.print(session.device_name());
     if std::env::var_os("SAVE_OUTPUTS").is_some() {
-        let out = session.run(feeds()?)?;
+        let out = session.run(feeds(&input, &mut views)?)?;
         let mut metadata = Vec::new();
         for (i, (name, t)) in out.iter().enumerate() {
             metadata.push(serde_json::json!([name, t.shape()]));

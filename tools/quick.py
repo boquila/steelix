@@ -16,6 +16,7 @@ import benchmark_models as hub
 import benchmark_performance as suite
 from benchmark_io import read_outputs
 from performance_gate import valid_outputs, validate_inputs
+import other
 import point_clouds
 import study
 
@@ -92,6 +93,9 @@ def stage_hub(name, batches, cache):
 
 
 def prepare(source, name, batches, cache, assets):
+    if source == "other":
+        cases, reference = other.prepare(name, batches, cache)
+        return cases, cached_references(cache, name, cases, reference)
     if source == "suite":
         paths = argparse.Namespace(
             assets=suite.ASSETS, models=study.DIRECTORY / "models",
@@ -126,10 +130,12 @@ def prepare(source, name, batches, cache, assets):
 
 def check(source, name, batch, cache, case, expected):
     folder = cache / str(batch)
-    if source == "suite":
+    if source in ("suite", "other"):
         names, arrays = zip(*expected, strict=True)
         rows = suite.check(batch, {batch: arrays}, list(names), cache=cache,
-                           classification=name == study.SPECIESNET)
+                           classification=name in (study.SPECIESNET, "magika"))
+        if source == "other":
+            return not any(x["outside_tolerance"] or x.get("changed_labels") for x in rows), rows
         return valid_outputs(name, batch, rows), rows
     if source == "ultralytics":
         rows = accuracy.compare(case["task"], dict(read_outputs(folder)), dict(expected))
@@ -152,12 +158,15 @@ def main(argv=None):
         "suite": (suite.MODELS, suite.BATCHES),
         "hub": (study.MANIFEST["models"], study.BATCHES),
         "ultralytics": (catalog.MODELS, catalog.BATCHES),
+        "other": (other.MODELS, suite.BATCHES),
     }
     parser.add_argument("--study", choices=sources, help="default: first matching study")
     parser.add_argument("--dir", type=Path, help="Ultralytics assets or Hub ONNX files and samples")
     args = parser.parse_args(argv)
     name, batches = args.model, tuple(dict.fromkeys(args.batches or [1]))
     profile = name in study.PROFILE_MODELS and args.study in (None, "hub")
+    if name == "kokoro" and batches != (1,):
+        parser.error("This export synthesizes one phrase per call.")
     if profile and batches != (1,):
         parser.error("A whole scan is one input. Use batch 1.")
     if args.dir is not None and not profile:
@@ -187,7 +196,7 @@ def main(argv=None):
         for backend in [args.backend] if args.backend else study.BACKENDS:
             info, _ = suite.launch(
                 name, binary, batch, backend, "timing", RUNS, save=True,
-                cache=cache, require_joint=source != "hub",
+                cache=cache, require_joint=source not in ("hub", "other"),
             )
             ok, rows = check(source, name, batch, cache, cases[batch], answers[batch])
             label = "CPU" if backend == "cpu" else f"WGPU {info['device']}"

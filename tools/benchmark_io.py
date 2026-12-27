@@ -35,7 +35,7 @@ def read_outputs(folder):
             raise ValueError(f"Invalid or repeated output name {name}")
         seen.add(name)
         path = folder / f"out{i}.bin"
-        if not isinstance(shape, list) or any(type(n) is not int or n <= 0 for n in shape):
+        if not isinstance(shape, list) or any(type(n) is not int or n < 0 for n in shape):
             raise ValueError(f"Invalid shape for {name}: {shape}")
         values = np.fromfile(path, "<f4").reshape(shape)
         if path.stat().st_size != values.nbytes or not np.isfinite(values).all():

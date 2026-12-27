@@ -92,20 +92,20 @@ def validate_inputs(model, inputs, *, batches=(1, 4, 8)):
     return methods
 
 
-def validate_protocol(data):
+def validate_protocol(data, *, batches=(1, 4, 8), precision="FP32"):
     """Only the official comparison needs these settings. Rendering stays portable."""
     settings = data.get("methodology", {})
-    if settings.get("batch_sizes") != [1, 4, 8]:
+    if list(settings.get("batch_sizes", [])) != list(batches):
         raise ValueError("Missing benchmark batch")
     if (
         settings
         != {
-            "batch_sizes": [1, 4, 8],
+            "batch_sizes": list(batches),
             "repeats": 3,
             "runs": 100,
             "warmup": 10,
             "threads": 8,
-            "precision": "FP32",
+            "precision": precision,
             "percentile": "nearest rank within trial, then median across trials",
         }
         or data["host"].get("threads") != 8
@@ -206,24 +206,24 @@ def valid_outputs(model, batch, outputs):
     return outputs[1]["outside_tolerance"] == 0
 
 
-def valid_checks(data):
+def valid_checks(data, *, batches=(1, 4, 8), validate=valid_outputs):
     """Require one checked result for every batch, backend and runtime."""
     def checked(c):
         if "error" in c:
             return (c["error"] == webgpu_trace.UNSUPPORTED
                     and (c["backend"], c["runtime"]) == ("wgpu", "ort"))
-        return valid_outputs(data["model"], c["batch"], c.get("outputs"))
+        return validate(data["model"], c["batch"], c.get("outputs"))
 
     expected = {
         (batch, device, rt)
-        for batch in (1, 4, 8)
+        for batch in batches
         for device in ("cpu", "wgpu")
         for rt in ("ort", "steelix")
     }
     checks = data.get("checks", [])
     if "windows_webgpu" in data:
         stock = data["windows_webgpu"]["checks"]
-        if (len(stock) != 3 or {c["batch"] for c in stock} != {1, 4, 8}
+        if (len(stock) != len(batches) or {c["batch"] for c in stock} != set(batches)
                 or not all(map(checked, stock))):
             return False
     return len(checks) == len(expected) and expected == {
@@ -372,6 +372,61 @@ def chart(results, models, path):
     plt.close(fig)
 
 
+def comparison_findings(results, models, hub=None):
+    from study_report import BATCHES, hub_api
+
+    for model, groups in results:
+        for device, batch, pair in comparisons(groups):
+            api = "D3D12" if device == "D3D12" else model["host"].get("ort_webgpu")
+            backend = pair["ort"]["backend"]
+            if device != "CPU" and api:
+                backend = backend.replace("WebGPU", f"WebGPU/{api}")
+            case = f"{model['model']} {pair['steelix']['backend']} vs {backend} batch {batch}"
+            yield from exceptions(case, device, pair)
+    suite_api = next(
+        pair["steelix"]["backend"]
+        for device, _, pair in results[0][1]
+        if device == "GPU"
+    )
+    for cases, batch, api in [
+        (batch_scaling.suite_scaling(results, models, 4), 4, suite_api),
+        (batch_scaling.suite_scaling(results, models, 8), 8, suite_api),
+        *((batch_scaling.hub_scaling(hub, b), b, None) for b in BATCHES[1:] if hub),
+    ]:
+        for case in cases:
+            current_api = api or hub_api({case.model: hub[case.model]}, (1, batch))
+            for kind, rates in case.comparisons():
+                device = "cpu" if kind == "CPU" else "wgpu"
+                graphics = "D3D12" if kind == "D3D12" else results[0][0]["host"].get("ort_webgpu")
+                gpu = f"{current_api} vs WebGPU" + (f"/{graphics}" if graphics else "")
+                provider = "CPU" if device == "cpu" else gpu
+                status = outcome(*rates, higher=True)
+                if status != "steelix":
+                    calls = sequential_label(
+                        device in case.sequential, device in case.baseline_sequential
+                    )
+                    yield (
+                        f"{case.model} {provider} batch 1 to {batch}{calls}",
+                        "throughput gain",
+                        status,
+                    )
+
+def audit_other(data):
+    from performance_report import collect
+
+    validate_series(data, final=True)
+    models, results = collect(data, other=True, pinned=True)
+    for model, _ in results:
+        for record in (model, model.get("windows_webgpu", {})):
+            for check in record.get("checks", []):
+                count = sum(o["outside_tolerance"] for o in check.get("outputs", []))
+                if count:
+                    api = check.get("webgpu_api", check["backend"])
+                    case = f"{model['model']} {check['runtime']} {api} batch {check['batch']}"
+                    yield case, f"{count} values outside tolerance", "raw differences"
+    yield from comparison_findings(results, models)
+
+
 def audit(suite, hub, urls):
     from performance_report import MODELS, summarize, trial_row
     from study_report import (
@@ -379,7 +434,6 @@ def audit(suite, hub, urls):
         BATCHES,
         clear_lead,
         adapter_id,
-        hub_api,
         wgpu_api,
         latency,
         output_status,
@@ -424,41 +478,7 @@ def audit(suite, hub, urls):
         results.append((data, summarize(data, [trial_row(t) for t in data["trials"]])))
         if not valid_checks(data):
             yield data["model"], "output check", "missing or failed"
-    for model, groups in results:
-        for device, batch, pair in comparisons(groups):
-            api = "D3D12" if device == "D3D12" else model["host"].get("ort_webgpu")
-            backend = pair["ort"]["backend"]
-            if device != "CPU" and api:
-                backend = backend.replace("WebGPU", f"WebGPU/{api}")
-            case = f"{model['model']} {pair['steelix']['backend']} vs {backend} batch {batch}"
-            yield from exceptions(case, device, pair)
-    suite_api = next(
-        pair["steelix"]["backend"]
-        for device, _, pair in results[0][1]
-        if device == "GPU"
-    )
-    for cases, batch, api in [
-        (batch_scaling.suite_scaling(results, MODELS, 4), 4, suite_api),
-        (batch_scaling.suite_scaling(results, MODELS, 8), 8, suite_api),
-        *((batch_scaling.hub_scaling(hub, b), b, None) for b in BATCHES[1:]),
-    ]:
-        for case in cases:
-            current_api = api or hub_api({case.model: hub[case.model]}, (1, batch))
-            for kind, rates in case.comparisons():
-                device = "cpu" if kind == "CPU" else "wgpu"
-                graphics = "D3D12" if kind == "D3D12" else first["host"].get("ort_webgpu")
-                gpu = f"{current_api} vs WebGPU" + (f"/{graphics}" if graphics else "")
-                provider = "CPU" if device == "cpu" else gpu
-                status = outcome(*rates, higher=True)
-                if status != "steelix":
-                    calls = sequential_label(
-                        device in case.sequential, device in case.baseline_sequential
-                    )
-                    yield (
-                        f"{case.model} {provider} batch 1 to {batch}{calls}",
-                        "throughput gain",
-                        status,
-                    )
+    yield from comparison_findings(results, MODELS, hub)
     for name, row in hub.items():
         for runtime, label in (("steelix", "Study"), ("ort", "ORT")):
             check = output_status(name, row, runtime)
@@ -512,6 +532,13 @@ if __name__ == "__main__":
         findings.extend(point_cloud_report.audit(clouds))
     else:
         findings.append(("BoquilaHub", "paired measurements", "missing"))
+    import gzip
+
+    extra = docs / "other.json.gz"
+    if extra.exists():
+        findings.extend(audit_other(json.loads(gzip.decompress(extra.read_bytes()))))
+    else:
+        findings.append(("Other", "paired measurements", "missing"))
     failures = []
     for case, key, status in findings:
         print(case, key, status, sep="\t")

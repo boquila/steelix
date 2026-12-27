@@ -69,6 +69,8 @@ def gpu_backends(results):
                 apis.add(pair["steelix"]["backend"])
                 api = data.get("host", {}).get("ort_webgpu")
                 baselines.add(pair["ort"]["backend"] + (f" ({api})" if api else ""))
+    if apis == {"WGPU (Vulkan)", "WGPU (Vulkan HAL)"}:
+        apis = {"WGPU (Vulkan)"}
     (api,), (baseline,) = apis, baselines
     return api, baseline
 

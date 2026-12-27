@@ -1,4 +1,4 @@
-"""Rebuild the FP32 image, audio and text comparison using separate native executables."""
+"""Compare ONNX runtimes using separate native executables and identical inputs."""
 
 import argparse
 import json
@@ -351,7 +351,7 @@ class UnsupportedGpu(RuntimeError):
 def launch(
     model, binary, batch, backend, mode, runs, save=False, *, asan=None,
     cache=CACHE, warmup=WARMUP, webgpu=None, profile=False, require_joint=True, control=False,
-    shader_cache=None,
+    shader_cache=None, webgpu_defaults=False, sequential=False,
 ):
     env = os.environ.copy()
     if asan:
@@ -365,11 +365,15 @@ def launch(
     shader_cache.mkdir(exist_ok=True, parents=True)
     env["__GL_SHADER_DISK_CACHE_PATH"] = str(shader_cache)
     for key in ("SAVE_OUTPUTS", "ORT_SEQUENTIAL",
-                "ORT_WEBGPU_API", "ORT_PROFILE_PATH", "ORT_CPU_NO_OPT"):
+                "ORT_WEBGPU_API", "ORT_PROFILE_PATH", "ORT_CPU_NO_OPT", "ORT_WEBGPU_DEFAULTS"):
         env.pop(key, None)
     env["BENCH_WARMUP"] = str(1 if save else warmup)
     folder = cache / str(batch)
+    if sequential and binary.name.startswith("ort-"):
+        env["ORT_SEQUENTIAL"] = "1"
     if backend == "wgpu" and binary.name.startswith("ort-"):
+        if webgpu_defaults:
+            env["ORT_WEBGPU_DEFAULTS"] = "1"
         if webgpu:
             env["ORT_WEBGPU_API"] = webgpu
         if profile and save:
@@ -400,6 +404,8 @@ def launch(
     if "ORT_PROFILE_PATH" in env:
         (trace,) = [line.removeprefix("profile=") for line in result.stderr.splitlines() if line.startswith("profile=")]
         info["profile"] = trace
+    if "ORT_SEQUENTIAL" in env:
+        info["execution_batch"] = 1
     if binary.name.startswith("steelix-"):
         (n,) = [int(line.removeprefix("execution_batch=")) for line in result.stderr.splitlines() if line.startswith("execution_batch=")]
         if require_joint and n != batch:
@@ -457,20 +463,20 @@ def check(batch, expected, names, *, classification=False, cache=None):
             {
                 "name": name,
                 "shape": shape,
-                "max_abs": float(errors.max()),
-                "mean_abs": float(errors.mean()),
+                "max_abs": float(errors.max(initial=0)),
+                "mean_abs": float(errors.mean()) if errors.size else 0.,
                 "outside_tolerance": bad,
                 **(
                     vector_errors(actual, reference)
                     if name in ("last_hidden_state", "sentence_embedding")
-                    and names == ["last_hidden_state", "sentence_embedding"]
+                    and names[0] == "last_hidden_state"
                     else {}
                 ),
             }
         )
-        if classification:
+        if classification or name == "logits":
             checks[-1]["changed_labels"] = int(
-                np.count_nonzero(actual.argmax(axis=1) != reference.argmax(axis=1))
+                np.count_nonzero(actual.argmax(axis=-1) != reference.argmax(axis=-1))
             )
     return checks
 
@@ -492,9 +498,29 @@ def measure(model, args, binaries, windows=None):
 
     import onnx
 
-    sources, expected, names = prepare(model, args)
+    spec = MANIFEST["other"]["models"].get(model)
+    if spec:
+        import other
+
+        cache = other.ROOT / "cases" / model
+        batches = other.batches(model)
+        sources, reference = other.prepare(model, batches, cache)
+        answers = reference(batches)
+        names = [name for name, _ in answers[1]]
+        expected = {b: [x for _, x in answers[b]] for b in batches}
+        del reference, answers
+        methods = dict.fromkeys(map(str, batches), "file_sha256")
+    else:
+        cache, batches = CACHE, BATCHES
+        sources, expected, names = prepare(model, args)
+        methods = validate_inputs(model, {str(b): v for b, v in sources.items()})
     sources = {str(b): v for b, v in sources.items()}
-    methods = validate_inputs(model, sources)
+
+    def run(model, binary, batch, *args, **kw):
+        fixed = bool(spec and spec.get("fixed") and batch > 1)
+        return launch(model, binary, batch, *args, cache=cache,
+                      sequential=fixed, require_joint=not fixed, webgpu_defaults=True, **kw)
+
     host = host_identity(binaries["ort", "timing"].parent)
     api = "vulkan" if args.dawn_vulkan else None
     if api:
@@ -518,8 +544,8 @@ def measure(model, args, binaries, windows=None):
             "warmup": WARMUP,
             "runs": RUNS,
             "threads": THREADS,
-            "batch_sizes": BATCHES,
-            "precision": "FP32",
+            "batch_sizes": list(batches),
+            "precision": "as exported" if spec else "FP32",
             "percentile": "nearest rank within trial, then median across trials",
         },
         "binaries": {
@@ -539,16 +565,16 @@ def measure(model, args, binaries, windows=None):
                 raise ValueError("The two WebGPU paths need identical ONNX Runtime executables")
         data["windows_webgpu"] = dict(libraries=libraries, api="D3D12", checks=[], trials=[])
     unsupported = set()
-    for batch in BATCHES:
+    for batch in batches:
         for backend in ("cpu", "wgpu"):
             for runtime, runners, graphics, result in routes(data, binaries, windows, backend):
                 check_row = dict(batch=batch, backend=backend, runtime=runtime)
                 if graphics:
                     check_row["webgpu_api"] = graphics
                 try:
-                    info, version = launch(
+                    info, version = run(
                         model, runners[runtime, "timing"], batch, backend, "timing",
-                        1, True, webgpu=graphics, profile=bool(graphics),
+                        1, True, webgpu=graphics, profile=backend == "wgpu",
                     )
                 except UnsupportedGpu as exc:
                     result["checks"].append(dict(check_row, error=str(exc)))
@@ -566,26 +592,27 @@ def measure(model, args, binaries, windows=None):
                     != info["device"]
                 ):
                     raise ValueError("Selected GPU changed during the comparison")
-                checks = check(batch, expected, names, classification=model == SPECIESNET)
+                checks = check(batch, expected, names, classification=model in (SPECIESNET, "magika"), cache=cache)
                 print(
                     model,
                     batch,
                     backend,
                     runtime,
                     graphics or "",
-                    [(c["name"], c["max_abs"], c["outside_tolerance"]) for c in checks],
+                    "max", max(c["max_abs"] for c in checks),
+                    "outside", sum(c["outside_tolerance"] for c in checks),
                     flush=True,
                 )
                 check_row["outputs"] = checks
                 if "profile" in info:
                     webgpu_trace.consume(info["profile"], check_row, (model, batch, graphics))
                 result["checks"].append(check_row)
-                if not valid_outputs(model, batch, checks):
+                if not spec and not valid_outputs(model, batch, checks):
                     raise ValueError(f"{model} reference check failed")
     if args.probe:
         return data
     del expected
-    for batch in BATCHES:
+    for batch in batches:
         for backend in ("cpu", "wgpu"):
             passes = [("timing", RUNS)] * TRIALS + [
                 ("memory", 40),
@@ -596,7 +623,7 @@ def measure(model, args, binaries, windows=None):
                     if (batch, backend, runtime, graphics) in unsupported:
                         continue
                     build_mode = "allocations" if mode == "allocations" else "timing"
-                    record, version = launch(
+                    record, version = run(
                         model, runners[runtime, build_mode], batch, backend, mode, runs, webgpu=graphics
                     )
                     if runtime == "ort" and data["ort_build"] != version:
@@ -609,7 +636,7 @@ def measure(model, args, binaries, windows=None):
                     if mode == "allocations" and ("msvc", "asan") in binaries:
                         # Keep Rust and provider pool counts from the regular build.
                         # ASan uses a different heap and is run in its own process.
-                        sample, build_id = launch(
+                        sample, build_id = run(
                             model,
                             runners[runtime, "heap"],
                             batch,
@@ -648,7 +675,7 @@ def measure(model, args, binaries, windows=None):
                         round(record["elapsed_ns"] / runs / 1e6, 3),
                         flush=True,
                     )
-                    (CACHE / f"{model}.json").write_text(
+                    (cache / f"{model}.json").write_text(
                         json.dumps(data, indent=2) + "\n", encoding="utf-8"
                     )
     return data
@@ -656,6 +683,7 @@ def measure(model, args, binaries, windows=None):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
+    parser.add_argument("--study", choices=("suite", "other"), default="suite")
     parser.add_argument("--assets", type=Path, default=ASSETS)
     parser.add_argument("--dawn-vulkan", type=Path, help="Windows Vulkan build of webgpu_dawn.dll")
     parser.add_argument(
@@ -670,8 +698,14 @@ if __name__ == "__main__":
     )
     parser.add_argument("--probe", action="store_true", help="only compare outputs")
     args = parser.parse_args()
+    other_study = args.study == "other"
+    models = MANIFEST["other"]["models"] if other_study else MODELS
+    directory = ROOT / "target/other" if other_study else CACHE
     if args.render:
-        result = json.loads(args.render.read_bytes())
+        import gzip
+
+        raw = args.render.read_bytes()
+        result = json.loads(gzip.decompress(raw) if args.render.suffix == ".gz" else raw)
     else:
         if args.windows_control and (not args.dawn_vulkan or os.name != "nt"):
             parser.error("--windows-control requires Windows and --dawn-vulkan")
@@ -685,14 +719,14 @@ if __name__ == "__main__":
                     binaries[key] = folder / path.name
         result = {
             "schema": "steelix-inference-comparison-v3" if windows else "steelix-inference-comparison-v2",
-            "models": [measure(model, args, binaries, windows) for model in MODELS],
+            "models": [measure(model, args, binaries, windows) for model in models],
         }
         if args.probe:
             raise SystemExit(0)
-        RAW.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
+        (directory / RAW.name).write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
     from performance_report import publish
 
     # Local comparisons must not overwrite the final three-path study.
-    out = ROOT / "docs" if args.render or args.windows_control else CACHE / "report"
-    publish(result, out)
-    print(out / "performance-comparison.md")
+    out = ROOT / "docs" if args.render or args.windows_control else directory / "report"
+    publish(result, out, other=other_study)
+    print(out / ("other.md" if other_study else "performance-comparison.md"))

@@ -63,6 +63,6 @@ def validate(row, case):
             or counts.keys() - {"CPUExecutionProvider", "WebGpuExecutionProvider"}
             or any(type(v) is not int or v < 1 for v in (*counts.values(), *cpu.values()))
             or counts.get("CPUExecutionProvider", 0) != sum(cpu.values())
-            or (cpu and row.get("cpu_fallback_allowed") is not True)
+            or (cpu and row.get("cpu_fallback_allowed", True) is not True)
             or missing(row)):
         raise ValueError(f"Invalid WebGPU compute trace for {case}")

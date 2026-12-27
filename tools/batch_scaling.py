@@ -37,6 +37,8 @@ def suite_scaling(results, models, batch):
 
     for model, groups in results:
         rates = {(device, batch): pair for device, batch, pair in groups}
+        if ("GPU", batch) not in rates:
+            continue
 
         yield Scaling(
             models[model["model"]][0],

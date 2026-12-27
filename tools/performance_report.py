@@ -1,5 +1,6 @@
 """Render the comparison from raw records without running model inference."""
 
+import gzip
 import json
 from math import ceil
 from statistics import median
@@ -392,7 +393,7 @@ def chart(
     plt.close(fig)
 
 
-def accuracy_rows(results):
+def accuracy_rows(results, models=MODELS):
     """Show token and sentence errors separately, including all padded tokens."""
     for data, groups in results:
         checks = {
@@ -402,7 +403,7 @@ def accuracy_rows(results):
         for check in data.get("windows_webgpu", {}).get("checks", []):
             if "outputs" in check:
                 checks["GPU", check["batch"], "windows"] = check["outputs"]
-        parts = [(None, MODELS[data["model"]][0])]
+        parts = [(None, models[data["model"]][0])]
         if data["model"] == "embeddinggemma-300m":
             parts = [
                 ("last_hidden_state", "EmbeddingGemma\ntokens"),
@@ -431,15 +432,18 @@ def accuracy_rows(results):
             yield dict(data, plot_name=label), rows
 
 
-def plots(results, assets):
-    chart(
+def plots(results, assets, *, models=MODELS, prefix="performance"):
+    from functools import partial
+
+    plot = partial(chart, models=models)
+    plot(
         results,
         [("ram", "System RAM · MiB", ".1f"), ("vram", "Highest sampled VRAM · MiB", ".1f")],
         "Peak memory  ↓  Lower is better",
         "Includes startup    ·    A dash means unavailable or inapplicable",
-        assets / "performance-memory.png",
+        assets / f"{prefix}-memory.png",
     )
-    chart(
+    plot(
         results,
         [
             ("asan_requests_per_call", "Requests including resizes", ",.2f"),
@@ -449,9 +453,9 @@ def plots(results, assets):
         "Heap events seen by ASan per call  ↓  Lower is better",
         "Rust and native calls observed by Microsoft AddressSanitizer    ·    "
         "Excludes kernel and device memory    ·    Upper row = Steelix    ·    — unavailable",
-        assets / "performance-heap.png",
+        assets / f"{prefix}-heap.png",
     )
-    chart(
+    plot(
         results,
         [
             (f"rust_{key}_per_call", label, ",.2f")
@@ -464,9 +468,9 @@ def plots(results, assets):
         ],
         "Rust heap activity per call  ↓  Lower is better",
         "100 calls    ·    Only the Rust wrapper is counted for ONNX Runtime. Native code and driver allocations are excluded.",
-        assets / "performance-allocations.png",
+        assets / f"{prefix}-allocations.png",
     )
-    chart(
+    plot(
         results,
         [
             ("ort_cpu_NumAllocs_per_call", "Requests", ",.2f"),
@@ -474,19 +478,22 @@ def plots(results, assets):
         ],
         "ONNX Runtime CPU memory pool per call  ↓  Lower is better",
         "Requests can reuse memory. Backing allocations request new memory. WebGPU device counters are unavailable.",
-        assets / "performance-arena.png",
+        assets / f"{prefix}-arena.png",
         runtimes=("ort",),
     )
-    chart(
-        list(accuracy_rows(results)),
+    plot(
+        list(accuracy_rows(results, models)),
         [
             ("max_error", "Largest absolute error", ".3g"),
             ("max_mean", "Largest mean absolute error", ".3g"),
             ("outside", "Values outside tolerance", ",d"),
         ],
         "Output errors  ↓  Lower is better",
-        "Reference   ·   ONNX Runtime CPU · individual images and clips, matched batches for text",
-        assets / "performance-accuracy.png",
+        "Reference   ·   ONNX Runtime CPU · " + (
+            "individual images and clips, matched batches for text" if models is MODELS
+            else "matched inputs, including cached states"
+        ),
+        assets / f"{prefix}-accuracy.png",
     )
 
 
@@ -708,32 +715,54 @@ The suite verifies [YOLO weights](https://github.com/ultralytics/assets/releases
 """
 
 
-def publish(data, docs):
-    results = []
-    rows = []
-    assets = docs / "assets"
-    assets.mkdir(parents=True, exist_ok=True)
-    if [m["model"] for m in data["models"]] != list(MODELS):
+def collect(data, *, other=False, pinned=False):
+    if other:
+        import other as study
+
+        models = {k: (v["label"], v["task"]) for k, v in study.MODELS.items()}
+    else:
+        models = MODELS
+    if [m["model"] for m in data["models"]] != list(models):
         raise ValueError("Unexpected comparison suite")
     performance_gate.validate_series(data)
+    results = []
     for model in data["models"]:
-        if not performance_gate.valid_checks(model):
+        if other:
+            study.validate(model, data["models"][0], pinned=pinned)
+        elif not performance_gate.valid_checks(model):
             raise ValueError(f"{model['model']} has missing or failed output checks")
-        trials = [trial_row(t) for t in model["trials"]]
-        groups = summarize(model, trials)
+        groups = summarize(model, [trial_row(t) for t in model["trials"]])
         results.append((model, groups))
-        rows.extend(trial_row(t) for group in (model, model.get("windows_webgpu", {}))
-                    for t in group.get("trials", []))
-    plots(results, assets)
-    performance_gate.chart(results, MODELS, assets / "performance-by-metric.png")
-    overview(results, assets / "performance-overview.png")
-    api = backend_name("steelix", "wgpu", results[0][0]["host"]["steelix_gpu"])
-    batch_scaling.suite_chart(results, MODELS, api, assets / "performance-batching.png")
-    overview(results, assets / "performance-load-times.png", startup=True)
-    latency_plot.chart(results, MODELS, assets / "performance-latency.png")
-    with (docs / f"{STEM}.csv").open("w", encoding="utf-8", newline="") as file:
+    return models, results
+
+
+def publish(data, docs, *, other=False):
+    models, results = collect(data, other=other)
+    stem, prefix = ("other", "other") if other else (STEM, "performance")
+    assets = docs / "assets"
+    assets.mkdir(parents=True, exist_ok=True)
+    plots(results, assets, models=models, prefix=prefix)
+    performance_gate.chart(results, models, assets / f"{prefix}-by-metric.png")
+    api = latency_plot.gpu_backends(results)[0]
+    batch_scaling.suite_chart(results, models, api, assets / f"{prefix}-batching.png")
+    overview(results, assets / f"{prefix}-load-times.png", startup=True, models=models)
+    for name in ("overview", "latency"):
+        latency_plot.paired(results, models, assets / f"{prefix}-{name}.png",
+                            throughput=name == "overview", study="Other models" if other else None)
+    rows = [trial_row(t) for model, _ in results
+            for group in (model, model.get("windows_webgpu", {}))
+            for t in group.get("trials", [])]
+    with (docs / f"{stem}.csv").open("w", encoding="utf-8", newline="") as file:
         write_csv(file, rows)
-    (docs / f"{STEM}.json").write_text(
-        json.dumps(data, indent=2) + "\n", encoding="utf-8", newline="\n"
-    )
-    (docs / f"{STEM}.md").write_text(document(results), encoding="utf-8", newline="\n")
+    if other:
+        import other as study
+
+        raw = json.dumps(data, separators=(",", ":"), allow_nan=False).encode()
+        (docs / f"{stem}.json.gz").write_bytes(gzip.compress(raw, mtime=0))
+        report = study.document(results)
+    else:
+        (docs / f"{stem}.json").write_text(
+            json.dumps(data, indent=2) + "\n", encoding="utf-8", newline="\n"
+        )
+        report = document(results)
+    (docs / f"{stem}.md").write_text(report, encoding="utf-8", newline="\n")
