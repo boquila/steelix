@@ -1,0 +1,64 @@
+comparison,metric,outcome
+prototypes Steelix CPU vs ONNX Runtime CPU,rust_reallocations_per_call,both zero
+prototypes Steelix WGPU (Vulkan) + CPU vs ONNX Runtime WebGPU/Vulkan + CPU,rust_reallocations_per_call,both zero
+prototypes Steelix WGPU (Vulkan) + CPU vs ONNX Runtime WebGPU/D3D12 + CPU,rust_reallocations_per_call,both zero
+instance-head Steelix CPU vs ONNX Runtime CPU,rust_reallocations_per_call,both zero
+instance-head Steelix WGPU (Vulkan) + CPU vs ONNX Runtime WebGPU/Vulkan + CPU,ONNX Runtime outputs,different
+instance-head Steelix WGPU (Vulkan) + CPU vs ONNX Runtime WebGPU/Vulkan + CPU,rust_reallocations_per_call,both zero
+instance-head Steelix WGPU (Vulkan) + CPU vs ONNX Runtime WebGPU/D3D12 + CPU,ONNX Runtime outputs,different
+instance-head Steelix WGPU (Vulkan) + CPU vs ONNX Runtime WebGPU/D3D12 + CPU,rust_reallocations_per_call,both zero
+age-lin Steelix CPU vs ONNX Runtime CPU,rust_reallocations_per_call,both zero
+age-lin Steelix WGPU (Vulkan) + CPU vs ONNX Runtime WebGPU/Vulkan + CPU,rust_reallocations_per_call,both zero
+age-lin Steelix WGPU (Vulkan) + CPU vs ONNX Runtime WebGPU/D3D12 + CPU,rust_reallocations_per_call,both zero
+age Steelix CPU vs ONNX Runtime CPU,rust_reallocations_per_call,both zero
+age Steelix WGPU (Vulkan) + CPU vs ONNX Runtime WebGPU/Vulkan + CPU,rust_reallocations_per_call,both zero
+age Steelix WGPU (Vulkan) + CPU vs ONNX Runtime WebGPU/D3D12 + CPU,rust_reallocations_per_call,both zero
+age-scratch Steelix CPU vs ONNX Runtime CPU,rust_reallocations_per_call,both zero
+age-scratch Steelix WGPU (Vulkan) + CPU vs ONNX Runtime WebGPU/Vulkan + CPU,rust_reallocations_per_call,both zero
+age-scratch Steelix WGPU (Vulkan) + CPU vs ONNX Runtime WebGPU/D3D12 + CPU,rust_reallocations_per_call,both zero
+backbone Steelix CPU vs ONNX Runtime CPU,rust_reallocations_per_call,both zero
+backbone Steelix WGPU (Vulkan) + CPU vs ONNX Runtime WebGPU/Vulkan + CPU,ram,ort
+backbone Steelix WGPU (Vulkan) + CPU vs ONNX Runtime WebGPU/Vulkan + CPU,rust_reallocations_per_call,both zero
+backbone Steelix WGPU (Vulkan) + CPU vs ONNX Runtime WebGPU/D3D12 + CPU,rust_reallocations_per_call,both zero
+backbone-teacher Steelix CPU vs ONNX Runtime CPU,rust_reallocations_per_call,both zero
+backbone-teacher Steelix WGPU (Vulkan) + CPU vs ONNX Runtime WebGPU/Vulkan + CPU,ram,ort
+backbone-teacher Steelix WGPU (Vulkan) + CPU vs ONNX Runtime WebGPU/Vulkan + CPU,rust_reallocations_per_call,both zero
+backbone-teacher Steelix WGPU (Vulkan) + CPU vs ONNX Runtime WebGPU/D3D12 + CPU,rust_reallocations_per_call,both zero
+instance Steelix CPU vs ONNX Runtime CPU,rust_reallocations_per_call,both zero
+instance Steelix WGPU (Vulkan) + CPU vs ONNX Runtime WebGPU/Vulkan + CPU,ONNX Runtime outputs,different
+instance Steelix WGPU (Vulkan) + CPU vs ONNX Runtime WebGPU/Vulkan + CPU,rust_reallocations_per_call,both zero
+instance Steelix WGPU (Vulkan) + CPU vs ONNX Runtime WebGPU/D3D12 + CPU,ONNX Runtime outputs,different
+instance Steelix WGPU (Vulkan) + CPU vs ONNX Runtime WebGPU/D3D12 + CPU,rust_reallocations_per_call,both zero
+instance-dec Steelix CPU vs ONNX Runtime CPU,rust_reallocations_per_call,both zero
+instance-dec Steelix WGPU (Vulkan) + CPU vs ONNX Runtime WebGPU/Vulkan + CPU,ONNX Runtime outputs,different
+instance-dec Steelix WGPU (Vulkan) + CPU vs ONNX Runtime WebGPU/Vulkan + CPU,rust_reallocations_per_call,both zero
+instance-dec Steelix WGPU (Vulkan) + CPU vs ONNX Runtime WebGPU/D3D12 + CPU,ONNX Runtime outputs,different
+instance-dec Steelix WGPU (Vulkan) + CPU vs ONNX Runtime WebGPU/D3D12 + CPU,rust_reallocations_per_call,both zero
+instance-scratch Steelix CPU vs ONNX Runtime CPU,rust_reallocations_per_call,both zero
+instance-scratch Steelix WGPU (Vulkan) + CPU vs ONNX Runtime WebGPU/Vulkan + CPU,rust_reallocations_per_call,both zero
+instance-scratch Steelix WGPU (Vulkan) + CPU vs ONNX Runtime WebGPU/D3D12 + CPU,rust_reallocations_per_call,both zero
+prototypes-teacher Steelix CPU vs ONNX Runtime CPU,rust_reallocations_per_call,both zero
+prototypes-teacher Steelix WGPU (Vulkan) + CPU vs ONNX Runtime WebGPU/Vulkan + CPU,rust_reallocations_per_call,both zero
+prototypes-teacher Steelix WGPU (Vulkan) + CPU vs ONNX Runtime WebGPU/D3D12 + CPU,rust_reallocations_per_call,both zero
+semantic Steelix CPU vs ONNX Runtime CPU,rust_reallocations_per_call,both zero
+semantic Steelix WGPU (Vulkan) + CPU vs ONNX Runtime WebGPU/Vulkan + CPU,rust_reallocations_per_call,both zero
+semantic Steelix WGPU (Vulkan) + CPU vs ONNX Runtime WebGPU/D3D12 + CPU,rust_reallocations_per_call,both zero
+semantic-dec Steelix CPU vs ONNX Runtime CPU,rust_reallocations_per_call,both zero
+semantic-dec Steelix WGPU (Vulkan) + CPU vs ONNX Runtime WebGPU/Vulkan + CPU,rust_reallocations_per_call,both zero
+semantic-dec Steelix WGPU (Vulkan) + CPU vs ONNX Runtime WebGPU/D3D12 + CPU,rust_reallocations_per_call,both zero
+semantic-lin Steelix CPU vs ONNX Runtime CPU,rust_reallocations_per_call,both zero
+semantic-lin Steelix WGPU (Vulkan) + CPU vs ONNX Runtime WebGPU/Vulkan + CPU,ram,ort
+semantic-lin Steelix WGPU (Vulkan) + CPU vs ONNX Runtime WebGPU/Vulkan + CPU,rust_reallocations_per_call,both zero
+semantic-lin Steelix WGPU (Vulkan) + CPU vs ONNX Runtime WebGPU/D3D12 + CPU,rust_reallocations_per_call,both zero
+semantic-scratch Steelix CPU vs ONNX Runtime CPU,rust_reallocations_per_call,both zero
+semantic-scratch Steelix WGPU (Vulkan) + CPU vs ONNX Runtime WebGPU/Vulkan + CPU,rust_reallocations_per_call,both zero
+semantic-scratch Steelix WGPU (Vulkan) + CPU vs ONNX Runtime WebGPU/D3D12 + CPU,rust_reallocations_per_call,both zero
+species Steelix CPU vs ONNX Runtime CPU,rust_reallocations_per_call,both zero
+species Steelix WGPU (Vulkan) + CPU vs ONNX Runtime WebGPU/Vulkan + CPU,rust_reallocations_per_call,both zero
+species Steelix WGPU (Vulkan) + CPU vs ONNX Runtime WebGPU/D3D12 + CPU,rust_reallocations_per_call,both zero
+species-lin Steelix CPU vs ONNX Runtime CPU,rust_reallocations_per_call,both zero
+species-lin Steelix WGPU (Vulkan) + CPU vs ONNX Runtime WebGPU/Vulkan + CPU,rust_reallocations_per_call,both zero
+species-lin Steelix WGPU (Vulkan) + CPU vs ONNX Runtime WebGPU/D3D12 + CPU,rust_reallocations_per_call,both zero
+species-scratch Steelix CPU vs ONNX Runtime CPU,rust_reallocations_per_call,both zero
+species-scratch Steelix WGPU (Vulkan) + CPU vs ONNX Runtime WebGPU/Vulkan + CPU,rust_reallocations_per_call,both zero
+species-scratch Steelix WGPU (Vulkan) + CPU vs ONNX Runtime WebGPU/D3D12 + CPU,rust_reallocations_per_call,both zero

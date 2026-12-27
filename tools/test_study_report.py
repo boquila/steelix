@@ -456,11 +456,9 @@ class StudyReportTests(unittest.TestCase):
                 markdown,
                 (DATA.parent / "hub.md").read_text(encoding="utf-8"),
             )
-            singles = {}
-            if profiles.DATA.exists():
-                results, _ = profiles.collect(json.loads(profiles.DATA.read_bytes()))
-                singles = profile_rows(results, self.rows)
-                self.assertEqual(singles.keys(), PROFILE_MODELS.keys())
+            results, _ = profiles.collect(json.loads(profiles.DATA.read_bytes()))
+            singles = profile_rows(results, self.rows)
+            self.assertEqual(singles.keys(), PROFILE_MODELS.keys())
             wins = sum(
                 win_count(self.rows, device, batch)[0]
                 for device in BACKENDS
@@ -475,7 +473,6 @@ class StudyReportTests(unittest.TestCase):
             models = MANIFEST["models"]
             self.assertEqual(self.rows.keys() | PROFILE_MODELS.keys(), set(models))
             self.assertIn(f"{len(models)} ONNX models", intro)
-            self.assertEqual("part of the catalog" in intro, not singles)
             readme = (DATA.parents[1] / "README.md").read_text(encoding="utf-8")
             self.assertIn(f"[BoquilaHub · {len(models)} models](docs/hub.md)", readme)
             batching = markdown.split("## Batching")[1].split("<details>")[0]

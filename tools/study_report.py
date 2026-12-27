@@ -651,12 +651,10 @@ def paired_snapshot(records, directory):
 
 
 def render(records, directory, profiles_file=None):
-    results, singles, profile_details = [], records, ""
-    if profiles_file or profiles.DATA.exists():
-        raw = json.loads((profiles_file or profiles.DATA).read_bytes())
-        results, rows = profiles.collect(raw)
-        singles = records | profile_rows(results, records)
-        profile_details = profiles.render(results, rows, directory)
+    raw = json.loads((profiles_file or profiles.DATA).read_bytes())
+    results, rows = profiles.collect(raw)
+    singles = records | profile_rows(results, records)
+    profile_details = profiles.render(results, rows, directory)
     batches = {b: singles if b == 1 else records for b in BATCHES}
     assets = directory / "assets"
     assets.mkdir(parents=True, exist_ok=True)
@@ -680,7 +678,6 @@ def render(records, directory, profiles_file=None):
     )
     scheduled = sum(map(len, batches.values())) * len(BACKENDS)
     total = len(MANIFEST["models"])
-    coverage = "" if len(singles) == total else " Published results cover part of the catalog."
     different = [name for name, row in records.items() if not matches(row)]
 
     def titles(names):
@@ -759,12 +756,14 @@ def render(records, directory, profiles_file=None):
     exceptions = "\n".join(filter(None, [" ".join(caveats), profiles.notes(results)]))
     summary = f"""# BoquilaHub · {total} ONNX models
 
-**Steelix won {wins}/{scheduled} median latency comparisons** on CPU and {graphics} (Steelix WGPU vs ONNX Runtime WebGPU).{coverage} Wins require ≥1.10× speedup, a lead every trial and passing output checks.
+**Steelix won {wins}/{scheduled} median latency comparisons** on CPU and {graphics} (Steelix WGPU vs ONNX Runtime WebGPU). Wins require ≥1.10× speedup, a lead every trial and passing output checks.
 
 {exceptions}
 
 ![Time and speedup per input](assets/hub-batch-1.png)
+
 {profile_details}
+
 ## Batching
 
 {batching} Gains compare each runtime’s throughput with batch 1. One scan counts as one input.
@@ -782,7 +781,7 @@ def render(records, directory, profiles_file=None):
 | [Batch timings](hub-results.json) | ONNX Runtime {version}{source} · {REPEATS} trials × 5 calls after 2 warm-ups. Preloaded inputs to readable outputs. |
 | Speedup | ONNX Runtime ÷ Steelix time, median of trial medians |
 | Checks | Steelix on both backends, ONNX Runtime on the tested backend. Exact names, shapes, integers and masks. Float tolerance `0.0001 × (1 + abs(reference))`. |
-| Reference | ONNX Runtime CPU per input (Python {host["reference"]} for batches).{" The species sample also appeared in training." if results else ""} |
+| Reference | ONNX Runtime CPU per input (Python {host["reference"]} for batches). The species sample also appeared in training. |
 | ‡ | Steelix used CPU alongside WGPU or ONNX Runtime allowed CPU fallback. |
 
 [Inputs](../tools/study.json) · [Reproduce](../tools/ultralytics/README.md#boquilahub) · Redraw with `python tools/study_report.py --render`.

@@ -392,11 +392,17 @@ def notes(results):
         "vram": "graphics memory",
         "asan_requested_bytes_per_call": "heap bytes per call",
     }
-    higher = {metric for _, metric, winner in audit(results) if winner == "ort"}
-    tradeoffs = [label for key, label in costs.items() if key in higher]
-    if tradeoffs:
-        detail = " and ".join([", ".join(tradeoffs[:-1]), tradeoffs[-1]]) if len(tradeoffs) > 1 else tradeoffs[0]
-        lines.append(f"Steelix used more {detail} in some [memory comparisons](#memory-and-allocations).")
+    losses = {}
+    for model, groups in results:
+        for device, _, pair in performance_gate.comparisons(groups):
+            route = "windows" if device == "D3D12" else "ort"
+            for metric, label in costs.items():
+                a, b = (r.get(metric, r["alloc"].get(metric)) for r in pair.values())
+                if performance_gate.outcome(a, b) == "ort":
+                    key = label, backend_label(route, device, pair["ort"])
+                    losses.setdefault(key, []).append(model["model"])
+    for (metric, backend), names in losses.items():
+        lines.append(f"Steelix used more {metric} than {backend} on {', '.join(names)}.")
     return "\n".join(f"- {line}" for line in lines)
 
 
@@ -415,9 +421,10 @@ def summary(results):
         if method["runs"] < 20
         else "p95 and p99 show when 95% and 99% of calls finished."
     )
+    cpu = "ONNX Runtime WebGPU also used the CPU.\n\n" if all(m["traced"] for m, _ in results) else ""
     return f"""## Startup and latency
 
-![Throughput, load, first and warm times](assets/hub-profiles-speed.png)
+{cpu}![Throughput, load, first and warm times](assets/hub-profiles-speed.png)
 
 {tails}
 
