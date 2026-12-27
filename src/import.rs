@@ -174,8 +174,15 @@ fn filters_keep_taps_and_partial_panels_in_channel_order() {
     }
 }
 
+// A signal is a single row. Keep its ONNX rank outside spatial kernels.
+fn nchw(s: &[usize]) -> Result<[usize; 4]> {
+    match *s {
+        [n, c, w] => Ok([n, c, 1, w]),
+        _ => four(s),
+    }
+}
 fn channels_last(s: &[usize]) -> Result<[usize; 4]> {
-    let [b, c, h, w] = four(s)?;
+    let [b, c, h, w] = nchw(s)?;
     Ok([b, h, w, c])
 }
 impl Node {
@@ -813,15 +820,25 @@ impl Builder {
         if !x.nhwc {
             return Ok(x);
         }
-        x.shape = channels_last(&x.shape)?.to_vec();
-        self.permute(x, &[0, 3, 1, 2])
+        x.shape[1..].rotate_left(1);
+        let order: &[_] = if x.shape.len() == 3 {
+            &[0, 2, 1]
+        } else {
+            &[0, 3, 1, 2]
+        };
+        self.permute(x, order)
     }
     fn nhwc(&mut self, x: Data) -> Result<Data> {
         if x.nhwc {
             return Ok(x);
         }
         let shape = x.shape.clone();
-        let mut y = self.permute(x, &[0, 2, 3, 1])?;
+        let order: &[_] = if shape.len() == 3 {
+            &[0, 2, 1]
+        } else {
+            &[0, 2, 3, 1]
+        };
+        let mut y = self.permute(x, order)?;
         y.shape = shape;
         y.nhwc = true;
         Ok(y)
@@ -868,6 +885,7 @@ impl Builder {
                 out
             }
             "Resize" => {
+                ensure!(x.shape.len() == 4, "expected image tensor");
                 // [1,B,H,W] and [B,1,H,W] have identical storage. Treat
                 // each sample as one image while interpolating its pixels.
                 let stacked = self.stacked.contains(n.arg(0)?);
@@ -997,17 +1015,20 @@ impl Builder {
                 ensure!(n.input.len() == 2, "expected two operands");
                 let y = self.get(n.arg(1)?)?;
                 let channel = x.nhwc
+                    && x.shape.len() == 4
                     && (y.shape == [x.shape[1], 1, 1]
                         || y.shape.len() == 4
                             && y.shape[1..] == [x.shape[1], 1, 1]
                             && (y.shape[0] == 1 || y.shape[0] == x.shape[0]));
                 // A scalar has no spatial order. Keep the image contiguous between
                 // convolutions, including when the scalar is the left operand.
-                let scalar = |v: &Data| v.shape.len() <= 4 && self.plan.slots[v.id].size == 1;
+                let scalar = |v: &Data, image: &Data| {
+                    v.shape.len() <= image.shape.len() && self.plan.slots[v.id].size == 1
+                };
                 let same = x.nhwc && y.nhwc && x.shape == y.shape
                     || channel
-                    || self.live_image(&x) && scalar(&y)
-                    || self.live_image(&y) && scalar(&x);
+                    || self.live_image(&x) && scalar(&y, &x)
+                    || self.live_image(&y) && scalar(&x, &y);
                 let (x, y) = if same {
                     (x, y)
                 } else {
@@ -1056,7 +1077,14 @@ impl Builder {
                 );
                 d
             }
-            "GlobalMaxPool" => {
+            "GlobalMaxPool" | "GlobalAveragePool" | "ReduceMean"
+                if n.op == "GlobalMaxPool"
+                    || x.nhwc
+                        && (n.op == "GlobalAveragePool"
+                            || x.shape.len() == 4
+                                && n.list("axes", &[]) == [2, 3]
+                                && n.int("keepdims", 1) == 1) =>
+            {
                 let mut shape = x.shape;
                 ensure!(
                     n.input.len() == 1 && shape.len() >= 3,
@@ -1072,27 +1100,13 @@ impl Builder {
                     &d,
                     vec![x.id],
                     Op::Reduce {
-                        kind: Reduction::Max,
+                        kind: if n.op == "GlobalMaxPool" {
+                            Reduction::Max
+                        } else {
+                            Reduction::Mean
+                        },
                         width,
                         inner,
-                    },
-                );
-                d
-            }
-            "GlobalAveragePool" | "ReduceMean"
-                if x.nhwc
-                    && (n.op == "GlobalAveragePool"
-                        || n.list("axes", &[]) == [2, 3] && n.int("keepdims", 1) == 1) =>
-            {
-                let [b, c, h, w] = four(&x.shape)?;
-                let d = self.alloc(vec![b, c, 1, 1], false)?;
-                self.emit(
-                    &d,
-                    vec![x.id],
-                    Op::Reduce {
-                        kind: Reduction::Mean,
-                        width: h * w,
-                        inner: c,
                     },
                 );
                 d
@@ -1472,7 +1486,9 @@ impl Builder {
             }
         };
         let (s, a) = if x.nhwc {
-            (channels_last(&x.shape)?.to_vec(), [0, 3, 1, 2][ax])
+            let mut s = x.shape.clone();
+            s[1..].rotate_left(1);
+            (s, [0, rank - 1, 1, 2][ax])
         } else {
             (x.shape.clone(), ax)
         };
@@ -1536,15 +1552,21 @@ impl Builder {
         let x = self.nhwc(x)?;
         let input = channels_last(&x.shape)?;
         let [b, h, w, c] = input;
+        let line = x.shape.len() == 3;
+        let pair = |key: &str| -> Result<[usize; 2]> {
+            match n.attr(key).map(|a| a.ints.as_slice()) {
+                None => Ok([1, 1]),
+                Some(&[v]) if line => Ok([1, v.try_into()?]),
+                Some(&[u, v]) if !line => Ok([u.try_into()?, v.try_into()?]),
+                _ => bail!("invalid {key}"),
+            }
+        };
         let ceil = n.int("ceil_mode", 0);
         ensure!(
-            n.list("dilations", &[1, 1]) == [1, 1] && (ceil == 0 || ceil == 1 && n.op == "MaxPool"),
+            pair("dilations")? == [1, 1] && (ceil == 0 || ceil == 1 && n.op == "MaxPool"),
             "unsupported dilation or ceil mode"
         );
-        let stride: [usize; 2] = dims(&n.list("strides", &[1, 1]))?
-            .try_into()
-            .ok()
-            .context("expected two strides")?;
+        let stride = pair("strides")?;
         let pool = matches!(n.op.as_str(), "MaxPool" | "AveragePool");
         let trans = n.op == "ConvTranspose";
         let auto = n.string("auto_pad", b"NOTSET");
@@ -1555,10 +1577,18 @@ impl Builder {
                     && matches!(auto, b"VALID" | b"SAME_UPPER" | b"SAME_LOWER"),
             "invalid automatic padding"
         );
-        let mut pads = four(&dims(&n.list("pads", &[0; 4]))?)?;
+        let mut pads = if line {
+            let p = dims(&n.list("pads", &[0; 2]))?;
+            ensure!(p.len() == 2, "expected two pads");
+            [0, p[0], 0, p[1]]
+        } else {
+            four(&dims(&n.list("pads", &[0; 4]))?)?
+        };
         ensure!(
             !trans
-                || n.list("output_padding", &[0, 0]) == [0, 0] && n.attr("output_shape").is_none(),
+                || n.attr("output_padding")
+                    .is_none_or(|a| a.ints == [0, 0][line as usize..])
+                    && n.attr("output_shape").is_none(),
             "unsupported ConvTranspose output controls"
         );
         let groups = usize::try_from(n.int("group", 1))?;
@@ -1570,15 +1600,16 @@ impl Builder {
             "invalid convolution attributes"
         );
         let (oc, kh, kw, weight) = if pool {
-            let kernel = dims(&n.list("kernel_shape", &[]))?;
-            ensure!(kernel.len() == 2, "expected two kernel dimensions");
-            (c, kernel[0], kernel[1], 0)
+            ensure!(n.attr("kernel_shape").is_some(), "missing pool kernel");
+            let [kh, kw] = pair("kernel_shape")?;
+            (c, kh, kw, 0)
         } else {
             let wt = self.get(n.arg(1)?)?;
-            let [co, ci, kh, kw] = four(&wt.shape)?;
+            ensure!(wt.shape.len() == x.shape.len(), "weight rank mismatch");
+            let [co, ci, kh, kw] = nchw(&wt.shape)?;
             ensure!(co > 0 && ci > 0, "empty convolution filter");
             ensure!(
-                n.list("kernel_shape", &[kh as i64, kw as i64]) == [kh as i64, kw as i64],
+                n.attr("kernel_shape").is_none() || pair("kernel_shape")? == [kh, kw],
                 "weight shape mismatch"
             );
             if trans
@@ -1655,8 +1686,12 @@ impl Builder {
                 extent(w, pl, pr, kw, stride[1])?,
             )
         };
-        let shape = vec![b, oc, oh, ow];
-        let output = channels_last(&shape)?;
+        let shape = if line {
+            vec![b, oc, ow]
+        } else {
+            vec![b, oc, oh, ow]
+        };
+        let output = [b, oh, ow, oc];
         let kernel = [kh, kw];
         if pool {
             let d = self.alloc(shape, true)?;

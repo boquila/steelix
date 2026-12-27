@@ -294,6 +294,35 @@ fn image_operators_on_wgpu() {
 }
 
 fn check_images<B: Backend + 'static>(backend: impl Fn() -> B) {
+    let mut conv = node("Conv", &["x", "w"], &["y"]).with_int("group", 2);
+    for (name, ints) in [("pads", vec![1, 0]), ("strides", vec![2])] {
+        conv.attrs.push(Attr {
+            name: name.into(),
+            ints,
+            ..Default::default()
+        });
+    }
+    let graph = model(
+        &[1, 2, 5],
+        vec![
+            conv,
+            node("Split", &["y"], &["a", "b"]).with_int("axis", 1),
+            node("Concat", &["b", "a"], &["out"]).with_int("axis", 1),
+        ],
+        vec![floats("w", &[2, 1, 2], &[1., 2., -1., 3.])],
+        &["out"],
+    );
+    let mut session = Session::builder()
+        .with_backend(backend())
+        .commit_from_memory(&graph)
+        .unwrap();
+    let x = std::array::from_fn::<_, 10, _>(|i| (i + 1) as f32);
+    let output = session
+        .run(inputs![TensorRef::from_slice([1, 2, 5], &x).unwrap()])
+        .unwrap();
+    assert_eq!(output[0].shape(), [1, 2, 3]);
+    assert_eq!(output[0].as_slice(), [18., 17., 21., 2., 8., 14.]);
+
     let mut pool = node("MaxPool", &["x"], &["a"]);
     pool.attrs.push(Attr {
         name: "kernel_shape".into(),
