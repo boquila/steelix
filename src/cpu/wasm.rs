@@ -12,7 +12,7 @@ pub(super) fn run<'a>(
     match *op {
         // Keep the compiler-vectorized streaming loop for wide products
         // with too few rows to reuse a weight vector across a full tile.
-        Op::MatMul { m, k, n } if n >= 4 && (m >= 4 || n < 16) => {
+        Op::MatMul { m, k, n } if m > 0 && k > 0 && n >= 4 && (m >= 4 || n < 16) => {
             let weights = src(1);
             for (b, out) in dst.chunks_exact_mut(m * n).enumerate() {
                 rows(k, n, &x[b * m * k..], &weights[b * k * n..], None, out);
@@ -236,6 +236,11 @@ mod tests {
                 }
             }
         }
+        // Constant folding can multiply empty tensors while loading a model.
+        let mut out = [f32::NAN; 5];
+        super::super::execute(&Op::MatMul { m: 1, k: 0, n: 5 }, |_| &[], &mut out);
+        assert_eq!(out, [0.; 5]);
+
         // The narrow and streaming fallbacks must not read weights here.
         for (m, n) in [(4, 3), (1, 32)] {
             assert!(!run(
@@ -263,7 +268,11 @@ mod tests {
                 stride: [stride; 2],
                 pad: [kernel / 2; 2],
                 groups,
-                activation: Activation::Identity,
+                activation: if stride == 2 {
+                    Activation::Relu
+                } else {
+                    Activation::Identity
+                },
             };
             let x = values(c.input.iter().product());
             let mut weights = values(kernel * kernel * (k / groups) * n);

@@ -2026,6 +2026,7 @@ fn pooled_channel_projection_on_wgpu() {
     }
 }
 
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
 #[test]
 fn model_ops_on_cpu() {
     run_model_ops(Cpu::default);
