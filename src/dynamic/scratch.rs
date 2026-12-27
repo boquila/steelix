@@ -9,6 +9,8 @@ pub(super) struct Scratch {
     ints: Pool<i64>,
     flags: Pool<bool>,
     indices: Vec<usize>,
+    #[cfg(all(feature = "wgpu", not(target_family = "wasm")))]
+    pub(super) attention: gpu_attention::Cache,
 }
 
 #[derive(Default)]

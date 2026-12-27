@@ -169,7 +169,7 @@ fn normalization_broadcasts_scale_and_optional_bias_by_shape() -> Result<()> {
         ],
         nodes: vec![
             node("Unique", &["x"], &["items"]),
-            node("LayerNormalization", &["x", "scale"], &["scaled"]),
+            node("LayerNormalization", &["x", "scale"], &["scaled", "", ""]),
             node("LayerNormalization", &["x", "scale", "bias"], &["shifted"]),
         ],
     });
@@ -204,6 +204,28 @@ fn repeated_outputs_keep_direct_constants_and_reuse_large_temporaries() -> Resul
         assert_eq!(result["items"].as_slice(), &input[..expected]);
         assert_eq!(result["fixed"].as_slice(), [4., 7.]);
         input.fill(13.);
+    }
+    Ok(())
+}
+
+#[test]
+fn omitted_and_empty_trailing_inputs_are_equivalent() -> Result<()> {
+    let mut graph = Graph {
+        inputs: vec![value("x", 1, &[1, 2])],
+        outputs: vec![value("y", 1, &[-1]), value("b", 1, &[2])],
+        initializers: vec![real("w", &[2, 2], vec![1., 0., 0., 2.])],
+        nodes: vec![
+            node("Gemm", &["x", "w"], &["a"]),
+            node("Squeeze", &["a"], &["b"]),
+            node("Unique", &["b"], &["y"]),
+        ],
+    };
+    let mut omitted = Session::from_memory(&model(graph.clone()))?;
+    graph.nodes[0].input.push(String::new());
+    graph.nodes[1].input.push(String::new());
+    let mut empty = Session::from_memory(&model(graph))?;
+    for session in [&mut omitted, &mut empty] {
+        assert_eq!(session.infer(&[3., 1.])?[0].as_slice(), [2., 3.]);
     }
     Ok(())
 }
@@ -294,7 +316,7 @@ fn bounded_loop_reads_captured_values_and_honors_early_exit() -> Result<()> {
         g: Some(body),
         ..Default::default()
     });
-    let graph = Graph {
+    let mut graph = Graph {
         inputs: vec![value("x", 1, &[4])],
         outputs: vec![value("total", 1, &[])],
         initializers: vec![
@@ -316,10 +338,13 @@ fn bounded_loop_reads_captured_values_and_honors_early_exit() -> Result<()> {
             repeat,
         ],
     };
-    let mut session = Session::from_memory(&model(graph))?;
+    let mut session = Session::from_memory(&model(graph.clone()))?;
     // The first input stops by condition and the second by trip count.
     assert_eq!(session.infer(&[9., 2., 8., 1.])?["total"].as_slice(), [3.]);
     assert_eq!(session.infer(&[7.; 4])?["total"].as_slice(), [7.]);
+    graph.nodes[3].input[1].clear();
+    let mut counted = Session::from_memory(&model(graph))?;
+    assert_eq!(counted.infer(&[9., 2., 8., 1.])?["total"].as_slice(), [20.]);
     Ok(())
 }
 

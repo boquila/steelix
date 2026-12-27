@@ -8,8 +8,6 @@ pub(super) struct Kernel {
     gather: bool,
     feed_forward: bool,
     attention: Option<f32>,
-    #[cfg(all(feature = "wgpu", not(target_family = "wasm")))]
-    attention_cache: gpu_attention::Cache,
     pub(super) gelu: bool,
     pub(super) rotary: Option<rotary::Rotation>,
 }
@@ -144,7 +142,7 @@ impl Kernel {
             {
                 gpu_attention::run(
                     device,
-                    &mut self.attention_cache,
+                    &mut scratch.attention,
                     [groups, m, k, tokens, n],
                     scale,
                     [q.floats()?, kt.floats()?, v.floats()?],

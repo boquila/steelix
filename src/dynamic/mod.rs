@@ -230,6 +230,13 @@ impl Slots {
                 "unsupported domain {}",
                 node.domain
             );
+            // ONNX allows optional trailing arguments to be omitted or empty.
+            // Interior blanks still identify a specific argument position.
+            for names in [&mut node.input, &mut node.output] {
+                while names.last().is_some_and(String::is_empty) {
+                    names.pop();
+                }
+            }
             ensure!(!node.output.is_empty(), "missing output");
             if node.op == "Constant" {
                 let t = node
@@ -391,10 +398,18 @@ impl Program {
             "expected bounded loop without scan outputs"
         );
         let count = slots[ids[0]].int()?;
-        let mut condition = slots[ids[1]].clone();
+        // A missing condition makes this a counted loop. The body still
+        // receives the condition but its result cannot end the loop early.
+        let counted = ids[1] == 0;
+        let mut condition = if counted {
+            let data = self.scratch.copy(&[true]);
+            self.scratch.value(Shape::new(), data)
+        } else {
+            slots[ids[1]].clone()
+        };
         let mut carried: Results = ids[2..].iter().map(|&i| slots[i].clone()).collect();
         for i in 0..count {
-            if !condition.condition()? {
+            if !counted && !condition.condition()? {
                 break;
             }
             self.scratch.release(&mut slots[self.inputs[0]].data);

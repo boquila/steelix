@@ -2,7 +2,9 @@
 use super::*;
 use crate::backend::{Op, Slot, Step};
 
-pub(super) type Cache = Option<([usize; 5], Box<dyn Executable>)>;
+// All inputs arrive at dispatch, so layers with the same dimensions can
+// share one runner. Keep only the four most recently used shapes.
+pub(super) type Cache = Vec<([usize; 5], Box<dyn Executable>)>;
 
 pub(super) fn run(
     device: &Accelerator,
@@ -24,7 +26,12 @@ pub(super) fn run(
         "invalid packed attention dimensions"
     );
     let input_len = 3 * len + 1;
-    if cache.as_ref().is_none_or(|(shape, _)| shape != &dims) {
+    if let Some(i) = cache.iter().position(|(shape, _)| shape == &dims) {
+        cache[i..].rotate_left(1);
+    } else {
+        if cache.len() == 4 {
+            cache.remove(0);
+        }
         let slot = |size| Slot {
             size,
             initial: None,
@@ -49,12 +56,12 @@ pub(super) fn run(
             outputs: vec![1],
             output_shapes: vec![vec![groups, m, n]],
         })?;
-        *cache = Some((dims, runner));
+        cache.push((dims, runner));
     }
     // Keep scale in the input so changing it does not invalidate the pipeline.
     let [q, kt, v] = inputs;
     cache
-        .as_mut()
+        .last_mut()
         .unwrap()
         .1
         .run_into(&[q, kt, v, &[scale]], out, len)
@@ -66,14 +73,15 @@ mod tests {
 
     #[test]
     fn packed_attention_is_internal_and_reuses_the_pipeline() -> Result<()> {
-        struct Check;
+        struct Check(usize);
         impl Executable for Check {
             fn run(&mut self, input: &[f32], out: &mut [Tensor]) -> Result<()> {
                 let len = out[0].as_slice().len();
+                assert_eq!(len, self.0);
                 for (i, chunk) in input.chunks_exact(len).enumerate() {
-                    assert!(chunk.iter().all(|&x| x == i as f32));
+                    assert!(chunk.iter().all(|&x| x == input[0] + i as f32));
                 }
-                out[0].as_mut_slice()[0] = input[3 * len];
+                out[0].as_mut_slice()[0] = input[0] + input[3 * len];
                 Ok(())
             }
         }
@@ -85,12 +93,17 @@ mod tests {
                 calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 assert!(plan.direct_io().is_err());
                 assert_eq!(plan.slots.len(), 2);
-                Ok(Box::new(Check))
+                Ok(Box::new(Check(plan.slots[1].size)))
             }),
         };
-        let mut cache = None;
-        for (t, scale) in [(289, -0.5), (289, 0.2), (257, 0.125)] {
-            let x: [_; 3] = std::array::from_fn(|i| vec![i as f32; t * 19]);
+        let mut cache = Cache::new();
+        for (i, t) in [289, 257, 280, 300, 289, 302, 289, 257]
+            .into_iter()
+            .enumerate()
+        {
+            let base = i as f32;
+            let scale = base * 0.125 - 0.5;
+            let x: [_; 3] = std::array::from_fn(|j| vec![base + j as f32; t * 19]);
             let mut out = Vec::new();
             run(
                 &device,
@@ -100,9 +113,11 @@ mod tests {
                 x.each_ref().map(Vec::as_slice),
                 &mut out,
             )?;
-            assert_eq!(out.as_slice()[0], scale);
+            assert_eq!(out[0], base + scale);
+            assert!(cache.len() <= 4);
         }
-        assert_eq!(count.load(std::sync::atomic::Ordering::Relaxed), 2);
+        // The second 289 refreshes its runner, so 302 evicts 257.
+        assert_eq!(count.load(std::sync::atomic::Ordering::Relaxed), 6);
         Ok(())
     }
 
@@ -111,6 +126,7 @@ mod tests {
     fn packed_attention_matches_cpu() -> Result<()> {
         use crate::backend::Backend;
         let device = crate::gpu::Wgpu.dynamic_device()?.accelerator.unwrap();
+        let mut cache = Cache::new();
         for (t, width) in [(257, 19), (1024, 18)] {
             let dims = [2, t, width, t, width];
             let len = 2 * t * width;
@@ -123,7 +139,7 @@ mod tests {
             let mut expected = vec![0.; len];
             attention::run(dims, 0.25, q, kt, v, &mut expected, &mut Scratch::default())?;
             let mut out = Vec::new();
-            run(&device, &mut None, dims, 0.25, [q, kt, v], &mut out)?;
+            run(&device, &mut cache, dims, 0.25, [q, kt, v], &mut out)?;
             assert!(
                 out.as_slice()
                     .iter()
