@@ -26,6 +26,117 @@ pub(super) fn bytes(t: Tensor, len: usize) -> Result<Bytes> {
 }
 
 impl Builder {
+    pub(super) fn packed_blocks(&mut self, bytes: &[u8], shape: Dims) -> Result<Data> {
+        let (words, tail) = bytes.as_chunks::<4>();
+        ensure!(tail.is_empty(), "expected whole packed words");
+        let id = self.buffer(words.iter().copied().map(f32::from_le_bytes).collect());
+        Ok(Data {
+            id,
+            shape,
+            nhwc: false,
+        })
+    }
+
+    pub(super) fn block_product(&mut self, node: &Node, a: Data) -> Result<Data> {
+        let a = self.standard(a)?;
+        let k = usize::try_from(node.int("K", 0))?;
+        let n = usize::try_from(node.int("N", 0))?;
+        let block = usize::try_from(node.int("block_size", 0))?;
+        let bits = usize::try_from(node.int("bits", 4))?;
+        let optional = |i: usize| node.input.get(i).filter(|s| !s.is_empty());
+        size(&a.shape)?;
+        ensure!(
+            matches!(node.input.len(), 3..=6)
+                && optional(4).is_none()
+                && a.shape.last() == Some(&k)
+                && n > 0
+                && !self.integral.contains(node.arg(0)?)
+                && !self.integral.contains(node.arg(2)?)
+                && (16..=MAX_ELEMENTS).contains(&block)
+                && block.is_power_of_two()
+                && matches!(bits, 2 | 4 | 8)
+                && block.checked_mul(bits).is_some()
+                && node.int("weight_prepacked", 0) == 0
+                && (0..=4).contains(&node.int("accuracy_level", 0))
+                && node.attrs.iter().all(|a| matches!(
+                    a.name.as_str(),
+                    "K" | "N" | "bits" | "block_size" | "accuracy_level" | "weight_prepacked"
+                )),
+            "expected contiguous packed 2, 4 or 8 bit projection blocks"
+        );
+        let blocks = k.div_ceil(block);
+        let key = node.arg(1)?;
+        let w = if let Some(data) = self.block_weights.get(key) {
+            data.clone()
+        } else {
+            ensure!(
+                self.bytes.get(key) == Some(&false),
+                "expected unsigned packed weights"
+            );
+            let data = self.get(key)?;
+            let raw: Vec<_> = self
+                .static_data(data.id)?
+                .iter()
+                .map(|&v| v as u8)
+                .collect();
+            self.packed_blocks(&raw, data.shape)?
+        };
+        let s = self.get(node.arg(2)?)?;
+        let param_shape = |d: &Data, count| d.shape == [n, count] || d.shape == [n * count];
+        ensure!(
+            w.shape == [n, blocks, block * bits / 8] && param_shape(&s, blocks),
+            "bad weight or scale shape"
+        );
+        let mut src = vec![a.id, w.id, s.id];
+        if let Some(key) = optional(3) {
+            let z = self.get(key)?;
+            if self.bytes.get(key) == Some(&false) {
+                let per_byte = 8 / bits;
+                let stride = blocks.div_ceil(per_byte);
+                ensure!(param_shape(&z, stride), "bad packed zero point shape");
+                let data = self.static_data(z.id)?;
+                let mut zeros = Vec::with_capacity(n * blocks);
+                for row in data.chunks_exact(stride) {
+                    for j in 0..blocks {
+                        let byte = row[j / per_byte] as u32;
+                        zeros.push(((byte >> (j % per_byte * bits)) & ((1 << bits) - 1)) as f32);
+                    }
+                }
+                src.push(self.buffer(zeros));
+            } else {
+                ensure!(
+                    !self.integral.contains(key) && param_shape(&z, blocks),
+                    "bad float zero point shape"
+                );
+                src.push(z.id);
+            }
+        }
+        let mut shape = a.shape;
+        *shape.last_mut().unwrap() = n;
+        let d = self.alloc(shape, false)?;
+        let zero_points = src.len() == 4;
+        self.emit(
+            &d,
+            src,
+            Op::MatMulNBits {
+                k,
+                n,
+                bits,
+                block,
+                zero_points,
+            },
+        );
+        if let Some(key) = optional(5) {
+            let bias = self.get(key)?;
+            ensure!(
+                !self.integral.contains(key) && bias.shape == [n],
+                "expected projection bias"
+            );
+            return self.add(d, bias);
+        }
+        Ok(d)
+    }
+
     pub(super) fn quant(&mut self, n: &Node, x: Data) -> Result<Data> {
         let x = self.standard(x)?;
         let len = size(&x.shape)?;

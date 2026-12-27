@@ -90,7 +90,8 @@ impl Builder {
         // narrowing after each operation, so require a cast before reuse.
         if !self.bytes.is_empty() && n.input.iter().any(|key| self.bytes.contains_key(key)) {
             match n.op.as_str() {
-                "Cast" | "QuantizeLinear" | "DequantizeLinear" | "MatMulInteger" => (),
+                "Cast" | "QuantizeLinear" | "DequantizeLinear" | "MatMulInteger"
+                | "MatMulNBits" => (),
                 "Gather" | "GatherElements" | "Transpose" | "Identity" | "Reshape" | "Slice"
                 | "Squeeze" | "Unsqueeze" => {
                     let signed = *self.bytes.get(n.arg(0)?).context("expected byte tensor")?;

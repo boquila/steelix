@@ -209,6 +209,21 @@ impl Step {
                 need(&[elements(&[b, m, k])?, elements(&[b, k, cols])?])
             }
             QuantizationRange { len } => n == 2 && need(&[len]),
+            MatMulNBits {
+                k,
+                n: cols,
+                bits,
+                block,
+                zero_points,
+            } => {
+                if !matches!(bits, 2 | 4 | 8) || block < 16 || !block.is_power_of_two() {
+                    return None;
+                }
+                let scales = elements(&[cols, k.div_ceil(block)])?;
+                let words = elements(&[scales, block.checked_mul(bits)? / 32])?;
+                let sizes = [elements(&[rows(cols)?, k])?, words, scales, scales];
+                need(&sizes[..3 + usize::from(zero_points)])
+            }
             LinearQuantization { width, inner, .. } => {
                 rows(width.checked_mul(inner)?).is_some() && need(&[n, width, width])
             }

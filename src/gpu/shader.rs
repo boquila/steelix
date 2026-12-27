@@ -188,6 +188,16 @@ fn standard(s: &Step, skip_padding: bool, target: Target<'_>) -> Program {
     if let Some(reduce) = reduction::parallel(s) {
         return cleared(reduce);
     }
+    if let Op::MatMulNBits {
+        k,
+        n,
+        bits,
+        block,
+        zero_points,
+    } = s.op
+    {
+        return cleared(matmul::blocks(k, n, bits, block, zero_points, s.len));
+    }
     if let Op::RmsNorm { width, epsilon } = s.op {
         return cleared(transformer::rms(width, epsilon, s.len, None));
     }

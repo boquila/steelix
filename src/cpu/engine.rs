@@ -946,7 +946,8 @@ fn evaluate<'a>(op: &Op, x: &[f32], src: &dyn Fn(usize) -> &'a [f32], dst: &mut 
         return;
     }
     match *op {
-        Op::QuantizationRange { .. }
+        Op::MatMulNBits { .. }
+        | Op::QuantizationRange { .. }
         | Op::LinearQuantization { .. }
         | Op::PackedMatMulInteger { .. }
         | Op::MatMulInteger { .. } => super::quant::run(op, x, src, dst),

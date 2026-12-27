@@ -64,19 +64,7 @@ impl Builder {
                             },
                             "bad skip or bias shape"
                         );
-                        let (shape, [a, b]) = broadcast(self, [&sum, &rhs])?;
-                        let d = self.alloc(shape.clone(), false)?;
-                        self.emit(
-                            &d,
-                            vec![sum.id, rhs.id],
-                            Op::Binary {
-                                kind: Binary::Add,
-                                shape,
-                                a,
-                                b,
-                            },
-                        );
-                        sum = d;
+                        sum = self.add(sum, rhs)?;
                     }
                     if let Some(key) = n.output.get(3).filter(|k| !k.is_empty()) {
                         self.values.insert(key.clone(), sum.clone());

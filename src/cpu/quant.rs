@@ -3,6 +3,62 @@ use rayon::prelude::*;
 
 pub(super) fn run<'a>(op: &Op, x: &[f32], src: &dyn Fn(usize) -> &'a [f32], dst: &mut [f32]) {
     match *op {
+        Op::MatMulNBits {
+            k,
+            n,
+            bits,
+            block,
+            zero_points,
+        } => {
+            let (weights, scales) = (src(1), src(2));
+            let zeros = zero_points.then(|| src(3));
+            let blocks = k.div_ceil(block);
+            #[cfg(target_arch = "x86_64")]
+            if bits == 4
+                && block.is_multiple_of(32)
+                && k.is_multiple_of(block)
+                && n.is_multiple_of(4)
+                && !zero_points
+                && is_x86_feature_detected!("avx512f")
+            {
+                dst.par_chunks_exact_mut(4)
+                    .with_min_len((4096 / k).max(1))
+                    .enumerate()
+                    .for_each(|(i, out)| {
+                        let r = i * 4 / n;
+                        let c = i * 4 % n;
+                        let x = &x[r * k..][..k];
+                        let w = &weights[c * k / 8..][..4 * (k / 8)];
+                        let s = &scales[c * blocks..][..4 * blocks];
+                        // SAFETY: Complete 32-element groups in each of four columns.
+                        unsafe {
+                            four_bit(x, w, s, block, out);
+                        }
+                    });
+                return;
+            }
+            let per_word = 32 / bits;
+            let mask = (1u32 << bits) - 1;
+            let center = (1u32 << (bits - 1)) as f32;
+            dst.par_iter_mut()
+                .with_min_len((16384 / k).max(1))
+                .enumerate()
+                .for_each(|(i, out)| {
+                    let row = &x[i / n * k..][..k];
+                    let mut sum = 0.;
+                    for (j, chunk) in row.chunks(block).enumerate() {
+                        let group = i % n * blocks + j;
+                        let scale = scales[group];
+                        let zero = zeros.map_or(center, |z| z[group]);
+                        let w = &weights[group * (block / per_word)..];
+                        for (l, &a) in chunk.iter().enumerate() {
+                            let q = (w[l / per_word].to_bits() >> (l % per_word * bits)) & mask;
+                            sum += a * ((q as f32 - zero) * scale);
+                        }
+                    }
+                    *out = sum;
+                });
+        }
         Op::QuantizationRange { len } => {
             let (mut lo, mut hi) = (0f32, 0f32);
             for &v in &x[..len] {
@@ -80,7 +136,7 @@ pub(super) fn run<'a>(op: &Op, x: &[f32], src: &dyn Fn(usize) -> &'a [f32], dst:
                 .for_each(|(out, row)| {
                     for (j, v) in out.iter_mut().enumerate() {
                         let mut sum = 0i32;
-                        for (g, x) in row.chunks_exact(4).enumerate() {
+                        for (g, x) in row.as_chunks::<4>().0.iter().enumerate() {
                             let bytes = w[g * n + j].to_le_bytes();
                             for p in 0..4 {
                                 let a = (x[p] as i32).wrapping_sub(zero);
@@ -92,6 +148,38 @@ pub(super) fn run<'a>(op: &Op, x: &[f32], src: &dyn Fn(usize) -> &'a [f32], dst:
                 });
         }
         _ => unreachable!(),
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+unsafe fn four_bit(x: &[f32], weights: &[f32], scales: &[f32], block: usize, out: &mut [f32]) {
+    use std::arch::x86_64::*;
+    let blocks = x.len() / block;
+    let mut acc = [_mm512_setzero_ps(); 4];
+    let even = _mm512_setr_epi32(0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30);
+    let odd = _mm512_add_epi32(even, _mm512_set1_epi32(1));
+    let mask = _mm512_set1_epi32(15);
+    let center = _mm512_set1_epi32(8);
+    // SAFETY: Each step reads 32 consecutive inputs and 16 bytes per column.
+    unsafe {
+        for i in (0..x.len()).step_by(32) {
+            let a = _mm512_loadu_ps(x.as_ptr().add(i));
+            let b = _mm512_loadu_ps(x.as_ptr().add(i + 16));
+            let lo = _mm512_permutex2var_ps(a, even, b);
+            let hi = _mm512_permutex2var_ps(a, odd, b);
+            for j in 0..4 {
+                let s = _mm512_set1_ps(scales[j * blocks + i / block]);
+                let ptr = weights.as_ptr().add((j * x.len() + i) / 8);
+                let w = _mm512_cvtepu8_epi32(_mm_loadu_si128(ptr.cast()));
+                let decode = |q| _mm512_mul_ps(s, _mm512_cvtepi32_ps(_mm512_sub_epi32(q, center)));
+                acc[j] = _mm512_fmadd_ps(lo, decode(_mm512_and_si512(w, mask)), acc[j]);
+                acc[j] = _mm512_fmadd_ps(hi, decode(_mm512_srli_epi32::<4>(w)), acc[j]);
+            }
+        }
+    }
+    for (v, a) in out.iter_mut().zip(acc) {
+        *v = _mm512_reduce_add_ps(a);
     }
 }
 

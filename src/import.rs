@@ -35,6 +35,7 @@ struct Builder {
     integral: HashSet<String>,
     // Signedness of tensors that store exact bytes in FP32.
     bytes: HashMap<String, bool>,
+    block_weights: HashMap<String, Data>,
     private_weights: HashSet<usize>,
 }
 
@@ -342,6 +343,7 @@ pub(crate) fn load_from(
         opset,
         integral: HashSet::new(),
         bytes: HashMap::new(),
+        block_weights: HashMap::new(),
         private_weights: HashSet::new(),
     };
     let mut uses = HashMap::new();
@@ -401,6 +403,18 @@ pub(crate) fn load_from(
         if let (Some(table), Some(node)) = (table, gather) {
             skip.insert(&node.output[0]);
             tables.push((node, table));
+        } else if t.dtype == 2
+            && !has_subgraphs
+            && uses.get(&name) == Some(&1)
+            && g.nodes
+                .iter()
+                .any(|n| n.op == "MatMulNBits" && n.input.get(1) == Some(&name))
+        {
+            // The input is already bit-packed. Do not expand each byte to FP32.
+            let shape = dims(&t.dims)?;
+            let bytes = quant::bytes(t, size(&shape)?)?;
+            let data = b.packed_blocks(&bytes, shape)?;
+            b.block_weights.insert(name, data);
         } else {
             b.constant(&name, t).with_context(|| name.clone())?;
         }
@@ -420,7 +434,10 @@ pub(crate) fn load_from(
     for n in &g.nodes {
         let contributed = matches!(
             n.op.as_str(),
-            "MultiHeadAttention" | "RotaryEmbedding" | "SkipSimplifiedLayerNormalization"
+            "MultiHeadAttention"
+                | "RotaryEmbedding"
+                | "SkipSimplifiedLayerNormalization"
+                | "MatMulNBits"
         );
         ensure!(
             if contributed {
@@ -790,6 +807,21 @@ impl Builder {
             len: self.plan.slots[d.id].size,
         });
     }
+    fn add(&mut self, lhs: Data, rhs: Data) -> Result<Data> {
+        let (shape, [a, b]) = broadcast(self, [&lhs, &rhs])?;
+        let d = self.alloc(shape.clone(), false)?;
+        self.emit(
+            &d,
+            vec![lhs.id, rhs.id],
+            Op::Binary {
+                kind: Binary::Add,
+                shape,
+                a,
+                b,
+            },
+        );
+        Ok(d)
+    }
     fn permute(&mut self, x: Data, p: &[usize]) -> Result<Data> {
         let mut sorted = p.to_vec();
         sorted.sort_unstable();
@@ -885,6 +917,7 @@ impl Builder {
         }
         let x = self.get(n.arg(0)?)?;
         let d = match n.op.as_str() {
+            "MatMulNBits" => self.block_product(n, x)?,
             "DynamicQuantizeLinear" | "QuantizeLinear" | "DequantizeLinear" | "MatMulInteger" => {
                 self.quant(n, x)?
             }

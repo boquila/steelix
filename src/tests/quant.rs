@@ -11,6 +11,14 @@ fn byte(name: &str, dims: &[i64], data: Vec<u8>) -> Tensor {
 }
 
 fn quantized<B: Backend + 'static>(backend: impl Fn() -> B) {
+    for (k, n, bits, asymmetric) in [
+        (96, 12, 4, false),
+        (37, 5, 4, true),
+        (70, 7, 2, false),
+        (69, 4, 8, true),
+    ] {
+        block_projection(backend(), k, n, bits, asymmetric);
+    }
     // All three results of dynamic quantization are independently observable.
     let bytes = model(
         &[2, 2],
@@ -91,6 +99,65 @@ fn quantized<B: Backend + 'static>(backend: impl Fn() -> B) {
     let out = session.run(inputs![x]).unwrap();
     assert_eq!(out[0].as_slice(), [0., 3., -128., -128., 127., 127.]);
     assert_eq!(out[1].as_slice(), [3., 4., -67.5, -125., 252., 60.]);
+}
+
+fn block_projection(
+    backend: impl Backend + 'static,
+    k: usize,
+    n: usize,
+    bits: usize,
+    asymmetric: bool,
+) {
+    let groups = k.div_ceil(32);
+    let mut op = node("MatMulNBits", &["x", "w", "s"], &["out"]);
+    op.domain = "com.microsoft".into();
+    op.attrs = [("bits", bits), ("block_size", 32), ("K", k), ("N", n)]
+        .into_iter()
+        .map(|(name, v)| Attr {
+            name: name.into(),
+            i: v as i64,
+            ..Default::default()
+        })
+        .collect();
+    let mask = (1 << bits) - 1;
+    let packed = 8 / bits;
+    let mut bytes = vec![0; n * groups * 32 / packed];
+    let scales: Vec<_> = (0..n * groups).map(|i| (i as f32 - 4.) / 8.).collect();
+    let x: Vec<_> = (0..3 * k).map(|i| (i % 11) as f32 - 5.).collect();
+    let mut expected = vec![0.; 3 * n];
+    for j in 0..n {
+        for i in 0..k {
+            let q = (i * 5 + j * 3) & mask;
+            let offset = j * groups * 32 + i;
+            let z = if asymmetric { 1 } else { 1 << (bits - 1) };
+            bytes[offset / packed] |= (q << (offset % packed * bits)) as u8;
+            for r in 0..3 {
+                expected[r * n + j] += x[r * k + i] * (q as f32 - z as f32) * scales[offset / 32];
+            }
+        }
+    }
+    let mut weights = vec![
+        byte("w", &[n as i64, groups as i64, (32 / packed) as i64], bytes),
+        floats("s", &[(n * groups) as i64], &scales),
+    ];
+    if asymmetric {
+        op.input.push("z".into());
+        let count = n * groups.div_ceil(packed);
+        weights.push(byte("z", &[count as i64], vec![(255 / mask) as u8; count]));
+    }
+    let mut model = Model::decode(&*model(&[3, k as i64], vec![op], weights, &["out"])).unwrap();
+    model.opsets.push(Opset {
+        domain: "com.microsoft".into(),
+        version: 1,
+    });
+    let mut session = Session::builder()
+        .with_backend(backend)
+        .commit_from_memory(&model.encode_to_vec())
+        .unwrap();
+    let out = session
+        .run(inputs![TensorRef::from_slice([3, k], &x).unwrap()])
+        .unwrap();
+    assert_eq!(out[0].as_slice(), expected);
 }
 
 #[test]

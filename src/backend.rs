@@ -399,6 +399,14 @@ pub enum Op {
         k: usize,
         n: usize,
     },
+    /// Weight-only quantization, packed along K in output-major order.
+    MatMulNBits {
+        k: usize,
+        n: usize,
+        bits: usize,
+        block: usize,
+        zero_points: bool,
+    },
     MaxPool {
         average: bool,
         input: [usize; 4],
