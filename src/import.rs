@@ -397,7 +397,10 @@ pub(crate) fn load_from(
         .iter()
         .any(|o| o.domain == "com.microsoft" && o.version == 1);
     for n in &g.nodes {
-        let contributed = matches!(n.op.as_str(), "MultiHeadAttention" | "RotaryEmbedding");
+        let contributed = matches!(
+            n.op.as_str(),
+            "MultiHeadAttention" | "RotaryEmbedding" | "SkipSimplifiedLayerNormalization"
+        );
         ensure!(
             if contributed {
                 extensions && n.domain == "com.microsoft"
@@ -409,8 +412,10 @@ pub(crate) fn load_from(
         );
         ensure!(
             n.output.first().is_some_and(|s| !s.is_empty())
-                && (matches!(n.op.as_str(), "Split" | "TopK" | "If")
-                    || n.output[1..].iter().all(String::is_empty)),
+                && (matches!(
+                    n.op.as_str(),
+                    "Split" | "TopK" | "If" | "SkipSimplifiedLayerNormalization"
+                ) || n.output[1..].iter().all(String::is_empty)),
             "unsupported outputs for {}",
             n.op
         );
@@ -858,6 +863,7 @@ impl Builder {
             "MultiHeadAttention"
             | "RotaryEmbedding"
             | "SimplifiedLayerNormalization"
+            | "SkipSimplifiedLayerNormalization"
             | "CumSum" => self.sequence(n, x)?,
             "Conv" | "ConvTranspose" | "MaxPool" | "AveragePool" => {
                 self.spatial(n, x, fused.is_some())?

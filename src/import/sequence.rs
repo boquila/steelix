@@ -26,20 +26,63 @@ impl Builder {
                     vec![x.id],
                 )
             }
-            "SimplifiedLayerNormalization" => {
+            "SimplifiedLayerNormalization" | "SkipSimplifiedLayerNormalization" => {
                 let width = *x.shape.last().context("missing normalization axis")?;
-                let scale = self.get(n.arg(1)?)?;
+                let residual = n.op == "SkipSimplifiedLayerNormalization";
+                let scale = self.get(n.arg(if residual { 2 } else { 1 })?)?;
                 let epsilon = n.attr("epsilon").map_or(1e-5, |a| a.f);
                 ensure!(
-                    n.input.len() == 2
-                        && n.int("stash_type", 1) == 1
+                    (if residual {
+                        matches!(n.input.len(), 3 | 4)
+                    } else {
+                        n.input.len() == 2
+                    }) && n.int("stash_type", 1) == 1
                         && axis(n.int("axis", -1), rank)? == rank - 1
                         && scale.shape == [width]
                         && epsilon.is_finite()
                         && epsilon >= 0.0,
                     "requires last-axis FP32 scale"
                 );
-                (Op::RmsNorm { width, epsilon }, vec![x.id, scale.id])
+                let mut sum = x.clone();
+                if residual {
+                    ensure!(
+                        matches!(rank, 2 | 3)
+                            && n.output.len() <= 4
+                            && n.output.iter().skip(1).take(2).all(String::is_empty),
+                        "expected inference-only skip normalization"
+                    );
+                    for index in [1, 3] {
+                        if index == 3 && n.input.get(index).is_none_or(String::is_empty) {
+                            continue;
+                        }
+                        let rhs = self.standard(self.get(n.arg(index)?)?)?;
+                        ensure!(
+                            if index == 1 {
+                                rhs.shape == x.shape
+                            } else {
+                                rhs.shape == [width]
+                            },
+                            "bad skip or bias shape"
+                        );
+                        let (shape, [a, b]) = broadcast(self, [&sum, &rhs])?;
+                        let d = self.alloc(shape.clone(), false)?;
+                        self.emit(
+                            &d,
+                            vec![sum.id, rhs.id],
+                            Op::Binary {
+                                kind: Binary::Add,
+                                shape,
+                                a,
+                                b,
+                            },
+                        );
+                        sum = d;
+                    }
+                    if let Some(key) = n.output.get(3).filter(|k| !k.is_empty()) {
+                        self.values.insert(key.clone(), sum.clone());
+                    }
+                }
+                (Op::RmsNorm { width, epsilon }, vec![sum.id, scale.id])
             }
             "RotaryEmbedding" => {
                 let &[batch, tokens, hidden] = x.shape.as_slice() else {

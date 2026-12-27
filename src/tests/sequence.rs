@@ -100,6 +100,51 @@ fn additive_attention_masks_apply_per_head() {
 }
 
 #[test]
+fn residual_normalization_exposes_sum_and_accepts_bias() -> crate::Result<()> {
+    for with_bias in [false, true] {
+        let mut op = extension(
+            "SkipSimplifiedLayerNormalization",
+            &["x", "skip", "scale"],
+            "out",
+        );
+        if with_bias {
+            op.input.push("bias".into());
+        }
+        op.output.extend(["".into(), "".into(), "sum".into()]);
+        let mut model = encode(
+            &[("x", 1, &[2, 2])],
+            vec![op],
+            vec![
+                floats("skip", &[2, 2], &[-1., 1., 1., -1.]),
+                floats("scale", &[2], &[0.5, 2.]),
+                floats("bias", &[2], &[2., -2.]),
+            ],
+        );
+        model.graph.as_mut().unwrap().outputs.push(Value {
+            name: "sum".into(),
+            ..Default::default()
+        });
+        let mut s = Session::from_memory(&model.encode_to_vec())?;
+        let results = s.infer(&[2., 2., 3., 3.])?;
+        let expected = if with_bias {
+            [3., 1., 6., 0.]
+        } else {
+            [1., 3., 4., 2.]
+        };
+        assert_eq!(results["sum"].as_slice(), expected);
+        for (x, y) in expected
+            .chunks_exact(2)
+            .zip(results["out"].as_slice().chunks_exact(2))
+        {
+            let rms = ((x[0] * x[0] + x[1] * x[1]) / 2.0_f32 + 1e-5).sqrt();
+            assert!((y[0] - x[0] * 0.5 / rms).abs() < 1e-5);
+            assert!((y[1] - x[1] * 2. / rms).abs() < 1e-5);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn simplified_normalization_and_tanh_gelu() {
     let mut gelu = node("Gelu", &["norm"], &["out"]);
     gelu.attrs.push(Attr {
