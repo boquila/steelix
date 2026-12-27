@@ -208,7 +208,14 @@ impl SessionBuilder {
         };
         let batch = self.batch.unwrap_or(1);
         let mut choice = import::PathChoice::default();
-        let first = load(self.batch, &mut choice).and_then(|g| build(g, 1));
+        let first = load(self.batch, &mut choice).and_then(|g| {
+            if batch::stream_images(&g) {
+                drop(g);
+                build(load(Some(1), &mut choice)?, batch)
+            } else {
+                build(g, 1)
+            }
+        });
         if let Some(condition) = choice.condition {
             choice.taken = true;
             let second = load(self.batch, &mut choice).and_then(|g| build(g, 1));

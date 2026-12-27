@@ -345,6 +345,7 @@ pub fn load_batch(
 pub(crate) struct Loaded {
     pub plan: Plan,
     pub conditional: bool,
+    pub specialized: bool,
     pub inputs: Vec<Outlet>,
     pub outputs: Vec<Outlet>,
     pub lookups: Vec<Lookup>,
@@ -693,6 +694,7 @@ pub(crate) fn load_from(
     Ok(Loaded {
         plan: b.plan,
         conditional: choice.condition.is_some(),
+        specialized: b.batch.is_some(),
         inputs,
         outputs,
         lookups,

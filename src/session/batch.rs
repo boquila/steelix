@@ -7,6 +7,33 @@ use crate::{
 };
 use anyhow::{bail, ensure};
 
+// For fixed single-image exports with dense outputs, avoid keeping large
+// full-resolution feature maps live for the entire batch.
+pub(super) fn stream_images(graph: &crate::import::Loaded) -> bool {
+    if !graph.specialized
+        || graph.conditional
+        || graph.inputs.len() != 1
+        || graph.inputs[0].element_type() != crate::value::ElementType::Float32
+    {
+        return false;
+    }
+    let plan = &graph.plan;
+    let [batch, _, h, w] = plan.input_shape[..] else {
+        return false;
+    };
+    let outputs = plan.output_shapes.iter().try_fold(0usize, |n, shape| {
+        let [_, c, oh, ow] = shape[..] else {
+            return None;
+        };
+        (oh >= h && ow >= w).then(|| n.saturating_add(c * oh * ow))
+    });
+    outputs.is_some_and(|n| n >= plan.slots[plan.input].size / batch)
+        && plan.steps.iter().any(|s| {
+            matches!(&s.op, Op::Conv(c)
+            if c.output[1..3] == [h, w] && s.len / batch >= 1 << 20)
+        })
+}
+
 pub(crate) fn independent(plan: &mut Plan, batch: usize) -> Result<()> {
     let slots = &plan.slots;
     let stride = |id: usize| {
