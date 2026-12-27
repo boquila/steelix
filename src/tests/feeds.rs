@@ -262,6 +262,44 @@ fn external_graph(location: &str, offset: u64) -> Vec<u8> {
     )
 }
 
+fn external_data() -> Vec<u8> {
+    // Unaligned FP32 data followed by INT64 indices extending to EOF.
+    let mut data = vec![0xaa, 0xbb, 0xcc];
+    data.extend([1.5f32, -4.].into_iter().flat_map(f32::to_le_bytes));
+    data.extend([1i64, 0].into_iter().flat_map(i64::to_le_bytes));
+    data
+}
+
+#[cfg(all(target_family = "wasm", target_os = "unknown"))]
+#[wasm_bindgen_test::wasm_bindgen_test]
+fn external_initializers_from_memory() -> crate::Result<()> {
+    let bytes = external_graph("weights.bin", 3);
+    let data = external_data();
+    let open = |graph: &[u8], data: &[u8]| {
+        Session::builder().commit_from_memory_with_weights(graph, &[("weights.bin", data)])
+    };
+    assert!(open(&external_graph("missing.bin", 3), &data).is_err());
+    assert!(open(&external_graph("weights.bin", u64::MAX), &data).is_err());
+    assert!(open(&bytes, &data[..data.len() - 1]).is_err());
+    for path in ["../weights.bin", "/weights.bin", r"..\weights.bin"] {
+        let graph = external_graph(path, 3);
+        assert!(
+            Session::builder()
+                .commit_from_memory_with_weights(&graph, &[(path, &data)])
+                .is_err()
+        );
+    }
+    let duplicate = [("weights.bin", &data[..]), ("./weights.bin", &data[..])];
+    assert!(
+        Session::builder()
+            .commit_from_memory_with_weights(&bytes, &duplicate)
+            .is_err()
+    );
+    let mut session = open(&bytes, &data)?;
+    assert_eq!(session.infer(&[2., 9.])?["out"].as_slice(), [5., 3.5]);
+    Ok(())
+}
+
 struct Fixture(PathBuf);
 impl Drop for Fixture {
     fn drop(&mut self) {
@@ -282,10 +320,7 @@ fn external_initializers_share_a_bounded_model_relative_file() {
     fs::create_dir(&directory).unwrap();
     let path = directory.join("net.onnx");
     let weights = directory.join("weights.bin");
-    // Unaligned FP32 data followed by INT64 indices extending to EOF.
-    let mut data = vec![0xaa, 0xbb, 0xcc];
-    data.extend([1.5f32, -4.].into_iter().flat_map(f32::to_le_bytes));
-    data.extend([1i64, 0].into_iter().flat_map(i64::to_le_bytes));
+    let data = external_data();
     fs::write(&weights, &data).unwrap();
     fs::write(fixture.0.join("weights.bin"), &data).unwrap();
     let bytes = external_graph("weights.bin", 3);

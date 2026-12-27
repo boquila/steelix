@@ -20,7 +20,7 @@ impl Session {
     /// a full batch. A reduction across samples, for example, would include
     /// the repeated rows. Only one FP32 input is supported.
     pub fn into_padded_batches(mut self) -> Result<PaddedSession> {
-        let [input] = self.inputs.as_slice() else {
+        let [input] = self.inputs() else {
             bail!("padding requires one FP32 input")
         };
         ensure!(
@@ -68,7 +68,7 @@ impl PaddedSession {
     }
 
     fn restore(&mut self) {
-        let capacity = self.inner.inputs[0].shape()[0];
+        let capacity = self.inner.inputs()[0].shape()[0];
         if self
             .inner
             .values
@@ -89,7 +89,7 @@ impl PaddedSession {
         let [(name, x)] = feeds.as_ref() else {
             bail!("expected a single input")
         };
-        let shape = self.inner.inputs[0].shape();
+        let shape = self.inner.inputs()[0].shape();
         if x.shape() == shape {
             return self.inner.run(feeds.as_ref());
         }
@@ -113,7 +113,7 @@ impl PaddedSession {
             self.scratch.extend_from_slice(last);
         }
         ensure!(
-            name.is_none_or(|n| n == self.inner.inputs[0].name()),
+            name.is_none_or(|n| n == self.inner.inputs()[0].name()),
             "unexpected input name"
         );
         // Short batches resize their owned buffers. Full batches can

@@ -119,7 +119,8 @@ pub(super) fn shader([m, k, n, width]: [usize; 4]) -> (String, [u32; 2]) {
                 }}
             }}
             let invalid=atomicLoad(&low)<base || atomicLoad(&high)>base+{width}u;
-            dst[i*{n}u+j]=select(sum,bitcast<f32>(0x7fc00000u),invalid);
+            let bits=0x7fc00000u;
+            dst[i*{n}u+j]=select(sum,bitcast<f32>(bits),invalid);
         }}"#
         ),
         [groups as u32, m.div_ceil(groups) as u32],

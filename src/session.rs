@@ -1,6 +1,6 @@
 use crate::{
     Result,
-    backend::{Backend, Executable, Plan},
+    backend::{Backend, Executable},
     cpu::Cpu,
     import,
     onnx::Model,
@@ -17,10 +17,7 @@ pub use padded::PaddedSession;
 use std::{collections::HashMap, ops::Index, path::Path};
 
 pub struct Session {
-    inputs: Vec<Outlet>,
-    packed: Vec<f32>,
-    lookups: Vec<import::Lookup>,
-    checks: Vec<import::Check>,
+    inputs: Inputs,
     outputs: Vec<Outlet>,
     values: Vec<Tensor>,
     exec: Box<dyn Executable>,
@@ -62,33 +59,56 @@ impl SessionBuilder {
     pub fn commit_from_file(self, path: impl AsRef<Path>) -> Result<Session> {
         let path = path.as_ref();
         let mut file = std::fs::File::open(path)?;
-        let directory = path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-        self.commit(|| blocks::decode(&mut file), Some(directory))
+        #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+        let weights = Some(
+            path.parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(Path::new(".")),
+        );
+        #[cfg(all(target_family = "wasm", target_os = "unknown"))]
+        let weights = None;
+        self.commit(|| blocks::decode(&mut file), weights)
     }
     pub fn commit_from_memory(self, bytes: &[u8]) -> Result<Session> {
         self.commit(|| Ok(Model::decode(bytes)?), None)
     }
+    /// Load the graph and its external files by ONNX location. The session
+    /// does not retain the source byte slices.
+    #[cfg(all(target_family = "wasm", target_os = "unknown"))]
+    pub fn commit_from_memory_with_weights(
+        self,
+        bytes: &[u8],
+        weights: &[(&str, &[u8])],
+    ) -> Result<Session> {
+        self.commit(|| Ok(Model::decode(bytes)?), Some(weights))
+    }
     fn commit(
         mut self,
-        mut read: impl FnMut() -> Result<Model>,
-        directory: Option<&Path>,
+        read: impl FnMut() -> Result<Model>,
+        weights: import::Weights<'_>,
     ) -> Result<Session> {
         if let Some(ready) = self.backend.prepare() {
             self.backend = ready;
         }
-        // Preserve the properties on the same pass that loads the weights.
-        let mut metadata = ModelMetadata::default();
-        let mut session = self.specialize(
-            || {
-                let mut model = read()?;
-                metadata.0 = std::mem::take(&mut model.properties);
-                Ok(model)
-            },
-            directory,
-        )?;
+        let (mut session, metadata) = self.specialize(read, weights, |graph, repeats| {
+            let single = self.build(graph)?;
+            if repeats == 1 {
+                return Ok(single);
+            }
+            let inputs = expand(&single.inputs.outlets, repeats)?;
+            let outputs = expand(&single.outputs, repeats)?;
+            Ok(Session {
+                inputs: Inputs {
+                    outlets: inputs,
+                    ..Default::default()
+                },
+                values: outputs.iter().map(Tensor::buffer).collect(),
+                outputs,
+                execution_batch: 1,
+                metadata: ModelMetadata::default(),
+                exec: Box::new(Independent(single)),
+            })
+        })?;
         session.metadata = metadata;
         let mut slots = Vec::new();
         for (i, outlet) in session.outputs.iter().enumerate() {
@@ -105,125 +125,56 @@ impl SessionBuilder {
         }
         Ok(session)
     }
-    fn specialize(
-        self,
+    // Compile the requested batch, then try independent samples if the
+    // export fixes an intermediate shape at one. Only the device build varies.
+    pub(crate) fn specialize<T>(
+        &self,
         mut read: impl FnMut() -> Result<Model>,
-        directory: Option<&Path>,
-    ) -> Result<Session> {
+        weights: import::Weights<'_>,
+        build: impl Fn(import::Loaded, usize) -> Result<T>,
+    ) -> Result<(T, ModelMetadata)> {
+        let mut metadata = ModelMetadata::default();
+        let mut load = |batch| {
+            let mut model = read()?;
+            metadata.0 = std::mem::take(&mut model.properties);
+            let graph = import::load_from(model, self.shape.clone(), batch, weights, &self.shapes)?;
+            if let Some(b) = batch {
+                ensure!(
+                    graph.outputs.iter().all(|o| o.shape().first() == Some(&b)),
+                    "batch dimension lost"
+                );
+            }
+            Ok(graph)
+        };
         let batch = self.batch.unwrap_or(1);
-        match self.compile(read()?, self.batch, directory) {
-            Ok(session) => Ok(session),
+        let session = match load(self.batch).and_then(|g| build(g, 1)) {
+            Ok(session) => session,
             Err(error) if batch > 1 && self.shapes.len() <= 1 => {
-                // Shape programs may freeze an intermediate batch at one.
-                // Use the verified single-sample graph as the unit of work.
-                let Ok(import::Loaded {
-                    mut plan,
-                    inputs: mut xs,
-                    outputs: ys,
-                    ..
-                }) = import::load_from(
-                    read()?,
-                    self.shape.clone(),
-                    Some(1),
-                    directory,
-                    &self.shapes,
-                )
-                else {
+                let Ok(mut graph) = load(Some(1)) else {
                     return Err(error);
                 };
-                if xs.len() != 1
-                    || xs[0].is_i64()
-                    || ys.iter().any(|o| o.shape().first() != Some(&1))
-                {
+                if graph.inputs.len() != 1 || graph.inputs[0].is_i64() {
                     return Err(error);
                 }
-                let x = xs.pop().unwrap();
-                let expand = |o: &Outlet| -> Result<Outlet> {
-                    let mut shape = o.shape().to_vec();
-                    ensure!(
-                        shape.first() == Some(&1),
-                        "requires a leading batch dimension"
-                    );
-                    shape[0] = batch;
-                    ensure!(
-                        shape
-                            .iter()
-                            .try_fold(1usize, |x, &v| x.checked_mul(v))
-                            .is_some_and(|x| x <= crate::backend::MAX_ELEMENTS),
-                        "batch too large"
-                    );
-                    Ok(Outlet::typed(o.name.clone(), shape, o.element_type()))
-                };
-                let single = if batch::independent(&mut plan, batch).is_ok() {
-                    let outputs = ys.iter().map(expand).collect::<Result<Vec<_>>>()?;
-                    if let Ok(session) =
-                        self.build(plan, vec![expand(&x)?], outputs, Vec::new(), Vec::new())
-                    {
-                        return Ok(session);
+                if batch::independent(&mut graph.plan, batch).is_ok() {
+                    graph.inputs = expand(&graph.inputs, batch)?;
+                    graph.outputs = expand(&graph.outputs, batch)?;
+                    if let Ok(session) = build(graph, 1) {
+                        return Ok((session, metadata));
                     }
                     // This device may only have room for one sample.
-                    self.compile(read()?, Some(1), directory)?
-                } else {
-                    self.build(plan, vec![x], ys, Vec::new(), Vec::new())?
-                };
-                let input = expand(&single.inputs[0])?;
-                let outputs = single
-                    .outputs
-                    .iter()
-                    .map(expand)
-                    .collect::<Result<Vec<_>>>()?;
-                let values = outputs.iter().map(Tensor::buffer).collect();
-                Ok(Session {
-                    inputs: vec![input],
-                    packed: Vec::new(),
-                    lookups: Vec::new(),
-                    checks: Vec::new(),
-                    outputs,
-                    values,
-                    execution_batch: 1,
-                    metadata: ModelMetadata::default(),
-                    exec: Box::new(Independent(single)),
-                })
+                    graph = load(Some(1))?;
+                }
+                build(graph, batch)?
             }
-            Err(error) => Err(error),
-        }
-    }
-    fn compile(
-        &self,
-        model: Model,
-        batch: Option<usize>,
-        directory: Option<&Path>,
-    ) -> Result<Session> {
-        let import::Loaded {
-            plan,
-            inputs,
-            outputs,
-            lookups,
-            checks,
-        } = import::load_from(model, self.shape.clone(), batch, directory, &self.shapes)?;
-        if let Some(b) = batch {
-            ensure!(
-                outputs.iter().all(|o| o.shape().first() == Some(&b)),
-                "batch dimension lost"
-            );
-        }
-        self.build(plan, inputs, outputs, lookups, checks)
+            Err(error) => return Err(error),
+        };
+        Ok((session, metadata))
     }
 
-    fn build(
-        &self,
-        plan: Plan,
-        inputs: Vec<Outlet>,
-        outputs: Vec<Outlet>,
-        lookups: Vec<import::Lookup>,
-        checks: Vec<import::Check>,
-    ) -> Result<Session> {
-        let execution_batch = inputs[0].shape().first().copied().unwrap_or(1);
-        let packed = if inputs.len() == 1 && !inputs[0].is_i64() {
-            Vec::new()
-        } else {
-            vec![0.; plan.input_shape.iter().product()]
-        };
+    fn build(&self, graph: import::Loaded) -> Result<Session> {
+        let (plan, inputs, outputs) = graph.into_parts();
+        let execution_batch = inputs.outlets[0].shape().first().copied().unwrap_or(1);
         let exec = self
             .backend
             .compile_imported(crate::backend::ImportedPlan(plan))?;
@@ -239,9 +190,6 @@ impl SessionBuilder {
         };
         Ok(Session {
             inputs,
-            packed,
-            lookups,
-            checks,
             execution_batch,
             metadata: ModelMetadata::default(),
             outputs,
@@ -274,7 +222,7 @@ impl Session {
         Ok(&self.metadata)
     }
     pub fn inputs(&self) -> &[Outlet] {
-        &self.inputs
+        &self.inputs.outlets
     }
     /// Samples per backend invocation. May be smaller than the input batch.
     pub fn execution_batch_size(&self) -> usize {
@@ -305,11 +253,7 @@ impl Session {
     /// # Ok(()) }
     /// ```
     pub fn infer(&mut self, data: &[f32]) -> Result<SessionOutputs<'_>> {
-        let input = match self.inputs.as_slice() {
-            [input] if input.element_type() == ElementType::Float32 => input,
-            _ => anyhow::bail!("infer requires one FP32 input. Use Session::run for other inputs"),
-        };
-        let input = TensorRef::from_slice(input.shape(), data)?;
+        let input = self.inputs.single(data)?;
         self.run((None, input))
     }
 
@@ -327,16 +271,92 @@ impl Session {
     /// ```
     pub fn run<'a>(&mut self, values: impl SessionInputs<'a>) -> Result<SessionOutputs<'_>> {
         let feeds = values.as_feeds()?;
-        let feeds = feeds.as_ref();
+        let data = self.inputs.prepare(feeds.as_ref())?;
+        let values = self.exec.run_borrowed(data, &mut self.values)?;
         ensure!(
-            feeds.len() == self.inputs.len(),
+            values.len() == self.outputs.len(),
+            "backend returned an unexpected number of outputs"
+        );
+        Ok(SessionOutputs(values, &self.outputs))
+    }
+}
+
+pub(crate) fn expand(outlets: &[Outlet], batch: usize) -> Result<Vec<Outlet>> {
+    outlets
+        .iter()
+        .map(|o| {
+            let mut shape = o.shape().to_vec();
+            ensure!(
+                shape.first() == Some(&1),
+                "requires a leading batch dimension"
+            );
+            shape[0] = batch;
+            ensure!(
+                shape
+                    .iter()
+                    .try_fold(1usize, |x, &v| x.checked_mul(v))
+                    .is_some_and(|x| x <= crate::backend::MAX_ELEMENTS),
+                "batch too large"
+            );
+            Ok(Outlet::typed(o.name.clone(), shape, o.element_type()))
+        })
+        .collect()
+}
+
+// A single float feed borrows the caller's slice. Only multi-input and
+// integer graphs allocate packing space, once at compile time.
+#[derive(Default)]
+pub(crate) struct Inputs {
+    pub(crate) outlets: Vec<Outlet>,
+    packed: Vec<f32>,
+    lookups: Vec<import::Lookup>,
+    checks: Vec<import::Check>,
+}
+
+impl import::Loaded {
+    pub(crate) fn into_parts(self) -> (crate::backend::Plan, Inputs, Vec<Outlet>) {
+        let packed = if self.inputs.len() == 1 && !self.inputs[0].is_i64() {
+            Vec::new()
+        } else {
+            vec![0.; self.plan.input_shape.iter().product()]
+        };
+        let inputs = Inputs {
+            outlets: self.inputs,
+            packed,
+            checks: self.checks,
+            lookups: self.lookups,
+        };
+        (self.plan, inputs, self.outputs)
+    }
+}
+
+impl Inputs {
+    #[inline]
+    pub(crate) fn single<'a>(&self, data: &'a [f32]) -> Result<TensorRef<'a>> {
+        let input = match self.outlets.as_slice() {
+            [input] if input.element_type() == ElementType::Float32 => input,
+            _ => anyhow::bail!("infer requires one FP32 input. Use Session::run for other inputs"),
+        };
+        TensorRef::from_slice(input.shape(), data)
+    }
+
+    #[inline]
+    pub(crate) fn prepare<'a>(&'a mut self, feeds: &[Feed<'a>]) -> Result<&'a [f32]> {
+        let Self {
+            outlets: inputs,
+            packed,
+            lookups,
+            checks,
+        } = self;
+        ensure!(
+            feeds.len() == inputs.len(),
             "expected {} inputs, got {}",
-            self.inputs.len(),
+            inputs.len(),
             feeds.len()
         );
-        let data = if self.packed.is_empty() {
+        let data = if packed.is_empty() {
             let (name, x) = &feeds[0];
-            let input = &self.inputs[0];
+            let input = &inputs[0];
             ensure!(
                 name.is_none_or(|n| n == input.name()),
                 "expected input {}",
@@ -348,21 +368,16 @@ impl Session {
             };
             data
         } else {
-            pack(&self.inputs, feeds, &mut self.packed)?;
-            for check in &self.checks {
-                check.validate(&self.packed)?;
+            pack(inputs, feeds, packed)?;
+            for check in checks {
+                check.validate(packed)?;
             }
-            for lookup in &self.lookups {
-                lookup.gather(&mut self.packed)?;
+            for lookup in lookups {
+                lookup.gather(packed)?;
             }
-            &self.packed
+            packed
         };
-        let values = self.exec.run_borrowed(data, &mut self.values)?;
-        ensure!(
-            values.len() == self.outputs.len(),
-            "backend returned an unexpected number of outputs"
-        );
-        Ok(SessionOutputs(values, &self.outputs))
+        Ok(data)
     }
 }
 
@@ -450,7 +465,7 @@ fn pack(
     Ok(())
 }
 
-pub struct SessionOutputs<'a>(&'a [Tensor], &'a [Outlet]);
+pub struct SessionOutputs<'a>(pub(crate) &'a [Tensor], pub(crate) &'a [Outlet]);
 impl<'a> SessionOutputs<'a> {
     /// Borrow the outputs in ONNX graph order. Returns an error unless there are exactly `N`.
     ///
@@ -545,7 +560,7 @@ impl Executable for Independent {
         self.0.device_name()
     }
     fn run(&mut self, input: &[f32], outputs: &mut [Tensor]) -> Result<()> {
-        let width = self.0.inputs[0].shape().iter().product();
+        let width = self.0.inputs()[0].shape().iter().product();
         for (i, sample) in input.chunks_exact(width).enumerate() {
             let values = self.0.exec.run_borrowed(sample, &mut self.0.values)?;
             ensure!(

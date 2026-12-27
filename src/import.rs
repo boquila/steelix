@@ -7,6 +7,7 @@ use prost::{Message, bytes::Buf};
 use std::collections::{HashMap, HashSet};
 
 mod external;
+pub(crate) use external::Weights;
 mod fold;
 mod inputs;
 pub(crate) use inputs::{Check, Lookup};
@@ -266,7 +267,7 @@ pub(crate) fn load_from(
     m: Model,
     shape: Option<Dims>,
     batch: Option<usize>,
-    directory: Option<&std::path::Path>,
+    weights: Weights<'_>,
     named: &HashMap<String, Dims>,
 ) -> Result<Loaded> {
     let opset = m
@@ -315,7 +316,7 @@ pub(crate) fn load_from(
         *uses.entry(key).or_insert(0) += 1;
     }
     let mut skip = HashSet::new();
-    let mut files = external::Files::default();
+    let mut files = external::Files::new(weights)?;
     let mut tables = Vec::new();
     // Subgraphs may capture outer-scope initializers by name.
     let has_subgraphs = g
@@ -357,7 +358,7 @@ pub(crate) fn load_from(
             None
         };
         let table = files
-            .resolve(&mut t, directory, gather.is_some())
+            .resolve(&mut t, gather.is_some())
             .with_context(|| name.clone())?;
         if let (Some(table), Some(node)) = (table, gather) {
             skip.insert(&node.output[0]);

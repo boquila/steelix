@@ -547,6 +547,34 @@ impl Wgpu {
     }
 }
 
+impl Runner {
+    // Each submission writes one complete result, or one sample of a
+    // sequential batch. The caller handles device-specific synchronization.
+    #[inline]
+    fn submit(
+        &self,
+        mut encoder: w::CommandEncoder,
+        lengths: impl Iterator<Item = usize>,
+    ) -> w::BufferSlice<'_> {
+        {
+            let mut pass = encoder.begin_compute_pass(&Default::default());
+            for step in &self.steps {
+                pass.set_pipeline(&step.pipeline);
+                pass.set_bind_group(0, &step.group, &[]);
+                pass.dispatch_workgroups(step.grid[0], step.grid[1], 1);
+            }
+        }
+        let mut offset = 0;
+        for (&id, len) in self.outputs.iter().zip(lengths) {
+            let size = len as u64 * 4;
+            encoder.copy_buffer_to_buffer(&self.buffers[id], 0, &self.readback, offset, size);
+            offset += size;
+        }
+        self.queue.submit([encoder.finish()]);
+        self.readback.slice(..offset)
+    }
+}
+
 #[cfg(not(target_family = "wasm"))]
 impl Executable for Runner {
     fn device_name(&self) -> &str {
@@ -567,22 +595,7 @@ impl Executable for Runner {
             0,
             bytes.len() as u64,
         );
-        {
-            let mut pass = encoder.begin_compute_pass(&Default::default());
-            for step in &self.steps {
-                pass.set_pipeline(&step.pipeline);
-                pass.set_bind_group(0, &step.group, &[]);
-                pass.dispatch_workgroups(step.grid[0], step.grid[1], 1);
-            }
-        }
-        let mut offset = 0;
-        for (&id, out) in self.outputs.iter().zip(outputs.iter()) {
-            let size = out.data.len() as u64 * 4;
-            encoder.copy_buffer_to_buffer(&self.buffers[id], 0, &self.readback, offset, size);
-            offset += size;
-        }
-        self.queue.submit([encoder.finish()]);
-        let slice = self.readback.slice(..offset);
+        let slice = self.submit(encoder, outputs.iter().map(|o| o.data.len()));
         let tx = self.tx.clone();
         slice.map_async(w::MapMode::Read, move |r| {
             let _ = tx.send(r);

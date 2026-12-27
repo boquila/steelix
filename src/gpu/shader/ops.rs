@@ -174,7 +174,7 @@ pub(super) fn body(op: &Op, count: &mut usize) -> String {
         ),
         Op::MaxProjection { rows, k, n } => format!(
             "let base=i/{n}u*{rows}u;let col=i%{n}u;
-            var peak=bitcast<f32>(0xff800000u);
+            let bits=0xff800000u;var peak=bitcast<f32>(bits);
             for(var row=0u;row<{rows}u;row++){{
                 var sum=0.0;
                 for(var j=0u;j<{k}u;j++){{sum=fma(a[(base+row)*{k}u+j],b[j*{n}u+col],sum);}}
