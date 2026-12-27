@@ -1,8 +1,8 @@
 # BoquilaHub · Switching ONNX runtimes
 
-**Steelix won 288/288 median latency comparisons.** A win requires at least 1.10× ONNX Runtime’s median speed, a lead in all five trials and passing output checks.
+The study covers 54 ONNX models. The charts below show the last published measurements while the new runs finish.
 
-All 36 models ran on Steelix CPU and WGPU (Vulkan HAL) at batches 1, 2, 4 and 8. 34/36 matched every raw value within tolerance.
+**Steelix won 288/288 median latency comparisons.** A win requires at least 1.10× ONNX Runtime’s median speed, a lead in all five trials and passing output checks.
 
 **Steelix raw outputs outside tolerance** · CAI UK YOLO10x, CAI UK YOLO26x. ONNX Runtime CPU matched the reference. ONNX Runtime WebGPU/Vulkan also exceeded tolerance with CPU fallback allowed. Only boxes below 0.001 differed on these detectors. Both runtimes on both backends matched all detections scoring at least 0.001 on four photos. Changing ONNX Runtime CPU graph optimizations also moved low-scoring boxes.
 
@@ -19,21 +19,21 @@ Gains compare each runtime with its own single-input speed. † marks one call p
 ![Throughput gain at batches 2, 4 and 8 on models with a variable batch size](assets/hub-batching.png)
 
 <details>
-<summary>Batch 2 · Time and speedup for all 36 models</summary>
+<summary>Batch 2 · Time and speedup</summary>
 
 ![Median latency and speedup per batch of 2 inputs](assets/hub-batch-2.png)
 
 </details>
 
 <details>
-<summary>Batch 4 · Time and speedup for all 36 models</summary>
+<summary>Batch 4 · Time and speedup</summary>
 
 ![Median latency and speedup per batch of 4 inputs](assets/hub-batch-4.png)
 
 </details>
 
 <details>
-<summary>Batch 8 · Time and speedup for all 36 models</summary>
+<summary>Batch 8 · Time and speedup</summary>
 
 ![Median latency and speedup per batch of 8 inputs](assets/hub-batch-8.png)
 

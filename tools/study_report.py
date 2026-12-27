@@ -709,7 +709,7 @@ def render(records, directory):
         batching += f" It also retried {titles(rejected)} one sample at a time after a batch error."
     details = "\n\n".join(
         f"""<details>
-<summary>Batch {b} · Time and speedup for all {total} models</summary>
+<summary>Batch {b} · Time and speedup</summary>
 
 ![Median latency and speedup per batch of {b} inputs](assets/hub-batch-{b}.png)
 
@@ -734,9 +734,9 @@ def render(records, directory):
         source = f"[Steelix `{rev[:7]}`](https://github.com/boquila/steelix/commit/{rev}) · "
     summary = f"""# BoquilaHub · Switching ONNX runtimes
 
-**Steelix won {wins}/{scheduled} median latency comparisons.** A win requires at least 1.10× ONNX Runtime’s median speed, a lead in all five trials and passing output checks.
+The study covers {total + len(MANIFEST["point_clouds"]["models"])} ONNX models. The charts below show the last published measurements while the new runs finish.
 
-All {total} models ran on Steelix CPU and {api} at batches 1, 2, 4 and 8. {passed}/{total} matched every raw value within tolerance.
+**Steelix won {wins}/{scheduled} median latency comparisons.** A win requires at least 1.10× ONNX Runtime’s median speed, a lead in all five trials and passing output checks.
 
 {caveat}
 
