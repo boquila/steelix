@@ -624,27 +624,22 @@ pub(crate) fn compile(
             value.data = Data::Missing;
         }
     }
-    let threads = match device {
-        DynamicDevice::Cpu(threads) => threads,
-        #[cfg(all(feature = "wgpu", not(target_family = "wasm")))]
-        DynamicDevice::Gpu(context) => {
-            return Ok((
-                input,
-                outputs,
-                gpu::compile(context, program, slots.values, shape, ports)?,
-            ));
+    let exec: Box<dyn Executable> = match device {
+        DynamicDevice::Cpu(threads) => {
+            #[cfg(target_family = "wasm")]
+            ensure!(threads <= 1, "browser CPU supports one thread");
+            Box::new(Runner {
+                program,
+                slots: slots.values,
+                constants: slots.constants,
+                input: shape,
+                ports,
+                #[cfg(not(target_family = "wasm"))]
+                pool: crate::cpu::pool(threads)?,
+            })
         }
+        #[cfg(all(feature = "wgpu", not(target_family = "wasm")))]
+        DynamicDevice::Gpu(context) => gpu::compile(context, program, slots.values, shape, ports)?,
     };
-    #[cfg(target_family = "wasm")]
-    ensure!(threads <= 1, "browser CPU supports one thread");
-    let exec = Runner {
-        program,
-        slots: slots.values,
-        constants: slots.constants,
-        input: shape,
-        ports,
-        #[cfg(not(target_family = "wasm"))]
-        pool: crate::cpu::pool(threads)?,
-    };
-    Ok((input, outputs, Box::new(exec)))
+    Ok((input, outputs, exec))
 }
