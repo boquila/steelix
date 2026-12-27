@@ -1,4 +1,4 @@
-//! Sequence operations with static lengths and no key/value cache.
+//! Sequence operations with concrete token counts.
 use super::*;
 
 impl Builder {
@@ -109,6 +109,7 @@ impl Builder {
                     vec![x.id, pos.id, cos.id, sin.id],
                 )
             }
+            "GroupQueryAttention" => self.grouped(n, &x)?,
             "MultiHeadAttention" => {
                 let &[batch, tokens, hidden] = x.shape.as_slice() else {
                     bail!("expected [batch, tokens, hidden]")
@@ -164,6 +165,127 @@ impl Builder {
         let d = self.alloc(x.shape, false)?;
         self.emit(&d, src, op);
         Ok(d)
+    }
+
+    fn grouped(&mut self, n: &Node, q: &Data) -> Result<(Op, Vec<usize>)> {
+        let &[batch, tokens, hidden] = q.shape.as_slice() else {
+            bail!("expected [batch, tokens, hidden]")
+        };
+        let heads = usize::try_from(n.int("num_heads", 0))?;
+        let kv = usize::try_from(n.int("kv_num_heads", 0))?;
+        let window = n.int("local_window_size", -1);
+        let softcap = n.attr("softcap").map_or(0., |a| a.f);
+        ensure!(
+            heads > 0
+                && kv > 0
+                && heads.is_multiple_of(kv)
+                && hidden.is_multiple_of(heads)
+                && n.output.len() <= 3
+                && n.input.iter().skip(7).all(String::is_empty)
+                && (window == -1 || window > 0)
+                && softcap.is_finite()
+                && softcap >= 0.
+                && n.int("do_rotary", 0) == 0
+                && n.int("rotary_interleaved", 0) == 0
+                && n.attrs.iter().all(|a| matches!(
+                    a.name.as_str(),
+                    "num_heads"
+                        | "kv_num_heads"
+                        | "scale"
+                        | "local_window_size"
+                        | "softcap"
+                        | "do_rotary"
+                        | "rotary_interleaved"
+                )),
+            "unsupported grouped attention configuration"
+        );
+        let width = hidden / heads;
+        let scale = n
+            .attr("scale")
+            .filter(|a| a.f != 0.)
+            .map_or_else(|| 1. / (width as f32).sqrt(), |a| a.f);
+        let lengths = self.get(n.arg(5)?)?;
+        let maximum = self.get(n.arg(6)?)?;
+        ensure!(
+            scale.is_finite()
+                && (lengths.shape == [batch] || lengths.shape == [batch, 1])
+                && size(&maximum.shape)? == 1
+                && n.arg(3)?.is_empty() == n.arg(4)?.is_empty()
+                && self.integral.contains(n.arg(5)?)
+                && self.integral.contains(n.arg(6)?)
+                && n.input[..5].iter().all(|key| !self.integral.contains(key)),
+            "invalid attention scale or lengths"
+        );
+        let mut past = 0;
+        let mut src = vec![q.id];
+        for i in 1..=2 {
+            let mut current = self.standard(self.get(n.arg(i)?)?)?;
+            ensure!(
+                current.shape == [batch, tokens, kv * width],
+                "invalid key/value projection"
+            );
+            let prior = if n.arg(i + 2)?.is_empty() {
+                None
+            } else {
+                let prev = self.standard(self.get(n.arg(i + 2)?)?)?;
+                let [b, h, len, w] = four(&prev.shape)?;
+                ensure!([b, h, w] == [batch, kv, width], "invalid cache shape");
+                Some((prev.id, len))
+            };
+            let len = prior.map_or(0, |(_, len)| len);
+            ensure!(
+                i == 1 || len == past,
+                "inconsistent key/value cache lengths"
+            );
+            past = len;
+            let present = if let Some((id, len)) = prior.filter(|&(_, len)| len > 0) {
+                let total = len + tokens;
+                let d = self.alloc(vec![batch, kv, total, width], false)?;
+                self.emit(
+                    &d,
+                    vec![id, current.id, lengths.id],
+                    Op::CacheAppend(KvCache {
+                        tokens,
+                        total,
+                        heads: kv,
+                        width,
+                    }),
+                );
+                d
+            } else {
+                current.shape = vec![batch, tokens, kv, width];
+                self.permute(current, &[0, 2, 1, 3])?
+            };
+            src.push(present.id);
+            if let Some(name) = n.output.get(i).filter(|s| !s.is_empty()) {
+                self.values.insert(name.clone(), present);
+            }
+        }
+        src.push(lengths.id);
+        let total = past + tokens;
+        if let Ok(value) = self.static_data(maximum.id) {
+            ensure!(
+                value == [total as f32],
+                "expected total sequence length to match the cache"
+            );
+        }
+        let window = usize::try_from(window).unwrap_or(total).min(total);
+        let cache = KvCache {
+            tokens,
+            total,
+            heads: kv,
+            width,
+        };
+        Ok((
+            Op::CausalAttention {
+                cache,
+                heads,
+                scale,
+                window,
+                softcap,
+            },
+            src,
+        ))
     }
 
     // Some exporters explicitly repeat one K/V head before attention. Skip

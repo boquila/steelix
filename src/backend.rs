@@ -188,6 +188,15 @@ pub enum Reduction {
     ArgMax,
 }
 
+/// The cache stores heads contiguously, the new projection stores tokens contiguously.
+#[derive(Debug, Clone, Copy)]
+pub struct KvCache {
+    pub tokens: usize,
+    pub total: usize,
+    pub heads: usize,
+    pub width: usize,
+}
+
 #[derive(Debug, Clone)]
 pub enum Op {
     /// NHWC, kernel `[ky,kx,input/group,output]`, bias `[output]`.
@@ -222,6 +231,14 @@ pub enum Op {
         kv_heads: usize,
         width: usize,
         scale: f32,
+    },
+    CacheAppend(KvCache),
+    CausalAttention {
+        cache: KvCache,
+        heads: usize,
+        scale: f32,
+        window: usize,
+        softcap: f32,
     },
     LayerNorm {
         width: usize,

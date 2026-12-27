@@ -168,7 +168,12 @@ impl super::Kernel<'_> {
                     kv_heads,
                     width,
                     scale,
-                } => transformer::attention(batch, tokens, heads, kv_heads, width, scale, true),
+                } => transformer::attention(
+                    [batch, tokens, heads, kv_heads, width],
+                    scale,
+                    true,
+                    None,
+                ),
                 _ => unreachable!("only projection and attention use the row map"),
             },
         };
@@ -211,7 +216,32 @@ fn standard(s: &Step, skip_padding: bool, target: Target<'_>) -> Program {
     } = s.op
     {
         return cleared(transformer::attention(
-            batch, tokens, heads, kv_heads, width, scale, false,
+            [batch, tokens, heads, kv_heads, width],
+            scale,
+            false,
+            None,
+        ));
+    }
+    if let Op::CausalAttention {
+        cache,
+        heads,
+        scale,
+        window,
+        softcap,
+    } = s.op
+    {
+        let KvCache {
+            total,
+            tokens,
+            heads: kv,
+            width,
+        } = cache;
+        let batch = s.len / (tokens * heads * width);
+        return cleared(transformer::attention(
+            [batch, tokens, heads, kv, width],
+            scale,
+            false,
+            Some((total, window, softcap)),
         ));
     }
     if let Op::Attention32 { tokens } = s.op {
@@ -296,6 +326,35 @@ fn standard(s: &Step, skip_padding: bool, target: Target<'_>) -> Program {
     let mut count = s.len;
     let mut types = vec!["f32"; s.src.len() + 1];
     let body = match &s.op {
+        Op::CacheAppend(KvCache {
+            tokens,
+            total,
+            heads,
+            width,
+        }) => {
+            let prev = total - tokens;
+            let width = if width.is_multiple_of(4) {
+                types.fill("vec4<f32>");
+                types[2] = "f32";
+                count /= 4;
+                width / 4
+            } else {
+                *width
+            };
+            format!(
+                "let c=i%{width}u;let t=i/{width}u%{total}u;
+                let bh=i/{width}u/{total}u;let batch=bh/{heads}u;
+                let valid=clamp(bias[batch]+1.,{tokens}.0,{total}.0);
+                let cursor=u32(valid)-{tokens}u;
+                if t<cursor {{
+                    dst[i]=a[(bh*{prev}u+t)*{width}u+c];
+                }} else if t<cursor+{tokens}u {{
+                    let row=(batch*{tokens}u+t-cursor)*{heads}u+bh%{heads}u;
+                    dst[i]=b[row*{width}u+c];
+                }} else {{dst[i]={}(0.);}}",
+                types[0]
+            )
+        }
         Op::LinearQuantization {
             width,
             inner,

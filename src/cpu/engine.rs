@@ -958,6 +958,24 @@ fn evaluate<'a>(op: &Op, x: &[f32], src: &dyn Fn(usize) -> &'a [f32], dst: &mut 
             width,
             positions,
         } => sequence::rotary(heads, width, positions, [x, src(1), src(2), src(3)], dst),
+        Op::CacheAppend(cache) => sequence::append(cache, [x, src(1), src(2)], dst),
+        Op::CausalAttention {
+            cache,
+            heads,
+            scale,
+            window,
+            softcap,
+        } => {
+            sequence::causal(
+                cache,
+                heads,
+                scale,
+                window,
+                softcap,
+                [x, src(1), src(2), src(3)],
+                dst,
+            );
+        }
         Op::MultiHeadAttention {
             batch,
             tokens,

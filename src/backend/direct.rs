@@ -452,6 +452,28 @@ impl Step {
                     && n == elements(&[batch, tokens, heads, width])?
                     && need(&[n, kv, kv, elements(&[batch, heads, tokens, tokens])?])
             }
+            CacheAppend(cache) => {
+                let batch = rows(elements(&[cache.heads, cache.total, cache.width])?)?;
+                let token = elements(&[batch, cache.heads, cache.width])?;
+                need(&[
+                    token.checked_mul(cache.total.checked_sub(cache.tokens)?)?,
+                    token.checked_mul(cache.tokens)?,
+                    batch,
+                ])
+            }
+            CausalAttention {
+                cache,
+                heads,
+                window,
+                ..
+            } => {
+                let batch = rows(elements(&[heads, cache.tokens, cache.width])?)?;
+                let kv = elements(&[batch, cache.heads, cache.total, cache.width])?;
+                heads.is_multiple_of(cache.heads)
+                    && cache.tokens <= cache.total
+                    && (1..=cache.total).contains(&window)
+                    && need(&[n, kv, kv, batch])
+            }
             Rotary {
                 width,
                 period,

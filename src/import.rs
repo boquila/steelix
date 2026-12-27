@@ -406,6 +406,7 @@ pub(crate) fn load_from(
         } else if t.dtype == 2
             && !has_subgraphs
             && uses.get(&name) == Some(&1)
+            && !g.inputs.iter().any(|v| v.name == name)
             && g.nodes
                 .iter()
                 .any(|n| n.op == "MatMulNBits" && n.input.get(1) == Some(&name))
@@ -435,6 +436,7 @@ pub(crate) fn load_from(
         let contributed = matches!(
             n.op.as_str(),
             "MultiHeadAttention"
+                | "GroupQueryAttention"
                 | "RotaryEmbedding"
                 | "SkipSimplifiedLayerNormalization"
                 | "MatMulNBits"
@@ -457,6 +459,7 @@ pub(crate) fn load_from(
                         | "DynamicQuantizeLinear"
                         | "If"
                         | "SkipSimplifiedLayerNormalization"
+                        | "GroupQueryAttention"
                 ) || n.output[1..].iter().all(String::is_empty)),
             "unsupported outputs for {}",
             n.op
@@ -922,6 +925,7 @@ impl Builder {
                 self.quant(n, x)?
             }
             "MultiHeadAttention"
+            | "GroupQueryAttention"
             | "RotaryEmbedding"
             | "SimplifiedLayerNormalization"
             | "SkipSimplifiedLayerNormalization"

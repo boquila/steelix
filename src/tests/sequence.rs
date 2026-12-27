@@ -99,6 +99,76 @@ fn additive_attention_masks_apply_per_head() {
     );
 }
 
+fn cache(backend: impl Backend + 'static) {
+    let mut op = extension(
+        "GroupQueryAttention",
+        &["q", "k", "v", "past_k", "past_v", "lens", "total"],
+        "out",
+    );
+    op.output.extend(["keys".into(), "values".into()]);
+    op.attrs = vec![int("num_heads", 4), int("kv_num_heads", 2)];
+    let mut m = encode(
+        &[("q", 1, &[2, 1, 4]), ("lens", 6, &[2])],
+        vec![op],
+        vec![
+            floats("k", &[2, 1, 2], &[3., 6., 13., 16.]),
+            floats("v", &[2, 1, 2], &[6., 9., 15., 20.]),
+            floats(
+                "past_k",
+                &[2, 2, 2, 1],
+                &[1., 2., 4., 5., 11., 12., 14., 15.],
+            ),
+            floats(
+                "past_v",
+                &[2, 2, 2, 1],
+                &[0., 3., 3., 6., 11., 12., 14., 15.],
+            ),
+            Tensor {
+                name: "total".into(),
+                dtype: 6,
+                int32_data: vec![3],
+                ..Default::default()
+            },
+        ],
+    );
+    m.graph
+        .as_mut()
+        .unwrap()
+        .outputs
+        .extend(["keys", "values"].map(|name| Value {
+            name: name.into(),
+            ty: None,
+        }));
+    let mut session = Session::builder()
+        .with_backend(backend)
+        .commit_from_memory(&m.encode_to_vec())
+        .unwrap();
+    let q = TensorRef::from_slice([2, 1, 4], &[0.; 8]).unwrap();
+    let lens = TensorRef::from_i32_slice([2], &[2, 1]).unwrap();
+    let out = session.run(inputs![q, lens]).unwrap();
+    assert_eq!(out[0].as_slice(), [3., 3., 6., 6., 13., 13., 17., 17.]);
+    assert_eq!(
+        out[1].as_slice(),
+        [1., 2., 3., 4., 5., 6., 11., 13., 0., 14., 16., 0.]
+    );
+    assert_eq!(
+        out[2].as_slice(),
+        [0., 3., 6., 3., 6., 9., 11., 15., 0., 14., 20., 0.]
+    );
+}
+
+#[test]
+fn cache_appends_at_each_sequence_length() {
+    cache(Cpu::default());
+}
+
+#[cfg(feature = "wgpu")]
+#[test]
+#[ignore = "requires a WGPU adapter"]
+fn gpu_cache_appends_at_each_sequence_length() {
+    cache(crate::gpu::Wgpu);
+}
+
 #[test]
 fn residual_normalization_exposes_sum_and_accepts_bias() -> crate::Result<()> {
     for with_bias in [false, true] {
