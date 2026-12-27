@@ -184,6 +184,26 @@ fn shared_table(backend: impl Backend + 'static, n: usize, fp16: bool) {
     ));
 }
 
+#[test]
+fn constant_gather_checks_indices_before_folding() {
+    for w in [
+        byte("w", &[3, 4], vec![1; 12]),
+        floats("w", &[3, 4], &[1.; 12]),
+    ] {
+        let bytes = model(
+            &[1],
+            vec![node("Gather", &["w", "idx"], &["out"])],
+            vec![w, integers("idx", &[3])],
+            &["out"],
+        );
+        let err = Session::from_memory(&bytes).err().unwrap();
+        assert!(
+            format!("{err:#}").contains("constant index out of bounds"),
+            "{err:#}"
+        );
+    }
+}
+
 fn byte_rows(backend: impl Backend + 'static, rows: u8) {
     let mut w = byte("w", &[i64::from(rows), 4], (122..122 + 4 * rows).collect());
     w.dtype = 3;

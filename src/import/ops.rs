@@ -154,6 +154,9 @@ impl Builder {
             _ => self.lower(n, fused)?,
         }
         let steps = &self.plan.steps[start..];
+        for step in steps {
+            step.check_indices(&self.plan.slots, None)?;
+        }
         if !steps.is_empty() && !self.ints.is_empty() {
             for key in &n.input {
                 if let Some(data) = self.values.get(key)

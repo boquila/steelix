@@ -387,6 +387,10 @@ fn discover_inputs_and_outputs_at_runtime() -> crate::Result<()> {
 }
 
 fn external_graph(location: &str, offset: u64) -> Vec<u8> {
+    external_indices(location, offset, 7)
+}
+
+fn external_indices(location: &str, offset: u64, dtype: i32) -> Vec<u8> {
     let field = |key: &str, value: &str| StringEntry {
         key: key.into(),
         value: value.into(),
@@ -416,7 +420,7 @@ fn external_graph(location: &str, offset: u64) -> Vec<u8> {
         ],
         vec![
             weight("bias", 1, offset, Some("8")),
-            weight("indices", 7, 11, None),
+            weight("indices", dtype, 11, None),
         ],
         &["out"],
     )
@@ -503,6 +507,12 @@ fn external_initializers_share_a_bounded_model_relative_file() {
     assert!(open(&external_graph("weights.bin", u64::MAX)).is_err());
     fs::write(&weights, &data[..data.len() - 1]).unwrap();
     assert!(open(&bytes).is_err());
+
+    let mut data = data[..11].to_vec();
+    data.extend([1i32, 0].into_iter().flat_map(i32::to_le_bytes));
+    fs::write(&weights, data).unwrap();
+    let mut session = open(&external_indices("weights.bin", 3, 6)).unwrap();
+    assert_eq!(session.infer(&[2., 9.]).unwrap()[0].as_slice(), [5., 3.5]);
 }
 
 #[test]

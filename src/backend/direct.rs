@@ -120,27 +120,8 @@ impl Plan {
                 "invalid source for step {i}"
             );
             ensure!(s.fits(&live) == Some(true), "invalid operands for step {i}");
-            // A constant index must address this value, even if a previous
-            // value occupied a larger portion of the same physical slot.
-            let lookup = match s.op {
-                Op::Remap { inner } => Some((s.len / inner, live[s.src[0]] / inner)),
-                Op::Gather { indices, width, .. } => Some((indices, width)),
-                Op::GatherRows { width, inner, .. } => Some((s.len / inner, width)),
-                Op::GatherElements { width, .. } => Some((s.len, width)),
-                _ => None,
-            };
-            if let Some((count, width)) = lookup
-                && let Some(map) = self.slots[s.src[1]].initial.as_deref()
-            {
-                let remap = matches!(s.op, Op::Remap { .. });
-                ensure!(
-                    map[..count].iter().all(|&id| {
-                        let j = f64::from(id);
-                        j.fract() == 0. && j < width as f64 && (remap || j >= -(width as f64))
-                    }),
-                    "invalid constant index for step {i}"
-                );
-            }
+            s.check_indices(&self.slots, Some(&live))
+                .with_context(|| format!("invalid constant index for step {i}"))?;
             // A partial copy cannot expose unwritten values from the previous
             // inference. Track filled columns per row, including reverse-order
             // concatenations, without allocating a bitmap per tensor.
@@ -188,6 +169,38 @@ impl Plan {
 }
 
 impl Step {
+    // Imported remaps are generated internally. Physical plans must also
+    // validate them against the live length of a possibly reused slot.
+    pub(crate) fn check_indices(
+        &self,
+        slots: &[super::Slot],
+        live: Option<&[usize]>,
+    ) -> Result<()> {
+        let lookup = match self.op {
+            Op::Remap { inner } => live.map(|v| (self.len / inner, v[self.src[0]] / inner)),
+            Op::Gather { indices, width, .. } => Some((indices, width)),
+            Op::GatherRows { width, inner, .. } | Op::PackedGather { width, inner, .. } => {
+                Some((self.len / inner, width))
+            }
+            Op::GatherElements { width, .. } => Some((self.len, width)),
+            _ => None,
+        };
+        if let Some((count, width)) = lookup
+            && let Some(map) = slots[self.src[1]].initial.as_deref()
+        {
+            let remap = matches!(self.op, Op::Remap { .. });
+            ensure!(
+                map.get(..count)
+                    .is_some_and(|indices| indices.iter().all(|&id| {
+                        let j = f64::from(id);
+                        j.fract() == 0. && j < width as f64 && (remap || j >= -(width as f64))
+                    })),
+                "constant index out of bounds"
+            );
+        }
+        Ok(())
+    }
+
     // Match arity and minimum source spans together, before weight packing or
     // kernel selection. Data-dependent index values remain the caller's job.
     fn fits(&self, live: &[usize]) -> Option<bool> {

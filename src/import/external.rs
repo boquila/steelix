@@ -264,7 +264,7 @@ impl Files<'_> {
         let len = size(&dims(&t.dims)?)?;
         let bytes = len as u64
             * match t.dtype {
-                1 => 4,
+                1 | 6 => 4,
                 7 => 8,
                 2 | 3 | 9 => 1,
                 other => bail!("unsupported external tensor type {other}"),
@@ -289,6 +289,7 @@ impl Files<'_> {
         file.seek(SeekFrom::Start(start))?;
         match t.dtype {
             1 => t.floats = values(file, len)?,
+            6 => t.int32_data = values(file, len)?,
             7 => t.ints = values(file, len)?,
             2 | 3 | 9 => t.raw = values::<u8>(file, len)?.into(),
             _ => unreachable!(),
