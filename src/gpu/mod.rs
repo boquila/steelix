@@ -1,4 +1,4 @@
-//! Native WebGPU. Build all pipelines, bind groups and storage at load time.
+//! WGPU. Build all pipelines, bind groups and storage at load time.
 //! Submit one compute pass and one contiguous host readback per run.
 mod attention;
 mod band;
@@ -13,12 +13,19 @@ mod projection;
 mod replay;
 mod runs;
 mod shader;
+#[cfg(target_family = "wasm")]
+mod web;
 mod winograd;
 use crate::{Result, backend::*, value::Tensor};
-use anyhow::{Context, ensure};
+#[cfg(not(target_family = "wasm"))]
+use anyhow::Context;
+use anyhow::ensure;
 use std::borrow::Cow;
 use std::collections::HashMap;
+#[cfg(not(target_family = "wasm"))]
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
+#[cfg(target_family = "wasm")]
+pub use web::WebGpuSession;
 use wgpu::{self as w, util::DeviceExt};
 
 // Bind shader-only work here so no other backend has to interpret it.
@@ -198,8 +205,11 @@ struct Runner {
     input: usize,
     outputs: Vec<usize>,
     readback: w::Buffer,
+    #[cfg(not(target_family = "wasm"))]
     upload: w::Buffer,
+    #[cfg(not(target_family = "wasm"))]
     tx: SyncSender<Result<(), w::BufferAsyncError>>,
+    #[cfg(not(target_family = "wasm"))]
     rx: Receiver<Result<(), w::BufferAsyncError>>,
     steps: Vec<Dispatch>,
 }
@@ -266,8 +276,8 @@ fn fuse_stores(p: &mut Plan) {
     p.steps = steps;
 }
 
+#[cfg(not(target_family = "wasm"))]
 impl Backend for Wgpu {
-    #[cfg(not(target_family = "wasm"))]
     fn prepare(&self) -> Option<Box<dyn Backend>> {
         opening::start()
     }
@@ -281,9 +291,17 @@ impl Backend for Wgpu {
     }
 }
 
+// The browser owns its device on the JavaScript thread and awaits results.
+// Only a native runner can implement the synchronous, Send executable API.
+#[cfg(target_family = "wasm")]
+type Compiled = Box<Runner>;
+#[cfg(not(target_family = "wasm"))]
+type Compiled = Box<dyn Executable>;
+
 type DeviceContext = (w::Adapter, w::Device, w::Queue);
 
 impl Wgpu {
+    #[cfg(not(target_family = "wasm"))]
     fn direct(
         p: &Plan,
         open: impl FnOnce() -> Result<DeviceContext>,
@@ -298,7 +316,7 @@ impl Wgpu {
     fn imported(
         mut plan: ImportedPlan,
         open: impl FnOnce() -> Result<DeviceContext>,
-    ) -> Result<Box<dyn Executable>> {
+    ) -> Result<Compiled> {
         rotary::fuse(&mut plan.0);
         crate::backend::attention::fuse(&mut plan.0);
         crate::backend::attention::fuse_transposed(&mut plan.0);
@@ -341,6 +359,7 @@ impl Wgpu {
         Self::portable(&plan, &commands, adapter, device, queue)
     }
 
+    #[cfg(not(target_family = "wasm"))]
     fn open() -> Result<DeviceContext> {
         let desc = w::InstanceDescriptor::new_without_display_handle_from_env();
         // On Windows probing DX12 as well can dominate small model startup.
@@ -357,6 +376,7 @@ impl Wgpu {
         Self::request(desc, false)
     }
 
+    #[cfg(not(target_family = "wasm"))]
     fn request(
         desc: w::InstanceDescriptor,
         discrete: bool,
@@ -400,8 +420,9 @@ impl Wgpu {
         adapter: w::Adapter,
         device: w::Device,
         queue: w::Queue,
-    ) -> Result<Box<dyn Executable>> {
+    ) -> Result<Compiled> {
         let limits = device.limits();
+        #[cfg(not(target_family = "wasm"))]
         let scope = device.push_error_scope(w::ErrorFilter::Validation);
         let mut buffers = Vec::new();
         for slot in &p.slots {
@@ -439,12 +460,14 @@ impl Wgpu {
             usage: w::BufferUsages::MAP_READ | w::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        #[cfg(not(target_family = "wasm"))]
         let upload = device.create_buffer(&w::BufferDescriptor {
             label: None,
             size: bytes(&p.input_shape),
             usage: w::BufferUsages::MAP_WRITE | w::BufferUsages::COPY_SRC,
             mapped_at_creation: true,
         });
+        #[cfg(not(target_family = "wasm"))]
         let (tx, rx) = sync_channel(2);
         let mut steps = Vec::new();
         let mut cache = HashMap::new();
@@ -500,6 +523,7 @@ impl Wgpu {
                 grid,
             });
         }
+        #[cfg(not(target_family = "wasm"))]
         if let Some(e) = pollster::block_on(scope.pop()) {
             anyhow::bail!("WGPU validation: {e}")
         }
@@ -512,14 +536,18 @@ impl Wgpu {
             input: p.input,
             outputs: p.outputs.clone(),
             readback,
+            #[cfg(not(target_family = "wasm"))]
             upload,
+            #[cfg(not(target_family = "wasm"))]
             tx,
+            #[cfg(not(target_family = "wasm"))]
             rx,
             steps,
         }))
     }
 }
 
+#[cfg(not(target_family = "wasm"))]
 impl Executable for Runner {
     fn device_name(&self) -> &str {
         &self.name

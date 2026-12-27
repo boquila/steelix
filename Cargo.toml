@@ -1,5 +1,5 @@
 [workspace]
-members = ["src/capi"]
+members = ["src/capi", "web"]
 default-members = ["."]
 exclude = ["tools/benchmark", "target"]
 resolver = "3"
@@ -19,6 +19,7 @@ include = [
     "!/src/capi/**",
     "/tests/**",
     "/examples/**",
+    "/web/README.md",
     "/docs/cli.md",
     "/docs/c-api.md",
     "/docs/logo.svg",
@@ -31,7 +32,7 @@ include = [
 
 [features]
 default = ["wgpu"]
-wgpu = ["dep:wgpu","dep:ash", "dep:pollster"]
+wgpu = ["dep:wgpu", "dep:ash", "dep:pollster", "dep:futures-channel"]
 
 [dependencies]
 anyhow = "1"
@@ -40,6 +41,12 @@ prost = "0.14"
 rayon = "1.12"
 libm = "0.2"
 bytemuck = { version = "1.25", features = ["extern_crate_alloc"] }
+
+[target.'cfg(target_family = "wasm")'.dependencies]
+wgpu = { version = "30", default-features = false, features = ["std", "webgpu", "wgsl"], optional = true }
+futures-channel = { version = "0.3", optional = true }
+
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
 pollster = { version = "1", optional = true }
 wgpu = { version = "30", default-features = false, features = ["std", "wgsl", "vulkan", "dx12", "metal"], optional = true }
 
