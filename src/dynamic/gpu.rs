@@ -1,0 +1,655 @@
+//! The GPU computes shapes, allocates intermediates and selects dispatch
+//! sizes. Only the input and declared outputs cross the device boundary.
+use super::*;
+use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
+use wgpu::{self as w, BufferUsages as Usage, util::DeviceExt};
+
+pub(crate) const FEATURES: w::Features = w::Features::SHADER_INT64
+    .union(w::Features::SHADER_F64)
+    .union(w::Features::IMMEDIATES);
+
+// The order defines the index, math and elementwise ranges in run.wgsl.
+#[rustfmt::skip]
+const OPS: &[&str] = &[
+    "Unique", "ScatterElements", "CumSum", "NonZero", "TopK", "MatMul",
+    "Gemm", "LayerNormalization", "BatchNormalization", "ReduceSum", "ReduceMin", "ReduceMax",
+    "ReduceL2", "ReduceMean", "ArgMax", "Softmax", "Add", "And",
+    "Cast", "Clip", "Concat", "ConstantOfShape", "Cos", "Div",
+    "Equal", "Erf", "Expand", "Flatten", "Floor", "Gather",
+    "GatherElements", "Greater", "GreaterOrEqual", "Identity", "LeakyRelu", "Less",
+    "LessOrEqual", "Max", "Min", "Mod", "Mul", "Neg",
+    "Not", "Or", "Pad", "Pow", "Range", "Relu",
+    "Reshape", "Shape", "Sigmoid", "Sin", "Slice", "Split",
+    "Squeeze", "Sub", "Tile", "Transpose", "Trilu", "Unsqueeze",
+    "Where", "Loop",
+];
+
+fn attributes(node: &Node) -> Result<[u32; 19]> {
+    let get = |key: &str, default| attr(node, key, default) as u32;
+    let float = |key: &str, default: f32| {
+        node.attrs
+            .iter()
+            .find(|a| a.name == key)
+            .map_or(default, |a| a.f)
+            .to_bits()
+    };
+    let mut a = [0; 19];
+    let op = node.op.as_str();
+    ensure!(
+        get("training_mode", 0) == 0
+            && get("stash_type", 1) == 1
+            && !node
+                .attrs
+                .iter()
+                .any(|a| a.name == "mode" && a.s != b"constant"),
+        "unsupported {op} attributes"
+    );
+    a[0] = get(
+        "axis",
+        match op {
+            "LayerNormalization" | "Softmax" | "TopK" => -1,
+            "Flatten" => 1,
+            _ => 0,
+        },
+    );
+    a[1] = get("keepdims", 1);
+    a[2] = get("to", 0);
+    a[3] = match node
+        .attrs
+        .iter()
+        .find(|a| a.name == "reduction")
+        .map(|a| a.s.as_slice())
+    {
+        None | Some(b"none") => 0,
+        Some(b"min") => 1,
+        Some(b"max") => 2,
+        Some(b"add") => 3,
+        Some(b"mul") => 4,
+        _ => bail!("unsupported scatter reduction"),
+    };
+    a[4] = get("largest", 1);
+    a[5] = float("epsilon", 1e-5);
+    a[6] = float("alpha", 0.01);
+    for (i, key) in [
+        "exclusive",
+        "reverse",
+        "select_last_index",
+        "upper",
+        "allowzero",
+        "noop_with_empty_axes",
+        "fmod",
+        "sorted",
+    ]
+    .iter()
+    .enumerate()
+    {
+        a[7] |= get(key, i64::from(matches!(*key, "upper" | "sorted"))) << i;
+    }
+    if node.attrs.iter().any(|a| a.name == "axis") {
+        a[7] |= 256;
+    }
+    a[8] = get("start", 0);
+    a[9] = get("end", i32::MAX.into());
+    if let Some(list) = node
+        .attrs
+        .iter()
+        .find(|a| matches!(a.name.as_str(), "perm" | "axes" | "split"))
+    {
+        ensure!(list.ints.len() <= 8, "too many axes");
+        a[10] = list.ints.len() as u32;
+        for (out, &v) in a[11..].iter_mut().zip(&list.ints) {
+            *out = v as u32;
+        }
+    }
+    Ok(a)
+}
+
+struct Command {
+    args: [u32; 4],
+    kernel: &'static str,
+    stages: std::ops::Range<u32>,
+}
+
+fn encode(code: &mut Vec<u32>, step: &Step, previous: u32) -> Result<Command> {
+    let op = step.node.op.as_str();
+    let id = OPS
+        .iter()
+        .position(|&s| s == op)
+        .with_context(|| format!("unsupported WGPU operation {op}"))? as u32;
+    let pc = code.len() as u32;
+    let n = step.inputs.len();
+    let m = step.outputs.len();
+    ensure!(
+        match op {
+            "TopK" => m == 2,
+            "Unique" => m <= 4,
+            "Loop" | "Split" => true,
+            _ => m == 1,
+        },
+        "invalid output count for {op}"
+    );
+    // Opcode, arity, release count, 19 attributes, then input/output/release slots.
+    code.extend([id, n as u32, m as u32, step.release.len() as u32]);
+    code.extend(attributes(&step.node)?);
+    fn ids(v: &[usize]) -> impl Iterator<Item = u32> {
+        v.iter().map(|&i| i as u32)
+    }
+    for v in [&step.inputs, &step.outputs, &step.release] {
+        code.extend(ids(v));
+    }
+    let (kernel, stages) = match op {
+        "Gemm" | "MatMul" => ("tiled", 0..1),
+        "Softmax" | "LayerNormalization" => ("normalize", 0..1),
+        "Unique" => ("sort_index", 0..17),
+        "NonZero" => ("sort_index", 13..17),
+        "TopK" => ("sort_index", 0..14),
+        "ScatterElements" => ("sort_index", 1..4),
+        "Identity" | "Shape" | "Flatten" | "Reshape" | "Unsqueeze" | "Squeeze" => ("", 0..0),
+        "Loop" => {
+            let body = step.body.as_ref().context("missing loop body")?;
+            ensure!(
+                n >= 2 && n == body.inputs.len() && m + 2 == n && body.outputs.len() == n - 1,
+                "expected bounded loop without scan outputs"
+            );
+            ensure!(!body.steps.is_empty(), "empty WGPU loop body");
+            code.extend(ids(&body.inputs));
+            code.extend(ids(&body.outputs));
+            for s in &body.steps {
+                ensure!(
+                    !matches!(
+                        s.node.op.as_str(),
+                        "Loop" | "LayerNormalization" | "Softmax" | "TopK" | "Unique" | "NonZero"
+                    ),
+                    "unsupported WGPU loop operation {}",
+                    s.node.op
+                );
+                encode(code, s, 0)?;
+            }
+            (
+                "iterate",
+                body.steps.len() as u32..body.steps.len() as u32 + 1,
+            )
+        }
+        _ => ("compute", 0..1),
+    };
+    Ok(Command {
+        args: [pc, id, 0, previous],
+        kernel,
+        stages,
+    })
+}
+
+struct Gpu {
+    name: String,
+    device: w::Device,
+    queue: w::Queue,
+    buffers: [w::Buffer; 4],
+    permanent: u64,
+    indirect: w::Buffer,
+    tx: SyncSender<Result<(), w::BufferAsyncError>>,
+    rx: Receiver<Result<(), w::BufferAsyncError>>,
+    readback: w::Buffer,
+    upload: w::Buffer,
+    group: w::BindGroup,
+    grid: w::BindGroup,
+    commands: Vec<Command>,
+    publish: [u32; 4],
+    pipelines: HashMap<&'static str, w::ComputePipeline>,
+    ports: Vec<Port>,
+}
+
+fn shader() -> String {
+    let mut s = String::new();
+    for (i, op) in OPS.iter().enumerate() {
+        s.push_str(&format!("const OP_{op} = {i}u;\n"));
+    }
+    for module in [
+        include_str!("gpu/common.wgsl"),
+        include_str!("gpu/ops.wgsl"),
+        include_str!("gpu/math.wgsl"),
+        include_str!("gpu/index.wgsl"),
+        include_str!("gpu/run.wgsl"),
+    ] {
+        s.push_str(module);
+        s.push('\n');
+    }
+    s
+}
+
+pub(super) fn compile(
+    (adapter, device, queue): crate::gpu::DeviceContext,
+    program: Program,
+    values: Vec<Value>,
+    shape: Vec<usize>,
+    ports: Vec<Port>,
+) -> Result<Box<dyn Executable>> {
+    let mut commands = Vec::new();
+    let mut code = Vec::new();
+    let mut previous = 0;
+    for step in &program.steps {
+        let c = encode(&mut code, step, previous)?;
+        previous = c.args[0] + 1;
+        commands.push(c);
+    }
+    let publish = [code.len() as u32, ports.len() as u32, 0, 0];
+    code.extend(program.outputs.iter().map(|&i| i as u32));
+    let input_len = size(&shape)?;
+    let input = program.inputs[0];
+    drop(program);
+    let words = |v: &Value| {
+        v.len()
+            * if matches!(v.data, Data::I(_) | Data::D(_)) {
+                2
+            } else {
+                1
+            }
+    };
+    let weight_words: usize = values.iter().map(words).sum();
+    let heap = (input_len + weight_words).next_multiple_of(4);
+    let info = adapter.get_info();
+    let name = format!("{} ({:?})", info.name, info.backend);
+    let limits = adapter.limits();
+    ensure!(
+        device.features().contains(FEATURES),
+        "dynamic WGPU requires 64-bit integer and floating point shaders and immediate data"
+    );
+    let scope = device.push_error_scope(w::ErrorFilter::Validation);
+    let module = device.create_shader_module(w::ShaderModuleDescriptor {
+        label: None,
+        source: w::ShaderSource::Wgsl(shader().into()),
+    });
+    let buffer = |usage, size| {
+        device.create_buffer(&w::BufferDescriptor {
+            label: None,
+            usage,
+            size,
+            mapped_at_creation: false,
+        })
+    };
+    let init = |words: &[u32]| {
+        device.create_buffer_init(&w::util::BufferInitDescriptor {
+            label: None,
+            usage: Usage::STORAGE,
+            contents: bytemuck::cast_slice(words),
+        })
+    };
+    let limit = limits
+        .max_storage_buffer_binding_size
+        .min(limits.max_buffer_size);
+    let permanent = heap as u64 * 4;
+    let bytes = (permanent + permanent.next_power_of_two().max(64 << 10)).min(limit & !15);
+    ensure!(
+        bytes >= heap as u64 * 4 + 16,
+        "graph exceeds WGPU storage limit"
+    );
+    let arena = buffer(Usage::STORAGE | Usage::COPY_DST | Usage::COPY_SRC, bytes);
+    // Pack constants directly into the transfer buffer.
+    let mut upload = w::BufferSize::new(weight_words as u64 * 4)
+        .and_then(|n| queue.write_buffer_with(&arena, input_len as u64 * 4, n));
+    let mut state = vec![0u32; 4 + 12 * values.len()];
+    state[1] = heap.try_into()?;
+    let mut offset = 0;
+    for (i, v) in values.into_iter().enumerate() {
+        let t = &mut state[4 + 12 * i..][..12];
+        let dims = if i == input {
+            t[1] = input_len as u32;
+            t[3] = 1;
+            &shape[..]
+        } else {
+            t[0] = (input_len + offset).try_into()?;
+            t[1] = v.len() as u32;
+            let end = offset + words(&v);
+            let booleans;
+            let (kind, bytes): (u32, &[u8]) = match &v.data {
+                Data::Missing => continue,
+                Data::F(a) => (1, bytemuck::cast_slice(a)),
+                Data::I(a) => (7, bytemuck::cast_slice(a)),
+                Data::B(a) => {
+                    booleans = a.iter().map(|&b| u32::from(b)).collect::<Vec<_>>();
+                    (9, bytemuck::cast_slice(&booleans))
+                }
+                Data::D(a) => (11, bytemuck::cast_slice(a)),
+            };
+            t[3] = kind;
+            if end > offset {
+                upload
+                    .as_mut()
+                    .context("mapping WGPU constants")?
+                    .slice(offset * 4..end * 4)
+                    .copy_from_slice(bytes);
+            }
+            offset = end;
+            &v.shape[..]
+        };
+        t[2] = dims.len() as u32;
+        for (d, &v) in t[4..].iter_mut().zip(dims) {
+            *d = v as u32;
+        }
+    }
+    drop(upload);
+    let state = init(&state);
+    let code = init(&code);
+    let (indirect, readback) = output_buffers(&device, 17 * 12);
+    let tmp = buffer(
+        Usage::STORAGE,
+        if commands.iter().any(|c| c.kernel == "sort_index") {
+            (input_len as u64 * 16).clamp(64 << 10, limit)
+        } else {
+            4
+        },
+    );
+    let buffers = [arena, state, code, tmp];
+    let (layout, group) = bind(&device, &buffers);
+    let (indirect_layout, grid) = bind(&device, std::slice::from_ref(&indirect));
+    let mut pipelines = HashMap::new();
+    for key in ["prepare", "publish"]
+        .into_iter()
+        .chain(commands.iter().map(|c| c.kernel))
+    {
+        if key.is_empty() || pipelines.contains_key(key) {
+            continue;
+        }
+        let layouts = [Some(&layout), Some(&indirect_layout)];
+        let count = if matches!(key, "prepare" | "iterate" | "publish") {
+            2
+        } else {
+            1
+        };
+        let pipeline_layout = device.create_pipeline_layout(&w::PipelineLayoutDescriptor {
+            label: None,
+            bind_group_layouts: &layouts[..count],
+            immediate_size: 16,
+        });
+        let pipeline = device.create_compute_pipeline(&w::ComputePipelineDescriptor {
+            label: Some(key),
+            module: &module,
+            entry_point: Some(key),
+            layout: Some(&pipeline_layout),
+            compilation_options: w::PipelineCompilationOptions {
+                zero_initialize_workgroup_memory: !matches!(key, "tiled" | "normalize"),
+                ..Default::default()
+            },
+            cache: None,
+        });
+        pipelines.insert(key, pipeline);
+    }
+    if let Some(e) = pollster::block_on(scope.pop()) {
+        bail!("WGPU validation: {e}");
+    }
+    let upload = device.create_buffer(&w::BufferDescriptor {
+        label: None,
+        usage: Usage::MAP_WRITE | Usage::COPY_SRC,
+        size: input_len as u64 * 4,
+        mapped_at_creation: true,
+    });
+    let (tx, rx) = sync_channel(2);
+    Ok(Box::new(Gpu {
+        name,
+        device,
+        queue,
+        buffers,
+        permanent,
+        indirect,
+        tx,
+        rx,
+        readback,
+        upload,
+        group,
+        grid,
+        commands,
+        publish,
+        pipelines,
+        ports,
+    }))
+}
+
+fn bind(device: &w::Device, buffers: &[w::Buffer]) -> (w::BindGroupLayout, w::BindGroup) {
+    let layout = device.create_bind_group_layout(&w::BindGroupLayoutDescriptor {
+        label: None,
+        entries: &(0..buffers.len() as u32)
+            .map(|binding| w::BindGroupLayoutEntry {
+                binding,
+                visibility: w::ShaderStages::COMPUTE,
+                ty: w::BindingType::Buffer {
+                    ty: w::BufferBindingType::Storage {
+                        read_only: binding == 2,
+                    },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            })
+            .collect::<Vec<_>>(),
+    });
+    let group = device.create_bind_group(&w::BindGroupDescriptor {
+        label: None,
+        layout: &layout,
+        entries: &buffers
+            .iter()
+            .enumerate()
+            .map(|(i, b)| w::BindGroupEntry {
+                binding: i as u32,
+                resource: b.as_entire_binding(),
+            })
+            .collect::<Vec<_>>(),
+    });
+    (layout, group)
+}
+
+fn output_buffers(device: &w::Device, size: u64) -> (w::Buffer, w::Buffer) {
+    let make = |usage| {
+        device.create_buffer(&w::BufferDescriptor {
+            label: None,
+            usage,
+            size,
+            mapped_at_creation: false,
+        })
+    };
+    (
+        make(Usage::STORAGE | Usage::INDIRECT | Usage::COPY_SRC),
+        make(Usage::COPY_DST | Usage::MAP_READ),
+    )
+}
+
+impl Gpu {
+    fn unpack(&self, mut words: &[u32], outputs: &mut [Tensor]) -> Result<()> {
+        if words[0] != 0 {
+            let pc = words[0] - 1;
+            let cmd = self
+                .commands
+                .iter()
+                .rev()
+                .find(|c| c.args[0] <= pc)
+                .context("invalid program counter")?;
+            bail!(
+                "WGPU {} at {} failed (word {pc})",
+                OPS[cmd.args[1] as usize],
+                cmd.args[0]
+            );
+        }
+        words = &words[1..];
+        for (out, port) in outputs.iter_mut().zip(&self.ports) {
+            let (kind, rank, len) = (words[0], words[1] as usize, words[2] as usize);
+            out.shape.clear();
+            out.shape
+                .extend(words[3..3 + rank].iter().map(|&d| d as usize));
+            ensure!(
+                port.accepts(&out.shape)
+                    && size(&out.shape)? == len
+                    && ElementType::try_from(kind as i32)? == port.ty,
+                "invalid WGPU output {}",
+                port.name
+            );
+            words = &words[11..];
+            out.data.clear();
+            if kind == 1 {
+                out.typed = OutputData::Float;
+                out.data
+                    .extend_from_slice(bytemuck::cast_slice(&words[..len]));
+                words = &words[len..];
+            } else {
+                if !matches!(out.typed, OutputData::Int64(_)) {
+                    out.typed = OutputData::Int64(Vec::new());
+                }
+                let OutputData::Int64(v) = &mut out.typed else {
+                    unreachable!()
+                };
+                v.clear();
+                v.extend(
+                    words[..2 * len]
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|p| i64::from(p[0]) | (i64::from(p[1]) << 32)),
+                );
+                out.data.extend(v.iter().map(|&i| i as f32));
+                words = &words[2 * len..];
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Executable for Gpu {
+    fn device_name(&self) -> &str {
+        &self.name
+    }
+    fn run(&mut self, input: &[f32], outputs: &mut [Tensor]) -> Result<()> {
+        self.upload
+            .slice(..)
+            .get_mapped_range_mut()?
+            .copy_from_slice(bytemuck::cast_slice(input));
+        self.upload.unmap();
+        let mut commands = self.commands.as_slice();
+        let mut uploading = true;
+        loop {
+            let mut encoder = self.device.create_command_encoder(&Default::default());
+            if uploading {
+                encoder.copy_buffer_to_buffer(
+                    &self.upload,
+                    0,
+                    &self.buffers[0],
+                    0,
+                    self.upload.size(),
+                );
+            }
+            {
+                let mut pass = encoder.begin_compute_pass(&Default::default());
+                pass.set_bind_group(0, &self.group, &[]);
+                for c in commands {
+                    pass.set_pipeline(&self.pipelines["prepare"]);
+                    pass.set_bind_group(1, &self.grid, &[]);
+                    pass.set_immediates(0, bytemuck::bytes_of(&c.args));
+                    pass.dispatch_workgroups(1, 1, 1);
+                    if c.kernel.is_empty() {
+                        continue;
+                    }
+                    pass.set_pipeline(&self.pipelines[c.kernel]);
+                    if c.kernel != "iterate" {
+                        pass.set_bind_group(1, None, &[]);
+                    }
+                    for stage in c.stages.clone() {
+                        let mut args = c.args;
+                        args[2] = stage;
+                        pass.set_immediates(0, bytemuck::bytes_of(&args));
+                        if c.kernel == "iterate" {
+                            pass.dispatch_workgroups(1, 1, 1);
+                        } else {
+                            pass.dispatch_workgroups_indirect(&self.indirect, stage as u64 * 12);
+                        }
+                    }
+                }
+                pass.set_pipeline(&self.pipelines["publish"]);
+                pass.set_bind_group(1, &self.grid, &[]);
+                pass.set_immediates(0, bytemuck::bytes_of(&self.publish));
+                pass.dispatch_workgroups(
+                    self.readback.size().div_ceil(4096).min(65535) as u32,
+                    1,
+                    1,
+                );
+            }
+            encoder.copy_buffer_to_buffer(
+                &self.indirect,
+                0,
+                &self.readback,
+                0,
+                self.readback.size(),
+            );
+            self.queue.submit([encoder.finish()]);
+            let slice = self.readback.slice(..);
+            let notify = || {
+                let tx = self.tx.clone();
+                move |r| {
+                    let _ = tx.send(r);
+                }
+            };
+            slice.map_async(w::MapMode::Read, notify());
+            if uploading {
+                self.upload.slice(..).map_async(w::MapMode::Write, notify());
+            }
+            self.device.poll(w::PollType::wait_indefinitely())?;
+            let first = self.rx.recv()?;
+            if uploading {
+                self.rx.recv()??;
+                uploading = false;
+            }
+            first?;
+            let view = slice.get_mapped_range()?;
+            let words: &[u32] = bytemuck::cast_slice(&view);
+            let status = words[0];
+            if status < (1 << 29) {
+                let result = self.unpack(words, outputs);
+                drop(view);
+                self.readback.unmap();
+                return result;
+            }
+            drop(view);
+            self.readback.unmap();
+            let limits = self.device.limits();
+            let limit = limits
+                .max_storage_buffer_binding_size
+                .min(limits.max_buffer_size)
+                & !15;
+            // Keep each high-water mark. If the arena grows, copy only the
+            // permanent region on-device and replay with the same input.
+            if status & (1 << 31) == 0 {
+                let index = if status & (1 << 30) != 0 { 0 } else { 3 };
+                let old = &self.buffers[index];
+                let need =
+                    u64::from(status & if index == 0 { 0x3fff_ffff } else { 0x1fff_ffff }) * 4;
+                let size = if index == 0 {
+                    (old.size() + need.max(old.size() - self.permanent)).min(limit)
+                } else {
+                    need.next_power_of_two().min(limit)
+                };
+                ensure!(
+                    size > old.size(),
+                    "dynamic tensors exceed WGPU storage limit"
+                );
+                let new = self.device.create_buffer(&w::BufferDescriptor {
+                    label: None,
+                    size,
+                    usage: old.usage(),
+                    mapped_at_creation: false,
+                });
+                if index == 0 {
+                    let mut encoder = self.device.create_command_encoder(&Default::default());
+                    encoder.copy_buffer_to_buffer(old, 0, &new, 0, self.permanent);
+                    self.queue.submit([encoder.finish()]);
+                }
+                self.buffers[index] = new;
+                self.group = bind(&self.device, &self.buffers).1;
+                continue;
+            }
+            // Only repeat the output copy. The graph stays live on the GPU.
+            let size = u64::from(status & 0x7fff_ffff) * 4;
+            ensure!(
+                size > self.readback.size() && size <= limit,
+                "outputs exceed WGPU storage limit"
+            );
+            (self.indirect, self.readback) = output_buffers(&self.device, size);
+            self.grid = bind(&self.device, std::slice::from_ref(&self.indirect)).1;
+            commands = &[];
+        }
+    }
+}

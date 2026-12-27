@@ -34,9 +34,10 @@ impl ImportedPlan {
 }
 
 #[doc(hidden)]
-pub struct DynamicDevice {
-    pub(crate) threads: usize,
-    pub(crate) accelerator: Option<crate::dynamic::Accelerator>,
+pub enum DynamicDevice {
+    Cpu(usize),
+    #[cfg(all(feature = "wgpu", not(target_family = "wasm")))]
+    Gpu(crate::gpu::DeviceContext),
 }
 
 pub trait Backend {
@@ -70,28 +71,6 @@ pub trait Executable: Send {
     /// Write every output in ONNX order into the supplied FP32 buffers
     /// using [Tensor::as_mut_slice].
     fn run(&mut self, input: &[f32], outputs: &mut [Tensor]) -> Result<()>;
-
-    /// Submit disjoint host slices as one logical input.
-    #[doc(hidden)]
-    fn run_into(&mut self, parts: &[&[f32]], dst: &mut Vec<f32>, len: usize) -> Result<()> {
-        dst.resize(len, 0.);
-        let mut output = Tensor {
-            shape: vec![len],
-            data: std::mem::take(dst),
-            typed: Default::default(),
-        };
-        let merged;
-        let input = match parts {
-            [one] => *one,
-            _ => {
-                merged = parts.concat();
-                &merged
-            }
-        };
-        self.run(input, std::slice::from_mut(&mut output))?;
-        *dst = output.data;
-        Ok(())
-    }
 
     /// A backend owning host-readable results can opt out of session
     /// scratch buffers. [Self::run_borrowed] must then also accept an

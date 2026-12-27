@@ -91,7 +91,7 @@ def outcomes(results, cases, assets):
                 ("control confirms low scores", "Low scores¹", "#53acce"),
                 ("reordered detections", "Reordered", "#8ea5b7"),
                 ("raw difference", "Raw diff.", "#eead36"),
-                ("decision change", "Prediction Δ", "#c55257")]
+                ("decision change", "Prediction Δ", "#c55257"), ("missing", "Gap", "#bbbfc5")]
     names = {"steelix-cpu": "Steelix CPU", "steelix-vulkan": "Steelix WGPU (Vulkan)",
              "ort-vulkan": "ORT WebGPU (Vulkan)"}
     data = {s: Counter(quality(g) for k, g in cases.items() if k[2] == s) for s in names}
@@ -115,7 +115,7 @@ def cache_rows(results):
                 lines.append((device, batch, pair))
                 continue
             empty = {
-                rt: dict(r, load_ms=r["cold_load_ms"], load_first_ms=r["cold_first_ms"],
+                rt: r if r.get("status") == "missing" else dict(r, load_ms=r["cold_load_ms"], load_first_ms=r["cold_first_ms"],
                          ram=r["cold_ram_mib"], vram=r["cold_vram_mib"], median_ms=None)
                 for rt, r in pair.items()
             }
@@ -128,7 +128,7 @@ def cache_rows(results):
 def render(results, labels, comparison, cases, assets):
     parts = tasks(results)
     names, rows = overview(parts)
-    api, _, _ = gpu_backends(rows, names)
+    api, _ = gpu_backends(rows)
     assets.mkdir(exist_ok=True)
     catalog(results, labels, assets)
     paired(rows, names, assets/"ultralytics-overview.png", throughput=True, study="Ultralytics", aggregate=True)

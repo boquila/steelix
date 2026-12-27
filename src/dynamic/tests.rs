@@ -316,6 +316,21 @@ fn nested_loops_keep_outer_values_and_return_constants_across_calls() -> Result<
 
 #[test]
 fn bounded_loop_reads_captured_values_and_honors_early_exit() -> Result<()> {
+    check_loop(Session::from_memory)
+}
+
+#[cfg(all(feature = "wgpu", not(target_family = "wasm")))]
+#[test]
+#[ignore = "requires a WGPU adapter"]
+fn bounded_loop_on_wgpu() -> Result<()> {
+    check_loop(|bytes| {
+        Session::builder()
+            .with_backend(crate::gpu::Wgpu)
+            .commit_from_memory(bytes)
+    })
+}
+
+fn check_loop(open: impl Fn(&[u8]) -> Result<Session>) -> Result<()> {
     let body = Graph {
         inputs: vec![
             value("i", 7, &[]),
@@ -358,12 +373,12 @@ fn bounded_loop_reads_captured_values_and_honors_early_exit() -> Result<()> {
             repeat,
         ],
     };
-    let mut session = Session::from_memory(&model(graph.clone()))?;
+    let mut session = open(&model(graph.clone()))?;
     // The first input stops by condition and the second by trip count.
     assert_eq!(session.infer(&[9., 2., 8., 1.])?["total"].as_slice(), [3.]);
     assert_eq!(session.infer(&[7.; 4])?["total"].as_slice(), [7.]);
     graph.nodes[3].input[1].clear();
-    let mut counted = Session::from_memory(&model(graph))?;
+    let mut counted = open(&model(graph))?;
     assert_eq!(counted.infer(&[9., 2., 8., 1.])?["total"].as_slice(), [20.]);
     Ok(())
 }
@@ -408,7 +423,7 @@ fn attention_chain_preserves_visible_intermediates() -> Result<()> {
             values: vec![],
             constants: vec![],
         };
-        let program = slots.program(attention_graph(visible), Default::default())?;
+        let program = slots.program(attention_graph(visible), Default::default(), true)?;
         assert_eq!(program.steps.len(), expected_steps);
     }
     let mut fused = Session::from_memory(&model(attention_graph(false)))?;
@@ -432,50 +447,6 @@ fn attention_chain_preserves_visible_intermediates() -> Result<()> {
     Ok(())
 }
 
-#[test]
-fn gpu_grouping_leaves_empty_projections_on_cpu() -> Result<()> {
-    for h in [0, 4] {
-        let graph = Graph {
-            inputs: vec![value("x", 1, &[2, 3])],
-            outputs: vec![value("y", 1, &[2, 2])],
-            initializers: vec![
-                real("w", &[3, h], vec![1.; 3 * h as usize]),
-                real("b", &[h], vec![0.; h as usize]),
-                real("v", &[h, 2], vec![1.; 2 * h as usize]),
-                real("c", &[2], vec![5., 7.]),
-                real("sqrt2", &[], vec![std::f32::consts::SQRT_2]),
-                real("one", &[], vec![1.]),
-                real("half", &[], vec![0.5]),
-            ],
-            nodes: vec![
-                node("Gemm", &["x", "w", "b"], &["a"]),
-                node("Div", &["a", "sqrt2"], &["d"]),
-                node("Erf", &["d"], &["e"]),
-                node("Add", &["e", "one"], &["f"]),
-                node("Mul", &["a", "f"], &["g"]),
-                node("Mul", &["g", "half"], &["hidden"]),
-                node("Gemm", &["hidden", "v", "c"], &["y"]),
-            ],
-        };
-        let mut slots = super::Slots {
-            values: vec![],
-            constants: vec![],
-        };
-        let mut program = slots.program(graph, Default::default())?;
-        super::math::group_projections(&mut program.steps, &slots);
-        if h == 0 {
-            assert_eq!(program.steps.len(), 3);
-            slots.values[program.inputs[0]] = super::Value::new(vec![2, 3], vec![1f32; 6]);
-            program.run(&mut slots.values, None)?;
-            let y = &slots.values[program.outputs[0]];
-            assert_eq!(y.floats()?, [5., 7., 5., 7.]);
-        } else {
-            assert_eq!(program.steps.len(), 1);
-        }
-    }
-    Ok(())
-}
-
 #[cfg(all(feature = "wgpu", not(target_family = "wasm")))]
 #[test]
 #[ignore = "requires a WGPU adapter"]
@@ -492,14 +463,17 @@ fn changing_projection_rows_match_cpu_on_wgpu() -> Result<()> {
         };
         let bytes = model(Graph {
             inputs: vec![value("x", 1, &[1152])],
-            outputs: vec![value("y", 1, &[-1, width as i64])],
+            outputs: vec![value("keys", 7, &[-1]), value("y", 1, &[-1, width as i64])],
             initializers: vec![
+                int("offset", 1 << 54),
                 matrix("table", 1152, depth, 3),
                 matrix("weights", depth, width, 11),
             ],
             nodes: vec![
                 cast_indices(),
-                node("Unique", &["indices"], &["rows"]),
+                node("Add", &["indices", "offset"], &["shifted"]),
+                node("Unique", &["shifted"], &["keys"]),
+                node("Sub", &["keys", "offset"], &["rows"]),
                 node("Gather", &["table", "rows"], &["selected"]),
                 node("MatMul", &["selected", "weights"], &["y"]),
             ],
@@ -508,11 +482,17 @@ fn changing_projection_rows_match_cpu_on_wgpu() -> Result<()> {
         let mut gpu = Session::builder()
             .with_backend(crate::gpu::Wgpu)
             .commit_from_memory(&bytes)?;
-        // Every shape must clear the device projection threshold.
-        for rows in [1152, 1024, 1152] {
+        for rows in [1152, 1, 1024, 1152] {
+            if rows == 1 {
+                // A failed gather must not contaminate the next dispatch.
+                assert!(cpu.infer(&[1152.; 1152]).is_err());
+                assert!(gpu.infer(&[1152.; 1152]).is_err());
+            }
             let input: Vec<_> = (0..1152).map(|i| (i % rows) as f32).collect();
             let a = cpu.infer(&input)?;
             let b = gpu.infer(&input)?;
+            assert_eq!(b["keys"].shape(), [rows]);
+            assert_eq!(b["keys"].data(), a["keys"].data());
             assert_eq!(a["y"].shape(), [rows, width]);
             assert_eq!(b["y"].shape(), a["y"].shape());
             for (&x, &y) in a["y"].as_slice().iter().zip(b["y"].as_slice()) {

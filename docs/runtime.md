@@ -83,11 +83,9 @@ Use trusted ONNX graphs with nodes in dependency order. Steelix skips full schem
 
 ### Data-dependent shapes
 
-`Unique`, `NonZero`, `ScatterElements` or bounded `Loop` without scan outputs enable runtime shapes and exact INT64 indexing. Unsupported operators can fail during inference.
+`Unique`, `NonZero`, `ScatterElements` and bounded `Loop` support changing shapes and exact INT64 indices. Use opset 13+, embedded weights, one FP32 input and FP32 or INT64 outputs. Set `with_input_shape` and omit `with_batch_size`. Read actual shapes after inference.
 
-Use opset 13+, embedded weights, one FP32 input and FP32 or INT64 outputs. Set `with_input_shape` and omit `with_batch_size`. Read `tensor.shape()` and `tensor.data()` after inference. Zero in `session.outputs()` means unresolved or empty.
-
-CPU runs the graph. Native WGPU can accelerate dense projections and attention. Browser WebGPU requires fixed intermediate shapes.
+Select CPU or native WGPU. WGPU keeps intermediates on the GPU and requires 64-bit integer and floating-point shaders plus immediate data. Unsupported operations return an error. Browser WebGPU requires fixed intermediate shapes.
 
 ## Inspect a model
 

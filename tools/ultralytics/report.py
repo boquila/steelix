@@ -71,26 +71,25 @@ def document(results, cases, hub):
                ". These timings remain in the plot.\n\n") if failures else ""
     totals = summary.score_counts(results)
 
-    def leaders(metric):
-        return totals["CPU"][metric] + totals["GPU"][metric]
+    def measured(metric):
+        counts = totals["CPU"][metric] + totals["GPU"][metric]
+        counts.pop("missing", None)
+        return counts
 
-    rates = leaders("samples_per_second")
-    total = rates.total()
-    wins = rates["steelix"]
-    headline = ("Steelix led median throughput for every model and batch on CPU and Vulkan." if wins == total
-                else f"Steelix led median throughput in {wins} of {total} CPU and Vulkan comparisons.")
+    rates = measured("samples_per_second")
+    headline = f"Steelix led {rates['steelix']}/{rates.total()} CPU and Vulkan throughput comparisons."
     startup = "Steelix compiles GPU programs while loading. This can increase load time and peak RAM."
-    if set(leaders("cold_load_ms")) == {"ort"} and set(leaders("cold_first_ms")) == {"steelix"}:
-        startup = "Steelix took longer to load but always returned the first prediction sooner."
-        ram = leaders("cold_ram_mib")
+    if set(measured("cold_load_ms")) == {"ort"} and set(measured("cold_first_ms")) == {"steelix"}:
+        startup = "Steelix loaded slower and returned the first prediction sooner."
+        ram = measured("cold_ram_mib")
         if ram["ort"] > ram.total() / 2:
             startup += " Peak RAM was usually higher."
     checks = {records.quality(g) for g in cases.values()}
-    cpu_ops = any(g["verify", 1].get("cpu_ops") for g in cases.values())
-    fallback = " Some WebGPU operations ran on CPU." if cpu_ops else ""
+    missing = totals["GPU"]["samples_per_second"]["missing"]
+    gaps = f" {missing} GPU-only comparisons unavailable." if missing else ""
     if "decision change" in checks:
         quality = "Some [predictions differed](#output-checks)."
-    elif checks - {"within tolerance", "control confirms low scores"}:
+    elif checks - {"within tolerance", "control confirms low scores", "missing"}:
         quality = "Some [raw outputs differ](#output-checks)."
     else:
         quality = "The [output checks](#output-checks) passed."
@@ -103,7 +102,7 @@ def document(results, cases, hub):
 
 **{headline}** {quality}
 
-Steelix WGPU vs ONNX Runtime WebGPU on Vulkan.{fallback}
+Steelix WGPU vs ONNX Runtime WebGPU on Vulkan.{gaps}
 
 [Empty shader cache](#all-metrics) · {startup}
 
@@ -178,7 +177,7 @@ The [adapter](../tools/ultralytics/steelix.patch) passed all {n_app} [prediction
 - Windows · {host["cpu"]} · {host["steelix_gpu"]} · 8 CPU threads · ONNX Runtime `{version}`
 - Identical FP32 graphs and inputs. Timing includes transfers to host memory. Loading, preprocessing, drawing and profiling excluded.
 - Five alternating trials in fresh processes. Ultralytics uses 3 warm-ups and 20 [photo batches](../tools/ultralytics/cases.py). The BoquilaHub sweep uses 2 warm-ups and 5 [seeded batches](../tools/benchmark_models.py), with separate detector photos.
-- Median across trials except pooled p95 and p99. Task means are geometric for rates and times, arithmetic for memory and allocations.
+- Median across trials except pooled p95 and p99. Task means are geometric for rates and times, arithmetic for memory and allocations. Averages require complete groups.
 - [Shared first](../tools/ultralytics/README.md#reproduce-both-studies). Empty uses three launches for median startup and a fourth for memory. Windows may cache model files throughout.
 - Separate 10-call memory, Rust and heap passes. Peak RAM includes startup. DXGI samples process VRAM every ~5 ms and at exit. Brief peaks can be missed.
 - Count outcomes on one runtime’s CSV rows.

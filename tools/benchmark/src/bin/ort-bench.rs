@@ -7,13 +7,13 @@ use std::{hint::black_box, time::Instant};
 use steelix_benchmark::{Case, Input, Result};
 
 // Inspect the devices assigned to the graph boundaries.
-fn gpu_name(session: &Session, allow_cpu_outputs: bool) -> Result<String> {
+fn gpu_name(session: &Session) -> Result<String> {
     use ort::{AsPointer, sys::OrtHardwareDeviceType};
     use std::{ffi::CStr, ptr};
     let api = ort::api();
     let outputs = session.outputs().len();
     let mut devices = vec![ptr::null(); outputs];
-    // SAFETY: each slice has space for all corresponding inputs or outputs. All returned pointers
+    // SAFETY: the slice has space for all outputs. All returned pointers
     // are borrowed from the live session and checked before dereferencing.
     unsafe {
         ort::Error::result_from_status((api.SessionGetEpDeviceForOutputs)(
@@ -21,17 +21,6 @@ fn gpu_name(session: &Session, allow_cpu_outputs: bool) -> Result<String> {
             devices.as_mut_ptr(),
             devices.len(),
         ))?;
-        // An explicitly hybrid graph can end in a CPU cast. Include
-        // assigned input devices too, and still require an actual GPU.
-        if allow_cpu_outputs {
-            let inputs = session.inputs().len();
-            devices.resize(outputs + inputs, ptr::null());
-            ort::Error::result_from_status((api.SessionGetEpDeviceForInputs)(
-                session.ptr(),
-                devices[outputs..].as_mut_ptr(),
-                inputs,
-            ))?;
-        }
         let mut names = Vec::new();
         for device in devices {
             if device.is_null() {
@@ -42,9 +31,6 @@ fn gpu_name(session: &Session, allow_cpu_outputs: bool) -> Result<String> {
                 return Err("missing hardware device".into());
             }
             if (api.HardwareDevice_Type)(hw) != OrtHardwareDeviceType::OrtHardwareDeviceType_GPU {
-                if allow_cpu_outputs {
-                    continue;
-                }
                 return Err("ORT output is not assigned to a GPU".into());
             }
             let metadata = (api.HardwareDevice_Metadata)(hw);
@@ -63,7 +49,7 @@ fn gpu_name(session: &Session, allow_cpu_outputs: bool) -> Result<String> {
             );
         }
         if names.is_empty() {
-            return Err("no input or output assigned to a GPU".into());
+            return Err("no output assigned to a GPU".into());
         }
         names.sort();
         names.dedup();
@@ -165,7 +151,6 @@ fn benchmark<'a, T: Copy, const N: usize>(
         Ok("d3d12") => Some(DawnBackendType::D3D12),
         _ => return Err("expected vulkan or d3d12".into()),
     };
-    let fallback = std::env::var_os("ORT_ALLOW_CPU_FALLBACK").is_some();
     let start = Instant::now();
     let env = ort::init().build()?;
     let mut builder = Session::builder(&env)?.with_intra_threads(case.threads)?;
@@ -174,10 +159,9 @@ fn benchmark<'a, T: Copy, const N: usize>(
         if let Some(api) = api {
             provider = provider.with_dawn_backend_type(api);
         }
-        builder = builder.with_execution_providers([provider.build().error_on_failure()])?;
-        if !fallback {
-            builder = builder.with_disable_cpu_fallback()?;
-        }
+        builder = builder
+            .with_execution_providers([provider.build().error_on_failure()])?
+            .with_disable_cpu_fallback()?;
     }
     if baseline {
         if case.gpu {
@@ -235,7 +219,7 @@ fn benchmark<'a, T: Copy, const N: usize>(
         eprintln!("profile={}", session.end_profiling()?);
     }
     let device = if case.gpu {
-        gpu_name(&session, fallback && api.is_some())?
+        gpu_name(&session)?
     } else {
         "CPU".to_string()
     };

@@ -108,10 +108,7 @@ pub(crate) fn pool(threads: usize) -> Result<rayon::ThreadPool> {
 
 impl Backend for Cpu {
     fn dynamic_device(&self) -> Result<crate::backend::DynamicDevice> {
-        Ok(crate::backend::DynamicDevice {
-            threads: self.threads,
-            accelerator: None,
-        })
+        Ok(crate::backend::DynamicDevice::Cpu(self.threads))
     }
 
     fn compile_imported(&self, plan: ImportedPlan) -> Result<Box<dyn Executable>> {

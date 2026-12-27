@@ -1,25 +1,21 @@
 use super::*;
-use crate::backend::{Op, Slot, Step as Command};
+use crate::backend::Op;
 
 #[derive(Default)]
 pub(super) struct Kernel {
-    cached: Option<(usize, Box<dyn Executable>)>,
-    fixed: bool,
     gather: bool,
-    feed_forward: bool,
     attention: Option<f32>,
     pub(super) gelu: bool,
     pub(super) rotary: Option<rotary::Rotation>,
 }
 
 pub(super) fn prepare(n: &mut Node, ids: &mut [usize], slots: &mut Slots) -> Result<Kernel> {
-    let mut kernel = Kernel::default();
+    let kernel = Kernel::default();
     if matches!(n.op.as_str(), "Gemm" | "MatMul") {
         ensure!(
             ids.len() == 2 || (n.op == "Gemm" && ids.len() == 3),
             "invalid matrix inputs"
         );
-        kernel.fixed = slots.constants[ids[1]];
         if n.op == "Gemm" {
             ensure!(
                 attr(n, "transA", 0) == 0
@@ -30,7 +26,10 @@ pub(super) fn prepare(n: &mut Node, ids: &mut [usize], slots: &mut Slots) -> Res
                 "unsupported Gemm attributes"
             );
             if attr(n, "transB", 0) != 0 {
-                ensure!(kernel.fixed, "expected constant transposed weights");
+                ensure!(
+                    slots.constants[ids[1]],
+                    "expected constant transposed weights"
+                );
                 let w = &slots.values[ids[1]];
                 let [cols, rows] = w.shape[..] else {
                     bail!("expected weight matrix")
@@ -58,12 +57,8 @@ impl Kernel {
         &mut self,
         node: &Node,
         x: &[&Value],
-        device: Option<&Accelerator>,
         scratch: &mut Scratch,
     ) -> Result<Value> {
-        if self.feed_forward {
-            return self.project(device.context("missing GPU")?, x, scratch);
-        }
         if self.gather {
             if x[0].shape.len() == 2 && x[1].shape.len() == 2 {
                 return gather::product(x[0], x[1], x[2], x.get(3).copied(), scratch);
@@ -78,7 +73,7 @@ impl Kernel {
             rows.shape = smallvec![rows.shape[0], size(&rows.shape[1..])?];
             let mut args = vec![&rows];
             args.extend_from_slice(&x[2..]);
-            return self.matmul(node, &args, device, scratch);
+            return self.matmul(node, &args, scratch);
         }
         if let Some(scale) = self.attention {
             let [q, kt, v] = x else {
@@ -92,7 +87,7 @@ impl Kernel {
                 || v.shape.last() == Some(&0)
             {
                 let mut kernel = Kernel::default();
-                let mut scores = kernel.matmul(node, &[q, kt], None, scratch)?;
+                let mut scores = kernel.matmul(node, &[q, kt], scratch)?;
                 let width = *scores.shape.last().context("missing softmax axis")?;
                 ensure!(width > 0, "invalid softmax axis");
                 let Data::F(data) = &mut scores.data else {
@@ -111,7 +106,7 @@ impl Kernel {
                     &mut probs,
                 );
                 let weights = Value::new(scores.shape, probs);
-                return kernel.matmul(node, &[&weights, v], None, scratch);
+                return kernel.matmul(node, &[&weights, v], scratch);
             }
             ensure!(
                 q.shape[..rank - 2] == kt.shape[..rank - 2]
@@ -131,25 +126,6 @@ impl Kernel {
             shape[rank - 1] = n;
             let len = size(&shape)?;
             let mut out = scratch.take::<f32>(len);
-            #[cfg(all(feature = "wgpu", not(target_family = "wasm")))]
-            if let Some(device) = device
-                && m == tokens
-                && (256..=1024).contains(&m)
-                && k == n
-                && (16..=32).contains(&n)
-                && groups > 0
-                && len * 3 < MAX_ELEMENTS
-            {
-                gpu_attention::run(
-                    device,
-                    &mut scratch.attention,
-                    [groups, m, k, tokens, n],
-                    scale,
-                    [q.floats()?, kt.floats()?, v.floats()?],
-                    &mut out,
-                )?;
-                return Ok(scratch.value(shape, out));
-            }
             out.resize(len, 0.);
             attention::run(
                 [groups, m, k, tokens, n],
@@ -162,111 +138,9 @@ impl Kernel {
             )?;
             return Ok(scratch.value(shape, out));
         }
-        self.matmul(node, x, device, scratch)
+        self.matmul(node, x, scratch)
     }
-    fn project(
-        &mut self,
-        device: &Accelerator,
-        x: &[&Value],
-        scratch: &mut Scratch,
-    ) -> Result<Value> {
-        use crate::backend::{Binary, Map};
-        let [a, w, b, v, c] = x else {
-            bail!("invalid projection")
-        };
-        let (&[m, k], &[r, h], &[s, n]) =
-            (a.shape.as_slice(), w.shape.as_slice(), v.shape.as_slice())
-        else {
-            bail!("expected matrices")
-        };
-        ensure!(
-            k == r && h == s && column(b, h) && column(c, n) && k > 0 && n > 0 && h > 0,
-            "invalid projection weights"
-        );
-        let shape = Shape::from_slice(&[m, n]);
-        let len = size(&shape)?;
-        if len == 0 {
-            return Ok(Value::new(shape, Vec::<f32>::new()));
-        }
-        if self.cached.as_ref().is_none_or(|(rows, _)| *rows != m) {
-            let hidden = size(&[m, h])?;
-            let buffer = |size| Slot {
-                size,
-                initial: None,
-            };
-            let weight = |v: &Value| -> Result<_> {
-                Ok(Slot {
-                    size: v.len(),
-                    initial: Some(v.floats()?.to_vec()),
-                })
-            };
-            let runner = (device.compile)(Plan {
-                slots: vec![
-                    buffer(a.len()),
-                    weight(w)?,
-                    weight(b)?,
-                    weight(v)?,
-                    buffer(hidden),
-                    buffer(hidden),
-                    buffer(hidden),
-                    buffer(len),
-                ],
-                steps: vec![
-                    Command {
-                        op: Op::MatMul { m, k, n: h },
-                        src: vec![0, 1],
-                        dst: 4,
-                        len: hidden,
-                    },
-                    Command {
-                        op: Op::Binary {
-                            kind: Binary::Add,
-                            shape: vec![m, h],
-                            a: vec![h, 1],
-                            b: vec![0, 1],
-                        },
-                        src: vec![4, 2],
-                        dst: 5,
-                        len: hidden,
-                    },
-                    Command {
-                        op: Op::Map(Map::ErfGelu),
-                        src: vec![5],
-                        dst: 6,
-                        len: hidden,
-                    },
-                    Command {
-                        op: Op::MatMul { m, k: h, n },
-                        src: vec![6, 3],
-                        dst: 7,
-                        len,
-                    },
-                ],
-                input: 0,
-                outputs: vec![7],
-                input_shape: a.shape.to_vec(),
-                output_shapes: vec![shape.to_vec()],
-            })?;
-            self.cached = Some((m, runner));
-        }
-        let runner = &mut self.cached.as_mut().unwrap().1;
-        let mut result = scratch.take(len);
-        runner.run_into(&[a.floats()?], &mut result, len)?;
-        let bias = c.floats()?;
-        for row in result.chunks_exact_mut(n) {
-            for (v, b) in row.iter_mut().zip(bias) {
-                *v += b;
-            }
-        }
-        Ok(scratch.value(shape, result))
-    }
-    fn matmul(
-        &mut self,
-        node: &Node,
-        x: &[&Value],
-        device: Option<&Accelerator>,
-        scratch: &mut Scratch,
-    ) -> Result<Value> {
+    fn matmul(&mut self, node: &Node, x: &[&Value], scratch: &mut Scratch) -> Result<Value> {
         let (a, b) = (x[0], x[1]);
         let (u, v) = (a.floats()?, b.floats()?);
         ensure!(
@@ -296,54 +170,13 @@ impl Kernel {
         } else {
             size(&a.shape[..ar - 1])?
         };
-        let mut out;
+        let mut out = scratch.buffer(len);
         if len > 0 && k > 0 {
-            let op = Op::MatMul { m, k, n };
-            if let Some(device) = device
-                && self.fixed
-                && br == 2
-                && k >= 128
-                && n >= 128
-                && len.saturating_mul(k) >= 64_000_000
-            {
-                if self.cached.as_ref().is_none_or(|(rows, _)| *rows != m) {
-                    let runner = (device.compile)(Plan {
-                        slots: vec![
-                            Slot {
-                                size: u.len(),
-                                initial: None,
-                            },
-                            Slot {
-                                size: v.len(),
-                                initial: Some(v.to_vec()),
-                            },
-                            Slot {
-                                size: len,
-                                initial: None,
-                            },
-                        ],
-                        steps: vec![Command {
-                            op,
-                            src: vec![0, 1],
-                            dst: 2,
-                            len,
-                        }],
-                        input: 0,
-                        outputs: vec![2],
-                        input_shape: a.shape.to_vec(),
-                        output_shapes: vec![shape.to_vec()],
-                    })?;
-                    self.cached = Some((m, runner));
-                }
-                let runner = &mut self.cached.as_mut().unwrap().1;
-                out = scratch.take(len);
-                runner.run_into(&[u], &mut out, len)?;
-            } else {
-                out = scratch.buffer(len);
-                crate::cpu::execute(&op, |i| if i == 0 { u } else { v }, &mut out);
-            }
-        } else {
-            out = scratch.buffer(len);
+            crate::cpu::execute(
+                &Op::MatMul { m, k, n },
+                |i| if i == 0 { u } else { v },
+                &mut out,
+            );
         }
         if let Some(bias) = x.get(2) {
             ensure!(column(bias, n), "expected Gemm column bias");
@@ -453,42 +286,6 @@ pub(super) fn fuse(steps: &mut Vec<Step>, uses: &HashMap<usize, usize>, slots: &
             steps.drain(i..i + 3);
             steps[i].inputs = inputs;
             steps[i].kernel.attention = Some(factor);
-        }
-        i += 1;
-    }
-}
-
-// Keep the expanded hidden layer on the device. Only combine private
-// intermediates whose entire live range is inside this sequence.
-pub(super) fn group_projections(steps: &mut Vec<Step>, slots: &Slots) {
-    let mut i = 0;
-    while i + 3 <= steps.len() {
-        let [a, gelu, b] = &steps[i..i + 3] else {
-            unreachable!()
-        };
-        if gelu.kernel.gelu
-            && [a, b].iter().all(|s| {
-                s.node.op == "Gemm"
-                    && !s.kernel.gather
-                    && s.inputs.len() == 3
-                    && s.outputs.len() == 1
-                    && s.inputs[1..].iter().all(|&id| slots.constants[id])
-                    // A zero-width product still produces its bias. Leave
-                    // empty weights to the ordinary Gemm implementation.
-                    && slots.values[s.inputs[1]].len() > 0
-            })
-            && gelu.inputs == a.outputs
-            && gelu.outputs == [b.inputs[0]]
-            && gelu.release.contains(&a.outputs[0])
-            && b.release.contains(&gelu.outputs[0])
-        {
-            let mut inputs = a.inputs.clone();
-            inputs.extend_from_slice(&b.inputs[1..]);
-            let release = a.release.clone();
-            steps.drain(i..i + 2);
-            steps[i].inputs = inputs;
-            steps[i].release.extend(release);
-            steps[i].kernel.feed_forward = true;
         }
         i += 1;
     }

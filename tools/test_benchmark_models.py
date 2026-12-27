@@ -11,13 +11,14 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 import benchmark_models as bench
+import benchmark_performance as suite
 import numpy as np
 
 CPU_SHAPE = "Attempting to broadcast an axis by a dimension other than 1. 64 by 128"
 GPU_SHAPE = (
     "left operand cannot broadcast on dim 3 LeftShape: {2,64}, RightShape: {1,128}"
 )
-PROVIDER = "Some nodes require fallback to CPU"
+PROVIDER = "This session contains graph nodes assigned to CPU, but fallback to CPU EP has been explicitly disabled by the user."
 ORT_BUILD = "ORT Build Info: git-branch=rel-1.31.0"
 
 
@@ -77,7 +78,6 @@ class MeasureTests(unittest.TestCase):
                 self.assertEqual(calls, [{}] + [{"ORT_SEQUENTIAL": "1"}] * 5)
                 self.assertEqual(self.info["native_error"], message)
                 self.assertEqual(self.info["execution_batch"], 1)
-                self.assertFalse(self.info["cpu_fallback_allowed"])
                 self.assertEqual(len(self.info["trials"]), 5)
 
     def test_unrelated_errors_never_retry(self):
@@ -109,28 +109,33 @@ class MeasureTests(unittest.TestCase):
         self.assertEqual(self.info["execution_batch"], 1)
         self.assertNotIn("native_error", self.info)
 
-    def test_cpu_fallback_sticks_across_all_five_trials(self):
-        calls = self.simulate(failure(PROVIDER), *[success()] * 5, repeats=5)
-        self.assertEqual(calls, [{}] + [{"ORT_ALLOW_CPU_FALLBACK": "1"}] * 5)
-        self.assertTrue(self.info["cpu_fallback_allowed"])
-        self.assertEqual(self.info["execution_batch"], 2)
-        self.assertEqual(len(self.info["trials"]), 5)
+    def test_gpu_requires_full_device_support(self):
+        self.assertEqual(self.simulate(failure(PROVIDER)), [{}])
+        self.assertEqual(self.info["error"], "GPU-only unsupported")
+        self.assertNotIn("trials", self.info)
+        self.assertFalse(bench.failed(self.info))
 
-    def test_provider_and_shape_retries_compose(self):
-        calls = self.simulate(failure(PROVIDER), failure(GPU_SHAPE), success())
-        self.assertEqual(
-            calls[-1], {"ORT_ALLOW_CPU_FALLBACK": "1", "ORT_SEQUENTIAL": "1"}
-        )
-        self.assertEqual(self.info["execution_batch"], 1)
-        self.assertEqual(self.info["native_error"], GPU_SHAPE)
-        self.assertTrue(self.info["cpu_fallback_allowed"])
+    def test_only_unsupported_gpu_checks_skip_measurements(self):
+        cache = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        for binary, backend, check, message, error in (
+            ("ort-timing", "wgpu", True, PROVIDER, suite.UnsupportedGpu),
+            ("ort-timing", "wgpu", False, PROVIDER, RuntimeError),
+            ("ort-timing", "wgpu", True, "device lost", RuntimeError),
+            ("steelix-timing", "wgpu", True, PROVIDER, RuntimeError),
+            ("ort-timing", "cpu", True, PROVIDER, RuntimeError),
+        ):
+            with patch.object(suite.subprocess, "run", return_value=failure(message)) as run:
+                with self.assertRaises(RuntimeError) as raised:
+                    suite.launch("test", Path(binary), 1, backend, "timing", 1, check, cache=cache)
+                self.assertIs(type(raised.exception), error)
+                run.assert_called_once()
 
-    def test_cannot_mix_devices_or_fallback_policies(self):
+    def test_cannot_mix_devices_or_builds(self):
         self.simulate(success())
         with self.assertRaisesRegex(ValueError, "device"):
             self.simulate(success(device="Different adapter"))
-        with self.assertRaisesRegex(ValueError, "cpu_fallback_allowed"):
-            self.simulate(failure(PROVIDER), success())
+        with self.assertRaises(RuntimeError):
+            self.simulate(failure(PROVIDER))
         with self.assertRaisesRegex(ValueError, "ORT build"):
             self.simulate(success(ORT_BUILD + " different"))
         self.assertEqual(len(self.info["trials"]), 1)
@@ -282,14 +287,12 @@ class RunTests(unittest.TestCase):
                 os.environ,
                 SAVE_OUTPUTS="1",
                 ORT_SEQUENTIAL="1",
-                ORT_ALLOW_CPU_FALLBACK="1",
             )
         )
         self.calls = []
 
         def launch(cmd, *, env, **kwargs):
             runtime = cmd[0].name.split("-")[0]
-            self.assertNotIn("ORT_ALLOW_CPU_FALLBACK", env)
             self.assertNotIn("ORT_SEQUENTIAL", env)
             self.calls.append((runtime, env.get("SAVE_OUTPUTS")))
             if env.get("SAVE_OUTPUTS"):

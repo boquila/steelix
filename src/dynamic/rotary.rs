@@ -123,7 +123,6 @@ impl Rotation {
                 node,
                 &[&values[a], &values[b]],
                 &mut math::Kernel::default(),
-                None,
                 scratch,
             )?;
             values.extend(y);

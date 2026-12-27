@@ -10,6 +10,7 @@ import latency_plot
 import performance_gate
 from benchmark_io import valid_timing, write_csv
 from study import SPECIESNET
+from webgpu_trace import unavailable
 
 RUNTIMES = {"steelix": "Steelix", "ort": "ONNX Runtime"}
 DEVICES = {"cpu": "CPU", "wgpu": "GPU"}
@@ -64,6 +65,21 @@ def percentile(values, p):
     return sorted(values)[ceil(len(values) * p / 100) - 1]
 
 
+def missing_gpu(model, row):
+    if row["backend"] != "wgpu":
+        return False
+    # External token tables are gathered on the host before inference.
+    if row["runtime"] == "steelix":
+        return unavailable(row) or "tokens_per_passage" in model["inputs"][str(row["batch"])]
+    if "mode" in row:
+        # Placement is traced once per route, outside the measured passes.
+        route = model["windows_webgpu"] if row.get("webgpu_api") == "d3d12" else model
+        check, = (c for c in route["checks"] if c["backend"] == "wgpu"
+                  and c["runtime"] == "ort" and c["batch"] == row["batch"])
+        return unavailable(row, check)
+    return unavailable(row)
+
+
 def trial_row(record):
     if not valid_timing(record):
         raise ValueError("Invalid benchmark timings")
@@ -73,8 +89,7 @@ def trial_row(record):
     row = {
         "model": r["model"],
         "device": DEVICES[r["backend"]],
-        "backend": backend_name(r["runtime"], r["backend"], r["device"])
-        + (" + CPU" if r["cpu_fallback_allowed"] else ""),
+        "backend": backend_name(r["runtime"], r["backend"], r["device"]),
         "batch": r["batch"],
         "runtime": r["runtime"],
         "measurement": r["mode"],
@@ -158,9 +173,9 @@ def summarize(data, rows):
     groups = []
     m = data["methodology"]
     trials = data["trials"]
-    if len(trials) != len(rows) or len(rows) != len(DEVICES) * len(RUNTIMES) * len(
-        m["batch_sizes"]
-    ) * (m["repeats"] + 2):
+    expected = len(DEVICES) * len(RUNTIMES) * len(m["batch_sizes"])
+    expected -= sum("error" in check for check in data["checks"])
+    if len(trials) != len(rows) or len(rows) != expected * (m["repeats"] + 2):
         raise ValueError("Unexpected number of benchmark trials")
     windows = data.get("windows_webgpu")
     if windows is not None:
@@ -191,11 +206,12 @@ def summarize(data, rows):
                 raise ValueError("Missing or invalid Windows heap build")
         if trial["model"] != data["model"] or trial["device"] != device:
             raise ValueError("Trial model or device changed")
-        if trial["cpu_fallback_allowed"] and (trial["runtime"], backend) != (
-            "ort",
-            "wgpu",
-        ):
-            raise ValueError("Invalid fallback label")
+    missing = {
+        (c["batch"], rt if c["runtime"] == "ort" else "steelix")
+        for group, rt in ((data, "ort"), (windows or {}, "windows"))
+        for c in group.get("checks", [])
+        if missing_gpu(data, c)
+    }
     for device_name in DEVICES.values():
         for batch in m["batch_sizes"]:
             pair = {}
@@ -203,6 +219,11 @@ def summarize(data, rows):
             if device_name == "GPU" and windows:
                 series.append("windows")
             for runtime in series:
+                if device_name == "GPU" and (batch, runtime) in missing:
+                    label = backend_name(runtime, "wgpu", data["host"]["steelix_gpu"])
+                    pair[runtime] = dict(backend="WebGPU" if runtime == "windows" else label,
+                                         alloc={}, status="missing")
+                    continue
                 selected = [
                     r for r in rows
                     if r["device"] == device_name and r["batch"] == batch
@@ -265,9 +286,9 @@ def chart(
         zeros = []
     columns = [c for c in columns if c not in zeros]
     count = sum(len(groups) for _, groups in results)
-    api, baseline, fallback = latency_plot.gpu_backends(results, models)
+    api, baseline = latency_plot.gpu_backends(results)
     keys = latency_plot.bar_keys(api, baseline, windows)
-    bottom = 1.03 if fallback else 0.83
+    bottom = 0.83
     height = 1.99 + bottom + count * (0.14 + 0.2 * len(runtimes))
     fig, grid = plt.subplots(1, len(columns), figsize=(14.8, height), squeeze=False)
     axes = grid[0]
@@ -378,8 +399,7 @@ def chart(
         0.10 / height,
         "B = batch size"
         + ("    ·    D3D12 = Direct3D 12 (Windows package)" if windows else "")
-        + "".join(f"    ·    0 {label.lower()} in every case" for _, label, _ in zeros)
-        + (f"\n{fallback}" if fallback else ""),
+        + "".join(f"    ·    0 {label.lower()} in every case" for _, label, _ in zeros),
         size=10.5,
         color=muted,
         va="bottom",
@@ -393,10 +413,11 @@ def accuracy_rows(results):
     for data, groups in results:
         checks = {
             (DEVICES[c["backend"]], c["batch"], c["runtime"]): c["outputs"]
-            for c in data["checks"]
+            for c in data["checks"] if "outputs" in c
         }
         for check in data.get("windows_webgpu", {}).get("checks", []):
-            checks["GPU", check["batch"], "windows"] = check["outputs"]
+            if "outputs" in check:
+                checks["GPU", check["batch"], "windows"] = check["outputs"]
         parts = [(None, MODELS[data["model"]][0])]
         if data["model"] == "embeddinggemma-300m":
             parts = [
@@ -408,6 +429,9 @@ def accuracy_rows(results):
             for device, batch, pair in groups:
                 errors = {}
                 for runtime, metrics in pair.items():
+                    if metrics.get("status") == "missing":
+                        errors[runtime] = metrics
+                        continue
                     outputs = [
                         o
                         for o in checks[device, batch, runtime]
@@ -517,7 +541,7 @@ def document(results):
         elif set(methods.values()) == {"file_sha256"}:
             export_check = " All file hashes matched."
     host, rev, m = data["host"], data["revision"], data["methodology"]
-    api, baseline, fallback = latency_plot.gpu_backends(results, MODELS)
+    api, baseline = latency_plot.gpu_backends(results)
     vulkan = host.get("ort_webgpu") == "Vulkan"
     replay = (
         " · command replay"
@@ -528,7 +552,8 @@ def document(results):
     windows = latency_plot.has_windows(results)
 
     def checks(item):
-        return item["checks"] + item.get("windows_webgpu", {}).get("checks", [])
+        return [c for c in item["checks"] + item.get("windows_webgpu", {}).get("checks", [])
+                if not missing_gpu(item, c)]
 
     checked = [c["outputs"] for item, _ in results for c in checks(item)]
     passed = sum(
@@ -548,10 +573,13 @@ def document(results):
         note = f" Some EmbeddingGemma token values exceeded tolerance in {who}."
         if all(not c["outputs"][1]["outside_tolerance"] for c in text):
             note += " Every sentence embedding passed."
-    comparisons = [pair for _, groups in results for _, _, pair in groups]
+    pairs = [p for _, groups in results for _, _, p in groups]
+    comparisons = [p for p in pairs if "samples_per_second" in p["steelix"]
+                   and latency_plot.best_ort_rate(p)]
+    missing = len(pairs) - len(comparisons)
     coverage = sum(
         "asan_requests_per_call" in p["alloc"]
-        for pair in comparisons
+        for pair in pairs
         for p in pair.values()
     )
     heap_note = (
@@ -564,7 +592,7 @@ def document(results):
         pair["steelix"]["samples_per_second"] > latency_plot.best_ort_rate(pair)
         for pair in comparisons
     )
-    gains = performance_gate.batch_gains(results, MODELS)
+    gains = {k: v for k, v in performance_gate.batch_gains(results, MODELS).items() if v != "missing"}
     ort_gains = sum(value == "ort" for value in gains.values())
     scaling = (
         f" ONNX Runtime gained more from batching in {ort_gains}/{len(gains)} comparisons."
@@ -591,15 +619,7 @@ def document(results):
         "Steelix WGPU/Vulkan vs the faster ONNX Runtime WebGPU median (Vulkan or Direct3D 12) per case."
         if windows else f"Steelix {api} vs ONNX Runtime {baseline}."
     )
-    splits = ""
-    if windows:
-        dino = next(item for item, _ in results if item["model"] == "dinov3-vits16")
-        gpu = [c for c in checks(dino) if c["runtime"] == "ort" and c["backend"] == "wgpu"]
-        if gpu and all(c.get("cpu_ops", {}).get("SplitToSequence") for c in gpu):
-            splits = (
-                " Both WebGPU paths use CPU for `SplitToSequence`. "
-                "Steelix [splits at import](../src/import/ops.rs)."
-            )
+    gaps = f" {missing} GPU-only comparisons unavailable." if missing else ""
     reproduce = (
         "[Run the benchmark](../tools/ultralytics/README.md#match-the-graphics-api) · "
         "[Redraw](../tools/ultralytics/README.md#redraw-without-inference)"
@@ -610,7 +630,7 @@ def document(results):
 **Steelix led {wins}/{len(comparisons)} median throughput comparisons.**{scaling}
 
 - CPU · {m["threads"]} inference threads each.
-- GPU · {graphics}{(" " + fallback) if fallback else ""}
+- GPU · {graphics}{gaps}
 - {accuracy}{note} Short [passages](../tools/passages.json) used about 50% padding. Longer text may scale differently.
 
 ![Inputs per second and gain](assets/performance-overview.png)
@@ -666,11 +686,11 @@ def document(results):
 | --- | --- |
 | System | {host["cpu"]} · {host["platform"]}. {cpu_setup(host)} |
 | Steelix [`{rev[:7]}`](https://github.com/boquila/steelix/commit/{rev}) | {host["steelix_gpu"]}{replay}. Shapes fixed at load. |
-| ONNX Runtime `{version}` | {host["ort_gpu"]}. Original dynamic shapes except YOLO. |
+| ONNX Runtime `{version}` | {host.get("ort_gpu", "GPU unavailable")}. Original dynamic shapes except YOLO. |
 | Same graphs and inputs | FP32 images and audio. INT64 `input_ids` and `attention_mask`. |
 | YOLO26n-seg | Unranked detections and mask prototypes. Adjusted reshape and resize constants at batches 4 and 8.{export_check} |
 | SpeciesNet | All 2,498 scores and top class. |
-| DINOv3 | ImageNet normalization, 384 values.{splits} |
+| DINOv3 | ImageNet normalization, 384 values. |
 | EmbeddingGemma | 128 tokens per passage. Steelix reuses repeated rows. |
 | Reference | ONNX Runtime {data["reference"]} CPU per image or clip. Text checked jointly because padding counts span passages. |
 | Checks | Absolute error ≤ `0.0001 × (1 + abs(reference))`. Tokens (including padding) use this limit on root mean square over 768 values and require cosine similarity ≥ 0.9999999. |
@@ -712,8 +732,8 @@ def publish(data, docs):
         trials = [trial_row(t) for t in model["trials"]]
         groups = summarize(model, trials)
         results.append((model, groups))
-        rows.extend(trials)
-        rows.extend(trial_row(t) for t in model.get("windows_webgpu", {}).get("trials", []))
+        rows.extend(trial_row(t) for group in (model, model.get("windows_webgpu", {}))
+                    for t in group.get("trials", []) if not missing_gpu(model, t))
     plots(results, assets)
     performance_gate.chart(results, MODELS, assets / "performance-by-metric.png")
     overview(results, assets / "performance-overview.png")

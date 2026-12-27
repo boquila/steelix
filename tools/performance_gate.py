@@ -94,8 +94,6 @@ def validate_inputs(model, inputs, *, batches=(1, 4, 8)):
 
 def validate_protocol(data):
     """Only the official comparison needs these settings. Rendering stays portable."""
-    from study import GEMMA
-
     settings = data.get("methodology", {})
     if settings.get("batch_sizes") != [1, 4, 8]:
         raise ValueError("Missing benchmark batch")
@@ -113,21 +111,15 @@ def validate_protocol(data):
         or data["host"].get("threads") != 8
     ):
         raise ValueError("Changed benchmark methodology")
-    # Older, byte-identical records did not repeat the policy in checks.
-    windows = data.get("windows_webgpu", {})
-    checks = [
-        row
-        for row in data["checks"] + windows.get("checks", [])
-        if "graph_validation" in data or "cpu_fallback_allowed" in row
-    ]
-    for row in data["trials"] + windows.get("trials", []) + checks:
-        fallback = (
-            data["model"] in ("dinov3-vits16", GEMMA)
-            and row["runtime"] == "ort"
-            and row["backend"] == "wgpu"
-        )
-        if row.get("cpu_fallback_allowed") is not fallback:
-            raise ValueError("Changed benchmark provider policy")
+    # Archived checks and repeats must describe the same provider.
+    for series in (data, data.get("windows_webgpu", {})):
+        policies = {}
+        for row in series.get("trials", []) + series.get("checks", []):
+            route = row["runtime"], row["backend"], row["batch"]
+            flag = row.get("cpu_fallback_allowed", False)
+            if (type(flag) is not bool or flag and route[:2] != ("ort", "wgpu")
+                    or policies.setdefault(route, flag) != flag):
+                raise ValueError("Changed benchmark provider policy")
 
 
 def validate_series(suite, *, final=False):
@@ -158,13 +150,17 @@ def validate_webgpu(data):
         raise ValueError("Packaged WebGPU series contains another backend")
     for record, api in [(data, "vulkan"), (win, "d3d12")]:
         trials = [r for r in record["trials"] if gpu(r)]
-        if len(trials) != 15 or any(t.get("webgpu_api") != api for t in trials):
+        counts = Counter(t["batch"] for t in trials)
+        if counts.keys() - {1, 4, 8} or any(t.get("webgpu_api") != api for t in trials):
             raise ValueError(f"Incomplete or mixed WebGPU trials for {api}")
         for row in record["checks"]:
             if gpu(row):
                 if row.get("webgpu_api") != api:
                     raise ValueError(f"Mislabeled WebGPU check for {api}")
-                webgpu_trace.validate(row, (data["model"], row["batch"], api))
+                if counts[row["batch"]] != (0 if "error" in row else 5):
+                    raise ValueError(f"Incomplete or mixed WebGPU trials for {api}")
+                if not webgpu_trace.unavailable(row):
+                    webgpu_trace.validate(row, (data["model"], row["batch"], api))
 
 
 def valid_outputs(model, batch, outputs):
@@ -212,6 +208,12 @@ def valid_outputs(model, batch, outputs):
 
 def valid_checks(data):
     """Require one checked result for every batch, backend and runtime."""
+    def checked(c):
+        if "error" in c:
+            return (c["error"] == webgpu_trace.UNSUPPORTED
+                    and (c["backend"], c["runtime"]) == ("wgpu", "ort"))
+        return valid_outputs(data["model"], c["batch"], c.get("outputs"))
+
     expected = {
         (batch, device, rt)
         for batch in (1, 4, 8)
@@ -222,12 +224,12 @@ def valid_checks(data):
     if "windows_webgpu" in data:
         stock = data["windows_webgpu"]["checks"]
         if (len(stock) != 3 or {c["batch"] for c in stock} != {1, 4, 8}
-                or not all(valid_outputs(data["model"], c["batch"], c["outputs"]) for c in stock)):
+                or not all(map(checked, stock))):
             return False
     return len(checks) == len(expected) and expected == {
         (c["batch"], c["backend"], c["runtime"])
         for c in checks
-        if valid_outputs(data["model"], c["batch"], c["outputs"])
+        if checked(c)
     }
 
 
@@ -289,11 +291,11 @@ def chart(results, models, path):
     gains = batch_gains(results, models)
     columns = list(METRICS.items())
     columns.insert(1, ("batch_gain", "Scaling ↑"))
-    api, baseline, fallback = latency_plot.gpu_backends(results, models)
+    api, baseline = latency_plot.gpu_backends(results)
     fig, ax = plt.subplots(figsize=(18, 2.35 + 0.38 * len(rows)))
     left = -6
     ax.set_xlim(left - 0.1, len(columns))
-    ax.set_ylim(len(rows) + (1.7 if fallback else 0.95), -4)
+    ax.set_ylim(len(rows) + 0.95, -4)
     ax.axis("off")
 
     def label(x, y, t, left=False, size=9, bold=False):
@@ -358,8 +360,6 @@ def chart(results, models, path):
         True,
         10,
     )
-    if fallback:
-        label(left, len(rows) + 1.3, fallback, True, 10)
     fig.savefig(path, dpi=150, bbox_inches="tight", pad_inches=0.12)
     plt.close(fig)
 
@@ -390,6 +390,8 @@ def audit(suite, hub, urls):
         ):
             raise ValueError("Host or runtime changed between comparisons")
         for rt in ("ort", "steelix"):
+            if rt + "_gpu" not in host:
+                continue
             if any(
                 adapter_id(rt, row[f"{rt}-wgpu-{b}"].get("device", host[rt + "_gpu"]))
                 != adapter_id(rt, host[rt + "_gpu"])
@@ -456,7 +458,7 @@ def audit(suite, hub, urls):
                 device = "cpu" if kind == "CPU" else "wgpu"
                 graphics = "D3D12" if kind == "D3D12" else first["host"].get("ort_webgpu")
                 gpu = f"{current_api} vs WebGPU" + (f"/{graphics}" if graphics else "")
-                provider = "CPU" if device == "cpu" else gpu + (" + CPU" if case.hybrid else "")
+                provider = "CPU" if device == "cpu" else gpu
                 status = outcome(*rates, higher=True)
                 if status != "steelix":
                     calls = sequential_label(
@@ -480,7 +482,6 @@ def audit(suite, hub, urls):
                     "CPU"
                     if device == "cpu"
                     else f"{wgpu_api(row, batch)} vs WebGPU"
-                    + (" + CPU" if baseline.get("cpu_fallback_allowed") else "")
                 )
                 case = f"{name} {provider} batch {batch}"
                 if batch > 1:
@@ -520,7 +521,7 @@ if __name__ == "__main__":
         clouds, _ = point_cloud_report.collect(json.loads(point_cloud_report.DATA.read_bytes()))
         findings.extend(point_cloud_report.audit(clouds))
     else:
-        findings.append(("BoquilaHub point clouds", "paired measurements", "missing"))
+        findings.append(("BoquilaHub", "paired measurements", "missing"))
     failures = []
     for case, key, status in findings:
         print(case, key, status, sep="\t")

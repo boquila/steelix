@@ -132,7 +132,6 @@ def run_route(data, row, runners, mode, count, warmup, reference):
             warmup=warmup,
             webgpu=api,
             profile=verify and bool(api),
-            allow_cpu=True,
             asan=runners["msvc", "asan"] if heap else None,
         )
         validate_device(data, runtime, backend, info, version)
@@ -140,10 +139,7 @@ def run_route(data, row, runners, mode, count, warmup, reference):
 
     info = run("allocations" if mode == "allocations" else "timing")
     if verify:
-        row.update(
-            device=info["device"],
-            cpu_fallback_allowed=info["cpu_fallback_allowed"],
-        )
+        row["device"] = info["device"]
         if api:
             trace = Path(info["profile"])
             row.update(webgpu_trace.summarize(json.loads(trace.read_bytes())))
@@ -210,14 +206,10 @@ def measure(data, args, binaries, windows):
                     reference = run_route(
                         data, row, runners, mode, count, args.warmup, reference
                     )
-                except (ValueError, RuntimeError, OSError) as exc:
-                    if verify and backend == "cpu" and runtime == "ort":
-                        raise
-                    # Preserve diagnostics locally. Native stderr may include host paths.
-                    print(str(exc)[-500:], flush=True)
-                    row["error"] = f"{mode} failed"
-                    if verify:
-                        failed.add((runtime, api))
+                except native.UnsupportedGpu as exc:
+                    print(exc, flush=True)
+                    row["error"] = str(exc)
+                    failed.add((runtime, api))
                 dest["checks" if verify else "trials"].append(row)
 
 
@@ -234,9 +226,14 @@ def complete(data):
         series.append((data["windows_webgpu"], [("wgpu", "ort")]))
     for record, routes in series:
         checks, trials = record["checks"], record["trials"]
-        if any("error" in row for row in checks + trials):
-            return False
         if Counter((c["backend"], c["runtime"]) for c in checks) != Counter(routes):
+            return False
+        for c in checks:
+            if "error" in c:
+                if c["error"] != webgpu_trace.UNSUPPORTED or (c["backend"], c["runtime"]) != ("wgpu", "ort"):
+                    return False
+                routes.remove(("wgpu", "ort"))
+        if any("error" in t for t in trials):
             return False
         actual = Counter(
             (t["backend"], t["runtime"], t["mode"], t["trial"]) for t in trials

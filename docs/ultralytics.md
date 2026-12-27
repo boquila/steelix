@@ -1,10 +1,10 @@
 # Ultralytics · Switching ONNX runtimes
 
-**Steelix led median throughput for every model and batch on CPU and Vulkan.** Some [predictions differed](#output-checks).
+**Steelix led 510/510 CPU and Vulkan throughput comparisons.** Some [predictions differed](#output-checks).
 
-Steelix WGPU vs ONNX Runtime WebGPU on Vulkan. Some WebGPU operations ran on CPU.
+Steelix WGPU vs ONNX Runtime WebGPU on Vulkan. 150 GPU-only comparisons unavailable.
 
-[Empty shader cache](#all-metrics) · Steelix took longer to load but always returned the first prediction sooner. Peak RAM was usually higher.
+[Empty shader cache](#all-metrics) · Steelix loaded slower and returned the first prediction sooner. Peak RAM was usually higher.
 
 [All 110 models](assets/ultralytics-all.svg?raw=1) · [By task](#find-a-model) · [CSV](ultralytics.csv) · [Raw trials](ultralytics.json.gz) · [Reproduce](../tools/ultralytics/README.md)
 
@@ -86,7 +86,7 @@ The [adapter](../tools/ultralytics/steelix.patch) passed all 552 [prediction che
 - Windows · AMD Ryzen 9 9950X3D 16-Core Processor · NVIDIA GeForce RTX 5080 (Vulkan HAL) · 8 CPU threads · ONNX Runtime `rel-1.31.0`
 - Identical FP32 graphs and inputs. Timing includes transfers to host memory. Loading, preprocessing, drawing and profiling excluded.
 - Five alternating trials in fresh processes. Ultralytics uses 3 warm-ups and 20 [photo batches](../tools/ultralytics/cases.py). The BoquilaHub sweep uses 2 warm-ups and 5 [seeded batches](../tools/benchmark_models.py), with separate detector photos.
-- Median across trials except pooled p95 and p99. Task means are geometric for rates and times, arithmetic for memory and allocations.
+- Median across trials except pooled p95 and p99. Task means are geometric for rates and times, arithmetic for memory and allocations. Averages require complete groups.
 - [Shared first](../tools/ultralytics/README.md#reproduce-both-studies). Empty uses three launches for median startup and a fourth for memory. Windows may cache model files throughout.
 - Separate 10-call memory, Rust and heap passes. Peak RAM includes startup. DXGI samples process VRAM every ~5 ms and at exit. Brief peaks can be missed.
 - Count outcomes on one runtime’s CSV rows.

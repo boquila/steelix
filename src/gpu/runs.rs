@@ -45,7 +45,7 @@ pub(super) fn schedule(p: &Plan) -> Option<Schedule> {
     {
         return None;
     }
-    let bias = *p.steps[first].src.get(3)?;
+    let bias = p.steps[first].src[3];
     let rotary = p.steps[..first]
         .iter()
         .rposition(|s| matches!(s.op, Op::RotaryEmbedding { .. }))?;

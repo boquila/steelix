@@ -1,9 +1,9 @@
 # Switching from ONNX Runtime to Steelix
 
-**Steelix led 30/30 median throughput comparisons.** ONNX Runtime gained more from batching in 18/30 comparisons.
+**Steelix led 24/24 median throughput comparisons.** ONNX Runtime gained more from batching in 10/22 comparisons.
 
 - CPU · 8 inference threads each.
-- GPU · Steelix WGPU/Vulkan vs the faster ONNX Runtime WebGPU median (Vulkan or Direct3D 12) per case. ONNX Runtime allows WebGPU (Vulkan and D3D12) + CPU for DINOv3 ViT-S/16, EmbeddingGemma 300M. Steelix reads token embeddings on CPU.
+- GPU · Steelix WGPU/Vulkan vs the faster ONNX Runtime WebGPU median (Vulkan or Direct3D 12) per case. 6 GPU-only comparisons unavailable.
 - All image, audio and sentence values passed. Some EmbeddingGemma token values exceeded tolerance in both runtimes. Every token vector passed the error and similarity checks. Short [passages](../tools/passages.json) used about 50% padding. Longer text may scale differently.
 
 ![Inputs per second and gain](assets/performance-overview.png)
@@ -46,7 +46,7 @@ AddressSanitizer (ASan) and Rust allocation counts overlap. Zero means none obse
 </details>
 
 <details>
-<summary>Accuracy · 60/75 checks matched every value</summary>
+<summary>Accuracy · 54/60 checks matched every value</summary>
 
 ![Output errors](assets/performance-accuracy.png)
 
@@ -63,7 +63,7 @@ AddressSanitizer (ASan) and Rust allocation counts overlap. Zero means none obse
 | Same graphs and inputs | FP32 images and audio. INT64 `input_ids` and `attention_mask`. |
 | YOLO26n-seg | Unranked detections and mask prototypes. Adjusted reshape and resize constants at batches 4 and 8. All file hashes matched. |
 | SpeciesNet | All 2,498 scores and top class. |
-| DINOv3 | ImageNet normalization, 384 values. Both WebGPU paths use CPU for `SplitToSequence`. Steelix [splits at import](../src/import/ops.rs). |
+| DINOv3 | ImageNet normalization, 384 values. |
 | EmbeddingGemma | 128 tokens per passage. Steelix reuses repeated rows. |
 | Reference | ONNX Runtime 1.27.0 CPU per image or clip. Text checked jointly because padding counts span passages. |
 | Checks | Absolute error ≤ `0.0001 × (1 + abs(reference))`. Tokens (including padding) use this limit on root mean square over 768 values and require cosine similarity ≥ 0.9999999. |

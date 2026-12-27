@@ -7,11 +7,11 @@ from statistics import median
 from unittest.mock import patch
 
 from batch_scaling import hub_chart, suite_chart
-from performance_report import MODELS, STEM, summarize, trial_row
+from performance_report import MODELS, STEM, missing_gpu, summarize, trial_row
 
 
 class BatchScalingTests(unittest.TestCase):
-    def test_study_shows_six_gain_columns_and_marks_each_fallback(self):
+    def test_study_shows_six_gain_columns_and_marks_unavailable_gpu_runs(self):
         from matplotlib.figure import Figure
 
         model = {"native": True}
@@ -36,7 +36,7 @@ class BatchScalingTests(unittest.TestCase):
             fig.axes, ["cpu"] * 3 + ["wgpu"] * 3, (2, 4, 8) * 2, strict=True
         ):
             self.assertEqual(ax.get_title(loc="left"), f"Batch {batch}")
-            missing = (device, batch) == ("wgpu", 8)
+            missing = device == "wgpu" and batch in (2, 8)
             self.assertEqual(
                 [bar.get_width() for bar in ax.patches],
                 [batch] if missing else [batch, 1],
@@ -44,7 +44,6 @@ class BatchScalingTests(unittest.TestCase):
             labels = [t.get_text() for t in ax.texts]
             self.assertEqual("Unavailable" in labels, missing)
             self.assertEqual("4.00× †" in labels, (device, batch) == ("cpu", 4))
-            self.assertEqual("1.00× ‡ †" in labels, (device, batch) == ("wgpu", 2))
 
     def test_catalog_names_the_api_and_has_no_unrelated_text_note(self):
         from matplotlib.figure import Figure
@@ -79,16 +78,6 @@ class BatchScalingTests(unittest.TestCase):
             suite_chart(results, MODELS, api, None)
         fig = save.call_args.args[0]
         cpu, wgpu = fig.axes
-        self.assertEqual(
-            any("allows WebGPU + CPU" in t.get_text() for t in fig.texts),
-            any(t["cpu_fallback_allowed"] for m in models for t in m["trials"]),
-        )
-        self.assertTrue(
-            any(
-                "Steelix reads token embeddings on CPU" in t.get_text()
-                for t in fig.texts
-            )
-        )
         self.assertEqual(cpu.get_xlim(), wgpu.get_xlim())
         self.assertEqual(cpu.get_xlim()[0], 0)
         self.assertEqual([t.get_text() for t in cpu.get_legend().get_texts()],
@@ -113,7 +102,6 @@ class BatchScalingTests(unittest.TestCase):
                     if backend == "wgpu" and "windows_webgpu" in model:
                         series.append(("ort", model["windows_webgpu"]))
                     start = len(values)
-                    suffixes = []
                     for runtime, record in series:
                         trials = [
                             t
@@ -123,6 +111,8 @@ class BatchScalingTests(unittest.TestCase):
                             and t["runtime"] == runtime
                             and t["batch"] in (1, batch)
                         ]
+                        if not trials or any(missing_gpu(model, t) for t in trials):
+                            continue
                         rates = [
                             median(
                                 b * len(t["latency_ns"]) / t["elapsed_ns"]
@@ -133,16 +123,9 @@ class BatchScalingTests(unittest.TestCase):
                         ]
                         gain = rates[1] / rates[0]
                         values.append(gain)
-                        suffix = (
-                            " ‡"
-                            if any(t["cpu_fallback_allowed"] for t in trials)
-                            else ""
-                        )
-                        suffixes.append(suffix)
                     gains = values[start:]
                     digits = 3 if len({f"{x:.2f}" for x in gains}) < len(set(gains)) else 2
-                    labels.extend(f"{x:.{digits}f}×{suffix}"
-                                  for x, suffix in zip(gains, suffixes, strict=True))
+                    labels.extend(f"{x:.{digits}f}×" for x in gains)
             self.assertGreaterEqual(ax.get_xlim()[1], max(values))
             for bar, value in zip(ax.patches, values, strict=True):
                 self.assertEqual(bar.get_x(), 0)

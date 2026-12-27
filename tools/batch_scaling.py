@@ -4,6 +4,7 @@ from dataclasses import dataclass, replace
 from statistics import median
 
 import latency_plot
+from webgpu_trace import unavailable
 
 
 @dataclass(frozen=True)
@@ -11,16 +12,15 @@ class Scaling:
     model: str
     cpu: tuple[float | None, float | None]
     wgpu: tuple[float | None, float | None]
-    hybrid: bool
     sequential: tuple[str, ...] = ()
     baseline_sequential: tuple[str, ...] = ()
-    windows: float | None = None
+    windows: tuple[float | None, ...] = ()
 
     def comparisons(self):
         yield "CPU", self.cpu
         yield "GPU", self.wgpu
-        if self.windows is not None:
-            yield "D3D12", (self.wgpu[0], self.windows)
+        if self.windows:
+            yield "D3D12", (self.wgpu[0], self.windows[0])
 
 
 def precision(values):
@@ -30,6 +30,8 @@ def precision(values):
 
 def suite_scaling(results, models, batch):
     def gain(rates, device, rt):
+        if any("samples_per_second" not in rates[device, b].get(rt, {}) for b in (1, batch)):
+            return None
         return (rates[device, batch][rt]["samples_per_second"]
                 / rates[device, 1][rt]["samples_per_second"])
 
@@ -40,14 +42,13 @@ def suite_scaling(results, models, batch):
             models[model["model"]][0],
             tuple(gain(rates, "CPU", rt) for rt in ("steelix", "ort")),
             tuple(gain(rates, "GPU", rt) for rt in ("steelix", "ort")),
-            any(" + CPU" in rates["GPU", b]["ort"]["backend"] for b in (1, batch)),
-            windows=gain(rates, "GPU", "windows") if "windows" in rates["GPU", batch] else None,
+            windows=(gain(rates, "GPU", "windows"),) if "windows" in rates["GPU", batch] else (),
         )
 
 
 def rate(run, batch):
     """Median inputs per second across independently timed trials."""
-    if not run or "error" in run or not run.get("trials"):
+    if not run or unavailable(run) or not run.get("trials"):
         return None
     return median(
         1e9 * batch * len(t["latency_ns"]) / t["elapsed_ns"] for t in run["trials"]
@@ -70,10 +71,6 @@ def hub_scaling(records, batch):
             name,
             (gain(row, "cpu", "steelix"), gain(row, "cpu", "ort")),
             (gain(row, "wgpu", "steelix"), gain(row, "wgpu", "ort")),
-            any(
-                row.get(f"ort-wgpu-{b}", {}).get("cpu_fallback_allowed")
-                for b in (1, batch)
-            ),
             tuple(
                 device
                 for device in ("cpu", "wgpu")
@@ -94,8 +91,7 @@ def suite_chart(results, models, api, path):
     ):
         for batch, case in zip((4, 8), group, strict=True):
             rows.append(replace(case, model=f"{case.model}   ·   B{batch}"))
-    _chart({None: rows}, api, path, graphics=results[0][0].get("host", {}).get("ort_webgpu"),
-           embeddings=any(m["model"] == "embeddinggemma-300m" for m, _ in results))
+    _chart({None: rows}, api, path, graphics=results[0][0].get("host", {}).get("ort_webgpu"))
 
 
 def hub_chart(records, batches, api, path, *, label=str):
@@ -107,7 +103,7 @@ def hub_chart(records, batches, api, path, *, label=str):
     _chart(groups, api, path, graphics=host.get("ort_webgpu"))
 
 
-def _chart(groups, api, path, *, graphics=None, embeddings=False):
+def _chart(groups, api, path, *, graphics=None):
     from matplotlib import pyplot as plt
     from matplotlib.ticker import MaxNLocator, StrMethodFormatter
 
@@ -121,7 +117,7 @@ def _chart(groups, api, path, *, graphics=None, embeddings=False):
         for batch, rows in groups.items()
     ]
     ink, muted = "#172633", "#435568"
-    windows = any(r.windows is not None for rows in groups.values() for r in rows)
+    windows = any(r.windows for rows in groups.values() for r in rows)
     baseline = f"WebGPU ({graphics})" if graphics else "WebGPU"
     keys = latency_plot.bar_keys(api, baseline, windows)
     top = 1.98 if study else 1.75 if windows else 1.53
@@ -187,8 +183,8 @@ def _chart(groups, api, path, *, graphics=None, embeddings=False):
             if i and (study or not i % 2):
                 ax.axhline(i - 0.5, color="#d8e0e5", lw=0.8)
             values = getattr(row, device)
-            if device == "wgpu" and row.windows is not None:
-                values += (row.windows,)
+            if device == "wgpu":
+                values += row.windows
             digits = precision(values)
             offsets, width = latency_plot.geometry(len(values))
             for value, dy, rt in zip(values, offsets, list(names)[:len(values)], strict=True):
@@ -198,7 +194,7 @@ def _chart(groups, api, path, *, graphics=None, embeddings=False):
                     continue
                 largest = max(largest, value)
                 ax.barh(y, value, height=width, color=names[rt][1])
-                suffix = " ‡" if device == "wgpu" and rt != "steelix" and row.hybrid else ""
+                suffix = ""
                 if device in (row.sequential if rt == "steelix" else row.baseline_sequential):
                     suffix += " †"
                 ax.annotate(
@@ -217,13 +213,7 @@ def _chart(groups, api, path, *, graphics=None, embeddings=False):
     fig.text(
         0.014,
         0.10 / height,
-        (
-            "‡ ONNX Runtime allows WebGPU + CPU   ·   "
-            if any(r.hybrid for r in all_rows)
-            else ""
-        )
-        + ("Steelix reads token embeddings on CPU.   ·   " if embeddings else "")
-        + "Compare absolute speed separately."
+        "Compare absolute speed separately."
         + (
             "   ·   † One call per sample."
             if any(r.sequential or r.baseline_sequential for r in all_rows)

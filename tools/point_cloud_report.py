@@ -65,18 +65,15 @@ def measurements(data, route, check, trials, rows):
     api = ("d3d12" if route == "windows" else "vulkan") if (runtime, backend) == ("ort", "wgpu") else None
     device = "CPU" if backend == "cpu" else host.get(runtime + "_gpu", "")
     runs = [t for t in trials if (t["backend"], t["runtime"]) == (backend, runtime)]
-    fallback = check.get("cpu_fallback_allowed", False)
-    if fallback and (backend, runtime) != ("wgpu", "ort"):
-        raise ValueError(f"Incorrect CPU fallback label for {key}")
     if "error" in check and runs:
         raise ValueError(f"Unexpected measurements after a failed check for {key}")
-    if backend == "wgpu" and runtime == "ort" and "error" not in check:
+    if backend == "wgpu" and runtime == "ort" and not webgpu_trace.unavailable(check):
         webgpu_trace.validate(check, key)
     for t in [check, *runs]:
         if t["batch"] != 1 or t.get("model", key[0]) != key[0]:
             raise ValueError(f"Unexpected model or batch for {key}")
-        if "error" not in t and (t["device"] != device or t["cpu_fallback_allowed"] != fallback):
-            raise ValueError(f"Device or fallback changed for {key}")
+        if "error" not in t and t["device"] != device:
+            raise ValueError(f"Device changed for {key}")
         if (
             "error" not in t
             and backend == "wgpu"
@@ -90,8 +87,10 @@ def measurements(data, route, check, trials, rows):
     if "error" not in check and Counter((t["mode"], t["trial"]) for t in runs) != Counter(scheduled):
         raise ValueError(f"Incomplete or duplicate trials for {key}")
     label = report.backend_name(runtime, backend, device.removesuffix(" + CPU"))
-    if fallback or device.endswith(" + CPU"):
-        label += " + CPU"
+    if webgpu_trace.unavailable(check) or any(
+        webgpu_trace.unavailable(t, check) for t in runs if "error" not in t
+    ):
+        return dict(backend=label, alloc={}, status="missing")
     passed = {}
     for trial in runs:
         mode = trial["mode"]
@@ -127,15 +126,14 @@ def measurements(data, route, check, trials, rows):
         passed.get("allocations", [{}])[0],
     )
     result["backend"] = label
-    if "error" not in check:
-        result.update(
-            outside=sum(o["outside_tolerance"] for o in check["outputs"]),
-            changed=sum(o.get("changed_labels", 0) for o in check["outputs"])
-            if any("changed_labels" in o for o in check["outputs"])
-            else None,
-            tree_ids=next((o["outside_tolerance"] for o in check["outputs"] if o["name"] == "tree_id"), None),
-            max_abs=max(o["max_abs"] for o in check["outputs"]),
-        )
+    result.update(
+        outside=sum(o["outside_tolerance"] for o in check["outputs"]),
+        changed=sum(o.get("changed_labels", 0) for o in check["outputs"])
+        if any("changed_labels" in o for o in check["outputs"])
+        else None,
+        tree_ids=next((o["outside_tolerance"] for o in check["outputs"] if o["name"] == "tree_id"), None),
+        max_abs=max(o["max_abs"] for o in check["outputs"]),
+    )
     return result
 
 
@@ -222,11 +220,9 @@ def collect(raw, models=PROFILE_MODELS):
                 if device != backend:
                     continue
                 trials = (data["windows_webgpu"] if route == "windows" else data)["trials"]
-                status = check_outputs(check, outputs)
                 item = measurements(data, route, check, trials, rows)
-                item["status"] = status
-                for out in check.get("outputs", [{}]):
-                    nodes = check.get("provider_nodes", {})
+                status = item.setdefault("status", check_outputs(check, outputs))
+                for out in check["outputs"] if status != "missing" else [{}]:
                     rows.append(
                         dict(
                             model=data["model"],
@@ -235,15 +231,14 @@ def collect(raw, models=PROFILE_MODELS):
                             measurement="check",
                             status=status,
                             webgpu_api=check.get("webgpu_api"),
-                            cpu_nodes=nodes.get("CPUExecutionProvider"),
-                            webgpu_nodes=nodes.get("WebGpuExecutionProvider"),
+                            webgpu_nodes=check.get("provider_nodes", {}).get("WebGpuExecutionProvider")
+                            if status != "missing" else None,
                             **out,
                         )
                     )
                 pair[route] = item
             groups.append((report.DEVICES[backend], 1, pair))
-        traced = any(c.get("cpu_ops") for c in checks.values())
-        results.append((dict(data, traced=traced), groups))
+        results.append((data, groups))
     names = {
         pair["steelix"]["backend"]
         for _, groups in results
@@ -368,11 +363,11 @@ def notes(results):
                     issue = "output differences" if row["status"] == "different" else "unavailable"
                     key = (backend_label(route, device, row), issue)
                     exceptions.setdefault(key, []).append(model["model"])
-            if not all("samples_per_second" in row for row in pair.values()):
+            rates = {r: v["samples_per_second"] for r, v in pair.items()
+                     if r != "steelix" and "samples_per_second" in v}
+            if not rates or "samples_per_second" not in pair["steelix"]:
                 continue
-            route = max(
-                (r for r in pair if r != "steelix"), key=lambda r: pair[r]["samples_per_second"]
-            )
+            route = max(rates, key=rates.get)
             best = pair[route]
             status = performance_gate.outcome(
                 pair["steelix"]["samples_per_second"], best["samples_per_second"], higher=True
@@ -384,7 +379,9 @@ def notes(results):
     for (backend, issue), names in exceptions.items():
         grouped.setdefault((issue, tuple(names)), []).append(backend)
     lines = [
-        f"**{' and '.join(backends)} {issue}** on {', '.join(names)}."
+        f"**{' and '.join(backends)} {issue}** "
+        + ("across these profiles." if issue == "unavailable" and len(names) == len(results)
+           else f"on {', '.join(names)}.")
         for (issue, names), backends in grouped.items()
     ]
     costs = {
@@ -421,10 +418,9 @@ def summary(results):
         if method["runs"] < 20
         else "p95 and p99 show when 95% and 99% of calls finished."
     )
-    cpu = "ONNX Runtime WebGPU also used the CPU.\n\n" if all(m["traced"] for m, _ in results) else ""
     return f"""## Startup and latency
 
-{cpu}![Throughput, load, first and warm times](assets/hub-profiles-speed.png)
+![Throughput, load, first and warm times](assets/hub-profiles-speed.png)
 
 {tails}
 
@@ -447,7 +443,7 @@ Separate {method["samples"]}-call passes. Rust and Windows heap counts overlap. 
 
 [Trials](hub-profiles.json) · [Measurements](hub-profiles.csv) · [Losses, ties and gaps](hub-profiles-audit.csv)
 
-Steelix `{build}` · {method["repeats"]} trials × {method["runs"]} calls after {method["warmup"]} warm-ups, rotating order. GPU throughput compares against the fastest WebGPU median.
+Steelix `{build}` · {method["repeats"]} trials × {method["runs"]} calls after {method["warmup"]} warm-ups, rotating order.
 
 </details>"""
 

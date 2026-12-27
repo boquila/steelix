@@ -10,7 +10,8 @@ def has_windows(results):
 
 
 def best_ort_rate(pair):
-    return max(row["samples_per_second"] for key, row in pair.items() if key != "steelix")
+    return max((r["samples_per_second"] for k, r in pair.items()
+                if k != "steelix" and "samples_per_second" in r), default=None)
 
 
 def bar_keys(api, baseline, windows):
@@ -59,41 +60,17 @@ def chart(results, models, path):
     paired(results, models, path, throughput=False)
 
 
-def gpu_backends(results, models):
+def gpu_backends(results):
     """Keep the same provider labels in every chart and in the report."""
-    apis, baselines, hybrid = set(), set(), []
+    apis, baselines = set(), set()
     for data, groups in results:
-        gpu = [(b, p) for device, b, p in groups if device == "GPU"]
-        allowed = []
-        for batch, pair in gpu:
-            apis.add(pair["steelix"]["backend"])
-            provider = pair["ort"]["backend"]
-            api = data.get("host", {}).get("ort_webgpu")
-            baselines.add(provider.removesuffix(" + CPU") + (f" ({api})" if api else ""))
-            if provider.endswith(" + CPU"):
-                allowed.append(f"B{batch}")
-        if allowed:
-            name = models[data["model"]][0]
-            if len(allowed) != len(gpu):
-                name += f" ({', '.join(allowed)})"
-            if name not in hybrid:
-                hybrid.append(name)
+        for device, _, pair in groups:
+            if device == "GPU":
+                apis.add(pair["steelix"]["backend"])
+                api = data.get("host", {}).get("ort_webgpu")
+                baselines.add(pair["ort"]["backend"] + (f" ({api})" if api else ""))
     (api,), (baseline,) = apis, baselines
-    note = ""
-    if hybrid and all(d.get("traced") for d, _ in results):
-        note = f"Provider traces show some {baseline} operations running on CPU. The CSV includes node counts for each model and batch."
-    elif hybrid and len(hybrid) == len(results) and all(
-        p["ort"]["backend"].endswith(" + CPU")
-        for _, groups in results for d, _, p in groups if d == "GPU"
-    ):
-        note = f"ONNX Runtime allows {baseline} to run some operations on CPU."
-    elif hybrid:
-        note = f"ONNX Runtime allows {baseline} + CPU for {', '.join(hybrid)}."
-    if any(d["model"] == "embeddinggemma-300m" for d, _ in results):
-        note = (note + " Steelix reads token embeddings on CPU.").strip()
-    if has_windows(results):
-        note = note.replace("WebGPU (Vulkan)", "WebGPU (Vulkan and D3D12)")
-    return api, baseline, note
+    return api, baseline
 
 
 def paired(results, models, path, *, throughput, study=None, aggregate=False):
@@ -102,7 +79,7 @@ def paired(results, models, path, *, throughput, study=None, aggregate=False):
     from matplotlib.ticker import MaxNLocator
     from matplotlib.transforms import blended_transform_factory
 
-    api, baseline, fallback = gpu_backends(results, models)
+    api, baseline = gpu_backends(results)
     windows = has_windows(results)
     keys = bar_keys(api, baseline, windows)
     if throughput:
@@ -192,7 +169,7 @@ def paired(results, models, path, *, throughput, study=None, aggregate=False):
             if study:
                 scale = max(
                     r["samples_per_second"] if throughput else r["p99_ms"]
-                    for _, _, pair in selected for r in pair.values()
+                    for _, _, pair in selected for r in pair.values() if "samples_per_second" in r
                 )
             if ax is axes[0]:
                 model, task, *_ = models[data["model"]]
@@ -243,6 +220,10 @@ def paired(results, models, path, *, throughput, study=None, aggregate=False):
                     y = pos + offset
                     row = pair[runtime]
                     color = names[runtime][1]
+                    if "samples_per_second" not in row:
+                        ax.text(columns[0], y, "—", transform=ax.get_yaxis_transform(),
+                                ha="right", va="center", color=MUTED)
+                        continue
                     if throughput:
                         rate = row["samples_per_second"]
                         ax.barh(y, rate / scale, height=width, color=color)
@@ -262,11 +243,11 @@ def paired(results, models, path, *, throughput, study=None, aggregate=False):
                                 capsize=3,
                                 lw=1,
                             )
-                        change = rate / best_ort_rate(pair) - 1
+                        best = best_ort_rate(pair)
                         labels = (
                             f"{rate:.1f}",
                             detail,
-                            f"{change:+.1%}" if runtime == "steelix" else "",
+                            f"{rate/best-1:+.1%}" if runtime == "steelix" and best else "",
                         )
                     else:
                         values = [
@@ -300,8 +281,9 @@ def paired(results, models, path, *, throughput, study=None, aggregate=False):
         ax.set_ylim(pos - 0.5, -0.5)
     if windows:
         note += "   ·   D3D12 = Direct3D 12 (Windows package)"
-    if fallback:
-        note += f"\n{fallback}"
+    if any("samples_per_second" not in row for _, groups in results
+           for _, _, pair in groups for row in pair.values()):
+        note += "   ·   — GPU-only result unavailable"
     fig.text(0.012, 0.15 / height, note, color=MUTED, size=10.5)
     # Long catalogs stay searchable and sharp at any zoom.
     svg = str(path).endswith(".svg")

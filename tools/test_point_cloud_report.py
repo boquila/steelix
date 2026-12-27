@@ -7,6 +7,7 @@ from unittest.mock import patch
 
 import point_cloud_report as report
 import point_clouds
+import webgpu_trace
 from study import MANIFEST, PROFILE_MODELS
 
 
@@ -25,7 +26,7 @@ def fixture():
         "threads": 8,
         "ort_webgpu": "Vulkan",
         "ort_gpu": "GPU",
-        "steelix_gpu": "GPU (Vulkan) + CPU",
+        "steelix_gpu": "GPU (Vulkan)",
         "libraries": {"webgpu_dawn.dll": "a" * 64},
     }
     method = {
@@ -62,13 +63,12 @@ def fixture():
                 "batch": 1,
                 "backend": backend,
                 "device": "CPU" if backend == "cpu" else host[runtime + "_gpu"],
-                "cpu_fallback_allowed": backend == "wgpu" and runtime == "ort",
             }
             outputs = [
                 {"name": k, "shape": v, "max_abs": 0, "mean_abs": 0, "outside_tolerance": 0}
                 for k, v in graph["outputs"].items()
             ]
-            if info["cpu_fallback_allowed"]:
+            if backend == "wgpu" and runtime == "ort":
                 info.update(webgpu_api="vulkan", provider_nodes={"WebGpuExecutionProvider": 3})
             data["checks"].append(dict(info, outputs=outputs))
             for mode in ("timing", "memory", "allocations"):
@@ -125,13 +125,13 @@ class PointCloudReportTests(unittest.TestCase):
         for trial in win["trials"]:
             trial["elapsed_ns"] //= 4
             trial["latency_ns"] = [t // 4 for t in trial["latency_ns"]]
-        self.assertIn("ONNX Runtime WebGPU/D3D12 + CPU faster", report.notes(self.read()))
+        self.assertIn("ONNX Runtime WebGPU/D3D12 faster", report.notes(self.read()))
         win["checks"][0]["outputs"][1]["outside_tolerance"] = 1
         results = self.read()
         findings = list(report.audit(results))
         self.assertTrue(any("D3D12" in name and status == "different" for name, _, status in findings))
         self.assertTrue(any(status == "both zero" for _, _, status in findings))
-        self.assertIn("D3D12 + CPU output differences", report.notes(results))
+        self.assertIn("D3D12 output differences", report.notes(results))
 
     def test_no_incomplete_timing_pair(self):
         self.model["trials"].pop()
@@ -197,7 +197,7 @@ class PointCloudReportTests(unittest.TestCase):
             [
                 "Steelix CPU",
                 "ONNX Runtime CPU",
-                "Steelix WGPU/Vulkan + CPU",
+                "Steelix WGPU/Vulkan",
                 "ONNX Runtime WebGPU/Vulkan",
                 "ONNX Runtime WebGPU/D3D12",
             ],
@@ -207,10 +207,35 @@ class PointCloudReportTests(unittest.TestCase):
         self.model["windows_webgpu"]["checks"][0]["error"] = "check failed"
         self.model["windows_webgpu"]["trials"] = []
         results = self.read()
-        self.assertIn("D3D12 + CPU unavailable", report.notes(results))
+        self.assertIn("D3D12 unavailable", report.notes(results))
         self.assertTrue(
             any("D3D12" in name and status == "missing" for name, _, status in report.audit(results))
         )
+
+    def test_unsupported_webgpu_is_complete_but_never_a_win(self):
+        self.model["host"].pop("ort_gpu")
+        for series in (self.model, self.model["windows_webgpu"]):
+            check = next(c for c in series["checks"] if "webgpu_api" in c)
+            for key in ("device", "outputs", "provider_nodes"):
+                check.pop(key)
+            check["error"] = webgpu_trace.UNSUPPORTED
+            series["trials"] = [t for t in series["trials"] if "webgpu_api" not in t]
+        self.assertTrue(point_clouds.complete(self.model))
+        results, rows = report.collect(self.raw, self.models)
+        pair = results[0][1][1][2]
+        self.assertIn("samples_per_second", pair["steelix"])
+        for route in ("ort", "windows"):
+            self.assertEqual(pair[route]["status"], "missing")
+            self.assertNotIn("samples_per_second", pair[route])
+        self.assertFalse(any("samples_per_second" in r and r.get("webgpu_api") for r in rows))
+
+    def test_archived_device_mixing_never_produces_a_gpu_bar(self):
+        win = self.model["windows_webgpu"]
+        win["checks"][0].update(cpu_ops={"Shape": 1})
+        win["checks"][0]["provider_nodes"]["CPUExecutionProvider"] = 1
+        gpu = self.read()[0][1][1][2]
+        self.assertNotIn("samples_per_second", gpu["windows"])
+        self.assertIn("samples_per_second", gpu["ort"])
 
     def test_published_results(self):
         if report.DATA.exists():

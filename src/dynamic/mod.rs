@@ -3,7 +3,7 @@
 mod attention;
 mod gather;
 #[cfg(all(feature = "wgpu", not(target_family = "wasm")))]
-mod gpu_attention;
+pub(crate) mod gpu;
 mod index;
 mod math;
 mod ops;
@@ -19,17 +19,12 @@ mod tests;
 
 use crate::{
     Result,
-    backend::{DynamicDevice, Executable, MAX_ELEMENTS, Plan},
+    backend::{DynamicDevice, Executable, MAX_ELEMENTS},
     onnx::{self, Graph, Model, Node},
     value::{ElementType, Outlet, OutputData, Tensor},
 };
 use anyhow::{Context, bail, ensure};
 use std::{collections::HashMap, sync::Arc};
-
-pub(crate) struct Accelerator {
-    pub name: String,
-    pub compile: Box<dyn Fn(Plan) -> Result<Box<dyn Executable>> + Send + Sync>,
-}
 
 pub(crate) fn required(model: &Model) -> bool {
     model.graph.as_ref().is_some_and(|g| {
@@ -211,7 +206,12 @@ impl Slots {
             .push(value.unwrap_or_else(|| Value::new(vec![], Data::Missing)));
         self.values.len() - 1
     }
-    fn program(&mut self, graph: Graph, mut names: HashMap<String, usize>) -> Result<Program> {
+    fn program(
+        &mut self,
+        graph: Graph,
+        mut names: HashMap<String, usize>,
+        cpu: bool,
+    ) -> Result<Program> {
         let mut steps = Vec::new();
         let start = self.values.len();
         let mut inputs = Vec::new();
@@ -277,7 +277,7 @@ impl Slots {
                     .find(|a| a.name == "body")
                     .and_then(|a| a.g.take())
                     .context("missing loop body")?;
-                Some(self.program(body, names.clone())?)
+                Some(self.program(body, names.clone(), cpu)?)
             } else {
                 None
             };
@@ -318,9 +318,15 @@ impl Slots {
             .copied()
             .filter(|&id| id < start && !self.constants[id])
             .collect();
-        math::fuse(&mut steps, &uses, self);
-        index::fuse(&mut steps, &uses, self);
+        if cpu {
+            math::fuse(&mut steps, &uses, self);
+            index::fuse(&mut steps, &uses, self);
+        }
+        // A loop body may ignore the condition or a carried input.
         let mut last = HashMap::new();
+        if !steps.is_empty() {
+            last.extend(inputs.iter().map(|&id| (id, 0)));
+        }
         for (i, s) in steps.iter().enumerate() {
             for &id in s.reads().chain(&s.outputs) {
                 last.insert(id, i);
@@ -356,19 +362,13 @@ impl Program {
         }
     }
 
-    fn run(&mut self, slots: &mut [Value], device: Option<&Accelerator>) -> Result<()> {
+    fn run(&mut self, slots: &mut [Value]) -> Result<()> {
         for step in &mut self.steps {
             let results = if let Some(body) = &mut step.body {
-                body.iterate(slots, &step.inputs, device)
+                body.iterate(slots, &step.inputs)
             } else {
                 let args: SmallVec<[_; 32]> = step.inputs.iter().map(|&id| &slots[id]).collect();
-                ops::eval(
-                    &step.node,
-                    &args,
-                    &mut step.kernel,
-                    device,
-                    &mut self.scratch,
-                )
+                ops::eval(&step.node, &args, &mut step.kernel, &mut self.scratch)
             }
             .with_context(|| format!("{} {}", step.node.op, step.node.name))?;
             ensure!(
@@ -387,12 +387,7 @@ impl Program {
         Ok(())
     }
 
-    fn iterate(
-        &mut self,
-        slots: &mut [Value],
-        ids: &[usize],
-        device: Option<&Accelerator>,
-    ) -> Result<Results> {
+    fn iterate(&mut self, slots: &mut [Value], ids: &[usize]) -> Result<Results> {
         ensure!(
             ids.len() >= 2 && self.inputs.len() == ids.len() && self.outputs.len() == ids.len() - 1,
             "expected bounded loop without scan outputs"
@@ -421,7 +416,7 @@ impl Program {
                 self.scratch.release(&mut slots[id].data);
                 slots[id] = value;
             }
-            self.run(slots, device)?;
+            self.run(slots)?;
             condition = slots[self.outputs[0]].clone();
             carried.extend(self.outputs[1..].iter().map(|&id| slots[id].clone()));
         }
@@ -478,14 +473,13 @@ struct Runner {
     constants: Vec<bool>,
     input: Vec<usize>,
     ports: Vec<Port>,
-    device: Option<Accelerator>,
     #[cfg(not(target_family = "wasm"))]
     pool: rayon::ThreadPool,
 }
 
 impl Executable for Runner {
     fn device_name(&self) -> &str {
-        self.device.as_ref().map_or("CPU", |d| &d.name)
+        "CPU"
     }
     fn run(&mut self, input: &[f32], outputs: &mut [Tensor]) -> Result<()> {
         // The previous output borrow ended before this call. Reuse its
@@ -501,10 +495,9 @@ impl Executable for Runner {
             .scratch
             .value(Shape::from_slice(&self.input), data);
         #[cfg(not(target_family = "wasm"))]
-        self.pool
-            .install(|| self.program.run(&mut self.slots, self.device.as_ref()))?;
+        self.pool.install(|| self.program.run(&mut self.slots))?;
         #[cfg(target_family = "wasm")]
-        self.program.run(&mut self.slots, None)?;
+        self.program.run(&mut self.slots)?;
         // Check the whole result before publishing any buffers. The padding
         // adapter relies on every declared batch dimension remaining fixed.
         for (&slot, port) in self.program.outputs.iter().zip(&self.ports) {
@@ -617,10 +610,11 @@ pub(crate) fn compile(
         constants: vec![],
     };
     slots.add(None);
-    let mut program = slots.program(graph, HashMap::from([(String::new(), 0)]))?;
-    if device.accelerator.is_some() {
-        math::group_projections(&mut program.steps, &slots);
-    }
+    let program = slots.program(
+        graph,
+        HashMap::from([(String::new(), 0)]),
+        matches!(device, DynamicDevice::Cpu(_)),
+    )?;
     // Transposition and fusion can replace entire weight matrices. Keep
     // only constants the final program or one of its loop bodies reads.
     let mut live = vec![false; slots.values.len()];
@@ -630,17 +624,27 @@ pub(crate) fn compile(
             value.data = Data::Missing;
         }
     }
+    let threads = match device {
+        DynamicDevice::Cpu(threads) => threads,
+        #[cfg(all(feature = "wgpu", not(target_family = "wasm")))]
+        DynamicDevice::Gpu(context) => {
+            return Ok((
+                input,
+                outputs,
+                gpu::compile(context, program, slots.values, shape, ports)?,
+            ));
+        }
+    };
     #[cfg(target_family = "wasm")]
-    ensure!(device.threads <= 1, "browser CPU supports one thread");
+    ensure!(threads <= 1, "browser CPU supports one thread");
     let exec = Runner {
         program,
         slots: slots.values,
         constants: slots.constants,
         input: shape,
         ports,
-        device: device.accelerator,
         #[cfg(not(target_family = "wasm"))]
-        pool: crate::cpu::pool(device.threads)?,
+        pool: crate::cpu::pool(threads)?,
     };
     Ok((input, outputs, Box::new(exec)))
 }

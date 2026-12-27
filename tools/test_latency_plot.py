@@ -9,7 +9,7 @@ from statistics import mean, median
 from unittest.mock import patch
 
 from latency_plot import chart
-from performance_report import MODELS, STEM, summarize, trial_row
+from performance_report import MODELS, STEM, missing_gpu, summarize, trial_row
 
 
 class LatencyPlotTests(unittest.TestCase):
@@ -25,12 +25,18 @@ class LatencyPlotTests(unittest.TestCase):
         for ax, backend in zip(fig.axes, ("cpu", "wgpu"), strict=True):
             expected = []
             labels = []
+            gaps = 0
             for model in models:
                 for batch in (1, 4, 8):
                     series = [("steelix", model), ("ort", model)]
                     if backend == "wgpu" and "windows_webgpu" in model:
                         series.append(("ort", model["windows_webgpu"]))
                     for runtime, record in series:
+                        check, = (c for c in record["checks"] if c["backend"] == backend
+                                  and c["batch"] == batch and c["runtime"] == runtime)
+                        if missing_gpu(model, check):
+                            gaps += 1
+                            continue
                         trials = [
                             sorted(t["latency_ns"])
                             for t in record["trials"]
@@ -52,6 +58,7 @@ class LatencyPlotTests(unittest.TestCase):
 
             self.assertEqual(ax.get_xlim()[0], 0)
             self.assertGreaterEqual(ax.get_xlim()[1], max(expected))
+            self.assertEqual(sum(t.get_text() == "—" for t in ax.texts), gaps)
             for i, (bar, value) in enumerate(zip(ax.patches, expected, strict=True)):
                 self.assertAlmostEqual(bar.get_x(), expected[i - 1] if i % 3 else 0)
                 self.assertAlmostEqual(bar.get_x() + bar.get_width(), value)
@@ -70,9 +77,5 @@ class LatencyPlotTests(unittest.TestCase):
                 self.assertEqual(swatch.get_facecolor(), ax.patches[3 * i].get_facecolor())
                 colors.add(swatch.get_facecolor())
         self.assertEqual(len(colors), 5)
-        provider = "WebGPU (Vulkan and D3D12)"
-        notes = [t.get_text() for t in fig.texts if f"{provider} + CPU" in t.get_text()]
-        for model in models:
-            allowed = any(t["cpu_fallback_allowed"] for t in model["trials"])
-            name = MODELS[model["model"]][0]
-            self.assertEqual(any(name in note for note in notes), allowed)
+        self.assertEqual(any("GPU-only result unavailable" in t.get_text() for t in fig.texts),
+                         bool(gaps))

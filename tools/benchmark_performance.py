@@ -344,9 +344,13 @@ def prepare(model, args, *, batches=None, cache=None):
     return sources, expected, names
 
 
+class UnsupportedGpu(RuntimeError):
+    """ONNX Runtime refused GPU-only execution at session creation."""
+
+
 def launch(
     model, binary, batch, backend, mode, runs, save=False, *, asan=None,
-    cache=CACHE, warmup=WARMUP, webgpu=None, profile=False, require_joint=True, control=False, allow_cpu=False,
+    cache=CACHE, warmup=WARMUP, webgpu=None, profile=False, require_joint=True, control=False,
     shader_cache=None,
 ):
     env = os.environ.copy()
@@ -360,14 +364,12 @@ def launch(
     shader_cache = shader_cache or cache / "shader-cache"
     shader_cache.mkdir(exist_ok=True, parents=True)
     env["__GL_SHADER_DISK_CACHE_PATH"] = str(shader_cache)
-    for key in ("SAVE_OUTPUTS", "ORT_ALLOW_CPU_FALLBACK", "ORT_SEQUENTIAL",
+    for key in ("SAVE_OUTPUTS", "ORT_SEQUENTIAL",
                 "ORT_WEBGPU_API", "ORT_PROFILE_PATH", "ORT_CPU_NO_OPT"):
         env.pop(key, None)
     env["BENCH_WARMUP"] = str(1 if save else warmup)
     folder = cache / str(batch)
     if backend == "wgpu" and binary.name.startswith("ort-"):
-        if allow_cpu or model in ("dinov3-vits16", GEMMA):
-            env["ORT_ALLOW_CPU_FALLBACK"] = "1"
         if webgpu:
             env["ORT_WEBGPU_API"] = webgpu
         if profile and save:
@@ -388,11 +390,13 @@ def launch(
         text=True,
     )
     if result.returncode:
-        raise RuntimeError(f"{result.args}: {result.stderr}")
+        if (save and backend == "wgpu" and binary.name.startswith("ort-")
+                and webgpu_trace.ORT_CPU_REQUIRED in result.stderr):
+            raise UnsupportedGpu(webgpu_trace.UNSUPPORTED)
+        raise RuntimeError(f"{model} {result.args}: {result.stderr}")
     info = json.loads(result.stdout)
     if not valid_timing(info, runs):
         raise ValueError("Incomplete trial")
-    info["cpu_fallback_allowed"] = "ORT_ALLOW_CPU_FALLBACK" in env
     if "ORT_PROFILE_PATH" in env:
         (trace,) = [line.removeprefix("profile=") for line in result.stderr.splitlines() if line.startswith("profile=")]
         info["profile"] = trace
@@ -533,20 +537,23 @@ def measure(model, args, binaries, windows=None):
             if rt == "ort" and file_digest(exe) != data["binaries"]["ort-" + mode]:
                 raise ValueError("The two WebGPU paths need identical ONNX Runtime executables")
         data["windows_webgpu"] = dict(libraries=libraries, api="D3D12", checks=[], trials=[])
+    unsupported = set()
     for batch in BATCHES:
         for backend in ("cpu", "wgpu"):
             for runtime, runners, graphics, result in routes(data, binaries, windows, backend):
-                info, version = launch(
-                    model,
-                    runners[runtime, "timing"],
-                    batch,
-                    backend,
-                    "timing",
-                    1,
-                    True,
-                    webgpu=graphics,
-                    profile=bool(graphics),
-                )
+                check_row = dict(batch=batch, backend=backend, runtime=runtime)
+                if graphics:
+                    check_row["webgpu_api"] = graphics
+                try:
+                    info, version = launch(
+                        model, runners[runtime, "timing"], batch, backend, "timing",
+                        1, True, webgpu=graphics, profile=bool(graphics),
+                    )
+                except UnsupportedGpu as exc:
+                    result["checks"].append(dict(check_row, error=str(exc)))
+                    unsupported.add((batch, backend, runtime, graphics))
+                    print(model, batch, graphics, exc, flush=True)
+                    continue
                 if (
                     runtime == "ort"
                     and data.setdefault("ort_build", version) != version
@@ -568,12 +575,8 @@ def measure(model, args, binaries, windows=None):
                     [(c["name"], c["max_abs"], c["outside_tolerance"]) for c in checks],
                     flush=True,
                 )
-                check_row = dict(
-                    batch=batch, backend=backend, runtime=runtime,
-                    cpu_fallback_allowed=info["cpu_fallback_allowed"], outputs=checks,
-                )
+                check_row["outputs"] = checks
                 if "profile" in info:
-                    check_row["webgpu_api"] = graphics
                     trace = Path(info["profile"])
                     check_row.update(webgpu_trace.summarize(json.loads(trace.read_bytes())))
                     webgpu_trace.validate(check_row, (model, batch, graphics))
@@ -592,6 +595,8 @@ def measure(model, args, binaries, windows=None):
             ]
             for trial, (mode, runs) in enumerate(passes):
                 for runtime, runners, graphics, result in routes(data, binaries, windows, backend, trial):
+                    if (batch, backend, runtime, graphics) in unsupported:
+                        continue
                     build_mode = "allocations" if mode == "allocations" else "timing"
                     record, version = launch(
                         model, runners[runtime, build_mode], batch, backend, mode, runs, webgpu=graphics
@@ -616,12 +621,7 @@ def measure(model, args, binaries, windows=None):
                             asan=binaries["msvc", "asan"],
                             webgpu=graphics,
                         )
-                        if (
-                            build_id != version
-                            or sample["device"] != record["device"]
-                            or sample["cpu_fallback_allowed"]
-                            != record["cpu_fallback_allowed"]
-                        ):
+                        if build_id != version or sample["device"] != record["device"]:
                             raise ValueError(
                                 "Windows heap pass changed provider or device"
                             )

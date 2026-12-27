@@ -1,6 +1,22 @@
 """Audit optimized ONNX Runtime nodes outside all measured passes."""
 from collections import Counter
 
+UNSUPPORTED = "GPU-only unsupported"
+ORT_CPU_REQUIRED = "fallback to CPU EP has been explicitly disabled"
+
+
+def unavailable(row, check=None):
+    """Keep archived mixed-device runs out of GPU comparisons."""
+    counts = row.get("provider_nodes", (check or {}).get("provider_nodes", {}))
+    gpu = counts.get("WebGpuExecutionProvider")
+    return (
+        "error" in row
+        or (bool(row.get("cpu_fallback_allowed")) and (type(gpu) is not int or gpu < 1))
+        or row.get("device", "").endswith(" + CPU")
+        or bool(row.get("cpu_ops"))
+        or "CPUExecutionProvider" in counts
+    )
+
 
 def summarize(events):
     nodes = {}
@@ -28,10 +44,7 @@ def summarize(events):
 def validate(row, case):
     """Check compute placement separately from data transfers."""
     counts = row.get("provider_nodes", {})
-    cpu = row.get("cpu_ops", {})
-    if (counts.keys() - {"CPUExecutionProvider", "WebGpuExecutionProvider"}
-            or any(type(v) is not int or v < 1 for v in [*counts.values(), *cpu.values()])
-            or "WebGpuExecutionProvider" not in counts
-            or counts.get("CPUExecutionProvider", 0) != sum(cpu.values())
-            or (cpu and not row["cpu_fallback_allowed"])):
+    if (set(counts) != {"WebGpuExecutionProvider"}
+            or any(type(v) is not int or v < 1 for v in counts.values())
+            or unavailable(row)):
         raise ValueError(f"Invalid WebGPU compute trace for {case}")

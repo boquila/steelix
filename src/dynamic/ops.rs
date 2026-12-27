@@ -395,7 +395,6 @@ pub(super) fn eval(
     n: &Node,
     x: &[&Value],
     kernel: &mut math::Kernel,
-    device: Option<&Accelerator>,
     scratch: &mut Scratch,
 ) -> Result<Results> {
     let v = x[0];
@@ -494,7 +493,7 @@ pub(super) fn eval(
             let Data::D(a) = &v.data else { unreachable!() };
             output(scratch, v.shape.clone(), a.iter().map(|f| f.floor()))
         }
-        "MatMul" | "Gemm" => kernel.run(n, x, device, scratch)?,
+        "MatMul" | "Gemm" => kernel.run(n, x, scratch)?,
         "LayerNormalization" | "BatchNormalization" | "Relu" | "LeakyRelu" | "Softmax" | "Cos"
         | "Sin" | "Erf" | "Sigmoid" | "Neg" | "Floor" => mapped(n, x, scratch)?,
         "ReduceMin" | "ReduceMax" | "ReduceSum" | "ReduceL2" | "ReduceMean" | "ArgMax"

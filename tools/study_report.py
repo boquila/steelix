@@ -9,6 +9,7 @@ from pathlib import Path
 
 import batch_scaling
 import point_cloud_report as profiles
+import webgpu_trace
 from latency_plot import bar_keys
 from matplotlib import pyplot as plt
 from matplotlib.patches import Rectangle
@@ -41,7 +42,7 @@ def _sha256(value):
 
 def _valid_execution(row, runtime, backend, batch, native):
     execution = row.get("execution_batch")
-    fallback = row.get("cpu_fallback_allowed")
+    fallback = row.get("cpu_fallback_allowed", False)
     if (
         type(execution) is not int
         or execution not in (1, batch)
@@ -63,13 +64,16 @@ def _valid_execution(row, runtime, backend, batch, native):
 def _matching_photo(item, runtime, backend):
     photo = item.get("photo_checks", {}).get(runtime, {}).get(backend, {})
     run = item.get(f"{runtime}-{backend}-{len(PHOTOS)}", {})
+    if "error" in photo:
+        return ((runtime, backend) == ("ort", "wgpu")
+                and photo["error"] == run.get("error") == webgpu_trace.UNSUPPORTED)
     digest = photo.get("input_sha256")
     return (
         _sha256(digest)
         and digest not in item.get("input_sha256", {}).values()
         and _valid_execution(photo, runtime, backend, len(PHOTOS), item["native"])
         and photo["execution_batch"] == run.get("execution_batch")
-        and photo["cpu_fallback_allowed"] is run.get("cpu_fallback_allowed")
+        and webgpu_trace.unavailable(photo) == webgpu_trace.unavailable(run)
     )
 
 
@@ -132,7 +136,8 @@ def validate_coverage(records, urls):
                         raise ValueError(
                             f"Photo inputs differ or execution changed for {name} {rt} {dev}"
                         )
-                    digests.add(checks[rt][dev]["input_sha256"])
+                    if "error" not in checks[rt][dev]:
+                        digests.add(checks[rt][dev]["input_sha256"])
             if len(digests) != 1:
                 raise ValueError(f"Photo inputs differ for {name}")
         for batch in BATCHES:
@@ -261,11 +266,7 @@ def collect():
                     if "error" in data:
                         if runtime == "steelix":
                             raise ValueError(f"{name} failed on {backend}")
-                        item[label]["error"] = (
-                            "CPU fallback required"
-                            if "fallback to CPU" in data["error"]
-                            else "runtime error"
-                        )
+                        item[label]["error"] = data["error"]
     for model in sorted(PHOTO_MODELS):
         item = records[model]
         photos = item["photo_checks"] = {}
@@ -279,15 +280,14 @@ def collect():
                     or photo["sha256"] != item["sha256"]
                     or photo.get("native") is not item["native"]
                     or photo["host"] != item["host"]
-                    or photo["device"] != item[f"{runtime}-{backend}-1"]["device"]
+                    or photo.get("device") != item[f"{runtime}-{backend}-4"].get("device")
                     or photo["model"] != model
                     or photo["shape"] != [4, *item["shape"][1:]]
                     or photo["backend"] != backend
                     or photo["runtime"] != runtime
                     or photo["binary_sha256"] != binaries[runtime]
-                    or runtime == "ort"
+                    or runtime == "ort" and "error" not in photo
                     and photo.get("ort_build") != item["ort_build"]
-                    or "error" in photo
                 ):
                     raise ValueError(
                         f"Inconsistent photo check for {model} {runtime} {backend}"
@@ -296,12 +296,13 @@ def collect():
                     k: photo[k]
                     for k in (
                         "input_sha256",
+                        "error",
                         "outputs",
                         "execution_batch",
                         "cpu_fallback_allowed",
                         "native_error",
                     )
-                    if k != "native_error" or k in photo
+                    if k in photo
                 }
     validate_coverage(records, [f"{name}.onnx" for name in MODELS])
     return records
@@ -344,7 +345,7 @@ def profile_rows(results, records):
 
 
 def latency(row):
-    if not row or "error" in row:
+    if not row or webgpu_trace.unavailable(row):
         return None
     return statistics.median(trial_times(row)) / 1e6
 
@@ -355,7 +356,7 @@ def trial_times(row):
 
 def clear_lead(a, b):
     """Report a practical margin only when every matched trial agrees."""
-    if not a or not b or "error" in a or "error" in b:
+    if not a or not b or webgpu_trace.unavailable(a) or webgpu_trace.unavailable(b):
         return False
     x, y = trial_times(a), trial_times(b)
     return (
@@ -392,7 +393,7 @@ def matches(item, runtime="steelix", *, backends=BACKENDS):
     return True
 
 
-def low_score_only(name, item, runtime="steelix"):
+def low_score_only(name, item, runtime="steelix", *, backends=BACKENDS):
     """Require independent photo and graph-optimization checks for flagged detectors."""
     if name not in PHOTO_MODELS:
         return False
@@ -407,10 +408,12 @@ def low_score_only(name, item, runtime="steelix"):
         )
 
     hashes = set()
-    for device in BACKENDS:
+    for device in backends:
         if not _matching_photo(item, runtime, device):
             return False
         photo = item["photo_checks"][runtime][device]
+        if "error" in photo:
+            return False
         hashes.add(photo["input_sha256"])
         # A synthetic four-sample run and the four-photo control are distinct.
         cases = [(b, item.get(f"{runtime}-{device}-{b}", {}), False) for b in BATCHES]
@@ -445,16 +448,27 @@ def low_score_only(name, item, runtime="steelix"):
     return len(hashes) == 1
 
 
+def tested(row, runtime):
+    batches = (1,) if row.get("profile") else BATCHES
+    return tuple(
+        dev for dev in BACKENDS
+        if all(not webgpu_trace.unavailable(row.get(f"{runtime}-{dev}-{b}", {})) for b in batches)
+    )
+
+
 def output_status(name, row, runtime="steelix"):
+    devices = tested(row, runtime)
+    if not devices:
+        return "missing"
     if name in PHOTO_MODELS:
-        if not low_score_only(name, row, runtime):
+        if not low_score_only(name, row, runtime, backends=devices):
             return "failed"
         photos = row["photo_checks"][runtime]
-        if not matches(row, runtime) or any(
-            photos[d]["outputs"][0]["outside"] for d in BACKENDS
+        if not matches(row, runtime, backends=devices) or any(
+            photos[d]["outputs"][0]["outside"] for d in devices
         ):
             return "low scores only"
-    return "matched" if matches(row, runtime) else "failed"
+    return "matched" if matches(row, runtime, backends=devices) else "failed"
 
 
 def win_count(records, backend, batch):
@@ -465,7 +479,7 @@ def win_count(records, backend, batch):
             continue
         compared += 1
         if clear_lead(a, b) and output_status(name, row) != "failed" and (
-            low_score_only(name, row, "ort")
+            low_score_only(name, row, "ort", backends=tested(row, "ort"))
             if name in PHOTO_MODELS
             else matches(row, "ort", backends=(backend,))
         ):
@@ -559,9 +573,9 @@ def chart(records, batch, path):
         if i % 2 == 0:
             ax.add_patch(Rectangle((0, y - 0.48), 100, 0.96, color="#f1f5f8", lw=0))
         title = model_label(name)
-        if not matches(record):
+        if not matches(record, backends=tested(record, "steelix")):
             title += " *"
-        if not matches(record, "ort"):
+        if not matches(record, "ort", backends=tested(record, "ort")):
             title += " °"
         label(0.4, y, title, 9, align="left")
         for backend, x, entries in panels:
@@ -572,12 +586,10 @@ def chart(records, batch, path):
             for runtime, value, dy in zip(RUNTIMES, (s, o), (-0.19, 0.19), strict=True):
                 color = entries[runtime][1]
                 key = f"{runtime}-{backend}-{batch}"
-                run = record[key]
-                hybrid = run.get("cpu_fallback_allowed") or run.get("device", "").endswith(" + CPU")
-                suffix = " ‡" if hybrid else ""
+                suffix = ""
                 if (
                     mixed
-                    and not hybrid
+                    and value is not None
                     and runtime == "steelix"
                     and backend == "wgpu"
                     and wgpu_api(record, batch) == api
@@ -586,17 +598,10 @@ def chart(records, batch, path):
                     suffix += " §"
                 if record[key].get("execution_batch", batch) != batch:
                     suffix += " †"
-                if s is None or o is None:
-                    label(
-                        x,
-                        y + dy,
-                        "—" if value is None else f"{value:,.2f} ms{suffix}",
-                        8,
-                        muted,
-                        align="left",
-                    )
+                if value is None:
+                    label(x, y + dy, "—", 8, muted, align="left")
                     continue
-                width = 19 * value / max(s, o)
+                width = 19 * value / max(s or value, o or value)
                 ax.add_patch(Rectangle((x, y + dy - 0.14), width, 0.28, fc=color, lw=0))
                 label(
                     x + width + 0.6, y + dy, f"{value:,.2f}{suffix}", 8.3, align="left"
@@ -612,10 +617,9 @@ def chart(records, batch, path):
             ):
                 factor += " ~"
             label(x + 32, y, factor, weight="bold")
-    cpu = "work" if any(r.get("profile") for r in records.values()) else "fallback"
-    caption = f"Raw mismatch   * Steelix   ° ORT.    ‡ CPU {cpu} allowed.    ~ Small or variable lead."
+    caption = "Raw mismatch   * Steelix   ° ORT.    ~ Small or variable lead."
     if missing:
-        caption += "    — Unavailable."
+        caption += "    — No result on this device alone."
     if portable:
         caption += "    § Portable Vulkan."
     if batch > 1:
@@ -673,9 +677,8 @@ def render(records, directory, profiles_file=None):
     version = first["ort_build"].split("git-branch=")[-1].split(",")[0]
     adapter = hardware_name(first["steelix-wgpu-1"]["device"])
     graphics = "Vulkan" if vulkan else "GPU"
-    wins = sum(
-        win_count(rows, device, b)[0] for b, rows in batches.items() for device in BACKENDS
-    )
+    counts = [win_count(rows, device, b) for b, rows in batches.items() for device in BACKENDS]
+    wins, compared = map(sum, zip(*counts))
     scheduled = sum(map(len, batches.values())) * len(BACKENDS)
     total = len(MANIFEST["models"])
     different = [name for name, row in records.items() if not matches(row)]
@@ -686,27 +689,24 @@ def render(records, directory, profiles_file=None):
     photo_failures = sorted(
         n
         for n in PHOTO_MODELS.intersection(records)
-        if any(not low_score_only(n, records[n], rt) for rt in RUNTIMES)
+        if any(output_status(n, records[n], rt) == "failed" for rt in RUNTIMES)
     )
-    ort_different = sorted(n for n, r in records.items() if not matches(r, "ort"))
+    ort_different = sorted(
+        n for n, r in records.items() if not matches(r, "ort", backends=tested(r, "ort"))
+    )
     caveats = []
-    if different and set(ort_different) == set(different) and not photo_failures and all(
-        n in PHOTO_MODELS
-        and matches(records[n], "ort", backends=("cpu",))
-        and records[n]["photo_checks"]["ort"]["cpu"]["outputs"][0]["outside"] == 0
-        for n in ort_different
-    ):
-        caveats.append(f"Steelix and ONNX Runtime WebGPU ({graphics}) exceeded tolerance on {titles(different)}.")
+    if different and set(ort_different) == set(different):
+        caveats.append(f"Both runtimes exceeded tolerance on {titles(different)}.")
     else:
         if different:
             caveats.append(f"Steelix differed on {titles(different)}.")
         if ort_different:
-            caveats.append(f"ONNX Runtime differences or missing outputs on {titles(ort_different)}.")
+            caveats.append(f"ONNX Runtime differed on {titles(ort_different)}.")
     if photo_failures:
         caveats.append(f"Failed detector checks on {titles(photo_failures)}.")
     elif set(different) == PHOTO_MODELS:
         caveats.append(
-            "Both runtimes matched all detections scoring ≥0.001 across four photos on both backends. "
+            "All measured paths matched detections scoring ≥0.001 on four photos. "
             "ONNX Runtime CPU optimizations also shifted lower scores."
         )
     rejected = sorted(
@@ -716,6 +716,7 @@ def render(records, directory, profiles_file=None):
             for device in BACKENDS
             for batch in BATCHES[1:]
             if item.get(f"ort-{device}-{batch}", {}).get("native_error")
+            and not webgpu_trace.unavailable(item[f"ort-{device}-{batch}"])
         }
     )
     joint = all(
@@ -744,9 +745,10 @@ def render(records, directory, profiles_file=None):
         for b in BATCHES[1:]
         for case in batch_scaling.hub_scaling(records, b)
         for pair in (case.cpu, case.wgpu)
+        if None not in pair
     ]
     if gains:
-        leads = sum(a > b for a, b in gains if a is not None and b is not None)
+        leads = sum(a > b for a, b in gains)
         batching += f" Steelix gained more from batching in {leads}/{len(gains)} comparisons."
     snapshot = paired_snapshot(records, directory)
     source = ""
@@ -754,9 +756,10 @@ def render(records, directory, profiles_file=None):
         rev = snapshot["revision"]
         source = f" · [Steelix `{rev[:7]}`](https://github.com/boquila/steelix/commit/{rev})"
     exceptions = "\n".join(filter(None, [" ".join(caveats), profiles.notes(results)]))
+    gaps = f" {scheduled - compared} pairs unavailable." if scheduled != compared else ""
     summary = f"""# BoquilaHub · {total} ONNX models
 
-**Steelix won {wins}/{scheduled} median latency comparisons** on CPU and {graphics} (Steelix WGPU vs ONNX Runtime WebGPU). Wins require ≥1.10× speedup, a lead every trial and passing output checks.
+**Steelix won {wins}/{compared} median latency comparisons** on CPU and {graphics} (Steelix WGPU vs ONNX Runtime WebGPU).{gaps} Wins require ≥1.10× speedup, a lead every trial and passing output checks.
 
 {exceptions}
 
@@ -782,7 +785,7 @@ def render(records, directory, profiles_file=None):
 | Speedup | ONNX Runtime ÷ Steelix time, median of trial medians |
 | Checks | Steelix on both backends, ONNX Runtime on the tested backend. Exact names, shapes, integers and masks. Float tolerance `0.0001 × (1 + abs(reference))`. |
 | Reference | ONNX Runtime CPU per input (Python {host["reference"]} for batches). The species sample also appeared in training. |
-| ‡ | Steelix used CPU alongside WGPU or ONNX Runtime allowed CPU fallback. |
+| — | No result on the selected device alone. |
 
 [Inputs](../tools/study.json) · [Reproduce](../tools/ultralytics/README.md#boquilahub) · Redraw with `python tools/study_report.py --render`.
 
