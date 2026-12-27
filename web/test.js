@@ -44,6 +44,9 @@ backend => {
             check(session.inputShape.join() === "1,2", "wrong input shape");
             check(session.outputNames.join() === "y", "wrong output name");
             check(session.outputShape(0).join() === "1,3", "wrong output shape");
+            for (const index of [-1, 1, NaN, Infinity, 0.5, 2 ** 32]) {
+                await rejects(() => session.outputShape(index), /invalid output index/);
+            }
             const [first] = await session.infer(new Float32Array([2, -3]));
             await rejects(() => session.infer(new Float32Array([2])), /shape/);
             if (backend === "webgpu") {
@@ -82,6 +85,13 @@ backend => {
         if (backend === "webgpu") {
             Object.defineProperty(navigator, "gpu", {value: undefined});
             await rejects(() => Session.webgpu(model), /adapter/);
+            const cpu = Session.cpu(model);
+            try {
+                const [out] = await cpu.infer([2, -3]);
+                check(out.join() === "-9,-11,-13", "CPU in combined package requires WebGPU");
+            } finally {
+                cpu.free();
+            }
         }
     }
 

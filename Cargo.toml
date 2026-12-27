@@ -19,7 +19,6 @@ include = [
     "!/src/capi/**",
     "/tests/**",
     "/examples/**",
-    "/web/README.md",
     "/docs/cli.md",
     "/docs/c-api.md",
     "/docs/logo.svg",

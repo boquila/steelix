@@ -71,11 +71,17 @@ impl Session {
     }
 
     #[wasm_bindgen(js_name = outputShape)]
-    pub fn output_shape(&self, index: usize) -> Result<Vec<usize>, JsError> {
-        self.outputs()
-            .get(index)
-            .map(|o| o.shape().to_vec())
-            .ok_or_else(|| JsError::new("invalid output index"))
+    pub fn output_shape(&self, index: f64) -> Result<Vec<usize>, JsError> {
+        // A JS number passed directly as usize would wrap or truncate first.
+        let outputs = self.outputs();
+        if !index.is_finite()
+            || index < 0.0
+            || index.fract() != 0.0
+            || index >= outputs.len() as f64
+        {
+            return Err(JsError::new("invalid output index"));
+        }
+        Ok(outputs[index as usize].shape().to_vec())
     }
 
     /// Return independent copies of every output in ONNX graph order.
