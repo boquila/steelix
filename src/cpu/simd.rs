@@ -834,16 +834,28 @@ vectorized! {
         // determines the number of storage words per 32 output channels.
         unsafe {
             if projection::compact(k, n, weights) {
-                project_packed::<MAX, POST, 16>(layout, [m, k, n], x, weights, dst, finish);
+                project_packed::<MAX, POST, 16, false>(layout, [m, k, n], x, weights, dst, finish);
             } else {
-                project_packed::<MAX, POST, 32>(layout, [m, k, n], x, weights, dst, finish);
+                project_packed::<MAX, POST, 32, false>(layout, [m, k, n], x, weights, dst, finish);
             }
         }
     }
 }
 
 vectorized! {
-    unsafe fn project_packed<const MAX: bool, const POST: bool, const WORDS: usize>(
+    pub(super) fn fp16([m, k, n]: [usize; 3], x: &[f32], weights: &[f32], dst: &mut [f32]) {
+        assert!(m * k <= x.len() && m * n == dst.len() && projection::compact(k, n, weights));
+        // SAFETY: Complete panels with a potentially masked final store.
+        unsafe {
+            project_packed::<false, false, 16, true>(
+                Panels::Direct, [m, k, n], x, weights, dst, |z, _, _| z,
+            );
+        }
+    }
+}
+
+vectorized! {
+    unsafe fn project_packed<const MAX: bool, const POST: bool, const WORDS: usize, const FP16: bool>(
         layout: Panels,
         [m, k, n]: [usize; 3],
         x: &[f32],
@@ -851,7 +863,7 @@ vectorized! {
         dst: &mut [f32],
         finish: impl Fn(Block, usize, usize) -> Block + Sync,
     ) {
-        if v::NARROW && !MAX && n.is_multiple_of(32) {
+        if v::NARROW && !MAX && !FP16 && n.is_multiple_of(32) {
             // SAFETY: project verified full input, output and packed panels.
             return unsafe { projection::columns::<WORDS>([m, k, n], x, weights, dst, finish) };
         }
@@ -898,7 +910,8 @@ vectorized! {
                     let mut acc = [[v::zero(); 2]; 8];
                     let rows = (end - i).min(8);
                     for t in 0..k {
-                        let [w0, w1] = projection::load::<WORDS>(b.as_ptr().add(t * WORDS));
+                        let ptr = b.as_ptr().add(t * WORDS);
+                        let [w0, w1] = if FP16 { v::unpack_fp16(ptr) } else { projection::load::<WORDS>(ptr) };
                         for (j, a) in acc.iter_mut().enumerate() {
                             let v = v::splat(*x.as_ptr().add((i + j.min(rows - 1)) * k + t));
                             a[0] = v::fmadd(v, w0, a[0]);

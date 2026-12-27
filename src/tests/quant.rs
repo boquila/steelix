@@ -11,7 +11,9 @@ fn byte(name: &str, dims: &[i64], data: Vec<u8>) -> Tensor {
 }
 
 fn quantized<B: Backend + 'static>(backend: impl Fn() -> B) {
-    shared_table(backend());
+    shared_table(backend(), 64, false);
+    shared_table(backend(), 37, true);
+    shared_table(backend(), 59, false);
     byte_rows(backend(), 3);
     byte_rows(backend(), 11);
     for (k, n, bits, asymmetric) in [
@@ -123,9 +125,19 @@ fn lookup(nodes: Vec<Node>, weights: Vec<Tensor>) -> Vec<u8> {
     m.encode_to_vec()
 }
 
-fn shared_table(backend: impl Backend + 'static) {
-    let (n, k) = (64, 48);
+fn shared_table(backend: impl Backend + 'static, n: usize, fp16: bool) {
+    let k = 47;
     let mut w: Vec<_> = (0..n * k).map(|i| (i % 63) as f32 * 0.125 - 4.).collect();
+    if fp16 {
+        // The two selected rows expose the smallest signed FP16 subnormals
+        // through both the lookup and the projection, including the tail.
+        w[0] = 1. + 1. / 1024.;
+        w[k] = -1. / 16_777_216.;
+        w[3 * k..4 * k].fill(0.);
+        w[3 * k] = 1.;
+        w[(n - 1) * k..].fill(0.);
+        w[(n - 1) * k] = 1. / 16_777_216.;
+    }
     let graph = |data: &[f32]| {
         lookup(
             vec![
@@ -140,7 +152,7 @@ fn shared_table(backend: impl Backend + 'static) {
     let (plan, _, _) = crate::import::load(&bytes, None).unwrap();
     assert!(matches!(
         plan.steps.last().unwrap().op,
-        crate::backend::Op::BfloatProjection { .. }
+        crate::backend::Op::HalfProjection { fp16: packed, .. } if packed == fp16
     ));
     assert_eq!(
         plan.slots
@@ -148,7 +160,7 @@ fn shared_table(backend: impl Backend + 'static) {
             .filter(|s| s.initial.is_some())
             .map(|s| s.size)
             .sum::<usize>(),
-        n * k / 2
+        n.next_multiple_of(32) * k / 2
     );
     let mut session = Session::builder()
         .with_backend(backend)

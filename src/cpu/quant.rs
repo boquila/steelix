@@ -8,13 +8,25 @@ pub(super) fn parameters(lo: f32, hi: f32, dst: &mut [f32]) {
     dst[1] = (-lo / dst[0]).round_ties_even().clamp(0., 255.);
 }
 
-pub(super) fn bfloat(table: &[f32], width: usize, row: usize, col: usize) -> f32 {
+pub(super) fn half(table: &[f32], width: usize, row: usize, col: usize, fp16: bool) -> f32 {
     let word = table[(row / 32 * width + col) * 16 + row % 16].to_bits();
-    f32::from_bits(if row % 32 < 16 {
+    let bits = if row % 32 < 16 {
         word << 16
     } else {
         word & 0xffff0000
-    })
+    };
+    if !fp16 {
+        return f32::from_bits(bits);
+    }
+    let sign = bits & 0x80000000;
+    let magnitude = (bits >> 16) & 0x7fff;
+    let value = if magnitude < 1024 {
+        (magnitude as f32 / 16_777_216.).to_bits()
+    } else {
+        let bias = if magnitude >= 0x7c00 { 224 } else { 112 };
+        (magnitude << 13) + (bias << 23)
+    };
+    f32::from_bits(sign | value)
 }
 
 pub(super) fn run<'a>(op: &Op, x: &[f32], src: &dyn Fn(usize) -> &'a [f32], dst: &mut [f32]) {
@@ -28,15 +40,15 @@ pub(super) fn run<'a>(op: &Op, x: &[f32], src: &dyn Fn(usize) -> &'a [f32], dst:
                 let i = idx as isize;
                 let i = if i < 0 { i + width as isize } else { i } as usize;
                 assert!(i < width, "gather index out of bounds");
-                if matches!(format, TableFormat::Bfloat16) {
+                if let TableFormat::Half { fp16 } = format {
                     for (j, out) in row.iter_mut().enumerate() {
-                        *out = bfloat(x, inner, i, j);
+                        *out = half(x, inner, i, j, fp16);
                     }
                 } else {
                     let words = &x[i * (inner / 4)..];
                     for (out, &bits) in row.as_chunks_mut::<4>().0.iter_mut().zip(words) {
                         *out = bits.to_le_bytes().map(|v| {
-                            if matches!(format, TableFormat::Int8) {
+                            if matches!(format, TableFormat::Byte { signed: true }) {
                                 f32::from(v as i8)
                             } else {
                                 f32::from(v)

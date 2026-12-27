@@ -376,24 +376,20 @@ impl Step {
                 inner,
                 format,
             } => {
-                let count = elements(&[width, inner])?;
-                let words = if matches!(format, super::TableFormat::Bfloat16) {
-                    if !width.is_multiple_of(32) {
-                        return None;
-                    }
-                    count / 2
+                let words = if matches!(format, super::TableFormat::Half { .. }) {
+                    elements(&[width.div_ceil(32), inner, 16])?
                 } else {
                     if !inner.is_multiple_of(4) {
                         return None;
                     }
-                    count / 4
+                    elements(&[width, inner])? / 4
                 };
                 need(&[words, rows(inner)?])
             }
-            BfloatProjection { k, n: cols } => {
-                cols.is_multiple_of(32)
-                    && need(&[elements(&[rows(cols)?, k])?, elements(&[k, cols])? / 2])
-            }
+            HalfProjection { k, n: cols, .. } => need(&[
+                elements(&[rows(cols)?, k])?,
+                elements(&[cols.div_ceil(32), k, 16])?,
+            ]),
             Gather {
                 width,
                 inner,

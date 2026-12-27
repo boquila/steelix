@@ -973,13 +973,22 @@ fn evaluate<'a>(op: &Op, x: &[f32], src: &dyn Fn(usize) -> &'a [f32], dst: &mut 
         return;
     }
     match *op {
-        Op::BfloatProjection { k, n } => {
-            let weights = &src(1)[..k * n / 2];
+        Op::HalfProjection { k, n, fp16 } => {
+            let weights = &src(1)[..k * n.div_ceil(32) * 16];
+            #[cfg(target_arch = "x86_64")]
+            let can_unpack = !fp16 || !v::NARROW || is_x86_feature_detected!("f16c");
+            #[cfg(target_arch = "aarch64")]
+            let can_unpack = true;
             #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-            if v::enabled() {
-                // SAFETY: Panel packing is identical to a compressed CPU projection.
+            if can_unpack && v::enabled() {
+                // SAFETY: Complete 32-column panels and the matching conversion ISA.
                 unsafe {
-                    simd::linear::<false>(Panels::Direct, [dst.len() / n, k, n], x, weights, dst);
+                    let shape = [dst.len() / n, k, n];
+                    if fp16 {
+                        simd::fp16(shape, x, weights, dst);
+                    } else {
+                        simd::linear::<false>(Panels::Direct, shape, x, weights, dst);
+                    }
                 }
                 return;
             }
@@ -987,7 +996,7 @@ fn evaluate<'a>(op: &Op, x: &[f32], src: &dyn Fn(usize) -> &'a [f32], dst: &mut 
                 *out = x[i / n * k..][..k]
                     .iter()
                     .enumerate()
-                    .map(|(j, &a)| a * super::quant::bfloat(weights, k, i % n, j))
+                    .map(|(j, &a)| a * super::quant::half(weights, k, i % n, j, fp16))
                     .sum();
             });
         }

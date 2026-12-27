@@ -35,7 +35,7 @@ struct Builder {
     integral: HashSet<String>,
     // Signedness of tensors that store exact bytes in FP32.
     bytes: HashMap<String, bool>,
-    packed: HashMap<String, Data>,
+    packed: HashMap<String, (Data, TableFormat)>,
     private_weights: HashSet<usize>,
 }
 
@@ -469,7 +469,8 @@ pub(crate) fn load_from(
             let shape = dims(&t.dims)?;
             let bytes = quant::bytes(t, size(&shape)?)?;
             let data = b.packed_blocks(&bytes, shape)?;
-            b.packed.insert(name, data);
+            b.packed
+                .insert(name, (data, TableFormat::Byte { signed: false }));
         } else if !has_subgraphs
             && let Some(data) = b.table(&name, &mut t, &g.nodes, &uses, &mut skip)?
         {

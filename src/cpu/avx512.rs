@@ -49,3 +49,11 @@ pub(super) unsafe fn unpack_bfloat(p: *const f32) -> [Block; 2] {
         _mm512_castsi512_ps(_mm512_and_si512(bits, _mm512_set1_epi32(-65536))),
     ]
 }
+
+#[inline]
+#[target_feature(enable = "avx512f")]
+pub(super) unsafe fn unpack_fp16(p: *const f32) -> [Block; 2] {
+    // SAFETY: Each row holds sixteen complete pairs.
+    let bits = unsafe { _mm512_loadu_si512(p.cast()) };
+    [bits, _mm512_srli_epi32::<16>(bits)].map(|v| _mm512_cvtph_ps(_mm512_cvtepi32_epi16(v)))
+}

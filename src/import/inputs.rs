@@ -230,7 +230,8 @@ impl Builder {
                 self.integral.insert(key.to_owned());
                 if keep {
                     let data = self.packed_blocks(bytes, vec![table.rows, table.width])?;
-                    self.packed.insert(key.to_owned(), data);
+                    self.packed
+                        .insert(key.to_owned(), (data, TableFormat::Byte { signed }));
                     continue;
                 }
             }

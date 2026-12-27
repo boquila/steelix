@@ -194,3 +194,15 @@ pub(in crate::cpu) unsafe fn unpack_bfloat(p: *const f32) -> [Block; 2] {
         bits.map(|b| vreinterpretq_f32_u32(vandq_u32(b, vdupq_n_u32(0xffff0000)))),
     ]
 }
+
+#[inline]
+#[target_feature(enable = "neon")]
+pub(in crate::cpu) unsafe fn unpack_fp16(p: *const f32) -> [Block; 2] {
+    // SAFETY: Each row holds sixteen complete pairs.
+    let bits = unsafe { load(p) }.map(|v| vreinterpretq_u32_f32(v));
+    let convert = |x| vcvt_f32_f16(vreinterpret_f16_u16(x));
+    [
+        bits.map(|v| convert(vmovn_u32(v))),
+        bits.map(|v| convert(vshrn_n_u32::<16>(v))),
+    ]
+}

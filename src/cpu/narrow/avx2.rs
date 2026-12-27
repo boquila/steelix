@@ -220,3 +220,20 @@ pub(in crate::cpu) unsafe fn unpack_bfloat(p: *const f32) -> [Block; 2] {
         bits.map(|b| _mm256_castsi256_ps(_mm256_and_si256(b, _mm256_set1_epi32(-65536)))),
     ]
 }
+
+#[inline]
+#[target_feature(enable = "avx2,fma,f16c")]
+pub(in crate::cpu) unsafe fn unpack_fp16(p: *const f32) -> [Block; 2] {
+    // SAFETY: Each row holds sixteen complete pairs.
+    let bits = unsafe { load(p) }.map(|v| _mm256_castps_si256(v));
+    let convert = |x| {
+        _mm256_cvtph_ps(_mm_packus_epi32(
+            _mm256_castsi256_si128(x),
+            _mm256_extracti128_si256::<1>(x),
+        ))
+    };
+    [
+        bits.map(|v| convert(_mm256_and_si256(v, _mm256_set1_epi32(65535)))),
+        bits.map(|v| convert(_mm256_srli_epi32::<16>(v))),
+    ]
+}

@@ -215,9 +215,8 @@ pub enum Reduction {
 }
 #[derive(Debug, Clone, Copy)]
 pub enum TableFormat {
-    UInt8,
-    Int8,
-    Bfloat16,
+    Byte { signed: bool },
+    Half { fp16: bool },
 }
 
 /// The cache stores heads contiguously, the new projection stores tokens contiguously.
@@ -294,10 +293,11 @@ pub enum Op {
         inner: usize,
         format: TableFormat,
     },
-    /// Multiply by the transpose of a table of 32-row BF16 panels.
-    BfloatProjection {
+    /// Multiply by the transpose of a table of exact FP16 or BF16 panels.
+    HalfProjection {
         k: usize,
         n: usize,
+        fp16: bool,
     },
     /// Independent row indices for each outer block of a batched table.
     GatherRows {

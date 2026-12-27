@@ -25,10 +25,25 @@ pub(super) fn bytes(t: Tensor, len: usize) -> Result<Bytes> {
     })
 }
 
+// Encode finite IEEE binary16 values without rounding. A subnormal is an
+// integer number of 2^-24 units, including either sign of zero.
+fn fp16_bits(v: f32) -> Option<u32> {
+    let magnitude = v.abs().to_bits();
+    let sign = (v.to_bits() >> 16) & 0x8000;
+    if magnitude < (113 << 23) {
+        let units = v.abs() * 16_777_216.;
+        let bits = units as u32;
+        (bits as f32 == units).then_some(sign | bits)
+    } else {
+        (magnitude < (143 << 23) && magnitude & 8191 == 0)
+            .then(|| sign | ((magnitude >> 13) - (112 << 10)))
+    }
+}
+
 impl Builder {
     // Keep byte matrices packed. When the same FP32 table is transposed
     // for a projection, share the CPU's 32-column panels if every value
-    // has an exact bfloat16 representation. No floating-point rounding.
+    // has an exact representation in the same 16-bit format.
     pub(super) fn table<'a>(
         &mut self,
         name: &String,
@@ -36,7 +51,7 @@ impl Builder {
         nodes: &'a [Node],
         uses: &HashMap<&String, usize>,
         skip: &mut HashSet<&'a String>,
-    ) -> Result<Option<Data>> {
+    ) -> Result<Option<(Data, TableFormat)>> {
         let &[rows, cols] = t.dims.as_slice() else {
             return Ok(None);
         };
@@ -61,14 +76,15 @@ impl Builder {
         let len = size(&shape)?;
         if t.dtype != 1 {
             self.integral.insert(name.to_owned());
-            self.bytes.insert(name.to_owned(), t.dtype == 3);
+            let signed = t.dtype == 3;
+            self.bytes.insert(name.to_owned(), signed);
             let raw = bytes(std::mem::take(t), len)?;
-            return self.packed_blocks(&raw, shape).map(Some);
+            return Ok(Some((
+                self.packed_blocks(&raw, shape)?,
+                TableFormat::Byte { signed },
+            )));
         }
-        if rows % 32 != 0
-            || t.floats.len() != len
-            || !t.floats.iter().take(32).all(|v| v.to_bits() & 65535 == 0)
-        {
+        if rows < 16 || t.floats.len() != len {
             return Ok(None);
         }
         let Some(transpose) = nodes.iter().find(|n| {
@@ -85,35 +101,45 @@ impl Builder {
             || !nodes
                 .iter()
                 .any(|n| n.op == "MatMul" && n.input.get(1) == Some(transposed))
-            || t.floats.iter().fold(0u32, |bits, x| bits | x.to_bits()) & 65535 != 0
         {
             return Ok(None);
         }
+        let fp16 = t.floats.iter().any(|v| v.to_bits() & 65535 != 0);
+        if fp16 && !t.floats.iter().all(|&v| fp16_bits(v).is_some()) {
+            return Ok(None);
+        }
+        let format = TableFormat::Half { fp16 };
         let cols = cols as usize;
         // Pack one panel at a time toward the front of the existing buffer.
-        let mut panel = vec![0.; 16 * cols];
-        for i in 0..rows as usize / 32 {
+        let panels = (rows as usize).div_ceil(32);
+        let mut panel = vec![0u32; 16 * cols];
+        for i in 0..panels {
             let from = i * 32 * cols;
-            let src = &t.floats[from..][..32 * cols];
-            for j in 0..16 {
-                for k in 0..cols {
-                    panel[k * 16 + j] = f32::from_bits(
-                        (src[j * cols + k].to_bits() >> 16) | src[(j + 16) * cols + k].to_bits(),
-                    );
+            let src = &t.floats[from..];
+            panel.fill(0);
+            for (j, row) in src.chunks_exact(cols).take(32).enumerate() {
+                for (k, &v) in row.iter().enumerate() {
+                    let bits = if fp16 {
+                        fp16_bits(v).unwrap()
+                    } else {
+                        v.to_bits() >> 16
+                    };
+                    panel[k * 16 + j % 16] |= bits << (j / 16 * 16);
                 }
             }
-            t.floats[from / 2..][..16 * cols].copy_from_slice(&panel);
+            t.floats[from / 2..][..16 * cols].copy_from_slice(bytemuck::cast_slice(&panel));
         }
-        t.floats.truncate(len / 2);
+        t.floats.truncate(panels * 16 * cols);
         t.floats.shrink_to_fit();
         let data = Data {
             id: self.buffer(std::mem::take(&mut t.floats)),
             shape,
             nhwc: false,
         };
-        self.packed.insert(transposed.clone(), data.clone());
+        self.packed
+            .insert(transposed.clone(), (data.clone(), format));
         skip.insert(transposed);
-        Ok(Some(data))
+        Ok(Some((data, format)))
     }
 
     pub(super) fn table_op(&mut self, n: &Node) -> Result<Option<Data>> {
@@ -122,9 +148,10 @@ impl Builder {
             "MatMul" => n.arg(1)?,
             _ => return Ok(None),
         };
-        let Some(table) = self.packed.get(key) else {
+        let Some((table, format)) = self.packed.get(key) else {
             return Ok(None);
         };
+        let format = *format;
         let id = table.id;
         let &[rows, k] = table.shape.as_slice() else {
             bail!("expected a packed matrix")
@@ -135,11 +162,6 @@ impl Builder {
             size(&input.shape)?;
             input.shape.push(k);
             let d = self.alloc(input.shape, false)?;
-            let format = match self.bytes.get(key) {
-                Some(true) => TableFormat::Int8,
-                Some(false) => TableFormat::UInt8,
-                None => TableFormat::Bfloat16,
-            };
             self.emit(
                 &d,
                 vec![id, input.id],
@@ -153,7 +175,14 @@ impl Builder {
         } else {
             let (shape, _) = matrix_shape(input.shape, &[k, rows])?;
             let d = self.alloc(shape, false)?;
-            self.emit(&d, vec![input.id, id], Op::BfloatProjection { k, n: rows });
+            let TableFormat::Half { fp16 } = format else {
+                bail!("expected a 16-bit projection")
+            };
+            self.emit(
+                &d,
+                vec![input.id, id],
+                Op::HalfProjection { k, n: rows, fp16 },
+            );
             Ok(Some(d))
         }
     }
@@ -198,7 +227,7 @@ impl Builder {
         );
         let blocks = k.div_ceil(block);
         let key = node.arg(1)?;
-        let w = if let Some(data) = self.packed.get(key) {
+        let w = if let Some((data, _)) = self.packed.get(key) {
             data.clone()
         } else {
             ensure!(
@@ -366,7 +395,7 @@ impl Builder {
             "expected byte matrices and optional zero points"
         );
         let key = node.arg(1)?;
-        let (b, raw) = if let Some(b) = self.packed.remove(key) {
+        let (b, raw) = if let Some((b, _)) = self.packed.remove(key) {
             self.private_weights.insert(b.id);
             (b, true)
         } else {

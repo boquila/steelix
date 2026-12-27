@@ -193,8 +193,8 @@ fn standard(s: &Step, skip_padding: bool, target: Target<'_>) -> Program {
     if let Some(reduce) = reduction::parallel(s) {
         return cleared(reduce);
     }
-    if let Op::BfloatProjection { k, n } = s.op {
-        return cleared(matmul::bfloat_panels(k, n, s.len));
+    if let Op::HalfProjection { k, n, fp16 } = s.op {
+        return cleared(matmul::half_panels(k, n, s.len, fp16));
     }
     if let Op::MatMulNBits {
         k,
@@ -335,18 +335,20 @@ fn standard(s: &Step, skip_padding: bool, target: Target<'_>) -> Program {
             format,
         } => {
             types[0] = "u32";
-            let (cols, read) = if matches!(format, TableFormat::Bfloat16) {
+            let (cols, read) = if let TableFormat::Half { fp16 } = *format {
+                let pair = matmul::pair(fp16);
                 (
                     *inner,
                     format!(
                         "let word=a[(row/32u*{inner}u+col)*16u+row%16u];
-                    dst[i]=bitcast<f32>(select(word&0xffff0000u,word<<16u,row%32u<16u));"
+                    {pair}
+                    dst[i]=pair[row%32u/16u];"
                     ),
                 )
             } else {
                 count /= 4;
                 types[2] = "vec4<f32>";
-                let unpack = if matches!(format, TableFormat::Int8) {
+                let unpack = if matches!(format, TableFormat::Byte { signed: true }) {
                     "unpack4xI8"
                 } else {
                     "unpack4xU8"

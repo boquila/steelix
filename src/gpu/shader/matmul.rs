@@ -3,12 +3,29 @@ use crate::gpu::join::Layout;
 use crate::gpu::projection::{self, Store, dense};
 use std::fmt::Write;
 
+pub(super) fn pair(fp16: bool) -> &'static str {
+    if fp16 {
+        // Bit expansion keeps half subnormals even on downlevel adapters
+        // that do not support unpack2x16float.
+        "let bits=vec2<u32>(word,word>>16u);
+        let sign=(bits<<vec2<u32>(16u))&vec2<u32>(0x80000000u);
+        let mag=bits&vec2<u32>(0x7fffu);
+        let bias=select(vec2<u32>(0x38000000u),vec2<u32>(0x70000000u),mag>=vec2<u32>(0x7c00u));
+        let normal=(mag<<vec2<u32>(13u))+bias;
+        let subnormal=bitcast<vec2<u32>>(vec2<f32>(mag)*(1.0/16777216.0));
+        let pair=bitcast<vec2<f32>>(sign|select(normal,subnormal,mag<vec2<u32>(1024u)));"
+    } else {
+        "let pair=bitcast<vec2<f32>>(vec2<u32>(word<<16u,word&0xffff0000u));"
+    }
+}
+
 // Each pair holds two columns 16 positions apart. Reduce eight strips
 // along K, preserving the original FP32 values and accumulation type.
-pub(super) fn bfloat_panels(k: usize, n: usize, len: usize) -> (String, [u32; 2]) {
-    let groups = len / 32;
+pub(super) fn half_panels(k: usize, n: usize, len: usize, fp16: bool) -> (String, [u32; 2]) {
+    let panels = n.div_ceil(32);
+    let groups = len / n * panels;
     let gx = groups.min(65535);
-    let panels = n / 32;
+    let pair = pair(fp16);
     let code = format!(
         "
         @group(0) @binding(0) var<storage,read> x:array<f32>;
@@ -23,7 +40,7 @@ pub(super) fn bfloat_panels(k: usize, n: usize, len: usize) -> (String, [u32; 2]
             var sum=vec2<f32>(0.);
             for(var j=lane/16u;j<{k}u;j+=8u){{
                 let word=w[(base+j)*16u+lane%16u];
-                let pair=bitcast<vec2<f32>>(vec2<u32>(word<<16u,word&0xffff0000u));
+                {pair}
                 sum=fma(vec2<f32>(x[row*{k}u+j]),pair,sum);
             }}
             partial[lane]=sum;
@@ -32,8 +49,9 @@ pub(super) fn bfloat_panels(k: usize, n: usize, len: usize) -> (String, [u32; 2]
                 if lane<span {{partial[lane]+=partial[lane+span];}}
             }}
             if lane<16u {{
-                dst[i*32u+lane]=partial[lane].x;
-                dst[i*32u+lane+16u]=partial[lane].y;
+                let col=i%{panels}u*32u+lane;
+                if col<{n}u {{dst[row*{n}u+col]=partial[lane].x;}}
+                if col+16u<{n}u {{dst[row*{n}u+col+16u]=partial[lane].y;}}
             }}
         }}"
     );
