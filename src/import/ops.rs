@@ -113,7 +113,7 @@ impl Builder {
             "ConstantOfShape" => n
                 .attr("value")
                 .and_then(|v| v.t.as_ref())
-                .is_some_and(|t| matches!(t.dtype, 7 | 9)),
+                .is_some_and(|t| matches!(t.dtype, 6 | 7 | 9)),
             "Where" => self.integral.contains(n.arg(1)?),
             _ => first,
         };

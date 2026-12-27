@@ -167,6 +167,36 @@ fn wgpu_scalar_branch_reuses_each_plan() -> crate::Result<()> {
 }
 
 #[test]
+fn int32_fill_keeps_integer_division() -> crate::Result<()> {
+    let mut fill = node("ConstantOfShape", &["shape"], &["a"]);
+    fill.attrs.push(Attr {
+        name: "value".into(),
+        t: Some(Tensor {
+            dims: vec![1],
+            dtype: 6,
+            int32_data: vec![3],
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    let bytes = model(
+        &[1],
+        vec![
+            fill,
+            node("Cast", &["x"], &["b"]).with_int("to", 6),
+            node("Div", &["a", "b"], &["y"]),
+            cast("y", "out"),
+        ],
+        vec![integers("shape", &[1])],
+        &["out"],
+    );
+    let mut session = Session::from_memory(&bytes)?;
+    let y = session.run(inputs![TensorRef::from_slice([1], &[2.])?])?;
+    assert_eq!(y[0].as_slice(), [1.]);
+    Ok(())
+}
+
+#[test]
 fn mixed_integer_and_boolean_feeds_preserve_types_and_values() -> crate::Result<()> {
     let bytes = graph(
         &[("n", 6, &[3]), ("condition", 9, &[3]), ("x", 1, &[3])],
