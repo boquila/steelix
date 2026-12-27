@@ -159,7 +159,7 @@ def validate_webgpu(data):
                     raise ValueError(f"Mislabeled WebGPU check for {api}")
                 if counts[row["batch"]] != (0 if "error" in row else 5):
                     raise ValueError(f"Incomplete or mixed WebGPU trials for {api}")
-                if not webgpu_trace.unavailable(row):
+                if "error" not in row:
                     webgpu_trace.validate(row, (data["model"], row["batch"], api))
 
 

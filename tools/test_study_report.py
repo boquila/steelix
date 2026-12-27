@@ -393,7 +393,7 @@ class StudyReportTests(unittest.TestCase):
                         pair = [
                             self.rows[name][f"{rt}-{device}-{b}"] for b in (1, batch)
                         ]
-                        if any(map(webgpu_trace.unavailable, pair)):
+                        if any("error" in run for run in pair):
                             self.assertIsNone(value)
                             continue
                         one, larger = (
@@ -419,7 +419,7 @@ class StudyReportTests(unittest.TestCase):
         self.assertEqual(colors[:4], expected)
         self.assertEqual(colors[-4:], expected)
 
-    def test_unverified_gpu_measurements_never_produce_a_bar_or_speedup(self):
+    def test_webgpu_sessions_are_shown_but_mixed_steelix_runs_are_excluded(self):
         row = deepcopy(self.rows["dinov3-vits16"])
         row["steelix-wgpu-1"]["device"] = row["ort-wgpu-1"]["device"] + " (Vulkan HAL)"
         for hybrid in (True, False):
@@ -431,8 +431,9 @@ class StudyReportTests(unittest.TestCase):
                 chart(records, 1, None)
             labels = [t.get_text() for t in saved.call_args.args[0].axes[0].texts]
             self.assertEqual(any("§" in t for t in labels), not hybrid)
-            self.assertEqual(win_count(records, "wgpu", 1), (0, 0))
-            self.assertEqual(labels.count("—"), 5 if hybrid else 4)
+            self.assertTrue(any("WebGPU may use CPU" in t for t in labels))
+            self.assertEqual(win_count(records, "wgpu", 1), (1, 1) if hybrid else (2, 2))
+            self.assertEqual(labels.count("—"), 2 if hybrid else 0)
 
     def test_snapshot_requires_one_matching_pair_of_executables(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -10,7 +10,6 @@ import latency_plot
 import performance_gate
 from benchmark_io import valid_timing, write_csv
 from study import SPECIESNET
-from webgpu_trace import unavailable
 
 RUNTIMES = {"steelix": "Steelix", "ort": "ONNX Runtime"}
 DEVICES = {"cpu": "CPU", "wgpu": "GPU"}
@@ -63,21 +62,6 @@ def backend_name(runtime, backend, device):
 
 def percentile(values, p):
     return sorted(values)[ceil(len(values) * p / 100) - 1]
-
-
-def missing_gpu(model, row):
-    if row["backend"] != "wgpu":
-        return False
-    # External token tables are gathered on the host before inference.
-    if row["runtime"] == "steelix":
-        return unavailable(row) or "tokens_per_passage" in model["inputs"][str(row["batch"])]
-    if "mode" in row:
-        # Placement is traced once per route, outside the measured passes.
-        route = model["windows_webgpu"] if row.get("webgpu_api") == "d3d12" else model
-        check, = (c for c in route["checks"] if c["backend"] == "wgpu"
-                  and c["runtime"] == "ort" and c["batch"] == row["batch"])
-        return unavailable(row, check)
-    return unavailable(row)
 
 
 def trial_row(record):
@@ -210,7 +194,7 @@ def summarize(data, rows):
         (c["batch"], rt if c["runtime"] == "ort" else "steelix")
         for group, rt in ((data, "ort"), (windows or {}, "windows"))
         for c in group.get("checks", [])
-        if missing_gpu(data, c)
+        if "error" in c
     }
     for device_name in DEVICES.values():
         for batch in m["batch_sizes"]:
@@ -553,7 +537,7 @@ def document(results):
 
     def checks(item):
         return [c for c in item["checks"] + item.get("windows_webgpu", {}).get("checks", [])
-                if not missing_gpu(item, c)]
+                if "error" not in c]
 
     checked = [c["outputs"] for item, _ in results for c in checks(item)]
     passed = sum(
@@ -619,7 +603,13 @@ def document(results):
         "Steelix WGPU/Vulkan vs the faster ONNX Runtime WebGPU median (Vulkan or Direct3D 12) per case."
         if windows else f"Steelix {api} vs ONNX Runtime {baseline}."
     )
-    gaps = f" {missing} GPU-only comparisons unavailable." if missing else ""
+    gaps = f" {missing} GPU comparisons unavailable." if missing else ""
+    cpu_ops = [MODELS[item["model"]][0] for item, _ in results
+               if any(c.get("cpu_ops") for c in checks(item))]
+    if cpu_ops:
+        graphics += f" WebGPU ran some operations on CPU for {' and '.join(cpu_ops)}."
+    if text:
+        graphics += " Steelix looked up EmbeddingGemma tokens on CPU before upload."
     reproduce = (
         "[Run the benchmark](../tools/ultralytics/README.md#match-the-graphics-api) · "
         "[Redraw](../tools/ultralytics/README.md#redraw-without-inference)"
@@ -733,7 +723,7 @@ def publish(data, docs):
         groups = summarize(model, trials)
         results.append((model, groups))
         rows.extend(trial_row(t) for group in (model, model.get("windows_webgpu", {}))
-                    for t in group.get("trials", []) if not missing_gpu(model, t))
+                    for t in group.get("trials", []))
     plots(results, assets)
     performance_gate.chart(results, MODELS, assets / "performance-by-metric.png")
     overview(results, assets / "performance-overview.png")

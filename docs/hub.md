@@ -1,9 +1,9 @@
 # BoquilaHub · 54 ONNX models
 
-**Steelix won 262/262 median latency comparisons** on CPU and Vulkan (Steelix WGPU vs ONNX Runtime WebGPU). 62 Vulkan pairs unavailable. Wins require ≥1.10× speedup, a lead every trial and passing output checks.
+**Steelix won 306/306 median latency comparisons** on CPU and Vulkan (Steelix WGPU vs ONNX Runtime WebGPU). 18 Vulkan pairs unavailable. Timings include any CPU operations used by WebGPU. Wins require ≥1.10× speedup, a lead every trial and passing output checks.
 
-Steelix differed on CAI UK YOLO10x, CAI UK YOLO26x. All measured paths matched detections scoring ≥0.001 on four photos. ONNX Runtime CPU optimizations also shifted lower scores.
-- **ONNX Runtime WebGPU/Vulkan and ONNX Runtime WebGPU/D3D12 unavailable** on 18 profiled models.
+Both runtimes exceeded tolerance on CAI UK YOLO10x, CAI UK YOLO26x. All measured paths matched detections scoring ≥0.001 on four photos. ONNX Runtime CPU optimizations also shifted lower scores.
+- **ONNX Runtime WebGPU/Vulkan and ONNX Runtime WebGPU/D3D12 unavailable in GPU-only runs** on 18 models.
 
 ![Time and speedup per input](assets/hub-batch-1.png)
 
@@ -38,7 +38,7 @@ Steelix `6beae006f9a6` · 3 trials × 10 calls after 2 warm-ups, rotating order.
 
 ## Batching
 
-Steelix ran whole batches. ONNX Runtime ran 23 fixed-size exports sequentially. It retried OWL sequentially after a batch error. Steelix gained more from batching in 35/54 comparisons. Gains compare each runtime’s throughput with batch 1. One scan counts as one input.
+Steelix ran whole batches. ONNX Runtime ran 23 fixed-size exports sequentially. It retried OWL sequentially after a batch error. Steelix gained more from batching in 39/78 comparisons. Gains compare each runtime’s throughput with batch 1. One scan counts as one input.
 
 ![Throughput gains on variable batches](assets/hub-batching.png)
 
@@ -73,7 +73,7 @@ Steelix ran whole batches. ONNX Runtime ran 23 fixed-size exports sequentially. 
 | Speedup | ONNX Runtime ÷ Steelix time, median of trial medians |
 | Checks | Steelix on both backends, ONNX Runtime on the tested backend. Exact names, shapes, integers and masks. Float tolerance `0.0001 × (1 + abs(reference))`. |
 | Reference | ONNX Runtime CPU per input (Python 1.27.0 for batches). The species sample also appeared in training. |
-| — | No result on the selected device alone. |
+| — | No measurement. |
 
 [Inputs](../tools/study.json) · [Reproduce](../tools/ultralytics/README.md#boquilahub) · Redraw with `python tools/study_report.py --render`.
 

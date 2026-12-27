@@ -113,5 +113,5 @@ Run `python tools/ultralytics/dawn.py` in an x64 MSVC developer shell with CMake
 ## What runs
 
 - Identical ONNX bytes and inputs in separate processes. Helpers use eight person crops and bus photo signs.
-- ONNX Runtime 1.31.0 CPU reference. Repeat mismatches with graph optimizations disabled. GPU results require all model operations on GPU.
+- ONNX Runtime 1.31.0 CPU reference. Repeat mismatches with graph optimizations disabled. New WebGPU runs disable CPU fallback. Archived comparisons include it where used.
 - `cold-load` and `cold-memory` verify writes to fresh NVIDIA shader caches. The OS file cache persists.

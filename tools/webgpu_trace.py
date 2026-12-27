@@ -7,14 +7,18 @@ UNSUPPORTED = "GPU-only unsupported"
 ORT_CPU_REQUIRED = "fallback to CPU EP has been explicitly disabled"
 
 
+def missing(row):
+    """Keep measured WebGPU sessions in end-to-end runtime comparisons."""
+    return "error" in row or row.get("device", "").endswith(" + CPU")
+
+
 def unavailable(row, check=None):
     """Keep archived mixed-device runs out of GPU comparisons."""
     counts = row.get("provider_nodes", (check or {}).get("provider_nodes", {}))
     gpu = counts.get("WebGpuExecutionProvider")
     return (
-        "error" in row
+        missing(row)
         or (bool(row.get("cpu_fallback_allowed")) and (type(gpu) is not int or gpu < 1))
-        or row.get("device", "").endswith(" + CPU")
         or bool(row.get("cpu_ops"))
         or "CPUExecutionProvider" in counts
     )
@@ -54,7 +58,11 @@ def summarize(events):
 def validate(row, case):
     """Check compute placement separately from data transfers."""
     counts = row.get("provider_nodes", {})
-    if (set(counts) != {"WebGpuExecutionProvider"}
-            or any(type(v) is not int or v < 1 for v in counts.values())
-            or unavailable(row)):
+    cpu = row.get("cpu_ops", {})
+    if ("WebGpuExecutionProvider" not in counts
+            or counts.keys() - {"CPUExecutionProvider", "WebGpuExecutionProvider"}
+            or any(type(v) is not int or v < 1 for v in (*counts.values(), *cpu.values()))
+            or counts.get("CPUExecutionProvider", 0) != sum(cpu.values())
+            or (cpu and row.get("cpu_fallback_allowed") is not True)
+            or missing(row)):
         raise ValueError(f"Invalid WebGPU compute trace for {case}")

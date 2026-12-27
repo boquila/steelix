@@ -9,7 +9,7 @@ from statistics import mean, median
 from unittest.mock import patch
 
 from latency_plot import chart
-from performance_report import MODELS, STEM, missing_gpu, summarize, trial_row
+from performance_report import MODELS, STEM, summarize, trial_row
 
 
 class LatencyPlotTests(unittest.TestCase):
@@ -34,7 +34,7 @@ class LatencyPlotTests(unittest.TestCase):
                     for runtime, record in series:
                         check, = (c for c in record["checks"] if c["backend"] == backend
                                   and c["batch"] == batch and c["runtime"] == runtime)
-                        if missing_gpu(model, check):
+                        if "error" in check:
                             gaps += 1
                             continue
                         trials = [

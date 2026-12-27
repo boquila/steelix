@@ -4,7 +4,7 @@ from dataclasses import dataclass, replace
 from statistics import median
 
 import latency_plot
-from webgpu_trace import unavailable
+from webgpu_trace import missing
 
 
 @dataclass(frozen=True)
@@ -48,7 +48,7 @@ def suite_scaling(results, models, batch):
 
 def rate(run, batch):
     """Median inputs per second across independently timed trials."""
-    if not run or unavailable(run) or not run.get("trials"):
+    if not run or missing(run) or not run.get("trials"):
         return None
     return median(
         1e9 * batch * len(t["latency_ns"]) / t["elapsed_ns"] for t in run["trials"]

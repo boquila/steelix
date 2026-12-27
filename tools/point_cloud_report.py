@@ -355,7 +355,9 @@ def notes(results):
         for device, _, pair in groups:
             for route, row in pair.items():
                 if row["status"] != "matched" or "samples_per_second" not in row:
-                    issue = "output differences" if row["status"] == "different" else "unavailable"
+                    issue = "unavailable in GPU-only runs" if device == "GPU" else "unavailable"
+                    if row["status"] == "different":
+                        issue = "output differences"
                     key = (backend_label(route, device, row), issue)
                     exceptions.setdefault(key, []).append(model["model"])
             rates = {r: v["samples_per_second"] for r, v in pair.items()
@@ -375,7 +377,7 @@ def notes(results):
         grouped.setdefault((issue, tuple(names)), []).append(backend)
     lines = [
         f"**{' and '.join(backends)} {issue}** "
-        + (f"on {len(names)} profiled models." if issue == "unavailable" and len(names) == len(results)
+        + (f"on {len(names)} models." if issue.startswith("unavailable") and len(names) == len(results)
            else f"on {', '.join(names)}.")
         for (issue, names), backends in grouped.items()
     ]
