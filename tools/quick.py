@@ -1,7 +1,6 @@
 """Time one Steelix change and check the outputs against ONNX Runtime CPU."""
 import argparse
 from concurrent.futures import ThreadPoolExecutor
-from importlib import import_module
 import json
 import os
 from pathlib import Path
@@ -180,14 +179,11 @@ def main(argv=None):
     cache = CACHE / source if source == "ultralytics" else CACHE / source / name
     label = "hub · seeded random inputs" if source == "hub" and not profile else source
     print(f"Quick check · {label} · {name} · {RUNS} calls per batch size · incremental build", flush=True)
-    # Overlap Cargo and native library loading with input preparation.
-    # Join both workers before timing even when using a cached CPU answer.
-    with ThreadPoolExecutor(max_workers=2) as pool:
+    # Keep ONNX Runtime on the main thread while Cargo builds.
+    with ThreadPoolExecutor(max_workers=1) as pool:
         compiled = pool.submit(build)
-        provider = pool.submit(import_module, "onnxruntime")
         assets = (args.dir or (study.DIRECTORY / "models" if profile else catalog.CACHE)).resolve()
         cases, answers = prepare(source, name, batches, cache, assets)
-        provider.result()
         binary = compiled.result()
     failed = False
     for batch in batches:
