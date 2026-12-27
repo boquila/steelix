@@ -216,11 +216,13 @@ def audit(data, names=MODELS, batches=BATCHES, passes=PASSES):
         pending.remove(key)
         rt, device = side.split("-")
         _, runs, warmup = passes[p]
+        fallback = r.get("cpu_fallback_allowed", False)
         if (c["host"] not in hashes or c["images"] != REVISION or c["threads"] != THREADS
                 or c["shape"][:2] != [b, 3] or len(c["shape"]) != 4 or min(c["shape"]) < 1
                 or c["runs"] != runs or c["warmup"] != warmup
-                or (r.get("cpu_fallback_allowed") and side != "ort-vulkan")):
+                or type(fallback) is not bool or (fallback and side != "ort-vulkan")):
             raise ValueError(f"Invalid benchmark setup {key}")
+        same(("WebGPU policy", n, b, side), fallback)
         same("host", c["host"])
         same(("graph", n, b), (sha(c["graph"]), sha(c["input"]), c["shape"], c["task"]))
         same(("model", n), (c["task"], c["shape"][1:]))
@@ -254,10 +256,7 @@ def audit(data, names=MODELS, batches=BATCHES, passes=PASSES):
         if p == "verify":
             same(("ort", "timing"), sha(c["reference"]))
             same(("outputs", n, b), validate_outputs(r["outputs"], b, c["task"]))
-            if side == "ort-vulkan" and not (
-                r.get("cpu_fallback_allowed") and r.get("cpu_ops")
-                and r.get("provider_nodes", {}).get("WebGpuExecutionProvider")
-            ):
+            if side == "ort-vulkan":
                 webgpu_trace.validate(r, key)
             if any(o["outside"] or decision_changes(o) for o in r["outputs"]):
                 if side == "ort-cpu":
@@ -316,7 +315,7 @@ def quality(group):
 
     Never convert a clean independent control into evidence of unstable scores.
     """
-    if webgpu_trace.unavailable(group["verify", 1]):
+    if webgpu_trace.missing(group["verify", 1]):
         return "missing"
     outputs = group["verify", 1]["outputs"]
     if any(decision_changes(o) for o in outputs):
@@ -344,8 +343,7 @@ def measurements(key, rows, passes=PASSES):
     """Pool tail samples, retaining the median trial for rate and typical latency."""
     name, batch, side = key
     rt, dev = side.split("-")
-    check = rows.get(("verify", 1))
-    if side == "ort-vulkan" and any(webgpu_trace.unavailable(r, check) for r in rows.values()):
+    if side == "ort-vulkan" and any(map(webgpu_trace.missing, rows.values())):
         return dict(backend="WebGPU", alloc={}, status="missing")
 
     def convert(mode, i=1):

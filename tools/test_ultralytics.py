@@ -241,6 +241,11 @@ class MeasurementPairs(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Different Steelix timing build"):
             self.audit()
 
+    def test_webgpu_verification_and_trials_must_match(self):
+        self.rows["ort-vulkan", "timing", 1]["result"]["cpu_fallback_allowed"] = True
+        with self.assertRaisesRegex(ValueError, "WebGPU policy"):
+            self.audit()
+
     def test_gpu_only_unavailable_does_not_create_a_timing(self):
         from unittest.mock import patch
         from tools.ultralytics import benchmark
@@ -603,9 +608,11 @@ class PublishedStudy(unittest.TestCase):
         self.assertEqual(sum(m == "batch_scaling" for _, _, _, m, _ in scores), 440)
         self.assertEqual(sum(m in records.COLD_FIELDS for _, _, _, m, _ in scores), 1_320)
         rows = list(summary.csv_rows(results, cases))
-        missing = sum(records.quality(g) == "missing" for g in cases.values())
-        self.assertEqual(len(rows), len(cases) - missing)
-        self.assertTrue(all(not r["cpu_nodes_in_webgpu"] for r in rows))
+        checks = {key: group["verify", 1] for key, group in cases.items()}
+        self.assertEqual(len(rows), sum("error" not in check for check in checks.values()))
+        for r in rows:
+            check = checks[r["model"], r["batch"], f"{r['runtime']}-{r['api']}"]
+            self.assertEqual(r["cpu_nodes_in_webgpu"] or 0, sum(check.get("cpu_ops", {}).values()))
         self.assertEqual(card, report.document(results, cases, hub))
         self.assertEqual(
             (docs / "ultralytics.csv").read_text(encoding="utf-8"),

@@ -1,8 +1,8 @@
 # Ultralytics · Switching ONNX runtimes
 
-**Steelix led 510/510 CPU and Vulkan throughput comparisons.** Some [predictions differed](#output-checks).
+**Steelix led 660/660 CPU and Vulkan throughput comparisons.** Some [predictions differed](#output-checks).
 
-Steelix WGPU vs ONNX Runtime WebGPU on Vulkan. 150 GPU-only comparisons unavailable.
+Steelix WGPU vs ONNX Runtime WebGPU on Vulkan. WebGPU ran some operations on CPU.
 
 [Empty shader cache](#all-metrics) · Steelix loaded slower and returned the first prediction sooner. Peak RAM was usually higher.
 

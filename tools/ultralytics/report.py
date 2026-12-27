@@ -87,6 +87,8 @@ def document(results, cases, hub):
     checks = {records.quality(g) for g in cases.values()}
     missing = totals["GPU"]["samples_per_second"]["missing"]
     gaps = f" {missing} GPU-only comparisons unavailable." if missing else ""
+    if any(group["verify", 1].get("cpu_ops") for group in cases.values()):
+        gaps += " WebGPU ran some operations on CPU."
     if "decision change" in checks:
         quality = "Some [predictions differed](#output-checks)."
     elif checks - {"within tolerance", "control confirms low scores", "missing"}:
