@@ -1,5 +1,5 @@
 [workspace]
-members = ["src/capi", "web"]
+members = ["src/capi"]
 default-members = ["."]
 exclude = ["tools/benchmark", "target"]
 resolver = "3"
@@ -55,6 +55,9 @@ ash = { version = "0.38", default-features = false, features = ["std", "debug"],
 [target.'cfg(windows)'.dependencies]
 memmap2 = "0.9"
 windows-sys = { version = "0.61", features = ["Win32_System_SystemInformation", "Win32_System_Threading"] }
+
+[target.'cfg(target_family = "wasm")'.dev-dependencies]
+wasm-bindgen-test = "0.3"
 
 [dev-dependencies]
 serde_json = "1"

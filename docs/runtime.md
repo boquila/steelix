@@ -52,6 +52,17 @@ for (name, tensor) in session.run(feeds.as_slice())? {
 
 `TensorRef` copies the dimensions and borrows your data. Positional inputs keep the list independent of the session, so you can reuse it while those slices stay valid.
 
+## Browser
+
+Build the same Rust library with `rustup target add wasm32-unknown-unknown` and `cargo build --lib --target wasm32-unknown-unknown`. Add `--no-default-features` for CPU only. Load standalone ONNX bytes with embedded weights.
+
+| Backend | Load and run |
+| --- | --- |
+| Single-threaded WebAssembly CPU | `Session::from_memory(bytes)?` then `session.infer(input)?` |
+| Browser WebGPU | `steelix::gpu::WebGpuSession::from_memory(bytes).await?` then `session.infer(input).await?` |
+
+WebGPU requires an adapter, one fixed-size FP32 input and FP32 outputs. It yields to the browser while waiting for the device. CI runs the [Rust inference tests](../tests/inference.rs) in Chromium with SwiftShader, a software WebGPU adapter.
+
 ## Model support
 
 | Requirement | Supported |
