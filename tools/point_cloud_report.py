@@ -419,6 +419,15 @@ def summary(results):
 
 ![Throughput, load, first and warm times](assets/hub-profiles-speed.png)
 
+<details>
+<summary>Earlier comparison · both runtimes used GPU and CPU</summary>
+
+[Steelix `86f8975` and ONNX Runtime](https://github.com/boquila/steelix/blob/d2ca60ba5d9a9ca6df548e213b376f69458c44be/docs/hub.md) · WebGPU outputs differed on three models. Steelix used more RAM on three.
+
+![Earlier paired timings](https://raw.githubusercontent.com/boquila/steelix/d2ca60ba5d9a9ca6df548e213b376f69458c44be/docs/assets/hub-profiles-speed.png)
+
+</details>
+
 {tails}
 
 ![Warm latency](assets/hub-profiles-latency.png)
