@@ -1164,6 +1164,31 @@ vectorized! {
     }
 }
 
+// A single query attends to a contiguous slice of cached keys and values.
+vectorized! {
+    pub(super) unsafe fn decode64(
+        scale: f32, query: &[f32], keys: &[f32], values: &[f32], dst: &mut [f32],
+    ) {
+        let tokens = keys.len() / 64;
+        let mut raw = [0.; 2048];
+        let mut scores = [0.; 2048];
+        // SAFETY: caller provides one 64-wide query and output and
+        // 1..=2048 complete 64-wide rows of both keys and values.
+        unsafe {
+            let q = [0, 16, 32, 48].map(|i| v::load(query.as_ptr().add(i)));
+            for (s, key) in raw.iter_mut().zip(keys.as_chunks::<64>().0) {
+                let mut dot = v::zero();
+                for (j, x) in q.iter().enumerate() {
+                    dot = v::fmadd(*x, v::load(key.as_ptr().add(j * 16)), dot);
+                }
+                *s = v::reduce_add(dot) * scale;
+            }
+            softmax_row::<false>(tokens, &raw, &mut scores[..tokens]);
+            product::<1, 4>(tokens, 64, &scores, values, dst);
+        }
+    }
+}
+
 // Eight contiguous queries share a single key/value head. Compute QK
 // directly from token-major keys, avoiding a separate transpose or repeat.
 vectorized! {

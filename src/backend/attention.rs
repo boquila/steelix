@@ -216,12 +216,25 @@ pub(crate) fn split(p: &Plan, i: usize, uses: &[usize]) -> Option<Split> {
     })
 }
 
+fn transposes(op: &Op, rows: usize, cols: usize) -> bool {
+    let Op::Permute { shape, strides } = op else {
+        return false;
+    };
+    shape.ends_with(&[cols, rows])
+        && strides.ends_with(&[1, cols])
+        && contiguous(
+            &shape[..shape.len() - 2],
+            &strides[..strides.len() - 2],
+            rows * cols,
+        )
+}
+
 pub(crate) fn fuse(plan: &mut Plan) {
     if !plan.steps.iter().any(|s| {
         matches!(
             s.op,
             Op::Softmax {
-                axis: 128..=320,
+                axis: 128..=2048,
                 inner: 1
             }
         )
@@ -241,7 +254,8 @@ pub(crate) fn fuse(plan: &mut Plan) {
         else {
             continue;
         };
-        if !(128..=320).contains(&t)
+        if !(128..=2048).contains(&t)
+            || (t > 320 && queries != 1)
             || !(1..=320).contains(&queries)
             || !out.len.is_multiple_of(64 * queries)
         {
@@ -286,7 +300,7 @@ pub(crate) fn fuse(plan: &mut Plan) {
         if !matches!(qk.op, Op::MatMul { m, k: 64, n } if m == queries && n == t) {
             continue;
         }
-        let src = vec![qk.src[0], qk.src[1], out.src[1]];
+        let mut src = vec![qk.src[0], qk.src[1], out.src[1]];
         let Some(kv) = heads.checked_mul(t * 64) else {
             continue;
         };
@@ -295,12 +309,47 @@ pub(crate) fn fuse(plan: &mut Plan) {
         {
             continue;
         }
-        plan.steps[i] = Step {
-            op: Op::Attention64 {
+        let op = if t > 320 {
+            // A single query sees the entire cache. Read token-major keys
+            // in place instead of transposing them for every new token.
+            let Some(j) = producer[src[1]] else { continue };
+            let key = &plan.steps[j];
+            if j >= dots
+                || uses[src[1]] != 1
+                || key.len != kv
+                || !transposes(&key.op, t, 64)
+                || plan.slots[key.src[0]].size != kv
+            {
+                continue;
+            }
+            skip[j] = true;
+            src[1] = key.src[0];
+            src.push(plan.slots.len());
+            plan.slots.push(super::Slot {
+                size: 1,
+                initial: Some(vec![(t - 1) as f32]),
+            });
+            Op::CausalAttention {
+                cache: super::KvCache {
+                    total: t,
+                    tokens: 1,
+                    heads,
+                    width: 64,
+                },
+                heads,
+                scale,
+                window: t,
+                softcap: 0.,
+            }
+        } else {
+            Op::Attention64 {
                 tokens: t,
                 queries,
                 scale,
-            },
+            }
+        };
+        plan.steps[i] = Step {
+            op,
             src,
             dst: out.dst,
             len: out.len,
@@ -351,9 +400,6 @@ pub(crate) fn fuse_transposed(p: &mut Plan) {
         let Some(qk) = source(scale, 0) else { continue };
         let chain = [perm, norm, scale, qk];
         let [perm, norm, scale, qk] = chain.map(|j| &p.steps[j]);
-        let Op::Permute { shape, strides } = &perm.op else {
-            continue;
-        };
         let Op::Binary {
             kind: Binary::Mul,
             shape: d,
@@ -365,13 +411,7 @@ pub(crate) fn fuse_transposed(p: &mut Plan) {
         };
         if !(matches!(norm.op, Op::Softmax { axis, inner: 1 } if axis == t)
             && matches!(qk.op, Op::MatMul { m, k: 32, n } if m == t && n == t)
-            && shape.ends_with(&[t, t])
-            && strides.ends_with(&[1, t])
-            && contiguous(
-                &shape[..shape.len() - 2],
-                &strides[..strides.len() - 2],
-                t * t,
-            )
+            && transposes(&perm.op, t, t)
             && contiguous(d, a, 1)
             && b.iter().all(|&x| x == 0)
             && p.slots[scale.src[1]].size == 1)

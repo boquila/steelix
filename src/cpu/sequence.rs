@@ -300,6 +300,20 @@ pub(super) fn causal(
             let base = ((b * kv + i % heads / (heads / kv)) * total + start) * width;
             let query = &q[i * width..][..width];
             let offset = |j| base + j * width;
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+            if width == 64
+                && softcap == 0.
+                && valid >= end
+                && (128..=2048).contains(&(end - start))
+                && v::enabled()
+            {
+                let span = base..offset(end - start);
+                // SAFETY: complete query and value rows and matching key
+                // rows fit the fixed softmax workspace on this SIMD host.
+                return unsafe {
+                    super::simd::decode64(scale, query, &k[span.clone()], &v[span], out)
+                };
+            }
             let score = |j: usize| {
                 // Padded prompt rows contribute zero logits and no values.
                 if j + start >= valid {
