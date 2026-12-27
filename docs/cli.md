@@ -6,7 +6,7 @@
 
 [Download the CLI](releases.md) or build with `cargo build --locked --release --no-default-features --bin steelix`. Use full paths for tools outside `PATH`.
 
-[Which models should I test?](model-coverage.md)
+[Which models should I test?](https://github.com/boquila/steelix/blob/main/docs/model-coverage.md)
 
 | Goal | Command |
 | --- | --- |

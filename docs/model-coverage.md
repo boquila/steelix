@@ -9,11 +9,11 @@ Models      Operator kinds ↑           Direct connections ↑
 30 extended ██████████████████ 90/90   ██████████████████ 762/762
 ```
 
-All 166 study graphs loaded on Steelix CPU. Counts describe these graphs only. Inference can skip branches or combine operations.
+All 166 distinct batch-one graphs loaded on Steelix CPU. Counts describe these graphs only. Inference can skip branches or combine operations.
 
 ## Core tests
 
-Prepare the linked study, then [run](../tools/ultralytics/README.md#try-one-change) `python tools/quick.py MODEL --study STUDY` to check Steelix CPU and WGPU against ONNX Runtime CPU.
+Prepare the linked study, then [run](../tools/ultralytics/README.md#try-one-change) `python tools/quick.py MODEL --study STUDY` to check Steelix CPU and WGPU against ONNX Runtime CPU. Use `--backend cpu` if your GPU lacks [dynamic shape support](runtime.md#data-dependent-shapes) for `instance-head`.
 
 | Model | Study | What to check |
 | --- | --- | --- |
@@ -49,11 +49,11 @@ Add these to the core for every observed connection.
 
 ## Gaps worth testing next
 
-[CPU import](cli.md#will-it-load) only, at [`3ff67e3`](https://github.com/boquila/steelix/commit/3ff67e325d10f47644c13f25ca769eb35b77f426). ONNX Runtime 1.27 opened every file. Failures show the first Steelix blocker.
+ONNX Runtime 1.27 CPU opened every file below. [`steelix check`](cli.md#will-it-load) shows the first CPU import blocker on [Steelix `3ff67e3`](https://github.com/boquila/steelix/commit/3ff67e325d10f47644c13f25ca769eb35b77f426).
 
-| Export | What it adds | Steelix CPU |
+| Export | What it adds | Steelix CPU import |
 | --- | --- | --- |
-| MiniLM [float](https://huggingface.co/sentence-transformers/all-MiniLM-L6-v2/blob/1110a243fdf4706b3f48f1d95db1a4f5529b4d41/onnx/model.onnx) / [8-bit](https://huggingface.co/sentence-transformers/all-MiniLM-L6-v2/blob/1110a243fdf4706b3f48f1d95db1a4f5529b4d41/onnx/model_quint8_avx2.onnx) | Same text encoder with different precision | Float loads. 8-bit stops at UINT8 constants. |
+| MiniLM [float](https://huggingface.co/sentence-transformers/all-MiniLM-L6-v2/blob/1110a243fdf4706b3f48f1d95db1a4f5529b4d41/onnx/model.onnx) / [8-bit](https://huggingface.co/sentence-transformers/all-MiniLM-L6-v2/blob/1110a243fdf4706b3f48f1d95db1a4f5529b4d41/onnx/model_quint8_avx2.onnx) | Text search at two precisions | Float loads. 8-bit stops at UINT8 constants. |
 | [rembg U²-Netp](https://github.com/danielgatis/rembg/releases/download/v0.0.0/u2netp.onnx) | Background removal | Dilated convolution |
 | [Silero VAD](https://github.com/snakers4/silero-vad/blob/v6.3/src/silero_vad/data/silero_vad.onnx) | Speech detection across audio chunks | Multiple outputs from `If` |
 | [Real-ESRGAN](https://huggingface.co/CoderViking/realesr-general-x4v3-onnx/blob/c6a971706797c7502945a2b4c4274fce4900d4ab/realesr-general-x4v3.onnx) | 4× image enlargement with `DepthToSpace` | `PRelu` |
@@ -61,6 +61,8 @@ Add these to the core for every observed connection.
 | Whisper tiny.en [encoder](https://huggingface.co/onnx-community/whisper-tiny.en/blob/794207fec2761281fe63a23a94b7e9f53a4efbc1/onnx/encoder_model.onnx) / [decoder](https://huggingface.co/onnx-community/whisper-tiny.en/blob/794207fec2761281fe63a23a94b7e9f53a4efbc1/onnx/decoder_model_merged.onnx) | Speech recognition with cached tokens | First 1D convolution layout / Boolean input |
 | [Kokoro](https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX/blob/1939ad2a8e416c0acfeecc08a694d14ef25f2231/onnx/model.onnx) | Speech synthesis with `LSTM` | Multiple inputs with dynamic shapes |
 | [SmolLM2 135M](https://huggingface.co/HuggingFaceTB/SmolLM2-135M-Instruct/blob/12fd25f77366fa6b3b4b768ec3050bf629380bac/onnx/model_q4.onnx) | 4-bit text generation with cached attention | UINT8 constants |
+
+**Floating-point MiniLM also passed inference.** At batches 1 and 2, padded to 16 tokens, every Steelix CPU and WGPU/Vulkan output matched ONNX Runtime CPU within `0.0001 × (1 + abs(reference))`.
 
 <details>
 <summary>How to count coverage</summary>
