@@ -152,10 +152,7 @@ mod tests {
     use crate::onnx::Attr;
 
     fn graph() -> (Vec<Step>, HashMap<usize, usize>, Slots) {
-        let mut slots = Slots {
-            values: vec![],
-            constants: vec![],
-        };
+        let mut slots = Slots::default();
         for _ in 0..3 {
             slots.add(None);
         }

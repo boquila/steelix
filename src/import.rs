@@ -396,23 +396,10 @@ pub(crate) fn load_from(
         packed: HashMap::new(),
         private_weights: HashSet::new(),
     };
-    let mut uses = HashMap::<_, usize>::new();
-    for key in g
-        .nodes
-        .iter()
-        .flat_map(|n| &n.input)
-        .chain(g.outputs.iter().map(|x| &x.name))
-    {
-        *uses.entry(key).or_insert(0) += 1;
-    }
+    let (uses, has_subgraphs) = readers(&g.nodes, &g.outputs);
     let mut skip = HashSet::new();
     let mut files = external::Files::new(weights)?;
     let mut tables = Vec::new();
-    // Subgraphs may capture outer-scope initializers by name.
-    let has_subgraphs = g
-        .nodes
-        .iter()
-        .any(|n| n.attrs.iter().any(|a| a.g.is_some()));
     let index_feeds: HashSet<&str> = g
         .inputs
         .iter()

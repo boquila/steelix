@@ -1105,6 +1105,7 @@ mod tests {
         let slots = Slots {
             values,
             constants: vec![true; 6],
+            ..Default::default()
         };
         let uses = (6..10).map(|id| (id, 1)).collect();
         for mean in [false, true] {
@@ -1154,10 +1155,7 @@ mod tests {
             s: b"max".to_vec(),
             ..Default::default()
         });
-        let slots = Slots {
-            values: vec![],
-            constants: vec![],
-        };
+        let slots = Slots::default();
         fuse(&mut steps, &HashMap::from([(5, 1), (6, 2)]), &slots);
         assert_eq!(steps.len(), 3);
         fuse(&mut steps, &HashMap::from([(5, 1), (6, 1)]), &slots);

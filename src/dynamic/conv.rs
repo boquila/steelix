@@ -89,7 +89,7 @@ pub(super) fn prepare(n: &Node, inputs: &mut [usize], slots: &mut Slots) -> Resu
             }
         }
     }
-    inputs[1] = slots.add(Some(Value::new(shape, packed)));
+    inputs[1] = slots.packed(inputs[1], shape, packed);
     Ok(Plan {
         groups,
         kernel: taps,

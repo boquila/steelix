@@ -222,18 +222,33 @@ impl Step {
     }
 }
 
+#[derive(Default)]
 struct Slots {
     values: Vec<Value>,
     constants: Vec<bool>,
+    private: Vec<bool>,
 }
 
 impl Slots {
     fn add(&mut self, value: Option<Value>) -> usize {
         self.constants.push(value.is_some());
+        self.private.push(false);
         self.values
             .push(value.unwrap_or_else(|| Value::new(vec![], Data::Missing)));
         self.values.len() - 1
     }
+
+    // Drop a private source as soon as its packed replacement is ready.
+    fn packed(&mut self, source: usize, shape: Shape, data: Vec<f32>) -> usize {
+        let weight = Value::new(shape, data);
+        if self.private[source] {
+            self.values[source] = weight;
+            source
+        } else {
+            self.add(Some(weight))
+        }
+    }
+
     fn program(
         &mut self,
         graph: Graph,
@@ -248,17 +263,19 @@ impl Slots {
             inputs.push(id);
             names.insert(input.name, id);
         }
+        let (readers, nested) = onnx::readers(&graph.nodes, &graph.outputs);
         for t in graph.initializers {
             let mut t = t.into_tensor();
             // A graph input with an initializer accepts an explicit override.
             if names.get(&t.name).is_some_and(|id| inputs.contains(id)) {
                 continue;
             }
-            names.insert(
-                std::mem::take(&mut t.name),
-                self.add(Some(Value::constant(t)?)),
-            );
+            let name = std::mem::take(&mut t.name);
+            let id = self.add(Some(Value::constant(t)?));
+            self.private[id] = !nested && readers.get(&name) == Some(&1);
+            names.insert(name, id);
         }
+        drop(readers);
         for mut node in graph.nodes {
             ensure!(
                 node.domain.is_empty() || node.domain == "ai.onnx",
@@ -683,10 +700,7 @@ pub(crate) fn compile(
         size(&dims)?;
         outputs.push(Outlet::typed(port.name.clone(), dims, port.ty));
     }
-    let mut slots = Slots {
-        values: vec![],
-        constants: vec![],
-    };
+    let mut slots = Slots::default();
     slots.add(None);
     let program = slots.program(
         graph,

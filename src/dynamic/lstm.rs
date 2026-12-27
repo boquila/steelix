@@ -40,7 +40,7 @@ pub(super) fn prepare(node: &Node, ids: &mut Vec<usize>, slots: &mut Slots) -> R
     );
     let w = math::transposed(w, dirs * gates, input)?;
     let r = math::transposed(r, gates, hidden)?;
-    let weights = slots.add(Some(Value::new(vec![input, dirs * gates], w)));
+    let weights = slots.packed(ids[1], smallvec![input, dirs * gates], w);
     let out = slots.add(None);
     let dot = Step::new(
         Node {
@@ -53,7 +53,7 @@ pub(super) fn prepare(node: &Node, ids: &mut Vec<usize>, slots: &mut Slots) -> R
     );
     ids.remove(0);
     ids[0] = out;
-    ids[1] = slots.add(Some(Value::new(vec![dirs, hidden, gates], r)));
+    ids[1] = slots.packed(ids[1], smallvec![dirs, hidden, gates], r);
     Ok(dot)
 }
 

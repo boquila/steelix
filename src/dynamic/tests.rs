@@ -325,6 +325,41 @@ fn nested_loops_keep_outer_values_and_return_constants_across_calls() -> Result<
     Ok(())
 }
 
+#[test]
+fn packing_replaces_only_private_initializers() -> Result<()> {
+    let mut gemm = node("Gemm", &["x", "w"], &["y"]);
+    gemm.attrs.push(Attr {
+        name: "transB".into(),
+        i: 1,
+        ..Default::default()
+    });
+    let mut graph = Graph {
+        inputs: vec![value("x", 1, &[1, 3])],
+        outputs: vec![value("y", 1, &[1, 2])],
+        initializers: vec![real("w", &[2, 3], vec![1., 2., 3., 4., 5., 6.])],
+        nodes: vec![gemm],
+    };
+    for shared in 0..3 {
+        if shared == 1 {
+            graph.outputs.push(value("w", 1, &[2, 3]));
+        }
+        if shared == 2 {
+            graph.outputs[1].name = "copy".into();
+            graph.nodes.push(node("Identity", &["w"], &["copy"]));
+        }
+        let mut slots = super::Slots::default();
+        let program = slots.program(graph.clone(), Default::default(), true)?;
+        let source = program.steps[0].inputs[1];
+        assert_eq!(slots.values[source].floats()?, [1., 4., 2., 5., 3., 6.]);
+        let weights = slots.values.iter().filter(|v| v.floats().is_ok()).count();
+        assert_eq!(weights, 1 + usize::from(shared != 0));
+        if shared != 0 {
+            assert_eq!(slots.values[1].floats()?, [1., 2., 3., 4., 5., 6.]);
+        }
+    }
+    Ok(())
+}
+
 fn check_gemm_bias(open: impl Fn(&[u8]) -> Result<Session>) -> Result<()> {
     let mut shape = node("Shape", &["nz"], &["count"]);
     for (name, i) in [("start", -1), ("end", i64::MAX)] {
@@ -744,10 +779,7 @@ fn check_standardize(open: impl Fn(&[u8]) -> Result<Session>) -> Result<()> {
         if visible {
             g.outputs.push(value("center", 1, &[2, 2, 3]));
         }
-        let mut slots = super::Slots {
-            values: vec![],
-            constants: vec![],
-        };
+        let mut slots = super::Slots::default();
         assert_eq!(
             slots
                 .program(g.clone(), Default::default(), true)?
@@ -867,10 +899,7 @@ fn attention_chain_preserves_visible_intermediates() -> Result<()> {
     // Both versions must exercise different plans. The chain collapses to
     // one step only if its intermediate probabilities have no other reader.
     for (visible, expected_steps) in [(false, 2), (true, 5)] {
-        let mut slots = super::Slots {
-            values: vec![],
-            constants: vec![],
-        };
+        let mut slots = super::Slots::default();
         let program = slots.program(attention_graph(visible), Default::default(), true)?;
         assert_eq!(program.steps.len(), expected_steps);
     }

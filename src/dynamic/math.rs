@@ -151,7 +151,7 @@ pub(super) fn prepare(n: &Node, ids: &mut [usize], slots: &mut Slots) -> Result<
                     bail!("expected weight matrix")
                 };
                 let dst = transposed(w, cols, rows)?;
-                ids[1] = slots.add(Some(Value::new(vec![rows, cols], dst)));
+                ids[1] = slots.packed(ids[1], smallvec![rows, cols], dst);
             }
         }
     }
