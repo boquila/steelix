@@ -71,11 +71,11 @@ fn iterate(@builtin(local_invocation_index) lane: u32) {
             var t: Tensor;
             t.kind = I64;
             let it = reserve(t);
-            put_i(it,0u,step);
+            if it.len != 0u { put_i(it,0u,step); }
             state.tensors[code[ids]] = it;
             t.kind = BOOL;
             let cond = reserve(t);
-            put_i(cond,0u,condition);
+            if cond.len != 0u { put_i(cond,0u,condition); }
             state.tensors[code[ids+1u]] = cond;
             for (var j = 0u; j < m; j++) { state.tensors[code[ids+2u+j]] = dst(j); }
         }

@@ -378,8 +378,28 @@ fn check_loop(open: impl Fn(&[u8]) -> Result<Session>) -> Result<()> {
     assert_eq!(session.infer(&[9., 2., 8., 1.])?["total"].as_slice(), [3.]);
     assert_eq!(session.infer(&[7.; 4])?["total"].as_slice(), [7.]);
     graph.nodes[3].input[1].clear();
-    let mut counted = open(&model(graph))?;
+    let mut counted = open(&model(graph.clone()))?;
     assert_eq!(counted.infer(&[9., 2., 8., 1.])?["total"].as_slice(), [20.]);
+
+    // Fill the initial 64 KiB of GPU scratch space. Growing it for the
+    // loop scalars must preserve the input when the graph runs again.
+    graph.inputs = vec![value("x", 1, &[1])];
+    graph.initializers.push(int("count", 1));
+    graph.initializers.push(
+        Tensor {
+            name: "shape".into(),
+            dtype: 7,
+            dims: vec![1],
+            ints: vec![16382],
+            ..Default::default()
+        }
+        .into(),
+    );
+    graph
+        .nodes
+        .splice(..3, [node("Expand", &["x", "shape"], &["items"])]);
+    let mut full = open(&model(graph))?;
+    assert_eq!(full.infer(&[7.])?["total"].as_slice(), [7.]);
     Ok(())
 }
 
