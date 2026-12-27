@@ -87,7 +87,12 @@ impl Kernel {
                 bail!("invalid attention inputs")
             };
             let rank = q.shape.len();
-            if rank < 2 || rank != kt.shape.len() || rank != v.shape.len() {
+            if rank < 2
+                || rank != kt.shape.len()
+                || rank != v.shape.len()
+                || q.shape.last() == Some(&0)
+                || v.shape.last() == Some(&0)
+            {
                 let mut kernel = Kernel::default();
                 let mut scores = kernel.matmul(node, &[q, kt], None, scratch)?;
                 let width = *scores.shape.last().context("missing softmax axis")?;

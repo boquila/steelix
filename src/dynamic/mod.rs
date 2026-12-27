@@ -28,9 +28,12 @@ pub(crate) struct Accelerator {
 
 pub(crate) fn required(model: &Model) -> bool {
     model.graph.as_ref().is_some_and(|g| {
-        g.nodes
-            .iter()
-            .any(|n| matches!(n.op.as_str(), "Unique" | "NonZero" | "ScatterElements"))
+        g.nodes.iter().any(|n| {
+            matches!(
+                n.op.as_str(),
+                "Unique" | "NonZero" | "ScatterElements" | "Loop"
+            )
+        })
     })
 }
 

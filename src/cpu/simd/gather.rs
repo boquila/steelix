@@ -54,7 +54,8 @@ vectorized! {
             unsafe {
                 let pairs: [_; R] = std::array::from_fn(|i| batch[i.min(batch.len() - 1)]);
                 let inputs = pairs.map(|(i, _)| x.as_ptr().add(i * c));
-                let outputs = pairs.map(|(_, i)| dst.as_mut_ptr().add(i * k + col));
+                let base = dst.as_mut_ptr();
+                let outputs = pairs.map(|(_, i)| base.add(i * k + col));
                 let mut sums: [[Block; V]; R] = std::array::from_fn(|i| {
                     std::array::from_fn(|j| v::maskz_load(masks[j], outputs[i].add(j * 16)))
                 });

@@ -228,7 +228,7 @@ fn nested_loops_keep_outer_values_and_return_constants_across_calls() -> Result<
             .into(),
         ],
         nodes: vec![
-            node("Unique", &["x"], &["items"]),
+            node("Identity", &["x"], &["items"]),
             repeat(outer, "zero", "answer"),
         ],
         outputs: vec![value("answer", 1, &[])],
@@ -359,19 +359,19 @@ fn attention_chain_preserves_visible_intermediates() -> Result<()> {
 #[test]
 #[ignore = "requires a WGPU adapter"]
 fn changing_projection_rows_match_cpu_on_wgpu() -> Result<()> {
-    let matrix = |name: &str, d: usize| {
+    let matrix = |name: &str, rows: usize, d: usize| {
         real(
             name,
-            &[256, 256],
-            (0..65536)
+            &[rows as i64, 256],
+            (0..rows * 256)
                 .map(|i| ((i * d % 31) as f32 - 15.) / 32.)
                 .collect(),
         )
     };
     let bytes = model(Graph {
-        inputs: vec![value("x", 1, &[256])],
+        inputs: vec![value("x", 1, &[1152])],
         outputs: vec![value("y", 1, &[-1, 256])],
-        initializers: vec![matrix("table", 3), matrix("weights", 11)],
+        initializers: vec![matrix("table", 1152, 3), matrix("weights", 256, 11)],
         nodes: vec![
             cast_indices(),
             node("Unique", &["indices"], &["rows"]),
@@ -383,8 +383,9 @@ fn changing_projection_rows_match_cpu_on_wgpu() -> Result<()> {
     let mut gpu = Session::builder()
         .with_backend(crate::gpu::Wgpu)
         .commit_from_memory(&bytes)?;
-    for rows in [256, 128, 256] {
-        let input: Vec<_> = (0..256).map(|i| (i % rows) as f32).collect();
+    // Every shape must clear the device projection threshold.
+    for rows in [1152, 1024, 1152] {
+        let input: Vec<_> = (0..1152).map(|i| (i % rows) as f32).collect();
         let a = cpu.infer(&input)?;
         let b = gpu.infer(&input)?;
         assert_eq!(a["y"].shape(), [rows, 256]);
@@ -392,6 +393,35 @@ fn changing_projection_rows_match_cpu_on_wgpu() -> Result<()> {
         for (&x, &y) in a["y"].as_slice().iter().zip(b["y"].as_slice()) {
             assert!((x - y).abs() < 1e-5, "{x} vs {y}");
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn shared_and_empty_attention_projections_preserve_the_unfused_result() -> Result<()> {
+    for empty in [true, false] {
+        let graph = |visible| {
+            let mut g = attention_graph(visible);
+            if empty {
+                g.initializers[0] = real("keys", &[2, 3, 7, 23], vec![0.; 2 * 3 * 7 * 23]);
+                g.initializers[2] = real("values", &[2, 3, 23, 0], vec![]);
+                g.outputs[0] = value("attended", 1, &[2, 3, 11, 0]);
+            } else {
+                g.initializers[0] = real("keys", &[7, 23], vec![1.; 7 * 23]);
+                g.initializers[2] = real("values", &[23, 19], vec![3.; 23 * 19]);
+            }
+            Session::from_memory(&model(g))
+        };
+        let mut a = graph(false)?;
+        let mut b = graph(true)?;
+        let x = vec![0.5; 2 * 3 * 11 * 7];
+        let fused = a.infer(&x)?;
+        let reference = b.infer(&x)?;
+        assert_eq!(fused["attended"].shape(), reference["attended"].shape());
+        assert_eq!(
+            fused["attended"].as_slice(),
+            reference["attended"].as_slice()
+        );
     }
     Ok(())
 }
