@@ -99,7 +99,7 @@ fn additive_attention_masks_apply_per_head() {
     );
 }
 
-fn cache(backend: impl Backend + 'static) {
+fn cache_model(extra_input: (&str, i32, &[i64])) -> Model {
     let mut op = extension(
         "GroupQueryAttention",
         &["q", "k", "v", "past_k", "past_v", "lens", "total"],
@@ -108,7 +108,7 @@ fn cache(backend: impl Backend + 'static) {
     op.output.extend(["keys".into(), "values".into()]);
     op.attrs = vec![int("num_heads", 4), int("kv_num_heads", 2)];
     let mut m = encode(
-        &[("q", 1, &[2, 1, 4]), ("lens", 6, &[2])],
+        &[("q", 1, &[2, 1, 4]), ("lens", 6, &[2]), extra_input],
         vec![op],
         vec![
             floats("k", &[2, 1, 2], &[3., 6., 13., 16.]),
@@ -123,12 +123,6 @@ fn cache(backend: impl Backend + 'static) {
                 &[2, 2, 2, 1],
                 &[0., 3., 3., 6., 11., 12., 14., 15.],
             ),
-            Tensor {
-                name: "total".into(),
-                dtype: 6,
-                int32_data: vec![3],
-                ..Default::default()
-            },
         ],
     );
     m.graph
@@ -139,13 +133,39 @@ fn cache(backend: impl Backend + 'static) {
             name: name.into(),
             ty: None,
         }));
+    m
+}
+
+#[test]
+fn cache_length_from_shape_is_checked_at_import() {
+    for width in [2, 3] {
+        let mut m = cache_model(("mask", 7, &[2, width]));
+        let g = m.graph.as_mut().unwrap();
+        g.initializers.push(integers("axis", &[1]).into());
+        g.nodes.splice(
+            0..0,
+            [
+                node("Shape", &["mask"], &["shape"]),
+                node("Gather", &["shape", "axis"], &["width"]),
+                node("Cast", &["width"], &["total"]).with_int("to", 6),
+            ],
+        );
+        assert_eq!(Session::from_memory(&m.encode_to_vec()).is_ok(), width == 3);
+    }
+}
+
+fn cache(backend: impl Backend + 'static) {
+    let m = cache_model(("total", 6, &[]));
     let mut session = Session::builder()
         .with_backend(backend)
         .commit_from_memory(&m.encode_to_vec())
         .unwrap();
     let q = TensorRef::from_slice([2, 1, 4], &[0.; 8]).unwrap();
     let lens = TensorRef::from_i32_slice([2], &[2, 1]).unwrap();
-    let out = session.run(inputs![q, lens]).unwrap();
+    let mut feeds = inputs![q, lens, TensorRef::from_i32_slice([], &[2]).unwrap()];
+    assert!(session.run(&feeds[..]).is_err());
+    feeds[2].1 = TensorRef::from_i32_slice([], &[3]).unwrap();
+    let out = session.run(feeds).unwrap();
     assert_eq!(out[0].as_slice(), [3., 3., 6., 6., 13., 13., 17., 17.]);
     assert_eq!(
         out[1].as_slice(),

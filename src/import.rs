@@ -37,6 +37,7 @@ struct Builder {
     bytes: HashMap<String, bool>,
     packed: HashMap<String, (Data, TableFormat)>,
     private_weights: HashSet<usize>,
+    input_extents: HashMap<usize, usize>,
 }
 
 fn size(shape: &[usize]) -> Result<usize> {
@@ -395,6 +396,7 @@ pub(crate) fn load_from(
         bytes: HashMap::new(),
         packed: HashMap::new(),
         private_weights: HashSet::new(),
+        input_extents: HashMap::new(),
     };
     let (uses, has_subgraphs) = readers(&g.nodes, &g.outputs);
     let mut skip = HashSet::new();

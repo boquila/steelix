@@ -5,6 +5,10 @@ use crate::value::ElementType;
 
 #[derive(Debug)]
 pub(crate) enum Check {
+    Extent {
+        offset: usize,
+        expected: usize,
+    },
     Bounds {
         range: std::ops::Range<usize>,
         width: usize,
@@ -19,6 +23,11 @@ pub(crate) enum Check {
 impl Check {
     pub(crate) fn validate(&self, data: &[f32]) -> Result<()> {
         match self {
+            Self::Extent { offset, expected } => ensure!(
+                data[*offset] as usize == *expected,
+                "expected input extent {expected}, got {}",
+                data[*offset]
+            ),
             Self::Bounds { range, width } => {
                 let bound = *width as i64;
                 ensure!(
@@ -74,7 +83,7 @@ impl Lookup {
 impl Builder {
     // Resolve direct index consumers once, before slot reuse. The inference
     // loop sees only checks needed by this graph, with fixed slice offsets.
-    pub(super) fn checks(&self, inputs: &[Outlet]) -> Result<Vec<Check>> {
+    pub(super) fn checks(&mut self, inputs: &[Outlet]) -> Result<Vec<Check>> {
         let mut checks = Vec::new();
         let mut offset = 0;
         for input in inputs {
@@ -84,6 +93,9 @@ impl Builder {
                 ElementType::Int32 | ElementType::Int64
             ) {
                 let id = self.get(input.name())?.id;
+                if let Some(expected) = self.input_extents.remove(&id) {
+                    checks.push(Check::Extent { offset, expected });
+                }
                 for step in &self.plan.steps {
                     let range = offset..end;
                     match step.op {
@@ -107,6 +119,10 @@ impl Builder {
             }
             offset = end;
         }
+        ensure!(
+            self.input_extents.is_empty(),
+            "expected fixed extents or scalar integer inputs"
+        );
         Ok(checks)
     }
 

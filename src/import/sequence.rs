@@ -263,10 +263,18 @@ impl Builder {
         }
         src.push(lengths.id);
         let total = past + tokens;
-        if let Ok(value) = self.static_data(maximum.id) {
+        if let Ok(value) = self.integers(n.arg(6)?) {
             ensure!(
-                value == [total as f32],
+                value == [total as i64],
                 "expected total sequence length to match the cache"
+            );
+        } else {
+            // A shared length feed must fit every layer's compiled cache.
+            ensure!(
+                self.input_extents
+                    .insert(maximum.id, total)
+                    .is_none_or(|old| old == total),
+                "inconsistent total sequence lengths"
             );
         }
         let window = usize::try_from(window).unwrap_or(total).min(total);
