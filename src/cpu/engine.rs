@@ -1467,18 +1467,13 @@ fn conv(c: Conv, x: &[f32], weights: &[f32], bias: &[f32], dst: &mut [f32]) {
     let [kh, kw] = c.kernel;
     let [sy, sx] = c.stride;
     let [py, px] = c.pad;
+    let dot = |sum, x: &[f32], w: &[f32]| x.iter().zip(w).fold(sum, |a, (&x, &w)| a + x * w);
     if oc == 1 && c.kernel == [1, 1] && c.stride == [1, 1] && c.pad == [0, 0] && (h, w) == (oh, ow)
     {
         dst.par_iter_mut()
             .with_min_len(512)
             .zip(x.par_chunks_exact(ic))
-            .for_each(|(v, row)| {
-                let sum = row
-                    .iter()
-                    .zip(weights)
-                    .fold(bias[0], |a, (&x, &w)| a + x * w);
-                *v = activate(c.activation, sum);
-            });
+            .for_each(|(v, row)| *v = activate(c.activation, dot(bias[0], row, weights)));
         return;
     }
     let cin = ic / c.groups;
@@ -1499,6 +1494,13 @@ fn conv(c: Conv, x: &[f32], weights: &[f32], bias: &[f32], dst: &mut [f32]) {
                             continue;
                         }
                         let base = ((i / oh * h + y) * w + u) * ic;
+                        // A single output makes both channel rows contiguous.
+                        // Accumulate in tap order without updating a slice per input.
+                        if oc == 1 {
+                            let off = (r * kw + s) * ic;
+                            p[0] = dot(p[0], &x[base..base + ic], &weights[off..off + ic]);
+                            continue;
+                        }
                         for g in 0..c.groups {
                             if cout == 16 {
                                 let mut acc: [f32; 16] =

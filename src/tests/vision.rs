@@ -337,6 +337,7 @@ fn check_images<B: Backend + 'static>(backend: impl Fn() -> B) {
         vec![
             conv,
             spread,
+            node("Conv", &["x", "mix"], &["mono"]),
             node("Unsqueeze", &["y", "last"], &["image"]),
             node("Slice", &["image", "starts", "ends"], &["view"]),
             node("Squeeze", &["view", "last"], &["signal"]),
@@ -346,12 +347,13 @@ fn check_images<B: Backend + 'static>(backend: impl Fn() -> B) {
         ],
         vec![
             floats("w", &[2, 1, 2], &[-1., -2., -1., 3.]),
+            floats("mix", &[1, 2, 3], &[1., 2., -1., 0.5, -1., 3.]),
             floats("s", &[2, 1], &[-1., 0.5]),
             integers("last", &[-1]),
             integers("starts", &[0; 4]),
             integers("ends", &[i32::MAX as i64; 4]),
         ],
-        &["out", "dilated"],
+        &["out", "dilated", "mono"],
     );
     let (plan, _, _) = crate::import::load_batch(graph.as_slice(), None, None).unwrap();
     assert!(
@@ -372,6 +374,7 @@ fn check_images<B: Backend + 'static>(backend: impl Fn() -> B) {
     assert_eq!(output[0].as_slice(), [18., 17., 21., 2., 8., 14.]);
     assert_eq!(output[1].shape(), [1, 2, 2]);
     assert_eq!(output[1].as_slice(), [-4., -10., 21., 20.]);
+    assert_eq!(output["mono"].as_slice(), [22., 26.5, 31.]);
 
     let pool = with_ints(node("MaxPool", &["x"], &["a"]), "kernel_shape", &[1, 1]);
     let dcr = node("DepthToSpace", &["p"], &["dcr"]).with_int("blocksize", 2);
