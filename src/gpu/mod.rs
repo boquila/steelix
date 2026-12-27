@@ -293,6 +293,10 @@ fn release_unused(plan: &mut Plan) -> Vec<usize> {
 
 #[cfg(not(target_family = "wasm"))]
 impl Backend for Wgpu {
+    fn image_workspace(&self) -> u64 {
+        w::Limits::default().max_storage_buffer_binding_size
+    }
+
     fn dynamic_device(&self) -> Result<DynamicDevice> {
         Ok(DynamicDevice::Gpu(Self::open()?))
     }

@@ -315,36 +315,45 @@ fn overlapping_strides_preserve_channels_and_batches() -> crate::Result<()> {
     Ok(())
 }
 
+fn dense_image_batch(
+    backend: impl Backend + 'static,
+    channels: i64,
+    batch: usize,
+    tile: usize,
+) -> crate::Result<()> {
+    let graph = model(
+        &[1, 1, 128, 128],
+        vec![
+            node("Conv", &["x", "a"], &["f"]),
+            node("Conv", &["f", "b"], &["y"]),
+        ],
+        vec![
+            floats("a", &[channels, 1, 1, 1], &vec![1.; channels as usize]),
+            floats("b", &[1, channels, 1, 1], &vec![1.; channels as usize]),
+        ],
+        &["y"],
+    );
+    let mut session = Session::builder()
+        .with_backend(backend)
+        .with_batch_size(batch)
+        .commit_from_memory(&graph)?;
+    assert_eq!(session.execution_batch_size(), tile);
+    let x: Vec<_> = (0..batch * 128 * 128).map(|i| (i % 7) as f32).collect();
+    let y = session.run(inputs![TensorRef::from_slice([batch, 1, 128, 128], &x)?])?;
+    assert_eq!(y[0].shape(), [batch, 1, 128, 128]);
+    assert!(
+        y[0].as_slice()
+            .iter()
+            .zip(x)
+            .all(|(&y, x)| y == x * channels as f32)
+    );
+    Ok(())
+}
+
 #[test]
 fn dense_image_batches_keep_sample_order() -> crate::Result<()> {
-    for (channels, batch) in [(16, 3), (64, 1)] {
-        let graph = model(
-            &[1, 1, 128, 128],
-            vec![
-                node("Conv", &["x", "a"], &["f"]),
-                node("Conv", &["f", "b"], &["y"]),
-            ],
-            vec![
-                floats("a", &[channels, 1, 1, 1], &vec![1.; channels as usize]),
-                floats("b", &[1, channels, 1, 1], &vec![1.; channels as usize]),
-            ],
-            &["y"],
-        );
-        let mut session = Session::builder()
-            .with_batch_size(3)
-            .commit_from_memory(&graph)?;
-        assert_eq!(session.execution_batch_size(), batch);
-        let x: Vec<_> = (0..3 * 128 * 128).map(|i| (i % 7) as f32).collect();
-        let y = session.run(inputs![TensorRef::from_slice([3, 1, 128, 128], &x)?])?;
-        assert_eq!(y[0].shape(), [3, 1, 128, 128]);
-        assert!(
-            y[0].as_slice()
-                .iter()
-                .zip(x)
-                .all(|(&y, x)| y == x * channels as f32)
-        );
-    }
-    Ok(())
+    dense_image_batch(Cpu::default(), 16, 3, 3)?;
+    dense_image_batch(Cpu::default(), 64, 3, 1)
 }
 
 #[test]
@@ -357,6 +366,7 @@ fn image_operators_on_cpu() {
 #[ignore = "requires a WGPU adapter"]
 fn image_operators_on_wgpu() {
     check_images(|| crate::gpu::Wgpu);
+    dense_image_batch(crate::gpu::Wgpu, 64, 8, 4).unwrap();
 }
 
 fn check_images<B: Backend + 'static>(backend: impl Fn() -> B) {

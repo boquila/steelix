@@ -255,9 +255,9 @@ def validate(data, first, *, pinned=False):
             if "error" in row:
                 continue
             batch, rt = row["batch"], row["runtime"]
-            allowed = (1, batch) if fixed and rt == "steelix" else (1 if fixed else batch,)
             size = row.get("execution_batch")
-            if (type(size) is not int or size not in allowed
+            if (type(size) is not int or size < 1 or batch % size
+                    or not fixed and size != batch or fixed and rt == "ort" and size != 1
                     or executed.setdefault((batch, rt, row["backend"]), size) != size):
                 raise ValueError(f"{name} execution batch changed")
             if rt == "ort" and row["backend"] == "wgpu" and "outputs" in row:
@@ -284,7 +284,20 @@ def document(results):
     checks = [(data["model"], check) for data, _ in results
               for group in (data, data.get("windows_webgpu", {}))
               for check in group.get("checks", [])]
-    outputs = [(name, o) for name, c in checks for o in c.get("outputs", [])]
+    keys = latency_plot.bar_keys(api, baseline, windows)
+
+    def provider(c):
+        runtime = "windows" if c.get("webgpu_api") == "d3d12" else c["runtime"]
+        return keys["CPU" if c["backend"] == "cpu" else "GPU"][runtime][0]
+
+    def lowest(field):
+        value, label, batch = min((o[field], provider(c), c["batch"])
+                                  for _, c in checks for o in c.get("outputs", []) if field in o)
+        return f"{value:.8g} ({label}, batch {batch})"
+
+    tiles = ", ".join(f"{c['execution_batch']} for {MODELS[n]['label']}" for n, c in checks
+                      if MODELS[n].get("fixed") and c["runtime"] == "steelix"
+                      and c["backend"] == "wgpu" and c["batch"] == 8)
 
     def labels(names):
         return ", ".join(MODELS[n]["label"] for n in dict.fromkeys(names))
@@ -307,8 +320,6 @@ def document(results):
         names = labels(n for n, runs in controls.items() if any(map(differs, runs.values())))
         decisions += " With graph optimizations off, ONNX Runtime CPU " + (
             f"differed on {names}." if names else "matched on all affected batches.")
-    pooled = min(o["min_pooled_cosine"] for _, o in outputs if "min_pooled_cosine" in o)
-    waveform = min(o["correlation"] for _, o in outputs if "correlation" in o)
     version = first["ort_build"].split("git-branch=")[-1].split(",")[0].removeprefix("rel-")
     pairs = [p for _, groups in results for _, _, p in groups if latency_plot.best_ort_rate(p)]
     wins = sum(p["steelix"]["samples_per_second"] > latency_plot.best_ort_rate(p) for p in pairs)
@@ -318,7 +329,7 @@ def document(results):
 
 **Steelix led {wins}/{len(pairs)} throughput comparisons across {len(results)} models.** {errors} [Accuracy](#accuracy)
 
-{placement}ONNX Runtime ran U²-Netp and Real-ESRGAN one image at a time. Kokoro synthesized one phrase. Each decoder produced one token from a prepared cache.
+{placement}Kokoro synthesized one phrase. Each decoder produced one token from a prepared cache.
 
 ![Inputs per second](assets/other-overview.png)
 
@@ -328,13 +339,15 @@ def document(results):
 
 ## Memory and batching
 
+U²-Netp and Real-ESRGAN export one image per call. ONNX Runtime released each result. Steelix returned the entire batch, processing one image at a time on CPU. At batch 8, WGPU grouped {tiles}.
+
 ![Peak RAM and VRAM](assets/other-memory.png)
 
 ![Batch throughput gains](assets/other-batching.png)
 
 ## Accuracy
 
-{decisions} We checked file types, speech at a 0.5 threshold and next tokens. The lowest MiniLM sentence similarity (cosine) was {pooled:.8g}. The lowest Kokoro waveform correlation was {waveform:.8g}. Both range from −1 to 1.
+{decisions} We checked file types, speech at a 0.5 threshold and next tokens. The lowest scores were {lowest("min_pooled_cosine")} for MiniLM sentence similarity (cosine) and {lowest("correlation")} for Kokoro audio (correlation). Both range from −1 to 1.
 
 Every output, including cached states, was checked against ONNX Runtime {first["reference"]} CPU at `0.0001 × (1 + abs(reference))`.
 

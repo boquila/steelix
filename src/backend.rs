@@ -41,6 +41,12 @@ pub enum DynamicDevice {
 }
 
 pub trait Backend {
+    /// Target bytes per intermediate when tiling dense image batches.
+    #[doc(hidden)]
+    fn image_workspace(&self) -> u64 {
+        0
+    }
+
     #[doc(hidden)]
     fn dynamic_device(&self) -> Result<DynamicDevice> {
         anyhow::bail!("backend does not support data-dependent shapes")

@@ -1,6 +1,5 @@
-//! Batch a verified single-sample plan when ONNX shape inference rejects
-//! a larger batch. A sample is always a contiguous outer block, even when
-//! an internal transpose or reshape moved the model's original leading axis.
+//! Batch independent samples. Each occupies a contiguous outer block even
+//! when an internal transpose or reshape moved the original leading axis.
 use crate::{
     Result,
     backend::{Op, Plan},
@@ -9,29 +8,36 @@ use anyhow::{bail, ensure};
 
 // For fixed single-image exports with dense outputs, avoid keeping large
 // full-resolution feature maps live for the entire batch.
-pub(super) fn stream_images(graph: &crate::import::Loaded) -> bool {
+pub(super) fn image_tile(graph: &crate::import::Loaded, workspace: u64) -> Option<usize> {
     if !graph.specialized
         || graph.conditional
         || graph.inputs.len() != 1
         || graph.inputs[0].element_type() != crate::value::ElementType::Float32
     {
-        return false;
+        return None;
     }
-    let plan = &graph.plan;
-    let [batch, _, h, w] = plan.input_shape[..] else {
-        return false;
+    let p = &graph.plan;
+    let [batch, _, h, w] = p.input_shape[..] else {
+        return None;
     };
-    let outputs = plan.output_shapes.iter().try_fold(0usize, |n, shape| {
+    let mut outputs = 0usize;
+    for shape in &p.output_shapes {
         let [_, c, oh, ow] = shape[..] else {
             return None;
         };
-        (oh >= h && ow >= w).then(|| n.saturating_add(c * oh * ow))
-    });
-    outputs.is_some_and(|n| n >= plan.slots[plan.input].size / batch)
-        && plan.steps.iter().any(|s| {
-            matches!(&s.op, Op::Conv(c)
-            if c.output[1..3] == [h, w] && s.len / batch >= 1 << 20)
-        })
+        if oh < h || ow < w {
+            return None;
+        }
+        outputs = outputs.saturating_add(c * oh * ow);
+    }
+    let peak = p.steps.iter().map(|s| s.len).max()? / batch;
+    if outputs < p.slots[p.input].size / batch || peak < 1 << 20 {
+        return None;
+    }
+    // Amortize GPU submissions over up to four images. Reuse the same
+    // compiled plan for every tile without a separate tail or padding.
+    let cap = (workspace / (peak as u64 * 4)).clamp(1, 4) as usize;
+    (batch > cap).then(|| (1..=cap).rev().find(|&n| batch.is_multiple_of(n)).unwrap())
 }
 
 pub(crate) fn independent(plan: &mut Plan, batch: usize) -> Result<()> {

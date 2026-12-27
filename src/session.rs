@@ -89,6 +89,7 @@ impl SessionBuilder {
         mut read: impl FnMut() -> Result<Model>,
         weights: import::Weights<'_>,
     ) -> Result<Session> {
+        let workspace = self.backend.image_workspace();
         if let Some(ready) = self.backend.prepare() {
             self.backend = ready;
         }
@@ -137,6 +138,7 @@ impl SessionBuilder {
         let (mut session, metadata) = self.specialize(
             || first.take().map_or_else(&mut read, Ok),
             weights,
+            workspace,
             |graph, repeats| {
                 let single = self.build(graph)?;
                 if repeats == 1 {
@@ -151,7 +153,7 @@ impl SessionBuilder {
                     },
                     values: outputs.iter().map(Tensor::buffer).collect(),
                     outputs,
-                    execution_batch: 1,
+                    execution_batch: single.execution_batch,
                     metadata: ModelMetadata::default(),
                     exec: Box::new(Independent(single)),
                 }))
@@ -183,6 +185,7 @@ impl SessionBuilder {
         &self,
         mut read: impl FnMut() -> Result<Model>,
         weights: import::Weights<'_>,
+        workspace: u64,
         build: impl Fn(import::Loaded, usize) -> Result<T>,
         switch: impl FnOnce(Branches<T>) -> Result<T>,
     ) -> Result<(T, ModelMetadata)> {
@@ -209,9 +212,9 @@ impl SessionBuilder {
         let batch = self.batch.unwrap_or(1);
         let mut choice = import::PathChoice::default();
         let first = load(self.batch, &mut choice).and_then(|g| {
-            if batch::stream_images(&g) {
+            if let Some(tile) = batch::image_tile(&g, workspace) {
                 drop(g);
-                build(load(Some(1), &mut choice)?, batch)
+                build(load(Some(tile), &mut choice)?, batch / tile)
             } else {
                 build(g, 1)
             }
@@ -376,16 +379,13 @@ fn run_views<'a>(
     exec.run_feeds(data, &views, outputs)
 }
 
-pub(crate) fn expand(outlets: &[Outlet], batch: usize) -> Result<Vec<Outlet>> {
+pub(crate) fn expand(outlets: &[Outlet], repeats: usize) -> Result<Vec<Outlet>> {
     outlets
         .iter()
         .map(|o| {
             let mut shape = o.shape().to_vec();
-            ensure!(
-                shape.first() == Some(&1),
-                "requires a leading batch dimension"
-            );
-            shape[0] = batch;
+            ensure!(!shape.is_empty(), "requires a leading batch dimension");
+            shape[0] = shape[0].saturating_mul(repeats);
             ensure!(
                 shape
                     .iter()
