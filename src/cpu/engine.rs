@@ -313,6 +313,11 @@ impl Backend for Cpu {
         } else {
             Entry::Copy
         };
+        let inputs = if matches!(transform, Entry::Copy) {
+            memory::input_views(graph)
+        } else {
+            Vec::new()
+        };
         let mut kernels = traffic::fuse(graph);
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         if v::enabled() {
@@ -325,7 +330,7 @@ impl Backend for Cpu {
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         let mut kernels = heads::fuse(graph, kernels);
         pipeline::group(graph, &mut kernels);
-        let layout = memory::Layout::imported(&mut plan.0, &kernels)?;
+        let layout = memory::Layout::imported(&mut plan.0, &kernels, inputs)?;
         self.build(plan.0, transform, kernels, layout)
     }
 

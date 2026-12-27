@@ -5,6 +5,39 @@ use crate::{Result, arena};
 use anyhow::{Context, ensure};
 use std::ops::Range;
 
+// A packed input is immutable. A whole, contiguous split can simply read
+// its own range until the last consumer, with no copy or extra dispatch.
+pub(super) fn input_views(p: &mut Plan) -> Vec<(usize, Range<usize>)> {
+    if p.input_shape.len() != 1 || p.outputs.contains(&p.input) {
+        return Vec::new();
+    }
+    let mut views = Vec::new();
+    let mut written = vec![false; p.slots.len()];
+    for step in &p.steps {
+        if std::mem::replace(&mut written[step.dst], true) {
+            views.retain(|&(id, _)| id != step.dst);
+        } else if let Op::Copy {
+            rows: 1,
+            from,
+            to: 0,
+            width,
+            ..
+        } = step.op
+            && step.src == [p.input]
+            && step.len == width
+            && p.slots[step.dst].size == width
+            && !p.outputs.contains(&step.dst)
+        {
+            views.push((step.dst, from..from + width));
+        }
+    }
+    if !views.is_empty() {
+        p.steps
+            .retain(|s| s.src != [p.input] || !views.iter().any(|&(id, _)| id == s.dst));
+    }
+    views
+}
+
 // An empty mapping preserves every physical slot of a caller-authored plan.
 #[derive(Default)]
 pub(super) struct Layout {
@@ -14,7 +47,11 @@ pub(super) struct Layout {
 }
 
 impl Layout {
-    pub(super) fn imported(p: &mut Plan, kernels: &[Kernel]) -> Result<Self> {
+    pub(super) fn imported(
+        p: &mut Plan,
+        kernels: &[Kernel],
+        inputs: Vec<(usize, Range<usize>)>,
+    ) -> Result<Self> {
         let mut spans = vec![(usize::MAX, 0); p.slots.len()];
         spans[p.input].0 = 0;
         // All writes of a multipart concat belong to one lifetime.
@@ -28,7 +65,16 @@ impl Layout {
             spans[id].0 = spans[id].0.min(p.steps.len());
             spans[id].1 = usize::MAX;
         }
-        let pipeline = pipeline::Schedule::plan(p, kernels, &mut spans);
+        // A flat feed buffer has no leading batch axis.
+        let pipeline = if inputs.is_empty() {
+            pipeline::Schedule::plan(p, kernels, &mut spans)
+        } else {
+            pipeline::Schedule::default()
+        };
+        for &(id, _) in &inputs {
+            spans[p.input].1 = spans[p.input].1.max(spans[id].1);
+            spans[id] = (usize::MAX, 0);
+        }
         let mut ids = Vec::new();
         let mut lives = Vec::new();
         for (id, (slot, (first, last))) in p.slots.iter_mut().zip(spans).enumerate() {
@@ -57,6 +103,11 @@ impl Layout {
             let start = offset as usize / 4;
             let len = std::mem::take(&mut p.slots[id].size);
             ranges[id] = Some(start..start + len);
+        }
+        for (id, part) in inputs {
+            let packed = ranges[p.input].as_ref().context("missing input storage")?;
+            ensure!(part.end <= packed.len(), "invalid input view");
+            ranges[id] = Some(packed.start + part.start..packed.start + part.end);
         }
         p.slots.push(Slot {
             size: bytes as usize / 4,
@@ -243,13 +294,40 @@ mod tests {
         }
     }
 
+    #[test]
+    fn packed_feeds_share_their_input_arena_range() -> Result<()> {
+        let mut p = graph();
+        p.slots[0].size = 32;
+        p.input_shape = vec![32];
+        for (i, step) in p.steps[..2].iter_mut().enumerate() {
+            step.op = Op::Copy {
+                rows: 1,
+                from: i * 16,
+                to: 0,
+                width: 16,
+                src_pitch: 32,
+                dst_pitch: 16,
+            };
+        }
+        let views = input_views(&mut p);
+        let layout = Layout::imported(&mut p, &[], views)?;
+        let (input, steps) = layout.lower(&mut p, &mut vec![])?;
+        assert_eq!(steps.len(), 3);
+        let mut slots: Vec<_> = p.slots.iter().map(|s| vec![0.; s.size]).collect();
+        slots[input.owner][input.range][16..].fill(5.);
+        let (_, src) = steps[0].split(&mut slots);
+        assert_eq!(src(0), [0.; 16]);
+        assert_eq!(src(1), [5.; 16]);
+        Ok(())
+    }
+
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     #[test]
     fn aligned_constants_skip_padding_in_imported_and_direct_plans() {
         for imported in [false, true] {
             let mut p = graph();
             let mut layout = if imported {
-                Layout::imported(&mut p, &[]).unwrap()
+                Layout::imported(&mut p, &[], vec![]).unwrap()
             } else {
                 Layout::default()
             };
@@ -300,7 +378,7 @@ mod tests {
             size: usize::MAX,
             initial: None,
         });
-        let mut layout = Layout::imported(&mut p, &[]).unwrap();
+        let mut layout = Layout::imported(&mut p, &[], vec![]).unwrap();
         assert_eq!(p.slots[7].size, 0);
         assert_eq!(p.slots[layout.arena].size, 48);
         assert_eq!(layout.ranges[0], layout.ranges[3]);
@@ -331,7 +409,7 @@ mod tests {
         }
         second.src = vec![2];
         p.steps.insert(2, second);
-        let layout = Layout::imported(&mut p, &[]).unwrap();
+        let layout = Layout::imported(&mut p, &[], vec![]).unwrap();
         // The first write is simultaneous with the read of the input.
         assert_ne!(layout.ranges[0], layout.ranges[1]);
         p.slots[6].initial.as_mut().unwrap().resize(32, 0.);
@@ -483,7 +561,7 @@ mod tests {
         };
         p.steps[4].src.push(5);
         let mut kernels = vec![Kernel::Generic; p.steps.len()];
-        let layout = Layout::imported(&mut p, &kernels)?;
+        let layout = Layout::imported(&mut p, &kernels, vec![])?;
         let tile = p.steps[0].len;
         assert!(tile < len);
         let parts = len / tile;
