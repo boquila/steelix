@@ -226,7 +226,36 @@ fn channel_stride(x: &Data, bias: &Data) -> Option<usize> {
         _ => None,
     }
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ResizeMode {
+    Nearest,
+    HalfPixel,
+    TorchHalfPixel,
+    AlignCorners,
+}
+
 impl Node {
+    pub(crate) fn resize_mode(&self) -> Result<ResizeMode> {
+        ensure!(
+            self.attr("axes").is_none()
+                && self.int("antialias", 0) == 0
+                && self.string("keep_aspect_ratio_policy", b"stretch") == b"stretch",
+            "unsupported Resize attributes"
+        );
+        let transform = self.string("coordinate_transformation_mode", b"half_pixel");
+        Ok(match (self.string("mode", b"nearest"), transform) {
+            (b"nearest", b"asymmetric")
+                if self.string("nearest_mode", b"round_prefer_floor") == b"floor" =>
+            {
+                ResizeMode::Nearest
+            }
+            (b"linear", b"half_pixel") => ResizeMode::HalfPixel,
+            (b"linear", b"pytorch_half_pixel") => ResizeMode::TorchHalfPixel,
+            (b"linear", b"align_corners") => ResizeMode::AlignCorners,
+            _ => bail!("unsupported Resize mode or coordinate transform"),
+        })
+    }
+
     // Older schemas can store parameters in attributes that later became
     // inputs. Check the subset before fusing or skipping any nodes.
     fn legacy(&self, opset: i64) -> bool {
@@ -976,25 +1005,11 @@ impl Builder {
                 }
                 let x = self.nhwc(x)?;
                 let mut input = channels_last(&x.shape)?;
-                let linear = n.string("mode", b"nearest") == b"linear";
+                let transform = n.resize_mode()?;
+                let linear = transform != ResizeMode::Nearest;
                 ensure!(
                     !linear || !self.integral.contains(n.arg(0)?),
                     "linear Resize requires a floating-point input"
-                );
-                let transform = n.string("coordinate_transformation_mode", b"half_pixel");
-                ensure!(
-                    n.attr("axes").is_none()
-                        && n.int("antialias", 0) == 0
-                        && n.string("keep_aspect_ratio_policy", b"stretch") == b"stretch"
-                        && (linear
-                            && matches!(
-                                transform,
-                                b"half_pixel" | b"pytorch_half_pixel" | b"align_corners"
-                            )
-                            || n.string("mode", b"nearest") == b"nearest"
-                                && transform == b"asymmetric"
-                                && n.string("nearest_mode", b"round_prefer_floor") == b"floor"),
-                    "unsupported Resize mode or coordinate transform"
                 );
                 let [b, h, w, c] = input;
                 let [oh, ow] = if let Some(key) = n.input.get(3).filter(|k| !k.is_empty()) {
@@ -1036,7 +1051,8 @@ impl Builder {
                 // PyTorch uses coordinate zero, instead of the center, on
                 // singleton output axes. Retain the first row or column there.
                 let mut src = x.id;
-                if transform == b"pytorch_half_pixel" && (oh == 1 && h > 1 || ow == 1 && w > 1) {
+                if transform == ResizeMode::TorchHalfPixel && (oh == 1 && h > 1 || ow == 1 && w > 1)
+                {
                     if oh == 1 {
                         input[1] = 1;
                     }
@@ -1081,9 +1097,9 @@ impl Builder {
                         Op::UpsampleArgMax {
                             input,
                             output: [b, oh, ow, 1],
-                            align_corners: transform == b"align_corners",
+                            align_corners: transform == ResizeMode::AlignCorners,
                         }
-                    } else if transform == b"align_corners" {
+                    } else if transform == ResizeMode::AlignCorners {
                         Op::UpsampleAligned { input, output }
                     } else {
                         Op::Upsample { input, output }

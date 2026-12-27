@@ -402,6 +402,62 @@ fn mapped(n: &Node, x: &[&Value], scratch: &mut Scratch) -> Result<Value> {
     Ok(scratch.value(v.shape.clone(), out))
 }
 
+fn resize(node: &Node, x: &[&Value], scratch: &mut Scratch) -> Result<Value> {
+    use crate::import::ResizeMode;
+    use rayon::prelude::*;
+    let mode = node.resize_mode()?;
+    let src = x[0].floats()?;
+    let mut shape = x[0].shape.clone();
+    let (&width, prefix) = shape.split_last().context("missing resize axis")?;
+    ensure!(width > 0, "empty resize axis");
+    let (length, scale) = if let Some(sizes) = optional(x, 3) {
+        let dims = dimensions(sizes.ints()?)?;
+        ensure!(
+            optional(x, 2).is_none_or(|v| v.len() == 0)
+                && sizes.shape.as_slice() == [shape.len()]
+                && dims[..prefix.len()] == *prefix,
+            "expected last-axis resize"
+        );
+        let length = dims[prefix.len()];
+        (length, length as f32 / width as f32)
+    } else {
+        let scales = optional(x, 2).context("missing resize scales")?;
+        let data = scales.floats()?;
+        ensure!(
+            scales.shape.as_slice() == [shape.len()]
+                && data[..prefix.len()].iter().all(|&v| v == 1.),
+            "expected last-axis resize"
+        );
+        let scale = data[prefix.len()];
+        ((width as f32 * scale) as usize, scale)
+    };
+    ensure!(length > 0, "invalid resize extent");
+    *shape.last_mut().unwrap() = length;
+    let mut dst = scratch.buffer(size(&shape)?);
+    dst.par_chunks_exact_mut(length)
+        .zip(src.par_chunks_exact(width))
+        .for_each(|(out, row)| {
+            for (i, v) in out.iter_mut().enumerate() {
+                let at = match mode {
+                    ResizeMode::Nearest => {
+                        *v = row[((i as f32 / scale) as usize).min(width - 1)];
+                        continue;
+                    }
+                    ResizeMode::AlignCorners => {
+                        i as f32 * (width - 1) as f32 / length.saturating_sub(1).max(1) as f32
+                    }
+                    ResizeMode::TorchHalfPixel if length == 1 => 0.,
+                    _ => (i as f32 + 0.5) / scale - 0.5,
+                }
+                .clamp(0., (width - 1) as f32);
+                let j = (at as usize).min(width - 1);
+                let t = at - j as f32;
+                *v = (1. - t) * row[j] + t * row[(j + 1).min(width - 1)];
+            }
+        });
+    Ok(scratch.value(shape, dst))
+}
+
 pub(super) fn eval(
     n: &Node,
     x: &[&Value],
@@ -498,6 +554,8 @@ pub(super) fn eval(
         }
         "MatMul" | "Gemm" => kernel.run(n, x, scratch)?,
         "LSTM" => return lstm::run(n, x, scratch),
+        "STFT" => stft::run(n, x, scratch)?,
+        "Resize" => resize(n, x, scratch)?,
         "LayerNormalization" | "BatchNormalization" | "Relu" | "LeakyRelu" | "Softmax" | "Cos"
         | "Sin" | "Erf" | "Sigmoid" | "Neg" | "Floor" | "Tanh" | "Sqrt" | "Exp" | "Atan"
         | "Round" => mapped(n, x, scratch)?,

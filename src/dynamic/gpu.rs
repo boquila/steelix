@@ -21,7 +21,7 @@ const OPS: &[&str] = &[
     "Not", "Or", "Pad", "Pow", "Range", "Relu",
     "Reshape", "Shape", "Sigmoid", "Sin", "Slice", "Split",
     "Squeeze", "Sub", "Tile", "Transpose", "Trilu", "Unsqueeze",
-    "Where", "Loop", "Atan", "Exp", "Round", "Sqrt", "Tanh", "LSTM", "Conv", "ConvTranspose",
+    "Where", "Loop", "Atan", "Exp", "Round", "Sqrt", "Tanh", "LSTM", "Conv", "ConvTranspose", "STFT", "Resize",
 ];
 
 fn attributes(step: &Step) -> Result<[u32; 19]> {
@@ -44,6 +44,14 @@ fn attributes(step: &Step) -> Result<[u32; 19]> {
     }
     if op == "LSTM" {
         a[0] = lstm::direction(node)?;
+        return Ok(a);
+    }
+    if op == "STFT" {
+        a[0] = get("onesided", 1);
+        return Ok(a);
+    }
+    if op == "Resize" {
+        a[0] = node.resize_mode()? as u32;
         return Ok(a);
     }
     ensure!(
@@ -115,6 +123,7 @@ fn attributes(step: &Step) -> Result<[u32; 19]> {
 
 struct Command {
     args: [u32; 4],
+    prepare: &'static str,
     kernel: &'static str,
     stages: std::ops::Range<u32>,
 }
@@ -151,6 +160,8 @@ fn encode(code: &mut Vec<u32>, step: &Step, previous: u32) -> Result<Command> {
         "Gemm" | "MatMul" => ("tiled", 0..1),
         "Conv" | "ConvTranspose" => ("convolve", 0..1),
         "LSTM" => ("recur", 0..1),
+        "STFT" => ("spectrum", 0..1),
+        "Resize" => ("resize", 0..1),
         "Softmax" | "LayerNormalization" => ("normalize", 0..1),
         "Unique" => ("sort_index", 0..17),
         "NonZero" => ("sort_index", 13..17),
@@ -170,6 +181,8 @@ fn encode(code: &mut Vec<u32>, step: &Step, previous: u32) -> Result<Command> {
                             | "Conv"
                             | "ConvTranspose"
                             | "LSTM"
+                            | "STFT"
+                            | "Resize"
                             | "LayerNormalization"
                             | "Softmax"
                             | "TopK"
@@ -190,6 +203,10 @@ fn encode(code: &mut Vec<u32>, step: &Step, previous: u32) -> Result<Command> {
     };
     Ok(Command {
         args: [pc, id, 0, previous],
+        prepare: match kernel {
+            "recur" | "convolve" | "spectrum" | "resize" => "prepare_signal",
+            _ => "prepare",
+        },
         kernel,
         stages,
     })
@@ -224,6 +241,7 @@ fn shader() -> String {
         include_str!("gpu/ops.wgsl"),
         include_str!("gpu/math.wgsl"),
         include_str!("gpu/lstm.wgsl"),
+        include_str!("gpu/stft.wgsl"),
         include_str!("gpu/index.wgsl"),
         include_str!("gpu/run.wgsl"),
     ] {
@@ -359,15 +377,13 @@ pub(super) fn compile(
     let (layout, group) = bind(&device, &buffers);
     let (indirect_layout, grid) = bind(&device, std::slice::from_ref(&indirect));
     let mut pipelines = HashMap::new();
-    for key in ["prepare", "publish"]
-        .into_iter()
-        .chain(commands.iter().map(|c| c.kernel))
+    for key in std::iter::once("publish").chain(commands.iter().flat_map(|c| [c.prepare, c.kernel]))
     {
         if key.is_empty() || pipelines.contains_key(key) {
             continue;
         }
         let layouts = [Some(&layout), Some(&indirect_layout)];
-        let count = if matches!(key, "prepare" | "iterate" | "publish") {
+        let count = if matches!(key, "prepare" | "prepare_signal" | "iterate" | "publish") {
             2
         } else {
             1
@@ -385,7 +401,7 @@ pub(super) fn compile(
             compilation_options: w::PipelineCompilationOptions {
                 zero_initialize_workgroup_memory: !matches!(
                     key,
-                    "tiled" | "convolve" | "normalize"
+                    "tiled" | "convolve" | "normalize" | "spectrum"
                 ),
                 ..Default::default()
             },
@@ -562,7 +578,7 @@ impl Executable for Gpu {
                 let mut pass = encoder.begin_compute_pass(&Default::default());
                 pass.set_bind_group(0, &self.group, &[]);
                 for c in commands {
-                    pass.set_pipeline(&self.pipelines["prepare"]);
+                    pass.set_pipeline(&self.pipelines[c.prepare]);
                     pass.set_bind_group(1, &self.grid, &[]);
                     pass.set_immediates(0, bytemuck::bytes_of(&c.args));
                     pass.dispatch_workgroups(1, 1, 1);

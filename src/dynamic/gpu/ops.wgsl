@@ -300,6 +300,59 @@ fn prepare_ops(op: u32) {
     dispatch(alloc(0u, t).len);
 }
 
+fn prepare_resize() {
+    let x = arg(0u);
+    let scales = arg(2u);
+    let sizes = arg(3u);
+    let d = max(1u,x.rank)-1u;
+    let width = x.dims[d];
+    if x.kind != F32 || x.rank == 0u || width == 0u { fail(); return; }
+    var y = x;
+    if sizes.kind != 0u {
+        if scales.len != 0u || sizes.kind != I64 || sizes.rank != 1u || sizes.len != x.rank { fail(); return; }
+        for (var i = 0u; i < d; i++) {
+            if read_i(sizes,i) != i64(x.dims[i]) { fail(); return; }
+        }
+        y.dims[d] = ops_dim(read_i(sizes,d));
+    } else {
+        if scales.kind != F32 || scales.rank != 1u || scales.len != x.rank { fail(); return; }
+        for (var i = 0u; i < d; i++) {
+            if read_f(scales,i) != 1.0 { fail(); return; }
+        }
+        y.dims[d] = u32(f32(width)*read_f(scales,d));
+    }
+    if y.dims[d] == 0u { fail(); return; }
+    dispatch(alloc(0u,y).len);
+}
+
+@compute @workgroup_size(128)
+fn resize(@builtin(global_invocation_id) id: vec3u) {
+    let i = id.x+id.y*65535u*128u;
+    if i >= state.tasks { return; }
+    let x = arg(0u);
+    let y = dst(0u);
+    let d = x.rank-1u;
+    let width = x.dims[d];
+    let len = y.dims[d];
+    let offset = (i/len)*width;
+    let j = f32(i%len);
+    let mode = attr(0u);
+    var scale = f32(f64(len)/f64(width));
+    if arg(2u).len != 0u { scale = read_f(arg(2u),d); }
+    if mode == 0 {
+        let k = min(width-1u,u32(f32(f64(j)/f64(scale))));
+        copy_elem(y,i,x,offset+k);
+        return;
+    }
+    var pos = f32(f64(j+0.5)/f64(scale))-0.5;
+    if mode == 2 && len == 1u { pos = 0.0; }
+    if mode == 3 { pos = f32(f64(j*f32(width-1u))/f64(max(1u,len-1u))); }
+    pos = clamp(pos,0.0,f32(width-1u));
+    let k = min(width-1u,u32(pos));
+    let frac = pos-f32(k);
+    put_f(y,i,(1.0-frac)*read_f(x,offset+k)+frac*read_f(x,offset+min(k+1u,width-1u)));
+}
+
 fn ops_index(a: Tensor, t: Tensor, i: u32) -> u32 {
     if a.len == t.len { return i; }
     if a.len == 1u { return 0u; }

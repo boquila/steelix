@@ -12,6 +12,7 @@ mod ops;
 mod reduce;
 mod rotary;
 mod scratch;
+mod stft;
 use scratch::{Element, Scratch};
 use smallvec::{SmallVec, smallvec};
 type Shape = SmallVec<[usize; 8]>;
@@ -327,6 +328,8 @@ impl Slots {
             };
             if node.op == "LSTM" {
                 steps.push(lstm::prepare(&node, &mut ids, self)?);
+            } else if node.op == "STFT" {
+                stft::prepare(&mut ids, self)?;
             }
             math::prepare(&node, &mut ids, self)?;
 

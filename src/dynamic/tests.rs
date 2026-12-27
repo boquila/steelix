@@ -535,7 +535,7 @@ fn bidirectional_lstm_on_wgpu() -> Result<()> {
     check_bidirectional(open_gpu)
 }
 
-fn check_convolution(open: impl Fn(&[u8]) -> Result<Session>) -> Result<()> {
+fn check_signals(open: impl Fn(&[u8]) -> Result<Session>) -> Result<()> {
     let mut conv = node("Conv", &["m", "w", "b"], &["p"]);
     conv.attrs = vec![list("dilations", &[2]), list("pads", &[2, 2])];
     let mut up = node("ConvTranspose", &["p", "r"], &["y"]);
@@ -549,6 +549,12 @@ fn check_convolution(open: impl Fn(&[u8]) -> Result<Session>) -> Result<()> {
         list("pads", &[1, 0]),
         list("output_padding", &[1]),
     ];
+    let mut resize = node("Resize", &["active", "", "scales"], &["linear"]);
+    resize.attrs.push(Attr {
+        name: "mode".into(),
+        s: b"linear".to_vec(),
+        ..Default::default()
+    });
     let bytes = model(Graph {
         inputs: vec![value("x", 1, &[6])],
         initializers: vec![
@@ -556,6 +562,10 @@ fn check_convolution(open: impl Fn(&[u8]) -> Result<Session>) -> Result<()> {
             real("w", &[2, 1, 3], vec![1., 2., 3., -1., 0., 1.]),
             real("r", &[2, 1, 3], vec![-1., 1., 2., 1., 1., -1.]),
             real("b", &[2], vec![1., -1.]),
+            real("scales", &[2], vec![1., 2.]),
+            int("hop", 1),
+            int("width", 3),
+            real("window", &[2], vec![1., 0.5]),
         ],
         nodes: vec![
             node("NonZero", &["x"], &["idx"]),
@@ -563,8 +573,17 @@ fn check_convolution(open: impl Fn(&[u8]) -> Result<Session>) -> Result<()> {
             node("Unsqueeze", &["active", "axis"], &["m"]),
             conv,
             up,
+            resize,
+            node("STFT", &["active", "hop", "", "width"], &["odd"]),
+            node("STFT", &["active", "hop", "window"], &["even"]),
         ],
-        outputs: vec![value("p", 1, &[1, 2, -1]), value("y", 1, &[1, 2, -1])],
+        outputs: vec![
+            value("p", 1, &[1, 2, -1]),
+            value("y", 1, &[1, 2, -1]),
+            value("linear", 1, &[1, -1]),
+            value("odd", 1, &[1, -1, 2, 2]),
+            value("even", 1, &[1, -1, 2, 2]),
+        ],
     });
     let mut session = open(&bytes)?;
     let y = session.infer(&[1., 0., 2., 3., 4., 0.])?;
@@ -575,21 +594,34 @@ fn check_convolution(open: impl Fn(&[u8]) -> Result<Session>) -> Result<()> {
             12., 7., 17., 26., 8., 5., 11., 22., 0., 2., 1., 3., -5., -2., -1., -3., 3., 0.
         ]
     );
+    assert_eq!(
+        y["linear"].as_slice(),
+        [1., 1.25, 1.75, 2.25, 2.75, 3.25, 3.75, 4.]
+    );
+    let odd = [6., 0., -1.5, 0.8660254, 9., 0., -1.5, 0.8660254];
+    let even = [2., 0., 0., 0., 3.5, 0., 0.5, 0., 5., 0., 1., 0.];
+    for (name, expected) in [("odd", &odd[..]), ("even", &even[..])] {
+        assert_eq!(y[name].as_slice().len(), expected.len());
+        for (&a, &b) in y[name].as_slice().iter().zip(expected) {
+            assert!((a - b).abs() < 1e-5);
+        }
+    }
     let z = session.infer(&[1., 0., 2., 3., 0., 0.])?;
     assert_eq!(z[1].shape(), [1, 2, 7]);
+    assert_eq!(z["odd"].shape(), [1, 1, 2, 2]);
     Ok(())
 }
 
 #[test]
-fn variable_length_grouped_convolution() -> Result<()> {
-    check_convolution(Session::from_memory)
+fn variable_length_signals() -> Result<()> {
+    check_signals(Session::from_memory)
 }
 
 #[cfg(all(feature = "wgpu", not(target_family = "wasm")))]
 #[test]
 #[ignore = "requires a WGPU adapter"]
-fn variable_length_grouped_convolution_on_wgpu() -> Result<()> {
-    check_convolution(open_gpu)
+fn variable_length_signals_on_wgpu() -> Result<()> {
+    check_signals(open_gpu)
 }
 
 #[cfg(all(feature = "wgpu", not(target_family = "wasm")))]
