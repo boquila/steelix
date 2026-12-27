@@ -588,26 +588,50 @@ impl Runner {
     }
 }
 
+// Pack straight into mapped staging storage. Integer IDs and checks
+// already occupy their own ranges, so no intermediate tensor is needed.
+#[cfg(not(target_family = "wasm"))]
+fn upload(data: &[f32], feeds: &[(usize, &[f32])], mut write: impl FnMut(usize, &[u8])) {
+    let mut pos = 0;
+    for &(offset, values) in feeds {
+        if pos < offset {
+            write(pos * 4, bytemuck::cast_slice(&data[pos..offset]));
+        }
+        pos = offset + values.len();
+        write(offset * 4, bytemuck::cast_slice(values));
+    }
+    if pos < data.len() {
+        write(pos * 4, bytemuck::cast_slice(&data[pos..]));
+    }
+}
+
 #[cfg(not(target_family = "wasm"))]
 impl Executable for Runner {
     fn device_name(&self) -> &str {
         &self.name
     }
     fn run(&mut self, input: &[f32], outputs: &mut [Tensor]) -> Result<()> {
-        let bytes = bytemuck::cast_slice(input);
-        self.upload
-            .slice(..bytes.len() as u64)
-            .get_mapped_range_mut()?
-            .copy_from_slice(bytes);
+        self.run_feeds(input, &[], outputs).map(|_| ())
+    }
+    fn borrows_feeds(&self) -> bool {
+        true
+    }
+    fn run_feeds<'a>(
+        &'a mut self,
+        input: &[f32],
+        feeds: &[(usize, &[f32])],
+        outputs: &'a mut [Tensor],
+    ) -> Result<&'a [Tensor]> {
+        let bytes = std::mem::size_of_val(input) as u64;
+        {
+            let mut view = self.upload.slice(..bytes).get_mapped_range_mut()?;
+            upload(input, feeds, |offset, src| {
+                view.slice(offset..offset + src.len()).copy_from_slice(src);
+            });
+        }
         self.upload.unmap();
         let mut encoder = self.device.create_command_encoder(&Default::default());
-        encoder.copy_buffer_to_buffer(
-            &self.upload,
-            0,
-            &self.buffers[self.input],
-            0,
-            bytes.len() as u64,
-        );
+        encoder.copy_buffer_to_buffer(&self.upload, 0, &self.buffers[self.input], 0, bytes);
         let slice = self.submit(encoder, outputs.iter().map(|o| o.data.len()));
         let tx = self.tx.clone();
         slice.map_async(w::MapMode::Read, move |r| {
@@ -627,13 +651,13 @@ impl Executable for Runner {
         {
             let view = slice.get_mapped_range()?;
             let mut data: &[f32] = bytemuck::cast_slice(&view);
-            for out in outputs {
+            for out in outputs.iter_mut() {
                 let (head, rest) = data.split_at(out.data.len());
                 out.data.copy_from_slice(head);
                 data = rest;
             }
         }
         self.readback.unmap();
-        Ok(())
+        Ok(outputs)
     }
 }

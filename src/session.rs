@@ -343,14 +343,30 @@ impl Session {
     /// ```
     pub fn run<'a>(&mut self, values: impl SessionInputs<'a>) -> Result<SessionOutputs<'_>> {
         let feeds = values.as_feeds()?;
-        let data = self.inputs.prepare(feeds.as_ref())?;
-        let values = self.exec.run_borrowed(data, &mut self.values)?;
+        let feeds = feeds.as_ref();
+        let values = if !self.inputs.packed.is_empty() && self.exec.borrows_feeds() {
+            run_views(&mut *self.exec, &mut self.inputs, feeds, &mut self.values)?
+        } else {
+            let data = self.inputs.prepare(feeds)?;
+            self.exec.run_borrowed(data, &mut self.values)?
+        };
         ensure!(
             values.len() == self.outputs.len(),
             "backend returned an unexpected number of outputs"
         );
         Ok(SessionOutputs(values, &self.outputs))
     }
+}
+
+fn run_views<'a>(
+    exec: &'a mut dyn Executable,
+    inputs: &mut Inputs,
+    feeds: &[Feed<'_>],
+    outputs: &'a mut [Tensor],
+) -> Result<&'a [Tensor]> {
+    let mut views = FloatViews::new();
+    let data = inputs.prepare_with(feeds, Some(&mut views))?;
+    exec.run_feeds(data, &views, outputs)
 }
 
 pub(crate) fn expand(outlets: &[Outlet], batch: usize) -> Result<Vec<Outlet>> {
@@ -417,6 +433,14 @@ impl Inputs {
 
     #[inline]
     pub(crate) fn prepare<'a>(&'a mut self, feeds: &[Feed<'a>]) -> Result<&'a [f32]> {
+        self.prepare_with(feeds, None)
+    }
+
+    fn prepare_with<'a>(
+        &'a mut self,
+        feeds: &[Feed<'a>],
+        views: Option<&mut FloatViews<'a>>,
+    ) -> Result<&'a [f32]> {
         let Self {
             outlets: inputs,
             packed,
@@ -444,7 +468,7 @@ impl Inputs {
             };
             data
         } else {
-            pack(inputs, feeds, packed, *native)?;
+            pack(inputs, feeds, packed, *native, views)?;
             for check in checks {
                 check.validate(packed)?;
             }
@@ -501,11 +525,14 @@ fn check_shape(input: &Outlet, x: &TensorRef<'_>) -> Result<()> {
     Ok(())
 }
 
-fn pack(
+type FloatViews<'a> = smallvec::SmallVec<[(usize, &'a [f32]); 64]>;
+
+fn pack<'a>(
     inputs: &[Outlet],
-    feeds: &[(Option<&str>, TensorRef<'_>)],
+    feeds: &[Feed<'a>],
     mut packed: &mut [f32],
     native: bool,
+    mut views: Option<&mut FloatViews<'a>>,
 ) -> Result<()> {
     fn integers<T: Copy + Into<i64>>(dst: &mut [f32], data: &[T]) -> Result<()> {
         for (out, &v) in dst.iter_mut().zip(data) {
@@ -519,6 +546,7 @@ fn pack(
         }
         Ok(())
     }
+    let total = packed.len();
     let named = feeds[0].0.is_some();
     ensure!(
         feeds.iter().all(|(n, _)| n.is_some() == named),
@@ -542,7 +570,15 @@ fn pack(
         let (dst, rest) = packed.split_at_mut(words);
         packed = rest;
         match (x.data, input.element_type()) {
-            (TensorData::Float32(data), ElementType::Float32) => dst.copy_from_slice(data),
+            (TensorData::Float32(data), ElementType::Float32) => {
+                if words > 1
+                    && let Some(entries) = &mut views
+                {
+                    entries.push((total - packed.len() - words, data));
+                } else {
+                    dst.copy_from_slice(data);
+                }
+            }
             (TensorData::Int64(data), ElementType::Int64) if native => {
                 dst.copy_from_slice(bytemuck::cast_slice(data))
             }

@@ -85,6 +85,24 @@ pub trait Executable: Send {
         false
     }
 
+    /// Imported plans may borrow separate FP32 feeds instead of copying
+    /// through a contiguous buffer. Other backends keep their original ABI.
+    #[doc(hidden)]
+    fn borrows_feeds(&self) -> bool {
+        false
+    }
+
+    #[doc(hidden)]
+    fn run_feeds<'a>(
+        &'a mut self,
+        input: &[f32],
+        feeds: &[(usize, &[f32])],
+        outputs: &'a mut [Tensor],
+    ) -> Result<&'a [Tensor]> {
+        anyhow::ensure!(feeds.is_empty(), "unexpected input views");
+        self.run_borrowed(input, outputs)
+    }
+
     /// Return every tensor in ONNX order and shape, readable until the
     /// next call. The default lends the buffers filled by [Self::run].
     fn run_borrowed<'a>(

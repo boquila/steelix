@@ -295,13 +295,13 @@ fn reordered_steps_keep_their_kernel_and_sample_boundaries() -> Result<()> {
     for (i, pair) in kernels.as_chunks::<2>().0.iter().enumerate() {
         assert!(matches!(pair, [Kernel::Subpixel(2), Kernel::ChannelsFirst]));
         {
-            let (dst, src) = commands[2 * i].split(&mut slots);
+            let (dst, src) = commands[2 * i].split(&mut slots, &[], &[]);
             assert_eq!(src(0).as_ptr(), start.wrapping_add(i * pixels));
             assert_eq!(src(0).len(), pixels);
             assert_eq!(dst.len(), width);
             assert_eq!(dst.as_ptr(), *scratch.get_or_insert(dst.as_ptr()));
         }
-        let (dst, src) = commands[2 * i + 1].split(&mut slots);
+        let (dst, src) = commands[2 * i + 1].split(&mut slots, &[], &[]);
         assert_eq!(Some(src(0).as_ptr()), scratch);
         assert_eq!(src(0).len(), width);
         assert_eq!(dst.as_ptr(), output.wrapping_add(i * width));

@@ -31,6 +31,12 @@ pub(super) fn input_views(p: &mut Plan) -> Vec<(usize, Range<usize>)> {
             views.push((step.dst, from..from + width));
         }
     }
+    if p.steps
+        .iter()
+        .any(|s| s.src.contains(&p.input) && !views.iter().any(|&(id, _)| id == s.dst))
+    {
+        return Vec::new();
+    }
     if !views.is_empty() {
         p.steps
             .retain(|s| s.src != [p.input] || !views.iter().any(|&(id, _)| id == s.dst));
@@ -44,6 +50,7 @@ pub(super) struct Layout {
     arena: usize,
     pipeline: pipeline::Schedule,
     ranges: Vec<Option<Range<usize>>>,
+    feeds: Vec<(usize, Range<usize>)>,
 }
 
 impl Layout {
@@ -72,7 +79,7 @@ impl Layout {
             pipeline::Schedule::default()
         };
         for &(id, _) in &inputs {
-            spans[p.input].1 = spans[p.input].1.max(spans[id].1);
+            spans[p.input] = (usize::MAX, 0);
             spans[id] = (usize::MAX, 0);
         }
         let mut ids = Vec::new();
@@ -104,11 +111,6 @@ impl Layout {
             let len = std::mem::take(&mut p.slots[id].size);
             ranges[id] = Some(start..start + len);
         }
-        for (id, part) in inputs {
-            let packed = ranges[p.input].as_ref().context("missing input storage")?;
-            ensure!(part.end <= packed.len(), "invalid input view");
-            ranges[id] = Some(packed.start + part.start..packed.start + part.end);
-        }
         p.slots.push(Slot {
             size: bytes as usize / 4,
             initial: None,
@@ -116,6 +118,7 @@ impl Layout {
         Ok(Self {
             arena,
             ranges,
+            feeds: inputs,
             pipeline,
         })
     }
@@ -172,6 +175,14 @@ impl Layout {
             dst.range.end = dst.range.start + s.len;
             let mut src = Vec::with_capacity(s.src.len());
             for id in s.src {
+                if let Some((_, range)) = self.feeds.iter().find(|(slot, _)| *slot == id) {
+                    src.push(Read {
+                        right: false,
+                        index: Some(FEED),
+                        range: range.clone(),
+                    });
+                    continue;
+                }
                 let Target { owner, mut range } = locate(id)?;
                 let (right, index) = if owner < dst.owner {
                     (false, Some(owner))
@@ -209,6 +220,8 @@ pub(super) struct Target {
     pub(super) range: Range<usize>,
 }
 
+const FEED: usize = usize::MAX;
+
 pub(super) struct Read {
     right: bool,
     index: Option<usize>,
@@ -229,6 +242,8 @@ impl Command {
     pub(super) fn split<'a>(
         &'a self,
         slots: &'a mut [Vec<f32>],
+        input: &'a [f32],
+        views: &'a [(usize, &'a [f32])],
     ) -> (&'a mut [f32], impl Fn(usize) -> &'a [f32] + 'a) {
         let (before, tail) = slots.split_at_mut(self.dst.owner);
         let (owner, after) = tail.split_first_mut().unwrap();
@@ -239,6 +254,13 @@ impl Command {
             let read = &self.src[i];
             let (others, part) = sides[usize::from(read.right)];
             let data = match read.index {
+                Some(FEED) => {
+                    let range = &read.range;
+                    if let Ok(i) = views.binary_search_by_key(&range.start, |v| v.0) {
+                        return &views[i].1[..range.len()];
+                    }
+                    input
+                }
                 Some(j) => &others[j][..],
                 None => part,
             };
@@ -295,7 +317,7 @@ mod tests {
     }
 
     #[test]
-    fn packed_feeds_share_their_input_arena_range() -> Result<()> {
+    fn packed_feeds_can_borrow_a_mixture_of_contiguous_and_separate_storage() -> Result<()> {
         let mut p = graph();
         p.slots[0].size = 32;
         p.input_shape = vec![32];
@@ -314,8 +336,10 @@ mod tests {
         let (input, steps) = layout.lower(&mut p, &mut vec![])?;
         assert_eq!(steps.len(), 3);
         let mut slots: Vec<_> = p.slots.iter().map(|s| vec![0.; s.size]).collect();
-        slots[input.owner][input.range][16..].fill(5.);
-        let (_, src) = steps[0].split(&mut slots);
+        assert!(input.range.is_empty());
+        let x = [0.; 32];
+        let views = [(16, &[5.; 16][..])];
+        let (_, src) = steps[0].split(&mut slots, &x, &views);
         assert_eq!(src(0), [0.; 16]);
         assert_eq!(src(1), [5.; 16]);
         Ok(())
@@ -341,7 +365,7 @@ mod tests {
                 .into_iter()
                 .map(|s| s.initial.unwrap_or_else(|| vec![0.; s.size]))
                 .collect();
-            let (_, src) = steps[3].split(&mut slots);
+            let (_, src) = steps[3].split(&mut slots, &[], &[]);
             assert_eq!(src(1), [2.; 16]);
         }
     }

@@ -96,6 +96,7 @@ enum Kernel {
 }
 enum Entry {
     Copy,
+    Views,
     Permute(Op),
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     Planar(Box<simd::stem::Planar>),
@@ -317,6 +318,11 @@ impl Backend for Cpu {
             memory::input_views(graph)
         } else {
             Vec::new()
+        };
+        let transform = if inputs.is_empty() {
+            transform
+        } else {
+            Entry::Views
         };
         let mut kernels = traffic::fuse(graph);
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
@@ -652,10 +658,22 @@ impl Executable for Runner {
         "CPU"
     }
     fn run(&mut self, input: &[f32], outputs: &mut [Tensor]) -> Result<()> {
+        self.run_feeds(input, &[], outputs).map(|_| ())
+    }
+    fn borrows_feeds(&self) -> bool {
+        matches!(self.input_transform, Entry::Views)
+    }
+    fn run_feeds<'a>(
+        &'a mut self,
+        input: &[f32],
+        feeds: &[(usize, &[f32])],
+        outputs: &'a mut [Tensor],
+    ) -> Result<&'a [Tensor]> {
         self.pool.infer(|| {
             let buffers = OutputBuffers::bind(&mut self.slots, outputs, &self.bound);
             let target = &mut buffers.slots[self.input.owner][self.input.range.clone()];
             match &self.input_transform {
+                Entry::Views => (),
                 Entry::Copy => copy(&mut target[..input.len()], input),
                 Entry::Permute(op) => execute(op, |_| input, &mut target[..input.len()]),
                 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
@@ -664,7 +682,7 @@ impl Executable for Runner {
             #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
             let rows = &mut self.row_map;
             for (s, &_kernel) in self.steps.iter().zip(&self.kernels) {
-                let (dst, src) = s.split(buffers.slots);
+                let (dst, src) = s.split(buffers.slots, input, feeds);
                 match (_kernel, &s.op) {
                     #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
                     (Kernel::NeonConv, Op::Conv(c)) => {
@@ -912,7 +930,7 @@ impl Executable for Runner {
                 copy(out, &buffers.slots[id][..n]);
             }
         });
-        Ok(())
+        Ok(outputs)
     }
 }
 

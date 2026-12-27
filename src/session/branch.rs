@@ -113,6 +113,24 @@ impl Executable for Branches<Session> {
     fn device_name(&self) -> &str {
         self.primary.device_name()
     }
+    fn borrows_feeds(&self) -> bool {
+        self.primary.exec.borrows_feeds()
+            && self
+                .other
+                .as_ref()
+                .ok()
+                .is_none_or(|s| s.exec.borrows_feeds())
+    }
+    fn run_feeds<'a>(
+        &'a mut self,
+        input: &[f32],
+        feeds: &[(usize, &[f32])],
+        _: &'a mut [Tensor],
+    ) -> Result<&'a [Tensor]> {
+        let selected = self.select(input)?;
+        selected.inputs.validate(input)?;
+        selected.exec.run_feeds(input, feeds, &mut selected.values)
+    }
     fn run(&mut self, input: &[f32], outputs: &mut [Tensor]) -> Result<()> {
         let selected = self.select(input)?;
         selected.inputs.validate(input)?;

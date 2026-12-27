@@ -188,6 +188,7 @@ fn byte_rows(backend: impl Backend + 'static, rows: u8) {
         None,
         None,
         &Default::default(),
+        &mut Default::default(),
     )
     .unwrap();
     assert_eq!(loaded.lookups.len(), usize::from(rows > 8));

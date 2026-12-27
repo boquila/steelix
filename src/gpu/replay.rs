@@ -825,15 +825,15 @@ impl Replay {
 struct Runner(Option<Box<Replay>>);
 
 impl Runner {
-    fn submit(&mut self, input: &[f32]) -> Result<&Replay> {
+    fn submit(&mut self, input: &[f32], feeds: &[(usize, &[f32])]) -> Result<&Replay> {
         let graph = self
             .0
             .as_mut()
             .context("Vulkan submission status unknown")?;
-        graph
-            .upload
-            .bytes()
-            .copy_from_slice(bytemuck::cast_slice(input));
+        let dst = graph.upload.bytes();
+        super::upload(input, feeds, |offset, src| {
+            dst[offset..offset + src.len()].copy_from_slice(src);
+        });
         // SAFETY: exclusive queue access. Host-coherent writes precede
         // submission. The host reads only after the recorded host barrier
         // and fence. A failed wait must also drain the queue before reuse.
@@ -864,10 +864,21 @@ impl Executable for Runner {
         true
     }
     fn run_borrowed<'a>(&'a mut self, input: &[f32], _: &'a mut [Tensor]) -> Result<&'a [Tensor]> {
-        Ok(&self.submit(input)?.views)
+        Ok(&self.submit(input, &[])?.views)
+    }
+    fn borrows_feeds(&self) -> bool {
+        true
+    }
+    fn run_feeds<'a>(
+        &'a mut self,
+        input: &[f32],
+        feeds: &[(usize, &[f32])],
+        _: &'a mut [Tensor],
+    ) -> Result<&'a [Tensor]> {
+        Ok(&self.submit(input, feeds)?.views)
     }
     fn run(&mut self, input: &[f32], outputs: &mut [Tensor]) -> Result<()> {
-        let graph = self.submit(input)?;
+        let graph = self.submit(input, &[])?;
         ensure!(
             graph.views.len() == outputs.len(),
             "incorrect number of output buffers"
