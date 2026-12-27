@@ -2,6 +2,9 @@ use super::Op;
 use crate::backend::TableFormat;
 use rayon::prelude::*;
 
+// Even the worst-case partial sum of centered byte products fits in FP32.
+pub(super) const EXACT_K: usize = (1 << f32::MANTISSA_DIGITS) / (255 * 255);
+
 pub(super) fn parameters(lo: f32, hi: f32, dst: &mut [f32]) {
     let scale = (hi - lo) / 255.;
     dst[0] = if scale > 0. { scale } else { 1. };
@@ -155,9 +158,8 @@ pub(super) fn run<'a>(op: &Op, x: &[f32], src: &dyn Fn(usize) -> &'a [f32], dst:
                     let a = &x[i * k..][..k];
                     let b = &b[i / m * k * n..][..k * n];
                     let zero = az[if row_zero { i % m } else { 0 }];
-                    // FP32 is exact for every partial sum up to this bound.
                     // Walk contiguous weight rows and reuse each left value.
-                    if !column_zero && k <= (1 << f32::MANTISSA_DIGITS) / (255 * 255) {
+                    if !column_zero && k <= EXACT_K {
                         out.fill(0.);
                         for (&v, row) in a.iter().zip(b.chunks_exact(n)) {
                             let lhs = v - zero;

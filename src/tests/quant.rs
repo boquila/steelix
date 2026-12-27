@@ -280,6 +280,45 @@ fn block_projection(
 }
 
 #[test]
+fn batched_byte_products_round_only_the_completed_sum() -> crate::Result<()> {
+    // At depth 259, a sum of the largest byte products first exceeds 2^24.
+    for k in [258usize, 259] {
+        let graph = feeds::graph(
+            &[("x", 1, &[2, 4, k as i64]), ("y", 1, &[2, k as i64, 16])],
+            vec![
+                node("DynamicQuantizeLinear", &["x"], &["a", "sa", "za"]),
+                node("DynamicQuantizeLinear", &["y"], &["b", "sb", "zb"]),
+                node("MatMulInteger", &["a", "b", "za", "zb"], &["out"]),
+            ],
+        );
+        let mut session = Session::builder().commit_from_memory(&graph)?;
+        let x: Vec<_> = (0..8 * k)
+            .map(|i| if i < k { -255. } else { -((i % 256) as f32) })
+            .collect();
+        let y: Vec<_> = (0..32 * k)
+            .map(|i| {
+                if i % 16 == 0 {
+                    255.
+                } else {
+                    ((i + 1) % 256) as f32
+                }
+            })
+            .collect();
+        let out = session.run(inputs![
+            TensorRef::from_slice([2, 4, k], &x)?,
+            TensorRef::from_slice([2, k, 16], &y)?
+        ])?;
+        for (i, &v) in out[0].as_slice().iter().enumerate() {
+            let sum = (0..k)
+                .map(|p| x[i / 16 * k + p] as i32 * y[(i / 64 * k + p) * 16 + i % 16] as i32)
+                .sum::<i32>();
+            assert_eq!(v, sum as f32);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn byte_projections() {
     quantized(Cpu::default);
 }

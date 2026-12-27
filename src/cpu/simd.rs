@@ -596,6 +596,42 @@ vectorized! {
     }
 }
 
+// Decode scalar zero points while multiplying, without intermediate tensors.
+vectorized! {
+    pub(super) fn centered(
+        [m, k, n]: [usize; 3],
+        x: &[f32],
+        y: &[f32],
+        [az, bz]: [f32; 2],
+        dst: &mut [f32],
+    ) {
+        dst.par_chunks_exact_mut(4 * n)
+            .with_min_len((1024 / (k * n)).max(1))
+            .enumerate()
+            .for_each(|(tile, out)| {
+                let a = &x[tile * 4 * k..][..4 * k];
+                let b = &y[tile * 4 / m * k * n..][..k * n];
+                // SAFETY: Four complete left rows and full vectors in each right row.
+                unsafe {
+                    let zero = v::splat(bz);
+                    for j in (0..n).step_by(16) {
+                        let mut sums = [v::zero(); 4];
+                        for p in 0..k {
+                            let w = v::sub(v::load(b.as_ptr().add(p * n + j)), zero);
+                            for (r, sum) in sums.iter_mut().enumerate() {
+                                let lhs = v::splat(*a.as_ptr().add(r * k + p) - az);
+                                *sum = v::fmadd(lhs, w, *sum);
+                            }
+                        }
+                        for (r, &sum) in sums.iter().enumerate() {
+                            v::store(out.as_mut_ptr().add(r * n + j), sum);
+                        }
+                    }
+                }
+            })
+    }
+}
+
 vectorized! {
     pub(super) fn matmul(m: usize, k: usize, n: usize, x: &[f32], y: &[f32], dst: &mut [f32]) {
         assert!(m > 0 && k > 0 && n > 0);

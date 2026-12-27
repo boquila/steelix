@@ -1002,17 +1002,42 @@ fn evaluate<'a>(op: &Op, x: &[f32], src: &dyn Fn(usize) -> &'a [f32], dst: &mut 
         }
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         Op::QuantizationRange { len } if len.is_multiple_of(16) && v::enabled() => {
-            // SAFETY: Complete vectors, dispatched to the active SIMD engine.
-            let (lo, hi) = unsafe { simd::range(&x[..len]) };
+            let (lo, hi) = x[..len]
+                .par_chunks(32768)
+                // SAFETY: Complete vectors, dispatched to the active SIMD engine.
+                .map(|part| unsafe { simd::range(part) })
+                .reduce(|| (0., 0.), |(lo, hi), (a, b)| (lo.min(a), hi.max(b)));
             super::quant::parameters(lo, hi, dst);
         }
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         Op::LinearQuantization {
             width: 1, signed, ..
         } if dst.len().is_multiple_of(16) && v::enabled() => {
-            // SAFETY: Source and destination each span the full output.
+            let (scale, zero) = (src(1)[0], src(2)[0]);
+            dst.par_chunks_mut(16384)
+                .zip(x.par_chunks(16384))
+                .for_each(|(dst, x)| {
+                    // SAFETY: Each chunk spans complete SIMD vectors.
+                    unsafe {
+                        simd::quantize(&x[..dst.len()], scale, zero, signed, dst);
+                    }
+                });
+        }
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        Op::MatMulInteger {
+            m,
+            k,
+            n,
+            row_zero: false,
+            column_zero: false,
+        } if k <= super::quant::EXACT_K
+            && m.is_multiple_of(4)
+            && n.is_multiple_of(16)
+            && v::enabled() =>
+        {
+            // SAFETY: The tile covers four rows in one matrix and sixteen whole columns.
             unsafe {
-                simd::quantize(&x[..dst.len()], src(1)[0], src(2)[0], signed, dst);
+                simd::centered([m, k, n], x, src(1), [src(2)[0], src(3)[0]], dst);
             }
         }
         Op::PackedGather { .. }
