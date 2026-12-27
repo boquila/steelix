@@ -59,13 +59,13 @@ impl SessionBuilder {
     pub fn commit_from_file(self, path: impl AsRef<Path>) -> Result<Session> {
         let path = path.as_ref();
         let mut file = std::fs::File::open(path)?;
-        #[cfg(not(target_family = "wasm"))]
+        #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
         let weights = Some(
             path.parent()
                 .filter(|p| !p.as_os_str().is_empty())
                 .unwrap_or(Path::new(".")),
         );
-        #[cfg(target_family = "wasm")]
+        #[cfg(all(target_family = "wasm", target_os = "unknown"))]
         let weights = None;
         self.commit(|| blocks::decode(&mut file), weights)
     }
@@ -74,7 +74,7 @@ impl SessionBuilder {
     }
     /// Load the graph and its external files by ONNX location. The session
     /// does not retain the source byte slices.
-    #[cfg(target_family = "wasm")]
+    #[cfg(all(target_family = "wasm", target_os = "unknown"))]
     pub fn commit_from_memory_with_weights(
         self,
         bytes: &[u8],

@@ -270,7 +270,7 @@ fn external_data() -> Vec<u8> {
     data
 }
 
-#[cfg(target_family = "wasm")]
+#[cfg(all(target_family = "wasm", target_os = "unknown"))]
 #[wasm_bindgen_test::wasm_bindgen_test]
 fn external_initializers_from_memory() -> crate::Result<()> {
     let bytes = external_graph("weights.bin", 3);

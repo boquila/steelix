@@ -63,12 +63,12 @@ Build with `rustup target add wasm32-unknown-unknown` and `cargo build --lib --t
 | Single-threaded Wasm CPU | `Session::from_memory(bytes)?` | `session.run(feeds)?` |
 | Browser WebGPU | `steelix::gpu::WebGpuSession::from_memory(bytes).await?` | `session.run(feeds).await?` |
 
-Use `infer` for one flat FP32 input. For external weights, fetch the files in the application and pass their bytes under the relative names stored in the ONNX graph. For example, the [two-input model](#multiple-inputs) uses the following setup on WebGPU.
+Use `infer` for one flat FP32 input. For external weights, fetch the files in the application and pass their bytes under the relative names stored in the ONNX graph. For example, the [lookup test](../tests/inference.rs) uses a table of weights and two named inputs.
 
 ```rust
-let files = [("model.onnx_data", weights.as_slice())];
+let files = [("table.bin", weights.as_slice())];
 let mut session = Session::builder()
-    .with_input_shapes([("input_ids", [1, 128]), ("attention_mask", [1, 128])])
+    .with_input_shapes([("ids", vec![2]), ("x", vec![2, 2])])
     .commit_webgpu_from_memory_with_weights(&graph, &files).await?;
 ```
 

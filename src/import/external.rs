@@ -21,7 +21,7 @@ fn relative(name: &str) -> Result<&Path> {
     Ok(path)
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
 mod source {
     use super::*;
     use std::{collections::hash_map::Entry, fs::File};
@@ -72,7 +72,7 @@ mod source {
     }
 }
 
-#[cfg(target_family = "wasm")]
+#[cfg(all(target_family = "wasm", target_os = "unknown"))]
 mod source {
     use super::*;
     use std::io::Cursor;

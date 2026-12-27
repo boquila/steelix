@@ -86,7 +86,7 @@ fn external_lookup() -> Result<()> {
     Ok(())
 }
 
-#[cfg(target_family = "wasm")]
+#[cfg(all(target_family = "wasm", target_os = "unknown"))]
 mod browser {
     use super::*;
     use wasm_bindgen_test::wasm_bindgen_test;
@@ -128,6 +128,25 @@ mod browser {
     #[wasm_bindgen_test]
     fn cpu() -> Result<()> {
         check_both_apis(Session::from_memory(MODEL)?)
+    }
+
+    #[cfg(feature = "wgpu")]
+    #[wasm_bindgen_test]
+    async fn webgpu_single_sample_fallback() -> Result<()> {
+        // A constant output prevents joint execution. Each sample must
+        // land at the right offset before integer conversion.
+        let mut gpu = Session::builder()
+            .with_batch_size(3)
+            .commit_webgpu_from_memory(include_bytes!("fixtures/singleton.onnx"))
+            .await?;
+        assert_eq!(gpu.execution_batch_size(), 1);
+        let x = [1., 2., 4., 3., -2., 0.];
+        let out = gpu.infer(&x).await?;
+        assert_eq!(out[0].shape(), [3, 2]);
+        assert_eq!(out[0].as_slice(), x);
+        assert_eq!(out[1].data(), TensorData::Int64(&[1, 0, 1]));
+        assert_eq!(out[2].as_slice(), [0.5; 3]);
+        Ok(())
     }
 
     #[cfg(feature = "wgpu")]

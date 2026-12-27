@@ -31,15 +31,23 @@ impl Drop for Readback<'_> {
 impl SessionBuilder {
     /// Compile for browser WebGPU using this builder's input shapes and batch size.
     pub async fn commit_webgpu_from_memory(self, bytes: &[u8]) -> Result<WebGpuSession> {
-        self.commit_webgpu_from_memory_with_weights(bytes, &[])
-            .await
+        self.webgpu(bytes, None).await
     }
 
     /// Supply external files by ONNX location, as for the Wasm CPU.
+    #[cfg(target_os = "unknown")]
     pub async fn commit_webgpu_from_memory_with_weights(
         self,
         bytes: &[u8],
         weights: &[(&str, &[u8])],
+    ) -> Result<WebGpuSession> {
+        self.webgpu(bytes, Some(weights)).await
+    }
+
+    async fn webgpu(
+        self,
+        bytes: &[u8],
+        weights: crate::import::Weights<'_>,
     ) -> Result<WebGpuSession> {
         let instance = w::Instance::new(w::InstanceDescriptor::new_without_display_handle());
         let adapter = instance
@@ -66,7 +74,7 @@ impl SessionBuilder {
         let scope = device.push_error_scope(w::ErrorFilter::Validation);
         let result = self.specialize(
             || Ok(Model::decode(bytes)?),
-            Some(weights),
+            weights,
             |graph, repeats| {
                 let (plan, mut inputs, mut outputs) = graph.into_parts();
                 if repeats > 1 {
