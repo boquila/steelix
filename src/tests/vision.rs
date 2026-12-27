@@ -294,6 +294,55 @@ fn image_operators_on_wgpu() {
 }
 
 fn check_images<B: Backend + 'static>(backend: impl Fn() -> B) {
+    let mut pool = node("MaxPool", &["x"], &["a"]);
+    pool.attrs.push(Attr {
+        name: "kernel_shape".into(),
+        ints: vec![1, 1],
+        ..Default::default()
+    });
+    let mut dcr = node("DepthToSpace", &["p"], &["dcr"]);
+    dcr.attrs.push(Attr {
+        name: "blocksize".into(),
+        i: 2,
+        ..Default::default()
+    });
+    let mut crd = dcr.clone();
+    crd.output[0] = "crd".into();
+    crd.attrs.push(Attr {
+        name: "mode".into(),
+        s: b"CRD".to_vec(),
+        ..Default::default()
+    });
+    let slopes = [-1., 0., 0.5, 1., 1.5, 2., 2.5, 3.];
+    let graph = model(
+        &[2, 8, 1, 2],
+        vec![pool, node("PRelu", &["a", "s"], &["p"]), dcr, crd],
+        vec![floats("s", &[8, 1, 1], &slopes)],
+        &["dcr", "crd"],
+    );
+    let mut session = Session::builder()
+        .with_backend(backend())
+        .commit_from_memory(&graph)
+        .unwrap();
+    let x = std::array::from_fn::<_, 32, _>(|i| i as f32 - 16.);
+    let output = session
+        .run(inputs![TensorRef::from_slice([2, 8, 1, 2], &x).unwrap()])
+        .unwrap();
+    for (name, crd) in [("dcr", false), ("crd", true)] {
+        assert_eq!(output[name].shape(), [2, 2, 2, 4]);
+        for (i, &v) in output[name].as_slice().iter().enumerate() {
+            let tile = i / 4 % 2 * 2 + i % 2;
+            let channel = i / 8 % 2;
+            let c = if crd {
+                channel * 4 + tile
+            } else {
+                tile * 2 + channel
+            };
+            let a = x[i / 16 * 16 + c * 2 + i / 2 % 2];
+            assert_eq!(v, if a < 0. { a * slopes[c] } else { a });
+        }
+    }
+
     let mut custom = node("HardSigmoid", &["x"], &["custom"]);
     for (name, f) in [("alpha", -0.25), ("beta", 0.25)] {
         custom.attrs.push(Attr {

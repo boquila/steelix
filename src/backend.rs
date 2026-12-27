@@ -131,6 +131,7 @@ pub enum Binary {
     IntDiv,
     Pow,
     Max,
+    PRelu,
     Equal,
     And,
     Xor,

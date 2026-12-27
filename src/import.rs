@@ -825,6 +825,28 @@ impl Builder {
             "Conv" | "ConvTranspose" | "MaxPool" | "AveragePool" => {
                 self.spatial(n, x, fused.is_some())?
             }
+            "DepthToSpace" => {
+                let [b, c, h, w] = four(&x.shape)?;
+                let r = usize::try_from(n.int("blocksize", 0))?;
+                ensure!(
+                    r > 0 && c > 0 && c.is_multiple_of(r) && (c / r).is_multiple_of(r),
+                    "invalid DepthToSpace block size"
+                );
+                let oc = c / r / r;
+                let mut x = self.nhwc(x)?;
+                // Split channels into a tile and permute its two axes into H,W.
+                let (tail, order) = match n.string("mode", b"DCR") {
+                    b"DCR" => ([r, r, oc], [0, 1, 3, 2, 4, 5]),
+                    b"CRD" => ([oc, r, r], [0, 1, 4, 2, 5, 3]),
+                    _ => bail!("invalid DepthToSpace mode"),
+                };
+                x.shape = vec![b, h, w];
+                x.shape.extend(tail);
+                let mut out = self.permute(x, &order)?;
+                out.shape = vec![b, oc, h * r, w * r];
+                out.nhwc = true;
+                out
+            }
             "Resize" => {
                 // [1,B,H,W] and [B,1,H,W] have identical storage. Treat
                 // each sample as one image while interpolating its pixels.
@@ -951,14 +973,14 @@ impl Builder {
                 d
             }
             "Add" | "Sub" | "Mul" | "Div" | "Max" | "Pow" | "Equal" | "GreaterOrEqual"
-            | "Greater" | "Less" | "Mod" | "And" | "Xor" => {
+            | "Greater" | "Less" | "Mod" | "And" | "Xor" | "PRelu" => {
                 ensure!(n.input.len() == 2, "expected two operands");
                 let y = self.get(n.arg(1)?)?;
                 let channel = x.nhwc
-                    && y.shape.len() == 4
-                    && y.shape[2..] == [1, 1]
-                    && y.shape[1] == x.shape[1]
-                    && (y.shape[0] == 1 || y.shape[0] == x.shape[0]);
+                    && (y.shape == [x.shape[1], 1, 1]
+                        || y.shape.len() == 4
+                            && y.shape[1..] == [x.shape[1], 1, 1]
+                            && (y.shape[0] == 1 || y.shape[0] == x.shape[0]));
                 // A scalar has no spatial order. Keep the image contiguous between
                 // convolutions, including when the scalar is the left operand.
                 let scalar = |v: &Data| v.shape.len() <= 4 && self.plan.slots[v.id].size == 1;
@@ -972,10 +994,12 @@ impl Builder {
                     (self.standard(x)?, self.standard(y)?)
                 };
                 let (shape, [mut sa, mut sb]) = broadcast(self, [&x, &y])?;
+                ensure!(n.op != "PRelu" || shape == x.shape, "slope expands input");
                 if channel {
                     let [_, c, h, w] = four(&shape)?;
                     sa = vec![h * w * c, c, 1];
-                    sb = vec![if y.shape[0] == 1 { 0 } else { c }, 0, 1];
+                    let shared = y.shape.len() == 3 || y.shape[0] == 1;
+                    sb = vec![if shared { 0 } else { c }, 0, 1];
                 }
                 let d = self.alloc(shape.clone(), same)?;
                 let kind = match n.op.as_str() {
@@ -983,6 +1007,7 @@ impl Builder {
                     "Sub" => Binary::Sub,
                     "Mul" => Binary::Mul,
                     "Max" => Binary::Max,
+                    "PRelu" => Binary::PRelu,
                     "Pow" => Binary::Pow,
                     "Equal" => Binary::Equal,
                     "And" => Binary::And,

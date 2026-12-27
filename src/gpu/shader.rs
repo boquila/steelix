@@ -465,18 +465,23 @@ fn standard(s: &Step, skip_padding: bool, target: Target<'_>) -> Program {
                 Binary::Div => "/",
                 _ => "",
             };
-            if !symbol.is_empty()
+            if (!symbol.is_empty() || matches!(kind, Binary::PRelu))
                 && count.is_multiple_of(4)
                 && let Some((left, x)) = vector_operand("a", shape, a)
                 && let Some((right, y)) = vector_operand("b", shape, b)
             {
                 count /= 4;
                 types.copy_from_slice(&[left, right, "vec4<f32>"]);
-                format!("dst[i]={x} {symbol} {y};")
+                if matches!(kind, Binary::PRelu) {
+                    format!("let x={x};dst[i]=select(x,x*{y},x<vec4<f32>(0.0));")
+                } else {
+                    format!("dst[i]={x} {symbol} {y};")
+                }
             } else {
                 let expression = match kind {
                     Binary::IntDiv => "trunc(x/y)".into(),
                     Binary::Max => "max(x,y)".into(),
+                    Binary::PRelu => "select(x,x*y,x<0.0)".into(),
                     Binary::Pow => "select(pow(x,y),x*x,y==2.0)".into(),
                     Binary::Mod => "x-y*floor(x/y)".into(),
                     Binary::Fmod => "x-y*trunc(x/y)".into(),
