@@ -4,7 +4,7 @@
 
 The evolution of ONNX Runtime
 
-**[Quick start](#quick-start) · [Downloads](docs/releases.md) · [Performance](docs/performance-comparison.md) · [Case studies](#case-studies) · [80 Operators](docs/runtime.md#onnx-operators)**
+**[Quick start](#quick-start) · [Downloads](docs/releases.md) · [Performance](docs/performance-comparison.md) · [Case studies](#case-studies) · [Operators](docs/runtime.md#onnx-operators)**
 
 </div>
 
@@ -64,6 +64,6 @@ fn main() -> steelix::Result<()> {
 }
 ```
 
-`infer` takes one flat `f32` input. Use [`run` for named, integer or multiple inputs](docs/runtime.md#run-a-model). Both reuse the session’s buffers.
+Use `infer` for one flat `f32` input or [`run` for named, integer or multiple inputs](docs/runtime.md#run-a-model). Both reuse buffers.
 
 [Browser CPU and WebGPU](docs/runtime.md#browser) · [CPU and WGPU setup](docs/runtime.md) · [YOLO11n-seg example](docs/runtime.md#verify-a-model) · [Run the benchmarks](docs/performance-comparison.md#reproduce) · [AGPL-3.0-only](https://github.com/boquila/steelix/blob/main/LICENSE)

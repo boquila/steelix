@@ -1097,7 +1097,7 @@ class ReportTests(unittest.TestCase):
                 self.assertIn(
                     f"assets/performance-{metric}.png", report.split("<details>")[0]
                 )
-            self.assertIn("[ONNX case study](hub.md)", report)
+            self.assertIn("[BoquilaHub](hub.md)", report)
             self.assertIn("python tools/study.py --suite", report)
             self.assertIn("onnx/model.onnx_data", report)
             self.assertIn("INT64 `input_ids` and `attention_mask`", report)
