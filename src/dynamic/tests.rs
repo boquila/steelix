@@ -358,6 +358,40 @@ fn gemm_bias_uses_shape_on_square_outputs() -> Result<()> {
     check_gemm_bias(Session::from_memory)
 }
 
+fn check_typed_feeds(open: impl Fn(&[u8]) -> Result<Session>) -> Result<()> {
+    use crate::{TensorRef, inputs};
+    let bytes = model(Graph {
+        inputs: vec![value("x", 1, &[3]), value("ids", 7, &[2])],
+        nodes: vec![
+            node("NonZero", &["x"], &["positions"]),
+            node("Gather", &["ids", "positions"], &["result"]),
+        ],
+        outputs: vec![value("result", 7, &[1, -1])],
+        ..Default::default()
+    });
+    let mut session = open(&bytes)?;
+    let keys = [i64::MAX, i64::MIN + 1];
+    let ids = || TensorRef::from_i64_slice([2], &keys);
+    let x = |v| TensorRef::from_slice([3], v);
+    let a = session.run(inputs!["ids" => ids()?, "x" => x(&[1., 1., 0.])?])?;
+    assert_eq!(a[0].data(), TensorData::Int64(&keys));
+    let b = session.run(inputs![x(&[0., 1., 0.])?, ids()?])?;
+    assert_eq!(b[0].data(), TensorData::Int64(&keys[1..]));
+    Ok(())
+}
+
+#[test]
+fn typed_feeds_preserve_integer_bits() -> Result<()> {
+    check_typed_feeds(Session::from_memory)
+}
+
+#[cfg(all(feature = "wgpu", not(target_family = "wasm")))]
+#[test]
+#[ignore = "requires a WGPU adapter"]
+fn typed_feeds_on_wgpu() -> Result<()> {
+    check_typed_feeds(open_gpu)
+}
+
 #[cfg(all(feature = "wgpu", not(target_family = "wasm")))]
 fn open_gpu(bytes: &[u8]) -> Result<Session> {
     Session::builder()

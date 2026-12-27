@@ -97,15 +97,22 @@ impl SessionBuilder {
                 "cannot split a data-dependent graph into independent samples"
             );
             let metadata = ModelMetadata(std::mem::take(&mut model.properties));
-            let (input, outputs, exec) = crate::dynamic::compile(
+            let (outlets, outputs, exec) = crate::dynamic::compile(
                 model,
                 self.shape,
                 &self.shapes,
                 self.backend.dynamic_device()?,
             )?;
+            let packed = if outlets.len() == 1 && !outlets[0].is_i64() {
+                Vec::new()
+            } else {
+                vec![0.; outlets.iter().map(crate::dynamic::input_words).sum()]
+            };
             return Ok(Session {
                 inputs: Inputs {
-                    outlets: vec![input],
+                    outlets,
+                    packed,
+                    native: true,
                     ..Default::default()
                 },
                 // Allocate output storage only after the graph has produced
@@ -349,6 +356,7 @@ pub(crate) fn expand(outlets: &[Outlet], batch: usize) -> Result<Vec<Outlet>> {
 pub(crate) struct Inputs {
     pub(crate) outlets: Vec<Outlet>,
     packed: Vec<f32>,
+    native: bool,
     lookups: Vec<import::Lookup>,
     checks: Vec<import::Check>,
 }
@@ -364,6 +372,7 @@ impl import::Loaded {
         let inputs = Inputs {
             outlets: self.inputs,
             packed,
+            native: false,
             checks: self.checks,
             lookups: self.lookups,
         };
@@ -386,6 +395,7 @@ impl Inputs {
         let Self {
             outlets: inputs,
             packed,
+            native,
             lookups,
             checks,
         } = self;
@@ -409,7 +419,7 @@ impl Inputs {
             };
             data
         } else {
-            pack(inputs, feeds, packed)?;
+            pack(inputs, feeds, packed, *native)?;
             for check in checks {
                 check.validate(packed)?;
             }
@@ -470,6 +480,7 @@ fn pack(
     inputs: &[Outlet],
     feeds: &[(Option<&str>, TensorRef<'_>)],
     mut packed: &mut [f32],
+    native: bool,
 ) -> Result<()> {
     fn integers<T: Copy + Into<i64>>(dst: &mut [f32], data: &[T]) -> Result<()> {
         for (out, &v) in dst.iter_mut().zip(data) {
@@ -498,10 +509,18 @@ fn pack(
             &feeds[i]
         };
         check_shape(input, x)?;
-        let (dst, rest) = packed.split_at_mut(input.shape().iter().product());
+        let words = if native {
+            crate::dynamic::input_words(input)
+        } else {
+            input.shape().iter().product()
+        };
+        let (dst, rest) = packed.split_at_mut(words);
         packed = rest;
         match (x.data, input.element_type()) {
             (TensorData::Float32(data), ElementType::Float32) => dst.copy_from_slice(data),
+            (TensorData::Int64(data), ElementType::Int64) if native => {
+                dst.copy_from_slice(bytemuck::cast_slice(data))
+            }
             (TensorData::Int64(data), ElementType::Int64) => integers(dst, data)?,
             (TensorData::Int32(data), ElementType::Int32) => integers(dst, data)?,
             (TensorData::Bool(data), ElementType::Bool) => {

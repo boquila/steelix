@@ -501,7 +501,7 @@ struct Runner {
     program: Program,
     slots: Vec<Value>,
     constants: Vec<bool>,
-    input: Vec<usize>,
+    inputs: Vec<Outlet>,
     ports: Vec<Port>,
     #[cfg(not(target_family = "wasm"))]
     pool: rayon::ThreadPool,
@@ -519,11 +519,21 @@ impl Executable for Runner {
                 self.program.scratch.recycle(std::mem::take(&mut out.data));
             }
         }
-        let data = self.program.scratch.copy(input);
-        self.slots[self.program.inputs[0]] = self
-            .program
-            .scratch
-            .value(Shape::from_slice(&self.input), data);
+        let mut words = input;
+        let scratch = &mut self.program.scratch;
+        for (&slot, port) in self.program.inputs.iter().zip(&self.inputs) {
+            let (src, rest) = words.split_at(input_words(port));
+            words = rest;
+            let shape = Shape::from_slice(port.shape());
+            self.slots[slot] = if port.is_i64() {
+                let mut data = scratch.buffer::<i64>(src.len() / 2);
+                bytemuck::cast_slice_mut(&mut data).copy_from_slice(src);
+                scratch.value(shape, data)
+            } else {
+                let data = scratch.copy(src);
+                scratch.value(shape, data)
+            };
+        }
         #[cfg(not(target_family = "wasm"))]
         self.pool.install(|| self.program.run(&mut self.slots))?;
         #[cfg(target_family = "wasm")]
@@ -580,12 +590,17 @@ impl Executable for Runner {
     }
 }
 
+// Keep integer inputs exact in the shared 32-bit transfer buffer.
+pub(crate) fn input_words(port: &Outlet) -> usize {
+    port.shape().iter().product::<usize>() * if port.is_i64() { 2 } else { 1 }
+}
+
 pub(crate) fn compile(
     model: Model,
     shape: Option<Vec<usize>>,
     shapes: &HashMap<String, Vec<usize>>,
     device: DynamicDevice,
-) -> Result<(Outlet, Vec<Outlet>, Box<dyn Executable>)> {
+) -> Result<(Vec<Outlet>, Vec<Outlet>, Box<dyn Executable>)> {
     ensure!(
         model
             .opsets
@@ -594,25 +609,38 @@ pub(crate) fn compile(
         "expected ONNX opset >= 13"
     );
     let graph = model.graph.context("missing graph")?;
-    let [input] = graph.inputs.as_slice() else {
-        bail!("expected a single dynamic input")
-    };
+    ensure!(!graph.inputs.is_empty(), "graph has no inputs");
     ensure!(
-        shapes.keys().all(|k| k == &input.name),
+        shapes
+            .keys()
+            .all(|k| graph.inputs.iter().any(|v| k == &v.name)),
         "unknown input shape override"
     );
-    let declared = Port::read(input)?;
-    let shape = shapes
-        .get(&input.name)
-        .cloned()
-        .or(shape)
-        .unwrap_or_else(|| declared.shape());
-    ensure!(
-        declared.ty == ElementType::Float32 && declared.accepts(&shape) && size(&shape)? > 0,
-        "specify a concrete FP32 input shape for {}",
-        input.name
-    );
-    let input = Outlet::new(input.name.clone(), shape.clone());
+    let mut inputs = Vec::with_capacity(graph.inputs.len());
+    let mut words = 0;
+    for (i, input) in graph.inputs.iter().enumerate() {
+        let port = Port::read(input)?;
+        ensure!(
+            !port.name.is_empty() && inputs.iter().all(|v: &Outlet| v.name() != port.name),
+            "expected unique nonempty input names"
+        );
+        let dims = shapes
+            .get(&port.name)
+            .or(if i == 0 { shape.as_ref() } else { None })
+            .cloned()
+            .unwrap_or_else(|| port.shape());
+        ensure!(
+            matches!(port.ty, ElementType::Float32 | ElementType::Int64)
+                && port.accepts(&dims)
+                && size(&dims)? > 0,
+            "specify a concrete FP32 or INT64 input shape for {}",
+            port.name
+        );
+        let outlet = Outlet::typed(port.name, dims, port.ty);
+        words += input_words(&outlet);
+        ensure!(words <= MAX_ELEMENTS, "inputs exceed storage limit");
+        inputs.push(outlet);
+    }
     let ports = graph
         .outputs
         .iter()
@@ -662,14 +690,16 @@ pub(crate) fn compile(
                 program,
                 slots: slots.values,
                 constants: slots.constants,
-                input: shape,
+                inputs: inputs.clone(),
                 ports,
                 #[cfg(not(target_family = "wasm"))]
                 pool: crate::cpu::pool(threads)?,
             })
         }
         #[cfg(all(feature = "wgpu", not(target_family = "wasm")))]
-        DynamicDevice::Gpu(context) => gpu::compile(context, program, slots.values, shape, ports)?,
+        DynamicDevice::Gpu(context) => {
+            gpu::compile(context, program, slots.values, &inputs, ports)?
+        }
     };
-    Ok((input, outputs, exec))
+    Ok((inputs, outputs, exec))
 }

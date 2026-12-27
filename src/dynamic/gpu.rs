@@ -205,7 +205,7 @@ pub(super) fn compile(
     (adapter, device, queue): crate::gpu::DeviceContext,
     program: Program,
     values: Vec<Value>,
-    shape: Vec<usize>,
+    inputs: &[Outlet],
     ports: Vec<Port>,
 ) -> Result<Box<dyn Executable>> {
     let mut commands = Vec::new();
@@ -218,8 +218,19 @@ pub(super) fn compile(
     }
     let publish = [code.len() as u32, ports.len() as u32, 0, 0];
     code.extend(program.outputs.iter().map(|&i| i as u32));
-    let input_len = size(&shape)?;
-    let input = program.inputs[0];
+    let mut state = vec![0u32; 4 + 12 * values.len()];
+    let mut input_len = 0;
+    for (&slot, input) in program.inputs.iter().zip(inputs) {
+        let t = &mut state[4 + 12 * slot..][..12];
+        t[0] = input_len as u32;
+        t[1] = size(input.shape())? as u32;
+        t[2] = input.shape().len() as u32;
+        t[3] = if input.is_i64() { 7 } else { 1 };
+        for (d, &v) in t[4..].iter_mut().zip(input.shape()) {
+            *d = v as u32;
+        }
+        input_len += input_words(input);
+    }
     drop(program);
     let words = |v: &Value| {
         v.len()
@@ -267,43 +278,35 @@ pub(super) fn compile(
     // Pack constants directly into the transfer buffer.
     let mut upload = w::BufferSize::new(weight_words as u64 * 4)
         .and_then(|n| queue.write_buffer_with(&arena, input_len as u64 * 4, n));
-    let mut state = vec![0u32; 4 + 12 * values.len()];
     state[1] = heap.try_into()?;
     let mut offset = 0;
     for (i, v) in values.into_iter().enumerate() {
-        let t = &mut state[4 + 12 * i..][..12];
-        let dims = if i == input {
-            t[1] = input_len as u32;
-            t[3] = 1;
-            &shape[..]
-        } else {
-            t[0] = (input_len + offset).try_into()?;
-            t[1] = v.len() as u32;
-            let end = offset + words(&v);
-            let booleans;
-            let (kind, bytes): (u32, &[u8]) = match &v.data {
-                Data::Missing => continue,
-                Data::F(a) => (1, bytemuck::cast_slice(a)),
-                Data::I(a) => (7, bytemuck::cast_slice(a)),
-                Data::B(a) => {
-                    booleans = a.iter().map(|&b| u32::from(b)).collect::<Vec<_>>();
-                    (9, bytemuck::cast_slice(&booleans))
-                }
-                Data::D(a) => (11, bytemuck::cast_slice(a)),
-            };
-            t[3] = kind;
-            if end > offset {
-                upload
-                    .as_mut()
-                    .context("mapping WGPU constants")?
-                    .slice(offset * 4..end * 4)
-                    .copy_from_slice(bytes);
+        let end = offset + words(&v);
+        let booleans;
+        let (kind, bytes): (u32, &[u8]) = match &v.data {
+            Data::Missing => continue,
+            Data::F(a) => (1, bytemuck::cast_slice(a)),
+            Data::I(a) => (7, bytemuck::cast_slice(a)),
+            Data::B(a) => {
+                booleans = a.iter().map(|&b| u32::from(b)).collect::<Vec<_>>();
+                (9, bytemuck::cast_slice(&booleans))
             }
-            offset = end;
-            &v.shape[..]
+            Data::D(a) => (11, bytemuck::cast_slice(a)),
         };
-        t[2] = dims.len() as u32;
-        for (d, &v) in t[4..].iter_mut().zip(dims) {
+        let t = &mut state[4 + 12 * i..][..12];
+        t[0] = (input_len + offset).try_into()?;
+        t[1] = v.len() as u32;
+        t[3] = kind;
+        if end > offset {
+            upload
+                .as_mut()
+                .context("mapping WGPU constants")?
+                .slice(offset * 4..end * 4)
+                .copy_from_slice(bytes);
+        }
+        offset = end;
+        t[2] = v.shape.len() as u32;
+        for (d, &v) in t[4..].iter_mut().zip(&v.shape) {
             *d = v as u32;
         }
     }
