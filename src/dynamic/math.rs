@@ -114,16 +114,13 @@ pub(super) fn fuse_rows(steps: &mut Vec<Step>, uses: &HashMap<usize, usize>, slo
 
 pub(super) fn transposed(w: &Value, rows: usize, cols: usize) -> Result<Vec<f32>> {
     let src = w.floats()?;
-    let mut dst = vec![0f32; src.len()];
-    let matrix = (rows * cols).max(1);
-    for (a, b) in src.chunks_exact(matrix).zip(dst.chunks_exact_mut(matrix)) {
-        for j in 0..rows {
-            for i in 0..cols {
-                b[i * rows + j] = a[j * cols + i];
-            }
-        }
-    }
-    Ok(dst)
+    // Prepare weights before starting the session's thread pool.
+    Ok(index::transpose(
+        src,
+        [rows, cols, 1],
+        Vec::with_capacity(src.len()),
+        false,
+    ))
 }
 
 pub(super) fn prepare(n: &Node, ids: &mut [usize], slots: &mut Slots) -> Result<()> {

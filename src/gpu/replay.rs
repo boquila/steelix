@@ -730,6 +730,20 @@ impl Replay {
         }
     }
 
+    unsafe fn bind(&self, group: vk::DescriptorSet) {
+        // SAFETY: the recorder supplies a set allocated from this layout.
+        unsafe {
+            self.raw.cmd_bind_descriptor_sets(
+                self.commands,
+                vk::PipelineBindPoint::COMPUTE,
+                self.pipeline_layout,
+                0,
+                &[group],
+                &[],
+            );
+        }
+    }
+
     fn begin(&self, input: Option<(vk::Buffer, u64)>) -> Result<()> {
         let (d, cmd) = (&self.raw, self.commands);
         // SAFETY: Recording starts on a new or reset command pool. Input
@@ -892,14 +906,7 @@ impl Replay {
                     self.barrier(readers, Stage::COMPUTE_SHADER, Access::SHADER_WRITE, access);
                 }
                 d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, pipeline);
-                d.cmd_bind_descriptor_sets(
-                    cmd,
-                    vk::PipelineBindPoint::COMPUTE,
-                    self.pipeline_layout,
-                    0,
-                    &[group],
-                    &[],
-                );
+                self.bind(group);
                 if let Some(offset) = dispatch.offset(step, ranges) {
                     // The map's aligned range includes all three words.
                     // It stays live until the last compact projection.

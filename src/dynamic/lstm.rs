@@ -39,8 +39,8 @@ pub(super) fn prepare(node: &Node, ids: &mut Vec<usize>, slots: &mut Slots) -> R
         "invalid LSTM weights"
     );
     let w = math::transposed(w, dirs * gates, input)?;
-    let r = math::transposed(r, gates, hidden)?;
     let weights = slots.packed(ids[1], smallvec![input, dirs * gates], w);
+    let r = math::transposed(&slots.values[ids[2]], gates, hidden)?;
     let out = slots.add(None);
     let dot = Step::new(
         Node {

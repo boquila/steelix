@@ -146,14 +146,7 @@ impl DynamicReplay {
         // caps every dimension at 65535. Barriers order each write against
         // the next shader and any subsequent indirect argument reads.
         unsafe {
-            d.cmd_bind_descriptor_sets(
-                cmd,
-                vk::PipelineBindPoint::COMPUTE,
-                r.pipeline_layout,
-                0,
-                &[set],
-                &[],
-            );
+            r.bind(set);
             for step in plan.dispatches(publish_only) {
                 r.barrier(stages, stages, Access::SHADER_WRITE, readers);
                 d.cmd_bind_pipeline(

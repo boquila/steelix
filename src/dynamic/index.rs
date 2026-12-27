@@ -377,11 +377,15 @@ fn transpose_layout(s: &[usize], perm: &[usize]) -> Option<[usize; 3]> {
     ])
 }
 
-fn transpose<T: Copy + Send + Sync>(
+pub(super) fn transpose<T: Copy + Send + Sync>(
     src: &[T],
     [rows, cols, lanes]: [usize; 3],
     mut out: Vec<T>,
+    parallel: bool,
 ) -> Vec<T> {
+    if src.is_empty() {
+        return out;
+    }
     let matrix = rows
         .checked_mul(cols)
         .and_then(|n| n.checked_mul(lanes))
@@ -410,7 +414,7 @@ fn transpose<T: Copy + Send + Sync>(
             }
         }
     };
-    if src.len() >= 65536 {
+    if parallel && src.len() >= 65536 {
         dst.par_chunks_mut(pitch * block)
             .enumerate()
             .with_min_len((4096 / (pitch * block)).max(1))
@@ -838,7 +842,7 @@ fn apply<'a, T: Element + PartialOrd>(
                     && !view.is_standard_layout()
                     && let Some(layout) = transpose_layout(s, &perm)
                 {
-                    let data = transpose(src, layout, scratch.take(src.len()));
+                    let data = transpose(src, layout, scratch.take(src.len()), true);
                     return Ok(smallvec![
                         scratch.value(Shape::from_slice(view.shape()), data)
                     ]);
