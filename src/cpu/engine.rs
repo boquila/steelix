@@ -969,6 +969,21 @@ fn evaluate<'a>(op: &Op, x: &[f32], src: &dyn Fn(usize) -> &'a [f32], dst: &mut 
                     .sum();
             });
         }
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        Op::QuantizationRange { len } if len.is_multiple_of(16) && v::enabled() => {
+            // SAFETY: Complete vectors, dispatched to the active SIMD engine.
+            let (lo, hi) = unsafe { simd::range(&x[..len]) };
+            super::quant::parameters(lo, hi, dst);
+        }
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        Op::LinearQuantization {
+            width: 1, signed, ..
+        } if dst.len().is_multiple_of(16) && v::enabled() => {
+            // SAFETY: Source and destination each span the full output.
+            unsafe {
+                simd::quantize(&x[..dst.len()], src(1)[0], src(2)[0], signed, dst);
+            }
+        }
         Op::PackedGather { .. }
         | Op::MatMulNBits { .. }
         | Op::QuantizationRange { .. }

@@ -2,6 +2,12 @@ use super::Op;
 use crate::backend::TableFormat;
 use rayon::prelude::*;
 
+pub(super) fn parameters(lo: f32, hi: f32, dst: &mut [f32]) {
+    let scale = (hi - lo) / 255.;
+    dst[0] = if scale > 0. { scale } else { 1. };
+    dst[1] = (-lo / dst[0]).round_ties_even().clamp(0., 255.);
+}
+
 pub(super) fn bfloat(table: &[f32], width: usize, row: usize, col: usize) -> f32 {
     let word = table[(row / 32 * width + col) * 16 + row % 16].to_bits();
     f32::from_bits(if row % 32 < 16 {
@@ -102,9 +108,7 @@ pub(super) fn run<'a>(op: &Op, x: &[f32], src: &dyn Fn(usize) -> &'a [f32], dst:
                 lo = lo.min(v);
                 hi = hi.max(v);
             }
-            let scale = (hi - lo) / 255.;
-            dst[0] = if scale > 0. { scale } else { 1. };
-            dst[1] = (-lo / dst[0]).round_ties_even().clamp(0., 255.);
+            parameters(lo, hi, dst);
         }
         Op::LinearQuantization {
             width,
@@ -138,7 +142,20 @@ pub(super) fn run<'a>(op: &Op, x: &[f32], src: &dyn Fn(usize) -> &'a [f32], dst:
                 .for_each(|(i, out)| {
                     let a = &x[i * k..][..k];
                     let b = &b[i / m * k * n..][..k * n];
-                    let zero = az[if row_zero { i % m } else { 0 }] as i32;
+                    let zero = az[if row_zero { i % m } else { 0 }];
+                    // FP32 is exact for every partial sum up to this bound.
+                    // Walk contiguous weight rows and reuse each left value.
+                    if !column_zero && k <= (1 << f32::MANTISSA_DIGITS) / (255 * 255) {
+                        out.fill(0.);
+                        for (&v, row) in a.iter().zip(b.chunks_exact(n)) {
+                            let lhs = v - zero;
+                            for (sum, &w) in out.iter_mut().zip(row) {
+                                *sum += lhs * (w - bz[0]);
+                            }
+                        }
+                        return;
+                    }
+                    let zero = zero as i32;
                     for (j, v) in out.iter_mut().enumerate() {
                         let z = bz[if column_zero { j } else { 0 }] as i32;
                         let mut sum = 0i32;

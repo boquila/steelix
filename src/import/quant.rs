@@ -26,7 +26,7 @@ pub(super) fn bytes(t: Tensor, len: usize) -> Result<Bytes> {
 }
 
 impl Builder {
-    // Keep a lookup table in bytes. When the same FP32 table is transposed
+    // Keep byte matrices packed. When the same FP32 table is transposed
     // for a projection, share the CPU's 32-column panels if every value
     // has an exact bfloat16 representation. No floating-point rounding.
     pub(super) fn table<'a>(
@@ -44,11 +44,15 @@ impl Builder {
         if rows <= 0
             || cols <= 0
             || !matches!((t.dtype, count), (1, 2) | (2 | 3, 1))
-            || !nodes.iter().any(|n| {
-                n.op == "Gather"
-                    && n.input.len() == 2
-                    && n.input[0] == *name
-                    && matches!(n.int("axis", 0), 0 | -2)
+            || !nodes.iter().any(|n| match n.op.as_str() {
+                "Gather" => {
+                    n.input.len() == 2
+                        && n.input[0] == *name
+                        && matches!(n.int("axis", 0), 0 | -2)
+                        && (t.dtype == 1 || cols % 4 == 0)
+                }
+                "MatMulInteger" => t.dtype != 1 && rows % 4 == 0 && n.input.get(1) == Some(name),
+                _ => false,
             })
         {
             return Ok(None);
@@ -56,9 +60,6 @@ impl Builder {
         let shape = dims(&t.dims)?;
         let len = size(&shape)?;
         if t.dtype != 1 {
-            if cols % 4 != 0 {
-                return Ok(None);
-            }
             self.integral.insert(name.to_owned());
             self.bytes.insert(name.to_owned(), t.dtype == 3);
             let raw = bytes(std::mem::take(t), len)?;
@@ -364,7 +365,13 @@ impl Builder {
             matches!(node.input.len(), 2..=4) && node.attrs.is_empty(),
             "expected byte matrices and optional zero points"
         );
-        let b = self.standard(self.get(node.arg(1)?)?)?;
+        let key = node.arg(1)?;
+        let (b, raw) = if let Some(b) = self.packed.remove(key) {
+            self.private_weights.insert(b.id);
+            (b, true)
+        } else {
+            (self.standard(self.get(key)?)?, false)
+        };
         size(&b.shape)?;
         let (shape, [m, k, n]) = matrix_shape(a.shape, &b.shape)?;
         let mut zeros = [0; 2];
@@ -389,20 +396,35 @@ impl Builder {
         let row_zero = self.plan.slots[az].size != 1;
         let column_zero = self.plan.slots[bz].size != 1;
         let d = self.alloc(shape, false)?;
+        let signed = self.bytes[key];
+        let byte = |w: &[f32], i: usize| {
+            let v = w[i / 4].to_le_bytes()[i % 4];
+            if signed {
+                i32::from(v as i8)
+            } else {
+                i32::from(v)
+            }
+        };
         if k.is_multiple_of(4)
             && b.shape.len() == 2
             && !row_zero
             && !self.bytes[node.arg(0)?]
             && let (Ok(w), Ok(z)) = (self.static_data(b.id), self.static_data(bz))
-            && let Some(data) = pack(w, z, k, n)
+            && let Some(data) = pack(z, k, n, |i| if raw { byte(w, i) } else { w[i] as i32 })
         {
-            let weights = self.buffer(data);
+            let weights = self.repack(b.id, data);
             self.emit(
                 &d,
                 vec![a.id, weights, az],
                 Op::PackedMatMulInteger { k, n },
             );
         } else {
+            if raw {
+                // An asymmetric zero point may put a centered value outside i8.
+                let w = self.static_data(b.id)?;
+                let values = (0..k * n).map(|i| byte(w, i) as f32).collect();
+                self.repack(b.id, values);
+            }
             self.emit(
                 &d,
                 vec![a.id, b.id, az, bz],
@@ -421,17 +443,17 @@ impl Builder {
 
 // Fold the right zero point into each weight. With the signed column sums
 // available, a single correction per output accounts for the left zero point.
-fn pack(w: &[f32], zero: &[f32], k: usize, n: usize) -> Option<Vec<f32>> {
+fn pack(zero: &[f32], k: usize, n: usize, weight: impl Fn(usize) -> i32) -> Option<Vec<f32>> {
     let mut dst = vec![0.; (k / 4 + 1) * n];
     let (groups, sums) = bytemuck::cast_slice_mut::<_, i32>(&mut dst).split_at_mut(k / 4 * n);
-    for (row, block) in groups.chunks_exact_mut(n).zip(w.chunks_exact(4 * n)) {
+    for (g, row) in groups.chunks_exact_mut(n).enumerate() {
         for j in 0..n {
             let z = zero[if zero.len() == 1 { 0 } else { j }] as i32;
             let mut bytes = [0; 4];
-            for i in 0..4 {
-                let v = i8::try_from(block[i * n + j] as i32 - z).ok()?;
+            for (i, dst) in bytes.iter_mut().enumerate() {
+                let v = i8::try_from(weight((g * 4 + i) * n + j) - z).ok()?;
                 sums[j] = sums[j].wrapping_add(i32::from(v));
-                bytes[i] = v as u8;
+                *dst = v as u8;
             }
             row[j] = i32::from_le_bytes(bytes);
         }

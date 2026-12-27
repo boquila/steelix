@@ -49,32 +49,45 @@ fn quantized<B: Backend + 'static>(backend: impl Fn() -> B) {
     assert_eq!(out[2].as_slice(), [0.]);
     assert_eq!(out[4].as_slice(), [0.; 4]);
 
-    // Packed signed weights include both extreme values and a partial row tile.
-    let mut w = byte("w", &[8, 64], (0..512).map(|i| (i * 17) as u8).collect());
-    w.dtype = 3;
-    let bytes = model(
-        &[5, 8],
-        vec![
-            node("DynamicQuantizeLinear", &["x"], &["a", "s", "z"]),
-            node("MatMulInteger", &["a", "w", "z"], &["y"]),
-        ],
-        vec![w],
-        &["y"],
-    );
-    let mut session = Session::builder()
-        .with_backend(backend())
-        .commit_from_memory(&bytes)
-        .unwrap();
-    let mut x: Vec<_> = (0..40).map(|i| (i * 5 - 80) as f32).collect();
-    x[39] = 175.;
-    let out = session
-        .run(inputs![TensorRef::from_slice([5, 8], &x).unwrap()])
-        .unwrap();
-    for (i, &v) in out[0].as_slice().iter().enumerate() {
-        let expected = (0..8)
-            .map(|j| x[i / 64 * 8 + j] * f32::from(((j * 64 + i % 64) * 17) as i8))
-            .sum::<f32>();
-        assert_eq!(v, expected);
+    // Both extremes fit signed weights. Unsigned 255 requires the fallback
+    // when the zero point is zero. Exercise both with a partial row tile.
+    for signed in [true, false] {
+        let mut w = byte("w", &[8, 64], (0..512).map(|i| (i * 17) as u8).collect());
+        if signed {
+            w.dtype = 3;
+        }
+        let bytes = model(
+            &[6, 8],
+            vec![
+                node("DynamicQuantizeLinear", &["x"], &["a", "s", "z"]),
+                node("MatMulInteger", &["a", "w", "z"], &["y"]),
+            ],
+            vec![w],
+            &["y"],
+        );
+        let mut session = Session::builder()
+            .with_backend(backend())
+            .commit_from_memory(&bytes)
+            .unwrap();
+        let mut x: Vec<_> = (0..48).map(|i| (i * 5 - 80) as f32).collect();
+        x[47] = 175.;
+        let out = session
+            .run(inputs![TensorRef::from_slice([6, 8], &x).unwrap()])
+            .unwrap();
+        for (i, &v) in out[0].as_slice().iter().enumerate() {
+            let expected = (0..8)
+                .map(|j| {
+                    let v = ((j * 64 + i % 64) * 17) as u8;
+                    x[i / 64 * 8 + j]
+                        * if signed {
+                            f32::from(v as i8)
+                        } else {
+                            f32::from(v)
+                        }
+                })
+                .sum::<f32>();
+            assert_eq!(v, expected);
+        }
     }
 
     let z = Tensor {

@@ -20,6 +20,40 @@ use super::*;
 use v::Block;
 
 vectorized! {
+    pub(super) fn range(x: &[f32]) -> (f32, f32) {
+        let mut lo = v::zero();
+        let mut hi = v::zero();
+        for row in x.as_chunks::<16>().0 {
+            // SAFETY: The chunk spans one complete vector.
+            let a = unsafe { v::load(row.as_ptr()) };
+            lo = v::min(lo, a);
+            hi = v::max(hi, a);
+        }
+        (-v::reduce_max(v::sub(v::zero(), lo)), v::reduce_max(hi))
+    }
+}
+
+vectorized! {
+    pub(super) fn quantize(x: &[f32], scale: f32, zero: f32, signed: Option<bool>, dst: &mut [f32]) {
+        let (s, z) = (v::splat(scale), v::splat(zero));
+        let lower = if signed == Some(true) { -128. } else { 0. };
+        let (lo, hi) = (v::splat(lower), v::splat(lower + 255.));
+        for (src, out) in x.as_chunks::<16>().0.iter().zip(dst.as_chunks_mut::<16>().0) {
+            // SAFETY: Both chunks span a complete vector.
+            unsafe {
+                let a = v::load(src.as_ptr());
+                let y = if signed.is_some() {
+                    v::min(hi, v::max(lo, v::add(v::round(v::div(a, s)), z)))
+                } else {
+                    v::mul(v::sub(a, z), s)
+                };
+                v::store(out.as_mut_ptr(), y);
+            }
+        }
+    }
+}
+
+vectorized! {
     fn finish(x: Block, act: Activation) -> Block {
         let numerator = match act {
             Activation::Identity => return x,

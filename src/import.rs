@@ -833,7 +833,7 @@ impl Builder {
     // slot and release the old allocation before converting another tensor.
     fn repack(&mut self, id: usize, data: Vec<f32>) -> usize {
         if self.private_weights.remove(&id) {
-            debug_assert_eq!(self.plan.slots[id].size, data.len());
+            self.plan.slots[id].size = data.len();
             self.plan.slots[id].initial = Some(data);
             id
         } else {
