@@ -258,7 +258,13 @@ impl Builder {
         x = self.remap(x, shape, map, 1)?;
         Ok(x)
     }
-    fn remap(&mut self, x: Data, shape: Dims, map: Vec<f32>, inner: usize) -> Result<Data> {
+    pub(super) fn remap(
+        &mut self,
+        x: Data,
+        shape: Dims,
+        map: Vec<f32>,
+        inner: usize,
+    ) -> Result<Data> {
         ensure!(
             size(&shape)? == map.len() * inner && size(&x.shape)? / inner <= 1 << 24,
             "index map exceeds exact FP32 range"

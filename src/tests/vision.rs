@@ -302,15 +302,23 @@ fn check_images<B: Backend + 'static>(backend: impl Fn() -> B) {
             ..Default::default()
         });
     }
+    let mut spread = conv.clone();
+    spread.output[0] = "dilated".into();
+    spread.attrs.push(Attr {
+        name: "dilations".into(),
+        ints: vec![2],
+        ..Default::default()
+    });
     let graph = model(
         &[1, 2, 5],
         vec![
             conv,
+            spread,
             node("Split", &["y"], &["a", "b"]).with_int("axis", 1),
             node("Concat", &["b", "a"], &["out"]).with_int("axis", 1),
         ],
         vec![floats("w", &[2, 1, 2], &[1., 2., -1., 3.])],
-        &["out"],
+        &["out", "dilated"],
     );
     let mut session = Session::builder()
         .with_backend(backend())
@@ -322,6 +330,8 @@ fn check_images<B: Backend + 'static>(backend: impl Fn() -> B) {
         .unwrap();
     assert_eq!(output[0].shape(), [1, 2, 3]);
     assert_eq!(output[0].as_slice(), [18., 17., 21., 2., 8., 14.]);
+    assert_eq!(output[1].shape(), [1, 2, 2]);
+    assert_eq!(output[1].as_slice(), [4., 10., 21., 20.]);
 
     let mut pool = node("MaxPool", &["x"], &["a"]);
     pool.attrs.push(Attr {
@@ -432,13 +442,15 @@ fn check_images<B: Backend + 'static>(backend: impl Fn() -> B) {
             linear(&["x", "", "scales"], "half", "half_pixel"),
             linear(&["x", "", "", "sizes"], "corners", "align_corners"),
             linear(&["x", "", "", "one"], "point", "align_corners"),
+            linear(&["x", "", "", "row"], "first", "pytorch_half_pixel"),
         ],
         vec![
             floats("scales", &[4], &[1., 1., 2., 2.]),
             integers("sizes", &[2, 2, 3, 3]),
             integers("one", &[2, 2, 1, 1]),
+            integers("row", &[2, 2, 1, 4]),
         ],
-        &["half", "corners", "point"],
+        &["half", "corners", "point", "first"],
     );
     let mut session = Session::builder()
         .with_backend(backend())
@@ -450,6 +462,10 @@ fn check_images<B: Backend + 'static>(backend: impl Fn() -> B) {
     let result = session
         .run(inputs![TensorRef::from_slice([2, 2, 2, 2], &x).unwrap()])
         .unwrap();
+    assert_eq!(result["first"].shape(), [2, 2, 1, 4]);
+    for (i, &v) in result["first"].as_slice().iter().enumerate() {
+        assert_eq!(v, (i / 4 * 16) as f32 + [0., 1., 3., 4.][i % 4]);
+    }
     for (name, coords) in [
         ("half", &[0., 1., 3., 4.][..]),
         ("corners", &[0., 2., 4.]),

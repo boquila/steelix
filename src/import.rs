@@ -928,7 +928,7 @@ impl Builder {
                     x.shape.swap(0, 1);
                 }
                 let x = self.nhwc(x)?;
-                let input = channels_last(&x.shape)?;
+                let mut input = channels_last(&x.shape)?;
                 let linear = n.string("mode", b"nearest") == b"linear";
                 ensure!(
                     !linear || !self.integral.contains(n.arg(0)?),
@@ -939,11 +939,15 @@ impl Builder {
                     n.attr("axes").is_none()
                         && n.int("antialias", 0) == 0
                         && n.string("keep_aspect_ratio_policy", b"stretch") == b"stretch"
-                        && (linear && matches!(transform, b"half_pixel" | b"align_corners")
+                        && (linear
+                            && matches!(
+                                transform,
+                                b"half_pixel" | b"pytorch_half_pixel" | b"align_corners"
+                            )
                             || n.string("mode", b"nearest") == b"nearest"
                                 && transform == b"asymmetric"
                                 && n.string("nearest_mode", b"round_prefer_floor") == b"floor"),
-                    "expected linear half_pixel or align_corners, or asymmetric floor nearest resize"
+                    "unsupported Resize mode or coordinate transform"
                 );
                 let [b, h, w, c] = input;
                 let [oh, ow] = if let Some(key) = n.input.get(3).filter(|k| !k.is_empty()) {
@@ -982,6 +986,31 @@ impl Builder {
                     };
                     [extent(h, s[2])?, extent(w, s[3])?]
                 };
+                // PyTorch uses coordinate zero, instead of the center, on
+                // singleton output axes. Retain the first row or column there.
+                let mut src = x.id;
+                if transform == b"pytorch_half_pixel" && (oh == 1 && h > 1 || ow == 1 && w > 1) {
+                    if oh == 1 {
+                        input[1] = 1;
+                    }
+                    if ow == 1 {
+                        input[2] = 1;
+                    }
+                    let cropped = self.alloc(input.to_vec(), false)?;
+                    self.emit(
+                        &cropped,
+                        vec![src],
+                        Op::Copy {
+                            rows: b * input[1],
+                            width: input[2] * c,
+                            from: 0,
+                            to: 0,
+                            src_pitch: h / input[1] * w * c,
+                            dst_pitch: input[2] * c,
+                        },
+                    );
+                    src = cropped.id;
+                }
                 let output = [b, oh, ow, c];
                 let d = if let Some(max) = fused {
                     ensure!(c <= (1 << 24) + 1, "ArgMax index exceeds FP32 precision");
@@ -1025,7 +1054,7 @@ impl Builder {
                         scale: [oh / h, ow / w],
                     }
                 };
-                self.emit(&d, vec![x.id], op);
+                self.emit(&d, vec![src], op);
                 d
             }
             "Concat" | "Split" | "Slice" => return self.copy(n, x),
@@ -1582,8 +1611,11 @@ impl Builder {
             }
         };
         let ceil = n.int("ceil_mode", 0);
+        let dilation = pair("dilations")?;
         ensure!(
-            pair("dilations")? == [1, 1] && (ceil == 0 || ceil == 1 && n.op == "MaxPool"),
+            (dilation == [1, 1]
+                || n.op == "Conv" && dilation.iter().all(|d| (1..=65536).contains(d)))
+                && (ceil == 0 || ceil == 1 && n.op == "MaxPool"),
             "unsupported dilation or ceil mode"
         );
         let stride = pair("strides")?;
@@ -1661,9 +1693,15 @@ impl Builder {
             kh > 0 && kw > 0 && kh <= 65536 && kw <= 65536,
             "invalid kernel"
         );
+        let [dy, dx] = dilation;
+        let (height, width) = ((kh - 1) * dy + 1, (kw - 1) * dx + 1);
+        ensure!(
+            height.max(width) <= MAX_ELEMENTS,
+            "dilated kernel too large"
+        );
         if matches!(auto, b"SAME_UPPER" | b"SAME_LOWER") {
             // The final window starts at the last stride inside the input.
-            for (axis, (dim, kernel)) in [(h, kh), (w, kw)].into_iter().enumerate() {
+            for (axis, (dim, kernel)) in [(h, height), (w, width)].into_iter().enumerate() {
                 let total = kernel.saturating_sub(1 + (dim - 1) % stride[axis]);
                 pads[axis] = if auto == b"SAME_UPPER" {
                     total / 2
@@ -1702,8 +1740,8 @@ impl Builder {
                 })
             };
             (
-                extent(h, pt, pb, kh, stride[0])?,
-                extent(w, pl, pr, kw, stride[1])?,
+                extent(h, pt, pb, height, stride[0])?,
+                extent(w, pl, pr, width, stride[1])?,
             )
         };
         let shape = if line {
@@ -1740,6 +1778,7 @@ impl Builder {
         // An identity filter bank extracts overlapping audio frames. Avoid
         // multiplying each sample by a full row of zeros on every call.
         if !trans
+            && dilation == [1, 1]
             && !fuse
             && c == 1
             && w == 1
@@ -1799,9 +1838,48 @@ impl Builder {
             d.nhwc = true;
             Ok(d)
         } else {
+            let x = if dilation == [1, 1] {
+                x
+            } else {
+                self.dilated_windows(x, &mut conv, dilation)?
+            };
             let d = self.alloc(shape, true)?;
             self.emit(&d, vec![x.id, w_id, b_id], Op::Conv(conv));
             Ok(d)
         }
+    }
+
+    // Gather only the sampled taps, in filter order. A pointwise convolution
+    // then reuses the ordinary packed kernels, even with separate groups.
+    fn dilated_windows(&mut self, x: Data, conv: &mut Conv, [dy, dx]: [usize; 2]) -> Result<Data> {
+        let [b, h, w, c] = conv.input;
+        let [_, oh, ow, _] = conv.output;
+        let [kh, kw] = conv.kernel;
+        let inner = c / conv.groups;
+        let shape = vec![b, oh, ow, size(&[kh, kw, c])?];
+        let mut map = Vec::with_capacity(size(&shape)? / inner);
+        for i in 0..b * oh * ow {
+            let y = i / ow % oh * conv.stride[0];
+            let x = i % ow * conv.stride[1];
+            for group in 0..conv.groups {
+                for r in 0..kh {
+                    let v = (y + r * dy).wrapping_sub(conv.pad[0]);
+                    for q in 0..kw {
+                        let u = (x + q * dx).wrapping_sub(conv.pad[1]);
+                        map.push(if v < h && u < w {
+                            let pixel = (i / (oh * ow) * h + v) * w + u;
+                            (pixel * conv.groups + group) as f32
+                        } else {
+                            -1.
+                        });
+                    }
+                }
+            }
+        }
+        conv.input = four(&shape)?;
+        conv.kernel = [1, 1];
+        conv.pad = [0; 2];
+        conv.stride = [1, 1];
+        self.remap(x, shape, map, inner)
     }
 }
