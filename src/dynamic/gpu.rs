@@ -224,22 +224,80 @@ fn encode(code: &mut Vec<u32>, step: &Step, previous: u32) -> Result<Command> {
 }
 
 struct Gpu {
+    plan: Schedule,
+    encoder: Encoder,
+}
+
+enum Encoder {
+    Portable(Box<Portable>),
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    Replay(crate::gpu::DynamicReplay),
+}
+
+pub(crate) struct Schedule {
+    pub(crate) device: w::Device,
+    pub(crate) queue: w::Queue,
+    pub(crate) buffers: [w::Buffer; 5],
+    pub(crate) permanent: u64,
+    commands: Vec<Command>,
+    publish: [u32; 4],
+    ports: Vec<Port>,
+}
+
+struct Portable {
     name: String,
-    device: w::Device,
-    queue: w::Queue,
-    buffers: [w::Buffer; 4],
-    permanent: u64,
-    indirect: w::Buffer,
     tx: SyncSender<Result<(), w::BufferAsyncError>>,
     rx: Receiver<Result<(), w::BufferAsyncError>>,
     readback: w::Buffer,
     upload: w::Buffer,
     group: w::BindGroup,
     grid: w::BindGroup,
-    commands: Vec<Command>,
-    publish: [u32; 4],
     pipelines: HashMap<&'static str, w::ComputePipeline>,
-    ports: Vec<Port>,
+}
+
+pub(crate) struct Dispatch {
+    pub(crate) kernel: &'static str,
+    pub(crate) args: [u32; 4],
+    pub(crate) direct: Option<u32>,
+}
+
+impl Dispatch {
+    pub(crate) fn clear(&self) -> bool {
+        !matches!(self.kernel, "tiled" | "convolve" | "normalize" | "spectrum")
+    }
+}
+
+impl Schedule {
+    pub(crate) fn dispatches(&self, publish_only: bool) -> impl Iterator<Item = Dispatch> {
+        let commands = if publish_only {
+            &[][..]
+        } else {
+            &self.commands[..]
+        };
+        commands
+            .iter()
+            .flat_map(|c| {
+                let prepare = Dispatch {
+                    kernel: c.prepare,
+                    args: c.args,
+                    direct: Some(1),
+                };
+                std::iter::once(prepare).chain(c.stages.clone().map(move |stage| {
+                    let mut args = c.args;
+                    args[2] = stage;
+                    Dispatch {
+                        kernel: c.kernel,
+                        args,
+                        direct: (c.kernel == "iterate").then_some(1),
+                    }
+                }))
+            })
+            .chain(std::iter::once(Dispatch {
+                kernel: "publish",
+                args: self.publish,
+                direct: Some(self.buffers[4].size().div_ceil(4096).min(65535) as u32),
+            }))
+    }
 }
 
 fn shader() -> String {
@@ -304,17 +362,12 @@ pub(super) fn compile(
     let weight_words: usize = values.iter().map(words).sum();
     let heap = (input_len + weight_words).next_multiple_of(4);
     let info = adapter.get_info();
-    let name = format!("{} ({:?})", info.name, info.backend);
     let limits = adapter.limits();
     ensure!(
         device.features().contains(FEATURES),
         "dynamic WGPU requires 64-bit integer and floating point shaders and immediate data"
     );
     let scope = device.push_error_scope(w::ErrorFilter::Validation);
-    let module = device.create_shader_module(w::ShaderModuleDescriptor {
-        label: None,
-        source: w::ShaderSource::Wgsl(shader().into()),
-    });
     let init = |words: &[u32]| {
         device.create_buffer_init(&w::util::BufferInitDescriptor {
             label: None,
@@ -384,80 +437,105 @@ pub(super) fn compile(
     )?;
     let state = init(&state);
     let code = init(&code);
-    let (indirect, readback) = output_buffers(&device, 17 * 12);
+    let indirect = buffer(
+        &device,
+        Usage::STORAGE | Usage::INDIRECT | Usage::COPY_SRC | Usage::COPY_DST,
+        17 * 12,
+    );
     let tmp = buffer(
         &device,
-        Usage::STORAGE,
+        Usage::STORAGE | Usage::COPY_DST,
         if commands.iter().any(|c| c.kernel == "sort_index") {
             (input_len as u64 * 16).max(1 << 20).min(limit)
         } else {
             4
         },
     );
-    let buffers = [arena, state, code, tmp];
-    let (layout, group) = bind(&device, &buffers);
-    let (indirect_layout, grid) = bind(&device, std::slice::from_ref(&indirect));
-    let mut pipelines = HashMap::new();
-    for key in std::iter::once("publish").chain(commands.iter().flat_map(|c| [c.prepare, c.kernel]))
-    {
-        if key.is_empty() || pipelines.contains_key(key) {
-            continue;
-        }
-        let layouts = [Some(&layout), Some(&indirect_layout)];
-        let count = if matches!(key, "prepare" | "prepare_signal" | "iterate" | "publish") {
-            2
-        } else {
-            1
-        };
-        let pipeline_layout = device.create_pipeline_layout(&w::PipelineLayoutDescriptor {
-            label: None,
-            bind_group_layouts: &layouts[..count],
-            immediate_size: 16,
-        });
-        let pipeline = device.create_compute_pipeline(&w::ComputePipelineDescriptor {
-            label: Some(key),
-            module: &module,
-            entry_point: Some(key),
-            layout: Some(&pipeline_layout),
-            compilation_options: w::PipelineCompilationOptions {
-                zero_initialize_workgroup_memory: !matches!(
-                    key,
-                    "tiled" | "convolve" | "normalize" | "spectrum"
-                ),
-                ..Default::default()
-            },
-            cache: None,
-        });
-        pipelines.insert(key, pipeline);
-    }
     if let Some(e) = pollster::block_on(scope.pop()) {
         bail!("WGPU validation: {e}");
     }
-    let upload = device.create_buffer(&w::BufferDescriptor {
-        label: None,
-        usage: Usage::MAP_WRITE | Usage::COPY_SRC,
-        size: input_len as u64 * 4,
-        mapped_at_creation: true,
-    });
-    let (tx, rx) = sync_channel(2);
-    Ok(Box::new(Gpu {
-        name,
+    let plan = Schedule {
         device,
         queue,
-        buffers,
+        buffers: [arena, state, code, tmp, indirect],
         permanent,
-        indirect,
-        tx,
-        rx,
-        readback,
-        upload,
-        group,
-        grid,
         commands,
         publish,
-        pipelines,
         ports,
-    }))
+    };
+    let encoder = Encoder::new(&plan, info, input_len * 4)?;
+    Ok(Box::new(Gpu { plan, encoder }))
+}
+
+impl Encoder {
+    fn new(plan: &Schedule, info: w::AdapterInfo, input_bytes: usize) -> Result<Self> {
+        let source = shader();
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
+        if info.backend == w::Backend::Vulkan
+            && let Some(replay) =
+                crate::gpu::DynamicReplay::new(plan, &source, &info.name, input_bytes)?
+        {
+            return Ok(Self::Replay(replay));
+        }
+        let device = &plan.device;
+        let scope = device.push_error_scope(w::ErrorFilter::Validation);
+        let module = device.create_shader_module(w::ShaderModuleDescriptor {
+            label: None,
+            source: w::ShaderSource::Wgsl(source.into()),
+        });
+        let (layout, group) = bind(device, &plan.buffers[..4]);
+        let (indirect_layout, grid) = bind(device, &plan.buffers[4..]);
+        let mut pipelines = HashMap::new();
+        for dispatch in plan.dispatches(false) {
+            let key = dispatch.kernel;
+            if pipelines.contains_key(key) {
+                continue;
+            }
+            let layouts = [Some(&layout), Some(&indirect_layout)];
+            let count = if dispatch.direct.is_some() { 2 } else { 1 };
+            let pipeline_layout = device.create_pipeline_layout(&w::PipelineLayoutDescriptor {
+                label: None,
+                bind_group_layouts: &layouts[..count],
+                immediate_size: 16,
+            });
+            let pipeline = device.create_compute_pipeline(&w::ComputePipelineDescriptor {
+                label: Some(key),
+                module: &module,
+                entry_point: Some(key),
+                layout: Some(&pipeline_layout),
+                compilation_options: w::PipelineCompilationOptions {
+                    zero_initialize_workgroup_memory: dispatch.clear(),
+                    ..Default::default()
+                },
+                cache: None,
+            });
+            pipelines.insert(key, pipeline);
+        }
+        if let Some(e) = pollster::block_on(scope.pop()) {
+            bail!("WGPU validation: {e}");
+        }
+        let upload = device.create_buffer(&w::BufferDescriptor {
+            label: None,
+            usage: Usage::MAP_WRITE | Usage::COPY_SRC,
+            size: input_bytes as u64,
+            mapped_at_creation: true,
+        });
+        let (tx, rx) = sync_channel(2);
+        Ok(Self::Portable(Box::new(Portable {
+            name: format!("{} ({:?})", info.name, info.backend),
+            tx,
+            rx,
+            readback: buffer(
+                device,
+                Usage::COPY_DST | Usage::MAP_READ,
+                plan.buffers[4].size(),
+            ),
+            upload,
+            group,
+            grid,
+            pipelines,
+        })))
+    }
 }
 
 fn bind(device: &w::Device, buffers: &[w::Buffer]) -> (w::BindGroupLayout, w::BindGroup) {
@@ -502,19 +580,11 @@ fn buffer(device: &w::Device, usage: Usage, size: u64) -> w::Buffer {
     })
 }
 
-fn output_buffers(device: &w::Device, size: u64) -> (w::Buffer, w::Buffer) {
-    (
-        buffer(
-            device,
-            Usage::STORAGE | Usage::INDIRECT | Usage::COPY_SRC,
-            size,
-        ),
-        buffer(device, Usage::COPY_DST | Usage::MAP_READ, size),
-    )
-}
-
-impl Gpu {
-    fn unpack(&self, mut words: &[u32], outputs: &mut [Tensor]) -> Result<()> {
+impl Schedule {
+    fn status(&self, mut words: &[u32], outputs: &mut [Tensor]) -> Result<u32> {
+        if words[0] >= 1 << 29 {
+            return Ok(words[0]);
+        }
         if words[0] != 0 {
             let pc = words[0] - 1;
             let cmd = self
@@ -568,145 +638,152 @@ impl Gpu {
                 words = &words[2 * len..];
             }
         }
-        Ok(())
+        Ok(0)
+    }
+
+    fn grow(&mut self, status: u32) -> Result<bool> {
+        let limits = self.device.limits();
+        let limit = limits
+            .max_storage_buffer_binding_size
+            .min(limits.max_buffer_size)
+            & !15;
+        // Keep each high-water mark. If the arena grows, copy only the
+        // permanent region on-device and replay with the same input.
+        if status & (1 << 31) == 0 {
+            let index = if status & (1 << 30) != 0 { 0 } else { 3 };
+            let old = &self.buffers[index];
+            let need = u64::from(status & if index == 0 { 0x3fff_ffff } else { 0x1fff_ffff }) * 4;
+            let size = if index == 0 {
+                (old.size() + need.max(old.size() - self.permanent)).min(limit)
+            } else {
+                need.next_power_of_two().min(limit)
+            };
+            ensure!(
+                size > old.size(),
+                "dynamic tensors exceed WGPU storage limit"
+            );
+            let new = buffer(&self.device, old.usage(), size);
+            if index == 0 {
+                let mut encoder = self.device.create_command_encoder(&Default::default());
+                encoder.copy_buffer_to_buffer(old, 0, &new, 0, self.permanent);
+                self.queue.submit([encoder.finish()]);
+            }
+            self.buffers[index] = new;
+            return Ok(false);
+        }
+        // Only repeat the output copy. The graph stays live on the GPU.
+        let size = u64::from(status & 0x7fff_ffff) * 4;
+        ensure!(
+            size > self.buffers[4].size() && size <= limit,
+            "outputs exceed WGPU storage limit"
+        );
+        self.buffers[4] = buffer(&self.device, self.buffers[4].usage(), size);
+        Ok(true)
+    }
+}
+
+impl Portable {
+    fn run(
+        &mut self,
+        plan: &Schedule,
+        input: &[f32],
+        outputs: &mut [Tensor],
+        publish_only: bool,
+    ) -> Result<u32> {
+        let mut encoder = plan.device.create_command_encoder(&Default::default());
+        if !publish_only {
+            self.upload
+                .slice(..)
+                .get_mapped_range_mut()?
+                .copy_from_slice(bytemuck::cast_slice(input));
+            self.upload.unmap();
+            encoder.copy_buffer_to_buffer(&self.upload, 0, &plan.buffers[0], 0, self.upload.size());
+        }
+        {
+            let mut pass = encoder.begin_compute_pass(&Default::default());
+            pass.set_bind_group(0, &self.group, &[]);
+            let mut previous = "";
+            for d in plan.dispatches(publish_only) {
+                if d.kernel != previous {
+                    pass.set_pipeline(&self.pipelines[d.kernel]);
+                    pass.set_bind_group(1, d.direct.map(|_| &self.grid), &[]);
+                    previous = d.kernel;
+                }
+                pass.set_immediates(0, bytemuck::bytes_of(&d.args));
+                if let Some(n) = d.direct {
+                    pass.dispatch_workgroups(n, 1, 1);
+                } else {
+                    pass.dispatch_workgroups_indirect(&plan.buffers[4], u64::from(d.args[2]) * 12);
+                }
+            }
+        }
+        encoder.copy_buffer_to_buffer(&plan.buffers[4], 0, &self.readback, 0, self.readback.size());
+        plan.queue.submit([encoder.finish()]);
+        let slice = self.readback.slice(..);
+        let notify = || {
+            let tx = self.tx.clone();
+            move |r| {
+                let _ = tx.send(r);
+            }
+        };
+        slice.map_async(w::MapMode::Read, notify());
+        if !publish_only {
+            self.upload.slice(..).map_async(w::MapMode::Write, notify());
+        }
+        plan.device.poll(w::PollType::wait_indefinitely())?;
+        let first = self.rx.recv()?;
+        if !publish_only {
+            self.rx.recv()??;
+        }
+        first?;
+        let view = slice.get_mapped_range()?;
+        let words: &[u32] = bytemuck::cast_slice(&view);
+        let status = plan.status(words, outputs);
+        drop(view);
+        self.readback.unmap();
+        status
     }
 }
 
 impl Executable for Gpu {
     fn device_name(&self) -> &str {
-        &self.name
+        match &self.encoder {
+            Encoder::Portable(p) => &p.name,
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
+            Encoder::Replay(r) => r.name(),
+        }
     }
     fn run(&mut self, input: &[f32], outputs: &mut [Tensor]) -> Result<()> {
-        self.upload
-            .slice(..)
-            .get_mapped_range_mut()?
-            .copy_from_slice(bytemuck::cast_slice(input));
-        self.upload.unmap();
-        let mut commands = self.commands.as_slice();
-        let mut uploading = true;
+        let mut publish_only = false;
         loop {
-            let mut encoder = self.device.create_command_encoder(&Default::default());
-            if uploading {
-                encoder.copy_buffer_to_buffer(
-                    &self.upload,
-                    0,
-                    &self.buffers[0],
-                    0,
-                    self.upload.size(),
-                );
-            }
-            {
-                let mut pass = encoder.begin_compute_pass(&Default::default());
-                pass.set_bind_group(0, &self.group, &[]);
-                for c in commands {
-                    pass.set_pipeline(&self.pipelines[c.prepare]);
-                    pass.set_bind_group(1, &self.grid, &[]);
-                    pass.set_immediates(0, bytemuck::bytes_of(&c.args));
-                    pass.dispatch_workgroups(1, 1, 1);
-                    if c.kernel.is_empty() {
-                        continue;
-                    }
-                    pass.set_pipeline(&self.pipelines[c.kernel]);
-                    if c.kernel != "iterate" {
-                        pass.set_bind_group(1, None, &[]);
-                    }
-                    for stage in c.stages.clone() {
-                        let mut args = c.args;
-                        args[2] = stage;
-                        pass.set_immediates(0, bytemuck::bytes_of(&args));
-                        if c.kernel == "iterate" {
-                            pass.dispatch_workgroups(1, 1, 1);
-                        } else {
-                            pass.dispatch_workgroups_indirect(&self.indirect, stage as u64 * 12);
-                        }
-                    }
-                }
-                pass.set_pipeline(&self.pipelines["publish"]);
-                pass.set_bind_group(1, &self.grid, &[]);
-                pass.set_immediates(0, bytemuck::bytes_of(&self.publish));
-                pass.dispatch_workgroups(
-                    self.readback.size().div_ceil(4096).min(65535) as u32,
-                    1,
-                    1,
-                );
-            }
-            encoder.copy_buffer_to_buffer(
-                &self.indirect,
-                0,
-                &self.readback,
-                0,
-                self.readback.size(),
-            );
-            self.queue.submit([encoder.finish()]);
-            let slice = self.readback.slice(..);
-            let notify = || {
-                let tx = self.tx.clone();
-                move |r| {
-                    let _ = tx.send(r);
-                }
+            let status = match &mut self.encoder {
+                Encoder::Portable(p) => p.run(&self.plan, input, outputs, publish_only)?,
+                #[cfg(any(target_os = "linux", target_os = "windows"))]
+                Encoder::Replay(r) => self
+                    .plan
+                    .status(r.submit(&self.plan, input, publish_only)?, outputs)?,
             };
-            slice.map_async(w::MapMode::Read, notify());
-            if uploading {
-                self.upload.slice(..).map_async(w::MapMode::Write, notify());
+            if status == 0 {
+                return Ok(());
             }
-            self.device.poll(w::PollType::wait_indefinitely())?;
-            let first = self.rx.recv()?;
-            if uploading {
-                self.rx.recv()??;
-                uploading = false;
-            }
-            first?;
-            let view = slice.get_mapped_range()?;
-            let words: &[u32] = bytemuck::cast_slice(&view);
-            let status = words[0];
-            if status < (1 << 29) {
-                let result = self.unpack(words, outputs);
-                drop(view);
-                self.readback.unmap();
-                return result;
-            }
-            drop(view);
-            self.readback.unmap();
-            let limits = self.device.limits();
-            let limit = limits
-                .max_storage_buffer_binding_size
-                .min(limits.max_buffer_size)
-                & !15;
-            // Keep each high-water mark. If the arena grows, copy only the
-            // permanent region on-device and replay with the same input.
-            if status & (1 << 31) == 0 {
-                let index = if status & (1 << 30) != 0 { 0 } else { 3 };
-                let old = &self.buffers[index];
-                let need =
-                    u64::from(status & if index == 0 { 0x3fff_ffff } else { 0x1fff_ffff }) * 4;
-                let size = if index == 0 {
-                    (old.size() + need.max(old.size() - self.permanent)).min(limit)
-                } else {
-                    need.next_power_of_two().min(limit)
-                };
-                ensure!(
-                    size > old.size(),
-                    "dynamic tensors exceed WGPU storage limit"
-                );
-                let new = buffer(&self.device, old.usage(), size);
-                if index == 0 {
-                    let mut encoder = self.device.create_command_encoder(&Default::default());
-                    encoder.copy_buffer_to_buffer(old, 0, &new, 0, self.permanent);
-                    self.queue.submit([encoder.finish()]);
+            publish_only = self.plan.grow(status)?;
+            match &mut self.encoder {
+                Encoder::Portable(p) => {
+                    let plan = &self.plan;
+                    if publish_only {
+                        p.readback = buffer(
+                            &plan.device,
+                            Usage::COPY_DST | Usage::MAP_READ,
+                            plan.buffers[4].size(),
+                        );
+                        p.grid = bind(&plan.device, &plan.buffers[4..]).1;
+                    } else {
+                        p.group = bind(&plan.device, &plan.buffers[..4]).1;
+                    }
                 }
-                self.buffers[index] = new;
-                self.group = bind(&self.device, &self.buffers).1;
-                continue;
+                #[cfg(any(target_os = "linux", target_os = "windows"))]
+                Encoder::Replay(r) => r.invalidate(),
             }
-            // Only repeat the output copy. The graph stays live on the GPU.
-            let size = u64::from(status & 0x7fff_ffff) * 4;
-            ensure!(
-                size > self.readback.size() && size <= limit,
-                "outputs exceed WGPU storage limit"
-            );
-            (self.indirect, self.readback) = output_buffers(&self.device, size);
-            self.grid = bind(&self.device, std::slice::from_ref(&self.indirect)).1;
-            commands = &[];
         }
     }
 }

@@ -11,6 +11,8 @@ mod opening;
 mod projection;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 mod replay;
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+pub(crate) use replay::DynamicReplay;
 mod runs;
 mod shader;
 #[cfg(not(target_family = "wasm"))]
