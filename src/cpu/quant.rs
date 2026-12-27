@@ -181,7 +181,15 @@ pub(super) fn run<'a>(op: &Op, x: &[f32], src: &dyn Fn(usize) -> &'a [f32], dst:
                     .for_each(|(out, rows)| {
                         // SAFETY: Each output tile holds 64 columns. The final row of
                         // the validated weight matrix contains the correction terms.
-                        unsafe { vnni(k, n, rows, w, zero, out) }
+                        unsafe {
+                            if out.len() == n * 4 {
+                                vnni::<4>(k, n, rows, w, zero, out)
+                            } else {
+                                for (x, y) in rows.chunks_exact(k).zip(out.chunks_exact_mut(n)) {
+                                    vnni::<1>(k, n, x, w, zero, y)
+                                }
+                            }
+                        }
                     });
                 return;
             }
@@ -239,20 +247,27 @@ unsafe fn four_bit(x: &[f32], weights: &[f32], scales: &[f32], block: usize, out
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512vnni,avx512vl")]
-unsafe fn vnni(k: usize, n: usize, x: &[f32], w: &[i32], zero: i32, out: &mut [f32]) {
+unsafe fn vnni<const ROWS: usize>(
+    k: usize,
+    n: usize,
+    x: &[f32],
+    w: &[i32],
+    zero: i32,
+    out: &mut [f32],
+) {
     use std::arch::x86_64::*;
-    let rows = out.len() / n;
     let zero = _mm512_set1_epi32(zero);
-    debug_assert!(rows <= 4 && rows * k <= x.len() && w.len() >= (k / 4 + 1) * n);
+    debug_assert!(out.len() == ROWS * n && x.len() == ROWS * k && w.len() >= (k / 4 + 1) * n);
     // SAFETY: Complete 4-byte activation groups and 64-column weight and output tiles.
     unsafe {
         for j in (0..n).step_by(64) {
-            let mut accum = [[_mm512_setzero_si512(); 4]; 4];
+            // A fixed number of rows keeps the dot products in registers.
+            let mut accum = [[_mm512_setzero_si512(); 4]; ROWS];
             for g in 0..k / 4 {
                 let weights: [_; 4] = std::array::from_fn(|i| {
                     _mm512_loadu_si512(w.as_ptr().add(g * n + j + i * 16).cast())
                 });
-                for (r, sums) in accum[..rows].iter_mut().enumerate() {
+                for (r, sums) in accum.iter_mut().enumerate() {
                     let a = _mm_loadu_ps(x.as_ptr().add(r * k + g * 4));
                     let a = _mm512_set1_epi32(_mm_cvtsi128_si32(_mm_cvtepi32_epi8(
                         _mm_cvttps_epi32(a),
@@ -265,7 +280,7 @@ unsafe fn vnni(k: usize, n: usize, x: &[f32], w: &[i32], zero: i32, out: &mut [f
             for i in 0..4 {
                 let sums = _mm512_loadu_si512(w.as_ptr().add(k / 4 * n + j + i * 16).cast());
                 let correction = _mm512_mullo_epi32(zero, sums);
-                for (r, row) in accum[..rows].iter().enumerate() {
+                for (r, row) in accum.iter().enumerate() {
                     let y = _mm512_cvtepi32_ps(_mm512_sub_epi32(row[i], correction));
                     _mm512_storeu_ps(out.as_mut_ptr().add(r * n + j + i * 16), y);
                 }
