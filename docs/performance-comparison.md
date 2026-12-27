@@ -1,6 +1,6 @@
 # Switching from ONNX Runtime to Steelix
 
-**Steelix led 24/24 median throughput comparisons.** ONNX Runtime gained more from batching in 10/22 comparisons.
+**Steelix led 24/24 median throughput comparisons.** ONNX Runtime gained more from batching in 11/22 comparisons.
 
 - CPU · 8 inference threads each.
 - GPU · Steelix WGPU/Vulkan vs the faster ONNX Runtime WebGPU median (Vulkan or Direct3D 12) per case. 6 GPU-only comparisons unavailable.
@@ -53,12 +53,12 @@ AddressSanitizer (ASan) and Rust allocation counts overlap. Zero means none obse
 </details>
 
 <details>
-<summary>Method · 2026-12-22</summary>
+<summary>Method · 2026-12-27</summary>
 
 | Setting | Details |
 | --- | --- |
 | System | AMD Ryzen 9 9950X3D 16-Core Processor · Windows-11-10.0.26300-SP0. Steelix prefers separate cores sharing a cache. ONNX Runtime uses defaults. |
-| Steelix [`5e9a057`](https://github.com/boquila/steelix/commit/5e9a0577dff2589317635bb6ad2791bae84a106a) | NVIDIA GeForce RTX 5080 (Vulkan HAL) · command replay. Shapes fixed at load. |
+| Steelix [`6beae00`](https://github.com/boquila/steelix/commit/6beae006f9a64b5f189ff5b36fce57a95b6bb7cd) | NVIDIA GeForce RTX 5080 (Vulkan HAL) · command replay. Shapes fixed at load. |
 | ONNX Runtime `rel-1.31.0` | NVIDIA GeForce RTX 5080. Original dynamic shapes except YOLO. |
 | Same graphs and inputs | FP32 images and audio. INT64 `input_ids` and `attention_mask`. |
 | YOLO26n-seg | Unranked detections and mask prototypes. Adjusted reshape and resize constants at batches 4 and 8. All file hashes matched. |

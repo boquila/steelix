@@ -174,7 +174,7 @@ def collect(raw, models=PROFILE_MODELS):
         return {k: v for k, v in data["host"].items() if k not in ("steelix_gpu", "ort_gpu")}
 
     required = {f"{rt}-{mode}" for rt in RUNTIMES for mode in ("timing", "allocations")}
-    for data in records:
+    for data in sorted(records, key=lambda row: row["model"]):
         if (
             any(data[k] != first[k] for k in ("revision", "binaries", "ort_build", "methodology"))
             or platform(data) != platform(first)
@@ -380,7 +380,7 @@ def notes(results):
         grouped.setdefault((issue, tuple(names)), []).append(backend)
     lines = [
         f"**{' and '.join(backends)} {issue}** "
-        + ("across these profiles." if issue == "unavailable" and len(names) == len(results)
+        + (f"on {len(names)} profiled models." if issue == "unavailable" and len(names) == len(results)
            else f"on {', '.join(names)}.")
         for (issue, names), backends in grouped.items()
     ]

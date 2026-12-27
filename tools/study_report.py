@@ -630,16 +630,23 @@ def chart(records, batch, path):
 
 
 def paired_snapshot(records, directory):
-    """Credit a Hub revision only if every timing executable matches the README run."""
+    """Identify the pinned trials or match both executables to the current suite."""
+    if not records:
+        return None
+    first = next(iter(records.values()))
+    binaries = first["binaries"]
+    encoded = json.dumps(records, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+    digest = hashlib.sha256(encoded).hexdigest()
+    pin = MANIFEST["batch_snapshot"]
+    if digest == pin["hub_sha256"]:
+        return dict(pin, binaries=binaries)
     file = directory / "performance-comparison.json"
-    if not file.is_file() or not records:
+    if not file.is_file():
         return None
     models = json.loads(file.read_bytes())["models"]
     if [m["model"] for m in models] != list(MANIFEST["suite"]):
         return None
-    first = next(iter(records.values()))
     revision = models[0].get("revision")
-    binaries = first["binaries"]
     if not revision or not re.fullmatch(r"[a-f0-9]{40}", revision):
         return None
     if any(row["binaries"] != binaries for row in records.values()):
@@ -649,9 +656,7 @@ def paired_snapshot(records, directory):
                 or any(model["host"].get(k) != v for k, v in first["host"].items())
                 or any(model["binaries"][rt + "-timing"] != binaries[rt] for rt in RUNTIMES)):
             return None
-    # Pin the actual trials too. A new run can use the same executables.
-    encoded = json.dumps(records, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
-    return dict(revision=revision, binaries=binaries, hub_sha256=hashlib.sha256(encoded).hexdigest())
+    return dict(revision=revision, binaries=binaries, hub_sha256=digest)
 
 
 def render(records, directory, profiles_file=None):
@@ -677,9 +682,17 @@ def render(records, directory, profiles_file=None):
     version = first["ort_build"].split("git-branch=")[-1].split(",")[0]
     adapter = hardware_name(first["steelix-wgpu-1"]["device"])
     graphics = "Vulkan" if vulkan else "GPU"
-    counts = [win_count(rows, device, b) for b, rows in batches.items() for device in BACKENDS]
-    wins, compared = map(sum, zip(*counts))
-    scheduled = sum(map(len, batches.values())) * len(BACKENDS)
+    wins = compared = 0
+    gaps = ""
+    for device, label in (("cpu", "CPU"), ("wgpu", graphics)):
+        missing = 0
+        for batch, rows in batches.items():
+            won, measured = win_count(rows, device, batch)
+            wins += won
+            compared += measured
+            missing += len(rows) - measured
+        if missing:
+            gaps += f" {missing} {label} pairs unavailable."
     total = len(MANIFEST["models"])
     different = [name for name, row in records.items() if not matches(row)]
 
@@ -756,7 +769,6 @@ def render(records, directory, profiles_file=None):
         rev = snapshot["revision"]
         source = f" · [Steelix `{rev[:7]}`](https://github.com/boquila/steelix/commit/{rev})"
     exceptions = "\n".join(filter(None, [" ".join(caveats), profiles.notes(results)]))
-    gaps = f" {scheduled - compared} pairs unavailable." if scheduled != compared else ""
     summary = f"""# BoquilaHub · {total} ONNX models
 
 **Steelix won {wins}/{compared} median latency comparisons** on CPU and {graphics} (Steelix WGPU vs ONNX Runtime WebGPU).{gaps} Wins require ≥1.10× speedup, a lead every trial and passing output checks.

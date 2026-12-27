@@ -1,4 +1,8 @@
 {
+  "batch_snapshot": {
+    "revision": "5e9a0577dff2589317635bb6ad2791bae84a106a",
+    "hub_sha256": "3e1291e19097cebe8863bcd0de27034e5fd64fd5c39c471a4db8e72a6c9ec279"
+  },
   "models": {
     "Alita": {
       "native": true,

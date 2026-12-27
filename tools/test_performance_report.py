@@ -97,7 +97,7 @@ class ReportTests(unittest.TestCase):
         validate_series(data)
         for model in data["models"]:
             extra = model["windows_webgpu"]
-            self.assertEqual(len(extra["trials"]), 15)
+            self.assertEqual(len(extra["trials"]), 5 * sum("error" not in c for c in extra["checks"]))
             self.assertEqual(len(extra["checks"]), 3)
             self.assertTrue(valid_checks(model))
             rows = list(map(trial_row, model["trials"]))
@@ -108,9 +108,10 @@ class ReportTests(unittest.TestCase):
                     summarize(model, rows)
             extra["checks"].pop()
             self.assertFalse(valid_checks(model))
-            extra["trials"][0]["webgpu_api"] = "vulkan"
-            with self.assertRaisesRegex(ValueError, "mixed WebGPU"):
-                summarize(model, rows)
+            if extra["trials"]:
+                extra["trials"][0]["webgpu_api"] = "vulkan"
+                with self.assertRaisesRegex(ValueError, "mixed WebGPU"):
+                    summarize(model, rows)
         data["models"][0].pop("windows_webgpu")
         with self.assertRaisesRegex(ValueError, "Windows WebGPU"):
             validate_series(data)
@@ -274,6 +275,8 @@ class ReportTests(unittest.TestCase):
                 self.assertRaisesRegex(ValueError, "provider policy"),
             ):
                 validate_protocol(model)
+            if not any(t["runtime"] == "ort" and t["backend"] == "wgpu" for t in model["trials"]):
+                continue
             for mode in ("timing", "memory", "allocations"):
                 record = next(
                     r
@@ -506,7 +509,8 @@ class ReportTests(unittest.TestCase):
             "checks"
         ]
         for check in checks:
-            check["outputs"][0]["outside_tolerance"] = int(check["runtime"] == "ort")
+            if "error" not in check:
+                check["outputs"][0]["outside_tolerance"] = int(check["runtime"] == "ort")
         note = "Every token vector passed the error and similarity checks."
         self.assertIn("exceeded tolerance in ONNX Runtime.", document(results))
         self.assertIn(note, document(results))
@@ -580,10 +584,20 @@ class ReportTests(unittest.TestCase):
                 "sentence_embedding": [768],
             },
         }
+        from performance_gate import valid_checks
+
         self.assertEqual([m["model"] for m in self.raw["models"]], list(outputs))
+        hosts = [m["host"] for m in self.raw["models"]]
+        self.assertLessEqual(len({h["ort_gpu"] for h in hosts if "ort_gpu" in h}), 1)
+        self.assertTrue(all(dict(h, ort_gpu=None) == dict(hosts[0], ort_gpu=None) for h in hosts))
         for model in self.raw["models"]:
             name = model["model"]
-            self.assertEqual(len(model["trials"]), 60)
+            self.assertTrue(valid_checks(model))
+            self.assertEqual(len(model["trials"]), 5 * sum("error" not in c for c in model["checks"]))
+            gpu = any(t["runtime"] == "ort" and t["backend"] == "wgpu"
+                      for series in (model, model.get("windows_webgpu", {}))
+                      for t in series.get("trials", []))
+            self.assertEqual("ort_gpu" in model["host"], gpu)
             self.assertEqual(model["methodology"]["batch_sizes"], [1, 4, 8])
             self.assertEqual(model["methodology"]["repeats"], 3)
             self.assertGreaterEqual(model["methodology"]["runs"], 100)
@@ -597,7 +611,7 @@ class ReportTests(unittest.TestCase):
                     self.assertEqual(inputs["shape"], [batch, 128])
                 self.assertEqual(len(inputs["samples"]), batch)
                 self.assertRegex(inputs["input_sha256"], r"^[0-9a-f]{64}$")
-            for key in ("host", "binaries", "methodology", "revision", "ort_build"):
+            for key in ("binaries", "methodology", "revision", "ort_build"):
                 self.assertEqual(model[key], self.raw["models"][0][key])
             checks = model["checks"]
             self.assertEqual(len(checks), len(expected))
@@ -612,6 +626,9 @@ class ReportTests(unittest.TestCase):
                         model["inputs"][batch]["model_sha256"],
                     )
             for check in checks:
+                if "error" in check:
+                    self.assertNotIn("outputs", check)
+                    continue
                 batch = check["batch"]
                 self.assertEqual(
                     [(x["name"], x["shape"]) for x in check["outputs"]],

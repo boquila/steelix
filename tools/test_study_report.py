@@ -439,22 +439,29 @@ class StudyReportTests(unittest.TestCase):
             out = Path(tmp)
             suite = json.loads((DATA.parent / "performance-comparison.json").read_bytes())
             models = suite["models"]
+            row = next(iter(self.rows.values()))
+            pin = MANIFEST["batch_snapshot"]
+            self.assertEqual(paired_snapshot(self.rows, out), dict(pin, binaries=row["binaries"]))
+            with patch.dict(row["steelix-cpu-1"]["trials"][0], elapsed_ns=12345):
+                self.assertIsNone(paired_snapshot(self.rows, out))
+
+            # A new run can use the current suite's provenance only if both binaries match.
+            for model in models:
+                for rt in ("ort", "steelix"):
+                    model["binaries"][rt + "-timing"] = row["binaries"][rt]
 
             def snapshot():
                 (out / "performance-comparison.json").write_text(json.dumps(suite))
                 return paired_snapshot(self.rows, out)
 
-            original = snapshot()
-            self.assertEqual(original["revision"], models[0]["revision"])
-            row = next(iter(self.rows.values()))
-            with patch.dict(row["steelix-cpu-1"]["trials"][0], elapsed_ns=12345):
-                self.assertNotEqual(snapshot()["hub_sha256"], original["hub_sha256"])
-            with patch.dict(models[-1], revision="a" * 40):
-                self.assertIsNone(snapshot())
-            with patch.dict(models[-1]["binaries"], {"ort-timing": "f" * 64}):
-                self.assertIsNone(snapshot())
-            with patch.dict(next(iter(self.rows.values()))["binaries"], steelix="0" * 64):
-                self.assertIsNone(snapshot())
+            with patch.dict(pin, hub_sha256="0" * 64):
+                self.assertEqual(snapshot()["revision"], models[0]["revision"])
+                with patch.dict(models[-1], revision="a" * 40):
+                    self.assertIsNone(snapshot())
+                with patch.dict(models[-1]["binaries"], {"ort-timing": "f" * 64}):
+                    self.assertIsNone(snapshot())
+                with patch.dict(row["binaries"], steelix="0" * 64):
+                    self.assertIsNone(snapshot())
 
     def test_regeneration(self):
         with tempfile.TemporaryDirectory() as tmp:

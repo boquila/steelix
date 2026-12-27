@@ -10,7 +10,7 @@ The evolution of ONNX Runtime
 
 [![YOLO26n-seg, SpeciesNet v4.0.0a, DINOv3, Perch v2 and EmbeddingGemma on CPU, Steelix WGPU/Vulkan and ONNX Runtime WebGPU on Vulkan and Direct3D 12](docs/assets/performance-overview.png)](docs/performance-comparison.md)
 
-Five models measured on [Steelix `5e9a057`](https://github.com/boquila/steelix/commit/5e9a0577dff2589317635bb6ad2791bae84a106a)
+Five models measured on [Steelix `6beae00`](https://github.com/boquila/steelix/commit/6beae006f9a64b5f189ff5b36fce57a95b6bb7cd)
 
 ## Case studies
 

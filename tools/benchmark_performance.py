@@ -493,7 +493,8 @@ def measure(model, args, binaries, windows=None):
     import onnx
 
     sources, expected, names = prepare(model, args)
-    methods = validate_inputs(model, {str(b): v for b, v in sources.items()})
+    sources = {str(b): v for b, v in sources.items()}
+    methods = validate_inputs(model, sources)
     host = host_identity(binaries["ort", "timing"].parent)
     api = "vulkan" if args.dawn_vulkan else None
     if api:
