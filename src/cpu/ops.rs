@@ -187,8 +187,9 @@ pub(super) fn execute<'a>(op: &Op, x: &[f32], src: &dyn Fn(usize) -> &'a [f32], 
                 });
                 return;
             }
+            // Balance the number of input elements without splitting a sum.
             dst.par_iter_mut()
-                .with_min_len(128)
+                .with_min_len((4096 / width).clamp(1, 128))
                 .enumerate()
                 .for_each(|(i, v)| {
                     let base = i / inner * width * inner + i % inner;
