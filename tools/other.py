@@ -278,9 +278,7 @@ def document(results):
     host = first["host"]
     api, baseline = latency_plot.gpu_backends(results)
     windows = latency_plot.has_windows(results)
-    graphics = f"Steelix {api} vs ONNX Runtime {baseline}"
-    if windows:
-        graphics += " and WebGPU (D3D12)"
+    graphics = baseline + (" and WebGPU (D3D12)" if windows else "")
     checks = [(data["model"], check) for data, _ in results
               for group in (data, data.get("windows_webgpu", {}))
               for check in group.get("checks", [])]
@@ -291,9 +289,9 @@ def document(results):
         return keys["CPU" if c["backend"] == "cpu" else "GPU"][runtime][0]
 
     def lowest(field):
-        value, label, batch = min((o[field], provider(c), c["batch"])
-                                  for _, c in checks for o in c.get("outputs", []) if field in o)
-        return f"{value:.8g} ({label}, batch {batch})"
+        value, name, label, batch = min((o[field], MODELS[n]["label"], provider(c), c["batch"])
+                                        for n, c in checks for o in c.get("outputs", []) if field in o)
+        return f"{value:.8g} ({name}, {label}, batch {batch})"
 
     tiles = ", ".join(f"{c['execution_batch']} for {MODELS[n]['label']}" for n, c in checks
                       if MODELS[n].get("fixed") and c["runtime"] == "steelix"
@@ -302,34 +300,40 @@ def document(results):
     def labels(names):
         return ", ".join(MODELS[n]["label"] for n in dict.fromkeys(names))
 
-    def differences(field, action, matched):
-        notes = []
-        for rt, title in (("steelix", "Steelix"), ("ort", "ONNX Runtime")):
-            names = labels(n for n, c in checks if c["runtime"] == rt
-                           and any(o.get(field) for o in c.get("outputs", [])))
-            if names:
-                notes.append(f"{title} {action} on {names}.")
-        return " ".join(notes) or matched
-
-    errors = differences("outside_tolerance", "exceeded tolerance", "All values passed.")
-    decisions = differences("changed_labels", "changed decisions", "All decisions matched.")
-    placement = ("ONNX Runtime WebGPU assigned some operations to the CPU. "
+    changed = {}
+    for n, c in checks:
+        if any(o.get("changed_labels") for o in c.get("outputs", [])):
+            changed.setdefault(n, {})[provider(c)] = None
+    decisions = " ".join(f"{MODELS[n]['label']} decisions differed on {' and '.join(names)}."
+                         for n, names in changed.items()) or "All decisions matched."
+    placement = ("ONNX Runtime WebGPU ran some operations on CPU by default. "
                  if any(c.get("cpu_ops") for _, c in checks) else "")
+
+    def errors(rt):
+        return labels(n for n, c in checks if c["runtime"] == rt
+                      and any(o["outside_tolerance"] for o in c.get("outputs", []))) or "None"
+
     controls = {d["model"]: d["ort_cpu_no_opt"] for d, _ in results if "ort_cpu_no_opt" in d}
+    control = ""
     if controls:
         names = labels(n for n, runs in controls.items() if any(map(differs, runs.values())))
-        decisions += " With graph optimizations off, ONNX Runtime CPU " + (
-            f"differed on {names}." if names else "matched on all affected batches.")
+        control = " With graph optimizations off, ONNX Runtime CPU " + (
+            f"differed on {names}." if names else "matched all retested batches.")
     version = first["ort_build"].split("git-branch=")[-1].split(",")[0].removeprefix("rel-")
     pairs = [p for _, groups in results for _, _, p in groups if latency_plot.best_ort_rate(p)]
     wins = sum(p["steelix"]["samples_per_second"] > latency_plot.best_ort_rate(p) for p in pairs)
     if any("error" in c for _, c in checks):
-        errors += " Some WebGPU runs were unavailable."
+        decisions += " Some WebGPU runs were unavailable."
     return f"""# Other ONNX models
 
-**Steelix led {wins}/{len(pairs)} throughput comparisons across {len(results)} models.** {errors} [Accuracy](#accuracy)
+**Steelix led {wins}/{len(pairs)} throughput comparisons across {len(results)} models.** {decisions}
 
-{placement}Kokoro synthesized one phrase. Each decoder produced one token from a prepared cache.
+| Compared with ONNX Runtime {first["reference"]} CPU | [Outside tolerance](#accuracy) on at least one backend |
+| --- | --- |
+| Steelix CPU, {api} | {errors("steelix")} |
+| ONNX Runtime {version} CPU, {graphics} | {errors("ort")} |
+
+{host["cpu"]} ({first["methodology"]["threads"]} threads each) · {host["ort_gpu"]}. Steelix looked up MiniLM INT8 tokens on CPU before upload. {placement}Kokoro generated one phrase. Each decoder generated one token from cache.
 
 ![Inputs per second](assets/other-overview.png)
 
@@ -339,7 +343,7 @@ def document(results):
 
 ## Memory and batching
 
-U²-Netp and Real-ESRGAN export one image per call. ONNX Runtime released each result. Steelix returned the entire batch, processing one image at a time on CPU. At batch 8, WGPU grouped {tiles}.
+At batch 8, Steelix WGPU processed groups of {tiles}. Steelix CPU and ONNX Runtime ran one image at a time. Steelix returned the full batch.
 
 ![Peak RAM and VRAM](assets/other-memory.png)
 
@@ -347,9 +351,9 @@ U²-Netp and Real-ESRGAN export one image per call. ONNX Runtime released each r
 
 ## Accuracy
 
-{decisions} We checked file types, speech at a 0.5 threshold and next tokens. The lowest scores were {lowest("min_pooled_cosine")} for MiniLM sentence similarity (cosine) and {lowest("correlation")} for Kokoro audio (correlation). Both range from −1 to 1.
+Allowed error · `0.0001 × (1 + abs(reference))`, including caches. Decisions · file type, speech (≥0.5), next token.{control}
 
-Every output, including cached states, was checked against ONNX Runtime {first["reference"]} CPU at `0.0001 × (1 + abs(reference))`.
+Lowest similarity (−1 to 1) · sentence cosine {lowest("min_pooled_cosine")} · audio correlation {lowest("correlation")}.
 
 ![Output differences](assets/other-accuracy.png)
 
@@ -360,7 +364,7 @@ Every output, including cached states, was checked against ONNX Runtime {first["
 <details>
 <summary>Allocations</summary>
 
-These counters overlap. Rust covers only the wrapper for ONNX Runtime.
+Counters overlap. For ONNX Runtime, Rust counts only the wrapper.
 
 ![Windows heap](assets/other-heap.png)
 
@@ -370,9 +374,5 @@ These counters overlap. Rust covers only the wrapper for ONNX Runtime.
 
 </details>
 
-## Reproduce
-
-{host["cpu"]} · {host["ort_gpu"]} · {graphics}. Both runtimes opened the same verified file. ONNX Runtime {version} used its default placement. [Benchmark commands](../tools/ultralytics/README.md#match-the-graphics-api)
-
-[Models and inputs](../tools/study.json) · [Trials](other.csv) · [Raw data](other.json.gz) · [Steelix {first["revision"][:8]}](https://github.com/boquila/steelix/commit/{first["revision"]})
+[Reproduce](../tools/ultralytics/README.md#match-the-graphics-api) · [Verified models and inputs](../tools/study.json) · [Trials](other.csv) · [Raw data](other.json.gz) · [Steelix {first["revision"][:8]}](https://github.com/boquila/steelix/commit/{first["revision"]})
 """

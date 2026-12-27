@@ -42,6 +42,6 @@ The [original CLI](https://github.com/FL33TW00D/steelix) flags `--model-path` an
 
 ## Will it load?
 
-**Use trusted files only.** `check` opens a CPU session, reads external weights and resolves shapes without inference. It can consume substantial memory and exits nonzero on failure. [Operator support](runtime.md#onnx-operators) varies by backend.
+**Use trusted files only.** `check` loads the graph and external weights on CPU without inference. Large models can exhaust memory. Failure returns nonzero. [Supported operators](runtime.md#onnx-operators) vary by backend.
 
-Use a zero dimension for an empty cache. With `--batch`, start every supplied shape with that size. The execution batch shows how many samples run together. See [measured performance](performance-comparison.md).
+Use `0` for empty cache dimensions. With `--batch`, start each shape with that size. [Execution batch](runtime.md#batches) counts samples run together.

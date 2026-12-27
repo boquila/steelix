@@ -1,6 +1,6 @@
 # Which ONNX models should I test?
 
-**Start with YOLO26n-seg, batdetect2-uk and instance-head at batch 1.** Add models when the operations, their settings, connections or data formats change.
+**Start with YOLO26n-seg, batdetect2-uk and instance-head at batch 1.** Add models for new operations, settings, connections or data types.
 
 ```text
 Models      Operator kinds ↑           Direct connections ↑
@@ -9,53 +9,51 @@ Models      Operator kinds ↑           Direct connections ↑
 38 extended ██████████████████ 103/103 ██████████████████ 890/890
 ```
 
-These 176 distinct batch-one graphs come from four studies. Inference can skip branches or combine operations.
+Counts cover 176 distinct graphs. Inference may skip branches or combine operations.
 
 ## Core tests
 
-Prepare the linked study, then [run](../tools/ultralytics/README.md#try-one-change) `python tools/quick.py MODEL --study STUDY` to check Steelix CPU and WGPU against ONNX Runtime CPU. Use `--backend cpu` if your GPU lacks [dynamic shape support](runtime.md#data-dependent-shapes) for `instance-head`.
+[Run](../tools/ultralytics/README.md#try-one-change) `python tools/quick.py MODEL --study STUDY` after setup. It checks CPU and WGPU against ONNX Runtime CPU. For `instance-head`, use `--backend cpu` if your GPU lacks [dynamic shape support](runtime.md#data-dependent-shapes).
 
 | Model | Study | What to check |
 | --- | --- | --- |
 | `yolo26n-seg` | [suite](performance-comparison.md#reproduce) | Raw detections and mask prototypes |
 | `batdetect2-uk` | [hub](../tools/ultralytics/README.md#boquilahub) | STFT audio spectrum and Boolean output |
-| `instance-head` | hub | **Loop**, nested `Min` and integer tree IDs. Requires [local graph and forest-source.npz](../tools/study.json). |
+| `instance-head` | hub | **Loop**, nested `Min`, integer IDs. Requires [local graph and forest-source.npz](../tools/study.json). |
 | `dinov3-vits16` | hub | **SplitToSequence** and indexing |
 | `dinov3-vitl16` | hub | **Size** and branches absent from ViT-S |
 | `perch-v2` | hub | **DFT** audio transform and multiple outputs |
 | `Alita` | hub | **Ceil** rounding |
 | `embeddinggemma-300m` | suite | **MultiHeadAttention**, integer tokens and external weights |
-| `en_PP-OCRv5_mobile_rec` | [ultralytics](../tools/ultralytics/README.md#reproduce-both-studies) | **AveragePool** in an older export (opset 7) |
+| `en_PP-OCRv5_mobile_rec` | [ultralytics](../tools/ultralytics/README.md#reproduce-both-studies) | **AveragePool** (opset 7) |
 | `PP-LCNet_x0_25_textline_ori` | ultralytics | **HardSwish** activation |
 | `rtdetr-x` | ultralytics | **GridSample** interpolation. [RT-DETR-L reordered detections](ultralytics.csv) at batch 1. |
-| `minilm-int8` | [other](other.md) | **MatMulInteger** and 8-bit weights |
+| `minilm-int8` | [other](other.md) | **MatMulInteger**, 8-bit weights |
 | `smollm2` | other | **MatMulNBits**, 4-bit weights and cached attention |
-| `magika` | other | **Reciprocal** and INT32 file bytes |
-| `realesrgan` | other | **DepthToSpace** and image enlargement |
-| `kokoro` | other | **LSTM** and variable-length audio |
+| `magika` | other | **Reciprocal**, file bytes as INT32 |
+| `realesrgan` | other | **DepthToSpace** image enlargement |
+| `kokoro` | other | **LSTM**, variable-length audio |
 
-**The 14 rows with bold operators are a minimum set.** They cover all 103 kinds and no graph contains two bold operators. The first two rows add quick checks for masks and audio.
+**The 14 marked models are a minimum set.** They cover all 103 kinds. No graph contains two bold operators.
 
-The Ultralytics exports of `yolo26n-seg` and `yolo26l-seg` share all 24 operator kinds and 65 connections. Switch from `suite` to `ultralytics` to test detection selection inside the graph with `TopK`.
+Ultralytics `yolo26n-seg` and `yolo26l-seg` share all 24 kinds and 65 connections. Use `--study ultralytics` to test `TopK` detection selection.
 
 <details>
-<summary>Extended tests for changes that combine operations</summary>
-
-Add these to the core for every observed connection.
+<summary>Add these models to the core for all 890 connections</summary>
 
 - **hub** · `OWL`, `prototypes`, `species-lin`, `SpeciesNetv4.0.0a`, `MD_AudioBirds_V1`, `MDv1000-cedar`, `MDV6-yolov9e`, `MDv5a`, `bioclip2`, `cai_uk_mammals_yolo10x_v1.0.0`, `cai_uk_mammals_yolo26x_v1.0.0`
 - **ultralytics** · `yolo26n-reid`, `PP-OCRv6_medium_rec`, `yolov8n-cls`, `yolo11n-obb`, `yolo11n-pose`, `yolo26n-depth`, `yolo26n-obb`, `yolo26n-sem`
 - **other** · `u2netp`, `silero-vad`, `whisper-encoder`
 
-Also pair `minilm` with `minilm-int8` to test precision, or run `whisper-decoder` to test input-controlled branches and empty caches.
+For precision, compare `minilm` and `minilm-int8`. For input-controlled branches and empty caches, run `whisper-decoder`.
 
-[Check known output differences](hub.md) before treating a mismatch as new. [Ultralytics results](ultralytics.md#output-checks) include reordered detections.
+Known differences · [BoquilaHub](hub.md) · [Ultralytics](ultralytics.md#output-checks) · [Other](other.md)
 
 </details>
 
 <details>
 <summary>How to count coverage</summary>
 
-Deduplicate [suite](performance-comparison.json), [hub](hub.md), [Ultralytics](ultralytics.json.gz) and [other](other.md) batch-one graphs by file SHA-256. Count distinct operator names per domain from [`steelix summary`](cli.md), including nested graphs. Count each direct producer → consumer pair of operator kinds once in the main graph with `steelix plot`. Test shapes, precision and memory limits separately.
+Deduplicate batch-1 [suite](performance-comparison.json), [hub](hub.md), [Ultralytics](ultralytics.json.gz) and [other](other.md) graphs by SHA-256. Count unique operators per domain with [`steelix summary`](cli.md) (includes nested graphs) and unique producer → consumer operator pairs with `steelix plot` (main graph only). Test shapes, precision and memory separately.
 
 </details>

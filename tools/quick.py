@@ -165,10 +165,8 @@ def main(argv=None):
     args = parser.parse_args(argv)
     name, batches = args.model, tuple(dict.fromkeys(args.batches or [1]))
     profile = name in study.PROFILE_MODELS and args.study in (None, "hub")
-    if name == "kokoro" and batches != (1,):
-        parser.error("This export synthesizes one phrase per call.")
-    if profile and batches != (1,):
-        parser.error("A whole scan is one input. Use batch 1.")
+    if batches != (1,) and (profile or name in other.MODELS and other.batches(name) == (1,)):
+        parser.error(f"{name} processes one sample per call. Use batch 1.")
     if args.dir is not None and not profile:
         if args.study and args.study != "ultralytics":
             parser.error("--dir requires Ultralytics or a Hub model with a prepared sample")

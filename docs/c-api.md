@@ -36,11 +36,11 @@ const SteelixShape shape = {"images", dims, 4};
 const SteelixOptions options = {STEELIX_WGPU, 4, &shape, 1};
 ```
 
-Paths and names require NUL-terminated UTF-8, including on Windows. Options and shapes need only survive open. A nonzero batch sets every input’s leading dimension. Include it in each supplied shape. `len` counts elements across the batch.
+Use NUL-terminated UTF-8 paths and names on all platforms. Keep options and shapes alive through open. A nonzero batch sets each input’s first dimension. Include it in supplied shapes. `len` counts all elements.
 
-- Inputs accept `float`, `int32_t`, `int64_t` and Boolean bytes (0 or 1), up to eight dimensions. Fixed-shape integer inputs must fit exactly in FP32.
-- Outputs use `float`, `uint8_t`, `int32_t`, `int64_t` or one byte per Boolean (0 or 1). Fixed-shape signed integer outputs must lie strictly between −2²⁴ and 2²⁴.
-- For [data-dependent shapes](https://github.com/boquila/steelix/blob/main/docs/runtime.md#data-dependent-shapes), leave `batch_size` zero. Read actual output lengths from `outputs`. Metadata dimensions can remain zero.
+- Inputs (up to 8 dimensions) and outputs support `float`, `int32_t`, `int64_t` and Boolean bytes (0 or 1). Outputs also support `uint8_t`.
+- Fixed shapes require integers exactly representable in FP32. Signed integer outputs must fall strictly between −2²⁴ and 2²⁴.
+- For [data-dependent shapes](https://github.com/boquila/steelix/blob/main/docs/runtime.md#data-dependent-shapes), use `float` or `int64_t` and leave `batch_size` zero. Read lengths from `outputs`. Metadata dimensions can remain zero.
 
 ## Build from the repository
 

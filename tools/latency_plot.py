@@ -95,7 +95,7 @@ def paired(results, models, path, *, throughput, study=None, aggregate=False):
             title = f"{title}   ·   {study}"
             subtitle = "Inputs per second   ↑   Higher is better    ·    Each model and backend has its own scale. Time is the median per batch. Gain compares throughput."
             if windows:
-                subtitle = "Inputs per second   ↑   Higher is better    ·    Median time per batch. Scale varies by model and backend. Gain uses the faster ONNX Runtime rate."
+                subtitle = "Inputs per second   ↑   Higher is better    ·    Median batch time. Scale per model and backend. Gain uses the faster ONNX Runtime median."
             if aggregate:
                 subtitle = "Inputs per second   ↑   Higher is better    ·    Geometric means by group. Time is the median per batch. Each group and backend has its own scale."
             headings = ("Inputs/s", "Time (ms)", "Gain")
@@ -109,7 +109,7 @@ def paired(results, models, path, *, throughput, study=None, aggregate=False):
             title += f"   ·   {study}"
             subtitle = "Milliseconds after warm-up   ↓   Lower is better    ·    p95 and p99 include every timed call. Each model and backend has its own scale."
             if windows:
-                subtitle = "Milliseconds per warm batch   ↓   Lower is better    ·    Median across trials for each statistic. Scale varies by model and backend."
+                subtitle = "Milliseconds per warm batch   ↓   Lower is better    ·    Medians across trials. Scale varies by model and backend."
             if aggregate:
                 subtitle = "Milliseconds after warm-up   ↓   Lower is better    ·    Geometric means of per-model times. Each group and backend has its own scale."
         headings = ("Mean", "Median", "p95", "p99")
