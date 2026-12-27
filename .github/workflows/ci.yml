@@ -116,19 +116,9 @@ jobs:
           cargo clippy --locked --manifest-path tools/benchmark/Cargo.toml --all-targets --features heap -- -D warnings
 
   web:
-    name: Chromium / ${{ matrix.name }}
+    name: Chromium CPU (WebAssembly) + WebGPU (SwiftShader)
     runs-on: ubuntu-24.04
     timeout-minutes: 15
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: WebAssembly CPU
-            backend: cpu
-            features: --no-default-features
-          - name: WebGPU (SwiftShader)
-            backend: webgpu
-            features: ''
     env:
       RUSTUP_TOOLCHAIN: '1.100.0'
       CARGO_TERM_COLOR: always
@@ -141,12 +131,13 @@ jobs:
         run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component clippy --target "$CARGO_BUILD_TARGET" --no-self-update
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          key: web-${{ matrix.backend }}
+          key: web
           save-if: ${{ github.event_name == 'push' }}
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.12'
       - name: Install Chromium and the matching wasm-bindgen CLI
+        id: browser
         run: |
           python -m pip install --only-binary=:all: playwright==1.59.0
           python -m playwright install chromium --only-shell
@@ -154,12 +145,20 @@ jobs:
           curl -fsSL --retry 3 "https://github.com/wasm-bindgen/wasm-bindgen/releases/download/0.2.130/$archive.tar.gz" -o bindgen.tar.gz
           echo "9687f3bb551b9f66f37ed32a40d7913a00f7962db653054e56857bc306c3227f  bindgen.tar.gz" | sha256sum -c -
           tar xzf bindgen.tar.gz --strip-components=1 "$archive/wasm-bindgen"
-      - name: Build and run browser inference
+      - name: Check WebAssembly CPU inference
         run: |
-          cargo clippy --locked -p steelix-web ${{ matrix.features }} -- -D warnings
-          cargo build --locked --release -p steelix-web ${{ matrix.features }}
-          ./wasm-bindgen --target web --out-dir target/${{ matrix.backend }} target/wasm32-unknown-unknown/release/steelix_web.wasm
-          python web/test.py ${{ matrix.backend }}
+          cargo clippy --locked -p steelix-web --no-default-features -- -D warnings
+          cargo build --locked --release -p steelix-web --no-default-features
+          ./wasm-bindgen --target web --out-dir target/cpu target/wasm32-unknown-unknown/release/steelix_web.wasm
+          python web/test.py cpu
+      - name: Check WebGPU inference
+        # Keep both results visible even if the CPU check fails.
+        if: ${{ !cancelled() && steps.browser.outcome == 'success' }}
+        run: |
+          cargo clippy --locked -p steelix-web -- -D warnings
+          cargo build --locked --release -p steelix-web
+          ./wasm-bindgen --target web --out-dir target/webgpu target/wasm32-unknown-unknown/release/steelix_web.wasm
+          python web/test.py webgpu
 
   report:
     name: Benchmark report
