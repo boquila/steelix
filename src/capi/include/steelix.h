@@ -101,8 +101,8 @@ const SteelixModelInfo *steelix_info(const SteelixSession *session);
 /* One caller at a time per session, including reads of borrowed results.
  * inputs must match the order, element counts and types in steelix_info.
  * Input buffers must be aligned, readable and unchanged during this call.
- * They cannot alias this session's storage. Only FP32 and INT64 inputs
- * are supported. A successful call sets *outputs to output_count descriptors.
+ * They cannot alias this session's storage. Use 0 or 1 for BOOL inputs.
+ * A successful call sets *outputs to output_count descriptors.
  * The descriptors and data remain valid until the next run attempt or close.
  * Copy results you need to keep. On failure *outputs is NULL.
  * After STEELIX_PANIC the session may only be closed. */

@@ -670,6 +670,8 @@ impl Builder {
                     "Exp" => Map::Exp,
                     "Log" => Map::Log,
                     "Sqrt" => Map::Sqrt,
+                    "Tanh" => Map::Tanh,
+                    "Reciprocal" => Map::Reciprocal,
                     "Floor" => Map::Floor,
                     "Ceil" => Map::Ceil,
                     "Not" => Map::Not,
@@ -918,9 +920,8 @@ impl Builder {
                     pos % len
                 } else if (0..len).contains(&pos) {
                     pos
-                } else if n.string("mode", b"constant") == b"reflect" && len > 1 {
-                    let t = pos.rem_euclid(2 * (len - 1));
-                    t.min(2 * (len - 1) - t)
+                } else if n.string("mode", b"constant") == b"reflect" {
+                    reflect(pos, input[k]) as i64
                 } else {
                     valid = false;
                     break;

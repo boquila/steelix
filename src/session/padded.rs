@@ -2,7 +2,7 @@
 use super::{Session, SessionInputs, SessionOutputs};
 use crate::{
     Result,
-    value::{ElementType, InputData},
+    value::{ElementType, TensorData},
 };
 use anyhow::{bail, ensure};
 
@@ -102,7 +102,7 @@ impl PaddedSession {
             shape[0],
             &shape[1..]
         );
-        let InputData::Float(src) = x.data else {
+        let TensorData::Float32(src) = x.data else {
             bail!("expected FP32 input")
         };
         self.scratch.clear();

@@ -1,6 +1,7 @@
 //! Pack multiple logical feeds into a single preallocated backend input.
 //! Single-input graphs keep their original layout and avoid the split.
 use super::*;
+use crate::value::ElementType;
 
 #[derive(Debug)]
 pub(crate) enum Check {
@@ -78,7 +79,10 @@ impl Builder {
         let mut offset = 0;
         for input in inputs {
             let end = offset + size(input.shape())?;
-            if input.is_i64() {
+            if matches!(
+                input.element_type(),
+                ElementType::Int32 | ElementType::Int64
+            ) {
                 let id = self.get(input.name())?.id;
                 for step in &self.plan.steps {
                     let range = offset..end;
@@ -134,7 +138,8 @@ impl Builder {
                 x.ty.as_ref()
                     .and_then(|t| t.tensor.as_ref())
                     .context("missing input tensor type")?;
-            ensure!(matches!(ty.elem, 1 | 7), "expected FP32 or INT64 input");
+            let element = ElementType::try_from(ty.elem)?;
+            ensure!(element != ElementType::UInt8, "unsupported UINT8 input");
             let declared = &ty.shape.as_ref().context("missing input shape")?.dims;
             let mut shape = named
                 .get(&x.name)
@@ -175,12 +180,10 @@ impl Builder {
             total = total
                 .checked_add(self.plan.slots[data.id].size)
                 .context("input size overflow")?;
-            inputs.push(if ty.elem == 7 {
+            if element != ElementType::Float32 {
                 self.integral.insert(x.name.clone());
-                Outlet::new_i64(x.name.clone(), shape)
-            } else {
-                Outlet::new(x.name.clone(), shape)
-            });
+            }
+            inputs.push(Outlet::typed(x.name.clone(), shape, element));
             slots.push(data.clone());
             self.values.insert(x.name.clone(), data);
         }

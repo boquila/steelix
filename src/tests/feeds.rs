@@ -61,6 +61,30 @@ fn difference() -> Vec<u8> {
 }
 
 #[test]
+fn mixed_integer_and_boolean_feeds_preserve_types_and_values() -> crate::Result<()> {
+    let bytes = graph(
+        &[("n", 6, &[3]), ("condition", 9, &[3]), ("x", 1, &[3])],
+        vec![
+            cast("n", "values"),
+            node("Where", &["condition", "values", "x"], &["out"]),
+        ],
+    );
+    let mut session = Session::from_memory(&bytes)?;
+    let choose = || TensorRef::from_bool_slice([3], &[true, false, true]);
+    let x = || TensorRef::from_slice([3], &[2., 4., 1.]);
+    let n = TensorRef::from_i32_slice([3], &[3, 5, -6])?;
+    assert_eq!(
+        session.run(inputs![n, choose()?, x()?])?[0].as_slice(),
+        [3., 4., -6.]
+    );
+    let large = TensorRef::from_i32_slice([3], &[16_777_217, 1, 0])?;
+    assert!(session.run(inputs![large, choose()?, x()?]).is_err());
+    let wrong = TensorRef::from_i64_slice([3], &[3, 5, -6])?;
+    assert!(session.run(inputs![wrong, choose()?, x()?]).is_err());
+    Ok(())
+}
+
+#[test]
 fn dynamic_feeds_reorder_by_name_and_reuse_output_storage() {
     let bytes = difference();
     assert!(
@@ -102,7 +126,7 @@ fn dynamic_feeds_reorder_by_name_and_reuse_output_storage() {
     assert!(TensorRef::from_i64_array_view(a.t()).is_err());
     let left = || TensorRef::from_i64_array_view(a.view()).unwrap();
     let right = || TensorRef::from_i64_slice([2, 2], &b).unwrap();
-    assert!(matches!(left().data, crate::value::InputData::Int64(v) if v.as_ptr()==a.as_ptr()));
+    assert!(matches!(left().data, crate::value::TensorData::Int64(v) if v.as_ptr()==a.as_ptr()));
     let output = session
         .run(inputs!["right"=>right(),"left"=>left()])
         .unwrap();

@@ -185,6 +185,19 @@ unsafe fn prepare<'a>(
             (F32, ElementType::Float32) => {
                 TensorRef::from_slice(shape, unsafe { array(tensor.data.cast(), tensor.len)? })?
             }
+            (I32, ElementType::Int32) => {
+                TensorRef::from_i32_slice(shape, unsafe { array(tensor.data.cast(), tensor.len)? })?
+            }
+            (BOOL, ElementType::Bool) => {
+                let bytes: &[u8] = unsafe { array(tensor.data.cast(), tensor.len)? };
+                if bytes.iter().any(|&v| v > 1) {
+                    return Err(Failure::Invalid("invalid BOOL input".into()));
+                }
+                // SAFETY: bool has byte alignment and every byte is 0 or 1.
+                TensorRef::from_bool_slice(shape, unsafe {
+                    array(tensor.data.cast(), tensor.len)?
+                })?
+            }
             (I64, ElementType::Int64) => {
                 TensorRef::from_i64_slice(shape, unsafe { array(tensor.data.cast(), tensor.len)? })?
             }

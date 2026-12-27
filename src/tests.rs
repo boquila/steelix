@@ -246,7 +246,7 @@ fn rejects_bad_inputs_and_graphs() {
     let pixels = [0., 1., 2., 3.];
     let borrowed = TensorRef::from_slice([2, 2], &pixels).unwrap();
     assert!(
-        matches!(&borrowed.data, crate::value::InputData::Float(v) if v.as_ptr() == pixels.as_ptr())
+        matches!(&borrowed.data, crate::value::TensorData::Float32(v) if v.as_ptr() == pixels.as_ptr())
     );
     assert_eq!(borrowed.shape(), [2, 2]);
     assert!(TensorRef::from_slice([3], &pixels).is_err());

@@ -149,6 +149,8 @@ pub enum Map {
     Exp,
     Log,
     Sqrt,
+    Reciprocal,
+    Tanh,
     Floor,
     Ceil,
     Trunc,
@@ -167,6 +169,15 @@ pub enum Map {
     /// HardSwish between two scalar affine transforms.
     AffineHardSwish([f32; 4]),
 }
+pub(crate) fn reflect(x: i64, width: usize) -> usize {
+    if width == 1 {
+        return 0;
+    }
+    let period = 2 * (width as i64 - 1);
+    let pos = x.rem_euclid(period);
+    pos.min(period - pos) as usize
+}
+
 #[derive(Debug, Clone, Copy)]
 pub enum Reduction {
     Sum,

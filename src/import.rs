@@ -651,8 +651,20 @@ impl Builder {
                     },
                 );
             }
-            7 => {
-                let v = if t.raw.is_empty() {
+            6 | 7 => {
+                let v = if t.dtype == 6 {
+                    if t.raw.is_empty() {
+                        t.int32_data.into_iter().map(i64::from).collect()
+                    } else {
+                        ensure!(t.raw.len() == len * 4, "bad int32 data");
+                        t.raw
+                            .as_chunks::<4>()
+                            .0
+                            .iter()
+                            .map(|&p| i64::from(i32::from_le_bytes(p)))
+                            .collect()
+                    }
+                } else if t.raw.is_empty() {
                     t.ints
                 } else {
                     ensure!(t.raw.len() == len * 8, "bad int64 data");
@@ -663,7 +675,7 @@ impl Builder {
                         .map(|&p| i64::from_le_bytes(p))
                         .collect()
                 };
-                ensure!(v.len() == len, "bad int64 count");
+                ensure!(v.len() == len, "bad integer count");
                 let id = self.buffer(v.iter().map(|&x| x as f32).collect());
                 self.values.insert(
                     key.to_owned(),

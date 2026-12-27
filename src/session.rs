@@ -4,7 +4,7 @@ use crate::{
     cpu::Cpu,
     import,
     onnx::Model,
-    value::{ElementType, InputData, Outlet, Tensor, TensorRef},
+    value::{ElementType, Outlet, Tensor, TensorData, TensorRef},
 };
 use anyhow::ensure;
 use prost::Message;
@@ -192,7 +192,8 @@ impl SessionBuilder {
                 let Ok(mut graph) = load(Some(1)) else {
                     return Err(error);
                 };
-                if graph.inputs.len() != 1 || graph.inputs[0].is_i64() {
+                if graph.inputs.len() != 1 || graph.inputs[0].element_type() != ElementType::Float32
+                {
                     return Err(error);
                 }
                 if batch::independent(&mut graph.plan, batch).is_ok() {
@@ -278,7 +279,7 @@ impl Session {
     ///
     /// Arrange values in row-major order for the session's input shape, including
     /// the batch. Steelix checks the value count before running.
-    /// Use [Self::run] for explicit shapes, names, multiple inputs or INT64 data.
+    /// Use [Self::run] for explicit shapes, names, multiple inputs or other data types.
     ///
     /// The next run reuses the output buffers. Copy only results you need to keep.
     ///
@@ -354,11 +355,12 @@ pub(crate) struct Inputs {
 
 impl import::Loaded {
     pub(crate) fn into_parts(self) -> (crate::backend::Plan, Inputs, Vec<Outlet>) {
-        let packed = if self.inputs.len() == 1 && !self.inputs[0].is_i64() {
-            Vec::new()
-        } else {
-            vec![0.; self.plan.input_shape.iter().product()]
-        };
+        let packed =
+            if self.inputs.len() == 1 && self.inputs[0].element_type() == ElementType::Float32 {
+                Vec::new()
+            } else {
+                vec![0.; self.plan.input_shape.iter().product()]
+            };
         let inputs = Inputs {
             outlets: self.inputs,
             packed,
@@ -402,7 +404,7 @@ impl Inputs {
                 input.name()
             );
             check_shape(input, x)?;
-            let InputData::Float(data) = x.data else {
+            let TensorData::Float32(data) = x.data else {
                 anyhow::bail!("expected FP32 input {}", input.name())
             };
             data
@@ -469,6 +471,18 @@ fn pack(
     feeds: &[(Option<&str>, TensorRef<'_>)],
     mut packed: &mut [f32],
 ) -> Result<()> {
+    fn integers<T: Copy + Into<i64>>(dst: &mut [f32], data: &[T]) -> Result<()> {
+        for (out, &v) in dst.iter_mut().zip(data) {
+            let v = v.into();
+            let f = v as f32;
+            ensure!(
+                f as i128 == i128::from(v),
+                "integer value {v} cannot be represented exactly"
+            );
+            *out = f;
+        }
+        Ok(())
+    }
     let named = feeds[0].0.is_some();
     ensure!(
         feeds.iter().all(|(n, _)| n.is_some() == named),
@@ -486,16 +500,13 @@ fn pack(
         check_shape(input, x)?;
         let (dst, rest) = packed.split_at_mut(input.shape().iter().product());
         packed = rest;
-        match (&x.data, input.is_i64()) {
-            (InputData::Float(data), false) => dst.copy_from_slice(data),
-            (InputData::Int64(data), true) => {
-                for (out, &v) in dst.iter_mut().zip(*data) {
-                    let f = v as f32;
-                    ensure!(
-                        f as i128 == i128::from(v),
-                        "INT64 value {v} cannot be represented exactly"
-                    );
-                    *out = f;
+        match (x.data, input.element_type()) {
+            (TensorData::Float32(data), ElementType::Float32) => dst.copy_from_slice(data),
+            (TensorData::Int64(data), ElementType::Int64) => integers(dst, data)?,
+            (TensorData::Int32(data), ElementType::Int32) => integers(dst, data)?,
+            (TensorData::Bool(data), ElementType::Bool) => {
+                for (out, &v) in dst.iter_mut().zip(data) {
+                    *out = f32::from(v);
                 }
             }
             _ => anyhow::bail!("wrong element type for input {}", input.name()),
