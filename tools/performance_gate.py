@@ -256,22 +256,30 @@ def comparisons(groups):
             yield "D3D12", batch, {"steelix": pair["steelix"], "ort": pair["windows"]}
 
 
+def metric_scores(device, pair):
+    scores = {}
+    for key in METRICS:
+        if key == "vram" and device == "CPU":
+            continue
+        left, right = (
+            row["alloc"] if key.startswith(("rust_", "asan_")) else row
+            for row in (pair["steelix"], pair["ort"])
+        )
+        scores[key] = outcome(left.get(key), right.get(key), key == "samples_per_second")
+    return scores
+
+
+def exceptions(case, device, pair):
+    for key, status in metric_scores(device, pair).items():
+        if status != "steelix":
+            zero = status == "tie" and pair["steelix"]["alloc"].get(key) == 0
+            yield case, key, "both zero" if zero else status
+
+
 def matrix(results):
     for data, groups in results:
         for device, batch, pair in comparisons(groups):
-            a, b = pair["steelix"], pair["ort"]
-            scores = {}
-            for key in METRICS:
-                if key == "vram" and device == "CPU":
-                    continue
-                left, right = (
-                    p["alloc"] if key.startswith(("rust_", "asan_")) else p
-                    for p in (a, b)
-                )
-                scores[key] = outcome(
-                    left.get(key), right.get(key), key == "samples_per_second"
-                )
-            yield data["model"], device, batch, scores
+            yield data["model"], device, batch, metric_scores(device, pair)
 
 
 def batch_gains(results, models):
@@ -416,32 +424,14 @@ def audit(suite, hub, urls):
         results.append((data, summarize(data, [trial_row(t) for t in data["trials"]])))
         if not valid_checks(data):
             yield data["model"], "output check", "missing or failed"
-    labels = {}
     for model, groups in results:
         for device, batch, pair in comparisons(groups):
             api = "D3D12" if device == "D3D12" else model["host"].get("ort_webgpu")
             backend = pair["ort"]["backend"]
             if device != "CPU" and api:
                 backend = backend.replace("WebGPU", f"WebGPU/{api}")
-            labels[model["model"], device, batch] = (
-                f"{model['model']} {pair['steelix']['backend']} vs {backend} batch {batch}"
-            )
-    at_floor = {
-        (model["model"], device, batch, key)
-        for model, groups in results
-        for device, batch, pair in comparisons(groups)
-        for key in METRICS
-        if key.startswith(("rust_", "asan_"))
-        and all(v["alloc"].get(key) == 0 for v in pair.values())
-    }
-    for name, device, batch, scores in matrix(results):
-        for key, status in scores.items():
-            if status != "steelix":
-                yield (
-                    labels[name, device, batch],
-                    key,
-                    "both zero" if (name, device, batch, key) in at_floor else status,
-                )
+            case = f"{model['model']} {pair['steelix']['backend']} vs {backend} batch {batch}"
+            yield from exceptions(case, device, pair)
     suite_api = next(
         pair["steelix"]["backend"]
         for device, _, pair in results[0][1]

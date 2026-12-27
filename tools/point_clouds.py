@@ -141,10 +141,7 @@ def run_route(data, row, runners, mode, count, warmup, reference):
     if verify:
         row["device"] = info["device"]
         if api:
-            trace = Path(info["profile"])
-            row.update(webgpu_trace.summarize(json.loads(trace.read_bytes())))
-            webgpu_trace.validate(row, (name, api))
-            trace.unlink()
+            webgpu_trace.consume(info["profile"], row, (name, api))
         if backend == "cpu" and runtime == "ort":
             reference = dict(read_outputs(folder))
             shapes = {k: list(v.shape) for k, v in reference.items()}

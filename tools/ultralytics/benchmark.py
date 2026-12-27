@@ -27,7 +27,7 @@ import heap_counts
 from benchmark_io import read_outputs
 from benchmark_performance import CACHE as BUILD_CACHE, UnsupportedGpu, build, launch
 from study import THREADS, host_identity
-from webgpu_trace import summarize, validate
+import webgpu_trace
 
 BACKENDS = (*SIDES, "ort-d3d12")
 MODES = tuple(PASSES)
@@ -134,10 +134,7 @@ def execute(args, key, binary, dest, ref):
             for k in ("elapsed_ns", "latency_ns", "load_ns", "load_first_ns", "memory", "allocation_counters"):
                 del info[k]
             if api:
-                trace = Path(info.pop("profile"))
-                info.update(summarize(json.loads(trace.read_bytes())))
-                validate(info, (name, batch, api))
-                trace.unlink()
+                webgpu_trace.consume(info.pop("profile"), info, (name, batch, api))
             got = dict(read_outputs(work))
             if side == "ort-cpu":
                 ref = got

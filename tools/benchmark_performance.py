@@ -578,10 +578,7 @@ def measure(model, args, binaries, windows=None):
                 )
                 check_row["outputs"] = checks
                 if "profile" in info:
-                    trace = Path(info["profile"])
-                    check_row.update(webgpu_trace.summarize(json.loads(trace.read_bytes())))
-                    webgpu_trace.validate(check_row, (model, batch, graphics))
-                    trace.unlink()
+                    webgpu_trace.consume(info["profile"], check_row, (model, batch, graphics))
                 result["checks"].append(check_row)
                 if not valid_outputs(model, batch, checks):
                     raise ValueError(f"{model} reference check failed")

@@ -1,5 +1,7 @@
 """Audit optimized ONNX Runtime nodes outside all measured passes."""
+import json
 from collections import Counter
+from pathlib import Path
 
 UNSUPPORTED = "GPU-only unsupported"
 ORT_CPU_REQUIRED = "fallback to CPU EP has been explicitly disabled"
@@ -16,6 +18,14 @@ def unavailable(row, check=None):
         or bool(row.get("cpu_ops"))
         or "CPUExecutionProvider" in counts
     )
+
+
+def consume(path, row, case):
+    """Keep the original device fields when validating the trace."""
+    trace = Path(path)
+    row.update(summarize(json.loads(trace.read_bytes())))
+    validate(row, case)
+    trace.unlink()
 
 
 def summarize(events):

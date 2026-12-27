@@ -264,20 +264,15 @@ def backend_label(route, device, row):
 
 def audit(results):
     """Use the same loss, tie and missing-counter rules as the README audit."""
-    scores = iter(performance_gate.matrix(results))
-    for _, groups in results:
+    for model, groups in results:
         for device, _, pair in performance_gate.comparisons(groups):
-            name, _, _, metrics = next(scores)
             steelix = backend_label("steelix", device, pair["steelix"])
             ort = backend_label("windows" if device == "D3D12" else "ort", device, pair["ort"])
-            case = f"{name} {steelix} vs {ort}"
+            case = f"{model['model']} {steelix} vs {ort}"
             for runtime, row in pair.items():
                 if row["status"] != "matched":
                     yield case, f"{report.RUNTIMES[runtime]} outputs", row["status"]
-            for field, outcome in metrics.items():
-                if outcome != "steelix":
-                    zero = outcome == "tie" and pair["steelix"]["alloc"].get(field) == 0
-                    yield case, field, "both zero" if zero else outcome
+            yield from performance_gate.exceptions(case, device, pair)
 
 
 def plots(results, assets):
