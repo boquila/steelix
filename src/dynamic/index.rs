@@ -967,6 +967,30 @@ fn apply<'a, T: Element + PartialOrd>(
             }
             let len = size(&shape)?;
             out = scratch.take(len);
+            if pad
+                && let Some((&width, prefix)) = s.split_last()
+                && width > 0
+                && shape[..rank - 1] == *prefix
+                && before[..rank - 1].iter().all(|&n| n == 0)
+                && let Ok(left) = usize::try_from(before[rank - 1])
+                && let Some(right) = shape[rank - 1]
+                    .checked_sub(width)
+                    .and_then(|n| n.checked_sub(left))
+            {
+                for row in src.chunks_exact(width) {
+                    let border = |i| {
+                        if reflect {
+                            row[crate::backend::reflect(i, width)]
+                        } else {
+                            fill
+                        }
+                    };
+                    out.extend((-(left as i64)..0).map(border));
+                    out.extend_from_slice(row);
+                    out.extend((width..width + right).map(|p| border(p as i64)));
+                }
+                return Ok(smallvec![scratch.value(shape, out)]);
+            }
             'write: for i in 0..len {
                 let (mut rem, mut stride, mut j) = (i, 1, 0);
                 for d in (0..rank).rev() {
