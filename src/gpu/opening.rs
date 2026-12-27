@@ -63,13 +63,7 @@ impl Backend for Opening {
     }
 
     fn compile_branch(&self, mut plan: ImportedPlan) -> Result<Box<dyn Executable>> {
-        // Keep only live constants while waiting for the first input.
-        let uses = plan.0.uses();
-        for (slot, n) in plan.0.slots.iter_mut().zip(uses) {
-            if n == 0 {
-                slot.initial = None;
-            }
-        }
+        super::release_unused(&mut plan.0);
         let shared = match self.0.replace(Setup::Failed) {
             Setup::Branches(shared) => shared,
             state => {

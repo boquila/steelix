@@ -278,6 +278,17 @@ fn fuse_stores(p: &mut Plan) {
     p.steps = steps;
 }
 
+// Free obsolete weight layouts before preparing a device or deferring a branch.
+fn release_unused(plan: &mut Plan) -> Vec<usize> {
+    let uses = plan.uses();
+    for (slot, &count) in plan.slots.iter_mut().zip(&uses) {
+        if count == 0 {
+            slot.initial = None;
+        }
+    }
+    uses
+}
+
 #[cfg(not(target_family = "wasm"))]
 impl Backend for Wgpu {
     fn dynamic_device(&self) -> Result<DynamicDevice> {
@@ -330,13 +341,7 @@ impl Wgpu {
         gate::fuse(&mut plan.0);
         crate::backend::post::fuse(&mut plan.0);
         let mut schedule = Schedule::build(&mut plan.0);
-        // Release old weight layouts before allocating device buffers.
-        let uses = plan.0.uses();
-        for (slot, uses) in plan.0.slots.iter_mut().zip(uses.iter().copied()) {
-            if uses == 0 {
-                slot.initial = None;
-            }
-        }
+        let uses = release_unused(&mut plan.0);
         schedule.winograd = winograd::prepare(&plan.0, &uses);
         schedule.bands = band::pack(&mut plan.0, &uses);
         schedule.bfloat = bfloat::pack(&mut plan.0, &uses, &schedule.stores);
