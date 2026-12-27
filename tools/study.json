@@ -564,5 +564,202 @@
       "source": "https://raw.githubusercontent.com/boquila/boquilahub/ae2bc6ac40d9d9dd9d88e8f92ca592baf44f4d55/tests/assets/combined.mp3",
       "sha256": "2dcf3c7100b1e5514622a75612d0b91a011e595587f966e609e755fada2e6949"
     }
+  },
+  "point_clouds": {
+    "upstream": "https://huggingface.co/prs-eth/ForPT/tree/d3585af771ec6261e9360cf919724e632286193a",
+    "exports": "ForPT onnx-demo, opset 18. The 18 standalone exports match the BoquilaHub packages byte for byte after removing their headers. The kNN graph requires external weights.",
+    "input": "One prepared XYZ point cloud in meters, Z up, float32. The first dimension counts points.",
+    "samples": {
+      "forest": {
+        "source": "https://huggingface.co/datasets/prs-eth/forpt-forinstancev2-ins",
+        "description": "FOR-instanceV2, NIBIO validation plot 13, every 2000th point starting at zero",
+        "file": "forest-source.npz",
+        "sha256": "7386f710306af76adf967a3ad325e200eb16c01809ce23f0877e1c2c6c39c2b3",
+        "array": "coord",
+        "stride": 2000,
+        "shape": [1154, 3],
+        "input_sha256": "1db1aef37e4cf1db8c475e8cae1eb662106ccc1153e7fe2aad90e0f1fc45207d"
+      },
+      "age": {
+        "source": "https://huggingface.co/datasets/prs-eth/forpt-forage",
+        "description": "FORage validation, pine tree, 56 years",
+        "file": "samples/age-000-evo_23_ALSHD_1001_119_pine_56.npy",
+        "sha256": "654d01ee59981f414db2a024d19899a052b08a51129be5d05e57d3287b40e59f",
+        "shape": [8192, 3],
+        "input_sha256": "2d2f614af9f4153b91d8e7e6a677816e2bf740f438c02cba68350f095c6f76ab"
+      },
+      "species": {
+        "source": "https://huggingface.co/datasets/prs-eth/forpt-forspecies20k",
+        "description": "FOR-species20K, Prunus avium 5755, also used in training",
+        "file": "samples/species-Prunus_avium_5755.npy",
+        "sha256": "da683171cdae3bd1e24c5d27b4f917ec1634071a486e09380fff1b63b1099cbb",
+        "shape": [3394, 3],
+        "input_sha256": "7455747b421ffb13796d3adaae7bead091a8491230b89273afe7c40ca675daae"
+      }
+    },
+    "models": {
+      "age": {
+        "source": "04_forage/age-forpt-ft-p100/model/model_best.pth",
+        "sha256": "3c6b450700131ad6a571005850eb8f2200a1a1cdce108479024ccc033e25258f",
+        "sample": "age",
+        "outputs": {
+          "years": [1]
+        }
+      },
+      "age-lin": {
+        "source": "04_forage/age-forpt-lin-p100/model/model_best.pth",
+        "sha256": "24beec99be19353b92f601deda991465701d55c6c3672fbda5ba986928b916f4",
+        "sample": "age",
+        "outputs": {
+          "years": [1]
+        }
+      },
+      "age-scratch": {
+        "source": "04_forage/age-litepts-scratch-p100/model/model_best.pth",
+        "sha256": "f41762dab4f4271143c5c6b214e24793835bd4066afbf692ca88f5cd52e48849",
+        "sample": "age",
+        "outputs": {
+          "years": [1]
+        }
+      },
+      "backbone": {
+        "source": "00_ssl_pretrain/pretrain-forpt/model/epoch_30.pth",
+        "sha256": "dcf1ee886639f4b9b75ed40ccd3f169c106f2c4fe0be7cc6599bb9530e359bf4",
+        "sample": "forest",
+        "outputs": {
+          "features": [1152, 1008],
+          "grid": [1152, 3],
+          "inverse": [1154]
+        }
+      },
+      "backbone-teacher": {
+        "source": "00_ssl_pretrain/pretrain-forpt/model/epoch_30.pth",
+        "sha256": "fb52f6844a5caa96c3b0c3abb61d98c07121ce2e7bdf908a470905c2c7783db4",
+        "sample": "forest",
+        "outputs": {
+          "features": [1152, 900],
+          "grid": [1152, 3],
+          "inverse": [1154]
+        }
+      },
+      "instance": {
+        "source": "02_forinstancev2_ins/insseg-forpt-ft-p100/model/model_last.pth",
+        "sha256": "fdc301dfaaadeff9e18f731b7ebd84c04005ed62506f8c842b4331f4d41eb2f3",
+        "sample": "forest",
+        "outputs": {
+          "semantic": [1154],
+          "tree_id": [1154],
+          "confidence": [1154]
+        }
+      },
+      "instance-dec": {
+        "source": "02_forinstancev2_ins/insseg-forpt-dec-p100/model/model_last.pth",
+        "sha256": "9be37a30be11f44808e8059283988e74cfb2002c7b00775bec541f3918ec0773",
+        "sample": "forest",
+        "outputs": {
+          "semantic": [1154],
+          "tree_id": [1154],
+          "confidence": [1154]
+        }
+      },
+      "instance-head": {
+        "source": "02_forinstancev2_ins/insseg-forpt-head-p100/model/model_last.pth",
+        "sha256": "46844112da2b5b1f07eeabff120bb9b4875903611ef04f6125fcd01d4d4de3cb",
+        "sample": "forest",
+        "outputs": {
+          "semantic": [1154],
+          "tree_id": [1154],
+          "confidence": [1154]
+        }
+      },
+      "instance-scratch": {
+        "source": "02_forinstancev2_ins/insseg-litepts-scratch-p100/model/model_last.pth",
+        "sha256": "4716329d4835517b4a2ba2d22ce05d84dcb8db7c6a6bb557cf5befaa06ef6adb",
+        "sample": "forest",
+        "outputs": {
+          "semantic": [1154],
+          "tree_id": [1154],
+          "confidence": [1154]
+        }
+      },
+      "prototypes": {
+        "source": "00_ssl_pretrain/pretrain-forpt/model/epoch_30.pth",
+        "sha256": "0bf119ac232f0b72bbe3acc51ac5c14410ff2e8f3a30fc7916602c43cd849241",
+        "sample": "forest",
+        "outputs": {
+          "masked_scores": [1142, 3376],
+          "unmasked_scores": [1142, 3376],
+          "grid": [1142, 3],
+          "inverse": [1154]
+        }
+      },
+      "prototypes-teacher": {
+        "source": "00_ssl_pretrain/pretrain-forpt/model/epoch_30.pth",
+        "sha256": "6f5c158828245a9e97dc560b858fce42455d5c0d7cd4f8a754efdbbb2962b7be",
+        "sample": "forest",
+        "outputs": {
+          "masked_scores": [1142, 3376],
+          "unmasked_scores": [1142, 3376],
+          "grid": [1142, 3],
+          "inverse": [1154]
+        }
+      },
+      "semantic": {
+        "source": "01_forinstancev2_sem/semseg-forpt-ft-p100/model/model_best.pth",
+        "sha256": "5cd8efef7a94af1eed49b299cc1f454d7368e9587b2374035ff8d855bc7fcc2b",
+        "sample": "forest",
+        "outputs": {
+          "logits": [1154, 3]
+        }
+      },
+      "semantic-dec": {
+        "source": "01_forinstancev2_sem/semseg-forpt-dec-p100/model/model_best.pth",
+        "sha256": "b1c4c28d82a32e683d0f4eeaa4090cb6060fca8ae4b1e0dcce3d44324dc74c55",
+        "sample": "forest",
+        "outputs": {
+          "logits": [1154, 3]
+        }
+      },
+      "semantic-lin": {
+        "source": "01_forinstancev2_sem/semseg-forpt-lin-p100/model/model_best.pth",
+        "sha256": "ae47347ed589489762288b9adda3a730824fc54613d079f4edb830412b8faa9d",
+        "sample": "forest",
+        "outputs": {
+          "logits": [1154, 3]
+        }
+      },
+      "semantic-scratch": {
+        "source": "01_forinstancev2_sem/semseg-litepts-scratch-p100/model/model_best.pth",
+        "sha256": "fc6789a890457f96e78113164a8de4adcaffa93531297f83c099136182a3288e",
+        "sample": "forest",
+        "outputs": {
+          "logits": [1154, 3]
+        }
+      },
+      "species": {
+        "source": "03_forspecies20k/cls-forpt-ft-allpts/model/model_last.pth",
+        "sha256": "cfa5b10db9689a7a55e0cfa00490138aa150af5a6bb158696a3b8562788923a9",
+        "sample": "species",
+        "outputs": {
+          "logits": [33]
+        }
+      },
+      "species-lin": {
+        "source": "03_forspecies20k/cls-forpt-lin-allpts/model/model_last.pth",
+        "sha256": "91b52777291fbb588daacd827a517704492f31f5da286b8bbbc7746cf68ff28b",
+        "sample": "species",
+        "outputs": {
+          "logits": [33]
+        }
+      },
+      "species-scratch": {
+        "source": "03_forspecies20k/cls-litepts-scratch-allpts/model/model_last.pth",
+        "sha256": "1be1e4b99e57cdf30be1eaaba15216d92354ef57e52dcc0261762e7f00033999",
+        "sample": "species",
+        "outputs": {
+          "logits": [33]
+        }
+      }
+    }
   }
 }
