@@ -1,0 +1,108 @@
+//! A scalar input can select a branch before dispatch. Ordinary sessions
+//! keep their original executable, with no switch on the hot path.
+use super::*;
+
+pub(crate) struct Branches<T> {
+    pub primary: T,
+    pub other: Result<T>,
+    condition: import::Condition,
+    taken: bool,
+}
+
+impl<T> Branches<T> {
+    pub(super) fn new(
+        condition: import::Condition,
+        first: Result<T>,
+        second: Result<T>,
+    ) -> Result<Self> {
+        // A concrete input shape can be legal on just one path, e.g.
+        // an empty cache. Report the other error only if that path runs.
+        let (primary, other, taken) = match (first, second) {
+            (Ok(first), other) => (first, other, false),
+            (Err(error), Ok(second)) => (second, Err(error), true),
+            (Err(a), Err(b)) => anyhow::bail!("If branches failed: else {a:#}, then {b:#}"),
+        };
+        Ok(Self {
+            primary,
+            other,
+            condition,
+            taken,
+        })
+    }
+
+    pub(crate) fn select(&mut self, data: &[f32]) -> Result<&mut T> {
+        if self.condition.test(data) == self.taken {
+            Ok(&mut self.primary)
+        } else {
+            self.other
+                .as_mut()
+                .map_err(|e| anyhow::anyhow!("selected If branch: {e:#}"))
+        }
+    }
+}
+
+// Use zero for dimensions that vary by branch, as for dynamic graphs.
+// The returned tensors always have the exact dimensions for that run.
+pub(crate) fn merge_shapes(outputs: &mut [Outlet], other: &[Outlet]) -> Result<()> {
+    ensure!(outputs.len() == other.len(), "If output count differs");
+    for (a, b) in outputs.iter_mut().zip(other) {
+        ensure!(
+            a.name() == b.name()
+                && a.element_type() == b.element_type()
+                && a.shape().len() == b.shape().len(),
+            "incompatible If outputs"
+        );
+        if a.shape() != b.shape() {
+            let shape = a
+                .shape()
+                .iter()
+                .zip(b.shape())
+                .map(|(&x, &y)| if x == y { x } else { 0 })
+                .collect();
+            *a = Outlet::typed(a.name.clone(), shape, a.element_type());
+        }
+    }
+    Ok(())
+}
+
+impl Session {
+    pub(super) fn switch(mut branches: Branches<Self>) -> Result<Self> {
+        let first = &mut branches.primary;
+        let mut inputs = std::mem::take(&mut first.inputs);
+        first.inputs.checks = std::mem::take(&mut inputs.checks);
+        let mut outputs = first.outputs.clone();
+        let execution_batch = first.execution_batch;
+        if let Ok(other) = &mut branches.other {
+            merge_shapes(&mut outputs, &other.outputs)?;
+            other.inputs.packed = Vec::new();
+        }
+        Ok(Self {
+            inputs,
+            outputs,
+            execution_batch,
+            exec: Box::new(branches),
+            values: Vec::new(),
+            metadata: ModelMetadata::default(),
+        })
+    }
+}
+
+impl Executable for Branches<Session> {
+    fn device_name(&self) -> &str {
+        self.primary.device_name()
+    }
+    fn run(&mut self, input: &[f32], outputs: &mut [Tensor]) -> Result<()> {
+        let selected = self.select(input)?;
+        for check in &selected.inputs.checks {
+            check.validate(input)?;
+        }
+        selected.exec.run(input, outputs)
+    }
+    fn run_borrowed<'a>(&'a mut self, input: &[f32], _: &'a mut [Tensor]) -> Result<&'a [Tensor]> {
+        let selected = self.select(input)?;
+        for check in &selected.inputs.checks {
+            check.validate(input)?;
+        }
+        selected.exec.run_borrowed(input, &mut selected.values)
+    }
+}

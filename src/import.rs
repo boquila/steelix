@@ -6,6 +6,8 @@ use anyhow::{Context, bail, ensure};
 use prost::{Message, bytes::Buf};
 use std::collections::{HashMap, HashSet};
 
+mod branch;
+pub(crate) use branch::{Condition, PathChoice};
 mod external;
 pub(crate) use external::Weights;
 mod fold;
@@ -251,7 +253,14 @@ pub fn load_batch(
         inputs,
         outputs,
         ..
-    } = load_from(Model::decode(bytes)?, shape, batch, None, &HashMap::new())?;
+    } = load_from(
+        Model::decode(bytes)?,
+        shape,
+        batch,
+        None,
+        &HashMap::new(),
+        &mut PathChoice::default(),
+    )?;
     Ok((plan, inputs, outputs))
 }
 
@@ -269,6 +278,7 @@ pub(crate) fn load_from(
     batch: Option<usize>,
     weights: Weights<'_>,
     named: &HashMap<String, Dims>,
+    choice: &mut PathChoice,
 ) -> Result<Loaded> {
     let opset = m
         .opsets
@@ -392,7 +402,7 @@ pub(crate) fn load_from(
         );
         ensure!(
             n.output.first().is_some_and(|s| !s.is_empty())
-                && (matches!(n.op.as_str(), "Split" | "TopK")
+                && (matches!(n.op.as_str(), "Split" | "TopK" | "If")
                     || n.output[1..].iter().all(String::is_empty)),
             "unsupported outputs for {}",
             n.op
@@ -542,8 +552,18 @@ pub(crate) fn load_from(
         } else {
             None
         };
-        b.evaluate(n, fused)
-            .with_context(|| format!("{} {}", n.op, n.name))?;
+        if n.op == "If" && b.plan.slots[b.get(n.arg(0)?)?.id].initial.is_none() {
+            let condition = b.input_condition(n, &inputs)?;
+            ensure!(
+                choice.condition.is_none_or(|old| old == condition),
+                "multiple independent If conditions"
+            );
+            choice.condition = Some(condition);
+            b.branch(n, choice.taken)?;
+        } else {
+            b.evaluate(n, fused)
+                .with_context(|| format!("{} {}", n.op, n.name))?;
+        }
     }
     let mut outputs = vec![];
     for out in g.outputs {

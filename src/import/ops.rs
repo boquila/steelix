@@ -110,30 +110,7 @@ impl Builder {
             _ => first,
         };
         match n.op.as_str() {
-            "If" => {
-                let branch = if self.scalar(n, 0)? != 0. {
-                    "then_branch"
-                } else {
-                    "else_branch"
-                };
-                let g = n
-                    .attr(branch)
-                    .and_then(|a| a.g.as_ref())
-                    .context("missing branch")?;
-                for sub in &g.nodes {
-                    self.evaluate(sub, None)?;
-                }
-                let key = &g.outputs.first().context("missing branch result")?.name;
-                self.values.insert(name.clone(), self.get(key)?);
-                if self.bytes.contains(key) {
-                    self.bytes.insert(name.clone());
-                    self.integral.insert(name.clone());
-                }
-                if let Some(v) = self.ints.get(key) {
-                    self.ints.insert(name.clone(), v.clone());
-                }
-                return Ok(());
-            }
+            "If" => return self.branch(n, self.scalar(n, 0)? != 0.),
             "SplitToSequence" => {
                 let mut split = n.clone();
                 split.op = "Split".into();

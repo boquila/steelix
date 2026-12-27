@@ -9,6 +9,8 @@ use crate::{
 use anyhow::ensure;
 use prost::Message;
 pub(crate) mod batch;
+mod branch;
+pub(crate) use branch::Branches;
 mod blocks;
 mod inspect;
 mod padded;
@@ -138,11 +140,11 @@ impl SessionBuilder {
             |graph, repeats| {
                 let single = self.build(graph)?;
                 if repeats == 1 {
-                    return Ok(single);
+                    return Ok(Self::typed(single));
                 }
                 let inputs = expand(&single.inputs.outlets, repeats)?;
                 let outputs = expand(&single.outputs, repeats)?;
-                Ok(Session {
+                Ok(Self::typed(Session {
                     inputs: Inputs {
                         outlets: inputs,
                         ..Default::default()
@@ -152,10 +154,14 @@ impl SessionBuilder {
                     execution_batch: 1,
                     metadata: ModelMetadata::default(),
                     exec: Box::new(Independent(single)),
-                })
+                }))
             },
+            Session::switch,
         )?;
         session.metadata = metadata;
+        Ok(session)
+    }
+    fn typed(mut session: Session) -> Session {
         let mut slots = Vec::new();
         for (i, outlet) in session.outputs.iter().enumerate() {
             if outlet.element_type() != ElementType::Float32 {
@@ -169,7 +175,7 @@ impl SessionBuilder {
                 slots,
             });
         }
-        Ok(session)
+        session
     }
     // Compile the requested batch, then try independent samples if the
     // export fixes an intermediate shape at one. Only the device build varies.
@@ -178,12 +184,20 @@ impl SessionBuilder {
         mut read: impl FnMut() -> Result<Model>,
         weights: import::Weights<'_>,
         build: impl Fn(import::Loaded, usize) -> Result<T>,
+        switch: impl FnOnce(Branches<T>) -> Result<T>,
     ) -> Result<(T, ModelMetadata)> {
         let mut metadata = ModelMetadata::default();
-        let mut load = |batch| {
+        let mut load = |batch, choice: &mut import::PathChoice| {
             let mut model = read()?;
             metadata.0 = std::mem::take(&mut model.properties);
-            let graph = import::load_from(model, self.shape.clone(), batch, weights, &self.shapes)?;
+            let graph = import::load_from(
+                model,
+                self.shape.clone(),
+                batch,
+                weights,
+                &self.shapes,
+                choice,
+            )?;
             if let Some(b) = batch {
                 ensure!(
                     graph.outputs.iter().all(|o| o.shape().first() == Some(&b)),
@@ -193,10 +207,17 @@ impl SessionBuilder {
             Ok(graph)
         };
         let batch = self.batch.unwrap_or(1);
-        let session = match load(self.batch).and_then(|g| build(g, 1)) {
+        let mut choice = import::PathChoice::default();
+        let first = load(self.batch, &mut choice).and_then(|g| build(g, 1));
+        if let Some(condition) = choice.condition {
+            choice.taken = true;
+            let second = load(self.batch, &mut choice).and_then(|g| build(g, 1));
+            return Ok((switch(Branches::new(condition, first, second)?)?, metadata));
+        }
+        let session = match first {
             Ok(session) => session,
             Err(error) if batch > 1 && self.shapes.len() <= 1 => {
-                let Ok(mut graph) = load(Some(1)) else {
+                let Ok(mut graph) = load(Some(1), &mut choice) else {
                     return Err(error);
                 };
                 if graph.inputs.len() != 1 || graph.inputs[0].element_type() != ElementType::Float32
@@ -210,7 +231,7 @@ impl SessionBuilder {
                         return Ok((session, metadata));
                     }
                     // This device may only have room for one sample.
-                    graph = load(Some(1))?;
+                    graph = load(Some(1), &mut choice)?;
                 }
                 build(graph, batch)?
             }
