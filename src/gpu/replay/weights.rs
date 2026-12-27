@@ -7,12 +7,12 @@ const STAGING_BYTES: usize = 8 << 20;
 const PAGE: usize = STAGING_BYTES / 2;
 
 // Allocate both pages before taking constants so queue writes remain a fallback.
-fn page(device: &w::Device, mapped: bool) -> Option<w::Buffer> {
+fn page(device: &w::Device, mapped: bool, bytes: usize) -> Option<w::Buffer> {
     let oom = device.push_error_scope(w::ErrorFilter::OutOfMemory);
     let validation = device.push_error_scope(w::ErrorFilter::Validation);
     let buffer = device.create_buffer(&w::BufferDescriptor {
         label: None,
-        size: PAGE as u64,
+        size: bytes as u64,
         usage: w::BufferUsages::MAP_WRITE | w::BufferUsages::COPY_SRC,
         mapped_at_creation: mapped,
     });
@@ -64,9 +64,16 @@ pub(super) fn upload(
         .filter(|(_, (_, region))| region.range > 0)
         .filter_map(|(id, (slot, region))| slot.initial.take().map(|data| (id, data, region)));
     let mut scratch = Vec::new();
+    // Keep two upload pages within half the weight size. For small
+    // uploads both pages then fit in one 4 MiB Vulkan allocation.
+    let bytes = if total < (4 * PAGE) as u64 {
+        PAGE / 2
+    } else {
+        PAGE
+    };
     if total > STAGING_BYTES as u64
-        && let Some(mut staging) = page(device, true)
-        && let Some(mut spare) = page(device, false)
+        && let Some(mut staging) = page(device, true, bytes)
+        && let Some(mut spare) = page(device, false, bytes)
     {
         let (tx, rx) = sync_channel(1);
         let mut view = staging.get_mapped_range_mut(..)?;
@@ -76,7 +83,7 @@ pub(super) fn upload(
             let mut input = upload_bytes(&data, filters.get(&id), region.range, &mut scratch)?;
             let mut offset = region.offset;
             while !input.is_empty() {
-                if used == PAGE {
+                if used == bytes {
                     drop(view);
                     staging.unmap();
                     // Wait for the previous copy before reusing its page.
@@ -94,7 +101,7 @@ pub(super) fn upload(
                 }
                 // Tensor sizes, offsets and page boundaries are four-byte
                 // aligned. A constant can cross any number of pages.
-                let count = input.len().min(PAGE - used);
+                let count = input.len().min(bytes - used);
                 view.slice(used..used + count)
                     .copy_from_slice(&input[..count]);
                 encoder.copy_buffer_to_buffer(&staging, used as u64, storage, offset, count as u64);
