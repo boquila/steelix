@@ -9,6 +9,20 @@ pub(super) struct Kernel {
     pub(super) rotary: Option<rotary::Rotation>,
 }
 
+pub(super) fn transposed(w: &Value, rows: usize, cols: usize) -> Result<Vec<f32>> {
+    let src = w.floats()?;
+    let mut dst = vec![0f32; src.len()];
+    let matrix = (rows * cols).max(1);
+    for (a, b) in src.chunks_exact(matrix).zip(dst.chunks_exact_mut(matrix)) {
+        for j in 0..rows {
+            for i in 0..cols {
+                b[i * rows + j] = a[j * cols + i];
+            }
+        }
+    }
+    Ok(dst)
+}
+
 pub(super) fn prepare(n: &Node, ids: &mut [usize], slots: &mut Slots) -> Result<()> {
     if matches!(n.op.as_str(), "Gemm" | "MatMul") {
         ensure!(
@@ -33,13 +47,7 @@ pub(super) fn prepare(n: &Node, ids: &mut [usize], slots: &mut Slots) -> Result<
                 let [cols, rows] = w.shape[..] else {
                     bail!("expected weight matrix")
                 };
-                let src = w.floats()?;
-                let mut dst = vec![0f32; src.len()];
-                for j in 0..cols {
-                    for i in 0..rows {
-                        dst[i * cols + j] = src[j * rows + i];
-                    }
-                }
+                let dst = transposed(w, cols, rows)?;
                 ids[1] = slots.add(Some(Value::new(vec![rows, cols], dst)));
             }
         }

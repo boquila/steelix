@@ -494,6 +494,7 @@ pub(super) fn eval(
             output(scratch, v.shape.clone(), a.iter().map(|f| f.floor()))
         }
         "MatMul" | "Gemm" => kernel.run(n, x, scratch)?,
+        "LSTM" => return lstm::run(n, x, scratch),
         "LayerNormalization" | "BatchNormalization" | "Relu" | "LeakyRelu" | "Softmax" | "Cos"
         | "Sin" | "Erf" | "Sigmoid" | "Neg" | "Floor" | "Tanh" | "Sqrt" | "Exp" | "Atan"
         | "Round" => mapped(n, x, scratch)?,

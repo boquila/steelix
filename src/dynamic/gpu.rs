@@ -21,13 +21,17 @@ const OPS: &[&str] = &[
     "Not", "Or", "Pad", "Pow", "Range", "Relu",
     "Reshape", "Shape", "Sigmoid", "Sin", "Slice", "Split",
     "Squeeze", "Sub", "Tile", "Transpose", "Trilu", "Unsqueeze",
-    "Where", "Loop", "Atan", "Exp", "Round", "Sqrt", "Tanh",
+    "Where", "Loop", "Atan", "Exp", "Round", "Sqrt", "Tanh", "LSTM",
 ];
 
 fn attributes(node: &Node) -> Result<[u32; 19]> {
     let get = |key: &str, default| attr(node, key, default) as u32;
     let mut a = [0; 19];
     let op = node.op.as_str();
+    if op == "LSTM" {
+        a[0] = lstm::direction(node)?;
+        return Ok(a);
+    }
     ensure!(
         get("training_mode", 0) == 0 && get("stash_type", 1) == 1,
         "unsupported {op} attributes"
@@ -114,6 +118,7 @@ fn encode(code: &mut Vec<u32>, step: &Step, previous: u32) -> Result<Command> {
         match op {
             "TopK" => m == 2,
             "Unique" => m <= 4,
+            "LSTM" => m <= 3,
             "Loop" | "Split" => true,
             _ => m == 1,
         },
@@ -130,6 +135,7 @@ fn encode(code: &mut Vec<u32>, step: &Step, previous: u32) -> Result<Command> {
     }
     let (kernel, stages) = match op {
         "Gemm" | "MatMul" => ("tiled", 0..1),
+        "LSTM" => ("recur", 0..1),
         "Softmax" | "LayerNormalization" => ("normalize", 0..1),
         "Unique" => ("sort_index", 0..17),
         "NonZero" => ("sort_index", 13..17),
@@ -145,7 +151,13 @@ fn encode(code: &mut Vec<u32>, step: &Step, previous: u32) -> Result<Command> {
                 ensure!(
                     !matches!(
                         s.node.op.as_str(),
-                        "Loop" | "LayerNormalization" | "Softmax" | "TopK" | "Unique" | "NonZero"
+                        "Loop"
+                            | "LSTM"
+                            | "LayerNormalization"
+                            | "Softmax"
+                            | "TopK"
+                            | "Unique"
+                            | "NonZero"
                     ),
                     "unsupported WGPU loop operation {}",
                     s.node.op
@@ -194,6 +206,7 @@ fn shader() -> String {
         include_str!("gpu/common.wgsl"),
         include_str!("gpu/ops.wgsl"),
         include_str!("gpu/math.wgsl"),
+        include_str!("gpu/lstm.wgsl"),
         include_str!("gpu/index.wgsl"),
         include_str!("gpu/run.wgsl"),
     ] {

@@ -2,6 +2,7 @@ fn prepare_op(op: u32) {
     state.tasks = 0u;
     if op <= OP_TopK { prepare_index(op); }
     else if op <= OP_Softmax { prepare_math(op); }
+    else if op == OP_LSTM { prepare_lstm(); }
     else { prepare_ops(op); }
 }
 

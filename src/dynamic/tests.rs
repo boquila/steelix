@@ -447,6 +447,87 @@ fn scatter_rows_and_reflect_on_wgpu() -> Result<()> {
     check_scatter_rows(open_gpu)
 }
 
+fn check_bidirectional(open: impl Fn(&[u8]) -> Result<Session>) -> Result<()> {
+    let data = |len| {
+        (0..len)
+            .map(|i| (i % 11) as f32 * 0.1 - 0.5)
+            .collect::<Vec<_>>()
+    };
+    let mut op = node(
+        "LSTM",
+        &["x", "w", "r", "b", "lengths", "state", "state"],
+        &["y", "h", "c"],
+    );
+    op.attrs = vec![
+        Attr {
+            name: "hidden_size".into(),
+            i: 2,
+            ..Default::default()
+        },
+        Attr {
+            name: "direction".into(),
+            s: b"bidirectional".to_vec(),
+            ..Default::default()
+        },
+    ];
+    let bytes = model(Graph {
+        inputs: vec![value("x", 1, &[3, 2, 1])],
+        initializers: vec![
+            real("w", &[2, 8, 1], data(16)),
+            real("r", &[2, 8, 2], data(32)),
+            real("b", &[2, 16], data(32)),
+            real("state", &[2, 2, 2], data(8)),
+            Tensor {
+                name: "lengths".into(),
+                dtype: 6,
+                dims: vec![2],
+                int32_data: vec![3, 2],
+                ..Default::default()
+            }
+            .into(),
+        ],
+        nodes: vec![op],
+        outputs: vec![
+            value("y", 1, &[3, 2, 2, 2]),
+            value("h", 1, &[2, 2, 2]),
+            value("c", 1, &[2, 2, 2]),
+        ],
+    });
+    let mut session = open(&bytes)?;
+    let y = session.infer(&data(6))?;
+    // ONNX Runtime CPU, with one shorter row in both directions.
+    let expected = [
+        (16, -0.03965826, -0.07115342),
+        (17, 0.0140924, 0.04206868),
+        (10, -0.04414305, -0.07817557),
+        (11, 0.00883888, 0.02605793),
+        (4, -0.06532633, -0.1445466),
+        (5, 0.00583537, 0.00907938),
+        (6, -0.01348222, -0.02753798),
+        (7, 0.10605924, 0.17537366),
+    ];
+    for (i, (at, hidden, cell)) in expected.into_iter().enumerate() {
+        assert!((y[1].as_slice()[i] - hidden).abs() < 1e-6);
+        assert!((y[2].as_slice()[i] - cell).abs() < 1e-6);
+        assert_eq!(y[0].as_slice()[at], y[1].as_slice()[i]);
+    }
+    assert_eq!(&y[0].as_slice()[18..20], &[0.; 2]);
+    assert_eq!(&y[0].as_slice()[22..24], &[0.; 2]);
+    Ok(())
+}
+
+#[test]
+fn bidirectional_lstm() -> Result<()> {
+    check_bidirectional(Session::from_memory)
+}
+
+#[cfg(all(feature = "wgpu", not(target_family = "wasm")))]
+#[test]
+#[ignore = "requires a WGPU adapter"]
+fn bidirectional_lstm_on_wgpu() -> Result<()> {
+    check_bidirectional(open_gpu)
+}
+
 #[cfg(all(feature = "wgpu", not(target_family = "wasm")))]
 fn open_gpu(bytes: &[u8]) -> Result<Session> {
     Session::builder()

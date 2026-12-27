@@ -5,6 +5,7 @@ mod gather;
 #[cfg(all(feature = "wgpu", not(target_family = "wasm")))]
 pub(crate) mod gpu;
 mod index;
+mod lstm;
 mod math;
 mod ops;
 mod reduce;
@@ -31,7 +32,7 @@ pub(crate) fn required(model: &Model) -> bool {
         g.nodes.iter().any(|n| {
             matches!(
                 n.op.as_str(),
-                "Unique" | "NonZero" | "ScatterElements" | "Loop"
+                "Unique" | "NonZero" | "ScatterElements" | "Loop" | "LSTM"
             )
         })
     })
@@ -199,6 +200,17 @@ struct Step {
 }
 
 impl Step {
+    fn new(node: Node, inputs: Vec<usize>, outputs: Vec<usize>, body: Option<Program>) -> Self {
+        Self {
+            node,
+            inputs,
+            outputs,
+            body,
+            release: vec![],
+            kernel: math::Kernel::default(),
+        }
+    }
+
     // A nested loop reads its captures at the enclosing Loop step. Track
     // these edges for fusion and storage reuse without changing Loop arity.
     fn reads(&self) -> impl Iterator<Item = &usize> {
@@ -312,6 +324,9 @@ impl Slots {
             } else {
                 None
             };
+            if node.op == "LSTM" {
+                steps.push(lstm::prepare(&node, &mut ids, self)?);
+            }
             math::prepare(&node, &mut ids, self)?;
 
             let outputs = node
@@ -326,14 +341,7 @@ impl Slots {
                     id
                 })
                 .collect();
-            steps.push(Step {
-                node,
-                inputs: ids,
-                outputs,
-                body,
-                release: vec![],
-                kernel: math::Kernel::default(),
-            });
+            steps.push(Step::new(node, ids, outputs, body));
         }
         let outputs = graph
             .outputs
@@ -592,12 +600,14 @@ pub(crate) fn input_words(port: &Outlet) -> usize {
     port.shape().iter().product::<usize>() * if port.is_i64() { 2 } else { 1 }
 }
 
+type Compiled = (Vec<Outlet>, Vec<Outlet>, Box<dyn Executable>);
+
 pub(crate) fn compile(
     model: Model,
     shape: Option<Vec<usize>>,
     shapes: &HashMap<String, Vec<usize>>,
     device: DynamicDevice,
-) -> Result<(Vec<Outlet>, Vec<Outlet>, Box<dyn Executable>)> {
+) -> Result<Compiled> {
     ensure!(
         model
             .opsets
