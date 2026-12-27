@@ -67,7 +67,7 @@ impl Dispatches {
 #[ignore = "requires a Vulkan WGPU adapter"]
 fn scan_dispatches_both_grid_orders_and_updates_on_replay() -> crate::Result<()> {
     use crate::{
-        backend::{Slot, Step},
+        backend::{Executable, Slot, Step},
         gpu::Wgpu,
     };
     let (adapter, device, queue) = Wgpu::open()?;
@@ -131,7 +131,7 @@ fn scan_dispatches_both_grid_orders_and_updates_on_replay() -> crate::Result<()>
         &queue,
         &info.name,
         &limits,
-        super::Staging::pair,
+        |d, i, o| super::Cache::default().pair(d, i, o),
     )?
     .unwrap();
     assert_eq!(p.slots[4].size, len + 6);

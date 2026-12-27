@@ -73,8 +73,24 @@ pub trait Executable: Send {
 
     /// Submit disjoint host slices as one logical input.
     #[doc(hidden)]
-    fn run_parts(&mut self, parts: &[&[f32]], outputs: &mut [Tensor]) -> Result<()> {
-        self.run(&parts.concat(), outputs)
+    fn run_into(&mut self, parts: &[&[f32]], dst: &mut Vec<f32>, len: usize) -> Result<()> {
+        dst.resize(len, 0.);
+        let mut output = Tensor {
+            shape: vec![len],
+            data: std::mem::take(dst),
+            typed: Default::default(),
+        };
+        let merged;
+        let input = match parts {
+            [one] => *one,
+            _ => {
+                merged = parts.concat();
+                &merged
+            }
+        };
+        self.run(input, std::slice::from_mut(&mut output))?;
+        *dst = output.data;
+        Ok(())
     }
 
     /// A backend owning host-readable results can opt out of session

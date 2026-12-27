@@ -11,6 +11,7 @@ pub(super) fn run(
     kt: &[f32],
     v: &[f32],
     out: &mut [f32],
+    scratch: &mut Scratch,
 ) -> Result<()> {
     ensure!(
         k > 0
@@ -25,6 +26,42 @@ pub(super) fn run(
     if out.is_empty() {
         return Ok(());
     }
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    let mut padded = if m >= 8 && (16..=1024).contains(&tokens) && (17..32).contains(&n) {
+        // Bound padding to 8 MiB even when the unpadded input barely fits.
+        if groups > 64 {
+            for start in (0..groups).step_by(64) {
+                let end = (start + 64).min(groups);
+                run(
+                    [end - start, m, k, tokens, n],
+                    scale,
+                    &q[start * m * k..end * m * k],
+                    &kt[start * k * tokens..end * k * tokens],
+                    &v[start * tokens * n..end * tokens * n],
+                    &mut out[start * m * n..end * m * n],
+                    scratch,
+                )?;
+            }
+            return Ok(());
+        }
+        scratch.buffer::<f32>(groups * tokens * 32)
+    } else {
+        Vec::new()
+    };
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    padded
+        .par_chunks_mut(32 * tokens)
+        .zip(v.par_chunks(n * tokens))
+        .for_each(|(panel, src)| {
+            for (to, from) in panel
+                .as_chunks_mut::<32>()
+                .0
+                .iter_mut()
+                .zip(src.chunks_exact(n))
+            {
+                to[..n].copy_from_slice(from);
+            }
+        });
     out.par_chunks_exact_mut(m * n)
         .enumerate()
         .for_each(|(g, dst)| {
@@ -33,22 +70,10 @@ pub(super) fn run(
             let vals = &v[g * tokens * n..][..tokens * n];
             #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
             if m >= 8 && (16..=1024).contains(&tokens) && (17..=32).contains(&n) {
-                // Complete the second 16-lane vector once per head. The product
-                // then uses the unmasked two-vector inner loop for every tile.
-                let mut padded;
                 let values = if n == 32 {
                     vals
                 } else {
-                    padded = vec![0.; tokens * 32];
-                    for (to, from) in padded
-                        .as_chunks_mut::<32>()
-                        .0
-                        .iter_mut()
-                        .zip(vals.chunks_exact(n))
-                    {
-                        to[..n].copy_from_slice(from);
-                    }
-                    &padded
+                    &padded[g * tokens * 32..][..tokens * 32]
                 };
                 // Share long heads among workers. Keep short final tiles on the
                 // same worker as their predecessor, so each has at least 8 rows.
@@ -103,6 +128,10 @@ pub(super) fn run(
                 );
             }
         });
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    scratch.recycle(padded);
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    let _ = scratch;
     Ok(())
 }
 
@@ -113,6 +142,7 @@ mod tests {
     fn rectangular_attention_matches_independent_rows() -> Result<()> {
         for [groups, m, k, tokens, n] in [
             [2, 9, 7, 23, 19],
+            [65, 8, 3, 16, 19],
             [3, 16, 18, 64, 18],
             [1, 128, 5, 32, 32],
             [2, 3, 4, 5, 7],
@@ -128,7 +158,15 @@ mod tests {
             let v = generate(groups * tokens * n);
             let mut out = vec![0.; groups * m * n];
             let scale = 0.37;
-            run([groups, m, k, tokens, n], scale, &q, &kt, &v, &mut out)?;
+            run(
+                [groups, m, k, tokens, n],
+                scale,
+                &q,
+                &kt,
+                &v,
+                &mut out,
+                &mut Scratch::default(),
+            )?;
             for g in 0..groups {
                 for i in 0..m {
                     let mut row = (0..tokens)
@@ -166,7 +204,8 @@ mod tests {
                 &[0.; 32],
                 &[0.; 128],
                 &[0.; 575],
-                &mut [0.; 144]
+                &mut [0.; 144],
+                &mut Scratch::default()
             )
             .is_err()
         );

@@ -308,12 +308,19 @@ impl Wgpu {
     #[cfg(not(target_family = "wasm"))]
     fn dynamic(context: DeviceContext) -> Result<DynamicDevice> {
         let info = context.0.get_info();
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
+        let staging = replay::Pool::default();
         Ok(DynamicDevice {
             threads: crate::cpu::Cpu::default().threads,
             accelerator: Some(crate::dynamic::Accelerator {
                 name: format!("{} ({:?}) + CPU", info.name, info.backend),
                 compile: Box::new(move |plan| {
-                    Self::imported(ImportedPlan(plan), || Ok(context.clone()))
+                    Self::compile_plan(
+                        ImportedPlan(plan),
+                        || Ok(context.clone()),
+                        #[cfg(any(target_os = "linux", target_os = "windows"))]
+                        Some(&staging),
+                    )
                 }),
             }),
         })
@@ -332,8 +339,21 @@ impl Wgpu {
     }
 
     fn imported(
+        plan: ImportedPlan,
+        open: impl FnOnce() -> Result<DeviceContext>,
+    ) -> Result<Compiled> {
+        Self::compile_plan(
+            plan,
+            open,
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
+            None,
+        )
+    }
+
+    fn compile_plan(
         mut plan: ImportedPlan,
         open: impl FnOnce() -> Result<DeviceContext>,
+        #[cfg(any(target_os = "linux", target_os = "windows"))] staging: Option<&replay::Pool>,
     ) -> Result<Compiled> {
         rotary::fuse(&mut plan.0);
         crate::backend::attention::fuse(&mut plan.0);
@@ -363,7 +383,7 @@ impl Wgpu {
             let steps = std::mem::take(&mut plan.0.steps);
             let commands = schedule.clone().lower(&steps, &mut plan.0.slots);
             if let Some(exec) =
-                replay::compile(&mut plan.0, &commands, &device, &queue, &info.name)?
+                replay::compile(&mut plan.0, &commands, &device, &queue, &info.name, staging)?
             {
                 return Ok(exec);
             }

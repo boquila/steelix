@@ -52,32 +52,7 @@ pub(super) fn prepare(n: &mut Node, ids: &mut [usize], slots: &mut Slots) -> Res
 }
 
 pub(super) fn column(v: &Value, n: usize) -> bool {
-    v.shape == [n] || v.shape == [1, n]
-}
-
-// Mapped Vulkan results can go straight into an empty work buffer.
-// Portable runners need a full-sized destination before dispatch.
-fn read_matrix(
-    runner: &mut dyn Executable,
-    input: &[f32],
-    shape: &[usize],
-    len: usize,
-    scratch: &mut Scratch,
-) -> Result<Vec<f32>> {
-    if runner.lends_outputs() {
-        let [result] = runner.run_borrowed(input, &mut [])? else {
-            bail!("expected a single projection output")
-        };
-        let values = result.as_slice();
-        ensure!(values.len() == len, "invalid projection output size");
-        let mut out = scratch.take(len);
-        out.extend_from_slice(values);
-        Ok(out)
-    } else {
-        let mut dst = Tensor::from_array((shape.to_vec(), scratch.buffer(len)))?;
-        runner.run(input, std::slice::from_mut(&mut dst))?;
-        Ok(dst.data)
-    }
+    v.shape.as_slice() == [n] || v.shape.as_slice() == [1, n]
 }
 
 impl Kernel {
@@ -93,7 +68,7 @@ impl Kernel {
         }
         if self.gather {
             if x[0].shape.len() == 2 && x[1].shape.len() == 2 {
-                return gather::run(x[0], x[1], x[2], x.get(3).copied());
+                return gather::product(x[0], x[1], x[2], x.get(3).copied(), scratch);
             }
             // Other ranks retain ordinary Gather and Flatten semantics.
             let spec = Node {
@@ -102,7 +77,7 @@ impl Kernel {
             };
             let mut rows = index::eval(&spec, &x[..2])?.remove(0);
             ensure!(!rows.shape.is_empty(), "expected rows");
-            rows.shape = vec![rows.shape[0], size(&rows.shape[1..])?];
+            rows.shape = smallvec![rows.shape[0], size(&rows.shape[1..])?];
             let mut args = vec![&rows];
             args.extend_from_slice(&x[2..]);
             return self.matmul(node, &args, device, scratch);
@@ -156,7 +131,8 @@ impl Kernel {
             );
             let mut shape = q.shape.clone();
             shape[rank - 1] = n;
-            let mut out = scratch.buffer(size(&shape)?);
+            let len = size(&shape)?;
+            let mut out = scratch.take::<f32>(len);
             #[cfg(all(feature = "wgpu", not(target_family = "wasm")))]
             if let Some(device) = device
                 && m == tokens
@@ -164,19 +140,19 @@ impl Kernel {
                 && k == n
                 && (16..=32).contains(&n)
                 && groups > 0
-                && out.len() * 3 < MAX_ELEMENTS
+                && len * 3 < MAX_ELEMENTS
             {
-                let mut dst = Tensor::from_array((shape.clone(), out))?;
                 gpu_attention::run(
                     device,
                     &mut self.attention_cache,
                     [groups, m, k, tokens, n],
                     scale,
                     [q.floats()?, kt.floats()?, v.floats()?],
-                    &mut dst,
+                    &mut out,
                 )?;
-                return Ok(Value::new(shape, dst.data));
+                return Ok(scratch.value(shape, out));
             }
+            out.resize(len, 0.);
             attention::run(
                 [groups, m, k, tokens, n],
                 scale,
@@ -184,8 +160,9 @@ impl Kernel {
                 kt.floats()?,
                 v.floats()?,
                 &mut out,
+                scratch,
             )?;
-            return Ok(Value::new(shape, out));
+            return Ok(scratch.value(shape, out));
         }
         self.matmul(node, x, device, scratch)
     }
@@ -208,7 +185,7 @@ impl Kernel {
             k == r && h == s && column(b, h) && column(c, n) && k > 0 && n > 0 && h > 0,
             "invalid projection weights"
         );
-        let shape = vec![m, n];
+        let shape = Shape::from_slice(&[m, n]);
         let len = size(&shape)?;
         if len == 0 {
             return Ok(Value::new(shape, Vec::<f32>::new()));
@@ -269,20 +246,21 @@ impl Kernel {
                 ],
                 input: 0,
                 outputs: vec![7],
-                input_shape: a.shape.clone(),
-                output_shapes: vec![shape.clone()],
+                input_shape: a.shape.to_vec(),
+                output_shapes: vec![shape.to_vec()],
             })?;
             self.cached = Some((m, runner));
         }
         let runner = &mut self.cached.as_mut().unwrap().1;
-        let mut result = read_matrix(&mut **runner, a.floats()?, &shape, len, scratch)?;
+        let mut result = scratch.take(len);
+        runner.run_into(&[a.floats()?], &mut result, len)?;
         let bias = c.floats()?;
         for row in result.chunks_exact_mut(n) {
             for (v, b) in row.iter_mut().zip(bias) {
                 *v += b;
             }
         }
-        Ok(Value::new(shape, result))
+        Ok(scratch.value(shape, result))
     }
     fn matmul(
         &mut self,
@@ -306,7 +284,7 @@ impl Kernel {
             a.shape,
             b.shape
         );
-        let mut shape = a.shape[..ar - 1].to_vec();
+        let mut shape = Shape::from_slice(&a.shape[..ar - 1]);
         if br > 1 {
             shape.push(n);
         }
@@ -354,13 +332,14 @@ impl Kernel {
                         }],
                         input: 0,
                         outputs: vec![2],
-                        input_shape: a.shape.clone(),
-                        output_shapes: vec![shape.clone()],
+                        input_shape: a.shape.to_vec(),
+                        output_shapes: vec![shape.to_vec()],
                     })?;
                     self.cached = Some((m, runner));
                 }
                 let runner = &mut self.cached.as_mut().unwrap().1;
-                out = read_matrix(&mut **runner, u, &shape, len, scratch)?;
+                out = scratch.take(len);
+                runner.run_into(&[u], &mut out, len)?;
             } else {
                 out = scratch.buffer(len);
                 crate::cpu::execute(&op, |i| if i == 0 { u } else { v }, &mut out);
@@ -379,7 +358,7 @@ impl Kernel {
                 }
             }
         }
-        Ok(Value::new(shape, out))
+        Ok(scratch.value(shape, out))
     }
 }
 

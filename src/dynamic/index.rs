@@ -5,16 +5,99 @@ use rayon::prelude::*;
 use std::cmp::Ordering;
 use std::mem::MaybeUninit;
 
+// A scatter into a fresh fill can write the final buffer directly. Keep
+// both shapes as inputs so changing extents are checked on every call.
+pub(super) fn fuse(steps: &mut Vec<Step>, uses: &HashMap<usize, usize>, slots: &Slots) {
+    let mut i = 2;
+    while i < steps.len() {
+        let expand = &steps[i - 1];
+        let scatter = &steps[i];
+        if scatter.node.op == "ScatterElements"
+            && let &[base, indices, updates] = scatter.inputs.as_slice()
+            && matches!(reduction(&scatter.node), b"min" | b"max")
+            && attr(&scatter.node, "axis", 0) == 0
+            && uses.get(&base) == Some(&1)
+            && uses.get(&indices) == Some(&1)
+            && expand.node.op == "Expand"
+            && expand.outputs == [indices]
+            && let &[column, target] = expand.inputs.as_slice()
+            && let Some(j) = steps[..i - 1].iter().rposition(|s| s.outputs == [base])
+            && steps[j].node.op == "ConstantOfShape"
+            && let &[shape, fill] = steps[j].inputs.as_slice()
+        {
+            steps[i].inputs = vec![fill, column, updates, shape, target];
+            steps.remove(i - 1);
+            steps.remove(j);
+            i -= 2;
+        }
+        i += 1;
+    }
+    fuse_rows(steps, uses, slots);
+}
+
+// Concat(left, Gather(right, ids)) can walk the source rows directly.
+// Only combine vector indices, which preserve the source rank.
+fn fuse_rows(steps: &mut Vec<Step>, uses: &HashMap<usize, usize>, slots: &Slots) {
+    let private = |id| uses.get(&id) == Some(&1);
+    let mut i = 0;
+    while i + 1 < steps.len() {
+        let g = &steps[i];
+        let c = &steps[i + 1];
+        if g.node.op == "Gather"
+            && attr(&g.node, "axis", 0) == 0
+            && let &[right, ids] = g.inputs.as_slice()
+            && c.node.op == "Concat"
+            && attr(&c.node, "axis", 0) == 1
+            && let &[left, gathered] = c.inputs.as_slice()
+            && g.outputs == [gathered]
+            && private(gathered)
+            && ((slots.constants[ids] && slots.values[ids].shape.len() == 1)
+                || steps[..i]
+                    .iter()
+                    .any(|s| s.node.op == "Unique" && s.outputs.get(2) == Some(&ids)))
+        {
+            let mut inputs = vec![left, ids];
+            if i > 0
+                && steps[i - 1].node.op == "GatherConcat"
+                && steps[i - 1].inputs.len() > steps[i - 1].node.input.len()
+                && steps[i - 1].outputs == [right]
+                && private(right)
+            {
+                i -= 1;
+                inputs.append(&mut steps.remove(i).inputs);
+            } else {
+                inputs.push(right);
+            }
+            steps.remove(i);
+            steps[i].inputs = inputs;
+            steps[i].node.op = "GatherConcat".into();
+            if let Some(mean) = steps.get(i + 1)
+                && mean.node.op == "ReduceMean"
+                && attr(&mean.node, "keepdims", 1) != 0
+                && let &[source, axes] = mean.inputs.as_slice()
+                && steps[i].outputs == [source]
+                && private(source)
+                && slots.constants[axes]
+                && slots.values[axes].ints().is_ok_and(|v| v == [0])
+            {
+                steps[i].outputs = steps.remove(i + 1).outputs;
+                steps[i].node.op = "GatherConcatMean".into();
+            }
+        }
+        i += 1;
+    }
+}
+
 fn optional<'a>(x: &[&'a Value], i: usize) -> Option<&'a Value> {
     x.get(i)
         .copied()
         .filter(|v| !matches!(v.data, Data::Missing))
 }
 
-pub(super) fn eval(node: &Node, x: &[&Value]) -> Result<Vec<Value>> {
+pub(super) fn eval(node: &Node, x: &[&Value]) -> Result<Results> {
     with_scratch(node, x, &mut Scratch::default())
 }
-pub(super) fn with_scratch(node: &Node, x: &[&Value], scratch: &mut Scratch) -> Result<Vec<Value>> {
+pub(super) fn with_scratch(node: &Node, x: &[&Value], scratch: &mut Scratch) -> Result<Results> {
     let v = x.first().context("missing input")?;
     let count = match node.op.as_str() {
         "Range" | "ScatterElements" | "Slice" => 3,
@@ -23,47 +106,127 @@ pub(super) fn with_scratch(node: &Node, x: &[&Value], scratch: &mut Scratch) -> 
     };
     ensure!(x.len() >= count, "missing inputs");
     if node.op == "Range" {
-        return range(x).map(|v| vec![v]);
+        return range(x, scratch).map(|v| smallvec![v]);
     }
     macro_rules! typed {
-        ($tag:ident, $src:expr, $add:expr, $mul:expr, $allocate:expr) => {
-            apply(
-                node,
-                x,
-                $src.as_slice(),
-                |v| match &v.data {
+        ($tag:ident, $ty:ty, $src:expr, $add:expr, $mul:expr, $div:expr) => {{
+            fn read(v: &Value) -> Result<&[$ty]> {
+                match &v.data {
                     Data::$tag(a) => Ok(a.as_slice()),
                     _ => bail!("incompatible tensor types"),
-                },
-                $add,
-                $mul,
-                $allocate,
-            )
-        };
+                }
+            }
+            if matches!(node.op.as_str(), "GatherConcat" | "GatherConcatMean")
+                && node.input.len() < x.len()
+            {
+                let value =
+                    gather_concat(x, node.op == "GatherConcatMean", read, $add, $div, scratch)?;
+                return Ok(smallvec![value]);
+            }
+            apply(node, x, $src.as_slice(), read, $add, $mul, scratch)
+        }};
     }
     match &v.data {
-        Data::I(a) => typed!(
-            I,
-            a,
-            i64::wrapping_add,
-            i64::wrapping_mul,
-            Vec::with_capacity
-        ),
-        Data::F(a) => typed!(F, a, |a, b| a + b, |a, b| a * b, |len| scratch.take(len)),
-        Data::D(a) => typed!(D, a, |a, b| a + b, |a, b| a * b, Vec::with_capacity),
+        Data::I(a) => typed!(I, i64, a, i64::wrapping_add, i64::wrapping_mul, |a, n| a
+            / n as i64),
+        Data::F(a) => typed!(F, f32, a, |a, b| a + b, |a, b| a * b, |a, n| a / n as f32),
+        Data::D(a) => typed!(D, f64, a, |a, b| a + b, |a, b| a * b, |a, n| a / n as f64),
         Data::B(a) => {
             ensure!(
-                node.op != "ScatterElements" || reduction(node) == b"none",
+                node.op != "GatherConcatMean"
+                    && (node.op != "ScatterElements" || reduction(node) == b"none"),
                 "invalid boolean reduction"
             );
-            typed!(B, a, |a, b| a || b, |a, b| a && b, Vec::with_capacity)
+            typed!(
+                B,
+                bool,
+                a,
+                |a, b| a || b,
+                |a, b| a && b,
+                |_, _| unreachable!()
+            )
         }
         Data::Missing => bail!("missing input"),
     }
 }
 
-fn range(x: &[&Value]) -> Result<Value> {
-    fn integer(a: i64, b: i64, step: i64) -> Result<Value> {
+// Inputs alternate data and row maps, outermost first. Validate even
+// unreferenced inner rows. The mean adds rows in the original order.
+fn gather_concat<'a, T: Element>(
+    x: &[&'a Value],
+    mean: bool,
+    read: impl Fn(&'a Value) -> Result<&'a [T]>,
+    add: impl Fn(T, T) -> T,
+    div: impl Fn(T, usize) -> T,
+    scratch: &mut Scratch,
+) -> Result<Value> {
+    let mut shape = x[0].shape.clone();
+    ensure!(
+        shape.len() >= 2 && x.len() % 2 == 1,
+        "invalid row concatenation"
+    );
+    let rows = shape[0];
+    shape[1] = 0;
+    let mut parts = SmallVec::<[_; 8]>::new();
+    for (i, &v) in x.iter().step_by(2).enumerate() {
+        let s = &v.shape;
+        ensure!(
+            s.len() == shape.len() && s[2..] == shape[2..],
+            "incompatible Concat"
+        );
+        shape[1] = shape[1].checked_add(s[1]).context("Concat overflow")?;
+        let map = if let Some(index) = x.get(i * 2 + 1) {
+            let next = x[i * 2 + 2]
+                .shape
+                .first()
+                .copied()
+                .context("missing row axis")?;
+            let ids = index.ints()?;
+            ensure!(ids.len() == s[0], "incompatible Gather rows");
+            for &id in ids {
+                axis(id, next)?;
+            }
+            Some((ids, next))
+        } else {
+            None
+        };
+        parts.push((read(v)?, size(&s[1..])?, map));
+    }
+    let len = size(&shape)?;
+    let mut out = if mean {
+        ensure!(rows > 0, "mean of empty axis");
+        shape[0] = 1;
+        scratch.buffer(len / rows)
+    } else {
+        scratch.take(len)
+    };
+    for mut row in 0..rows {
+        let mut start = 0;
+        for &(data, width, map) in &parts {
+            let values = &data[row * width..][..width];
+            if mean {
+                for (sum, &v) in out[start..start + width].iter_mut().zip(values) {
+                    *sum = add(*sum, v);
+                }
+                start += width;
+            } else {
+                out.extend_from_slice(values);
+            }
+            if let Some((ids, next)) = map {
+                row = axis(ids[row], next)?;
+            }
+        }
+    }
+    if mean {
+        for v in &mut out {
+            *v = div(*v, rows);
+        }
+    }
+    Ok(scratch.value(shape, out))
+}
+
+fn range(x: &[&Value], scratch: &mut Scratch) -> Result<Value> {
+    fn integer(a: i64, b: i64, step: i64, scratch: &mut Scratch) -> Result<Value> {
         ensure!(step != 0, "zero Range step");
         let delta = if step > 0 {
             b as i128 - a as i128
@@ -72,10 +235,9 @@ fn range(x: &[&Value]) -> Result<Value> {
         };
         let n = usize::try_from((delta.max(0) as u128).div_ceil(step.unsigned_abs() as u128))?;
         size(&[n])?;
-        let data = (0..n)
-            .map(|i| (a as i128 + step as i128 * i as i128) as i64)
-            .collect::<Vec<_>>();
-        Ok(Value::new(vec![n], data))
+        let mut data = scratch.take::<i64>(n);
+        data.extend((0..n).map(|i| (a as i128 + step as i128 * i as i128) as i64));
+        Ok(scratch.value(Shape::from_slice(&[n]), data))
     }
     macro_rules! floats {
         ($a:expr, $b:expr, $step:expr, $ty:ty) => {{
@@ -86,10 +248,9 @@ fn range(x: &[&Value]) -> Result<Value> {
             );
             let n = ((b - a) / step).ceil() as usize;
             size(&[n])?;
-            Ok(Value::new(
-                vec![n],
-                (0..n).map(|i| a + i as $ty * step).collect::<Vec<_>>(),
-            ))
+            let mut data = scratch.take::<$ty>(n);
+            data.extend((0..n).map(|i| a + i as $ty * step));
+            Ok(scratch.value(Shape::from_slice(&[n]), data))
         }};
     }
     ensure!(
@@ -97,11 +258,27 @@ fn range(x: &[&Value]) -> Result<Value> {
         "expected scalar range inputs"
     );
     match (&x[0].data, &x[1].data, &x[2].data) {
-        (Data::I(a), Data::I(b), Data::I(c)) => integer(a[0], b[0], c[0]),
+        (Data::I(a), Data::I(b), Data::I(c)) => integer(a[0], b[0], c[0], scratch),
         (Data::F(a), Data::F(b), Data::F(c)) => floats!(a, b, c, f32),
         (Data::D(a), Data::D(b), Data::D(c)) => floats!(a, b, c, f64),
         _ => bail!("incompatible Range inputs"),
     }
+}
+
+fn expand_shape(s: &[usize], dims: &[i64]) -> Result<Shape> {
+    let rank = s.len();
+    ensure!(dims.len() <= 8, "rank exceeds eight");
+    let mut target = Shape::from_elem(1, rank.max(dims.len()));
+    for (d, &n) in target.iter_mut().rev().zip(dims.iter().rev()) {
+        *d = usize::try_from(n)?;
+    }
+    for (d, &n) in target.iter_mut().rev().zip(s.iter().rev()) {
+        ensure!(*d == n || *d == 1 || n == 1, "invalid Expand shape");
+        if *d == 1 {
+            *d = n
+        }
+    }
+    Ok(target)
 }
 
 fn reduction(node: &Node) -> &[u8] {
@@ -119,62 +296,76 @@ fn compare<T: PartialOrd>(a: T, b: T) -> Ordering {
     })
 }
 
-// Sort values with their original offsets once. Choosing the first offset
-// explicitly keeps the inverse and first-index outputs stable across threads.
-fn unique<T: Copy + PartialOrd + Send + Sync>(node: &Node, src: &[T]) -> Result<Vec<Value>>
-where
-    Vec<T>: Into<Data>,
-{
-    ensure!(
-        (1..=4).contains(&node.output.len()),
-        "invalid Unique outputs"
-    );
+fn unique<T: Element + PartialOrd>(
+    node: &Node,
+    src: &[T],
+    scratch: &mut Scratch,
+) -> Result<Results> {
+    let outputs = node.output.len();
+    ensure!((1..=4).contains(&outputs), "invalid Unique outputs");
     let sorted = attr(node, "sorted", 1);
     ensure!(matches!(sorted, 0 | 1), "invalid Unique sorted attribute");
-    let mut pairs: Vec<_> = src.iter().copied().zip(0usize..).collect();
-    let cmp = |a: &(T, usize), b: &(T, usize)| compare(a.0, b.0);
-    if pairs.len() >= 65536 {
-        pairs.par_sort_unstable_by(cmp);
+    // Sort offsets so the source stays in place. Number equal values once.
+    let mut order = scratch.indices(src.len());
+    order.extend(0..src.len());
+    let cmp = |&a: &usize, &b: &usize| compare(src[a], src[b]);
+    if order.len() >= 65536 {
+        order.par_sort_unstable_by(cmp);
     } else {
-        pairs.sort_unstable_by(cmp);
+        order.sort_unstable_by(cmp);
     }
-    let mut values = Vec::new();
-    let mut first = Vec::new();
-    let mut counts = Vec::new();
-    let mut inverse = vec![0i64; src.len()];
-    for (v, i) in pairs {
-        if values.last() != Some(&v) {
-            values.push(v);
-            first.push(i as i64);
-            counts.push(0i64);
+    let mut inverse = scratch.buffer::<i64>(src.len());
+    let mut n = 0;
+    let mut prev = None;
+    for &i in &order {
+        if prev != Some(src[i]) {
+            prev = Some(src[i]);
+            n += 1;
         }
-        let k = values.len() - 1;
-        inverse[i] = k as i64;
-        first[k] = first[k].min(i as i64);
-        counts[k] += 1;
+        inverse[i] = (n - 1) as i64;
     }
-    let n = values.len();
     if sorted == 0 {
-        let mut order: Vec<_> = (0..n).collect();
-        order.sort_unstable_by_key(|&i| first[i]);
-        values = order.iter().map(|&i| values[i]).collect();
-        first = order.iter().map(|&i| first[i]).collect();
-        counts = order.iter().map(|&i| counts[i]).collect();
-        let mut positions = vec![0; n];
-        for (i, p) in order.into_iter().enumerate() {
-            positions[p] = i as i64
-        }
-        for v in &mut inverse {
-            *v = positions[*v as usize]
+        // Remap sorted groups to first-seen order using the same workspace.
+        order[..n].fill(usize::MAX);
+        let mut next = 0;
+        for id in &mut inverse {
+            let at = &mut order[*id as usize];
+            if *at == usize::MAX {
+                *at = next;
+                next += 1;
+            }
+            *id = *at as i64;
         }
     }
-    let mut out = vec![
-        Value::new(vec![n], values),
-        Value::new(vec![n], first),
-        Value::new(vec![src.len()], inverse),
-        Value::new(vec![n], counts),
-    ];
-    out.truncate(node.output.len());
+    scratch.recycle_indices(order);
+    let mut values = scratch.buffer::<T>(n);
+    let mut first = scratch.buffer::<i64>(if outputs >= 2 { n } else { 0 });
+    let mut counts = scratch.buffer::<i64>(if outputs == 4 { n } else { 0 });
+    // Traverse backwards to keep the first occurrence, including signed zero.
+    for (i, &id) in inverse.iter().enumerate().rev() {
+        let k = id as usize;
+        values[k] = src[i];
+        if outputs >= 2 {
+            first[k] = i as i64;
+        }
+        if outputs == 4 {
+            counts[k] += 1;
+        }
+    }
+    let dims = Shape::from_slice(&[n]);
+    let mut out = Results::new();
+    out.push(scratch.value(dims.clone(), values));
+    if outputs >= 2 {
+        out.push(scratch.value(dims.clone(), first));
+    }
+    if outputs >= 3 {
+        out.push(scratch.value(Shape::from_slice(&[src.len()]), inverse));
+    } else {
+        scratch.recycle(inverse);
+    }
+    if outputs == 4 {
+        out.push(scratch.value(dims, counts));
+    }
     Ok(out)
 }
 
@@ -245,18 +436,18 @@ fn transpose<T: Copy + Send + Sync>(
     out
 }
 
-fn slice_rows<T: Copy + Send + Sync>(
+fn slice_rows<T: Element>(
     src: &[T],
     pitch: usize,
     offset: usize,
     width: usize,
-    mut allocate: impl FnMut(usize) -> Vec<T>,
+    scratch: &mut Scratch,
 ) -> Vec<T> {
     if width == 0 || src.is_empty() {
         return Vec::new();
     }
     let len = src.len() / pitch * width;
-    let mut out = allocate(len);
+    let mut out = scratch.take(len);
     if len >= 65536 && width >= 8 {
         let dst = &mut out.spare_capacity_mut()[..len];
         dst.par_chunks_exact_mut(width)
@@ -276,43 +467,51 @@ fn slice_rows<T: Copy + Send + Sync>(
     out
 }
 
-fn apply<'a, T: Copy + Default + PartialOrd + Send + Sync + 'a>(
+fn apply<'a, T: Element + PartialOrd>(
     node: &Node,
     x: &[&'a Value],
     src: &[T],
     read: impl Fn(&'a Value) -> Result<&'a [T]>,
     add: fn(T, T) -> T,
     mul: fn(T, T) -> T,
-    mut allocate: impl FnMut(usize) -> Vec<T>,
-) -> Result<Vec<Value>>
-where
-    Vec<T>: Into<Data>,
-{
-    let s = &x[0].shape;
+    scratch: &mut Scratch,
+) -> Result<Results> {
+    let filled = node.op == "ScatterElements" && node.input.len() == 3 && x.len() == 5;
+    let base;
+    let s = if filled {
+        ensure!(
+            src.len() == 1 && matches!(x[0].data, Data::F(_) | Data::I(_)),
+            "invalid scatter fill"
+        );
+        base = dimensions(x[3].ints()?)?;
+        &base
+    } else {
+        &x[0].shape
+    };
     let rank = s.len();
     let mut shape = s.clone();
     let axis_of = |d| axis(attr(node, "axis", d), rank);
     let span = |a: usize| -> Result<_> { Ok((size(&s[..a])?, s[a], size(&s[a + 1..])?)) };
-    let mut out = Vec::<T>::new();
+    let mut out: Vec<T>;
     match node.op.as_str() {
         "Unique" => {
             ensure!(
                 !node.attrs.iter().any(|a| a.name == "axis") || (rank == 1 && axis_of(0)? == 0),
                 "expected flattened Unique"
             );
-            return unique(node, src);
+            return unique(node, src, scratch);
         }
         "Gather" => {
             let a = axis_of(0)?;
             let (outer, width, inner) = span(a)?;
             let idx = x[1].ints()?;
-            shape.splice(a..=a, x[1].shape.iter().copied());
+            shape.remove(a);
+            shape.insert_from_slice(a, &x[1].shape);
             let len = size(&shape)?;
-            out = allocate(len);
+            out = scratch.take(len);
             if len >= 1 << 20 && outer == 1 && inner >= 8 {
                 // Disjoint rows can be copied independently. Keep each job
                 // large enough to amortize the parallel dispatch.
-                out.reserve(len);
                 out.spare_capacity_mut()[..len]
                     .par_chunks_exact_mut(inner)
                     .enumerate()
@@ -325,7 +524,6 @@ where
                 // SAFETY: len is a multiple of inner and all rows succeeded.
                 unsafe { out.set_len(len) };
             } else if len > 0 {
-                out.reserve(len);
                 for block in 0..outer {
                     let row = &src[block * width * inner..];
                     for &index in idx {
@@ -343,7 +541,13 @@ where
             let scatter = node.op == "ScatterElements";
             let a = axis_of(0)?;
             let indices = x[1].ints()?;
-            let dims = &x[1].shape;
+            let dims = if filled {
+                let expanded = expand_shape(&x[1].shape, x[4].ints()?)?;
+                ensure!(x[2].shape == expanded, "incompatible expanded indices");
+                &x[2].shape
+            } else {
+                &x[1].shape
+            };
             ensure!(
                 dims.len() == rank && (0..rank).all(|i| i == a || dims[i] <= s[i]),
                 "incompatible index dimensions"
@@ -352,11 +556,17 @@ where
             let count = dims[a];
             let updates = if scatter {
                 ensure!(x[2].shape == *dims, "incompatible updates");
-                out = src.to_vec();
+                if filled {
+                    let len = size(s)?;
+                    out = scratch.take(len);
+                    out.resize(len, src[0]);
+                } else {
+                    out = scratch.copy(src);
+                }
                 read(x[2])?
             } else {
                 shape = dims.clone();
-                out.reserve(indices.len());
+                out = scratch.take(indices.len());
                 &[][..]
             };
             let mode = reduction(node);
@@ -368,16 +578,26 @@ where
                 b"max" => |a, b| if a > b { a } else { b },
                 _ => bail!("unsupported reduction"),
             };
-            // Expanded indices often select one complete row of updates.
-            // Verify that property per row before reducing contiguous lanes.
+            // A broadcast column selects a whole row without storing an
+            // integer for every channel. Other layouts use the general loop.
+            let broadcast = filled && x[1].shape != *dims;
+            let column = broadcast
+                && x[1].shape.len() == rank
+                && indices.len() == count
+                && x[1].shape[0] == count;
             if scatter
                 && a == 0
-                && inner >= 8
+                && inner > 0
+                && (column || !broadcast && inner >= 8)
                 && dims[1..] == s[1..]
                 && matches!(mode, b"max" | b"min")
             {
-                for (idx, values) in indices.chunks_exact(inner).zip(updates.chunks_exact(inner)) {
-                    if idx.iter().all(|&i| i == idx[0]) {
+                let stride = if column { 1 } else { inner };
+                for (idx, values) in indices
+                    .chunks_exact(stride)
+                    .zip(updates.chunks_exact(inner))
+                {
+                    if column || idx.iter().all(|&i| i == idx[0]) {
                         let start = axis(idx[0], width)? * inner;
                         let row = &mut out[start..start + inner];
                         if mode == b"max" {
@@ -396,7 +616,7 @@ where
                         }
                     }
                 }
-                return Ok(vec![Value::new(shape, out)]);
+                return Ok(smallvec![scratch.value(shape, out)]);
             }
             let mut visit = |i: usize, j: usize| {
                 if scatter {
@@ -405,7 +625,11 @@ where
                     out.push(src[j]);
                 }
             };
-            if !indices.is_empty() && dims[..a] == s[..a] && dims[a + 1..] == s[a + 1..] {
+            if !broadcast
+                && !indices.is_empty()
+                && dims[..a] == s[..a]
+                && dims[a + 1..] == s[a + 1..]
+            {
                 for b in 0..outer {
                     for r in 0..count {
                         let start = (b * count + r) * inner;
@@ -416,7 +640,7 @@ where
                     }
                 }
             } else {
-                for (i, &index) in indices.iter().enumerate() {
+                let visit_strided = |(i, &index): (usize, &i64)| -> Result<()> {
                     let row = axis(index, width)?;
                     let (mut rem, mut stride, mut j) = (i, 1, 0);
                     for d in (0..rank).rev() {
@@ -425,6 +649,14 @@ where
                         stride *= s[d];
                     }
                     visit(i, j);
+                    Ok(())
+                };
+                if broadcast {
+                    let view = ArrayViewD::from_shape(IxDyn(&x[1].shape), indices)?;
+                    let expanded = view.broadcast(IxDyn(dims)).context("invalid broadcast")?;
+                    expanded.iter().enumerate().try_for_each(visit_strided)?;
+                } else {
+                    indices.iter().enumerate().try_for_each(visit_strided)?;
                 }
             }
         }
@@ -439,10 +671,11 @@ where
             );
             shape[a] = k;
             let len = size(&shape)?;
-            out.resize(len, T::default());
-            let mut indices = vec![0i64; len];
+            out = scratch.buffer::<T>(len);
+            let mut indices = scratch.buffer::<i64>(len);
             if len > 0 {
-                let mut order: Vec<_> = (0..width).collect();
+                let mut order = scratch.indices(width);
+                order.extend(0..width);
                 for b in 0..outer {
                     for c in 0..inner {
                         let row = &src[b * width * inner + c..];
@@ -461,16 +694,17 @@ where
                         }
                     }
                 }
+                scratch.recycle_indices(order);
             }
-            return Ok(vec![
-                Value::new(shape.clone(), out),
-                Value::new(shape, indices),
+            return Ok(smallvec![
+                scratch.value(shape.clone(), out),
+                scratch.value(shape, indices),
             ]);
         }
         "NonZero" => {
             let count = src.iter().filter(|&&v| v != T::default()).count();
-            let shape = vec![rank, count];
-            let mut out = vec![0i64; size(&shape)?];
+            let shape = Shape::from_slice(&[rank, count]);
+            let mut out = scratch.buffer::<i64>(size(&shape)?);
             let mut c = 0;
             for (mut i, &v) in src.iter().enumerate() {
                 if v == T::default() {
@@ -482,14 +716,14 @@ where
                 }
                 c += 1;
             }
-            return Ok(vec![Value::new(shape, out)]);
+            return Ok(smallvec![scratch.value(shape, out)]);
         }
         "Trilu" => {
             ensure!(rank >= 2, "expected matrices");
             let k = optional(x, 1).map(|v| v.int()).transpose()?.unwrap_or(0);
             let upper = attr(node, "upper", 1) != 0;
             let (h, w) = (s[rank - 2], s[rank - 1]);
-            out = src.to_vec();
+            out = scratch.copy(src);
             if !out.is_empty() {
                 for (i, row) in out.chunks_exact_mut(w).enumerate() {
                     let edge = ((i % h) as i64)
@@ -508,7 +742,7 @@ where
             let a = axis_of(0)?;
             let (outer, _, inner) = span(a)?;
             shape[a] = 0;
-            let mut rows = Vec::with_capacity(x.len());
+            let mut rows = SmallVec::<[(&[T], usize); 32]>::with_capacity(x.len());
             for v in x {
                 let t = &v.shape;
                 ensure!(
@@ -522,7 +756,7 @@ where
                 ));
             }
             let len = size(&shape)?;
-            out.reserve(len);
+            out = scratch.take(len);
             if len > 0 {
                 for b in 0..outer {
                     for &(data, n) in &rows {
@@ -542,11 +776,11 @@ where
                     .iter()
                     .copied()
                     .map(usize::try_from)
-                    .collect::<std::result::Result<Vec<_>, _>>()?
+                    .collect::<std::result::Result<Shape, _>>()?
             } else {
                 let n = width.div_ceil(count);
                 ensure!(n * (count - 1) <= width, "invalid Split");
-                let mut sizes = vec![n; count];
+                let mut sizes = Shape::from_elem(n, count);
                 sizes[count - 1] = width - n * (count - 1);
                 sizes
             };
@@ -555,19 +789,19 @@ where
                     && parts.iter().try_fold(0usize, |x, &y| x.checked_add(y)) == Some(width),
                 "invalid Split lengths"
             );
-            let mut results = Vec::with_capacity(count);
+            let mut results = Results::with_capacity(count);
             let mut offset = 0;
             for n in parts {
                 shape[a] = n;
                 let len = size(&shape)?;
-                let mut data = Vec::with_capacity(len);
+                let mut data = scratch.take(len);
                 if len > 0 {
                     for r in 0..outer {
                         let j = (r * width + offset) * inner;
                         data.extend_from_slice(&src[j..j + n * inner]);
                     }
                 }
-                results.push(Value::new(shape.clone(), data));
+                results.push(scratch.value(shape.clone(), data));
                 offset += n;
             }
             return Ok(results);
@@ -580,7 +814,7 @@ where
                         .iter()
                         .copied()
                         .map(usize::try_from)
-                        .collect::<std::result::Result<Vec<_>, _>>()?
+                        .collect::<std::result::Result<Shape, _>>()?
                 } else {
                     (0..rank).rev().collect()
                 };
@@ -593,10 +827,10 @@ where
                     && !view.is_standard_layout()
                     && let Some(layout) = transpose_layout(s, &perm)
                 {
-                    return Ok(vec![Value::new(
-                        view.shape().to_vec(),
-                        transpose(src, layout, allocate(src.len())),
-                    )]);
+                    let data = transpose(src, layout, scratch.take(src.len()));
+                    return Ok(smallvec![
+                        scratch.value(Shape::from_slice(view.shape()), data)
+                    ]);
                 }
             } else if node.op == "Slice" {
                 let starts = x[1].ints()?;
@@ -610,7 +844,7 @@ where
                         && steps.is_none_or(|a| a.len() == n),
                     "invalid Slice parameters"
                 );
-                let mut used = vec![false; rank];
+                let mut used = [false; 8];
                 for j in 0..n {
                     let a = axis(axes.map_or(j as i64, |v| v[j]), rank)?;
                     let step = steps.map_or(1, |v| v[j]);
@@ -632,9 +866,9 @@ where
                             width * inner,
                             start as usize * inner,
                             count * inner,
-                            &mut allocate,
+                            scratch,
                         );
-                        return Ok(vec![Value::new(shape, data)]);
+                        return Ok(smallvec![scratch.value(shape, data)]);
                     }
                     let (lo, hi) = if step < 0 {
                         (end + 1, start + 1)
@@ -649,21 +883,10 @@ where
                     );
                 }
             } else {
-                let dims = x[1].ints()?;
-                ensure!(dims.len() <= 8, "rank exceeds eight");
-                let mut target = vec![1; rank.max(dims.len())];
-                for (d, &n) in target.iter_mut().rev().zip(dims.iter().rev()) {
-                    *d = usize::try_from(n)?;
-                }
-                for (d, &n) in target.iter_mut().rev().zip(s.iter().rev()) {
-                    ensure!(*d == n || *d == 1 || n == 1, "invalid Expand shape");
-                    if *d == 1 {
-                        *d = n
-                    }
-                }
+                let target = expand_shape(s, x[1].ints()?)?;
                 let len = size(&target)?;
                 if target == *s {
-                    return Ok(vec![x[0].clone()]);
+                    return Ok(smallvec![x[0].clone()]);
                 }
                 // Broadcast a column of indices across the last dimension.
                 // The normal iterator retains general strided broadcasts.
@@ -673,34 +896,34 @@ where
                     && s[..rank - 1] == target[..rank - 1]
                 {
                     let width = target[rank - 1];
-                    out.reserve(len);
+                    out = scratch.take(len);
                     for &value in src {
                         out.resize(out.len() + width, value);
                     }
-                    return Ok(vec![Value::new(target, out)]);
+                    return Ok(smallvec![scratch.value(target, out)]);
                 }
                 let expanded = view
                     .broadcast(IxDyn(&target))
                     .context("invalid broadcast")?;
-                return Ok(vec![Value::new(
-                    target,
-                    expanded.iter().copied().collect::<Vec<_>>(),
-                )]);
+                out = scratch.take(len);
+                out.extend(expanded.iter().copied());
+                return Ok(smallvec![scratch.value(target, out)]);
             }
-            shape = view.shape().to_vec();
+            shape = Shape::from_slice(view.shape());
             if let Some(data) = view.as_slice() {
                 if data.len() == src.len() {
-                    return Ok(vec![Value::new(shape, x[0].data.clone())]);
+                    return Ok(smallvec![Value::new(shape, x[0].data.clone())]);
                 }
-                out.extend_from_slice(data);
+                out = scratch.copy(data);
             } else {
-                out = view.iter().copied().collect();
+                out = scratch.take(view.len());
+                out.extend(view.iter().copied());
             }
         }
         "Tile" | "Pad" => {
             let pad = node.op == "Pad";
             let spec = x[1].ints()?;
-            let mut before = vec![0i64; rank];
+            let mut before = [0i64; 8];
             let mut fill = T::default();
             if pad {
                 ensure!(
@@ -713,7 +936,7 @@ where
                 let axes = optional(x, 3).map(|v| v.ints()).transpose()?;
                 let n = axes.map_or(rank, |v| v.len());
                 ensure!(spec.len() == 2 * n, "invalid padding");
-                let mut used = vec![false; rank];
+                let mut used = [false; 8];
                 for j in 0..n {
                     let a = axis(axes.map_or(j as i64, |v| v[j]), rank)?;
                     ensure!(!used[a], "repeated axis");
@@ -735,7 +958,7 @@ where
                 }
             }
             let len = size(&shape)?;
-            out.reserve(len);
+            out = scratch.take(len);
             'write: for i in 0..len {
                 let (mut rem, mut stride, mut j) = (i, 1, 0);
                 for d in (0..rank).rev() {
@@ -759,7 +982,7 @@ where
         }
         _ => bail!("unsupported dynamic operation {}", node.op),
     }
-    Ok(vec![Value::new(shape, out)])
+    Ok(smallvec![scratch.value(shape, out)])
 }
 
 #[cfg(test)]
@@ -804,20 +1027,118 @@ mod tests {
             }];
             let y = eval(&op, &[&x])?;
             let expected = view.clone().permuted_axes(IxDyn(&perm));
-            assert_eq!(y[0].shape, expected.shape());
+            assert_eq!(y[0].shape.as_slice(), expected.shape());
             assert!(y[0].ints()?.iter().eq(expected.iter()));
         }
         let y = eval(
             &node("Slice", 0, 1),
             &[&x, &ints(&[1]), &ints(&[-1]), &ints(&[2])],
         )?;
-        assert_eq!(y[0].shape, [3, 137, 17, 11]);
+        assert_eq!(y[0].shape.as_slice(), [3, 137, 17, 11]);
         let expected = data
             .as_chunks::<{ 19 * 11 }>()
             .0
             .iter()
             .flat_map(|row| &row[11..18 * 11]);
         assert!(y[0].ints()?.iter().eq(expected));
+        Ok(())
+    }
+
+    fn step(name: &str, inputs: Vec<usize>, output: usize) -> Step {
+        let mut n = node(name, i64::from(name == "Concat"), 1);
+        n.input.resize(inputs.len(), String::new());
+        Step {
+            node: n,
+            inputs,
+            outputs: vec![output],
+            release: vec![],
+            body: None,
+            kernel: Default::default(),
+        }
+    }
+
+    #[test]
+    fn row_chain_preserves_repetition_order_and_checks_unused_rows() -> Result<()> {
+        let values = vec![
+            Value::new(vec![2, 1], vec![7f32, 13.]),
+            ints(&[-1, 0, 1]),
+            Value::new(vec![3, 2], vec![0f32, 1., 2., 3., 4., 5.]),
+            ints(&[0, -1, 0]),
+            Value::new(vec![3, 1], vec![1e20f32, -1e20, 1.]),
+            ints(&[0]),
+        ];
+        let slots = Slots {
+            values,
+            constants: vec![true; 6],
+        };
+        let uses = (6..10).map(|id| (id, 1)).collect();
+        for mean in [false, true] {
+            let mut steps = vec![
+                step("Gather", vec![0, 1], 6),
+                step("Concat", vec![2, 6], 7),
+                step("Gather", vec![7, 3], 8),
+                step("Concat", vec![4, 8], 9),
+            ];
+            if mean {
+                steps.push(step("ReduceMean", vec![9, 5], 10));
+            }
+            fuse(&mut steps, &uses, &slots);
+            assert_eq!(steps.len(), 1);
+            let mut args: Vec<_> = steps[0]
+                .inputs
+                .iter()
+                .map(|&id| &slots.values[id])
+                .collect();
+            let y = eval(&steps[0].node, &args)?;
+            if mean {
+                assert_eq!(y[0].shape.as_slice(), [1, 4]);
+                assert_eq!(y[0].floats()?, &[1. / 3., 4. / 3., 7. / 3., 13.]);
+            } else {
+                assert_eq!(y[0].shape.as_slice(), [3, 4]);
+                assert_eq!(
+                    y[0].floats()?,
+                    &[1e20, 0., 1., 13., -1e20, 4., 5., 13., 1., 0., 1., 13.]
+                );
+            }
+            let bad = ints(&[1, 2, 1]);
+            args[3] = &bad;
+            assert!(eval(&steps[0].node, &args).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn private_fill_and_expanded_indices_match_materialized_scatter() -> Result<()> {
+        let mut steps = vec![
+            step("ConstantOfShape", vec![0, 1], 5),
+            step("Expand", vec![2, 3], 6),
+            step("ScatterElements", vec![5, 6, 4], 7),
+        ];
+        steps[2].node.attrs.push(Attr {
+            name: "reduction".into(),
+            s: b"max".to_vec(),
+            ..Default::default()
+        });
+        let slots = Slots {
+            values: vec![],
+            constants: vec![],
+        };
+        fuse(&mut steps, &HashMap::from([(5, 1), (6, 2)]), &slots);
+        assert_eq!(steps.len(), 3);
+        fuse(&mut steps, &HashMap::from([(5, 1), (6, 1)]), &slots);
+        assert_eq!(steps.len(), 1);
+        assert_eq!(steps[0].inputs, [1, 2, 4, 0, 3]);
+        let op = &steps[0].node;
+        let base = Value::new(vec![2, 3], vec![-4i64; 6]);
+        let updates = Value::new(vec![3, 3], (0i64..9).collect::<Vec<_>>());
+        let target = ints(&[3, 3]);
+        for shape in [vec![3, 1], vec![1, 3]] {
+            let ids = Value::new(shape, vec![-1i64, 0, 0]);
+            let rows = eval(&node("Expand", 0, 1), &[&ids, &target])?;
+            let reference = eval(op, &[&base, &rows[0], &updates])?;
+            let result = eval(op, &[&ints(&[-4]), &ids, &updates, &ints(&[2, 3]), &target])?;
+            assert_eq!(result[0].ints()?, reference[0].ints()?);
+        }
         Ok(())
     }
 
@@ -855,7 +1176,7 @@ mod tests {
         assert!(eval(&gather, &[&source, &ints(&positions)]).is_err());
         positions[rows - 1] = -1;
         let out = eval(&gather, &[&source, &ints(&positions)])?;
-        assert_eq!(out[0].shape, [rows, 128]);
+        assert_eq!(out[0].shape.as_slice(), [rows, 128]);
         let data = out[0].floats()?;
         assert_eq!(&data[..128], &source.floats()?[..128]);
         assert_eq!(&data[(rows - 1) * 128..], &source.floats()?[128..]);
@@ -883,6 +1204,31 @@ mod tests {
         assert_eq!(z[2].ints()?, &[0, 1, 2, 0, 2]);
         Ok(())
     }
+    #[test]
+    fn unique_reuses_workspace_with_partial_outputs() -> Result<()> {
+        let mut scratch = Scratch::default();
+        let mut op = node("Unique", 0, 4);
+        op.attrs[0].name = "sorted".into();
+        for count in [1, 2, 4, 3] {
+            op.output.resize(count, String::new());
+            for input in [&[5, 3, 5][..], &[], &[2, 1, 2]] {
+                let mut out = with_scratch(&op, &[&ints(input)], &mut scratch)?;
+                assert_eq!(out.len(), count);
+                for (value, expected) in
+                    out.iter_mut()
+                        .zip([&input[..input.len().min(2)], &[0, 1], &[0, 1, 0], &[2, 1]])
+                {
+                    assert_eq!(
+                        value.ints()?,
+                        if input.is_empty() { &[][..] } else { expected }
+                    );
+                    scratch.release(&mut value.data);
+                }
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn scatter_and_gather_with_negative_indices() -> Result<()> {
         let x = Value::new(vec![2, 2], vec![f32::NEG_INFINITY; 4]);
@@ -933,7 +1279,7 @@ mod tests {
         )?;
         assert_eq!(y[0].ints()?, &[3, 0, 7]);
         let empty = eval(&n, &[&x, &ints(&[0]), &ints(&[0])])?;
-        assert_eq!(empty[0].shape, [0]);
+        assert_eq!(empty[0].shape.as_slice(), [0]);
         let z = eval(&node("Concat", 0, 1), &[&empty[0], &ints(&[-1])])?;
         assert_eq!(z[0].ints()?, &[-1]);
         Ok(())
@@ -946,7 +1292,7 @@ mod tests {
             &[&ints(&[v]), &ints(&[v - 6]), &ints(&[-2])],
         )?;
         let y = eval(&node("Expand", 0, 1), &[&x[0], &ints(&[2, 1])])?;
-        assert_eq!(y[0].shape, [2, 3]);
+        assert_eq!(y[0].shape.as_slice(), [2, 3]);
         let t = eval(&node("Transpose", 0, 1), &[&y[0]])?;
         let z = eval(&node("Split", 0, 2), &[&t[0], &ints(&[1, 2])])?;
         assert_eq!(z[0].ints()?, &[v, v]);

@@ -2,8 +2,18 @@ use super::*;
 use crate::backend::{Activation, Map, Op};
 use ndarray::{ArrayViewD, IxDyn, Zip};
 
-fn broadcast(x: &[&Value]) -> Result<Vec<usize>> {
-    let mut shape = vec![1; x.iter().map(|v| v.shape.len()).max().unwrap_or(0)];
+fn output<T: Element>(
+    scratch: &mut Scratch,
+    shape: Shape,
+    values: impl ExactSizeIterator<Item = T>,
+) -> Value {
+    let mut out = scratch.take::<T>(values.len());
+    out.extend(values);
+    scratch.value(shape, out)
+}
+
+fn broadcast(x: &[&Value]) -> Result<Shape> {
+    let mut shape: Shape = smallvec![1; x.iter().map(|v| v.shape.len()).max().unwrap_or(0)];
     for v in x {
         for (d, &n) in shape.iter_mut().rev().zip(v.shape.iter().rev()) {
             ensure!(
@@ -64,39 +74,34 @@ fn broadcast_rows<A: Copy, B>(
     }
 }
 
-fn binary<A: Copy, B: Copy>(a: &[A], b: &[A], x: &[&Value], f: impl Fn(A, A) -> B) -> Result<Value>
-where
-    Vec<B>: Into<Data>,
-{
+fn binary<A: Copy, B: Element>(
+    a: &[A],
+    b: &[A],
+    x: &[&Value],
+    scratch: &mut Scratch,
+    f: impl Fn(A, A) -> B,
+) -> Result<Value> {
     let shape = broadcast(x)?;
-    let v = if a.len() == b.len() && a.len() == size(&shape)? {
-        a.iter().zip(b).map(|(&a, &b)| f(a, b)).collect()
-    } else if b.len() == 1 {
-        a.iter().map(|&a| f(a, b[0])).collect()
-    } else if a.len() == 1 {
-        b.iter().map(|&b| f(a[0], b)).collect()
-    } else {
-        let len = size(&shape)?;
-        let mut out = Vec::with_capacity(len);
-        if len != 0 {
-            broadcast_rows(&shape, &x[0].shape, &x[1].shape, a, b, &mut out, &f);
-        }
-        out
-    };
-    Ok(Value::new(shape, v))
+    let len = size(&shape)?;
+    let mut out = scratch.take(len);
+    if len != 0 {
+        broadcast_rows(&shape, &x[0].shape, &x[1].shape, a, b, &mut out, &f);
+    }
+    Ok(scratch.value(shape, out))
 }
-fn pair(n: &Node, x: &[&Value]) -> Result<Value> {
+
+fn pair(n: &Node, x: &[&Value], scratch: &mut Scratch) -> Result<Value> {
     ensure!(x.len() == 2, "expected two operands");
     let op = n.op.as_str();
     macro_rules! compare {
         ($a:expr,$b:expr,$($k:literal => $f:expr),*) => {
             match op {
-                "Greater"=>binary($a,$b,x,|a,b| a>b),
-                "Less"=>binary($a,$b,x,|a,b| a<b),
-                "LessOrEqual"=>binary($a,$b,x,|a,b| a<=b),
-                "GreaterOrEqual"=>binary($a,$b,x,|a,b| a>=b),
-                "Equal"=>binary($a,$b,x,|a,b| a==b),
-                $($k=>binary($a,$b,x,$f),)*
+                "Greater"=>binary($a,$b,x,scratch,|a,b| a>b),
+                "Less"=>binary($a,$b,x,scratch,|a,b| a<b),
+                "LessOrEqual"=>binary($a,$b,x,scratch,|a,b| a<=b),
+                "GreaterOrEqual"=>binary($a,$b,x,scratch,|a,b| a>=b),
+                "Equal"=>binary($a,$b,x,scratch,|a,b| a==b),
+                $($k=>binary($a,$b,x,scratch,$f),)*
                 _=>bail!("unsupported binary operator {op}")
             }
         }
@@ -150,21 +155,21 @@ fn select(x: &[&Value], scratch: &mut Scratch) -> Result<Value> {
                     *dst = if c { u[0] } else { v };
                 }
             });
-        return Ok(Value::new(shape, out));
+        return Ok(scratch.value(shape, out));
     }
     let cond = ArrayViewD::from_shape(IxDyn(&c.shape), cond.as_slice())?;
     macro_rules! choose {
         ($u:expr,$v:expr) => {{
             let u = ArrayViewD::from_shape(IxDyn(&a.shape), $u.as_slice())?;
             let v = ArrayViewD::from_shape(IxDyn(&b.shape), $v.as_slice())?;
-            let mut out = vec![Default::default(); size(&shape)?];
+            let mut out = scratch.buffer(size(&shape)?);
             let dst = ndarray::ArrayViewMutD::from_shape(IxDyn(&shape), &mut out)?;
             Zip::from(dst)
                 .and_broadcast(&cond)
                 .and_broadcast(&u)
                 .and_broadcast(&v)
                 .for_each(|o, &c, &a, &b| *o = if c { a } else { b });
-            Value::new(shape, out)
+            scratch.value(shape, out)
         }};
     }
     Ok(match (&a.data, &b.data) {
@@ -175,28 +180,28 @@ fn select(x: &[&Value], scratch: &mut Scratch) -> Result<Value> {
     })
 }
 
-fn cast(v: &Value, to: i64) -> Result<Value> {
+fn cast(v: &Value, to: i64, scratch: &mut Scratch) -> Result<Value> {
     macro_rules! convert {
-        ($a:expr,$ty:ty) => {{
-            let a = $a;
+        ($items:expr, $ty:ty) => {{
+            let values = $items;
+            let shape = v.shape.clone();
             match to {
-                1 => a.iter().map(|&v| v as f32).collect::<Vec<_>>().into(),
-                7 => a.iter().map(|&v| v as i64).collect::<Vec<_>>().into(),
-                9 => a.iter().map(|&v| v != 0 as $ty).collect::<Vec<_>>().into(),
-                11 => a.iter().map(|&v| v as f64).collect::<Vec<_>>().into(),
+                1 => output(scratch, shape, values.map(|v| v as f32)),
+                7 => output(scratch, shape, values.map(|v| v as i64)),
+                9 => output(scratch, shape, values.map(|v| v != 0 as $ty)),
+                11 => output(scratch, shape, values.map(|v| v as f64)),
                 _ => bail!("unsupported Cast type {to}"),
             }
         }};
     }
-    let data: Data = match (&v.data, to) {
-        (Data::I(_), 7) | (Data::F(_), 1) | (Data::D(_), 11) | (Data::B(_), 9) => v.data.clone(),
-        (Data::I(a), _) => convert!(a, i64),
-        (Data::F(a), _) => convert!(a, f32),
-        (Data::D(a), _) => convert!(a, f64),
-        (Data::B(a), _) => convert!(a.iter().copied().map(u8::from).collect::<Vec<_>>(), u8),
+    Ok(match (&v.data, to) {
+        (Data::I(_), 7) | (Data::F(_), 1) | (Data::D(_), 11) | (Data::B(_), 9) => v.clone(),
+        (Data::I(a), _) => convert!(a.iter().copied(), i64),
+        (Data::F(a), _) => convert!(a.iter().copied(), f32),
+        (Data::D(a), _) => convert!(a.iter().copied(), f64),
+        (Data::B(a), _) => convert!(a.iter().copied().map(u8::from), u8),
         _ => bail!("missing cast input"),
-    };
-    Ok(Value::new(v.shape.clone(), data))
+    })
 }
 
 fn view(n: &Node, x: &[&Value]) -> Result<Value> {
@@ -211,7 +216,7 @@ fn view(n: &Node, x: &[&Value]) -> Result<Value> {
             } else {
                 axis(i, rank)?
             };
-            shape = vec![size(&shape[..d])?, size(&shape[d..])?];
+            shape = smallvec![size(&shape[..d])?, size(&shape[d..])?];
         }
         "Reshape" => {
             ensure!(
@@ -251,7 +256,7 @@ fn view(n: &Node, x: &[&Value]) -> Result<Value> {
             let mut dims = axes
                 .iter()
                 .map(|&i| axis(i, rank + axes.len()))
-                .collect::<Result<Vec<_>>>()?;
+                .collect::<Result<Shape>>()?;
             dims.sort_unstable();
             ensure!(dims.windows(2).all(|p| p[0] != p[1]), "repeated axis");
             for i in dims {
@@ -316,15 +321,19 @@ fn mapped(n: &Node, x: &[&Value], scratch: &mut Scratch) -> Result<Value> {
             } else {
                 ensure!(broadcast(x)? == v.shape, "invalid normalization parameters");
                 let mut out = scratch.buffer(a.len());
-                let (ones, zeros) = (vec![1.; width], vec![0.; width]);
+                let mut ones = scratch.take::<f32>(width);
+                ones.resize(width, 1.);
+                let zeros = scratch.buffer(width);
                 crate::cpu::execute(&norm, |i| [a, &ones, &zeros][i], &mut out);
+                scratch.recycle(ones);
+                scratch.recycle(zeros);
                 let mut dst = ndarray::ArrayViewMutD::from_shape(IxDyn(&v.shape), &mut out)?;
                 let scale = ArrayViewD::from_shape(IxDyn(&x[1].shape), x[1].floats()?)?;
                 dst *= &scale;
                 if let Some(b) = x.get(2).filter(|b| !matches!(b.data, Data::Missing)) {
                     dst += &ArrayViewD::from_shape(IxDyn(&b.shape), b.floats()?)?;
                 }
-                return Ok(Value::new(v.shape.clone(), out));
+                return Ok(scratch.value(v.shape.clone(), out));
             }
         }
         "Softmax" => {
@@ -354,23 +363,18 @@ fn mapped(n: &Node, x: &[&Value], scratch: &mut Scratch) -> Result<Value> {
             );
             let eps = float_attr(n, "epsilon", 1e-5);
             let inner = size(&v.shape[2..])?;
-            let y = a
-                .iter()
-                .enumerate()
-                .map(|(i, &a)| {
-                    let j = i / inner % c;
-                    (a - mean[j]) * (scale[j] / (var[j] + eps).sqrt()) + bias[j]
-                })
-                .collect::<Vec<_>>();
-            return Ok(Value::new(v.shape.clone(), y));
+            let values = a.iter().enumerate().map(|(i, &a)| {
+                let j = i / inner % c;
+                (a - mean[j]) * (scale[j] / (var[j] + eps).sqrt()) + bias[j]
+            });
+            return Ok(output(scratch, v.shape.clone(), values));
         }
         "LeakyRelu" => {
             let alpha = float_attr(n, "alpha", 0.01);
-            return Ok(Value::new(
+            return Ok(output(
+                scratch,
                 v.shape.clone(),
-                a.iter()
-                    .map(|&v| if v >= 0. { v } else { v * alpha })
-                    .collect::<Vec<_>>(),
+                a.iter().map(|&v| if v >= 0. { v } else { v * alpha }),
             ));
         }
         "Relu" => Op::Unary(Activation::Relu),
@@ -384,7 +388,7 @@ fn mapped(n: &Node, x: &[&Value], scratch: &mut Scratch) -> Result<Value> {
     };
     let mut out = scratch.buffer(a.len());
     crate::cpu::execute(&op, |i| x[i].floats().unwrap(), &mut out);
-    Ok(Value::new(v.shape.clone(), out))
+    Ok(scratch.value(v.shape.clone(), out))
 }
 
 pub(super) fn eval(
@@ -393,54 +397,51 @@ pub(super) fn eval(
     kernel: &mut math::Kernel,
     device: Option<&Accelerator>,
     scratch: &mut Scratch,
-) -> Result<Vec<Value>> {
+) -> Result<Results> {
     let v = x[0];
     if let Some(rotation) = &kernel.rotary {
-        return Ok(vec![rotation.run(x, scratch)?]);
+        return Ok(smallvec![rotation.run(x, scratch)?]);
     }
     if kernel.gelu {
         let a = v.floats()?;
         let mut out = scratch.buffer(a.len());
         crate::cpu::execute(&Op::Map(Map::ErfGelu), |_| a, &mut out);
-        return Ok(vec![Value::new(v.shape.clone(), out)]);
+        return Ok(smallvec![scratch.value(v.shape.clone(), out)]);
     }
-    Ok(vec![match n.op.as_str() {
+    Ok(smallvec![match n.op.as_str() {
         "Shape" => {
             ensure!(n.attrs.is_empty(), "unsupported Shape bounds");
-            Value::new(
-                vec![v.shape.len()],
-                v.shape.iter().map(|&d| d as i64).collect::<Vec<_>>(),
+            output(
+                scratch,
+                smallvec![v.shape.len()],
+                v.shape.iter().map(|&d| d as i64),
             )
         }
         "ConstantOfShape" => {
             let shape = dimensions(v.ints()?)?;
             let len = size(&shape)?;
-            if let Some(t) = n.attrs.iter().find_map(|a| a.t.clone()) {
-                let fill = Value::constant(t)?;
-                ensure!(fill.len() == 1, "invalid fill value");
-                match fill.data {
-                    Data::F(a) => Value::new(shape, vec![a[0]; len]),
-                    Data::I(a) => Value::new(shape, vec![a[0]; len]),
-                    _ => bail!("unsupported fill type"),
+            match x.get(1).map(|fill| &fill.data) {
+                Some(Data::F(a)) if a.len() == 1 => {
+                    output(scratch, shape, std::iter::repeat_n(a[0], len))
                 }
-            } else {
-                Value::new(shape, vec![0f32; len])
+                Some(Data::I(a)) if a.len() == 1 => {
+                    output(scratch, shape, std::iter::repeat_n(a[0], len))
+                }
+                None => output(scratch, shape, std::iter::repeat_n(0f32, len)),
+                _ => bail!("expected a scalar FP32 or INT64 fill"),
             }
         }
-        "Cast" => cast(v, attr(n, "to", 0))?,
+        "Cast" => cast(v, attr(n, "to", 0), scratch)?,
         "Unsqueeze" | "Squeeze" | "Flatten" | "Reshape" | "Identity" => view(n, x)?,
         "Pow"
             if x.len() == 2
                 && matches!(&x[1].data,Data::F(a) if a.as_slice()==[2.])
                 && x[1].shape.len() <= v.shape.len() =>
         {
-            Value::new(
-                v.shape.clone(),
-                v.floats()?.iter().map(|x| x * x).collect::<Vec<_>>(),
-            )
+            output(scratch, v.shape.clone(), v.floats()?.iter().map(|x| x * x))
         }
         "Add" | "Sub" | "Mul" | "Div" | "Pow" | "Mod" | "Min" | "Max" | "Greater" | "Less"
-        | "LessOrEqual" | "GreaterOrEqual" | "Equal" | "And" | "Or" => pair(n, x)?,
+        | "LessOrEqual" | "GreaterOrEqual" | "Equal" | "And" | "Or" => pair(n, x, scratch)?,
         "Where" => select(x, scratch)?,
         "Clip" if matches!(v.data, Data::F(_)) => {
             let bound = |i: usize, default| -> Result<f32> {
@@ -459,12 +460,10 @@ pub(super) fn eval(
                 }
             };
             let (lo, hi) = (bound(1, f32::NEG_INFINITY)?, bound(2, f32::INFINITY)?);
-            Value::new(
+            output(
+                scratch,
                 v.shape.clone(),
-                v.floats()?
-                    .iter()
-                    .map(|&i| i.max(lo).min(hi))
-                    .collect::<Vec<_>>(),
+                v.floats()?.iter().map(|&i| i.max(lo).min(hi)),
             )
         }
         "Clip" => {
@@ -479,32 +478,51 @@ pub(super) fn eval(
                 }
             };
             let (lo, hi) = (bound(1, i64::MIN)?, bound(2, i64::MAX)?);
-            Value::new(
+            output(
+                scratch,
                 v.shape.clone(),
-                v.ints()?
-                    .iter()
-                    .map(|&i| i.max(lo).min(hi))
-                    .collect::<Vec<_>>(),
+                v.ints()?.iter().map(|&i| i.max(lo).min(hi)),
             )
         }
         "Not" => {
             let Data::B(a) = &v.data else {
                 bail!("expected booleans")
             };
-            Value::new(v.shape.clone(), a.iter().map(|i| !i).collect::<Vec<_>>())
+            output(scratch, v.shape.clone(), a.iter().map(|i| !i))
         }
         "Floor" if matches!(v.data, Data::D(_)) => {
             let Data::D(a) = &v.data else { unreachable!() };
-            Value::new(
-                v.shape.clone(),
-                a.iter().map(|f| f.floor()).collect::<Vec<_>>(),
-            )
+            output(scratch, v.shape.clone(), a.iter().map(|f| f.floor()))
         }
         "MatMul" | "Gemm" => kernel.run(n, x, device, scratch)?,
         "LayerNormalization" | "BatchNormalization" | "Relu" | "LeakyRelu" | "Softmax" | "Cos"
         | "Sin" | "Erf" | "Sigmoid" | "Neg" | "Floor" => mapped(n, x, scratch)?,
         "ReduceMin" | "ReduceMax" | "ReduceSum" | "ReduceL2" | "ReduceMean" | "ArgMax"
-        | "CumSum" => reduce::eval(n, x)?,
+        | "CumSum" => reduce::eval(n, x, scratch)?,
         _ => return index::with_scratch(n, x, scratch),
     }])
+}
+
+#[test]
+fn broadcast_reuses_storage_without_touching_live_views() -> Result<()> {
+    let a = Value::new(vec![2, 1, 2], vec![1i64, 2, 3, 4]);
+    let b = Value::new(vec![1, 2, 1], vec![10i64, 20]);
+    let mut scratch = Scratch::default();
+    let add = Node {
+        op: "Add".into(),
+        ..Node::default()
+    };
+    let mut sum = pair(&add, &[&a, &b], &mut scratch)?;
+    assert_eq!(sum.shape.as_slice(), [2, 2, 2]);
+    assert_eq!(sum.ints()?, &[11, 12, 21, 22, 13, 14, 23, 24]);
+    let small = Value::new(vec![1], vec![3i64]);
+    let view = sum.clone();
+    scratch.release(&mut sum.data);
+    let mut next = pair(&add, &[&a, &small], &mut scratch)?;
+    assert_eq!(next.ints()?, &[4, 5, 6, 7]);
+    scratch.release(&mut next.data);
+    let repeated = pair(&add, &[&a, &small], &mut scratch)?;
+    assert_eq!(repeated.ints()?, &[4, 5, 6, 7]);
+    assert_eq!(view.ints()?, &[11, 12, 21, 22, 13, 14, 23, 24]);
+    Ok(())
 }

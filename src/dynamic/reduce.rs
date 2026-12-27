@@ -2,12 +2,12 @@
 use super::*;
 use rayon::prelude::*;
 
-pub(super) fn eval(node: &Node, x: &[&Value]) -> Result<Value> {
+pub(super) fn eval(node: &Node, x: &[&Value], scratch: &mut Scratch) -> Result<Value> {
     let v = x.first().context("missing reduction input")?;
     let rank = v.shape.len();
-    let mut axes = match node.op.as_str() {
-        "ArgMax" => vec![axis(attr(node, "axis", 0), rank)?],
-        "CumSum" => vec![axis(x.get(1).context("missing CumSum axis")?.int()?, rank)?],
+    let mut axes: Shape = match node.op.as_str() {
+        "ArgMax" => smallvec![axis(attr(node, "axis", 0), rank)?],
+        "CumSum" => smallvec![axis(x.get(1).context("missing CumSum axis")?.int()?, rank)?],
         _ => {
             let raw = if let Some(a) = x.get(1).filter(|a| !matches!(a.data, Data::Missing)) {
                 a.ints()?
@@ -23,14 +23,14 @@ pub(super) fn eval(node: &Node, x: &[&Value]) -> Result<Value> {
                     if node.op != "ReduceL2" {
                         return Ok((*v).clone());
                     }
-                    Vec::new()
+                    Shape::new()
                 } else {
                     (0..rank).collect()
                 }
             } else {
                 raw.iter()
                     .map(|&a| axis(a, rank))
-                    .collect::<Result<Vec<_>>>()?
+                    .collect::<Result<Shape>>()?
             }
         }
     };
@@ -40,14 +40,14 @@ pub(super) fn eval(node: &Node, x: &[&Value]) -> Result<Value> {
         "duplicate reduction axes"
     );
     match &v.data {
-        Data::I(data) => reduce(node, &v.shape, &axes, data.as_slice()),
-        Data::F(data) => reduce(node, &v.shape, &axes, data.as_slice()),
-        Data::D(data) => reduce(node, &v.shape, &axes, data.as_slice()),
+        Data::I(data) => reduce(node, v.shape.clone(), &axes, data.as_slice(), scratch),
+        Data::F(data) => reduce(node, v.shape.clone(), &axes, data.as_slice(), scratch),
+        Data::D(data) => reduce(node, v.shape.clone(), &axes, data.as_slice(), scratch),
         _ => bail!("expected numeric reduction"),
     }
 }
 
-trait Number: Copy + Default + PartialOrd + Send + Sync {
+trait Number: Element + PartialOrd {
     const LOW: Self;
     const HIGH: Self;
     fn add(self, other: Self) -> Self;
@@ -94,19 +94,21 @@ macro_rules! float {
 float!(f32);
 float!(f64);
 
-fn reduce<T: Number>(node: &Node, shape: &[usize], axes: &[usize], src: &[T]) -> Result<Value>
-where
-    Vec<T>: Into<Data>,
-{
+fn reduce<T: Number>(
+    node: &Node,
+    mut shape: Shape,
+    axes: &[usize],
+    src: &[T],
+    scratch: &mut Scratch,
+) -> Result<Value> {
     let op = node.op.as_str();
-    let mut shape = shape.to_vec();
     let keep = attr(node, "keepdims", 1) != 0;
     let last = attr(node, "select_last_index", 0) != 0;
     if op == "CumSum" {
         let a = axes[0];
         let width = shape[a];
         let inner = size(&shape[a + 1..])?;
-        let mut out = src.to_vec();
+        let mut out = scratch.copy(src);
         let reverse = attr(node, "reverse", 0) != 0;
         let exclusive = attr(node, "exclusive", 0) != 0;
         if !src.is_empty() {
@@ -122,7 +124,7 @@ where
                 }
             }
         }
-        return Ok(Value::new(shape, out));
+        return Ok(scratch.value(shape, out));
     }
     let initial = match op {
         "ReduceMin" => T::HIGH,
@@ -130,13 +132,14 @@ where
         "ArgMax" | "ReduceSum" | "ReduceMean" | "ReduceL2" => T::default(),
         _ => bail!("unsupported reduction {op}"),
     };
-    let mut data = std::borrow::Cow::Borrowed(src);
+    let mut previous: Option<Vec<T>> = None;
     let mut count = 1;
     let mut square = op == "ReduceL2";
     // Collapse adjacent axes into one pass. Descending order preserves
     // positions of the remaining axes when keepdims is false.
     let mut end = axes.len();
     while end > 0 {
+        let data = previous.as_deref().unwrap_or(src);
         let high = axes[end - 1];
         end -= 1;
         while end > 0 && axes[end - 1] + 1 == axes[end] {
@@ -154,7 +157,7 @@ where
         let len = size(&shape)?;
         if op == "ArgMax" {
             ensure!(width > 0, "ArgMax on empty axis");
-            let mut out = vec![0i64; len];
+            let mut out = scratch.buffer::<i64>(len);
             for (p, index) in out.iter_mut().enumerate() {
                 let start = p / inner * width * inner + p % inner;
                 let mut max = data[start];
@@ -166,9 +169,10 @@ where
                     }
                 }
             }
-            return Ok(Value::new(shape, out));
+            return Ok(scratch.value(shape, out));
         }
-        let mut out = vec![initial; len];
+        let mut out = scratch.take(len);
+        out.resize(len, initial);
         if inner == 1 && !data.is_empty() {
             // Choose the reduction once per contiguous row. Keep the
             // summation order fixed even when rows run on different workers.
@@ -227,9 +231,11 @@ where
             }
         }
         square = false;
-        data = std::borrow::Cow::Owned(out);
+        if let Some(old) = previous.replace(out) {
+            scratch.recycle(old);
+        }
     }
-    let mut out = data.into_owned();
+    let mut out = previous.unwrap_or_else(|| scratch.copy(src));
     if op == "ReduceMean" {
         ensure!(count > 0, "mean of empty axis");
         for v in &mut out {
@@ -240,13 +246,17 @@ where
             *v = if square { v.square() } else { *v }.root();
         }
     }
-    Ok(Value::new(shape, out))
+    Ok(scratch.value(shape, out))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::onnx::Attr;
+    fn eval(node: &Node, x: &[&Value]) -> Result<Value> {
+        super::eval(node, x, &mut Scratch::default())
+    }
+
     fn op(name: &str, attrs: &[(&str, i64)]) -> Node {
         Node {
             op: name.into(),
@@ -267,7 +277,7 @@ mod tests {
         let x = Value::new(vec![3, 2], vec![k, 2, 1, -1, 2, 4]);
         let a = Value::new(vec![1], vec![0i64]);
         let y = eval(&op("ReduceSum", &[("keepdims", 0)]), &[&x, &a])?;
-        assert_eq!(y.shape, [2]);
+        assert_eq!(y.shape.as_slice(), [2]);
         assert_eq!(y.ints()?, &[k + 3, 5]);
         let z = eval(
             &op("CumSum", &[("exclusive", 1), ("reverse", 1)]),
@@ -281,7 +291,7 @@ mod tests {
         let x = Value::new(vec![2, 2, 2], vec![1f32, 2., 5., 4., 3., 1., -2., 8.]);
         let a = Value::new(vec![2], vec![-1i64, 0]);
         let mean = eval(&op("ReduceMean", &[]), &[&x, &a])?;
-        assert_eq!(mean.shape, [1, 2, 1]);
+        assert_eq!(mean.shape.as_slice(), [1, 2, 1]);
         assert_eq!(mean.floats()?, &[1.75, 3.75]);
         let l2 = eval(&op("ReduceL2", &[]), &[&x, &a])?;
         assert_eq!(l2.floats()?, &[15f32.sqrt(), 109f32.sqrt()]);
@@ -297,7 +307,7 @@ mod tests {
         let attrs = [("noop_with_empty_axes", 1)];
         for inputs in [&[&x][..], &[&x, &axes][..]] {
             let l2 = eval(&op("ReduceL2", &attrs), inputs)?;
-            assert_eq!(l2.shape, [2]);
+            assert_eq!(l2.shape.as_slice(), [2]);
             assert_eq!(l2.floats()?, &[3., 4.]);
             let sum = eval(&op("ReduceSum", &attrs), inputs)?;
             assert_eq!(sum.floats()?, x.floats()?);

@@ -2,11 +2,17 @@
 use super::*;
 use rayon::prelude::*;
 
-pub(super) fn run(
+#[cfg(test)]
+fn run(table: &Value, indices: &Value, weights: &Value, bias: Option<&Value>) -> Result<Value> {
+    product(table, indices, weights, bias, &mut Scratch::default())
+}
+
+pub(super) fn product(
     table: &Value,
     indices: &Value,
     weights: &Value,
     bias: Option<&Value>,
+    scratch: &mut Scratch,
 ) -> Result<Value> {
     let (&[n, c], &[m, groups], &[depth, k]) = (
         table.shape.as_slice(),
@@ -28,8 +34,8 @@ pub(super) fn run(
         "expected Gemm column bias"
     );
     let bias = bias.map(Value::floats).transpose()?;
-    let shape = vec![m, k];
-    let mut out = vec![0.; size(&shape)?];
+    let shape = Shape::from_slice(&[m, k]);
+    let mut out = scratch.buffer::<f32>(size(&shape)?);
     if out.is_empty() || depth == 0 {
         for &idx in ids {
             axis(idx, n)?;
@@ -41,7 +47,7 @@ pub(super) fn run(
                 row.copy_from_slice(b);
             }
         }
-        return Ok(Value::new(shape, out));
+        return Ok(scratch.value(shape, out));
     }
 
     // Multiplying zero by infinity or NaN must still produce NaN.
@@ -49,10 +55,11 @@ pub(super) fn run(
         .iter()
         .fold(0u32, |acc, v| acc | u32::from(!v.is_finite()))
         == 0;
-    let skip: Vec<_> = x
-        .chunks_exact(c)
-        .map(|row| finite && row.iter().all(|&a| a == 0.))
-        .collect();
+    let mut skip = scratch.take(n);
+    skip.extend(
+        x.chunks_exact(c)
+            .map(|row| finite && row.iter().all(|&a| a == 0.)),
+    );
     const TILE: usize = 128;
     out.par_chunks_mut(k.saturating_mul(TILE))
         .enumerate()
@@ -83,7 +90,8 @@ pub(super) fn run(
             }
             Ok(())
         })?;
-    Ok(Value::new(shape, out))
+    scratch.recycle(skip);
+    Ok(scratch.value(shape, out))
 }
 
 fn accumulate([c, k]: [usize; 2], rows: &[(usize, usize)], x: &[f32], w: &[f32], dst: &mut [f32]) {
@@ -140,7 +148,7 @@ mod tests {
                 &Value::new(vec![groups * c, k], w.clone()),
                 Some(&Value::new(vec![k], b.clone())),
             )?;
-            assert_eq!(result.shape, [m, k]);
+            assert_eq!(result.shape.as_slice(), [m, k]);
             for (i, &v) in result.floats()?.iter().enumerate() {
                 let mut expected = 0.;
                 for t in 0..groups * c {

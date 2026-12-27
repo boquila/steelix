@@ -9,6 +9,11 @@ mod math;
 mod ops;
 mod reduce;
 mod rotary;
+mod scratch;
+use scratch::{Element, Scratch};
+use smallvec::{SmallVec, smallvec};
+type Shape = SmallVec<[usize; 8]>;
+type Results = SmallVec<[Value; 4]>;
 #[cfg(test)]
 mod tests;
 
@@ -46,25 +51,16 @@ enum Data {
     B(Arc<Vec<bool>>),
 }
 
-macro_rules! storage {
-    ($($t:ty => $variant:ident),*) => {$(
-        impl From<Vec<$t>> for Data {
-            fn from(v: Vec<$t>) -> Data { Data::$variant(Arc::new(v)) }
-        }
-    )*};
-}
-storage!(f32 => F, f64 => D, i64 => I, bool => B);
-
 #[derive(Clone, Debug)]
 struct Value {
-    shape: Vec<usize>,
+    shape: Shape,
     data: Data,
 }
 
 impl Value {
-    fn new(shape: Vec<usize>, data: impl Into<Data>) -> Self {
+    fn new(shape: impl Into<Shape>, data: impl Into<Data>) -> Self {
         Self {
-            shape,
+            shape: shape.into(),
             data: data.into(),
         }
     }
@@ -160,7 +156,7 @@ fn axis(i: i64, rank: usize) -> Result<usize> {
     ensure!(a < rank, "axis {i} outside rank {rank}");
     Ok(a)
 }
-fn dimensions(shape: &[i64]) -> Result<Vec<usize>> {
+fn dimensions(shape: &[i64]) -> Result<Shape> {
     ensure!(shape.len() <= 8, "rank exceeds eight");
     shape.iter().map(|&i| Ok(usize::try_from(i)?)).collect()
 }
@@ -175,55 +171,6 @@ fn size(shape: &[usize]) -> Result<usize> {
             .context("tensor exceeds storage limit")?;
     }
     Ok(if shape.contains(&0) { 0 } else { len })
-}
-
-// Retain a bounded set of large work buffers between calls. A view can
-// share storage until its last reader releases it.
-#[derive(Default)]
-struct Scratch(Vec<Vec<f32>>);
-impl Scratch {
-    fn take(&mut self, len: usize) -> Vec<f32> {
-        if len >= 16384
-            && let Some((i, _)) = self
-                .0
-                .iter()
-                .enumerate()
-                .filter(|(_, v)| v.capacity() >= len && v.capacity() <= len * 2)
-                .min_by_key(|(_, v)| v.capacity())
-        {
-            let mut v = self.0.remove(i);
-            v.clear();
-            v
-        } else {
-            Vec::with_capacity(len)
-        }
-    }
-    fn buffer(&mut self, len: usize) -> Vec<f32> {
-        let mut v = self.take(len);
-        v.resize(len, 0.);
-        v
-    }
-    fn release(&mut self, data: &mut Data) {
-        if let Data::F(v) = std::mem::replace(data, Data::Missing)
-            && v.capacity() >= 16384
-            && let Ok(v) = Arc::try_unwrap(v)
-        {
-            self.recycle(v);
-        }
-    }
-    fn recycle(&mut self, v: Vec<f32>) {
-        const MAX_FLOATS: usize = 16 * 1024 * 1024;
-        if v.capacity() > MAX_FLOATS {
-            return;
-        }
-        // Recently released outputs also need room. Evict older sizes
-        // instead of letting stale buffers pin the entire cache.
-        let mut total = v.capacity() + self.0.iter().map(Vec::capacity).sum::<usize>();
-        while total > MAX_FLOATS {
-            total -= self.0.remove(0).capacity();
-        }
-        self.0.push(v);
-    }
 }
 
 struct Program {
@@ -305,6 +252,17 @@ impl Slots {
                         .with_context(|| format!("unknown input {key}"))
                 })
                 .collect::<Result<Vec<_>>>()?;
+            if node.op == "ConstantOfShape" {
+                ensure!(ids.len() == 1, "invalid ConstantOfShape input");
+                if let Some(t) = node
+                    .attrs
+                    .iter_mut()
+                    .find(|a| a.name == "value")
+                    .and_then(|a| a.t.take())
+                {
+                    ids.push(self.add(Some(Value::constant(t)?)));
+                }
+            }
             let body = if node.op == "Loop" {
                 let body = node
                     .attrs
@@ -354,6 +312,7 @@ impl Slots {
             .filter(|&id| id < start && !self.constants[id])
             .collect();
         math::fuse(&mut steps, &uses, self);
+        index::fuse(&mut steps, &uses, self);
         let mut last = HashMap::new();
         for (i, s) in steps.iter().enumerate() {
             for &id in s.reads().chain(&s.outputs) {
@@ -395,7 +354,7 @@ impl Program {
             let results = if let Some(body) = &mut step.body {
                 body.iterate(slots, &step.inputs, device)
             } else {
-                let args: Vec<_> = step.inputs.iter().map(|&id| &slots[id]).collect();
+                let args: SmallVec<[_; 32]> = step.inputs.iter().map(|&id| &slots[id]).collect();
                 ops::eval(
                     &step.node,
                     &args,
@@ -411,6 +370,7 @@ impl Program {
                 step.node.op
             );
             for (value, &id) in results.into_iter().zip(&step.outputs) {
+                self.scratch.release(&mut slots[id].data);
                 slots[id] = value;
             }
             for &id in &step.release {
@@ -425,21 +385,25 @@ impl Program {
         slots: &mut [Value],
         ids: &[usize],
         device: Option<&Accelerator>,
-    ) -> Result<Vec<Value>> {
+    ) -> Result<Results> {
         ensure!(
             ids.len() >= 2 && self.inputs.len() == ids.len() && self.outputs.len() == ids.len() - 1,
             "expected bounded loop without scan outputs"
         );
         let count = slots[ids[0]].int()?;
         let mut condition = slots[ids[1]].clone();
-        let mut carried: Vec<_> = ids[2..].iter().map(|&i| slots[i].clone()).collect();
+        let mut carried: Results = ids[2..].iter().map(|&i| slots[i].clone()).collect();
         for i in 0..count {
             if !condition.condition()? {
                 break;
             }
-            slots[self.inputs[0]] = Value::new(vec![], vec![i]);
+            self.scratch.release(&mut slots[self.inputs[0]].data);
+            self.scratch.release(&mut slots[self.inputs[1]].data);
+            let counter = self.scratch.copy(&[i]);
+            slots[self.inputs[0]] = self.scratch.value(Shape::new(), counter);
             slots[self.inputs[1]] = condition;
             for (&id, value) in self.inputs[2..].iter().zip(carried.drain(..)) {
+                self.scratch.release(&mut slots[id].data);
                 slots[id] = value;
             }
             self.run(slots, device)?;
@@ -509,7 +473,11 @@ impl Executable for Runner {
         self.device.as_ref().map_or("CPU", |d| &d.name)
     }
     fn run(&mut self, input: &[f32], outputs: &mut [Tensor]) -> Result<()> {
-        self.slots[self.program.inputs[0]] = Value::new(self.input.clone(), input.to_vec());
+        let data = self.program.scratch.copy(input);
+        self.slots[self.program.inputs[0]] = self
+            .program
+            .scratch
+            .value(Shape::from_slice(&self.input), data);
         #[cfg(not(target_family = "wasm"))]
         self.pool
             .install(|| self.program.run(&mut self.slots, self.device.as_ref()))?;
@@ -538,7 +506,8 @@ impl Executable for Runner {
         }
         for (&slot, out) in self.program.outputs.iter().zip(outputs) {
             let v = &mut self.slots[slot];
-            out.shape.clone_from(&v.shape);
+            out.shape.clear();
+            out.shape.extend_from_slice(&v.shape);
             match &mut v.data {
                 Data::F(data) => {
                     // A direct constant can be unique, and a view or loop
@@ -547,9 +516,7 @@ impl Executable for Runner {
                         && let Some(values) = Arc::get_mut(data)
                     {
                         let old = std::mem::replace(&mut out.data, std::mem::take(values));
-                        if old.capacity() >= 16384 {
-                            self.program.scratch.recycle(old);
-                        }
+                        self.program.scratch.recycle(old);
                     } else {
                         out.data.clone_from(data);
                     }

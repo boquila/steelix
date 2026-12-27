@@ -5,7 +5,10 @@ use super::{Command, Executable, Kernel, Plan, Result, Tensor};
 use crate::arena;
 use anyhow::{Context, ensure};
 use ash::vk;
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+};
 use wgpu::{
     self as w, BufferUses as Uses,
     hal::{self, Device as _, api::Vulkan},
@@ -27,17 +30,16 @@ struct Staging {
 // work while the host is accessing it.
 unsafe impl Send for Staging {}
 
-// Shared, immutable host views are lent only after the queue fence.
-// They live inside Replay and never leave the exclusive runner. A new
-// submission or unmap requires the previous borrow to have ended.
-struct Readback(Staging);
+// Static runners own their maps exclusively and may lend immutable
+// readback views. Dynamic runners share maps under a session lock and
+// always copy the result before releasing that lock.
+struct Mapping(Staging);
 
-// SAFETY: this wrapper exposes only shared reads of a coherent mapping.
-// Neither the owner nor the owning Tensor can be cloned by the caller.
-unsafe impl Sync for Readback {}
-// A reader can only observe immutable bytes, even if a different reader panics.
-impl std::panic::RefUnwindSafe for Readback {}
-impl AsRef<[f32]> for Readback {
+// SAFETY: Host access is serialized with submission and fence completion.
+// Only static readbacks expose shared references outside their runner.
+unsafe impl Sync for Mapping {}
+impl std::panic::RefUnwindSafe for Mapping {}
+impl AsRef<[f32]> for Mapping {
     fn as_ref(&self) -> &[f32] {
         let ptr = self.0.mapping.as_ref().unwrap().ptr.cast::<f32>();
         // SAFETY: compile checks alignment and length. Staging owns this
@@ -71,19 +73,6 @@ impl Staging {
         }
     }
 
-    fn pair(device: &w::Device, input: usize, output: usize) -> Option<(Self, Self)> {
-        let upload = Self::new(device, input, Uses::MAP_WRITE | Uses::COPY_SRC).ok()?;
-        let readback = Self::new(device, output, Uses::MAP_READ | Uses::COPY_DST).ok()?;
-        let map = readback.mapping.as_ref()?;
-        if !upload.mapping.as_ref()?.is_coherent
-            || !map.is_coherent
-            || !map.ptr.as_ptr().cast::<f32>().is_aligned()
-        {
-            return None;
-        }
-        Some((upload, readback))
-    }
-
     fn initialize(&mut self) {
         let map = self.mapping.as_ref().unwrap();
         assert!(map.is_coherent);
@@ -96,13 +85,51 @@ impl Staging {
         // SAFETY: this wrapper retains the live HAL buffer.
         unsafe { self.buffer.as_ref().unwrap().raw_handle() }
     }
+}
 
-    fn bytes(&mut self) -> &mut [u8] {
-        // SAFETY: the upload map covers the entire allocation. Replay
-        // serializes host access and device access with a fence.
-        unsafe {
-            std::slice::from_raw_parts_mut(self.mapping.as_ref().unwrap().ptr.as_ptr(), self.len)
-        }
+type Maps = (Arc<Mapping>, Arc<Mapping>);
+
+// Recorded Vulkan commands retain their original buffer handles. Grow a
+// map only when necessary and keep earlier generations alive via Replay.
+#[derive(Clone, Default)]
+pub(super) struct Pool(Arc<Mutex<Cache>>);
+
+impl Pool {
+    fn lock(&self) -> Result<std::sync::MutexGuard<'_, Cache>> {
+        let cache = self
+            .0
+            .lock()
+            .map_err(|_| anyhow::anyhow!("staging lock poisoned"))?;
+        ensure!(!cache.quarantined, "Vulkan submission status unknown");
+        Ok(cache)
+    }
+}
+
+#[derive(Default)]
+struct Cache {
+    maps: Option<Maps>,
+    quarantined: bool,
+}
+
+impl Cache {
+    fn pair(&self, device: &w::Device, input: usize, output: usize) -> Option<Maps> {
+        let buffer = |old: Option<&Arc<Mapping>>, len, usage| {
+            if let Some(old) = old
+                && old.0.len >= len
+                && &old.0.device == device
+            {
+                return Some(old.clone());
+            }
+            let slot = Staging::new(device, len, usage).ok()?;
+            let map = slot.mapping.as_ref()?;
+            (map.is_coherent && map.ptr.as_ptr().cast::<f32>().is_aligned())
+                .then(|| Arc::new(Mapping(slot)))
+        };
+        let maps = self.maps.as_ref();
+        Some((
+            buffer(maps.map(|m| &m.0), input, Uses::MAP_WRITE | Uses::COPY_SRC)?,
+            buffer(maps.map(|m| &m.1), output, Uses::MAP_READ | Uses::COPY_DST)?,
+        ))
     }
 }
 
@@ -164,8 +191,9 @@ struct Replay {
     layout: vk::DescriptorSetLayout,
     pipeline_layout: vk::PipelineLayout,
     pipelines: Vec<vk::Pipeline>,
-    upload: Staging,
-    readback: Arc<Readback>,
+    upload: Arc<Mapping>,
+    input: usize,
+    readback: Arc<Mapping>,
     views: Vec<Tensor>,
     sizes: Vec<usize>,
     _storage: w::Buffer,
@@ -327,16 +355,33 @@ pub(super) fn compile(
     device: &w::Device,
     queue: &w::Queue,
     name: &str,
+    pool: Option<&Pool>,
 ) -> Result<Option<Box<dyn Executable>>> {
-    compile_with_limits(
+    let guard = pool.map(Pool::lock).transpose()?;
+    let empty = Cache::default();
+    let cache = guard.as_deref().unwrap_or(&empty);
+    let Some(runner) = compile_with_limits(
         p,
         commands,
         device,
         queue,
         name,
         &device.limits(),
-        Staging::pair,
-    )
+        |d, i, o| cache.pair(d, i, o),
+    )?
+    else {
+        return Ok(None);
+    };
+    if let (Some(pool), Some(mut cache)) = (pool, guard) {
+        let replay = runner.0.as_ref().unwrap();
+        cache.maps = Some((replay.upload.clone(), replay.readback.clone()));
+        Ok(Some(Box::new(Shared {
+            runner,
+            pool: pool.clone(),
+        })))
+    } else {
+        Ok(Some(Box::new(runner)))
+    }
 }
 
 fn compile_with_limits(
@@ -346,8 +391,8 @@ fn compile_with_limits(
     queue: &w::Queue,
     name: &str,
     limits: &w::Limits,
-    staging: impl FnOnce(&w::Device, usize, usize) -> Option<(Staging, Staging)>,
-) -> Result<Option<Box<dyn Executable>>> {
+    staging: impl FnOnce(&w::Device, usize, usize) -> Option<Maps>,
+) -> Result<Option<Runner>> {
     if commands.is_empty() {
         return Ok(None);
     }
@@ -481,7 +526,8 @@ fn compile_with_limits(
         pipeline_layout: vk::PipelineLayout::null(),
         pipelines: vec![],
         upload,
-        readback: Arc::new(Readback(readback)),
+        input,
+        readback,
         views: Vec::with_capacity(sizes.len()),
         sizes,
         _storage: storage,
@@ -492,8 +538,11 @@ fn compile_with_limits(
 
     // Recording doesn't submit any work. Touch the mapped pages after
     // compilation releases its scratch memory, before creating host views.
-    replay.upload.initialize();
-    Arc::get_mut(&mut replay.readback).unwrap().0.initialize();
+    for map in [&mut replay.upload, &mut replay.readback] {
+        if let Some(m) = Arc::get_mut(map) {
+            m.0.initialize();
+        }
+    }
     let mut offset = 0;
     for (shape, &size) in p.output_shapes.iter().zip(&replay.sizes) {
         replay.views.push(Tensor::from_shared(
@@ -504,7 +553,7 @@ fn compile_with_limits(
         offset += size / 4;
     }
 
-    Ok(Some(Box::new(Runner(Some(Box::new(replay))))))
+    Ok(Some(Runner(Some(Box::new(replay)))))
 }
 
 impl Replay {
@@ -662,11 +711,11 @@ impl Replay {
             d.begin_command_buffer(cmd, &Default::default())?;
             d.cmd_copy_buffer(
                 cmd,
-                self.upload.raw(),
+                self.upload.0.raw(),
                 storage,
                 &[vk::BufferCopy::default()
                     .dst_offset(ranges[p.input].offset)
-                    .size(self.upload.len as u64)],
+                    .size(self.input as u64)],
             );
             let access = Access::SHADER_READ | Access::SHADER_WRITE;
             barrier(
@@ -829,7 +878,10 @@ impl Runner {
             .0
             .as_mut()
             .context("Vulkan submission status unknown")?;
-        write(graph.upload.bytes());
+        // SAFETY: the upload map covers input bytes and is private to
+        // this runner or exclusively locked by Shared for this call.
+        let ptr = graph.upload.0.mapping.as_ref().unwrap().ptr;
+        write(unsafe { std::slice::from_raw_parts_mut(ptr.as_ptr(), graph.input) });
         // SAFETY: exclusive queue access. Host-coherent writes precede
         // submission. The host reads only after the recorded host barrier
         // and fence. A failed wait must also drain the queue before reuse.
@@ -865,30 +917,62 @@ impl Executable for Runner {
     fn run(&mut self, input: &[f32], outputs: &mut [Tensor]) -> Result<()> {
         copy_outputs(self.submit(input)?, outputs)
     }
+}
 
-    fn run_parts(&mut self, parts: &[&[f32]], outputs: &mut [Tensor]) -> Result<()> {
+// Never lend shared mappings across a call. A failed drain quarantines
+// every runner using the same queue, including older map generations.
+struct Shared {
+    runner: Runner,
+    pool: Pool,
+}
+
+impl Shared {
+    fn execute(
+        &mut self,
+        parts: &[&[f32]],
+        read: impl FnOnce(&Replay) -> Result<()>,
+    ) -> Result<()> {
+        let mut cache = self.pool.lock()?;
         let n = parts
             .iter()
             .try_fold(0usize, |s, v| s.checked_add(std::mem::size_of_val(*v)));
         ensure!(
-            n == Some(
-                self.0
-                    .as_mut()
-                    .context("Vulkan submission status unknown")?
-                    .upload
-                    .bytes()
-                    .len()
-            ),
+            n == self.runner.0.as_ref().map(|r| r.input),
             "invalid input length"
         );
-        let graph = self.upload(|mut dst| {
-            for part in parts {
-                let (head, tail) = dst.split_at_mut(std::mem::size_of_val(*part));
-                head.copy_from_slice(bytemuck::cast_slice(part));
-                dst = tail;
-            }
-        })?;
-        copy_outputs(graph, outputs)
+        let result = self
+            .runner
+            .upload(|mut dst| {
+                for part in parts {
+                    let (head, tail) = dst.split_at_mut(std::mem::size_of_val(*part));
+                    head.copy_from_slice(bytemuck::cast_slice(part));
+                    dst = tail;
+                }
+            })
+            .and_then(read);
+        cache.quarantined = self.runner.0.is_none();
+        result
+    }
+}
+
+impl Executable for Shared {
+    fn device_name(&self) -> &str {
+        self.runner.device_name()
+    }
+    fn run(&mut self, input: &[f32], outputs: &mut [Tensor]) -> Result<()> {
+        self.execute(&[input], |graph| copy_outputs(graph, outputs))
+    }
+    fn run_into(&mut self, parts: &[&[f32]], dst: &mut Vec<f32>, len: usize) -> Result<()> {
+        self.execute(parts, |graph| {
+            let [view] = graph.views.as_slice() else {
+                anyhow::bail!("expected one output")
+            };
+            let values = view.as_slice();
+            ensure!(values.len() == len, "incorrect output buffer size");
+            dst.clear();
+            dst.extend_from_slice(values);
+            Ok(())
+        })
     }
 }
 
@@ -1178,6 +1262,70 @@ fn mixed_empty_and_live_results_on_wgpu() {
 }
 
 #[test]
+#[ignore = "requires a Vulkan WGPU adapter"]
+fn shared_maps_use_each_plans_lengths_and_survive_growth() -> Result<()> {
+    use crate::backend::{Map, Op, Slot, Step};
+    let (adapter, device, queue) = super::Wgpu::open()?;
+    let info = adapter.get_info();
+    if info.backend != w::Backend::Vulkan {
+        return Ok(());
+    }
+    let pool = Pool::default();
+    let make = |n| -> Result<_> {
+        let step = Step {
+            op: Op::Map(Map::Neg),
+            src: vec![0],
+            dst: 1,
+            len: n,
+        };
+        let mut plan = Plan {
+            slots: vec![
+                Slot {
+                    size: n,
+                    initial: None
+                };
+                2
+            ],
+            steps: vec![],
+            input: 0,
+            input_shape: vec![n],
+            outputs: vec![1],
+            output_shapes: vec![vec![n]],
+        };
+        let runner = compile(
+            &mut plan,
+            &[Command::new(&step)],
+            &device,
+            &queue,
+            &info.name,
+            Some(&pool),
+        )?
+        .context("no coherent maps")?;
+        assert!(!runner.lends_outputs());
+        Ok(runner)
+    };
+    let mut full = make(9)?;
+    let maps = pool.lock()?.maps.clone().unwrap();
+    let mut short = make(3)?;
+    let cached = pool.lock()?.maps.clone().unwrap();
+    assert!(Arc::ptr_eq(&maps.0, &cached.0) && Arc::ptr_eq(&maps.1, &cached.1));
+    let mut large = make(24)?;
+    let mut output = Vec::with_capacity(24);
+    assert!(short.run_into(&[&[1.; 9]], &mut output, 3).is_err());
+    for x in [2., -4.] {
+        large.run_into(&[&[x; 24]], &mut output, 24)?;
+        assert_eq!(output, [-x; 24]);
+        short.run_into(&[&[x], &[1., 3.]], &mut output, 3)?;
+        assert_eq!(output, [-x, -1., -3.]);
+        full.run_into(&[&[x; 9]], &mut output, 9)?;
+        assert_eq!(output, [-x; 9]);
+    }
+    pool.lock()?.quarantined = true;
+    assert!(short.run_into(&[&[1.; 3]], &mut output, 3).is_err());
+    Ok(())
+}
+
+#[test]
 #[ignore = "requires a WGPU adapter"]
 fn multipart_and_aliased_results_survive_reuse_on_wgpu() -> Result<()> {
     use crate::backend::{Backend, ImportedPlan, Map, Op, Slot, Step};
@@ -1295,10 +1443,10 @@ fn multipart_and_aliased_results_survive_reuse_on_wgpu() -> Result<()> {
         &queue,
         &info.name,
         &limits,
-        Staging::pair,
+        |d, i, o| Cache::default().pair(d, i, o),
     )?
     .unwrap();
-    check(exec, &mut buffers)
+    check(Box::new(exec), &mut buffers)
 }
 
 #[test]

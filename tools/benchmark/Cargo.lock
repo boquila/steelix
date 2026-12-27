@@ -1064,6 +1064,7 @@ dependencies = [
  "pollster",
  "prost",
  "rayon",
+ "smallvec",
  "wgpu",
  "windows-sys 0.61.2",
 ]

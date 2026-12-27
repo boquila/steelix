@@ -34,7 +34,7 @@ pub(super) fn fuse(steps: &mut Vec<Step>, uses: &HashMap<usize, usize>, slots: &
         let a = attr(&s[0].node, "axis", 0);
         let constant = |id: usize, data: &[i64]| {
             slots.constants[id]
-                && slots.values[id].shape == [data.len()]
+                && slots.values[id].shape.as_slice() == [data.len()]
                 && slots.values[id].ints().is_ok_and(|v| v == data)
         };
         if attr(&s[11].node, "axis", i64::MIN) != a || !constant(s[0].inputs[1], &[1, 1]) {
@@ -113,7 +113,7 @@ impl Rotation {
                         }
                     }
                 });
-            return Ok(Value::new(v.shape.clone(), out));
+            return Ok(scratch.value(v.shape.clone(), out));
         }
         let mut values = x.iter().map(|v| (*v).clone()).collect::<Vec<_>>();
         values.push(Value::new(vec![2], vec![1i64, 1]));

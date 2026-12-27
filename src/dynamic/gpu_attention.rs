@@ -10,7 +10,7 @@ pub(super) fn run(
     dims @ [groups, m, k, tokens, n]: [usize; 5],
     scale: f32,
     inputs: [&[f32]; 3],
-    out: &mut Tensor,
+    out: &mut Vec<f32>,
 ) -> Result<()> {
     let len = size(&[groups, m, n])?;
     ensure!(
@@ -20,7 +20,6 @@ pub(super) fn run(
             && k == n
             && (16..=32).contains(&n)
             && inputs.iter().all(|x| x.len() == len)
-            && out.as_slice().len() == len
             && len * 3 < MAX_ELEMENTS,
         "invalid packed attention dimensions"
     );
@@ -48,7 +47,7 @@ pub(super) fn run(
             input: 0,
             input_shape: vec![input_len],
             outputs: vec![1],
-            output_shapes: vec![out.shape().to_vec()],
+            output_shapes: vec![vec![groups, m, n]],
         })?;
         *cache = Some((dims, runner));
     }
@@ -58,7 +57,7 @@ pub(super) fn run(
         .as_mut()
         .unwrap()
         .1
-        .run_parts(&[q, kt, v, &[scale]], std::slice::from_mut(out))
+        .run_into(&[q, kt, v, &[scale]], out, len)
 }
 
 #[cfg(test)]
@@ -92,7 +91,7 @@ mod tests {
         let mut cache = None;
         for (t, scale) in [(289, -0.5), (289, 0.2), (257, 0.125)] {
             let x: [_; 3] = std::array::from_fn(|i| vec![i as f32; t * 19]);
-            let mut out = Tensor::from_array(([1, t, 19], vec![0.; t * 19]))?;
+            let mut out = Vec::new();
             run(
                 &device,
                 &mut cache,
@@ -122,8 +121,8 @@ mod tests {
             });
             let [q, kt, v] = x.each_ref().map(Vec::as_slice);
             let mut expected = vec![0.; len];
-            attention::run(dims, 0.25, q, kt, v, &mut expected)?;
-            let mut out = Tensor::from_array(([2, t, width], vec![0.; len]))?;
+            attention::run(dims, 0.25, q, kt, v, &mut expected, &mut Scratch::default())?;
+            let mut out = Vec::new();
             run(&device, &mut None, dims, 0.25, [q, kt, v], &mut out)?;
             assert!(
                 out.as_slice()
