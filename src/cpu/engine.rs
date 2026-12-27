@@ -28,7 +28,7 @@ use super::pack;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 mod simd;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-pub(super) use simd::{attention_rows, gather::gather_rows};
+pub(super) use simd::{attention_rows, gather::gather_rows, temporal::convolve_rows};
 
 pub(super) struct Cpu {
     pub threads: usize,

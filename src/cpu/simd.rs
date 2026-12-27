@@ -13,6 +13,7 @@ pub(super) mod stem;
 #[cfg(test)]
 mod stem_tests;
 mod strips;
+pub(in crate::cpu) mod temporal;
 pub(super) mod transpose;
 pub(super) mod window;
 pub(super) mod winograd;

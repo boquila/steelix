@@ -153,44 +153,28 @@ pub(crate) fn execute<'a>(op: &Op, src: impl Fn(usize) -> &'a [f32], dst: &mut [
 }
 
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-pub(crate) fn gather_rows(
-    dims: [usize; 2],
-    rows: &[(usize, usize)],
-    x: &[f32],
-    w: &[f32],
-    dst: &mut [f32],
-) -> bool {
-    // SAFETY: Each implementation checks all row indices before issuing
-    // vector loads. Select only instructions supported on this processor.
-    #[cfg(target_arch = "x86_64")]
-    if use_wide() {
-        unsafe { wide::gather_rows(dims, rows, x, w, dst) };
-        return true;
-    }
-    if narrow::enabled() {
-        unsafe { standard::gather_rows(dims, rows, x, w, dst) };
-        return true;
-    }
-    false
+macro_rules! row_kernels {
+    ($(fn $name:ident($($arg:ident:$ty:ty),*);)*) => {$(
+        pub(crate) fn $name($($arg:$ty),*) -> bool {
+            // SAFETY: Each kernel validates the views before vector loads.
+            // Select only instructions supported on this processor.
+            #[cfg(target_arch = "x86_64")]
+            if use_wide() {
+                unsafe {wide::$name($($arg),*)};
+                return true;
+            }
+            if narrow::enabled() {
+                unsafe {standard::$name($($arg),*)};
+                return true;
+            }
+            false
+        }
+    )*};
 }
 
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-pub(crate) fn attention_rows(
-    dims: [usize; 3],
-    scale: f32,
-    inputs: [&[f32]; 3],
-    dst: &mut [f32],
-) -> bool {
-    // SAFETY: Each engine checks the slice lengths before using vector loads.
-    // Only select its entry point if the processor supports its instructions.
-    #[cfg(target_arch = "x86_64")]
-    if use_wide() {
-        unsafe { wide::attention_rows(dims, scale, inputs, dst) };
-        return true;
-    }
-    if narrow::enabled() {
-        unsafe { standard::attention_rows(dims, scale, inputs, dst) };
-        return true;
-    }
-    false
+row_kernels! {
+    fn gather_rows(dims: [usize; 2], rows: &[(usize, usize)], x: &[f32], w: &[f32], dst: &mut [f32]);
+    fn attention_rows(dims: [usize; 3], scale: f32, inputs: [&[f32]; 3], dst: &mut [f32]);
+    fn convolve_rows(dims: [usize; 5], x: &[f32], w: &[f32], b: Option<&[f32]>, dst: &mut [f32]);
 }

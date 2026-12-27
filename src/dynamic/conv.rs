@@ -134,6 +134,39 @@ impl Plan {
             })
             .transpose()?;
 
+        // Contiguous output runs can read the original channels directly.
+        // Only pad the signal once instead of copying each overlapping tap.
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        if self.stride == 1
+            && self.pitch == 1
+            && self.crop == 0
+            && length >= 96
+            && depth * kernel >= 32
+            && (filters / self.groups).is_multiple_of(8)
+        {
+            let stride = length.next_multiple_of(48) + (kernel - 1) * self.dilation;
+            if self.pad + width <= stride
+                && let Ok(len) = size(&[channels, stride])
+            {
+                let mut padded = scratch.buffer::<f32>(len);
+                let dims = [length, filters / self.groups, depth, kernel, self.dilation];
+                let done = data
+                    .chunks_exact(channels * width)
+                    .zip(out.chunks_exact_mut(filters * length))
+                    .all(|(src, dst)| {
+                        padded
+                            .par_chunks_exact_mut(stride)
+                            .zip(src.par_chunks_exact(width))
+                            .for_each(|(row, x)| row[self.pad..][..width].copy_from_slice(x));
+                        crate::cpu::convolve_rows(dims, &padded, weights, bias, dst)
+                    });
+                scratch.recycle(padded);
+                if done {
+                    return Ok(scratch.value(shape, out));
+                }
+            }
+        }
+
         // Bound the sliding window matrix even for a long sequence. Align
         // panels to pairs of 16 lanes and reuse them across all filters.
         let columns = (length + self.crop).div_ceil(self.pitch);

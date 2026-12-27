@@ -1,0 +1,121 @@
+//! Slide a bank of filters directly over contiguous channels. Padding
+//! includes the final partial vector so every tap is one full-width load.
+use super::v;
+use rayon::prelude::*;
+
+#[test]
+fn grouped_dilated_windows_and_masked_tails() {
+    if !v::enabled() {
+        return;
+    }
+    let data = |n: usize| {
+        (0..n)
+            .map(|i| (i * 13 % 67) as f32 / 31. - 1.)
+            .collect::<Vec<_>>()
+    };
+    let weights = data(16 * 7 * 5);
+    let bias = data(16);
+    for (length, dilation) in [(96usize, 1), (107, 3), (129, 5)] {
+        let stride = length.next_multiple_of(48) + 4 * dilation;
+        let x = data(2 * 7 * stride);
+        let mut y = vec![0.; 16 * length];
+        // SAFETY: v::enabled checks this engine's feature set above.
+        unsafe {
+            convolve_rows(
+                [length, 8, 7, 5, dilation],
+                &x,
+                &weights,
+                Some(&bias),
+                &mut y,
+            );
+        }
+        for (f, row) in y.chunks_exact(length).enumerate() {
+            for (j, &v) in row.iter().enumerate() {
+                let mut sum = 0.;
+                for t in 0..35 {
+                    let a = x[(f / 8 * 7 + t / 5) * stride + j + t % 5 * dilation];
+                    sum = a.mul_add(weights[f * 35 + t], sum);
+                }
+                assert_eq!(v, sum + bias[f]);
+            }
+        }
+    }
+}
+
+vectorized! {
+    pub(in crate::cpu) fn convolve_rows(
+        [length, filters, depth, kernel, dilation]: [usize; 5],
+        input: &[f32],
+        weights: &[f32],
+        bias: Option<&[f32]>,
+        dst: &mut [f32],
+    ) {
+        assert!(kernel > 0 && length > 0 && filters > 0 && depth > 0);
+        let rows = if v::NARROW { 4 } else { 8 };
+        let count = dst.len() / length;
+        let groups = count / filters;
+        let k = depth.checked_mul(kernel).unwrap();
+        let stride = length.checked_next_multiple_of(48).unwrap()
+            .checked_add((kernel - 1).checked_mul(dilation).unwrap()).unwrap();
+        let pitch = depth.checked_mul(stride).unwrap();
+        assert!(filters.is_multiple_of(rows) && count.is_multiple_of(filters) && count > 0);
+        assert_eq!(groups.checked_mul(pitch), Some(input.len()));
+        assert_eq!(count.checked_mul(k), Some(weights.len()));
+        assert!(bias.is_none_or(|b| b.len() == count));
+        dst.par_chunks_exact_mut(rows * length).enumerate().for_each(|(i, out)| {
+            let f = i * rows;
+            let x = &input[f / filters * pitch..];
+            let w = &weights[f * k..];
+            let b = bias.map(|a| &a[f..]);
+            let dims = [length, stride, depth, kernel, dilation];
+            // SAFETY: Each block lies within one group. All its input rows,
+            // filter taps and optional biases are present as checked above.
+            unsafe {
+                if v::NARROW { tile::<4, 1>(dims, x, w, b, out) }
+                else { tile::<8, 3>(dims, x, w, b, out) }
+            }
+        });
+    }
+}
+
+vectorized! {
+    unsafe fn tile<const R: usize, const V: usize>(
+        [length, stride, depth, kernel, dilation]: [usize; 5],
+        x: &[f32],
+        weights: &[f32],
+        bias: Option<&[f32]>,
+        dst: &mut [f32],
+    ) {
+        let k = depth * kernel;
+        // SAFETY: The caller pads each input row to a multiple of V*16
+        // plus the maximum tap offset, and provides R full output rows.
+        unsafe {
+            for j in (0..length).step_by(V * 16) {
+                let mut sums = [[v::zero(); V]; R];
+                for c in 0..depth {
+                    let p = x.as_ptr().add(c * stride + j);
+                    for t in 0..kernel {
+                        let samples: [_; V] = std::array::from_fn(|i|
+                            v::load(p.add(t * dilation + i * 16)));
+                        for (r, row) in sums.iter_mut().enumerate() {
+                            let w = v::splat(*weights.as_ptr().add(r * k + c * kernel + t));
+                            for i in 0..V {
+                                row[i] = v::fmadd(samples[i], w, row[i]);
+                            }
+                        }
+                    }
+                }
+                for (r, row) in sums.iter().enumerate() {
+                    let b = v::splat(bias.map_or(0., |b| b[r]));
+                    for (i, &v) in row.iter().enumerate() {
+                        let col = j + i * 16;
+                        if col < length {
+                            let mask = ((1u32 << (length - col).min(16)) - 1) as u16;
+                            v::mask_store(dst.as_mut_ptr().add(r * length + col), mask, v::add(v, b));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
