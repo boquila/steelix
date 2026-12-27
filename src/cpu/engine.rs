@@ -22,6 +22,8 @@ mod sequence;
 mod stitch;
 mod traffic;
 mod transform;
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+mod wasm;
 
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 use super::pack;
@@ -950,6 +952,10 @@ pub(crate) fn execute<'a>(op: &Op, src: impl Fn(usize) -> &'a [f32], dst: &mut [
 // Read the first input directly. Share one operator implementation and
 // its Rayon jobs across the different closures used by import and inference.
 fn evaluate<'a>(op: &Op, x: &[f32], src: &dyn Fn(usize) -> &'a [f32], dst: &mut [f32]) {
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    if wasm::run(op, x, src, dst) {
+        return;
+    }
     match *op {
         Op::RmsNorm { width, epsilon } => sequence::rms(width, epsilon, x, src(1), dst),
         Op::CumSum { width, inner } => sequence::cumsum(width, inner, x, dst),

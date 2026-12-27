@@ -61,6 +61,8 @@ Build the same Rust library with `rustup target add wasm32-unknown-unknown` and 
 | Single-threaded WebAssembly CPU | `Session::from_memory(bytes)?` then `session.infer(input)?` |
 | Browser WebGPU | `steelix::gpu::WebGpuSession::from_memory(bytes).await?` then `session.infer(input).await?` |
 
+For browsers with SIMD128, set `CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS="-C target-feature=+simd128"` before building. This lets the CPU process four floats per instruction and enables specialized matrix multiplication, dense convolution and depthwise convolution kernels. Leave it unset for a portable scalar build. The browser must support the instructions in the selected build.
+
 WebGPU requires an adapter, one fixed-size FP32 input and FP32 outputs. It yields to the browser while waiting for the device. CI runs the [Rust inference tests](../tests/inference.rs) in Chromium with SwiftShader, a software WebGPU adapter.
 
 ## Model support
