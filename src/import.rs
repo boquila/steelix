@@ -35,7 +35,7 @@ struct Builder {
     integral: HashSet<String>,
     // Signedness of tensors that store exact bytes in FP32.
     bytes: HashMap<String, bool>,
-    block_weights: HashMap<String, Data>,
+    packed: HashMap<String, Data>,
     private_weights: HashSet<usize>,
 }
 
@@ -391,10 +391,10 @@ pub(crate) fn load_from(
         opset,
         integral: HashSet::new(),
         bytes: HashMap::new(),
-        block_weights: HashMap::new(),
+        packed: HashMap::new(),
         private_weights: HashSet::new(),
     };
-    let mut uses = HashMap::new();
+    let mut uses = HashMap::<_, usize>::new();
     for key in g
         .nodes
         .iter()
@@ -463,7 +463,11 @@ pub(crate) fn load_from(
             let shape = dims(&t.dims)?;
             let bytes = quant::bytes(t, size(&shape)?)?;
             let data = b.packed_blocks(&bytes, shape)?;
-            b.block_weights.insert(name, data);
+            b.packed.insert(name, data);
+        } else if !has_subgraphs
+            && let Some(data) = b.table(&name, &mut t, &g.nodes, &uses, &mut skip)?
+        {
+            b.packed.insert(name, data);
         } else {
             b.constant(&name, t).with_context(|| name.clone())?;
         }
@@ -956,6 +960,12 @@ impl Builder {
                     .and_then(|a| a.t.clone())
                     .context("expected tensor constant")?,
             );
+        }
+        if !self.packed.is_empty()
+            && let Some(data) = self.table_op(n)?
+        {
+            self.values.insert(name, data);
+            return Ok(());
         }
         let x = self.get(n.arg(0)?)?;
         let d = match n.op.as_str() {

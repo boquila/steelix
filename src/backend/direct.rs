@@ -371,6 +371,29 @@ impl Step {
                             && live[id] >= n / h / w
                     })
             }
+            PackedGather {
+                width,
+                inner,
+                format,
+            } => {
+                let count = elements(&[width, inner])?;
+                let words = if matches!(format, super::TableFormat::Bfloat16) {
+                    if !width.is_multiple_of(32) {
+                        return None;
+                    }
+                    count / 2
+                } else {
+                    if !inner.is_multiple_of(4) {
+                        return None;
+                    }
+                    count / 4
+                };
+                need(&[words, rows(inner)?])
+            }
+            BfloatProjection { k, n: cols } => {
+                cols.is_multiple_of(32)
+                    && need(&[elements(&[rows(cols)?, k])?, elements(&[k, cols])? / 2])
+            }
             Gather {
                 width,
                 inner,

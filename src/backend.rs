@@ -187,6 +187,12 @@ pub enum Reduction {
     Max,
     ArgMax,
 }
+#[derive(Debug, Clone, Copy)]
+pub enum TableFormat {
+    UInt8,
+    Int8,
+    Bfloat16,
+}
 
 /// The cache stores heads contiguously, the new projection stores tokens contiguously.
 #[derive(Debug, Clone, Copy)]
@@ -255,6 +261,17 @@ pub enum Op {
         width: usize,
         inner: usize,
         indices: usize,
+    },
+    /// Gather whole rows of a losslessly packed table.
+    PackedGather {
+        width: usize,
+        inner: usize,
+        format: TableFormat,
+    },
+    /// Multiply by the transpose of a table of 32-row BF16 panels.
+    BfloatProjection {
+        k: usize,
+        n: usize,
     },
     /// Independent row indices for each outer block of a batched table.
     GatherRows {

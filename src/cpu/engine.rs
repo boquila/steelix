@@ -951,7 +951,26 @@ fn evaluate<'a>(op: &Op, x: &[f32], src: &dyn Fn(usize) -> &'a [f32], dst: &mut 
         return;
     }
     match *op {
-        Op::MatMulNBits { .. }
+        Op::BfloatProjection { k, n } => {
+            let weights = &src(1)[..k * n / 2];
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+            if v::enabled() {
+                // SAFETY: Panel packing is identical to a compressed CPU projection.
+                unsafe {
+                    simd::linear::<false>(Panels::Direct, [dst.len() / n, k, n], x, weights, dst);
+                }
+                return;
+            }
+            dst.par_iter_mut().enumerate().for_each(|(i, out)| {
+                *out = x[i / n * k..][..k]
+                    .iter()
+                    .enumerate()
+                    .map(|(j, &a)| a * super::quant::bfloat(weights, k, i % n, j))
+                    .sum();
+            });
+        }
+        Op::PackedGather { .. }
+        | Op::MatMulNBits { .. }
         | Op::QuantizationRange { .. }
         | Op::LinearQuantization { .. }
         | Op::PackedMatMulInteger { .. }

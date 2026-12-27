@@ -11,6 +11,8 @@ fn byte(name: &str, dims: &[i64], data: Vec<u8>) -> Tensor {
 }
 
 fn quantized<B: Backend + 'static>(backend: impl Fn() -> B) {
+    shared_table(backend());
+    byte_rows(backend());
     for (k, n, bits, asymmetric) in [
         (96, 12, 4, false),
         (37, 5, 4, true),
@@ -99,6 +101,83 @@ fn quantized<B: Backend + 'static>(backend: impl Fn() -> B) {
     let out = session.run(inputs![x]).unwrap();
     assert_eq!(out[0].as_slice(), [0., 3., -128., -128., 127., 127.]);
     assert_eq!(out[1].as_slice(), [3., 4., -67.5, -125., 252., 60.]);
+}
+
+fn lookup(nodes: Vec<Node>, weights: Vec<Tensor>) -> Vec<u8> {
+    let mut m = Model::decode(&*feeds::graph(&[("idx", 7, &[2])], nodes)).unwrap();
+    m.graph.as_mut().unwrap().initializers = weights.into_iter().map(Initializer::from).collect();
+    m.encode_to_vec()
+}
+
+fn shared_table(backend: impl Backend + 'static) {
+    let (n, k) = (64, 48);
+    let mut w: Vec<_> = (0..n * k).map(|i| (i % 63) as f32 * 0.125 - 4.).collect();
+    let graph = |data: &[f32]| {
+        lookup(
+            vec![
+                node("Gather", &["w", "idx"], &["selected"]),
+                node("Transpose", &["w"], &["wt"]),
+                node("MatMul", &["selected", "wt"], &["out"]),
+            ],
+            vec![floats("w", &[n as i64, k as i64], data)],
+        )
+    };
+    let bytes = graph(&w);
+    let (plan, _, _) = crate::import::load(&bytes, None).unwrap();
+    assert!(matches!(
+        plan.steps.last().unwrap().op,
+        crate::backend::Op::BfloatProjection { .. }
+    ));
+    assert_eq!(
+        plan.slots
+            .iter()
+            .filter(|s| s.initial.is_some())
+            .map(|s| s.size)
+            .sum::<usize>(),
+        n * k / 2
+    );
+    let mut session = Session::builder()
+        .with_backend(backend)
+        .commit_from_memory(&bytes)
+        .unwrap();
+    let indices = TensorRef::from_i64_slice([2], &[-1, 3]).unwrap();
+    let out = session.run(inputs![indices]).unwrap();
+    for (i, &actual) in out[0].as_slice().iter().enumerate() {
+        let row = if i < n { n - 1 } else { 3 };
+        let expected = (0..k)
+            .map(|j| w[row * k + j] * w[i % n * k + j])
+            .sum::<f32>();
+        assert_eq!(actual, expected);
+    }
+    // One nonzero low bit anywhere must preserve the FP32 table.
+    w[n * k - 1] = f32::from_bits(w[n * k - 1].to_bits() | 1);
+    let (plan, _, _) = crate::import::load(&graph(&w), None).unwrap();
+    assert!(matches!(
+        plan.steps.last().unwrap().op,
+        crate::backend::Op::MatMul { .. }
+    ));
+}
+
+fn byte_rows(backend: impl Backend + 'static) {
+    let mut w = byte("w", &[3, 4], (122..134).collect());
+    w.dtype = 3;
+    let bytes = lookup(
+        vec![
+            node("Gather", &["w", "idx"], &["q"]),
+            node("DequantizeLinear", &["q", "scale"], &["out"]),
+        ],
+        vec![w, floats("scale", &[], &[0.5])],
+    );
+    let mut session = Session::builder()
+        .with_backend(backend)
+        .commit_from_memory(&bytes)
+        .unwrap();
+    let indices = TensorRef::from_i64_slice([2], &[1, -1]).unwrap();
+    let out = session.run(inputs![indices]).unwrap();
+    assert_eq!(
+        out[0].as_slice(),
+        [63., 63.5, -64., -63.5, -63., -62.5, -62., -61.5]
+    );
 }
 
 fn block_projection(

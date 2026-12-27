@@ -3,6 +3,43 @@ use crate::gpu::join::Layout;
 use crate::gpu::projection::{self, Store, dense};
 use std::fmt::Write;
 
+// Each pair holds two columns 16 positions apart. Reduce eight strips
+// along K, preserving the original FP32 values and accumulation type.
+pub(super) fn bfloat_panels(k: usize, n: usize, len: usize) -> (String, [u32; 2]) {
+    let groups = len / 32;
+    let gx = groups.min(65535);
+    let panels = n / 32;
+    let code = format!(
+        "
+        @group(0) @binding(0) var<storage,read> x:array<f32>;
+        @group(0) @binding(1) var<storage,read> w:array<u32>;
+        @group(0) @binding(2) var<storage,read_write> dst:array<f32>;
+        var<workgroup> partial:array<vec2<f32>,128>;
+        @compute @workgroup_size(128)
+        fn main(@builtin(workgroup_id) g:vec3<u32>,@builtin(local_invocation_index) lane:u32){{
+            let i=g.x+g.y*{gx}u;
+            if i>={groups}u {{ return; }}
+            let row=i/{panels}u;let base=(i%{panels}u)*{k}u;
+            var sum=vec2<f32>(0.);
+            for(var j=lane/16u;j<{k}u;j+=8u){{
+                let word=w[(base+j)*16u+lane%16u];
+                let pair=bitcast<vec2<f32>>(vec2<u32>(word<<16u,word&0xffff0000u));
+                sum=fma(vec2<f32>(x[row*{k}u+j]),pair,sum);
+            }}
+            partial[lane]=sum;
+            for(var span=64u;span>=16u;span/=2u){{
+                workgroupBarrier();
+                if lane<span {{partial[lane]+=partial[lane+span];}}
+            }}
+            if lane<16u {{
+                dst[i*32u+lane]=partial[lane].x;
+                dst[i*32u+lane+16u]=partial[lane].y;
+            }}
+        }}"
+    );
+    (code, [gx as u32, groups.div_ceil(gx) as u32])
+}
+
 // Each lane unpacks one word of a column. Consecutive lanes read
 // consecutive words of both the projection and the input row.
 pub(super) fn blocks(

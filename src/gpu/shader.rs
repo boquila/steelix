@@ -193,6 +193,9 @@ fn standard(s: &Step, skip_padding: bool, target: Target<'_>) -> Program {
     if let Some(reduce) = reduction::parallel(s) {
         return cleared(reduce);
     }
+    if let Op::BfloatProjection { k, n } = s.op {
+        return cleared(matmul::bfloat_panels(k, n, s.len));
+    }
     if let Op::MatMulNBits {
         k,
         n,
@@ -326,6 +329,37 @@ fn standard(s: &Step, skip_padding: bool, target: Target<'_>) -> Program {
     let mut count = s.len;
     let mut types = vec!["f32"; s.src.len() + 1];
     let body = match &s.op {
+        Op::PackedGather {
+            width,
+            inner,
+            format,
+        } => {
+            types[0] = "u32";
+            let (cols, read) = if matches!(format, TableFormat::Bfloat16) {
+                (
+                    *inner,
+                    format!(
+                        "let word=a[(row/32u*{inner}u+col)*16u+row%16u];
+                    dst[i]=bitcast<f32>(select(word&0xffff0000u,word<<16u,row%32u<16u));"
+                    ),
+                )
+            } else {
+                count /= 4;
+                types[2] = "vec4<f32>";
+                let unpack = if matches!(format, TableFormat::Int8) {
+                    "unpack4xI8"
+                } else {
+                    "unpack4xU8"
+                };
+                (
+                    inner / 4,
+                    format!("dst[i]=vec4<f32>({unpack}(a[row*{}u+col]));", inner / 4),
+                )
+            };
+            format!(
+                "let idx=i32(b[i/{cols}u]);let row=u32(select(idx,idx+{width},idx<0));let col=i%{cols}u;{read}"
+            )
+        }
         Op::CacheAppend(KvCache {
             tokens,
             total,

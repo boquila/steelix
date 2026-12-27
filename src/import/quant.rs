@@ -26,6 +26,137 @@ pub(super) fn bytes(t: Tensor, len: usize) -> Result<Bytes> {
 }
 
 impl Builder {
+    // Keep a lookup table in bytes. When the same FP32 table is transposed
+    // for a projection, share the CPU's 32-column panels if every value
+    // has an exact bfloat16 representation. No floating-point rounding.
+    pub(super) fn table<'a>(
+        &mut self,
+        name: &String,
+        t: &mut Tensor,
+        nodes: &'a [Node],
+        uses: &HashMap<&String, usize>,
+        skip: &mut HashSet<&'a String>,
+    ) -> Result<Option<Data>> {
+        let &[rows, cols] = t.dims.as_slice() else {
+            return Ok(None);
+        };
+        let count = uses.get(name).copied().unwrap_or_default();
+        if rows <= 0
+            || cols <= 0
+            || !matches!((t.dtype, count), (1, 2) | (2 | 3, 1))
+            || !nodes.iter().any(|n| {
+                n.op == "Gather"
+                    && n.input.len() == 2
+                    && n.input[0] == *name
+                    && matches!(n.int("axis", 0), 0 | -2)
+            })
+        {
+            return Ok(None);
+        }
+        let shape = dims(&t.dims)?;
+        let len = size(&shape)?;
+        if t.dtype != 1 {
+            if cols % 4 != 0 {
+                return Ok(None);
+            }
+            self.integral.insert(name.to_owned());
+            self.bytes.insert(name.to_owned(), t.dtype == 3);
+            let raw = bytes(std::mem::take(t), len)?;
+            return self.packed_blocks(&raw, shape).map(Some);
+        }
+        if rows % 32 != 0
+            || t.floats.len() != len
+            || !t.floats.iter().take(32).all(|v| v.to_bits() & 65535 == 0)
+        {
+            return Ok(None);
+        }
+        let Some(transpose) = nodes.iter().find(|n| {
+            n.op == "Transpose"
+                && n.input.len() == 1
+                && n.input[0] == *name
+                && n.output.len() == 1
+                && n.list("perm", &[1, 0]) == [1, 0]
+        }) else {
+            return Ok(None);
+        };
+        let transposed = &transpose.output[0];
+        if uses.get(transposed) != Some(&1)
+            || !nodes
+                .iter()
+                .any(|n| n.op == "MatMul" && n.input.get(1) == Some(transposed))
+            || t.floats.iter().fold(0u32, |bits, x| bits | x.to_bits()) & 65535 != 0
+        {
+            return Ok(None);
+        }
+        let cols = cols as usize;
+        // Pack one panel at a time toward the front of the existing buffer.
+        let mut panel = vec![0.; 16 * cols];
+        for i in 0..rows as usize / 32 {
+            let from = i * 32 * cols;
+            let src = &t.floats[from..][..32 * cols];
+            for j in 0..16 {
+                for k in 0..cols {
+                    panel[k * 16 + j] = f32::from_bits(
+                        (src[j * cols + k].to_bits() >> 16) | src[(j + 16) * cols + k].to_bits(),
+                    );
+                }
+            }
+            t.floats[from / 2..][..16 * cols].copy_from_slice(&panel);
+        }
+        t.floats.truncate(len / 2);
+        t.floats.shrink_to_fit();
+        let data = Data {
+            id: self.buffer(std::mem::take(&mut t.floats)),
+            shape,
+            nhwc: false,
+        };
+        self.packed.insert(transposed.clone(), data.clone());
+        skip.insert(transposed);
+        Ok(Some(data))
+    }
+
+    pub(super) fn table_op(&mut self, n: &Node) -> Result<Option<Data>> {
+        let key = match n.op.as_str() {
+            "Gather" => n.arg(0)?,
+            "MatMul" => n.arg(1)?,
+            _ => return Ok(None),
+        };
+        let Some(table) = self.packed.get(key) else {
+            return Ok(None);
+        };
+        let id = table.id;
+        let &[rows, k] = table.shape.as_slice() else {
+            bail!("expected a packed matrix")
+        };
+        let gather = n.op == "Gather";
+        let mut input = self.standard(self.get(n.arg(usize::from(gather))?)?)?;
+        if gather {
+            size(&input.shape)?;
+            input.shape.push(k);
+            let d = self.alloc(input.shape, false)?;
+            let format = match self.bytes.get(key) {
+                Some(true) => TableFormat::Int8,
+                Some(false) => TableFormat::UInt8,
+                None => TableFormat::Bfloat16,
+            };
+            self.emit(
+                &d,
+                vec![id, input.id],
+                Op::PackedGather {
+                    width: rows,
+                    inner: k,
+                    format,
+                },
+            );
+            Ok(Some(d))
+        } else {
+            let (shape, _) = matrix_shape(input.shape, &[k, rows])?;
+            let d = self.alloc(shape, false)?;
+            self.emit(&d, vec![input.id, id], Op::BfloatProjection { k, n: rows });
+            Ok(Some(d))
+        }
+    }
+
     pub(super) fn packed_blocks(&mut self, bytes: &[u8], shape: Dims) -> Result<Data> {
         let (words, tail) = bytes.as_chunks::<4>();
         ensure!(tail.is_empty(), "expected whole packed words");
@@ -66,7 +197,7 @@ impl Builder {
         );
         let blocks = k.div_ceil(block);
         let key = node.arg(1)?;
-        let w = if let Some(data) = self.block_weights.get(key) {
+        let w = if let Some(data) = self.packed.get(key) {
             data.clone()
         } else {
             ensure!(

@@ -87,7 +87,9 @@ impl Builder {
                 for step in &self.plan.steps {
                     let range = offset..end;
                     match step.op {
-                        Op::Gather { width, .. } | Op::GatherElements { width, .. }
+                        Op::Gather { width, .. }
+                        | Op::GatherElements { width, .. }
+                        | Op::PackedGather { width, .. }
                             if step.src[1] == id =>
                         {
                             checks.push(Check::Bounds { range, width })
@@ -118,7 +120,11 @@ impl Builder {
     ) -> Result<(Vec<Outlet>, Vec<Lookup>)> {
         let feeds: Vec<_> = values
             .iter()
-            .filter(|x| !self.values.contains_key(&x.name) && !self.ints.contains_key(&x.name))
+            .filter(|x| {
+                !self.values.contains_key(&x.name)
+                    && !self.ints.contains_key(&x.name)
+                    && !self.packed.contains_key(&x.name)
+            })
             .collect();
         ensure!(!feeds.is_empty(), "graph has no inputs");
         ensure!(
