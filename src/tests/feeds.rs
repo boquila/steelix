@@ -85,6 +85,73 @@ fn empty_feeds_need_a_concrete_shape_and_take_no_space() -> crate::Result<()> {
     Ok(())
 }
 
+fn conditional_outputs(backend: impl Backend + 'static) -> crate::Result<()> {
+    let output = |name: &str| Value {
+        name: name.into(),
+        ty: None,
+    };
+    let mut branch = node("If", &["flag"], &["out", "state"]);
+    for (name, op, bias, width) in [
+        ("then_branch", "Tanh", -1., 2),
+        ("else_branch", "Reciprocal", 1., 1),
+    ] {
+        branch.attrs.push(Attr {
+            name: name.into(),
+            g: Some(Graph {
+                nodes: vec![
+                    node("Add", &["values", "bias"], &["sum"]),
+                    node(op, &["sum"], &["a"]),
+                    node("Neg", &["sum"], &["b"]),
+                ],
+                initializers: vec![floats("bias", &[width], &vec![bias; width as usize]).into()],
+                outputs: vec![output("a"), output("b")],
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+    }
+    let bytes = graph(&[("values", 1, &[1]), ("flag", 9, &[])], vec![branch]);
+    let mut model = Model::decode(&*bytes)?;
+    model.graph.as_mut().unwrap().outputs.push(output("state"));
+    let mut session = Session::builder()
+        .with_backend(backend)
+        .commit_from_memory(&model.encode_to_vec())?;
+    assert_eq!(session.outputs()[1].shape(), [0]);
+    for flag in [true, false, true] {
+        let condition = [flag];
+        let result = session.run(inputs![
+            "flag" => TensorRef::from_bool_slice([], &condition)?,
+            "values" => TensorRef::from_slice([1], &[3.])?
+        ])?;
+        let width = if flag { 2 } else { 1 };
+        let expected = if flag { 2.0_f32.tanh() } else { 0.25 };
+        assert_eq!(result["out"].shape(), [width]);
+        assert!(
+            result["out"]
+                .as_slice()
+                .iter()
+                .all(|v| (v - expected).abs() < 1e-6)
+        );
+        assert_eq!(
+            result["state"].as_slice(),
+            vec![if flag { -2. } else { -4. }; width]
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn scalar_branch_reuses_each_plan() -> crate::Result<()> {
+    conditional_outputs(Cpu::default())
+}
+
+#[cfg(feature = "wgpu")]
+#[test]
+#[ignore = "requires a WGPU adapter"]
+fn wgpu_scalar_branch_reuses_each_plan() -> crate::Result<()> {
+    conditional_outputs(crate::gpu::Wgpu)
+}
+
 #[test]
 fn mixed_integer_and_boolean_feeds_preserve_types_and_values() -> crate::Result<()> {
     let bytes = graph(

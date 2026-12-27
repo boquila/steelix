@@ -133,8 +133,10 @@ fn residual_normalization_exposes_sum_and_accepts_bias() -> crate::Result<()> {
         };
         assert_eq!(results["sum"].as_slice(), expected);
         for (x, y) in expected
-            .chunks_exact(2)
-            .zip(results["out"].as_slice().chunks_exact(2))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .zip(results["out"].as_slice().as_chunks::<2>().0)
         {
             let rms = ((x[0] * x[0] + x[1] * x[1]) / 2.0_f32 + 1e-5).sqrt();
             assert!((y[0] - x[0] * 0.5 / rms).abs() < 1e-5);

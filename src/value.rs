@@ -363,7 +363,4 @@ impl Outlet {
             },
         }
     }
-    pub(crate) fn new(name: String, shape: Vec<usize>) -> Self {
-        Self::typed(name, shape, ElementType::Float32)
-    }
 }

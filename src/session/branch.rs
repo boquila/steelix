@@ -65,17 +65,37 @@ pub(crate) fn merge_shapes(outputs: &mut [Outlet], other: &[Outlet]) -> Result<(
     Ok(())
 }
 
+impl<T> Branches<T> {
+    pub(crate) fn ports(
+        &mut self,
+        get: impl Fn(&mut T) -> (&mut Inputs, &[Outlet]),
+    ) -> Result<(Inputs, Vec<Outlet>)> {
+        let (first, outputs) = get(&mut self.primary);
+        let mut inputs = std::mem::take(first);
+        first.checks = std::mem::take(&mut inputs.checks);
+        let mut outputs = outputs.to_vec();
+        if let Ok(other) = &mut self.other {
+            let (second, other_outputs) = get(other);
+            merge_shapes(&mut outputs, other_outputs)?;
+            second.packed = Vec::new();
+        }
+        Ok((inputs, outputs))
+    }
+}
+
+impl Inputs {
+    pub(crate) fn validate(&self, data: &[f32]) -> Result<()> {
+        for check in &self.checks {
+            check.validate(data)?;
+        }
+        Ok(())
+    }
+}
+
 impl Session {
     pub(super) fn switch(mut branches: Branches<Self>) -> Result<Self> {
-        let first = &mut branches.primary;
-        let mut inputs = std::mem::take(&mut first.inputs);
-        first.inputs.checks = std::mem::take(&mut inputs.checks);
-        let mut outputs = first.outputs.clone();
-        let execution_batch = first.execution_batch;
-        if let Ok(other) = &mut branches.other {
-            merge_shapes(&mut outputs, &other.outputs)?;
-            other.inputs.packed = Vec::new();
-        }
+        let (inputs, outputs) = branches.ports(|s| (&mut s.inputs, &s.outputs))?;
+        let execution_batch = branches.primary.execution_batch;
         Ok(Self {
             inputs,
             outputs,
@@ -93,16 +113,12 @@ impl Executable for Branches<Session> {
     }
     fn run(&mut self, input: &[f32], outputs: &mut [Tensor]) -> Result<()> {
         let selected = self.select(input)?;
-        for check in &selected.inputs.checks {
-            check.validate(input)?;
-        }
+        selected.inputs.validate(input)?;
         selected.exec.run(input, outputs)
     }
     fn run_borrowed<'a>(&'a mut self, input: &[f32], _: &'a mut [Tensor]) -> Result<&'a [Tensor]> {
         let selected = self.select(input)?;
-        for check in &selected.inputs.checks {
-            check.validate(input)?;
-        }
+        selected.inputs.validate(input)?;
         selected.exec.run_borrowed(input, &mut selected.values)
     }
 }
