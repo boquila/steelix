@@ -165,7 +165,13 @@ fn in_place(weights: &mut Vec<f32>, k: usize, n: usize, offset: usize) {
                     columns[..count].copy_from_slice(&weights[from..from + count]);
                 }
             });
-        weights[offset + group * stripe..offset + (group + 1) * stripe].copy_from_slice(&buffer);
+        let first = offset + group * stripe;
+        let dst = &mut weights[first..first + stripe];
+        if stripe >= 256 * 1024 {
+            super::copy(dst, &buffer);
+        } else {
+            dst.copy_from_slice(&buffer);
+        }
     }
 
     // Transpose [groups, panels] to [panels, groups] by following each
@@ -246,7 +252,7 @@ mod tests {
 
     #[test]
     fn narrow_panels_keep_the_imported_allocation() {
-        for (k, n) in [(512usize, 256usize), (320, 511), (1024, 257)] {
+        for (k, n) in [(512usize, 256usize), (320, 511), (1024, 257), (160, 8193)] {
             let capacity = k * n.next_multiple_of(WIDTH);
             let mut weights = Vec::with_capacity(crate::arena::weight_capacity(capacity));
             weights.extend((0..k * n).map(|i| i as f32 * 0.0031));

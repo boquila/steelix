@@ -65,6 +65,39 @@ fn affine_swish(previous: &[Step], end: &Step, slots: &[Slot], uses: &[usize]) -
     })
 }
 
+const PANEL: usize = 64;
+
+// Specialize the inner loop so each panel can stay in registers.
+fn reduce_panel<const MAX: bool>(part: &mut [f32], input: &[f32], inner: usize, start: usize) {
+    let initial = if MAX { f32::NEG_INFINITY } else { 0. };
+    let reduce = |v: f32, a: f32| {
+        if !MAX {
+            v + a
+        } else if a > v {
+            a
+        } else {
+            v
+        }
+    };
+    if part.len() == PANEL {
+        let mut total = [initial; PANEL];
+        for row in input.chunks_exact(inner) {
+            let segment = &row[start..start + PANEL];
+            for j in 0..PANEL {
+                total[j] = reduce(total[j], segment[j]);
+            }
+        }
+        part.copy_from_slice(&total);
+    } else {
+        part.fill(initial);
+        for row in input.chunks_exact(inner) {
+            for (v, &a) in part.iter_mut().zip(&row[start..]) {
+                *v = reduce(*v, a);
+            }
+        }
+    }
+}
+
 pub(super) fn execute<'a>(op: &Op, x: &[f32], src: &dyn Fn(usize) -> &'a [f32], dst: &mut [f32]) {
     match *op {
         Op::Map(f) => {
@@ -150,33 +183,19 @@ pub(super) fn execute<'a>(op: &Op, x: &[f32], src: &dyn Fn(usize) -> &'a [f32], 
                 });
         }
         Op::Reduce { kind, width, inner } => {
-            if inner > 1 && matches!(kind, Reduction::Mean | Reduction::Sum) {
+            let maximum = matches!(kind, Reduction::Max) && inner >= PANEL;
+            if maximum || (inner > 1 && matches!(kind, Reduction::Mean | Reduction::Sum)) {
                 dst.par_chunks_mut(inner).enumerate().for_each(|(i, out)| {
                     let input = &x[i * inner * width..][..inner * width];
-                    // Split channels, never the reduction axis. Each sum has
-                    // the original floating-point order even for one sample.
-                    const PANEL: usize = 64;
+                    // Split channels so each reduction keeps its original order.
                     out.par_chunks_mut(PANEL)
                         .enumerate()
                         .for_each(|(panel, part)| {
                             let start = panel * PANEL;
-                            if part.len() == PANEL {
-                                // A fixed-width accumulator keeps the sums in registers.
-                                let mut total = [0.; PANEL];
-                                for row in input.chunks_exact(inner) {
-                                    let segment = &row[start..start + PANEL];
-                                    for j in 0..PANEL {
-                                        total[j] += segment[j];
-                                    }
-                                }
-                                part.copy_from_slice(&total);
+                            if maximum {
+                                reduce_panel::<true>(part, input, inner, start);
                             } else {
-                                part.fill(0.);
-                                for row in input.chunks_exact(inner) {
-                                    for (v, &a) in part.iter_mut().zip(&row[start..]) {
-                                        *v += a;
-                                    }
-                                }
+                                reduce_panel::<false>(part, input, inner, start);
                             }
                             if matches!(kind, Reduction::Mean) {
                                 for v in part {
@@ -472,6 +491,29 @@ fn bilinear<const ALIGNED: bool, const ARGMAX: bool>(
                 }
             }
         });
+}
+
+#[test]
+fn channel_max_keeps_the_first_tie_and_skips_nan() {
+    const N: usize = 67;
+    let mut x = [-7.; 3 * N];
+    x[63] = -0.;
+    x[N + 63] = 0.;
+    x[64] = f32::NAN;
+    x[N + 64] = -2.;
+    x[3 * N - 1] = 5.;
+    let mut y = [0.; N];
+    super::execute(
+        &Op::Reduce {
+            kind: Reduction::Max,
+            width: 3,
+            inner: N,
+        },
+        |_| &x,
+        &mut y,
+    );
+    assert_eq!(y[63].to_bits(), (-0.0f32).to_bits());
+    assert_eq!(&y[64..], &[-2., -7., 5.]);
 }
 
 #[test]

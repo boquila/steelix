@@ -1,4 +1,4 @@
-use super::dispatch;
+use super::{copy, dispatch};
 use crate::{Result, backend::*, value::Tensor};
 use rayon::prelude::*;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
@@ -936,12 +936,6 @@ impl Executable for Runner {
         });
         Ok(outputs)
     }
-}
-
-fn copy(dst: &mut [f32], src: &[f32]) {
-    dst.par_chunks_mut(32768)
-        .zip(src.par_chunks(32768))
-        .for_each(|(o, v)| o.copy_from_slice(v));
 }
 
 fn activate(a: Activation, v: f32) -> f32 {

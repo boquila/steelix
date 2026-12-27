@@ -28,6 +28,13 @@ mod pack;
 #[cfg(windows)]
 mod placement;
 
+fn copy(dst: &mut [f32], src: &[f32]) {
+    use rayon::prelude::*;
+    dst.par_chunks_mut(32768)
+        .zip(src.par_chunks(32768))
+        .for_each(|(o, v)| o.copy_from_slice(v));
+}
+
 pub struct Cpu {
     pub threads: usize,
 }
