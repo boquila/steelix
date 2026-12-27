@@ -6,6 +6,8 @@
 
 [Download the CLI](releases.md) or build with `cargo build --locked --release --no-default-features --bin steelix`. Use full paths for tools outside `PATH`.
 
+[Which models should I test?](model-coverage.md)
+
 | Goal | Command |
 | --- | --- |
 | [Example](../tests/fixtures/identity.onnx) | `target/release/steelix summary tests/fixtures/identity.onnx` |
@@ -31,7 +33,7 @@ The [original CLI](https://github.com/FL33TW00D/steelix) flags `--model-path` an
 | `images  float32 [batch, 3, 224, 224]` | Variable batch of three-channel 224×224 images |
 | `?` · `[]` | Unknown or unsupported · scalar |
 | Opset | Operator set version |
-| Operators | Main-graph counts. `vendor::` marks custom sets. |
+| Operators | Counts each node once, including all branches and loop bodies. `vendor::` marks custom sets. |
 | Initializers · stored values | Saved arrays · their entry count |
 | Initializer data | [Raw ONNX bytes](https://github.com/onnx/onnx/blob/main/onnx/onnx.proto), including external arrays and sparse indices. Runtime memory can differ. |
 | Largest initializers | Up to five arrays by known byte size. Sparse shapes include unstored positions. |

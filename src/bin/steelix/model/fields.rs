@@ -95,10 +95,14 @@ struct Settings {
     int: Option<i64>,
     #[prost(bytes, optional, tag = "4")]
     text: Option<Vec<u8>>,
+    #[prost(message, optional, boxed, tag = "6")]
+    graph: Option<Box<super::Graph>>,
     #[prost(float, repeated, tag = "7")]
     floats: Vec<f32>,
     #[prost(int64, repeated, tag = "8")]
     ints: Vec<i64>,
+    #[prost(message, repeated, tag = "11")]
+    graphs: Vec<super::Graph>,
     #[prost(int32, tag = "20")]
     kind: i32,
 }
@@ -110,6 +114,14 @@ pub struct Attribute {
 }
 
 impl Attribute {
+    pub fn graphs(&self) -> impl Iterator<Item = &super::Graph> {
+        self.data
+            .graph
+            .as_deref()
+            .into_iter()
+            .chain(&self.data.graphs)
+    }
+
     pub fn label(&self) -> Option<String> {
         if self.oversized {
             return None;
@@ -147,7 +159,9 @@ impl Message for Attribute {
         if matches!(tag, 7 | 8) {
             // Packed and unpacked segments can be mixed in one vector.
             if wire == WireType::LengthDelimited {
-                let mut data = payload(buf)?;
+                // Keep one buffer type when graph attributes recurse through Settings.
+                let mut packed = payload(buf)?;
+                let mut data: &mut dyn Buf = &mut packed;
                 let item = if tag == 7 {
                     WireType::ThirtyTwoBit
                 } else {
