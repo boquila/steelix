@@ -23,6 +23,7 @@ mod tests;
 use crate::{
     Result,
     backend::{DynamicDevice, Executable, MAX_ELEMENTS},
+    cpu::Dispatch,
     onnx::{self, Graph, Model, Node},
     value::{ElementType, Outlet, OutputData, Tensor},
 };
@@ -538,8 +539,7 @@ struct Runner {
     constants: Vec<bool>,
     inputs: Vec<Outlet>,
     ports: Vec<Port>,
-    #[cfg(not(target_family = "wasm"))]
-    pool: rayon::ThreadPool,
+    pool: Dispatch,
 }
 
 impl Executable for Runner {
@@ -571,10 +571,10 @@ impl Executable for Runner {
                 scratch.value(shape, data)
             };
         }
-        #[cfg(not(target_family = "wasm"))]
-        self.pool.install(|| self.program.run(&mut self.slots))?;
-        #[cfg(target_family = "wasm")]
-        self.program.run(&mut self.slots)?;
+        let mut result = Ok(());
+        self.pool
+            .infer(|| result = self.program.run(&mut self.slots));
+        result?;
         // Check the whole result before publishing any buffers. The padding
         // adapter relies on every declared batch dimension remaining fixed.
         for (&slot, port) in self.program.outputs.iter().zip(&self.ports) {
@@ -729,7 +729,9 @@ pub(crate) fn compile(
                 inputs: inputs.clone(),
                 ports,
                 #[cfg(not(target_family = "wasm"))]
-                pool: crate::cpu::pool(threads)?,
+                pool: Dispatch::new(crate::cpu::pool(threads)?),
+                #[cfg(target_family = "wasm")]
+                pool: Dispatch,
             })
         }
         #[cfg(all(feature = "wgpu", not(target_family = "wasm")))]
