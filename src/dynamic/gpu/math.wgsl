@@ -194,16 +194,18 @@ fn normalize(@builtin(workgroup_id) g: vec3<u32>, @builtin(local_invocation_inde
     let d = axis(attr(0u), a.rank);
     let width = a.dims[d];
     let inner = product(a, d+1u, a.rank);
-    let start = g.y*width*inner+g.x;
+    let row = g.y*65535u+g.x;
+    let start = (row/inner)*width*inner+row%inner;
     var total = select(0.0, bitcast<f32>(0xff800000u), softmax);
-    for (var j = lane; j < width; j += 128u) {
+    let count = select(0u,width,row < a.len/width);
+    for (var j = lane; j < count; j += 128u) {
         let v = read_f(a, start+j*inner);
         total = select(total+v, max(total,v), softmax);
     }
     let first = norm_fold(lane, total, softmax);
     let center = select(first/f32(width), first, softmax);
     total = 0.0;
-    for (var j = lane; j < width; j += 128u) {
+    for (var j = lane; j < count; j += 128u) {
         let v = read_f(a, start+j*inner)-center;
         if softmax { total += exp(v); }
         else { total += v*v; }
@@ -212,13 +214,14 @@ fn normalize(@builtin(workgroup_id) g: vec3<u32>, @builtin(local_invocation_inde
     let scale = arg(1u);
     let bias = arg(2u);
     let inv = inverseSqrt(second/f32(width)+bitcast<f32>(attr(5u)));
-    for (var j = lane; j < width; j += 128u) {
+    for (var j = lane; j < count; j += 128u) {
         let i = start+j*inner;
         let v = read_f(a, i)-center;
         var z: f32;
         if softmax { z = exp(v)/second; }
         else {
-            z = (v*inv)*read_f(scale, ops_index(scale,y,i));
+            z = v*inv;
+            if scale.kind != 0u { z *= read_f(scale, ops_index(scale,y,i)); }
             if bias.kind != 0u { z += read_f(bias, ops_index(bias,y,i)); }
         }
         put_f(y, i, z);
@@ -253,14 +256,15 @@ fn prepare_math(op: u32) {
             let d = axis(attr(0u), x.rank);
             let width = x.dims[d];
             if x.kind != F32 || width == 0u { fail(); return; }
-            if op == OP_LayerNormalization {
-                if d+1u != x.rank || inputs() < 2u { fail(); return; }
+            if op == OP_LayerNormalization && inputs() > 1u {
+                if d+1u != x.rank { fail(); return; }
                 for (var i = 1u; i < inputs(); i++) {
                     math_broadcast(arg(i),x);
                 }
             }
             _ = alloc(0u,x);
-            groups(product(x,d+1u,x.rank),product(x,0u,d),1u);
+            let rows = x.len/width;
+            groups(min(rows,65535u),(rows+65534u)/65535u,1u);
         }
         case OP_BatchNormalization: {
             if x.kind != F32 || x.rank < 2u || inputs() != 5u { fail(); return; }

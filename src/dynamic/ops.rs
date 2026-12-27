@@ -468,6 +468,9 @@ pub(super) fn eval(
     if let Some(conv) = &kernel.conv {
         return Ok(smallvec![conv.run(x, scratch)?]);
     }
+    if let Some(norm) = kernel.standardize {
+        return Ok(smallvec![reduce::standardize(v, norm, scratch)?]);
+    }
     if let Some(rotation) = &kernel.rotary {
         return Ok(smallvec![rotation.run(x, scratch)?]);
     }

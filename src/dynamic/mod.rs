@@ -366,6 +366,10 @@ impl Slots {
             .copied()
             .filter(|&id| id < start && !self.constants[id])
             .collect();
+        // A WGPU loop runs its entire body in one workgroup.
+        if cpu || start == 1 {
+            math::fuse_rows(&mut steps, &uses, self);
+        }
         if cpu {
             math::fuse(&mut steps, &uses, self);
             index::fuse(&mut steps, &uses, self);

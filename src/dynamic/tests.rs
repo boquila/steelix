@@ -723,6 +723,63 @@ fn check_loop(open: impl Fn(&[u8]) -> Result<Session>) -> Result<()> {
     Ok(())
 }
 
+fn check_standardize(open: impl Fn(&[u8]) -> Result<Session>) -> Result<()> {
+    let mut g = Graph {
+        inputs: vec![value("x", 1, &[2, 2, 3])],
+        outputs: vec![value("y", 1, &[2, 2, 3]), value("items", 1, &[-1])],
+        initializers: vec![ints("axis", &[1], &[-2]), real("eps", &[], vec![3.])],
+        nodes: vec![
+            node("ReduceMean", &["x", "axis"], &["mean"]),
+            node("Sub", &["x", "mean"], &["center"]),
+            node("Mul", &["center", "center"], &["square"]),
+            node("Unique", &["x"], &["items"]),
+            node("ReduceMean", &["square", "axis"], &["variance"]),
+            node("Add", &["variance", "eps"], &["sum"]),
+            node("Sqrt", &["sum"], &["root"]),
+            node("Div", &["center", "root"], &["y"]),
+        ],
+    };
+    let x = [1., 2., 3., 3., 4., 5., 8., 9., 10., 6., 7., 8.];
+    for (visible, expected_steps) in [(false, 2), (true, 8)] {
+        if visible {
+            g.outputs.push(value("center", 1, &[2, 2, 3]));
+        }
+        let mut slots = super::Slots {
+            values: vec![],
+            constants: vec![],
+        };
+        assert_eq!(
+            slots
+                .program(g.clone(), Default::default(), true)?
+                .steps
+                .len(),
+            expected_steps
+        );
+        let mut session = open(&model(g.clone()))?;
+        let y = session.infer(&x)?;
+        for (&actual, expected) in y["y"]
+            .as_slice()
+            .iter()
+            .zip([-0.5, 0.5, 0.5, -0.5].into_iter().flat_map(|x| [x; 3]))
+        {
+            assert!((actual - expected).abs() < 1e-6);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn standardize_strided_rows() -> Result<()> {
+    check_standardize(Session::from_memory)
+}
+
+#[cfg(all(feature = "wgpu", not(target_family = "wasm")))]
+#[test]
+#[ignore = "requires a WGPU adapter"]
+fn standardize_strided_rows_on_wgpu() -> Result<()> {
+    check_standardize(open_gpu)
+}
+
 fn attention_graph(publish_scores: bool) -> Graph {
     let data = |len: usize| {
         (0..len)

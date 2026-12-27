@@ -4,10 +4,69 @@ use crate::backend::Op;
 #[derive(Default)]
 pub(super) struct Kernel {
     pub(super) conv: Option<Box<conv::Plan>>,
+    pub(super) standardize: Option<(i64, f32)>,
     gather: bool,
     attention: Option<f32>,
     pub(super) gelu: bool,
     pub(super) rotary: Option<rotary::Rotation>,
+}
+
+// Follow private edges, not instruction order. Other branches can run
+// between the mean, the centered samples and the variance.
+pub(super) fn fuse_rows(steps: &mut Vec<Step>, uses: &HashMap<usize, usize>, slots: &Slots) {
+    let mut producer = vec![usize::MAX; slots.values.len()];
+    let mut remove = vec![false; slots.values.len()];
+    for i in 0..steps.len() {
+        let (earlier, rest) = steps.split_at_mut(i);
+        let step = &mut rest[0];
+        let &[out] = step.outputs.as_slice() else {
+            continue;
+        };
+        producer[out] = i;
+        let source = |id: usize, op: &str, count| {
+            earlier
+                .get(producer[id])
+                .filter(|s| s.node.op == op && uses.get(&id) == Some(&count))
+        };
+        let mean = |id| {
+            let s = source(id, "ReduceMean", 1)?;
+            let (x, axis) = match *s.inputs.as_slice() {
+                [x, a] => (x, slots.values[a].int().ok()?),
+                [x] => {
+                    let &[d] = s.node.attr("axes")?.ints.as_slice() else {
+                        return None;
+                    };
+                    (x, d)
+                }
+                _ => return None,
+            };
+            (attr(&s.node, "keepdims", 1) == 1 && (-8..8).contains(&axis)).then_some((x, axis))
+        };
+        if step.node.op == "Div"
+            && let &[centered, root] = step.inputs.as_slice()
+            && let Some(sub) = source(centered, "Sub", 3)
+            && let &[input, avg] = sub.inputs.as_slice()
+            && let Some((x, axis)) = mean(avg)
+            && x == input
+            && let Some(sqrt) = source(root, "Sqrt", 1)
+            && let &[sum] = sqrt.inputs.as_slice()
+            && let Some(add) = source(sum, "Add", 1)
+            && let &[var, eps] = add.inputs.as_slice()
+            && slots.values[eps].shape.is_empty()
+            && let Ok(&[epsilon]) = slots.values[eps].floats()
+            && let Some((square, d)) = mean(var)
+            && d == axis
+            && let Some(mul) = source(square, "Mul", 1)
+            && mul.inputs == [centered, centered]
+        {
+            step.inputs = vec![x];
+            step.kernel.standardize = Some((axis, epsilon));
+            for id in [avg, centered, square, var, sum, root] {
+                remove[id] = true;
+            }
+        }
+    }
+    steps.retain(|s| !remove[s.outputs[0]]);
 }
 
 pub(super) fn transposed(w: &Value, rows: usize, cols: usize) -> Result<Vec<f32>> {

@@ -29,6 +29,11 @@ fn attributes(step: &Step) -> Result<[u32; 19]> {
     let get = |key: &str, default| attr(node, key, default) as u32;
     let mut a = [0; 19];
     let op = node.op.as_str();
+    if let Some((axis, epsilon)) = step.kernel.standardize {
+        a[0] = axis as u32;
+        a[5] = epsilon.to_bits();
+        return Ok(a);
+    }
     if let Some(c) = &step.kernel.conv {
         a[..8].copy_from_slice(&[
             c.groups as u32,
@@ -129,7 +134,11 @@ struct Command {
 }
 
 fn encode(code: &mut Vec<u32>, step: &Step, previous: u32) -> Result<Command> {
-    let op = step.node.op.as_str();
+    let op = if step.kernel.standardize.is_some() {
+        "LayerNormalization"
+    } else {
+        step.node.op.as_str()
+    };
     let id = OPS
         .iter()
         .position(|&s| s == op)
@@ -142,6 +151,7 @@ fn encode(code: &mut Vec<u32>, step: &Step, previous: u32) -> Result<Command> {
             "TopK" => m == 2,
             "Unique" => m <= 4,
             "LSTM" => m <= 3,
+            "LayerNormalization" => m == 1 && (n >= 2 || step.kernel.standardize.is_some()),
             "Loop" | "Split" => true,
             _ => m == 1,
         },
@@ -315,7 +325,10 @@ pub(super) fn compile(
         .max_storage_buffer_binding_size
         .min(limits.max_buffer_size);
     let permanent = heap as u64 * 4;
-    let bytes = (permanent + permanent.next_power_of_two().max(64 << 10)).min(limit & !15);
+    // Large parameter matrices do not imply equally large activations.
+    // Grow on demand instead of reserving another copy of all weights.
+    let workspace = permanent.next_power_of_two().clamp(64 << 10, 128 << 20);
+    let bytes = (permanent + workspace).min(limit & !15);
     ensure!(
         bytes >= heap as u64 * 4 + 16,
         "graph exceeds WGPU storage limit"
@@ -368,7 +381,7 @@ pub(super) fn compile(
         &device,
         Usage::STORAGE,
         if commands.iter().any(|c| c.kernel == "sort_index") {
-            (input_len as u64 * 16).clamp(64 << 10, limit)
+            (input_len as u64 * 16).max(1 << 20).min(limit)
         } else {
             4
         },
