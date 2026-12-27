@@ -217,7 +217,8 @@ def valid_metrics(model, batch, output):
 
     return (0 <= output["mean_abs"] <= output["max_abs"] < float("inf")
             and count("outside_tolerance", prod(output["shape"]))
-            and (output["name"] not in ("target_label", "logits") or count("changed_labels", batch))
+            and (not (output["name"] in ("target_label", "logits")
+                      or model == "silero-vad" and output["name"] == "output") or count("changed_labels", batch))
             and (model not in ("minilm", "minilm-int8") or similarity("min_pooled_cosine"))
             and (model != "kokoro" or similarity("correlation")))
 
@@ -288,10 +289,19 @@ def document(results):
     def labels(names):
         return ", ".join(MODELS[n]["label"] for n in dict.fromkeys(names))
 
-    raw = labels(n for n, o in outputs if o["outside_tolerance"])
-    changed = labels(n for n, o in outputs if o.get("changed_labels"))
-    errors = f"Values outside tolerance on {raw}." if raw else "All checked values fell within tolerance."
-    decisions = f"Labels or next tokens changed on {changed}." if changed else "Labels and next tokens matched."
+    def differences(field, action, matched):
+        notes = []
+        for rt, title in (("steelix", "Steelix"), ("ort", "ONNX Runtime")):
+            names = labels(n for n, c in checks if c["runtime"] == rt
+                           and any(o.get(field) for o in c.get("outputs", [])))
+            if names:
+                notes.append(f"{title} {action} on {names}.")
+        return " ".join(notes) or matched
+
+    errors = differences("outside_tolerance", "exceeded tolerance", "All values passed.")
+    decisions = differences("changed_labels", "changed decisions", "All decisions matched.")
+    placement = ("ONNX Runtime WebGPU assigned some operations to the CPU. "
+                 if any(c.get("cpu_ops") for _, c in checks) else "")
     controls = {d["model"]: d["ort_cpu_no_opt"] for d, _ in results if "ort_cpu_no_opt" in d}
     if controls:
         names = labels(n for n, runs in controls.items() if any(map(differs, runs.values())))
@@ -308,7 +318,7 @@ def document(results):
 
 **Steelix led {wins}/{len(pairs)} throughput comparisons across {len(results)} models.** {errors} [Accuracy](#accuracy)
 
-ONNX Runtime ran U²-Netp and Real-ESRGAN one image at a time. Kokoro synthesized one phrase. Each decoder produced one token from a prepared cache.
+{placement}ONNX Runtime ran U²-Netp and Real-ESRGAN one image at a time. Kokoro synthesized one phrase. Each decoder produced one token from a prepared cache.
 
 ![Inputs per second](assets/other-overview.png)
 
@@ -324,7 +334,7 @@ ONNX Runtime ran U²-Netp and Real-ESRGAN one image at a time. Kokoro synthesize
 
 ## Accuracy
 
-{decisions} The lowest MiniLM sentence similarity (cosine) was {pooled:.8g}. The lowest Kokoro waveform correlation was {waveform:.8g}. Both range from −1 to 1.
+{decisions} We checked file types, speech at a 0.5 threshold and next tokens. The lowest MiniLM sentence similarity (cosine) was {pooled:.8g}. The lowest Kokoro waveform correlation was {waveform:.8g}. Both range from −1 to 1.
 
 Every output, including cached states, was checked against ONNX Runtime {first["reference"]} CPU at `0.0001 × (1 + abs(reference))`.
 
@@ -349,7 +359,7 @@ These counters overlap. Rust covers only the wrapper for ONNX Runtime.
 
 ## Reproduce
 
-{host["cpu"]} · {host["ort_gpu"]} · {graphics}. Both runtimes opened the same verified file. ONNX Runtime {version} used default WebGPU placement. [Benchmark commands](../tools/ultralytics/README.md#match-the-graphics-api)
+{host["cpu"]} · {host["ort_gpu"]} · {graphics}. Both runtimes opened the same verified file. ONNX Runtime {version} used its default placement. [Benchmark commands](../tools/ultralytics/README.md#match-the-graphics-api)
 
 [Models and inputs](../tools/study.json) · [Trials](other.csv) · [Raw data](other.json.gz) · [Steelix {first["revision"][:8]}](https://github.com/boquila/steelix/commit/{first["revision"]})
 """

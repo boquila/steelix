@@ -477,10 +477,10 @@ def check(batch, expected, names, *, classification=False, cache=None, mask=None
                 ),
             }
         )
-        if classification or name == "logits":
-            checks[-1]["changed_labels"] = int(
-                np.count_nonzero(actual.argmax(axis=-1) != reference.argmax(axis=-1))
-            )
+        if (classification and name == names[0]) or name == "logits":
+            def labels(x):
+                return x >= .5 if x.shape[-1] == 1 else x.argmax(axis=-1)
+            checks[-1]["changed_labels"] = int(np.count_nonzero(labels(actual) != labels(reference)))
         if mask is not None and name == "last_hidden_state":
             # Cosine is invariant to dividing each masked sum by its token count.
             pooled = (np.einsum("bs,bsh->bh", mask, x, dtype=np.float64) for x in (actual, reference))
@@ -582,7 +582,7 @@ def measure(model, args, binaries, windows=None):
         data["windows_webgpu"] = dict(libraries=libraries, api="D3D12", checks=[], trials=[])
     unsupported = set()
     for batch in batches:
-        options = dict(classification=model in (SPECIESNET, "magika"), cache=cache)
+        options = dict(classification=model in (SPECIESNET, "magika", "silero-vad"), cache=cache)
         if spec and names == ["last_hidden_state"]:
             options["mask"] = other.pooling_mask(sources[str(batch)], cache / str(batch))
         control = False

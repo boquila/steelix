@@ -663,6 +663,17 @@ class ReportTests(unittest.TestCase):
 
                 self.assertTrue(valid_outputs(name, batch, check["outputs"]))
 
+    def test_binary_decisions_use_the_first_output_only(self):
+        import benchmark_performance as bench
+        import numpy as np
+
+        x = np.array([[.49], [.5]], dtype=np.float32)
+        y = x[::-1]
+        with patch.object(bench, "checked_outputs", return_value=[(("score", x), y), (("state", x), y)]):
+            score, state = bench.check(2, {2: [x, x]}, ["score", "state"], classification=True)
+        self.assertEqual(score["changed_labels"], 2)
+        self.assertNotIn("changed_labels", state)
+
     def test_other_similarity_metrics_keep_raw_differences(self):
         import benchmark_performance as bench
         import numpy as np
