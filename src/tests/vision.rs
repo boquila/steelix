@@ -309,15 +309,28 @@ fn check_images<B: Backend + 'static>(backend: impl Fn() -> B) {
         vec![
             conv,
             spread,
-            node("PRelu", &["y", "s"], &["p"]),
+            node("Unsqueeze", &["y", "last"], &["image"]),
+            node("Slice", &["image", "starts", "ends"], &["view"]),
+            node("Squeeze", &["view", "last"], &["signal"]),
+            node("PRelu", &["signal", "s"], &["p"]),
             node("Split", &["p"], &["a", "b"]).with_int("axis", 1),
             node("Concat", &["b", "a"], &["out"]).with_int("axis", 1),
         ],
         vec![
             floats("w", &[2, 1, 2], &[-1., -2., -1., 3.]),
             floats("s", &[2, 1], &[-1., 0.5]),
+            integers("last", &[-1]),
+            integers("starts", &[0; 4]),
+            integers("ends", &[i32::MAX as i64; 4]),
         ],
         &["out", "dilated"],
+    );
+    let (plan, _, _) = crate::import::load_batch(graph.as_slice(), None, None).unwrap();
+    assert!(
+        !plan
+            .steps
+            .iter()
+            .any(|s| matches!(s.op, crate::backend::Op::Remap { .. }) && s.len == 6)
     );
     let mut session = Session::builder()
         .with_backend(backend())

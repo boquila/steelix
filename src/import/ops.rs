@@ -209,7 +209,6 @@ impl Builder {
     }
 
     fn strided_slice(&mut self, n: &Node, x: Data) -> Result<Data> {
-        let mut x = self.standard(x)?;
         let arg = |i| self.integers(n.arg(i)?);
         let mut shape = x.shape.clone();
         let mut origin = vec![0; shape.len()];
@@ -220,10 +219,6 @@ impl Builder {
             } else {
                 i
             };
-            ensure!(
-                self.batch.is_none() || a != 0 || self.plan.slots[x.id].initial.is_some(),
-                "strided slice across samples"
-            );
             let len = *shape.get(a).context("slice axis")? as i64;
             let step = if n.input.len() > 4 && !n.input[4].is_empty() {
                 *arg(4)?.get(i).context("missing step")?
@@ -241,10 +236,21 @@ impl Builder {
                 step != 0 && (end - start).signum() == step.signum(),
                 "invalid slice"
             );
+            ensure!(
+                self.batch.is_none()
+                    || a != 0
+                    || self.plan.slots[x.id].initial.is_some()
+                    || (start, end, step) == (0, len, 1),
+                "strided slice across samples"
+            );
             origin[a] = start;
             steps[a] = step;
             shape[a] = (end - start).unsigned_abs().div_ceil(step.unsigned_abs()) as usize;
         }
+        if shape == x.shape && steps.iter().all(|&s| s == 1) {
+            return Ok(x);
+        }
+        let x = self.standard(x)?;
         let s = strides(&x.shape);
         let map = (0..size(&shape)?)
             .map(|mut i| {
@@ -256,8 +262,7 @@ impl Builder {
                 j as f32
             })
             .collect();
-        x = self.remap(x, shape, map, 1)?;
-        Ok(x)
+        self.remap(x, shape, map, 1)
     }
     pub(super) fn remap(
         &mut self,
@@ -283,14 +288,15 @@ impl Builder {
         }
     }
     pub(super) fn extra(&mut self, n: &Node, x: Data) -> Result<Data> {
-        let map_image = self.live_image(&x) && matches!(n.op.as_str(), "Erf" | "Gelu");
-        let mut x = if map_image || matches!(n.op.as_str(), "Shape" | "Size" | "Pad") {
+        let op = n.op.as_str();
+        let map_image = self.live_image(&x) && matches!(op, "Erf" | "Gelu" | "Tanh");
+        let mut x = if map_image || matches!(op, "Shape" | "Size" | "Pad" | "Squeeze" | "Unsqueeze")
+        {
             x
         } else {
             self.standard(x)?
         };
         let rank = x.shape.len();
-        let op = n.op.as_str();
         let len = if matches!(op, "Shape" | "Size") && x.shape.contains(&0) {
             0
         } else {
@@ -370,6 +376,14 @@ impl Builder {
             }
             "Squeeze" | "Unsqueeze" => {
                 let axes = self.axes(n, 1, &[])?;
+                // Inserting or removing a singleton spatial axis keeps the
+                // channel-last order shared by signals and images.
+                if x.nhwc
+                    && !(matches!((op, rank), ("Squeeze", 4) | ("Unsqueeze", 3))
+                        && matches!(axes.as_slice(), [2 | 3 | -2 | -1]))
+                {
+                    x = self.standard(x)?;
+                }
                 if op == "Unsqueeze" {
                     let mut pos = axes
                         .iter()
