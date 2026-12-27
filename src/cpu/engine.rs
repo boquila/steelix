@@ -1043,6 +1043,7 @@ fn evaluate<'a>(op: &Op, x: &[f32], src: &dyn Fn(usize) -> &'a [f32], dst: &mut 
             ref b,
         } => {
             let y = src(1);
+            let prelu = |v: f32, w: f32| if v < 0. { v * w } else { v };
             let f = |v: f32, w: f32| match kind {
                 Binary::Add => v + w,
                 Binary::Sub => v - w,
@@ -1050,13 +1051,7 @@ fn evaluate<'a>(op: &Op, x: &[f32], src: &dyn Fn(usize) -> &'a [f32], dst: &mut 
                 Binary::Div => v / w,
                 Binary::IntDiv => (v / w).trunc(),
                 Binary::Max => v.max(w),
-                Binary::PRelu => {
-                    if v < 0. {
-                        v * w
-                    } else {
-                        v
-                    }
-                }
+                Binary::PRelu => prelu(v, w),
                 Binary::Pow => {
                     if w == 2. {
                         v * v
@@ -1078,6 +1073,7 @@ fn evaluate<'a>(op: &Op, x: &[f32], src: &dyn Fn(usize) -> &'a [f32], dst: &mut 
                 Binary::Mul => broadcast(x, y, dst, shape, a, b, |x, y| x * y),
                 Binary::Sub => broadcast(x, y, dst, shape, a, b, |x, y| x - y),
                 Binary::Div => broadcast(x, y, dst, shape, a, b, |x, y| x / y),
+                Binary::PRelu => broadcast(x, y, dst, shape, a, b, prelu),
                 _ => broadcast(x, y, dst, shape, a, b, f),
             }
         }
