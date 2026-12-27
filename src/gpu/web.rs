@@ -1,19 +1,22 @@
 //! Browser WebGPU yields to JavaScript for device creation and readback.
 use super::{ImportedPlan, Result, Runner, Tensor, Wgpu, w};
 use crate::{
-    TensorRef, import,
+    Session,
     onnx::Model,
-    value::{ElementType, Outlet},
+    session::{self, ModelMetadata, SessionBuilder, SessionInputs, SessionOutputs},
+    value::Outlet,
 };
 use anyhow::{Context, ensure};
 use futures_channel::oneshot;
 use prost::Message;
 
-/// A browser WebGPU session for one contiguous FP32 input and FP32 outputs.
+/// A browser WebGPU session with the same model inputs and outputs as [Session].
 pub struct WebGpuSession {
-    input: Outlet,
+    inputs: session::Inputs,
     outputs: Vec<Outlet>,
     values: Vec<Tensor>,
+    metadata: ModelMetadata,
+    repeats: usize,
     runner: Box<Runner>,
 }
 
@@ -25,20 +28,19 @@ impl Drop for Readback<'_> {
     }
 }
 
-impl WebGpuSession {
-    /// Load a standalone ONNX graph. An unavailable adapter is an error.
-    pub async fn from_memory(bytes: &[u8]) -> Result<Self> {
-        let mut graph =
-            import::load_from(Model::decode(bytes)?, None, None, None, &Default::default())?;
-        ensure!(
-            graph.inputs.len() == 1
-                && graph.inputs[0].element_type() == ElementType::Float32
-                && graph
-                    .outputs
-                    .iter()
-                    .all(|o| o.element_type() == ElementType::Float32),
-            "browser WebGPU requires one FP32 input and FP32 outputs"
-        );
+impl SessionBuilder {
+    /// Compile for browser WebGPU using this builder's input shapes and batch size.
+    pub async fn commit_webgpu_from_memory(self, bytes: &[u8]) -> Result<WebGpuSession> {
+        self.commit_webgpu_from_memory_with_weights(bytes, &[])
+            .await
+    }
+
+    /// Supply external files by ONNX location, as for the Wasm CPU.
+    pub async fn commit_webgpu_from_memory_with_weights(
+        self,
+        bytes: &[u8],
+        weights: &[(&str, &[u8])],
+    ) -> Result<WebGpuSession> {
         let instance = w::Instance::new(w::InstanceDescriptor::new_without_display_handle());
         let adapter = instance
             .request_adapter(&Default::default())
@@ -62,59 +64,122 @@ impl WebGpuSession {
             })
             .await?;
         let scope = device.push_error_scope(w::ErrorFilter::Validation);
-        let runner = Wgpu::imported(ImportedPlan(graph.plan), || Ok((adapter, device, queue)))?;
+        let result = self.specialize(
+            || Ok(Model::decode(bytes)?),
+            Some(weights),
+            |graph, repeats| {
+                let (plan, mut inputs, mut outputs) = graph.into_parts();
+                if repeats > 1 {
+                    inputs.outlets = session::expand(&inputs.outlets, repeats)?;
+                    outputs = session::expand(&outputs, repeats)?;
+                }
+                let runner = Wgpu::imported(ImportedPlan(plan), || {
+                    Ok((adapter.clone(), device.clone(), queue.clone()))
+                })?;
+                let values = outputs
+                    .iter()
+                    .map(|o| {
+                        let mut value = Tensor::buffer(o);
+                        value.prepare(o.element_type());
+                        value
+                    })
+                    .collect();
+                Ok(WebGpuSession {
+                    inputs,
+                    outputs,
+                    values,
+                    repeats,
+                    runner,
+                    metadata: ModelMetadata::default(),
+                })
+            },
+        );
         if let Some(error) = scope.pop().await {
             anyhow::bail!("WebGPU validation: {error}")
         }
-        Ok(Self {
-            input: graph.inputs.remove(0),
-            values: graph.outputs.iter().map(Tensor::buffer).collect(),
-            outputs: graph.outputs,
-            runner,
-        })
+        let (mut session, metadata) = result?;
+        session.metadata = metadata;
+        Ok(session)
+    }
+}
+
+impl WebGpuSession {
+    /// Load a standalone ONNX graph. An unavailable adapter is an error.
+    pub async fn from_memory(bytes: &[u8]) -> Result<Self> {
+        Session::builder().commit_webgpu_from_memory(bytes).await
     }
 
+    /// The first input in graph order.
     pub fn input(&self) -> &Outlet {
-        &self.input
+        &self.inputs.outlets[0]
+    }
+
+    pub fn inputs(&self) -> &[Outlet] {
+        &self.inputs.outlets
     }
 
     pub fn outputs(&self) -> &[Outlet] {
         &self.outputs
     }
 
+    pub fn metadata(&self) -> Result<&ModelMetadata> {
+        Ok(&self.metadata)
+    }
+
+    pub fn execution_batch_size(&self) -> usize {
+        self.input().shape().first().copied().unwrap_or(1) / self.repeats
+    }
+
     pub fn device_name(&self) -> &str {
         &self.runner.name
     }
 
-    /// Borrow the results in ONNX graph order until the next call.
-    pub async fn infer(&mut self, input: &[f32]) -> Result<&[Tensor]> {
-        TensorRef::from_slice(self.input.shape(), input)?;
-        let r = &self.runner;
-        let scope = r.device.push_error_scope(w::ErrorFilter::Validation);
-        r.queue
-            .write_buffer(&r.buffers[r.input], 0, bytemuck::cast_slice(input));
-        let mut encoder = r.device.create_command_encoder(&Default::default());
-        {
-            let mut pass = encoder.begin_compute_pass(&Default::default());
-            for step in &r.steps {
-                pass.set_pipeline(&step.pipeline);
-                pass.set_bind_group(0, &step.group, &[]);
-                pass.dispatch_workgroups(step.grid[0], step.grid[1], 1);
-            }
+    /// Run one contiguous FP32 input. Use [Self::run] for named or INT64 feeds.
+    pub async fn infer(&mut self, data: &[f32]) -> Result<&[Tensor]> {
+        let input = self.inputs.single(data)?;
+        Ok(self.run((None, input)).await?.0)
+    }
+
+    /// Validate and pack feeds exactly as [Session::run] does, then await GPU readback.
+    pub async fn run<'a>(&mut self, values: impl SessionInputs<'a>) -> Result<SessionOutputs<'_>> {
+        let feeds = values.as_feeds()?;
+        let data = self.inputs.prepare(feeds.as_ref())?;
+        let width = data.len() / self.repeats;
+        for i in 0..self.repeats {
+            self.runner
+                .dispatch(
+                    &data[i * width..(i + 1) * width],
+                    &mut self.values,
+                    i,
+                    self.repeats,
+                )
+                .await?;
         }
-        let mut offset = 0;
-        for (&id, out) in r.outputs.iter().zip(&self.values) {
-            let size = out.data.len() as u64 * 4;
-            encoder.copy_buffer_to_buffer(&r.buffers[id], 0, &r.readback, offset, size);
-            offset += size;
+        for out in &mut self.values {
+            out.convert()?;
         }
-        r.queue.submit([encoder.finish()]);
-        let slice = r.readback.slice(..offset);
+        Ok(SessionOutputs(&self.values, &self.outputs))
+    }
+}
+
+impl Runner {
+    async fn dispatch(
+        &self,
+        input: &[f32],
+        outputs: &mut [Tensor],
+        sample: usize,
+        repeats: usize,
+    ) -> Result<()> {
+        let scope = self.device.push_error_scope(w::ErrorFilter::Validation);
+        self.queue
+            .write_buffer(&self.buffers[self.input], 0, bytemuck::cast_slice(input));
+        let encoder = self.device.create_command_encoder(&Default::default());
+        let slice = self.submit(encoder, outputs.iter().map(|o| o.data.len() / repeats));
         let (send, ready) = oneshot::channel();
         slice.map_async(w::MapMode::Read, move |result| {
             let _ = send.send(result);
         });
-        let _readback = Readback(&r.readback);
+        let _readback = Readback(&self.readback);
         if let Some(error) = scope.pop().await {
             anyhow::bail!("WebGPU validation: {error}")
         }
@@ -122,13 +187,14 @@ impl WebGpuSession {
         {
             let view = slice.get_mapped_range()?;
             let mut bytes = &view[..];
-            for out in &mut self.values {
-                let dst = bytemuck::cast_slice_mut(&mut out.data);
+            for out in outputs {
+                let n = out.data.len() / repeats;
+                let dst = bytemuck::cast_slice_mut(&mut out.data[sample * n..(sample + 1) * n]);
                 let (data, rest) = bytes.split_at(dst.len());
                 dst.copy_from_slice(data);
                 bytes = rest;
             }
         }
-        Ok(&self.values)
+        Ok(())
     }
 }

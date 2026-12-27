@@ -56,6 +56,36 @@ fn named_and_flat_inputs_on_wgpu() -> Result<()> {
     check_both_apis(session)
 }
 
+// lookup.onnx adds the supplied offsets to two rows of an external table
+// [[1, 2], [3, 4], [5, 6]] and returns each supported ONNX output type.
+fn lookup_inputs(ids: &[i64]) -> impl steelix::session::SessionInputs<'_> {
+    let offsets = TensorRef::from_slice([2, 2], &[-1., -8., 0., 2.]).unwrap();
+    let ids = TensorRef::from_i64_slice([2], ids).unwrap();
+    inputs!["x" => offsets, "ids" => ids]
+}
+
+fn check_lookup(out: steelix::session::SessionOutputs<'_>) {
+    assert_eq!(out["y"].data(), TensorData::Float32(&[4., -2., 1., 4.]));
+    assert_eq!(out["best"].data(), TensorData::Int64(&[0, 1]));
+    assert_eq!(
+        out["positive"].data(),
+        TensorData::Bool(&[true, false, true, true])
+    );
+    assert_eq!(out["ints"].data(), TensorData::Int32(&[4, -2, 1, 4]));
+    assert_eq!(out["peak"].as_slice(), [4., 4.]);
+    assert_eq!(out["bytes"].data(), TensorData::UInt8(&[0, 1]));
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn external_lookup() -> Result<()> {
+    let mut session = Session::builder()
+        .with_batch_size(2)
+        .commit_from_file("tests/fixtures/lookup.onnx")?;
+    check_lookup(session.run(lookup_inputs(&[-1, 0]))?);
+    Ok(())
+}
+
 #[cfg(target_family = "wasm")]
 mod browser {
     use super::*;
@@ -64,6 +94,36 @@ mod browser {
     wasm_bindgen_test::wasm_bindgen_test_configure!(run_in_browser);
 
     const MODEL: &[u8] = include_bytes!("fixtures/linear.onnx");
+
+    const LOOKUP: &[u8] = include_bytes!("fixtures/lookup.onnx");
+    const WEIGHTS: &[(&str, &[u8])] = &[("table.bin", include_bytes!("fixtures/table.bin"))];
+
+    #[wasm_bindgen_test]
+    fn external_lookup() -> Result<()> {
+        let mut cpu = Session::builder()
+            .with_batch_size(2)
+            .commit_from_memory_with_weights(LOOKUP, WEIGHTS)?;
+        check_lookup(cpu.run(lookup_inputs(&[-1, 0]))?);
+        Ok(())
+    }
+
+    #[cfg(feature = "wgpu")]
+    #[wasm_bindgen_test]
+    async fn webgpu_external_lookup() -> Result<()> {
+        let mut gpu = Session::builder()
+            .with_input_shapes([("ids", vec![2]), ("x", vec![2, 2])])
+            .commit_webgpu_from_memory_with_weights(LOOKUP, WEIGHTS)
+            .await?;
+        assert_eq!(gpu.metadata()?.custom("units").as_deref(), Some("pixels"));
+        assert_eq!(gpu.execution_batch_size(), 2);
+        assert!(gpu.inputs()[0].is_i64());
+        assert!(gpu.infer(&[0.; 2]).await.is_err());
+        for bad in [3, -4, 16_777_217] {
+            assert!(gpu.run(lookup_inputs(&[bad, 0])).await.is_err());
+            check_lookup(gpu.run(lookup_inputs(&[-1, 0])).await?);
+        }
+        Ok(())
+    }
 
     #[wasm_bindgen_test]
     fn cpu() -> Result<()> {

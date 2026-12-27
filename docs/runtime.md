@@ -54,16 +54,29 @@ for (name, tensor) in session.run(feeds.as_slice())? {
 
 ## Browser
 
-Build the same Rust library with `rustup target add wasm32-unknown-unknown` and `cargo build --lib --target wasm32-unknown-unknown`. Add `--no-default-features` for CPU only. Load standalone ONNX bytes with embedded weights.
+Wasm CPU and browser WebGPU accept the same ONNX input and output types as desktop Steelix. Both support named inputs, external weights and fixed shapes selected at load time. The model and its working buffers must fit in browser memory. WebGPU also requires an adapter with enough space for each GPU buffer.
 
-| Backend | Load and run |
-| --- | --- |
-| Single-threaded WebAssembly CPU | `Session::from_memory(bytes)?` then `session.infer(input)?` |
-| Browser WebGPU | `steelix::gpu::WebGpuSession::from_memory(bytes).await?` then `session.infer(input).await?` |
+Build with `rustup target add wasm32-unknown-unknown` and `cargo build --lib --target wasm32-unknown-unknown`. Add `--no-default-features` for CPU only.
+
+| Backend | Load an ONNX graph with embedded weights | Run named or positional inputs |
+| --- | --- | --- |
+| Single-threaded Wasm CPU | `Session::from_memory(bytes)?` | `session.run(feeds)?` |
+| Browser WebGPU | `steelix::gpu::WebGpuSession::from_memory(bytes).await?` | `session.run(feeds).await?` |
+
+Use `infer` for one flat FP32 input. For external weights, fetch the files in the application and pass their bytes under the relative names stored in the ONNX graph. For example, the [two-input model](#multiple-inputs) uses the following setup on WebGPU.
+
+```rust
+let files = [("model.onnx_data", weights.as_slice())];
+let mut session = Session::builder()
+    .with_input_shapes([("input_ids", [1, 128]), ("attention_mask", [1, 128])])
+    .commit_webgpu_from_memory_with_weights(&graph, &files).await?;
+```
+
+On Wasm CPU, use `commit_from_memory_with_weights(&graph, &files)?`. For embedded weights with custom shapes or batch size, use `commit_from_memory` or `commit_webgpu_from_memory` on the same builder.
 
 For browsers with SIMD128, set `CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS="-C target-feature=+simd128"` before building. This lets the CPU process four floats per instruction and enables specialized matrix multiplication, dense convolution and depthwise convolution kernels. Leave it unset for a portable scalar build. The browser must support the instructions in the selected build.
 
-WebGPU requires an adapter, one fixed-size FP32 input and FP32 outputs. It yields to the browser while waiting for the device. CI runs the [Rust inference tests](../tests/inference.rs) in Chromium with SwiftShader, a software WebGPU adapter.
+CI runs the [same test models](../tests/inference.rs) in Chromium on Wasm CPU and WebGPU with SwiftShader, a software GPU adapter.
 
 ## Model support
 

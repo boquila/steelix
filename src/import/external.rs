@@ -1,16 +1,120 @@
 //! ONNX external initializers share files. Decode bounded ranges into final
 //! weight buffers without keeping a second, file-sized byte allocation alive.
 use super::*;
+pub(super) use source::Files;
+use source::Reader;
+pub(crate) use source::Weights;
 use std::{
-    collections::hash_map::Entry,
-    fs::File,
     io::{Read, Seek, SeekFrom},
     path::{Component, Path},
 };
 
-#[derive(Default)]
-pub(super) struct Files {
-    opened: HashMap<String, File>,
+fn relative(name: &str) -> Result<&Path> {
+    let path = Path::new(name);
+    ensure!(
+        !name.is_empty()
+            && path
+                .components()
+                .all(|c| matches!(c, Component::Normal(_) | Component::CurDir)),
+        "expected an external file relative to the model directory"
+    );
+    Ok(path)
+}
+
+#[cfg(not(target_family = "wasm"))]
+mod source {
+    use super::*;
+    use std::{collections::hash_map::Entry, fs::File};
+
+    pub(crate) type Weights<'a> = Option<&'a Path>;
+    pub(super) type Reader<'a> = File;
+
+    pub(crate) struct Files<'a> {
+        directory: Weights<'a>,
+        opened: HashMap<String, File>,
+    }
+
+    impl<'a> Files<'a> {
+        pub(crate) fn new(directory: Weights<'a>) -> Result<Self> {
+            Ok(Self {
+                directory,
+                opened: HashMap::new(),
+            })
+        }
+
+        pub(super) fn open(&mut self, name: &str) -> Result<(&mut File, u64)> {
+            let directory = self
+                .directory
+                .context("external weights require commit_from_file")?;
+            let path = relative(name)?;
+            let file = match self.opened.entry(name.to_string()) {
+                Entry::Occupied(e) => e.into_mut(),
+                Entry::Vacant(e) => {
+                    let root = directory.canonicalize()?;
+                    let full = root.join(path).canonicalize()?;
+                    ensure!(
+                        full.starts_with(root) && full.is_file(),
+                        "external weight file outside model directory"
+                    );
+                    let mut options = File::options();
+                    options.read(true);
+                    #[cfg(windows)]
+                    {
+                        use std::os::windows::fs::OpenOptionsExt;
+                        options.share_mode(1); // FILE_SHARE_READ
+                    }
+                    e.insert(options.open(full)?)
+                }
+            };
+            let end = file.metadata()?.len();
+            Ok((file, end))
+        }
+    }
+}
+
+#[cfg(target_family = "wasm")]
+mod source {
+    use super::*;
+    use std::io::Cursor;
+
+    pub(crate) type Weights<'a> = Option<&'a [(&'a str, &'a [u8])]>;
+    pub(super) type Reader<'a> = Cursor<&'a [u8]>;
+
+    pub(crate) struct Files<'a> {
+        opened: HashMap<&'a Path, Reader<'a>>,
+    }
+
+    fn key(name: &str) -> Result<&Path> {
+        let path = relative(name)?;
+        // Browser keys use forward slashes even on Windows.
+        ensure!(
+            !name.contains(['\\', ':', '\0']) && !name.ends_with('/') && path.file_name().is_some(),
+            "expected a relative external weight filename"
+        );
+        Ok(path.strip_prefix(".").unwrap_or(path))
+    }
+
+    impl<'a> Files<'a> {
+        pub(crate) fn new(weights: Weights<'a>) -> Result<Self> {
+            let mut opened = HashMap::new();
+            for &(name, bytes) in weights.unwrap_or_default() {
+                ensure!(
+                    opened.insert(key(name)?, Cursor::new(bytes)).is_none(),
+                    "duplicate external weight file {name}"
+                );
+            }
+            Ok(Self { opened })
+        }
+
+        pub(super) fn open(&mut self, name: &str) -> Result<(&mut Reader<'a>, u64)> {
+            let file = self
+                .opened
+                .get_mut(key(name)?)
+                .with_context(|| format!("missing external weight file {name}"))?;
+            let end = file.get_ref().len() as u64;
+            Ok((file, end))
+        }
+    }
 }
 
 // The file offset can be unaligned. Read directly into aligned storage
@@ -35,13 +139,13 @@ pub(super) struct Table {
     #[cfg(windows)]
     view: memmap2::Mmap,
     #[cfg(windows)]
-    _lock: File,
+    _lock: std::fs::File,
     #[cfg(not(windows))]
     values: Vec<f32>,
 }
 
 impl Table {
-    fn new(file: &mut File, start: u64, rows: usize, width: usize) -> Result<Self> {
+    fn new(file: &mut Reader<'_>, start: u64, rows: usize, width: usize) -> Result<Self> {
         #[cfg(windows)]
         {
             // SAFETY: this is a regular file opened with FILE_SHARE_READ only.
@@ -86,13 +190,8 @@ impl Table {
     }
 }
 
-impl Files {
-    pub(super) fn resolve(
-        &mut self,
-        t: &mut Tensor,
-        directory: Option<&Path>,
-        lookup: bool,
-    ) -> Result<Option<Table>> {
+impl Files<'_> {
+    pub(super) fn resolve(&mut self, t: &mut Tensor, lookup: bool) -> Result<Option<Table>> {
         if t.location == 0 && t.external.is_empty() {
             return Ok(None);
         }
@@ -104,7 +203,6 @@ impl Files {
                 && t.int32_data.is_empty(),
             "expected one source for external tensor data"
         );
-        let directory = directory.context("external weights require commit_from_file")?;
         let mut attrs = HashMap::new();
         for entry in &t.external {
             ensure!(
@@ -117,14 +215,6 @@ impl Files {
         let name = *attrs
             .get("location")
             .context("missing external weight filename")?;
-        let path = Path::new(name);
-        ensure!(
-            !name.is_empty()
-                && path
-                    .components()
-                    .all(|c| matches!(c, Component::Normal(_) | Component::CurDir)),
-            "expected an external file relative to the model directory"
-        );
         let start = attrs.get("offset").unwrap_or(&"0").parse::<u64>()?;
         let len = size(&dims(&t.dims)?)?;
         let bytes = len as u64
@@ -134,26 +224,7 @@ impl Files {
                 9 => 1,
                 other => bail!("unsupported external tensor type {other}"),
             };
-        let file = match self.opened.entry(name.to_string()) {
-            Entry::Occupied(e) => e.into_mut(),
-            Entry::Vacant(e) => {
-                let root = directory.canonicalize()?;
-                let full = root.join(path).canonicalize()?;
-                ensure!(
-                    full.starts_with(root) && full.is_file(),
-                    "external weight file outside model directory"
-                );
-                let mut options = File::options();
-                options.read(true);
-                #[cfg(windows)]
-                {
-                    use std::os::windows::fs::OpenOptionsExt;
-                    options.share_mode(1); // FILE_SHARE_READ
-                }
-                e.insert(options.open(full)?)
-            }
-        };
-        let end = file.metadata()?.len();
+        let (file, end) = self.open(name)?;
         let length = match attrs.get("length") {
             Some(n) => n.parse::<u64>()?,
             None => end.saturating_sub(start),

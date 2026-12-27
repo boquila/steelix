@@ -534,6 +534,8 @@ fn standard(s: &Step, skip_padding: bool, target: Target<'_>) -> Program {
                 c * sx
             )
         }
+        // A WGSL constant expression cannot evaluate to infinity. Bind the
+        // bits with let so the bitcast is a runtime expression.
         Op::MaxPool {
             average,
             input: [_, h, w, c],
@@ -541,36 +543,29 @@ fn standard(s: &Step, skip_padding: bool, target: Target<'_>) -> Program {
             kernel: [kh, kw],
             stride: [sy, sx],
             pad: [py, px],
-        } => format!(
-            "let p=i/{c}u; let batch=p/{}u;
-                var m=bitcast<f32>(0xff800000u);
+        } => {
+            let (init, op, finish) = if *average {
+                ("var m=0.0;", "m+v", format!("m/{}.0", kh * kw))
+            } else {
+                (
+                    "let bits=0xff800000u;var m=bitcast<f32>(bits);",
+                    "max(m,v)",
+                    "m".into(),
+                )
+            };
+            format!(
+                "let p=i/{c}u; let batch=p/{}u;
+                {init}
                 for(var r=0u;r<{kh}u;r++){{
                     let y=(p/{ow}u%{oh}u)*{sy}u+r-{py}u;
                     for(var q=0u;q<{kw}u;q++){{
                         let x=(p%{ow}u)*{sx}u+q-{px}u;
-                        if(y<{h}u && x<{w}u){{m=max(m,a[((batch*{h}u+y)*{w}u+x)*{c}u+i%{c}u]);}}
+                        if(y<{h}u && x<{w}u){{let v=a[((batch*{h}u+y)*{w}u+x)*{c}u+i%{c}u];m={op};}}
                     }}
-                }}dst[i]=m;",
-            oh * ow
-        )
-        .replace(
-            "bitcast<f32>(0xff800000u)",
-            if *average {
-                "0.0"
-            } else {
-                "bitcast<f32>(0xff800000u)"
-            },
-        )
-        .replace("max(m,a[", if *average { "(m+a[" } else { "max(m,a[" })
-        .replace(
-            "dst[i]=m;",
-            if *average {
-                format!("dst[i]=m/{}.0;", kh * kw)
-            } else {
-                "dst[i]=m;".into()
-            }
-            .as_str(),
-        ),
+                }}dst[i]={finish};",
+                oh * ow
+            )
+        }
         // A smaller output needs more parallel invocations. Each thread
         // reads four adjacent inputs at once and produces four columns.
         Op::MatMul { m, k, n }
@@ -691,8 +686,8 @@ fn standard(s: &Step, skip_padding: bool, target: Target<'_>) -> Program {
         // a unique destination even for non-finite input.
         code.push_str(
             "fn score(j:u32)->f32{
-            let v=a[j];
-            return select(v,bitcast<f32>(0xff800000u),(bitcast<u32>(v)&0x7fffffffu)>0x7f800000u);
+            let v=a[j];let bits=0xff800000u;
+            return select(v,bitcast<f32>(bits),(bitcast<u32>(v)&0x7fffffffu)>0x7f800000u);
         }",
         );
     }
