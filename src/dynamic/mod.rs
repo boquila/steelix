@@ -560,6 +560,8 @@ impl Executable for Runner {
             let (src, rest) = words.split_at(input_words(port));
             words = rest;
             let shape = Shape::from_slice(port.shape());
+            // A feed exposed as an output remains live until the next call.
+            scratch.release(&mut self.slots[slot].data);
             self.slots[slot] = if port.is_i64() {
                 let mut data = scratch.buffer::<i64>(src.len() / 2);
                 bytemuck::cast_slice_mut(&mut data).copy_from_slice(src);

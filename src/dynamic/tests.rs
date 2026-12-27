@@ -412,7 +412,11 @@ fn check_typed_feeds(open: impl Fn(&[u8]) -> Result<Session>) -> Result<()> {
             node("NonZero", &["x"], &["positions"]),
             node("Gather", &["ids", "positions"], &["result"]),
         ],
-        outputs: vec![value("result", 7, &[1, -1])],
+        outputs: vec![
+            value("result", 7, &[1, -1]),
+            value("ids", 7, &[2]),
+            value("x", 1, &[3]),
+        ],
         ..Default::default()
     });
     let mut session = open(&bytes)?;
@@ -423,6 +427,8 @@ fn check_typed_feeds(open: impl Fn(&[u8]) -> Result<Session>) -> Result<()> {
     assert_eq!(a[0].data(), TensorData::Int64(&keys));
     let b = session.run(inputs![x(&[0., 1., 0.])?, ids()?])?;
     assert_eq!(b[0].data(), TensorData::Int64(&keys[1..]));
+    assert_eq!(b["ids"].data(), TensorData::Int64(&keys));
+    assert_eq!(b["x"].as_slice(), [0., 1., 0.]);
     Ok(())
 }
 
