@@ -82,16 +82,13 @@ fn use_wide() -> bool {
     avx512::enabled()
 }
 
-#[cfg(test)]
+#[cfg(all(test, any(target_arch = "x86_64", target_arch = "aarch64")))]
 pub(crate) fn vector_support() -> bool {
     #[cfg(target_arch = "x86_64")]
     if use_wide() {
         return true;
     }
-    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-    return narrow::enabled();
-    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-    false
+    narrow::enabled()
 }
 
 impl Backend for Cpu {

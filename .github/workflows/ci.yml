@@ -34,7 +34,7 @@ jobs:
           - name: macOS CPU + Metal build
             os: macos-15
             test_args: --workspace
-          - name: Chromium CPU (WebAssembly) + WebGPU (SwiftShader)
+          - name: Chromium CPU (Wasm SIMD128) + WebGPU (SwiftShader)
             os: ubuntu-24.04
             target: wasm32-unknown-unknown
             test_args: --release --test inference
@@ -111,8 +111,11 @@ jobs:
         if: matrix.target == 'wasm32-unknown-unknown'
         run: |
           cargo clippy --locked --lib --test inference --no-default-features -- -D warnings
-          cargo clippy --locked --lib --test inference -- -D warnings
           cargo test --locked --no-default-features ${{ matrix.test_args }}
+          export CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS="-C target-feature=+simd128"
+          cargo clippy --locked --lib --test inference -- -D warnings
+          cargo test --locked --release --no-default-features --lib
+          echo "CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS=$CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS" >> "$GITHUB_ENV"
 
       - name: Run Rust tests
         run: cargo test --locked ${{ matrix.test_args }}
