@@ -111,7 +111,7 @@ pub(super) fn shader(t: usize, len: usize) -> (String, [u32; 2]) {
     (code, [gx as u32, groups.div_ceil(gx) as u32])
 }
 
-fn reduce(code: &mut String, lanes: usize, combine: &str) {
+pub(super) fn reduce(code: &mut String, lanes: usize, combine: &str) {
     write!(
         code,
         "workgroupBarrier();

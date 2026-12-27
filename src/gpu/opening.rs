@@ -46,6 +46,10 @@ impl Drop for Opening {
 }
 
 impl Backend for Opening {
+    fn dynamic_device(&self) -> Result<crate::backend::DynamicDevice> {
+        Wgpu::dynamic(self.take()?)
+    }
+
     fn compile(&self, p: &Plan) -> Result<Box<dyn Executable>> {
         Wgpu::direct(p, || self.take())
     }

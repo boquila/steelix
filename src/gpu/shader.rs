@@ -4,6 +4,7 @@ use crate::backend::*;
 mod attention32;
 mod matmul;
 mod ops;
+mod packed_attention;
 pub(super) mod reduction;
 mod transformer;
 #[cfg(test)]
@@ -200,6 +201,11 @@ fn standard(s: &Step, skip_padding: bool, target: Target<'_>) -> Program {
         scale,
     } = s.op
     {
+        // Only internally compiled dynamic plans pack Q, Kᵀ, V and scale
+        // together. Public plans require four separate bindings in direct_io.
+        if s.src.len() == 1 {
+            return staged(packed_attention::shader(batch, tokens, width));
+        }
         return cleared(transformer::attention(
             batch, tokens, heads, kv_heads, width, scale, false,
         ));

@@ -33,7 +33,18 @@ impl ImportedPlan {
     }
 }
 
+#[doc(hidden)]
+pub struct DynamicDevice {
+    pub(crate) threads: usize,
+    pub(crate) accelerator: Option<crate::dynamic::Accelerator>,
+}
+
 pub trait Backend {
+    #[doc(hidden)]
+    fn dynamic_device(&self) -> Result<DynamicDevice> {
+        anyhow::bail!("backend does not support data-dependent shapes")
+    }
+
     /// Optionally start device setup during model import. The returned
     /// backend owns this session's setup and any batch fallback attempts.
     fn prepare(&self) -> Option<Box<dyn Backend>> {
@@ -59,6 +70,12 @@ pub trait Executable: Send {
     /// Write every output in ONNX order into the supplied FP32 buffers
     /// using [Tensor::as_mut_slice].
     fn run(&mut self, input: &[f32], outputs: &mut [Tensor]) -> Result<()>;
+
+    /// Submit disjoint host slices as one logical input.
+    #[doc(hidden)]
+    fn run_parts(&mut self, parts: &[&[f32]], outputs: &mut [Tensor]) -> Result<()> {
+        self.run(&parts.concat(), outputs)
+    }
 
     /// A backend owning host-readable results can opt out of session
     /// scratch buffers. [Self::run_borrowed] must then also accept an

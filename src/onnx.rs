@@ -78,6 +78,8 @@ pub struct Tensor {
     pub name: String,
     #[prost(bytes = "bytes", tag = "9")]
     pub raw: prost::bytes::Bytes,
+    #[prost(double, repeated, tag = "10")]
+    pub doubles: Vec<f64>,
     #[prost(message, repeated, tag = "13")]
     pub external: Vec<StringEntry>,
     #[prost(int32, tag = "14")]

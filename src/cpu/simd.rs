@@ -4,6 +4,7 @@
 mod bfloat_tests;
 #[cfg(test)]
 mod boundary_tests;
+pub(in crate::cpu) mod gather;
 pub(super) mod pool;
 pub(super) mod projection;
 pub(super) mod resize;
@@ -1250,6 +1251,53 @@ vectorized! {
                     vals,
                     ptr,
                 );
+            }
+        }
+    }
+}
+
+// Q and V are row-major, K is already transposed. A narrow value matrix
+// may be padded to two full vectors, so keep its pitch separate from dst.
+vectorized! {
+    pub(in crate::cpu) fn attention_rows(
+        [k, tokens, n]: [usize; 3],
+        scale: f32,
+        [q, keys, values]: [&[f32]; 3],
+        dst: &mut [f32],
+    ) {
+        assert!(k > 0 && (16..=1024).contains(&tokens) && (16..=32).contains(&n));
+        let rows = dst.len() / n;
+        assert!(rows >= 8 && dst.len().is_multiple_of(n));
+        assert!(rows.checked_mul(k) == Some(q.len()));
+        assert!(tokens.checked_mul(k) == Some(keys.len()) && values.len() == tokens * 32);
+        let mut raw = [0.; 8 * 1024];
+        let mut probs = [0.; 8 * 1024];
+        let mut result = [0.; 8 * 32];
+        let raw = &mut raw[..8 * tokens];
+        let probs = &mut probs[..8 * tokens];
+        for start in (0..rows).step_by(8) {
+            // Repeat part of the preceding tile for a short tail. All of
+            // these rows belong to this worker and have identical inputs.
+            let start = start.min(rows - 8);
+            let a = &q[start * k..][..8 * k];
+            // SAFETY: all three operands contain complete tiles as checked
+            // above. The single-vector product masks a partial key row.
+            unsafe {
+                if tokens.is_multiple_of(32) {
+                    product::<8, 2>(k, tokens, a, keys, raw);
+                } else {
+                    product::<8, 1>(k, tokens, a, keys, raw);
+                }
+                for x in raw.iter_mut() {
+                    *x *= scale;
+                }
+                for (row, prob) in raw.chunks_exact(tokens).zip(probs.chunks_exact_mut(tokens)) {
+                    softmax_row::<false>(tokens, row, prob);
+                }
+                product::<8, 2>(tokens, 32, probs, values, &mut result);
+            }
+            for (row, values) in dst[start*n..].chunks_exact_mut(n).zip(result.as_chunks::<32>().0) {
+                row.copy_from_slice(&values[..n]);
             }
         }
     }

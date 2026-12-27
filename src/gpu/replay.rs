@@ -821,14 +821,15 @@ struct Runner(Option<Box<Replay>>);
 
 impl Runner {
     fn submit(&mut self, input: &[f32]) -> Result<&Replay> {
+        self.upload(|dst| dst.copy_from_slice(bytemuck::cast_slice(input)))
+    }
+
+    fn upload(&mut self, write: impl FnOnce(&mut [u8])) -> Result<&Replay> {
         let graph = self
             .0
             .as_mut()
             .context("Vulkan submission status unknown")?;
-        graph
-            .upload
-            .bytes()
-            .copy_from_slice(bytemuck::cast_slice(input));
+        write(graph.upload.bytes());
         // SAFETY: exclusive queue access. Host-coherent writes precede
         // submission. The host reads only after the recorded host barrier
         // and fence. A failed wait must also drain the queue before reuse.
@@ -862,20 +863,48 @@ impl Executable for Runner {
         Ok(&self.submit(input)?.views)
     }
     fn run(&mut self, input: &[f32], outputs: &mut [Tensor]) -> Result<()> {
-        let graph = self.submit(input)?;
-        ensure!(
-            graph.views.len() == outputs.len(),
-            "incorrect number of output buffers"
-        );
-        for (src, dst) in graph.views.iter().zip(outputs) {
-            ensure!(
-                dst.as_mut_slice().len() == src.as_slice().len(),
-                "incorrect output buffer size"
-            );
-            dst.as_mut_slice().copy_from_slice(src.as_slice());
-        }
-        Ok(())
+        copy_outputs(self.submit(input)?, outputs)
     }
+
+    fn run_parts(&mut self, parts: &[&[f32]], outputs: &mut [Tensor]) -> Result<()> {
+        let n = parts
+            .iter()
+            .try_fold(0usize, |s, v| s.checked_add(std::mem::size_of_val(*v)));
+        ensure!(
+            n == Some(
+                self.0
+                    .as_mut()
+                    .context("Vulkan submission status unknown")?
+                    .upload
+                    .bytes()
+                    .len()
+            ),
+            "invalid input length"
+        );
+        let graph = self.upload(|mut dst| {
+            for part in parts {
+                let (head, tail) = dst.split_at_mut(std::mem::size_of_val(*part));
+                head.copy_from_slice(bytemuck::cast_slice(part));
+                dst = tail;
+            }
+        })?;
+        copy_outputs(graph, outputs)
+    }
+}
+
+fn copy_outputs(graph: &Replay, outputs: &mut [Tensor]) -> Result<()> {
+    ensure!(
+        graph.views.len() == outputs.len(),
+        "incorrect number of output buffers"
+    );
+    for (src, dst) in graph.views.iter().zip(outputs) {
+        ensure!(
+            dst.as_mut_slice().len() == src.as_slice().len(),
+            "incorrect output buffer size"
+        );
+        dst.as_mut_slice().copy_from_slice(src.as_slice());
+    }
+    Ok(())
 }
 
 #[test]

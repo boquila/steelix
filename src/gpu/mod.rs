@@ -278,6 +278,10 @@ fn fuse_stores(p: &mut Plan) {
 
 #[cfg(not(target_family = "wasm"))]
 impl Backend for Wgpu {
+    fn dynamic_device(&self) -> Result<DynamicDevice> {
+        Self::dynamic(Self::open()?)
+    }
+
     fn prepare(&self) -> Option<Box<dyn Backend>> {
         opening::start()
     }
@@ -301,6 +305,20 @@ type Compiled = Box<dyn Executable>;
 type DeviceContext = (w::Adapter, w::Device, w::Queue);
 
 impl Wgpu {
+    #[cfg(not(target_family = "wasm"))]
+    fn dynamic(context: DeviceContext) -> Result<DynamicDevice> {
+        let info = context.0.get_info();
+        Ok(DynamicDevice {
+            threads: crate::cpu::Cpu::default().threads,
+            accelerator: Some(crate::dynamic::Accelerator {
+                name: format!("{} ({:?}) + CPU", info.name, info.backend),
+                compile: Box::new(move |plan| {
+                    Self::imported(ImportedPlan(plan), || Ok(context.clone()))
+                }),
+            }),
+        })
+    }
+
     #[cfg(not(target_family = "wasm"))]
     fn direct(
         p: &Plan,

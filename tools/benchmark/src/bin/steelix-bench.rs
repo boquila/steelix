@@ -30,6 +30,8 @@ fn benchmark<'a, T: SessionInputs<'a>>(
     tokens: bool,
     feeds: impl Fn() -> Result<T>,
 ) -> Result<()> {
+    // Some inputs describe one sample with a variable number of rows.
+    let unbatched = case.dir.join("unbatched").try_exists()?;
     let start = Instant::now();
     let builder = Session::builder();
     let builder = if case.gpu {
@@ -44,6 +46,8 @@ fn benchmark<'a, T: SessionInputs<'a>>(
             ("input_ids", case.shape.clone()),
             ("attention_mask", case.shape.clone()),
         ])
+    } else if unbatched {
+        builder.with_input_shape(case.shape.clone())
     } else {
         builder
             .with_input_shape(case.shape.clone())
