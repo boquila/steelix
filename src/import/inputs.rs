@@ -78,7 +78,7 @@ impl Builder {
         let mut checks = Vec::new();
         let mut offset = 0;
         for input in inputs {
-            let end = offset + size(input.shape())?;
+            let end = offset + input.shape().iter().product::<usize>();
             if matches!(
                 input.element_type(),
                 ElementType::Int32 | ElementType::Int64
@@ -141,16 +141,15 @@ impl Builder {
             let element = ElementType::try_from(ty.elem)?;
             ensure!(element != ElementType::UInt8, "unsupported UINT8 input");
             let declared = &ty.shape.as_ref().context("missing input shape")?.dims;
-            let mut shape = named
+            let supplied = named
                 .get(&x.name)
-                .or(if i == 0 { first_shape.as_ref() } else { None })
-                .cloned()
-                .unwrap_or_else(|| {
-                    declared
-                        .iter()
-                        .map(|d| d.value.unwrap_or(0) as usize)
-                        .collect()
-                });
+                .or(if i == 0 { first_shape.as_ref() } else { None });
+            let mut shape = supplied.cloned().unwrap_or_else(|| {
+                declared
+                    .iter()
+                    .map(|d| d.value.unwrap_or(0) as usize)
+                    .collect()
+            });
             let mut specialize = false;
             if let Some(b) = batch {
                 ensure!(
@@ -174,9 +173,21 @@ impl Builder {
                 "input shape conflicts with model for {}",
                 x.name
             );
-            let data = self
-                .alloc(shape.clone(), false)
-                .with_context(|| format!("specify dynamic dimensions for {}", x.name))?;
+            // A concrete zero-length input (e.g. an empty sequence) has
+            // shape but no payload. An unresolved dimension still needs a size.
+            let data = if shape.contains(&0)
+                && (supplied.is_some() || declared.iter().all(|d| d.value.is_some()))
+            {
+                size(&shape.iter().map(|&n| n.max(1)).collect::<Dims>())?;
+                Data {
+                    id: self.buffer(Vec::new()),
+                    shape: shape.clone(),
+                    nhwc: false,
+                }
+            } else {
+                self.alloc(shape.clone(), false)
+                    .with_context(|| format!("specify dynamic dimensions for {}", x.name))?
+            };
             total = total
                 .checked_add(self.plan.slots[data.id].size)
                 .context("input size overflow")?;
@@ -187,6 +198,7 @@ impl Builder {
             slots.push(data.clone());
             self.values.insert(x.name.clone(), data);
         }
+        ensure!(total > 0, "graph has no input data");
         let mut lookups = Vec::new();
         for (node, table) in tables {
             let input = node.arg(1)?;
@@ -224,6 +236,9 @@ impl Builder {
             let mut offset = 0;
             for d in slots {
                 let width = self.plan.slots[d.id].size;
+                if width == 0 {
+                    continue;
+                }
                 self.emit(
                     &d,
                     vec![packed.id],

@@ -27,7 +27,7 @@ impl<'a> TensorRef<'a> {
     fn new(dims: &[usize], data: TensorData<'a>, len: usize) -> Result<Self> {
         ensure!(dims.len() <= 8, "expected at most eight dimensions");
         ensure!(
-            len != 0 && dims.iter().try_fold(1usize, |n, &d| n.checked_mul(d)) == Some(len),
+            dims.iter().try_fold(1usize, |n, &d| n.checked_mul(d)) == Some(len),
             "shape {dims:?} does not match {len} values"
         );
         let mut shape = [0; 8];

@@ -146,10 +146,8 @@ unsafe fn builder(options: *const Options) -> Result<SessionBuilder> {
                 opts.batch_size
             )));
         }
-        if dims.contains(&0) || shapes.insert(name, dims).is_some() {
-            return Err(Failure::Invalid(format!(
-                "duplicate input or zero dimension for {name:?}"
-            )));
+        if shapes.insert(name, dims).is_some() {
+            return Err(Failure::Invalid(format!("duplicate input for {name:?}")));
         }
     }
     Ok(builder.with_input_shapes(shapes))

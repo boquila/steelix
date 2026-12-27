@@ -61,6 +61,31 @@ fn difference() -> Vec<u8> {
 }
 
 #[test]
+fn empty_feeds_need_a_concrete_shape_and_take_no_space() -> crate::Result<()> {
+    let mut concat = node("Concat", &["past", "new"], &["out"]);
+    concat.attrs.push(Attr {
+        name: "axis".into(),
+        i: 1,
+        ..Default::default()
+    });
+    let bytes = graph(
+        &[("past", 1, &[2, -1, 3]), ("new", 1, &[2, 1, 3])],
+        vec![concat],
+    );
+    assert!(Session::from_memory(&bytes).is_err());
+    let mut session = Session::builder()
+        .with_input_shapes([("past", [2, 0, 3])])
+        .commit_from_memory(&bytes)?;
+    let empty = TensorRef::from_slice([2, 0, 3], &[])?;
+    let data = [1., 2., 3., 4., 5., 6.];
+    let new = TensorRef::from_slice([2, 1, 3], &data)?;
+    let result = session.run(inputs![empty, new])?;
+    assert_eq!(result[0].as_slice(), data);
+    assert_eq!(result[0].shape(), [2, 1, 3]);
+    Ok(())
+}
+
+#[test]
 fn mixed_integer_and_boolean_feeds_preserve_types_and_values() -> crate::Result<()> {
     let bytes = graph(
         &[("n", 6, &[3]), ("condition", 9, &[3]), ("x", 1, &[3])],
@@ -526,7 +551,8 @@ fn owned_inputs_move_the_vector_and_can_be_borrowed_again() -> crate::Result<()>
     for shape in [vec![3], vec![2, usize::MAX], vec![1; 9]] {
         assert!(Tensor::from_array((shape, vec![1., 2.])).is_err());
     }
-    assert!(Tensor::from_array(([0], vec![])).is_err());
+    assert!(Tensor::from_array(([0], vec![1.])).is_err());
+    assert!(Tensor::from_array(([0], vec![]))?.as_slice().is_empty());
     Ok(())
 }
 

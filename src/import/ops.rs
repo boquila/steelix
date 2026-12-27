@@ -299,8 +299,12 @@ impl Builder {
             self.standard(x)?
         };
         let rank = x.shape.len();
-        let len = size(&x.shape)?;
         let op = n.op.as_str();
+        let len = if matches!(op, "Shape" | "Size") && x.shape.contains(&0) {
+            0
+        } else {
+            size(&x.shape)?
+        };
         let (shape, kernel, src) = match op {
             "Size" => return self.fixed(vec![], vec![len as f32]),
             "Shape" => {

@@ -13,21 +13,21 @@ pub struct Options {
 
 impl Options {
     pub fn set(&mut self, flag: &str, value: &str) -> Result<()> {
-        let positive = |text: &str| {
+        let number = |text: &str| {
             text.parse::<usize>()
                 .ok()
-                .filter(|n| *n > 0)
-                .with_context(|| format!("expected a positive integer in {flag}, got {text:?}"))
+                .filter(|n| flag == "--shape" || *n > 0)
+                .with_context(|| format!("invalid dimension in {flag}, got {text:?}"))
         };
         if flag == "--batch" {
             ensure!(self.batch.is_none(), "specify --batch only once");
-            self.batch = Some(positive(value)?);
+            self.batch = Some(number(value)?);
         } else {
             let (name, dims) = value
                 .rsplit_once('=')
                 .filter(|(name, _)| !name.is_empty())
                 .context("expected --shape NAME=DIMS, e.g. --shape images=1,3,224,224")?;
-            let shape = dims.split(',').map(positive).collect::<Result<Vec<_>>>()?;
+            let shape = dims.split(',').map(number).collect::<Result<Vec<_>>>()?;
             ensure!(
                 shape.len() <= 8,
                 "expected at most eight dimensions for {name:?}"
