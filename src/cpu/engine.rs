@@ -31,7 +31,7 @@ mod simd;
 pub(super) use simd::{
     attention_rows,
     gather::gather_rows,
-    temporal::{convolve_rows, snake_row},
+    temporal::{convolve_rows, short_matrix, snake_row},
 };
 
 pub(super) struct Cpu {

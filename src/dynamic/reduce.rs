@@ -18,6 +18,16 @@ pub(super) fn standardize(
         .zip(data.par_chunks_exact(slab))
         .with_min_len((4096 / slab).max(1))
         .for_each(|(dst, x)| {
+            if inner == 1 {
+                let mean = x.iter().sum::<f32>() / width as f32;
+                let variance =
+                    x.iter().map(|&v| (v - mean) * (v - mean)).sum::<f32>() / width as f32;
+                let scale = (variance + epsilon).sqrt();
+                for (to, &a) in dst.iter_mut().zip(x) {
+                    *to = (a - mean) / scale;
+                }
+                return;
+            }
             for j in 0..inner {
                 let mean = x[j..].iter().step_by(inner).sum::<f32>() / width as f32;
                 let mut sum = 0.;

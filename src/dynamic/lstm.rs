@@ -1,7 +1,6 @@
 //! Project the entire sequence with the ordinary MatMul kernels. Only the
 //! recurrent product and gate updates depend on the preceding time step.
 use super::*;
-use crate::backend::Op;
 
 pub(super) fn direction(node: &Node) -> Result<u32> {
     Ok(match node.string("direction", b"forward") {
@@ -99,18 +98,13 @@ pub(super) fn run(node: &Node, x: &[&Value], scratch: &mut Scratch) -> Result<Re
     let shape: Shape = smallvec![steps, dirs, batch, hidden];
     let mut y = scratch.buffer(size(&shape)?);
     let mut recurrent = scratch.buffer(size(&[batch, gates])?);
-    let product = Op::MatMul {
-        m: batch,
-        k: hidden,
-        n: gates,
-    };
     for d in 0..dirs {
         let reverse = d == 1 || direction(node)? == 1;
         let r = &weights[d * hidden * gates..][..hidden * gates];
         let first = d * batch * hidden;
         for t in 0..steps {
             let prev = &h[first..][..batch * hidden];
-            crate::cpu::execute(&product, |i| if i == 0 { prev } else { r }, &mut recurrent);
+            math::product([batch, hidden, gates], prev, r, &mut recurrent);
             for b in 0..batch {
                 let length = lengths.map_or(steps, |l| l[b] as usize);
                 if t >= length {

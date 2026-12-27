@@ -140,9 +140,10 @@ impl Plan {
         if self.stride == 1
             && self.pitch == 1
             && self.crop == 0
-            && length >= 96
+            && length >= 48
             && depth * kernel >= 32
-            && (filters / self.groups).is_multiple_of(8)
+            && filters / self.groups >= 8
+            && (self.groups == 1 || (filters / self.groups).is_multiple_of(8))
         {
             let stride = length.next_multiple_of(48) + (kernel - 1) * self.dilation;
             if self.pad + width <= stride

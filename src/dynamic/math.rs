@@ -304,15 +304,25 @@ impl Kernel {
         };
         let mut out = scratch.buffer(len);
         if len > 0 && k > 0 {
-            crate::cpu::execute(
-                &Op::MatMul { m, k, n },
-                |i| if i == 0 { u } else { v },
-                &mut out,
-            );
+            product([m, k, n], u, v, &mut out);
         }
         add_bias(x.get(2).copied(), &mut out, [m, n], 0)?;
         Ok(scratch.value(shape, out))
     }
+}
+
+pub(super) fn product([m, k, n]: [usize; 3], x: &[f32], w: &[f32], dst: &mut [f32]) {
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    if m <= 128
+        && k >= 64
+        && n >= 256
+        && n.is_multiple_of(64)
+        && dst.len() == m * n
+        && crate::cpu::short_matrix([m, k, n], x, w, dst)
+    {
+        return;
+    }
+    crate::cpu::execute(&Op::MatMul { m, k, n }, |i| if i == 0 { x } else { w }, dst);
 }
 
 pub(super) fn fuse(steps: &mut Vec<Step>, uses: &HashMap<usize, usize>, slots: &Slots) {
