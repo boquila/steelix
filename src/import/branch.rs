@@ -80,8 +80,8 @@ impl Builder {
             if self.integral.contains(&out.name) {
                 self.integral.insert(name.clone());
             }
-            if self.bytes.contains(&out.name) {
-                self.bytes.insert(name.clone());
+            if let Some(&signed) = self.bytes.get(&out.name) {
+                self.bytes.insert(name.clone(), signed);
             }
             if let Some(v) = self.ints.get(&out.name) {
                 self.ints.insert(name.clone(), v.clone());

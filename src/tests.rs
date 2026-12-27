@@ -6,6 +6,7 @@ mod borrowed;
 mod feeds;
 mod grid;
 mod legacy;
+mod quant;
 mod sequence;
 mod typed;
 mod unpack;

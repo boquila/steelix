@@ -377,6 +377,28 @@ pub enum Op {
         k: usize,
         n: usize,
     },
+    /// Scale and zero point of the input, including zero in its range.
+    QuantizationRange {
+        len: usize,
+    },
+    /// None decodes bytes. Otherwise encode to signed or unsigned bytes.
+    LinearQuantization {
+        width: usize,
+        inner: usize,
+        signed: Option<bool>,
+    },
+    MatMulInteger {
+        m: usize,
+        k: usize,
+        n: usize,
+        row_zero: bool,
+        column_zero: bool,
+    },
+    /// Unsigned rows times signed 4-byte groups with column sums appended.
+    PackedMatMulInteger {
+        k: usize,
+        n: usize,
+    },
     MaxPool {
         average: bool,
         input: [usize; 4],

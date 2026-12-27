@@ -3,6 +3,29 @@
 use super::*;
 
 pub(super) fn parallel(step: &Step) -> Option<(String, [u32; 2])> {
+    if let Op::QuantizationRange { len } = step.op {
+        let fold = fold(256, 1, "bounds", true);
+        let code = format!(
+            "
+            @group(0) @binding(0) var<storage,read> a:array<f32>;
+            @group(0) @binding(1) var<storage,read_write> dst:array<f32>;
+            var<workgroup> bounds:array<vec2<f32>,256>;
+            @compute @workgroup_size(256)
+            fn main(@builtin(local_invocation_index) lane:u32){{
+                var pair=vec2<f32>(0.);
+                for(var j=lane;j<{len}u;j+=256u){{ pair=max(pair,vec2<f32>(-a[j],a[j])); }}
+                bounds[lane]=pair;
+                {fold}
+                if lane==0u {{
+                    let v=bounds[0]; let s=(v.x+v.y)/255.;
+                    let scale=select(1.,s,s>0.);
+                    dst[0]=scale;
+                    dst[1]=clamp(round(v.x/scale),0.,255.);
+                }}
+            }}"
+        );
+        return Some((code, [1, 1]));
+    }
     if step.len > 65535 {
         return None;
     }

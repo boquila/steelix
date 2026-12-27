@@ -221,7 +221,7 @@ impl Files<'_> {
             * match t.dtype {
                 1 => 4,
                 7 => 8,
-                9 => 1,
+                2 | 3 | 9 => 1,
                 other => bail!("unsupported external tensor type {other}"),
             };
         let (file, end) = self.open(name)?;
@@ -245,7 +245,7 @@ impl Files<'_> {
         match t.dtype {
             1 => t.floats = values(file, len)?,
             7 => t.ints = values(file, len)?,
-            9 => t.raw = values::<u8>(file, len)?.into(),
+            2 | 3 | 9 => t.raw = values::<u8>(file, len)?.into(),
             _ => unreachable!(),
         }
         Ok(None)

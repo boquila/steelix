@@ -14,6 +14,7 @@ mod fold;
 mod inputs;
 pub(crate) use inputs::{Check, Lookup};
 mod ops;
+mod quant;
 mod sequence;
 type Dims = Vec<usize>;
 const MAX_PADDING: usize = 65_536;
@@ -32,7 +33,8 @@ struct Builder {
     batch: Option<usize>,
     opset: i64,
     integral: HashSet<String>,
-    bytes: HashSet<String>,
+    // Signedness of tensors that store exact bytes in FP32.
+    bytes: HashMap<String, bool>,
     private_weights: HashSet<usize>,
 }
 
@@ -102,6 +104,25 @@ fn broadcast<const N: usize>(builder: &Builder, operands: [&Data; N]) -> Result<
 }
 fn dims(s: &[i64]) -> Result<Dims> {
     s.iter().map(|&x| Ok(usize::try_from(x)?)).collect()
+}
+fn matrix_shape(mut shape: Dims, rhs: &[usize]) -> Result<(Dims, [usize; 3])> {
+    let r = shape.len();
+    let shared = rhs.len() == 2;
+    ensure!(
+        r >= 2
+            && (shared || r == rhs.len() && shape[..r - 2] == rhs[..r - 2])
+            && shape[r - 1] == rhs[rhs.len() - 2],
+        "expected matching MatMul batch dimensions"
+    );
+    let m = if shared {
+        size(&shape[..r - 1])?
+    } else {
+        shape[r - 2]
+    };
+    let k = shape[r - 1];
+    let n = *rhs.last().unwrap();
+    shape[r - 1] = n;
+    Ok((shape, [m, k, n]))
 }
 fn four(s: &[usize]) -> Result<[usize; 4]> {
     Ok(s.try_into()?)
@@ -320,7 +341,7 @@ pub(crate) fn load_from(
         batch: None,
         opset,
         integral: HashSet::new(),
-        bytes: HashSet::new(),
+        bytes: HashMap::new(),
         private_weights: HashSet::new(),
     };
     let mut uses = HashMap::new();
@@ -414,7 +435,11 @@ pub(crate) fn load_from(
             n.output.first().is_some_and(|s| !s.is_empty())
                 && (matches!(
                     n.op.as_str(),
-                    "Split" | "TopK" | "If" | "SkipSimplifiedLayerNormalization"
+                    "Split"
+                        | "TopK"
+                        | "DynamicQuantizeLinear"
+                        | "If"
+                        | "SkipSimplifiedLayerNormalization"
                 ) || n.output[1..].iter().all(String::is_empty)),
             "unsupported outputs for {}",
             n.op
@@ -644,22 +669,22 @@ impl Builder {
         let shape = dims(&t.dims)?;
         let len = if shape.contains(&0) { 0 } else { size(&shape)? };
         match t.dtype {
-            1 | 9 => {
-                let v = if t.dtype == 9 {
-                    ensure!(
-                        (t.raw.is_empty() || t.int32_data.is_empty())
-                            && t.floats.is_empty()
-                            && t.ints.is_empty()
-                            && t.raw.len() + t.int32_data.len() == len
-                            && t.raw.iter().all(|&b| b <= 1)
-                            && t.int32_data.iter().all(|&x| matches!(x, 0 | 1)),
-                        "invalid BOOL initializer"
-                    );
+            1..=3 | 9 => {
+                let v = if t.dtype != 1 {
+                    let signed = t.dtype == 3;
+                    if t.dtype != 9 {
+                        self.bytes.insert(key.to_owned(), signed);
+                    }
                     self.integral.insert(key.to_owned());
-                    t.raw
+                    quant::bytes(t, len)?
                         .iter()
-                        .map(|&v| f32::from(v))
-                        .chain(t.int32_data.into_iter().map(|v| v as f32))
+                        .map(|&v| {
+                            if signed {
+                                f32::from(v as i8)
+                            } else {
+                                f32::from(v)
+                            }
+                        })
                         .collect()
                 } else if t.raw.is_empty() {
                     t.floats
@@ -860,6 +885,9 @@ impl Builder {
         }
         let x = self.get(n.arg(0)?)?;
         let d = match n.op.as_str() {
+            "DynamicQuantizeLinear" | "QuantizeLinear" | "DequantizeLinear" | "MatMulInteger" => {
+                self.quant(n, x)?
+            }
             "MultiHeadAttention"
             | "RotaryEmbedding"
             | "SimplifiedLayerNormalization"
@@ -1188,21 +1216,7 @@ impl Builder {
                         y = self.permute(y, &[1, 0])?;
                     }
                 }
-                let mut s = x.shape;
-                let r = s.len();
-                let shared = y.shape.len() == 2;
-                ensure!(
-                    r >= 2
-                        && (shared || r == y.shape.len() && s[..r - 2] == y.shape[..r - 2])
-                        && s[r - 1] == y.shape[y.shape.len() - 2],
-                    "expected matching MatMul batch dimensions"
-                );
-                let (m, k, cols) = (
-                    if shared { size(&s[..r - 1])? } else { s[r - 2] },
-                    s[r - 1],
-                    *y.shape.last().unwrap(),
-                );
-                s[r - 1] = cols;
+                let (s, [m, k, cols]) = matrix_shape(x.shape, &y.shape)?;
                 let d = self.alloc(s, false)?;
                 self.emit(&d, vec![x.id, y.id], Op::MatMul { m, k, n: cols });
                 if gemm && n.input.len() > 2 && !n.input[2].is_empty() {

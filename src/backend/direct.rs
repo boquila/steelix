@@ -208,6 +208,33 @@ impl Step {
                 let b = rows(m.checked_mul(cols)?)?;
                 need(&[elements(&[b, m, k])?, elements(&[b, k, cols])?])
             }
+            QuantizationRange { len } => n == 2 && need(&[len]),
+            LinearQuantization { width, inner, .. } => {
+                rows(width.checked_mul(inner)?).is_some() && need(&[n, width, width])
+            }
+            MatMulInteger {
+                m,
+                k,
+                n: cols,
+                row_zero,
+                column_zero,
+            } => {
+                let b = rows(m.checked_mul(cols)?)?;
+                need(&[
+                    elements(&[b, m, k])?,
+                    elements(&[b, k, cols])?,
+                    if row_zero { m } else { 1 },
+                    if column_zero { cols } else { 1 },
+                ])
+            }
+            PackedMatMulInteger { k, n: cols } => {
+                k.is_multiple_of(4)
+                    && need(&[
+                        elements(&[rows(cols)?, k])?,
+                        elements(&[k / 4 + 1, cols])?,
+                        1,
+                    ])
+            }
             MaxProjection {
                 rows: h,
                 k,

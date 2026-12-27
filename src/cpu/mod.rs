@@ -8,6 +8,7 @@ use crate::{
     Result,
     backend::{Backend, Executable, ImportedPlan, Op, Plan},
 };
+mod quant;
 
 #[cfg(not(target_family = "wasm"))]
 mod dispatch;

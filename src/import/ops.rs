@@ -88,12 +88,17 @@ impl Builder {
         }
         // The kernels store bytes in FP32. Byte arithmetic would need
         // narrowing after each operation, so require a cast before reuse.
-        ensure!(
-            self.bytes.is_empty()
-                || n.op == "Cast"
-                || !n.input.iter().any(|key| self.bytes.contains(key)),
-            "UINT8 values require an explicit Cast before use"
-        );
+        if !self.bytes.is_empty() && n.input.iter().any(|key| self.bytes.contains_key(key)) {
+            match n.op.as_str() {
+                "Cast" | "QuantizeLinear" | "DequantizeLinear" | "MatMulInteger" => (),
+                "Gather" | "GatherElements" | "Transpose" | "Identity" | "Reshape" | "Slice"
+                | "Squeeze" | "Unsqueeze" => {
+                    let signed = *self.bytes.get(n.arg(0)?).context("expected byte tensor")?;
+                    self.bytes.insert(n.output[0].clone(), signed);
+                }
+                _ => bail!("UINT8 values require an explicit Cast before use"),
+            }
+        }
         let start = self.plan.steps.len();
         let name = &n.output[0];
         let first = n.input.first().is_some_and(|s| self.integral.contains(s));
@@ -102,6 +107,8 @@ impl Builder {
             "Shape" | "Size" | "ArgMax" | "Greater" | "Equal" | "GreaterOrEqual" | "Not"
             | "Less" | "And" | "Xor" => true,
             "Cast" => n.int("to", 1) != 1,
+            "DequantizeLinear" | "DynamicQuantizeLinear" => false,
+            "QuantizeLinear" | "MatMulInteger" => true,
             "ConstantOfShape" => n
                 .attr("value")
                 .and_then(|v| v.t.as_ref())
@@ -390,7 +397,7 @@ impl Builder {
                 return Ok(x);
             }
             "Cast" if n.int("to", 0) == 2 => {
-                self.bytes.insert(n.output[0].clone());
+                self.bytes.insert(n.output[0].clone(), false);
                 // INT64 literals may lose their low bits in the FP32 buffer.
                 if let Some(values) = self.ints.get(n.arg(0)?) {
                     let bytes = values.iter().map(|&v| f32::from(v as u8)).collect();

@@ -1,0 +1,133 @@
+use super::Op;
+use rayon::prelude::*;
+
+pub(super) fn run<'a>(op: &Op, x: &[f32], src: &dyn Fn(usize) -> &'a [f32], dst: &mut [f32]) {
+    match *op {
+        Op::QuantizationRange { len } => {
+            let (mut lo, mut hi) = (0f32, 0f32);
+            for &v in &x[..len] {
+                lo = lo.min(v);
+                hi = hi.max(v);
+            }
+            let scale = (hi - lo) / 255.;
+            dst[0] = if scale > 0. { scale } else { 1. };
+            dst[1] = (-lo / dst[0]).round_ties_even().clamp(0., 255.);
+        }
+        Op::LinearQuantization {
+            width,
+            inner,
+            signed,
+        } => {
+            let (s, z) = (src(1), src(2));
+            let apply = |v: f32, j: usize| {
+                if let Some(signed) = signed {
+                    let lo = if signed { -128. } else { 0. };
+                    ((v / s[j]).round_ties_even() + z[j]).clamp(lo, lo + 255.)
+                } else {
+                    (v - z[j]) * s[j]
+                }
+            };
+            for (i, (o, &v)) in dst.iter_mut().zip(x).enumerate() {
+                *o = apply(v, if width == 1 { 0 } else { i / inner % width });
+            }
+        }
+        Op::MatMulInteger {
+            m,
+            k,
+            n,
+            row_zero,
+            column_zero,
+        } => {
+            let (b, az, bz) = (src(1), src(2), src(3));
+            dst.par_chunks_exact_mut(n)
+                .with_min_len((4096 / (k * n)).max(1))
+                .enumerate()
+                .for_each(|(i, out)| {
+                    let a = &x[i * k..][..k];
+                    let b = &b[i / m * k * n..][..k * n];
+                    let zero = az[if row_zero { i % m } else { 0 }] as i32;
+                    for (j, v) in out.iter_mut().enumerate() {
+                        let z = bz[if column_zero { j } else { 0 }] as i32;
+                        let mut sum = 0i32;
+                        for p in 0..k {
+                            let lhs = (a[p] as i32).wrapping_sub(zero);
+                            let rhs = (b[p * n + j] as i32).wrapping_sub(z);
+                            sum = sum.wrapping_add(lhs.wrapping_mul(rhs));
+                        }
+                        *v = sum as f32;
+                    }
+                });
+        }
+        Op::PackedMatMulInteger { k, n } => {
+            let w = bytemuck::cast_slice::<_, i32>(src(1));
+            let zero = src(2)[0] as i32;
+            #[cfg(target_arch = "x86_64")]
+            if n.is_multiple_of(64)
+                && is_x86_feature_detected!("avx512vnni")
+                && is_x86_feature_detected!("avx512vl")
+            {
+                dst.par_chunks_mut(n * 4)
+                    .zip(x.par_chunks(k * 4))
+                    .for_each(|(out, rows)| {
+                        // SAFETY: Each output tile holds 64 columns. The final row of
+                        // the validated weight matrix contains the correction terms.
+                        unsafe { vnni(k, n, rows, w, zero, out) }
+                    });
+                return;
+            }
+            dst.par_chunks_exact_mut(n)
+                .zip(x.par_chunks_exact(k))
+                .for_each(|(out, row)| {
+                    for (j, v) in out.iter_mut().enumerate() {
+                        let mut sum = 0i32;
+                        for (g, x) in row.chunks_exact(4).enumerate() {
+                            let bytes = w[g * n + j].to_le_bytes();
+                            for p in 0..4 {
+                                let a = (x[p] as i32).wrapping_sub(zero);
+                                sum = sum.wrapping_add(a.wrapping_mul(i32::from(bytes[p] as i8)));
+                            }
+                        }
+                        *v = sum as f32;
+                    }
+                });
+        }
+        _ => unreachable!(),
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512vnni,avx512vl")]
+unsafe fn vnni(k: usize, n: usize, x: &[f32], w: &[i32], zero: i32, out: &mut [f32]) {
+    use std::arch::x86_64::*;
+    let rows = out.len() / n;
+    let zero = _mm512_set1_epi32(zero);
+    debug_assert!(rows <= 4 && rows * k <= x.len() && w.len() >= (k / 4 + 1) * n);
+    // SAFETY: Complete 4-byte activation groups and 64-column weight and output tiles.
+    unsafe {
+        for j in (0..n).step_by(64) {
+            let mut accum = [[_mm512_setzero_si512(); 4]; 4];
+            for g in 0..k / 4 {
+                let weights: [_; 4] = std::array::from_fn(|i| {
+                    _mm512_loadu_si512(w.as_ptr().add(g * n + j + i * 16).cast())
+                });
+                for (r, sums) in accum[..rows].iter_mut().enumerate() {
+                    let a = _mm_loadu_ps(x.as_ptr().add(r * k + g * 4));
+                    let a = _mm512_set1_epi32(_mm_cvtsi128_si32(_mm_cvtepi32_epi8(
+                        _mm_cvttps_epi32(a),
+                    )));
+                    for i in 0..4 {
+                        sums[i] = _mm512_dpbusd_epi32(sums[i], a, weights[i]);
+                    }
+                }
+            }
+            for i in 0..4 {
+                let sums = _mm512_loadu_si512(w.as_ptr().add(k / 4 * n + j + i * 16).cast());
+                let correction = _mm512_mullo_epi32(zero, sums);
+                for (r, row) in accum[..rows].iter().enumerate() {
+                    let y = _mm512_cvtepi32_ps(_mm512_sub_epi32(row[i], correction));
+                    _mm512_storeu_ps(out.as_mut_ptr().add(r * n + j + i * 16), y);
+                }
+            }
+        }
+    }
+}

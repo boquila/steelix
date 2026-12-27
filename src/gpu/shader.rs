@@ -286,6 +286,61 @@ fn standard(s: &Step, skip_padding: bool, target: Target<'_>) -> Program {
     let mut count = s.len;
     let mut types = vec!["f32"; s.src.len() + 1];
     let body = match &s.op {
+        Op::LinearQuantization {
+            width,
+            inner,
+            signed,
+        } => {
+            let j = format!("let j=i/{inner}u%{width}u;");
+            if let Some(signed) = signed {
+                let min = if *signed { -128 } else { 0 };
+                format!(
+                    "{j}dst[i]=clamp(round(a[i]/b[j])+bias[j],{min}.0,{}.0);",
+                    min + 255
+                )
+            } else {
+                format!("{j}dst[i]=(a[i]-bias[j])*b[j];")
+            }
+        }
+        Op::MatMulInteger {
+            m,
+            k,
+            n,
+            row_zero,
+            column_zero,
+        } => {
+            let row = if *row_zero {
+                format!("row%{m}u")
+            } else {
+                "0u".into()
+            };
+            let col = if *column_zero { "col" } else { "0u" };
+            format!(
+                "let row=i/{n}u;let col=i%{n}u;
+                let az=i32(bias[{row}]);let bz=i32(extra[{col}]);
+                var sum=0i;
+                for(var j=0u;j<{k}u;j++){{
+                    let x=i32(a[row*{k}u+j])-az;
+                    let y=i32(b[(row/{m}u*{k}u+j)*{n}u+col])-bz;
+                    sum+=x*y;
+                }}
+                dst[i]=f32(sum);"
+            )
+        }
+        Op::PackedMatMulInteger { k, n } => {
+            types[0] = "vec4<f32>";
+            types[1] = "u32";
+            let groups = k / 4;
+            format!(
+                "let row=i/{n}u;let col=i%{n}u;
+                var sum=(128-i32(bias[0]))*bitcast<i32>(b[{groups}u*{n}u+col]);
+                for(var j=0u;j<{groups}u;j++){{
+                    let x=pack4xI8(vec4<i32>(a[row*{groups}u+j])-vec4<i32>(128));
+                    sum+=dot4I8Packed(x,b[j*{n}u+col]);
+                }}
+                dst[i]=f32(sum);"
+            )
+        }
         Op::CumSum { width, inner } => {
             count /= width;
             format!(
