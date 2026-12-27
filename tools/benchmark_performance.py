@@ -404,8 +404,10 @@ def launch(
     if "ORT_PROFILE_PATH" in env:
         (trace,) = [line.removeprefix("profile=") for line in result.stderr.splitlines() if line.startswith("profile=")]
         info["profile"] = trace
-    if "ORT_SEQUENTIAL" in env:
-        info["execution_batch"] = 1
+    if "ORT_WEBGPU_DEFAULTS" in env:
+        info["cpu_fallback_allowed"] = True
+    if binary.name.startswith("ort-"):
+        info["execution_batch"] = 1 if sequential else batch
     if binary.name.startswith("steelix-"):
         (n,) = [int(line.removeprefix("execution_batch=")) for line in result.stderr.splitlines() if line.startswith("execution_batch=")]
         if require_joint and n != batch:
@@ -422,6 +424,16 @@ def launch(
     return info, ort_build(result.stderr) if binary.name.startswith("ort-") else None
 
 
+def min_cosine(x, y):
+    import numpy as np
+
+    norm = np.linalg.norm(x, axis=-1) * np.linalg.norm(y, axis=-1)
+    if np.any(norm == 0):
+        raise ValueError("Unexpected empty vector")
+    similarity = np.sum(x * y, axis=-1) / norm
+    return float(np.clip(similarity.min(), -1.0, 1.0))
+
+
 def vector_errors(actual, reference):
     """Apply the FP32 allowance to each vector, including padding positions."""
     import numpy as np
@@ -434,20 +446,16 @@ def vector_errors(actual, reference):
 
     errors = rms(x - y)
     allowance = 1e-4 + 1e-4 * rms(y)
-    norm = np.linalg.norm(x, axis=-1) * np.linalg.norm(y, axis=-1)
-    if np.any(norm == 0):
-        raise ValueError("Unexpected empty embedding")
-    similarity = np.sum(x * y, axis=-1) / norm
     return {
         "vectors": int(errors.size),
         "outside_vector_tolerance": int(np.count_nonzero(errors > allowance)),
         "max_vector_rms_error": float(errors.max()),
         "max_vector_error_fraction": float((errors / allowance).max()),
-        "min_cosine": float(np.clip(similarity.min(), -1.0, 1.0)),
+        "min_cosine": min_cosine(x, y),
     }
 
 
-def check(batch, expected, names, *, classification=False, cache=None):
+def check(batch, expected, names, *, classification=False, cache=None, mask=None):
     import numpy as np
 
     checks = []
@@ -464,7 +472,7 @@ def check(batch, expected, names, *, classification=False, cache=None):
                 "name": name,
                 "shape": shape,
                 "max_abs": float(errors.max(initial=0)),
-                "mean_abs": float(errors.mean()) if errors.size else 0.,
+                "mean_abs": float(errors.mean(dtype=np.float64)) if errors.size else 0.,
                 "outside_tolerance": bad,
                 **(
                     vector_errors(actual, reference)
@@ -478,6 +486,13 @@ def check(batch, expected, names, *, classification=False, cache=None):
             checks[-1]["changed_labels"] = int(
                 np.count_nonzero(actual.argmax(axis=-1) != reference.argmax(axis=-1))
             )
+        if mask is not None and name == "last_hidden_state":
+            # Cosine is invariant to dividing each masked sum by its token count.
+            pooled = (np.einsum("bs,bsh->bh", mask, x, dtype=np.float64) for x in (actual, reference))
+            checks[-1]["min_pooled_cosine"] = min_cosine(*pooled)
+        if name == "waveform":
+            centered = (x - x.mean(axis=-1, keepdims=True, dtype=np.float64) for x in (actual, reference))
+            checks[-1]["correlation"] = min_cosine(*centered)
     return checks
 
 
@@ -515,6 +530,9 @@ def measure(model, args, binaries, windows=None):
         sources, expected, names = prepare(model, args)
         methods = validate_inputs(model, {str(b): v for b, v in sources.items()})
     sources = {str(b): v for b, v in sources.items()}
+    if spec and windows:
+        shapes = {b: [(n, list(x.shape)) for n, x in zip(names, expected[b], strict=True)] for b in batches}
+        other.verify_signature(model, sources, shapes)
 
     def run(model, binary, batch, *args, **kw):
         fixed = bool(spec and spec.get("fixed") and batch > 1)
@@ -566,6 +584,10 @@ def measure(model, args, binaries, windows=None):
         data["windows_webgpu"] = dict(libraries=libraries, api="D3D12", checks=[], trials=[])
     unsupported = set()
     for batch in batches:
+        options = dict(classification=model in (SPECIESNET, "magika"), cache=cache)
+        if spec and names == ["last_hidden_state"]:
+            options["mask"] = other.pooling_mask(sources[str(batch)], cache / str(batch))
+        control = False
         for backend in ("cpu", "wgpu"):
             for runtime, runners, graphics, result in routes(data, binaries, windows, backend):
                 check_row = dict(batch=batch, backend=backend, runtime=runtime)
@@ -592,7 +614,9 @@ def measure(model, args, binaries, windows=None):
                     != info["device"]
                 ):
                     raise ValueError("Selected GPU changed during the comparison")
-                checks = check(batch, expected, names, classification=model in (SPECIESNET, "magika"), cache=cache)
+                checks = check(batch, expected, names, **options)
+                if spec and other.differs(checks):
+                    control = True
                 print(
                     model,
                     batch,
@@ -601,14 +625,21 @@ def measure(model, args, binaries, windows=None):
                     graphics or "",
                     "max", max(c["max_abs"] for c in checks),
                     "outside", sum(c["outside_tolerance"] for c in checks),
+                    "changed labels", sum(c.get("changed_labels", 0) for c in checks),
                     flush=True,
                 )
-                check_row["outputs"] = checks
+                check_row.update(outputs=checks, execution_batch=info["execution_batch"])
                 if "profile" in info:
+                    check_row["cpu_fallback_allowed"] = info["cpu_fallback_allowed"]
                     webgpu_trace.consume(info["profile"], check_row, (model, batch, graphics))
                 result["checks"].append(check_row)
                 if not spec and not valid_outputs(model, batch, checks):
                     raise ValueError(f"{model} reference check failed")
+        if control:
+            info, version = run(model, binaries["ort", "timing"], batch, "cpu", "timing", 1, True, control=True)
+            if version != data["ort_build"] or info["device"] != "CPU":
+                raise ValueError("ORT optimizer control changed build or device")
+            data.setdefault("ort_cpu_no_opt", {})[str(batch)] = check(batch, expected, names, **options)
     if args.probe:
         return data
     del expected
@@ -722,11 +753,15 @@ if __name__ == "__main__":
             "models": [measure(model, args, binaries, windows) for model in models],
         }
         if args.probe:
+            failed = [m["model"] for m in result["models"] if m.get("ort_cpu_no_opt")]
+            if failed:
+                raise SystemExit("Output differences on " + ", ".join(failed))
             raise SystemExit(0)
         (directory / RAW.name).write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
     from performance_report import publish
 
     # Local comparisons must not overwrite the final three-path study.
-    out = ROOT / "docs" if args.render or args.windows_control else directory / "report"
-    publish(result, out, other=other_study)
+    final = bool(args.render or args.windows_control)
+    out = ROOT / "docs" if final else directory / "report"
+    publish(result, out, other=other_study, pinned=final)
     print(out / ("other.md" if other_study else "performance-comparison.md"))

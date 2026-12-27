@@ -10,7 +10,7 @@ import heap_counts
 import latency_plot
 import performance_gate
 from benchmark_io import valid_timing, write_csv
-from study import SPECIESNET
+from study import MANIFEST, SPECIESNET
 
 RUNTIMES = {"steelix": "Steelix", "ort": "ONNX Runtime"}
 DEVICES = {"cpu": "CPU", "wgpu": "GPU"}
@@ -84,6 +84,8 @@ def trial_row(record):
     }
     if "webgpu_api" in r:
         row["webgpu_api"] = r["webgpu_api"]
+    if r["model"] in MANIFEST["other"]["models"]:
+        row["execution_batch"] = r["execution_batch"]
     if r["mode"] == "timing":
         row.update(
             load_ms=r["load_ns"] / 1e6,
@@ -724,7 +726,7 @@ def collect(data, *, other=False, pinned=False):
         models = MODELS
     if [m["model"] for m in data["models"]] != list(models):
         raise ValueError("Unexpected comparison suite")
-    performance_gate.validate_series(data)
+    performance_gate.validate_series(data, final=other and pinned)
     results = []
     for model in data["models"]:
         if other:
@@ -736,8 +738,8 @@ def collect(data, *, other=False, pinned=False):
     return models, results
 
 
-def publish(data, docs, *, other=False):
-    models, results = collect(data, other=other)
+def publish(data, docs, *, other=False, pinned=False):
+    models, results = collect(data, other=other, pinned=pinned)
     stem, prefix = ("other", "other") if other else (STEM, "performance")
     assets = docs / "assets"
     assets.mkdir(parents=True, exist_ok=True)

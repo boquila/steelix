@@ -2,6 +2,7 @@
 import json
 import subprocess
 from hashlib import sha256
+from math import prod
 
 import numpy as np
 
@@ -183,11 +184,42 @@ def prepare(name, batches, cache):
 
     return cases, reference
 
+
+def pooling_mask(source, folder):
+    for i, (name, _, shape) in enumerate(source["feeds"]):
+        if name == "attention_mask":
+            return np.fromfile(folder / f"in{i}.bin", "<i8").reshape(shape)
+
+
+def differs(outputs):
+    return any(o["outside_tolerance"] or o.get("changed_labels") for o in outputs)
+
+
 def signature(inputs, outputs):
     """Pin feed bytes and every output name and shape, including empty caches."""
     cases = [[batch, source["input_sha256"], source["feeds"], outputs[int(batch)]]
              for batch, source in sorted(inputs.items())]
     return sha256(json.dumps(cases, separators=(",", ":")).encode()).hexdigest()
+
+
+def verify_signature(name, inputs, outputs):
+    if signature(inputs, outputs) != MODELS[name]["case_sha256"]:
+        raise ValueError(f"{name} feeds or output signatures changed")
+
+
+def valid_metrics(model, batch, output):
+    def count(key, maximum):
+        return type(output.get(key)) is int and 0 <= output[key] <= maximum
+
+    def similarity(key):
+        value = output.get(key)
+        return type(value) is float and -1 <= value <= 1
+
+    return (0 <= output["mean_abs"] <= output["max_abs"] < float("inf")
+            and count("outside_tolerance", prod(output["shape"]))
+            and (output["name"] not in ("target_label", "logits") or count("changed_labels", batch))
+            and (model not in ("minilm", "minilm-int8") or similarity("min_pooled_cosine"))
+            and (model != "kokoro" or similarity("correlation")))
 
 
 def validate(data, first, *, pinned=False):
@@ -196,15 +228,10 @@ def validate(data, first, *, pinned=False):
     name = data["model"]
     sizes = batches(name)
     gate.validate_protocol(data, batches=sizes, precision="as exported")
-    if any(data[key] != first[key] for key in ("binaries", "revision", "ort_build", "reference")):
-        raise ValueError("Mixed comparison builds")
-    for key in ("cpu", "ort_gpu", "ort_webgpu", "libraries", "platform"):
-        if data["host"].get(key) != first["host"].get(key):
-            raise ValueError("Machine or provider changed")
-    if data["host"]["steelix_gpu"].rsplit(" (", 1)[0] != data["host"]["ort_gpu"]:
-        raise ValueError("Different GPU adapters")
+    gate.validate_build(data, first)
     inputs = data["inputs"]
     if (set(inputs) != set(map(str, sizes))
+            or data["graph_validation"] != dict.fromkeys(inputs, "file_sha256")
             or any(source["model_sha256"] != MODELS[name]["sha256"] for source in inputs.values())):
         raise ValueError(f"{name} input or model changed")
     expected = {}
@@ -213,15 +240,34 @@ def validate(data, first, *, pinned=False):
         if not outputs:
             return False
         actual = [(o["name"], o["shape"]) for o in outputs]
-        return actual == expected.setdefault(batch, actual) and all(
-            0 <= o["mean_abs"] <= o["max_abs"] < float("inf") and o["outside_tolerance"] >= 0
-            for o in outputs
-        )
+        return actual == expected.setdefault(batch, actual) and all(valid_metrics(name, batch, o) for o in outputs)
 
     if not gate.valid_checks(data, batches=sizes, validate=checked):
         raise ValueError(f"{name} has inconsistent outputs")
-    if pinned and signature(inputs, expected) != MODELS[name]["case_sha256"]:
-        raise ValueError(f"{name} feeds or output signatures changed")
+    if pinned:
+        verify_signature(name, inputs, expected)
+    needed = set()
+    fixed = MODELS[name].get("fixed")
+    for series in (data, data.get("windows_webgpu", {})):
+        executed = {}
+        for row in series.get("checks", []) + series.get("trials", []):
+            if "error" in row:
+                continue
+            batch, rt = row["batch"], row["runtime"]
+            allowed = (1, batch) if fixed and rt == "steelix" else (1 if fixed else batch,)
+            size = row.get("execution_batch")
+            if (type(size) is not int or size not in allowed
+                    or executed.setdefault((batch, rt, row["backend"]), size) != size):
+                raise ValueError(f"{name} execution batch changed")
+            if rt == "ort" and row["backend"] == "wgpu" and "outputs" in row:
+                if row.get("cpu_fallback_allowed") is not True:
+                    raise ValueError(f"{name} expected WebGPU defaults")
+                gate.webgpu_trace.validate(row, (name, batch))
+            if differs(row.get("outputs", [])):
+                needed.add(str(batch))
+    control = data.get("ort_cpu_no_opt", {})
+    if control.keys() != needed or not all(checked(name, int(b), out) for b, out in control.items()):
+        raise ValueError(f"{name} missing or invalid optimizer control")
 
 
 def document(results):
@@ -237,13 +283,32 @@ def document(results):
     checks = [(data["model"], check) for data, _ in results
               for group in (data, data.get("windows_webgpu", {}))
               for check in group.get("checks", [])]
-    differences = {name for name, check in checks if any(
-        o["outside_tolerance"] for o in check.get("outputs", []))}
-    names = ", ".join(MODELS[n]["label"] for n in MODELS if n in differences)
-    errors = f"Raw differences on {names}." if names else "All checked values matched."
+    outputs = [(name, o) for name, c in checks for o in c.get("outputs", [])]
+
+    def labels(names):
+        return ", ".join(MODELS[n]["label"] for n in dict.fromkeys(names))
+
+    raw = labels(n for n, o in outputs if o["outside_tolerance"])
+    changed = labels(n for n, o in outputs if o.get("changed_labels"))
+    errors = f"Values outside tolerance on {raw}." if raw else "All checked values fell within tolerance."
+    decisions = f"Labels or next tokens changed on {changed}." if changed else "Labels and next tokens matched."
+    controls = {d["model"]: d["ort_cpu_no_opt"] for d, _ in results if "ort_cpu_no_opt" in d}
+    if controls:
+        names = labels(n for n, runs in controls.items() if any(map(differs, runs.values())))
+        decisions += " With graph optimizations off, ONNX Runtime CPU " + (
+            f"differed on {names}." if names else "matched on all affected batches.")
+    pooled = min(o["min_pooled_cosine"] for _, o in outputs if "min_pooled_cosine" in o)
+    waveform = min(o["correlation"] for _, o in outputs if "correlation" in o)
+    version = first["ort_build"].split("git-branch=")[-1].split(",")[0].removeprefix("rel-")
+    pairs = [p for _, groups in results for _, _, p in groups if latency_plot.best_ort_rate(p)]
+    wins = sum(p["steelix"]["samples_per_second"] > latency_plot.best_ort_rate(p) for p in pairs)
+    if any("error" in c for _, c in checks):
+        errors += " Some WebGPU runs were unavailable."
     return f"""# Other ONNX models
 
-**{len(results)} models on CPU and GPU.** {errors} [Check the outputs](#accuracy).
+**Steelix led {wins}/{len(pairs)} throughput comparisons across {len(results)} models.** {errors} [Accuracy](#accuracy)
+
+ONNX Runtime ran U²-Netp and Real-ESRGAN one image at a time. Kokoro synthesized one phrase. Each decoder produced one token from a prepared cache.
 
 ![Inputs per second](assets/other-overview.png)
 
@@ -257,11 +322,11 @@ def document(results):
 
 ![Batch throughput gains](assets/other-batching.png)
 
-U²-Netp and Real-ESRGAN accept one image. ONNX Runtime processes those images in sequence. Kokoro returns one variable-length phrase per call.
-
 ## Accuracy
 
-Every output, including cached states, is checked against ONNX Runtime CPU with the same inputs. Tolerance is `0.0001 × (1 + abs(reference))`.
+{decisions} The lowest MiniLM sentence similarity (cosine) was {pooled:.8g}. The lowest Kokoro waveform correlation was {waveform:.8g}. Both range from −1 to 1.
+
+Every output, including cached states, was checked against ONNX Runtime {first["reference"]} CPU at `0.0001 × (1 + abs(reference))`.
 
 ![Output differences](assets/other-accuracy.png)
 
@@ -284,7 +349,7 @@ These counters overlap. Rust covers only the wrapper for ONNX Runtime.
 
 ## Reproduce
 
-{host["cpu"]} · {host["ort_gpu"]} · {graphics}. Both runtimes opened the same verified file. [Benchmark commands](../tools/ultralytics/README.md#match-the-graphics-api) take `--study other`.
+{host["cpu"]} · {host["ort_gpu"]} · {graphics}. Both runtimes opened the same verified file. ONNX Runtime {version} used default WebGPU placement. [Benchmark commands](../tools/ultralytics/README.md#match-the-graphics-api)
 
 [Models and inputs](../tools/study.json) · [Trials](other.csv) · [Raw data](other.json.gz) · [Steelix {first["revision"][:8]}](https://github.com/boquila/steelix/commit/{first["revision"]})
 """
