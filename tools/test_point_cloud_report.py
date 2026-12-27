@@ -6,6 +6,7 @@ from copy import deepcopy
 from unittest.mock import patch
 
 import point_cloud_report as report
+import point_clouds
 from study import MANIFEST
 
 
@@ -36,6 +37,8 @@ def fixture():
         "runs": 10,
         "samples": 5,
         "warmup": 2,
+        "backends": ["cpu", "wgpu"],
+        "probe": False,
         "windows_control": True,
     }
     windows = {"api": "D3D12", "libraries": {"webgpu_dawn.dll": "b" * 64}, "trials": [], "checks": []}
@@ -118,23 +121,50 @@ class PointCloudReportTests(unittest.TestCase):
                 self.read()
 
     def test_faster_control_and_all_outputs_count(self):
-        self.assertIn("1/1 graphics", report.summary(self.read()))
+        self.assertEqual("", report.notes(self.read()))
         win = self.model["windows_webgpu"]
         for trial in win["trials"]:
             trial["elapsed_ns"] //= 4
             trial["latency_ns"] = [t // 4 for t in trial["latency_ns"]]
-        self.assertIn("0/1 graphics", report.summary(self.read()))
+        self.assertIn("GPU ONNX Runtime faster", report.notes(self.read()))
         win["checks"][0]["outputs"][1]["outside_tolerance"] = 1
         results = self.read()
         findings = list(report.audit(results))
         self.assertTrue(any("D3D12" in name and status == "different" for name, _, status in findings))
         self.assertTrue(any(status == "both zero" for _, _, status in findings))
-        self.assertIn("GPU output differences", report.summary(results))
+        self.assertIn("D3D12 + CPU output differences", report.notes(results))
 
     def test_no_incomplete_timing_pair(self):
         self.model["trials"].pop()
         with self.assertRaisesRegex(ValueError, "Incomplete"):
             self.read()
+
+    def test_resume_requires_all_paired_passes(self):
+        win = self.model["windows_webgpu"]
+        self.assertTrue(point_clouds.complete(self.model))
+        for series in (self.model, win):
+            for key in ("checks", "trials"):
+                with patch.dict(series[key][0], error="failed"):
+                    self.assertFalse(point_clouds.complete(self.model))
+                with patch.dict(series, {key: series[key][1:]}):
+                    self.assertFalse(point_clouds.complete(self.model))
+        win["trials"][1] = win["trials"][0]
+        self.assertFalse(point_clouds.complete(self.model))
+
+    def test_resume_cpu_probe_needs_only_both_checks(self):
+        self.model["methodology"].update(probe=True, backends=["cpu"], windows_control=False)
+        self.model.pop("windows_webgpu")
+        self.model["checks"] = [c for c in self.model["checks"] if c["backend"] == "cpu"]
+        self.model["trials"] = []
+        self.assertTrue(point_clouds.complete(self.model))
+        self.model["checks"].pop()
+        self.assertFalse(point_clouds.complete(self.model))
+
+    def test_graphics_memory_loss_visible_alongside_speed(self):
+        memory = next(t for t in self.model["windows_webgpu"]["trials"] if t["mode"] == "memory")
+        memory["memory"]["peak_rss_bytes"] //= 2
+        lead = report.notes(self.read())
+        self.assertIn("used more system RAM", lead)
 
     def test_graphics_controls_cannot_share_a_library_or_swap_apis(self):
         windows = self.model["windows_webgpu"]
@@ -178,7 +208,7 @@ class PointCloudReportTests(unittest.TestCase):
         self.model["windows_webgpu"]["checks"][0]["error"] = "check failed"
         self.model["windows_webgpu"]["trials"] = []
         results = self.read()
-        self.assertIn("GPU unavailable", report.summary(results))
+        self.assertIn("D3D12 + CPU unavailable", report.notes(results))
         self.assertTrue(
             any("D3D12" in name and status == "missing" for name, _, status in report.audit(results))
         )
@@ -186,6 +216,6 @@ class PointCloudReportTests(unittest.TestCase):
     def test_published_results(self):
         if report.DATA.exists():
             results, _ = report.collect(json.loads(report.DATA.read_bytes()))
-            self.assertEqual(
-                report.summary(results), report.DATA.with_suffix(".md").read_text(encoding="utf-8")
-            )
+            page = (report.DATA.parent / "hub.md").read_text(encoding="utf-8")
+            self.assertIn(report.summary(results), page)
+            self.assertIn(report.notes(results), page)

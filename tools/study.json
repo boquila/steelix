@@ -566,8 +566,8 @@
     }
   },
   "point_clouds": {
-    "upstream": "https://huggingface.co/prs-eth/ForPT/tree/d3585af771ec6261e9360cf919724e632286193a",
-    "exports": "ForPT onnx-demo, opset 18. The 18 standalone exports match the BoquilaHub packages byte for byte after removing their headers. The kNN graph requires external weights.",
+    "checkpoint_revision": "d3585af771ec6261e9360cf919724e632286193a",
+    "exports": "Local standalone ONNX files, opset 18. Paths are relative to the supplied sample directory.",
     "input": "One prepared XYZ point cloud in meters, Z up, float32. The first dimension counts points.",
     "samples": {
       "forest": {

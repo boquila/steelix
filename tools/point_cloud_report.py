@@ -1,12 +1,9 @@
 """Publish the BoquilaHub point cloud comparison without running inference."""
 
-import argparse
 import csv
-import json
 import math
 import re
 from collections import Counter
-from pathlib import Path
 
 import performance_gate
 import performance_report as report
@@ -15,7 +12,7 @@ from benchmark_io import write_csv
 from study import BACKENDS, MANIFEST, ROOT, RUNTIMES, THREADS
 from study_report import hardware_name
 
-STEM = "hub-point-clouds"
+STEM = "hub-profiles"
 DOCS = ROOT / "docs"
 DATA = DOCS / f"{STEM}.json"
 
@@ -156,6 +153,8 @@ def collect(raw, manifest=None):
         raise ValueError("Expected one result per standalone point cloud model")
     first = models[0]
     method = first["methodology"]
+    if first["host"].get("platform", "").startswith("Windows") and not method.get("windows_control"):
+        raise ValueError("Publishing Windows results requires --windows-control for Direct3D 12")
     if (
         method["batch_sizes"] != [1]
         or method["threads"] != THREADS
@@ -364,126 +363,90 @@ def plots(results, assets):
         )
 
 
-def summary(results):
-    first = results[0][0]
-    method, host = first["methodology"], first["host"]
-    samples = MANIFEST["point_clouds"]["samples"]
-    counts = Counter()
+def notes(results):
     exceptions = {}
     for model, groups in results:
         for device, _, pair in groups:
-            valid = True
             for route, row in pair.items():
-                if "samples_per_second" not in row or row["status"] != "matched":
-                    valid = False
+                if row["status"] != "matched" or "samples_per_second" not in row:
                     issue = "output differences" if row["status"] == "different" else "unavailable"
-                    key = f"{device} {issue} · {backend_label(route, device, row)}"
+                    key = (backend_label(route, device, row), issue)
                     exceptions.setdefault(key, []).append(model["model"])
             if not all("samples_per_second" in row for row in pair.values()):
                 continue
             status = performance_gate.outcome(
                 pair["steelix"]["samples_per_second"], report.latency_plot.best_ort_rate(pair), higher=True
             )
-            if status == "steelix":
-                counts[device] += int(valid)
-            else:
-                key = device + (" rate tied" if status == "tie" else " ONNX Runtime faster")
+            if status != "steelix":
+                key = (device, "rate tied" if status == "tie" else "ONNX Runtime faster")
                 exceptions.setdefault(key, []).append(model["model"])
-    notes = "\n".join(f"- **{label}** · {', '.join(names)}" for label, names in exceptions.items())
-    control = ""
-    if method["windows_control"]:
-        control = " On graphics, Steelix WGPU/Vulkan must beat the faster ONNX Runtime WebGPU median on Vulkan or Direct3D 12. All three paths must pass the output check."
-    runs = method["runs"]
-    tails = (
-        " With fewer than 20 calls, p95 and p99 both equal the slowest call in each trial." if runs < 20 else ""
-    )
-    rev = first["revision"]
-    build = (
-        f"Steelix `{rev[:7]}`"
-        if rev
-        else f"Steelix local build (timing executable SHA-256 prefix `{first['binaries']['steelix-timing'][:12]}`)"
-    )
-    dll = (
-        " --dawn-vulkan target/ultralytics/dawn/build/webgpu_dawn.dll"
-        if host.get("ort_webgpu") == "Vulkan"
-        else ""
-    )
-    if method["windows_control"]:
-        dll += " --windows-control"
-    for flag, key in [("trials", "repeats"), ("runs", "runs"), ("warmup", "warmup"), ("samples", "samples")]:
-        dll += f" --{flag} {method[key]}"
-    gpu = next(
-        (data["host"]["steelix_gpu"] for data, _ in results if "steelix_gpu" in data["host"]), "unavailable"
-    )
+    grouped = {}
+    for (backend, issue), names in exceptions.items():
+        grouped.setdefault((issue, tuple(names)), []).append(backend)
+    lines = [
+        f"**{' and '.join(backends)} {issue}** on {', '.join(names)}."
+        for (issue, names), backends in grouped.items()
+    ]
+    costs = {
+        "ram": "system RAM",
+        "vram": "graphics memory",
+        "asan_requested_bytes_per_call": "heap bytes per call",
+    }
+    higher = {metric for _, metric, winner in audit(results) if winner == "ort"}
+    tradeoffs = [label for key, label in costs.items() if key in higher]
+    if tradeoffs:
+        detail = " and ".join([", ".join(tradeoffs[:-1]), tradeoffs[-1]]) if len(tradeoffs) > 1 else tradeoffs[0]
+        lines.append(f"Steelix used more {detail} in some [memory comparisons](#memory-and-allocations).")
+    return "\n\n".join(lines)
+
+
+def summary(results):
+    first = results[0][0]
+    method = first["methodology"]
+    build = (first["revision"] or first["binaries"]["steelix-timing"])[:12]
     version = first["ort_build"].split("git-branch=")[-1].split(",")[0]
     heap = (
-        "![Windows heap counts per call](assets/hub-point-clouds-heap.png)"
-        if any(
-            "asan_requests_per_call" in row["alloc"]
-            for _, groups in results
-            for _, _, pair in groups
-            for row in pair.values()
-        )
-        else "Windows heap counts from AddressSanitizer were unavailable."
+        "![Windows heap counts per call](assets/hub-profiles-heap.png)"
+        if any("asan_requests_per_call" in row["alloc"]
+               for _, groups in results for _, _, pair in groups for row in pair.values())
+        else "Windows heap counts were unavailable."
     )
-    return f"""# BoquilaHub · Switching ONNX runtimes for ForPT
+    tails = " With fewer than 20 calls, both show the slowest call in each trial." if method["runs"] < 20 else ""
+    return f"""## Startup and warm performance
 
-**Steelix led on {counts["CPU"]}/{len(results)} CPU and {counts["GPU"]}/{len(results)} graphics comparisons.** A lead requires higher median throughput and matching outputs from both runtimes.{control}
+[Raw profiles](hub-profiles.json) · [Measurements](hub-profiles.csv) · [Losses, ties and missing values](hub-profiles-audit.csv)
 
-{notes}
+The first result includes loading. Warm time is the median after warm-up. The plots below include all available startup and memory measurements.
 
-Each call processes one cloud of 3D points. Steelix WGPU uses the CPU for part of the graph. ONNX Runtime WebGPU allows CPU fallback.
+![Throughput, load, first and warm result](assets/hub-profiles-speed.png)
 
-[Raw trials and output checks](hub-point-clouds.json) · [Measurements](hub-point-clouds.csv) · [Losses, ties and missing values](hub-point-clouds-audit.csv) · [Inputs](../tools/study.json) · [Other BoquilaHub models](hub.md)
+The p95 and p99 columns show when 95% and 99% of calls finished.{tails}
 
-![Throughput, load, first and warm result per cloud](assets/hub-point-clouds-speed.png)
-
-The slowest calls appear in the p95 and p99 columns. These are the times at which 95% or 99% of calls have finished.{tails}
-
-![Mean, median, p95 and p99 time after warm-up](assets/hub-point-clouds-latency.png)
-
-## Output checks
-
-![Output differences from ONNX Runtime CPU](assets/hub-point-clouds-errors.png)
-
-## Memory and allocations
-
-![Peak system and graphics memory](assets/hub-point-clouds-memory.png)
-
-![Rust allocations per call](assets/hub-point-clouds-allocations.png)
-
-{heap}
+![Mean, median, p95 and p99 time after warm-up](assets/hub-profiles-latency.png)
 
 <details>
-<summary>Inputs and method</summary>
+<summary>Output checks and measurement settings</summary>
 
-Both runtimes opened the same verified standalone ONNX graph and received the same 32-bit coordinates. The first dimension counts points within one cloud. Splitting it changes which points interact. The kNN export needs an external weight file and is outside this standalone comparison.
+![Output differences from ONNX Runtime CPU](assets/hub-profiles-errors.png)
 
-The age models use {samples["age"]["shape"][0]:,} points from a pine tree. Species models use {samples["species"]["shape"][0]:,} points from a cherry tree also used for training. Other models use {samples["forest"]["shape"][0]:,} points sampled from NIBIO plot 13. These measurements cover execution on those samples. They do not measure prediction quality or full forest scans.
+Steelix `{build}` and ONNX Runtime {version} took turns going first in {method["repeats"]} trials of {method["runs"]} calls after {method["warmup"]} warm-ups. Each bar shows the median across trials. Graphics profiles include CPU work. When both WebGPU paths are available, the faster ONNX Runtime median sets the throughput target.
 
-- **Build** · {build}, ONNX Runtime {version}, {host["cpu"]}, {host["threads"]} inference threads, {gpu}.
-- **Timing** · {method["repeats"]} trials of {runs} calls after {method["warmup"]} warm-ups. Each runtime takes turns going first. Each chart uses the median across trials. First result includes loading. Timing excludes file preprocessing.
-- **Output checks** · ONNX Runtime CPU supplies reference values. Names, shapes and integers must match exactly. Floating-point values allow an error of `0.0001 + 0.0001 × abs(reference)`. The raw data keeps all differences.
-- **Memory** · Separate passes of {method["samples"]} calls for memory and allocations. ONNX Runtime memory pool requests in the CSV can reuse storage. Heap counts overlap and should be read separately.
+Each 3D scan is one input. Splitting its points would change the result. The species sample also appeared in training. The checks measure agreement with ONNX Runtime CPU on the same input. They do not measure prediction quality.
 
 </details>
 
-## Reproduce
+## Memory and allocations
 
-Use the [benchmark dependencies](performance-comparison.md#reproduce), [Vulkan build of Dawn](../tools/ultralytics/README.md#build-dawn) and [pinned sample files and ONNX exports](../tools/study.json) from the ForPT demo. Replace `PATH_TO_DEMO` with that directory.
+Separate passes recorded peak memory and allocation counts over {method["samples"]} calls each. A runtime can request the same memory many times. Rust and Windows heap counts overlap. ONNX Runtime pool requests in the CSV can reuse storage.
 
-```sh
-python tools/point_clouds.py --source PATH_TO_DEMO{dll}
-python tools/point_cloud_report.py --collect target/clouds/measurements.json
-python tools/performance_gate.py
-```
+![Peak system and graphics memory](assets/hub-profiles-memory.png)
 
-Redraw from saved trials with `python tools/point_cloud_report.py`.
-"""
+![Rust allocations per call](assets/hub-profiles-allocations.png)
+
+{heap}"""
 
 
-def render(raw, directory):
-    results, rows = collect(raw)
+def render(results, rows, directory):
     assets = directory / "assets"
     assets.mkdir(parents=True, exist_ok=True)
     plots(results, assets)
@@ -493,14 +456,4 @@ def render(raw, directory):
         writer = csv.writer(out)
         writer.writerow(["comparison", "metric", "outcome"])
         writer.writerows(audit(results))
-    (directory / f"{STEM}.md").write_text(summary(results), encoding="utf-8")
-
-
-if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--collect", type=Path, help="Publish a complete measurement file")
-    args = parser.parse_args()
-    archive = json.loads((args.collect or DATA).read_bytes())
-    render(archive, DOCS)
-    if args.collect:
-        DATA.write_text(json.dumps(archive, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+    return summary(results)

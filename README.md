@@ -14,7 +14,7 @@ Five models measured on [Steelix `5e9a057`](https://github.com/boquila/steelix/c
 
 ## Case studies
 
-[BoquilaHub · 36 batched models](docs/hub.md) · [ForPT · 18 point cloud models](docs/hub-point-clouds.md) · [Ultralytics · 110 models](docs/ultralytics.md) · [All 110 in one plot](docs/assets/ultralytics-all.svg?raw=1)
+[BoquilaHub](docs/hub.md) · [Ultralytics · 110 models](docs/ultralytics.md) · [All 110 in one plot](docs/assets/ultralytics-all.svg?raw=1)
 
 <details>
 <summary>Ultralytics by task · CPU and Vulkan · batches 1, 4 and 8</summary>

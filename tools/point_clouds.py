@@ -1,9 +1,10 @@
-"""Compare the standalone ForPT graphs on one verified point cloud per call."""
+"""Compare the standalone ONNX graphs on one verified point cloud per call."""
 
 import argparse
 import json
 import os
 import shutil
+from collections import Counter
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -222,10 +223,35 @@ def measure(data, args, binaries, windows):
                 dest["checks" if verify else "trials"].append(row)
 
 
+def complete(data):
+    """Retry the whole model if any scheduled route or pass failed."""
+    method = data["methodology"]
+    passes = []
+    if not method["probe"]:
+        passes = [("timing", i + 1) for i in range(method["repeats"])]
+        passes.extend([("memory", 1), ("allocations", 1)])
+    primary = [(b, r) for b in method["backends"] for r in native.RUNTIMES]
+    series = [(data, primary)]
+    if method["windows_control"]:
+        series.append((data["windows_webgpu"], [("wgpu", "ort")]))
+    for record, routes in series:
+        checks, trials = record["checks"], record["trials"]
+        if any("error" in row for row in checks + trials):
+            return False
+        if Counter((c["backend"], c["runtime"]) for c in checks) != Counter(routes):
+            return False
+        actual = Counter(
+            (t["backend"], t["runtime"], t["mode"], t["trial"]) for t in trials
+        )
+        if actual != Counter((*route, *step) for route in routes for step in passes):
+            return False
+    return True
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument(
-        "--source", type=Path, required=True, help="Local ForPT onnx-demo directory"
+        "--source", type=Path, required=True, help="Directory with the ONNX graphs and prepared samples"
     )
     p.add_argument("--models", nargs="+", choices=MODELS, default=list(MODELS))
     p.add_argument(
@@ -306,7 +332,8 @@ def main(argv=None):
                 )
             saved[item["model"]] = item
     for name, case in inputs.items():
-        if name in saved and saved[name]["inputs"] == {"1": case}:
+        previous = saved.get(name)
+        if previous and previous["inputs"] == {"1": case} and complete(previous):
             print(name, "reused", flush=True)
             continue
         data = dict(

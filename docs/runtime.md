@@ -92,9 +92,9 @@ CI runs the [same test models](../tests/inference.rs) in Chromium on Wasm CPU an
 
 ### When the output size depends on the input values
 
-Two inputs of the same size can contain different numbers of distinct values. For graphs with `Unique`, `NonZero` or `ScatterElements`, Steelix evaluates the supported operators with runtime shapes and exact INT64 indices. Use the actual result's `tensor.shape()` and `tensor.data()`. In `session.outputs()`, zero marks an unresolved or empty dimension.
+Two inputs of the same size can contain different numbers of distinct values. For graphs with `Unique`, `NonZero`, `ScatterElements` or bounded `Loop`, Steelix evaluates the supported operators with runtime shapes and exact INT64 indices. Use the actual result's `tensor.shape()` and `tensor.data()`. In `session.outputs()`, zero marks an unresolved or empty dimension.
 
-This path accepts embedded weights, ONNX opset 13 or later, one concrete FP32 input and FP32 or INT64 outputs. Pass the whole input with `with_input_shape` and omit `with_batch_size`. An unsupported operation can fail during inference. The [point cloud study](hub-point-clouds.md) shows why the leading dimension sometimes describes a single sample.
+This path accepts embedded weights, ONNX opset 13 or later, one concrete FP32 input and FP32 or INT64 outputs. Pass the whole input with `with_input_shape` and omit `with_batch_size`. An unsupported operation can fail during inference. For example, the first dimension of a 3D point cloud counts points in one sample.
 
 CPU runs the full graph. Native WGPU can offload dense projections and attention to the graphics adapter while CPU handles indexing and control flow. Browser WebGPU currently requires fixed intermediate shapes.
 
