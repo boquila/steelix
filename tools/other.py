@@ -279,6 +279,7 @@ def document(results):
     api, baseline = latency_plot.gpu_backends(results)
     windows = latency_plot.has_windows(results)
     graphics = baseline + (" and WebGPU (D3D12)" if windows else "")
+    gpu_rule = " GPU gains use the faster ONNX Runtime median." if windows else ""
     checks = [(data["model"], check) for data, _ in results
               for group in (data, data.get("windows_webgpu", {}))
               for check in group.get("checks", [])]
@@ -326,7 +327,7 @@ def document(results):
         decisions += " Some WebGPU runs were unavailable."
     return f"""# Other ONNX models
 
-**Steelix led {wins}/{len(pairs)} throughput comparisons across {len(results)} models.** {decisions}
+**Steelix led {wins}/{len(pairs)} throughput comparisons.**{gpu_rule} {decisions}
 
 | Compared with ONNX Runtime {first["reference"]} CPU | [Outside tolerance](#accuracy) on at least one backend |
 | --- | --- |
@@ -343,7 +344,7 @@ def document(results):
 
 ## Memory and batching
 
-At batch 8, Steelix WGPU processed groups of {tiles}. Steelix CPU and ONNX Runtime ran one image at a time. Steelix returned the full batch.
+At batch 8, Steelix WGPU grouped images ({tiles}). Steelix CPU and ONNX Runtime processed one image at a time.
 
 ![Peak RAM and VRAM](assets/other-memory.png)
 
