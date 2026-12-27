@@ -99,7 +99,7 @@ python tools/benchmark_performance.py --dawn-vulkan target/ultralytics/dawn/buil
 python tools/benchmark_performance.py --study other --dawn-vulkan target/ultralytics/dawn/build/webgpu_dawn.dll
 ```
 
-Both use WebGPU’s default operator placement. Profiling and CPU checks with graph optimizations disabled run outside timing.
+Both use WebGPU’s default operator placement. Profiling runs outside timing. For differences in Other, the CPU check also runs with graph optimizations disabled.
 
 Add `--windows-control` for final publication. The same ONNX Runtime executable also uses packaged Dawn on [Direct3D 12](https://github.com/microsoft/onnxruntime/blob/402979ac1bef89dcd55add41eaa7277c407599eb/onnxruntime/core/providers/webgpu/webgpu_context.h#L177-L189). All three GPU paths rotate. Gains use the faster ONNX Runtime median throughput per model and batch. The audit scores both APIs separately. See `windows_webgpu` and `webgpu_api` in the raw JSON.
 

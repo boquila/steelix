@@ -822,7 +822,7 @@
       "whisper-decoder": {
         "label": "Whisper decoder",
         "task": "Cached speech token",
-        "sample": "Next token after [50257, 50362] using the encoder output for jfk.flac",
+        "sample": "One decode step with [50257, 50362] cached, the first generated token as input and jfk.flac encoded",
         "source": "https://huggingface.co/onnx-community/whisper-tiny.en/resolve/794207fec2761281fe63a23a94b7e9f53a4efbc1/onnx/decoder_model_merged.onnx",
         "sha256": "33581ce4a48f9a59dad036a3939a24f290e0756e05387b977fe6f613460b495e",
         "case_sha256": "13ce36ce31e5c2f04d422f74c5697254e2d414c2730ce6ed0cb269848bced998"
@@ -840,7 +840,7 @@
       "smollm2": {
         "label": "SmolLM2 Q4",
         "task": "Cached text token",
-        "sample": "Next token after the first 16 tokens of passages.json",
+        "sample": "One decode step with 16 tokens from passages.json cached and the first generated token as input",
         "source": "https://huggingface.co/HuggingFaceTB/SmolLM2-135M-Instruct/resolve/12fd25f77366fa6b3b4b768ec3050bf629380bac/onnx/model_q4.onnx",
         "sha256": "933577110303a2964096d19b6f15d3b4639bef7f99481ac0b61d9f3ad72f392a",
         "case_sha256": "7c97ea7951ae9a3bc6060318438b03dfd118fc0e672f45d5d5d362c471eb33a0"

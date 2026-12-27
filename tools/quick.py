@@ -132,10 +132,10 @@ def check(source, name, batch, cache, case, expected):
     folder = cache / str(batch)
     if source in ("suite", "other"):
         names, arrays = zip(*expected, strict=True)
-        rows = suite.check(batch, {batch: arrays}, list(names), cache=cache,
-                           classification=name in (study.SPECIESNET, "magika"))
+        options = suite.check_options(name, batch, cache, case, names)
+        rows = suite.check(batch, {batch: arrays}, list(names), **options)
         if source == "other":
-            return not any(x["outside_tolerance"] or x.get("changed_labels") for x in rows), rows
+            return not other.differs(rows), rows
         return valid_outputs(name, batch, rows), rows
     if source == "ultralytics":
         rows = accuracy.compare(case["task"], dict(read_outputs(folder)), dict(expected))

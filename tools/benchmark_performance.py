@@ -450,6 +450,13 @@ def vector_errors(actual, reference):
     }
 
 
+def check_options(model, batch, cache, source, names):
+    options = dict(classification=model in (SPECIESNET, "magika", "silero-vad"), cache=cache)
+    if model in other.MODELS and names[0] == "last_hidden_state":
+        options["mask"] = other.pooling_mask(source, cache / str(batch))
+    return options
+
+
 def check(batch, expected, names, *, classification=False, cache=None, mask=None):
     import numpy as np
 
@@ -582,9 +589,7 @@ def measure(model, args, binaries, windows=None):
         data["windows_webgpu"] = dict(libraries=libraries, api="D3D12", checks=[], trials=[])
     unsupported = set()
     for batch in batches:
-        options = dict(classification=model in (SPECIESNET, "magika", "silero-vad"), cache=cache)
-        if spec and names == ["last_hidden_state"]:
-            options["mask"] = other.pooling_mask(sources[str(batch)], cache / str(batch))
+        options = check_options(model, batch, cache, sources[str(batch)], names)
         control = False
         for backend in ("cpu", "wgpu"):
             for runtime, runners, graphics, result in routes(data, binaries, windows, backend):
