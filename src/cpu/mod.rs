@@ -9,7 +9,19 @@ use crate::{
     backend::{Backend, Executable, ImportedPlan, Op, Plan},
 };
 
+#[cfg(not(target_family = "wasm"))]
 mod dispatch;
+#[cfg(target_family = "wasm")]
+mod dispatch {
+    // Browser Wasm has no OS threads. Rayon parallel iterators use their
+    // single-thread fallback, so run the whole inference on this thread.
+    pub(super) struct Dispatch;
+    impl Dispatch {
+        pub(super) fn infer(&mut self, f: impl FnOnce()) {
+            f();
+        }
+    }
+}
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 mod pack;
 #[cfg(windows)]

@@ -345,6 +345,7 @@ impl Cpu {
         mut kernels: Vec<Kernel>,
         mut layout: memory::Layout,
     ) -> Result<Box<dyn Executable>> {
+        #[cfg(not(target_family = "wasm"))]
         let builder = rayon::ThreadPoolBuilder::new().num_threads(self.threads);
         #[cfg(windows)]
         let builder = {
@@ -355,7 +356,10 @@ impl Cpu {
                 }
             })
         };
+        #[cfg(not(target_family = "wasm"))]
         let pool = builder.build()?;
+        #[cfg(target_family = "wasm")]
+        anyhow::ensure!(self.threads <= 1, "browser CPU supports one thread");
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         let mut scratch = if let Entry::Planar(ref plan) = input_transform {
             plan.scratch_len(pool.current_num_threads())
@@ -581,7 +585,10 @@ impl Cpu {
             .map(|s| s.initial.unwrap_or_else(|| vec![0.; s.size]))
             .collect();
         Ok(Box::new(Runner {
+            #[cfg(not(target_family = "wasm"))]
             pool: dispatch::Dispatch::new(pool),
+            #[cfg(target_family = "wasm")]
+            pool: dispatch::Dispatch,
             slots,
             #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
             row_map: simd::projection::RowMap::new(
