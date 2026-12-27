@@ -365,7 +365,8 @@ pub(crate) fn load_from(
         .context("missing ONNX opset")?
         .version;
     ensure!(opset >= 7, "requires ONNX opset >= 7");
-    let g = m.graph.context("missing ONNX graph")?;
+    let mut g = m.graph.context("missing ONNX graph")?;
+    let inlined = branch::inline(&mut g, choice.taken)?;
     if opset < 11 {
         for n in &g.nodes {
             ensure!(
@@ -479,6 +480,9 @@ pub(crate) fn load_from(
     }
     drop(files);
     let (inputs, lookups) = b.inputs(&g.inputs, shape, named, batch, tables, &mut skip)?;
+    if let Some(flag) = inlined {
+        choice.set(b.input_condition(&flag, &inputs)?)?;
+    }
     let mut activations = HashMap::new();
     let producers: HashMap<_, _> = g
         .nodes
@@ -667,12 +671,7 @@ pub(crate) fn load_from(
             None
         };
         if n.op == "If" && b.plan.slots[b.get(n.arg(0)?)?.id].initial.is_none() {
-            let condition = b.input_condition(n, &inputs)?;
-            ensure!(
-                choice.condition.is_none_or(|old| old == condition),
-                "multiple independent If conditions"
-            );
-            choice.condition = Some(condition);
+            choice.set(b.input_condition(n.arg(0)?, &inputs)?)?;
             b.branch(n, choice.taken)?;
         } else {
             b.evaluate(n, fused)
