@@ -207,7 +207,10 @@ fn panels(
         {
             return None;
         }
-    } else if !sliding && !k.is_multiple_of(16) {
+    } else if !sliding
+        && !k.is_multiple_of(16)
+        && (conv.is_some() || maximum || len != m * n || m < 256 || n < 128)
+    {
         return None;
     }
     let cols = n / 4;
@@ -386,7 +389,14 @@ fn panels(
             return a[pos*{channels}u+col%{channels}u];"
         )
     } else {
-        format!("return a[row*{depth}u+col];")
+        // The last partial panel starts at the same row stride as the full
+        // panels. For an uneven stride, assemble each vector from scalars.
+        if k.is_multiple_of(4) {
+            format!("return a[row*{}u+col];", k / 4)
+        } else {
+            input_type = "f32";
+            format!("let i=row*{k}u+4u*col;return vec4<f32>(a[i],a[i+1u],a[i+2u],a[i+3u]);")
+        }
     };
     let (column, tail) = if narrow {
         ("let j=l.x;".to_owned(), "")
@@ -528,6 +538,19 @@ fn panels(
                 }
             }
             code.push('}');
+        }
+        // A single dense matrix may finish with one to three scalar
+        // products. Keep their order without padding the host input.
+        for p in (k / 4 * 4)..k {
+            writeln!(code, "let w{p}=b[{p}u*{cols}u+j];").unwrap();
+            for r in 0..rows {
+                writeln!(
+                    code,
+                    "z{r}=fma(vec4<f32>(a[min(start+l.y+{}u,{m}u-1u)*{k}u+{p}u]),w{p},z{r});",
+                    r * height
+                )
+                .unwrap();
+            }
         }
         for r in 0..rows {
             if let Some(c) = conv {

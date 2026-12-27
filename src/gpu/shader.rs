@@ -230,14 +230,6 @@ fn standard(s: &Step, skip_padding: bool, target: Target<'_>) -> Program {
     {
         return cleared(matmul::project(m, k, n, s.len / n, None));
     }
-    if let Op::MatMul { m, k, n } = s.op
-        && m >= 32
-        && k >= 32
-        && n >= 32
-        && (!k.is_multiple_of(16) || !n.is_multiple_of(4))
-    {
-        return cleared(matmul::heads(m, k, n, s.len));
-    }
     if let Op::MaxProjection { rows: 64, k, n } = s.op
         && let Some(dispatch) =
             matmul::tiled([s.len / n * 64, k, n], s.len * 64, None, true, target)
@@ -248,6 +240,14 @@ fn standard(s: &Step, skip_padding: bool, target: Target<'_>) -> Program {
         && let Some(dispatch) = matmul::tiled([m, k, n], s.len, None, false, target)
     {
         return staged(dispatch);
+    }
+    if let Op::MatMul { m, k, n } = s.op
+        && m >= 32
+        && k >= 32
+        && n >= 32
+        && (!k.is_multiple_of(16) || !n.is_multiple_of(4))
+    {
+        return cleared(matmul::heads(m, k, n, s.len));
     }
     if let Op::Conv(c) = s.op
         && !skip_padding

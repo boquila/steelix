@@ -435,39 +435,44 @@ fn gpu_grouping_leaves_empty_projections_on_cpu() -> Result<()> {
 #[test]
 #[ignore = "requires a WGPU adapter"]
 fn changing_projection_rows_match_cpu_on_wgpu() -> Result<()> {
-    let matrix = |name: &str, rows: usize, d: usize| {
-        real(
-            name,
-            &[rows as i64, 256],
-            (0..rows * 256)
-                .map(|i| ((i * d % 31) as f32 - 15.) / 32.)
-                .collect(),
-        )
-    };
-    let bytes = model(Graph {
-        inputs: vec![value("x", 1, &[1152])],
-        outputs: vec![value("y", 1, &[-1, 256])],
-        initializers: vec![matrix("table", 1152, 3), matrix("weights", 256, 11)],
-        nodes: vec![
-            cast_indices(),
-            node("Unique", &["indices"], &["rows"]),
-            node("Gather", &["table", "rows"], &["selected"]),
-            node("MatMul", &["selected", "weights"], &["y"]),
-        ],
-    });
-    let mut cpu = Session::from_memory(&bytes)?;
-    let mut gpu = Session::builder()
-        .with_backend(crate::gpu::Wgpu)
-        .commit_from_memory(&bytes)?;
-    // Every shape must clear the device projection threshold.
-    for rows in [1152, 1024, 1152] {
-        let input: Vec<_> = (0..1152).map(|i| (i % rows) as f32).collect();
-        let a = cpu.infer(&input)?;
-        let b = gpu.infer(&input)?;
-        assert_eq!(a["y"].shape(), [rows, 256]);
-        assert_eq!(b["y"].shape(), a["y"].shape());
-        for (&x, &y) in a["y"].as_slice().iter().zip(b["y"].as_slice()) {
-            assert!((x - y).abs() < 1e-5, "{x} vs {y}");
+    for (depth, width) in [(256, 256), (259, 260)] {
+        let matrix = |name: &str, rows: usize, cols: usize, d: usize| {
+            real(
+                name,
+                &[rows as i64, cols as i64],
+                (0..rows * cols)
+                    .map(|i| ((i * d % 31) as f32 - 15.) / 32.)
+                    .collect(),
+            )
+        };
+        let bytes = model(Graph {
+            inputs: vec![value("x", 1, &[1152])],
+            outputs: vec![value("y", 1, &[-1, width as i64])],
+            initializers: vec![
+                matrix("table", 1152, depth, 3),
+                matrix("weights", depth, width, 11),
+            ],
+            nodes: vec![
+                cast_indices(),
+                node("Unique", &["indices"], &["rows"]),
+                node("Gather", &["table", "rows"], &["selected"]),
+                node("MatMul", &["selected", "weights"], &["y"]),
+            ],
+        });
+        let mut cpu = Session::from_memory(&bytes)?;
+        let mut gpu = Session::builder()
+            .with_backend(crate::gpu::Wgpu)
+            .commit_from_memory(&bytes)?;
+        // Every shape must clear the device projection threshold.
+        for rows in [1152, 1024, 1152] {
+            let input: Vec<_> = (0..1152).map(|i| (i % rows) as f32).collect();
+            let a = cpu.infer(&input)?;
+            let b = gpu.infer(&input)?;
+            assert_eq!(a["y"].shape(), [rows, width]);
+            assert_eq!(b["y"].shape(), a["y"].shape());
+            for (&x, &y) in a["y"].as_slice().iter().zip(b["y"].as_slice()) {
+                assert!((x - y).abs() < 1e-5, "{x} vs {y}");
+            }
         }
     }
     Ok(())

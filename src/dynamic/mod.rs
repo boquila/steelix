@@ -191,7 +191,7 @@ impl Scratch {
                 .filter(|(_, v)| v.capacity() >= len && v.capacity() <= len * 2)
                 .min_by_key(|(_, v)| v.capacity())
         {
-            let mut v = self.0.swap_remove(i);
+            let mut v = self.0.remove(i);
             v.clear();
             v
         } else {
@@ -212,9 +212,17 @@ impl Scratch {
         }
     }
     fn recycle(&mut self, v: Vec<f32>) {
-        if self.0.iter().map(Vec::capacity).sum::<usize>() + v.capacity() <= 16 * 1024 * 1024 {
-            self.0.push(v);
+        const MAX_FLOATS: usize = 16 * 1024 * 1024;
+        if v.capacity() > MAX_FLOATS {
+            return;
         }
+        // Recently released outputs also need room. Evict older sizes
+        // instead of letting stale buffers pin the entire cache.
+        let mut total = v.capacity() + self.0.iter().map(Vec::capacity).sum::<usize>();
+        while total > MAX_FLOATS {
+            total -= self.0.remove(0).capacity();
+        }
+        self.0.push(v);
     }
 }
 

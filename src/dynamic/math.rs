@@ -55,6 +55,31 @@ pub(super) fn column(v: &Value, n: usize) -> bool {
     v.shape == [n] || v.shape == [1, n]
 }
 
+// Mapped Vulkan results can go straight into an empty work buffer.
+// Portable runners need a full-sized destination before dispatch.
+fn read_matrix(
+    runner: &mut dyn Executable,
+    input: &[f32],
+    shape: &[usize],
+    len: usize,
+    scratch: &mut Scratch,
+) -> Result<Vec<f32>> {
+    if runner.lends_outputs() {
+        let [result] = runner.run_borrowed(input, &mut [])? else {
+            bail!("expected a single projection output")
+        };
+        let values = result.as_slice();
+        ensure!(values.len() == len, "invalid projection output size");
+        let mut out = scratch.take(len);
+        out.extend_from_slice(values);
+        Ok(out)
+    } else {
+        let mut dst = Tensor::from_array((shape.to_vec(), scratch.buffer(len)))?;
+        runner.run(input, std::slice::from_mut(&mut dst))?;
+        Ok(dst.data)
+    }
+}
+
 impl Kernel {
     pub(super) fn run(
         &mut self,
@@ -249,19 +274,15 @@ impl Kernel {
             })?;
             self.cached = Some((m, runner));
         }
-        let mut result = Tensor::from_array((shape.clone(), scratch.buffer(len)))?;
-        self.cached
-            .as_mut()
-            .unwrap()
-            .1
-            .run(a.floats()?, std::slice::from_mut(&mut result))?;
+        let runner = &mut self.cached.as_mut().unwrap().1;
+        let mut result = read_matrix(&mut **runner, a.floats()?, &shape, len, scratch)?;
         let bias = c.floats()?;
-        for row in result.data.chunks_exact_mut(n) {
+        for row in result.chunks_exact_mut(n) {
             for (v, b) in row.iter_mut().zip(bias) {
                 *v += b;
             }
         }
-        Ok(Value::new(shape, result.data))
+        Ok(Value::new(shape, result))
     }
     fn matmul(
         &mut self,
@@ -299,7 +320,7 @@ impl Kernel {
         } else {
             size(&a.shape[..ar - 1])?
         };
-        let mut out = scratch.buffer(len);
+        let mut out;
         if len > 0 && k > 0 {
             let op = Op::MatMul { m, k, n };
             if let Some(device) = device
@@ -338,16 +359,14 @@ impl Kernel {
                     })?;
                     self.cached = Some((m, runner));
                 }
-                let mut result = Tensor::from_array((shape.clone(), out))?;
-                self.cached
-                    .as_mut()
-                    .unwrap()
-                    .1
-                    .run(u, std::slice::from_mut(&mut result))?;
-                out = result.data;
+                let runner = &mut self.cached.as_mut().unwrap().1;
+                out = read_matrix(&mut **runner, u, &shape, len, scratch)?;
             } else {
+                out = scratch.buffer(len);
                 crate::cpu::execute(&op, |i| if i == 0 { u } else { v }, &mut out);
             }
+        } else {
+            out = scratch.buffer(len);
         }
         if let Some(bias) = x.get(2) {
             ensure!(column(bias, n), "expected Gemm column bias");
