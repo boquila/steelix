@@ -155,6 +155,38 @@ fn dynamic_output_contract_checks_rank_extents_and_type() -> Result<()> {
 }
 
 #[test]
+fn normalization_broadcasts_scale_and_optional_bias_by_shape() -> Result<()> {
+    let bytes = model(Graph {
+        inputs: vec![value("x", 1, &[2, 2])],
+        outputs: vec![
+            value("items", 1, &[-1]),
+            value("scaled", 1, &[2, 2]),
+            value("shifted", 1, &[2, 2]),
+        ],
+        initializers: vec![
+            real("scale", &[2, 1], vec![2., 3.]),
+            real("bias", &[2, 1], vec![-1., 1.]),
+        ],
+        nodes: vec![
+            node("Unique", &["x"], &["items"]),
+            node("LayerNormalization", &["x", "scale"], &["scaled"]),
+            node("LayerNormalization", &["x", "scale", "bias"], &["shifted"]),
+        ],
+    });
+    let mut session = Session::from_memory(&bytes)?;
+    let output = session.infer(&[1., 3., 1., 3.])?;
+    for (name, expected) in [
+        ("scaled", [-2., 2., -3., 3.]),
+        ("shifted", [-3., 1., -2., 4.]),
+    ] {
+        for (&actual, target) in output[name].as_slice().iter().zip(expected) {
+            assert!((actual - target).abs() < 2e-5);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn repeated_outputs_keep_direct_constants_and_reuse_large_temporaries() -> Result<()> {
     let graph = Graph {
         inputs: vec![value("x", 1, &[16384])],
@@ -351,6 +383,50 @@ fn attention_chain_preserves_visible_intermediates() -> Result<()> {
         .zip(b["attended"].as_slice())
     {
         assert!((x - y).abs() < 2e-5, "{x} vs {y}");
+    }
+    Ok(())
+}
+
+#[test]
+fn gpu_grouping_leaves_empty_projections_on_cpu() -> Result<()> {
+    for h in [0, 4] {
+        let graph = Graph {
+            inputs: vec![value("x", 1, &[2, 3])],
+            outputs: vec![value("y", 1, &[2, 2])],
+            initializers: vec![
+                real("w", &[3, h], vec![1.; 3 * h as usize]),
+                real("b", &[h], vec![0.; h as usize]),
+                real("v", &[h, 2], vec![1.; 2 * h as usize]),
+                real("c", &[2], vec![5., 7.]),
+                real("sqrt2", &[], vec![std::f32::consts::SQRT_2]),
+                real("one", &[], vec![1.]),
+                real("half", &[], vec![0.5]),
+            ],
+            nodes: vec![
+                node("Gemm", &["x", "w", "b"], &["a"]),
+                node("Div", &["a", "sqrt2"], &["d"]),
+                node("Erf", &["d"], &["e"]),
+                node("Add", &["e", "one"], &["f"]),
+                node("Mul", &["a", "f"], &["g"]),
+                node("Mul", &["g", "half"], &["hidden"]),
+                node("Gemm", &["hidden", "v", "c"], &["y"]),
+            ],
+        };
+        let mut slots = super::Slots {
+            values: vec![],
+            constants: vec![],
+        };
+        let mut program = slots.program(graph, Default::default())?;
+        super::math::group_projections(&mut program.steps, &slots);
+        if h == 0 {
+            assert_eq!(program.steps.len(), 3);
+            slots.values[program.inputs[0]] = super::Value::new(vec![2, 3], vec![1f32; 6]);
+            program.run(&mut slots.values, None)?;
+            let y = &slots.values[program.outputs[0]];
+            assert_eq!(y.floats()?, [5., 7., 5., 7.]);
+        } else {
+            assert_eq!(program.steps.len(), 1);
+        }
     }
     Ok(())
 }

@@ -293,16 +293,38 @@ fn mapped(n: &Node, x: &[&Value], scratch: &mut Scratch) -> Result<Value> {
     let op = match n.op.as_str() {
         "LayerNormalization" => {
             ensure!(
-                x.len() == 3
+                (2..=3).contains(&x.len())
                     && width > 0
-                    && axis(attr(n, "axis", -1), v.shape.len())? + 1 == v.shape.len()
-                    && x[1].floats()?.len() == width
-                    && x[2].floats()?.len() == width,
+                    && attr(n, "stash_type", 1) == 1
+                    && axis(attr(n, "axis", -1), v.shape.len())? + 1 == v.shape.len(),
                 "invalid normalization"
             );
-            Op::LayerNorm {
+            let norm = Op::LayerNorm {
                 width,
                 epsilon: float_attr(n, "epsilon", 1e-5),
+            };
+            // Only a trailing vector can be applied identically to every row.
+            if x.len() == 3
+                && x[1..].iter().all(|p| {
+                    p.shape.len() <= v.shape.len()
+                        && p.shape.last() == Some(&width)
+                        && p.len() == width
+                        && matches!(p.data, Data::F(_))
+                })
+            {
+                norm
+            } else {
+                ensure!(broadcast(x)? == v.shape, "invalid normalization parameters");
+                let mut out = scratch.buffer(a.len());
+                let (ones, zeros) = (vec![1.; width], vec![0.; width]);
+                crate::cpu::execute(&norm, |i| [a, &ones, &zeros][i], &mut out);
+                let mut dst = ndarray::ArrayViewMutD::from_shape(IxDyn(&v.shape), &mut out)?;
+                let scale = ArrayViewD::from_shape(IxDyn(&x[1].shape), x[1].floats()?)?;
+                dst *= &scale;
+                if let Some(b) = x.get(2).filter(|b| !matches!(b.data, Data::Missing)) {
+                    dst += &ArrayViewD::from_shape(IxDyn(&b.shape), b.floats()?)?;
+                }
+                return Ok(Value::new(v.shape.clone(), out));
             }
         }
         "Softmax" => {

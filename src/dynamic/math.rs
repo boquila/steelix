@@ -477,6 +477,9 @@ pub(super) fn group_projections(steps: &mut Vec<Step>, slots: &Slots) {
                     && s.inputs.len() == 3
                     && s.outputs.len() == 1
                     && s.inputs[1..].iter().all(|&id| slots.constants[id])
+                    // A zero-width product still produces its bias. Leave
+                    // empty weights to the ordinary Gemm implementation.
+                    && slots.values[s.inputs[1]].len() > 0
             })
             && gelu.inputs == a.outputs
             && gelu.outputs == [b.inputs[0]]

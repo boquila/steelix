@@ -19,9 +19,14 @@ pub(super) fn eval(node: &Node, x: &[&Value]) -> Result<Value> {
             };
             if raw.is_empty() {
                 if attr(node, "noop_with_empty_axes", 0) != 0 {
-                    return Ok((*v).clone());
+                    // Skip the reduction, but keep ReduceL2's square and root.
+                    if node.op != "ReduceL2" {
+                        return Ok((*v).clone());
+                    }
+                    Vec::new()
+                } else {
+                    (0..rank).collect()
                 }
-                (0..rank).collect()
             } else {
                 raw.iter()
                     .map(|&a| axis(a, rank))
@@ -283,6 +288,20 @@ mod tests {
         let min = eval(&op("ReduceMin", &[("keepdims", 0)]), &[&x])?;
         assert!(min.shape.is_empty());
         assert_eq!(min.floats()?, &[-2.]);
+        Ok(())
+    }
+    #[test]
+    fn empty_axes_skip_only_the_reduction() -> Result<()> {
+        let x = Value::new(vec![2], vec![-3f32, 4.]);
+        let axes = Value::new(vec![0], Vec::<i64>::new());
+        let attrs = [("noop_with_empty_axes", 1)];
+        for inputs in [&[&x][..], &[&x, &axes][..]] {
+            let l2 = eval(&op("ReduceL2", &attrs), inputs)?;
+            assert_eq!(l2.shape, [2]);
+            assert_eq!(l2.floats()?, &[3., 4.]);
+            let sum = eval(&op("ReduceSum", &attrs), inputs)?;
+            assert_eq!(sum.floats()?, x.floats()?);
+        }
         Ok(())
     }
     #[test]
