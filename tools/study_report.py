@@ -1,4 +1,4 @@
-"""Publish measured ONNX coverage and latency. Rendering needs only the JSON file."""
+"""Publish the BoquilaHub study from paired measurements or saved JSON."""
 
 import argparse
 import hashlib
@@ -8,10 +8,11 @@ import statistics
 from pathlib import Path
 
 import batch_scaling
+import point_cloud_report as profiles
 from latency_plot import bar_keys
 from matplotlib import pyplot as plt
 from matplotlib.patches import Rectangle
-from performance_report import backend_name, cpu_setup
+from performance_report import backend_name
 from benchmark_io import valid_timing
 from study import (
     BACKENDS,
@@ -26,6 +27,7 @@ from study import (
     REPEATS,
     RUNTIMES,
     THREADS,
+    hardware_name,
 )
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -305,6 +307,42 @@ def collect():
     return records
 
 
+def profile_rows(results, records):
+    """Use only the matched CPU and Vulkan trials in the common latency chart."""
+    first = next(iter(records.values()))
+    adapter = hardware_name(first["steelix-wgpu-1"]["device"])
+    rows = {}
+    for model, groups in results:
+        name, host = model["model"], model["host"]
+        if name in records or name in rows:
+            raise ValueError(f"Duplicate study model {name}")
+        if (
+            any(host.get(k) != v for k, v in first["host"].items())
+            or model["ort_build"] != first["ort_build"]
+            or host.get("ort_gpu", adapter) != adapter
+            or "steelix_gpu" in host and hardware_name(host["steelix_gpu"].removesuffix(" + CPU")) != adapter
+        ):
+            raise ValueError(f"Different benchmark host or ONNX Runtime for {name}")
+        pairs = {device: pair for device, _, pair in groups}
+        row = rows[name] = {"host": host, "profile": True}
+        for check in model["checks"]:
+            rt, dev = check["runtime"], check["backend"]
+            trials = sorted(
+                (
+                    t for t in model["trials"]
+                    if t["mode"] == "timing" and (t["runtime"], t["backend"]) == (rt, dev)
+                ),
+                key=lambda t: t["trial"],
+            )
+            metrics = pairs["CPU" if dev == "cpu" else "GPU"][rt]
+            run = row[f"{rt}-{dev}-1"] = dict(
+                check, trials=trials, repeats=model["methodology"]["repeats"], status=metrics["status"]
+            )
+            if "samples_per_second" not in metrics:
+                run["error"] = "missing timing"
+    return rows
+
+
 def latency(row):
     if not row or "error" in row:
         return None
@@ -321,13 +359,15 @@ def clear_lead(a, b):
         return False
     x, y = trial_times(a), trial_times(b)
     return (
-        len(x) == len(y) == REPEATS
+        len(x) == len(y) == a.get("repeats", REPEATS) == b.get("repeats", REPEATS)
         and 11 * statistics.median(x) <= 10 * statistics.median(y)
         and all(left < right for left, right in zip(x, y, strict=True))
     )
 
 
 def matches(item, runtime="steelix", *, backends=BACKENDS):
+    if item.get("profile"):
+        return all(item[f"{runtime}-{dev}-1"]["status"] == "matched" for dev in backends)
     signature = None
     for backend in backends:
         for b in BATCHES:
@@ -424,17 +464,13 @@ def win_count(records, backend, batch):
         if latency(a) is None or latency(b) is None:
             continue
         compared += 1
-        if clear_lead(a, b) and all(
-            output_status(name, row, rt) != "failed" for rt in RUNTIMES
+        if clear_lead(a, b) and output_status(name, row) != "failed" and (
+            low_score_only(name, row, "ort")
+            if name in PHOTO_MODELS
+            else matches(row, "ort", backends=(backend,))
         ):
             wins += 1
     return wins, compared
-
-
-def hardware_name(device):
-    # Only the final parenthesis is the API. Adapter names may include parentheses.
-    name, sep, api = device.rpartition(" (")
-    return name if sep and api.endswith(")") else device
 
 
 def adapter_id(runtime, device):
@@ -445,11 +481,12 @@ def adapter_id(runtime, device):
 
 
 def wgpu_api(row, batch):
-    return backend_name("steelix", "wgpu", row[f"steelix-wgpu-{batch}"]["device"])
+    device = row[f"steelix-wgpu-{batch}"].get("device")
+    return backend_name("steelix", "wgpu", device.removesuffix(" + CPU")) if device else None
 
 
 def hub_api(records, batches=BATCHES):
-    paths = {wgpu_api(row, b) for row in records.values() for b in batches}
+    paths = {wgpu_api(row, b) for row in records.values() for b in batches} - {None}
     if paths == {"WGPU (Vulkan HAL)", "WGPU (Vulkan)"}:
         return "WGPU (Vulkan)"
     (api,) = paths
@@ -462,7 +499,7 @@ def model_label(name):
 
 def chart(records, batch, path):
     api = hub_api(records, (batch,))
-    mixed = any(wgpu_api(row, batch) != api for row in records.values())
+    mixed = any(wgpu_api(row, batch) not in (api, None) for row in records.values())
     (graphics,) = {r.get("host", {}).get("ort_webgpu") for r in records.values()}
     ink = "#182734"
     muted = "#506478"
@@ -506,7 +543,7 @@ def chart(records, batch, path):
     baseline = f"WebGPU ({graphics})" if graphics else "WebGPU"
     keys = bar_keys(api, baseline, windows=False)
     panels = (("cpu", 27, keys["CPU"]), ("wgpu", 63, keys["GPU"]))
-    missing = False
+    missing = portable = False
     for backend, x, entries in panels:
         for y, (name, color) in zip((-2.9, -2.3), entries.values(), strict=True):
             ax.add_patch(Rectangle((x, y - 0.19), 1.8, 0.38, color=color, lw=0))
@@ -532,23 +569,24 @@ def chart(records, batch, path):
                 latency(record.get(f"{runtime}-{backend}-{batch}"))
                 for runtime in RUNTIMES
             )
-            hybrid = record.get(f"ort-{backend}-{batch}", {}).get(
-                "cpu_fallback_allowed", False
-            )
             for runtime, value, dy in zip(RUNTIMES, (s, o), (-0.19, 0.19), strict=True):
                 color = entries[runtime][1]
                 key = f"{runtime}-{backend}-{batch}"
-                suffix = " ‡" if runtime == "ort" and hybrid else ""
+                run = record[key]
+                hybrid = run.get("cpu_fallback_allowed") or run.get("device", "").endswith(" + CPU")
+                suffix = " ‡" if hybrid else ""
                 if (
                     mixed
+                    and not hybrid
                     and runtime == "steelix"
                     and backend == "wgpu"
                     and wgpu_api(record, batch) == api
                 ):
+                    portable = True
                     suffix += " §"
                 if record[key].get("execution_batch", batch) != batch:
                     suffix += " †"
-                if o is None:
+                if s is None or o is None:
                     label(
                         x,
                         y + dy,
@@ -563,9 +601,9 @@ def chart(records, batch, path):
                 label(
                     x + width + 0.6, y + dy, f"{value:,.2f}{suffix}", 8.3, align="left"
                 )
-            factor = "—" if o is None else f"{o / s:.2f}×"
+            factor = "—" if s is None or o is None else f"{o / s:.2f}×"
             if (
-                o
+                s and o
                 and s < o
                 and not clear_lead(
                     record[f"steelix-{backend}-{batch}"],
@@ -574,11 +612,12 @@ def chart(records, batch, path):
             ):
                 factor += " ~"
             label(x + 32, y, factor, weight="bold")
-    caption = "Raw mismatch   * Steelix   ° ORT.    ‡ CPU fallback allowed.    ~ Small or variable lead."
+    cpu = "work" if any(r.get("profile") for r in records.values()) else "fallback"
+    caption = f"Raw mismatch   * Steelix   ° ORT.    ‡ CPU {cpu} allowed.    ~ Small or variable lead."
     if missing:
         caption += "    — Unavailable."
-    if mixed:
-        caption += "    § Portable Vulkan, others use Vulkan HAL."
+    if portable:
+        caption += "    § Portable Vulkan."
     if batch > 1:
         caption += f"    † {batch} calls using one loaded session."
     label(0, len(records) + 0.45, caption, 8.5, muted, align="left")
@@ -611,11 +650,18 @@ def paired_snapshot(records, directory):
     return dict(revision=revision, binaries=binaries, hub_sha256=hashlib.sha256(encoded).hexdigest())
 
 
-def render(records, directory):
+def render(records, directory, profiles_file=None):
+    results, singles, profile_details = [], records, ""
+    if profiles_file or profiles.DATA.exists():
+        raw = json.loads((profiles_file or profiles.DATA).read_bytes())
+        results, rows = profiles.collect(raw)
+        singles = records | profile_rows(results, records)
+        profile_details = profiles.render(results, rows, directory)
+    batches = {b: singles if b == 1 else records for b in BATCHES}
     assets = directory / "assets"
     assets.mkdir(parents=True, exist_ok=True)
-    for batch in BATCHES:
-        chart(records, batch, assets / f"hub-batch-{batch}.png")
+    for batch, rows in batches.items():
+        chart(rows, batch, assets / f"hub-batch-{batch}.png")
     batch_scaling.hub_chart(
         records,
         BATCHES[1:],
@@ -628,19 +674,13 @@ def render(records, directory):
     vulkan = host.get("ort_webgpu") == "Vulkan"
     version = first["ort_build"].split("git-branch=")[-1].split(",")[0]
     adapter = hardware_name(first["steelix-wgpu-1"]["device"])
-    api = hub_api(records)
-    mixed = any(wgpu_api(row, b) != api for row in records.values() for b in BATCHES)
-    paths = (
-        " § marks portable WGPU (Vulkan). Other Steelix WGPU runs used Vulkan HAL replay."
-        if mixed
-        else ""
-    )
+    graphics = "Vulkan" if vulkan else "GPU"
     wins = sum(
-        win_count(records, device, batch)[0] for device in BACKENDS for batch in BATCHES
+        win_count(rows, device, b)[0] for b, rows in batches.items() for device in BACKENDS
     )
-    scheduled = len(records) * len(BACKENDS) * len(BATCHES)
-    passed = sum(matches(row) for row in records.values())
-    total = len(records)
+    scheduled = sum(map(len, batches.values())) * len(BACKENDS)
+    total = len(MANIFEST["models"])
+    coverage = "" if len(singles) == total else " Published results cover part of the catalog."
     different = [name for name, row in records.items() if not matches(row)]
 
     def titles(names):
@@ -652,34 +692,26 @@ def render(records, directory):
         if any(not low_score_only(n, records[n], rt) for rt in RUNTIMES)
     )
     ort_different = sorted(n for n, r in records.items() if not matches(r, "ort"))
-    caveat = ""
-    if different:
-        caveat = f"**Steelix raw outputs outside tolerance** · {titles(different)}."
-    if ort_different:
-        if set(ort_different) == set(different) and not photo_failures:
-            if all(
-                n in PHOTO_MODELS
-                and matches(records[n], "ort", backends=("cpu",))
-                and not matches(records[n], "ort", backends=("wgpu",))
-                and records[n]["photo_checks"]["ort"]["cpu"]["outputs"][0]["outside"] == 0
-                and all(records[n][f"ort-wgpu-{b}"].get("cpu_fallback_allowed") for b in BATCHES)
-                for n in ort_different
-            ):
-                provider = "WebGPU/Vulkan" if vulkan else "WebGPU"
-                caveat += (
-                    " ONNX Runtime CPU matched the reference."
-                    f" ONNX Runtime {provider} also exceeded tolerance with CPU fallback allowed."
-                )
-            else:
-                caveat += " ONNX Runtime also differed on those models."
-        else:
-            caveat += (
-                f" **ORT raw mismatch or missing outputs** · {titles(ort_different)}."
-            )
+    caveats = []
+    if different and set(ort_different) == set(different) and not photo_failures and all(
+        n in PHOTO_MODELS
+        and matches(records[n], "ort", backends=("cpu",))
+        and records[n]["photo_checks"]["ort"]["cpu"]["outputs"][0]["outside"] == 0
+        for n in ort_different
+    ):
+        caveats.append(f"Steelix and ONNX Runtime WebGPU ({graphics}) exceeded tolerance on {titles(different)}.")
+    else:
+        if different:
+            caveats.append(f"Steelix differed on {titles(different)}.")
+        if ort_different:
+            caveats.append(f"ONNX Runtime differences or missing outputs on {titles(ort_different)}.")
     if photo_failures:
-        caveat += f" **Photo or low-score checks failed** · {titles(photo_failures)}."
+        caveats.append(f"Failed detector checks on {titles(photo_failures)}.")
     elif set(different) == PHOTO_MODELS:
-        caveat += " Only boxes below 0.001 differed on these detectors. Both runtimes on both backends matched all detections scoring at least 0.001 on four photos. Changing ONNX Runtime CPU graph optimizations also moved low-scoring boxes."
+        caveats.append(
+            "Both runtimes matched all detections scoring ≥0.001 across four photos on both backends. "
+            "ONNX Runtime CPU optimizations also shifted lower scores."
+        )
     rejected = sorted(
         {
             n
@@ -695,23 +727,17 @@ def render(records, directory):
         for dev in BACKENDS
         for b in BATCHES[1:]
     )
-    batching = (
-        "Steelix processed all larger batches jointly."
-        if joint
-        else "† marks one call per sample."
-    )
+    batching = "Steelix ran whole batches." if joint else "† marks one call per input."
     fixed = sum(not r["native"] for r in records.values())
     if fixed:
-        batching += (
-            f" ONNX Runtime used one call per sample for {fixed} fixed-size exports."
-        )
+        batching += f" ONNX Runtime ran {fixed} fixed-size exports sequentially."
     if rejected:
-        batching += f" It also retried {titles(rejected)} one sample at a time after a batch error."
+        batching += f" It retried {titles(rejected)} sequentially after a batch error."
     details = "\n\n".join(
         f"""<details>
-<summary>Batch {b} · Time and speedup</summary>
+<summary>Batch {b}</summary>
 
-![Median latency and speedup per batch of {b} inputs](assets/hub-batch-{b}.png)
+![Time and speedup at batch {b}](assets/hub-batch-{b}.png)
 
 </details>"""
         for b in BATCHES[1:]
@@ -722,83 +748,58 @@ def render(records, directory):
         for case in batch_scaling.hub_scaling(records, b)
         for pair in (case.cpu, case.wgpu)
     ]
-    scaling = ""
     if gains:
         leads = sum(a > b for a, b in gains if a is not None and b is not None)
-        scaling = f"Steelix gained more from batching in {leads}/{len(gains)} comparisons on variable-batch models. "
-    dawn = " --dawn-vulkan target/ultralytics/dawn/build/webgpu_dawn.dll" if vulkan else ""
+        batching += f" Steelix gained more from batching in {leads}/{len(gains)} comparisons."
     snapshot = paired_snapshot(records, directory)
     source = ""
     if snapshot:
         rev = snapshot["revision"]
-        source = f"[Steelix `{rev[:7]}`](https://github.com/boquila/steelix/commit/{rev}) · "
-    summary = f"""# BoquilaHub · Switching ONNX runtimes
+        source = f" · [Steelix `{rev[:7]}`](https://github.com/boquila/steelix/commit/{rev})"
+    exceptions = "\n".join(filter(None, [" ".join(caveats), profiles.notes(results)]))
+    summary = f"""# BoquilaHub · {total} ONNX models
 
-The study covers {total + len(MANIFEST["point_clouds"]["models"])} ONNX models. The charts below show the last published measurements while the new runs finish.
+**Steelix won {wins}/{scheduled} median latency comparisons** on CPU and {graphics} (Steelix WGPU vs ONNX Runtime WebGPU).{coverage} Wins require ≥1.10× speedup, a lead every trial and passing output checks.
 
-**Steelix won {wins}/{scheduled} median latency comparisons.** A win requires at least 1.10× ONNX Runtime’s median speed, a lead in all five trials and passing output checks.
+{exceptions}
 
-{caveat}
-
-**[Batching](#batching)** · {scaling}{batching}
-
-{source}[Model source](https://boquila.org/hub) · [Study inputs](../tools/study.json) · [Raw timings and errors](hub-results.json) · [Detailed benchmarks](performance-comparison.md) · [Ultralytics](ultralytics.md)
-
-![Median latency and speedup for one sample on Steelix and ONNX Runtime](assets/hub-batch-1.png)
-
+![Time and speedup per input](assets/hub-batch-1.png)
+{profile_details}
 ## Batching
 
-Gains compare each runtime with its own single-input speed. † marks one call per sample. ‡ means ONNX Runtime allowed CPU fallback with WebGPU at either batch size.
+{batching} Gains compare each runtime’s throughput with batch 1. One scan counts as one input.
 
-![Throughput gain at batches 2, 4 and 8 on models with a variable batch size](assets/hub-batching.png)
+![Throughput gains on variable batches](assets/hub-batching.png)
 
 {details}
 
 <details>
-<summary>How to read the results</summary>
+<summary>Method and reproduction</summary>
 
-| Measure | Method |
+| Setting | Value |
 | --- | --- |
-| Throughput gain | Inputs per second at batch 2, 4 or 8 divided by the same runtime’s rate at batch 1. Rates use the median across trials. Only variable-batch exports appear. |
-| Speedup | ONNX Runtime (ORT) median time divided by Steelix median time. Above 1× favors Steelix. |
-| Timing | Five pairs of fresh processes, alternating runtime order. Each uses two warm-ups and five timed batches. Bars show the median of trial medians. Comparisons use unrounded times. |
-| Clear leads | Both runtimes must pass output checks, allowing verified low-score changes. A ~ marks a smaller or inconsistent lead. |
-| Hardware | {host["cpu"]} · {host["threads"]} CPU inference threads · {host["platform"]} · {adapter} |
-| CPU setup | {cpu_setup(host)} |
-| Devices | Steelix {api} and ORT {version} WebGPU ({"Vulkan" if vulkan else "graphics API unreported"}) with CPU fallback disabled first. ‡ marks a retry with CPU fallback allowed. A dash means no comparable timing.{paths} |
-| Inputs | Both runtimes used the same ONNX graph and seeded random FP32 inputs. HerdNet uses 512 × 512 pixels. AudioBirds uses 469 time steps. |
-| Reference | Each sample separately in Python ONNX Runtime {host["reference"]} CPU. Check names, shapes and every float against `0.0001 + 0.0001 × abs(reference)`. Integer labels and boolean masks must match exactly. |
-| Batches | The joint count requires Steelix to process the whole batch together on both backends. Fixed batch-1 exports use one ORT call per sample. If a dynamic batch hits a known shape error, the JSON retains it under `native_error` and reports separate calls. |
-| Scope | Preloaded input through host-readable outputs. Excludes model load and preprocessing. When ORT runs one sample at a time, it releases each result before the next call. We assemble those results for validation outside the timer. |
+| Hardware | {host["cpu"]} · {host["threads"]} inference threads · {adapter} · {host["platform"]} |
+| [Batch timings](hub-results.json) | ONNX Runtime {version}{source} · {REPEATS} trials × 5 calls after 2 warm-ups. Preloaded inputs to readable outputs. |
+| Speedup | ONNX Runtime ÷ Steelix time, median of trial medians |
+| Checks | Steelix on both backends, ONNX Runtime on the tested backend. Exact names, shapes, integers and masks. Float tolerance `0.0001 × (1 + abs(reference))`. |
+| Reference | ONNX Runtime CPU per input (Python {host["reference"]} for batches).{" The species sample also appeared in training." if results else ""} |
+| ‡ | Steelix used CPU alongside WGPU or ONNX Runtime allowed CPU fallback. |
+
+[Inputs](../tools/study.json) · [Reproduce](../tools/ultralytics/README.md#boquilahub) · Redraw with `python tools/study_report.py --render`.
 
 </details>
-
-## Reproduce
-
-Install the [benchmark dependencies](performance-comparison.md#reproduce). Stage the [pinned graphs](../tools/study.json) once. The sweep tests both backends at all four batch sizes, then checks the two detectors on four photos.
-
-```sh
-python tools/study.py
-cargo build --release --locked --bins --manifest-path tools/benchmark/Cargo.toml --target-dir target/benchmark
-{"python tools/ultralytics/dawn.py" + chr(10) if vulkan else ""}python tools/benchmark_models.py study{dawn}
-```
-
-| Task | Command or option |
-| --- | --- |
-| Compare your own graphs | `python tools/benchmark_models.py pair cpu --models DIRECTORY --batch 1` |
-| One model | Add `--only dinov3-vits16` |
-| Detector photos | Included in the study. Add `--photos DIRECTORY` to `pair cpu` or `pair wgpu` to check your own photos. |
-| Publish | `python tools/study_report.py` |
-| Redraw saved results | `python tools/study_report.py --render` |
-
-Execution failures and raw mismatches return a nonzero exit code after the sweep.
 """
     (directory / "hub.md").write_text(summary, encoding="utf-8")
+    if profiles_file:
+        (directory / profiles.DATA.name).write_text(
+            json.dumps(raw, indent=2, allow_nan=False) + "\n", encoding="utf-8"
+        )
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--render", action="store_true")
+    parser.add_argument("--profiles", type=Path, help="Publish a complete measurement file")
     args = parser.parse_args()
     if args.render:
         records = json.loads(DATA.read_bytes())
@@ -806,4 +807,4 @@ if __name__ == "__main__":
     else:
         records = collect()
         DATA.write_text(json.dumps(records, indent=2) + "\n", encoding="utf-8")
-    render(records, DOCS)
+    render(records, DOCS, args.profiles)

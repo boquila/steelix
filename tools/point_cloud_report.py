@@ -1,4 +1,4 @@
-"""Publish the BoquilaHub point cloud comparison without running inference."""
+"""Render BoquilaHub performance profiles from recorded measurements."""
 
 import csv
 import math
@@ -9,18 +9,16 @@ import performance_gate
 import performance_report as report
 import webgpu_trace
 from benchmark_io import write_csv
-from study import BACKENDS, MANIFEST, ROOT, RUNTIMES, THREADS
-from study_report import hardware_name
+from study import BACKENDS, MANIFEST, PROFILE_MODELS, ROOT, RUNTIMES, THREADS, hardware_name
 
 STEM = "hub-profiles"
 DOCS = ROOT / "docs"
 DATA = DOCS / f"{STEM}.json"
 
 
-def check_inputs(data, manifest):
+def check_inputs(data, graph):
     name = data["model"]
-    graph = manifest["models"][name]
-    sample = manifest["samples"][graph["sample"]]
+    sample = MANIFEST["samples"][graph["sample"]]
     inputs = data["inputs"]
     if (
         set(inputs) != {"1"}
@@ -141,17 +139,15 @@ def measurements(data, route, check, trials, rows):
     return result
 
 
-def collect(raw, manifest=None):
-    if manifest is None:
-        manifest = MANIFEST["point_clouds"]
-    models = raw["models"]
+def collect(raw, models=PROFILE_MODELS):
+    records = raw["models"]
     if (
         raw["schema"] != "steelix-point-clouds-v1"
-        or not models
-        or sorted(m["model"] for m in models) != sorted(manifest["models"])
+        or not records
+        or sorted(m["model"] for m in records) != sorted(models)
     ):
         raise ValueError("Expected one result per standalone point cloud model")
-    first = models[0]
+    first = records[0]
     method = first["methodology"]
     if first["host"].get("platform", "").startswith("Windows") and not method.get("windows_control"):
         raise ValueError("Publishing Windows results requires --windows-control for Direct3D 12")
@@ -169,10 +165,10 @@ def collect(raw, manifest=None):
     results, rows = [], []
     devices = {
         hardware_name(m["host"]["steelix_gpu"].removesuffix(" + CPU"))
-        for m in models
+        for m in records
         if m["host"].get("steelix_gpu")
     }
-    devices.update(m["host"]["ort_gpu"] for m in models if m["host"].get("ort_gpu"))
+    devices.update(m["host"]["ort_gpu"] for m in records if m["host"].get("ort_gpu"))
     if len(devices) > 1:
         raise ValueError("Different point cloud adapters")
 
@@ -180,7 +176,7 @@ def collect(raw, manifest=None):
         return {k: v for k, v in data["host"].items() if k not in ("steelix_gpu", "ort_gpu")}
 
     required = {f"{rt}-{mode}" for rt in RUNTIMES for mode in ("timing", "allocations")}
-    for data in models:
+    for data in records:
         if (
             any(data[k] != first[k] for k in ("revision", "binaries", "ort_build", "methodology"))
             or platform(data) != platform(first)
@@ -191,7 +187,7 @@ def collect(raw, manifest=None):
             or ("windows_webgpu" in data) != method["windows_control"]
         ):
             raise ValueError("Mixed or unsupported point cloud builds, hosts or settings")
-        outputs = check_inputs(data, manifest)
+        outputs = check_inputs(data, models[data["model"]])
         checks = {(c["backend"], c["runtime"]): c for c in data["checks"]}
         if (
             len(checks) != len(data["checks"])
@@ -298,12 +294,12 @@ def plots(results, assets):
     draw(
         "speed",
         [
-            ("samples_per_second", "Clouds/s ↑", ",.2f"),
+            ("samples_per_second", "Inputs/s ↑", ",.2f"),
             ("load_ms", "Load · ms ↓", ",.2f"),
             ("load_first_ms", "First · ms ↓", ",.2f"),
             ("median_ms", "Warm · ms ↓", ",.2f"),
         ],
-        "One point cloud per call   ·   Higher rate and lower time are better",
+        "One input per call   ·   Higher rate and lower time are better",
         "First includes loading. Warm is the median after warm-up. Each column has its own scale. A dash means unavailable.",
     )
     draw(
@@ -314,7 +310,7 @@ def plots(results, assets):
             ("p95_ms", "p95", ",.2f"),
             ("p99_ms", "p99", ",.2f"),
         ],
-        "Time per cloud after warm-up   ·   Milliseconds ↓   Lower is better",
+        "Time per input after warm-up   ·   Milliseconds ↓   Lower is better",
         "Each column shows the median across trials. p95 and p99 describe slower calls. A dash means unavailable.",
     )
     draw(
@@ -342,7 +338,7 @@ def plots(results, assets):
             ("rust_deallocations_per_call", "Frees", ",.2f"),
             ("rust_bytes_allocated_per_call", "Bytes allocated", ",.2f"),
         ],
-        "Rust heap activity per cloud ↓   Lower is better",
+        "Rust heap activity per input ↓   Lower is better",
         "Only the Rust wrapper is counted for ONNX Runtime. Native code and driver allocations are excluded.",
     )
     if any(
@@ -358,7 +354,7 @@ def plots(results, assets):
                 ("asan_frees_per_call", "Frees", ",.2f"),
                 ("asan_requested_bytes_per_call", "Bytes requested", ",.2f"),
             ],
-            "Windows heap activity per cloud ↓   Lower is better",
+            "Windows heap activity per input ↓   Lower is better",
             "AddressSanitizer counts Rust and native requests. These overlap with the Rust allocation counts.",
         )
 
@@ -374,11 +370,15 @@ def notes(results):
                     exceptions.setdefault(key, []).append(model["model"])
             if not all("samples_per_second" in row for row in pair.values()):
                 continue
+            route = max(
+                (r for r in pair if r != "steelix"), key=lambda r: pair[r]["samples_per_second"]
+            )
+            best = pair[route]
             status = performance_gate.outcome(
-                pair["steelix"]["samples_per_second"], report.latency_plot.best_ort_rate(pair), higher=True
+                pair["steelix"]["samples_per_second"], best["samples_per_second"], higher=True
             )
             if status != "steelix":
-                key = (device, "rate tied" if status == "tie" else "ONNX Runtime faster")
+                key = (backend_label(route, device, best), "tied" if status == "tie" else "faster")
                 exceptions.setdefault(key, []).append(model["model"])
     grouped = {}
     for (backend, issue), names in exceptions.items():
@@ -397,53 +397,52 @@ def notes(results):
     if tradeoffs:
         detail = " and ".join([", ".join(tradeoffs[:-1]), tradeoffs[-1]]) if len(tradeoffs) > 1 else tradeoffs[0]
         lines.append(f"Steelix used more {detail} in some [memory comparisons](#memory-and-allocations).")
-    return "\n\n".join(lines)
+    return "\n".join(f"- {line}" for line in lines)
 
 
 def summary(results):
     first = results[0][0]
     method = first["methodology"]
     build = (first["revision"] or first["binaries"]["steelix-timing"])[:12]
-    version = first["ort_build"].split("git-branch=")[-1].split(",")[0]
     heap = (
-        "![Windows heap counts per call](assets/hub-profiles-heap.png)"
+        "![Windows heap counts](assets/hub-profiles-heap.png)"
         if any("asan_requests_per_call" in row["alloc"]
                for _, groups in results for _, _, pair in groups for row in pair.values())
-        else "Windows heap counts were unavailable."
+        else "Windows heap counts unavailable."
     )
-    tails = " With fewer than 20 calls, both show the slowest call in each trial." if method["runs"] < 20 else ""
-    return f"""## Startup and warm performance
+    tails = (
+        "p95 and p99 both measure each trial’s slowest call."
+        if method["runs"] < 20
+        else "p95 and p99 show when 95% and 99% of calls finished."
+    )
+    return f"""## Startup and latency
 
-[Raw profiles](hub-profiles.json) · [Measurements](hub-profiles.csv) · [Losses, ties and missing values](hub-profiles-audit.csv)
+![Throughput, load, first and warm times](assets/hub-profiles-speed.png)
 
-The first result includes loading. Warm time is the median after warm-up. The plots below include all available startup and memory measurements.
+{tails}
 
-![Throughput, load, first and warm result](assets/hub-profiles-speed.png)
-
-The p95 and p99 columns show when 95% and 99% of calls finished.{tails}
-
-![Mean, median, p95 and p99 time after warm-up](assets/hub-profiles-latency.png)
-
-<details>
-<summary>Output checks and measurement settings</summary>
-
-![Output differences from ONNX Runtime CPU](assets/hub-profiles-errors.png)
-
-Steelix `{build}` and ONNX Runtime {version} took turns going first in {method["repeats"]} trials of {method["runs"]} calls after {method["warmup"]} warm-ups. Each bar shows the median across trials. Graphics profiles include CPU work. When both WebGPU paths are available, the faster ONNX Runtime median sets the throughput target.
-
-Each 3D scan is one input. Splitting its points would change the result. The species sample also appeared in training. The checks measure agreement with ONNX Runtime CPU on the same input. They do not measure prediction quality.
-
-</details>
+![Warm latency](assets/hub-profiles-latency.png)
 
 ## Memory and allocations
 
-Separate passes recorded peak memory and allocation counts over {method["samples"]} calls each. A runtime can request the same memory many times. Rust and Windows heap counts overlap. ONNX Runtime pool requests in the CSV can reuse storage.
+Separate {method["samples"]}-call passes. Rust and Windows heap counts overlap. Pool requests can reuse storage.
 
-![Peak system and graphics memory](assets/hub-profiles-memory.png)
+![Peak RAM and graphics memory](assets/hub-profiles-memory.png)
 
-![Rust allocations per call](assets/hub-profiles-allocations.png)
+![Rust allocations](assets/hub-profiles-allocations.png)
 
-{heap}"""
+{heap}
+
+<details>
+<summary>Output checks and profiles</summary>
+
+![Differences from ONNX Runtime CPU](assets/hub-profiles-errors.png)
+
+[Trials](hub-profiles.json) · [Measurements](hub-profiles.csv) · [Losses, ties and gaps](hub-profiles-audit.csv)
+
+Steelix `{build}` · {method["repeats"]} trials × {method["runs"]} calls after {method["warmup"]} warm-ups, rotating order. GPU throughput compares against the fastest WebGPU median.
+
+</details>"""
 
 
 def render(results, rows, directory):

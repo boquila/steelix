@@ -7,14 +7,13 @@ from unittest.mock import patch
 
 import point_cloud_report as report
 import point_clouds
-from study import MANIFEST
+from study import MANIFEST, PROFILE_MODELS
 
 
 def fixture():
-    study = MANIFEST["point_clouds"]
     model = "instance"
-    graph = study["models"][model]
-    sample = study["samples"][graph["sample"]]
+    graph = PROFILE_MODELS[model]
+    sample = MANIFEST["samples"][graph["sample"]]
     inputs = {
         "model_sha256": graph["sha256"],
         "input_sha256": sample["input_sha256"],
@@ -101,16 +100,16 @@ def fixture():
         windows[key] = [
             dict(deepcopy(t), webgpu_api="d3d12") for t in data[key] if t.get("webgpu_api") == "vulkan"
         ]
-    return ({"schema": "steelix-point-clouds-v1", "models": [data]}, dict(study, models={model: graph}))
+    return ({"schema": "steelix-point-clouds-v1", "models": [data]}, {model: graph})
 
 
 class PointCloudReportTests(unittest.TestCase):
     def setUp(self):
-        self.raw, self.study = fixture()
+        self.raw, self.models = fixture()
         self.model = self.raw["models"][0]
 
     def read(self):
-        return report.collect(self.raw, self.study)[0]
+        return report.collect(self.raw, self.models)[0]
 
     def test_graph_shape_and_input_are_bound_to_the_manifest(self):
         for key in ("model_sha256", "input_sha256", "shape", "samples"):
@@ -126,7 +125,7 @@ class PointCloudReportTests(unittest.TestCase):
         for trial in win["trials"]:
             trial["elapsed_ns"] //= 4
             trial["latency_ns"] = [t // 4 for t in trial["latency_ns"]]
-        self.assertIn("GPU ONNX Runtime faster", report.notes(self.read()))
+        self.assertIn("ONNX Runtime WebGPU/D3D12 + CPU faster", report.notes(self.read()))
         win["checks"][0]["outputs"][1]["outside_tolerance"] = 1
         results = self.read()
         findings = list(report.audit(results))

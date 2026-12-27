@@ -16,6 +16,7 @@ import benchmark_models as hub
 import benchmark_performance as suite
 from benchmark_io import read_outputs
 from performance_gate import valid_outputs, validate_inputs
+import point_clouds
 import study
 
 # The installed Ultralytics package and this project's study share a name.
@@ -106,11 +107,13 @@ def prepare(source, name, batches, cache, assets):
         # Keep the existing CPU answers separate from the per-model linked graphs.
         return cases, cached_references(cache.parent, name, cases, run)
 
-    joint = source == "ultralytics"
-    if joint:
+    joint = source == "ultralytics" or name in study.PROFILE_MODELS
+    if source == "ultralytics":
         from tools.ultralytics.cases import prepare as images
 
         cases = {b: images(assets, cache, name, b) for b in batches}
+    elif name in study.PROFILE_MODELS:
+        cases = {1: point_clouds.prepare(assets, name, cache / "1")}
     else:
         cases = stage_hub(name, batches, cache)
 
@@ -131,6 +134,9 @@ def check(source, name, batch, cache, case, expected):
     if source == "ultralytics":
         rows = accuracy.compare(case["task"], dict(read_outputs(folder)), dict(expected))
         return not any(r["outside"] or accuracy.decision_changes(r) for r in rows), rows
+    if name in study.PROFILE_MODELS:
+        rows = point_clouds.compare(folder, dict(expected))
+        return not any(r["outside_tolerance"] or r.get("changed_labels") for r in rows), rows
     rows = hub.compare(folder, [(k, v, None) for k, v in expected])
     return not hub.failed({"outputs": rows}), rows
 
@@ -144,17 +150,20 @@ def main(argv=None):
     parser.add_argument("--backend", choices=study.BACKENDS, help="default: both")
     sources = {
         "suite": (suite.MODELS, suite.BATCHES),
-        "hub": (study.MODELS, study.BATCHES),
+        "hub": (study.MANIFEST["models"], study.BATCHES),
         "ultralytics": (catalog.MODELS, catalog.BATCHES),
     }
     parser.add_argument("--study", choices=sources, help="default: first matching study")
-    parser.add_argument("--dir", type=Path, help="select Ultralytics and use this asset directory")
+    parser.add_argument("--dir", type=Path, help="Ultralytics assets or Hub ONNX files and samples")
     args = parser.parse_args(argv)
-    if args.dir is not None:
-        if args.study and args.study != "ultralytics":
-            parser.error("--dir is only for the Ultralytics study")
-        args.study = "ultralytics"
     name, batches = args.model, tuple(dict.fromkeys(args.batches or [1]))
+    profile = name in study.PROFILE_MODELS and args.study in (None, "hub")
+    if profile and batches != (1,):
+        parser.error("A whole scan is one input. Use batch 1.")
+    if args.dir is not None and not profile:
+        if args.study and args.study != "ultralytics":
+            parser.error("--dir requires Ultralytics or a Hub model with a prepared sample")
+        args.study = "ultralytics"
     matches = [s for s, (models, sizes) in sources.items() if name in models and set(batches) <= set(sizes)]
     if not matches or (args.study and args.study not in matches):
         parser.error(f"unknown model or unsupported batch for the selected study: {name} {batches}")
@@ -162,14 +171,14 @@ def main(argv=None):
     # Older tools staged writable copies directly under the study directory.
     # Isolate links from those writes, even when switching branches.
     cache = CACHE / source if source == "ultralytics" else CACHE / source / name
-    label = "hub · seeded random inputs" if source == "hub" else source
+    label = "hub · seeded random inputs" if source == "hub" and not profile else source
     print(f"Quick check · {label} · {name} · {RUNS} calls per batch size · incremental build", flush=True)
     # Overlap Cargo and native library loading with input preparation.
     # Join both workers before timing even when using a cached CPU answer.
     with ThreadPoolExecutor(max_workers=2) as pool:
         compiled = pool.submit(build)
         provider = pool.submit(import_module, "onnxruntime")
-        assets = (args.dir or catalog.CACHE).resolve()
+        assets = (args.dir or (study.DIRECTORY / "models" if profile else catalog.CACHE)).resolve()
         cases, answers = prepare(source, name, batches, cache, assets)
         provider.result()
         binary = compiled.result()

@@ -12,18 +12,16 @@ import benchmark_performance as native
 import numpy as np
 import webgpu_trace
 from benchmark_io import checked_outputs, read_outputs
-from study import MANIFEST, ROOT, THREADS, digest, host_identity
+from study import DIRECTORY, MANIFEST, PROFILE_MODELS, ROOT, THREADS, digest, host_identity
 
 CLOUDS = ROOT / "target/clouds"
-STUDY = MANIFEST["point_clouds"]
-MODELS = STUDY["models"]
 SCHEMA = "steelix-point-clouds-v1"
 
 
-def prepare(source, name):
-    spec = MODELS[name]
-    sample = STUDY["samples"][spec["sample"]]
-    graph, path = source / f"{name}.onnx", source / sample["file"]
+def prepare(source, name, folder=None):
+    spec = PROFILE_MODELS[name]
+    sample = MANIFEST["samples"][spec["sample"]]
+    graph, path = source / spec["source"], source / sample["file"]
     if digest(path) != sample["sha256"]:
         raise ValueError(f"{path.name} differs from study.json")
     if "array" in sample:
@@ -37,7 +35,7 @@ def prepare(source, name):
         or not np.isfinite(xyz).all()
     ):
         raise ValueError(f"Unexpected XYZ input in {path.name}")
-    folder = CLOUDS / name
+    folder = folder or CLOUDS / name
     folder.mkdir(exist_ok=True, parents=True)
     native.link_or_copy(graph, folder / "model.onnx")
     xyz.tofile(folder / "input.bin")
@@ -154,7 +152,7 @@ def run_route(data, row, runners, mode, count, warmup, reference):
         if backend == "cpu" and runtime == "ort":
             reference = dict(read_outputs(folder))
             shapes = {k: list(v.shape) for k, v in reference.items()}
-            if shapes != MODELS[name]["outputs"]:
+            if shapes != PROFILE_MODELS[name]["outputs"]:
                 raise ValueError("Unexpected ONNX Runtime CPU outputs")
         row["outputs"] = compare(folder, reference)
         print(
@@ -251,9 +249,9 @@ def complete(data):
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument(
-        "--source", type=Path, required=True, help="Directory with the ONNX graphs and prepared samples"
+        "--source", type=Path, default=DIRECTORY / "models", help="ONNX graphs and samples"
     )
-    p.add_argument("--models", nargs="+", choices=MODELS, default=list(MODELS))
+    p.add_argument("--models", nargs="+", choices=PROFILE_MODELS, default=list(PROFILE_MODELS))
     p.add_argument(
         "--prepare", action="store_true", help="Only stage graphs and inputs"
     )
