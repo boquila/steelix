@@ -38,6 +38,10 @@ impl Initializer {
         &self.tensor.name
     }
 
+    pub(crate) fn name_mut(&mut self) -> &mut String {
+        &mut self.tensor.name
+    }
+
     pub fn into_tensor(mut self) -> Tensor {
         if !self.raw_floats.is_empty() {
             if self.tensor.dtype == 1 {

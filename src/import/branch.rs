@@ -31,12 +31,56 @@ impl PathChoice {
     }
 }
 
+// Both lowering paths use one symbol table. Rename colliding definitions,
+// propagating captures down the graph but never to siblings.
+fn scope(g: &mut Graph, used: &mut HashSet<String>, mut names: HashMap<String, String>) {
+    for name in g
+        .initializers
+        .iter_mut()
+        .map(Initializer::name_mut)
+        .chain(g.nodes.iter_mut().flat_map(|n| &mut n.output))
+        .filter(|s| !s.is_empty())
+    {
+        if !used.insert(name.clone()) {
+            let fresh = (used.len()..)
+                .map(|i| format!("@{i}"))
+                .find(|s| used.insert(s.clone()))
+                .unwrap();
+            let old = std::mem::replace(name, fresh);
+            names.insert(old, name.clone());
+        }
+    }
+    // Older exports may also list initializers as inputs.
+    used.extend(g.inputs.iter().map(|v| v.name.clone()));
+    if !names.is_empty() {
+        for name in g
+            .nodes
+            .iter_mut()
+            .flat_map(|n| &mut n.input)
+            .chain(g.outputs.iter_mut().map(|o| &mut o.name))
+        {
+            if let Some(local) = names.get(name) {
+                name.clone_from(local);
+            }
+        }
+    }
+    for nested in g
+        .nodes
+        .iter_mut()
+        .flat_map(|n| &mut n.attrs)
+        .filter_map(|a| a.g.as_mut())
+    {
+        scope(nested, used, names.clone());
+    }
+}
+
 // A branch selected directly by a Boolean feed can be spliced in before
 // counting uses. The ordinary importer can then fold, fuse and pack it.
 pub(super) fn inline(g: &mut Graph, taken: bool) -> Result<Option<String>> {
     let Some(pos) = g.nodes.iter().position(|n| n.op == "If") else {
         return Ok(None);
     };
+    scope(g, &mut HashSet::new(), HashMap::new());
     let n = &g.nodes[pos];
     let flag = n.arg(0)?;
     if !g.inputs.iter().any(|i| {

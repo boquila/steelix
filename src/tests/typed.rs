@@ -106,6 +106,56 @@ fn typed_outputs(backend: impl Backend + 'static, execution_batch: usize) -> cra
 }
 
 #[test]
+fn if_locals_do_not_change_division_in_another_scope() -> crate::Result<()> {
+    let choose = |name: &str, nodes: Vec<Node>, initializers: Vec<Initializer>| {
+        let mut branch = node("If", &["flag"], &[name]);
+        for key in ["then_branch", "else_branch"] {
+            branch.attrs.push(Attr {
+                name: key.into(),
+                g: Some(Graph {
+                    nodes: nodes.clone(),
+                    initializers: initializers.clone(),
+                    outputs: vec![Value {
+                        name: "out".into(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            });
+        }
+        branch
+    };
+    for sibling in [false, true] {
+        let mut nodes = vec![choose(
+            "denom",
+            vec![node("Cast", &["v"], &["out"]).with_int("to", 1)],
+            vec![integers("v", &[2]).into()],
+        )];
+        // The parent or a second branch can reuse the integer's local name.
+        let division = vec![
+            node("Identity", &["@5"], &["v"]),
+            node("Div", &["v", "denom"], &["out"]),
+        ];
+        if sibling {
+            nodes.push(choose("out", division, vec![]));
+        } else {
+            nodes.extend(division);
+        }
+        let bytes = feeds::graph(&[("@5", 1, &[1]), ("flag", 9, &[])], nodes);
+        let mut session = Session::from_memory(&bytes)?;
+        for flag in [true, false] {
+            let result = session.run(inputs![
+                TensorRef::from_slice([1], &[3.])?,
+                TensorRef::from_bool_slice([], &[flag])?
+            ])?;
+            assert_eq!(result[0].as_slice(), [1.5]);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn cpu_preserves_output_types() -> crate::Result<()> {
     typed_outputs(Cpu::default(), 2)
 }
