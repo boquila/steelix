@@ -228,6 +228,18 @@ pub(super) struct Read {
     range: Range<usize>,
 }
 
+impl Read {
+    // The usual slot bounds check also routes borrowed inputs.
+    #[inline(never)]
+    fn feed<'a>(&self, input: &'a [f32], views: &[(usize, &'a [f32])]) -> &'a [f32] {
+        assert_eq!(self.index, Some(FEED));
+        match views.binary_search_by_key(&self.range.start, |v| v.0) {
+            Ok(i) => &views[i].1[..self.range.len()],
+            Err(_) => &input[self.range.clone()],
+        }
+    }
+}
+
 pub(super) struct Command {
     pub(super) op: Op,
     pub(super) src: Vec<Read>,
@@ -250,23 +262,22 @@ impl Command {
         let (left, tail) = owner.split_at_mut(self.dst.range.start);
         let (dst, right) = tail.split_at_mut(self.len);
         let sides = [(&*before, &*left), (&*after, &*right)];
-        let src = move |i: usize| -> &'a [f32] {
-            let read = &self.src[i];
-            let (others, part) = sides[usize::from(read.right)];
-            let data = match read.index {
-                Some(FEED) => {
-                    let range = &read.range;
-                    if let Ok(i) = views.binary_search_by_key(&range.start, |v| v.0) {
-                        return &views[i].1[..range.len()];
-                    }
-                    input
-                }
-                Some(j) => &others[j][..],
-                None => part,
-            };
-            &data[read.range.clone()]
-        };
-        (dst, src)
+        (
+            dst,
+            #[inline(always)]
+            move |i: usize| -> &'a [f32] {
+                let read = &self.src[i];
+                let (others, part) = sides[usize::from(read.right)];
+                let data = match read.index {
+                    Some(j) => match others.get(j) {
+                        Some(slot) => slot.as_slice(),
+                        None => return read.feed(input, views),
+                    },
+                    None => part,
+                };
+                &data[read.range.clone()]
+            },
+        )
     }
 }
 

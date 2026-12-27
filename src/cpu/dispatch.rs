@@ -78,15 +78,20 @@ impl Dispatch {
         Self { shared, pool }
     }
     pub(super) fn infer<F: FnOnce() + Send>(&mut self, f: F) {
+        // Share one copy of the inference loop across both pool entry points.
+        #[inline(never)]
+        fn invoke(f: impl FnOnce()) {
+            f()
+        }
         unsafe fn run<F: FnOnce()>(ptr: *mut ()) {
             // SAFETY: ptr points to the exclusive Option<F> in infer. Only
             // one worker can take it, once, while holding the same mutex.
-            unsafe { &mut *ptr.cast::<Option<F>>() }.take().unwrap()();
+            invoke(unsafe { &mut *ptr.cast::<Option<F>>() }.take().unwrap());
         }
         // An existing Rayon worker must remain able to service its own pool
         // during a nested call. Never park the sole worker of a serial pool.
         if self.pool.current_num_threads() == 1 || rayon::current_thread_index().is_some() {
-            return self.pool.install(f);
+            return self.pool.install(|| invoke(f));
         }
         let mut f = Some(f);
         // Drop the lock, then cancel, then drop the closure, in that order.
