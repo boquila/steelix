@@ -13,6 +13,8 @@ mod projection;
 mod replay;
 mod runs;
 mod shader;
+#[cfg(not(target_family = "wasm"))]
+pub(crate) mod upload;
 #[cfg(target_family = "wasm")]
 mod web;
 mod winograd;
