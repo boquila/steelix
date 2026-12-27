@@ -10,6 +10,7 @@ from hashlib import sha256
 from pathlib import Path
 
 import heap_counts
+import other
 import webgpu_trace
 from benchmark_io import checked_outputs, runner_env, valid_timing
 from study import (
@@ -517,8 +518,6 @@ def measure(model, args, binaries, windows=None):
 
     spec = MANIFEST["other"]["models"].get(model)
     if spec:
-        import other
-
         cache = other.ROOT / "cases" / model
         batches = other.batches(model)
         sources, reference = other.prepare(model, batches, cache)

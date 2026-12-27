@@ -669,8 +669,10 @@ class ReportTests(unittest.TestCase):
 
         x = np.array([[.49], [.5]], dtype=np.float32)
         y = x[::-1]
+        names = ["score", "state"]
+        options = bench.check_options("silero-vad", 2, None, {}, names)
         with patch.object(bench, "checked_outputs", return_value=[(("score", x), y), (("state", x), y)]):
-            score, state = bench.check(2, {2: [x, x]}, ["score", "state"], classification=True)
+            score, state = bench.check(2, {2: [x, x]}, names, **options)
         self.assertEqual(score["changed_labels"], 2)
         self.assertNotIn("changed_labels", state)
 
