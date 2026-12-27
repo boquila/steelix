@@ -209,6 +209,26 @@ fn repeated_outputs_keep_direct_constants_and_reuse_large_temporaries() -> Resul
 }
 
 #[test]
+fn repeated_projection_reuses_the_previous_output_buffer() -> Result<()> {
+    let graph = Graph {
+        inputs: vec![value("x", 1, &[1, 2])],
+        initializers: vec![real("w", &[2, 4096], vec![1.; 8192])],
+        nodes: vec![
+            node("Unique", &["x"], &["items"]),
+            node("MatMul", &["x", "w"], &["scores"]),
+        ],
+        outputs: vec![value("scores", 1, &[1, 4096]), value("items", 1, &[-1])],
+    };
+    let mut session = Session::from_memory(&model(graph))?;
+    let first = session.infer(&[1., 2.])?["scores"].as_slice().as_ptr();
+    let next = session.infer(&[3., 3.])?;
+    assert_eq!(next["scores"].as_slice().as_ptr(), first);
+    assert!(next["scores"].as_slice().iter().all(|&x| x == 6.));
+    assert_eq!(next["items"].as_slice(), [3.]);
+    Ok(())
+}
+
+#[test]
 fn omitted_and_empty_trailing_inputs_are_equivalent() -> Result<()> {
     let mut graph = Graph {
         inputs: vec![value("x", 1, &[1, 2])],

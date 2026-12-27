@@ -488,6 +488,13 @@ impl Executable for Runner {
         self.device.as_ref().map_or("CPU", |d| &d.name)
     }
     fn run(&mut self, input: &[f32], outputs: &mut [Tensor]) -> Result<()> {
+        // The previous output borrow ended before this call. Reuse its
+        // buffers during execution, including for large final projections.
+        for (&slot, out) in self.program.outputs.iter().zip(outputs.iter_mut()) {
+            if !self.constants[slot] && matches!(self.slots[slot].data, Data::F(_)) {
+                self.program.scratch.recycle(std::mem::take(&mut out.data));
+            }
+        }
         let data = self.program.scratch.copy(input);
         self.slots[self.program.inputs[0]] = self
             .program
@@ -525,15 +532,12 @@ impl Executable for Runner {
             out.shape.extend_from_slice(&v.shape);
             match &mut v.data {
                 Data::F(data) => {
-                    // A direct constant can be unique, and a view or loop
-                    // result can still share storage with a constant slot.
-                    if !self.constants[slot]
-                        && let Some(values) = Arc::get_mut(data)
-                    {
-                        let old = std::mem::replace(&mut out.data, std::mem::take(values));
-                        self.program.scratch.recycle(old);
-                    } else {
+                    if self.constants[slot] {
                         out.data.clone_from(data);
+                    } else if let Some(values) = Arc::get_mut(data) {
+                        out.data = std::mem::take(values);
+                    } else {
+                        out.data = self.program.scratch.copy(data);
                     }
                     out.typed = OutputData::Float;
                 }
