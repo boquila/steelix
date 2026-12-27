@@ -92,25 +92,38 @@ fn conditional_outputs(backend: impl Backend + 'static) -> crate::Result<()> {
     };
     let mut branch = node("If", &["flag"], &["out", "state"]);
     for (name, op, bias, width) in [
-        ("then_branch", "Tanh", -1., 2),
-        ("else_branch", "Reciprocal", 1., 1),
+        ("then_branch", "Tanh", -1i8, 2),
+        ("else_branch", "Reciprocal", 1i8, 1),
     ] {
+        // The same index must look up a different row in each arm.
+        let table = Tensor {
+            name: "table".into(),
+            dtype: 3,
+            dims: vec![3, width],
+            raw: vec![bias as u8; 3 * width as usize].into(),
+            ..Default::default()
+        };
         branch.attrs.push(Attr {
             name: name.into(),
             g: Some(Graph {
                 nodes: vec![
+                    node("Gather", &["table", "idx"], &["row"]),
+                    cast("row", "bias"),
                     node("Add", &["values", "bias"], &["sum"]),
                     node(op, &["sum"], &["a"]),
                     node("Neg", &["sum"], &["b"]),
                 ],
-                initializers: vec![floats("bias", &[width], &vec![bias; width as usize]).into()],
+                initializers: vec![table.into()],
                 outputs: vec![output("a"), output("b")],
                 ..Default::default()
             }),
             ..Default::default()
         });
     }
-    let bytes = graph(&[("values", 1, &[1]), ("flag", 9, &[])], vec![branch]);
+    let bytes = graph(
+        &[("values", 1, &[1]), ("flag", 9, &[]), ("idx", 7, &[])],
+        vec![branch],
+    );
     let mut model = Model::decode(&*bytes)?;
     model.graph.as_mut().unwrap().outputs.push(output("state"));
     let mut session = Session::builder()
@@ -121,6 +134,7 @@ fn conditional_outputs(backend: impl Backend + 'static) -> crate::Result<()> {
         let condition = [flag];
         let result = session.run(inputs![
             "flag" => TensorRef::from_bool_slice([], &condition)?,
+            "idx" => TensorRef::from_i64_slice([], &[1])?,
             "values" => TensorRef::from_slice([1], &[3.])?
         ])?;
         let width = if flag { 2 } else { 1 };
@@ -635,6 +649,11 @@ fn owned_inputs_with_padding_and_multiple_feeds() -> crate::Result<()> {
     let mut session = Session::builder()
         .commit_from_memory(&bytes)?
         .into_padded_batches()?;
+    assert!(
+        session
+            .run(inputs![TensorRef::from_slice([0, 2], &[])?])
+            .is_err()
+    );
     let x = Tensor::from_array(([1, 2], vec![-2., 4.]))?;
     assert_eq!(session.run(inputs![&x])?[0].as_slice(), [0., 4.]);
     let y = Tensor::from_array(([3, 2], vec![2.; 6]))?;

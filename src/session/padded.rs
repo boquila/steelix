@@ -97,7 +97,7 @@ impl PaddedSession {
             bail!("expected a leading batch dimension")
         };
         ensure!(
-            *rows < shape[0] && tail == &shape[1..],
+            (1..shape[0]).contains(rows) && tail == &shape[1..],
             "expected up to {} samples of shape {:?}",
             shape[0],
             &shape[1..]

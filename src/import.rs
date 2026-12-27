@@ -428,8 +428,9 @@ pub(crate) fn load_from(
         let mut t = initializer.into_tensor();
         let name = std::mem::take(&mut t.name);
         // Only lift a gather when the table is exclusively indexed by one
-        // graph input. Other external tensors follow the normal kernel path.
+        // graph input. An If can select a different table for the same input.
         let gather = if !has_subgraphs
+            && inlined.is_none()
             && (t.location == 1 && t.dtype == 1 || matches!(t.dtype, 2 | 3))
             && t.dims.len() == 2
             && uses.get(&name) == Some(&1)
