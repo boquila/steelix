@@ -31,13 +31,15 @@ impl<T> Branches<T> {
     }
 
     pub(crate) fn select(&mut self, data: &[f32]) -> Result<&mut T> {
-        if self.condition.test(data) == self.taken {
-            Ok(&mut self.primary)
-        } else {
-            self.other
+        if self.condition.test(data) != self.taken {
+            let other = self
+                .other
                 .as_mut()
-                .map_err(|e| anyhow::anyhow!("selected If branch: {e:#}"))
+                .map_err(|e| anyhow::anyhow!("selected If branch: {e:#}"))?;
+            std::mem::swap(&mut self.primary, other);
+            self.taken = !self.taken;
         }
+        Ok(&mut self.primary)
     }
 }
 

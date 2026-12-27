@@ -241,11 +241,15 @@ impl SessionBuilder {
     }
 
     fn build(&self, graph: import::Loaded) -> Result<Session> {
+        let conditional = graph.conditional;
         let (plan, inputs, outputs) = graph.into_parts();
         let execution_batch = inputs.outlets[0].shape().first().copied().unwrap_or(1);
-        let exec = self
-            .backend
-            .compile_imported(crate::backend::ImportedPlan(plan))?;
+        let plan = crate::backend::ImportedPlan(plan);
+        let exec = if conditional {
+            self.backend.compile_branch(plan)?
+        } else {
+            self.backend.compile_imported(plan)?
+        };
         // Converting an integer or boolean result requires writable scratch.
         let values = if exec.lends_outputs()
             && outputs

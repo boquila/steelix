@@ -57,6 +57,12 @@ pub trait Backend {
         self.compile_owned(plan.finish()?)
     }
 
+    /// An alternative selected by a scalar feed may never run.
+    #[doc(hidden)]
+    fn compile_branch(&self, plan: ImportedPlan) -> Result<Box<dyn Executable>> {
+        self.compile_imported(plan)
+    }
+
     fn compile(&self, plan: &Plan) -> Result<Box<dyn Executable>>;
 
     /// A backend can take ownership of constant buffers to avoid copying them.

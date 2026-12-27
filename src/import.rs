@@ -343,6 +343,7 @@ pub fn load_batch(
 
 pub(crate) struct Loaded {
     pub plan: Plan,
+    pub conditional: bool,
     pub inputs: Vec<Outlet>,
     pub outputs: Vec<Outlet>,
     pub lookups: Vec<Lookup>,
@@ -697,6 +698,7 @@ pub(crate) fn load_from(
     let checks = b.checks(&inputs)?;
     Ok(Loaded {
         plan: b.plan,
+        conditional: choice.condition.is_some(),
         inputs,
         outputs,
         lookups,
