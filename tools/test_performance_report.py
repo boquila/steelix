@@ -1196,6 +1196,9 @@ class ReportTests(unittest.TestCase):
                     {k: v for k, v in row.items() if v},
                     {k: str(v) for k, v in trial_row(trial).items() if v is not None},
                 )
+                if row["runtime"] == "steelix" and row["measurement"] == "allocations":
+                    for metric in ("rust_allocations_per_call", "rust_reallocations_per_call", "asan_requests_per_call"):
+                        self.assertEqual(float(row[metric]), 0, (row["model"], row["backend"], row["batch"], metric))
 
     def test_published_other_report(self):
         import gzip
