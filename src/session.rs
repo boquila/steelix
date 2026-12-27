@@ -573,6 +573,7 @@ fn pack<'a>(
             (TensorData::Float32(data), ElementType::Float32) => {
                 if words > 1
                     && let Some(entries) = &mut views
+                    && entries.len() < entries.capacity()
                 {
                     entries.push((total - packed.len() - words, data));
                 } else {

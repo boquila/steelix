@@ -109,6 +109,14 @@ impl Session {
     }
 }
 
+impl Branches<Session> {
+    fn checked(&mut self, input: &[f32]) -> Result<&mut Session> {
+        let session = self.select(input)?;
+        session.inputs.validate(input)?;
+        Ok(session)
+    }
+}
+
 impl Executable for Branches<Session> {
     fn device_name(&self) -> &str {
         self.primary.device_name()
@@ -127,18 +135,17 @@ impl Executable for Branches<Session> {
         feeds: &[(usize, &[f32])],
         _: &'a mut [Tensor],
     ) -> Result<&'a [Tensor]> {
-        let selected = self.select(input)?;
-        selected.inputs.validate(input)?;
+        let selected = self.checked(input)?;
         selected.exec.run_feeds(input, feeds, &mut selected.values)
     }
     fn run(&mut self, input: &[f32], outputs: &mut [Tensor]) -> Result<()> {
-        let selected = self.select(input)?;
-        selected.inputs.validate(input)?;
-        selected.exec.run(input, outputs)
+        self.checked(input)?.exec.run(input, outputs)
     }
-    fn run_borrowed<'a>(&'a mut self, input: &[f32], _: &'a mut [Tensor]) -> Result<&'a [Tensor]> {
-        let selected = self.select(input)?;
-        selected.inputs.validate(input)?;
-        selected.exec.run_borrowed(input, &mut selected.values)
+    fn run_borrowed<'a>(
+        &'a mut self,
+        input: &[f32],
+        outputs: &'a mut [Tensor],
+    ) -> Result<&'a [Tensor]> {
+        self.run_feeds(input, &[], outputs)
     }
 }

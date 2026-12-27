@@ -131,14 +131,6 @@ impl Executable for Branch {
     ) -> Result<&'a [Tensor]> {
         self.get()?.run_feeds(input, feeds, outputs)
     }
-
-    fn run_borrowed<'a>(
-        &'a mut self,
-        input: &[f32],
-        outputs: &'a mut [Tensor],
-    ) -> Result<&'a [Tensor]> {
-        self.get()?.run_borrowed(input, outputs)
-    }
 }
 
 #[test]
