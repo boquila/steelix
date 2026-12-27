@@ -288,6 +288,34 @@ fn hard_swish_requires_exact_parameters_and_private_gate() {
 }
 
 #[test]
+fn overlapping_strides_preserve_channels_and_batches() -> crate::Result<()> {
+    let weights: Vec<f32> = (0..35 * 2 * 60).map(|i| (i % 7) as f32 - 3.).collect();
+    let graph = model(
+        &[2, 2, 120],
+        vec![with_ints(
+            node("Conv", &["x", "w"], &["y"]),
+            "strides",
+            &[20],
+        )],
+        vec![floats("w", &[35, 2, 60], &weights)],
+        &["y"],
+    );
+    let x: Vec<_> = (0..480).map(|i| (i % 19) as f32).collect();
+    let mut session = Session::builder().commit_from_memory(&graph)?;
+    let y = session.run(inputs![TensorRef::from_slice([2, 2, 120], &x)?])?;
+    assert_eq!(y[0].shape(), [2, 35, 4]);
+    for (i, &v) in y[0].as_slice().iter().enumerate() {
+        let start = i / 140 * 240 + i % 4 * 20;
+        let w = &weights[i / 4 % 35 * 120..];
+        let expected = (0..120)
+            .map(|j| x[start + j / 60 * 120 + j % 60] * w[j])
+            .sum::<f32>();
+        assert_eq!(v, expected);
+    }
+    Ok(())
+}
+
+#[test]
 fn image_operators_on_cpu() {
     check_images(Cpu::default);
 }

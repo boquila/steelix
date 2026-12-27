@@ -493,19 +493,19 @@ impl Cpu {
                             continue;
                         }
                     }
-                    // In NHWC a complete row of non-overlapping patches is already
-                    // contiguous. Fold its horizontal kernel into the channel axis.
-                    let kw = c.kernel[1];
+                    // NHWC stores each horizontal stride as one contiguous channel
+                    // block, even when adjacent windows overlap.
+                    let stride = c.stride[1];
                     if c.groups == 1
-                        && kw > 1
-                        && kw == c.stride[1]
+                        && stride > 1
+                        && c.kernel[1].is_multiple_of(stride)
                         && c.pad[1] == 0
-                        && c.output[2].checked_mul(kw) == Some(c.input[2])
-                        && c.input[3] <= 4096 / kw
+                        && c.input[2].is_multiple_of(stride)
+                        && c.input[3] <= 4096 / stride
                     {
-                        c.input[2] = c.output[2];
-                        c.input[3] *= kw;
-                        c.kernel[1] = 1;
+                        c.input[2] /= stride;
+                        c.input[3] *= stride;
+                        c.kernel[1] /= stride;
                         c.stride[1] = 1;
                         s.op = Op::Conv(c);
                     }
