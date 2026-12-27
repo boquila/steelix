@@ -110,13 +110,14 @@ impl Builder {
         Ok(checks)
     }
 
-    pub(super) fn inputs(
+    pub(super) fn inputs<'a>(
         &mut self,
         values: &[Value],
         first_shape: Option<Dims>,
         named: &HashMap<String, Dims>,
         batch: Option<usize>,
-        tables: Vec<(&Node, external::Table)>,
+        tables: Vec<(&'a Node, external::Table)>,
+        skip: &mut HashSet<&'a String>,
     ) -> Result<(Vec<Outlet>, Vec<Lookup>)> {
         let feeds: Vec<_> = values
             .iter()
@@ -210,13 +211,30 @@ impl Builder {
             let input = node.arg(1)?;
             let pos = inputs
                 .iter()
-                .position(|v| v.name() == input && v.is_i64())
-                .context("expected INT64 Gather input")?;
+                .position(|v| {
+                    v.name() == input
+                        && matches!(v.element_type(), ElementType::Int32 | ElementType::Int64)
+                })
+                .context("expected integer Gather input")?;
             let offset = slots[..pos]
                 .iter()
                 .map(|d| self.plan.slots[d.id].size)
                 .sum::<usize>();
             let count = self.plan.slots[slots[pos].id].size;
+            if let Some((bytes, signed)) = table.as_bytes() {
+                // Keep small, heavily reused tables on device. Each expanded
+                // lookup would cost four bytes per value in the input upload.
+                let keep = table.rows <= count.saturating_mul(4) && table.width.is_multiple_of(4);
+                let key = if keep { node.arg(0)? } else { &node.output[0] };
+                self.bytes.insert(key.to_owned(), signed);
+                self.integral.insert(key.to_owned());
+                if keep {
+                    let data = self.packed_blocks(bytes, vec![table.rows, table.width])?;
+                    self.packed.insert(key.to_owned(), data);
+                    continue;
+                }
+            }
+            skip.insert(&node.output[0]);
             let mut shape = slots[pos].shape.clone();
             shape.push(table.width);
             let row = self.alloc(shape, false)?;

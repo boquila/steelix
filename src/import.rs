@@ -418,7 +418,7 @@ pub(crate) fn load_from(
         .filter(|v| {
             v.ty.as_ref()
                 .and_then(|ty| ty.tensor.as_ref())
-                .is_some_and(|ty| ty.elem == 7)
+                .is_some_and(|ty| matches!(ty.elem, 6 | 7))
                 && !g.initializers.iter().any(|w| w.name() == v.name)
         })
         .map(|v| v.name.as_str())
@@ -429,8 +429,7 @@ pub(crate) fn load_from(
         // Only lift a gather when the table is exclusively indexed by one
         // graph input. Other external tensors follow the normal kernel path.
         let gather = if !has_subgraphs
-            && t.location == 1
-            && t.dtype == 1
+            && (t.location == 1 && t.dtype == 1 || matches!(t.dtype, 2 | 3))
             && t.dims.len() == 2
             && uses.get(&name) == Some(&1)
             && !g.inputs.iter().any(|v| v.name == name)
@@ -446,11 +445,16 @@ pub(crate) fn load_from(
         } else {
             None
         };
+        let float_lookup = gather.is_some() && t.dtype == 1;
         let table = files
-            .resolve(&mut t, gather.is_some())
+            .resolve(&mut t, float_lookup)
             .with_context(|| name.clone())?;
-        if let (Some(table), Some(node)) = (table, gather) {
-            skip.insert(&node.output[0]);
+        if let Some(node) = gather {
+            let table = if let Some(table) = table {
+                table
+            } else {
+                external::Table::bytes(t)?
+            };
             tables.push((node, table));
         } else if t.dtype == 2
             && !has_subgraphs
@@ -474,7 +478,7 @@ pub(crate) fn load_from(
         }
     }
     drop(files);
-    let (inputs, lookups) = b.inputs(&g.inputs, shape, named, batch, tables)?;
+    let (inputs, lookups) = b.inputs(&g.inputs, shape, named, batch, tables, &mut skip)?;
     let mut activations = HashMap::new();
     let producers: HashMap<_, _> = g
         .nodes

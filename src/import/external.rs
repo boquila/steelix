@@ -136,15 +136,45 @@ fn values<T: bytemuck::Pod>(mut source: impl Read, len: usize) -> Result<Vec<T>>
 pub(super) struct Table {
     pub(super) rows: usize,
     pub(super) width: usize,
+    storage: Storage,
+}
+
+enum Storage {
     #[cfg(windows)]
-    view: memmap2::Mmap,
-    #[cfg(windows)]
-    _lock: std::fs::File,
+    Mapped {
+        view: memmap2::Mmap,
+        _lock: std::fs::File,
+    },
     #[cfg(not(windows))]
-    values: Vec<f32>,
+    Floats(Vec<f32>),
+    Bytes {
+        values: prost::bytes::Bytes,
+        signed: bool,
+    },
 }
 
 impl Table {
+    pub(super) fn bytes(t: Tensor) -> Result<Self> {
+        let shape = dims(&t.dims)?;
+        let &[rows, width] = shape.as_slice() else {
+            bail!("expected a byte table")
+        };
+        let signed = t.dtype == 3;
+        let values = quant::bytes(t, size(&shape)?)?;
+        Ok(Self {
+            rows,
+            width,
+            storage: Storage::Bytes { values, signed },
+        })
+    }
+
+    pub(super) fn as_bytes(&self) -> Option<(&[u8], bool)> {
+        match &self.storage {
+            Storage::Bytes { values, signed } => Some((values, *signed)),
+            _ => None,
+        }
+    }
+
     fn new(file: &mut Reader<'_>, start: u64, rows: usize, width: usize) -> Result<Self> {
         #[cfg(windows)]
         {
@@ -160,8 +190,10 @@ impl Table {
             Ok(Self {
                 rows,
                 width,
-                view,
-                _lock: file.try_clone()?,
+                storage: Storage::Mapped {
+                    view,
+                    _lock: file.try_clone()?,
+                },
             })
         }
         #[cfg(not(windows))]
@@ -171,22 +203,35 @@ impl Table {
             Ok(Self {
                 rows,
                 width,
-                values,
+                storage: Storage::Floats(values),
             })
         }
     }
 
     pub(super) fn copy(&self, index: usize, dst: &mut [f32]) {
         let start = index * self.width;
-        #[cfg(windows)]
-        for (out, &bits) in dst
-            .iter_mut()
-            .zip(self.view[start * 4..][..self.width * 4].as_chunks::<4>().0)
-        {
-            *out = f32::from_le_bytes(bits);
+        match &self.storage {
+            #[cfg(windows)]
+            Storage::Mapped { view, .. } => {
+                for (out, &bits) in dst
+                    .iter_mut()
+                    .zip(view[start * 4..][..self.width * 4].as_chunks::<4>().0)
+                {
+                    *out = f32::from_le_bytes(bits);
+                }
+            }
+            #[cfg(not(windows))]
+            Storage::Floats(values) => dst.copy_from_slice(&values[start..][..self.width]),
+            Storage::Bytes { values, signed } => {
+                for (out, &v) in dst.iter_mut().zip(&values[start..][..self.width]) {
+                    *out = if *signed {
+                        f32::from(v as i8)
+                    } else {
+                        f32::from(v)
+                    };
+                }
+            }
         }
-        #[cfg(not(windows))]
-        dst.copy_from_slice(&self.values[start..][..self.width]);
     }
 }
 

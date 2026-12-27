@@ -12,7 +12,8 @@ fn byte(name: &str, dims: &[i64], data: Vec<u8>) -> Tensor {
 
 fn quantized<B: Backend + 'static>(backend: impl Fn() -> B) {
     shared_table(backend());
-    byte_rows(backend());
+    byte_rows(backend(), 3);
+    byte_rows(backend(), 11);
     for (k, n, bits, asymmetric) in [
         (96, 12, 4, false),
         (37, 5, 4, true),
@@ -171,8 +172,8 @@ fn shared_table(backend: impl Backend + 'static) {
     ));
 }
 
-fn byte_rows(backend: impl Backend + 'static) {
-    let mut w = byte("w", &[3, 4], (122..134).collect());
+fn byte_rows(backend: impl Backend + 'static, rows: u8) {
+    let mut w = byte("w", &[i64::from(rows), 4], (122..122 + 4 * rows).collect());
     w.dtype = 3;
     let bytes = lookup(
         vec![
@@ -181,16 +182,29 @@ fn byte_rows(backend: impl Backend + 'static) {
         ],
         vec![w, floats("scale", &[], &[0.5])],
     );
+    let loaded = crate::import::load_from(
+        Model::decode(&*bytes).unwrap(),
+        None,
+        None,
+        None,
+        &Default::default(),
+    )
+    .unwrap();
+    assert_eq!(loaded.lookups.len(), usize::from(rows > 8));
     let mut session = Session::builder()
         .with_backend(backend)
         .commit_from_memory(&bytes)
         .unwrap();
     let indices = TensorRef::from_i64_slice([2], &[1, -1]).unwrap();
     let out = session.run(inputs![indices]).unwrap();
-    assert_eq!(
-        out[0].as_slice(),
-        [63., 63.5, -64., -63.5, -63., -62.5, -62., -61.5]
-    );
+    let expected: Vec<_> = [1, rows - 1]
+        .into_iter()
+        .flat_map(|r| (0..4).map(move |j| f32::from((122 + 4 * r + j) as i8) * 0.5))
+        .collect();
+    assert_eq!(out[0].as_slice(), expected);
+    let invalid = [0, i64::from(rows)];
+    let invalid = TensorRef::from_i64_slice([2], &invalid).unwrap();
+    assert!(session.run(inputs![invalid]).is_err());
 }
 
 fn block_projection(
