@@ -1,6 +1,7 @@
 //! Data-dependent graphs. Resolve names and last uses once, but compute extents
 //! from the current input. Shape arithmetic must never round through FP32.
 mod attention;
+mod conv;
 mod gather;
 #[cfg(all(feature = "wgpu", not(target_family = "wasm")))]
 pub(crate) mod gpu;
@@ -341,7 +342,12 @@ impl Slots {
                     id
                 })
                 .collect();
-            steps.push(Step::new(node, ids, outputs, body));
+            let mut step = Step::new(node, ids, outputs, body);
+            if matches!(step.node.op.as_str(), "Conv" | "ConvTranspose") {
+                step.kernel.conv =
+                    Some(Box::new(conv::prepare(&step.node, &mut step.inputs, self)?));
+            }
+            steps.push(step);
         }
         let outputs = graph
             .outputs

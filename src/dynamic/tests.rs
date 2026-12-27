@@ -28,6 +28,13 @@ fn node(op: &str, inputs: &[&str], outputs: &[&str]) -> Node {
         ..Default::default()
     }
 }
+fn list(key: &str, values: &[i64]) -> Attr {
+    Attr {
+        name: key.into(),
+        ints: values.to_vec(),
+        ..Default::default()
+    }
+}
 fn int(name: &str, n: i64) -> Initializer {
     ints(name, &[], &[n])
 }
@@ -526,6 +533,63 @@ fn bidirectional_lstm() -> Result<()> {
 #[ignore = "requires a WGPU adapter"]
 fn bidirectional_lstm_on_wgpu() -> Result<()> {
     check_bidirectional(open_gpu)
+}
+
+fn check_convolution(open: impl Fn(&[u8]) -> Result<Session>) -> Result<()> {
+    let mut conv = node("Conv", &["m", "w", "b"], &["p"]);
+    conv.attrs = vec![list("dilations", &[2]), list("pads", &[2, 2])];
+    let mut up = node("ConvTranspose", &["p", "r"], &["y"]);
+    up.attrs = vec![
+        Attr {
+            name: "group".into(),
+            i: 2,
+            ..Default::default()
+        },
+        list("strides", &[2]),
+        list("pads", &[1, 0]),
+        list("output_padding", &[1]),
+    ];
+    let bytes = model(Graph {
+        inputs: vec![value("x", 1, &[6])],
+        initializers: vec![
+            ints("axis", &[1], &[1]),
+            real("w", &[2, 1, 3], vec![1., 2., 3., -1., 0., 1.]),
+            real("r", &[2, 1, 3], vec![-1., 1., 2., 1., 1., -1.]),
+            real("b", &[2], vec![1., -1.]),
+        ],
+        nodes: vec![
+            node("NonZero", &["x"], &["idx"]),
+            node("Gather", &["x", "idx"], &["active"]),
+            node("Unsqueeze", &["active", "axis"], &["m"]),
+            conv,
+            up,
+        ],
+        outputs: vec![value("p", 1, &[1, 2, -1]), value("y", 1, &[1, 2, -1])],
+    });
+    let mut session = open(&bytes)?;
+    let y = session.infer(&[1., 0., 2., 3., 4., 0.])?;
+    assert_eq!(y[0].as_slice(), [12., 17., 8., 11., 2., 3., -2., -3.]);
+    assert_eq!(
+        y[1].as_slice(),
+        [
+            12., 7., 17., 26., 8., 5., 11., 22., 0., 2., 1., 3., -5., -2., -1., -3., 3., 0.
+        ]
+    );
+    let z = session.infer(&[1., 0., 2., 3., 0., 0.])?;
+    assert_eq!(z[1].shape(), [1, 2, 7]);
+    Ok(())
+}
+
+#[test]
+fn variable_length_grouped_convolution() -> Result<()> {
+    check_convolution(Session::from_memory)
+}
+
+#[cfg(all(feature = "wgpu", not(target_family = "wasm")))]
+#[test]
+#[ignore = "requires a WGPU adapter"]
+fn variable_length_grouped_convolution_on_wgpu() -> Result<()> {
+    check_convolution(open_gpu)
 }
 
 #[cfg(all(feature = "wgpu", not(target_family = "wasm")))]

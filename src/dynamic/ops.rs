@@ -409,6 +409,9 @@ pub(super) fn eval(
     scratch: &mut Scratch,
 ) -> Result<Results> {
     let v = x[0];
+    if let Some(conv) = &kernel.conv {
+        return Ok(smallvec![conv.run(x, scratch)?]);
+    }
     if let Some(rotation) = &kernel.rotary {
         return Ok(smallvec![rotation.run(x, scratch)?]);
     }

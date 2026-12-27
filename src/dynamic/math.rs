@@ -3,6 +3,7 @@ use crate::backend::Op;
 
 #[derive(Default)]
 pub(super) struct Kernel {
+    pub(super) conv: Option<Box<conv::Plan>>,
     gather: bool,
     attention: Option<f32>,
     pub(super) gelu: bool,

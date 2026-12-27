@@ -39,6 +39,33 @@ fn prepare_matrix(op: u32, a: Tensor, b: Tensor) {
     else { groups((n+63u)/64u, (m+63u)/64u, batches); }
 }
 
+fn conv_columns(y: Tensor) -> u32 {
+    let pitch = u32(attr(5u));
+    return (y.dims[2]+u32(attr(6u))+pitch-1u)/pitch;
+}
+
+fn prepare_conv() {
+    let x = arg(0u);
+    let w = arg(1u);
+    let b = arg(2u);
+    let count = u32(attr(0u));
+    let pitch = u32(attr(5u));
+    let filters = w.dims[0]/pitch;
+    let width = (i64(x.dims[2])*i64(pitch)+i64(attr(7u)))/i64(attr(2u));
+    if x.kind != F32 || w.kind != F32 || x.rank != 3u || w.rank != 3u ||
+        x.dims[2] == 0u || w.dims[1] == 0u || w.dims[2] != u32(attr(1u)) ||
+        i64(x.dims[1]) != i64(w.dims[1])*i64(count) || w.dims[0]%pitch != 0u ||
+        filters == 0u || filters%count != 0u || width <= 0 ||
+        (b.kind != 0u && (b.kind != F32 || b.rank != 1u || b.len != filters)) {
+        fail(); return;
+    }
+    var y = x;
+    y.dims[1] = filters;
+    y.dims[2] = ops_dim(width);
+    _ = alloc(0u,y);
+    groups((conv_columns(y)+63u)/64u,(w.dims[0]/count+63u)/64u,x.dims[0]*count);
+}
+
 // A workgroup covers a 64 by 64 output tile. Each lane accumulates
 // four columns on four rows and stages four inputs from each panel.
 var<workgroup> panel_a: array<array<f32,65>,16>;
@@ -47,17 +74,37 @@ var<workgroup> depth: u32;
 
 @compute @workgroup_size(256)
 fn tiled(@builtin(workgroup_id) g: vec3<u32>, @builtin(local_invocation_index) lane: u32) {
-    let a = arg(0u);
-    let b = arg(1u);
+    multiply(g,lane,false);
+}
+
+@compute @workgroup_size(256)
+fn convolve(@builtin(workgroup_id) g: vec3<u32>, @builtin(local_invocation_index) lane: u32) {
+    multiply(g,lane,true);
+}
+
+fn multiply(g: vec3u, lane: u32, conv: bool) {
+    let a = arg(select(0u,1u,conv));
+    let b = arg(select(1u,0u,conv));
     let bias = arg(2u);
     let y = dst(0u);
-    let m = matrix_rows(a);
-    let n = matrix_cols(b);
-    if lane == 0u { depth = a.dims[a.rank-1u]; }
+    var m: u32; var n: u32;
+    var base_a: u32; var base_b: u32;
+    if conv {
+        let count = u32(attr(0u));
+        m = a.dims[0]/count;
+        n = conv_columns(y);
+        base_a = (g.z%count)*m;
+        base_b = g.z*a.dims[1]*b.dims[2];
+        if lane == 0u { depth = a.dims[1]*a.dims[2]; }
+    } else {
+        m = matrix_rows(a);
+        n = matrix_cols(b);
+        let batches = batch_shape(y,max(a.rank,b.rank));
+        base_a = ops_index(batch_shape(a,a.rank),batches,g.z)*m;
+        base_b = ops_index(batch_shape(b,b.rank),batches,g.z)*a.dims[a.rank-1u];
+        if lane == 0u { depth = a.dims[a.rank-1u]; }
+    }
     let k = workgroupUniformLoad(&depth);
-    let batches = batch_shape(y,max(a.rank,b.rank));
-    let base_a = ops_index(batch_shape(a,a.rank),batches,g.z)*m;
-    let base_b = ops_index(batch_shape(b,b.rank),batches,g.z)*k;
     let row = g.y*64u;
     let col = g.x*64u;
     let x = lane%16u;
@@ -71,7 +118,14 @@ fn tiled(@builtin(workgroup_id) g: vec3<u32>, @builtin(local_invocation_index) l
             var u = 0.0;
             var v = 0.0;
             if row+ar < m && p+x < k { u = read_f(a, (base_a+row+ar)*k+p+x); }
-            if col+bc < n && p+br < k { v = read_f(b, (base_b+p+br)*n+col+bc); }
+            if col+bc < n && p+br < k {
+                if conv {
+                    // Form the sliding window in shared memory only.
+                    let taps = a.dims[2];
+                    let at = (col+bc)*u32(attr(2u)) + ((p+br)%taps)*u32(attr(3u)) - u32(attr(4u));
+                    if at < b.dims[2] { v = read_f(b,base_b+(p+br)/taps*b.dims[2]+at); }
+                } else { v = read_f(b, (base_b+p+br)*n+col+bc); }
+            }
             panel_a[x][ar] = u;
             panel_b[br][bc] = v;
         }
@@ -86,16 +140,24 @@ fn tiled(@builtin(workgroup_id) g: vec3<u32>, @builtin(local_invocation_index) l
         workgroupBarrier();
     }
     let at = (g.z*m+row+r)*n+col+x;
-    if row+r < m { store_row(y,bias,n,at,col+x,a0); }
-    if row+r+16u < m { store_row(y,bias,n,at+16u*n,col+x,a1); }
-    if row+r+32u < m { store_row(y,bias,n,at+32u*n,col+x,a2); }
-    if row+r+48u < m { store_row(y,bias,n,at+48u*n,col+x,a3); }
+    if row+r < m { store_row(y,bias,n,at,col+x,a0,conv); }
+    if row+r+16u < m { store_row(y,bias,n,at+16u*n,col+x,a1,conv); }
+    if row+r+32u < m { store_row(y,bias,n,at+32u*n,col+x,a2,conv); }
+    if row+r+48u < m { store_row(y,bias,n,at+48u*n,col+x,a3,conv); }
 }
 
-fn store_row(y: Tensor, bias: Tensor, n: u32, at: u32, x: u32, values: vec4f) {
+fn store_row(y: Tensor, bias: Tensor, n: u32, at: u32, x: u32, values: vec4f, conv: bool) {
     for (var j = 0u; j < 4u; j++) {
         if x+j*16u < n {
             var value = values[j];
+            if conv {
+                let pitch = u32(attr(5u));
+                let row = (at-x)/n;
+                let col = (x+j*16u)*pitch + row%pitch - u32(attr(6u));
+                if bias.kind != 0u { value += read_f(bias,row/pitch%y.dims[1]); }
+                if col < y.dims[2] { put_f(y,row/pitch*y.dims[2]+col,value); }
+                continue;
+            }
             if bias.kind != 0u {
                 var idx = x+j*16u;
                 if bias.len != n || (bias.rank == 2u && bias.dims[0] != 1u) {

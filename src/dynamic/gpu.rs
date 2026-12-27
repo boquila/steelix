@@ -21,13 +21,27 @@ const OPS: &[&str] = &[
     "Not", "Or", "Pad", "Pow", "Range", "Relu",
     "Reshape", "Shape", "Sigmoid", "Sin", "Slice", "Split",
     "Squeeze", "Sub", "Tile", "Transpose", "Trilu", "Unsqueeze",
-    "Where", "Loop", "Atan", "Exp", "Round", "Sqrt", "Tanh", "LSTM",
+    "Where", "Loop", "Atan", "Exp", "Round", "Sqrt", "Tanh", "LSTM", "Conv", "ConvTranspose",
 ];
 
-fn attributes(node: &Node) -> Result<[u32; 19]> {
+fn attributes(step: &Step) -> Result<[u32; 19]> {
+    let node = &step.node;
     let get = |key: &str, default| attr(node, key, default) as u32;
     let mut a = [0; 19];
     let op = node.op.as_str();
+    if let Some(c) = &step.kernel.conv {
+        a[..8].copy_from_slice(&[
+            c.groups as u32,
+            c.kernel as u32,
+            c.stride as u32,
+            c.dilation as u32,
+            c.pad as u32,
+            c.pitch as u32,
+            c.crop as u32,
+            c.delta as u32,
+        ]);
+        return Ok(a);
+    }
     if op == "LSTM" {
         a[0] = lstm::direction(node)?;
         return Ok(a);
@@ -126,7 +140,7 @@ fn encode(code: &mut Vec<u32>, step: &Step, previous: u32) -> Result<Command> {
     );
     // Opcode, arity, release count, 19 attributes, then input/output/release slots.
     code.extend([id, n as u32, m as u32, step.release.len() as u32]);
-    code.extend(attributes(&step.node)?);
+    code.extend(attributes(step)?);
     fn ids(v: &[usize]) -> impl Iterator<Item = u32> {
         v.iter().map(|&i| i as u32)
     }
@@ -135,6 +149,7 @@ fn encode(code: &mut Vec<u32>, step: &Step, previous: u32) -> Result<Command> {
     }
     let (kernel, stages) = match op {
         "Gemm" | "MatMul" => ("tiled", 0..1),
+        "Conv" | "ConvTranspose" => ("convolve", 0..1),
         "LSTM" => ("recur", 0..1),
         "Softmax" | "LayerNormalization" => ("normalize", 0..1),
         "Unique" => ("sort_index", 0..17),
@@ -152,6 +167,8 @@ fn encode(code: &mut Vec<u32>, step: &Step, previous: u32) -> Result<Command> {
                     !matches!(
                         s.node.op.as_str(),
                         "Loop"
+                            | "Conv"
+                            | "ConvTranspose"
                             | "LSTM"
                             | "LayerNormalization"
                             | "Softmax"
@@ -366,7 +383,10 @@ pub(super) fn compile(
             entry_point: Some(key),
             layout: Some(&pipeline_layout),
             compilation_options: w::PipelineCompilationOptions {
-                zero_initialize_workgroup_memory: !matches!(key, "tiled" | "normalize"),
+                zero_initialize_workgroup_memory: !matches!(
+                    key,
+                    "tiled" | "convolve" | "normalize"
+                ),
                 ..Default::default()
             },
             cache: None,

@@ -3,6 +3,7 @@ fn prepare_op(op: u32) {
     if op <= OP_TopK { prepare_index(op); }
     else if op <= OP_Softmax { prepare_math(op); }
     else if op == OP_LSTM { prepare_lstm(); }
+    else if op == OP_Conv || op == OP_ConvTranspose { prepare_conv(); }
     else { prepare_ops(op); }
 }
 

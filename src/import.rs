@@ -240,7 +240,7 @@ impl Node {
             })
     }
 
-    fn attr(&self, key: &str) -> Option<&Attr> {
+    pub(crate) fn attr(&self, key: &str) -> Option<&Attr> {
         self.attrs.iter().find(|a| a.name == key)
     }
     fn int(&self, key: &str, default: i64) -> i64 {
