@@ -399,7 +399,10 @@ pub(crate) fn load_from(
         private_weights: HashSet::new(),
         input_extents: HashMap::new(),
     };
-    let (uses, has_subgraphs) = readers(&g.nodes, &g.outputs);
+    let (mut uses, has_subgraphs) = readers(&g.nodes, &g.outputs);
+    if has_subgraphs {
+        branch::count_captures(&g, &mut uses);
+    }
     let mut skip = HashSet::new();
     let mut files = external::Files::new(weights)?;
     let mut tables = Vec::new();

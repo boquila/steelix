@@ -31,6 +31,24 @@ impl PathChoice {
     }
 }
 
+// Only direct consumers can participate in a fusion. Keep captured
+// intermediates live without inserting branch-local names into the map.
+pub(super) fn count_captures(g: &Graph, uses: &mut HashMap<&String, usize>) {
+    for branch in g
+        .nodes
+        .iter()
+        .flat_map(|n| &n.attrs)
+        .filter_map(|a| a.g.as_ref())
+    {
+        for key in reader_names(&branch.nodes, &branch.outputs) {
+            if let Some(count) = uses.get_mut(key) {
+                *count += 1;
+            }
+        }
+        count_captures(branch, uses);
+    }
+}
+
 // Both lowering paths use one symbol table. Rename colliding definitions,
 // propagating captures down the graph but never to siblings.
 fn scope(g: &mut Graph, used: &mut HashSet<String>, mut names: HashMap<String, String>) {

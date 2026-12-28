@@ -31,33 +31,26 @@ pub struct Graph {
     pub outputs: Vec<Value>,
 }
 
-// Public outputs and captures in a branch can keep an intermediate live.
+pub(crate) fn reader_names<'a>(
+    nodes: &'a [Node],
+    outputs: &'a [Value],
+) -> impl Iterator<Item = &'a String> {
+    nodes
+        .iter()
+        .flat_map(|n| &n.input)
+        .chain(outputs.iter().map(|o| &o.name))
+}
+
+// Count direct readers. A nested graph may also capture values by name.
 pub(crate) fn readers<'a>(
     nodes: &'a [Node],
     outputs: &'a [Value],
 ) -> (std::collections::HashMap<&'a String, usize>, bool) {
-    fn count<'a>(
-        nodes: &'a [Node],
-        outputs: &'a [Value],
-        uses: &mut std::collections::HashMap<&'a String, usize>,
-    ) -> bool {
-        let mut nested = false;
-        for node in nodes {
-            for key in &node.input {
-                *uses.entry(key).or_default() += 1;
-            }
-            for graph in node.attrs.iter().filter_map(|a| a.g.as_ref()) {
-                nested = true;
-                count(&graph.nodes, &graph.outputs, uses);
-            }
-        }
-        for output in outputs {
-            *uses.entry(&output.name).or_default() += 1;
-        }
-        nested
-    }
     let mut uses = std::collections::HashMap::new();
-    let nested = count(nodes, outputs, &mut uses);
+    for key in reader_names(nodes, outputs) {
+        *uses.entry(key).or_insert(0) += 1;
+    }
+    let nested = nodes.iter().any(|n| n.attrs.iter().any(|a| a.g.is_some()));
     (uses, nested)
 }
 
