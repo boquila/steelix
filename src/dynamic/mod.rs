@@ -1,15 +1,18 @@
 //! Data-dependent graphs. Resolve names and last uses once, but compute extents
 //! from the current input. Shape arithmetic must never round through FP32.
 mod attention;
+mod conv;
 mod gather;
 #[cfg(all(feature = "wgpu", not(target_family = "wasm")))]
 pub(crate) mod gpu;
 mod index;
+mod lstm;
 mod math;
 mod ops;
 mod reduce;
 mod rotary;
 mod scratch;
+mod stft;
 use scratch::{Element, Scratch};
 use smallvec::{SmallVec, smallvec};
 type Shape = SmallVec<[usize; 8]>;
@@ -20,6 +23,7 @@ mod tests;
 use crate::{
     Result,
     backend::{DynamicDevice, Executable, MAX_ELEMENTS},
+    cpu::Dispatch,
     onnx::{self, Graph, Model, Node},
     value::{ElementType, Outlet, OutputData, Tensor},
 };
@@ -31,7 +35,7 @@ pub(crate) fn required(model: &Model) -> bool {
         g.nodes.iter().any(|n| {
             matches!(
                 n.op.as_str(),
-                "Unique" | "NonZero" | "ScatterElements" | "Loop"
+                "Unique" | "NonZero" | "ScatterElements" | "Loop" | "LSTM"
             )
         })
     })
@@ -153,10 +157,7 @@ fn float_attr(n: &Node, key: &str, default: f32) -> f32 {
         .map_or(default, |a| a.f)
 }
 fn reduction(node: &Node) -> &[u8] {
-    node.attrs
-        .iter()
-        .find(|a| a.name == "reduction")
-        .map_or(b"none", |a| a.s.as_slice())
+    node.string("reduction", b"none")
 }
 fn optional<'a>(x: &[&'a Value], i: usize) -> Option<&'a Value> {
     x.get(i)
@@ -202,6 +203,17 @@ struct Step {
 }
 
 impl Step {
+    fn new(node: Node, inputs: Vec<usize>, outputs: Vec<usize>, body: Option<Program>) -> Self {
+        Self {
+            node,
+            inputs,
+            outputs,
+            body,
+            release: vec![],
+            kernel: math::Kernel::default(),
+        }
+    }
+
     // A nested loop reads its captures at the enclosing Loop step. Track
     // these edges for fusion and storage reuse without changing Loop arity.
     fn reads(&self) -> impl Iterator<Item = &usize> {
@@ -211,18 +223,33 @@ impl Step {
     }
 }
 
+#[derive(Default)]
 struct Slots {
     values: Vec<Value>,
     constants: Vec<bool>,
+    private: Vec<bool>,
 }
 
 impl Slots {
     fn add(&mut self, value: Option<Value>) -> usize {
         self.constants.push(value.is_some());
+        self.private.push(false);
         self.values
             .push(value.unwrap_or_else(|| Value::new(vec![], Data::Missing)));
         self.values.len() - 1
     }
+
+    // Drop a private source as soon as its packed replacement is ready.
+    fn packed(&mut self, source: usize, shape: Shape, data: Vec<f32>) -> usize {
+        let weight = Value::new(shape, data);
+        if self.private[source] {
+            self.values[source] = weight;
+            source
+        } else {
+            self.add(Some(weight))
+        }
+    }
+
     fn program(
         &mut self,
         graph: Graph,
@@ -237,17 +264,19 @@ impl Slots {
             inputs.push(id);
             names.insert(input.name, id);
         }
+        let (readers, nested) = onnx::readers(&graph.nodes, &graph.outputs);
         for t in graph.initializers {
             let mut t = t.into_tensor();
             // A graph input with an initializer accepts an explicit override.
             if names.get(&t.name).is_some_and(|id| inputs.contains(id)) {
                 continue;
             }
-            names.insert(
-                std::mem::take(&mut t.name),
-                self.add(Some(Value::constant(t)?)),
-            );
+            let name = std::mem::take(&mut t.name);
+            let id = self.add(Some(Value::constant(t)?));
+            self.private[id] = !nested && readers.get(&name) == Some(&1);
+            names.insert(name, id);
         }
+        drop(readers);
         for mut node in graph.nodes {
             ensure!(
                 node.domain.is_empty() || node.domain == "ai.onnx",
@@ -315,6 +344,11 @@ impl Slots {
             } else {
                 None
             };
+            if node.op == "LSTM" {
+                steps.push(lstm::prepare(&node, &mut ids, self)?);
+            } else if node.op == "STFT" {
+                stft::prepare(&mut ids, self)?;
+            }
             math::prepare(&node, &mut ids, self)?;
 
             let outputs = node
@@ -329,14 +363,12 @@ impl Slots {
                     id
                 })
                 .collect();
-            steps.push(Step {
-                node,
-                inputs: ids,
-                outputs,
-                body,
-                release: vec![],
-                kernel: math::Kernel::default(),
-            });
+            let mut step = Step::new(node, ids, outputs, body);
+            if matches!(step.node.op.as_str(), "Conv" | "ConvTranspose") {
+                step.kernel.conv =
+                    Some(Box::new(conv::prepare(&step.node, &mut step.inputs, self)?));
+            }
+            steps.push(step);
         }
         let outputs = graph
             .outputs
@@ -352,6 +384,10 @@ impl Slots {
             .copied()
             .filter(|&id| id < start && !self.constants[id])
             .collect();
+        // A WGPU loop runs its entire body in one workgroup.
+        if cpu || start == 1 {
+            math::fuse_rows(&mut steps, &uses, self);
+        }
         if cpu {
             math::fuse(&mut steps, &uses, self);
             index::fuse(&mut steps, &uses, self);
@@ -501,10 +537,9 @@ struct Runner {
     program: Program,
     slots: Vec<Value>,
     constants: Vec<bool>,
-    input: Vec<usize>,
+    inputs: Vec<Outlet>,
     ports: Vec<Port>,
-    #[cfg(not(target_family = "wasm"))]
-    pool: rayon::ThreadPool,
+    pool: Dispatch,
 }
 
 impl Executable for Runner {
@@ -519,15 +554,27 @@ impl Executable for Runner {
                 self.program.scratch.recycle(std::mem::take(&mut out.data));
             }
         }
-        let data = self.program.scratch.copy(input);
-        self.slots[self.program.inputs[0]] = self
-            .program
-            .scratch
-            .value(Shape::from_slice(&self.input), data);
-        #[cfg(not(target_family = "wasm"))]
-        self.pool.install(|| self.program.run(&mut self.slots))?;
-        #[cfg(target_family = "wasm")]
-        self.program.run(&mut self.slots)?;
+        let mut words = input;
+        let scratch = &mut self.program.scratch;
+        for (&slot, port) in self.program.inputs.iter().zip(&self.inputs) {
+            let (src, rest) = words.split_at(input_words(port));
+            words = rest;
+            let shape = Shape::from_slice(port.shape());
+            // A feed exposed as an output remains live until the next call.
+            scratch.release(&mut self.slots[slot].data);
+            self.slots[slot] = if port.is_i64() {
+                let mut data = scratch.buffer::<i64>(src.len() / 2);
+                bytemuck::cast_slice_mut(&mut data).copy_from_slice(src);
+                scratch.value(shape, data)
+            } else {
+                let data = scratch.copy(src);
+                scratch.value(shape, data)
+            };
+        }
+        let mut result = Ok(());
+        self.pool
+            .infer(|| result = self.program.run(&mut self.slots));
+        result?;
         // Check the whole result before publishing any buffers. The padding
         // adapter relies on every declared batch dimension remaining fixed.
         for (&slot, port) in self.program.outputs.iter().zip(&self.ports) {
@@ -580,12 +627,19 @@ impl Executable for Runner {
     }
 }
 
+// Keep integer inputs exact in the shared 32-bit transfer buffer.
+pub(crate) fn input_words(port: &Outlet) -> usize {
+    port.shape().iter().product::<usize>() * if port.is_i64() { 2 } else { 1 }
+}
+
+type Compiled = (Vec<Outlet>, Vec<Outlet>, Box<dyn Executable>);
+
 pub(crate) fn compile(
     model: Model,
     shape: Option<Vec<usize>>,
     shapes: &HashMap<String, Vec<usize>>,
     device: DynamicDevice,
-) -> Result<(Outlet, Vec<Outlet>, Box<dyn Executable>)> {
+) -> Result<Compiled> {
     ensure!(
         model
             .opsets
@@ -594,25 +648,38 @@ pub(crate) fn compile(
         "expected ONNX opset >= 13"
     );
     let graph = model.graph.context("missing graph")?;
-    let [input] = graph.inputs.as_slice() else {
-        bail!("expected a single dynamic input")
-    };
+    ensure!(!graph.inputs.is_empty(), "graph has no inputs");
     ensure!(
-        shapes.keys().all(|k| k == &input.name),
+        shapes
+            .keys()
+            .all(|k| graph.inputs.iter().any(|v| k == &v.name)),
         "unknown input shape override"
     );
-    let declared = Port::read(input)?;
-    let shape = shapes
-        .get(&input.name)
-        .cloned()
-        .or(shape)
-        .unwrap_or_else(|| declared.shape());
-    ensure!(
-        declared.ty == ElementType::Float32 && declared.accepts(&shape) && size(&shape)? > 0,
-        "specify a concrete FP32 input shape for {}",
-        input.name
-    );
-    let input = Outlet::new(input.name.clone(), shape.clone());
+    let mut inputs = Vec::with_capacity(graph.inputs.len());
+    let mut words = 0;
+    for (i, input) in graph.inputs.iter().enumerate() {
+        let port = Port::read(input)?;
+        ensure!(
+            !port.name.is_empty() && inputs.iter().all(|v: &Outlet| v.name() != port.name),
+            "expected unique nonempty input names"
+        );
+        let dims = shapes
+            .get(&port.name)
+            .or(if i == 0 { shape.as_ref() } else { None })
+            .cloned()
+            .unwrap_or_else(|| port.shape());
+        ensure!(
+            matches!(port.ty, ElementType::Float32 | ElementType::Int64)
+                && port.accepts(&dims)
+                && size(&dims)? > 0,
+            "specify a concrete FP32 or INT64 input shape for {}",
+            port.name
+        );
+        let outlet = Outlet::typed(port.name, dims, port.ty);
+        words += input_words(&outlet);
+        ensure!(words <= MAX_ELEMENTS, "inputs exceed storage limit");
+        inputs.push(outlet);
+    }
     let ports = graph
         .outputs
         .iter()
@@ -635,10 +702,7 @@ pub(crate) fn compile(
         size(&dims)?;
         outputs.push(Outlet::typed(port.name.clone(), dims, port.ty));
     }
-    let mut slots = Slots {
-        values: vec![],
-        constants: vec![],
-    };
+    let mut slots = Slots::default();
     slots.add(None);
     let program = slots.program(
         graph,
@@ -662,14 +726,18 @@ pub(crate) fn compile(
                 program,
                 slots: slots.values,
                 constants: slots.constants,
-                input: shape,
+                inputs: inputs.clone(),
                 ports,
                 #[cfg(not(target_family = "wasm"))]
-                pool: crate::cpu::pool(threads)?,
+                pool: Dispatch::new(crate::cpu::pool(threads)?),
+                #[cfg(target_family = "wasm")]
+                pool: Dispatch,
             })
         }
         #[cfg(all(feature = "wgpu", not(target_family = "wasm")))]
-        DynamicDevice::Gpu(context) => gpu::compile(context, program, slots.values, shape, ports)?,
+        DynamicDevice::Gpu(context) => {
+            gpu::compile(context, program, slots.values, &inputs, ports)?
+        }
     };
-    Ok((input, outputs, exec))
+    Ok((inputs, outputs, exec))
 }

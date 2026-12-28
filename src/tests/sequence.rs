@@ -99,6 +99,143 @@ fn additive_attention_masks_apply_per_head() {
     );
 }
 
+fn cache_model(extra_input: (&str, i32, &[i64])) -> Model {
+    let mut op = extension(
+        "GroupQueryAttention",
+        &["q", "k", "v", "past_k", "past_v", "lens", "total"],
+        "out",
+    );
+    op.output.extend(["keys".into(), "values".into()]);
+    op.attrs = vec![int("num_heads", 4), int("kv_num_heads", 2)];
+    let mut m = encode(
+        &[("q", 1, &[2, 1, 4]), ("lens", 6, &[2]), extra_input],
+        vec![op],
+        vec![
+            floats("k", &[2, 1, 2], &[3., 6., 13., 16.]),
+            floats("v", &[2, 1, 2], &[6., 9., 15., 20.]),
+            floats(
+                "past_k",
+                &[2, 2, 2, 1],
+                &[1., 2., 4., 5., 11., 12., 14., 15.],
+            ),
+            floats(
+                "past_v",
+                &[2, 2, 2, 1],
+                &[0., 3., 3., 6., 11., 12., 14., 15.],
+            ),
+        ],
+    );
+    m.graph
+        .as_mut()
+        .unwrap()
+        .outputs
+        .extend(["keys", "values"].map(|name| Value {
+            name: name.into(),
+            ty: None,
+        }));
+    m
+}
+
+#[test]
+fn cache_length_from_shape_is_checked_at_import() {
+    for width in [2, 3] {
+        let mut m = cache_model(("mask", 7, &[2, width]));
+        let g = m.graph.as_mut().unwrap();
+        g.initializers.push(integers("axis", &[1]).into());
+        g.nodes.splice(
+            0..0,
+            [
+                node("Shape", &["mask"], &["shape"]),
+                node("Gather", &["shape", "axis"], &["width"]),
+                node("Cast", &["width"], &["total"]).with_int("to", 6),
+            ],
+        );
+        assert_eq!(Session::from_memory(&m.encode_to_vec()).is_ok(), width == 3);
+    }
+}
+
+fn cache(backend: impl Backend + 'static) {
+    let m = cache_model(("total", 6, &[]));
+    let mut session = Session::builder()
+        .with_backend(backend)
+        .commit_from_memory(&m.encode_to_vec())
+        .unwrap();
+    let q = TensorRef::from_slice([2, 1, 4], &[0.; 8]).unwrap();
+    let lens = TensorRef::from_i32_slice([2], &[2, 1]).unwrap();
+    let mut feeds = inputs![q, lens, TensorRef::from_i32_slice([], &[2]).unwrap()];
+    assert!(session.run(&feeds[..]).is_err());
+    feeds[2].1 = TensorRef::from_i32_slice([], &[3]).unwrap();
+    let out = session.run(feeds).unwrap();
+    assert_eq!(out[0].as_slice(), [3., 3., 6., 6., 13., 13., 17., 17.]);
+    assert_eq!(
+        out[1].as_slice(),
+        [1., 2., 3., 4., 5., 6., 11., 13., 0., 14., 16., 0.]
+    );
+    assert_eq!(
+        out[2].as_slice(),
+        [0., 3., 6., 3., 6., 9., 11., 15., 0., 14., 20., 0.]
+    );
+}
+
+#[test]
+fn cache_appends_at_each_sequence_length() {
+    cache(Cpu::default());
+}
+
+#[cfg(feature = "wgpu")]
+#[test]
+#[ignore = "requires a WGPU adapter"]
+fn gpu_cache_appends_at_each_sequence_length() {
+    cache(crate::gpu::Wgpu);
+}
+
+#[test]
+fn residual_normalization_exposes_sum_and_accepts_bias() -> crate::Result<()> {
+    for with_bias in [false, true] {
+        let mut op = extension(
+            "SkipSimplifiedLayerNormalization",
+            &["x", "skip", "scale"],
+            "out",
+        );
+        if with_bias {
+            op.input.push("bias".into());
+        }
+        op.output.extend(["".into(), "".into(), "sum".into()]);
+        let mut model = encode(
+            &[("x", 1, &[2, 2])],
+            vec![op],
+            vec![
+                floats("skip", &[2, 2], &[-1., 1., 1., -1.]),
+                floats("scale", &[2], &[0.5, 2.]),
+                floats("bias", &[2], &[2., -2.]),
+            ],
+        );
+        model.graph.as_mut().unwrap().outputs.push(Value {
+            name: "sum".into(),
+            ..Default::default()
+        });
+        let mut s = Session::from_memory(&model.encode_to_vec())?;
+        let results = s.infer(&[2., 2., 3., 3.])?;
+        let expected = if with_bias {
+            [3., 1., 6., 0.]
+        } else {
+            [1., 3., 4., 2.]
+        };
+        assert_eq!(results["sum"].as_slice(), expected);
+        for (x, y) in expected
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .zip(results["out"].as_slice().as_chunks::<2>().0)
+        {
+            let rms = ((x[0] * x[0] + x[1] * x[1]) / 2.0_f32 + 1e-5).sqrt();
+            assert!((y[0] - x[0] * 0.5 / rms).abs() < 1e-5);
+            assert!((y[1] - x[1] * 2. / rms).abs() < 1e-5);
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn simplified_normalization_and_tanh_gelu() {
     let mut gelu = node("Gelu", &["norm"], &["out"]);

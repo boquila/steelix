@@ -37,11 +37,20 @@ def suite_scaling(results, models, batch):
 
     for model, groups in results:
         rates = {(device, batch): pair for device, batch, pair in groups}
+        if ("GPU", batch) not in rates:
+            continue
+
+        def sequential(runtime):
+            return tuple(c["backend"] for c in model.get("checks", [])
+                         if c["runtime"] == runtime and c["batch"] == batch
+                         and batch > 1 and c.get("execution_batch") == 1)
 
         yield Scaling(
             models[model["model"]][0],
             tuple(gain(rates, "CPU", rt) for rt in ("steelix", "ort")),
             tuple(gain(rates, "GPU", rt) for rt in ("steelix", "ort")),
+            sequential("steelix"),
+            sequential("ort"),
             windows=(gain(rates, "GPU", "windows"),) if "windows" in rates["GPU", batch] else (),
         )
 

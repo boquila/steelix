@@ -1,12 +1,126 @@
 use super::*;
 use crate::backend::Op;
 
+#[derive(Clone, Copy)]
+pub(super) enum RowOp {
+    Standardize(i64, f32),
+    Snake,
+}
+
 #[derive(Default)]
 pub(super) struct Kernel {
+    pub(super) conv: Option<Box<conv::Plan>>,
+    pub(super) row: Option<RowOp>,
     gather: bool,
     attention: Option<f32>,
     pub(super) gelu: bool,
     pub(super) rotary: Option<rotary::Rotation>,
+}
+
+fn scalar(slots: &Slots, id: usize) -> Option<f32> {
+    let v = &slots.values[id];
+    if v.shape.is_empty()
+        && let Ok(&[x]) = v.floats()
+    {
+        Some(x)
+    } else {
+        None
+    }
+}
+
+// Follow private edges, not instruction order. Other branches can run
+// between the mean, the centered samples and the variance.
+pub(super) fn fuse_rows(steps: &mut Vec<Step>, uses: &HashMap<usize, usize>, slots: &Slots) {
+    let mut producer = vec![usize::MAX; slots.values.len()];
+    let mut remove = vec![false; slots.values.len()];
+    for i in 0..steps.len() {
+        let (earlier, rest) = steps.split_at_mut(i);
+        let step = &mut rest[0];
+        let &[out] = step.outputs.as_slice() else {
+            continue;
+        };
+        producer[out] = i;
+        let source = |id: usize, op: &str, count| {
+            earlier
+                .get(producer[id])
+                .filter(|s| s.node.op == op && uses.get(&id) == Some(&count))
+        };
+        let mean = |id| {
+            let s = source(id, "ReduceMean", 1)?;
+            let (x, axis) = match *s.inputs.as_slice() {
+                [x, a] => (x, slots.values[a].int().ok()?),
+                [x] => {
+                    let &[d] = s.node.attr("axes")?.ints.as_slice() else {
+                        return None;
+                    };
+                    (x, d)
+                }
+                _ => return None,
+            };
+            (attr(&s.node, "keepdims", 1) == 1 && (-8..8).contains(&axis)).then_some((x, axis))
+        };
+        if step.node.op == "Div"
+            && let &[centered, root] = step.inputs.as_slice()
+            && let Some(sub) = source(centered, "Sub", 3)
+            && let &[input, avg] = sub.inputs.as_slice()
+            && let Some((x, axis)) = mean(avg)
+            && x == input
+            && let Some(sqrt) = source(root, "Sqrt", 1)
+            && let &[sum] = sqrt.inputs.as_slice()
+            && let Some(add) = source(sum, "Add", 1)
+            && let &[var, eps] = add.inputs.as_slice()
+            && let Some(epsilon) = scalar(slots, eps)
+            && let Some((square, d)) = mean(var)
+            && d == axis
+            && let Some(mul) = source(square, "Mul", 1)
+            && mul.inputs == [centered, centered]
+        {
+            step.inputs = vec![x];
+            step.kernel.row = Some(RowOp::Standardize(axis, epsilon));
+            for id in [avg, centered, square, var, sum, root] {
+                remove[id] = true;
+            }
+        }
+        // Snake activation: x + gain * sin(frequency * x)^2.
+        if step.node.op == "Add"
+            && let &[a, b] = step.inputs.as_slice()
+        {
+            for (x, residual) in [(a, b), (b, a)] {
+                if let Some(scale) = source(residual, "Mul", 1)
+                    && let &[p, q] = scale.inputs.as_slice()
+                    && let Some((square, gain, pow)) = [(p, q), (q, p)]
+                        .into_iter()
+                        .find_map(|(id, g)| Some((id, g, source(id, "Pow", 1)?)))
+                    && let &[sine, power] = pow.inputs.as_slice()
+                    && scalar(slots, power) == Some(2.)
+                    && let Some(sin) = source(sine, "Sin", 1)
+                    && let &[phase] = sin.inputs.as_slice()
+                    && let Some(mul) = source(phase, "Mul", 1)
+                    && let &[u, v] = mul.inputs.as_slice()
+                    && (u == x || v == x)
+                {
+                    step.inputs = vec![x, if u == x { v } else { u }, gain];
+                    step.kernel.row = Some(RowOp::Snake);
+                    for id in [phase, sine, square, residual] {
+                        remove[id] = true;
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    steps.retain(|s| !remove[s.outputs[0]]);
+}
+
+pub(super) fn transposed(w: &Value, rows: usize, cols: usize) -> Result<Vec<f32>> {
+    let src = w.floats()?;
+    // Prepare weights before starting the session's thread pool.
+    Ok(index::transpose(
+        src,
+        [rows, cols, 1],
+        Vec::with_capacity(src.len()),
+        false,
+    ))
 }
 
 pub(super) fn prepare(n: &Node, ids: &mut [usize], slots: &mut Slots) -> Result<()> {
@@ -33,14 +147,8 @@ pub(super) fn prepare(n: &Node, ids: &mut [usize], slots: &mut Slots) -> Result<
                 let [cols, rows] = w.shape[..] else {
                     bail!("expected weight matrix")
                 };
-                let src = w.floats()?;
-                let mut dst = vec![0f32; src.len()];
-                for j in 0..cols {
-                    for i in 0..rows {
-                        dst[i * cols + j] = src[j * rows + i];
-                    }
-                }
-                ids[1] = slots.add(Some(Value::new(vec![rows, cols], dst)));
+                let dst = transposed(w, cols, rows)?;
+                ids[1] = slots.packed(ids[1], smallvec![rows, cols], dst);
             }
         }
     }
@@ -193,15 +301,25 @@ impl Kernel {
         };
         let mut out = scratch.buffer(len);
         if len > 0 && k > 0 {
-            crate::cpu::execute(
-                &Op::MatMul { m, k, n },
-                |i| if i == 0 { u } else { v },
-                &mut out,
-            );
+            product([m, k, n], u, v, &mut out);
         }
         add_bias(x.get(2).copied(), &mut out, [m, n], 0)?;
         Ok(scratch.value(shape, out))
     }
+}
+
+pub(super) fn product([m, k, n]: [usize; 3], x: &[f32], w: &[f32], dst: &mut [f32]) {
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    if m <= 128
+        && k >= 64
+        && n >= 256
+        && n.is_multiple_of(64)
+        && dst.len() == m * n
+        && crate::cpu::short_matrix([m, k, n], x, w, dst)
+    {
+        return;
+    }
+    crate::cpu::execute(&Op::MatMul { m, k, n }, |i| if i == 0 { x } else { w }, dst);
 }
 
 pub(super) fn fuse(steps: &mut Vec<Step>, uses: &HashMap<usize, usize>, slots: &Slots) {
@@ -230,16 +348,6 @@ pub(super) fn fuse(steps: &mut Vec<Step>, uses: &HashMap<usize, usize>, slots: &
         }
         i += 1;
     }
-    let scalar = |id: usize| {
-        let v = &slots.values[id];
-        if v.shape.is_empty()
-            && let Ok(&[x]) = v.floats()
-        {
-            Some(x)
-        } else {
-            None
-        }
-    };
     let mut i = 0;
     while i + 5 <= steps.len() {
         let [div, erf, add, mul, half] = &steps[i..i + 5] else {
@@ -256,9 +364,9 @@ pub(super) fn fuse(steps: &mut Vec<Step>, uses: &HashMap<usize, usize>, slots: &
             && div.inputs.len() == 2
             && add.inputs.len() == 2
             && half.inputs.len() == 2
-            && scalar(div.inputs[1]) == Some(std::f32::consts::SQRT_2)
-            && scalar(add.inputs[1]) == Some(1.)
-            && scalar(half.inputs[1]) == Some(0.5)
+            && scalar(slots, div.inputs[1]) == Some(std::f32::consts::SQRT_2)
+            && scalar(slots, add.inputs[1]) == Some(1.)
+            && scalar(slots, half.inputs[1]) == Some(0.5)
             && erf.inputs == div.outputs
             && add.inputs[0] == erf.outputs[0]
             && mul.inputs == [div.inputs[0], add.outputs[0]]

@@ -164,11 +164,55 @@ fn hard_swish(steps: &mut Vec<Step>, step: Step, uses: &mut [usize]) -> Step {
     step
 }
 
+// Comparing each label to [0, ..., k-1] makes a one-hot matrix. Its
+// product with a finite table selects one row, or zero for other labels.
+fn one_hot(step: &Step, slots: &[Slot], k: usize) -> Option<usize> {
+    let Op::Binary {
+        kind: Binary::Equal,
+        shape,
+        a,
+        b,
+    } = &step.op
+    else {
+        return None;
+    };
+    let (ids, classes) = match (a.last(), b.last()) {
+        (Some(0), Some(1)) => (step.src[0], step.src[1]),
+        (Some(1), Some(0)) => (step.src[1], step.src[0]),
+        _ => return None,
+    };
+    let labels = slots[classes].initial.as_deref()?;
+    (shape.last() == Some(&k)
+        && k <= 1 << 24
+        && labels.len() == k
+        && labels.iter().enumerate().all(|(i, &x)| x == i as f32))
+    .then_some(ids)
+}
+
 pub(super) fn fuse(plan: &mut Plan) {
     let mut uses = plan.uses();
     let mut steps = Vec::with_capacity(plan.steps.len());
     for step in std::mem::take(&mut plan.steps) {
-        let step = hard_swish(&mut steps, step, &mut uses);
+        let mut step = hard_swish(&mut steps, step, &mut uses);
+        if let Op::MatMul { m, k, n } = step.op
+            && let Some(last) = steps.last_mut()
+            && step.src[0] == last.dst
+            && uses[last.dst] == 1
+            && let Some(ids) = one_hot(last, &plan.slots, k)
+            && plan.slots[ids].size == m
+            && last.len == m * k
+            && step.len == m * n
+            && let Some(table) = plan.slots[step.src[1]].initial.as_deref()
+            && table.len() == k * n
+            && table.iter().all(|v| v.is_finite())
+        {
+            last.op = Op::Map(Map::ClassIndex(k as u32));
+            last.src = vec![ids];
+            last.len = m;
+            plan.slots[last.dst].size = m;
+            step.op = Op::Remap { inner: n };
+            step.src.swap(0, 1);
+        }
         if let Some(input) = erf_gelu(&steps, &step, &plan.slots, &uses) {
             steps.truncate(steps.len() - 4);
             steps.push(Step {

@@ -1,4 +1,4 @@
-use super::dispatch;
+use super::{copy, dispatch};
 use crate::{Result, backend::*, value::Tensor};
 use rayon::prelude::*;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
@@ -28,7 +28,11 @@ use super::pack;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 mod simd;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-pub(super) use simd::{attention_rows, gather::gather_rows};
+pub(super) use simd::{
+    attention_rows,
+    gather::gather_rows,
+    temporal::{convolve_rows, short_matrix, snake_row},
+};
 
 pub(super) struct Cpu {
     pub threads: usize,
@@ -96,6 +100,7 @@ enum Kernel {
 }
 enum Entry {
     Copy,
+    Views,
     Permute(Op),
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     Planar(Box<simd::stem::Planar>),
@@ -313,6 +318,16 @@ impl Backend for Cpu {
         } else {
             Entry::Copy
         };
+        let inputs = if matches!(transform, Entry::Copy) {
+            memory::input_views(graph)
+        } else {
+            Vec::new()
+        };
+        let transform = if inputs.is_empty() {
+            transform
+        } else {
+            Entry::Views
+        };
         let mut kernels = traffic::fuse(graph);
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         if v::enabled() {
@@ -325,7 +340,7 @@ impl Backend for Cpu {
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         let mut kernels = heads::fuse(graph, kernels);
         pipeline::group(graph, &mut kernels);
-        let layout = memory::Layout::imported(&mut plan.0, &kernels)?;
+        let layout = memory::Layout::imported(&mut plan.0, &kernels, inputs)?;
         self.build(plan.0, transform, kernels, layout)
     }
 
@@ -478,19 +493,19 @@ impl Cpu {
                             continue;
                         }
                     }
-                    // In NHWC a complete row of non-overlapping patches is already
-                    // contiguous. Fold its horizontal kernel into the channel axis.
-                    let kw = c.kernel[1];
+                    // NHWC stores each horizontal stride as one contiguous channel
+                    // block, even when adjacent windows overlap.
+                    let stride = c.stride[1];
                     if c.groups == 1
-                        && kw > 1
-                        && kw == c.stride[1]
+                        && stride > 1
+                        && c.kernel[1].is_multiple_of(stride)
                         && c.pad[1] == 0
-                        && c.output[2].checked_mul(kw) == Some(c.input[2])
-                        && c.input[3] <= 4096 / kw
+                        && c.input[2].is_multiple_of(stride)
+                        && c.input[3] <= 4096 / stride
                     {
-                        c.input[2] = c.output[2];
-                        c.input[3] *= kw;
-                        c.kernel[1] = 1;
+                        c.input[2] /= stride;
+                        c.input[3] *= stride;
+                        c.kernel[1] /= stride;
                         c.stride[1] = 1;
                         s.op = Op::Conv(c);
                     }
@@ -647,10 +662,22 @@ impl Executable for Runner {
         "CPU"
     }
     fn run(&mut self, input: &[f32], outputs: &mut [Tensor]) -> Result<()> {
+        self.run_feeds(input, &[], outputs).map(|_| ())
+    }
+    fn borrows_feeds(&self) -> bool {
+        matches!(self.input_transform, Entry::Views)
+    }
+    fn run_feeds<'a>(
+        &'a mut self,
+        input: &[f32],
+        feeds: &[(usize, &[f32])],
+        outputs: &'a mut [Tensor],
+    ) -> Result<&'a [Tensor]> {
         self.pool.infer(|| {
             let buffers = OutputBuffers::bind(&mut self.slots, outputs, &self.bound);
             let target = &mut buffers.slots[self.input.owner][self.input.range.clone()];
             match &self.input_transform {
+                Entry::Views => (),
                 Entry::Copy => copy(&mut target[..input.len()], input),
                 Entry::Permute(op) => execute(op, |_| input, &mut target[..input.len()]),
                 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
@@ -659,7 +686,7 @@ impl Executable for Runner {
             #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
             let rows = &mut self.row_map;
             for (s, &_kernel) in self.steps.iter().zip(&self.kernels) {
-                let (dst, src) = s.split(buffers.slots);
+                let (dst, src) = s.split(buffers.slots, input, feeds);
                 match (_kernel, &s.op) {
                     #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
                     (Kernel::NeonConv, Op::Conv(c)) => {
@@ -907,14 +934,8 @@ impl Executable for Runner {
                 copy(out, &buffers.slots[id][..n]);
             }
         });
-        Ok(())
+        Ok(outputs)
     }
-}
-
-fn copy(dst: &mut [f32], src: &[f32]) {
-    dst.par_chunks_mut(32768)
-        .zip(src.par_chunks(32768))
-        .for_each(|(o, v)| o.copy_from_slice(v));
 }
 
 fn activate(a: Activation, v: f32) -> f32 {
@@ -946,6 +967,79 @@ fn evaluate<'a>(op: &Op, x: &[f32], src: &dyn Fn(usize) -> &'a [f32], dst: &mut 
         return;
     }
     match *op {
+        Op::HalfProjection { k, n, fp16 } => {
+            let weights = &src(1)[..k * n.div_ceil(32) * 16];
+            #[cfg(target_arch = "x86_64")]
+            let can_unpack = !fp16 || !v::NARROW || is_x86_feature_detected!("f16c");
+            #[cfg(target_arch = "aarch64")]
+            let can_unpack = true;
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+            if can_unpack && v::enabled() {
+                // SAFETY: Complete 32-column panels and the matching conversion ISA.
+                unsafe {
+                    let shape = [dst.len() / n, k, n];
+                    if fp16 {
+                        simd::fp16(shape, x, weights, dst);
+                    } else {
+                        simd::linear::<false>(Panels::Direct, shape, x, weights, dst);
+                    }
+                }
+                return;
+            }
+            dst.par_iter_mut().enumerate().for_each(|(i, out)| {
+                *out = x[i / n * k..][..k]
+                    .iter()
+                    .enumerate()
+                    .map(|(j, &a)| a * super::quant::half(weights, k, i % n, j, fp16))
+                    .sum();
+            });
+        }
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        Op::QuantizationRange { len } if len.is_multiple_of(16) && v::enabled() => {
+            let (lo, hi) = x[..len]
+                .par_chunks(32768)
+                // SAFETY: Complete vectors, dispatched to the active SIMD engine.
+                .map(|part| unsafe { simd::range(part) })
+                .reduce(|| (0., 0.), |(lo, hi), (a, b)| (lo.min(a), hi.max(b)));
+            super::quant::parameters(lo, hi, dst);
+        }
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        Op::LinearQuantization {
+            width: 1, signed, ..
+        } if dst.len().is_multiple_of(16) && v::enabled() => {
+            let (scale, zero) = (src(1)[0], src(2)[0]);
+            dst.par_chunks_mut(16384)
+                .zip(x.par_chunks(16384))
+                .for_each(|(dst, x)| {
+                    // SAFETY: Each chunk spans complete SIMD vectors.
+                    unsafe {
+                        simd::quantize(&x[..dst.len()], scale, zero, signed, dst);
+                    }
+                });
+        }
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        Op::MatMulInteger {
+            m,
+            k,
+            n,
+            row_zero: false,
+            column_zero: false,
+        } if k <= super::quant::EXACT_K
+            && m.is_multiple_of(4)
+            && n.is_multiple_of(16)
+            && v::enabled() =>
+        {
+            // SAFETY: The tile covers four rows in one matrix and sixteen whole columns.
+            unsafe {
+                simd::centered([m, k, n], x, src(1), [src(2)[0], src(3)[0]], dst);
+            }
+        }
+        Op::PackedGather { .. }
+        | Op::MatMulNBits { .. }
+        | Op::QuantizationRange { .. }
+        | Op::LinearQuantization { .. }
+        | Op::PackedMatMulInteger { .. }
+        | Op::MatMulInteger { .. } => super::quant::run(op, x, src, dst),
         Op::RmsNorm { width, epsilon } => sequence::rms(width, epsilon, x, src(1), dst),
         Op::CumSum { width, inner } => sequence::cumsum(width, inner, x, dst),
         Op::RotaryEmbedding {
@@ -953,6 +1047,24 @@ fn evaluate<'a>(op: &Op, x: &[f32], src: &dyn Fn(usize) -> &'a [f32], dst: &mut 
             width,
             positions,
         } => sequence::rotary(heads, width, positions, [x, src(1), src(2), src(3)], dst),
+        Op::CacheAppend(cache) => sequence::append(cache, [x, src(1), src(2)], dst),
+        Op::CausalAttention {
+            cache,
+            heads,
+            scale,
+            window,
+            softcap,
+        } => {
+            sequence::causal(
+                cache,
+                heads,
+                scale,
+                window,
+                softcap,
+                [x, src(1), src(2), src(3)],
+                dst,
+            );
+        }
         Op::MultiHeadAttention {
             batch,
             tokens,
@@ -1020,6 +1132,7 @@ fn evaluate<'a>(op: &Op, x: &[f32], src: &dyn Fn(usize) -> &'a [f32], dst: &mut 
             ref b,
         } => {
             let y = src(1);
+            let prelu = |v: f32, w: f32| if v < 0. { v * w } else { v };
             let f = |v: f32, w: f32| match kind {
                 Binary::Add => v + w,
                 Binary::Sub => v - w,
@@ -1027,6 +1140,7 @@ fn evaluate<'a>(op: &Op, x: &[f32], src: &dyn Fn(usize) -> &'a [f32], dst: &mut 
                 Binary::Div => v / w,
                 Binary::IntDiv => (v / w).trunc(),
                 Binary::Max => v.max(w),
+                Binary::PRelu => prelu(v, w),
                 Binary::Pow => {
                     if w == 2. {
                         v * v
@@ -1048,6 +1162,7 @@ fn evaluate<'a>(op: &Op, x: &[f32], src: &dyn Fn(usize) -> &'a [f32], dst: &mut 
                 Binary::Mul => broadcast(x, y, dst, shape, a, b, |x, y| x * y),
                 Binary::Sub => broadcast(x, y, dst, shape, a, b, |x, y| x - y),
                 Binary::Div => broadcast(x, y, dst, shape, a, b, |x, y| x / y),
+                Binary::PRelu => broadcast(x, y, dst, shape, a, b, prelu),
                 _ => broadcast(x, y, dst, shape, a, b, f),
             }
         }
@@ -1346,18 +1461,13 @@ fn conv(c: Conv, x: &[f32], weights: &[f32], bias: &[f32], dst: &mut [f32]) {
     let [kh, kw] = c.kernel;
     let [sy, sx] = c.stride;
     let [py, px] = c.pad;
+    let dot = |sum, x: &[f32], w: &[f32]| x.iter().zip(w).fold(sum, |a, (&x, &w)| a + x * w);
     if oc == 1 && c.kernel == [1, 1] && c.stride == [1, 1] && c.pad == [0, 0] && (h, w) == (oh, ow)
     {
         dst.par_iter_mut()
             .with_min_len(512)
             .zip(x.par_chunks_exact(ic))
-            .for_each(|(v, row)| {
-                let sum = row
-                    .iter()
-                    .zip(weights)
-                    .fold(bias[0], |a, (&x, &w)| a + x * w);
-                *v = activate(c.activation, sum);
-            });
+            .for_each(|(v, row)| *v = activate(c.activation, dot(bias[0], row, weights)));
         return;
     }
     let cin = ic / c.groups;
@@ -1378,6 +1488,13 @@ fn conv(c: Conv, x: &[f32], weights: &[f32], bias: &[f32], dst: &mut [f32]) {
                             continue;
                         }
                         let base = ((i / oh * h + y) * w + u) * ic;
+                        // A single output makes both channel rows contiguous.
+                        // Accumulate in tap order without updating a slice per input.
+                        if oc == 1 {
+                            let off = (r * kw + s) * ic;
+                            p[0] = dot(p[0], &x[base..base + ic], &weights[off..off + ic]);
+                            continue;
+                        }
                         for g in 0..c.groups {
                             if cout == 16 {
                                 let mut acc: [f32; 16] =

@@ -101,7 +101,7 @@ fn tiles_preserve_multipart_outputs_and_rejoin_before_reduction() -> Result<()> 
     let p = graph();
     let mut planned = p.clone();
     let mut kernels = vec![Kernel::Generic; p.steps.len()];
-    let layout = memory::Layout::imported(&mut planned, &kernels)?;
+    let layout = memory::Layout::imported(&mut planned, &kernels, vec![])?;
     assert_eq!(planned.steps[0].len, ROWS * 64 / B);
     assert_eq!(planned.slots[4].size, 2 * ROWS);
     let (_, commands) = layout.lower(&mut planned, &mut kernels)?;
@@ -152,7 +152,7 @@ fn exposed_activations_without_private_savings_stay_full_size() -> Result<()> {
     p.outputs.push(3);
     p.output_shapes.push(vec![B, H, W, 64]);
     let kernels = vec![Kernel::Generic; p.steps.len()];
-    let _ = memory::Layout::imported(&mut p, &kernels)?;
+    let _ = memory::Layout::imported(&mut p, &kernels, vec![])?;
     assert_eq!(p.steps[0].len, ROWS * 64);
     Ok(())
 }
@@ -217,7 +217,7 @@ fn private_convolutions_cross_an_independent_branch() -> Result<()> {
     group(&mut planned, &mut kernels);
     assert_eq!(planned.steps[1].dst, 7);
     assert_eq!(planned.steps[2].dst, 4);
-    let _ = memory::Layout::imported(&mut planned, &kernels)?;
+    let _ = memory::Layout::imported(&mut planned, &kernels, vec![])?;
     assert_eq!(planned.steps[0].len, ROWS * 64 / B);
     let mut runner = Cpu { threads: 2 }.compile_imported(ImportedPlan(p))?;
     let mut out = [
@@ -283,7 +283,7 @@ fn reordered_steps_keep_their_kernel_and_sample_boundaries() -> Result<()> {
         kernels.as_slice(),
         [Kernel::Subpixel(2), Kernel::ChannelsFirst, Kernel::Generic]
     ));
-    let layout = memory::Layout::imported(&mut p, &kernels)?;
+    let layout = memory::Layout::imported(&mut p, &kernels, vec![])?;
     let (input, commands) = layout.lower(&mut p, &mut kernels)?;
     assert_eq!(commands.len(), B * 2 + 1);
     let mut slots: Vec<_> = p.slots.iter().map(|s| vec![0.; s.size]).collect();
@@ -295,13 +295,13 @@ fn reordered_steps_keep_their_kernel_and_sample_boundaries() -> Result<()> {
     for (i, pair) in kernels.as_chunks::<2>().0.iter().enumerate() {
         assert!(matches!(pair, [Kernel::Subpixel(2), Kernel::ChannelsFirst]));
         {
-            let (dst, src) = commands[2 * i].split(&mut slots);
+            let (dst, src) = commands[2 * i].split(&mut slots, &[], &[]);
             assert_eq!(src(0).as_ptr(), start.wrapping_add(i * pixels));
             assert_eq!(src(0).len(), pixels);
             assert_eq!(dst.len(), width);
             assert_eq!(dst.as_ptr(), *scratch.get_or_insert(dst.as_ptr()));
         }
-        let (dst, src) = commands[2 * i + 1].split(&mut slots);
+        let (dst, src) = commands[2 * i + 1].split(&mut slots, &[], &[]);
         assert_eq!(Some(src(0).as_ptr()), scratch);
         assert_eq!(src(0).len(), width);
         assert_eq!(dst.as_ptr(), output.wrapping_add(i * width));
@@ -457,7 +457,7 @@ fn windows_require_a_complete_cycle_of_constant_masks() {
 fn split_window_pipeline_matches_full_batch_after_reuse() -> Result<()> {
     let (mut p, kernels) = window_group();
     let whole = p.clone();
-    let layout = memory::Layout::imported(&mut p, &kernels)?;
+    let layout = memory::Layout::imported(&mut p, &kernels, vec![])?;
     assert_eq!(p.steps[0].len, H * W * 64);
     assert!(matches!(&p.steps[2].op, Op::Permute { shape, .. } if shape[0] == 2));
     assert!(matches!(p.steps[4].op, Op::MatMul { m: 1024, .. }));

@@ -1,25 +1,7 @@
-//! While the CPU fills one page, WGPU can upload the other.
-//! No raw Vulkan handles are used until the final poll.
+//! Upload fixed-plan constants and support restoring them for portable WGPU.
 use super::{Plan, Result, ensure, vk, w};
+use crate::gpu::upload::STAGING_BYTES;
 use std::sync::mpsc::sync_channel;
-
-const STAGING_BYTES: usize = 8 << 20;
-const PAGE: usize = STAGING_BYTES / 2;
-
-// Allocate both pages before taking constants so queue writes remain a fallback.
-fn page(device: &w::Device, mapped: bool) -> Option<w::Buffer> {
-    let oom = device.push_error_scope(w::ErrorFilter::OutOfMemory);
-    let validation = device.push_error_scope(w::ErrorFilter::Validation);
-    let buffer = device.create_buffer(&w::BufferDescriptor {
-        label: None,
-        size: PAGE as u64,
-        usage: w::BufferUsages::MAP_WRITE | w::BufferUsages::COPY_SRC,
-        mapped_at_creation: mapped,
-    });
-    let invalid = pollster::block_on(validation.pop());
-    let exhausted = pollster::block_on(oom.pop());
-    (invalid.is_none() && exhausted.is_none()).then_some(buffer)
-}
 
 fn upload_bytes<'a>(
     data: &'a [f32],
@@ -61,70 +43,20 @@ pub(super) fn upload(
         .iter_mut()
         .zip(ranges)
         .enumerate()
-        .filter_map(|(id, (slot, region))| slot.initial.take().map(|data| (id, data, region)));
-    let mut scratch = Vec::new();
-    if total > STAGING_BYTES as u64
-        && let Some(mut staging) = page(device, true)
-        && let Some(mut spare) = page(device, false)
-    {
-        let (tx, rx) = sync_channel(1);
-        let mut view = staging.get_mapped_range_mut(..)?;
-        let mut encoder = device.create_command_encoder(&Default::default());
-        let mut used = 0;
-        for (id, data, region) in constants {
-            let mut input = upload_bytes(&data, filters.get(&id), region.range, &mut scratch)?;
-            let mut offset = region.offset;
-            while !input.is_empty() {
-                if used == PAGE {
-                    drop(view);
-                    staging.unmap();
-                    // Wait for the previous copy before reusing its page.
-                    let done = tx.clone();
-                    spare.map_async(w::MapMode::Write, .., move |result| {
-                        let _ = done.send(result);
-                    });
-                    device.poll(w::PollType::wait_indefinitely())?;
-                    rx.recv()??;
-                    queue.submit([encoder.finish()]);
-                    std::mem::swap(&mut staging, &mut spare);
-                    view = staging.get_mapped_range_mut(..)?;
-                    encoder = device.create_command_encoder(&Default::default());
-                    used = 0;
-                }
-                // Tensor sizes, offsets and page boundaries are four-byte
-                // aligned. A constant can cross any number of pages.
-                let count = input.len().min(PAGE - used);
-                view.slice(used..used + count)
-                    .copy_from_slice(&input[..count]);
-                encoder.copy_buffer_to_buffer(&staging, used as u64, storage, offset, count as u64);
-                input = &input[count..];
-                used += count;
-                offset += count as u64;
-            }
-        }
-        drop(view);
-        staging.unmap();
-        queue.submit([encoder.finish()]);
-    } else {
-        let mut pending = 0;
-        for (id, data, region) in constants {
-            let input = upload_bytes(&data, filters.get(&id), region.range, &mut scratch)?;
-            let mut offset = region.offset;
-            for chunk in input.chunks(STAGING_BYTES) {
-                queue.write_buffer(storage, offset, chunk);
-                offset += chunk.len() as u64;
-                pending += chunk.len();
-                if pending >= STAGING_BYTES {
-                    queue.submit([]);
-                    device.poll(w::PollType::wait_indefinitely())?;
-                    pending = 0;
-                }
-            }
-        }
-        queue.submit([]);
-    }
-    device.poll(w::PollType::wait_indefinitely())?;
-    Ok(())
+        .filter(|(_, (_, region))| region.range > 0)
+        .filter_map(|(id, (slot, region))| {
+            slot.initial
+                .take()
+                .map(|data| (region.offset, (id, data, region.range)))
+        });
+    crate::gpu::upload::weights(
+        device,
+        queue,
+        storage,
+        total,
+        constants,
+        |(id, data, len), scratch| upload_bytes(data, filters.get(id), *len, scratch),
+    )
 }
 
 // Coherent I/O maps are optional. If the driver declines them, recover the

@@ -6,12 +6,15 @@ use anyhow::{Context, bail, ensure};
 use prost::{Message, bytes::Buf};
 use std::collections::{HashMap, HashSet};
 
+mod branch;
+pub(crate) use branch::{Condition, PathChoice};
 mod external;
 pub(crate) use external::Weights;
 mod fold;
 mod inputs;
 pub(crate) use inputs::{Check, Lookup};
 mod ops;
+mod quant;
 mod sequence;
 type Dims = Vec<usize>;
 const MAX_PADDING: usize = 65_536;
@@ -30,8 +33,11 @@ struct Builder {
     batch: Option<usize>,
     opset: i64,
     integral: HashSet<String>,
-    bytes: HashSet<String>,
+    // Signedness of tensors that store exact bytes in FP32.
+    bytes: HashMap<String, bool>,
+    packed: HashMap<String, (Data, TableFormat)>,
     private_weights: HashSet<usize>,
+    input_extents: HashMap<usize, usize>,
 }
 
 fn size(shape: &[usize]) -> Result<usize> {
@@ -100,6 +106,25 @@ fn broadcast<const N: usize>(builder: &Builder, operands: [&Data; N]) -> Result<
 }
 fn dims(s: &[i64]) -> Result<Dims> {
     s.iter().map(|&x| Ok(usize::try_from(x)?)).collect()
+}
+fn matrix_shape(mut shape: Dims, rhs: &[usize]) -> Result<(Dims, [usize; 3])> {
+    let r = shape.len();
+    let shared = rhs.len() == 2;
+    ensure!(
+        r >= 2
+            && (shared || r == rhs.len() && shape[..r - 2] == rhs[..r - 2])
+            && shape[r - 1] == rhs[rhs.len() - 2],
+        "expected matching MatMul batch dimensions"
+    );
+    let m = if shared {
+        size(&shape[..r - 1])?
+    } else {
+        shape[r - 2]
+    };
+    let k = shape[r - 1];
+    let n = *rhs.last().unwrap();
+    shape[r - 1] = n;
+    Ok((shape, [m, k, n]))
 }
 fn four(s: &[usize]) -> Result<[usize; 4]> {
     Ok(s.try_into()?)
@@ -172,11 +197,66 @@ fn filters_keep_taps_and_partial_panels_in_channel_order() {
     }
 }
 
+// A signal is a single row. Keep its ONNX rank outside spatial kernels.
+fn nchw(s: &[usize]) -> Result<[usize; 4]> {
+    match *s {
+        [n, c, w] => Ok([n, c, 1, w]),
+        _ => four(s),
+    }
+}
 fn channels_last(s: &[usize]) -> Result<[usize; 4]> {
-    let [b, c, h, w] = four(s)?;
+    let [b, c, h, w] = nchw(s)?;
     Ok([b, h, w, c])
 }
+fn spatial_axes(rank: usize, to_nhwc: bool) -> &'static [usize] {
+    match (rank, to_nhwc) {
+        (3, _) => &[0, 2, 1],
+        (_, true) => &[0, 2, 3, 1],
+        (_, false) => &[0, 3, 1, 2],
+    }
+}
+// Per-channel values can be shared or supplied per sample.
+fn channel_stride(x: &Data, bias: &Data) -> Option<usize> {
+    if !x.nhwc {
+        return None;
+    }
+    let tail = &[x.shape[1], 1, 1][..x.shape.len() - 1];
+    match bias.shape.strip_suffix(tail)? {
+        [] | [1] => Some(0),
+        [n] if *n == x.shape[0] => Some(x.shape[1]),
+        _ => None,
+    }
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ResizeMode {
+    Nearest,
+    HalfPixel,
+    TorchHalfPixel,
+    AlignCorners,
+}
+
 impl Node {
+    pub(crate) fn resize_mode(&self) -> Result<ResizeMode> {
+        ensure!(
+            self.attr("axes").is_none()
+                && self.int("antialias", 0) == 0
+                && self.string("keep_aspect_ratio_policy", b"stretch") == b"stretch",
+            "unsupported Resize attributes"
+        );
+        let transform = self.string("coordinate_transformation_mode", b"half_pixel");
+        Ok(match (self.string("mode", b"nearest"), transform) {
+            (b"nearest", b"asymmetric")
+                if self.string("nearest_mode", b"round_prefer_floor") == b"floor" =>
+            {
+                ResizeMode::Nearest
+            }
+            (b"linear", b"half_pixel") => ResizeMode::HalfPixel,
+            (b"linear", b"pytorch_half_pixel") => ResizeMode::TorchHalfPixel,
+            (b"linear", b"align_corners") => ResizeMode::AlignCorners,
+            _ => bail!("unsupported Resize mode or coordinate transform"),
+        })
+    }
+
     // Older schemas can store parameters in attributes that later became
     // inputs. Check the subset before fusing or skipping any nodes.
     fn legacy(&self, opset: i64) -> bool {
@@ -209,7 +289,7 @@ impl Node {
             })
     }
 
-    fn attr(&self, key: &str) -> Option<&Attr> {
+    pub(crate) fn attr(&self, key: &str) -> Option<&Attr> {
         self.attrs.iter().find(|a| a.name == key)
     }
     fn int(&self, key: &str, default: i64) -> i64 {
@@ -219,7 +299,7 @@ impl Node {
         self.attr(key)
             .map_or_else(|| default.to_vec(), |a| a.ints.clone())
     }
-    fn string<'a>(&'a self, key: &str, default: &'a [u8]) -> &'a [u8] {
+    pub(crate) fn string<'a>(&'a self, key: &str, default: &'a [u8]) -> &'a [u8] {
         self.attr(key).map_or(default, |a| &a.s)
     }
     fn arg(&self, i: usize) -> Result<&str> {
@@ -251,12 +331,21 @@ pub fn load_batch(
         inputs,
         outputs,
         ..
-    } = load_from(Model::decode(bytes)?, shape, batch, None, &HashMap::new())?;
+    } = load_from(
+        Model::decode(bytes)?,
+        shape,
+        batch,
+        None,
+        &HashMap::new(),
+        &mut PathChoice::default(),
+    )?;
     Ok((plan, inputs, outputs))
 }
 
 pub(crate) struct Loaded {
     pub plan: Plan,
+    pub conditional: bool,
+    pub specialized: bool,
     pub inputs: Vec<Outlet>,
     pub outputs: Vec<Outlet>,
     pub lookups: Vec<Lookup>,
@@ -269,6 +358,7 @@ pub(crate) fn load_from(
     batch: Option<usize>,
     weights: Weights<'_>,
     named: &HashMap<String, Dims>,
+    choice: &mut PathChoice,
 ) -> Result<Loaded> {
     let opset = m
         .opsets
@@ -277,7 +367,8 @@ pub(crate) fn load_from(
         .context("missing ONNX opset")?
         .version;
     ensure!(opset >= 7, "requires ONNX opset >= 7");
-    let g = m.graph.context("missing ONNX graph")?;
+    let mut g = m.graph.context("missing ONNX graph")?;
+    let inlined = branch::inline(&mut g, choice.taken)?;
     if opset < 11 {
         for n in &g.nodes {
             ensure!(
@@ -303,33 +394,25 @@ pub(crate) fn load_from(
         batch: None,
         opset,
         integral: HashSet::new(),
-        bytes: HashSet::new(),
+        bytes: HashMap::new(),
+        packed: HashMap::new(),
         private_weights: HashSet::new(),
+        input_extents: HashMap::new(),
     };
-    let mut uses = HashMap::new();
-    for key in g
-        .nodes
-        .iter()
-        .flat_map(|n| &n.input)
-        .chain(g.outputs.iter().map(|x| &x.name))
-    {
-        *uses.entry(key).or_insert(0) += 1;
+    let (mut uses, has_subgraphs) = readers(&g.nodes, &g.outputs);
+    if has_subgraphs {
+        branch::count_captures(&g, &mut uses);
     }
     let mut skip = HashSet::new();
     let mut files = external::Files::new(weights)?;
     let mut tables = Vec::new();
-    // Subgraphs may capture outer-scope initializers by name.
-    let has_subgraphs = g
-        .nodes
-        .iter()
-        .any(|n| n.attrs.iter().any(|a| a.g.is_some()));
     let index_feeds: HashSet<&str> = g
         .inputs
         .iter()
         .filter(|v| {
             v.ty.as_ref()
                 .and_then(|ty| ty.tensor.as_ref())
-                .is_some_and(|ty| ty.elem == 7)
+                .is_some_and(|ty| matches!(ty.elem, 6 | 7))
                 && !g.initializers.iter().any(|w| w.name() == v.name)
         })
         .map(|v| v.name.as_str())
@@ -338,10 +421,10 @@ pub(crate) fn load_from(
         let mut t = initializer.into_tensor();
         let name = std::mem::take(&mut t.name);
         // Only lift a gather when the table is exclusively indexed by one
-        // graph input. Other external tensors follow the normal kernel path.
+        // graph input. An If can select a different table for the same input.
         let gather = if !has_subgraphs
-            && t.location == 1
-            && t.dtype == 1
+            && inlined.is_none()
+            && (t.location == 1 && t.dtype == 1 || matches!(t.dtype, 2 | 3))
             && t.dims.len() == 2
             && uses.get(&name) == Some(&1)
             && !g.inputs.iter().any(|v| v.name == name)
@@ -357,18 +440,44 @@ pub(crate) fn load_from(
         } else {
             None
         };
+        let float_lookup = gather.is_some() && t.dtype == 1;
         let table = files
-            .resolve(&mut t, gather.is_some())
+            .resolve(&mut t, float_lookup)
             .with_context(|| name.clone())?;
-        if let (Some(table), Some(node)) = (table, gather) {
-            skip.insert(&node.output[0]);
+        if let Some(node) = gather {
+            let table = if let Some(table) = table {
+                table
+            } else {
+                external::Table::bytes(t)?
+            };
             tables.push((node, table));
+        } else if t.dtype == 2
+            && !has_subgraphs
+            && uses.get(&name) == Some(&1)
+            && !g.inputs.iter().any(|v| v.name == name)
+            && g.nodes
+                .iter()
+                .any(|n| n.op == "MatMulNBits" && n.input.get(1) == Some(&name))
+        {
+            // The input is already bit-packed. Do not expand each byte to FP32.
+            let shape = dims(&t.dims)?;
+            let bytes = quant::bytes(t, size(&shape)?)?;
+            let data = b.packed_blocks(&bytes, shape)?;
+            b.packed
+                .insert(name, (data, TableFormat::Byte { signed: false }));
+        } else if !has_subgraphs
+            && let Some(data) = b.table(&name, &mut t, &g.nodes, &uses, &mut skip)?
+        {
+            b.packed.insert(name, data);
         } else {
             b.constant(&name, t).with_context(|| name.clone())?;
         }
     }
     drop(files);
-    let (inputs, lookups) = b.inputs(&g.inputs, shape, named, batch, tables)?;
+    let (inputs, lookups) = b.inputs(&g.inputs, shape, named, batch, tables, &mut skip)?;
+    if let Some(flag) = inlined {
+        choice.set(b.input_condition(&flag, &inputs)?)?;
+    }
     let mut activations = HashMap::new();
     let producers: HashMap<_, _> = g
         .nodes
@@ -380,7 +489,14 @@ pub(crate) fn load_from(
         .iter()
         .any(|o| o.domain == "com.microsoft" && o.version == 1);
     for n in &g.nodes {
-        let contributed = matches!(n.op.as_str(), "MultiHeadAttention" | "RotaryEmbedding");
+        let contributed = matches!(
+            n.op.as_str(),
+            "MultiHeadAttention"
+                | "GroupQueryAttention"
+                | "RotaryEmbedding"
+                | "SkipSimplifiedLayerNormalization"
+                | "MatMulNBits"
+        );
         ensure!(
             if contributed {
                 extensions && n.domain == "com.microsoft"
@@ -392,8 +508,15 @@ pub(crate) fn load_from(
         );
         ensure!(
             n.output.first().is_some_and(|s| !s.is_empty())
-                && (matches!(n.op.as_str(), "Split" | "TopK")
-                    || n.output[1..].iter().all(String::is_empty)),
+                && (matches!(
+                    n.op.as_str(),
+                    "Split"
+                        | "TopK"
+                        | "DynamicQuantizeLinear"
+                        | "If"
+                        | "SkipSimplifiedLayerNormalization"
+                        | "GroupQueryAttention"
+                ) || n.output[1..].iter().all(String::is_empty)),
             "unsupported outputs for {}",
             n.op
         );
@@ -521,8 +644,7 @@ pub(crate) fn load_from(
         if skip.contains(&n.output[0]) {
             continue;
         }
-        // Avoid even a logical slot for the full resized tensor. Graph
-        // outputs count as uses, but subgraph captures are implicit.
+        // Avoid even a logical slot for the full resized tensor.
         let fused = if n.op == "Resize"
             && !has_subgraphs
             && n.string("mode", b"nearest") == b"linear"
@@ -542,8 +664,13 @@ pub(crate) fn load_from(
         } else {
             None
         };
-        b.evaluate(n, fused)
-            .with_context(|| format!("{} {}", n.op, n.name))?;
+        if n.op == "If" && b.plan.slots[b.get(n.arg(0)?)?.id].initial.is_none() {
+            choice.set(b.input_condition(n.arg(0)?, &inputs)?)?;
+            b.branch(n, choice.taken)?;
+        } else {
+            b.evaluate(n, fused)
+                .with_context(|| format!("{} {}", n.op, n.name))?;
+        }
     }
     let mut outputs = vec![];
     for out in g.outputs {
@@ -568,6 +695,8 @@ pub(crate) fn load_from(
     let checks = b.checks(&inputs)?;
     Ok(Loaded {
         plan: b.plan,
+        conditional: choice.condition.is_some(),
+        specialized: b.batch.is_some(),
         inputs,
         outputs,
         lookups,
@@ -612,22 +741,22 @@ impl Builder {
         let shape = dims(&t.dims)?;
         let len = if shape.contains(&0) { 0 } else { size(&shape)? };
         match t.dtype {
-            1 | 9 => {
-                let v = if t.dtype == 9 {
-                    ensure!(
-                        (t.raw.is_empty() || t.int32_data.is_empty())
-                            && t.floats.is_empty()
-                            && t.ints.is_empty()
-                            && t.raw.len() + t.int32_data.len() == len
-                            && t.raw.iter().all(|&b| b <= 1)
-                            && t.int32_data.iter().all(|&x| matches!(x, 0 | 1)),
-                        "invalid BOOL initializer"
-                    );
+            1..=3 | 9 => {
+                let v = if t.dtype != 1 {
+                    let signed = t.dtype == 3;
+                    if t.dtype != 9 {
+                        self.bytes.insert(key.to_owned(), signed);
+                    }
                     self.integral.insert(key.to_owned());
-                    t.raw
+                    quant::bytes(t, len)?
                         .iter()
-                        .map(|&v| f32::from(v))
-                        .chain(t.int32_data.into_iter().map(|v| v as f32))
+                        .map(|&v| {
+                            if signed {
+                                f32::from(v as i8)
+                            } else {
+                                f32::from(v)
+                            }
+                        })
                         .collect()
                 } else if t.raw.is_empty() {
                     t.floats
@@ -651,8 +780,20 @@ impl Builder {
                     },
                 );
             }
-            7 => {
-                let v = if t.raw.is_empty() {
+            6 | 7 => {
+                let v = if t.dtype == 6 {
+                    if t.raw.is_empty() {
+                        t.int32_data.into_iter().map(i64::from).collect()
+                    } else {
+                        ensure!(t.raw.len() == len * 4, "bad int32 data");
+                        t.raw
+                            .as_chunks::<4>()
+                            .0
+                            .iter()
+                            .map(|&p| i64::from(i32::from_le_bytes(p)))
+                            .collect()
+                    }
+                } else if t.raw.is_empty() {
                     t.ints
                 } else {
                     ensure!(t.raw.len() == len * 8, "bad int64 data");
@@ -663,7 +804,7 @@ impl Builder {
                         .map(|&p| i64::from_le_bytes(p))
                         .collect()
                 };
-                ensure!(v.len() == len, "bad int64 count");
+                ensure!(v.len() == len, "bad integer count");
                 let id = self.buffer(v.iter().map(|&x| x as f32).collect());
                 self.values.insert(
                     key.to_owned(),
@@ -692,7 +833,7 @@ impl Builder {
     // slot and release the old allocation before converting another tensor.
     fn repack(&mut self, id: usize, data: Vec<f32>) -> usize {
         if self.private_weights.remove(&id) {
-            debug_assert_eq!(self.plan.slots[id].size, data.len());
+            self.plan.slots[id].size = data.len();
             self.plan.slots[id].initial = Some(data);
             id
         } else {
@@ -720,6 +861,21 @@ impl Builder {
             dst: d.id,
             len: self.plan.slots[d.id].size,
         });
+    }
+    fn add(&mut self, lhs: Data, rhs: Data) -> Result<Data> {
+        let (shape, [a, b]) = broadcast(self, [&lhs, &rhs])?;
+        let d = self.alloc(shape.clone(), false)?;
+        self.emit(
+            &d,
+            vec![lhs.id, rhs.id],
+            Op::Binary {
+                kind: Binary::Add,
+                shape,
+                a,
+                b,
+            },
+        );
+        Ok(d)
     }
     fn permute(&mut self, x: Data, p: &[usize]) -> Result<Data> {
         let mut sorted = p.to_vec();
@@ -781,15 +937,16 @@ impl Builder {
         if !x.nhwc {
             return Ok(x);
         }
-        x.shape = channels_last(&x.shape)?.to_vec();
-        self.permute(x, &[0, 3, 1, 2])
+        x.shape[1..].rotate_left(1);
+        let order = spatial_axes(x.shape.len(), false);
+        self.permute(x, order)
     }
     fn nhwc(&mut self, x: Data) -> Result<Data> {
         if x.nhwc {
             return Ok(x);
         }
         let shape = x.shape.clone();
-        let mut y = self.permute(x, &[0, 2, 3, 1])?;
+        let mut y = self.permute(x, spatial_axes(shape.len(), true))?;
         y.shape = shape;
         y.nhwc = true;
         Ok(y)
@@ -804,16 +961,51 @@ impl Builder {
                     .context("expected tensor constant")?,
             );
         }
+        if !self.packed.is_empty()
+            && let Some(data) = self.table_op(n)?
+        {
+            self.values.insert(name, data);
+            return Ok(());
+        }
         let x = self.get(n.arg(0)?)?;
         let d = match n.op.as_str() {
+            "MatMulNBits" => self.block_product(n, x)?,
+            "DynamicQuantizeLinear" | "QuantizeLinear" | "DequantizeLinear" | "MatMulInteger" => {
+                self.quant(n, x)?
+            }
             "MultiHeadAttention"
+            | "GroupQueryAttention"
             | "RotaryEmbedding"
             | "SimplifiedLayerNormalization"
+            | "SkipSimplifiedLayerNormalization"
             | "CumSum" => self.sequence(n, x)?,
             "Conv" | "ConvTranspose" | "MaxPool" | "AveragePool" => {
                 self.spatial(n, x, fused.is_some())?
             }
+            "DepthToSpace" => {
+                let [b, c, h, w] = four(&x.shape)?;
+                let r = usize::try_from(n.int("blocksize", 0))?;
+                ensure!(
+                    r > 0 && c > 0 && c.is_multiple_of(r) && (c / r).is_multiple_of(r),
+                    "invalid DepthToSpace block size"
+                );
+                let oc = c / r / r;
+                let mut x = self.nhwc(x)?;
+                // Split channels into a tile and permute its two axes into H,W.
+                let (tail, order) = match n.string("mode", b"DCR") {
+                    b"DCR" => ([r, r, oc], [0, 1, 3, 2, 4, 5]),
+                    b"CRD" => ([oc, r, r], [0, 1, 4, 2, 5, 3]),
+                    _ => bail!("invalid DepthToSpace mode"),
+                };
+                x.shape = vec![b, h, w];
+                x.shape.extend(tail);
+                let mut out = self.permute(x, &order)?;
+                out.shape = vec![b, oc, h * r, w * r];
+                out.nhwc = true;
+                out
+            }
             "Resize" => {
+                ensure!(x.shape.len() == 4, "expected image tensor");
                 // [1,B,H,W] and [B,1,H,W] have identical storage. Treat
                 // each sample as one image while interpolating its pixels.
                 let stacked = self.stacked.contains(n.arg(0)?);
@@ -822,22 +1014,12 @@ impl Builder {
                     x.shape.swap(0, 1);
                 }
                 let x = self.nhwc(x)?;
-                let input = channels_last(&x.shape)?;
-                let linear = n.string("mode", b"nearest") == b"linear";
+                let mut input = channels_last(&x.shape)?;
+                let transform = n.resize_mode()?;
+                let linear = transform != ResizeMode::Nearest;
                 ensure!(
                     !linear || !self.integral.contains(n.arg(0)?),
                     "linear Resize requires a floating-point input"
-                );
-                let transform = n.string("coordinate_transformation_mode", b"half_pixel");
-                ensure!(
-                    n.attr("axes").is_none()
-                        && n.int("antialias", 0) == 0
-                        && n.string("keep_aspect_ratio_policy", b"stretch") == b"stretch"
-                        && (linear && matches!(transform, b"half_pixel" | b"align_corners")
-                            || n.string("mode", b"nearest") == b"nearest"
-                                && transform == b"asymmetric"
-                                && n.string("nearest_mode", b"round_prefer_floor") == b"floor"),
-                    "expected linear half_pixel or align_corners, or asymmetric floor nearest resize"
                 );
                 let [b, h, w, c] = input;
                 let [oh, ow] = if let Some(key) = n.input.get(3).filter(|k| !k.is_empty()) {
@@ -876,6 +1058,32 @@ impl Builder {
                     };
                     [extent(h, s[2])?, extent(w, s[3])?]
                 };
+                // PyTorch uses coordinate zero, instead of the center, on
+                // singleton output axes. Retain the first row or column there.
+                let mut src = x.id;
+                if transform == ResizeMode::TorchHalfPixel && (oh == 1 && h > 1 || ow == 1 && w > 1)
+                {
+                    if oh == 1 {
+                        input[1] = 1;
+                    }
+                    if ow == 1 {
+                        input[2] = 1;
+                    }
+                    let cropped = self.alloc(input.to_vec(), false)?;
+                    self.emit(
+                        &cropped,
+                        vec![src],
+                        Op::Copy {
+                            rows: b * input[1],
+                            width: input[2] * c,
+                            from: 0,
+                            to: 0,
+                            src_pitch: h / input[1] * w * c,
+                            dst_pitch: input[2] * c,
+                        },
+                    );
+                    src = cropped.id;
+                }
                 let output = [b, oh, ow, c];
                 let d = if let Some(max) = fused {
                     ensure!(c <= (1 << 24) + 1, "ArgMax index exceeds FP32 precision");
@@ -899,9 +1107,9 @@ impl Builder {
                         Op::UpsampleArgMax {
                             input,
                             output: [b, oh, ow, 1],
-                            align_corners: transform == b"align_corners",
+                            align_corners: transform == ResizeMode::AlignCorners,
                         }
-                    } else if transform == b"align_corners" {
+                    } else if transform == ResizeMode::AlignCorners {
                         Op::UpsampleAligned { input, output }
                     } else {
                         Op::Upsample { input, output }
@@ -919,7 +1127,7 @@ impl Builder {
                         scale: [oh / h, ow / w],
                     }
                 };
-                self.emit(&d, vec![x.id], op);
+                self.emit(&d, vec![src], op);
                 d
             }
             "Concat" | "Split" | "Slice" => return self.copy(n, x),
@@ -939,38 +1147,39 @@ impl Builder {
                 d
             }
             "Add" | "Sub" | "Mul" | "Div" | "Max" | "Pow" | "Equal" | "GreaterOrEqual"
-            | "Greater" | "Less" | "Mod" | "And" | "Xor" => {
+            | "Greater" | "Less" | "Mod" | "And" | "Xor" | "PRelu" => {
                 ensure!(n.input.len() == 2, "expected two operands");
                 let y = self.get(n.arg(1)?)?;
-                let channel = x.nhwc
-                    && y.shape.len() == 4
-                    && y.shape[2..] == [1, 1]
-                    && y.shape[1] == x.shape[1]
-                    && (y.shape[0] == 1 || y.shape[0] == x.shape[0]);
+                let channel = channel_stride(&x, &y);
                 // A scalar has no spatial order. Keep the image contiguous between
                 // convolutions, including when the scalar is the left operand.
-                let scalar = |v: &Data| v.shape.len() <= 4 && self.plan.slots[v.id].size == 1;
+                let scalar = |v: &Data, image: &Data| {
+                    v.shape.len() <= image.shape.len() && self.plan.slots[v.id].size == 1
+                };
                 let same = x.nhwc && y.nhwc && x.shape == y.shape
-                    || channel
-                    || self.live_image(&x) && scalar(&y)
-                    || self.live_image(&y) && scalar(&x);
+                    || channel.is_some()
+                    || self.live_image(&x) && scalar(&y, &x)
+                    || self.live_image(&y) && scalar(&x, &y);
                 let (x, y) = if same {
                     (x, y)
                 } else {
                     (self.standard(x)?, self.standard(y)?)
                 };
-                let (shape, [mut sa, mut sb]) = broadcast(self, [&x, &y])?;
-                if channel {
-                    let [_, c, h, w] = four(&shape)?;
-                    sa = vec![h * w * c, c, 1];
-                    sb = vec![if y.shape[0] == 1 { 0 } else { c }, 0, 1];
-                }
+                let (mut shape, [mut sa, mut sb]) = broadcast(self, [&x, &y])?;
+                ensure!(n.op != "PRelu" || shape == x.shape, "slope expands input");
                 let d = self.alloc(shape.clone(), same)?;
+                if let Some(stride) = channel {
+                    let [batch, c, h, w] = nchw(&shape)?;
+                    shape = vec![batch, h * w, c];
+                    sa = vec![h * w * c, c, 1];
+                    sb = vec![stride, 0, 1];
+                }
                 let kind = match n.op.as_str() {
                     "Add" => Binary::Add,
                     "Sub" => Binary::Sub,
                     "Mul" => Binary::Mul,
                     "Max" => Binary::Max,
+                    "PRelu" => Binary::PRelu,
                     "Pow" => Binary::Pow,
                     "Equal" => Binary::Equal,
                     "And" => Binary::And,
@@ -988,18 +1197,19 @@ impl Builder {
                     vec![x.id, y.id],
                     Op::Binary {
                         kind,
-                        shape: if channel {
-                            vec![shape[0], shape[2] * shape[3], shape[1]]
-                        } else {
-                            shape
-                        },
+                        shape,
                         a: sa,
                         b: sb,
                     },
                 );
                 d
             }
-            "GlobalMaxPool" => {
+            "GlobalMaxPool" | "GlobalAveragePool" | "ReduceMean"
+                if n.op != "ReduceMean"
+                    || x.nhwc
+                        && n.list("axes", &[]) == [2, 3][..x.shape.len() - 2]
+                        && n.int("keepdims", 1) == 1 =>
+            {
                 let mut shape = x.shape;
                 ensure!(
                     n.input.len() == 1 && shape.len() >= 3,
@@ -1008,45 +1218,22 @@ impl Builder {
                 let width = size(&shape[2..])?;
                 // Convolution stores channels together. Once the spatial
                 // dimensions collapse, both layouts have the same order.
-                let inner = if x.nhwc { shape[1] } else { 1 };
+                let op = if !x.nhwc && n.op == "GlobalAveragePool" {
+                    Op::GlobalAveragePool { spatial: width }
+                } else {
+                    Op::Reduce {
+                        kind: if n.op == "GlobalMaxPool" {
+                            Reduction::Max
+                        } else {
+                            Reduction::Mean
+                        },
+                        width,
+                        inner: if x.nhwc { shape[1] } else { 1 },
+                    }
+                };
                 shape[2..].fill(1);
                 let d = self.alloc(shape, false)?;
-                self.emit(
-                    &d,
-                    vec![x.id],
-                    Op::Reduce {
-                        kind: Reduction::Max,
-                        width,
-                        inner,
-                    },
-                );
-                d
-            }
-            "GlobalAveragePool" | "ReduceMean"
-                if x.nhwc
-                    && (n.op == "GlobalAveragePool"
-                        || n.list("axes", &[]) == [2, 3] && n.int("keepdims", 1) == 1) =>
-            {
-                let [b, c, h, w] = four(&x.shape)?;
-                let d = self.alloc(vec![b, c, 1, 1], false)?;
-                self.emit(
-                    &d,
-                    vec![x.id],
-                    Op::Reduce {
-                        kind: Reduction::Mean,
-                        width: h * w,
-                        inner: c,
-                    },
-                );
-                d
-            }
-            "GlobalAveragePool" => {
-                let mut x = self.standard(x)?;
-                ensure!(x.shape.len() >= 3, "expected spatial dimensions");
-                let spatial = x.shape[2..].iter().product();
-                x.shape[2..].fill(1);
-                let d = self.alloc(x.shape, false)?;
-                self.emit(&d, vec![x.id], Op::GlobalAveragePool { spatial });
+                self.emit(&d, vec![x.id], op);
                 d
             }
             "BatchNormalization" => {
@@ -1111,23 +1298,15 @@ impl Builder {
                         y = self.permute(y, &[1, 0])?;
                     }
                 }
-                let mut s = x.shape;
-                let r = s.len();
-                let shared = y.shape.len() == 2;
-                ensure!(
-                    r >= 2
-                        && (shared || r == y.shape.len() && s[..r - 2] == y.shape[..r - 2])
-                        && s[r - 1] == y.shape[y.shape.len() - 2],
-                    "expected matching MatMul batch dimensions"
-                );
-                let (m, k, cols) = (
-                    if shared { size(&s[..r - 1])? } else { s[r - 2] },
-                    s[r - 1],
-                    *y.shape.last().unwrap(),
-                );
-                s[r - 1] = cols;
+                let (s, [m, k, cols]) = matrix_shape(x.shape, &y.shape)?;
                 let d = self.alloc(s, false)?;
-                self.emit(&d, vec![x.id, y.id], Op::MatMul { m, k, n: cols });
+                if k == 0 {
+                    // The sum over an empty axis is zero, even with a nonempty output.
+                    let slot = &mut self.plan.slots[d.id];
+                    slot.initial = Some(vec![0.; slot.size]);
+                } else {
+                    self.emit(&d, vec![x.id, y.id], Op::MatMul { m, k, n: cols });
+                }
                 if gemm && n.input.len() > 2 && !n.input[2].is_empty() {
                     let bias = self.get(n.arg(2)?)?;
                     ensure!(
@@ -1162,10 +1341,10 @@ impl Builder {
                 );
                 // Convolution buffers already store channels last. An
                 // explicit ONNX layout change can reuse the same storage.
-                if x.shape.len() == 4
+                if (x.nhwc || x.shape.len() == 4)
                     && self.plan.slots[x.id].initial.is_none()
                     && !self.integral.contains(n.arg(0)?)
-                    && (x.nhwc && p == [0, 2, 3, 1] || !x.nhwc && p == [0, 3, 1, 2])
+                    && p == spatial_axes(x.shape.len(), x.nhwc)
                 {
                     Data {
                         id: x.id,
@@ -1415,7 +1594,9 @@ impl Builder {
             }
         };
         let (s, a) = if x.nhwc {
-            (channels_last(&x.shape)?.to_vec(), [0, 3, 1, 2][ax])
+            let mut s = x.shape.clone();
+            s[1..].rotate_left(1);
+            (s, spatial_axes(rank, false)[ax])
         } else {
             (x.shape.clone(), ax)
         };
@@ -1479,15 +1660,24 @@ impl Builder {
         let x = self.nhwc(x)?;
         let input = channels_last(&x.shape)?;
         let [b, h, w, c] = input;
+        let line = x.shape.len() == 3;
+        let pair = |key: &str| -> Result<[usize; 2]> {
+            match n.attr(key).map(|a| a.ints.as_slice()) {
+                None => Ok([1, 1]),
+                Some(&[v]) if line => Ok([1, v.try_into()?]),
+                Some(&[u, v]) if !line => Ok([u.try_into()?, v.try_into()?]),
+                _ => bail!("invalid {key}"),
+            }
+        };
         let ceil = n.int("ceil_mode", 0);
+        let dilation = pair("dilations")?;
         ensure!(
-            n.list("dilations", &[1, 1]) == [1, 1] && (ceil == 0 || ceil == 1 && n.op == "MaxPool"),
+            (dilation == [1, 1]
+                || n.op == "Conv" && dilation.iter().all(|d| (1..=65536).contains(d)))
+                && (ceil == 0 || ceil == 1 && n.op == "MaxPool"),
             "unsupported dilation or ceil mode"
         );
-        let stride: [usize; 2] = dims(&n.list("strides", &[1, 1]))?
-            .try_into()
-            .ok()
-            .context("expected two strides")?;
+        let stride = pair("strides")?;
         let pool = matches!(n.op.as_str(), "MaxPool" | "AveragePool");
         let trans = n.op == "ConvTranspose";
         let auto = n.string("auto_pad", b"NOTSET");
@@ -1498,10 +1688,18 @@ impl Builder {
                     && matches!(auto, b"VALID" | b"SAME_UPPER" | b"SAME_LOWER"),
             "invalid automatic padding"
         );
-        let mut pads = four(&dims(&n.list("pads", &[0; 4]))?)?;
+        let mut pads = if line {
+            let p = dims(&n.list("pads", &[0; 2]))?;
+            ensure!(p.len() == 2, "expected two pads");
+            [0, p[0], 0, p[1]]
+        } else {
+            four(&dims(&n.list("pads", &[0; 4]))?)?
+        };
         ensure!(
             !trans
-                || n.list("output_padding", &[0, 0]) == [0, 0] && n.attr("output_shape").is_none(),
+                || n.attr("output_padding")
+                    .is_none_or(|a| a.ints == [0, 0][line as usize..])
+                    && n.attr("output_shape").is_none(),
             "unsupported ConvTranspose output controls"
         );
         let groups = usize::try_from(n.int("group", 1))?;
@@ -1513,15 +1711,16 @@ impl Builder {
             "invalid convolution attributes"
         );
         let (oc, kh, kw, weight) = if pool {
-            let kernel = dims(&n.list("kernel_shape", &[]))?;
-            ensure!(kernel.len() == 2, "expected two kernel dimensions");
-            (c, kernel[0], kernel[1], 0)
+            ensure!(n.attr("kernel_shape").is_some(), "missing pool kernel");
+            let [kh, kw] = pair("kernel_shape")?;
+            (c, kh, kw, 0)
         } else {
-            let wt = self.get(n.arg(1)?)?;
-            let [co, ci, kh, kw] = four(&wt.shape)?;
+            let wt = self.standard(self.get(n.arg(1)?)?)?;
+            ensure!(wt.shape.len() == x.shape.len(), "weight rank mismatch");
+            let [co, ci, kh, kw] = nchw(&wt.shape)?;
             ensure!(co > 0 && ci > 0, "empty convolution filter");
             ensure!(
-                n.list("kernel_shape", &[kh as i64, kw as i64]) == [kh as i64, kw as i64],
+                n.attr("kernel_shape").is_none() || pair("kernel_shape")? == [kh, kw],
                 "weight shape mismatch"
             );
             if trans
@@ -1553,9 +1752,15 @@ impl Builder {
             kh > 0 && kw > 0 && kh <= 65536 && kw <= 65536,
             "invalid kernel"
         );
+        let [dy, dx] = dilation;
+        let (height, width) = ((kh - 1) * dy + 1, (kw - 1) * dx + 1);
+        ensure!(
+            height.max(width) <= MAX_ELEMENTS,
+            "dilated kernel too large"
+        );
         if matches!(auto, b"SAME_UPPER" | b"SAME_LOWER") {
             // The final window starts at the last stride inside the input.
-            for (axis, (dim, kernel)) in [(h, kh), (w, kw)].into_iter().enumerate() {
+            for (axis, (dim, kernel)) in [(h, height), (w, width)].into_iter().enumerate() {
                 let total = kernel.saturating_sub(1 + (dim - 1) % stride[axis]);
                 pads[axis] = if auto == b"SAME_UPPER" {
                     total / 2
@@ -1594,12 +1799,16 @@ impl Builder {
                 })
             };
             (
-                extent(h, pt, pb, kh, stride[0])?,
-                extent(w, pl, pr, kw, stride[1])?,
+                extent(h, pt, pb, height, stride[0])?,
+                extent(w, pl, pr, width, stride[1])?,
             )
         };
-        let shape = vec![b, oc, oh, ow];
-        let output = channels_last(&shape)?;
+        let shape = if line {
+            vec![b, oc, ow]
+        } else {
+            vec![b, oc, oh, ow]
+        };
+        let output = [b, oh, ow, oc];
         let kernel = [kh, kw];
         if pool {
             let d = self.alloc(shape, true)?;
@@ -1628,6 +1837,7 @@ impl Builder {
         // An identity filter bank extracts overlapping audio frames. Avoid
         // multiplying each sample by a full row of zeros on every call.
         if !trans
+            && dilation == [1, 1]
             && !fuse
             && c == 1
             && w == 1
@@ -1687,9 +1897,48 @@ impl Builder {
             d.nhwc = true;
             Ok(d)
         } else {
+            let x = if dilation == [1, 1] {
+                x
+            } else {
+                self.dilated_windows(x, &mut conv, dilation)?
+            };
             let d = self.alloc(shape, true)?;
             self.emit(&d, vec![x.id, w_id, b_id], Op::Conv(conv));
             Ok(d)
         }
+    }
+
+    // Gather only the sampled taps, in filter order. A pointwise convolution
+    // then reuses the ordinary packed kernels, even with separate groups.
+    fn dilated_windows(&mut self, x: Data, conv: &mut Conv, [dy, dx]: [usize; 2]) -> Result<Data> {
+        let [b, h, w, c] = conv.input;
+        let [_, oh, ow, _] = conv.output;
+        let [kh, kw] = conv.kernel;
+        let inner = c / conv.groups;
+        let shape = vec![b, oh, ow, size(&[kh, kw, c])?];
+        let mut map = Vec::with_capacity(size(&shape)? / inner);
+        for i in 0..b * oh * ow {
+            let y = i / ow % oh * conv.stride[0];
+            let x = i % ow * conv.stride[1];
+            for group in 0..conv.groups {
+                for r in 0..kh {
+                    let v = (y + r * dy).wrapping_sub(conv.pad[0]);
+                    for q in 0..kw {
+                        let u = (x + q * dx).wrapping_sub(conv.pad[1]);
+                        map.push(if v < h && u < w {
+                            let pixel = (i / (oh * ow) * h + v) * w + u;
+                            (pixel * conv.groups + group) as f32
+                        } else {
+                            -1.
+                        });
+                    }
+                }
+            }
+        }
+        conv.input = four(&shape)?;
+        conv.kernel = [1, 1];
+        conv.pad = [0; 2];
+        conv.stride = [1, 1];
+        self.remap(x, shape, map, inner)
     }
 }

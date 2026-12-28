@@ -2,6 +2,15 @@
 
 import csv
 import json
+import os
+
+
+def runner_env():
+    env = os.environ.copy()
+    for key in ("SAVE_OUTPUTS", "ORT_SEQUENTIAL", "ORT_WEBGPU_API", "ORT_PROFILE_PATH",
+                "ORT_CPU_NO_OPT", "ORT_WEBGPU_DEFAULTS"):
+        env.pop(key, None)
+    return env
 
 
 def valid_timing(record, runs=None):
@@ -35,7 +44,7 @@ def read_outputs(folder):
             raise ValueError(f"Invalid or repeated output name {name}")
         seen.add(name)
         path = folder / f"out{i}.bin"
-        if not isinstance(shape, list) or any(type(n) is not int or n <= 0 for n in shape):
+        if not isinstance(shape, list) or any(type(n) is not int or n < 0 for n in shape):
             raise ValueError(f"Invalid shape for {name}: {shape}")
         values = np.fromfile(path, "<f4").reshape(shape)
         if path.stat().st_size != values.nbytes or not np.isfinite(values).all():

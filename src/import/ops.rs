@@ -88,12 +88,18 @@ impl Builder {
         }
         // The kernels store bytes in FP32. Byte arithmetic would need
         // narrowing after each operation, so require a cast before reuse.
-        ensure!(
-            self.bytes.is_empty()
-                || n.op == "Cast"
-                || !n.input.iter().any(|key| self.bytes.contains(key)),
-            "UINT8 values require an explicit Cast before use"
-        );
+        if !self.bytes.is_empty() && n.input.iter().any(|key| self.bytes.contains_key(key)) {
+            match n.op.as_str() {
+                "Cast" | "QuantizeLinear" | "DequantizeLinear" | "MatMulInteger"
+                | "MatMulNBits" => (),
+                "Gather" | "GatherElements" | "Transpose" | "Identity" | "Reshape" | "Slice"
+                | "Squeeze" | "Unsqueeze" => {
+                    let signed = *self.bytes.get(n.arg(0)?).context("expected byte tensor")?;
+                    self.bytes.insert(n.output[0].clone(), signed);
+                }
+                _ => bail!("UINT8 values require an explicit Cast before use"),
+            }
+        }
         let start = self.plan.steps.len();
         let name = &n.output[0];
         let first = n.input.first().is_some_and(|s| self.integral.contains(s));
@@ -102,38 +108,17 @@ impl Builder {
             "Shape" | "Size" | "ArgMax" | "Greater" | "Equal" | "GreaterOrEqual" | "Not"
             | "Less" | "And" | "Xor" => true,
             "Cast" => n.int("to", 1) != 1,
+            "DequantizeLinear" | "DynamicQuantizeLinear" => false,
+            "QuantizeLinear" | "MatMulInteger" => true,
             "ConstantOfShape" => n
                 .attr("value")
                 .and_then(|v| v.t.as_ref())
-                .is_some_and(|t| matches!(t.dtype, 7 | 9)),
+                .is_some_and(|t| matches!(t.dtype, 6 | 7 | 9)),
             "Where" => self.integral.contains(n.arg(1)?),
             _ => first,
         };
         match n.op.as_str() {
-            "If" => {
-                let branch = if self.scalar(n, 0)? != 0. {
-                    "then_branch"
-                } else {
-                    "else_branch"
-                };
-                let g = n
-                    .attr(branch)
-                    .and_then(|a| a.g.as_ref())
-                    .context("missing branch")?;
-                for sub in &g.nodes {
-                    self.evaluate(sub, None)?;
-                }
-                let key = &g.outputs.first().context("missing branch result")?.name;
-                self.values.insert(name.clone(), self.get(key)?);
-                if self.bytes.contains(key) {
-                    self.bytes.insert(name.clone());
-                    self.integral.insert(name.clone());
-                }
-                if let Some(v) = self.ints.get(key) {
-                    self.ints.insert(name.clone(), v.clone());
-                }
-                return Ok(());
-            }
+            "If" => return self.branch(n, self.scalar(n, 0)? != 0.),
             "SplitToSequence" => {
                 let mut split = n.clone();
                 split.op = "Split".into();
@@ -169,6 +154,9 @@ impl Builder {
             _ => self.lower(n, fused)?,
         }
         let steps = &self.plan.steps[start..];
+        for step in steps {
+            step.check_indices(&self.plan.slots, None)?;
+        }
         if !steps.is_empty() && !self.ints.is_empty() {
             for key in &n.input {
                 if let Some(data) = self.values.get(key)
@@ -224,7 +212,6 @@ impl Builder {
     }
 
     fn strided_slice(&mut self, n: &Node, x: Data) -> Result<Data> {
-        let mut x = self.standard(x)?;
         let arg = |i| self.integers(n.arg(i)?);
         let mut shape = x.shape.clone();
         let mut origin = vec![0; shape.len()];
@@ -235,10 +222,6 @@ impl Builder {
             } else {
                 i
             };
-            ensure!(
-                self.batch.is_none() || a != 0 || self.plan.slots[x.id].initial.is_some(),
-                "strided slice across samples"
-            );
             let len = *shape.get(a).context("slice axis")? as i64;
             let step = if n.input.len() > 4 && !n.input[4].is_empty() {
                 *arg(4)?.get(i).context("missing step")?
@@ -256,10 +239,21 @@ impl Builder {
                 step != 0 && (end - start).signum() == step.signum(),
                 "invalid slice"
             );
+            ensure!(
+                self.batch.is_none()
+                    || a != 0
+                    || self.plan.slots[x.id].initial.is_some()
+                    || (start, end, step) == (0, len, 1),
+                "strided slice across samples"
+            );
             origin[a] = start;
             steps[a] = step;
             shape[a] = (end - start).unsigned_abs().div_ceil(step.unsigned_abs()) as usize;
         }
+        if shape == x.shape && steps.iter().all(|&s| s == 1) {
+            return Ok(x);
+        }
+        let x = self.standard(x)?;
         let s = strides(&x.shape);
         let map = (0..size(&shape)?)
             .map(|mut i| {
@@ -271,10 +265,15 @@ impl Builder {
                 j as f32
             })
             .collect();
-        x = self.remap(x, shape, map, 1)?;
-        Ok(x)
+        self.remap(x, shape, map, 1)
     }
-    fn remap(&mut self, x: Data, shape: Dims, map: Vec<f32>, inner: usize) -> Result<Data> {
+    pub(super) fn remap(
+        &mut self,
+        x: Data,
+        shape: Dims,
+        map: Vec<f32>,
+        inner: usize,
+    ) -> Result<Data> {
         ensure!(
             size(&shape)? == map.len() * inner && size(&x.shape)? / inner <= 1 << 24,
             "index map exceeds exact FP32 range"
@@ -292,15 +291,20 @@ impl Builder {
         }
     }
     pub(super) fn extra(&mut self, n: &Node, x: Data) -> Result<Data> {
-        let map_image = self.live_image(&x) && matches!(n.op.as_str(), "Erf" | "Gelu");
-        let mut x = if map_image || matches!(n.op.as_str(), "Shape" | "Size" | "Pad") {
+        let op = n.op.as_str();
+        let map_image = self.live_image(&x) && matches!(op, "Erf" | "Gelu" | "Tanh");
+        let mut x = if map_image || matches!(op, "Shape" | "Size" | "Pad" | "Squeeze" | "Unsqueeze")
+        {
             x
         } else {
             self.standard(x)?
         };
         let rank = x.shape.len();
-        let len = size(&x.shape)?;
-        let op = n.op.as_str();
+        let len = if matches!(op, "Shape" | "Size") && x.shape.contains(&0) {
+            0
+        } else {
+            size(&x.shape)?
+        };
         let (shape, kernel, src) = match op {
             "Size" => return self.fixed(vec![], vec![len as f32]),
             "Shape" => {
@@ -375,6 +379,14 @@ impl Builder {
             }
             "Squeeze" | "Unsqueeze" => {
                 let axes = self.axes(n, 1, &[])?;
+                // Inserting or removing a singleton spatial axis keeps the
+                // channel-last order shared by signals and images.
+                if x.nhwc
+                    && !(matches!((op, rank), ("Squeeze", 4) | ("Unsqueeze", 3))
+                        && matches!(axes.as_slice(), [2 | 3 | -2 | -1]))
+                {
+                    x = self.standard(x)?;
+                }
                 if op == "Unsqueeze" {
                     let mut pos = axes
                         .iter()
@@ -409,7 +421,7 @@ impl Builder {
                 return Ok(x);
             }
             "Cast" if n.int("to", 0) == 2 => {
-                self.bytes.insert(n.output[0].clone());
+                self.bytes.insert(n.output[0].clone(), false);
                 // INT64 literals may lose their low bits in the FP32 buffer.
                 if let Some(values) = self.ints.get(n.arg(0)?) {
                     let bytes = values.iter().map(|&v| f32::from(v as u8)).collect();
@@ -670,6 +682,8 @@ impl Builder {
                     "Exp" => Map::Exp,
                     "Log" => Map::Log,
                     "Sqrt" => Map::Sqrt,
+                    "Tanh" => Map::Tanh,
+                    "Reciprocal" => Map::Reciprocal,
                     "Floor" => Map::Floor,
                     "Ceil" => Map::Ceil,
                     "Not" => Map::Not,
@@ -918,9 +932,8 @@ impl Builder {
                     pos % len
                 } else if (0..len).contains(&pos) {
                     pos
-                } else if n.string("mode", b"constant") == b"reflect" && len > 1 {
-                    let t = pos.rem_euclid(2 * (len - 1));
-                    t.min(2 * (len - 1) - t)
+                } else if n.string("mode", b"constant") == b"reflect" {
+                    reflect(pos, input[k]) as i64
                 } else {
                     valid = false;
                     break;

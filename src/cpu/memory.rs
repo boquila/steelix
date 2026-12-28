@@ -5,16 +5,60 @@ use crate::{Result, arena};
 use anyhow::{Context, ensure};
 use std::ops::Range;
 
+// A packed input is immutable. A whole, contiguous split can simply read
+// its own range until the last consumer, with no copy or extra dispatch.
+pub(super) fn input_views(p: &mut Plan) -> Vec<(usize, Range<usize>)> {
+    if p.input_shape.len() != 1 || p.outputs.contains(&p.input) {
+        return Vec::new();
+    }
+    let mut views = Vec::new();
+    let mut written = vec![false; p.slots.len()];
+    for step in &p.steps {
+        if std::mem::replace(&mut written[step.dst], true) {
+            views.retain(|&(id, _)| id != step.dst);
+        } else if let Op::Copy {
+            rows: 1,
+            from,
+            to: 0,
+            width,
+            ..
+        } = step.op
+            && step.src == [p.input]
+            && step.len == width
+            && p.slots[step.dst].size == width
+            && !p.outputs.contains(&step.dst)
+        {
+            views.push((step.dst, from..from + width));
+        }
+    }
+    if p.steps
+        .iter()
+        .any(|s| s.src.contains(&p.input) && !views.iter().any(|&(id, _)| id == s.dst))
+    {
+        return Vec::new();
+    }
+    if !views.is_empty() {
+        p.steps
+            .retain(|s| s.src != [p.input] || !views.iter().any(|&(id, _)| id == s.dst));
+    }
+    views
+}
+
 // An empty mapping preserves every physical slot of a caller-authored plan.
 #[derive(Default)]
 pub(super) struct Layout {
     arena: usize,
     pipeline: pipeline::Schedule,
     ranges: Vec<Option<Range<usize>>>,
+    feeds: Vec<(usize, Range<usize>)>,
 }
 
 impl Layout {
-    pub(super) fn imported(p: &mut Plan, kernels: &[Kernel]) -> Result<Self> {
+    pub(super) fn imported(
+        p: &mut Plan,
+        kernels: &[Kernel],
+        inputs: Vec<(usize, Range<usize>)>,
+    ) -> Result<Self> {
         let mut spans = vec![(usize::MAX, 0); p.slots.len()];
         spans[p.input].0 = 0;
         // All writes of a multipart concat belong to one lifetime.
@@ -28,7 +72,16 @@ impl Layout {
             spans[id].0 = spans[id].0.min(p.steps.len());
             spans[id].1 = usize::MAX;
         }
-        let pipeline = pipeline::Schedule::plan(p, kernels, &mut spans);
+        // A flat feed buffer has no leading batch axis.
+        let pipeline = if inputs.is_empty() {
+            pipeline::Schedule::plan(p, kernels, &mut spans)
+        } else {
+            pipeline::Schedule::default()
+        };
+        for &(id, _) in &inputs {
+            spans[p.input] = (usize::MAX, 0);
+            spans[id] = (usize::MAX, 0);
+        }
         let mut ids = Vec::new();
         let mut lives = Vec::new();
         for (id, (slot, (first, last))) in p.slots.iter_mut().zip(spans).enumerate() {
@@ -65,6 +118,7 @@ impl Layout {
         Ok(Self {
             arena,
             ranges,
+            feeds: inputs,
             pipeline,
         })
     }
@@ -121,6 +175,14 @@ impl Layout {
             dst.range.end = dst.range.start + s.len;
             let mut src = Vec::with_capacity(s.src.len());
             for id in s.src {
+                if let Some((_, range)) = self.feeds.iter().find(|(slot, _)| *slot == id) {
+                    src.push(Read {
+                        right: false,
+                        index: Some(FEED),
+                        range: range.clone(),
+                    });
+                    continue;
+                }
                 let Target { owner, mut range } = locate(id)?;
                 let (right, index) = if owner < dst.owner {
                     (false, Some(owner))
@@ -158,10 +220,24 @@ pub(super) struct Target {
     pub(super) range: Range<usize>,
 }
 
+const FEED: usize = usize::MAX;
+
 pub(super) struct Read {
     right: bool,
     index: Option<usize>,
     range: Range<usize>,
+}
+
+impl Read {
+    // The usual slot bounds check also routes borrowed inputs.
+    #[inline(never)]
+    fn feed<'a>(&self, input: &'a [f32], views: &[(usize, &'a [f32])]) -> &'a [f32] {
+        assert_eq!(self.index, Some(FEED));
+        match views.binary_search_by_key(&self.range.start, |v| v.0) {
+            Ok(i) => &views[i].1[..self.range.len()],
+            Err(_) => &input[self.range.clone()],
+        }
+    }
 }
 
 pub(super) struct Command {
@@ -178,22 +254,30 @@ impl Command {
     pub(super) fn split<'a>(
         &'a self,
         slots: &'a mut [Vec<f32>],
+        input: &'a [f32],
+        views: &'a [(usize, &'a [f32])],
     ) -> (&'a mut [f32], impl Fn(usize) -> &'a [f32] + 'a) {
         let (before, tail) = slots.split_at_mut(self.dst.owner);
         let (owner, after) = tail.split_first_mut().unwrap();
         let (left, tail) = owner.split_at_mut(self.dst.range.start);
         let (dst, right) = tail.split_at_mut(self.len);
         let sides = [(&*before, &*left), (&*after, &*right)];
-        let src = move |i: usize| -> &'a [f32] {
-            let read = &self.src[i];
-            let (others, part) = sides[usize::from(read.right)];
-            let data = match read.index {
-                Some(j) => &others[j][..],
-                None => part,
-            };
-            &data[read.range.clone()]
-        };
-        (dst, src)
+        (
+            dst,
+            #[inline(always)]
+            move |i: usize| -> &'a [f32] {
+                let read = &self.src[i];
+                let (others, part) = sides[usize::from(read.right)];
+                let data = match read.index {
+                    Some(j) => match others.get(j) {
+                        Some(slot) => slot.as_slice(),
+                        None => return read.feed(input, views),
+                    },
+                    None => part,
+                };
+                &data[read.range.clone()]
+            },
+        )
     }
 }
 
@@ -243,13 +327,42 @@ mod tests {
         }
     }
 
+    #[test]
+    fn packed_feeds_can_borrow_a_mixture_of_contiguous_and_separate_storage() -> Result<()> {
+        let mut p = graph();
+        p.slots[0].size = 32;
+        p.input_shape = vec![32];
+        for (i, step) in p.steps[..2].iter_mut().enumerate() {
+            step.op = Op::Copy {
+                rows: 1,
+                from: i * 16,
+                to: 0,
+                width: 16,
+                src_pitch: 32,
+                dst_pitch: 16,
+            };
+        }
+        let views = input_views(&mut p);
+        let layout = Layout::imported(&mut p, &[], views)?;
+        let (input, steps) = layout.lower(&mut p, &mut vec![])?;
+        assert_eq!(steps.len(), 3);
+        let mut slots: Vec<_> = p.slots.iter().map(|s| vec![0.; s.size]).collect();
+        assert!(input.range.is_empty());
+        let x = [0.; 32];
+        let views = [(16, &[5.; 16][..])];
+        let (_, src) = steps[0].split(&mut slots, &x, &views);
+        assert_eq!(src(0), [0.; 16]);
+        assert_eq!(src(1), [5.; 16]);
+        Ok(())
+    }
+
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     #[test]
     fn aligned_constants_skip_padding_in_imported_and_direct_plans() {
         for imported in [false, true] {
             let mut p = graph();
             let mut layout = if imported {
-                Layout::imported(&mut p, &[]).unwrap()
+                Layout::imported(&mut p, &[], vec![]).unwrap()
             } else {
                 Layout::default()
             };
@@ -263,7 +376,7 @@ mod tests {
                 .into_iter()
                 .map(|s| s.initial.unwrap_or_else(|| vec![0.; s.size]))
                 .collect();
-            let (_, src) = steps[3].split(&mut slots);
+            let (_, src) = steps[3].split(&mut slots, &[], &[]);
             assert_eq!(src(1), [2.; 16]);
         }
     }
@@ -300,7 +413,7 @@ mod tests {
             size: usize::MAX,
             initial: None,
         });
-        let mut layout = Layout::imported(&mut p, &[]).unwrap();
+        let mut layout = Layout::imported(&mut p, &[], vec![]).unwrap();
         assert_eq!(p.slots[7].size, 0);
         assert_eq!(p.slots[layout.arena].size, 48);
         assert_eq!(layout.ranges[0], layout.ranges[3]);
@@ -331,7 +444,7 @@ mod tests {
         }
         second.src = vec![2];
         p.steps.insert(2, second);
-        let layout = Layout::imported(&mut p, &[]).unwrap();
+        let layout = Layout::imported(&mut p, &[], vec![]).unwrap();
         // The first write is simultaneous with the read of the input.
         assert_ne!(layout.ranges[0], layout.ranges[1]);
         p.slots[6].initial.as_mut().unwrap().resize(32, 0.);
@@ -483,7 +596,7 @@ mod tests {
         };
         p.steps[4].src.push(5);
         let mut kernels = vec![Kernel::Generic; p.steps.len()];
-        let layout = Layout::imported(&mut p, &kernels)?;
+        let layout = Layout::imported(&mut p, &kernels, vec![])?;
         let tile = p.steps[0].len;
         assert!(tile < len);
         let parts = len / tile;

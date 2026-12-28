@@ -2,7 +2,7 @@
 use super::{Session, SessionInputs, SessionOutputs};
 use crate::{
     Result,
-    value::{ElementType, InputData},
+    value::{ElementType, TensorData},
 };
 use anyhow::{bail, ensure};
 
@@ -97,12 +97,12 @@ impl PaddedSession {
             bail!("expected a leading batch dimension")
         };
         ensure!(
-            *rows < shape[0] && tail == &shape[1..],
+            (1..shape[0]).contains(rows) && tail == &shape[1..],
             "expected up to {} samples of shape {:?}",
             shape[0],
             &shape[1..]
         );
-        let InputData::Float(src) = x.data else {
+        let TensorData::Float32(src) = x.data else {
             bail!("expected FP32 input")
         };
         self.scratch.clear();

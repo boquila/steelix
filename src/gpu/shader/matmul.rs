@@ -3,6 +3,148 @@ use crate::gpu::join::Layout;
 use crate::gpu::projection::{self, Store, dense};
 use std::fmt::Write;
 
+pub(super) fn pair(fp16: bool) -> &'static str {
+    if fp16 {
+        // Bit expansion keeps half subnormals even on downlevel adapters
+        // that do not support unpack2x16float.
+        "let bits=vec2<u32>(word,word>>16u);
+        let sign=(bits<<vec2<u32>(16u))&vec2<u32>(0x80000000u);
+        let mag=bits&vec2<u32>(0x7fffu);
+        let bias=select(vec2<u32>(0x38000000u),vec2<u32>(0x70000000u),mag>=vec2<u32>(0x7c00u));
+        let normal=(mag<<vec2<u32>(13u))+bias;
+        let subnormal=bitcast<vec2<u32>>(vec2<f32>(mag)*(1.0/16777216.0));
+        let pair=bitcast<vec2<f32>>(sign|select(normal,subnormal,mag<vec2<u32>(1024u)));"
+    } else {
+        "let pair=bitcast<vec2<f32>>(vec2<u32>(word<<16u,word&0xffff0000u));"
+    }
+}
+
+// Each pair holds two columns 16 positions apart. Reduce eight strips
+// along K, preserving the original FP32 values and accumulation type.
+pub(super) fn half_panels(k: usize, n: usize, len: usize, fp16: bool) -> (String, [u32; 2]) {
+    let panels = n.div_ceil(32);
+    let groups = len / n * panels;
+    let gx = groups.min(65535);
+    let pair = pair(fp16);
+    let code = format!(
+        "
+        @group(0) @binding(0) var<storage,read> x:array<f32>;
+        @group(0) @binding(1) var<storage,read> w:array<u32>;
+        @group(0) @binding(2) var<storage,read_write> dst:array<f32>;
+        var<workgroup> partial:array<vec2<f32>,128>;
+        @compute @workgroup_size(128)
+        fn main(@builtin(workgroup_id) g:vec3<u32>,@builtin(local_invocation_index) lane:u32){{
+            let i=g.x+g.y*{gx}u;
+            if i>={groups}u {{ return; }}
+            let row=i/{panels}u;let base=(i%{panels}u)*{k}u;
+            var sum=vec2<f32>(0.);
+            for(var j=lane/16u;j<{k}u;j+=8u){{
+                let word=w[(base+j)*16u+lane%16u];
+                {pair}
+                sum=fma(vec2<f32>(x[row*{k}u+j]),pair,sum);
+            }}
+            partial[lane]=sum;
+            for(var span=64u;span>=16u;span/=2u){{
+                workgroupBarrier();
+                if lane<span {{partial[lane]+=partial[lane+span];}}
+            }}
+            if lane<16u {{
+                let col=i%{panels}u*32u+lane;
+                if col<{n}u {{dst[row*{n}u+col]=partial[lane].x;}}
+                if col+16u<{n}u {{dst[row*{n}u+col+16u]=partial[lane].y;}}
+            }}
+        }}"
+    );
+    (code, [gx as u32, groups.div_ceil(gx) as u32])
+}
+
+// Each lane unpacks one word of a column. Consecutive lanes read
+// consecutive words of both the projection and the input row.
+pub(super) fn blocks(
+    k: usize,
+    n: usize,
+    bits: usize,
+    block: usize,
+    zero_points: bool,
+    len: usize,
+) -> (String, [u32; 2]) {
+    let per_word = 32 / bits;
+    let words = k.div_ceil(per_word);
+    let lanes = words.next_power_of_two().clamp(32, 128);
+    let mask = (1u32 << bits) - 1;
+    let groups = k.div_ceil(block);
+    let stride = block / per_word;
+    let gx = len.min(65535);
+    let (z, zero, output) = if zero_points {
+        (
+            "@group(0) @binding(3) var<storage,read> zeros:array<f32>;",
+            "zeros[group]".to_string(),
+            4,
+        )
+    } else {
+        ("", format!("{}.0", 1 << (bits - 1)), 3)
+    };
+    let fold = super::reduction::fold(lanes, 1, "partial", false);
+    let (ty, acc, calc, finish) = if k.is_multiple_of(per_word) {
+        let mut calc = String::new();
+        for i in (0..per_word).step_by(4) {
+            let [a, b, c, d] = [i, i + 1, i + 2, i + 3].map(|j| j * bits);
+            write!(
+                calc,
+                "{{
+                let q=(vec4<u32>(word)>>vec4<u32>({a}u,{b}u,{c}u,{d}u))&vec4<u32>({mask}u);
+                let weight=(vec4<f32>(q)-vec4<f32>(zero))*scale;
+                sum=fma(x[(row*{k}u+j*{per_word}u+{i}u)/4u],weight,sum);
+            }}"
+            )
+            .unwrap();
+        }
+        ("vec4<f32>", "vec4<f32>(0.)", calc, "dot(sum,vec4<f32>(1.))")
+    } else {
+        (
+            "f32",
+            "0.0",
+            format!(
+                "
+            for(var p=0u;p<{per_word}u;p++){{
+                let idx=j*{per_word}u+p;
+                if idx<{k}u {{
+                    let q=f32((word>>(p*{bits}u))&{mask}u);
+                    sum+=x[row*{k}u+idx]*((q-zero)*scale);
+                }}
+            }}"
+            ),
+            "sum",
+        )
+    };
+    let code = format!(
+        "
+        @group(0) @binding(0) var<storage,read> x:array<{ty}>;
+        @group(0) @binding(1) var<storage,read> w:array<u32>;
+        @group(0) @binding(2) var<storage,read> scales:array<f32>;
+        {z}
+        @group(0) @binding({output}) var<storage,read_write> dst:array<f32>;
+        var<workgroup> partial:array<f32,{lanes}>;
+        @compute @workgroup_size({lanes})
+        fn main(@builtin(workgroup_id) g:vec3<u32>,@builtin(local_invocation_index) lane:u32){{
+            let i=g.x+g.y*{gx}u;
+            if i>={len}u {{ return; }}
+            let row=i/{n}u;let base=(i%{n}u)*{groups}u;
+            var sum={acc};
+            for(var j=lane;j<{words}u;j+={lanes}u){{
+                let group=base+j/{stride}u;
+                let zero={zero};let scale=scales[group];
+                let word=w[base*{stride}u+j];
+                {calc}
+            }}
+            partial[lane]={finish};
+            {fold}
+            if lane==0u {{ dst[i]=partial[0]; }}
+        }}"
+    );
+    (code, [gx as u32, len.div_ceil(gx) as u32])
+}
+
 // Compute up to 64 output channels per workgroup. Stage 16 columns of A and
 // 16 rows of B in shared memory, prefetching the next pair into registers.
 // Clamp the last partial tile within its own matrix so every invocation

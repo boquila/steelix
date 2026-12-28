@@ -1073,7 +1073,6 @@ dependencies = [
 name = "steelix-benchmark"
 version = "0.1.0"
 dependencies = [
- "ndarray",
  "ort",
  "serde_json",
  "stats_alloc",

@@ -245,6 +245,7 @@ fn prepare_ops(op: u32) {
             let n = select(b.len, b.len/2u, pad);
             let axes = arg(3u);
             let steps = arg(4u);
+            if pad && (attr(7u) & 512) != 0 && a.len == 0u { fail(); return; }
             if n > a.rank || b.kind != I64 || (axes.kind != 0u && (axes.len != n || axes.kind != I64)) ||
                (pad && (b.len != n*2u || (axes.kind == 0u && n != a.rank) ||
                         (c.kind != 0u && (c.kind != a.kind || c.len != 1u)))) ||
@@ -265,6 +266,10 @@ fn prepare_ops(op: u32) {
             }
         }
         case OP_Expand: { t = ops_broadcast(a, ops_dims(b)); }
+        case OP_Snake: {
+            if a.kind != F32 || b.kind != F32 || c.kind != F32 { fail(); return; }
+            t = ops_broadcast(ops_broadcast(a,b),c);
+        }
         case OP_Where: {
             if a.kind != BOOL || b.kind != c.kind { fail(); return; }
             t = ops_broadcast(ops_broadcast(b, c), a);
@@ -276,7 +281,8 @@ fn prepare_ops(op: u32) {
                (c.kind != 0u && (c.kind != a.kind || c.len != 1u)) { fail(); return; }
         }
         case OP_Not: { if a.kind != BOOL { fail(); return; } }
-        case OP_Relu, OP_LeakyRelu, OP_Sigmoid, OP_Cos, OP_Sin, OP_Erf, OP_Neg, OP_Floor: {
+        case OP_Relu, OP_LeakyRelu, OP_Sigmoid, OP_Cos, OP_Sin, OP_Erf, OP_Neg, OP_Floor,
+             OP_Tanh, OP_Exp, OP_Atan, OP_Sqrt, OP_Round: {
             if a.kind != F32 && !(op == OP_Floor && a.kind == F64) { fail(); return; }
         }
         default: {
@@ -296,6 +302,59 @@ fn prepare_ops(op: u32) {
         }
     }
     dispatch(alloc(0u, t).len);
+}
+
+fn prepare_resize() {
+    let x = arg(0u);
+    let scales = arg(2u);
+    let sizes = arg(3u);
+    let d = max(1u,x.rank)-1u;
+    let width = x.dims[d];
+    if x.kind != F32 || x.rank == 0u || width == 0u { fail(); return; }
+    var y = x;
+    if sizes.kind != 0u {
+        if scales.len != 0u || sizes.kind != I64 || sizes.rank != 1u || sizes.len != x.rank { fail(); return; }
+        for (var i = 0u; i < d; i++) {
+            if read_i(sizes,i) != i64(x.dims[i]) { fail(); return; }
+        }
+        y.dims[d] = ops_dim(read_i(sizes,d));
+    } else {
+        if scales.kind != F32 || scales.rank != 1u || scales.len != x.rank { fail(); return; }
+        for (var i = 0u; i < d; i++) {
+            if read_f(scales,i) != 1.0 { fail(); return; }
+        }
+        y.dims[d] = u32(f32(width)*read_f(scales,d));
+    }
+    if y.dims[d] == 0u { fail(); return; }
+    dispatch(alloc(0u,y).len);
+}
+
+@compute @workgroup_size(128)
+fn resize(@builtin(global_invocation_id) id: vec3u) {
+    let i = id.x+id.y*65535u*128u;
+    if i >= state.tasks { return; }
+    let x = arg(0u);
+    let y = dst(0u);
+    let d = x.rank-1u;
+    let width = x.dims[d];
+    let len = y.dims[d];
+    let offset = (i/len)*width;
+    let j = f32(i%len);
+    let mode = attr(0u);
+    var scale = f32(f64(len)/f64(width));
+    if arg(2u).len != 0u { scale = read_f(arg(2u),d); }
+    if mode == 0 {
+        let k = min(width-1u,u32(f32(f64(j)/f64(scale))));
+        copy_elem(y,i,x,offset+k);
+        return;
+    }
+    var pos = f32(f64(j+0.5)/f64(scale))-0.5;
+    if mode == 2 && len == 1u { pos = 0.0; }
+    if mode == 3 { pos = f32(f64(j*f32(width-1u))/f64(max(1u,len-1u))); }
+    pos = clamp(pos,0.0,f32(width-1u));
+    let k = min(width-1u,u32(pos));
+    let frac = pos-f32(k);
+    put_f(y,i,(1.0-frac)*read_f(x,offset+k)+frac*read_f(x,offset+min(k+1u,width-1u)));
 }
 
 fn ops_index(a: Tensor, t: Tensor, i: u32) -> u32 {
@@ -378,8 +437,12 @@ fn ops_slice(pad: bool, a: Tensor, b: Tensor, t: Tensor, i: u32) {
         var src: u32;
         if pad {
             let x = i64(col) - read_i(b, k);
-            if x < 0 || x >= i64(a.dims[d]) { ops_fill(t, i, arg(2u)); return; }
-            src = u32(x);
+            if x >= 0 && x < i64(a.dims[d]) { src = u32(x); }
+            else if (attr(7u) & 512) != 0 {
+                let period = max(1u, 2u*(a.dims[d]-1u));
+                let pos = u32(abs(x % i64(period)));
+                src = min(pos, period-pos);
+            } else { ops_fill(t, i, arg(2u)); return; }
         } else {
             let bounds = ops_interval(a.dims[d], k);
             src = u32(bounds.x+i32(col)*bounds.y);
@@ -418,6 +481,11 @@ fn ops_unary(op: u32, x: f32) -> f32 {
         case OP_Floor: { return floor(x); }
         case OP_Cos: { return cos(x); }
         case OP_Sin: { return sin(x); }
+        case OP_Atan: { return atan(x); }
+        case OP_Exp: { return exp(x); }
+        case OP_Sqrt: { return sqrt(x); }
+        case OP_Tanh: { return tanh(x); }
+        case OP_Round: { return round(x); }
         case OP_Relu: { return max(x, 0.0); }
         case OP_LeakyRelu: { return select(x, x*bitcast<f32>(attr(6u)), x < 0.0); }
         case OP_Sigmoid: { return 1.0/(1.0+exp(-x)); }
@@ -511,6 +579,20 @@ fn eval_ops(op: u32, i: u32) {
         case OP_Cast: { ops_cast(a, t, i); }
         case OP_ConstantOfShape: { ops_fill(t, i, b); }
         case OP_Expand: { copy_elem(t, i, a, ops_index(a, t, i)); }
+        case OP_Snake: {
+            let c = arg(2u);
+            let x = read_f(a,ops_index(a,t,i));
+            var phase = x*read_f(b,ops_index(b,t,i));
+            // Some devices reduce large angles in FP32. Keep the low
+            // bits of the phase before evaluating the periodic square.
+            if abs(phase) > 3.0 && abs(phase) < 268435456.0 {
+                let pi = f64(3.141592653589793);
+                let a64 = f64(phase);
+                phase = f32(a64 - round(a64/pi)*pi);
+            }
+            let s = sin(phase);
+            put_f(t,i,x+read_f(c,ops_index(c,t,i))*(s*s));
+        }
         case OP_Concat, OP_Split: { ops_join(op == OP_Split, a, t, i); }
         case OP_Gather, OP_GatherElements: { ops_gather(op == OP_GatherElements, a, b, t, i); }
         case OP_Slice, OP_Pad: { ops_slice(op == OP_Pad, a, b, t, i); }
@@ -563,7 +645,8 @@ fn eval_ops(op: u32, i: u32) {
             }
         }
         case OP_Not: { put_i(t, i, 1-read_i(a, i)); }
-        case OP_Relu, OP_LeakyRelu, OP_Sigmoid, OP_Cos, OP_Sin, OP_Erf, OP_Neg, OP_Floor: {
+        case OP_Relu, OP_LeakyRelu, OP_Sigmoid, OP_Cos, OP_Sin, OP_Erf, OP_Neg, OP_Floor,
+             OP_Tanh, OP_Exp, OP_Atan, OP_Sqrt, OP_Round: {
             if a.kind == F64 { put_d(t, i, floor(read_d(a, i))); }
             else { put_f(t, i, ops_unary(op, read_f(a, i))); }
         }

@@ -41,6 +41,12 @@ pub enum DynamicDevice {
 }
 
 pub trait Backend {
+    /// Target bytes per intermediate when tiling dense image batches.
+    #[doc(hidden)]
+    fn image_workspace(&self) -> u64 {
+        0
+    }
+
     #[doc(hidden)]
     fn dynamic_device(&self) -> Result<DynamicDevice> {
         anyhow::bail!("backend does not support data-dependent shapes")
@@ -55,6 +61,12 @@ pub trait Backend {
     #[doc(hidden)]
     fn compile_imported(&self, plan: ImportedPlan) -> Result<Box<dyn Executable>> {
         self.compile_owned(plan.finish()?)
+    }
+
+    /// An alternative selected by a scalar feed may never run.
+    #[doc(hidden)]
+    fn compile_branch(&self, plan: ImportedPlan) -> Result<Box<dyn Executable>> {
+        self.compile_imported(plan)
     }
 
     fn compile(&self, plan: &Plan) -> Result<Box<dyn Executable>>;
@@ -77,6 +89,24 @@ pub trait Executable: Send {
     /// empty output slice. [Self::run] must still support caller buffers.
     fn lends_outputs(&self) -> bool {
         false
+    }
+
+    /// Imported plans may borrow separate FP32 feeds instead of copying
+    /// through a contiguous buffer. Other backends keep their original ABI.
+    #[doc(hidden)]
+    fn borrows_feeds(&self) -> bool {
+        false
+    }
+
+    #[doc(hidden)]
+    fn run_feeds<'a>(
+        &'a mut self,
+        input: &[f32],
+        feeds: &[(usize, &[f32])],
+        outputs: &'a mut [Tensor],
+    ) -> Result<&'a [Tensor]> {
+        anyhow::ensure!(feeds.is_empty(), "unexpected input views");
+        self.run_borrowed(input, outputs)
     }
 
     /// Return every tensor in ONNX order and shape, readable until the
@@ -131,6 +161,7 @@ pub enum Binary {
     IntDiv,
     Pow,
     Max,
+    PRelu,
     Equal,
     And,
     Xor,
@@ -149,6 +180,10 @@ pub enum Map {
     Exp,
     Log,
     Sqrt,
+    Reciprocal,
+    Tanh,
+    /// An exact class index or the negative padding marker for Remap.
+    ClassIndex(u32),
     Floor,
     Ceil,
     Trunc,
@@ -167,6 +202,15 @@ pub enum Map {
     /// HardSwish between two scalar affine transforms.
     AffineHardSwish([f32; 4]),
 }
+pub(crate) fn reflect(x: i64, width: usize) -> usize {
+    if width == 1 {
+        return 0;
+    }
+    let period = 2 * (width as i64 - 1);
+    let pos = x.rem_euclid(period);
+    pos.min(period - pos) as usize
+}
+
 #[derive(Debug, Clone, Copy)]
 pub enum Reduction {
     Sum,
@@ -174,6 +218,20 @@ pub enum Reduction {
     L2,
     Max,
     ArgMax,
+}
+#[derive(Debug, Clone, Copy)]
+pub enum TableFormat {
+    Byte { signed: bool },
+    Half { fp16: bool },
+}
+
+/// The cache stores heads contiguously, the new projection stores tokens contiguously.
+#[derive(Debug, Clone, Copy)]
+pub struct KvCache {
+    pub tokens: usize,
+    pub total: usize,
+    pub heads: usize,
+    pub width: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -211,6 +269,14 @@ pub enum Op {
         width: usize,
         scale: f32,
     },
+    CacheAppend(KvCache),
+    CausalAttention {
+        cache: KvCache,
+        heads: usize,
+        scale: f32,
+        window: usize,
+        softcap: f32,
+    },
     LayerNorm {
         width: usize,
         epsilon: f32,
@@ -226,6 +292,18 @@ pub enum Op {
         width: usize,
         inner: usize,
         indices: usize,
+    },
+    /// Gather whole rows of a losslessly packed table.
+    PackedGather {
+        width: usize,
+        inner: usize,
+        format: TableFormat,
+    },
+    /// Multiply by the transpose of a table of exact FP16 or BF16 panels.
+    HalfProjection {
+        k: usize,
+        n: usize,
+        fp16: bool,
     },
     /// Independent row indices for each outer block of a batched table.
     GatherRows {
@@ -364,6 +442,36 @@ pub enum Op {
         m: usize,
         k: usize,
         n: usize,
+    },
+    /// Scale and zero point of the input, including zero in its range.
+    QuantizationRange {
+        len: usize,
+    },
+    /// None decodes bytes. Otherwise encode to signed or unsigned bytes.
+    LinearQuantization {
+        width: usize,
+        inner: usize,
+        signed: Option<bool>,
+    },
+    MatMulInteger {
+        m: usize,
+        k: usize,
+        n: usize,
+        row_zero: bool,
+        column_zero: bool,
+    },
+    /// Unsigned rows times signed 4-byte groups with column sums appended.
+    PackedMatMulInteger {
+        k: usize,
+        n: usize,
+    },
+    /// Weight-only quantization, packed along K in output-major order.
+    MatMulNBits {
+        k: usize,
+        n: usize,
+        bits: usize,
+        block: usize,
+        zero_points: bool,
     },
     MaxPool {
         average: bool,

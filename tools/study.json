@@ -758,5 +758,119 @@
       "source": "https://raw.githubusercontent.com/boquila/boquilahub/ae2bc6ac40d9d9dd9d88e8f92ca592baf44f4d55/tests/assets/combined.mp3",
       "sha256": "2dcf3c7100b1e5514622a75612d0b91a011e595587f966e609e755fada2e6949"
     }
+  },
+  "other": {
+    "models": {
+      "minilm": {
+        "label": "MiniLM",
+        "task": "Text embeddings",
+        "sample": "First sentence of passages.json at 32 tokens",
+        "source": "https://huggingface.co/sentence-transformers/all-MiniLM-L6-v2/resolve/1110a243fdf4706b3f48f1d95db1a4f5529b4d41/onnx/model.onnx",
+        "sha256": "6fd5d72fe4589f189f8ebc006442dbb529bb7ce38f8082112682524616046452",
+        "case_sha256": "49a06693fd0dec14270f1d49a5a7b5a8cc76c50dc017eeaf0441ea5ba5cee99a"
+      },
+      "minilm-int8": {
+        "label": "MiniLM INT8",
+        "task": "Text embeddings",
+        "sample": "Same sentences and tokenizer as MiniLM",
+        "source": "https://huggingface.co/sentence-transformers/all-MiniLM-L6-v2/resolve/1110a243fdf4706b3f48f1d95db1a4f5529b4d41/onnx/model_quint8_avx2.onnx",
+        "sha256": "b941bf19f1f1283680f449fa6a7336bb5600bdcd5f84d10ddc5cd72218a0fd21",
+        "case_sha256": "49a06693fd0dec14270f1d49a5a7b5a8cc76c50dc017eeaf0441ea5ba5cee99a"
+      },
+      "u2netp": {
+        "label": "U²-Netp",
+        "task": "Background removal",
+        "sample": "Study photos at 320 × 320",
+        "source": "https://github.com/danielgatis/rembg/releases/download/v0.0.0/u2netp.onnx",
+        "sha256": "309c8469258dda742793dce0ebea8e6dd393174f89934733ecc8b14c76f4ddd8",
+        "case_sha256": "6c164f7d3f878a69fb5a5493524f7f7b6809fab5cd065b84a66be442c93dc7e7",
+        "fixed": true
+      },
+      "realesrgan": {
+        "label": "Real-ESRGAN",
+        "task": "4× enlargement",
+        "sample": "Study photos at 128 × 128",
+        "source": "https://huggingface.co/CoderViking/realesr-general-x4v3-onnx/resolve/c6a971706797c7502945a2b4c4274fce4900d4ab/realesr-general-x4v3.onnx",
+        "sha256": "1940a93ee08283a0a7286183186357b1688fe9fa8ede74604b424586aaddf112",
+        "case_sha256": "b562ff6eeaaee31686059778f36332e5690486931190abe9792db149c0d46726",
+        "fixed": true
+      },
+      "magika": {
+        "label": "Magika",
+        "task": "File identification",
+        "sample": "First and last 1,024 bytes of the seven study media files and minilm.json",
+        "source": "https://raw.githubusercontent.com/google/magika/d7f66fcfe86935b715c2e44e5d7f5168d02b661a/assets/models/standard_v3_3/model.onnx",
+        "sha256": "fe2d2eb49c5f88a9e0a6c048e15d6ffdf86235519c2afc535044de433169ec8c",
+        "case_sha256": "56bb14ca78fb6304652e6b61399ab3c03cd197fe9712794026a7a97684e3c912"
+      },
+      "silero-vad": {
+        "label": "Silero VAD",
+        "task": "Speech detection",
+        "sample": "32 ms windows of jfk.flac at 16 kHz plus 64 preceding samples and zero state",
+        "source": "https://raw.githubusercontent.com/snakers4/silero-vad/v6.3/src/silero_vad/data/silero_vad.onnx",
+        "sha256": "f6f4407b41e05e277e7f5cfd9b9ae957b1dfe763c6076a934734c0b448e09b31",
+        "case_sha256": "330cbd21f2811245095219b46f4de25fdd858ee1d800242e6cbad750c2dfbe03"
+      },
+      "whisper-encoder": {
+        "label": "Whisper encoder",
+        "task": "Speech features",
+        "sample": "jfk.flac in 30 s windows at 16 kHz, 80 mel bands",
+        "source": "https://huggingface.co/onnx-community/whisper-tiny.en/resolve/794207fec2761281fe63a23a94b7e9f53a4efbc1/onnx/encoder_model.onnx",
+        "sha256": "8c361b9430a5ef6619ee64b7fe06c725df19f36d508cc8b847064b34a888a3fe",
+        "case_sha256": "af4b00b80a57512c4ec8c4dd0dde9f49bf88a7943d254a314b34573b4e310507"
+      },
+      "whisper-decoder": {
+        "label": "Whisper decoder",
+        "task": "Cached speech token",
+        "sample": "One decode step with [50257, 50362] cached, the first generated token as input and jfk.flac encoded",
+        "source": "https://huggingface.co/onnx-community/whisper-tiny.en/resolve/794207fec2761281fe63a23a94b7e9f53a4efbc1/onnx/decoder_model_merged.onnx",
+        "sha256": "33581ce4a48f9a59dad036a3939a24f290e0756e05387b977fe6f613460b495e",
+        "case_sha256": "13ce36ce31e5c2f04d422f74c5697254e2d414c2730ce6ed0cb269848bced998"
+      },
+      "kokoro": {
+        "label": "Kokoro",
+        "task": "Speech synthesis",
+        "sample": "Hello, world! at speed 1 with af_heart",
+        "source": "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX/resolve/1939ad2a8e416c0acfeecc08a694d14ef25f2231/onnx/model.onnx",
+        "sha256": "8fbea51ea711f2af382e88c833d9e288c6dc82ce5e98421ea61c058ce21a34cb",
+        "case_sha256": "612c853459ee5ec142bd613a8be419c58d63418314ad1557b208b35e68e81f72",
+        "fixed": true,
+        "phonemes": "həlˈoʊ, wˈɜːld!"
+      },
+      "smollm2": {
+        "label": "SmolLM2 Q4",
+        "task": "Cached text token",
+        "sample": "One decode step with 16 tokens from passages.json cached and the first generated token as input",
+        "source": "https://huggingface.co/HuggingFaceTB/SmolLM2-135M-Instruct/resolve/12fd25f77366fa6b3b4b768ec3050bf629380bac/onnx/model_q4.onnx",
+        "sha256": "933577110303a2964096d19b6f15d3b4639bef7f99481ac0b61d9f3ad72f392a",
+        "case_sha256": "7c97ea7951ae9a3bc6060318438b03dfd118fc0e672f45d5d5d362c471eb33a0"
+      }
+    },
+    "assets": {
+      "minilm.json": {
+        "source": "https://huggingface.co/sentence-transformers/all-MiniLM-L6-v2/resolve/1110a243fdf4706b3f48f1d95db1a4f5529b4d41/tokenizer.json",
+        "sha256": "be50c3628f2bf5bb5e3a7f17b1f74611b2561a3a27eeab05e5aa30f411572037"
+      },
+      "smollm2.json": {
+        "source": "https://huggingface.co/HuggingFaceTB/SmolLM2-135M-Instruct/resolve/12fd25f77366fa6b3b4b768ec3050bf629380bac/tokenizer.json",
+        "sha256": "9ca9acddb6525a194ec8ac7a87f24fbba7232a9a15ffa1af0c1224fcd888e47c"
+      },
+      "kokoro.json": {
+        "source": "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX/resolve/1939ad2a8e416c0acfeecc08a694d14ef25f2231/tokenizer.json",
+        "sha256": "77a02c8e164413299b4b4c403b14f8e0e1c1b727db4d46a09d6327b861060a34"
+      },
+      "af_heart.bin": {
+        "source": "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX/resolve/1939ad2a8e416c0acfeecc08a694d14ef25f2231/voices/af_heart.bin",
+        "sha256": "d583ccff3cdca2f7fae535cb998ac07e9fcb90f09737b9a41fa2734ec44a8f0b"
+      },
+      "jfk.flac": {
+        "source": "https://raw.githubusercontent.com/openai/whisper/86098128c0b4f24f0e2aa2994de830614b474227/tests/jfk.flac",
+        "sha256": "63a4b1e4c1dc655ac70961ffbf518acd249df237e5a0152faae9a4a836949715"
+      },
+      "mel_filters.npz": {
+        "source": "https://raw.githubusercontent.com/openai/whisper/86098128c0b4f24f0e2aa2994de830614b474227/whisper/assets/mel_filters.npz",
+        "sha256": "7450ae70723a5ef9d341e3cee628c7cb0177f36ce42c44b7ed2bf3325f0f6d4c"
+      }
+    }
   }
 }

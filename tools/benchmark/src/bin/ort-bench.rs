@@ -4,7 +4,30 @@ use ort::{
     value::TensorRef,
 };
 use std::{hint::black_box, time::Instant};
-use steelix_benchmark::{Case, Input, Result};
+use steelix_benchmark::{Case, Input, Result, Values, check_order};
+
+fn feeds<'a, 'b>(
+    input: &'a [Input],
+    views: &'b mut Vec<SessionInputValue<'a>>,
+    sample: usize,
+    count: usize,
+) -> Result<&'b [SessionInputValue<'a>]> {
+    fn part<T>(v: &[T], i: usize, n: usize) -> &[T] {
+        let len = v.len() / n;
+        &v[i * len..(i + 1) * len]
+    }
+    views.clear();
+    for x in input {
+        let dims = x.shape.as_slice();
+        views.push(match &x.values {
+            Values::Float(v) => TensorRef::from_array_view((dims, part(v, sample, count)))?.into(),
+            Values::Int32(v) => TensorRef::from_array_view((dims, part(v, sample, count)))?.into(),
+            Values::Int64(v) => TensorRef::from_array_view((dims, part(v, sample, count)))?.into(),
+            Values::Bool(v) => TensorRef::from_array_view((dims, part(v, sample, count)))?.into(),
+        });
+    }
+    Ok(views)
+}
 
 // Inspect the devices assigned to the graph boundaries.
 fn gpu_name(session: &Session) -> Result<String> {
@@ -12,14 +35,20 @@ fn gpu_name(session: &Session) -> Result<String> {
     use std::{ffi::CStr, ptr};
     let api = ort::api();
     let outputs = session.outputs().len();
-    let mut devices = vec![ptr::null(); outputs];
-    // SAFETY: the slice has space for all outputs. All returned pointers
+    let inputs = session.inputs().len();
+    let mut devices = vec![ptr::null(); outputs + inputs];
+    // SAFETY: the slices have space for each port. All returned pointers
     // are borrowed from the live session and checked before dereferencing.
     unsafe {
         ort::Error::result_from_status((api.SessionGetEpDeviceForOutputs)(
             session.ptr(),
             devices.as_mut_ptr(),
-            devices.len(),
+            outputs,
+        ))?;
+        ort::Error::result_from_status((api.SessionGetEpDeviceForInputs)(
+            session.ptr(),
+            devices[outputs..].as_mut_ptr(),
+            inputs,
         ))?;
         let mut names = Vec::new();
         for device in devices {
@@ -31,7 +60,7 @@ fn gpu_name(session: &Session) -> Result<String> {
                 return Err("missing hardware device".into());
             }
             if (api.HardwareDevice_Type)(hw) != OrtHardwareDeviceType::OrtHardwareDeviceType_GPU {
-                return Err("ORT output is not assigned to a GPU".into());
+                continue;
             }
             let metadata = (api.HardwareDevice_Metadata)(hw);
             if metadata.is_null() {
@@ -49,7 +78,7 @@ fn gpu_name(session: &Session) -> Result<String> {
             );
         }
         if names.is_empty() {
-            return Err("no output assigned to a GPU".into());
+            return Err("no input or output assigned to a GPU".into());
         }
         names.sort();
         names.dedup();
@@ -101,45 +130,25 @@ fn arena_counters(session: &Session, gpu: bool) -> impl Fn() -> serde_json::Valu
     move || serde_json::json!({"cpu":cpu.as_ref().and_then(stats),"webgpu":webgpu.as_ref().and_then(stats)})
 }
 fn main() -> Result<()> {
-    let (case, input) = Case::read(
+    let (mut case, mut input) = Case::read(
         #[cfg(msvc_heap)]
         // SAFETY: first action on the main thread, before starting workers.
         unsafe {
             steelix_benchmark::heap::install()?
         },
     )?;
-    let mut shape = case.shape.clone();
+    let mut views = Vec::with_capacity(input.len());
     let sequential = std::env::var_os("ORT_SEQUENTIAL").is_some();
+    let mut count = 1;
     if sequential {
-        shape[0] = 1;
+        count = *input[0].shape.first().ok_or("expected batched inputs")?;
+        if count == 0 || !input.iter().all(|i| i.shape.first() == Some(&count)) {
+            return Err("inconsistent batch".into());
+        }
+        for i in &mut input {
+            i.shape[0] = 1;
+        }
     }
-    let stride = shape.iter().product();
-    let dims = shape.as_slice();
-    match &input {
-        Input::Float(data) => benchmark(case, sequential, data.chunks_exact(stride), |x| {
-            Ok(ort::inputs![TensorRef::from_array_view((dims, x))?])
-        }),
-        Input::Tokens { ids, mask } => benchmark(
-            case,
-            sequential,
-            ids.chunks_exact(stride).zip(mask.chunks_exact(stride)),
-            |(ids, mask)| {
-                Ok(ort::inputs![
-                    TensorRef::from_array_view((dims, ids))?,
-                    TensorRef::from_array_view((dims, mask))?,
-                ])
-            },
-        ),
-    }
-}
-
-fn benchmark<'a, T: Copy, const N: usize>(
-    mut case: Case,
-    sequential: bool,
-    samples: impl Iterator<Item = T> + Clone,
-    feeds: impl Fn(T) -> Result<[SessionInputValue<'a>; N]>,
-) -> Result<()> {
-    let first = samples.clone().next().ok_or("empty input")?;
     let profile = std::env::var_os("ORT_PROFILE_PATH");
     let baseline = std::env::var_os("ORT_CPU_NO_OPT").is_some();
     if (profile.is_some() || baseline) && std::env::var_os("SAVE_OUTPUTS").is_none() {
@@ -159,9 +168,10 @@ fn benchmark<'a, T: Copy, const N: usize>(
         if let Some(api) = api {
             provider = provider.with_dawn_backend_type(api);
         }
-        builder = builder
-            .with_execution_providers([provider.build().error_on_failure()])?
-            .with_disable_cpu_fallback()?;
+        builder = builder.with_execution_providers([provider.build().error_on_failure()])?;
+        if std::env::var_os("ORT_WEBGPU_DEFAULTS").is_none() {
+            builder = builder.with_disable_cpu_fallback()?;
+        }
     }
     if baseline {
         if case.gpu {
@@ -174,47 +184,24 @@ fn benchmark<'a, T: Copy, const N: usize>(
         builder = builder.with_profiling(path)?;
     }
     let mut session = builder.commit_from_file(case.dir.join("model.onnx"))?;
-    if N == 2
-        && session
-            .inputs()
-            .iter()
-            .map(|input| input.name())
-            .ne(["input_ids", "attention_mask"])
-    {
-        return Err("expected input_ids followed by attention_mask".into());
-    }
+    check_order(&input, session.inputs().iter().map(|input| input.name()))?;
     let load_ns = start.elapsed().as_nanos();
     #[cfg(feature = "allocations")]
     let counters = arena_counters(&session, case.gpu);
     #[cfg(not(feature = "allocations"))]
     let counters = || serde_json::Value::Null;
-    // A fixed single-sample model can serve a batch by reusing the
-    // session for each sample. Choose the workload outside the timed loop.
-    let measurement = if sequential {
-        case.measure(
-            start,
-            load_ns,
-            || {
-                for sample in samples.clone() {
-                    let out = session.run(feeds(sample)?)?;
-                    black_box(&out);
-                }
-                Ok(())
-            },
-            counters,
-        )?
-    } else {
-        case.measure(
-            start,
-            load_ns,
-            || {
-                let out = session.run(feeds(first)?)?;
+    let measurement = case.measure(
+        start,
+        load_ns,
+        || {
+            for sample in 0..count {
+                let out = session.run(feeds(&input, &mut views, sample, count)?)?;
                 black_box(&out);
-                Ok(())
-            },
-            counters,
-        )?
-    };
+            }
+            Ok(())
+        },
+        counters,
+    )?;
     if profile.is_some() {
         eprintln!("profile={}", session.end_profiling()?);
     }
@@ -230,8 +217,8 @@ fn benchmark<'a, T: Copy, const N: usize>(
         // Keep every sample in order, even when ORT runs them one at a time.
         let mut metadata: Vec<(String, Vec<i64>)> = Vec::new();
         let mut outputs = vec![Vec::new(); session.outputs().len()];
-        for (sample, input) in samples.enumerate() {
-            let out = session.run(feeds(input)?)?;
+        for sample in 0..count {
+            let out = session.run(feeds(&input, &mut views, sample, count)?)?;
             for (i, (name, t)) in out.iter().enumerate() {
                 // Save labels and masks in the same float storage that Steelix
                 // exposes. Reject lossy integer conversions after timing.
@@ -278,7 +265,7 @@ fn benchmark<'a, T: Copy, const N: usize>(
         }
         for (i, (_, dims)) in metadata.iter_mut().enumerate() {
             if sequential {
-                dims[0] = case.shape[0].try_into()?;
+                dims[0] = count.try_into()?;
             }
             case.save(i, &outputs[i])?;
         }

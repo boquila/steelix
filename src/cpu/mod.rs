@@ -8,6 +8,7 @@ use crate::{
     Result,
     backend::{Backend, Executable, ImportedPlan, Op, Plan},
 };
+mod quant;
 
 #[cfg(not(target_family = "wasm"))]
 mod dispatch;
@@ -15,17 +16,25 @@ mod dispatch;
 mod dispatch {
     // Browser Wasm has no OS threads. Rayon parallel iterators use their
     // single-thread fallback, so run the whole inference on this thread.
-    pub(super) struct Dispatch;
+    pub(crate) struct Dispatch;
     impl Dispatch {
-        pub(super) fn infer(&mut self, f: impl FnOnce()) {
+        pub(crate) fn infer(&mut self, f: impl FnOnce()) {
             f();
         }
     }
 }
+pub(crate) use dispatch::Dispatch;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 mod pack;
 #[cfg(windows)]
 mod placement;
+
+fn copy(dst: &mut [f32], src: &[f32]) {
+    use rayon::prelude::*;
+    dst.par_chunks_mut(32768)
+        .zip(src.par_chunks(32768))
+        .for_each(|(o, v)| o.copy_from_slice(v));
+}
 
 pub struct Cpu {
     pub threads: usize,
@@ -152,44 +161,30 @@ pub(crate) fn execute<'a>(op: &Op, src: impl Fn(usize) -> &'a [f32], dst: &mut [
 }
 
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-pub(crate) fn gather_rows(
-    dims: [usize; 2],
-    rows: &[(usize, usize)],
-    x: &[f32],
-    w: &[f32],
-    dst: &mut [f32],
-) -> bool {
-    // SAFETY: Each implementation checks all row indices before issuing
-    // vector loads. Select only instructions supported on this processor.
-    #[cfg(target_arch = "x86_64")]
-    if use_wide() {
-        unsafe { wide::gather_rows(dims, rows, x, w, dst) };
-        return true;
-    }
-    if narrow::enabled() {
-        unsafe { standard::gather_rows(dims, rows, x, w, dst) };
-        return true;
-    }
-    false
+macro_rules! row_kernels {
+    ($(fn $name:ident($($arg:ident: $ty:ty),*);)*) => {$(
+        pub(crate) fn $name($($arg: $ty),*) -> bool {
+            // SAFETY: Each kernel validates the views before vector loads.
+            // Select only instructions supported on this processor.
+            #[cfg(target_arch = "x86_64")]
+            if use_wide() {
+                unsafe { wide::$name($($arg),*) };
+                return true;
+            }
+            if narrow::enabled() {
+                unsafe { standard::$name($($arg),*) };
+                return true;
+            }
+            false
+        }
+    )*};
 }
 
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-pub(crate) fn attention_rows(
-    dims: [usize; 3],
-    scale: f32,
-    inputs: [&[f32]; 3],
-    dst: &mut [f32],
-) -> bool {
-    // SAFETY: Each engine checks the slice lengths before using vector loads.
-    // Only select its entry point if the processor supports its instructions.
-    #[cfg(target_arch = "x86_64")]
-    if use_wide() {
-        unsafe { wide::attention_rows(dims, scale, inputs, dst) };
-        return true;
-    }
-    if narrow::enabled() {
-        unsafe { standard::attention_rows(dims, scale, inputs, dst) };
-        return true;
-    }
-    false
+row_kernels! {
+    fn gather_rows(dims: [usize; 2], rows: &[(usize, usize)], x: &[f32], w: &[f32], dst: &mut [f32]);
+    fn attention_rows(dims: [usize; 3], scale: f32, inputs: [&[f32]; 3], dst: &mut [f32]);
+    fn convolve_rows(dims: [usize; 5], x: &[f32], w: &[f32], b: Option<&[f32]>, dst: &mut [f32]);
+    fn snake_row(params: [f32; 2], x: &[f32], dst: &mut [f32]);
+    fn short_matrix(dims: [usize; 3], x: &[f32], w: &[f32], dst: &mut [f32]);
 }

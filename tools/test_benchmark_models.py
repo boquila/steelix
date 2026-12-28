@@ -115,6 +115,16 @@ class MeasureTests(unittest.TestCase):
         self.assertNotIn("trials", self.info)
         self.assertFalse(bench.failed(self.info))
 
+    def test_named_folder_is_not_an_execution_batch(self):
+        cache = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        with patch.dict(os.environ, ORT_WEBGPU_DEFAULTS="1", ORT_SEQUENTIAL="1"):
+            with patch.object(suite.subprocess, "run", return_value=success()) as run:
+                info, _ = suite.launch("cloud", Path("ort-timing"), "cloud", "wgpu", "timing", 5,
+                                       cache=cache, require_joint=False)
+        self.assertNotIn("execution_batch", info)
+        for key in ("ORT_WEBGPU_DEFAULTS", "ORT_SEQUENTIAL"):
+            self.assertNotIn(key, run.call_args.kwargs["env"])
+
     def test_only_unsupported_gpu_checks_skip_measurements(self):
         cache = Path(self.enterContext(tempfile.TemporaryDirectory()))
         for binary, backend, check, message, error in (

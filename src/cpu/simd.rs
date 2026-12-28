@@ -13,11 +13,46 @@ pub(super) mod stem;
 #[cfg(test)]
 mod stem_tests;
 mod strips;
+pub(in crate::cpu) mod temporal;
 pub(super) mod transpose;
 pub(super) mod window;
 pub(super) mod winograd;
 use super::*;
 use v::Block;
+
+vectorized! {
+    pub(super) fn range(x: &[f32]) -> (f32, f32) {
+        let mut lo = v::zero();
+        let mut hi = v::zero();
+        for row in x.as_chunks::<16>().0 {
+            // SAFETY: The chunk spans one complete vector.
+            let a = unsafe { v::load(row.as_ptr()) };
+            lo = v::min(lo, a);
+            hi = v::max(hi, a);
+        }
+        (-v::reduce_max(v::sub(v::zero(), lo)), v::reduce_max(hi))
+    }
+}
+
+vectorized! {
+    pub(super) fn quantize(x: &[f32], scale: f32, zero: f32, signed: Option<bool>, dst: &mut [f32]) {
+        let (s, z) = (v::splat(scale), v::splat(zero));
+        let lower = if signed == Some(true) { -128. } else { 0. };
+        let (lo, hi) = (v::splat(lower), v::splat(lower + 255.));
+        for (src, out) in x.as_chunks::<16>().0.iter().zip(dst.as_chunks_mut::<16>().0) {
+            // SAFETY: Both chunks span a complete vector.
+            unsafe {
+                let a = v::load(src.as_ptr());
+                let y = if signed.is_some() {
+                    v::min(hi, v::max(lo, v::add(v::round(v::div(a, s)), z)))
+                } else {
+                    v::mul(v::sub(a, z), s)
+                };
+                v::store(out.as_mut_ptr(), y);
+            }
+        }
+    }
+}
 
 vectorized! {
     fn finish(x: Block, act: Activation) -> Block {
@@ -561,6 +596,42 @@ vectorized! {
     }
 }
 
+// Decode scalar zero points while multiplying, without intermediate tensors.
+vectorized! {
+    pub(super) fn centered(
+        [m, k, n]: [usize; 3],
+        x: &[f32],
+        y: &[f32],
+        [az, bz]: [f32; 2],
+        dst: &mut [f32],
+    ) {
+        dst.par_chunks_exact_mut(4 * n)
+            .with_min_len((1024 / (k * n)).max(1))
+            .enumerate()
+            .for_each(|(tile, out)| {
+                let a = &x[tile * 4 * k..][..4 * k];
+                let b = &y[tile * 4 / m * k * n..][..k * n];
+                // SAFETY: Four complete left rows and full vectors in each right row.
+                unsafe {
+                    let zero = v::splat(bz);
+                    for j in (0..n).step_by(16) {
+                        let mut sums = [v::zero(); 4];
+                        for p in 0..k {
+                            let w = v::sub(v::load(b.as_ptr().add(p * n + j)), zero);
+                            for (r, sum) in sums.iter_mut().enumerate() {
+                                let lhs = v::splat(*a.as_ptr().add(r * k + p) - az);
+                                *sum = v::fmadd(lhs, w, *sum);
+                            }
+                        }
+                        for (r, &sum) in sums.iter().enumerate() {
+                            v::store(out.as_mut_ptr().add(r * n + j), sum);
+                        }
+                    }
+                }
+            })
+    }
+}
+
 vectorized! {
     pub(super) fn matmul(m: usize, k: usize, n: usize, x: &[f32], y: &[f32], dst: &mut [f32]) {
         assert!(m > 0 && k > 0 && n > 0);
@@ -799,16 +870,28 @@ vectorized! {
         // determines the number of storage words per 32 output channels.
         unsafe {
             if projection::compact(k, n, weights) {
-                project_packed::<MAX, POST, 16>(layout, [m, k, n], x, weights, dst, finish);
+                project_packed::<MAX, POST, 16, false>(layout, [m, k, n], x, weights, dst, finish);
             } else {
-                project_packed::<MAX, POST, 32>(layout, [m, k, n], x, weights, dst, finish);
+                project_packed::<MAX, POST, 32, false>(layout, [m, k, n], x, weights, dst, finish);
             }
         }
     }
 }
 
 vectorized! {
-    unsafe fn project_packed<const MAX: bool, const POST: bool, const WORDS: usize>(
+    pub(super) fn fp16([m, k, n]: [usize; 3], x: &[f32], weights: &[f32], dst: &mut [f32]) {
+        assert!(m * k <= x.len() && m * n == dst.len() && projection::compact(k, n, weights));
+        // SAFETY: Complete panels with a potentially masked final store.
+        unsafe {
+            project_packed::<false, false, 16, true>(
+                Panels::Direct, [m, k, n], x, weights, dst, |z, _, _| z,
+            );
+        }
+    }
+}
+
+vectorized! {
+    unsafe fn project_packed<const MAX: bool, const POST: bool, const WORDS: usize, const FP16: bool>(
         layout: Panels,
         [m, k, n]: [usize; 3],
         x: &[f32],
@@ -816,7 +899,7 @@ vectorized! {
         dst: &mut [f32],
         finish: impl Fn(Block, usize, usize) -> Block + Sync,
     ) {
-        if v::NARROW && !MAX && n.is_multiple_of(32) {
+        if v::NARROW && !MAX && !FP16 && n.is_multiple_of(32) {
             // SAFETY: project verified full input, output and packed panels.
             return unsafe { projection::columns::<WORDS>([m, k, n], x, weights, dst, finish) };
         }
@@ -863,7 +946,8 @@ vectorized! {
                     let mut acc = [[v::zero(); 2]; 8];
                     let rows = (end - i).min(8);
                     for t in 0..k {
-                        let [w0, w1] = projection::load::<WORDS>(b.as_ptr().add(t * WORDS));
+                        let ptr = b.as_ptr().add(t * WORDS);
+                        let [w0, w1] = if FP16 { v::unpack_fp16(ptr) } else { projection::load::<WORDS>(ptr) };
                         for (j, a) in acc.iter_mut().enumerate() {
                             let v = v::splat(*x.as_ptr().add((i + j.min(rows - 1)) * k + t));
                             a[0] = v::fmadd(v, w0, a[0]);
@@ -1006,6 +1090,15 @@ vectorized! {
         let f = v::splat;
         match kind {
             Map::Exp => exp(v),
+            Map::Tanh => {
+                let a = v::abs(v);
+                let e = exp(v::mul(f(-2.), a));
+                let t = v::div(v::sub(f(1.), e), v::add(f(1.), e));
+                // Below 2^-12, tanh(x) rounds to x. Keep those values
+                // when subtracting exp(-2|x|) from one would lose them.
+                let small = v::min(a, f(1. / 4096.));
+                v::copy_sign_if_negative(v::min(a, v::max(small, t)), v)
+            }
             Map::HardSwish => hard_swish(v),
             Map::AffineHardSwish([a, b, c, d]) => {
                 let u = v::add(v::mul(v, f(a)), f(b));
@@ -1103,6 +1196,31 @@ vectorized! {
             for v in out {
                 *v *= scale;
             }
+        }
+    }
+}
+
+// A single query attends to a contiguous slice of cached keys and values.
+vectorized! {
+    pub(super) unsafe fn decode64(
+        scale: f32, query: &[f32], keys: &[f32], values: &[f32], dst: &mut [f32],
+    ) {
+        let tokens = keys.len() / 64;
+        let mut raw = [0.; 2048];
+        let mut scores = [0.; 2048];
+        // SAFETY: caller provides one 64-wide query and output and
+        // 1..=2048 complete 64-wide rows of both keys and values.
+        unsafe {
+            let q = [0, 16, 32, 48].map(|i| v::load(query.as_ptr().add(i)));
+            for (s, key) in raw.iter_mut().zip(keys.as_chunks::<64>().0) {
+                let mut dot = v::zero();
+                for (j, x) in q.iter().enumerate() {
+                    dot = v::fmadd(*x, v::load(key.as_ptr().add(j * 16)), dot);
+                }
+                *s = v::reduce_add(dot) * scale;
+            }
+            softmax_row::<false>(tokens, &raw, &mut scores[..tokens]);
+            product::<1, 4>(tokens, 64, &scores, values, dst);
         }
     }
 }

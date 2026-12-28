@@ -14,6 +14,10 @@ def best_ort_rate(pair):
                 if k != "steelix" and "samples_per_second" in r), default=None)
 
 
+def milliseconds(value):
+    return format(value, ".3f" if value < 1 else ".2f")
+
+
 def bar_keys(api, baseline, windows):
     """Use one key per measured runtime and backend, even in a shared legend."""
     def label(name):
@@ -69,6 +73,8 @@ def gpu_backends(results):
                 apis.add(pair["steelix"]["backend"])
                 api = data.get("host", {}).get("ort_webgpu")
                 baselines.add(pair["ort"]["backend"] + (f" ({api})" if api else ""))
+    if apis == {"WGPU (Vulkan)", "WGPU (Vulkan HAL)"}:
+        apis = {"WGPU (Vulkan)"}
     (api,), (baseline,) = apis, baselines
     return api, baseline
 
@@ -92,6 +98,8 @@ def paired(results, models, path, *, throughput, study=None, aggregate=False):
         if study:
             title = f"{title}   ·   {study}"
             subtitle = "Inputs per second   ↑   Higher is better    ·    Each model and backend has its own scale. Time is the median per batch. Gain compares throughput."
+            if windows:
+                subtitle = "Inputs per second   ↑   Higher is better    ·    Median batch time. Scale per model and backend. Gain uses the faster ONNX Runtime median."
             if aggregate:
                 subtitle = "Inputs per second   ↑   Higher is better    ·    Geometric means by group. Time is the median per batch. Each group and backend has its own scale."
             headings = ("Inputs/s", "Time (ms)", "Gain")
@@ -104,6 +112,8 @@ def paired(results, models, path, *, throughput, study=None, aggregate=False):
         if study:
             title += f"   ·   {study}"
             subtitle = "Milliseconds after warm-up   ↓   Lower is better    ·    p95 and p99 include every timed call. Each model and backend has its own scale."
+            if windows:
+                subtitle = "Milliseconds per warm batch   ↓   Lower is better    ·    Medians across trials. Scale varies by model and backend."
             if aggregate:
                 subtitle = "Milliseconds after warm-up   ↓   Lower is better    ·    Geometric means of per-model times. Each group and backend has its own scale."
         headings = ("Mean", "Median", "p95", "p99")
@@ -228,7 +238,7 @@ def paired(results, models, path, *, throughput, study=None, aggregate=False):
                         rate = row["samples_per_second"]
                         ax.barh(y, rate / scale, height=width, color=color)
                         if study:
-                            detail = f"{row['median_ms']:.2f}"
+                            detail = milliseconds(row["median_ms"])
                             largest = 1
                         else:
                             low, high = row["range"]
@@ -259,7 +269,7 @@ def paired(results, models, path, *, throughput, study=None, aggregate=False):
                         ):
                             ax.barh(y, (value - left) / scale, left=left / scale, height=width, color=fill)
                             left = value
-                        labels = [f"{value:.2f}" for value in values]
+                        labels = [milliseconds(value) for value in values]
                         largest = 1 if study else max(largest, *values)
                     for x, label, name in zip(columns, labels, headings, strict=True):
                         if label:
@@ -281,9 +291,10 @@ def paired(results, models, path, *, throughput, study=None, aggregate=False):
         ax.set_ylim(pos - 0.5, -0.5)
     if windows:
         note += "   ·   D3D12 = Direct3D 12 (Windows package)"
-        if any(c.get("cpu_ops") for data, _ in results for c in data.get("checks", [])):
+        if any(c.get("cpu_ops") for data, _ in results
+               for series in (data, data.get("windows_webgpu", {})) for c in series.get("checks", [])):
             note += "   ·   WebGPU ran some operations on CPU."
-    if study:
+    elif study:
         note += "   ·   WebGPU times include any CPU operations."
     if any("samples_per_second" not in row for _, groups in results
            for _, _, pair in groups for row in pair.values()):

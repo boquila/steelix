@@ -1,9 +1,14 @@
 //! Pack multiple logical feeds into a single preallocated backend input.
 //! Single-input graphs keep their original layout and avoid the split.
 use super::*;
+use crate::value::ElementType;
 
 #[derive(Debug)]
 pub(crate) enum Check {
+    Extent {
+        offset: usize,
+        expected: usize,
+    },
     Bounds {
         range: std::ops::Range<usize>,
         width: usize,
@@ -18,6 +23,11 @@ pub(crate) enum Check {
 impl Check {
     pub(crate) fn validate(&self, data: &[f32]) -> Result<()> {
         match self {
+            Self::Extent { offset, expected } => ensure!(
+                data[*offset] as usize == *expected,
+                "expected input extent {expected}, got {}",
+                data[*offset]
+            ),
             Self::Bounds { range, width } => {
                 let bound = *width as i64;
                 ensure!(
@@ -73,17 +83,25 @@ impl Lookup {
 impl Builder {
     // Resolve direct index consumers once, before slot reuse. The inference
     // loop sees only checks needed by this graph, with fixed slice offsets.
-    pub(super) fn checks(&self, inputs: &[Outlet]) -> Result<Vec<Check>> {
+    pub(super) fn checks(&mut self, inputs: &[Outlet]) -> Result<Vec<Check>> {
         let mut checks = Vec::new();
         let mut offset = 0;
         for input in inputs {
-            let end = offset + size(input.shape())?;
-            if input.is_i64() {
+            let end = offset + input.shape().iter().product::<usize>();
+            if matches!(
+                input.element_type(),
+                ElementType::Int32 | ElementType::Int64
+            ) {
                 let id = self.get(input.name())?.id;
+                if let Some(expected) = self.input_extents.remove(&id) {
+                    checks.push(Check::Extent { offset, expected });
+                }
                 for step in &self.plan.steps {
                     let range = offset..end;
                     match step.op {
-                        Op::Gather { width, .. } | Op::GatherElements { width, .. }
+                        Op::Gather { width, .. }
+                        | Op::GatherElements { width, .. }
+                        | Op::PackedGather { width, .. }
                             if step.src[1] == id =>
                         {
                             checks.push(Check::Bounds { range, width })
@@ -101,20 +119,29 @@ impl Builder {
             }
             offset = end;
         }
+        ensure!(
+            self.input_extents.is_empty(),
+            "expected fixed extents or scalar integer inputs"
+        );
         Ok(checks)
     }
 
-    pub(super) fn inputs(
+    pub(super) fn inputs<'a>(
         &mut self,
         values: &[Value],
         first_shape: Option<Dims>,
         named: &HashMap<String, Dims>,
         batch: Option<usize>,
-        tables: Vec<(&Node, external::Table)>,
+        tables: Vec<(&'a Node, external::Table)>,
+        skip: &mut HashSet<&'a String>,
     ) -> Result<(Vec<Outlet>, Vec<Lookup>)> {
         let feeds: Vec<_> = values
             .iter()
-            .filter(|x| !self.values.contains_key(&x.name) && !self.ints.contains_key(&x.name))
+            .filter(|x| {
+                !self.values.contains_key(&x.name)
+                    && !self.ints.contains_key(&x.name)
+                    && !self.packed.contains_key(&x.name)
+            })
             .collect();
         ensure!(!feeds.is_empty(), "graph has no inputs");
         ensure!(
@@ -134,18 +161,18 @@ impl Builder {
                 x.ty.as_ref()
                     .and_then(|t| t.tensor.as_ref())
                     .context("missing input tensor type")?;
-            ensure!(matches!(ty.elem, 1 | 7), "expected FP32 or INT64 input");
+            let element = ElementType::try_from(ty.elem)?;
+            ensure!(element != ElementType::UInt8, "unsupported UINT8 input");
             let declared = &ty.shape.as_ref().context("missing input shape")?.dims;
-            let mut shape = named
+            let supplied = named
                 .get(&x.name)
-                .or(if i == 0 { first_shape.as_ref() } else { None })
-                .cloned()
-                .unwrap_or_else(|| {
-                    declared
-                        .iter()
-                        .map(|d| d.value.unwrap_or(0) as usize)
-                        .collect()
-                });
+                .or(if i == 0 { first_shape.as_ref() } else { None });
+            let mut shape = supplied.cloned().unwrap_or_else(|| {
+                declared
+                    .iter()
+                    .map(|d| d.value.unwrap_or(0) as usize)
+                    .collect()
+            });
             let mut specialize = false;
             if let Some(b) = batch {
                 ensure!(
@@ -169,33 +196,62 @@ impl Builder {
                 "input shape conflicts with model for {}",
                 x.name
             );
-            let data = self
-                .alloc(shape.clone(), false)
-                .with_context(|| format!("specify dynamic dimensions for {}", x.name))?;
+            // A concrete zero-length input (e.g. an empty sequence) has
+            // shape but no payload. An unresolved dimension still needs a size.
+            let data = if shape.contains(&0)
+                && (supplied.is_some() || declared.iter().all(|d| d.value.is_some()))
+            {
+                size(&shape.iter().map(|&n| n.max(1)).collect::<Dims>())?;
+                Data {
+                    id: self.buffer(Vec::new()),
+                    shape: shape.clone(),
+                    nhwc: false,
+                }
+            } else {
+                self.alloc(shape.clone(), false)
+                    .with_context(|| format!("specify dynamic dimensions for {}", x.name))?
+            };
             total = total
                 .checked_add(self.plan.slots[data.id].size)
                 .context("input size overflow")?;
-            inputs.push(if ty.elem == 7 {
+            if element != ElementType::Float32 {
                 self.integral.insert(x.name.clone());
-                Outlet::new_i64(x.name.clone(), shape)
-            } else {
-                Outlet::new(x.name.clone(), shape)
-            });
+            }
+            inputs.push(Outlet::typed(x.name.clone(), shape, element));
             slots.push(data.clone());
             self.values.insert(x.name.clone(), data);
         }
+        ensure!(total > 0, "graph has no input data");
         let mut lookups = Vec::new();
         for (node, table) in tables {
             let input = node.arg(1)?;
             let pos = inputs
                 .iter()
-                .position(|v| v.name() == input && v.is_i64())
-                .context("expected INT64 Gather input")?;
+                .position(|v| {
+                    v.name() == input
+                        && matches!(v.element_type(), ElementType::Int32 | ElementType::Int64)
+                })
+                .context("expected integer Gather input")?;
             let offset = slots[..pos]
                 .iter()
                 .map(|d| self.plan.slots[d.id].size)
                 .sum::<usize>();
             let count = self.plan.slots[slots[pos].id].size;
+            if let Some((bytes, signed)) = table.as_bytes() {
+                // Keep small, heavily reused tables on device. Each expanded
+                // lookup would cost four bytes per value in the input upload.
+                let keep = table.rows <= count.saturating_mul(4) && table.width.is_multiple_of(4);
+                let key = if keep { node.arg(0)? } else { &node.output[0] };
+                self.bytes.insert(key.to_owned(), signed);
+                self.integral.insert(key.to_owned());
+                if keep {
+                    let data = self.packed_blocks(bytes, vec![table.rows, table.width])?;
+                    self.packed
+                        .insert(key.to_owned(), (data, TableFormat::Byte { signed }));
+                    continue;
+                }
+            }
+            skip.insert(&node.output[0]);
             let mut shape = slots[pos].shape.clone();
             shape.push(table.width);
             let row = self.alloc(shape, false)?;
@@ -221,6 +277,9 @@ impl Builder {
             let mut offset = 0;
             for d in slots {
                 let width = self.plan.slots[d.id].size;
+                if width == 0 {
+                    continue;
+                }
                 self.emit(
                     &d,
                     vec![packed.id],

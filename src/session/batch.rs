@@ -1,11 +1,44 @@
-//! Batch a verified single-sample plan when ONNX shape inference rejects
-//! a larger batch. A sample is always a contiguous outer block, even when
-//! an internal transpose or reshape moved the model's original leading axis.
+//! Batch independent samples. Each occupies a contiguous outer block even
+//! when an internal transpose or reshape moved the original leading axis.
 use crate::{
     Result,
     backend::{Op, Plan},
 };
 use anyhow::{bail, ensure};
+
+// For fixed single-image exports with dense outputs, avoid keeping large
+// full-resolution feature maps live for the entire batch.
+pub(super) fn image_tile(graph: &crate::import::Loaded, workspace: u64) -> Option<usize> {
+    if !graph.specialized
+        || graph.conditional
+        || graph.inputs.len() != 1
+        || graph.inputs[0].element_type() != crate::value::ElementType::Float32
+    {
+        return None;
+    }
+    let p = &graph.plan;
+    let [batch, _, h, w] = p.input_shape[..] else {
+        return None;
+    };
+    let mut outputs = 0usize;
+    for shape in &p.output_shapes {
+        let [_, c, oh, ow] = shape[..] else {
+            return None;
+        };
+        if oh < h || ow < w {
+            return None;
+        }
+        outputs = outputs.saturating_add(c * oh * ow);
+    }
+    let peak = p.steps.iter().map(|s| s.len).max()? / batch;
+    if outputs < p.slots[p.input].size / batch || peak < 1 << 20 {
+        return None;
+    }
+    // Amortize GPU submissions over up to four images. Reuse the same
+    // compiled plan for every tile without a separate tail or padding.
+    let cap = (workspace / (peak as u64 * 4)).clamp(1, 4) as usize;
+    (batch > cap).then(|| (1..=cap).rev().find(|&n| batch.is_multiple_of(n)).unwrap())
+}
 
 pub(crate) fn independent(plan: &mut Plan, batch: usize) -> Result<()> {
     let slots = &plan.slots;
@@ -38,7 +71,7 @@ pub(crate) fn independent(plan: &mut Plan, batch: usize) -> Result<()> {
         ensure!(
             x != 0
                 || matches!(step.op, Op::Binary { .. } | Op::Where { .. })
-                || (!shared && matches!(step.op, Op::Gather { .. })),
+                || (!shared && matches!(step.op, Op::Gather { .. } | Op::Remap { .. })),
             "constant input"
         );
         match &mut step.op {
@@ -132,6 +165,9 @@ pub(crate) fn independent(plan: &mut Plan, batch: usize) -> Result<()> {
                     };
                 }
             }
+            // A fixed table is shared across the full list of sample indices.
+            Op::Remap { inner }
+                if x == 0 && !shared && stride(step.src[1]) == step.len / *inner => {}
             // A static tile map repeats unchanged in every sample. Negative
             // indices denote padding and must keep the original zero fill.
             Op::Remap { inner }

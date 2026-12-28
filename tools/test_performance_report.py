@@ -58,11 +58,12 @@ class ReportTests(unittest.TestCase):
     def test_final_windows_audit_requires_both_apis_and_real_webgpu_compute(self):
         import webgpu_trace
         from performance_gate import validate_series
+        from performance_report import collect
 
-        suite = {"models": [{"host": {"platform": "Windows-11"}}]}
+        suite = {"models": [{"model": name, "host": {"platform": "Windows-11"}} for name in MODELS]}
         validate_series(suite)
         with self.assertRaisesRegex(ValueError, "windows-control"):
-            validate_series(suite, final=True)
+            collect(suite, pinned=True)
 
         row = dict(cpu_ops={}, cpu_fallback_allowed=False)
         for count in (0, -1, True, 1.5):
@@ -73,6 +74,9 @@ class ReportTests(unittest.TestCase):
                    cpu_ops={"Shape": 1})
         with self.assertRaisesRegex(ValueError, "compute trace"):
             webgpu_trace.validate(row, "unexpected fallback")
+        del row["cpu_fallback_allowed"]
+        with self.assertRaisesRegex(ValueError, "compute trace"):
+            webgpu_trace.validate(row, "unrecorded policy")
         row["cpu_fallback_allowed"] = True
         webgpu_trace.validate(row, "recorded WebGPU session")
         row["cpu_ops"]["Shape"] = 2
@@ -149,6 +153,23 @@ class ReportTests(unittest.TestCase):
         gaps = list(audit(self.raw, hub, urls))
         self.assertIn(("Study", "benchmark executables", "different build"), gaps)
         self.assertIn((next(iter(hub)), "Study output check", "failed"), gaps)
+
+    def test_archive_exception_requires_the_exact_paired_hub_snapshot(self):
+        hub = json.loads((DOCS / "hub-results.json").read_bytes())
+        urls = [f"{name}.onnx" for name in hub]
+        suite = deepcopy(self.raw)
+        for model in suite["models"]:
+            model["revision"] = "c" * 40
+            model["binaries"].update({"steelix-timing": "a" * 64, "ort-timing": "b" * 64})
+        mismatch = ("Study", "benchmark executables", "different build")
+        self.assertNotIn(mismatch, list(audit(suite, hub, urls)))
+        first = next(iter(hub.values()))
+        with patch.dict(first["input_sha256"], {"1": "c" * 64}):
+            self.assertIn(mismatch, list(audit(suite, hub, urls)))
+        for row in hub.values():
+            row["host"]["libraries"]["webgpu_dawn.dll"] = "d" * 64
+        with self.assertRaisesRegex(ValueError, "Host or runtime"):
+            list(audit(suite, hub, urls))
 
     def test_gate_rejects_missing_or_changed_suite_feeds(self):
         from performance_gate import validate_inputs
@@ -643,6 +664,87 @@ class ReportTests(unittest.TestCase):
 
                 self.assertTrue(valid_outputs(name, batch, check["outputs"]))
 
+    def test_binary_decisions_use_the_first_output_only(self):
+        import benchmark_performance as bench
+        import numpy as np
+
+        x = np.array([[.49], [.5]], dtype=np.float32)
+        y = x[::-1]
+        names = ["score", "state"]
+        options = bench.check_options("silero-vad", 2, None, {}, names)
+        with patch.object(bench, "checked_outputs", return_value=[(("score", x), y), (("state", x), y)]):
+            score, state = bench.check(2, {2: [x, x]}, names, **options)
+        self.assertEqual(score["changed_labels"], 2)
+        self.assertNotIn("changed_labels", state)
+
+    def test_other_similarity_metrics_keep_raw_differences(self):
+        import benchmark_performance as bench
+        import numpy as np
+
+        x = np.array([[[1, 0], [0, 1], [1, 1]]], dtype=np.float32)
+        y = x.copy()
+        y[:, -1] *= -1
+        wave = np.array([[1, 2, 4]], dtype=np.float32)
+        outputs = [(("last_hidden_state", x), y), (("waveform", wave), 2 * wave + 1)]
+        with patch.object(bench, "checked_outputs", return_value=outputs):
+            text, audio = bench.check(1, {1: [x, wave]}, ["last_hidden_state", "waveform"],
+                                      mask=np.array([[1, 1, 0]]))
+        self.assertAlmostEqual(text["min_pooled_cosine"], 1.)
+        self.assertAlmostEqual(text["min_cosine"], -1.)
+        self.assertAlmostEqual(audio["correlation"], 1.)
+        self.assertEqual((text["outside_tolerance"], audio["outside_tolerance"]), (2, 3))
+
+    def test_batch_labels_follow_each_runtimes_execution_size(self):
+        from batch_scaling import suite_scaling
+
+        model = deepcopy(self.raw["models"][0])
+        groups = summarize(model, list(map(trial_row, model["trials"])))
+        for check in model["checks"]:
+            sequential = check["runtime"] == "ort" or check["backend"] == "cpu"
+            check["execution_batch"] = 1 if sequential else check["batch"]
+        row, = suite_scaling([(model, groups)], MODELS, 4)
+        self.assertEqual(row.sequential, ("cpu",))
+        self.assertCountEqual(row.baseline_sequential, ("cpu", "wgpu"))
+
+    def test_other_gate_checks_decisions_batches_and_controls(self):
+        import other
+        from performance_gate import audit_other
+
+        data = deepcopy(self.raw["models"][0])
+        data["model"] = "magika"
+        data["methodology"]["precision"] = "as exported"
+        spec = other.MODELS["magika"].copy()
+        shapes = {}
+        for key, source in data["inputs"].items():
+            source.update(model_sha256=spec["sha256"], feeds=[["bytes", "i32", [int(key), 2]]])
+            shapes[int(key)] = [("target_label", [int(key), 2])]
+        spec["case_sha256"] = other.signature(data["inputs"], shapes)
+        for series in (data, data["windows_webgpu"]):
+            for row in series["checks"] + series["trials"]:
+                row["execution_batch"] = row["batch"]
+                if row["runtime"] == "ort" and row["backend"] == "wgpu":
+                    row["cpu_fallback_allowed"] = True
+                if "outputs" in row:
+                    name, shape = shapes[row["batch"]][0]
+                    row["outputs"] = [dict(name=name, shape=shape, outside_tolerance=0,
+                                           changed_labels=0, mean_abs=0., max_abs=0.)]
+                else:
+                    row["model"] = data["model"]
+        check = data["checks"][0]
+        data["graph_validation"] = dict.fromkeys(data["inputs"], "file_sha256")
+        check["outputs"][0].update(changed_labels=1, max_abs=1e-5)
+        with patch.dict(other.MODELS, {"magika": spec}, clear=True):
+            with self.assertRaisesRegex(ValueError, "control"):
+                other.validate(data, data)
+            data["ort_cpu_no_opt"] = {str(check["batch"]): deepcopy(check["outputs"])}
+            statuses = {s for _, _, s in audit_other({"models": [data]})}
+            self.assertIn("decision changes", statuses)
+            self.assertNotIn("raw differences", statuses)
+            with patch.dict(data["trials"][-1], execution_batch=1), self.assertRaisesRegex(ValueError, "batch"):
+                other.validate(data, data)
+            with patch.dict(data["inputs"]["1"], input_sha256="d" * 64), self.assertRaisesRegex(ValueError, "feeds"):
+                other.validate(data, data, pinned=True)
+
     def test_speciesnet_must_match_the_top_class_as_well_as_each_score(self):
         import benchmark_performance
         import numpy as np
@@ -993,6 +1095,7 @@ class ReportTests(unittest.TestCase):
                     if metric == "accuracy" and model["model"] == "embeddinggemma-300m":
                         labels = ["last_hidden_state", "sentence_embedding"]
                     for label in labels:
+                        start = len(values)
                         for device, batch, pair in groups:
                             for rt, row in pair.items():
                                 if metric == "arena" and rt == "steelix":
@@ -1030,6 +1133,10 @@ class ReportTests(unittest.TestCase):
                                     )
                                 else:
                                     values.append(row["alloc"].get(field))
+                        if metric == "accuracy":
+                            current = values[start:]
+                            scale = max(filter(None, current), default=1)
+                            values[start:] = [v / scale if v is not None else None for v in current]
                 if len(chart.axes) < len(fields) and all(v == 0 for v in values):
                     label = {
                         "outside": "values outside tolerance",
@@ -1046,7 +1153,8 @@ class ReportTests(unittest.TestCase):
                         )
                     )
                     continue
-                ax = next(axes)
+                combined = field == "rust_deallocations_per_call" and chart.axes[0].get_title(loc="left") == "Allocations = frees"
+                ax = chart.axes[0] if combined else next(axes)
                 self.assertEqual(
                     [bar.get_width() for bar in ax.patches],
                     [v for v in values if v is not None],
@@ -1090,6 +1198,57 @@ class ReportTests(unittest.TestCase):
         del end["NumArenaShrinkages"]
         self.assertNotIn(key, trial_row(trial))
 
+    def check_csv(self, path, trials):
+        with path.open(encoding="utf-8") as file:
+            for row, trial in zip(csv.DictReader(file), trials, strict=True):
+                self.assertEqual(
+                    {k: v for k, v in row.items() if v},
+                    {k: str(v) for k, v in trial_row(trial).items() if v is not None},
+                )
+                if row["runtime"] == "steelix" and row["measurement"] == "allocations":
+                    for metric in ("rust_allocations_per_call", "rust_reallocations_per_call", "asan_requests_per_call"):
+                        self.assertEqual(float(row[metric]), 0, (row["model"], row["backend"], row["batch"], metric))
+
+    def check_plots(self, report, out, prefix):
+        expected = {
+            f"{prefix}-{metric}.png"
+            for metric in (
+                "overview",
+                "load-times",
+                "latency",
+                "batching",
+                "by-metric",
+                "memory",
+                "allocations",
+                "heap",
+                "arena",
+                "accuracy",
+            )
+        }
+        pattern = f"{prefix}-*.png" if out == DOCS else "*.png"
+        self.assertEqual({p.name for p in (out / "assets").glob(pattern)}, expected)
+        for name in expected:
+            self.assertEqual(report.count(f"](assets/{name})"), 1)
+            self.assertTrue((DOCS / "assets" / name).is_file())
+        for metric in ("overview", "load-times", "latency", "batching"):
+            self.assertIn(
+                f"assets/{prefix}-{metric}.png", report.split("<details>")[0]
+            )
+
+    def test_published_other_report(self):
+        import gzip
+        import other
+        from performance_report import collect
+
+        raw = json.loads(gzip.decompress((DOCS / "other.json.gz").read_bytes()))
+        models, results = collect(raw, other=True, pinned=True)
+        report = (DOCS / "other.md").read_text(encoding="utf-8")
+        self.assertEqual(report, other.document(results, models))
+        self.check_plots(report, DOCS, "other")
+        self.check_csv(DOCS / "other.csv", (t for data, _ in results
+                                           for group in (data, data.get("windows_webgpu", {}))
+                                           for t in group.get("trials", [])))
+
     def test_regeneration(self):
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp) / "docs"
@@ -1101,37 +1260,9 @@ class ReportTests(unittest.TestCase):
                     (out / file).read_text(encoding="utf-8"),
                 )
             self.assertEqual(json.loads((out / f"{STEM}.json").read_bytes()), self.raw)
-            with (out / f"{STEM}.csv").open(encoding="utf-8") as file:
-                rows = list(csv.DictReader(file))
-            for row, trial in zip(rows, self.trials, strict=True):
-                self.assertEqual(
-                    {k: v for k, v in row.items() if v},
-                    {k: str(v) for k, v in trial_row(trial).items() if v is not None},
-                )
+            self.check_csv(out / f"{STEM}.csv", self.trials)
             report = (out / f"{STEM}.md").read_text(encoding="utf-8")
-            expected = {
-                f"performance-{metric}.png"
-                for metric in (
-                    "overview",
-                    "load-times",
-                    "latency",
-                    "batching",
-                    "by-metric",
-                    "memory",
-                    "allocations",
-                    "heap",
-                    "arena",
-                    "accuracy",
-                )
-            }
-            self.assertEqual({p.name for p in (out / "assets").glob("*.png")}, expected)
-            for name in expected:
-                self.assertEqual(report.count(f"](assets/{name})"), 1)
-                self.assertTrue((DOCS / "assets" / name).is_file())
-            for metric in ("overview", "load-times", "latency", "batching"):
-                self.assertIn(
-                    f"assets/performance-{metric}.png", report.split("<details>")[0]
-                )
+            self.check_plots(report, out, "performance")
             self.assertIn("[BoquilaHub](hub.md)", report)
             self.assertIn("python tools/study.py --suite", report)
             self.assertIn("onnx/model.onnx_data", report)

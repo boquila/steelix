@@ -6,6 +6,7 @@ mod borrowed;
 mod feeds;
 mod grid;
 mod legacy;
+mod quant;
 mod sequence;
 mod typed;
 mod unpack;
@@ -224,8 +225,50 @@ fn run_slices(backend: impl Backend + 'static) {
     assert_eq!(out[0].as_slice(), [5., 6., 3., 4., 6., 7., 4., 5.]);
     assert_eq!(out[1].as_slice(), [3., 4., 7., 8.]);
 }
+fn run_class_projection(backend: impl Backend + 'static) {
+    use crate::backend::{Map, Op};
+    let graph = |classes: &[f32], outputs: &[&str]| {
+        model(
+            &[1, 3, 1],
+            vec![
+                node("Equal", &["classes", "x"], &["mask"]),
+                node("Cast", &["mask"], &["hot"]).with_int("to", 1),
+                node("MatMul", &["hot", "table"], &["projected"]),
+            ],
+            vec![
+                floats("classes", &[3], classes),
+                floats("table", &[3, 2], &[1., 2., 3., 4., 5., 6.]),
+            ],
+            outputs,
+        )
+    };
+    let folded = |bytes: &[u8]| {
+        let (plan, _, _) = crate::import::load_batch(bytes, None, None).unwrap();
+        plan.steps
+            .iter()
+            .any(|s| matches!(s.op, Op::Map(Map::ClassIndex(_))))
+    };
+    let classes = [0., 1., 2.];
+    let bytes = graph(&classes, &["projected"]);
+    assert!(folded(&bytes));
+    assert!(!folded(&graph(&[1., 0., 2.], &["projected"])));
+    assert!(!folded(&graph(&classes, &["hot", "projected"])));
+    let mut session = Session::builder()
+        .with_backend(backend)
+        .with_batch_size(2)
+        .commit_from_memory(&bytes)
+        .unwrap();
+    assert_eq!(session.execution_batch_size(), 2);
+    let input = TensorRef::from_slice([2, 3, 1], &[0., -1., 2., 1., 1.5, 3.]).unwrap();
+    let out = session.run(inputs![input]).unwrap();
+    assert_eq!(
+        out[0].as_slice(),
+        [1., 2., 0., 0., 5., 6., 3., 4., 0., 0., 0., 0.]
+    );
+}
 #[test]
 fn classifier_and_reuse() {
+    run_class_projection(Cpu::default());
     run_classifier(Cpu::default());
 }
 #[test]
@@ -236,6 +279,7 @@ fn split_concat_and_broadcast() {
 #[test]
 #[ignore = "requires a WGPU adapter"]
 fn device_execution() {
+    run_class_projection(crate::gpu::Wgpu);
     run_classifier(crate::gpu::Wgpu);
     run_slices(crate::gpu::Wgpu);
     run_convolution(|| crate::gpu::Wgpu);
@@ -246,7 +290,7 @@ fn rejects_bad_inputs_and_graphs() {
     let pixels = [0., 1., 2., 3.];
     let borrowed = TensorRef::from_slice([2, 2], &pixels).unwrap();
     assert!(
-        matches!(&borrowed.data, crate::value::InputData::Float(v) if v.as_ptr() == pixels.as_ptr())
+        matches!(&borrowed.data, crate::value::TensorData::Float32(v) if v.as_ptr() == pixels.as_ptr())
     );
     assert_eq!(borrowed.shape(), [2, 2]);
     assert!(TensorRef::from_slice([3], &pixels).is_err());
@@ -2773,17 +2817,22 @@ fn import_releases_only_replaced_private_layouts() {
 }
 
 #[test]
-fn import_preserves_weights_captured_by_a_branch() {
-    let mut branch = node("If", &["condition"], &["saved"]);
+fn import_preserves_weights_and_intermediates_captured_by_a_branch() {
+    let mut branch = node("If", &["condition"], &["saved", "before"]);
     for name in ["then_branch", "else_branch"] {
         branch.attrs.push(Attr {
             name: name.into(),
             g: Some(Graph {
-                nodes: vec![node("Identity", &["w"], &["result"])],
-                outputs: vec![Value {
-                    name: "result".into(),
-                    ..Default::default()
-                }],
+                nodes: vec![
+                    node("Identity", &["w"], &["result"]),
+                    node("Identity", &["z"], &["raw"]),
+                ],
+                outputs: ["result", "raw"]
+                    .map(|name| Value {
+                        name: name.into(),
+                        ty: None,
+                    })
+                    .into(),
                 ..Default::default()
             }),
             ..Default::default()
@@ -2792,7 +2841,9 @@ fn import_preserves_weights_captured_by_a_branch() {
     let wire = model(
         &[1, 2, 1, 1],
         vec![
-            node("Conv", &["x", "w"], &["y"]),
+            node("Conv", &["x", "w"], &["z"]),
+            node("Sigmoid", &["z"], &["s"]),
+            node("Mul", &["z", "s"], &["y"]),
             node("Equal", &["flag", "flag"], &["condition"]),
             branch,
         ],
@@ -2800,11 +2851,14 @@ fn import_preserves_weights_captured_by_a_branch() {
             floats("w", &[2, 2, 1, 1], &[1., 2., 3., 4.]),
             floats("flag", &[], &[1.]),
         ],
-        &["y", "saved"],
+        &["y", "saved", "before"],
     );
     let (p, _, _) = crate::import::load_batch(&wire[..], None, None).unwrap();
     assert_eq!(
         p.slots[p.outputs[1]].initial.as_deref().unwrap(),
         [1., 2., 3., 4.]
     );
+    let mut session = Session::from_memory(&wire).unwrap();
+    let result = session.infer(&[1., 1.]).unwrap();
+    assert_eq!(result["before"].as_slice(), [3., 7.]);
 }

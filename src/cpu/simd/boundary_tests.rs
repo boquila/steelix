@@ -62,6 +62,17 @@ fn exponential_underflows_to_positive_zero() {
     }
 }
 #[test]
+fn tanh_preserves_small_values_and_saturates() {
+    let mut x = std::array::from_fn::<_, 4096, _>(|i| (i as f32 - 2048.) / 200.);
+    x[..6].copy_from_slice(&[f32::NEG_INFINITY, f32::INFINITY, -1e-12, 1e-12, -1e-5, 1e-5]);
+    let mut y = [0.; 4096];
+    execute(&Op::Map(Map::Tanh), |_| &x, &mut y);
+    assert_eq!(&y[2..6], &x[2..6]);
+    for (a, b) in x.into_iter().zip(y) {
+        assert!((a.tanh() - b).abs() <= 2e-7);
+    }
+}
+#[test]
 fn projected_tail_rows_match_scalar_fma() {
     if !v::enabled() {
         return;

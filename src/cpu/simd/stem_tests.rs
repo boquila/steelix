@@ -109,7 +109,11 @@ fn planar_pairs_keep_batch_edges_and_tile_order() {
         // Imported compile uses the three-row ring. Nine rows on two workers
         // split the second sample and restart with a nonzero halo.
         let mut direct = cpu.compile(&p).unwrap();
-        let outlet = crate::value::Outlet::new(String::new(), p.output_shapes[0].clone());
+        let outlet = crate::value::Outlet::typed(
+            String::new(),
+            p.output_shapes[0].clone(),
+            crate::value::ElementType::Float32,
+        );
         let mut fused = cpu.compile_imported(ImportedPlan(p.clone())).unwrap();
         let mut expected = [Tensor::buffer(&outlet)];
         let mut actual = [Tensor::buffer(&outlet)];

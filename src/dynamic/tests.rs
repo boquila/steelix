@@ -28,11 +28,22 @@ fn node(op: &str, inputs: &[&str], outputs: &[&str]) -> Node {
         ..Default::default()
     }
 }
+fn list(key: &str, values: &[i64]) -> Attr {
+    Attr {
+        name: key.into(),
+        ints: values.to_vec(),
+        ..Default::default()
+    }
+}
 fn int(name: &str, n: i64) -> Initializer {
+    ints(name, &[], &[n])
+}
+fn ints(name: &str, dims: &[i64], data: &[i64]) -> Initializer {
     Tensor {
         name: name.into(),
         dtype: 7,
-        ints: vec![n],
+        dims: dims.to_vec(),
+        ints: data.to_vec(),
         ..Default::default()
     }
     .into()
@@ -314,6 +325,41 @@ fn nested_loops_keep_outer_values_and_return_constants_across_calls() -> Result<
     Ok(())
 }
 
+#[test]
+fn packing_replaces_only_private_initializers() -> Result<()> {
+    let mut gemm = node("Gemm", &["x", "w"], &["y"]);
+    gemm.attrs.push(Attr {
+        name: "transB".into(),
+        i: 1,
+        ..Default::default()
+    });
+    let mut graph = Graph {
+        inputs: vec![value("x", 1, &[1, 3])],
+        outputs: vec![value("y", 1, &[1, 2])],
+        initializers: vec![real("w", &[2, 3], vec![1., 2., 3., 4., 5., 6.])],
+        nodes: vec![gemm],
+    };
+    for shared in 0..3 {
+        if shared == 1 {
+            graph.outputs.push(value("w", 1, &[2, 3]));
+        }
+        if shared == 2 {
+            graph.outputs[1].name = "copy".into();
+            graph.nodes.push(node("Identity", &["w"], &["copy"]));
+        }
+        let mut slots = super::Slots::default();
+        let program = slots.program(graph.clone(), Default::default(), true)?;
+        let source = program.steps[0].inputs[1];
+        assert_eq!(slots.values[source].floats()?, [1., 4., 2., 5., 3., 6.]);
+        let weights = slots.values.iter().filter(|v| v.floats().is_ok()).count();
+        assert_eq!(weights, 1 + usize::from(shared != 0));
+        if shared != 0 {
+            assert_eq!(slots.values[1].floats()?, [1., 2., 3., 4., 5., 6.]);
+        }
+    }
+    Ok(())
+}
+
 fn check_gemm_bias(open: impl Fn(&[u8]) -> Result<Session>) -> Result<()> {
     let mut shape = node("Shape", &["nz"], &["count"]);
     for (name, i) in [("start", -1), ("end", i64::MAX)] {
@@ -356,6 +402,267 @@ fn check_gemm_bias(open: impl Fn(&[u8]) -> Result<Session>) -> Result<()> {
 #[test]
 fn gemm_bias_uses_shape_on_square_outputs() -> Result<()> {
     check_gemm_bias(Session::from_memory)
+}
+
+fn check_typed_feeds(open: impl Fn(&[u8]) -> Result<Session>) -> Result<()> {
+    use crate::{TensorRef, inputs};
+    let bytes = model(Graph {
+        inputs: vec![value("x", 1, &[3]), value("ids", 7, &[2])],
+        nodes: vec![
+            node("NonZero", &["x"], &["positions"]),
+            node("Gather", &["ids", "positions"], &["result"]),
+        ],
+        outputs: vec![
+            value("result", 7, &[1, -1]),
+            value("ids", 7, &[2]),
+            value("x", 1, &[3]),
+        ],
+        ..Default::default()
+    });
+    let mut session = open(&bytes)?;
+    let keys = [i64::MAX, i64::MIN + 1];
+    let ids = || TensorRef::from_i64_slice([2], &keys);
+    let x = |v| TensorRef::from_slice([3], v);
+    let a = session.run(inputs!["ids" => ids()?, "x" => x(&[1., 1., 0.])?])?;
+    assert_eq!(a[0].data(), TensorData::Int64(&keys));
+    let b = session.run(inputs![x(&[0., 1., 0.])?, ids()?])?;
+    assert_eq!(b[0].data(), TensorData::Int64(&keys[1..]));
+    assert_eq!(b["ids"].data(), TensorData::Int64(&keys));
+    assert_eq!(b["x"].as_slice(), [0., 1., 0.]);
+    Ok(())
+}
+
+#[test]
+fn typed_feeds_preserve_integer_bits() -> Result<()> {
+    check_typed_feeds(Session::from_memory)
+}
+
+#[cfg(all(feature = "wgpu", not(target_family = "wasm")))]
+#[test]
+#[ignore = "requires a WGPU adapter"]
+fn typed_feeds_on_wgpu() -> Result<()> {
+    check_typed_feeds(open_gpu)
+}
+
+fn check_scatter_rows(open: impl Fn(&[u8]) -> Result<Session>) -> Result<()> {
+    let mut pad = node("Pad", &["rows", "pads"], &["padded"]);
+    pad.attrs.push(Attr {
+        name: "mode".into(),
+        s: b"reflect".to_vec(),
+        ..Default::default()
+    });
+    let bytes = model(Graph {
+        inputs: vec![value("x", 1, &[2, 3])],
+        initializers: vec![
+            ints("pads", &[4], &[0, 1, 0, 2]),
+            ints("mask", &[2], &[0, 1]),
+            real("updates", &[1, 3], vec![7., 8., 9.]),
+        ],
+        nodes: vec![
+            node("Round", &["x"], &["rounded"]),
+            node("NonZero", &["mask"], &["indices"]),
+            node("ScatterND", &["rounded", "indices", "updates"], &["rows"]),
+            pad,
+            node("Tanh", &["x"], &["t"]),
+            node("Atan", &["t"], &["a"]),
+            node("Exp", &["a"], &["e"]),
+            node("Sqrt", &["e"], &["y"]),
+        ],
+        outputs: vec![value("padded", 1, &[2, 6]), value("y", 1, &[2, 3])],
+    });
+    let mut session = open(&bytes)?;
+    let x = [0.5, 1.5, 2.5, -1.5, -2.5, 3.5];
+    let y = session.infer(&x)?;
+    assert_eq!(
+        y[0].as_slice(),
+        [2., 0., 2., 2., 2., 0., 8., 7., 8., 9., 8., 7.]
+    );
+    for (&actual, v) in y[1].as_slice().iter().zip(x) {
+        assert!((actual - v.tanh().atan().exp().sqrt()).abs() < 1e-5);
+    }
+    Ok(())
+}
+
+#[test]
+fn scatter_rows_and_reflect() -> Result<()> {
+    check_scatter_rows(Session::from_memory)
+}
+
+#[cfg(all(feature = "wgpu", not(target_family = "wasm")))]
+#[test]
+#[ignore = "requires a WGPU adapter"]
+fn scatter_rows_and_reflect_on_wgpu() -> Result<()> {
+    check_scatter_rows(open_gpu)
+}
+
+fn check_bidirectional(open: impl Fn(&[u8]) -> Result<Session>) -> Result<()> {
+    let data = |len| {
+        (0..len)
+            .map(|i| (i % 11) as f32 * 0.1 - 0.5)
+            .collect::<Vec<_>>()
+    };
+    let mut op = node(
+        "LSTM",
+        &["x", "w", "r", "b", "lengths", "state", "state"],
+        &["y", "h", "c"],
+    );
+    op.attrs = vec![
+        Attr {
+            name: "hidden_size".into(),
+            i: 2,
+            ..Default::default()
+        },
+        Attr {
+            name: "direction".into(),
+            s: b"bidirectional".to_vec(),
+            ..Default::default()
+        },
+    ];
+    let bytes = model(Graph {
+        inputs: vec![value("x", 1, &[3, 2, 1])],
+        initializers: vec![
+            real("w", &[2, 8, 1], data(16)),
+            real("r", &[2, 8, 2], data(32)),
+            real("b", &[2, 16], data(32)),
+            real("state", &[2, 2, 2], data(8)),
+            Tensor {
+                name: "lengths".into(),
+                dtype: 6,
+                dims: vec![2],
+                int32_data: vec![3, 2],
+                ..Default::default()
+            }
+            .into(),
+        ],
+        nodes: vec![op],
+        outputs: vec![
+            value("y", 1, &[3, 2, 2, 2]),
+            value("h", 1, &[2, 2, 2]),
+            value("c", 1, &[2, 2, 2]),
+        ],
+    });
+    let mut session = open(&bytes)?;
+    let y = session.infer(&data(6))?;
+    // ONNX Runtime CPU, with one shorter row in both directions.
+    let expected = [
+        (16, -0.03965826, -0.07115342),
+        (17, 0.0140924, 0.04206868),
+        (10, -0.04414305, -0.07817557),
+        (11, 0.00883888, 0.02605793),
+        (4, -0.06532633, -0.1445466),
+        (5, 0.00583537, 0.00907938),
+        (6, -0.01348222, -0.02753798),
+        (7, 0.10605924, 0.17537366),
+    ];
+    for (i, (at, hidden, cell)) in expected.into_iter().enumerate() {
+        assert!((y[1].as_slice()[i] - hidden).abs() < 1e-6);
+        assert!((y[2].as_slice()[i] - cell).abs() < 1e-6);
+        assert_eq!(y[0].as_slice()[at], y[1].as_slice()[i]);
+    }
+    assert_eq!(&y[0].as_slice()[18..20], &[0.; 2]);
+    assert_eq!(&y[0].as_slice()[22..24], &[0.; 2]);
+    Ok(())
+}
+
+#[test]
+fn bidirectional_lstm() -> Result<()> {
+    check_bidirectional(Session::from_memory)
+}
+
+#[cfg(all(feature = "wgpu", not(target_family = "wasm")))]
+#[test]
+#[ignore = "requires a WGPU adapter"]
+fn bidirectional_lstm_on_wgpu() -> Result<()> {
+    check_bidirectional(open_gpu)
+}
+
+fn check_signals(open: impl Fn(&[u8]) -> Result<Session>) -> Result<()> {
+    let mut conv = node("Conv", &["m", "w", "b"], &["p"]);
+    conv.attrs = vec![list("dilations", &[2]), list("pads", &[2, 2])];
+    let mut up = node("ConvTranspose", &["p", "r"], &["y"]);
+    up.attrs = vec![
+        Attr {
+            name: "group".into(),
+            i: 2,
+            ..Default::default()
+        },
+        list("strides", &[2]),
+        list("pads", &[1, 0]),
+        list("output_padding", &[1]),
+    ];
+    let mut resize = node("Resize", &["active", "", "scales"], &["linear"]);
+    resize.attrs.push(Attr {
+        name: "mode".into(),
+        s: b"linear".to_vec(),
+        ..Default::default()
+    });
+    let bytes = model(Graph {
+        inputs: vec![value("x", 1, &[6])],
+        initializers: vec![
+            ints("axis", &[1], &[1]),
+            real("w", &[2, 1, 3], vec![1., 2., 3., -1., 0., 1.]),
+            real("r", &[2, 1, 3], vec![-1., 1., 2., 1., 1., -1.]),
+            real("b", &[2], vec![1., -1.]),
+            real("scales", &[2], vec![1., 2.]),
+            int("hop", 1),
+            int("width", 3),
+            real("window", &[2], vec![1., 0.5]),
+        ],
+        nodes: vec![
+            node("NonZero", &["x"], &["idx"]),
+            node("Gather", &["x", "idx"], &["active"]),
+            node("Unsqueeze", &["active", "axis"], &["m"]),
+            conv,
+            up,
+            resize,
+            node("STFT", &["active", "hop", "", "width"], &["odd"]),
+            node("STFT", &["active", "hop", "window"], &["even"]),
+        ],
+        outputs: vec![
+            value("p", 1, &[1, 2, -1]),
+            value("y", 1, &[1, 2, -1]),
+            value("linear", 1, &[1, -1]),
+            value("odd", 1, &[1, -1, 2, 2]),
+            value("even", 1, &[1, -1, 2, 2]),
+        ],
+    });
+    let mut session = open(&bytes)?;
+    let y = session.infer(&[1., 0., 2., 3., 4., 0.])?;
+    assert_eq!(y[0].as_slice(), [12., 17., 8., 11., 2., 3., -2., -3.]);
+    assert_eq!(
+        y[1].as_slice(),
+        [
+            12., 7., 17., 26., 8., 5., 11., 22., 0., 2., 1., 3., -5., -2., -1., -3., 3., 0.
+        ]
+    );
+    assert_eq!(
+        y["linear"].as_slice(),
+        [1., 1.25, 1.75, 2.25, 2.75, 3.25, 3.75, 4.]
+    );
+    let odd = [6., 0., -1.5, 0.8660254, 9., 0., -1.5, 0.8660254];
+    let even = [2., 0., 0., 0., 3.5, 0., 0.5, 0., 5., 0., 1., 0.];
+    for (name, expected) in [("odd", &odd[..]), ("even", &even[..])] {
+        assert_eq!(y[name].as_slice().len(), expected.len());
+        for (&a, &b) in y[name].as_slice().iter().zip(expected) {
+            assert!((a - b).abs() < 1e-5);
+        }
+    }
+    let z = session.infer(&[1., 0., 2., 3., 0., 0.])?;
+    assert_eq!(z[1].shape(), [1, 2, 7]);
+    assert_eq!(z["odd"].shape(), [1, 1, 2, 2]);
+    Ok(())
+}
+
+#[test]
+fn variable_length_signals() -> Result<()> {
+    check_signals(Session::from_memory)
+}
+
+#[cfg(all(feature = "wgpu", not(target_family = "wasm")))]
+#[test]
+#[ignore = "requires a WGPU adapter"]
+fn variable_length_signals_on_wgpu() -> Result<()> {
+    check_signals(open_gpu)
 }
 
 #[cfg(all(feature = "wgpu", not(target_family = "wasm")))]
@@ -457,6 +764,111 @@ fn check_loop(open: impl Fn(&[u8]) -> Result<Session>) -> Result<()> {
     Ok(())
 }
 
+fn check_standardize(open: impl Fn(&[u8]) -> Result<Session>) -> Result<()> {
+    let mut g = Graph {
+        inputs: vec![value("x", 1, &[2, 2, 3])],
+        outputs: vec![value("y", 1, &[2, 2, 3]), value("items", 1, &[-1])],
+        initializers: vec![ints("axis", &[1], &[-2]), real("eps", &[], vec![3.])],
+        nodes: vec![
+            node("ReduceMean", &["x", "axis"], &["mean"]),
+            node("Sub", &["x", "mean"], &["center"]),
+            node("Mul", &["center", "center"], &["square"]),
+            node("Unique", &["x"], &["items"]),
+            node("ReduceMean", &["square", "axis"], &["variance"]),
+            node("Add", &["variance", "eps"], &["sum"]),
+            node("Sqrt", &["sum"], &["root"]),
+            node("Div", &["center", "root"], &["y"]),
+        ],
+    };
+    let x = [1., 2., 3., 3., 4., 5., 8., 9., 10., 6., 7., 8.];
+    for (visible, expected_steps) in [(false, 2), (true, 8)] {
+        if visible {
+            g.outputs.push(value("center", 1, &[2, 2, 3]));
+        }
+        let mut slots = super::Slots::default();
+        assert_eq!(
+            slots
+                .program(g.clone(), Default::default(), true)?
+                .steps
+                .len(),
+            expected_steps
+        );
+        let mut session = open(&model(g.clone()))?;
+        let y = session.infer(&x)?;
+        for (&actual, expected) in y["y"]
+            .as_slice()
+            .iter()
+            .zip([-0.5, 0.5, 0.5, -0.5].into_iter().flat_map(|x| [x; 3]))
+        {
+            assert!((actual - expected).abs() < 1e-6);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn standardize_strided_rows() -> Result<()> {
+    check_standardize(Session::from_memory)
+}
+
+#[cfg(all(feature = "wgpu", not(target_family = "wasm")))]
+#[test]
+#[ignore = "requires a WGPU adapter"]
+fn standardize_strided_rows_on_wgpu() -> Result<()> {
+    check_standardize(open_gpu)
+}
+
+fn check_periodic_activation(open: impl Fn(&[u8]) -> Result<Session>) -> Result<()> {
+    let mut x = (0..606)
+        .map(|i| (i - 303) as f32 * 0.03125)
+        .collect::<Vec<_>>();
+    x[305] = 10000.;
+    let f = [0.25, -2., 3.75];
+    for (dims, g) in [
+        (vec![3, 1], vec![2., 1., -0.5]),
+        (vec![101], x[..101].to_vec()),
+    ] {
+        let bytes = model(Graph {
+            inputs: vec![value("x", 1, &[2, 3, 101])],
+            outputs: vec![value("y", 1, &[2, 3, 101]), value("items", 1, &[-1])],
+            initializers: vec![
+                real("f", &[1, 3, 1], f.to_vec()),
+                real("g", &dims, g.clone()),
+                real("two", &[], vec![2.]),
+            ],
+            nodes: vec![
+                node("Mul", &["x", "f"], &["phase"]),
+                node("Sin", &["phase"], &["s"]),
+                node("Unique", &["x"], &["items"]),
+                node("Pow", &["s", "two"], &["square"]),
+                node("Mul", &["square", "g"], &["term"]),
+                node("Add", &["term", "x"], &["y"]),
+            ],
+        });
+        let mut session = open(&bytes)?;
+        let y = session.infer(&x)?;
+        for (i, &v) in y["y"].as_slice().iter().enumerate() {
+            let channel = i / 101 % 3;
+            let s = (x[i] * f[channel]).sin();
+            let gain = g[if g.len() == 3 { channel } else { i % 101 }];
+            assert!((v - (x[i] + gain * (s * s))).abs() < 5e-6);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn periodic_activation_broadcasts() -> Result<()> {
+    check_periodic_activation(Session::from_memory)
+}
+
+#[cfg(all(feature = "wgpu", not(target_family = "wasm")))]
+#[test]
+#[ignore = "requires a WGPU adapter"]
+fn periodic_activation_broadcasts_on_wgpu() -> Result<()> {
+    check_periodic_activation(open_gpu)
+}
+
 fn attention_graph(publish_scores: bool) -> Graph {
     let data = |len: usize| {
         (0..len)
@@ -493,10 +905,7 @@ fn attention_chain_preserves_visible_intermediates() -> Result<()> {
     // Both versions must exercise different plans. The chain collapses to
     // one step only if its intermediate probabilities have no other reader.
     for (visible, expected_steps) in [(false, 2), (true, 5)] {
-        let mut slots = super::Slots {
-            values: vec![],
-            constants: vec![],
-        };
+        let mut slots = super::Slots::default();
         let program = slots.program(attention_graph(visible), Default::default(), true)?;
         assert_eq!(program.steps.len(), expected_steps);
     }

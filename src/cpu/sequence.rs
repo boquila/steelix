@@ -1,6 +1,7 @@
 //! Sequence operators on contiguous, token-major activations.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 use super::v;
+use crate::backend::KvCache;
 use rayon::prelude::*;
 
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
@@ -243,44 +244,143 @@ fn portable(
                 let dot = query.iter().zip(key).map(|(x, y)| x * y).sum::<f32>();
                 dot * scale + bias[j]
             };
-            // Cache one softmax row. Unusually long rows recompute the tail
-            // instead of growing the stack or allocating during inference.
-            let mut cache = [0.; 2048];
-            let mut peak = f32::NEG_INFINITY;
-            for j in 0..tokens {
-                let value = score(j);
-                peak = peak.max(value);
-                if let Some(slot) = cache.get_mut(j) {
-                    *slot = value;
-                }
-            }
-            if peak == f32::NEG_INFINITY {
-                out.fill(0.);
-                return;
-            }
-            let mut sum = 0.;
-            for j in 0..tokens {
-                let p = if let Some(slot) = cache.get_mut(j) {
-                    *slot = (*slot - peak).exp();
-                    *slot
-                } else {
-                    (score(j) - peak).exp()
-                };
-                sum += p;
-            }
-            out.fill(0.);
-            for j in 0..tokens {
-                let p = cache
-                    .get(j)
-                    .copied()
-                    .unwrap_or_else(|| (score(j) - peak).exp())
-                    / sum;
-                let value = &v[offset(j)..][..width];
-                for d in 0..width {
-                    out[d] += p * value[d];
-                }
-            }
+            weighted_sum(tokens, tokens, score, |j| &v[offset(j)..][..width], out);
         });
+}
+
+pub(super) fn append(cache: KvCache, [past, current, lengths]: [&[f32]; 3], dst: &mut [f32]) {
+    let KvCache {
+        total,
+        tokens,
+        heads,
+        width,
+    } = cache;
+    let prev = total - tokens;
+    dst.par_chunks_exact_mut(total * width)
+        .with_min_len((MIN_ELEMENTS / (total * width)).max(1))
+        .enumerate()
+        .for_each(|(i, out)| {
+            let b = i / heads;
+            let cursor = ((lengths[b] + 1.) as usize)
+                .min(total)
+                .saturating_sub(tokens);
+            let from = i * prev * width;
+            out[..cursor * width].copy_from_slice(&past[from..][..cursor * width]);
+            for t in 0..tokens {
+                let src = ((b * tokens + t) * heads + i % heads) * width;
+                let dst = (cursor + t) * width;
+                out[dst..][..width].copy_from_slice(&current[src..][..width]);
+            }
+            out[(cursor + tokens) * width..].fill(0.);
+        });
+}
+
+pub(super) fn causal(
+    cache: KvCache,
+    heads: usize,
+    scale: f32,
+    window: usize,
+    softcap: f32,
+    [q, k, v, lengths]: [&[f32]; 4],
+    dst: &mut [f32],
+) {
+    let KvCache {
+        total,
+        tokens,
+        heads: kv,
+        width,
+    } = cache;
+    dst.par_chunks_exact_mut(width)
+        .enumerate()
+        .for_each(|(i, out)| {
+            let b = i / heads / tokens;
+            let valid = ((lengths[b] + 1.) as usize).min(total);
+            let end = valid.saturating_sub(tokens) + i / heads % tokens + 1;
+            let start = end.saturating_sub(window);
+            let base = ((b * kv + i % heads / (heads / kv)) * total + start) * width;
+            let query = &q[i * width..][..width];
+            let offset = |j| base + j * width;
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+            if width == 64
+                && softcap == 0.
+                && valid >= end
+                && (128..=2048).contains(&(end - start))
+                && v::enabled()
+            {
+                let span = base..offset(end - start);
+                // SAFETY: complete query and value rows and matching key
+                // rows fit the fixed softmax workspace on this SIMD host.
+                return unsafe {
+                    super::simd::decode64(scale, query, &k[span.clone()], &v[span], out)
+                };
+            }
+            let score = |j: usize| {
+                // Padded prompt rows contribute zero logits and no values.
+                if j + start >= valid {
+                    return 0.;
+                }
+                let key = &k[offset(j)..][..width];
+                let dot = query.iter().zip(key).map(|(x, y)| x * y).sum::<f32>() * scale;
+                if softcap > 0. {
+                    softcap * (dot / softcap).tanh()
+                } else {
+                    dot
+                }
+            };
+            weighted_sum(
+                end - start,
+                valid.min(end).saturating_sub(start),
+                score,
+                |j| &v[offset(j)..][..width],
+                out,
+            );
+        });
+}
+
+fn weighted_sum<'a>(
+    tokens: usize,
+    values: usize,
+    score: impl Fn(usize) -> f32,
+    value: impl Fn(usize) -> &'a [f32],
+    out: &mut [f32],
+) {
+    // Cache one softmax row. Unusually long rows recompute the tail
+    // instead of growing the stack or allocating during inference.
+    let mut cache = [0.; 2048];
+    let mut peak = f32::NEG_INFINITY;
+    for j in 0..tokens {
+        let value = score(j);
+        peak = peak.max(value);
+        if let Some(slot) = cache.get_mut(j) {
+            *slot = value;
+        }
+    }
+    if peak == f32::NEG_INFINITY {
+        out.fill(0.);
+        return;
+    }
+    let mut sum = 0.;
+    for j in 0..tokens {
+        let p = if let Some(slot) = cache.get_mut(j) {
+            *slot = (*slot - peak).exp();
+            *slot
+        } else {
+            (score(j) - peak).exp()
+        };
+        sum += p;
+    }
+    out.fill(0.);
+    for j in 0..values {
+        let p = cache
+            .get(j)
+            .copied()
+            .unwrap_or_else(|| (score(j) - peak).exp())
+            / sum;
+        let value = value(j);
+        for d in 0..out.len() {
+            out[d] += p * value[d];
+        }
+    }
 }
 
 #[cfg(test)]

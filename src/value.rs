@@ -3,13 +3,8 @@ use anyhow::ensure;
 use ndarray::{ArrayView, ArrayViewD, Dimension};
 use std::{ops::Range, sync::Arc};
 
-pub(crate) enum InputData<'a> {
-    Float(&'a [f32]),
-    Int64(&'a [i64]),
-}
-
 pub struct TensorRef<'a> {
-    pub(crate) data: InputData<'a>,
+    pub(crate) data: TensorData<'a>,
     shape: [usize; 8],
     rank: usize,
 }
@@ -17,16 +12,22 @@ pub struct TensorRef<'a> {
 impl<'a> TensorRef<'a> {
     /// Borrow contiguous, row-major data without copying it.
     pub fn from_slice(dims: impl AsRef<[usize]>, data: &'a [f32]) -> Result<Self> {
-        Self::new(dims.as_ref(), InputData::Float(data), data.len())
+        Self::new(dims.as_ref(), TensorData::Float32(data), data.len())
     }
     /// Borrow integer token IDs, attention masks or other INT64 inputs.
     pub fn from_i64_slice(dims: impl AsRef<[usize]>, data: &'a [i64]) -> Result<Self> {
-        Self::new(dims.as_ref(), InputData::Int64(data), data.len())
+        Self::new(dims.as_ref(), TensorData::Int64(data), data.len())
     }
-    fn new(dims: &[usize], data: InputData<'a>, len: usize) -> Result<Self> {
+    pub fn from_i32_slice(dims: impl AsRef<[usize]>, data: &'a [i32]) -> Result<Self> {
+        Self::new(dims.as_ref(), TensorData::Int32(data), data.len())
+    }
+    pub fn from_bool_slice(dims: impl AsRef<[usize]>, data: &'a [bool]) -> Result<Self> {
+        Self::new(dims.as_ref(), TensorData::Bool(data), data.len())
+    }
+    fn new(dims: &[usize], data: TensorData<'a>, len: usize) -> Result<Self> {
         ensure!(dims.len() <= 8, "expected at most eight dimensions");
         ensure!(
-            len != 0 && dims.iter().try_fold(1usize, |n, &d| n.checked_mul(d)) == Some(len),
+            dims.iter().try_fold(1usize, |n, &d| n.checked_mul(d)) == Some(len),
             "shape {dims:?} does not match {len} values"
         );
         let mut shape = [0; 8];
@@ -125,10 +126,12 @@ impl Tensor {
         })
     }
 
-    /// Borrow an FP32 or INT64 tensor as a session input.
+    /// Borrow a typed tensor as a session input.
     pub fn view(&self) -> Result<TensorRef<'_>> {
         match &self.typed {
             OutputData::Int64(values) => TensorRef::from_i64_slice(&self.shape, values),
+            OutputData::Int32(values) => TensorRef::from_i32_slice(&self.shape, values),
+            OutputData::Bool(values) => TensorRef::from_bool_slice(&self.shape, values),
             _ => TensorRef::from_slice(&self.shape, f32::view(self)?),
         }
     }
@@ -359,11 +362,5 @@ impl Outlet {
                 ElementType::Bool => ValueType::BoolTensor { shape },
             },
         }
-    }
-    pub(crate) fn new_i64(name: String, shape: Vec<usize>) -> Self {
-        Self::typed(name, shape, ElementType::Int64)
-    }
-    pub(crate) fn new(name: String, shape: Vec<usize>) -> Self {
-        Self::typed(name, shape, ElementType::Float32)
     }
 }

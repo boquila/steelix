@@ -375,6 +375,23 @@ fn mapped(n: &Node, x: &[&Value], scratch: &mut Scratch) -> Result<Value> {
         "Sigmoid" => Op::Unary(Activation::Sigmoid),
         "Cos" => Op::Map(Map::Cos),
         "Sin" => Op::Map(Map::Sin),
+        "Tanh" => Op::Map(Map::Tanh),
+        "Sqrt" => Op::Map(Map::Sqrt),
+        "Exp" => Op::Map(Map::Exp),
+        "Atan" => {
+            return Ok(output(
+                scratch,
+                v.shape.clone(),
+                a.iter().copied().map(f32::atan),
+            ));
+        }
+        "Round" => {
+            return Ok(output(
+                scratch,
+                v.shape.clone(),
+                a.iter().copied().map(f32::round_ties_even),
+            ));
+        }
         "Erf" => Op::Map(Map::Erf),
         "Floor" => Op::Map(Map::Floor),
         "Neg" => Op::Map(Map::Neg),
@@ -385,6 +402,99 @@ fn mapped(n: &Node, x: &[&Value], scratch: &mut Scratch) -> Result<Value> {
     Ok(scratch.value(v.shape.clone(), out))
 }
 
+fn resize(node: &Node, x: &[&Value], scratch: &mut Scratch) -> Result<Value> {
+    use crate::import::ResizeMode;
+    use rayon::prelude::*;
+    let mode = node.resize_mode()?;
+    let src = x[0].floats()?;
+    let mut shape = x[0].shape.clone();
+    let (&width, prefix) = shape.split_last().context("missing resize axis")?;
+    ensure!(width > 0, "empty resize axis");
+    let (length, scale) = if let Some(sizes) = optional(x, 3) {
+        let dims = dimensions(sizes.ints()?)?;
+        ensure!(
+            optional(x, 2).is_none_or(|v| v.len() == 0)
+                && sizes.shape.as_slice() == [shape.len()]
+                && dims[..prefix.len()] == *prefix,
+            "expected last-axis resize"
+        );
+        let length = dims[prefix.len()];
+        (length, length as f32 / width as f32)
+    } else {
+        let scales = optional(x, 2).context("missing resize scales")?;
+        let data = scales.floats()?;
+        ensure!(
+            scales.shape.as_slice() == [shape.len()]
+                && data[..prefix.len()].iter().all(|&v| v == 1.),
+            "expected last-axis resize"
+        );
+        let scale = data[prefix.len()];
+        ((width as f32 * scale) as usize, scale)
+    };
+    ensure!(length > 0, "invalid resize extent");
+    *shape.last_mut().unwrap() = length;
+    let mut dst = scratch.buffer(size(&shape)?);
+    dst.par_chunks_exact_mut(length)
+        .zip(src.par_chunks_exact(width))
+        .for_each(|(out, row)| {
+            for (i, v) in out.iter_mut().enumerate() {
+                let at = match mode {
+                    ResizeMode::Nearest => {
+                        *v = row[((i as f32 / scale) as usize).min(width - 1)];
+                        continue;
+                    }
+                    ResizeMode::AlignCorners => {
+                        i as f32 * (width - 1) as f32 / length.saturating_sub(1).max(1) as f32
+                    }
+                    ResizeMode::TorchHalfPixel if length == 1 => 0.,
+                    _ => (i as f32 + 0.5) / scale - 0.5,
+                }
+                .clamp(0., (width - 1) as f32);
+                let j = (at as usize).min(width - 1);
+                let t = at - j as f32;
+                *v = (1. - t) * row[j] + t * row[(j + 1).min(width - 1)];
+            }
+        });
+    Ok(scratch.value(shape, dst))
+}
+
+fn snake(x: &[&Value], scratch: &mut Scratch) -> Result<Value> {
+    use rayon::prelude::*;
+    let shape = broadcast(x)?;
+    let (a, f, g) = (x[0].floats()?, x[1].floats()?, x[2].floats()?);
+    let mut out = scratch.buffer(size(&shape)?);
+    let activate = |v: f32, frequency: f32, gain: f32| {
+        let s = (v * frequency).sin();
+        v + gain * (s * s)
+    };
+    let width = shape.last().copied().unwrap_or(1);
+    let uniform = |v: &Value| v.len() == 1 || v.shape.ends_with(&[v.len(), 1]);
+    if shape == x[0].shape && width > 0 && uniform(x[1]) && uniform(x[2]) {
+        out.par_chunks_exact_mut(width)
+            .zip(a.par_chunks_exact(width))
+            .enumerate()
+            .with_min_len((4096 / width).max(1))
+            .for_each(|(i, (dst, row))| {
+                let (frequency, gain) = (f[i % f.len()], g[i % g.len()]);
+                #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+                if width >= 32 && crate::cpu::snake_row([frequency, gain], row, dst) {
+                    return;
+                }
+                for (to, &v) in dst.iter_mut().zip(row) {
+                    *to = activate(v, frequency, gain);
+                }
+            });
+    } else {
+        let dst = ndarray::ArrayViewMutD::from_shape(IxDyn(&shape), &mut out)?;
+        Zip::from(dst)
+            .and_broadcast(ArrayViewD::from_shape(IxDyn(&x[0].shape), a)?)
+            .and_broadcast(ArrayViewD::from_shape(IxDyn(&x[1].shape), f)?)
+            .and_broadcast(ArrayViewD::from_shape(IxDyn(&x[2].shape), g)?)
+            .for_each(|to, &v, &freq, &gain| *to = activate(v, freq, gain));
+    }
+    Ok(scratch.value(shape, out))
+}
+
 pub(super) fn eval(
     n: &Node,
     x: &[&Value],
@@ -392,6 +502,16 @@ pub(super) fn eval(
     scratch: &mut Scratch,
 ) -> Result<Results> {
     let v = x[0];
+    if let Some(conv) = &kernel.conv {
+        return Ok(smallvec![conv.run(x, scratch)?]);
+    }
+    if let Some(row) = kernel.row {
+        return Ok(smallvec![match row {
+            math::RowOp::Standardize(axis, epsilon) =>
+                reduce::standardize(v, (axis, epsilon), scratch)?,
+            math::RowOp::Snake => snake(x, scratch)?,
+        }]);
+    }
     if let Some(rotation) = &kernel.rotary {
         return Ok(smallvec![rotation.run(x, scratch)?]);
     }
@@ -477,8 +597,12 @@ pub(super) fn eval(
             output(scratch, v.shape.clone(), a.iter().map(|f| f.floor()))
         }
         "MatMul" | "Gemm" => kernel.run(n, x, scratch)?,
+        "LSTM" => return lstm::run(n, x, scratch),
+        "STFT" => stft::run(n, x, scratch)?,
+        "Resize" => resize(n, x, scratch)?,
         "LayerNormalization" | "BatchNormalization" | "Relu" | "LeakyRelu" | "Softmax" | "Cos"
-        | "Sin" | "Erf" | "Sigmoid" | "Neg" | "Floor" => mapped(n, x, scratch)?,
+        | "Sin" | "Erf" | "Sigmoid" | "Neg" | "Floor" | "Tanh" | "Sqrt" | "Exp" | "Atan"
+        | "Round" => mapped(n, x, scratch)?,
         "ReduceMin" | "ReduceMax" | "ReduceSum" | "ReduceL2" | "ReduceMean" | "ArgMax"
         | "CumSum" => reduce::eval(n, x, scratch)?,
         _ => return index::with_scratch(n, x, scratch),

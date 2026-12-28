@@ -30,6 +30,30 @@ pub struct Graph {
     #[prost(message, repeated, tag = "12")]
     pub outputs: Vec<Value>,
 }
+
+pub(crate) fn reader_names<'a>(
+    nodes: &'a [Node],
+    outputs: &'a [Value],
+) -> impl Iterator<Item = &'a String> {
+    nodes
+        .iter()
+        .flat_map(|n| &n.input)
+        .chain(outputs.iter().map(|o| &o.name))
+}
+
+// Count direct readers. A nested graph may also capture values by name.
+pub(crate) fn readers<'a>(
+    nodes: &'a [Node],
+    outputs: &'a [Value],
+) -> (std::collections::HashMap<&'a String, usize>, bool) {
+    let mut uses = std::collections::HashMap::new();
+    for key in reader_names(nodes, outputs) {
+        *uses.entry(key).or_insert(0) += 1;
+    }
+    let nested = nodes.iter().any(|n| n.attrs.iter().any(|a| a.g.is_some()));
+    (uses, nested)
+}
+
 #[derive(Clone, Message)]
 pub struct Node {
     #[prost(string, repeated, tag = "1")]

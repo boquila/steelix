@@ -61,6 +61,188 @@ fn difference() -> Vec<u8> {
 }
 
 #[test]
+fn empty_feeds_need_a_concrete_shape_and_take_no_space() -> crate::Result<()> {
+    let mut concat = node("Concat", &["past", "new"], &["out"]);
+    concat.attrs.push(Attr {
+        name: "axis".into(),
+        i: 1,
+        ..Default::default()
+    });
+    let bytes = graph(
+        &[("past", 1, &[2, -1, 3]), ("new", 1, &[2, 1, 3])],
+        vec![concat],
+    );
+    assert!(Session::from_memory(&bytes).is_err());
+    let mut session = Session::builder()
+        .with_input_shapes([("past", [2, 0, 3])])
+        .commit_from_memory(&bytes)?;
+    let empty = TensorRef::from_slice([2, 0, 3], &[])?;
+    let data = [1., 2., 3., 4., 5., 6.];
+    let new = TensorRef::from_slice([2, 1, 3], &data)?;
+    let result = session.run(inputs![empty, new])?;
+    assert_eq!(result[0].as_slice(), data);
+    assert_eq!(result[0].shape(), [2, 1, 3]);
+    Ok(())
+}
+
+#[test]
+fn matmul_over_an_empty_axis_leaves_only_the_bias() -> crate::Result<()> {
+    let bytes = graph(
+        &[("a", 1, &[2, -1]), ("b", 1, &[-1, 16]), ("bias", 1, &[16])],
+        vec![
+            node("MatMul", &["a", "b"], &["product"]),
+            node("Add", &["product", "bias"], &["out"]),
+        ],
+    );
+    let mut session = Session::builder()
+        .with_input_shapes([("a", [2, 0]), ("b", [0, 16])])
+        .commit_from_memory(&bytes)?;
+    let result = session.run(inputs![
+        TensorRef::from_slice([2, 0], &[])?,
+        TensorRef::from_slice([0, 16], &[])?,
+        TensorRef::from_slice([16], &[3.; 16])?
+    ])?;
+    assert_eq!(result[0].shape(), [2, 16]);
+    assert_eq!(result[0].as_slice(), [3.; 32]);
+    Ok(())
+}
+
+fn conditional_outputs(backend: impl Backend + 'static) -> crate::Result<()> {
+    let output = |name: &str| Value {
+        name: name.into(),
+        ty: None,
+    };
+    let mut branch = node("If", &["flag"], &["out", "state"]);
+    for (name, op, bias, width) in [
+        ("then_branch", "Tanh", -1i8, 2),
+        ("else_branch", "Reciprocal", 1i8, 1),
+    ] {
+        // The same index must look up a different row in each arm.
+        let table = Tensor {
+            name: "table".into(),
+            dtype: 3,
+            dims: vec![3, width],
+            raw: vec![bias as u8; 3 * width as usize].into(),
+            ..Default::default()
+        };
+        branch.attrs.push(Attr {
+            name: name.into(),
+            g: Some(Graph {
+                nodes: vec![
+                    node("Gather", &["table", "idx"], &["row"]),
+                    cast("row", "bias"),
+                    node("Add", &["values", "bias"], &["sum"]),
+                    node(op, &["sum"], &["a"]),
+                    node("Neg", &["sum"], &["b"]),
+                ],
+                initializers: vec![table.into()],
+                outputs: vec![output("a"), output("b")],
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+    }
+    let bytes = graph(
+        &[("values", 1, &[1]), ("flag", 9, &[]), ("idx", 7, &[])],
+        vec![branch],
+    );
+    let mut model = Model::decode(&*bytes)?;
+    model.graph.as_mut().unwrap().outputs.push(output("state"));
+    let mut session = Session::builder()
+        .with_backend(backend)
+        .commit_from_memory(&model.encode_to_vec())?;
+    assert_eq!(session.outputs()[1].shape(), [0]);
+    for flag in [true, false, true] {
+        let condition = [flag];
+        let result = session.run(inputs![
+            "flag" => TensorRef::from_bool_slice([], &condition)?,
+            "idx" => TensorRef::from_i64_slice([], &[1])?,
+            "values" => TensorRef::from_slice([1], &[3.])?
+        ])?;
+        let width = if flag { 2 } else { 1 };
+        let expected = if flag { 2.0_f32.tanh() } else { 0.25 };
+        assert_eq!(result["out"].shape(), [width]);
+        assert!(
+            result["out"]
+                .as_slice()
+                .iter()
+                .all(|v| (v - expected).abs() < 1e-6)
+        );
+        assert_eq!(
+            result["state"].as_slice(),
+            vec![if flag { -2. } else { -4. }; width]
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn scalar_branch_reuses_each_plan() -> crate::Result<()> {
+    conditional_outputs(Cpu::default())
+}
+
+#[cfg(feature = "wgpu")]
+#[test]
+#[ignore = "requires a WGPU adapter"]
+fn wgpu_scalar_branch_reuses_each_plan() -> crate::Result<()> {
+    conditional_outputs(crate::gpu::Wgpu)
+}
+
+#[test]
+fn int32_fill_keeps_integer_division() -> crate::Result<()> {
+    let mut fill = node("ConstantOfShape", &["shape"], &["a"]);
+    fill.attrs.push(Attr {
+        name: "value".into(),
+        t: Some(Tensor {
+            dims: vec![1],
+            dtype: 6,
+            int32_data: vec![3],
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    let bytes = model(
+        &[1],
+        vec![
+            fill,
+            node("Cast", &["x"], &["b"]).with_int("to", 6),
+            node("Div", &["a", "b"], &["y"]),
+            cast("y", "out"),
+        ],
+        vec![integers("shape", &[1])],
+        &["out"],
+    );
+    let mut session = Session::from_memory(&bytes)?;
+    let y = session.run(inputs![TensorRef::from_slice([1], &[2.])?])?;
+    assert_eq!(y[0].as_slice(), [1.]);
+    Ok(())
+}
+
+#[test]
+fn mixed_integer_and_boolean_feeds_preserve_types_and_values() -> crate::Result<()> {
+    let bytes = graph(
+        &[("n", 6, &[3]), ("condition", 9, &[3]), ("x", 1, &[3])],
+        vec![
+            cast("n", "values"),
+            node("Where", &["condition", "values", "x"], &["out"]),
+        ],
+    );
+    let mut session = Session::from_memory(&bytes)?;
+    let choose = || TensorRef::from_bool_slice([3], &[true, false, true]);
+    let x = || TensorRef::from_slice([3], &[2., 4., 1.]);
+    let n = TensorRef::from_i32_slice([3], &[3, 5, -6])?;
+    assert_eq!(
+        session.run(inputs![n, choose()?, x()?])?[0].as_slice(),
+        [3., 4., -6.]
+    );
+    let large = TensorRef::from_i32_slice([3], &[16_777_217, 1, 0])?;
+    assert!(session.run(inputs![large, choose()?, x()?]).is_err());
+    let wrong = TensorRef::from_i64_slice([3], &[3, 5, -6])?;
+    assert!(session.run(inputs![wrong, choose()?, x()?]).is_err());
+    Ok(())
+}
+
+#[test]
 fn dynamic_feeds_reorder_by_name_and_reuse_output_storage() {
     let bytes = difference();
     assert!(
@@ -102,7 +284,7 @@ fn dynamic_feeds_reorder_by_name_and_reuse_output_storage() {
     assert!(TensorRef::from_i64_array_view(a.t()).is_err());
     let left = || TensorRef::from_i64_array_view(a.view()).unwrap();
     let right = || TensorRef::from_i64_slice([2, 2], &b).unwrap();
-    assert!(matches!(left().data, crate::value::InputData::Int64(v) if v.as_ptr()==a.as_ptr()));
+    assert!(matches!(left().data, crate::value::TensorData::Int64(v) if v.as_ptr()==a.as_ptr()));
     let output = session
         .run(inputs!["right"=>right(),"left"=>left()])
         .unwrap();
@@ -227,6 +409,10 @@ fn discover_inputs_and_outputs_at_runtime() -> crate::Result<()> {
 }
 
 fn external_graph(location: &str, offset: u64) -> Vec<u8> {
+    external_indices(location, offset, 7)
+}
+
+fn external_indices(location: &str, offset: u64, dtype: i32) -> Vec<u8> {
     let field = |key: &str, value: &str| StringEntry {
         key: key.into(),
         value: value.into(),
@@ -256,7 +442,7 @@ fn external_graph(location: &str, offset: u64) -> Vec<u8> {
         ],
         vec![
             weight("bias", 1, offset, Some("8")),
-            weight("indices", 7, 11, None),
+            weight("indices", dtype, 11, None),
         ],
         &["out"],
     )
@@ -343,6 +529,12 @@ fn external_initializers_share_a_bounded_model_relative_file() {
     assert!(open(&external_graph("weights.bin", u64::MAX)).is_err());
     fs::write(&weights, &data[..data.len() - 1]).unwrap();
     assert!(open(&bytes).is_err());
+
+    let mut data = data[..11].to_vec();
+    data.extend([1i32, 0].into_iter().flat_map(i32::to_le_bytes));
+    fs::write(&weights, data).unwrap();
+    let mut session = open(&external_indices("weights.bin", 3, 6)).unwrap();
+    assert_eq!(session.infer(&[2., 9.]).unwrap()[0].as_slice(), [5., 3.5]);
 }
 
 #[test]
@@ -502,7 +694,8 @@ fn owned_inputs_move_the_vector_and_can_be_borrowed_again() -> crate::Result<()>
     for shape in [vec![3], vec![2, usize::MAX], vec![1; 9]] {
         assert!(Tensor::from_array((shape, vec![1., 2.])).is_err());
     }
-    assert!(Tensor::from_array(([0], vec![])).is_err());
+    assert!(Tensor::from_array(([0], vec![1.])).is_err());
+    assert!(Tensor::from_array(([0], vec![]))?.as_slice().is_empty());
     Ok(())
 }
 
@@ -518,6 +711,11 @@ fn owned_inputs_with_padding_and_multiple_feeds() -> crate::Result<()> {
     let mut session = Session::builder()
         .commit_from_memory(&bytes)?
         .into_padded_batches()?;
+    assert!(
+        session
+            .run(inputs![TensorRef::from_slice([0, 2], &[])?])
+            .is_err()
+    );
     let x = Tensor::from_array(([1, 2], vec![-2., 4.]))?;
     assert_eq!(session.run(inputs![&x])?[0].as_slice(), [0., 4.]);
     let y = Tensor::from_array(([3, 2], vec![2.; 6]))?;

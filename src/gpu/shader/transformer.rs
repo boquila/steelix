@@ -76,21 +76,22 @@ pub(super) fn rms(
 // rows in blocks, rescaling the running average and denominator to the new peak
 // at each block. No temporary tensor grows with the number of tokens.
 pub(super) fn attention(
-    batch: usize,
-    tokens: usize,
-    heads: usize,
-    kv_heads: usize,
-    width: usize,
+    [batch, tokens, heads, kv_heads, width]: [usize; 5],
     scale: f32,
     compact: bool,
+    causal: Option<(usize, usize, f32)>,
 ) -> (String, [u32; 2]) {
     let (ty, cols, sum) = if width.is_multiple_of(4) {
         ("vec4<f32>", width / 4, "dot(acc,vec4<f32>(1.0))")
     } else {
         ("f32", width, "acc")
     };
-    let lanes = if tokens <= 64 { 64 } else { 128 };
-    let wide = width == 256 && tokens <= lanes;
+    let lanes = match causal.map_or(tokens, |p| p.0) {
+        0..=32 if causal.is_some() => 32,
+        0..=64 => 64,
+        _ => 128,
+    };
+    let wide = causal.is_none() && width == 256 && tokens <= lanes;
     // Wide queries and keys are read as vec4. Give each lane an equal
     // share of the value row even when the workgroup has 128 lanes.
     let (value_type, out_cols) = if wide && lanes == 128 {
@@ -105,8 +106,43 @@ pub(super) fn attention(
     // At most (8 + 1) * 128 floats = 4.5 KiB of workgroup storage.
     let scratch = if wide { lanes * 8 } else { lanes };
     let repeats = heads / kv_heads;
-    let pitch = kv_heads * cols;
-    let value_pitch = kv_heads * out_cols;
+    let step = if causal.is_some() { 1 } else { kv_heads };
+    let pitch = step * cols;
+    let value_pitch = step * out_cols;
+    let (index, first, limit, score, weight) = if let Some((total, window, softcap)) = causal {
+        let score = if softcap > 0. {
+            format!(
+                "let cap=bitcast<f32>({}u);score=cap*tanh({sum}*factor/cap);",
+                softcap.to_bits()
+            )
+        } else {
+            format!("score={sum}*factor;")
+        };
+        (
+            format!(
+                "let offset=(b*{kv_heads}u+head/{repeats}u)*{total}u;
+                if lane==0u {{scratch[0]=clamp(bias[b]+1.,0.,{total}.0);}}
+                let valid=u32(workgroupUniformLoad(&scratch[0]));
+                let end=max(valid,{tokens}u)-{tokens}u+t+1u;
+                let first=end-min(end,{window}u);"
+            ),
+            "first",
+            "end".into(),
+            format!("{score}if start+lane>=valid {{score=0.;}}"),
+            "select(0.,e/denom,start+lane<valid)",
+        )
+    } else {
+        (
+            format!(
+                "let offset=b*{tokens}u*{kv_heads}u+head/{repeats}u;
+                let mask=((b*{heads}u+head)*{tokens}u+t)*{tokens}u;"
+            ),
+            "0u",
+            format!("{tokens}u"),
+            format!("score={sum}*factor+bias[mask+start+lane];"),
+            "e/denom",
+        )
+    };
     // Keep every key and value in its original place and visit in the
     // original order. Only equal queries with equal biases share an output.
     let (map, output, query_row, store) = if compact {
@@ -156,15 +192,14 @@ pub(super) fn attention(
         let head=row%{heads}u;
         let t=row/{heads}u%{tokens}u;
         let qbase=row*{cols}u;
-        let offset=b*{tokens}u*{kv_heads}u+head/{repeats}u;
+        {index}
         let kv=offset*{cols}u;
-        let mask=((b*{heads}u+head)*{tokens}u+t)*{tokens}u;
         let factor=bitcast<f32>({}u);
         var peak=bitcast<f32>(0xff7fffffu);
         var norm=0.0;
         var out={value_type}(0.0);
-        for(var start=0u;start<{tokens}u;start+={lanes}u){{
-            let count=min({tokens}u-start,{lanes}u);
+        for(var start={first};start<{limit};start+={lanes}u){{
+            let count=min({limit}-start,{lanes}u);
             var score=bitcast<f32>(0xff7fffffu);",
         scale.to_bits()
     );
@@ -179,7 +214,7 @@ pub(super) fn attention(
                 for(var j=0u;j<{cols}u;j++){{
                     acc=fma(query[qbase+j],key[base+j],acc);
                 }}
-                score={sum}*factor+bias[mask+start+lane];
+                {score}
             }}"
         )
         .unwrap();
@@ -201,7 +236,7 @@ pub(super) fn attention(
         let prior=norm*rescale;
         norm=prior+scratch[0];
         let denom=select(1.0,norm,norm>0.0);
-        weights[lane]=e/denom;
+        weights[lane]={weight};
         workgroupBarrier();
         if(col<{out_cols}u){{
             out*=prior/denom;

@@ -18,8 +18,7 @@ fn end_step(p: u32) -> u32 {
     return end;
 }
 
-@compute @workgroup_size(1)
-fn prepare() {
+fn begin_step() -> bool {
     if cmd.w == 0u {
         atomicStore(&state.error, 0u);
         state.head = state.heap;
@@ -29,12 +28,30 @@ fn prepare() {
         _ = end_step(cmd.w-1u);
     }
     groups(0u,1u,1u);
-    if atomicLoad(&state.error) == 0u && cmd.y != OP_Loop {
-        prepare_op(cmd.y);
-    }
+    return atomicLoad(&state.error) == 0u && cmd.y != OP_Loop;
+}
+
+fn check_step() {
     if atomicLoad(&state.error) != 0u {
         for (var j = 0u; j < 17u; j++) { stage_groups(j,0u,1u,1u); }
     }
+}
+
+@compute @workgroup_size(1)
+fn prepare() {
+    if begin_step() { prepare_op(cmd.y); }
+    check_step();
+}
+
+@compute @workgroup_size(1)
+fn prepare_signal() {
+    if begin_step() {
+        if cmd.y == OP_LSTM { prepare_lstm(); }
+        else if cmd.y == OP_STFT { prepare_stft(); }
+        else if cmd.y == OP_Resize { prepare_resize(); }
+        else { prepare_conv(); }
+    }
+    check_step();
 }
 
 @compute @workgroup_size(128)

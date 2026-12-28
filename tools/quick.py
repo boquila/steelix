@@ -1,7 +1,6 @@
 """Time one Steelix change and check the outputs against ONNX Runtime CPU."""
 import argparse
 from concurrent.futures import ThreadPoolExecutor
-from importlib import import_module
 import json
 import os
 from pathlib import Path
@@ -16,6 +15,7 @@ import benchmark_models as hub
 import benchmark_performance as suite
 from benchmark_io import read_outputs
 from performance_gate import valid_outputs, validate_inputs
+import other
 import point_clouds
 import study
 
@@ -92,6 +92,9 @@ def stage_hub(name, batches, cache):
 
 
 def prepare(source, name, batches, cache, assets):
+    if source == "other":
+        cases, reference = other.prepare(name, batches, cache)
+        return cases, cached_references(cache, name, cases, reference)
     if source == "suite":
         paths = argparse.Namespace(
             assets=suite.ASSETS, models=study.DIRECTORY / "models",
@@ -126,10 +129,12 @@ def prepare(source, name, batches, cache, assets):
 
 def check(source, name, batch, cache, case, expected):
     folder = cache / str(batch)
-    if source == "suite":
+    if source in ("suite", "other"):
         names, arrays = zip(*expected, strict=True)
-        rows = suite.check(batch, {batch: arrays}, list(names), cache=cache,
-                           classification=name == study.SPECIESNET)
+        options = suite.check_options(name, batch, cache, case, names)
+        rows = suite.check(batch, {batch: arrays}, list(names), **options)
+        if source == "other":
+            return not other.differs(rows), rows
         return valid_outputs(name, batch, rows), rows
     if source == "ultralytics":
         rows = accuracy.compare(case["task"], dict(read_outputs(folder)), dict(expected))
@@ -152,14 +157,15 @@ def main(argv=None):
         "suite": (suite.MODELS, suite.BATCHES),
         "hub": (study.MANIFEST["models"], study.BATCHES),
         "ultralytics": (catalog.MODELS, catalog.BATCHES),
+        "other": (other.MODELS, suite.BATCHES),
     }
     parser.add_argument("--study", choices=sources, help="default: first matching study")
     parser.add_argument("--dir", type=Path, help="Ultralytics assets or Hub ONNX files and samples")
     args = parser.parse_args(argv)
     name, batches = args.model, tuple(dict.fromkeys(args.batches or [1]))
     profile = name in study.PROFILE_MODELS and args.study in (None, "hub")
-    if profile and batches != (1,):
-        parser.error("A whole scan is one input. Use batch 1.")
+    if batches != (1,) and (profile or name in other.MODELS and other.batches(name) == (1,)):
+        parser.error(f"{name} processes one sample per call. Use batch 1.")
     if args.dir is not None and not profile:
         if args.study and args.study != "ultralytics":
             parser.error("--dir requires Ultralytics or a Hub model with a prepared sample")
@@ -173,21 +179,18 @@ def main(argv=None):
     cache = CACHE / source if source == "ultralytics" else CACHE / source / name
     label = "hub · seeded random inputs" if source == "hub" and not profile else source
     print(f"Quick check · {label} · {name} · {RUNS} calls per batch size · incremental build", flush=True)
-    # Overlap Cargo and native library loading with input preparation.
-    # Join both workers before timing even when using a cached CPU answer.
-    with ThreadPoolExecutor(max_workers=2) as pool:
+    # Keep ONNX Runtime on the main thread while Cargo builds.
+    with ThreadPoolExecutor(max_workers=1) as pool:
         compiled = pool.submit(build)
-        provider = pool.submit(import_module, "onnxruntime")
         assets = (args.dir or (study.DIRECTORY / "models" if profile else catalog.CACHE)).resolve()
         cases, answers = prepare(source, name, batches, cache, assets)
-        provider.result()
         binary = compiled.result()
     failed = False
     for batch in batches:
         for backend in [args.backend] if args.backend else study.BACKENDS:
             info, _ = suite.launch(
                 name, binary, batch, backend, "timing", RUNS, save=True,
-                cache=cache, require_joint=source != "hub",
+                cache=cache, require_joint=source not in ("hub", "other"),
             )
             ok, rows = check(source, name, batch, cache, cases[batch], answers[batch])
             label = "CPU" if backend == "cpu" else f"WGPU {info['device']}"

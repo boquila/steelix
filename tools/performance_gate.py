@@ -92,20 +92,44 @@ def validate_inputs(model, inputs, *, batches=(1, 4, 8)):
     return methods
 
 
-def validate_protocol(data):
+def validate_build(data, first):
+    """Keep each paired comparison on one build, host and physical adapter."""
+    import re
+    from study import hardware_name
+    from study_report import adapter_id
+
+    def host(row):
+        h = row["host"]
+        return dict(h, steelix_gpu=adapter_id("steelix", h["steelix_gpu"]))
+
+    if (not re.fullmatch("[a-f0-9]{40}", data["revision"])
+            or any(data[k] != first[k] for k in ("revision", "ort_build", "reference", "numpy", "onnx", "pillow"))
+            or data["host"]["reference"] != data["reference"] or host(data) != host(first)):
+        raise ValueError("Host or runtime changed during comparison")
+    if hardware_name(data["host"]["steelix_gpu"]) != data["host"]["ort_gpu"]:
+        raise ValueError("Different GPU adapters")
+    builds = data["binaries"]
+    if (builds != first["binaries"] or any(
+        not re.fullmatch("[a-f0-9]{64}", builds.get(f"{runtime}-{mode}", ""))
+        for runtime in ("steelix", "ort") for mode in ("timing", "allocations")
+    )):
+        raise ValueError("Mixed or missing benchmark executables")
+
+
+def validate_protocol(data, *, batches=(1, 4, 8), precision="FP32"):
     """Only the official comparison needs these settings. Rendering stays portable."""
     settings = data.get("methodology", {})
-    if settings.get("batch_sizes") != [1, 4, 8]:
+    if list(settings.get("batch_sizes", [])) != list(batches):
         raise ValueError("Missing benchmark batch")
     if (
         settings
         != {
-            "batch_sizes": [1, 4, 8],
+            "batch_sizes": list(batches),
             "repeats": 3,
             "runs": 100,
             "warmup": 10,
             "threads": 8,
-            "precision": "FP32",
+            "precision": precision,
             "percentile": "nearest rank within trial, then median across trials",
         }
         or data["host"].get("threads") != 8
@@ -206,24 +230,24 @@ def valid_outputs(model, batch, outputs):
     return outputs[1]["outside_tolerance"] == 0
 
 
-def valid_checks(data):
+def valid_checks(data, *, batches=(1, 4, 8), validate=valid_outputs):
     """Require one checked result for every batch, backend and runtime."""
     def checked(c):
         if "error" in c:
             return (c["error"] == webgpu_trace.UNSUPPORTED
                     and (c["backend"], c["runtime"]) == ("wgpu", "ort"))
-        return valid_outputs(data["model"], c["batch"], c.get("outputs"))
+        return validate(data["model"], c["batch"], c.get("outputs"))
 
     expected = {
         (batch, device, rt)
-        for batch in (1, 4, 8)
+        for batch in batches
         for device in ("cpu", "wgpu")
         for rt in ("ort", "steelix")
     }
     checks = data.get("checks", [])
     if "windows_webgpu" in data:
         stock = data["windows_webgpu"]["checks"]
-        if (len(stock) != 3 or {c["batch"] for c in stock} != {1, 4, 8}
+        if (len(stock) != len(batches) or {c["batch"] for c in stock} != set(batches)
                 or not all(map(checked, stock))):
             return False
     return len(checks) == len(expected) and expected == {
@@ -372,58 +396,9 @@ def chart(results, models, path):
     plt.close(fig)
 
 
-def audit(suite, hub, urls):
-    from performance_report import MODELS, summarize, trial_row
-    from study_report import (
-        BACKENDS,
-        BATCHES,
-        clear_lead,
-        adapter_id,
-        hub_api,
-        wgpu_api,
-        latency,
-        output_status,
-        validate_coverage,
-    )
+def comparison_findings(results, models, hub=None):
+    from study_report import BATCHES, hub_api
 
-    if [m["model"] for m in suite["models"]] != list(MODELS) or not hub:
-        raise ValueError("Incomplete comparison")
-    validate_coverage(hub, urls)
-    first = next(iter(hub.values()))
-    for model in suite["models"]:
-        host = model["host"]
-        if (
-            any(host.get(k) != v for k, v in first["host"].items())
-            or model["ort_build"] != first["ort_build"]
-        ):
-            raise ValueError("Host or runtime changed between comparisons")
-        for rt in ("ort", "steelix"):
-            if rt + "_gpu" not in host:
-                continue
-            if any(
-                adapter_id(rt, row[f"{rt}-wgpu-{b}"].get("device", host[rt + "_gpu"]))
-                != adapter_id(rt, host[rt + "_gpu"])
-                for row in hub.values()
-                for b in BATCHES
-            ):
-                raise ValueError("Adapter changed between comparisons")
-        validate_protocol(model)
-        methods = validate_inputs(model["model"], model.get("inputs"))
-        legacy = dict.fromkeys(methods, "file_sha256")
-        if model.get("graph_validation", legacy) != methods:
-            raise ValueError("Missing or incorrect graph validation method")
-    validate_series(suite)
-    builds = suite["models"][0]["binaries"]
-    expected_binaries = {r: builds[r + "-timing"] for r in ("steelix", "ort")}
-    if any(v.get("binaries") != expected_binaries for v in hub.values()):
-        yield "Study", "benchmark executables", "different build"
-    results = []
-    for data in suite["models"]:
-        if data["binaries"] != builds:
-            raise ValueError("Mixed benchmark executables")
-        results.append((data, summarize(data, [trial_row(t) for t in data["trials"]])))
-        if not valid_checks(data):
-            yield data["model"], "output check", "missing or failed"
     for model, groups in results:
         for device, batch, pair in comparisons(groups):
             api = "D3D12" if device == "D3D12" else model["host"].get("ort_webgpu")
@@ -438,15 +413,16 @@ def audit(suite, hub, urls):
         if device == "GPU"
     )
     for cases, batch, api in [
-        (batch_scaling.suite_scaling(results, MODELS, 4), 4, suite_api),
-        (batch_scaling.suite_scaling(results, MODELS, 8), 8, suite_api),
-        *((batch_scaling.hub_scaling(hub, b), b, None) for b in BATCHES[1:]),
+        (batch_scaling.suite_scaling(results, models, 4), 4, suite_api),
+        (batch_scaling.suite_scaling(results, models, 8), 8, suite_api),
+        *((batch_scaling.hub_scaling(hub, b), b, None) for b in BATCHES[1:] if hub),
     ]:
         for case in cases:
             current_api = api or hub_api({case.model: hub[case.model]}, (1, batch))
             for kind, rates in case.comparisons():
                 device = "cpu" if kind == "CPU" else "wgpu"
-                graphics = "D3D12" if kind == "D3D12" else first["host"].get("ort_webgpu")
+                host = (results[0][0] if api else hub[case.model])["host"]
+                graphics = "D3D12" if kind == "D3D12" else host.get("ort_webgpu")
                 gpu = f"{current_api} vs WebGPU" + (f"/{graphics}" if graphics else "")
                 provider = "CPU" if device == "cpu" else gpu
                 status = outcome(*rates, higher=True)
@@ -459,6 +435,84 @@ def audit(suite, hub, urls):
                         "throughput gain",
                         status,
                     )
+
+
+def audit_other(data):
+    from performance_report import collect
+
+    models, results = collect(data, other=True, pinned=True)
+    for model, _ in results:
+        for record in (model, model.get("windows_webgpu", {})):
+            for check in record.get("checks", []):
+                outputs = check.get("outputs", [])
+                count = sum(o["outside_tolerance"] for o in outputs)
+                labels = sum(o.get("changed_labels", 0) for o in outputs)
+                api = check.get("webgpu_api", check["backend"])
+                case = f"{model['model']} {check['runtime']} {api} batch {check['batch']}"
+                if count:
+                    yield case, f"{count} values outside tolerance", "raw differences"
+                if labels:
+                    yield case, f"{labels} changed labels or tokens", "decision changes"
+    yield from comparison_findings(results, models)
+
+
+def audit(suite, hub, urls):
+    from performance_report import MODELS, summarize, trial_row
+    from study import MANIFEST, ROOT
+    from study_report import (
+        BACKENDS,
+        BATCHES,
+        clear_lead,
+        adapter_id,
+        wgpu_api,
+        latency,
+        output_status,
+        paired_snapshot,
+        validate_coverage,
+    )
+
+    if [m["model"] for m in suite["models"]] != list(MODELS) or not hub:
+        raise ValueError("Incomplete comparison")
+    validate_coverage(hub, urls)
+    first = next(iter(hub.values()))
+    current = suite["models"][0]
+    pin = MANIFEST["batch_snapshot"]
+    archived = (current["revision"] != pin["revision"]
+                and paired_snapshot(hub, ROOT / "docs") == dict(pin, binaries=first["binaries"]))
+    for model in suite["models"]:
+        validate_build(model, current)
+        host = model["host"]
+        if not archived and (
+            any(host.get(k) != v for k, v in first["host"].items())
+            or model["ort_build"] != first["ort_build"]
+        ):
+            raise ValueError("Host or runtime changed between comparisons")
+        for rt in ("ort", "steelix"):
+            if archived or rt + "_gpu" not in host:
+                continue
+            if any(
+                adapter_id(rt, row[f"{rt}-wgpu-{b}"].get("device", host[rt + "_gpu"]))
+                != adapter_id(rt, host[rt + "_gpu"])
+                for row in hub.values()
+                for b in BATCHES
+            ):
+                raise ValueError("Adapter changed between comparisons")
+        validate_protocol(model)
+        methods = validate_inputs(model["model"], model.get("inputs"))
+        legacy = dict.fromkeys(methods, "file_sha256")
+        if model.get("graph_validation", legacy) != methods:
+            raise ValueError("Missing or incorrect graph validation method")
+    validate_series(suite)
+    builds = current["binaries"]
+    expected_binaries = {r: builds[r + "-timing"] for r in ("steelix", "ort")}
+    if not archived and first["binaries"] != expected_binaries:
+        yield "Study", "benchmark executables", "different build"
+    results = []
+    for data in suite["models"]:
+        results.append((data, summarize(data, [trial_row(t) for t in data["trials"]])))
+        if not valid_checks(data):
+            yield data["model"], "output check", "missing or failed"
+    yield from comparison_findings(results, MODELS, hub)
     for name, row in hub.items():
         for runtime, label in (("steelix", "Study"), ("ort", "ORT")):
             check = output_status(name, row, runtime)
@@ -512,6 +566,13 @@ if __name__ == "__main__":
         findings.extend(point_cloud_report.audit(clouds))
     else:
         findings.append(("BoquilaHub", "paired measurements", "missing"))
+    import gzip
+
+    extra = docs / "other.json.gz"
+    if extra.exists():
+        findings.extend(audit_other(json.loads(gzip.decompress(extra.read_bytes()))))
+    else:
+        findings.append(("Other", "paired measurements", "missing"))
     failures = []
     for case, key, status in findings:
         print(case, key, status, sep="\t")

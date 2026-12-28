@@ -16,6 +16,7 @@ unsafe impl Send for Job {}
 
 enum State {
     Idle,
+    Cooperate,
     Pending(Job),
     Done(std::thread::Result<()>),
     Stop,
@@ -36,6 +37,11 @@ impl Shared {
                 .changed
                 .wait_while(self.lock(), |s| matches!(s, State::Idle | State::Done(_)))
                 .unwrap_or_else(|e| e.into_inner());
+            if matches!(*state, State::Cooperate) {
+                drop(state);
+                rayon::yield_now();
+                continue;
+            }
             match std::mem::replace(&mut *state, State::Idle) {
                 State::Pending(job) => {
                     // SAFETY: keep the mutex for the full duration of the job.
@@ -61,32 +67,40 @@ impl Drop for Cancel<'_> {
     }
 }
 
-pub(super) struct Dispatch {
+pub(crate) struct Dispatch {
     shared: Arc<Shared>,
     pool: rayon::ThreadPool,
 }
 impl Dispatch {
-    pub(super) fn new(pool: rayon::ThreadPool) -> Self {
+    pub(crate) fn new(pool: rayon::ThreadPool) -> Self {
         let shared = Arc::new(Shared {
             state: Mutex::new(State::Idle),
             changed: Condvar::new(),
         });
-        if pool.current_num_threads() > 1 {
-            let worker = shared.clone();
-            pool.spawn(move || worker.work());
-        }
+        let worker = shared.clone();
+        pool.spawn(move || worker.work());
         Self { shared, pool }
     }
-    pub(super) fn infer<F: FnOnce() + Send>(&mut self, f: F) {
+    pub(crate) fn infer<F: FnOnce() + Send>(&mut self, f: F) {
+        // Share one copy of the inference loop across both pool entry points.
+        #[inline(never)]
+        fn invoke(f: impl FnOnce()) {
+            f()
+        }
         unsafe fn run<F: FnOnce()>(ptr: *mut ()) {
             // SAFETY: ptr points to the exclusive Option<F> in infer. Only
             // one worker can take it, once, while holding the same mutex.
-            unsafe { &mut *ptr.cast::<Option<F>>() }.take().unwrap()();
+            invoke(unsafe { &mut *ptr.cast::<Option<F>>() }.take().unwrap());
         }
-        // An existing Rayon worker must remain able to service its own pool
-        // during a nested call. Never park the sole worker of a serial pool.
-        if self.pool.current_num_threads() == 1 || rayon::current_thread_index().is_some() {
-            return self.pool.install(f);
+        // A nested caller must keep servicing its own pool. Wake a sole
+        // worker to take the installed job, then park it again on return.
+        if rayon::current_thread_index().is_some() {
+            let _reset = (self.pool.current_num_threads() == 1).then(|| {
+                *self.shared.lock() = State::Cooperate;
+                self.shared.changed.notify_one();
+                Cancel(&self.shared)
+            });
+            return self.pool.install(|| invoke(f));
         }
         let mut f = Some(f);
         // Drop the lock, then cancel, then drop the closure, in that order.
@@ -148,12 +162,16 @@ mod tests {
 
     #[test]
     fn nested_and_panicking_jobs_release_the_waiter() {
-        let outer = pool(1);
-        for n in [1, 2] {
+        for (outer, n) in [(1, 1), (1, 2), (2, 1)] {
+            let outer = pool(outer);
             let mut dispatch = Dispatch::new(pool(n));
             let mut x = 0;
             outer.install(|| dispatch.infer(|| outer.install(|| x = 123)));
             assert_eq!(x, 123);
+            let nested = catch_unwind(AssertUnwindSafe(|| {
+                outer.install(|| dispatch.infer(|| panic!("nested")))
+            }));
+            assert!(nested.is_err());
             let result = catch_unwind(AssertUnwindSafe(|| dispatch.infer(|| panic!("payload"))));
             assert_eq!(result.unwrap_err().downcast_ref::<&str>(), Some(&"payload"));
             dispatch.infer(|| x += 1);
@@ -163,6 +181,7 @@ mod tests {
 
     #[test]
     fn drop_before_first_call_and_move_between_threads() {
+        drop(Dispatch::new(pool(1)));
         drop(Dispatch::new(pool(2)));
         let mut dispatch = Dispatch::new(pool(2));
         let mut result = 5;

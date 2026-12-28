@@ -168,7 +168,12 @@ impl super::Kernel<'_> {
                     kv_heads,
                     width,
                     scale,
-                } => transformer::attention(batch, tokens, heads, kv_heads, width, scale, true),
+                } => transformer::attention(
+                    [batch, tokens, heads, kv_heads, width],
+                    scale,
+                    true,
+                    None,
+                ),
                 _ => unreachable!("only projection and attention use the row map"),
             },
         };
@@ -188,6 +193,19 @@ fn standard(s: &Step, skip_padding: bool, target: Target<'_>) -> Program {
     if let Some(reduce) = reduction::parallel(s) {
         return cleared(reduce);
     }
+    if let Op::HalfProjection { k, n, fp16 } = s.op {
+        return cleared(matmul::half_panels(k, n, s.len, fp16));
+    }
+    if let Op::MatMulNBits {
+        k,
+        n,
+        bits,
+        block,
+        zero_points,
+    } = s.op
+    {
+        return cleared(matmul::blocks(k, n, bits, block, zero_points, s.len));
+    }
     if let Op::RmsNorm { width, epsilon } = s.op {
         return cleared(transformer::rms(width, epsilon, s.len, None));
     }
@@ -201,7 +219,32 @@ fn standard(s: &Step, skip_padding: bool, target: Target<'_>) -> Program {
     } = s.op
     {
         return cleared(transformer::attention(
-            batch, tokens, heads, kv_heads, width, scale, false,
+            [batch, tokens, heads, kv_heads, width],
+            scale,
+            false,
+            None,
+        ));
+    }
+    if let Op::CausalAttention {
+        cache,
+        heads,
+        scale,
+        window,
+        softcap,
+    } = s.op
+    {
+        let KvCache {
+            total,
+            tokens,
+            heads: kv,
+            width,
+        } = cache;
+        let batch = s.len / (tokens * heads * width);
+        return cleared(transformer::attention(
+            [batch, tokens, heads, kv, width],
+            scale,
+            false,
+            Some((total, window, softcap)),
         ));
     }
     if let Op::Attention32 { tokens } = s.op {
@@ -286,6 +329,123 @@ fn standard(s: &Step, skip_padding: bool, target: Target<'_>) -> Program {
     let mut count = s.len;
     let mut types = vec!["f32"; s.src.len() + 1];
     let body = match &s.op {
+        Op::PackedGather {
+            width,
+            inner,
+            format,
+        } => {
+            types[0] = "u32";
+            let (cols, read) = if let TableFormat::Half { fp16 } = *format {
+                let pair = matmul::pair(fp16);
+                (
+                    *inner,
+                    format!(
+                        "let word=a[(row/32u*{inner}u+col)*16u+row%16u];
+                    {pair}
+                    dst[i]=pair[row%32u/16u];"
+                    ),
+                )
+            } else {
+                count /= 4;
+                types[2] = "vec4<f32>";
+                let unpack = if matches!(format, TableFormat::Byte { signed: true }) {
+                    "unpack4xI8"
+                } else {
+                    "unpack4xU8"
+                };
+                (
+                    inner / 4,
+                    format!("dst[i]=vec4<f32>({unpack}(a[row*{}u+col]));", inner / 4),
+                )
+            };
+            format!(
+                "let idx=i32(b[i/{cols}u]);let row=u32(select(idx,idx+{width},idx<0));let col=i%{cols}u;{read}"
+            )
+        }
+        Op::CacheAppend(KvCache {
+            tokens,
+            total,
+            heads,
+            width,
+        }) => {
+            let prev = total - tokens;
+            let width = if width.is_multiple_of(4) {
+                types.fill("vec4<f32>");
+                types[2] = "f32";
+                count /= 4;
+                width / 4
+            } else {
+                *width
+            };
+            format!(
+                "let c=i%{width}u;let t=i/{width}u%{total}u;
+                let bh=i/{width}u/{total}u;let batch=bh/{heads}u;
+                let valid=clamp(bias[batch]+1.,{tokens}.0,{total}.0);
+                let cursor=u32(valid)-{tokens}u;
+                if t<cursor {{
+                    dst[i]=a[(bh*{prev}u+t)*{width}u+c];
+                }} else if t<cursor+{tokens}u {{
+                    let row=(batch*{tokens}u+t-cursor)*{heads}u+bh%{heads}u;
+                    dst[i]=b[row*{width}u+c];
+                }} else {{dst[i]={}(0.);}}",
+                types[0]
+            )
+        }
+        Op::LinearQuantization {
+            width,
+            inner,
+            signed,
+        } => {
+            let j = format!("let j=i/{inner}u%{width}u;");
+            if let Some(signed) = signed {
+                let min = if *signed { -128 } else { 0 };
+                format!(
+                    "{j}dst[i]=clamp(round(a[i]/b[j])+bias[j],{min}.0,{}.0);",
+                    min + 255
+                )
+            } else {
+                format!("{j}dst[i]=(a[i]-bias[j])*b[j];")
+            }
+        }
+        Op::MatMulInteger {
+            m,
+            k,
+            n,
+            row_zero,
+            column_zero,
+        } => {
+            let row = if *row_zero {
+                format!("row%{m}u")
+            } else {
+                "0u".into()
+            };
+            let col = if *column_zero { "col" } else { "0u" };
+            format!(
+                "let row=i/{n}u;let col=i%{n}u;
+                let az=i32(bias[{row}]);let bz=i32(extra[{col}]);
+                var sum=0i;
+                for(var j=0u;j<{k}u;j++){{
+                    let x=i32(a[row*{k}u+j])-az;
+                    let y=i32(b[(row/{m}u*{k}u+j)*{n}u+col])-bz;
+                    sum+=x*y;
+                }}
+                dst[i]=f32(sum);"
+            )
+        }
+        Op::PackedMatMulInteger { k, n } => {
+            types[0] = "vec4<f32>";
+            types[1] = "u32";
+            let groups = k / 4;
+            format!(
+                "let row=i/{n}u;let col=i%{n}u;
+                var sum=(128-i32(bias[0]))*bitcast<i32>(b[{groups}u*{n}u+col]);
+                for(var j=0u;j<{groups}u;j++){{
+                    let x=pack4xI8(vec4<i32>(a[row*{groups}u+j])-vec4<i32>(128));
+                    sum+=dot4I8Packed(x,b[j*{n}u+col]);
+                }}
+                dst[i]=f32(sum);"
+            )
+        }
         Op::CumSum { width, inner } => {
             count /= width;
             format!(
@@ -465,18 +625,23 @@ fn standard(s: &Step, skip_padding: bool, target: Target<'_>) -> Program {
                 Binary::Div => "/",
                 _ => "",
             };
-            if !symbol.is_empty()
+            if (!symbol.is_empty() || matches!(kind, Binary::PRelu))
                 && count.is_multiple_of(4)
                 && let Some((left, x)) = vector_operand("a", shape, a)
                 && let Some((right, y)) = vector_operand("b", shape, b)
             {
                 count /= 4;
                 types.copy_from_slice(&[left, right, "vec4<f32>"]);
-                format!("dst[i]={x} {symbol} {y};")
+                if matches!(kind, Binary::PRelu) {
+                    format!("let x={x};dst[i]=select(x,x*{y},x<vec4<f32>(0.0));")
+                } else {
+                    format!("dst[i]={x} {symbol} {y};")
+                }
             } else {
                 let expression = match kind {
                     Binary::IntDiv => "trunc(x/y)".into(),
                     Binary::Max => "max(x,y)".into(),
+                    Binary::PRelu => "select(x,x*y,x<0.0)".into(),
                     Binary::Pow => "select(pow(x,y),x*x,y==2.0)".into(),
                     Binary::Mod => "x-y*floor(x/y)".into(),
                     Binary::Fmod => "x-y*trunc(x/y)".into(),

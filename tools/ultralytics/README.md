@@ -58,6 +58,7 @@ The sweep exits nonzero for raw mismatches. Verify [low-score exceptions](../../
 ```sh
 python tools/quick.py yolo26n-seg --study ultralytics --batch 8
 python tools/quick.py age --study hub
+python tools/quick.py minilm --study other
 python tools/quick.py yolo26n-seg --study suite --batches 1 4 8
 ```
 
@@ -88,21 +89,29 @@ The exporter checks FP32 output shapes against [released graphs](https://github.
 
 Steelix WGPU and ONNX Runtime WebGPU use Vulkan.
 
-### Five-model README comparison
+### README and Other models
 
-[Prepare inputs](../../docs/performance-comparison.md#reproduce) and [build Dawn](#build-dawn). Local output goes to `target/benchmark/report`.
+[Build Dawn](#build-dawn). For the README, [prepare inputs](../../docs/performance-comparison.md#reproduce). [Other](../../docs/other.md) needs FFmpeg and downloads its own inputs.
 
 ```sh
+# README
 python tools/benchmark_performance.py --dawn-vulkan target/ultralytics/dawn/build/webgpu_dawn.dll
+
+# Other
+python -m pip install numpy==2.4.4 onnx==1.22.0 onnxruntime==1.27.0 pillow==12.2.0 matplotlib==3.10.8 tokenizers==0.23.3
+python tools/benchmark_performance.py --study other --dawn-vulkan target/ultralytics/dawn/build/webgpu_dawn.dll
 ```
 
-Add `--windows-control` for final publication. The same ONNX Runtime executable also uses packaged Dawn on [Direct3D 12](https://github.com/microsoft/onnxruntime/blob/402979ac1bef89dcd55add41eaa7277c407599eb/onnxruntime/core/providers/webgpu/webgpu_context.h#L177-L189). All three GPU paths rotate. Gains use the faster ONNX Runtime median throughput per model and batch. The audit scores both APIs separately. See `windows_webgpu` and `webgpu_api` in the raw JSON.
+ONNX Runtime WebGPU uses default operator placement. Profiling is untimed. Other rechecks differences on CPU with optimizations disabled.
+
+Add `--windows-control` to publish. The same ONNX Runtime executable also runs packaged Dawn on [Direct3D 12](https://github.com/microsoft/onnxruntime/blob/402979ac1bef89dcd55add41eaa7277c407599eb/onnxruntime/core/providers/webgpu/webgpu_context.h#L177-L189). All three GPU paths rotate. Gains use the faster ONNX Runtime median throughput per model and batch. The audit scores each API (`windows_webgpu`, `webgpu_api` in JSON).
 
 ### Redraw without inference
 
 | Study | Command |
 | --- | --- |
 | Five models | `python tools/benchmark_performance.py --render docs/performance-comparison.json` |
+| Other | `python tools/benchmark_performance.py --study other --render docs/other.json.gz` |
 | BoquilaHub | `python tools/study_report.py --render` |
 | Ultralytics | `python tools/ultralytics/report.py` |
 
@@ -110,8 +119,8 @@ Add `--windows-control` for final publication. The same ONNX Runtime executable 
 
 Run `python tools/ultralytics/dawn.py` in an x64 MSVC developer shell with CMake, Ninja, Git and Jinja2. It builds a separate Vulkan DLL from [ONNX Runtime’s pinned Dawn source](https://github.com/microsoft/onnxruntime/blob/402979ac1bef89dcd55add41eaa7277c407599eb/cmake/deps.txt). Install x64 AddressSanitizer for heap counts.
 
-## What runs
+## Ultralytics measurements
 
 - Identical ONNX bytes and inputs in separate processes. Helpers use eight person crops and bus photo signs.
-- ONNX Runtime 1.31.0 CPU reference. Repeat mismatches with graph optimizations disabled. New WebGPU runs disable CPU fallback. Archived comparisons include it where used.
+- ONNX Runtime 1.31.0 CPU reference. Retry mismatches without graph optimizations. WebGPU disables CPU fallback except where archived results specify it.
 - `cold-load` and `cold-memory` verify writes to fresh NVIDIA shader caches. The OS file cache persists.

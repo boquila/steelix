@@ -4,11 +4,13 @@ use crate::{
     cpu::Cpu,
     import,
     onnx::Model,
-    value::{ElementType, InputData, Outlet, Tensor, TensorRef},
+    value::{ElementType, Outlet, Tensor, TensorData, TensorRef},
 };
 use anyhow::ensure;
 use prost::Message;
 pub(crate) mod batch;
+mod branch;
+pub(crate) use branch::Branches;
 mod blocks;
 mod inspect;
 mod padded;
@@ -87,6 +89,7 @@ impl SessionBuilder {
         mut read: impl FnMut() -> Result<Model>,
         weights: import::Weights<'_>,
     ) -> Result<Session> {
+        let workspace = self.backend.image_workspace();
         if let Some(ready) = self.backend.prepare() {
             self.backend = ready;
         }
@@ -97,15 +100,22 @@ impl SessionBuilder {
                 "cannot split a data-dependent graph into independent samples"
             );
             let metadata = ModelMetadata(std::mem::take(&mut model.properties));
-            let (input, outputs, exec) = crate::dynamic::compile(
+            let (outlets, outputs, exec) = crate::dynamic::compile(
                 model,
                 self.shape,
                 &self.shapes,
                 self.backend.dynamic_device()?,
             )?;
+            let packed = if outlets.len() == 1 && !outlets[0].is_i64() {
+                Vec::new()
+            } else {
+                vec![0.; outlets.iter().map(crate::dynamic::input_words).sum()]
+            };
             return Ok(Session {
                 inputs: Inputs {
-                    outlets: vec![input],
+                    outlets,
+                    packed,
+                    native: true,
                     ..Default::default()
                 },
                 // Allocate output storage only after the graph has produced
@@ -128,27 +138,32 @@ impl SessionBuilder {
         let (mut session, metadata) = self.specialize(
             || first.take().map_or_else(&mut read, Ok),
             weights,
+            workspace,
             |graph, repeats| {
                 let single = self.build(graph)?;
                 if repeats == 1 {
-                    return Ok(single);
+                    return Ok(Self::typed(single));
                 }
                 let inputs = expand(&single.inputs.outlets, repeats)?;
                 let outputs = expand(&single.outputs, repeats)?;
-                Ok(Session {
+                Ok(Self::typed(Session {
                     inputs: Inputs {
                         outlets: inputs,
                         ..Default::default()
                     },
                     values: outputs.iter().map(Tensor::buffer).collect(),
                     outputs,
-                    execution_batch: 1,
+                    execution_batch: single.execution_batch,
                     metadata: ModelMetadata::default(),
                     exec: Box::new(Independent(single)),
-                })
+                }))
             },
+            Session::switch,
         )?;
         session.metadata = metadata;
+        Ok(session)
+    }
+    fn typed(mut session: Session) -> Session {
         let mut slots = Vec::new();
         for (i, outlet) in session.outputs.iter().enumerate() {
             if outlet.element_type() != ElementType::Float32 {
@@ -162,7 +177,7 @@ impl SessionBuilder {
                 slots,
             });
         }
-        Ok(session)
+        session
     }
     // Compile the requested batch, then try independent samples if the
     // export fixes an intermediate shape at one. Only the device build varies.
@@ -170,13 +185,22 @@ impl SessionBuilder {
         &self,
         mut read: impl FnMut() -> Result<Model>,
         weights: import::Weights<'_>,
+        workspace: u64,
         build: impl Fn(import::Loaded, usize) -> Result<T>,
+        switch: impl FnOnce(Branches<T>) -> Result<T>,
     ) -> Result<(T, ModelMetadata)> {
         let mut metadata = ModelMetadata::default();
-        let mut load = |batch| {
+        let mut load = |batch, choice: &mut import::PathChoice| {
             let mut model = read()?;
             metadata.0 = std::mem::take(&mut model.properties);
-            let graph = import::load_from(model, self.shape.clone(), batch, weights, &self.shapes)?;
+            let graph = import::load_from(
+                model,
+                self.shape.clone(),
+                batch,
+                weights,
+                &self.shapes,
+                choice,
+            )?;
             if let Some(b) = batch {
                 ensure!(
                     graph.outputs.iter().all(|o| o.shape().first() == Some(&b)),
@@ -186,13 +210,28 @@ impl SessionBuilder {
             Ok(graph)
         };
         let batch = self.batch.unwrap_or(1);
-        let session = match load(self.batch).and_then(|g| build(g, 1)) {
+        let mut choice = import::PathChoice::default();
+        let first = load(self.batch, &mut choice).and_then(|g| {
+            if let Some(tile) = batch::image_tile(&g, workspace) {
+                drop(g);
+                build(load(Some(tile), &mut choice)?, batch / tile)
+            } else {
+                build(g, 1)
+            }
+        });
+        if let Some(condition) = choice.condition {
+            choice.taken = true;
+            let second = load(self.batch, &mut choice).and_then(|g| build(g, 1));
+            return Ok((switch(Branches::new(condition, first, second)?)?, metadata));
+        }
+        let session = match first {
             Ok(session) => session,
             Err(error) if batch > 1 && self.shapes.len() <= 1 => {
-                let Ok(mut graph) = load(Some(1)) else {
+                let Ok(mut graph) = load(Some(1), &mut choice) else {
                     return Err(error);
                 };
-                if graph.inputs.len() != 1 || graph.inputs[0].is_i64() {
+                if graph.inputs.len() != 1 || graph.inputs[0].element_type() != ElementType::Float32
+                {
                     return Err(error);
                 }
                 if batch::independent(&mut graph.plan, batch).is_ok() {
@@ -202,7 +241,7 @@ impl SessionBuilder {
                         return Ok((session, metadata));
                     }
                     // This device may only have room for one sample.
-                    graph = load(Some(1))?;
+                    graph = load(Some(1), &mut choice)?;
                 }
                 build(graph, batch)?
             }
@@ -212,11 +251,15 @@ impl SessionBuilder {
     }
 
     fn build(&self, graph: import::Loaded) -> Result<Session> {
+        let conditional = graph.conditional;
         let (plan, inputs, outputs) = graph.into_parts();
         let execution_batch = inputs.outlets[0].shape().first().copied().unwrap_or(1);
-        let exec = self
-            .backend
-            .compile_imported(crate::backend::ImportedPlan(plan))?;
+        let plan = crate::backend::ImportedPlan(plan);
+        let exec = if conditional {
+            self.backend.compile_branch(plan)?
+        } else {
+            self.backend.compile_imported(plan)?
+        };
         // Converting an integer or boolean result requires writable scratch.
         let values = if exec.lends_outputs()
             && outputs
@@ -278,7 +321,7 @@ impl Session {
     ///
     /// Arrange values in row-major order for the session's input shape, including
     /// the batch. Steelix checks the value count before running.
-    /// Use [Self::run] for explicit shapes, names, multiple inputs or INT64 data.
+    /// Use [Self::run] for explicit shapes, names, multiple inputs or other data types.
     ///
     /// The next run reuses the output buffers. Copy only results you need to keep.
     ///
@@ -310,8 +353,13 @@ impl Session {
     /// ```
     pub fn run<'a>(&mut self, values: impl SessionInputs<'a>) -> Result<SessionOutputs<'_>> {
         let feeds = values.as_feeds()?;
-        let data = self.inputs.prepare(feeds.as_ref())?;
-        let values = self.exec.run_borrowed(data, &mut self.values)?;
+        let feeds = feeds.as_ref();
+        let values = if !self.inputs.packed.is_empty() && self.exec.borrows_feeds() {
+            run_views(&mut *self.exec, &mut self.inputs, feeds, &mut self.values)?
+        } else {
+            let data = self.inputs.prepare(feeds)?;
+            self.exec.run_borrowed(data, &mut self.values)?
+        };
         ensure!(
             values.len() == self.outputs.len(),
             "backend returned an unexpected number of outputs"
@@ -320,16 +368,24 @@ impl Session {
     }
 }
 
-pub(crate) fn expand(outlets: &[Outlet], batch: usize) -> Result<Vec<Outlet>> {
+fn run_views<'a>(
+    exec: &'a mut dyn Executable,
+    inputs: &mut Inputs,
+    feeds: &[Feed<'_>],
+    outputs: &'a mut [Tensor],
+) -> Result<&'a [Tensor]> {
+    let mut views = FloatViews::new();
+    let data = inputs.prepare_with(feeds, Some(&mut views))?;
+    exec.run_feeds(data, &views, outputs)
+}
+
+pub(crate) fn expand(outlets: &[Outlet], repeats: usize) -> Result<Vec<Outlet>> {
     outlets
         .iter()
         .map(|o| {
             let mut shape = o.shape().to_vec();
-            ensure!(
-                shape.first() == Some(&1),
-                "requires a leading batch dimension"
-            );
-            shape[0] = batch;
+            ensure!(!shape.is_empty(), "requires a leading batch dimension");
+            shape[0] = shape[0].saturating_mul(repeats);
             ensure!(
                 shape
                     .iter()
@@ -348,20 +404,23 @@ pub(crate) fn expand(outlets: &[Outlet], batch: usize) -> Result<Vec<Outlet>> {
 pub(crate) struct Inputs {
     pub(crate) outlets: Vec<Outlet>,
     packed: Vec<f32>,
+    native: bool,
     lookups: Vec<import::Lookup>,
     checks: Vec<import::Check>,
 }
 
 impl import::Loaded {
     pub(crate) fn into_parts(self) -> (crate::backend::Plan, Inputs, Vec<Outlet>) {
-        let packed = if self.inputs.len() == 1 && !self.inputs[0].is_i64() {
-            Vec::new()
-        } else {
-            vec![0.; self.plan.input_shape.iter().product()]
-        };
+        let packed =
+            if self.inputs.len() == 1 && self.inputs[0].element_type() == ElementType::Float32 {
+                Vec::new()
+            } else {
+                vec![0.; self.plan.input_shape.iter().product()]
+            };
         let inputs = Inputs {
             outlets: self.inputs,
             packed,
+            native: false,
             checks: self.checks,
             lookups: self.lookups,
         };
@@ -381,9 +440,18 @@ impl Inputs {
 
     #[inline]
     pub(crate) fn prepare<'a>(&'a mut self, feeds: &[Feed<'a>]) -> Result<&'a [f32]> {
+        self.prepare_with(feeds, None)
+    }
+
+    fn prepare_with<'a>(
+        &'a mut self,
+        feeds: &[Feed<'a>],
+        views: Option<&mut FloatViews<'a>>,
+    ) -> Result<&'a [f32]> {
         let Self {
             outlets: inputs,
             packed,
+            native,
             lookups,
             checks,
         } = self;
@@ -402,12 +470,12 @@ impl Inputs {
                 input.name()
             );
             check_shape(input, x)?;
-            let InputData::Float(data) = x.data else {
+            let TensorData::Float32(data) = x.data else {
                 anyhow::bail!("expected FP32 input {}", input.name())
             };
             data
         } else {
-            pack(inputs, feeds, packed)?;
+            pack(inputs, feeds, packed, *native, views)?;
             for check in checks {
                 check.validate(packed)?;
             }
@@ -464,11 +532,28 @@ fn check_shape(input: &Outlet, x: &TensorRef<'_>) -> Result<()> {
     Ok(())
 }
 
-fn pack(
+type FloatViews<'a> = smallvec::SmallVec<[(usize, &'a [f32]); 64]>;
+
+fn pack<'a>(
     inputs: &[Outlet],
-    feeds: &[(Option<&str>, TensorRef<'_>)],
+    feeds: &[Feed<'a>],
     mut packed: &mut [f32],
+    native: bool,
+    mut views: Option<&mut FloatViews<'a>>,
 ) -> Result<()> {
+    fn integers<T: Copy + Into<i64>>(dst: &mut [f32], data: &[T]) -> Result<()> {
+        for (out, &v) in dst.iter_mut().zip(data) {
+            let v = v.into();
+            let f = v as f32;
+            ensure!(
+                f as i128 == i128::from(v),
+                "integer value {v} cannot be represented exactly"
+            );
+            *out = f;
+        }
+        Ok(())
+    }
+    let total = packed.len();
     let named = feeds[0].0.is_some();
     ensure!(
         feeds.iter().all(|(n, _)| n.is_some() == named),
@@ -484,18 +569,32 @@ fn pack(
             &feeds[i]
         };
         check_shape(input, x)?;
-        let (dst, rest) = packed.split_at_mut(input.shape().iter().product());
+        let words = if native {
+            crate::dynamic::input_words(input)
+        } else {
+            input.shape().iter().product()
+        };
+        let (dst, rest) = packed.split_at_mut(words);
         packed = rest;
-        match (&x.data, input.is_i64()) {
-            (InputData::Float(data), false) => dst.copy_from_slice(data),
-            (InputData::Int64(data), true) => {
-                for (out, &v) in dst.iter_mut().zip(*data) {
-                    let f = v as f32;
-                    ensure!(
-                        f as i128 == i128::from(v),
-                        "INT64 value {v} cannot be represented exactly"
-                    );
-                    *out = f;
+        match (x.data, input.element_type()) {
+            (TensorData::Float32(data), ElementType::Float32) => {
+                if words > 1
+                    && let Some(entries) = &mut views
+                    && entries.len() < entries.capacity()
+                {
+                    entries.push((total - packed.len() - words, data));
+                } else {
+                    dst.copy_from_slice(data);
+                }
+            }
+            (TensorData::Int64(data), ElementType::Int64) if native => {
+                dst.copy_from_slice(bytemuck::cast_slice(data))
+            }
+            (TensorData::Int64(data), ElementType::Int64) => integers(dst, data)?,
+            (TensorData::Int32(data), ElementType::Int32) => integers(dst, data)?,
+            (TensorData::Bool(data), ElementType::Bool) => {
+                for (out, &v) in dst.iter_mut().zip(data) {
+                    *out = f32::from(v);
                 }
             }
             _ => anyhow::bail!("wrong element type for input {}", input.name()),

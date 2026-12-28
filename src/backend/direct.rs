@@ -120,27 +120,8 @@ impl Plan {
                 "invalid source for step {i}"
             );
             ensure!(s.fits(&live) == Some(true), "invalid operands for step {i}");
-            // A constant index must address this value, even if a previous
-            // value occupied a larger portion of the same physical slot.
-            let lookup = match s.op {
-                Op::Remap { inner } => Some((s.len / inner, live[s.src[0]] / inner)),
-                Op::Gather { indices, width, .. } => Some((indices, width)),
-                Op::GatherRows { width, inner, .. } => Some((s.len / inner, width)),
-                Op::GatherElements { width, .. } => Some((s.len, width)),
-                _ => None,
-            };
-            if let Some((count, width)) = lookup
-                && let Some(map) = self.slots[s.src[1]].initial.as_deref()
-            {
-                let remap = matches!(s.op, Op::Remap { .. });
-                ensure!(
-                    map[..count].iter().all(|&id| {
-                        let j = f64::from(id);
-                        j.fract() == 0. && j < width as f64 && (remap || j >= -(width as f64))
-                    }),
-                    "invalid constant index for step {i}"
-                );
-            }
+            s.check_indices(&self.slots, Some(&live))
+                .with_context(|| format!("invalid constant index for step {i}"))?;
             // A partial copy cannot expose unwritten values from the previous
             // inference. Track filled columns per row, including reverse-order
             // concatenations, without allocating a bitmap per tensor.
@@ -188,6 +169,38 @@ impl Plan {
 }
 
 impl Step {
+    // Imported remaps are generated internally. Physical plans must also
+    // validate them against the live length of a possibly reused slot.
+    pub(crate) fn check_indices(
+        &self,
+        slots: &[super::Slot],
+        live: Option<&[usize]>,
+    ) -> Result<()> {
+        let lookup = match self.op {
+            Op::Remap { inner } => live.map(|v| (self.len / inner, v[self.src[0]] / inner)),
+            Op::Gather { indices, width, .. } => Some((indices, width)),
+            Op::GatherRows { width, inner, .. } | Op::PackedGather { width, inner, .. } => {
+                Some((self.len / inner, width))
+            }
+            Op::GatherElements { width, .. } => Some((self.len, width)),
+            _ => None,
+        };
+        if let Some((count, width)) = lookup
+            && let Some(map) = slots[self.src[1]].initial.as_deref()
+        {
+            let remap = matches!(self.op, Op::Remap { .. });
+            ensure!(
+                map.get(..count)
+                    .is_some_and(|indices| indices.iter().all(|&id| {
+                        let j = f64::from(id);
+                        j.fract() == 0. && j < width as f64 && (remap || j >= -(width as f64))
+                    })),
+                "constant index out of bounds"
+            );
+        }
+        Ok(())
+    }
+
     // Match arity and minimum source spans together, before weight packing or
     // kernel selection. Data-dependent index values remain the caller's job.
     fn fits(&self, live: &[usize]) -> Option<bool> {
@@ -207,6 +220,48 @@ impl Step {
             MatMul { m, k, n: cols } => {
                 let b = rows(m.checked_mul(cols)?)?;
                 need(&[elements(&[b, m, k])?, elements(&[b, k, cols])?])
+            }
+            QuantizationRange { len } => n == 2 && need(&[len]),
+            MatMulNBits {
+                k,
+                n: cols,
+                bits,
+                block,
+                zero_points,
+            } => {
+                if !matches!(bits, 2 | 4 | 8) || block < 16 || !block.is_power_of_two() {
+                    return None;
+                }
+                let scales = elements(&[cols, k.div_ceil(block)])?;
+                let words = elements(&[scales, block.checked_mul(bits)? / 32])?;
+                let sizes = [elements(&[rows(cols)?, k])?, words, scales, scales];
+                need(&sizes[..3 + usize::from(zero_points)])
+            }
+            LinearQuantization { width, inner, .. } => {
+                rows(width.checked_mul(inner)?).is_some() && need(&[n, width, width])
+            }
+            MatMulInteger {
+                m,
+                k,
+                n: cols,
+                row_zero,
+                column_zero,
+            } => {
+                let b = rows(m.checked_mul(cols)?)?;
+                need(&[
+                    elements(&[b, m, k])?,
+                    elements(&[b, k, cols])?,
+                    if row_zero { m } else { 1 },
+                    if column_zero { cols } else { 1 },
+                ])
+            }
+            PackedMatMulInteger { k, n: cols } => {
+                k.is_multiple_of(4)
+                    && need(&[
+                        elements(&[rows(cols)?, k])?,
+                        elements(&[k / 4 + 1, cols])?,
+                        1,
+                    ])
             }
             MaxProjection {
                 rows: h,
@@ -329,6 +384,25 @@ impl Step {
                             && live[id] >= n / h / w
                     })
             }
+            PackedGather {
+                width,
+                inner,
+                format,
+            } => {
+                let words = if matches!(format, super::TableFormat::Half { .. }) {
+                    elements(&[width.div_ceil(32), inner, 16])?
+                } else {
+                    if !inner.is_multiple_of(4) {
+                        return None;
+                    }
+                    elements(&[width, inner])? / 4
+                };
+                need(&[words, rows(inner)?])
+            }
+            HalfProjection { k, n: cols, .. } => need(&[
+                elements(&[rows(cols)?, k])?,
+                elements(&[cols.div_ceil(32), k, 16])?,
+            ]),
             Gather {
                 width,
                 inner,
@@ -409,6 +483,28 @@ impl Step {
                 heads.is_multiple_of(kv_heads)
                     && n == elements(&[batch, tokens, heads, width])?
                     && need(&[n, kv, kv, elements(&[batch, heads, tokens, tokens])?])
+            }
+            CacheAppend(cache) => {
+                let batch = rows(elements(&[cache.heads, cache.total, cache.width])?)?;
+                let token = elements(&[batch, cache.heads, cache.width])?;
+                need(&[
+                    token.checked_mul(cache.total.checked_sub(cache.tokens)?)?,
+                    token.checked_mul(cache.tokens)?,
+                    batch,
+                ])
+            }
+            CausalAttention {
+                cache,
+                heads,
+                window,
+                ..
+            } => {
+                let batch = rows(elements(&[heads, cache.tokens, cache.width])?)?;
+                let kv = elements(&[batch, cache.heads, cache.total, cache.width])?;
+                heads.is_multiple_of(cache.heads)
+                    && cache.tokens <= cache.total
+                    && (1..=cache.total).contains(&window)
+                    && need(&[n, kv, kv, batch])
             }
             Rotary {
                 width,

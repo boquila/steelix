@@ -1,5 +1,6 @@
 """Render the comparison from raw records without running model inference."""
 
+import gzip
 import json
 from math import ceil
 from statistics import median
@@ -9,7 +10,7 @@ import heap_counts
 import latency_plot
 import performance_gate
 from benchmark_io import valid_timing, write_csv
-from study import SPECIESNET
+from study import MANIFEST, SPECIESNET
 
 RUNTIMES = {"steelix": "Steelix", "ort": "ONNX Runtime"}
 DEVICES = {"cpu": "CPU", "wgpu": "GPU"}
@@ -44,7 +45,7 @@ DASH = "—"
 
 def cpu_setup(host):
     if host["platform"].startswith("Windows") and not host.get("affinity_disabled"):
-        return "Steelix prefers separate cores sharing a cache. ONNX Runtime uses defaults."
+        return "Steelix prefers separate cores sharing a cache. ONNX Runtime uses default thread placement."
     return "Setup can use extra threads."
 
 
@@ -83,6 +84,8 @@ def trial_row(record):
     }
     if "webgpu_api" in r:
         row["webgpu_api"] = r["webgpu_api"]
+    if r["model"] in MANIFEST["other"]["models"]:
+        row["execution_batch"] = r["execution_batch"]
     if r["mode"] == "timing":
         row.update(
             load_ms=r["load_ns"] / 1e6,
@@ -242,6 +245,7 @@ def chart(
     *,
     runtimes=("steelix", "ort"),
     startup=False,
+    per_model=False,
     models=MODELS,
 ):
     """Align the same model, backend and batch across every detail chart."""
@@ -308,6 +312,9 @@ def chart(
         largest = 0
         pos = 0
         for data, groups in results:
+            scale = 1
+            if per_model:
+                scale = max(row.get(field, 0) for _, _, pair in groups for row in pair.values()) or 1
             if ax is axes[0]:
                 ax.text(
                     0.014,
@@ -344,17 +351,19 @@ def chart(
                 for runtime, offset in zip(order, offsets, strict=True):
                     y = pos + offset
                     row = pair[runtime]
+                    color = keys[backend][runtime][1]
+                    if ax is axes[0]:
+                        # Identify rows even when the value is zero or missing.
+                        ax.plot(0.2705, y, "s", color=color, ms=4, clip_on=False,
+                                transform=blended_transform_factory(fig.transFigure, ax.transData))
                     value = row.get(field, row["alloc"].get(field))
-                    label = DASH if value is None else format(value, fmt)
-                    if fmt == ",.2f" and value is not None:
-                        label = label.rstrip("0").rstrip(".")
+                    label = DASH
                     if value is not None:
-                        ax.barh(
-                            y,
-                            value,
-                            height=width,
-                            color=keys[backend][runtime][1],
-                        )
+                        label = latency_plot.milliseconds(value) if field.endswith("_ms") else format(value, fmt)
+                        if fmt == ",.2f":
+                            label = label.rstrip("0").rstrip(".")
+                        value /= scale
+                        ax.barh(y, value, height=width, color=color)
                         largest = max(largest, value)
                     ax.annotate(
                         label,
@@ -368,6 +377,7 @@ def chart(
                 pos += 1
         if largest:
             ax.set_xlim(0, largest * (1.24 if len(columns) == 2 else 1.48))
+        if largest and not per_model:
             ax.grid(axis="x", color="#e2e8eb", lw=0.7)
             if largest < 0.01:
                 ax.ticklabel_format(axis="x", style="sci", scilimits=(0, 0))
@@ -392,7 +402,7 @@ def chart(
     plt.close(fig)
 
 
-def accuracy_rows(results):
+def accuracy_rows(results, models=MODELS):
     """Show token and sentence errors separately, including all padded tokens."""
     for data, groups in results:
         checks = {
@@ -402,7 +412,7 @@ def accuracy_rows(results):
         for check in data.get("windows_webgpu", {}).get("checks", []):
             if "outputs" in check:
                 checks["GPU", check["batch"], "windows"] = check["outputs"]
-        parts = [(None, MODELS[data["model"]][0])]
+        parts = [(None, models[data["model"]][0])]
         if data["model"] == "embeddinggemma-300m":
             parts = [
                 ("last_hidden_state", "EmbeddingGemma\ntokens"),
@@ -431,15 +441,18 @@ def accuracy_rows(results):
             yield dict(data, plot_name=label), rows
 
 
-def plots(results, assets):
-    chart(
+def plots(results, assets, *, models=MODELS, prefix="performance"):
+    from functools import partial
+
+    plot = partial(chart, models=models)
+    plot(
         results,
         [("ram", "System RAM · MiB", ".1f"), ("vram", "Highest sampled VRAM · MiB", ".1f")],
         "Peak memory  ↓  Lower is better",
         "Includes startup    ·    A dash means unavailable or inapplicable",
-        assets / "performance-memory.png",
+        assets / f"{prefix}-memory.png",
     )
-    chart(
+    plot(
         results,
         [
             ("asan_requests_per_call", "Requests including resizes", ",.2f"),
@@ -449,24 +462,28 @@ def plots(results, assets):
         "Heap events seen by ASan per call  ↓  Lower is better",
         "Rust and native calls observed by Microsoft AddressSanitizer    ·    "
         "Excludes kernel and device memory    ·    Upper row = Steelix    ·    — unavailable",
-        assets / "performance-heap.png",
+        assets / f"{prefix}-heap.png",
     )
-    chart(
+    balanced = all(
+        row["alloc"].get("rust_allocations_per_call") == row["alloc"].get("rust_deallocations_per_call")
+        for _, groups in results for _, _, pair in groups for row in pair.values()
+    )
+    plot(
         results,
         [
             (f"rust_{key}_per_call", label, ",.2f")
             for key, label in [
-                ("allocations", "Allocations"),
+                ("allocations", "Allocations = frees" if balanced else "Allocations"),
                 ("reallocations", "Resizes"),
                 ("deallocations", "Frees"),
                 ("bytes_allocated", "Bytes allocated"),
-            ]
+            ] if not balanced or key != "deallocations"
         ],
         "Rust heap activity per call  ↓  Lower is better",
         "100 calls    ·    Only the Rust wrapper is counted for ONNX Runtime. Native code and driver allocations are excluded.",
-        assets / "performance-allocations.png",
+        assets / f"{prefix}-allocations.png",
     )
-    chart(
+    plot(
         results,
         [
             ("ort_cpu_NumAllocs_per_call", "Requests", ",.2f"),
@@ -474,19 +491,23 @@ def plots(results, assets):
         ],
         "ONNX Runtime CPU memory pool per call  ↓  Lower is better",
         "Requests can reuse memory. Backing allocations request new memory. WebGPU device counters are unavailable.",
-        assets / "performance-arena.png",
+        assets / f"{prefix}-arena.png",
         runtimes=("ort",),
     )
-    chart(
-        list(accuracy_rows(results)),
+    plot(
+        list(accuracy_rows(results, models)),
         [
             ("max_error", "Largest absolute error", ".3g"),
             ("max_mean", "Largest mean absolute error", ".3g"),
             ("outside", "Values outside tolerance", ",d"),
         ],
         "Output errors  ↓  Lower is better",
-        "Reference   ·   ONNX Runtime CPU · individual images and clips, matched batches for text",
-        assets / "performance-accuracy.png",
+        f"Reference · ONNX Runtime {results[0][0]['reference']} CPU · Scale per model and column · " + (
+            "Single images and clips, matched text batches" if models is MODELS
+            else "All outputs including caches"
+        ),
+        assets / f"{prefix}-accuracy.png",
+        per_model=True,
     )
 
 
@@ -508,6 +529,21 @@ def overview(results, path, *, startup=False, models=MODELS, aggregate=False):
         startup=True,
         models=models,
     )
+
+
+def throughput_summary(results, models):
+    pairs = [p for _, groups in results for _, _, p in groups]
+    compared = [p for p in pairs if "samples_per_second" in p["steelix"] and latency_plot.best_ort_rate(p)]
+    wins = sum(p["steelix"]["samples_per_second"] > latency_plot.best_ort_rate(p) for p in compared)
+    text = f"**Steelix led {wins}/{len(compared)} median throughput comparisons.**"
+    gains = [v for v in performance_gate.batch_gains(results, models).values() if v != "missing"]
+    if losses := gains.count("ort"):
+        text += f" ONNX Runtime gained more from batching in {losses}/{len(gains)}."
+    if latency_plot.has_windows(results):
+        text += " GPU speed uses the faster WebGPU median. Batching scores both APIs."
+    if missing := sum(r.get("status") == "missing" for p in pairs for r in p.values()):
+        text += f" {missing} WebGPU runs unavailable."
+    return text
 
 
 def document(results):
@@ -557,31 +593,13 @@ def document(results):
         note = f" Some EmbeddingGemma token values exceeded tolerance in {who}."
         if all(not c["outputs"][1]["outside_tolerance"] for c in text):
             note += " Every sentence embedding passed."
-    pairs = [p for _, groups in results for _, _, p in groups]
-    comparisons = [p for p in pairs if "samples_per_second" in p["steelix"]
-                   and latency_plot.best_ort_rate(p)]
-    missing = len(pairs) - len(comparisons)
-    coverage = sum(
-        "asan_requests_per_call" in p["alloc"]
-        for pair in pairs
-        for p in pair.values()
-    )
+    coverage = any("asan_requests_per_call" in p["alloc"]
+                   for _, groups in results for _, _, pair in groups for p in pair.values())
     heap_note = (
-        "AddressSanitizer (ASan) and Rust allocation counts overlap. "
-        "Zero means none observed. Drivers and custom allocators may bypass ASan."
+        "Rust and AddressSanitizer (ASan) counts overlap. "
+        "Drivers and custom allocators can bypass ASan."
         if coverage
         else "Windows heap counts unavailable."
-    )
-    wins = sum(
-        pair["steelix"]["samples_per_second"] > latency_plot.best_ort_rate(pair)
-        for pair in comparisons
-    )
-    gains = {k: v for k, v in performance_gate.batch_gains(results, MODELS).items() if v != "missing"}
-    ort_gains = sum(value == "ort" for value in gains.values())
-    scaling = (
-        f" ONNX Runtime gained more from batching in {ort_gains}/{len(gains)} comparisons."
-        if ort_gains
-        else ""
     )
     accuracy = (
         f"{passed}/{len(checked)} runs passed the per-value check on all outputs."
@@ -600,14 +618,13 @@ def document(results):
     ):
         note += " Every token vector passed the error and similarity checks."
     graphics = (
-        "Steelix WGPU/Vulkan vs the faster ONNX Runtime WebGPU median (Vulkan or Direct3D 12) per case."
+        "Steelix WGPU/Vulkan vs ONNX Runtime WebGPU on Vulkan and Direct3D 12."
         if windows else f"Steelix {api} vs ONNX Runtime {baseline}."
     )
-    gaps = f" {missing} GPU comparisons unavailable." if missing else ""
     cpu_ops = [MODELS[item["model"]][0] for item, _ in results
                if any(c.get("cpu_ops") for c in checks(item))]
     if cpu_ops:
-        graphics += f" WebGPU ran some operations on CPU for {' and '.join(cpu_ops)}."
+        graphics += f" WebGPU used CPU for parts of {' and '.join(cpu_ops)}."
     if text:
         graphics += " Steelix looked up EmbeddingGemma tokens on CPU before upload."
     reproduce = (
@@ -617,29 +634,21 @@ def document(results):
     )
     return f"""# Switching from ONNX Runtime to Steelix
 
-**Steelix led {wins}/{len(comparisons)} median throughput comparisons.**{scaling}
+{throughput_summary(results, MODELS)}
 
-- CPU · {m["threads"]} inference threads each.
-- GPU · {graphics}{gaps}
-- {accuracy}{note} Short [passages](../tools/passages.json) used about 50% padding. Longer text may scale differently.
+- CPU · {m["threads"]} threads each.
+- GPU · {graphics}
+- {accuracy}{note} [Passages](../tools/passages.json) averaged 55% padding. Longer text may scale differently.
 
 ![Inputs per second and gain](assets/performance-overview.png)
 
-[BoquilaHub](hub.md) · [Ultralytics](ultralytics.md) · [Linux and Apple CPU](cpu-simd.md) · [Reproduce](#reproduce)
-
-## Model load times
+[BoquilaHub](hub.md) · [Ultralytics](ultralytics.md) · [Other models](other.md) · [Linux and Apple CPU](cpu-simd.md) · [Reproduce](#reproduce)
 
 ![Load, first result including load, warm median](assets/performance-load-times.png)
 
-## Warm latency
-
 ![Mean, median, p95 and p99 per batch](assets/performance-latency.png)
 
-## Batching
-
 ![Throughput relative to batch 1](assets/performance-batching.png)
-
-## Memory
 
 ![Peak RAM and sampled VRAM](assets/performance-memory.png)
 
@@ -663,7 +672,7 @@ def document(results):
 </details>
 
 <details>
-<summary>Accuracy · {passed}/{len(checked)} checks matched every value</summary>
+<summary>Accuracy · {passed}/{len(checked)} runs within tolerance</summary>
 
 ![Output errors](assets/performance-accuracy.png)
 
@@ -676,25 +685,25 @@ def document(results):
 | --- | --- |
 | System | {host["cpu"]} · {host["platform"]}. {cpu_setup(host)} |
 | Steelix [`{rev[:7]}`](https://github.com/boquila/steelix/commit/{rev}) | {host["steelix_gpu"]}{replay}. Shapes fixed at load. |
-| ONNX Runtime `{version}` | {host.get("ort_gpu", "GPU unavailable")}. Original dynamic shapes except YOLO. |
+| ONNX Runtime `{version}` | {host.get("ort_gpu", "GPU unavailable")}. Dynamic shapes except YOLO. |
 | Same graphs and inputs | FP32 images and audio. INT64 `input_ids` and `attention_mask`. |
-| YOLO26n-seg | Unranked detections and mask prototypes. Adjusted reshape and resize constants at batches 4 and 8.{export_check} |
-| SpeciesNet | All 2,498 scores and top class. |
+| YOLO26n-seg | Unranked detections, mask prototypes. Reshape and resize constants adjusted at batches 4 and 8.{export_check} |
+| SpeciesNet | 2,498 scores and top class. |
 | DINOv3 | ImageNet normalization, 384 values. |
-| EmbeddingGemma | 128 tokens per passage. Steelix reuses repeated rows. |
-| Reference | ONNX Runtime {data["reference"]} CPU per image or clip. Text checked jointly because padding counts span passages. |
-| Checks | Absolute error ≤ `0.0001 × (1 + abs(reference))`. Tokens (including padding) use this limit on root mean square over 768 values and require cosine similarity ≥ 0.9999999. |
-| Timing | Median across {m["repeats"]} processes, rotating order. {m["warmup"]} warm-ups then {m["runs"]} calls. Nearest-rank percentiles. Other apps active. |
-| Scope | Preloaded inputs to host outputs. Startup includes model reads and device setup. Accuracy checks may warm the shared shader cache. |
-| Memory | 40-call pass including startup. DXGI sampling every 5 ms can miss VRAM peaks. |
-| Allocations | Separate Rust and [ASan](https://learn.microsoft.com/en-us/cpp/sanitizers/asan-runtime) builds, all threads. ASan counts resizes as free + request. Controls cover Rust, C, process and private heaps. |
-| ONNX Runtime | CPU requests can reuse pooled storage. [Backing allocations](https://github.com/microsoft/onnxruntime/blob/402979a/onnxruntime/core/framework/bfc_arena.cc) include reserves, extensions and shrinkages. [WebGPU counts live buffers](https://github.com/microsoft/onnxruntime/blob/402979a/onnxruntime/core/providers/webgpu/allocator.cc#L47-L72). |
+| EmbeddingGemma | 128 tokens. Steelix reuses repeated rows. |
+| Reference | ONNX Runtime {data["reference"]} CPU per image or clip. Shared padding counts require batched text checks. |
+| Checks | Absolute error ≤ `0.0001 × (1 + abs(reference))`. Tokens including padding · same limit on root mean square error across 768 values, cosine similarity ≥ 0.9999999. |
+| Timing | Median of {m["repeats"]} processes, rotating order. {m["warmup"]} warm-ups, {m["runs"]} calls. Nearest-rank percentiles. Other apps active. |
+| Scope | Preloaded inputs to host outputs. Startup includes reads and device setup. Checks may warm the shader cache. |
+| Memory | Startup plus 40 calls. DXGI samples every 5 ms may miss VRAM peaks. |
+| Allocations | Separate Rust and [ASan](https://learn.microsoft.com/en-us/cpp/sanitizers/asan-runtime) builds, all threads. ASan resize = free + request. Controls · Rust, C, process and private heaps. |
+| ONNX Runtime | CPU requests may reuse memory. [Backing allocations](https://github.com/microsoft/onnxruntime/blob/402979a/onnxruntime/core/framework/bfc_arena.cc) include reserves, extensions and shrinkages. [WebGPU counts live buffers](https://github.com/microsoft/onnxruntime/blob/402979a/onnxruntime/core/providers/webgpu/allocator.cc#L47-L72). |
 
 </details>
 
 ## Reproduce
 
-Rust, Python 3.11+, FFmpeg and ONNX Runtime WebGPU. Windows heap counts require x64 MSVC ASan.
+Rust · Python 3.11+ · FFmpeg · ONNX Runtime WebGPU · x64 MSVC ASan for Windows heap counts
 
 ```sh
 python -m pip install numpy onnx==1.22.0 onnxruntime==1.27.0 pillow matplotlib tokenizers==0.23.3 torch==2.12.1 ultralytics==8.4.90 onnxslim==0.1.94
@@ -702,38 +711,60 @@ python tools/study.py --suite
 yolo export model=target/suite/yolo26n-seg.pt format=onnx opset=19 imgsz=640 device=cpu batch=1 simplify=True end2end=False
 ```
 
-The suite verifies [YOLO weights](https://github.com/ultralytics/assets/releases/download/v8.4.0/yolo26n-seg.pt) and [EmbeddingGemma](https://huggingface.co/onnx-community/embeddinggemma-300m-ONNX), including `onnx/model.onnx_data`.
+Verifies [YOLO weights](https://github.com/ultralytics/assets/releases/download/v8.4.0/yolo26n-seg.pt) and [EmbeddingGemma](https://huggingface.co/onnx-community/embeddinggemma-300m-ONNX), including `onnx/model.onnx_data`.
 
-{reproduce} · Audit with `python tools/performance_gate.py`.
+{reproduce} · `python tools/performance_gate.py`
 """
 
 
-def publish(data, docs):
+def collect(data, *, other=False, pinned=False):
+    if other:
+        import other as study
+
+        models = {k: (v["label"], v["task"]) for k, v in study.MODELS.items()}
+    else:
+        models = MODELS
+    if [m["model"] for m in data["models"]] != list(models):
+        raise ValueError("Unexpected comparison suite")
+    performance_gate.validate_series(data, final=pinned)
     results = []
-    rows = []
+    for model in data["models"]:
+        if other:
+            study.validate(model, data["models"][0], pinned=pinned)
+        elif not performance_gate.valid_checks(model):
+            raise ValueError(f"{model['model']} has missing or failed output checks")
+        groups = summarize(model, [trial_row(t) for t in model["trials"]])
+        results.append((model, groups))
+    return models, results
+
+
+def publish(data, docs, *, other=False, pinned=False):
+    models, results = collect(data, other=other, pinned=pinned)
+    stem, prefix = ("other", "other") if other else (STEM, "performance")
     assets = docs / "assets"
     assets.mkdir(parents=True, exist_ok=True)
-    if [m["model"] for m in data["models"]] != list(MODELS):
-        raise ValueError("Unexpected comparison suite")
-    performance_gate.validate_series(data)
-    for model in data["models"]:
-        if not performance_gate.valid_checks(model):
-            raise ValueError(f"{model['model']} has missing or failed output checks")
-        trials = [trial_row(t) for t in model["trials"]]
-        groups = summarize(model, trials)
-        results.append((model, groups))
-        rows.extend(trial_row(t) for group in (model, model.get("windows_webgpu", {}))
-                    for t in group.get("trials", []))
-    plots(results, assets)
-    performance_gate.chart(results, MODELS, assets / "performance-by-metric.png")
-    overview(results, assets / "performance-overview.png")
-    api = backend_name("steelix", "wgpu", results[0][0]["host"]["steelix_gpu"])
-    batch_scaling.suite_chart(results, MODELS, api, assets / "performance-batching.png")
-    overview(results, assets / "performance-load-times.png", startup=True)
-    latency_plot.chart(results, MODELS, assets / "performance-latency.png")
-    with (docs / f"{STEM}.csv").open("w", encoding="utf-8", newline="") as file:
+    plots(results, assets, models=models, prefix=prefix)
+    performance_gate.chart(results, models, assets / f"{prefix}-by-metric.png")
+    api = latency_plot.gpu_backends(results)[0]
+    batch_scaling.suite_chart(results, models, api, assets / f"{prefix}-batching.png")
+    overview(results, assets / f"{prefix}-load-times.png", startup=True, models=models)
+    for name in ("overview", "latency"):
+        latency_plot.paired(results, models, assets / f"{prefix}-{name}.png",
+                            throughput=name == "overview", study="Other models" if other else None)
+    rows = [trial_row(t) for model, _ in results
+            for group in (model, model.get("windows_webgpu", {}))
+            for t in group.get("trials", [])]
+    with (docs / f"{stem}.csv").open("w", encoding="utf-8", newline="") as file:
         write_csv(file, rows)
-    (docs / f"{STEM}.json").write_text(
-        json.dumps(data, indent=2) + "\n", encoding="utf-8", newline="\n"
-    )
-    (docs / f"{STEM}.md").write_text(document(results), encoding="utf-8", newline="\n")
+    if other:
+        import other as study
+
+        raw = json.dumps(data, separators=(",", ":"), allow_nan=False).encode()
+        (docs / f"{stem}.json.gz").write_bytes(gzip.compress(raw, mtime=0))
+        report = study.document(results, models)
+    else:
+        (docs / f"{stem}.json").write_text(
+            json.dumps(data, indent=2) + "\n", encoding="utf-8", newline="\n"
+        )
+        report = document(results)
+    (docs / f"{stem}.md").write_text(report, encoding="utf-8", newline="\n")

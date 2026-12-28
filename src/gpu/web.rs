@@ -17,7 +17,12 @@ pub struct WebGpuSession {
     values: Vec<Tensor>,
     metadata: ModelMetadata,
     repeats: usize,
-    runner: Box<Runner>,
+    runner: Program,
+}
+
+enum Program {
+    Direct(Box<Runner>),
+    If(Box<session::Branches<WebGpuSession>>),
 }
 
 // Unmap even if the caller drops the future while the map is pending.
@@ -75,6 +80,7 @@ impl SessionBuilder {
         let result = self.specialize(
             || Ok(Model::decode(bytes)?),
             weights,
+            w::Limits::default().max_storage_buffer_binding_size,
             |graph, repeats| {
                 let (plan, mut inputs, mut outputs) = graph.into_parts();
                 if repeats > 1 {
@@ -97,8 +103,19 @@ impl SessionBuilder {
                     outputs,
                     values,
                     repeats,
-                    runner,
+                    runner: Program::Direct(runner),
                     metadata: ModelMetadata::default(),
+                })
+            },
+            |mut branches| {
+                let (inputs, outputs) = branches.ports(|s| (&mut s.inputs, &s.outputs))?;
+                Ok(WebGpuSession {
+                    inputs,
+                    outputs,
+                    values: Vec::new(),
+                    repeats: 1,
+                    metadata: ModelMetadata::default(),
+                    runner: Program::If(Box::new(branches)),
                 })
             },
         );
@@ -139,10 +156,13 @@ impl WebGpuSession {
     }
 
     pub fn device_name(&self) -> &str {
-        &self.runner.name
+        match &self.runner {
+            Program::Direct(runner) => &runner.name,
+            Program::If(branches) => branches.primary.device_name(),
+        }
     }
 
-    /// Run one contiguous FP32 input. Use [Self::run] for named or INT64 feeds.
+    /// Run one contiguous FP32 input. Use [Self::run] for named or typed feeds.
     pub async fn infer(&mut self, data: &[f32]) -> Result<&[Tensor]> {
         let input = self.inputs.single(data)?;
         Ok(self.run((None, input)).await?.0)
@@ -152,21 +172,27 @@ impl WebGpuSession {
     pub async fn run<'a>(&mut self, values: impl SessionInputs<'a>) -> Result<SessionOutputs<'_>> {
         let feeds = values.as_feeds()?;
         let data = self.inputs.prepare(feeds.as_ref())?;
+        let (runner, values) = match &mut self.runner {
+            Program::Direct(runner) => (runner, &mut self.values),
+            Program::If(branches) => {
+                let arm = branches.select(data)?;
+                arm.inputs.validate(data)?;
+                let Program::Direct(runner) = &mut arm.runner else {
+                    unreachable!()
+                };
+                (runner, &mut arm.values)
+            }
+        };
         let width = data.len() / self.repeats;
         for i in 0..self.repeats {
-            self.runner
-                .dispatch(
-                    &data[i * width..(i + 1) * width],
-                    &mut self.values,
-                    i,
-                    self.repeats,
-                )
+            runner
+                .dispatch(&data[i * width..(i + 1) * width], values, i, self.repeats)
                 .await?;
         }
-        for out in &mut self.values {
+        for out in values.iter_mut() {
             out.convert()?;
         }
-        Ok(SessionOutputs(&self.values, &self.outputs))
+        Ok(SessionOutputs(values, &self.outputs))
     }
 }
 
@@ -192,17 +218,7 @@ impl Runner {
             anyhow::bail!("WebGPU validation: {error}")
         }
         ready.await??;
-        {
-            let view = slice.get_mapped_range()?;
-            let mut bytes = &view[..];
-            for out in outputs {
-                let n = out.data.len() / repeats;
-                let dst = bytemuck::cast_slice_mut(&mut out.data[sample * n..(sample + 1) * n]);
-                let (data, rest) = bytes.split_at(dst.len());
-                dst.copy_from_slice(data);
-                bytes = rest;
-            }
-        }
+        super::read_outputs(&slice.get_mapped_range()?, outputs, sample, repeats);
         Ok(())
     }
 }

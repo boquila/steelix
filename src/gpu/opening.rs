@@ -1,11 +1,14 @@
 //! Open the adapter while the builder decodes and plans the model.
 use super::{Backend, DeviceContext, Executable, ImportedPlan, Plan, Result, Wgpu};
+use crate::value::Tensor;
 use std::cell::Cell;
+use std::sync::{Arc, Mutex};
 use std::thread::{Builder, JoinHandle};
 
 enum Setup {
     Pending(JoinHandle<Result<DeviceContext>>),
     Reopen,
+    Branches(Shared),
     Failed,
 }
 
@@ -28,6 +31,7 @@ impl Opening {
             // A smaller batch can recover from a plan that does not fit.
             // Give each attempt an exclusive device.
             Setup::Reopen => Wgpu::open()?,
+            Setup::Branches(_) => anyhow::bail!("device reserved for branches"),
             // A smaller batch cannot repair a failed adapter.
             Setup::Failed => anyhow::bail!("WGPU device setup already failed"),
         };
@@ -56,6 +60,70 @@ impl Backend for Opening {
 
     fn compile_imported(&self, plan: ImportedPlan) -> Result<Box<dyn Executable>> {
         Wgpu::imported(plan, || self.take())
+    }
+
+    fn compile_branch(&self, mut plan: ImportedPlan) -> Result<Box<dyn Executable>> {
+        super::release_unused(&mut plan.0);
+        let shared = match self.0.replace(Setup::Failed) {
+            Setup::Branches(shared) => shared,
+            state => {
+                self.0.set(state);
+                Arc::new(Mutex::new(Some(self.take()?)))
+            }
+        };
+        self.0.set(Setup::Branches(shared.clone()));
+        let info = shared.lock().unwrap().as_ref().unwrap().0.get_info();
+        Ok(Box::new(Branch {
+            pending: Some((plan, shared)),
+            name: format!("{} ({:?})", info.name, info.backend),
+            runner: None,
+        }))
+    }
+}
+
+// Whichever path runs first gets the prepared device. Vulkan command
+// replay requires exclusive queue ownership, so a second path opens its
+// own device only if the input actually selects it.
+type Shared = Arc<Mutex<Option<DeviceContext>>>;
+struct Branch {
+    pending: Option<(ImportedPlan, Shared)>,
+    name: String,
+    runner: Option<Box<dyn Executable>>,
+}
+
+impl Branch {
+    fn get(&mut self) -> Result<&mut dyn Executable> {
+        if let Some((plan, shared)) = self.pending.take() {
+            self.runner = Some(Wgpu::imported(plan, || {
+                shared.lock().unwrap().take().map_or_else(Wgpu::open, Ok)
+            })?);
+        }
+        match &mut self.runner {
+            Some(runner) => Ok(runner.as_mut()),
+            None => anyhow::bail!("branch compilation previously failed"),
+        }
+    }
+}
+
+impl Executable for Branch {
+    fn device_name(&self) -> &str {
+        self.runner.as_ref().map_or(&self.name, |r| r.device_name())
+    }
+
+    fn run(&mut self, input: &[f32], outputs: &mut [Tensor]) -> Result<()> {
+        self.get()?.run(input, outputs)
+    }
+
+    fn borrows_feeds(&self) -> bool {
+        true
+    }
+    fn run_feeds<'a>(
+        &'a mut self,
+        input: &[f32],
+        feeds: &[(usize, &[f32])],
+        outputs: &'a mut [Tensor],
+    ) -> Result<&'a [Tensor]> {
+        self.get()?.run_feeds(input, feeds, outputs)
     }
 }
 

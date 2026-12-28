@@ -1,29 +1,35 @@
 use super::*;
 
-#[test]
-fn scalar_math_on_folded_filters_keeps_onnx_order() {
-    let mut pool = node("MaxPool", &["w"], &["a"]);
-    pool.attrs.push(Attr {
-        name: "kernel_shape".into(),
-        ints: vec![1, 1],
+fn with_ints(mut node: Node, name: &str, values: &[i64]) -> Node {
+    node.attrs.push(Attr {
+        name: name.into(),
+        ints: values.to_vec(),
         ..Default::default()
     });
+    node
+}
+
+#[test]
+fn folded_filters_keep_onnx_order() {
     let bytes = model(
         &[1, 2, 1, 2],
         vec![
-            pool,
+            with_ints(node("MaxPool", &["w"], &["a"]), "kernel_shape", &[1, 1]),
             node("Add", &["a", "zero"], &["b"]),
             node("Conv", &["x", "b"], &["out"]),
+            node("Conv", &["x", "a"], &["direct"]),
         ],
         vec![
             floats("w", &[1, 2, 1, 2], &[1., 2., 3., 4.]),
             floats("zero", &[], &[0.]),
         ],
-        &["out"],
+        &["out", "direct"],
     );
     let mut session = Session::builder().commit_from_memory(&bytes).unwrap();
     let x = TensorRef::from_slice([1, 2, 1, 2], &[0., 1., 0., 0.]).unwrap();
-    assert_eq!(session.run(inputs![x]).unwrap()[0].as_slice(), [2.]);
+    let output = session.run(inputs![x]).unwrap();
+    assert_eq!(output[0].as_slice(), [2.]);
+    assert_eq!(output[1].as_slice(), [2.]);
 }
 
 fn run_scaled_swish(backend: impl Backend + 'static) {
@@ -282,6 +288,75 @@ fn hard_swish_requires_exact_parameters_and_private_gate() {
 }
 
 #[test]
+fn overlapping_strides_preserve_channels_and_batches() -> crate::Result<()> {
+    let weights: Vec<f32> = (0..35 * 2 * 60).map(|i| (i % 7) as f32 - 3.).collect();
+    let graph = model(
+        &[2, 2, 120],
+        vec![with_ints(
+            node("Conv", &["x", "w"], &["y"]),
+            "strides",
+            &[20],
+        )],
+        vec![floats("w", &[35, 2, 60], &weights)],
+        &["y"],
+    );
+    let x: Vec<_> = (0..480).map(|i| (i % 19) as f32).collect();
+    let mut session = Session::builder().commit_from_memory(&graph)?;
+    let y = session.run(inputs![TensorRef::from_slice([2, 2, 120], &x)?])?;
+    assert_eq!(y[0].shape(), [2, 35, 4]);
+    for (i, &v) in y[0].as_slice().iter().enumerate() {
+        let start = i / 140 * 240 + i % 4 * 20;
+        let w = &weights[i / 4 % 35 * 120..];
+        let expected = (0..120)
+            .map(|j| x[start + j / 60 * 120 + j % 60] * w[j])
+            .sum::<f32>();
+        assert_eq!(v, expected);
+    }
+    Ok(())
+}
+
+fn dense_image_batch(
+    backend: impl Backend + 'static,
+    channels: i64,
+    batch: usize,
+    tile: usize,
+) -> crate::Result<()> {
+    let graph = model(
+        &[1, 1, 128, 128],
+        vec![
+            node("Conv", &["x", "a"], &["f"]),
+            node("Conv", &["f", "b"], &["y"]),
+        ],
+        vec![
+            floats("a", &[channels, 1, 1, 1], &vec![1.; channels as usize]),
+            floats("b", &[1, channels, 1, 1], &vec![1.; channels as usize]),
+        ],
+        &["y"],
+    );
+    let mut session = Session::builder()
+        .with_backend(backend)
+        .with_batch_size(batch)
+        .commit_from_memory(&graph)?;
+    assert_eq!(session.execution_batch_size(), tile);
+    let x: Vec<_> = (0..batch * 128 * 128).map(|i| (i % 7) as f32).collect();
+    let y = session.run(inputs![TensorRef::from_slice([batch, 1, 128, 128], &x)?])?;
+    assert_eq!(y[0].shape(), [batch, 1, 128, 128]);
+    assert!(
+        y[0].as_slice()
+            .iter()
+            .zip(x)
+            .all(|(&y, x)| y == x * channels as f32)
+    );
+    Ok(())
+}
+
+#[test]
+fn dense_image_batches_keep_sample_order() -> crate::Result<()> {
+    dense_image_batch(Cpu::default(), 16, 3, 3)?;
+    dense_image_batch(Cpu::default(), 64, 3, 1)
+}
+
+#[test]
 fn image_operators_on_cpu() {
     check_images(Cpu::default);
 }
@@ -291,9 +366,97 @@ fn image_operators_on_cpu() {
 #[ignore = "requires a WGPU adapter"]
 fn image_operators_on_wgpu() {
     check_images(|| crate::gpu::Wgpu);
+    dense_image_batch(crate::gpu::Wgpu, 64, 8, 4).unwrap();
 }
 
 fn check_images<B: Backend + 'static>(backend: impl Fn() -> B) {
+    let conv = node("Conv", &["x", "w"], &["y"]).with_int("group", 2);
+    let conv = with_ints(with_ints(conv, "pads", &[1, 0]), "strides", &[2]);
+    let mut spread = with_ints(conv.clone(), "dilations", &[2]);
+    spread.output[0] = "dilated".into();
+    let graph = model(
+        &[1, 2, 5],
+        vec![
+            conv,
+            spread,
+            node("Conv", &["x", "mix"], &["mono"]),
+            node("Unsqueeze", &["y", "last"], &["image"]),
+            node("Slice", &["image", "starts", "ends"], &["view"]),
+            node("Squeeze", &["view", "last"], &["signal"]),
+            node("PRelu", &["signal", "s"], &["p"]),
+            node("Split", &["p"], &["a", "b"]).with_int("axis", 1),
+            node("Concat", &["b", "a"], &["out"]).with_int("axis", 1),
+        ],
+        vec![
+            floats("w", &[2, 1, 2], &[-1., -2., -1., 3.]),
+            floats("mix", &[1, 2, 3], &[1., 2., -1., 0.5, -1., 3.]),
+            floats("s", &[2, 1], &[-1., 0.5]),
+            integers("last", &[-1]),
+            integers("starts", &[0; 4]),
+            integers("ends", &[i32::MAX as i64; 4]),
+        ],
+        &["out", "dilated", "mono"],
+    );
+    let (plan, _, _) = crate::import::load_batch(graph.as_slice(), None, None).unwrap();
+    assert!(
+        !plan
+            .steps
+            .iter()
+            .any(|s| matches!(s.op, crate::backend::Op::Remap { .. }) && s.len == 6)
+    );
+    let mut session = Session::builder()
+        .with_backend(backend())
+        .commit_from_memory(&graph)
+        .unwrap();
+    let x = std::array::from_fn::<_, 10, _>(|i| (i + 1) as f32);
+    let output = session
+        .run(inputs![TensorRef::from_slice([1, 2, 5], &x).unwrap()])
+        .unwrap();
+    assert_eq!(output[0].shape(), [1, 2, 3]);
+    assert_eq!(output[0].as_slice(), [18., 17., 21., 2., 8., 14.]);
+    assert_eq!(output[1].shape(), [1, 2, 2]);
+    assert_eq!(output[1].as_slice(), [-4., -10., 21., 20.]);
+    assert_eq!(output["mono"].as_slice(), [22., 26.5, 31.]);
+
+    let pool = with_ints(node("MaxPool", &["x"], &["a"]), "kernel_shape", &[1, 1]);
+    let dcr = node("DepthToSpace", &["p"], &["dcr"]).with_int("blocksize", 2);
+    let mut crd = dcr.clone();
+    crd.output[0] = "crd".into();
+    crd.attrs.push(Attr {
+        name: "mode".into(),
+        s: b"CRD".to_vec(),
+        ..Default::default()
+    });
+    let slopes = [-1., 0., 0.5, 1., 1.5, 2., 2.5, 3.];
+    let graph = model(
+        &[2, 8, 1, 2],
+        vec![pool, node("PRelu", &["a", "s"], &["p"]), dcr, crd],
+        vec![floats("s", &[8, 1, 1], &slopes)],
+        &["dcr", "crd"],
+    );
+    let mut session = Session::builder()
+        .with_backend(backend())
+        .commit_from_memory(&graph)
+        .unwrap();
+    let x = std::array::from_fn::<_, 32, _>(|i| i as f32 - 16.);
+    let output = session
+        .run(inputs![TensorRef::from_slice([2, 8, 1, 2], &x).unwrap()])
+        .unwrap();
+    for (name, crd) in [("dcr", false), ("crd", true)] {
+        assert_eq!(output[name].shape(), [2, 2, 2, 4]);
+        for (i, &v) in output[name].as_slice().iter().enumerate() {
+            let tile = i / 4 % 2 * 2 + i % 2;
+            let channel = i / 8 % 2;
+            let c = if crd {
+                channel * 4 + tile
+            } else {
+                tile * 2 + channel
+            };
+            let a = x[i / 16 * 16 + c * 2 + i / 2 % 2];
+            assert_eq!(v, if a < 0. { a * slopes[c] } else { a });
+        }
+    }
+
     let mut custom = node("HardSigmoid", &["x"], &["custom"]);
     for (name, f) in [("alpha", -0.25), ("beta", 0.25)] {
         custom.attrs.push(Attr {
@@ -354,13 +517,15 @@ fn check_images<B: Backend + 'static>(backend: impl Fn() -> B) {
             linear(&["x", "", "scales"], "half", "half_pixel"),
             linear(&["x", "", "", "sizes"], "corners", "align_corners"),
             linear(&["x", "", "", "one"], "point", "align_corners"),
+            linear(&["x", "", "", "row"], "first", "pytorch_half_pixel"),
         ],
         vec![
             floats("scales", &[4], &[1., 1., 2., 2.]),
             integers("sizes", &[2, 2, 3, 3]),
             integers("one", &[2, 2, 1, 1]),
+            integers("row", &[2, 2, 1, 4]),
         ],
-        &["half", "corners", "point"],
+        &["half", "corners", "point", "first"],
     );
     let mut session = Session::builder()
         .with_backend(backend())
@@ -372,6 +537,10 @@ fn check_images<B: Backend + 'static>(backend: impl Fn() -> B) {
     let result = session
         .run(inputs![TensorRef::from_slice([2, 2, 2, 2], &x).unwrap()])
         .unwrap();
+    assert_eq!(result["first"].shape(), [2, 2, 1, 4]);
+    for (i, &v) in result["first"].as_slice().iter().enumerate() {
+        assert_eq!(v, (i / 4 * 16) as f32 + [0., 1., 3., 4.][i % 4]);
+    }
     for (name, coords) in [
         ("half", &[0., 1., 3., 4.][..]),
         ("corners", &[0., 2., 4.]),

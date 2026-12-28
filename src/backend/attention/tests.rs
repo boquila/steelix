@@ -502,6 +502,33 @@ fn check(backend: &impl Backend, p: Plan, input: &[f32], expected: &[f32]) {
 }
 
 fn compare(backend: &impl Backend) {
+    // One query per head, with an explicit transpose of a long cache.
+    let t = 411;
+    let mut p = rectangular(1, t);
+    let q = data(2 * 64, 19);
+    let k = p.slots[1].initial.as_mut().unwrap();
+    let original = k.clone();
+    for (i, x) in k.iter_mut().enumerate() {
+        let start = i / (64 * t) * (64 * t);
+        *x = original[start + i % 64 * t + i / 64 % t];
+    }
+    let expected = reference(&q, &original, p.slots[2].initial.as_ref().unwrap(), 1, t);
+    let transpose = Op::Permute {
+        shape: vec![2, 64, t],
+        strides: vec![64 * t, 1, 64],
+    };
+    let keys = emit(&mut p, transpose, vec![1], 2 * 64 * t);
+    p.steps[0].src[1] = keys;
+    p.steps.rotate_right(1);
+    let mut fused = p.clone();
+    optimize(&mut fused);
+    assert_eq!(fused.steps.len(), 1);
+    fused.direct_io().unwrap();
+    check(backend, p.clone(), &q, &expected);
+    p.outputs.push(keys);
+    optimize(&mut p);
+    assert_eq!(p.steps.len(), 5);
+
     for (m, t) in [(1, 128), (7, 145), (9, 320), (129, 128)] {
         let p = rectangular(m, t);
         let q = data(2 * m * 64, 19);

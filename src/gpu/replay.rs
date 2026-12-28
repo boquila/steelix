@@ -1,10 +1,11 @@
-//! Vulkan replay for fixed WGPU plans. WGPU owns the device, queue and
+//! Vulkan replay for WGPU plans. WGPU owns the device, queue and
 //! storage. Its HAL allows persistent staging maps. Vulkan lets us record
 //! a reusable command buffer, unlike the single-use WebGPU encoder.
 use super::{Command, Executable, Kernel, Plan, Result, Tensor};
 use crate::arena;
 use anyhow::{Context, ensure};
-use ash::vk;
+use ash::vk::{self, AccessFlags as Access, PipelineStageFlags as Stage};
+use smallvec::SmallVec;
 use std::{collections::HashMap, sync::Arc};
 use wgpu::{
     self as w, BufferUses as Uses,
@@ -12,7 +13,9 @@ use wgpu::{
     naga,
 };
 
+mod dynamic;
 mod indirect;
+pub(crate) use dynamic::DynamicReplay;
 mod subgroups;
 mod weights;
 
@@ -73,15 +76,18 @@ impl Staging {
 
     fn pair(device: &w::Device, input: usize, output: usize) -> Option<(Self, Self)> {
         let upload = Self::new(device, input, Uses::MAP_WRITE | Uses::COPY_SRC).ok()?;
-        let readback = Self::new(device, output, Uses::MAP_READ | Uses::COPY_DST).ok()?;
-        let map = readback.mapping.as_ref()?;
-        if !upload.mapping.as_ref()?.is_coherent
-            || !map.is_coherent
-            || !map.ptr.as_ptr().cast::<f32>().is_aligned()
-        {
-            return None;
-        }
-        Some((upload, readback))
+        let readback = Self::readback(device, output)?;
+        upload
+            .mapping
+            .as_ref()?
+            .is_coherent
+            .then_some((upload, readback))
+    }
+
+    fn readback(device: &w::Device, len: usize) -> Option<Self> {
+        let slot = Self::new(device, len, Uses::MAP_READ | Uses::COPY_DST).ok()?;
+        let map = slot.mapping.as_ref()?;
+        (map.is_coherent && map.ptr.as_ptr().cast::<f32>().is_aligned()).then_some(slot)
     }
 
     fn initialize(&mut self) {
@@ -168,8 +174,7 @@ struct Replay {
     readback: Arc<Readback>,
     views: Vec<Tensor>,
     sizes: Vec<usize>,
-    _storage: w::Buffer,
-    _weights: Option<w::Buffer>,
+    buffers: SmallVec<[w::Buffer; 2]>,
     _queue: w::Queue,
 }
 
@@ -273,6 +278,10 @@ impl Layout {
             }
         }
         for &id in &p.outputs {
+            // Empty results have a shape but need no descriptor or readback.
+            if p.slots[id].size == 0 {
+                continue;
+            }
             spans[id].0 = spans[id].0.min(group);
             spans[id].1 = group;
         }
@@ -280,7 +289,7 @@ impl Layout {
         let mut ids = Vec::new();
         let mut lives = Vec::new();
         for (id, (slot, (first, last))) in p.slots.iter().zip(spans).enumerate() {
-            if first == usize::MAX && slot.initial.is_none() {
+            if first == usize::MAX && (slot.initial.is_none() || slot.size == 0) {
                 continue;
             }
             ensure!(
@@ -292,8 +301,7 @@ impl Layout {
                 .get(&id)
                 .map_or(slot.size, |&[k, n]| 16 * k * n);
             let bytes = elements as u64 * 4;
-            // Empty constants can be graph outputs. Vulkan descriptors
-            // need a nonempty range, so leave those plans to portable WGPU.
+            // Storage bindings used by shaders must still be nonempty.
             if bytes == 0 || bytes > limits.max_storage_buffer_binding_size {
                 return Ok(false);
             }
@@ -379,12 +387,11 @@ fn compile_with_limits(
         "invalid plan I/O"
     );
     for (&id, &n) in p.outputs.iter().zip(&sizes) {
-        ensure!(
-            n > 0 && n as u64 <= ranges[id].range,
-            "invalid output range"
-        );
+        ensure!(n as u64 <= ranges[id].range, "invalid output range");
     }
-    if input.max(output) > isize::MAX as usize || input.max(output) as u64 > limits.max_buffer_size
+    if output == 0
+        || input.max(output) > isize::MAX as usize
+        || input.max(output) as u64 > limits.max_buffer_size
     {
         return Ok(None);
     }
@@ -441,26 +448,12 @@ fn compile_with_limits(
         return Ok(None);
     };
 
-    // SAFETY: WGPU has finished all writes. The session exclusively owns
-    // this device, queue and storage buffers for the rest of their lifetimes.
-    let (raw, q, family, buffer, constants, groups) = unsafe {
-        let handle = |b: &w::Buffer| -> Result<_> {
-            Ok(b.as_hal::<Vulkan>()
-                .context("missing storage")?
-                .raw_handle())
-        };
-        let b = handle(&storage)?;
-        let constants = weights.as_ref().map(handle).transpose()?.unwrap_or(b);
-        let d = device.as_hal::<Vulkan>().context("missing Vulkan device")?;
-        (
-            d.raw_device().clone(),
-            d.raw_queue(),
-            d.queue_family_index(),
-            b,
-            constants,
-            subgroups::supported(&d),
-        )
-    };
+    let buffer = raw_buffer(&storage)?;
+    let constants = weights
+        .as_ref()
+        .map(raw_buffer)
+        .transpose()?
+        .unwrap_or(buffer);
     for r in ranges {
         if r.offset < split {
             r.buffer = constants;
@@ -469,26 +462,24 @@ fn compile_with_limits(
             r.offset -= split;
         }
     }
-    let mut replay = Replay {
-        name: format!("{name} (Vulkan HAL)"),
-        raw,
-        queue: q,
-        pool: vk::CommandPool::null(),
-        commands: vk::CommandBuffer::null(),
-        fence: vk::Fence::null(),
-        descriptors: vk::DescriptorPool::null(),
-        layout: vk::DescriptorSetLayout::null(),
-        pipeline_layout: vk::PipelineLayout::null(),
-        pipelines: vec![],
-        upload,
-        readback: Arc::new(Readback(readback)),
-        views: Vec::with_capacity(sizes.len()),
-        sizes,
-        _storage: storage,
-        _weights: weights,
-        _queue: queue.clone(),
+    // A compacted attention dispatch also reads a row map.
+    let bindings_per_step = if commands.iter().any(|s| s.src.len() == 5) {
+        6
+    } else {
+        5
     };
-    replay.record(p, commands, &layout, &dispatch, family, groups)?;
+    let (mut replay, groups) = Replay::new(
+        queue,
+        name,
+        (upload, readback),
+        std::iter::once(storage).chain(weights).collect(),
+        u32::try_from(commands.len())?,
+        bindings_per_step,
+        0,
+    )?;
+    replay.views.reserve_exact(sizes.len());
+    replay.sizes = sizes;
+    replay.record(p, commands, &layout, &dispatch, bindings_per_step, groups)?;
 
     // Recording doesn't submit any work. Touch the mapped pages after
     // compilation releases its scratch memory, before creating host views.
@@ -507,97 +498,56 @@ fn compile_with_limits(
     Ok(Some(Box::new(Runner(Some(Box::new(replay))))))
 }
 
+fn raw_buffer(b: &w::Buffer) -> Result<vk::Buffer> {
+    // SAFETY: Replay retains all buffers until submitted work finishes.
+    unsafe {
+        Ok(b.as_hal::<Vulkan>()
+            .context("missing storage")?
+            .raw_handle())
+    }
+}
+
 impl Replay {
-    fn spirv(source: &super::shader::Source) -> Result<Vec<u32>> {
-        use naga::{back::spv, valid};
-        let module = naga::front::wgsl::parse_str(&source.text)?;
-        // SPIR-V 1.6 guarantees full compute subgroups when the X
-        // dimension is a multiple of the subgroup size. Other shaders
-        // retain the baseline Vulkan requirements.
-        let (lang_version, capabilities) = if source.subgroups {
-            ((1, 6), valid::Capabilities::SUBGROUP)
-        } else {
-            ((1, 0), valid::Capabilities::empty())
+    fn new(
+        queue: &w::Queue,
+        name: &str,
+        (upload, readback): (Staging, Staging),
+        buffers: SmallVec<[w::Buffer; 2]>,
+        count: u32,
+        bindings_per_step: u32,
+        immediates: u32,
+    ) -> Result<(Self, bool)> {
+        // SAFETY: The session owns this device and queue. All WGPU work
+        // finishes before the first raw Vulkan submission.
+        let (raw, q, family, groups) = unsafe {
+            let d = upload
+                .device
+                .as_hal::<Vulkan>()
+                .context("missing Vulkan device")?;
+            (
+                d.raw_device().clone(),
+                d.raw_queue(),
+                d.queue_family_index(),
+                subgroups::supported(&d),
+            )
         };
-        let info =
-            valid::Validator::new(valid::ValidationFlags::all(), capabilities).validate(&module)?;
-        let code = spv::write_vec(
-            &module,
-            &info,
-            &spv::Options {
-                lang_version,
-                zero_initialize_workgroup_memory: if source.clear_workgroup {
-                    spv::ZeroInitializeWorkgroupMemoryMode::Polyfill
-                } else {
-                    spv::ZeroInitializeWorkgroupMemoryMode::None
-                },
-                bounds_check_policies: naga::proc::BoundsCheckPolicies {
-                    index: naga::proc::BoundsCheckPolicy::Restrict,
-                    buffer: naga::proc::BoundsCheckPolicy::Restrict,
-                    ..Default::default()
-                },
-                ..Default::default()
-            },
-            None,
-        )?;
-        Ok(code)
-    }
-
-    fn pipeline(
-        d: &ash::Device,
-        layout: vk::PipelineLayout,
-        source: &super::shader::Source,
-    ) -> Result<vk::Pipeline> {
-        let code = Self::spirv(source)?;
-        // SAFETY: Naga validated this WGSL. All shaders use only storage
-        // buffers in set 0, and a single compute entry point called main.
-        unsafe {
-            let shader =
-                d.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None)?;
-            let stage = vk::PipelineShaderStageCreateInfo::default()
-                .stage(vk::ShaderStageFlags::COMPUTE)
-                .module(shader)
-                .name(c"main");
-            let spec = vk::ComputePipelineCreateInfo::default()
-                .stage(stage)
-                .layout(layout);
-            let result = d.create_compute_pipelines(vk::PipelineCache::null(), &[spec], None);
-            d.destroy_shader_module(shader, None);
-            match result {
-                Ok(pipelines) => Ok(pipelines[0]),
-                Err((partial, e)) => {
-                    for pipeline in partial {
-                        d.destroy_pipeline(pipeline, None);
-                    }
-                    Err(e.into())
-                }
-            }
-        }
-    }
-
-    fn record(
-        &mut self,
-        p: &Plan,
-        commands: &[Command<'_>],
-        layout: &Layout,
-        dispatch: &indirect::Dispatches,
-        family: u32,
-        groups: bool,
-    ) -> Result<()> {
-        use vk::{AccessFlags as Access, PipelineStageFlags as Stage};
-        let d = &self.raw;
-        let count = u32::try_from(commands.len())?;
-        let ranges = &layout.ranges;
-        let barriers = &layout.barriers;
-        let mut readers = Stage::COMPUTE_SHADER;
-        if !dispatch.widths.is_empty() {
-            readers |= Stage::DRAW_INDIRECT;
-        }
-        // A compacted attention dispatch also reads a row map.
-        let bindings_per_step = if commands.iter().any(|s| s.src.len() == 5) {
-            6
-        } else {
-            5
+        let mut replay = Self {
+            name: format!("{name} (Vulkan HAL)"),
+            raw,
+            queue: q,
+            pool: vk::CommandPool::null(),
+            commands: vk::CommandBuffer::null(),
+            fence: vk::Fence::null(),
+            descriptors: vk::DescriptorPool::null(),
+            layout: vk::DescriptorSetLayout::null(),
+            pipeline_layout: vk::PipelineLayout::null(),
+            pipelines: vec![],
+            upload,
+            readback: Arc::new(Readback(readback)),
+            views: vec![],
+            sizes: vec![],
+            buffers,
+            _queue: queue.clone(),
         };
         let pool_sizes = [vk::DescriptorPoolSize::default()
             .ty(vk::DescriptorType::STORAGE_BUFFER)
@@ -615,66 +565,274 @@ impl Replay {
                     .stage_flags(vk::ShaderStageFlags::COMPUTE)
             })
             .collect();
-        let storage = ranges[p.input].buffer;
+        let d = &replay.raw;
         // SAFETY: the command pool belongs to this queue family. The runner
         // keeps every referenced pipeline, set and buffer alive until idle.
         unsafe {
-            self.fence = d.create_fence(&Default::default(), None)?;
-            self.pool = d.create_command_pool(
+            replay.fence = d.create_fence(&Default::default(), None)?;
+            replay.pool = d.create_command_pool(
                 &vk::CommandPoolCreateInfo::default().queue_family_index(family),
                 None,
             )?;
-            self.commands = d.allocate_command_buffers(
+            replay.commands = d.allocate_command_buffers(
                 &vk::CommandBufferAllocateInfo::default()
-                    .command_pool(self.pool)
+                    .command_pool(replay.pool)
                     .command_buffer_count(1),
             )?[0];
-            self.descriptors = d.create_descriptor_pool(
+            replay.descriptors = d.create_descriptor_pool(
                 &vk::DescriptorPoolCreateInfo::default()
                     .pool_sizes(&pool_sizes)
                     .max_sets(count),
                 None,
             )?;
-            self.layout = d.create_descriptor_set_layout(
+            replay.layout = d.create_descriptor_set_layout(
                 &vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings),
                 None,
             )?;
-            let layouts = [self.layout];
-            self.pipeline_layout = d.create_pipeline_layout(
-                &vk::PipelineLayoutCreateInfo::default().set_layouts(&layouts),
+            let layouts = [replay.layout];
+            let push = [vk::PushConstantRange::default()
+                .stage_flags(vk::ShaderStageFlags::COMPUTE)
+                .size(immediates)];
+            replay.pipeline_layout = d.create_pipeline_layout(
+                &vk::PipelineLayoutCreateInfo::default()
+                    .set_layouts(&layouts)
+                    .push_constant_ranges(if immediates == 0 { &[] } else { &push }),
                 None,
             )?;
-            let cmd = self.commands;
-            let barrier = |from, to, src, dst| {
-                let memory = vk::MemoryBarrier::default()
-                    .src_access_mask(src)
-                    .dst_access_mask(dst);
-                d.cmd_pipeline_barrier(
-                    cmd,
-                    from,
-                    to,
-                    vk::DependencyFlags::empty(),
-                    &[memory],
-                    &[],
-                    &[],
-                );
-            };
-            d.begin_command_buffer(cmd, &Default::default())?;
-            d.cmd_copy_buffer(
+        }
+        Ok((replay, groups))
+    }
+
+    fn spirv(source: &super::shader::Source) -> Result<Vec<u32>> {
+        use naga::valid;
+        let module = naga::front::wgsl::parse_str(&source.text)?;
+        // SPIR-V 1.6 guarantees full compute subgroups when the X
+        // dimension is a multiple of the subgroup size. Other shaders
+        // retain the baseline Vulkan requirements.
+        let (lang_version, capabilities) = if source.subgroups {
+            ((1, 6), valid::Capabilities::SUBGROUP)
+        } else {
+            ((1, 0), valid::Capabilities::empty())
+        };
+        let info =
+            valid::Validator::new(valid::ValidationFlags::all(), capabilities).validate(&module)?;
+        Self::write_spirv(&module, &info, lang_version, source.clear_workgroup, None)
+    }
+
+    fn write_spirv(
+        module: &naga::Module,
+        info: &naga::valid::ModuleInfo,
+        lang_version: (u8, u8),
+        clear: bool,
+        entry: Option<&naga::back::spv::PipelineOptions>,
+    ) -> Result<Vec<u32>> {
+        use naga::back::spv;
+        let code = spv::write_vec(
+            module,
+            info,
+            &spv::Options {
+                lang_version,
+                zero_initialize_workgroup_memory: if clear {
+                    spv::ZeroInitializeWorkgroupMemoryMode::Polyfill
+                } else {
+                    spv::ZeroInitializeWorkgroupMemoryMode::None
+                },
+                bounds_check_policies: naga::proc::BoundsCheckPolicies {
+                    index: naga::proc::BoundsCheckPolicy::Restrict,
+                    buffer: naga::proc::BoundsCheckPolicy::Restrict,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            entry,
+        )?;
+        Ok(code)
+    }
+
+    fn pipeline(
+        d: &ash::Device,
+        layout: vk::PipelineLayout,
+        code: &[u32],
+        entry: &std::ffi::CStr,
+    ) -> Result<vk::Pipeline> {
+        // SAFETY: Naga validated this WGSL. All shaders use storage
+        // buffers in set 0 and a compatible compute pipeline layout.
+        unsafe {
+            let shader =
+                d.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(code), None)?;
+            let stage = vk::PipelineShaderStageCreateInfo::default()
+                .stage(vk::ShaderStageFlags::COMPUTE)
+                .module(shader)
+                .name(entry);
+            let spec = vk::ComputePipelineCreateInfo::default()
+                .stage(stage)
+                .layout(layout);
+            let result = d.create_compute_pipelines(vk::PipelineCache::null(), &[spec], None);
+            d.destroy_shader_module(shader, None);
+            match result {
+                Ok(pipelines) => Ok(pipelines[0]),
+                Err((partial, e)) => {
+                    for pipeline in partial {
+                        d.destroy_pipeline(pipeline, None);
+                    }
+                    Err(e.into())
+                }
+            }
+        }
+    }
+
+    fn barrier(&self, from: Stage, to: Stage, src: Access, dst: Access) {
+        // SAFETY: Called between commands while recording the primary buffer.
+        unsafe {
+            let (d, cmd) = (&self.raw, self.commands);
+            let memory = vk::MemoryBarrier::default()
+                .src_access_mask(src)
+                .dst_access_mask(dst);
+            d.cmd_pipeline_barrier(
                 cmd,
-                self.upload.raw(),
-                storage,
-                &[vk::BufferCopy::default()
-                    .dst_offset(ranges[p.input].offset)
-                    .size(self.upload.len as u64)],
+                from,
+                to,
+                vk::DependencyFlags::empty(),
+                &[memory],
+                &[],
+                &[],
             );
+        }
+    }
+
+    fn descriptors(
+        &self,
+        set: Option<vk::DescriptorSet>,
+        ranges: impl Iterator<Item = vk::DescriptorBufferInfo>,
+    ) -> Result<vk::DescriptorSet> {
+        let d = &self.raw;
+        // SAFETY: Each range refers to a live buffer. The descriptor set
+        // is either new or idle and its layout covers all bindings.
+        unsafe {
+            let group = if let Some(set) = set {
+                set
+            } else {
+                d.allocate_descriptor_sets(
+                    &vk::DescriptorSetAllocateInfo::default()
+                        .descriptor_pool(self.descriptors)
+                        .set_layouts(&[self.layout]),
+                )?[0]
+            };
+            for (i, range) in ranges.enumerate() {
+                let bind = vk::WriteDescriptorSet::default()
+                    .dst_set(group)
+                    .dst_binding(i as u32)
+                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                    .buffer_info(std::slice::from_ref(&range));
+                d.update_descriptor_sets(&[bind], &[]);
+            }
+            Ok(group)
+        }
+    }
+
+    unsafe fn bind(&self, group: vk::DescriptorSet) {
+        // SAFETY: the recorder supplies a set allocated from this layout.
+        unsafe {
+            self.raw.cmd_bind_descriptor_sets(
+                self.commands,
+                vk::PipelineBindPoint::COMPUTE,
+                self.pipeline_layout,
+                0,
+                &[group],
+                &[],
+            );
+        }
+    }
+
+    fn begin(&self, input: Option<(vk::Buffer, u64)>) -> Result<()> {
+        let (d, cmd) = (&self.raw, self.commands);
+        // SAFETY: Recording starts on a new or reset command pool. Input
+        // bytes fit in the reserved slot and are written before submission.
+        unsafe {
+            d.begin_command_buffer(cmd, &Default::default())?;
+            if let Some((storage, offset)) = input {
+                d.cmd_copy_buffer(
+                    cmd,
+                    self.upload.raw(),
+                    storage,
+                    &[vk::BufferCopy::default()
+                        .dst_offset(offset)
+                        .size(self.upload.len as u64)],
+                );
+            }
             let access = Access::SHADER_READ | Access::SHADER_WRITE;
-            barrier(
+            self.barrier(
                 Stage::TRANSFER,
                 Stage::COMPUTE_SHADER,
                 Access::TRANSFER_WRITE,
                 access,
             );
+        }
+        Ok(())
+    }
+
+    fn finish(
+        &self,
+        outputs: impl Iterator<Item = (vk::DescriptorBufferInfo, usize)>,
+    ) -> Result<()> {
+        let (d, cmd) = (&self.raw, self.commands);
+        // SAFETY: These disjoint staging copies fit the mapped buffer.
+        unsafe {
+            self.barrier(
+                Stage::COMPUTE_SHADER | Stage::TRANSFER,
+                Stage::TRANSFER,
+                Access::SHADER_WRITE | Access::TRANSFER_WRITE,
+                Access::TRANSFER_READ,
+            );
+            let mut offset = 0;
+            for (range, n) in outputs {
+                if n == 0 {
+                    continue;
+                }
+                d.cmd_copy_buffer(
+                    cmd,
+                    range.buffer,
+                    self.readback.0.raw(),
+                    &[vk::BufferCopy::default()
+                        .src_offset(range.offset)
+                        .dst_offset(offset)
+                        .size(n as u64)],
+                );
+                offset += n as u64;
+            }
+            self.barrier(
+                Stage::TRANSFER,
+                Stage::HOST,
+                Access::TRANSFER_WRITE,
+                Access::HOST_READ,
+            );
+            d.end_command_buffer(cmd)?;
+        }
+        Ok(())
+    }
+
+    fn record(
+        &mut self,
+        p: &Plan,
+        commands: &[Command<'_>],
+        layout: &Layout,
+        dispatch: &indirect::Dispatches,
+        bindings_per_step: u32,
+        groups: bool,
+    ) -> Result<()> {
+        let d = &self.raw;
+        let ranges = &layout.ranges;
+        let barriers = &layout.barriers;
+        let mut readers = Stage::COMPUTE_SHADER;
+        if !dispatch.widths.is_empty() {
+            readers |= Stage::DRAW_INDIRECT;
+        }
+        let storage = ranges[p.input].buffer;
+        let cmd = self.commands;
+        let access = Access::SHADER_READ | Access::SHADER_WRITE;
+        self.begin(Some((storage, ranges[p.input].offset)))?;
+        // SAFETY: All resources are owned and all grids are checked below.
+        unsafe {
             let mut cache = HashMap::new();
             let mut dispatches = Vec::with_capacity(commands.len());
             for step in commands {
@@ -716,7 +874,7 @@ impl Replay {
             // aim for four shaders per worker, with room for 16 in parallel.
             let workers = sources.len().div_ceil(4).max(16);
             let compile = |(handle, source): (&mut _, Option<_>)| -> Result<()> {
-                *handle = Self::pipeline(d, layout, source.unwrap())?;
+                *handle = Self::pipeline(d, layout, &Self::spirv(source.unwrap())?, c"main")?;
                 Ok(())
             };
             if workers >= rayon::current_num_threads() {
@@ -740,31 +898,15 @@ impl Replay {
             }
             for ((step, (id, grid)), &wait) in commands.iter().zip(dispatches).zip(barriers) {
                 let pipeline = self.pipelines[id];
-                let group = d.allocate_descriptor_sets(
-                    &vk::DescriptorSetAllocateInfo::default()
-                        .descriptor_pool(self.descriptors)
-                        .set_layouts(&layouts),
-                )?[0];
-                for (i, &id) in step.src.iter().chain([&step.dst]).enumerate() {
-                    let bind = vk::WriteDescriptorSet::default()
-                        .dst_set(group)
-                        .dst_binding(i as u32)
-                        .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                        .buffer_info(std::slice::from_ref(&ranges[id]));
-                    d.update_descriptor_sets(&[bind], &[]);
-                }
+                let group = self.descriptors(
+                    None,
+                    step.src.iter().chain([&step.dst]).map(|&id| ranges[id]),
+                )?;
                 if wait {
-                    barrier(readers, Stage::COMPUTE_SHADER, Access::SHADER_WRITE, access);
+                    self.barrier(readers, Stage::COMPUTE_SHADER, Access::SHADER_WRITE, access);
                 }
                 d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, pipeline);
-                d.cmd_bind_descriptor_sets(
-                    cmd,
-                    vk::PipelineBindPoint::COMPUTE,
-                    self.pipeline_layout,
-                    0,
-                    &[group],
-                    &[],
-                );
+                self.bind(group);
                 if let Some(offset) = dispatch.offset(step, ranges) {
                     // The map's aligned range includes all three words.
                     // It stays live until the last compact projection.
@@ -774,7 +916,7 @@ impl Replay {
                     if !dispatch.widths.is_empty() && matches!(step.kernel, Kernel::RowIndex { .. })
                     {
                         // Publish the dispatch table once for all its readers.
-                        barrier(
+                        self.barrier(
                             Stage::COMPUTE_SHADER,
                             Stage::DRAW_INDIRECT,
                             Access::SHADER_WRITE,
@@ -783,32 +925,12 @@ impl Replay {
                     }
                 }
             }
-            barrier(
-                Stage::COMPUTE_SHADER | Stage::TRANSFER,
-                Stage::TRANSFER,
-                Access::SHADER_WRITE | Access::TRANSFER_WRITE,
-                Access::TRANSFER_READ,
-            );
-            let mut offset = 0;
-            for (&id, &n) in p.outputs.iter().zip(&self.sizes) {
-                d.cmd_copy_buffer(
-                    cmd,
-                    ranges[id].buffer,
-                    self.readback.0.raw(),
-                    &[vk::BufferCopy::default()
-                        .src_offset(ranges[id].offset)
-                        .dst_offset(offset)
-                        .size(n as u64)],
-                );
-                offset += n as u64;
-            }
-            barrier(
-                Stage::TRANSFER,
-                Stage::HOST,
-                Access::TRANSFER_WRITE,
-                Access::HOST_READ,
-            );
-            d.end_command_buffer(cmd)?;
+            self.finish(
+                p.outputs
+                    .iter()
+                    .zip(&self.sizes)
+                    .map(|(&id, &n)| (ranges[id], n)),
+            )?;
         }
         Ok(())
     }
@@ -820,15 +942,15 @@ impl Replay {
 struct Runner(Option<Box<Replay>>);
 
 impl Runner {
-    fn submit(&mut self, input: &[f32]) -> Result<&Replay> {
+    fn submit(&mut self, input: &[f32], feeds: &[(usize, &[f32])]) -> Result<&Replay> {
         let graph = self
             .0
             .as_mut()
             .context("Vulkan submission status unknown")?;
-        graph
-            .upload
-            .bytes()
-            .copy_from_slice(bytemuck::cast_slice(input));
+        let dst = graph.upload.bytes();
+        super::upload(input, feeds, |offset, src| {
+            dst[offset..offset + src.len()].copy_from_slice(src);
+        });
         // SAFETY: exclusive queue access. Host-coherent writes precede
         // submission. The host reads only after the recorded host barrier
         // and fence. A failed wait must also drain the queue before reuse.
@@ -859,10 +981,21 @@ impl Executable for Runner {
         true
     }
     fn run_borrowed<'a>(&'a mut self, input: &[f32], _: &'a mut [Tensor]) -> Result<&'a [Tensor]> {
-        Ok(&self.submit(input)?.views)
+        Ok(&self.submit(input, &[])?.views)
+    }
+    fn borrows_feeds(&self) -> bool {
+        true
+    }
+    fn run_feeds<'a>(
+        &'a mut self,
+        input: &[f32],
+        feeds: &[(usize, &[f32])],
+        _: &'a mut [Tensor],
+    ) -> Result<&'a [Tensor]> {
+        Ok(&self.submit(input, feeds)?.views)
     }
     fn run(&mut self, input: &[f32], outputs: &mut [Tensor]) -> Result<()> {
-        let graph = self.submit(input)?;
+        let graph = self.submit(input, &[])?;
         ensure!(
             graph.views.len() == outputs.len(),
             "incorrect number of output buffers"
@@ -1118,14 +1251,13 @@ fn empty_constant_output() -> Plan {
 }
 
 #[test]
-fn empty_graph_output_declines_replay() {
+fn empty_graph_output_does_not_bind_zero_bytes() {
     let p = empty_constant_output();
     let commands = [Command::new(&p.steps[0])];
-    assert!(
-        Layout::plan(&p, &commands, &w::Limits::default())
-            .unwrap()
-            .is_none()
-    );
+    let plan = Layout::plan(&p, &commands, &w::Limits::default())
+        .unwrap()
+        .unwrap();
+    assert_eq!(plan.ranges[2].range, 0);
 }
 
 #[test]
@@ -1145,6 +1277,15 @@ fn mixed_empty_and_live_results_on_wgpu() {
     let mut exec = super::Wgpu.compile_imported(ImportedPlan(plan)).unwrap();
     exec.run(&[-2., 3.], &mut outputs).unwrap();
     assert_eq!(outputs[0].as_slice(), [0., 3.]);
+    assert!(outputs[1].as_slice().is_empty());
+
+    // An entirely empty result needs no dispatch and uses portable readback.
+    let mut plan = empty_constant_output();
+    plan.steps.clear();
+    plan.outputs.remove(0);
+    plan.output_shapes.remove(0);
+    let mut exec = super::Wgpu.compile_imported(ImportedPlan(plan)).unwrap();
+    exec.run(&[-2., 3.], &mut outputs[1..]).unwrap();
     assert!(outputs[1].as_slice().is_empty());
 }
 

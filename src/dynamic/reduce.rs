@@ -2,6 +2,48 @@
 use super::*;
 use rayon::prelude::*;
 
+pub(super) fn standardize(
+    v: &Value,
+    (dim, epsilon): (i64, f32),
+    scratch: &mut Scratch,
+) -> Result<Value> {
+    let d = axis(dim, v.shape.len())?;
+    let width = v.shape[d];
+    ensure!(width != 0, "mean of empty axis");
+    let inner = size(&v.shape[d + 1..])?;
+    let slab = (width * inner).max(1);
+    let data = v.floats()?;
+    let mut out = scratch.buffer(data.len());
+    out.par_chunks_exact_mut(slab)
+        .zip(data.par_chunks_exact(slab))
+        .with_min_len((4096 / slab).max(1))
+        .for_each(|(dst, x)| {
+            if inner == 1 {
+                let mean = x.iter().sum::<f32>() / width as f32;
+                let variance =
+                    x.iter().map(|&v| (v - mean) * (v - mean)).sum::<f32>() / width as f32;
+                let scale = (variance + epsilon).sqrt();
+                for (to, &a) in dst.iter_mut().zip(x) {
+                    *to = (a - mean) / scale;
+                }
+                return;
+            }
+            for j in 0..inner {
+                let mean = x[j..].iter().step_by(inner).sum::<f32>() / width as f32;
+                let mut sum = 0.;
+                for (to, &a) in dst[j..].iter_mut().zip(&x[j..]).step_by(inner) {
+                    *to = a - mean;
+                    sum += *to * *to;
+                }
+                let scale = (sum / width as f32 + epsilon).sqrt();
+                for a in dst[j..].iter_mut().step_by(inner) {
+                    *a /= scale;
+                }
+            }
+        });
+    Ok(scratch.value(v.shape.clone(), out))
+}
+
 pub(super) fn eval(node: &Node, x: &[&Value], scratch: &mut Scratch) -> Result<Value> {
     let v = x.first().context("missing reduction input")?;
     let rank = v.shape.len();
