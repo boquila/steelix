@@ -2817,17 +2817,22 @@ fn import_releases_only_replaced_private_layouts() {
 }
 
 #[test]
-fn import_preserves_weights_captured_by_a_branch() {
-    let mut branch = node("If", &["condition"], &["saved"]);
+fn import_preserves_weights_and_intermediates_captured_by_a_branch() {
+    let mut branch = node("If", &["condition"], &["saved", "before"]);
     for name in ["then_branch", "else_branch"] {
         branch.attrs.push(Attr {
             name: name.into(),
             g: Some(Graph {
-                nodes: vec![node("Identity", &["w"], &["result"])],
-                outputs: vec![Value {
-                    name: "result".into(),
-                    ..Default::default()
-                }],
+                nodes: vec![
+                    node("Identity", &["w"], &["result"]),
+                    node("Identity", &["z"], &["raw"]),
+                ],
+                outputs: ["result", "raw"]
+                    .map(|name| Value {
+                        name: name.into(),
+                        ty: None,
+                    })
+                    .into(),
                 ..Default::default()
             }),
             ..Default::default()
@@ -2836,7 +2841,9 @@ fn import_preserves_weights_captured_by_a_branch() {
     let wire = model(
         &[1, 2, 1, 1],
         vec![
-            node("Conv", &["x", "w"], &["y"]),
+            node("Conv", &["x", "w"], &["z"]),
+            node("Sigmoid", &["z"], &["s"]),
+            node("Mul", &["z", "s"], &["y"]),
             node("Equal", &["flag", "flag"], &["condition"]),
             branch,
         ],
@@ -2844,11 +2851,14 @@ fn import_preserves_weights_captured_by_a_branch() {
             floats("w", &[2, 2, 1, 1], &[1., 2., 3., 4.]),
             floats("flag", &[], &[1.]),
         ],
-        &["y", "saved"],
+        &["y", "saved", "before"],
     );
     let (p, _, _) = crate::import::load_batch(&wire[..], None, None).unwrap();
     assert_eq!(
         p.slots[p.outputs[1]].initial.as_deref().unwrap(),
         [1., 2., 3., 4.]
     );
+    let mut session = Session::from_memory(&wire).unwrap();
+    let result = session.infer(&[1., 1.]).unwrap();
+    assert_eq!(result["before"].as_slice(), [3., 7.]);
 }

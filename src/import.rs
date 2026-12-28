@@ -641,8 +641,7 @@ pub(crate) fn load_from(
         if skip.contains(&n.output[0]) {
             continue;
         }
-        // Avoid even a logical slot for the full resized tensor. Graph
-        // outputs count as uses, but subgraph captures are implicit.
+        // Avoid even a logical slot for the full resized tensor.
         let fused = if n.op == "Resize"
             && !has_subgraphs
             && n.string("mode", b"nearest") == b"linear"
@@ -1298,7 +1297,13 @@ impl Builder {
                 }
                 let (s, [m, k, cols]) = matrix_shape(x.shape, &y.shape)?;
                 let d = self.alloc(s, false)?;
-                self.emit(&d, vec![x.id, y.id], Op::MatMul { m, k, n: cols });
+                if k == 0 {
+                    // The sum over an empty axis is zero, even with a nonempty output.
+                    let slot = &mut self.plan.slots[d.id];
+                    slot.initial = Some(vec![0.; slot.size]);
+                } else {
+                    self.emit(&d, vec![x.id, y.id], Op::MatMul { m, k, n: cols });
+                }
                 if gemm && n.input.len() > 2 && !n.input[2].is_empty() {
                     let bias = self.get(n.arg(2)?)?;
                     ensure!(

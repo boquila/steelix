@@ -85,6 +85,28 @@ fn empty_feeds_need_a_concrete_shape_and_take_no_space() -> crate::Result<()> {
     Ok(())
 }
 
+#[test]
+fn matmul_over_an_empty_axis_leaves_only_the_bias() -> crate::Result<()> {
+    let bytes = graph(
+        &[("a", 1, &[2, -1]), ("b", 1, &[-1, 16]), ("bias", 1, &[16])],
+        vec![
+            node("MatMul", &["a", "b"], &["product"]),
+            node("Add", &["product", "bias"], &["out"]),
+        ],
+    );
+    let mut session = Session::builder()
+        .with_input_shapes([("a", [2, 0]), ("b", [0, 16])])
+        .commit_from_memory(&bytes)?;
+    let result = session.run(inputs![
+        TensorRef::from_slice([2, 0], &[])?,
+        TensorRef::from_slice([0, 16], &[])?,
+        TensorRef::from_slice([16], &[3.; 16])?
+    ])?;
+    assert_eq!(result[0].shape(), [2, 16]);
+    assert_eq!(result[0].as_slice(), [3.; 32]);
+    Ok(())
+}
+
 fn conditional_outputs(backend: impl Backend + 'static) -> crate::Result<()> {
     let output = |name: &str| Value {
         name: name.into(),
