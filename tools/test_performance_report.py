@@ -58,11 +58,12 @@ class ReportTests(unittest.TestCase):
     def test_final_windows_audit_requires_both_apis_and_real_webgpu_compute(self):
         import webgpu_trace
         from performance_gate import validate_series
+        from performance_report import collect
 
-        suite = {"models": [{"host": {"platform": "Windows-11"}}]}
+        suite = {"models": [{"model": name, "host": {"platform": "Windows-11"}} for name in MODELS]}
         validate_series(suite)
         with self.assertRaisesRegex(ValueError, "windows-control"):
-            validate_series(suite, final=True)
+            collect(suite, pinned=True)
 
         row = dict(cpu_ops={}, cpu_fallback_allowed=False)
         for count in (0, -1, True, 1.5):
@@ -1094,6 +1095,7 @@ class ReportTests(unittest.TestCase):
                     if metric == "accuracy" and model["model"] == "embeddinggemma-300m":
                         labels = ["last_hidden_state", "sentence_embedding"]
                     for label in labels:
+                        start = len(values)
                         for device, batch, pair in groups:
                             for rt, row in pair.items():
                                 if metric == "arena" and rt == "steelix":
@@ -1131,6 +1133,10 @@ class ReportTests(unittest.TestCase):
                                     )
                                 else:
                                     values.append(row["alloc"].get(field))
+                        if metric == "accuracy":
+                            current = values[start:]
+                            scale = max(filter(None, current), default=1)
+                            values[start:] = [v / scale if v is not None else None for v in current]
                 if len(chart.axes) < len(fields) and all(v == 0 for v in values):
                     label = {
                         "outside": "values outside tolerance",
@@ -1147,7 +1153,8 @@ class ReportTests(unittest.TestCase):
                         )
                     )
                     continue
-                ax = next(axes)
+                combined = field == "rust_deallocations_per_call" and chart.axes[0].get_title(loc="left") == "Allocations = frees"
+                ax = chart.axes[0] if combined else next(axes)
                 self.assertEqual(
                     [bar.get_width() for bar in ax.patches],
                     [v for v in values if v is not None],
@@ -1202,16 +1209,42 @@ class ReportTests(unittest.TestCase):
                     for metric in ("rust_allocations_per_call", "rust_reallocations_per_call", "asan_requests_per_call"):
                         self.assertEqual(float(row[metric]), 0, (row["model"], row["backend"], row["batch"], metric))
 
+    def check_plots(self, report, out, prefix):
+        expected = {
+            f"{prefix}-{metric}.png"
+            for metric in (
+                "overview",
+                "load-times",
+                "latency",
+                "batching",
+                "by-metric",
+                "memory",
+                "allocations",
+                "heap",
+                "arena",
+                "accuracy",
+            )
+        }
+        pattern = f"{prefix}-*.png" if out == DOCS else "*.png"
+        self.assertEqual({p.name for p in (out / "assets").glob(pattern)}, expected)
+        for name in expected:
+            self.assertEqual(report.count(f"](assets/{name})"), 1)
+            self.assertTrue((DOCS / "assets" / name).is_file())
+        for metric in ("overview", "load-times", "latency", "batching"):
+            self.assertIn(
+                f"assets/{prefix}-{metric}.png", report.split("<details>")[0]
+            )
+
     def test_published_other_report(self):
         import gzip
         import other
         from performance_report import collect
 
-        if not any(DOCS.glob("other.*")):
-            self.skipTest("Other study not yet published")
         raw = json.loads(gzip.decompress((DOCS / "other.json.gz").read_bytes()))
-        _, results = collect(raw, other=True, pinned=True)
-        self.assertEqual((DOCS / "other.md").read_text(encoding="utf-8"), other.document(results))
+        models, results = collect(raw, other=True, pinned=True)
+        report = (DOCS / "other.md").read_text(encoding="utf-8")
+        self.assertEqual(report, other.document(results, models))
+        self.check_plots(report, DOCS, "other")
         self.check_csv(DOCS / "other.csv", (t for data, _ in results
                                            for group in (data, data.get("windows_webgpu", {}))
                                            for t in group.get("trials", [])))
@@ -1229,29 +1262,7 @@ class ReportTests(unittest.TestCase):
             self.assertEqual(json.loads((out / f"{STEM}.json").read_bytes()), self.raw)
             self.check_csv(out / f"{STEM}.csv", self.trials)
             report = (out / f"{STEM}.md").read_text(encoding="utf-8")
-            expected = {
-                f"performance-{metric}.png"
-                for metric in (
-                    "overview",
-                    "load-times",
-                    "latency",
-                    "batching",
-                    "by-metric",
-                    "memory",
-                    "allocations",
-                    "heap",
-                    "arena",
-                    "accuracy",
-                )
-            }
-            self.assertEqual({p.name for p in (out / "assets").glob("*.png")}, expected)
-            for name in expected:
-                self.assertEqual(report.count(f"](assets/{name})"), 1)
-                self.assertTrue((DOCS / "assets" / name).is_file())
-            for metric in ("overview", "load-times", "latency", "batching"):
-                self.assertIn(
-                    f"assets/performance-{metric}.png", report.split("<details>")[0]
-                )
+            self.check_plots(report, out, "performance")
             self.assertIn("[BoquilaHub](hub.md)", report)
             self.assertIn("python tools/study.py --suite", report)
             self.assertIn("onnx/model.onnx_data", report)

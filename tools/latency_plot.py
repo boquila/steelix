@@ -14,6 +14,10 @@ def best_ort_rate(pair):
                 if k != "steelix" and "samples_per_second" in r), default=None)
 
 
+def milliseconds(value):
+    return format(value, ".3f" if value < 1 else ".2f")
+
+
 def bar_keys(api, baseline, windows):
     """Use one key per measured runtime and backend, even in a shared legend."""
     def label(name):
@@ -234,7 +238,7 @@ def paired(results, models, path, *, throughput, study=None, aggregate=False):
                         rate = row["samples_per_second"]
                         ax.barh(y, rate / scale, height=width, color=color)
                         if study:
-                            detail = f"{row['median_ms']:.2f}"
+                            detail = milliseconds(row["median_ms"])
                             largest = 1
                         else:
                             low, high = row["range"]
@@ -265,7 +269,7 @@ def paired(results, models, path, *, throughput, study=None, aggregate=False):
                         ):
                             ax.barh(y, (value - left) / scale, left=left / scale, height=width, color=fill)
                             left = value
-                        labels = [f"{value:.2f}" for value in values]
+                        labels = [milliseconds(value) for value in values]
                         largest = 1 if study else max(largest, *values)
                     for x, label, name in zip(columns, labels, headings, strict=True):
                         if label:

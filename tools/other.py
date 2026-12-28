@@ -271,15 +271,15 @@ def validate(data, first, *, pinned=False):
         raise ValueError(f"{name} missing or invalid optimizer control")
 
 
-def document(results):
+def document(results, models):
     import latency_plot
+    from performance_report import throughput_summary
 
     first = results[0][0]
     host = first["host"]
     api, baseline = latency_plot.gpu_backends(results)
     windows = latency_plot.has_windows(results)
     graphics = baseline + (" and WebGPU (D3D12)" if windows else "")
-    gpu_rule = " GPU gains use the faster ONNX Runtime median." if windows else ""
     checks = [(data["model"], check) for data, _ in results
               for group in (data, data.get("windows_webgpu", {}))
               for check in group.get("checks", [])]
@@ -301,12 +301,20 @@ def document(results):
     def labels(names):
         return ", ".join(MODELS[n]["label"] for n in dict.fromkeys(names))
 
-    changed = {}
+    decisions = {}
     for n, c in checks:
-        if any(o.get("changed_labels") for o in c.get("outputs", [])):
-            changed.setdefault(n, {})[provider(c)] = None
-    decisions = " ".join(f"{MODELS[n]['label']} decisions differed on {' and '.join(names)}."
-                         for n, names in changed.items()) or "All decisions matched."
+        for o in c.get("outputs", []):
+            if "changed_labels" in o:
+                counts = decisions.setdefault((n, provider(c)), [0, 0])
+                counts[0] += o["changed_labels"]
+                counts[1] += c["batch"]
+    changed = {}
+    for (n, backend), (misses, total) in decisions.items():
+        if misses:
+            changed.setdefault((n, misses, total), []).append(backend)
+    summary = " ".join(f"{misses}/{total} {MODELS[n]['label']} decisions differed on {' and '.join(names)}."
+                       for (n, misses, total), names in changed.items())
+    summary = summary + " All other decisions matched." if changed else "All decisions matched."
     placement = ("ONNX Runtime WebGPU ran some operations on CPU by default. "
                  if any(c.get("cpu_ops") for _, c in checks) else "")
 
@@ -321,13 +329,11 @@ def document(results):
         control = " With graph optimizations off, ONNX Runtime CPU " + (
             f"differed on {names}." if names else "matched all retested batches.")
     version = first["ort_build"].split("git-branch=")[-1].split(",")[0].removeprefix("rel-")
-    pairs = [p for _, groups in results for _, _, p in groups if latency_plot.best_ort_rate(p)]
-    wins = sum(p["steelix"]["samples_per_second"] > latency_plot.best_ort_rate(p) for p in pairs)
-    if any("error" in c for _, c in checks):
-        decisions += " Some WebGPU runs were unavailable."
     return f"""# Other ONNX models
 
-**Steelix led {wins}/{len(pairs)} throughput comparisons.**{gpu_rule} {decisions}
+{throughput_summary(results, models)}
+
+{summary}
 
 | Compared with ONNX Runtime {first["reference"]} CPU | [Outside tolerance](#accuracy) on at least one backend |
 | --- | --- |
