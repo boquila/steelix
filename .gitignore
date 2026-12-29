@@ -1,3 +1,4 @@
 /target
+/tools/benchmark/target/
 /.steelix-local/
 __pycache__/
