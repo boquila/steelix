@@ -90,6 +90,51 @@ def gpu_backends(results):
     return api, baseline
 
 
+def joined(items):
+    return " and ".join(filter(None, (", ".join(items[:-1]), items[-1])))
+
+
+def cpu_placement_notes(results, models):
+    """Describe profiled CPU operators separately from host transfers."""
+    def placements(source):
+        by_model = {}
+        for data, _ in results:
+            series = data if source is None else data.get(source, {})
+            for check in series.get("checks", []):
+                if check["runtime"] == "ort" and check["backend"] != "cpu" and "cpu_ops" in check:
+                    by_model.setdefault(data["model"], {})[check["batch"]] = bool(check["cpu_ops"])
+        return by_model
+
+    def describe(label, cases, suffix=""):
+        if not cases:
+            return []
+        count = sum(sum(batches.values()) for batches in cases.values())
+        total = sum(len(batches) for batches in cases.values())
+        if not count:
+            return [f"ONNX Runtime {label} ran no model operations on the CPU in these {total} tests."]
+        # Combine models only when exactly the same batch sizes used CPU operators.
+        groups = {}
+        for model, batches in cases.items():
+            active = tuple(sorted(b for b, used in batches.items() if used))
+            if active:
+                groups.setdefault(active, []).append(models[model][0].split()[0])
+        parts = []
+        for batches, names in groups.items():
+            size = "batch" if len(batches) == 1 else "batches"
+            parts.append(f"{joined(names)} at {size} {joined(list(map(str, batches)))}")
+        return [f"ONNX Runtime {label} ran some operations on the CPU only for "
+                f"{joined(parts)} ({count}/{total}{suffix})."]
+
+    web, windows = placements(None), placements("windows_webgpu")
+    if web == windows:
+        lines = describe("WebGPU", web, " for each API")
+    elif windows:
+        lines = describe("WebGPU/Vulkan", web) + describe("WebGPU/D3D12", windows)
+    else:
+        lines = describe("WebGPU", web)
+    return lines + describe("CUDA", placements("ort_cuda"))
+
+
 def paired(results, models, path, *, throughput, study=None, aggregate=False):
     from matplotlib import pyplot as plt
     from matplotlib.patches import Patch
@@ -151,12 +196,16 @@ def paired(results, models, path, *, throughput, study=None, aggregate=False):
             if device == "GPU" and pair.get("ort_cuda", {}).get("outputs_valid") is False
             and "samples_per_second" in pair["ort_cuda"]
         }
+    notes = cpu_placement_notes(results, models) if ort_cuda else []
     if marked:
-        top += .28
-    height = top + 1.02 + row_height * (rows + len(breaks))
+        which = f"all {rows} cases" if len(marked) == rows and rows > 1 else "the marked cases"
+        notes.insert(0, f"* ONNX Runtime CUDA differed from ONNX Runtime CPU beyond the allowed error in {which}. "
+                        "Gains include their timings.")
+    bottom = 1 + .30 * len(notes)
+    height = top + bottom + .02 + row_height * (rows + len(breaks))
     fig, axes = plt.subplots(1, 2, figsize=(14.8, height))
     fig.subplots_adjust(
-        left=0.22, right=0.783, top=1 - top / height, bottom=1 / height, wspace=1.6
+        left=0.22, right=0.783, top=1 - top / height, bottom=bottom / height, wspace=1.6
     )
     fig.text(0.012, 1 - 0.5 / height, title, size=19, weight="bold", color=INK)
     if not throughput:
@@ -166,10 +215,6 @@ def paired(results, models, path, *, throughput, study=None, aggregate=False):
             frameon=False, ncol=2, fontsize=11, handlelength=1.4,
         )
     fig.text(0.012, 1 - 0.95 / height, subtitle, color=MUTED, size=11)
-    if marked:
-        fig.text(0.012, 1 - 1.23 / height,
-                 "* ONNX Runtime CUDA used default settings. Marked runs exceeded the CPU reference tolerance. "
-                 "Gains include their timings.", color=COLORS["ort_cuda"], size=10.5)
     for ax, device in zip(axes, ("CPU", "GPU"), strict=True):
         ax.set_axisbelow(True)
         ax.spines[:].set_visible(False)
@@ -184,7 +229,7 @@ def paired(results, models, path, *, throughput, study=None, aggregate=False):
         for x, name in zip(columns, headings, strict=True):
             ax.text(
                 x,
-                1 + .28 / (height - top - 1),
+                1 + .28 / (height - top - bottom),
                 name,
                 transform=ax.transAxes,
                 ha="right",
@@ -329,11 +374,9 @@ def paired(results, models, path, *, throughput, study=None, aggregate=False):
     webgpu_cpu = any(c.get("cpu_ops") for data, _ in results
                      for series in (data, data.get("windows_webgpu", {})) for c in series.get("checks", []))
     if ort_cuda:
-        cpu_work = ["WebGPU"] if webgpu_cpu else []
-        if any(c.get("cpu_ops") for data, _ in results for c in data.get("ort_cuda", {}).get("checks", [])):
-            cpu_work.append("CUDA")
-        if cpu_work:
-            note += f"   ·   ONNX Runtime also used CPU in {' and '.join(cpu_work)} runs."
+        note += "   ·   ONNX Runtime CUDA ran separately with default settings."
+        for index, line in enumerate(notes):
+            fig.text(0.012, (.15 + (len(notes) - index) * .30) / height, line, color=MUTED, size=10.5)
     elif windows and webgpu_cpu:
         note += "   ·   WebGPU ran some operations on CPU."
     elif study and not windows:

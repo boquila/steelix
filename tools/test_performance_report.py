@@ -1181,12 +1181,33 @@ class ReportTests(unittest.TestCase):
         self.assertEqual([t.get_text() for t in gpu.texts if "%" in t.get_text()], ["-40.0%", "-25.0%"])
         self.assertEqual([t.get_text() for t in cpu.texts if "%" in t.get_text()], ["+100.0%"])
         self.assertEqual([t.get_text() for t in gpu.texts if t.get_text().endswith("*")], ["200.0*"])
-        self.assertTrue(any("Gains include their timings." in t.get_text() for t in gpu.figure.texts))
+        marker, = [t for t in gpu.figure.texts if t.get_text().startswith("*")]
+        hardware = gpu.figure.texts[-1]
+        self.assertIn("Gains include their timings.", marker.get_text())
+        self.assertEqual(marker.get_color(), hardware.get_color())
+        self.assertLess(hardware.get_position()[1], marker.get_position()[1])
+        self.assertLess(marker.get_position()[1], gpu.get_position().y0)
         groups[1][2]["ort_cuda"]["outputs_valid"] = True
         with patch.object(Figure, "savefig", autospec=True) as save:
             paired([(model, groups)], MODELS, None, throughput=True)
         fig = save.call_args.args[0]
         self.assertFalse(any("*" in t.get_text() for t in [*fig.texts, *fig.axes[1].texts]))
+
+    def test_cpu_placement_notes_keep_api_and_batch_exceptions(self):
+        from latency_plot import cpu_placement_notes
+
+        def check(batch, used):
+            return dict(runtime="ort", backend="wgpu", batch=batch, cpu_ops={"Shape": 1} if used else {})
+
+        data = dict(model="perch-v2", checks=[check(1, False), check(4, True)],
+                    windows_webgpu=dict(checks=[check(1, False), check(4, False)]))
+        notes = cpu_placement_notes([(data, [])], MODELS)
+        self.assertIn("WebGPU/Vulkan", notes[0])
+        self.assertIn("Perch at batch 4 (1/2)", notes[0])
+        self.assertIn("WebGPU/D3D12 ran no model operations on the CPU", notes[1])
+        data["windows_webgpu"]["checks"][1] = check(4, True)
+        combined, = cpu_placement_notes([(data, [])], MODELS)
+        self.assertIn("Perch at batch 4 (1/2 for each API)", combined)
 
     def test_overview_bars_match_trials(self):
         from matplotlib.figure import Figure
@@ -1212,6 +1233,17 @@ class ReportTests(unittest.TestCase):
                 labels.insert(3, "Steelix CUDA")
             if not startup and "ort_cuda" in results[0][0]:
                 labels.append("ONNX Runtime CUDA")
+                hardware = fig.texts[-1]
+                notes = [t for t in fig.texts if "operations on the CPU" in t.get_text()]
+                self.assertEqual(len(notes), 2)
+                for note in notes:
+                    self.assertLess(note.get_position()[1], axes[0].get_position().y0)
+                    self.assertEqual(note.get_color(), hardware.get_color())
+                    self.assertIn("batches 1, 4 and 8", note.get_text())
+                self.assertIn("WebGPU", notes[0].get_text())
+                self.assertIn("DINOv3 and EmbeddingGemma", notes[0].get_text())
+                self.assertIn("CUDA", notes[1].get_text())
+                self.assertIn("DINOv3, Perch and EmbeddingGemma", notes[1].get_text())
             self.assertEqual([p.get_label() for p in entries], labels)
             self.assertEqual(len({p.get_facecolor() for p in entries}), len(labels))
             fields = (
