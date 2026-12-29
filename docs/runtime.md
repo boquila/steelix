@@ -165,7 +165,7 @@ These limits apply to fixed-shape graphs. See also [data-dependent shapes](#data
 | ReduceL2, ReduceMax, ReduceMean, ReduceSum, ArgMax | Consecutive axes. ArgMax chooses the first maximum. |
 | Gather, GatherElements, TopK | Exact FP32 indices up to 2²⁴. GatherElements requires matching non-indexed dimensions. TopK selects largest values on the last axis. |
 | Concat, Split, Slice, Reshape, Flatten, Transpose, Squeeze, Unsqueeze, Expand, Tile, DepthToSpace | Static sizes, axes and slice bounds |
-| Pad, Resize | Zero or reflect padding in dimension order, no axes input. Integer asymmetric nearest-floor upsampling or bilinear interpolation with half-pixel or aligned-corner coordinates. Sizes or scales must yield whole dimensions. |
+| Pad, Resize | Zero or reflect padding in dimension order, no axes input. Nearest-neighbor upsampling by integer factors or bilinear interpolation with half-pixel or aligned-corner coordinates. Sizes or scales must yield whole dimensions. |
 | GridSample | 2D bilinear, zero padding, either corner alignment |
 | DFT, STFT | One-sided real forward transforms, power-of-two lengths 2–1024. STFT requires a matching window. |
 | Shape, Size, Range, Constant, ConstantOfShape, Identity | Known inputs resolve at load. Constants support [weight types](#model-support). |
