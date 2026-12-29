@@ -21,10 +21,17 @@ class StudyStorage(unittest.TestCase):
             for name in names:
                 # The next build can replace the original executable in place.
                 self.assertFalse((copied / name).samefile(release / name))
+            # A caller can use the installed Vulkan library after the original build directory is gone.
+            from unittest.mock import patch
+            with patch("shutil.copy2", side_effect=AssertionError("replaced an unchanged runner")):
+                self.assertEqual(quick.study.vulkan_runners(
+                    release, copied / dawn.name, (release / name for name in names)
+                ), copied)
 
     def test_builds_and_data_have_separate_roots(self):
         root = quick.study.ROOT
-        for build in quick.BUILD_CACHE, quick.suite.BUILD_CACHE, quick.hub.BIN:
+        self.assertNotEqual(quick.suite.BUILD_CACHE, quick.suite.WEBGPU_BUILD_CACHE)
+        for build in quick.BUILD_CACHE, quick.suite.BUILD_CACHE, quick.suite.WEBGPU_BUILD_CACHE, quick.hub.BIN:
             with self.subTest(build=build):
                 self.assertTrue(build.is_relative_to(root / "target"))
         for path in (

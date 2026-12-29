@@ -11,7 +11,7 @@ from pathlib import Path
 
 import numpy as np
 import webgpu_trace
-from benchmark_io import checked_outputs, runner_env, valid_timing
+from benchmark_io import checked_outputs, runner_env, save_study, valid_timing
 from study import (
     BACKENDS,
     BATCHES,
@@ -492,9 +492,7 @@ def run(args, backend, batch, runtimes, photos=None):
                     case["error"] = str(exc)
             if pending and rt == "ort":
                 if "error" not in case or case["error"] == webgpu_trace.UNSUPPORTED:
-                    from benchmark_ort_cuda import save
-
-                    save(case, dest[rt])
+                    save_study(case, dest[rt])
                     pending.unlink(missing_ok=True)
             else:
                 dest[rt].write_text(json.dumps(case))

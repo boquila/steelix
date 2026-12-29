@@ -113,9 +113,15 @@ def vulkan_runners(release, dawn, executables):
 
     dest = release.parent / "vulkan"
     dest.mkdir(exist_ok=True)
+
+    def stage_runner(source, target):
+        if target.is_file() and (target.samefile(source) or digest(target) == digest(source)):
+            return
+        shutil.copy2(source, target)
+
     for path in executables:
-        shutil.copy2(path, dest / path.name)
-    shutil.copy2(dawn, dest / "webgpu_dawn.dll")
+        stage_runner(path, dest / path.name)
+    stage_runner(dawn, dest / "webgpu_dawn.dll")
     return dest
 
 

@@ -5,6 +5,7 @@ import json
 import os
 import shutil
 from collections import Counter
+from copy import deepcopy
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -12,7 +13,7 @@ import benchmark_performance as native
 import numpy as np
 import webgpu_trace
 from benchmark_io import checked_outputs, read_outputs
-from study import DATA, DIRECTORY, MANIFEST, PROFILE_MODELS, THREADS, digest, host_identity
+from study import DATA, DIRECTORY, MANIFEST, PROFILE_MODELS, THREADS, digest, hardware_name, host_identity
 
 CLOUDS = DATA / "clouds"
 SCHEMA = "steelix-point-clouds-v1"
@@ -77,23 +78,50 @@ def compare(folder, reference):
     return checks
 
 
-def executables(args):
+def verified_runners(cache, probe):
+    """Only reuse a complete set of ONNX Runtime executables from one known build."""
+    import point_cloud_report as report
+
+    suffix = ".exe" if os.name == "nt" else ""
+    modes = ["timing"] if probe else ["timing", "allocations"]
+    if not probe and os.name == "nt":
+        modes.append("heap")
+    for folder in dict.fromkeys((cache, native.BUILD_CACHE)):
+        paths = {("ort", m): folder / "release" / f"ort-{m}{suffix}" for m in modes}
+        if not all(path.is_file() for path in paths.values()):
+            continue
+        hashes = {f"ort-{m}": digest(path) for (_, m), path in paths.items()}
+        for path in (report.DATA, native.ROOT / "docs/performance-comparison.json", CLOUDS / "measurements.json"):
+            if path.is_file() and any(hashes.items() <= m["binaries"].items() for m in native.read_study(path)["models"]):
+                return paths
+    return {}
+
+
+def executables(args, *, stage_webgpu=True):
     os.environ["WGPU_BACKEND"] = "vulkan"
-    stock = native.build(args.build_dir, timing_only=args.probe)
+    cache = args.build_dir
+    if cache.resolve() == native.BUILD_CACHE.resolve():
+        cache = native.WEBGPU_BUILD_CACHE
+    verified = verified_runners(cache, args.probe)
+    stock = native.build(cache, timing_only=args.probe, steelix_only=bool(verified))
+    stock.update({key: exe for key, exe in verified.items() if ("steelix", key[1]) in stock})
     binaries = stock.copy()
-    host = host_identity(args.build_dir / "release")
+    host = host_identity(stock["ort", "timing"].parent)
     host["rust"] = native.command("rustc", "-V")
     if args.dawn_vulkan:
-        # A shared Cargo target may contain many unrelated development builds.
+        host.update(ort_webgpu="Vulkan", libraries={"webgpu_dawn.dll": digest(args.dawn_vulkan)})
+    if args.dawn_vulkan and stage_webgpu:
+        # Only new models need a live WebGPU runner next to the Vulkan library.
         lib = CLOUDS / "vulkan"
         lib.mkdir(exist_ok=True)
-        shutil.copy2(args.dawn_vulkan, lib / "webgpu_dawn.dll")
+        installed = shutil.copy2(args.dawn_vulkan, lib / "webgpu_dawn.dll")
+        if digest(installed) != host["libraries"]["webgpu_dawn.dll"]:
+            raise ValueError("The staged Vulkan Dawn library changed")
         for key, exe in stock.items():
-            if key[0] in native.RUNTIMES:
+            if key[0] == "ort":
                 binaries[key] = shutil.copy2(exe, lib / exe.name)
                 if digest(exe) != digest(binaries[key]):
                     raise ValueError("Different binaries for the two graphics APIs")
-        host.update(ort_webgpu="Vulkan", libraries=host_identity(lib)["libraries"])
     hashes = {f"{rt}-{mode}": digest(path) for (rt, mode), path in binaries.items()}
     return binaries, stock if args.windows_control else None, host, hashes
 
@@ -106,6 +134,8 @@ def validate_device(data, runtime, backend, info, version):
     if backend == "wgpu":
         if runtime == "steelix" and "Vulkan" not in info["device"]:
             raise ValueError("Expected Steelix WGPU Vulkan")
+        if "ort_webgpu_control" in data and hardware_name(info["device"]) != data["ort_webgpu_control"]["gpu"]:
+            raise ValueError("Steelix selected a different GPU from the archived WebGPU comparison")
         if data["host"].setdefault(runtime + "_gpu", info["device"]) != info["device"]:
             raise ValueError("Selected GPU changed between passes")
 
@@ -177,7 +207,7 @@ def measure(data, args, binaries, windows):
         for index, (mode, count) in enumerate(passes):
             verify = mode == "check"
             routes = native.routes(data, binaries, windows, backend, max(0, index - 1))
-            if verify:
+            if verify and backend == "cpu":
                 routes.sort(key=lambda route: route[0] != "ort")
             for runtime, runners, api, dest in routes:
                 if (runtime, api) in failed:
@@ -189,6 +219,20 @@ def measure(data, args, binaries, windows):
                     row.update(
                         model=name, mode=mode, trial=index if mode == "timing" else 1
                     )
+                records = dest["checks" if verify else "trials"]
+                if api:
+                    old = next((r for r in records if row.items() <= r.items()), None)
+                    if old is not None:
+                        if "error" in old:
+                            failed.add((runtime, api))
+                        continue
+                    if "ort_webgpu_control" in data:
+                        recorded = data["ort_webgpu_control"]["binaries"]
+                        current = ort_binaries(data)
+                        if any(recorded[k] != current[k] for k in recorded.keys() & current.keys()):
+                            raise ValueError(f"{name} needs the original ONNX Runtime executables to resume")
+                        recorded.update(current)
+                        row.update(revision=data["revision"], created_utc=data["created_utc"])
                 print(
                     name,
                     backend,
@@ -207,7 +251,9 @@ def measure(data, args, binaries, windows):
                     print(exc, flush=True)
                     row["error"] = str(exc)
                     failed.add((runtime, api))
-                dest["checks" if verify else "trials"].append(row)
+                records.append(row)
+                if api:
+                    checkpoint_webgpu(data)
 
 
 def complete(data):
@@ -240,7 +286,125 @@ def complete(data):
     return True
 
 
+def ort_binaries(data):
+    return {k: v for k, v in data["binaries"].items() if k.startswith("ort-") or k == "msvc-asan"}
+
+
+def webgpu_record(data):
+    """Keep the original WebGPU checks, including explicit unsupported results."""
+    record = dict(data)
+    for key in ("checks", "trials"):
+        record[key] = [row for row in data[key] if (row["runtime"], row["backend"]) == ("ort", "wgpu")]
+    return record
+
+
+def webgpu_history(out, names):
+    import point_cloud_report as report
+
+    if not report.DATA.is_file():
+        raise FileNotFoundError(f"Restore {report.DATA} before scheduling new WebGPU measurements")
+    history = {name: [] for name in names}
+    paths = [report.DATA, out, CLOUDS / "measurements.json", CLOUDS / "probe.json"]
+    paths.extend(CLOUDS / name / "webgpu.json" for name in names)
+    for path in dict.fromkeys(paths):
+        if not path.is_file():
+            continue
+        raw = json.loads(path.read_bytes())
+        models = raw["models"]
+        if raw["schema"] != SCHEMA or len({m["model"] for m in models}) != len(models):
+            raise ValueError(f"Invalid point cloud history in {path}")
+        for model in models:
+            if model["model"] in history and "wgpu" in model["methodology"]["backends"]:
+                history[model["model"]].append(webgpu_record(model))
+    return history
+
+
+def restore_webgpu(data, candidates):
+    """A changed Steelix build does not invalidate a measured WebGPU route."""
+    import point_cloud_report as report
+    from iteration_cache import ENVIRONMENT, HOST_FIELDS
+
+    name, host, method = data["model"], data["host"], data["methodology"]
+    dll = "webgpu_dawn.dll"
+    outputs = report.check_inputs(data, PROFILE_MODELS[name])
+    for api in ("vulkan", "d3d12") if method["windows_control"] else ("vulkan",):
+        windows = api == "d3d12"
+        target = data["windows_webgpu"] if windows else data
+        available = [(old, old.get("windows_webgpu") if windows else old) for old in candidates]
+        available = [(old, route) for old, route in available if route and route["checks"]]
+        if windows and not available:
+            continue
+        # A completed study takes priority over a probe or interrupted local run.
+        available.sort(key=lambda item: method["repeats"] + 2 if "error" in item[1]["checks"][0]
+                       else len(item[1]["trials"]), reverse=True)
+        for old, saved in available:
+            prior = old["host"]
+            if (old["model"] != name or old["inputs"] != data["inputs"]
+                    or any(host[k] != prior[k] for k in HOST_FIELDS)
+                    or any(k in os.environ for k in ENVIRONMENT["wgpu"])
+                    or prior.get("ort_webgpu") != "Vulkan" or host.get("ort_webgpu") != "Vulkan"
+                    or prior["libraries"][dll] != host["libraries"][dll]
+                    or any(method[k] != old["methodology"][k] for k in ("batch_sizes", "precision", "threads", "warmup"))):
+                continue
+            if windows and (saved.get("api") != "D3D12" or any(
+                saved["libraries"].get(k) != target["libraries"].get(k) for k in (dll, "dxcompiler.dll")
+            )):
+                continue
+            break
+        else:
+            raise ValueError(f"{name} has no compatible {api} control. Check inputs, host, libraries and settings.")
+        check, = saved["checks"]
+        trials = saved["trials"]
+        if (any(r.get("webgpu_api") != api or (r["runtime"], r["backend"]) != ("ort", "wgpu")
+                for r in [check, *trials]) or any("error" in r for r in trials)
+                or "error" in check and check["error"] != webgpu_trace.UNSUPPORTED):
+            raise ValueError(f"Invalid {api} control for {name}")
+        report.check_outputs(check, outputs)
+        report.measurements(old, "windows" if windows else "ort", check, trials, [], partial=True)
+        if trials and not method["probe"] and any(
+            method[k] != old["methodology"][k] for k in ("repeats", "runs", "samples")
+        ):
+            raise ValueError(f"Changed WebGPU measurement settings for {name}")
+        control = old.get("ort_webgpu_control") or {
+            "created_utc": old["created_utc"], "revision": old["revision"],
+            "gpu": hardware_name(prior["steelix_gpu"]),
+            "binaries": ort_binaries(old),
+        }
+        data.setdefault("ort_webgpu_control", deepcopy(control))
+        if data.setdefault("ort_build", old["ort_build"]) != old["ort_build"]:
+            raise ValueError("Archived WebGPU builds differ")
+        if "ort_gpu" in prior:
+            host["ort_gpu"] = prior["ort_gpu"]
+        target["checks"].append(deepcopy(check))
+        if not method["probe"]:
+            target["trials"].extend(deepcopy(trials))
+    print(name, "reusing ONNX Runtime WebGPU from", data["ort_webgpu_control"]["created_utc"], flush=True)
+
+
+def checkpoint_webgpu(data):
+    """Keep accepted WebGPU passes even when the next invocation selects fewer routes."""
+    path = CLOUDS / data["model"] / "webgpu.json"
+    record = webgpu_record(data)
+    if path.exists():
+        old, = native.read_study(path)["models"]
+        if "windows_webgpu" in old:
+            record.setdefault("windows_webgpu", old["windows_webgpu"])
+        if record["methodology"]["probe"] and not old["methodology"]["probe"]:
+            record["methodology"] = old["methodology"]
+            record["trials"] = old["trials"]
+    save(path, [record])
+
+
+def save(path, records):
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps({"schema": SCHEMA, "models": list(records)}, allow_nan=False) + "\n")
+    tmp.replace(path)
+
+
 def main(argv=None):
+    import point_cloud_report as report
+    from iteration_cache import ENVIRONMENT
+
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument(
         "--source", type=Path, default=DIRECTORY / "models", help="ONNX graphs and samples"
@@ -263,12 +427,16 @@ def main(argv=None):
     p.add_argument(
         "--samples", type=int, default=5, help="Calls per memory or allocation pass"
     )
-    p.add_argument("--build-dir", type=Path, default=native.BUILD_CACHE)
+    p.add_argument("--build-dir", type=Path, default=native.WEBGPU_BUILD_CACHE)
     p.add_argument("--output", type=Path)
     p.add_argument(
         "--resume", action="store_true", help="Reuse complete paired models in --output"
     )
     args = p.parse_args(argv)
+    if args.output and args.output.resolve() == report.DATA.resolve():
+        p.error("Choose a local output to keep the published WebGPU controls intact")
+    if not (args.prepare or args.cpu_only) and any(k in os.environ for k in ENVIRONMENT["wgpu"]):
+        p.error("Unset graphics adapter overrides before comparing WebGPU controls")
     if min(args.runs, args.warmup, args.trials, args.samples) < 1:
         p.error("Counts must be positive")
     if not (args.prepare or args.cpu_only or args.dawn_vulkan):
@@ -284,7 +452,12 @@ def main(argv=None):
         return
     out = args.output or CLOUDS / ("probe.json" if args.probe else "measurements.json")
     out.parent.mkdir(parents=True, exist_ok=True)
-    binaries, windows, host, hashes = executables(args)
+    history = {} if args.cpu_only else webgpu_history(out, inputs)
+    needs_vulkan = any(not records or any(
+        not args.probe and old["checks"] and "error" not in old["checks"][0] and len(old["trials"]) < args.trials + 2
+        for old in records
+    ) for records in history.values())
+    binaries, windows, host, hashes = executables(args, stage_webgpu=needs_vulkan)
     protocol = {
         "repeats": args.trials,
         "runs": args.runs,
@@ -302,7 +475,7 @@ def main(argv=None):
         revision = None
     common = {"binaries": hashes, "methodology": protocol, "revision": revision}
     if windows:
-        libraries = host_identity(args.build_dir / "release")["libraries"]
+        libraries = host_identity(windows["ort", "timing"].parent)["libraries"]
         if libraries.get("webgpu_dawn.dll") == host["libraries"].get("webgpu_dawn.dll"):
             raise ValueError(
                 "The Vulkan and D3D12 paths must use different Dawn libraries"
@@ -319,6 +492,8 @@ def main(argv=None):
                 or windows
                 and item["windows_webgpu"]["libraries"] != libraries
             ):
+                if not args.cpu_only:
+                    continue
                 raise ValueError(
                     "Benchmark build, machine or protocol changed. Use a fresh --output."
                 )
@@ -344,16 +519,11 @@ def main(argv=None):
                 "checks": [],
                 "trials": [],
             }
+        if history.get(name):
+            restore_webgpu(data, history[name])
         measure(data, args, binaries, windows)
         saved[name] = data
-        tmp = out.with_suffix(".tmp")
-        tmp.write_text(
-            json.dumps(
-                {"schema": SCHEMA, "models": list(saved.values())}, allow_nan=False
-            )
-            + "\n"
-        )
-        tmp.replace(out)
+        save(out, saved.values())
     print(out)
 
 

@@ -57,7 +57,7 @@ def check_outputs(check, expected):
     return "matched"
 
 
-def measurements(data, route, check, trials, rows):
+def measurements(data, route, check, trials, rows, *, partial=False):
     """Keep failed device runs visible and avoid reducing partial timing sets."""
     host, method = data["host"], data["methodology"]
     backend, runtime = check["backend"], check["runtime"]
@@ -84,7 +84,8 @@ def measurements(data, route, check, trials, rows):
             raise ValueError("An input must be a single cloud")
     scheduled = [("timing", i + 1) for i in range(method["repeats"])]
     scheduled.extend([("memory", 1), ("allocations", 1)])
-    if "error" not in check and Counter((t["mode"], t["trial"]) for t in runs) != Counter(scheduled):
+    seen = Counter((t["mode"], t["trial"]) for t in runs)
+    if "error" not in check and (not seen <= Counter(scheduled) or not partial and len(runs) != len(scheduled)):
         raise ValueError(f"Incomplete or duplicate trials for {key}")
     label = report.backend_name(runtime, backend, device.removesuffix(" + CPU"))
     if webgpu_trace.unavailable(check) or any(
@@ -109,13 +110,15 @@ def measurements(data, route, check, trials, rows):
             continue
         row = report.trial_row(trial)
         row["backend"] = label
+        if "revision" in trial:
+            row.update(revision=trial["revision"], created_utc=trial["created_utc"])
         if row["calls"] != method["runs" if mode == "timing" else "samples"]:
             raise ValueError(f"Unexpected call count for {key}")
         if "asan_requests_per_call" in row:
             heap = trial["allocation_counters"]["heap"]
-            if heap["runtime_sha256"] != data["binaries"]["msvc-asan"] or data["binaries"][
-                runtime + "-heap"
-            ] in {data["binaries"][runtime + "-allocations"], data["binaries"][runtime + "-timing"]}:
+            binaries = (data.get("ort_webgpu_control", data) if api else data)["binaries"]
+            if (heap["runtime_sha256"] != binaries["msvc-asan"] or binaries[runtime + "-heap"]
+                    in {binaries[runtime + "-allocations"], binaries[runtime + "-timing"]}):
                 raise ValueError("Unverified Windows heap collector")
         passed.setdefault(mode, []).append(row)
         rows.append(row)
@@ -146,6 +149,7 @@ def collect(raw, models=PROFILE_MODELS):
     ):
         raise ValueError("Expected one result per standalone point cloud model")
     first = records[0]
+    reused = any("ort_webgpu_control" in model for model in records)
     method = first["methodology"]
     if first["host"].get("platform", "").startswith("Windows") and not method.get("windows_control"):
         raise ValueError("Publishing Windows results requires --windows-control for Direct3D 12")
@@ -220,6 +224,7 @@ def collect(raw, models=PROFILE_MODELS):
                 if device != backend:
                     continue
                 trials = (data["windows_webgpu"] if route == "windows" else data)["trials"]
+                start = len(rows)
                 item = measurements(data, route, check, trials, rows)
                 status = item.setdefault("status", check_outputs(check, outputs))
                 for out in check["outputs"] if status != "missing" else [{}]:
@@ -236,6 +241,13 @@ def collect(raw, models=PROFILE_MODELS):
                             **out,
                         )
                     )
+                if reused:
+                    source = data.get("ort_webgpu_control", data) if check.get("webgpu_api") else data
+                    for row in rows[start:]:
+                        if row["measurement"] == "check" and "revision" in check:
+                            source = check
+                        row.setdefault("revision", source["revision"])
+                        row.setdefault("created_utc", source["created_utc"])
                 pair[route] = item
             groups.append((report.DEVICES[backend], 1, pair))
         results.append((data, groups))
@@ -404,6 +416,13 @@ def summary(results):
     first = results[0][0]
     method = first["methodology"]
     build = (first["revision"] or first["binaries"]["steelix-timing"])[:12]
+    reused = [m["ort_webgpu_control"] for m, _ in results if "ort_webgpu_control" in m]
+    origin = ""
+    if reused:
+        sources = sorted({f'{c["created_utc"][:10]} (`{(c["revision"] or c["binaries"]["ort-timing"])[:12]}`)'
+                          for c in reused})
+        origin = (f"\n\nONNX Runtime WebGPU checks or measurements for {len(reused)} of {len(results)} models "
+                  f"come from earlier runs on {', '.join(sources)}.")
     heap = (
         "![Windows heap counts](assets/hub-profiles-heap.png)"
         if any("asan_requests_per_call" in row["alloc"]
@@ -417,7 +436,7 @@ def summary(results):
     )
     return f"""## Startup and latency
 
-![Throughput, load, first and warm times](assets/hub-profiles-speed.png)
+![Throughput, load, first and warm times](assets/hub-profiles-speed.png){origin}
 
 <details>
 <summary>Earlier comparison · both runtimes used GPU and CPU</summary>
@@ -449,7 +468,7 @@ Separate {method["samples"]}-call passes. Rust and Windows heap counts overlap. 
 
 [Trials](hub-profiles.json) · [Measurements](hub-profiles.csv) · [Losses, ties and gaps](hub-profiles-audit.csv)
 
-Steelix `{build}` · {method["repeats"]} trials × {method["runs"]} calls after {method["warmup"]} warm-ups, rotating order.
+Steelix `{build}` · {method["repeats"]} trials × {method["runs"]} calls after {method["warmup"]} warm-ups{"" if reused else ", rotating order"}.
 
 </details>"""
 
