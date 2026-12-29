@@ -417,3 +417,163 @@ class RunTests(unittest.TestCase):
         self.calls.clear()
         self.assertEqual(self.pair(), ["sample"])
         self.assertEqual(self.calls, [])
+
+
+class HubControlTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.archive = json.loads(bench.PUBLISHED.read_bytes())
+
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.cache = self.root / "runs"
+        self.args = Namespace(models=Mock(), runs=5, warmup=2,
+                              only=None, resume=False, dawn_vulkan=Path("dawn"))
+        self.args.models.resolve.return_value = self.root / "models"
+        self.item = self.archive["Alita"]
+        self.builds = self.item["binaries"].copy()
+        self.host = self.item["host"].copy()
+        self.enterContext(patch.multiple(bench, DIRECTORY=self.root, CACHE=self.cache))
+        self.enterContext(patch.object(bench, "host_identity", return_value=self.host))
+        self.enterContext(patch.object(bench, "digest", lambda exe: self.builds[exe.name.split("-")[0]]))
+        self.enterContext(patch.object(bench, "verify_assets"))
+        self.enterContext(patch.object(bench, "reference", return_value=[]))
+        self.enterContext(patch.object(bench, "compare", return_value=[{"outside": 0}]))
+        self.enterContext(patch("builtins.print"))
+        self.calls = []
+
+        def measure(case, *_):
+            self.calls.append(case["runtime"])
+            if case["runtime"] == "ort":
+                case["error"] = bench.webgpu_trace.UNSUPPORTED
+            else:
+                case.setdefault("trials", []).append({"latency_ns": [10]})
+
+        self.enterContext(patch.object(bench, "measure", measure))
+
+    def run_gpu(self, name="Alita", photos=False, runtimes=bench.RUNTIMES, **changes):
+        item = self.archive.get(name, self.item)
+        batch = 4 if photos else 2
+        sha = (item["photo_checks"]["ort"]["wgpu"]["input_sha256"] if photos
+               else item["input_sha256"][str(batch)])
+        inputs = dict(model=name, shape=[batch, *item["shape"][1:]], ops=item["ops"],
+                      sha256=item["sha256"], native=item["native"], input_sha256=sha)
+        self.args.only = [name]
+        self.args.models.glob.return_value = [Path(f"{name}.onnx")]
+        with patch.object(bench, "prepare", return_value=inputs | changes):
+            return bench.run(self.args, "wgpu", batch, runtimes,
+                             self.root / "assets" if photos else None)
+
+    def test_standalone_vulkan_uses_official_archive_and_local_new_controls(self):
+        self.assertEqual(self.run_gpu(runtimes=("ort",)), [])
+        self.assertEqual(self.calls, [])
+        with self.assertRaisesRegex(ValueError, "input"):
+            self.run_gpu(runtimes=("ort",), input_sha256="0" * 64)
+        self.assertEqual(self.run_gpu("new"), [])
+        self.assertEqual(self.run_gpu("new", runtimes=("ort",)), [])
+        self.assertEqual(self.calls.count("ort"), 1)
+
+    def test_missing_archive_only_blocks_official_controls_without_local_results(self):
+        with patch.object(bench, "PUBLISHED", self.root / "missing.json"):
+            for runtimes in (bench.RUNTIMES, ("ort",)):
+                with self.assertRaisesRegex(FileNotFoundError, "Restore"):
+                    self.run_gpu(runtimes=runtimes)
+            self.assertEqual(self.calls, [])
+            self.assertEqual(self.run_gpu(runtimes=("steelix",)), [])
+            self.args.models.resolve.return_value = self.root / "custom-graphs"
+            self.assertEqual(self.run_gpu(runtimes=("ort",)), [])
+            self.assertEqual(self.calls, ["steelix", "ort"])
+
+    def test_published_control_survives_steelix_changes_and_missing_local_results(self):
+        self.assertEqual(self.run_gpu(), [])
+        path = self.cache / "ort-wgpu-2/Alita.json"
+        original = path.read_bytes()
+        row = json.loads(original)
+        self.assertEqual(row["binary_sha256"], self.item["binaries"]["ort"])
+        self.assertEqual(row["ort_build"], self.item["ort_build"])
+        for key, value in self.item["ort-wgpu-2"].items():
+            self.assertEqual(row[key], value)
+        self.builds["steelix"] = "0" * 64
+        self.args.resume = True
+        self.assertEqual(self.run_gpu(), [])
+        self.assertEqual(self.run_gpu(), [])
+        self.assertEqual(self.calls, ["steelix"] * (2 * bench.REPEATS))
+        self.assertEqual(path.read_bytes(), original)
+
+    def test_new_model_only_attempts_unsupported_control_once(self):
+        self.assertEqual(self.run_gpu("new"), [])
+        self.assertEqual(self.run_gpu("new"), [])
+        self.assertEqual(self.calls.count("ort"), 1)
+        self.assertEqual(self.calls.count("steelix"), 2 * bench.REPEATS)
+
+    def test_interrupted_new_control_resumes_accepted_trials(self):
+        row = self.item["ort-wgpu-2"]
+        path = self.cache / "ort-wgpu-2/new.json"
+        pending = path.with_suffix(".pending.json.gz")
+        attempts = []
+
+        def measure(case, *_):
+            trial = len(case.get("trials", []))
+            attempts.append(trial)
+            if len(attempts) == 3:
+                raise RuntimeError("interrupted")
+            case.update(device=row["device"], execution_batch=row["execution_batch"],
+                        ort_build=self.item["ort_build"])
+            case.setdefault("trials", []).append(row["trials"][trial])
+
+        with (patch.object(bench, "measure", measure), patch.object(bench, "compare", return_value=row["outputs"])):
+            self.assertEqual(self.run_gpu("new", runtimes=("ort",)), ["new"])
+            self.assertFalse(path.exists())
+            original = pending.read_bytes()
+            with patch.dict(self.host, cpu="Different"), self.assertRaisesRegex(ValueError, "incompatible"):
+                self.run_gpu("new", runtimes=("ort",))
+            with patch.dict(self.builds, ort="0" * 64), self.assertRaisesRegex(ValueError, "incompatible"):
+                self.run_gpu("new", runtimes=("ort",))
+            self.assertEqual(pending.read_bytes(), original)
+            self.assertEqual(self.run_gpu("new", runtimes=("ort",)), [])
+            self.assertEqual(self.run_gpu("new", runtimes=("ort",)), [])
+        self.assertEqual(attempts, [0, 1, 2, 2, 3, 4])
+        self.assertEqual(json.loads(path.read_bytes())["trials"], row["trials"])
+        self.assertFalse(pending.exists())
+
+    def test_local_only_control_requires_all_trials(self):
+        self.run_gpu()
+        path = self.cache / "ort-wgpu-2/Alita.json"
+        self.calls.clear()
+        with patch.object(bench, "PUBLISHED", self.root / "missing.json"):
+            self.assertEqual(self.run_gpu(), [])
+            row = json.loads(path.read_bytes())
+            row["trials"].pop()
+            path.write_text(json.dumps(row))
+            with self.assertRaisesRegex(ValueError, "incomplete"):
+                self.run_gpu()
+            self.assertEqual(json.loads(path.read_bytes()), row)
+        self.assertEqual(self.calls, ["steelix"] * bench.REPEATS)
+
+    def test_conflicts_never_replace_a_control_or_start_measurement(self):
+        self.run_gpu()
+        path = self.cache / "ort-wgpu-2/Alita.json"
+        original = path.read_bytes()
+        self.calls.clear()
+        with self.assertRaisesRegex(ValueError, "input"):
+            self.run_gpu(input_sha256="0" * 64)
+        with patch.dict(self.builds, ort="0" * 64), self.assertRaisesRegex(ValueError, "binary"):
+            self.run_gpu()
+        with patch.dict(self.host, cpu="Different"), self.assertRaisesRegex(ValueError, "host"):
+            self.run_gpu()
+        self.assertEqual(path.read_bytes(), original)
+        row = json.loads(original)
+        row["trials"].pop()
+        path.write_text(json.dumps(row))
+        with self.assertRaisesRegex(ValueError, "conflict"):
+            self.run_gpu()
+        self.assertEqual(json.loads(path.read_bytes()), row)
+        self.assertEqual(self.calls, [])
+
+    def test_published_photo_checks_keep_raw_differences_without_inventing_trials(self):
+        name = next(n for n, item in self.archive.items() if "photo_checks" in item)
+        self.assertEqual(self.run_gpu(name, photos=True), [name])
+        row = json.loads((self.cache / f"ort-wgpu-4-photos/{name}.json").read_bytes())
+        self.assertEqual(row["outputs"], self.archive[name]["photo_checks"]["ort"]["wgpu"]["outputs"])
+        self.assertNotIn("trials", row)
+        self.assertEqual(self.calls, ["steelix"])
