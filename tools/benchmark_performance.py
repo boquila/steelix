@@ -26,6 +26,7 @@ from study import (
     SUITE,
     THREADS,
     digest as file_digest,
+    hardware_name,
     host_identity,
     ort_build,
     verify_assets,
@@ -514,6 +515,26 @@ def routes(data, binaries, windows, backend, trial=0):
     return paths[start:] + paths[:start]
 
 
+def suite_routes(data, binaries, windows, cuda, group, trial=None, batch_index=0):
+    """Interleave CUDA without changing the order of the other graphics paths."""
+    paths = [(group, *p) for p in routes(data, binaries, windows, group, trial or 0)]
+    if cuda and group == "wgpu":
+        # Check WGPU first to identify the adapter. Vary CUDA's position
+        # across both trials and batches, including both ends of a round.
+        index = len(paths) if trial is None else (trial + batch_index) % (len(paths) + 1)
+        paths.insert(index, ("cuda", "steelix", cuda, None, data["cuda"]))
+    return paths
+
+
+def verify_device(host, runtime, backend, device):
+    if backend == "cpu":
+        return
+    expected = (hardware_name(host["steelix_gpu"]) + " (CUDA)" if backend == "cuda"
+                else host.setdefault(runtime + "_gpu", device))
+    if device != expected:
+        raise ValueError(f"Selected GPU changed during the comparison: expected {expected}, got {device}")
+
+
 def measure(model, args, binaries, windows=None, cuda=None):
     import numpy as np
     import PIL
@@ -593,24 +614,18 @@ def measure(model, args, binaries, windows=None, cuda=None):
         data["windows_webgpu"] = dict(libraries=libraries, api="D3D12", checks=[], trials=[])
     # CUDA is a separate Steelix build. Keep the paired graphics path
     # rotation and both ONNX Runtime executables identical to an ordinary run.
-    backends = ("cpu", "wgpu")
     if cuda:
         data["cuda"] = dict(precision="FP32, including three-part inputs for exact BF16 weights on SM80+", checks=[], trials=[], binaries={
             f"{k}-{m}": file_digest(p) for (k, m), p in cuda.items()
         })
-        backends += ("cuda",)
-
-    def paths(backend, trial=0):
-        if backend == "cuda":
-            return [("steelix", cuda, None, data["cuda"])]
-        return routes(data, binaries, windows, backend, trial)
 
     unsupported = set()
     for batch in batches:
         options = check_options(model, batch, cache, sources[str(batch)], names)
         control = False
-        for backend in backends:
-            for runtime, runners, graphics, result in paths(backend):
+        for group in ("cpu", "wgpu"):
+            paths = suite_routes(data, binaries, windows, cuda, group)
+            for backend, runtime, runners, graphics, result in paths:
                 check_row = dict(batch=batch, backend=backend, runtime=runtime)
                 if graphics:
                     check_row["webgpu_api"] = graphics
@@ -629,12 +644,7 @@ def measure(model, args, binaries, windows=None, cuda=None):
                     and data.setdefault("ort_build", version) != version
                 ):
                     raise ValueError("ORT build changed during the comparison")
-                if (
-                    backend == "wgpu"
-                    and data["host"].setdefault(runtime + "_gpu", info["device"])
-                    != info["device"]
-                ):
-                    raise ValueError("Selected GPU changed during the comparison")
+                verify_device(data["host"], runtime, backend, info["device"])
                 checks = check(batch, expected, names, **options)
                 if spec and other.differs(checks):
                     control = True
@@ -666,14 +676,15 @@ def measure(model, args, binaries, windows=None, cuda=None):
     if args.probe:
         return data
     del expected
-    for batch in batches:
-        for backend in backends:
+    for batch_index, batch in enumerate(batches):
+        for group in ("cpu", "wgpu"):
             passes = [("timing", RUNS)] * TRIALS + [
                 ("memory", 40),
                 ("allocations", 100),
             ]
             for trial, (mode, runs) in enumerate(passes):
-                for runtime, runners, graphics, result in paths(backend, trial):
+                paths = suite_routes(data, binaries, windows, cuda, group, trial, batch_index)
+                for backend, runtime, runners, graphics, result in paths:
                     if (batch, backend, runtime, graphics) in unsupported:
                         continue
                     build_mode = "allocations" if mode == "allocations" else "timing"
@@ -682,11 +693,7 @@ def measure(model, args, binaries, windows=None, cuda=None):
                     )
                     if runtime == "ort" and data["ort_build"] != version:
                         raise ValueError("ORT build changed during the comparison")
-                    if (
-                        backend == "wgpu"
-                        and record["device"] != data["host"][runtime + "_gpu"]
-                    ):
-                        raise ValueError("Selected GPU changed during the comparison")
+                    verify_device(data["host"], runtime, backend, record["device"])
                     if mode == "allocations" and ("msvc", "asan") in binaries:
                         # Keep Rust and provider pool counts from the regular build.
                         # ASan uses a different heap and is run in its own process.

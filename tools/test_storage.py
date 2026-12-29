@@ -1,10 +1,22 @@
 """A Cargo clean must leave study inputs, reference answers and results intact."""
+import tempfile
 import unittest
+from pathlib import Path
 
 import quick
 
 
 class StudyStorage(unittest.TestCase):
+    def test_vulkan_does_not_duplicate_cuda_executables(self):
+        with tempfile.TemporaryDirectory() as folder:
+            release = Path(folder) / "release"
+            release.mkdir()
+            names = {"ort-timing.exe", "steelix-timing.exe", "webgpu_dawn.dll"}
+            for file in names | {"steelix-cuda-timing.exe"}:
+                (release / file).touch()
+            copied = quick.study.vulkan_runners(release, release / "webgpu_dawn.dll")
+            self.assertEqual({p.name for p in copied.iterdir()}, names)
+
     def test_builds_and_data_have_separate_roots(self):
         root = quick.study.ROOT
         for build in quick.BUILD_CACHE, quick.suite.BUILD_CACHE, quick.hub.BIN:

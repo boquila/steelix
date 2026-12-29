@@ -109,7 +109,7 @@ python tools/benchmark_performance.py --study other --dawn-vulkan .steelix-local
 
 ONNX Runtime WebGPU uses default operator placement. Profiling is untimed. Other rechecks differences on CPU with optimizations disabled.
 
-Add `--windows-control` to publish. The same ONNX Runtime executable also runs packaged Dawn on [Direct3D 12](https://github.com/microsoft/onnxruntime/blob/402979ac1bef89dcd55add41eaa7277c407599eb/onnxruntime/core/providers/webgpu/webgpu_context.h#L177-L189). All three GPU paths rotate. Gains use the faster ONNX Runtime median throughput per model and batch. The audit scores each API (`windows_webgpu`, `webgpu_api` in JSON).
+Add `--windows-control` to publish. The same ONNX Runtime executable also runs packaged Dawn on [Direct3D 12](https://github.com/microsoft/onnxruntime/blob/402979ac1bef89dcd55add41eaa7277c407599eb/onnxruntime/core/providers/webgpu/webgpu_context.h#L177-L189). Steelix WGPU and the two ONNX Runtime WebGPU paths rotate across trials. With `--cuda`, Steelix CUDA runs on the same GPU in a position that varies by trial and batch. Gains use the faster ONNX Runtime median throughput per model and batch. The audit scores each API (`windows_webgpu`, `webgpu_api` in JSON).
 
 ### Redraw without inference
 

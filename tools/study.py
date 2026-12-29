@@ -113,7 +113,8 @@ def vulkan_runners(release, dawn):
     dest.mkdir(exist_ok=True)
     for runtime in RUNTIMES:
         for path in release.glob(f"{runtime}-*.exe"):
-            shutil.copy2(path, dest / path.name)
+            if not path.name.startswith("steelix-cuda-"):
+                shutil.copy2(path, dest / path.name)
     shutil.copy2(dawn, dest / "webgpu_dawn.dll")
     return dest
 

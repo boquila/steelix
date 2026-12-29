@@ -56,6 +56,42 @@ class ReportTests(unittest.TestCase):
             self.assertEqual(second, first[::-1])
             self.assertTrue(all(x[1] is main for x in first))
 
+    def test_cuda_interleaves_with_graphics_without_changing_other_routes(self):
+        from benchmark_performance import BATCHES, TRIALS, routes, suite_routes
+
+        data = {"host": {"ort_webgpu": "Vulkan"}, "windows_webgpu": {}, "cuda": {}}
+        main, cuda = {"build": "ordinary"}, {"build": "cuda"}
+        extra = ("cuda", "steelix", cuda, None, data["cuda"])
+        for stock in (None, {"build": "packaged"}):
+            checks = suite_routes(data, main, stock, cuda, "wgpu")
+            self.assertEqual((checks[0][0], checks[-1]), ("wgpu", extra))
+            seen = set()
+            for b in range(len(BATCHES)):
+                positions = []
+                for trial in range(TRIALS):
+                    for group in ("cpu", "wgpu"):
+                        regular = [(group, *p) for p in routes(data, main, stock, group, trial)]
+                        self.assertEqual(suite_routes(data, main, stock, None, group, trial, b), regular)
+                        paths = suite_routes(data, main, stock, cuda, group, trial, b)
+                        if group == "wgpu":
+                            positions.append(paths.index(extra))
+                            paths.remove(extra)
+                        self.assertEqual(paths, regular)
+                self.assertEqual(len(set(positions)), TRIALS)
+                seen.update(positions)
+            self.assertEqual(seen, set(range(len(checks))))
+
+    def test_cuda_must_match_the_steelix_wgpu_adapter(self):
+        from benchmark_performance import verify_device
+
+        host = {}
+        verify_device(host, "steelix", "wgpu", "GPU (mobile) (Vulkan HAL)")
+        verify_device(host, "steelix", "cuda", "GPU (mobile) (CUDA)")
+        self.assertEqual(host, {"steelix_gpu": "GPU (mobile) (Vulkan HAL)"})
+        for backend, name in (("cuda", "CPU"), ("cuda", "GPU (CUDA)"), ("wgpu", "Other GPU (Vulkan)")):
+            with self.assertRaisesRegex(ValueError, "Selected GPU changed"):
+                verify_device(host, "steelix", backend, name)
+
     def test_final_windows_audit_requires_both_apis_and_real_webgpu_compute(self):
         import webgpu_trace
         from performance_gate import validate_series

@@ -31,6 +31,33 @@ def fixture():
 
 
 class CudaReport(unittest.TestCase):
+    def test_ratio_labels_match_the_bar_scale(self):
+        self.assertEqual(report.label("relative", .75), "0.75×")
+        self.assertEqual(report.label("relative", .998), "0.9980×")
+        self.assertEqual(report.label("relative", 1), "1.00×")
+        self.assertEqual(report.label("relative", 1.5), "1.50×")
+        self.assertEqual(report.label("relative", None), "—")
+        self.assertEqual(report.label(4, 2, ratios=True), "2.00×")
+
+    def test_token_exceptions_cover_every_cuda_batch_before_the_plot(self):
+        data = fixture()
+        text = next(m for m in data["models"] if m["model"] == report.GEMMA)
+        checks = text["cuda"]["checks"]
+        for check in checks:
+            check["outputs"][0]["outside_tolerance"] = check["batch"]
+        keys, rows = report.collect(data)
+        page = report.document(data, keys, rows)
+        intro = page.split("![", 1)[0]
+        self.assertIn("13 of 1,277,952", intro)
+        self.assertIn("55% padding", intro)
+        self.assertIn("as a group", intro)
+        self.assertIn("empty cache", page)
+        self.assertIn("5 ms", page)
+        self.assertIn("../tools/cuda_gate.py", page)
+        for check in checks:
+            check["outputs"][0]["outside_tolerance"] = 0
+        self.assertIn("All CUDA values passed", report.document(data, keys, rows))
+
     def test_best_webgpu_median_and_steelix_batch_scaling(self):
         data = fixture()
         original = deepcopy(data)
@@ -55,6 +82,31 @@ class CudaReport(unittest.TestCase):
         for _, _, scale in report.scaling([(m, b, cases[:3]) for m, b, cases in rows]):
             self.assertEqual(scale[0], {4: 4, 8: 8})
         self.assertEqual(data, original)
+
+    def test_graph_validation_matches_the_pinned_inputs(self):
+        data = fixture()
+        data["models"][0]["graph_validation"] = {"1": "unverified"}
+        with self.assertRaisesRegex(ValueError, "graph validation"):
+            report.collect(data)
+
+    def test_missing_memory_is_distinct_from_invalid_measurements(self):
+        model = fixture()["models"][0]
+        trials = model["cuda"]["trials"]
+        memory = next(t for t in trials if t["mode"] == "memory")
+        counts = next(t["allocation_counters"] for t in trials if t["mode"] == "allocations")
+        for row, fields in [
+            (memory, dict(memory={"peak_rss_bytes": -1})),
+            (memory, dict(memory={"peak_dedicated_vram_bytes": -1, "gpu_samples": 1})),
+            (memory, dict(memory={"peak_dedicated_vram_bytes": 1000, "gpu_samples": 0})),
+            (counts, dict(allocations=-1)),
+            (counts, dict(bytes_allocated=True)),
+        ]:
+            with self.subTest(fields=fields), patch.dict(row, fields), self.assertRaises(ValueError):
+                report.cuda_metrics(model)
+        memory["memory"] = {"peak_rss_bytes": 1024, "peak_dedicated_vram_bytes": None}
+        metrics = report.cuda_metrics(model)[memory["batch"]]
+        self.assertEqual(metrics["ram"], 1024 / 2**20)
+        self.assertIsNone(metrics["vram"])
 
     def test_rejects_mixed_paths_and_incomplete_passes(self):
         m = fixture()["models"][0]
