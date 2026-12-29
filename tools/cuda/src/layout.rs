@@ -1,7 +1,7 @@
 //! Broadcast and layout transforms. The host writes dimensions in reverse
 //! order, interleaved with the corresponding stride for each source.
 use crate::index;
-use cuda_device::kernel;
+use cuda_device::{SharedArray, kernel, thread, vector::U32x4};
 
 /// # Safety
 /// Launch one thread per output in 1D. A checked plan bounds all index
@@ -178,6 +178,33 @@ pub unsafe fn permute(x: *const f32, dst: *mut f32, layout: *const u32, len: u32
 }
 
 /// # Safety
+/// Launch one thread per four copied floats. Same bounds and disjointness
+/// as copy_rows. Both pointers are 16-byte aligned, and all six scalar
+/// parameters are multiples of four, measured in floats.
+#[kernel]
+pub unsafe fn copy_vectors(
+    x: *const f32,
+    dst: *mut f32,
+    count: u32,
+    width: u32,
+    from: u32,
+    to: u32,
+    src_pitch: u32,
+    dst_pitch: u32,
+) {
+    let i = index() * 4;
+    if i < count {
+        let row = i / width;
+        let col = i - row * width;
+        let source = from + row * src_pitch + col;
+        let target = to + row * dst_pitch + col;
+        unsafe {
+            *dst.add(target as usize).cast::<U32x4>() = *x.add(source as usize).cast::<U32x4>();
+        }
+    }
+}
+
+/// # Safety
 /// Launch one thread per copied element. All row segments are within their
 /// respective buffers. Output segments are disjoint from each other and x.
 #[kernel]
@@ -198,6 +225,71 @@ pub unsafe fn copy_rows(
         unsafe {
             *dst.add((to + row * dst_pitch + col) as usize) =
                 *x.add((from + row * src_pitch + col) as usize);
+        }
+    }
+}
+
+/// # Safety
+/// Launch batch * ceil(m/32) * ceil(n/32) blocks of 256 threads.
+/// Buffers are disjoint and each holds batch * m * n words in row-major
+/// order. Dimensions are positive with at most 2^28 words apiece.
+#[kernel]
+pub unsafe fn transpose_tiles(x: *const u32, out: *mut u32, m: u32, n: u32) {
+    // The extra column keeps adjacent rows in distinct shared memory banks.
+    static mut TILES: SharedArray<u32, 1056> = SharedArray::UNINIT;
+    let tile = unsafe { SharedArray::as_raw_mut_ptr(&raw mut TILES) };
+    let b = thread::blockIdx_x();
+    let tid = thread::threadIdx_x();
+    let col = tid % 32;
+    let row = tid / 32;
+    let across = n.div_ceil(32);
+    let down = m.div_ceil(32);
+    let x0 = b % across * 32;
+    let y0 = b / across % down * 32;
+    let start = b / across / down * m * n;
+    #[unroll]
+    for i in 0..4u32 {
+        let r = row + i * 8;
+        if x0 + col < n && y0 + r < m {
+            unsafe {
+                *tile.add((r * 33 + col) as usize) =
+                    *x.add((start + (y0 + r) * n + x0 + col) as usize);
+            }
+        }
+    }
+    thread::sync_threads();
+    #[unroll]
+    for i in 0..4u32 {
+        let r = row + i * 8;
+        if y0 + col < m && x0 + r < n {
+            unsafe {
+                *out.add((start + (x0 + r) * m + y0 + col) as usize) =
+                    *tile.add((col * 33 + r) as usize);
+            }
+        }
+    }
+}
+
+/// # Safety
+/// Treat each cell as v contiguous vectors of four words. Each matrix
+/// has m by n cells. Launch ceil(len/1024) blocks of 256. Inputs and
+/// output are 16-byte aligned, disjoint, and hold len = batch*m*n*v*4
+/// floats, positive and at most 2^28.
+#[kernel]
+pub unsafe fn transpose_vectors(
+    x: *const U32x4,
+    out: *mut U32x4,
+    m: u32,
+    n: u32,
+    v: u32,
+    len: u32,
+) {
+    let idx = thread::blockIdx_x() * 256 + thread::threadIdx_x();
+    if idx < len / 4 {
+        let cell = idx / v;
+        let addr = (cell / (m * n) * m * n + (cell % m) * n + (cell / m) % n) * v + idx % v;
+        unsafe {
+            *out.add(idx as usize) = *x.add(addr as usize);
         }
     }
 }

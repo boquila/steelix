@@ -16,6 +16,7 @@ mod opening;
 mod panel_tests;
 mod pinned;
 mod schedule;
+mod transpose;
 mod winograd;
 
 use crate::{
@@ -77,7 +78,7 @@ impl Cuda {
             let layouts = heads::fuse(&mut plan.0);
             (plan, layouts)
         };
-        let single = fuse::single_use(&plan.0);
+        let (one_input_use, single) = fuse::single_use(&plan.0);
         let mut plan = plan.finish()?;
         let (ops, words) = schedule::lower(&plan, &[])?;
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64", feature = "wgpu"))]
@@ -87,6 +88,9 @@ impl Cuda {
             ops
         };
         let mut launches = fuse::fuse(&single, ops);
+        if one_input_use && single.first() == Some(&true) {
+            fuse::planar_rgb(&mut plan, &mut launches);
+        }
         winograd::pack(&mut plan, &mut launches);
         let device = open()?;
         if device.ctx.compute_capability()? >= (8, 0) {

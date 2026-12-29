@@ -296,6 +296,8 @@ fn convolution_pipeline_crosses_batches_and_partial_tiles() -> Result<()> {
         ([3, 5, 9, 16], [3, 5, 5, 24], [1, 2], Activation::Silu),
         // The RGB kernel reads a shared pixel between adjacent four-pixel tiles.
         ([3, 5, 24, 3], [3, 3, 12, 12], [2, 2], Activation::Silu),
+        // The eight-channel path ends each image with a single valid row.
+        ([3, 73, 75, 12], [3, 73, 75, 8], [1, 1], Activation::Silu),
     ] {
         let c = Conv {
             input,
@@ -319,8 +321,9 @@ fn convolution_pipeline_crosses_batches_and_partial_tiles() -> Result<()> {
 #[test]
 #[ignore = "requires an NVIDIA CUDA device"]
 fn padded_taps_skip_nonfinite_weights() -> Result<()> {
-    // Exercise both the depthwise and the dense convolution pipeline.
-    for (batch, width, ic, oc, groups) in [(2, 9, 12, 12, 12), (3, 23, 32, 28, 1)] {
+    for (batch, width, ic, oc, groups) in
+        [(2, 9, 12, 12, 12), (3, 23, 32, 28, 1), (2, 8193, 4, 8, 1)]
+    {
         let c = Conv {
             input: [batch, 1, width, ic],
             output: [batch, 1, width, oc],

@@ -1,4 +1,4 @@
-//! Compare CUDA sequence and audio kernels with CPU execution on independent shapes.
+//! Exercise CUDA sequence, layout and audio kernels on independent shapes.
 #![cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
 
 use steelix::{
@@ -69,11 +69,50 @@ fn compare(op: Op, mut input: Vec<f32>, constants: Vec<Vec<f32>>, len: usize) ->
 
 #[test]
 #[ignore = "requires an NVIDIA CUDA device"]
+fn vector_copies_preserve_bits_and_neighboring_columns() -> Result<()> {
+    let (rows, src_pitch, dst_pitch) = (53, 32, 28);
+    let len = rows * dst_pitch;
+    let copy = |from, to, width| Op::Copy {
+        rows,
+        width,
+        from,
+        to,
+        src_pitch,
+        dst_pitch,
+    };
+    // Fill each border first. The middle copy crosses a block boundary.
+    let mut plan = single_step(copy(24, 0, 4), rows * src_pitch, vec![], len);
+    for op in [copy(28, 24, 4), copy(4, 4, 20)] {
+        plan.steps.push(Step {
+            op,
+            src: vec![0],
+            dst: 1,
+            len,
+        });
+    }
+    let mut cuda = Cuda.compile(&plan)?;
+    let mut input = data(rows * src_pitch, 7);
+    input[4] = -0.;
+    input[rows * src_pitch - 9] = f32::from_bits(0x7fc0_1234);
+    let mut out = [Tensor::from_array(([len], vec![0.; len]))?];
+    cuda.run(&input, &mut out)?;
+    let expected = input
+        .chunks_exact(src_pitch)
+        .flat_map(|x| x[24..28].iter().chain(&x[4..24]).chain(&x[28..]));
+    for (x, y) in out[0].as_slice().iter().zip(expected) {
+        assert_eq!(x.to_bits(), y.to_bits());
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires an NVIDIA CUDA device"]
 fn grouped_attention_rescales_across_tiles_and_handles_masked_rows() -> Result<()> {
     for (batch, tokens, heads, kv_heads, width) in [
         (2, 259, 4, 2, 13),
         (2, 11, 3, 1, 256),
         (2, 65, 4, 2, 256),
+        (2, 68, 8, 2, 256),
         (1, 128, 3, 1, 256),
         (1, 111, 8, 2, 256),
         (1, 7, 2, 2, 263),

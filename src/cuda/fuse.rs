@@ -3,9 +3,41 @@ use crate::backend::Plan;
 
 // Call only on the importer's logical plan, before finish() reuses slots.
 // uses() includes retained outputs. Public physical plans pass &[] to fuse.
-pub(super) fn single_use(plan: &Plan) -> Vec<bool> {
+pub(super) fn single_use(plan: &Plan) -> (bool, Vec<bool>) {
     let uses = plan.uses();
-    plan.steps.iter().map(|s| uses[s.dst] == 1).collect()
+    (
+        uses[plan.input] == 1,
+        plan.steps.iter().map(|s| uses[s.dst] == 1).collect(),
+    )
+}
+
+// Upload NCHW pixels into the slot that would have held the permuted RGB
+// data. The old input slot may already be the convolution's output. Only
+// discard the permutation when both logical values have a single consumer.
+pub(super) fn planar_rgb(plan: &mut Plan, ops: &mut Vec<Launch>) {
+    use crate::backend::Op;
+    let [first, second, ..] = &plan.steps[..] else {
+        return;
+    };
+    let (Op::Permute { shape, strides }, Op::Conv(c)) = (&first.op, &second.op) else {
+        return;
+    };
+    let [permute, conv, ..] = &mut ops[..] else {
+        return;
+    };
+    let [_, h, w, channels] = c.input;
+    if permute.entry == "permute"
+        && conv.entry == "conv_rgb"
+        && first.src == [plan.input]
+        && second.src[0] == first.dst
+        && shape.as_slice() == c.input
+        && channels == 3
+        && strides.as_slice() == [3 * h * w, w, 1, h * w]
+    {
+        plan.input = first.dst;
+        conv.params[3] = 1;
+        ops.remove(0);
+    }
 }
 
 // Run immediately after lowering, before any other schedule optimization.
@@ -130,6 +162,104 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires an NVIDIA CUDA device"]
+    fn planar_input_can_reuse_a_slot_unless_it_is_retained() -> Result<()> {
+        use crate::backend::{Activation, Conv};
+        let (b, h, w) = (2, 5, 24);
+        let input = [b, h, w, 3];
+        let output = [b, 3, 12, 4];
+        let src_len = input.iter().product();
+        let len = output.iter().product();
+        let mut weights = vec![0.; 27 * 4];
+        // Select a different channel at the center of each patch.
+        for j in 0..4 {
+            weights[(12 + j % 3) * 4 + j] = 1.;
+        }
+        let empty = |size| Slot {
+            size,
+            initial: None,
+        };
+        let constant = |v: Vec<f32>| Slot {
+            size: v.len(),
+            initial: Some(v),
+        };
+        let x: Vec<_> = (0..src_len).map(|i| i as f32).collect();
+        let original = Plan {
+            slots: vec![
+                empty(src_len),
+                empty(src_len),
+                constant(weights),
+                constant(vec![0.; 4]),
+                empty(len),
+            ],
+            input: 0,
+            input_shape: vec![b, 3, h, w],
+            outputs: vec![4],
+            output_shapes: vec![output.to_vec()],
+            steps: vec![
+                Step {
+                    op: Op::Permute {
+                        shape: input.to_vec(),
+                        strides: vec![3 * h * w, w, 1, h * w],
+                    },
+                    src: vec![0],
+                    dst: 1,
+                    len: src_len,
+                },
+                Step {
+                    op: Op::Conv(Conv {
+                        input,
+                        output,
+                        kernel: [3, 3],
+                        stride: [2, 2],
+                        pad: [1, 1],
+                        groups: 1,
+                        activation: Activation::Identity,
+                    }),
+                    src: vec![1, 2, 3],
+                    dst: 4,
+                    len,
+                },
+            ],
+        };
+        for (keep_input, keep_permuted) in
+            [(false, false), (true, false), (false, true), (true, true)]
+        {
+            let mut plan = original.clone();
+            if keep_input {
+                plan.outputs.push(0);
+                plan.output_shapes.push(plan.input_shape.clone());
+            }
+            if keep_permuted {
+                plan.outputs.push(1);
+                plan.output_shapes.push(input.to_vec());
+            }
+            let (exclusive, single) = single_use(&plan);
+            assert_eq!((exclusive, single[0]), (!keep_input, !keep_permuted));
+            let mut out = plan
+                .output_shapes
+                .iter()
+                .map(|shape| Tensor::from_array((shape.clone(), vec![0.; shape.iter().product()])))
+                .collect::<Result<Vec<_>>>()?;
+            Cuda.compile_imported(ImportedPlan(plan))?
+                .run(&x, &mut out)?;
+            for (i, &v) in out[0].as_slice().iter().enumerate() {
+                let row = i / 4 / 12;
+                let plane = row / 3 * 3 + i % 4 % 3;
+                let offset = plane * h * w + row % 3 * 2 * w + i / 4 % 12 * 2;
+                assert_eq!(v, x[offset]);
+            }
+            if keep_input {
+                assert_eq!(out[1].as_slice(), x);
+            }
+            if keep_permuted {
+                assert_eq!(out.last().unwrap().as_slice()[1], x[h * w]);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn folds_only_through_unretained_intermediates() -> Result<()> {
         for retain_scale in [false, true] {
             let mut plan = residual();
@@ -137,7 +267,7 @@ mod tests {
                 plan.outputs.push(4);
                 plan.output_shapes.push(vec![2, 3]);
             }
-            let single = single_use(&plan);
+            let (_, single) = single_use(&plan);
             assert_eq!(single, [true, !retain_scale, true]);
             let plan = ImportedPlan(plan).finish()?;
             let ops = fuse(&single, schedule::lower(&plan, &[])?.0);
@@ -159,7 +289,7 @@ mod tests {
     #[test]
     fn rejects_broadcast_left_inputs_and_aliased_broadcast_writes() -> Result<()> {
         let plan = residual();
-        let single = single_use(&plan);
+        let (_, single) = single_use(&plan);
         let (mut ops, _) = schedule::lower(&plan, &[])?;
         for i in [0, 1] {
             ops[i].params[2] = 3;

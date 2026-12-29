@@ -139,6 +139,107 @@ unsafe fn depthwise<const K: usize, const P: usize, const W: usize>(
     }
 }
 
+/// Each pair of lanes handles four rows and all eight output channels.
+///
+/// # Safety
+/// Standard convolution storage. One group, unit stride, 3x3 with one
+/// pixel of padding on all sides. Require h=oh, w=ow, oc=8 and positive
+/// ic divisible by four. All arrays aligned to 16 bytes, at most 2^28
+/// elements each and output disjoint. Launch 128 threads per block over
+/// batch * ceil(h / 4) * w * 2 threads rounded up.
+#[kernel]
+pub unsafe fn conv_eight(
+    x: *const f32,
+    weights: *const f32,
+    bias: *const f32,
+    out: *mut f32,
+    pixels: u32,
+    h: u32,
+    w: u32,
+    ic: u32,
+    oh: u32,
+    ow: u32,
+    oc: u32,
+    kh: u32,
+    kw: u32,
+    sy: u32,
+    sx: u32,
+    py: u32,
+    px: u32,
+    groups: u32,
+    kind: u32,
+) {
+    let _ = (oh, ow, oc, kh, kw, sy, sx, py, px, groups);
+    let tid = index();
+    let slice = tid % 2;
+    let col = tid / 2 % w;
+    let strip = tid / 2 / w;
+    let down = h.div_ceil(4);
+    let batch = strip / down;
+    let row = strip % down * 4;
+    let base = batch * h * w;
+    if base >= pixels {
+        return;
+    }
+    let input = ic / 4;
+    let x = x.cast::<F32x4>();
+    let weights = weights.cast::<F32x4>();
+    let initial = unsafe { (*bias.cast::<F32x4>().add(slice as usize)).0 };
+    let mut acc = [initial; 4];
+
+    // Horizontal neighbors use the same filter vectors. Preserve scalar
+    // tap and input-channel order, including skipping padded terms.
+    #[nounroll]
+    for r in 0..3u32 {
+        let y = (row + r).wrapping_sub(1);
+        #[nounroll]
+        for s in 0..3u32 {
+            let ix = (col + s).wrapping_sub(1);
+            if ix < w {
+                let top = base + ix;
+                let tap = (r * 3 + s) * ic * 2 + slice;
+                #[unroll(4)]
+                for k in 0..input {
+                    let mut coeff = [[0.0; 4]; 4];
+                    #[unroll]
+                    for d in 0..4 {
+                        let j = tap + k * 8 + d as u32 * 2;
+                        coeff[d] = unsafe { (*weights.add(j as usize)).0 };
+                    }
+                    #[unroll]
+                    for p in 0..4 {
+                        let iy = y.wrapping_add(p as u32);
+                        if iy < h {
+                            let j = (top + iy * w) * input + k;
+                            let v = unsafe { *x.add(j as usize) };
+                            #[unroll]
+                            for d in 0..4 {
+                                #[unroll]
+                                for j in 0..4 {
+                                    acc[p][j] = fma_rn_f32(v.0[d], coeff[d][j], acc[p][j]);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    #[unroll]
+    for p in 0..4 {
+        let y = row + p as u32;
+        if y < h {
+            let dst = (base + y * w + col) * 2 + slice;
+            let mut v = acc[p];
+            #[unroll]
+            for i in 0..4 {
+                v[i] = activate(v[i], kind);
+            }
+            unsafe { *out.cast::<F32x4>().add(dst as usize) = F32x4(v) };
+        }
+    }
+}
+
 /// One thread produces six horizontal pixels by four output channels.
 /// Adjacent lanes read adjacent weights and broadcast the same eight input
 /// vectors. Each of the six interior vectors is reused across width taps.

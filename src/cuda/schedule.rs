@@ -358,10 +358,26 @@ fn launch(
         Op::Permute {
             ref shape,
             ref strides,
-        } => Launch {
-            layout: Some(layout(words, shape, &[strides])),
-            ..linear("permute", vec![len, shape.len() as u32])
-        },
+        } => {
+            if let Some([m, n, inner]) = super::transpose::dimensions(shape, strides) {
+                if inner == 1 && m >= 16 && n >= 16 {
+                    let tiles = len / (m * n) * m.div_ceil(32) * n.div_ceil(32);
+                    return Ok(make("transpose_tiles", tiles, 256, vec![m, n]));
+                }
+                if inner >= 16 && inner.is_multiple_of(4) {
+                    return Ok(make(
+                        "transpose_vectors",
+                        len.div_ceil(1024),
+                        256,
+                        vec![m, n, inner / 4, len],
+                    ));
+                }
+            }
+            Launch {
+                layout: Some(layout(words, shape, &[strides])),
+                ..linear("permute", vec![len, shape.len() as u32])
+            }
+        }
         Op::Where {
             ref shape,
             strides: ref s,
@@ -378,19 +394,19 @@ fn launch(
             dst_pitch,
         } => {
             let count = (rows * width) as u32;
-            make(
-                "copy_rows",
-                count.div_ceil(256),
-                256,
-                vec![
-                    count,
-                    width as u32,
-                    from as u32,
-                    to as u32,
-                    src_pitch as u32,
-                    dst_pitch as u32,
-                ],
-            )
+            let args = vec![
+                count,
+                width as u32,
+                from as u32,
+                to as u32,
+                src_pitch as u32,
+                dst_pitch as u32,
+            ];
+            if count >= 1024 && args.iter().all(|n| n.is_multiple_of(4)) {
+                make("copy_vectors", count.div_ceil(1024), 256, args)
+            } else {
+                make("copy_rows", count.div_ceil(256), 256, args)
+            }
         }
         Op::Reduce {
             kind: Reduction::L2,
@@ -556,7 +572,20 @@ fn launch(
                 && ow.is_multiple_of(4)
                 && w == 2 * ow
             {
+                let mut args = args;
+                args[3] = 0; // Three channels are implicit. Use this word for the input layout.
                 make("conv_rgb", (len / 16).div_ceil(128), 128, args)
+            } else if three
+                && c.groups == 1
+                && oc == 8
+                && c.stride == [1, 1]
+                && c.pad == [1, 1]
+                && (h, w) == (oh, ow)
+                && ic.is_multiple_of(4)
+                && pixels >= 16384
+            {
+                let lanes = pixels / h * h.div_ceil(4) * 2;
+                make("conv_eight", lanes.div_ceil(128), 128, args)
             } else if three
                 && c.groups == 1
                 && len < 128 * 1024
