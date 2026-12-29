@@ -28,6 +28,8 @@ mod pinned;
 #[cfg(test)]
 mod post_tests;
 #[cfg(test)]
+mod residency;
+#[cfg(test)]
 mod rms_tests;
 mod schedule;
 #[cfg(test)]
@@ -359,7 +361,10 @@ fn capture(
     // Always leave capture mode, even after a failed launch.
     let graph = stream.end_capture(CUgraphInstantiate_flags(0));
     result?;
-    Ok(Some(Replay(graph?.context("empty CUDA capture")?)))
+    let graph = graph?.context("empty CUDA capture")?;
+    #[cfg(test)]
+    residency::verify(&graph, launches.len())?;
+    Ok(Some(Replay(graph)))
 }
 
 impl Drop for Program {
