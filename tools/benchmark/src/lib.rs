@@ -87,8 +87,8 @@ pub fn check_order<'a>(inputs: &[Input], names: impl Iterator<Item = &'a str>) -
     Ok(())
 }
 
-// The two runners decode the same buffers before timing or sampling memory.
-fn read_inputs(dir: &Path) -> Result<Vec<Input>> {
+/// Decode the same input buffers for every runner before measurement.
+pub fn read_inputs(dir: &Path) -> Result<Vec<Input>> {
     let list = dir.join("inputs.json");
     if list.try_exists()? {
         let entries: Vec<(String, String, Vec<usize>)> = serde_json::from_slice(&fs::read(list)?)?;

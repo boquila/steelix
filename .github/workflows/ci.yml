@@ -97,18 +97,24 @@ jobs:
 
       - name: Check optional CUDA without an NVIDIA driver
         if: runner.os == 'Linux' && !matrix.target
+        env:
+          RUSTDOCFLAGS: -D warnings
         run: |
           cargo fmt --manifest-path tools/cuda/Cargo.toml --all --check
           python3 tools/cuda/regenerate.py --verify-sources
           cargo clippy --locked --all-targets --no-default-features --features cuda -- -D warnings
           cargo clippy --locked --all-targets --features cuda -- -D warnings
+          cargo doc --locked --no-deps --features cuda
           cargo test --locked --no-default-features --features cuda
 
       - name: Check that CUDA reports an unavailable device on a valid plan
-        if: runner.os == 'Linux' && !matrix.target
+        if: (runner.os == 'Linux' || runner.os == 'Windows') && !matrix.target
         env:
           CUDA_VISIBLE_DEVICES: '-1'
-        run: cargo test --locked --no-default-features --features cuda --test cuda -- --ignored --exact valid_plan_reports_unavailable_cuda
+        shell: bash
+        run: |
+          cargo test --locked --no-default-features --features cuda --test cuda -- --ignored --exact valid_plan_reports_unavailable_cuda --format pretty --color never | tee cuda-device-test.log
+          grep -F 'test valid_plan_reports_unavailable_cuda ... ok' cuda-device-test.log
 
       - name: Keep browser and CUDA dependencies out of default desktop builds
         if: ${{ !matrix.target }}
@@ -189,7 +195,7 @@ jobs:
           CARGO_TARGET_DIR: ${{ github.workspace }}/target
         run: |
           cargo clippy --locked --manifest-path tools/benchmark/Cargo.toml --no-default-features --bin steelix-bench -- -D warnings
-          cargo clippy --locked --manifest-path tools/benchmark/Cargo.toml --no-default-features --features cuda --bin steelix-bench -- -D warnings
+          cargo clippy --locked --manifest-path tools/benchmark/Cargo.toml --no-default-features --features cuda --bins -- -D warnings
           cargo clippy --locked --manifest-path tools/benchmark/Cargo.toml --all-targets -- -D warnings
           cargo clippy --locked --manifest-path tools/benchmark/Cargo.toml --all-targets --features allocations -- -D warnings
           cargo clippy --locked --manifest-path tools/benchmark/Cargo.toml --all-targets --features heap -- -D warnings
