@@ -2,7 +2,7 @@
 
 **CUDA cut warm time per batch by 58% to 87% from the first CUDA build across 15 settings.** These tests used an NVIDIA GeForce RTX 5080 on Windows. The driver could reuse compiled kernels. Other programs on the same machine may affect small differences.
 
-[Throughput and first results](cuda.md) · [Seven-backend overview](performance-comparison.md) · [Use CUDA from Rust](runtime.md#cuda)
+[Throughput and first results](cuda.md) · [Seven-backend overview](performance-comparison.md) · [Compare selected models](../tools/ultralytics/README.md#compare-selected-models) · [Use CUDA from Rust](runtime.md#cuda)
 
 In the [original six-backend study](cuda.md), CUDA led Steelix WGPU (Vulkan) in eight settings. They traded places across trials on DINOv3 at batch 4 and EmbeddingGemma at batch 8. In a separate shorter run, the throughput leader changed for Perch at batch 4 and EmbeddingGemma at batch 8.
 
@@ -153,7 +153,7 @@ The CUDA check recorded 234 ties, all at zero allocations. Neither check had a m
 <details>
 <summary>Results carried forward from earlier studies</summary>
 
-The [BoquilaHub](hub.md) and [Other](other.md) studies recorded 39 and 35 batch scaling losses respectively. BoquilaHub had four differences limited to low scores. The Other study recorded 33 raw output differences and six changes to decisions. The earlier studies had 93 ties at zero allocations.
+The [BoquilaHub](hub.md) and [Other](other.md) studies recorded 39 and 35 batch scaling losses respectively. BoquilaHub had four differences limited to low scores. In the Other study, 33 cases had raw output differences. Six of those cases had eight changed labels or tokens. The earlier studies had 93 ties at zero allocations.
 
 The [BoquilaHub profiles](hub-profiles.json) lack 612 comparisons because ONNX Runtime could not run 36 settings entirely on the GPU. These were 18 on WebGPU with Vulkan and 18 on WebGPU with Direct3D 12.
 

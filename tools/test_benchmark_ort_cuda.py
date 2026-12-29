@@ -82,6 +82,57 @@ class SupplementTests(unittest.TestCase):
               self.assertRaisesRegex(ValueError, "source study")):
             supplement.measure(original, Path("ort-bench"), output)
 
+    def test_matching_publication_restores_missing_batches_without_running(self):
+        root = Path(self.enterContext(TemporaryDirectory()))
+        series = self.models[0]["ort_cuda"]
+        build = {k: v for k, v in series.items() if k not in ("created_utc", "checks", "trials", "ort_build")}
+        build["revision"] = "a" * 40  # A newer checkout using the identical runner.
+        check = series["checks"][0]
+        trials = [dict(t) for t in series["trials"] if t["batch"] == check["batch"]]
+        partial = supplement.without_cuda(self.study)
+        partial["models"][0]["ort_cuda"] = dict(series, checks=[check], trials=trials)
+        expected = supplement.digest(self.study)
+        quick = MagicMock(CACHE=root)
+        quick.prepare.side_effect = AssertionError("unexpected staging")
+        with (patch("sys.stdout"), patch.dict(sys.modules, quick=quick),
+              patch.object(supplement, "identity", return_value=build),
+              patch.object(supplement.suite, "launch", side_effect=AssertionError("unexpected inference"))):
+            for label, saved in (("absent", None), ("six", supplement.without_cuda(self.study)), ("partial", partial)):
+                with self.subTest(output=label):
+                    output = root / f"{label}.json"
+                    if saved is not None:
+                        supplement.save(saved, output)
+                    base = supplement.without_cuda(self.study) if saved is None else json.loads(SOURCE.read_bytes())
+                    result = supplement.measure(base, root / "ort-bench", output)
+                    self.assertEqual(supplement.digest(result), expected)
+                    self.assertEqual(supplement.digest(json.loads(output.read_bytes())), expected)
+
+            # An interrupted study may also be the explicit input to a new file.
+            output = root / "resume.json"
+            with patch.object(supplement, "PUBLISHED", root / "unpublished.json"):
+                for existing in (False, True):
+                    if existing:
+                        supplement.save(supplement.without_cuda(self.study), output)
+                    result = supplement.measure(partial, root / "ort-bench", output,
+                                                [check["model"]], [check["batch"]])
+                    self.assertEqual(supplement.digest(result), supplement.digest(partial))
+                    self.assertEqual(supplement.digest(json.loads(output.read_bytes())), supplement.digest(partial))
+
+            # A different valid local timing is independent work, not a missing batch.
+            trials[0]["elapsed_ns"] += 1
+            supplement.validate(partial["models"], partial=True)
+            output = root / "conflict.json"
+            supplement.save(partial, output)
+            previous = output.read_bytes()
+            with self.assertRaises(ValueError):
+                supplement.measure(self.study, root / "ort-bench", output)
+            self.assertEqual(output.read_bytes(), previous)
+            supplement.save(self.study, output)
+            previous = output.read_bytes()
+            with self.assertRaisesRegex(ValueError, "Conflicting CUDA results"):
+                supplement.measure(partial, root / "ort-bench", output)
+            self.assertEqual(output.read_bytes(), previous)
+
     def test_conflict_resumes_the_pending_batch_without_repeating_accepted_trials(self):
         model = self.models[0]
         name, series = model["model"], model["ort_cuda"]
@@ -104,6 +155,7 @@ class SupplementTests(unittest.TestCase):
 
         profile = {"device": check["device"]}, series["ort_build"]
         with (patch("sys.stdout"), patch.dict(sys.modules, quick=quick, cuda_report=MagicMock()),
+              patch.object(supplement, "PUBLISHED", root / "unpublished.json"),
               patch.object(supplement, "identity", return_value=build),
               patch.object(supplement.study, "digest", side_effect=digest),
               patch.object(supplement.suite, "launch", return_value=profile) as launch,

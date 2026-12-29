@@ -21,6 +21,7 @@ PROVIDER = "CUDAExecutionProvider"
 PROFILE = "FP32 inputs (CUDA defaults, TF32 allowed)"
 CUDA_DLLS = ("cublas64_13.dll", "cublasLt64_13.dll", "cudart64_13.dll", "cudnn64_9.dll")
 DEFAULT = suite.CACHE / "with-ort-cuda.json"
+PUBLISHED = suite.ROOT / "docs/performance-comparison.json"
 RUNNER = suite.BUILD_CACHE / "release" / ("ort-bench.exe" if os.name == "nt" else "ort-bench")
 
 
@@ -256,6 +257,34 @@ def run_case(model, batch, binary, folder, expected, reference, pending, study_k
     record["trials"].extend(rows)
 
 
+def complete(data):
+    return all(len(m.get("ort_cuda", {}).get("checks", [])) == len(suite.BATCHES) for m in data["models"])
+
+
+def compatible_study(left, right):
+    """Use the more complete checkpoint only when it retains every accepted trial."""
+    def count(study):
+        return sum(len(m.get("ort_cuda", {}).get("checks", [])) for m in study["models"])
+
+    if left is None:
+        return right
+    short, full = sorted((left, right), key=count)
+    for old, new in zip(short["models"], full["models"], strict=True):
+        if "ort_cuda" not in old:
+            continue
+        if "ort_cuda" not in new:
+            raise ValueError("Disjoint CUDA checkpoints. Choose a separate --output.")
+        for key, value in old["ort_cuda"].items():
+            expected = new["ort_cuda"].get(key)
+            if key in ("checks", "trials"):
+                if all(row in expected for row in value):
+                    continue
+            elif value == expected:
+                continue
+            raise ValueError("Conflicting CUDA results. Choose a separate --output.")
+    return full
+
+
 def measure(base, binary, output, names=suite.MODELS, sizes=suite.BATCHES):
     """Fill the selected gaps, keeping the six original series byte-for-byte reproducible."""
     import quick
@@ -273,19 +302,34 @@ def measure(base, binary, output, names=suite.MODELS, sizes=suite.BATCHES):
     output.parent.mkdir(exist_ok=True, parents=True)
     root = quick.CACHE / "suite"
     root.mkdir(exist_ok=True, parents=True)
-    if output.exists():
-        saved = json.loads(output.read_bytes())
-        if without_cuda(saved) != without_cuda(base):
+    source = without_cuda(base)
+    previous = json.loads(output.read_bytes()) if output.exists() else None
+    saved = None
+    for checkpoint in (previous, base if not complete(base) else None):
+        if checkpoint is None:
+            continue
+        if without_cuda(checkpoint) != source:
             raise ValueError("Different source study in the saved comparison")
-        validate(saved["models"], partial=True)
-        if any(not matches_build(m["ort_cuda"]) for m in saved["models"] if "ort_cuda" in m):
+        validate(checkpoint["models"], partial=True)
+        if any(not matches_build(m["ort_cuda"]) for m in checkpoint["models"] if "ort_cuda" in m):
             raise ValueError("ONNX Runtime CUDA build differs from the saved measurements")
+        saved = compatible_study(saved, checkpoint)
+    # An older local checkpoint or a six-series --base must not hide a
+    # completed study of this exact binary, provider, hardware and inputs.
+    if saved is not None and complete(saved):
         base = saved
-    elif any("ort_cuda" in m for m in base["models"]):
-        validate(base["models"])
-        if not matches_build(base["models"][0]["ort_cuda"]):
-            base = without_cuda(base)
-    study_key = digest([without_cuda(base), config])
+    else:
+        candidate = base
+        if not complete(candidate) and PUBLISHED.is_file():
+            candidate = json.loads(PUBLISHED.read_bytes())
+        if (complete(candidate) and without_cuda(candidate) == source
+                and matches_build(candidate["models"][0]["ort_cuda"])):
+            validate(candidate["models"])
+            base = compatible_study(saved, candidate)
+        else:
+            base = saved if saved is not None else source
+    recovered = previous is not None and base != previous
+    study_key = digest([source, config])
     for model in base["models"]:
         name = model["model"]
         if name not in names:
@@ -313,13 +357,13 @@ def measure(base, binary, output, names=suite.MODELS, sizes=suite.BATCHES):
                 validate(base["models"], partial=True)
                 save(base, output)
                 pending.unlink(missing_ok=True)
-    complete = all(len(m.get("ort_cuda", {}).get("checks", [])) == len(suite.BATCHES) for m in base["models"])
-    validate(base["models"], partial=not complete)
+    finished = complete(base)
+    validate(base["models"], partial=not finished)
     if not matches_build(identity(binary, base["models"][0])):
         raise ValueError("Host or binary changed during measurement")
-    if not output.exists():
+    if recovered or not output.exists():
         save(base, output)
-    print(f"{'Complete' if complete else 'Partial'} · {output}")
+    print(f"{'Complete' if finished else 'Partial'} · {output}")
     return base
 
 
@@ -341,11 +385,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("models", nargs="*", help="README models to add (default: all five)")
     parser.add_argument("--batches", nargs="+", type=int, choices=suite.BATCHES, default=suite.BATCHES)
-    parser.add_argument("--base", type=Path, default=study.ROOT / "docs/performance-comparison.json")
+    parser.add_argument("--base", type=Path, default=PUBLISHED)
     parser.add_argument("--output", type=Path, default=DEFAULT)
     parser.add_argument("--runner", type=Path, default=RUNNER)
     args = parser.parse_args()
-    if args.base.resolve() == args.output.resolve():
+    if args.output.resolve() in (args.base.resolve(), PUBLISHED.resolve()):
         parser.error("Choose a separate output file to preserve the original study")
     if unknown := set(args.models) - set(suite.MODELS):
         parser.error(f"Unknown README models: {sorted(unknown)}")

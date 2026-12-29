@@ -81,7 +81,7 @@ One build per command. Use `--backend cpu`, `--backend wgpu` or `--backend cuda`
 
 ## Compare selected models
 
-Read all seven README series without compiling, loading a model or accessing the GPU. Use any of `yolo26n-seg`, `SpeciesNetv4.0.0a`, `dinov3-vits16`, `perch-v2` and `embeddinggemma-300m`. The default is batch 1.
+Read the [seven README series](../../docs/performance-comparison.md) with Python 3.11 or later and NumPy. This requires no build, model files or GPU. Use any of `yolo26n-seg`, `SpeciesNetv4.0.0a`, `dinov3-vits16`, `perch-v2` and `embeddinggemma-300m`. The default is batch 1.
 
 ```sh
 python tools/iterate.py yolo26n-seg perch-v2 --saved --batches 1 4 8
@@ -158,7 +158,7 @@ python tools/benchmark_ort_cuda.py --base .steelix-local/data/benchmark/measurem
 python tools/benchmark_performance.py --render .steelix-local/data/benchmark/with-ort-cuda.json
 ```
 
-By default the base is the checked-in study. Pass model names and `--batches 1 4 8` to fill selected gaps. The runner reuses matching batches. Use `--output` to keep different runner builds separate. Render only after all five models are complete. The CUDA supplement changes the throughput overview only. The original paired comparisons and gates retain their own baselines.
+By default the base is the checked-in study. Pass model names and `--batches 1 4 8` to fill selected gaps. The runner reuses matching batches from the local output or a complete published comparison. If a partial file contains different measurements, use a separate `--output` to preserve both. Render only after all five models are complete. The CUDA supplement changes the throughput overview only. The original paired comparisons and gates retain their own baselines.
 
 ### Redraw without inference
 
