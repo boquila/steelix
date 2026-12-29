@@ -18,7 +18,7 @@ else:
     from prepare import CACHE, FILES, IMAGES, MODELS, REPO, REVISION, digest
 
 from benchmark_io import read_outputs
-from benchmark_performance import BUILD_CACHE, build, command, launch
+from benchmark_performance import BUILD_CACHE, WEBGPU_BUILD_CACHE, build, command, launch
 from study import THREADS, hardware_name
 
 ARCHIVE = REPO / "docs/ultralytics.json.gz"
@@ -106,7 +106,7 @@ def main():
     parser.add_argument("--assets", type=Path, default=CACHE, help="directory populated by prepare.py")
     runners = parser.add_mutually_exclusive_group()
     runners.add_argument("--build", action="store_true", help="build the release timing runners first")
-    runners.add_argument("--bin", type=Path, default=BUILD_CACHE / "release",
+    runners.add_argument("--bin", type=Path,
                          help="directory with ort-timing, steelix-timing and steelix-cuda-timing")
     parser.add_argument("--allow-new-exports", action="store_true",
                         help="allow a different graph hash for freshly exported pinned weights")
@@ -121,10 +121,14 @@ def main():
         from cases import prepare
 
     os.environ["WGPU_BACKEND"] = "vulkan"
-    if args.build:
-        build(timing_only=True, cuda=True)
-        build(timing_only=True)
     suffix = ".exe" if os.name == "nt" else ""
+    if args.build:
+        build(WEBGPU_BUILD_CACHE, timing_only=True, cuda=True)
+        build(WEBGPU_BUILD_CACHE, timing_only=True)
+    if not args.bin:
+        args.bin = WEBGPU_BUILD_CACHE / "release"
+        if not (args.bin / ("steelix-cuda-timing" + suffix)).is_file():
+            args.bin = BUILD_CACHE / "release"
     binaries = {k: args.bin.resolve() / (name + "-timing" + suffix)
                 for k, name in (("ort", "ort"), ("wgpu", "steelix"), ("cuda", "steelix-cuda"))}
     if not all(path.is_file() for path in binaries.values()):

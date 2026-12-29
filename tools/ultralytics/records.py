@@ -94,7 +94,7 @@ def validate_run(case, result):
 
 
 def reusable(plan):
-    """Reuse a whole pass or rerun it in order, even if only one binary changed."""
+    """Keep live runners in the planned order. Recorded Vulkan controls are separate."""
     saved = {}
     previous = None
     for run, (key, _, path) in plan.items():
@@ -215,6 +215,10 @@ def audit(data, names=MODELS, batches=BATCHES, passes=PASSES):
             raise ValueError(f"Unexpected or repeated trial {key}")
         pending.remove(key)
         rt, device = side.split("-")
+        recorded = entry.get("recorded_control", False)
+        if type(recorded) is not bool or recorded and side != "ort-vulkan":
+            raise ValueError(f"Unexpected recorded control for {key}")
+        same(("recording", n, b, side, p), recorded)
         _, runs, warmup = passes[p]
         fallback = r.get("cpu_fallback_allowed", False)
         if (c["host"] not in hashes or c["images"] != REVISION or c["threads"] != THREADS
@@ -263,7 +267,8 @@ def audit(data, names=MODELS, batches=BATCHES, passes=PASSES):
                     raise ValueError("Reference did not match itself")
                 controls.add((n, b))
         if p in ("timing", "cold-load"):
-            timing[n, b, p].append((datetime.fromisoformat(entry["utc"]), i, side))
+            # Only runners measured together can alternate in timestamp order.
+            timing[n, b, p, recorded].append((datetime.fromisoformat(entry["utc"]), i, side))
         if p == "heap":
             a = r["allocation_counters"]["heap"]
             same("asan", sha(c["asan"]))

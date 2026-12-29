@@ -37,6 +37,10 @@ def group_names(info):
 
 def groups(data, cases, passes=PASSES):
     info = {(e["case"]["model"], e["case"]["batch"]): e["case"] for e in data["rows"]}
+    controls = defaultdict(set)
+    for row in data["rows"]:
+        if row.get("recorded_control") and row["case"]["mode"] == "timing":
+            controls[row["case"]["model"]].add(row["utc"][:10])
     first = cases[MODELS[0], 1, "steelix-vulkan"]["timing", 1]
     host = dict(data["host"], steelix_gpu=first["device"], ort_webgpu="Vulkan")
     labels, results = {}, []
@@ -52,6 +56,7 @@ def groups(data, cases, passes=PASSES):
                 values.append((backend, b, pair))
         results.append((dict(model=name, task=info[name, 1]["task"], size=info[name, 1]["shape"][2:],
                              host=host, traced="verify" in passes,
+                             control_dates=sorted(controls[name]),
                              revision=(data.get("build") or {}).get("revision"),
                              hub_snapshot=data.get("hub_snapshot")), values))
     return labels, results

@@ -67,6 +67,11 @@ def document(results, cases, hub):
                       f"[Steelix `{rev[:7]}`](https://github.com/boquila/steelix/commit/{rev}). "
                       "Same PC, ONNX Runtime and Vulkan library.")
     version = next(iter(hub.values()))["ort_build"].partition("git-branch=")[2].partition(",")[0]
+    dates = sorted({date for model, _ in results for date in model.get("control_dates", [])})
+    timing = "Five alternating trials in fresh processes."
+    if dates:
+        provenance += f" ONNX Runtime WebGPU controls recorded separately on {', '.join(dates)} retain their original timings."
+        timing = "Five trials in fresh processes. Runners measured together alternated order."
     warning = ("**Failed BoquilaHub output checks** · " + ", ".join(failures) +
                ". These timings remain in the plot.\n\n") if failures else ""
     totals = summary.score_counts(results)
@@ -178,7 +183,7 @@ The [adapter](../tools/ultralytics/steelix.patch) passed all {n_app} [prediction
 
 - Windows · {host["cpu"]} · {host["steelix_gpu"]} · 8 CPU threads · ONNX Runtime `{version}`
 - Identical FP32 graphs and inputs. Timing includes transfers to host memory. Loading, preprocessing, drawing and profiling excluded.
-- Five alternating trials in fresh processes. Ultralytics uses 3 warm-ups and 20 [photo batches](../tools/ultralytics/cases.py). The BoquilaHub sweep uses 2 warm-ups and 5 [seeded batches](../tools/benchmark_models.py), with separate detector photos.
+- {timing} Ultralytics uses 3 warm-ups and 20 [photo batches](../tools/ultralytics/cases.py). The BoquilaHub sweep uses 2 warm-ups and 5 [seeded batches](../tools/benchmark_models.py), with separate detector photos.
 - Median across trials except pooled p95 and p99. Task means are geometric for rates and times, arithmetic for memory and allocations. Averages require complete groups.
 - [Shared first](../tools/ultralytics/README.md#reproduce-both-studies). Empty uses three launches for median startup and a fourth for memory. Windows may cache model files throughout.
 - Separate 10-call memory, Rust and heap passes. Peak RAM includes startup. DXGI samples process VRAM every ~5 ms and at exit. Brief peaks can be missed.

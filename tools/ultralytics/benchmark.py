@@ -3,6 +3,7 @@ import argparse
 from contextlib import nullcontext
 from datetime import datetime, timezone
 from functools import lru_cache
+import gzip
 import json
 import os
 from pathlib import Path
@@ -15,22 +16,23 @@ import time
 
 if __package__:
     from . import accuracy
-    from .prepare import BATCHES, CACHE, HERE, MODELS, REVISION, digest, runtime_digest
-    from .records import COLD, PASSES, SIDES, reusable, unsupported, validate_run
+    from .prepare import BATCHES, CACHE, HERE, MODELS, REPO, REVISION, digest, runtime_digest
+    from .records import COLD, PASSES, SIDES, reusable, unsupported, validate_outputs, validate_run
 else:
     import accuracy
-    from prepare import BATCHES, CACHE, HERE, MODELS, REVISION, digest, runtime_digest
-    from records import COLD, PASSES, SIDES, reusable, unsupported, validate_run
+    from prepare import BATCHES, CACHE, HERE, MODELS, REPO, REVISION, digest, runtime_digest
+    from records import COLD, PASSES, SIDES, reusable, unsupported, validate_outputs, validate_run
 
 sys.path.insert(0, str(HERE.parent))
 import heap_counts
 from benchmark_io import read_outputs
-from benchmark_performance import BUILD_CACHE, UnsupportedGpu, build, launch
+from benchmark_performance import WEBGPU_BUILD_CACHE, UnsupportedGpu, build, launch
 from study import THREADS, host_identity
 import webgpu_trace
 
 BACKENDS = (*SIDES, "ort-d3d12")
 MODES = tuple(PASSES)
+PUBLISHED = REPO / "docs/ultralytics.json.gz"
 sha = lru_cache(None)(digest)
 
 
@@ -48,21 +50,30 @@ def runtime_revision():
         return None
 
 
-def binaries(root, dawn):
-    """Use one build for the stock and Vulkan variants. Isolate the loader DLLs."""
+def binaries(root, dawn, *, need_vulkan=True):
+    """Rebuild Steelix in isolation once the ONNX Runtime runners are installed."""
+    stock, vulkan = root / "raw-stock", root / "raw-vulkan"
+    for folder in (stock, vulkan):
+        folder.mkdir(parents=True, exist_ok=True)
+    existing = any(path.is_file() for folder in (stock, vulkan) for path in folder.glob("ort-*.exe"))
     source = runtime_digest()
-    files = build()
-    for kind in ("stock", "vulkan"):
-        dest = root / ("raw-" + kind)
-        dest.mkdir(parents=True, exist_ok=True)
-        for (runtime, _), file in files.items():
-            if runtime != "msvc":
-                shutil.copy2(file, dest / file.name)
-        if kind == "vulkan":
-            shutil.copy2(dawn, dest / "webgpu_dawn.dll")
-        else:
-            for file in (BUILD_CACHE / "release").glob("*.dll"):
-                shutil.copy2(file, dest / file.name)
+    files = build(cache=WEBGPU_BUILD_CACHE, steelix_only=existing)
+    for (runtime, _), file in files.items():
+        if runtime != "msvc":
+            shutil.copy2(file, stock / file.name)
+    if not existing:
+        for file in files["ort", "timing"].parent.glob("*.dll"):
+            if not (stock / file.name).exists():
+                shutil.copy2(file, stock / file.name)
+    if need_vulkan:
+        for file in stock.glob("ort-*.exe"):
+            if not (vulkan / file.name).exists():
+                shutil.copy2(file, vulkan / file.name)
+    library = vulkan / "webgpu_dawn.dll"
+    if not library.exists():
+        shutil.copy2(dawn, library)
+    elif dawn.is_file() and digest(library) != digest(dawn):
+        raise ValueError("The Vulkan library changed. Keep the original --dawn or choose a separate --bin.")
     if source != runtime_digest():
         raise ValueError("Steelix changed during the benchmark build")
     write(root / "steelix-build.json", dict(runtime=source, revision=runtime_revision(), binaries={
@@ -76,11 +87,15 @@ def write(file, data):
     tmp.replace(file)
 
 
-def measurement(args, case, side, mode, trial, folder):
+def runner_variant(mode):
+    return mode if mode in ("allocations", "heap") else "timing"
+
+
+def measurement(args, case, side, mode, trial, folder, *, recorded=None):
     runtime = side.split("-")[0]
     kind = "vulkan" if side == "ort-vulkan" else "stock"
     lib = args.bin / ("raw-" + kind)
-    variant = mode if mode in ("allocations", "heap") else "timing"
+    variant = runner_variant(mode)
     binary = lib / f"{runtime}-{variant}.exe"
     runs, warmup = (args.runs, args.warmup) if mode == "timing" else (args.samples, args.warmup)
     verify = mode == "verify"
@@ -88,25 +103,72 @@ def measurement(args, case, side, mode, trial, folder):
         _, runs, warmup = PASSES[mode]
     dest = folder / f"{side}-{mode}-{trial}.json"
     key = dict(**case, backend=side, mode=mode, trial=trial, threads=THREADS, images=REVISION,
-               runs=runs, warmup=warmup, binary=sha(binary))
+               runs=runs, warmup=warmup, binary=recorded["case"]["binary"] if recorded else sha(binary))
+    if runtime == "ort" and args.ort_binaries.get(variant, key["binary"]) != key["binary"]:
+        raise ValueError(f"{side} {variant} differs from the recorded ONNX Runtime build")
     key["host"] = args.host
     if mode == "heap":
         key["asan"] = sha(args.asan)
     if verify:
-        key["reference"] = sha(args.bin / "raw-stock/ort-timing.exe")
+        # The archived WebGPU check and its CPU reference used the same executable.
+        key["reference"] = (key["binary"] if recorded and "verify" not in args.passes
+                            else sha(args.bin / "raw-stock/ort-timing.exe"))
     return key, binary, dest
 
 
-def skip_gpu(args, case, dest):
-    # Cold-cache passes run separately. Only reuse a refusal from the same build and input.
-    key, _, path = measurement(args, case, "ort-vulkan", "verify", 1, dest)
-    if not path.is_file():
-        return False
-    row = json.loads(path.read_bytes())
-    return row["case"] == key and unsupported(row)
+def vulkan_controls(path):
+    """Keep archived WebGPU trials independent of the Steelix executable."""
+    data = json.loads(gzip.decompress(path.read_bytes()))
+    models = {}
+    for row in data["rows"]:
+        case = row["case"]
+        if case["backend"] != "ort-vulkan":
+            continue
+        rows = models.setdefault(case["model"], {})
+        key = case["batch"], case["mode"], case["trial"]
+        if key in rows:
+            raise ValueError(f"Duplicate WebGPU control for {case['model']} {key}")
+        rows[key] = row
+    if set(models) != {row["case"]["model"] for row in data["rows"]}:
+        raise ValueError("Missing WebGPU controls in the published comparison")
+    return models
 
 
-def execute(args, key, binary, dest, ref):
+def recorded_vulkan(args, case, dest, archive, mode, trial):
+    """A missing or incompatible published pass is never permission to remeasure it."""
+    name = case["model"]
+    key = case["batch"], mode, trial
+    path = dest / f"ort-vulkan-{mode}-{trial}.json"
+    local = json.loads(path.read_bytes()) if path.exists() else None
+    if name in archive:
+        if key not in archive[name]:
+            raise ValueError(f"Missing recorded WebGPU control for {name} {key}")
+        row = archive[name][key]
+    elif local is not None and ("result" in local or unsupported(local)):
+        row = local
+    else:
+        return None
+
+    planned, _, _ = measurement(args, case, "ort-vulkan", mode, trial, dest, recorded=row)
+    if row["case"] != planned:
+        raise ValueError(f"{name} {key} differs from the recorded WebGPU inputs, host or settings")
+    if not unsupported(row):
+        result = row["result"]
+        validate_run(planned, result)
+        if mode == "verify":
+            validate_outputs(result["outputs"], case["batch"], case["task"])
+            webgpu_trace.validate(result, (name, *key))
+        if datetime.fromisoformat(row["utc"]).tzinfo is None:
+            raise ValueError(f"Missing WebGPU control date for {name} {key}")
+    frozen = dict(row, recorded_control=True)
+    if local is not None and dict(local, recorded_control=True) != frozen:
+        raise ValueError(f"Conflicting local and published WebGPU controls at {path}")
+    if local != frozen:
+        write(path, frozen)
+    return frozen
+
+
+def execute(args, key, binary, dest, ref, *, recorded_control=False):
     name, batch, side, mode = key["model"], key["batch"], key["backend"], key["mode"]
     runtime, device = side.split("-")
     gpu = device != "cpu"
@@ -146,16 +208,14 @@ def execute(args, key, binary, dest, ref):
     except (RuntimeError, ValueError, OSError) as exc:
         write(dest, dict(case=key, error=str(exc)[-2000:]))
         raise
-    write(dest, dict(case=key, result=info, utc=datetime.now(timezone.utc).isoformat()))
+    row = dict(case=key, result=info, utc=datetime.now(timezone.utc).isoformat())
+    if recorded_control:
+        row["recorded_control"] = True
+    write(dest, row)
     return info, ref
 
 
 def main():
-    if __package__:
-        from .cases import prepare
-    else:
-        from cases import prepare
-
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dir", type=Path, default=CACHE)
     parser.add_argument("--output", type=Path)
@@ -170,14 +230,27 @@ def main():
     parser.add_argument("--runs", type=int, default=PASSES["timing"][1])
     parser.add_argument("--warmup", type=int, default=PASSES["timing"][2])
     parser.add_argument("--samples", type=int, default=PASSES["memory"][1])
-    parser.add_argument("--resume", action="store_true")
+    parser.add_argument("--resume", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
+    if __package__:
+        from .cases import prepare
+    else:
+        from cases import prepare
+
     if all(mode in COLD for mode in args.passes) and not any(s.endswith("-vulkan") for s in args.backends):
         parser.error("Empty shader cache passes need a Vulkan backend")
     args.dir = args.dir.resolve()
     args.bin = (args.bin or args.dir).resolve()
+    controls = vulkan_controls(PUBLISHED) if "ort-vulkan" in args.backends else {}
+    args.ort_binaries = {}
+    for rows in controls.values():
+        for (_, mode, _), row in rows.items():
+            fingerprint = row["case"]["binary"]
+            if args.ort_binaries.setdefault(runner_variant(mode), fingerprint) != fingerprint:
+                raise ValueError("Mixed ONNX Runtime builds in the published comparison")
     if args.build:
-        binaries(args.bin, args.dawn or args.dir / "dawn/build/webgpu_dawn.dll")
+        need_vulkan = "ort-vulkan" in args.backends and any(name not in controls for name in args.models)
+        binaries(args.bin, args.dawn or args.dir / "dawn/build/webgpu_dawn.dll", need_vulkan=need_vulkan)
     if min(args.runs, args.warmup, args.trials, args.samples) < 1:
         parser.error("Use positive counts")
     if "heap" in args.passes:
@@ -208,14 +281,18 @@ def main():
             dest.mkdir(exist_ok=True, parents=True)
             devices = {}
             skipped = set()
-            if "verify" not in args.passes and "ort-vulkan" in args.backends and skip_gpu(args, case, dest):
-                skipped.add("ort-vulkan")
+            if "ort-vulkan" in args.backends:
+                check = recorded_vulkan(args, case, dest, controls, "verify", 1)
+                if check and unsupported(check):
+                    print(name, batch, check["error"], flush=True)
+                    skipped.add("ort-vulkan")
             for mode in args.passes:
                 if mode == "verify":
                     (dest / "control.json").unlink(missing_ok=True)
                 ref = None
                 check_control = False
                 plan = {}
+                recorded = {}
                 for trial in range(1, (args.trials if mode == "timing" else PASSES[mode][0]) + 1):
                     order = args.backends[::1 if (i + trial) % 2 else -1]
                     if mode == "verify":
@@ -223,15 +300,25 @@ def main():
                     for side in order:
                         if side in skipped or (mode in COLD and not side.endswith("-vulkan")):
                             continue
+                        if side == "ort-vulkan":
+                            row = check if mode == "verify" else recorded_vulkan(args, case, dest, controls, mode, trial)
+                            if row is not None:
+                                recorded[trial, side] = row["result"]
+                                plan[trial, side] = None
+                                continue
                         plan[trial, side] = measurement(args, case, side, mode, trial, dest)
-                cached = reusable(plan) if args.resume and mode != "verify" else {}
+                pending = {key: job for key, job in plan.items() if job is not None}
+                cached = reusable(pending) if mode != "verify" else {}
+                cached.update(recorded)
                 for (trial, side), job in plan.items():
                     print(f"{time.monotonic()-start:6.1f}s", name, batch, side, mode, trial, end=" ", flush=True)
                     try:
-                        if cached:
+                        if (trial, side) in cached:
                             info = cached[trial, side]
                         else:
-                            info, ref = execute(args, *job, ref)
+                            # A resumed Vulkan pass has its own trial order, including its remaining calls.
+                            separate = side == "ort-vulkan" and bool(recorded)
+                            info, ref = execute(args, *job, ref, recorded_control=separate)
                         identity = (info["device"], info["execution_batch"], info.get("ort_build"))
                         if devices.setdefault(side, identity) != identity:
                             raise ValueError(f"{side} changed device, execution batch or runtime build")
