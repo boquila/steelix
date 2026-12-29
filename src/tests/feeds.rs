@@ -22,7 +22,6 @@ pub(super) fn graph(feeds: &[(&str, i32, &[i64])], nodes: Vec<Node>) -> Vec<u8> 
         })
         .collect();
     Model {
-        properties: Default::default(),
         graph: Some(Graph {
             nodes,
             inputs,
@@ -36,6 +35,7 @@ pub(super) fn graph(feeds: &[(&str, i32, &[i64])], nodes: Vec<Node>) -> Vec<u8> 
             version: 19,
             ..Default::default()
         }],
+        ..Default::default()
     }
     .encode_to_vec()
 }
@@ -127,7 +127,7 @@ fn conditional_outputs(backend: impl Backend + 'static) -> crate::Result<()> {
         };
         branch.attrs.push(Attr {
             name: name.into(),
-            g: Some(Graph {
+            g: Some(Box::new(Graph {
                 nodes: vec![
                     node("Gather", &["table", "idx"], &["row"]),
                     cast("row", "bias"),
@@ -138,7 +138,7 @@ fn conditional_outputs(backend: impl Backend + 'static) -> crate::Result<()> {
                 initializers: vec![table.into()],
                 outputs: vec![output("a"), output("b")],
                 ..Default::default()
-            }),
+            })),
             ..Default::default()
         });
     }
@@ -251,8 +251,13 @@ fn dynamic_feeds_reorder_by_name_and_reuse_output_storage() {
             .commit_from_memory(&bytes)
             .is_err()
     );
+    let error = Session::builder()
+        .with_input_shapes([("misspelled", [2, 2])])
+        .commit_from_memory(&bytes)
+        .err()
+        .expect("unknown input");
+    assert!(error.to_string().contains("misspelled"));
     for shapes in [
-        [("right", [2, 2]), ("unknown", [2, 2])],
         [("left", [2, 2]), ("right", [2, 1])],
         [("left", [2, 2]), ("right", [0, 2])],
     ] {
@@ -456,8 +461,8 @@ fn external_data() -> Vec<u8> {
     data
 }
 
-#[cfg(all(target_family = "wasm", target_os = "unknown"))]
-#[wasm_bindgen_test::wasm_bindgen_test]
+#[cfg_attr(target_family = "wasm", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_family = "wasm"), test)]
 fn external_initializers_from_memory() -> crate::Result<()> {
     let bytes = external_graph("weights.bin", 3);
     let data = external_data();
@@ -524,6 +529,8 @@ fn external_initializers_share_a_bounded_model_relative_file() {
         session.run(inputs![x]).unwrap()["out"].as_slice(),
         [5., 3.5]
     );
+    let err = open(&external_graph("missing.bin", 3)).err().unwrap();
+    assert!(format!("{err:#}").contains("missing.bin"));
     assert!(open(&external_graph("../weights.bin", 3)).is_err());
     assert!(open(&external_graph(weights.to_str().unwrap(), 3)).is_err());
     assert!(open(&external_graph("weights.bin", u64::MAX)).is_err());
@@ -648,6 +655,106 @@ fn rejects_out_of_range_index_feeds_before_dispatch() {
             .is_ok()
         );
     }
+}
+
+#[test]
+fn computed_gather_indices_return_errors_and_allow_retry() -> crate::Result<()> {
+    computed_gather_indices(Cpu::default)
+}
+
+#[cfg(feature = "wgpu")]
+#[test]
+fn proven_gather_indices_need_no_gpu_flag() -> crate::Result<()> {
+    let gather = node("Gather", &["x", "ids"], &["out"]);
+    for bytes in [
+        graph(&[("x", 1, &[3]), ("ids", 7, &[1])], vec![gather.clone()]),
+        model(&[3], vec![gather], vec![integers("ids", &[1])], &["out"]),
+        model(
+            &[3],
+            vec![node("TopK", &["x", "k"], &["out", "ids"])],
+            vec![integers("k", &[2])],
+            &["out"],
+        ),
+    ] {
+        let (plan, ..) = crate::import::load_batch(&*bytes, None, None)?;
+        assert!(
+            crate::backend::ImportedPlan(plan)
+                .computed_gathers()
+                .is_empty()
+        );
+    }
+    Ok(())
+}
+
+#[cfg(all(feature = "wgpu", not(target_family = "wasm")))]
+#[test]
+#[ignore = "requires a WGPU adapter"]
+fn gpu_computed_gather_indices_return_errors_and_allow_retry() -> crate::Result<()> {
+    computed_gather_indices(|| crate::gpu::Wgpu)
+}
+
+fn computed_gather_indices<B: Backend + 'static>(backend: impl Fn() -> B) -> crate::Result<()> {
+    let rows = [1., 2., 3., 4., 5., 6., 7., 8.];
+    let table = floats("table", &[2, 4], &rows);
+    let packed = Tensor {
+        dtype: 2,
+        int32_data: (1..=8).collect(),
+        ..floats("table", &[2, 4], &[])
+    };
+    for (op, table) in [
+        ("Gather", table.clone()),
+        ("GatherElements", table),
+        ("Gather", packed),
+    ] {
+        let bytes = model(
+            &[1, 4],
+            vec![
+                node("Cast", &["x"], &["ids"]).with_int("to", 7),
+                node(op, &["table", "ids"], &["out"]),
+            ],
+            vec![table],
+            &["out"],
+        );
+        let mut session = Session::builder()
+            .with_backend(backend())
+            .commit_from_memory(&bytes)?;
+        assert_eq!(&session.infer(&[-1.; 4])?[0].as_slice()[..4], &rows[4..]);
+        for bad in [2., -3.] {
+            let error = session.infer(&[0., 1., bad, 0.]).err().expect("bad index");
+            assert!(error.to_string().contains("gather index out of bounds"));
+        }
+        assert_eq!(&session.infer(&[0.; 4])?[0].as_slice()[..4], &rows[..4]);
+    }
+
+    // Expanded byte rows can become indices themselves, beyond the caller's feed.
+    let bytes = graph(
+        &[("id", 7, &[1])],
+        vec![
+            node("Gather", &["codes", "id"], &["raw"]),
+            node("Cast", &["raw"], &["idx"]).with_int("to", 7),
+            node("Gather", &["table", "idx"], &["out"]),
+        ],
+    );
+    let mut m = Model::decode(&*bytes)?;
+    let codes = Tensor {
+        dtype: 2,
+        int32_data: vec![1, 2],
+        ..floats("codes", &[2, 1], &[])
+    };
+    m.graph.as_mut().unwrap().initializers =
+        vec![codes.into(), floats("table", &[2], &[0., 4.]).into()];
+    let mut session = Session::builder()
+        .with_backend(backend())
+        .commit_from_memory(&m.encode_to_vec())?;
+    for id in [0, 1, 0] {
+        let out = session.run(inputs![TensorRef::from_i64_slice([1], &[id])?]);
+        if id == 1 {
+            assert!(out.is_err());
+        } else {
+            assert_eq!(out?[0].as_slice(), [4.]);
+        }
+    }
+    Ok(())
 }
 
 #[test]

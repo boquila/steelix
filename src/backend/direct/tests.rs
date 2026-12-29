@@ -245,6 +245,45 @@ fn direct_constant_indices_use_logical_bounds() {
 }
 
 #[test]
+fn direct_runtime_indices_on_cpu() -> Result<()> {
+    runtime_indices(Cpu { threads: 1 })
+}
+
+#[cfg(all(feature = "wgpu", not(target_family = "wasm")))]
+#[test]
+#[ignore = "requires a WGPU adapter"]
+fn direct_runtime_indices_on_wgpu() -> Result<()> {
+    runtime_indices(crate::gpu::Wgpu)
+}
+
+fn runtime_indices(backend: impl Backend) -> Result<()> {
+    let mut p = plan();
+    p.steps[0].src.push(0);
+    for (op, padding) in [
+        (Op::Remap { inner: 1 }, 0.),
+        (
+            Op::Gather {
+                width: 2,
+                inner: 1,
+                indices: 2,
+            },
+            1.,
+        ),
+    ] {
+        p.steps[0].op = op;
+        let mut exec = backend.compile(&p)?;
+        let mut out = [Tensor::from_array(([2], vec![0.; 2]))?];
+        // The input slot holds four values, but only two are live.
+        for index in [2., 0.5, f32::MAX] {
+            assert!(exec.run(&[index, 1.], &mut out).is_err());
+        }
+        exec.run(&[-1., 1.], &mut out)?;
+        assert_eq!(out[0].as_slice(), [padding, 1.]);
+    }
+    Ok(())
+}
+
+#[test]
 fn direct_strided_binary_preserves_nonunit_offsets() {
     let mut p = plan();
     p.input_shape = vec![3];

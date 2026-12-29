@@ -30,7 +30,54 @@ use std::collections::HashMap;
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 #[cfg(target_family = "wasm")]
 pub use web::WebGpuSession;
-use wgpu::{self as w, util::DeviceExt};
+use wgpu as w;
+
+// WGPU panics on uncaptured device errors. Keep the guards in pop order,
+// including when an early return drops the scopes before we check them.
+pub(crate) struct ErrorScopes([w::ErrorScopeGuard; 3]);
+
+impl ErrorScopes {
+    pub(crate) fn new(device: &w::Device) -> Self {
+        let memory = device.push_error_scope(w::ErrorFilter::OutOfMemory);
+        let internal = device.push_error_scope(w::ErrorFilter::Internal);
+        let validation = device.push_error_scope(w::ErrorFilter::Validation);
+        Self([validation, internal, memory])
+    }
+
+    async fn finish(self) -> Result<()> {
+        // Pop every scope before yielding to the browser.
+        for error in self.0.map(w::ErrorScopeGuard::pop) {
+            if let Some(error) = error.await {
+                anyhow::bail!("WGPU: {error}");
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn check(self) -> Result<()> {
+        pollster::block_on(self.finish())
+    }
+}
+
+// Our constants are whole 32-bit words. Propagate mapping failures to the caller.
+pub(crate) fn initialized(
+    device: &w::Device,
+    usage: w::BufferUsages,
+    data: &[u8],
+) -> Result<w::Buffer> {
+    let buffer = device.create_buffer(&w::BufferDescriptor {
+        label: None,
+        size: data.len() as u64,
+        usage,
+        mapped_at_creation: !data.is_empty(),
+    });
+    if !data.is_empty() {
+        buffer.get_mapped_range_mut(..)?.copy_from_slice(data);
+        buffer.unmap();
+    }
+    Ok(buffer)
+}
 
 // Bind shader-only work here so no other backend has to interpret it.
 // Standard dispatches borrow all bindings from the original plan.
@@ -42,6 +89,7 @@ struct Command<'a> {
 
 enum Kernel<'a> {
     Standard(&'a Step),
+    CheckedGather(&'a Step, usize),
     SkipPadding(&'a Step),
     Banded([usize; 4]),
     Winograd(Conv),
@@ -69,6 +117,7 @@ enum Kernel<'a> {
 #[derive(Clone, Default)]
 struct Schedule {
     rows: Option<runs::Schedule>,
+    gathers: Vec<usize>,
     transforms: Vec<(usize, heads::Transform)>,
     stores: Vec<(usize, projection::Store)>,
     joins: Vec<(usize, join::Layout)>,
@@ -93,13 +142,10 @@ impl Schedule {
         // the convolution reads them, even across intervening operations.
         let joins = join::fuse(p, &mut transforms, &mut stores);
         Self {
-            rows: None,
             transforms,
             stores,
             joins,
-            bands: Vec::new(),
-            bfloat: Vec::new(),
-            winograd: Vec::new(),
+            ..Self::default()
         }
     }
 
@@ -117,9 +163,36 @@ impl Schedule {
         bind_packed(&mut commands, self.bands, |c| band::bind(c, slots));
         bind_packed(&mut commands, self.bfloat, bfloat::bind);
         bind_packed(&mut commands, self.winograd, winograd::bind);
+        if !self.gathers.is_empty() {
+            // Share one error word across all computed lookups in this run.
+            let flag = slots.len();
+            slots.push(Slot {
+                size: 1,
+                initial: None,
+            });
+            bind_packed(&mut commands, self.gathers, |c| {
+                let Kernel::Standard(s) = c.kernel else {
+                    unreachable!()
+                };
+                c.src.to_mut().push(flag);
+                c.kernel = Kernel::CheckedGather(s, s.op.gather_width().unwrap());
+            });
+        }
         preserve_padding(&mut commands, slots);
         commands
     }
+}
+
+fn gather_flag(commands: &[Command<'_>]) -> Option<usize> {
+    commands.iter().find_map(|c| match c.kernel {
+        Kernel::CheckedGather(..) => Some(c.src[2]),
+        _ => None,
+    })
+}
+
+fn check_gathers(bytes: &[u8]) -> Result<()> {
+    ensure!(bytes.ends_with(&[0; 4]), "gather index out of bounds");
+    Ok(())
 }
 
 // The portable allocator renumbers slots. Track original step indices
@@ -195,6 +268,8 @@ impl<'a> Command<'a> {
     }
 }
 
+/// Native GPU backend for [crate::session::SessionBuilder::with_backend].
+/// In the browser, use `WebGpuSession` instead.
 pub struct Wgpu;
 struct Dispatch {
     pipeline: w::ComputePipeline,
@@ -208,6 +283,7 @@ struct Runner {
     buffers: Vec<w::Buffer>,
     input: usize,
     outputs: Vec<usize>,
+    gather_flag: Option<usize>,
     readback: w::Buffer,
     #[cfg(not(target_family = "wasm"))]
     upload: w::Buffer,
@@ -329,9 +405,13 @@ impl Wgpu {
         p: &Plan,
         open: impl FnOnce() -> Result<DeviceContext>,
     ) -> Result<Box<dyn Executable>> {
-        let io = p.direct_io()?;
+        let (io, lookups) = p.direct_io()?;
         let (adapter, device, queue) = open()?;
         let mut commands: Vec<_> = p.steps.iter().map(Command::new).collect();
+        for (i, width) in lookups {
+            commands[i].src.to_mut().push(p.slots.len());
+            commands[i].kernel = Kernel::CheckedGather(&p.steps[i], width);
+        }
         preserve_padding(&mut commands, &p.slots);
         Ok(io.wrap(Self::portable(p, &commands, adapter, device, queue)?))
     }
@@ -347,6 +427,7 @@ impl Wgpu {
         gate::fuse(&mut plan.0);
         crate::backend::post::fuse(&mut plan.0);
         let mut schedule = Schedule::build(&mut plan.0);
+        schedule.gathers = plan.computed_gathers();
         let uses = release_unused(&mut plan.0);
         schedule.winograd = winograd::prepare(&plan.0, &uses);
         schedule.bands = band::pack(&mut plan.0, &uses);
@@ -449,9 +530,15 @@ impl Wgpu {
     ) -> Result<Compiled> {
         let limits = device.limits();
         #[cfg(not(target_family = "wasm"))]
-        let scope = device.push_error_scope(w::ErrorFilter::Validation);
+        let scope = ErrorScopes::new(&device);
         let mut buffers = Vec::new();
-        for slot in &p.slots {
+        let gather_flag = gather_flag(commands);
+        // Borrowed direct plans cannot append the status slot at lowering.
+        let extra = (gather_flag == Some(p.slots.len())).then_some(Slot {
+            size: 1,
+            initial: None,
+        });
+        for slot in p.slots.iter().chain(&extra) {
             let size = slot.size as u64 * 4;
             ensure!(
                 size <= limits.max_storage_buffer_binding_size,
@@ -460,11 +547,7 @@ impl Wgpu {
             let usage =
                 w::BufferUsages::STORAGE | w::BufferUsages::COPY_SRC | w::BufferUsages::COPY_DST;
             buffers.push(if let Some(data) = &slot.initial {
-                device.create_buffer_init(&w::util::BufferInitDescriptor {
-                    label: None,
-                    usage,
-                    contents: bytemuck::cast_slice(data),
-                })
+                initialized(&device, usage, bytemuck::cast_slice(data))?
             } else {
                 device.create_buffer(&w::BufferDescriptor {
                     label: None,
@@ -475,7 +558,12 @@ impl Wgpu {
             });
         }
         let bytes = |shape: &[usize]| shape.iter().product::<usize>() as u64 * 4;
-        let size = p.output_shapes.iter().map(|shape| bytes(shape)).sum();
+        let size = p
+            .output_shapes
+            .iter()
+            .map(|shape| bytes(shape))
+            .sum::<u64>()
+            + 4 * u64::from(gather_flag.is_some());
         ensure!(
             size <= limits.max_buffer_size,
             "readback exceeds device limits"
@@ -550,9 +638,7 @@ impl Wgpu {
             });
         }
         #[cfg(not(target_family = "wasm"))]
-        if let Some(e) = pollster::block_on(scope.pop()) {
-            anyhow::bail!("WGPU validation: {e}")
-        }
+        scope.check()?;
         let info = adapter.get_info();
         Ok(Box::new(Runner {
             name: format!("{} ({:?})", info.name, info.backend),
@@ -561,6 +647,7 @@ impl Wgpu {
             buffers,
             input: p.input,
             outputs: p.outputs.clone(),
+            gather_flag,
             readback,
             #[cfg(not(target_family = "wasm"))]
             upload,
@@ -582,6 +669,9 @@ impl Runner {
         mut encoder: w::CommandEncoder,
         lengths: impl Iterator<Item = usize>,
     ) -> w::BufferSlice<'_> {
+        if let Some(id) = self.gather_flag {
+            encoder.clear_buffer(&self.buffers[id], 0, None);
+        }
         {
             let mut pass = encoder.begin_compute_pass(&Default::default());
             for step in &self.steps {
@@ -591,7 +681,12 @@ impl Runner {
             }
         }
         let mut offset = 0;
-        for (&id, len) in self.outputs.iter().zip(lengths) {
+        for (&id, len) in self
+            .outputs
+            .iter()
+            .zip(lengths)
+            .chain(self.gather_flag.as_ref().map(|i| (i, 1)))
+        {
             if len == 0 {
                 continue;
             }
@@ -606,7 +701,12 @@ impl Runner {
 
 // An empty mapping need not be aligned for f32. Copy into the typed
 // destinations as bytes, including when a batch is split across submissions.
-fn read_outputs(mut bytes: &[u8], outputs: &mut [Tensor], sample: usize, repeats: usize) {
+fn read_outputs(
+    mut bytes: &[u8],
+    outputs: &mut [Tensor],
+    sample: usize,
+    repeats: usize,
+) -> Result<()> {
     for out in outputs {
         let n = out.data.len() / repeats;
         let dst = bytemuck::cast_slice_mut(&mut out.data[sample * n..(sample + 1) * n]);
@@ -614,6 +714,10 @@ fn read_outputs(mut bytes: &[u8], outputs: &mut [Tensor], sample: usize, repeats
         dst.copy_from_slice(data);
         bytes = rest;
     }
+    if !bytes.is_empty() {
+        check_gathers(bytes)?;
+    }
+    Ok(())
 }
 
 // Pack straight into mapped staging storage. Integer IDs and checks
@@ -676,8 +780,9 @@ impl Executable for Runner {
         let second = self.rx.recv()?;
         first?;
         second?;
-        read_outputs(&slice.get_mapped_range()?, outputs, 0, 1);
+        let result = read_outputs(&slice.get_mapped_range()?, outputs, 0, 1);
         self.readback.unmap();
+        result?;
         Ok(outputs)
     }
 }

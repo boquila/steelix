@@ -1,8 +1,9 @@
 //! The GPU computes shapes, allocates intermediates and selects dispatch
 //! sizes. Only the input and declared outputs cross the device boundary.
 use super::*;
+use crate::gpu::{ErrorScopes, initialized};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
-use wgpu::{self as w, BufferUsages as Usage, util::DeviceExt};
+use wgpu::{self as w, BufferUsages as Usage};
 
 pub(crate) const FEATURES: w::Features = w::Features::SHADER_INT64
     .union(w::Features::SHADER_F64)
@@ -365,16 +366,10 @@ pub(super) fn compile(
     let limits = adapter.limits();
     ensure!(
         device.features().contains(FEATURES),
-        "dynamic WGPU requires 64-bit integer and floating point shaders and immediate data"
+        "{:?} on {} lacks support for data-dependent shapes (64-bit integer and floating-point shaders and 16 bytes of immediate data required). Use a compatible Vulkan adapter or CPU.",
+        info.backend,
+        info.name
     );
-    let scope = device.push_error_scope(w::ErrorFilter::Validation);
-    let init = |words: &[u32]| {
-        device.create_buffer_init(&w::util::BufferInitDescriptor {
-            label: None,
-            usage: Usage::STORAGE,
-            contents: bytemuck::cast_slice(words),
-        })
-    };
     let limit = limits
         .max_storage_buffer_binding_size
         .min(limits.max_buffer_size);
@@ -391,7 +386,7 @@ pub(super) fn compile(
         &device,
         Usage::STORAGE | Usage::COPY_DST | Usage::COPY_SRC,
         bytes,
-    );
+    )?;
     state[1] = heap.try_into()?;
     let mut offset = input_len;
     let constants = values
@@ -415,6 +410,7 @@ pub(super) fn compile(
             offset += words(&v);
             Some((start, v.data))
         });
+    let scope = ErrorScopes::new(&device);
     crate::gpu::upload::weights(
         &device,
         &queue,
@@ -435,13 +431,14 @@ pub(super) fn compile(
             })
         },
     )?;
-    let state = init(&state);
-    let code = init(&code);
+    let state = initialized(&device, Usage::STORAGE, bytemuck::cast_slice(&state))?;
+    let code = initialized(&device, Usage::STORAGE, bytemuck::cast_slice(&code))?;
+    scope.check()?;
     let indirect = buffer(
         &device,
         Usage::STORAGE | Usage::INDIRECT | Usage::COPY_SRC | Usage::COPY_DST,
         17 * 12,
-    );
+    )?;
     let tmp = buffer(
         &device,
         Usage::STORAGE | Usage::COPY_DST,
@@ -450,10 +447,7 @@ pub(super) fn compile(
         } else {
             4
         },
-    );
-    if let Some(e) = pollster::block_on(scope.pop()) {
-        bail!("WGPU validation: {e}");
-    }
+    )?;
     let plan = Schedule {
         device,
         queue,
@@ -478,7 +472,7 @@ impl Encoder {
             return Ok(Self::Replay(replay));
         }
         let device = &plan.device;
-        let scope = device.push_error_scope(w::ErrorFilter::Validation);
+        let scope = ErrorScopes::new(device);
         let module = device.create_shader_module(w::ShaderModuleDescriptor {
             label: None,
             source: w::ShaderSource::Wgsl(source.into()),
@@ -511,15 +505,13 @@ impl Encoder {
             });
             pipelines.insert(key, pipeline);
         }
-        if let Some(e) = pollster::block_on(scope.pop()) {
-            bail!("WGPU validation: {e}");
-        }
         let upload = device.create_buffer(&w::BufferDescriptor {
             label: None,
             usage: Usage::MAP_WRITE | Usage::COPY_SRC,
             size: input_bytes as u64,
             mapped_at_creation: true,
         });
+        scope.check()?;
         let (tx, rx) = sync_channel(2);
         Ok(Self::Portable(Box::new(Portable {
             name: format!("{} ({:?})", info.name, info.backend),
@@ -529,7 +521,7 @@ impl Encoder {
                 device,
                 Usage::COPY_DST | Usage::MAP_READ,
                 plan.buffers[4].size(),
-            ),
+            )?,
             upload,
             group,
             grid,
@@ -571,13 +563,16 @@ fn bind(device: &w::Device, buffers: &[w::Buffer]) -> (w::BindGroupLayout, w::Bi
     (layout, group)
 }
 
-fn buffer(device: &w::Device, usage: Usage, size: u64) -> w::Buffer {
-    device.create_buffer(&w::BufferDescriptor {
+fn buffer(device: &w::Device, usage: Usage, size: u64) -> Result<w::Buffer> {
+    let scope = ErrorScopes::new(device);
+    let buffer = device.create_buffer(&w::BufferDescriptor {
         label: None,
         usage,
         size,
         mapped_at_creation: false,
-    })
+    });
+    scope.check()?;
+    Ok(buffer)
 }
 
 impl Schedule {
@@ -641,7 +636,9 @@ impl Schedule {
         Ok(0)
     }
 
-    fn grow(&mut self, status: u32) -> Result<bool> {
+    fn grow(&self, status: u32) -> Result<([w::Buffer; 5], bool)> {
+        // Keep the current bindings usable if any allocation fails.
+        let mut buffers = self.buffers.clone();
         let limits = self.device.limits();
         let limit = limits
             .max_storage_buffer_binding_size
@@ -662,14 +659,16 @@ impl Schedule {
                 size > old.size(),
                 "dynamic tensors exceed WGPU storage limit"
             );
-            let new = buffer(&self.device, old.usage(), size);
+            let new = buffer(&self.device, old.usage(), size)?;
             if index == 0 {
+                let scope = ErrorScopes::new(&self.device);
                 let mut encoder = self.device.create_command_encoder(&Default::default());
                 encoder.copy_buffer_to_buffer(old, 0, &new, 0, self.permanent);
                 self.queue.submit([encoder.finish()]);
+                scope.check()?;
             }
-            self.buffers[index] = new;
-            return Ok(false);
+            buffers[index] = new;
+            return Ok((buffers, false));
         }
         // Only repeat the output copy. The graph stays live on the GPU.
         let size = u64::from(status & 0x7fff_ffff) * 4;
@@ -677,8 +676,8 @@ impl Schedule {
             size > self.buffers[4].size() && size <= limit,
             "outputs exceed WGPU storage limit"
         );
-        self.buffers[4] = buffer(&self.device, self.buffers[4].usage(), size);
-        Ok(true)
+        buffers[4] = buffer(&self.device, self.buffers[4].usage(), size)?;
+        Ok((buffers, true))
     }
 }
 
@@ -766,24 +765,29 @@ impl Executable for Gpu {
             if status == 0 {
                 return Ok(());
             }
-            publish_only = self.plan.grow(status)?;
+            let (buffers, copy_only) = self.plan.grow(status)?;
+            publish_only = copy_only;
             match &mut self.encoder {
                 Encoder::Portable(p) => {
-                    let plan = &self.plan;
+                    let device = &self.plan.device;
+                    let scope = ErrorScopes::new(device);
                     if publish_only {
-                        p.readback = buffer(
-                            &plan.device,
-                            Usage::COPY_DST | Usage::MAP_READ,
-                            plan.buffers[4].size(),
-                        );
-                        p.grid = bind(&plan.device, &plan.buffers[4..]).1;
+                        let readback =
+                            buffer(device, Usage::COPY_DST | Usage::MAP_READ, buffers[4].size())?;
+                        let grid = bind(device, &buffers[4..]).1;
+                        scope.check()?;
+                        p.readback = readback;
+                        p.grid = grid;
                     } else {
-                        p.group = bind(&plan.device, &plan.buffers[..4]).1;
+                        let group = bind(device, &buffers[..4]).1;
+                        scope.check()?;
+                        p.group = group;
                     }
                 }
                 #[cfg(any(target_os = "linux", target_os = "windows"))]
                 Encoder::Replay(r) => r.invalidate(),
             }
+            self.plan.buffers = buffers;
         }
     }
 }

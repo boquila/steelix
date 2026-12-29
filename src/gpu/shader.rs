@@ -106,8 +106,9 @@ impl super::Kernel<'_> {
 
     pub(super) fn program_for(&self, target: Target<'_>) -> Program {
         let plain = match *self {
-            Self::Standard(s) => return standard(s, false, target),
-            Self::SkipPadding(s) => return standard(s, true, target),
+            Self::Standard(s) | Self::SkipPadding(s) | Self::CheckedGather(s, _) => {
+                return standard(s, self, target);
+            }
             Self::Banded(dims) => return staged(super::band::shader(dims)),
             Self::Winograd(c) => return staged(super::winograd::shader(c)),
             Self::Gated(c, inputs) => return staged(matmul::gated(*c, inputs)),
@@ -186,7 +187,8 @@ pub(super) fn generate(s: &Step) -> (String, [u32; 2]) {
     super::Kernel::Standard(s).generate()
 }
 
-fn standard(s: &Step, skip_padding: bool, target: Target<'_>) -> Program {
+fn standard(s: &Step, kernel: &super::Kernel<'_>, target: Target<'_>) -> Program {
+    let skip_padding = matches!(kernel, super::Kernel::SkipPadding(_));
     if let Some(tile) = transpose::tiled(s) {
         return staged(tile);
     }
@@ -328,6 +330,12 @@ fn standard(s: &Step, skip_padding: bool, target: Target<'_>) -> Program {
     }
     let mut count = s.len;
     let mut types = vec!["f32"; s.src.len() + 1];
+    let check = if let super::Kernel::CheckedGather(_, width) = kernel {
+        types.insert(2, "atomic<u32>");
+        format!("if(j>={width}u || raw!=trunc(raw)){{atomicStore(&invalid[0],1u);return;}}")
+    } else {
+        String::new()
+    };
     let body = match &s.op {
         Op::PackedGather {
             width,
@@ -347,7 +355,7 @@ fn standard(s: &Step, skip_padding: bool, target: Target<'_>) -> Program {
                 )
             } else {
                 count /= 4;
-                types[2] = "vec4<f32>";
+                *types.last_mut().unwrap() = "vec4<f32>";
                 let unpack = if matches!(format, TableFormat::Byte { signed: true }) {
                     "unpack4xI8"
                 } else {
@@ -359,7 +367,7 @@ fn standard(s: &Step, skip_padding: bool, target: Target<'_>) -> Program {
                 )
             };
             format!(
-                "let idx=i32(b[i/{cols}u]);let row=u32(select(idx,idx+{width},idx<0));let col=i%{cols}u;{read}"
+                "let raw=b[i/{cols}u];let idx=i32(raw);let j=u32(select(idx,idx+{width},idx<0));{check}let row=j;let col=i%{cols}u;{read}"
             )
         }
         Op::CacheAppend(KvCache {
@@ -831,12 +839,14 @@ fn standard(s: &Step, skip_padding: bool, target: Target<'_>) -> Program {
             )
         }
         Op::Conv(c) => conv(*c, &mut types, &mut count, skip_padding),
-        _ => ops::body(&s.op, &mut count),
+        _ => ops::body(&s.op, &mut count, &check),
     };
     let mut code = String::new();
     for (j, ty) in types.iter().enumerate() {
-        let (name, mode) = if j == s.src.len() {
+        let (name, mode) = if j + 1 == types.len() {
             ("dst", "read_write")
+        } else if j == 2 && !check.is_empty() {
+            ("invalid", "read_write")
         } else {
             (["a", "b", "bias", "extra"][j], "read")
         };

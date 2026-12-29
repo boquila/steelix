@@ -13,19 +13,24 @@ pub use anyhow::{Error, Result};
 pub use session::Session;
 pub use value::{Tensor, TensorData, TensorRef};
 
+/// Build positional (`inputs![a, b]`) or named (`inputs!["x" => a]`) inputs for [Session::run].
+/// Names are borrowed. Use a [TensorRef] for each input or a single owned or borrowed [Tensor].
 #[macro_export]
 macro_rules! inputs {
     ($name:expr => $input:expr $(,)?) => {
-        (Some(($name).as_ref()), $input)
+        (
+            ::core::option::Option::Some(::core::convert::AsRef::<str>::as_ref(&$name)),
+            $input,
+        )
     };
     ($input:expr $(,)?) => {
-        (None, $input)
+        (::core::option::Option::None::<&str>, $input)
     };
     ($($name:expr => $input:expr),+ $(,)?) => {
-        [$( (Some(::core::convert::AsRef::<str>::as_ref(&$name)), $input) ),+]
+        [$($crate::inputs!($name => $input)),+]
     };
     ($($input:expr),+ $(,)?) => {
-        [$( (None, $input) ),+]
+        [$($crate::inputs!($input)),+]
     };
 }
 

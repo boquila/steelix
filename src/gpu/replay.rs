@@ -172,6 +172,7 @@ struct Replay {
     pipelines: Vec<vk::Pipeline>,
     upload: Staging,
     readback: Arc<Readback>,
+    gather_flag: Option<vk::DescriptorBufferInfo>,
     views: Vec<Tensor>,
     sizes: Vec<usize>,
     buffers: SmallVec<[w::Buffer; 2]>,
@@ -202,6 +203,7 @@ impl Drop for Replay {
 // execute in parallel even when an earlier group used overlapping bytes.
 struct Layout {
     ranges: Vec<vk::DescriptorBufferInfo>,
+    gather_flag: Option<usize>,
     size: u64,
     weight_bytes: u64,
     workgroup_bytes: u32,
@@ -218,6 +220,7 @@ impl Layout {
             .collect();
         let mut layout = Self {
             ranges: vec![vk::DescriptorBufferInfo::default(); p.slots.len()],
+            gather_flag: super::gather_flag(commands),
             size: 0,
             weight_bytes: 0,
             workgroup_bytes: limits.max_compute_workgroup_storage_size,
@@ -284,6 +287,10 @@ impl Layout {
             }
             spans[id].0 = spans[id].0.min(group);
             spans[id].1 = group;
+        }
+        if let Some(id) = self.gather_flag {
+            // Cleared with the upload, atomically set on error, read with the outputs.
+            spans[id] = (0, group);
         }
         let mut base = 0u64;
         let mut ids = Vec::new();
@@ -377,7 +384,9 @@ fn compile_with_limits(
         .collect::<Result<_>>()?;
     let output = sizes
         .iter()
-        .try_fold(0usize, |v, n| v.checked_add(*n))
+        .try_fold(4 * usize::from(layout.gather_flag.is_some()), |v, n| {
+            v.checked_add(*n)
+        })
         .context("output overflow")?;
     ensure!(
         input > 0
@@ -397,8 +406,7 @@ fn compile_with_limits(
     }
     // A single buffer is enough for most plans. When split, the first
     // part is the immutable prefix and only the scratch offsets change.
-    let oom = device.push_error_scope(w::ErrorFilter::OutOfMemory);
-    let validation = device.push_error_scope(w::ErrorFilter::Validation);
+    let scope = super::ErrorScopes::new(device);
     let mut usage =
         w::BufferUsages::STORAGE | w::BufferUsages::COPY_SRC | w::BufferUsages::COPY_DST;
     if !dispatch.widths.is_empty() {
@@ -427,11 +435,10 @@ fn compile_with_limits(
     };
     let weights = (split != 0).then(|| allocate(split));
     let storage = allocate(layout.size - split);
-    let invalid = pollster::block_on(validation.pop());
-    let exhausted = pollster::block_on(oom.pop());
-    if invalid.is_some() || exhausted.is_some() {
+    if scope.check().is_err() {
         return Ok(None);
     }
+    let scope = super::ErrorScopes::new(device);
     let mut encoder = device.create_command_encoder(&Default::default());
     encoder.clear_buffer(&storage, 0, None);
     if let Some(b) = &weights {
@@ -440,6 +447,7 @@ fn compile_with_limits(
     queue.submit([encoder.finish()]);
     let constants = weights.as_ref().unwrap_or(&storage);
     weights::upload(p, ranges, &layout.filters, device, queue, constants)?;
+    scope.check()?;
 
     // Some Vulkan drivers pin all host buffers at the first submission.
     // Wait until the model has left host memory before allocating I/O.
@@ -544,6 +552,7 @@ impl Replay {
             pipelines: vec![],
             upload,
             readback: Arc::new(Readback(readback)),
+            gather_flag: None,
             views: vec![],
             sizes: vec![],
             buffers,
@@ -750,6 +759,9 @@ impl Replay {
         // bytes fit in the reserved slot and are written before submission.
         unsafe {
             d.begin_command_buffer(cmd, &Default::default())?;
+            if let Some(flag) = self.gather_flag {
+                d.cmd_fill_buffer(cmd, flag.buffer, flag.offset, 4, 0);
+            }
             if let Some((storage, offset)) = input {
                 d.cmd_copy_buffer(
                     cmd,
@@ -830,6 +842,7 @@ impl Replay {
         let storage = ranges[p.input].buffer;
         let cmd = self.commands;
         let access = Access::SHADER_READ | Access::SHADER_WRITE;
+        self.gather_flag = layout.gather_flag.map(|id| ranges[id]);
         self.begin(Some((storage, ranges[p.input].offset)))?;
         // SAFETY: All resources are owned and all grids are checked below.
         unsafe {
@@ -929,7 +942,8 @@ impl Replay {
                 p.outputs
                     .iter()
                     .zip(&self.sizes)
-                    .map(|(&id, &n)| (ranges[id], n)),
+                    .map(|(&id, &n)| (ranges[id], n))
+                    .chain(self.gather_flag.map(|flag| (flag, 4))),
             )?;
         }
         Ok(())
@@ -969,7 +983,11 @@ impl Runner {
                 return Err(e.into());
             }
         }
-        Ok(self.0.as_deref().unwrap())
+        let graph = self.0.as_deref().unwrap();
+        if graph.gather_flag.is_some() {
+            super::check_gathers(bytemuck::cast_slice(graph.readback.as_ref().as_ref()))?;
+        }
+        Ok(graph)
     }
 }
 

@@ -8,6 +8,9 @@ pub(crate) struct DirectIo {
     outputs: Vec<(Vec<usize>, usize)>,
 }
 
+// Step and logical table width, before physical slots can be reused.
+type Lookups = Vec<(usize, usize)>;
+
 impl DirectIo {
     pub(crate) fn wrap(self, inner: Box<dyn Executable>) -> Box<dyn Executable> {
         Box::new(Checked(self, inner))
@@ -76,7 +79,7 @@ fn window_grid(
 }
 
 impl Plan {
-    pub(crate) fn direct_io(&self) -> Result<DirectIo> {
+    pub(crate) fn direct_io(&self) -> Result<(DirectIo, Lookups)> {
         let input = elements(&self.input_shape).context("invalid input shape")?;
         ensure!(
             self.slots
@@ -91,6 +94,7 @@ impl Plan {
         // Track the last logical length, not capacity. Slots can hold
         // successive tensors of different sizes or a multi-part concat.
         let mut live = vec![0; self.slots.len()];
+        let mut lookups = Vec::new();
         let mut partial = std::collections::HashMap::new();
         for (i, slot) in self.slots.iter().enumerate() {
             ensure!(
@@ -120,8 +124,12 @@ impl Plan {
                 "invalid source for step {i}"
             );
             ensure!(s.fits(&live) == Some(true), "invalid operands for step {i}");
-            s.check_indices(&self.slots, Some(&live))
-                .with_context(|| format!("invalid constant index for step {i}"))?;
+            if let Some(width) = s
+                .check_indices(&self.slots, Some(&live))
+                .with_context(|| format!("invalid constant index for step {i}"))?
+            {
+                lookups.push((i, width));
+            }
             // A partial copy cannot expose unwritten values from the previous
             // inference. Track filled columns per row, including reverse-order
             // concatenations, without allocating a bitmap per tensor.
@@ -164,7 +172,7 @@ impl Plan {
             ensure!(id < live.len() && n <= live[id], "invalid output slot {id}");
             outputs.push((shape.clone(), n));
         }
-        Ok(DirectIo { input, outputs })
+        Ok((DirectIo { input, outputs }, lookups))
     }
 }
 
@@ -175,7 +183,7 @@ impl Step {
         &self,
         slots: &[super::Slot],
         live: Option<&[usize]>,
-    ) -> Result<()> {
+    ) -> Result<Option<usize>> {
         let lookup = match self.op {
             Op::Remap { inner } => live.map(|v| (self.len / inner, v[self.src[0]] / inner)),
             Op::Gather { indices, width, .. } => Some((indices, width)),
@@ -185,9 +193,10 @@ impl Step {
             Op::GatherElements { width, .. } => Some((self.len, width)),
             _ => None,
         };
-        if let Some((count, width)) = lookup
-            && let Some(map) = slots[self.src[1]].initial.as_deref()
-        {
+        if let Some((count, width)) = lookup {
+            let Some(map) = slots[self.src[1]].initial.as_deref() else {
+                return Ok(Some(width));
+            };
             let remap = matches!(self.op, Op::Remap { .. });
             ensure!(
                 map.get(..count)
@@ -198,11 +207,11 @@ impl Step {
                 "constant index out of bounds"
             );
         }
-        Ok(())
+        Ok(None)
     }
 
     // Match arity and minimum source spans together, before weight packing or
-    // kernel selection. Data-dependent index values remain the caller's job.
+    // kernel selection. Runtime indices are checked against logical lengths.
     fn fits(&self, live: &[usize]) -> Option<bool> {
         use Op::*;
         let n = self.len;

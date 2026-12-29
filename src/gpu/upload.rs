@@ -8,17 +8,26 @@ const PAGE: usize = STAGING_BYTES / 2;
 
 // Allocate both pages before taking constants so queue writes remain a fallback.
 fn page(device: &w::Device, mapped: bool, bytes: usize) -> Option<w::Buffer> {
-    let oom = device.push_error_scope(w::ErrorFilter::OutOfMemory);
-    let validation = device.push_error_scope(w::ErrorFilter::Validation);
+    let scope = super::ErrorScopes::new(device);
     let buffer = device.create_buffer(&w::BufferDescriptor {
         label: None,
         size: bytes as u64,
         usage: w::BufferUsages::MAP_WRITE | w::BufferUsages::COPY_SRC,
         mapped_at_creation: mapped,
     });
-    let invalid = pollster::block_on(validation.pop());
-    let exhausted = pollster::block_on(oom.pop());
-    (invalid.is_none() && exhausted.is_none()).then_some(buffer)
+    scope.check().ok()?;
+    Some(buffer)
+}
+
+#[test]
+#[ignore = "requires a WGPU adapter"]
+fn invalid_allocation_does_not_poison_the_device() -> Result<()> {
+    let (_, device, _) = super::Wgpu::open()?;
+    // A mapped buffer requires a multiple of four bytes.
+    assert!(page(&device, true, 3).is_none());
+    let valid = page(&device, true, 4).expect("valid allocation after failure");
+    valid.unmap();
+    Ok(())
 }
 
 pub(crate) fn weights<T, S: Default>(

@@ -1,5 +1,4 @@
 use super::Op;
-use crate::backend::TableFormat;
 use rayon::prelude::*;
 
 // Even the worst-case partial sum of centered byte products fits in FP32.
@@ -34,33 +33,6 @@ pub(super) fn half(table: &[f32], width: usize, row: usize, col: usize, fp16: bo
 
 pub(super) fn run<'a>(op: &Op, x: &[f32], src: &dyn Fn(usize) -> &'a [f32], dst: &mut [f32]) {
     match *op {
-        Op::PackedGather {
-            width,
-            inner,
-            format,
-        } => {
-            for (row, &idx) in dst.chunks_exact_mut(inner).zip(src(1)) {
-                let i = idx as isize;
-                let i = if i < 0 { i + width as isize } else { i } as usize;
-                assert!(i < width, "gather index out of bounds");
-                if let TableFormat::Half { fp16 } = format {
-                    for (j, out) in row.iter_mut().enumerate() {
-                        *out = half(x, inner, i, j, fp16);
-                    }
-                } else {
-                    let words = &x[i * (inner / 4)..];
-                    for (out, &bits) in row.as_chunks_mut::<4>().0.iter_mut().zip(words) {
-                        *out = bits.to_le_bytes().map(|v| {
-                            if matches!(format, TableFormat::Byte { signed: true }) {
-                                f32::from(v as i8)
-                            } else {
-                                f32::from(v)
-                            }
-                        });
-                    }
-                }
-            }
-        }
         Op::MatMulNBits {
             k,
             n,

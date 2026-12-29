@@ -88,32 +88,26 @@ impl Builder {
         let mut offset = 0;
         for input in inputs {
             let end = offset + input.shape().iter().product::<usize>();
-            if matches!(
-                input.element_type(),
-                ElementType::Int32 | ElementType::Int64
-            ) {
+            // A cast from a Boolean to an integer can retain the original slot.
+            if input.element_type() != ElementType::Float32 {
                 let id = self.get(input.name())?.id;
                 if let Some(expected) = self.input_extents.remove(&id) {
                     checks.push(Check::Extent { offset, expected });
                 }
                 for step in &self.plan.steps {
                     let range = offset..end;
-                    match step.op {
-                        Op::Gather { width, .. }
-                        | Op::GatherElements { width, .. }
-                        | Op::PackedGather { width, .. }
-                            if step.src[1] == id =>
-                        {
-                            checks.push(Check::Bounds { range, width })
-                        }
-                        Op::CumSum { width, inner } if step.src[0] == id => {
-                            checks.push(Check::Prefix {
-                                range,
-                                width,
-                                inner,
-                            })
-                        }
-                        _ => {}
+                    if let Some(width) = step.op.gather_width()
+                        && step.src[1] == id
+                    {
+                        checks.push(Check::Bounds { range, width });
+                    } else if let Op::CumSum { width, inner } = step.op
+                        && step.src[0] == id
+                    {
+                        checks.push(Check::Prefix {
+                            range,
+                            width,
+                            inner,
+                        });
                     }
                 }
             }
@@ -144,10 +138,12 @@ impl Builder {
             })
             .collect();
         ensure!(!feeds.is_empty(), "graph has no inputs");
-        ensure!(
-            named.keys().all(|n| feeds.iter().any(|x| x.name == *n)),
-            "unknown input shape override"
-        );
+        for name in named.keys() {
+            ensure!(
+                feeds.iter().any(|x| x.name == *name),
+                "unknown input shape override {name}"
+            );
+        }
         let mut inputs = Vec::with_capacity(feeds.len());
         let mut slots = Vec::with_capacity(feeds.len());
         let mut total = 0usize;
@@ -201,7 +197,7 @@ impl Builder {
             let data = if shape.contains(&0)
                 && (supplied.is_some() || declared.iter().all(|d| d.value.is_some()))
             {
-                size(&shape.iter().map(|&n| n.max(1)).collect::<Dims>())?;
+                size_allow_empty(&shape)?;
                 Data {
                     id: self.buffer(Vec::new()),
                     shape: shape.clone(),
@@ -223,6 +219,7 @@ impl Builder {
         }
         ensure!(total > 0, "graph has no input data");
         let mut lookups = Vec::new();
+        let mut packed = None;
         for (node, table) in tables {
             let input = node.arg(1)?;
             let pos = inputs
@@ -252,6 +249,11 @@ impl Builder {
                 }
             }
             skip.insert(&node.output[0]);
+            // The input slot separates the caller's feeds from computed values,
+            // including lifted table rows that can themselves become indices.
+            if packed.is_none() {
+                packed = Some(self.alloc(vec![total], false)?);
+            }
             let mut shape = slots[pos].shape.clone();
             shape.push(table.width);
             let row = self.alloc(shape, false)?;
@@ -273,7 +275,13 @@ impl Builder {
         let source = if slots.len() == 1 {
             slots.pop().unwrap()
         } else {
-            let packed = self.alloc(vec![total], false)?;
+            let packed = if let Some(mut slot) = packed {
+                slot.shape[0] = total;
+                self.plan.slots[slot.id].size = size(&slot.shape)?;
+                slot
+            } else {
+                self.alloc(vec![total], false)?
+            };
             let mut offset = 0;
             for d in slots {
                 let width = self.plan.slots[d.id].size;
@@ -299,5 +307,34 @@ impl Builder {
         self.plan.input = source.id;
         self.plan.input_shape = source.shape;
         Ok((inputs, lookups))
+    }
+}
+
+#[cfg(feature = "wgpu")]
+impl ImportedPlan {
+    // Call before storage reuse. Input slots precede the packed input (or are
+    // the input itself). Their indices are checked by Inputs::prepare_with.
+    // Initializers are checked at import. Only computed indices need a device check.
+    pub(crate) fn computed_gathers(&self) -> Vec<usize> {
+        let plan = &self.0;
+        let mut checks = Vec::new();
+        for (i, step) in plan.steps.iter().enumerate() {
+            let Some(width) = step.op.gather_width() else {
+                continue;
+            };
+            let id = step.src[1];
+            if id <= plan.input || plan.slots[id].initial.is_some() {
+                continue;
+            }
+            // TopK lowers to indices followed by a gather over that same axis.
+            if let Some(prev) = plan.steps[..i].last()
+                && prev.dst == id
+                && matches!(prev.op, Op::TopK { width: n, .. } if n <= width)
+            {
+                continue;
+            }
+            checks.push(i);
+        }
+        checks
     }
 }

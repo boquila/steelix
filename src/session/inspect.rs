@@ -2,11 +2,14 @@
 mod declaration;
 use declaration::*;
 
-use super::{Session, blocks};
+use super::{Session, blocks, open_model};
 use crate::{Result, value::ElementType};
 use anyhow::{Context, bail, ensure};
 use prost::Message;
-use std::{collections::HashSet, fs::File, path::Path};
+use std::{
+    collections::{HashMap, HashSet},
+    path::Path,
+};
 
 /// Declarations in graph order, excluding initializers listed as inputs.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -16,21 +19,68 @@ pub struct ModelInfo {
     pub metadata: ModelMetadata,
 }
 
-/// Custom properties saved by the exporter in ONNX `metadata_props`.
-/// Values are strings. The runtime never interprets them.
+/// ONNX model and graph descriptions and custom properties.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct ModelMetadata(pub(super) std::collections::HashMap<String, String>);
+pub struct ModelMetadata {
+    producer: Option<String>,
+    domain: Option<String>,
+    version: Option<i64>,
+    description: Option<String>,
+    name: Option<String>,
+    graph_description: Option<String>,
+    properties: HashMap<String, String>,
+}
 
 impl ModelMetadata {
-    /// Read a property using the same API as Rust ONNX Runtime.
+    pub(super) fn take(model: &mut crate::onnx::Model) -> Self {
+        let (name, graph_description) = model
+            .graph
+            .as_mut()
+            .map(|g| (g.name.take(), g.description.take()))
+            .unwrap_or_default();
+        Self {
+            producer: model.producer.take(),
+            domain: model.domain.take(),
+            version: model.version,
+            description: model.description.take(),
+            name,
+            graph_description,
+            properties: std::mem::take(&mut model.properties),
+        }
+    }
+
+    /// Name of the exporting tool.
+    pub fn producer(&self) -> Option<&str> {
+        self.producer.as_deref()
+    }
+    pub fn domain(&self) -> Option<&str> {
+        self.domain.as_deref()
+    }
+    /// Model version assigned by the author.
+    pub fn version(&self) -> Option<i64> {
+        self.version
+    }
+    /// Model description.
+    pub fn description(&self) -> Option<&str> {
+        self.description.as_deref()
+    }
+    /// Name of the main graph.
+    pub fn name(&self) -> Option<&str> {
+        self.name.as_deref()
+    }
+    pub fn graph_description(&self) -> Option<&str> {
+        self.graph_description.as_deref()
+    }
+    /// Read an exporter-defined property from `metadata_props`.
     pub fn custom(&self, key: &str) -> Option<String> {
-        self.0.get(key).cloned()
+        self.properties.get(key).cloned()
     }
     pub fn custom_keys(&self) -> Result<Vec<String>> {
-        Ok(self.0.keys().cloned().collect())
+        Ok(self.properties.keys().cloned().collect())
     }
 }
 
+/// An input or output as declared by the ONNX graph.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TensorInfo {
     pub name: String,
@@ -39,6 +89,7 @@ pub struct TensorInfo {
     pub shape: Option<Vec<Dimension>>,
 }
 
+/// A fixed size, a symbolic name or an unspecified size.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Dimension {
     Known(usize),
@@ -78,7 +129,8 @@ impl Session {
     /// Like [Self::inspect_from_memory]. Reads the graph in bounded blocks
     /// without opening any external tensor files.
     pub fn inspect_from_file(path: impl AsRef<Path>) -> Result<ModelInfo> {
-        inspect(blocks::decode(&mut File::open(path)?)?)
+        let mut file = open_model(path.as_ref())?;
+        inspect(blocks::decode(&mut file)?)
     }
 }
 
@@ -97,7 +149,15 @@ fn inspect(mut model: Header) -> Result<ModelInfo> {
         );
     }
     Ok(ModelInfo {
-        metadata: ModelMetadata(model.properties),
+        metadata: ModelMetadata {
+            producer: model.producer,
+            domain: model.domain,
+            version: model.version,
+            description: model.description,
+            name: graph.name,
+            graph_description: graph.description,
+            properties: model.properties,
+        },
         inputs: tensors(graph.inputs, &weights)?,
         outputs: tensors(graph.outputs, &HashSet::new())?,
     })
@@ -149,15 +209,27 @@ fn dimension(d: Dim) -> Result<Dimension> {
 // declarations preserve the original dim_param strings.
 #[derive(Message)]
 struct Header {
+    #[prost(string, optional, tag = "2")]
+    producer: Option<String>,
+    #[prost(string, optional, tag = "4")]
+    domain: Option<String>,
+    #[prost(int64, optional, tag = "5")]
+    version: Option<i64>,
+    #[prost(string, optional, tag = "6")]
+    description: Option<String>,
     #[prost(message, repeated, tag = "7")]
     graphs: Vec<Graph>,
     #[prost(map = "string, string", tag = "14")]
-    properties: std::collections::HashMap<String, String>,
+    properties: HashMap<String, String>,
 }
 #[derive(Message)]
 struct Graph {
+    #[prost(string, optional, tag = "2")]
+    name: Option<String>,
     #[prost(message, repeated, tag = "5")]
     weights: Vec<Weight>,
+    #[prost(string, optional, tag = "10")]
+    description: Option<String>,
     #[prost(message, repeated, tag = "11")]
     inputs: Vec<Value>,
     #[prost(message, repeated, tag = "12")]

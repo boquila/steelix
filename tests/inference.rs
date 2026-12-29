@@ -8,6 +8,32 @@ const MODEL: &str = "tests/fixtures/linear.onnx";
 const CASES: [([f32; 2], [f32; 3]); 2] =
     [([2., -3.], [-9., -11., -13.]), ([-1., 4.], [16., 18., 20.])];
 
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn input_names_need_no_type_annotations() {
+    let input = || TensorRef::from_slice([], &[1.]).unwrap();
+    let name = String::from("x");
+    let named = inputs![name => input()];
+    assert_eq!(named.0.unwrap(), name);
+    assert!(inputs![input()].0.is_none());
+    assert!(inputs![input(), input()][1].0.is_none());
+    assert_eq!(inputs![name => input(), "y" => input()][1].0, Some("y"));
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn missing_model_reports_path_and_io_error() {
+    let path = "tests/fixtures/missing.onnx";
+    for error in [
+        Session::from_file(path).err(),
+        Session::inspect_from_file(path).err(),
+    ] {
+        let error = error.expect("expected a missing model");
+        assert!(error.to_string().contains(path));
+        assert!(error.is::<std::io::Error>());
+    }
+}
+
 fn check_both_apis(mut session: Session) -> Result<()> {
     let input = TensorRef::from_slice([1, 2], &[0.; 2])?;
     assert!(session.run(inputs!["wrong" => input]).is_err());
@@ -37,6 +63,21 @@ fn check_both_apis(mut session: Session) -> Result<()> {
         assert_eq!(Some(tensor.as_slice().as_ptr()), storage);
         assert!(outputs.next().is_none());
     }
+    Ok(())
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn supplied_shapes_must_match_the_batch() -> Result<()> {
+    let batch = || Session::builder().with_batch_size(2);
+    for builder in [
+        batch().with_input_shape([1, 2]),
+        batch().with_input_shapes([("x", [3, 2])]),
+    ] {
+        assert!(builder.commit_from_file(MODEL).is_err());
+    }
+    let session = batch().with_input_shape([2, 2]).commit_from_file(MODEL)?;
+    assert_eq!(session.inputs()[0].shape(), [2, 2]);
     Ok(())
 }
 
@@ -76,9 +117,22 @@ fn check_lookup(out: steelix::session::SessionOutputs<'_>) {
     assert_eq!(out["bytes"].data(), TensorData::UInt8(&[0, 1]));
 }
 
+const LOOKUP: &[u8] = include_bytes!("fixtures/lookup.onnx");
+const WEIGHTS: &[(&str, &[u8])] = &[("table.bin", include_bytes!("fixtures/table.bin"))];
+
+#[cfg_attr(target_family = "wasm", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_family = "wasm"), test)]
+fn external_lookup() -> Result<()> {
+    let mut session = Session::builder()
+        .with_batch_size(2)
+        .commit_from_memory_with_weights(LOOKUP, WEIGHTS)?;
+    check_lookup(session.run(lookup_inputs(&[-1, 0]))?);
+    Ok(())
+}
+
 #[cfg(not(target_family = "wasm"))]
 #[test]
-fn external_lookup() -> Result<()> {
+fn external_lookup_from_file() -> Result<()> {
     let mut session = Session::builder()
         .with_batch_size(2)
         .commit_from_file("tests/fixtures/lookup.onnx")?;
@@ -94,18 +148,6 @@ mod browser {
     wasm_bindgen_test::wasm_bindgen_test_configure!(run_in_browser);
 
     const MODEL: &[u8] = include_bytes!("fixtures/linear.onnx");
-
-    const LOOKUP: &[u8] = include_bytes!("fixtures/lookup.onnx");
-    const WEIGHTS: &[(&str, &[u8])] = &[("table.bin", include_bytes!("fixtures/table.bin"))];
-
-    #[wasm_bindgen_test]
-    fn external_lookup() -> Result<()> {
-        let mut cpu = Session::builder()
-            .with_batch_size(2)
-            .commit_from_memory_with_weights(LOOKUP, WEIGHTS)?;
-        check_lookup(cpu.run(lookup_inputs(&[-1, 0]))?);
-        Ok(())
-    }
 
     #[cfg(feature = "wgpu")]
     #[wasm_bindgen_test]
@@ -161,7 +203,7 @@ mod browser {
             let outputs = session.infer(&input).await?;
             assert_eq!(outputs.len(), 1);
             assert_eq!(outputs[0].shape(), [1, 3]);
-            assert_eq!(outputs[0].as_slice(), expected);
+            assert_eq!(outputs["y"].as_slice(), expected);
         }
         Ok(())
     }

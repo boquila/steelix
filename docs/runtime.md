@@ -67,8 +67,8 @@ Use trusted graphs with nodes in dependency order. Steelix skips full schema val
 
 | Feature | Limits |
 | --- | --- |
-| Opset | 11+. Opsets 7–10 support common image and matrix operations with original attributes. Slice requires one axis and unit steps. Unsupported signatures fail on import. |
-| Weights | FP32, INT32, INT64, INT8, UINT8 or Boolean. For external files, use graph-relative paths and `commit_from_file`. |
+| Opset | 11+. Opsets 7–10 support common image and matrix operations with original attributes, including single-axis Slice with unit steps. |
+| Weights | FP32, INT32, INT64, INT8, UINT8 or Boolean. Resolve relative paths with `commit_from_file` or pass bytes to `commit_from_memory_with_weights`. |
 | Inputs | Contiguous FP32, INT32, INT64 or Boolean. Up to 8 dimensions, fixed per session. Set named shapes with `with_input_shapes`. |
 | Outputs | FP32, UINT8, INT32, INT64 and Boolean |
 | Fixed-shape graphs | IDs and intermediate integers must fit exactly in FP32. Integer outputs must lie strictly between −2²⁴ and 2²⁴. |
@@ -77,21 +77,21 @@ Use trusted graphs with nodes in dependency order. Steelix skips full schema val
 
 `Unique`, `NonZero`, `ScatterElements`, bounded `Loop` and time-major `LSTM` require opset 13+, embedded weights and FP32 or INT64 inputs and outputs. Skip `with_batch_size`. Read shapes after inference.
 
-Use CPU or native WGPU. WGPU requires 64-bit integer and floating-point shaders and immediate data. Browser WebGPU requires fixed intermediate shapes.
+Use CPU or Vulkan with 64-bit integer and floating-point shaders and 16 bytes of immediate data. Direct3D 12, Metal and browser WebGPU require fixed intermediate shapes.
 
 ## Inspect a model
 
-`Session::inspect_from_file(path)?` and `Session::inspect_from_memory(bytes)?` read names, types, dimensions and metadata. To check operators and external weights, [load the model](cli.md#will-it-load).
+`Session::inspect_from_file(path)?` and `Session::inspect_from_memory(bytes)?` read declarations without weights. [Load the model](cli.md#will-it-load) and use `session.inputs()` for required inputs.
 
 | Goal | API |
 | --- | --- |
-| Exporter settings | `session.metadata()?.custom("task")` or `Session::inspect_from_file(path)?.metadata` |
+| Metadata | `session.metadata()?` exposes `name()`, `producer()`, `version()`, `domain()`, descriptions and `custom("task")`. |
 | Compiled output | `session.outputs()[0].element_type()` and `.shape()` |
 | Model order | `outputs.keys()`, `outputs.iter()` or `for (name, tensor) in &outputs` |
 | Exactly two outputs | `let [boxes, masks] = outputs.as_array()?;` |
 | Name | `outputs.get("output0")` searches without allocating. `outputs["output0"]` panics if absent. |
 | Unknown type | Match `tensor.data()` against `TensorData::Float32(values)`, `Int64`, `Int32`, `UInt8`, `Bool` and `_`. Values are borrowed slices. |
-| Typed output | `let (shape, scores) = outputs[0].try_extract_tensor::<f32>()?;` or `outputs["name"].try_extract_array::<i64>()?`. `try_extract_tensor::<T>()` preserves the ONNX type. `as_slice()` exposes FP32 values. |
+| Typed output | `let (shape, ids) = outputs[0].try_extract_tensor::<i64>()?;` preserves integers. `as_slice()` exposes FP32 and can round large IDs. |
 
 ## Benchmark inputs
 
@@ -142,7 +142,7 @@ let session = steelix::Session::builder()
 | --- | --- |
 | Short final batch | `session.into_padded_batches()?` repeats the last sample and drops padded results. One FP32 input. |
 | Parallelism | `session.execution_batch_size()` counts samples processed together, sometimes fewer than requested. |
-| Set dimensions | HerdNet `.with_input_shape([2, 3, 512, 512])` or AudioBirds `.with_input_shape([2, 1, 224, 469])` |
+| Set dimensions | `.with_input_shape([4, 3, 512, 512])`. The first dimension must match `with_batch_size` when set. |
 | Compare batching | [BoquilaHub](hub.md) · [Ultralytics](ultralytics.md) · [Other models](other.md) |
 
 ## ONNX operators
@@ -179,7 +179,7 @@ Slot sizes are capacities in floats. Step lengths specify output size. Copies ca
 | --- | --- |
 | [Importer](../src/import.rs) | Resolves shapes, packs weights, uses channels-last spatial storage and fuses Conv/Sigmoid/Mul into Conv with SiLU. |
 | [Memory planner](../src/arena.rs) | CPU and Vulkan HAL reuse ranges after the last read. Other backends reuse whole slots. Outputs stay live through readback. |
-| [Caller-built plans](../src/backend/direct.rs) | CPU and WGPU validate slot capacities, input counts and operand shapes during compilation. Supply valid runtime indices and exact buffer sizes. |
+| [Caller-built plans](../src/backend/direct.rs) | CPU and WGPU check slot capacities, shapes, buffer lengths and lookup indices. |
 | [CPU](../src/cpu) | Reuses Rayon workers, tensors and AVX-512 packed weights. Eligible 3×3 filters share Winograd scratch storage. |
 | [WGPU](../src/gpu) | Reuses pipelines, bind groups and buffers. Portable WGPU records one pass per call. Fused attention avoids the full score matrix. |
 | [Vulkan upload](../src/gpu/replay/weights.rs) | Reuses CPU filter storage. Large uploads overlap CPU preparation and GPU copies across two pages (8 MiB total), freed before inference. |

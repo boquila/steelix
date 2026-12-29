@@ -1,13 +1,23 @@
 //! ONNX external initializers share files. Decode bounded ranges into final
 //! weight buffers without keeping a second, file-sized byte allocation alive.
 use super::*;
-pub(super) use source::Files;
-use source::Reader;
-pub(crate) use source::Weights;
 use std::{
-    io::{Read, Seek, SeekFrom},
+    io::Read,
     path::{Component, Path},
 };
+
+#[derive(Clone, Copy)]
+pub(crate) enum Weights<'a> {
+    #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+    Directory(&'a Path),
+    Memory(&'a [(&'a str, &'a [u8])]),
+}
+
+pub(super) enum Files<'a> {
+    #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+    Directory(&'a Path, HashMap<String, std::fs::File>),
+    Memory(HashMap<&'a Path, &'a [u8]>),
+}
 
 fn relative(name: &str) -> Result<&Path> {
     let path = Path::new(name);
@@ -21,98 +31,89 @@ fn relative(name: &str) -> Result<&Path> {
     Ok(path)
 }
 
-#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
-mod source {
-    use super::*;
-    use std::{collections::hash_map::Entry, fs::File};
+fn key(name: &str) -> Result<&Path> {
+    let path = relative(name)?;
+    // In-memory keys use forward slashes on every platform.
+    ensure!(
+        !name.contains(['\\', ':', '\0']) && !name.ends_with('/') && path.file_name().is_some(),
+        "expected a relative external weight filename"
+    );
+    Ok(path.strip_prefix(".").unwrap_or(path))
+}
 
-    pub(crate) type Weights<'a> = Option<&'a Path>;
-    pub(super) type Reader<'a> = File;
-
-    pub(crate) struct Files<'a> {
-        directory: Weights<'a>,
-        opened: HashMap<String, File>,
+impl<'a> Files<'a> {
+    pub(super) fn new(weights: Option<Weights<'a>>) -> Result<Self> {
+        let files = match weights {
+            #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+            Some(Weights::Directory(path)) => return Ok(Self::Directory(path, HashMap::new())),
+            Some(Weights::Memory(files)) => files,
+            None => &[],
+        };
+        let mut opened = HashMap::new();
+        for &(name, bytes) in files {
+            ensure!(
+                opened.insert(key(name)?, bytes).is_none(),
+                "duplicate external weight file {name}"
+            );
+        }
+        Ok(Self::Memory(opened))
     }
 
-    impl<'a> Files<'a> {
-        pub(crate) fn new(directory: Weights<'a>) -> Result<Self> {
-            Ok(Self {
-                directory,
-                opened: HashMap::new(),
-            })
-        }
-
-        pub(super) fn open(&mut self, name: &str) -> Result<(&mut File, u64)> {
-            let directory = self
-                .directory
-                .context("external weights require commit_from_file")?;
-            let path = relative(name)?;
-            let file = match self.opened.entry(name.to_string()) {
-                Entry::Occupied(e) => e.into_mut(),
-                Entry::Vacant(e) => {
-                    let root = directory.canonicalize()?;
-                    let full = root.join(path).canonicalize()?;
-                    ensure!(
-                        full.starts_with(root) && full.is_file(),
-                        "external weight file outside model directory"
-                    );
-                    let mut options = File::options();
-                    options.read(true);
-                    #[cfg(windows)]
-                    {
-                        use std::os::windows::fs::OpenOptionsExt;
-                        options.share_mode(1); // FILE_SHARE_READ
+    fn open(&mut self, name: &str) -> Result<(Reader<'_>, u64)> {
+        match self {
+            Self::Memory(files) => {
+                let bytes = files.get(key(name)?).with_context(|| format!(
+                    "missing external weight file {name}, use commit_from_file or commit_from_memory_with_weights"
+                ))?;
+                Ok((Reader::Memory(bytes), bytes.len() as u64))
+            }
+            #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+            Self::Directory(directory, opened) => {
+                use std::collections::hash_map::Entry;
+                let path = relative(name)?;
+                let file = match opened.entry(name.to_string()) {
+                    Entry::Occupied(e) => e.into_mut(),
+                    Entry::Vacant(e) => {
+                        let root = directory.canonicalize()?;
+                        let full = root.join(path).canonicalize()?;
+                        ensure!(
+                            full.starts_with(root) && full.is_file(),
+                            "external weight file outside model directory"
+                        );
+                        let mut options = std::fs::File::options();
+                        options.read(true);
+                        #[cfg(windows)]
+                        {
+                            use std::os::windows::fs::OpenOptionsExt;
+                            options.share_mode(1); // FILE_SHARE_READ
+                        }
+                        e.insert(options.open(full)?)
                     }
-                    e.insert(options.open(full)?)
-                }
-            };
-            let end = file.metadata()?.len();
-            Ok((file, end))
+                };
+                let end = file.metadata()?.len();
+                Ok((Reader::File(file), end))
+            }
         }
     }
 }
 
-#[cfg(all(target_family = "wasm", target_os = "unknown"))]
-mod source {
-    use super::*;
-    use std::io::Cursor;
+enum Reader<'a> {
+    #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+    File(&'a mut std::fs::File),
+    Memory(&'a [u8]),
+}
 
-    pub(crate) type Weights<'a> = Option<&'a [(&'a str, &'a [u8])]>;
-    pub(super) type Reader<'a> = Cursor<&'a [u8]>;
-
-    pub(crate) struct Files<'a> {
-        opened: HashMap<&'a Path, Reader<'a>>,
-    }
-
-    fn key(name: &str) -> Result<&Path> {
-        let path = relative(name)?;
-        // Browser keys use forward slashes even on Windows.
-        ensure!(
-            !name.contains(['\\', ':', '\0']) && !name.ends_with('/') && path.file_name().is_some(),
-            "expected a relative external weight filename"
-        );
-        Ok(path.strip_prefix(".").unwrap_or(path))
-    }
-
-    impl<'a> Files<'a> {
-        pub(crate) fn new(weights: Weights<'a>) -> Result<Self> {
-            let mut opened = HashMap::new();
-            for &(name, bytes) in weights.unwrap_or_default() {
-                ensure!(
-                    opened.insert(key(name)?, Cursor::new(bytes)).is_none(),
-                    "duplicate external weight file {name}"
-                );
+impl Reader<'_> {
+    // The full byte range is checked against this source in resolve.
+    fn read<T: bytemuck::Pod>(self, start: u64, len: usize) -> Result<Vec<T>> {
+        match self {
+            Self::Memory(bytes) => values(&bytes[start as usize..], len),
+            #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+            Self::File(file) => {
+                use std::io::{Seek, SeekFrom};
+                file.seek(SeekFrom::Start(start))?;
+                values(file, len)
             }
-            Ok(Self { opened })
-        }
-
-        pub(super) fn open(&mut self, name: &str) -> Result<(&mut Reader<'a>, u64)> {
-            let file = self
-                .opened
-                .get_mut(key(name)?)
-                .with_context(|| format!("missing external weight file {name}"))?;
-            let end = file.get_ref().len() as u64;
-            Ok((file, end))
         }
     }
 }
@@ -145,7 +146,6 @@ enum Storage {
         view: memmap2::Mmap,
         _lock: std::fs::File,
     },
-    #[cfg(not(windows))]
     Floats(Vec<f32>),
     Bytes {
         values: prost::bytes::Bytes,
@@ -175,9 +175,9 @@ impl Table {
         }
     }
 
-    fn new(file: &mut Reader<'_>, start: u64, rows: usize, width: usize) -> Result<Self> {
+    fn new(source: Reader<'_>, start: u64, rows: usize, width: usize) -> Result<Self> {
         #[cfg(windows)]
-        {
+        if let Reader::File(file) = source {
             // SAFETY: this is a regular file opened with FILE_SHARE_READ only.
             // Retaining its handle denies writers and truncation for the entire
             // lifetime of the mapping. The range was checked before mapping.
@@ -187,25 +187,20 @@ impl Table {
                     .len(rows * width * 4)
                     .map(&*file)?
             };
-            Ok(Self {
+            return Ok(Self {
                 rows,
                 width,
                 storage: Storage::Mapped {
                     view,
                     _lock: file.try_clone()?,
                 },
-            })
+            });
         }
-        #[cfg(not(windows))]
-        {
-            file.seek(SeekFrom::Start(start))?;
-            let values = values(file, rows * width)?;
-            Ok(Self {
-                rows,
-                width,
-                storage: Storage::Floats(values),
-            })
-        }
+        Ok(Self {
+            rows,
+            width,
+            storage: Storage::Floats(source.read(start, rows * width)?),
+        })
     }
 
     pub(super) fn copy(&self, index: usize, dst: &mut [f32]) {
@@ -220,7 +215,6 @@ impl Table {
                     *out = f32::from_le_bytes(bits);
                 }
             }
-            #[cfg(not(windows))]
             Storage::Floats(values) => dst.copy_from_slice(&values[start..][..self.width]),
             Storage::Bytes { values, signed } => {
                 for (out, &v) in dst.iter_mut().zip(&values[start..][..self.width]) {
@@ -269,7 +263,9 @@ impl Files<'_> {
                 2 | 3 | 9 => 1,
                 other => bail!("unsupported external tensor type {other}"),
             };
-        let (file, end) = self.open(name)?;
+        let (file, end) = self
+            .open(name)
+            .with_context(|| format!("opening external weights {name}"))?;
         let length = match attrs.get("length") {
             Some(n) => n.parse::<u64>()?,
             None => end.saturating_sub(start),
@@ -286,12 +282,11 @@ impl Files<'_> {
                 t.dims[1] as usize,
             )?));
         }
-        file.seek(SeekFrom::Start(start))?;
         match t.dtype {
-            1 => t.floats = values(file, len)?,
-            6 => t.int32_data = values(file, len)?,
-            7 => t.ints = values(file, len)?,
-            2 | 3 | 9 => t.raw = values::<u8>(file, len)?.into(),
+            1 => t.floats = file.read(start, len)?,
+            6 => t.int32_data = file.read(start, len)?,
+            7 => t.ints = file.read(start, len)?,
+            2 | 3 | 9 => t.raw = file.read::<u8>(start, len)?.into(),
             _ => unreachable!(),
         }
         Ok(None)

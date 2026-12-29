@@ -112,7 +112,7 @@ fn if_locals_do_not_change_division_in_another_scope() -> crate::Result<()> {
         for key in ["then_branch", "else_branch"] {
             branch.attrs.push(Attr {
                 name: key.into(),
-                g: Some(Graph {
+                g: Some(Box::new(Graph {
                     nodes: nodes.clone(),
                     initializers: initializers.clone(),
                     outputs: vec![Value {
@@ -120,7 +120,7 @@ fn if_locals_do_not_change_division_in_another_scope() -> crate::Result<()> {
                         ..Default::default()
                     }],
                     ..Default::default()
-                }),
+                })),
                 ..Default::default()
             });
         }
@@ -785,14 +785,14 @@ fn resize_argmax_observers_and_virtual_extent() -> crate::Result<()> {
             for attr in ["then_branch", "else_branch"] {
                 branch.attrs.push(Attr {
                     name: attr.into(),
-                    g: Some(Graph {
+                    g: Some(Box::new(Graph {
                         nodes: vec![node("Identity", &["scores"], &["copy"])],
                         outputs: vec![Value {
                             name: "copy".into(),
                             ty: None,
                         }],
                         ..Default::default()
-                    }),
+                    })),
                     ..Default::default()
                 });
             }

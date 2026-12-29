@@ -40,19 +40,19 @@ impl SessionBuilder {
     }
 
     /// Supply external files by ONNX location, as for the Wasm CPU.
-    #[cfg(target_os = "unknown")]
     pub async fn commit_webgpu_from_memory_with_weights(
         self,
         bytes: &[u8],
         weights: &[(&str, &[u8])],
     ) -> Result<WebGpuSession> {
-        self.webgpu(bytes, Some(weights)).await
+        self.webgpu(bytes, Some(crate::import::Weights::Memory(weights)))
+            .await
     }
 
     async fn webgpu(
         self,
         bytes: &[u8],
-        weights: crate::import::Weights<'_>,
+        weights: Option<crate::import::Weights<'_>>,
     ) -> Result<WebGpuSession> {
         let instance = w::Instance::new(w::InstanceDescriptor::new_without_display_handle());
         let adapter = instance
@@ -76,7 +76,7 @@ impl SessionBuilder {
                 ..Default::default()
             })
             .await?;
-        let scope = device.push_error_scope(w::ErrorFilter::Validation);
+        let scope = super::ErrorScopes::new(&device);
         let result = self.specialize(
             || Ok(Model::decode(bytes)?),
             weights,
@@ -119,9 +119,7 @@ impl SessionBuilder {
                 })
             },
         );
-        if let Some(error) = scope.pop().await {
-            anyhow::bail!("WebGPU validation: {error}")
-        }
+        scope.finish().await?;
         let (mut session, metadata) = result?;
         session.metadata = metadata;
         Ok(session)
@@ -162,10 +160,10 @@ impl WebGpuSession {
         }
     }
 
-    /// Run one contiguous FP32 input. Use [Self::run] for named or typed feeds.
-    pub async fn infer(&mut self, data: &[f32]) -> Result<&[Tensor]> {
+    /// Run one contiguous FP32 input and borrow named outputs as in [Session::infer].
+    pub async fn infer(&mut self, data: &[f32]) -> Result<SessionOutputs<'_>> {
         let input = self.inputs.single(data)?;
-        Ok(self.run((None, input)).await?.0)
+        self.run((None, input)).await
     }
 
     /// Validate and pack feeds exactly as [Session::run] does, then await GPU readback.
@@ -218,7 +216,6 @@ impl Runner {
             anyhow::bail!("WebGPU validation: {error}")
         }
         ready.await??;
-        super::read_outputs(&slice.get_mapped_range()?, outputs, sample, repeats);
-        Ok(())
+        super::read_outputs(&slice.get_mapped_range()?, outputs, sample, repeats)
     }
 }

@@ -83,8 +83,7 @@ pub(super) fn restore(
         for chunk in bytemuck::cast_slice_mut::<f32, u8>(&mut data).chunks_mut(STAGING_BYTES) {
             let end = offset + chunk.len() as u64;
             let (tx, rx) = sync_channel(1);
-            let oom = device.push_error_scope(w::ErrorFilter::OutOfMemory);
-            let validation = device.push_error_scope(w::ErrorFilter::Validation);
+            let scope = crate::gpu::ErrorScopes::new(device);
             w::util::DownloadBuffer::read_buffer(
                 device,
                 queue,
@@ -93,11 +92,7 @@ pub(super) fn restore(
                     let _ = tx.send(result);
                 },
             );
-            let invalid = pollster::block_on(validation.pop());
-            let exhausted = pollster::block_on(oom.pop());
-            if let Some(error) = invalid.or(exhausted) {
-                return Err(error.into());
-            }
+            scope.check()?;
             device.poll(w::PollType::wait_indefinitely())?;
             chunk.copy_from_slice(&rx.recv()??);
             offset = end;

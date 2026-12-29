@@ -56,20 +56,21 @@ fn model(shape: &[i64], nodes: Vec<Node>, initializers: Vec<Tensor>, outputs: &[
                 ty: None,
             })
             .collect(),
+        ..Default::default()
     };
     Model {
-        properties: Default::default(),
         graph: Some(graph),
         opsets: vec![Opset {
             domain: String::new(),
             version: 19,
         }],
+        ..Default::default()
     }
     .encode_to_vec()
 }
 
 #[test]
-fn custom_properties_match_before_and_after_loading() -> crate::Result<()> {
+fn model_metadata_matches_before_and_after_loading() -> crate::Result<()> {
     let bytes = model(
         &[1, 2],
         vec![node("Relu", &["x"], &["out"])],
@@ -79,9 +80,24 @@ fn custom_properties_match_before_and_after_loading() -> crate::Result<()> {
     let mut m = Model::decode(bytes.as_slice())?;
     let graph = m.graph.as_mut().unwrap();
     graph.outputs[0].ty = graph.inputs[0].ty.clone();
+    graph.name = Some("relu".into());
+    graph.description = Some("Negative values become zero".into());
+    m.producer = Some("exporter".into());
+    m.domain = Some("org.example".into());
+    m.version = Some(0);
+    m.description = Some("Activation model".into());
     m.properties.insert("classes".into(), "海, rive".into());
     let bytes = m.encode_to_vec();
     let info = Session::inspect_from_memory(&bytes)?;
+    assert_eq!(info.metadata.producer(), Some("exporter"));
+    assert_eq!(info.metadata.domain(), Some("org.example"));
+    assert_eq!(info.metadata.version(), Some(0));
+    assert_eq!(info.metadata.description(), Some("Activation model"));
+    assert_eq!(info.metadata.name(), Some("relu"));
+    assert_eq!(
+        info.metadata.graph_description(),
+        Some("Negative values become zero")
+    );
     assert_eq!(info.metadata.custom("classes").as_deref(), Some("海, rive"));
     assert_eq!(info.metadata.custom_keys()?, ["classes"]);
     assert_eq!(info.metadata.custom("absent"), None);
@@ -89,6 +105,18 @@ fn custom_properties_match_before_and_after_loading() -> crate::Result<()> {
         .with_batch_size(2)
         .commit_from_memory(&bytes)?;
     assert_eq!(&info.metadata, s.metadata()?);
+    #[cfg(not(target_family = "wasm"))]
+    {
+        use std::{fs, io::Write};
+        let path =
+            std::env::temp_dir().join(format!("steelix-metadata-{}.onnx", std::process::id()));
+        fs::File::create_new(&path)?.write_all(&bytes)?;
+        let inspected = Session::inspect_from_file(&path);
+        let loaded = Session::from_file(&path);
+        fs::remove_file(path)?;
+        assert_eq!(inspected?, info);
+        assert_eq!(loaded?.metadata()?, &info.metadata);
+    }
     Ok(())
 }
 
@@ -650,6 +678,79 @@ fn integers(name: &str, values: &[i64]) -> Tensor {
         ints: values.into(),
         ..Default::default()
     }
+}
+
+#[test]
+fn omitted_slice_axes_and_clip_minimum() -> crate::Result<()> {
+    let bytes = model(
+        &[3],
+        vec![
+            node("Slice", &["x", "start", "end", "", "step"], &["rev"]),
+            node("Clip", &["rev", "", "max"], &["y"]),
+        ],
+        vec![
+            integers("start", &[-1]),
+            integers("end", &[i64::MIN]),
+            integers("step", &[-1]),
+            floats("max", &[], &[2.]),
+        ],
+        &["y"],
+    );
+    let mut session = Session::from_memory(&bytes)?;
+    assert_eq!(session.infer(&[-1., 1., 3.])?[0].as_slice(), [2., 1., -1.]);
+    Ok(())
+}
+
+#[test]
+fn empty_slice_and_expand_return_errors() {
+    for nodes in [
+        vec![
+            node("ConstantOfShape", &["zero"], &["empty"]),
+            node("Slice", &["empty", "step", "end", "zero", "step"], &["y"]),
+        ],
+        vec![node("Expand", &["x", "zero"], &["y"])],
+    ] {
+        let bytes = model(
+            &[1],
+            nodes,
+            vec![
+                integers("zero", &[0]),
+                integers("step", &[-1]),
+                integers("end", &[i64::MIN]),
+            ],
+            &["y"],
+        );
+        assert!(Session::from_memory(&bytes).is_err());
+    }
+}
+
+#[test]
+fn import_overflow_in_empty_constants_returns_an_error() {
+    for (nodes, init) in [
+        (
+            vec![node("Transpose", &["empty"], &["y"])],
+            floats("empty", &[0, i64::MAX, 3], &[]),
+        ),
+        (
+            vec![node("ConstantOfShape", &["dims"], &["y"])],
+            integers("dims", &[i64::MAX, 3, 0]),
+        ),
+    ] {
+        let bytes = model(&[1], nodes, vec![init], &["y"]);
+        assert!(Session::from_memory(&bytes).is_err());
+    }
+}
+
+#[test]
+fn import_overflow_in_pad_coordinates_returns_an_error() {
+    // The two pads cancel to -1, but the first input coordinate exceeds INT64.
+    let bytes = model(
+        &[2],
+        vec![node("Pad", &["x", "pads"], &["y"])],
+        vec![integers("pads", &[i64::MIN, i64::MAX])],
+        &["y"],
+    );
+    assert!(Session::from_memory(&bytes).is_err());
 }
 
 #[test]
@@ -2822,7 +2923,7 @@ fn import_preserves_weights_and_intermediates_captured_by_a_branch() {
     for name in ["then_branch", "else_branch"] {
         branch.attrs.push(Attr {
             name: name.into(),
-            g: Some(Graph {
+            g: Some(Box::new(Graph {
                 nodes: vec![
                     node("Identity", &["w"], &["result"]),
                     node("Identity", &["z"], &["raw"]),
@@ -2834,7 +2935,7 @@ fn import_preserves_weights_and_intermediates_captured_by_a_branch() {
                     })
                     .into(),
                 ..Default::default()
-            }),
+            })),
             ..Default::default()
         });
     }

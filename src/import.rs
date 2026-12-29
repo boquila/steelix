@@ -51,6 +51,15 @@ fn size(shape: &[usize]) -> Result<usize> {
     );
     Ok(n)
 }
+// Even without a payload, strides and partial products must fit.
+fn size_allow_empty(shape: &[usize]) -> Result<usize> {
+    if shape.contains(&0) {
+        size(&shape.iter().map(|&n| n.max(1)).collect::<Dims>())?;
+        Ok(0)
+    } else {
+        size(shape)
+    }
+}
 fn axis(a: i64, rank: usize) -> Result<usize> {
     let i = if a < 0 { rank as i64 + a } else { a };
     ensure!((0..rank as i64).contains(&i), "invalid axis {a}");
@@ -356,7 +365,7 @@ pub(crate) fn load_from(
     m: Model,
     shape: Option<Dims>,
     batch: Option<usize>,
-    weights: Weights<'_>,
+    weights: Option<Weights<'_>>,
     named: &HashMap<String, Dims>,
     choice: &mut PathChoice,
 ) -> Result<Loaded> {
@@ -739,7 +748,7 @@ impl Builder {
     }
     fn constant(&mut self, key: &str, t: Tensor) -> Result<()> {
         let shape = dims(&t.dims)?;
-        let len = if shape.contains(&0) { 0 } else { size(&shape)? };
+        let len = size_allow_empty(&shape)?;
         match t.dtype {
             1..=3 | 9 => {
                 let v = if t.dtype != 1 {
