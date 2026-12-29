@@ -25,12 +25,12 @@ pub(super) fn rms(
             format!(
                 "@group(0) @binding(2) var<storage,read> skip:array<{ty}>;
                  @group(0) @binding(3) var<storage,read> runs:array<u32>;{}",
-                super::ROW_ROUND
+                super::ROUND4
             ),
             4,
             format!("runs[{}u+row]", inverse_offset(rows)),
             format!(
-                "let y=rounded(a[base+j]*inv*scale[j]);
+                "let y=rounded(a[base+j]*inv*scale[j],g.z);
                  let o=row*{cols}u+j;
                  dst[o]={sum};"
             ),

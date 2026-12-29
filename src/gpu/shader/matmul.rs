@@ -902,7 +902,7 @@ pub(super) fn projection(
     let activation = if matches!(store, Store::PackedGate) {
         format!(
             "{}fn gelu(x:f32)->f32{{return {};}}",
-            super::ROW_ROUND,
+            super::ROUND4,
             super::ops::TANH_GELU
         )
     } else if let Store::Gelu(kind) = store {
@@ -1036,9 +1036,9 @@ pub(super) fn projection(
                 "{{let idx=start+l.y+{}u;
                 if(idx<runCount){{
                     let o=idx*{pitch}u+j;
-                    let v=rounded(z{r});
+                    let v=rounded(z{r},id.z);
                     let activated=vec4<f32>(gelu(v.x),gelu(v.y),gelu(v.z),gelu(v.w));
-                    dst[o]=rounded(activated)*y{r};
+                    dst[o]=rounded(activated,id.z)*y{r};
                 }}}}",
                 r * th
             )

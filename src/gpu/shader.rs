@@ -11,19 +11,19 @@ mod transformer_tests;
 mod transpose;
 use std::fmt::Write;
 
-// Preserve the rounding of an intermediate FP32 store in fused row kernels.
-// The first row offset is always zero. XOR keeps DX12 from fusing across
-// this point and preserves every bit, including the sign of zero.
-const ROW_ROUND: &str = "
-    fn rounded(v:vec4<f32>)->vec4<f32>{
-        return bitcast<vec4<f32>>(bitcast<vec4<u32>>(v)^vec4<u32>(runs[1u]));
+// All dispatches are 2D, so z is zero at runtime. XOR preserves every bit
+// while preventing DX12 from fusing or regrouping across an FP32 rounding
+// point. The scalar quotient below needs the same guarantee.
+const ROUND4: &str = "
+    fn rounded(v:vec4<f32>,z:u32)->vec4<f32>{
+        return bitcast<vec4<f32>>(bitcast<vec4<u32>>(v)^vec4<u32>(z));
     }";
 
 // GPU division can round the reciprocal before multiplying. Correct the
 // quotient before rounding to a byte, especially at half-integer boundaries.
 const QUANT_DIV: &str = "
-    fn ratio(x:f32,y:f32)->f32 {
-        let q=x/y;
+    fn ratio(x:f32,y:f32,z:u32)->f32 {
+        let q=bitcast<f32>(bitcast<u32>(x/y)^z);
         if (bitcast<u32>(q)&0x7fffffffu)>=0x7f800000u { return q; }
         return q+fma(-q,y,x)/y;
     }";
@@ -449,7 +449,7 @@ fn standard(s: &Step, kernel: &super::Kernel<'_>, target: Target<'_>) -> Program
                 code.push_str(QUANT_DIV);
                 let min = if *signed { -128 } else { 0 };
                 format!(
-                    "{j}dst[i]=clamp(round(ratio(a[i],b[j]))+bias[j],{min}.0,{}.0);",
+                    "{j}dst[i]=clamp(round(ratio(a[i],b[j],id.z))+bias[j],{min}.0,{}.0);",
                     min + 255
                 )
             } else {

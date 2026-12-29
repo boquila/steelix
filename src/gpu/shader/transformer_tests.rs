@@ -1060,6 +1060,11 @@ fn check_tall_convolution(c: Conv) {
 #[test]
 #[ignore = "requires a WGPU adapter"]
 fn transformer_ops_on_wgpu() {
+    let xs = [-100., -2., -1e-8, 0., 1e-8, 0.00025, 2., 100.];
+    let y = evaluate(Op::Map(Map::Tanh), &[&xs], xs.len());
+    for (x, &value) in xs.into_iter().zip(y.as_slice()) {
+        assert!((value - x.tanh()).abs() < 1e-6);
+    }
     let x = [-1., 2., 3., 4., 1., 6., 0., -1., 1., 1., 2., 2.];
     check(
         Op::CumSum { width: 3, inner: 2 },

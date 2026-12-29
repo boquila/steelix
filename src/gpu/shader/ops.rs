@@ -59,7 +59,13 @@ pub(super) fn body(op: &Op, count: &mut usize, check: &str) -> String {
                 Map::Exp => "exp(x)",
                 Map::Log => "log(x)",
                 Map::Sqrt => "sqrt(x)",
-                Map::Tanh => "tanh(x)",
+                // DXC's tanh loses accuracy even at x=2. A nonpositive
+                // exponent avoids overflow. Near zero tanh rounds to x.
+                Map::Tanh => {
+                    return "let x=a[i];let z=exp(-2.0*abs(x));
+                        dst[i]=select(sign(x)*(1.0-z)/(1.0+z),x,abs(x)<0.00025);"
+                        .into();
+                }
                 Map::ClassIndex(k) => {
                     return format!(
                         "let x=a[i];dst[i]=select(-1.0,x,x>=0.0 && x<{k}.0 && x==trunc(x));"
