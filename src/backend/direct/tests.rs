@@ -274,8 +274,15 @@ fn runtime_indices(backend: impl Backend) -> Result<()> {
         let mut exec = backend.compile(&p)?;
         let mut out = [Tensor::from_array(([2], vec![0.; 2]))?];
         // The input slot holds four values, but only two are live.
-        for index in [2., 0.5, f32::MAX] {
-            assert!(exec.run(&[index, 1.], &mut out).is_err());
+        for index in [
+            2.,
+            0.5,
+            f32::MAX,
+            f32::NEG_INFINITY,
+            f32::INFINITY,
+            f32::NAN,
+        ] {
+            assert!(exec.run(&[index, 1.], &mut out).is_err(), "{index}");
         }
         exec.run(&[-1., 1.], &mut out)?;
         assert_eq!(out[0].as_slice(), [padding, 1.]);

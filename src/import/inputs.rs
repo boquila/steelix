@@ -89,26 +89,31 @@ impl Builder {
         for input in inputs {
             let end = offset + input.shape().iter().product::<usize>();
             // A cast from a Boolean to an integer can retain the original slot.
-            if input.element_type() != ElementType::Float32 {
-                let id = self.get(input.name())?.id;
-                if let Some(expected) = self.input_extents.remove(&id) {
-                    checks.push(Check::Extent { offset, expected });
-                }
-                for step in &self.plan.steps {
-                    let range = offset..end;
-                    if let Some(width) = step.op.gather_width()
-                        && step.src[1] == id
-                    {
-                        checks.push(Check::Bounds { range, width });
-                    } else if let Op::CumSum { width, inner } = step.op
-                        && step.src[0] == id
-                    {
-                        checks.push(Check::Prefix {
-                            range,
-                            width,
-                            inner,
-                        });
-                    }
+            let integral = input.element_type() != ElementType::Float32;
+            let id = self
+                .values
+                .get(input.name())
+                .context("missing graph input")?
+                .id;
+            if integral && let Some(expected) = self.input_extents.remove(&id) {
+                checks.push(Check::Extent { offset, expected });
+            }
+            for step in &self.plan.steps {
+                let range = offset..end;
+                if let Some(width) = step.op.gather_width()
+                    && step.src[1] == id
+                {
+                    ensure!(integral, "expected integer indices for {}", input.name());
+                    checks.push(Check::Bounds { range, width });
+                } else if integral
+                    && let Op::CumSum { width, inner } = step.op
+                    && step.src[0] == id
+                {
+                    checks.push(Check::Prefix {
+                        range,
+                        width,
+                        inner,
+                    });
                 }
             }
             offset = end;
@@ -125,7 +130,7 @@ impl Builder {
         values: &[Value],
         first_shape: Option<Dims>,
         named: &HashMap<String, Dims>,
-        batch: Option<usize>,
+        batch: Option<(usize, usize)>,
         tables: Vec<(&'a Node, external::Table)>,
         skip: &mut HashSet<&'a String>,
     ) -> Result<(Vec<Outlet>, Vec<Lookup>)> {
@@ -170,10 +175,16 @@ impl Builder {
                     .collect()
             });
             let mut specialize = false;
-            if let Some(b) = batch {
+            if let Some((requested, b)) = batch {
                 ensure!(
                     b > 0 && !shape.is_empty() && !declared.is_empty(),
                     "invalid batch"
+                );
+                // A smaller execution tile must not change the caller's shape.
+                ensure!(
+                    supplied.is_none() || shape[0] == requested,
+                    "expected batch {requested} for input {}",
+                    x.name
                 );
                 specialize = declared[0].value == Some(1) && b != 1;
                 if specialize {

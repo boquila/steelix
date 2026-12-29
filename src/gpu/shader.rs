@@ -11,6 +11,32 @@ mod transformer_tests;
 mod transpose;
 use std::fmt::Write;
 
+// GPU division can round the reciprocal before multiplying. Correct the
+// quotient before rounding to a byte, especially at half-integer boundaries.
+const QUANT_DIV: &str = "
+    fn ratio(x:f32,y:f32)->f32 {
+        let q=x/y;
+        if (bitcast<u32>(q)&0x7fffffffu)>=0x7f800000u { return q; }
+        return q+fma(-q,y,x)/y;
+    }";
+
+// pow() can approximate even small integer powers. Each intermediate
+// product is exact while the integer result fits in the FP32 significand.
+const INTEGER_POWER: &str = "
+    fn int_pow(x:f32,y:f32)->f32 {
+        if y != trunc(y) { return trunc(pow(x,y)); }
+        var n=u32(min(abs(y),16777216.0));
+        var base=x;
+        var value=1.0;
+        while n!=0u {
+            if (n&1u)!=0u { value*=base; }
+            n>>=1u;
+            if n!=0u { base*=base; }
+        }
+        if y<0.0 { return trunc(1.0/value); }
+        return value;
+    }";
+
 fn index(shape: &[usize], strides: &[usize]) -> String {
     let mut expr = "0u".to_owned();
     let mut pitch = 1;
@@ -329,10 +355,13 @@ fn standard(s: &Step, kernel: &super::Kernel<'_>, target: Target<'_>) -> Program
         return staged(dispatch);
     }
     let mut count = s.len;
+    let mut code = String::new();
     let mut types = vec!["f32"; s.src.len() + 1];
     let check = if let super::Kernel::CheckedGather(_, width) = kernel {
         types.insert(2, "atomic<u32>");
-        format!("if(j>={width}u || raw!=trunc(raw)){{atomicStore(&invalid[0],1u);return;}}")
+        format!(
+            "if(j>={width}u || (bitcast<u32>(raw)&0x7fffffffu)>=0x7f800000u || raw!=trunc(raw)){{atomicStore(&invalid[0],1u);return;}}"
+        )
     } else {
         String::new()
     };
@@ -406,9 +435,10 @@ fn standard(s: &Step, kernel: &super::Kernel<'_>, target: Target<'_>) -> Program
         } => {
             let j = format!("let j=i/{inner}u%{width}u;");
             if let Some(signed) = signed {
+                code.push_str(QUANT_DIV);
                 let min = if *signed { -128 } else { 0 };
                 format!(
-                    "{j}dst[i]=clamp(round(a[i]/b[j])+bias[j],{min}.0,{}.0);",
+                    "{j}dst[i]=clamp(round(ratio(a[i],b[j]))+bias[j],{min}.0,{}.0);",
                     min + 255
                 )
             } else {
@@ -648,6 +678,10 @@ fn standard(s: &Step, kernel: &super::Kernel<'_>, target: Target<'_>) -> Program
             } else {
                 let expression = match kind {
                     Binary::IntDiv => "trunc(x/y)".into(),
+                    Binary::IntPow => {
+                        code.push_str(INTEGER_POWER);
+                        "int_pow(x,y)".into()
+                    }
                     Binary::Max => "max(x,y)".into(),
                     Binary::PRelu => "select(x,x*y,x<0.0)".into(),
                     Binary::Pow => "select(pow(x,y),x*x,y==2.0)".into(),
@@ -841,7 +875,6 @@ fn standard(s: &Step, kernel: &super::Kernel<'_>, target: Target<'_>) -> Program
         Op::Conv(c) => conv(*c, &mut types, &mut count, skip_padding),
         _ => ops::body(&s.op, &mut count, &check),
     };
-    let mut code = String::new();
     for (j, ty) in types.iter().enumerate() {
         let (name, mode) = if j + 1 == types.len() {
             ("dst", "read_write")

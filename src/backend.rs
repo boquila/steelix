@@ -160,6 +160,7 @@ pub enum Binary {
     Div,
     IntDiv,
     Pow,
+    IntPow,
     Max,
     PRelu,
     Equal,

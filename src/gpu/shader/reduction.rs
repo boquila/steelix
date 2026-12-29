@@ -6,7 +6,7 @@ pub(super) fn parallel(step: &Step) -> Option<(String, [u32; 2])> {
     if let Op::QuantizationRange { len } = step.op {
         let fold = fold(256, 1, "bounds", true);
         let code = format!(
-            "
+            "{QUANT_DIV}
             @group(0) @binding(0) var<storage,read> a:array<f32>;
             @group(0) @binding(1) var<storage,read_write> dst:array<f32>;
             var<workgroup> bounds:array<vec2<f32>,256>;
@@ -17,10 +17,10 @@ pub(super) fn parallel(step: &Step) -> Option<(String, [u32; 2])> {
                 bounds[lane]=pair;
                 {fold}
                 if lane==0u {{
-                    let v=bounds[0]; let s=(v.x+v.y)/255.;
+                    let v=bounds[0]; let s=ratio(v.x+v.y,255.);
                     let scale=select(1.,s,s>0.);
                     dst[0]=scale;
-                    dst[1]=clamp(round(v.x/scale),0.,255.);
+                    dst[1]=clamp(round(ratio(v.x,scale)),0.,255.);
                 }}
             }}"
         );

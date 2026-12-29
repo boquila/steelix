@@ -658,6 +658,43 @@ fn rejects_out_of_range_index_feeds_before_dispatch() {
 }
 
 #[test]
+fn selected_integer_rows_can_index_a_table() -> crate::Result<()> {
+    let graph = graph(
+        &[("ids", 7, &[2])],
+        vec![
+            node("SplitToSequence", &["ids", "lengths"], &["parts"]),
+            node("SequenceAt", &["parts", "pos"], &["first"]),
+            node("Div", &["first", "two"], &["row"]),
+            node("Gather", &["table", "row"], &["out"]),
+        ],
+    );
+    let mut m = Model::decode(&*graph)?;
+    let mut pos = integers("pos", &[0]);
+    pos.dims.clear();
+    m.graph.as_mut().unwrap().initializers = vec![
+        integers("lengths", &[1, 1]).into(),
+        integers("two", &[2]).into(),
+        pos.into(),
+        floats("table", &[2], &[10., 20.]).into(),
+    ];
+    let mut session = Session::from_memory(&m.encode_to_vec())?;
+    let output = session.run(inputs![TensorRef::from_i64_slice([2], &[3, 0])?])?;
+    assert_eq!(output["out"].as_slice(), [20.]);
+    Ok(())
+}
+
+#[test]
+fn float_indices_require_an_integer_cast() {
+    for op in ["Gather", "GatherElements"] {
+        let bytes = graph(
+            &[("x", 1, &[3]), ("ids", 1, &[1])],
+            vec![node(op, &["x", "ids"], &["out"])],
+        );
+        assert!(Session::from_memory(&bytes).is_err(), "{op}");
+    }
+}
+
+#[test]
 fn computed_gather_indices_return_errors_and_allow_retry() -> crate::Result<()> {
     computed_gather_indices(Cpu::default)
 }

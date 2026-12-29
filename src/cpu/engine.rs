@@ -1170,6 +1170,7 @@ fn evaluate<'a>(op: &Op, x: &[f32], src: &dyn Fn(usize) -> &'a [f32], dst: &mut 
                 Binary::IntDiv => (v / w).trunc(),
                 Binary::Max => v.max(w),
                 Binary::PRelu => prelu(v, w),
+                Binary::IntPow => v.powf(w).trunc(),
                 Binary::Pow => {
                     if w == 2. {
                         v * v

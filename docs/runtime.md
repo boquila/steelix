@@ -46,7 +46,7 @@ Run `rustup target add wasm32-unknown-unknown` then `cargo build --lib --target 
 | Single-threaded Wasm CPU | `Session::from_memory(bytes)?` | `session.run(feeds)?` |
 | WebGPU | `steelix::gpu::WebGpuSession::from_memory(bytes).await?` | `session.run(feeds).await?` |
 
-For one flat FP32 input, use `infer`. Fetch external weights under their ONNX relative paths.
+For one flat FP32 input, use `infer`. Both backends return named outputs. Use `outputs.values()` to iterate tensors alone. Supply external weights by relative ONNX path with forward slashes.
 
 ```rust
 let files = [("table.bin", weights.as_slice())];

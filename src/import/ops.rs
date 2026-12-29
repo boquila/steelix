@@ -132,13 +132,11 @@ impl Builder {
                     .map(|k| self.get(k))
                     .collect::<Result<_>>()?;
                 self.sequences.insert(name.clone(), parts);
-                return Ok(());
             }
             "SequenceAt" => {
                 let parts = self.sequences.get(n.arg(0)?).context("unknown sequence")?;
                 let i = axis(self.scalar(n, 1)? as i64, parts.len())?;
                 self.values.insert(name.clone(), parts[i].clone());
-                return Ok(());
             }
             "Slice"
                 if self.opset >= 11
@@ -775,6 +773,9 @@ impl Builder {
                 let d = self.alloc(shape.clone(), true)?;
                 self.emit(&d, src, Op::ResizeSum { output, scales });
                 if last {
+                    if self.integral.contains(&concat.input[0]) {
+                        self.integral.insert(sum.output[0].clone());
+                    }
                     self.values.insert(sum.output[0].clone(), d);
                     return Ok(true);
                 }

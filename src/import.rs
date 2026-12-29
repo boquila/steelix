@@ -343,7 +343,7 @@ pub fn load_batch(
     } = load_from(
         Model::decode(bytes)?,
         shape,
-        batch,
+        batch.map(|n| (n, n)),
         None,
         &HashMap::new(),
         &mut PathChoice::default(),
@@ -364,7 +364,7 @@ pub(crate) struct Loaded {
 pub(crate) fn load_from(
     m: Model,
     shape: Option<Dims>,
-    batch: Option<usize>,
+    batch: Option<(usize, usize)>,
     weights: Option<Weights<'_>>,
     named: &HashMap<String, Dims>,
     choice: &mut PathChoice,
@@ -1189,6 +1189,7 @@ impl Builder {
                     "Mul" => Binary::Mul,
                     "Max" => Binary::Max,
                     "PRelu" => Binary::PRelu,
+                    "Pow" if self.integral.contains(n.arg(0)?) => Binary::IntPow,
                     "Pow" => Binary::Pow,
                     "Equal" => Binary::Equal,
                     "And" => Binary::And,

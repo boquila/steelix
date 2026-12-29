@@ -10,7 +10,7 @@
 
 | Goal | Command |
 | --- | --- |
-| [Example](../tests/fixtures/identity.onnx) | `steelix summary tests/fixtures/identity.onnx` |
+| [Download identity.onnx](https://raw.githubusercontent.com/boquila/steelix/main/tests/fixtures/identity.onnx) | `steelix summary identity.onnx` |
 | All filenames and metadata | `steelix summary model.onnx --full` |
 | Count stored values | `steelix weights model.onnx` |
 | Load trusted model on CPU | `steelix check model.onnx` |

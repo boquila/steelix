@@ -785,7 +785,7 @@ impl Executable for Gpu {
                     }
                 }
                 #[cfg(any(target_os = "linux", target_os = "windows"))]
-                Encoder::Replay(r) => r.invalidate(),
+                Encoder::Replay(r) => r.resize(&self.plan.device, buffers[4].size())?,
             }
             self.plan.buffers = buffers;
         }

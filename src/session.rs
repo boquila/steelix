@@ -85,8 +85,8 @@ impl SessionBuilder {
     pub fn commit_from_memory(self, bytes: &[u8]) -> Result<Session> {
         self.commit(|| Ok(Model::decode(bytes)?), None)
     }
-    /// Load the graph and its external files by ONNX location. The session
-    /// does not retain the source byte slices.
+    /// Load external weights by relative ONNX path. Use forward slashes on all
+    /// platforms. The session does not retain the source byte slices.
     pub fn commit_from_memory_with_weights(
         self,
         bytes: &[u8],
@@ -202,17 +202,6 @@ impl SessionBuilder {
         build: impl Fn(import::Loaded, usize) -> Result<T>,
         switch: impl FnOnce(Branches<T>) -> Result<T>,
     ) -> Result<(T, ModelMetadata)> {
-        if let Some(batch) = self.batch {
-            ensure!(
-                batch > 0
-                    && self
-                        .shape
-                        .iter()
-                        .chain(self.shapes.values())
-                        .all(|s| s.first() == Some(&batch)),
-                "expected a positive batch size and input shapes starting with {batch}"
-            );
-        }
         let mut metadata = ModelMetadata::default();
         let mut load = |batch, choice: &mut import::PathChoice| {
             let mut model = read()?;
@@ -220,7 +209,7 @@ impl SessionBuilder {
             let graph = import::load_from(
                 model,
                 self.shape.clone(),
-                batch,
+                self.batch.zip(batch),
                 weights,
                 &self.shapes,
                 choice,

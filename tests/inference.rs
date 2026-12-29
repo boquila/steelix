@@ -78,6 +78,11 @@ fn supplied_shapes_must_match_the_batch() -> Result<()> {
     }
     let session = batch().with_input_shape([2, 2]).commit_from_file(MODEL)?;
     assert_eq!(session.inputs()[0].shape(), [2, 2]);
+    let session = batch()
+        .with_input_shape([1, 2])
+        .with_input_shapes([("x", [2, 2])])
+        .commit_from_file(MODEL)?;
+    assert_eq!(session.inputs()[0].shape(), [2, 2]);
     Ok(())
 }
 
