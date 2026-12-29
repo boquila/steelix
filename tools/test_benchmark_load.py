@@ -152,6 +152,50 @@ class LoadTests(unittest.TestCase):
         self.assertEqual(record["attempts"][0]["overlap"], ["gpu_power_pct"])
         self.assertIn("No retries left", self.log)
 
+    def test_decaying_power_needs_three_quiet_readings_by_2_8_seconds(self):
+        for quick, tail in ((False, [77, 52, 33, 27, 24]), (True, list(range(45, 20, -1)))):
+            with self.subTest(quick=quick):
+                self.callback = Mock(return_value="first")
+                samples = [(12, 0, power) for power in [90, *tail, 20, 19, 19]]
+                _, record = self.simulate(*[QUIET] * 4, *samples, quick=quick)
+                attempt, = record["attempts"]
+                self.assertEqual(attempt["after"]["samples"], 28 if quick else 8)
+                self.assertEqual(attempt["overlap"], [])
+                self.callback.assert_called_once()
+
+    def test_power_can_peak_after_exit_only_with_quiet_cpu(self):
+        tail = [(12, 0, power) for power in (58, 42, 28, 22)]
+        _, record = self.simulate(*[QUIET] * 4, (21, 0, 32), *tail, retries=0)
+        self.assertEqual(record["status"], "possible_conflict")
+        self.callback = Mock(return_value="first")
+        _, record = self.simulate(*[QUIET] * 4, (20, 0, 32), *tail, *[(10, 0, 15)] * 3, retries=0)
+        self.assertEqual(record["status"], "quiet")
+
+    def test_repeated_last_power_reading_still_requires_a_quiet_machine(self):
+        samples = [(10, 0, power) for power in (54, 56, 31, 24, 24, 16, 11, 9)]
+        _, record = self.simulate(*[QUIET] * 4, *samples, retries=0)
+        self.assertEqual(record["status"], "quiet")
+        self.assertEqual(record["attempts"][0]["after"]["samples"], 7)
+        self.callback.assert_called_once()
+
+    def test_power_extension_rejects_plateaus_rebounds_and_incomplete_quiet_windows(self):
+        for powers in ([90, 60, 25, 25, 25], [90, 60, 32, 35, 25],
+                       [90, 60, 43, 35, 27, 27], [90, 60, 43, 35, 27, 20, 22],
+                       [90, 60, 43, 35, 27, 26, 23, 19, 18]):
+            with self.subTest(powers=powers):
+                self.callback = Mock(return_value="first")
+                samples = [(12, 0, power) for power in powers]
+                _, record = self.simulate(*[QUIET] * 4, *samples, retries=0)
+                self.assertEqual(record["status"], "possible_conflict")
+
+    def test_power_extension_requires_complete_readings_and_quiet_cpu_and_gpu(self):
+        for reading in ((21, 0, 18), (12, 6, 18), (None, 0, 18), (12, None, 18), (12, 0, None)):
+            with self.subTest(reading=reading):
+                self.callback = Mock(return_value="first")
+                samples = [(12, 0, power) for power in (90, 60, 43, 35, 27, 20)]
+                _, record = self.simulate(*[QUIET] * 4, *samples, reading, retries=0)
+                self.assertEqual(record["status"], "possible_conflict")
+
     def test_missing_counters_are_unknown_and_never_delay_the_run(self):
         result, record = self.simulate((None, None))
         self.assertEqual((result, record), ("first", dict(status="unmonitored", attempts=[])))

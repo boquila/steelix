@@ -134,6 +134,36 @@ def _measure(fn, read, interval):
     return result, samples
 
 
+def _power_settled(read, during, samples, interval):
+    # NVML board power can trail a heavy run by about two seconds. Only
+    # extend a clear decline from load, with every other counter quiet.
+    power = "gpu_power_pct"
+    if any(None in s.values() for s in during + samples) or any(_busy(s) != {power} for s in samples):
+        return False
+    if any(s["cpu_pct"] > LIMITS["cpu_pct"] for s in during):
+        return False
+    tail = [s[power] for s in samples]
+    # Adjacent polls can repeat one NVML reading. Require a drop since
+    # the end of the first half, with no rebound anywhere in the window.
+    if tail[-1] >= tail[(len(tail) - 1) // 2] or any(b > a for a, b in zip(tail, tail[1:])):
+        return False
+
+    quiet = 0
+    while len(samples) * interval < 2.8:
+        time.sleep(interval)
+        sample = read()
+        samples.append(sample)
+        if None in sample.values() or _busy(sample) - {power}:
+            return False
+        if sample[power] <= LIMITS[power]:
+            quiet += 1
+            if quiet == 3:
+                return True
+        elif sample[power] >= samples[-2][power]:
+            return False
+    return False
+
+
 def _after(read, during, interval):
     # Allow NVML's trailing readings to settle even when polling more often.
     overlap = set().union(*map(_busy, during))
@@ -144,6 +174,8 @@ def _after(read, during, interval):
         overlap &= _busy(samples[-1])
         window = 1.4 if overlap & {"gpu_pct", "gpu_power_pct"} else 0.7
         if not overlap or len(samples) * interval >= window:
+            if overlap == {"gpu_power_pct"} and _power_settled(read, during, samples, interval):
+                overlap.clear()
             return samples, sorted(overlap)
 
 
