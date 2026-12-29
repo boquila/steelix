@@ -1,5 +1,7 @@
 //! Open the driver and load the common kernels while the importer builds the plan.
-use super::{Backend, Cuda, Device, Executable, ImportedPlan, Plan, Result, device};
+use super::{
+    Backend, Bound, Cuda, Device, Executable, ImportedPlan, Plan, Result, context::Restore, load,
+};
 use anyhow::{Context, anyhow};
 use std::cell::{Cell, OnceCell};
 use std::thread::{Builder, JoinHandle};
@@ -13,7 +15,8 @@ pub(super) fn start() -> Option<Box<dyn Backend>> {
     // If a worker cannot be started, the builder will use Cuda synchronously.
     let job = Builder::new()
         .name("steelix-cuda".to_owned())
-        .spawn(device)
+        // Restore the worker's context here. Only the device crosses threads.
+        .spawn(|| Ok(load()?.device))
         .ok()?;
     Some(Box::new(Opening::new(job)))
 }
@@ -26,7 +29,7 @@ impl Opening {
         }
     }
 
-    fn get(&self) -> Result<Device> {
+    fn get(&self) -> Result<Bound> {
         // A batch retry or conditional branch can reuse the same module.
         // Each compiled program still owns its stream, graph and buffers.
         let result = self.ready.get_or_init(|| {
@@ -37,8 +40,11 @@ impl Opening {
                 .map_err(|_| anyhow!("CUDA device setup panicked"))?
         });
         let device = result.as_ref().map_err(|e| anyhow!("{e:#}"))?;
-        device.ctx.bind_to_thread()?;
-        Ok(device.clone())
+        let caller = Restore::bind(&device.ctx)?;
+        Ok(Bound {
+            device: device.clone(),
+            _caller: caller,
+        })
     }
 }
 
@@ -47,7 +53,7 @@ impl Drop for Opening {
         // Decoding or lowering can fail before get() is called.
         let result = self.ready.take().or_else(|| self.job.take()?.join().ok());
         if let Some(Ok(device)) = result {
-            let _caller = super::context::Restore::bind(&device.ctx).unwrap_or_default();
+            let _caller = Restore::bind(&device.ctx).unwrap_or_default();
             drop(device);
         }
     }

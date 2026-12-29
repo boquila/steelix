@@ -1,4 +1,6 @@
 //! FP32 matrix products that overlap vector loads with arithmetic.
+mod compact;
+
 use crate::{activate, map::gelu};
 use cuda_device::{
     SharedArray, device,

@@ -129,6 +129,20 @@ fn projections(a: &Launch, rest: &[Launch]) -> Option<Launch> {
     })
 }
 
+// A small grid leaves too few active warps to overlap arithmetic with
+// memory traffic. Double the warps per tile and halve the per-lane work.
+// On fuller grids, retain the higher throughput of eight rows per lane.
+fn projection_tile(op: &mut Launch, processors: u32) {
+    if op.params[1] > DOT_GROUP && op.blocks <= processors + processors / 2 {
+        op.entry = match op.entry {
+            "matmul_post" => "matmul_compact_post",
+            "matmul_three" => "matmul_compact_three",
+            _ => return,
+        };
+        op.threads = 256;
+    }
+}
+
 // For long dot products with fewer tiles than multiprocessors, give each
 // 256-term group its own block. The second launch adds the groups in their
 // original order. All products on this stream share at most 8 MiB of scratch.
@@ -204,7 +218,8 @@ pub(super) fn split(
             result.push(op);
             continue;
         }
-        if let Some(triple) = projections(&op, iter.as_slice()) {
+        if let Some(mut triple) = projections(&op, iter.as_slice()) {
+            projection_tile(&mut triple, processors);
             result.push(triple);
             let _ = iter.nth(1);
             continue;
@@ -250,6 +265,9 @@ pub(super) fn split(
                 result.extend([op, finish]);
                 continue;
             }
+        }
+        if op.entry == "matmul_post" {
+            projection_tile(&mut op, processors);
         }
         result.push(op);
     }

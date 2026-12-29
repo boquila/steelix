@@ -233,6 +233,53 @@ fn topk_handles_full_rows_nonfinite_values_and_ties() -> Result<()> {
 
 #[test]
 #[ignore = "requires an NVIDIA CUDA device"]
+fn topk_merges_partial_runs_across_thread_strides() -> Result<()> {
+    let width = 773;
+    let mut values = data(width, 11);
+    values[..3].copy_from_slice(&[f32::NAN, -0.0, f32::NEG_INFINITY]);
+    values[256] = f32::INFINITY;
+    values[512] = 0.0;
+    values[768] = f32::INFINITY;
+
+    // Stable ordering breaks ties by column, including the tie across rank 515.
+    let score = |i: usize| values[i].max(f32::NEG_INFINITY);
+    let mut order: Vec<_> = (0..width).collect();
+    order.sort_by(|&a, &b| score(b).partial_cmp(&score(a)).unwrap());
+    assert_eq!(score(order[514]), score(order[515]));
+    for k in [515, width] {
+        let mut p = single_plan(Op::TopK { width, k }, width, &[], k);
+        p.slots.push(empty(k));
+        p.steps.push(Step {
+            op: Op::GatherElements {
+                width,
+                inner: 1,
+                count: k,
+            },
+            src: vec![0, 1],
+            dst: 2,
+            len: k,
+        });
+        p.outputs.push(2);
+        p.output_shapes.push(vec![k]);
+        let mut out = [
+            Tensor::from_array(([k], vec![f32::NAN; k]))?,
+            Tensor::from_array(([k], vec![f32::NAN; k]))?,
+        ];
+        Cuda.compile(&p)?.run(&values, &mut out)?;
+        for (i, &j) in order[..k].iter().enumerate() {
+            assert_eq!(out[0].as_slice()[i], j as f32, "k={k}, rank {i}");
+            assert_eq!(
+                out[1].as_slice()[i].to_bits(),
+                values[j].to_bits(),
+                "k={k}, rank {i}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires an NVIDIA CUDA device"]
 fn grid_sample_single_pixel_and_invalid_points() -> Result<()> {
     for align_corners in [false, true] {
         let mut p = single_plan(

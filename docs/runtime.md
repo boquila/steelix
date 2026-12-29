@@ -12,6 +12,8 @@ Windows prefers discrete Vulkan unless you set `WGPU_BACKEND`. CPU workers prefe
 
 ## CUDA
 
+Use CUDA through the Rust API or the [benchmark example](#verify-a-model). The [`steelix check` command](cli.md#will-it-load) loads models on CPU.
+
 In a checkout of this branch, use `cargo build --features cuda` for CPU, WGPU and CUDA together. Use `--no-default-features --features cuda` for CPU and CUDA. The default build keeps CPU and WGPU.
 
 CUDA needs Linux or Windows, an NVIDIA GPU with compute capability 7.5 or later and a driver supporting CUDA 12 or later. Set `CUDA_VISIBLE_DEVICES` before starting the process to choose the first visible GPU. The driver compiles the bundled [Rust kernels](../tools/cuda/README.md) at load time. Inference requires no CUDA Toolkit.

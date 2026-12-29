@@ -2,6 +2,7 @@ use super::{Cuda, fuse, matrix, schedule};
 use crate::{
     Result, Tensor,
     backend::{Backend, Binary, ImportedPlan, Map, Op, Plan, Slot, Step},
+    cpu::Cpu,
 };
 
 // Neither matrix axis ends on a tile boundary.
@@ -9,19 +10,25 @@ const M: usize = 133;
 const N: usize = 68;
 const LEN: usize = M * N;
 
-fn projection(k: usize, residual: bool) -> Plan {
-    let empty = |size| Slot {
+fn empty(size: usize) -> Slot {
+    Slot {
         size,
         initial: None,
-    };
-    let constant = |size, seed: usize| Slot {
+    }
+}
+
+fn constant(size: usize, seed: usize) -> Slot {
+    Slot {
         size,
         initial: Some(
             (0..size)
                 .map(|i| ((i * seed) % 43) as f32 / 101. - 0.21)
                 .collect(),
         ),
-    };
+    }
+}
+
+fn projection(k: usize, residual: bool) -> Plan {
     let binary = |kind, x, y, dst, stride| Step {
         op: Op::Binary {
             kind,
@@ -93,10 +100,24 @@ fn projection_applies_bias_once_after_all_partial_sums() -> Result<()> {
                 assert_eq!(ops[1].params, [LEN as u32, 784, N as u32, post]);
             } else {
                 assert_eq!(scratch, 0);
-                assert_eq!(ops[0].entry, "matmul_post");
+                assert_eq!(ops[0].entry, "matmul_compact_post");
+                assert_eq!(ops[0].threads, 256);
             }
         }
     }
+    Ok(())
+}
+
+#[test]
+fn larger_projection_grids_keep_eight_rows_per_lane() -> Result<()> {
+    let graph = projection(320, false);
+    let (_, single) = fuse::single_use(&graph);
+    let plan = ImportedPlan(graph).finish()?;
+    let ops = fuse::fuse(&single, schedule::lower(&plan, &[])?.0);
+    assert_eq!(ops[0].blocks, 6);
+    let (ops, scratch) = matrix::split(ops, plan.slots.len(), 3);
+    assert_eq!(scratch, 0);
+    assert_eq!((ops[0].entry, ops[0].threads), ("matmul_post", 128));
     Ok(())
 }
 
@@ -132,25 +153,77 @@ fn projection_requires_connected_steps_and_disjoint_writes() -> Result<()> {
     Ok(())
 }
 
+fn outputs(p: &Plan) -> Result<Vec<Tensor>> {
+    p.output_shapes
+        .iter()
+        .map(|s| Tensor::from_array((s.clone(), vec![f32::NAN; s.iter().product()])))
+        .collect()
+}
+
 #[test]
 #[ignore = "requires an NVIDIA CUDA device"]
 fn projection_matches_unfused_cuda_for_partial_tiles_and_groups() -> Result<()> {
     for k in [320, 784] {
         let x: Vec<_> = (0..M * k).map(|i| (i % 37) as f32 / 31. - 0.5).collect();
-        let outputs = || -> Result<_> {
-            Ok([
-                Tensor::from_array(([M, N], vec![f32::NAN; LEN]))?,
-                Tensor::from_array(([M, k], vec![f32::NAN; M * k]))?,
-            ])
-        };
         for residual in [false, true] {
             let p = projection(k, residual);
-            let (mut expected, mut actual) = (outputs()?, outputs()?);
+            let (mut expected, mut actual) = (outputs(&p)?, outputs(&p)?);
             Cuda.compile(&p)?.run(&x, &mut expected)?;
             Cuda.compile_imported(ImportedPlan(p))?
                 .run(&x, &mut actual)?;
             assert_eq!(actual[0].as_slice(), expected[0].as_slice());
             assert_eq!(actual[1].as_slice(), x);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires an NVIDIA CUDA device"]
+fn small_grid_projections_replay_against_cpu() -> Result<()> {
+    // Both reductions end partway through a second group of 256 terms.
+    for (k, residual) in [(272, false), (400, true)] {
+        let mut p = projection(k, residual);
+        // Keep the fused result and input live across three independent
+        // products. Distinct weights expose swapped or overlapping outputs.
+        for seed in [13, 17, 19] {
+            let weight = p.slots.len();
+            p.slots.extend([constant(k * N, seed), empty(LEN)]);
+            p.steps.push(Step {
+                op: Op::MatMul { m: M, k, n: N },
+                src: vec![p.input, weight],
+                dst: weight + 1,
+                len: LEN,
+            });
+            p.outputs.push(weight + 1);
+            p.output_shapes.push(vec![M, N]);
+        }
+        let (_, single) = fuse::single_use(&p);
+        let plan = ImportedPlan(p.clone()).finish()?;
+        let ops = fuse::fuse(&single, schedule::lower(&plan, &[])?.0);
+        let (ops, _) = matrix::split(ops, plan.slots.len(), 32);
+        assert_eq!(ops.len(), 2);
+        assert_eq!(ops[0].entry, "matmul_compact_post");
+        assert_eq!(ops[1].entry, "matmul_compact_three");
+        assert_eq!((ops[1].threads, ops[1].blocks), (256, 18));
+        let (mut reference, mut actual) = (outputs(&p)?, outputs(&p)?);
+        let mut cpu = Cpu { threads: 1 }.compile(&p)?;
+        let mut cuda = Cuda.compile_imported(ImportedPlan(p))?;
+        for seed in [7, 29] {
+            let x: Vec<_> = (0..M * k)
+                .map(|i| ((i * 11 + seed) % 67) as f32 / 64. - 0.5)
+                .collect();
+            cpu.run(&x, &mut reference)?;
+            cuda.run(&x, &mut actual)?;
+            assert_eq!(actual[1].as_slice(), x);
+            for (out, (a, b)) in actual.iter().zip(&reference).enumerate() {
+                for (i, (&v, &r)) in a.as_slice().iter().zip(b.as_slice()).enumerate() {
+                    assert!(
+                        (v - r).abs() <= 2e-5 * (1. + r.abs()),
+                        "k={k}, seed={seed}, output {out}[{i}] CUDA {v}, CPU {r}"
+                    );
+                }
+            }
         }
     }
     Ok(())

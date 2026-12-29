@@ -20,6 +20,8 @@ fn main() -> Result<()> {
         "wgpu" => Session::builder().with_backend(steelix::gpu::Wgpu),
         #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
         "cuda" => Session::builder().with_backend(steelix::cuda::Cuda),
+        #[cfg(not(all(feature = "cuda", any(target_os = "linux", target_os = "windows"))))]
+        "cuda" => anyhow::bail!("CUDA requires --features cuda on Linux or Windows"),
         _ => anyhow::bail!("unknown or disabled backend"),
     };
     let mut session = builder.commit_from_file(dir.join("model.onnx"))?;

@@ -54,6 +54,13 @@ struct Device {
     module: Arc<CudaModule>,
 }
 
+// Keep the caller's context guard alive until compilation has finished.
+// If compilation fails, drop the device before restoring the caller.
+struct Bound {
+    device: Device,
+    _caller: Option<context::Restore>,
+}
+
 /// Run a session on CUDA device zero. Use `CUDA_VISIBLE_DEVICES` to select the GPU.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Cuda;
@@ -64,25 +71,25 @@ impl Backend for Cuda {
     }
 
     fn compile(&self, plan: &Plan) -> Result<Box<dyn Executable>> {
-        Self::direct(plan, device)
+        Self::direct(plan, load)
     }
 
     fn compile_imported(&self, plan: ImportedPlan) -> Result<Box<dyn Executable>> {
-        Self::imported(plan, device)
+        Self::imported(plan, load)
     }
 }
 
 impl Cuda {
-    fn direct(plan: &Plan, open: impl FnOnce() -> Result<Device>) -> Result<Box<dyn Executable>> {
+    fn direct(plan: &Plan, open: impl FnOnce() -> Result<Bound>) -> Result<Box<dyn Executable>> {
         let (io, lookups) = plan.direct_io()?;
         let (ops, words) = schedule::lower(plan, &lookups)?;
-        let _caller = context::Restore::loading()?;
-        Ok(io.wrap(Program::build(plan, open()?, ops, words, None)?))
+        let bound = open()?;
+        Ok(io.wrap(Program::build(plan, bound.device, ops, words, None)?))
     }
 
     fn imported(
         plan: ImportedPlan,
-        open: impl FnOnce() -> Result<Device>,
+        open: impl FnOnce() -> Result<Bound>,
     ) -> Result<Box<dyn Executable>> {
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64", feature = "wgpu"))]
         let (plan, layouts) = {
@@ -98,8 +105,8 @@ impl Cuda {
         // Select the weight representation before combining an ordinary
         // FP32 projection with its following row operations.
         winograd::pack(&mut plan, &mut ops);
-        let _caller = context::Restore::loading()?;
-        let device = open()?;
+        let bound = open()?;
+        let device = bound.device;
         if device.ctx.compute_capability()? >= (8, 0) {
             matrix::pack(&mut plan, &mut ops);
         }
@@ -149,10 +156,8 @@ fn dynamic_indices(plan: &Plan, launches: &[Launch]) -> bool {
         .any(|op| op.needs_index_flag() && plan.slots[op.buffers[1]].initial.is_none())
 }
 
-fn device() -> Result<Device> {
-    // SAFETY: ask cudarc to probe the installed driver before its lazy
-    // symbol loader, which panics when the library is absent.
-    ensure!(unsafe { sys::is_culib_present() }, "CUDA driver not found");
+fn load() -> Result<Bound> {
+    let caller = context::Restore::loading()?;
     let mut version = 0;
     // SAFETY: the version query accepts a writable int before initialization.
     // Check before cudarc tries to resolve newer graph API entry points.
@@ -172,7 +177,10 @@ fn device() -> Result<Device> {
     let module = ctx
         .load_module(Ptx::from_src(KERNELS))
         .context("could not load Steelix CUDA kernels")?;
-    Ok(Device { ctx, module })
+    Ok(Bound {
+        device: Device { ctx, module },
+        _caller: Some(caller),
+    })
 }
 
 // A host slice may be needed until the last submitted transfer completes,
