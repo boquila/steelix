@@ -1,0 +1,262 @@
+"""Compare Steelix backends using the paired study's inputs and trial metrics."""
+
+import re
+from collections import Counter
+
+import latency_plot
+import performance_gate as gate
+import performance_report as report
+from study import hardware_name
+
+BATCHES = (1, 4, 8)
+RATE = "samples_per_second"
+
+
+def cuda_metrics(model):
+    """Validate the extra path independently of the two ONNX Runtime providers."""
+    cuda = model["cuda"]
+    hashes = cuda["binaries"]
+    heap = "msvc-asan" in hashes
+    builds = ["steelix-timing", "steelix-allocations"]
+    if heap:
+        builds.extend(["steelix-heap", "msvc-asan"])
+    if (any(not re.fullmatch("[a-f0-9]{64}", hashes.get(k, "")) for k in builds)
+            or len({hashes[k] for k in builds}) != len(builds)
+            or hashes.get("msvc-asan") != model["binaries"].get("msvc-asan")):
+        raise ValueError("Missing or inconsistent CUDA benchmark binaries")
+
+    device = hardware_name(model["host"]["steelix_gpu"]) + " (CUDA)"
+    if any((r["runtime"], r["backend"], r.get("device")) != ("steelix", "cuda", device)
+           or r.get("execution_batch") != r["batch"] or r.get("cpu_fallback_allowed")
+           or "webgpu_api" in r or "error" in r
+           for r in cuda["checks"] + cuda["trials"]):
+        raise ValueError("CUDA runtime, device or execution batch changed")
+    if (sorted(c["batch"] for c in cuda["checks"]) != list(BATCHES)
+            or any(not gate.valid_outputs(model["model"], c["batch"], c.get("outputs"))
+                   for c in cuda["checks"])):
+        raise ValueError("Missing or failed CUDA output checks")
+
+    methodology = model["methodology"]
+    passes = [("timing", i + 1, methodology["runs"]) for i in range(methodology["repeats"])]
+    passes += [("memory", 1, 40), ("allocations", 1, 100)]
+    expected = Counter((b, *p) for b in BATCHES for p in passes)
+    rows = []
+    for trial in cuda["trials"]:
+        if ((trial["mode"] == "allocations") != (trial["allocation_counters"] is not None)
+                or trial["mode"] != "memory" and trial["memory"] is not None):
+            raise ValueError("CUDA timing, memory and allocation passes must be separate")
+        sample = (trial["allocation_counters"] or {}).get("heap")
+        # trial_row also checks the collector's calibration and totals.
+        if (trial["model"] != model["model"]
+                or (sample is not None) != (heap and trial["mode"] == "allocations")
+                or sample is not None and sample.get("runtime_sha256") != hashes["msvc-asan"]):
+            raise ValueError("CUDA model or Windows heap collector changed")
+        rows.append(report.trial_row(trial))
+    if Counter((r["batch"], r["measurement"], r["trial"], r["calls"]) for r in rows) != expected:
+        raise ValueError("Incomplete or duplicate CUDA trials")
+    return {
+        b: report.metrics(
+            [r for r in rows if r["batch"] == b and r["measurement"] == "timing"],
+            *(next(r for r in rows if r["batch"] == b and r["measurement"] == mode)
+              for mode in ("memory", "allocations")),
+        )
+        for b in BATCHES
+    }
+
+
+def collect(data):
+    models, results = report.collect(data)
+    first = data["models"][0]
+    api, web = latency_plot.gpu_backends(results)
+    api = api.replace(" (Vulkan HAL)", " (Vulkan)")
+    colors = latency_plot.bar_keys(api, web, latency_plot.has_windows(results))
+    providers = [k for k in colors["GPU"] if k != "steelix"]
+    keys = [("Steelix CUDA", "#215BA1"), (f"Steelix {api}", colors["GPU"]["steelix"][1]),
+            colors["CPU"]["steelix"], *(colors["GPU"][k] for k in providers)]
+    rows = []
+    for model, groups in results:
+        gate.validate_build(model, first)
+        gate.validate_inputs(model["model"], model["inputs"])
+        gate.validate_protocol(model)
+        if model["cuda"]["binaries"] != first["cuda"]["binaries"]:
+            raise ValueError("CUDA benchmark binaries changed during the study")
+        cuda = cuda_metrics(model)
+        name = models[model["model"]][0]
+        base = {(device, b): pair for device, b, pair in groups}
+        for b in BATCHES:
+            gpu = base["GPU", b]
+            cases = [cuda[b], gpu["steelix"], base["CPU", b]["steelix"],
+                     *(gpu[k] for k in providers)]
+            best = latency_plot.best_ort_rate(gpu)
+            rows.append((name, b, [
+                dict(c, relative=c[RATE] / best if best and RATE in c else None)
+                for c in cases
+            ]))
+    return keys, rows
+
+
+def scaling(rows):
+    """Compare each Steelix backend with its own batch 1 throughput."""
+    for i in range(0, len(rows), len(BATCHES)):
+        name, _, first = rows[i]
+        larger = rows[i + 1:i + len(BATCHES)]
+        yield name, None, [
+            {b: cases[j][RATE] / case[RATE] for _, b, cases in larger}
+            for j, case in enumerate(first)
+        ]
+
+
+def chart(path, title, caption, keys, rows, columns, *, ratios=False):
+    """Share a linear scale across backends and batches within each model."""
+    from matplotlib import pyplot as plt
+    from matplotlib.patches import Patch
+    from matplotlib.transforms import blended_transform_factory
+
+    def value(case, field):
+        return case.get(field, case.get("alloc", {}).get(field))
+
+    def label(field, v):
+        if v is None:
+            return report.DASH
+        if field == "relative":
+            return f"{v - 1:+.1%}" if v != 1 else "0%"
+        if ratios:
+            return f"{v:.2f}×"
+        if field.endswith("_ms"):
+            return latency_plot.milliseconds(v)
+        return f"{v:,.2f}".rstrip("0").rstrip(".")
+
+    ink, muted = latency_plot.INK, latency_plot.MUTED
+    height = 2.3 + (.22 * len(keys) + .16) * len(rows)
+    fig, axes = plt.subplots(1, len(columns), figsize=(15, height))
+    fig.subplots_adjust(left=.265, right=.985, top=1 - 1.94 / height,
+                        bottom=.34 / height, wspace=.105)
+    fig.text(.014, 1 - .16 / height, title, size=18, va="top", weight="bold", color=ink)
+    fig.text(.014, 1 - .58 / height, caption, size=11, va="top", color=muted)
+    fig.legend(handles=[Patch(color=c, label=k) for k, c in keys], frameon=False,
+               loc="upper left", bbox_to_anchor=(.014, 1 - .98 / height),
+               ncol=len(keys), borderpad=0, borderaxespad=0, fontsize=11, labelcolor=ink)
+    left = blended_transform_factory(fig.transFigure, axes[0].transData)
+    step = .84 / len(keys)
+    offsets = [(i - (len(keys) - 1) / 2) * step for i in range(len(keys))]
+    width = step * .8
+    for ax, (field, heading, scale) in zip(axes, columns, strict=True):
+        ax.set_title(heading, loc="left", size=12, weight="bold", color=ink, pad=10)
+        ax.set_xlim(0, 1)
+        ax.set_ylim(len(rows) - .5, -.5)
+        ax.axis("off")
+        limits = {}
+        common = ratios or field == "relative"
+        span = .80 if ratios else .61
+        for name, _, cases in rows:
+            group = None if common else name
+            for other, _, key in columns:
+                if key == scale:
+                    limits[group] = max(limits.get(group, 1 if common else 0),
+                                        *(value(c, other) or 0 for c in cases))
+        if common:
+            ax.axvline(span / limits[None], color=muted, lw=1, ls="--", zorder=0)
+        for i, (name, batch, cases) in enumerate(rows):
+            new_model = i == 0 or name != rows[i - 1][0]
+            if i:
+                ax.axhline(i - .5, color="#bdcbd5" if new_model else "#e5ebef",
+                           lw=1 if new_model else .7)
+            if ax is axes[0]:
+                if new_model:
+                    ax.text(.014, i if ratios else i + 1, name, transform=left, color=ink,
+                            va="center", size=11, weight="bold")
+                if batch:
+                    ax.text(.184, i, f"B{batch}", transform=left, va="center", color=muted, size=11)
+            limit = limits[None if common else name] or 1
+            for case, (key, color), dy in zip(cases, keys, offsets, strict=True):
+                y = i + dy
+                if ax is axes[0]:
+                    short = key.split()[1] if key.startswith("Steelix") else key.split("/")[-1].split()[-1]
+                    ax.text(.248, y, short, transform=left, ha="right",
+                            va="center", size=9.5, color=muted)
+                    ax.plot(.256, y, "s", color=color, ms=5, transform=left, clip_on=False)
+                v = value(case, field)
+                if v:
+                    ax.barh(y, (v / limit) * span, height=width, color=color)
+                ax.text(1, y, label(field, v), ha="right", va="center", color=ink, size=10.4)
+    fig.savefig(path, dpi=145, facecolor="white", bbox_inches="tight", pad_inches=.18)
+    plt.close(fig)
+
+
+def document(first, keys, rows, token_errors):
+    def counts(i):
+        pairs = [(c[0][RATE], c[i][RATE]) for _, _, c in rows if RATE in c[i]]
+        wins = sum(left > right for left, right in pairs)
+        return f"{wins}/{len(pairs)} against {keys[i][0]}" if pairs else f"no results for {keys[i][0]}"
+
+    reference = " and ".join(counts(i) for i in range(3, len(keys)))
+    measured = [c[0]["relative"] for _, _, c in rows if c[0]["relative"] is not None]
+    wins = sum(r > 1 for r in measured)
+    headline = (f"Steelix CUDA processed more inputs per second than the fastest available "
+                f"ONNX Runtime WebGPU path in {wins}/{len(measured)} cases."
+                if measured else "No WebGPU baseline was available.")
+    host = first["host"]
+    api_note = " D3D12 means Direct3D 12." if "windows_webgpu" in first else ""
+    note = (" Some individual token values differed beyond tolerance, but every token vector "
+            "passed the error and similarity checks." if token_errors else "")
+    return f"""# Switching from ONNX Runtime WebGPU to Steelix CUDA
+
+**{headline}** Other programs on this computer can affect small differences.
+
+Within Steelix, CUDA won {counts(1)} and {counts(2)}.
+Each case uses the same ONNX model, batch size and inputs on every backend.
+The GPU was an {hardware_name(host["steelix_gpu"])}. The CPU was an {host["cpu"]} with {host["threads"]} benchmark threads.
+
+![Throughput, load time, first result and warm median](assets/cuda-overview.png)
+
+CUDA wins by WebGPU path were {reference}.{api_note} WebGPU can run some operations on the CPU.
+A dash marks an unavailable result. The remaining plots compare Steelix backends.
+
+![Warm median, p95 and p99 latency](assets/cuda-latency.png)
+
+[Compare with ONNX Runtime](performance-comparison.md) · [Trial values](performance-comparison.csv) · [Raw measurements](performance-comparison.json)
+
+![Throughput relative to batch 1](assets/cuda-batching.png)
+
+![Peak RAM, sampled video memory and allocations per call](assets/cuda-resources.png)
+
+<details>
+<summary>How to read the measurements</summary>
+
+- A batch groups inputs in one call. An input is an image, a five-second audio clip or a text passage.
+- Gain compares median inputs per second with the fastest available WebGPU median for that model and batch. The gain column uses a shared scale. Time and throughput scales vary by model.
+- Steelix `{first["revision"][:8]}` used the [verified models and inputs](../tools/study.json). All CUDA outputs passed the study checks against ONNX Runtime CPU.{note} Steelix looked up EmbeddingGemma tokens on the CPU before uploading them. [CUDA matrix precision](runtime.md#cuda) includes 32-bit accumulation on Tensor Cores when weights fit exactly in BF16.
+- Each timing is the median across three trials of 100 calls after ten warm-up calls. Memory and allocations use separate passes.
+- Rust counts allocations in Rust code. Microsoft AddressSanitizer (ASan) counts heap requests it can observe, including resizes. These counts overlap. Drivers may bypass ASan.
+
+</details>
+"""
+
+
+def publish(data, docs):
+    keys, rows = collect(data)
+    assets = docs / "assets"
+    assets.mkdir(parents=True, exist_ok=True)
+    token_errors = any(o["outside_tolerance"] for m in data["models"]
+                       for c in m["cuda"]["checks"] for o in c["outputs"])
+    text = document(data["models"][0], keys, rows, token_errors)
+    chart(assets / "cuda-overview.png", "Steelix and ONNX Runtime throughput and time to a result",
+          "↑ Higher is better   ↓ Lower is better   ·   B = batch size   ·   Dashed line = best WebGPU rate   ·   First includes load. Warm is the median after warm-up.",
+          keys, rows, [(RATE, "Inputs/s ↑", "rate"), ("relative", "Gain ↑", "gain"),
+                       ("load_ms", "Load · ms ↓", "start"),
+                       ("load_first_ms", "First · ms ↓", "start"), ("median_ms", "Warm · ms ↓", "warm")])
+    keys = keys[:3]
+    rows = [(model, b, cases[:3]) for model, b, cases in rows]
+    chart(assets / "cuda-latency.png", "Warm time per batch   ↓   Lower is better",
+          "B = batch size    ·    One scale per model. The 95th and 99th percentiles show how long slower calls took.",
+          keys, rows, [(k + "_ms", label + " · ms", "time")
+                       for k, label in (("median", "Median"), ("p95", "p95"), ("p99", "p99"))])
+    chart(assets / "cuda-batching.png", "Throughput gain over batch 1   ↑   Higher is better",
+          "The dashed line marks unchanged throughput. A gain of 2× means twice as many inputs per second on the same backend.",
+          keys, list(scaling(rows)), [(b, f"Batch {b} vs batch 1", "gain") for b in (4, 8)], ratios=True)
+    chart(assets / "cuda-resources.png", "Peak memory and allocation counts   ↓   Lower is better",
+          "B = batch size    ·    Scale per model    ·    A dash means unavailable or inapplicable. Equal zero counts are ties. Rust and ASan counts overlap.",
+          keys, rows, [("ram", "RAM · MiB", "ram"), ("vram", "Video RAM · MiB", "vram"),
+                       ("rust_allocations_per_call", "Rust allocations/call", "rust"),
+                       ("asan_requests_per_call", "ASan requests/call", "asan")])
+    (docs / "cuda.md").write_text(text, encoding="utf-8", newline="\n")

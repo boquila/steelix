@@ -33,7 +33,8 @@ class ReportTests(unittest.TestCase):
         cls.raw = json.loads((DOCS / f"{STEM}.json").read_bytes())
         cls.trials = [
             t for model in cls.raw["models"]
-            for t in model["trials"] + model.get("windows_webgpu", {}).get("trials", [])
+            for group in (model, model.get("windows_webgpu", {}), model.get("cuda", {}))
+            for t in group.get("trials", [])
         ]
 
     def test_windows_webgpu_has_its_own_library_and_rotates_through_every_position(self):
@@ -556,6 +557,8 @@ class ReportTests(unittest.TestCase):
             label = trial_row(record)["backend"]
             if record["backend"] == "cpu":
                 self.assertEqual(label, "CPU")
+            elif record["backend"] == "cuda":
+                self.assertEqual((record["runtime"], label), ("steelix", "CUDA"))
             elif record["runtime"] == "ort":
                 self.assertEqual(label, "WebGPU")
             else:
@@ -1225,7 +1228,7 @@ class ReportTests(unittest.TestCase):
                 "accuracy",
             )
         }
-        pattern = f"{prefix}-*.png" if out == DOCS else "*.png"
+        pattern = f"{prefix}-*.png" if out == DOCS or (out / "cuda.md").exists() else "*.png"
         self.assertEqual({p.name for p in (out / "assets").glob(pattern)}, expected)
         for name in expected:
             self.assertEqual(report.count(f"](assets/{name})"), 1)
@@ -1261,6 +1264,14 @@ class ReportTests(unittest.TestCase):
                 )
             self.assertEqual(json.loads((out / f"{STEM}.json").read_bytes()), self.raw)
             self.check_csv(out / f"{STEM}.csv", self.trials)
+            if "cuda" in self.raw["models"][0]:
+                self.assertEqual((DOCS / "cuda.md").read_bytes().replace(b"\r\n", b"\n"),
+                                 (out / "cuda.md").read_bytes())
+                names = {"cuda-overview.png", "cuda-latency.png", "cuda-resources.png", "cuda-batching.png"}
+                for path in (out, DOCS):
+                    self.assertEqual({p.name for p in (path / "assets").glob("cuda-*.png")}, names)
+                    for name in names:
+                        self.assertIn(f"](assets/{name})", (path / "cuda.md").read_text(encoding="utf-8"))
             report = (out / f"{STEM}.md").read_text(encoding="utf-8")
             self.check_plots(report, out, "performance")
             self.assertIn("[BoquilaHub](hub.md)", report)

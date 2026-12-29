@@ -50,7 +50,7 @@ def command(*args):
     return subprocess.check_output(args, cwd=ROOT, text=True).strip()
 
 
-def build(cache=BUILD_CACHE, *, timing_only=False):
+def build(cache=BUILD_CACHE, *, timing_only=False, cuda=False):
     suffix = ".exe" if os.name == "nt" else ""
     binaries = {}
     # Leave the uninstrumented executables in place for the larger study.
@@ -64,6 +64,8 @@ def build(cache=BUILD_CACHE, *, timing_only=False):
             print("MSVC AddressSanitizer unavailable. Windows heap counts will be missing.")
     for mode in modes:
         flags = [] if mode == "timing" else ["--features", mode]
+        if cuda:
+            flags.extend(["--features", "cuda"])
         env = os.environ.copy()
         if mode == "heap":
             env["STEELIX_ASAN_LIB"] = str(heap_counts.library_dir(dll))
@@ -73,7 +75,7 @@ def build(cache=BUILD_CACHE, *, timing_only=False):
                 "build",
                 "--release",
                 "--locked",
-                "--bins",
+                *(["--no-default-features", "--bin", "steelix-bench"] if cuda else ["--bins"]),
                 "--manifest-path",
                 "tools/benchmark/Cargo.toml",
                 "--target-dir",
@@ -84,12 +86,11 @@ def build(cache=BUILD_CACHE, *, timing_only=False):
             env=env,
             check=True,
         )
-        for runtime in RUNTIMES:
+        for runtime in ("steelix",) if cuda else RUNTIMES:
             exe = cache / "release" / (runtime + "-bench" + suffix)
             # Keep both builds next to the provider libraries.
-            binaries[runtime, mode] = shutil.copyfile(
-                exe, exe.with_name(f"{runtime}-{mode}{suffix}")
-            )
+            prefix = "steelix-cuda" if cuda else runtime
+            binaries[runtime, mode] = shutil.copyfile(exe, exe.with_name(f"{prefix}-{mode}{suffix}"))
             shutil.copymode(exe, binaries[runtime, mode])
     return binaries
 
@@ -291,7 +292,7 @@ def stage(model, args, *, batches=None, cache=None, link=False):
 
     path = args.yolo if model == "yolo26n-seg" else args.models / f"{model}.onnx"
     exported = model == "yolo26n-seg"
-    # Quick checks can stage a pinned graph without reading it into a Python
+    # Hard-link a pinned graph without reading it into a Python
     # bytes object or writing another copy for every batch.
     data = path if link and not exported else path.read_bytes()
     if not exported:
@@ -344,7 +345,7 @@ def stage(model, args, *, batches=None, cache=None, link=False):
 
 
 def prepare(model, args, *, batches=None, cache=None):
-    sources, reference = stage(model, args, batches=batches, cache=cache)
+    sources, reference = stage(model, args, batches=batches, cache=cache, link=True)
     expected, names = reference()
     return sources, expected, names
 
@@ -513,7 +514,7 @@ def routes(data, binaries, windows, backend, trial=0):
     return paths[start:] + paths[:start]
 
 
-def measure(model, args, binaries, windows=None):
+def measure(model, args, binaries, windows=None, cuda=None):
     import numpy as np
     import PIL
     from performance_gate import valid_outputs, validate_inputs
@@ -590,12 +591,26 @@ def measure(model, args, binaries, windows=None):
             if rt == "ort" and file_digest(exe) != data["binaries"]["ort-" + mode]:
                 raise ValueError("The two WebGPU paths need identical ONNX Runtime executables")
         data["windows_webgpu"] = dict(libraries=libraries, api="D3D12", checks=[], trials=[])
+    # CUDA is a separate Steelix build. Keep the paired graphics path
+    # rotation and both ONNX Runtime executables identical to an ordinary run.
+    backends = ("cpu", "wgpu")
+    if cuda:
+        data["cuda"] = dict(precision="FP32, including three-part inputs for exact BF16 weights on SM80+", checks=[], trials=[], binaries={
+            f"{k}-{m}": file_digest(p) for (k, m), p in cuda.items()
+        })
+        backends += ("cuda",)
+
+    def paths(backend, trial=0):
+        if backend == "cuda":
+            return [("steelix", cuda, None, data["cuda"])]
+        return routes(data, binaries, windows, backend, trial)
+
     unsupported = set()
     for batch in batches:
         options = check_options(model, batch, cache, sources[str(batch)], names)
         control = False
-        for backend in ("cpu", "wgpu"):
-            for runtime, runners, graphics, result in routes(data, binaries, windows, backend):
+        for backend in backends:
+            for runtime, runners, graphics, result in paths(backend):
                 check_row = dict(batch=batch, backend=backend, runtime=runtime)
                 if graphics:
                     check_row["webgpu_api"] = graphics
@@ -635,6 +650,8 @@ def measure(model, args, binaries, windows=None):
                     flush=True,
                 )
                 check_row.update(outputs=checks, execution_batch=info["execution_batch"])
+                if backend == "cuda":
+                    check_row["device"] = info["device"]
                 if "profile" in info:
                     check_row["cpu_fallback_allowed"] = info["cpu_fallback_allowed"]
                     webgpu_trace.consume(info["profile"], check_row, (model, batch, graphics))
@@ -650,13 +667,13 @@ def measure(model, args, binaries, windows=None):
         return data
     del expected
     for batch in batches:
-        for backend in ("cpu", "wgpu"):
+        for backend in backends:
             passes = [("timing", RUNS)] * TRIALS + [
                 ("memory", 40),
                 ("allocations", 100),
             ]
             for trial, (mode, runs) in enumerate(passes):
-                for runtime, runners, graphics, result in routes(data, binaries, windows, backend, trial):
+                for runtime, runners, graphics, result in paths(backend, trial):
                     if (batch, backend, runtime, graphics) in unsupported:
                         continue
                     build_mode = "allocations" if mode == "allocations" else "timing"
@@ -734,6 +751,7 @@ if __name__ == "__main__":
         "--yolo", type=Path, default=SUITE / "yolo26n-seg.onnx"
     )
     parser.add_argument("--probe", action="store_true", help="only compare outputs")
+    parser.add_argument("--cuda", action="store_true", help="also measure Steelix CUDA on the five-model suite")
     args = parser.parse_args()
     other_study = args.study == "other"
     models = MANIFEST["other"]["models"] if other_study else MODELS
@@ -746,6 +764,9 @@ if __name__ == "__main__":
     else:
         if args.windows_control and (not args.dawn_vulkan or os.name != "nt"):
             parser.error("--windows-control requires Windows and --dawn-vulkan")
+        if args.cuda and other_study:
+            parser.error("--cuda requires --study suite")
+        cuda = build(timing_only=args.probe, cuda=True) if args.cuda else None
         binaries = build(timing_only=args.probe)
         windows = binaries.copy() if args.windows_control else None
         if args.dawn_vulkan:
@@ -756,7 +777,7 @@ if __name__ == "__main__":
                     binaries[key] = folder / path.name
         result = {
             "schema": "steelix-inference-comparison-v3" if windows else "steelix-inference-comparison-v2",
-            "models": [measure(model, args, binaries, windows) for model in models],
+            "models": [measure(model, args, binaries, windows, cuda) for model in models],
         }
         if args.probe:
             failed = [m["model"] for m in result["models"] if m.get("ort_cpu_no_opt")]

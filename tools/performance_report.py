@@ -52,6 +52,8 @@ def cpu_setup(host):
 def backend_name(runtime, backend, device):
     if backend == "cpu":
         return "CPU"
+    if backend == "cuda" and runtime == "steelix":
+        return "CUDA"
     if backend != "wgpu":
         raise ValueError(f"Unknown benchmark backend {backend}")
     # The paired CLI mode selects different implementations in the two runners.
@@ -73,7 +75,7 @@ def trial_row(record):
     count = len(samples)
     row = {
         "model": r["model"],
-        "device": DEVICES[r["backend"]],
+        "device": "GPU" if r["backend"] == "cuda" else DEVICES[r["backend"]],
         "backend": backend_name(r["runtime"], r["backend"], r["device"]),
         "batch": r["batch"],
         "runtime": r["runtime"],
@@ -627,6 +629,8 @@ def document(results):
         graphics += f" WebGPU used CPU for parts of {' and '.join(cpu_ops)}."
     if text:
         graphics += " Steelix looked up EmbeddingGemma tokens on CPU before upload."
+    if "cuda" in data:
+        graphics += " [Compare Steelix CUDA, WGPU and CPU](cuda.md)."
     reproduce = (
         "[Run the benchmark](../tools/ultralytics/README.md#match-the-graphics-api) · "
         "[Redraw](../tools/ultralytics/README.md#redraw-without-inference)"
@@ -708,7 +712,7 @@ Rust · Python 3.11+ · FFmpeg · ONNX Runtime WebGPU · x64 MSVC ASan for Windo
 ```sh
 python -m pip install numpy onnx==1.22.0 onnxruntime==1.27.0 pillow matplotlib tokenizers==0.23.3 torch==2.12.1 ultralytics==8.4.90 onnxslim==0.1.94
 python tools/study.py --suite
-yolo export model=target/suite/yolo26n-seg.pt format=onnx opset=19 imgsz=640 device=cpu batch=1 simplify=True end2end=False
+yolo export model=.steelix-local/data/suite/yolo26n-seg.pt format=onnx opset=19 imgsz=640 device=cpu batch=1 simplify=True end2end=False
 ```
 
 Verifies [YOLO weights](https://github.com/ultralytics/assets/releases/download/v8.4.0/yolo26n-seg.pt) and [EmbeddingGemma](https://huggingface.co/onnx-community/embeddinggemma-300m-ONNX), including `onnx/model.onnx_data`.
@@ -740,6 +744,12 @@ def collect(data, *, other=False, pinned=False):
 
 def publish(data, docs, *, other=False, pinned=False):
     models, results = collect(data, other=other, pinned=pinned)
+    if any("cuda" in m for m in data["models"]):
+        import cuda_report
+
+        if other or not all("cuda" in m for m in data["models"]):
+            raise ValueError("Expected CUDA results for the complete five-model suite")
+        cuda_report.publish(data, docs)
     stem, prefix = ("other", "other") if other else (STEM, "performance")
     assets = docs / "assets"
     assets.mkdir(parents=True, exist_ok=True)
@@ -752,7 +762,7 @@ def publish(data, docs, *, other=False, pinned=False):
         latency_plot.paired(results, models, assets / f"{prefix}-{name}.png",
                             throughput=name == "overview", study="Other models" if other else None)
     rows = [trial_row(t) for model, _ in results
-            for group in (model, model.get("windows_webgpu", {}))
+            for group in (model, model.get("windows_webgpu", {}), model.get("cuda", {}))
             for t in group.get("trials", [])]
     with (docs / f"{stem}.csv").open("w", encoding="utf-8", newline="") as file:
         write_csv(file, rows)

@@ -64,7 +64,7 @@ python tools/quick.py minilm --study other
 python tools/quick.py yolo26n-seg --study suite --batches 1 4 8
 ```
 
-One build per command. Use `--backend cpu` or `--backend wgpu`, or `--dir PATH` for local inputs. Only quick checks reuse ONNX Runtime CPU answers in `.steelix-local/data/quick`.
+One build per command. Use `--backend cpu`, `--backend wgpu` or `--backend cuda`, or `--dir PATH` for local inputs. Only quick checks reuse ONNX Runtime CPU answers in `.steelix-local/data/quick`.
 
 ## Try the adapter
 
@@ -98,6 +98,9 @@ Steelix WGPU and ONNX Runtime WebGPU use Vulkan.
 ```sh
 # README
 python tools/benchmark_performance.py --dawn-vulkan .steelix-local/data/ultralytics/dawn/build/webgpu_dawn.dll
+
+# Add the optional Steelix CUDA measurements
+python tools/benchmark_performance.py --cuda --dawn-vulkan .steelix-local/data/ultralytics/dawn/build/webgpu_dawn.dll
 
 # Other
 python -m pip install numpy==2.4.4 onnx==1.22.0 onnxruntime==1.27.0 pillow==12.2.0 matplotlib==3.10.8 tokenizers==0.23.3
