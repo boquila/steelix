@@ -297,4 +297,5 @@ python tools/compare.py yolo11n-seg.onnx --image photo.jpg
 | Seeded pixels | Omit `--image` |
 | [Quick check](../tools/ultralytics/README.md#try-one-change) | `python tools/quick.py yolo11n-seg --study hub` checks both backends against ONNX Runtime CPU. |
 | One build | Add `--batches 1 4 8`, optionally `--backend cpu`, `--backend wgpu` or `--backend cuda`. |
-| README plot | [Prepare models](performance-comparison.md#reproduce). Run the [Windows comparison](../tools/ultralytics/README.md#match-the-graphics-api) with `--cuda --windows-control`. |
+| README plot | `python tools/benchmark_performance.py` redraws the recorded results. Add [model names](../tools/ultralytics/README.md#compare-selected-models) for a smaller comparison. |
+| New release measurements | [Prepare models](performance-comparison.md#reproduce). Run the [Windows comparison](../tools/ultralytics/README.md#match-the-graphics-api) with `--measure --cuda --windows-control`. |

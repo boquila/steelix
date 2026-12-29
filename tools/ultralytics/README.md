@@ -14,7 +14,7 @@ Every [app download](https://github.com/ultralytics/inference/blob/8dae36952d506
 
 Study inputs, saved answers and results live in `.steelix-local/data/`. Before running `cargo clean` on an older checkout, move any study data from `target/` to the matching folder under `.steelix-local/data/`. Keep existing results separate if names overlap.
 
-From the repository root, use Rust, [Python dependencies](#reproduce-the-exports), NumPy, OpenCV, Python ONNX Runtime, Matplotlib and [MSVC](#build-dawn). Start each build in a fresh output directory.
+For charts, [read the recorded results](#redraw-without-inference). To measure a Steelix change, use Rust, [Python dependencies](#reproduce-the-exports), NumPy, OpenCV, Python ONNX Runtime, Matplotlib and [MSVC](#build-dawn).
 
 ```sh
 python tools/ultralytics/prepare.py
@@ -24,7 +24,7 @@ python tools/ultralytics/benchmark.py --build --passes verify timing memory allo
 python tools/ultralytics/benchmark.py --passes cold-load cold-memory
 ```
 
-Keep the same binaries and directory. `DIFF` causes exit 1 after the sweep. Retain differences and continue with the empty-cache run. Fix any `ERROR` before publishing. Resume with `--resume` and omit `--build`. Verification reruns when selected. Incomplete passes repeat for both runtimes.
+Keep the same binaries and directory. Rerun the command without `--build` to resume. ONNX Runtime WebGPU on Vulkan runs only for new models. The benchmark restores earlier checks, trials and GPU-only failures from the published or local results. An incompatible control stops the run. `DIFF` causes exit 1 after the sweep. Retain differences and continue with the empty-cache run. Fix any `ERROR` before publishing.
 
 Run [BoquilaHub](#boquilahub) with matching binaries and hardware, then publish. To reuse archived BoquilaHub trials, skip that step and add `--hub-snapshot` to `--collect`.
 
@@ -58,7 +58,7 @@ Omit `--build` to reuse the release runners. By default, the graph and input mus
 Install the [benchmark dependencies](../../docs/performance-comparison.md#reproduce). Place local [ONNX files and samples](../study.json) in `.steelix-local/data/study/models`, preserving `samples/`. For a standalone run, [build Dawn](#build-dawn) and the benchmark binaries first.
 
 ```sh
-cargo build --release --locked --bins --manifest-path tools/benchmark/Cargo.toml --target-dir target/benchmark
+cargo build --release --locked --bins --manifest-path tools/benchmark/Cargo.toml --target-dir target/benchmark-webgpu
 python tools/study.py
 python tools/benchmark_models.py study --dawn-vulkan .steelix-local/data/ultralytics/dawn/build/webgpu_dawn.dll
 python tools/point_clouds.py --dawn-vulkan .steelix-local/data/ultralytics/dawn/build/webgpu_dawn.dll --windows-control
@@ -81,13 +81,17 @@ One build per command. Use `--backend cpu`, `--backend wgpu` or `--backend cuda`
 
 ## Compare selected models
 
-Read the [seven README series](../../docs/performance-comparison.md) with Python 3.11 or later and NumPy. This requires no build, model files or GPU. Use any of `yolo26n-seg`, `SpeciesNetv4.0.0a`, `dinov3-vits16`, `perch-v2` and `embeddinggemma-300m`. The default is batch 1.
+The comparison command reads the [seven README series](../../docs/performance-comparison.md) from the published results. It needs Python 3.11+ and NumPy. Install Matplotlib 3.10.8 for the full report. No benchmark executables, model files or GPU are needed.
+
+Omit the names to redraw the full report. Supply one or more names for a terminal chart and CSV. Batches default to 1, 4 and 8.
 
 ```sh
-python tools/iterate.py yolo26n-seg perch-v2 --saved --batches 1 4 8
+python tools/benchmark_performance.py
+python tools/benchmark_performance.py yolo26n-seg perch-v2
+python tools/benchmark_performance.py embeddinggemma-300m --batches 1 4
 ```
 
-`DIFF` means an output exceeded the ONNX Runtime CPU reference limits. These rates stay visible. The command writes the selected results, original dates and revisions to `.steelix-local/data/iterations/latest.csv`.
+Other available names include `SpeciesNetv4.0.0a` and `dinov3-vits16`. The selection goes to `.steelix-local/data/benchmark/comparison.csv` with each backend's original date and revision. `DIFF` keeps a measured speed visible when outputs exceeded the CPU reference limits.
 
 For a new Steelix build, pass models from any prepared study. CUDA is the default. Use `--backend wgpu` or `--backend cpu` to change it, and `--study` to resolve shared model names.
 
@@ -95,7 +99,7 @@ For a new Steelix build, pass models from any prepared study. CUDA is the defaul
 python tools/iterate.py yolo26n-seg perch-v2 --backend cuda --batches 1 4 8
 ```
 
-- Pass `--runner PATH` to use an existing executable and skip Cargo. `--backend ort-cuda` uses an existing [ONNX Runtime CUDA runner](#onnx-runtime-cuda) for the five README models. It records timings, output checks and operator placement.
+- Pass `--runner PATH` to use an existing executable and skip Cargo. `--backend ort-cuda` reads existing [ONNX Runtime CUDA](#onnx-runtime-cuda) timings and output checks. A runner is needed only for a new measurement.
 - Steelix times three trials of 100 calls after ten warm-ups. It checks outputs and peak memory in a separate pass. Add `--allocations` for a separate Rust allocation build. Use `--runs` and `--repeats` for shorter development runs.
 - The CSV includes throughput, load time, first result, median, p95 and p99 latency, memory where measured, and changes from the previous passing Steelix build. The last two latency cutoffs show how slow the slowest 5% and 1% of calls were.
 - Run the same command to resume. The loop checks the runner, inputs, reference, machine and settings before reusing trials. Install `psutil` for CPU load checks. A sustained conflict pauses the sweep after one retry. `unmonitored` means some activity could not be verified. GPU trials can only resume across runs when the driver can be identified. Outside Windows, the loop uses `nvidia-smi` for CUDA and `vulkaninfo` for Vulkan.
@@ -127,45 +131,40 @@ Steelix WGPU and ONNX Runtime WebGPU use Vulkan.
 
 ### README and Other models
 
-[Build Dawn](#build-dawn). For the README, [prepare inputs](../../docs/performance-comparison.md#reproduce). [Other](../../docs/other.md) needs FFmpeg and downloads its own inputs.
+Use `--measure` to check a new Steelix release. [Prepare inputs](../../docs/performance-comparison.md#reproduce) with the recorded versions of NumPy and Pillow. [Other](../../docs/other.md) needs FFmpeg and downloads its own inputs.
 
 ```sh
-# README
-python tools/benchmark_performance.py --dawn-vulkan .steelix-local/data/ultralytics/dawn/build/webgpu_dawn.dll
-
-# Add the optional Steelix CUDA measurements
-python tools/benchmark_performance.py --cuda --dawn-vulkan .steelix-local/data/ultralytics/dawn/build/webgpu_dawn.dll
-
-# Other
-python -m pip install numpy==2.4.4 onnx==1.22.0 onnxruntime==1.27.0 pillow==12.2.0 matplotlib==3.10.8 tokenizers==0.23.3
-python tools/benchmark_performance.py --study other --dawn-vulkan .steelix-local/data/ultralytics/dawn/build/webgpu_dawn.dll
+python -m pip install numpy==2.4.4 pillow==12.2.0 onnx==1.22.0 onnxruntime==1.27.0 matplotlib==3.10.8 tokenizers==0.23.3 psutil
+python tools/benchmark_performance.py --measure --cuda
+python tools/benchmark_performance.py --measure --study other
 ```
 
-ONNX Runtime WebGPU uses default operator placement. Profiling is untimed. Other rechecks differences on CPU with optimizations disabled.
+Existing models keep their ONNX Runtime CPU and WebGPU measurements. Changing Steelix leaves those controls and the CUDA provider timings intact. A different graph, input, machine, driver or incompatible setting stops the comparison. The report lists the original dates and revisions for separately recorded series.
 
-Add `--windows-control` to publish. The same ONNX Runtime executable also runs packaged Dawn on [Direct3D 12](https://github.com/microsoft/onnxruntime/blob/402979ac1bef89dcd55add41eaa7277c407599eb/onnxruntime/core/providers/webgpu/webgpu_context.h#L177-L189). Steelix WGPU and the two ONNX Runtime WebGPU paths rotate across trials. With `--cuda`, Steelix CUDA runs on the same GPU in a position that varies by trial and batch. Gains use the faster ONNX Runtime median throughput per model and batch. The audit scores each API (`windows_webgpu`, `webgpu_api` in JSON).
+For the final Windows report, include the recorded Direct3D 12 results.
+
+```sh
+python tools/benchmark_performance.py --measure --cuda --windows-control
+```
+
+Only **new models** need the original ONNX Runtime WebGPU executables and the [Vulkan Dawn library](#build-dawn). Add `--dawn-vulkan .steelix-local/data/ultralytics/dawn/build/webgpu_dawn.dll` to the Windows command. The pipeline checks `target/benchmark/release` and `target/benchmark-webgpu/release` for the recorded executable hashes.
+
+For new models, the two WebGPU paths run the same executable with default operator placement. Steelix WGPU and the two WebGPU paths rotate across trials. Steelix CUDA changes position by batch and trial. The comparison uses the fastest ONNX Runtime GPU median for each batch. Independent checks score each WebGPU path.
 
 ### ONNX Runtime CUDA
 
 The README uses the default CUDA provider. The benchmark calls the native ONNX Runtime API with host inputs and outputs, eight CPU threads, no provider options, and normal CPU fallback. [TF32 is allowed by default](https://onnxruntime.ai/docs/execution-providers/CUDA-ExecutionProvider.html#use_tf32). Separate profiles check where the operators ran. Asterisks mark differences from the CPU reference. Those timings still count when selecting the fastest ONNX Runtime GPU backend.
 
-To add this series, start with a six-backend study from the same host, graphs, driver and inputs. On Windows the original run needs both `--cuda` and `--windows-control`. Keep that GPU at CUDA device 0 and unset `NVIDIA_TF32_OVERRIDE` and `CUDA_LAUNCH_BLOCKING`. The **ONNX Runtime** runner needs its matching [CUDA and cuDNN libraries](https://onnxruntime.ai/docs/execution-providers/CUDA-ExecutionProvider.html#requirements) on the library search path. The Windows study used the CUDA 13 build with cuDNN 9. Steelix CUDA only needs the NVIDIA driver.
+Only a new model needs an ONNX Runtime CUDA measurement. The final Windows command reuses all completed batches and collects missing controls on the same host. Keep the original GPU at CUDA device 0 and unset `NVIDIA_TF32_OVERRIDE` and `CUDA_LAUNCH_BLOCKING`. The ONNX Runtime executable needs the original [CUDA and cuDNN libraries](https://onnxruntime.ai/docs/execution-providers/CUDA-ExecutionProvider.html#requirements) on the library search path. This study used CUDA 13 with cuDNN 9. Steelix CUDA only needs the NVIDIA driver.
 
-```sh
-python -m pip install psutil
-cargo build --release --locked --manifest-path tools/benchmark/Cargo.toml --target-dir target/benchmark --no-default-features --features ort-cuda --bin ort-bench
-python tools/benchmark_ort_cuda.py --base .steelix-local/data/benchmark/measurements.json
-python tools/benchmark_performance.py --render .steelix-local/data/benchmark/with-ort-cuda.json
-```
-
-By default the base is the checked-in study. Pass model names and `--batches 1 4 8` to fill selected gaps. The runner reuses matching batches from the local output or a complete published comparison. If a partial file contains different measurements, use a separate `--output` to preserve both. Render only after all five models are complete. The CUDA supplement changes the throughput overview only. The original paired comparisons and gates retain their own baselines.
+Keep the original `ort-bench` executable and the separate `ort-timing`, `ort-allocations` and `ort-heap` WebGPU executables. The pipeline checks their hashes before using them. Interrupted CUDA timings resume from accepted trials. The CUDA supplement affects the throughput overview only. The WebGPU comparisons retain their own baselines.
 
 ### Redraw without inference
 
 | Study | Command |
 | --- | --- |
-| Five models | `python tools/benchmark_performance.py --render docs/performance-comparison.json` |
-| Other | `python tools/benchmark_performance.py --study other --render docs/other.json.gz` |
+| Five models | `python tools/benchmark_performance.py` |
+| Other | `python tools/benchmark_performance.py --study other` |
 | BoquilaHub | `python tools/study_report.py --render` |
 | Ultralytics | `python tools/ultralytics/report.py` |
 
