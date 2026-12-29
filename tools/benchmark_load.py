@@ -101,26 +101,26 @@ def _summary(samples):
     return result
 
 
-def _quiet(read, timeout):
+def _quiet(read, timeout, interval):
     start = time.monotonic()
     samples = []
     quiet = 0
     while quiet < 3:
-        if time.monotonic() - start + INTERVAL > timeout:
+        if time.monotonic() - start + interval > timeout:
             raise TimeoutError(f"No quiet interval within {timeout:g}s. Last load samples {samples[-3:]}")
-        time.sleep(INTERVAL)
+        time.sleep(interval)
         samples.append(read())
         quiet = 0 if _busy(samples[-1]) else quiet + 1
     return samples, round(time.monotonic() - start, 3)
 
 
-def _measure(fn, read):
+def _measure(fn, read, interval):
     samples = []
     stop = threading.Event()
 
     def monitor():
         read()  # psutil tracks the CPU interval separately on each thread.
-        while not stop.wait(INTERVAL):
+        while not stop.wait(interval):
             samples.append(read())
 
     thread = threading.Thread(target=monitor)
@@ -134,16 +134,16 @@ def _measure(fn, read):
     return result, samples
 
 
-def _after(read, during):
-    # Allow a full second for NVML's trailing window before flagging a
-    # sustained GPU load. A CPU peak during a GPU run is assessed separately.
+def _after(read, during, interval):
+    # Allow NVML's trailing readings to settle even when polling more often.
     overlap = set().union(*map(_busy, during))
     samples = []
     while True:
-        time.sleep(INTERVAL)
+        time.sleep(interval)
         samples.append(read())
         overlap &= _busy(samples[-1])
-        if not overlap or len(samples) >= (4 if overlap & {"gpu_pct", "gpu_power_pct"} else 2):
+        window = 1.4 if overlap & {"gpu_pct", "gpu_power_pct"} else 0.7
+        if not overlap or len(samples) * interval >= window:
             return samples, sorted(overlap)
 
 
@@ -154,15 +154,17 @@ def _cpu_peak_limit(threads):
     return min(100, max(60, 100 * threads / logical + 35))
 
 
-def run(fn, *, gpu=True, device=0, timeout=60, retries=1, threads=8):
+def run(fn, *, gpu=True, device=0, timeout=60, retries=1, threads=8, quick=False):
     """Return (last result, JSON-safe activity). Only repeat on possible overlap.
 
     The callback must tolerate repetition. Timeout bounds each wait for idle,
     not execution. Set threads to the runner's CPU thread budget. Unavailable
     counters and a flat GPU reading never count as evidence of contention.
+    Use quick=True for shorter polling intervals during development.
     """
     if not math.isfinite(timeout) or timeout < 0 or retries < 0 or device < 0 or threads < 1:
         raise ValueError("Expected nonnegative timeout, retries and device, and a positive thread count")
+    interval = 0.1 if quick else INTERVAL
     attempts = []
     peak_limit = _cpu_peak_limit(threads) if gpu else None
     requested = {"cpu_pct", "gpu_pct"} if gpu else {"cpu_pct"}
@@ -174,9 +176,9 @@ def run(fn, *, gpu=True, device=0, timeout=60, retries=1, threads=8):
         if all(value is None for value in initial.values()):
             return fn(), dict(status="unmonitored", attempts=[])
         for attempt in range(retries + 1):
-            before, wait = _quiet(read, timeout)
-            result, during = _measure(fn, read)
-            after, overlap = _after(read, during)
+            before, wait = _quiet(read, timeout, interval)
+            result, during = _measure(fn, read, interval)
+            after, overlap = _after(read, during, interval)
             measured = _summary(during)
             if gpu and measured["cpu_pct"] and measured["cpu_pct"]["max"] > peak_limit:
                 overlap.append("cpu_peak")

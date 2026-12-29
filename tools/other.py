@@ -156,7 +156,7 @@ def prepare(name, batches, cache):
         folder.mkdir(exist_ok=True, parents=True)
         link_or_copy(model, folder / "model.onnx")
         feeds = inputs(name, batch)
-        entries = [(key, TYPES[x.dtype.str], list(x.shape)) for key, x in feeds.items()]
+        entries = [[key, TYPES[x.dtype.str], list(x.shape)] for key, x in feeds.items()]
         meta = json.dumps(entries).encode()
         digest = sha256(meta)
         (folder / "inputs.json").write_bytes(meta)

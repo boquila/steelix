@@ -47,8 +47,47 @@ def select_model(parser, name, batches, source=None, assets=None):
     matches = [s for s, (models, sizes) in SOURCES.items() if name in models and set(batches) <= set(sizes)]
     if not batches or not matches or (source is not None and source not in matches):
         parser.error(f"unknown model or unsupported batch for the selected study: {name} {batches}")
+    # Earlier exports already verified by cases.prepare can be used in place.
+    if assets is None and (source or matches[0]) == "ultralytics":
+        legacy = study.DATA.parent / "ultra"
+        if not (catalog.CACHE / "fixed").is_dir() and (legacy / "fixed").is_dir():
+            assets = legacy
     assets = assets or (study.DIRECTORY / "models" if profile else catalog.CACHE)
     return source or matches[0], Path(assets).resolve()
+
+
+def select_models(parser, names, batches, source=None, assets=None, *, include_all=False):
+    """Keep named requests strict and sweep only supported batches with --all."""
+    batches = tuple(dict.fromkeys(batches))
+    selected = {}
+    if not include_all:
+        if not names:
+            parser.error("Choose one or more models or use --all")
+        for name in dict.fromkeys(names):
+            origin, path = select_model(parser, name, batches, source, assets)
+            selected[origin, name] = path, batches
+        return selected
+
+    if names:
+        parser.error("Omit model names when using --all")
+    if assets is not None and source != "ultralytics":
+        parser.error("--all with --dir requires --study ultralytics")
+    for origin, (models, sizes) in SOURCES.items():
+        if source is not None and origin != source:
+            continue
+        for name in models:
+            allowed = sizes
+            if origin == "hub" and name in study.PROFILE_MODELS:
+                allowed = (1,)
+            elif origin == "other":
+                allowed = other.batches(name)
+            valid = tuple(b for b in batches if b in allowed)
+            if valid:
+                _, path = select_model(parser, name, valid, origin, assets)
+                selected[origin, name] = path, valid
+    if not selected:
+        parser.error("No models support the requested batches in the selected study")
+    return selected
 
 
 def reference_dir(source, name):

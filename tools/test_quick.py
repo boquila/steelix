@@ -1,4 +1,5 @@
 """Quick checks must be isolated from the published release benchmarks."""
+import argparse
 from hashlib import sha256
 import io
 import json
@@ -17,6 +18,60 @@ def stub_ort():
     ort = Mock(__version__="test")
     ort.get_build_info.return_value = "build 1"
     return ort
+
+
+class ModelSelection(unittest.TestCase):
+    def setUp(self):
+        self.parser = argparse.ArgumentParser()
+
+    def test_names_keep_the_original_resolution_order_and_deduplicate(self):
+        names = ["minilm", "yolo26n-seg", "minilm"]
+        with patch.object(quick, "select_model", wraps=quick.select_model) as resolve:
+            selected = quick.select_models(self.parser, names, [8, 1, 8])
+        self.assertEqual(list(selected), [("other", "minilm"), ("suite", "yolo26n-seg")])
+        self.assertEqual(resolve.call_count, 2)
+        self.assertEqual(selected["other", "minilm"][1], (8, 1))
+        shared = quick.select_models(self.parser, [quick.study.SPECIESNET], [2])
+        self.assertEqual(list(shared), [("hub", quick.study.SPECIESNET)])
+
+    def test_all_preserves_inputs_and_supported_batches_per_study(self):
+        manifest = quick.study.MANIFEST
+        studies = {"suite": manifest["suite"], "hub": manifest["models"],
+                   "ultralytics": quick.catalog.MODELS, "other": manifest["other"]["models"]}
+        selected = quick.select_models(self.parser, [], [1, 2, 4, 8], include_all=True)
+        self.assertEqual(len(selected), sum(map(len, studies.values())))
+        self.assertEqual(list(selected), [(s, name) for s, models in studies.items() for name in models])
+        for (source, name), (path, batches) in selected.items():
+            allowed = (1, 4, 8)
+            if source == "hub":
+                allowed = (1,) if "sample" in studies[source][name] else (1, 2, 4, 8)
+            elif source == "other":
+                allowed = quick.other.batches(name)
+            self.assertEqual(batches, allowed, (source, name))
+            self.assertTrue(path.is_absolute())
+        self.assertIn(("suite", "yolo26n-seg"), selected)
+        self.assertIn(("ultralytics", "yolo26n-seg"), selected)
+        self.assertEqual(selected["hub", "age"], ((quick.study.DIRECTORY / "models").resolve(), (1,)))
+        self.assertEqual(selected["other", "kokoro"][1], (1,))
+
+    def test_all_filters_unsupported_models_and_scopes_assets(self):
+        for source in (None, "hub"):
+            selected = quick.select_models(self.parser, [], [2], source, include_all=True)
+            self.assertEqual(list(selected), [("hub", name) for name in quick.study.MODELS])
+        selected = quick.select_models(self.parser, [], [8, 4, 8], "ultralytics", Path("assets"), include_all=True)
+        self.assertEqual(list(selected), [("ultralytics", name) for name in quick.catalog.MODELS])
+        self.assertEqual(set(selected.values()), {(Path("assets").resolve(), (8, 4))})
+
+    def test_rejects_empty_conflicting_or_ambiguous_requests(self):
+        for names, batches, source, assets, sweep in (
+            ([], [1], None, None, False), (["minilm"], [1], None, None, True),
+            (["unknown"], [1], None, None, False), (["age"], [1, 4], "hub", None, False),
+            (["kokoro"], [8], "other", None, False), ([], [2], "suite", None, True),
+            ([], [1], None, "assets", True), ([], [1], "hub", "assets", True),
+            (["minilm"], [1], "other", "assets", False),
+        ):
+            with self.subTest(names=names, source=source), patch("sys.stderr"), self.assertRaises(SystemExit):
+                quick.select_models(self.parser, names, batches, source, assets, include_all=sweep)
 
 
 class QuickCheck(unittest.TestCase):

@@ -84,6 +84,65 @@ class IterateTests(unittest.TestCase):
         self.build.assert_not_called()
         self.prepare.assert_not_called()
 
+    def test_quick_rejects_incompatible_flags_before_build(self):
+        for extra in (["--backend", "ort-cuda"], ["--allocations"], ["--runs", "7"], ["--repeats", "2"]):
+            with self.subTest(extra=extra), patch("sys.stderr"), self.assertRaises(SystemExit):
+                iterate.main([MODEL, "--quick", *extra])
+        self.build.assert_not_called()
+        self.prepare.assert_not_called()
+
+    def test_quick_uses_one_checked_timing_per_batch(self):
+        args = [MODEL, "--quick", "--runner", str(self.exe), "--backend", "wgpu", "--batches", "1", "4"]
+        self.assertEqual(iterate.main(args), 0)
+        self.build.assert_not_called()
+        self.assertEqual([c.args[1:] for c in self.launch.call_args_list],
+                         [(self.exe.resolve(), b, "wgpu", "timing", 10) for b in (1, 4)])
+        self.assertTrue(all(c.kwargs["save"] and c.kwargs["warmup"] == 1 for c in self.launch.call_args_list))
+        self.assertEqual(self.activity.call_count, 2)
+        self.assertTrue(all(c.kwargs["quick"] and c.kwargs["gpu"] for c in self.activity.call_args_list))
+        self.assertEqual([c.args[2] for c in self.check.call_args_list], [1, 4])
+        rows = self.latest()
+        self.assertEqual([float(r["samples_per_second"]) for r in rows], [1000, 4000])
+        for row in rows:
+            self.assertEqual((row["warmup"], row["runs"], row["repeats"]), ("1", "10", "1"))
+            self.assertTrue(all(row[k] == "" for k in ("ram", "vram", "p95_ms", "p99_ms")))
+
+    def test_full_results_take_precedence_over_quick(self):
+        self.assertEqual(iterate.main([MODEL, "--quick"]), 0)
+        self.launch.reset_mock()
+        self.assertEqual(iterate.main([MODEL]), 0)
+        self.assertEqual([c.args[4] for c in self.launch.call_args_list], ["memory", "timing", "timing", "timing"])
+        self.launch.reset_mock()
+        self.assertEqual(iterate.main([MODEL, "--quick"]), 0)
+        self.launch.assert_not_called()
+        row, = self.latest()
+        self.assertEqual(row["reused"], "memory,timing")
+        self.assertEqual((row["warmup"], row["runs"], row["repeats"]), ("10", "100", "3"))
+        self.assertEqual([float(row[k]) for k in ("ram", "vram", "p95_ms", "p99_ms")], [1, 2, 1, 1])
+
+    def test_quick_retries_unchecked_outputs_and_replays_checked_differences(self):
+        args = [MODEL, "--quick"]
+        self.check.side_effect = [RuntimeError("interrupted"), (False, [{"outside_tolerance": 1}])]
+        with self.assertRaisesRegex(RuntimeError, "interrupted"):
+            iterate.main(args)
+        self.assertFalse(any(iterate.cache.ROOT.rglob("*.json.gz")))
+        self.assertEqual(iterate.main(args), 1)
+        self.assertEqual(iterate.main(args), 1)
+        self.assertEqual(self.launch.call_count, 2)
+        row, = self.latest()
+        self.assertEqual((row["reused"], row["outputs_passed"], row["outside_tolerance"]), ("timing", "False", "1"))
+
+    def test_quick_discards_contested_timing(self):
+        args = [MODEL, "--quick"]
+        self.activity.side_effect = lambda run, **kw: (run(), dict(status="possible_conflict", attempts=[]))
+        with self.assertRaisesRegex(ValueError, "busy"):
+            iterate.main(args)
+        self.check.assert_not_called()
+        self.activity.side_effect = self.guard
+        self.assertEqual(iterate.main(args), 0)
+        self.assertEqual(self.launch.call_count, 2)
+        self.assertEqual(self.latest()[0]["reused"], "")
+
     def test_new_binary_or_backend_requires_fresh_measurements(self):
         args = [MODEL, "--repeats", "1"]
         self.assertEqual(iterate.main(args + ["--backend", "cuda"]), 0)
@@ -129,6 +188,60 @@ class IterateTests(unittest.TestCase):
         recovered = result("d", 150, reused="timing")
         self.assertEqual(recovered["previous_binary_sha256"], fresh["binary_sha256"])
         self.assertEqual(result("e", 135)["previous_binary_sha256"], recovered["binary_sha256"])
+
+    def test_ort_cuda_plan_never_needs_a_runner_or_writes_data(self):
+        with patch("sys.stdout", new_callable=io.StringIO) as out, patch.object(iterate.supplement, "identity") as gpu:
+            iterate.main(["--backend", "ort-cuda", "--all", "--plan"])
+            self.assertIn("179 cases | 5 recorded | 174 pending", out.getvalue())
+        self.assertFalse(iterate.cache.ROOT.exists())
+        for mock in (self.build, gpu, self.prepare, self.launch, self.activity):
+            mock.assert_not_called()
+
+    def test_ort_cuda_resumes_the_remaining_trials_and_skips_completed_models(self):
+        import iteration_cases
+
+        inputs = iteration_cases.catalog(["hub", "ultralytics", "other"])
+        runner = iterate.supplement.RUNNER
+        runner.write_bytes(b"test")
+        series = json.loads(iterate.cache.PUBLISHED.read_bytes())["models"][0]["ort_cuda"]
+        build = {k: v for k, v in series.items() if k not in ("created_utc", "checks", "trials", "ort_build")}
+        gpu = self.enterContext(patch.object(iterate.supplement, "identity", return_value=build))
+
+        def prepare(source, name, batches, *args, **kw):
+            _, answers = self.stage(source, name, batches, *args, **kw)
+            return {b: inputs[source, name, b]["inputs"] for b in batches}, answers
+
+        def launch(*args, **kw):
+            result, _ = self.infer(*args, **kw)
+            del result["execution_batch"]  # Only Steelix reports this on stderr.
+            if kw["profile"]:
+                trace = kw["cache"] / "profile"
+                trace.write_text('[{"cat":"Node","name":"x_kernel_time","args":'
+                                 '{"provider":"CUDAExecutionProvider","op_name":"Add"}}]')
+                result["profile"] = str(trace)
+            return dict(result, device="CUDA device 0"), series["ort_build"]
+
+        self.prepare.side_effect = prepare
+        self.launch.side_effect = launch
+        args = ["OWL", "yolo26n", "minilm", iterate.study.GEMMA, "--backend", "ort-cuda", "--batches", "4"]
+        statuses = iter(["unmonitored", "possible_conflict"])
+        self.activity.side_effect = lambda run, **kw: (run(), dict(status=next(statuses), attempts=[]))
+        with self.assertRaisesRegex(ValueError, "Competing workload"):
+            iterate.main(args)
+        self.activity.side_effect = self.guard
+        self.launch.reset_mock()
+        self.assertEqual(iterate.main(args), 0)
+        self.assertEqual([c.args[5] for c in self.launch.call_args_list], [5]*4 + [1] + [20]*5 + [1] + [100]*3)
+        self.assertEqual([c.kwargs["sequential"] for c in self.launch.call_args_list], [True]*4 + [False]*10)
+        self.assertEqual(self.check.call_count, 3)
+        self.assertEqual([r["execution_batch"] for r in self.latest()], ["4", "1", "4", "4"])
+        runner.unlink()
+        for mock in (gpu, self.prepare, self.launch, self.activity):
+            mock.reset_mock()
+        self.assertEqual(iterate.main(args), 0)
+        self.assertTrue(all(r["reused"] == "timing" for r in self.latest()))
+        for mock in (self.build, gpu, self.prepare, self.launch, self.activity):
+            mock.assert_not_called()
 
     def test_ort_cuda_reuses_gemma_without_local_binaries_or_hardware(self):
         name = iterate.study.GEMMA

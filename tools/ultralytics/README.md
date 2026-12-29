@@ -93,14 +93,15 @@ python tools/benchmark_performance.py embeddinggemma-300m --batches 1 4
 
 Other available names include `SpeciesNetv4.0.0a` and `dinov3-vits16`. The selection goes to `.steelix-local/data/benchmark/comparison.csv` with each backend's original date and revision. `DIFF` keeps a measured speed visible when outputs exceeded the CPU reference limits.
 
-For a new Steelix build, pass models from any prepared study. CUDA is the default. Use `--backend wgpu` or `--backend cpu` to change it, and `--study` to resolve shared model names.
+For a new Steelix build, pass models from any prepared study. Start with `--quick` for one warm-up, ten timed calls and an output check in one process. It skips memory sampling and tail latency estimates. CUDA is the default. Use `--backend wgpu` or `--backend cpu` to change it.
 
 ```sh
-python tools/iterate.py yolo26n-seg perch-v2 --backend cuda --batches 1 4 8
+python tools/iterate.py yolo26n-seg perch-v2 --quick
+python tools/iterate.py yolo26n-seg perch-v2 --batches 1 4 8
 ```
 
 - Pass `--runner PATH` to use an existing executable and skip Cargo. `--backend ort-cuda` reads existing [ONNX Runtime CUDA](#onnx-runtime-cuda) timings and output checks. A runner is needed only for a new measurement.
-- Steelix times three trials of 100 calls after ten warm-ups. It checks outputs and peak memory in a separate pass. Add `--allocations` for a separate Rust allocation build. Use `--runs` and `--repeats` for shorter development runs.
+- Without `--quick`, Steelix times three trials of 100 calls after ten warm-ups. It checks outputs and peak memory in a separate pass. Add `--allocations` for a separate Rust allocation build.
 - The CSV includes throughput, load time, first result, median, p95 and p99 latency, memory where measured, and changes from the previous passing Steelix build. The last two latency cutoffs show how slow the slowest 5% and 1% of calls were.
 - Run the same command to resume. The loop checks the runner, inputs, reference, machine and settings before reusing trials. Install `psutil` for CPU load checks. A sustained conflict pauses the sweep after one retry. `unmonitored` means some activity could not be verified. GPU trials can only resume across runs when the driver can be identified. Outside Windows, the loop uses `nvidia-smi` for CUDA and `vulkaninfo` for Vulkan.
 
@@ -152,6 +153,14 @@ Only **new models** need the original ONNX Runtime WebGPU executables and the [V
 For new models, the two WebGPU paths run the same executable with default operator placement. Steelix WGPU and the two WebGPU paths rotate across trials. Steelix CUDA changes position by batch and trial. The comparison uses the fastest ONNX Runtime GPU median for each batch. Independent checks score each WebGPU path.
 
 ### ONNX Runtime CUDA
+
+Preview missing timings without running models. Remove `--plan` to measure only those cases.
+
+```sh
+python tools/iterate.py --backend ort-cuda --all --plan
+```
+
+Batch 1 is the default. Add `--batches 1 4 8` or restrict the sweep with `--study`. Each study keeps its original inputs and trial counts. The same model name can refer to different graphs or inputs across studies. Completed cases skip preparation entirely. Interrupted cases resume at the next missing trial. Each new case checks output accuracy and CPU use separately from timing. The summary goes to `.steelix-local/data/iterations/latest.csv`.
 
 The README uses the default CUDA provider. The benchmark calls the native ONNX Runtime API with host inputs and outputs, eight CPU threads, no provider options, and normal CPU fallback. [TF32 is allowed by default](https://onnxruntime.ai/docs/execution-providers/CUDA-ExecutionProvider.html#use_tf32). Separate profiles check where the operators ran. Asterisks mark differences from the CPU reference. Those timings still count when selecting the fastest ONNX Runtime GPU backend.
 

@@ -19,6 +19,7 @@ POWER = (12, 0, 27.5)
 class LoadTests(unittest.TestCase):
     def simulate(self, *samples, logical=32, **options):
         readings = iter(samples)
+        interval = 0.1 if options.get("quick") else load.INTERVAL
         main = threading.current_thread()
         self.worker = None
 
@@ -36,12 +37,12 @@ class LoadTests(unittest.TestCase):
             patch.object(load.sys, "stderr", new_callable=StringIO) as errors,
             patch.object(load, "time") as clock,
         ):
-            clock.monotonic.side_effect = lambda: clock.sleep.call_count * load.INTERVAL
+            clock.monotonic.side_effect = lambda: clock.sleep.call_count * interval
             result, activity = load.run(self.callback, **options)
             self.log = errors.getvalue()
             nvml.assert_called_once_with(options.get("device", 0) if options.get("gpu", True) else None)
             for args, _ in clock.sleep.call_args_list:
-                self.assertEqual(args, (load.INTERVAL,))
+                self.assertEqual(args, (interval,))
         self.assertIsNone(next(readings, None))
         json.dumps(activity, allow_nan=False)
         if activity["status"] == "possible_conflict":
@@ -62,6 +63,25 @@ class LoadTests(unittest.TestCase):
         self.assertEqual(attempt["before"]["cpu_pct"]["max"], 21)
         self.assertAlmostEqual(attempt["wait_s"], 7 * load.INTERVAL)
         self.assertFalse(self.worker.is_alive())
+
+    def test_quick_polls_three_times_before_and_once_after_a_quiet_run(self):
+        _, record = self.simulate(*[QUIET] * 6, quick=True)
+        attempt, = record["attempts"]
+        self.assertEqual(attempt["before"]["samples"], 3)
+        self.assertEqual(attempt["wait_s"], 0.3)
+        self.assertEqual(attempt["after"]["samples"], 1)
+        self.callback.assert_called_once()
+
+    def test_quick_preserves_sustained_load_windows_before_retry(self):
+        for sample, counter, count in ((GPU, "gpu_pct", 14), (POWER, "gpu_power_pct", 14), (CPU, "cpu_pct", 7)):
+            with self.subTest(counter=counter):
+                self.callback = Mock(side_effect=["first", "second"])
+                result, record = self.simulate(*[QUIET] * 4, *[sample] * (count + 1), *[QUIET] * 5, quick=True)
+                first, second = record["attempts"]
+                self.assertEqual(first["after"]["samples"], count)
+                self.assertEqual(first["overlap"], [counter])
+                self.assertEqual(second["wait_s"], 0.3)
+                self.assertEqual((result, record["status"]), ("second", "quiet"))
 
     def test_trailing_gpu_utilization_is_not_enough_to_retry(self):
         _, record = self.simulate(*[QUIET] * 4, GPU, GPU, GPU, GPU, QUIET)
@@ -109,7 +129,7 @@ class LoadTests(unittest.TestCase):
         self.assertEqual(record["status"], "quiet")
 
     def test_flat_utilization_keeps_raw_zero_without_retrying_or_claiming_idle(self):
-        def measure(fn, read):
+        def measure(fn, read, interval):
             return fn(), [read(), read()]
 
         with patch.object(load, "_measure", measure):
