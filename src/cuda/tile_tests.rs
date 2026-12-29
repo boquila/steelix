@@ -93,11 +93,10 @@ mod convolution {
             };
             let narrow = run(n)?;
             let wide = run(36)?;
-            for (a, b) in narrow
-                .as_slice()
-                .chunks_exact(n)
-                .zip(wide.as_slice().chunks_exact(36))
-            {
+            let (rows, tail) = wide.as_slice().as_chunks::<36>();
+            assert!(tail.is_empty());
+            assert_eq!(narrow.as_slice().len(), rows.len() * n);
+            for (a, b) in narrow.as_slice().chunks_exact(n).zip(rows) {
                 for (x, y) in a.iter().zip(b) {
                     assert!(y.is_finite());
                     assert_eq!(x.to_bits(), y.to_bits());

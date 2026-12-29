@@ -41,6 +41,39 @@ class CudaDevelopment(unittest.TestCase):
         study = json.loads((DOCS / "performance-comparison.json").read_bytes())
         cls.live = [m for m in study["models"] if m["revision"] == revision]
 
+    def test_cuda_followup_uses_checked_timings_and_identical_image_outputs(self):
+        import benchmark_load
+        import heap_counts
+
+        data = json.loads(gzip.decompress((DOCS / "cuda-followup.json.gz").read_bytes()))
+        builds = {key: value["binaries"] for key, value in data["revisions"].items()}
+        self.assertCountEqual([(c["model"], c["batch"]) for c in data["images"]],
+                              [(model, b) for model in ("u2netp", "realesrgan") for b in (4, 8)])
+        text = data["text"]
+        self.assertEqual((text["model"], text["batch"]), (GEMMA, 4))
+        self.assertEqual([t["label"] for t in text["timing"]], ["old", "updated", "updated", "old"] * 2)
+        for case in [text, *data["images"]]:
+            trials = case["timing"]
+            self.assertCountEqual([t["label"] for t in trials], ["old", "updated"] * 4)
+            for t in trials:
+                benchmark_load.validate_activity(t["activity"])
+                self.assertLessEqual(t["activity"]["attempts"][-1]["during"]["cpu_pct"]["max"], 20)
+                self.assertEqual(t["sha256"], builds[t["label"]]["steelix-timing"])
+                self.assertEqual(len(t["latency_ns"]), 100 if case is text else 50)
+
+        for case in data["images"]:
+            old, updated = case["memory"]
+            self.assertEqual(old["check"]["digests"], updated["check"]["digests"])
+            self.assertEqual(len(old["check"]["digests"]), 7 if case["model"] == "u2netp" else 1)
+            self.assertTrue(old["check"]["passed"] and updated["check"]["passed"])
+            self.assertEqual(old["execution_batch"], 1)
+            self.assertEqual(updated["execution_batch"], 2 if case["model"] == "u2netp" else 4)
+            rust = case["updated_allocations"]["allocation_counters"]
+            self.assertEqual((rust["allocations"], rust["reallocations"]), (0, 0))
+            heap = case["updated_heap"]["allocation_counters"]["heap"]
+            self.assertEqual(heap["runtime_sha256"], builds["updated"]["msvc-asan"])
+            self.assertEqual(heap_counts.counts(heap, 100)["asan_requests_per_call"], 0)
+
     def test_default_throughput(self):
         old = self.data["defaults"]
         self.assertEqual(list(old), ["initial", "retest", "focus"])

@@ -30,7 +30,34 @@ The five models used the same graphs, inputs, Windows machine and driver. Only S
 
 We sampled CPU use and GPU board power around each timing. Windows reported zero GPU utilization even during CUDA work, so other GPU activity cannot be ruled out. We repeated any timing with CPU readings above 20%. Three trials exceeded that threshold. They remain in the [raw data](performance-comparison.json) under `excluded_for_cpu_over_20_pct`. The peak reading during the 45 retained timings was 19.6%.
 
+The small EmbeddingGemma drop at batch 4 did not repeat consistently. In [four additional pairs](cuda-followup.json.gz) of 100 calls each, we alternated which build ran first. Each won twice. The median throughput of the newer build was 0.13% higher. The chart keeps the original result.
+
 CUDA led Steelix WGPU in 12 settings. WGPU led on YOLO26n-seg at batches 1 and 8 and DINOv3 at batch 8. CUDA loaded faster and returned its first result sooner in all 15 settings. It also used more system RAM and video memory in each case.
+
+</details>
+
+## Returning images and masks
+
+**Larger groups improved throughput by 16% to 34% at the cost of more GPU memory.** Both versions of Steelix CUDA returned identical bytes for all 16 output tensors. Both warm allocation counters stayed at zero on the new build.
+
+Throughput change from `6100b83` to `98fdbb6` on the same RTX 5080. Higher throughput is better. Lower peak video memory is better.
+
+```text
+Model       Batch   Throughput gain           Images/s         Peak MiB
+U2NetP         4   ████████          +16.0%  268.9 → 311.9    352 → 480
+U2NetP         8   ████████▊         +17.6%  264.1 → 310.5    352 → 480
+Real-ESRGAN    4   ████████████████▉ +33.7%  602.6 → 805.5    256 → 288
+Real-ESRGAN    8   ███████████████▉  +31.7%  603.7 → 794.9    256 → 288
+```
+
+U2NetP now processes two images at once and Real-ESRGAN processes four. The extra memory lets Steelix share work across the group. For larger batches, it writes each group's finished outputs straight into their final locations in system RAM.
+
+<details>
+<summary>How the image tests were checked</summary>
+
+These two [image models](other.md) use the graphs and inputs in the [study manifest](../tools/study.json). We reused earlier trials of the original release executable and measured the new build separately. Each result is the median of four trials of 50 calls after ten warm-ups. We repeated one earlier trial with a CPU peak above 20%. The GPU utilization counter stayed at zero during known GPU work.
+
+Each build had a separate 40-call memory pass. On the new build, separate processes counted Rust allocations and Windows AddressSanitizer heap requests for 100 warm calls per case. The [raw trials](cuda-followup.json.gz) include peak system RAM, sampled video memory, latency, allocation checks and output hashes. These results are separate from the README chart.
 
 </details>
 
