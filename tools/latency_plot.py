@@ -1,7 +1,7 @@
-"""Compare speed on CPU and WGPU, with one scale per backend pair."""
+"""Compare speed on CPU and GPU, with one scale per panel."""
 
 INK, MUTED = "#172633", "#435568"
-COLORS = {"steelix": "#33DA72", "ort": "#5754A5", "windows": "#0A89B3"}
+COLORS = {"steelix": "#33DA72", "cuda": "#B85400", "ort": "#5754A5", "windows": "#0A89B3"}
 P95, P99 = "#FFB536", "#203548"
 
 
@@ -11,22 +11,22 @@ def has_windows(results):
 
 def best_ort_rate(pair):
     return max((r["samples_per_second"] for k, r in pair.items()
-                if k != "steelix" and "samples_per_second" in r), default=None)
+                if k in ("ort", "windows") and "samples_per_second" in r), default=None)
 
 
 def milliseconds(value):
     return format(value, ".3f" if value < 1 else ".2f")
 
 
-def bar_keys(api, baseline, windows):
+def bar_keys(api, baseline, windows, *, cuda=False):
     """Use one key per measured runtime and backend, even in a shared legend."""
     def label(name):
         return name.replace(" (Vulkan HAL)", "/Vulkan").replace(" (Vulkan)", "/Vulkan")
 
-    graphics = {
-        "steelix": (f"Steelix {label(api)}", COLORS["steelix"]),
-        "ort": (f"ONNX Runtime {label(baseline)}", COLORS["ort"]),
-    }
+    graphics = {"steelix": (f"Steelix {label(api)}", COLORS["steelix"])}
+    if cuda:
+        graphics["cuda"] = ("Steelix CUDA", COLORS["cuda"])
+    graphics["ort"] = (f"ONNX Runtime {label(baseline)}", COLORS["ort"])
     if windows:
         graphics["windows"] = ("ONNX Runtime WebGPU/D3D12", COLORS["windows"])
     return {
@@ -53,6 +53,8 @@ def panel_key(ax, entries, bottom):
 
 def geometry(count):
     """Bar centers and thickness within a single batch."""
+    if count == 4:
+        return (-.33, -.11, .11, .33), .17
     if count == 3:
         return (-.28, 0, .28), .22
     if count == 2:
@@ -87,12 +89,16 @@ def paired(results, models, path, *, throughput, study=None, aggregate=False):
 
     api, baseline = gpu_backends(results)
     windows = has_windows(results)
-    keys = bar_keys(api, baseline, windows)
+    cuda = throughput and any("cuda" in pair for _, groups in results for _, _, pair in groups)
+    keys = bar_keys(api, baseline, windows, cuda=cuda)
     if throughput:
         title = "Steelix vs ONNX Runtime"
         subtitle = "Median inputs per second   ↑   Higher is better    ·    Each item counts once. Lines show trial ranges. Gain is relative to ONNX Runtime."
         if windows:
             subtitle = "Inputs per second   ↑   Higher is better    ·    Lines show trial ranges. Gain compares Steelix with the faster ONNX Runtime result in each row."
+        if cuda:
+            subtitle = ("Inputs per second   ↑   Higher is better    ·    Lines show trial ranges. "
+                        "Each Steelix gain uses the best ONNX Runtime median for the same model, batch and device.")
         headings = ("Median", "Range", "Gain")
         columns = (1.43, 1.97, 2.37)
         if study:
@@ -122,8 +128,8 @@ def paired(results, models, path, *, throughput, study=None, aggregate=False):
     rows = sum(device == "CPU" for _, groups in results for device, _, _ in groups)
     # Keep one continuous chart, with the key and units near each set of models.
     breaks = set(range(5, len(results), 5)) if study and not aggregate else set()
-    top = 2.02 if windows else 1.83
-    height = top + 1.02 + (.87 if windows else .62) * (rows + len(breaks))
+    top, row_height = {2: (1.83, .62), 3: (2.02, .87), 4: (2.19, .90)}[len(keys["GPU"])]
+    height = top + 1.02 + row_height * (rows + len(breaks))
     fig, axes = plt.subplots(1, 2, figsize=(14.8, height))
     fig.subplots_adjust(
         left=0.22, right=0.783, top=1 - top / height, bottom=1 / height, wspace=1.6
@@ -257,7 +263,7 @@ def paired(results, models, path, *, throughput, study=None, aggregate=False):
                         labels = (
                             f"{rate:.1f}",
                             detail,
-                            f"{rate/best-1:+.1%}" if runtime == "steelix" and best else "",
+                            f"{rate/best-1:+.1%}" if runtime in ("steelix", "cuda") and best else "",
                         )
                     else:
                         values = [

@@ -105,7 +105,7 @@ def collect(data):
     api = api.replace(" (Vulkan HAL)", " (Vulkan)")
     colors = latency_plot.bar_keys(api, web, latency_plot.has_windows(results))
     providers = [k for k in colors["GPU"] if k != "steelix"]
-    keys = [("Steelix CUDA", "#215BA1"), (f"Steelix {api}", colors["GPU"]["steelix"][1]),
+    keys = [("Steelix CUDA", latency_plot.COLORS["cuda"]), (f"Steelix {api}", colors["GPU"]["steelix"][1]),
             colors["CPU"]["steelix"], *(colors["GPU"][k] for k in providers)]
     rows = []
     for model, groups in results:

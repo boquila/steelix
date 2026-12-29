@@ -27,6 +27,25 @@ from performance_report import (
 DOCS = Path(__file__).resolve().parents[1] / "docs"
 
 
+def overview_rates(model, backend, batch):
+    """Reconstruct each displayed series directly from its own timed calls."""
+    series = [("steelix", backend, model)]
+    if backend == "wgpu" and "cuda" in model:
+        series.append(("steelix", "cuda", model["cuda"]))
+    series.append(("ort", backend, model))
+    if backend == "wgpu" and "windows_webgpu" in model:
+        series.append(("ort", backend, model["windows_webgpu"]))
+    for runtime, path, source in series:
+        values = [
+            batch * len(t["latency_ns"]) * 1e9 / t["elapsed_ns"]
+            for t in source["trials"]
+            if (t["mode"], t["runtime"], t["backend"], t["batch"])
+            == ("timing", runtime, path, batch)
+        ]
+        if values:
+            yield runtime, values
+
+
 class ReportTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -559,6 +578,30 @@ class ReportTests(unittest.TestCase):
         self.assertEqual(set(batch_gains(results, MODELS).values()), {"tie"})
         self.assertNotIn("ONNX Runtime gained more", document(results))
 
+    def test_cuda_headline_uses_the_best_webgpu_rate_and_keeps_batch_scores_separate(self):
+        from performance_report import throughput_summary
+
+        def rates(**values):
+            return {key: {"samples_per_second": v} for key, v in values.items()}
+
+        groups = [
+            ("CPU", 1, rates(steelix=90, ort=70)),
+            ("GPU", 1, rates(steelix=90, ort=80, windows=100)),
+            ("GPU", 4, rates(steelix=150, ort=150, windows=120)),
+        ]
+        results = [({"cuda": {}}, groups)]
+        cuda = {1: {"samples_per_second": 120}, 4: {"samples_per_second": 140}}
+        with patch("cuda_report.cuda_metrics", return_value=cuda), patch(
+            "performance_gate.batch_gains", return_value={1: "ort", 2: "tie"}
+        ) as scaling:
+            summary = throughput_summary(results, MODELS)
+            scaling.assert_called_once_with(results, MODELS)
+            self.assertIn("1/1 CPU cases, 0/2 WGPU cases and 1/2 CUDA cases", summary)
+            self.assertIn("batching in 1/2 CPU and WGPU comparisons", summary)
+            legacy = throughput_summary([({}, groups)], MODELS)
+            self.assertIn("Steelix led 1/3 median throughput comparisons.", legacy)
+            self.assertNotIn("CUDA", legacy)
+
     def test_token_note_distinguishes_individual_values_and_vectors(self):
         results = [
             (m, summarize(m, list(map(trial_row, m["trials"]))))
@@ -1023,6 +1066,34 @@ class ReportTests(unittest.TestCase):
                 self.assertIsNone(trial["allocation_counters"])
                 self.assertNotIn("median_ms", row)
 
+    def test_optional_cuda_keeps_both_webgpu_baselines_separate(self):
+        from latency_plot import best_ort_rate
+        from performance_report import throughput_rows
+
+        cpu = {"steelix": {"samples_per_second": 30}}
+        gpu = {
+            "steelix": {"samples_per_second": 90},
+            "ort": {"samples_per_second": 80},
+            "windows": {"samples_per_second": 100},
+        }
+        groups = [("CPU", 1, cpu), ("GPU", 1, gpu)]
+        legacy = [({}, groups)]
+        self.assertEqual(throughput_rows(legacy), legacy)
+        paired = [({"cuda": {}}, groups)]
+        with self.assertRaisesRegex(ValueError, "complete"):
+            throughput_rows(legacy + paired)
+        cuda = {"samples_per_second": 200, "range": [125, 250]}
+        with patch("cuda_report.cuda_metrics", return_value={1: cuda}):
+            (_, plotted), = throughput_rows(paired)
+        (_, _, host), (_, _, graphics) = plotted
+        self.assertEqual(host, cpu)
+        self.assertNotIn("cuda", cpu)
+        self.assertNotIn("cuda", gpu)
+        self.assertEqual(graphics, dict(gpu, cuda=cuda))
+        self.assertEqual(best_ort_rate(graphics), 100)
+        graphics["ort"] = {"samples_per_second": 150}
+        self.assertEqual(best_ort_rate(graphics), 150)
+
     def test_overview_bars_match_trials(self):
         from matplotlib.figure import Figure
 
@@ -1030,18 +1101,23 @@ class ReportTests(unittest.TestCase):
             (model, summarize(model, list(map(trial_row, model["trials"]))))
             for model in self.raw["models"]
         ]
+        original = deepcopy(results)
         for startup in (False, True):
             with patch.object(Figure, "savefig", autospec=True) as save:
                 overview(results, None, startup=startup)
+            self.assertEqual(results, original)
             fig = save.call_args.args[0]
             axes = fig.axes
             legends = fig.legends if startup else [ax.get_legend() for ax in axes]
             entries = [p for key in legends for p in key.get_patches()]
-            self.assertEqual([p.get_label() for p in entries], [
+            labels = [
                 "Steelix CPU", "ONNX Runtime CPU", "Steelix WGPU/Vulkan",
                 "ONNX Runtime WebGPU/Vulkan", "ONNX Runtime WebGPU/D3D12",
-            ])
-            self.assertEqual(len({p.get_facecolor() for p in entries}), 5)
+            ]
+            if not startup and "cuda" in results[0][0]:
+                labels.insert(3, "Steelix CUDA")
+            self.assertEqual([p.get_label() for p in entries], labels)
+            self.assertEqual(len({p.get_facecolor() for p in entries}), len(labels))
             fields = (
                 ("load_ms", "load_first_ms", "median_ms")
                 if startup
@@ -1049,13 +1125,16 @@ class ReportTests(unittest.TestCase):
             )
             self.assertEqual(len(axes), len(fields))
             for column, (ax, field) in enumerate(zip(axes, fields, strict=True)):
-                expected = [
-                    pair[runtime][field]
-                    for _, groups in results
-                    for device, _, pair in groups
-                    if startup or device == ("CPU", "GPU")[column]
-                    for runtime in pair if field in pair[runtime]
-                ]
+                if startup:
+                    expected = [
+                        row[field] for _, groups in results for _, _, pair in groups
+                        for row in pair.values() if field in row
+                    ]
+                else:
+                    expected = [
+                        median(values) for model, _ in results for batch in (1, 4, 8)
+                        for _, values in overview_rates(model, ("cpu", "wgpu")[column], batch)
+                    ]
                 self.assertEqual([bar.get_width() for bar in ax.patches], expected)
                 self.assertTrue(all(bar.get_x() == 0 for bar in ax.patches))
                 self.assertEqual(ax.get_xlim()[0], 0)
@@ -1081,32 +1160,13 @@ class ReportTests(unittest.TestCase):
             labels = []
             for model, _ in results:
                 for batch in (1, 4, 8):
-                    rates = {}
-                    for rt in ("steelix", "ort"):
-                        values = [
-                            batch * len(t["latency_ns"]) * 1e9 / t["elapsed_ns"]
-                            for t in model["trials"]
-                            if t["mode"] == "timing"
-                            and t["backend"] == backend
-                            and t["batch"] == batch
-                            and t["runtime"] == rt
-                        ]
-                        if not values:
-                            continue
-                        rates[rt] = median(values)
+                    rows = list(overview_rates(model, backend, batch))
+                    best = max((median(v) for rt, v in rows if rt == "ort"), default=None)
+                    for rt, values in rows:
                         labels.append(f"{min(values):.1f}–{max(values):.1f}")
-                    if backend == "wgpu" and "windows_webgpu" in model:
-                        values = [
-                            batch * len(t["latency_ns"]) * 1e9 / t["elapsed_ns"]
-                            for t in model["windows_webgpu"]["trials"]
-                            if t["mode"] == "timing" and t["batch"] == batch
-                        ]
-                        if values:
-                            labels.append(f"{min(values):.1f}–{max(values):.1f}")
-                            rates["ort"] = max(rates.get("ort", 0), median(values))
-                    if len(rates) == 2:
-                        labels.append(f"{rates['steelix'] / rates['ort'] - 1:+.1%}")
-            self.assertCountEqual(
+                        if rt == "steelix" and best:
+                            labels.append(f"{median(values) / best - 1:+.1%}")
+            self.assertEqual(
                 [
                     t.get_text()
                     for t in ax.texts

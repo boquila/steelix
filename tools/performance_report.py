@@ -513,9 +513,27 @@ def plots(results, assets, *, models=MODELS, prefix="performance"):
     )
 
 
-def overview(results, path, *, startup=False, models=MODELS, aggregate=False):
+def throughput_rows(results):
+    """Include CUDA in the overview without changing the paired WGPU comparisons."""
+    if not any("cuda" in data for data, _ in results):
+        return results
+    import cuda_report
+
+    if not all("cuda" in data for data, _ in results):
+        raise ValueError("Expected CUDA results for the complete five-model suite")
+    rows = []
+    for data, groups in results:
+        cuda = cuda_report.cuda_metrics(data)
+        rows.append((data, [
+            (device, batch, dict(pair, cuda=cuda[batch]) if device == "GPU" else pair)
+            for device, batch, pair in groups
+        ]))
+    return rows
+
+
+def overview(results, path, *, startup=False, models=MODELS, aggregate=False, study=None):
     if not startup:
-        return latency_plot.paired(results, models, path, throughput=True)
+        return latency_plot.paired(throughput_rows(results), models, path, throughput=True, study=study)
     chart(
         results,
         [
@@ -534,16 +552,30 @@ def overview(results, path, *, startup=False, models=MODELS, aggregate=False):
 
 
 def throughput_summary(results, models):
-    pairs = [p for _, groups in results for _, _, p in groups]
-    compared = [p for p in pairs if "samples_per_second" in p["steelix"] and latency_plot.best_ort_rate(p)]
-    wins = sum(p["steelix"]["samples_per_second"] > latency_plot.best_ort_rate(p) for p in compared)
-    text = f"**Steelix led {wins}/{len(compared)} median throughput comparisons.**"
+    rows = [(device, pair) for _, groups in throughput_rows(results) for device, _, pair in groups]
+
+    def score(device=None, key="steelix"):
+        wins = [
+            pair[key]["samples_per_second"] > best
+            for panel, pair in rows
+            if (device is None or device == panel) and "samples_per_second" in pair[key]
+            and (best := latency_plot.best_ort_rate(pair))
+        ]
+        return f"{sum(wins)}/{len(wins)}"
+
+    cuda = any("cuda" in pair for _, pair in rows)
+    if cuda:
+        text = (f"**Steelix had higher median throughput than ONNX Runtime in {score('CPU')} CPU cases, "
+                f"{score('GPU')} WGPU cases and {score('GPU', 'cuda')} CUDA cases.**")
+    else:
+        text = f"**Steelix led {score()} median throughput comparisons.**"
     gains = [v for v in performance_gate.batch_gains(results, models).values() if v != "missing"]
     if losses := gains.count("ort"):
-        text += f" ONNX Runtime gained more from batching in {losses}/{len(gains)}."
+        scope = " CPU and WGPU comparisons" if cuda else ""
+        text += f" ONNX Runtime gained more from batching in {losses}/{len(gains)}{scope}."
     if latency_plot.has_windows(results):
         text += " GPU speed uses the faster WebGPU median. Batching scores both APIs."
-    if missing := sum(r.get("status") == "missing" for p in pairs for r in p.values()):
+    if missing := sum(r.get("status") == "missing" for _, p in rows for r in p.values()):
         text += f" {missing} WebGPU runs unavailable."
     return text
 
@@ -619,10 +651,11 @@ def document(results):
         for c in text
     ):
         note += " Every token vector passed the error and similarity checks."
-    graphics = (
-        "Steelix WGPU/Vulkan vs ONNX Runtime WebGPU on Vulkan and Direct3D 12."
-        if windows else f"Steelix {api} vs ONNX Runtime {baseline}."
-    )
+    steelix_gpu = "WGPU/Vulkan" if windows else api
+    if "cuda" in data:
+        steelix_gpu += " and CUDA"
+    webgpu = "WebGPU on Vulkan and Direct3D 12" if windows else baseline
+    graphics = f"Steelix {steelix_gpu} vs ONNX Runtime {webgpu}."
     cpu_ops = [MODELS[item["model"]][0] for item, _ in results
                if any(c.get("cpu_ops") for c in checks(item))]
     if cpu_ops:
@@ -630,7 +663,8 @@ def document(results):
     if text:
         graphics += " Steelix looked up EmbeddingGemma tokens on CPU before upload."
     if "cuda" in data:
-        graphics += " [Compare Steelix CUDA, WGPU and CPU](cuda.md)."
+        graphics += " [CUDA timings, memory and accuracy](cuda.md)."
+        accuracy = "CPU and WGPU comparisons · " + accuracy
     reproduce = (
         "[Run the benchmark](../tools/ultralytics/README.md#match-the-graphics-api) · "
         "[Redraw](../tools/ultralytics/README.md#redraw-without-inference)"
@@ -758,9 +792,10 @@ def publish(data, docs, *, other=False, pinned=False):
     api = latency_plot.gpu_backends(results)[0]
     batch_scaling.suite_chart(results, models, api, assets / f"{prefix}-batching.png")
     overview(results, assets / f"{prefix}-load-times.png", startup=True, models=models)
-    for name in ("overview", "latency"):
-        latency_plot.paired(results, models, assets / f"{prefix}-{name}.png",
-                            throughput=name == "overview", study="Other models" if other else None)
+    title = "Other models" if other else None
+    overview(results, assets / f"{prefix}-overview.png", models=models, study=title)
+    latency_plot.paired(results, models, assets / f"{prefix}-latency.png",
+                        throughput=False, study=title)
     rows = [trial_row(t) for model, _ in results
             for group in (model, model.get("windows_webgpu", {}), model.get("cuda", {}))
             for t in group.get("trials", [])]
