@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import sys
+from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import MagicMock, patch
 
@@ -80,6 +81,45 @@ class SupplementTests(unittest.TestCase):
               patch.object(supplement, "identity", return_value={}),
               self.assertRaisesRegex(ValueError, "source study")):
             supplement.measure(original, Path("ort-bench"), output)
+
+    def test_conflict_resumes_the_pending_batch_without_repeating_accepted_trials(self):
+        model = self.models[0]
+        name, series = model["model"], model["ort_cuda"]
+        check = series["checks"][0]
+        batch = check["batch"]
+        trials = [r for r in series["trials"] if r["batch"] == batch]
+        attempts = [(r, r["activity"]) for r in trials]
+        attempts.insert(2, ({}, {"status": "possible_conflict"}))
+        build = {k: v for k, v in series.items() if k not in ("created_utc", "checks", "trials", "ort_build")}
+        root = Path(self.enterContext(TemporaryDirectory()))
+        binary, output = root / "ort-bench", root / "results.json"
+        quick = MagicMock(CACHE=root)
+        quick.prepare.return_value = {batch: model["inputs"][str(batch)]}, {batch: []}
+
+        def resume():
+            return supplement.measure(supplement.without_cuda(self.study), binary, output, [name], [batch])
+
+        def digest(path):
+            return build["binary_sha256"] if path == binary else check["reference_sha256"]
+
+        profile = {"device": check["device"]}, series["ort_build"]
+        with (patch("sys.stdout"), patch.dict(sys.modules, quick=quick, cuda_report=MagicMock()),
+              patch.object(supplement, "identity", return_value=build),
+              patch.object(supplement.study, "digest", side_effect=digest),
+              patch.object(supplement.suite, "launch", return_value=profile) as launch,
+              patch.object(supplement, "check_case", return_value=check),
+              patch.object(supplement.benchmark_load, "run", side_effect=attempts) as timing):
+            with self.assertRaisesRegex(ValueError, "Competing workload"):
+                resume()
+            pending, = root.glob("*.pending.gz")
+            self.assertFalse(output.exists())
+            resume()
+            launch.assert_called_once()
+            self.assertEqual(timing.call_count, len(trials) + 1)
+        self.assertFalse(pending.exists())
+        saved = json.loads(output.read_bytes())["models"][0]["ort_cuda"]
+        self.assertEqual(saved["checks"], [check])
+        self.assertEqual(saved["trials"], trials)
 
     def test_precision_override_rejected_before_driver_load(self):
         with (patch.dict(os.environ, NVIDIA_TF32_OVERRIDE="0"),

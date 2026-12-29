@@ -371,7 +371,7 @@ def launch(
     shader_cache = shader_cache or cache / "shader-cache"
     shader_cache.mkdir(exist_ok=True, parents=True)
     env["__GL_SHADER_DISK_CACHE_PATH"] = str(shader_cache)
-    env["BENCH_WARMUP"] = str(1 if save else warmup)
+    env["BENCH_WARMUP"] = str(1 if save and mode != "memory" else warmup)
     folder = cache / str(batch)
     if sequential and binary.name.startswith("ort-"):
         env["ORT_SEQUENTIAL"] = "1"

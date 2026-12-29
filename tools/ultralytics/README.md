@@ -77,7 +77,28 @@ python tools/quick.py minilm --study other
 python tools/quick.py yolo26n-seg --study suite --batches 1 4 8
 ```
 
-One build per command. Use `--backend cpu`, `--backend wgpu` or `--backend cuda`, or `--dir PATH` for local inputs. Only quick checks reuse ONNX Runtime CPU answers in `.steelix-local/data/quick`.
+One build per command. Use `--backend cpu`, `--backend wgpu` or `--backend cuda`, or `--dir PATH` for local inputs. Both quick checks and the iteration loop reuse matching ONNX Runtime CPU answers in `.steelix-local/data/quick`.
+
+## Compare selected models
+
+Read all seven README series without compiling, loading a model or accessing the GPU. Use any of `yolo26n-seg`, `SpeciesNetv4.0.0a`, `dinov3-vits16`, `perch-v2` and `embeddinggemma-300m`. The default is batch 1.
+
+```sh
+python tools/iterate.py yolo26n-seg perch-v2 --saved --batches 1 4 8
+```
+
+`DIFF` means an output exceeded the ONNX Runtime CPU reference limits. These rates stay visible. The command writes the selected results, original dates and revisions to `.steelix-local/data/iterations/latest.csv`.
+
+For a new Steelix build, pass models from any prepared study. CUDA is the default. Use `--backend wgpu` or `--backend cpu` to change it, and `--study` to resolve shared model names.
+
+```sh
+python tools/iterate.py yolo26n-seg perch-v2 --backend cuda --batches 1 4 8
+```
+
+- Pass `--runner PATH` to use an existing executable and skip Cargo. `--backend ort-cuda` uses an existing [ONNX Runtime CUDA runner](#onnx-runtime-cuda) for the five README models. It records timings, output checks and operator placement.
+- Steelix times three trials of 100 calls after ten warm-ups. It checks outputs and peak memory in a separate pass. Add `--allocations` for a separate Rust allocation build. Use `--runs` and `--repeats` for shorter development runs.
+- The CSV includes throughput, load time, first result, median, p95 and p99 latency, memory where measured, and changes from the previous passing Steelix build. The last two latency cutoffs show how slow the slowest 5% and 1% of calls were.
+- Run the same command to resume. The loop checks the runner, inputs, reference, machine and settings before reusing trials. Install `psutil` for CPU load checks. A sustained conflict pauses the sweep after one retry. `unmonitored` means some activity could not be verified. GPU trials can only resume across runs when the driver can be identified. Outside Windows, the loop uses `nvidia-smi` for CUDA and `vulkaninfo` for Vulkan.
 
 ## Try the adapter
 
@@ -128,7 +149,7 @@ Add `--windows-control` to publish. The same ONNX Runtime executable also runs p
 
 The README uses the default CUDA provider. The benchmark calls the native ONNX Runtime API with host inputs and outputs, eight CPU threads, no provider options, and normal CPU fallback. [TF32 is allowed by default](https://onnxruntime.ai/docs/execution-providers/CUDA-ExecutionProvider.html#use_tf32). Separate profiles check where the operators ran. Asterisks mark differences from the CPU reference. Those timings still count when selecting the fastest ONNX Runtime GPU backend.
 
-To add this series to an existing six-backend study, use the same host, graphs, driver and inputs. The **ONNX Runtime** runner needs its matching [CUDA and cuDNN libraries](https://onnxruntime.ai/docs/execution-providers/CUDA-ExecutionProvider.html#requirements) on the library search path. The Windows study used the CUDA 13 build with cuDNN 9. Steelix CUDA only needs the NVIDIA driver.
+To add this series, start with a six-backend study from the same host, graphs, driver and inputs. On Windows the original run needs both `--cuda` and `--windows-control`. Keep that GPU at CUDA device 0 and unset `NVIDIA_TF32_OVERRIDE` and `CUDA_LAUNCH_BLOCKING`. The **ONNX Runtime** runner needs its matching [CUDA and cuDNN libraries](https://onnxruntime.ai/docs/execution-providers/CUDA-ExecutionProvider.html#requirements) on the library search path. The Windows study used the CUDA 13 build with cuDNN 9. Steelix CUDA only needs the NVIDIA driver.
 
 ```sh
 python -m pip install psutil

@@ -8,7 +8,7 @@ from math import isfinite, prod
 import os
 from pathlib import Path
 import re
-from tempfile import TemporaryDirectory
+from tempfile import NamedTemporaryFile, TemporaryDirectory
 
 import benchmark_load
 import benchmark_performance as suite
@@ -19,7 +19,9 @@ from benchmark_io import valid_timing
 
 PROVIDER = "CUDAExecutionProvider"
 PROFILE = "FP32 inputs (CUDA defaults, TF32 allowed)"
+CUDA_DLLS = ("cublas64_13.dll", "cublasLt64_13.dll", "cudart64_13.dll", "cudnn64_9.dll")
 DEFAULT = suite.CACHE / "with-ort-cuda.json"
+RUNNER = suite.BUILD_CACHE / "release" / ("ort-bench.exe" if os.name == "nt" else "ort-bench")
 
 
 def device_zero():
@@ -49,7 +51,7 @@ def identity(binary, base):
         raise ValueError("Use the original host, driver, GPU and ONNX Runtime CPU reference")
     libraries = {k: v for k, v in libs.items() if "onnxruntime_providers" in k and ("cuda" in k or "shared" in k)}
     if os.name == "nt":
-        for name in ("cublas64_13.dll", "cublasLt64_13.dll", "cudart64_13.dll", "cudnn64_9.dll"):
+        for name in CUDA_DLLS:
             path = binary.parent / name
             if not path.is_file():
                 path = next((Path(p) / name for p in os.get_exec_path() if (Path(p) / name).is_file()), path)
@@ -58,6 +60,26 @@ def identity(binary, base):
             libraries[name] = study.digest(path)
     return dict(binary_sha256=study.digest(binary), libraries=libraries, device=base["host"]["ort_gpu"],
                 precision=PROFILE, provider_options={}, revision=suite.command("git", "rev-parse", "HEAD"))
+
+
+def validate_build(model, series):
+    """Verify the runtime and return the build fields shared by all measured models."""
+    libraries = series["libraries"]
+    if model["host"]["platform"].startswith("Windows"):
+        required = {"onnxruntime_providers_cuda.dll", "onnxruntime_providers_shared.dll", *CUDA_DLLS}
+    else:
+        required = {"libonnxruntime_providers_cuda.so", "libonnxruntime_providers_shared.so"}
+    # CUDA and WebGPU packages can have different build options at the same ONNX Runtime revision.
+    version = model["ort_build"].split(", ", 2)[:2]
+    if (not required <= libraries.keys()
+            or any(not re.fullmatch("[a-f0-9]{64}", h) for h in (series["binary_sha256"], *libraries.values()))
+            or series["provider_options"] != {} or series["precision"] != PROFILE
+            or series["device"] != model["host"]["ort_gpu"]
+            or series["ort_build"].split(", ", 2)[:2] != version or "build type=Release" not in series["ort_build"]
+            or not re.fullmatch("[a-f0-9]{40}", series["revision"])
+            or datetime.fromisoformat(series["created_utc"]).tzinfo != UTC):
+        raise ValueError(f"Changed ONNX Runtime CUDA build, device or precision for {model['model']}")
+    return series["binary_sha256"], libraries, series["device"], series["ort_build"]
 
 
 def validate_outputs(model, check):
@@ -102,6 +124,10 @@ def validate_outputs(model, check):
 
 def validate(models, *, partial=False):
     """Accept only whole checked batches when resuming an interrupted CUDA pass."""
+    _validate(models, partial=partial, repeats=suite.TRIALS)
+
+
+def _validate(models, *, partial, repeats):
     first = None
     try:
         for model in models:
@@ -110,26 +136,11 @@ def validate(models, *, partial=False):
             name, series = model["model"], model["ort_cuda"]
             gate.validate_protocol(model)
             gate.validate_inputs(name, model["inputs"])
-            libraries = series["libraries"]
-            windows = model["host"]["platform"].startswith("Windows")
-            required = ({"onnxruntime_providers_cuda.dll", "onnxruntime_providers_shared.dll",
-                         "cublas64_13.dll", "cublasLt64_13.dll", "cudart64_13.dll", "cudnn64_9.dll"}
-                        if windows else {"libonnxruntime_providers_cuda.so", "libonnxruntime_providers_shared.so"})
-            build = series["binary_sha256"], libraries, series["device"], series["ort_build"]
+            build = validate_build(model, series)
             if first is None:
                 first = build
-            # The CUDA and WebGPU packages can have different build options at the same revision.
-            version = model["ort_build"].split(", ", 2)[:2]
-            if (build != first or not required <= libraries.keys()
-                    or any(not re.fullmatch("[a-f0-9]{64}", h)
-                           for h in (series["binary_sha256"], *libraries.values()))
-                    or series["provider_options"] != {}
-                    or series["precision"] != PROFILE or series["device"] != model["host"]["ort_gpu"]
-                    or series["ort_build"].split(", ", 2)[:2] != version
-                    or "build type=Release" not in series["ort_build"]
-                    or not re.fullmatch("[a-f0-9]{40}", series["revision"])
-                    or datetime.fromisoformat(series["created_utc"]).tzinfo != UTC):
-                raise ValueError(f"Changed ONNX Runtime CUDA build, device or precision for {name}")
+            elif build != first:
+                raise ValueError(f"Changed ONNX Runtime CUDA build for {name}")
             checks, trials = series["checks"], series["trials"]
             for row in checks + trials:
                 if (row["model"] != name or row["runtime"] != "ort" or row["backend"] != "cuda"
@@ -158,29 +169,16 @@ def validate(models, *, partial=False):
                         or type(row["trial"]) is not int or not valid_timing(row, suite.RUNS)):
                     raise ValueError(f"Invalid ONNX Runtime CUDA timing for {name}")
             if sorted((r["batch"], r["trial"]) for r in trials) != [
-                    (b, i) for b in sorted(batches) for i in range(1, suite.TRIALS + 1)]:
+                    (b, i) for b in sorted(batches) for i in range(1, repeats + 1)]:
                 raise ValueError(f"Incomplete or duplicate ONNX Runtime CUDA trials for {name}")
     except (AttributeError, KeyError, TypeError, OverflowError) as error:
         raise ValueError(f"Malformed ONNX Runtime CUDA measurement: {error}") from error
 
 
-def run_case(model, batch, binary, folder, expected, reference):
-    def run(save):
-        info, version = suite.launch(model["model"], binary, batch, "cuda", "timing",
-                                     1 if save else suite.RUNS, save=save, profile=save, cache=folder)
-        if info["device"] != "CUDA device 0":
-            raise ValueError("ONNX Runtime did not select the expected CUDA device")
-        if record.setdefault("ort_build", version) != version:
-            raise ValueError("ONNX Runtime build changed during timing")
-        info.update(model=model["model"], batch=batch, runtime="ort", backend="cuda", mode="timing",
-                    cpu_fallback_allowed=True)
-        return info
-
-    record = model["ort_cuda"]
+def check_case(model, batch, folder, expected, reference_sha256, info):
     name = model["model"]
     names, arrays = zip(*expected, strict=True)
     source = model["inputs"][str(batch)]
-    info = run(True)
     opts = suite.check_options(name, batch, folder, source, names)
     outputs = suite.check(batch, {batch: arrays}, names, **opts)
     # Also report whether the top bird class or direction of an image/audio
@@ -194,19 +192,68 @@ def run_case(model, batch, binary, folder, expected, reference):
     check = dict(model=name, batch=batch, runtime="ort", backend="cuda", device=info["device"],
                  outputs_valid=gate.valid_outputs(name, batch, outputs),
                  cpu_fallback_allowed=True, source_sha256=digest(source),
-                 reference_sha256=study.digest(reference), outputs=outputs)
+                 reference_sha256=reference_sha256, outputs=outputs)
     webgpu_trace.consume(info["profile"], check, (name, batch), gpu=PROVIDER)
     print(name, batch, check["provider_nodes"], "outside tolerance",
           [o["outside_tolerance"] for o in outputs], flush=True)
-    validate_outputs(model, check)
-    record["checks"].append(check)
-    for trial in range(1, suite.TRIALS + 1):
+    return check
+
+
+def run_case(model, batch, binary, folder, expected, reference, pending, study_key):
+    import iteration_cache
+
+    def run(save):
+        info, version = suite.launch(model["model"], binary, batch, "cuda", "timing",
+                                     1 if save else suite.RUNS, save=save, profile=save, cache=folder)
+        if info["device"] != "CUDA device 0":
+            raise ValueError("ONNX Runtime did not select the expected CUDA device")
+        if record.setdefault("ort_build", version) != version:
+            raise ValueError("ONNX Runtime build changed during timing")
+        info.update(model=model["model"], batch=batch, runtime="ort", backend="cuda", mode="timing",
+                    cpu_fallback_allowed=True)
+        return info
+
+    record = model["ort_cuda"]
+    name = model["model"]
+    reference_sha256 = study.digest(reference)
+    token = digest([study_key, name, batch, reference_sha256])
+
+    def verify():
+        if (check["batch"] != batch or check["reference_sha256"] != reference_sha256
+                or len(rows) > suite.TRIALS or study.digest(binary) != record["binary_sha256"]):
+            raise ValueError(f"Invalid pending CUDA batch for {name} batch {batch}")
+        series = dict(record, checks=[check], trials=rows)
+        _validate([dict(model, ort_cuda=series)], partial=True, repeats=len(rows))
+
+    def checkpoint():
+        verify()
+        iteration_cache.write(pending, dict(key=token, ort_build=record["ort_build"], revision=record["revision"],
+                                           created_utc=record["created_utc"], check=check, trials=rows))
+
+    saved = iteration_cache.read(pending)
+    if saved is None:
+        check = check_case(model, batch, folder, expected, reference_sha256, run(True))
+        rows = []
+        checkpoint()
+    else:
+        if saved.get("key") != token or record.setdefault("ort_build", saved["ort_build"]) != saved["ort_build"]:
+            raise ValueError(f"Changed CUDA study or runner for {pending}")
+        if not record["checks"]:
+            record["created_utc"] = saved["created_utc"]
+            record["revision"] = saved["revision"]
+        check, rows = saved["check"], saved["trials"]
+        verify()
+
+    for trial in range(len(rows) + 1, suite.TRIALS + 1):
         info, activity = benchmark_load.run(lambda: run(False))
         if activity["status"] == "possible_conflict":
             raise ValueError(f"Competing workload during {name} batch {batch}. Resume when quiet.")
         row = dict(info, trial=trial, activity=activity)
-        record["trials"].append(row)
+        rows.append(row)
+        checkpoint()
         print(name, batch, trial, f"{batch * suite.RUNS * 1e9 / row['elapsed_ns']:.2f} inputs/s", flush=True)
+    record["checks"].append(check)
+    record["trials"].extend(rows)
 
 
 def measure(base, binary, output, names=suite.MODELS, sizes=suite.BATCHES):
@@ -217,6 +264,12 @@ def measure(base, binary, output, names=suite.MODELS, sizes=suite.BATCHES):
     gate.validate_series(base, final=True)
     cuda_report.collect(base)
     build = identity(binary, base["models"][0])
+    # Keep the original revision on resumed measurements. The executable and its libraries identify the build.
+    config = {k: v for k, v in build.items() if k != "revision"}
+
+    def matches_build(record):
+        return all(record.get(k) == v for k, v in config.items())
+
     output.parent.mkdir(exist_ok=True, parents=True)
     root = quick.CACHE / "suite"
     root.mkdir(exist_ok=True, parents=True)
@@ -225,11 +278,14 @@ def measure(base, binary, output, names=suite.MODELS, sizes=suite.BATCHES):
         if without_cuda(saved) != without_cuda(base):
             raise ValueError("Different source study in the saved comparison")
         validate(saved["models"], partial=True)
+        if any(not matches_build(m["ort_cuda"]) for m in saved["models"] if "ort_cuda" in m):
+            raise ValueError("ONNX Runtime CUDA build differs from the saved measurements")
         base = saved
     elif any("ort_cuda" in m for m in base["models"]):
         validate(base["models"])
-        if any(base["models"][0]["ort_cuda"].get(k) != v for k, v in build.items() if k != "revision"):
+        if not matches_build(base["models"][0]["ort_cuda"]):
             base = without_cuda(base)
+    study_key = digest([without_cuda(base), config])
     for model in base["models"]:
         name = model["model"]
         if name not in names:
@@ -237,7 +293,7 @@ def measure(base, binary, output, names=suite.MODELS, sizes=suite.BATCHES):
         gate.validate_protocol(model)
         record = model.setdefault("ort_cuda", dict(**build, created_utc=datetime.now(UTC).isoformat(),
                                                   checks=[], trials=[]))
-        if any(record.get(k) != v for k, v in build.items() if k != "revision"):
+        if not matches_build(record):
             raise ValueError("ONNX Runtime CUDA build differs from the saved measurements")
         done = {c["batch"] for c in record["checks"]}
         batches = [b for b in sizes if b not in done]
@@ -245,21 +301,21 @@ def measure(base, binary, output, names=suite.MODELS, sizes=suite.BATCHES):
             print(f"{name} · cached batches {sorted(done.intersection(sizes))}", flush=True)
         if not batches:
             continue
-        if done and record["revision"] != build["revision"]:
-            raise ValueError(f"Finish {name} on the original runner revision")
         with TemporaryDirectory(prefix="ort-cuda-", dir=root) as tmp:
             folder = Path(tmp)
             inputs, answers = quick.prepare("suite", name, batches, folder, None)
             for batch in batches:
                 if inputs[batch] != model["inputs"][str(batch)]:
                     raise ValueError(f"Graph or input changed for {name} batch {batch}")
+                pending = output.with_name(f"{output.name}.{name}.{batch}.pending.gz")
                 run_case(model, batch, binary, folder, answers[batch],
-                         root / str(batch) / f"{name}.ort-cpu.npz")
+                         root / str(batch) / f"{name}.ort-cpu.npz", pending, study_key)
                 validate(base["models"], partial=True)
                 save(base, output)
+                pending.unlink(missing_ok=True)
     complete = all(len(m.get("ort_cuda", {}).get("checks", [])) == len(suite.BATCHES) for m in base["models"])
     validate(base["models"], partial=not complete)
-    if identity(binary, base["models"][0]) != build:
+    if not matches_build(identity(binary, base["models"][0])):
         raise ValueError("Host or binary changed during measurement")
     if not output.exists():
         save(base, output)
@@ -268,9 +324,13 @@ def measure(base, binary, output, names=suite.MODELS, sizes=suite.BATCHES):
 
 
 def save(base, output):
-    partial = output.with_suffix(".tmp")
-    partial.write_text(json.dumps(base, indent=2, allow_nan=False) + "\n", encoding="utf-8", newline="\n")
-    partial.replace(output)
+    partial = NamedTemporaryFile(dir=output.parent, delete=False)
+    try:
+        with partial:
+            partial.write((json.dumps(base, indent=2, allow_nan=False) + "\n").encode())
+        Path(partial.name).replace(output)
+    finally:
+        Path(partial.name).unlink(missing_ok=True)
 
 
 def without_cuda(data):
@@ -283,8 +343,7 @@ def main():
     parser.add_argument("--batches", nargs="+", type=int, choices=suite.BATCHES, default=suite.BATCHES)
     parser.add_argument("--base", type=Path, default=study.ROOT / "docs/performance-comparison.json")
     parser.add_argument("--output", type=Path, default=DEFAULT)
-    parser.add_argument("--runner", type=Path, default=suite.BUILD_CACHE / "release" /
-                        ("ort-bench.exe" if os.name == "nt" else "ort-bench"))
+    parser.add_argument("--runner", type=Path, default=RUNNER)
     args = parser.parse_args()
     if args.base.resolve() == args.output.resolve():
         parser.error("Choose a separate output file to preserve the original study")

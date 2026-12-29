@@ -99,7 +99,7 @@ def host_identity(binaries):
         "display_drivers": sorted(drivers),
         "libraries": {
             path.name: digest(path)
-            for path in sorted(binaries.iterdir())
+            for path in (sorted(binaries.iterdir()) if binaries is not None else ())
             if path.is_file() and path.suffix in (".dll", ".so", ".dylib")
         },
     }

@@ -1,0 +1,183 @@
+"""Exercise the iteration CLI with real cache files and simulated runners."""
+import csv
+import io
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+
+import iterate
+
+
+MODEL = "dinov3-vits16"
+
+
+class IterateTests(unittest.TestCase):
+    def setUp(self):
+        root = Path(self.enterContext(TemporaryDirectory()))
+        self.exe = root / "steelix-bench"
+        self.exe.write_bytes(b"first build")
+        self.enterContext(patch.object(iterate.cache, "ROOT", root / "results"))
+        self.enterContext(patch.object(iterate.quick, "CACHE", root / "references"))
+        self.enterContext(patch.object(iterate.suite, "command", return_value="a" * 40))
+        self.enterContext(patch.object(iterate, "host_settings", return_value={"cpu": "test"}))
+        self.enterContext(patch("sys.stdout", new_callable=io.StringIO))
+        self.build = self.enterContext(patch.object(iterate, "build", return_value={"timing": self.exe}))
+        self.prepare = self.enterContext(patch.object(iterate.quick, "prepare", side_effect=self.stage))
+        self.check = self.enterContext(patch.object(iterate.quick, "check"))
+        self.check.return_value = True, [{"outside_tolerance": 0}]
+        self.launch = self.enterContext(patch.object(iterate.suite, "launch", side_effect=self.infer))
+        self.activity = self.enterContext(patch.object(iterate.benchmark_load, "run", side_effect=self.guard))
+
+    @staticmethod
+    def stage(source, name, batches, folder, assets, *, references):
+        for batch in batches:
+            path = references / str(batch) / f"{name}.ort-cpu.npz"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"CPU reference")
+        return {b: dict(name=name, batch=b) for b in batches}, dict.fromkeys(batches)
+
+    @staticmethod
+    def infer(name, binary, batch, backend, mode, runs, **options):
+        device = {"cuda": "GPU (CUDA)", "wgpu": "GPU (Vulkan)", "cpu": "CPU"}[backend]
+        memory = dict(peak_rss_bytes=2**20, peak_dedicated_vram_bytes=2**21, gpu_samples=3)
+        return dict(device=device, execution_batch=batch, load_ns=20, load_first_ns=30,
+                    latency_ns=[1_000_000] * runs, elapsed_ns=runs * 1_000_000,
+                    memory=memory if mode == "memory" else None, allocation_counters=None), None
+
+    @staticmethod
+    def guard(run, **options):
+        return run(), dict(status="unmonitored", attempts=[])
+
+    def latest(self):
+        with (iterate.cache.ROOT / "latest.csv").open(encoding="utf-8", newline="") as stream:
+            return list(csv.DictReader(stream))
+
+    def test_build_once_for_all_models_then_reuse_all_passes(self):
+        args = [MODEL, "perch-v2", "--batches", "1", "4", "--backend", "cuda"]
+        self.assertEqual(iterate.main(args), 0)
+        self.build.assert_called_once_with("cuda", False)
+        self.assertEqual(self.check.call_count, 4)
+        self.assertEqual([(c.args[0], c.args[2], c.args[4], c.kwargs["save"]) for c in self.launch.call_args_list],
+                         [(name, batch, mode, mode == "memory") for name in args[:2] for batch in (1, 4)
+                          for mode in ("memory", "timing", "timing", "timing")])
+        self.launch.reset_mock()
+        self.assertEqual(iterate.main(args), 0)
+        self.assertEqual(self.build.call_count, 2)
+        self.launch.assert_not_called()
+        self.assertEqual(self.check.call_count, 4)
+        rows = self.latest()
+        self.assertEqual([float(r["samples_per_second"]) for r in rows], [1000, 4000, 1000, 4000])
+        self.assertTrue(all(r["reused"] == "memory,timing" and float(r["vram"]) == 2 for r in rows))
+        self.assertTrue(all(not call.args[3].exists() for call in self.prepare.call_args_list))
+
+    def test_invalid_selection_stops_before_build(self):
+        for args in ([MODEL, "unknown-model"], [MODEL, "--study", "suite", "--batches", "2"],
+                     [MODEL, "--backend", "ort-cuda", "--runs", "2"]):
+            with patch("sys.stderr"), self.assertRaises(SystemExit):
+                iterate.main(args)
+        self.build.assert_not_called()
+        self.prepare.assert_not_called()
+
+    def test_new_binary_or_backend_requires_fresh_measurements(self):
+        args = [MODEL, "--repeats", "1"]
+        self.assertEqual(iterate.main(args + ["--backend", "cuda"]), 0)
+        self.exe.write_bytes(b"second build")
+        self.assertEqual(iterate.main(args + ["--backend", "cuda"]), 0)
+        self.assertEqual(iterate.main(args + ["--backend", "wgpu"]), 0)
+        self.assertEqual([c.args[3] for c in self.launch.call_args_list], ["cuda"] * 4 + ["wgpu"] * 2)
+
+    def test_external_runner_skips_build_and_uses_requested_protocol(self):
+        args = [MODEL, "--runner", str(self.exe), "--batches", "4", "--runs", "7", "--repeats", "1"]
+        self.assertEqual(iterate.main(args), 0)
+        self.assertEqual([c.args[1:] for c in self.launch.call_args_list], [
+            (self.exe.resolve(), 4, "cuda", "memory", 40),
+            (self.exe.resolve(), 4, "cuda", "timing", 7),
+        ])
+        row, = self.latest()
+        self.assertEqual(row["revision"], "external")
+        self.assertEqual(self.exe.read_bytes(), b"first build")
+        self.assertEqual(row["binary_sha256"], iterate.study.digest(self.exe))
+        for extra in (["--allocations"], ["--backend", "ort-cuda"]):
+            with patch("sys.stderr"), self.assertRaises(SystemExit):
+                iterate.main([MODEL, "--runner", str(self.exe), *extra])
+        self.build.assert_not_called()
+
+    def test_only_new_passing_timings_advance_the_comparison(self):
+        def result(tag, rate, *, passed=True, reused=""):
+            row = dict(revision=tag * 40, binary_sha256=tag * 64, outputs_passed=passed, reused=reused,
+                       created_utc=f"2026-01-0{ord(tag)-96}T00:00:00+00:00",
+                       device="GPU (CUDA)", execution_batch=1, samples_per_second=rate,
+                       median_ms=1000 / rate, p95_ms=12, p99_ms=14, ram=1, vram=2)
+            iterate.compare(row, dict(binary=row["binary_sha256"], model=MODEL, backend="cuda"), {})
+            return row
+
+        first = result("a", 100)
+        result("b", 200, passed=False)
+        fresh = result("c", 125)
+        self.assertEqual(fresh["previous_binary_sha256"], first["binary_sha256"])
+        self.assertEqual(fresh["change_samples_per_second_pct"], 25)
+        self.assertAlmostEqual(fresh["change_median_ms_pct"], -20)
+        replay = result("c", 125, reused="memory,timing")
+        self.assertEqual(replay["previous_revision"], first["revision"])
+        result("a", 100, reused="memory,timing")
+        recovered = result("d", 150, reused="timing")
+        self.assertEqual(recovered["previous_binary_sha256"], fresh["binary_sha256"])
+        self.assertEqual(result("e", 135)["previous_binary_sha256"], recovered["binary_sha256"])
+
+    def test_ort_cuda_uses_only_the_selected_supplemental_cases(self):
+        runner = self.exe.with_name("ort-bench")
+        runner.write_bytes(b"existing ORT build")
+        with patch.object(iterate.supplement, "measure", autospec=True) as measure:
+            self.assertEqual(iterate.main([MODEL, "--backend", "ort-cuda", "--runner", str(runner),
+                                           "--batches", "4", "8"]), 0)
+        self.build.assert_not_called()
+        measure.assert_called_once()
+        self.assertEqual(measure.call_args.args[1], runner.resolve())
+        self.assertEqual(runner.read_bytes(), b"existing ORT build")
+        self.assertEqual(list(measure.call_args.args[3]), [MODEL])
+        self.assertEqual(measure.call_args.args[4], (4, 8))
+        self.launch.assert_not_called()
+
+    def test_ort_cuda_never_rebuilds_or_uses_a_different_default_runner(self):
+        args = [MODEL, "--backend", "ort-cuda"]
+        runner = self.exe.with_name("ort-bench")
+        with (patch.object(iterate.supplement, "RUNNER", runner),
+              patch.object(iterate.supplement, "measure") as measure, patch("sys.stderr")):
+            with self.assertRaises(SystemExit):
+                iterate.main(args)
+            runner.write_bytes(b"unexpected build")
+            with self.assertRaises(SystemExit):
+                iterate.main(args)
+            measure.assert_not_called()
+        self.build.assert_not_called()
+        self.launch.assert_not_called()
+
+    def test_cached_output_difference_still_fails(self):
+        self.check.return_value = False, [{"outside_tolerance": 1}]
+        self.assertEqual(iterate.main([MODEL]), 1)
+        self.launch.reset_mock()
+        self.assertEqual(iterate.main([MODEL]), 1)
+        self.launch.assert_not_called()
+        self.assertEqual(self.latest()[0]["outputs_passed"], "False")
+
+    def test_resume_keeps_the_first_timing_when_the_second_is_contested(self):
+        args = [MODEL, "--repeats", "3"]
+        states = iter(["unmonitored", "unmonitored", "possible_conflict", "unmonitored", "unmonitored"])
+        self.activity.side_effect = lambda run, **kw: (run(), dict(status=next(states), attempts=[]))
+        with self.assertRaisesRegex(ValueError, "busy"):
+            iterate.main(args)
+        self.launch.reset_mock()
+        self.assertEqual(iterate.main(args), 0)
+        self.assertEqual([c.args[4] for c in self.launch.call_args_list], ["timing", "timing"])
+        self.assertFalse(any(iterate.cache.ROOT.rglob("*.partial.json.gz")))
+
+    def test_conflict_discards_timing_and_keeps_completed_memory_pass(self):
+        args = [MODEL, "--repeats", "1"]
+        states = iter(["unmonitored", "possible_conflict", "unmonitored"])
+        self.activity.side_effect = lambda run, **kw: (run(), dict(status=next(states), attempts=[]))
+        with self.assertRaisesRegex(ValueError, "busy"):
+            iterate.main(args)
+        self.assertEqual(iterate.main(args), 0)
+        self.assertEqual([c.args[4] for c in self.launch.call_args_list], ["memory", "timing", "timing"])
+        self.assertEqual(self.latest()[0]["reused"], "memory")
