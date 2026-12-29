@@ -11,7 +11,9 @@ import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-DIRECTORY = ROOT / "target/study"
+# Cargo can remove its entire target directory at any time.
+DATA = ROOT / ".steelix-local/data"
+DIRECTORY = DATA / "study"
 CACHE = DIRECTORY / "runs"
 RUNTIMES = ("steelix", "ort")
 BACKENDS = ("cpu", "wgpu")
@@ -30,7 +32,7 @@ PROFILE_MODELS = {name: spec for name, spec in MANIFEST["models"].items() if "sa
 PHOTO_MODELS = {name for name, spec in MODELS.items() if spec.get("photos")}
 SPECIESNET = "SpeciesNetv4.0.0a"
 GEMMA = "embeddinggemma-300m"
-SUITE = ROOT / "target/suite"
+SUITE = DATA / "suite"
 GEMMA_DIR = SUITE / GEMMA
 GEMMA_FILES = MANIFEST["suite"][GEMMA]
 

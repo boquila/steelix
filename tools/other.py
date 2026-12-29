@@ -9,7 +9,7 @@ import numpy as np
 import study
 from text_inputs import PASSAGES
 
-ROOT = study.ROOT / "target/other"
+ROOT = study.DATA / "other"
 MODELS = study.MANIFEST["other"]["models"]
 TYPES = {"<f4": "f32", "<i4": "i32", "<i8": "i64", "|b1": "bool"}
 

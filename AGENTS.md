@@ -14,6 +14,8 @@ Use **Steelix** as the short name and **Steelix runtime** as the full name.
 
 ## Development workflow
 
+- Keep every Cargo `target/` directory disposable. `cargo clean` must always be safe. Never store data, scripts, model files, benchmark inputs, reference answers, results or worktrees there. Reserve it for rebuildable Cargo output.
+- Keep local data outside Cargo build directories. Use a task-specific folder under the ignored `.steelix-local/` for temporary work. Reuse shared inputs and remove your own scratch files, build caches and temporary worktrees when finished. Preserve unique results and other people's work.
 - **Every change to `main` must enter through a squash-merged pull request.** Never push directly to `main`, create a merge commit, or use rebase-and-merge. This also applies to docs, CI, and small fixes.
 - Start work on a dedicated branch from the latest `main`. Keep unrelated work on separate branches.
 - When the change is complete and tested, open a pull request targeting `main`.

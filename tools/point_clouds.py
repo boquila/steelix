@@ -12,9 +12,9 @@ import benchmark_performance as native
 import numpy as np
 import webgpu_trace
 from benchmark_io import checked_outputs, read_outputs
-from study import DIRECTORY, MANIFEST, PROFILE_MODELS, ROOT, THREADS, digest, host_identity
+from study import DATA, DIRECTORY, MANIFEST, PROFILE_MODELS, THREADS, digest, host_identity
 
-CLOUDS = ROOT / "target/clouds"
+CLOUDS = DATA / "clouds"
 SCHEMA = "steelix-point-clouds-v1"
 
 
@@ -263,7 +263,7 @@ def main(argv=None):
     p.add_argument(
         "--samples", type=int, default=5, help="Calls per memory or allocation pass"
     )
-    p.add_argument("--build-dir", type=Path, default=native.CACHE)
+    p.add_argument("--build-dir", type=Path, default=native.BUILD_CACHE)
     p.add_argument("--output", type=Path)
     p.add_argument(
         "--resume", action="store_true", help="Reuse complete paired models in --output"

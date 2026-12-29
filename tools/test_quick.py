@@ -49,10 +49,10 @@ class QuickCheck(unittest.TestCase):
         command = build.call_args.args[0]
         self.assertEqual(command[command.index("--bin") + 1], "steelix-bench")
         self.assertIn("--no-default-features", command)
-        self.assertEqual(command[command.index("--target-dir") + 1], quick.CACHE)
+        self.assertEqual(command[command.index("--target-dir") + 1], quick.BUILD_CACHE)
         self.assertEqual(build.call_args.kwargs["env"]["CARGO_INCREMENTAL"], "1")
-        self.assertTrue(exe.is_relative_to(quick.CACHE))
-        self.assertFalse(exe.is_relative_to(quick.suite.CACHE))
+        self.assertTrue(exe.is_relative_to(quick.BUILD_CACHE))
+        self.assertFalse(exe.is_relative_to(quick.suite.BUILD_CACHE))
 
     def test_probe_skips_allocation_builds_without_changing_full_runs(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(quick.subprocess, "run") as cargo, \

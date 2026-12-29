@@ -14,12 +14,16 @@ import other
 import webgpu_trace
 from benchmark_io import checked_outputs, runner_env, valid_timing
 from study import (
+    DATA,
+    DIRECTORY,
     GEMMA,
     GEMMA_DIR,
     GEMMA_FILES,
     MANIFEST,
     PHOTOS,
+    ROOT,
     SPECIESNET,
+    SUITE,
     THREADS,
     digest as file_digest,
     host_identity,
@@ -30,8 +34,8 @@ from study import (
 )
 from study import MODELS as PINNED_MODELS
 
-ROOT = Path(__file__).resolve().parents[1]
-CACHE = ROOT / "target/benchmark"
+BUILD_CACHE = ROOT / "target/benchmark"
+CACHE = DATA / "benchmark"
 RAW = CACHE / "measurements.json"
 RUNTIMES = ("steelix", "ort")
 WARMUP = 10
@@ -39,14 +43,14 @@ BATCHES = (1, 4, 8)
 TRIALS = 3
 RUNS = 100
 MODELS = tuple(MANIFEST["suite"])
-ASSETS = ROOT / "target/study/assets"
+ASSETS = DIRECTORY / "assets"
 
 
 def command(*args):
     return subprocess.check_output(args, cwd=ROOT, text=True).strip()
 
 
-def build(cache=CACHE, *, timing_only=False):
+def build(cache=BUILD_CACHE, *, timing_only=False):
     suffix = ".exe" if os.name == "nt" else ""
     binaries = {}
     # Leave the uninstrumented executables in place for the larger study.
@@ -725,15 +729,15 @@ if __name__ == "__main__":
     )
     parser.add_argument("--text", type=Path, default=GEMMA_DIR)
     parser.add_argument("--render", type=Path, help="regenerate from a saved JSON run")
-    parser.add_argument("--models", type=Path, default=ROOT / "target/study/models")
+    parser.add_argument("--models", type=Path, default=DIRECTORY / "models")
     parser.add_argument(
-        "--yolo", type=Path, default=ROOT / "target/suite/yolo26n-seg.onnx"
+        "--yolo", type=Path, default=SUITE / "yolo26n-seg.onnx"
     )
     parser.add_argument("--probe", action="store_true", help="only compare outputs")
     args = parser.parse_args()
     other_study = args.study == "other"
     models = MANIFEST["other"]["models"] if other_study else MODELS
-    directory = ROOT / "target/other" if other_study else CACHE
+    directory = other.ROOT if other_study else CACHE
     if args.render:
         import gzip
 
@@ -746,7 +750,7 @@ if __name__ == "__main__":
         windows = binaries.copy() if args.windows_control else None
         if args.dawn_vulkan:
             os.environ["WGPU_BACKEND"] = "vulkan"
-            folder = vulkan_runners(CACHE / "release", args.dawn_vulkan)
+            folder = vulkan_runners(BUILD_CACHE / "release", args.dawn_vulkan)
             for key, path in binaries.items():
                 if key[0] in RUNTIMES:
                     binaries[key] = folder / path.name

@@ -23,7 +23,8 @@ import study
 sys.path.insert(0, str(study.ROOT))
 from tools.ultralytics import accuracy, prepare as catalog
 
-CACHE = study.ROOT / "target/quick"
+BUILD_CACHE = study.ROOT / "target/quick"
+CACHE = study.DATA / "quick"
 RUNS = 10
 
 
@@ -33,13 +34,13 @@ def build():
         [
             "cargo", "build", "--release", "--locked", "--no-default-features",
             "--bin", "steelix-bench",
-            "--manifest-path", "tools/benchmark/Cargo.toml", "--target-dir", CACHE,
+            "--manifest-path", "tools/benchmark/Cargo.toml", "--target-dir", BUILD_CACHE,
         ],
         cwd=study.ROOT,
         env=dict(os.environ, CARGO_INCREMENTAL="1"),
         check=True,
     )
-    return CACHE / "release" / ("steelix-bench.exe" if os.name == "nt" else "steelix-bench")
+    return BUILD_CACHE / "release" / ("steelix-bench.exe" if os.name == "nt" else "steelix-bench")
 
 
 def cached_references(cache, name, cases, run):

@@ -290,7 +290,7 @@ def run(args, backend, batch, runtimes, photos=None):
     repeats = REPEATS if paired and not photos else 1
     env = runner_env()
     env["BENCH_WARMUP"] = str(1 if photos else args.warmup)
-    shader_cache = BIN.parent / "shader-cache"
+    shader_cache = directory / "shader-cache"
     shader_cache.mkdir(exist_ok=True, parents=True)
     env["__GL_SHADER_DISK_CACHE_PATH"] = str(shader_cache)
     if getattr(args, "dawn_vulkan", None):

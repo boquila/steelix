@@ -25,7 +25,7 @@ else:
 sys.path.insert(0, str(HERE.parent))
 import heap_counts
 from benchmark_io import read_outputs
-from benchmark_performance import CACHE as BUILD_CACHE, UnsupportedGpu, build, launch
+from benchmark_performance import BUILD_CACHE, UnsupportedGpu, build, launch
 from study import THREADS, host_identity
 import webgpu_trace
 

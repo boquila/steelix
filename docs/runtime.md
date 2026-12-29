@@ -190,7 +190,7 @@ Slot sizes are capacities in floats. Step lengths specify output size. Copies ca
 
 ## Verify a model
 
-Run `python tools/study.py --only yolo11n-seg --no-media`. Copy `target/study/models/yolo11n-seg.onnx` into your project. Check both shapes with a blank image.
+Run `python tools/study.py --only yolo11n-seg --no-media`. Copy `.steelix-local/data/study/models/yolo11n-seg.onnx` into your project. Check both shapes with a blank image.
 
 ```rust
 use steelix::{Session, TensorRef, inputs};

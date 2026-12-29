@@ -12,6 +12,8 @@ Every [app download](https://github.com/ultralytics/inference/blob/8dae36952d506
 
 ## Reproduce both studies
 
+Study inputs, saved answers and results live in `.steelix-local/data/`. Before running `cargo clean` on an older checkout, move any study data from `target/` to the matching folder under `.steelix-local/data/`. Keep existing results separate if names overlap.
+
 From the repository root, use Rust, [Python dependencies](#reproduce-the-exports), NumPy, OpenCV, Python ONNX Runtime, Matplotlib and [MSVC](#build-dawn). Start each build in a fresh output directory.
 
 ```sh
@@ -27,7 +29,7 @@ Keep the same binaries and directory. `DIFF` causes exit 1 after the sweep. Reta
 Run [BoquilaHub](#boquilahub) with matching binaries and hardware, then publish. To reuse archived BoquilaHub trials, skip that step and add `--hub-snapshot` to `--collect`.
 
 ```sh
-python tools/ultralytics/report.py --collect target/ultralytics/results
+python tools/ultralytics/report.py --collect .steelix-local/data/ultralytics/results
 python tools/ultralytics/report.py --gate
 ```
 
@@ -35,19 +37,19 @@ For one model, add `--models yolo26n-seg --batches 1` to preparation, verificati
 
 | Command | Option |
 | --- | --- |
-| `verify_app.py` | `--output target/ultralytics/yolo26n-seg-app.jsonl` |
-| `benchmark.py` | `--output target/ultralytics/yolo26n-seg-results` |
+| `verify_app.py` | `--output .steelix-local/data/ultralytics/yolo26n-seg-app.jsonl` |
+| `benchmark.py` | `--output .steelix-local/data/ultralytics/yolo26n-seg-results` |
 
 ## BoquilaHub
 
-Install the [benchmark dependencies](../../docs/performance-comparison.md#reproduce). Place local [ONNX files and samples](../study.json) in `target/study/models`, preserving `samples/`. For a standalone run, [build Dawn](#build-dawn) and the benchmark binaries first.
+Install the [benchmark dependencies](../../docs/performance-comparison.md#reproduce). Place local [ONNX files and samples](../study.json) in `.steelix-local/data/study/models`, preserving `samples/`. For a standalone run, [build Dawn](#build-dawn) and the benchmark binaries first.
 
 ```sh
 cargo build --release --locked --bins --manifest-path tools/benchmark/Cargo.toml --target-dir target/benchmark
 python tools/study.py
-python tools/benchmark_models.py study --dawn-vulkan target/ultralytics/dawn/build/webgpu_dawn.dll
-python tools/point_clouds.py --dawn-vulkan target/ultralytics/dawn/build/webgpu_dawn.dll --windows-control
-python tools/study_report.py --profiles target/clouds/measurements.json
+python tools/benchmark_models.py study --dawn-vulkan .steelix-local/data/ultralytics/dawn/build/webgpu_dawn.dll
+python tools/point_clouds.py --dawn-vulkan .steelix-local/data/ultralytics/dawn/build/webgpu_dawn.dll --windows-control
+python tools/study_report.py --profiles .steelix-local/data/clouds/measurements.json
 python tools/performance_gate.py
 ```
 
@@ -62,11 +64,11 @@ python tools/quick.py minilm --study other
 python tools/quick.py yolo26n-seg --study suite --batches 1 4 8
 ```
 
-One build per command. Use `--backend cpu` or `--backend wgpu`, or `--dir PATH` for local inputs. Only quick checks reuse ONNX Runtime CPU answers in `target/quick`.
+One build per command. Use `--backend cpu` or `--backend wgpu`, or `--dir PATH` for local inputs. Only quick checks reuse ONNX Runtime CPU answers in `.steelix-local/data/quick`.
 
 ## Try the adapter
 
-`verify_app.py` compares identical JPEGs in [Ultralytics Inference 0.0.71](https://github.com/ultralytics/inference/tree/8dae36952d506a974f9b4def561de247bb23df83) ([AGPL-3.0](https://github.com/ultralytics/inference/blob/8dae36952d506a974f9b4def561de247bb23df83/LICENSE)) and a [patched copy](steelix.patch) in `target/ultralytics/adapter`. Enable `steelix` and use [`predict_batch`](verify.rs) with `Device::SteelixCpu` or `Device::SteelixWgpu`.
+`verify_app.py` compares identical JPEGs in [Ultralytics Inference 0.0.71](https://github.com/ultralytics/inference/tree/8dae36952d506a974f9b4def561de247bb23df83) ([AGPL-3.0](https://github.com/ultralytics/inference/blob/8dae36952d506a974f9b4def561de247bb23df83/LICENSE)) and a [patched copy](steelix.patch) in `.steelix-local/data/ultralytics/adapter`. Enable `steelix` and use [`predict_batch`](verify.rs) with `Device::SteelixCpu` or `Device::SteelixWgpu`.
 
 ```rust
 use ultralytics_inference::{Device, InferenceConfig, YOLOModel};
@@ -74,7 +76,7 @@ use ultralytics_inference::{Device, InferenceConfig, YOLOModel};
 let config = InferenceConfig::default()
     .with_device(Device::SteelixWgpu)
     .with_batch(4);
-let mut model = YOLOModel::load_with_config("target/ultralytics/models/yolo26n-seg.onnx", config)?;
+let mut model = YOLOModel::load_with_config(".steelix-local/data/ultralytics/models/yolo26n-seg.onnx", config)?;
 ```
 
 Omit `with_batch` for dynamic requests. Shape changes rebuild the session and buffer. Test mixed sizes with `--rect`.
@@ -95,11 +97,11 @@ Steelix WGPU and ONNX Runtime WebGPU use Vulkan.
 
 ```sh
 # README
-python tools/benchmark_performance.py --dawn-vulkan target/ultralytics/dawn/build/webgpu_dawn.dll
+python tools/benchmark_performance.py --dawn-vulkan .steelix-local/data/ultralytics/dawn/build/webgpu_dawn.dll
 
 # Other
 python -m pip install numpy==2.4.4 onnx==1.22.0 onnxruntime==1.27.0 pillow==12.2.0 matplotlib==3.10.8 tokenizers==0.23.3
-python tools/benchmark_performance.py --study other --dawn-vulkan target/ultralytics/dawn/build/webgpu_dawn.dll
+python tools/benchmark_performance.py --study other --dawn-vulkan .steelix-local/data/ultralytics/dawn/build/webgpu_dawn.dll
 ```
 
 ONNX Runtime WebGPU uses default operator placement. Profiling is untimed. Other rechecks differences on CPU with optimizations disabled.
