@@ -713,7 +713,9 @@ unsafe fn finish<const MODE: u32>(
 /// The three row-major buffers hold batch*m*k, batch*k*n and batch*m*n
 /// floats, respectively. All sizes are positive and at most 2^28 floats.
 /// The output is disjoint. Kind 5 is a plain matrix product. For all other
-/// kinds bias holds n floats and the batch count is one.
+/// kinds bias holds n floats and the batch count is one. Kinds 0..=4
+/// start the reduction with bias for convolution. Kinds 6..=10 add the
+/// bias after the last partial sum, then apply activation kind - 6.
 #[kernel]
 pub unsafe fn linear(
     x: *const f32,
@@ -756,7 +758,7 @@ pub unsafe fn linear(
     }
     thread::sync_threads();
     if tid < 8 && col < n {
-        let mut total = if kind == 5 {
+        let mut total = if kind >= 5 {
             0.0
         } else {
             unsafe { *bias.add(col as usize) }
@@ -765,6 +767,12 @@ pub unsafe fn linear(
         for j in 0..4u32 {
             total += unsafe { *sums.add((j * 8 + tid) as usize) };
         }
-        unsafe { *out.add((row * n + col) as usize) = activate(total, kind) };
+        let activation = if kind > 5 {
+            total = add_rn_f32(total, unsafe { *bias.add(col as usize) });
+            kind - 6
+        } else {
+            kind
+        };
+        unsafe { *out.add((row * n + col) as usize) = activate(total, activation) };
     }
 }

@@ -40,7 +40,7 @@ Some 3×3 convolutions use a Winograd transform, which reduces multiplication by
 
 CUDA assigns temporary tensors to aligned ranges in a shared GPU buffer after combining operations. Tensors used in the same kernel have disjoint ranges. Later kernels can reuse part or all of an expired tensor’s space. Weights stay separate and outputs stay live until readback.
 
-Each compiled plan can reserve up to 64 MiB of page-locked host memory for large outputs. This lets CUDA copy results directly into the memory you read through the session. If the reservation fails, Steelix uses ordinary output buffers.
+For 32-bit float outputs totaling 256 KiB through 64 MiB, CUDA can copy directly into reusable page-locked system RAM. If the reservation fails, Steelix uses ordinary output buffers. Typed outputs may require a conversion, and split batches require assembly after readback.
 
 Run `cargo test --locked --features cuda --test inference on_cuda -- --ignored --test-threads=1` to check a local GPU with the included models.
 
@@ -197,7 +197,7 @@ let outputs = session.run(inputs![
 let embedding = outputs["sentence_embedding"].as_slice();
 ```
 
-For a single direct Gather, CPU selects rows before GPU transfer. Windows maps the external table read-only.
+For EmbeddingGemma’s external table of 32-bit floats, Steelix selects the requested rows on the CPU before upload. Windows maps that table read-only. When the graph computes the row numbers, the GPU performs the lookup.
 
 ## Batches
 
@@ -253,7 +253,7 @@ Slot sizes are capacities in floats. Step lengths specify output size. Copies ca
 | [Caller-built plans](../src/backend/direct.rs) | CPU, WGPU and CUDA check slot capacities, shapes, buffer lengths and lookup indices. |
 | [CPU](../src/cpu) | Reuses Rayon workers, tensors and AVX-512 packed weights. Eligible 3×3 filters share Winograd scratch storage. |
 | [WGPU](../src/gpu) | Reuses pipelines, bind groups and buffers. Portable WGPU records one pass per call. Fused attention avoids the full score matrix. |
-| [CUDA](../src/cuda) | Runs a fixed sequence of Rust kernels using a private stream and a reusable graph. Large dot products with few output tiles share up to 8 MiB of temporary storage. |
+| [CUDA](../src/cuda) | Runs a fixed sequence of Rust kernels using a private stream and a reusable graph. Large dot products with few output tiles share up to 24 MiB of temporary GPU storage. |
 | [Vulkan upload](../src/gpu/replay/weights.rs) | Reuses CPU filter storage. Large uploads overlap CPU preparation and GPU copies across two pages (8 MiB total), freed before inference. |
 | [Vulkan HAL](../src/gpu/replay.rs) | Compatible Windows and Linux devices replay commands, grouping independent dispatches and reusing storage. Oversized buffers trigger a smaller layout, then portable WGPU. |
 | [Classifier fusion](../src/import/fold.rs) | Combines matrix multiplication and maximum selection per clip when only the highest score matters. |

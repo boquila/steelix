@@ -276,3 +276,40 @@ fn small_grid_projections_replay_against_cpu() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn split_products_share_the_largest_workspace_within_both_limits() {
+    const PROCESSORS: u32 = 64;
+    const MAX_BLOCKS: usize = 96;
+    const MAX_MIB: usize = 24;
+    const SCRATCH: usize = 6;
+    // Each group of 256 terms writes one MiB for a 1024 by 256 result.
+    let product = |m: usize, k: usize, n: usize, base: usize| {
+        let step = Step {
+            op: Op::MatMul { m, k, n },
+            src: vec![base, base + 1],
+            dst: base + 2,
+            len: m * n,
+        };
+        matrix::dense(&step, m as u32, k as u32, n as u32, None).unwrap()
+    };
+    let memory = |extra: usize| product(1024, MAX_MIB * 256 + extra, 256, 0);
+    // One column tile makes one extra row sufficient to add a block.
+    let grid = |extra: usize| product(MAX_BLOCKS * 64 + extra, 768, 64, 3);
+    let (ops, words) = matrix::split(vec![memory(0), grid(0)], SCRATCH, PROCESSORS);
+    assert_eq!(words * size_of::<f32>(), MAX_MIB * 1024 * 1024);
+    assert_eq!(ops.len(), 4);
+    for [split, finish] in ops.as_chunks::<2>().0 {
+        assert_eq!(
+            (split.entry, finish.entry),
+            ("matmul_split", "matmul_finish")
+        );
+        assert_eq!(split.buffers[2], SCRATCH);
+        assert_eq!(finish.buffers[0], SCRATCH);
+    }
+    for op in [memory(16), grid(1)] {
+        let (ops, words) = matrix::split(vec![op], SCRATCH, PROCESSORS);
+        assert_eq!((ops.len(), words), (1, 0));
+        assert_eq!(ops[0].entry, "matmul_pipeline");
+    }
+}

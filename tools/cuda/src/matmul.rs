@@ -106,8 +106,18 @@ pub unsafe fn matmul(a: *const f32, b: *const f32, out: *mut f32, m: u32, k: u32
 /// # Safety
 /// Same storage and size requirements as [`matmul`]. Launch 128 threads
 /// per block and `batch * ceil(m*n/128)` blocks in one dimension.
+/// For kind != 5, bias holds n floats and batch is one.
 #[kernel]
-pub unsafe fn matmul_small(a: *const f32, b: *const f32, out: *mut f32, m: u32, k: u32, n: u32) {
+pub unsafe fn matmul_small(
+    a: *const f32,
+    b: *const f32,
+    bias: *const f32,
+    out: *mut f32,
+    m: u32,
+    k: u32,
+    n: u32,
+    kind: u32,
+) {
     let block = thread::blockIdx_x();
     let tiles = (m * n).div_ceil(128);
     let batch = block / tiles;
@@ -121,6 +131,10 @@ pub unsafe fn matmul_small(a: *const f32, b: *const f32, out: *mut f32, m: u32, 
             let av = unsafe { *a.add((row + p) as usize) };
             let bv = unsafe { *b.add((col + p * n) as usize) };
             acc = fma_rn_f32(av, bv, acc);
+        }
+        if kind != 5 {
+            let b = unsafe { *bias.add((i % n) as usize) };
+            acc = crate::activate(add_rn_f32(acc, b), kind);
         }
         unsafe { *out.add((batch * m * n + i) as usize) = acc };
     }

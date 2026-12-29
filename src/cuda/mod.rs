@@ -2,7 +2,7 @@
 //!
 //! Enable `cuda` and call `Session::builder().with_backend(steelix::cuda::Cuda)`.
 //! The driver compiles the bundled Rust kernels for the first visible GPU.
-//! Unsupported operations and missing drivers return errors at model load.
+//! Missing drivers and unsupported operations return errors when compiling a plan.
 
 mod abi;
 mod context;
@@ -21,6 +21,8 @@ mod join_tests;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64", feature = "wgpu"))]
 mod layout;
 mod matrix;
+#[cfg(test)]
+mod mean_tests;
 mod opening;
 #[cfg(test)]
 mod pair_tests;
@@ -39,6 +41,8 @@ mod schedule;
     any(target_arch = "x86_64", target_arch = "aarch64", feature = "wgpu")
 ))]
 mod select_tests;
+#[cfg(test)]
+mod small_tests;
 mod storage;
 #[cfg(test)]
 mod tile_tests;
@@ -114,21 +118,22 @@ impl Cuda {
             let layouts = layout::fuse(&mut plan.0);
             (plan, layouts)
         };
-        let (one_input_use, counts) = fuse::consumers(&plan.0);
+        let (uses, counts) = fuse::consumers(&plan.0);
         let mut plan = storage::prepare(plan)?;
         let (mut ops, words) = schedule::lower(&plan, &[])?;
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64", feature = "wgpu"))]
         layout::apply(&plan, &mut ops, layouts);
         // Select the weight representation before combining an ordinary
         // FP32 projection with its following row operations.
-        winograd::pack(&mut plan, &mut ops);
+        winograd::pack(&uses, &mut plan, &mut ops);
         let bound = open()?;
         let device = bound.device;
         if device.ctx.compute_capability()? >= (8, 0) {
-            matrix::pack(&mut plan, &mut ops);
+            matrix::pack(&uses, &mut plan, &mut ops);
         }
         let mut launches = fuse::fuse(&counts, ops);
-        if one_input_use && counts.first() == Some(&1) {
+        fuse::column_means(&plan, &uses, &mut launches);
+        if uses[plan.input] == 1 && counts.first() == Some(&1) {
             fuse::planar_rgb(&mut plan, &mut launches);
         }
         let readback = pinned::Readback::new(&device.ctx, &plan);
@@ -258,23 +263,19 @@ impl Program {
             .then(|| ctx.load_module(Ptx::from_src(TENSOR)))
             .transpose()
             .context("could not load Steelix tensor kernels")?;
-        let mut loaded = HashMap::new();
-        let functions = launches
-            .iter()
-            .map(|op| -> Result<_> {
-                if let Some(function) = loaded.get(op.entry) {
-                    return Ok(Clone::clone(function));
-                }
+        // Resolve each distinct kernel before stream capture. The program
+        // keeps the modules alive and needs no per-launch function clones.
+        let mut functions = HashMap::new();
+        for op in &launches {
+            if let std::collections::hash_map::Entry::Vacant(slot) = functions.entry(op.entry) {
                 let source = if op.tensor() {
                     tensor.as_ref().unwrap()
                 } else {
                     &module
                 };
-                let function = source.load_function(op.entry).with_context(|| op.entry)?;
-                loaded.insert(op.entry, function.clone());
-                Ok(function)
-            })
-            .collect::<Result<Vec<_>>>()?;
+                slot.insert(source.load_function(op.entry).with_context(|| op.entry)?);
+            }
+        }
         let (slots, layouts, index_error) = synchronized(&stream, || {
             let slots = Storage::upload(&stream, plan, &launches, workspace)
                 .context("could not allocate CUDA plan storage")?;
@@ -323,7 +324,7 @@ impl Program {
 
 fn capture(
     stream: &Arc<CudaStream>,
-    functions: &[cudarc::driver::CudaFunction],
+    functions: &HashMap<&str, cudarc::driver::CudaFunction>,
     slots: &Storage,
     layouts: Option<&CudaSlice<u32>>,
     index_error: Option<&CudaSlice<u32>>,
@@ -333,40 +334,38 @@ fn capture(
         return Ok(None);
     }
     stream.begin_capture(CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)?;
-    let result = launches
-        .iter()
-        .zip(functions)
-        .try_for_each(|(op, function)| {
-            let descriptor = op.layout.map(|start| layouts.unwrap().slice(start..));
-            // The graph retains device addresses. Only the launch builder
-            // needs the host views, which fit on the stack.
-            let args: smallvec::SmallVec<[_; 8]> =
-                op.buffers.iter().map(|&id| slots.view(id)).collect();
-            let mut kernel = stream.launch_builder(function);
-            for view in &args {
-                kernel.arg(view);
-            }
-            if let Some(view) = &descriptor {
-                kernel.arg(view);
-            }
-            if op.needs_index_flag() {
-                kernel.arg(index_error.unwrap());
-            }
-            for word in &op.params {
-                kernel.arg(word);
-            }
-            let config = LaunchConfig {
-                grid_dim: (op.blocks, 1, 1),
-                block_dim: (op.threads, 1, 1),
-                shared_mem_bytes: 0,
-            };
-            // SAFETY: lower supplies the Rust kernel ABI (sources, destination,
-            // then 32-bit scalars) and launch geometry. Checked plans bound every
-            // access. Fused in-place stores only reuse the calling lane's input.
-            // Program owns every captured address for the graph's lifetime.
-            unsafe { kernel.launch(config) }.with_context(|| op.entry)?;
-            Ok::<_, crate::Error>(())
-        });
+    let result = launches.iter().try_for_each(|op| {
+        let function = &functions[op.entry];
+        let descriptor = op.layout.map(|start| layouts.unwrap().slice(start..));
+        // The graph retains device addresses. Only the launch builder
+        // needs the host views, which fit on the stack.
+        let args: smallvec::SmallVec<[_; 8]> =
+            op.buffers.iter().map(|&id| slots.view(id)).collect();
+        let mut kernel = stream.launch_builder(function);
+        for view in &args {
+            kernel.arg(view);
+        }
+        if let Some(view) = &descriptor {
+            kernel.arg(view);
+        }
+        if op.needs_index_flag() {
+            kernel.arg(index_error.unwrap());
+        }
+        for word in &op.params {
+            kernel.arg(word);
+        }
+        let config = LaunchConfig {
+            grid_dim: (op.blocks, 1, 1),
+            block_dim: (op.threads, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        // SAFETY: the verified ABI takes device pointers, then 32-bit
+        // scalars. Validated shapes bound the grid and accesses. Storage
+        // keeps live ranges disjoint and every captured address valid
+        // for the lifetime of the graph.
+        unsafe { kernel.launch(config) }.with_context(|| op.entry)?;
+        Ok::<_, crate::Error>(())
+    });
     // Always leave capture mode, even after a failed launch.
     let graph = stream.end_capture(CUgraphInstantiate_flags(0));
     result?;

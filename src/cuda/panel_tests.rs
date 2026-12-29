@@ -45,7 +45,7 @@ fn packed_words_preserve_each_adjacent_pair_of_rows() -> Result<()> {
     let (mut launches, _) = schedule::lower(&plan, &[])?;
     let id = plan.steps[0].src[1];
     let original = plan.slots[id].initial.clone().unwrap();
-    matrix::pack(&mut plan, &mut launches);
+    matrix::pack(&plan.uses(), &mut plan, &mut launches);
     assert!(launches[0].tensor());
     assert_eq!(plan.slots[id].size, K * N / 2);
     let packed = plan.slots[id].initial.as_ref().unwrap();
@@ -81,7 +81,7 @@ fn retained_inexact_or_extreme_weights_stay_unpacked() -> Result<()> {
         let (mut launches, _) = schedule::lower(&plan, &[])?;
         let id = plan.steps[0].src[1];
         let before = plan.slots[id].initial.clone().unwrap();
-        matrix::pack(&mut plan, &mut launches);
+        matrix::pack(&plan.uses(), &mut plan, &mut launches);
         assert!(!launches[0].tensor());
         let after = plan.slots[id].initial.as_ref().unwrap();
         assert_eq!(plan.slots[id].size, K * N);
@@ -242,7 +242,7 @@ fn packed_groups_keep_distinct_widths_and_share_one_scan() -> Result<()> {
     for &(m, k, widths) in GROUPS {
         let mut p = storage::prepare(ImportedPlan(grouped(m, k, widths)))?;
         let (mut launches, _) = schedule::lower(&p, &[])?;
-        matrix::pack(&mut p, &mut launches);
+        matrix::pack(&p.uses(), &mut p, &mut launches);
         let (ops, words) = matrix::split(launches, p.slots.len(), 80);
         super::abi::verify(&[super::KERNELS, super::TENSOR], &ops)?;
         let op = ops.last().unwrap();

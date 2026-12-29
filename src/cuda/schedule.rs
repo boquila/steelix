@@ -41,6 +41,7 @@ fn activation(kind: Activation) -> u32 {
 // Fusion matches these same operation codes in the lowered launch parameters.
 pub(super) const ADD: u32 = 0;
 pub(super) const MUL: u32 = 2;
+pub(super) const DIV: u32 = 3;
 pub(super) const GELU: u32 = 15;
 pub(super) const TANH_GELU: u32 = 16;
 pub(super) const ERF_GELU: u32 = 17;
@@ -50,7 +51,7 @@ fn binary(kind: Binary) -> u32 {
         Binary::Add => ADD,
         Binary::Sub => 1,
         Binary::Mul => MUL,
-        Binary::Div => 3,
+        Binary::Div => DIV,
         Binary::Max => 4,
         Binary::PRelu => 5,
         Binary::Equal => 6,
@@ -741,12 +742,12 @@ fn launch(
                 return Ok(product);
             }
             let batch = len / (m * n);
-            let args = vec![m, k, n];
-            if m >= 16 && n >= 16 && k >= 8 {
-                make("matmul", batch * m.div_ceil(64) * n.div_ceil(64), 256, args)
-            } else {
-                make("matmul_small", batch * (m * n).div_ceil(128), 128, args)
-            }
+            make(
+                "matmul",
+                batch * m.div_ceil(64) * n.div_ceil(64),
+                256,
+                vec![m, k, n],
+            )
         }
         _ => bail!("CUDA does not support {:?}", step.op),
     })

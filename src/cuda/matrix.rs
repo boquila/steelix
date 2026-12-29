@@ -73,9 +73,8 @@ fn pack_rows(weights: &mut Vec<f32>, n: usize) {
 
 // Only rewrite exclusive constants in owned imported plans. Each task
 // owns both the matrix and its launch and needs no second matrix buffer.
-pub(super) fn pack(plan: &mut Plan, launches: &mut [Launch]) {
+pub(super) fn pack(uses: &[usize], plan: &mut Plan, launches: &mut [Launch]) {
     use rayon::prelude::*;
-    let uses = plan.uses();
     let mut candidates: Vec<_> = (0..plan.slots.len()).map(|_| None).collect();
     for op in launches {
         if op.entry != "matmul_pipeline" {
@@ -235,15 +234,15 @@ fn compact_tile(op: &mut Launch, processors: u32) {
     op.blocks = op.blocks / m.div_ceil(64) * m.div_ceil(32);
 }
 
-// For long dot products with fewer tiles than multiprocessors, give each
-// 256-term group its own block. The second launch adds the groups in their
-// original order. All products on this stream share at most 8 MiB of scratch.
+// For long products with at most one and a half waves of output tiles,
+// give each 256-term group its own block. A second launch adds the groups
+// in their original order. The stream reuses at most 24 MiB of scratch.
 pub(super) fn split(
     launches: Vec<Launch>,
     scratch: usize,
     processors: u32,
 ) -> (Vec<Launch>, usize) {
-    const LIMIT: u32 = 8 * 1024 * 1024 / size_of::<f32>() as u32;
+    const LIMIT: u32 = 24 * 1024 * 1024 / size_of::<f32>() as u32;
     let mut result = Vec::with_capacity(launches.len());
     let mut workspace = 0;
     let mut previous = None;
@@ -334,7 +333,7 @@ pub(super) fn split(
             op.blocks = batch * m.div_ceil(16) * n.div_ceil(32);
         }
         if matches!(op.entry, "matmul_pipeline" | "matmul_post")
-            && op.blocks <= processors
+            && op.blocks <= processors + processors / 2
             && let &[m, k, n, kind] = op.params.as_slice()
             && k >= SPLIT_K_MIN
         {
@@ -386,6 +385,8 @@ pub(super) fn dense(step: &Step, m: u32, k: u32, n: u32, kind: Option<u32>) -> O
             "matmul_narrow"
         };
         (entry, batch * tiles_64(m, n))
+    } else if kind.is_none() && (m < 16 || n < 16 || k < 8) {
+        ("matmul_small", batch * (m * n).div_ceil(128))
     } else {
         return None;
     };

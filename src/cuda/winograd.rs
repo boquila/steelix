@@ -63,8 +63,7 @@ fn expand(weights: &mut Vec<f32>, pairs: usize, k: u32) -> bool {
 }
 
 // Only imported plans own their filters. Retained outputs count as uses.
-pub(super) fn pack(plan: &mut Plan, launches: &mut [Launch]) {
-    let mut uses = None;
+pub(super) fn pack(uses: &[usize], plan: &mut Plan, launches: &mut [Launch]) {
     let mut remaining = FILTER_BUDGET;
     for op in launches {
         if !matches!(
@@ -84,7 +83,7 @@ pub(super) fn pack(plan: &mut Plan, launches: &mut [Launch]) {
             || !k.is_multiple_of(8)
             || !n.is_multiple_of(16)
             || pairs > remaining / 16
-            || uses.get_or_insert_with(|| plan.uses())[id] != 1
+            || uses[id] != 1
             || plan.slots[op.buffers[2]]
                 .initial
                 .as_deref()
@@ -195,7 +194,7 @@ mod tests {
         let mut p = storage::prepare(ImportedPlan(p))?;
         let (mut ops, _) = schedule::lower(&p, &[])?;
         let entry = ops[0].entry;
-        pack(&mut p, &mut ops);
+        pack(&p.uses(), &mut p, &mut ops);
         assert_eq!(ops[0].entry, entry);
         assert_eq!(p.slots[ops[0].buffers[1]].size, 9 * 48 * 64);
         Ok(())
@@ -211,7 +210,7 @@ mod tests {
         weights[2 * pairs + 13] = 4.;
         let mut p = storage::prepare(ImportedPlan(p))?;
         let (mut ops, _) = schedule::lower(&p, &[])?;
-        pack(&mut p, &mut ops);
+        pack(&p.uses(), &mut p, &mut ops);
         assert_eq!(ops[0].entry, "wino_fused");
         assert_eq!(ops[0].params, [45, 5, 9, 48, 64, 1]);
         assert_eq!((ops[0].blocks, ops[0].threads), (12, 128));
@@ -234,7 +233,7 @@ mod tests {
     fn narrow_filter_launch_covers_a_partial_tile_group() -> Result<()> {
         let mut p = storage::prepare(ImportedPlan(convolution(NARROW, 16)))?;
         let (mut ops, _) = schedule::lower(&p, &[])?;
-        pack(&mut p, &mut ops);
+        pack(&p.uses(), &mut p, &mut ops);
         assert_eq!(ops[0].entry, "wino_short");
         assert_eq!(ops[0].params, [60, 7, 9, 24, 16, 1]);
         assert_eq!((ops[0].blocks, ops[0].threads), (8, 64));
@@ -251,7 +250,7 @@ mod tests {
         ] {
             let mut p = convolution([3, height, 35, k], n);
             let (mut ops, _) = schedule::lower(&p, &[])?;
-            pack(&mut p, &mut ops);
+            pack(&p.uses(), &mut p, &mut ops);
             assert_eq!(ops[0].entry, entry);
             let tiles = 3 * height.div_ceil(2) * 18;
             assert_eq!(ops[0].blocks as usize, tiles.div_ceil(8) * (n / width));
@@ -307,7 +306,7 @@ mod tests {
             let mut p = storage::prepare(ImportedPlan(p))?;
             let (mut ops, _) = schedule::lower(&p, &[])?;
             let entry = ops[0].entry;
-            pack(&mut p, &mut ops);
+            pack(&p.uses(), &mut p, &mut ops);
             assert_eq!(ops[0].entry, entry);
             assert_eq!(p.slots[ops[0].buffers[1]].size, 9 * 48 * 64);
         }

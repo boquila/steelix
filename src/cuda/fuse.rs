@@ -1,17 +1,15 @@
 use super::{
     matrix::{DOT_GROUP, NO_BIAS},
-    schedule::{ADD, ERF_GELU, GELU, Launch, MUL, TANH_GELU},
+    schedule::{ADD, DIV, ERF_GELU, GELU, Launch, MUL, TANH_GELU},
 };
 use crate::backend::Plan;
 
-// Count logical uses before assigning device storage.
-// uses() includes retained outputs. Public physical plans skip this pass.
-pub(super) fn consumers(plan: &Plan) -> (bool, Vec<usize>) {
+// The packing passes inspect uses by slot. Fusion needs each step's
+// output count in launch order. Both include retained outputs.
+pub(super) fn consumers(plan: &Plan) -> (Vec<usize>, Vec<usize>) {
     let uses = plan.uses();
-    (
-        uses[plan.input] == 1,
-        plan.steps.iter().map(|s| uses[s.dst]).collect(),
-    )
+    let counts = plan.steps.iter().map(|s| uses[s.dst]).collect();
+    (uses, counts)
 }
 
 // Upload NCHW pixels into the slot that would have held the permuted RGB
@@ -40,6 +38,30 @@ pub(super) fn planar_rgb(plan: &mut Plan, ops: &mut Vec<Launch>) {
         conv.params[3] = 1;
         ops.remove(0);
     }
+}
+
+// The column mean uses the same warp sum and rounded FP32 division.
+// Only consume a private sum divided by its exact constant width.
+pub(super) fn column_means(plan: &Plan, uses: &[usize], ops: &mut Vec<Launch>) {
+    ops.dedup_by(|divide, sum| {
+        if sum.entry == "reduce_columns"
+            && divide.entry == "binary_rows"
+            && let &[len, width, _, 0] = sum.params.as_slice()
+            && let &[x, tmp] = sum.buffers.as_slice()
+            && let &[src, divisor, dst] = divide.buffers.as_slice()
+            && src == tmp
+            && dst != x
+            && divide.params == [len, DIV, len, 1]
+            && plan.slots[divisor].initial.as_deref() == Some(&[width as f32][..])
+            && uses[tmp] == 1
+        {
+            sum.params[3] = 1;
+            sum.buffers[1] = dst;
+            true
+        } else {
+            false
+        }
+    });
 }
 
 // Run while each original step still corresponds to exactly one launch.
@@ -212,7 +234,10 @@ fn chain(a: &Launch, rest: &[Launch], counts: &[usize]) -> Option<(Launch, usize
     if a.entry == "matmul_pipeline" && b.entry == "elementwise_chain" {
         return projection(a, b).map(|op| (op, 1));
     }
-    if a.entry == "matmul_pipeline" && b.entry == "binary_rows" && counts[1] == 1 {
+    if matches!(a.entry, "matmul_pipeline" | "linear" | "matmul_small")
+        && b.entry == "binary_rows"
+        && counts[1] == 1
+    {
         let (tail, consumed) = elementwise(b, &rest[1..], &counts[1..])?;
         return projection(a, &tail).map(|op| (op, 1 + consumed));
     }
@@ -255,8 +280,8 @@ fn elementwise(a: &Launch, rest: &[Launch], counts: &[usize]) -> Option<(Launch,
         residual = Some(skip);
         dst = out;
     }
-    // Slot reuse can make the final store alias an earlier source. Each
-    // lane can replace its own element, but never a broadcast operand.
+    // A lane can replace its own element, but never an operand broadcast
+    // to other lanes.
     if (dst == y && period != len) || (dst == z && width != len) {
         return None;
     }
@@ -272,7 +297,7 @@ fn elementwise(a: &Launch, rest: &[Launch], counts: &[usize]) -> Option<(Launch,
     Some((op, 1 + add as usize))
 }
 
-// A row bias and either GELU or per-channel scaling plus a residual can
+// A row bias and either activation or per-channel scaling plus a residual can
 // run on the product held in registers. Do not overwrite any input that
 // another tile could still be reading.
 fn projection(product: &Launch, tail: &Launch) -> Option<Launch> {
@@ -286,7 +311,34 @@ fn projection(product: &Launch, tail: &Launch) -> Option<Launch> {
         return None;
     };
     let len = m * n;
-    if src != tmp || k <= DOT_GROUP || [x, weights, bias].contains(&dst) {
+    if src != tmp || [x, weights, bias].contains(&dst) {
+        return None;
+    }
+    if matches!(product.entry, "linear" | "matmul_small") {
+        let &[size, ADD, width, post @ 3..=7, period, 0] = tail.params.as_slice() else {
+            return None;
+        };
+        if (size, width, period) != (len, n, len) {
+            return None;
+        }
+        // A convolution starts the linear reduction with its bias.
+        // MatMul adds it after completing the product on either kernel.
+        let activation = post - 3;
+        let kind = if product.entry == "linear" {
+            6 + activation
+        } else {
+            activation
+        };
+        return Some(Launch {
+            entry: product.entry,
+            blocks: product.blocks,
+            threads: product.threads,
+            buffers: vec![x, weights, bias, dst],
+            params: vec![m, k, n, kind],
+            layout: None,
+        });
+    }
+    if k <= DOT_GROUP {
         return None;
     }
     let (scale, skip, post) = if tail.params == [len, ADD, n, GELU, len, 0] {
@@ -334,8 +386,8 @@ fn gated_projection(scale: &Launch, product: &Launch, add: &Launch) -> Option<La
     let &[src, skip, dst] = add.buffers.as_slice() else {
         return None;
     };
-    // Both intermediate slots may have been recycled. The matrix reads
-    // overlap other blocks' stores, so the final output must be disjoint.
+    // Matrix reads overlap other blocks' stores. Require a disjoint output
+    // and a residual that survives removal of the two intermediates.
     if input != scaled
         || src != projected
         || [scaled, projected].contains(&skip)
@@ -475,9 +527,9 @@ mod tests {
                 plan.outputs.push(1);
                 plan.output_shapes.push(input.to_vec());
             }
-            let (exclusive, counts) = consumers(&plan);
+            let (uses, counts) = consumers(&plan);
             assert_eq!(
-                (exclusive, counts[0]),
+                (uses[plan.input] == 1, counts[0]),
                 (!keep_input, 1 + usize::from(keep_permuted))
             );
             let mut out = plan
