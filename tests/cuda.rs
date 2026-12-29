@@ -98,14 +98,21 @@ fn valid_plan_reports_unavailable_cuda() {
     let Err(error) = Cuda.compile(&plan) else {
         panic!("CUDA unexpectedly compiled with all devices hidden");
     };
-    // A runner can lack the driver entirely or have one with no visible GPU.
-    assert!(
-        matches!(
-            error.to_string().as_str(),
-            "CUDA driver not found" | "could not initialize CUDA device 0"
-        ),
-        "{error:#}"
-    );
+    // Also cover the public builder, which opens the driver on a worker.
+    let Err(session_error) = steelix::Session::builder()
+        .with_backend(Cuda)
+        .commit_from_file("tests/fixtures/linear.onnx")
+    else {
+        panic!("CUDA unexpectedly opened a session with all devices hidden");
+    };
+    for err in [error, session_error] {
+        let detail = format!("{err:#}");
+        assert!(
+            detail.contains("CUDA driver not found")
+                || detail.contains("could not initialize CUDA device 0"),
+            "{detail}"
+        );
+    }
 }
 
 #[test]

@@ -17,7 +17,7 @@ def fixture():
         hashes = {"steelix-timing": "1" * 64, "steelix-allocations": "2" * 64}
         if "msvc-asan" in model["binaries"]:
             hashes.update({"steelix-heap": "3" * 64, "msvc-asan": model["binaries"]["msvc-asan"]})
-        model["cuda"] = {"binaries": hashes}
+        model["cuda"] = {"binaries": hashes, "precision": report.PRECISION}
         for field in ("checks", "trials"):
             model["cuda"][field] = [
                 dict(deepcopy(t), device=device, backend="cuda")
@@ -31,6 +31,43 @@ def fixture():
 
 
 class CudaReport(unittest.TestCase):
+    def test_precision_must_match_the_cuda_runner_for_every_model(self):
+        data = fixture()
+        cuda = data["models"][-1]["cuda"]
+        cuda["precision"] = "FP16"
+        with self.assertRaisesRegex(ValueError, "precision"):
+            report.collect(data)
+        del cuda["precision"]
+        with self.assertRaisesRegex(ValueError, "precision"):
+            report.collect(data)
+
+    def test_raw_detector_errors_and_strict_threshold(self):
+        data = fixture()
+        detector = next(m for m in data["models"] if m["model"] == "yolo26n-seg")
+        checks = detector["cuda"]["checks"]
+        checks.reverse()
+        for check in checks:
+            detections, masks = check["outputs"]
+            detections.update(max_abs=check["batch"] / 1000, mean_abs=0.000002)
+            masks.update(max_abs=0.00003, mean_abs=0)
+        page = report.document(data, *report.collect(data))
+        self.assertIn("even below 0.001", page)
+        self.assertIn("0.0001 plus 0.01%", page)
+        rows = [s.split() for s in page.splitlines() if s.startswith(("Detections ", "Mask prototypes "))]
+        self.assertEqual([r[1] for r in rows[:3]], ["1", "4", "8"])
+        self.assertEqual([r[2] for r in rows[:3]], ["█", "█████", "██████████"])
+        self.assertEqual([r[3] for r in rows[:3]], ["0.001", "0.004", "0.008"])
+        self.assertTrue(all(r[-2:] == ["2e-06", "0"] for r in rows[:3]))
+        self.assertEqual([r[2] for r in rows[3:]], ["1", "4", "8"])
+        self.assertTrue(all(r[-3:] == ["3e-05", "0", "0"] for r in rows[3:]))
+        output = checks[0]["outputs"][0]
+        for fields in ({"max_abs": float("nan")}, {"mean_abs": -1}, {"mean_abs": 1}):
+            with patch.dict(output, fields), self.assertRaisesRegex(ValueError, "detector"):
+                report.cuda_metrics(detector)
+        output["outside_tolerance"] = 1
+        with self.assertRaisesRegex(ValueError, "output checks"):
+            report.cuda_metrics(detector)
+
     def test_ratio_labels_match_the_bar_scale(self):
         self.assertEqual(report.label("relative", .75), "0.75×")
         self.assertEqual(report.label("relative", .998), "0.9980×")

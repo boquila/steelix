@@ -615,7 +615,9 @@ def measure(model, args, binaries, windows=None, cuda=None):
     # CUDA is a separate Steelix build. Keep the paired graphics path
     # rotation and both ONNX Runtime executables identical to an ordinary run.
     if cuda:
-        data["cuda"] = dict(precision="FP32, including three-part inputs for exact BF16 weights on SM80+", checks=[], trials=[], binaries={
+        from cuda_report import PRECISION
+
+        data["cuda"] = dict(precision=PRECISION, checks=[], trials=[], binaries={
             f"{k}-{m}": file_digest(p) for (k, m), p in cuda.items()
         })
 

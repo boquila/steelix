@@ -3,10 +3,36 @@ name: CI
 on:
   pull_request:
     branches: [main]
-    paths: ['src/**', 'tests/**', 'tools/cuda/**', 'tools/benchmark/**', 'Cargo.toml', 'Cargo.lock', '.github/workflows/ci.yml']
+    paths:
+      - 'src/**'
+      - 'tests/**'
+      - 'examples/**'
+      - 'tools/cuda/**'
+      - 'tools/benchmark/**'
+      - 'tools/*.py'
+      - 'docs/performance-comparison.*'
+      - 'docs/cuda.*'
+      - 'docs/assets/cuda-*'
+      - 'docs/assets/performance-*'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.github/workflows/ci.yml'
   push:
     branches: [main]
-    paths: ['src/**', 'tests/**', 'tools/cuda/**', 'tools/benchmark/**', 'Cargo.toml', 'Cargo.lock', '.github/workflows/ci.yml']
+    paths:
+      - 'src/**'
+      - 'tests/**'
+      - 'examples/**'
+      - 'tools/cuda/**'
+      - 'tools/benchmark/**'
+      - 'tools/*.py'
+      - 'docs/performance-comparison.*'
+      - 'docs/cuda.*'
+      - 'docs/assets/cuda-*'
+      - 'docs/assets/performance-*'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.github/workflows/ci.yml'
   workflow_dispatch:
 
 permissions:
@@ -80,11 +106,15 @@ jobs:
           CUDA_VISIBLE_DEVICES: '-1'
         run: cargo test --locked --no-default-features --features cuda --test cuda -- --ignored --exact valid_plan_reports_unavailable_cuda
 
-      - name: Keep browser dependencies out of desktop builds
+      - name: Keep browser and CUDA dependencies out of default desktop builds
         if: ${{ !matrix.target }}
         shell: bash
         run: |
           cargo tree --locked -p steelix --edges normal,build --prefix none --format '{p} {f}' > desktop.txt
+          if grep -E '^cudarc ' desktop.txt; then
+            echo "CUDA must remain opt-in"
+            exit 1
+          fi
           if grep -E '^(wasm-bindgen|js-sys|web-sys|futures-channel) |^wgpu .*webgpu' desktop.txt; then
             echo "Unexpected browser dependency or WGPU feature"
             exit 1

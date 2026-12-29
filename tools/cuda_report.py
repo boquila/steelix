@@ -2,7 +2,7 @@
 
 import re
 from collections import Counter
-from math import prod
+from math import isfinite, prod
 
 import latency_plot
 import performance_gate as gate
@@ -11,6 +11,7 @@ from study import GEMMA, hardware_name
 
 BATCHES = (1, 4, 8)
 RATE = "samples_per_second"
+PRECISION = "FP32, including three-part inputs for exact BF16 weights on SM80+"
 
 
 def validate_counters(trial):
@@ -38,6 +39,8 @@ def validate_counters(trial):
 def cuda_metrics(model):
     """Validate the extra path independently of the two ONNX Runtime providers."""
     cuda = model["cuda"]
+    if cuda.get("precision") != PRECISION:
+        raise ValueError("Missing or changed CUDA precision")
     hashes = cuda["binaries"]
     heap = "msvc-asan" in hashes
     builds = ["steelix-timing", "steelix-allocations"]
@@ -58,6 +61,13 @@ def cuda_metrics(model):
             or any(not gate.valid_outputs(model["model"], c["batch"], c.get("outputs"))
                    for c in cuda["checks"])):
         raise ValueError("Missing or failed CUDA output checks")
+    if model["model"] == "yolo26n-seg":
+        for check in cuda["checks"]:
+            for output in check["outputs"]:
+                mean, peak = output.get("mean_abs"), output.get("max_abs")
+                if (any(type(x) not in (int, float) or not isfinite(x) for x in (mean, peak))
+                        or not 0 <= mean <= peak):
+                    raise ValueError("Invalid CUDA detector differences")
 
     methodology = model["methodology"]
     passes = [("timing", i + 1, methodology["runs"]) for i in range(methodology["repeats"])]
@@ -210,6 +220,24 @@ def chart(path, title, caption, keys, rows, columns, *, ratios=False):
     plt.close(fig)
 
 
+def detector_errors(data):
+    """Plot each raw detector output separately so mask errors stay legible."""
+    detector = next(m for m in data["models"] if m["model"] == "yolo26n-seg")
+    checks = {c["batch"]: c["outputs"] for c in detector["cuda"]["checks"]}
+    lines = ["Output           Batch  Largest difference       Mean difference          Over limit"]
+    for i, name in enumerate(("Detections", "Mask prototypes")):
+        outputs = [checks[b][i] for b in BATCHES]
+        limits = {k: max(o[k] for o in outputs) for k in ("max_abs", "mean_abs")}
+        for batch, output in zip(BATCHES, outputs, strict=True):
+            bars = []
+            for key, limit in limits.items():
+                value = output[key]
+                bar = "█" * round(10 * value / limit) if limit else ""
+                bars.append(f"{bar:<10} {value:>11.6g}")
+            lines.append(f"{name:<16} {batch:>5}  {bars[0]}   {bars[1]}   {output['outside_tolerance']:>10,}")
+    return "\n".join(lines)
+
+
 def document(data, keys, rows):
     def counts(i):
         pairs = [(c[0][RATE], c[i][RATE]) for _, _, c in rows if RATE in c[i]]
@@ -256,6 +284,15 @@ A dash marks an unavailable result. The remaining plots compare Steelix backends
 ![Peak RAM, sampled video memory and allocations per call](assets/cuda-resources.png)
 
 On Windows, the benchmark samples video memory every 5 ms and can miss short peaks.
+
+### Raw YOLO26n-seg differences
+
+Steelix CUDA vs ONNX Runtime CPU. Lower absolute differences are better. Each output and column has its own scale.
+The check includes every score, even below 0.001. The limit for each value is 0.0001 plus 0.01% of the absolute CPU value.
+
+```text
+{detector_errors(data)}
+```
 
 <details>
 <summary>How to read the measurements</summary>

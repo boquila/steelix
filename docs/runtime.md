@@ -30,7 +30,7 @@ fn main() -> steelix::Result<()> {
 }
 ```
 
-Reuse a session for a fixed input shape. Steelix keeps weights and working buffers on the GPU and replays the operation sequence as a CUDA graph. A missing driver, unsupported operation or data-dependent shape returns an error at load time. CPU and WGPU can still be selected explicitly.
+Reuse a session for a fixed input shape. Steelix keeps weights and working buffers on the GPU and replays the operation sequence as a CUDA graph. Steelix reports missing drivers and unsupported operations when compiling a plan. An error in a conditional branch can surface when that branch is selected. CUDA currently excludes data-dependent shapes, cached causal attention and quantized matrix products. You can select CPU or WGPU explicitly.
 
 On GPUs with compute capability 8.0 or later, eligible matrix products use Tensor Cores, dedicated hardware for multiplying matrices. Steelix packs a constant matrix only when each weight fits exactly in the 16-bit BF16 format. It splits each 32-bit input into three parts and accumulates their products in 32-bit floats. Rounding and the treatment of very small values can differ from CPU and WGPU.
 
@@ -253,7 +253,8 @@ python tools/compare.py yolo11n-seg.onnx --image photo.jpg
 | --- | --- |
 | WGPU tests | `cargo test --release -- --include-ignored` |
 | CPU comparison | `--backend cpu` |
+| CUDA comparison | Build with `cargo build --release --example bench --features cuda` and add `--backend cuda` to `tools/compare.py`. |
 | Seeded pixels | Omit `--image` |
 | [Quick check](../tools/ultralytics/README.md#try-one-change) | `python tools/quick.py yolo11n-seg --study hub` checks both backends against ONNX Runtime CPU. |
-| One build | Add `--batches 1 4 8`, optionally `--backend cpu` or `--backend wgpu`. |
+| One build | Add `--batches 1 4 8`, optionally `--backend cpu`, `--backend wgpu` or `--backend cuda`. |
 | README plot | [Prepare models](performance-comparison.md#reproduce). Run the [Windows comparison](../tools/ultralytics/README.md#match-the-graphics-api) with `--windows-control`. |
