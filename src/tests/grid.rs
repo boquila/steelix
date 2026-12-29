@@ -1,13 +1,5 @@
 use super::*;
 
-fn attribute(name: &str, value: &[u8]) -> Attr {
-    Attr {
-        name: name.into(),
-        s: value.into(),
-        ..Default::default()
-    }
-}
-
 fn run(backend: impl Backend + 'static) {
     // The centers of the two corner pixels are at (-1,-1) and (1,1)
     // only when aligned. Otherwise each corner contributes one quarter.

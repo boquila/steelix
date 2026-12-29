@@ -57,7 +57,7 @@ fn attributes(step: &Step) -> Result<[u32; 19]> {
         return Ok(a);
     }
     if op == "Resize" {
-        a[0] = node.resize_mode()? as u32;
+        a[0] = node.resize_mode(false)? as u32;
         return Ok(a);
     }
     ensure!(

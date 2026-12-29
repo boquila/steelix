@@ -245,23 +245,29 @@ pub(crate) enum ResizeMode {
 }
 
 impl Node {
-    pub(crate) fn resize_mode(&self) -> Result<ResizeMode> {
+    pub(crate) fn resize_mode(&self, integer_scales: bool) -> Result<ResizeMode> {
         ensure!(
             self.attr("axes").is_none()
                 && self.int("antialias", 0) == 0
                 && self.string("keep_aspect_ratio_policy", b"stretch") == b"stretch",
             "unsupported Resize attributes"
         );
+        let mode = self.string("mode", b"nearest");
         let transform = self.string("coordinate_transformation_mode", b"half_pixel");
-        Ok(match (self.string("mode", b"nearest"), transform) {
-            (b"nearest", b"asymmetric")
-                if self.string("nearest_mode", b"round_prefer_floor") == b"floor" =>
-            {
-                ResizeMode::Nearest
-            }
-            (b"linear", b"half_pixel") => ResizeMode::HalfPixel,
-            (b"linear", b"pytorch_half_pixel") => ResizeMode::TorchHalfPixel,
-            (b"linear", b"align_corners") => ResizeMode::AlignCorners,
+        let rounding = self.string("nearest_mode", b"round_prefer_floor");
+        Ok(match (mode, transform, rounding) {
+            (b"nearest", b"asymmetric", b"floor") => ResizeMode::Nearest,
+            // For integer k >= 1, floor((i + 0.5) / k) == i / k. Rounding
+            // (i + 0.5) / k - 0.5 gives the same index with no ties.
+            (b"nearest", b"tf_half_pixel_for_nn", b"floor")
+            | (
+                b"nearest",
+                b"half_pixel" | b"pytorch_half_pixel",
+                b"round_prefer_floor" | b"round_prefer_ceil",
+            ) if integer_scales => ResizeMode::Nearest,
+            (b"linear", b"half_pixel", _) => ResizeMode::HalfPixel,
+            (b"linear", b"pytorch_half_pixel", _) => ResizeMode::TorchHalfPixel,
+            (b"linear", b"align_corners", _) => ResizeMode::AlignCorners,
             _ => bail!("unsupported Resize mode or coordinate transform"),
         })
     }
@@ -1024,12 +1030,6 @@ impl Builder {
                 }
                 let x = self.nhwc(x)?;
                 let mut input = channels_last(&x.shape)?;
-                let transform = n.resize_mode()?;
-                let linear = transform != ResizeMode::Nearest;
-                ensure!(
-                    !linear || !self.integral.contains(n.arg(0)?),
-                    "linear Resize requires a floating-point input"
-                );
                 let [b, h, w, c] = input;
                 let [oh, ow] = if let Some(key) = n.input.get(3).filter(|k| !k.is_empty()) {
                     let dst = dims(self.integers(key)?)?;
@@ -1067,6 +1067,14 @@ impl Builder {
                     };
                     [extent(h, s[2])?, extent(w, s[3])?]
                 };
+                ensure!(h > 0 && w > 0 && oh > 0 && ow > 0, "empty resize axis");
+                let integer_scales = oh.is_multiple_of(h) && ow.is_multiple_of(w);
+                let transform = n.resize_mode(integer_scales)?;
+                let linear = transform != ResizeMode::Nearest;
+                ensure!(
+                    !linear || !self.integral.contains(n.arg(0)?),
+                    "linear Resize requires a floating-point input"
+                );
                 // PyTorch uses coordinate zero, instead of the center, on
                 // singleton output axes. Retain the first row or column there.
                 let mut src = x.id;
@@ -1125,10 +1133,7 @@ impl Builder {
                     }
                 } else {
                     ensure!(
-                        oh.is_multiple_of(h)
-                            && ow.is_multiple_of(w)
-                            && oh / h <= 65_536
-                            && ow / w <= 65_536,
+                        integer_scales && oh / h <= 65_536 && ow / w <= 65_536,
                         "expected integer scales"
                     );
                     Op::Resize {

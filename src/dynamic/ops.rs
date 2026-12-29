@@ -405,7 +405,7 @@ fn mapped(n: &Node, x: &[&Value], scratch: &mut Scratch) -> Result<Value> {
 fn resize(node: &Node, x: &[&Value], scratch: &mut Scratch) -> Result<Value> {
     use crate::import::ResizeMode;
     use rayon::prelude::*;
-    let mode = node.resize_mode()?;
+    let mode = node.resize_mode(false)?;
     let src = x[0].floats()?;
     let mut shape = x[0].shape.clone();
     let (&width, prefix) = shape.split_last().context("missing resize axis")?;

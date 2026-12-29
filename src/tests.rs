@@ -12,6 +12,14 @@ mod typed;
 mod unpack;
 mod vision;
 
+fn attribute(name: &str, value: &[u8]) -> Attr {
+    Attr {
+        name: name.into(),
+        s: value.into(),
+        ..Default::default()
+    }
+}
+
 fn node(op: &str, inputs: &[&str], outputs: &[&str]) -> Node {
     Node {
         op: op.into(),
