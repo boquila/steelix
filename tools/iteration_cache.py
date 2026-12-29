@@ -21,6 +21,8 @@ import study
 
 ROOT = study.DATA / "iterations"
 PUBLISHED = study.ROOT / "docs/performance-comparison.json"
+HOST_FIELDS = ("cpu", "platform", "reference", "threads", "logical_cpus", "rayon_num_threads",
+               "rayon_rs_num_cpus", "affinity_disabled", "display_drivers")
 ENVIRONMENT = {
     "cpu": (),
     "cuda": ("CUDA_VISIBLE_DEVICES", "CUDA_DEVICE_ORDER", "CUDA_LAUNCH_BLOCKING", "NVIDIA_TF32_OVERRIDE"),
@@ -57,6 +59,48 @@ def write(path, data):
         Path(tmp.name).replace(path)
     finally:
         Path(tmp.name).unlink(missing_ok=True)
+
+
+class ControlProgress:
+    """Keep accepted ONNX Runtime passes while a new model is being measured."""
+
+    def __init__(self, path, model):
+        self.path = path
+        self.model = model
+        self.original = None
+        # A probe has only a timing executable. A subsequent full run may add
+        # the allocation and heap executables, but must keep the original ones.
+        builds = {k: v for k, v in model["binaries"].items() if k.startswith("ort-") or k == "msvc-asan"}
+        host = {k: v for k, v in model["host"].items() if k != "rust"}
+        fields = ("model", "inputs", "graph_validation", "reference", "methodology", "onnx", "numpy", "pillow")
+        identity = key([host, model.get("windows_webgpu", {}).get("libraries"), *[model[k] for k in fields]])
+        previous = read(path)
+        if previous is None:
+            self.state = dict(identity=identity, binaries=builds, revision=model["revision"],
+                              created_utc=model["created_utc"])
+            return
+        if (previous["identity"] != identity or any(previous["binaries"][k] != builds[k]
+                                                    for k in previous["binaries"].keys() & builds.keys())):
+            raise ValueError(f"{path} belongs to different inputs, hardware or ONNX Runtime binaries")
+        self.state = previous
+        previous["binaries"].update(builds)
+        for field in ("ort_build", "ort_cpu_no_opt", "windows_webgpu", "checks", "trials"):
+            if field in previous:
+                model[field] = previous[field]
+        if "ort_gpu" in previous:
+            model["host"]["ort_gpu"] = previous["ort_gpu"]
+        self.original = {k: previous[k] for k in ("revision", "created_utc")}
+
+    def save(self):
+        data = self.model
+        for field in ("ort_build", "ort_cpu_no_opt", "windows_webgpu"):
+            if field in data:
+                self.state[field] = data[field]
+        if "ort_gpu" in data["host"]:
+            self.state["ort_gpu"] = data["host"]["ort_gpu"]
+        for field in ("checks", "trials"):
+            self.state[field] = [row for row in data[field] if row["runtime"] == "ort"]
+        write(self.path, self.state)
 
 
 def _validate_rows(config, rows, *, partial=False):
@@ -154,18 +198,134 @@ def cached(folder, config):
     return result
 
 
+def _same_host(saved, host, dawn_vulkan, *, frozen, cuda=False):
+    (gpu, driver), = host["display_drivers"]
+    overrides = ENVIRONMENT["wgpu"] + (ENVIRONMENT["cuda"] if cuda else ())
+    if (not all((gpu, driver, host["cpu"], host["logical_cpus"], host["platform"]))
+            or gpu != saved["ort_gpu"] or gpu != hardware_name(saved["steelix_gpu"])
+            or any(host[k] != saved[k] for k in HOST_FIELDS)
+            or any(k in os.environ or k in host.get("environment", {}) for k in overrides)):
+        return False
+    if dawn_vulkan:
+        return (saved.get("ort_webgpu") == "Vulkan" and saved["wgpu_backend"] == "vulkan"
+                and saved["libraries"]["webgpu_dawn.dll"] == study.digest(dawn_vulkan))
+    if frozen:
+        return not host["wgpu_backend"] or host["wgpu_backend"] == saved["wgpu_backend"]
+    return not saved.get("ort_webgpu") and saved["wgpu_backend"] == host["wgpu_backend"]
+
+
+def validate_control(saved, *, model, sources, host, dawn_vulkan, windows, other_study=False):
+    """Verify recorded ONNX Runtime measurements independently of the new Steelix build."""
+    import performance_gate as gate
+    import performance_report as report
+
+    try:
+        inputs = {str(batch): case for batch, case in sources.items()}
+        if (saved["model"] != model or len(inputs) != len(sources) or inputs != saved["inputs"]
+                or not _same_host(saved["host"], host, dawn_vulkan, frozen=True)):
+            raise ValueError(f"{model} control inputs, hardware or provider changed")
+        if windows and "windows_webgpu" not in saved:
+            raise ValueError(f"{model} is missing the Windows control")
+        if not windows:
+            saved = {k: v for k, v in saved.items() if k != "windows_webgpu"}
+        build = saved["ort_build"]
+        if (not build.startswith("ORT Build Info: ") or "git-commit-id=" not in build
+                or "build type=Release" not in build
+                or saved["binaries"]["ort-timing"] == saved["binaries"]["ort-allocations"]):
+            raise ValueError(f"{model} has an invalid ONNX Runtime build")
+        if other_study:
+            import other
+
+            other.validate(saved, saved, pinned=True)
+        else:
+            gate.validate_build(saved, saved)
+            validate_protocol(saved)
+            validate_inputs(model, inputs)
+            if not gate.valid_checks(saved):
+                raise ValueError(f"{model} has incomplete or failed control checks")
+        report.summarize(saved, [report.trial_row(t) for t in saved["trials"]])
+        for series in (saved, saved.get("windows_webgpu", {})):
+            for row in series.get("checks", []) + series.get("trials", []):
+                if row["runtime"] != "ort":
+                    continue
+                if "error" in row or not other_study and row["execution_batch"] != row["batch"]:
+                    raise ValueError(f"{model} has an unsuccessful control or changed execution batch")
+                if row["backend"] == "wgpu":
+                    if row.get("cpu_fallback_allowed") is not True:
+                        raise ValueError(f"{model} expected WebGPU defaults")
+                    if "outputs" in row:
+                        gate.webgpu_trace.validate(row, (model, row["batch"]))
+                if "mode" in row:
+                    validate_counters(row)
+                    if ((row["memory"] is not None) != (row["mode"] == "memory")
+                            or (row["allocation_counters"] is not None) != (row["mode"] == "allocations")):
+                        raise ValueError(f"{model} has inconsistent control counters")
+    except (AttributeError, IndexError, KeyError, OSError, OverflowError, TypeError) as error:
+        raise ValueError(f"Invalid ONNX Runtime control for {model}") from error
+
+
+def matches_comparison(data, *, binaries, windows, cuda, host, dawn_vulkan):
+    """Match one complete paired suite before copying the release runners for Vulkan."""
+    def hashes(runners):
+        return {f"{rt}-{mode}": study.digest(path) for (rt, mode), path in runners.items()}
+
+    try:
+        models = data["models"]
+        if tuple(m["model"] for m in models) != suite.MODELS:
+            return False
+        first = models[0]
+        saved = first["host"]
+        frozen = not any(rt == "ort" for rt, _ in binaries)
+        if not _same_host(saved, host, dawn_vulkan, frozen=frozen, cuda=cuda is not None):
+            return False
+
+        # A shared release directory can also contain unrelated CUDA provider libraries.
+        dll = "webgpu_dawn.dll"
+        release = host["libraries"]
+        primary = dict(release)
+        if (dawn_vulkan or host["platform"].startswith("Windows")) and not saved["libraries"].get(dll):
+            return False
+        if dawn_vulkan:
+            primary[dll] = saved["libraries"][dll]
+        if not frozen and not saved["libraries"].items() <= primary.items():
+            return False
+        main = hashes(binaries)
+        if windows is not None:
+            stock = first["windows_webgpu"]["libraries"]
+            if (not frozen and (not dawn_vulkan or stock[dll] == primary[dll] or not stock.items() <= release.items())
+                    or (windows != binaries and hashes(windows) != main)):
+                return False
+        extra = hashes(cuda) if cuda is not None else None
+        if frozen:
+            main.update({k: v for k, v in first["binaries"].items() if k.startswith("ort-")})
+        for model in models:
+            if (model["binaries"] != main or model["host"] != saved
+                    or model["revision"] != first["revision"] or model["ort_build"] != first["ort_build"]
+                    or ("windows_webgpu" in model) != (windows is not None)
+                    or ("cuda" in model) != (cuda is not None)):
+                return False
+            if windows is not None and model["windows_webgpu"]["libraries"] != stock:
+                return False
+            if extra is not None and (model["cuda"]["binaries"] != extra or model["cuda"]["precision"] != PRECISION):
+                return False
+        return True
+    except (AttributeError, IndexError, KeyError, OSError, TypeError, ValueError):
+        return False
+
+
 def lookup(models, name, backend, batch, host, case, binary_sha256, mode):
     """Return one verified pass from the release study, or a cache miss."""
+    from performance_report import provenance
+
     try:
         model, = [m for m in models if m["model"] == name]
         series = model["cuda"] if backend == "cuda" else model
+        revision = provenance(model, "cuda" if backend == "cuda" else "steelix")["revision"]
         build = "steelix-allocations" if mode == "allocations" else "steelix-timing"
         saved = model["host"]
-        keys = ("cpu", "platform", "reference", "threads", "logical_cpus", "rayon_num_threads",
-                "rayon_rs_num_cpus", "affinity_disabled", "display_drivers")
         if (series["binaries"][build] != binary_sha256 or not re.fullmatch("[0-9a-f]{64}", binary_sha256)
-                or not re.fullmatch("[0-9a-f]{40}", model["revision"]) or model["inputs"][str(batch)] != case
-                or any(host[k] != saved[k] for k in keys)):
+                or not re.fullmatch("[0-9a-f]{40}", revision) or model["inputs"][str(batch)] != case
+                or any(host[k] != saved[k] for k in HOST_FIELDS)):
             return None
         validate_protocol(model)
         validate_inputs(name, {str(batch): case}, batches=(batch,))
@@ -203,7 +363,7 @@ def lookup(models, name, backend, batch, host, case, binary_sha256, mode):
                     or (r["allocation_counters"] is not None) != (mode == "allocations")):
                 return None
             validate_counters(r)
-        return model["revision"], dict(check, device=device), rows
+        return revision, dict(check, device=device), rows
     except (AttributeError, KeyError, TypeError, ValueError, OverflowError):
         return None
 

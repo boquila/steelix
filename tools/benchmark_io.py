@@ -3,6 +3,8 @@
 import csv
 import json
 import os
+from pathlib import Path
+from tempfile import NamedTemporaryFile
 
 
 def runner_env():
@@ -66,3 +68,16 @@ def write_csv(out, rows):
     writer = csv.DictWriter(out, fieldnames=columns, lineterminator="\n")
     writer.writeheader()
     writer.writerows(rows)
+
+
+def save_csv(path, rows):
+    """Keep the previous summary if writing its replacement fails."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = NamedTemporaryFile("w", dir=path.parent, encoding="utf-8", newline="", delete=False)
+    try:
+        with tmp:
+            write_csv(tmp, rows)
+        Path(tmp.name).replace(path)
+    finally:
+        Path(tmp.name).unlink(missing_ok=True)
+    return path

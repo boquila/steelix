@@ -1,7 +1,9 @@
 """Check published artifacts against the raw trials with `python -m unittest discover tools`."""
 
 import csv
+import gzip
 import json
+import os
 import re
 import tempfile
 import unittest
@@ -47,6 +49,171 @@ def overview_rates(model, backend, batch):
         ]
         if values:
             yield runtime, values
+
+
+class RecordedComparisonTests(unittest.TestCase):
+    def setUp(self):
+        import benchmark_performance as bench
+
+        self.main = bench.main
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(patch.object(bench, "BUILD_CACHE", self.root / "missing-target"))
+        self.enterContext(patch.object(bench, "CACHE", self.root / "missing-data"))
+        self.enterContext(patch.object(bench, "RAW", bench.CACHE / "measurements.json"))
+        self.enterContext(patch("benchmark_ort_cuda.DEFAULT", bench.CACHE / "with-ort-cuda.json"))
+        self.enterContext(patch.dict(os.environ, clear=True))
+        self.enterContext(patch("sys.stdout"))
+        self.publish = self.enterContext(patch("performance_report.publish"))
+        for target in ("benchmark_performance.collect_measurements", "benchmark_performance.build",
+                       "benchmark_performance.stage", "benchmark_performance.host_identity",
+                       "benchmark_performance.measure", "benchmark_performance.launch",
+                       "benchmark_ort_cuda.device_zero", "benchmark_ort_cuda.measure",
+                       "other.prepare", "study.stage", "urllib.request.urlopen", "subprocess.run"):
+            self.enterContext(patch(target, side_effect=AssertionError(f"Unexpected {target}")))
+
+    def test_published_comparisons_and_explicit_render_are_offline(self):
+        original = {name: (DOCS / name).read_bytes() for name in
+                    (f"{STEM}.json", f"{STEM}.csv", "other.json.gz", "other.csv")}
+        suite = json.loads(original[f"{STEM}.json"])
+        other = json.loads(gzip.decompress(original["other.json.gz"]))
+        explicit = self.root / "comparison.json"
+        supplied = json.loads(original[f"{STEM}.json"])
+        for model in supplied["models"]:
+            model["revision"] = "a" * 40
+        explicit.write_bytes(json.dumps(supplied).encode())
+        for args, expected in (([], suite), (["--cuda", "--windows-control"], suite),
+                               (["--study", "other"], other), (["--render", str(explicit)], supplied)):
+            with self.subTest(args=args):
+                self.publish.reset_mock()
+                self.assertEqual(self.main(args), 0)
+                self.publish.assert_called_once_with(expected, DOCS, other=expected is other, pinned=True)
+                self.assertEqual(dict(os.environ), {})
+                if expected is suite:
+                    for model in self.publish.call_args.args[0]["models"]:
+                        for batch in (1, 4, 8):
+                            runs = [len(v) for device in ("cpu", "wgpu")
+                                    for _, v in overview_rates(model, device, batch)]
+                            self.assertEqual(runs, [3] * 7)
+        for name, contents in original.items():
+            self.assertEqual((DOCS / name).read_bytes(), contents)
+
+    def test_conflicting_controls_render_locally_without_overwriting_the_publication(self):
+        source = DOCS / f"{STEM}.json"
+        original = source.read_bytes()
+        data = json.loads(original)
+        model = data["models"][0]
+        explicit = self.root / "different.json"
+        for backend, group in (("cpu", model), ("wgpu", model), ("d3d12", model["windows_webgpu"]),
+                               ("cuda", model["ort_cuda"])):
+            trial = next(t for t in group["trials"] if t["runtime"] == "ort" and t["mode"] == "timing"
+                         and (backend == "d3d12" or t["backend"] == backend))
+            with self.subTest(backend=backend), patch.dict(trial, elapsed_ns=trial["elapsed_ns"] + 1):
+                explicit.write_bytes(json.dumps(data).encode())
+                self.publish.reset_mock()
+                self.assertEqual(self.main(["--render", str(explicit)]), 0)
+                self.publish.assert_called_once_with(data, self.root / "missing-data/report", other=False, pinned=False)
+        self.assertEqual(source.read_bytes(), original)
+
+    def test_steelix_rebuild_preserves_ort_sources_and_protects_their_metadata(self):
+        from benchmark_performance import preserves_ort_controls
+
+        old = json.loads((DOCS / f"{STEM}.json").read_bytes())["models"][0]
+        fresh = deepcopy(old)
+        fresh["ort_control"] = {key: old[key] for key in ("revision", "created_utc")}
+        fresh.update(revision="a" * 40, created_utc="2027-01-02T00:00:00+00:00")
+        fresh["host"]["rust"] = "new compiler"
+        fresh["binaries"]["steelix-timing"] = "b" * 64
+        fresh["cuda"]["binaries"]["steelix-timing"] = "c" * 64
+        self.assertTrue(preserves_ort_controls(old, fresh))
+        check = next(c for c in fresh["checks"] if c["runtime"] == "ort")
+        for target, key, value in (
+            (check, "outputs", []), (fresh["host"], "display_drivers", []),
+            (fresh["inputs"]["1"], "input_sha256", "d" * 64),
+            (fresh["binaries"], "ort-timing", "e" * 64), (fresh["ort_cuda"], "binary_sha256", "f" * 64),
+            (fresh["ort_control"], "revision", fresh["revision"]),
+            (fresh["ort_control"], "created_utc", fresh["created_utc"]),
+        ):
+            with self.subTest(key=key), patch.dict(target, {key: value}):
+                self.assertFalse(preserves_ort_controls(old, fresh))
+
+    def test_render_and_live_operations_are_mutually_exclusive(self):
+        for flags in (["--measure", "--render", "study.json"], ["--render", "study.json", "--probe"],
+                      ["--probe", "--measure"]):
+            with self.subTest(flags=flags), patch("sys.stderr"), self.assertRaises(SystemExit) as error:
+                self.main(flags)
+            self.assertEqual(error.exception.code, 2)
+        self.publish.assert_not_called()
+
+
+class ProvenanceTests(unittest.TestCase):
+    def setUp(self):
+        self.data = json.loads((DOCS / f"{STEM}.json").read_bytes())
+        self.out = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        for target in ("performance_report.plots", "performance_report.overview", "performance_gate.chart",
+                       "performance_gate.validate_build",
+                       "batch_scaling.suite_chart", "latency_plot.paired", "cuda_report.chart", "sys.stdout"):
+            self.enterContext(patch(target))
+
+    def test_paired_study_keeps_the_published_reports_and_csv(self):
+        publish(self.data, self.out, pinned=True)
+        for filename in (f"{STEM}.csv", f"{STEM}.md", "cuda.md"):
+            self.assertEqual((self.out / filename).read_bytes(), (DOCS / filename).read_bytes().replace(b"\r\n", b"\n"))
+
+    def test_separate_series_keep_their_sources_in_both_csv_files_and_reports(self):
+        from performance_report import compare_models
+
+        ort = dict(revision="a" * 40, created_utc="2026-12-01T04:05:06+00:00")
+        steelix = dict(revision="b" * 40, created_utc="2026-12-02T04:05:06+00:00")
+        cuda = dict(revision="c" * 40, created_utc="2026-12-03T04:05:06+00:00")
+        models = {m["model"]: m for m in self.data["models"]}
+        for model in models.values():
+            model.update(ort_control=ort, steelix_control=steelix)
+            model["cuda"].update(cuda)
+        publish(self.data, self.out, pinned=True)
+        summary = self.out / "comparison.csv"
+        compare_models(self.data, models, (1, 4, 8), summary)
+
+        for path in (summary, self.out / f"{STEM}.csv"):
+            with path.open(encoding="utf-8", newline="") as stream:
+                rows = list(csv.DictReader(stream))
+            seen = set()
+            for row in rows:
+                is_ort = row.get("runtime") == "ort" or row["backend"].startswith("ONNX Runtime")
+                if row["backend"].endswith("CUDA"):
+                    source = models[row["model"]]["ort_cuda"] if is_ort else cuda
+                else:
+                    source = ort if is_ort else steelix
+                for field in ("revision", "created_utc"):
+                    self.assertEqual(row[field], source[field], (path, row["model"], row["backend"]))
+                seen.add((row.get("runtime"), row["backend"], row.get("webgpu_api")))
+            self.assertEqual(len(seen), 7)
+        for path in (self.out / f"{STEM}.md", self.out / "cuda.md"):
+            report = path.read_text(encoding="utf-8")
+            for source in (ort, steelix, cuda):
+                self.assertIn(source["revision"], report)
+                self.assertIn(source["created_utc"][:10], report)
+            self.assertIn("reused from separate runs", report)
+            self.assertNotIn("rotating", report)
+            self.assertNotIn("six other series are unchanged", report)
+
+    def test_other_groups_shared_controls_once_and_preserves_partial_model_scope(self):
+        import other
+
+        data = json.loads(gzip.decompress((DOCS / "other.json.gz").read_bytes()))
+        publish(data, self.out, other=True, pinned=True)
+        for filename in ("other.csv", "other.md"):
+            self.assertEqual((self.out / filename).read_bytes(), (DOCS / filename).read_bytes().replace(b"\r\n", b"\n"))
+        origin = dict(revision="d" * 40, created_utc="2026-12-07T04:05:06+00:00")
+        for model in data["models"]:
+            model["ort_control"] = origin
+        first = data["models"][0]
+        first["steelix_control"] = dict(origin, created_utc="2026-12-07T05:30:00+00:00")
+        publish(data, self.out, other=True, pinned=True)
+        report = (self.out / "other.md").read_text(encoding="utf-8")
+        self.assertEqual(report.count(origin["revision"]), 1)
+        self.assertIn("2026-12-07", report)
+        self.assertIn("ONNX Runtime CPU and WebGPU", report)
+        self.assertIn(f"Steelix CPU and WGPU ({other.MODELS[first['model']]['label']})", report)
 
 
 class ReportTests(unittest.TestCase):
@@ -1453,13 +1620,18 @@ class ReportTests(unittest.TestCase):
         del end["NumArenaShrinkages"]
         self.assertNotIn(key, trial_row(trial))
 
-    def check_csv(self, path, trials):
+    def check_csv(self, path, trials, data):
+        from performance_report import measurement_sources
+
+        models = {m["model"]: m for m in data["models"]}
+        separate = any(measurement_sources(model) for model in models.values())
         observed = {}
         with path.open(encoding="utf-8") as file:
             for row, trial in zip(csv.DictReader(file), trials, strict=True):
+                expected = trial_row(trial, model=models[trial["model"]] if separate else None)
                 self.assertEqual(
                     {k: v for k, v in row.items() if v},
-                    {k: str(v) for k, v in trial_row(trial).items() if v is not None},
+                    {k: str(v) for k, v in expected.items() if v is not None},
                 )
                 if row["runtime"] == "steelix" and row["measurement"] == "allocations":
                     for metric in ("rust_allocations_per_call", "rust_reallocations_per_call"):
@@ -1509,7 +1681,6 @@ class ReportTests(unittest.TestCase):
             )
 
     def test_published_other_report(self):
-        import gzip
         import other
         from performance_report import collect
 
@@ -1520,7 +1691,7 @@ class ReportTests(unittest.TestCase):
         self.check_plots(report, DOCS, "other")
         self.check_csv(DOCS / "other.csv", (t for data, _ in results
                                            for group in (data, data.get("windows_webgpu", {}))
-                                           for t in group.get("trials", [])))
+                                           for t in group.get("trials", [])), raw)
 
     def test_regeneration(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1533,7 +1704,7 @@ class ReportTests(unittest.TestCase):
                     (out / file).read_text(encoding="utf-8"),
                 )
             self.assertEqual(json.loads((out / f"{STEM}.json").read_bytes()), self.raw)
-            self.check_csv(out / f"{STEM}.csv", self.trials)
+            self.check_csv(out / f"{STEM}.csv", self.trials, self.raw)
             if "cuda" in self.raw["models"][0]:
                 self.assertEqual((DOCS / "cuda.md").read_bytes().replace(b"\r\n", b"\n"),
                                  (out / "cuda.md").read_bytes())

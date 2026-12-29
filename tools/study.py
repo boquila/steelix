@@ -11,6 +11,8 @@ import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+# The WebGPU and CUDA packages both install a binary named ort-bench.
+WEBGPU_BUILD_CACHE = ROOT / "target/benchmark-webgpu"
 # Cargo can remove its entire target directory at any time.
 DATA = ROOT / ".steelix-local/data"
 DIRECTORY = DATA / "study"

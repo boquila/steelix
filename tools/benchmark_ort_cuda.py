@@ -285,51 +285,144 @@ def compatible_study(left, right):
     return full
 
 
+def _control_key(model):
+    """Only inputs to the separate ONNX Runtime CUDA measurement."""
+    host = model["host"]
+    machine = ("cpu", "platform", "logical_cpus", "threads", "reference", "ort_gpu", "display_drivers")
+    if not host["display_drivers"] or host["reference"] != model["reference"]:
+        raise ValueError("Missing driver or inconsistent reference package")
+    fields = ("model", "inputs", "graph_validation", "methodology", "reference", "onnx", "numpy", "pillow")
+    outputs = sorted((c["batch"], [(o["name"], o["shape"]) for o in c["outputs"]])
+                     for c in model["checks"] if (c["runtime"], c["backend"]) == ("ort", "cpu"))
+    return ([host[k] for k in machine], [model[k] for k in fields],
+            model["ort_build"].split(", ", 2)[:2], outputs)
+
+
+def attach_controls(base, candidate):
+    """Retain whole validated CUDA records when the paired benchmarks change."""
+    from copy import deepcopy
+
+    if not isinstance(candidate, dict) or not isinstance(candidate.get("models"), list):
+        return base
+    models = list(base["models"])
+    matched = set()
+    for i, current in enumerate(models):
+        for saved in candidate["models"]:
+            if not isinstance(saved, dict) or "ort_cuda" not in saved or saved.get("model") != current["model"]:
+                continue
+            try:
+                if _control_key(saved) != _control_key(current):
+                    continue
+            except (AttributeError, KeyError, TypeError, ValueError):
+                continue
+            if i in matched:
+                raise ValueError(f"Duplicate CUDA controls for {current['model']}")
+            matched.add(i)
+            incoming = dict(current, ort_cuda=deepcopy(saved["ort_cuda"]))
+            if "ort_cuda" in current:
+                validate([current], partial=True)
+                validate([incoming], partial=True)
+                incoming = compatible_study({"models": [current]}, {"models": [incoming]})["models"][0]
+            models[i] = incoming
+    if not matched:
+        return base
+    validate(models, partial=True)
+    return dict(base, models=models)
+
+
+def restore_study(data, candidates):
+    """Resolve recorded controls before deciding whether any new work is needed."""
+    validate(data["models"], partial=True)
+    if complete(data):
+        return data
+    for path in candidates:
+        if path is None:
+            continue
+        try:
+            candidate = json.loads(path.read_bytes())
+        except (OSError, ValueError):
+            continue
+        data = attach_controls(data, candidate)
+    return data
+
+
+def complete_study(data, candidates):
+    """Redraw only when every attached CUDA control has all measured batches."""
+    data = restore_study(data, candidates)
+    if not complete(data) and any("ort_cuda" in m for m in data["models"]):
+        raise ValueError("Incomplete ONNX Runtime CUDA results. Supply a complete study to redraw.")
+    return data
+
+
+def covers(data, names, sizes):
+    """Call after validation. A failed accuracy check still has real timing samples."""
+    measured = {(m["model"], check["batch"])
+                for m in data["models"] for check in m.get("ort_cuda", {}).get("checks", [])}
+    return all((name, batch) in measured for name in names for batch in sizes)
+
+
+def local_studies():
+    return suite.RAW, suite.RAW.with_suffix(".dev.json"), DEFAULT
+
+
+def recorded_controls(base, names, sizes, candidates):
+    """Resolve existing results before checking the runner or scheduling any new trials."""
+    validate(base["models"], partial=True)
+    for path in candidates:
+        if covers(base, names, sizes):
+            break
+        if not path.is_file():
+            continue
+        saved = suite.read_study(path)
+        base = attach_controls(base, saved)
+        for name in names:
+            for batch in sizes:
+                if covers(saved, [name], [batch]) and not covers(base, [name], [batch]):
+                    raise ValueError(f"{name} batch {batch} already has an incompatible ONNX Runtime CUDA control")
+    return base
+
+
 def measure(base, binary, output, names=suite.MODELS, sizes=suite.BATCHES):
-    """Fill the selected gaps, keeping the six original series byte-for-byte reproducible."""
-    import quick
+    """Treat verified CUDA controls as fixed, even when the Steelix build changes."""
     import cuda_report
 
     gate.validate_series(base, final=True)
     cuda_report.collect(base)
+    previous = json.loads(output.read_bytes()) if output.exists() else None
+    if previous is not None:
+        if without_cuda(previous) != without_cuda(base):
+            raise ValueError("Different source study in the saved comparison. Choose a separate --output.")
+        validate(previous["models"], partial=True)
+        base = attach_controls(base, previous)
+
+    candidates = (path for path in (PUBLISHED, *local_studies()) if path != output)
+    base = recorded_controls(base, names, sizes, candidates)
+    covered = covers(base, names, sizes)
+    records = [m["ort_cuda"] for m in base["models"] if "ort_cuda" in m]
+    if binary is not None:
+        binary = binary.resolve(strict=True)
+        if records and study.digest(binary) != records[0]["binary_sha256"]:
+            raise ValueError("The requested runner differs from the recorded ONNX Runtime CUDA build")
+    output.parent.mkdir(exist_ok=True, parents=True)
+    if covered:
+        if previous != base:
+            save(base, output)
+        print(f"Reusing ONNX Runtime CUDA controls for {', '.join(names)} at batches {list(sizes)}")
+        return base
+
+    import quick
+
+    binary = binary or RUNNER
     build = identity(binary, base["models"][0])
-    # Keep the original revision on resumed measurements. The executable and its libraries identify the build.
     config = {k: v for k, v in build.items() if k != "revision"}
 
     def matches_build(record):
         return all(record.get(k) == v for k, v in config.items())
 
-    output.parent.mkdir(exist_ok=True, parents=True)
+    if any(not matches_build(r) for r in records):
+        raise ValueError("ONNX Runtime CUDA build differs from the saved measurements")
     root = quick.CACHE / "suite"
     root.mkdir(exist_ok=True, parents=True)
-    source = without_cuda(base)
-    previous = json.loads(output.read_bytes()) if output.exists() else None
-    saved = None
-    for checkpoint in (previous, base if not complete(base) else None):
-        if checkpoint is None:
-            continue
-        if without_cuda(checkpoint) != source:
-            raise ValueError("Different source study in the saved comparison")
-        validate(checkpoint["models"], partial=True)
-        if any(not matches_build(m["ort_cuda"]) for m in checkpoint["models"] if "ort_cuda" in m):
-            raise ValueError("ONNX Runtime CUDA build differs from the saved measurements")
-        saved = compatible_study(saved, checkpoint)
-    # An older local checkpoint or a six-series --base must not hide a
-    # completed study of this exact binary, provider, hardware and inputs.
-    if saved is not None and complete(saved):
-        base = saved
-    else:
-        candidate = base
-        if not complete(candidate) and PUBLISHED.is_file():
-            candidate = json.loads(PUBLISHED.read_bytes())
-        if (complete(candidate) and without_cuda(candidate) == source
-                and matches_build(candidate["models"][0]["ort_cuda"])):
-            validate(candidate["models"])
-            base = compatible_study(saved, candidate)
-        else:
-            base = saved if saved is not None else source
-    recovered = previous is not None and base != previous
-    study_key = digest([source, config])
     for model in base["models"]:
         name = model["model"]
         if name not in names:
@@ -337,14 +430,11 @@ def measure(base, binary, output, names=suite.MODELS, sizes=suite.BATCHES):
         gate.validate_protocol(model)
         record = model.setdefault("ort_cuda", dict(**build, created_utc=datetime.now(UTC).isoformat(),
                                                   checks=[], trials=[]))
-        if not matches_build(record):
-            raise ValueError("ONNX Runtime CUDA build differs from the saved measurements")
         done = {c["batch"] for c in record["checks"]}
         batches = [b for b in sizes if b not in done]
-        if done.intersection(sizes):
-            print(f"{name} · cached batches {sorted(done.intersection(sizes))}", flush=True)
         if not batches:
             continue
+        study_key = digest([_control_key(model), config])
         with TemporaryDirectory(prefix="ort-cuda-", dir=root) as tmp:
             folder = Path(tmp)
             inputs, answers = quick.prepare("suite", name, batches, folder, None)
@@ -361,8 +451,6 @@ def measure(base, binary, output, names=suite.MODELS, sizes=suite.BATCHES):
     validate(base["models"], partial=not finished)
     if not matches_build(identity(binary, base["models"][0])):
         raise ValueError("Host or binary changed during measurement")
-    if recovered or not output.exists():
-        save(base, output)
     print(f"{'Complete' if finished else 'Partial'} · {output}")
     return base
 
@@ -381,19 +469,19 @@ def without_cuda(data):
     return dict(data, models=[{k: v for k, v in m.items() if k != "ort_cuda"} for m in data["models"]])
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("models", nargs="*", help="README models to add (default: all five)")
     parser.add_argument("--batches", nargs="+", type=int, choices=suite.BATCHES, default=suite.BATCHES)
     parser.add_argument("--base", type=Path, default=PUBLISHED)
     parser.add_argument("--output", type=Path, default=DEFAULT)
-    parser.add_argument("--runner", type=Path, default=RUNNER)
-    args = parser.parse_args()
+    parser.add_argument("--runner", type=Path, help="Runner for missing CUDA controls")
+    args = parser.parse_args(argv)
     if args.output.resolve() in (args.base.resolve(), PUBLISHED.resolve()):
         parser.error("Choose a separate output file to preserve the original study")
     if unknown := set(args.models) - set(suite.MODELS):
         parser.error(f"Unknown README models: {sorted(unknown)}")
-    measure(json.loads(args.base.read_bytes()), args.runner.resolve(strict=True), args.output,
+    measure(json.loads(args.base.read_bytes()), args.runner, args.output,
             args.models or suite.MODELS, tuple(dict.fromkeys(args.batches)))
 
 

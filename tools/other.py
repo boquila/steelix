@@ -273,9 +273,10 @@ def validate(data, first, *, pinned=False):
 
 def document(results, models):
     import latency_plot
-    from performance_report import throughput_summary
+    from performance_report import control_note, throughput_summary
 
     first = results[0][0]
+    sources = control_note([data for data, _ in results], models)
     host = first["host"]
     api, baseline = latency_plot.gpu_backends(results)
     windows = latency_plot.has_windows(results)
@@ -342,7 +343,7 @@ def document(results, models):
 
 {host["cpu"]} ({first["methodology"]["threads"]} threads each) · {host["ort_gpu"]}. Steelix looked up MiniLM INT8 tokens on CPU before upload. {placement}Kokoro generated one phrase. Each decoder generated one token from cache.
 
-![Inputs per second](assets/other-overview.png)
+{sources}![Inputs per second](assets/other-overview.png)
 
 ![Load, first and warm calls](assets/other-load-times.png)
 
@@ -381,5 +382,5 @@ Counters overlap. For ONNX Runtime, Rust counts only the wrapper.
 
 </details>
 
-[Reproduce](../tools/ultralytics/README.md#match-the-graphics-api) · [Verified models and inputs](../tools/study.json) · [Trials](other.csv) · [Raw data](other.json.gz) · [Steelix {first["revision"][:8]}](https://github.com/boquila/steelix/commit/{first["revision"]})
+[Reproduce](../tools/ultralytics/README.md#match-the-graphics-api) · [Verified models and inputs](../tools/study.json) · [Trials](other.csv) · [Raw data](other.json.gz) · [{"Benchmark" if sources else "Steelix"} {first["revision"][:8]}](https://github.com/boquila/steelix/commit/{first["revision"]})
 """

@@ -11,7 +11,7 @@ from tempfile import TemporaryDirectory
 import benchmark_load
 import benchmark_ort_cuda as supplement
 import benchmark_performance as suite
-from benchmark_io import write_csv
+from benchmark_io import save_csv
 import iteration_cache as cache
 import performance_report as report
 import quick
@@ -140,8 +140,8 @@ def execute(job, builds, host, revision, args, folder, case, answers, model, ref
         if not result and published and standard:
             hit = cache.lookup([model], name, backend, batch, host, case, sha, mode)
             if hit:
-                rev, check, rows = hit
-                result = dict(revision=rev, created_utc=model["created_utc"], config=config,
+                _, check, rows = hit
+                result = dict(**report.provenance(model, "cuda" if backend == "cuda" else "steelix"), config=config,
                               trials=rows, passed=True, outputs=check["outputs"])
         if result:
             reuse.append(mode)
@@ -196,7 +196,7 @@ def published_baseline(row, config, model):
             return None
         passes.append([report.trial_row(t) for t in hit[2]])
     rates = report.metrics(passes[0], passes[1][0], {})
-    return dict(revision=model["revision"], created_utc=model["created_utc"], binary_sha256=sha, **rates)
+    return dict(**report.provenance(model, "cuda" if backend == "cuda" else "steelix"), binary_sha256=sha, **rates)
 
 
 def compare(row, config, model):
@@ -234,20 +234,7 @@ def show(row):
           f"load check {row['activity']}{reused}", flush=True)
 
 
-def save_summary(rows):
-    path = cache.ROOT / "latest.csv"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".tmp")
-    try:
-        with tmp.open("w", encoding="utf-8", newline="") as out:
-            write_csv(out, rows)
-        tmp.replace(path)
-    finally:
-        tmp.unlink(missing_ok=True)
-    return path
-
-
-def ort_summary(data, selected, batches):
+def ort_summary(data, selected, batches, archived):
     rows = []
     for model in data["models"]:
         if model["model"] not in selected:
@@ -264,6 +251,7 @@ def ort_summary(data, selected, batches):
             row = dict(model=model["model"], study="suite", batch=batch, runtime="ort", backend="ort-cuda",
                        device=series["device"], revision=series["revision"], created_utc=series["created_utc"],
                        binary_sha256=series["binary_sha256"],
+                       reused="timing" if (model["model"], batch) in archived else "",
                        outputs_passed=check["outputs_valid"], outside_tolerance=sum(
                            o["outside_tolerance"] for o in check["outputs"]),
                        max_abs=max(o["max_abs"] for o in check["outputs"]),
@@ -272,53 +260,14 @@ def ort_summary(data, selected, batches):
             rows.append(row)
             show(row)
     if rows:
-        print(save_summary(rows))
-
-
-def saved_summary(data, selected, batches):
-    """Read all seven README series with no build, input staging or driver calls."""
-    models, results = report.collect(data, pinned=True)
-    api, baseline = report.latency_plot.gpu_backends(results)
-    legend = report.latency_plot.bar_keys(api, baseline, report.latency_plot.has_windows(results),
-                                         cuda=True, ort_cuda=True)
-    rows = []
-    for model, groups in report.throughput_rows(results):
-        name = model["model"]
-        if name not in selected:
-            continue
-        for panel, batch, pair in groups:
-            if batch not in batches:
-                continue
-            labels = legend[panel]
-            print(f"{models[name][0]} | batch {batch} | {panel} | inputs/s (higher is better)")
-            peak = max(r["samples_per_second"] for r in pair.values())
-            for key, (label, _) in labels.items():
-                values = pair[key]
-                valid = values.get("outputs_valid", True)
-                rate = values["samples_per_second"]
-                bar = "#" * max(1, round(28 * rate / peak))
-                print(f"{label:29} {bar:28} {rate:8.1f}" + ("" if valid else " | DIFF"))
-                low, high = values["range"]
-                source = model["ort_cuda"] if key == "ort_cuda" else model
-                allocation = values.get("alloc", {})
-                rows.append(dict(model=name, batch=batch, device=panel, backend=label, outputs_passed=valid,
-                                 revision=source["revision"], created_utc=source["created_utc"],
-                                 rust_allocations_per_call=allocation.get("rust_allocations_per_call"),
-                                 low_inputs_s=low, high_inputs_s=high, **{
-                                     k: v for k, v in values.items() if k not in ("alloc", "backend", "range", "outputs_valid")
-                                 }))
-    if any(not row["outputs_passed"] for row in rows):
-        print("DIFF | output exceeded the ONNX Runtime CPU reference limits")
-    print(save_summary(rows))
+        print(save_csv(cache.ROOT / "latest.csv", rows))
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("models", nargs="+", help="Model names as in quick.py")
     parser.add_argument("--batches", nargs="+", type=int, choices=study.BATCHES, default=[1])
-    mode = parser.add_mutually_exclusive_group()
-    mode.add_argument("--backend", choices=("cuda", "wgpu", "cpu", "ort-cuda"), default="cuda")
-    mode.add_argument("--saved", action="store_true", help="Read the seven saved README series without building or running inference")
+    parser.add_argument("--backend", choices=("cuda", "wgpu", "cpu", "ort-cuda"), default="cuda")
     parser.add_argument("--study", choices=quick.SOURCES)
     parser.add_argument("--dir", type=Path, help="Local Ultralytics or prepared Hub samples")
     parser.add_argument("--runs", type=int, default=suite.RUNS)
@@ -333,25 +282,38 @@ def main(argv=None):
     batches = tuple(dict.fromkeys(args.batches))
     selected = {name: quick.select_model(parser, name, batches, args.study, args.dir) for name in args.models}
     ort = args.backend == "ort-cuda"
-    if (ort or args.saved) and (any(s != "suite" for s, _ in selected.values()) or args.allocations
-                               or (args.runs, args.repeats) != (suite.RUNS, suite.TRIALS)):
+    if ort and (any(s != "suite" for s, _ in selected.values()) or args.allocations
+                or (args.runs, args.repeats) != (suite.RUNS, suite.TRIALS)):
         parser.error("Use README models and the published timing protocol for this mode")
     base = json.loads(cache.PUBLISHED.read_bytes())
-    if args.saved:
-        if args.runner:
-            parser.error("--saved cannot run a binary")
-        saved_summary(base, selected, batches)
-        return 0
     if args.runner and not args.runner.name.startswith("ort-" if ort else "steelix-"):
         parser.error("Use a runner named ort-* or steelix-* matching the selected runtime")
     if ort:
-        runner = args.runner or supplement.RUNNER
-        if not runner.is_file():
-            parser.error("Use --runner with an existing ONNX Runtime CUDA executable or --saved to read the chart")
-        if not args.runner and study.digest(runner) != base["models"][0]["ort_cuda"]["binary_sha256"]:
-            parser.error("The default runner differs from the saved CUDA build. Select an explicit --runner or --saved.")
-        data = supplement.measure(base, runner.resolve(), supplement.DEFAULT, selected, batches)
-        ort_summary(data, selected, batches)
+        local = supplement.local_studies()
+        if set(selected) - {m["model"] for m in base["models"]}:
+            # A new model can have a complete paired study before it reaches the README.
+            for path in local:
+                if path.is_file():
+                    candidate = suite.read_study(path)
+                    if tuple(m["model"] for m in candidate["models"]) == suite.MODELS:
+                        base = supplement.attach_controls(candidate, base)
+                        break
+            else:
+                parser.error("Measure the paired suite before adding CUDA controls for new models")
+        base = supplement.recorded_controls(base, selected, batches, local)
+        covered = supplement.covers(base, selected, batches)
+        archived = {(m["model"], c["batch"]) for m in base["models"]
+                    for c in m.get("ort_cuda", {}).get("checks", [])}
+        if args.runner or not covered:
+            runner = args.runner or supplement.RUNNER
+            if not runner.is_file():
+                parser.error("Use --runner with an existing ONNX Runtime CUDA executable")
+            expected = next((m["ort_cuda"]["binary_sha256"] for m in base["models"] if "ort_cuda" in m), None)
+            if expected and study.digest(runner) != expected:
+                parser.error("The runner differs from the published ONNX Runtime CUDA build")
+            if not covered:
+                base = supplement.measure(base, runner.resolve(), supplement.DEFAULT, selected, batches)
+        ort_summary(base, selected, batches, archived)
         return 0
     binaries = ({"timing": args.runner.resolve(strict=True)} if args.runner else
                 build(args.backend, args.allocations))
@@ -367,7 +329,7 @@ def main(argv=None):
             compare(result, config, model)
             show(result)
             rows.append(result)
-            summary_path = save_summary(rows)
+            summary_path = save_csv(cache.ROOT / "latest.csv", rows)
     print(summary_path)
     return int(any(not row["outputs_passed"] for row in rows))
 

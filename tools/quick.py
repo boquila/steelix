@@ -124,14 +124,14 @@ def stage_hub(name, batches, cache):
     return cases
 
 
-def prepare(source, name, batches, cache, assets, *, references=None):
+def prepare(source, name, batches, cache, assets, *, references=None, paths=None):
     if references is None:
         references = cache.parent if source == "suite" else cache
     if source == "other":
         cases, reference = other.prepare(name, batches, cache)
         return cases, cached_references(references, name, cases, reference)
     if source == "suite":
-        paths = argparse.Namespace(
+        paths = paths or argparse.Namespace(
             assets=suite.ASSETS, models=study.DIRECTORY / "models",
             yolo=study.SUITE / "yolo26n-seg.onnx", text=study.GEMMA_DIR,
         )

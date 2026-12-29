@@ -1,7 +1,9 @@
 """Exercise the iteration CLI with real cache files and simulated runners."""
 import csv
 import io
+import json
 from pathlib import Path
+from statistics import median
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
@@ -17,6 +19,9 @@ class IterateTests(unittest.TestCase):
         root = Path(self.enterContext(TemporaryDirectory()))
         self.exe = root / "steelix-bench"
         self.exe.write_bytes(b"first build")
+        self.enterContext(patch.object(iterate.suite, "RAW", root / "measurements.json"))
+        self.enterContext(patch.object(iterate.supplement, "DEFAULT", root / "with-ort-cuda.json"))
+        self.enterContext(patch.object(iterate.supplement, "RUNNER", root / "ort-bench"))
         self.enterContext(patch.object(iterate.cache, "ROOT", root / "results"))
         self.enterContext(patch.object(iterate.quick, "CACHE", root / "references"))
         self.enterContext(patch.object(iterate.suite, "command", return_value="a" * 40))
@@ -125,31 +130,93 @@ class IterateTests(unittest.TestCase):
         self.assertEqual(recovered["previous_binary_sha256"], fresh["binary_sha256"])
         self.assertEqual(result("e", 135)["previous_binary_sha256"], recovered["binary_sha256"])
 
-    def test_ort_cuda_uses_only_the_selected_supplemental_cases(self):
-        runner = self.exe.with_name("ort-bench")
-        runner.write_bytes(b"existing ORT build")
-        with patch.object(iterate.supplement, "measure", autospec=True) as measure:
-            self.assertEqual(iterate.main([MODEL, "--backend", "ort-cuda", "--runner", str(runner),
-                                           "--batches", "4", "8"]), 0)
-        self.build.assert_not_called()
-        measure.assert_called_once()
-        self.assertEqual(measure.call_args.args[1], runner.resolve())
-        self.assertEqual(runner.read_bytes(), b"existing ORT build")
-        self.assertEqual(list(measure.call_args.args[3]), [MODEL])
-        self.assertEqual(measure.call_args.args[4], (4, 8))
-        self.launch.assert_not_called()
+    def test_ort_cuda_reuses_gemma_without_local_binaries_or_hardware(self):
+        name = iterate.study.GEMMA
+        models = json.loads(iterate.cache.PUBLISHED.read_bytes())["models"]
+        series, = [m["ort_cuda"] for m in models if m["model"] == name]
+        self.enterContext(patch.object(iterate.supplement, "RUNNER", None))
+        for target in ("iterate.supplement.measure", "iterate.supplement.identity",
+                       "iterate.supplement.device_zero", "iterate.study.digest", "iterate.subprocess.run"):
+            self.enterContext(patch(target, side_effect=AssertionError(f"Unexpected {target}")))
+        args = [name, "--backend", "ort-cuda"]
+        self.assertEqual(iterate.main(args), 0)
+        self.assertEqual([r["batch"] for r in self.latest()], ["1"])
+        self.assertEqual(iterate.main([*args, "--batches", "1", "4", "8"]), 0)
+        for check, row in zip(series["checks"], self.latest(), strict=True):
+            batch = check["batch"]
+            rates = [batch * len(t["latency_ns"]) * 1e9 / t["elapsed_ns"]
+                     for t in series["trials"] if t["batch"] == batch]
+            self.assertEqual((row["model"], int(row["batch"]), row["reused"]), (name, batch, "timing"))
+            self.assertEqual(float(row["samples_per_second"]), median(rates))
+            self.assertEqual(row["outputs_passed"], str(check["outputs_valid"]))
+            self.assertEqual(row["binary_sha256"], series["binary_sha256"])
+        for mock in (self.build, self.prepare, self.launch, self.activity, iterate.host_settings):
+            mock.assert_not_called()
 
-    def test_ort_cuda_never_rebuilds_or_uses_a_different_default_runner(self):
-        args = [MODEL, "--backend", "ort-cuda"]
+    def test_ort_cuda_checks_explicit_runner_before_reusing_results(self):
         runner = self.exe.with_name("ort-bench")
-        with (patch.object(iterate.supplement, "RUNNER", runner),
-              patch.object(iterate.supplement, "measure") as measure, patch("sys.stderr")):
+        args = [iterate.study.GEMMA, "--backend", "ort-cuda", "--runner", str(runner)]
+        expected = json.loads(iterate.cache.PUBLISHED.read_bytes())["models"][0]["ort_cuda"]["binary_sha256"]
+        with patch.object(iterate.supplement, "measure") as measure, patch("sys.stderr"):
             with self.assertRaises(SystemExit):
                 iterate.main(args)
             runner.write_bytes(b"unexpected build")
             with self.assertRaises(SystemExit):
                 iterate.main(args)
+            with patch.object(iterate.study, "digest", return_value=expected):
+                self.assertEqual(iterate.main(args), 0)
             measure.assert_not_called()
+        self.assertEqual(runner.read_bytes(), b"unexpected build")
+        self.assertEqual(self.latest()[0]["reused"], "timing")
+
+    def test_ort_cuda_uses_local_studies_without_a_runner(self):
+        complete = json.loads(iterate.cache.PUBLISHED.read_bytes())
+        partial = iterate.supplement.without_cuda(complete)
+        name = complete["models"][0]["model"]
+        source = self.exe.parent / "published.json"
+        args = [name, "--backend", "ort-cuda", "--batches", "1", "8"]
+        with (patch.object(iterate.cache, "PUBLISHED", source),
+              patch.object(iterate.supplement, "RUNNER", None),
+              patch.object(iterate.supplement, "measure", side_effect=AssertionError("unexpected timing"))):
+            for path in iterate.supplement.local_studies():
+                with self.subTest(path=path.name):
+                    iterate.supplement.save(complete, path)
+                    for base in (partial, dict(partial, models=partial["models"][1:])):
+                        iterate.supplement.save(base, source)
+                        self.assertEqual(iterate.main(args), 0)
+                        self.assertEqual([(r["batch"], r["reused"]) for r in self.latest()],
+                                         [("1", "timing"), ("8", "timing")])
+                    path.unlink()
+            with patch("sys.stderr"), self.assertRaises(SystemExit):
+                iterate.main(args)
+        self.launch.assert_not_called()
+        self.prepare.assert_not_called()
+
+    def test_ort_cuda_requests_measurement_only_for_missing_controls(self):
+        data = json.loads(iterate.cache.PUBLISHED.read_bytes())
+        name = iterate.study.GEMMA
+        series, = [m["ort_cuda"] for m in data["models"] if m["model"] == name]
+        for field in ("checks", "trials"):
+            series[field] = [r for r in series[field] if r["batch"] != 8]
+        runner = self.exe.with_name("ort-bench")
+        runner.write_bytes(b"existing ORT build")
+        complete = json.loads(iterate.cache.PUBLISHED.read_bytes())
+        with (patch.object(iterate.cache, "PUBLISHED") as source,
+              patch.object(iterate.supplement, "RUNNER", runner),
+              patch.object(iterate.supplement, "measure", autospec=True, return_value=complete) as measure):
+            source.read_bytes.return_value = json.dumps(data).encode()
+            args = [name, "--backend", "ort-cuda", "--batches", "4"]
+            self.assertEqual(iterate.main(args), 0)
+            with patch("sys.stderr"), self.assertRaises(SystemExit):
+                iterate.main([*args, "8"])
+            measure.assert_not_called()
+            with patch.object(iterate.study, "digest", return_value=series["binary_sha256"]):
+                self.assertEqual(iterate.main([*args, "8"]), 0)
+        measure.assert_called_once()
+        self.assertEqual(measure.call_args.args[1], runner.resolve())
+        self.assertEqual(list(measure.call_args.args[3]), [name])
+        self.assertEqual(measure.call_args.args[4], (4, 8))
+        self.assertEqual([(r["batch"], r["reused"]) for r in self.latest()], [("4", "timing"), ("8", "")])
         self.build.assert_not_called()
         self.launch.assert_not_called()
 

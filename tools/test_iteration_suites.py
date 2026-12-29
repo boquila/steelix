@@ -14,7 +14,6 @@ from unittest.mock import Mock, patch
 import numpy as np
 
 import benchmark_performance as suite
-import iterate
 import iteration_cache as cache
 from performance_gate import valid_outputs
 import study
@@ -24,16 +23,16 @@ import text_inputs
 class SavedSeriesTests(unittest.TestCase):
     def setUp(self):
         root = Path(self.enterContext(TemporaryDirectory()))
-        self.enterContext(patch.object(cache, "ROOT", root))
+        self.enterContext(patch.object(suite, "CACHE", root))
         self.output = self.enterContext(patch("sys.stdout", new_callable=io.StringIO))
-        for target in ("iterate.build", "iterate.host_settings", "iterate.supplement.device_zero",
-                       "iterate.supplement.measure", "iterate.quick.prepare", "iterate.suite.launch",
-                       "iterate.benchmark_load.run", "iterate.study.host_identity"):
+        for target in ("benchmark_performance.build", "benchmark_performance.host_identity",
+                       "benchmark_performance.stage", "benchmark_performance.launch", "benchmark_performance.measure",
+                       "benchmark_ort_cuda.device_zero", "benchmark_ort_cuda.measure", "performance_report.publish"):
             self.enterContext(patch(target, side_effect=AssertionError(f"Unexpected {target}")))
 
-    def saved(self, *args):
-        self.assertEqual(iterate.main(["--saved", *args]), 0)
-        with (cache.ROOT / "latest.csv").open(encoding="utf-8", newline="") as stream:
+    def compare(self, *args):
+        self.assertEqual(suite.main(list(args)), 0)
+        with (suite.CACHE / "comparison.csv").open(encoding="utf-8", newline="") as stream:
             return list(csv.DictReader(stream))
 
     def test_saved_rates_and_output_checks_match_all_seven_paths(self):
@@ -50,15 +49,20 @@ class SavedSeriesTests(unittest.TestCase):
             "ONNX Runtime CUDA": ("ort_cuda", "ort", "cuda"),
         }
         models = json.loads(cache.PUBLISHED.read_bytes())["models"]
-        rows = self.saved(*suite.MODELS, "--batches", "1", "4", "8")
+        rows = self.compare(*suite.MODELS, "--batches", "1", "4", "8")
         indexed = {(r["model"], int(r["batch"]), r["backend"]): r for r in rows}
         self.assertEqual(len(rows), len(indexed))
         self.assertEqual(len(indexed), 5 * 3 * 7)
+        sources = set()
         failed = 0
         for model in models:
             name = model["model"]
             for label, (source, runtime, backend) in paths.items():
                 series = model[source] if source else model
+                origin = series if backend == "cuda" else model.get(f"{runtime}_control", model)
+                if "revision" not in origin:
+                    origin = model
+                sources.add(f"{origin['created_utc'][:10]} ({origin['revision'][:7]})")
                 for batch in (1, 4, 8):
                     with self.subTest(model=name, batch=batch, backend=label):
                         row = indexed[name, batch, label]
@@ -69,21 +73,25 @@ class SavedSeriesTests(unittest.TestCase):
                         passed = valid_outputs(name, batch, check["outputs"])
                         failed += not passed
                         for field in ("revision", "created_utc"):
-                            self.assertEqual(row[field], series.get(field, model[field]))
+                            self.assertEqual(row[field], origin[field])
                         self.assertEqual(row["outputs_passed"], str(passed))
                         self.assertEqual(row["device"], "CPU" if backend == "cpu" else "GPU")
                         self.assertEqual(float(row["samples_per_second"]), median(rates))
                         self.assertEqual(float(row["low_inputs_s"]), min(rates))
                         self.assertEqual(float(row["high_inputs_s"]), max(rates))
         self.assertEqual(sum(line.endswith("DIFF") for line in self.output.getvalue().splitlines()), failed)
+        for source in sources:
+            self.assertEqual(self.output.getvalue().count(source), 1)
 
-    def test_saved_limits_the_selection_and_rejects_live_options(self):
-        rows = self.saved("perch-v2", "--batches", "4")
+    def test_overview_limits_bars_and_csv_to_selected_models_and_batches(self):
+        rows = self.compare("perch-v2", "--batches", "4")
         self.assertEqual([(r["model"], r["batch"]) for r in rows], [("perch-v2", "4")] * 7)
-        for option in (["--runner", "steelix-bench"], ["--allocations"], ["--backend", "cuda"],
-                       ["--runs", "7"], ["--repeats", "1"]):
-            with self.subTest(option=option), patch("sys.stderr"), self.assertRaises(SystemExit):
-                iterate.main(["perch-v2", "--saved", *option])
+        lines = self.output.getvalue().splitlines()
+        self.assertEqual(sum("inputs/s (higher is better)" in line for line in lines), 2)
+        bars = [line for line in lines if "#" in line]
+        for row, bar in zip(rows, bars, strict=True):
+            self.assertTrue(bar.startswith(row["backend"]))
+            self.assertIn(f"{float(row['samples_per_second']):.1f}", bar)
 
 
 class SuiteCacheTests(unittest.TestCase):
