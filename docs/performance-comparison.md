@@ -6,13 +6,17 @@
 - GPU · Steelix WGPU/Vulkan and CUDA vs ONNX Runtime CUDA and WebGPU on Vulkan and Direct3D 12. WebGPU used CPU for parts of DINOv3 ViT-S/16 and EmbeddingGemma 300M. Steelix looked up EmbeddingGemma tokens on CPU before upload.
 - CPU and WGPU comparisons · All image, audio and sentence values passed. Some EmbeddingGemma token values exceeded tolerance in both runtimes. Every token vector passed the error and similarity checks. [Passages](../tools/passages.json) averaged 55% padding. Longer text may scale differently.
 
+**Measurements reused from separate runs**
+
+- 2026-12-29 ([6100b83](https://github.com/boquila/steelix/commit/6100b837b3fd51c5490d706bbddaac833b181b1a)) · ONNX Runtime CPU and WebGPU, Steelix CPU and WGPU
+
 **ONNX Runtime CUDA** used [default settings](https://onnxruntime.ai/docs/execution-providers/CUDA-ExecutionProvider.html#use_tf32), which allow faster, lower-precision TF32 arithmetic. 15/15 cases exceeded the CPU reference limits. All Steelix CUDA cases passed. [See the output differences](#output-differences).
 
 ![Inputs per second and gain](assets/performance-overview.png)
 
 [BoquilaHub](hub.md) · [Ultralytics](ultralytics.md) · [Other models](other.md) · [Linux and Apple CPU](cpu-simd.md) · [Reproduce](#reproduce)
 
-**Throughput only.** ONNX Runtime CUDA ran separately on 2026-12-29 ([1d40f19](https://github.com/boquila/steelix/commit/1d40f19448c635efe9d9ca758d01b146c646d451)) on the same GPU, driver, graphs and inputs. The six other series are unchanged. ONNX Runtime ships separate CUDA and WebGPU builds. Both use the same release and source revision. Timings include transfers to and from host memory. Separate profiles verified GPU execution. ONNX Runtime CUDA ran some operations on CPU for DINOv3 ViT-S/16, Perch v2, EmbeddingGemma 300M. GPU utilization stayed at zero during confirmed CUDA work. CPU load was sampled throughout and GPU power was available for some trials. Other software may affect timings. [Reproduce](../tools/ultralytics/README.md#onnx-runtime-cuda)
+**Throughput only.** ONNX Runtime CUDA ran separately on 2026-12-29 ([1d40f19](https://github.com/boquila/steelix/commit/1d40f19448c635efe9d9ca758d01b146c646d451)) on the same GPU, driver, graphs and inputs. ONNX Runtime ships separate CUDA and WebGPU builds. Both use the same release and source revision. Timings include transfers to and from host memory. Separate profiles verified GPU execution. ONNX Runtime CUDA ran some operations on CPU for DINOv3 ViT-S/16, Perch v2, EmbeddingGemma 300M. GPU utilization stayed at zero during confirmed CUDA work. CPU load was sampled throughout and GPU power was available for some trials. Other software may affect timings. [Reproduce](../tools/ultralytics/README.md#onnx-runtime-cuda)
 
 The following charts cover CPU and WGPU comparisons. See [CUDA results](cuda.md) for CUDA timings, memory and output checks.
 
@@ -66,7 +70,7 @@ Default ONNX Runtime CUDA vs ONNX Runtime CPU. Each batch counts separately, so 
 | Setting | Details |
 | --- | --- |
 | System | AMD Ryzen 9 9950X3D 16-Core Processor · Windows-11-10.0.26300-SP0. Steelix prefers separate cores sharing a cache. ONNX Runtime uses default thread placement. |
-| Steelix [`6100b83`](https://github.com/boquila/steelix/commit/6100b837b3fd51c5490d706bbddaac833b181b1a) | NVIDIA GeForce RTX 5080 (Vulkan HAL) · command replay. Shapes fixed at load. |
+| Steelix CUDA [`98fdbb6`](https://github.com/boquila/steelix/commit/98fdbb69be9436ecd0e75f93971e99f513001b63) | NVIDIA GeForce RTX 5080 (Vulkan HAL) · command replay. Shapes fixed at load. |
 | ONNX Runtime `rel-1.31.0` | NVIDIA GeForce RTX 5080. Dynamic shapes except YOLO. |
 | Same graphs and inputs | FP32 images and audio. INT64 `input_ids` and `attention_mask`. |
 | YOLO26n-seg | Unranked detections, mask prototypes. Reshape and resize constants adjusted at batches 4 and 8. All file hashes matched. |
@@ -75,7 +79,7 @@ Default ONNX Runtime CUDA vs ONNX Runtime CPU. Each batch counts separately, so 
 | EmbeddingGemma | 128 tokens. Steelix reuses repeated rows. |
 | Reference | ONNX Runtime 1.27.0 CPU per image or clip. Shared padding counts require batched text checks. |
 | Checks | Absolute error ≤ `0.0001 × (1 + abs(reference))`. Tokens including padding · same limit on root mean square error across 768 values, cosine similarity ≥ 0.9999999. |
-| Timing | Median of 3 processes, rotating the original paths and timing ONNX Runtime CUDA separately. 10 warm-ups, 100 calls. Nearest-rank percentiles. Other apps active. |
+| Timing | Median of 3 processes, with separate runs as noted above. 10 warm-ups, 100 calls. Nearest-rank percentiles. Other apps active. |
 | Scope | Preloaded inputs to host outputs. Startup includes reads and device setup. Checks may warm the shader cache. |
 | Memory | Startup plus 40 calls. Windows totals local video memory for the process across adapters. The sampler waits 5 ms between queries and may miss short peaks. |
 | Allocations | Separate Rust and [ASan](https://learn.microsoft.com/en-us/cpp/sanitizers/asan-runtime) builds, all threads. ASan resize = free + request. Controls · Rust, C, process and private heaps. |

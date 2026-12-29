@@ -33,16 +33,19 @@ def totals(rows):
     return dict(sorted(Counter(status for _, _, status in rows).items()))
 
 
-def pack(source, rows, models=(), revision=None):
+def pack(source, rows, models=(), revision=None, *, include_cuda=False):
     metrics = defaultdict(list)
     for case, metric, status in rows:
         metrics[status, case].append(metric)
     groups = defaultdict(list)
     for (status, case), names in metrics.items():
         groups[status, tuple(sorted(names))].append(case)
+    # Both WebGPU paths share the ORT control. Neither gate scores ORT CUDA.
+    compared = ("steelix", "ort", "cuda") if include_cuda else ("steelix", "ort")
+    revisions = {report.provenance(m, key)["revision"] for m in models for key in compared}
     item = {
         "source": source,
-        "revisions": sorted({m["revision"] for m in models}) or ([revision] if revision else []),
+        "revisions": sorted(revisions) or ([revision] if revision else []),
         "counts": totals(rows),
         "findings": [
             {"status": status, "metrics": names, "cases": sorted(cases)}
@@ -108,7 +111,7 @@ def export(suite, performance, cuda):
             pack(profiles.DATA.name, cloud_rows, clouds.get("models", [])),
             pack(other_file.name, other_rows, other.get("models", [])),
         ]),
-        "cuda_gate": bundle(cuda, [pack(docs, cuda[1], models)]),
+        "cuda_gate": bundle(cuda, [pack(docs, cuda[1], models, include_cuda=True)]),
     }
 
 

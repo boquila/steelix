@@ -17,6 +17,7 @@ import PIL
 import benchmark_ort_cuda as supplement
 import benchmark_performance as suite
 from iteration_cache import ENVIRONMENT, read as read_checkpoint
+from performance_report import provenance
 from study import GEMMA, ROOT
 
 
@@ -174,7 +175,7 @@ class CompareTests(unittest.TestCase):
         result = self.compare(GEMMA, baseline=baseline)
         self.assertEqual(baseline, saved)
         self.assertNotEqual(result["revision"], saved["revision"])
-        self.assertEqual(result["ort_control"], {k: saved[k] for k in ("revision", "created_utc")})
+        self.assertEqual(result["ort_control"], provenance(saved, "ort"))
         for old, new in ((saved, result), (saved["cuda"], result["cuda"])):
             self.assertNotEqual(old["binaries"]["steelix-timing"], new["binaries"]["steelix-timing"])
         for key in ("checks", "trials"):
@@ -190,17 +191,16 @@ class CompareTests(unittest.TestCase):
 
     def test_only_the_changed_steelix_build_runs(self):
         saved = dict(self.models[GEMMA], numpy=numpy.__version__, pillow=PIL.__version__)
-        source = {k: saved[k] for k in ("revision", "created_utc")}
         for changed in (("cuda",), ("cpu", "wgpu")):
             with self.subTest(changed=changed):
                 result = self.compare(GEMMA, baseline=deepcopy(saved), changed=changed)
-                self.assertEqual(result["ort_control"], source)
+                self.assertEqual(result["ort_control"], provenance(saved, "ort"))
                 if "cuda" in changed:
-                    self.assertEqual(result["steelix_control"], source)
+                    self.assertEqual(result["steelix_control"], provenance(saved, "steelix"))
                     for field in ("checks", "trials"):
                         self.assertEqual(result[field], saved[field])
                 else:
-                    self.assertEqual(result["cuda"], {**source, **saved["cuda"]})
+                    self.assertEqual(result["cuda"], {**provenance(saved, "cuda"), **saved["cuda"]})
 
     def test_model_without_baseline_runs_its_own_controls(self):
         result = self.compare("perch-v2")

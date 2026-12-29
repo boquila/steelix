@@ -873,6 +873,9 @@ def document(results):
         details = ort_cuda_details(models)
     if controls:
         order = "with separate runs as noted above"
+    build = "Benchmark" if controls else "Steelix"
+    if "steelix_control" in data and "cuda" in data and "revision" not in data["cuda"]:
+        build = "Steelix CUDA"
     reproduce = (
         "[Run the benchmark](../tools/ultralytics/README.md#match-the-graphics-api) · "
         "[Redraw](../tools/ultralytics/README.md#redraw-without-inference)"
@@ -930,7 +933,7 @@ def document(results):
 | Setting | Details |
 | --- | --- |
 | System | {host["cpu"]} · {host["platform"]}. {cpu_setup(host)} |
-| {"Benchmark" if controls else "Steelix"} [`{rev[:7]}`](https://github.com/boquila/steelix/commit/{rev}) | {host["steelix_gpu"]}{replay}. Shapes fixed at load. |
+| {build} [`{rev[:7]}`](https://github.com/boquila/steelix/commit/{rev}) | {host["steelix_gpu"]}{replay}. Shapes fixed at load. |
 | ONNX Runtime `{version}` | {host.get("ort_gpu", "GPU unavailable")}. Dynamic shapes except YOLO. |
 | Same graphs and inputs | FP32 images and audio. INT64 `input_ids` and `attention_mask`. |
 | YOLO26n-seg | Unranked detections, mask prototypes. Reshape and resize constants adjusted at batches 4 and 8.{export_check} |

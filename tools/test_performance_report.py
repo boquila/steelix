@@ -22,6 +22,7 @@ from performance_report import (
     overview,
     percentile,
     plots,
+    provenance,
     publish,
     summarize,
     trial_row,
@@ -119,7 +120,7 @@ class RecordedComparisonTests(unittest.TestCase):
 
         old = json.loads((DOCS / f"{STEM}.json").read_bytes())["models"][0]
         fresh = deepcopy(old)
-        fresh["ort_control"] = {key: old[key] for key in ("revision", "created_utc")}
+        fresh["ort_control"] = provenance(old, "ort")
         fresh.update(revision="a" * 40, created_utc="2027-01-02T00:00:00+00:00")
         fresh["host"]["rust"] = "new compiler"
         fresh["binaries"]["steelix-timing"] = "b" * 64
@@ -1668,8 +1669,8 @@ class ReportTests(unittest.TestCase):
         # Pin their nonzero observations to the exact snapshot. Require zero
         # on all other revisions and continue to score every observed count.
         expected = {}
-        if (path.name == f"{STEM}.csv"
-                and self.raw["models"][0]["revision"] == "6100b837b3fd51c5490d706bbddaac833b181b1a"):
+        if (path.name == f"{STEM}.csv" and provenance(models["perch-v2"], "steelix")["revision"]
+                == "6100b837b3fd51c5490d706bbddaac833b181b1a"):
             expected = {
                 ("perch-v2", "wgpu", 4): (49, 1, 21_770, 0, 0),
                 ("perch-v2", "wgpu", 8): (500, 20, 290_480, 40, 20),

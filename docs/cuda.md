@@ -2,7 +2,11 @@
 
 **Steelix CUDA processed more inputs per second than the fastest available ONNX Runtime WebGPU path in 15/15 cases.** Other programs on this computer can affect small differences.
 
-Within Steelix, CUDA won 8/15 against Steelix WGPU (Vulkan) and 15/15 against Steelix CPU.
+**Measurements reused from separate runs**
+
+- 2026-12-29 ([6100b83](https://github.com/boquila/steelix/commit/6100b837b3fd51c5490d706bbddaac833b181b1a)) · ONNX Runtime CPU and WebGPU, Steelix CPU and WGPU
+
+Within Steelix, CUDA won 12/15 against Steelix WGPU (Vulkan) and 15/15 against Steelix CPU.
 The test used NVIDIA GeForce RTX 5080 and AMD Ryzen 9 9950X3D 16-Core Processor with 8 benchmark threads.
 
 CUDA exceeded the per-value tolerance for 795 of 1,277,952 EmbeddingGemma token values. For each token (a piece of text), the 768 values passed the error and similarity checks as a group.
@@ -10,7 +14,7 @@ The [text passages](../tools/passages.json) averaged 55% padding. CUDA can reuse
 
 ![Throughput, load time, first result and warm median](assets/cuda-overview.png)
 
-CUDA wins by WebGPU path were 15/15 against ONNX Runtime WebGPU/Vulkan and 15/15 against ONNX Runtime WebGPU/D3D12. D3D12 means Direct3D 12. WebGPU can run some operations on the CPU.
+CUDA wins by WebGPU path were 15/15 against ONNX Runtime WebGPU/Vulkan and 15/15 against ONNX Runtime WebGPU/D3D12. D3D12 means Direct3D 12. The [main chart](performance-comparison.md) identifies which WebGPU tests used CPU operations.
 A dash marks an unavailable result. The remaining plots compare Steelix backends.
 
 ![Warm median, p95 and p99 latency](assets/cuda-latency.png)
@@ -47,9 +51,9 @@ Across the three batches, all 1,629 candidate boxes with a top class score of at
 
 - A batch groups inputs in one call. An input is an image, a five-second audio clip or a text passage.
 - The WebGPU ratio divides each median rate by the best available ONNX Runtime WebGPU median for the same model and batch. A ratio of 1× means equal throughput. Ratios share one scale. Time and throughput scales vary by model.
-- Steelix [`6100b837`](https://github.com/boquila/steelix/commit/6100b837b3fd51c5490d706bbddaac833b181b1a) and ONNX Runtime used the [same verified models and inputs](../tools/study.json). ONNX Runtime 1.27.0 CPU supplied the reference answers. Steelix looked up EmbeddingGemma tokens on the CPU before uploading them. [CUDA matrix precision](runtime.md#cuda) includes 32-bit accumulation on Tensor Cores when weights fit exactly in BF16.
+- Steelix CUDA [`98fdbb69`](https://github.com/boquila/steelix/commit/98fdbb69be9436ecd0e75f93971e99f513001b63) and ONNX Runtime used the [same verified models and inputs](../tools/study.json). ONNX Runtime 1.27.0 CPU supplied the reference answers. Steelix looked up EmbeddingGemma tokens on the CPU before uploading them. [CUDA matrix precision](runtime.md#cuda) includes 32-bit accumulation on Tensor Cores when weights fit exactly in BF16.
 - Accuracy checks ran before timing. The CUDA driver could reuse compiled kernels from its cache. A first run with an empty cache can take longer.
-- Each timing is the median across three trials of 100 calls after ten warm-up calls. Memory and allocations use separate passes.
+- Each timing is the median across three trials of 100 calls after ten warm-up calls. Memory and allocations use separate passes. GPU utilization readings were incomplete. CPU load and GPU board power were also sampled.
 - Rust counts allocations in Rust code. Microsoft AddressSanitizer (ASan) counts heap requests it can observe, including resizes. These counts overlap. Drivers may bypass ASan.
 
 </details>

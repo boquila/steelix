@@ -40,7 +40,11 @@ Some 3×3 convolutions use a Winograd transform, which reduces multiplication by
 
 CUDA assigns temporary tensors to aligned ranges in a shared GPU buffer after combining operations. Tensors used in the same kernel have disjoint ranges. Later kernels can reuse part or all of an expired tensor’s space. Weights stay separate and outputs stay live until readback.
 
-For 32-bit float outputs totaling 256 KiB through 64 MiB, CUDA can copy directly into reusable page-locked system RAM. If the reservation fails, Steelix uses ordinary output buffers. Typed outputs may require a conversion, and split batches require assembly after readback.
+For 32-bit float outputs totaling 256 KiB through 64 MiB, CUDA can copy directly into reusable page-locked system RAM. These pages stay at fixed locations during transfers. Other output types may require a conversion.
+
+Some models accept one image at a time and return an image or a mask. Steelix CUDA can process up to four of those images together, targeting 128 MiB per intermediate tensor. That target applies to the largest individual buffer. The full session can use more GPU memory. Check `session.execution_batch_size()` for the actual group size.
+
+For split batches, CUDA can write each group's results straight into their final positions. The 64 MiB limit includes both output buffers while Steelix sets up the larger one. If it cannot reserve enough pages, Steelix assembles the results after each group finishes.
 
 Run `cargo test --locked --features cuda --test inference on_cuda -- --ignored --test-threads=1` to check a local GPU with the included models.
 

@@ -4,8 +4,10 @@ import gzip
 import json
 import unittest
 from collections import Counter
+from unittest.mock import patch
 
 import cuda_gate
+import gate_findings
 import performance_gate as gate
 import performance_report as report
 import point_cloud_report as profiles
@@ -16,6 +18,20 @@ DOCS = ROOT / "docs"
 
 
 class PublishedGateFindings(unittest.TestCase):
+    def test_only_compared_series_contribute_revisions(self):
+        def source(revision):
+            return dict(revision=revision, created_utc="2026-12-29T00:00:00Z")
+
+        model = dict(source("fresh"), cuda={}, steelix_control=source("cpu-wgpu"),
+                     ort_control=source("ort"), ort_cuda=source("overview"))
+        with patch("sys.stderr"):
+            self.assertEqual(gate_findings.pack("suite", [], [model])["revisions"], ["cpu-wgpu", "ort"])
+            cuda = gate_findings.pack("suite", [], [model], include_cuda=True)
+            self.assertEqual(cuda["revisions"], ["cpu-wgpu", "fresh", "ort"])
+            model["cuda"] = source("cuda")
+            cuda = gate_findings.pack("suite", [], [model], include_cuda=True)
+            self.assertEqual(cuda["revisions"], ["cpu-wgpu", "cuda", "ort"])
+
     def test_findings_match_each_study(self):
         data = json.loads((DOCS / "gate-findings.json").read_bytes())
         suite = json.loads((DOCS / "performance-comparison.json").read_bytes())
@@ -36,16 +52,18 @@ class PublishedGateFindings(unittest.TestCase):
         })
         self.check_gate(data["cuda_gate"], {"both zero"}, {
             "performance-comparison.json": (suite["models"], cuda_gate.audit(suite)),
-        })
+        }, include_cuda=True)
 
-    def check_gate(self, export, allowed, expected):
+    def check_gate(self, export, allowed, expected, *, include_cuda=False):
         self.assertCountEqual([s["source"] for s in export["studies"]], list(expected))
         totals = Counter()
         for study in export["studies"]:
             name = study["source"]
             with self.subTest(source=name):
                 models, rows = expected[name]
-                self.assertEqual(study["revisions"], sorted({m["revision"] for m in models}))
+                fields = ("steelix_control", "ort_control") + (("cuda",) if include_cuda else ())
+                revisions = {m.get(field, {}).get("revision", m["revision"]) for m in models for field in fields}
+                self.assertEqual(study["revisions"], sorted(revisions))
                 errors = [dict(model=m["model"], **c)
                           for m in models for series in (m, m.get("windows_webgpu", {}))
                           for c in series.get("checks", []) if "error" in c]

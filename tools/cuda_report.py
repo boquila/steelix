@@ -267,6 +267,10 @@ def document(data, keys, rows):
         count = sum(c["outputs"][0]["rows_above_0.001"] for c in boxes)
         decisions = (f"Across the three batches, all {count:,} candidate boxes with a top class score of at least 0.001 in either result matched the CPU reference within tolerance. "
                      "No top score crossed that threshold, and the winning class agreed for every such box.")
+    monitoring = ""
+    if any(t.get("activity", {}).get("status") == "unmonitored"
+           for m in data["models"] for t in m["cuda"]["trials"]):
+        monitoring = " GPU utilization readings were incomplete. CPU load and GPU board power were also sampled."
     return f"""# Switching from ONNX Runtime WebGPU to Steelix CUDA
 
 **{headline}** Other programs on this computer can affect small differences.
@@ -279,7 +283,7 @@ The [text passages](../tools/passages.json) averaged 55% padding. CUDA can reuse
 
 ![Throughput, load time, first result and warm median](assets/cuda-overview.png)
 
-CUDA wins by WebGPU path were {reference}.{api_note} WebGPU can run some operations on the CPU.
+CUDA wins by WebGPU path were {reference}.{api_note} The [main chart](performance-comparison.md) identifies which WebGPU tests used CPU operations.
 A dash marks an unavailable result. The remaining plots compare Steelix backends.
 
 ![Warm median, p95 and p99 latency](assets/cuda-latency.png)
@@ -310,9 +314,9 @@ The check includes every score, even below 0.001. The limit for each value is 0.
 
 - A batch groups inputs in one call. An input is an image, a five-second audio clip or a text passage.
 - The WebGPU ratio divides each median rate by the best available ONNX Runtime WebGPU median for the same model and batch. A ratio of 1× means equal throughput. Ratios share one scale. Time and throughput scales vary by model.
-- Steelix [`{revision[:8]}`](https://github.com/boquila/steelix/commit/{revision}) and ONNX Runtime used the [same verified models and inputs](../tools/study.json). ONNX Runtime {first.get("reference", "")} CPU supplied the reference answers. Steelix looked up EmbeddingGemma tokens on the CPU before uploading them. [CUDA matrix precision](runtime.md#cuda) includes 32-bit accumulation on Tensor Cores when weights fit exactly in BF16.
+- Steelix CUDA [`{revision[:8]}`](https://github.com/boquila/steelix/commit/{revision}) and ONNX Runtime used the [same verified models and inputs](../tools/study.json). ONNX Runtime {first.get("reference", "")} CPU supplied the reference answers. Steelix looked up EmbeddingGemma tokens on the CPU before uploading them. [CUDA matrix precision](runtime.md#cuda) includes 32-bit accumulation on Tensor Cores when weights fit exactly in BF16.
 - Accuracy checks ran before timing. The CUDA driver could reuse compiled kernels from its cache. A first run with an empty cache can take longer.
-- Each timing is the median across three trials of 100 calls after ten warm-up calls. Memory and allocations use separate passes.
+- Each timing is the median across three trials of 100 calls after ten warm-up calls. Memory and allocations use separate passes.{monitoring}
 - Rust counts allocations in Rust code. Microsoft AddressSanitizer (ASan) counts heap requests it can observe, including resizes. These counts overlap. Drivers may bypass ASan.
 
 </details>

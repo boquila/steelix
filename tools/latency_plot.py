@@ -374,7 +374,10 @@ def paired(results, models, path, *, throughput, study=None, aggregate=False):
     webgpu_cpu = any(c.get("cpu_ops") for data, _ in results
                      for series in (data, data.get("windows_webgpu", {})) for c in series.get("checks", []))
     if ort_cuda:
-        note += "   ·   ONNX Runtime CUDA ran separately with default settings."
+        if any("steelix_control" in data for data, _ in results):
+            note += "   ·   Each CUDA backend ran separately. ONNX Runtime CUDA used default settings."
+        else:
+            note += "   ·   ONNX Runtime CUDA ran separately with default settings."
         for index, line in enumerate(notes):
             fig.text(0.012, (.15 + (len(notes) - index) * .30) / height, line, color=MUTED, size=10.5)
     elif windows and webgpu_cpu:
