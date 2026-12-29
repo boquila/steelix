@@ -100,6 +100,7 @@ fn valid_plan_reports_unavailable_cuda() {
     let Err(error) = Cuda.compile(&plan) else {
         panic!("CUDA unexpectedly compiled with all devices hidden");
     };
+    let pinned_error = steelix::cuda::PinnedInput::new(1).err().unwrap();
     // Also cover the public builder, which opens the driver on a worker.
     let Err(session_error) = steelix::Session::builder()
         .with_backend(Cuda)
@@ -107,7 +108,7 @@ fn valid_plan_reports_unavailable_cuda() {
     else {
         panic!("CUDA unexpectedly opened a session with all devices hidden");
     };
-    for err in [error, session_error] {
+    for err in [error, session_error, pinned_error] {
         let detail = format!("{err:#}");
         assert!(
             detail.contains("CUDA driver not found")

@@ -217,3 +217,109 @@ fn repeated_panels_rescan_the_last_lane_on_every_replay() -> Result<()> {
     }
     Ok(())
 }
+
+const GROUPS: &[(usize, usize, &[usize])] = &[(M, K, &[64, 96]), (384, 384, &[256, 320, 288])];
+
+fn grouped(m: usize, k: usize, widths: &[usize]) -> Plan {
+    let mut p = product(m, k, widths[0]);
+    for &n in &widths[1..] {
+        let weight = p.slots.len();
+        p.slots.extend(product(m, k, n).slots.into_iter().skip(1));
+        p.steps.push(Step {
+            op: Op::MatMul { m, k, n },
+            src: vec![0, weight],
+            dst: weight + 1,
+            len: m * n,
+        });
+        p.outputs.push(weight + 1);
+        p.output_shapes.push(vec![m, n]);
+    }
+    p
+}
+
+#[test]
+fn packed_groups_keep_distinct_widths_and_share_one_scan() -> Result<()> {
+    for &(m, k, widths) in GROUPS {
+        let mut p = storage::prepare(ImportedPlan(grouped(m, k, widths)))?;
+        let (mut launches, _) = schedule::lower(&p, &[])?;
+        matrix::pack(&mut p, &mut launches);
+        let (ops, words) = matrix::split(launches, p.slots.len(), 80);
+        super::abi::verify(&[super::KERNELS, super::TENSOR], &ops)?;
+        let op = ops.last().unwrap();
+        assert_eq!(op.entry, "matmul_panels_group");
+        assert!(op.tensor());
+        assert_eq!(op.threads, 128);
+        assert_eq!(
+            op.blocks as usize,
+            m.div_ceil(16) * (widths.iter().sum::<usize>() / 32)
+        );
+        if widths.len() == 2 {
+            assert_eq!((ops.len(), words), (1, 0));
+            assert_eq!(op.params, [M as u32, K as u32, 64, 96, 0, 0]);
+            assert_eq!(op.buffers, [0, 0, 1, 3, 1, 2, 4, 2]);
+        } else {
+            assert_eq!((ops.len(), words), (2, m / 4));
+            assert_eq!(ops[0].entry, "panel_changes");
+            assert_eq!(ops[0].buffers, [0, 7]);
+            assert_eq!(op.params, [384, 384, 256, 320, 288, 1]);
+            assert_eq!(op.buffers, [0, 7, 1, 3, 5, 2, 4, 6]);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn packed_groups_reject_aliases_and_different_scan_requirements() {
+    let panel = |weight, dst, width| schedule::Launch {
+        entry: "matmul_panels",
+        threads: 128,
+        blocks: 24 * (width / 32),
+        buffers: vec![0, weight, 0, dst],
+        params: vec![384, 384, width, 0],
+        layout: None,
+    };
+    for (weight, dst, width) in [(2, 4, 320), (3, 2, 320), (3, 1, 320), (3, 4, 224)] {
+        let (ops, _) = matrix::split(vec![panel(1, 2, 256), panel(weight, dst, width)], 5, 80);
+        assert_eq!(
+            ops.iter().filter(|op| op.entry == "matmul_panels").count(),
+            2
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires an NVIDIA CUDA device, compute capability 8.0+ for packed execution"]
+fn packed_groups_replay_like_separate_projections() -> Result<()> {
+    for &(m, k, widths) in GROUPS {
+        let mut group = Cuda.compile_imported(ImportedPlan(grouped(m, k, widths)))?;
+        let mut singles = Vec::new();
+        let mut actual = Vec::new();
+        for &n in widths {
+            let single = Cuda.compile_imported(ImportedPlan(product(m, k, n)))?;
+            let output = || Tensor::from_array(([m, n], vec![f32::NAN; m * n]));
+            singles.push((single, [output()?]));
+            actual.push(output()?);
+        }
+        // Change just the last lane of a repeated panel, then restore it.
+        let base: Vec<_> = (0..m * k).map(|i| (i % k) as f32 / 173. - 1.).collect();
+        for row in [None, Some(31), Some(m - 1), None] {
+            let mut input = base.clone();
+            if let Some(r) = row {
+                input[(r + 1) * k - 1] = -3.;
+            }
+            group.run(&input, &mut actual)?;
+            for ((single, expected), out) in singles.iter_mut().zip(&actual) {
+                single.run(&input, expected)?;
+                for (i, (&x, &y)) in out
+                    .as_slice()
+                    .iter()
+                    .zip(expected[0].as_slice())
+                    .enumerate()
+                {
+                    assert_eq!(x.to_bits(), y.to_bits(), "row {row:?}, element {i}");
+                }
+            }
+        }
+    }
+    Ok(())
+}

@@ -47,6 +47,27 @@ pub unsafe fn wino_short(
     unsafe { tiles8::<16>(x, weights, bias, out, tiles, h, w, k, n, kind) };
 }
 
+/// # Safety
+/// Same filter transform, buffers and shapes as wino_fused, with k divisible
+/// by 32 and n by 64. Launch ceil(tiles/8) * (n/64) blocks of 256 threads.
+/// Each group of eight lanes loads 32 contiguous input channels, shared
+/// across all 64 outputs. Each half warp handles one transform plane.
+#[kernel]
+pub unsafe fn wino_wide(
+    x: *const f32,
+    weights: *const f32,
+    bias: *const f32,
+    out: *mut f32,
+    tiles: u32,
+    h: u32,
+    w: u32,
+    k: u32,
+    n: u32,
+    kind: u32,
+) {
+    unsafe { tiles8::<64>(x, weights, bias, out, tiles, h, w, k, n, kind) };
+}
+
 // Each block computes eight tiles across N output channels. One thread
 // handles a four-channel vector in one of the sixteen transform planes.
 #[device]
@@ -67,14 +88,18 @@ unsafe fn tiles8<const N: u32>(
     let threads = N * 4;
     // Two stages of four columns. Pad the short rows by four vectors and
     // shift each column to separate the horizontal broadcasts across banks.
-    let row_stride = if N == 16 { 20 } else { 32 };
+    let row_stride = if N == 16 { 20 } else { N };
     let column_stride = 4 * row_stride + N / 16;
     let data = if N == 16 {
         static mut SHORT: SharedArray<F32x4, 648> = SharedArray::UNINIT;
         unsafe { SharedArray::as_raw_mut_ptr(&raw mut SHORT) }
-    } else {
+    } else if N == 32 {
         static mut WIDE: SharedArray<F32x4, 1040> = SharedArray::UNINIT;
         unsafe { SharedArray::as_raw_mut_ptr(&raw mut WIDE) }
+    } else {
+        // Two stages, each holding four columns of 4 * 64 + 4 vectors.
+        static mut WIDEST: SharedArray<F32x4, 2080> = SharedArray::UNINIT;
+        unsafe { SharedArray::as_raw_mut_ptr(&raw mut WIDEST) }
     };
     let tid = thread::threadIdx_x();
     let block = thread::blockIdx_x();

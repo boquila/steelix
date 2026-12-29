@@ -6,6 +6,7 @@ use crate::backend::{MAX_ELEMENTS, Op, Plan, attention, rotary};
 pub(super) enum Layout {
     Rotary(rotary::Layout),
     Joined([u32; 2]),
+    Selected,
     Interleaved(usize),
 }
 
@@ -24,11 +25,21 @@ pub(super) fn fuse(plan: &mut Plan) -> Vec<(usize, Layout)> {
     }) {
         attention::fuse(plan);
     }
+    // Select constant rows before private pointwise projections. This
+    // can expose a single query without dropping any keys or values.
+    let select = plan.steps.iter().any(|s| {
+        matches!(s.op, Op::Gather { width, indices, .. } if indices > 0 && indices <= width / 2)
+            && plan.slots[s.src[1]].initial.is_some()
+    }) && super::matrix::tiled_projections(plan);
+    if select {
+        crate::backend::post::fuse(plan);
+    }
     let has_copies = plan.steps.windows(2).any(|p| {
         matches!(p[0].op, Op::Copy { width, dst_pitch, .. } if width < dst_pitch)
             && matches!(p[1].op, Op::Conv(_))
     });
     if !has_copies
+        && !select
         && !plan
             .steps
             .iter()
@@ -52,7 +63,9 @@ pub(super) fn fuse(plan: &mut Plan) -> Vec<(usize, Layout)> {
         if skip[i] {
             continue;
         }
-        if let Some((value, heads)) = attention::interleaved(plan, i, &uses, &producer)
+        if select && matches!(plan.steps[i].op, Op::MatMul { m: 1..=15, .. }) {
+            layouts[i] = Some(Layout::Selected);
+        } else if let Some((value, heads)) = attention::interleaved(plan, i, &uses, &producer)
             && !skip[value]
             && !skip[i + 1]
         {
@@ -188,6 +201,25 @@ pub(super) fn apply(plan: &Plan, ops: &mut [Launch], layouts: Vec<(usize, Layout
             Layout::Interleaved(heads) => {
                 debug_assert_eq!(ops[i].entry, "attention64");
                 ops[i].params[2] = heads as u32;
+                continue;
+            }
+            Layout::Selected => {
+                // Every tiny product came from a larger, unbatched tiled
+                // product. The tile masks partial rows, including m == 1.
+                let step = &plan.steps[i];
+                let Op::MatMul { m, k, n } = step.op else {
+                    unreachable!()
+                };
+                let x = step.src[0];
+                debug_assert_eq!(m * n, step.len);
+                ops[i] = Launch {
+                    entry: "matmul_pipeline",
+                    threads: 128,
+                    blocks: n.div_ceil(64) as u32,
+                    buffers: vec![x, step.src[1], x, step.dst],
+                    params: vec![m as u32, k as u32, n as u32, super::matrix::NO_BIAS],
+                    layout: None,
+                };
                 continue;
             }
             Layout::Joined(widths) => {

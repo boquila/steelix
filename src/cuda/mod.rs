@@ -32,6 +32,11 @@ mod residency;
 #[cfg(test)]
 mod rms_tests;
 mod schedule;
+#[cfg(all(
+    test,
+    any(target_arch = "x86_64", target_arch = "aarch64", feature = "wgpu")
+))]
+mod select_tests;
 mod storage;
 #[cfg(test)]
 mod tile_tests;
@@ -50,6 +55,7 @@ use cudarc::{
     },
     nvrtc::Ptx,
 };
+pub use pinned::PinnedInput;
 use schedule::Launch;
 use std::{collections::HashMap, sync::Arc};
 use storage::Storage;
@@ -165,7 +171,7 @@ fn dynamic_indices(plan: &Plan, launches: &[Launch]) -> bool {
         .any(|op| op.needs_index_flag() && plan.slots[op.buffers[1]].initial.is_none())
 }
 
-fn load() -> Result<Bound> {
+fn open_context() -> Result<(context::Restore, Arc<CudaContext>)> {
     let caller = context::Restore::loading()?;
     let mut version = 0;
     // SAFETY: the version query accepts a writable int before initialization.
@@ -180,6 +186,11 @@ fn load() -> Result<Bound> {
         ctx.compute_capability()? >= (7, 5),
         "Steelix requires CUDA compute capability 7.5 or newer"
     );
+    Ok((caller, ctx))
+}
+
+fn load() -> Result<Bound> {
+    let (caller, ctx) = open_context()?;
     // SAFETY: each compiled plan owns disjoint buffers and uses exactly
     // one private stream. Cross-stream events cannot enter its graph.
     unsafe { ctx.disable_event_tracking() };

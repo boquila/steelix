@@ -98,9 +98,12 @@ fn chain(a: &Launch, rest: &[Launch], last: &[bool]) -> Option<(Launch, usize)> 
             1,
         ));
     }
+    if a.entry == "matmul_pipeline" && b.entry == "elementwise_chain" {
+        return projection(a, b).map(|op| (op, 1));
+    }
     if a.entry == "matmul_pipeline" && b.entry == "binary_rows" && last[1] {
         let (tail, consumed) = elementwise(b, &rest[1..], &last[1..])?;
-        return projection(a, tail).map(|op| (op, 1 + consumed));
+        return projection(a, &tail).map(|op| (op, 1 + consumed));
     }
     elementwise(a, rest, last)
 }
@@ -161,7 +164,7 @@ fn elementwise(a: &Launch, rest: &[Launch], last: &[bool]) -> Option<(Launch, us
 // A row bias and either GELU or per-channel scaling plus a residual can
 // run on the product held in registers. Do not overwrite any input that
 // another tile could still be reading.
-fn projection(product: &Launch, tail: Launch) -> Option<Launch> {
+fn projection(product: &Launch, tail: &Launch) -> Option<Launch> {
     let &[m, k, n, NO_BIAS] = product.params.as_slice() else {
         return None;
     };

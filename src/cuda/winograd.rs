@@ -105,9 +105,17 @@ pub(super) fn pack(plan: &mut Plan, launches: &mut [Launch]) {
         slot.size = weights.len();
         remaining -= slot.size;
         let tiles = pixels / (h * w) * h.div_ceil(2) * w.div_ceil(2);
-        let wide = k.is_multiple_of(16) && n.is_multiple_of(32);
-        let width = if wide { 32 } else { 16 };
-        op.entry = if wide { "wino_fused" } else { "wino_short" };
+        let (entry, width) = if k.is_multiple_of(32)
+            && n.is_multiple_of(64)
+            && tiles.div_ceil(8) * (n / 64) >= 128
+        {
+            ("wino_wide", 64)
+        } else if k.is_multiple_of(16) && n.is_multiple_of(32) {
+            ("wino_fused", 32)
+        } else {
+            ("wino_short", 16)
+        };
+        op.entry = entry;
         op.blocks = tiles.div_ceil(8) * (n / width);
         op.threads = 4 * width;
         op.params.clear();
@@ -234,6 +242,25 @@ mod tests {
     }
 
     #[test]
+    fn large_grid_can_share_input_tiles_between_more_filters() -> Result<()> {
+        for (height, k, n, entry, width) in [
+            (39, 96, 64, "wino_wide", 64),
+            (5, 96, 64, "wino_fused", 32),
+            (39, 48, 64, "wino_fused", 32),
+            (39, 96, 96, "wino_fused", 32),
+        ] {
+            let mut p = convolution([3, height, 35, k], n);
+            let (mut ops, _) = schedule::lower(&p, &[])?;
+            pack(&mut p, &mut ops);
+            assert_eq!(ops[0].entry, entry);
+            let tiles = 3 * height.div_ceil(2) * 18;
+            assert_eq!(ops[0].blocks as usize, tiles.div_ceil(8) * (n / width));
+            assert_eq!(ops[0].threads as usize, 4 * width);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn filter_transform_preserves_cancellation_residue() {
         // In FP32 the outer taps sum to the negated center tap after rounding.
         for (stride, plane) in [(1, 1), (3, 4)] {
@@ -290,7 +317,13 @@ mod tests {
     #[test]
     #[ignore = "requires an NVIDIA CUDA device"]
     fn odd_sizes_and_partial_tiles_match_cpu() -> Result<()> {
-        for (shape, channels) in [(INPUT, 64), (NARROW, 16), ([3, 5, 11, 32], 48)] {
+        for (shape, channels) in [
+            (INPUT, 64),
+            (NARROW, 16),
+            ([3, 5, 11, 32], 48),
+            ([3, 39, 35, 96], 64),
+            ([2, 27, 25, 32], 192),
+        ] {
             let plan = convolution(shape, channels);
             let output = plan.output_shapes[0].clone();
             let len = output.iter().product();

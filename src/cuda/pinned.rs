@@ -1,25 +1,90 @@
-//! Lend CUDA results from one bounded, page-locked allocation per plan.
-use super::{CudaContext, CudaStream, Plan, Storage, Tensor};
+//! Reusable page-locked host memory for CUDA uploads and readback.
+use super::{CudaContext, CudaStream, Plan, Storage, Tensor, context::Restore, open_context};
+use crate::Result;
+use anyhow::{Context, ensure};
 use cudarc::driver::{DriverError, PinnedHostSlice};
 use std::{ptr::NonNull, sync::Arc};
+
+const MAX_FLOATS: usize = 64 * 1024 * 1024 / size_of::<f32>();
 
 struct Pages {
     allocation: PinnedHostSlice<f32>,
     base: NonNull<f32>,
 }
 
-// SAFETY: CUDA owns these pages at a stable address. Only the executable
-// writes to them and only through an exclusive borrow of Readback. No
-// reader can retain a Tensor or its Arc across the next exclusive borrow.
+// SAFETY: the CUDA allocation owns these pages at a stable address. Input
+// writes require an exclusive borrow. Readback views are private to the
+// executable and cannot outlive its shared borrow or overlap the next run.
 unsafe impl Send for Pages {}
 unsafe impl Sync for Pages {}
 impl std::panic::RefUnwindSafe for Pages {}
 
+impl Pages {
+    fn zeroed(ctx: &Arc<CudaContext>, len: usize) -> Result<Self> {
+        // SAFETY: both callers bound len. Use cacheable host pages for
+        // ordinary reads and writes. Initialize before creating any slices.
+        let mut allocation = unsafe { ctx.alloc_pinned_with_flags::<f32>(len, 0) }
+            .context("could not allocate CUDA pinned memory")?;
+        let base = NonNull::new(allocation.as_mut_ptr()?).context("null CUDA pinned memory")?;
+        // SAFETY: exclusively owned aligned allocation with space for len floats.
+        unsafe { base.as_ptr().write_bytes(0, len) };
+        Ok(Self { allocation, base })
+    }
+}
+
 impl AsRef<[f32]> for Pages {
     fn as_ref(&self) -> &[f32] {
-        // SAFETY: initialized before constructing the views. The executable
-        // lends them only after the private stream completes successfully.
+        // SAFETY: initialized before constructing views. Input writes use
+        // exclusive borrows. Readback follows a completed stream wait.
         unsafe { std::slice::from_raw_parts(self.base.as_ptr(), self.allocation.len()) }
+    }
+}
+
+/// A reusable, page-locked host buffer for one FP32 input.
+///
+/// Write the next input directly into [Self::as_mut_slice] and pass
+/// [Self::as_slice] to [crate::Session::infer]. CUDA can upload these pages
+/// directly. Copying an existing slice into this buffer may cost more than
+/// passing that slice to the session.
+pub struct PinnedInput {
+    pages: Pages,
+    // Restore the caller after the pages and their CUDA context are dropped.
+    restore: Option<Restore>,
+}
+
+impl PinnedInput {
+    /// Allocate `len` zeroed floats on the host. Each buffer is limited to
+    /// 64 MiB. Returns an error for zero length, unavailable CUDA or a failed
+    /// page lock. Allocate once and reuse across calls.
+    pub fn new(len: usize) -> Result<Self> {
+        ensure!(
+            (1..=MAX_FLOATS).contains(&len),
+            "CUDA pinned input requires 1 to {MAX_FLOATS} floats"
+        );
+        let (_caller, ctx) = open_context()?;
+        Ok(Self {
+            pages: Pages::zeroed(&ctx, len)?,
+            restore: None,
+        })
+    }
+
+    /// Borrow the current input. The session finishes its upload before returning.
+    pub fn as_slice(&self) -> &[f32] {
+        self.pages.as_ref()
+    }
+
+    /// Borrow the entire buffer to prepare the next input.
+    pub fn as_mut_slice(&mut self) -> &mut [f32] {
+        // SAFETY: the exclusive borrow prevents outstanding input views.
+        unsafe {
+            std::slice::from_raw_parts_mut(self.pages.base.as_ptr(), self.pages.allocation.len())
+        }
+    }
+}
+
+impl Drop for PinnedInput {
+    fn drop(&mut self) {
+        self.restore = Restore::bind(self.pages.allocation.context()).unwrap_or_default();
     }
 }
 
@@ -35,16 +100,10 @@ impl Readback {
         })?;
         // Small copies use the ordinary host path. Cap page-locked output
         // storage at 64 MiB per executable and fall back under memory pressure.
-        if !(64 * 1024..=16 * 1024 * 1024).contains(&len) {
+        if !(64 * 1024..=MAX_FLOATS).contains(&len) {
             return None;
         }
-        // SAFETY: initialize the allocation before creating any Rust slices.
-        // Use cacheable host pages for reading (no WRITE_COMBINED flag).
-        let mut allocation = unsafe { ctx.alloc_pinned_with_flags::<f32>(len, 0) }.ok()?;
-        let base = NonNull::new(allocation.as_mut_ptr().ok()?)?;
-        // SAFETY: base covers len floats and is exclusively owned here.
-        unsafe { base.as_ptr().write_bytes(0, len) };
-        let pages = Arc::new(Pages { allocation, base });
+        let pages = Arc::new(Pages::zeroed(ctx, len).ok()?);
         let mut views = Vec::with_capacity(plan.output_shapes.len());
         let mut offset = 0;
         for shape in &plan.output_shapes {
@@ -88,10 +147,48 @@ impl Readback {
 mod tests {
     use super::*;
     use crate::{
-        Result, TensorData,
+        Result, Session, TensorData,
         backend::{Activation, Backend, ImportedPlan, Op, Slot, Step},
-        cuda::Cuda,
+        cuda::{Cuda, context_tests::caller},
     };
+
+    #[test]
+    fn invalid_lengths_are_rejected_before_driver_setup() {
+        for len in [0, MAX_FLOATS + 1, usize::MAX] {
+            let err = PinnedInput::new(len).err().unwrap();
+            assert!(err.to_string().contains("pinned input requires"));
+        }
+    }
+
+    #[test]
+    #[ignore = "requires an NVIDIA CUDA device"]
+    fn pinned_input_replays_and_restores_each_callers_context() -> Result<()> {
+        for bound in [false, true] {
+            let mut input = caller(bound, || PinnedInput::new(2))?;
+            let input = caller(!bound, move || {
+                let mut session = Session::builder()
+                    .with_backend(Cuda)
+                    .commit_from_file("tests/fixtures/linear.onnx")?;
+                assert_eq!(input.as_slice(), [0., 0.]);
+                let base = input.as_slice().as_ptr();
+                for (values, expected) in
+                    [([2., -3.], [-9., -11., -13.]), ([-1., 4.], [16., 18., 20.])]
+                {
+                    input.as_mut_slice().copy_from_slice(&values);
+                    let y = session.infer(input.as_slice())?;
+                    assert_eq!(y["y"].as_slice(), expected);
+                    assert_eq!(input.as_slice().as_ptr(), base);
+                    assert_eq!(input.as_slice(), values);
+                }
+                Ok(input)
+            })?;
+            caller(bound, move || {
+                drop(input);
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
 
     fn relu_with_aliases(n: usize) -> ImportedPlan {
         ImportedPlan(Plan {

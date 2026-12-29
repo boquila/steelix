@@ -44,6 +44,42 @@ Each compiled plan can reserve up to 64 MiB of page-locked host memory for large
 
 Run `cargo test --locked --features cuda --test inference on_cuda -- --ignored --test-threads=1` to check a local GPU with the included models.
 
+### Reuse a CUDA input buffer
+
+Use `PinnedInput` when you can prepare one `f32` input directly in the buffer. If you already have a slice of floats, pass it to `session.infer`. An extra copy can erase the speedup.
+
+```rust
+use steelix::{
+    Session,
+    cuda::{Cuda, PinnedInput},
+};
+
+fn main() -> steelix::Result<()> {
+    let mut session = Session::builder()
+        .with_backend(Cuda)
+        .commit_from_file("tests/fixtures/linear.onnx")?;
+    let len = session.inputs()[0].shape().iter().product();
+    let mut input = PinnedInput::new(len)?;
+
+    for sample in [[255_u8, 0], [64, 128]] {
+        for (dst, byte) in input.as_mut_slice().iter_mut().zip(sample) {
+            *dst = f32::from(byte) / 255.0;
+        }
+        let outputs = session.infer(input.as_slice())?;
+        println!("{:?}", outputs["y"].as_slice());
+    }
+    Ok(())
+}
+```
+
+`len` counts floats, including the batch. CUDA locks these pages in system RAM so it can upload them directly. Each buffer is limited to 64 MiB. Allocation can fail under memory pressure.
+
+## What stays on the GPU
+
+The CPU prepares inputs before upload, including [some embedding lookups](#multiple-inputs). After upload, each fixed-shape CUDA or WGPU run keeps intermediate tensors on the GPU. The CPU submits work and waits for outputs and any index error flag.
+
+Steelix can split [batches](#batches) into separate runs. For [data-dependent shapes](#data-dependent-shapes), WGPU may ask the CPU to grow buffers and retry. CUDA requires fixed shapes.
+
 ## Run a model
 
 Use row-major order matching `session.inputs()[0].shape()`, including the batch.

@@ -24,6 +24,36 @@ fn packable_bf16(values: &[f32]) -> bool {
     }) == 0
 }
 
+// The shared row-selection pass can reduce a projection to a single
+// row. Require tiled FP32 products so that a smaller grid never changes
+// the original 256-term accumulation order or switches off Tensor Cores.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", feature = "wgpu"))]
+pub(super) fn tiled_projections(plan: &Plan) -> bool {
+    let mut found = false;
+    for step in &plan.steps {
+        let crate::backend::Op::MatMul { m, k, n } = step.op else {
+            continue;
+        };
+        // On short sequences the extra selections cost more than the saved rows.
+        if m < 256 || k < 32 || !k.is_multiple_of(16) || n < 16 || !n.is_multiple_of(4) {
+            return false;
+        }
+        if k.is_multiple_of(128)
+            && n.is_multiple_of(32)
+            && step.len == m * n
+            && plan.slots[step.src[1]].initial.as_deref().is_some_and(|w| {
+                w.len() == k * n
+                    && w.get(..32).is_some_and(packable_bf16)
+                    && packable_bf16(&w[32..])
+            })
+        {
+            return false;
+        }
+        found = true;
+    }
+    found
+}
+
 // Each pair of rows becomes one row of packed words. Load a complete
 // chunk before writing it, as the first output row overlaps its input.
 fn pack_rows(weights: &mut Vec<f32>, n: usize) {
@@ -130,6 +160,63 @@ fn projections(a: &Launch, rest: &[Launch]) -> Option<Launch> {
     })
 }
 
+// Batch two or three projections of a common input panel in the same grid.
+// One block still owns one 16x32 tile of a single output. All weights are
+// immutable, and no output may overlap another operand in the group.
+fn panel_group(a: &Launch, rest: &[Launch]) -> Option<(Launch, usize)> {
+    let source = a.buffers[0];
+    let matches = |op: &Launch| {
+        op.entry == "matmul_panels"
+            && op.buffers[0] == source
+            && op.params[..2] == a.params[..2]
+            && scan_panels(&op.params) == scan_panels(&a.params)
+    };
+    let b = rest.first().filter(|op| matches(op))?;
+    let c = rest.get(1).filter(|op| matches(op));
+    let mut buffers = vec![
+        source,
+        a.buffers[2],
+        a.buffers[1],
+        b.buffers[1],
+        c.unwrap_or(a).buffers[1],
+    ];
+    for op in [Some(a), Some(b), c].into_iter().flatten() {
+        let dst = op.buffers[3];
+        if buffers.contains(&dst) {
+            return None;
+        }
+        buffers.push(dst);
+    }
+    // A pair's third column range is empty. Supply a valid unused pointer.
+    if c.is_none() {
+        buffers.push(a.buffers[3]);
+    }
+    let params = vec![
+        a.params[0],
+        a.params[1],
+        a.params[2],
+        b.params[2],
+        c.map_or(0, |op| op.params[2]),
+        a.params[3],
+    ];
+    Some((
+        Launch {
+            entry: "matmul_panels_group",
+            blocks: a.blocks + b.blocks + c.map_or(0, |op| op.blocks),
+            threads: 128,
+            buffers,
+            params,
+            layout: None,
+        },
+        1 + usize::from(c.is_some()),
+    ))
+}
+
+fn scan_panels(params: &[u32]) -> bool {
+    let (m, k, n) = (params[0], params[1], params[2]);
+    m >= 384 && m.is_multiple_of(16) && k >= 384 && n >= 256
+}
+
 // Smaller row tiles expose more parallel work on small grids. Split
 // products already distribute the dot product across blocks, so shrink
 // those tiles only when this also avoids an empty half of the last tile.
@@ -165,30 +252,34 @@ pub(super) fn split(
         // A constant matrix maps bit-identical rows to the same output.
         // Scan the live input on every replay. Only adjacent
         // projections reading the same matrix can share the scan.
-        if op.entry == "matmul_panels"
-            && let &[m, k, n, _] = op.params.as_slice()
-            && m >= 384
-            && m.is_multiple_of(16)
-            && k >= 384
-            && n >= 256
-        {
-            let source = op.buffers[0];
-            let identity = (source, m, k);
-            if previous != Some(identity) {
-                workspace = workspace.max(m / 4);
-                result.push(Launch {
-                    entry: "panel_changes",
-                    blocks: m / 4,
-                    threads: 128,
-                    buffers: vec![source, scratch],
-                    params: vec![k],
-                    layout: None,
-                });
+        if op.entry == "matmul_panels" {
+            if scan_panels(&op.params) {
+                let (m, k) = (op.params[0], op.params[1]);
+                let source = op.buffers[0];
+                let identity = (source, m, k);
+                if previous != Some(identity) {
+                    workspace = workspace.max(m / 4);
+                    result.push(Launch {
+                        entry: "panel_changes",
+                        blocks: m / 4,
+                        threads: 128,
+                        buffers: vec![source, scratch],
+                        params: vec![k],
+                        layout: None,
+                    });
+                }
+                previous = Some(identity);
+                op.buffers[2] = scratch;
+                op.params[3] = 1;
+            } else {
+                previous = None;
             }
-            previous = Some(identity);
-            op.buffers[2] = scratch;
-            op.params[3] = 1;
-            result.push(op);
+            if let Some((group, consumed)) = panel_group(&op, iter.as_slice()) {
+                result.push(group);
+                let _ = iter.nth(consumed - 1);
+            } else {
+                result.push(op);
+            }
             continue;
         }
         previous = None;

@@ -17,7 +17,10 @@ pub(super) struct Launch {
 
 impl Launch {
     pub fn tensor(&self) -> bool {
-        matches!(self.entry, "matmul_panels" | "panel_changes")
+        matches!(
+            self.entry,
+            "matmul_panels" | "matmul_panels_group" | "panel_changes"
+        )
     }
 
     pub fn needs_index_flag(&self) -> bool {
@@ -220,6 +223,37 @@ fn launch(
                 "gather",
                 vec![len, width as u32, inner as u32, indices as u32, mode],
             )
+        }
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64", feature = "wgpu"))]
+        Op::BiasGelu { width, kind } => {
+            let post = match kind {
+                Map::Gelu => GELU,
+                Map::ErfGelu => ERF_GELU,
+                Map::TanhGelu => TANH_GELU,
+                _ => bail!("invalid GELU activation"),
+            };
+            let x = step.src[0];
+            let mut op = linear(
+                "elementwise_chain",
+                vec![len, ADD, width as u32, post, len, 0],
+            );
+            op.buffers = vec![x, step.src[1], x, x, step.dst];
+            op
+        }
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64", feature = "wgpu"))]
+        Op::BiasResidual { width, scaled } => {
+            let width = width as u32;
+            let (post, period, z) = if scaled {
+                (MUL, width, step.src[3])
+            } else {
+                (ADD, len, step.src[2])
+            };
+            let mut op = linear(
+                "elementwise_chain",
+                vec![len, ADD, width, post, period, u32::from(scaled)],
+            );
+            op.buffers = vec![step.src[0], step.src[1], z, step.src[2], step.dst];
+            op
         }
         Op::Remap { inner } => {
             // Imported maps and direct constants already have checked indices.

@@ -2,7 +2,7 @@
 use cuda_device::{
     SharedArray,
     convert::{cvt_bf16x2_f32, cvt_f32x2_bf16x2, cvt_rz_bf16x2_f32},
-    kernel, thread,
+    device, kernel, thread,
     vector::{F32x4, U32x4},
     warp,
     wmma::mma_m16n8k16_f32_bf16,
@@ -106,16 +106,74 @@ pub unsafe fn matmul_panels(
     n: u32,
     reuse: u32,
 ) {
-    static mut SUMS: SharedArray<F32x4, { WARPS as usize * 128 }> = SharedArray::UNINIT;
-    let sums = unsafe { SharedArray::as_raw_mut_ptr(&raw mut SUMS) };
     let block = thread::blockIdx_x();
-    let down = m.div_ceil(16);
     let across = n / 32;
     let tile = block / across;
+    let col = block % across * 32;
+    unsafe { project(a, b, flags, dst, m, k, n, reuse, tile, col) };
+}
+
+/// Combine independent products of the same left matrix. Adjacent blocks
+/// traverse all the projections of a row tile before starting the next tile.
+///
+/// # Safety
+/// Same dimensions, alignment, reuse and buffer conditions as [`matmul_panels`]
+/// for each product with its own n. Outputs must be disjoint from all other
+/// buffers. Use n2 = 0 for a pair, in which case b2 and d2 are ignored.
+/// Launch ceil(m/16) * ((n0+n1+n2)/32) blocks of 128 threads.
+#[kernel]
+pub unsafe fn matmul_panels_group(
+    a: *const f32,
+    flags: *const u32,
+    b0: *const u32,
+    b1: *const u32,
+    b2: *const u32,
+    d0: *mut f32,
+    d1: *mut f32,
+    d2: *mut f32,
+    m: u32,
+    k: u32,
+    n0: u32,
+    n1: u32,
+    n2: u32,
+    reuse: u32,
+) {
+    let block = thread::blockIdx_x();
+    let across = (n0 + n1 + n2) / 32;
+    let tile = block / across;
+    let col = block % across * 32;
+    // Projection boundaries are whole 32-column tiles, so this selection
+    // is uniform across a block and each product keeps its original stride.
+    let (b, dst, n, local) = if col < n0 {
+        (b0, d0, n0, col)
+    } else if col < n0 + n1 {
+        (b1, d1, n1, col - n0)
+    } else {
+        (b2, d2, n2, col - n0 - n1)
+    };
+    unsafe { project(a, b, flags, dst, m, k, n, reuse, tile, local) };
+}
+
+// One 16 by 32 tile with identical reduction order in both entry points.
+#[device]
+unsafe fn project(
+    a: *const f32,
+    b: *const u32,
+    flags: *const u32,
+    dst: *mut f32,
+    m: u32,
+    k: u32,
+    n: u32,
+    reuse: u32,
+    tile: u32,
+    col: u32,
+) {
+    static mut SUMS: SharedArray<F32x4, { WARPS as usize * 128 }> = SharedArray::UNINIT;
+    let sums = unsafe { SharedArray::as_raw_mut_ptr(&raw mut SUMS) };
+    let down = m.div_ceil(16);
     if reuse != 0 && !unsafe { starts(flags, tile) } {
         return;
     }
-    let col = block % across * 32;
     let warp = thread::threadIdx_x() / 32;
     let lane = warp::lane_id();
     let group = lane / 4;

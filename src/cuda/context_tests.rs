@@ -7,7 +7,7 @@ use cudarc::driver::{CudaContext, result};
 
 // Each operation gets a fresh thread. A separate context on the same GPU
 // makes accidental binding of Steelix's primary context observable.
-fn caller<T: Send + 'static>(
+pub(super) fn caller<T: Send + 'static>(
     bound: bool,
     operation: impl FnOnce() -> Result<T> + Send + 'static,
 ) -> Result<T> {
