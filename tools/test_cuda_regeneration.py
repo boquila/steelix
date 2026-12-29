@@ -31,7 +31,7 @@ class CudaRegeneration(unittest.TestCase):
 
     @staticmethod
     def fake_build(arch, *flags):
-        return f".target {arch}\n.visible .entry test() {{ ret; }}\n"
+        return f".version 7.0\n.target {arch}\n.address_size 64\n.visible .entry test() {{ ret; }}\n"
 
     def invoke(self, *args):
         with patch.object(sys, "argv", ["regenerate.py", *args]):
@@ -64,7 +64,37 @@ class CudaRegeneration(unittest.TestCase):
                 self.path.write_bytes(damaged)
                 self.verify()
 
-    def test_wrong_target_even_with_valid_checksums(self):
-        self.path.write_bytes(self.targets[1][0].read_bytes())
-        with self.assertRaisesRegex(SystemExit, "incomplete"):
-            self.verify()
+    def test_incompatible_headers_even_with_valid_checksums(self):
+        for path, arch, _ in self.targets:
+            original = path.read_bytes()
+            for old, new in (
+                (".version 7.0", ".version 9.0"),
+                (f".target {arch}", ".target sm_90"),
+                (".address_size 64", ".address_size 32"),
+                (".version 7.0", ""),
+            ):
+                with self.subTest(arch=arch, old=old, new=new):
+                    body = self.fake_build(arch).replace(old, new)
+                    stamped = regenerate.source_stamp() + regenerate.ptx_stamp(body) + body
+                    path.write_bytes(stamped.encode())
+                    with self.assertRaisesRegex(SystemExit, "Incompatible PTX"):
+                        self.verify()
+            path.write_bytes(original)
+
+    def test_incompatible_compiler_output_preserves_existing_bundles(self):
+        originals = {path: path.read_bytes() for path, _, _ in self.targets}
+        generated = regenerate.HERE / "steelix_kernels.ptx"
+
+        def compile_ptx(command, **kwargs):
+            if "--arch" in command:
+                arch = command[command.index("--arch") + 1]
+                body = "// fresh compiler output\n" + self.fake_build(arch)
+                if arch == self.targets[1][1]:
+                    body = body.replace(".version 7.0", ".version 9.0")
+                generated.write_bytes(body.encode())
+
+        self.run_command.side_effect = compile_ptx
+        with self.assertRaisesRegex(SystemExit, "Incompatible PTX"):
+            self.invoke()
+        for path, original in originals.items():
+            self.assertEqual(path.read_bytes(), original)

@@ -30,8 +30,18 @@ def ptx_stamp(text):
     return "// Steelix PTX SHA-256 " + hashlib.sha256(text.encode("utf-8")).hexdigest() + "\n"
 
 
-def has_kernels(text, arch):
-    return f".target {arch}" in text.splitlines() and ".visible .entry " in text
+def check_kernels(text, arch, path):
+    # Review compiler changes that could raise the minimum driver version
+    # or change the 64-bit pointer arguments used by the host.
+    expected = [".version 7.0", f".target {arch}", ".address_size 64"]
+    header = [
+        line.strip() for line in text.splitlines()
+        if line.lstrip().startswith((".version", ".target", ".address_size"))
+    ]
+    if header != expected:
+        raise SystemExit(f"Incompatible PTX in {path}. Expected {', '.join(expected)}.")
+    if ".visible .entry " not in text:
+        raise SystemExit(f"No CUDA kernels in {path}.")
 
 
 def verify_bundle(path, stamp, arch):
@@ -40,8 +50,9 @@ def verify_bundle(path, stamp, arch):
             source, expected, body = ptx.readline(), ptx.readline(), ptx.read()
     except (OSError, UnicodeError) as error:
         raise SystemExit(f"Cannot read {path}. Run python tools/cuda/regenerate.py.") from error
-    if source != stamp or expected != ptx_stamp(body) or not has_kernels(body, arch):
+    if source != stamp or expected != ptx_stamp(body):
         raise SystemExit(f"Stale or incomplete {path}. Run python tools/cuda/regenerate.py.")
+    check_kernels(body, arch, path)
 
 
 def build(arch, *flags):
@@ -55,8 +66,9 @@ def build(arch, *flags):
     )
     generated = HERE / "steelix_kernels.ptx"
     text = generated.read_text(encoding="utf-8")
-    if generated.stat().st_mtime_ns < source.stat().st_mtime_ns or not has_kernels(text, arch):
+    if generated.stat().st_mtime_ns < source.stat().st_mtime_ns:
         raise SystemExit(f"Expected freshly generated {arch} kernels in {generated}")
+    check_kernels(text, arch, generated)
     return text
 
 
