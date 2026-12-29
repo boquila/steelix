@@ -32,7 +32,7 @@ fn main() -> steelix::Result<()> {
 }
 ```
 
-Steelix uses a private CUDA stream and restores the calling thread’s CUDA context after loading, running or dropping a session. Reuse a session for a fixed input shape. Steelix keeps weights and working buffers on the GPU and replays the operation sequence as a CUDA graph. Steelix reports missing drivers and unsupported operations when compiling a plan. An error in a conditional branch can surface when that branch is selected. CUDA currently excludes data-dependent shapes, cached causal attention and quantized matrix products. You can select CPU or WGPU explicitly.
+Steelix uses a private CUDA stream and restores the calling thread’s CUDA context after loading, running or dropping a session. Reuse a session for a fixed input shape. Steelix keeps weights and working buffers on the GPU and replays the operation sequence as a CUDA graph. Steelix reports missing drivers and unsupported operations when compiling a plan. An error in a conditional branch can surface when that branch is selected. CUDA currently excludes data-dependent shapes, cached causal attention, quantization and dequantization operators, and some packed embedding tables and projections. You can select CPU or WGPU explicitly.
 
 On GPUs with compute capability 8.0 or later, eligible matrix products use Tensor Cores, dedicated hardware for multiplying matrices. Steelix packs a constant matrix only when each weight fits exactly in the 16-bit BF16 format. Nonzero weights with magnitudes below 2⁻¹²⁶ or above 2⁶⁴ stay in 32-bit floats. It splits each 32-bit input into three parts and accumulates their products in 32-bit floats. Rounding and the treatment of very small values can differ from CPU and WGPU.
 
@@ -76,7 +76,7 @@ fn main() -> steelix::Result<()> {
 
 ## What stays on the GPU
 
-The CPU prepares inputs before upload, including [some embedding lookups](#multiple-inputs). After upload, each fixed-shape CUDA or WGPU run keeps intermediate tensors on the GPU. The CPU submits work and waits for outputs and any index error flag.
+The CPU prepares inputs before upload, including [some embedding lookups](#multiple-inputs). With a hardware adapter, each fixed-shape CUDA or WGPU run keeps intermediate tensors on the GPU after upload. The CPU submits work and waits for outputs and any index error flag.
 
 Steelix can split [batches](#batches) into separate runs. For [data-dependent shapes](#data-dependent-shapes), WGPU may ask the CPU to grow buffers and retry. CUDA requires fixed shapes.
 
@@ -218,7 +218,7 @@ let session = steelix::Session::builder()
 
 ## ONNX operators
 
-These limits apply to fixed-shape graphs. See also [data-dependent shapes](#data-dependent-shapes).
+These limits apply to fixed-shape graphs. See [CUDA limitations](#cuda) and [data-dependent shapes](#data-dependent-shapes).
 
 | Operators | Limits |
 | --- | --- |
@@ -297,4 +297,4 @@ python tools/compare.py yolo11n-seg.onnx --image photo.jpg
 | Seeded pixels | Omit `--image` |
 | [Quick check](../tools/ultralytics/README.md#try-one-change) | `python tools/quick.py yolo11n-seg --study hub` checks both backends against ONNX Runtime CPU. |
 | One build | Add `--batches 1 4 8`, optionally `--backend cpu`, `--backend wgpu` or `--backend cuda`. |
-| README plot | [Prepare models](performance-comparison.md#reproduce). Run the [Windows comparison](../tools/ultralytics/README.md#match-the-graphics-api) with `--windows-control`. |
+| README plot | [Prepare models](performance-comparison.md#reproduce). Run the [Windows comparison](../tools/ultralytics/README.md#match-the-graphics-api) with `--cuda --windows-control`. |

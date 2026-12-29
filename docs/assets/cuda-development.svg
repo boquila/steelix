@@ -1,0 +1,200 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="618" viewBox="0 0 900 618" role="img" aria-labelledby="title description">
+<title id="title">Steelix CUDA was faster than its first build in 15 of 15 cases</title><desc id="description">Median milliseconds per batch after warm-up. Lower is better. The same scale applies to all bars for a model. Diamonds mark the lowest unrounded times in each model and batch. Equal best times share the marker.</desc>
+<rect width="100%" height="100%" fill="#fff"/>
+<g font-family="Arial, Helvetica, Liberation Sans, sans-serif" font-size="14" style="font-variant-numeric:tabular-nums">
+<text x="18" y="33" font-size="24" fill="#172633" font-weight="700">Steelix CUDA was faster than its first build in 15 of 15 cases</text>
+<text x="18" y="60" font-size="16" fill="#435568">Median ms per batch after warm-up  ·  Other programs can affect small gaps.</text>
+<text x="882" y="60" font-size="16" fill="#172633" font-weight="700" text-anchor="end">↓  Lower is better</text>
+<rect x="18" y="83" width="17" height="12" fill="#215BA1"/>
+<text x="42" y="94" font-size="14" fill="#172633" font-weight="700">Steelix CUDA · first · 9f2cae8d</text>
+<rect x="303" y="83" width="17" height="12" fill="#B85400"/>
+<text x="327" y="94" font-size="14" fill="#172633" font-weight="700">Steelix CUDA · tuned · 6100b837</text>
+<rect x="8" y="115" width="884" height="36" rx="4" fill="#E9EFF4"/>
+<text x="18" y="139" font-size="15" fill="#172633" font-weight="700">Model</text>
+<text x="228" y="139" font-size="15" fill="#172633" font-weight="700" text-anchor="end">Build</text>
+<text x="242" y="139" font-size="15" fill="#172633" font-weight="700">Batch 1</text>
+<text x="445" y="139" font-size="14" fill="#435568" text-anchor="end">ms</text>
+<text x="459" y="139" font-size="15" fill="#172633" font-weight="700">Batch 4</text>
+<text x="662" y="139" font-size="14" fill="#435568" text-anchor="end">ms</text>
+<text x="676" y="139" font-size="15" fill="#172633" font-weight="700">Batch 8</text>
+<text x="879" y="139" font-size="14" fill="#435568" text-anchor="end">ms</text>
+<path stroke="#C9D5DE" d="M8 235h884"/>
+<text x="18" y="186" font-size="15" fill="#172633" font-weight="700">YOLO26n-seg</text>
+<text x="18" y="219" font-size="13" fill="#435568">0 – 17.41 ms</text>
+<text x="228" y="184" font-size="13" fill="#435568" text-anchor="end">First</text>
+<text x="228" y="212" font-size="13" fill="#435568" text-anchor="end">Tuned</text>
+<path d="M242 164v58" stroke="#90A5B6"/>
+<g><title>YOLO26n-seg, batch 1, Steelix CUDA · first · 9f2cae8d, 4.33 ms</title>
+<rect x="242" y="172" width="32.5646" height="14" fill="#215BA1"/>
+<text x="445" y="184" font-size="15" fill="#172633" text-anchor="end">4.33</text>
+</g>
+<g><title>YOLO26n-seg, batch 1, Steelix CUDA · tuned · 6100b837, 1.66 ms, fastest</title>
+<rect x="242" y="200" width="12.5248" height="14" fill="#B85400"/>
+<path fill="#172633" d="M383 202l5 5-5 5-5-5Z"/>
+<text x="445" y="212" font-size="15" fill="#172633" font-weight="700" text-anchor="end">1.66</text>
+</g>
+<path d="M459 164v58" stroke="#90A5B6"/>
+<g><title>YOLO26n-seg, batch 4, Steelix CUDA · first · 9f2cae8d, 10.09 ms</title>
+<rect x="459" y="172" width="75.8789" height="14" fill="#215BA1"/>
+<text x="662" y="184" font-size="15" fill="#172633" text-anchor="end">10.09</text>
+</g>
+<g><title>YOLO26n-seg, batch 4, Steelix CUDA · tuned · 6100b837, 4.06 ms, fastest</title>
+<rect x="459" y="200" width="30.5800" height="14" fill="#B85400"/>
+<path fill="#172633" d="M600 202l5 5-5 5-5-5Z"/>
+<text x="662" y="212" font-size="15" fill="#172633" font-weight="700" text-anchor="end">4.06</text>
+</g>
+<path d="M676 164v58" stroke="#90A5B6"/>
+<g><title>YOLO26n-seg, batch 8, Steelix CUDA · first · 9f2cae8d, 17.41 ms</title>
+<rect x="676" y="172" width="131.0000" height="14" fill="#215BA1"/>
+<text x="879" y="184" font-size="15" fill="#172633" text-anchor="end">17.41</text>
+</g>
+<g><title>YOLO26n-seg, batch 8, Steelix CUDA · tuned · 6100b837, 7.27 ms, fastest</title>
+<rect x="676" y="200" width="54.7118" height="14" fill="#B85400"/>
+<path fill="#172633" d="M817 202l5 5-5 5-5-5Z"/>
+<text x="879" y="212" font-size="15" fill="#172633" font-weight="700" text-anchor="end">7.27</text>
+</g>
+<path stroke="#C9D5DE" d="M8 319h884"/>
+<text x="18" y="270" font-size="15" fill="#172633" font-weight="700">SpeciesNet</text>
+<text x="18" y="303" font-size="13" fill="#435568">0 – 59.27 ms</text>
+<text x="228" y="268" font-size="13" fill="#435568" text-anchor="end">First</text>
+<text x="228" y="296" font-size="13" fill="#435568" text-anchor="end">Tuned</text>
+<path d="M242 248v58" stroke="#90A5B6"/>
+<g><title>SpeciesNet, batch 1, Steelix CUDA · first · 9f2cae8d, 19.50 ms</title>
+<rect x="242" y="256" width="43.1028" height="14" fill="#215BA1"/>
+<text x="445" y="268" font-size="15" fill="#172633" text-anchor="end">19.50</text>
+</g>
+<g><title>SpeciesNet, batch 1, Steelix CUDA · tuned · 6100b837, 4.14 ms, fastest</title>
+<rect x="242" y="284" width="9.1593" height="14" fill="#B85400"/>
+<path fill="#172633" d="M383 286l5 5-5 5-5-5Z"/>
+<text x="445" y="296" font-size="15" fill="#172633" font-weight="700" text-anchor="end">4.14</text>
+</g>
+<path d="M459 248v58" stroke="#90A5B6"/>
+<g><title>SpeciesNet, batch 4, Steelix CUDA · first · 9f2cae8d, 35.18 ms</title>
+<rect x="459" y="256" width="77.7578" height="14" fill="#215BA1"/>
+<text x="662" y="268" font-size="15" fill="#172633" text-anchor="end">35.18</text>
+</g>
+<g><title>SpeciesNet, batch 4, Steelix CUDA · tuned · 6100b837, 10.91 ms, fastest</title>
+<rect x="459" y="284" width="24.1117" height="14" fill="#B85400"/>
+<path fill="#172633" d="M600 286l5 5-5 5-5-5Z"/>
+<text x="662" y="296" font-size="15" fill="#172633" font-weight="700" text-anchor="end">10.91</text>
+</g>
+<path d="M676 248v58" stroke="#90A5B6"/>
+<g><title>SpeciesNet, batch 8, Steelix CUDA · first · 9f2cae8d, 59.27 ms</title>
+<rect x="676" y="256" width="131.0000" height="14" fill="#215BA1"/>
+<text x="879" y="268" font-size="15" fill="#172633" text-anchor="end">59.27</text>
+</g>
+<g><title>SpeciesNet, batch 8, Steelix CUDA · tuned · 6100b837, 20.79 ms, fastest</title>
+<rect x="676" y="284" width="45.9470" height="14" fill="#B85400"/>
+<path fill="#172633" d="M817 286l5 5-5 5-5-5Z"/>
+<text x="879" y="296" font-size="15" fill="#172633" font-weight="700" text-anchor="end">20.79</text>
+</g>
+<path stroke="#C9D5DE" d="M8 403h884"/>
+<text x="18" y="354" font-size="15" fill="#172633" font-weight="700">DINOv3</text>
+<text x="18" y="387" font-size="13" fill="#435568">0 – 8.74 ms</text>
+<text x="228" y="352" font-size="13" fill="#435568" text-anchor="end">First</text>
+<text x="228" y="380" font-size="13" fill="#435568" text-anchor="end">Tuned</text>
+<path d="M242 332v58" stroke="#90A5B6"/>
+<g><title>DINOv3, batch 1, Steelix CUDA · first · 9f2cae8d, 5.20 ms</title>
+<rect x="242" y="340" width="77.9225" height="14" fill="#215BA1"/>
+<text x="445" y="352" font-size="15" fill="#172633" text-anchor="end">5.20</text>
+</g>
+<g><title>DINOv3, batch 1, Steelix CUDA · tuned · 6100b837, 1.03 ms, fastest</title>
+<rect x="242" y="368" width="15.4837" height="14" fill="#B85400"/>
+<path fill="#172633" d="M383 370l5 5-5 5-5-5Z"/>
+<text x="445" y="380" font-size="15" fill="#172633" font-weight="700" text-anchor="end">1.03</text>
+</g>
+<path d="M459 332v58" stroke="#90A5B6"/>
+<g><title>DINOv3, batch 4, Steelix CUDA · first · 9f2cae8d, 6.67 ms</title>
+<rect x="459" y="340" width="99.9286" height="14" fill="#215BA1"/>
+<text x="662" y="352" font-size="15" fill="#172633" text-anchor="end">6.67</text>
+</g>
+<g><title>DINOv3, batch 4, Steelix CUDA · tuned · 6100b837, 2.04 ms, fastest</title>
+<rect x="459" y="368" width="30.5589" height="14" fill="#B85400"/>
+<path fill="#172633" d="M600 370l5 5-5 5-5-5Z"/>
+<text x="662" y="380" font-size="15" fill="#172633" font-weight="700" text-anchor="end">2.04</text>
+</g>
+<path d="M676 332v58" stroke="#90A5B6"/>
+<g><title>DINOv3, batch 8, Steelix CUDA · first · 9f2cae8d, 8.74 ms</title>
+<rect x="676" y="340" width="131.0000" height="14" fill="#215BA1"/>
+<text x="879" y="352" font-size="15" fill="#172633" text-anchor="end">8.74</text>
+</g>
+<g><title>DINOv3, batch 8, Steelix CUDA · tuned · 6100b837, 3.53 ms, fastest</title>
+<rect x="676" y="368" width="52.9718" height="14" fill="#B85400"/>
+<path fill="#172633" d="M817 370l5 5-5 5-5-5Z"/>
+<text x="879" y="380" font-size="15" fill="#172633" font-weight="700" text-anchor="end">3.53</text>
+</g>
+<path stroke="#C9D5DE" d="M8 487h884"/>
+<text x="18" y="438" font-size="15" fill="#172633" font-weight="700">Perch v2</text>
+<text x="18" y="471" font-size="13" fill="#435568">0 – 14.71 ms</text>
+<text x="228" y="436" font-size="13" fill="#435568" text-anchor="end">First</text>
+<text x="228" y="464" font-size="13" fill="#435568" text-anchor="end">Tuned</text>
+<path d="M242 416v58" stroke="#90A5B6"/>
+<g><title>Perch v2, batch 1, Steelix CUDA · first · 9f2cae8d, 6.18 ms</title>
+<rect x="242" y="424" width="55.0083" height="14" fill="#215BA1"/>
+<text x="445" y="436" font-size="15" fill="#172633" text-anchor="end">6.18</text>
+</g>
+<g><title>Perch v2, batch 1, Steelix CUDA · tuned · 6100b837, 1.87 ms, fastest</title>
+<rect x="242" y="452" width="16.6486" height="14" fill="#B85400"/>
+<path fill="#172633" d="M383 454l5 5-5 5-5-5Z"/>
+<text x="445" y="464" font-size="15" fill="#172633" font-weight="700" text-anchor="end">1.87</text>
+</g>
+<path d="M459 416v58" stroke="#90A5B6"/>
+<g><title>Perch v2, batch 4, Steelix CUDA · first · 9f2cae8d, 9.53 ms</title>
+<rect x="459" y="424" width="84.8924" height="14" fill="#215BA1"/>
+<text x="662" y="436" font-size="15" fill="#172633" text-anchor="end">9.53</text>
+</g>
+<g><title>Perch v2, batch 4, Steelix CUDA · tuned · 6100b837, 3.42 ms, fastest</title>
+<rect x="459" y="452" width="30.4230" height="14" fill="#B85400"/>
+<path fill="#172633" d="M600 454l5 5-5 5-5-5Z"/>
+<text x="662" y="464" font-size="15" fill="#172633" font-weight="700" text-anchor="end">3.42</text>
+</g>
+<path d="M676 416v58" stroke="#90A5B6"/>
+<g><title>Perch v2, batch 8, Steelix CUDA · first · 9f2cae8d, 14.71 ms</title>
+<rect x="676" y="424" width="131.0000" height="14" fill="#215BA1"/>
+<text x="879" y="436" font-size="15" fill="#172633" text-anchor="end">14.71</text>
+</g>
+<g><title>Perch v2, batch 8, Steelix CUDA · tuned · 6100b837, 5.75 ms, fastest</title>
+<rect x="676" y="452" width="51.2425" height="14" fill="#B85400"/>
+<path fill="#172633" d="M817 454l5 5-5 5-5-5Z"/>
+<text x="879" y="464" font-size="15" fill="#172633" font-weight="700" text-anchor="end">5.75</text>
+</g>
+<path stroke="#C9D5DE" d="M8 571h884"/>
+<text x="18" y="522" font-size="15" fill="#172633" font-weight="700">EmbeddingGemma</text>
+<text x="18" y="555" font-size="13" fill="#435568">0 – 24.54 ms</text>
+<text x="228" y="520" font-size="13" fill="#435568" text-anchor="end">First</text>
+<text x="228" y="548" font-size="13" fill="#435568" text-anchor="end">Tuned</text>
+<path d="M242 500v58" stroke="#90A5B6"/>
+<g><title>EmbeddingGemma, batch 1, Steelix CUDA · first · 9f2cae8d, 14.62 ms</title>
+<rect x="242" y="508" width="78.0529" height="14" fill="#215BA1"/>
+<text x="445" y="520" font-size="15" fill="#172633" text-anchor="end">14.62</text>
+</g>
+<g><title>EmbeddingGemma, batch 1, Steelix CUDA · tuned · 6100b837, 1.96 ms, fastest</title>
+<rect x="242" y="536" width="10.4546" height="14" fill="#B85400"/>
+<path fill="#172633" d="M383 538l5 5-5 5-5-5Z"/>
+<text x="445" y="548" font-size="15" fill="#172633" font-weight="700" text-anchor="end">1.96</text>
+</g>
+<path d="M459 500v58" stroke="#90A5B6"/>
+<g><title>EmbeddingGemma, batch 4, Steelix CUDA · first · 9f2cae8d, 16.50 ms</title>
+<rect x="459" y="508" width="88.0575" height="14" fill="#215BA1"/>
+<text x="662" y="520" font-size="15" fill="#172633" text-anchor="end">16.50</text>
+</g>
+<g><title>EmbeddingGemma, batch 4, Steelix CUDA · tuned · 6100b837, 3.48 ms, fastest</title>
+<rect x="459" y="536" width="18.5915" height="14" fill="#B85400"/>
+<path fill="#172633" d="M600 538l5 5-5 5-5-5Z"/>
+<text x="662" y="548" font-size="15" fill="#172633" font-weight="700" text-anchor="end">3.48</text>
+</g>
+<path d="M676 500v58" stroke="#90A5B6"/>
+<g><title>EmbeddingGemma, batch 8, Steelix CUDA · first · 9f2cae8d, 24.54 ms</title>
+<rect x="676" y="508" width="131.0000" height="14" fill="#215BA1"/>
+<text x="879" y="520" font-size="15" fill="#172633" text-anchor="end">24.54</text>
+</g>
+<g><title>EmbeddingGemma, batch 8, Steelix CUDA · tuned · 6100b837, 5.84 ms, fastest</title>
+<rect x="676" y="536" width="31.1704" height="14" fill="#B85400"/>
+<path fill="#172633" d="M817 538l5 5-5 5-5-5Z"/>
+<text x="879" y="548" font-size="15" fill="#172633" font-weight="700" text-anchor="end">5.84</text>
+</g>
+<path fill="#172633" d="M23 590l5 5-5 5-5-5Z"/>
+<text x="36" y="600" font-size="14" fill="#435568">Fastest in each batch, before rounding. Ties share the marker.</text>
+<text x="882" y="600" font-size="14" fill="#435568" text-anchor="end">One scale per model, starting at zero.</text>
+</g>
+</svg>

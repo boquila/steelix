@@ -635,6 +635,21 @@ def document(results):
         if coverage
         else "Windows heap counts unavailable."
     )
+    heap_activity = []
+    for model, _ in results:
+        for t in model["trials"]:
+            sample = (t.get("allocation_counters") or {}).get("heap")
+            if t["runtime"] != "steelix" or not sample or not sample["requests"]:
+                continue
+            name = MODELS[model["model"]][0]
+            device = api if t["backend"] == "wgpu" else "CPU"
+            heap_activity.append(
+                f"Steelix {device} on {name} at batch {t['batch']} made "
+                f"{sample['requests']:,} heap requests in {sample['runs']} calls. "
+                f"Rust accounted for {sample['rust_requests']:,} of them."
+            )
+    if heap_activity:
+        heap_note += "\n\n" + " ".join(heap_activity)
     accuracy = (
         f"{passed}/{len(checked)} runs passed the per-value check on all outputs."
     )
@@ -662,8 +677,10 @@ def document(results):
         graphics += f" WebGPU used CPU for parts of {' and '.join(cpu_ops)}."
     if text:
         graphics += " Steelix looked up EmbeddingGemma tokens on CPU before upload."
+    scope = ""
     if "cuda" in data:
-        graphics += " [CUDA timings, memory and accuracy](cuda.md)."
+        scope = ("The following charts cover CPU and WGPU comparisons. "
+                 "See [CUDA results](cuda.md) for CUDA timings, memory and output checks.\n\n")
         accuracy = "CPU and WGPU comparisons · " + accuracy
     reproduce = (
         "[Run the benchmark](../tools/ultralytics/README.md#match-the-graphics-api) · "
@@ -682,7 +699,7 @@ def document(results):
 
 [BoquilaHub](hub.md) · [Ultralytics](ultralytics.md) · [Other models](other.md) · [Linux and Apple CPU](cpu-simd.md) · [Reproduce](#reproduce)
 
-![Load, first result including load, warm median](assets/performance-load-times.png)
+{scope}![Load, first result including load, warm median](assets/performance-load-times.png)
 
 ![Mean, median, p95 and p99 per batch](assets/performance-latency.png)
 
@@ -710,7 +727,7 @@ def document(results):
 </details>
 
 <details>
-<summary>Accuracy · {passed}/{len(checked)} runs within tolerance</summary>
+<summary>Accuracy · {passed}/{len(checked)} runs within per-value tolerance</summary>
 
 ![Output errors](assets/performance-accuracy.png)
 
@@ -733,9 +750,9 @@ def document(results):
 | Checks | Absolute error ≤ `0.0001 × (1 + abs(reference))`. Tokens including padding · same limit on root mean square error across 768 values, cosine similarity ≥ 0.9999999. |
 | Timing | Median of {m["repeats"]} processes, rotating order. {m["warmup"]} warm-ups, {m["runs"]} calls. Nearest-rank percentiles. Other apps active. |
 | Scope | Preloaded inputs to host outputs. Startup includes reads and device setup. Checks may warm the shader cache. |
-| Memory | Startup plus 40 calls. DXGI samples every 5 ms may miss VRAM peaks. |
+| Memory | Startup plus 40 calls. Windows totals local video memory for the process across adapters. The sampler waits 5 ms between queries and may miss short peaks. |
 | Allocations | Separate Rust and [ASan](https://learn.microsoft.com/en-us/cpp/sanitizers/asan-runtime) builds, all threads. ASan resize = free + request. Controls · Rust, C, process and private heaps. |
-| ONNX Runtime | CPU requests may reuse memory. [Backing allocations](https://github.com/microsoft/onnxruntime/blob/402979a/onnxruntime/core/framework/bfc_arena.cc) include reserves, extensions and shrinkages. [WebGPU counts live buffers](https://github.com/microsoft/onnxruntime/blob/402979a/onnxruntime/core/providers/webgpu/allocator.cc#L47-L72). |
+| ONNX Runtime | CPU requests may reuse memory. [Backing allocations](https://github.com/microsoft/onnxruntime/blob/402979a/onnxruntime/core/framework/bfc_arena.cc) include reserves, extensions and shrinkages. [WebGPU counts live buffers](https://github.com/microsoft/onnxruntime/blob/402979a/onnxruntime/core/providers/webgpu/allocator.cc#L47-L72). The benchmark does not record cumulative WebGPU allocation counts. |
 
 </details>
 

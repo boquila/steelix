@@ -68,6 +68,10 @@ class CudaReport(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "output checks"):
             report.cuda_metrics(detector)
 
+    def test_short_latency_values_preserve_microseconds(self):
+        self.assertEqual(report.label("p99_ms", 1.1874), "1.187")
+        self.assertEqual(report.label("p99_ms", 1.1903), "1.190")
+
     def test_ratio_labels_match_the_bar_scale(self):
         self.assertEqual(report.label("relative", .75), "0.75×")
         self.assertEqual(report.label("relative", .998), "0.9980×")

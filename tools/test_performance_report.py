@@ -1326,6 +1326,7 @@ class ReportTests(unittest.TestCase):
         self.assertNotIn(key, trial_row(trial))
 
     def check_csv(self, path, trials):
+        observed = {}
         with path.open(encoding="utf-8") as file:
             for row, trial in zip(csv.DictReader(file), trials, strict=True):
                 self.assertEqual(
@@ -1333,8 +1334,25 @@ class ReportTests(unittest.TestCase):
                     {k: str(v) for k, v in trial_row(trial).items() if v is not None},
                 )
                 if row["runtime"] == "steelix" and row["measurement"] == "allocations":
-                    for metric in ("rust_allocations_per_call", "rust_reallocations_per_call", "asan_requests_per_call"):
+                    for metric in ("rust_allocations_per_call", "rust_reallocations_per_call"):
                         self.assertEqual(float(row[metric]), 0, (row["model"], row["backend"], row["batch"], metric))
+                    sample = trial["allocation_counters"]["heap"]
+                    self.assertEqual(float(row["asan_requests_per_call"]), sample["requests"] / sample["runs"])
+                    if sample["requests"]:
+                        observed[row["model"], trial["backend"], trial["batch"]] = tuple(
+                            sample[k] for k in ("requests", "frees", "bytes", "rust_requests", "rust_frees")
+                        )
+        # The calibrated ASan runs are separate from the Rust allocator runs.
+        # Pin their nonzero observations to the exact snapshot. Require zero
+        # on all other revisions and continue to score every observed count.
+        expected = {}
+        if (path.name == f"{STEM}.csv"
+                and self.raw["models"][0]["revision"] == "6100b837b3fd51c5490d706bbddaac833b181b1a"):
+            expected = {
+                ("perch-v2", "wgpu", 4): (49, 1, 21_770, 0, 0),
+                ("perch-v2", "wgpu", 8): (500, 20, 290_480, 40, 20),
+            }
+        self.assertEqual(observed, expected)
 
     def check_plots(self, report, out, prefix):
         expected = {

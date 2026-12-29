@@ -1,0 +1,89 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="552" viewBox="0 0 960 552" role="img" aria-labelledby="title description">
+<title id="title">Reusing GPU memory reduced three of five peaks in Steelix CUDA</title>
+<desc id="description">On a GeForce RTX 5080 at batch eight, the sampled GPU memory peak dropped by 192 MiB for YOLO26n-seg, 96 MiB for SpeciesNet and 64 MiB for Perch v2. DINOv3 and EmbeddingGemma tied. Peak system RAM changed by less than 0.33 MiB for every model. Top bars show the earlier code, bottom bars the version with range reuse. Values show median per-process peaks in MiB. Lower is better.</desc>
+<rect width="960" height="552" fill="#ffffff"/>
+<g font-family="Arial, Helvetica, sans-serif" fill="#172633" style="font-variant-numeric:tabular-nums">
+<text x="19" y="31" text-anchor="start" font-size="25" font-weight="700" fill="#172633">Reusing GPU memory reduced three of five peaks</text>
+<text x="19" y="57" text-anchor="start" font-size="16" font-weight="400" fill="#44586B">Steelix CUDA  ·  GeForce RTX 5080  ·  Batch 8  ·  Median peak in MiB  ·  Lower is better</text>
+<rect x="19" y="76" width="15.0000" height="12" fill="#354861"/>
+<text x="43" y="87" text-anchor="start" font-size="15" font-weight="700" fill="#172633">Before  027b40b</text>
+<rect x="216" y="76" width="15.0000" height="12" fill="#08765F"/>
+<text x="240" y="87" text-anchor="start" font-size="15" font-weight="700" fill="#172633">After  1758874</text>
+<text x="941" y="87" text-anchor="end" font-size="14" font-weight="400" fill="#44586B">Bars share a scale from 0 to 800 MiB</text>
+<rect x="0" y="104" width="960.0000" height="39" fill="#EFF4F7"/>
+<text x="19" y="129" text-anchor="start" font-size="16" font-weight="700" fill="#172633">Model</text>
+<text x="184" y="129" text-anchor="start" font-size="16" font-weight="700" fill="#172633">GPU memory</text>
+<text x="562" y="129" text-anchor="start" font-size="16" font-weight="700" fill="#172633">Change</text>
+<text x="640" y="129" text-anchor="start" font-size="16" font-weight="700" fill="#172633">System RAM</text>
+<rect x="0" y="206" width="960.0000" height="1" fill="#DFE8ED"/>
+<text x="19" y="180" text-anchor="start" font-size="16" font-weight="700" fill="#172633">YOLO26n-seg</text>
+<rect x="183" y="154" width="1.0000" height="41" fill="#A9BBC8"/>
+<rect x="184" y="156" width="224.6400" height="14" fill="#354861"/>
+<text x="415.64" y="168" text-anchor="start" font-size="15" font-weight="600" fill="#354861">576</text>
+<rect x="184" y="179" width="149.7600" height="14" fill="#08765F"/>
+<text x="340.76" y="191" text-anchor="start" font-size="15" font-weight="600" fill="#08765F">384</text>
+<rect x="639" y="154" width="1.0000" height="41" fill="#A9BBC8"/>
+<rect x="640" y="156" width="99.4035" height="14" fill="#354861"/>
+<text x="746.40" y="168" text-anchor="start" font-size="15" font-weight="600" fill="#354861">254.88</text>
+<rect x="640" y="179" width="99.3266" height="14" fill="#08765F"/>
+<text x="746.33" y="191" text-anchor="start" font-size="15" font-weight="600" fill="#08765F">254.68</text>
+<text x="592" y="180" text-anchor="middle" font-size="16" font-weight="700" fill="#08765F">−192</text>
+<rect x="0" y="207" width="960.0000" height="64" fill="#F7F9FA"/>
+<rect x="0" y="270" width="960.0000" height="1" fill="#DFE8ED"/>
+<text x="19" y="244" text-anchor="start" font-size="16" font-weight="700" fill="#172633">SpeciesNet</text>
+<rect x="183" y="218" width="1.0000" height="41" fill="#A9BBC8"/>
+<rect x="184" y="220" width="274.5600" height="14" fill="#354861"/>
+<text x="465.56" y="232" text-anchor="start" font-size="15" font-weight="600" fill="#354861">704</text>
+<rect x="184" y="243" width="237.1200" height="14" fill="#08765F"/>
+<text x="428.12" y="255" text-anchor="start" font-size="15" font-weight="600" fill="#08765F">608</text>
+<rect x="639" y="218" width="1.0000" height="41" fill="#A9BBC8"/>
+<rect x="640" y="220" width="152.7924" height="14" fill="#354861"/>
+<text x="799.79" y="232" text-anchor="start" font-size="15" font-weight="600" fill="#354861">391.78</text>
+<rect x="640" y="243" width="152.8701" height="14" fill="#08765F"/>
+<text x="799.87" y="255" text-anchor="start" font-size="15" font-weight="600" fill="#08765F">391.97</text>
+<text x="592" y="244" text-anchor="middle" font-size="16" font-weight="700" fill="#08765F">−96</text>
+<rect x="0" y="334" width="960.0000" height="1" fill="#DFE8ED"/>
+<text x="19" y="308" text-anchor="start" font-size="16" font-weight="700" fill="#172633">DINOv3</text>
+<rect x="183" y="282" width="1.0000" height="41" fill="#A9BBC8"/>
+<rect x="184" y="284" width="137.2800" height="14" fill="#354861"/>
+<text x="328.28" y="296" text-anchor="start" font-size="15" font-weight="600" fill="#354861">352</text>
+<rect x="184" y="307" width="137.2800" height="14" fill="#08765F"/>
+<text x="328.28" y="319" text-anchor="start" font-size="15" font-weight="600" fill="#08765F">352</text>
+<rect x="639" y="282" width="1.0000" height="41" fill="#A9BBC8"/>
+<rect x="640" y="284" width="91.9615" height="14" fill="#354861"/>
+<text x="738.96" y="296" text-anchor="start" font-size="15" font-weight="600" fill="#354861">235.80</text>
+<rect x="640" y="307" width="92.0118" height="14" fill="#08765F"/>
+<text x="739.01" y="319" text-anchor="start" font-size="15" font-weight="600" fill="#08765F">235.93</text>
+<text x="592" y="308" text-anchor="middle" font-size="16" font-weight="700" fill="#44586B">Tie</text>
+<rect x="0" y="335" width="960.0000" height="64" fill="#F7F9FA"/>
+<rect x="0" y="398" width="960.0000" height="1" fill="#DFE8ED"/>
+<text x="19" y="372" text-anchor="start" font-size="16" font-weight="700" fill="#172633">Perch v2</text>
+<rect x="183" y="346" width="1.0000" height="41" fill="#A9BBC8"/>
+<rect x="184" y="348" width="299.5200" height="14" fill="#354861"/>
+<text x="490.52" y="360" text-anchor="start" font-size="15" font-weight="600" fill="#354861">768</text>
+<rect x="184" y="371" width="274.5600" height="14" fill="#08765F"/>
+<text x="465.56" y="383" text-anchor="start" font-size="15" font-weight="600" fill="#08765F">704</text>
+<rect x="639" y="346" width="1.0000" height="41" fill="#A9BBC8"/>
+<rect x="640" y="348" width="213.9295" height="14" fill="#354861"/>
+<text x="860.93" y="360" text-anchor="start" font-size="15" font-weight="600" fill="#354861">548.54</text>
+<rect x="640" y="371" width="213.9881" height="14" fill="#08765F"/>
+<text x="860.99" y="383" text-anchor="start" font-size="15" font-weight="600" fill="#08765F">548.69</text>
+<text x="592" y="372" text-anchor="middle" font-size="16" font-weight="700" fill="#08765F">−64</text>
+<rect x="0" y="462" width="960.0000" height="1" fill="#DFE8ED"/>
+<text x="19" y="436" text-anchor="start" font-size="16" font-weight="700" fill="#172633">EmbeddingGemma</text>
+<rect x="183" y="410" width="1.0000" height="41" fill="#A9BBC8"/>
+<rect x="184" y="412" width="187.2000" height="14" fill="#354861"/>
+<text x="378.20" y="424" text-anchor="start" font-size="15" font-weight="600" fill="#354861">480</text>
+<rect x="184" y="435" width="187.2000" height="14" fill="#08765F"/>
+<text x="378.20" y="447" text-anchor="start" font-size="15" font-weight="600" fill="#08765F">480</text>
+<rect x="639" y="410" width="1.0000" height="41" fill="#A9BBC8"/>
+<rect x="640" y="412" width="221.5017" height="14" fill="#354861"/>
+<text x="868.50" y="424" text-anchor="start" font-size="15" font-weight="600" fill="#354861">567.95</text>
+<rect x="640" y="435" width="221.6289" height="14" fill="#08765F"/>
+<text x="868.63" y="447" text-anchor="start" font-size="15" font-weight="600" fill="#08765F">568.28</text>
+<text x="592" y="436" text-anchor="middle" font-size="16" font-weight="700" fill="#44586B">Tie</text>
+<text x="19" y="490" text-anchor="start" font-size="14" font-weight="400" fill="#44586B">Two runs per version, with the order reversed. Each process loaded the model, warmed up 10 times and ran 40 calls.</text>
+<text x="19" y="513" text-anchor="start" font-size="14" font-weight="400" fill="#44586B">Windows reported the peak working set and sampled GPU use across adapters. Brief GPU peaks can be missed.</text>
+<text x="19" y="536" text-anchor="start" font-size="14" font-weight="600" fill="#172633">Peak system RAM changed by less than 0.33 MiB for every model.</text>
+</g>
+</svg>

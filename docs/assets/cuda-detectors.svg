@@ -1,0 +1,72 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="469" viewBox="0 0 960 469" role="img" aria-labelledby="title description">
+<title id="title">All 991 detections scoring at least 0.001 matched</title>
+<desc id="description">All 991 detections at or above 0.001 in five models matched on both GPU backends. YOLO26n-pose matched all 21 detections at or above 0.001. Only rows scoring below 0.001 exceeded tolerance, including in the CPU check. YOLO26n-pose, Steelix CUDA, 935 values outside tolerance in 17 rows. YOLO26n-pose, Steelix WGPU (Vulkan), 935 values outside tolerance in 17 rows. YOLO26n-pose, ONNX Runtime CPU, optimizations off, 1,100 values outside tolerance in 20 rows. RT-DETR-L matched all 300 detections at or above 0.001. Two WGPU detections changed order. Both matched when checked individually. RT-DETR-L, Steelix CUDA, 0 values outside tolerance in 0 rows. RT-DETR-L, Steelix WGPU (Vulkan), 8 values outside tolerance in 2 rows. RT-DETR-L, ONNX Runtime CPU, optimizations off, 0 values outside tolerance in 0 rows.</desc>
+<rect x="0" y="0" width="960" height="469" fill="#fff"/>
+<g font-family="Arial, Helvetica, sans-serif" font-size="14" fill="#172633" style="font-variant-numeric:tabular-nums">
+<text x="18" y="34" text-anchor="start" font-size="25" font-weight="700" fill="#172633">All 991 detections scoring at least 0.001 matched</text>
+<text x="18" y="60" text-anchor="start" font-size="15" font-weight="400" fill="#435568">Batch 1   ·   Two of five detection models had differences outside tolerance before matching rows.</text>
+<text x="942" y="60" text-anchor="end" font-size="15" font-weight="700" fill="#172633">↓  Fewer is better</text>
+<rect x="0" y="76" width="960" height="39" fill="#EAF1F6"/>
+<text x="18" y="101" text-anchor="start" font-size="15" font-weight="700" fill="#172633">Runtime and backend</text>
+<text x="320" y="101" text-anchor="start" font-size="15" font-weight="700" fill="#172633">Values outside tolerance</text>
+<text x="686" y="101" text-anchor="start" font-size="15" font-weight="700" fill="#172633">Affected rows</text>
+<rect x="0" y="115" width="960" height="38" fill="#F4F7FA"/>
+<text x="18" y="140" text-anchor="start" font-size="16" font-weight="700" fill="#172633">YOLO26n-pose</text>
+<text x="210" y="140" text-anchor="start" font-size="15" font-weight="400" fill="#435568">Only rows scoring below 0.001 exceeded tolerance, including in the CPU check.</text>
+<path d="M320 158V250" stroke="#96ABBC"/>
+<path d="M686 158V250" stroke="#96ABBC"/>
+<g><title>YOLO26n-pose, Steelix CUDA, 935 values outside tolerance in 17 rows.</title>
+<rect x="18" y="167" width="13" height="13" fill="#B85400"/>
+<text x="41" y="178" text-anchor="start" font-size="14" font-weight="400" fill="#172633">Steelix CUDA</text>
+<rect x="320" y="166" width="231.200" height="14" fill="#B85400"/>
+<text x="651" y="178" text-anchor="end" font-size="15" font-weight="700" fill="#172633">935</text>
+<rect x="686" y="166" width="179.350" height="14" fill="#B85400"/>
+<text x="940" y="178" text-anchor="end" font-size="15" font-weight="700" fill="#172633">17</text>
+</g>
+<g><title>YOLO26n-pose, Steelix WGPU (Vulkan), 935 values outside tolerance in 17 rows.</title>
+<rect x="18" y="198" width="13" height="13" fill="#33DA72"/>
+<text x="41" y="209" text-anchor="start" font-size="14" font-weight="400" fill="#172633">Steelix WGPU (Vulkan)</text>
+<rect x="320" y="197" width="231.200" height="14" fill="#33DA72"/>
+<text x="651" y="209" text-anchor="end" font-size="15" font-weight="700" fill="#172633">935</text>
+<rect x="686" y="197" width="179.350" height="14" fill="#33DA72"/>
+<text x="940" y="209" text-anchor="end" font-size="15" font-weight="700" fill="#172633">17</text>
+</g>
+<g><title>YOLO26n-pose, ONNX Runtime CPU, optimizations off, 1,100 values outside tolerance in 20 rows.</title>
+<rect x="18" y="229" width="13" height="13" fill="#516D89"/>
+<text x="41" y="240" text-anchor="start" font-size="14" font-weight="400" fill="#172633">ONNX Runtime CPU, optimizations off</text>
+<rect x="320" y="228" width="272.000" height="14" fill="#516D89"/>
+<text x="651" y="240" text-anchor="end" font-size="15" font-weight="700" fill="#172633">1,100</text>
+<rect x="686" y="228" width="211.000" height="14" fill="#516D89"/>
+<text x="940" y="240" text-anchor="end" font-size="15" font-weight="700" fill="#172633">20</text>
+</g>
+<path d="M12 256H948" stroke="#C7D6E0"/>
+<rect x="0" y="256" width="960" height="38" fill="#F4F7FA"/>
+<text x="18" y="281" text-anchor="start" font-size="16" font-weight="700" fill="#172633">RT-DETR-L</text>
+<text x="210" y="281" text-anchor="start" font-size="15" font-weight="400" fill="#435568">Two WGPU detections changed order. Both matched when checked individually.</text>
+<path d="M320 299V391" stroke="#96ABBC"/>
+<path d="M686 299V391" stroke="#96ABBC"/>
+<g><title>RT-DETR-L, Steelix CUDA, 0 values outside tolerance in 0 rows.</title>
+<rect x="18" y="308" width="13" height="13" fill="#B85400"/>
+<text x="41" y="319" text-anchor="start" font-size="14" font-weight="400" fill="#172633">Steelix CUDA</text>
+<text x="651" y="319" text-anchor="end" font-size="15" font-weight="700" fill="#172633">0</text>
+<text x="940" y="319" text-anchor="end" font-size="15" font-weight="700" fill="#172633">0</text>
+</g>
+<g><title>RT-DETR-L, Steelix WGPU (Vulkan), 8 values outside tolerance in 2 rows.</title>
+<rect x="18" y="339" width="13" height="13" fill="#33DA72"/>
+<text x="41" y="350" text-anchor="start" font-size="14" font-weight="400" fill="#172633">Steelix WGPU (Vulkan)</text>
+<rect x="320" y="338" width="272.000" height="14" fill="#33DA72"/>
+<text x="651" y="350" text-anchor="end" font-size="15" font-weight="700" fill="#172633">8</text>
+<rect x="686" y="338" width="211.000" height="14" fill="#33DA72"/>
+<text x="940" y="350" text-anchor="end" font-size="15" font-weight="700" fill="#172633">2</text>
+</g>
+<g><title>RT-DETR-L, ONNX Runtime CPU, optimizations off, 0 values outside tolerance in 0 rows.</title>
+<rect x="18" y="370" width="13" height="13" fill="#516D89"/>
+<text x="41" y="381" text-anchor="start" font-size="14" font-weight="400" fill="#172633">ONNX Runtime CPU, optimizations off</text>
+<text x="651" y="381" text-anchor="end" font-size="15" font-weight="700" fill="#172633">0</text>
+<text x="940" y="381" text-anchor="end" font-size="15" font-weight="700" fill="#172633">0</text>
+</g>
+<path d="M12 397H948" stroke="#C7D6E0"/>
+<text x="18" y="422" text-anchor="start" font-size="14" font-weight="400" fill="#435568">The reference is optimized ONNX Runtime CPU. The tolerance is 0.0001 plus 0.01% of the absolute reference value.</text>
+<text x="18" y="447" text-anchor="start" font-size="14" font-weight="400" fill="#435568">One row represents one detection. Each model and column has its own scale starting at zero.</text>
+<text x="942" y="447" text-anchor="end" font-size="14" font-weight="700" fill="#435568">Steelix 6100b837</text>
+</g></svg>
