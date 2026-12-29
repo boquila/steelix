@@ -247,7 +247,7 @@ pub unsafe fn conv_eight(
 /// # Safety
 /// Launch 128 threads per block over (pixels / ow) * ceil(ow / 6) * (oc / 4)
 /// threads in one dimension. The validated convolution must have one group,
-/// 3Ã—3 filters, unit stride, ic and oc divisible by four, ow >= 6, px <= 1
+/// 3×3 filters, unit stride, ic and oc divisible by four, ow >= 6, px <= 1
 /// and ow + 1 <= w + px. Use 16-byte aligned, full-size NHWC inputs and
 /// outputs, [3, 3, ic, oc] filters, and oc biases. The output is disjoint.
 /// Each buffer contains at most 2^28 floats.

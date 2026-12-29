@@ -45,8 +45,10 @@ impl Opening {
 impl Drop for Opening {
     fn drop(&mut self) {
         // Decoding or lowering can fail before get() is called.
-        if let Some(job) = self.job.take() {
-            let _ = job.join();
+        let result = self.ready.take().or_else(|| self.job.take()?.join().ok());
+        if let Some(Ok(device)) = result {
+            let _caller = super::context::Restore::bind(&device.ctx).unwrap_or_default();
+            drop(device);
         }
     }
 }

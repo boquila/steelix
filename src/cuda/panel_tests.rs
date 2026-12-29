@@ -59,10 +59,13 @@ fn packed_words_preserve_each_adjacent_pair_of_rows() -> Result<()> {
 }
 
 #[test]
-fn retained_or_inexact_or_nonfinite_weights_stay_unpacked() -> Result<()> {
+fn retained_inexact_or_extreme_weights_stay_unpacked() -> Result<()> {
     for value in [
         None,
         Some(1.0 + f32::EPSILON),
+        Some(f32::from_bits(1 << 16)),
+        Some(-2.0_f32.powi(65)),
+        Some(2.0_f32.powi(127)),
         Some(f32::INFINITY),
         Some(f32::NAN),
     ] {
@@ -118,6 +121,25 @@ fn packed_projection_matches_cpu_on_partial_row_tiles() -> Result<()> {
             );
         }
     }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires an NVIDIA CUDA device"]
+fn large_weights_do_not_erase_subnormal_activations() -> Result<()> {
+    // BF16 rounds 2^-134 to zero. FP32 gives 128 * 2^127 * 2^-134 = 1.
+    let (m, k, n) = (32, 128, 32);
+    let mut plan = product(m, k, n);
+    plan.slots[1]
+        .initial
+        .as_mut()
+        .unwrap()
+        .fill(2.0_f32.powi(127));
+    let input = vec![f32::from_bits(1 << 15); m * k];
+    let mut output = [Tensor::from_array(([m, n], vec![f32::NAN; m * n]))?];
+    let mut cuda = Cuda.compile_imported(ImportedPlan(plan))?;
+    cuda.run(&input, &mut output)?;
+    assert!(output[0].as_slice().iter().all(|&x| x == 1.));
     Ok(())
 }
 

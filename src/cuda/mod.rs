@@ -5,6 +5,9 @@
 //! Unsupported operations and missing drivers return errors at model load.
 
 mod abi;
+mod context;
+#[cfg(test)]
+mod context_tests;
 mod fuse;
 #[cfg(test)]
 mod gate_tests;
@@ -18,8 +21,12 @@ mod opening;
 mod panel_tests;
 mod pinned;
 #[cfg(test)]
+mod post_tests;
+#[cfg(test)]
 mod rms_tests;
 mod schedule;
+#[cfg(test)]
+mod tile_tests;
 mod transpose;
 mod winograd;
 
@@ -69,6 +76,7 @@ impl Cuda {
     fn direct(plan: &Plan, open: impl FnOnce() -> Result<Device>) -> Result<Box<dyn Executable>> {
         let (io, lookups) = plan.direct_io()?;
         let (ops, words) = schedule::lower(plan, &lookups)?;
+        let _caller = context::Restore::loading()?;
         Ok(io.wrap(Program::build(plan, open()?, ops, words, None)?))
     }
 
@@ -84,21 +92,20 @@ impl Cuda {
         };
         let (one_input_use, single) = fuse::single_use(&plan.0);
         let mut plan = plan.finish()?;
-        let (ops, words) = schedule::lower(&plan, &[])?;
+        let (mut ops, words) = schedule::lower(&plan, &[])?;
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64", feature = "wgpu"))]
-        let ops = {
-            let mut ops = ops;
-            heads::apply(&plan, &mut ops, layouts);
-            ops
-        };
+        heads::apply(&plan, &mut ops, layouts);
+        // Select the weight representation before combining an ordinary
+        // FP32 projection with its following row operations.
+        winograd::pack(&mut plan, &mut ops);
+        let _caller = context::Restore::loading()?;
+        let device = open()?;
+        if device.ctx.compute_capability()? >= (8, 0) {
+            matrix::pack(&mut plan, &mut ops);
+        }
         let mut launches = fuse::fuse(&single, ops);
         if one_input_use && single.first() == Some(&true) {
             fuse::planar_rgb(&mut plan, &mut launches);
-        }
-        winograd::pack(&mut plan, &mut launches);
-        let device = open()?;
-        if device.ctx.compute_capability()? >= (8, 0) {
-            matrix::pack(&mut plan, &mut launches);
         }
         let readback = pinned::Readback::new(&device.ctx, &plan);
         Program::build(&plan, device, launches, words, readback)
@@ -128,6 +135,8 @@ struct Program {
     output_lens: Vec<usize>,
     readback: Option<pinned::Readback>,
     stream: Arc<CudaStream>,
+    // Must be dropped last, after cudarc's own destructors have run.
+    restore: Option<context::Restore>,
 }
 
 // Both gather and remap pass their indices as the second buffer. Constant
@@ -137,7 +146,7 @@ struct Program {
 fn dynamic_indices(plan: &Plan, launches: &[Launch]) -> bool {
     launches
         .iter()
-        .any(|op| op.entry == "gather" && plan.slots[op.buffers[1]].initial.is_none())
+        .any(|op| op.needs_index_flag() && plan.slots[op.buffers[1]].initial.is_none())
 }
 
 fn device() -> Result<Device> {
@@ -183,7 +192,8 @@ fn synchronized<T>(stream: &CudaStream, submit: impl FnOnce() -> Result<T>) -> R
         }
     }
 
-    stream.context().bind_to_thread()?;
+    stream.context().check_err()?;
+    let _caller = context::Restore::bind(stream.context())?;
     let mut status = Ok(());
     let guard = Drain {
         stream,
@@ -253,7 +263,7 @@ impl Program {
                 .transpose()?;
             let index_error = launches
                 .iter()
-                .any(|op| op.entry == "gather")
+                .any(Launch::needs_index_flag)
                 .then(|| stream.alloc_zeros(1))
                 .transpose()?;
             Ok((slots, layouts, index_error))
@@ -286,6 +296,7 @@ impl Program {
                 .collect(),
             readback,
             stream,
+            restore: None,
         }))
     }
 }
@@ -314,7 +325,7 @@ fn capture(
             if let Some(view) = &descriptor {
                 kernel.arg(view);
             }
-            if op.entry == "gather" {
+            if op.needs_index_flag() {
                 kernel.arg(index_error.unwrap());
             }
             for word in &op.params {
@@ -341,7 +352,7 @@ fn capture(
 impl Drop for Program {
     fn drop(&mut self) {
         // A session can be moved to another thread solely for destruction.
-        let _ = self.stream.context().bind_to_thread();
+        self.restore = context::Restore::bind(self.stream.context()).unwrap_or_default();
     }
 }
 

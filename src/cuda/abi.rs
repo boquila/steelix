@@ -39,8 +39,9 @@ pub(super) fn verify(bundles: &[&str], launches: &[Launch]) -> Result<()> {
     }
     for op in launches {
         let name = op.entry;
-        let pointers =
-            op.buffers.len() + usize::from(op.layout.is_some()) + usize::from(name == "gather");
+        let pointers = op.buffers.len()
+            + usize::from(op.layout.is_some())
+            + usize::from(op.needs_index_flag());
         let words = op.params.len();
         let actual = signatures
             .get(name)

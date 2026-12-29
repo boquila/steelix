@@ -9,8 +9,10 @@ import subprocess
 HERE = Path(__file__).resolve().parent
 BUNDLES = HERE.parents[1] / "src/cuda"
 CARGO = ["cargo", "+1.99.1"]
-KERNELS = BUNDLES / "kernels.ptx"
-TENSOR = BUNDLES / "tensor.ptx"
+TARGETS = (
+    (BUNDLES / "kernels.ptx", "sm_75", ()),
+    (BUNDLES / "tensor.ptx", "sm_80", ("--features", "tensor")),
+)
 
 
 def source_stamp():
@@ -21,6 +23,25 @@ def source_stamp():
         digest.update(path.relative_to(HERE).as_posix().encode() + b"\0")
         digest.update(path.read_text(encoding="utf-8").encode() + b"\0")
     return "// Steelix device crate SHA-256 " + digest.hexdigest() + "\n"
+
+
+def ptx_stamp(text):
+    """Hash the instructions after Python normalizes line endings on read."""
+    return "// Steelix PTX SHA-256 " + hashlib.sha256(text.encode("utf-8")).hexdigest() + "\n"
+
+
+def has_kernels(text, arch):
+    return f".target {arch}" in text.splitlines() and ".visible .entry " in text
+
+
+def verify_bundle(path, stamp, arch):
+    try:
+        with path.open(encoding="utf-8") as ptx:
+            source, expected, body = ptx.readline(), ptx.readline(), ptx.read()
+    except (OSError, UnicodeError) as error:
+        raise SystemExit(f"Cannot read {path}. Run python tools/cuda/regenerate.py.") from error
+    if source != stamp or expected != ptx_stamp(body) or not has_kernels(body, arch):
+        raise SystemExit(f"Stale or incomplete {path}. Run python tools/cuda/regenerate.py.")
 
 
 def build(arch, *flags):
@@ -34,11 +55,7 @@ def build(arch, *flags):
     )
     generated = HERE / "steelix_kernels.ptx"
     text = generated.read_text(encoding="utf-8")
-    if (
-        generated.stat().st_mtime_ns < source.stat().st_mtime_ns
-        or f".target {arch}" not in text.splitlines()
-        or ".visible .entry " not in text
-    ):
+    if generated.stat().st_mtime_ns < source.stat().st_mtime_ns or not has_kernels(text, arch):
         raise SystemExit(f"Expected freshly generated {arch} kernels in {generated}")
     return text
 
@@ -47,14 +64,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--check", action="store_true", help="rebuild and fail if the bundled PTX differs")
-    mode.add_argument("--verify-sources", action="store_true", help="check the source stamps without compiling")
+    mode.add_argument("--verify-sources", action="store_true", help="verify sources and PTX without compiling")
     args = parser.parse_args()
     stamp = source_stamp()
     if args.verify_sources:
-        for path in (KERNELS, TENSOR):
-            with path.open(encoding="utf-8") as ptx:
-                if ptx.readline() != stamp:
-                    raise SystemExit(f"Stale {path}. Run python tools/cuda/regenerate.py.")
+        for path, arch, _ in TARGETS:
+            verify_bundle(path, stamp, arch)
         return
     # Check the lockfile before cargo-oxide's initial metadata query.
     subprocess.run(
@@ -63,10 +78,10 @@ def main():
     )
     # Both builds write the same intermediate. Read each immediately and
     # finish both builds before changing either bundled file.
-    outputs = {
-        KERNELS: stamp + build("sm_75"),
-        TENSOR: stamp + build("sm_80", "--features", "tensor"),
-    }
+    outputs = {}
+    for path, arch, flags in TARGETS:
+        body = build(arch, *flags)
+        outputs[path] = stamp + ptx_stamp(body) + body
     for path, text in outputs.items():
         if path.exists() and path.read_text(encoding="utf-8") == text:
             print(f"{path} is up to date")

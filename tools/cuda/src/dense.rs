@@ -1,8 +1,8 @@
 //! FP32 matrix products that overlap vector loads with arithmetic.
-use crate::activate;
+use crate::{activate, map::gelu};
 use cuda_device::{
     SharedArray, device,
-    float::{fma_rn_f32, mul_rn_f32},
+    float::{add_rn_f32, fma_rn_f32, mul_rn_f32},
     kernel, thread,
     vector::F32x4,
     warp,
@@ -11,6 +11,12 @@ use cuda_device::{
 // Keep the same FP32 addition order whether the groups are computed by
 // one block in sequence or several blocks in parallel.
 const GROUP: u32 = 256;
+
+// Select the input and output transforms at compile time. Ordinary
+// products and split partial products never load a scale or residual.
+const STANDARD: u32 = 0;
+const GATED: u32 = 1;
+const POST: u32 = 2;
 
 /// Four warps share a 64 by 16 left tile and a 16 by 64 right tile.
 /// Each thread accumulates eight rows by four consecutive columns.
@@ -34,7 +40,7 @@ pub unsafe fn matmul_pipeline(
     kind: u32,
 ) {
     let work = thread::blockIdx_x();
-    unsafe { product::<16, false, false>(a, b, bias, dst, m, k, n, kind, 0, work, a, a, 1) };
+    unsafe { product::<16, false, STANDARD>(a, b, bias, dst, m, k, n, kind, 0, work, a, a, 1) };
 }
 
 /// Fuse per-image channel scaling, pointwise projection and residual addition.
@@ -60,8 +66,36 @@ pub unsafe fn matmul_gated_residual(
 ) {
     let work = thread::blockIdx_x();
     unsafe {
-        product::<16, false, true>(
+        product::<16, false, GATED>(
             x, weights, bias, dst, m, k, n, 0, 0, work, gate, residual, spatial,
+        )
+    };
+}
+
+/// Apply the projection bias and either GELU or a scaled residual before
+/// the result leaves the matrix tile.
+///
+/// # Safety
+/// Same dimensions, alignment and launch as matmul_pipeline. Bias holds
+/// n floats. For post=2, scale holds n floats and skip holds batch*m*n.
+/// For post=15, scale and skip are ignored. Output is disjoint from inputs.
+#[kernel]
+pub unsafe fn matmul_post(
+    x: *const f32,
+    weights: *const f32,
+    bias: *const f32,
+    scale: *const f32,
+    skip: *const f32,
+    dst: *mut f32,
+    m: u32,
+    k: u32,
+    n: u32,
+    post: u32,
+) {
+    let work = thread::blockIdx_x();
+    unsafe {
+        product::<16, false, POST>(
+            x, weights, bias, dst, m, k, n, post, 0, work, scale, skip, 1,
         )
     };
 }
@@ -82,7 +116,7 @@ pub unsafe fn matmul_narrow(
     kind: u32,
 ) {
     let work = thread::blockIdx_x();
-    unsafe { product::<8, false, false>(a, b, bias, dst, m, k, n, kind, 0, work, a, a, 1) };
+    unsafe { product::<8, false, STANDARD>(a, b, bias, dst, m, k, n, kind, 0, work, a, a, 1) };
 }
 
 /// One block writes a 64 by 64 output tile for at most 256 terms.
@@ -105,7 +139,7 @@ pub unsafe fn matmul_split(
 ) {
     // Kind 5 keeps the bias pointer unused. Only matmul_finish applies bias.
     let work = thread::blockIdx_x();
-    unsafe { product::<16, true, false>(a, b, a, tmp, m, k, n, 5, len, work, a, a, 1) };
+    unsafe { product::<16, true, STANDARD>(a, b, a, tmp, m, k, n, 5, len, work, a, a, 1) };
 }
 
 /// Three adjacent blocks read the same input tile and project it against
@@ -137,13 +171,13 @@ pub unsafe fn matmul_three(
         1 => (b1, d1),
         _ => (b2, d2),
     };
-    unsafe { product::<16, false, false>(a, b, a, dst, m, k, n, 5, 0, work / 3, a, a, 1) };
+    unsafe { product::<16, false, STANDARD>(a, b, a, dst, m, k, n, 5, 0, work / 3, a, a, 1) };
 }
 
 // The split specialization needs only one set of accumulators per block.
-// Only the gated specialization reads the last three arguments.
+// GATED scales the input per sample. POST scales the output per column.
 #[device]
-unsafe fn product<const TILE: u32, const SPLIT: bool, const GATED: bool>(
+unsafe fn product<const TILE: u32, const SPLIT: bool, const MODE: u32>(
     a: *const f32,
     b: *const f32,
     bias: *const f32,
@@ -154,7 +188,7 @@ unsafe fn product<const TILE: u32, const SPLIT: bool, const GATED: bool>(
     kind: u32,
     len: u32,
     work: u32,
-    gate: *const f32,
+    scale: *const f32,
     residual: *const f32,
     spatial: u32,
 ) {
@@ -219,12 +253,12 @@ unsafe fn product<const TILE: u32, const SPLIT: bool, const GATED: bool>(
     let mut g1 = 0;
     let mut top_gate = F32x4([1.; 4]);
     let mut bottom_gate = top_gate;
-    if GATED {
+    if MODE == GATED {
         g0 = row_a.min(m - 1) / spatial * k + base;
         g1 = (row_a + 32).min(m - 1) / spatial * k + base;
         unsafe {
-            top_gate = *gate.add(g0 as usize).cast::<F32x4>();
-            bottom_gate = *gate.add(g1 as usize).cast::<F32x4>();
+            top_gate = *scale.add(g0 as usize).cast::<F32x4>();
+            bottom_gate = *scale.add(g1 as usize).cast::<F32x4>();
         }
     }
     let mut acc = [[0.0f32; 4]; 8];
@@ -239,7 +273,7 @@ unsafe fn product<const TILE: u32, const SPLIT: bool, const GATED: bool>(
             // Group K by the element in each vector, then the vector index.
             let pos = (i as u32 * vectors + thread % vectors) * stride + thread / vectors;
             // Match the standalone scaling kernel's FP32 rounding.
-            if GATED {
+            if MODE == GATED {
                 top.0[i] = mul_rn_f32(top.0[i], top_gate.0[i]);
                 bottom.0[i] = mul_rn_f32(bottom.0[i], bottom_gate.0[i]);
             }
@@ -265,9 +299,9 @@ unsafe fn product<const TILE: u32, const SPLIT: bool, const GATED: bool>(
             unsafe {
                 top = *a.add((a0 + start) as usize).cast::<F32x4>();
                 low = *b.add((b0 + next) as usize).cast::<F32x4>();
-                if GATED {
-                    top_gate = *gate.add((g0 + start) as usize).cast::<F32x4>();
-                    bottom_gate = *gate.add((g1 + start) as usize).cast::<F32x4>();
+                if MODE == GATED {
+                    top_gate = *scale.add((g0 + start) as usize).cast::<F32x4>();
+                    bottom_gate = *scale.add((g1 + start) as usize).cast::<F32x4>();
                 }
                 if TILE == 16 {
                     bottom = *a.add((a1 + start) as usize).cast::<F32x4>();
@@ -309,24 +343,59 @@ unsafe fn product<const TILE: u32, const SPLIT: bool, const GATED: bool>(
         let row = row + y * 4 + i as u32 % 4 + i as u32 / 4 * 32;
         if row < m && col < n {
             let out = chunk * len + (batch * m + row) * n + col;
-            let mut v = if SPLIT { acc[i] } else { sum[i] };
-            if !SPLIT && kind != 5 {
-                let b = unsafe { *bias.add(col as usize).cast::<F32x4>() };
-                #[unroll]
-                for c in 0..4 {
-                    v[c] = activate(v[c] + b.0[c], kind);
-                }
+            if SPLIT {
+                unsafe { *dst.add(out as usize).cast::<F32x4>() = F32x4(acc[i]) };
+            } else {
+                unsafe { store::<MODE>(sum[i], bias, scale, residual, dst, col, out, kind) };
             }
-            if GATED {
-                let skip = unsafe { *residual.add(out as usize).cast::<F32x4>() };
-                #[unroll]
-                for c in 0..4 {
-                    v[c] += skip.0[c];
-                }
-            }
-            unsafe { *dst.add(out as usize).cast::<F32x4>() = F32x4(v) };
         }
     }
+}
+
+// Both the single-block and split reductions finish with this operation.
+// Match the rounding of the standalone bias and scale kernels.
+#[device]
+unsafe fn store<const MODE: u32>(
+    mut v: [f32; 4],
+    bias: *const f32,
+    scale: *const f32,
+    residual: *const f32,
+    dst: *mut f32,
+    col: u32,
+    pos: u32,
+    kind: u32,
+) {
+    if kind != 5 {
+        let b = unsafe { *bias.add(col as usize).cast::<F32x4>() };
+        #[unroll]
+        for j in 0..4 {
+            v[j] = if MODE == POST {
+                add_rn_f32(v[j], b.0[j])
+            } else {
+                activate(v[j] + b.0[j], kind)
+            };
+        }
+    }
+    if MODE == POST && kind == 15 {
+        #[unroll]
+        for j in 0..4 {
+            v[j] = gelu(v[j], 15);
+        }
+    } else if MODE == GATED || MODE == POST {
+        if MODE == POST {
+            let factor = unsafe { *scale.add(col as usize).cast::<F32x4>() };
+            #[unroll]
+            for j in 0..4 {
+                v[j] = mul_rn_f32(v[j], factor.0[j]);
+            }
+        }
+        let skip = unsafe { *residual.add(pos as usize).cast::<F32x4>() };
+        #[unroll]
+        for j in 0..4 {
+            v[j] += skip.0[j];
+        }
+    }
+    unsafe { *dst.add(pos as usize).cast::<F32x4>() = F32x4(v) };
 }
 
 /// Sum partial products in the same 256-term order as matmul_pipeline.
@@ -346,6 +415,39 @@ pub unsafe fn matmul_finish(
     n: u32,
     kind: u32,
 ) {
+    unsafe { finish::<STANDARD>(tmp, bias, tmp, tmp, dst, len, k, n, kind) };
+}
+
+/// # Safety
+/// Same scratch, launch and dimensions as matmul_finish, with bias,
+/// scale, skip, output and post as in matmul_post.
+#[kernel]
+pub unsafe fn matmul_finish_post(
+    tmp: *const f32,
+    bias: *const f32,
+    scale: *const f32,
+    skip: *const f32,
+    dst: *mut f32,
+    len: u32,
+    k: u32,
+    n: u32,
+    post: u32,
+) {
+    unsafe { finish::<POST>(tmp, bias, scale, skip, dst, len, k, n, post) };
+}
+
+#[device]
+unsafe fn finish<const MODE: u32>(
+    tmp: *const f32,
+    bias: *const f32,
+    scale: *const f32,
+    skip: *const f32,
+    dst: *mut f32,
+    len: u32,
+    k: u32,
+    n: u32,
+    kind: u32,
+) {
     let pos = (thread::blockIdx_x() * 128 + thread::threadIdx_x()) * 4;
     if pos < len {
         let mut sum = [0.0f32; 4];
@@ -358,14 +460,7 @@ pub unsafe fn matmul_finish(
                 sum[j] += v.0[j];
             }
         }
-        if kind != 5 {
-            let b = unsafe { *bias.add((pos % n) as usize).cast::<F32x4>() };
-            #[unroll]
-            for j in 0..4 {
-                sum[j] = activate(sum[j] + b.0[j], kind);
-            }
-        }
-        unsafe { *dst.add(pos as usize).cast::<F32x4>() = F32x4(sum) };
+        unsafe { store::<MODE>(sum, bias, scale, skip, dst, pos % n, pos, kind) };
     }
 }
 

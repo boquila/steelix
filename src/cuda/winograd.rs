@@ -6,7 +6,10 @@ use crate::backend::Plan;
 // nine planes. At most 14 MiB of this is extra storage in a session.
 const FILTER_BUDGET: usize = 32 * 1024 * 1024 / size_of::<f32>();
 
-fn transform([a, b, c]: [f32; 3]) -> [f32; 4] {
+// The range check below limits the exponent spread of nonzero taps to
+// 23 bits. FP64 can sum all nine FP32 terms exactly across both transforms.
+// Round once when storing each scaled coefficient for the GPU.
+fn transform([a, b, c]: [f64; 3]) -> [f64; 4] {
     [a, ((a + c) + b) * 0.5, ((a + c) - b) * 0.5, c]
 }
 
@@ -30,8 +33,8 @@ fn expand(weights: &mut Vec<f32>, pairs: usize, k: u32) -> bool {
                 largest = largest.max(v);
             }
         }
-        // A small tap can round out of both sums in transform(). Check
-        // dynamic range within a single filter, independently per pair.
+        // A small tap can disappear from both sums when storing FP32
+        // coefficients. Check dynamic range independently per channel pair.
         if smallest <= largest * f32::EPSILON {
             return false;
         }
@@ -44,13 +47,15 @@ fn expand(weights: &mut Vec<f32>, pairs: usize, k: u32) -> bool {
     // Each plane retains the original contiguous [input, output] order.
     weights.resize(16 * pairs, 0.);
     for i in 0..pairs {
-        let rows: [[f32; 4]; 3] = std::array::from_fn(|r| {
-            transform(std::array::from_fn(|c| weights[(r * 3 + c) * pairs + i]))
+        let rows: [[f64; 4]; 3] = std::array::from_fn(|r| {
+            transform(std::array::from_fn(|c| {
+                f64::from(weights[(r * 3 + c) * pairs + i])
+            }))
         });
         for x in 0..4 {
             let column = transform([rows[0][x], rows[1][x], rows[2][x]]);
             for (y, value) in column.into_iter().enumerate() {
-                weights[(y * 4 + x) * pairs + i] = value / 16_384.;
+                weights[(y * 4 + x) * pairs + i] = (value / 16_384.) as f32;
             }
         }
     }
@@ -226,6 +231,19 @@ mod tests {
         assert_eq!(ops[0].params, [60, 7, 9, 24, 16, 1]);
         assert_eq!((ops[0].blocks, ops[0].threads), (8, 64));
         Ok(())
+    }
+
+    #[test]
+    fn filter_transform_preserves_cancellation_residue() {
+        // In FP32 the outer taps sum to the negated center tap after rounding.
+        for (stride, plane) in [(1, 1), (3, 4)] {
+            let mut weights = vec![0.; 9];
+            weights[0] = 1.;
+            weights[stride] = -(1. + 2. * f32::EPSILON);
+            weights[2 * stride] = 1.5 * f32::EPSILON;
+            assert!(expand(&mut weights, 1, 8));
+            assert_eq!(weights[plane] * 16_384., -0.25 * f32::EPSILON);
+        }
     }
 
     #[test]

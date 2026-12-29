@@ -132,7 +132,6 @@ unsafe fn tiles8<const N: u32>(
         }
         thread::sync_threads();
         // Finish the vertical transform as each input slice is consumed.
-        #[unroll]
         for q in 0..input_vectors as usize {
             let mut f = [[0.0f32; 4]; 4];
             #[unroll]

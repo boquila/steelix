@@ -2,11 +2,24 @@
 use super::schedule::Launch;
 use crate::backend::{Plan, Step};
 
-// A finite FP32 number is exactly representable in BF16 when its lower
-// 16 bits are zero. An OR reduction lets the compiler check several at once.
-fn exact_bf16(values: &[f32]) -> bool {
+// Match the reduction order and scratch layout of GROUP in tools/cuda/src/dense.rs.
+pub(super) const DOT_GROUP: u32 = 256;
+
+fn tiles_64(m: u32, n: u32) -> u32 {
+    m.div_ceil(64) * n.div_ceil(64)
+}
+
+// The low 16 bits must be zero to preserve all weight bits in BF16.
+// Keep subnormal weights and very large weights in FP32. Even if the
+// input split loses 2^-126 per term, 2^23 terms with weights up to
+// 2^64 contribute at most 2^-39 in total. The tensor size limit and
+// the minimum of 32 columns cap the reduction length at 2^23.
+fn packable_bf16(values: &[f32]) -> bool {
+    const MAX: u32 = (127 + 64) << 23;
     values.iter().fold(0u32, |bad, x| {
-        bad | (x.to_bits() & 0xffff) | u32::from(!x.is_finite())
+        let bits = x.abs().to_bits();
+        let subnormal = bits != 0 && bits < f32::MIN_POSITIVE.to_bits();
+        bad | (bits & 0xffff) | u32::from(bits > MAX || subnormal)
     }) == 0
 }
 
@@ -48,10 +61,10 @@ pub(super) fn pack(plan: &mut Plan, launches: &mut [Launch]) {
             && m >= 32
             && k.is_multiple_of(128)
             && n.is_multiple_of(32)
-            && op.blocks == m.div_ceil(64) * n.div_ceil(64)
+            && op.blocks == tiles_64(m, n)
             && weights.len() >= 32
             && weights.len() == k as usize * n as usize
-            && exact_bf16(&weights[..32])
+            && packable_bf16(&weights[..32])
         {
             candidates[id] = Some(op);
         }
@@ -65,7 +78,7 @@ pub(super) fn pack(plan: &mut Plan, launches: &mut [Launch]) {
         .for_each(|(slot, op)| {
             let Some(op) = op else { return };
             let weights = slot.initial.as_mut().unwrap();
-            if !exact_bf16(&weights[32..]) {
+            if !packable_bf16(&weights[32..]) {
                 return;
             }
             let (m, n) = (op.params[0], op.params[2]);
@@ -81,7 +94,7 @@ pub(super) fn pack(plan: &mut Plan, launches: &mut [Launch]) {
 
 // Plain products and pointwise convolutions use the same matrix tiles.
 // The no-bias mode takes a dummy, read-only pointer in the bias position.
-const NO_BIAS: u32 = 5;
+pub(super) const NO_BIAS: u32 = 5;
 
 // Combine three products only when all inputs can be read concurrently.
 // The physical plan may have recycled a destination as a later source.
@@ -160,6 +173,15 @@ pub(super) fn split(
             continue;
         }
         previous = None;
+        // Share keys and values across more queries once there are
+        // enough blocks to fill the device with the wider tile.
+        if op.entry == "attention64" && op.blocks >= 4 * processors {
+            let queries = op.params[1];
+            if queries >= 16 {
+                op.blocks = op.blocks / queries.div_ceil(8) * queries.div_ceil(16);
+                op.entry = "attention64_wide";
+            }
+        }
         if op.entry == "attention_short" {
             // Fixed head width frees the width parameter for the reuse flag.
             // Smaller launches already run in a few waves, so skip the scan.
@@ -189,19 +211,34 @@ pub(super) fn split(
         }
         if op.entry == "matmul_pipeline"
             && op.blocks <= processors
+            && let &[m, k, n, _] = op.params.as_slice()
+            && k <= DOT_GROUP
+        {
+            let batch = op.blocks / tiles_64(m, n);
+            op.entry = "matmul_short";
+            op.blocks = batch * m.div_ceil(16) * n.div_ceil(32);
+        }
+        if matches!(op.entry, "matmul_pipeline" | "matmul_post")
+            && op.blocks <= processors
             && let &[m, k, n, kind] = op.params.as_slice()
             && k >= 768
         {
-            let batch = op.blocks / (m.div_ceil(64) * n.div_ceil(64));
+            let batch = op.blocks / tiles_64(m, n);
             let len = batch * m * n;
-            let parts = k.div_ceil(256);
+            let parts = k.div_ceil(DOT_GROUP);
             if len <= LIMIT / parts {
                 workspace = workspace.max(len * parts);
                 let finish = Launch {
-                    entry: "matmul_finish",
+                    entry: if op.entry == "matmul_post" {
+                        "matmul_finish_post"
+                    } else {
+                        "matmul_finish"
+                    },
                     blocks: len.div_ceil(512),
                     threads: 128,
-                    buffers: vec![scratch, op.buffers[2], op.buffers[3]],
+                    buffers: std::iter::once(scratch)
+                        .chain(op.buffers[2..].iter().copied())
+                        .collect(),
                     params: vec![len, k, n, kind],
                     layout: None,
                 };
@@ -229,7 +266,7 @@ pub(super) fn dense(step: &Step, m: u32, k: u32, n: u32, kind: Option<u32>) -> O
         } else {
             "matmul_narrow"
         };
-        (entry, batch * m.div_ceil(64) * n.div_ceil(64))
+        (entry, batch * tiles_64(m, n))
     } else {
         return None;
     };

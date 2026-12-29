@@ -77,7 +77,7 @@ fn keeps_dependent_or_overwriting_products_sequential() -> Result<()> {
     for p in [dependent, overwritten, different] {
         let ops = lower(&p)?;
         assert_eq!(ops.len(), 3);
-        assert!(ops.iter().all(|op| op.entry == "matmul_pipeline"));
+        assert!(ops.iter().all(|op| op.entry == "matmul_short"));
     }
     Ok(())
 }

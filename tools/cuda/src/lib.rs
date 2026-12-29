@@ -36,6 +36,8 @@ pub mod sequence;
 #[cfg(not(feature = "tensor"))]
 pub mod spatial;
 #[cfg(not(feature = "tensor"))]
+pub mod topk;
+#[cfg(not(feature = "tensor"))]
 pub mod winograd;
 
 #[cfg(not(feature = "tensor"))]

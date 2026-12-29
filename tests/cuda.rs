@@ -77,12 +77,14 @@ fn single(op: Op, input: usize, constants: &[usize], len: usize) -> Result<()> {
 
 #[test]
 fn unsupported_operation_is_reported_before_loading_the_driver() {
-    let plan = single_plan(Op::TopK { width: 3, k: 2 }, 3, &[], 2);
+    let plan = single_plan(Op::QuantizationRange { len: 3 }, 3, &[], 2);
     let Err(error) = Cuda.compile(&plan) else {
-        panic!("unexpected CUDA support for TopK");
+        panic!("unexpected CUDA support for QuantizationRange");
     };
     assert!(
-        error.to_string().contains("CUDA does not support TopK"),
+        error
+            .to_string()
+            .contains("CUDA does not support QuantizationRange"),
         "{error}"
     );
 }
@@ -202,12 +204,67 @@ fn remap_checks_only_the_filled_prefix_of_a_partial_copy() -> Result<()> {
 
 #[test]
 #[ignore = "requires an NVIDIA CUDA device"]
+fn topk_handles_full_rows_nonfinite_values_and_ties() -> Result<()> {
+    let values = [
+        f32::NAN,
+        -0.0,
+        f32::NEG_INFINITY,
+        0.0,
+        3.0,
+        f32::INFINITY,
+        3.0,
+        2.0,
+        0.0,
+    ];
+    let order = [5., 4., 6., 7., 1., 3., 8., 0., 2.];
+    for k in [1, 5, 8, 9] {
+        let p = single_plan(Op::TopK { width: 9, k }, 9, &[], k);
+        let mut exec = Cuda.compile(&p)?;
+        let mut out = [Tensor::from_array(([k], vec![f32::NAN; k]))?];
+        exec.run(&values, &mut out)?;
+        assert_eq!(out[0].as_slice(), &order[..k]);
+        exec.run(&[f32::NAN; 9], &mut out)?;
+        for (i, &j) in out[0].as_slice().iter().enumerate() {
+            assert_eq!(j, i as f32);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires an NVIDIA CUDA device"]
+fn grid_sample_single_pixel_and_invalid_points() -> Result<()> {
+    for align_corners in [false, true] {
+        let mut p = single_plan(
+            Op::GridSample {
+                image: [1, 1, 1],
+                points: 4,
+                align_corners,
+            },
+            1,
+            &[8],
+            4,
+        );
+        p.slots[1].initial = Some(vec![0., 0., 1., -1., f32::INFINITY, 0., 0., f32::NAN]);
+        let mut out = [Tensor::from_array(([4], vec![f32::NAN; 4]))?];
+        Cuda.compile(&p)?.run(&[8.], &mut out)?;
+        assert_eq!(
+            out[0].as_slice(),
+            &[8., if align_corners { 8. } else { 2. }, 0., 0.]
+        );
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires an NVIDIA CUDA device"]
 fn batched_products_and_padded_convolutions() -> Result<()> {
     for (batch, m, k, n) in [
         (2, 67, 13, 71),
         (3, 1, 17, 131),
         (2, 43, 9, 3),
         (2, 65, 48, 68),
+        (3, 35, 256, 36),
         (2, 37, 24, 20),
         (3, 73, 264, 28),
         (1, 21, 136, 132),

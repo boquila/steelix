@@ -1,8 +1,11 @@
-use super::schedule::Launch;
+use super::{
+    matrix::{DOT_GROUP, NO_BIAS},
+    schedule::{ADD, ERF_GELU, GELU, Launch, MUL, TANH_GELU},
+};
 use crate::backend::Plan;
 
 // Call only on the importer's logical plan, before finish() reuses slots.
-// uses() includes retained outputs. Public physical plans pass &[] to fuse.
+// uses() includes retained outputs. Public physical plans skip this pass.
 pub(super) fn single_use(plan: &Plan) -> (bool, Vec<bool>) {
     let uses = plan.uses();
     (
@@ -40,7 +43,7 @@ pub(super) fn planar_rgb(plan: &mut Plan, ops: &mut Vec<Launch>) {
     }
 }
 
-// Run immediately after lowering, before any other schedule optimization.
+// Run while each original step still corresponds to exactly one launch.
 pub(super) fn fuse(last: &[bool], ops: Vec<Launch>) -> Vec<Launch> {
     if ops.len() != last.len() {
         return ops;
@@ -77,7 +80,7 @@ fn chain(a: &Launch, rest: &[Launch], last: &[bool]) -> Option<(Launch, usize)> 
         };
         let len = a.params[0] * a.params[1];
         if b.entry != "binary_rows"
-            || b.params != [len, 0, len, len]
+            || b.params != [len, ADD, len, len]
             || norm != tmp
             || skip == tmp
             || dst == scale
@@ -96,9 +99,20 @@ fn chain(a: &Launch, rest: &[Launch], last: &[bool]) -> Option<(Launch, usize)> 
             1,
         ));
     }
+    if a.entry == "matmul_pipeline" && b.entry == "binary_rows" && last[1] {
+        let (tail, consumed) = elementwise(b, &rest[1..], &last[1..])?;
+        return projection(a, tail).map(|op| (op, 1 + consumed));
+    }
+    elementwise(a, rest, last)
+}
+
+fn elementwise(a: &Launch, rest: &[Launch], last: &[bool]) -> Option<(Launch, usize)> {
+    let b = rest.first()?;
     let (len, kind, x, y, period, tmp) = match (a.entry, &a.params[..], &a.buffers[..]) {
-        ("binary_rows", &[n, k @ (0 | 2), left, w], &[x, y, t]) if left == n => (n, k, x, y, w, t),
-        ("map_values", &[n, 16, ..], &[x, t]) => (n, 16, x, x, n, t),
+        ("binary_rows", &[n, k @ (ADD | MUL), left, w], &[x, y, t]) if left == n => {
+            (n, k, x, y, w, t)
+        }
+        ("map_values", &[n, TANH_GELU, ..], &[x, t]) => (n, TANH_GELU, x, x, n, t),
         _ => return None,
     };
     if b.params.first() != Some(&len) || b.buffers.first() != Some(&tmp) {
@@ -106,8 +120,10 @@ fn chain(a: &Launch, rest: &[Launch], last: &[bool]) -> Option<(Launch, usize)> 
     }
     let (post, z, width, mut dst) = match (b.entry, &b.params[..], &b.buffers[..]) {
         ("activation", &[_, k], &[_, dst]) => (k + 3, x, len, dst),
-        ("map_values", &[_, k @ (15..=17), ..], &[_, dst]) => (k, x, len, dst),
-        ("binary_rows", &[_, k @ (0 | 2), left, w], &[_, z, dst]) if left == len && z != tmp => {
+        ("map_values", &[_, k @ (GELU | TANH_GELU | ERF_GELU), ..], &[_, dst]) => (k, x, len, dst),
+        ("binary_rows", &[_, k @ (ADD | MUL), left, w], &[_, z, dst])
+            if left == len && z != tmp =>
+        {
             (k, z, w, dst)
         }
         _ => return None,
@@ -115,9 +131,9 @@ fn chain(a: &Launch, rest: &[Launch], last: &[bool]) -> Option<(Launch, usize)> 
     let mut residual = None;
     if let Some(c) = rest.get(1)
         && last[1]
-        && post == 2
+        && post == MUL
         && c.entry == "binary_rows"
-        && c.params == [len, 0, len, len]
+        && c.params == [len, ADD, len, len]
         && let &[src, skip, out] = c.buffers.as_slice()
         && src == dst
         && skip != dst
@@ -143,6 +159,40 @@ fn chain(a: &Launch, rest: &[Launch], last: &[bool]) -> Option<(Launch, usize)> 
     Some((op, 1 + add as usize))
 }
 
+// A row bias and either GELU or per-channel scaling plus a residual can
+// run on the product held in registers. Do not overwrite any input that
+// another tile could still be reading.
+fn projection(product: &Launch, tail: Launch) -> Option<Launch> {
+    let &[m, k, n, NO_BIAS] = product.params.as_slice() else {
+        return None;
+    };
+    let &[x, weights, _, tmp] = product.buffers.as_slice() else {
+        return None;
+    };
+    let &[src, bias, scale, skip, dst] = tail.buffers.as_slice() else {
+        return None;
+    };
+    let len = m * n;
+    if src != tmp || k <= DOT_GROUP || [x, weights, bias].contains(&dst) {
+        return None;
+    }
+    let (scale, skip, post) = if tail.params == [len, ADD, n, GELU, len, 0] {
+        (bias, bias, GELU)
+    } else if tail.params == [len, ADD, n, MUL, n, 1] && ![scale, skip].contains(&dst) {
+        (scale, skip, MUL)
+    } else {
+        return None;
+    };
+    Some(Launch {
+        entry: "matmul_post",
+        blocks: product.blocks,
+        threads: product.threads,
+        buffers: vec![x, weights, bias, scale, skip, dst],
+        params: vec![m, k, n, post],
+        layout: None,
+    })
+}
+
 // Read the per-sample gate while loading a matrix tile. A tile may span
 // multiple samples. Leave small grids available to the split-K scheduler.
 fn gated_projection(scale: &Launch, product: &Launch, add: &Launch) -> Option<Launch> {
@@ -158,7 +208,7 @@ fn gated_projection(scale: &Launch, product: &Launch, add: &Launch) -> Option<La
         || m * k != len
         || !sample.is_multiple_of(k)
         || add.entry != "binary_rows"
-        || add.params != [m * n, 0, m * n, m * n]
+        || add.params != [m * n, ADD, m * n, m * n]
     {
         return None;
     }

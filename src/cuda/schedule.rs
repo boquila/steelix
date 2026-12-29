@@ -19,6 +19,10 @@ impl Launch {
     pub fn tensor(&self) -> bool {
         matches!(self.entry, "matmul_panels" | "panel_changes")
     }
+
+    pub fn needs_index_flag(&self) -> bool {
+        self.entry == "gather"
+    }
 }
 
 fn activation(kind: Activation) -> u32 {
@@ -31,11 +35,18 @@ fn activation(kind: Activation) -> u32 {
     }
 }
 
+// Fusion matches these same operation codes in the lowered launch parameters.
+pub(super) const ADD: u32 = 0;
+pub(super) const MUL: u32 = 2;
+pub(super) const GELU: u32 = 15;
+pub(super) const TANH_GELU: u32 = 16;
+pub(super) const ERF_GELU: u32 = 17;
+
 fn binary(kind: Binary) -> u32 {
     match kind {
-        Binary::Add => 0,
+        Binary::Add => ADD,
         Binary::Sub => 1,
-        Binary::Mul => 2,
+        Binary::Mul => MUL,
         Binary::Div => 3,
         Binary::Max => 4,
         Binary::PRelu => 5,
@@ -74,9 +85,9 @@ fn map(op: Map, len: u32) -> Vec<u32> {
         Map::Trunc => 12,
         Map::UInt8 => 13,
         Map::Erf => 14,
-        Map::Gelu => 15,
-        Map::TanhGelu => 16,
-        Map::ErfGelu => 17,
+        Map::Gelu => GELU,
+        Map::TanhGelu => TANH_GELU,
+        Map::ErfGelu => ERF_GELU,
         Map::Not => 18,
         Map::Bool => 19,
         Map::Clip(a, b) => {
@@ -167,6 +178,24 @@ fn launch(
     Ok(match step.op {
         Op::Unary(kind) => linear("activation", vec![len, activation(kind)]),
         Op::Map(op) => linear("map_values", map(op, len)),
+        Op::GridSample {
+            image: [c, h, w],
+            points,
+            align_corners,
+        } => linear(
+            "grid_sample",
+            vec![
+                len,
+                c as u32,
+                h as u32,
+                w as u32,
+                points as u32,
+                u32::from(align_corners),
+            ],
+        ),
+        // One winner has ArgMax's ordering, including ties and NaNs.
+        Op::TopK { width, k: 1 } => warps("reduce", len, vec![len, width as u32, 1, 4]),
+        Op::TopK { width, k } => make("topk", len / k as u32, 256, vec![width as u32, k as u32]),
         Op::Gather {
             width,
             inner,

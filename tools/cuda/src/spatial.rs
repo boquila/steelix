@@ -1,4 +1,4 @@
-//! NHWC image transforms. Each thread owns one output value.
+//! Image transforms. Each thread owns one output value.
 use crate::index;
 use cuda_device::{float::mul_rn_f32, kernel};
 
@@ -147,6 +147,66 @@ fn position(i: u32, n: u32, m: u32, aligned: u32) -> (u32, u32, f32) {
 fn interpolate(a: f32, b: f32, d: f32) -> f32 {
     // Keep CPU rounding at both products so tied classes stay tied.
     mul_rn_f32(a, 1.0 - d) + mul_rn_f32(b, d)
+}
+
+#[inline(always)]
+unsafe fn pixel(plane: *const f32, h: u32, w: u32, row: i32, col: i32) -> f32 {
+    let (row, col) = (row as u32, col as u32);
+    if row < h && col < w {
+        unsafe { *plane.add((row * w + col) as usize) }
+    } else {
+        0.0
+    }
+}
+
+/// Bilinear GridSample with zero padding. Each channel uses the same
+/// coordinates for its batch element.
+///
+/// # Safety
+/// Launch a 1D grid covering `len = batch * c * points` values. Inputs are
+/// [batch, c, h, w] and [batch, points, 2] with a disjoint output. Dimensions
+/// are positive, h and w at most 2^24, buffers at most 2^28 floats. Pass
+/// 1 for aligned corners or 0 for half-pixel centers.
+#[kernel]
+pub unsafe fn grid_sample(
+    x: *const f32,
+    grid: *const f32,
+    out: *mut f32,
+    len: u32,
+    c: u32,
+    h: u32,
+    w: u32,
+    points: u32,
+    aligned: u32,
+) {
+    let i = index();
+    if i >= len {
+        return;
+    }
+    let plane = i / points;
+    let pair = ((plane / c * points + i % points) * 2) as usize;
+    let (gx, gy) = unsafe { (*grid.add(pair), *grid.add(pair + 1)) };
+    let shift = (1 - aligned) as f32;
+    let u = (mul_rn_f32(gx + 1.0, (w - aligned) as f32) - shift) * 0.5;
+    let v = (mul_rn_f32(gy + 1.0, (h - aligned) as f32) - shift) * 0.5;
+    // Reject nonfinite or wholly padded points before converting to
+    // indices. For the remaining negative coordinates the floor is -1.
+    let value = if u > -1.0 && u < w as f32 && v > -1.0 && v < h as f32 {
+        let col = if u < 0.0 { -1 } else { u as i32 };
+        let row = if v < 0.0 { -1 } else { v as i32 };
+        let (dx, dy) = (u - col as f32, v - row as f32);
+        unsafe {
+            let p = x.add((plane * h * w) as usize);
+            let a = pixel(p, h, w, row, col);
+            let b = pixel(p, h, w, row, col + 1);
+            let d = pixel(p, h, w, row + 1, col);
+            let e = pixel(p, h, w, row + 1, col + 1);
+            interpolate(interpolate(a, b, dx), interpolate(d, e, dx), dy)
+        }
+    } else {
+        0.0
+    };
+    unsafe { *out.add(i as usize) = value };
 }
 
 /// # Safety

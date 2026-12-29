@@ -1,5 +1,10 @@
 //! Row-major batched products. Each input has its own matrix in every batch.
-use cuda_device::{SharedArray, float::fma_rn_f32, kernel, thread};
+use cuda_device::{
+    SharedArray,
+    float::{add_rn_f32, fma_rn_f32},
+    kernel, thread,
+    vector::F32x4,
+};
 
 /// One 64 × 64 output tile per block, accumulated in 4 × 4 register tiles.
 ///
@@ -117,5 +122,102 @@ pub unsafe fn matmul_small(a: *const f32, b: *const f32, out: *mut f32, m: u32, 
             acc = fma_rn_f32(av, bv, acc);
         }
         unsafe { *out.add((batch * m * n + i) as usize) = acc };
+    }
+}
+
+/// Use small tiles to keep more multiprocessors busy on short products.
+///
+/// # Safety
+/// Launch batch * ceil(m/16) * ceil(n/32) blocks of 128 threads.
+/// Require positive m, k, n, k divisible by 16 and at most 256, n divisible
+/// by four. Aligned row-major A, B and disjoint output hold batch*m*k,
+/// batch*k*n and batch*m*n floats, each at most 2^28. When kind != 5,
+/// batch is one and bias holds n floats. All base addresses are 16-byte aligned.
+#[kernel]
+pub unsafe fn matmul_short(
+    a: *const f32,
+    b: *const f32,
+    bias: *const f32,
+    dst: *mut f32,
+    m: u32,
+    k: u32,
+    n: u32,
+    kind: u32,
+) {
+    use crate::activate;
+    // Alternate stages so only one barrier is needed per 16 terms.
+    // A row holds four vectors and a pad vector. The four rows read
+    // by each warp then occupy different shared-memory banks.
+    static mut A: SharedArray<F32x4, 160> = SharedArray::UNINIT;
+    static mut B: SharedArray<F32x4, 256> = SharedArray::UNINIT;
+    let left = unsafe { SharedArray::as_raw_mut_ptr(&raw mut A) };
+    let right = unsafe { SharedArray::as_raw_mut_ptr(&raw mut B) };
+    let tid = thread::threadIdx_x();
+    let block = thread::blockIdx_x();
+    let across = n.div_ceil(32);
+    let down = m.div_ceil(16);
+    let tile = block / across;
+    let batch = tile / down;
+    let base = tile % down * 16;
+    let x = tid % 8;
+    let y = tid / 8;
+    let row = base + y;
+    let col = block % across * 32 + x * 4;
+
+    // Clamp duplicate edge loads. Every lane participates in all barriers.
+    let a0 = (batch * m + (base + tid / 4).min(m - 1)) * k + tid % 4 * 4;
+    let b0 = (batch * k + y) * n + col.min(n - 4);
+    let mut av = F32x4([0.; 4]);
+    if tid < 64 {
+        av = unsafe { *a.add(a0 as usize).cast::<F32x4>() };
+    }
+    let mut bv = unsafe { *b.add(b0 as usize).cast::<F32x4>() };
+    let write = (tid / 4 * 5 + tid % 4) as usize;
+    let mut acc = [0.0f32; 4];
+    let mut start = 0u32;
+    while start < k {
+        let stage = start / 16 % 2;
+        let l = unsafe { left.add((stage * 80) as usize) };
+        let r = unsafe { right.add((stage * 128) as usize) };
+        if tid < 64 {
+            unsafe { *l.add(write) = av };
+        }
+        unsafe { *r.add(tid as usize) = bv };
+        thread::sync_threads();
+        start += 16;
+        if start < k {
+            if tid < 64 {
+                av = unsafe { *a.add((a0 + start) as usize).cast::<F32x4>() };
+            }
+            bv = unsafe { *b.add((b0 + start * n) as usize).cast::<F32x4>() };
+        }
+        #[unroll]
+        for q in 0..4u32 {
+            let values = unsafe { *l.add((y * 5 + q) as usize) };
+            #[unroll]
+            for i in 0..4 {
+                let weights = unsafe { *r.add(((q * 4 + i as u32) * 8 + x) as usize) };
+                #[unroll]
+                for j in 0..4 {
+                    acc[j] = fma_rn_f32(values.0[i], weights.0[j], acc[j]);
+                }
+            }
+        }
+    }
+    if row < m && col < n {
+        // The ordinary pipeline adds its single group to an initial +0.
+        #[unroll]
+        for j in 0..4 {
+            acc[j] = add_rn_f32(0., acc[j]);
+        }
+        if kind != 5 {
+            let shift = unsafe { *bias.add(col as usize).cast::<F32x4>() };
+            #[unroll]
+            for j in 0..4 {
+                acc[j] = activate(acc[j] + shift.0[j], kind);
+            }
+        }
+        let out = (batch * m + row) * n + col;
+        unsafe { *dst.add(out as usize).cast::<F32x4>() = F32x4(acc) };
     }
 }

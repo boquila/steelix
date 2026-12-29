@@ -221,7 +221,7 @@ pub unsafe fn map_values(
 }
 
 #[inline(always)]
-fn gelu(v: f32, kind: u32) -> f32 {
+pub(super) fn gelu(v: f32, kind: u32) -> f32 {
     match kind {
         15 => 0.5 * v * (1.0 + erf(v * FRAC_1_SQRT_2)),
         // (1 + tanh(t))/2 = sigmoid(2t). The hardware tanh approximation
