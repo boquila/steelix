@@ -188,9 +188,9 @@ fn main() -> Result<()> {
         Backend::Wgpu => return Err("WebGPU requires the default ORT build".into()),
         #[cfg(feature = "ort-cuda")]
         Backend::Cuda => {
-            // Match FP32 precision. The separate accuracy trace records
-            // any CPU operators and verifies CUDA performed computation.
-            let provider = ort::ep::CUDA::default().with_device_id(0).with_tf32(false);
+            // Like selecting CUDAExecutionProvider with an empty options map.
+            // A separate trace checks placement without affecting the timings.
+            let provider = ort::ep::CUDA::default();
             builder = builder.with_execution_providers([provider.build().error_on_failure()])?;
         }
         #[cfg(not(feature = "ort-cuda"))]
