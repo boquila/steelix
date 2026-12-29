@@ -380,8 +380,8 @@ def launch(
             env["ORT_WEBGPU_DEFAULTS"] = "1"
         if webgpu:
             env["ORT_WEBGPU_API"] = webgpu
-        if profile and save:
-            env["ORT_PROFILE_PATH"] = str(folder / "trace")
+    if profile and save and backend in ("wgpu", "cuda") and binary.name.startswith("ort-"):
+        env["ORT_PROFILE_PATH"] = str(folder / "trace")
     if control:
         if not (save and backend == "cpu" and binary.name.startswith("ort-")):
             raise ValueError("Optimizer control requires an ORT CPU accuracy pass")

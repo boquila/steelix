@@ -24,15 +24,15 @@ def unavailable(row, check=None):
     )
 
 
-def consume(path, row, case):
+def consume(path, row, case, *, gpu="WebGpuExecutionProvider"):
     """Keep the original device fields when validating the trace."""
     trace = Path(path)
-    row.update(summarize(json.loads(trace.read_bytes())))
-    validate(row, case)
+    row.update(summarize(json.loads(trace.read_bytes()), gpu=gpu))
+    validate(row, case, gpu=gpu)
     trace.unlink()
 
 
-def summarize(events):
+def summarize(events, *, gpu="WebGpuExecutionProvider"):
     nodes = {}
     for e in events:
         if e.get("cat") != "Node" or not e["name"].endswith("_kernel_time"):
@@ -50,19 +50,21 @@ def summarize(events):
             compute[provider] += 1
             if provider == "CPUExecutionProvider":
                 cpu[op] += 1
-    if not compute["WebGpuExecutionProvider"]:
-        raise ValueError("Trace has no WebGPU computation")
+    if not compute[gpu]:
+        name = "WebGPU" if gpu == "WebGpuExecutionProvider" else "CUDA"
+        raise ValueError(f"Trace has no {name} computation")
     return dict(provider_nodes=dict(compute), transfer_nodes=dict(transfers), cpu_ops=dict(cpu))
 
 
-def validate(row, case):
+def validate(row, case, *, gpu="WebGpuExecutionProvider"):
     """Check compute placement separately from data transfers."""
     counts = row.get("provider_nodes", {})
     cpu = row.get("cpu_ops", {})
-    if ("WebGpuExecutionProvider" not in counts
-            or counts.keys() - {"CPUExecutionProvider", "WebGpuExecutionProvider"}
+    if (gpu not in counts
+            or counts.keys() - {"CPUExecutionProvider", gpu}
             or any(type(v) is not int or v < 1 for v in (*counts.values(), *cpu.values()))
             or counts.get("CPUExecutionProvider", 0) != sum(cpu.values())
             or (cpu and row.get("cpu_fallback_allowed") is not True)
             or missing(row)):
-        raise ValueError(f"Invalid WebGPU compute trace for {case}")
+        name = "WebGPU" if gpu == "WebGpuExecutionProvider" else "CUDA"
+        raise ValueError(f"Invalid {name} compute trace for {case}")
