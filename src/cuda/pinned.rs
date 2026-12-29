@@ -98,19 +98,49 @@ impl Readback {
         let len = plan.output_shapes.iter().try_fold(0usize, |total, shape| {
             total.checked_add(shape.iter().copied().try_fold(1usize, usize::checked_mul)?)
         })?;
-        // Small copies use the ordinary host path. Cap page-locked output
-        // storage at 64 MiB per executable and fall back under memory pressure.
-        if !(64 * 1024..=MAX_FLOATS).contains(&len) {
+        Self::allocate(ctx, len, plan.output_shapes.iter().cloned(), 1)
+    }
+
+    fn allocate(
+        ctx: &Arc<CudaContext>,
+        len: usize,
+        shapes: impl Iterator<Item = Vec<usize>>,
+        repeats: usize,
+    ) -> Option<Self> {
+        // Until expansion succeeds the original tile stays live. Count
+        // both buffers against the 64 MiB page-locked output limit.
+        let available = if repeats > 1 {
+            MAX_FLOATS - len
+        } else {
+            MAX_FLOATS
+        };
+        let len = len.checked_mul(repeats)?;
+        if !(64 * 1024..=available).contains(&len) {
             return None;
         }
         let pages = Arc::new(Pages::zeroed(ctx, len).ok()?);
-        let mut views = Vec::with_capacity(plan.output_shapes.len());
+        let mut views = Vec::with_capacity(shapes.size_hint().0);
         let mut offset = 0;
-        for shape in &plan.output_shapes {
-            views.push(Tensor::from_shared(shape.clone(), pages.clone(), offset).ok()?);
-            offset += shape.iter().product::<usize>();
+        for mut shape in shapes {
+            if repeats > 1 {
+                let batch = shape.first_mut()?;
+                *batch = batch.checked_mul(repeats)?;
+            }
+            let view = Tensor::from_shared(shape, pages.clone(), offset).ok()?;
+            offset += view.as_slice().len();
+            views.push(view);
         }
         Some(Self { pages, views })
+    }
+
+    // Give each tile a separate range in each output. Preserve the original
+    // readback if the larger allocation fails or exceeds the page limit.
+    pub(super) fn expand(&mut self, repeats: usize) -> Option<()> {
+        let ctx = self.pages.allocation.context();
+        let _caller = Restore::bind(ctx).ok()?;
+        let shapes = self.views.iter().map(|view| view.shape().to_vec());
+        *self = Self::allocate(ctx, self.pages.allocation.len(), shapes, repeats)?;
+        Some(())
     }
 
     /// # Safety
@@ -120,20 +150,21 @@ impl Readback {
         &mut self,
         stream: &Arc<CudaStream>,
         slots: &Storage,
-        outputs: &[usize],
+        outputs: &[(usize, usize)],
+        tile: usize,
     ) -> Result<(), DriverError> {
         // SAFETY: this exclusive borrow prevents outstanding readers. All
         // views were created over these pages and are private to this owner.
         let mut dst = unsafe {
             std::slice::from_raw_parts_mut(self.pages.base.as_ptr(), self.pages.allocation.len())
         };
-        for (&id, view) in outputs.iter().zip(&self.views) {
-            let len = view.shape().iter().product::<usize>();
+        for (&(id, len), view) in outputs.iter().zip(&self.views) {
+            let (head, rest) = dst.split_at_mut(view.shape().iter().product());
             if len > 0 {
-                let (head, rest) = dst.split_at_mut(len);
-                stream.memcpy_dtoh(&slots.view(id).slice(..len), head)?;
-                dst = rest;
+                let start = tile * len;
+                stream.memcpy_dtoh(&slots.view(id).slice(..len), &mut head[start..start + len])?;
             }
+            dst = rest;
         }
         Ok(())
     }
@@ -215,9 +246,23 @@ mod tests {
     #[test]
     #[ignore = "requires an NVIDIA CUDA device"]
     fn borrowed_outputs_survive_input_changes_and_direct_writes() -> Result<()> {
-        let n = 22_003;
-        let mut exec = Cuda.compile_imported(relu_with_aliases(n))?;
+        for repeats in [1, 3] {
+            check_readback(repeats)?;
+        }
+        Ok(())
+    }
+
+    fn check_readback(repeats: usize) -> Result<()> {
+        let tile = 22_003;
+        let mut exec = Cuda.compile_imported(relu_with_aliases(tile))?;
         assert!(exec.lends_outputs());
+        // A failed request must leave the original tile usable.
+        assert!(!exec.prepare_repeats(MAX_FLOATS / (3 * tile)));
+        if repeats > 1 {
+            assert!(exec.prepare_repeats(repeats));
+            assert!(!exec.prepare_repeats(2));
+        }
+        let n = tile * repeats;
         let mut supplied = (0..3)
             .map(|_| Tensor::from_array(([n], vec![f32::NAN; n])))
             .collect::<Result<Vec<_>>>()?;
@@ -242,12 +287,57 @@ mod tests {
                 values
             };
             assert_eq!(values.len(), 3);
+            assert!(values.iter().all(|v| v.shape() == [n]));
             assert_eq!(values[0].as_slice(), x);
             assert_eq!(values[2].as_slice(), x);
             assert_eq!(values[1].as_slice().len(), n);
             for (&a, &b) in values[1].as_slice().iter().zip(&x) {
                 assert_eq!(a, b.max(0.));
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires an NVIDIA CUDA device"]
+    fn repeated_gather_recovers_after_invalid_middle_tile() -> Result<()> {
+        // One selected row reaches the pinned readback threshold.
+        let n = 64 * 1024;
+        let empty = |size| Slot {
+            size,
+            initial: None,
+        };
+        let table = Slot {
+            size: 3 * n,
+            initial: Some((1..=3 * n).map(|i| i as f32).collect()),
+        };
+        let mut exec = Cuda.compile_imported(ImportedPlan(Plan {
+            slots: vec![empty(1), table, empty(n)],
+            input: 0,
+            input_shape: vec![1],
+            outputs: vec![2],
+            output_shapes: vec![vec![1, n]],
+            steps: vec![Step {
+                op: Op::Gather {
+                    width: 3,
+                    inner: n,
+                    indices: 1,
+                },
+                src: vec![1, 0],
+                dst: 2,
+                len: n,
+            }],
+        }))?;
+        assert!(exec.prepare_repeats(3));
+        let Err(error) = exec.run_borrowed(&[0., 3., 1.], &mut []) else {
+            panic!("invalid middle index was ignored");
+        };
+        assert!(error.to_string().contains("index out of bounds"));
+
+        let values = exec.run_borrowed(&[2., 1., 0.], &mut [])?;
+        assert_eq!(values[0].shape(), [3, n]);
+        for (i, &v) in values[0].as_slice().iter().enumerate() {
+            assert_eq!(v, ((2 - i / n) * n + i % n + 1) as f32);
         }
         Ok(())
     }

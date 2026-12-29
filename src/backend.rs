@@ -91,6 +91,14 @@ pub trait Executable: Send {
         false
     }
 
+    /// Opt in to repeating one compiled tile and lending all its results
+    /// together. Returning false leaves the ordinary per-tile copy in place.
+    #[cfg(feature = "cuda")]
+    #[doc(hidden)]
+    fn prepare_repeats(&mut self, _repeats: usize) -> bool {
+        false
+    }
+
     /// Imported plans may borrow separate FP32 feeds instead of copying
     /// through a contiguous buffer. Other backends keep their original ABI.
     #[doc(hidden)]

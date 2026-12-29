@@ -159,11 +159,20 @@ impl SessionBuilder {
                 }
                 let inputs = expand(&single.inputs.outlets, repeats)?;
                 let outputs = expand(&single.outputs, repeats)?;
+                let inputs = Inputs {
+                    outlets: inputs,
+                    ..Default::default()
+                };
+                #[cfg(feature = "cuda")]
+                let mut single = single;
+                #[cfg(feature = "cuda")]
+                if single.values.is_empty() && single.exec.prepare_repeats(repeats) {
+                    single.inputs = inputs;
+                    single.outputs = outputs;
+                    return Ok(single);
+                }
                 Ok(Self::typed(Session {
-                    inputs: Inputs {
-                        outlets: inputs,
-                        ..Default::default()
-                    },
+                    inputs,
                     values: outputs.iter().map(Tensor::buffer).collect(),
                     outputs,
                     execution_batch: single.execution_batch,

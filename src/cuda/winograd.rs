@@ -68,7 +68,12 @@ pub(super) fn pack(uses: &[usize], plan: &mut Plan, launches: &mut [Launch]) {
     for op in launches {
         if !matches!(
             op.entry,
-            "conv" | "conv_tiled" | "conv_pipeline" | "conv_fast3" | "conv_spatial_split"
+            "conv"
+                | "conv_tiled"
+                | "conv_pipeline"
+                | "conv_pipeline_narrow"
+                | "conv_fast3"
+                | "conv_spatial_split"
         ) {
             continue;
         }
@@ -247,9 +252,13 @@ mod tests {
             (5, 96, 64, "wino_fused", 32),
             (39, 48, 64, "wino_fused", 32),
             (39, 96, 96, "wino_fused", 32),
+            (39, 16, 32, "wino_fused", 32),
         ] {
             let mut p = convolution([3, height, 35, k], n);
             let (mut ops, _) = schedule::lower(&p, &[])?;
+            if n == 32 {
+                assert_eq!(ops[0].entry, "conv_pipeline_narrow");
+            }
             pack(&p.uses(), &mut p, &mut ops);
             assert_eq!(ops[0].entry, entry);
             let tiles = 3 * height.div_ceil(2) * 18;

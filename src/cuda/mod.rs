@@ -87,6 +87,11 @@ struct Bound {
 pub struct Cuda;
 
 impl Backend for Cuda {
+    fn image_workspace(&self) -> u64 {
+        // Amortize graph replay and readback across dense image tiles.
+        128 * 1024 * 1024
+    }
+
     fn prepare(&self) -> Option<Box<dyn Backend>> {
         opening::start()
     }
@@ -160,8 +165,9 @@ struct Program {
     slots: Storage,
     input: usize,
     input_len: usize,
-    outputs: Vec<usize>,
-    output_lens: Vec<usize>,
+    repeats: usize,
+    // Device slot and logical float count per tile, in ONNX output order.
+    outputs: Vec<(usize, usize)>,
     readback: Option<pinned::Readback>,
     stream: Arc<CudaStream>,
     // Must be dropped last, after cudarc's own destructors have run.
@@ -309,11 +315,12 @@ impl Program {
             slots,
             input: plan.input,
             input_len: plan.input_shape.iter().product(),
-            outputs: plan.outputs.clone(),
-            output_lens: plan
-                .output_shapes
+            repeats: 1,
+            outputs: plan
+                .outputs
                 .iter()
-                .map(|shape| shape.iter().product())
+                .zip(&plan.output_shapes)
+                .map(|(&slot, shape)| (slot, shape.iter().product()))
                 .collect(),
             readback,
             stream,
@@ -391,6 +398,20 @@ impl Executable for Program {
         self.readback.is_some()
     }
 
+    fn prepare_repeats(&mut self, repeats: usize) -> bool {
+        if repeats < 2 || self.repeats != 1 || self.input_len.checked_mul(repeats).is_none() {
+            return false;
+        }
+        let Some(pages) = &mut self.readback else {
+            return false;
+        };
+        if pages.expand(repeats).is_none() {
+            return false;
+        }
+        self.repeats = repeats;
+        true
+    }
+
     fn run_borrowed<'a>(
         &'a mut self,
         input: &[f32],
@@ -405,21 +426,32 @@ impl Executable for Program {
     }
 
     fn run(&mut self, input: &[f32], outputs: &mut [Tensor]) -> Result<()> {
-        let mut error = [0u32];
         ensure!(
-            input.len() == self.input_len,
+            input.len() == self.input_len * self.repeats,
             "CUDA input length does not match the plan"
         );
         ensure!(
             (outputs.is_empty() && self.lends_outputs())
                 || (outputs.len() == self.outputs.len()
                     && self
-                        .output_lens
+                        .outputs
                         .iter()
                         .zip(outputs.iter())
-                        .all(|(&len, out)| out.data.len() == len)),
+                        .all(|(&(_, len), out)| out.data.len() == len * self.repeats)),
             "CUDA output buffers do not match the plan"
         );
+        for tile in 0..self.repeats {
+            let base = tile * self.input_len;
+            let input = &input[base..base + self.input_len];
+            self.run_tile(input, outputs, tile)?;
+        }
+        Ok(())
+    }
+}
+
+impl Program {
+    fn run_tile(&mut self, input: &[f32], outputs: &mut [Tensor], tile: usize) -> Result<()> {
+        let mut error = [0u32];
         synchronized(&self.stream, || {
             if !input.is_empty() {
                 self.stream
@@ -438,10 +470,11 @@ impl Executable for Program {
             {
                 // SAFETY: this program exclusively owns the pages and stream.
                 // Even a partial submission is synchronized before return.
-                unsafe { pages.enqueue(&self.stream, &self.slots, &self.outputs)? };
+                unsafe { pages.enqueue(&self.stream, &self.slots, &self.outputs, tile)? };
             }
-            for (&id, output) in self.outputs.iter().zip(outputs) {
-                let dst = output.as_mut_slice();
+            for (&(id, len), output) in self.outputs.iter().zip(outputs.iter_mut()) {
+                let start = tile * len;
+                let dst = &mut output.as_mut_slice()[start..start + len];
                 if !dst.is_empty() {
                     let src = self.slots.view(id).slice(..dst.len());
                     self.stream.memcpy_dtoh(&src, dst)?;

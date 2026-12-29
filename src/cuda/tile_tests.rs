@@ -1,13 +1,128 @@
 use super::matrix;
 use crate::backend::{Op, Step};
 
+mod convolution {
+    use super::*;
+    use crate::{
+        Result, Tensor,
+        backend::{Activation, Backend, Conv, Plan, Slot},
+        cuda::{Cuda, KERNELS, abi, schedule},
+    };
+
+    fn plan(k: usize, n: usize, stride: usize, pad: usize) -> Plan {
+        let input = [2, 13, 17, k];
+        let dim = |size| (size + 2 * pad - 3) / stride + 1;
+        let output = [2, dim(13), dim(17), n];
+        let len = output.iter().product();
+        let empty = |size| Slot {
+            size,
+            initial: None,
+        };
+        // Extending a filter row leaves the first n channels unchanged.
+        let constant = |size| Slot {
+            size,
+            initial: Some(
+                (0..size)
+                    .map(|i| ((i / n * 37 + i % n * 13) % 97) as f32 / 83. - 0.6)
+                    .collect(),
+            ),
+        };
+        Plan {
+            slots: vec![
+                empty(input.iter().product()),
+                constant(9 * k * n),
+                constant(n),
+                empty(len),
+            ],
+            input: 0,
+            input_shape: input.to_vec(),
+            outputs: vec![3],
+            output_shapes: vec![output.to_vec()],
+            steps: vec![Step {
+                op: Op::Conv(Conv {
+                    input,
+                    output,
+                    kernel: [3, 3],
+                    stride: [stride; 2],
+                    pad: [pad; 2],
+                    groups: 1,
+                    activation: Activation::Silu,
+                }),
+                src: vec![0, 1, 2],
+                dst: 3,
+                len,
+            }],
+        }
+    }
+
+    #[test]
+    fn narrow_pipeline_covers_partial_tiles_and_preserves_other_dispatches() -> Result<()> {
+        for (k, n, entry) in [
+            (16, 20, "conv"),
+            (16, 24, "conv_pipeline_narrow"),
+            (32, 28, "conv_pipeline_narrow"),
+            (48, 32, "conv_pipeline_narrow"),
+            (16, 36, "conv_pipeline"),
+            (32, 32, "conv_spatial_split"),
+        ] {
+            let (ops, _) = schedule::lower(&plan(k, n, 2, 1), &[])?;
+            abi::verify(&[KERNELS], &ops)?;
+            assert_eq!(ops[0].entry, entry);
+            if entry == "conv_pipeline_narrow" {
+                // Two images of 7 by 9 pixels cross a block boundary.
+                assert_eq!((ops[0].blocks, ops[0].threads), (2, 128));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires an NVIDIA CUDA device"]
+    fn narrow_pipeline_matches_wide_channels_bit_for_bit() -> Result<()> {
+        for (k, n, stride, pad) in [(16, 24, 1, 0), (32, 28, 2, 0), (48, 32, 2, 1)] {
+            let input: Vec<_> = (0..2 * 13 * 17 * k)
+                .map(|i| (i % 79) as f32 / 73. - 0.5)
+                .collect();
+            let run = |channels| -> Result<_> {
+                let p = plan(k, channels, stride, pad);
+                let shape = p.output_shapes[0].clone();
+                let mut out = [Tensor::from_array((shape, vec![f32::NAN; p.steps[0].len]))?];
+                Cuda.compile(&p)?.run(&input, &mut out)?;
+                let [output] = out;
+                Ok(output)
+            };
+            let narrow = run(n)?;
+            let wide = run(36)?;
+            for (a, b) in narrow
+                .as_slice()
+                .chunks_exact(n)
+                .zip(wide.as_slice().chunks_exact(36))
+            {
+                for (x, y) in a.iter().zip(b) {
+                    assert!(y.is_finite());
+                    assert_eq!(x.to_bits(), y.to_bits());
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 #[test]
-fn short_products_tile_each_batch_separately() {
-    let (m, n) = (35, 36);
-    for (k, processors, entry, blocks) in [
-        (256, 3, "matmul_short", 3 * 3 * 2),
-        (256, 2, "matmul_pipeline", 3),
-        (272, 3, "matmul_pipeline", 3),
+fn short_products_tile_each_batch_separately() -> crate::Result<()> {
+    let m = 35;
+    for (k, n, processors, entry, blocks) in [
+        // Three original blocks. Cross the quarter-wave and 128-term cutoffs.
+        (112, 36, 12, "matmul_short", 18),
+        (128, 36, 13, "matmul_short", 18),
+        (128, 36, 12, "matmul_half_width", 6),
+        (256, 36, 3, "matmul_half_width", 6),
+        (256, 36, 2, "matmul_half_width", 6),
+        (256, 36, 1, "matmul_pipeline", 3),
+        (272, 36, 3, "matmul_pipeline", 3),
+        // At two waves a 96-column product saves a quarter of the work.
+        (64, 96, 3, "matmul_half_width", 9),
+        (64, 100, 3, "matmul_pipeline", 6),
     ] {
         let step = Step {
             op: Op::MatMul { m, k, n },
@@ -17,12 +132,79 @@ fn short_products_tile_each_batch_separately() {
         };
         let launch = matrix::dense(&step, m as u32, k as u32, n as u32, None).unwrap();
         let (ops, scratch) = matrix::split(vec![launch], 3, processors);
+        super::abi::verify(&[super::KERNELS], &ops)?;
         assert_eq!(
             (ops[0].entry, ops[0].blocks, ops[0].threads),
-            (entry, blocks, 128)
+            (entry, blocks, 128),
+            "k={k}, n={n}, processors={processors}"
         );
         assert_eq!(scratch, 0);
     }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires an NVIDIA CUDA device"]
+fn half_width_preserves_batched_dot_products_bit_for_bit() -> crate::Result<()> {
+    use crate::{
+        Tensor,
+        backend::{Backend, Plan, Slot},
+        cuda::Cuda,
+    };
+
+    // Both axes end in partial tiles. Each batch has a different right matrix.
+    let (batch, m, k, n) = (16, 65, 256, 68);
+    let len = batch * m * n;
+    let values = |count: usize, seed: usize| -> Vec<f32> {
+        (0..count)
+            .map(|i| ((i * seed) % 103) as f32 / 89. - 0.5)
+            .collect()
+    };
+    let mut input = values(batch * m * k, 19);
+    let mut weights = values(batch * k * n, 37);
+    // The final multiply-add rounds to -0. Adding the first group to
+    // +0 must still produce +0, just as on the full-width path.
+    input[..k - 1].fill(0.);
+    input[k - 1] = -f32::MIN_POSITIVE;
+    weights[(k - 1) * n] = f32::MIN_POSITIVE;
+    let plan = Plan {
+        slots: vec![
+            Slot {
+                size: input.len(),
+                initial: None,
+            },
+            Slot {
+                size: batch * k * n,
+                initial: Some(weights),
+            },
+            Slot {
+                size: len,
+                initial: None,
+            },
+        ],
+        input: 0,
+        input_shape: vec![batch, m, k],
+        outputs: vec![2],
+        output_shapes: vec![vec![batch, m, n]],
+        steps: vec![Step {
+            op: Op::MatMul { m, k, n },
+            src: vec![0, 1],
+            dst: 2,
+            len,
+        }],
+    };
+    let mut out = [Tensor::from_array(([batch, m, n], vec![f32::NAN; len]))?];
+    Cuda.compile(&plan)?.run(&input, &mut out)?;
+    let weights = plan.slots[1].initial.as_ref().unwrap();
+    for (i, &actual) in out[0].as_slice().iter().enumerate() {
+        let row = i / n;
+        let base = row / m * k * n + i % n;
+        let dot = (0..k).fold(0.0f32, |sum, j| {
+            input[row * k + j].mul_add(weights[base + j * n], sum)
+        });
+        assert_eq!(actual.to_bits(), (0.0 + dot).to_bits(), "element {i}");
+    }
+    Ok(())
 }
 
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64", feature = "wgpu"))]

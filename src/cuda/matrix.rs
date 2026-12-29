@@ -320,17 +320,31 @@ pub(super) fn split(
             continue;
         }
         if matches!(op.entry, "matmul_pipeline" | "matmul_join")
-            && op.blocks <= processors
             && let &[m, k, n, ..] = op.params.as_slice()
             && k <= DOT_GROUP
         {
-            let batch = op.blocks / tiles_64(m, n);
-            op.entry = if op.entry == "matmul_join" {
-                "matmul_join_short"
+            // Keep tiny products on 16-row tiles. With more work per
+            // block, a 64x32 tile reuses inputs across four times as many
+            // rows and needs just one group of accumulators. On large
+            // grids use it only if it saves at least 1/4 of the columns.
+            let small = op.blocks <= processors;
+            let half_width = if small {
+                k >= 128 && op.blocks >= processors.div_ceil(4)
             } else {
-                "matmul_short"
+                op.blocks <= processors + processors / 2 || 2 * n.div_ceil(32) <= 3 * n.div_ceil(64)
             };
-            op.blocks = batch * m.div_ceil(16) * n.div_ceil(32);
+            if op.entry == "matmul_pipeline" && half_width {
+                op.entry = "matmul_half_width";
+                op.blocks = op.blocks / n.div_ceil(64) * n.div_ceil(32);
+            } else if small {
+                let batch = op.blocks / tiles_64(m, n);
+                op.entry = if op.entry == "matmul_join" {
+                    "matmul_join_short"
+                } else {
+                    "matmul_short"
+                };
+                op.blocks = batch * m.div_ceil(16) * n.div_ceil(32);
+            }
         }
         if matches!(op.entry, "matmul_pipeline" | "matmul_post")
             && op.blocks <= processors + processors / 2

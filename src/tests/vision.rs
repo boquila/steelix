@@ -356,6 +356,14 @@ fn dense_image_batches_keep_sample_order() -> crate::Result<()> {
     dense_image_batch(Cpu::default(), 64, 3, 1)
 }
 
+#[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
+#[test]
+#[ignore = "requires an NVIDIA CUDA device"]
+fn dense_image_batches_keep_sample_order_on_cuda() -> crate::Result<()> {
+    dense_image_batch(crate::cuda::Cuda, 64, 4, 4)?;
+    dense_image_batch(crate::cuda::Cuda, 64, 8, 4)
+}
+
 #[test]
 fn image_operators_on_cpu() {
     check_images(Cpu::default);

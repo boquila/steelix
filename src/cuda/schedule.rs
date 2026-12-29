@@ -690,12 +690,12 @@ fn launch(
                 && py <= 1
                 && px <= 1
             {
-                make(
-                    "conv_pipeline",
-                    pixels.div_ceil(64) * oc.div_ceil(64),
-                    128,
-                    args,
-                )
+                let entry = if oc <= 32 {
+                    "conv_pipeline_narrow"
+                } else {
+                    "conv_pipeline"
+                };
+                make(entry, pixels.div_ceil(64) * oc.div_ceil(64), 128, args)
             } else if three
                 && c.groups == 1
                 && c.stride == [1, 1]
