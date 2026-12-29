@@ -346,8 +346,23 @@ fn launch(
             ref b,
         } => {
             let k = binary(kind);
-            if let (Some(x), Some(y)) = (period(shape, a), period(shape, b)) {
+            let left = period(shape, a);
+            if let (Some(x), Some(y)) = (left, period(shape, b)) {
                 linear("binary_rows", vec![len, k, x, y])
+            } else if matches!(kind, Binary::Mul)
+                && left == Some(len)
+                && let &[batch, .., channels] = shape.as_slice()
+                && let &[stride, ref spatial @ .., 1] = b.as_slice()
+                && stride == channels
+                && channels.is_multiple_of(4)
+                && spatial.iter().all(|&s| s == 0)
+            {
+                make(
+                    "channel_scale",
+                    len.div_ceil(1024),
+                    256,
+                    vec![len, len / batch as u32, channels as u32],
+                )
             } else {
                 Launch {
                     layout: Some(layout(words, shape, &[a, b])),

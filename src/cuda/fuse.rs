@@ -65,6 +65,37 @@ fn chain(a: &Launch, rest: &[Launch], last: &[bool]) -> Option<(Launch, usize)> 
     if !last[0] {
         return None;
     }
+    if a.entry == "channel_scale" && last[1] {
+        return gated_projection(a, b, rest.get(1)?).map(|op| (op, 2));
+    }
+    if a.entry == "rms_norm_unrolled" {
+        let &[x, scale, tmp] = a.buffers.as_slice() else {
+            return None;
+        };
+        let &[skip, norm, dst] = b.buffers.as_slice() else {
+            return None;
+        };
+        let len = a.params[0] * a.params[1];
+        if b.entry != "binary_rows"
+            || b.params != [len, 0, len, len]
+            || norm != tmp
+            || skip == tmp
+            || dst == scale
+        {
+            return None;
+        }
+        return Some((
+            Launch {
+                entry: "rms_norm_residual",
+                blocks: a.blocks,
+                threads: a.threads,
+                buffers: vec![x, scale, skip, dst],
+                params: a.params.clone(),
+                layout: None,
+            },
+            1,
+        ));
+    }
     let (len, kind, x, y, period, tmp) = match (a.entry, &a.params[..], &a.buffers[..]) {
         ("binary_rows", &[n, k @ (0 | 2), left, w], &[x, y, t]) if left == n => (n, k, x, y, w, t),
         ("map_values", &[n, 16, ..], &[x, t]) => (n, 16, x, x, n, t),
@@ -110,6 +141,53 @@ fn chain(a: &Launch, rest: &[Launch], last: &[bool]) -> Option<(Launch, usize)> 
         layout: None,
     };
     Some((op, 1 + add as usize))
+}
+
+// Read the per-sample gate while loading a matrix tile. A tile may span
+// multiple samples. Leave small grids available to the split-K scheduler.
+fn gated_projection(scale: &Launch, product: &Launch, add: &Launch) -> Option<Launch> {
+    let &[len, sample, channels] = scale.params.as_slice() else {
+        return None;
+    };
+    let &[m, k, n, 0] = product.params.as_slice() else {
+        return None;
+    };
+    if product.entry != "matmul_pipeline"
+        || product.blocks < 128
+        || k != channels
+        || m * k != len
+        || !sample.is_multiple_of(k)
+        || add.entry != "binary_rows"
+        || add.params != [m * n, 0, m * n, m * n]
+    {
+        return None;
+    }
+    let &[x, gate, scaled] = scale.buffers.as_slice() else {
+        return None;
+    };
+    let &[input, weights, bias, projected] = product.buffers.as_slice() else {
+        return None;
+    };
+    let &[src, skip, dst] = add.buffers.as_slice() else {
+        return None;
+    };
+    // Both intermediate slots may have been recycled. The matrix reads
+    // overlap other blocks' stores, so the final output must be disjoint.
+    if input != scaled
+        || src != projected
+        || [scaled, projected].contains(&skip)
+        || [x, gate, weights, bias, skip].contains(&dst)
+    {
+        return None;
+    }
+    Some(Launch {
+        entry: "matmul_gated_residual",
+        blocks: product.blocks,
+        threads: product.threads,
+        buffers: vec![x, gate, weights, bias, skip, dst],
+        params: vec![m, k, n, sample / k],
+        layout: None,
+    })
 }
 
 #[cfg(test)]

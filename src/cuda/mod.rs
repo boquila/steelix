@@ -7,6 +7,8 @@
 mod abi;
 mod fuse;
 #[cfg(test)]
+mod gate_tests;
+#[cfg(test)]
 mod group_tests;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64", feature = "wgpu"))]
 mod heads;
@@ -15,6 +17,8 @@ mod opening;
 #[cfg(test)]
 mod panel_tests;
 mod pinned;
+#[cfg(test)]
+mod rms_tests;
 mod schedule;
 mod transpose;
 mod winograd;

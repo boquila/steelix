@@ -1,7 +1,43 @@
 //! Broadcast and layout transforms. The host writes dimensions in reverse
 //! order, interleaved with the corresponding stride for each source.
 use crate::index;
-use cuda_device::{SharedArray, kernel, thread, vector::U32x4};
+use cuda_device::{
+    SharedArray,
+    float::mul_rn_f32,
+    kernel, thread,
+    vector::{F32x4, U32x4},
+};
+
+/// Multiply contiguous channels by the scale for this sample, skipping
+/// the general broadcast kernel's per-axis stride lookups.
+///
+/// # Safety
+/// Launch one thread per four floats. All buffers must be 16-byte aligned.
+/// `len` is a positive multiple of `sample`, which is a positive multiple
+/// of `channels`. The latter is a positive multiple of four. The scale holds
+/// `len / sample * channels` floats and the other buffers hold `len` each.
+#[kernel]
+pub unsafe fn channel_scale(
+    x: *const F32x4,
+    scale: *const F32x4,
+    dst: *mut F32x4,
+    len: u32,
+    sample: u32,
+    channels: u32,
+) {
+    let i = index() * 4;
+    if i < len {
+        let offset = i / sample * channels + i % channels;
+        let v = unsafe { *x.add((i / 4) as usize) };
+        let w = unsafe { *scale.add((offset / 4) as usize) };
+        let mut y = [0.; 4];
+        #[unroll]
+        for j in 0..4 {
+            y[j] = mul_rn_f32(v.0[j], w.0[j]);
+        }
+        unsafe { *dst.add((i / 4) as usize) = F32x4(y) };
+    }
+}
 
 /// # Safety
 /// Launch one thread per output in 1D. A checked plan bounds all index

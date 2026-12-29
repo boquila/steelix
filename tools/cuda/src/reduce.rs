@@ -1,6 +1,10 @@
 //! Row and column reductions, probability normalization and vector norms.
 use crate::exp;
-use cuda_device::{SharedArray, float::sqrt_rn_f32, kernel, thread, warp};
+use cuda_device::{
+    SharedArray,
+    float::{add_rn_f32, sqrt_rn_f32},
+    kernel, thread, warp,
+};
 
 /// Use one lane per pair instead of a whole warp for complex magnitudes.
 ///
@@ -268,14 +272,16 @@ pub unsafe fn rms_norm(
 // Load each contiguous 32-float segment across an entire warp. This
 // preserves the source order of every lane's additions in reduce.rs.
 macro_rules! unrolled_norm {
-    ($name:ident $(, $bias:ident)?) => {
+    ($name:ident $(, with $bias:ident)? $(, add $residual:ident)?) => {
         /// # Safety
         /// One warp per row. Positive width divisible by 128 and at most
-        /// 1024. Input and output contain rows * width floats. Scale and
-        /// optional bias each contain width floats. The output is disjoint.
+        /// 1024. Input, optional residual and output contain rows * width
+        /// floats (at most 2^28). Each can exactly alias another or be
+        /// disjoint. Scale and optional bias hold width floats outside output.
         #[kernel]
         pub unsafe fn $name(
-            x: *const f32, scale: *const f32, $($bias: *const f32,)?
+            x: *const f32, scale: *const f32,
+            $($bias: *const f32,)? $($residual: *const f32,)?
             out: *mut f32, rows: u32, width: u32, epsilon: f32,
         ) {
             let row = row_index();
@@ -286,6 +292,7 @@ macro_rules! unrolled_norm {
             let mut values = [0.0f32; 32];
             let mut weights = [0.0f32; 32];
             $(let mut offsets = [0.0f32; 32]; let _ = $bias;)?
+            $(let mut skip = [0.0f32; 32]; let _ = $residual;)?
             #[unroll]
             for i in 0..32 {
                 if i as u32 * 32 < width {
@@ -294,6 +301,7 @@ macro_rules! unrolled_norm {
                         values[i] = *x.add((first + j) as usize);
                         weights[i] = *scale.add(j as usize);
                         $(offsets[i] = *$bias.add(j as usize);)?
+                        $(skip[i] = *$residual.add((first + j) as usize);)?
                     }
                 }
             }
@@ -326,6 +334,9 @@ macro_rules! unrolled_norm {
                     let j = first + warp::lane_id() + i as u32 * 32;
                     let v = values[i] * inv * weights[i];
                     $(let _ = $bias; let v = v + offsets[i];)?
+                    // Explicit rounding prevents contraction across the
+                    // original FP32 buffer between normalization and add.
+                    $(let _ = $residual; let v = add_rn_f32(skip[i], v);)?
                     unsafe { *out.add(j as usize) = v };
                 }
             }
@@ -333,4 +344,5 @@ macro_rules! unrolled_norm {
     };
 }
 unrolled_norm!(rms_norm_unrolled);
-unrolled_norm!(layer_norm_unrolled, bias);
+unrolled_norm!(rms_norm_residual, add residual);
+unrolled_norm!(layer_norm_unrolled, with bias);
