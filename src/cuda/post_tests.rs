@@ -86,9 +86,9 @@ fn projection_applies_bias_once_after_all_partial_sums() -> Result<()> {
     for k in [320, 784] {
         for residual in [false, true] {
             let p = projection(M, k, residual);
-            let (_, single) = fuse::single_use(&p);
+            let (_, counts) = fuse::consumers(&p);
             let p = storage::prepare(ImportedPlan(p))?;
-            let ops = fuse::fuse(&single, schedule::lower(&p, &[])?.0);
+            let ops = fuse::fuse(&counts, schedule::lower(&p, &[])?.0);
             assert_eq!(ops.len(), 1);
             assert_eq!(ops[0].entry, "matmul_post");
             let post = if residual { 2 } else { 15 };
@@ -155,9 +155,9 @@ fn compact_tiles_preserve_batches_and_column_tails() -> Result<()> {
 #[test]
 fn larger_projection_grids_keep_eight_rows_per_lane() -> Result<()> {
     let graph = projection(M, 320, false);
-    let (_, single) = fuse::single_use(&graph);
+    let (_, counts) = fuse::consumers(&graph);
     let plan = storage::prepare(ImportedPlan(graph))?;
-    let ops = fuse::fuse(&single, schedule::lower(&plan, &[])?.0);
+    let ops = fuse::fuse(&counts, schedule::lower(&plan, &[])?.0);
     assert_eq!(ops[0].blocks, 6);
     let (ops, scratch) = matrix::split(ops, plan.slots.len(), 3);
     assert_eq!(scratch, 0);
@@ -173,25 +173,25 @@ fn projection_requires_connected_steps_and_disjoint_writes() -> Result<()> {
             let mut retained = p.clone();
             retained.outputs.push(step.dst);
             retained.output_shapes.push(vec![M, N]);
-            let (_, single) = fuse::single_use(&retained);
+            let (_, counts) = fuse::consumers(&retained);
             let plan = storage::prepare(ImportedPlan(retained))?;
-            let ops = fuse::fuse(&single, schedule::lower(&plan, &[])?.0);
+            let ops = fuse::fuse(&counts, schedule::lower(&plan, &[])?.0);
             assert_eq!(ops[0].entry, "matmul_pipeline");
         }
-        let (_, single) = fuse::single_use(&p);
+        let (_, counts) = fuse::consumers(&p);
         let plan = storage::prepare(ImportedPlan(p))?;
         let lower = || schedule::lower(&plan, &[]).map(|v| v.0);
         let mut disconnected = lower()?;
         disconnected[1].buffers[0] = plan.input;
         assert_eq!(
-            fuse::fuse(&single, disconnected)[0].entry,
+            fuse::fuse(&counts, disconnected)[0].entry,
             "matmul_pipeline"
         );
-        let fused = fuse::fuse(&single, lower()?);
+        let fused = fuse::fuse(&counts, lower()?);
         for &alias in &fused[0].buffers[..5] {
             let mut ops = lower()?;
             *ops.last_mut().unwrap().buffers.last_mut().unwrap() = alias;
-            assert_eq!(fuse::fuse(&single, ops)[0].entry, "matmul_pipeline");
+            assert_eq!(fuse::fuse(&counts, ops)[0].entry, "matmul_pipeline");
         }
     }
     Ok(())
@@ -247,9 +247,9 @@ fn small_grid_projections_replay_against_cpu() -> Result<()> {
             p.outputs.push(weight + 1);
             p.output_shapes.push(vec![m, N]);
         }
-        let (_, single) = fuse::single_use(&p);
+        let (_, counts) = fuse::consumers(&p);
         let plan = storage::prepare(ImportedPlan(p.clone()))?;
-        let ops = fuse::fuse(&single, schedule::lower(&plan, &[])?.0);
+        let ops = fuse::fuse(&counts, schedule::lower(&plan, &[])?.0);
         let (ops, _) = matrix::split(ops, plan.slots.len(), 32);
         assert_eq!(ops.len(), if k == 784 { 3 } else { 2 });
         assert_eq!(ops[0].entry, entry);

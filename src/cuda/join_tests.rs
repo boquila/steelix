@@ -166,14 +166,14 @@ fn joined_tiles_keep_live_inputs_and_match_the_kernel_signatures() -> Result<()>
         let joins = layout::fuse(&mut p);
         let widths = [parts[0] as u32, parts[1] as u32];
         assert_eq!(joins.len(), 1);
-        let (_, single) = fuse::single_use(&p);
+        let (_, counts) = fuse::consumers(&p);
         let p = storage::prepare(ImportedPlan(p))?;
         let step = &p.steps[parts.len()];
         assert!(!step.src.contains(&step.dst));
         for processors in [1, 32] {
             let (mut ops, _) = schedule::lower(&p, &[])?;
             layout::apply(&p, &mut ops, joins.clone());
-            let ops = fuse::fuse(&single, ops);
+            let ops = fuse::fuse(&counts, ops);
             let (ops, scratch) = matrix::split(ops, p.slots.len(), processors);
             abi::verify(&[KERNELS, TENSOR], &ops)?;
             assert_eq!(scratch, 0);

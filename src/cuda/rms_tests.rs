@@ -50,9 +50,9 @@ fn residual() -> Plan {
 }
 
 fn lower(p: Plan) -> Result<Vec<schedule::Launch>> {
-    let (_, single) = fuse::single_use(&p);
+    let (_, counts) = fuse::consumers(&p);
     let plan = storage::prepare(ImportedPlan(p))?;
-    Ok(fuse::fuse(&single, schedule::lower(&plan, &[])?.0))
+    Ok(fuse::fuse(&counts, schedule::lower(&plan, &[])?.0))
 }
 
 #[test]

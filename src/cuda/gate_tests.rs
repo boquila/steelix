@@ -112,20 +112,20 @@ fn projection() -> Plan {
 #[test]
 fn gated_projection_preserves_retained_values_and_live_inputs() -> Result<()> {
     let p = projection();
-    let (_, single) = fuse::single_use(&p);
+    let (_, counts) = fuse::consumers(&p);
     let p = storage::prepare(ImportedPlan(p))?;
     let lower = || schedule::lower(&p, &[]).map(|x| x.0);
-    let ops = fuse::fuse(&single, lower()?);
+    let ops = fuse::fuse(&counts, lower()?);
     assert_eq!(ops.len(), 1);
     assert_eq!(ops[0].entry, "matmul_gated_residual");
     assert_eq!(ops[0].params, [2067, 48, 244, 689]);
-    for mask in [[false, true, true], [true, false, true]] {
+    for mask in [[2, 1, 1], [1, 2, 1]] {
         assert_eq!(fuse::fuse(&mask, lower()?).len(), 3);
     }
     for &alias in &ops[0].buffers[..5] {
         let mut v = lower()?;
         v[2].buffers[2] = alias;
-        assert_eq!(fuse::fuse(&single, v).len(), 3);
+        assert_eq!(fuse::fuse(&counts, v).len(), 3);
     }
     Ok(())
 }

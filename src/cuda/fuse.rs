@@ -6,11 +6,11 @@ use crate::backend::Plan;
 
 // Count logical uses before assigning device storage.
 // uses() includes retained outputs. Public physical plans skip this pass.
-pub(super) fn single_use(plan: &Plan) -> (bool, Vec<bool>) {
+pub(super) fn consumers(plan: &Plan) -> (bool, Vec<usize>) {
     let uses = plan.uses();
     (
         uses[plan.input] == 1,
-        plan.steps.iter().map(|s| uses[s.dst] == 1).collect(),
+        plan.steps.iter().map(|s| uses[s.dst]).collect(),
     )
 }
 
@@ -43,27 +43,27 @@ pub(super) fn planar_rgb(plan: &mut Plan, ops: &mut Vec<Launch>) {
 }
 
 // Run while each original step still corresponds to exactly one launch.
-pub(super) fn fuse(last: &[bool], ops: Vec<Launch>) -> Vec<Launch> {
-    if ops.len() != last.len() {
+pub(super) fn fuse(counts: &[usize], ops: Vec<Launch>) -> Vec<Launch> {
+    if ops.len() != counts.len() {
         return ops;
     }
 
     let mut result = Vec::with_capacity(ops.len());
     let mut iter = ops.into_iter();
     while let Some(op) = iter.next() {
-        let i = last.len() - iter.len() - 1;
+        let i = counts.len() - iter.len() - 1;
         // Some graphs normalize two heads before rotating either of them.
         // Each private normalized result is consumed by its own rotation.
         if let [other, first, second, ..] = iter.as_slice()
-            && last[i]
-            && last[i + 1]
+            && counts[i] == 1
+            && counts[i + 1] == 1
             && let Some(a) = normalized_rotation(&op, first)
             && let Some(b) = normalized_rotation(other, second)
             && !other.buffers.contains(a.buffers.last().unwrap())
         {
             result.extend([a, b]);
             let _ = iter.nth(2);
-        } else if let Some((fused, count)) = chain(&op, iter.as_slice(), &last[i..]) {
+        } else if let Some((fused, count)) = chain(&op, iter.as_slice(), &counts[i..]) {
             result.push(fused);
             let _ = iter.nth(count - 1);
         } else {
@@ -104,12 +104,78 @@ fn normalized_rotation(norm: &Launch, rotation: &Launch) -> Option<Launch> {
     })
 }
 
-fn chain(a: &Launch, rest: &[Launch], last: &[bool]) -> Option<(Launch, usize)> {
-    let b = rest.first()?;
-    if !last[0] {
+// A private pointwise convolution can store each half-row into a
+// separate buffer, or write [batch, 2, width, channels] directly.
+// Keep short products on the small-grid path and require a complete
+// partition so a four-float store never straddles the two groups.
+fn paired_outputs(op: &Launch, rest: &[Launch], uses: usize) -> Option<(Launch, usize)> {
+    let &[m, k, n, kind] = op.params.as_slice() else {
+        return None;
+    };
+    let &[x, weights, bias, tmp] = op.buffers.as_slice() else {
+        return None;
+    };
+    if op.blocks < 96 || k > DOT_GROUP || kind == NO_BIAS || !n.is_multiple_of(8) {
         return None;
     }
-    if a.entry == "channel_scale" && last[1] {
+    let half = n / 2;
+    let first = rest.first()?;
+    let &[src, left] = first.buffers.as_slice() else {
+        return None;
+    };
+    if src != tmp || op.buffers.contains(&left) {
+        return None;
+    }
+    let (right, width) = match (uses, first.entry) {
+        (1, "transpose_vectors") => {
+            let &[w, 2, inner, len] = first.params.as_slice() else {
+                return None;
+            };
+            if w == 0 || !m.is_multiple_of(w) || inner != half / 4 || len != m * n {
+                return None;
+            }
+            (left, w)
+        }
+        (2, "copy_vectors") => {
+            let other = rest.get(1)?;
+            let &[src, right] = other.buffers.as_slice() else {
+                return None;
+            };
+            if other.entry != "copy_vectors"
+                || src != tmp
+                || right == left
+                || op.buffers.contains(&right)
+                || first.params != [m * half, half, 0, 0, n, half]
+                || other.params != [m * half, half, half, 0, n, half]
+            {
+                return None;
+            }
+            (right, 0)
+        }
+        _ => return None,
+    };
+    Some((
+        Launch {
+            entry: "matmul_pair",
+            blocks: op.blocks,
+            threads: op.threads,
+            buffers: vec![x, weights, bias, left, right],
+            params: vec![m, k, n, kind, width],
+            layout: None,
+        },
+        uses,
+    ))
+}
+
+fn chain(a: &Launch, rest: &[Launch], counts: &[usize]) -> Option<(Launch, usize)> {
+    let b = rest.first()?;
+    if a.entry == "matmul_pipeline" && matches!(b.entry, "copy_vectors" | "transpose_vectors") {
+        return paired_outputs(a, rest, counts[0]);
+    }
+    if counts[0] != 1 {
+        return None;
+    }
+    if a.entry == "channel_scale" && counts[1] == 1 {
         return gated_projection(a, b, rest.get(1)?).map(|op| (op, 2));
     }
     if a.entry == "rms_norm_unrolled" {
@@ -146,14 +212,14 @@ fn chain(a: &Launch, rest: &[Launch], last: &[bool]) -> Option<(Launch, usize)> 
     if a.entry == "matmul_pipeline" && b.entry == "elementwise_chain" {
         return projection(a, b).map(|op| (op, 1));
     }
-    if a.entry == "matmul_pipeline" && b.entry == "binary_rows" && last[1] {
-        let (tail, consumed) = elementwise(b, &rest[1..], &last[1..])?;
+    if a.entry == "matmul_pipeline" && b.entry == "binary_rows" && counts[1] == 1 {
+        let (tail, consumed) = elementwise(b, &rest[1..], &counts[1..])?;
         return projection(a, &tail).map(|op| (op, 1 + consumed));
     }
-    elementwise(a, rest, last)
+    elementwise(a, rest, counts)
 }
 
-fn elementwise(a: &Launch, rest: &[Launch], last: &[bool]) -> Option<(Launch, usize)> {
+fn elementwise(a: &Launch, rest: &[Launch], counts: &[usize]) -> Option<(Launch, usize)> {
     let b = rest.first()?;
     let (len, kind, x, y, period, tmp) = match (a.entry, &a.params[..], &a.buffers[..]) {
         ("binary_rows", &[n, k @ (ADD | MUL), left, w], &[x, y, t]) if left == n => {
@@ -177,7 +243,7 @@ fn elementwise(a: &Launch, rest: &[Launch], last: &[bool]) -> Option<(Launch, us
     };
     let mut residual = None;
     if let Some(c) = rest.get(1)
-        && last[1]
+        && counts[1] == 1
         && post == MUL
         && c.entry == "binary_rows"
         && c.params == [len, ADD, len, len]
@@ -409,8 +475,11 @@ mod tests {
                 plan.outputs.push(1);
                 plan.output_shapes.push(input.to_vec());
             }
-            let (exclusive, single) = single_use(&plan);
-            assert_eq!((exclusive, single[0]), (!keep_input, !keep_permuted));
+            let (exclusive, counts) = consumers(&plan);
+            assert_eq!(
+                (exclusive, counts[0]),
+                (!keep_input, 1 + usize::from(keep_permuted))
+            );
             let mut out = plan
                 .output_shapes
                 .iter()
@@ -442,10 +511,10 @@ mod tests {
                 plan.outputs.push(4);
                 plan.output_shapes.push(vec![2, 3]);
             }
-            let (_, single) = single_use(&plan);
-            assert_eq!(single, [true, !retain_scale, true]);
+            let (_, counts) = consumers(&plan);
+            assert_eq!(counts, [1, 1 + usize::from(retain_scale), 1]);
             let plan = storage::prepare(ImportedPlan(plan))?;
-            let ops = fuse(&single, schedule::lower(&plan, &[])?.0);
+            let ops = fuse(&counts, schedule::lower(&plan, &[])?.0);
             assert_eq!(ops.len(), plan.outputs.len());
             assert_eq!(ops[0].entry, "elementwise_chain");
             assert_eq!(ops[0].params, [6, 0, 3, 2, 3, u32::from(!retain_scale)]);
@@ -464,16 +533,16 @@ mod tests {
     #[test]
     fn rejects_broadcast_left_inputs_and_aliased_broadcast_writes() -> Result<()> {
         let plan = residual();
-        let (_, single) = single_use(&plan);
+        let (_, counts) = consumers(&plan);
         let (mut ops, _) = schedule::lower(&plan, &[])?;
         for i in [0, 1] {
             ops[i].params[2] = 3;
-            assert!(chain(&ops[0], &ops[1..], &single).is_none());
+            assert!(chain(&ops[0], &ops[1..], &counts).is_none());
             ops[i].params[2] = 6;
         }
         for dst in [1, 2] {
             ops[2].buffers[2] = dst;
-            assert!(chain(&ops[0], &ops[1..], &single).is_none());
+            assert!(chain(&ops[0], &ops[1..], &counts).is_none());
         }
         Ok(())
     }

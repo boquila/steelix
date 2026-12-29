@@ -80,7 +80,22 @@ impl Packing {
                 bytes: size as u64 * 4,
             });
         }
-        let (offsets, capacity) = arena::place(&live, 256).context("CUDA storage overflow")?;
+        let (mut offsets, mut capacity) =
+            arena::place(&live, 256).context("CUDA storage overflow")?;
+        // Simultaneous reads and writes have the same conflicts in reverse.
+        // Breaking size ties from the output end can avoid holes between
+        // long-lived results. Only the offsets change, never the schedule.
+        // Cap the extra planning work at about 130K pairs per pass.
+        if (3..=512).contains(&live.len()) {
+            for v in &mut live {
+                (v.first, v.last) = (end - v.last, end - v.first);
+            }
+            if let Some((other, bytes)) = arena::place(&live, 256)
+                && bytes < capacity
+            {
+                (offsets, capacity) = (other, bytes);
+            }
+        }
         let words = usize::try_from(capacity)? / size_of::<f32>();
         let mut ranges = vec![None; n];
         for ((id, size), offset) in activations.into_iter().zip(offsets) {

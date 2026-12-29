@@ -20,6 +20,7 @@ const STANDARD: u32 = 0;
 const GATED: u32 = 1;
 const POST: u32 = 2;
 const JOINED: u32 = 3;
+const PAIR: u32 = 4;
 
 // Each source row holds a contiguous set of channels. A complete
 // 16-channel reduction tile is always read from a single source.
@@ -107,7 +108,7 @@ pub unsafe fn matmul_pipeline(
             Rows::plain(a),
             b,
             bias,
-            dst,
+            [dst; 2],
             m,
             k,
             n,
@@ -117,6 +118,47 @@ pub unsafe fn matmul_pipeline(
             a,
             a,
             1,
+        )
+    };
+}
+
+/// Write the two halves of each channel row directly into their final layout.
+///
+/// # Safety
+/// Same dimensions and launch as matmul_pipeline with a single matrix
+/// and n divisible by eight. For width == 0, left and right each hold
+/// m * (n / 2) floats and are disjoint. Otherwise width divides m and
+/// left == right points to a single [m / width, 2, width, n / 2] output.
+/// Outputs are aligned to 16 bytes and disjoint from all inputs.
+#[kernel]
+pub unsafe fn matmul_pair(
+    a: *const f32,
+    b: *const f32,
+    bias: *const f32,
+    left: *mut f32,
+    right: *mut f32,
+    m: u32,
+    k: u32,
+    n: u32,
+    kind: u32,
+    width: u32,
+) {
+    let work = thread::blockIdx_x();
+    unsafe {
+        product::<16, false, PAIR>(
+            Rows::plain(a),
+            b,
+            bias,
+            [left, right],
+            m,
+            k,
+            n,
+            kind,
+            0,
+            work,
+            a,
+            a,
+            width,
         )
     };
 }
@@ -147,7 +189,9 @@ pub unsafe fn matmul_join(
     let rows = Rows::joined(a, b, c, first, second);
     let work = thread::blockIdx_x();
     unsafe {
-        product::<16, false, JOINED>(rows, weights, bias, dst, m, k, n, kind, 0, work, a, a, 1)
+        product::<16, false, JOINED>(
+            rows, weights, bias, [dst; 2], m, k, n, kind, 0, work, a, a, 1,
+        )
     };
 }
 
@@ -178,7 +222,7 @@ pub unsafe fn matmul_gated_residual(
             Rows::plain(x),
             weights,
             bias,
-            dst,
+            [dst; 2],
             m,
             k,
             n,
@@ -218,7 +262,7 @@ pub unsafe fn matmul_post(
             Rows::plain(x),
             weights,
             bias,
-            dst,
+            [dst; 2],
             m,
             k,
             n,
@@ -253,7 +297,7 @@ pub unsafe fn matmul_narrow(
             Rows::plain(a),
             b,
             bias,
-            dst,
+            [dst; 2],
             m,
             k,
             n,
@@ -288,7 +332,21 @@ pub unsafe fn matmul_split(
     // Kind 5 keeps the bias pointer unused. Only matmul_finish applies bias.
     let work = thread::blockIdx_x();
     unsafe {
-        product::<16, true, STANDARD>(Rows::plain(a), b, a, tmp, m, k, n, 5, len, work, a, a, 1)
+        product::<16, true, STANDARD>(
+            Rows::plain(a),
+            b,
+            a,
+            [tmp; 2],
+            m,
+            k,
+            n,
+            5,
+            len,
+            work,
+            a,
+            a,
+            1,
+        )
     };
 }
 
@@ -322,7 +380,21 @@ pub unsafe fn matmul_three(
         _ => (b2, d2),
     };
     unsafe {
-        product::<16, false, STANDARD>(Rows::plain(a), b, a, dst, m, k, n, 5, 0, work / 3, a, a, 1)
+        product::<16, false, STANDARD>(
+            Rows::plain(a),
+            b,
+            a,
+            [dst; 2],
+            m,
+            k,
+            n,
+            5,
+            0,
+            work / 3,
+            a,
+            a,
+            1,
+        )
     };
 }
 
@@ -333,7 +405,7 @@ unsafe fn product<const TILE: u32, const SPLIT: bool, const MODE: u32>(
     a: Rows,
     b: *const f32,
     bias: *const f32,
-    dst: *mut f32,
+    outputs: [*mut f32; 2],
     m: u32,
     k: u32,
     n: u32,
@@ -496,9 +568,26 @@ unsafe fn product<const TILE: u32, const SPLIT: bool, const MODE: u32>(
         if row < m && col < n {
             let out = chunk * len + (batch * m + row) * n + col;
             if SPLIT {
-                unsafe { *dst.add(out as usize).cast::<F32x4>() = F32x4(acc[i]) };
+                unsafe { *outputs[0].add(out as usize).cast::<F32x4>() = F32x4(acc[i]) };
             } else {
-                unsafe { store::<MODE>(sum[i], bias, scale, residual, dst, col, out, kind) };
+                let (dst, pos) = if MODE == PAIR {
+                    // A four-float vector is always entirely in one half.
+                    // Keep the original column index for the bias load.
+                    let half = n / 2;
+                    let group = u32::from(col >= half);
+                    let dest_row = if spatial == 0 {
+                        row
+                    } else {
+                        row + (row / spatial + group) * spatial
+                    };
+                    (
+                        outputs[group as usize],
+                        dest_row * half + col - group * half,
+                    )
+                } else {
+                    (outputs[0], out)
+                };
+                unsafe { store::<MODE>(sum[i], bias, scale, residual, dst, col, pos, kind) };
             }
         }
     }

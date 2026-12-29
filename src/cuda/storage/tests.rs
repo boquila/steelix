@@ -66,6 +66,27 @@ fn same_launch_stays_disjoint_and_expired_input_splits_in_two() -> Result<()> {
 }
 
 #[test]
+fn reversing_equal_size_ties_closes_a_gap_between_live_results() -> Result<()> {
+    // In aligned units the lifetimes are 2 at [0,2], 1 at [1,4],
+    // 2 at [2,3], 1 at [3,6] and 3 at [4,5]. The forward order uses
+    // six units. Reversing the lifetimes reaches the five-unit peak.
+    let p = plan(&[128, 64, 128, 64, 192], &[3]);
+    let ops = [
+        launch(&[0, 1]),
+        launch(&[0, 2]),
+        launch(&[2, 3]),
+        launch(&[1, 4]),
+        launch(&[3, 4]),
+    ];
+    let packing = Packing::new(&p, &ops, 0)?;
+    assert_eq!(packing.words, 5 * 64);
+    disjoint(&packing, &[0, 1, 2]);
+    disjoint(&packing, &[1, 2, 3]);
+    disjoint(&packing, &[1, 3, 4]);
+    Ok(())
+}
+
+#[test]
 fn retain_input_and_repeated_outputs_but_skip_unused_storage() -> Result<()> {
     let mut graph = plan(&[64; 8], &[0, 1, 1, 4, 5]);
     for id in [2, 3, 4] {

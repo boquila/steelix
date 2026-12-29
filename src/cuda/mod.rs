@@ -23,6 +23,8 @@ mod layout;
 mod matrix;
 mod opening;
 #[cfg(test)]
+mod pair_tests;
+#[cfg(test)]
 mod panel_tests;
 mod pinned;
 #[cfg(test)]
@@ -112,7 +114,7 @@ impl Cuda {
             let layouts = layout::fuse(&mut plan.0);
             (plan, layouts)
         };
-        let (one_input_use, single) = fuse::single_use(&plan.0);
+        let (one_input_use, counts) = fuse::consumers(&plan.0);
         let mut plan = storage::prepare(plan)?;
         let (mut ops, words) = schedule::lower(&plan, &[])?;
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64", feature = "wgpu"))]
@@ -125,8 +127,8 @@ impl Cuda {
         if device.ctx.compute_capability()? >= (8, 0) {
             matrix::pack(&mut plan, &mut ops);
         }
-        let mut launches = fuse::fuse(&single, ops);
-        if one_input_use && single.first() == Some(&true) {
+        let mut launches = fuse::fuse(&counts, ops);
+        if one_input_use && counts.first() == Some(&1) {
             fuse::planar_rgb(&mut plan, &mut launches);
         }
         let readback = pinned::Readback::new(&device.ctx, &plan);

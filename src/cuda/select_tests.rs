@@ -123,12 +123,12 @@ fn short_grids_keep_full_projections() {
 fn shared_rows_are_selected_once_before_tiled_projections() -> Result<()> {
     let mut p = graph(2, TOKENS);
     let layouts = layout::fuse(&mut p);
-    let (_, single) = fuse::single_use(&p);
+    let (_, counts) = fuse::consumers(&p);
     let mut p = storage::prepare(ImportedPlan(p))?;
     let (mut launches, _) = schedule::lower(&p, &[])?;
     layout::apply(&p, &mut launches, layouts);
     matrix::pack(&mut p, &mut launches);
-    let (ops, scratch) = matrix::split(fuse::fuse(&single, launches), p.slots.len(), 32);
+    let (ops, scratch) = matrix::split(fuse::fuse(&counts, launches), p.slots.len(), 32);
     abi::verify(&[KERNELS, TENSOR], &ops)?;
     assert_eq!(scratch, 0);
     assert_eq!(ops.len(), 4);
