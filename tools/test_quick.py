@@ -49,10 +49,27 @@ class QuickCheck(unittest.TestCase):
         command = build.call_args.args[0]
         self.assertEqual(command[command.index("--bin") + 1], "steelix-bench")
         self.assertIn("--no-default-features", command)
+        self.assertNotIn("--features", command)
         self.assertEqual(command[command.index("--target-dir") + 1], quick.BUILD_CACHE)
         self.assertEqual(build.call_args.kwargs["env"]["CARGO_INCREMENTAL"], "1")
         self.assertTrue(exe.is_relative_to(quick.BUILD_CACHE))
         self.assertFalse(exe.is_relative_to(quick.suite.BUILD_CACHE))
+
+    def test_cuda_is_opt_in_for_both_build_and_execution(self):
+        self.assertEqual(quick.study.BACKENDS, ("cpu", "wgpu"))
+        with patch.object(quick.subprocess, "run") as build, \
+                patch.object(quick, "prepare", return_value=({1: {}}, {1: []})), \
+                patch.object(quick, "check", return_value=(True, [])), \
+                patch.object(quick.suite, "launch") as run, patch("sys.stdout", new_callable=io.StringIO) as out:
+            run.return_value = dict(device="RTX (CUDA)", load_ns=100, elapsed_ns=1e9, latency_ns=[1e6]), None
+            self.assertEqual(quick.main([quick.study.SPECIESNET, "--backend", "cuda"]), 0)
+            command = build.call_args.args[0]
+            self.assertIn("--no-default-features", command)
+            self.assertEqual(command[command.index("--features") + 1], "cuda")
+            self.assertEqual(run.call_count, 1)
+            self.assertEqual(run.call_args.args[3], "cuda")
+            self.assertIn("CUDA RTX", out.getvalue())
+            self.assertNotIn("WGPU", out.getvalue())
 
     def test_probe_skips_allocation_builds_without_changing_full_runs(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(quick.subprocess, "run") as cargo, \

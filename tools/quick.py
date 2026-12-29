@@ -28,11 +28,12 @@ CACHE = study.DATA / "quick"
 RUNS = 10
 
 
-def build():
+def build(*, cuda=False):
     # Keep incremental code generation and its executables out of release results.
     subprocess.run(
         [
             "cargo", "build", "--release", "--locked", "--no-default-features",
+            *(["--features", "cuda"] if cuda else []),
             "--bin", "steelix-bench",
             "--manifest-path", "tools/benchmark/Cargo.toml", "--target-dir", BUILD_CACHE,
         ],
@@ -153,7 +154,7 @@ def main(argv=None):
     sizes = parser.add_mutually_exclusive_group()
     sizes.add_argument("--batch", type=int, nargs=1, dest="batches", choices=study.BATCHES)
     sizes.add_argument("--batches", type=int, nargs="+", choices=study.BATCHES)
-    parser.add_argument("--backend", choices=study.BACKENDS, help="default: both")
+    parser.add_argument("--backend", choices=(*study.BACKENDS, "cuda"), help="defaults to CPU and WGPU")
     sources = {
         "suite": (suite.MODELS, suite.BATCHES),
         "hub": (study.MANIFEST["models"], study.BATCHES),
@@ -182,7 +183,7 @@ def main(argv=None):
     print(f"Quick check · {label} · {name} · {RUNS} calls per batch size · incremental build", flush=True)
     # Keep ONNX Runtime on the main thread while Cargo builds.
     with ThreadPoolExecutor(max_workers=1) as pool:
-        compiled = pool.submit(build)
+        compiled = pool.submit(build, cuda=True) if args.backend == "cuda" else pool.submit(build)
         assets = (args.dir or (study.DIRECTORY / "models" if profile else catalog.CACHE)).resolve()
         cases, answers = prepare(source, name, batches, cache, assets)
         binary = compiled.result()
@@ -194,7 +195,9 @@ def main(argv=None):
                 cache=cache, require_joint=source not in ("hub", "other"),
             )
             ok, rows = check(source, name, batch, cache, cases[batch], answers[batch])
-            label = "CPU" if backend == "cpu" else f"WGPU {info['device']}"
+            label = backend.upper()
+            if backend != "cpu":
+                label += " " + info["device"].removesuffix(" (CUDA)")
             if info.get("execution_batch", batch) != batch:
                 label += f" (execution batch {info['execution_batch']})"
             rate = batch * RUNS * 1e9 / info["elapsed_ns"]

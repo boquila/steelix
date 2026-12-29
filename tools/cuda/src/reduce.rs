@@ -1,0 +1,195 @@
+//! One warp per row. Every lane participates in the shuffles, including
+//! lanes beyond the last element of a short row. No block barrier is needed.
+use crate::exp;
+use cuda_device::{float::sqrt_rn_f32, kernel, thread, warp};
+
+const MEAN: u32 = 1;
+const L2: u32 = 2;
+const MAX: u32 = 3;
+const ARG_MAX: u32 = 4;
+
+#[inline(always)]
+fn row_index() -> u32 {
+    // The global thread index can exceed u32 even for a legal tensor.
+    thread::blockIdx_x() * (thread::blockDim_x() / 32) + thread::threadIdx_x() / 32
+}
+
+#[inline(always)]
+fn row_start(row: u32, width: u32, inner: u32) -> u32 {
+    row / inner * width * inner + row % inner
+}
+
+/// # Safety
+/// Launch a 1D grid of whole warps covering `rows`. The disjoint buffers
+/// contain `rows * width` inputs and `rows` outputs. All dimensions are
+/// positive, `inner` divides `rows`, and the input length is at most 2^28.
+#[kernel]
+pub unsafe fn reduce(x: *const f32, out: *mut f32, rows: u32, width: u32, inner: u32, kind: u32) {
+    let row = row_index();
+    if row >= rows {
+        return;
+    }
+    let base = row_start(row, width, inner);
+    let mut j = warp::lane_id();
+    let result = if kind == MAX || kind == ARG_MAX {
+        let mut best = f32::NEG_INFINITY;
+        let mut first = 0;
+        while j < width {
+            let v = unsafe { *x.add((base + j * inner) as usize) };
+            if v > best {
+                best = v;
+                first = j;
+            }
+            j += 32;
+        }
+        let peak = warp::reduce_max_f32(best);
+        if kind == ARG_MAX || peak == 0.0 {
+            // Lane order differs from element order across successive tiles.
+            // Only keep candidates from lanes that reached the global peak.
+            let mut winner = if best == peak { first } else { u32::MAX };
+            let mut offset = 16;
+            while offset > 0 {
+                winner = winner.min(warp::shuffle_xor(winner, offset));
+                offset /= 2;
+            }
+            if kind == ARG_MAX {
+                winner as f32
+            } else {
+                // Preserve the first zero's sign, as on CPU.
+                unsafe { *x.add((base + winner * inner) as usize) }
+            }
+        } else {
+            peak
+        }
+    } else {
+        let mut sum = 0.0;
+        while j < width {
+            let v = unsafe { *x.add((base + j * inner) as usize) };
+            sum += if kind == L2 { v * v } else { v };
+            j += 32;
+        }
+        let total = warp::reduce_sum_f32(sum);
+        match kind {
+            MEAN => total / width as f32,
+            L2 => sqrt_rn_f32(total),
+            _ => total,
+        }
+    };
+    if warp::lane_id() == 0 {
+        unsafe { *out.add(row as usize) = result };
+    }
+}
+
+/// # Safety
+/// Same launch and shape requirements as [`reduce`], but the output must
+/// have the same size as the input.
+#[kernel]
+pub unsafe fn softmax(x: *const f32, out: *mut f32, rows: u32, width: u32, inner: u32) {
+    let row = row_index();
+    if row >= rows {
+        return;
+    }
+    let base = row_start(row, width, inner);
+    let mut j = warp::lane_id();
+    let mut peak = f32::NEG_INFINITY;
+    while j < width {
+        let v = unsafe { *x.add((base + j * inner) as usize) };
+        peak = peak.max(v);
+        j += 32;
+    }
+    peak = warp::reduce_max_f32(peak);
+    let mut sum = 0.0;
+    j = warp::lane_id();
+    while j < width {
+        let v = unsafe { *x.add((base + j * inner) as usize) };
+        sum += exp(v - peak);
+        j += 32;
+    }
+    let inv = 1.0 / warp::reduce_sum_f32(sum);
+    // Recomputing one exponential avoids writing a temporary row to global memory.
+    j = warp::lane_id();
+    while j < width {
+        let i = (base + j * inner) as usize;
+        unsafe { *out.add(i) = exp(*x.add(i) - peak) * inv };
+        j += 32;
+    }
+}
+
+#[inline(always)]
+unsafe fn inv_rms(x: *const f32, base: u32, width: u32, mean: f32, epsilon: f32) -> f32 {
+    let mut sum = 0.0;
+    let mut j = warp::lane_id();
+    while j < width {
+        let v = unsafe { *x.add((base + j) as usize) } - mean;
+        sum += v * v;
+        j += 32;
+    }
+    1.0 / sqrt_rn_f32(warp::reduce_sum_f32(sum) / width as f32 + epsilon)
+}
+
+/// # Safety
+/// Launch one whole warp per contiguous row in a 1D grid. Both `x` and
+/// `out` must hold `rows * width` values (at most 2^28). Scale and bias
+/// must each hold `width` values. No input may overlap the output.
+#[kernel]
+pub unsafe fn layer_norm(
+    x: *const f32,
+    scale: *const f32,
+    bias: *const f32,
+    out: *mut f32,
+    rows: u32,
+    width: u32,
+    epsilon: f32,
+) {
+    let row = row_index();
+    if row >= rows {
+        return;
+    }
+    let base = row * width;
+    // Two independent accumulators per lane reduce the dependency chain.
+    let mut a = 0.0;
+    let mut b = 0.0;
+    let mut j = warp::lane_id();
+    while j < width {
+        a += unsafe { *x.add((base + j) as usize) };
+        if j + 32 < width {
+            b += unsafe { *x.add((base + j + 32) as usize) };
+        }
+        j += 64;
+    }
+    let mean = warp::reduce_sum_f32(a + b) / width as f32;
+    let inv = unsafe { inv_rms(x, base, width, mean, epsilon) };
+    j = warp::lane_id();
+    while j < width {
+        let i = (base + j) as usize;
+        unsafe {
+            *out.add(i) = (*x.add(i) - mean) * inv * *scale.add(j as usize) + *bias.add(j as usize);
+        }
+        j += 32;
+    }
+}
+
+/// # Safety
+/// Same launch and shape requirements as [`layer_norm`], without bias.
+#[kernel]
+pub unsafe fn rms_norm(
+    x: *const f32,
+    scale: *const f32,
+    out: *mut f32,
+    rows: u32,
+    width: u32,
+    epsilon: f32,
+) {
+    let row = row_index();
+    if row >= rows {
+        return;
+    }
+    let base = row * width;
+    let inv = unsafe { inv_rms(x, base, width, 0.0, epsilon) };
+    let mut j = warp::lane_id();
+    while j < width {
+        let i = (base + j) as usize;
+        unsafe { *out.add(i) = *x.add(i) * inv * *scale.add(j as usize) };
+        j += 32;
+    }
+}

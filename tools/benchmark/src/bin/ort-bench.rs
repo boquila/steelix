@@ -4,7 +4,7 @@ use ort::{
     value::TensorRef,
 };
 use std::{hint::black_box, time::Instant};
-use steelix_benchmark::{Case, Input, Result, Values, check_order};
+use steelix_benchmark::{Backend, Case, Input, Result, Values, check_order};
 
 fn feeds<'a, 'b>(
     input: &'a [Input],
@@ -137,6 +137,11 @@ fn main() -> Result<()> {
             steelix_benchmark::heap::install()?
         },
     )?;
+    let gpu = match case.backend {
+        Backend::Cpu => false,
+        Backend::Wgpu => true,
+        Backend::Cuda => return Err("ort-bench only supports CPU and WebGPU".into()),
+    };
     let mut views = Vec::with_capacity(input.len());
     let sequential = std::env::var_os("ORT_SEQUENTIAL").is_some();
     let mut count = 1;
@@ -163,7 +168,7 @@ fn main() -> Result<()> {
     let start = Instant::now();
     let env = ort::init().build()?;
     let mut builder = Session::builder(&env)?.with_intra_threads(case.threads)?;
-    if case.gpu {
+    if gpu {
         let mut provider = WebGPU::default();
         if let Some(api) = api {
             provider = provider.with_dawn_backend_type(api);
@@ -174,7 +179,7 @@ fn main() -> Result<()> {
         }
     }
     if baseline {
-        if case.gpu {
+        if gpu {
             return Err("optimizer control requires CPU".into());
         }
         builder = builder
@@ -187,7 +192,7 @@ fn main() -> Result<()> {
     check_order(&input, session.inputs().iter().map(|input| input.name()))?;
     let load_ns = start.elapsed().as_nanos();
     #[cfg(feature = "allocations")]
-    let counters = arena_counters(&session, case.gpu);
+    let counters = arena_counters(&session, gpu);
     #[cfg(not(feature = "allocations"))]
     let counters = || serde_json::Value::Null;
     let measurement = case.measure(
@@ -205,7 +210,7 @@ fn main() -> Result<()> {
     if profile.is_some() {
         eprintln!("profile={}", session.end_profiling()?);
     }
-    let device = if case.gpu {
+    let device = if gpu {
         gpu_name(&session)?
     } else {
         "CPU".to_string()

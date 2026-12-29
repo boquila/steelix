@@ -140,11 +140,18 @@ fn read_inputs(dir: &Path) -> Result<Vec<Input>> {
     Ok(vec![Input::decode(String::new(), shape, "f32", &raw)?])
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Backend {
+    Cpu,
+    Wgpu,
+    Cuda,
+}
+
 pub struct Case {
     #[cfg(msvc_heap)]
     heap: heap::Probe,
     pub dir: PathBuf,
-    pub gpu: bool,
+    pub backend: Backend,
     pub threads: usize,
     pub warmup: usize,
     pub runs: usize,
@@ -161,13 +168,14 @@ impl Case {
         let a: Vec<_> = std::env::args().skip(1).collect();
         if a.len() != 5 {
             return Err(
-                "expected directory cpu|wgpu threads runs timing|memory|allocations".into(),
+                "expected directory cpu|wgpu|cuda threads runs timing|memory|allocations".into(),
             );
         }
         let dir = PathBuf::from(&a[0]);
-        let gpu = match a[1].as_str() {
-            "wgpu" => true,
-            "cpu" => false,
+        let backend = match a[1].as_str() {
+            "wgpu" => Backend::Wgpu,
+            "cpu" => Backend::Cpu,
+            "cuda" => Backend::Cuda,
             _ => return Err("unknown backend".into()),
         };
         let threads = a[2].parse()?;
@@ -180,12 +188,12 @@ impl Case {
         }
         let input = read_inputs(&dir)?;
         #[cfg(windows)]
-        let memory = (a[4] == "memory").then(|| memory::Monitor::start(gpu));
+        let memory = (a[4] == "memory").then(|| memory::Monitor::start(backend != Backend::Cpu));
         let case = Self {
             #[cfg(msvc_heap)]
             heap,
             dir,
-            gpu,
+            backend,
             threads,
             warmup: std::env::var("BENCH_WARMUP").map_or(Ok(10), |s| s.parse())?,
             runs,

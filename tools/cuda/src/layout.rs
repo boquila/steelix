@@ -1,0 +1,203 @@
+//! Broadcast and layout transforms. The host writes dimensions in reverse
+//! order, interleaved with the corresponding stride for each source.
+use crate::index;
+use cuda_device::kernel;
+
+/// # Safety
+/// Launch one thread per output in 1D. A checked plan bounds all index
+/// and table rows. The final pointer addresses a shared, aligned error flag.
+#[kernel]
+pub unsafe fn gather(
+    x: *const f32,
+    ids: *const f32,
+    dst: *mut f32,
+    error: *mut u32,
+    len: u32,
+    width: u32,
+    inner: u32,
+    count: u32,
+    mode: u32,
+) {
+    use cuda_device::atomic::{AtomicOrdering, DeviceAtomicU32};
+    let i = index();
+    if i >= len {
+        return;
+    }
+    let row = i / inner;
+    let j = match mode {
+        0 => row % count,
+        2 => i,
+        _ => row,
+    };
+    let value = unsafe { *ids.add(j as usize) };
+    let raw = value as i32;
+    let column = if raw < 0 { raw + width as i32 } else { raw };
+    let result = if mode == 3
+        && value < 0.0
+        && value.is_finite()
+        && (value <= -16_777_216.0 || value == raw as f32)
+    {
+        // Remap reserves negative integers for zero padding.
+        0.0
+    } else if value != raw as f32 || column < 0 || column >= width as i32 {
+        unsafe { DeviceAtomicU32::from_ptr(error) }.store(1, AtomicOrdering::Relaxed);
+        0.0
+    } else {
+        let source = (row / count * width + column as u32) * inner + i % inner;
+        unsafe { *x.add(source as usize) }
+    };
+    unsafe { *dst.add(i as usize) = result };
+}
+
+#[inline(always)]
+fn combine(a: f32, b: f32, kind: u32) -> f32 {
+    match kind {
+        0 => a + b,
+        1 => a - b,
+        2 => a * b,
+        3 => a / b,
+        4 => a.max(b),
+        5 => {
+            if a < 0.0 {
+                a * b
+            } else {
+                a
+            }
+        }
+        6 => (a == b) as u32 as f32,
+        7 => (a > b) as u32 as f32,
+        8 => (a >= b) as u32 as f32,
+        9 => (a < b) as u32 as f32,
+        10 => (a != 0.0 && b != 0.0) as u32 as f32,
+        11 => ((a != 0.0) ^ (b != 0.0)) as u32 as f32,
+        _ => crate::map::arithmetic(a, b, kind),
+    }
+}
+
+/// # Safety
+/// Launch one thread per output in 1D. Input lengths are at least the
+/// corresponding nonzero periods. The output is disjoint and holds len floats.
+#[kernel]
+pub unsafe fn binary_rows(
+    a: *const f32,
+    b: *const f32,
+    dst: *mut f32,
+    len: u32,
+    kind: u32,
+    left: u32,
+    right: u32,
+) {
+    let i = index();
+    if i < len {
+        unsafe {
+            let x = *a.add((i % left) as usize);
+            let y = *b.add((i % right) as usize);
+            *dst.add(i as usize) = combine(x, y, kind);
+        }
+    }
+}
+
+/// # Safety
+/// Launch one thread per output in 1D. The descriptor holds rank triples
+/// (size, stride A, stride B) within the inputs and the disjoint output.
+#[kernel]
+pub unsafe fn binary(
+    a: *const f32,
+    b: *const f32,
+    dst: *mut f32,
+    layout: *const u32,
+    len: u32,
+    kind: u32,
+    rank: u32,
+) {
+    let i = index();
+    if i < len {
+        let (mut rem, mut x, mut y) = (i, 0, 0);
+        unsafe {
+            for d in 0..rank {
+                let p = layout.add(3 * d as usize);
+                let j = rem % *p;
+                rem /= *p;
+                x += j * *p.add(1);
+                y += j * *p.add(2);
+            }
+            *dst.add(i as usize) = combine(*a.add(x as usize), *b.add(y as usize), kind);
+        }
+    }
+}
+
+/// # Safety
+/// As for binary, with three strides per dimension instead of two.
+#[kernel]
+pub unsafe fn choose(
+    cond: *const f32,
+    a: *const f32,
+    b: *const f32,
+    dst: *mut f32,
+    layout: *const u32,
+    len: u32,
+    rank: u32,
+) {
+    let i = index();
+    if i < len {
+        let (mut rem, mut z, mut x, mut y) = (i, 0, 0, 0);
+        unsafe {
+            for d in 0..rank {
+                let p = layout.add(4 * d as usize);
+                let j = rem % *p;
+                rem /= *p;
+                z += j * *p.add(1);
+                x += j * *p.add(2);
+                y += j * *p.add(3);
+            }
+            *dst.add(i as usize) = if *cond.add(z as usize) != 0.0 {
+                *a.add(x as usize)
+            } else {
+                *b.add(y as usize)
+            };
+        }
+    }
+}
+
+/// # Safety
+/// As for binary, with one stride per dimension.
+#[kernel]
+pub unsafe fn permute(x: *const f32, dst: *mut f32, layout: *const u32, len: u32, rank: u32) {
+    let i = index();
+    if i < len {
+        let (mut rem, mut src) = (i, 0);
+        unsafe {
+            for d in 0..rank {
+                let p = layout.add(2 * d as usize);
+                src += rem % *p * *p.add(1);
+                rem /= *p;
+            }
+            *dst.add(i as usize) = *x.add(src as usize);
+        }
+    }
+}
+
+/// # Safety
+/// Launch one thread per copied element. All row segments are within their
+/// respective buffers. Output segments are disjoint from each other and x.
+#[kernel]
+pub unsafe fn copy_rows(
+    x: *const f32,
+    dst: *mut f32,
+    count: u32,
+    width: u32,
+    from: u32,
+    to: u32,
+    src_pitch: u32,
+    dst_pitch: u32,
+) {
+    let i = index();
+    if i < count {
+        let row = i / width;
+        let col = i % width;
+        unsafe {
+            *dst.add((to + row * dst_pitch + col) as usize) =
+                *x.add((from + row * src_pitch + col) as usize);
+        }
+    }
+}

@@ -92,6 +92,17 @@ fn named_and_flat_inputs_on_cpu() -> Result<()> {
     check_both_apis(Session::from_file(MODEL)?)
 }
 
+#[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
+#[test]
+#[ignore = "requires an NVIDIA CUDA device"]
+fn named_and_flat_inputs_on_cuda() -> Result<()> {
+    let session = Session::builder()
+        .with_backend(steelix::cuda::Cuda)
+        .commit_from_file(MODEL)?;
+    assert!(session.device_name().ends_with(" (CUDA)"));
+    check_both_apis(session)
+}
+
 #[cfg(all(feature = "wgpu", not(target_family = "wasm")))]
 #[test]
 #[ignore = "requires a WGPU adapter"]
@@ -124,6 +135,19 @@ fn check_lookup(out: steelix::session::SessionOutputs<'_>) {
 
 const LOOKUP: &[u8] = include_bytes!("fixtures/lookup.onnx");
 const WEIGHTS: &[(&str, &[u8])] = &[("table.bin", include_bytes!("fixtures/table.bin"))];
+
+#[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
+#[test]
+#[ignore = "requires an NVIDIA CUDA device"]
+fn external_lookup_on_cuda() -> Result<()> {
+    let mut session = Session::builder()
+        .with_backend(steelix::cuda::Cuda)
+        .with_batch_size(2)
+        .commit_from_memory_with_weights(LOOKUP, WEIGHTS)?;
+    assert!(session.run(lookup_inputs(&[3, 0])).is_err());
+    check_lookup(session.run(lookup_inputs(&[-1, 0]))?);
+    Ok(())
+}
 
 #[cfg_attr(target_family = "wasm", wasm_bindgen_test::wasm_bindgen_test)]
 #[cfg_attr(not(target_family = "wasm"), test)]

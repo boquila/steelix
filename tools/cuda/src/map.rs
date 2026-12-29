@@ -1,0 +1,225 @@
+//! Scalar operations on device data. No dependency on CUDA libdevice.
+use crate::{activate, exp, index};
+use core::f32::consts::{FRAC_1_SQRT_2, FRAC_PI_2, LN_2, SQRT_2};
+use cuda_device::{float, kernel, ptx_asm};
+
+// Round in floating point so large integers, infinities and -0 survive.
+#[inline(always)]
+fn trunc(x: f32) -> f32 {
+    let t: f32;
+    // SAFETY: this instruction reads and writes only the designated registers.
+    unsafe {
+        ptx_asm!("cvt.rzi.f32.f32 %0, %1;", out("=f") t, in("f") x, options(register_only));
+    }
+    t
+}
+
+#[inline(always)]
+fn floor(x: f32) -> f32 {
+    let t = trunc(x);
+    if x < t { t - 1.0 } else { t }
+}
+
+#[inline(always)]
+fn erf(x: f32) -> f32 {
+    // Near zero the subtraction in Abramowitz and Stegun 7.1.26 loses
+    // significant digits. Use the first five Taylor terms in that range.
+    if x.abs() < 0.25 {
+        let s = x * x;
+        return x
+            * core::f32::consts::FRAC_2_SQRT_PI
+            * (1.0 + s * (-1.0 / 3.0 + s * (0.1 + s * (-1.0 / 42.0 + s / 216.0))));
+    }
+    let t = 1.0 / (1.0 + 0.3275911 * x.abs());
+    let p = ((((1.0614054 * t - 1.4531521) * t + 1.4214138) * t - 0.28449672) * t + 0.2548296) * t;
+    let u = float::fma_rn_f32(-p, exp(-x * x), 1.0);
+    if x < 0.0 { -u } else { u }
+}
+
+// Low word first of floor(2/pi * 2^192), used for angle reduction.
+#[inline(always)]
+fn digit(i: u32) -> u64 {
+    match i {
+        0 => 0x3c439041,
+        1 => 0xdb629599,
+        2 => 0xf534ddc0,
+        3 => 0xfc2757d1,
+        4 => 0x4e441529,
+        5 => 0xa2f9836e,
+        _ => 0,
+    }
+}
+
+#[inline(always)]
+fn trig(x: f32, cosine: bool) -> f32 {
+    if x.abs() < 1.0 {
+        return if cosine {
+            float::cos_approx_f32(x)
+        } else {
+            float::sin_approx_f32(x)
+        };
+    }
+    if !x.is_finite() {
+        return f32::NAN;
+    }
+    // The hardware sine and cosine require a small argument. Keep the low
+    // two quadrant bits and 30 fractional bits of abs(x) * 2/pi. Multiplying
+    // just the three relevant words avoids losing the angle for large x.
+    let bits = x.abs().to_bits();
+    let mantissa = ((bits & 0x007fffff) | 0x00800000) as u64;
+    let shift = 192 + 23 + 127 - 30 - (bits >> 23);
+    let i = shift / 32;
+    let lo = mantissa * digit(i - 1) >> 32;
+    let mid = mantissa * digit(i);
+    let hi = mantissa * digit(i + 1) << 32;
+    let q = (hi.wrapping_add(mid + lo) >> (shift % 32)) as u32;
+    let quadrant = (q >> 30) + cosine as u32;
+    let r = (q & 0x3fff_ffff) as f32 * (FRAC_PI_2 / 1_073_741_824.0);
+    let value = if quadrant & 1 == 0 {
+        float::sin_approx_f32(r)
+    } else {
+        float::cos_approx_f32(r)
+    };
+    if (quadrant & 2 != 0) ^ (x < 0.0 && !cosine) {
+        -value
+    } else {
+        value
+    }
+}
+
+#[inline(always)]
+fn pow(x: f32, y: f32) -> f32 {
+    if y == 2.0 {
+        return x * x;
+    }
+    if y == 0.0 || x == 1.0 || (x == -1.0 && y.is_infinite()) {
+        return 1.0;
+    }
+    if y == trunc(y) && y.abs() < 4_294_967_296.0 {
+        // Avoid rounding just below an integer before IntPow truncates.
+        // A wider intermediate also preserves reciprocals of large powers.
+        let mut n = y.abs() as u32;
+        let mut base = x as f64;
+        let mut value = 1.0_f64;
+        while n != 0 {
+            if n & 1 != 0 {
+                value *= base;
+            }
+            n >>= 1;
+            base *= base;
+        }
+        return if y < 0.0 {
+            (1.0 / value) as f32
+        } else {
+            value as f32
+        };
+    }
+    if x < 0.0 && x.is_finite() && y != trunc(y) {
+        return f32::NAN;
+    }
+    float::ex2_approx_f32(y * float::lg2_approx_f32(x.abs()))
+}
+
+#[inline(always)]
+fn fmod(x: f32, y: f32) -> f32 {
+    if !x.is_finite() || y.is_nan() || y == 0.0 {
+        return f32::NAN;
+    }
+    // Exact binary long division avoids overflowing or rounding the quotient.
+    let mut r = x.abs();
+    let mut d = y.abs();
+    while d <= r * 0.5 {
+        d += d;
+    }
+    while d >= y.abs() && d <= f32::MAX {
+        if r >= d {
+            r -= d;
+        }
+        d *= 0.5;
+    }
+    f32::from_bits(r.to_bits() | (x.to_bits() & 0x8000_0000))
+}
+
+#[inline(always)]
+pub(crate) fn arithmetic(x: f32, y: f32, kind: u32) -> f32 {
+    match kind {
+        12 => trunc(x / y),
+        13 => pow(x, y),
+        14 => trunc(pow(x, y)),
+        15 => x - float::mul_rn_f32(y, floor(x / y)),
+        _ => fmod(x, y),
+    }
+}
+
+/// # Safety
+/// Launch a 1D grid. Both buffers must hold len floats and be disjoint.
+#[kernel]
+pub unsafe fn map_values(
+    x: *const f32,
+    out: *mut f32,
+    len: u32,
+    kind: u32,
+    a: f32,
+    b: f32,
+    c: f32,
+    d: f32,
+) {
+    let i = index();
+    if i >= len {
+        return;
+    }
+    let v = unsafe { *x.add(i as usize) };
+    let value = match kind {
+        0 => -v,
+        1 => v.abs(),
+        2 => trig(v, true),
+        3 => trig(v, false),
+        4 => exp(v),
+        5 => float::lg2_approx_f32(v) * LN_2,
+        6 => float::sqrt_rn_f32(v),
+        7 => 1.0 / v,
+        8 => {
+            // Avoid cancellation near zero and retain the sign of -0.
+            if v.abs() < 0.125 {
+                let z = v * v;
+                v * (1.0 + z * (-1.0 / 3.0 + z * (2.0 / 15.0 - z * (17.0 / 315.0))))
+            } else {
+                let e = exp(-2.0 * v.abs());
+                let t = (1.0 - e) / (1.0 + e);
+                if v < 0.0 { -t } else { t }
+            }
+        }
+        9 => {
+            if v >= 0.0 && v < a && v == trunc(v) {
+                v
+            } else {
+                -1.0
+            }
+        }
+        10 => floor(v),
+        11 => -floor(-v),
+        12 => trunc(v),
+        13 => {
+            let t = trunc(v);
+            t - floor(t / 256.0) * 256.0
+        }
+        14 => erf(v),
+        15 => 0.5 * v * (1.0 + erf(v * FRAC_1_SQRT_2)),
+        // (1 + tanh(t))/2 = sigmoid(2t). The hardware tanh approximation
+        // loses enough precision to accumulate visible errors in deep stacks.
+        16 => v / (1.0 + exp(-1.5957692 * float::fma_rn_f32(0.044715, v * v * v, v))),
+        17 => v * (1.0 + erf(v / SQRT_2)) * 0.5,
+        18 => (v == 0.0) as u32 as f32,
+        19 => (v != 0.0) as u32 as f32,
+        20 => v.max(a).min(b),
+        21 => {
+            let u = float::mul_rn_f32(v, a) + b;
+            if u.is_nan() { u } else { u.max(0.0).min(1.0) }
+        }
+        22 => activate(v, 2),
+        _ => float::mul_rn_f32(activate(float::mul_rn_f32(v, a) + b, 2), c) + d,
+    };
+    unsafe {
+        *out.add(i as usize) = value;
+    }
+}
