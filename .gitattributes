@@ -1,2 +1,2 @@
 docs/assets/*.svg linguist-generated=true -diff
-src/cuda/kernels.ptx linguist-generated=true
+src/cuda/*.ptx linguist-generated=true text eol=lf

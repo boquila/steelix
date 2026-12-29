@@ -1,6 +1,6 @@
 //! Framing, one-sided real Fourier transforms and max-pooled projections.
 use crate::index;
-use cuda_device::{SharedArray, float, kernel, thread};
+use cuda_device::{SharedArray, float, kernel, thread, vector::F32x4};
 
 /// # Safety
 /// Launch one thread per output in 1D. The inputs have `signal` values
@@ -234,5 +234,114 @@ pub unsafe fn max_projection(
             best = best.max(unsafe { *right.add((64 * i + tid) as usize) });
         }
         unsafe { *out.add((batch * n + col + tid) as usize) = best };
+    }
+}
+
+/// Eight warps cover 64 rows by 128 channels. A warp reuses one vector
+/// of weights across eight rows, with all lanes reading the same inputs.
+///
+/// # Safety
+/// Launch 256 threads per block and batch * ceil(n / 128) blocks in 1D.
+/// Require 1..=64 rows, positive k divisible by 16 and n divisible by four.
+/// All pointers are 16-byte aligned. The row-major input and shared weights
+/// hold batch * rows * k and k * n floats. The disjoint output holds
+/// batch * n floats. Each length is at most 2^28.
+#[kernel]
+pub unsafe fn max_projection_fast(
+    x: *const f32,
+    weights: *const f32,
+    out: *mut f32,
+    rows: u32,
+    k: u32,
+    n: u32,
+) {
+    static mut INPUT: SharedArray<F32x4, 576> = SharedArray::UNINIT;
+    static mut WEIGHTS: SharedArray<F32x4, 1024> = SharedArray::UNINIT;
+    let left = unsafe { SharedArray::as_raw_mut_ptr(&raw mut INPUT) };
+    let right = unsafe { SharedArray::as_raw_mut_ptr(&raw mut WEIGHTS) };
+    let tid = thread::threadIdx_x();
+    let lane = tid % 32;
+    let warp = tid / 32;
+
+    // Neighboring blocks read the same panel for different batches.
+    let batches = thread::gridDim_x() / n.div_ceil(128);
+    let batch = thread::blockIdx_x() % batches;
+    let col = thread::blockIdx_x() / batches * 128 + lane * 4;
+    // Duplicate the last real row instead of introducing a zero maximum.
+    let row = (tid / 4).min(rows - 1);
+    let a = (batch * rows + row) * k + tid % 4 * 4;
+    let b = warp * n + col.min(n - 4);
+    let mut values = unsafe { *x.add(a as usize).cast::<F32x4>() };
+    let mut lo = unsafe { *weights.add(b as usize).cast::<F32x4>() };
+    let mut hi = unsafe { *weights.add((b + 8 * n) as usize).cast::<F32x4>() };
+    let mut acc = [[0.0f32; 4]; 8];
+    let mut start = 0;
+    while start < k {
+        let stage = start / 16 % 2;
+        let l = unsafe { left.add((stage * 288) as usize) };
+        let r = unsafe { right.add((stage * 512) as usize) };
+        // Transpose the input into groups of four rows. The extra eight
+        // words per slice separate each warp's stores across shared banks.
+        #[unroll]
+        for i in 0..4 {
+            let pos = (i as u32 * 4 + tid % 4) * 72 + tid / 4;
+            unsafe { *l.cast::<f32>().add(pos as usize) = values.0[i] };
+        }
+        unsafe {
+            *r.add(tid as usize) = lo;
+            *r.add((tid + 256) as usize) = hi;
+        }
+        thread::sync_threads();
+        start += 16;
+        if start < k {
+            let next = b + start * n;
+            unsafe {
+                values = *x.add((a + start) as usize).cast::<F32x4>();
+                lo = *weights.add(next as usize).cast::<F32x4>();
+                hi = *weights.add((next + 8 * n) as usize).cast::<F32x4>();
+            }
+        }
+        #[unroll]
+        for p in 0..16u32 {
+            let w = unsafe { *r.add((p * 32 + lane) as usize) };
+            let pos = (p % 4 * 4 + p / 4) * 18 + warp * 2;
+            #[unroll]
+            for h in 0..2 {
+                let v = unsafe { *l.add((pos + h as u32) as usize) };
+                #[unroll]
+                for i in 0..4 {
+                    #[unroll]
+                    for j in 0..4 {
+                        let s = &mut acc[h * 4 + i][j];
+                        *s = float::fma_rn_f32(v.0[i], w.0[j], *s);
+                    }
+                }
+            }
+        }
+    }
+
+    // The last barrier retired readers of the inactive weight tile.
+    // Reuse it for the eight partial maxima in each column.
+    let peaks = unsafe { right.add((k / 16 % 2 * 512) as usize) };
+    let mut peak = [f32::NEG_INFINITY; 4];
+    #[unroll]
+    for i in 0..8 {
+        #[unroll]
+        for j in 0..4 {
+            peak[j] = peak[j].max(acc[i][j]);
+        }
+    }
+    unsafe { *peaks.add(tid as usize) = F32x4(peak) };
+    thread::sync_threads();
+    if tid < 32 && col < n {
+        #[unroll]
+        for i in 1..8u32 {
+            let part = unsafe { *peaks.add((i * 32 + lane) as usize) };
+            #[unroll]
+            for j in 0..4 {
+                peak[j] = peak[j].max(part.0[j]);
+            }
+        }
+        unsafe { *out.add((batch * n + col) as usize).cast::<F32x4>() = F32x4(peak) };
     }
 }

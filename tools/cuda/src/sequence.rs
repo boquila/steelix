@@ -1,7 +1,7 @@
 //! Token-major sequence operations. Attention keeps only one tile of scores
 //! in shared memory, even when the sequence spans several thousand tokens.
 use crate::{exp, index};
-use cuda_device::{SharedArray, float::fma_rn_f32, kernel, thread, warp};
+use cuda_device::{SharedArray, float::fma_rn_f32, kernel, thread, vector::F32x4, warp};
 
 /// # Safety
 /// Launch a 1D grid covering `rows`. Both disjoint buffers hold `rows * width`
@@ -203,5 +203,166 @@ pub unsafe fn attention(
         }
         thread::sync_threads();
         start += count;
+    }
+}
+
+/// # Safety
+/// Same storage as attention, with width 256, 1..=128 tokens and 16-byte
+/// aligned Q, K, V and output. Launch 256 threads per block with
+/// batch * heads * ceil(tokens / 2) blocks in one dimension.
+#[kernel]
+pub unsafe fn attention_short(
+    q: *const f32,
+    k: *const f32,
+    v: *const f32,
+    bias: *const f32,
+    out: *mut f32,
+    tokens: u32,
+    heads: u32,
+    kv_heads: u32,
+    width: u32,
+    scale: f32,
+) {
+    let _ = width;
+    static mut SCORES: SharedArray<f32, 258> = SharedArray::UNINIT;
+    static mut PARTS: SharedArray<F32x4, 512> = SharedArray::UNINIT;
+    let scores = unsafe { SharedArray::as_raw_mut_ptr(&raw mut SCORES) };
+    let parts = unsafe { SharedArray::as_raw_mut_ptr(&raw mut PARTS) };
+    let tile = thread::blockIdx_x();
+    let pairs = tokens.div_ceil(2);
+    let head_row = tile / pairs;
+    let head = head_row % heads;
+    let batch = head_row / heads;
+    let t0 = (tile % pairs) * 2;
+    // Repeat the last query for an odd tail and suppress its duplicate store.
+    let t1 = (t0 + 1).min(tokens - 1);
+    let q0 = ((batch * tokens + t0) * heads + head) * 64;
+    let q1 = ((batch * tokens + t1) * heads + head) * 64;
+    let bias0 = (head_row * tokens + t0) * tokens;
+    let bias1 = (head_row * tokens + t1) * tokens;
+    let base = (batch * tokens * kv_heads + head / (heads / kv_heads)) * 64;
+    let stride = kv_heads * 64;
+    let q = q.cast::<F32x4>();
+    let k = k.cast::<F32x4>();
+    let v = v.cast::<F32x4>();
+    let out = out.cast::<F32x4>();
+    let tid = thread::threadIdx_x();
+    let lane = warp::lane_id();
+    let warp = tid / 32;
+
+    // Each warp computes two scores at once. Its lanes keep the two
+    // queries in registers while the warp advances through 16 keys.
+    let mut a = [[0.0; 4]; 2];
+    let mut b = [[0.0; 4]; 2];
+    #[unroll]
+    for i in 0..2 {
+        let d = lane + i as u32 * 32;
+        a[i] = unsafe { (*q.add((q0 + d) as usize)).0 };
+        b[i] = unsafe { (*q.add((q1 + d) as usize)).0 };
+    }
+    #[unroll(4)]
+    for j in 0..16u32 {
+        let key = warp + j * 8;
+        let mut x = f32::NEG_INFINITY;
+        let mut y = f32::NEG_INFINITY;
+        if key < tokens {
+            let mut u = 0.0;
+            let mut w = 0.0;
+            #[unroll]
+            for i in 0..2 {
+                let offset = base + key * stride + lane + i as u32 * 32;
+                let r = unsafe { (*k.add(offset as usize)).0 };
+                #[unroll]
+                for c in 0..4 {
+                    u = fma_rn_f32(a[i][c], r[c], u);
+                    w = fma_rn_f32(b[i][c], r[c], w);
+                }
+            }
+            x = warp::reduce_sum_f32(u) * scale + unsafe { *bias.add((bias0 + key) as usize) };
+            y = warp::reduce_sum_f32(w) * scale + unsafe { *bias.add((bias1 + key) as usize) };
+        }
+        if lane == 0 {
+            unsafe {
+                *scores.add(key as usize) = x;
+                *scores.add((128 + key) as usize) = y;
+            }
+        }
+    }
+    thread::sync_threads();
+
+    // Normalize one complete row in each of the first two warps.
+    if warp < 2 {
+        let first = warp * 128 + lane;
+        let mut p = [0.0; 4];
+        let mut peak = f32::NEG_INFINITY;
+        #[unroll]
+        for i in 0..4 {
+            p[i] = unsafe { *scores.add((first + i as u32 * 32) as usize) };
+            peak = peak.max(p[i]);
+        }
+        peak = warp::reduce_max_f32(peak);
+        let mut norm = 0.0;
+        #[unroll]
+        for i in 0..4 {
+            p[i] = if peak == f32::NEG_INFINITY {
+                0.0
+            } else {
+                exp(p[i] - peak)
+            };
+            norm += p[i];
+        }
+        norm = warp::reduce_sum_f32(norm);
+        let inv = if norm == 0.0 { 0.0 } else { 1.0 / norm };
+        if lane == 0 {
+            unsafe { *scores.add((256 + warp) as usize) = norm };
+        }
+        #[unroll]
+        for i in 0..4 {
+            unsafe { *scores.add((first + i as u32 * 32) as usize) = p[i] * inv };
+        }
+    }
+    thread::sync_threads();
+
+    // Four groups split the keys. Each lane handles four adjacent output
+    // channels with one vector read and eight independent FMAs per key.
+    let col = tid % 64;
+    let group = tid / 64;
+    let mut x = [0.0; 4];
+    let mut y = [0.0; 4];
+    #[unroll(8)]
+    for j in 0..32u32 {
+        let key = group + j * 4;
+        if key < tokens {
+            let r = unsafe { (*v.add((base + key * stride + col) as usize)).0 };
+            let p = unsafe { *scores.add(key as usize) };
+            let s = unsafe { *scores.add((128 + key) as usize) };
+            #[unroll]
+            for c in 0..4 {
+                x[c] = fma_rn_f32(p, r[c], x[c]);
+                y[c] = fma_rn_f32(s, r[c], y[c]);
+            }
+        }
+    }
+    unsafe {
+        *parts.add(tid as usize) = F32x4(x);
+        *parts.add((256 + tid) as usize) = F32x4(y);
+    }
+    thread::sync_threads();
+    if tid < 128 && (tid < 64 || t1 != t0) {
+        let row = tid / 64;
+        let dst = if row == 0 { q0 } else { q1 };
+        let mut total = [0.0; 4];
+        // A fully masked row must stay zero even if a V entry is nonfinite.
+        if unsafe { *scores.add((256 + row) as usize) } != 0.0 {
+            #[unroll]
+            for i in 0..4u32 {
+                let part = unsafe { (*parts.add((row * 256 + i * 64 + col) as usize)).0 };
+                #[unroll]
+                for c in 0..4 {
+                    total[c] += part[c];
+                }
+            }
+        }
+        unsafe { *out.add((dst + col) as usize) = F32x4(total) };
     }
 }

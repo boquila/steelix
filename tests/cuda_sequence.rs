@@ -66,9 +66,12 @@ fn compare(op: Op, mut input: Vec<f32>, constants: Vec<Vec<f32>>, len: usize) ->
 #[test]
 #[ignore = "requires an NVIDIA CUDA device"]
 fn grouped_attention_rescales_across_tiles_and_handles_masked_rows() -> Result<()> {
-    for (batch, tokens, heads, kv_heads, width) in
-        [(2, 259, 4, 2, 13), (2, 11, 3, 1, 256), (1, 7, 2, 2, 263)]
-    {
+    for (batch, tokens, heads, kv_heads, width) in [
+        (2, 259, 4, 2, 13),
+        (2, 11, 3, 1, 256),
+        (2, 65, 4, 2, 256),
+        (1, 7, 2, 2, 263),
+    ] {
         let op = Op::MultiHeadAttention {
             batch,
             tokens,
@@ -81,6 +84,9 @@ fn grouped_attention_rescales_across_tiles_and_handles_masked_rows() -> Result<(
         let kv = batch * tokens * kv_heads * width;
         let mut bias = data(batch * heads * tokens * tokens, 3);
         bias[..tokens].fill(f32::NEG_INFINITY);
+        // The last query has no partner in the two-query kernel.
+        let last = bias.len() - tokens;
+        bias[last..].fill(f32::NEG_INFINITY);
         if tokens > 256 {
             // Only the second tile contributes to row 1. Row 2 changes peak
             // in that same tile and must rescale the first tile's sum.
@@ -88,6 +94,30 @@ fn grouped_attention_rescales_across_tiles_and_handles_masked_rows() -> Result<(
             bias[2 * tokens + 256] = 6.;
         }
         compare(op, data(len, 0), vec![data(kv, 1), data(kv, 2), bias], len)?;
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires an NVIDIA CUDA device"]
+fn aligned_normalization_keeps_rows_and_batches_separate() -> Result<()> {
+    let epsilon = 1e-5;
+    for (batch, rows, width) in [(1, 3, 128), (3, 5, 384), (2, 7, 768), (1, 9, 1024)] {
+        let len = batch * rows * width;
+        let mut input = data(len, 0);
+        input[..width].fill(0.125);
+        compare(
+            Op::RmsNorm { width, epsilon },
+            input.clone(),
+            vec![data(width, 1)],
+            len,
+        )?;
+        compare(
+            Op::LayerNorm { width, epsilon },
+            input,
+            vec![data(width, 1), data(width, 2)],
+            len,
+        )?;
     }
     Ok(())
 }
@@ -158,19 +188,21 @@ fn padded_frames_and_windowed_spectra_keep_batches_separate() -> Result<()> {
 #[test]
 #[ignore = "requires an NVIDIA CUDA device"]
 fn max_projection_excludes_padded_rows_from_negative_maxima() -> Result<()> {
-    let (rows, k, n) = (69, 13, 79);
-    let mut input = data(3 * rows * k, 0);
-    for value in &mut input {
-        *value = value.abs() + 0.125;
+    for (rows, k, n) in [(69, 13, 79), (57, 80, 260), (32, 16, 128), (64, 32, 132)] {
+        let mut input = data(3 * rows * k, 0);
+        for value in &mut input {
+            *value = value.abs() + 0.125;
+        }
+        let mut weights = data(k * n, 1);
+        for row in weights.chunks_exact_mut(n) {
+            row[n - 1] = -0.5;
+        }
+        compare(
+            Op::MaxProjection { rows, k, n },
+            input,
+            vec![weights],
+            3 * n,
+        )?;
     }
-    let mut weights = data(k * n, 1);
-    for row in weights.chunks_exact_mut(n) {
-        row[n - 1] = -0.5;
-    }
-    compare(
-        Op::MaxProjection { rows, k, n },
-        input,
-        vec![weights],
-        3 * n,
-    )
+    Ok(())
 }

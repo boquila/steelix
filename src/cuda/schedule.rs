@@ -13,6 +13,95 @@ pub(super) struct Launch {
     pub layout: Option<usize>,
 }
 
+impl Launch {
+    pub fn tensor(&self) -> bool {
+        self.entry == "matmul_panels"
+    }
+}
+
+// Only rewrite exclusive constants in owned imported plans. A BF16 value
+// is an FP32 number whose low 16 bits are zero. Packing these in pairs
+// halves the transfer and resident memory without rounding any weight.
+pub(super) fn pack(plan: &mut Plan, launches: &mut [Launch]) {
+    use rayon::prelude::*;
+    let uses = plan.uses();
+    let mut widths = vec![0; plan.slots.len()];
+    for op in launches {
+        if op.entry != "matmul_pipeline" {
+            continue;
+        }
+        let &[m, k, n, NO_BIAS] = op.params.as_slice() else {
+            continue;
+        };
+        let id = op.buffers[1];
+        let Some(weights) = &plan.slots[id].initial else {
+            continue;
+        };
+        if uses[id] != 1
+            || m < 32
+            || !k.is_multiple_of(128)
+            || !n.is_multiple_of(32)
+            || weights.len() != k as usize * n as usize
+            || !weights.iter().take(32).all(|x| x.to_bits() & 0xffff == 0)
+            || !weights
+                .iter()
+                .all(|x| x.is_finite() && x.to_bits() & 0xffff == 0)
+        {
+            continue;
+        }
+        widths[id] = n as usize;
+        op.entry = "matmul_panels";
+        op.blocks = m.div_ceil(16) * (n / 32);
+        op.buffers.remove(2);
+        op.params.pop();
+    }
+    if widths.iter().any(|&width| width != 0) {
+        plan.slots.par_iter_mut().zip(widths).for_each(|(slot, n)| {
+            if n == 0 {
+                return;
+            }
+            let data = slot.initial.as_mut().unwrap();
+            for i in 0..data.len() / (2 * n) {
+                for j in 0..n {
+                    let a = data[2 * i * n + j].to_bits();
+                    let b = data[(2 * i + 1) * n + j].to_bits();
+                    data[i * n + j] = f32::from_bits(a >> 16 | b);
+                }
+            }
+            data.truncate(data.len() / 2);
+            slot.size = data.len();
+        });
+    }
+}
+
+// Plain products and pointwise convolutions use the same matrix tiles.
+// The no-bias mode takes a dummy, read-only pointer in the bias position.
+const NO_BIAS: u32 = 5;
+
+fn dense(step: &Step, m: u32, k: u32, n: u32, kind: Option<u32>) -> Option<Launch> {
+    let batch = step.len as u32 / (m * n);
+    let (entry, blocks) = if m <= 8 && k >= 32 {
+        ("linear", batch * m * n.div_ceil(8))
+    } else if m >= 16 && n >= 16 && k.is_multiple_of(16) && n.is_multiple_of(4) {
+        ("matmul_pipeline", batch * m.div_ceil(64) * n.div_ceil(64))
+    } else {
+        return None;
+    };
+    Some(Launch {
+        entry,
+        blocks,
+        threads: 128,
+        buffers: vec![
+            step.src[0],
+            step.src[1],
+            *step.src.get(2).unwrap_or(&step.src[0]),
+            step.dst,
+        ],
+        params: vec![m, k, n, kind.unwrap_or(NO_BIAS)],
+        layout: None,
+    })
+}
+
 fn activation(kind: Activation) -> u32 {
     match kind {
         Activation::Identity => 0,
@@ -231,9 +320,18 @@ fn launch(
         }
         Op::MaxProjection { rows, k, n } => {
             let n = n as u32;
+            let (entry, width) = if (32..=64).contains(&rows)
+                && k.is_multiple_of(16)
+                && n >= 128
+                && n.is_multiple_of(4)
+            {
+                ("max_projection_fast", 128)
+            } else {
+                ("max_projection", 64)
+            };
             make(
-                "max_projection",
-                len / n * n.div_ceil(64),
+                entry,
+                len / n * n.div_ceil(width),
                 256,
                 vec![rows as u32, k as u32, n],
             )
@@ -245,18 +343,29 @@ fn launch(
             width,
             scale,
             ..
-        } => make(
-            "attention",
-            len / width as u32,
-            256,
-            vec![
-                tokens as u32,
-                heads as u32,
-                kv_heads as u32,
-                width as u32,
-                scale.to_bits(),
-            ],
-        ),
+        } => {
+            let rows = len / width as u32;
+            let (entry, blocks) = if width == 256 && (32..=128).contains(&tokens) {
+                (
+                    "attention_short",
+                    rows / tokens as u32 * (tokens as u32).div_ceil(2),
+                )
+            } else {
+                ("attention", rows)
+            };
+            make(
+                entry,
+                blocks,
+                256,
+                vec![
+                    tokens as u32,
+                    heads as u32,
+                    kv_heads as u32,
+                    width as u32,
+                    scale.to_bits(),
+                ],
+            )
+        }
         Op::RotaryEmbedding {
             heads,
             width,
@@ -346,10 +455,12 @@ fn launch(
         }
         Op::LayerNorm { width, epsilon } | Op::RmsNorm { width, epsilon } => {
             let rows = len / width as u32;
-            let name = if matches!(step.op, Op::LayerNorm { .. }) {
-                "layer_norm"
-            } else {
-                "rms_norm"
+            let unroll = width.is_multiple_of(128) && width <= 1024;
+            let name = match (matches!(step.op, Op::LayerNorm { .. }), unroll) {
+                (true, true) => "layer_norm_unrolled",
+                (false, true) => "rms_norm_unrolled",
+                (true, false) => "layer_norm",
+                (false, false) => "rms_norm",
             };
             warps(name, rows, vec![rows, width as u32, epsilon.to_bits()])
         }
@@ -426,6 +537,15 @@ fn launch(
             let [sy, sx] = c.stride.map(|v| v as u32);
             let [py, px] = c.pad.map(|v| v as u32);
             let pixels = len / oc;
+            if c.groups == 1
+                && c.kernel == [1, 1]
+                && c.stride == [1, 1]
+                && c.pad == [0, 0]
+                && (h, w) == (oh, ow)
+                && let Some(product) = dense(step, pixels, ic, oc, Some(activation(c.activation)))
+            {
+                return Ok(product);
+            }
             let args = vec![
                 pixels,
                 h,
@@ -443,7 +563,40 @@ fn launch(
                 c.groups as u32,
                 activation(c.activation),
             ];
-            if c.groups == 1 && ic >= 8 && oc >= 32 && pixels >= 16 {
+            let rows = pixels / ow;
+            let three = c.kernel == [3, 3] && sy <= 2 && sx <= 2;
+            if three && c.groups == ic as usize && ic == oc && oc.is_multiple_of(4) {
+                let tiles = rows * ow.div_ceil(2) * (oc / 4);
+                make("conv_depthwise", tiles.div_ceil(128), 128, args)
+            } else if three
+                && c.groups == 1
+                && len < 128 * 1024
+                && ic.is_multiple_of(32)
+                && oc.is_multiple_of(16)
+                && ow >= 4
+                && px <= 1
+                && (ow - 1) * sx + 2 <= w + px
+            {
+                // For short output grids split the nine taps across nine warps.
+                make(
+                    "conv_spatial_split",
+                    rows * ow.div_ceil(4) * (oc / 16),
+                    288,
+                    args,
+                )
+            } else if three
+                && c.groups == 1
+                && c.stride == [1, 1]
+                && ic.is_multiple_of(4)
+                && oc.is_multiple_of(4)
+                && oc >= 24
+                && ow >= 6
+                && px <= 1
+                && ow < w + px
+            {
+                let tiles = rows * ow.div_ceil(6) * (oc / 4);
+                make("conv_fast3", tiles.div_ceil(128), 128, args)
+            } else if c.groups == 1 && ic >= 8 && oc >= 32 && pixels >= 16 {
                 make(
                     "conv_tiled",
                     pixels.div_ceil(32) * oc.div_ceil(64),
@@ -456,6 +609,9 @@ fn launch(
         }
         Op::MatMul { m, k, n } => {
             let (m, k, n) = (m as u32, k as u32, n as u32);
+            if let Some(product) = dense(step, m, k, n, None) {
+                return Ok(product);
+            }
             let batch = len / (m * n);
             let args = vec![m, k, n];
             if m >= 16 && n >= 16 && k >= 8 {

@@ -6,5 +6,8 @@ version = "0.1.0"
 edition = "2024"
 publish = false
 
+[features]
+tensor = []
+
 [dependencies]
 cuda-device = { git = "https://github.com/NVIDIA/cuda-rust", rev = "bf327fe521ac842f74e8539505a279bd4593f1cb" }

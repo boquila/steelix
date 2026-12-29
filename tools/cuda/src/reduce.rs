@@ -193,3 +193,73 @@ pub unsafe fn rms_norm(
         j += 32;
     }
 }
+
+// Load each contiguous 32-float segment across an entire warp. This
+// preserves the source order of every lane's additions in reduce.rs.
+macro_rules! unrolled_norm {
+    ($name:ident $(, $bias:ident)?) => {
+        /// # Safety
+        /// One warp per row. Positive width divisible by 128 and at most
+        /// 1024. Input and output contain rows * width floats. Scale and
+        /// optional bias each contain width floats. The output is disjoint.
+        #[kernel]
+        pub unsafe fn $name(
+            x: *const f32, scale: *const f32, $($bias: *const f32,)?
+            out: *mut f32, rows: u32, width: u32, epsilon: f32,
+        ) {
+            let row = row_index();
+            if row >= rows {
+                return;
+            }
+            let first = row * width;
+            let mut values = [0.0f32; 32];
+            let mut weights = [0.0f32; 32];
+            $(let mut offsets = [0.0f32; 32]; let _ = $bias;)?
+            #[unroll]
+            for i in 0..32 {
+                if i as u32 * 32 < width {
+                    let j = warp::lane_id() + i as u32 * 32;
+                    unsafe {
+                        values[i] = *x.add((first + j) as usize);
+                        weights[i] = *scale.add(j as usize);
+                        $(offsets[i] = *$bias.add(j as usize);)?
+                    }
+                }
+            }
+            $(
+                let _ = $bias;
+                let mut a = 0.0;
+                let mut b = 0.0;
+                #[unroll]
+                for i in 0..16 {
+                    a += values[2 * i];
+                    b += values[2 * i + 1];
+                }
+                let mean = warp::reduce_sum_f32(a + b) / width as f32;
+                #[unroll]
+                for i in 0..32 {
+                    if i as u32 * 32 < width {
+                        values[i] -= mean;
+                    }
+                }
+            )?
+            let mut sum = 0.0;
+            #[unroll]
+            for i in 0..32 {
+                sum += values[i] * values[i];
+            }
+            let inv = 1.0 / sqrt_rn_f32(warp::reduce_sum_f32(sum) / width as f32 + epsilon);
+            #[unroll]
+            for i in 0..32 {
+                if i as u32 * 32 < width {
+                    let j = first + warp::lane_id() + i as u32 * 32;
+                    let v = values[i] * inv * weights[i];
+                    $(let _ = $bias; let v = v + offsets[i];)?
+                    unsafe { *out.add(j as usize) = v };
+                }
+            }
+        }
+    };
+}
+unrolled_norm!(rms_norm_unrolled);
+unrolled_norm!(layer_norm_unrolled, bias);

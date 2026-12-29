@@ -1,0 +1,37 @@
+# Steelix CUDA kernels
+
+**Use `cargo build --features cuda` for inference.** Steelix ships PTX, the instructions the NVIDIA driver compiles for your GPU. Only kernel authors need `cargo-oxide`.
+
+| Bundled instructions | GPU support | Device crate build |
+| --- | --- | --- |
+| [General kernels](../../src/cuda/kernels.ptx) | Compute capability 7.5 or later | `sm_75`, default features |
+| [Tensor Core kernels](../../src/cuda/tensor.ptx) | Compute capability 8.0 or later | `sm_80`, `--features tensor` |
+
+## Rebuild after editing the Rust kernels
+
+The [device crate](Cargo.toml) pins [NVIDIA CUDA Rust](https://github.com/NVIDIA/cuda-rust/tree/bf327fe521ac842f74e8539505a279bd4593f1cb/cuda-oxide). Follow its [Linux](https://github.com/NVIDIA/cuda-rust/blob/bf327fe521ac842f74e8539505a279bd4593f1cb/cuda-oxide/cuda-oxide-book/getting-started/installation.md) or [Windows](https://github.com/NVIDIA/cuda-rust/blob/bf327fe521ac842f74e8539505a279bd4593f1cb/cuda-oxide/cuda-oxide-book/getting-started/windows.md) compiler setup. Install the matching tools and run these commands from the Steelix repository root.
+
+```sh
+rustup toolchain install 1.99.1 --profile minimal --component rust-src,rustc-dev,llvm-tools
+cargo +1.99.1 install --locked --git https://github.com/NVIDIA/cuda-rust.git --rev bf327fe521ac842f74e8539505a279bd4593f1cb cargo-oxide
+python tools/cuda/regenerate.py
+python tools/cuda/regenerate.py --check
+```
+
+The first run builds the compiler backend. Both builds share this crate's lockfile and Cargo cache. `--check` rebuilds both bundles and compares the text without replacing either file. Commit the generated PTX with its sources. Keep kernel argument order, types and launch dimensions in sync with the [Rust scheduler](../../src/cuda/schedule.rs).
+
+When finished, run `cargo clean --manifest-path tools/cuda/Cargo.toml --target-dir tools/cuda/target` from the repository root to remove only the default device build cache. Leave shared caches in place.
+
+## Test
+
+Run the host checks on Linux or Windows without a GPU.
+
+```sh
+cargo test --locked --no-default-features --features cuda
+```
+
+On a supported NVIDIA GPU, run the hardware tests one at a time.
+
+```sh
+cargo test --locked --no-default-features --features cuda -- --ignored --test-threads=1
+```

@@ -204,11 +204,7 @@ pub unsafe fn map_values(
             t - floor(t / 256.0) * 256.0
         }
         14 => erf(v),
-        15 => 0.5 * v * (1.0 + erf(v * FRAC_1_SQRT_2)),
-        // (1 + tanh(t))/2 = sigmoid(2t). The hardware tanh approximation
-        // loses enough precision to accumulate visible errors in deep stacks.
-        16 => v / (1.0 + exp(-1.5957692 * float::fma_rn_f32(0.044715, v * v * v, v))),
-        17 => v * (1.0 + erf(v / SQRT_2)) * 0.5,
+        15..=17 => gelu(v, kind),
         18 => (v == 0.0) as u32 as f32,
         19 => (v != 0.0) as u32 as f32,
         20 => v.max(a).min(b),
@@ -221,5 +217,79 @@ pub unsafe fn map_values(
     };
     unsafe {
         *out.add(i as usize) = value;
+    }
+}
+
+#[inline(always)]
+fn gelu(v: f32, kind: u32) -> f32 {
+    match kind {
+        15 => 0.5 * v * (1.0 + erf(v * FRAC_1_SQRT_2)),
+        // (1 + tanh(t))/2 = sigmoid(2t). The hardware tanh approximation
+        // loses enough precision to accumulate visible errors in deep stacks.
+        16 => v / (1.0 + exp(-1.5957692 * float::fma_rn_f32(0.044715, v * v * v, v))),
+        _ => v * (1.0 + erf(v / SQRT_2)) * 0.5,
+    }
+}
+
+/// # Safety
+/// Launch over len floats. X, skip and dst cover len. Y and Z cover their
+/// nonzero periods. Only full-length inputs may alias dst at the same offset.
+#[kernel]
+pub unsafe fn elementwise_chain(
+    x: *const f32,
+    y: *const f32,
+    z: *const f32,
+    skip: *const f32,
+    dst: *mut f32,
+    len: u32,
+    kind: u32,
+    period: u32,
+    post: u32,
+    width: u32,
+    add: u32,
+) {
+    let i = index();
+    if i >= len {
+        return;
+    }
+    let row = i as usize;
+    // Preserve the rounding of the standalone product before any addition.
+    unsafe {
+        let a = *x.add(row);
+        let v = if kind == 16 {
+            gelu(a, kind)
+        } else {
+            let b = *y.add(if period == len {
+                row
+            } else {
+                (i % period) as usize
+            });
+            if kind == 0 {
+                float::add_rn_f32(a, b)
+            } else {
+                float::mul_rn_f32(a, b)
+            }
+        };
+        let value = match post {
+            0 | 2 => {
+                let c = *z.add(if width == len {
+                    row
+                } else {
+                    (i % width) as usize
+                });
+                if post == 0 {
+                    float::add_rn_f32(v, c)
+                } else {
+                    float::mul_rn_f32(v, c)
+                }
+            }
+            3..=7 => activate(v, post - 3),
+            _ => gelu(v, post),
+        };
+        *dst.add(row) = if add != 0 {
+            value + *skip.add(row)
+        } else {
+            value
+        };
     }
 }

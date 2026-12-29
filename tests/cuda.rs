@@ -175,7 +175,13 @@ fn remap_checks_only_the_filled_prefix_of_a_partial_copy() -> Result<()> {
 #[test]
 #[ignore = "requires an NVIDIA CUDA device"]
 fn batched_products_and_padded_convolutions() -> Result<()> {
-    for (batch, m, k, n) in [(2, 67, 13, 71), (3, 1, 17, 131), (2, 43, 9, 3)] {
+    for (batch, m, k, n) in [
+        (2, 67, 13, 71),
+        (3, 1, 17, 131),
+        (2, 43, 9, 3),
+        (2, 65, 48, 68),
+        (3, 7, 67, 13),
+    ] {
         single(
             Op::MatMul { m, k, n },
             batch * m * k,
@@ -183,28 +189,62 @@ fn batched_products_and_padded_convolutions() -> Result<()> {
             batch * m * n,
         )?;
     }
-    for (ic, oc, groups, activation) in [
-        (17, 93, 1, Activation::Silu),
-        (6, 15, 3, Activation::Relu),
-        (7, 7, 7, Activation::HardSwish),
+    for (ic, oc, groups, stride, w, activation) in [
+        (17, 93, 1, 2, 8, Activation::Silu),
+        (6, 15, 3, 2, 8, Activation::Relu),
+        (7, 7, 7, 2, 8, Activation::HardSwish),
+        (32, 16, 1, 2, 9, Activation::Identity),
+        (12, 24, 1, 1, 11, Activation::Silu),
+        (12, 12, 12, 1, 7, Activation::HardSwish),
+        (20, 20, 20, 2, 9, Activation::Sigmoid),
     ] {
         let c = Conv {
-            input: [2, 5, 8, ic],
-            output: [2, 4, 4, oc],
+            input: [2, 5, w, ic],
+            output: [2, 7_usize.div_ceil(stride), w.div_ceil(stride), oc],
             kernel: [3, 3],
-            stride: [2, 2],
+            stride: [stride, stride],
             pad: [2, 1],
             groups,
             activation,
         };
         single(
             Op::Conv(c),
-            2 * 5 * 8 * ic,
+            c.input.iter().product(),
             &[9 * (ic / groups) * oc, oc],
-            2 * 4 * 4 * oc,
+            c.output.iter().product(),
         )?;
     }
-    Ok(())
+    let c = Conv {
+        input: [2, 1, 3, 73],
+        output: [2, 1, 3, 19],
+        kernel: [1, 1],
+        stride: [1, 1],
+        pad: [0, 0],
+        groups: 1,
+        activation: Activation::Silu,
+    };
+    single(Op::Conv(c), 6 * 73, &[73 * 19, 19], 6 * 19)
+}
+
+#[test]
+#[ignore = "requires an NVIDIA CUDA device"]
+fn padded_taps_skip_nonfinite_weights() -> Result<()> {
+    let c = Conv {
+        input: [2, 1, 9, 12],
+        output: [2, 1, 9, 12],
+        kernel: [3, 3],
+        stride: [1, 1],
+        pad: [1, 1],
+        groups: 12,
+        activation: Activation::Identity,
+    };
+    let len = c.input.iter().product();
+    let mut plan = single_plan(Op::Conv(c), len, &[9 * 12, 12], len);
+    // Both outer filter rows always address padding on a one-row image.
+    let weights = plan.slots[1].initial.as_mut().unwrap();
+    weights[..3 * 12].fill(f32::NAN);
+    weights[6 * 12..].fill(f32::INFINITY);
+    compare(&plan)
 }
 
 #[test]
