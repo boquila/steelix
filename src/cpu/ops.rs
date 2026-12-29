@@ -339,49 +339,6 @@ pub(super) fn execute<'a>(op: &Op, x: &[f32], src: &dyn Fn(usize) -> &'a [f32], 
                     }
                 });
         }
-        Op::Gather {
-            inner,
-            width,
-            indices,
-        }
-        | Op::GatherRows {
-            inner,
-            width,
-            indices,
-        } => {
-            let ix = src(1);
-            let period = if matches!(op, Op::GatherRows { .. }) {
-                dst.len() / inner
-            } else {
-                indices
-            };
-            dst.par_chunks_exact_mut(inner)
-                .with_min_len((4096 / inner).max(1))
-                .enumerate()
-                .for_each(|(i, out)| {
-                    let j = ix[i % period] as isize;
-                    let j = if j < 0 { j + width as isize } else { j } as usize;
-                    assert!(j < width, "gather index out of bounds");
-                    let off = (i / indices * width + j) * inner;
-                    out.copy_from_slice(&x[off..off + inner]);
-                });
-        }
-        Op::GatherElements {
-            width,
-            inner,
-            count,
-        } => {
-            let ix = src(1);
-            dst.par_iter_mut()
-                .with_min_len(4096)
-                .enumerate()
-                .for_each(|(i, v)| {
-                    let j = ix[i] as isize;
-                    let j = if j < 0 { j + width as isize } else { j } as usize;
-                    assert!(j < width, "gather index out of bounds");
-                    *v = x[(i / inner / count * width + j) * inner + i % inner];
-                });
-        }
         Op::DepthTranspose {
             input: [_, h, w, c],
             output: [_, oh, ow, _],

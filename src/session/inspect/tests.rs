@@ -48,6 +48,7 @@ fn declarations_preserve_type_rank_order_and_symbols() {
             value("ids", 7, None),
         ],
         outputs: vec![value("ok", 9, Some(vec![])), value("n", 6, None)],
+        ..Default::default()
     })
     .unwrap();
     assert_eq!(info.inputs.len(), 2);

@@ -5,6 +5,14 @@ pub use initializer::Initializer;
 
 #[derive(Clone, Message)]
 pub struct Model {
+    #[prost(string, optional, tag = "2")]
+    pub producer: Option<String>,
+    #[prost(string, optional, tag = "4")]
+    pub domain: Option<String>,
+    #[prost(int64, optional, tag = "5")]
+    pub version: Option<i64>,
+    #[prost(string, optional, tag = "6")]
+    pub description: Option<String>,
     #[prost(message, optional, tag = "7")]
     pub graph: Option<Graph>,
     #[prost(message, repeated, tag = "8")]
@@ -23,8 +31,12 @@ pub struct Opset {
 pub struct Graph {
     #[prost(message, repeated, tag = "1")]
     pub nodes: Vec<Node>,
+    #[prost(string, optional, tag = "2")]
+    pub name: Option<String>,
     #[prost(message, repeated, tag = "5")]
     pub initializers: Vec<Initializer>,
+    #[prost(string, optional, tag = "10")]
+    pub description: Option<String>,
     #[prost(message, repeated, tag = "11")]
     pub inputs: Vec<Value>,
     #[prost(message, repeated, tag = "12")]
@@ -81,8 +93,8 @@ pub struct Attr {
     pub s: Vec<u8>,
     #[prost(message, optional, tag = "5")]
     pub t: Option<Tensor>,
-    #[prost(message, optional, tag = "6")]
-    pub g: Option<Graph>,
+    #[prost(message, optional, boxed, tag = "6")]
+    pub g: Option<Box<Graph>>,
     #[prost(int64, repeated, tag = "8")]
     pub ints: Vec<i64>,
 }

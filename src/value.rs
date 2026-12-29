@@ -3,6 +3,7 @@ use anyhow::ensure;
 use ndarray::{ArrayView, ArrayViewD, Dimension};
 use std::{ops::Range, sync::Arc};
 
+/// A borrowed, row-major input with up to eight dimensions.
 pub struct TensorRef<'a> {
     pub(crate) data: TensorData<'a>,
     shape: [usize; 8],
@@ -108,6 +109,7 @@ pub enum TensorData<'a> {
     Bool(&'a [bool]),
 }
 
+/// An owned input or a session output. Use [Self::data] to read its ONNX type.
 pub struct Tensor {
     pub(crate) shape: Vec<usize>,
     pub(crate) data: Vec<f32>,
@@ -275,11 +277,13 @@ impl Tensor {
     pub fn try_extract_tensor<T: Element>(&self) -> Result<(&[usize], &[T])> {
         Ok((self.shape(), T::view(self)?))
     }
+    /// Borrow an ndarray view, returning an error if the element type differs.
     pub fn try_extract_array<T: Element>(&self) -> Result<ArrayViewD<'_, T>> {
         let (shape, values) = self.try_extract_tensor::<T>()?;
         Ok(ArrayViewD::from_shape(shape, values)?)
     }
 }
+/// A scalar type that can be read from a [Tensor].
 pub trait Element: Sized {
     #[doc(hidden)]
     fn view(tensor: &Tensor) -> Result<&[Self]>;
@@ -310,6 +314,7 @@ element!(i32, Int32);
 element!(i64, Int64);
 element!(bool, Bool);
 
+/// An ONNX tensor type and its dimensions.
 #[derive(Clone, Debug)]
 pub enum ValueType {
     Tensor { shape: Vec<usize> },
@@ -318,6 +323,7 @@ pub enum ValueType {
     Int32Tensor { shape: Vec<usize> },
     BoolTensor { shape: Vec<usize> },
 }
+/// A session input or output. For data-dependent dimensions, read [Tensor::shape] after running.
 #[derive(Clone, Debug)]
 pub struct Outlet {
     pub(crate) name: String,

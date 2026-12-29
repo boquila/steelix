@@ -107,15 +107,62 @@ fn legacy_rejects_mixed_signatures() {
 }
 
 #[test]
+fn nearest_resize_integer_scales() -> crate::Result<()> {
+    let graph = |input: &str, transform: &str, rounding: &str, h, w| {
+        let mut resize = node("Resize", &[input, "roi", "roi", "sizes"], &["out"]);
+        for (name, value) in [
+            ("coordinate_transformation_mode", transform),
+            ("nearest_mode", rounding),
+        ] {
+            if !value.is_empty() {
+                resize.attrs.push(attribute(name, value.as_bytes()));
+            }
+        }
+        versioned(
+            &model(
+                &[1, 1, 2, 2],
+                vec![resize],
+                vec![
+                    floats("roi", &[0], &[]),
+                    floats("empty", &[1, 1, 0, 2], &[]),
+                    integers("sizes", &[1, 1, h, w]),
+                ],
+                &["out"],
+            ),
+            12,
+        )
+    };
+    for (transform, rounding) in [
+        ("tf_half_pixel_for_nn", "floor"),
+        ("", ""),
+        ("half_pixel", "round_prefer_ceil"),
+        ("pytorch_half_pixel", "round_prefer_floor"),
+        ("pytorch_half_pixel", "round_prefer_ceil"),
+    ] {
+        let mut session = Session::from_memory(&graph("x", transform, rounding, 4, 6))?;
+        let values = [1., 2., 3., 4.];
+        let out = session.infer(&values)?;
+        assert_eq!(out[0].shape(), [1, 1, 4, 6]);
+        for (i, &v) in out[0].as_slice().iter().enumerate() {
+            assert_eq!(v, values[i / 12 * 2 + i % 6 / 3]);
+        }
+        for (h, w) in [(0, 4), (1, 4), (4, 3)] {
+            assert!(crate::import::load(&graph("x", transform, rounding, h, w), None).is_err());
+        }
+    }
+    for (transform, rounding) in [("half_pixel", "floor"), ("tf_half_pixel_for_nn", "ceil")] {
+        assert!(crate::import::load(&graph("x", transform, rounding, 4, 4), None).is_err());
+    }
+    assert!(crate::import::load(&graph("empty", "", "", 0, 4), None).is_err());
+    Ok(())
+}
+
+#[test]
 fn resize_by_size_with_named_empty_scales() -> crate::Result<()> {
     for version in [11, 12, 19] {
         let graph = |scales| {
             let mut resize = node("Resize", &["x", "roi", "scales", "sizes"], &["out"]);
-            resize.attrs.push(Attr {
-                name: "mode".into(),
-                s: b"linear".to_vec(),
-                ..Default::default()
-            });
+            resize.attrs.push(attribute("mode", b"linear"));
             versioned(
                 &model(
                     &[1, 1, 1, 2],

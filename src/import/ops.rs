@@ -132,13 +132,11 @@ impl Builder {
                     .map(|k| self.get(k))
                     .collect::<Result<_>>()?;
                 self.sequences.insert(name.clone(), parts);
-                return Ok(());
             }
             "SequenceAt" => {
                 let parts = self.sequences.get(n.arg(0)?).context("unknown sequence")?;
                 let i = axis(self.scalar(n, 1)? as i64, parts.len())?;
                 self.values.insert(name.clone(), parts[i].clone());
-                return Ok(());
             }
             "Slice"
                 if self.opset >= 11
@@ -217,12 +215,13 @@ impl Builder {
         let mut origin = vec![0; shape.len()];
         let mut steps = vec![1; shape.len()];
         for (i, &v) in arg(1)?.iter().enumerate() {
-            let a = if n.input.len() > 3 {
+            let a = if n.input.len() > 3 && !n.input[3].is_empty() {
                 axis(*arg(3)?.get(i).context("missing axis")?, shape.len())?
             } else {
                 i
             };
             let len = *shape.get(a).context("slice axis")? as i64;
+            ensure!(len > 0, "cannot slice an empty axis");
             let step = if n.input.len() > 4 && !n.input[4].is_empty() {
                 *arg(4)?.get(i).context("missing step")?
             } else {
@@ -332,7 +331,7 @@ impl Builder {
                 } else {
                     0.
                 };
-                let len = if shape.contains(&0) { 0 } else { size(&shape)? };
+                let len = size_allow_empty(&shape)?;
                 return self.fixed(shape, vec![v; len]);
             }
             "GridSample" => {
@@ -696,7 +695,7 @@ impl Builder {
                         _ => bail!("unsupported GELU approximation"),
                     },
                     "Clip" => Map::Clip(
-                        if n.input.len() > 1 {
+                        if n.input.len() > 1 && !n.input[1].is_empty() {
                             self.scalar(n, 1)?
                         } else {
                             f32::MIN
@@ -774,6 +773,9 @@ impl Builder {
                 let d = self.alloc(shape.clone(), true)?;
                 self.emit(&d, src, Op::ResizeSum { output, scales });
                 if last {
+                    if self.integral.contains(&concat.input[0]) {
+                        self.integral.insert(sum.output[0].clone());
+                    }
                     self.values.insert(sum.output[0].clone(), d);
                     return Ok(true);
                 }
@@ -872,7 +874,9 @@ impl Builder {
                         *a == *b || *a == 1 || *b == 1,
                         "expand mismatch {input:?} {target:?}"
                     );
-                    *a = (*a).max(*b);
+                    if *a == 1 {
+                        *a = *b;
+                    }
                 }
                 goal
             }
@@ -925,7 +929,9 @@ impl Builder {
             let mut j = 0;
             let mut valid = true;
             for k in (0..end).rev() {
-                let pos = (i % shape[k]) as i64 - origin[k];
+                let pos = ((i % shape[k]) as i64)
+                    .checked_sub(origin[k])
+                    .context("pad coordinate overflow")?;
                 i /= shape[k];
                 let len = input[k] as i64;
                 let p = if n.op != "Pad" {

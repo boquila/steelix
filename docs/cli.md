@@ -4,13 +4,13 @@
 
 ![One number goes from input x through Identity to output y unchanged](assets/identity.svg)
 
-[Download the CLI](releases.md) or build with `cargo build --locked --release --no-default-features --bin steelix`. Use full paths for tools outside `PATH`.
+[Download the CLI](releases.md) or run `cargo install steelix --locked --no-default-features`.
 
 [Which models should I test?](https://github.com/boquila/steelix/blob/main/docs/model-coverage.md)
 
 | Goal | Command |
 | --- | --- |
-| [Example](../tests/fixtures/identity.onnx) | `target/release/steelix summary tests/fixtures/identity.onnx` |
+| [Download identity.onnx](https://raw.githubusercontent.com/boquila/steelix/main/tests/fixtures/identity.onnx) | `steelix summary identity.onnx` |
 | All filenames and metadata | `steelix summary model.onnx --full` |
 | Count stored values | `steelix weights model.onnx` |
 | Load trusted model on CPU | `steelix check model.onnx` |
@@ -22,7 +22,7 @@
 
 `plot` writes to stdout or a **new** `.dot` file. `--focus` shows a tensor’s producer and consumers, or one uniquely named node. Tensor names take priority. Each operation shows up to three settings.
 
-The [original CLI](https://github.com/FL33TW00D/steelix) flags `--model-path` and `--output-path` still work.
+Upgrading from [0.1](https://github.com/FL33TW00D/steelix)? Keep `--model-path`, set `--output-path graph.dot` and render SVG with Graphviz.
 
 ## Read the summary
 

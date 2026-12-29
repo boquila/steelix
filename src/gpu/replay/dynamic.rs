@@ -74,8 +74,22 @@ impl DynamicReplay {
         self.runner.device_name()
     }
 
-    pub(crate) fn invalidate(&mut self) {
+    // Reserve the matching host storage before committing a larger GPU
+    // buffer. If allocation fails, the previous recording is still usable.
+    pub(crate) fn resize(&mut self, device: &w::Device, output: u64) -> Result<()> {
+        let r = self
+            .runner
+            .0
+            .as_mut()
+            .context("Vulkan submission status unknown")?;
+        let output = usize::try_from(output)?;
+        if output != r.readback.0.len {
+            let mut slot = Staging::readback(device, output).context("Vulkan output staging")?;
+            slot.initialize();
+            r.readback = Arc::new(Readback(slot));
+        }
         self.recorded = false;
+        Ok(())
     }
 
     pub(crate) fn submit(
@@ -110,6 +124,7 @@ impl DynamicReplay {
         // The previous fence has completed. Initialize raw scratch storage
         // and finish any outstanding WGPU copies before returning to Vulkan.
         if r.buffers.as_slice() != plan.buffers {
+            let scope = crate::gpu::ErrorScopes::new(&plan.device);
             let mut encoder = plan.device.create_command_encoder(&Default::default());
             for (i, start) in [(0, plan.permanent), (3, 0), (4, 0)] {
                 if r.buffers.get(i) != Some(&plan.buffers[i]) {
@@ -117,6 +132,7 @@ impl DynamicReplay {
                 }
             }
             plan.queue.submit([encoder.finish()]);
+            scope.check()?;
             plan.device.poll(w::PollType::wait_indefinitely())?;
         }
         // SAFETY: Release old references only after discarding all recorded commands.
@@ -131,12 +147,10 @@ impl DynamicReplay {
             range.range = b.size();
         }
         let output = usize::try_from(ranges[4].range)?;
-        if output != r.readback.0.len {
-            let mut slot =
-                Staging::readback(&plan.device, output).context("Vulkan output staging")?;
-            slot.initialize();
-            r.readback = Arc::new(Readback(slot));
-        }
+        ensure!(
+            output == r.readback.0.len,
+            "mismatched Vulkan output staging"
+        );
         let set = r.descriptors(self.set, ranges.into_iter())?;
         self.set = Some(set);
         r.begin((!publish_only).then_some((ranges[0].buffer, 0)))?;

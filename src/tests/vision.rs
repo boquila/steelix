@@ -503,11 +503,7 @@ fn check_images<B: Backend + 'static>(backend: impl Fn() -> B) {
             ("mode", "linear"),
             ("coordinate_transformation_mode", transform),
         ] {
-            op.attrs.push(Attr {
-                name: name.into(),
-                s: value.as_bytes().to_vec(),
-                ..Default::default()
-            });
+            op.attrs.push(attribute(name, value.as_bytes()));
         }
         op
     };

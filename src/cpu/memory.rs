@@ -161,6 +161,10 @@ impl Layout {
         let parts = self.pipeline.expand(&mut p.steps, kernels);
         let mut commands = Vec::with_capacity(p.steps.len());
         for (i, s) in std::mem::take(&mut p.steps).into_iter().enumerate() {
+            // A computed index can only be checked when its table is read.
+            if s.op.gather_width().is_some() {
+                kernels[i] = Kernel::Gather;
+            }
             let locate = |id: usize| -> Result<Target> {
                 let mut target = locate(id)?;
                 if let Some(&Some(part)) = parts.get(i)

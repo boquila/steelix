@@ -95,7 +95,9 @@ SteelixStatus steelix_open_memory(const uint8_t *bytes, size_t len,
                                   const SteelixOptions *options,
                                   SteelixSession **out);
 
-/* Borrowed metadata in graph order, valid until close. NULL for a NULL handle. */
+/* Borrowed declarations in graph order, valid until close. NULL for a NULL handle.
+ * Zero can mean an unknown output dimension. steelix_run returns flat data
+ * and its actual length, without per-run dimensions. */
 const SteelixModelInfo *steelix_info(const SteelixSession *session);
 
 /* One caller at a time per session, including reads of borrowed results.

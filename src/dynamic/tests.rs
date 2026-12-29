@@ -83,6 +83,7 @@ fn model(graph: Graph) -> Vec<u8> {
 fn unique_recomputes_extents_and_keeps_adjacent_large_keys() -> Result<()> {
     let base = 1i64 << 54;
     let bytes = model(Graph {
+        name: Some("groups".into()),
         inputs: vec![value("x", 1, &[-1])],
         initializers: vec![int("offset", base)],
         nodes: vec![
@@ -102,10 +103,13 @@ fn unique_recomputes_extents_and_keeps_adjacent_large_keys() -> Result<()> {
             value("restored", 7, &[-1]),
             value("samples", 1, &[-1]),
         ],
+        ..Default::default()
     });
     let mut session = Session::builder()
         .with_input_shape([6])
         .commit_from_memory(&bytes)?;
+    assert_eq!(session.metadata()?.name(), Some("groups"));
+    assert_eq!(session.metadata()?.version(), None);
     let result = session.infer(&[3., 1., 1., 2., -1., 3.])?;
     assert_eq!(result["values"].shape(), [4]);
     assert_eq!(
@@ -183,6 +187,7 @@ fn normalization_broadcasts_scale_and_optional_bias_by_shape() -> Result<()> {
             node("LayerNormalization", &["x", "scale"], &["scaled", "", ""]),
             node("LayerNormalization", &["x", "scale", "bias"], &["shifted"]),
         ],
+        ..Default::default()
     });
     let mut session = Session::from_memory(&bytes)?;
     let output = session.infer(&[1., 3., 1., 3.])?;
@@ -204,6 +209,7 @@ fn repeated_outputs_keep_direct_constants_and_reuse_large_temporaries() -> Resul
         initializers: vec![real("fixed", &[2], vec![4., 7.])],
         nodes: vec![node("Unique", &["x"], &["items"])],
         outputs: vec![value("items", 1, &[-1]), value("fixed", 1, &[2])],
+        ..Default::default()
     };
     let mut duplicate = graph.clone();
     duplicate.outputs.push(value("items", 1, &[-1]));
@@ -229,6 +235,7 @@ fn repeated_projection_reuses_the_previous_output_buffer() -> Result<()> {
             node("MatMul", &["x", "w"], &["scores"]),
         ],
         outputs: vec![value("scores", 1, &[1, 4096]), value("items", 1, &[-1])],
+        ..Default::default()
     };
     let mut session = Session::from_memory(&model(graph))?;
     let first = session.infer(&[1., 2.])?["scores"].as_slice().as_ptr();
@@ -250,6 +257,7 @@ fn omitted_and_empty_trailing_inputs_are_equivalent() -> Result<()> {
             node("Squeeze", &["a"], &["b"]),
             node("Unique", &["b"], &["y"]),
         ],
+        ..Default::default()
     };
     let mut omitted = Session::from_memory(&model(graph.clone()))?;
     graph.nodes[0].input.push(String::new());
@@ -267,7 +275,7 @@ fn nested_loops_keep_outer_values_and_return_constants_across_calls() -> Result<
         let mut n = node("Loop", &["one", "start", initial], &[output]);
         n.attrs.push(Attr {
             name: "body".into(),
-            g: Some(body),
+            g: Some(Box::new(body)),
             ..Default::default()
         });
         n
@@ -285,6 +293,7 @@ fn nested_loops_keep_outer_values_and_return_constants_across_calls() -> Result<
             node("Identity", &["fixed"], &["result"]),
         ],
         outputs: vec![value("again", 9, &[]), value("result", 1, &[])],
+        ..Default::default()
     };
     let outer = Graph {
         inputs: vec![
@@ -317,6 +326,7 @@ fn nested_loops_keep_outer_values_and_return_constants_across_calls() -> Result<
             repeat(outer, "zero", "answer"),
         ],
         outputs: vec![value("answer", 1, &[])],
+        ..Default::default()
     };
     let mut session = Session::from_memory(&model(graph))?;
     for input in [[1., 1., 1.], [3., 4., 5.]] {
@@ -338,6 +348,7 @@ fn packing_replaces_only_private_initializers() -> Result<()> {
         outputs: vec![value("y", 1, &[1, 2])],
         initializers: vec![real("w", &[2, 3], vec![1., 2., 3., 4., 5., 6.])],
         nodes: vec![gemm],
+        ..Default::default()
     };
     for shared in 0..3 {
         if shared == 1 {
@@ -388,6 +399,7 @@ fn check_gemm_bias(open: impl Fn(&[u8]) -> Result<Session>) -> Result<()> {
             node("NonZero", &["x"], &["nz"]),
             shape,
         ],
+        ..Default::default()
     });
     let mut session = open(&bytes)?;
     let y = session.infer(&[1.; 4])?;
@@ -439,7 +451,7 @@ fn typed_feeds_preserve_integer_bits() -> Result<()> {
 
 #[cfg(all(feature = "wgpu", not(target_family = "wasm")))]
 #[test]
-#[ignore = "requires a WGPU adapter"]
+#[ignore = "requires Vulkan with 64-bit shaders and immediate data"]
 fn typed_feeds_on_wgpu() -> Result<()> {
     check_typed_feeds(open_gpu)
 }
@@ -469,6 +481,7 @@ fn check_scatter_rows(open: impl Fn(&[u8]) -> Result<Session>) -> Result<()> {
             node("Sqrt", &["e"], &["y"]),
         ],
         outputs: vec![value("padded", 1, &[2, 6]), value("y", 1, &[2, 3])],
+        ..Default::default()
     });
     let mut session = open(&bytes)?;
     let x = [0.5, 1.5, 2.5, -1.5, -2.5, 3.5];
@@ -490,7 +503,7 @@ fn scatter_rows_and_reflect() -> Result<()> {
 
 #[cfg(all(feature = "wgpu", not(target_family = "wasm")))]
 #[test]
-#[ignore = "requires a WGPU adapter"]
+#[ignore = "requires Vulkan with 64-bit shaders and immediate data"]
 fn scatter_rows_and_reflect_on_wgpu() -> Result<()> {
     check_scatter_rows(open_gpu)
 }
@@ -540,6 +553,7 @@ fn check_bidirectional(open: impl Fn(&[u8]) -> Result<Session>) -> Result<()> {
             value("h", 1, &[2, 2, 2]),
             value("c", 1, &[2, 2, 2]),
         ],
+        ..Default::default()
     });
     let mut session = open(&bytes)?;
     let y = session.infer(&data(6))?;
@@ -571,7 +585,7 @@ fn bidirectional_lstm() -> Result<()> {
 
 #[cfg(all(feature = "wgpu", not(target_family = "wasm")))]
 #[test]
-#[ignore = "requires a WGPU adapter"]
+#[ignore = "requires Vulkan with 64-bit shaders and immediate data"]
 fn bidirectional_lstm_on_wgpu() -> Result<()> {
     check_bidirectional(open_gpu)
 }
@@ -625,6 +639,7 @@ fn check_signals(open: impl Fn(&[u8]) -> Result<Session>) -> Result<()> {
             value("odd", 1, &[1, -1, 2, 2]),
             value("even", 1, &[1, -1, 2, 2]),
         ],
+        ..Default::default()
     });
     let mut session = open(&bytes)?;
     let y = session.infer(&[1., 0., 2., 3., 4., 0.])?;
@@ -660,7 +675,7 @@ fn variable_length_signals() -> Result<()> {
 
 #[cfg(all(feature = "wgpu", not(target_family = "wasm")))]
 #[test]
-#[ignore = "requires a WGPU adapter"]
+#[ignore = "requires Vulkan with 64-bit shaders and immediate data"]
 fn variable_length_signals_on_wgpu() -> Result<()> {
     check_signals(open_gpu)
 }
@@ -674,7 +689,7 @@ fn open_gpu(bytes: &[u8]) -> Result<Session> {
 
 #[cfg(all(feature = "wgpu", not(target_family = "wasm")))]
 #[test]
-#[ignore = "requires a WGPU adapter"]
+#[ignore = "requires Vulkan with 64-bit shaders and immediate data"]
 fn gemm_bias_on_wgpu() -> Result<()> {
     check_gemm_bias(open_gpu)
 }
@@ -686,7 +701,7 @@ fn bounded_loop_reads_captured_values_and_honors_early_exit() -> Result<()> {
 
 #[cfg(all(feature = "wgpu", not(target_family = "wasm")))]
 #[test]
-#[ignore = "requires a WGPU adapter"]
+#[ignore = "requires Vulkan with 64-bit shaders and immediate data"]
 fn bounded_loop_on_wgpu() -> Result<()> {
     check_loop(open_gpu)
 }
@@ -709,7 +724,7 @@ fn check_loop(open: impl Fn(&[u8]) -> Result<Session>) -> Result<()> {
     let mut repeat = node("Loop", &["count", "start", "zero"], &["total"]);
     repeat.attrs.push(Attr {
         name: "body".into(),
-        g: Some(body),
+        g: Some(Box::new(body)),
         ..Default::default()
     });
     let mut graph = Graph {
@@ -733,6 +748,7 @@ fn check_loop(open: impl Fn(&[u8]) -> Result<Session>) -> Result<()> {
             node("Gather", &["extent", "index"], &["count"]),
             repeat,
         ],
+        ..Default::default()
     };
     let mut session = open(&model(graph.clone()))?;
     // The first input stops by condition and the second by trip count.
@@ -779,6 +795,7 @@ fn check_standardize(open: impl Fn(&[u8]) -> Result<Session>) -> Result<()> {
             node("Sqrt", &["sum"], &["root"]),
             node("Div", &["center", "root"], &["y"]),
         ],
+        ..Default::default()
     };
     let x = [1., 2., 3., 3., 4., 5., 8., 9., 10., 6., 7., 8.];
     for (visible, expected_steps) in [(false, 2), (true, 8)] {
@@ -813,7 +830,7 @@ fn standardize_strided_rows() -> Result<()> {
 
 #[cfg(all(feature = "wgpu", not(target_family = "wasm")))]
 #[test]
-#[ignore = "requires a WGPU adapter"]
+#[ignore = "requires Vulkan with 64-bit shaders and immediate data"]
 fn standardize_strided_rows_on_wgpu() -> Result<()> {
     check_standardize(open_gpu)
 }
@@ -844,6 +861,7 @@ fn check_periodic_activation(open: impl Fn(&[u8]) -> Result<Session>) -> Result<
                 node("Mul", &["square", "g"], &["term"]),
                 node("Add", &["term", "x"], &["y"]),
             ],
+            ..Default::default()
         });
         let mut session = open(&bytes)?;
         let y = session.infer(&x)?;
@@ -864,7 +882,7 @@ fn periodic_activation_broadcasts() -> Result<()> {
 
 #[cfg(all(feature = "wgpu", not(target_family = "wasm")))]
 #[test]
-#[ignore = "requires a WGPU adapter"]
+#[ignore = "requires Vulkan with 64-bit shaders and immediate data"]
 fn periodic_activation_broadcasts_on_wgpu() -> Result<()> {
     check_periodic_activation(open_gpu)
 }
@@ -897,6 +915,7 @@ fn attention_graph(publish_scores: bool) -> Graph {
             node("Softmax", &["scaled"], &["probabilities"]),
             node("MatMul", &["probabilities", "values"], &["attended"]),
         ],
+        ..Default::default()
     }
 }
 
@@ -932,7 +951,7 @@ fn attention_chain_preserves_visible_intermediates() -> Result<()> {
 
 #[cfg(all(feature = "wgpu", not(target_family = "wasm")))]
 #[test]
-#[ignore = "requires a WGPU adapter"]
+#[ignore = "requires Vulkan with 64-bit shaders and immediate data"]
 fn changing_projection_rows_match_cpu_on_wgpu() -> Result<()> {
     for (depth, width) in [(256, 256), (259, 260)] {
         let matrix = |name: &str, rows: usize, cols: usize, d: usize| {
@@ -960,6 +979,7 @@ fn changing_projection_rows_match_cpu_on_wgpu() -> Result<()> {
                 node("Gather", &["table", "rows"], &["selected"]),
                 node("MatMul", &["selected", "weights"], &["y"]),
             ],
+            ..Default::default()
         });
         let mut cpu = Session::from_memory(&bytes)?;
         let mut gpu = open_gpu(&bytes)?;

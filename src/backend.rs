@@ -160,6 +160,7 @@ pub enum Binary {
     Div,
     IntDiv,
     Pow,
+    IntPow,
     Max,
     PRelu,
     Equal,
@@ -491,6 +492,19 @@ pub enum Op {
         scales: Vec<[usize; 2]>,
     },
 }
+
+impl Op {
+    pub(crate) fn gather_width(&self) -> Option<usize> {
+        match *self {
+            Self::Gather { width, .. }
+            | Self::GatherRows { width, .. }
+            | Self::GatherElements { width, .. }
+            | Self::PackedGather { width, .. } => Some(width),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct Conv {
     pub input: [usize; 4],

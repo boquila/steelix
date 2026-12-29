@@ -5,29 +5,29 @@ exclude = ["tools/benchmark", "target"]
 resolver = "3"
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 
 [package]
 name = "steelix"
 version.workspace = true
 edition = "2024"
+rust-version = "1.93"
 license = "AGPL-3.0-only"
 repository = "https://github.com/boquila/steelix"
-description = "Steelix runtime for ONNX inference on CPU and WGPU, with a command-line model explorer"
+description = "ONNX inference on CPU, GPU and WebAssembly, with a CLI for inspecting models"
+keywords = ["onnx", "inference", "wgpu", "webgpu", "machine-learning"]
+categories = ["science", "command-line-utilities"]
 include = [
     "/src/**",
     "!/src/capi/**",
     "/tests/**",
     "/examples/**",
-    "/docs/cli.md",
-    "/docs/c-api.md",
-    "/docs/logo.svg",
-    "/docs/assets/identity.svg",
-    "/docs/releases.md",
-    "/docs/runtime.md",
     "/README.md",
     "/LICENSE",
 ]
+
+[package.metadata.docs.rs]
+additional-targets = ["wasm32-unknown-unknown"]
 
 [features]
 default = ["wgpu"]

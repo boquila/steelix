@@ -40,7 +40,7 @@ Use NUL-terminated UTF-8 paths and names on all platforms. Keep options and shap
 
 - Inputs (up to 8 dimensions) and outputs support `float`, `int32_t`, `int64_t` and Boolean bytes (0 or 1). Outputs also support `uint8_t`.
 - Fixed shapes require integers exactly representable in FP32. Signed integer outputs must fall strictly between −2²⁴ and 2²⁴.
-- For [data-dependent shapes](https://github.com/boquila/steelix/blob/main/docs/runtime.md#data-dependent-shapes), use `float` or `int64_t` and leave `batch_size` zero. Read lengths from `outputs`. Metadata dimensions can remain zero.
+- For [data-dependent shapes](https://github.com/boquila/steelix/blob/main/docs/runtime.md#data-dependent-shapes), use `float` or `int64_t` and leave `batch_size` zero. C returns flat results and lengths. Unknown dimensions stay zero in `steelix_info`.
 
 ## Build from the repository
 

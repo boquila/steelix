@@ -340,7 +340,7 @@ impl Slots {
                         && body.outputs.len() == n - 1,
                     "expected bounded loop without scan outputs"
                 );
-                Some(self.program(body, names.clone(), cpu)?)
+                Some(self.program(*body, names.clone(), cpu)?)
             } else {
                 None
             };
@@ -649,12 +649,12 @@ pub(crate) fn compile(
     );
     let graph = model.graph.context("missing graph")?;
     ensure!(!graph.inputs.is_empty(), "graph has no inputs");
-    ensure!(
-        shapes
-            .keys()
-            .all(|k| graph.inputs.iter().any(|v| k == &v.name)),
-        "unknown input shape override"
-    );
+    for name in shapes.keys() {
+        ensure!(
+            graph.inputs.iter().any(|v| *name == v.name),
+            "unknown input shape override {name}"
+        );
+    }
     let mut inputs = Vec::with_capacity(graph.inputs.len());
     let mut words = 0;
     for (i, input) in graph.inputs.iter().enumerate() {
@@ -680,6 +680,7 @@ pub(crate) fn compile(
         ensure!(words <= MAX_ELEMENTS, "inputs exceed storage limit");
         inputs.push(outlet);
     }
+    ensure!(!graph.outputs.is_empty(), "graph has no outputs");
     let ports = graph
         .outputs
         .iter()

@@ -6,21 +6,21 @@ pub(super) fn parallel(step: &Step) -> Option<(String, [u32; 2])> {
     if let Op::QuantizationRange { len } = step.op {
         let fold = fold(256, 1, "bounds", true);
         let code = format!(
-            "
+            "{QUANT_DIV}
             @group(0) @binding(0) var<storage,read> a:array<f32>;
             @group(0) @binding(1) var<storage,read_write> dst:array<f32>;
             var<workgroup> bounds:array<vec2<f32>,256>;
             @compute @workgroup_size(256)
-            fn main(@builtin(local_invocation_index) lane:u32){{
+            fn main(@builtin(workgroup_id) g:vec3<u32>, @builtin(local_invocation_index) lane:u32){{
                 var pair=vec2<f32>(0.);
                 for(var j=lane;j<{len}u;j+=256u){{ pair=max(pair,vec2<f32>(-a[j],a[j])); }}
                 bounds[lane]=pair;
                 {fold}
                 if lane==0u {{
-                    let v=bounds[0]; let s=(v.x+v.y)/255.;
+                    let v=bounds[0]; let s=ratio(v.x+v.y,255.,g.z);
                     let scale=select(1.,s,s>0.);
                     dst[0]=scale;
-                    dst[1]=clamp(round(v.x/scale),0.,255.);
+                    dst[1]=clamp(round(ratio(v.x,scale,g.z)),0.,255.);
                 }}
             }}"
         );
@@ -153,7 +153,7 @@ fn short_matrix(m: usize, k: usize, n: usize, len: usize) -> (String, [u32; 2]) 
     let pitch = n / 4;
     let blocks = n / 16;
     let mut code = format!(
-        "
+        "{ROUND4}
         @group(0) @binding(0) var<storage,read> a:array<f32>;
         @group(0) @binding(1) var<storage,read> b:array<vec4<f32>>;
         @group(0) @binding(2) var<storage,read_write> dst:array<vec4<f32>>;
@@ -185,7 +185,7 @@ fn short_matrix(m: usize, k: usize, n: usize, len: usize) -> (String, [u32; 2]) 
     }
     code.push_str(
         "}
-        partial[(lane%4u)*64u+r]=(z0+z2)+(z1+z3);",
+        partial[(lane%4u)*64u+r]=rounded(z0+z2,g.z)+rounded(z1+z3,g.z);",
     );
     code.push_str(&fold(64, 4, "partial", false));
     code.push_str("if(lane<4u){dst[g.x*4u+lane]=partial[lane*64u];}}");

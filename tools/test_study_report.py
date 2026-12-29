@@ -498,7 +498,7 @@ class StudyReportTests(unittest.TestCase):
             self.assertEqual(self.rows.keys() | PROFILE_MODELS.keys(), set(models))
             self.assertIn(f"{len(models)} ONNX models", intro)
             readme = (DATA.parents[1] / "README.md").read_text(encoding="utf-8")
-            self.assertIn(f"[BoquilaHub · {len(models)} models](docs/hub.md)", readme)
+            self.assertIn(f"[BoquilaHub · {len(models)} models](https://github.com/boquila/steelix/blob/main/docs/hub.md)", readme)
             batching = markdown.split("## Batching")[1].split("<details>")[0]
             self.assertIn("fixed-size exports", batching)
             gains = [

@@ -20,18 +20,17 @@ pub(super) fn rms(
             Residual::Left => "skip[o]+y",
             Residual::Right => "y+skip[o]",
         };
-        // One group per original row reads a compact projection and
-        // its own residual. FMA with negative zero rounds the product
-        // before the add and preserves the sign of a zero product.
+        // Each original row reads a compact projection and its own residual.
         (
             format!(
                 "@group(0) @binding(2) var<storage,read> skip:array<{ty}>;
-                 @group(0) @binding(3) var<storage,read> runs:array<u32>;"
+                 @group(0) @binding(3) var<storage,read> runs:array<u32>;{}",
+                super::ROUND4
             ),
             4,
             format!("runs[{}u+row]", inverse_offset(rows)),
             format!(
-                "let y=fma(a[base+j]*inv,scale[j],{ty}(-0.0));
+                "let y=rounded(a[base+j]*inv*scale[j],g.z);
                  let o=row*{cols}u+j;
                  dst[o]={sum};"
             ),

@@ -112,7 +112,7 @@ fn if_locals_do_not_change_division_in_another_scope() -> crate::Result<()> {
         for key in ["then_branch", "else_branch"] {
             branch.attrs.push(Attr {
                 name: key.into(),
-                g: Some(Graph {
+                g: Some(Box::new(Graph {
                     nodes: nodes.clone(),
                     initializers: initializers.clone(),
                     outputs: vec![Value {
@@ -120,7 +120,7 @@ fn if_locals_do_not_change_division_in_another_scope() -> crate::Result<()> {
                         ..Default::default()
                     }],
                     ..Default::default()
-                }),
+                })),
                 ..Default::default()
             });
         }
@@ -155,8 +155,35 @@ fn if_locals_do_not_change_division_in_another_scope() -> crate::Result<()> {
     Ok(())
 }
 
+fn integer_powers(backend: impl Backend + 'static) -> crate::Result<()> {
+    let bytes = super::feeds::graph(
+        &[("x", 7, &[2, 1]), ("y", 1, &[4])],
+        vec![node("Pow", &["x", "y"], &["out"])],
+    );
+    let mut model = Model::decode(&*bytes)?;
+    let g = model.graph.as_mut().unwrap();
+    g.outputs[0].ty = Some(Type {
+        tensor: Some(TensorType {
+            elem: 7,
+            shape: None,
+        }),
+    });
+    let mut session = Session::builder()
+        .with_backend(backend)
+        .commit_from_memory(&model.encode_to_vec())?;
+    let powers = TensorRef::from_slice([4], &[0., 3., 6., 15.])?;
+    let bases = TensorRef::from_i64_slice([2, 1], &[-3, 2])?;
+    let output = session.run(inputs![bases, powers])?;
+    assert_eq!(
+        output[0].data(),
+        TensorData::Int64(&[1, -27, 729, -14_348_907, 1, 8, 64, 32_768])
+    );
+    Ok(())
+}
+
 #[test]
 fn cpu_preserves_output_types() -> crate::Result<()> {
+    integer_powers(Cpu::default())?;
     typed_outputs(Cpu::default(), 2)
 }
 
@@ -164,6 +191,7 @@ fn cpu_preserves_output_types() -> crate::Result<()> {
 #[test]
 #[ignore = "requires a WGPU adapter"]
 fn wgpu_preserves_output_types() -> crate::Result<()> {
+    integer_powers(crate::gpu::Wgpu)?;
     typed_outputs(crate::gpu::Wgpu, 2)
 }
 
@@ -785,14 +813,14 @@ fn resize_argmax_observers_and_virtual_extent() -> crate::Result<()> {
             for attr in ["then_branch", "else_branch"] {
                 branch.attrs.push(Attr {
                     name: attr.into(),
-                    g: Some(Graph {
+                    g: Some(Box::new(Graph {
                         nodes: vec![node("Identity", &["scores"], &["copy"])],
                         outputs: vec![Value {
                             name: "copy".into(),
                             ty: None,
                         }],
                         ..Default::default()
-                    }),
+                    })),
                     ..Default::default()
                 });
             }

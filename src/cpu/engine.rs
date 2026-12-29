@@ -40,6 +40,8 @@ pub(super) struct Cpu {
 #[derive(Clone, Copy)]
 enum Kernel {
     Generic,
+    Gather,
+    CheckedRemap(usize),
     #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
     NeonConv,
     Slice(usize),
@@ -348,8 +350,13 @@ impl Backend for Cpu {
         self.compile_owned(p.clone())
     }
     fn compile_owned(&self, p: Plan) -> Result<Box<dyn Executable>> {
-        let io = p.direct_io()?;
-        let kernels = vec![Kernel::Generic; p.steps.len()];
+        let (io, lookups) = p.direct_io()?;
+        let mut kernels = vec![Kernel::Generic; p.steps.len()];
+        for (i, width) in lookups {
+            if matches!(p.steps[i].op, Op::Remap { .. }) {
+                kernels[i] = Kernel::CheckedRemap(width);
+            }
+        }
         Ok(io.wrap(self.build(p, Entry::Copy, kernels, memory::Layout::default())?))
     }
 }
@@ -673,6 +680,7 @@ impl Executable for Runner {
         feeds: &[(usize, &[f32])],
         outputs: &'a mut [Tensor],
     ) -> Result<&'a [Tensor]> {
+        let mut result = Ok(());
         self.pool.infer(|| {
             let buffers = OutputBuffers::bind(&mut self.slots, outputs, &self.bound);
             let target = &mut buffers.slots[self.input.owner][self.input.range.clone()];
@@ -688,6 +696,24 @@ impl Executable for Runner {
             for (s, &_kernel) in self.steps.iter().zip(&self.kernels) {
                 let (dst, src) = s.split(buffers.slots, input, feeds);
                 match (_kernel, &s.op) {
+                    (Kernel::CheckedRemap(width), Op::Remap { inner }) => {
+                        if src(1)[..s.len / inner]
+                            .iter()
+                            .any(|&v| v.fract() != 0. || v as usize >= width)
+                        {
+                            result = Err(anyhow::anyhow!("remap index out of bounds"));
+                            return;
+                        }
+                        execute(&s.op, src, dst);
+                        continue;
+                    }
+                    (Kernel::Gather, op) => {
+                        result = super::gather(op, src(0), src(1), dst);
+                        if result.is_err() {
+                            return;
+                        }
+                        continue;
+                    }
                     #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
                     (Kernel::NeonConv, Op::Conv(c)) => {
                         neon::run(*c, src(0), src(1), src(2), &mut dst[..s.len]);
@@ -934,6 +960,7 @@ impl Executable for Runner {
                 copy(out, &buffers.slots[id][..n]);
             }
         });
+        result?;
         Ok(outputs)
     }
 }
@@ -1035,7 +1062,12 @@ fn evaluate<'a>(op: &Op, x: &[f32], src: &dyn Fn(usize) -> &'a [f32], dst: &mut 
             }
         }
         Op::PackedGather { .. }
-        | Op::MatMulNBits { .. }
+        | Op::Gather { .. }
+        | Op::GatherRows { .. }
+        | Op::GatherElements { .. } => {
+            super::gather(op, x, src(1), dst).expect("constant indices checked before folding")
+        }
+        Op::MatMulNBits { .. }
         | Op::QuantizationRange { .. }
         | Op::LinearQuantization { .. }
         | Op::PackedMatMulInteger { .. }
@@ -1081,9 +1113,6 @@ fn evaluate<'a>(op: &Op, x: &[f32], src: &dyn Fn(usize) -> &'a [f32], dst: &mut 
         Op::GridSample { .. }
         | Op::Reduce { .. }
         | Op::LayerNorm { .. }
-        | Op::Gather { .. }
-        | Op::GatherRows { .. }
-        | Op::GatherElements { .. }
         | Op::TopK { .. }
         | Op::Remap { .. }
         | Op::Upsample { .. }
@@ -1141,6 +1170,7 @@ fn evaluate<'a>(op: &Op, x: &[f32], src: &dyn Fn(usize) -> &'a [f32], dst: &mut 
                 Binary::IntDiv => (v / w).trunc(),
                 Binary::Max => v.max(w),
                 Binary::PRelu => prelu(v, w),
+                Binary::IntPow => v.powf(w).trunc(),
                 Binary::Pow => {
                     if w == 2. {
                         v * v

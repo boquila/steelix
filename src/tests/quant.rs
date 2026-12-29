@@ -51,6 +51,12 @@ fn quantized<B: Backend + 'static>(backend: impl Fn() -> B) {
     assert_eq!(out[1].as_slice(), [1.]);
     assert_eq!(out[2].as_slice(), [0.]);
     assert_eq!(out[4].as_slice(), [0.; 4]);
+    // At scale 5/255, multiplying by its rounded reciprocal turns the
+    // third quotient into a false tie at -127.5.
+    let out = session.infer(&[-3., 2., -2.5, 0.5]).unwrap();
+    assert_eq!(out[0].as_slice(), [0., 255., 26., 179.]);
+    assert_eq!(out[1].as_slice(), [5. / 255.]);
+    assert_eq!(out[2].as_slice(), [153.]);
 
     // Both extremes fit signed weights. Unsigned 255 requires the fallback
     // when the zero point is zero. Exercise both with a partial row tile.
@@ -117,6 +123,10 @@ fn quantized<B: Backend + 'static>(backend: impl Fn() -> B) {
     let out = session.run(inputs![x]).unwrap();
     assert_eq!(out[0].as_slice(), [0., 3., -128., -128., 127., 127.]);
     assert_eq!(out[1].as_slice(), [3., 4., -67.5, -125., 252., 60.]);
+    let out = session
+        .infer(&[0., 0., f32::MAX, 0., 0., -f32::MAX])
+        .unwrap();
+    assert_eq!(out[0].as_slice(), [-3., 1., 127., -3., 1., -128.]);
 }
 
 fn lookup(nodes: Vec<Node>, weights: Vec<Tensor>) -> Vec<u8> {

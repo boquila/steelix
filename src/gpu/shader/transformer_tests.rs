@@ -108,7 +108,6 @@ fn rotated_heads_do_not_consume_a_previous_scale() {
 #[test]
 fn interleaved_attention_lifetimes_and_portable_shader() {
     use super::super::{Kernel, Schedule, heads};
-    use wgpu::naga::{front::wgsl, valid};
     for (t, q) in [(157, 11), (201, 201)] {
         let mut p = crate::backend::attention::interleaved_plan(2, 3, t, q, -0.125);
         for id in [4, 6] {
@@ -134,13 +133,9 @@ fn interleaved_attention_lifetimes_and_portable_shader() {
         assert_eq!(cmd.dst, p.outputs[0]);
         assert!(!cmd.src.contains(&cmd.dst));
         assert_ne!(cmd.src[0], cmd.src[2]);
-        let (source, grid) = cmd.kernel.generate();
+        let (source, grid) = cmd.kernel.program();
         assert_eq!(grid, [(6 * q.div_ceil(8)) as u32, 1]);
-        let module =
-            wgsl::parse_str(&source).unwrap_or_else(|e| panic!("{}", e.emit_to_string(&source)));
-        valid::Validator::new(valid::ValidationFlags::all(), valid::Capabilities::empty())
-            .validate(&module)
-            .unwrap();
+        validate_staged(source);
     }
 }
 
@@ -1065,6 +1060,11 @@ fn check_tall_convolution(c: Conv) {
 #[test]
 #[ignore = "requires a WGPU adapter"]
 fn transformer_ops_on_wgpu() {
+    let xs = [-100., -2., -1e-8, 0., 1e-8, 0.00025, 2., 100.];
+    let y = evaluate(Op::Map(Map::Tanh), &[&xs], xs.len());
+    for (x, &value) in xs.into_iter().zip(y.as_slice()) {
+        assert!((value - x.tanh()).abs() < 1e-6);
+    }
     let x = [-1., 2., 3., 4., 1., 6., 0., -1., 1., 1., 2., 2.];
     check(
         Op::CumSum { width: 3, inner: 2 },
@@ -1363,23 +1363,19 @@ fn depthwise_strips_on_wgpu() {
 
 #[test]
 fn attention32_shaders_validate() {
-    use wgpu::naga::{front::wgsl, valid};
     for t in (32..=1024).step_by(32) {
         let heads = if t == 32 { 8192 } else { 3 };
-        let (source, grid) = super::generate(&Step {
+        let step = Step {
             op: Op::Attention32 { tokens: t },
             src: vec![0, 1, 2, 3],
             dst: 4,
             len: heads * t * 32,
-        });
+        };
+        let (source, grid) = crate::gpu::Kernel::Standard(&step).program();
         let groups = heads * t / 4;
         let gx = groups.min(65535);
         assert_eq!(grid, [gx as u32, groups.div_ceil(gx) as u32]);
-        let module =
-            wgsl::parse_str(&source).unwrap_or_else(|e| panic!("{}", e.emit_to_string(&source)));
-        valid::Validator::new(valid::ValidationFlags::all(), valid::Capabilities::empty())
-            .validate(&module)
-            .unwrap();
+        validate_staged(source);
     }
 }
 

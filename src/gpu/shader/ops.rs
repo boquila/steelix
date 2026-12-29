@@ -48,7 +48,7 @@ pub(super) fn erf(kind: Map, target: &str) -> String {
 
 pub(super) const TANH_GELU: &str = "0.5*x*(1.0+tanh(0.7978845608028654*(x+0.044715*x*x*x)))";
 
-pub(super) fn body(op: &Op, count: &mut usize) -> String {
+pub(super) fn body(op: &Op, count: &mut usize, check: &str) -> String {
     match *op {
         Op::Map(f) | Op::BiasGelu { kind: f, .. } => {
             let expr = match f {
@@ -59,7 +59,13 @@ pub(super) fn body(op: &Op, count: &mut usize) -> String {
                 Map::Exp => "exp(x)",
                 Map::Log => "log(x)",
                 Map::Sqrt => "sqrt(x)",
-                Map::Tanh => "tanh(x)",
+                // DXC's tanh loses accuracy even at x=2. A nonpositive
+                // exponent avoids overflow. Near zero tanh rounds to x.
+                Map::Tanh => {
+                    return "let x=a[i];let z=exp(-2.0*abs(x));
+                        dst[i]=select(sign(x)*(1.0-z)/(1.0+z),x,abs(x)<0.00025);"
+                        .into();
+                }
                 Map::ClassIndex(k) => {
                     return format!(
                         "let x=a[i];dst[i]=select(-1.0,x,x>=0.0 && x<{k}.0 && x==trunc(x));"
@@ -169,7 +175,7 @@ pub(super) fn body(op: &Op, count: &mut usize) -> String {
                 format!("row%{indices}u")
             };
             format!(
-                "let row=i/{inner}u;let p=i32(b[{pos}]);let j=u32(select(p,p+{width},p<0));dst[i]=a[(row/{indices}u*{width}u+j)*{inner}u+i%{inner}u];"
+                "let row=i/{inner}u;let raw=b[{pos}];let p=i32(raw);let j=u32(select(p,p+{width},p<0));{check}dst[i]=a[(row/{indices}u*{width}u+j)*{inner}u+i%{inner}u];"
             )
         }
         Op::GatherElements {
@@ -177,7 +183,7 @@ pub(super) fn body(op: &Op, count: &mut usize) -> String {
             inner,
             count,
         } => format!(
-            "let p=i32(b[i]);let j=u32(select(p,p+{width},p<0));dst[i]=a[(i/{inner}u/{count}u*{width}u+j)*{inner}u+i%{inner}u];"
+            "let raw=b[i];let p=i32(raw);let j=u32(select(p,p+{width},p<0));{check}dst[i]=a[(i/{inner}u/{count}u*{width}u+j)*{inner}u+i%{inner}u];"
         ),
         Op::MaxProjection { rows, k, n } => format!(
             "let base=i/{n}u*{rows}u;let col=i%{n}u;
@@ -189,7 +195,7 @@ pub(super) fn body(op: &Op, count: &mut usize) -> String {
             }}dst[i]=peak;"
         ),
         Op::Remap { inner } => format!(
-            "let j=b[i/{inner}u];dst[i]=select(a[u32(max(0.0,j))*{inner}u+i%{inner}u],0.0,j<0.0);"
+            "let raw=b[i/{inner}u];let j=u32(max(0.0,raw));{check}dst[i]=select(a[j*{inner}u+i%{inner}u],0.0,raw<0.0);"
         ),
         // A lane owns one candidate. Count better entries to get its unique
         // destination. Equal scores keep their original index order. Bound

@@ -36,6 +36,94 @@ fn copy(dst: &mut [f32], src: &[f32]) {
         .for_each(|(o, v)| o.copy_from_slice(v));
 }
 
+fn gather(op: &Op, x: &[f32], ix: &[f32], dst: &mut [f32]) -> Result<()> {
+    use crate::backend::TableFormat;
+    use rayon::prelude::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    // Only failed lookups touch the shared flag. Check it once the workers join.
+    let valid = AtomicBool::new(true);
+    let index = |value: f32, width: usize| {
+        let raw = value as isize;
+        let i = if raw < 0 { raw + width as isize } else { raw } as usize;
+        if i < width && raw as f32 == value {
+            Some(i)
+        } else {
+            valid.store(false, Ordering::Relaxed);
+            None
+        }
+    };
+    match *op {
+        Op::Gather {
+            inner,
+            width,
+            indices,
+        }
+        | Op::GatherRows {
+            inner,
+            width,
+            indices,
+        } => {
+            let period = if matches!(op, Op::GatherRows { .. }) {
+                dst.len() / inner
+            } else {
+                indices
+            };
+            dst.par_chunks_exact_mut(inner)
+                .with_min_len((4096 / inner).max(1))
+                .enumerate()
+                .for_each(|(i, out)| {
+                    if let Some(j) = index(ix[i % period], width) {
+                        let off = (i / indices * width + j) * inner;
+                        out.copy_from_slice(&x[off..off + inner]);
+                    }
+                });
+        }
+        Op::GatherElements {
+            width,
+            inner,
+            count,
+        } => {
+            dst.par_iter_mut()
+                .with_min_len(4096)
+                .enumerate()
+                .for_each(|(i, v)| {
+                    if let Some(j) = index(ix[i], width) {
+                        *v = x[(i / inner / count * width + j) * inner + i % inner];
+                    }
+                });
+        }
+        Op::PackedGather {
+            width,
+            inner,
+            format,
+        } => {
+            for (row, &idx) in dst.chunks_exact_mut(inner).zip(ix) {
+                let Some(i) = index(idx, width) else { break };
+                if let TableFormat::Half { fp16 } = format {
+                    for (j, out) in row.iter_mut().enumerate() {
+                        *out = quant::half(x, inner, i, j, fp16);
+                    }
+                } else {
+                    let words = &x[i * (inner / 4)..];
+                    for (out, &bits) in row.as_chunks_mut::<4>().0.iter_mut().zip(words) {
+                        *out = bits.to_le_bytes().map(|v| {
+                            if matches!(format, TableFormat::Byte { signed: true }) {
+                                f32::from(v as i8)
+                            } else {
+                                f32::from(v)
+                            }
+                        });
+                    }
+                }
+            }
+        }
+        _ => unreachable!(),
+    }
+    anyhow::ensure!(valid.into_inner(), "gather index out of bounds");
+    Ok(())
+}
+
+/// CPU backend. Defaults to at most eight worker threads.
 pub struct Cpu {
     pub threads: usize,
 }

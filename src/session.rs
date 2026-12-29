@@ -6,7 +6,7 @@ use crate::{
     onnx::Model,
     value::{ElementType, Outlet, Tensor, TensorData, TensorRef},
 };
-use anyhow::ensure;
+use anyhow::{Context, ensure};
 use prost::Message;
 pub(crate) mod batch;
 mod branch;
@@ -16,8 +16,13 @@ mod inspect;
 mod padded;
 pub use inspect::{Dimension, ModelInfo, ModelMetadata, TensorInfo};
 pub use padded::PaddedSession;
-use std::{collections::HashMap, ops::Index, path::Path};
+use std::{collections::HashMap, fs::File, ops::Index, path::Path};
 
+fn open_model(path: &Path) -> Result<File> {
+    File::open(path).with_context(|| format!("opening {}", path.display()))
+}
+
+/// A compiled ONNX model. Reuse it across calls to [Self::infer] or [Self::run].
 pub struct Session {
     inputs: Inputs,
     outputs: Vec<Outlet>,
@@ -26,6 +31,8 @@ pub struct Session {
     execution_batch: usize,
     metadata: ModelMetadata,
 }
+
+/// Model loading options returned by [Session::builder].
 pub struct SessionBuilder {
     backend: Box<dyn Backend>,
     shape: Option<Vec<usize>>,
@@ -33,15 +40,17 @@ pub struct SessionBuilder {
     batch: Option<usize>,
 }
 impl SessionBuilder {
+    /// Choose an execution backend. The default is [Cpu].
     pub fn with_backend(mut self, backend: impl Backend + 'static) -> Self {
         self.backend = Box::new(backend);
         self
     }
+    /// Set the first input's dimensions, including the batch axis if present.
     pub fn with_input_shape(mut self, shape: impl Into<Vec<usize>>) -> Self {
         self.shape = Some(shape.into());
         self
     }
-    /// Set concrete shapes for dynamic inputs by their ONNX names.
+    /// Set concrete shapes by ONNX name. Named shapes override [Self::with_input_shape].
     pub fn with_input_shapes<K: Into<String>, V: Into<Vec<usize>>>(
         mut self,
         shapes: impl IntoIterator<Item = (K, V)>,
@@ -53,41 +62,45 @@ impl SessionBuilder {
         );
         self
     }
-    /// Specialize an independent-sample model to a concrete batch at load time.
+    /// Set the batch for independent samples. Supplied input shapes must start with this size.
     pub fn with_batch_size(mut self, batch: usize) -> Self {
         self.batch = Some(batch);
         self
     }
+    /// Load a trusted ONNX file. External weights resolve relative to the file.
     pub fn commit_from_file(self, path: impl AsRef<Path>) -> Result<Session> {
         let path = path.as_ref();
-        let mut file = std::fs::File::open(path)?;
+        let mut file = open_model(path)?;
         #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
-        let weights = Some(
+        let weights = Some(import::Weights::Directory(
             path.parent()
                 .filter(|p| !p.as_os_str().is_empty())
                 .unwrap_or(Path::new(".")),
-        );
+        ));
         #[cfg(all(target_family = "wasm", target_os = "unknown"))]
         let weights = None;
         self.commit(|| blocks::decode(&mut file), weights)
     }
+    /// Load a trusted ONNX model with embedded weights.
     pub fn commit_from_memory(self, bytes: &[u8]) -> Result<Session> {
         self.commit(|| Ok(Model::decode(bytes)?), None)
     }
-    /// Load the graph and its external files by ONNX location. The session
-    /// does not retain the source byte slices.
-    #[cfg(all(target_family = "wasm", target_os = "unknown"))]
+    /// Load external weights by relative ONNX path. Use forward slashes on all
+    /// platforms. The session does not retain the source byte slices.
     pub fn commit_from_memory_with_weights(
         self,
         bytes: &[u8],
         weights: &[(&str, &[u8])],
     ) -> Result<Session> {
-        self.commit(|| Ok(Model::decode(bytes)?), Some(weights))
+        self.commit(
+            || Ok(Model::decode(bytes)?),
+            Some(import::Weights::Memory(weights)),
+        )
     }
     fn commit(
         mut self,
         mut read: impl FnMut() -> Result<Model>,
-        weights: import::Weights<'_>,
+        weights: Option<import::Weights<'_>>,
     ) -> Result<Session> {
         let workspace = self.backend.image_workspace();
         if let Some(ready) = self.backend.prepare() {
@@ -99,7 +112,7 @@ impl SessionBuilder {
                 self.batch.is_none(),
                 "cannot split a data-dependent graph into independent samples"
             );
-            let metadata = ModelMetadata(std::mem::take(&mut model.properties));
+            let metadata = ModelMetadata::take(&mut model);
             let (outlets, outputs, exec) = crate::dynamic::compile(
                 model,
                 self.shape,
@@ -184,7 +197,7 @@ impl SessionBuilder {
     pub(crate) fn specialize<T>(
         &self,
         mut read: impl FnMut() -> Result<Model>,
-        weights: import::Weights<'_>,
+        weights: Option<import::Weights<'_>>,
         workspace: u64,
         build: impl Fn(import::Loaded, usize) -> Result<T>,
         switch: impl FnOnce(Branches<T>) -> Result<T>,
@@ -192,11 +205,11 @@ impl SessionBuilder {
         let mut metadata = ModelMetadata::default();
         let mut load = |batch, choice: &mut import::PathChoice| {
             let mut model = read()?;
-            metadata.0 = std::mem::take(&mut model.properties);
+            metadata = ModelMetadata::take(&mut model);
             let graph = import::load_from(
                 model,
                 self.shape.clone(),
-                batch,
+                self.batch.zip(batch),
                 weights,
                 &self.shapes,
                 choice,
@@ -281,16 +294,17 @@ impl SessionBuilder {
     }
 }
 impl Session {
-    /// Load a model on the CPU. Use [Self::builder] to choose a backend or set input shapes.
+    /// Load a trusted ONNX file on the CPU. See [Self::builder] for other backends.
     pub fn from_file(path: impl AsRef<Path>) -> Result<Self> {
         Self::builder().commit_from_file(path)
     }
 
-    /// Load a model with embedded weights on the CPU. For external weights, use [Self::from_file].
+    /// Load a trusted model with embedded weights on the CPU. See [Self::from_file] for external weights.
     pub fn from_memory(bytes: &[u8]) -> Result<Self> {
         Self::builder().commit_from_memory(bytes)
     }
 
+    /// Choose a backend or set concrete input shapes before loading a model.
     pub fn builder() -> SessionBuilder {
         SessionBuilder {
             backend: Box::new(Cpu::default()),
@@ -299,10 +313,11 @@ impl Session {
             batch: None,
         }
     }
-    /// Custom model properties, available without reopening the file.
+    /// Model and graph metadata, available without reopening the file.
     pub fn metadata(&self) -> Result<&ModelMetadata> {
         Ok(&self.metadata)
     }
+    /// Input names, types and concrete shapes in ONNX graph order.
     pub fn inputs(&self) -> &[Outlet] {
         &self.inputs.outlets
     }
@@ -310,9 +325,11 @@ impl Session {
     pub fn execution_batch_size(&self) -> usize {
         self.execution_batch
     }
+    /// Device selected by the backend.
     pub fn device_name(&self) -> &str {
         self.exec.device_name()
     }
+    /// Output declarations in graph order. Read [Tensor::shape] after a run for dynamic sizes.
     pub fn outputs(&self) -> &[Outlet] {
         &self.outputs
     }
@@ -525,7 +542,8 @@ impl<'a> SessionInputs<'a> for (Option<&'a str>, &Tensor) {
 fn check_shape(input: &Outlet, x: &TensorRef<'_>) -> Result<()> {
     ensure!(
         input.shape() == x.shape(),
-        "expected {:?}, got {:?}",
+        "input {} expected {:?}, got {:?}",
+        input.name(),
         input.shape(),
         x.shape()
     );
@@ -603,6 +621,8 @@ fn pack<'a>(
     Ok(())
 }
 
+/// Borrowed results in ONNX graph order. Indexing by a missing name or position
+/// panics. Use [Self::get] or `values().nth(i)` for optional results.
 pub struct SessionOutputs<'a>(pub(crate) &'a [Tensor], pub(crate) &'a [Outlet]);
 impl<'a> SessionOutputs<'a> {
     /// Borrow the outputs in ONNX graph order. Returns an error unless there are exactly `N`.
