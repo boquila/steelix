@@ -346,3 +346,64 @@ macro_rules! unrolled_norm {
 unrolled_norm!(rms_norm_unrolled);
 unrolled_norm!(rms_norm_residual, add residual);
 unrolled_norm!(layer_norm_unrolled, with bias);
+
+/// Normalize and rotate one 256-channel head per warp. Each lane holds
+/// the same four columns in both halves, so no intermediate write is needed.
+///
+/// # Safety
+/// Launch ceil(rows / 4) blocks of 128 threads. Positive rows, heads and
+/// positions, with heads dividing rows. Input and output have rows * 256
+/// floats, scale has 256, pos has rows / heads, and cos and sin each have
+/// positions * 128. Each array has at most 2^28 floats. Output is disjoint
+/// from all inputs.
+#[kernel]
+pub unsafe fn rms_rotary_embedding(
+    x: *const f32,
+    scale: *const f32,
+    pos: *const f32,
+    cos: *const f32,
+    sin: *const f32,
+    out: *mut f32,
+    rows: u32,
+    heads: u32,
+    positions: u32,
+    epsilon: f32,
+) {
+    use cuda_device::float::{fma_rn_f32, mul_rn_f32};
+    let row = row_index();
+    if row >= rows {
+        return;
+    }
+    let lane = warp::lane_id();
+    let first = row * 256 + lane;
+    let id = unsafe { *pos.add((row / heads) as usize) };
+    let table = (id.max(0.0) as u32).min(positions - 1) * 128 + lane;
+    let mut values = [0.0f32; 8];
+    let mut weights = [0.0f32; 8];
+    let mut sum = 0.0;
+    // Keep the lane order and rounding of rms_norm_unrolled, including
+    // the division by 256 before the addition of epsilon.
+    #[unroll]
+    for i in 0..8 {
+        let offset = i as u32 * 32;
+        values[i] = unsafe { *x.add((first + offset) as usize) };
+        weights[i] = unsafe { *scale.add((lane + offset) as usize) };
+        sum += values[i] * values[i];
+    }
+    let mean = mul_rn_f32(warp::reduce_sum_f32(sum), 1.0 / 256.0);
+    let inv = 1.0 / sqrt_rn_f32(mean + epsilon);
+    #[unroll]
+    for i in 0..4 {
+        let offset = i as u32 * 32;
+        let j = (table + offset) as usize;
+        let lo = (first + offset) as usize;
+        let (c, s) = unsafe { (*cos.add(j), *sin.add(j)) };
+        // Round at the former tensor boundary, then match rotary_embedding.
+        let a = mul_rn_f32(values[i] * inv, weights[i]);
+        let b = mul_rn_f32(values[i + 4] * inv, weights[i + 4]);
+        unsafe {
+            *out.add(lo) = fma_rn_f32(a, c, -mul_rn_f32(b, s));
+            *out.add(lo + 128) = fma_rn_f32(b, c, mul_rn_f32(a, s));
+        }
+    }
+}

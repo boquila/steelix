@@ -268,16 +268,46 @@ fn packed_groups_keep_distinct_widths_and_share_one_scan() -> Result<()> {
     Ok(())
 }
 
-#[test]
-fn packed_groups_reject_aliases_and_different_scan_requirements() {
-    let panel = |weight, dst, width| schedule::Launch {
+fn panel(weight: usize, dst: usize, width: u32) -> schedule::Launch {
+    schedule::Launch {
         entry: "matmul_panels",
         threads: 128,
         blocks: 24 * (width / 32),
         buffers: vec![0, weight, 0, dst],
         params: vec![384, 384, width, 0],
         layout: None,
+    }
+}
+
+#[test]
+fn five_projections_share_one_scan_across_a_triple_and_a_pair() {
+    let projections = vec![
+        panel(1, 2, 256),
+        panel(3, 4, 288),
+        panel(5, 6, 320),
+        panel(7, 8, 352),
+        panel(9, 10, 384),
+    ];
+    let scratch = 11;
+    let (ops, words) = matrix::split(projections, scratch, 80);
+    let [scan, triple, pair] = ops.as_slice() else {
+        panic!("expected one scan and two projection groups");
     };
+    assert_eq!(words, 384 / 4);
+    assert_eq!(scan.entry, "panel_changes");
+    assert_eq!(scan.buffers, [0, scratch]);
+    assert_eq!(triple.entry, "matmul_panels_group");
+    assert_eq!(triple.params, [384, 384, 256, 288, 320, 1]);
+    assert_eq!(triple.buffers, [0, scratch, 1, 3, 5, 2, 4, 6]);
+    assert_eq!(triple.blocks, 24 * (8 + 9 + 10));
+    assert_eq!(pair.entry, "matmul_panels_group");
+    assert_eq!(pair.params, [384, 384, 352, 384, 0, 1]);
+    assert_eq!(pair.buffers, [0, scratch, 7, 9, 7, 8, 10, 8]);
+    assert_eq!(pair.blocks, 24 * (11 + 12));
+}
+
+#[test]
+fn packed_groups_reject_aliases_and_different_scan_requirements() {
     for (weight, dst, width) in [(2, 4, 320), (3, 2, 320), (3, 1, 320), (3, 4, 224)] {
         let (ops, _) = matrix::split(vec![panel(1, 2, 256), panel(weight, dst, width)], 5, 80);
         assert_eq!(

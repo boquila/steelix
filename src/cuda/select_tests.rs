@@ -19,8 +19,9 @@ fn values(size: usize, seed: usize) -> Vec<f32> {
 
 // The residual and the first projection share a source. Each sample
 // selects the final row twice, with a different token in between.
-fn graph() -> Plan {
-    let len = ROWS * C;
+fn graph(batch: usize, tokens: usize) -> Plan {
+    let rows = batch * tokens;
+    let len = rows * C;
     let constant = |size, seed| Slot {
         size,
         initial: Some(values(size, seed)),
@@ -55,13 +56,13 @@ fn graph() -> Plan {
         dst
     };
     let product = || Op::MatMul {
-        m: ROWS,
+        m: rows,
         k: C,
         n: C,
     };
     let binary = |kind, stride| Op::Binary {
         kind,
-        shape: vec![ROWS, C],
+        shape: vec![rows, C],
         a: vec![C, 1],
         b: vec![stride, 1],
     };
@@ -82,40 +83,45 @@ fn graph() -> Plan {
     );
     let selected = emit(
         Op::Gather {
-            width: TOKENS,
+            width: tokens,
             inner: C,
             indices: 3,
         },
         &[norm, INDEX],
-        KEEP * C,
+        batch * 3 * C,
     );
     Plan {
         slots,
         steps,
         input: 0,
-        input_shape: vec![2, TOKENS, C],
+        input_shape: vec![batch, tokens, C],
         outputs: vec![selected],
-        output_shapes: vec![vec![2, 3, C]],
+        output_shapes: vec![vec![batch, 3, C]],
     }
+}
+
+fn projection_rows(p: &Plan) -> Vec<usize> {
+    p.steps
+        .iter()
+        .filter_map(|s| match s.op {
+            Op::MatMul { m, .. } => Some(m),
+            _ => None,
+        })
+        .collect()
 }
 
 #[test]
 fn short_grids_keep_full_projections() {
-    let mut p = graph();
-    p.steps.truncate(1);
-    let Op::MatMul { m, .. } = &mut p.steps[0].op else {
-        unreachable!()
-    };
-    *m = 255;
-    p.steps[0].len = 255 * C;
-    p.slots[0].size = 255 * C;
-    p.slots[p.steps[0].dst].size = 255 * C;
-    assert!(!matrix::tiled_projections(&p));
+    for (tokens, expected) in [(255, 255), (256, 3)] {
+        let mut p = graph(1, tokens);
+        layout::fuse(&mut p);
+        assert_eq!(projection_rows(&p), [expected; 2], "{tokens} tokens");
+    }
 }
 
 #[test]
 fn shared_rows_are_selected_once_before_tiled_projections() -> Result<()> {
-    let mut p = graph();
+    let mut p = graph(2, TOKENS);
     let layouts = layout::fuse(&mut p);
     let (_, single) = fuse::single_use(&p);
     let mut p = storage::prepare(ImportedPlan(p))?;
@@ -146,27 +152,19 @@ fn shared_rows_are_selected_once_before_tiled_projections() -> Result<()> {
 fn retain_rows_for_visible_results_variable_indices_or_packed_weights() {
     let unchanged = |mut p: Plan| {
         layout::fuse(&mut p);
-        let rows: Vec<_> = p
-            .steps
-            .iter()
-            .filter_map(|s| match s.op {
-                Op::MatMul { m, .. } => Some(m),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(rows, [ROWS, ROWS]);
+        assert_eq!(projection_rows(&p), [ROWS; 2]);
         assert!(matches!(p.steps.last().unwrap().op, Op::Gather { .. }));
     };
-    let mut p = graph();
+    let mut p = graph(2, TOKENS);
     p.outputs.push(p.steps.last().unwrap().src[0]);
     p.output_shapes.push(vec![2, TOKENS, C]);
     unchanged(p);
     for invalid in [1.5, TOKENS as f32, -(TOKENS as f32) - 1.] {
-        let mut p = graph();
+        let mut p = graph(2, TOKENS);
         p.slots[INDEX].initial.as_mut().unwrap()[2] = invalid;
         unchanged(p);
     }
-    let mut p = graph();
+    let mut p = graph(2, TOKENS);
     p.slots[INDEX].initial = None;
     p.steps.insert(
         0,
@@ -185,7 +183,7 @@ fn retain_rows_for_visible_results_variable_indices_or_packed_weights() {
         },
     );
     unchanged(p);
-    let mut p = graph();
+    let mut p = graph(2, TOKENS);
     for weight in &mut p.slots[1..=2] {
         weight.initial.as_mut().unwrap().fill(0.125);
     }
@@ -195,7 +193,7 @@ fn retain_rows_for_visible_results_variable_indices_or_packed_weights() {
 #[test]
 #[ignore = "requires an NVIDIA CUDA device"]
 fn selected_rows_replay_bitwise_against_full_cuda_projections() -> Result<()> {
-    let p = graph();
+    let p = graph(2, TOKENS);
     let mut full = Cuda.compile(&p)?;
     let mut selected = Cuda.compile_imported(ImportedPlan(p))?;
     let output = || Tensor::from_array(([2, 3, C], vec![f32::NAN; KEEP * C]));

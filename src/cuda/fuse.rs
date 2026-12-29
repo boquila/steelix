@@ -52,7 +52,18 @@ pub(super) fn fuse(last: &[bool], ops: Vec<Launch>) -> Vec<Launch> {
     let mut iter = ops.into_iter();
     while let Some(op) = iter.next() {
         let i = last.len() - iter.len() - 1;
-        if let Some((fused, count)) = chain(&op, iter.as_slice(), &last[i..]) {
+        // Some graphs normalize two heads before rotating either of them.
+        // Each private normalized result is consumed by its own rotation.
+        if let [other, first, second, ..] = iter.as_slice()
+            && last[i]
+            && last[i + 1]
+            && let Some(a) = normalized_rotation(&op, first)
+            && let Some(b) = normalized_rotation(other, second)
+            && !other.buffers.contains(a.buffers.last().unwrap())
+        {
+            result.extend([a, b]);
+            let _ = iter.nth(2);
+        } else if let Some((fused, count)) = chain(&op, iter.as_slice(), &last[i..]) {
             result.push(fused);
             let _ = iter.nth(count - 1);
         } else {
@@ -60,6 +71,37 @@ pub(super) fn fuse(last: &[bool], ops: Vec<Launch>) -> Vec<Launch> {
         }
     }
     result
+}
+
+// A 256-channel row fits in eight registers per lane, including the
+// elements paired by rotation. Preserve the FP32 rounding between steps.
+fn normalized_rotation(norm: &Launch, rotation: &Launch) -> Option<Launch> {
+    if norm.entry != "rms_norm_unrolled" || rotation.entry != "rotary_embedding" {
+        return None;
+    }
+    let &[rows, 256, epsilon] = norm.params.as_slice() else {
+        return None;
+    };
+    let &[pairs, heads, 256, positions] = rotation.params.as_slice() else {
+        return None;
+    };
+    let &[x, scale, tmp] = norm.buffers.as_slice() else {
+        return None;
+    };
+    let &[src, pos, cos, sin, dst] = rotation.buffers.as_slice() else {
+        return None;
+    };
+    if src != tmp || pairs != rows * 128 || [x, scale, pos, cos, sin].contains(&dst) {
+        return None;
+    }
+    Some(Launch {
+        entry: "rms_rotary_embedding",
+        blocks: norm.blocks,
+        threads: norm.threads,
+        buffers: vec![x, scale, pos, cos, sin, dst],
+        params: vec![rows, heads, positions, epsilon],
+        layout: None,
+    })
 }
 
 fn chain(a: &Launch, rest: &[Launch], last: &[bool]) -> Option<(Launch, usize)> {
@@ -71,6 +113,9 @@ fn chain(a: &Launch, rest: &[Launch], last: &[bool]) -> Option<(Launch, usize)> 
         return gated_projection(a, b, rest.get(1)?).map(|op| (op, 2));
     }
     if a.entry == "rms_norm_unrolled" {
+        if let Some(fused) = normalized_rotation(a, b) {
+            return Some((fused, 1));
+        }
         let &[x, scale, tmp] = a.buffers.as_slice() else {
             return None;
         };
