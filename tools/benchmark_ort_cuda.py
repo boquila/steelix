@@ -39,8 +39,9 @@ def digest(value):
 def identity(binary, base):
     if not binary.name.startswith("ort-"):
         raise ValueError("Use the ort-bench runner so profiling and build checks are enabled")
-    if "NVIDIA_TF32_OVERRIDE" in os.environ:
-        raise ValueError("Unset NVIDIA_TF32_OVERRIDE to measure the provider defaults")
+    for key in ("NVIDIA_TF32_OVERRIDE", "CUDA_LAUNCH_BLOCKING"):
+        if key in os.environ:
+            raise ValueError(f"Unset {key} to measure the provider defaults")
     host = study.host_identity(binary.parent)
     host.pop("wgpu_backend", None)  # Only the existing WebGPU runs use this setting.
     libs = host.pop("libraries")
@@ -87,6 +88,12 @@ def validate_outputs(model, check):
             elif (type(value) not in (int, float) or not isfinite(value)
                   or (not -1 <= value <= 1 if key == "min_cosine" else value < 0)):
                 raise ValueError(f"Invalid CUDA output metric {key} for {name}")
+        if "unmatched_anchors" in out:
+            affected = out["outside_rows"]
+            parts = out["rows_outside_above_0.001"], out["threshold_crossings"], out["changed_decisions"]
+            if (not affected <= out["outside_tolerance"] <= affected * shape[1] or parts[0] > affected
+                    or not max(parts) <= out["unmatched_anchors"] <= min(out["rows_above_0.001"], sum(parts))):
+                raise ValueError(f"Inconsistent CUDA detector counts for {name}")
         if out["mean_abs"] > out["max_abs"] or out.get("vectors") != ref.get("vectors"):
             raise ValueError(f"Inconsistent CUDA output metrics for {name}")
     if check["outputs_valid"] is not gate.valid_outputs(name, batch, outputs):
@@ -145,6 +152,7 @@ def validate(models, *, partial=False):
                     raise ValueError(f"Invalid CUDA trace for {name} batch {batch}")
                 validate_outputs(model, check)
             for row in trials:
+                benchmark_load.validate_activity(row["activity"])
                 if (row["mode"] != "timing" or row["memory"] is not None
                         or row["allocation_counters"] is not None or "profile" in row
                         or type(row["trial"]) is not int or not valid_timing(row, suite.RUNS)):

@@ -16,18 +16,43 @@ except (ImportError, OSError):
 
 
 INTERVAL = 0.35
-LIMITS = {"cpu_pct": 20, "gpu_pct": 5}
+LIMITS = {"cpu_pct": 20, "gpu_pct": 5, "gpu_power_pct": 20}
 
 
 class Utilization(ctypes.Structure):
     _fields_ = [("gpu", ctypes.c_uint), ("memory", ctypes.c_uint)]
 
 
+def _gpu_readers(lib, handle):
+    readers = {}
+    utilization = getattr(lib, "nvmlDeviceGetUtilizationRates", None)
+    if utilization:
+        def gpu_pct():
+            util = Utilization()
+            if utilization(handle, ctypes.byref(util)) == 0 and util.gpu <= 100:
+                return util.gpu
+
+        readers["gpu_pct"] = gpu_pct
+
+    # Board power is an independent signal when WDDM reports flat utilization.
+    power = getattr(lib, "nvmlDeviceGetPowerUsage", None)
+    default = getattr(lib, "nvmlDeviceGetPowerManagementDefaultLimit", None)
+    limit = ctypes.c_uint()
+    if power and default and default(handle, ctypes.byref(limit)) == 0 and 0 < limit.value < 0xFFFFFFFF:
+        def gpu_power_pct():
+            usage = ctypes.c_uint()
+            if power(handle, ctypes.byref(usage)) == 0 and usage.value < 0xFFFFFFFF:
+                return 100 * usage.value / limit.value
+
+        readers["gpu_power_pct"] = gpu_power_pct
+    return readers
+
+
 @contextmanager
 def _nvml(index):
     """Keep the driver loaded only while sampling. A missing counter stays unknown."""
     lib = None
-    reader = None
+    readers = None
     try:
         if index is not None:
             try:
@@ -42,27 +67,25 @@ def _nvml(index):
                     lib = driver
                     handle = ctypes.c_void_p()
                     if lib.nvmlDeviceGetHandleByIndex_v2(index, ctypes.byref(handle)) == 0:
-                        query = lib.nvmlDeviceGetUtilizationRates
-
-                        def reader():
-                            util = Utilization()
-                            if query(handle, ctypes.byref(util)) == 0 and util.gpu <= 100:
-                                return util.gpu
+                        readers = _gpu_readers(lib, handle)
             except (AttributeError, KeyError, OSError):
                 pass
-        yield reader
+        yield readers
     finally:
         if lib is not None:
             lib.nvmlShutdown()
 
 
 def _sample(gpu):
-    values = {}
-    for key, read in (("cpu_pct", psutil and psutil.cpu_percent), ("gpu_pct", gpu)):
+    readers = dict(gpu or {})
+    if psutil:
+        readers["cpu_pct"] = psutil.cpu_percent
+    values = dict.fromkeys(LIMITS)
+    for key, read in readers.items():
         try:
-            values[key] = read() if read else None
+            values[key] = read()
         except OSError:
-            values[key] = None
+            pass
     return values
 
 
@@ -112,44 +135,108 @@ def _measure(fn, read):
 
 
 def _after(read, during):
-    # Peaks during inference are expected. Only flag activity that continues
-    # after the runner exits, allowing a full second for NVML's trailing window.
+    # Allow a full second for NVML's trailing window before flagging a
+    # sustained GPU load. A CPU peak during a GPU run is assessed separately.
     overlap = set().union(*map(_busy, during))
     samples = []
     while True:
         time.sleep(INTERVAL)
         samples.append(read())
         overlap &= _busy(samples[-1])
-        if not overlap or len(samples) >= (4 if "gpu_pct" in overlap else 2):
+        if not overlap or len(samples) >= (4 if overlap & {"gpu_pct", "gpu_power_pct"} else 2):
             return samples, sorted(overlap)
 
 
-def run(fn, *, gpu=True, device=0, timeout=60, retries=1):
+def _cpu_peak_limit(threads):
+    # Leave 35 percentage points beyond the runner's share of logical CPUs
+    # for the driver, input preparation and ordinary desktop activity.
+    logical = os.cpu_count() or threads
+    return min(100, max(60, 100 * threads / logical + 35))
+
+
+def run(fn, *, gpu=True, device=0, timeout=60, retries=1, threads=8):
     """Return (last result, JSON-safe activity). Only repeat on possible overlap.
 
     The callback must tolerate repetition. Timeout bounds each wait for idle,
-    not execution. Unavailable counters never count as evidence of contention.
+    not execution. Set threads to the runner's CPU thread budget. Unavailable
+    counters and a flat GPU reading never count as evidence of contention.
     """
-    if not math.isfinite(timeout) or timeout < 0 or retries < 0 or device < 0:
-        raise ValueError("Expected a finite timeout and nonnegative retries and device")
+    if not math.isfinite(timeout) or timeout < 0 or retries < 0 or device < 0 or threads < 1:
+        raise ValueError("Expected nonnegative timeout, retries and device, and a positive thread count")
     attempts = []
+    peak_limit = _cpu_peak_limit(threads) if gpu else None
     requested = {"cpu_pct", "gpu_pct"} if gpu else {"cpu_pct"}
     with _nvml(device if gpu else None) as counter:
         def read():
             return _sample(counter)
 
         initial = read()  # Prime the first CPU interval.
-        if all(initial[k] is None for k in requested):
+        if all(value is None for value in initial.values()):
             return fn(), dict(status="unmonitored", attempts=[])
-        for _ in range(retries + 1):
+        for attempt in range(retries + 1):
             before, wait = _quiet(read, timeout)
             result, during = _measure(fn, read)
             after, overlap = _after(read, during)
-            attempts.append(dict(before=_summary(before), during=_summary(during), after=_summary(after),
-                                 wait_s=wait, overlap=overlap))
+            measured = _summary(during)
+            if gpu and measured["cpu_pct"] and measured["cpu_pct"]["max"] > peak_limit:
+                overlap.append("cpu_peak")
+            record = dict(before=_summary(before), during=measured, after=_summary(after),
+                          wait_s=wait, overlap=overlap, cpu_peak_limit_pct=peak_limit)
+            attempts.append(record)
             if not overlap:
                 break
+            action = "Waiting to retry." if attempt < retries else "No retries left."
+            print(f"Possible benchmark overlap ({', '.join(overlap)}) on attempt {attempt + 1}. "
+                  f"During {measured}, after {record['after']}. {action}", file=sys.stderr, flush=True)
     status = "possible_conflict" if overlap else "quiet"
-    if not overlap and any(s[k] is None for s in before + during + after for k in requested):
+    missing = any(s[k] is None for s in before + during + after for k in requested)
+    # WDDM can report 0% even across a complete CUDA workload.
+    flat_gpu = gpu and len(during) > 1 and all(s["gpu_pct"] == 0 for s in during)
+    if not overlap and (missing or flat_gpu):
         status = "unmonitored"
     return result, dict(status=status, attempts=attempts)
+
+
+def validate_activity(activity, *, gpu=True):
+    """Reject malformed or disputed timings, allowing older records without power."""
+    def number(value):
+        return type(value) in (int, float) and 0 <= value < math.inf
+
+    if not isinstance(activity, dict) or activity.get("status") not in ("quiet", "unmonitored"):
+        raise ValueError("Invalid benchmark activity or possible workload conflict")
+    attempts = activity.get("attempts")
+    quiet = activity["status"] == "quiet"
+    if not isinstance(attempts, list) or (quiet and not attempts):
+        raise ValueError("Missing benchmark activity attempts")
+    required = ("cpu_pct", "gpu_pct") if gpu else ("cpu_pct",)
+    for i, attempt in enumerate(attempts):
+        last = i == len(attempts) - 1
+        if not isinstance(attempt, dict) or not number(attempt.get("wait_s")):
+            raise ValueError("Invalid benchmark activity wait")
+        overlap = attempt.get("overlap")
+        if (not isinstance(overlap, list) or bool(overlap) == last
+                or any(k not in (*LIMITS, "cpu_peak") for k in overlap)):
+            raise ValueError("Invalid retry history or unresolved benchmark overlap")
+        for phase, minimum in (("before", 3), ("during", 1), ("after", 1)):
+            row = attempt.get(phase)
+            if not isinstance(row, dict) or type(row.get("samples")) is not int or row["samples"] < minimum:
+                raise ValueError(f"Invalid {phase} benchmark sample count")
+            for key in LIMITS:
+                counter = row.get(key)
+                if counter is None and not (last and quiet and key in required):
+                    continue
+                if not isinstance(counter, dict) or not all(number(counter.get(k)) for k in ("mean", "max")):
+                    raise ValueError(f"Missing or invalid {phase} {key} reading")
+                peak = counter["max"]
+                # Mean is rounded to two decimals. Board power may exceed the default limit.
+                if counter["mean"] > max(peak, round(peak, 2)) or (key != "gpu_power_pct" and peak > 100):
+                    raise ValueError(f"Invalid {phase} {key} range")
+        during = attempt["during"]
+        limit = attempt.get("cpu_peak_limit_pct")
+        if limit is not None:
+            if not number(limit) or not 60 <= limit <= 100:
+                raise ValueError("Invalid CPU peak limit")
+            if last and gpu and during.get("cpu_pct") and during["cpu_pct"]["max"] > limit:
+                raise ValueError("CPU peak exceeded the benchmark activity limit")
+        if last and quiet and gpu and during["samples"] > 1 and during["gpu_pct"]["max"] == 0:
+            raise ValueError("Repeated zero GPU readings cannot verify quiet activity")

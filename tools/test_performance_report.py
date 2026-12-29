@@ -36,6 +36,8 @@ def overview_rates(model, backend, batch):
     series.append(("ort", backend, model))
     if backend == "wgpu" and "windows_webgpu" in model:
         series.append(("ort", backend, model["windows_webgpu"]))
+    if backend == "wgpu" and "ort_cuda" in model:
+        series.append(("ort", "cuda", model["ort_cuda"]))
     for runtime, path, source in series:
         values = [
             batch * len(t["latency_ns"]) * 1e9 / t["elapsed_ns"]
@@ -69,7 +71,9 @@ class ReportTests(unittest.TestCase):
         cls.raw = json.loads((DOCS / f"{STEM}.json").read_bytes())
         cls.trials = [
             t for model in cls.raw["models"]
-            for group in (model, model.get("windows_webgpu", {}), model.get("cuda", {}))
+            for group in (
+                model, model.get("windows_webgpu", {}), model.get("cuda", {}), model.get("ort_cuda", {}),
+            )
             for t in group.get("trials", [])
         ]
 
@@ -654,7 +658,8 @@ class ReportTests(unittest.TestCase):
             if record["backend"] == "cpu":
                 self.assertEqual(label, "CPU")
             elif record["backend"] == "cuda":
-                self.assertEqual((record["runtime"], label), ("steelix", "CUDA"))
+                self.assertIn(record["runtime"], ("steelix", "ort"))
+                self.assertEqual(label, "CUDA")
             elif record["runtime"] == "ort":
                 self.assertEqual(label, "WebGPU")
             else:
@@ -1110,6 +1115,78 @@ class ReportTests(unittest.TestCase):
         self.assertEqual(best_ort_rate(graphics), 100)
         graphics["ort"] = {"samples_per_second": 150}
         self.assertEqual(best_ort_rate(graphics), 150)
+        graphics["ort_cuda"] = {"samples_per_second": 175}
+        self.assertEqual(best_ort_rate(graphics), 150)
+        self.assertEqual(best_ort_rate(graphics, ort_cuda=True), 175)
+        graphics["ort_cuda"] = {"samples_per_second": 90}
+        self.assertEqual(best_ort_rate(graphics, ort_cuda=True), 150)
+        graphics["ort_cuda"] = {"status": "missing"}
+        self.assertEqual(best_ort_rate(graphics, ort_cuda=True), 150)
+
+    def test_ort_cuda_overview_uses_one_timing_binary_across_all_models(self):
+        from benchmark_ort_cuda import digest
+        from performance_gate import valid_outputs
+
+        models = self.raw["models"]
+        if not any("ort_cuda" in model for model in models):
+            return
+        binaries = set()
+        for model in models:
+            with self.subTest(model=model["model"]):
+                series = model["ort_cuda"]
+                binaries.add(series["binary_sha256"])
+                self.assertEqual(series["device"], model["host"]["ort_gpu"])
+                self.assertCountEqual([c["batch"] for c in series["checks"]], [1, 4, 8])
+                for check in series["checks"]:
+                    batch = check["batch"]
+                    self.assertGreater(check["provider_nodes"]["CUDAExecutionProvider"], 0)
+                    self.assertEqual(check["source_sha256"], digest(model["inputs"][str(batch)]))
+                    self.assertTrue(check["outputs"])
+                    self.assertIs(check["outputs_valid"], valid_outputs(model["model"], batch, check["outputs"]))
+                self.assertCountEqual(
+                    [(t["batch"], t["trial"]) for t in series["trials"]],
+                    [(b, i) for b in (1, 4, 8) for i in (1, 2, 3)],
+                )
+                for t in series["trials"]:
+                    self.assertEqual((t["runtime"], t["backend"], t["mode"]), ("ort", "cuda", "timing"))
+                    self.assertEqual(t["model"], model["model"])
+                    self.assertEqual(len(t["latency_ns"]), model["methodology"]["runs"])
+        self.assertEqual(len(binaries), 1)
+        self.assertRegex(binaries.pop(), r"^[0-9a-f]{64}$")
+
+    def test_ort_cuda_lead_shows_both_steelix_losses_in_the_overview(self):
+        from latency_plot import paired
+        from matplotlib.figure import Figure
+
+        def rate(backend, value):
+            return dict(backend=backend, samples_per_second=value, range=(value - 1, value + 1))
+
+        host = dict(cpu="CPU", steelix_gpu="GPU (Vulkan)", ort_webgpu="Vulkan")
+        model = dict(model=next(iter(MODELS)), host=host)
+        groups = [
+            ("CPU", 1, dict(steelix=rate("CPU", 100), ort=rate("CPU", 50))),
+            ("GPU", 1, dict(
+                steelix=rate("WGPU (Vulkan)", 120), cuda=rate("CUDA", 150),
+                ort=rate("WebGPU", 90), windows=rate("WebGPU", 100), ort_cuda=dict(rate("CUDA", 200), outputs_valid=False),
+            )),
+        ]
+        with patch.object(Figure, "savefig", autospec=True) as save:
+            paired([(model, groups)], MODELS, None, throughput=True)
+        cpu, gpu = save.call_args.args[0].axes
+        self.assertEqual([p.get_width() for p in gpu.patches], [120, 150, 90, 100, 200])
+        self.assertEqual([p.get_facecolor() for p in gpu.patches],
+                         [p.get_facecolor() for p in gpu.get_legend().get_patches()])
+        for left, right in zip(gpu.patches, gpu.patches[1:]):
+            self.assertLess(left.get_y() + left.get_height(), right.get_y())
+        self.assertEqual([t.get_text() for t in gpu.texts if "%" in t.get_text()], ["-40.0%", "-25.0%"])
+        self.assertEqual([t.get_text() for t in cpu.texts if "%" in t.get_text()], ["+100.0%"])
+        self.assertEqual([t.get_text() for t in gpu.texts if t.get_text().endswith("*")], ["200.0*"])
+        self.assertTrue(any("Gains include their timings." in t.get_text() for t in gpu.figure.texts))
+        groups[1][2]["ort_cuda"]["outputs_valid"] = True
+        with patch.object(Figure, "savefig", autospec=True) as save:
+            paired([(model, groups)], MODELS, None, throughput=True)
+        fig = save.call_args.args[0]
+        self.assertFalse(any("*" in t.get_text() for t in [*fig.texts, *fig.axes[1].texts]))
 
     def test_overview_bars_match_trials(self):
         from matplotlib.figure import Figure
@@ -1133,6 +1210,8 @@ class ReportTests(unittest.TestCase):
             ]
             if not startup and "cuda" in results[0][0]:
                 labels.insert(3, "Steelix CUDA")
+            if not startup and "ort_cuda" in results[0][0]:
+                labels.append("ONNX Runtime CUDA")
             self.assertEqual([p.get_label() for p in entries], labels)
             self.assertEqual(len({p.get_facecolor() for p in entries}), len(labels))
             fields = (

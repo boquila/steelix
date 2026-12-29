@@ -124,6 +124,21 @@ ONNX Runtime WebGPU uses default operator placement. Profiling is untimed. Other
 
 Add `--windows-control` to publish. The same ONNX Runtime executable also runs packaged Dawn on [Direct3D 12](https://github.com/microsoft/onnxruntime/blob/402979ac1bef89dcd55add41eaa7277c407599eb/onnxruntime/core/providers/webgpu/webgpu_context.h#L177-L189). Steelix WGPU and the two ONNX Runtime WebGPU paths rotate across trials. With `--cuda`, Steelix CUDA runs on the same GPU in a position that varies by trial and batch. Gains use the faster ONNX Runtime median throughput per model and batch. The audit scores each API (`windows_webgpu`, `webgpu_api` in JSON).
 
+### ONNX Runtime CUDA
+
+The README uses the default CUDA provider. The benchmark calls the native ONNX Runtime API with host inputs and outputs, eight CPU threads, no provider options, and normal CPU fallback. [TF32 is allowed by default](https://onnxruntime.ai/docs/execution-providers/CUDA-ExecutionProvider.html#use_tf32). Separate profiles check where the operators ran. Asterisks mark differences from the CPU reference. Those timings still count when selecting the fastest ONNX Runtime GPU backend.
+
+To add this series to an existing six-backend study, use the same host, graphs, driver and inputs. The **ONNX Runtime** runner needs its matching [CUDA and cuDNN libraries](https://onnxruntime.ai/docs/execution-providers/CUDA-ExecutionProvider.html#requirements) on the library search path. The Windows study used the CUDA 13 build with cuDNN 9. Steelix CUDA only needs the NVIDIA driver.
+
+```sh
+python -m pip install psutil
+cargo build --release --locked --manifest-path tools/benchmark/Cargo.toml --target-dir target/benchmark --no-default-features --features ort-cuda --bin ort-bench
+python tools/benchmark_ort_cuda.py --base .steelix-local/data/benchmark/measurements.json
+python tools/benchmark_performance.py --render .steelix-local/data/benchmark/with-ort-cuda.json
+```
+
+By default the base is the checked-in study. Pass model names and `--batches 1 4 8` to fill selected gaps. The runner reuses matching batches. Use `--output` to keep different runner builds separate. Render only after all five models are complete. The CUDA supplement changes the throughput overview only. The original paired comparisons and gates retain their own baselines.
+
 ### Redraw without inference
 
 | Study | Command |

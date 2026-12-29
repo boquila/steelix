@@ -1,14 +1,18 @@
 # Switching from ONNX Runtime to Steelix
 
-**Steelix had higher median throughput than ONNX Runtime in 15/15 CPU cases, 15/15 WGPU cases and 15/15 CUDA cases.** ONNX Runtime gained more from batching in 17/30 CPU and WGPU comparisons. GPU speed uses the faster WebGPU median. Batching scores both APIs.
+**Steelix had higher median throughput than ONNX Runtime in 15/15 CPU cases, 15/15 WGPU cases and 15/15 CUDA cases.** ONNX Runtime gained more from batching in 17/30 CPU and WGPU comparisons. CUDA was ONNX Runtime’s fastest GPU option in 11/15 cases. GPU gains use the highest ONNX Runtime median across CUDA and both WebGPU paths.
 
 - CPU · 8 threads each.
-- GPU · Steelix WGPU/Vulkan and CUDA vs ONNX Runtime WebGPU on Vulkan and Direct3D 12. WebGPU used CPU for parts of DINOv3 ViT-S/16 and EmbeddingGemma 300M. Steelix looked up EmbeddingGemma tokens on CPU before upload.
+- GPU · Steelix WGPU/Vulkan and CUDA vs ONNX Runtime CUDA and WebGPU on Vulkan and Direct3D 12. WebGPU used CPU for parts of DINOv3 ViT-S/16 and EmbeddingGemma 300M. Steelix looked up EmbeddingGemma tokens on CPU before upload.
 - CPU and WGPU comparisons · All image, audio and sentence values passed. Some EmbeddingGemma token values exceeded tolerance in both runtimes. Every token vector passed the error and similarity checks. [Passages](../tools/passages.json) averaged 55% padding. Longer text may scale differently.
+
+**ONNX Runtime CUDA** used [default settings](https://onnxruntime.ai/docs/execution-providers/CUDA-ExecutionProvider.html#use_tf32), which allow faster, lower-precision TF32 arithmetic. 15/15 cases exceeded the CPU reference limits. All Steelix CUDA cases passed. [See the output differences](#output-differences).
 
 ![Inputs per second and gain](assets/performance-overview.png)
 
 [BoquilaHub](hub.md) · [Ultralytics](ultralytics.md) · [Other models](other.md) · [Linux and Apple CPU](cpu-simd.md) · [Reproduce](#reproduce)
+
+**Throughput only.** ONNX Runtime CUDA ran separately on 2026-12-29 ([1d40f19](https://github.com/boquila/steelix/commit/1d40f19448c635efe9d9ca758d01b146c646d451)) on the same GPU, driver, graphs and inputs. The six other series are unchanged. ONNX Runtime ships separate CUDA and WebGPU builds. Both use the same release and source revision. Timings include transfers to and from host memory. Separate profiles verified GPU execution. ONNX Runtime CUDA ran some operations on CPU for DINOv3 ViT-S/16, Perch v2, EmbeddingGemma 300M. GPU utilization stayed at zero during confirmed CUDA work. CPU load was sampled throughout and GPU power was available for some trials. Other software may affect timings. [Reproduce](../tools/ultralytics/README.md#onnx-runtime-cuda)
 
 The following charts cover CPU and WGPU comparisons. See [CUDA results](cuda.md) for CUDA timings, memory and output checks.
 
@@ -41,6 +45,14 @@ Steelix WGPU (Vulkan HAL) on Perch v2 at batch 4 made 49 heap requests in 100 ca
 
 </details>
 
+### Output differences
+
+Default ONNX Runtime CUDA vs ONNX Runtime CPU. Each batch counts separately, so some inputs appear more than once.
+
+- For **YOLO26n-seg**, 3 candidates crossed the 0.001 score cutoff and 2 changed top class. These counts can overlap. At least one raw value fell outside tolerance for all 1,631 candidates that reached the cutoff on either backend.
+- **Top labels** matched for all 13 SpeciesNet predictions and all 13 Perch predictions.
+- Across DINOv3 images, Perch audio and EmbeddingGemma sentences, the lowest **cosine similarity** was 0.9999970. A value of 1 means the vectors point the same way. Counting padding, all 1,664 EmbeddingGemma token vectors exceeded the error limit.
+
 <details>
 <summary>Accuracy · 60/75 runs within per-value tolerance</summary>
 
@@ -63,7 +75,7 @@ Steelix WGPU (Vulkan HAL) on Perch v2 at batch 4 made 49 heap requests in 100 ca
 | EmbeddingGemma | 128 tokens. Steelix reuses repeated rows. |
 | Reference | ONNX Runtime 1.27.0 CPU per image or clip. Shared padding counts require batched text checks. |
 | Checks | Absolute error ≤ `0.0001 × (1 + abs(reference))`. Tokens including padding · same limit on root mean square error across 768 values, cosine similarity ≥ 0.9999999. |
-| Timing | Median of 3 processes, rotating order. 10 warm-ups, 100 calls. Nearest-rank percentiles. Other apps active. |
+| Timing | Median of 3 processes, rotating the original paths and timing ONNX Runtime CUDA separately. 10 warm-ups, 100 calls. Nearest-rank percentiles. Other apps active. |
 | Scope | Preloaded inputs to host outputs. Startup includes reads and device setup. Checks may warm the shader cache. |
 | Memory | Startup plus 40 calls. Windows totals local video memory for the process across adapters. The sampler waits 5 ms between queries and may miss short peaks. |
 | Allocations | Separate Rust and [ASan](https://learn.microsoft.com/en-us/cpp/sanitizers/asan-runtime) builds, all threads. ASan resize = free + request. Controls · Rust, C, process and private heaps. |
