@@ -40,6 +40,19 @@ For one model, add `--models yolo26n-seg --batches 1` to preparation, verificati
 | `verify_app.py` | `--output .steelix-local/data/ultralytics/yolo26n-seg-app.jsonl` |
 | `benchmark.py` | `--output .steelix-local/data/ultralytics/yolo26n-seg-results` |
 
+## Check one image on CUDA
+
+Compare Steelix CUDA and Steelix WGPU (Vulkan) on the same NVIDIA GPU with two fresh ONNX Runtime CPU runs, one with optimizations disabled. This checks output accuracy at batch 1. The JSON preserves raw differences and the hashes of the graph, inputs and executables.
+
+On a fresh checkout, use the [export dependencies](#reproduce-the-exports) and [CUDA prerequisites](../../docs/runtime.md#cuda). From the repository root, prepare only the models you need.
+
+```sh
+python tools/ultralytics/prepare.py --models yolo26n-seg --batches 1
+python tools/ultralytics/check_cuda.py --build --allow-new-exports --models yolo26n-seg --output .steelix-local/data/ultralytics/cuda-check.json
+```
+
+Omit `--build` to reuse the release runners. By default, the graph and input must match the [published study](../../docs/ultralytics.md). Export timestamps can change the graph hash. `--allow-new-exports` labels new graphs separately and records both hashes. It still requires the pinned weights, task, input shape and exact input bytes.
+
 ## BoquilaHub
 
 Install the [benchmark dependencies](../../docs/performance-comparison.md#reproduce). Place local [ONNX files and samples](../study.json) in `.steelix-local/data/study/models`, preserving `samples/`. For a standalone run, [build Dawn](#build-dawn) and the benchmark binaries first.

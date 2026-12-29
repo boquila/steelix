@@ -36,6 +36,11 @@ ROOT = Path(__file__).resolve().parents[1]
 BIN = ROOT / "target/benchmark/release"
 
 
+def runner_paths(runtimes):
+    suffix = ".exe" if os.name == "nt" else ""
+    return {r: BIN / (r + "-bench" + suffix) for r in runtimes}
+
+
 def prepare(path, batch, work, photos=None):
     import onnx
 
@@ -109,6 +114,34 @@ def detection_errors(actual, expected):
         "rows_above_0.001": int(high.sum()),
         "threshold_crossings": int(crossed.sum()),
         "rows_outside_above_0.001": int((different & high).sum()),
+    }
+
+
+def dense_errors(task, actual, expected, outside):
+    """Check all aligned anchors before filtering, including changes below FP32 tolerance."""
+    # The pinned dense heads have four coordinates, class scores, then
+    # either 17 xyz joints, 32 mask coefficients or one rotation angle.
+    extras = {"detect": 0, "pose": 51, "segment": 32, "obb": 1}[task]
+    end = expected.shape[1] - extras
+    if end <= 4 or expected.shape[1] >= expected.shape[2]:
+        raise ValueError(f"Unknown dense {task} layout {expected.shape}")
+    a, b = actual[:, 4:end], expected[:, 4:end]
+    scores, reference = a.max(axis=1), b.max(axis=1)
+    high = np.maximum(scores, reference) >= .001
+    crossed = (scores >= .001) != (reference >= .001)
+    # The detector retains the first winning class in a tie.
+    changed = (a.argmax(axis=1) != b.argmax(axis=1)) & high
+    different = outside.any(axis=1)
+    wrong = (different & high) | changed | crossed
+    return {
+        "max_score_error": float(np.abs(scores - reference).max()),
+        "outside_rows": int(different.sum()),
+        "highest_affected_score": float(np.maximum(scores, reference)[different].max(initial=0)),
+        "rows_above_0.001": int(high.sum()),
+        "threshold_crossings": int(crossed.sum()),
+        "changed_decisions": int(changed.sum()),
+        "rows_outside_above_0.001": int((different & high).sum()),
+        "unmatched_anchors": int(wrong.sum()),
     }
 
 
@@ -282,8 +315,7 @@ def run(args, backend, batch, runtimes, photos=None):
     case_id = f"{backend}-{batch}" + ("-photos" if photos else "")
     work = directory / f"work-{case_id}"
     work.mkdir(parents=True, exist_ok=True)
-    suffix = ".exe" if os.name == "nt" else ""
-    bins = {r: BIN / (r + "-bench" + suffix) for r in runtimes}
+    bins = runner_paths(runtimes)
     builds = {r: digest(exe) for r, exe in bins.items()}
     host = host_identity(BIN)
     paired = len(runtimes) > 1
@@ -410,9 +442,10 @@ if __name__ == "__main__":
         help="Directory of four RGB test images for detector checks",
     )
     args = parser.parse_args()
+    runtimes = RUNTIMES if args.runtime in ("pair", "study") else (args.runtime,)
     if args.dawn_vulkan:
         os.environ["WGPU_BACKEND"] = "vulkan"
-        BIN = vulkan_runners(BIN, args.dawn_vulkan)
+        BIN = vulkan_runners(BIN, args.dawn_vulkan, runner_paths(runtimes).values())
     if min(args.runs, args.warmup, args.batch) < 1:
         parser.error("Expected positive runs, warm-up and batch")
     failures = []
@@ -436,7 +469,6 @@ if __name__ == "__main__":
     else:
         if not args.backend:
             parser.error("Select cpu or wgpu")
-        runtimes = RUNTIMES if args.runtime == "pair" else (args.runtime,)
         failures = run(
             args, args.backend, 4 if args.photos else args.batch, runtimes, args.photos
         )

@@ -105,16 +105,14 @@ def host_identity(binaries):
     }
 
 
-def vulkan_runners(release, dawn):
+def vulkan_runners(release, dawn, executables):
     """Keep the Windows package untouched and use the exact same executables."""
     import shutil
 
     dest = release.parent / "vulkan"
     dest.mkdir(exist_ok=True)
-    for runtime in RUNTIMES:
-        for path in release.glob(f"{runtime}-*.exe"):
-            if not path.name.startswith("steelix-cuda-"):
-                shutil.copy2(path, dest / path.name)
+    for path in executables:
+        shutil.copy2(path, dest / path.name)
     shutil.copy2(dawn, dest / "webgpu_dawn.dll")
     return dest
 

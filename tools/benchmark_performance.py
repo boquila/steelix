@@ -459,12 +459,14 @@ def vector_errors(actual, reference):
 
 def check_options(model, batch, cache, source, names):
     options = dict(classification=model in (SPECIESNET, "magika", "silero-vad"), cache=cache)
+    if model == "yolo26n-seg":
+        options["detector"] = "segment"
     if model in other.MODELS and names[0] == "last_hidden_state":
         options["mask"] = other.pooling_mask(source, cache / str(batch))
     return options
 
 
-def check(batch, expected, names, *, classification=False, cache=None, mask=None):
+def check(batch, expected, names, *, classification=False, cache=None, mask=None, detector=None):
     import numpy as np
 
     checks = []
@@ -475,14 +477,14 @@ def check(batch, expected, names, *, classification=False, cache=None, mask=None
         if not np.isfinite(reference).all():
             raise ValueError(f"Non-finite reference for {name}")
         errors = np.abs(actual - reference)
-        bad = int((~np.isclose(actual, reference, rtol=1e-4, atol=1e-4)).sum())
+        outside = ~np.isclose(actual, reference, rtol=1e-4, atol=1e-4)
         checks.append(
             {
                 "name": name,
                 "shape": shape,
                 "max_abs": float(errors.max(initial=0)),
                 "mean_abs": float(errors.mean(dtype=np.float64)) if errors.size else 0.,
-                "outside_tolerance": bad,
+                "outside_tolerance": int(outside.sum()),
                 **(
                     vector_errors(actual, reference)
                     if name in ("last_hidden_state", "sentence_embedding")
@@ -491,6 +493,10 @@ def check(batch, expected, names, *, classification=False, cache=None, mask=None
                 ),
             }
         )
+        if detector and name == names[0]:
+            from benchmark_models import dense_errors
+
+            checks[-1].update(dense_errors(detector, actual, reference, outside))
         if (classification and name == names[0]) or name == "logits":
             def labels(x):
                 return x >= .5 if x.shape[-1] == 1 else x.argmax(axis=-1)
@@ -669,7 +675,9 @@ def measure(model, args, binaries, windows=None, cuda=None):
                     webgpu_trace.consume(info["profile"], check_row, (model, batch, graphics))
                 result["checks"].append(check_row)
                 if not spec and not valid_outputs(model, batch, checks):
-                    raise ValueError(f"{model} reference check failed")
+                    unmatched = checks[0].get("unmatched_anchors")
+                    detail = f" ({unmatched} unmatched detector anchors)" if unmatched else ""
+                    raise ValueError(f"{model} reference check failed{detail}")
         if control:
             info, version = run(model, binaries["ort", "timing"], batch, "cpu", "timing", 1, True, control=True)
             if version != data["ort_build"] or info["device"] != "CPU":
@@ -780,10 +788,9 @@ if __name__ == "__main__":
         windows = binaries.copy() if args.windows_control else None
         if args.dawn_vulkan:
             os.environ["WGPU_BACKEND"] = "vulkan"
-            folder = vulkan_runners(BUILD_CACHE / "release", args.dawn_vulkan)
-            for key, path in binaries.items():
-                if key[0] in RUNTIMES:
-                    binaries[key] = folder / path.name
+            runners = {key: exe for key, exe in binaries.items() if key[0] in RUNTIMES}
+            folder = vulkan_runners(BUILD_CACHE / "release", args.dawn_vulkan, runners.values())
+            binaries.update({key: folder / path.name for key, path in runners.items()})
         result = {
             "schema": "steelix-inference-comparison-v3" if windows else "steelix-inference-comparison-v2",
             "models": [measure(model, args, binaries, windows, cuda) for model in models],

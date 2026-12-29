@@ -39,34 +39,6 @@ def detector_matches(actual, expected):
     return dict(missing_above_0_001=missing, extra_above_0_001=extra)
 
 
-def dense_errors(task, actual, expected, outside):
-    """Check all aligned anchors before filtering, including changes below FP32 tolerance."""
-    # The pinned dense heads have four coordinates, class scores, then
-    # either 17 xyz joints, 32 mask coefficients or one rotation angle.
-    extras = {"detect": 0, "pose": 51, "segment": 32, "obb": 1}[task]
-    end = expected.shape[1] - extras
-    if end <= 4 or expected.shape[1] >= expected.shape[2]:
-        raise ValueError(f"Unknown dense {task} layout {expected.shape}")
-    a, b = actual[:, 4:end], expected[:, 4:end]
-    scores, reference = a.max(axis=1), b.max(axis=1)
-    high = np.maximum(scores, reference) >= .001
-    crossed = (scores >= .001) != (reference >= .001)
-    # The detector retains the first winning class in a tie.
-    changed = (a.argmax(axis=1) != b.argmax(axis=1)) & high
-    different = outside.any(axis=1)
-    wrong = (different & high) | changed | crossed
-    return {
-        "max_score_error": float(np.abs(scores - reference).max()),
-        "outside_rows": int(different.sum()),
-        "highest_affected_score": float(np.maximum(scores, reference)[different].max(initial=0)),
-        "rows_above_0.001": int(high.sum()),
-        "threshold_crossings": int(crossed.sum()),
-        "changed_decisions": int(changed.sum()),
-        "rows_outside_above_0.001": int((different & high).sum()),
-        "unmatched_anchors": int(wrong.sum()),
-    }
-
-
 def decision_changes(row):
     """Count cases even when every scalar lies within the FP32 allowance."""
     if "unmatched_anchors" in row:
@@ -77,7 +49,7 @@ def decision_changes(row):
 
 
 def compare(task, got, ref):
-    from benchmark_models import detection_errors
+    from benchmark_models import dense_errors, detection_errors
 
     if list(got) != list(ref):
         raise ValueError("Output names or order changed")

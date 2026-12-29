@@ -703,6 +703,34 @@ class ReportTests(unittest.TestCase):
 
                 self.assertTrue(valid_outputs(name, batch, check["outputs"]))
 
+    def test_dense_detection_checks_include_decisions_within_pointwise_tolerance(self):
+        import benchmark_performance as bench
+        import numpy as np
+        from performance_gate import valid_outputs
+
+        model = "yolo26n-seg"
+        ref = np.zeros((1, 116, 8400), dtype=np.float32)
+        ref[0, 4, :3] = [.00099, .00101, .5]
+        ref[0, 5, 2] = .49999
+        actual = ref.copy()
+        actual[0, 4, :2] = [.00101, .00099]
+        actual[0, 5, 2] = .50001
+        options = bench.check_options(model, 1, None, {}, ["output0"])
+        with patch.object(bench, "checked_outputs", return_value=[(("output0", ref), actual)]):
+            boxes, = bench.check(1, {1: [ref]}, ["output0"], **options)
+        self.assertEqual(boxes["outside_tolerance"], 0)
+        self.assertEqual(boxes["threshold_crossings"], 2)
+        self.assertEqual(boxes["changed_decisions"], 1)
+        self.assertEqual(boxes["unmatched_anchors"], 3)
+        masks = dict(name="output1", shape=[1, 32, 160, 160], outside_tolerance=0)
+        self.assertFalse(valid_outputs(model, 1, [boxes, masks]))
+        boxes.update(threshold_crossings=0, changed_decisions=0, unmatched_anchors=0)
+        self.assertTrue(valid_outputs(model, 1, [boxes, masks]))
+        del boxes["threshold_crossings"]
+        self.assertFalse(valid_outputs(model, 1, [boxes, masks]))
+        archived = dict(name="output0", shape=list(ref.shape), outside_tolerance=0)
+        self.assertTrue(valid_outputs(model, 1, [archived, masks]))
+
     def test_binary_decisions_use_the_first_output_only(self):
         import benchmark_performance as bench
         import numpy as np

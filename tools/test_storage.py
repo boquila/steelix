@@ -7,15 +7,20 @@ import quick
 
 
 class StudyStorage(unittest.TestCase):
-    def test_vulkan_does_not_duplicate_cuda_executables(self):
+    def test_vulkan_copies_only_selected_runners(self):
         with tempfile.TemporaryDirectory() as folder:
             release = Path(folder) / "release"
             release.mkdir()
-            names = {"ort-timing.exe", "steelix-timing.exe", "webgpu_dawn.dll"}
-            for file in names | {"steelix-cuda-timing.exe"}:
+            names = {"ort-timing.exe", "steelix-timing.exe"}
+            dawn = release / "webgpu_dawn.dll"
+            dawn.touch()
+            for file in names | {"steelix-cuda-timing.exe", "steelix-experiment.exe", "ort-bench.exe"}:
                 (release / file).touch()
-            copied = quick.study.vulkan_runners(release, release / "webgpu_dawn.dll")
-            self.assertEqual({p.name for p in copied.iterdir()}, names)
+            copied = quick.study.vulkan_runners(release, dawn, (release / name for name in names))
+            self.assertEqual({p.name for p in copied.iterdir()}, names | {dawn.name})
+            for name in names:
+                # The next build can replace the original executable in place.
+                self.assertFalse((copied / name).samefile(release / name))
 
     def test_builds_and_data_have_separate_roots(self):
         root = quick.study.ROOT

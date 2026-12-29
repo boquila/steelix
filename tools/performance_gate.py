@@ -216,6 +216,14 @@ def valid_outputs(model, batch, outputs):
         return False
     if model == SPECIESNET and outputs[0].get("changed_labels") != 0:
         return False
+    if model == "yolo26n-seg":
+        # Older archives recorded pointwise differences only. When decision
+        # counts are present, every class and threshold check must pass too.
+        boxes = outputs[0]
+        fields = ("threshold_crossings", "changed_decisions", "rows_outside_above_0.001", "unmatched_anchors")
+        has_decisions = "max_score_error" in boxes or any(k in boxes for k in fields)
+        if has_decisions and any(boxes.get(k) != 0 for k in fields):
+            return False
     if model != GEMMA:
         return all(o["outside_tolerance"] == 0 for o in outputs)
     for o, count in zip(outputs, (128 * batch, batch), strict=True):
