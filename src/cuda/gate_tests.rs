@@ -1,4 +1,4 @@
-use super::{Cuda, fuse, schedule};
+use super::{Cuda, fuse, schedule, storage};
 use crate::{
     Result, Tensor,
     backend::{Activation, Backend, Binary, Conv, ImportedPlan, Op, Plan, Slot, Step},
@@ -113,7 +113,7 @@ fn projection() -> Plan {
 fn gated_projection_preserves_retained_values_and_live_inputs() -> Result<()> {
     let p = projection();
     let (_, single) = fuse::single_use(&p);
-    let p = ImportedPlan(p).finish()?;
+    let p = storage::prepare(ImportedPlan(p))?;
     let lower = || schedule::lower(&p, &[]).map(|x| x.0);
     let ops = fuse::fuse(&single, lower()?);
     assert_eq!(ops.len(), 1);

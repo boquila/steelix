@@ -122,7 +122,7 @@ mod tests {
         Result, Tensor,
         backend::{Activation, Backend, Conv, ImportedPlan, Op, Slot, Step},
         cpu::Cpu,
-        cuda::{Cuda, schedule},
+        cuda::{Cuda, schedule, storage},
     };
 
     const INPUT: [usize; 4] = [3, 5, 9, 48];
@@ -184,7 +184,7 @@ mod tests {
         c.input = [3, 9, 17, 48];
         p.slots[0].size = c.input.iter().product();
         p.input_shape = c.input.to_vec();
-        let mut p = ImportedPlan(p).finish()?;
+        let mut p = storage::prepare(ImportedPlan(p))?;
         let (mut ops, _) = schedule::lower(&p, &[])?;
         let entry = ops[0].entry;
         pack(&mut p, &mut ops);
@@ -201,7 +201,7 @@ mod tests {
         // A single tap at the top right distinguishes a transposed transform.
         let pairs = 48 * 64;
         weights[2 * pairs + 13] = 4.;
-        let mut p = ImportedPlan(p).finish()?;
+        let mut p = storage::prepare(ImportedPlan(p))?;
         let (mut ops, _) = schedule::lower(&p, &[])?;
         pack(&mut p, &mut ops);
         assert_eq!(ops[0].entry, "wino_fused");
@@ -224,7 +224,7 @@ mod tests {
 
     #[test]
     fn narrow_filter_launch_covers_a_partial_tile_group() -> Result<()> {
-        let mut p = ImportedPlan(convolution(NARROW, 16)).finish()?;
+        let mut p = storage::prepare(ImportedPlan(convolution(NARROW, 16)))?;
         let (mut ops, _) = schedule::lower(&p, &[])?;
         pack(&mut p, &mut ops);
         assert_eq!(ops[0].entry, "wino_short");
@@ -277,7 +277,7 @@ mod tests {
             } else {
                 *p.slots[id].initial.as_mut().unwrap().last_mut().unwrap() = value;
             }
-            let mut p = ImportedPlan(p).finish()?;
+            let mut p = storage::prepare(ImportedPlan(p))?;
             let (mut ops, _) = schedule::lower(&p, &[])?;
             let entry = ops[0].entry;
             pack(&mut p, &mut ops);

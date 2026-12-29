@@ -78,7 +78,7 @@ pub(super) fn fuse(plan: &mut Plan) -> Vec<(usize, Layout)> {
     }
     let mut drops = skip.iter();
     plan.steps.retain(|_| !*drops.next().unwrap());
-    // Slots may move in finish(). Surviving steps retain their order.
+    // Index the surviving launches in their new order.
     layouts
         .into_iter()
         .zip(skip)
@@ -238,7 +238,7 @@ mod tests {
         Result, Tensor,
         backend::{Backend, ImportedPlan},
         cpu::Cpu,
-        cuda::{Cuda, schedule},
+        cuda::{Cuda, schedule, storage},
     };
 
     #[test]
@@ -274,7 +274,7 @@ mod tests {
         for (mut plan, _) in rotary::head_cases() {
             let layouts = fuse(&mut plan);
             assert_eq!(layouts.len(), 1);
-            let plan = ImportedPlan(plan).finish()?;
+            let plan = storage::prepare(ImportedPlan(plan))?;
             let (mut launches, _) = schedule::lower(&plan, &[])?;
             apply(&plan, &mut launches, layouts);
             assert_eq!(launches.len(), 2);

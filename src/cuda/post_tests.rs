@@ -1,4 +1,4 @@
-use super::{Cuda, KERNELS, TENSOR, abi, fuse, matrix, schedule};
+use super::{Cuda, KERNELS, TENSOR, abi, fuse, matrix, schedule, storage};
 use crate::{
     Result, Tensor,
     backend::{Backend, Binary, ImportedPlan, Map, Op, Plan, Slot, Step},
@@ -70,7 +70,7 @@ fn projection(m: usize, k: usize, residual: bool) -> Plan {
             len,
         });
     }
-    // Keep the original input live so the last store cannot reuse it.
+    // Retain the original input alongside the projected result through readback.
     Plan {
         slots,
         input: 0,
@@ -87,7 +87,7 @@ fn projection_applies_bias_once_after_all_partial_sums() -> Result<()> {
         for residual in [false, true] {
             let p = projection(M, k, residual);
             let (_, single) = fuse::single_use(&p);
-            let p = ImportedPlan(p).finish()?;
+            let p = storage::prepare(ImportedPlan(p))?;
             let ops = fuse::fuse(&single, schedule::lower(&p, &[])?.0);
             assert_eq!(ops.len(), 1);
             assert_eq!(ops[0].entry, "matmul_post");
@@ -156,7 +156,7 @@ fn compact_tiles_preserve_batches_and_column_tails() -> Result<()> {
 fn larger_projection_grids_keep_eight_rows_per_lane() -> Result<()> {
     let graph = projection(M, 320, false);
     let (_, single) = fuse::single_use(&graph);
-    let plan = ImportedPlan(graph).finish()?;
+    let plan = storage::prepare(ImportedPlan(graph))?;
     let ops = fuse::fuse(&single, schedule::lower(&plan, &[])?.0);
     assert_eq!(ops[0].blocks, 6);
     let (ops, scratch) = matrix::split(ops, plan.slots.len(), 3);
@@ -174,12 +174,12 @@ fn projection_requires_connected_steps_and_disjoint_writes() -> Result<()> {
             retained.outputs.push(step.dst);
             retained.output_shapes.push(vec![M, N]);
             let (_, single) = fuse::single_use(&retained);
-            let plan = ImportedPlan(retained).finish()?;
+            let plan = storage::prepare(ImportedPlan(retained))?;
             let ops = fuse::fuse(&single, schedule::lower(&plan, &[])?.0);
             assert_eq!(ops[0].entry, "matmul_pipeline");
         }
         let (_, single) = fuse::single_use(&p);
-        let plan = ImportedPlan(p).finish()?;
+        let plan = storage::prepare(ImportedPlan(p))?;
         let lower = || schedule::lower(&plan, &[]).map(|v| v.0);
         let mut disconnected = lower()?;
         disconnected[1].buffers[0] = plan.input;
@@ -248,7 +248,7 @@ fn small_grid_projections_replay_against_cpu() -> Result<()> {
             p.output_shapes.push(vec![m, N]);
         }
         let (_, single) = fuse::single_use(&p);
-        let plan = ImportedPlan(p.clone()).finish()?;
+        let plan = storage::prepare(ImportedPlan(p.clone()))?;
         let ops = fuse::fuse(&single, schedule::lower(&plan, &[])?.0);
         let (ops, _) = matrix::split(ops, plan.slots.len(), 32);
         assert_eq!(ops.len(), if k == 784 { 3 } else { 2 });

@@ -1,4 +1,4 @@
-use super::{Cuda, fuse, schedule};
+use super::{Cuda, fuse, schedule, storage};
 use crate::{
     Result, Tensor,
     backend::{Backend, Binary, ImportedPlan, Op, Plan, Slot, Step},
@@ -51,7 +51,7 @@ fn residual() -> Plan {
 
 fn lower(p: Plan) -> Result<Vec<schedule::Launch>> {
     let (_, single) = fuse::single_use(&p);
-    let plan = ImportedPlan(p).finish()?;
+    let plan = storage::prepare(ImportedPlan(p))?;
     Ok(fuse::fuse(&single, schedule::lower(&plan, &[])?.0))
 }
 
@@ -60,8 +60,8 @@ fn rms_fuses_only_a_single_use_with_full_residual() -> Result<()> {
     let ops = lower(residual())?;
     assert_eq!(ops.len(), 1);
     assert_eq!(ops[0].entry, "rms_norm_residual");
-    // The final write reuses the expired input slot.
-    assert_eq!(ops[0].buffers[0], ops[0].buffers[3]);
+    // The fused launch reads the input directly and skips the normalized temporary.
+    assert_eq!(ops[0].buffers, [0, 1, 2, 4]);
     let mut retained = residual();
     retained.outputs.push(3);
     retained.output_shapes.push(SHAPE.to_vec());

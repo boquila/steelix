@@ -4,7 +4,7 @@ use super::{
 };
 use crate::backend::Plan;
 
-// Call only on the importer's logical plan, before finish() reuses slots.
+// Count logical uses before assigning device storage.
 // uses() includes retained outputs. Public physical plans skip this pass.
 pub(super) fn single_use(plan: &Plan) -> (bool, Vec<bool>) {
     let uses = plan.uses();
@@ -15,8 +15,7 @@ pub(super) fn single_use(plan: &Plan) -> (bool, Vec<bool>) {
 }
 
 // Upload NCHW pixels into the slot that would have held the permuted RGB
-// data. The old input slot may already be the convolution's output. Only
-// discard the permutation when both logical values have a single consumer.
+// data. Discard the permutation only if both logical values have one consumer.
 pub(super) fn planar_rgb(plan: &mut Plan, ops: &mut Vec<Launch>) {
     use crate::backend::Op;
     let [first, second, ..] = &plan.steps[..] else {
@@ -246,7 +245,7 @@ mod tests {
     use crate::{
         Result, Tensor,
         backend::{Backend, Binary, ImportedPlan, Op, Slot, Step},
-        cuda::{Cuda, schedule},
+        cuda::{Cuda, schedule, storage},
     };
 
     // Two rows share bias and scale. The residual is the original input.
@@ -397,7 +396,7 @@ mod tests {
             }
             let (_, single) = single_use(&plan);
             assert_eq!(single, [true, !retain_scale, true]);
-            let plan = ImportedPlan(plan).finish()?;
+            let plan = storage::prepare(ImportedPlan(plan))?;
             let ops = fuse(&single, schedule::lower(&plan, &[])?.0);
             assert_eq!(ops.len(), plan.outputs.len());
             assert_eq!(ops[0].entry, "elementwise_chain");

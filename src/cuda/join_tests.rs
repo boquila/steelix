@@ -1,4 +1,4 @@
-use super::{Cuda, KERNELS, TENSOR, abi, fuse, layout, matrix, schedule};
+use super::{Cuda, KERNELS, TENSOR, abi, fuse, layout, matrix, schedule, storage};
 use crate::{
     Result, Tensor,
     backend::{Activation, Backend, Conv, ImportedPlan, Op, Plan, Slot, Step},
@@ -149,7 +149,7 @@ fn removing_join_copies_remaps_later_attention() -> Result<()> {
     p.outputs[0] = remap(attention.outputs[0]);
     p.output_shapes = attention.output_shapes;
     let layouts = layout::fuse(&mut p);
-    let p = ImportedPlan(p).finish()?;
+    let p = storage::prepare(ImportedPlan(p))?;
     let (mut ops, _) = schedule::lower(&p, &[])?;
     layout::apply(&p, &mut ops, layouts);
     assert_eq!(ops[2].entry, "matmul_join");
@@ -167,7 +167,7 @@ fn joined_tiles_keep_live_inputs_and_match_the_kernel_signatures() -> Result<()>
         let widths = [parts[0] as u32, parts[1] as u32];
         assert_eq!(joins.len(), 1);
         let (_, single) = fuse::single_use(&p);
-        let p = ImportedPlan(p).finish()?;
+        let p = storage::prepare(ImportedPlan(p))?;
         let step = &p.steps[parts.len()];
         assert!(!step.src.contains(&step.dst));
         for processors in [1, 32] {

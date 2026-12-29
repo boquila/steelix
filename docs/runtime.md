@@ -38,6 +38,8 @@ On GPUs with compute capability 8.0 or later, eligible matrix products use Tenso
 
 Some 3×3 convolutions use a Winograd transform, which reduces multiplication by combining nearby pixels and filter weights. It changes rounding order. For repeated rows, CUDA checks the live input bits on each run before reusing a result. Throughput on heavily padded text can differ from throughput on full passages.
 
+CUDA assigns temporary tensors to aligned ranges in a shared GPU buffer after combining operations. Tensors used in the same kernel have disjoint ranges. Later kernels can reuse part or all of an expired tensor’s space. Weights stay separate and outputs stay live until readback.
+
 Each compiled plan can reserve up to 64 MiB of page-locked host memory for large outputs. This lets CUDA copy results directly into the memory you read through the session. If the reservation fails, Steelix uses ordinary output buffers.
 
 Run `cargo test --locked --features cuda --test inference on_cuda -- --ignored --test-threads=1` to check a local GPU with the included models.
@@ -211,7 +213,7 @@ Slot sizes are capacities in floats. Step lengths specify output size. Copies ca
 | Component | Behavior |
 | --- | --- |
 | [Importer](../src/import.rs) | Resolves shapes, packs weights, uses channels-last spatial storage and fuses Conv/Sigmoid/Mul into Conv with SiLU. |
-| [Memory planner](../src/arena.rs) | CPU and Vulkan HAL reuse ranges after the last read. Other backends reuse whole slots. Outputs stay live through readback. |
+| [Memory planner](../src/arena.rs) | CPU, Vulkan HAL and CUDA reuse ranges after the last read. Portable WGPU reuses whole slots. Outputs stay live through readback. |
 | [Caller-built plans](../src/backend/direct.rs) | CPU, WGPU and CUDA check slot capacities, shapes, buffer lengths and lookup indices. |
 | [CPU](../src/cpu) | Reuses Rayon workers, tensors and AVX-512 packed weights. Eligible 3×3 filters share Winograd scratch storage. |
 | [WGPU](../src/gpu) | Reuses pipelines, bind groups and buffers. Portable WGPU records one pass per call. Fused attention avoids the full score matrix. |

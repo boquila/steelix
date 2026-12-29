@@ -1,4 +1,4 @@
-use super::{Cuda, matrix, schedule};
+use super::{Cuda, matrix, schedule, storage};
 use crate::{
     Result, Tensor,
     backend::{Backend, ImportedPlan, Op, Plan, Slot, Step},
@@ -41,7 +41,7 @@ fn product(m: usize, k: usize, n: usize) -> Plan {
 
 #[test]
 fn packed_words_preserve_each_adjacent_pair_of_rows() -> Result<()> {
-    let mut plan = ImportedPlan(product(M, K, N)).finish()?;
+    let mut plan = storage::prepare(ImportedPlan(product(M, K, N)))?;
     let (mut launches, _) = schedule::lower(&plan, &[])?;
     let id = plan.steps[0].src[1];
     let original = plan.slots[id].initial.clone().unwrap();
@@ -77,7 +77,7 @@ fn retained_inexact_or_extreme_weights_stay_unpacked() -> Result<()> {
             plan.outputs.push(1);
             plan.output_shapes.push(vec![K, N]);
         }
-        let mut plan = ImportedPlan(plan).finish()?;
+        let mut plan = storage::prepare(ImportedPlan(plan))?;
         let (mut launches, _) = schedule::lower(&plan, &[])?;
         let id = plan.steps[0].src[1];
         let before = plan.slots[id].initial.clone().unwrap();

@@ -32,6 +32,7 @@ mod residency;
 #[cfg(test)]
 mod rms_tests;
 mod schedule;
+mod storage;
 #[cfg(test)]
 mod tile_tests;
 mod transpose;
@@ -51,6 +52,7 @@ use cudarc::{
 };
 use schedule::Launch;
 use std::{collections::HashMap, sync::Arc};
+use storage::Storage;
 
 const KERNELS: &str = include_str!("kernels.ptx");
 const TENSOR: &str = include_str!("tensor.ptx");
@@ -105,7 +107,7 @@ impl Cuda {
             (plan, layouts)
         };
         let (one_input_use, single) = fuse::single_use(&plan.0);
-        let mut plan = plan.finish()?;
+        let mut plan = storage::prepare(plan)?;
         let (mut ops, words) = schedule::lower(&plan, &[])?;
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64", feature = "wgpu"))]
         layout::apply(&plan, &mut ops, layouts);
@@ -142,7 +144,7 @@ struct Program {
     _layouts: Option<CudaSlice<u32>>,
     index_error: Option<CudaSlice<u32>>,
     dynamic_indices: bool,
-    slots: Vec<CudaSlice<f32>>,
+    slots: Storage,
     input: usize,
     input_len: usize,
     outputs: Vec<usize>,
@@ -261,18 +263,8 @@ impl Program {
             })
             .collect::<Result<Vec<_>>>()?;
         let (slots, layouts, index_error) = synchronized(&stream, || {
-            let mut slots = plan
-                .slots
-                .iter()
-                .map(|slot| match &slot.initial {
-                    Some(data) if !data.is_empty() => stream.clone_htod(data),
-                    _ => stream.alloc_zeros(slot.size.max(1)),
-                })
-                .collect::<Result<Vec<_>, _>>()
+            let slots = Storage::upload(&stream, plan, &launches, workspace)
                 .context("could not allocate CUDA plan storage")?;
-            if workspace > 0 {
-                slots.push(stream.alloc_zeros(workspace)?);
-            }
             let layouts = (!words.is_empty())
                 .then(|| stream.clone_htod(&words))
                 .transpose()?;
@@ -319,7 +311,7 @@ impl Program {
 fn capture(
     stream: &Arc<CudaStream>,
     functions: &[cudarc::driver::CudaFunction],
-    slots: &[CudaSlice<f32>],
+    slots: &Storage,
     layouts: Option<&CudaSlice<u32>>,
     index_error: Option<&CudaSlice<u32>>,
     launches: &[Launch],
@@ -333,9 +325,13 @@ fn capture(
         .zip(functions)
         .try_for_each(|(op, function)| {
             let descriptor = op.layout.map(|start| layouts.unwrap().slice(start..));
+            // The graph retains device addresses. Only the launch builder
+            // needs the host views, which fit on the stack.
+            let args: smallvec::SmallVec<[_; 8]> =
+                op.buffers.iter().map(|&id| slots.view(id)).collect();
             let mut kernel = stream.launch_builder(function);
-            for &id in &op.buffers {
-                kernel.arg(&slots[id]);
+            for view in &args {
+                kernel.arg(view);
             }
             if let Some(view) = &descriptor {
                 kernel.arg(view);
@@ -415,7 +411,7 @@ impl Executable for Program {
         synchronized(&self.stream, || {
             if !input.is_empty() {
                 self.stream
-                    .memcpy_htod(input, &mut self.slots[self.input])?;
+                    .memcpy_htod(input, &mut self.slots.input(self.input))?;
             }
             if self.dynamic_indices
                 && let Some(flag) = &mut self.index_error
@@ -435,7 +431,7 @@ impl Executable for Program {
             for (&id, output) in self.outputs.iter().zip(outputs) {
                 let dst = output.as_mut_slice();
                 if !dst.is_empty() {
-                    let src = self.slots[id].slice(..dst.len());
+                    let src = self.slots.view(id).slice(..dst.len());
                     self.stream.memcpy_dtoh(&src, dst)?;
                 }
             }

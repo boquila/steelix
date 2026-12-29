@@ -1,5 +1,5 @@
 //! Lend CUDA results from one bounded, page-locked allocation per plan.
-use super::{CudaContext, CudaSlice, CudaStream, Plan, Tensor};
+use super::{CudaContext, CudaStream, Plan, Storage, Tensor};
 use cudarc::driver::{DriverError, PinnedHostSlice};
 use std::{ptr::NonNull, sync::Arc};
 
@@ -60,7 +60,7 @@ impl Readback {
     pub(super) unsafe fn enqueue(
         &mut self,
         stream: &Arc<CudaStream>,
-        slots: &[CudaSlice<f32>],
+        slots: &Storage,
         outputs: &[usize],
     ) -> Result<(), DriverError> {
         // SAFETY: this exclusive borrow prevents outstanding readers. All
@@ -72,7 +72,7 @@ impl Readback {
             let len = view.shape().iter().product::<usize>();
             if len > 0 {
                 let (head, rest) = dst.split_at_mut(len);
-                stream.memcpy_dtoh(&slots[id].slice(..len), head)?;
+                stream.memcpy_dtoh(&slots.view(id).slice(..len), head)?;
                 dst = rest;
             }
         }
