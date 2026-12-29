@@ -10,6 +10,7 @@ from pathlib import Path
 import re
 from tempfile import TemporaryDirectory
 
+import benchmark_load
 import benchmark_performance as suite
 import performance_gate as gate
 import study
@@ -192,16 +193,19 @@ def run_case(model, batch, binary, folder, expected, reference):
     validate_outputs(model, check)
     record["checks"].append(check)
     for trial in range(1, suite.TRIALS + 1):
-        row = dict(run(False), trial=trial)
+        info, activity = benchmark_load.run(lambda: run(False))
+        if activity["status"] == "possible_conflict":
+            raise ValueError(f"Competing workload during {name} batch {batch}. Resume when quiet.")
+        row = dict(info, trial=trial, activity=activity)
         record["trials"].append(row)
         print(name, batch, trial, f"{batch * suite.RUNS * 1e9 / row['elapsed_ns']:.2f} inputs/s", flush=True)
 
 
-def measure(base, binary, output):
+def measure(base, binary, output, names=suite.MODELS, sizes=suite.BATCHES):
+    """Fill the selected gaps, keeping the six original series byte-for-byte reproducible."""
     import quick
     import cuda_report
 
-    base = without_cuda(base)
     gate.validate_series(base, final=True)
     cuda_report.collect(base)
     build = identity(binary, base["models"][0])
@@ -214,15 +218,23 @@ def measure(base, binary, output):
             raise ValueError("Different source study in the saved comparison")
         validate(saved["models"], partial=True)
         base = saved
+    elif any("ort_cuda" in m for m in base["models"]):
+        validate(base["models"])
+        if any(base["models"][0]["ort_cuda"].get(k) != v for k, v in build.items() if k != "revision"):
+            base = without_cuda(base)
     for model in base["models"]:
         name = model["model"]
+        if name not in names:
+            continue
         gate.validate_protocol(model)
         record = model.setdefault("ort_cuda", dict(**build, created_utc=datetime.now(UTC).isoformat(),
                                                   checks=[], trials=[]))
         if any(record.get(k) != v for k, v in build.items() if k != "revision"):
             raise ValueError("ONNX Runtime CUDA build differs from the saved measurements")
         done = {c["batch"] for c in record["checks"]}
-        batches = [b for b in suite.BATCHES if b not in done]
+        batches = [b for b in sizes if b not in done]
+        if done.intersection(sizes):
+            print(f"{name} · cached batches {sorted(done.intersection(sizes))}", flush=True)
         if not batches:
             continue
         if done and record["revision"] != build["revision"]:
@@ -236,13 +248,21 @@ def measure(base, binary, output):
                 run_case(model, batch, binary, folder, answers[batch],
                          root / str(batch) / f"{name}.ort-cpu.npz")
                 validate(base["models"], partial=True)
-                partial = output.with_suffix(".tmp")
-                partial.write_text(json.dumps(base, indent=2, allow_nan=False) + "\n", encoding="utf-8", newline="\n")
-                partial.replace(output)
-    validate(base["models"])
+                save(base, output)
+    complete = all(len(m.get("ort_cuda", {}).get("checks", [])) == len(suite.BATCHES) for m in base["models"])
+    validate(base["models"], partial=not complete)
     if identity(binary, base["models"][0]) != build:
         raise ValueError("Host or binary changed during measurement")
-    print(output)
+    if not output.exists():
+        save(base, output)
+    print(f"{'Complete' if complete else 'Partial'} · {output}")
+    return base
+
+
+def save(base, output):
+    partial = output.with_suffix(".tmp")
+    partial.write_text(json.dumps(base, indent=2, allow_nan=False) + "\n", encoding="utf-8", newline="\n")
+    partial.replace(output)
 
 
 def without_cuda(data):
@@ -251,6 +271,8 @@ def without_cuda(data):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("models", nargs="*", help="README models to add (default: all five)")
+    parser.add_argument("--batches", nargs="+", type=int, choices=suite.BATCHES, default=suite.BATCHES)
     parser.add_argument("--base", type=Path, default=study.ROOT / "docs/performance-comparison.json")
     parser.add_argument("--output", type=Path, default=DEFAULT)
     parser.add_argument("--runner", type=Path, default=suite.BUILD_CACHE / "release" /
@@ -258,7 +280,10 @@ def main():
     args = parser.parse_args()
     if args.base.resolve() == args.output.resolve():
         parser.error("Choose a separate output file to preserve the original study")
-    measure(json.loads(args.base.read_bytes()), args.runner.resolve(strict=True), args.output)
+    if unknown := set(args.models) - set(suite.MODELS):
+        parser.error(f"Unknown README models: {sorted(unknown)}")
+    measure(json.loads(args.base.read_bytes()), args.runner.resolve(strict=True), args.output,
+            args.models or suite.MODELS, tuple(dict.fromkeys(args.batches)))
 
 
 if __name__ == "__main__":
