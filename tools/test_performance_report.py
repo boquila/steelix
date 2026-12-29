@@ -2,6 +2,7 @@
 
 import csv
 import json
+import re
 import tempfile
 import unittest
 from copy import deepcopy
@@ -47,6 +48,22 @@ def overview_rates(model, backend, batch):
 
 
 class ReportTests(unittest.TestCase):
+    def test_readme_uses_the_published_cuda_overview(self):
+        model = self.raw["models"][0]
+        if "cuda" not in model:
+            return
+        readme = (DOCS.parent / "README.md").read_text(encoding="utf-8")
+        chart = "docs/assets/performance-overview.png"
+        self.assertEqual(readme.count(chart), 1)
+        # Both URLs are absolute so the chart also works on crates.io and docs.rs.
+        github = "https://github.com/boquila/steelix"
+        raw = "https://raw.githubusercontent.com/boquila/steelix"
+        self.assertRegex(readme, (
+            rf"\[!\[[^\]\n]*\bCUDA\b[^\]\n]*\]\({re.escape(raw)}/([0-9a-f]{{40}})/{re.escape(chart)}\)\]"
+            rf"\({re.escape(github)}/blob/\1/docs/{STEM}\.md\)"
+        ))
+        self.assertIn(f"]({github}/commit/{model['revision']})", readme)
+
     @classmethod
     def setUpClass(cls):
         cls.raw = json.loads((DOCS / f"{STEM}.json").read_bytes())

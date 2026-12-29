@@ -2,15 +2,15 @@
 
 <img src="https://raw.githubusercontent.com/boquila/steelix/main/docs/logo.svg" alt="Steelix" width="38%">
 
-Run ONNX models in Rust on CPU or GPU, on desktop or in the browser.
+Run ONNX models in Rust on CPU, WGPU or NVIDIA CUDA. In the browser, use CPU or WebGPU.
 
-**[Quick start](#quick-start) · [CLI](https://github.com/boquila/steelix/blob/main/docs/cli.md) · [Downloads](https://github.com/boquila/steelix/blob/main/docs/releases.md) · [Performance](https://github.com/boquila/steelix/blob/main/docs/performance-comparison.md) · [Case studies](#case-studies) · [Operators](https://github.com/boquila/steelix/blob/main/docs/runtime.md#onnx-operators)**
+**[Quick start](#quick-start) · [CUDA](#nvidia-cuda) · [CLI](https://github.com/boquila/steelix/blob/main/docs/cli.md) · [Downloads](https://github.com/boquila/steelix/blob/main/docs/releases.md) · [Performance](https://github.com/boquila/steelix/blob/b8300ad31513a178614de95c7dfddf7200bf62bb/docs/performance-comparison.md) · [Case studies](#case-studies) · [Operators](https://github.com/boquila/steelix/blob/b8300ad31513a178614de95c7dfddf7200bf62bb/docs/runtime.md#onnx-operators)**
 
 </div>
 
-[![YOLO26n-seg, SpeciesNet v4.0.0a, DINOv3, Perch v2 and EmbeddingGemma on CPU, Steelix WGPU/Vulkan and ONNX Runtime WebGPU on Vulkan and Direct3D 12](https://raw.githubusercontent.com/boquila/steelix/main/docs/assets/performance-overview.png)](https://github.com/boquila/steelix/blob/main/docs/performance-comparison.md)
+[![Median inputs per second across five models and batches 1, 4 and 8. Higher is better. Steelix CPU, WGPU/Vulkan and CUDA vs ONNX Runtime CPU and WebGPU on Vulkan and Direct3D 12.](https://raw.githubusercontent.com/boquila/steelix/b8300ad31513a178614de95c7dfddf7200bf62bb/docs/assets/performance-overview.png)](https://github.com/boquila/steelix/blob/b8300ad31513a178614de95c7dfddf7200bf62bb/docs/performance-comparison.md)
 
-Five models measured on [Steelix `7ba62e0`](https://github.com/boquila/steelix/commit/7ba62e02cc5a99bd493bff7ebacb86eafec7fab7) · [GPU-only results](https://github.com/boquila/steelix/blob/6334a8663c96eafd57e2adad951e0532770784ed/docs/performance-comparison.md)
+Measured on [Steelix `6100b83`](https://github.com/boquila/steelix/commit/6100b837b3fd51c5490d706bbddaac833b181b1a) · [CUDA results](https://github.com/boquila/steelix/blob/b8300ad31513a178614de95c7dfddf7200bf62bb/docs/cuda.md) · [Archived GPU-only study](https://github.com/boquila/steelix/blob/6334a8663c96eafd57e2adad951e0532770784ed/docs/performance-comparison.md)
 
 ## Case studies
 
@@ -67,16 +67,16 @@ fn main() -> steelix::Result<()> {
 }
 ```
 
-Use `infer` for one flat `f32` input or [`run` for named, typed or multiple inputs](https://github.com/boquila/steelix/blob/main/docs/runtime.md#run-a-model). Both reuse buffers.
+Use `infer` for one flat `f32` input or [`run` for named, typed or multiple inputs](https://github.com/boquila/steelix/blob/b8300ad31513a178614de95c7dfddf7200bf62bb/docs/runtime.md#run-a-model). Both reuse buffers.
 
 ### NVIDIA CUDA
 
-CUDA is available on the [CUDA branch](https://github.com/boquila/steelix/tree/feature/cuda) for Linux and Windows. To try it in your Rust project, use this dependency in place of the crates.io release.
+The [CUDA branch](https://github.com/boquila/steelix/tree/feature/cuda) runs on Linux and Windows with an NVIDIA GPU (compute capability 7.5 or later) and a driver supporting CUDA 12 or later. **Inference needs no CUDA Toolkit.** Use the Git dependency in place of the crates.io release.
 
 ```sh
 cargo add steelix --git https://github.com/boquila/steelix.git --branch feature/cuda --features cuda
 ```
 
-Select `Session::builder().with_backend(steelix::cuda::Cuda)`. CPU and WGPU remain available. [CUDA setup and example](https://github.com/boquila/steelix/blob/feature/cuda/docs/runtime.md#cuda)
+Select `Session::builder().with_backend(steelix::cuda::Cuda)`. Reuse the session to keep weights and working buffers on the GPU. CPU and WGPU remain available. [CUDA setup and example](https://github.com/boquila/steelix/blob/b8300ad31513a178614de95c7dfddf7200bf62bb/docs/runtime.md#cuda) · [Rust kernels](https://github.com/boquila/steelix/blob/b8300ad31513a178614de95c7dfddf7200bf62bb/tools/cuda/README.md)
 
-[Browser CPU and WebGPU](https://github.com/boquila/steelix/blob/main/docs/runtime.md#browser) · [CPU and WGPU setup](https://github.com/boquila/steelix/blob/main/docs/runtime.md) · [YOLO11n-seg example](https://github.com/boquila/steelix/blob/main/docs/runtime.md#verify-a-model) · [Run the benchmarks](https://github.com/boquila/steelix/blob/main/docs/performance-comparison.md#reproduce) · [AGPL-3.0-only](https://github.com/boquila/steelix/blob/main/LICENSE)
+[Browser CPU and WebGPU](https://github.com/boquila/steelix/blob/b8300ad31513a178614de95c7dfddf7200bf62bb/docs/runtime.md#browser) · [CPU and WGPU setup](https://github.com/boquila/steelix/blob/b8300ad31513a178614de95c7dfddf7200bf62bb/docs/runtime.md) · [YOLO11n-seg example](https://github.com/boquila/steelix/blob/b8300ad31513a178614de95c7dfddf7200bf62bb/docs/runtime.md#verify-a-model) · [Run the benchmarks](https://github.com/boquila/steelix/blob/b8300ad31513a178614de95c7dfddf7200bf62bb/docs/performance-comparison.md#reproduce) · [AGPL-3.0-only](https://github.com/boquila/steelix/blob/main/LICENSE)
