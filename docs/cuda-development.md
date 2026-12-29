@@ -2,9 +2,9 @@
 
 **CUDA cut warm time per batch by 58% to 87% from the first CUDA build across 15 settings.** These tests used an NVIDIA GeForce RTX 5080 on Windows. The driver could reuse compiled kernels. Other programs on the same machine may affect small differences.
 
-[Throughput and first results](cuda.md) · [All six backends](performance-comparison.md) · [Use CUDA from Rust](runtime.md#cuda)
+[Throughput and first results](cuda.md) · [Seven-backend overview](performance-comparison.md) · [Use CUDA from Rust](runtime.md#cuda)
 
-In the [six-backend comparison](performance-comparison.md), CUDA led Steelix WGPU (Vulkan) in eight settings. They traded places across trials on DINOv3 at batch 4 and EmbeddingGemma at batch 8. In a separate shorter run, the throughput leader changed for Perch at batch 4 and EmbeddingGemma at batch 8.
+In the [original six-backend study](cuda.md), CUDA led Steelix WGPU (Vulkan) in eight settings. They traded places across trials on DINOv3 at batch 4 and EmbeddingGemma at batch 8. In a separate shorter run, the throughput leader changed for Perch at batch 4 and EmbeddingGemma at batch 8.
 
 The CPU prepares inputs, including the existing text lookup. After upload, Steelix runs the fixed-shape network on the GPU. CUDA reuses weights, temporary buffers and the sequence of GPU operations on each call. [What stays on the GPU](runtime.md#what-stays-on-the-gpu)
 
@@ -37,7 +37,9 @@ The NVIDIA driver can reuse compiled kernels. Loading a model for the first time
 
 Five small differences persisted in all four paired timing trials. WGPU loaded Perch more slowly and took longer to return its first result at batch 4. On CPU, Perch at batch 8 had a higher p99. EmbeddingGemma at batch 1 had higher p95 and p99. These times mark the cutoffs for the slowest 5% and 1% of calls. With 20 calls, p99 is the slowest call.
 
-None of those five differences repeated in all six longer pairs. The largest timing swings were on CPU. One Perch trial had 11 calls longer than a second. EmbeddingGemma had a higher p95 only when the branch ran second. All samples remain in the data.
+None of those five differences repeated in all six longer pairs. The largest timing swings were on CPU. One Perch trial had 11 calls longer than a second. In these six pairs, EmbeddingGemma had a higher p95 only when the branch ran second. All samples remain in the data.
+
+In four further CPU pairs per model, with 100 calls per build in each pair, Perch had a higher p99 twice. No call lasted a second. EmbeddingGemma had higher p95 and p99 in three pairs, including one where the branch ran first. Median throughput fell 0.58%. When the same `main` executable ran on both sides, EmbeddingGemma also had a higher p99 on one side in three pairs. These checks could not isolate a code regression.
 
 The full comparison recorded Windows heap activity on Perch with WGPU (Vulkan). In 100 calls per batch, AddressSanitizer counted 49 requests at batch 4 and 500 at batch 8. At batch 8, Rust accounted for 40 of those requests. The separate Rust allocation pass counted zero. Neither build repeated the heap activity in two more alternating pairs per batch. These counts do not identify the cause.
 

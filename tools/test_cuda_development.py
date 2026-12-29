@@ -146,6 +146,48 @@ class CudaDevelopment(unittest.TestCase):
              for label in (("main", "feature") if (trial + i) % 2 else ("feature", "main"))],
         )
 
+    def test_cpu_repeats(self):
+        run = self.data["cpu_repeats"]
+        base = self.data["defaults_current"]["initial"]
+        config = self.data["controls_current"]["config"]
+        self.assertTrue(run["finished"])
+        for field in ("host", "reference", "manifest_sha256", "baseline_sha256"):
+            self.assertEqual(run[field], config[field])
+        settings = [("revision", "perch-v2", 8), ("same-binary", "perch-v2", 8),
+                    ("same-binary", GEMMA, 1), ("revision", GEMMA, 1)]
+        for i, (case, (kind, name, batch)) in enumerate(zip(run["cases"], settings, strict=True)):
+            self.assertEqual((case["comparison"], case["model"], case["batch"]), (kind, name, batch))
+            self.assertEqual((case["backend"], case["pairs"], case["warmup"], case["calls"]), ("cpu", 4, 8, 100))
+            original, = [c for c in base["cases"] if (c["model"], c["batch"], c["backend"]) == (name, batch, "cpu")]
+            self.assertEqual(case["inputs"], original["inputs"])
+            second = "main" if kind == "same-binary" else "feature"
+            for key in ("revisions", "sha256"):
+                self.assertEqual(case[key], dict(config[key], feature=config[key][second]))
+            trials = {"main": [], "feature": []}
+            for pos, t in zip(range(8), case["trials"], strict=True):
+                pair, slot = divmod(pos, 2)
+                side, arm = (i + pair + slot) % 2, pair // 2
+                label = ("main", "feature")[side]
+                self.assertEqual((t["trial"], t["position"], t["arm"], t["label"], t["exe"]),
+                                 (pair + 1, slot + 1, arm, label, f"steelix-{'ab'[side ^ arm]}.exe"))
+                self.assertEqual((t["runtime"], t["backend"], t["mode"], t["device"]),
+                                 ("steelix", "cpu", "timing", original["trials"][0]["device"]))
+                self.assertEqual((t["model"], t["batch"], t["execution_batch"]), (name, batch, batch))
+                self.assertEqual((len(t["latency_ns"]), t["memory"], t["allocation_counters"]), (100, None, None))
+                trials[label].append(trial_row(t))
+            keys = ("load_ms", "load_first_ms", RATE, "mean_ms", "median_ms", "p95_ms", "p99_ms")
+            main = "main_" + config["revisions"]["main"][:7]
+            other = "also_" + main if second == "main" else "branch_" + config["revisions"]["feature"][:7]
+            for metric, diff in zip(keys, case["differences"], strict=True):
+                a, b = [[t[metric] for t in values] for values in trials.values()]
+                changes = [100 * (y / x - 1) for x, y in zip(a, b, strict=True)]
+                losses = sum(x < 0 if metric == RATE else x > 0 for x in changes)
+                self.assertEqual(diff, dict(model=name, batch=batch, steelix_backend="CPU", pairs=4, warmup=8,
+                    timed_calls=100, metric=metric, unit="inputs/s" if metric == RATE else "ms",
+                    better="higher" if metric == RATE else "lower", pairs_lost=losses,
+                    change_percent=100 * (median(b) / median(a) - 1), median_paired_change_percent=median(changes),
+                    **{main: median(a), other: median(b)}))
+
     def test_controls(self):
         self.check_controls("controls", self.data["controls"], "6fc5935", 48)
         current = self.data["controls_current"]
