@@ -11,6 +11,14 @@ mod transformer_tests;
 mod transpose;
 use std::fmt::Write;
 
+// Preserve the rounding of an intermediate FP32 store in fused row kernels.
+// The first row offset is always zero. XOR keeps DX12 from fusing across
+// this point and preserves every bit, including the sign of zero.
+const ROW_ROUND: &str = "
+    fn rounded(v:vec4<f32>)->vec4<f32>{
+        return bitcast<vec4<f32>>(bitcast<vec4<u32>>(v)^vec4<u32>(runs[1u]));
+    }";
+
 // GPU division can round the reciprocal before multiplying. Correct the
 // quotient before rounding to a byte, especially at half-integer boundaries.
 const QUANT_DIV: &str = "
@@ -97,7 +105,8 @@ fn cleared((text, grid): (String, [u32; 2])) -> Program {
     )
 }
 
-// The matrix generators write every shared tile before their first barrier.
+// Each shared value is written and synchronized before use. Clearing large
+// attention tiles first can keep the DX12 compiler busy for minutes.
 fn staged((text, grid): (String, [u32; 2])) -> Program {
     (
         Source {
@@ -159,7 +168,7 @@ impl super::Kernel<'_> {
                 },
             ) => return staged(super::heads::split_keys(groups, heads, tokens)),
             Self::Head(s, super::heads::Transform::Attention(layout)) => {
-                super::attention::shader(s, layout, false)
+                return staged(super::attention::shader(s, layout, false));
             }
             Self::Head(s, super::heads::Transform::Permuted(layout)) => {
                 super::heads::shader(s, layout)
@@ -195,12 +204,14 @@ impl super::Kernel<'_> {
                     kv_heads,
                     width,
                     scale,
-                } => transformer::attention(
-                    [batch, tokens, heads, kv_heads, width],
-                    scale,
-                    true,
-                    None,
-                ),
+                } => {
+                    return staged(transformer::attention(
+                        [batch, tokens, heads, kv_heads, width],
+                        scale,
+                        true,
+                        None,
+                    ));
+                }
                 _ => unreachable!("only projection and attention use the row map"),
             },
         };
@@ -246,7 +257,7 @@ fn standard(s: &Step, kernel: &super::Kernel<'_>, target: Target<'_>) -> Program
         scale,
     } = s.op
     {
-        return cleared(transformer::attention(
+        return staged(transformer::attention(
             [batch, tokens, heads, kv_heads, width],
             scale,
             false,
@@ -268,7 +279,7 @@ fn standard(s: &Step, kernel: &super::Kernel<'_>, target: Target<'_>) -> Program
             width,
         } = cache;
         let batch = s.len / (tokens * heads * width);
-        return cleared(transformer::attention(
+        return staged(transformer::attention(
             [batch, tokens, heads, kv, width],
             scale,
             false,
@@ -276,10 +287,10 @@ fn standard(s: &Step, kernel: &super::Kernel<'_>, target: Target<'_>) -> Program
         ));
     }
     if let Op::Attention32 { tokens } = s.op {
-        return cleared(attention32::shader(tokens, s.len));
+        return staged(attention32::shader(tokens, s.len));
     }
     if matches!(s.op, Op::Attention64 { .. }) {
-        return cleared(super::attention::shader(
+        return staged(super::attention::shader(
             s,
             super::heads::AttentionLayout::Interleaved(1),
             false,

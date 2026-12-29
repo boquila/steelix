@@ -20,20 +20,17 @@ pub(super) fn rms(
             Residual::Left => "skip[o]+y",
             Residual::Right => "y+skip[o]",
         };
-        // One group per original row reads a compact projection and
-        // its own residual. The first run always starts at row zero.
-        // Load -0 from that offset so DX12 cannot fold the FMA into
-        // the residual add and change rounding or the sign of zero.
+        // Each original row reads a compact projection and its own residual.
         (
             format!(
                 "@group(0) @binding(2) var<storage,read> skip:array<{ty}>;
-                 @group(0) @binding(3) var<storage,read> runs:array<u32>;"
+                 @group(0) @binding(3) var<storage,read> runs:array<u32>;{}",
+                super::ROW_ROUND
             ),
             4,
             format!("runs[{}u+row]", inverse_offset(rows)),
             format!(
-                "let neg_zero=bitcast<f32>(0x80000000u | runs[1u]);
-                 let y=fma(a[base+j]*inv,scale[j],{ty}(neg_zero));
+                "let y=rounded(a[base+j]*inv*scale[j]);
                  let o=row*{cols}u+j;
                  dst[o]={sum};"
             ),

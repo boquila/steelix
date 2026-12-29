@@ -519,13 +519,15 @@ fn panels(
         let kw = c.kernel[1];
         let [sy, sx] = c.stride;
         let [py, px] = c.pad;
+        // An early return here can make optimized FXC drop components of a
+        // prefetched vector. Keep the read in bounds, then mask padding.
         format!(
             "let tap=col/{channels}u;
             let y=(row/{ow}u%{oh}u)*{sy}u+tap/{kw}u-{py}u;
             let x=row%{ow}u*{sx}u+tap%{kw}u-{px}u;
-            if(y>={h}u||x>={w}u){{return vec4<f32>(0.0);}}
-            let pos=(row/{oh}u/{ow}u*{h}u+y)*{w}u+x;
-            return a[pos*{channels}u+col%{channels}u];"
+            let valid=(y<{h}u)&(x<{w}u);
+            let pos=select(0u,(row/{oh}u/{ow}u*{h}u+y)*{w}u+x,valid);
+            return select(vec4<f32>(0.0),a[pos*{channels}u+col%{channels}u],valid);"
         )
     } else {
         format!("return a[row*{depth}u+col];")
@@ -898,7 +900,11 @@ pub(super) fn projection(
         ("", output)
     };
     let activation = if matches!(store, Store::PackedGate) {
-        format!("fn gelu(x:f32)->f32{{return {};}}", super::ops::TANH_GELU)
+        format!(
+            "{}fn gelu(x:f32)->f32{{return {};}}",
+            super::ROW_ROUND,
+            super::ops::TANH_GELU
+        )
     } else if let Store::Gelu(kind) = store {
         format!(
             "fn gelu(v:f32)->f32{{{}}}",
@@ -1030,9 +1036,9 @@ pub(super) fn projection(
                 "{{let idx=start+l.y+{}u;
                 if(idx<runCount){{
                     let o=idx*{pitch}u+j;
-                    let v=z{r};
+                    let v=rounded(z{r});
                     let activated=vec4<f32>(gelu(v.x),gelu(v.y),gelu(v.z),gelu(v.w));
-                    dst[o]=activated*y{r};
+                    dst[o]=rounded(activated)*y{r};
                 }}}}",
                 r * th
             )
