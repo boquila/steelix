@@ -69,6 +69,7 @@ jobs:
         if: runner.os == 'Linux' && !matrix.target
         run: |
           cargo fmt --manifest-path tools/cuda/Cargo.toml --all --check
+          python3 tools/cuda/regenerate.py --verify-sources
           cargo clippy --locked --all-targets --no-default-features --features cuda -- -D warnings
           cargo clippy --locked --all-targets --features cuda -- -D warnings
           cargo test --locked --no-default-features --features cuda

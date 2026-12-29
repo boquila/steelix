@@ -1,6 +1,10 @@
 //! FP32 matrix products that overlap vector loads with arithmetic.
 use crate::activate;
-use cuda_device::{SharedArray, float::fma_rn_f32, kernel, thread, vector::F32x4, warp};
+use cuda_device::{SharedArray, device, float::fma_rn_f32, kernel, thread, vector::F32x4, warp};
+
+// Keep the same FP32 addition order whether the groups are computed by
+// one block in sequence or several blocks in parallel.
+const GROUP: u32 = 256;
 
 /// Four warps share a 64 by 16 left tile and a 16 by 64 right tile.
 /// Each thread accumulates eight rows by four consecutive columns.
@@ -23,14 +27,92 @@ pub unsafe fn matmul_pipeline(
     n: u32,
     kind: u32,
 ) {
-    // Two stages. Pad A by eight floats per K slice to separate the four
-    // groups of eight rows written by each warp into distinct banks.
-    static mut A: SharedArray<F32x4, 576> = SharedArray::UNINIT;
-    static mut B: SharedArray<F32x4, 512> = SharedArray::UNINIT;
-    let left = unsafe { SharedArray::as_raw_mut_ptr(&raw mut A) };
-    let right = unsafe { SharedArray::as_raw_mut_ptr(&raw mut B) };
+    unsafe { product::<16, false>(a, b, bias, dst, m, k, n, kind, 0) };
+}
+
+/// Use eight-term tiles when the reduction would end in a half tile.
+///
+/// # Safety
+/// Same launch and buffers as matmul_pipeline, with K divisible by eight.
+#[kernel]
+pub unsafe fn matmul_narrow(
+    a: *const f32,
+    b: *const f32,
+    bias: *const f32,
+    dst: *mut f32,
+    m: u32,
+    k: u32,
+    n: u32,
+    kind: u32,
+) {
+    unsafe { product::<8, false>(a, b, bias, dst, m, k, n, kind, 0) };
+}
+
+/// One block writes a 64 by 64 output tile for at most 256 terms.
+/// Each partial product is stored in its own contiguous output plane.
+///
+/// # Safety
+/// Launch batch * ceil(m/64) * ceil(n/64) * ceil(k/256) blocks of 128.
+/// The inputs follow matmul_pipeline and len = batch*m*n. Scratch is
+/// 16-byte aligned, disjoint, and holds len*ceil(k/256) floats. All
+/// counts must fit in 2^28 floats.
+#[kernel]
+pub unsafe fn matmul_split(
+    a: *const f32,
+    b: *const f32,
+    tmp: *mut f32,
+    m: u32,
+    k: u32,
+    n: u32,
+    len: u32,
+) {
+    // Kind 5 keeps the bias pointer unused. Only matmul_finish applies bias.
+    unsafe { product::<16, true>(a, b, a, tmp, m, k, n, 5, len) };
+}
+
+// The split specialization needs only one set of accumulators per block.
+#[device]
+unsafe fn product<const TILE: u32, const SPLIT: bool>(
+    a: *const f32,
+    b: *const f32,
+    bias: *const f32,
+    dst: *mut f32,
+    m: u32,
+    k: u32,
+    n: u32,
+    kind: u32,
+    len: u32,
+) {
+    // Two stages. Pad A by the number of rows a warp loads so each
+    // four-float vector within a row writes to a separate set of banks.
+    let vectors = TILE / 4;
+    let stride = 64 + 32 / vectors;
+    let (left, right) = if TILE == 8 {
+        static mut A8: SharedArray<F32x4, 320> = SharedArray::UNINIT;
+        static mut B8: SharedArray<F32x4, 256> = SharedArray::UNINIT;
+        unsafe {
+            (
+                SharedArray::as_raw_mut_ptr(&raw mut A8),
+                SharedArray::as_raw_mut_ptr(&raw mut B8),
+            )
+        }
+    } else {
+        static mut A: SharedArray<F32x4, 576> = SharedArray::UNINIT;
+        static mut B: SharedArray<F32x4, 512> = SharedArray::UNINIT;
+        unsafe {
+            (
+                SharedArray::as_raw_mut_ptr(&raw mut A),
+                SharedArray::as_raw_mut_ptr(&raw mut B),
+            )
+        }
+    };
     let thread = thread::threadIdx_x();
-    let block = thread::blockIdx_x();
+    let work = thread::blockIdx_x();
+    let chunks = if SPLIT { k.div_ceil(GROUP) } else { 1 };
+    let chunk = work % chunks;
+    let block = work / chunks;
+    let start_k = chunk * GROUP;
+    let count = if SPLIT { (k - start_k).min(GROUP) } else { k };
     let across = n.div_ceil(64);
     let down = m.div_ceil(64);
     let tile = block / across;
@@ -43,52 +125,62 @@ pub unsafe fn matmul_pipeline(
 
     // Read valid neighbors for partial edges. Only complete vectors are
     // written, and all threads participate in every barrier.
-    let row_a = row + thread / 4;
-    let a0 = (batch * m + row_a.min(m - 1)) * k + thread % 4 * 4;
-    let a1 = (batch * m + (row_a + 32).min(m - 1)) * k + thread % 4 * 4;
-    let b0 = (batch * k + y) * n + col.min(n - 4);
+    let row_a = row + thread / vectors;
+    let base = start_k + thread % vectors * 4;
+    let a0 = (batch * m + row_a.min(m - 1)) * k + base;
+    let a1 = (batch * m + (row_a + 32).min(m - 1)) * k + base;
+    let b0 = (batch * k + start_k + y) * n + col.min(n - 4);
     let b1 = b0 + 8 * n;
     let mut top = unsafe { *a.add(a0 as usize).cast::<F32x4>() };
-    let mut bottom = unsafe { *a.add(a1 as usize).cast::<F32x4>() };
     let mut low = unsafe { *b.add(b0 as usize).cast::<F32x4>() };
-    let mut high = unsafe { *b.add(b1 as usize).cast::<F32x4>() };
+    let (mut bottom, mut high) = (top, low);
+    if TILE == 16 {
+        bottom = unsafe { *a.add(a1 as usize).cast::<F32x4>() };
+        high = unsafe { *b.add(b1 as usize).cast::<F32x4>() };
+    }
     let mut acc = [[0.0f32; 4]; 8];
     let mut sum = [[0.0f32; 4]; 8];
     let mut start = 0u32;
-    while start < k {
-        let stage = start / 16 % 2;
-        let l = unsafe { left.add((stage * 288) as usize) };
-        let r = unsafe { right.add((stage * 256) as usize) };
+    while start < count {
+        let stage = start / TILE % 2;
+        let l = unsafe { left.add((stage * vectors * stride) as usize) };
+        let r = unsafe { right.add((stage * vectors * 64) as usize) };
         #[unroll]
         for i in 0..4 {
-            // Group K by its low two bits, then its high two bits.
-            let pos = (i as u32 * 4 + thread % 4) * 72 + thread / 4;
+            // Group K by the element in each vector, then the vector index.
+            let pos = (i as u32 * vectors + thread % vectors) * stride + thread / vectors;
             unsafe {
                 *l.cast::<f32>().add(pos as usize) = top.0[i];
-                *l.cast::<f32>().add((pos + 32) as usize) = bottom.0[i];
+                if TILE == 16 {
+                    *l.cast::<f32>().add((pos + 32) as usize) = bottom.0[i];
+                }
             }
         }
         unsafe {
             *r.add(thread as usize) = low;
-            *r.add((thread + 128) as usize) = high;
+            if TILE == 16 {
+                *r.add((thread + 128) as usize) = high;
+            }
         }
         // This barrier also retires readers of the previous stage before
         // anyone can overwrite it on the next iteration.
         thread::sync_threads();
-        start += 16;
-        if start < k {
+        start += TILE;
+        if start < count {
             let next = start * n;
             unsafe {
                 top = *a.add((a0 + start) as usize).cast::<F32x4>();
-                bottom = *a.add((a1 + start) as usize).cast::<F32x4>();
                 low = *b.add((b0 + next) as usize).cast::<F32x4>();
-                high = *b.add((b1 + next) as usize).cast::<F32x4>();
+                if TILE == 16 {
+                    bottom = *a.add((a1 + start) as usize).cast::<F32x4>();
+                    high = *b.add((b1 + next) as usize).cast::<F32x4>();
+                }
             }
         }
         #[unroll]
-        for p in 0..16u32 {
+        for p in 0..TILE {
             let weights = unsafe { *r.add((p * 16 + x) as usize) };
-            let pos = (p % 4 * 4 + p / 4) * 18 + y;
+            let pos = (p % 4 * vectors + p / 4) * (stride / 4) + y;
             #[unroll]
             for h in 0..2 {
                 let values = unsafe { *l.add((pos + h as u32 * 8) as usize) };
@@ -102,8 +194,7 @@ pub unsafe fn matmul_pipeline(
                 }
             }
         }
-        // Keep the 256-term grouping of the generic product.
-        if start % 256 == 0 || start == k {
+        if !SPLIT && (start % GROUP == 0 || start == k) {
             #[unroll]
             for i in 0..8 {
                 #[unroll]
@@ -119,9 +210,9 @@ pub unsafe fn matmul_pipeline(
     for i in 0..8 {
         let row = row + y * 4 + i as u32 % 4 + i as u32 / 4 * 32;
         if row < m && col < n {
-            let out = (batch * m + row) * n + col;
-            let mut v = sum[i];
-            if kind != 5 {
+            let out = chunk * len + (batch * m + row) * n + col;
+            let mut v = if SPLIT { acc[i] } else { sum[i] };
+            if !SPLIT && kind != 5 {
                 let b = unsafe { *bias.add(col as usize).cast::<F32x4>() };
                 #[unroll]
                 for c in 0..4 {
@@ -130,6 +221,46 @@ pub unsafe fn matmul_pipeline(
             }
             unsafe { *dst.add(out as usize).cast::<F32x4>() = F32x4(v) };
         }
+    }
+}
+
+/// Sum partial products in the same 256-term order as matmul_pipeline.
+///
+/// # Safety
+/// Launch ceil(len/512) blocks of 128 after matmul_split completes.
+/// Pass its scratch buffer and matching len, k and n. Output must hold
+/// len floats, be disjoint from inputs and be 16-byte aligned. For a
+/// pointwise convolution (kind != 5), bias holds n aligned floats.
+#[kernel]
+pub unsafe fn matmul_finish(
+    tmp: *const f32,
+    bias: *const f32,
+    dst: *mut f32,
+    len: u32,
+    k: u32,
+    n: u32,
+    kind: u32,
+) {
+    let pos = (thread::blockIdx_x() * 128 + thread::threadIdx_x()) * 4;
+    if pos < len {
+        let mut sum = [0.0f32; 4];
+        #[unroll(4)]
+        for chunk in 0..k.div_ceil(GROUP) {
+            let off = chunk * len + pos;
+            let v = unsafe { *tmp.add(off as usize).cast::<F32x4>() };
+            #[unroll]
+            for j in 0..4 {
+                sum[j] += v.0[j];
+            }
+        }
+        if kind != 5 {
+            let b = unsafe { *bias.add((pos % n) as usize).cast::<F32x4>() };
+            #[unroll]
+            for j in 0..4 {
+                sum[j] = activate(sum[j] + b.0[j], kind);
+            }
+        }
+        unsafe { *dst.add(pos as usize).cast::<F32x4>() = F32x4(sum) };
     }
 }
 

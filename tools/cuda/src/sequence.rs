@@ -206,10 +206,20 @@ pub unsafe fn attention(
     }
 }
 
+// Sum two independent reductions across a lane bit with a single shuffle.
+// The low lanes keep the first result and high lanes keep the second.
+#[inline(always)]
+fn fold_pair(a: f32, b: f32, bit: u32) -> f32 {
+    let low = warp::lane_id() & bit == 0;
+    let keep = if low { a } else { b };
+    let send = if low { b } else { a };
+    keep + warp::shuffle_xor_f32(send, bit)
+}
+
 /// # Safety
 /// Same storage as attention, with width 256, 1..=128 tokens and 16-byte
 /// aligned Q, K, V and output. Launch 256 threads per block with
-/// batch * heads * ceil(tokens / 2) blocks in one dimension.
+/// batch * heads * ceil(tokens / 4) blocks in one dimension.
 #[kernel]
 pub unsafe fn attention_short(
     q: *const f32,
@@ -224,22 +234,16 @@ pub unsafe fn attention_short(
     scale: f32,
 ) {
     let _ = width;
-    static mut SCORES: SharedArray<f32, 258> = SharedArray::UNINIT;
-    static mut PARTS: SharedArray<F32x4, 512> = SharedArray::UNINIT;
+    static mut SCORES: SharedArray<f32, 516> = SharedArray::UNINIT;
+    static mut PARTS: SharedArray<F32x4, 1024> = SharedArray::UNINIT;
     let scores = unsafe { SharedArray::as_raw_mut_ptr(&raw mut SCORES) };
     let parts = unsafe { SharedArray::as_raw_mut_ptr(&raw mut PARTS) };
     let tile = thread::blockIdx_x();
-    let pairs = tokens.div_ceil(2);
-    let head_row = tile / pairs;
+    let down = tokens.div_ceil(4);
+    let head_row = tile / down;
     let head = head_row % heads;
     let batch = head_row / heads;
-    let t0 = (tile % pairs) * 2;
-    // Repeat the last query for an odd tail and suppress its duplicate store.
-    let t1 = (t0 + 1).min(tokens - 1);
-    let q0 = ((batch * tokens + t0) * heads + head) * 64;
-    let q1 = ((batch * tokens + t1) * heads + head) * 64;
-    let bias0 = (head_row * tokens + t0) * tokens;
-    let bias1 = (head_row * tokens + t1) * tokens;
+    let start = tile % down * 4;
     let base = (batch * tokens * kv_heads + head / (heads / kv_heads)) * 64;
     let stride = kv_heads * 64;
     let q = q.cast::<F32x4>();
@@ -250,55 +254,68 @@ pub unsafe fn attention_short(
     let lane = warp::lane_id();
     let warp = tid / 32;
 
-    // Each warp computes two scores at once. Its lanes keep the two
-    // queries in registers while the warp advances through 16 keys.
-    let mut a = [[0.0; 4]; 2];
-    let mut b = [[0.0; 4]; 2];
+    // All eight warps hold identical copies of the four queries.
+    let mut queries = [[[0.0; 4]; 2]; 4];
     #[unroll]
-    for i in 0..2 {
-        let d = lane + i as u32 * 32;
-        a[i] = unsafe { (*q.add((q0 + d) as usize)).0 };
-        b[i] = unsafe { (*q.add((q1 + d) as usize)).0 };
+    for r in 0..4 {
+        let token = (start + r as u32).min(tokens - 1);
+        let first = ((batch * tokens + token) * heads + head) * 64 + lane;
+        #[unroll]
+        for i in 0..2 {
+            queries[r][i] = unsafe { (*q.add((first + i as u32 * 32) as usize)).0 };
+        }
     }
+
     #[unroll(4)]
     for j in 0..16u32 {
         let key = warp + j * 8;
-        let mut x = f32::NEG_INFINITY;
-        let mut y = f32::NEG_INFINITY;
         if key < tokens {
-            let mut u = 0.0;
-            let mut w = 0.0;
+            let mut dots = [0.0; 4];
             #[unroll]
             for i in 0..2 {
                 let offset = base + key * stride + lane + i as u32 * 32;
-                let r = unsafe { (*k.add(offset as usize)).0 };
+                let values = unsafe { (*k.add(offset as usize)).0 };
                 #[unroll]
                 for c in 0..4 {
-                    u = fma_rn_f32(a[i][c], r[c], u);
-                    w = fma_rn_f32(b[i][c], r[c], w);
+                    #[unroll]
+                    for r in 0..4 {
+                        dots[r] = fma_rn_f32(queries[r][i][c], values[c], dots[r]);
+                    }
                 }
             }
-            x = warp::reduce_sum_f32(u) * scale + unsafe { *bias.add((bias0 + key) as usize) };
-            y = warp::reduce_sum_f32(w) * scale + unsafe { *bias.add((bias1 + key) as usize) };
-        }
-        if lane == 0 {
-            unsafe {
-                *scores.add(key as usize) = x;
-                *scores.add((128 + key) as usize) = y;
+            // Same butterfly tree as reduce_sum_f32. Map query bits to
+            // lane bits 4 and 3, then reduce the remaining eight lanes.
+            let even = fold_pair(dots[0], dots[2], 16);
+            let odd = fold_pair(dots[1], dots[3], 16);
+            let mut sum = fold_pair(even, odd, 8);
+            sum += warp::shuffle_xor_f32(sum, 4);
+            sum += warp::shuffle_xor_f32(sum, 2);
+            sum += warp::shuffle_xor_f32(sum, 1);
+            if lane % 8 == 0 {
+                // Pad each row to put all four stores in distinct banks.
+                let pos = lane / 8 * 129 + key;
+                unsafe { *scores.add(pos as usize) = sum * scale };
             }
         }
     }
     thread::sync_threads();
 
-    // Normalize one complete row in each of the first two warps.
-    if warp < 2 {
-        let first = warp * 128 + lane;
-        let mut p = [0.0; 4];
+    // Add each row's mask with contiguous reads and normalize in one warp.
+    if warp < 4 {
+        let token = (start + warp).min(tokens - 1);
+        let mask = (head_row * tokens + token) * tokens;
+        let first = warp * 129;
+        let mut p = [f32::NEG_INFINITY; 4];
         let mut peak = f32::NEG_INFINITY;
         #[unroll]
         for i in 0..4 {
-            p[i] = unsafe { *scores.add((first + i as u32 * 32) as usize) };
-            peak = peak.max(p[i]);
+            let key = lane + i as u32 * 32;
+            if key < tokens {
+                p[i] = unsafe {
+                    *scores.add((first + key) as usize) + *bias.add((mask + key) as usize)
+                };
+                peak = peak.max(p[i]);
+            }
         }
         peak = warp::reduce_max_f32(peak);
         let mut norm = 0.0;
@@ -314,55 +331,54 @@ pub unsafe fn attention_short(
         norm = warp::reduce_sum_f32(norm);
         let inv = if norm == 0.0 { 0.0 } else { 1.0 / norm };
         if lane == 0 {
-            unsafe { *scores.add((256 + warp) as usize) = norm };
+            unsafe { *scores.add((first + 128) as usize) = norm };
         }
         #[unroll]
         for i in 0..4 {
-            unsafe { *scores.add((first + i as u32 * 32) as usize) = p[i] * inv };
+            unsafe { *scores.add((first + lane + i as u32 * 32) as usize) = p[i] * inv };
         }
     }
     thread::sync_threads();
 
-    // Four groups split the keys. Each lane handles four adjacent output
-    // channels with one vector read and eight independent FMAs per key.
+    // Four groups split the keys in the same order for all four rows.
     let col = tid % 64;
     let group = tid / 64;
-    let mut x = [0.0; 4];
-    let mut y = [0.0; 4];
-    #[unroll(8)]
+    let mut acc = [[0.0; 4]; 4];
+    #[unroll(4)]
     for j in 0..32u32 {
         let key = group + j * 4;
         if key < tokens {
-            let r = unsafe { (*v.add((base + key * stride + col) as usize)).0 };
-            let p = unsafe { *scores.add(key as usize) };
-            let s = unsafe { *scores.add((128 + key) as usize) };
+            let values = unsafe { (*v.add((base + key * stride + col) as usize)).0 };
             #[unroll]
-            for c in 0..4 {
-                x[c] = fma_rn_f32(p, r[c], x[c]);
-                y[c] = fma_rn_f32(s, r[c], y[c]);
+            for r in 0..4 {
+                let p = unsafe { *scores.add(r * 129 + key as usize) };
+                #[unroll]
+                for c in 0..4 {
+                    acc[r][c] = fma_rn_f32(p, values[c], acc[r][c]);
+                }
             }
         }
     }
-    unsafe {
-        *parts.add(tid as usize) = F32x4(x);
-        *parts.add((256 + tid) as usize) = F32x4(y);
+    #[unroll]
+    for r in 0..4 {
+        unsafe { *parts.add(r * 256 + tid as usize) = F32x4(acc[r]) };
     }
     thread::sync_threads();
-    if tid < 128 && (tid < 64 || t1 != t0) {
-        let row = tid / 64;
-        let dst = if row == 0 { q0 } else { q1 };
+    let token = start + group;
+    if token < tokens {
         let mut total = [0.0; 4];
         // A fully masked row must stay zero even if a V entry is nonfinite.
-        if unsafe { *scores.add((256 + row) as usize) } != 0.0 {
+        if unsafe { *scores.add((group * 129 + 128) as usize) } != 0.0 {
             #[unroll]
             for i in 0..4u32 {
-                let part = unsafe { (*parts.add((row * 256 + i * 64 + col) as usize)).0 };
+                let part = unsafe { (*parts.add((group * 256 + i * 64 + col) as usize)).0 };
                 #[unroll]
                 for c in 0..4 {
                     total[c] += part[c];
                 }
             }
         }
-        unsafe { *out.add((dst + col) as usize) = F32x4(total) };
+        let dst = ((batch * tokens + token) * heads + head) * 64 + col;
+        unsafe { *out.add(dst as usize) = F32x4(total) };
     }
 }

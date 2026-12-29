@@ -20,6 +20,8 @@ python tools/cuda/regenerate.py --check
 
 The first run builds the compiler backend. Both builds share this crate's lockfile and Cargo cache. `--check` rebuilds both bundles and compares the text without replacing either file. Commit the generated PTX with its sources. Keep kernel argument order, types and launch dimensions in sync with the [Rust scheduler](../../src/cuda/schedule.rs).
 
+CI runs `python tools/cuda/regenerate.py --verify-sources` to check the source digest at the top of each bundle without installing the compiler. Run `--check` locally for a full rebuild and comparison.
+
 When finished, run `cargo clean --manifest-path tools/cuda/Cargo.toml --target-dir tools/cuda/target` from the repository root to remove only the default device build cache. Leave shared caches in place.
 
 ## Test

@@ -6,6 +6,8 @@
 
 mod abi;
 mod fuse;
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", feature = "wgpu"))]
+mod heads;
 #[cfg(test)]
 mod panel_tests;
 mod schedule;
@@ -37,9 +39,21 @@ impl Backend for Cuda {
     }
 
     fn compile_imported(&self, plan: ImportedPlan) -> Result<Box<dyn Executable>> {
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64", feature = "wgpu"))]
+        let (plan, layouts) = {
+            let mut plan = plan;
+            let layouts = heads::fuse(&mut plan.0);
+            (plan, layouts)
+        };
         let single = fuse::single_use(&plan.0);
         let mut plan = plan.finish()?;
         let (ops, words) = schedule::lower(&plan, &[])?;
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64", feature = "wgpu"))]
+        let ops = {
+            let mut ops = ops;
+            heads::apply(&plan, &mut ops, layouts);
+            ops
+        };
         let mut launches = fuse::fuse(&single, ops);
         let ctx = device()?;
         if ctx.compute_capability()? >= (8, 0) {
@@ -113,6 +127,9 @@ impl Program {
     ) -> Result<Box<dyn Executable>> {
         const KERNELS: &str = include_str!("kernels.ptx");
         const TENSOR: &str = include_str!("tensor.ptx");
+        let processors =
+            ctx.attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)?;
+        let (launches, workspace) = schedule::split(launches, plan.slots.len(), processors as u32);
         abi::verify(&[KERNELS, TENSOR], &launches)?;
         let name = format!("{} (CUDA)", ctx.name()?);
         let stream = ctx.new_stream()?;
@@ -137,7 +154,7 @@ impl Program {
             })
             .collect::<Result<Vec<_>>>()?;
         let upload = (|| {
-            let slots = plan
+            let mut slots = plan
                 .slots
                 .iter()
                 .map(|slot| match &slot.initial {
@@ -146,6 +163,9 @@ impl Program {
                 })
                 .collect::<Result<Vec<_>, _>>()
                 .context("could not allocate CUDA plan storage")?;
+            if workspace > 0 {
+                slots.push(stream.alloc_zeros(workspace)?);
+            }
             let layouts = (!words.is_empty())
                 .then(|| stream.clone_htod(&words))
                 .transpose()?;

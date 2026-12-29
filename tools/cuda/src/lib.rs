@@ -8,6 +8,8 @@ pub mod panels;
 use cuda_device::{float, kernel, thread};
 
 #[cfg(not(feature = "tensor"))]
+pub mod attention;
+#[cfg(not(feature = "tensor"))]
 pub mod audio;
 #[cfg(not(feature = "tensor"))]
 pub mod conv;
@@ -23,6 +25,8 @@ pub mod map;
 pub mod matmul;
 #[cfg(not(feature = "tensor"))]
 pub mod reduce;
+#[cfg(not(feature = "tensor"))]
+pub mod rotary;
 #[cfg(not(feature = "tensor"))]
 pub mod sequence;
 #[cfg(not(feature = "tensor"))]

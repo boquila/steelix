@@ -1,6 +1,7 @@
 """Rebuild the CUDA kernels bundled with Steelix."""
 
 import argparse
+import hashlib
 import os
 from pathlib import Path
 import subprocess
@@ -8,6 +9,18 @@ import subprocess
 HERE = Path(__file__).resolve().parent
 BUNDLES = HERE.parents[1] / "src/cuda"
 CARGO = ["cargo", "+1.99.1"]
+KERNELS = BUNDLES / "kernels.ptx"
+TENSOR = BUNDLES / "tensor.ptx"
+
+
+def source_stamp():
+    """Track changes to the complete device crate, independent of checkout line endings."""
+    digest = hashlib.sha256()
+    files = [HERE / "Cargo.toml", HERE / "Cargo.lock", *sorted((HERE / "src").rglob("*.rs"))]
+    for path in files:
+        digest.update(path.relative_to(HERE).as_posix().encode() + b"\0")
+        digest.update(path.read_text(encoding="utf-8").encode() + b"\0")
+    return "// Steelix device crate SHA-256 " + digest.hexdigest() + "\n"
 
 
 def build(arch, *flags):
@@ -32,8 +45,17 @@ def build(arch, *flags):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--check", action="store_true", help="fail if the bundled PTX differs")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--check", action="store_true", help="rebuild and fail if the bundled PTX differs")
+    mode.add_argument("--verify-sources", action="store_true", help="check the source stamps without compiling")
     args = parser.parse_args()
+    stamp = source_stamp()
+    if args.verify_sources:
+        for path in (KERNELS, TENSOR):
+            with path.open(encoding="utf-8") as ptx:
+                if ptx.readline() != stamp:
+                    raise SystemExit(f"Stale {path}. Run python tools/cuda/regenerate.py.")
+        return
     # Check the lockfile before cargo-oxide's initial metadata query.
     subprocess.run(
         [*CARGO, "metadata", "--format-version", "1", "--locked"],
@@ -42,8 +64,8 @@ def main():
     # Both builds write the same intermediate. Read each immediately and
     # finish both builds before changing either bundled file.
     outputs = {
-        BUNDLES / "kernels.ptx": build("sm_75"),
-        BUNDLES / "tensor.ptx": build("sm_80", "--features", "tensor"),
+        KERNELS: stamp + build("sm_75"),
+        TENSOR: stamp + build("sm_80", "--features", "tensor"),
     }
     for path, text in outputs.items():
         if path.exists() and path.read_text(encoding="utf-8") == text:

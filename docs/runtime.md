@@ -12,7 +12,7 @@ Windows prefers discrete Vulkan unless you set `WGPU_BACKEND`. CPU workers prefe
 
 ## CUDA
 
-Use `cargo build --features cuda` for CPU, WGPU and CUDA together. Use `--no-default-features --features cuda` for CPU and CUDA. The default build keeps CPU and WGPU.
+In a checkout of this branch, use `cargo build --features cuda` for CPU, WGPU and CUDA together. Use `--no-default-features --features cuda` for CPU and CUDA. The default build keeps CPU and WGPU.
 
 CUDA needs Linux or Windows, an NVIDIA GPU with compute capability 7.5 or later and a driver supporting CUDA 12 or later. Set `CUDA_VISIBLE_DEVICES` before starting the process to choose the first visible GPU. The driver compiles the bundled [Rust kernels](../tools/cuda/README.md) at load time. Inference requires no CUDA Toolkit.
 
@@ -31,6 +31,8 @@ fn main() -> steelix::Result<()> {
 ```
 
 Reuse a session for a fixed input shape. Steelix keeps weights and working buffers on the GPU and replays the operation sequence as a CUDA graph. A missing driver, unsupported operation or data-dependent shape returns an error at load time. CPU and WGPU can still be selected explicitly.
+
+On GPUs with compute capability 8.0 or later, eligible matrix products use Tensor Cores, the GPU?s matrix units. Steelix packs a constant matrix only when each weight fits exactly in the 16-bit BF16 format. It splits each 32-bit input into three parts and accumulates their products in 32-bit floats. Rounding and the treatment of very small values can differ from CPU and WGPU.
 
 Run `cargo test --locked --features cuda --test inference on_cuda -- --ignored --test-threads=1` to check a local GPU with the included models.
 
@@ -204,9 +206,10 @@ Slot sizes are capacities in floats. Step lengths specify output size. Copies ca
 | --- | --- |
 | [Importer](../src/import.rs) | Resolves shapes, packs weights, uses channels-last spatial storage and fuses Conv/Sigmoid/Mul into Conv with SiLU. |
 | [Memory planner](../src/arena.rs) | CPU and Vulkan HAL reuse ranges after the last read. Other backends reuse whole slots. Outputs stay live through readback. |
-| [Caller-built plans](../src/backend/direct.rs) | CPU and WGPU check slot capacities, shapes, buffer lengths and lookup indices. |
+| [Caller-built plans](../src/backend/direct.rs) | CPU, WGPU and CUDA check slot capacities, shapes, buffer lengths and lookup indices. |
 | [CPU](../src/cpu) | Reuses Rayon workers, tensors and AVX-512 packed weights. Eligible 3×3 filters share Winograd scratch storage. |
 | [WGPU](../src/gpu) | Reuses pipelines, bind groups and buffers. Portable WGPU records one pass per call. Fused attention avoids the full score matrix. |
+| [CUDA](../src/cuda) | Runs a fixed sequence of Rust kernels using a private stream and a reusable graph. Large dot products with few output tiles share up to 8 MiB of temporary storage. |
 | [Vulkan upload](../src/gpu/replay/weights.rs) | Reuses CPU filter storage. Large uploads overlap CPU preparation and GPU copies across two pages (8 MiB total), freed before inference. |
 | [Vulkan HAL](../src/gpu/replay.rs) | Compatible Windows and Linux devices replay commands, grouping independent dispatches and reusing storage. Oversized buffers trigger a smaller layout, then portable WGPU. |
 | [Classifier fusion](../src/import/fold.rs) | Combines matrix multiplication and maximum selection per clip when only the highest score matters. |

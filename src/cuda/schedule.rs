@@ -19,13 +19,37 @@ impl Launch {
     }
 }
 
-// Only rewrite exclusive constants in owned imported plans. A BF16 value
-// is an FP32 number whose low 16 bits are zero. Packing these in pairs
-// halves the transfer and resident memory without rounding any weight.
+// A finite FP32 number is exactly representable in BF16 when its lower
+// 16 bits are zero. An OR reduction lets the compiler check several at once.
+fn exact_bf16(values: &[f32]) -> bool {
+    values.iter().fold(0u32, |bad, x| {
+        bad | (x.to_bits() & 0xffff) | u32::from(!x.is_finite())
+    }) == 0
+}
+
+// Each pair of rows becomes one row of packed words. Load a complete
+// chunk before writing it, as the first output row overlaps its input.
+fn pack_rows(weights: &mut Vec<f32>, n: usize) {
+    for row in 0..weights.len() / (2 * n) {
+        for col in (0..n).step_by(32) {
+            let src = row * 2 * n + col;
+            let low = &weights[src..][..32];
+            let high = &weights[src + n..][..32];
+            let packed: [f32; 32] = std::array::from_fn(|j| {
+                f32::from_bits((low[j].to_bits() >> 16) | high[j].to_bits())
+            });
+            weights[row * n + col..][..32].copy_from_slice(&packed);
+        }
+    }
+    weights.truncate(weights.len() / 2);
+}
+
+// Only rewrite exclusive constants in owned imported plans. Each task
+// owns both the matrix and its launch and needs no second matrix buffer.
 pub(super) fn pack(plan: &mut Plan, launches: &mut [Launch]) {
     use rayon::prelude::*;
     let uses = plan.uses();
-    let mut widths = vec![0; plan.slots.len()];
+    let mut candidates: Vec<_> = (0..plan.slots.len()).map(|_| None).collect();
     for op in launches {
         if op.entry != "matmul_pipeline" {
             continue;
@@ -37,53 +61,99 @@ pub(super) fn pack(plan: &mut Plan, launches: &mut [Launch]) {
         let Some(weights) = &plan.slots[id].initial else {
             continue;
         };
-        if uses[id] != 1
-            || m < 32
-            || !k.is_multiple_of(128)
-            || !n.is_multiple_of(32)
-            || weights.len() != k as usize * n as usize
-            || !weights.iter().take(32).all(|x| x.to_bits() & 0xffff == 0)
-            || !weights
-                .iter()
-                .all(|x| x.is_finite() && x.to_bits() & 0xffff == 0)
+        if uses[id] == 1
+            && m >= 32
+            && k.is_multiple_of(128)
+            && n.is_multiple_of(32)
+            && op.blocks == m.div_ceil(64) * n.div_ceil(64)
+            && weights.len() >= 32
+            && weights.len() == k as usize * n as usize
+            && exact_bf16(&weights[..32])
         {
-            continue;
+            candidates[id] = Some(op);
         }
-        widths[id] = n as usize;
-        op.entry = "matmul_panels";
-        op.blocks = m.div_ceil(16) * (n / 32);
-        op.buffers.remove(2);
-        op.params.pop();
     }
-    if widths.iter().any(|&width| width != 0) {
-        plan.slots.par_iter_mut().zip(widths).for_each(|(slot, n)| {
-            if n == 0 {
+    if candidates.iter().all(Option::is_none) {
+        return;
+    }
+    plan.slots
+        .par_iter_mut()
+        .zip(candidates)
+        .for_each(|(slot, op)| {
+            let Some(op) = op else { return };
+            let weights = slot.initial.as_mut().unwrap();
+            if !exact_bf16(&weights[32..]) {
                 return;
             }
-            let data = slot.initial.as_mut().unwrap();
-            for i in 0..data.len() / (2 * n) {
-                for j in 0..n {
-                    let a = data[2 * i * n + j].to_bits();
-                    let b = data[(2 * i + 1) * n + j].to_bits();
-                    data[i * n + j] = f32::from_bits(a >> 16 | b);
-                }
-            }
-            data.truncate(data.len() / 2);
-            slot.size = data.len();
+            let (m, n) = (op.params[0], op.params[2]);
+            pack_rows(weights, n as usize);
+            slot.size = weights.len();
+            op.entry = "matmul_panels";
+            op.blocks = m.div_ceil(16) * (n / 32);
+            op.buffers.remove(2);
+            op.params.pop();
         });
-    }
 }
 
 // Plain products and pointwise convolutions use the same matrix tiles.
 // The no-bias mode takes a dummy, read-only pointer in the bias position.
 const NO_BIAS: u32 = 5;
 
+// For long dot products with fewer tiles than multiprocessors, give each
+// 256-term group its own block. The second launch adds the groups in their
+// original order. All products on this stream share at most 8 MiB of scratch.
+pub(super) fn split(
+    launches: Vec<Launch>,
+    scratch: usize,
+    processors: u32,
+) -> (Vec<Launch>, usize) {
+    const LIMIT: u32 = 8 * 1024 * 1024 / size_of::<f32>() as u32;
+    let mut result = Vec::with_capacity(launches.len());
+    let mut workspace = 0;
+    for mut op in launches {
+        if op.entry == "matmul_pipeline"
+            && op.blocks <= processors
+            && let &[m, k, n, kind] = op.params.as_slice()
+            && k >= 768
+        {
+            let batch = op.blocks / (m.div_ceil(64) * n.div_ceil(64));
+            let len = batch * m * n;
+            let parts = k.div_ceil(256);
+            if len <= LIMIT / parts {
+                workspace = workspace.max(len * parts);
+                let finish = Launch {
+                    entry: "matmul_finish",
+                    blocks: len.div_ceil(512),
+                    threads: 128,
+                    buffers: vec![scratch, op.buffers[2], op.buffers[3]],
+                    params: vec![len, k, n, kind],
+                    layout: None,
+                };
+                op.entry = "matmul_split";
+                op.blocks *= parts;
+                op.buffers.truncate(2);
+                op.buffers.push(scratch);
+                op.params[3] = len;
+                result.extend([op, finish]);
+                continue;
+            }
+        }
+        result.push(op);
+    }
+    (result, workspace as usize)
+}
+
 fn dense(step: &Step, m: u32, k: u32, n: u32, kind: Option<u32>) -> Option<Launch> {
     let batch = step.len as u32 / (m * n);
     let (entry, blocks) = if m <= 8 && k >= 32 {
         ("linear", batch * m * n.div_ceil(8))
-    } else if m >= 16 && n >= 16 && k.is_multiple_of(16) && n.is_multiple_of(4) {
-        ("matmul_pipeline", batch * m.div_ceil(64) * n.div_ceil(64))
+    } else if m >= 16 && n >= 16 && k.is_multiple_of(8) && n.is_multiple_of(4) {
+        let entry = if k.is_multiple_of(16) {
+            "matmul_pipeline"
+        } else {
+            "matmul_narrow"
+        };
+        (entry, batch * m.div_ceil(64) * n.div_ceil(64))
     } else {
         return None;
     };
@@ -336,6 +406,35 @@ fn launch(
                 vec![rows as u32, k as u32, n],
             )
         }
+        Op::Rotary {
+            width,
+            period,
+            prefix,
+        } => make(
+            "rotary",
+            (len / 2).div_ceil(256),
+            256,
+            vec![
+                len / 2,
+                (width / 2) as u32,
+                (period + prefix) as u32,
+                prefix as u32,
+            ],
+        ),
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64", feature = "wgpu"))]
+        Op::Attention64 {
+            tokens,
+            queries,
+            scale,
+        } => {
+            let queries = queries as u32;
+            make(
+                "attention64",
+                len / 64 / queries * queries.div_ceil(8),
+                256,
+                vec![tokens as u32, queries, 1, scale.to_bits()],
+            )
+        }
         Op::MultiHeadAttention {
             tokens,
             heads,
@@ -348,7 +447,7 @@ fn launch(
             let (entry, blocks) = if width == 256 && (32..=128).contains(&tokens) {
                 (
                     "attention_short",
-                    rows / tokens as u32 * (tokens as u32).div_ceil(2),
+                    rows / tokens as u32 * (tokens as u32).div_ceil(4),
                 )
             } else {
                 ("attention", rows)
@@ -537,9 +636,22 @@ fn launch(
             let [sy, sx] = c.stride.map(|v| v as u32);
             let [py, px] = c.pad.map(|v| v as u32);
             let pixels = len / oc;
+            // Each nonoverlapping horizontal patch and its filter taps are
+            // contiguous along [width, channel]. Flatten them into a single
+            // channel range without copying either tensor.
+            let (w, ic, kw, sx) = if c.groups == 1
+                && kw > 1
+                && sx == kw
+                && px == 0
+                && ow.checked_mul(kw) == Some(w)
+            {
+                (ow, ic * kw, 1, 1)
+            } else {
+                (w, ic, kw, sx)
+            };
             if c.groups == 1
-                && c.kernel == [1, 1]
-                && c.stride == [1, 1]
+                && [kh, kw] == [1, 1]
+                && [sy, sx] == [1, 1]
                 && c.pad == [0, 0]
                 && (h, w) == (oh, ow)
                 && let Some(product) = dense(step, pixels, ic, oc, Some(activation(c.activation)))
@@ -564,7 +676,7 @@ fn launch(
                 activation(c.activation),
             ];
             let rows = pixels / ow;
-            let three = c.kernel == [3, 3] && sy <= 2 && sx <= 2;
+            let three = [kh, kw] == [3, 3] && sy <= 2 && sx <= 2;
             if three && c.groups == ic as usize && ic == oc && oc.is_multiple_of(4) {
                 let tiles = rows * ow.div_ceil(2) * (oc / 4);
                 make("conv_depthwise", tiles.div_ceil(128), 128, args)

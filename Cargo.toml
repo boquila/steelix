@@ -27,6 +27,7 @@ include = [
 ]
 
 [package.metadata.docs.rs]
+features = ["cuda"]
 additional-targets = ["wasm32-unknown-unknown"]
 
 [features]

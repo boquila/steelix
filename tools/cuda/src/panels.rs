@@ -17,7 +17,10 @@ const WARPS: u32 = 4;
 fn split(x: f32, y: f32) -> (u32, u32, u32) {
     let high = cvt_rz_bf16x2_f32(x, y);
     let (a, b) = cvt_f32x2_bf16x2(high);
-    let (dx, dy) = (x - a, y - b);
+    // Keep an infinite leading term intact. Subtracting it from itself
+    // would introduce a spurious NaN into both residual products.
+    let dx = if x.is_finite() { x - a } else { 0. };
+    let dy = if y.is_finite() { y - b } else { 0. };
     let mid = cvt_bf16x2_f32(dx, dy);
     let (c, d) = cvt_f32x2_bf16x2(mid);
     let low = cvt_bf16x2_f32(dx - c, dy - d);

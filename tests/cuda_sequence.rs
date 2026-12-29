@@ -70,6 +70,8 @@ fn grouped_attention_rescales_across_tiles_and_handles_masked_rows() -> Result<(
         (2, 259, 4, 2, 13),
         (2, 11, 3, 1, 256),
         (2, 65, 4, 2, 256),
+        (1, 128, 3, 1, 256),
+        (1, 111, 8, 2, 256),
         (1, 7, 2, 2, 263),
     ] {
         let op = Op::MultiHeadAttention {
@@ -84,7 +86,7 @@ fn grouped_attention_rescales_across_tiles_and_handles_masked_rows() -> Result<(
         let kv = batch * tokens * kv_heads * width;
         let mut bias = data(batch * heads * tokens * tokens, 3);
         bias[..tokens].fill(f32::NEG_INFINITY);
-        // The last query has no partner in the two-query kernel.
+        // Check both partial and full final tiles.
         let last = bias.len() - tokens;
         bias[last..].fill(f32::NEG_INFINITY);
         if tokens > 256 {

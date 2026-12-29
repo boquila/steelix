@@ -69,6 +69,14 @@ fn main() -> steelix::Result<()> {
 
 Use `infer` for one flat `f32` input or [`run` for named, typed or multiple inputs](https://github.com/boquila/steelix/blob/main/docs/runtime.md#run-a-model). Both reuse buffers.
 
-**NVIDIA CUDA** is optional on Linux and Windows. Build with `--features cuda` and select `Session::builder().with_backend(steelix::cuda::Cuda)`. CPU and WGPU remain available. [CUDA setup and example](docs/runtime.md#cuda)
+### NVIDIA CUDA
+
+CUDA is available on the [CUDA branch](https://github.com/boquila/steelix/tree/feature/cuda) for Linux and Windows. To try it in your Rust project, use this dependency in place of the crates.io release.
+
+```sh
+cargo add steelix --git https://github.com/boquila/steelix.git --branch feature/cuda --features cuda
+```
+
+Select `Session::builder().with_backend(steelix::cuda::Cuda)`. CPU and WGPU remain available. [CUDA setup and example](https://github.com/boquila/steelix/blob/feature/cuda/docs/runtime.md#cuda)
 
 [Browser CPU and WebGPU](https://github.com/boquila/steelix/blob/main/docs/runtime.md#browser) · [CPU and WGPU setup](https://github.com/boquila/steelix/blob/main/docs/runtime.md) · [YOLO11n-seg example](https://github.com/boquila/steelix/blob/main/docs/runtime.md#verify-a-model) · [Run the benchmarks](https://github.com/boquila/steelix/blob/main/docs/performance-comparison.md#reproduce) · [AGPL-3.0-only](https://github.com/boquila/steelix/blob/main/LICENSE)

@@ -180,7 +180,12 @@ fn batched_products_and_padded_convolutions() -> Result<()> {
         (3, 1, 17, 131),
         (2, 43, 9, 3),
         (2, 65, 48, 68),
+        (2, 37, 24, 20),
+        (3, 73, 264, 28),
+        (1, 21, 136, 132),
         (3, 7, 67, 13),
+        (2, 65, 1040, 68),
+        (1, 21, 768, 44),
     ] {
         single(
             Op::MatMul { m, k, n },
@@ -224,6 +229,35 @@ fn batched_products_and_padded_convolutions() -> Result<()> {
         activation: Activation::Silu,
     };
     single(Op::Conv(c), 6 * 73, &[73 * 19, 19], 6 * 19)
+}
+
+#[test]
+#[ignore = "requires an NVIDIA CUDA device"]
+fn nonoverlapping_patches_and_long_pointwise_projections() -> Result<()> {
+    for (h, kh, kw, ic, oc) in [
+        (15, 3, 4, 3, 40),
+        (7, 1, 4, 4, 44),
+        (3, 1, 1, 1040, 36),
+        (7, 1, 1, 136, 20),
+        (4, 1, 1, 1024, 64),
+    ] {
+        let c = Conv {
+            input: [2, h, 7 * kw, ic],
+            output: [2, h / kh, 7, oc],
+            kernel: [kh, kw],
+            stride: [kh, kw],
+            pad: [0, 0],
+            groups: 1,
+            activation: Activation::Silu,
+        };
+        single(
+            Op::Conv(c),
+            c.input.iter().product(),
+            &[kh * kw * ic * oc, oc],
+            c.output.iter().product(),
+        )?;
+    }
+    Ok(())
 }
 
 #[test]
