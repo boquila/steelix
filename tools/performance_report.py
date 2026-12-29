@@ -1,7 +1,5 @@
 """Render the comparison from raw records without running model inference."""
 
-import gzip
-import json
 from math import ceil
 from statistics import median
 
@@ -9,7 +7,7 @@ import batch_scaling
 import heap_counts
 import latency_plot
 import performance_gate
-from benchmark_io import save_csv, valid_timing, write_csv
+from benchmark_io import save_bytes, save_csv, save_study, valid_timing
 from study import MANIFEST, SPECIESNET
 
 RUNTIMES = {"steelix": "Steelix", "ort": "ONNX Runtime"}
@@ -1010,17 +1008,12 @@ def publish(data, docs, *, other=False, pinned=False):
     rows = [trial_row(t, model=model if separate else None) for model, _ in results
             for group in (model, model.get("windows_webgpu", {}), model.get("cuda", {}), model.get("ort_cuda", {}))
             for t in group.get("trials", [])]
-    with (docs / f"{stem}.csv").open("w", encoding="utf-8", newline="") as file:
-        write_csv(file, rows)
     if other:
         import other as study
 
-        raw = json.dumps(data, separators=(",", ":"), allow_nan=False).encode()
-        (docs / f"{stem}.json.gz").write_bytes(gzip.compress(raw, mtime=0))
         report = study.document(results, models)
     else:
-        (docs / f"{stem}.json").write_text(
-            json.dumps(data, indent=2) + "\n", encoding="utf-8", newline="\n"
-        )
         report = document(results)
-    (docs / f"{stem}.md").write_text(report, encoding="utf-8", newline="\n")
+    save_csv(docs / f"{stem}.csv", rows)
+    save_study(data, docs / (f"{stem}.json.gz" if other else f"{stem}.json"))
+    save_bytes(docs / f"{stem}.md", report.encode())

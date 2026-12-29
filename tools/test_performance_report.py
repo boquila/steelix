@@ -150,9 +150,30 @@ class ProvenanceTests(unittest.TestCase):
         self.data = json.loads((DOCS / f"{STEM}.json").read_bytes())
         self.out = Path(self.enterContext(tempfile.TemporaryDirectory()))
         for target in ("performance_report.plots", "performance_report.overview", "performance_gate.chart",
-                       "performance_gate.validate_build",
-                       "batch_scaling.suite_chart", "latency_plot.paired", "cuda_report.chart", "sys.stdout"):
+                       "batch_scaling.suite_chart", "latency_plot.paired", "cuda_report.chart"):
             self.enterContext(patch(target))
+
+    def test_redraw_leaves_unchanged_data_files_untouched(self):
+        other = json.loads(gzip.decompress((DOCS / "other.json.gz").read_bytes()))
+
+        def redraw():
+            publish(self.data, self.out, pinned=True)
+            publish(other, self.out, other=True, pinned=True)
+
+        redraw()
+        archive = self.out / "other.json.gz"
+        original = archive.read_bytes()
+        alternate = gzip.compress(gzip.decompress(original), compresslevel=1, mtime=123)
+        self.assertNotEqual(alternate, original)
+        archive.write_bytes(alternate)
+        paths = (self.out / f"{STEM}.json", self.out / f"{STEM}.csv", self.out / "other.csv", archive)
+        stamp = 1_600_000_000
+        for path in paths:
+            os.utime(path, (stamp, stamp))
+        redraw()
+        for path in paths:
+            self.assertEqual(path.stat().st_mtime, stamp, path.name)
+        self.assertEqual(archive.read_bytes(), alternate)
 
     def test_paired_study_keeps_the_published_reports_and_csv(self):
         publish(self.data, self.out, pinned=True)
@@ -171,7 +192,8 @@ class ProvenanceTests(unittest.TestCase):
             model["cuda"].update(cuda)
         publish(self.data, self.out, pinned=True)
         summary = self.out / "comparison.csv"
-        compare_models(self.data, models, (1, 4, 8), summary)
+        with patch("sys.stdout"):
+            compare_models(self.data, models, (1, 4, 8), summary)
 
         for path in (summary, self.out / f"{STEM}.csv"):
             with path.open(encoding="utf-8", newline="") as stream:

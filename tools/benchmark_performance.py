@@ -14,7 +14,7 @@ import benchmark_load
 import heap_counts
 import other
 import webgpu_trace
-from benchmark_io import checked_outputs, runner_env, valid_timing
+from benchmark_io import checked_outputs, runner_env, save_study, valid_timing
 from study import (
     DATA,
     DIRECTORY,
@@ -619,7 +619,6 @@ def measure(model, args, binaries, windows=None, cuda=None, *, baseline=None):
 def _measure(model, args, binaries, windows, cuda, baseline, cache, directory):
     import numpy as np
     import PIL
-    import benchmark_ort_cuda as supplement
     from performance_gate import valid_outputs, validate_inputs
 
     import onnx
@@ -861,7 +860,7 @@ def _measure(model, args, binaries, windows, cuda, baseline, cache, directory):
     if progress is not None:
         if progress.original:
             data["ort_control"] = progress.original
-        supplement.save(data, directory / f"{model}.json")
+        save_study(data, directory / f"{model}.json")
         progress.path.unlink(missing_ok=True)
     return data
 
@@ -1012,8 +1011,7 @@ def finish_study(result, output, *, cuda, windows, existing=False):
             if any(("cuda" in m and not cuda) or ("windows_webgpu" in m and not windows)
                    for m in previous["models"]):
                 output = development
-        output.parent.mkdir(exist_ok=True, parents=True)
-        supplement.save(result, output)
+        save_study(result, output)
     if missing and windows:
         result = supplement.measure(result, None, output, missing)
     if missing and not windows:

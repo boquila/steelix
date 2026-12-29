@@ -8,14 +8,14 @@ from math import isfinite, prod
 import os
 from pathlib import Path
 import re
-from tempfile import NamedTemporaryFile, TemporaryDirectory
+from tempfile import TemporaryDirectory
 
 import benchmark_load
 import benchmark_performance as suite
 import performance_gate as gate
 import study
 import webgpu_trace
-from benchmark_io import valid_timing
+from benchmark_io import save_study as save, valid_timing
 
 PROVIDER = "CUDAExecutionProvider"
 PROFILE = "FP32 inputs (CUDA defaults, TF32 allowed)"
@@ -453,16 +453,6 @@ def measure(base, binary, output, names=suite.MODELS, sizes=suite.BATCHES):
         raise ValueError("Host or binary changed during measurement")
     print(f"{'Complete' if finished else 'Partial'} · {output}")
     return base
-
-
-def save(base, output):
-    partial = NamedTemporaryFile(dir=output.parent, delete=False)
-    try:
-        with partial:
-            partial.write((json.dumps(base, indent=2, allow_nan=False) + "\n").encode())
-        Path(partial.name).replace(output)
-    finally:
-        Path(partial.name).unlink(missing_ok=True)
 
 
 def without_cuda(data):
