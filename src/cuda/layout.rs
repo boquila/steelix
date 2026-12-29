@@ -1,17 +1,15 @@
-//! Fold layout changes around rotary embeddings and attention before slot reuse.
+//! Fuse private channel joins, rotations and attention layouts before slot reuse.
 use super::schedule::Launch;
-use crate::backend::{
-    Op, Plan, attention,
-    rotary::{self, Layout},
-};
+use crate::backend::{MAX_ELEMENTS, Op, Plan, attention, rotary};
 
 #[derive(Clone, Copy)]
-pub(super) enum Heads {
-    Rotary(Layout),
+pub(super) enum Layout {
+    Rotary(rotary::Layout),
+    Joined([u32; 2]),
     Interleaved(usize),
 }
 
-pub(super) fn fuse(plan: &mut Plan) -> Vec<(usize, Heads)> {
+pub(super) fn fuse(plan: &mut Plan) -> Vec<(usize, Layout)> {
     rotary::fuse(plan);
     // The shared matcher can also produce a causal cache operation for a
     // single query over more than 320 keys. Keep those plans unfused.
@@ -26,12 +24,24 @@ pub(super) fn fuse(plan: &mut Plan) -> Vec<(usize, Heads)> {
     }) {
         attention::fuse(plan);
     }
-    if !plan
-        .steps
-        .iter()
-        .any(|s| matches!(s.op, Op::Rotary { width: 64, .. } | Op::Attention64 { .. }))
+    let has_copies = plan.steps.windows(2).any(|p| {
+        matches!(p[0].op, Op::Copy { width, dst_pitch, .. } if width < dst_pitch)
+            && matches!(p[1].op, Op::Conv(_))
+    });
+    if !has_copies
+        && !plan
+            .steps
+            .iter()
+            .any(|s| matches!(s.op, Op::Rotary { width: 64, .. } | Op::Attention64 { .. }))
     {
         return Vec::new();
+    }
+    let mut writes = Vec::new();
+    if has_copies {
+        writes.resize(plan.slots.len(), 0);
+        for step in &plan.steps {
+            writes[step.dst] += 1;
+        }
     }
     let uses = plan.uses();
     let producer = plan.producers();
@@ -50,15 +60,20 @@ pub(super) fn fuse(plan: &mut Plan) -> Vec<(usize, Heads)> {
             plan.steps[i].dst = plan.steps[i + 1].dst;
             skip[value] = true;
             skip[i + 1] = true;
-            layouts[i] = Some(Heads::Interleaved(heads));
+            layouts[i] = Some(Layout::Interleaved(heads));
         } else if let Some((step, layout, chain)) = rotary::pattern(plan, i, &uses, &producer)
             && chain.iter().all(|&j| !skip[j])
         {
             for j in chain {
                 skip[j] = true;
             }
-            layouts[i] = Some(Heads::Rotary(layout));
+            layouts[i] = Some(Layout::Rotary(layout));
             plan.steps[i] = step;
+        } else if let Some((src, widths)) = joined(plan, i, &uses, &writes, &producer) {
+            let count = writes[plan.steps[i].src[0]];
+            skip[i - count..i].fill(true);
+            plan.steps[i].src = src;
+            layouts[i] = Some(Layout::Joined(widths));
         }
     }
     let mut drops = skip.iter();
@@ -73,17 +88,123 @@ pub(super) fn fuse(plan: &mut Plan) -> Vec<(usize, Heads)> {
         .collect()
 }
 
-// The scalar rotation path is the default for direct plans and other widths.
+// Only erase a concatenation which completely fills a private slot directly
+// before its pointwise convolution. Keep split-K parallelism on long dots.
+fn joined(
+    plan: &Plan,
+    i: usize,
+    uses: &[usize],
+    writes: &[usize],
+    last: &[Option<usize>],
+) -> Option<(Vec<usize>, [u32; 2])> {
+    let step = &plan.steps[i];
+    let Op::Conv(c) = step.op else { return None };
+    let &[cat, weight, bias] = step.src.as_slice() else {
+        return None;
+    };
+    let [batch, h, w, k] = c.input;
+    let rows = batch.checked_mul(h)?.checked_mul(w)?;
+    let n = c.output[3];
+    let count = *writes.get(cat)?;
+    if c.groups != 1
+        || c.kernel != [1, 1]
+        || c.stride != [1, 1]
+        || c.pad != [0, 0]
+        || c.input[..3] != c.output[..3]
+        || rows < 16
+        || n < 16
+        || !n.is_multiple_of(4)
+        || k >= super::matrix::SPLIT_K_MIN as usize
+        || !k.is_multiple_of(16)
+        || !(2..=3).contains(&count)
+        || uses[cat] != 1
+        || cat == plan.input
+        || plan.slots[cat].initial.is_some()
+        || plan.slots[cat].size > MAX_ELEMENTS
+        || plan.slots[cat].size != rows.checked_mul(k)?
+        || plan.slots[weight].size != k.checked_mul(n)?
+        || plan.slots[bias].size != n
+        || step.len != rows.checked_mul(n)?
+        || plan.slots[step.dst].size != step.len
+        || step.src.contains(&step.dst)
+    {
+        return None;
+    }
+
+    // Require a complete, ordered partition. Each source row starts at
+    // channel zero, so a 16-channel tile can never straddle two sources.
+    let start = i.checked_sub(count)?;
+    let mut sources = [0; 3];
+    let mut widths = [0; 3];
+    let mut offset = 0usize;
+    for (j, copy) in plan.steps[start..i].iter().enumerate() {
+        let Op::Copy {
+            rows: r,
+            width,
+            from: 0,
+            to,
+            src_pitch,
+            dst_pitch,
+        } = copy.op
+        else {
+            return None;
+        };
+        let &[id] = copy.src.as_slice() else {
+            return None;
+        };
+        if copy.dst != cat
+            || copy.len != plan.slots[cat].size
+            || r != rows
+            || width == 0
+            || !width.is_multiple_of(16)
+            || src_pitch != width
+            || dst_pitch != k
+            || to != offset
+            || plan.slots[id].size != rows.checked_mul(width)?
+            || last[id].is_some_and(|t| t >= start)
+            || step.src.contains(&id)
+            || sources[..j].contains(&id)
+            || id == step.dst
+        {
+            return None;
+        }
+        widths[j] = width as u32;
+        offset = offset.checked_add(width)?;
+        sources[j] = id;
+    }
+    if offset != k {
+        return None;
+    }
+    let mut src = Vec::with_capacity(count + 2);
+    src.extend([sources[0], weight, bias]);
+    src.extend_from_slice(&sources[1..count]);
+    Some((src, [widths[0], widths[1]]))
+}
+
 // Specialize the marked launches before any lowering pass changes their order.
-pub(super) fn apply(plan: &Plan, ops: &mut [Launch], layouts: Vec<(usize, Heads)>) {
+pub(super) fn apply(plan: &Plan, ops: &mut [Launch], layouts: Vec<(usize, Layout)>) {
     for (i, layout) in layouts {
         let layout = match layout {
-            Heads::Interleaved(heads) => {
+            Layout::Interleaved(heads) => {
                 debug_assert_eq!(ops[i].entry, "attention64");
                 ops[i].params[2] = heads as u32;
                 continue;
             }
-            Heads::Rotary(layout) => layout,
+            Layout::Joined(widths) => {
+                let step = &plan.steps[i];
+                let [a, weight, bias, b, rest @ ..] = step.src.as_slice() else {
+                    unreachable!("missing joined channels")
+                };
+                let op = &mut ops[i];
+                debug_assert_eq!(op.entry, "matmul_pipeline");
+                op.entry = "matmul_join";
+                op.buffers.clear();
+                op.buffers
+                    .extend([*a, *b, *rest.first().unwrap_or(a), *weight, *bias, step.dst]);
+                op.params.extend(widths);
+                continue;
+            }
+            Layout::Rotary(layout) => layout,
         };
         let step = &plan.steps[i];
         let Op::Rotary {

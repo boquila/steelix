@@ -1,4 +1,5 @@
 //! Row-major batched products. Each input has its own matrix in every batch.
+use crate::dense::Rows;
 use cuda_device::{
     SharedArray,
     float::{add_rn_f32, fma_rn_f32},
@@ -144,6 +145,42 @@ pub unsafe fn matmul_short(
     n: u32,
     kind: u32,
 ) {
+    unsafe { short::<false>(Rows::plain(a), b, bias, dst, m, k, n, kind) };
+}
+
+/// # Safety
+/// Same inputs and safety requirements as matmul_join, with k at most
+/// 256. Launch ceil(m/16) * ceil(n/32) blocks of 128 threads.
+#[kernel]
+pub unsafe fn matmul_join_short(
+    a: *const f32,
+    b: *const f32,
+    c: *const f32,
+    weights: *const f32,
+    bias: *const f32,
+    dst: *mut f32,
+    m: u32,
+    k: u32,
+    n: u32,
+    kind: u32,
+    first: u32,
+    second: u32,
+) {
+    let rows = Rows::joined(a, b, c, first, second);
+    unsafe { short::<true>(rows, weights, bias, dst, m, k, n, kind) };
+}
+
+#[cuda_device::device]
+unsafe fn short<const JOINED: bool>(
+    a: Rows,
+    b: *const f32,
+    bias: *const f32,
+    dst: *mut f32,
+    m: u32,
+    k: u32,
+    n: u32,
+    kind: u32,
+) {
     use crate::activate;
     // Alternate stages so only one barrier is needed per 16 terms.
     // A row holds four vectors and a pad vector. The four rows read
@@ -165,11 +202,12 @@ pub unsafe fn matmul_short(
     let col = block % across * 32 + x * 4;
 
     // Clamp duplicate edge loads. Every lane participates in all barriers.
-    let a0 = (batch * m + (base + tid / 4).min(m - 1)) * k + tid % 4 * 4;
+    let a0 = batch * m + (base + tid / 4).min(m - 1);
+    let shift = tid % 4 * 4;
     let b0 = (batch * k + y) * n + col.min(n - 4);
     let mut av = F32x4([0.; 4]);
     if tid < 64 {
-        av = unsafe { *a.add(a0 as usize).cast::<F32x4>() };
+        av = unsafe { a.read(JOINED, k, a0, shift) };
     }
     let mut bv = unsafe { *b.add(b0 as usize).cast::<F32x4>() };
     let write = (tid / 4 * 5 + tid % 4) as usize;
@@ -187,7 +225,7 @@ pub unsafe fn matmul_short(
         start += 16;
         if start < k {
             if tid < 64 {
-                av = unsafe { *a.add((a0 + start) as usize).cast::<F32x4>() };
+                av = unsafe { a.read(JOINED, k, a0, shift + start) };
             }
             bv = unsafe { *b.add((b0 + start * n) as usize).cast::<F32x4>() };
         }

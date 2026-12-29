@@ -13,8 +13,13 @@ mod fuse;
 mod gate_tests;
 #[cfg(test)]
 mod group_tests;
+#[cfg(all(
+    test,
+    any(target_arch = "x86_64", target_arch = "aarch64", feature = "wgpu")
+))]
+mod join_tests;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64", feature = "wgpu"))]
-mod heads;
+mod layout;
 mod matrix;
 mod opening;
 #[cfg(test)]
@@ -94,14 +99,14 @@ impl Cuda {
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64", feature = "wgpu"))]
         let (plan, layouts) = {
             let mut plan = plan;
-            let layouts = heads::fuse(&mut plan.0);
+            let layouts = layout::fuse(&mut plan.0);
             (plan, layouts)
         };
         let (one_input_use, single) = fuse::single_use(&plan.0);
         let mut plan = plan.finish()?;
         let (mut ops, words) = schedule::lower(&plan, &[])?;
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64", feature = "wgpu"))]
-        heads::apply(&plan, &mut ops, layouts);
+        layout::apply(&plan, &mut ops, layouts);
         // Select the weight representation before combining an ordinary
         // FP32 projection with its following row operations.
         winograd::pack(&mut plan, &mut ops);

@@ -7,10 +7,10 @@ use crate::{
 // Two batches, with incomplete 64-row and 64-column tiles.
 const B: usize = 2;
 const M: usize = 67;
-const K: usize = 48;
+const SHORT: usize = 48;
 const N: usize = 68;
 
-fn projections() -> Plan {
+fn projections<const K: usize>() -> Plan {
     let empty = |size| Slot {
         size,
         initial: None,
@@ -53,26 +53,26 @@ fn lower(p: &Plan) -> Result<Vec<schedule::Launch>> {
 
 #[test]
 fn groups_independent_projections_in_operand_order() -> Result<()> {
-    let ops = lower(&projections())?;
+    let ops = lower(&projections::<SHORT>())?;
     assert_eq!(ops.len(), 1);
     assert_eq!(ops[0].entry, "matmul_three");
     assert_eq!((ops[0].blocks, ops[0].threads), (3 * 2 * 2 * 2, 128));
-    assert_eq!(ops[0].params, [M as u32, K as u32, N as u32]);
+    assert_eq!(ops[0].params, [M as u32, SHORT as u32, N as u32]);
     assert_eq!(ops[0].buffers, [0, 1, 2, 3, 4, 5, 6]);
     Ok(())
 }
 
 #[test]
 fn keeps_dependent_or_overwriting_products_sequential() -> Result<()> {
-    let mut dependent = projections();
+    let mut dependent = projections::<SHORT>();
     // The last product reads the first result as its right operand.
     dependent.steps[2].src[1] = 4;
-    let mut overwritten = projections();
+    let mut overwritten = projections::<SHORT>();
     // The second product replaces the first in the same physical slot.
     overwritten.steps[1].dst = 4;
     overwritten.outputs.remove(1);
     overwritten.output_shapes.remove(1);
-    let mut different = projections();
+    let mut different = projections::<SHORT>();
     different.steps[2].src[0] = 1;
     for p in [dependent, overwritten, different] {
         let ops = lower(&p)?;
@@ -85,7 +85,13 @@ fn keeps_dependent_or_overwriting_products_sequential() -> Result<()> {
 #[test]
 #[ignore = "requires an NVIDIA CUDA device"]
 fn three_products_replay_with_distinct_batched_weights() -> Result<()> {
-    let p = projections();
+    replay::<SHORT>()?;
+    // Two reduction groups and multiple batches on the compact path.
+    replay::<272>()
+}
+
+fn replay<const K: usize>() -> Result<()> {
+    let p = projections::<K>();
     let mut exec = Cuda.compile(&p)?;
     let mut outputs = (0..3)
         .map(|_| Tensor::from_array(([B, M, N], vec![f32::NAN; B * M * N])))

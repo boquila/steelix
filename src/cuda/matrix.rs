@@ -4,6 +4,7 @@ use crate::backend::{Plan, Step};
 
 // Match the reduction order and scratch layout of GROUP in tools/cuda/src/dense.rs.
 pub(super) const DOT_GROUP: u32 = 256;
+pub(super) const SPLIT_K_MIN: u32 = 768;
 
 fn tiles_64(m: u32, n: u32) -> u32 {
     m.div_ceil(64) * n.div_ceil(64)
@@ -129,18 +130,22 @@ fn projections(a: &Launch, rest: &[Launch]) -> Option<Launch> {
     })
 }
 
-// A small grid leaves too few active warps to overlap arithmetic with
-// memory traffic. Double the warps per tile and halve the per-lane work.
-// On fuller grids, retain the higher throughput of eight rows per lane.
-fn projection_tile(op: &mut Launch, processors: u32) {
-    if op.params[1] > DOT_GROUP && op.blocks <= processors + processors / 2 {
-        op.entry = match op.entry {
-            "matmul_post" => "matmul_compact_post",
-            "matmul_three" => "matmul_compact_three",
-            _ => return,
-        };
-        op.threads = 256;
-    }
+// Smaller row tiles expose more parallel work on small grids. Split
+// products already distribute the dot product across blocks, so shrink
+// those tiles only when this also avoids an empty half of the last tile.
+fn compact_tile(op: &mut Launch, processors: u32) {
+    let m = op.params[0];
+    let small = op.params[1] > DOT_GROUP && op.blocks <= processors + processors / 2;
+    op.entry = match op.entry {
+        "matmul_post" if small => "matmul_compact_post",
+        "matmul_three" if small => "matmul_compact_three",
+        "matmul_split" if op.blocks <= 2 * processors && (1..=32).contains(&(m % 64)) => {
+            "matmul_compact_split"
+        }
+        _ => return,
+    };
+    // Preserve batches, column tiles, projections and reduction groups.
+    op.blocks = op.blocks / m.div_ceil(64) * m.div_ceil(32);
 }
 
 // For long dot products with fewer tiles than multiprocessors, give each
@@ -219,24 +224,28 @@ pub(super) fn split(
             continue;
         }
         if let Some(mut triple) = projections(&op, iter.as_slice()) {
-            projection_tile(&mut triple, processors);
+            compact_tile(&mut triple, processors);
             result.push(triple);
             let _ = iter.nth(1);
             continue;
         }
-        if op.entry == "matmul_pipeline"
+        if matches!(op.entry, "matmul_pipeline" | "matmul_join")
             && op.blocks <= processors
-            && let &[m, k, n, _] = op.params.as_slice()
+            && let &[m, k, n, ..] = op.params.as_slice()
             && k <= DOT_GROUP
         {
             let batch = op.blocks / tiles_64(m, n);
-            op.entry = "matmul_short";
+            op.entry = if op.entry == "matmul_join" {
+                "matmul_join_short"
+            } else {
+                "matmul_short"
+            };
             op.blocks = batch * m.div_ceil(16) * n.div_ceil(32);
         }
         if matches!(op.entry, "matmul_pipeline" | "matmul_post")
             && op.blocks <= processors
             && let &[m, k, n, kind] = op.params.as_slice()
-            && k >= 768
+            && k >= SPLIT_K_MIN
         {
             let batch = op.blocks / tiles_64(m, n);
             let len = batch * m * n;
@@ -262,12 +271,13 @@ pub(super) fn split(
                 op.buffers.truncate(2);
                 op.buffers.push(scratch);
                 op.params[3] = len;
+                compact_tile(&mut op, processors);
                 result.extend([op, finish]);
                 continue;
             }
         }
         if op.entry == "matmul_post" {
-            projection_tile(&mut op, processors);
+            compact_tile(&mut op, processors);
         }
         result.push(op);
     }

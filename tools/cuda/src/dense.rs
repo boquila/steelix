@@ -19,6 +19,66 @@ const GROUP: u32 = 256;
 const STANDARD: u32 = 0;
 const GATED: u32 = 1;
 const POST: u32 = 2;
+const JOINED: u32 = 3;
+
+// Each source row holds a contiguous set of channels. A complete
+// 16-channel reduction tile is always read from a single source.
+#[derive(Clone, Copy)]
+pub(super) struct Rows {
+    a: *const f32,
+    b: *const f32,
+    c: *const f32,
+    first: u32,
+    second: u32,
+}
+
+impl Rows {
+    #[inline(always)]
+    pub(super) fn plain(a: *const f32) -> Self {
+        Self {
+            a,
+            b: a,
+            c: a,
+            first: 0,
+            second: 0,
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn joined(
+        a: *const f32,
+        b: *const f32,
+        c: *const f32,
+        first: u32,
+        second: u32,
+    ) -> Self {
+        Self {
+            a,
+            b,
+            c,
+            first,
+            second,
+        }
+    }
+
+    #[inline(always)]
+    pub(super) unsafe fn read(self, joined: bool, k: u32, row: u32, col: u32) -> F32x4 {
+        let boundary = self.first + self.second;
+        let (src, width, offset) = if !joined {
+            (self.a, k, 0)
+        } else if col < self.first {
+            (self.a, self.first, 0)
+        } else if col < boundary {
+            (self.b, self.second, self.first)
+        } else {
+            (self.c, k - boundary, boundary)
+        };
+        unsafe {
+            *src.add((row * width + col - offset) as usize)
+                .cast::<F32x4>()
+        }
+    }
+}
 
 /// Four warps share a 64 by 16 left tile and a 16 by 64 right tile.
 /// Each thread accumulates eight rows by four consecutive columns.
@@ -42,7 +102,53 @@ pub unsafe fn matmul_pipeline(
     kind: u32,
 ) {
     let work = thread::blockIdx_x();
-    unsafe { product::<16, false, STANDARD>(a, b, bias, dst, m, k, n, kind, 0, work, a, a, 1) };
+    unsafe {
+        product::<16, false, STANDARD>(
+            Rows::plain(a),
+            b,
+            bias,
+            dst,
+            m,
+            k,
+            n,
+            kind,
+            0,
+            work,
+            a,
+            a,
+            1,
+        )
+    };
+}
+
+/// Read two or three channel groups without materializing their concatenation.
+///
+/// # Safety
+/// Same launch and buffers as matmul_pipeline with batch one. The rows
+/// of A are split into consecutive groups of first, second and optionally
+/// k - first - second floats. All used widths are positive multiples of
+/// 16. The matching a, b and c buffers each hold m rows. With two groups
+/// the c pointer is ignored. The output is disjoint from all inputs.
+#[kernel]
+pub unsafe fn matmul_join(
+    a: *const f32,
+    b: *const f32,
+    c: *const f32,
+    weights: *const f32,
+    bias: *const f32,
+    dst: *mut f32,
+    m: u32,
+    k: u32,
+    n: u32,
+    kind: u32,
+    first: u32,
+    second: u32,
+) {
+    let rows = Rows::joined(a, b, c, first, second);
+    let work = thread::blockIdx_x();
+    unsafe {
+        product::<16, false, JOINED>(rows, weights, bias, dst, m, k, n, kind, 0, work, a, a, 1)
+    };
 }
 
 /// Fuse per-image channel scaling, pointwise projection and residual addition.
@@ -69,7 +175,19 @@ pub unsafe fn matmul_gated_residual(
     let work = thread::blockIdx_x();
     unsafe {
         product::<16, false, GATED>(
-            x, weights, bias, dst, m, k, n, 0, 0, work, gate, residual, spatial,
+            Rows::plain(x),
+            weights,
+            bias,
+            dst,
+            m,
+            k,
+            n,
+            0,
+            0,
+            work,
+            gate,
+            residual,
+            spatial,
         )
     };
 }
@@ -97,7 +215,19 @@ pub unsafe fn matmul_post(
     let work = thread::blockIdx_x();
     unsafe {
         product::<16, false, POST>(
-            x, weights, bias, dst, m, k, n, post, 0, work, scale, skip, 1,
+            Rows::plain(x),
+            weights,
+            bias,
+            dst,
+            m,
+            k,
+            n,
+            post,
+            0,
+            work,
+            scale,
+            skip,
+            1,
         )
     };
 }
@@ -118,7 +248,23 @@ pub unsafe fn matmul_narrow(
     kind: u32,
 ) {
     let work = thread::blockIdx_x();
-    unsafe { product::<8, false, STANDARD>(a, b, bias, dst, m, k, n, kind, 0, work, a, a, 1) };
+    unsafe {
+        product::<8, false, STANDARD>(
+            Rows::plain(a),
+            b,
+            bias,
+            dst,
+            m,
+            k,
+            n,
+            kind,
+            0,
+            work,
+            a,
+            a,
+            1,
+        )
+    };
 }
 
 /// One block writes a 64 by 64 output tile for at most 256 terms.
@@ -141,7 +287,9 @@ pub unsafe fn matmul_split(
 ) {
     // Kind 5 keeps the bias pointer unused. Only matmul_finish applies bias.
     let work = thread::blockIdx_x();
-    unsafe { product::<16, true, STANDARD>(a, b, a, tmp, m, k, n, 5, len, work, a, a, 1) };
+    unsafe {
+        product::<16, true, STANDARD>(Rows::plain(a), b, a, tmp, m, k, n, 5, len, work, a, a, 1)
+    };
 }
 
 /// Three adjacent blocks read the same input tile and project it against
@@ -173,14 +321,16 @@ pub unsafe fn matmul_three(
         1 => (b1, d1),
         _ => (b2, d2),
     };
-    unsafe { product::<16, false, STANDARD>(a, b, a, dst, m, k, n, 5, 0, work / 3, a, a, 1) };
+    unsafe {
+        product::<16, false, STANDARD>(Rows::plain(a), b, a, dst, m, k, n, 5, 0, work / 3, a, a, 1)
+    };
 }
 
 // The split specialization needs only one set of accumulators per block.
 // GATED scales the input per sample. POST scales the output per column.
 #[device]
 unsafe fn product<const TILE: u32, const SPLIT: bool, const MODE: u32>(
-    a: *const f32,
+    a: Rows,
     b: *const f32,
     bias: *const f32,
     dst: *mut f32,
@@ -238,15 +388,15 @@ unsafe fn product<const TILE: u32, const SPLIT: bool, const MODE: u32>(
     // written, and all threads participate in every barrier.
     let row_a = row + thread / vectors;
     let base = start_k + thread % vectors * 4;
-    let a0 = (batch * m + row_a.min(m - 1)) * k + base;
-    let a1 = (batch * m + (row_a + 32).min(m - 1)) * k + base;
+    let a0 = batch * m + row_a.min(m - 1);
+    let a1 = batch * m + (row_a + 32).min(m - 1);
     let b0 = (batch * k + start_k + y) * n + col.min(n - 4);
     let b1 = b0 + 8 * n;
-    let mut top = unsafe { *a.add(a0 as usize).cast::<F32x4>() };
+    let mut top = unsafe { a.read(MODE == JOINED, k, a0, base) };
     let mut low = unsafe { *b.add(b0 as usize).cast::<F32x4>() };
     let (mut bottom, mut high) = (top, low);
     if TILE == 16 {
-        bottom = unsafe { *a.add(a1 as usize).cast::<F32x4>() };
+        bottom = unsafe { a.read(MODE == JOINED, k, a1, base) };
         high = unsafe { *b.add(b1 as usize).cast::<F32x4>() };
     }
     // A tile can straddle multiple images. Use each clamped input row to
@@ -299,14 +449,14 @@ unsafe fn product<const TILE: u32, const SPLIT: bool, const MODE: u32>(
         if start < count {
             let next = start * n;
             unsafe {
-                top = *a.add((a0 + start) as usize).cast::<F32x4>();
+                top = a.read(MODE == JOINED, k, a0, base + start);
                 low = *b.add((b0 + next) as usize).cast::<F32x4>();
                 if MODE == GATED {
                     top_gate = *scale.add((g0 + start) as usize).cast::<F32x4>();
                     bottom_gate = *scale.add((g1 + start) as usize).cast::<F32x4>();
                 }
                 if TILE == 16 {
-                    bottom = *a.add((a1 + start) as usize).cast::<F32x4>();
+                    bottom = a.read(MODE == JOINED, k, a1, base + start);
                     high = *b.add((b1 + next) as usize).cast::<F32x4>();
                 }
             }
