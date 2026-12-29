@@ -9,8 +9,8 @@ const M: usize = 37;
 const K: usize = 256;
 const N: usize = 128;
 
-fn product() -> Plan {
-    let weights = (0..K * N)
+fn product(m: usize, k: usize, n: usize) -> Plan {
+    let weights = (0..k * n)
         .map(|i| ((i * 43 % 251) as f32 - 125.) / 256.)
         .collect();
     let empty = |size| Slot {
@@ -19,29 +19,29 @@ fn product() -> Plan {
     };
     Plan {
         slots: vec![
-            empty(M * K),
+            empty(m * k),
             Slot {
-                size: K * N,
+                size: k * n,
                 initial: Some(weights),
             },
-            empty(M * N),
+            empty(m * n),
         ],
         input: 0,
-        input_shape: vec![M, K],
+        input_shape: vec![m, k],
         outputs: vec![2],
-        output_shapes: vec![vec![M, N]],
+        output_shapes: vec![vec![m, n]],
         steps: vec![Step {
-            op: Op::MatMul { m: M, k: K, n: N },
+            op: Op::MatMul { m, k, n },
             src: vec![0, 1],
             dst: 2,
-            len: M * N,
+            len: m * n,
         }],
     }
 }
 
 #[test]
 fn packed_words_preserve_each_adjacent_pair_of_rows() -> Result<()> {
-    let mut plan = ImportedPlan(product()).finish()?;
+    let mut plan = ImportedPlan(product(M, K, N)).finish()?;
     let (mut launches, _) = schedule::lower(&plan, &[])?;
     let id = plan.steps[0].src[1];
     let original = plan.slots[id].initial.clone().unwrap();
@@ -66,7 +66,7 @@ fn retained_or_inexact_or_nonfinite_weights_stay_unpacked() -> Result<()> {
         Some(f32::INFINITY),
         Some(f32::NAN),
     ] {
-        let mut plan = product();
+        let mut plan = product(M, K, N);
         if let Some(value) = value {
             // A bad value after the initial sample must reject the entire matrix.
             plan.slots[1].initial.as_mut().unwrap()[K * N - 1] = value;
@@ -95,7 +95,7 @@ fn retained_or_inexact_or_nonfinite_weights_stay_unpacked() -> Result<()> {
 #[test]
 #[ignore = "requires an NVIDIA CUDA device, compute capability 8.0+ for packed execution"]
 fn packed_projection_matches_cpu_on_partial_row_tiles() -> Result<()> {
-    let plan = product();
+    let plan = product(M, K, N);
     let mut cpu = Cpu { threads: 1 }.compile(&plan)?;
     let mut cuda = Cuda.compile_imported(ImportedPlan(plan))?;
     let mut reference = [Tensor::from_array(([M, N], vec![f32::NAN; M * N]))?];
@@ -116,6 +116,81 @@ fn packed_projection_matches_cpu_on_partial_row_tiles() -> Result<()> {
                 (x - y).abs() <= 2e-5 * (1. + y.abs()),
                 "output[{i}] CUDA {x}, CPU {y}"
             );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn only_adjacent_projections_of_the_same_input_share_a_scan() {
+    let projection = |source, m: u32, k, n| schedule::Launch {
+        entry: "matmul_panels",
+        blocks: m.div_ceil(16) * (n / 32),
+        threads: 128,
+        buffers: vec![source, 2, source, 3],
+        params: vec![m, k, n, 0],
+        layout: None,
+    };
+    let scratch = 4;
+    let (ops, words) = schedule::split(
+        vec![
+            projection(0, 384, 384, 256),
+            projection(0, 384, 384, 320),
+            projection(1, 384, 384, 256),
+            projection(1, 384, 512, 256),
+            projection(1, 400, 512, 256),
+            projection(1, 399, 512, 256),
+            projection(1, 400, 512, 256),
+        ],
+        scratch,
+        80,
+    );
+    assert_eq!(words, 400 / 4);
+    let mut scans = Vec::new();
+    for (i, op) in ops.iter().enumerate() {
+        if op.entry == "panel_changes" {
+            assert_eq!(op.buffers, [ops[i + 1].buffers[0], scratch]);
+            assert_eq!(op.blocks, ops[i + 1].params[0] / 4);
+            assert_eq!(op.params, [ops[i + 1].params[1]]);
+            scans.push(i);
+        } else {
+            let repeated = op.params[0] != 399;
+            assert_eq!(op.params[3], u32::from(repeated));
+            assert_eq!(op.buffers[2] == scratch, repeated);
+        }
+    }
+    assert_eq!(scans, [0, 3, 5, 7, 10]);
+    for (m, k, n) in [(368, 384, 256), (384, 256, 256), (384, 384, 224)] {
+        let (ops, words) = schedule::split(vec![projection(0, m, k, n)], scratch, 80);
+        assert_eq!((ops.len(), words, ops[0].params[3]), (1, 0, 0));
+    }
+}
+
+#[test]
+#[ignore = "requires an NVIDIA CUDA device, compute capability 8.0+ for panel reuse"]
+fn repeated_panels_rescan_the_last_lane_on_every_replay() -> Result<()> {
+    let (m, k, n) = (384, 384, 256);
+    let mut plan = product(m, k, n);
+    // Project the last n columns exactly, including single-bit changes.
+    let weights = plan.slots[1].initial.as_mut().unwrap();
+    weights.fill(0.);
+    for col in 0..n {
+        weights[(k - n + col) * n + col] = 1.;
+    }
+    let mut cuda = Cuda.compile_imported(ImportedPlan(plan))?;
+    let mut output = [Tensor::from_array(([m, n], vec![f32::NAN; m * n]))?];
+    let mut input = vec![1.0; m * k];
+    // Three runs of eight equal panels. Break a different four-row group
+    // in each panel, then move the change to the final lane of the input.
+    for rows in [&[][..], &[19, 55, 91, 127], &[m - 1], &[]] {
+        input.fill(1.);
+        for &row in rows {
+            input[(row + 1) * k - 1] += f32::EPSILON;
+        }
+        cuda.run(&input, &mut output)?;
+        for (row, actual) in output[0].as_slice().chunks_exact(n).enumerate() {
+            let end = (row + 1) * k;
+            assert_eq!(actual, &input[end - n..end], "row {row}");
         }
     }
     Ok(())

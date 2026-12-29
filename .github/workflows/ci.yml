@@ -74,6 +74,12 @@ jobs:
           cargo clippy --locked --all-targets --features cuda -- -D warnings
           cargo test --locked --no-default-features --features cuda
 
+      - name: Check that CUDA reports an unavailable device on a valid plan
+        if: runner.os == 'Linux' && !matrix.target
+        env:
+          CUDA_VISIBLE_DEVICES: '-1'
+        run: cargo test --locked --no-default-features --features cuda --test cuda -- --ignored --exact valid_plan_reports_unavailable_cuda
+
       - name: Keep browser dependencies out of desktop builds
         if: ${{ !matrix.target }}
         shell: bash

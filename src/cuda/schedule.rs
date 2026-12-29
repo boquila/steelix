@@ -15,7 +15,7 @@ pub(super) struct Launch {
 
 impl Launch {
     pub fn tensor(&self) -> bool {
-        self.entry == "matmul_panels"
+        matches!(self.entry, "matmul_panels" | "panel_changes")
     }
 }
 
@@ -90,14 +90,48 @@ pub(super) fn pack(plan: &mut Plan, launches: &mut [Launch]) {
             slot.size = weights.len();
             op.entry = "matmul_panels";
             op.blocks = m.div_ceil(16) * (n / 32);
-            op.buffers.remove(2);
-            op.params.pop();
+            // Until the scratch pass selects a comparison, use the same
+            // unused pointer as a plain product without a bias.
+            op.params[3] = 0;
         });
 }
 
 // Plain products and pointwise convolutions use the same matrix tiles.
 // The no-bias mode takes a dummy, read-only pointer in the bias position.
 const NO_BIAS: u32 = 5;
+
+// Combine three products only when all inputs can be read concurrently.
+// The physical plan may have recycled a destination as a later source.
+fn projections(a: &Launch, rest: &[Launch]) -> Option<Launch> {
+    let [b, c, ..] = rest else { return None };
+    if a.entry != "matmul_pipeline"
+        || a.params[3] != NO_BIAS
+        || [b, c].iter().any(|op| {
+            op.entry != a.entry
+                || op.blocks != a.blocks
+                || op.params != a.params
+                || op.buffers[0] != a.buffers[0]
+        })
+    {
+        return None;
+    }
+    let mut buffers = vec![a.buffers[0], a.buffers[1], b.buffers[1], c.buffers[1]];
+    for op in [a, b, c] {
+        let dst = op.buffers[3];
+        if buffers.contains(&dst) {
+            return None;
+        }
+        buffers.push(dst);
+    }
+    Some(Launch {
+        entry: "matmul_three",
+        blocks: a.blocks * 3,
+        threads: 128,
+        buffers,
+        params: a.params[..3].to_vec(),
+        layout: None,
+    })
+}
 
 // For long dot products with fewer tiles than multiprocessors, give each
 // 256-term group its own block. The second launch adds the groups in their
@@ -110,7 +144,44 @@ pub(super) fn split(
     const LIMIT: u32 = 8 * 1024 * 1024 / size_of::<f32>() as u32;
     let mut result = Vec::with_capacity(launches.len());
     let mut workspace = 0;
-    for mut op in launches {
+    let mut previous = None;
+    let mut iter = launches.into_iter();
+    while let Some(mut op) = iter.next() {
+        // A shared constant matrix maps bit-identical input tiles to the
+        // same output. Scan the live input on every replay. Only adjacent
+        // projections reading the same matrix can share the scan.
+        if op.entry == "matmul_panels"
+            && let &[m, k, n, _] = op.params.as_slice()
+            && m >= 384
+            && m.is_multiple_of(16)
+            && k >= 384
+            && n >= 256
+        {
+            let source = op.buffers[0];
+            let identity = (source, m, k);
+            if previous != Some(identity) {
+                workspace = workspace.max(m / 4);
+                result.push(Launch {
+                    entry: "panel_changes",
+                    blocks: m / 4,
+                    threads: 128,
+                    buffers: vec![source, scratch],
+                    params: vec![k],
+                    layout: None,
+                });
+            }
+            previous = Some(identity);
+            op.buffers[2] = scratch;
+            op.params[3] = 1;
+            result.push(op);
+            continue;
+        }
+        previous = None;
+        if let Some(triple) = projections(&op, iter.as_slice()) {
+            result.push(triple);
+            let _ = iter.nth(1);
+            continue;
+        }
         if op.entry == "matmul_pipeline"
             && op.blocks <= processors
             && let &[m, k, n, kind] = op.params.as_slice()
@@ -537,6 +608,11 @@ fn launch(
                 ],
             )
         }
+        Op::Reduce {
+            kind: Reduction::L2,
+            width: 2,
+            inner: 1,
+        } => linear("magnitude", vec![len]),
         Op::Reduce { kind, width, inner } => {
             let k = match kind {
                 Reduction::Sum => 0,
@@ -545,7 +621,12 @@ fn launch(
                 Reduction::Max => 3,
                 Reduction::ArgMax => 4,
             };
-            warps("reduce", len, vec![len, width as u32, inner as u32, k])
+            let args = vec![len, width as u32, inner as u32, k];
+            if k <= 1 && inner >= 16 && width >= 32 {
+                make("reduce_columns", len.div_ceil(8), 256, args)
+            } else {
+                warps("reduce", len, args)
+            }
         }
         Op::GlobalAveragePool { spatial } => warps("reduce", len, vec![len, spatial as u32, 1, 1]),
         Op::Softmax { axis, inner } => {
@@ -677,9 +758,21 @@ fn launch(
             ];
             let rows = pixels / ow;
             let three = [kh, kw] == [3, 3] && sy <= 2 && sx <= 2;
-            if three && c.groups == ic as usize && ic == oc && oc.is_multiple_of(4) {
-                let tiles = rows * ow.div_ceil(2) * (oc / 4);
+            let five = [kh, kw] == [5, 5] && sy <= 2 && sx <= 2;
+            if (three || five) && c.groups == ic as usize && ic == oc && oc.is_multiple_of(4) {
+                let span = if five && sx == 1 { 4 } else { 2 };
+                let tiles = rows * ow.div_ceil(span) * (oc / 4);
                 make("conv_depthwise", tiles.div_ceil(128), 128, args)
+            } else if three
+                && c.groups == 1
+                && ic == 3
+                && oc.is_multiple_of(4)
+                && c.stride == [2, 2]
+                && c.pad == [1, 1]
+                && ow.is_multiple_of(4)
+                && w == 2 * ow
+            {
+                make("conv_rgb", (len / 16).div_ceil(128), 128, args)
             } else if three
                 && c.groups == 1
                 && len < 128 * 1024
@@ -698,10 +791,25 @@ fn launch(
                 )
             } else if three
                 && c.groups == 1
+                && ic.is_multiple_of(16)
+                && oc.is_multiple_of(4)
+                && oc >= 24
+                && pixels >= 64
+                && py <= 1
+                && px <= 1
+            {
+                make(
+                    "conv_pipeline",
+                    pixels.div_ceil(64) * oc.div_ceil(64),
+                    128,
+                    args,
+                )
+            } else if three
+                && c.groups == 1
                 && c.stride == [1, 1]
                 && ic.is_multiple_of(4)
                 && oc.is_multiple_of(4)
-                && oc >= 24
+                && oc >= 16
                 && ow >= 6
                 && px <= 1
                 && ow < w + px

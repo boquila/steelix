@@ -6,11 +6,16 @@
 
 mod abi;
 mod fuse;
+#[cfg(test)]
+mod group_tests;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64", feature = "wgpu"))]
 mod heads;
+mod opening;
 #[cfg(test)]
 mod panel_tests;
+mod pinned;
 mod schedule;
+mod winograd;
 
 use crate::{
     Result, Tensor,
@@ -25,20 +30,46 @@ use cudarc::{
     nvrtc::Ptx,
 };
 use schedule::Launch;
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc};
+
+const KERNELS: &str = include_str!("kernels.ptx");
+const TENSOR: &str = include_str!("tensor.ptx");
+
+#[derive(Clone)]
+struct Device {
+    ctx: Arc<CudaContext>,
+    module: Arc<CudaModule>,
+}
 
 /// Run a session on CUDA device zero. Use `CUDA_VISIBLE_DEVICES` to select the GPU.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Cuda;
 
 impl Backend for Cuda {
+    fn prepare(&self) -> Option<Box<dyn Backend>> {
+        opening::start()
+    }
+
     fn compile(&self, plan: &Plan) -> Result<Box<dyn Executable>> {
-        let (io, lookups) = plan.direct_io()?;
-        let (ops, words) = schedule::lower(plan, &lookups)?;
-        Ok(io.wrap(Program::build(plan, device()?, ops, words)?))
+        Self::direct(plan, device)
     }
 
     fn compile_imported(&self, plan: ImportedPlan) -> Result<Box<dyn Executable>> {
+        Self::imported(plan, device)
+    }
+}
+
+impl Cuda {
+    fn direct(plan: &Plan, open: impl FnOnce() -> Result<Device>) -> Result<Box<dyn Executable>> {
+        let (io, lookups) = plan.direct_io()?;
+        let (ops, words) = schedule::lower(plan, &lookups)?;
+        Ok(io.wrap(Program::build(plan, open()?, ops, words, None)?))
+    }
+
+    fn imported(
+        plan: ImportedPlan,
+        open: impl FnOnce() -> Result<Device>,
+    ) -> Result<Box<dyn Executable>> {
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64", feature = "wgpu"))]
         let (plan, layouts) = {
             let mut plan = plan;
@@ -55,11 +86,13 @@ impl Backend for Cuda {
             ops
         };
         let mut launches = fuse::fuse(&single, ops);
-        let ctx = device()?;
-        if ctx.compute_capability()? >= (8, 0) {
+        winograd::pack(&mut plan, &mut launches);
+        let device = open()?;
+        if device.ctx.compute_capability()? >= (8, 0) {
             schedule::pack(&mut plan, &mut launches);
         }
-        Program::build(&plan, ctx, launches, words)
+        let readback = pinned::Readback::new(&device.ctx, &plan);
+        Program::build(&plan, device, launches, words, readback)
     }
 }
 
@@ -81,7 +114,10 @@ struct Program {
     dynamic_indices: bool,
     slots: Vec<CudaSlice<f32>>,
     input: usize,
+    input_len: usize,
     outputs: Vec<usize>,
+    output_lens: Vec<usize>,
+    readback: Option<pinned::Readback>,
     stream: Arc<CudaStream>,
 }
 
@@ -95,7 +131,7 @@ fn dynamic_indices(plan: &Plan, launches: &[Launch]) -> bool {
         .any(|op| op.entry == "gather" && plan.slots[op.buffers[1]].initial.is_none())
 }
 
-fn device() -> Result<Arc<CudaContext>> {
+fn device() -> Result<Device> {
     // SAFETY: ask cudarc to probe the installed driver before its lazy
     // symbol loader, which panics when the library is absent.
     ensure!(unsafe { sys::is_culib_present() }, "CUDA driver not found");
@@ -112,48 +148,85 @@ fn device() -> Result<Arc<CudaContext>> {
         ctx.compute_capability()? >= (7, 5),
         "Steelix requires CUDA compute capability 7.5 or newer"
     );
-    // SAFETY: all allocations, transfers and kernels stay on this one
-    // private stream. Cross-stream events cannot be captured in our graph.
+    // SAFETY: each compiled plan owns disjoint buffers and uses exactly
+    // one private stream. Cross-stream events cannot enter its graph.
     unsafe { ctx.disable_event_tracking() };
-    Ok(ctx)
+    let module = ctx
+        .load_module(Ptx::from_src(KERNELS))
+        .context("could not load Steelix CUDA kernels")?;
+    Ok(Device { ctx, module })
+}
+
+// A host slice may be needed until the last submitted transfer completes,
+// including on a partial failure or unwind. Bind before taking any host
+// pointers. A deferred context error must not skip the stream wait.
+fn synchronized<T>(stream: &CudaStream, submit: impl FnOnce() -> Result<T>) -> Result<T> {
+    struct Drain<'a> {
+        stream: &'a CudaStream,
+        status: &'a mut Result<(), cudarc::driver::DriverError>,
+    }
+
+    impl Drop for Drain<'_> {
+        fn drop(&mut self) {
+            // SAFETY: the live stream's context was bound on this thread
+            // before submission. No operation changes the current context.
+            *self.status = unsafe { sys::cuStreamSynchronize(self.stream.cu_stream()) }.result();
+        }
+    }
+
+    stream.context().bind_to_thread()?;
+    let mut status = Ok(());
+    let guard = Drain {
+        stream,
+        status: &mut status,
+    };
+    let result = submit();
+    drop(guard);
+    let value = result?;
+    status.context("CUDA stream synchronization failed")?;
+    stream.context().check_err()?;
+    Ok(value)
 }
 
 impl Program {
     fn build(
         plan: &Plan,
-        ctx: Arc<CudaContext>,
+        device: Device,
         launches: Vec<Launch>,
         words: Vec<u32>,
+        readback: Option<pinned::Readback>,
     ) -> Result<Box<dyn Executable>> {
-        const KERNELS: &str = include_str!("kernels.ptx");
-        const TENSOR: &str = include_str!("tensor.ptx");
+        let Device { ctx, module } = device;
         let processors =
             ctx.attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)?;
         let (launches, workspace) = schedule::split(launches, plan.slots.len(), processors as u32);
         abi::verify(&[KERNELS, TENSOR], &launches)?;
         let name = format!("{} (CUDA)", ctx.name()?);
         let stream = ctx.new_stream()?;
-        let module = ctx
-            .load_module(Ptx::from_src(KERNELS))
-            .context("could not load Steelix CUDA kernels")?;
         let tensor = launches
             .iter()
             .any(Launch::tensor)
             .then(|| ctx.load_module(Ptx::from_src(TENSOR)))
             .transpose()
             .context("could not load Steelix tensor kernels")?;
+        let mut loaded = HashMap::new();
         let functions = launches
             .iter()
-            .map(|op| {
+            .map(|op| -> Result<_> {
+                if let Some(function) = loaded.get(op.entry) {
+                    return Ok(Clone::clone(function));
+                }
                 let source = if op.tensor() {
                     tensor.as_ref().unwrap()
                 } else {
                     &module
                 };
-                source.load_function(op.entry).with_context(|| op.entry)
+                let function = source.load_function(op.entry).with_context(|| op.entry)?;
+                loaded.insert(op.entry, function.clone());
+                Ok(function)
             })
             .collect::<Result<Vec<_>>>()?;
-        let upload = (|| {
+        let (slots, layouts, index_error) = synchronized(&stream, || {
             let mut slots = plan
                 .slots
                 .iter()
@@ -174,12 +247,9 @@ impl Program {
                 .any(|op| op.entry == "gather")
                 .then(|| stream.alloc_zeros(1))
                 .transpose()?;
-            Ok::<_, crate::Error>((slots, layouts, index_error))
-        })();
-        // Host initializers and layout words must outlive even a partial upload.
-        let synced = stream.synchronize();
-        let (slots, layouts, index_error) = upload?;
-        synced.context("CUDA upload failed")?;
+            Ok((slots, layouts, index_error))
+        })
+        .context("CUDA upload failed")?;
         let graph = capture(
             &stream,
             &functions,
@@ -198,7 +268,14 @@ impl Program {
             dynamic_indices: dynamic_indices(plan, &launches),
             slots,
             input: plan.input,
+            input_len: plan.input_shape.iter().product(),
             outputs: plan.outputs.clone(),
+            output_lens: plan
+                .output_shapes
+                .iter()
+                .map(|shape| shape.iter().product())
+                .collect(),
+            readback,
             stream,
         }))
     }
@@ -242,8 +319,7 @@ fn capture(
             // SAFETY: lower supplies the Rust kernel ABI (sources, destination,
             // then 32-bit scalars) and launch geometry. Checked plans bound every
             // access. Fused in-place stores only reuse the calling lane's input.
-            // The graph retains
-            // device addresses, owned by Program for the lifetime of the graph.
+            // Program owns every captured address for the graph's lifetime.
             unsafe { kernel.launch(config) }.with_context(|| op.entry)?;
             Ok::<_, crate::Error>(())
         });
@@ -265,9 +341,40 @@ impl Executable for Program {
         &self.name
     }
 
+    fn lends_outputs(&self) -> bool {
+        self.readback.is_some()
+    }
+
+    fn run_borrowed<'a>(
+        &'a mut self,
+        input: &[f32],
+        outputs: &'a mut [Tensor],
+    ) -> Result<&'a [Tensor]> {
+        if self.lends_outputs() {
+            self.run(input, &mut [])?;
+            return Ok(self.readback.as_ref().unwrap().views());
+        }
+        self.run(input, outputs)?;
+        Ok(outputs)
+    }
+
     fn run(&mut self, input: &[f32], outputs: &mut [Tensor]) -> Result<()> {
         let mut error = [0u32];
-        let submitted = (|| {
+        ensure!(
+            input.len() == self.input_len,
+            "CUDA input length does not match the plan"
+        );
+        ensure!(
+            (outputs.is_empty() && self.lends_outputs())
+                || (outputs.len() == self.outputs.len()
+                    && self
+                        .output_lens
+                        .iter()
+                        .zip(outputs.iter())
+                        .all(|(&len, out)| out.data.len() == len)),
+            "CUDA output buffers do not match the plan"
+        );
+        synchronized(&self.stream, || {
             if !input.is_empty() {
                 self.stream
                     .memcpy_htod(input, &mut self.slots[self.input])?;
@@ -279,6 +386,13 @@ impl Executable for Program {
             }
             if let Some(graph) = &self.graph {
                 graph.0.launch()?;
+            }
+            if outputs.is_empty()
+                && let Some(pages) = &mut self.readback
+            {
+                // SAFETY: this program exclusively owns the pages and stream.
+                // Even a partial submission is synchronized before return.
+                unsafe { pages.enqueue(&self.stream, &self.slots, &self.outputs)? };
             }
             for (&id, output) in self.outputs.iter().zip(outputs) {
                 let dst = output.as_mut_slice();
@@ -292,12 +406,9 @@ impl Executable for Program {
             {
                 self.stream.memcpy_dtoh(flag, &mut error)?;
             }
-            Ok::<_, cudarc::driver::DriverError>(())
-        })();
-        // Even a partially submitted run may still reference host memory.
-        let finished = self.stream.synchronize();
-        submitted.context("CUDA submission failed")?;
-        finished.context("CUDA execution failed")?;
+            Ok(())
+        })
+        .context("CUDA execution failed")?;
         ensure!(error[0] == 0, "CUDA gather or remap index out of bounds");
         Ok(())
     }

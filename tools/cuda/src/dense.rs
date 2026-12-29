@@ -27,7 +27,7 @@ pub unsafe fn matmul_pipeline(
     n: u32,
     kind: u32,
 ) {
-    unsafe { product::<16, false>(a, b, bias, dst, m, k, n, kind, 0) };
+    unsafe { product::<16, false>(a, b, bias, dst, m, k, n, kind, 0, thread::blockIdx_x()) };
 }
 
 /// Use eight-term tiles when the reduction would end in a half tile.
@@ -45,7 +45,7 @@ pub unsafe fn matmul_narrow(
     n: u32,
     kind: u32,
 ) {
-    unsafe { product::<8, false>(a, b, bias, dst, m, k, n, kind, 0) };
+    unsafe { product::<8, false>(a, b, bias, dst, m, k, n, kind, 0, thread::blockIdx_x()) };
 }
 
 /// One block writes a 64 by 64 output tile for at most 256 terms.
@@ -67,7 +67,39 @@ pub unsafe fn matmul_split(
     len: u32,
 ) {
     // Kind 5 keeps the bias pointer unused. Only matmul_finish applies bias.
-    unsafe { product::<16, true>(a, b, a, tmp, m, k, n, 5, len) };
+    unsafe { product::<16, true>(a, b, a, tmp, m, k, n, 5, len, thread::blockIdx_x()) };
+}
+
+/// Three adjacent blocks read the same input tile and project it against
+/// separate right operands. No concatenation, copying or output splitting.
+///
+/// # Safety
+/// Launch 128 threads and 3 * batch * ceil(m/64) * ceil(n/64) blocks in 1D.
+/// Positive dimensions, k divisible by 16, n divisible by four. All pointers
+/// have 16-byte alignment. The common input has batch*m*k floats. Each
+/// right operand and result has batch*k*n and batch*m*n floats respectively.
+/// The three outputs are mutually disjoint and disjoint from all four
+/// inputs. Each length is at most 2^28 floats.
+#[kernel]
+pub unsafe fn matmul_three(
+    a: *const f32,
+    b0: *const f32,
+    b1: *const f32,
+    b2: *const f32,
+    d0: *mut f32,
+    d1: *mut f32,
+    d2: *mut f32,
+    m: u32,
+    k: u32,
+    n: u32,
+) {
+    let work = thread::blockIdx_x();
+    let (b, dst) = match work % 3 {
+        0 => (b0, d0),
+        1 => (b1, d1),
+        _ => (b2, d2),
+    };
+    unsafe { product::<16, false>(a, b, a, dst, m, k, n, 5, 0, work / 3) };
 }
 
 // The split specialization needs only one set of accumulators per block.
@@ -82,6 +114,7 @@ unsafe fn product<const TILE: u32, const SPLIT: bool>(
     n: u32,
     kind: u32,
     len: u32,
+    work: u32,
 ) {
     // Two stages. Pad A by the number of rows a warp loads so each
     // four-float vector within a row writes to a separate set of banks.
@@ -107,7 +140,7 @@ unsafe fn product<const TILE: u32, const SPLIT: bool>(
         }
     };
     let thread = thread::threadIdx_x();
-    let work = thread::blockIdx_x();
+
     let chunks = if SPLIT { k.div_ceil(GROUP) } else { 1 };
     let chunk = work % chunks;
     let block = work / chunks;

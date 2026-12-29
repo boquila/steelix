@@ -1,0 +1,265 @@
+//! Precompute the sixteen filter planes of an F(2×2, 3×3) convolution.
+use super::schedule::Launch;
+use crate::backend::Plan;
+
+// Bound the total size of transformed filters, including their original
+// nine planes. At most 14 MiB of this is extra storage in a session.
+const FILTER_BUDGET: usize = 32 * 1024 * 1024 / size_of::<f32>();
+
+fn transform([a, b, c]: [f32; 3]) -> [f32; 4] {
+    [a, ((a + c) + b) * 0.5, ((a + c) - b) * 0.5, c]
+}
+
+fn expand(weights: &mut Vec<f32>, pairs: usize, k: u32) -> bool {
+    // Two transforms amplify a tap by at most 2.25. Bound coefficients
+    // below 1024/k so the nine-term inverse stays in range after scaling.
+    // Taps >= 2^-80 have spacing >= 2^-103. Two halvings and the 2^-14
+    // scale leave even a cancellation residue above the subnormal range.
+    let min = f32::from_bits((127 - 80) << 23);
+    let max = 448. / k as f32;
+    if !weights
+        .iter()
+        .all(|w| *w == 0. || (min..=max).contains(&w.abs()))
+        || weights.try_reserve_exact(7 * pairs).is_err()
+    {
+        return false;
+    }
+
+    // Read all nine taps of one channel pair before replacing them.
+    // Each plane retains the original contiguous [input, output] order.
+    weights.resize(16 * pairs, 0.);
+    for i in 0..pairs {
+        let rows: [[f32; 4]; 3] = std::array::from_fn(|r| {
+            transform(std::array::from_fn(|c| weights[(r * 3 + c) * pairs + i]))
+        });
+        for x in 0..4 {
+            let column = transform([rows[0][x], rows[1][x], rows[2][x]]);
+            for (y, value) in column.into_iter().enumerate() {
+                weights[(y * 4 + x) * pairs + i] = value / 16_384.;
+            }
+        }
+    }
+    true
+}
+
+// Only imported plans own their filters. Retained outputs count as uses.
+pub(super) fn pack(plan: &mut Plan, launches: &mut [Launch]) {
+    let mut uses = None;
+    let mut remaining = FILTER_BUDGET;
+    for op in launches {
+        if !matches!(
+            op.entry,
+            "conv" | "conv_tiled" | "conv_pipeline" | "conv_fast3" | "conv_spatial_split"
+        ) {
+            continue;
+        }
+        let &[pixels, h, w, k, oh, ow, n, 3, 3, 1, 1, 1, 1, 1, kind] = op.params.as_slice() else {
+            continue;
+        };
+        let pairs = k as usize * n as usize;
+        let id = op.buffers[1];
+        if h < 2
+            || w < 2
+            || (oh, ow) != (h, w)
+            || !k.is_multiple_of(8)
+            || !n.is_multiple_of(16)
+            || pairs > remaining / 16
+            || uses.get_or_insert_with(|| plan.uses())[id] != 1
+            || plan.slots[op.buffers[2]]
+                .initial
+                .as_deref()
+                .is_none_or(|bias| {
+                    bias.iter()
+                        .any(|v| !v.is_finite() || v.to_bits() == (-0.0f32).to_bits())
+                })
+        {
+            continue;
+        }
+        let slot = &mut plan.slots[id];
+        let Some(weights) = &mut slot.initial else {
+            continue;
+        };
+        if slot.size != 9 * pairs || weights.len() != slot.size || !expand(weights, pairs, k) {
+            continue;
+        }
+        slot.size = weights.len();
+        remaining -= slot.size;
+        let tiles = pixels / (h * w) * h.div_ceil(2) * w.div_ceil(2);
+        let wide = k.is_multiple_of(16) && n.is_multiple_of(32);
+        let width = if wide { 32 } else { 16 };
+        op.entry = if wide { "wino_fused" } else { "wino_short" };
+        op.blocks = tiles.div_ceil(8) * (n / width);
+        op.threads = 4 * width;
+        op.params.clear();
+        op.params.extend([tiles, h, w, k, n, kind]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        Result, Tensor,
+        backend::{Activation, Backend, Conv, ImportedPlan, Op, Slot, Step},
+        cpu::Cpu,
+        cuda::{Cuda, schedule},
+    };
+
+    const INPUT: [usize; 4] = [3, 5, 9, 48];
+    const NARROW: [usize; 4] = [3, 7, 9, 24];
+
+    fn data(n: usize) -> Vec<f32> {
+        (0..n)
+            .map(|i| ((i * 43 % 193) as f32 - 96.) / 512.)
+            .collect()
+    }
+
+    fn convolution(input: [usize; 4], channels: usize) -> Plan {
+        let [batch, h, w, k] = input;
+        let output = [batch, h, w, channels];
+        let len = output.iter().product();
+        let empty = |size| Slot {
+            size,
+            initial: None,
+        };
+        let constant = |size| Slot {
+            size,
+            initial: Some(data(size)),
+        };
+        Plan {
+            slots: vec![
+                empty(input.iter().product()),
+                constant(9 * k * channels),
+                constant(channels),
+                empty(len),
+            ],
+            input: 0,
+            input_shape: input.to_vec(),
+            outputs: vec![3],
+            output_shapes: vec![output.to_vec()],
+            steps: vec![Step {
+                op: Op::Conv(Conv {
+                    input,
+                    output,
+                    kernel: [3, 3],
+                    stride: [1, 1],
+                    pad: [1, 1],
+                    groups: 1,
+                    activation: Activation::Silu,
+                }),
+                src: vec![0, 1, 2],
+                dst: 3,
+                len,
+            }],
+        }
+    }
+
+    #[test]
+    fn strided_convolution_keeps_untransformed_taps() -> Result<()> {
+        let mut p = convolution(INPUT, 64);
+        let Op::Conv(c) = &mut p.steps[0].op else {
+            unreachable!()
+        };
+        c.stride = [2, 2];
+        c.input = [3, 9, 17, 48];
+        p.slots[0].size = c.input.iter().product();
+        p.input_shape = c.input.to_vec();
+        let mut p = ImportedPlan(p).finish()?;
+        let (mut ops, _) = schedule::lower(&p, &[])?;
+        let entry = ops[0].entry;
+        pack(&mut p, &mut ops);
+        assert_eq!(ops[0].entry, entry);
+        assert_eq!(p.slots[ops[0].buffers[1]].size, 9 * 48 * 64);
+        Ok(())
+    }
+
+    #[test]
+    fn filter_planes_are_row_major_and_tiles_cover_odd_edges() -> Result<()> {
+        let mut p = convolution(INPUT, 64);
+        let weights = p.slots[1].initial.as_mut().unwrap();
+        weights.fill(0.);
+        // A single tap at the top right distinguishes a transposed transform.
+        let pairs = 48 * 64;
+        weights[2 * pairs + 13] = 4.;
+        let mut p = ImportedPlan(p).finish()?;
+        let (mut ops, _) = schedule::lower(&p, &[])?;
+        pack(&mut p, &mut ops);
+        assert_eq!(ops[0].entry, "wino_fused");
+        assert_eq!(ops[0].params, [45, 5, 9, 48, 64, 1]);
+        assert_eq!((ops[0].blocks, ops[0].threads), (12, 128));
+        let slot = &p.slots[ops[0].buffers[1]];
+        let weights = slot.initial.as_deref().unwrap();
+        assert_eq!(slot.size, 16 * pairs);
+        for (i, &v) in weights.iter().enumerate() {
+            let plane = i / pairs;
+            let expected = if i % pairs == 13 {
+                [2., 1., 1., 0.][plane / 4] * [0., 1., 1., 2.][plane % 4]
+            } else {
+                0.
+            };
+            assert_eq!(v * 16_384., expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn narrow_filter_launch_covers_a_partial_tile_group() -> Result<()> {
+        let mut p = ImportedPlan(convolution(NARROW, 16)).finish()?;
+        let (mut ops, _) = schedule::lower(&p, &[])?;
+        pack(&mut p, &mut ops);
+        assert_eq!(ops[0].entry, "wino_short");
+        assert_eq!(ops[0].params, [60, 7, 9, 24, 16, 1]);
+        assert_eq!((ops[0].blocks, ops[0].threads), (8, 64));
+        Ok(())
+    }
+
+    #[test]
+    fn unsafe_or_shared_filters_keep_the_original_launch() -> Result<()> {
+        for (id, value) in [
+            (1, f32::NAN),
+            (1, f32::MAX),
+            (1, f32::MIN_POSITIVE),
+            (2, -0.),
+            (0, 0.),
+        ] {
+            let mut p = convolution(INPUT, 64);
+            if id == 0 {
+                p.outputs.push(1);
+                p.output_shapes.push(vec![3, 3, 48, 64]);
+            } else {
+                *p.slots[id].initial.as_mut().unwrap().last_mut().unwrap() = value;
+            }
+            let mut p = ImportedPlan(p).finish()?;
+            let (mut ops, _) = schedule::lower(&p, &[])?;
+            let entry = ops[0].entry;
+            pack(&mut p, &mut ops);
+            assert_eq!(ops[0].entry, entry);
+            assert_eq!(p.slots[ops[0].buffers[1]].size, 9 * 48 * 64);
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires an NVIDIA CUDA device"]
+    fn odd_sizes_and_partial_tiles_match_cpu() -> Result<()> {
+        for (shape, channels) in [(INPUT, 64), (NARROW, 16), ([3, 5, 11, 32], 48)] {
+            let plan = convolution(shape, channels);
+            let output = plan.output_shapes[0].clone();
+            let len = output.iter().product();
+            let mut cpu = Cpu { threads: 1 }.compile(&plan)?;
+            let mut cuda = Cuda.compile_imported(ImportedPlan(plan))?;
+            let mut expected = [Tensor::from_array((output.clone(), vec![0.; len]))?];
+            let mut actual = [Tensor::from_array((output, vec![f32::NAN; len]))?];
+            let input = data(shape.iter().product());
+            cpu.run(&input, &mut expected)?;
+            cuda.run(&input, &mut actual)?;
+            for (&x, &y) in expected[0].as_slice().iter().zip(actual[0].as_slice()) {
+                assert!(
+                    (x - y).abs() <= 2e-5 * (1. + x.abs()),
+                    "{shape:?} to {channels} channels, CPU {x}, CUDA {y}"
+                );
+            }
+        }
+        Ok(())
+    }
+}

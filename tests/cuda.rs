@@ -88,6 +88,27 @@ fn unsupported_operation_is_reported_before_loading_the_driver() {
 }
 
 #[test]
+#[ignore = "isolated CI run with CUDA_VISIBLE_DEVICES=-1"]
+fn valid_plan_reports_unavailable_cuda() {
+    // The hardware suite also runs ignored tests. Leave its GPU visible.
+    if std::env::var("CUDA_VISIBLE_DEVICES").as_deref() != Ok("-1") {
+        return;
+    }
+    let plan = single_plan(Op::Unary(Activation::Identity), 3, &[], 3);
+    let Err(error) = Cuda.compile(&plan) else {
+        panic!("CUDA unexpectedly compiled with all devices hidden");
+    };
+    // A runner can lack the driver entirely or have one with no visible GPU.
+    assert!(
+        matches!(
+            error.to_string().as_str(),
+            "CUDA driver not found" | "could not initialize CUDA device 0"
+        ),
+        "{error:#}"
+    );
+}
+
+#[test]
 #[ignore = "requires an NVIDIA CUDA device"]
 fn identity_and_captured_graph_can_move_between_threads() -> Result<()> {
     let mut plan = single_plan(Op::Unary(Activation::Identity), 3, &[], 3);
@@ -262,28 +283,87 @@ fn nonoverlapping_patches_and_long_pointwise_projections() -> Result<()> {
 
 #[test]
 #[ignore = "requires an NVIDIA CUDA device"]
+fn convolution_pipeline_crosses_batches_and_partial_tiles() -> Result<()> {
+    // The first two grids cross a batch boundary inside a 64-pixel tile. The first
+    // also needs one final vector beyond its first 64 output channels.
+    for (input, output, stride, activation) in [
+        ([3, 9, 7, 48], [3, 5, 7, 68], [2, 1], Activation::Identity),
+        ([3, 5, 9, 16], [3, 5, 5, 24], [1, 2], Activation::Silu),
+        // The RGB kernel reads a shared pixel between adjacent four-pixel tiles.
+        ([3, 5, 24, 3], [3, 3, 12, 12], [2, 2], Activation::Silu),
+    ] {
+        let c = Conv {
+            input,
+            output,
+            kernel: [3, 3],
+            stride,
+            pad: [1, 1],
+            groups: 1,
+            activation,
+        };
+        single(
+            Op::Conv(c),
+            input.iter().product(),
+            &[9 * input[3] * output[3], output[3]],
+            output.iter().product(),
+        )?;
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires an NVIDIA CUDA device"]
 fn padded_taps_skip_nonfinite_weights() -> Result<()> {
-    let c = Conv {
-        input: [2, 1, 9, 12],
-        output: [2, 1, 9, 12],
-        kernel: [3, 3],
-        stride: [1, 1],
-        pad: [1, 1],
-        groups: 12,
-        activation: Activation::Identity,
-    };
-    let len = c.input.iter().product();
-    let mut plan = single_plan(Op::Conv(c), len, &[9 * 12, 12], len);
-    // Both outer filter rows always address padding on a one-row image.
-    let weights = plan.slots[1].initial.as_mut().unwrap();
-    weights[..3 * 12].fill(f32::NAN);
-    weights[6 * 12..].fill(f32::INFINITY);
-    compare(&plan)
+    // Exercise both the depthwise and the dense convolution pipeline.
+    for (batch, width, ic, oc, groups) in [(2, 9, 12, 12, 12), (3, 23, 32, 28, 1)] {
+        let c = Conv {
+            input: [batch, 1, width, ic],
+            output: [batch, 1, width, oc],
+            kernel: [3, 3],
+            stride: [1, 1],
+            pad: [1, 1],
+            groups,
+            activation: Activation::Identity,
+        };
+        let row = 3 * (ic / groups) * oc;
+        let mut plan = single_plan(
+            Op::Conv(c),
+            c.input.iter().product(),
+            &[3 * row, oc],
+            c.output.iter().product(),
+        );
+        // Both outer filter rows always address padding on a one-row image.
+        let weights = plan.slots[1].initial.as_mut().unwrap();
+        weights[..row].fill(f32::NAN);
+        weights[2 * row..].fill(f32::INFINITY);
+        compare(&plan)?;
+    }
+    Ok(())
 }
 
 #[test]
 #[ignore = "requires an NVIDIA CUDA device"]
 fn strided_reductions_and_uneven_rows() -> Result<()> {
+    single(
+        Op::Reduce {
+            kind: Reduction::L2,
+            width: 2,
+            inner: 1,
+        },
+        2 * 517,
+        &[],
+        517,
+    )?;
+    for (width, inner) in [(63, 19), (225, 144), (320, 49)] {
+        for kind in [Reduction::Sum, Reduction::Mean] {
+            single(
+                Op::Reduce { kind, width, inner },
+                3 * inner * width,
+                &[],
+                3 * inner,
+            )?;
+        }
+    }
     // The period of 53 in data() gives equal peaks in different warp lanes.
     let (width, inner, rows) = (97, 3, 15);
     let n = rows * width;
@@ -301,6 +381,34 @@ fn strided_reductions_and_uneven_rows() -> Result<()> {
     let epsilon = 1e-5;
     single(Op::RmsNorm { width, epsilon }, n, &[width], n)?;
     single(Op::LayerNorm { width, epsilon }, n, &[width, width], n)
+}
+
+#[test]
+#[ignore = "requires an NVIDIA CUDA device"]
+fn five_by_five_depthwise_convolutions_cover_the_right_edge() -> Result<()> {
+    for stride in [[1, 1], [1, 2], [2, 1], [2, 2]] {
+        let c = Conv {
+            input: [3, 5, 9, 20],
+            output: [
+                3,
+                5usize.div_ceil(stride[0]),
+                9usize.div_ceil(stride[1]),
+                20,
+            ],
+            kernel: [5, 5],
+            stride,
+            pad: [2, 2],
+            groups: 20,
+            activation: Activation::Silu,
+        };
+        single(
+            Op::Conv(c),
+            c.input.iter().product(),
+            &[5 * 5 * 20, 20],
+            c.output.iter().product(),
+        )?;
+    }
+    Ok(())
 }
 
 #[test]

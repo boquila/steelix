@@ -1,14 +1,14 @@
-//! NHWC three-tap filters. Each path skips padding even for nonfinite weights.
+//! NHWC convolution filters. Each path skips padding even for nonfinite weights.
 use crate::{activate, index};
-use cuda_device::{SharedArray, float::fma_rn_f32, kernel, thread, vector::F32x4, warp};
+use cuda_device::{SharedArray, device, float::fma_rn_f32, kernel, thread, vector::F32x4, warp};
 
-/// Each thread computes two adjacent pixels and four adjacent channels.
-/// The two windows share a filter and either one or two input columns.
+/// Each thread computes two or four pixels across four adjacent channels.
 ///
 /// # Safety
-/// Same buffers as the scalar convolution, with 16-byte alignment, 3x3
+/// Same buffers as the scalar convolution, with 16-byte alignment, 3x3 or 5x5
 /// filters, both strides in 1..=2, and groups == ic == oc divisible by four.
-/// Launch a 1D grid covering (pixels / ow) * ceil(ow / 2) * (oc / 4) threads.
+/// Launch (pixels / ow) * ceil(ow / P) * (oc / 4) threads, rounded up
+/// to whole blocks. P = 4 for 5x5 filters with unit horizontal stride, else 2.
 #[kernel]
 pub unsafe fn conv_depthwise(
     x: *const f32,
@@ -31,54 +31,94 @@ pub unsafe fn conv_depthwise(
     groups: u32,
     kind: u32,
 ) {
-    let _ = (ic, kh, kw, groups);
+    let _ = (ic, kw, groups);
+    unsafe {
+        if kh == 3 {
+            depthwise::<3, 2, 5>(
+                x, weights, bias, out, pixels, h, w, oh, ow, oc, sy, sx, py, px, kind,
+            );
+        } else if sx == 1 {
+            depthwise::<5, 4, 8>(
+                x, weights, bias, out, pixels, h, w, oh, ow, oc, sy, sx, py, px, kind,
+            );
+        } else {
+            depthwise::<5, 2, 7>(
+                x, weights, bias, out, pixels, h, w, oh, ow, oc, sy, sx, py, px, kind,
+            );
+        }
+    }
+}
+
+// K is the filter width and height, P the number of horizontal results.
+// W is the largest input span: K+2 for pairs at stride 1 or 2, K+3 for
+// four results at stride 1. Each lane handles four consecutive channels.
+#[device]
+unsafe fn depthwise<const K: usize, const P: usize, const W: usize>(
+    x: *const f32,
+    weights: *const f32,
+    bias: *const f32,
+    out: *mut f32,
+    pixels: u32,
+    h: u32,
+    w: u32,
+    oh: u32,
+    ow: u32,
+    oc: u32,
+    sy: u32,
+    sx: u32,
+    py: u32,
+    px: u32,
+    kind: u32,
+) {
     let tid = index();
     let channels = oc / 4;
     let channel = tid % channels;
-    let pair = tid / channels;
-    let across = ow.div_ceil(2);
-    let row = pair / across;
+    let tile = tid / channels;
+    let across = ow.div_ceil(P as u32);
+    let row = tile / across;
     if row >= pixels / ow {
         return;
     }
-    let col = pair % across * 2;
+    let sx = if P == 2 { sx } else { 1 };
+    let col = tile % across * P as u32;
     let batch_row = row / oh * h;
     let top = row % oh * sy;
     let left = col * sx;
     let x = x.cast::<F32x4>();
     let weights = weights.cast::<F32x4>();
-    let mut a = unsafe { (*bias.cast::<F32x4>().add(channel as usize)).0 };
-    let mut b = a;
-    #[unroll]
-    for r in 0..3u32 {
-        let y = (top + r).wrapping_sub(py);
+    let initial = unsafe { (*bias.cast::<F32x4>().add(channel as usize)).0 };
+    let mut acc = [initial; P];
+    #[nounroll]
+    for r in 0..K {
+        let y = (top + r as u32).wrapping_sub(py);
         if y < h {
             let start = (batch_row + y) * w;
-            let mut input = [[0.0f32; 4]; 5];
+            let mut input = [[0.0f32; 4]; W];
             #[unroll]
-            for j in 0..5 {
+            for j in 0..W {
                 let ix = (left + j as u32).wrapping_sub(px);
-                if ix < w && (j < 4 || sx == 2) {
+                if ix < w && (P > 2 || j < K + 1 || sx == 2) {
                     let src = (start + ix) * channels + channel;
                     input[j] = unsafe { (*x.add(src as usize)).0 };
                 }
             }
             #[unroll]
-            for j in 0..3 {
-                let tap = (3 * r + j as u32) * channels + channel;
+            for j in 0..K {
+                let tap = (K * r + j) as u32 * channels + channel;
                 let filter = unsafe { (*weights.add(tap as usize)).0 };
-                // Skip padded taps even when the filter contains NaNs.
-                if (left + j as u32).wrapping_sub(px) < w {
-                    #[unroll]
-                    for c in 0..4 {
-                        a[c] = fma_rn_f32(input[j][c], filter[c], a[c]);
-                    }
-                }
-                if (left + sx + j as u32).wrapping_sub(px) < w {
-                    let v = if sx == 1 { input[j + 1] } else { input[j + 2] };
-                    #[unroll]
-                    for c in 0..4 {
-                        b[c] = fma_rn_f32(v[c], filter[c], b[c]);
+                #[unroll]
+                for p in 0..P {
+                    // Do not multiply padded zeros by nonfinite weights.
+                    if (left + p as u32 * sx + j as u32).wrapping_sub(px) < w {
+                        let values = if P == 2 && p == 1 && sx == 2 {
+                            input[j + 2]
+                        } else {
+                            input[j + p]
+                        };
+                        #[unroll]
+                        for c in 0..4 {
+                            acc[p][c] = fma_rn_f32(values[c], filter[c], acc[p][c]);
+                        }
                     }
                 }
             }
@@ -87,13 +127,15 @@ pub unsafe fn conv_depthwise(
     let dst = (row * ow + col) * channels + channel;
     let out = out.cast::<F32x4>();
     #[unroll]
-    for c in 0..4 {
-        a[c] = activate(a[c], kind);
-        b[c] = activate(b[c], kind);
-    }
-    unsafe { *out.add(dst as usize) = F32x4(a) };
-    if col + 1 < ow {
-        unsafe { *out.add((dst + channels) as usize) = F32x4(b) };
+    for p in 0..P {
+        if col + (p as u32) < ow {
+            let mut value = acc[p];
+            #[unroll]
+            for c in 0..4 {
+                value[c] = activate(value[c], kind);
+            }
+            unsafe { *out.add((dst + p as u32 * channels) as usize) = F32x4(value) };
+        }
     }
 }
 
@@ -104,7 +146,7 @@ pub unsafe fn conv_depthwise(
 /// # Safety
 /// Launch 128 threads per block over (pixels / ow) * ceil(ow / 6) * (oc / 4)
 /// threads in one dimension. The validated convolution must have one group,
-/// 3×3 filters, unit stride, ic and oc divisible by four, ow >= 6, px <= 1
+/// 3Ã—3 filters, unit stride, ic and oc divisible by four, ow >= 6, px <= 1
 /// and ow + 1 <= w + px. Use 16-byte aligned, full-size NHWC inputs and
 /// outputs, [3, 3, ic, oc] filters, and oc biases. The output is disjoint.
 /// Each buffer contains at most 2^28 floats.

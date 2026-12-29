@@ -1,7 +1,78 @@
-//! One warp per row. Every lane participates in the shuffles, including
-//! lanes beyond the last element of a short row. No block barrier is needed.
+//! Row and column reductions, probability normalization and vector norms.
 use crate::exp;
-use cuda_device::{float::sqrt_rn_f32, kernel, thread, warp};
+use cuda_device::{SharedArray, float::sqrt_rn_f32, kernel, thread, warp};
+
+/// Use one lane per pair instead of a whole warp for complex magnitudes.
+///
+/// # Safety
+/// Launch one thread per output in 1D. A 16-byte aligned input holds 2*len
+/// floats, the disjoint output holds len floats. Both lengths fit in 2^28.
+#[kernel]
+pub unsafe fn magnitude(x: *const f32, out: *mut f32, len: u32) {
+    let i = crate::index();
+    if i < len {
+        let [a, b] = unsafe { (*x.cast::<cuda_device::vector::F32x2>().add(i as usize)).0 };
+        unsafe { *out.add(i as usize) = sqrt_rn_f32(a * a + b * b) };
+    }
+}
+
+/// Read groups of eight adjacent channels, then transpose the 32 partial
+/// sums per channel. Each warp finishes one sum in the same order as reduce.
+///
+/// # Safety
+/// Launch ceil(rows / 8) blocks of 256 threads. Input and output are
+/// disjoint and hold rows * width and rows floats. Positive dimensions,
+/// inner divides rows, input length at most 2^28. Kind 0 sums, 1 averages.
+#[kernel]
+pub unsafe fn reduce_columns(
+    x: *const f32,
+    out: *mut f32,
+    rows: u32,
+    width: u32,
+    inner: u32,
+    kind: u32,
+) {
+    static mut SUMS: SharedArray<f32, 256> = SharedArray::UNINIT;
+    let sums = unsafe { SharedArray::as_raw_mut_ptr(&raw mut SUMS) };
+    let first = thread::blockIdx_x() * 8;
+    let tid = thread::threadIdx_x();
+    let part = tid / 8;
+    let col = tid % 8;
+    let row = first + col;
+    let mut sum = 0.0;
+    if row < rows {
+        let base = row / inner * width * inner + row % inner;
+        // Full groups keep the loads independent of the tail predicate.
+        #[unroll(8)]
+        for i in 0..width / 32 {
+            let pos = base + (i * 32 + part) * inner;
+            sum += unsafe { *x.add(pos as usize) };
+        }
+        let j = width / 32 * 32 + part;
+        if j < width {
+            sum += unsafe { *x.add((base + j * inner) as usize) };
+        }
+    }
+
+    // XOR the channel with the upper three bits of the partial index.
+    // Both sides of the transpose use all 32 banks once per warp.
+    let write = part * 8 + (col ^ (part / 4));
+    unsafe { *sums.add(write as usize) = sum };
+    thread::sync_threads();
+    let lane = warp::lane_id();
+    let warp = tid / 32;
+    let read = lane * 8 + (warp ^ (lane / 4));
+    let total = warp::reduce_sum_f32(unsafe { *sums.add(read as usize) });
+    let dst = first + warp;
+    if lane == 0 && dst < rows {
+        let value = if kind == 1 {
+            total / width as f32
+        } else {
+            total
+        };
+        unsafe { *out.add(dst as usize) = value };
+    }
+}
 
 const MEAN: u32 = 1;
 const L2: u32 = 2;

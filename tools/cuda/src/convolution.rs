@@ -1,0 +1,180 @@
+//! Double-buffered FP32 convolution. Each block computes 64 pixels by 64 channels.
+use crate::activate;
+use cuda_device::{SharedArray, float::fma_rn_f32, kernel, thread, vector::F32x4};
+
+/// # Safety
+/// Launch ceil(pixels/64)*ceil(oc/64) blocks of 128 threads. One group,
+/// 3 by 3 filters, NHWC input and output, strides in 1..=2, padding <= 1.
+/// Require ic divisible by 16 and oc divisible by 4, both positive. The
+/// inputs and output must be 16-byte aligned, full-sized and disjoint from
+/// the output, with at most 2^28 floats each. Weights use [3, 3, ic, oc].
+#[kernel]
+pub unsafe fn conv_pipeline(
+    x: *const f32,
+    weights: *const f32,
+    bias: *const f32,
+    out: *mut f32,
+    pixels: u32,
+    h: u32,
+    w: u32,
+    ic: u32,
+    oh: u32,
+    ow: u32,
+    oc: u32,
+    kh: u32,
+    kw: u32,
+    sy: u32,
+    sx: u32,
+    py: u32,
+    px: u32,
+    groups: u32,
+    kind: u32,
+) {
+    let _ = (kh, kw, groups);
+    static mut INPUT: SharedArray<F32x4, 576> = SharedArray::UNINIT;
+    static mut FILTER: SharedArray<F32x4, 512> = SharedArray::UNINIT;
+    static mut VALID: SharedArray<u32, 128> = SharedArray::UNINIT;
+    let left = unsafe { SharedArray::as_raw_mut_ptr(&raw mut INPUT) };
+    let right = unsafe { SharedArray::as_raw_mut_ptr(&raw mut FILTER) };
+    let mask = unsafe { SharedArray::as_raw_mut_ptr(&raw mut VALID) };
+    let tid = thread::threadIdx_x();
+    let block = thread::blockIdx_x();
+    let across = oc.div_ceil(64);
+    let row = block / across * 64;
+    let lane = tid % 16;
+    let group = tid / 16;
+    let col = block % across * 64 + lane * 4;
+    let channel = col.min(oc - 4);
+    let mut total = [unsafe { (*bias.add(channel as usize).cast::<F32x4>()).0 }; 8];
+    let mut acc = [[0.0f32; 4]; 8];
+    // Two pixels per loading thread. Compute the image coordinates once,
+    // even if the output tile crosses a row or batch boundary.
+    let mut base = [0u32; 2];
+    let mut top = [0u32; 2];
+    let mut first = [0u32; 2];
+    #[unroll]
+    for i in 0..2 {
+        let pixel = (row + tid / 4 + i as u32 * 32).min(pixels - 1);
+        let y = pixel / ow;
+        top[i] = y % oh * sy;
+        first[i] = pixel % ow * sx;
+        let source = (y / oh * h + top[i]) * w + first[i];
+        base[i] = source.wrapping_sub(py * w + px).wrapping_mul(ic) + tid % 4 * 4;
+    }
+
+    // The filter is a dense matrix along the reduction axis. Advance the
+    // pixel addresses to the next tap only when the channel panel ends.
+    let b = group * oc + channel;
+    let mut lo = unsafe { *weights.add(b as usize).cast::<F32x4>() };
+    let mut hi = unsafe { *weights.add((b + 8 * oc) as usize).cast::<F32x4>() };
+    let mut src = [0u32; 2];
+    let mut valid = [false; 2];
+    let mut values = [F32x4([0.0; 4]); 2];
+    #[unroll]
+    for i in 0..2 {
+        valid[i] = top[i].wrapping_sub(py) < h && first[i].wrapping_sub(px) < w;
+        src[i] = if valid[i] { base[i] } else { 0 };
+        values[i] = unsafe { *x.add(src[i] as usize).cast::<F32x4>() };
+    }
+    let mut k = 0u32;
+    let mut tap = 0u32;
+    for step in 0..9 * (ic / 16) {
+        let stage = step % 2;
+        let l = unsafe { left.add((stage * 288) as usize) };
+        let r = unsafe { right.add((stage * 256) as usize) };
+        let valid_rows = unsafe { mask.add((stage * 64) as usize) };
+        #[unroll]
+        for i in 0..4 {
+            let pos = (i as u32 * 4 + tid % 4) * 72 + tid / 4;
+            unsafe {
+                *l.cast::<f32>().add(pos as usize) = values[0].0[i];
+                *l.cast::<f32>().add((pos + 32) as usize) = values[1].0[i];
+            }
+        }
+        unsafe {
+            *r.add(tid as usize) = lo;
+            *r.add((tid + 128) as usize) = hi;
+        }
+        k += 16;
+        let end = k == ic;
+        if end && tid % 4 == 0 {
+            unsafe {
+                *valid_rows.add((tid / 4) as usize) = valid[0] as u32;
+                *valid_rows.add((tid / 4 + 32) as usize) = valid[1] as u32;
+            }
+        }
+        thread::sync_threads();
+        if step + 1 < 9 * (ic / 16) {
+            let next = b + (step + 1) * 16 * oc;
+            unsafe {
+                lo = *weights.add(next as usize).cast::<F32x4>();
+                hi = *weights.add((next + 8 * oc) as usize).cast::<F32x4>();
+            }
+            if end {
+                tap += 1;
+                k = 0;
+                let dy = tap / 3;
+                let dx = tap % 3;
+                let shift = (dy * w + dx) * ic;
+                #[unroll]
+                for i in 0..2 {
+                    valid[i] =
+                        (top[i] + dy).wrapping_sub(py) < h && (first[i] + dx).wrapping_sub(px) < w;
+                    src[i] = if valid[i] {
+                        base[i].wrapping_add(shift)
+                    } else {
+                        0
+                    };
+                }
+            }
+            #[unroll]
+            for i in 0..2 {
+                values[i] = unsafe { *x.add((src[i] + k) as usize).cast::<F32x4>() };
+            }
+        }
+        #[unroll]
+        for p in 0..16u32 {
+            let filter = unsafe { *r.add((p * 16 + lane) as usize) };
+            let pos = (p % 4 * 4 + p / 4) * 18 + group;
+            #[unroll]
+            for half in 0..2 {
+                let a = unsafe { *l.add((pos + half as u32 * 8) as usize) };
+                #[unroll]
+                for i in 0..4 {
+                    #[unroll]
+                    for j in 0..4 {
+                        let s = &mut acc[half * 4 + i][j];
+                        *s = fma_rn_f32(a.0[i], filter.0[j], *s);
+                    }
+                }
+            }
+        }
+        if end {
+            // Padded taps never contribute, even with NaN or infinite weights.
+            #[unroll]
+            for i in 0..8 {
+                let local = group * 4 + i as u32 % 4 + i as u32 / 4 * 32;
+                let inside = unsafe { *valid_rows.add(local as usize) != 0 };
+                #[unroll]
+                for j in 0..4 {
+                    if inside {
+                        total[i][j] += acc[i][j];
+                    }
+                    acc[i][j] = 0.0;
+                }
+            }
+        }
+    }
+    #[unroll]
+    for i in 0..8 {
+        let pixel = row + group * 4 + i as u32 % 4 + i as u32 / 4 * 32;
+        if pixel < pixels && col < oc {
+            let mut v = total[i];
+            #[unroll]
+            for j in 0..4 {
+                v[j] = activate(v[j], kind);
+            }
+            unsafe { *out.add((pixel * oc + col) as usize).cast::<F32x4>() = F32x4(v) };
+        }
+    }
+}

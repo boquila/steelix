@@ -27,36 +27,104 @@ fn split(x: f32, y: f32) -> (u32, u32, u32) {
     (high, mid, low)
 }
 
+/// Compare corresponding FP32 words in successive 16-row panels. Four
+/// blocks independently cover four rows each. Integer comparison distinguishes
+/// signed zero, NaN payloads, and small changes in the last channel.
+///
+/// # Safety
+/// Launch m / 4 blocks of 128 threads. A holds one m by k matrix, flags
+/// holds m / 4 u32 entries, both disjoint and aligned to 16 bytes. Positive
+/// m and k must be multiples of 16 and 128, with m * k <= 2^28.
+#[kernel]
+pub unsafe fn panel_changes(a: *const u32, flags: *mut u32, k: u32) {
+    static mut DIFFS: SharedArray<u32, 4> = SharedArray::UNINIT;
+    let block = thread::blockIdx_x();
+    let tid = thread::threadIdx_x();
+    // Bound a representative's output work to eight consecutive panels.
+    if block % 32 < 4 {
+        if tid == 0 {
+            unsafe { *flags.add(block as usize) = 1 };
+        }
+        return;
+    }
+    let base = block * k + tid;
+    let ptr = a.cast::<U32x4>();
+    let mut diff = 0u32;
+    #[unroll(4)]
+    for step in 0..k / 128 {
+        let cur = base + step * 128;
+        let x = unsafe { *ptr.add(cur as usize) };
+        let y = unsafe { *ptr.add((cur - 4 * k) as usize) };
+        #[unroll]
+        for j in 0..4 {
+            diff |= x.0[j] ^ y.0[j];
+        }
+    }
+    let changed = warp::any(diff != 0);
+    let partial = unsafe { SharedArray::as_raw_mut_ptr(&raw mut DIFFS) };
+    if warp::lane_id() == 0 {
+        unsafe { *partial.add((tid / 32) as usize) = changed as u32 };
+    }
+    thread::sync_threads();
+    if tid == 0 {
+        let mut flag = 0u32;
+        #[unroll]
+        for j in 0..4 {
+            flag |= unsafe { *partial.add(j) };
+        }
+        unsafe { *flags.add(block as usize) = flag };
+    }
+}
+
+#[inline(always)]
+unsafe fn starts(flags: *const u32, tile: u32) -> bool {
+    let v = unsafe { *flags.cast::<U32x4>().add(tile as usize) };
+    (v.0[0] | v.0[1] | v.0[2] | v.0[3]) != 0
+}
+
 /// Four warps split the reduction of a 16 by 32 output tile. The two
 /// residual products have their own FP32 accumulator to preserve low bits.
 ///
 /// # Safety
-/// SM80+, 128 threads, batch * ceil(m/16) * (n/32) blocks. Positive
+/// SM80+, 128 threads, ceil(m/16) * (n/32) blocks. Positive
 /// dimensions, k divisible by 128 and n divisible by 32. Arrays have
 /// 16-byte alignment, disjoint output and at most 2^28 logical elements
-/// apiece. A and output contain batch*m*k and batch*m*n row-major floats.
-/// B contains batch*k/2*n words. Pack adjacent K rows at the same column
+/// apiece. A and output contain m*k and m*n row-major floats.
+/// B contains k/2*n words. Pack adjacent K rows at the same column
 /// into one word, with the earlier BF16 in its low half. Only pack finite
-/// constants exactly representable in BF16.
+/// constants exactly representable in BF16. When reuse != 0, m must be
+/// divisible by 16 and flags must come from panel_changes for this A.
+/// Otherwise flags is an unused read-only pointer.
 #[kernel]
-pub unsafe fn matmul_panels(a: *const f32, b: *const u32, dst: *mut f32, m: u32, k: u32, n: u32) {
+pub unsafe fn matmul_panels(
+    a: *const f32,
+    b: *const u32,
+    flags: *const u32,
+    dst: *mut f32,
+    m: u32,
+    k: u32,
+    n: u32,
+    reuse: u32,
+) {
     static mut SUMS: SharedArray<F32x4, { WARPS as usize * 128 }> = SharedArray::UNINIT;
     let sums = unsafe { SharedArray::as_raw_mut_ptr(&raw mut SUMS) };
     let block = thread::blockIdx_x();
     let down = m.div_ceil(16);
     let across = n / 32;
     let tile = block / across;
-    let batch = tile / down;
+    if reuse != 0 && !unsafe { starts(flags, tile) } {
+        return;
+    }
     let col = block % across * 32;
     let warp = thread::threadIdx_x() / 32;
     let lane = warp::lane_id();
     let group = lane / 4;
     let sub = lane % 4;
-    let row = tile % down * 16 + group;
+    let row = tile * 16 + group;
     let first = warp * 16 + sub * 4;
-    let top = (batch * m + row.min(m - 1)) * k + first;
-    let bottom = (batch * m + (row + 8).min(m - 1)) * k + first;
-    let panel = (batch * k + first) / 2 * n + col + group * 4;
+    let top = row.min(m - 1) * k + first;
+    let bottom = (row + 8).min(m - 1) * k + first;
+    let panel = first / 2 * n + col + group * 4;
     let mut main = [[0.0f32; 4]; 4];
     let mut carry = [[0.0f32; 4]; 4];
     #[unroll(4)]
@@ -124,7 +192,15 @@ pub unsafe fn matmul_panels(a: *const f32, b: *const u32, dst: *mut f32, m: u32,
                 result[c] += partial.0[c];
             }
         }
-        let out = (batch * m + r) * n + col + sub * 8 + warp % 2 * 4;
-        unsafe { *dst.add(out as usize).cast::<F32x4>() = F32x4(result) };
+        let mut out = r * n + col + sub * 8 + warp % 2 * 4;
+        let mut next = tile + 1;
+        loop {
+            unsafe { *dst.add(out as usize).cast::<F32x4>() = F32x4(result) };
+            if reuse == 0 || next >= down || unsafe { starts(flags, next) } {
+                break;
+            }
+            next += 1;
+            out += 16 * n;
+        }
     }
 }
