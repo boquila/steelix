@@ -69,4 +69,6 @@ fn main() -> steelix::Result<()> {
 
 Use `infer` for one flat `f32` input or [`run` for named, typed or multiple inputs](https://github.com/boquila/steelix/blob/main/docs/runtime.md#run-a-model). Both reuse buffers.
 
+**NVIDIA CUDA** is optional on Linux and Windows. Build with `--features cuda` and select `Session::builder().with_backend(steelix::cuda::Cuda)`. CPU and WGPU remain available. [CUDA setup and example](docs/runtime.md#cuda)
+
 [Browser CPU and WebGPU](https://github.com/boquila/steelix/blob/main/docs/runtime.md#browser) · [CPU and WGPU setup](https://github.com/boquila/steelix/blob/main/docs/runtime.md) · [YOLO11n-seg example](https://github.com/boquila/steelix/blob/main/docs/runtime.md#verify-a-model) · [Run the benchmarks](https://github.com/boquila/steelix/blob/main/docs/performance-comparison.md#reproduce) · [AGPL-3.0-only](https://github.com/boquila/steelix/blob/main/LICENSE)

@@ -4,10 +4,35 @@
 | --- | --- |
 | CPU | `Session::from_file(path)?`. For embedded weights, also `Session::from_memory(bytes)?`. Up to 8 threads, AVX-512 when available. |
 | WGPU | `Session::builder().with_backend(steelix::gpu::Wgpu).commit_from_file(path)?` |
+| CUDA | Enable `cuda` and use `Session::builder().with_backend(steelix::cuda::Cuda).commit_from_file(path)?` |
 
 Check `session.device_name()` for the device and graphics API. Build CPU-only with `--no-default-features`.
 
 Windows prefers discrete Vulkan unless you set `WGPU_BACKEND`. CPU workers prefer distinct cores sharing one L3 cache. Larger pools can span caches with equal core counts. Set `STEELIX_NO_AFFINITY=1` for Windows scheduling.
+
+## CUDA
+
+Use `cargo build --features cuda` for CPU, WGPU and CUDA together. Use `--no-default-features --features cuda` for CPU and CUDA. The default build keeps CPU and WGPU.
+
+CUDA needs Linux or Windows, an NVIDIA GPU with compute capability 7.5 or later and a driver supporting CUDA 12 or later. Set `CUDA_VISIBLE_DEVICES` before starting the process to choose the first visible GPU. The driver compiles the bundled [Rust kernels](../tools/cuda/README.md) at load time. Inference requires no CUDA Toolkit.
+
+```rust
+use steelix::{Session, cuda::Cuda};
+
+fn main() -> steelix::Result<()> {
+    let mut session = Session::builder()
+        .with_backend(Cuda)
+        .commit_from_file("tests/fixtures/linear.onnx")?;
+    println!("{}", session.device_name());
+    let outputs = session.infer(&[2.0, -3.0])?;
+    assert_eq!(outputs["y"].as_slice(), &[-9.0, -11.0, -13.0]);
+    Ok(())
+}
+```
+
+Reuse a session for a fixed input shape. Steelix keeps weights and working buffers on the GPU and replays the operation sequence as a CUDA graph. A missing driver, unsupported operation or data-dependent shape returns an error at load time. CPU and WGPU can still be selected explicitly.
+
+Run `cargo test --locked --features cuda --test inference on_cuda -- --ignored --test-threads=1` to check a local GPU with the included models.
 
 ## Run a model
 

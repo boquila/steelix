@@ -6,7 +6,7 @@ fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     anyhow::ensure!(
         args.len() == 4,
-        "bench <directory> <cpu|wgpu> <threads> <runs>"
+        "bench <directory> <cpu|wgpu|cuda> <threads> <runs>"
     );
     let dir = Path::new(&args[0]);
     let runs: usize = args[3].parse()?;
@@ -18,6 +18,8 @@ fn main() -> Result<()> {
         }),
         #[cfg(feature = "wgpu")]
         "wgpu" => Session::builder().with_backend(steelix::gpu::Wgpu),
+        #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
+        "cuda" => Session::builder().with_backend(steelix::cuda::Cuda),
         _ => anyhow::bail!("unknown or disabled backend"),
     };
     let mut session = builder.commit_from_file(dir.join("model.onnx"))?;

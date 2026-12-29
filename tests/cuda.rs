@@ -1,0 +1,344 @@
+//! Exercise CUDA with physical plans independent of the ONNX importer.
+#![cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
+
+use steelix::{
+    Result, Tensor,
+    backend::{Activation, Backend, Binary, Conv, Op, Plan, Reduction, Slot, Step},
+    cpu::Cpu,
+    cuda::Cuda,
+};
+
+fn data(n: usize, seed: usize) -> Vec<f32> {
+    (0..n)
+        .map(|i| (((i * 13 + seed * 7) % 53) as f32 - 26.) / 32.)
+        .collect()
+}
+
+fn empty(size: usize) -> Slot {
+    Slot {
+        size,
+        initial: None,
+    }
+}
+
+fn compare(plan: &Plan) -> Result<()> {
+    let mut cpu = Cpu { threads: 1 }.compile(plan)?;
+    let mut cuda = Cuda.compile(plan)?;
+    let outputs = || {
+        plan.output_shapes
+            .iter()
+            .map(|s| Tensor::from_array((s.clone(), vec![f32::NAN; s.iter().product()])))
+            .collect::<Result<Vec<_>>>()
+    };
+    let (mut reference, mut actual) = (outputs()?, outputs()?);
+    for seed in [11, 23] {
+        let input = data(plan.input_shape.iter().product(), seed);
+        cpu.run(&input, &mut reference)?;
+        cuda.run(&input, &mut actual)?;
+        for (out, (a, b)) in actual.iter().zip(&reference).enumerate() {
+            for (i, (&x, &y)) in a.as_slice().iter().zip(b.as_slice()).enumerate() {
+                assert!(
+                    (x - y).abs() <= 2e-5 * (1. + y.abs()),
+                    "{:?} output {out}[{i}] CUDA {x}, CPU {y}",
+                    plan.steps[0].op
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+fn single_plan(op: Op, input: usize, constants: &[usize], len: usize) -> Plan {
+    let mut slots = vec![empty(input)];
+    slots.extend(constants.iter().enumerate().map(|(i, &size)| Slot {
+        size,
+        initial: Some(data(size, i)),
+    }));
+    let dst = slots.len();
+    slots.push(empty(len));
+    Plan {
+        slots,
+        input: 0,
+        input_shape: vec![input],
+        outputs: vec![dst],
+        output_shapes: vec![vec![len]],
+        steps: vec![Step {
+            op,
+            src: (0..dst).collect(),
+            dst,
+            len,
+        }],
+    }
+}
+
+fn single(op: Op, input: usize, constants: &[usize], len: usize) -> Result<()> {
+    compare(&single_plan(op, input, constants, len))
+}
+
+#[test]
+fn unsupported_operation_is_reported_before_loading_the_driver() {
+    let plan = single_plan(Op::TopK { width: 3, k: 2 }, 3, &[], 2);
+    let Err(error) = Cuda.compile(&plan) else {
+        panic!("unexpected CUDA support for TopK");
+    };
+    assert!(
+        error.to_string().contains("CUDA does not support TopK"),
+        "{error}"
+    );
+}
+
+#[test]
+#[ignore = "requires an NVIDIA CUDA device"]
+fn identity_and_captured_graph_can_move_between_threads() -> Result<()> {
+    let mut plan = single_plan(Op::Unary(Activation::Identity), 3, &[], 3);
+    for passthrough in [false, true] {
+        if passthrough {
+            // An input passed straight through has no graph to capture.
+            plan.steps.clear();
+            plan.outputs[0] = plan.input;
+        }
+        let mut program = Cuda.compile(&plan)?;
+        let mut outputs = [Tensor::from_array(([3], vec![0.; 3]))?];
+        program.run(&[1., 2., 3.], &mut outputs)?;
+        assert_eq!(outputs[0].as_slice(), [1., 2., 3.]);
+        std::thread::spawn(move || -> Result<()> {
+            program.run(&[-4., 5., 6.], &mut outputs)?;
+            assert_eq!(outputs[0].as_slice(), [-4., 5., 6.]);
+            Ok(())
+        })
+        .join()
+        .unwrap()?;
+    }
+    Ok(())
+}
+
+fn lookup(op: Op) -> Plan {
+    let mut plan = single_plan(op, 2, &[4], 4);
+    plan.slots[1].initial = Some(vec![11., 12., 21., 22.]);
+    plan.steps[0].src = vec![1, 0];
+    plan
+}
+
+#[test]
+#[ignore = "requires an NVIDIA CUDA device"]
+fn gather_recovers_after_invalid_runtime_indices() -> Result<()> {
+    let plan = lookup(Op::Gather {
+        width: 2,
+        inner: 2,
+        indices: 2,
+    });
+    let mut program = Cuda.compile(&plan)?;
+    let mut outputs = [Tensor::from_array(([4], vec![0.; 4]))?];
+    for bad in [-3., 2., 0.5, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let error = program.run(&[0., bad], &mut outputs).unwrap_err();
+        assert!(
+            error.to_string().contains("index out of bounds"),
+            "{bad}: {error}"
+        );
+        program.run(&[-1., -2.], &mut outputs)?;
+        assert_eq!(outputs[0].as_slice(), [21., 22., 11., 12.]);
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires an NVIDIA CUDA device"]
+fn remap_checks_only_the_filled_prefix_of_a_partial_copy() -> Result<()> {
+    let mut plan = lookup(Op::Remap { inner: 2 });
+    // The slot holds four pairs, but only two were written.
+    plan.slots.push(empty(8));
+    plan.steps[0].src[0] = 3;
+    plan.steps.insert(
+        0,
+        Step {
+            op: Op::Copy {
+                rows: 1,
+                width: 4,
+                from: 0,
+                to: 0,
+                src_pitch: 4,
+                dst_pitch: 8,
+            },
+            src: vec![1],
+            dst: 3,
+            len: 8,
+        },
+    );
+    let mut program = Cuda.compile(&plan)?;
+    let mut outputs = [Tensor::from_array(([4], vec![0.; 4]))?];
+    assert!(program.run(&[0., 2.], &mut outputs).is_err());
+    program.run(&[-1., 1.], &mut outputs)?;
+    assert_eq!(outputs[0].as_slice(), [0., 0., 21., 22.]);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires an NVIDIA CUDA device"]
+fn batched_products_and_padded_convolutions() -> Result<()> {
+    for (batch, m, k, n) in [(2, 67, 13, 71), (3, 1, 17, 131), (2, 43, 9, 3)] {
+        single(
+            Op::MatMul { m, k, n },
+            batch * m * k,
+            &[batch * k * n],
+            batch * m * n,
+        )?;
+    }
+    for (ic, oc, groups, activation) in [
+        (17, 93, 1, Activation::Silu),
+        (6, 15, 3, Activation::Relu),
+        (7, 7, 7, Activation::HardSwish),
+    ] {
+        let c = Conv {
+            input: [2, 5, 8, ic],
+            output: [2, 4, 4, oc],
+            kernel: [3, 3],
+            stride: [2, 2],
+            pad: [2, 1],
+            groups,
+            activation,
+        };
+        single(
+            Op::Conv(c),
+            2 * 5 * 8 * ic,
+            &[9 * (ic / groups) * oc, oc],
+            2 * 4 * 4 * oc,
+        )?;
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires an NVIDIA CUDA device"]
+fn strided_reductions_and_uneven_rows() -> Result<()> {
+    // The period of 53 in data() gives equal peaks in different warp lanes.
+    let (width, inner, rows) = (97, 3, 15);
+    let n = rows * width;
+    for kind in [
+        Reduction::Sum,
+        Reduction::Mean,
+        Reduction::Max,
+        Reduction::ArgMax,
+        Reduction::L2,
+    ] {
+        single(Op::Reduce { kind, width, inner }, n, &[], rows)?;
+    }
+    single(Op::GlobalAveragePool { spatial: width }, n, &[], rows)?;
+    single(Op::Softmax { axis: width, inner }, n, &[], n)?;
+    let epsilon = 1e-5;
+    single(Op::RmsNorm { width, epsilon }, n, &[width], n)?;
+    single(Op::LayerNorm { width, epsilon }, n, &[width, width], n)
+}
+
+#[test]
+#[ignore = "requires an NVIDIA CUDA device"]
+fn image_edges_and_integer_scales() -> Result<()> {
+    let input = [2, 3, 7, 5];
+    let n = input.iter().product();
+    for average in [false, true] {
+        let op = Op::MaxPool {
+            average,
+            input,
+            output: [2, 3, 4, 5],
+            kernel: [3, 2],
+            stride: [1, 2],
+            pad: [1, 1],
+        };
+        single(op, n, &[], 2 * 3 * 4 * 5)?;
+    }
+    let output = [2, 1, 4, 5];
+    single(
+        Op::UpsampleAligned { input, output },
+        n,
+        &[],
+        output.iter().product(),
+    )?;
+    let output = [2, 5, 7, 5];
+    single(
+        Op::Upsample { input, output },
+        n,
+        &[],
+        output.iter().product(),
+    )?;
+    let labels = Op::UpsampleArgMax {
+        input,
+        output: [2, 5, 7, 1],
+        align_corners: false,
+    };
+    single(labels, n, &[], 2 * 5 * 7)?;
+    let output = [2, 6, 14, 5];
+    single(Op::DepthTranspose { input, output }, n, &[5 * 16], n * 4)?;
+    let scale = [2, 3];
+    single(Op::Resize { input, scale }, n, &[], n * 6)?;
+    for sources in [2, 3] {
+        let op = Op::ResizeSum {
+            output: [2, 6, 21, 5],
+            scales: [scale, [1, 3], [2, 1]][..sources].to_vec(),
+        };
+        single(op, n, &[n * 2, n * 3][..sources - 1], n * 6)?;
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires an NVIDIA CUDA device"]
+fn broadcast_and_partial_copies_reuse_input_storage() -> Result<()> {
+    let select = Op::Where {
+        shape: vec![2, 53, 3],
+        strides: [vec![0, 1, 0], vec![3, 0, 1], vec![0, 0, 1]],
+    };
+    single(select, 53, &[6, 3], 2 * 53 * 3)?;
+    let broadcast = Op::Binary {
+        kind: Binary::Sub,
+        shape: vec![2, 3, 7],
+        a: vec![7, 0, 1],
+        b: vec![0, 1, 0],
+    };
+    let transpose = Op::Permute {
+        shape: vec![2, 7, 3],
+        strides: vec![21, 1, 7],
+    };
+    // Write columns out of order. Both destinations reuse larger allocations.
+    let copy = |from, to| Step {
+        op: Op::Copy {
+            rows: 14,
+            width: 1,
+            from,
+            to,
+            src_pitch: 3,
+            dst_pitch: 2,
+        },
+        src: vec![0],
+        dst: 2,
+        len: 28,
+    };
+    compare(&Plan {
+        slots: vec![
+            empty(48),
+            Slot {
+                size: 3,
+                initial: Some(data(3, 0)),
+            },
+            empty(42),
+        ],
+        input: 0,
+        input_shape: vec![2, 7],
+        outputs: vec![2, 0],
+        output_shapes: vec![vec![14, 2], vec![2, 7, 3]],
+        steps: vec![
+            Step {
+                op: broadcast,
+                src: vec![0, 1],
+                dst: 2,
+                len: 42,
+            },
+            Step {
+                op: transpose,
+                src: vec![2],
+                dst: 0,
+                len: 42,
+            },
+            copy(0, 1),
+            copy(2, 0),
+        ],
+    })
+}

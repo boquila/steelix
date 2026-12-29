@@ -3,10 +3,10 @@ name: CI
 on:
   pull_request:
     branches: [main]
-    paths: ['src/**', 'tests/**', 'Cargo.toml', 'Cargo.lock', '.github/workflows/ci.yml']
+    paths: ['src/**', 'tests/**', 'tools/cuda/**', 'tools/benchmark/**', 'Cargo.toml', 'Cargo.lock', '.github/workflows/ci.yml']
   push:
     branches: [main]
-    paths: ['src/**', 'tests/**', 'Cargo.toml', 'Cargo.lock', '.github/workflows/ci.yml']
+    paths: ['src/**', 'tests/**', 'tools/cuda/**', 'tools/benchmark/**', 'Cargo.toml', 'Cargo.lock', '.github/workflows/ci.yml']
   workflow_dispatch:
 
 permissions:
@@ -64,6 +64,14 @@ jobs:
           cargo clippy --locked --workspace --all-targets --no-default-features -- -D warnings
           cargo clippy --locked --workspace --all-targets -- -D warnings
           cargo doc --locked --no-deps
+
+      - name: Check optional CUDA without an NVIDIA driver
+        if: runner.os == 'Linux' && !matrix.target
+        run: |
+          cargo fmt --manifest-path tools/cuda/Cargo.toml --all --check
+          cargo clippy --locked --all-targets --no-default-features --features cuda -- -D warnings
+          cargo clippy --locked --all-targets --features cuda -- -D warnings
+          cargo test --locked --no-default-features --features cuda
 
       - name: Keep browser dependencies out of desktop builds
         if: ${{ !matrix.target }}
@@ -140,6 +148,7 @@ jobs:
           CARGO_TARGET_DIR: ${{ github.workspace }}/target
         run: |
           cargo clippy --locked --manifest-path tools/benchmark/Cargo.toml --no-default-features --bin steelix-bench -- -D warnings
+          cargo clippy --locked --manifest-path tools/benchmark/Cargo.toml --no-default-features --features cuda --bin steelix-bench -- -D warnings
           cargo clippy --locked --manifest-path tools/benchmark/Cargo.toml --all-targets -- -D warnings
           cargo clippy --locked --manifest-path tools/benchmark/Cargo.toml --all-targets --features allocations -- -D warnings
           cargo clippy --locked --manifest-path tools/benchmark/Cargo.toml --all-targets --features heap -- -D warnings
