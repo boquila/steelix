@@ -32,7 +32,11 @@ fn main() -> steelix::Result<()> {
 
 Reuse a session for a fixed input shape. Steelix keeps weights and working buffers on the GPU and replays the operation sequence as a CUDA graph. A missing driver, unsupported operation or data-dependent shape returns an error at load time. CPU and WGPU can still be selected explicitly.
 
-On GPUs with compute capability 8.0 or later, eligible matrix products use Tensor Cores, the GPU?s matrix units. Steelix packs a constant matrix only when each weight fits exactly in the 16-bit BF16 format. It splits each 32-bit input into three parts and accumulates their products in 32-bit floats. Rounding and the treatment of very small values can differ from CPU and WGPU.
+On GPUs with compute capability 8.0 or later, eligible matrix products use Tensor Cores, dedicated hardware for multiplying matrices. Steelix packs a constant matrix only when each weight fits exactly in the 16-bit BF16 format. It splits each 32-bit input into three parts and accumulates their products in 32-bit floats. Rounding and the treatment of very small values can differ from CPU and WGPU.
+
+Some 3×3 convolutions use a Winograd transform, which reduces multiplication by combining nearby pixels and filter weights. It changes rounding order. For repeated rows, CUDA checks the live input bits on each run before reusing a result. Throughput on heavily padded text can differ from throughput on full passages.
+
+Each compiled plan can reserve up to 64 MiB of page-locked host memory for large outputs. This lets CUDA copy results directly into the memory you read through the session. If the reservation fails, Steelix uses ordinary output buffers.
 
 Run `cargo test --locked --features cuda --test inference on_cuda -- --ignored --test-threads=1` to check a local GPU with the included models.
 

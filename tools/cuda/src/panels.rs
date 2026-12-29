@@ -27,9 +27,9 @@ fn split(x: f32, y: f32) -> (u32, u32, u32) {
     (high, mid, low)
 }
 
-/// Compare corresponding FP32 words in successive 16-row panels. Four
-/// blocks independently cover four rows each. Integer comparison distinguishes
-/// signed zero, NaN payloads, and small changes in the last channel.
+/// Compare each row with its immediate predecessor. A whole 16-row panel
+/// can reuse the previous panel's final result only when no word changes.
+/// Four blocks check four rows each, including signed zeros and NaN bits.
 ///
 /// # Safety
 /// Launch m / 4 blocks of 128 threads. A holds one m by k matrix, flags
@@ -54,7 +54,7 @@ pub unsafe fn panel_changes(a: *const u32, flags: *mut u32, k: u32) {
     for step in 0..k / 128 {
         let cur = base + step * 128;
         let x = unsafe { *ptr.add(cur as usize) };
-        let y = unsafe { *ptr.add((cur - 4 * k) as usize) };
+        let y = unsafe { *ptr.add((cur - k / 4) as usize) };
         #[unroll]
         for j in 0..4 {
             diff |= x.0[j] ^ y.0[j];
@@ -198,6 +198,20 @@ pub unsafe fn matmul_panels(
             unsafe { *dst.add(out as usize).cast::<F32x4>() = F32x4(result) };
             if reuse == 0 || next >= down || unsafe { starts(flags, next) } {
                 break;
+            }
+            // Broadcast the last row, even when this panel starts
+            // with distinct inputs. The following panels are constant.
+            if next == tile + 1 {
+                result = [0.; 4];
+                #[unroll]
+                for w in 0..WARPS {
+                    let pos = w * 128 + (2 + warp % 2) * 32 + 28 + sub;
+                    let partial = unsafe { *sums.add(pos as usize) };
+                    #[unroll]
+                    for c in 0..4 {
+                        result[c] += partial.0[c];
+                    }
+                }
             }
             next += 1;
             out += 16 * n;

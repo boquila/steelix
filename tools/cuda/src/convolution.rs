@@ -1,6 +1,11 @@
-//! Double-buffered FP32 convolution. Each block computes 64 pixels by 64 channels.
+//! Double-buffered FP32 convolution over NHWC images.
 use crate::activate;
-use cuda_device::{SharedArray, float::fma_rn_f32, kernel, thread, vector::F32x4};
+use cuda_device::{
+    SharedArray,
+    float::fma_rn_f32,
+    kernel, thread,
+    vector::{F32x2, F32x4},
+};
 
 /// # Safety
 /// Launch ceil(pixels/64)*ceil(oc/64) blocks of 128 threads. One group,
@@ -170,6 +175,117 @@ pub unsafe fn conv_pipeline(
         let pixel = row + group * 4 + i as u32 % 4 + i as u32 / 4 * 32;
         if pixel < pixels && col < oc {
             let mut v = total[i];
+            #[unroll]
+            for j in 0..4 {
+                v[j] = activate(v[j], kind);
+            }
+            unsafe { *out.add((pixel * oc + col) as usize).cast::<F32x4>() = F32x4(v) };
+        }
+    }
+}
+
+/// Project 32 patches by 32 output channels directly from the image. Each
+/// lane follows the same sequence of fused multiply-adds as conv_tiled.
+///
+/// # Safety
+/// Launch ceil(pixels/32) * ceil(oc/32) blocks of 128 threads. The validated
+/// NHWC convolution has one group, no padding, kw = sx = 1, kh = sy, h = oh * kh
+/// and w = ow. Require ic divisible by 16 and oc divisible by 4. All buffers
+/// are 16-byte aligned, full-sized and disjoint from the output. Each
+/// holds at most 2^28 floats. Weights are ordered [kh, 1, ic, oc].
+#[kernel]
+pub unsafe fn conv_patches(
+    x: *const f32,
+    weights: *const f32,
+    bias: *const f32,
+    out: *mut f32,
+    pixels: u32,
+    h: u32,
+    w: u32,
+    ic: u32,
+    oh: u32,
+    ow: u32,
+    oc: u32,
+    kh: u32,
+    kw: u32,
+    sy: u32,
+    sx: u32,
+    py: u32,
+    px: u32,
+    groups: u32,
+    kind: u32,
+) {
+    let _ = (h, oh, kw, sx, py, px, groups);
+    static mut INPUT: SharedArray<F32x2, 640> = SharedArray::UNINIT;
+    static mut FILTER: SharedArray<F32x4, 256> = SharedArray::UNINIT;
+    let left = unsafe { SharedArray::as_raw_mut_ptr(&raw mut INPUT) };
+    let right = unsafe { SharedArray::as_raw_mut_ptr(&raw mut FILTER) };
+    let tid = thread::threadIdx_x();
+    let block = thread::blockIdx_x();
+    let across = oc.div_ceil(32);
+    let row = block / across * 32;
+    let lane = tid % 8;
+    let group = tid / 8;
+    let col = block % across * 32 + lane * 4;
+    let channel = col.min(oc - 4);
+    let mut acc = [unsafe { (*bias.add(channel as usize).cast::<F32x4>()).0 }; 2];
+
+    // Load four channels from one patch and four adjacent filters. Advance
+    // input by one image row each time the contiguous patch segment ends.
+    let pixel = (row + tid / 4).min(pixels - 1);
+    // Every input row is covered, so the batch index folds into the row.
+    let line = pixel / ow * sy;
+    let mut src = (line * w + pixel % ow) * ic + tid % 4 * 4;
+    let mut tap = group * oc + channel;
+    let mut a = unsafe { *x.add(src as usize).cast::<F32x4>() };
+    let mut b = unsafe { *weights.add(tap as usize).cast::<F32x4>() };
+    let mut k = 0u32;
+    let steps = kh * (ic / 16);
+    for step in 0..steps {
+        let stage = step % 2;
+        let l = unsafe { left.add((stage * 320) as usize) };
+        let r = unsafe { right.add((stage * 128) as usize) };
+        // Transpose into padded rows. A warp writes all 32 banks once.
+        #[unroll]
+        for i in 0..4 {
+            let pos = (i as u32 * 4 + tid % 4) * 40 + tid / 4;
+            unsafe { *l.cast::<f32>().add(pos as usize) = a.0[i] };
+        }
+        unsafe { *r.add(tid as usize) = b };
+        thread::sync_threads();
+        if step + 1 < steps {
+            k += 16;
+            src += 16;
+            if k == ic {
+                k = 0;
+                src += (w - 1) * ic;
+            }
+            tap += 16 * oc;
+            unsafe {
+                a = *x.add(src as usize).cast::<F32x4>();
+                b = *weights.add(tap as usize).cast::<F32x4>();
+            }
+        }
+        #[unroll]
+        for p in 0..16u32 {
+            let pos = (p % 4 * 4 + p / 4) * 20 + group;
+            let values = unsafe { *l.add(pos as usize) };
+            let filter = unsafe { *r.add((p * 8 + lane) as usize) };
+            #[unroll]
+            for i in 0..2 {
+                #[unroll]
+                for j in 0..4 {
+                    acc[i][j] = fma_rn_f32(values.0[i], filter.0[j], acc[i][j]);
+                }
+            }
+        }
+    }
+
+    #[unroll]
+    for i in 0..2 {
+        let pixel = row + group * 2 + i as u32;
+        if pixel < pixels && col < oc {
+            let mut v = acc[i];
             #[unroll]
             for j in 0..4 {
                 v[j] = activate(v[j], kind);

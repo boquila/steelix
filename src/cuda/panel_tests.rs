@@ -1,4 +1,4 @@
-use super::{Cuda, schedule};
+use super::{Cuda, matrix, schedule};
 use crate::{
     Result, Tensor,
     backend::{Backend, ImportedPlan, Op, Plan, Slot, Step},
@@ -45,7 +45,7 @@ fn packed_words_preserve_each_adjacent_pair_of_rows() -> Result<()> {
     let (mut launches, _) = schedule::lower(&plan, &[])?;
     let id = plan.steps[0].src[1];
     let original = plan.slots[id].initial.clone().unwrap();
-    schedule::pack(&mut plan, &mut launches);
+    matrix::pack(&mut plan, &mut launches);
     assert!(launches[0].tensor());
     assert_eq!(plan.slots[id].size, K * N / 2);
     let packed = plan.slots[id].initial.as_ref().unwrap();
@@ -78,7 +78,7 @@ fn retained_or_inexact_or_nonfinite_weights_stay_unpacked() -> Result<()> {
         let (mut launches, _) = schedule::lower(&plan, &[])?;
         let id = plan.steps[0].src[1];
         let before = plan.slots[id].initial.clone().unwrap();
-        schedule::pack(&mut plan, &mut launches);
+        matrix::pack(&mut plan, &mut launches);
         assert!(!launches[0].tensor());
         let after = plan.slots[id].initial.as_ref().unwrap();
         assert_eq!(plan.slots[id].size, K * N);
@@ -132,7 +132,7 @@ fn only_adjacent_projections_of_the_same_input_share_a_scan() {
         layout: None,
     };
     let scratch = 4;
-    let (ops, words) = schedule::split(
+    let (ops, words) = matrix::split(
         vec![
             projection(0, 384, 384, 256),
             projection(0, 384, 384, 320),
@@ -161,7 +161,7 @@ fn only_adjacent_projections_of_the_same_input_share_a_scan() {
     }
     assert_eq!(scans, [0, 3, 5, 7, 10]);
     for (m, k, n) in [(368, 384, 256), (384, 256, 256), (384, 384, 224)] {
-        let (ops, words) = schedule::split(vec![projection(0, m, k, n)], scratch, 80);
+        let (ops, words) = matrix::split(vec![projection(0, m, k, n)], scratch, 80);
         assert_eq!((ops.len(), words, ops[0].params[3]), (1, 0, 0));
     }
 }
@@ -182,7 +182,7 @@ fn repeated_panels_rescan_the_last_lane_on_every_replay() -> Result<()> {
     let mut input = vec![1.0; m * k];
     // Three runs of eight equal panels. Break a different four-row group
     // in each panel, then move the change to the final lane of the input.
-    for rows in [&[][..], &[19, 55, 91, 127], &[m - 1], &[]] {
+    for rows in [&[][..], &[0, 7, 14], &[19, 55, 91, 127], &[m - 1], &[]] {
         input.fill(1.);
         for &row in rows {
             input[(row + 1) * k - 1] += f32::EPSILON;

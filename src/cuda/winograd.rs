@@ -17,11 +17,26 @@ fn expand(weights: &mut Vec<f32>, pairs: usize, k: u32) -> bool {
     // scale leave even a cancellation residue above the subnormal range.
     let min = f32::from_bits((127 - 80) << 23);
     let max = 448. / k as f32;
-    if !weights
-        .iter()
-        .all(|w| *w == 0. || (min..=max).contains(&w.abs()))
-        || weights.try_reserve_exact(7 * pairs).is_err()
-    {
+    for i in 0..pairs {
+        let mut smallest = f32::INFINITY;
+        let mut largest = 0.0f32;
+        for tap in 0..9 {
+            let v = weights[tap * pairs + i].abs();
+            if v != 0. {
+                if !(min..=max).contains(&v) {
+                    return false;
+                }
+                smallest = smallest.min(v);
+                largest = largest.max(v);
+            }
+        }
+        // A small tap can round out of both sums in transform(). Check
+        // dynamic range within a single filter, independently per pair.
+        if smallest <= largest * f32::EPSILON {
+            return false;
+        }
+    }
+    if weights.try_reserve_exact(7 * pairs).is_err() {
         return false;
     }
 
@@ -211,6 +226,21 @@ mod tests {
         assert_eq!(ops[0].params, [60, 7, 9, 24, 16, 1]);
         assert_eq!((ops[0].blocks, ops[0].threads), (8, 64));
         Ok(())
+    }
+
+    #[test]
+    fn small_taps_must_survive_the_filter_transform() {
+        let mut weights = vec![0.; 9 * 2];
+        let tiny = 2.0_f32.powi(-30);
+        weights[4 * 2] = tiny;
+        weights[5 * 2] = 1.;
+        let original = weights.clone();
+        assert!(!expand(&mut weights, 2, 8));
+        assert_eq!(weights, original);
+        // Independent channel pairs can safely have different scales.
+        weights[5 * 2] = 0.;
+        weights[5 * 2 + 1] = 1.;
+        assert!(expand(&mut weights, 2, 8));
     }
 
     #[test]

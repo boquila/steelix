@@ -10,6 +10,7 @@ mod fuse;
 mod group_tests;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64", feature = "wgpu"))]
 mod heads;
+mod matrix;
 mod opening;
 #[cfg(test)]
 mod panel_tests;
@@ -89,7 +90,7 @@ impl Cuda {
         winograd::pack(&mut plan, &mut launches);
         let device = open()?;
         if device.ctx.compute_capability()? >= (8, 0) {
-            schedule::pack(&mut plan, &mut launches);
+            matrix::pack(&mut plan, &mut launches);
         }
         let readback = pinned::Readback::new(&device.ctx, &plan);
         Program::build(&plan, device, launches, words, readback)
@@ -199,7 +200,7 @@ impl Program {
         let Device { ctx, module } = device;
         let processors =
             ctx.attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)?;
-        let (launches, workspace) = schedule::split(launches, plan.slots.len(), processors as u32);
+        let (launches, workspace) = matrix::split(launches, plan.slots.len(), processors as u32);
         abi::verify(&[KERNELS, TENSOR], &launches)?;
         let name = format!("{} (CUDA)", ctx.name()?);
         let stream = ctx.new_stream()?;

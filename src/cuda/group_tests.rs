@@ -1,4 +1,4 @@
-use super::{Cuda, schedule};
+use super::{Cuda, matrix, schedule};
 use crate::{
     Result, Tensor,
     backend::{Backend, Op, Plan, Slot, Step},
@@ -46,7 +46,7 @@ fn projections() -> Plan {
 fn lower(p: &Plan) -> Result<Vec<schedule::Launch>> {
     let (_, lookups) = p.direct_io()?;
     let (ops, _) = schedule::lower(p, &lookups)?;
-    let (ops, workspace) = schedule::split(ops, p.slots.len(), 80);
+    let (ops, workspace) = matrix::split(ops, p.slots.len(), 80);
     assert_eq!(workspace, 0);
     Ok(ops)
 }

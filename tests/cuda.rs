@@ -256,7 +256,12 @@ fn batched_products_and_padded_convolutions() -> Result<()> {
 #[ignore = "requires an NVIDIA CUDA device"]
 fn nonoverlapping_patches_and_long_pointwise_projections() -> Result<()> {
     for (h, kh, kw, ic, oc) in [
-        (15, 3, 4, 3, 40),
+        (15_usize, 3, 4, 3, 40),
+        // Flatten each patch row into 48 channels. The tile spans both batches.
+        (12, 4, 16, 3, 68),
+        (10, 2, 1, 16, 28),
+        // The last patch row needs implicit bottom padding and must fall back.
+        (11, 4, 4, 4, 36),
         (7, 1, 4, 4, 44),
         (3, 1, 1, 1040, 36),
         (7, 1, 1, 136, 20),
@@ -264,7 +269,7 @@ fn nonoverlapping_patches_and_long_pointwise_projections() -> Result<()> {
     ] {
         let c = Conv {
             input: [2, h, 7 * kw, ic],
-            output: [2, h / kh, 7, oc],
+            output: [2, h.div_ceil(kh), 7, oc],
             kernel: [kh, kw],
             stride: [kh, kw],
             pad: [0, 0],

@@ -1,7 +1,13 @@
 //! Token-major sequence operations. Attention keeps only one tile of scores
 //! in shared memory, even when the sequence spans several thousand tokens.
 use crate::{exp, index};
-use cuda_device::{SharedArray, float::fma_rn_f32, kernel, thread, vector::F32x4, warp};
+use cuda_device::{
+    SharedArray,
+    float::fma_rn_f32,
+    kernel, thread,
+    vector::{F32x4, U32x2, U32x4},
+    warp,
+};
 
 /// # Safety
 /// Launch a 1D grid covering `rows`. Both disjoint buffers hold `rows * width`
@@ -216,12 +222,77 @@ fn fold_pair(a: f32, b: f32, bit: u32) -> f32 {
     keep + warp::shuffle_xor_f32(send, bit)
 }
 
+/// Identify runs of identical four-query tiles within one head. K and V
+/// are shared. Compare every bit of both Q and the additive mask. Start a
+/// new run at least every eight tiles to bound the number of copies.
+///
+/// # Safety
+/// Launch one block of 256 threads per four queries. Same Q and bias as
+/// attention_short, with tokens divisible by 4 and 16-byte alignment.
+/// Flags is disjoint and has one u32 per block.
+#[kernel]
+pub unsafe fn query_changes(
+    q: *const U32x4,
+    bias: *const U32x2,
+    flags: *mut u32,
+    tokens: u32,
+    heads: u32,
+) {
+    let tid = thread::threadIdx_x();
+    let tile = thread::blockIdx_x();
+    let start = tile * 4 % tokens;
+    if start % 32 == 0 {
+        if tid == 0 {
+            unsafe {
+                *flags.add(tile as usize) = 1;
+            }
+        }
+        return;
+    }
+    let head_row = tile * 4 / tokens;
+    let row = start + tid / 64;
+    let col = tid % 64;
+    let a = ((head_row / heads * tokens + row) * heads + head_row % heads) * 64 + col;
+    let b = (head_row * tokens + start) * tokens / 2 + tid;
+    let cur = unsafe { *q.add(a as usize) };
+    let prev = unsafe { *q.add((a - 4 * heads * 64) as usize) };
+    let mut diff = 0u32;
+    #[unroll]
+    for j in 0..4 {
+        diff |= cur.0[j] ^ prev.0[j];
+    }
+    if tid < tokens * 2 {
+        let c = unsafe { *bias.add(b as usize) };
+        let d = unsafe { *bias.add((b - tokens * 2) as usize) };
+        diff |= c.0[0] ^ d.0[0] | c.0[1] ^ d.0[1];
+    }
+    static mut DIFFS: SharedArray<u32, 8> = SharedArray::UNINIT;
+    let different = warp::any(diff != 0);
+    let partial = unsafe { SharedArray::as_raw_mut_ptr(&raw mut DIFFS) };
+    if warp::lane_id() == 0 {
+        unsafe { *partial.add((tid / 32) as usize) = different as u32 };
+    }
+    thread::sync_threads();
+    if tid == 0 {
+        let mut v = 0;
+        #[unroll]
+        for j in 0..8 {
+            v |= unsafe { *partial.add(j) };
+        }
+        unsafe {
+            *flags.add(tile as usize) = v;
+        }
+    }
+}
+
 /// # Safety
 /// Same storage as attention, with width 256, 1..=128 tokens and 16-byte
 /// aligned Q, K, V and output. Launch 256 threads per block with
-/// batch * heads * ceil(tokens / 4) blocks in one dimension.
+/// batch * heads * ceil(tokens / 4) blocks in one dimension. If reuse is
+/// enabled, flags must come from query_changes for these exact inputs.
 #[kernel]
 pub unsafe fn attention_short(
+    flags: *const u32,
     q: *const f32,
     k: *const f32,
     v: *const f32,
@@ -230,15 +301,17 @@ pub unsafe fn attention_short(
     tokens: u32,
     heads: u32,
     kv_heads: u32,
-    width: u32,
+    reuse: u32,
     scale: f32,
 ) {
-    let _ = width;
     static mut SCORES: SharedArray<f32, 516> = SharedArray::UNINIT;
     static mut PARTS: SharedArray<F32x4, 1024> = SharedArray::UNINIT;
     let scores = unsafe { SharedArray::as_raw_mut_ptr(&raw mut SCORES) };
     let parts = unsafe { SharedArray::as_raw_mut_ptr(&raw mut PARTS) };
     let tile = thread::blockIdx_x();
+    if reuse != 0 && unsafe { *flags.add(tile as usize) } == 0 {
+        return;
+    }
     let down = tokens.div_ceil(4);
     let head_row = tile / down;
     let head = head_row % heads;
@@ -379,6 +452,17 @@ pub unsafe fn attention_short(
             }
         }
         let dst = ((batch * tokens + token) * heads + head) * 64 + col;
-        unsafe { *out.add(dst as usize) = F32x4(total) };
+        let mut copy = 0;
+        loop {
+            let offset = dst + copy * heads * 256;
+            unsafe { *out.add(offset as usize) = F32x4(total) };
+            copy += 1;
+            if reuse == 0
+                || start + copy * 4 >= tokens
+                || unsafe { *flags.add((tile + copy) as usize) != 0 }
+            {
+                break;
+            }
+        }
     }
 }

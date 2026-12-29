@@ -14,22 +14,22 @@ fn data(len: usize, seed: usize) -> Vec<f32> {
         .collect()
 }
 
-fn compare(op: Op, mut input: Vec<f32>, constants: Vec<Vec<f32>>, len: usize) -> Result<()> {
+fn single_step(op: Op, input_len: usize, constants: Vec<Vec<f32>>, len: usize) -> Plan {
     let empty = |size| Slot {
         size,
         initial: None,
     };
-    let mut slots = vec![empty(input.len())];
+    let mut slots = vec![empty(input_len)];
     slots.extend(constants.into_iter().map(|values| Slot {
         size: values.len(),
         initial: Some(values),
     }));
     let dst = slots.len();
     slots.push(empty(len));
-    let plan = Plan {
+    Plan {
         slots,
         input: 0,
-        input_shape: vec![input.len()],
+        input_shape: vec![input_len],
         outputs: vec![dst],
         output_shapes: vec![vec![len]],
         steps: vec![Step {
@@ -38,14 +38,18 @@ fn compare(op: Op, mut input: Vec<f32>, constants: Vec<Vec<f32>>, len: usize) ->
             dst,
             len,
         }],
-    };
+    }
+}
+
+fn compare(op: Op, mut input: Vec<f32>, constants: Vec<Vec<f32>>, len: usize) -> Result<()> {
+    let plan = single_step(op, input.len(), constants, len);
     let mut cpu = Cpu { threads: 1 }.compile(&plan)?;
     let mut cuda = Cuda.compile(&plan)?;
     for _ in 0..2 {
         let mut reference = [Tensor::from_array(([len], vec![f32::NAN; len]))?];
         let mut actual = [Tensor::from_array(([len], vec![f32::NAN; len]))?];
         cpu.run(&input, &mut reference)?;
-        cuda.run(&input, &mut actual)?;
+        let actual = cuda.run_borrowed(&input, &mut actual)?;
         for (i, (&x, &y)) in actual[0]
             .as_slice()
             .iter()
@@ -96,6 +100,57 @@ fn grouped_attention_rescales_across_tiles_and_handles_masked_rows() -> Result<(
             bias[2 * tokens + 256] = 6.;
         }
         compare(op, data(len, 0), vec![data(kv, 1), data(kv, 2), bias], len)?;
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires an NVIDIA CUDA device"]
+fn repeated_attention_tiles_check_queries_and_masks_on_every_replay() -> Result<()> {
+    let (batch, tokens, heads, width) = (2, 128, 4, 256);
+    let op = Op::MultiHeadAttention {
+        batch,
+        tokens,
+        heads,
+        kv_heads: 1,
+        width,
+        scale: 1.,
+    };
+    let len = batch * tokens * heads * width;
+    let mut keys = vec![0.; batch * tokens * width];
+    let mut values = vec![0.; keys.len()];
+    // Only the final key contributes. Equal scores average its value over
+    // 128 tokens. A large last query component selects it with weight one.
+    for b in 0..batch {
+        let end = (b + 1) * tokens * width;
+        keys[end - 1] = 1.;
+        values[end - width..end].fill(((b + 1) * tokens) as f32);
+    }
+    let mut bias = vec![0.; batch * heads * tokens * tokens];
+    let row = |b: usize, t: usize, h: usize| (b * tokens + t) * heads + h;
+    let (b, t, h) = (1, 87, 2);
+    bias[((b * heads + h) * tokens + t) * tokens + tokens - 1] = f32::NEG_INFINITY;
+    let plan = single_step(op, len, vec![keys, values, bias], len);
+    let mut cuda = Cuda.compile(&plan)?;
+    let mut queries = vec![0.; len];
+    let mut out = [Tensor::from_array(([len], vec![f32::NAN; len]))?];
+    let mut expected = vec![1.; len / width];
+    expected[tokens * heads..].fill(2.);
+    expected[row(b, t, h)] = 0.;
+    for changed in [None, Some(row(0, 127, 3)), Some(row(1, 47, 1)), None] {
+        queries.fill(0.);
+        let mut answers = expected.clone();
+        if let Some(i) = changed {
+            queries[(i + 1) * width - 1] = 128.;
+            answers[i] *= tokens as f32;
+        }
+        cuda.run(&queries, &mut out)?;
+        for (i, result) in out[0].as_slice().chunks_exact(width).enumerate() {
+            assert!(
+                result.iter().all(|&x| x == answers[i]),
+                "row {i}, changed {changed:?}"
+            );
+        }
     }
     Ok(())
 }
@@ -189,11 +244,19 @@ fn padded_frames_and_windowed_spectra_keep_batches_separate() -> Result<()> {
 
 #[test]
 #[ignore = "requires an NVIDIA CUDA device"]
-fn max_projection_excludes_padded_rows_from_negative_maxima() -> Result<()> {
-    for (rows, k, n) in [(69, 13, 79), (57, 80, 260), (32, 16, 128), (64, 32, 132)] {
-        let mut input = data(3 * rows * k, 0);
-        for value in &mut input {
-            *value = value.abs() + 0.125;
+fn max_projection_keeps_negative_maxima_separate_across_batches() -> Result<()> {
+    for (batch, rows, k, n) in [
+        (3, 69, 13, 79),
+        (3, 57, 80, 260),
+        (3, 32, 16, 128),
+        (3, 64, 32, 132),
+        (2, 64, 128, 2052),
+        (4, 64, 136, 2172),
+    ] {
+        let mut input = data(batch * rows * k, 0);
+        // Distinct ranges catch swapped or shared maxima in both replay orders.
+        for (i, value) in input.iter_mut().enumerate() {
+            *value = value.abs() + 0.25 * (1 + i / (rows * k)) as f32;
         }
         let mut weights = data(k * n, 1);
         for row in weights.chunks_exact_mut(n) {
@@ -203,7 +266,7 @@ fn max_projection_excludes_padded_rows_from_negative_maxima() -> Result<()> {
             Op::MaxProjection { rows, k, n },
             input,
             vec![weights],
-            3 * n,
+            batch * n,
         )?;
     }
     Ok(())
