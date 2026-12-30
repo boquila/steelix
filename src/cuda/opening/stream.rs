@@ -1,5 +1,5 @@
-//! Overlap large immutable FP32 uploads with file decoding. Only complete,
-//! validated ONNX initializers cross the queue. No source ranges are reopened.
+//! Overlap immutable FP32 uploads with file decoding. Large projections
+//! cross the queue in bounded chunks. No source ranges are reopened.
 use super::super::Resident;
 use super::{Backend, Opening, graph_context};
 use crate::{
@@ -32,7 +32,20 @@ impl std::fmt::Display for NeedsHostWeights {
 
 impl std::error::Error for NeedsHostWeights {}
 
-type Weight = (Arc<OnceLock<usize>>, Vec<f32>, usize);
+mod blocks;
+
+// Matrix and block lengths count f32 words, not bytes.
+const WHOLE: usize = 4 * 1024 * 1024;
+
+enum Weight {
+    Matrix(Arc<OnceLock<usize>>, Vec<f32>, usize),
+    Blocks {
+        slot: Arc<OnceLock<usize>>,
+        len: usize,
+        chunks: mpsc::Receiver<Vec<f32>>,
+        recycle: mpsc::SyncSender<Vec<f32>>,
+    },
+}
 
 // A shared trailer leaves two words per 64-column tile available to
 // the optional error guard. The original host vector drops after upload.
@@ -97,6 +110,7 @@ struct Watch<'a> {
     graph: &'a mut Graph,
     send: &'a mpsc::SyncSender<Weight>,
     names: Option<HashSet<String>>,
+    retry: &'a mut bool,
 }
 
 impl Message for Watch<'_> {
@@ -107,32 +121,43 @@ impl Message for Watch<'_> {
         buf: &mut impl Buf,
         ctx: DecodeContext,
     ) -> Result<(), DecodeError> {
-        self.graph.merge_field(tag, wire, buf, ctx)?;
-        // A potential panel needs the full bit check on the worker.
-        // Leave unsupported exact layouts on the ordinary host path.
-        if tag == 5
-            && self
-                .graph
-                .initializers
-                .last_mut()
-                .and_then(Initializer::inline_matrix)
-                .is_some_and(|(w, n)| {
-                    (256 * 1024..=4 * 1024 * 1024).contains(&w.len())
-                        && (!matrix::packable_bf16(&w[..32])
-                            || (n.is_multiple_of(32) && (w.len() / n).is_multiple_of(128)))
-                })
+        if tag != 5 || *self.retry {
+            return self.graph.merge_field(tag, wire, buf, ctx);
+        }
+        let names = self.names.get_or_insert_with(|| projections(self.graph));
+        let mut weight = Initializer::default();
+        message::merge(
+            wire,
+            &mut blocks::BlockReader {
+                prior: &self.graph.initializers,
+                weight: &mut weight,
+                names,
+                send: self.send,
+                retry: self.retry,
+            },
+            buf,
+            ctx,
+        )?;
+        if weight.cuda_slot.is_none()
+            && !*self.retry
+            && names.remove(weight.name())
+            && let Some((source, n)) = weight.inline_matrix()
+            && (256 * 1024..=WHOLE).contains(&source.len())
+            && (!matrix::packable_bf16(&source[..32])
+                || (n.is_multiple_of(32) && (source.len() / n).is_multiple_of(128)))
         {
-            let names = self.names.get_or_insert_with(|| projections(self.graph));
-            let weight = self.graph.initializers.last_mut().unwrap();
-            if names.remove(weight.name()) {
-                let slot = Arc::new(OnceLock::new());
-                let (source, n) = weight.inline_matrix().unwrap();
-                match self.send.send((slot.clone(), std::mem::take(source), n)) {
-                    Ok(()) => weight.cuda_slot = Some(slot),
-                    Err(mpsc::SendError((_, data, _))) => *source = data,
-                }
+            // Complete matrices can be checked for lossless packing on the worker.
+            let slot = Arc::new(OnceLock::new());
+            match self
+                .send
+                .send(Weight::Matrix(slot.clone(), std::mem::take(source), n))
+            {
+                Ok(()) => weight.cuda_slot = Some(slot),
+                Err(mpsc::SendError(Weight::Matrix(_, data, _))) => *source = data,
+                Err(_) => unreachable!(),
             }
         }
+        self.graph.initializers.push(weight);
         Ok(())
     }
     fn encode_raw(&self, buf: &mut impl BufMut) {
@@ -154,28 +179,58 @@ fn open(weights: mpsc::Receiver<Weight>) -> Result<Opening> {
     if weights.peek().is_some() {
         let tensor = ctx.compute_capability()? >= (8, 0);
         let stream = ctx.new_stream()?;
-        for (slot, mut data, n) in weights {
-            let columns = if compact(&mut data, n) {
-                // Older devices retain the ordinary host import path.
-                if !tensor {
-                    return Err(NeedsHostWeights.into());
+        for weight in weights {
+            let resident = match weight {
+                Weight::Matrix(slot, mut data, n) => {
+                    let columns = if compact(&mut data, n) {
+                        if !tensor {
+                            return Err(NeedsHostWeights.into());
+                        }
+                        Some(n)
+                    } else {
+                        None
+                    };
+                    let data = synchronized(&stream, || Ok(stream.clone_htod(&data)?))?;
+                    Resident {
+                        slot,
+                        data,
+                        packed_columns: columns,
+                    }
                 }
-                Some(n)
-            } else {
-                None
+                Weight::Blocks {
+                    slot,
+                    len,
+                    chunks,
+                    recycle,
+                } => {
+                    // SAFETY: the receiver writes contiguous blocks starting
+                    // at zero. No read is possible before the length check.
+                    let mut data = unsafe { stream.alloc::<f32>(len)? };
+                    let mut start = 0;
+                    for block in chunks {
+                        let end = start + block.len();
+                        // Drain the copy even on failure before releasing the source.
+                        synchronized(&stream, || {
+                            stream.memcpy_htod(&block, &mut data.slice_mut(start..end))?;
+                            Ok(())
+                        })?;
+                        start = end;
+                        let _ = recycle.try_send(block);
+                    }
+                    anyhow::ensure!(start == len, "incomplete CUDA upload");
+                    Resident {
+                        slot,
+                        data,
+                        packed_columns: None,
+                    }
+                }
             };
-            // Drain on every exit before releasing the source. Graph replay
-            // later uses a different stream in this same context.
-            let device = synchronized(&stream, || Ok(stream.clone_htod(&data)?))?;
-            pending.push(Resident {
-                slot,
-                data: device,
-                packed_columns: columns,
-            });
+            pending.push(resident);
         }
     }
     Ok(Opening {
         job: Default::default(),
+        warming: Default::default(),
         ready: std::cell::OnceCell::from(Ok(ctx)),
         fixed: Default::default(),
         pending: std::cell::RefCell::new(pending),
@@ -183,6 +238,7 @@ fn open(weights: mpsc::Receiver<Weight>) -> Result<Opening> {
 }
 
 pub(crate) struct StreamModel {
+    retry: bool,
     model: Model,
     send: Option<mpsc::SyncSender<Weight>>,
     worker: Option<thread::JoinHandle<Result<Opening>>>,
@@ -190,8 +246,8 @@ pub(crate) struct StreamModel {
 
 impl Default for StreamModel {
     fn default() -> Self {
-        // At most eight queued matrices, one sender and one active upload.
-        // Each payload is at most 16 MiB. The file reader is unchanged.
+        // Queue at most eight complete 16 MiB matrices. Large raw
+        // projections travel separately in bounded blocks.
         let (send, receive) = mpsc::sync_channel(8);
         let worker = thread::Builder::new()
             .name("steelix-cuda".into())
@@ -199,6 +255,7 @@ impl Default for StreamModel {
             .ok();
         Self {
             model: Model::default(),
+            retry: false,
             send: Some(send),
             worker,
         }
@@ -213,8 +270,11 @@ impl StreamModel {
 
     pub(crate) fn finish(mut self) -> Option<(Model, Box<dyn Backend>)> {
         let ready = self.stop()?;
-        if !compatible(&self.model) {
+        if self.retry || !compatible(&self.model) {
             return None;
+        }
+        if !ready.pending.borrow().is_empty() {
+            ready.preload();
         }
         Some((std::mem::take(&mut self.model), Box::new(ready)))
     }
@@ -245,6 +305,7 @@ impl Message for StreamModel {
                     graph,
                     send,
                     names: None,
+                    retry: &mut self.retry,
                 },
                 buf,
                 ctx,

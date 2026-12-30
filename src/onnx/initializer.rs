@@ -36,12 +36,32 @@ fn initializer_capacity(dims: &[i64], len: usize) -> usize {
 }
 
 impl Initializer {
+    pub(crate) fn read_words(data: &mut impl Buf, values: &mut Vec<f32>) {
+        while data.has_remaining() {
+            let words = data.chunk().as_chunks::<4>().0;
+            if words.is_empty() {
+                // A float straddles two or more file blocks.
+                values.push(data.get_f32_le());
+            } else {
+                values.extend(words.iter().copied().map(f32::from_le_bytes));
+                data.advance(words.len() * 4);
+            }
+        }
+    }
+
     #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
-    pub(crate) fn inline_matrix(&mut self) -> Option<(&mut Vec<f32>, usize)> {
+    pub(crate) fn replace_raw_matrix(&mut self) -> Option<(usize, usize)> {
+        self.raw_floats = Vec::new(); // Last raw_data wins, including a streamed replacement.
+        self.matrix_dims()
+    }
+
+    #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
+    fn matrix_dims(&self) -> Option<(usize, usize)> {
         let t = &self.tensor;
         let &[k, n] = t.dims.as_slice() else {
             return None;
         };
+        let (k, n) = (usize::try_from(k).ok()?, usize::try_from(n).ok()?);
         (t.dtype == 1
             && t.location == 0
             && t.external.is_empty()
@@ -49,9 +69,14 @@ impl Initializer {
             && t.raw.is_empty()
             && t.floats.is_empty()
             && k > 0
-            && n > 0
-            && k.checked_mul(n) == Some(self.raw_floats.len() as i64))
-        .then_some((&mut self.raw_floats, n as usize))
+            && n > 0)
+            .then_some((k, n))
+    }
+
+    #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
+    pub(crate) fn inline_matrix(&mut self) -> Option<(&mut Vec<f32>, usize)> {
+        let (k, n) = self.matrix_dims()?;
+        (k.checked_mul(n) == Some(self.raw_floats.len())).then_some((&mut self.raw_floats, n))
     }
 
     pub(crate) fn name(&self) -> &str {
@@ -116,16 +141,7 @@ impl Message for Initializer {
         let mut data = buf.take(bytes);
         let capacity = initializer_capacity(&self.tensor.dims, bytes / 4);
         let mut values = Vec::with_capacity(crate::arena::weight_capacity(capacity));
-        while data.has_remaining() {
-            let words = data.chunk().as_chunks::<4>().0;
-            if words.is_empty() {
-                // A float straddles two or more file blocks.
-                values.push(data.get_f32_le());
-            } else {
-                values.extend(words.iter().copied().map(f32::from_le_bytes));
-                data.advance(words.len() * 4);
-            }
-        }
+        Self::read_words(&mut data, &mut values);
         self.raw_floats = values;
         Ok(())
     }
@@ -150,6 +166,22 @@ impl Message for Initializer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
+    #[test]
+    fn streamed_replacement_releases_the_previous_raw_field() {
+        let tensor = Tensor {
+            dims: vec![8, 4],
+            dtype: 1,
+            name: "weights".into(),
+            raw: vec![0; 128].into(),
+            ..Default::default()
+        };
+        let mut weight = Initializer::decode(tensor.encode_to_vec().as_slice()).unwrap();
+        assert_eq!(weight.raw_floats.len(), 32);
+        assert_eq!(weight.replace_raw_matrix(), Some((8, 4)));
+        assert_eq!(weight.raw_floats.capacity(), 0);
+    }
 
     #[test]
     fn split_words_preserve_bits_and_ownership() {

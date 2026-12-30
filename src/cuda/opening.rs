@@ -9,12 +9,14 @@ use std::sync::Arc;
 use std::thread::{Builder, JoinHandle};
 
 type Job = JoinHandle<Result<Arc<CudaContext>>>;
+type KernelJob = JoinHandle<Result<Arc<CudaModule>>>;
 
 pub(super) mod stream;
 
 struct Opening {
     pending: std::cell::RefCell<Vec<super::Resident>>,
     job: Cell<Option<Job>>,
+    warming: Cell<Option<KernelJob>>,
     ready: OnceCell<Result<Arc<CudaContext>>>,
     fixed: OnceCell<Result<Arc<CudaModule>>>,
 }
@@ -40,6 +42,7 @@ impl Opening {
         Self {
             pending: Default::default(),
             job: Cell::new(Some(job)),
+            warming: Default::default(),
             ready: OnceCell::new(),
             fixed: OnceCell::new(),
         }
@@ -56,13 +59,34 @@ impl Opening {
         result.as_ref().map_err(|e| anyhow!("{e:#}"))
     }
 
+    // When the weights are already on the GPU, load the fixed kernels
+    // while the caller imports the rest of the graph.
+    fn preload(&self) {
+        let Some(Ok(ctx)) = self.ready.get() else {
+            return;
+        };
+        let ctx = ctx.clone();
+        let job = Builder::new()
+            .name("steelix-cuda".to_owned())
+            .spawn(move || {
+                let _caller = Restore::bind(&ctx)?;
+                fixed_module(&ctx)
+            });
+        self.warming.set(job.ok());
+    }
+
     fn get(&self) -> Result<Bound> {
         let ctx = self.context()?;
         let caller = Restore::bind(ctx)?;
         // Batch retries and branches share one fixed module or its error.
         let module = self
             .fixed
-            .get_or_init(|| fixed_module(ctx))
+            .get_or_init(|| match self.warming.take() {
+                Some(job) => job
+                    .join()
+                    .map_err(|_| anyhow!("CUDA module setup panicked"))?,
+                None => fixed_module(ctx),
+            })
             .as_ref()
             .map_err(|e| anyhow!("{e:#}"))?;
         Ok(Bound {
@@ -82,6 +106,9 @@ impl Drop for Opening {
         let result = self.ready.take().or_else(|| self.job.take()?.join().ok());
         if let Some(Ok(ctx)) = result {
             let _caller = Restore::bind(&ctx).unwrap_or_default();
+            if let Some(job) = self.warming.take() {
+                let _ = job.join();
+            }
             drop(self.pending.take());
             drop(self.fixed.take());
             drop(ctx);
@@ -146,6 +173,19 @@ mod tests {
         });
         drop(Opening::new(job));
         rx.try_recv().unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires an NVIDIA CUDA device"]
+    fn skipped_compile_joins_kernel_loader_and_restores_context() -> Result<()> {
+        let _caller = Restore::loading()?;
+        let before = cudarc::driver::result::ctx::get_current()?;
+        let opening = Opening::spawn()?;
+        opening.context()?;
+        opening.preload();
+        drop(opening);
+        assert_eq!(cudarc::driver::result::ctx::get_current()?, before);
+        Ok(())
     }
 
     #[test]

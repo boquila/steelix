@@ -88,7 +88,7 @@ impl SessionBuilder {
         let weights = None;
         #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
         // Smaller files can finish decoding while the CUDA context opens.
-        if self.cuda_file && file.metadata()?.len() >= 512 * 1024 * 1024 {
+        if self.cuda_file && file.metadata()?.len() >= 384 * 1024 * 1024 {
             let decoder: crate::cuda::StreamModel = blocks::decode(&mut file)?;
             if let Some((model, backend)) = decoder.finish() {
                 let mut builder = self;

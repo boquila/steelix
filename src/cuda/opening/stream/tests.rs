@@ -61,6 +61,7 @@ fn watch(bytes: &[u8]) -> Result<(Model, mpsc::Receiver<Weight>)> {
     let (send, receive) = mpsc::sync_channel(2);
     let mut decoder = StreamModel {
         model: Model::default(),
+        retry: false,
         send: Some(send),
         worker: None,
     };
@@ -85,7 +86,9 @@ fn only_a_private_matrix_can_enter_the_queue() -> Result<()> {
     let bytes = model(false);
     let (mut parsed, receive) = watch(&bytes)?;
     assert!(compatible(&parsed));
-    let (slot, words, _) = receive.recv()?;
+    let Weight::Matrix(slot, words, _) = receive.recv()? else {
+        panic!("expected a complete matrix")
+    };
     let normal = import(Model::decode(bytes.as_slice())?)?;
     let expected = normal.slots[normal.steps[0].src[1]]
         .initial
@@ -130,7 +133,9 @@ fn only_a_private_matrix_can_enter_the_queue() -> Result<()> {
     // An exact first chunk is insufficient. Preserve every original bit.
     let bytes = model(true);
     let (_, receive) = watch(&bytes)?;
-    let (_, mut words, n) = receive.recv()?;
+    let Weight::Matrix(_, mut words, n) = receive.recv()? else {
+        panic!("expected a complete matrix")
+    };
     assert!(!compact(&mut words, n));
     let full = import(Model::decode(bytes.as_slice())?)?;
     assert!(
@@ -152,6 +157,7 @@ fn disconnected_upload_keeps_the_complete_original_matrix() -> Result<()> {
     drop(receive);
     let mut decoder = StreamModel {
         model: Model::default(),
+        retry: false,
         send: Some(send),
         worker: None,
     };
@@ -241,7 +247,9 @@ fn host_folds_retry_with_the_original_weights() -> Result<()> {
         let bytes = m.encode_to_vec();
         let (staged, receive) = watch(&bytes)?;
         assert!(compatible(&staged));
-        let (token, _, _) = receive.recv()?;
+        let Weight::Matrix(token, _, _) = receive.recv()? else {
+            panic!("expected a complete matrix")
+        };
         let mut first = Some(staged);
         let mut calls = 0;
         let (p, _) = crate::Session::builder().specialize(
@@ -366,7 +374,9 @@ fn only_the_first_import_can_consume_a_staged_weight() -> Result<()> {
         let bytes = m.encode_to_vec();
         let (staged, receive) = watch(&bytes)?;
         assert!(compatible(&staged));
-        let (slot, _, _) = receive.recv()?;
+        let Weight::Matrix(slot, _, _) = receive.recv()? else {
+            panic!("expected a complete matrix")
+        };
         let mut first = Some(staged);
         let mut reads = 0;
         let (otherwise, _) = crate::Session::builder().specialize(
@@ -483,7 +493,9 @@ fn resident_panels_validate_layout_and_only_download_fallback_weights() -> Resul
     ] {
         let bytes = exact_model(rows)?;
         let (parsed, receive) = watch(&bytes)?;
-        let (key, mut data, n) = receive.recv()?;
+        let Weight::Matrix(key, mut data, n) = receive.recv()? else {
+            panic!("expected a complete matrix")
+        };
         assert!(compact(&mut data, n));
         let words = 512 * 256;
         assert_eq!(data.len(), words + n / 32);
@@ -615,6 +627,162 @@ fn resident_and_restored_panels_match_ordinary_import() -> Result<()> {
                 assert!(y.is_finite());
                 assert_eq!(x.to_bits(), y.to_bits());
             }
+        }
+    }
+    Ok(())
+}
+
+const BIG_K: usize = 272;
+const BIG_N: usize = 15_428;
+const BIG_LEN: usize = BIG_K * BIG_N;
+
+// Four full 4 MiB blocks and a 2,112-float tail. Append raw_data directly
+// to avoid a second large allocation and allow later protobuf fields.
+fn chunked_model(words: usize, suffix: &[u8]) -> Result<(Vec<u8>, usize)> {
+    let field = |tag: u8, len: usize| {
+        let mut bytes = vec![(tag << 3) | 2];
+        prost::encode_length_delimiter(len, &mut bytes).unwrap();
+        bytes
+    };
+    let mut m = Model::decode(model(false).as_slice())?;
+    let mut graph = m.graph.take().unwrap();
+    graph.initializers.clear();
+    graph.inputs = vec![value("x", [3, BIG_K as i64])];
+    graph.outputs = vec![value("y", [3, BIG_N as i64])];
+    let t = Tensor {
+        dtype: 1,
+        name: "w".into(),
+        dims: vec![BIG_K as i64, BIG_N as i64],
+        ..Default::default()
+    };
+    let raw = field(9, words * 4);
+    let len = t.encoded_len() + raw.len() + words * 4 + suffix.len();
+    let initializer = field(5, len);
+    let mut bytes = m.encode_to_vec();
+    bytes.extend(field(7, graph.encoded_len() + initializer.len() + len));
+    graph.encode(&mut bytes)?;
+    bytes.extend(initializer);
+    t.encode(&mut bytes)?;
+    bytes.extend(raw);
+    let start = bytes.len();
+    bytes.resize(start + words * 4, 0);
+    for (i, chunk) in bytes[start..].chunks_mut(4 << 20).enumerate() {
+        chunk[..4].copy_from_slice(&((i + 1) as f32 / 7.).to_le_bytes());
+        chunk[4..8].copy_from_slice(&(-0.0f32).to_le_bytes());
+        chunk
+            .last_chunk_mut::<4>()
+            .unwrap()
+            .copy_from_slice(&(-(i as f32) - 0.25).to_le_bytes());
+    }
+    bytes.extend_from_slice(suffix);
+    Ok((bytes, start))
+}
+
+#[test]
+fn large_matrix_blocks_preserve_bytes_and_retry_incomplete_uploads() -> Result<()> {
+    for (words, suffix, disconnect) in [
+        (BIG_LEN, &[][..], false),
+        (BIG_LEN, &[0x70, 0], false), // location after raw_data
+        (BIG_LEN, &[0x4a, 0], false), // a second raw_data replaces the first
+        (BIG_LEN - 1, &[], false),
+        (BIG_LEN, &[], true),
+    ] {
+        let (bytes, start) = chunked_model(words, suffix)?;
+        let raw = &bytes[start..start + words * 4];
+        let (send, receive) = mpsc::sync_channel(1);
+        let mut decoder = StreamModel {
+            model: Model::default(),
+            send: Some(send),
+            worker: None,
+            retry: false,
+        };
+        let sizes = std::thread::scope(|scope| -> Result<_> {
+            let worker = scope.spawn(move || {
+                let mut sizes = Vec::new();
+                for weight in receive {
+                    let Weight::Blocks {
+                        len,
+                        chunks,
+                        recycle,
+                        ..
+                    } = weight
+                    else {
+                        panic!("expected a block upload");
+                    };
+                    assert_eq!(len, BIG_LEN);
+                    let mut pos = 0;
+                    for chunk in chunks {
+                        sizes.push(chunk.len());
+                        if disconnect {
+                            return sizes;
+                        }
+                        let end = pos + 4 * chunk.len();
+                        assert!(
+                            chunk
+                                .iter()
+                                .flat_map(|x| x.to_le_bytes())
+                                .eq(raw[pos..end].iter().copied())
+                        );
+                        pos = end;
+                        let _ = recycle.try_send(chunk);
+                    }
+                }
+                sizes
+            });
+            // Split the last float in the first block across two buffers.
+            let cut = start + (4 << 20) - 1;
+            let result = decoder.merge(bytes[..cut].chain(&bytes[cut..]));
+            drop(decoder.send.take());
+            let sizes = worker.join().unwrap();
+            result?;
+            Ok(sizes)
+        })?;
+        assert_eq!(
+            decoder.retry,
+            disconnect || words != BIG_LEN || !suffix.is_empty()
+        );
+        if disconnect {
+            assert_eq!(sizes, [1 << 20]);
+        } else if !decoder.retry {
+            assert_eq!(sizes, [1 << 20, 1 << 20, 1 << 20, 1 << 20, 2112]);
+            let plan = import(std::mem::take(&mut decoder.model))?;
+            let slot = &plan.slots[plan.steps[0].src[1]];
+            assert_eq!(slot.size, BIG_LEN);
+            assert_eq!(slot.initial.as_deref(), Some(&[][..]));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires an NVIDIA CUDA device"]
+fn large_matrix_upload_matches_ordinary_import_on_changed_inputs() -> Result<()> {
+    use crate::backend::ImportedPlan;
+    let (bytes, _) = chunked_model(BIG_LEN, &[])?;
+    let (staged, backend) = StreamModel::decode(bytes.as_slice())?.finish().unwrap();
+    let plan = import(staged)?;
+    assert_eq!(
+        plan.slots[plan.steps[0].src[1]].initial.as_deref(),
+        Some(&[][..])
+    );
+    let mut streamed = backend.compile_imported(ImportedPlan(plan))?;
+    let ordinary = import(Model::decode(bytes.as_slice())?)?;
+    let mut reference = backend.compile_imported(ImportedPlan(ordinary))?;
+    let mut a = [crate::Tensor::from_array((
+        [3, BIG_N],
+        vec![f32::NAN; 3 * BIG_N],
+    ))?];
+    let mut b = [crate::Tensor::from_array((
+        [3, BIG_N],
+        vec![f32::NAN; 3 * BIG_N],
+    ))?];
+    for scale in [1., -3.] {
+        let x: Vec<_> = (0..3 * BIG_K).map(|i| (i + 1) as f32 * scale).collect();
+        streamed.run(&x, &mut a)?;
+        reference.run(&x, &mut b)?;
+        for (&got, &expected) in a[0].as_slice().iter().zip(b[0].as_slice()) {
+            assert!(got.is_finite());
+            assert_eq!(got.to_bits(), expected.to_bits());
         }
     }
     Ok(())
