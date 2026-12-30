@@ -102,6 +102,26 @@ class MatchedTests(unittest.TestCase):
         self.launch.assert_not_called()
         self.assertFalse(matched.LOCAL.exists())
 
+    def test_only_recognized_unsupported_errors_are_cached_and_reused(self):
+        self.launch.side_effect = RuntimeError("unsupported operator in context: Error: CUDA out of memory")
+        with self.assertRaisesRegex(RuntimeError, "out of memory"):
+            iterate.main(ARGS)
+        self.assertFalse(self.path.exists())
+
+        reason = "unsupported CUDA operation Example"
+        self.launch.side_effect = RuntimeError(f"runner: Error: {reason}")
+        self.assertEqual(iterate.main(ARGS), 1)
+        saved = cache.read(self.path)
+        self.assertEqual(saved["unsupported"], reason)
+        self.launch.reset_mock()
+        self.assertEqual(iterate.main(ARGS), 1)
+        for error, trials in [(True, []), ("CUDA out of memory", []), (reason, None), (reason, {})]:
+            with self.subTest(error=error, trials=trials):
+                cache.write(self.path, dict(saved, unsupported=error, trials=trials))
+                with self.assertRaisesRegex(ValueError, "unsupported record"):
+                    iterate.main(ARGS)
+        self.launch.assert_not_called()
+
     def test_resume_only_missing_timings_then_reuse(self):
         activity = iter([ACTIVITY, dict(status="possible_conflict"), ACTIVITY, ACTIVITY])
         self.guard.side_effect = lambda run, **kw: (run(), next(activity))

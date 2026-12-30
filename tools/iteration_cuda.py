@@ -101,9 +101,14 @@ def accuracy(src, name, batch, check, inputs):
     return max(o["max_abs"] for o in outputs), sum(outside)
 
 
+def _unsupported(reason):
+    return isinstance(reason, str) and any(marker in reason.strip() for marker in UNSUPPORTED)
+
+
 def verify_output(src, name, data, control):
     if "unsupported" in data:
-        if not data["unsupported"] or data["trials"] or {"check", "execution_batch", "memory", "allocations"} & data.keys():
+        if (not _unsupported(data["unsupported"]) or data.get("trials") != []
+                or {"check", "execution_batch", "memory", "allocations"} & data.keys()):
             raise ValueError(f"Conflicting unsupported record for {src}/{name}")
         return
     check = data["check"]
@@ -296,9 +301,10 @@ def measure(path, src, assets, control, build, checked_trial):
             try:
                 launch("timing", 1, save=True)
             except RuntimeError as err:
-                if rows or not any(marker in str(err) for marker in UNSUPPORTED):
+                reason = str(err).split(": Error: ", 1)[-1].strip()[:1500]
+                if rows or not _unsupported(reason):
                     raise
-                data["unsupported"] = str(err).split(": Error: ", 1)[-1].strip()[:1500]
+                data["unsupported"] = reason
                 cache.write(path, data)
                 return data
             passed, outputs = quick.check(src, name, batch, folder, control["inputs"], answers)
