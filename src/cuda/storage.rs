@@ -296,8 +296,9 @@ impl Storage {
         // before reserving the activation arena.
         let streamed = |id: usize| plan.slots[id].initial.as_ref().is_some_and(Vec::is_empty);
         let mut resident = resident;
-        resident.retain(|(slot, _)| {
-            slot.get()
+        resident.retain(|r| {
+            r.slot
+                .get()
                 .is_some_and(|&id| packing.constants.binary_search(&id).is_ok() && streamed(id))
         });
         pack_constants(plan, &mut packing.constants, &mut locations, staging);
@@ -308,7 +309,7 @@ impl Storage {
             buffers.push(stream.clone_htod(staging.as_slice())?);
         }
         if !resident.is_empty() {
-            for (slot, data) in resident {
+            for super::Resident { slot, data, .. } in resident {
                 let id = *slot.get().context("missing CUDA matrix slot")?;
                 ensure!(
                     streamed(id) && plan.slots[id].size == data.len() && locations[id].is_none(),

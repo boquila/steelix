@@ -73,7 +73,7 @@ pub(super) fn tiled_projections(plan: &Plan) -> bool {
 
 // Each pair of rows becomes one row of packed words. Load a complete
 // chunk before writing it, as the first output row overlaps its input.
-fn pack_rows(weights: &mut Vec<f32>, n: usize) {
+pub(super) fn pack_rows(weights: &mut Vec<f32>, n: usize) {
     for row in 0..weights.len() / (2 * n) {
         for col in (0..n).step_by(32) {
             let src = row * 2 * n + col;
@@ -88,16 +88,90 @@ fn pack_rows(weights: &mut Vec<f32>, n: usize) {
     weights.truncate(weights.len() / 2);
 }
 
+// Validate the physical layout after shape specialization and any join fusions.
+fn panel_shape(op: &Launch) -> Option<(usize, usize)> {
+    let &[m, k, n, NO_BIAS] = op.params.as_slice() else {
+        return None;
+    };
+    (op.entry == "matmul_pipeline"
+        && m >= 32
+        && k.is_multiple_of(128)
+        && n.is_multiple_of(32)
+        && op.blocks == tiles_64(m, n))
+    .then_some((k as usize, n as usize))
+}
+
+fn use_panels(op: &mut Launch) {
+    op.entry = "matmul_panels";
+    op.blocks = op.params[0].div_ceil(16) * (op.params[2] / 32);
+    // The scan pass replaces the dummy pointer if needed.
+    op.params[3] = 0;
+}
+
+// Only the load path can request a copy of the packed words. If a
+// changed layout needs FP32, restore the original bits in-place.
+pub(super) fn install(
+    uses: &[usize],
+    plan: &mut Plan,
+    ops: &mut [Launch],
+    id: usize,
+    n: usize,
+    words: usize,
+    download: impl FnOnce(&mut [f32]) -> crate::Result<()>,
+) -> crate::Result<()> {
+    let Some(slot) = plan.slots.get_mut(id) else {
+        return Ok(());
+    };
+    if !slot.initial.as_ref().is_some_and(Vec::is_empty) {
+        return Ok(());
+    }
+    anyhow::ensure!(
+        n > 0
+            && n.is_multiple_of(32)
+            && slot.size.is_multiple_of(n)
+            && (slot.size / n).is_multiple_of(128)
+            && words == slot.size / 2 + n / 32,
+        "invalid resident panel dimensions"
+    );
+    let k = slot.size / n;
+    if uses[id] == 1
+        && let Some(op) = ops
+            .iter_mut()
+            .find(|op| op.buffers.get(1) == Some(&id) && panel_shape(op) == Some((k, n)))
+    {
+        slot.size = words;
+        use_panels(op);
+    } else if uses[id] == 1
+        && let Some(op) = ops.last_mut()
+        && op.buffers.get(1) == Some(&id)
+        && linear_shape(op) == Some((k, n))
+    {
+        // A terminal linear projection cannot acquire a trailing
+        // bias or activation while fusing the remaining operations.
+        slot.size = words;
+        op.entry = "linear_packed";
+    } else {
+        let mut data = vec![0.; slot.size];
+        download(&mut data[..slot.size / 2])?;
+        for row in (0..k / 2).rev() {
+            for col in 0..n {
+                let bits = data[row * n + col].to_bits();
+                data[2 * row * n + col] = f32::from_bits(bits << 16);
+                data[(2 * row + 1) * n + col] = f32::from_bits(bits & 0xffff0000);
+            }
+        }
+        slot.initial = Some(data);
+    }
+    Ok(())
+}
+
 // Only rewrite exclusive constants in owned imported plans. Each task
 // owns both the matrix and its launch and needs no second matrix buffer.
 pub(super) fn pack(uses: &[usize], plan: &mut Plan, launches: &mut [Launch]) {
     use rayon::prelude::*;
     let mut candidates: Vec<_> = (0..plan.slots.len()).map(|_| None).collect();
     for op in launches {
-        if op.entry != "matmul_pipeline" {
-            continue;
-        }
-        let &[m, k, n, NO_BIAS] = op.params.as_slice() else {
+        let Some((k, n)) = panel_shape(op) else {
             continue;
         };
         let id = op.buffers[1];
@@ -105,12 +179,8 @@ pub(super) fn pack(uses: &[usize], plan: &mut Plan, launches: &mut [Launch]) {
             continue;
         };
         if uses[id] == 1
-            && m >= 32
-            && k.is_multiple_of(128)
-            && n.is_multiple_of(32)
-            && op.blocks == tiles_64(m, n)
             && weights.len() >= 32
-            && weights.len() == k as usize * n as usize
+            && weights.len() == k * n
             && packable_bf16(&weights[..32])
         {
             candidates[id] = Some(op);
@@ -128,33 +198,32 @@ pub(super) fn pack(uses: &[usize], plan: &mut Plan, launches: &mut [Launch]) {
             if !packable_bf16(&weights[32..]) {
                 return;
             }
-            let (m, n) = (op.params[0], op.params[2]);
-            pack_rows(weights, n as usize);
+            pack_rows(weights, op.params[2] as usize);
             slot.size = weights.len();
-            op.entry = "matmul_panels";
-            op.blocks = m.div_ceil(16) * (n / 32);
-            // Until the scratch pass selects a comparison, use the same
-            // unused pointer as a plain product without a bias.
-            op.params[3] = 0;
+            use_panels(op);
         });
+}
+
+fn linear_shape(op: &Launch) -> Option<(usize, usize)> {
+    let &[m @ 1..=8, k, n, NO_BIAS] = op.params.as_slice() else {
+        return None;
+    };
+    (op.entry == "linear"
+        && k.is_multiple_of(128)
+        && n.is_multiple_of(32)
+        && op.blocks == m * n.div_ceil(8))
+    .then_some((k as usize, n as usize))
 }
 
 // Run after fusion so a trailing bias and activation can still be folded
 // into the original kernel. Only the weight storage changes, not the math.
 pub(super) fn pack_linear(uses: &[usize], plan: &mut Plan, launches: &mut [Launch]) {
     for op in launches {
-        if op.entry != "linear" {
-            continue;
-        }
-        let &[m @ 1..=8, k, n, NO_BIAS] = op.params.as_slice() else {
+        let Some((k, n)) = linear_shape(op) else {
             continue;
         };
         let id = op.buffers[1];
-        if uses[id] != 1
-            || !k.is_multiple_of(128)
-            || !n.is_multiple_of(32)
-            || op.blocks != m * n.div_ceil(8)
-        {
+        if uses[id] != 1 {
             continue;
         }
         let slot = &mut plan.slots[id];
@@ -162,11 +231,11 @@ pub(super) fn pack_linear(uses: &[usize], plan: &mut Plan, launches: &mut [Launc
             continue;
         };
         if weights.len() >= 32
-            && weights.len() as u64 == u64::from(k) * u64::from(n)
+            && weights.len() as u64 == k as u64 * n as u64
             && packable_bf16(&weights[..32])
             && packable_bf16(&weights[32..])
         {
-            pack_rows(weights, n as usize);
+            pack_rows(weights, n);
             slot.size = weights.len();
             op.entry = "linear_packed";
         }

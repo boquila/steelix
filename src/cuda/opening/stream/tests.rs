@@ -81,11 +81,11 @@ fn import(model: Model) -> Result<crate::backend::Plan> {
 }
 
 #[test]
-fn only_a_private_inexact_matrix_can_leave_the_host() -> Result<()> {
+fn only_a_private_matrix_can_enter_the_queue() -> Result<()> {
     let bytes = model(false);
     let (mut parsed, receive) = watch(&bytes)?;
     assert!(compatible(&parsed));
-    let (slot, words) = receive.recv()?;
+    let (slot, words, _) = receive.recv()?;
     let normal = import(Model::decode(bytes.as_slice())?)?;
     let expected = normal.slots[normal.steps[0].src[1]]
         .initial
@@ -127,11 +127,19 @@ fn only_a_private_inexact_matrix_can_leave_the_host() -> Result<()> {
     assert_eq!(slot.get(), Some(&id));
     assert_eq!(p.slots[id].size, words.len());
     assert_eq!(p.slots[id].initial.as_deref(), Some(&[][..]));
-    let (ordinary, receive) = watch(&model(true))?;
-    assert!(receive.recv().is_err());
-    assert_eq!(
-        import(ordinary)?.slots[id].initial.as_ref().unwrap().len(),
-        512 * 512
+    // An exact first chunk is insufficient. Preserve every original bit.
+    let bytes = model(true);
+    let (_, receive) = watch(&bytes)?;
+    let (_, mut words, n) = receive.recv()?;
+    assert!(!compact(&mut words, n));
+    let full = import(Model::decode(bytes.as_slice())?)?;
+    assert!(
+        words.iter().map(|x| x.to_bits()).eq(full.slots[id]
+            .initial
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(|x| x.to_bits()))
     );
     assert!(watch(&bytes[..bytes.len() - 3]).is_err());
     Ok(())
@@ -233,7 +241,7 @@ fn host_folds_retry_with_the_original_weights() -> Result<()> {
         let bytes = m.encode_to_vec();
         let (staged, receive) = watch(&bytes)?;
         assert!(compatible(&staged));
-        let (token, _) = receive.recv()?;
+        let (token, _, _) = receive.recv()?;
         let mut first = Some(staged);
         let mut calls = 0;
         let (p, _) = crate::Session::builder().specialize(
@@ -358,7 +366,7 @@ fn only_the_first_import_can_consume_a_staged_weight() -> Result<()> {
         let bytes = m.encode_to_vec();
         let (staged, receive) = watch(&bytes)?;
         assert!(compatible(&staged));
-        let (slot, _) = receive.recv()?;
+        let (slot, _, _) = receive.recv()?;
         let mut first = Some(staged);
         let mut reads = 0;
         let (otherwise, _) = crate::Session::builder().specialize(
@@ -444,5 +452,170 @@ fn mixed_external_and_inline_data_keep_the_normal_validation() -> Result<()> {
     let expected = import(Model::decode(bytes.as_slice())?).err().unwrap();
     let actual = import(parsed).err().unwrap();
     assert_eq!(format!("{actual:#}"), format!("{expected:#}"));
+    Ok(())
+}
+
+fn exact_model(rows: i64) -> Result<Vec<u8>> {
+    let mut m = Model::decode(model(false).as_slice())?;
+    let graph = m.graph.as_mut().unwrap();
+    graph.inputs[0] = value("x", [rows, 512]);
+    graph.outputs[0] = value("y", [rows, 512]);
+    let (words, _) = graph.initializers[0].inline_matrix().unwrap();
+    for (i, word) in words.iter_mut().enumerate() {
+        *word = if i % 53 == 0 {
+            -0.
+        } else {
+            ((i * 43 % 251) as f32 - 125.) / 128.
+        };
+    }
+    Ok(m.encode_to_vec())
+}
+
+#[test]
+fn resident_panels_validate_layout_and_only_download_fallback_weights() -> Result<()> {
+    use crate::cuda::schedule;
+    for (rows, shared, selected) in [
+        (43, false, true),
+        (43, true, false),
+        (29, false, false),
+        (3, false, true),
+        (3, true, false),
+    ] {
+        let bytes = exact_model(rows)?;
+        let (parsed, receive) = watch(&bytes)?;
+        let (key, mut data, n) = receive.recv()?;
+        assert!(compact(&mut data, n));
+        let words = 512 * 256;
+        assert_eq!(data.len(), words + n / 32);
+        assert!(data[words..].iter().all(|v| v.to_bits() == 0));
+        let mut plan = import(parsed)?;
+        let id = *key.get().unwrap();
+        if shared {
+            plan.outputs.push(id);
+            plan.output_shapes.push(vec![512, 512]);
+        }
+        let (mut ops, _) = schedule::lower(&plan, &[])?;
+        let uses = plan.uses();
+        assert!(
+            matrix::install(&uses, &mut plan, &mut ops, id, n, words, |_| unreachable!()).is_err()
+        );
+        let mut read = false;
+        matrix::install(&uses, &mut plan, &mut ops, id, n, data.len(), |out| {
+            assert_eq!(out.len(), words);
+            out.copy_from_slice(&data[..words]);
+            read = true;
+            Ok(())
+        })?;
+        assert_ne!(selected, read);
+        let mut full = import(Model::decode(bytes.as_slice())?)?;
+        let actual = &plan.slots[id];
+        if selected {
+            let (mut late, _) = schedule::lower(&full, &[])?;
+            matrix::pack(&full.uses(), &mut full, &mut late);
+            matrix::pack_linear(&full.uses(), &mut full, &mut late);
+            assert_eq!(
+                ops[0].entry,
+                if rows <= 8 {
+                    "linear_packed"
+                } else {
+                    "matmul_panels"
+                }
+            );
+            assert_eq!(ops[0].entry, late[0].entry);
+            assert_eq!(
+                (ops[0].blocks, &ops[0].params),
+                (late[0].blocks, &late[0].params)
+            );
+            assert_eq!(actual.size, data.len());
+            assert!(actual.initial.as_ref().unwrap().is_empty());
+            assert!(
+                data[..words].iter().map(|x| x.to_bits()).eq(full.slots[id]
+                    .initial
+                    .as_ref()
+                    .unwrap()
+                    .iter()
+                    .map(|x| x.to_bits()))
+            );
+        } else {
+            assert_ne!(ops[0].entry, "matmul_panels");
+            assert_eq!(actual.size, full.slots[id].size);
+            assert!(
+                actual
+                    .initial
+                    .as_ref()
+                    .unwrap()
+                    .iter()
+                    .map(|x| x.to_bits())
+                    .eq(full.slots[id]
+                        .initial
+                        .as_ref()
+                        .unwrap()
+                        .iter()
+                        .map(|x| x.to_bits()))
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn resident_guard_checks_the_reserved_trailer() -> Result<()> {
+    use crate::cuda::{guarded, schedule};
+    let mut plan = import(Model::decode(exact_model(129)?.as_slice())?)?;
+    let step = &plan.steps[0];
+    let (a, id, dst) = (step.src[0], step.src[1], step.dst);
+    plan.slots[id].initial = Some(Vec::new());
+    for (trailer, eligible) in [(0, false), (31, false), (32, true)] {
+        let words = 1024 * 512 + trailer;
+        plan.slots[id].size = words;
+        let mut ops = vec![schedule::Launch {
+            entry: "matmul_panels_wide",
+            threads: 128,
+            blocks: 9 * 16,
+            buffers: vec![a, id, a, a, dst],
+            params: vec![129, 1024, 1024, matrix::NO_BIAS],
+            layout: None,
+        }];
+        let scratch = guarded::prepare(&mut plan, &mut ops);
+        assert_eq!(scratch, if eligible { 36 } else { 0 });
+        assert_eq!(ops.len(), if eligible { 2 } else { 1 });
+        assert_eq!(plan.slots[id].size, words);
+        assert!(plan.slots[id].initial.as_ref().unwrap().is_empty());
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires an NVIDIA CUDA device"]
+fn resident_and_restored_panels_match_ordinary_import() -> Result<()> {
+    use crate::backend::ImportedPlan;
+    if crate::cuda::load()?.device.ctx.compute_capability()? < (8, 0) {
+        return Ok(());
+    }
+    for rows in [43, 29, 3] {
+        let bytes = exact_model(rows)?;
+        let (staged, receive) = watch(&bytes)?;
+        let mut opening = open(receive)?;
+        assert_eq!(opening.pending.get_mut().len(), 1);
+        assert_eq!(opening.pending.get_mut()[0].packed_columns, Some(512));
+        let mut streamed = opening.compile_imported(ImportedPlan(import(staged)?))?;
+        assert!(opening.pending.get_mut().is_empty());
+        let full = import(Model::decode(bytes.as_slice())?)?;
+        let mut ordinary = opening.compile_imported(ImportedPlan(full))?;
+        let len = rows as usize * 512;
+        let outputs = || crate::Tensor::from_array(([rows as usize, 512], vec![f32::NAN; len]));
+        let (mut a, mut b) = ([outputs()?], [outputs()?]);
+        for seed in [11, 37] {
+            let input: Vec<_> = (0..len)
+                .map(|i| (i * seed % 121) as f32 / 96. - 0.6)
+                .collect();
+            streamed.run(&input, &mut a)?;
+            ordinary.run(&input, &mut b)?;
+            for (&x, &y) in a[0].as_slice().iter().zip(b[0].as_slice()) {
+                assert!(y.is_finite());
+                assert_eq!(x.to_bits(), y.to_bits());
+            }
+        }
+    }
     Ok(())
 }

@@ -1,5 +1,6 @@
 //! Overlap large immutable FP32 uploads with file decoding. Only complete,
 //! validated ONNX initializers cross the queue. No source ranges are reopened.
+use super::super::Resident;
 use super::{Backend, Opening, graph_context};
 use crate::{
     Result,
@@ -31,7 +32,24 @@ impl std::fmt::Display for NeedsHostWeights {
 
 impl std::error::Error for NeedsHostWeights {}
 
-type Weight = (Arc<OnceLock<usize>>, Vec<f32>);
+type Weight = (Arc<OnceLock<usize>>, Vec<f32>, usize);
+
+// A shared trailer leaves two words per 64-column tile available to
+// the optional error guard. The original host vector drops after upload.
+fn compact(data: &mut Vec<f32>, n: usize) -> bool {
+    if n == 0
+        || data.len() < 32
+        || !n.is_multiple_of(32)
+        || !(data.len() / n).is_multiple_of(128)
+        || !matrix::packable_bf16(&data[..32])
+        || !matrix::packable_bf16(&data[32..])
+    {
+        return false;
+    }
+    matrix::pack_rows(data, n);
+    data.resize(data.len() + n / 32, 0.);
+    true
+}
 
 // Only direct, exclusive matrix operands. Whether a host fold needs
 // the matrix depends on the specialized plan and is checked at import.
@@ -90,27 +108,28 @@ impl Message for Watch<'_> {
         ctx: DecodeContext,
     ) -> Result<(), DecodeError> {
         self.graph.merge_field(tag, wire, buf, ctx)?;
-        // A possible BF16 panel must still undergo the full validation
-        // and packing pass on the host. Keep all other layouts unchanged.
+        // A potential panel needs the full bit check on the worker.
+        // Leave unsupported exact layouts on the ordinary host path.
         if tag == 5
             && self
                 .graph
                 .initializers
                 .last_mut()
                 .and_then(Initializer::inline_matrix)
-                .is_some_and(|w| {
+                .is_some_and(|(w, n)| {
                     (256 * 1024..=4 * 1024 * 1024).contains(&w.len())
-                        && !matrix::packable_bf16(&w[..32])
+                        && (!matrix::packable_bf16(&w[..32])
+                            || (n.is_multiple_of(32) && (w.len() / n).is_multiple_of(128)))
                 })
         {
             let names = self.names.get_or_insert_with(|| projections(self.graph));
             let weight = self.graph.initializers.last_mut().unwrap();
             if names.remove(weight.name()) {
                 let slot = Arc::new(OnceLock::new());
-                let source = weight.inline_matrix().unwrap();
-                match self.send.send((slot.clone(), std::mem::take(source))) {
+                let (source, n) = weight.inline_matrix().unwrap();
+                match self.send.send((slot.clone(), std::mem::take(source), n)) {
                     Ok(()) => weight.cuda_slot = Some(slot),
-                    Err(mpsc::SendError((_, data))) => *source = data,
+                    Err(mpsc::SendError((_, data, _))) => *source = data,
                 }
             }
         }
@@ -133,19 +152,33 @@ fn open(weights: mpsc::Receiver<Weight>) -> Result<Opening> {
     let mut pending = Vec::new();
     let mut weights = weights.into_iter().peekable();
     if weights.peek().is_some() {
+        let tensor = ctx.compute_capability()? >= (8, 0);
         let stream = ctx.new_stream()?;
-        for (slot, data) in weights {
+        for (slot, mut data, n) in weights {
+            let columns = if compact(&mut data, n) {
+                // Older devices retain the ordinary host import path.
+                if !tensor {
+                    return Err(NeedsHostWeights.into());
+                }
+                Some(n)
+            } else {
+                None
+            };
             // Drain on every exit before releasing the source. Graph replay
             // later uses a different stream in this same context.
             let device = synchronized(&stream, || Ok(stream.clone_htod(&data)?))?;
-            pending.push((slot, device));
+            pending.push(Resident {
+                slot,
+                data: device,
+                packed_columns: columns,
+            });
         }
     }
     Ok(Opening {
         job: Default::default(),
         ready: std::cell::OnceCell::from(Ok(ctx)),
         fixed: Default::default(),
-        pending: std::cell::Cell::new(pending),
+        pending: std::cell::RefCell::new(pending),
     })
 }
 

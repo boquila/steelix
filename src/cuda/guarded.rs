@@ -13,13 +13,14 @@ fn eligible(plan: &Plan, op: &Launch) -> bool {
     let [m, k, n, post] = op.params[..] else {
         return false;
     };
+    let weights = &plan.slots[op.buffers[1]];
+    let len = k as usize / 2 * n as usize;
     m >= 128
         && (1024..=4096).contains(&k)
         && n >= 1024
-        && plan.slots[op.buffers[1]]
-            .initial
-            .as_deref()
-            .is_some_and(|w| w.len() == k as usize / 2 * n as usize)
+        && weights.initial.as_ref().is_some_and(|w| {
+            w.len() == len || (w.is_empty() && weights.size == len + n as usize / 32)
+        })
         && (post == NO_BIAS
             || plan.slots[op.buffers[2]]
                 .initial
@@ -27,7 +28,7 @@ fn eligible(plan: &Plan, op: &Launch) -> bool {
                 .is_some_and(|bias| bias.len() == n as usize && bias.iter().all(|v| v.abs() <= 8.)))
 }
 
-// Only matrix::pack creates these products. Each has one private immutable
+// Both panel selectors verify the layout. Each has one private immutable
 // matrix, a multiple of 128 rows of weights, and 64 columns per tile.
 // The row-error scan writes four words per tile into the existing workspace.
 pub(super) fn prepare(plan: &mut Plan, ops: &mut Vec<Launch>) -> usize {
@@ -43,10 +44,11 @@ pub(super) fn prepare(plan: &mut Plan, ops: &mut Vec<Launch>) -> usize {
             let (m, k, n) = (op.params[0], op.params[1], op.params[2]);
             let weights = &mut plan.slots[op.buffers[1]];
             let data = weights.initial.as_mut().expect("private packed weight");
-            // The original FP32 allocation has space for the per-tile
-            // error threshold and inverse scale alongside the packed words.
-            data.resize(data.len() + n as usize / 32, 0.);
-            weights.size = data.len();
+            // The streamed layout already reserved its trailer.
+            if !data.is_empty() {
+                data.resize(data.len() + n as usize / 32, 0.);
+                weights.size = data.len();
+            }
             let blocks = 4 * m.div_ceil(16);
             words = words.max(blocks);
             result.push(Launch {

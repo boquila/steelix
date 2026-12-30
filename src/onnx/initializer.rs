@@ -37,7 +37,7 @@ fn initializer_capacity(dims: &[i64], len: usize) -> usize {
 
 impl Initializer {
     #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
-    pub(crate) fn inline_matrix(&mut self) -> Option<&mut Vec<f32>> {
+    pub(crate) fn inline_matrix(&mut self) -> Option<(&mut Vec<f32>, usize)> {
         let t = &self.tensor;
         let &[k, n] = t.dims.as_slice() else {
             return None;
@@ -51,7 +51,7 @@ impl Initializer {
             && k > 0
             && n > 0
             && k.checked_mul(n) == Some(self.raw_floats.len() as i64))
-        .then_some(&mut self.raw_floats)
+        .then_some((&mut self.raw_floats, n as usize))
     }
 
     pub(crate) fn name(&self) -> &str {

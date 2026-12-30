@@ -13,7 +13,7 @@ type Job = JoinHandle<Result<Arc<CudaContext>>>;
 pub(super) mod stream;
 
 struct Opening {
-    pending: Cell<Vec<super::Resident>>,
+    pending: std::cell::RefCell<Vec<super::Resident>>,
     job: Cell<Option<Job>>,
     ready: OnceCell<Result<Arc<CudaContext>>>,
     fixed: OnceCell<Result<Arc<CudaModule>>>,
@@ -38,7 +38,7 @@ impl Opening {
 
     fn new(job: Job) -> Self {
         Self {
-            pending: Cell::default(),
+            pending: Default::default(),
             job: Cell::new(Some(job)),
             ready: OnceCell::new(),
             fixed: OnceCell::new(),
@@ -107,7 +107,16 @@ impl Backend for Opening {
     }
 
     fn compile_imported(&self, plan: ImportedPlan) -> Result<Box<dyn Executable>> {
-        Cuda::imported(plan, || self.get())
+        // Check before layout selection, while each logical weight is
+        // still empty. A retry may already have reloaded its full values.
+        let packed = self.pending.borrow().iter().any(|r| {
+            r.packed_columns.is_some()
+                && r.slot
+                    .get()
+                    .and_then(|&id| plan.0.slots.get(id))
+                    .is_some_and(|s| s.initial.as_ref().is_some_and(Vec::is_empty))
+        });
+        Cuda::imported(plan, || self.get(), packed)
     }
 }
 

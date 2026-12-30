@@ -79,7 +79,13 @@ const TENSOR: &str = include_str!("tensor.ptx");
 
 pub(crate) use opening::stream::{NeedsHostWeights, StreamModel};
 
-type Resident = (Arc<std::sync::OnceLock<usize>>, CudaSlice<f32>);
+/// An initializer uploaded before the importer's slot numbers are known.
+struct Resident {
+    slot: Arc<std::sync::OnceLock<usize>>,
+    data: CudaSlice<f32>,
+    // The logical row stride for a packed BF16 matrix. None means FP32.
+    packed_columns: Option<usize>,
+}
 
 struct Device {
     resident: Vec<Resident>,
@@ -140,7 +146,7 @@ impl Backend for Cuda {
     }
 
     fn compile_imported(&self, plan: ImportedPlan) -> Result<Box<dyn Executable>> {
-        Self::imported(plan, load)
+        Self::imported(plan, load, false)
     }
 }
 
@@ -155,11 +161,12 @@ impl Cuda {
     fn imported(
         plan: ImportedPlan,
         open: impl FnOnce() -> Result<Bound>,
+        has_packed_weights: bool,
     ) -> Result<Box<dyn Executable>> {
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64", feature = "wgpu"))]
         let (plan, layouts) = {
             let mut plan = plan;
-            let layouts = layout::fuse(&mut plan.0);
+            let layouts = layout::fuse_selectable(&mut plan.0, !has_packed_weights);
             (plan, layouts)
         };
         let (uses, counts) = fuse::consumers(&plan.0);
@@ -172,6 +179,24 @@ impl Cuda {
         winograd::pack(&uses, &mut plan, &mut ops);
         let bound = open()?;
         let device = bound.device;
+        for Resident {
+            slot,
+            data,
+            packed_columns,
+        } in &device.resident
+        {
+            if let (Some(n), Some(&id)) = (packed_columns, slot.get()) {
+                matrix::install(&uses, &mut plan, &mut ops, id, *n, data.len(), |words| {
+                    // Only a changed layout needs the original constant back.
+                    // Drain its upload stream before expanding any bits.
+                    let packed = data.slice(..words.len());
+                    synchronized(data.stream(), || {
+                        data.stream().memcpy_dtoh(&packed, words)?;
+                        Ok(())
+                    })
+                })?;
+            }
+        }
         if device.ctx.compute_capability()? >= (8, 0) {
             matrix::pack(&uses, &mut plan, &mut ops);
         }

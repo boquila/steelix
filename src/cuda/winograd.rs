@@ -15,32 +15,46 @@ fn transform([a, b, c]: [f64; 3]) -> [f64; 4] {
 }
 
 fn valid(weights: &[f32], pairs: usize, k: u32) -> bool {
-    // Two transforms amplify a tap by at most 2.25. Bound coefficients
-    // below 1024/k so the nine-term inverse stays in range after scaling.
-    // Taps >= 2^-80 have spacing >= 2^-103. Two halvings and the 2^-14
-    // scale leave even a cancellation residue above the subnormal range.
-    let min = f32::from_bits((127 - 80) << 23);
-    let max = 448. / k as f32;
-    for i in 0..pairs {
-        let mut smallest = f32::INFINITY;
-        let mut largest = 0.0f32;
-        for tap in 0..9 {
-            let v = weights[tap * pairs + i].abs();
-            if v != 0. {
-                if !(min..=max).contains(&v) {
-                    return false;
-                }
-                smallest = smallest.min(v);
-                largest = largest.max(v);
-            }
-        }
-        // A small tap can disappear from both sums when storing FP32
-        // coefficients. Check dynamic range independently per channel pair.
-        if smallest <= largest * f32::EPSILON {
-            return false;
-        }
+    #[cfg(target_arch = "x86_64")]
+    if pairs >= 512 && std::is_x86_feature_detected!("avx2") {
+        // SAFETY: this CPU supports the vector instructions used in the scan.
+        return unsafe { valid_avx2(weights, pairs, k) };
     }
-    true
+    valid_taps(weights, pairs, k)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn valid_avx2(weights: &[f32], pairs: usize, k: u32) -> bool {
+    valid_taps(weights, pairs, k)
+}
+
+// Two transforms amplify a tap by at most 2.25. Limit coefficients to
+// 1024/k so the nine-term inverse stays in range after scaling. Taps at
+// least 2^-80 have spacing at least 2^-103. Two halvings and the 2^-14
+// scale leave even a cancellation residue above the subnormal range.
+#[inline(always)]
+fn valid_taps(weights: &[f32], pairs: usize, k: u32) -> bool {
+    // All nonnegative finite floats sort by their bits. Infinity and NaN
+    // sort above the maximum. Ignore both signs of zero for the minimum.
+    const MIN: u32 = (127 - 80) << 23;
+    let max = (448. / k as f32).to_bits();
+    let mut invalid = false;
+    for i in 0..pairs {
+        let mut smallest = u32::MAX;
+        let mut largest = 0u32;
+        for tap in 0..9 {
+            let v = weights[tap * pairs + i].abs().to_bits();
+            smallest = smallest.min(if v == 0 { u32::MAX } else { v });
+            largest = largest.max(v);
+        }
+        // A tap no larger than the maximum times f32::EPSILON can
+        // disappear in both sums. For all allowed magnitudes, applying
+        // that factor is exactly an exponent decrement of 23.
+        invalid |=
+            (largest > max) | (smallest < MIN) | (smallest <= largest.saturating_sub(23 << 23));
+    }
+    !invalid
 }
 
 // A selected filter owns one private slot. No graph kernel modifies it.
@@ -718,6 +732,38 @@ mod tests {
             weights[2 * stride] = 1.5 * f32::EPSILON;
             assert!(expand(&mut weights, 1, 8));
             assert_eq!(weights[plane] * 16_384., -0.25 * f32::EPSILON);
+        }
+    }
+
+    #[test]
+    fn filter_scan_checks_exact_boundaries_and_partial_vectors() {
+        const PAIRS: usize = 521;
+        let mut weights = vec![-0.; PAIRS * 9];
+        let min = f32::from_bits((127 - 80) << 23);
+        for k in [128, 320, 640] {
+            let max = 448. / k as f32;
+            let threshold = max * f32::EPSILON;
+            for i in [0, 3, 511, PAIRS - 1] {
+                for (a, b, good) in [
+                    (0., -0., true),
+                    (min, 0., true),
+                    (-min.next_down(), 0., false),
+                    (-max, 0., true),
+                    (max.next_up(), 0., false),
+                    (max, threshold.next_down(), false),
+                    (max, -threshold, false),
+                    (max, threshold.next_up(), true),
+                    (f32::NEG_INFINITY, 0., false),
+                    (0., f32::NAN, false),
+                ] {
+                    weights[i] = a;
+                    weights[8 * PAIRS + i] = b;
+                    assert_eq!(valid_taps(&weights, PAIRS, k), good);
+                    assert_eq!(valid(&weights, PAIRS, k), good);
+                }
+                weights[i] = 0.;
+                weights[8 * PAIRS + i] = 0.;
+            }
         }
     }
 

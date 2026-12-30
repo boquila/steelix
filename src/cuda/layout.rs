@@ -11,7 +11,14 @@ pub(super) enum Layout {
     Split(attention::Split, usize),
 }
 
+#[cfg(test)]
 pub(super) fn fuse(plan: &mut Plan) -> Vec<(usize, Layout)> {
+    fuse_selectable(plan, true)
+}
+
+// A staged exact panel is still absent from the logical weight slot.
+// Never let row selection turn it into a smaller ordinary FP32 product.
+pub(super) fn fuse_selectable(plan: &mut Plan, allow_selection: bool) -> Vec<(usize, Layout)> {
     rotary::fuse(plan);
     // The shared matcher can also produce a causal cache operation for a
     // single query over more than 320 keys. Keep those plans unfused.
@@ -28,10 +35,11 @@ pub(super) fn fuse(plan: &mut Plan) -> Vec<(usize, Layout)> {
     }
     // Select constant rows before private pointwise projections. This
     // can expose a single query without dropping any keys or values.
-    let select = plan.steps.iter().any(|s| {
-        matches!(s.op, Op::Gather { width, indices, .. } if indices > 0 && indices <= width / 2)
-            && plan.slots[s.src[1]].initial.is_some()
-    }) && super::matrix::tiled_projections(plan);
+    let select =
+        allow_selection && plan.steps.iter().any(|s| {
+            matches!(s.op, Op::Gather { width, indices, .. } if indices > 0 && indices <= width / 2)
+                && plan.slots[s.src[1]].initial.is_some()
+        }) && super::matrix::tiled_projections(plan);
     if select {
         crate::backend::post::fuse(plan);
     }
