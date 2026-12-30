@@ -11,6 +11,8 @@ from study import GEMMA, hardware_name
 
 BATCHES = (1, 4, 8)
 RATE = "samples_per_second"
+ORT_CUDA = "ONNX Runtime CUDA"
+MISSING = "ONNX Runtime CUDA did not record RAM, VRAM or allocation counts."
 PRECISION = "FP32, including three-part inputs for exact BF16 weights on SM80+"
 
 
@@ -98,12 +100,16 @@ def cuda_metrics(model):
     }
 
 
-def collect(data):
+def collect(data, *, include_ort_cuda=False):
+    """Keep the original gate and partial-resume validation independent of the timing supplement."""
     models, results = report.collect(data)
+    supplemental = include_ort_cuda and any("ort_cuda" in m for m in data["models"])
+    if supplemental:
+        results = report.throughput_rows(results)
     first = data["models"][0]
     api, web = latency_plot.gpu_backends(results)
     api = api.replace(" (Vulkan HAL)", " (Vulkan)")
-    colors = latency_plot.bar_keys(api, web, latency_plot.has_windows(results))
+    colors = latency_plot.bar_keys(api, web, latency_plot.has_windows(results), ort_cuda=supplemental)
     providers = [k for k in colors["GPU"] if k != "steelix"]
     keys = [("Steelix CUDA", latency_plot.COLORS["cuda"]), (f"Steelix {api}", colors["GPU"]["steelix"][1]),
             colors["CPU"]["steelix"], *(colors["GPU"][k] for k in providers)]
@@ -116,14 +122,14 @@ def collect(data):
         gate.validate_protocol(model)
         if model["cuda"]["binaries"] != first["cuda"]["binaries"]:
             raise ValueError("CUDA benchmark binaries changed during the study")
-        cuda = cuda_metrics(model)
         name = models[model["model"]][0]
         base = {(device, b): pair for device, b, pair in groups}
+        cuda = {b: base["GPU", b]["cuda"] for b in BATCHES} if supplemental else cuda_metrics(model)
         for b in BATCHES:
             gpu = base["GPU", b]
             cases = [cuda[b], gpu["steelix"], base["CPU", b]["steelix"],
                      *(gpu[k] for k in providers)]
-            best = latency_plot.best_ort_rate(gpu)
+            best = latency_plot.best_ort_rate(gpu, ort_cuda=supplemental)
             rows.append((name, b, [
                 dict(c, relative=c[RATE] / best if best and RATE in c else None)
                 for c in cases
@@ -132,7 +138,7 @@ def collect(data):
 
 
 def scaling(rows):
-    """Compare each Steelix backend with its own batch 1 throughput."""
+    """Compare each backend with its own batch 1 throughput."""
     for i in range(0, len(rows), len(BATCHES)):
         name, _, first = rows[i]
         larger = rows[i + 1:i + len(BATCHES)]
@@ -154,7 +160,7 @@ def label(field, v, *, ratios=False):
     return f"{v:,.2f}".rstrip("0").rstrip(".")
 
 
-def chart(path, title, caption, keys, rows, columns, *, ratios=False):
+def chart(path, title, caption, keys, rows, columns, *, ratios=False, note=""):
     """Share a linear scale across backends and batches within each model."""
     from matplotlib import pyplot as plt
     from matplotlib.patches import Patch
@@ -164,13 +170,17 @@ def chart(path, title, caption, keys, rows, columns, *, ratios=False):
         return case.get(field, case.get("alloc", {}).get(field))
 
     ink, muted = latency_plot.INK, latency_plot.MUTED
-    height = 2.3 + (.22 * len(keys) + .16) * len(rows)
+    extra = .32 if note else 0
+    height = 2.3 + (.22 * len(keys) + .16) * len(rows) + extra
     fig, axes = plt.subplots(1, len(columns), figsize=(15, height))
     fig.subplots_adjust(left=.265, right=.985, top=1 - 1.94 / height,
-                        bottom=.34 / height, wspace=.105)
+                        bottom=(.34 + extra) / height, wspace=.105)
+    if note:
+        fig.text(.014, .15 / height, note, color=muted, size=10.5)
     fig.text(.014, 1 - .16 / height, title, size=18, va="top", weight="bold", color=ink)
     fig.text(.014, 1 - .58 / height, caption, size=11, va="top", color=muted)
-    fig.legend(handles=[Patch(color=c, label=k) for k, c in keys], frameon=False,
+    fig.legend(handles=[Patch(color=c, label=k + ("*" if k == ORT_CUDA and note else ""))
+                        for k, c in keys], frameon=False, columnspacing=1.1 if len(keys) > 5 else 2,
                loc="upper left", bbox_to_anchor=(.014, 1 - .98 / height),
                ncol=len(keys), borderpad=0, borderaxespad=0, fontsize=11, labelcolor=ink)
     left = blended_transform_factory(fig.transFigure, axes[0].transData)
@@ -209,6 +219,8 @@ def chart(path, title, caption, keys, rows, columns, *, ratios=False):
                 y = i + dy
                 if ax is axes[0]:
                     short = key.split()[1] if key.startswith("Steelix") else key.split("/")[-1].split()[-1]
+                    if key == ORT_CUDA:
+                        short = "ORT CUDA"
                     ax.text(.248, y, short, transform=left, ha="right",
                             va="center", size=9.5, color=muted)
                     ax.plot(.256, y, "s", color=color, ms=5, transform=left, clip_on=False)
@@ -244,11 +256,14 @@ def document(data, keys, rows):
         wins = sum(left > right for left, right in pairs)
         return f"{wins}/{len(pairs)} against {keys[i][0]}" if pairs else f"no results for {keys[i][0]}"
 
-    reference = " and ".join(counts(i) for i in range(3, len(keys)))
+    supplemental = keys[-1][0] == ORT_CUDA
+    title = "WebGPU and CUDA" if supplemental else "WebGPU"
+    baseline = "GPU" if supplemental else "WebGPU"
+    reference = (", " if supplemental else " and ").join(counts(i) for i in range(3, len(keys)))
     measured = [c[0]["relative"] for _, _, c in rows if c[0]["relative"] is not None]
     wins = sum(r > 1 for r in measured)
     headline = (f"Steelix CUDA processed more inputs per second than the fastest available "
-                f"ONNX Runtime WebGPU path in {wins}/{len(measured)} cases."
+                f"ONNX Runtime {baseline} path in {wins}/{len(measured)} cases."
                 if measured else "No WebGPU baseline was available.")
     first = data["models"][0]
     host = first["host"]
@@ -258,9 +273,10 @@ def document(data, keys, rows):
     tokens = [c["outputs"][0] for c in text["cuda"]["checks"]]
     errors = sum(o["outside_tolerance"] for o in tokens)
     total = sum(prod(o["shape"]) for o in tokens)
-    note = (f"CUDA exceeded the per-value tolerance for {errors:,} of {total:,} EmbeddingGemma "
+    runtime = "Steelix CUDA" if supplemental else "CUDA"
+    note = (f"{runtime} exceeded the per-value tolerance for {errors:,} of {total:,} EmbeddingGemma "
             "token values. For each token (a piece of text), the 768 values passed the error and similarity checks as a group."
-            if errors else "All CUDA values passed the per-value tolerance check.")
+            if errors else f"All {runtime} values passed the per-value tolerance check.")
     boxes = next(m for m in data["models"] if m["model"] == "yolo26n-seg")["cuda"]["checks"]
     decisions = ""
     if all(c["outputs"][0].get("unmatched_anchors") == 0 and "rows_above_0.001" in c["outputs"][0] for c in boxes):
@@ -271,11 +287,17 @@ def document(data, keys, rows):
     if any(t.get("activity", {}).get("status") == "unmonitored"
            for m in data["models"] for t in m["cuda"]["trials"]):
         monitoring = " GPU utilization readings were incomplete. CPU load and GPU board power were also sampled."
-    return f"""# Switching from ONNX Runtime WebGPU to Steelix CUDA
+    precision = ""
+    scope = "The remaining plots compare Steelix backends."
+    if supplemental:
+        precision = report.ort_cuda_note(data["models"]).replace(
+            "](#output-differences)", "](performance-comparison.md#output-differences)")
+        scope = f"The latency and batching charts include the separate ONNX Runtime CUDA run. {MISSING}"
+    return f"""# Switching from ONNX Runtime {title} to Steelix CUDA
 
 **{headline}** Other programs on this computer can affect small differences.
 
-{report.control_note(data["models"])}Within Steelix, CUDA won {counts(1)} and {counts(2)}.
+{precision}{report.control_note(data["models"])}Within Steelix, CUDA won {counts(1)} and {counts(2)}.
 The test used {hardware_name(host["steelix_gpu"])} and {host["cpu"]} with {host["threads"]} benchmark threads.
 
 {note}
@@ -283,8 +305,8 @@ The [text passages](../tools/passages.json) averaged 55% padding. CUDA can reuse
 
 ![Throughput, load time, first result and warm median](assets/cuda-overview.png)
 
-CUDA wins by WebGPU path were {reference}.{api_note} The [main chart](performance-comparison.md) identifies which WebGPU tests used CPU operations.
-A dash marks an unavailable result. The remaining plots compare Steelix backends.
+CUDA wins by {baseline} path were {reference}.{api_note} The [main chart](performance-comparison.md) identifies which {baseline} tests used CPU operations.
+A dash marks an unavailable result. {scope}
 
 ![Warm median, p95 and p99 latency](assets/cuda-latency.png)
 
@@ -313,7 +335,7 @@ The check includes every score, even below 0.001. The limit for each value is 0.
 <summary>How to read the measurements</summary>
 
 - A batch groups inputs in one call. An input is an image, a five-second audio clip or a text passage.
-- The WebGPU ratio divides each median rate by the best available ONNX Runtime WebGPU median for the same model and batch. A ratio of 1× means equal throughput. Ratios share one scale. Time and throughput scales vary by model.
+- The {baseline} ratio divides each median rate by the best available ONNX Runtime {baseline} median for the same model and batch. A ratio of 1× means equal throughput. Ratios share one scale. Time and throughput scales vary by model.
 - Steelix CUDA [`{revision[:8]}`](https://github.com/boquila/steelix/commit/{revision}) and ONNX Runtime used the [same verified models and inputs](../tools/study.json). ONNX Runtime {first.get("reference", "")} CPU supplied the reference answers. Steelix looked up EmbeddingGemma tokens on the CPU before uploading them. [CUDA matrix precision](runtime.md#cuda) includes 32-bit accumulation on Tensor Cores when weights fit exactly in BF16.
 - Accuracy checks ran before timing. The CUDA driver could reuse compiled kernels from its cache. A first run with an empty cache can take longer.
 - Each timing is the median across three trials of 100 calls after ten warm-up calls. Memory and allocations use separate passes.{monitoring}
@@ -324,27 +346,38 @@ The check includes every score, even below 0.001. The limit for each value is 0.
 
 
 def publish(data, docs):
-    keys, rows = collect(data)
+    keys, rows = collect(data, include_ort_cuda=True)
+    supplemental = keys[-1][0] == ORT_CUDA
+    baseline = "ORT GPU" if supplemental else "WebGPU"
+    note = ""
+    if supplemental:
+        failed = sum(not cases[-1]["outputs_valid"] for _, _, cases in rows)
+        note = (f"* ONNX Runtime CUDA ran separately with default settings. {failed}/{len(rows)} cases exceeded "
+                "the ONNX Runtime CPU error limits. Comparisons include all timings.")
     assets = docs / "assets"
     assets.mkdir(parents=True, exist_ok=True)
     text = document(data, keys, rows)
     chart(assets / "cuda-overview.png", "Steelix and ONNX Runtime throughput and time to a result",
-          "↑ Higher is better   ↓ Lower is better   ·   B = batch size   ·   Dashed line = best WebGPU rate   ·   First includes load. Scales vary by model except for ratios.",
-          keys, rows, [(RATE, "Inputs/s ↑", "rate"), ("relative", "vs best WebGPU ↑", "relative"),
+          f"↑ Higher is better   ↓ Lower is better   ·   B = batch size   ·   Dashed line = best {baseline} rate   ·   First includes load. Scales vary by model except for ratios.",
+          keys, rows, [(RATE, "Inputs/s ↑", "rate"), ("relative", f"vs best {baseline} ↑", "relative"),
                        ("load_ms", "Load · ms ↓", "start"),
-                       ("load_first_ms", "First · ms ↓", "start"), ("median_ms", "Warm · ms ↓", "warm")])
-    keys = keys[:3]
-    rows = [(model, b, cases[:3]) for model, b, cases in rows]
+                       ("load_first_ms", "First · ms ↓", "start"), ("median_ms", "Warm · ms ↓", "warm")], note=note)
+
+    def timed(series):
+        return series[:3] + series[-1:] if supplemental else series[:3]
+
+    keys = timed(keys)
+    rows = [(model, b, timed(cases)) for model, b, cases in rows]
     chart(assets / "cuda-latency.png", "Warm time per batch   ↓   Lower is better",
           "B = batch size    ·    One scale per model. The 95th and 99th percentiles show how long slower calls took.",
           keys, rows, [(k + "_ms", label + " · ms", "time")
-                       for k, label in (("median", "Median"), ("p95", "p95"), ("p99", "p99"))])
+                       for k, label in (("median", "Median"), ("p95", "p95"), ("p99", "p99"))], note=note)
     chart(assets / "cuda-batching.png", "Throughput gain over batch 1   ↑   Higher is better",
           "The dashed line marks unchanged throughput. A gain of 2× means twice as many inputs per second on the same backend.",
-          keys, list(scaling(rows)), [(b, f"Batch {b} vs batch 1", "gain") for b in (4, 8)], ratios=True)
+          keys, list(scaling(rows)), [(b, f"Batch {b} vs batch 1", "gain") for b in (4, 8)], ratios=True, note=note)
     chart(assets / "cuda-resources.png", "Peak RAM, sampled video memory and allocation counts   ↓   Lower is better",
           "B = batch size    ·    Scale per model    ·    A dash means unavailable or inapplicable. Equal zero counts are ties. Rust and ASan counts overlap.",
-          keys, rows, [("ram", "RAM · MiB", "ram"), ("vram", "Video RAM · MiB", "vram"),
+          keys[:3], [(m, b, c[:3]) for m, b, c in rows], [("ram", "RAM · MiB", "ram"), ("vram", "Video RAM · MiB", "vram"),
                        ("rust_allocations_per_call", "Rust allocations/call", "rust"),
-                       ("asan_requests_per_call", "ASan requests/call", "asan")])
+                       ("asan_requests_per_call", "ASan requests/call", "asan")], note=MISSING if supplemental else "")
     (docs / "cuda.md").write_text(text, encoding="utf-8", newline="\n")

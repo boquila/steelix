@@ -124,6 +124,38 @@ class CudaReport(unittest.TestCase):
             self.assertEqual(scale[0], {4: 4, 8: 8})
         self.assertEqual(data, original)
 
+    def test_cuda_timing_supplement_does_not_change_the_gate_or_add_resource_bars(self):
+        data = fixture()
+        legacy = report.collect(data)
+        with patch.object(report, "chart") as draw, patch.object(Path, "mkdir"), patch.object(Path, "write_text"):
+            report.publish(data, Path("unused"))
+        overview, latency, batching, memory = draw.call_args_list
+        self.assertIn("best ORT GPU", overview.args[2])
+        for chart in (overview, latency, batching):
+            self.assertEqual(chart.args[3][-1], ("ONNX Runtime CUDA", "#A72D69"))
+            self.assertIn("error limits", chart.kwargs["note"])
+        self.assertNotIn("ONNX Runtime CUDA", dict(memory.args[3]))
+        self.assertIn("did not record RAM, VRAM or allocation counts", memory.kwargs["note"])
+        for i, (_, batch, cases) in enumerate(overview.args[4]):
+            trials = [t for t in data["models"][i // 3]["ort_cuda"]["trials"] if t["batch"] == batch]
+            ort = cases[-1]
+            self.assertEqual(ort[report.RATE], median(batch * 100 * 1e9 / t["elapsed_ns"] for t in trials))
+            for metric in ("load", "load_first"):
+                self.assertEqual(ort[metric + "_ms"], median(t[metric + "_ns"] for t in trials) / 1e6)
+            for p in (95, 99):
+                tail = median(sorted(t["latency_ns"])[p - 1] for t in trials)
+                self.assertEqual(ort[f"p{p}_ms"], tail / 1e6)
+            best = max(c[report.RATE] for c in cases[3:] if report.RATE in c)
+            self.assertEqual(cases[0]["relative"], cases[0][report.RATE] / best)
+            self.assertEqual(latency.args[4][i][2][-1], ort)
+            if batch > 1:
+                first = overview.args[4][i // 3 * 3][2][-1]
+                self.assertEqual(batching.args[4][i // 3][2][-1][batch], ort[report.RATE] / first[report.RATE])
+        for m in data["models"]:
+            del m["ort_cuda"]
+        self.assertEqual(report.collect(data, include_ort_cuda=True), legacy)
+        self.assertNotIn("ONNX Runtime CUDA", report.document(data, *legacy))
+
     def test_graph_validation_matches_the_pinned_inputs(self):
         data = fixture()
         data["models"][0]["graph_validation"] = {"1": "unverified"}
