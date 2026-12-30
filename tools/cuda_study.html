@@ -335,6 +335,31 @@ function plot(row,k){
  return `<div class="plot ${k===metric?"highlight":""} ${k===SCALE?"wide":""}">
  <h3>${m.title}<small>${m.unit} ${m.high?"↑":"↓"}</small></h3>${pair(row,k)}</div>`;
 }
+function outputSummary(row,s){
+ const v=row[s],o=v.outputs?.find(x=>x.max_score_error!=null);
+ if(!o){
+  const checks=v.outputs?.filter(x=>x.changed_decisions!=null||x.changed_labels!=null)??[];
+  if(!checks.length)return "";
+  const n=checks.reduce((total,x)=>total+(x.changed_decisions??x.changed_labels),0);
+  return `<p class="tiny sp"><b>${full[s]}</b> · ${n} changed decisions · ${v.outside_tolerance} values outside tolerance.</p>`;
+ }
+ const high=o["rows_above_0.001"],bad=o["rows_outside_above_0.001"];
+ const missing=o.missing_above_0_001,extra=o.extra_above_0_001;
+ let result;
+ if(!high)result="Neither side reached 0.001.";
+ else if(missing!=null&&extra!=null){
+  result=missing||extra?`Unmatched records at ≥0.001 · ${missing} reference · ${extra} result.`:
+   `All${o.threshold_crossings?"":" "+high} records at ≥0.001 matched one-to-one.`;
+ }else if(o.unmatched_anchors!=null){
+  result=`${o.unmatched_anchors} of ${high} candidates at ≥0.001 differed in values, class or threshold.`;
+ }else result=`${bad} of ${high} ordered rows at ≥0.001 exceeded tolerance.`;
+ const low=o.outside_rows&&!bad?" (all below 0.001)":"";
+ const other=v.outside_tolerance-o.outside;
+ return `<p class="tiny sp"><b>${full[s]}</b> · ${esc(result)}
+  ${o.outside} values in ${o.outside_rows} rows exceeded tolerance${low}. Max score error ${num(o.max_score_error)}.
+  ${o.threshold_crossings?o.threshold_crossings+" positions crossed 0.001.":""}
+  ${other>0?other+" values outside tolerance in other outputs.":""}</p>`;
+}
 function detail(){
  const panel=$("detail"),r=current;
  if(!r){panel.innerHTML='<h2>Case details</h2><p class="sp">Choose a matching case to see its measurements.</p>';return}
@@ -366,7 +391,8 @@ function detail(){
   <p class="tiny sp">Timing plan · ${r.repeats} trials · ${r.warmup} warm-ups and ${r.runs} calls per trial.${notes}</p>
   <p class="tiny sp">↑ Higher is better &nbsp; ↓ Lower is better &nbsp; · &nbsp; First result includes loading.</p>
   ${sections}
-  <details><summary>Output differences and decisions</summary><p>Each output is compared with the same saved ONNX Runtime CPU answer.</p>
+  ${sides.map(s=>outputSummary(r,s)).join("")}
+  <details><summary>Output differences and decisions</summary><p>Raw checks compare values at the same positions. A changed decision can trigger DIFF even when values are close. Detector matching checks all fields, including coordinates and any mask coefficients. An unmatched record can still describe the same object.</p><p>Each output is compared with the same saved ONNX Runtime CPU answer.</p>
    <pre>${esc(JSON.stringify({"Steelix CUDA":r.steelix.outputs??null,"ONNX Runtime CUDA":r.ort.outputs??null},null,2))}</pre></details>
   <details><summary>Execution and sampling</summary>${extra}${placement}
    <p>ONNX Runtime memory pool requests per warm call · CPU ${num(r.ort.cpu_requests_per_call)} · CUDA ${num(r.ort.cuda_requests_per_call)}. The allocation counters overlap.</p></details>
