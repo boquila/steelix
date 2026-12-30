@@ -1,23 +1,34 @@
 use super::*;
 
-#[test]
-#[ignore = "requires an NVIDIA CUDA device"]
-fn dynamic_growth_and_replay_preserve_context_and_output_storage() -> Result<()> {
-    use cudarc::driver::{CudaContext, result::ctx};
-
-    let mut session = open(Graph {
+fn replay_graph() -> Graph {
+    Graph {
         inputs: vec![value("step", 1, &[])],
         initializers: vec![real("zero", &[], vec![0.]), real("one", &[], vec![1.])],
         nodes: vec![
             node("Range", &["zero", "one", "step"], &["values"]),
             node("NonZero", &["values"], &["ids"]),
+            node("Neg", &["values"], &["negative"]),
         ],
-        outputs: vec![value("values", 1, &[-1]), value("ids", 7, &[1, -1])],
+        outputs: vec![
+            value("values", 1, &[-1]),
+            value("ids", 7, &[1, -1]),
+            value("negative", 1, &[-1]),
+        ],
         ..Default::default()
-    })?;
+    }
+}
+
+#[test]
+#[ignore = "requires an NVIDIA CUDA device"]
+fn dynamic_growth_and_replay_preserve_context_and_output_storage() -> Result<()> {
+    use cudarc::driver::{CudaContext, result::ctx};
+
+    let mut session = open(replay_graph())?;
     std::thread::spawn(move || {
         let owner = CudaContext::new_non_primary(0, 0)?;
         let current = Some(owner.cu_ctx());
+        // Start on ordinary host storage, then grow past the pinning threshold.
+        assert_eq!(session.infer(&[1.])?["negative"].as_slice(), [0.]);
         // The large result outgrows the initial arena and output slab.
         // Smaller and empty outputs must not discard the warm buffers.
         let mut storage = None;
@@ -38,6 +49,16 @@ fn dynamic_growth_and_replay_preserve_context_and_output_storage() -> Result<()>
             assert_eq!(values.len(), len);
             assert_eq!(values[len - 1], (len - 1) as f32 / len as f32);
             assert!(ids.iter().copied().eq(1..len as i64));
+            let neg = y["negative"].as_slice();
+            assert_eq!(y["negative"].shape(), [len]);
+            assert!(neg.iter().copied().eq(values.iter().map(|&v| -v)));
+            assert!(y["values"].data.is_empty() && y["negative"].data.is_empty());
+            // Both FP32 ranges share the slab. The intervening INT64 payload
+            // uses two words per element and each output has an 11-word header.
+            assert_eq!(
+                neg.as_ptr(),
+                values.as_ptr().wrapping_add(len + 22 + 2 * ids.len())
+            );
             let ptrs = (values.as_ptr(), ids.as_ptr(), y["ids"].as_slice().as_ptr());
             assert_eq!(*storage.get_or_insert(ptrs), ptrs);
         }
@@ -47,6 +68,28 @@ fn dynamic_growth_and_replay_preserve_context_and_output_storage() -> Result<()>
     })
     .join()
     .unwrap()
+}
+
+#[test]
+#[ignore = "requires an NVIDIA CUDA device"]
+fn direct_outputs_survive_borrowed_replay() -> Result<()> {
+    use crate::{backend::Backend, cuda::Cuda};
+
+    let graph = Model::decode(model(replay_graph()).as_slice())?;
+    let (_, ports, mut exec) =
+        crate::dynamic::compile(graph, None, &Default::default(), Cuda.dynamic_device()?)?;
+    assert!(exec.lends_outputs());
+    let mut owned: Vec<_> = ports.iter().map(crate::Tensor::buffer).collect();
+    assert!(exec.run(&[1.], &mut owned[..2]).is_err());
+    exec.run(&[0.25], &mut owned)?;
+    let y = exec.run_borrowed(&[0.5], &mut [])?;
+    assert_eq!(y[2].as_slice(), [0., -0.5]);
+    assert_eq!(owned[0].data, [0., 0.25, 0.5, 0.75]);
+    assert_eq!(owned[1].data(), TensorData::Int64(&[1, 2, 3]));
+    assert_eq!(owned[2].data, [0., -0.25, -0.5, -0.75]);
+    exec.run(&[1.], &mut owned)?;
+    assert_eq!(owned[1].shape(), [1, 0]);
+    Ok(())
 }
 
 #[test]

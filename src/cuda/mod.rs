@@ -57,16 +57,17 @@ use crate::{
     Result, Tensor,
     backend::{Backend, Executable, ImportedPlan, Plan},
 };
-pub(crate) use abi::verify_signatures;
+pub(crate) use abi::{launch_verified, verify_signatures};
 use anyhow::{Context, ensure};
 pub(crate) use context::Restore;
 use cudarc::{
     driver::{
-        CudaContext, CudaGraph, CudaModule, CudaSlice, CudaStream, LaunchConfig, PushKernelArg,
+        CudaContext, CudaGraph, CudaModule, CudaSlice, CudaStream, DevicePtr,
         sys::{self, CUgraphInstantiate_flags, CUstreamCaptureMode},
     },
     nvrtc::Ptx,
 };
+pub(crate) use pinned::OutputStorage;
 pub use pinned::PinnedInput;
 #[cfg(test)]
 pub(crate) use residency::verify as verify_graph;
@@ -496,36 +497,32 @@ fn capture(
         {
             branches.advance(stream)?;
         }
-        let function = &functions[op.entry];
-        let descriptor = op.layout.map(|start| layouts.unwrap().slice(start..));
-        // The graph retains device addresses. Only the launch builder
-        // needs the host views, which fit on the stack.
-        let args: smallvec::SmallVec<[_; 11]> =
-            op.buffers.iter().map(|&id| slots.view(id)).collect();
-        let mut kernel = stream.launch_builder(function);
-        for view in &args {
-            kernel.arg(view);
-        }
-        if let Some(view) = &descriptor {
-            kernel.arg(view);
+        // Consuming each view keeps its guard tied to the backing allocation.
+        let mut pointers: smallvec::SmallVec<[_; 11]> = op
+            .buffers
+            .iter()
+            .map(|&id| slots.view(id).view_ptr(stream))
+            .collect();
+        if let Some(start) = op.layout {
+            pointers.push(layouts.unwrap().slice(start..).view_ptr(stream));
         }
         if op.needs_index_flag() {
-            kernel.arg(index_error.unwrap());
+            pointers.push(index_error.unwrap().device_ptr(stream));
         }
-        for word in &op.params {
-            kernel.arg(word);
+        // SAFETY: verify checked the ABI including the optional pointers.
+        // Validated shapes bound accesses. Storage and branch dependencies
+        // protect every live range through the final graph replay.
+        unsafe {
+            launch_verified(
+                stream,
+                &functions[op.entry],
+                op.blocks,
+                op.threads,
+                &pointers,
+                &op.params,
+            )
         }
-        let config = LaunchConfig {
-            grid_dim: (op.blocks, 1, 1),
-            block_dim: (op.threads, 1, 1),
-            shared_mem_bytes: 0,
-        };
-        // SAFETY: the verified ABI takes device pointers, then 32-bit
-        // scalars. Validated shapes bound the grid and accesses. Storage
-        // keeps live ranges disjoint and every captured address valid
-        // for the lifetime of the graph.
-        unsafe { kernel.launch(config) }.with_context(|| op.entry)?;
-        Ok::<_, crate::Error>(())
+        .with_context(|| op.entry)
     });
     // Always leave capture mode, even after a failed launch.
     let graph = stream.end_capture(CUgraphInstantiate_flags(0));

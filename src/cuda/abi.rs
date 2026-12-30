@@ -3,6 +3,7 @@
 use super::schedule::Launch;
 use crate::Result;
 use anyhow::{Context, bail, ensure};
+use cudarc::driver::{CudaFunction, CudaStream, DriverError, SyncOnDrop, result, sys};
 use std::collections::HashMap;
 
 pub(super) fn verify(bundles: &[&str], launches: &[Launch]) -> Result<()> {
@@ -69,6 +70,43 @@ pub(crate) fn verify_signatures(
         );
     }
     Ok(())
+}
+
+/// Submit one kernel with inline space for the largest bundled signature.
+///
+/// # Safety
+/// The caller must verify the pointer and scalar counts against the PTX,
+/// bound all accesses, order conflicting accesses on this private stream,
+/// and retain the module and device storage through the last replay.
+pub(crate) unsafe fn launch_verified<'a>(
+    stream: &CudaStream,
+    function: &CudaFunction,
+    blocks: u32,
+    threads: u32,
+    pointers: &[(sys::CUdeviceptr, SyncOnDrop<'_>)],
+    words: impl IntoIterator<Item = &'a u32>,
+) -> Result<(), DriverError> {
+    let mut args = smallvec::SmallVec::<[*mut std::ffi::c_void; 19]>::new();
+    for (address, _) in pointers {
+        args.push(std::ptr::from_ref(address).cast_mut().cast());
+    }
+    for word in words {
+        args.push(std::ptr::from_ref(word).cast_mut().cast());
+    }
+    stream.context().bind_to_thread()?;
+    // SAFETY: cuLaunchKernel copies these words even during capture. The
+    // address words, their stream guards and all scalars live through the
+    // call. The caller guarantees the device-side invariants above.
+    unsafe {
+        result::launch_kernel(
+            function.cu_function(),
+            (blocks, 1, 1),
+            (threads, 1, 1),
+            0,
+            stream.cu_stream(),
+            &mut args,
+        )
+    }
 }
 
 #[cfg(test)]

@@ -155,14 +155,18 @@ impl SessionBuilder {
                 },
                 // Allocate output storage only after the graph has produced
                 // and validated its actual extents.
-                values: outputs
-                    .iter()
-                    .map(|o| Tensor {
-                        shape: o.shape().to_vec(),
-                        data: Vec::new(),
-                        typed: Default::default(),
-                    })
-                    .collect(),
+                values: if exec.lends_outputs() {
+                    Vec::new()
+                } else {
+                    outputs
+                        .iter()
+                        .map(|o| Tensor {
+                            shape: o.shape().to_vec(),
+                            data: Vec::new(),
+                            typed: Default::default(),
+                        })
+                        .collect()
+                },
                 outputs,
                 exec,
                 metadata,

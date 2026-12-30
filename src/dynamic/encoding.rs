@@ -347,9 +347,25 @@ pub(super) fn status(
     backend: &str,
     commands: &[Command],
     ports: &[Port],
-    mut words: &[u32],
+    words: &[u32],
     outputs: &mut [Tensor],
 ) -> Result<u32> {
+    decode(backend, commands, ports, words, outputs, |out, range| {
+        out.typed = OutputData::Float;
+        out.data
+            .extend_from_slice(bytemuck::cast_slice(&words[range]));
+    })
+}
+
+pub(super) fn decode(
+    backend: &str,
+    commands: &[Command],
+    ports: &[Port],
+    mut words: &[u32],
+    outputs: &mut [Tensor],
+    float: impl Fn(&mut Tensor, std::ops::Range<usize>),
+) -> Result<u32> {
+    let total = words.len();
     ensure!(!words.is_empty(), "missing {backend} status");
     if words[0] >= 1 << 29 {
         return Ok(words[0]);
@@ -393,9 +409,8 @@ pub(super) fn status(
         words = &words[11..];
         out.data.clear();
         if kind == 1 {
-            out.typed = OutputData::Float;
-            out.data
-                .extend_from_slice(bytemuck::cast_slice(&words[..len]));
+            let start = total - words.len();
+            float(out, start..start + len);
             words = &words[len..];
         } else {
             if !matches!(out.typed, OutputData::Int64(_)) {

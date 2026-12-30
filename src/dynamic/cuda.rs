@@ -12,7 +12,7 @@ use crate::{
 use anyhow::{Context, bail, ensure};
 use cudarc::{
     driver::{
-        CudaContext, CudaFunction, CudaSlice, CudaStream, LaunchConfig, PushKernelArg,
+        CudaContext, CudaFunction, CudaSlice, CudaStream, DevicePtr,
         sys::{self, CUgraphInstantiate_flags, CUstreamCaptureMode},
     },
     nvrtc::Ptx,
@@ -20,6 +20,7 @@ use cudarc::{
 use std::{collections::HashMap, sync::Arc};
 
 mod fuse;
+use crate::cuda::OutputStorage;
 
 const PTX: &str = include_str!("../cuda/dynamic.ptx");
 // Bound each allocation and leave headroom for u32 word arithmetic.
@@ -115,23 +116,21 @@ impl Plan {
         if call.0 == "dyn_recur" {
             threads = threads.min(self.recurrent_limit);
         }
-        let mut kernel = stream.launch_builder(&self.functions[call.0]);
-        for buffer in buffers {
-            kernel.arg(buffer);
+        let pointers = buffers.map(|b| b.device_ptr(stream));
+        // SAFETY: Plan verified five addresses and nine words. Device code
+        // checks extents. Runner owns the plan and independent allocations
+        // for every replay and publish retry on the same private stream.
+        unsafe {
+            crate::cuda::launch_verified(
+                stream,
+                &self.functions[call.0],
+                blocks,
+                threads,
+                &pointers,
+                call.1.iter().chain(&lengths),
+            )
         }
-        for word in call.1.iter().chain(&lengths) {
-            kernel.arg(word);
-        }
-        let config = LaunchConfig {
-            grid_dim: (blocks, 1, 1),
-            block_dim: (threads, 1, 1),
-            shared_mem_bytes: 0,
-        };
-        // SAFETY: verified five independent device addresses followed by
-        // four command words and five capacities. The kernels validate the
-        // dynamic extents. All accesses are ordered on our private stream.
-        unsafe { kernel.launch(config) }.with_context(|| call.0)?;
-        Ok(())
+        .with_context(|| call.0)
     }
 
     fn capture(&self, stream: &Arc<CudaStream>, buffers: Buffers<'_>) -> Result<Replay> {
@@ -157,7 +156,8 @@ struct Runner {
     heap: usize,
     input_len: usize,
     ports: Vec<Port>,
-    readback: Vec<u32>,
+    views: Vec<Tensor>,
+    readback: Arc<OutputStorage>,
     restore: Option<Restore>,
 }
 
@@ -308,6 +308,7 @@ pub(super) fn compile(
             stream.alloc_zeros(output_words)?,
         ])
     })?;
+    let readback = Arc::new(OutputStorage::new(ctx, output_words)?);
     let graph = plan.capture(&stream, buffers.each_ref())?;
     Ok(Box::new(Runner {
         name: format!("{} (CUDA)", ctx.name()?),
@@ -317,8 +318,16 @@ pub(super) fn compile(
         stream,
         heap,
         input_len,
+        views: ports
+            .iter()
+            .map(|_| Tensor {
+                shape: Vec::with_capacity(8),
+                data: Vec::new(),
+                typed: Default::default(),
+            })
+            .collect(),
         ports,
-        readback: vec![0; output_words],
+        readback,
         restore: None,
     }))
 }
@@ -371,9 +380,9 @@ impl Runner {
         refs[index] = &next;
         let graph = self.plan.capture(&self.stream, refs)?;
         if index == 4 {
-            self.readback
-                .try_reserve_exact(size - self.readback.len())?;
-            self.readback.resize(size, 0);
+            Arc::get_mut(&mut self.readback)
+                .context("outstanding CUDA output")?
+                .grow(self.stream.context(), size)?;
         }
         // Commit only after every allocation and the new capture succeeded.
         self.graph = graph;
@@ -393,11 +402,34 @@ impl Executable for Runner {
         &self.name
     }
 
+    fn lends_outputs(&self) -> bool {
+        true
+    }
+
+    fn run_borrowed<'a>(&'a mut self, input: &[f32], _: &'a mut [Tensor]) -> Result<&'a [Tensor]> {
+        self.execute(input, None)?;
+        Ok(&self.views)
+    }
+
     fn run(&mut self, input: &[f32], outputs: &mut [Tensor]) -> Result<()> {
+        self.execute(input, Some(outputs))
+    }
+}
+
+impl Runner {
+    fn execute(&mut self, input: &[f32], mut outputs: Option<&mut [Tensor]>) -> Result<()> {
+        use crate::value::OutputData;
         ensure!(
             input.len() == self.input_len,
             "invalid dynamic CUDA input length"
         );
+        // Only views from the previous call share the readback. Drop
+        // their ranges before borrowing the entire buffer for CUDA.
+        for view in &mut self.views {
+            if matches!(view.typed, OutputData::Shared(..)) {
+                view.typed = OutputData::Float;
+            }
+        }
         let mut upload = true;
         let mut publish_only = false;
         loop {
@@ -415,17 +447,25 @@ impl Executable for Runner {
                 } else {
                     self.graph.0.launch()?;
                 }
+                let storage =
+                    Arc::get_mut(&mut self.readback).context("outstanding CUDA output")?;
                 self.stream
-                    .memcpy_dtoh(&self.buffers[4], &mut self.readback)?;
+                    .memcpy_dtoh(&self.buffers[4], storage.words_mut())?;
                 Ok(())
             })?;
-            let status = encoding::status(
-                "CUDA",
-                &self.plan.commands,
-                &self.ports,
-                &self.readback,
-                outputs,
-            )?;
+            let words = bytemuck::cast_slice(self.readback.as_ref().as_ref());
+            let status = if let Some(out) = outputs.as_deref_mut() {
+                encoding::status("CUDA", &self.plan.commands, &self.ports, words, out)?
+            } else {
+                encoding::decode(
+                    "CUDA",
+                    &self.plan.commands,
+                    &self.ports,
+                    words,
+                    &mut self.views,
+                    |out, range| out.typed = OutputData::Shared(self.readback.clone(), range),
+                )?
+            };
             if status == 0 {
                 return Ok(());
             }

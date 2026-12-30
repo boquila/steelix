@@ -50,6 +50,8 @@ CUDA assigns temporary tensors to aligned ranges in a shared GPU buffer after co
 
 For 32-bit float outputs totaling 256 KiB through 64 MiB, CUDA can copy directly into reusable page-locked system RAM. These pages stay at fixed locations during transfers. Other output types may require a conversion.
 
+When output sizes depend on input values, Steelix lets callers read 32-bit floats directly from the transfer buffer. Growing this buffer can trigger a new CUDA graph capture. During growth the old and new buffers together can use up to 64 MiB of page-locked RAM. Steelix uses ordinary RAM if it cannot reserve enough pages. Both fixed and variable-size graphs keep kernel arguments on the stack during capture.
+
 Some models accept one image at a time and return an image or a mask. Steelix CUDA can process up to four of those images together, targeting 128 MiB per intermediate tensor. That target applies to the largest individual buffer. The full session can use more GPU memory. Check `session.execution_batch_size()` for the actual group size.
 
 For split batches, CUDA can write each group's results straight into their final positions. The 64 MiB limit includes both output buffers while Steelix sets up the larger one. If it cannot reserve enough pages, Steelix assembles the results after each group finishes.

@@ -30,6 +30,12 @@ impl Pages {
         unsafe { base.as_ptr().write_bytes(0, len) };
         Ok(Self { allocation, base })
     }
+
+    fn as_mut_slice(&mut self) -> &mut [f32] {
+        // SAFETY: an exclusive borrow covers all the initialized pages.
+        // Neither the input nor the readback has outstanding views.
+        unsafe { std::slice::from_raw_parts_mut(self.base.as_ptr(), self.allocation.len()) }
+    }
 }
 
 impl AsRef<[f32]> for Pages {
@@ -75,16 +81,68 @@ impl PinnedInput {
 
     /// Borrow the entire buffer to prepare the next input.
     pub fn as_mut_slice(&mut self) -> &mut [f32] {
-        // SAFETY: the exclusive borrow prevents outstanding input views.
-        unsafe {
-            std::slice::from_raw_parts_mut(self.pages.base.as_ptr(), self.pages.allocation.len())
-        }
+        self.pages.as_mut_slice()
     }
 }
 
 impl Drop for PinnedInput {
     fn drop(&mut self) {
         self.restore = Restore::bind(self.pages.allocation.context()).unwrap_or_default();
+    }
+}
+
+// Data-dependent outputs include headers and integer words alongside
+// the float ranges loaned to the caller. Pin only sizeable readbacks.
+pub(crate) struct OutputStorage(Backing);
+enum Backing {
+    Host(Vec<u32>),
+    Pinned(Pages),
+}
+
+impl OutputStorage {
+    pub(crate) fn new(ctx: &Arc<CudaContext>, words: usize) -> Result<Self> {
+        let mut storage = Self(Backing::Host(Vec::new()));
+        storage.grow(ctx, words)?;
+        Ok(storage)
+    }
+
+    pub(crate) fn grow(&mut self, ctx: &Arc<CudaContext>, words: usize) -> Result<()> {
+        // Keep the old buffer usable until every fallible step succeeds.
+        // Both page-locked slabs count toward the 64 MiB limit.
+        let occupied = match &self.0 {
+            Backing::Host(_) => 0,
+            Backing::Pinned(pages) => pages.allocation.len(),
+        };
+        if (64 * 1024..=MAX_FLOATS - occupied).contains(&words)
+            && let Ok(pages) = Pages::zeroed(ctx, words)
+        {
+            self.0 = Backing::Pinned(pages);
+        } else if let Backing::Host(data) = &mut self.0 {
+            data.try_reserve_exact(words.saturating_sub(data.len()))?;
+            data.resize(words, 0);
+        } else {
+            let mut data = Vec::new();
+            data.try_reserve_exact(words)?;
+            data.resize(words, 0);
+            self.0 = Backing::Host(data);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn words_mut(&mut self) -> &mut [u32] {
+        match &mut self.0 {
+            Backing::Host(words) => words,
+            Backing::Pinned(pages) => bytemuck::cast_slice_mut(pages.as_mut_slice()),
+        }
+    }
+}
+
+impl AsRef<[f32]> for OutputStorage {
+    fn as_ref(&self) -> &[f32] {
+        match &self.0 {
+            Backing::Host(words) => bytemuck::cast_slice(words),
+            Backing::Pinned(pages) => pages.as_ref(),
+        }
     }
 }
 
