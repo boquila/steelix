@@ -101,7 +101,8 @@ footer p{max-width:95ch}.back{display:none}.tiny{font-size:12px}.list-note{borde
  <p>@CHECKS@</p>
  <p class="coverage">@COVERAGE@</p>
  <p id="host"></p>
- <p class="meta">Both passed means both met the ONNX Runtime CPU output checks. The full timing count includes output differences. ORT used default CUDA settings. Paired timings use the same hardware, models and inputs. Other programs may affect close results. This report excludes the README study.</p>
+ <p class="meta">Both passed means both met the ONNX Runtime CPU output checks. The full timing count includes output differences. ORT used CUDA defaults, which allow lower-precision TF32 math. Runs used the same hardware, models and inputs. This report excludes the README study.</p>
+ <p class="meta">@CONTEXT@</p>
 </header>
 <noscript>This offline report needs JavaScript to display saved results.</noscript>
 <section id="loading" class="box cap" aria-live="polite">Opening saved results…</section>
@@ -291,7 +292,7 @@ function draw(){
   `<button type="button" aria-pressed="${outcome===k}" data-outcome="${k}">${k?'<i class="dot '+k+'"></i>':""}${names[k]||"All"} <b>${n}</b></button>`).join("");
  const m=metrics[metric];
  $("heading").textContent=m.title+" · "+m.unit+" "+(m.high?"↑":"↓");
- $("descr").textContent=(m.high?"Higher":"Lower")+" is better. Both bars count cases on the same scale."+(scaling?" Both sizes must pass the output checks.":"");
+ $("descr").textContent=(m.high?"Higher":"Lower")+" is better. Both bars count cases on the same scale."+(scaling?" The checked bar requires both batch sizes to pass.":"");
  $("guide").textContent="Each pair starts at zero and uses its own scale. Signed differences are Steelix minus ONNX Runtime. "+(metric===RATE?"Thin lines span the lowest and highest trial rates.":
   scaling?"The mark is 1×. Batch 1 provides the baseline and is hidden.":metric.startsWith("p9")?"For trials with 5 or 10 calls this is the slowest call.":"Select a case to explore all metrics.");
  filtered=subset.filter(r=>!outcome||outcomeOf(r)===outcome).sort(order($("sort").value));
@@ -373,8 +374,9 @@ function detail(){
  for(const s of sides){
   const v=r[s];
   if(v.error)notices.push(full[s]+" · "+v.error);
-  if(v.activity?.includes("unmonitored"))notices.push(full[s]+" had incomplete activity readings. Repeated zero GPU readings cannot rule out competing work.");
  }
+ const partial=sides.filter(s=>r[s].activity?.includes("unmonitored"));
+ if(partial.length)notices.push((partial.length===2?"Both runtimes":full[partial[0]])+" had incomplete activity readings. Other programs may affect close results.");
  if(r.ort.cpu_nodes)notices.push("ONNX Runtime CUDA used CPU operations. The profile counts indicate where operations ran. These counts cannot tell us how much time the CPU took.");
  const sections=groups.map(([name,items],i)=>{
   if(i===1&&r.batch===1)return "";

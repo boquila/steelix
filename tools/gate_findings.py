@@ -105,8 +105,16 @@ def export(suite, performance, cuda):
     hub_rows = list((Counter(performance[1]) - Counter(primary + other_rows + cloud_rows)).elements())
     return {
         "format": "Each finding applies to every combination of its cases and metrics. Counts include each combination once. Unavailable routes give context and do not add findings.",
-        "statuses": {"ort": "loss to ONNX Runtime", "loss": "CUDA loss to named backend",
-                     "both zero": "zero allocation tie", "tie": "other tie"},
+        "statuses": {
+            "ort": "loss to ONNX Runtime",
+            "loss": "Steelix CUDA loss to named backend",
+            "both zero": "zero allocation tie",
+            "tie": "other tie",
+            "missing": "no comparable measurement available",
+            "raw differences": "output exceeded the reference limits",
+            "low scores only": "only low-scoring detections differed",
+            "decision changes": "selected labels or tokens differed",
+        },
         "performance_gate": bundle(performance, [
             pack(docs, primary, models),
             pack("hub-results.json", hub_rows, revision=snapshot.get("revision")),

@@ -2,9 +2,13 @@
   "format": "Each finding applies to every combination of its cases and metrics. Counts include each combination once. Unavailable routes give context and do not add findings.",
   "statuses": {
     "ort": "loss to ONNX Runtime",
-    "loss": "CUDA loss to named backend",
+    "loss": "Steelix CUDA loss to named backend",
     "both zero": "zero allocation tie",
-    "tie": "other tie"
+    "tie": "other tie",
+    "missing": "no comparable measurement available",
+    "raw differences": "output exceeded the reference limits",
+    "low scores only": "only low-scoring detections differed",
+    "decision changes": "selected labels or tokens differed"
   },
   "performance_gate": {
     "exit_code": 1,

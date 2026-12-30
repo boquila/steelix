@@ -34,6 +34,8 @@ class PublishedGateFindings(unittest.TestCase):
 
     def test_findings_match_each_study(self):
         data = json.loads((DOCS / "gate-findings.json").read_bytes())
+        for gate_name in ("cuda_gate", "performance_gate"):
+            self.assertLessEqual(data[gate_name]["counts"].keys(), data["statuses"].keys())
         suite = json.loads((DOCS / "performance-comparison.json").read_bytes())
         hub = json.loads((DOCS / "hub-results.json").read_bytes())
         clouds = json.loads(profiles.DATA.read_bytes())
