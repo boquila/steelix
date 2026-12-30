@@ -273,3 +273,80 @@ unsafe fn short<const JOINED: bool>(
         unsafe { *dst.add(out as usize).cast::<F32x4>() = F32x4(acc) };
     }
 }
+
+/// Weight-only matmul. Each warp computes one output, reading quantized
+/// groups from consecutive words of one column without expanding the table.
+///
+/// # Safety
+/// Launch ceil(len/4) blocks of 128 threads. Input holds len/n rows of k
+/// floats aligned to 16 bytes, disjoint dst holds len floats. Columns have
+/// ceil(k/block) groups of 2, 4 or 8-bit values. Each group holds exactly
+/// 2^word_shift words, one scale and (if present) one zero point. Require
+/// positive dimensions, at most 2^28 elements per buffer, and a power-of-two
+/// block length of at least 16. Unused zeros may alias scales.
+#[kernel]
+pub unsafe fn matmul_nbits(
+    x: *const f32,
+    weights: *const u32,
+    scales: *const f32,
+    zeros: *const f32,
+    dst: *mut f32,
+    len: u32,
+    k: u32,
+    n: u32,
+    bits: u32,
+    word_shift: u32,
+    has_zero: u32,
+) {
+    use cuda_device::{float::mul_rn_f32, warp};
+    let i = thread::blockIdx_x() * 4 + thread::threadIdx_x() / 32;
+    if i >= len {
+        return;
+    }
+    let row = i / n * k;
+    let last_word = (k * bits - 1) / 32;
+    let groups = (last_word >> word_shift) + 1;
+    let base = i % n * groups;
+    let mask = (1u32 << bits) - 1;
+    let mut acc = [0.0f32; 4];
+    let mut j = warp::lane_id() * 4;
+    while j < k {
+        // Four consecutive values always fit inside one packed word.
+        let bit = j * bits;
+        let word = bit / 32;
+        let group = (base + (word >> word_shift)) as usize;
+        let packed = unsafe { *weights.add(((base << word_shift) + word) as usize) };
+        let codes = packed >> (bit % 32);
+        let scale = unsafe { *scales.add(group) };
+        let zero = if has_zero != 0 {
+            unsafe { *zeros.add(group) }
+        } else {
+            (1u32 << (bits - 1)) as f32
+        };
+        let a = unsafe { x.add((row + j) as usize) };
+        let aligned = k % 4 == 0;
+        let values = if aligned {
+            unsafe { (*a.cast::<F32x4>()).0 }
+        } else {
+            [0.; 4]
+        };
+        #[unroll]
+        for p in 0..4 {
+            if aligned || j + (p as u32) < k {
+                let v = if aligned {
+                    values[p]
+                } else {
+                    unsafe { *a.add(p) }
+                };
+                let q = (codes >> (p as u32 * bits)) & mask;
+                let weight = mul_rn_f32(q as f32 - zero, scale);
+                acc[p] = fma_rn_f32(v, weight, acc[p]);
+            }
+        }
+        j += 128;
+    }
+    let sum = warp::reduce_sum_f32((acc[0] + acc[1]) + (acc[2] + acc[3]));
+    if warp::lane_id() == 0 {
+        unsafe { *dst.add(i as usize) = sum };
+    }
+}

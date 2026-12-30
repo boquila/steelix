@@ -243,3 +243,88 @@ fn normalized_rotations_match_separate_launches_bitwise() -> Result<()> {
     }
     Ok(())
 }
+
+fn layer(width: usize) -> Plan {
+    let rows = 5; // Only the first warp in the last block has a row.
+    let len = rows * width;
+    let vector = |seed| Slot {
+        size: width,
+        initial: Some(
+            (0..width)
+                .map(|i| ((i * seed) % 47) as f32 / 31. - 0.6)
+                .collect(),
+        ),
+    };
+    let empty = || Slot {
+        size: len,
+        initial: None,
+    };
+    Plan {
+        slots: vec![empty(), vector(11), vector(17), empty()],
+        input: 0,
+        input_shape: vec![rows, width],
+        outputs: vec![3],
+        output_shapes: vec![vec![rows, width]],
+        steps: vec![Step {
+            op: Op::LayerNorm {
+                width,
+                epsilon: 1e-5,
+            },
+            src: vec![0, 1, 2],
+            dst: 3,
+            len,
+        }],
+    }
+}
+
+#[test]
+fn short_layer_norm_respects_width_and_segment_limits() -> Result<()> {
+    for (width, entry) in [
+        (128, "layer_norm_short"),
+        (256, "layer_norm_short"),
+        (352, "layer_norm"),
+        (384, "layer_norm_short"),
+        (512, "layer_norm_unrolled"),
+        (1024, "layer_norm_unrolled"),
+        (1152, "layer_norm"),
+    ] {
+        let ops = lower(layer(width))?;
+        assert_eq!(
+            (ops[0].entry, ops[0].blocks, ops[0].threads),
+            (entry, 2, 128)
+        );
+        super::abi::verify(&[super::KERNELS], &ops)?;
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires an NVIDIA CUDA device"]
+fn short_layer_norm_matches_full_cuda_bitwise() -> Result<()> {
+    for width in [128, 256, 384] {
+        let p = layer(width);
+        let mut short = Cuda.compile(&p)?;
+        let (mut ops, words) = schedule::lower(&p, &[])?;
+        assert_eq!(ops[0].entry, "layer_norm_short");
+        ops[0].entry = "layer_norm_unrolled";
+        let bound = super::load()?;
+        let mut full = super::Program::build(&p, bound.device, ops, words, None)?;
+        let len = p.slots[0].size;
+        let output = || Tensor::from_array(([5, width], vec![f32::NAN; len]));
+        let (mut expected, mut actual) = ([output()?], [output()?]);
+        for seed in [11, 37] {
+            let mut x: Vec<_> = (0..len)
+                .map(|i| ((i * seed + i / 13) % 173) as f32 / 19. - 4.)
+                .collect();
+            x[..width].fill(-0.);
+            x[width..2 * width].fill(3.125);
+            full.run(&x, &mut expected)?;
+            short.run(&x, &mut actual)?;
+            for (a, b) in actual[0].as_slice().iter().zip(expected[0].as_slice()) {
+                assert!(b.is_finite());
+                assert_eq!(a.to_bits(), b.to_bits(), "width {width}");
+            }
+        }
+    }
+    Ok(())
+}

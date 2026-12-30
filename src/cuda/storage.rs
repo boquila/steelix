@@ -214,7 +214,7 @@ fn pack_constants(
     let (mut count, mut words) = (0, 0);
     for &id in ids.iter() {
         let len = data(id).len();
-        if len <= SMALL {
+        if len == plan.slots[id].size && len <= SMALL {
             count += 1;
             words += len.next_multiple_of(ALIGN);
             if words >= LIMIT {
@@ -229,7 +229,10 @@ fn pack_constants(
     ids.retain(|&id| {
         let values = data(id);
         let start = staging.len().next_multiple_of(ALIGN);
-        if values.len() > SMALL || start + values.len() > LIMIT {
+        if values.len() != plan.slots[id].size
+            || values.len() > SMALL
+            || start + values.len() > LIMIT
+        {
             return true;
         }
         staging.resize(start, 0.);
@@ -255,6 +258,7 @@ impl Storage {
         plan: &Plan,
         launches: &[Launch],
         workspace: usize,
+        expand: Option<&cudarc::driver::CudaFunction>,
         staging: &mut Vec<f32>,
     ) -> Result<Self> {
         let mut packing = Packing::new(plan, launches, workspace)?;
@@ -272,8 +276,20 @@ impl Storage {
         }
         for id in packing.constants {
             let data = plan.slots[id].initial.as_deref().unwrap();
-            locations[id] = Some((buffers.len(), 0..data.len()));
-            buffers.push(stream.clone_htod(data)?);
+            let size = plan.slots[id].size;
+            locations[id] = Some((buffers.len(), 0..size));
+            if size == data.len() {
+                buffers.push(stream.clone_htod(data)?);
+            } else {
+                ensure!(
+                    launches
+                        .iter()
+                        .any(|op| super::winograd::owns(op, id, size)),
+                    "unexpected CUDA constant size"
+                );
+                let kernel = expand.context("missing CUDA filter expansion kernel")?;
+                buffers.push(super::winograd::upload(stream, kernel, data, size)?);
+            }
         }
         Ok(Self {
             buffers,

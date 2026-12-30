@@ -143,7 +143,7 @@ fn shared_rows_are_selected_once_before_tiled_projections() -> Result<()> {
         assert_eq!(op.params, [KEEP as u32, C as u32, C as u32, post]);
         assert_eq!(op.blocks, (C / 64) as u32);
     }
-    assert_eq!(ops[3].entry, "layer_norm_unrolled");
+    assert_eq!(ops[3].entry, "layer_norm_short");
     assert_eq!(ops[3].params[0], KEEP as u32);
     Ok(())
 }

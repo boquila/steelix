@@ -1,7 +1,7 @@
 //! Split-half rotation, with an optional fused permutation of 64-wide heads.
 use crate::index;
 use cuda_device::{
-    SharedArray,
+    SharedArray, device,
     float::{add_rn_f32, mul_rn_f32},
     kernel, thread,
     vector::F32x4,
@@ -68,6 +68,61 @@ pub unsafe fn rotary_heads(
     flags: u32,
     scale: f32,
 ) {
+    unsafe {
+        heads_tile::<1>(
+            [x; 2], cos, sin, [out; 2], heads, tokens, prefix, flags, scale,
+        )
+    };
+}
+
+/// Rotate a query and transposed key together using the same coefficients.
+///
+/// # Safety
+/// Same dimensions and launch as rotary_heads. q and k are token-major.
+/// queries is head-major and keys has its last two axes transposed. Both
+/// outputs are disjoint from each other and all inputs. Flags are 0 or 2,
+/// applying the same optional post-rotation scale to both.
+#[kernel]
+pub unsafe fn rotary_pair(
+    q: *const f32,
+    k: *const f32,
+    cos: *const f32,
+    sin: *const f32,
+    queries: *mut f32,
+    keys: *mut f32,
+    heads: u32,
+    tokens: u32,
+    prefix: u32,
+    flags: u32,
+    scale: f32,
+) {
+    unsafe {
+        heads_tile::<2>(
+            [q, k],
+            cos,
+            sin,
+            [queries, keys],
+            heads,
+            tokens,
+            prefix,
+            flags,
+            scale,
+        )
+    };
+}
+
+#[device]
+unsafe fn heads_tile<const COUNT: usize>(
+    input: [*const f32; 2],
+    cos: *const f32,
+    sin: *const f32,
+    output: [*mut f32; 2],
+    heads: u32,
+    tokens: u32,
+    prefix: u32,
+    flags: u32,
+    scale: f32,
+) {
     static mut TILE: SharedArray<f32, 1040> = SharedArray::UNINIT;
     let tid = thread::threadIdx_x();
     let blocks = tokens.div_ceil(16);
@@ -78,8 +133,13 @@ pub unsafe fn rotary_heads(
     // Keep the entire workgroup active until the key transpose barrier.
     let token = (start + row).min(tokens - 1);
     let offset = (((head / heads * tokens + token) * heads + head % heads) * 64 + col) as usize;
-    let mut lo = unsafe { *x.add(offset).cast::<F32x4>() };
-    let mut hi = unsafe { *x.add(offset + 32).cast::<F32x4>() };
+    let mut lo = [F32x4([0.; 4]); COUNT];
+    let mut hi = lo;
+    #[unroll]
+    for v in 0..COUNT {
+        lo[v] = unsafe { *input[v].add(offset).cast::<F32x4>() };
+        hi[v] = unsafe { *input[v].add(offset + 32).cast::<F32x4>() };
+    }
     if token >= prefix {
         let j = ((token - prefix) * 64 + col) as usize;
         let c = unsafe { *cos.add(j).cast::<F32x4>() };
@@ -87,29 +147,35 @@ pub unsafe fn rotary_heads(
         let s = unsafe { *sin.add(j).cast::<F32x4>() };
         let t = unsafe { *sin.add(j + 32).cast::<F32x4>() };
         #[unroll]
-        for i in 0..4 {
-            let a = lo.0[i];
-            let b = hi.0[i];
-            lo.0[i] = rotate(a, -b, c.0[i], s.0[i]);
-            hi.0[i] = rotate(b, a, d.0[i], t.0[i]);
+        for v in 0..COUNT {
+            #[unroll]
+            for i in 0..4 {
+                let a = lo[v].0[i];
+                let b = hi[v].0[i];
+                lo[v].0[i] = rotate(a, -b, c.0[i], s.0[i]);
+                hi[v].0[i] = rotate(b, a, d.0[i], t.0[i]);
+            }
         }
     }
     if flags & 2 != 0 {
         #[unroll]
-        for i in 0..4 {
-            lo.0[i] *= scale;
-            hi.0[i] *= scale;
-        }
-    }
-    if flags & 1 == 0 {
-        if start + row < tokens {
-            let dst = ((head * tokens + token) * 64 + col) as usize;
-            unsafe {
-                *out.add(dst).cast::<F32x4>() = lo;
-                *out.add(dst + 32).cast::<F32x4>() = hi;
+        for v in 0..COUNT {
+            #[unroll]
+            for i in 0..4 {
+                lo[v].0[i] *= scale;
+                hi[v].0[i] *= scale;
             }
         }
-    } else {
+    }
+    if (COUNT == 2 || flags & 1 == 0) && start + row < tokens {
+        let dst = ((head * tokens + token) * 64 + col) as usize;
+        unsafe {
+            *output[0].add(dst).cast::<F32x4>() = lo[0];
+            *output[0].add(dst + 32).cast::<F32x4>() = hi[0];
+        }
+    }
+    if COUNT == 2 || flags & 1 != 0 {
+        let (lo, hi, out) = (lo[COUNT - 1], hi[COUNT - 1], output[COUNT - 1]);
         // Padding shifts successive rows by one shared bank. On the way
         // out, the two halves of a warp start sixteen banks apart.
         let tile = unsafe { SharedArray::as_raw_mut_ptr(&raw mut TILE) };

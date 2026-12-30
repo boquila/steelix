@@ -76,17 +76,24 @@ fn single(op: Op, input: usize, constants: &[usize], len: usize) -> Result<()> {
 }
 
 #[test]
-fn unsupported_operation_is_reported_before_loading_the_driver() {
-    let plan = single_plan(Op::QuantizationRange { len: 3 }, 3, &[], 2);
+fn invalid_operands_are_reported_before_loading_the_driver() {
+    let plan = single_plan(Op::QuantizationRange { len: 4 }, 3, &[], 2);
     let Err(error) = Cuda.compile(&plan) else {
-        panic!("unexpected CUDA support for QuantizationRange");
+        panic!("CUDA accepted a range larger than the input");
     };
     assert!(
-        error
-            .to_string()
-            .contains("CUDA does not support QuantizationRange"),
+        error.to_string().contains("invalid operands for step 0"),
         "{error}"
     );
+}
+
+#[test]
+#[ignore = "requires an NVIDIA CUDA device"]
+fn quantization_range_matches_cpu_across_block_boundaries() -> Result<()> {
+    for len in [3, 1024, 1025, 65_543] {
+        single(Op::QuantizationRange { len }, len, &[], 2)?;
+    }
+    Ok(())
 }
 
 #[test]

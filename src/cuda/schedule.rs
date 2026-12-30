@@ -24,7 +24,7 @@ impl Launch {
     }
 
     pub fn needs_index_flag(&self) -> bool {
-        self.entry == "gather"
+        matches!(self.entry, "gather" | "packed_gather")
     }
 }
 
@@ -200,6 +200,28 @@ fn launch(
         // One winner has ArgMax's ordering, including ties and NaNs.
         Op::TopK { width, k: 1 } => warps("reduce", len, vec![len, width as u32, 1, 4]),
         Op::TopK { width, k } => make("topk", len / k as u32, 256, vec![width as u32, k as u32]),
+        Op::PackedGather {
+            width,
+            inner,
+            format,
+        } => {
+            use crate::backend::TableFormat;
+            let mode = match format {
+                TableFormat::Half { fp16 } => u32::from(fp16),
+                TableFormat::Byte { signed } => 2 + u32::from(signed),
+            };
+            linear("packed_gather", vec![len, width as u32, inner as u32, mode])
+        }
+        Op::HalfProjection { k, n, fp16 } => {
+            let m = len / n as u32;
+            let panels = m * (n as u32).div_ceil(32);
+            make(
+                "half_projection",
+                panels.div_ceil(8),
+                128,
+                vec![m, k as u32, n as u32, u32::from(fp16)],
+            )
+        }
         Op::Gather {
             width,
             inner,
@@ -301,6 +323,42 @@ fn launch(
                 vec![width, hop as u32, frames as u32, signal as u32],
             )
         }
+        Op::QuantizationRange { len: count } => {
+            make("quantization_range", 1, 1024, vec![count as u32])
+        }
+        Op::LinearQuantization {
+            width,
+            inner,
+            signed,
+        } => {
+            let mode = signed.map_or(0, |s| 1 + u32::from(s));
+            linear(
+                "linear_quantization",
+                vec![len, width as u32, inner as u32, mode],
+            )
+        }
+        Op::MatMulInteger {
+            m,
+            k,
+            n,
+            row_zero,
+            column_zero,
+        } => {
+            let flags = u32::from(row_zero) | (u32::from(column_zero) << 1);
+            linear(
+                "matmul_integer",
+                vec![len, m as u32, k as u32, n as u32, flags],
+            )
+        }
+        Op::PackedMatMulInteger { k, n } => {
+            let n = n as u32;
+            let rows = len / n;
+            warps(
+                "packed_matmul_integer",
+                rows * n.div_ceil(32),
+                vec![rows, k as u32, n],
+            )
+        }
         Op::MaxProjection { rows, k, n } => {
             let n = n as u32;
             let batch = len / n;
@@ -354,6 +412,37 @@ fn launch(
                 vec![tokens as u32, queries, 1, scale.to_bits()],
             )
         }
+        Op::CacheAppend(cache) => linear(
+            "cache_append",
+            vec![
+                len,
+                cache.tokens as u32,
+                cache.total as u32,
+                cache.heads as u32,
+                cache.width as u32,
+            ],
+        ),
+        Op::CausalAttention {
+            cache,
+            heads,
+            scale,
+            window,
+            softcap,
+        } => make(
+            "causal_attention",
+            len / cache.width as u32,
+            256,
+            vec![
+                cache.tokens as u32,
+                cache.total as u32,
+                heads as u32,
+                cache.heads as u32,
+                cache.width as u32,
+                window as u32,
+                scale.to_bits(),
+                softcap.to_bits(),
+            ],
+        ),
         Op::MultiHeadAttention {
             tokens,
             heads,
@@ -516,6 +605,7 @@ fn launch(
             let rows = len / width as u32;
             let unroll = width.is_multiple_of(128) && width <= 1024;
             let name = match (matches!(step.op, Op::LayerNorm { .. }), unroll) {
+                (true, true) if width <= 384 => "layer_norm_short",
                 (true, true) => "layer_norm_unrolled",
                 (false, true) => "rms_norm_unrolled",
                 (true, false) => "layer_norm",
@@ -638,22 +728,40 @@ fn launch(
             let rows = pixels / ow;
             let three = [kh, kw] == [3, 3] && sy <= 2 && sx <= 2;
             let five = [kh, kw] == [5, 5] && sy <= 2 && sx <= 2;
-            if (three || five) && c.groups == ic as usize && ic == oc && oc.is_multiple_of(4) {
-                let span = if five && sx == 1 { 4 } else { 2 };
+            let seven = [kh, kw] == [7, 7] && sx == 1 && sy <= 2;
+            if (three || five || seven)
+                && c.groups == ic as usize
+                && ic == oc
+                && oc.is_multiple_of(4)
+            {
+                let span = if (five || seven) && sx == 1 { 4 } else { 2 };
                 let tiles = rows * ow.div_ceil(span) * (oc / 4);
-                make("conv_depthwise", tiles.div_ceil(128), 128, args)
-            } else if three
+                make(
+                    if seven {
+                        "conv_depthwise7"
+                    } else {
+                        "conv_depthwise"
+                    },
+                    tiles.div_ceil(128),
+                    128,
+                    args,
+                )
+            } else if ((three && c.pad == [1, 1]) || ([kh, kw] == [6, 6] && c.pad == [2, 2]))
                 && c.groups == 1
                 && ic == 3
                 && oc.is_multiple_of(4)
                 && c.stride == [2, 2]
-                && c.pad == [1, 1]
                 && ow.is_multiple_of(4)
                 && w == 2 * ow
             {
                 let mut args = args;
                 args[3] = 0; // Three channels are implicit. Use this word for the input layout.
-                make("conv_rgb", (len / 16).div_ceil(128), 128, args)
+                make(
+                    if three { "conv_rgb" } else { "conv_rgb6" },
+                    (len / 16).div_ceil(128),
+                    128,
+                    args,
+                )
             } else if three
                 && c.groups == 1
                 && oc == 8
@@ -735,6 +843,33 @@ fn launch(
             } else {
                 linear("conv", args)
             }
+        }
+        Op::MatMulNBits {
+            k,
+            n,
+            bits,
+            block,
+            zero_points,
+        } => {
+            // Blocks contain a power of two whole words, even for 2-bit weights.
+            let shift = (block / (32 / bits)).ilog2();
+            let mut op = warps(
+                "matmul_nbits",
+                len,
+                vec![
+                    len,
+                    k as u32,
+                    n as u32,
+                    bits as u32,
+                    shift,
+                    u32::from(zero_points),
+                ],
+            );
+            if !zero_points {
+                // Supply a valid read-only pointer for the unused zero points.
+                op.buffers.insert(3, step.src[2]);
+            }
+            op
         }
         Op::MatMul { m, k, n } => {
             let (m, k, n) = (m as u32, k as u32, n as u32);

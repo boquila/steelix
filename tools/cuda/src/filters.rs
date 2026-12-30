@@ -492,3 +492,38 @@ pub unsafe fn conv_spatial_split(
         unsafe { *out.cast::<F32x4>().add(dst as usize) = F32x4(total) };
     }
 }
+
+/// Keep the large filter's extra registers out of the three- and five-tap cases.
+///
+/// # Safety
+/// Same conditions as conv_depthwise with a 7x7 filter, unit horizontal
+/// stride, vertical stride 1 or 2 and four results per thread.
+#[kernel]
+pub unsafe fn conv_depthwise7(
+    x: *const f32,
+    weights: *const f32,
+    bias: *const f32,
+    out: *mut f32,
+    pixels: u32,
+    h: u32,
+    w: u32,
+    ic: u32,
+    oh: u32,
+    ow: u32,
+    oc: u32,
+    kh: u32,
+    kw: u32,
+    sy: u32,
+    sx: u32,
+    py: u32,
+    px: u32,
+    groups: u32,
+    kind: u32,
+) {
+    let _ = (ic, kh, kw, groups);
+    unsafe {
+        depthwise::<7, 4, 10>(
+            x, weights, bias, out, pixels, h, w, oh, ow, oc, sy, sx, py, px, kind,
+        );
+    }
+}

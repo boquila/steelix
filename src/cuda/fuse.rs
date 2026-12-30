@@ -1,3 +1,5 @@
+mod channel;
+
 use super::{
     matrix::{DOT_GROUP, NO_BIAS},
     schedule::{ADD, DIV, ERF_GELU, GELU, Launch, MUL, TANH_GELU},
@@ -27,7 +29,7 @@ pub(super) fn planar_rgb(plan: &mut Plan, ops: &mut Vec<Launch>) {
     };
     let [_, h, w, channels] = c.input;
     if permute.entry == "permute"
-        && conv.entry == "conv_rgb"
+        && matches!(conv.entry, "conv_rgb" | "conv_rgb6")
         && first.src == [plan.input]
         && second.src[0] == first.dst
         && shape.as_slice() == c.input
@@ -74,6 +76,15 @@ pub(super) fn fuse(counts: &[usize], ops: Vec<Launch>) -> Vec<Launch> {
     let mut iter = ops.into_iter();
     while let Some(op) = iter.next() {
         let i = counts.len() - iter.len() - 1;
+        if let Some((fused, chain)) = channel::pattern(&op, iter.as_slice(), &counts[i..]) {
+            for (j, other) in iter.by_ref().take(chain[3] + 1).enumerate() {
+                if !chain.contains(&j) {
+                    result.push(other);
+                }
+            }
+            result.push(fused);
+            continue;
+        }
         // Some graphs normalize two heads before rotating either of them.
         // Each private normalized result is consumed by its own rotation.
         if let [other, first, second, ..] = iter.as_slice()
@@ -122,6 +133,40 @@ fn normalized_rotation(norm: &Launch, rotation: &Launch) -> Option<Launch> {
         threads: norm.threads,
         buffers: vec![x, scale, pos, cos, sin, dst],
         params: vec![rows, heads, positions, epsilon],
+        layout: None,
+    })
+}
+
+// layout::apply has validated each 64-wide head. Match a plain query
+// and transposed key with identical tables, batch count and scale bits.
+fn rotary_pair(q: &Launch, k: &Launch) -> Option<Launch> {
+    let &[heads, tokens, prefix, flags @ (0 | 2), scale] = q.params.as_slice() else {
+        return None;
+    };
+    let &[x, cos, sin, queries] = q.buffers.as_slice() else {
+        return None;
+    };
+    let &[y, c, s, keys] = k.buffers.as_slice() else {
+        return None;
+    };
+    if heads == 0
+        || prefix >= tokens
+        || k.blocks != q.blocks
+        || k.params != [heads, tokens, prefix, flags | 1, scale]
+        || (cos, sin) != (c, s)
+        || queries == keys
+        || [queries, keys]
+            .iter()
+            .any(|id| [x, y, cos, sin].contains(id))
+    {
+        return None;
+    }
+    Some(Launch {
+        entry: "rotary_pair",
+        blocks: q.blocks,
+        threads: 128,
+        buffers: vec![x, y, cos, sin, queries, keys],
+        params: q.params.clone(),
         layout: None,
     })
 }
@@ -189,13 +234,94 @@ fn paired_outputs(op: &Launch, rest: &[Launch], uses: usize) -> Option<(Launch, 
     ))
 }
 
+// layout::joined already verified contiguous 16-channel groups, no
+// broadcasting, a private concatenation and a single pointwise product.
+// Keep short grids eligible for the smaller matrix tiles in matrix::split.
+fn resized_join(resize: &Launch, join: &Launch) -> Option<Launch> {
+    let &[len, ow, c, 2, 2] = resize.params.as_slice() else {
+        return None;
+    };
+    let &[src, tmp] = resize.buffers.as_slice() else {
+        return None;
+    };
+    let &[m, k, n, kind, first, second] = join.params.as_slice() else {
+        return None;
+    };
+    let &[left, right, third, weights, bias, dst] = join.buffers.as_slice() else {
+        return None;
+    };
+    if join.blocks < 128
+        || left != tmp
+        || third != tmp
+        || first.checked_add(second)? != k
+        || first != c
+        || m.checked_mul(first)? != len
+        || ow == 0
+        || !ow.is_multiple_of(2)
+        || !m.is_multiple_of(ow.checked_mul(2)?)
+        || [src, right, weights, bias, dst].contains(&tmp)
+        || [src, right, weights, bias].contains(&dst)
+    {
+        return None;
+    }
+    Some(Launch {
+        entry: "matmul_join_resize",
+        blocks: join.blocks,
+        threads: join.threads,
+        buffers: vec![src, right, weights, bias, dst],
+        params: vec![m, k, n, kind, first, ow],
+        layout: None,
+    })
+}
+
 fn chain(a: &Launch, rest: &[Launch], counts: &[usize]) -> Option<(Launch, usize)> {
     let b = rest.first()?;
+    if a.entry == "rotary_heads" && b.entry == "rotary_heads" {
+        return rotary_pair(a, b).map(|op| (op, 1));
+    }
     if a.entry == "matmul_pipeline" && matches!(b.entry, "copy_vectors" | "transpose_vectors") {
         return paired_outputs(a, rest, counts[0]);
     }
     if counts[0] != 1 {
         return None;
+    }
+    if a.entry == "resize" && b.entry == "matmul_join" {
+        return resized_join(a, b).map(|op| (op, 1));
+    }
+    // Keep short grids available to the four-tile scheduler. The result
+    // of the activation is the right operand, just as in binary_rows.
+    if b.entry == "binary_rows"
+        && a.blocks >= 512
+        && matches!(a.entry, "wino_short" | "wino_fused" | "wino_wide")
+        && let &[tiles, h, w, k, n, _] = a.params.as_slice()
+        && k > 32
+        && let &[len, ADD, left, right] = b.params.as_slice()
+        && len == left
+        && len == right
+        && len.is_multiple_of(h * w * n)
+        && len / (h * w * n) * h.div_ceil(2) * w.div_ceil(2) == tiles
+        && let &[x, weights, bias, tmp] = a.buffers.as_slice()
+        && let &[skip, src, dst] = b.buffers.as_slice()
+        && src == tmp
+        && skip != tmp
+        && ![x, weights, bias, skip, tmp].contains(&dst)
+    {
+        let entry = match a.entry {
+            "wino_short" => "wino_short_add",
+            "wino_fused" => "wino_fused_add",
+            _ => "wino_wide_add",
+        };
+        return Some((
+            Launch {
+                entry,
+                blocks: a.blocks,
+                threads: a.threads,
+                buffers: vec![x, weights, bias, skip, dst],
+                params: a.params.clone(),
+                layout: None,
+            },
+            1,
+        ));
     }
     if a.entry == "channel_scale" && counts[1] == 1 {
         return gated_projection(a, b, rest.get(1)?).map(|op| (op, 2));
@@ -231,6 +357,30 @@ fn chain(a: &Launch, rest: &[Launch], counts: &[usize]) -> Option<(Launch, usize
             1,
         ));
     }
+    // A single column tile can apply a full residual in registers. Leave
+    // widths up to 32 to the half-width scheduler and keep the add order.
+    if a.entry == "matmul_pipeline"
+        && a.blocks >= 128
+        && let &[m, k, n @ 33..=64, 0] = a.params.as_slice()
+        && k <= DOT_GROUP
+        && let &[x, weights, bias, tmp] = a.buffers.as_slice()
+        && b.entry == "binary_rows"
+        && b.params == [m * n, ADD, m * n, m * n]
+        && let &[src, skip, dst] = b.buffers.as_slice()
+        && src == tmp
+        && skip != tmp
+        && ![x, weights, bias, skip].contains(&dst)
+    {
+        let op = Launch {
+            entry: "matmul_post",
+            blocks: a.blocks,
+            threads: a.threads,
+            buffers: vec![x, weights, bias, bias, skip, dst],
+            params: vec![m, k, n, ADD],
+            layout: None,
+        };
+        return Some((op, 1));
+    }
     if a.entry == "matmul_pipeline" && b.entry == "elementwise_chain" {
         return projection(a, b).map(|op| (op, 1));
     }
@@ -238,17 +388,33 @@ fn chain(a: &Launch, rest: &[Launch], counts: &[usize]) -> Option<(Launch, usize
         && b.entry == "binary_rows"
         && counts[1] == 1
     {
-        let (tail, consumed) = elementwise(b, &rest[1..], &counts[1..])?;
+        let (tail, consumed) =
+            elementwise(b, &rest[1..], &counts[1..], a.entry == "matmul_pipeline")?;
         return projection(a, &tail).map(|op| (op, 1 + consumed));
     }
-    elementwise(a, rest, counts)
+    elementwise(a, rest, counts, false)
 }
 
-fn elementwise(a: &Launch, rest: &[Launch], counts: &[usize]) -> Option<(Launch, usize)> {
+// Only projection kernels consume these bits. Standalone elementwise
+// chains keep their existing operand layout and post-operation codes.
+const BIAS_FIRST: u32 = 32;
+const SKIP_FIRST: u32 = 64;
+
+fn elementwise(
+    a: &Launch,
+    rest: &[Launch],
+    counts: &[usize],
+    projected: bool,
+) -> Option<(Launch, usize)> {
     let b = rest.first()?;
+    let mut order = 0;
     let (len, kind, x, y, period, tmp) = match (a.entry, &a.params[..], &a.buffers[..]) {
         ("binary_rows", &[n, k @ (ADD | MUL), left, w], &[x, y, t]) if left == n => {
             (n, k, x, y, w, t)
+        }
+        ("binary_rows", &[n, ADD, w, right], &[y, x, t]) if projected && right == n => {
+            order = BIAS_FIRST;
+            (n, ADD, x, y, w, t)
         }
         ("map_values", &[n, TANH_GELU, ..], &[x, t]) => (n, TANH_GELU, x, x, n, t),
         _ => return None,
@@ -272,12 +438,16 @@ fn elementwise(a: &Launch, rest: &[Launch], counts: &[usize]) -> Option<(Launch,
         && post == MUL
         && c.entry == "binary_rows"
         && c.params == [len, ADD, len, len]
-        && let &[src, skip, out] = c.buffers.as_slice()
-        && src == dst
-        && skip != dst
-        && skip != tmp
+        && let &[left, right, out] = c.buffers.as_slice()
+        && left != right
+        && (left == dst && right != tmp || projected && right == dst && left != tmp)
     {
-        residual = Some(skip);
+        residual = Some(if left == dst {
+            right
+        } else {
+            order |= SKIP_FIRST;
+            left
+        });
         dst = out;
     }
     // A lane can replace its own element, but never an operand broadcast
@@ -291,7 +461,7 @@ fn elementwise(a: &Launch, rest: &[Launch], counts: &[usize]) -> Option<(Launch,
         blocks: a.blocks,
         threads: a.threads,
         buffers: vec![x, y, z, residual.unwrap_or(x), dst],
-        params: vec![len, kind, period, post, width, add],
+        params: vec![len, kind, period, post | order, width, add],
         layout: None,
     };
     Some((op, 1 + add as usize))
@@ -341,12 +511,16 @@ fn projection(product: &Launch, tail: &Launch) -> Option<Launch> {
     if k <= DOT_GROUP {
         return None;
     }
-    let (scale, skip, post) = if tail.params == [len, ADD, n, GELU, len, 0] {
-        (bias, bias, GELU)
-    } else if tail.params == [len, ADD, n, MUL, n, 1] && ![scale, skip].contains(&dst) {
-        (scale, skip, MUL)
-    } else {
+    let &[size, ADD, width, post, period, add] = tail.params.as_slice() else {
         return None;
+    };
+    if size != len || width != n {
+        return None;
+    }
+    let (scale, skip) = match (post & !(BIAS_FIRST | SKIP_FIRST), add) {
+        (GELU | ERF_GELU, 0) if period == len && post & SKIP_FIRST == 0 => (bias, bias),
+        (MUL, 1) if period == n && ![scale, skip].contains(&dst) => (scale, skip),
+        _ => return None,
     };
     Some(Launch {
         entry: "matmul_post",

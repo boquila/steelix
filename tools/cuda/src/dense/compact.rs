@@ -11,8 +11,8 @@ const STAGE: usize = 128 + 256;
 /// Positive dimensions, k divisible by 16 and n divisible by four.
 /// Inputs hold batch*m*k and batch*k*n row-major floats. The disjoint
 /// output holds batch*m*n floats. All arrays have 16-byte alignment
-/// and at most 2^28 floats each. Bias holds n floats. For post=2, scale
-/// holds n floats and skip holds batch*m*n. For post=15, both are ignored.
+/// and at most 2^28 floats each. Bias, scale, skip and post follow
+/// the same contract as matmul_post.
 #[kernel]
 pub unsafe fn matmul_compact_post(
     a: *const f32,

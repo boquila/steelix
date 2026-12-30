@@ -2,7 +2,7 @@
 //! in shared memory, even when the sequence spans several thousand tokens.
 use crate::{exp, index};
 use cuda_device::{
-    SharedArray,
+    SharedArray, device,
     float::fma_rn_f32,
     kernel, thread,
     vector::{F32x4, U32x2, U32x4},
@@ -87,6 +87,31 @@ pub unsafe fn attention(
     width: u32,
     scale: f32,
 ) {
+    unsafe {
+        attend::<false>(
+            q, k, v, bias, out, tokens, heads, kv_heads, width, scale, tokens, tokens, 0.0,
+        )
+    };
+}
+
+// The two modes share the tiled softmax and all synchronization. Cached
+// rows have contiguous keys per head and read a last index instead of bias.
+#[device]
+pub(super) unsafe fn attend<const CACHED: bool>(
+    q: *const f32,
+    k: *const f32,
+    v: *const f32,
+    bias: *const f32,
+    out: *mut f32,
+    tokens: u32,
+    heads: u32,
+    kv_heads: u32,
+    width: u32,
+    scale: f32,
+    total: u32,
+    window: u32,
+    softcap: f32,
+) {
     // Two extra words hold the running average's multiplier and denominator.
     static mut SCORES: SharedArray<f32, 258> = SharedArray::UNINIT;
     let scores = unsafe { SharedArray::as_raw_mut_ptr(&raw mut SCORES) };
@@ -97,9 +122,28 @@ pub unsafe fn attention(
     let token = row / heads % tokens;
     let batch = row / heads / tokens;
     let qbase = row * width;
-    let kvbase = (batch * tokens * kv_heads + head / (heads / kv_heads)) * width;
-    let stride = kv_heads * width;
-    let mask = ((batch * heads + head) * tokens + token) * tokens;
+    let kv = head / (heads / kv_heads);
+    let (kvbase, stride, mask, valid, end) = if CACHED {
+        let valid = crate::cache::valid(unsafe { *bias.add(batch as usize) }, total);
+        let end = valid.saturating_sub(tokens) + token + 1;
+        (
+            (batch * kv_heads + kv) * total * width,
+            width,
+            0,
+            valid,
+            end,
+        )
+    } else {
+        let mask = ((batch * heads + head) * tokens + token) * tokens;
+        (
+            (batch * tokens * kv_heads + kv) * width,
+            kv_heads * width,
+            mask,
+            tokens,
+            tokens,
+        )
+    };
+    let first = end.saturating_sub(window);
 
     // Eight registers per lane keep a 256-wide query live across every key.
     let mut query = [0.0; 8];
@@ -111,11 +155,25 @@ pub unsafe fn attention(
     }
     let mut peak = f32::NEG_INFINITY;
     let mut norm = 0.0;
-    let mut start = 0;
-    while start < tokens {
-        let count = (tokens - start).min(256);
+    let mut start = first;
+    while start < end {
+        let count = (end - start).min(256);
+        let values = if CACHED {
+            valid.saturating_sub(start).min(count)
+        } else {
+            count
+        };
         let mut j = tid / 32;
         while j < count {
+            // Padding contributes zero logits to the denominator, but
+            // neither key nor value may be loaded from a padded position.
+            if j >= values {
+                if lane == 0 {
+                    unsafe { *scores.add(j as usize) = 0.0 };
+                }
+                j += 8;
+                continue;
+            }
             let key = kvbase + (start + j) * stride;
             let mut dot = 0.0;
             if width == 256 {
@@ -135,7 +193,14 @@ pub unsafe fn attention(
             }
             let score = warp::reduce_sum_f32(dot) * scale;
             if lane == 0 {
-                unsafe { *scores.add(j as usize) = score + *bias.add((mask + start + j) as usize) };
+                let value = if !CACHED {
+                    score + unsafe { *bias.add((mask + start + j) as usize) }
+                } else if softcap > 0.0 {
+                    softcap * crate::map::tanh(score / softcap)
+                } else {
+                    score
+                };
+                unsafe { *scores.add(j as usize) = value };
             }
             j += 8;
         }
@@ -190,7 +255,7 @@ pub unsafe fn attention(
         let mut d = tid;
         while d < width {
             let dst = unsafe { out.add((qbase + d) as usize) };
-            let mut value = if start == 0 {
+            let mut value = if start == first {
                 0.0
             } else {
                 (unsafe { *dst }) * carry
@@ -198,7 +263,7 @@ pub unsafe fn attention(
             if !masked {
                 let base = kvbase + start * stride + d;
                 #[unroll(8)]
-                for i in 0..count {
+                for i in 0..values {
                     let p = unsafe { *scores.add(i as usize) };
                     let x = unsafe { *v.add((base + i * stride) as usize) };
                     value = fma_rn_f32(p, x, value);

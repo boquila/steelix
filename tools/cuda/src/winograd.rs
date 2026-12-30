@@ -25,7 +25,7 @@ pub unsafe fn wino_fused(
     n: u32,
     kind: u32,
 ) {
-    unsafe { convolve::<32, 8>(x, weights, bias, out, tiles, h, w, k, n, kind) };
+    unsafe { convolve::<32, 8, false>(x, weights, bias, x, out, tiles, h, w, k, n, kind) };
 }
 
 /// # Safety
@@ -44,7 +44,7 @@ pub unsafe fn wino_short(
     n: u32,
     kind: u32,
 ) {
-    unsafe { convolve::<16, 8>(x, weights, bias, out, tiles, h, w, k, n, kind) };
+    unsafe { convolve::<16, 8, false>(x, weights, bias, x, out, tiles, h, w, k, n, kind) };
 }
 
 /// # Safety
@@ -65,7 +65,7 @@ pub unsafe fn wino_wide(
     n: u32,
     kind: u32,
 ) {
-    unsafe { convolve::<64, 8>(x, weights, bias, out, tiles, h, w, k, n, kind) };
+    unsafe { convolve::<64, 8, false>(x, weights, bias, x, out, tiles, h, w, k, n, kind) };
 }
 
 /// Four tiles give a short grid more independent blocks. Each lane does
@@ -87,7 +87,7 @@ pub unsafe fn wino_small(
     n: u32,
     kind: u32,
 ) {
-    unsafe { convolve::<32, 4>(x, weights, bias, out, tiles, h, w, k, n, kind) };
+    unsafe { convolve::<32, 4, false>(x, weights, bias, x, out, tiles, h, w, k, n, kind) };
 }
 
 /// # Safety
@@ -106,16 +106,50 @@ pub unsafe fn wino_small_short(
     n: u32,
     kind: u32,
 ) {
-    unsafe { convolve::<16, 4>(x, weights, bias, out, tiles, h, w, k, n, kind) };
+    unsafe { convolve::<16, 4, false>(x, weights, bias, x, out, tiles, h, w, k, n, kind) };
 }
+
+// Only the large eight-tile variants are eligible. The ordinary kernels
+// neither load a skip vector nor branch on activation codes.
+macro_rules! residual {
+    ($entry:ident, $n:literal) => {
+        /// # Safety
+        /// Same buffers and launch as the eight-tile kernel with this
+        /// output width. The skip tensor has the output shape and must
+        /// be 16-byte aligned and disjoint from the destination.
+        #[kernel]
+        pub unsafe fn $entry(
+            x: *const f32,
+            weights: *const f32,
+            bias: *const f32,
+            skip: *const f32,
+            out: *mut f32,
+            tiles: u32,
+            h: u32,
+            w: u32,
+            k: u32,
+            n: u32,
+            kind: u32,
+        ) {
+            unsafe {
+                convolve::<$n, 8, true>(x, weights, bias, skip, out, tiles, h, w, k, n, kind)
+            };
+        }
+    };
+}
+
+residual!(wino_short_add, 16);
+residual!(wino_fused_add, 32);
+residual!(wino_wide_add, 64);
 
 // Each block computes TILES tiles across N output channels. One thread
 // handles a four-channel vector in one of the sixteen transform planes.
 #[device]
-unsafe fn convolve<const N: u32, const TILES: usize>(
+unsafe fn convolve<const N: u32, const TILES: usize, const ADD: bool>(
     x: *const f32,
     weights: *const f32,
     bias: *const f32,
+    skip: *const f32,
     out: *mut f32,
     tiles: u32,
     h: u32,
@@ -145,8 +179,16 @@ unsafe fn convolve<const N: u32, const TILES: usize>(
     };
     let tid = thread::threadIdx_x();
     let block = thread::blockIdx_x();
-    let first = block / (n / N) * TILES as u32;
-    let col = block % (n / N) * output_vectors + tid % output_vectors;
+    // On large grids keep a group of filters hot while consecutive
+    // blocks advance through the image, then start the next group.
+    let rows = tiles.div_ceil(TILES as u32);
+    let (down, across) = if TILES == 8 && rows >= 128 && n > N {
+        (block % rows, block / rows)
+    } else {
+        (block / (n / N), block % (n / N))
+    };
+    let first = down * TILES as u32;
+    let col = across * output_vectors + tid % output_vectors;
     let plane = tid / output_vectors;
     let span = w.div_ceil(2);
     let high = h.div_ceil(2);
@@ -315,6 +357,13 @@ unsafe fn convolve<const N: u32, const TILES: usize>(
             for y in 0..2 {
                 if top + (y as u32) < h && left + (x as u32) < w {
                     let dst = base + (y as u32 * w + x as u32) * outputs;
+                    if ADD {
+                        let lhs = unsafe { *skip.cast::<F32x4>().add(dst as usize) };
+                        #[unroll]
+                        for c in 0..4 {
+                            pixels[y][c] = cuda_device::float::add_rn_f32(lhs.0[c], pixels[y][c]);
+                        }
+                    }
                     unsafe { *out.cast::<F32x4>().add(dst as usize) = F32x4(pixels[y]) };
                 }
             }
@@ -326,4 +375,40 @@ unsafe fn convolve<const N: u32, const TILES: usize>(
 #[inline(always)]
 fn inverse(a: f32, b: f32, c: f32, side: u32) -> f32 {
     if side == 0 { a + (b + c) } else { (a - b) - c }
+}
+
+// FP64 preserves the cancellation residue allowed by the host range check.
+#[inline(always)]
+fn filter_row(a: f64, b: f64, c: f64) -> [f64; 4] {
+    [a, ((a + c) + b) * 0.5, ((a + c) - b) * 0.5, c]
+}
+
+/// # Safety
+/// Launch one thread per input/output channel pair. The private allocation
+/// holds 16 planes of pairs floats, with the original nine planes uploaded
+/// in row-major order. Each thread owns one element of every plane.
+#[kernel]
+pub unsafe fn wino_expand(weights: *mut f32, pairs: u32) {
+    let i = crate::index();
+    if i >= pairs {
+        return;
+    }
+    let stride = pairs as usize;
+    let taps = unsafe { weights.add(i as usize) };
+    // Load all nine original coefficients before any in-place store.
+    let mut rows = [[0.0f64; 4]; 3];
+    #[unroll]
+    for r in 0..3 {
+        let p = unsafe { taps.add(3 * r * stride) };
+        rows[r] =
+            unsafe { filter_row(*p as f64, *p.add(stride) as f64, *p.add(2 * stride) as f64) };
+    }
+    #[unroll]
+    for x in 0..4 {
+        let col = filter_row(rows[0][x], rows[1][x], rows[2][x]);
+        #[unroll]
+        for y in 0..4 {
+            unsafe { *taps.add((y * 4 + x) * stride) = (col[y] / 16_384.) as f32 };
+        }
+    }
 }

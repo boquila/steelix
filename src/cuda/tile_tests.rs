@@ -55,6 +55,190 @@ mod convolution {
         }
     }
 
+    fn pointwise(k: usize, n: usize) -> Plan {
+        let mut p = plan(k, n, 1, 1);
+        let Op::Conv(c) = &mut p.steps[0].op else {
+            unreachable!()
+        };
+        c.kernel = [1, 1];
+        c.pad = [0, 0];
+        p.slots[1].size = k * n;
+        p.slots[1].initial.as_mut().unwrap().truncate(k * n);
+        p
+    }
+
+    #[test]
+    fn four_channel_tail_is_specific_to_pointwise_convolutions() -> Result<()> {
+        for (k, n, entry) in [
+            (4, 36, "conv"),
+            (12, 32, "conv_tiled"),
+            (28, 32, "matmul_pointwise"),
+            (268, 68, "matmul_pointwise"),
+            (268, 69, "conv_tiled"),
+            (268, 28, "conv"),
+            (264, 36, "matmul_narrow"),
+            (272, 36, "matmul_pipeline"),
+        ] {
+            let p = pointwise(k, n);
+            let (ops, _) = schedule::lower(&p, &[])?;
+            abi::verify(&[KERNELS], &ops)?;
+            assert_eq!(ops[0].entry, entry);
+            if entry == "matmul_pointwise" {
+                assert_eq!(
+                    (ops[0].blocks, ops[0].threads),
+                    (7 * (n as u32).div_ceil(64), 128)
+                );
+                assert!(matrix::dense(&p.steps[0], 442, k as u32, n as u32, None).is_none());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires an NVIDIA CUDA device"]
+    fn pointwise_tail_matches_conv_tiled_bit_for_bit() -> Result<()> {
+        for (k, n) in [(28, 32), (44, 36), (284, 68), (268, 64)] {
+            let input: Vec<_> = (0..442 * k).map(|i| (i % 79) as f32 / 73. - 0.5).collect();
+            let run = |channels| -> Result<_> {
+                let p = pointwise(k, channels);
+                let shape = p.output_shapes[0].clone();
+                let mut out = [Tensor::from_array((shape, vec![f32::NAN; p.steps[0].len]))?];
+                Cuda.compile(&p)?.run(&input, &mut out)?;
+                let [output] = out;
+                Ok(output)
+            };
+            // The extra column forces conv_tiled without changing any
+            // input, filter or bias for the original channels.
+            let actual = run(n)?;
+            let reference = run(n + 1)?;
+            for (a, b) in actual
+                .as_slice()
+                .chunks_exact(n)
+                .zip(reference.as_slice().chunks_exact(n + 1))
+            {
+                for (x, y) in a.iter().zip(b) {
+                    assert!(y.is_finite());
+                    assert_eq!(x.to_bits(), y.to_bits());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires an NVIDIA CUDA device"]
+    fn pointwise_panel_masks_next_pixel_and_preserves_bias_order() -> Result<()> {
+        const K: usize = 28;
+        const N: usize = 32;
+        let mut p = pointwise(K, N);
+        let Op::Conv(c) = &mut p.steps[0].op else {
+            unreachable!()
+        };
+        c.activation = Activation::Identity;
+        assert_eq!(schedule::lower(&p, &[])?.0[0].entry, "matmul_pointwise");
+        let w = p.slots[1].initial.as_mut().unwrap();
+        w.fill(-0.);
+        w[0] = 33_554_432.;
+        w[(K - 1) * N] = -33_554_432.;
+        w[(K - 1) * N + 2] = 7.;
+        let bias = p.slots[2].initial.as_mut().unwrap();
+        bias.fill(-0.);
+        bias[0] = 1.;
+        let mut input = vec![1.; p.slots[0].size];
+        for row in input.as_chunks_mut::<K>().0.iter_mut().skip(1).step_by(2) {
+            row[..4].fill(f32::INFINITY);
+        }
+        let shape = p.output_shapes[0].clone();
+        let mut out = [Tensor::from_array((shape, vec![f32::NAN; p.steps[0].len]))?];
+        Cuda.compile(&p)?.run(&input, &mut out)?;
+        for v in out[0].as_slice().as_chunks::<N>().0.iter().step_by(2) {
+            assert_eq!(v[0].to_bits(), 0); // Bias added before the cancelling pair.
+            assert_eq!(v[1].to_bits(), 0); // Padded terms add +0 to -0.
+            assert_eq!(v[2], 7.); // Last real channel.
+        }
+        Ok(())
+    }
+
+    // Exercise both the two-pixel halo and a tail shorter than four pixels.
+    fn large_filter(side: usize, h: usize, w: usize, n: usize) -> Plan {
+        let (k, stride, pad, groups) = if side == 6 {
+            (3, 2, 2, 1)
+        } else {
+            (n, 1, 3, n)
+        };
+        let input = [2, h, w, k];
+        let output = [2, h / stride, w / stride, n];
+        let mut p = plan(k, n, 1, 1);
+        p.input_shape = input.to_vec();
+        p.output_shapes[0] = output.to_vec();
+        p.slots[0].size = input.iter().product();
+        let size = side * side * (k / groups) * n;
+        p.slots[1] = Slot {
+            size,
+            initial: Some(
+                (0..size)
+                    .map(|i| ((i * 3 % 67) as f32 - 33.) / 128.)
+                    .collect(),
+            ),
+        };
+        p.slots[3].size = output.iter().product();
+        p.steps[0].len = p.slots[3].size;
+        p.steps[0].op = Op::Conv(Conv {
+            input,
+            output,
+            kernel: [side; 2],
+            stride: [stride; 2],
+            pad: [pad; 2],
+            groups,
+            activation: Activation::Silu,
+        });
+        p
+    }
+
+    #[test]
+    fn large_filters_require_complete_vectors() -> Result<()> {
+        for (side, w, n, entry) in [
+            (6, 24, 12, "conv_rgb6"),
+            (6, 23, 12, "conv"),
+            (6, 24, 9, "conv"),
+            (7, 17, 12, "conv_depthwise7"),
+            (7, 17, 13, "conv"),
+        ] {
+            let p = large_filter(side, 11, w, n);
+            let launches = schedule::lower(&p, &[])?.0;
+            assert_eq!(launches[0].entry, entry);
+            abi::verify(&[KERNELS], &launches)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires an NVIDIA CUDA device"]
+    fn large_filters_match_cpu_at_both_padded_borders() -> Result<()> {
+        use crate::cpu::Cpu;
+        for (side, h, w, n) in [(6, 11, 24, 12), (6, 2, 8, 4), (7, 13, 17, 12), (7, 2, 3, 8)] {
+            let plan = large_filter(side, h, w, n);
+            let mut cpu = Cpu { threads: 1 }.compile(&plan)?;
+            let mut gpu = Cuda.compile(&plan)?;
+            for shift in [0, 5] {
+                let input: Vec<_> = (0..plan.slots[0].size)
+                    .map(|i| ((i * 7 + shift) % 39) as f32 / 64.)
+                    .collect();
+                let output = || {
+                    Tensor::from_array((plan.output_shapes[0].clone(), vec![0.; plan.steps[0].len]))
+                };
+                let mut expected = [output()?];
+                let mut actual = [output()?];
+                cpu.run(&input, &mut expected)?;
+                gpu.run(&input, &mut actual)?;
+                for (&a, &b) in actual[0].as_slice().iter().zip(expected[0].as_slice()) {
+                    assert!((a - b).abs() < 2e-5, "{side}x{side} {a} differs from {b}");
+                }
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn narrow_pipeline_covers_partial_tiles_and_preserves_other_dispatches() -> Result<()> {
         for (k, n, entry) in [
@@ -355,6 +539,292 @@ mod attention {
                     "row {i}, channel {c}"
                 );
             }
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn packed_projection_launch_uses_word_strides_and_optional_zero_points() -> crate::Result<()> {
+    use super::{KERNELS, abi, schedule};
+    use crate::backend::{Plan, Slot};
+    let (k, n) = (37usize, 5usize);
+    for (bits, block, shift, zero_points) in [(2, 16, 0, true), (4, 32, 2, false), (8, 64, 4, true)]
+    {
+        let groups = n * k.div_ceil(block);
+        let sizes = [3 * k, groups * block * bits / 32, groups, groups, 3 * n];
+        let p = Plan {
+            slots: sizes
+                .into_iter()
+                .enumerate()
+                .map(|(i, size)| Slot {
+                    size,
+                    initial: (1..=3).contains(&i).then(|| vec![0.; size]),
+                })
+                .collect(),
+            input: 0,
+            input_shape: vec![3, k],
+            outputs: vec![4],
+            output_shapes: vec![vec![3, n]],
+            steps: vec![Step {
+                op: Op::MatMulNBits {
+                    k,
+                    n,
+                    bits,
+                    block,
+                    zero_points,
+                },
+                src: if zero_points {
+                    vec![0, 1, 2, 3]
+                } else {
+                    vec![0, 1, 2]
+                },
+                dst: 4,
+                len: 3 * n,
+            }],
+        };
+        let (_, lookups) = p.direct_io()?;
+        let (ops, _) = schedule::lower(&p, &lookups)?;
+        abi::verify(&[KERNELS], &ops)?;
+        let op = &ops[0];
+        assert_eq!(op.entry, "matmul_nbits");
+        assert_eq!((op.blocks, op.threads), (4, 128));
+        assert_eq!(op.buffers, [0, 1, 2, if zero_points { 3 } else { 2 }, 4]);
+        assert_eq!(
+            op.params,
+            [15, 37, 5, bits as u32, shift, u32::from(zero_points)]
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn shared_table_launches_check_dynamic_indices_and_cover_partial_panels() -> crate::Result<()> {
+    use super::{KERNELS, abi, dynamic_indices, schedule};
+    use crate::backend::{Plan, Slot, TableFormat};
+
+    let (m, k, n) = (3, 5, 69usize);
+    let plan = Plan {
+        slots: [m, n.div_ceil(32) * k * 16, m * k, m * n]
+            .into_iter()
+            .enumerate()
+            .map(|(i, size)| Slot {
+                size,
+                initial: (i == 1).then(|| vec![0.; size]),
+            })
+            .collect(),
+        input: 0,
+        input_shape: vec![m],
+        outputs: vec![3],
+        output_shapes: vec![vec![m, n]],
+        steps: vec![
+            Step {
+                op: Op::PackedGather {
+                    width: n,
+                    inner: k,
+                    format: TableFormat::Half { fp16: true },
+                },
+                src: vec![1, 0],
+                dst: 2,
+                len: m * k,
+            },
+            Step {
+                op: Op::HalfProjection { k, n, fp16: true },
+                src: vec![2, 1],
+                dst: 3,
+                len: m * n,
+            },
+        ],
+    };
+    let (_, checks) = plan.direct_io()?;
+    let (ops, _) = schedule::lower(&plan, &checks)?;
+    abi::verify(&[KERNELS], &ops)?;
+    assert!(dynamic_indices(&plan, &ops));
+    assert_eq!(ops[0].params, [15, 69, 5, 1]);
+    assert_eq!(ops[1].params, [3, 5, 69, 1]);
+    assert_eq!((ops[1].blocks, ops[1].threads), (2, 128));
+    Ok(())
+}
+
+mod integer_products {
+    use super::*;
+    use crate::{
+        Result, Tensor,
+        backend::{Backend, Plan, Slot},
+        cpu::Cpu,
+        cuda::{Cuda, KERNELS, abi, schedule},
+    };
+
+    // Two batches with different right operands and independent zero points.
+    // The packed projection shares one matrix and has a partial warp on both axes.
+    const K: usize = 132;
+    const N: usize = 35;
+    fn plan() -> Plan {
+        let empty = |size| Slot {
+            size,
+            initial: None,
+        };
+        let constant = |v: Vec<f32>| Slot {
+            size: v.len(),
+            initial: Some(v),
+        };
+        let weights = (0..2 * K * N).map(|i| (i * 53 % 251) as i32 - 125);
+        let mut packed = vec![0u32; (K / 4 + 1) * N];
+        for (i, w) in weights.clone().take(K * N).enumerate() {
+            let (r, c) = (i / N, i % N);
+            packed[r / 4 * N + c] |= (w as u8 as u32) << (8 * (r % 4));
+            let total = &mut packed[K / 4 * N + c];
+            *total = total.wrapping_add(w as u32);
+        }
+        let step = |op, src, dst| Step {
+            op,
+            src,
+            dst,
+            len: 6 * N,
+        };
+        Plan {
+            slots: vec![
+                empty(6 * K),
+                constant(weights.map(|v| v as f32).collect()),
+                constant(vec![7., 19., 239.]),
+                constant((0..N).map(|c| (c % 5) as f32 - 2.).collect()),
+                constant(packed.into_iter().map(f32::from_bits).collect()),
+                constant(vec![203.]),
+                empty(6 * N),
+                empty(6 * N),
+            ],
+            input: 0,
+            input_shape: vec![2, 3, K],
+            outputs: vec![6, 7],
+            output_shapes: vec![vec![2, 3, N]; 2],
+            steps: vec![
+                step(
+                    Op::MatMulInteger {
+                        m: 3,
+                        k: K,
+                        n: N,
+                        row_zero: true,
+                        column_zero: true,
+                    },
+                    vec![0, 1, 2, 3],
+                    6,
+                ),
+                step(Op::PackedMatMulInteger { k: K, n: N }, vec![0, 4, 5], 7),
+            ],
+        }
+    }
+
+    #[test]
+    fn integer_dispatch_preserves_row_and_column_extents() -> Result<()> {
+        let p = plan();
+        let (_, lookups) = p.direct_io()?;
+        let (ops, _) = schedule::lower(&p, &lookups)?;
+        abi::verify(&[KERNELS], &ops)?;
+        assert_eq!(ops[0].entry, "matmul_integer");
+        assert_eq!(ops[0].params, [210, 3, 132, 35, 3]);
+        assert_eq!(ops[1].entry, "packed_matmul_integer");
+        assert_eq!(ops[1].params, [6, 132, 35]);
+        assert_eq!((ops[1].blocks, ops[1].threads), (3, 128));
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires an NVIDIA CUDA device"]
+    fn integer_products_match_cpu_across_byte_and_warp_boundaries() -> Result<()> {
+        let p = plan();
+        let mut cpu = Cpu { threads: 1 }.compile(&p)?;
+        let mut cuda = Cuda.compile(&p)?;
+        let empty = || Tensor::from_array(([2, 3, N], vec![f32::NAN; 6 * N]));
+        let mut expected = [empty()?, empty()?];
+        let mut actual = [empty()?, empty()?];
+        for seed in [3, 107] {
+            let x: Vec<_> = (0..6 * K).map(|i| ((i * seed) % 256) as f32).collect();
+            cpu.run(&x, &mut expected)?;
+            cuda.run(&x, &mut actual)?;
+            for (a, b) in actual.iter().zip(&expected) {
+                assert_eq!(a.as_slice(), b.as_slice());
+            }
+        }
+        Ok(())
+    }
+}
+
+mod packed_indices {
+    use super::{Op, Step};
+    use crate::{
+        Result, Tensor,
+        backend::{Backend, Plan, Slot, TableFormat},
+        cuda::{Cuda, KERNELS, abi, dynamic_indices, schedule},
+    };
+
+    fn plan() -> Plan {
+        Plan {
+            slots: vec![
+                Slot {
+                    size: 2,
+                    initial: None,
+                },
+                Slot {
+                    size: 3,
+                    initial: Some((1..=3).map(|b| f32::from_le_bytes([b; 4])).collect()),
+                },
+                Slot {
+                    size: 8,
+                    initial: None,
+                },
+            ],
+            input: 0,
+            input_shape: vec![2],
+            outputs: vec![2],
+            output_shapes: vec![vec![2, 4]],
+            steps: vec![Step {
+                op: Op::PackedGather {
+                    width: 3,
+                    inner: 4,
+                    format: TableFormat::Byte { signed: false },
+                },
+                src: vec![1, 0],
+                dst: 2,
+                len: 8,
+            }],
+        }
+    }
+
+    #[test]
+    fn direct_packed_indices_and_table_bounds_are_checked() -> Result<()> {
+        let mut p = plan();
+        let checked = |p: &Plan| -> Result<bool> {
+            let (_, checks) = p.direct_io()?;
+            let (ops, _) = schedule::lower(p, &checks)?;
+            abi::verify(&[KERNELS], &ops)?;
+            Ok(dynamic_indices(p, &ops))
+        };
+        assert!(checked(&p)?);
+        p.input = 1;
+        p.input_shape = vec![3];
+        p.slots[1].initial = None;
+        p.slots[0].initial = Some(vec![-3., 2.]);
+        assert!(!checked(&p)?);
+        for bad in [0.5, f32::NAN, f32::INFINITY, -4., 3.] {
+            p.slots[0].initial = Some(vec![0., bad]);
+            assert!(p.direct_io().is_err());
+        }
+        p.slots[0].initial = Some(vec![0., 1.]);
+        p.input_shape = vec![2];
+        assert!(p.direct_io().is_err());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires an NVIDIA CUDA device"]
+    fn direct_packed_indices_recover_after_invalid_floats() -> Result<()> {
+        let mut exec = Cuda.compile(&plan())?;
+        let mut out = [Tensor::from_array(([2, 4], vec![0.; 8]))?];
+        for bad in [0.5, f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -4., 3.] {
+            let error = exec.run(&[0., bad], &mut out).unwrap_err();
+            assert!(format!("{error:#}").contains("CUDA gather"), "{error:#}");
+            exec.run(&[-1., -3.], &mut out)?;
+            assert_eq!(out[0].as_slice(), [3., 3., 3., 3., 1., 1., 1., 1.]);
         }
         Ok(())
     }

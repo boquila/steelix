@@ -302,14 +302,19 @@ fn borrowed_inputs_and_packed_inputs_share_a_cuda_graph() -> Result<()> {
     let mut exec = Cuda.compile_imported(ImportedPlan(p))?;
     assert!(exec.borrows_feeds());
     let mut row = vec![0.; n];
-    assert!(
-        exec.run_feeds(&packed, &[(usize::MAX, &row)], &mut [])
-            .is_err()
-    );
+    let mut other = vec![0.; n];
+    for ranges in [
+        [(5, &row[..]), (usize::MAX, &other[..])],
+        [(5, &row[..]), (n + 4, &other[..])],
+        [(n + 11, &other[..]), (5, &row[..])],
+    ] {
+        assert!(exec.run_feeds(&packed, &ranges, &mut []).is_err());
+    }
     for seed in [11., -7.] {
         row.fill(seed);
-        let out = exec.run_feeds(&packed, &[(5, &row), (n + 11, &row)], &mut [])?;
-        for (tensor, expected) in out.iter().zip([seed, -seed, seed]) {
+        other.fill(seed + 2.);
+        let out = exec.run_feeds(&packed, &[(5, &row), (n + 11, &other)], &mut [])?;
+        for (tensor, expected) in out.iter().zip([seed + 2., -seed, seed + 2.]) {
             assert!(tensor.as_slice().iter().all(|&x| x == expected));
         }
         let out = exec.run_borrowed(&packed, &mut [])?;
@@ -318,4 +323,18 @@ fn borrowed_inputs_and_packed_inputs_share_a_cuda_graph() -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[test]
+fn small_winograd_filter_never_shares_its_expansion_space() {
+    let pairs = 8 * 16;
+    let mut p = plan(&[1, 3, 16 * pairs, 5], &[1, 2, 3]);
+    p.slots[1].initial = Some(vec![1.; 3]);
+    p.slots[2].initial = Some(vec![2.; 9 * pairs]);
+    p.slots[3].initial = Some(vec![3.; 5]);
+    let mut ids = vec![1, 2, 3];
+    let mut locations = vec![None; 4];
+    super::pack_constants(&p, &mut ids, &mut locations, &mut Vec::new());
+    assert_eq!(ids, [2]);
+    assert!(locations[2].is_none());
 }

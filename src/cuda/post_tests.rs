@@ -171,10 +171,11 @@ fn wide_post_requires_full_columns_and_occupied_waves() -> Result<()> {
 
     // With 16 processors the first two waves need 14 and 28 wide tiles.
     for (tiles, k, n, post, wide) in [
-        (13, 272, 128u32, MUL, false),
-        (14, 272, 128, MUL, true),
-        (14, 256, 128, MUL, false),
-        (14, 272, 124, MUL, false),
+        (13, 272, 128u32, GELU, false),
+        (14, 272, 128, MUL, false),
+        (14, 272, 128, GELU, true),
+        (14, 256, 128, GELU, false),
+        (14, 272, 124, GELU, false),
         (27, 528, 128, GELU, false),
         (28, 528, 128, GELU, true),
     ] {
@@ -232,6 +233,48 @@ fn projection_requires_connected_steps_and_disjoint_writes() -> Result<()> {
     Ok(())
 }
 
+fn reversed_projection(m: usize, k: usize, n: usize, residual: bool) -> Plan {
+    let mut p = projection(m, k, n, residual);
+    let reverse = |step: &mut Step| {
+        let Op::Binary { a, b, .. } = &mut step.op else {
+            unreachable!()
+        };
+        std::mem::swap(a, b);
+        step.src.swap(0, 1);
+    };
+    reverse(&mut p.steps[1]);
+    if residual {
+        reverse(&mut p.steps[3]);
+    } else {
+        p.steps[2].op = Op::Map(Map::ErfGelu);
+    }
+    p
+}
+
+#[test]
+fn reversed_projections_require_private_steps_and_disjoint_writes() -> Result<()> {
+    for (residual, post) in [(false, 32 | 17), (true, 32 | 64 | 2)] {
+        let p = reversed_projection(M, 320, N, residual);
+        let (_, counts) = fuse::consumers(&p);
+        let lower = || schedule::lower(&p, &[]).map(|v| v.0);
+        let ops = fuse::fuse(&counts, lower()?);
+        assert_eq!(ops.len(), 1);
+        assert_eq!(ops[0].entry, "matmul_post");
+        assert_eq!(ops[0].params[3], post);
+        for i in 0..counts.len() - 1 {
+            let mut retained = counts.clone();
+            retained[i] += 1;
+            assert_eq!(fuse::fuse(&retained, lower()?)[0].entry, "matmul_pipeline");
+        }
+        for &alias in &ops[0].buffers[..5] {
+            let mut ops = lower()?;
+            *ops.last_mut().unwrap().buffers.last_mut().unwrap() = alias;
+            assert_eq!(fuse::fuse(&counts, ops)[0].entry, "matmul_pipeline");
+        }
+    }
+    Ok(())
+}
+
 fn outputs(p: &Plan) -> Result<Vec<Tensor>> {
     p.output_shapes
         .iter()
@@ -254,8 +297,12 @@ fn projection_matches_unfused_cuda_for_partial_tiles_and_groups() -> Result<()> 
         (sm * 64, 528, 256),
     ] {
         let x: Vec<_> = (0..m * k).map(|i| (i % 37) as f32 / 31. - 0.5).collect();
-        for residual in [false, true] {
-            let p = projection(m, k, n, residual);
+        for p in [
+            projection(m, k, n, false),
+            projection(m, k, n, true),
+            reversed_projection(m, k, n, false),
+            reversed_projection(m, k, n, true),
+        ] {
             let (mut expected, mut actual) = (outputs(&p)?, outputs(&p)?);
             Cuda.compile(&p)?.run(&x, &mut expected)?;
             Cuda.compile_imported(ImportedPlan(p))?

@@ -12,6 +12,8 @@ pub mod attention;
 #[cfg(not(feature = "tensor"))]
 pub mod audio;
 #[cfg(not(feature = "tensor"))]
+pub mod cache;
+#[cfg(not(feature = "tensor"))]
 pub mod conv;
 #[cfg(not(feature = "tensor"))]
 pub mod convolution;
@@ -26,6 +28,8 @@ pub mod map;
 #[cfg(not(feature = "tensor"))]
 pub mod matmul;
 #[cfg(not(feature = "tensor"))]
+pub mod quantized;
+#[cfg(not(feature = "tensor"))]
 pub mod reduce;
 #[cfg(not(feature = "tensor"))]
 pub mod rgb;
@@ -35,6 +39,8 @@ pub mod rotary;
 pub mod sequence;
 #[cfg(not(feature = "tensor"))]
 pub mod spatial;
+#[cfg(not(feature = "tensor"))]
+pub mod tables;
 #[cfg(not(feature = "tensor"))]
 pub mod topk;
 #[cfg(not(feature = "tensor"))]

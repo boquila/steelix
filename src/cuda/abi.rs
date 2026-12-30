@@ -37,6 +37,12 @@ pub(super) fn verify(bundles: &[&str], launches: &[Launch]) -> Result<()> {
             );
         }
     }
+    if launches.iter().any(super::winograd::selected) {
+        ensure!(
+            signatures.get("wino_expand") == Some(&(1, 1)),
+            "missing or invalid CUDA filter expansion signature"
+        );
+    }
     for op in launches {
         let name = op.entry;
         let pointers = op.buffers.len()

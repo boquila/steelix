@@ -182,6 +182,13 @@ fn cache_appends_at_each_sequence_length() {
     cache(Cpu::default());
 }
 
+#[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
+#[test]
+#[ignore = "requires an NVIDIA CUDA device"]
+fn cuda_cache_appends_at_each_sequence_length() {
+    cache(crate::cuda::Cuda);
+}
+
 #[cfg(feature = "wgpu")]
 #[test]
 #[ignore = "requires a WGPU adapter"]
@@ -350,4 +357,58 @@ fn rejects_empty_rotation_tables_at_load_time() {
                 .is_err()
         );
     }
+}
+
+#[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
+#[test]
+#[ignore = "requires an NVIDIA CUDA device"]
+fn cuda_attention_prefill_without_past_uses_the_last_channel() -> crate::Result<()> {
+    let mut op = extension(
+        "GroupQueryAttention",
+        &["q", "k", "v", "", "", "lens", "total"],
+        "out",
+    );
+    op.attrs = vec![int("num_heads", 4), int("kv_num_heads", 2)];
+    let m = encode(
+        &[
+            ("q", 1, &[1, 2, 1024]),
+            ("k", 1, &[1, 2, 512]),
+            ("v", 1, &[1, 2, 512]),
+            ("lens", 6, &[1]),
+            ("total", 6, &[]),
+        ],
+        vec![op],
+        vec![],
+    );
+    let mut session = Session::builder()
+        .with_backend(crate::cuda::Cuda)
+        .commit_from_memory(&m.encode_to_vec())?;
+    // At width 256 only the last lane contributes, scaled by 1/16.
+    let mut q = [0.; 2048];
+    for (head, row) in q.as_chunks_mut::<256>().0.iter_mut().enumerate() {
+        row[255] = if head.is_multiple_of(2) { 16. } else { -16. };
+    }
+    let mut k = [0.; 1024];
+    k[767] = 1.;
+    k[1023] = -1.;
+    let v: Vec<_> = (0..1024).map(|i| (1 + i / 256) as f32).collect();
+    let out = session.run(inputs![
+        TensorRef::from_slice([1, 2, 1024], &q)?,
+        TensorRef::from_slice([1, 2, 512], &k)?,
+        TensorRef::from_slice([1, 2, 512], &v)?,
+        TensorRef::from_i32_slice([1], &[1])?,
+        TensorRef::from_i32_slice([], &[2])?,
+    ])?;
+    assert_eq!(out[0].shape(), [1, 2, 1024]);
+    for (i, row) in out[0].as_slice().as_chunks::<256>().0.iter().enumerate() {
+        let first = (1 + i % 4 / 2) as f32;
+        let score: f32 = if matches!(i % 4, 0 | 3) { 1. } else { -1. };
+        let expected = if i < 4 {
+            first
+        } else {
+            first + 2. / (1. + (-score).exp())
+        };
+        assert!(row.iter().all(|x| (x - expected).abs() < 1e-5), "row {i}");
+    }
+    Ok(())
 }

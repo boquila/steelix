@@ -67,10 +67,14 @@ const INPUT: [usize; 4] = [3, 13, 53, 48];
 const OUTPUT: [usize; 4] = [3, 13, 53, 244];
 
 fn projection() -> Plan {
-    let k = INPUT[3];
-    let [_, h, w, n] = OUTPUT;
-    let len = OUTPUT.iter().product();
-    let mut p = scale(&INPUT, &[k, 0, 0, 1]);
+    projection_for(INPUT, OUTPUT)
+}
+
+fn projection_for(input: [usize; 4], output: [usize; 4]) -> Plan {
+    let k = input[3];
+    let [_, h, w, n] = output;
+    let len = output.iter().product();
+    let mut p = scale(&input, &[k, 0, 0, 1]);
     p.slots.extend([
         constant(k * n),
         constant(n),
@@ -80,8 +84,8 @@ fn projection() -> Plan {
     ]);
     p.steps.push(Step {
         op: Op::Conv(Conv {
-            input: INPUT,
-            output: OUTPUT,
+            input,
+            output,
             kernel: [1, 1],
             stride: [1, 1],
             pad: [0, 0],
@@ -96,7 +100,7 @@ fn projection() -> Plan {
     p.steps.push(Step {
         op: Op::Binary {
             kind: Binary::Add,
-            shape: OUTPUT.to_vec(),
+            shape: output.to_vec(),
             a: strides.clone(),
             b: strides,
         },
@@ -105,7 +109,7 @@ fn projection() -> Plan {
         len,
     });
     p.outputs = vec![7];
-    p.output_shapes = vec![OUTPUT.to_vec()];
+    p.output_shapes = vec![output.to_vec()];
     p
 }
 
@@ -158,5 +162,77 @@ fn gated_tiles_match_three_separate_operations() -> Result<()> {
     Cuda.compile_imported(ImportedPlan(p))?
         .run(&x, &mut actual)?;
     assert_eq!(actual[0].as_slice(), expected[0].as_slice());
+    Ok(())
+}
+
+// Both axes end on a partial tile. Feed the pointwise layer directly.
+fn residual_projection() -> Plan {
+    let mut p = projection_for([2, 31, 133, 96], [2, 31, 133, 44]);
+    p.steps.remove(0);
+    p.steps[0].src[0] = p.input;
+    p
+}
+
+#[test]
+fn residual_requires_a_private_projection_and_an_ordered_full_add() -> Result<()> {
+    let p = residual_projection();
+    let (_, counts) = fuse::consumers(&p);
+    let lower = || schedule::lower(&p, &[]).map(|v| v.0);
+    let ops = fuse::fuse(&counts, lower()?);
+    assert_eq!(ops.len(), 1);
+    assert_eq!(ops[0].entry, "matmul_post");
+    assert_eq!(ops[0].params, [8246, 96, 44, schedule::ADD]);
+    assert_eq!(ops[0].buffers, [0, 3, 4, 4, 6, 7]);
+    assert_eq!(fuse::fuse(&[2, 1], lower()?).len(), 2);
+    for alias in [0, 3, 4, 6] {
+        let mut v = lower()?;
+        v[1].buffers[2] = alias;
+        assert_eq!(fuse::fuse(&counts, v).len(), 2);
+    }
+    let mut reversed = lower()?;
+    reversed[1].buffers.swap(0, 1);
+    assert_eq!(fuse::fuse(&counts, reversed).len(), 2);
+    let mut broadcast = lower()?;
+    broadcast[1].params[3] = 44;
+    assert_eq!(fuse::fuse(&counts, broadcast).len(), 2);
+    let mut activated = lower()?;
+    activated[0].params[3] = 1;
+    assert_eq!(fuse::fuse(&counts, activated).len(), 2);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires an NVIDIA CUDA device"]
+fn residual_matches_separate_cuda_add_bitwise() -> Result<()> {
+    let mut p = residual_projection();
+    // A zero first column and negative zero addends exercise the sign bit.
+    for slot in [3, 4, 6] {
+        for row in p.slots[slot]
+            .initial
+            .as_mut()
+            .unwrap()
+            .as_chunks_mut::<44>()
+            .0
+        {
+            row[0] = -0.;
+        }
+    }
+    let x: Vec<_> = (0..p.slots[0].size)
+        .map(|i| (i % 37) as f32 / 27. - 0.7)
+        .collect();
+    let shape = &p.output_shapes[0];
+    let output = || Tensor::from_array((shape.clone(), vec![f32::NAN; shape.iter().product()]));
+    let (mut expected, mut actual) = ([output()?], [output()?]);
+    Cuda.compile(&p)?.run(&x, &mut expected)?;
+    Cuda.compile_imported(ImportedPlan(p))?
+        .run(&x, &mut actual)?;
+    for (i, (&a, &b)) in actual[0]
+        .as_slice()
+        .iter()
+        .zip(expected[0].as_slice())
+        .enumerate()
+    {
+        assert_eq!(a.to_bits(), b.to_bits(), "output {i}");
+    }
     Ok(())
 }

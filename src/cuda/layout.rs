@@ -8,6 +8,7 @@ pub(super) enum Layout {
     Joined([u32; 2]),
     Selected,
     Interleaved(usize),
+    Split(attention::Split),
 }
 
 pub(super) fn fuse(plan: &mut Plan) -> Vec<(usize, Layout)> {
@@ -65,6 +66,21 @@ pub(super) fn fuse(plan: &mut Plan) -> Vec<(usize, Layout)> {
         }
         if select && matches!(plan.steps[i].op, Op::MatMul { m: 1..=15, .. }) {
             layouts[i] = Some(Layout::Selected);
+        } else if let Some(split) = attention::split(plan, i, &uses)
+            && !skip[i - 9..=i + 1].contains(&true)
+            && layouts[i - 9..=i + 1].iter().all(Option::is_none)
+        {
+            // Keep the first copy as the preparation launch. Its source
+            // list keeps both multipliers live through storage planning.
+            let start = i - 9;
+            plan.steps[start].src.extend([split.q_scale, split.k_scale]);
+            plan.steps[start].dst = plan.steps[i].src[0];
+            plan.steps[i].dst = plan.steps[i + 1].dst;
+            skip[start + 1..i].fill(true);
+            skip[i + 1] = true;
+            layouts[start] = Some(Layout::Split(split));
+            // Folding batch into heads gives token-major V and output.
+            layouts[i] = Some(Layout::Interleaved(split.groups));
         } else if let Some((value, heads)) = attention::interleaved(plan, i, &uses, &producer)
             && !skip[value]
             && !skip[i + 1]
@@ -198,6 +214,21 @@ fn joined(
 pub(super) fn apply(plan: &Plan, ops: &mut [Launch], layouts: Vec<(usize, Layout)>) {
     for (i, layout) in layouts {
         let layout = match layout {
+            Layout::Split(split) => {
+                let mut buffers = plan.steps[i].src.clone();
+                buffers.extend_from_slice(&plan.steps[i + 1].src);
+                let groups = split.groups as u32;
+                let tokens = split.tokens as u32;
+                ops[i] = Launch {
+                    entry: "split_heads64",
+                    threads: 256,
+                    blocks: groups * tokens.div_ceil(32),
+                    buffers,
+                    params: vec![tokens, groups, split.heads as u32],
+                    layout: None,
+                };
+                continue;
+            }
             Layout::Interleaved(heads) => {
                 debug_assert_eq!(ops[i].entry, "attention64");
                 ops[i].params[2] = heads as u32;
@@ -301,6 +332,112 @@ mod tests {
         Ok(())
     }
 
+    // Negate the query input so a swapped output or a repeated query is visible.
+    // Separate but identical tables force the ordinary two-launch reference.
+    fn paired_heads(tokens: usize, prefix: usize, scale: bool, shared: bool) -> (Plan, Vec<f32>) {
+        let (mut q, x) = rotary::head_plan(tokens, prefix * 64, false);
+        let (mut k, _) = rotary::head_plan(tokens, prefix * 64, true);
+        if !scale {
+            for p in [&mut q, &mut k] {
+                p.outputs[0] = p.steps.pop().unwrap().src[0];
+            }
+        }
+        q.steps[0].op = Op::Map(crate::backend::Map::Neg);
+        let base = q.slots.len();
+        let source = k.steps[0].dst;
+        let tables = &q.steps[2].src[1..];
+        for step in &mut k.steps[1..] {
+            for id in &mut step.src {
+                if *id == source {
+                    *id = q.input;
+                } else if !shared || !tables.contains(id) {
+                    *id += base;
+                }
+            }
+            step.dst += base;
+        }
+        q.slots.extend(k.slots);
+        q.steps.extend(k.steps.into_iter().skip(1));
+        q.outputs.push(k.outputs[0] + base);
+        q.output_shapes.extend(k.output_shapes);
+        (q, x)
+    }
+
+    #[test]
+    fn paired_heads_require_matching_tables_layout_and_scale() -> Result<()> {
+        use crate::cuda::{KERNELS, abi, fuse as kernels};
+        for (tokens, prefix, scale) in [(7, 6, false), (17, 0, true), (33, 5, true)] {
+            let (mut p, _) = paired_heads(tokens, prefix, scale, true);
+            let layouts = fuse(&mut p);
+            let (_, counts) = kernels::consumers(&p);
+            let lower = || -> Result<_> {
+                let (mut ops, _) = schedule::lower(&p, &[])?;
+                apply(&p, &mut ops, layouts.clone());
+                Ok(ops)
+            };
+            let ops = kernels::fuse(&counts, lower()?);
+            abi::verify(&[KERNELS], &ops)?;
+            assert_eq!(ops.len(), 2);
+            let pair = &ops[1];
+            assert_eq!(pair.entry, "rotary_pair");
+            assert_eq!(pair.threads, 128);
+            assert_eq!(pair.blocks as usize, 6 * tokens.div_ceil(16));
+            assert_eq!(&pair.buffers[..4], &[1, 0, 2, 3]);
+            assert_eq!(&pair.buffers[4..], p.outputs.as_slice());
+            assert_eq!(pair.params[2], prefix as u32);
+            assert_eq!(pair.params[3], 2 * u32::from(scale));
+            let edits: &[fn(&mut Launch, &mut Launch)] = &[
+                |_, k| k.blocks *= 2,
+                |_, k| k.params[2] += 1,
+                |_, k| k.params[3] ^= 1,
+                |_, k| k.params[4] ^= 1,
+                |_, k| k.buffers.swap(1, 2),
+                |q, k| k.buffers[0] = q.buffers[3],
+                |q, k| k.buffers[3] = q.buffers[0],
+                |q, k| k.buffers[3] = q.buffers[3],
+            ];
+            for edit in edits {
+                let mut ops = lower()?;
+                let [_, q, k] = ops.as_mut_slice() else {
+                    unreachable!()
+                };
+                edit(q, k);
+                assert_eq!(kernels::fuse(&counts, ops).len(), 3);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires an NVIDIA CUDA device"]
+    fn paired_heads_match_separate_rotations_bitwise() -> Result<()> {
+        for (tokens, prefix, scale) in [(7, 6, false), (17, 0, true), (33, 5, true)] {
+            let (p, mut x) = paired_heads(tokens, prefix, scale, true);
+            let (r, _) = paired_heads(tokens, prefix, scale, false);
+            let empty = || {
+                p.output_shapes
+                    .iter()
+                    .map(|s| Tensor::from_array((s.clone(), vec![f32::NAN; x.len()])))
+                    .collect::<Result<Vec<_>>>()
+            };
+            let (mut a, mut b) = (empty()?, empty()?);
+            let mut fused = Cuda.compile_imported(ImportedPlan(p))?;
+            let mut reference = Cuda.compile_imported(ImportedPlan(r))?;
+            for _ in 0..2 {
+                fused.run(&x, &mut a)?;
+                reference.run(&x, &mut b)?;
+                for (u, v) in a.iter().zip(&b) {
+                    for (&left, &right) in u.as_slice().iter().zip(v.as_slice()) {
+                        assert!(right.is_finite());
+                        assert_eq!(left.to_bits(), right.to_bits());
+                    }
+                }
+                x.rotate_left(13);
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn folds_only_permutations_with_single_use_results() -> Result<()> {
         for (mut plan, _) in rotary::head_cases() {
@@ -339,6 +476,69 @@ mod tests {
             gpu.run(&x, &mut result)?;
             for (&a, &b) in reference[0].as_slice().iter().zip(result[0].as_slice()) {
                 assert!((a - b).abs() <= 2e-6 * (1. + a.abs()), "CPU {a}, CUDA {b}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn split_heads_preserve_scales_and_token_order() -> Result<()> {
+        for (batch, heads, t) in [(1, 2, 128), (2, 3, 137), (3, 2, 320)] {
+            let mut p = attention::split_plan(batch, heads, t);
+            let mut visible = p.clone();
+            visible.outputs.push(p.steps[7].dst);
+            visible.output_shapes.push(vec![batch, heads, t, 64]);
+            assert!(fuse(&mut visible).is_empty());
+            let layouts = fuse(&mut p);
+            let p = storage::prepare(ImportedPlan(p))?;
+            let (mut ops, _) = schedule::lower(&p, &[])?;
+            apply(&p, &mut ops, layouts);
+            let [prep, att] = ops.as_slice() else {
+                panic!("expected two launches")
+            };
+            let groups = (batch * heads) as u32;
+            assert_eq!(prep.entry, "split_heads64");
+            assert_eq!(prep.params, [t as u32, groups, heads as u32]);
+            assert_eq!(prep.blocks, groups * (t as u32).div_ceil(32));
+            assert_eq!(&prep.buffers[3..], &att.buffers[..3]);
+            assert_eq!(prep.buffers[0], p.input);
+            assert_eq!(att.entry, "attention64");
+            assert_eq!(att.params[2], groups);
+            assert_eq!(att.buffers[3], p.outputs[0]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires an NVIDIA CUDA device"]
+    fn split_heads_match_explicit_cuda_scaling() -> Result<()> {
+        for (batch, heads, t) in [(1, 2, 128), (2, 3, 137), (4, 3, 257), (3, 2, 320)] {
+            let p = attention::split_plan(batch, heads, t);
+            let mut visible = p.clone();
+            visible.outputs.push(p.steps[9].dst);
+            visible.output_shapes.push(vec![batch, heads, t, 64]);
+            let mut expected = visible
+                .output_shapes
+                .iter()
+                .map(|s| Tensor::from_array((s.clone(), vec![f32::NAN; s.iter().product()])))
+                .collect::<Result<Vec<_>>>()?;
+            let n = batch * heads * t * 64;
+            let mut actual = [Tensor::from_array((
+                p.output_shapes[0].clone(),
+                vec![f32::NAN; n],
+            ))?];
+            let mut explicit = Cuda.compile_imported(ImportedPlan(visible))?;
+            let mut fused = Cuda.compile_imported(ImportedPlan(p))?;
+            for seed in [29, 37] {
+                let input: Vec<_> = (0..3 * n)
+                    .map(|i| ((i * seed + i / 7) % 137) as f32 * 0.003 - 0.18)
+                    .collect();
+                explicit.run(&input, &mut expected)?;
+                fused.run(&input, &mut actual)?;
+                for (&a, &b) in actual[0].as_slice().iter().zip(expected[0].as_slice()) {
+                    assert!(a.is_finite());
+                    assert_eq!(a.to_bits(), b.to_bits());
+                }
             }
         }
         Ok(())

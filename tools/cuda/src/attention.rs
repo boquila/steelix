@@ -1,7 +1,15 @@
 //! Each block shares a key tile. Scores and probabilities stay on the GPU
 //! in block-local storage, which is reused for the final partial products.
+mod channel;
+
 use crate::exp;
-use cuda_device::{SharedArray, device, float::fma_rn_f32, kernel, thread, vector::F32x4, warp};
+use cuda_device::{
+    SharedArray, device,
+    float::fma_rn_f32,
+    kernel, thread,
+    vector::{F32x2, F32x4},
+    warp,
+};
 
 /// # Safety
 /// Launch batch * heads * ceil(queries / 8) blocks of 256 threads.
@@ -76,7 +84,6 @@ unsafe fn compute<const ROWS: usize>(
     let first = thread::blockIdx_x() % tiles * ROWS as u32;
     let channel = head % heads;
     let sample = head - channel;
-    let vbase = (sample * tokens + channel) * 64 + col;
     let stride = heads * 64;
 
     // Transpose groups of four queries into a vector per channel.
@@ -150,55 +157,72 @@ unsafe fn compute<const ROWS: usize>(
     }
     thread::sync_threads();
 
-    // Four groups split the keys. Each lane reuses one channel of V across
-    // the tile, reading four adjacent probabilities in one load.
+    // A warp owns two adjacent channels per lane and half the queries.
+    // Each probability now contributes to both values in a pair. Keep
+    // the same four groups of keys and the original FP32 summation order.
+    let start = (tid as usize / 32 % 2) * (ROWS / 2);
+    let vbase = (sample * tokens + channel) * 64 + 2 * lane;
     let mut total = [0.0; ROWS];
     let mut key = group * 4;
     while key + 4 <= tokens {
-        let mut values = [0.0; 4];
+        let mut values = [F32x2([0.0; 2]); 4];
         #[unroll]
         for j in 0..4 {
-            let offset = vbase + (key + j as u32) * stride;
-            values[j] = unsafe { *v.add(offset as usize) };
+            let at = vbase + (key + j as u32) * stride;
+            values[j] = unsafe { *v.add(at as usize).cast::<F32x2>() };
         }
         #[unroll]
-        for r in 0..ROWS {
-            let weight = unsafe { *tile.add(r * 80 + key as usize / 4) };
+        for r in 0..ROWS / 2 {
+            let p = unsafe { *tile.add((r + start) * 80 + key as usize / 4) };
             #[unroll]
             for j in 0..4 {
-                total[r] = fma_rn_f32(weight.0[j], values[j], total[r]);
+                #[unroll]
+                for d in 0..2 {
+                    let acc = &mut total[r * 2 + d];
+                    *acc = fma_rn_f32(p.0[j], values[j].0[d], *acc);
+                }
             }
         }
         key += 16;
     }
     while key < tokens {
-        let x = unsafe { *v.add((vbase + key * stride) as usize) };
+        let at = vbase + key * stride;
+        let x = unsafe { *v.add(at as usize).cast::<F32x2>() };
         #[unroll]
-        for r in 0..ROWS {
-            let p = unsafe { *scores.add(r * 320 + key as usize) };
-            total[r] = fma_rn_f32(p, x, total[r]);
+        for r in 0..ROWS / 2 {
+            let p = unsafe { *scores.add((r + start) * 320 + key as usize) };
+            #[unroll]
+            for d in 0..2 {
+                let acc = &mut total[r * 2 + d];
+                *acc = fma_rn_f32(p, x.0[d], *acc);
+            }
         }
         key += 1;
     }
     thread::sync_threads();
 
-    // Every probability has been consumed. Reuse its space for four
-    // partial products per output, then write complete rows.
+    // All probabilities have been consumed. Reuse that space to sum
+    // four partial products per output and write full four-channel vectors.
     #[unroll]
-    for r in 0..ROWS {
-        unsafe { *scores.add(r * 256 + tid as usize) = total[r] };
+    for r in 0..ROWS / 2 {
+        let at = (r + start) * 128 + (group * 32 + lane) as usize;
+        let pair = F32x2([total[r * 2], total[r * 2 + 1]]);
+        unsafe { *scores.cast::<F32x2>().add(at) = pair };
     }
     thread::sync_threads();
-    for h in 0..ROWS as u32 / 4 {
-        let row = group + h * 4;
-        if first + row < queries {
-            let mut y = 0.0;
+    let row = tid / 16;
+    let col = tid % 16;
+    if row < ROWS as u32 && first + row < queries {
+        let mut answer = F32x4([0.; 4]);
+        #[unroll]
+        for g in 0..4u32 {
+            let x = unsafe { *tile.add((row * 64 + g * 16 + col) as usize) };
             #[unroll]
-            for g in 0..4u32 {
-                y += unsafe { *scores.add((row * 256 + g * 64 + col) as usize) };
+            for j in 0..4 {
+                answer.0[j] += x.0[j];
             }
-            let out = (sample * queries + channel) * 64 + (first + row) * stride + col;
-            unsafe { *dst.add(out as usize) = y };
         }
+        let out = (sample * queries + channel) * 64 + (first + row) * stride + col * 4;
+        unsafe { *dst.add(out as usize).cast::<F32x4>() = answer };
     }
 }

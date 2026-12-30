@@ -178,17 +178,7 @@ pub unsafe fn map_values(
         5 => float::lg2_approx_f32(v) * LN_2,
         6 => float::sqrt_rn_f32(v),
         7 => 1.0 / v,
-        8 => {
-            // Avoid cancellation near zero and retain the sign of -0.
-            if v.abs() < 0.125 {
-                let z = v * v;
-                v * (1.0 + z * (-1.0 / 3.0 + z * (2.0 / 15.0 - z * (17.0 / 315.0))))
-            } else {
-                let e = exp(-2.0 * v.abs());
-                let t = (1.0 - e) / (1.0 + e);
-                if v < 0.0 { -t } else { t }
-            }
-        }
+        8 => tanh(v),
         9 => {
             if v >= 0.0 && v < a && v == trunc(v) {
                 v
@@ -217,6 +207,19 @@ pub unsafe fn map_values(
     };
     unsafe {
         *out.add(i as usize) = value;
+    }
+}
+
+#[inline(always)]
+pub(super) fn tanh(v: f32) -> f32 {
+    // Avoid cancellation near zero and retain the sign of -0.
+    if v.abs() < 0.125 {
+        let z = v * v;
+        v * (1.0 + z * (-1.0 / 3.0 + z * (2.0 / 15.0 - z * (17.0 / 315.0))))
+    } else {
+        let e = exp(-2.0 * v.abs());
+        let t = (1.0 - e) / (1.0 + e);
+        if v < 0.0 { -t } else { t }
     }
 }
 

@@ -6,6 +6,8 @@
 
 mod abi;
 mod branches;
+#[cfg(test)]
+mod cache_tests;
 mod context;
 #[cfg(test)]
 mod context_tests;
@@ -272,6 +274,11 @@ impl Program {
             .context("could not load Steelix tensor kernels")?;
         // Resolve each distinct kernel before stream capture. The program
         // keeps the modules alive and needs no per-launch function clones.
+        let expand = launches
+            .iter()
+            .any(winograd::selected)
+            .then(|| module.load_function("wino_expand"))
+            .transpose()?;
         let mut functions = HashMap::new();
         for op in &launches {
             if let std::collections::hash_map::Entry::Vacant(slot) = functions.entry(op.entry) {
@@ -287,8 +294,15 @@ impl Program {
         // partial failure or unwinding. Replay uses only the device copy.
         let mut staging = Vec::new();
         let (slots, layouts, index_error) = synchronized(&stream, || {
-            let slots = Storage::upload(&stream, plan, &launches, workspace, &mut staging)
-                .context("could not allocate CUDA plan storage")?;
+            let slots = Storage::upload(
+                &stream,
+                plan,
+                &launches,
+                workspace,
+                expand.as_ref(),
+                &mut staging,
+            )
+            .context("could not allocate CUDA plan storage")?;
             let layouts = (!words.is_empty())
                 .then(|| stream.clone_htod(&words))
                 .transpose()?;

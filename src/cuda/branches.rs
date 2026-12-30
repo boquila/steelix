@@ -16,8 +16,8 @@ const MAX_KERNELS: usize = 2048;
 // error flag are separate arguments after these buffers.
 fn output_count(entry: &str) -> usize {
     match entry {
-        "matmul_pair" => 2,
-        "matmul_three" | "matmul_compact_three" | "matmul_panels_group" => 3,
+        "matmul_pair" | "rotary_pair" => 2,
+        "matmul_three" | "matmul_compact_three" | "matmul_panels_group" | "split_heads64" => 3,
         _ => 1,
     }
 }
@@ -218,6 +218,19 @@ mod tests {
     }
 
     #[test]
+    fn both_rotary_outputs_are_writers() {
+        let ranges: Vec<_> = (0..8).map(|i| Some(i..i + 1)).collect();
+        let ops = [
+            kernel("rotary_pair", &[0, 1, 2, 3, 4, 5]),
+            kernel("activation", &[4, 6]),
+            kernel("activation", &[5, 7]),
+        ];
+        let parents = dependencies(&ops, &ranges);
+        assert_eq!(&parents[1][..], &[0]);
+        assert_eq!(&parents[2][..], &[0]);
+    }
+
+    #[test]
     fn multiple_destinations_and_shared_error_flag_keep_their_order() {
         let mut ranges: Vec<_> = (0..8).map(|i| Some(i..i + 1)).collect();
         ranges.push(None);
@@ -295,7 +308,7 @@ mod tests {
         let stream = bound.device.ctx.new_stream()?;
         let mut staging = Vec::new();
         let mut slots = synchronized(&stream, || {
-            Storage::upload(&stream, &plan, &ops, 0, &mut staging)
+            Storage::upload(&stream, &plan, &ops, 0, None, &mut staging)
         })?;
         let ranges = slots.activation_ranges();
         assert_eq!(ranges[3], ranges[0]);

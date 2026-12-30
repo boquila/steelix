@@ -251,10 +251,12 @@ fn square_tile(op: &mut Launch, processors: u32) {
 
 // Two adjacent column tiles can share their input rows. A short last
 // wave costs more than the saved loads, so require at least 7/8 occupancy
-// across the waves of 128-column blocks.
+// across the waves of 128-column blocks. Restrict this to GELU, where
+// the wider reduction shares input loads without another residual read.
 fn wide_post(op: &mut Launch, processors: u32) {
     let blocks = op.blocks / 2;
-    if op.params[1] > DOT_GROUP
+    if op.params[3] == super::schedule::GELU
+        && op.params[1] > DOT_GROUP
         && op.params[2].is_multiple_of(128)
         && 8 * blocks >= 7 * blocks.next_multiple_of(processors)
     {
@@ -436,6 +438,16 @@ pub(super) fn dense(step: &Step, m: u32, k: u32, n: u32, kind: Option<u32>) -> O
             "matmul_narrow"
         };
         (entry, batch * tiles_64(m, n))
+    } else if kind.is_some()
+        && batch == 1
+        && m >= 16
+        && n >= 32
+        && n.is_multiple_of(4)
+        && k >= 28
+        && k % 16 == 12
+    {
+        // Preserve the bias-first reduction of the general convolution.
+        ("matmul_pointwise", tiles_64(m, n))
     } else if kind.is_none() && (m < 16 || n < 16 || k < 8) {
         ("matmul_small", batch * (m * n).div_ceil(128))
     } else {

@@ -237,3 +237,128 @@ fn joined_convolutions_replay_against_cpu_and_unfused_cuda() -> Result<()> {
     }
     Ok(())
 }
+
+// the same live input as a reshape, with a different number of channels.
+fn resized_graph() -> Plan {
+    let input = [3, 13, 19, 64];
+    let output = [3, 26, 38, 132];
+    let rows = 3 * 26 * 38;
+    let empty = |size| Slot {
+        size,
+        initial: None,
+    };
+    let filled = |size| Slot {
+        size,
+        initial: Some(values(size, 17)),
+    };
+    let copy = |id, width, to| Step {
+        op: Op::Copy {
+            rows,
+            width,
+            from: 0,
+            to,
+            src_pitch: width,
+            dst_pitch: 80,
+        },
+        src: vec![id],
+        dst: 2,
+        len: rows * 80,
+    };
+    Plan {
+        slots: vec![
+            empty(rows * 16),
+            empty(rows * 64),
+            empty(rows * 80),
+            filled(80 * 132),
+            filled(132),
+            empty(rows * 132),
+        ],
+        steps: vec![
+            Step {
+                op: Op::Resize {
+                    input,
+                    scale: [2, 2],
+                },
+                src: vec![0],
+                dst: 1,
+                len: rows * 64,
+            },
+            copy(1, 64, 0),
+            copy(0, 16, 64),
+            Step {
+                op: Op::Conv(Conv {
+                    input: [3, 26, 38, 80],
+                    output,
+                    kernel: [1, 1],
+                    stride: [1, 1],
+                    pad: [0, 0],
+                    groups: 1,
+                    activation: Activation::Silu,
+                }),
+                src: vec![2, 3, 4],
+                dst: 5,
+                len: rows * 132,
+            },
+        ],
+        input: 0,
+        input_shape: input.to_vec(),
+        outputs: vec![5],
+        output_shapes: vec![output.to_vec()],
+    }
+}
+
+#[test]
+fn resized_join_matches_private_twofold_expansions() -> Result<()> {
+    let lower = |mut p: Plan| -> Result<_> {
+        let layouts = layout::fuse(&mut p);
+        let (_, counts) = fuse::consumers(&p);
+        let p = storage::prepare(ImportedPlan(p))?;
+        let (mut ops, _) = schedule::lower(&p, &[])?;
+        layout::apply(&p, &mut ops, layouts);
+        let (ops, _) = matrix::split(fuse::fuse(&counts, ops), p.slots.len(), 80);
+        abi::verify(&[KERNELS, TENSOR], &ops)?;
+        Ok(ops)
+    };
+    let ops = lower(resized_graph())?;
+    assert_eq!(ops.len(), 1);
+    let op = &ops[0];
+    assert_eq!(
+        (op.entry, op.threads, op.blocks),
+        ("matmul_join_resize", 128, 141)
+    );
+    assert_eq!(op.buffers, [0, 0, 3, 4, 5]);
+    assert_eq!(op.params, [2964, 80, 132, 1, 64, 38]);
+
+    let mut retained = resized_graph();
+    retained.outputs.push(1);
+    retained.output_shapes.push(vec![3, 26, 38, 64]);
+    assert_eq!(lower(retained)?[0].entry, "resize");
+    // Same flattened lengths after a no-copy reshape, different sampling.
+    for (input, scale) in [([3, 13, 19, 64], [1, 4]), ([3, 13, 38, 32], [2, 2])] {
+        let mut p = resized_graph();
+        p.steps[0].op = Op::Resize { input, scale };
+        assert_eq!(lower(p)?[0].entry, "resize");
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires an NVIDIA CUDA device"]
+fn resized_join_matches_separate_cuda_on_partial_image_and_channel_tiles() -> Result<()> {
+    let p = resized_graph();
+    let len = p.slots[0].size;
+    let out = || Tensor::from_array(([3, 26, 38, 132], vec![f32::NAN; 2964 * 132]));
+    let (mut expected, mut actual) = ([out()?], [out()?]);
+    let mut original = Cuda.compile(&p)?;
+    let mut fused = Cuda.compile_imported(ImportedPlan(p))?;
+    for seed in [11, 23, 11] {
+        let x = values(len, seed);
+        original.run(&x, &mut expected)?;
+        fused.run(&x, &mut actual)?;
+        for (&a, &b) in expected[0].as_slice().iter().zip(actual[0].as_slice()) {
+            assert!(a.is_finite());
+            assert_eq!(a.to_bits(), b.to_bits());
+        }
+    }
+    Ok(())
+}

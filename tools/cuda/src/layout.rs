@@ -329,3 +329,68 @@ pub unsafe fn transpose_vectors(
         }
     }
 }
+
+/// Prepare [token, batch, 3, head, 64] for the usual attention kernels.
+/// Queries are head-major, keys transposed and values token-major.
+///
+/// # Safety
+/// Launch groups * ceil(tokens/32) blocks of 256 threads. Positive groups
+/// is batch * heads, tokens is 128..=320. Each disjoint output holds
+/// groups*tokens*64 floats, input holds three times as many (at most
+/// 2^28). All are 16-byte aligned. The two scale pointers each hold a float.
+#[kernel]
+pub unsafe fn split_heads64(
+    input: *const F32x4,
+    q_scale: *const f32,
+    k_scale: *const f32,
+    q: *mut F32x4,
+    k: *mut f32,
+    v: *mut F32x4,
+    tokens: u32,
+    groups: u32,
+    heads: u32,
+) {
+    static mut KEYS: SharedArray<f32, 2048> = SharedArray::UNINIT;
+    let keys = unsafe { SharedArray::as_raw_mut_ptr(&raw mut KEYS) };
+    let tiles = tokens.div_ceil(32);
+    let group = thread::blockIdx_x() / tiles;
+    let first = thread::blockIdx_x() % tiles * 32;
+    let tid = thread::threadIdx_x();
+    let x = tid % 16;
+    let src = group + 2 * (group / heads * heads);
+    let (sq, sk) = unsafe { (*q_scale, *k_scale) };
+    #[unroll]
+    for half in 0..2u32 {
+        let row = tid / 16 + half * 16;
+        let t = first + row;
+        if t < tokens {
+            let base = (t * groups * 3 + src) * 16 + x;
+            let mut query = unsafe { *input.add(base as usize) };
+            let key = unsafe { *input.add((base + heads * 16) as usize) };
+            let value = unsafe { *input.add((base + heads * 32) as usize) };
+            // XOR permutes the 16 vectors in a row. A warp can write two
+            // complete rows or read one complete column without bank conflicts.
+            let pos = row * 16 + (x ^ (row / 2));
+            #[unroll]
+            for j in 0..4 {
+                query.0[j] = mul_rn_f32(query.0[j], sq);
+                unsafe { *keys.add(pos as usize + j * 512) = mul_rn_f32(key.0[j], sk) };
+            }
+            unsafe {
+                *q.add(((group * tokens + t) * 16 + x) as usize) = query;
+                *v.add(((t * groups + group) * 16 + x) as usize) = value;
+            }
+        }
+    }
+    thread::sync_threads();
+    let row = tid % 32;
+    if first + row < tokens {
+        #[unroll]
+        for i in 0..8u32 {
+            let col = tid / 32 + i * 8;
+            let pos = (col % 4) * 512 + row * 16 + ((col / 4) ^ (row / 2));
+            let out = (group * 64 + col) * tokens + first + row;
+            unsafe { *k.add(out as usize) = *keys.add(pos as usize) };
+        }
+    }
+}

@@ -21,6 +21,15 @@ const GATED: u32 = 1;
 const POST: u32 = 2;
 const JOINED: u32 = 3;
 const PAIR: u32 = 4;
+const RESIZED: u32 = 5;
+const POINTWISE: u32 = 6;
+
+// Flattened nearest-neighbor 2x expansion. Each pair of output rows
+// maps to one input row, including when a tile crosses an image.
+#[inline(always)]
+fn smaller(row: u32, ow: u32) -> u32 {
+    (row - (row / ow).div_ceil(2) * ow) / 2
+}
 
 // Each source row holds a contiguous set of channels. A complete
 // 16-channel reduction tile is always read from a single source.
@@ -60,6 +69,16 @@ impl Rows {
             first,
             second,
         }
+    }
+
+    #[inline(always)]
+    unsafe fn sample<const MODE: u32>(self, k: u32, row: u32, small: u32, col: u32) -> F32x4 {
+        let row = if MODE == RESIZED && col < self.first {
+            small
+        } else {
+            row
+        };
+        unsafe { self.read(MODE == JOINED || MODE == RESIZED, k, row, col) }
     }
 
     #[inline(always)]
@@ -232,6 +251,37 @@ pub unsafe fn matmul_join(
     };
 }
 
+/// Fuse nearest-neighbor 2x expansion of the first of two channel groups.
+///
+/// # Safety
+/// Same launch and buffers as matmul_join. The first source has m/4
+/// rows of first channels, the second has m rows of k-first channels.
+/// Both widths are positive multiples of 16. The output width ow is
+/// positive and even, m is a multiple of 2*ow. Each image doubles in
+/// height and width.
+#[kernel]
+pub unsafe fn matmul_join_resize(
+    a: *const f32,
+    b: *const f32,
+    weights: *const f32,
+    bias: *const f32,
+    dst: *mut f32,
+    m: u32,
+    k: u32,
+    n: u32,
+    kind: u32,
+    first: u32,
+    ow: u32,
+) {
+    let rows = Rows::joined(a, b, a, first, k - first);
+    let work = thread::blockIdx_x();
+    unsafe {
+        product::<16, false, RESIZED, 8, 64>(
+            rows, weights, bias, [dst; 2], m, k, n, kind, 0, work, a, a, ow,
+        )
+    };
+}
+
 /// Fuse per-image channel scaling, pointwise projection and residual addition.
 ///
 /// # Safety
@@ -273,13 +323,16 @@ pub unsafe fn matmul_gated_residual(
     };
 }
 
-/// Apply the projection bias and either GELU or a scaled residual before
+/// Apply the projection bias and either GELU or a residual before
 /// the result leaves the matrix tile.
 ///
 /// # Safety
 /// Same dimensions, alignment and launch as matmul_pipeline. Bias holds
-/// n floats. For post=2, scale holds n floats and skip holds batch*m*n.
-/// For post=15, scale and skip are ignored. Output is disjoint from inputs.
+/// n floats. For post=0 or 2, skip holds batch*m*n floats. Only post=2
+/// reads the n scale values before adding the residual.
+/// For post=15 or 17, scale and skip are ignored. Bits 5 and 6 put
+/// the bias and skip on the left of their additions, respectively.
+/// Output is disjoint from inputs.
 #[kernel]
 pub unsafe fn matmul_post(
     x: *const f32,
@@ -369,6 +422,43 @@ pub unsafe fn matmul_narrow(
     let work = thread::blockIdx_x();
     unsafe {
         product::<8, false, STANDARD, 8, 64>(
+            Rows::plain(a),
+            b,
+            bias,
+            [dst; 2],
+            m,
+            k,
+            n,
+            kind,
+            0,
+            work,
+            a,
+            a,
+            1,
+        )
+    };
+}
+
+/// Feed the bias directly into the first FMA, as in conv_tiled. The
+/// last panel has four missing channels on both sides of the product.
+///
+/// # Safety
+/// Same launch and buffers as matmul_pipeline with a single matrix,
+/// n aligned bias floats, k >= 28 and k % 16 == 12.
+#[kernel]
+pub unsafe fn matmul_pointwise(
+    a: *const f32,
+    b: *const f32,
+    bias: *const f32,
+    dst: *mut f32,
+    m: u32,
+    k: u32,
+    n: u32,
+    kind: u32,
+) {
+    let work = thread::blockIdx_x();
+    unsafe {
+        product::<16, false, POINTWISE, 8, 64>(
             Rows::plain(a),
             b,
             bias,
@@ -545,13 +635,18 @@ unsafe fn product<
     let a1 = batch * m + (row_a + 32).min(m - 1);
     let b0 = (batch * k + start_k + y) * n + col.min(n - 4);
     let b1 = b0 + 8 * n;
-    let mut top = unsafe { a.read(MODE == JOINED, k, a0, base) };
+    let (u0, u1) = if MODE == RESIZED {
+        (smaller(a0, spatial), smaller(a1, spatial))
+    } else {
+        (0, 0)
+    };
+    let mut top = unsafe { a.sample::<MODE>(k, a0, u0, base) };
     let mut low = unsafe { *b.add(b0 as usize).cast::<F32x4>() };
     let (mut bottom, mut high) = (top, low);
     // A wide block's 256 threads fill all 64 rows with one left vector each.
     let two_left = TILE == 16 && WIDTH != 128;
     if two_left {
-        bottom = unsafe { a.read(MODE == JOINED, k, a1, base) };
+        bottom = unsafe { a.sample::<MODE>(k, a1, u1, base) };
     }
     if TILE == 16 && ROWS == 8 {
         high = unsafe { *b.add(b1 as usize).cast::<F32x4>() };
@@ -571,6 +666,10 @@ unsafe fn product<
         }
     }
     let mut acc = [[0.0f32; 4]; ROWS];
+    if MODE == POINTWISE && col < n {
+        let initial = unsafe { *bias.add(col as usize).cast::<F32x4>() };
+        acc = [initial.0; ROWS];
+    }
     let mut sum = [[0.0f32; 4]; ROWS];
     let mut start = 0u32;
     while start < count {
@@ -606,17 +705,29 @@ unsafe fn product<
         if start < count {
             let next = start * n;
             unsafe {
-                top = a.read(MODE == JOINED, k, a0, base + start);
+                if MODE == POINTWISE && start + base >= k {
+                    top = F32x4([0.; 4]);
+                } else {
+                    top = a.sample::<MODE>(k, a0, u0, base + start);
+                }
                 low = *b.add((b0 + next) as usize).cast::<F32x4>();
                 if MODE == GATED {
                     top_gate = *scale.add((g0 + start) as usize).cast::<F32x4>();
                     bottom_gate = *scale.add((g1 + start) as usize).cast::<F32x4>();
                 }
                 if two_left {
-                    bottom = a.read(MODE == JOINED, k, a1, base + start);
+                    bottom = if MODE == POINTWISE && start + base >= k {
+                        F32x4([0.; 4])
+                    } else {
+                        a.sample::<MODE>(k, a1, u1, base + start)
+                    };
                 }
                 if TILE == 16 && ROWS == 8 {
-                    high = *b.add((b1 + next) as usize).cast::<F32x4>();
+                    high = if MODE == POINTWISE && start + y + 8 >= k {
+                        F32x4([0.; 4])
+                    } else {
+                        *b.add((b1 + next) as usize).cast::<F32x4>()
+                    };
                 }
             }
         }
@@ -637,7 +748,7 @@ unsafe fn product<
                 }
             }
         }
-        if !SPLIT && ROWS == 8 && (start % GROUP == 0 || start == k) {
+        if !SPLIT && MODE != POINTWISE && ROWS == 8 && (start % GROUP == 0 || start == k) {
             #[unroll]
             for i in 0..ROWS {
                 #[unroll]
@@ -662,6 +773,12 @@ unsafe fn product<
         if row < m && col < n {
             let out = chunk * len + (batch * m + row) * n + col;
             if SPLIT {
+                unsafe { *outputs[0].add(out as usize).cast::<F32x4>() = F32x4(acc[i]) };
+            } else if MODE == POINTWISE {
+                #[unroll]
+                for j in 0..4 {
+                    acc[i][j] = activate(acc[i][j], kind);
+                }
                 unsafe { *outputs[0].add(out as usize).cast::<F32x4>() = F32x4(acc[i]) };
             } else if MODE == POST {
                 unsafe {
@@ -710,7 +827,7 @@ unsafe fn coefficients<const MODE: u32>(
     } else {
         unsafe { *bias.add(col as usize).cast::<F32x4>() }
     };
-    let factor = if MODE == POST && kind != 15 {
+    let factor = if MODE == POST && kind & 31 == 2 {
         unsafe { *scale.add(col as usize).cast::<F32x4>() }
     } else {
         F32x4([0.; 4])
@@ -745,23 +862,28 @@ unsafe fn store_loaded<const MODE: u32>(
     pos: u32,
     kind: u32,
 ) {
+    let bias_first = MODE == POST && kind & 32 != 0;
+    let skip_first = MODE == POST && kind & 64 != 0;
+    let kind = if MODE == POST { kind & 31 } else { kind };
     if kind != 5 {
         #[unroll]
         for j in 0..4 {
-            v[j] = if MODE == POST {
+            v[j] = if bias_first {
+                add_rn_f32(b.0[j], v[j])
+            } else if MODE == POST {
                 add_rn_f32(v[j], b.0[j])
             } else {
                 activate(v[j] + b.0[j], kind)
             };
         }
     }
-    if MODE == POST && kind == 15 {
+    if MODE == POST && (kind == 15 || kind == 17) {
         #[unroll]
         for j in 0..4 {
-            v[j] = gelu(v[j], 15);
+            v[j] = gelu(v[j], kind);
         }
     } else if MODE == GATED || MODE == POST {
-        if MODE == POST {
+        if MODE == POST && kind == 2 {
             #[unroll]
             for j in 0..4 {
                 v[j] = mul_rn_f32(v[j], factor.0[j]);
@@ -770,7 +892,11 @@ unsafe fn store_loaded<const MODE: u32>(
         let skip = unsafe { *residual.add(pos as usize).cast::<F32x4>() };
         #[unroll]
         for j in 0..4 {
-            v[j] += skip.0[j];
+            v[j] = if skip_first {
+                add_rn_f32(skip.0[j], v[j])
+            } else {
+                add_rn_f32(v[j], skip.0[j])
+            };
         }
     }
     unsafe { *dst.add(pos as usize).cast::<F32x4>() = F32x4(v) };

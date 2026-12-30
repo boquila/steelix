@@ -32,11 +32,15 @@ fn main() -> steelix::Result<()> {
 }
 ```
 
-Steelix uses a private CUDA stream and restores the calling thread’s CUDA context after loading, running or dropping a session. Reuse a session for a fixed input shape. Steelix keeps weights and working buffers on the GPU and replays the operation sequence as a CUDA graph. Steelix reports missing drivers and unsupported operations when compiling a plan. An error in a conditional branch can surface when that branch is selected. CUDA currently excludes data-dependent shapes, cached causal attention, quantization and dequantization operators, and some packed embedding tables and projections. You can select CPU or WGPU explicitly.
+Reuse a session for a fixed input shape. Steelix keeps weights and working buffers on the GPU and replays the operations as a CUDA graph. Independent operations can run together. Steelix uses a private stream and restores the calling thread’s CUDA context after loading, running or dropping a session.
+
+CUDA supports cached attention, byte quantization and dequantization, integer matrix products, packed embedding tables and selected low-bit projections. Models with data-dependent shapes still need CPU or WGPU. Steelix reports missing drivers and unsupported operations when compiling a plan. An error in a conditional branch can surface when that branch is selected.
 
 On GPUs with compute capability 8.0 or later, eligible matrix products use Tensor Cores, dedicated hardware for multiplying matrices. Steelix packs a constant matrix only when each weight fits exactly in the 16-bit BF16 format. Nonzero weights with magnitudes below 2⁻¹²⁶ or above 2⁶⁴ stay in 32-bit floats. It splits each 32-bit input into three parts and accumulates their products in 32-bit floats. Rounding and the treatment of very small values can differ from CPU and WGPU.
 
-Some 3×3 convolutions use a Winograd transform, which reduces multiplication by combining nearby pixels and filter weights. It changes rounding order. For repeated rows, CUDA checks the live input bits on each run before reusing a result. Throughput on heavily padded text can differ from throughput on full passages.
+Some 3×3 convolutions use a Winograd transform, which reduces multiplication by combining nearby pixels and filter weights. This changes rounding order. Steelix uploads the original weights and expands them once on the GPU. The expanded filters can use up to 112 MiB of extra video memory per plan.
+
+For repeated rows, CUDA checks the live input bits on each run before reusing a result. Throughput on heavily padded text can differ from throughput on full passages.
 
 CUDA assigns temporary tensors to aligned ranges in a shared GPU buffer after combining operations. Tensors used in the same kernel have disjoint ranges. Later kernels can reuse part or all of an expired tensor’s space. Weights stay separate and outputs stay live until readback.
 

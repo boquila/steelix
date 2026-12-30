@@ -272,10 +272,11 @@ pub unsafe fn rms_norm(
 // Load each contiguous 32-float segment across an entire warp. This
 // preserves the source order of every lane's additions in reduce.rs.
 macro_rules! unrolled_norm {
-    ($name:ident $(, with $bias:ident)? $(, add $residual:ident)?) => {
+    ($name:ident, $items:literal $(, with $bias:ident)? $(, add $residual:ident)?) => {
         /// # Safety
-        /// One warp per row. Positive width divisible by 128 and at most
-        /// 1024. Input, optional residual and output contain rows * width
+        /// One warp per row. The positive width is divisible by 128 and
+        /// fits the chosen number of 32-float segments. The input,
+        /// optional residual and output each hold rows * width
         /// floats (at most 2^28). Each can exactly alias another or be
         /// disjoint. Scale and optional bias hold width floats outside output.
         #[kernel]
@@ -289,12 +290,12 @@ macro_rules! unrolled_norm {
                 return;
             }
             let first = row * width;
-            let mut values = [0.0f32; 32];
-            let mut weights = [0.0f32; 32];
-            $(let mut offsets = [0.0f32; 32]; let _ = $bias;)?
-            $(let mut skip = [0.0f32; 32]; let _ = $residual;)?
+            let mut values = [0.0f32; $items];
+            let mut weights = [0.0f32; $items];
+            $(let mut offsets = [0.0f32; $items]; let _ = $bias;)?
+            $(let mut skip = [0.0f32; $items]; let _ = $residual;)?
             #[unroll]
-            for i in 0..32 {
+            for i in 0..$items {
                 if i as u32 * 32 < width {
                     let j = warp::lane_id() + i as u32 * 32;
                     unsafe {
@@ -310,13 +311,13 @@ macro_rules! unrolled_norm {
                 let mut a = 0.0;
                 let mut b = 0.0;
                 #[unroll]
-                for i in 0..16 {
+                for i in 0..$items / 2 {
                     a += values[2 * i];
                     b += values[2 * i + 1];
                 }
                 let mean = warp::reduce_sum_f32(a + b) / width as f32;
                 #[unroll]
-                for i in 0..32 {
+                for i in 0..$items {
                     if i as u32 * 32 < width {
                         values[i] -= mean;
                     }
@@ -324,12 +325,12 @@ macro_rules! unrolled_norm {
             )?
             let mut sum = 0.0;
             #[unroll]
-            for i in 0..32 {
+            for i in 0..$items {
                 sum += values[i] * values[i];
             }
             let inv = 1.0 / sqrt_rn_f32(warp::reduce_sum_f32(sum) / width as f32 + epsilon);
             #[unroll]
-            for i in 0..32 {
+            for i in 0..$items {
                 if i as u32 * 32 < width {
                     let j = first + warp::lane_id() + i as u32 * 32;
                     let v = values[i] * inv * weights[i];
@@ -343,9 +344,11 @@ macro_rules! unrolled_norm {
         }
     };
 }
-unrolled_norm!(rms_norm_unrolled);
-unrolled_norm!(rms_norm_residual, add residual);
-unrolled_norm!(layer_norm_unrolled, with bias);
+unrolled_norm!(rms_norm_unrolled, 32);
+unrolled_norm!(rms_norm_residual, 32, add residual);
+unrolled_norm!(layer_norm_unrolled, 32, with bias);
+// Hold at most 12 values, scales and biases per lane for rows up to 384.
+unrolled_norm!(layer_norm_short, 12, with bias);
 
 /// Normalize and rotate one 256-channel head per warp. Each lane holds
 /// the same four columns in both halves, so no intermediate write is needed.

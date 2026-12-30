@@ -3,17 +3,18 @@ use super::schedule::Launch;
 use crate::backend::Plan;
 
 // Bound the total size of transformed filters, including their original
-// nine planes. At most 14 MiB of this is extra storage in a session.
-const FILTER_BUDGET: usize = 32 * 1024 * 1024 / size_of::<f32>();
+// nine planes. At most 112 MiB of this is extra storage in a session.
+const FILTER_BUDGET: usize = 256 * 1024 * 1024 / size_of::<f32>();
 
 // The range check below limits the exponent spread of nonzero taps to
 // 23 bits. FP64 can sum all nine FP32 terms exactly across both transforms.
 // Round once when storing each scaled coefficient for the GPU.
+#[cfg(test)]
 fn transform([a, b, c]: [f64; 3]) -> [f64; 4] {
     [a, ((a + c) + b) * 0.5, ((a + c) - b) * 0.5, c]
 }
 
-fn expand(weights: &mut Vec<f32>, pairs: usize, k: u32) -> bool {
+fn valid(weights: &[f32], pairs: usize, k: u32) -> bool {
     // Two transforms amplify a tap by at most 2.25. Bound coefficients
     // below 1024/k so the nine-term inverse stays in range after scaling.
     // Taps >= 2^-80 have spacing >= 2^-103. Two halvings and the 2^-14
@@ -39,7 +40,60 @@ fn expand(weights: &mut Vec<f32>, pairs: usize, k: u32) -> bool {
             return false;
         }
     }
-    if weights.try_reserve_exact(7 * pairs).is_err() {
+    true
+}
+
+// A selected filter owns one private slot. No graph kernel modifies it.
+pub(super) fn selected(op: &Launch) -> bool {
+    op.entry.starts_with("wino_") && op.buffers.len() >= 4 && op.params.len() == 6
+}
+
+pub(super) fn owns(op: &Launch, slot: usize, size: usize) -> bool {
+    selected(op)
+        && op.buffers[1] == slot
+        && op.params[3] as usize * op.params[4] as usize == size / 16
+}
+
+pub(super) fn upload(
+    stream: &std::sync::Arc<cudarc::driver::CudaStream>,
+    function: &cudarc::driver::CudaFunction,
+    weights: &[f32],
+    size: usize,
+) -> crate::Result<cudarc::driver::CudaSlice<f32>> {
+    use cudarc::driver::{LaunchConfig, PushKernelArg};
+    let pairs = size / 16;
+    anyhow::ensure!(
+        pairs > 0
+            && size <= crate::backend::MAX_ELEMENTS
+            && size == 16 * pairs
+            && weights.len() == 9 * pairs,
+        "invalid CUDA filter capacity"
+    );
+    // SAFETY: only the following upload and transform access the uninitialized
+    // storage. On either submission error the allocation is discarded.
+    let mut buffer = unsafe { stream.alloc::<f32>(size)? };
+    stream.memcpy_htod(weights, &mut buffer)?;
+    let pairs = pairs as u32;
+    let launch = LaunchConfig {
+        grid_dim: (pairs.div_ceil(256), 1, 1),
+        block_dim: (256, 1, 1),
+        shared_mem_bytes: 0,
+    };
+    // SAFETY: the checked ABI reads the nine uploaded planes and writes
+    // all sixteen in place on the same stream before any use by the graph.
+    unsafe {
+        stream
+            .launch_builder(function)
+            .arg(&mut buffer)
+            .arg(&pairs)
+            .launch(launch)?;
+    }
+    Ok(buffer)
+}
+
+#[cfg(test)]
+fn expand(weights: &mut Vec<f32>, pairs: usize, k: u32) -> bool {
+    if !valid(weights, pairs, k) {
         return false;
     }
 
@@ -64,30 +118,44 @@ fn expand(weights: &mut Vec<f32>, pairs: usize, k: u32) -> bool {
 
 // Only imported plans own their filters. Retained outputs count as uses.
 pub(super) fn pack(uses: &[usize], plan: &mut Plan, launches: &mut [Launch]) {
-    let mut remaining = FILTER_BUDGET;
-    for op in launches {
-        if !matches!(
-            op.entry,
-            "conv"
-                | "conv_tiled"
-                | "conv_pipeline"
-                | "conv_pipeline_narrow"
-                | "conv_fast3"
-                | "conv_spatial_split"
-        ) {
-            continue;
-        }
-        let &[pixels, h, w, k, oh, ow, n, 3, 3, 1, 1, 1, 1, 1, kind] = op.params.as_slice() else {
-            continue;
+    pack_limit(uses, plan, launches, FILTER_BUDGET);
+}
+
+fn candidate(op: &Launch) -> Option<[u32; 6]> {
+    if !matches!(
+        op.entry,
+        "conv"
+            | "conv_tiled"
+            | "conv_pipeline"
+            | "conv_pipeline_narrow"
+            | "conv_fast3"
+            | "conv_spatial_split"
+    ) {
+        return None;
+    }
+    let &[pixels, h, w, k, oh, ow, n, 3, 3, 1, 1, 1, 1, 1, kind] = op.params.as_slice() else {
+        return None;
+    };
+    (h >= 2 && w >= 2 && (oh, ow) == (h, w) && k.is_multiple_of(8) && n.is_multiple_of(16))
+        .then_some([pixels, h, w, k, n, kind])
+}
+
+fn pack_limit(uses: &[usize], plan: &mut Plan, launches: &mut [Launch], mut remaining: usize) {
+    // This upper bound only inspects shapes. Read each filter at most once.
+    let fits = launches
+        .iter()
+        .filter_map(candidate)
+        .try_fold(remaining / 16, |free, [_, _, _, k, n, _]| {
+            free.checked_sub(k as usize * n as usize)
+        })
+        .is_some();
+    let mut assign = |op: &mut Launch| {
+        let Some([pixels, h, w, k, n, kind]) = candidate(op) else {
+            return;
         };
         let pairs = k as usize * n as usize;
         let id = op.buffers[1];
-        if h < 2
-            || w < 2
-            || (oh, ow) != (h, w)
-            || !k.is_multiple_of(8)
-            || !n.is_multiple_of(16)
-            || pairs > remaining / 16
+        if pairs > remaining / 16
             || uses[id] != 1
             || plan.slots[op.buffers[2]]
                 .initial
@@ -97,16 +165,17 @@ pub(super) fn pack(uses: &[usize], plan: &mut Plan, launches: &mut [Launch]) {
                         .any(|v| !v.is_finite() || v.to_bits() == (-0.0f32).to_bits())
                 })
         {
-            continue;
+            return;
         }
         let slot = &mut plan.slots[id];
-        let Some(weights) = &mut slot.initial else {
-            continue;
+        let Some(weights) = &slot.initial else {
+            return;
         };
-        if slot.size != 9 * pairs || weights.len() != slot.size || !expand(weights, pairs, k) {
-            continue;
+        if slot.size != 9 * pairs || weights.len() != slot.size || !valid(weights, pairs, k) {
+            return;
         }
-        slot.size = weights.len();
+        // Device capacity only. The original host vector stays nine planes.
+        slot.size = 16 * pairs;
         remaining -= slot.size;
         let tiles = pixels / (h * w) * h.div_ceil(2) * w.div_ceil(2);
         let (entry, width) = if k.is_multiple_of(32)
@@ -124,6 +193,21 @@ pub(super) fn pack(uses: &[usize], plan: &mut Plan, launches: &mut [Launch]) {
         op.threads = 4 * width;
         op.params.clear();
         op.params.extend([tiles, h, w, k, n, kind]);
+    };
+    if fits {
+        launches.iter_mut().for_each(assign);
+    } else {
+        // Each transformed pair costs sixteen words. Prefer the filters
+        // reused by the most output pixels, in original order on ties.
+        let mut order: Vec<_> = launches
+            .iter_mut()
+            .enumerate()
+            .filter(|(_, op)| candidate(op).is_some())
+            .collect();
+        order.sort_unstable_by_key(|(i, op)| (std::cmp::Reverse(op.params[0]), *i));
+        for (_, op) in order {
+            assign(op);
+        }
     }
 }
 
@@ -136,6 +220,9 @@ pub(super) fn tune(op: &mut Launch, processors: u32) {
         return;
     };
     let width = match op.entry {
+        // A wide block reuses these large filter panels across twice as
+        // many tiles. Keep it when the grid can occupy the whole device.
+        "wino_wide" if k >= 512 && n >= 512 && op.blocks >= processors => return,
         "wino_fused" | "wino_wide"
             if k.is_multiple_of(32)
                 && (k <= 32 || tiles.div_ceil(8) * (n / 32) <= 5 * processors) =>
@@ -246,8 +333,15 @@ mod tests {
         assert_eq!(ops[0].params, [45, 5, 9, 48, 64, 1]);
         assert_eq!((ops[0].blocks, ops[0].threads), (12, 128));
         let slot = &p.slots[ops[0].buffers[1]];
-        let weights = slot.initial.as_deref().unwrap();
+        let mut weights = slot.initial.clone().unwrap();
+        assert_eq!(weights.len(), 9 * pairs);
+        assert_eq!(weights[2 * pairs + 13], 4.);
         assert_eq!(slot.size, 16 * pairs);
+        assert!(owns(&ops[0], 1, slot.size));
+        assert!(!owns(&ops[0], 2, slot.size));
+        assert!(!owns(&ops[0], 1, 9 * pairs));
+        crate::cuda::abi::verify(&[crate::cuda::KERNELS], &ops)?;
+        assert!(expand(&mut weights, pairs, 48));
         for (i, &v) in weights.iter().enumerate() {
             let plane = i / pairs;
             let expected = if i % pairs == 13 {
@@ -292,6 +386,74 @@ mod tests {
             assert_eq!(ops[0].threads as usize, 4 * width);
         }
         Ok(())
+    }
+
+    #[test]
+    fn filter_budget_prioritizes_reuse_without_reordering_launches() -> Result<()> {
+        let cost = 16 * 16 * 16;
+        for (height, invalid, limit, chosen) in [
+            (9, false, cost, [false, true]),
+            (9, true, cost, [true, false]),
+            (5, false, cost, [true, false]),
+            (9, false, 2 * cost, [true, true]),
+            (9, false, cost - 1, [false, false]),
+        ] {
+            let mut first = convolution([1, 5, 7, 16], 16);
+            let mut second = convolution([1, height, 7, 16], 16);
+            if invalid {
+                second.slots[1].initial.as_mut().unwrap()[0] = f32::NAN;
+            }
+            let (mut ops, _) = schedule::lower(&first, &[])?;
+            let (mut extra, _) = schedule::lower(&second, &[])?;
+            for id in &mut extra[0].buffers {
+                *id += first.slots.len();
+            }
+            let mut uses = first.uses();
+            uses.extend(second.uses());
+            first.slots.extend(second.slots);
+            ops.extend(extra);
+            pack_limit(&uses, &mut first, &mut ops, limit);
+            for (i, op) in ops.iter().enumerate() {
+                let id = 4 * i + 1;
+                assert_eq!(op.buffers[1], id);
+                assert_eq!(selected(op), chosen[i]);
+                let slot = &first.slots[id];
+                assert_eq!(slot.size, if chosen[i] { cost } else { 9 * 16 * 16 });
+                assert_eq!(slot.initial.as_ref().unwrap().len(), 9 * 16 * 16);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn large_filters_keep_wide_tiles_only_on_a_full_grid() {
+        for (k, n, processors, expected) in [
+            (512, 512, 160, "wino_wide"),
+            (512, 512, 161, "wino_small"),
+            (480, 512, 160, "wino_small"),
+            (512, 448, 140, "wino_small"),
+            (576, 576, 96, "wino_wide"),
+        ] {
+            let mut op = Launch {
+                entry: "wino_wide",
+                blocks: 20 * (n / 64),
+                threads: 256,
+                buffers: vec![0, 1, 2, 3],
+                params: vec![160, 16, 40, k, n, 0],
+                layout: None,
+            };
+            tune(&mut op, processors);
+            assert_eq!(op.entry, expected);
+            let (tiles, width) = if expected == "wino_wide" {
+                (8, 64)
+            } else {
+                (4, 32)
+            };
+            assert_eq!(
+                (op.blocks, op.threads),
+                ((160 / tiles) * (n / width), 4 * width)
+            );
+        }
     }
 
     #[test]
@@ -358,6 +520,90 @@ mod tests {
         Ok(())
     }
 
+    // Odd dimensions, partial final tile group, and a skip using the
+    // original live input. The identical pair of strides means no broadcast.
+    fn residual_graph(channels: usize) -> Plan {
+        let mut p = convolution([3, 53, 45, channels], channels);
+        let len = p.slots[3].size;
+        p.slots.push(p.slots[3].clone());
+        p.steps.push(Step {
+            op: Op::Binary {
+                kind: crate::backend::Binary::Add,
+                shape: vec![len],
+                a: vec![1],
+                b: vec![1],
+            },
+            src: vec![0, 3],
+            dst: 4,
+            len,
+        });
+        p.outputs[0] = 4;
+        p
+    }
+
+    #[test]
+    fn only_a_private_activated_map_can_feed_a_full_residual() -> Result<()> {
+        use crate::cuda::{KERNELS, abi, fuse, matrix};
+        let lower = |mut p: Plan| -> Result<_> {
+            let (uses, counts) = fuse::consumers(&p);
+            let (mut ops, _) = schedule::lower(&p, &[])?;
+            pack(&uses, &mut p, &mut ops);
+            let (ops, _) = matrix::split(fuse::fuse(&counts, ops), p.slots.len(), 80);
+            abi::verify(&[KERNELS], &ops)?;
+            Ok(ops)
+        };
+        for (c, entry) in [
+            (48, "wino_short_add"),
+            (96, "wino_fused_add"),
+            (192, "wino_wide_add"),
+        ] {
+            let ops = lower(residual_graph(c))?;
+            assert_eq!(ops.len(), 1);
+            assert_eq!((ops[0].entry, ops[0].blocks), (entry, 699));
+            assert_eq!(ops[0].buffers, [0, 1, 2, 0, 4]);
+        }
+        let mut retained = residual_graph(48);
+        retained.outputs.push(3);
+        retained.output_shapes.push(retained.input_shape.clone());
+        assert_eq!(lower(retained)?[1].entry, "binary_rows");
+        let mut reversed = residual_graph(48);
+        reversed.steps[1].src.reverse();
+        assert_eq!(lower(reversed)?[1].entry, "binary_rows");
+        let mut broadcast = residual_graph(48);
+        let Op::Binary { a, .. } = &mut broadcast.steps[1].op else {
+            unreachable!()
+        };
+        a[0] = 0;
+        assert_eq!(lower(broadcast)?[1].entry, "binary_rows");
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires an NVIDIA CUDA device"]
+    fn residual_replay_matches_a_retained_activation_bit_for_bit() -> Result<()> {
+        for c in [48, 96, 192] {
+            let mut p = residual_graph(c);
+            let len = p.slots[0].size;
+            let make = || Tensor::from_array(([3, 53, 45, c], vec![f32::NAN; len]));
+            let (mut expected, mut actual) = ([make()?, make()?], [make()?]);
+            let mut fused = Cuda.compile_imported(ImportedPlan(p.clone()))?;
+            p.outputs.push(3);
+            p.output_shapes.push(p.input_shape.clone());
+            let mut separate = Cuda.compile_imported(ImportedPlan(p))?;
+            let mut input = data(len);
+            for _ in 0..2 {
+                separate.run(&input, &mut expected)?;
+                fused.run(&input, &mut actual)?;
+                for (&a, &b) in expected[0].as_slice().iter().zip(actual[0].as_slice()) {
+                    assert!(a.is_finite());
+                    assert_eq!(a.to_bits(), b.to_bits());
+                }
+                input.reverse();
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn filter_transform_preserves_cancellation_residue() {
         // In FP32 the outer taps sum to the negated center tap after rounding.
@@ -407,6 +653,7 @@ mod tests {
             let entry = ops[0].entry;
             pack(&p.uses(), &mut p, &mut ops);
             assert_eq!(ops[0].entry, entry);
+            assert!(!selected(&ops[0]));
             assert_eq!(p.slots[ops[0].buffers[1]].size, 9 * 48 * 64);
         }
         Ok(())
@@ -439,6 +686,46 @@ mod tests {
                     "{shape:?} to {channels} channels, CPU {x}, CUDA {y}"
                 );
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires an NVIDIA CUDA device"]
+    fn device_filter_expansion_matches_cpu_bits() -> Result<()> {
+        use crate::cuda::{KERNELS, abi, load, synchronized};
+        let mut p = convolution(NARROW, 16);
+        let pairs = 24 * 16;
+        // Partial final block and cancellation in each axis.
+        let weights = p.slots[1].initial.as_mut().unwrap();
+        for (i, stride) in [(0, 1), (1, 3)] {
+            weights[i] = 1.;
+            weights[i + stride * pairs] = -(1. + 2. * f32::EPSILON);
+            weights[i + 2 * stride * pairs] = 1.5 * f32::EPSILON;
+        }
+        let mut expected = weights.clone();
+        assert!(expand(&mut expected, pairs, 24));
+        let (mut ops, _) = schedule::lower(&p, &[])?;
+        pack(&p.uses(), &mut p, &mut ops);
+        assert!(selected(&ops[0]));
+        abi::verify(&[KERNELS], &ops)?;
+        let bound = load()?;
+        let kernel = bound.device.module.load_function("wino_expand")?;
+        let stream = bound.device.ctx.new_stream()?;
+        let mut actual = vec![0.; expected.len()];
+        synchronized(&stream, || {
+            let slot = &p.slots[1];
+            let buffer = upload(
+                &stream,
+                &kernel,
+                slot.initial.as_deref().unwrap(),
+                slot.size,
+            )?;
+            stream.memcpy_dtoh(&buffer, &mut actual)?;
+            Ok(())
+        })?;
+        for (a, b) in actual.iter().zip(expected) {
+            assert_eq!(a.to_bits(), b.to_bits());
         }
         Ok(())
     }
