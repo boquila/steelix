@@ -666,56 +666,66 @@ pub unsafe fn matmul_three(
     };
 }
 
-/// Three products with a row bias on the first and last. The common
-/// attention layout adds biases to the queries and values only.
-///
-/// # Safety
-/// Same dimensions and launch as matmul_three. Additionally each bias
-/// must have n aligned floats and be disjoint from all three outputs.
-/// Bit 5 of order puts both bias terms on the left.
-#[kernel]
-pub unsafe fn matmul_three_bias(
-    a: *const f32,
-    b0: *const f32,
-    b1: *const f32,
-    b2: *const f32,
-    bias0: *const f32,
-    bias2: *const f32,
-    d0: *mut f32,
-    d1: *mut f32,
-    d2: *mut f32,
-    m: u32,
-    k: u32,
-    n: u32,
-    order: u32,
-) {
-    // All three products omit the skip. The middle one omits bias as well.
-    // Its bias pointer still addresses n values for the shared epilogue.
-    let post = 128 | (order & 32);
-    let work = thread::blockIdx_x();
-    let (b, bias, mode, dst) = match work % 3 {
-        0 => (b0, bias0, post, d0),
-        1 => (b1, bias0, 128 | 5, d1),
-        _ => (b2, bias2, post, d2),
-    };
-    unsafe {
-        product::<16, false, POST, 8, 64>(
-            Rows::plain(a),
-            b,
-            bias,
-            [dst; 2],
-            m,
-            k,
-            n,
-            mode,
-            0,
-            work / 3,
-            a,
-            a,
-            1,
-        )
+macro_rules! grouped_bias {
+    ($entry:ident, $rows:literal $(, $limit:tt)?) => {
+        /// Three products with a row bias on the first and last. The common
+        /// attention layout adds biases to the queries and values only.
+        ///
+        /// # Safety
+        /// Same operands and dimensions as matmul_three. Each bias must have
+        /// n aligned floats and be disjoint from all three outputs. Launch
+        /// 128 threads and 3 * batch * ceil(m/height) * ceil(n/64) blocks.
+        /// Height is 96 for the tall variant and 64 otherwise.
+        /// Bit 5 of order puts both bias terms on the left.
+        #[kernel]
+        $(#[cuda_device::launch_bounds(128, $limit)])?
+        pub unsafe fn $entry(
+            a: *const f32,
+            b0: *const f32,
+            b1: *const f32,
+            b2: *const f32,
+            bias0: *const f32,
+            bias2: *const f32,
+            d0: *mut f32,
+            d1: *mut f32,
+            d2: *mut f32,
+            m: u32,
+            k: u32,
+            n: u32,
+            order: u32,
+        ) {
+            // All three products omit the skip. The middle one omits bias as well.
+            // Its bias pointer still addresses n values for the shared epilogue.
+            let post = 128 | (order & 32);
+            let work = thread::blockIdx_x();
+            let (b, bias, mode, dst) = match work % 3 {
+                0 => (b0, bias0, post, d0),
+                1 => (b1, bias0, 128 | 5, d1),
+                _ => (b2, bias2, post, d2),
+            };
+            unsafe {
+                product::<16, false, POST, $rows, 64>(
+                    Rows::plain(a),
+                    b,
+                    bias,
+                    [dst; 2],
+                    m,
+                    k,
+                    n,
+                    mode,
+                    0,
+                    work / 3,
+                    a,
+                    a,
+                    1,
+                )
+            };
+        }
     };
 }
+
+grouped_bias!(matmul_three_bias, 8);
+grouped_bias!(matmul_three_bias_tall, 12, 3);
 
 /// # Safety
 /// Same arguments and alignment as matmul_post. Launch 128 threads

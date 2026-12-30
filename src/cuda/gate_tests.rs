@@ -330,6 +330,17 @@ fn long_gate_preserves_skip_and_bounds_the_workspace() -> Result<()> {
         }
     }
 
+    // 140 blocks just fit one and three quarters waves at 80 processors.
+    for (processors, split) in [(79, false), (80, true)] {
+        let mut ops = fused()?;
+        ops[0].blocks = 140;
+        ops[0].params = vec![1792, 1280, 320, 224];
+        let (ops, words) = super::matrix::split(ops, 8, processors);
+        super::abi::verify(&[super::KERNELS], &ops)?;
+        assert_eq!(ops[0].entry == "matmul_gated_split", split);
+        assert_eq!(words, if split { 1792 * 320 * 5 } else { 0 });
+    }
+
     // On a smaller device the grid already fills the processors.
     let (single, words) = super::matrix::split(fused()?, 8, 4);
     assert_eq!(words, 0);
@@ -357,7 +368,11 @@ fn long_gate_preserves_skip_and_bounds_the_workspace() -> Result<()> {
 #[test]
 #[ignore = "requires an NVIDIA CUDA device"]
 fn long_gate_matches_separate_products_bitwise() -> Result<()> {
-    for (batch, h, w, k, n) in [(3, 7, 11, 784, 84), (7, 3, 5, 768, 28)] {
+    for (batch, h, w, k, n) in [
+        (3, 7, 11, 784, 84),
+        (7, 3, 5, 768, 28),
+        (8, 14, 16, 1280, 320),
+    ] {
         let shape = [batch, h, w, n];
         let p = projection_for([batch, h, w, k], shape);
         let mut plain = Cuda.compile(&p)?;

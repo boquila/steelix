@@ -24,6 +24,8 @@ impl Launch {
                 | "matmul_gate_wide"
                 | "matmul_panels_post"
                 | "matmul_panels_wide"
+                | "panel_error"
+                | "matmul_panels_checked"
                 | "panel_changes"
         )
     }

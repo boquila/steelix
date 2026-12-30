@@ -19,6 +19,7 @@ fn output_count(entry: &str) -> usize {
         "matmul_pair" | "rotary_pair" | "rotary_pair_packed" | "rms_norm_next" => 2,
         "matmul_three"
         | "matmul_three_bias"
+        | "matmul_three_bias_tall"
         | "matmul_compact_three"
         | "matmul_panels_group"
         | "split_heads64"
@@ -226,9 +227,16 @@ mod tests {
     #[test]
     fn all_attention_inputs_are_writers() {
         let ranges: Vec<_> = (0..10).map(|i| Some(i..i + 1)).collect();
-        for entry in ["attention_inputs", "attention_inputs_packed"] {
+        let split = &[0, 1, 2, 3, 4, 5, 6][..];
+        let grouped = &[0, 1, 2, 3, 0, 1, 4, 5, 6][..];
+        for (entry, buffers) in [
+            ("attention_inputs", split),
+            ("attention_inputs_packed", split),
+            ("matmul_three_bias", grouped),
+            ("matmul_three_bias_tall", grouped),
+        ] {
             let ops = [
-                kernel(entry, &[0, 1, 2, 3, 4, 5, 6]),
+                kernel(entry, buffers),
                 kernel("activation", &[4, 7]),
                 kernel("activation", &[5, 8]),
                 kernel("activation", &[6, 9]),

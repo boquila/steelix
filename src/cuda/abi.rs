@@ -16,7 +16,11 @@ pub(super) fn verify(bundles: &[&str], launches: &[Launch]) -> Result<()> {
         .iter()
         .any(super::winograd::selected)
         .then_some(("wino_expand", 1, 1));
-    let expected = expected.chain(expansion);
+    let weights = launches
+        .iter()
+        .any(|op| op.entry == "matmul_panels_checked")
+        .then_some(("pack_panel_weights", 1, 2));
+    let expected = expected.chain(expansion).chain(weights);
     verify_signatures(bundles, expected)
 }
 

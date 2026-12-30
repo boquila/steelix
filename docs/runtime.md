@@ -38,7 +38,9 @@ For ONNX files of at least 512 MiB, Steelix can copy large, private matrix weigh
 
 CUDA supports cached attention, byte quantization and dequantization, integer matrix products, packed embedding tables and selected low-bit projections. For models whose output size depends on input values, see [data-dependent shapes](#data-dependent-shapes). Steelix reports missing drivers and unsupported operations when compiling a plan. An error in a conditional branch can surface when that branch is selected.
 
-On GPUs with compute capability 8.0 or later, eligible matrix products use Tensor Cores, dedicated hardware for multiplying matrices. Steelix packs a constant matrix only when each weight fits exactly in the 16-bit BF16 format. Nonzero weights with magnitudes below 2⁻¹²⁶ or above 2⁶⁴ stay in 32-bit floats. It splits each 32-bit input into three parts and accumulates their products in 32-bit floats. Rounding and the treatment of very small values can differ from CPU and WGPU.
+On GPUs with compute capability 8.0 or later, eligible matrix products use Tensor Cores, dedicated hardware for multiplying matrices. Steelix packs a constant matrix only when each weight fits exactly in the 16-bit BF16 format. Nonzero weights with magnitudes below 2⁻¹²⁶ or above 2⁶⁴ stay in 32-bit floats. It normally splits each 32-bit input into three parts and adds their products in 32-bit floats.
+
+For large products, Steelix can use two parts when the weights also fit exactly in a scaled 16-bit format called FP16. On each run, the GPU checks the current input and the partial sums. If the estimated error is too large, the GPU uses all three parts for that block. Both paths accumulate in 32-bit floats. Rounding and the treatment of very small values can differ from CPU and WGPU.
 
 Some 3×3 convolutions use a Winograd transform, which reduces multiplication by combining nearby pixels and filter weights. This changes rounding order. Steelix uploads the original weights and expands them once on the GPU. The expanded filters can use up to 112 MiB of extra video memory per plan.
 

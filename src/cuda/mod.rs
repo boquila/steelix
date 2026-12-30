@@ -16,6 +16,7 @@ mod fuse;
 mod gate_tests;
 #[cfg(test)]
 mod group_tests;
+mod guarded;
 #[cfg(all(
     test,
     any(target_arch = "x86_64", target_arch = "aarch64", feature = "wgpu")
@@ -182,7 +183,9 @@ impl Cuda {
         }
         matrix::pack_linear(&uses, &mut plan, &mut launches);
         fuse::select_panels(&mut plan, &uses, &mut launches);
-        let mut program = Program::build(&plan, device, launches, words)?;
+        let (mut launches, workspace) = device.tile(launches, plan.slots.len())?;
+        let workspace = workspace.max(guarded::prepare(&mut plan, &mut launches));
+        let mut program = Program::upload(&plan, device, launches, words, workspace)?;
         // The stream has finished reading the weights. Release them before
         // allocating page-locked host storage for the output tensors.
         let shapes = std::mem::take(&mut plan.output_shapes);
@@ -309,6 +312,15 @@ pub(crate) fn synchronized<T>(
     Ok(value)
 }
 
+impl Device {
+    fn tile(&self, launches: Vec<Launch>, scratch: usize) -> Result<(Vec<Launch>, usize)> {
+        let processors = self
+            .ctx
+            .attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)?;
+        Ok(matrix::split(launches, scratch, processors as u32))
+    }
+}
+
 impl Program {
     fn build(
         plan: &Plan,
@@ -316,15 +328,22 @@ impl Program {
         launches: Vec<Launch>,
         words: Vec<u32>,
     ) -> Result<Box<Self>> {
+        let (launches, workspace) = device.tile(launches, plan.slots.len())?;
+        Self::upload(plan, device, launches, words, workspace)
+    }
+
+    fn upload(
+        plan: &Plan,
+        device: Device,
+        mut launches: Vec<Launch>,
+        words: Vec<u32>,
+        workspace: usize,
+    ) -> Result<Box<Self>> {
         let Device {
             ctx,
             module,
             resident,
         } = device;
-        let processors =
-            ctx.attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)?;
-        let (mut launches, workspace) =
-            matrix::split(launches, plan.slots.len(), processors as u32);
         matrix::pair_keys(&mut launches, &plan.outputs);
         let workspace = workspace.max(matrix::private_gates(
             &mut launches,
@@ -360,9 +379,22 @@ impl Program {
         }
         // Keep host staging alive until the stream drains, including on
         // partial failure or unwinding. Replay uses only the device copy.
+        let pack = if launches
+            .iter()
+            .any(|op| op.entry == "matmul_panels_checked")
+        {
+            Some(
+                tensor
+                    .as_ref()
+                    .unwrap()
+                    .load_function("pack_panel_weights")?,
+            )
+        } else {
+            None
+        };
         let mut staging = Vec::new();
         let (slots, layouts, index_error) = synchronized(&stream, || {
-            let slots = Storage::upload(
+            let mut slots = Storage::upload(
                 &stream,
                 plan,
                 &launches,
@@ -372,6 +404,9 @@ impl Program {
                 resident,
             )
             .context("could not allocate CUDA plan storage")?;
+            if let Some(pack) = &pack {
+                guarded::upload(&stream, pack, &mut slots, &launches)?;
+            }
             let layouts = (!words.is_empty())
                 .then(|| stream.clone_htod(&words))
                 .transpose()?;

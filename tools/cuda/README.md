@@ -8,6 +8,8 @@
 | [Data-dependent kernels](../../src/cuda/dynamic.ptx) | Compute capability 7.5 or later | `sm_75`, `--features dynamic` |
 | [Tensor Core kernels](../../src/cuda/tensor.ptx) | Compute capability 8.0 or later | `sm_80`, `--features tensor` |
 
+The [checked matrix kernels](src/panels/checked.rs) can shorten the three-part input split for large products. They encode each 64-column weight block exactly once during upload. A replay checks the current input on the GPU. It uses two FP16 terms only when conversion is lossless for the weights, the estimated input error is small and the partial sums leave room for rounding. A rejected block uses the original three BF16 terms. The estimate is local to the product. It does not bound the final model output.
+
 ## Rebuild after editing the Rust kernels
 
 The [device crate](Cargo.toml) pins [NVIDIA CUDA Rust](https://github.com/NVIDIA/cuda-rust/tree/bf327fe521ac842f74e8539505a279bd4593f1cb/cuda-oxide). Follow its [Linux](https://github.com/NVIDIA/cuda-rust/blob/bf327fe521ac842f74e8539505a279bd4593f1cb/cuda-oxide/cuda-oxide-book/getting-started/installation.md) or [Windows](https://github.com/NVIDIA/cuda-rust/blob/bf327fe521ac842f74e8539505a279bd4593f1cb/cuda-oxide/cuda-oxide-book/getting-started/windows.md) compiler setup. Install the matching tools and run these commands from the Steelix repository root.

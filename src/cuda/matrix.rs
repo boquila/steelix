@@ -179,7 +179,7 @@ pub(super) const NO_BIAS: u32 = 5;
 
 // Combine three products only when all inputs can be read concurrently.
 // The physical plan may have recycled a destination as a later source.
-fn projections(a: &Launch, rest: &[Launch]) -> Option<Launch> {
+fn projections(a: &Launch, rest: &[Launch], processors: u32) -> Option<Launch> {
     use super::fuse::{BIAS_FIRST, NO_SKIP};
     let [b, c, ..] = rest else { return None };
     let &[m, k, n, kind] = a.params.as_slice() else {
@@ -198,6 +198,7 @@ fn projections(a: &Launch, rest: &[Launch]) -> Option<Launch> {
     }
     let mut buffers = vec![a.buffers[0], a.buffers[1], b.buffers[1], c.buffers[1]];
     let mut params = vec![m, k, n];
+    let mut blocks = a.blocks * 3;
     let entry = if a.entry == "matmul_post" {
         // A wider grid can replace three split reductions. Keep the
         // split path for long, narrow products with few columns.
@@ -206,7 +207,18 @@ fn projections(a: &Launch, rest: &[Launch]) -> Option<Launch> {
         }
         buffers.extend([a.buffers[2], c.buffers[2]]);
         params.push(kind);
-        "matmul_three_bias"
+        // The tall tile does 50% more work per block. Require six full
+        // waves and no extra work after rounding up to whole waves.
+        let taller = blocks / m.div_ceil(64) * m.div_ceil(96);
+        if n.is_multiple_of(64)
+            && taller / 6 >= processors
+            && 3 * taller.div_ceil(processors) <= 2 * blocks.div_ceil(processors)
+        {
+            blocks = taller;
+            "matmul_three_bias_tall"
+        } else {
+            "matmul_three_bias"
+        }
     } else if kind == NO_BIAS {
         "matmul_three"
     } else {
@@ -221,7 +233,7 @@ fn projections(a: &Launch, rest: &[Launch]) -> Option<Launch> {
     }
     Some(Launch {
         entry,
-        blocks: a.blocks * 3,
+        blocks,
         threads: 128,
         buffers,
         params,
@@ -652,9 +664,25 @@ fn rms_pair(a: &mut Launch, b: &Launch) -> bool {
     true
 }
 
-// For long products with at most one and a half waves of output tiles,
-// give each 256-term group its own block. A second launch adds the groups
-// in their original order. The stream reuses at most 24 MiB of scratch.
+// When a wide GELU projection leaves over an eighth of the available
+// blocks idle, extra parallel work can pay for a second launch.
+fn split_expansion(op: &Launch, processors: u32) -> bool {
+    use super::schedule::{ERF_GELU, GELU};
+    let &[m, k, n, kind] = op.params.as_slice() else {
+        return false;
+    };
+    op.entry == "matmul_post"
+        && matches!(kind & !super::fuse::BIAS_FIRST, GELU | ERF_GELU)
+        && m >= 128
+        && n / 2 >= k
+        && n.is_multiple_of(64)
+        && op.blocks <= 4 * processors
+        && 8 * op.blocks < 7 * op.blocks.next_multiple_of(processors)
+}
+
+// Give each 256-term group its own block on short grids and underfilled
+// expansions. The second launch adds the groups in their original order.
+// The stream reuses at most 24 MiB of scratch.
 pub(super) fn split(
     launches: Vec<Launch>,
     scratch: usize,
@@ -755,7 +783,7 @@ pub(super) fn split(
             result.push(op);
             continue;
         }
-        if let Some(mut triple) = projections(&op, iter.as_slice()) {
+        if let Some(mut triple) = projections(&op, iter.as_slice(), processors) {
             compact_tile(&mut triple, processors);
             result.push(triple);
             let _ = iter.nth(1);
@@ -788,12 +816,18 @@ pub(super) fn split(
                 op.blocks = batch * m.div_ceil(16) * n.div_ceil(32);
             }
         }
-        // Keep large gated grids on their existing single-pass path.
-        let gated = op.entry == "matmul_gated_residual" && op.blocks < 128;
+        // Split a gated product while at least one quarter of
+        // the second wave would be idle.
+        let gated = op.entry == "matmul_gated_residual";
+        let limit = if gated {
+            7 * processors / 4
+        } else {
+            processors + processors / 2
+        };
         if (gated || matches!(op.entry, "matmul_pipeline" | "matmul_post"))
-            && op.blocks <= processors + processors / 2
             && let &[m, k, n, kind] = op.params.as_slice()
             && k >= SPLIT_K_MIN
+            && (op.blocks <= limit || split_expansion(&op, processors))
         {
             let batch = op.blocks / tiles_64(m, n);
             let len = batch * m * n;

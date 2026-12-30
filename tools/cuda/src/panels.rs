@@ -1,16 +1,23 @@
-//! FP32 activations times constants stored losslessly in BF16.
+//! FP32 activations times losslessly packed constants.
 use cuda_device::{
     SharedArray,
     convert::{cvt_bf16x2_f32, cvt_f32x2_bf16x2, cvt_rz_bf16x2_f32},
     device, float, kernel, thread,
     vector::{F32x4, U32x4},
     warp,
-    wmma::mma_m16n8k16_f32_bf16,
+    wmma::{mma_m16n8k16_f32_bf16, mma_m16n8k16_f32_f16},
 };
 
 use crate::gelu;
 
 const WARPS: u32 = 4;
+pub mod checked;
+use checked::{CENTER, HIGH_SCALE, LOW_SCALE, restore, split_half};
+
+// The storage format and number of MMA terms are fixed at compile time.
+const BF16: u32 = 0;
+const TWO_TERM: u32 = 1;
+const RESTORE_BF16: u32 = 2;
 
 // Truncate once so that even a finite input near f32::MAX has a finite
 // leading component. Round both residuals to nearest. The final residual
@@ -121,7 +128,11 @@ pub unsafe fn matmul_panels(
     let across = n / 32;
     let tile = block / across;
     let col = block % across * 32;
-    unsafe { project::<false, 4, false>(a, b, flags, dst, m, k, n, reuse, tile, col, a, a, 0, b) };
+    unsafe {
+        project::<false, 4, false, BF16>(
+            a, b, flags, dst, m, k, n, reuse, tile, col, a, a, 0, b, 1., 0.,
+        )
+    };
 }
 
 /// Combine independent products of the same left matrix. Adjacent blocks
@@ -163,7 +174,9 @@ pub unsafe fn matmul_panels_group(
         (b2, d2, n2, col - n0 - n1)
     };
     unsafe {
-        project::<false, 4, false>(a, b, flags, dst, m, k, n, reuse, tile, local, a, a, 0, b)
+        project::<false, 4, false, BF16>(
+            a, b, flags, dst, m, k, n, reuse, tile, local, a, a, 0, b, 1., 0.,
+        )
     };
 }
 
@@ -193,8 +206,8 @@ pub unsafe fn matmul_panels_post(
     let tile = block / across;
     let col = block % across * 32;
     unsafe {
-        project::<true, 4, false>(
-            a, b, flags, dst, m, k, n, reuse, tile, col, bias, skip, post, b,
+        project::<true, 4, false, BF16>(
+            a, b, flags, dst, m, k, n, reuse, tile, col, bias, skip, post, b, 1., 0.,
         )
     };
 }
@@ -223,7 +236,7 @@ pub unsafe fn matmul_panels_wide(
     let tile = block / across;
     let col = block % across * 64;
     unsafe {
-        project::<true, 8, false>(
+        project::<true, 8, false, BF16>(
             a,
             b,
             a.cast(),
@@ -238,6 +251,8 @@ pub unsafe fn matmul_panels_wide(
             skip,
             post,
             b,
+            1.,
+            0.,
         )
     };
 }
@@ -270,8 +285,10 @@ pub unsafe fn matmul_gate_wide(
     let tile = block / across;
     let col = block % across * 32;
     unsafe {
-        project::<false, 8, true>(a, b, flags, dst, m, k, n, reuse, tile, col, a, a, 0, other)
-    }
+        project::<false, 8, true, BF16>(
+            a, b, flags, dst, m, k, n, reuse, tile, col, a, a, 0, other, 1., 0.,
+        )
+    };
 }
 
 // The residual may vary even when adjacent input rows are equal.
@@ -316,7 +333,7 @@ unsafe fn finish(
 
 // Four or eight interleaved fragments share the same four-warp reduction.
 #[device]
-unsafe fn project<const POST: bool, const FRAGMENTS: usize, const GATE: bool>(
+unsafe fn project<const POST: bool, const FRAGMENTS: usize, const GATE: bool, const MODE: u32>(
     a: *const f32,
     b: *const u32,
     flags: *const u32,
@@ -331,7 +348,9 @@ unsafe fn project<const POST: bool, const FRAGMENTS: usize, const GATE: bool>(
     skip: *const f32,
     post: u32,
     other: *const u32,
-) {
+    inverse: f32,
+    ceiling: f32,
+) -> bool {
     let sums = if FRAGMENTS == 4 {
         static mut NARROW: SharedArray<F32x4, 512> = SharedArray::UNINIT;
         unsafe { SharedArray::as_raw_mut_ptr(&raw mut NARROW) }
@@ -341,7 +360,7 @@ unsafe fn project<const POST: bool, const FRAGMENTS: usize, const GATE: bool>(
     };
     let down = m.div_ceil(16);
     if (FRAGMENTS == 4 || GATE) && reuse != 0 && !unsafe { starts(flags, tile) } {
-        return;
+        return true;
     }
     let warp = thread::threadIdx_x() / 32;
     let lane = warp::lane_id();
@@ -388,22 +407,37 @@ unsafe fn project<const POST: bool, const FRAGMENTS: usize, const GATE: bool>(
             for j in 0..4 {
                 let v = lhs[i][j % 2];
                 let p = j / 2 * 2;
-                (hi[j], mid[j], lo[j]) = split(v[p], v[p + 1]);
+                if MODE == TWO_TERM {
+                    (hi[j], lo[j]) = split_half(v[p], v[p + 1]);
+                } else {
+                    (hi[j], mid[j], lo[j]) = split(v[p], v[p + 1]);
+                }
             }
             #[unroll]
             for c in 0..FRAGMENTS {
                 let j = c / 4 * 2;
                 let w = [rhs[i][j][c % 4], rhs[i][j + 1][c % 4]];
                 unsafe {
-                    main[c] = mma_m16n8k16_f32_bf16(main[c], hi, w);
-                    let small = mma_m16n8k16_f32_bf16(carry[c], lo, w);
-                    carry[c] = mma_m16n8k16_f32_bf16(small, mid, w);
+                    if MODE == TWO_TERM {
+                        main[c] = mma_m16n8k16_f32_f16(main[c], hi, w);
+                        carry[c] = mma_m16n8k16_f32_f16(carry[c], lo, w);
+                    } else {
+                        let w = if MODE == RESTORE_BF16 {
+                            [restore(w[0], inverse), restore(w[1], inverse)]
+                        } else {
+                            w
+                        };
+                        main[c] = mma_m16n8k16_f32_bf16(main[c], hi, w);
+                        let small = mma_m16n8k16_f32_bf16(carry[c], lo, w);
+                        carry[c] = mma_m16n8k16_f32_bf16(small, mid, w);
+                    }
                 }
             }
         }
     }
 
     // Pack four adjacent channels per store in each 32-column stripe.
+    let mut peaks = [0.0f32; 4];
     let stride = FRAGMENTS as u32 * 32;
     #[unroll]
     for j in 0..FRAGMENTS {
@@ -411,12 +445,38 @@ unsafe fn project<const POST: bool, const FRAGMENTS: usize, const GATE: bool>(
         #[unroll]
         for c in 0..4 {
             let t = j / 4 * 4 + c;
-            partial[c] = main[t][j % 4] + carry[t][j % 4];
+            let base = main[t][j % 4];
+            let residual = carry[t][j % 4];
+            partial[c] = if MODE == TWO_TERM {
+                base + float::fma_rn_f32(base, CENTER, residual * (HIGH_SCALE / LOW_SCALE))
+            } else {
+                base + residual
+            };
+            if MODE == TWO_TERM {
+                peaks[c] = peaks[c].max(partial[c].abs());
+            }
         }
         let pos = warp * stride + j as u32 * 32 + lane;
         unsafe { *sums.add(pos as usize) = F32x4(partial) };
     }
-    thread::sync_threads();
+    if MODE == TWO_TERM {
+        // Vote while publishing the partials. Every thread makes the same
+        // decision and a rejected tile has not touched the destination.
+        static mut REJECT: SharedArray<U32x4, 1> = SharedArray::UNINIT;
+        let flags = unsafe { SharedArray::as_raw_mut_ptr(&raw mut REJECT) };
+        let peak = peaks[0].max(peaks[1]).max(peaks[2].max(peaks[3]));
+        let reject = warp::any(peak > ceiling);
+        if lane == 0 {
+            unsafe { *flags.cast::<u32>().add(warp as usize) = reject as u32 };
+        }
+        thread::sync_threads();
+        let v = unsafe { *flags }.0;
+        if (v[0] | v[1] | v[2] | v[3]) != 0 {
+            return false;
+        }
+    } else {
+        thread::sync_threads();
+    }
     let r = row + warp / 2 * 8;
     if r < m {
         let mut gate = [0.0; 4];
@@ -429,6 +489,12 @@ unsafe fn project<const POST: bool, const FRAGMENTS: usize, const GATE: bool>(
                 #[unroll]
                 for c in 0..4 {
                     result[c] += partial.0[c];
+                }
+            }
+            if MODE == TWO_TERM {
+                #[unroll]
+                for c in 0..4 {
+                    result[c] *= inverse * (1. / HIGH_SCALE);
                 }
             }
             if GATE {
@@ -473,4 +539,5 @@ unsafe fn project<const POST: bool, const FRAGMENTS: usize, const GATE: bool>(
             }
         }
     }
+    true
 }

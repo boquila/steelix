@@ -249,6 +249,45 @@ fn tall_post_prices_complete_waves_and_preserves_batches() -> Result<()> {
 }
 
 #[test]
+fn split_expansion_requires_idle_blocks_and_bounded_scratch() -> Result<()> {
+    use schedule::{ERF_GELU, GELU, MUL};
+
+    // 32 processors give three waves 96 slots. Split below 84 blocks.
+    for (m, k, n, post, processors, split) in [
+        (191u32, 784u32, 1664u32, GELU, 32, true),
+        (191, 784, 1664, ERF_GELU | fuse::BIAS_FIRST, 32, true),
+        (191, 784, 1792, GELU, 32, false),
+        (191, 784, 1660, GELU, 32, false),
+        (191, 848, 1664, GELU, 32, false),
+        (191, 784, 1664, MUL, 32, false),
+        (127, 784, 1728, GELU, 32, false),
+        (290, 784, 1664, GELU, 32, false),
+        (141, 4096, 8192, GELU, 160, false),
+    ] {
+        let blocks = m.div_ceil(64) * n.div_ceil(64);
+        let op = schedule::Launch {
+            entry: "matmul_post",
+            blocks,
+            threads: 128,
+            buffers: (0..6).collect(),
+            params: vec![m, k, n, post],
+            layout: None,
+        };
+        let (ops, scratch) = matrix::split(vec![op], 6, processors);
+        abi::verify(&[KERNELS], &ops)?;
+        if split {
+            assert_eq!(scratch, (m * n * 4) as usize);
+            assert_eq!((ops[0].entry, ops[0].blocks), ("matmul_split", blocks * 4));
+            assert_eq!(ops[1].entry, "matmul_finish_post");
+            assert_eq!(ops[1].params, [m * n, k, n, post]);
+        } else {
+            assert_eq!((ops.len(), scratch), (1, 0));
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn projection_requires_connected_steps_and_disjoint_writes() -> Result<()> {
     for residual in [false, true] {
         let p = projection(M, 320, N, residual);
@@ -419,6 +458,7 @@ fn projection_matches_unfused_cuda_for_partial_tiles_and_groups() -> Result<()> 
         (sm * 64 - 3, 272, 128),
         (sm * 64, 528, 256),
         (765, 1040, 1024),
+        (232, 816, 3072),
     ] {
         let x: Vec<_> = (0..m * k).map(|i| (i % 37) as f32 / 31. - 0.5).collect();
         for p in [
@@ -716,9 +756,8 @@ fn bias_tails_match_ordinary_products_across_group_boundaries() -> Result<()> {
     Ok(())
 }
 
-fn three_with_bias(left: bool) -> Plan {
-    // All three dimensions have partial final tiles.
-    let (m, k, n) = (149, 784, 788);
+fn three_with_bias(left: bool, m: usize, n: usize) -> Plan {
+    let k = 784;
     let len = m * n;
     let mul = |w, dst| Step {
         op: Op::MatMul { m, k, n },
@@ -765,7 +804,7 @@ fn three_with_bias(left: bool) -> Plan {
 #[test]
 fn grouped_bias_preserves_operand_order_and_requires_independent_outputs() -> Result<()> {
     for left in [false, true] {
-        let p = three_with_bias(left);
+        let p = three_with_bias(left, 149, 788);
         let (_, counts) = fuse::consumers(&p);
         let plan = storage::prepare(ImportedPlan(p))?;
         let launches = || -> Result<_> { Ok(fuse::fuse(&counts, schedule::lower(&plan, &[])?.0)) };
@@ -776,6 +815,29 @@ fn grouped_bias_preserves_operand_order_and_requires_independent_outputs() -> Re
         assert_eq!(ops[0].params, [149, 784, 788, if left { 160 } else { 128 }]);
         assert_eq!(ops[0].blocks, 3 * 3 * 13);
         assert_eq!(ops[0].buffers, [0, 1, 2, 3, 4, 5, 8, 9, 10]);
+        // All widths use 13 column tiles. The taller grid has 78 blocks per batch.
+        for (batch, n, processors, tall) in [
+            (1, 832, 13, true),
+            (1, 832, 12, false),
+            (1, 832, 14, false),
+            (2, 832, 26, true),
+            (2, 828, 13, false),
+        ] {
+            let mut raw = launches()?;
+            for op in &mut raw {
+                op.params[2] = n;
+                op.blocks *= batch;
+            }
+            let (ops, space) = matrix::split(raw, plan.slots.len(), processors);
+            abi::verify(&[KERNELS], &ops)?;
+            assert_eq!((ops.len(), space), (1, 0));
+            let (entry, tiles) = if tall {
+                ("matmul_three_bias_tall", 78)
+            } else {
+                ("matmul_three_bias", 117)
+            };
+            assert_eq!((ops[0].entry, ops[0].blocks), (entry, tiles * batch));
+        }
         for case in 0..5 {
             let mut raw = launches()?;
             match case {
@@ -798,18 +860,17 @@ fn grouped_bias_preserves_operand_order_and_requires_independent_outputs() -> Re
 #[test]
 #[ignore = "requires an NVIDIA CUDA device"]
 fn grouped_bias_matches_separate_projections_bit_for_bit() -> Result<()> {
-    for left in [false, true] {
-        let p = three_with_bias(left);
+    for (m, n, left) in [
+        (149, 788, false),
+        (149, 788, true),
+        (1681, 960, false),
+        (1681, 960, true),
+    ] {
+        let p = three_with_bias(left, m, n);
         let mut together = Cuda.compile_imported(ImportedPlan(p.clone()))?;
         let mut separate = Cuda.compile(&p)?;
         let mut x = constant(p.slots[0].size, 19).initial.unwrap();
-        let outputs = || -> Result<Vec<_>> {
-            p.outputs
-                .iter()
-                .map(|&id| Tensor::from_array(([149, 788], vec![f32::NAN; p.slots[id].size])))
-                .collect()
-        };
-        let (mut a, mut b) = (outputs()?, outputs()?);
+        let (mut a, mut b) = (outputs(&p)?, outputs(&p)?);
         for _ in 0..2 {
             together.run(&x, &mut a)?;
             separate.run(&x, &mut b)?;
