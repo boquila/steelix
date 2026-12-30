@@ -154,6 +154,8 @@ For new models, the two WebGPU paths run the same executable with default operat
 
 ### ONNX Runtime CUDA
 
+The [ONNX Runtime CUDA archive](../../docs/ort-cuda.json.gz) covers 520 cases outside the README. Each case is one study, model and batch size. The [README results](../../docs/performance-comparison.json) contain the other 15 cases.
+
 Preview missing timings without running models. Remove `--plan` to measure only those cases.
 
 ```sh
