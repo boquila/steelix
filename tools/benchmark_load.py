@@ -23,6 +23,26 @@ class Utilization(ctypes.Structure):
     _fields_ = [("gpu", ctypes.c_uint), ("memory", ctypes.c_uint)]
 
 
+class _FieldValue(ctypes.Structure):
+    """NVML nvmlFieldValue_t with the unsigned 32-bit member of nvmlValue_t."""
+
+    _fields_ = [
+        ("field_id", ctypes.c_uint), ("scope_id", ctypes.c_uint),
+        ("timestamp", ctypes.c_longlong), ("latency", ctypes.c_longlong),
+        ("kind", ctypes.c_int), ("status", ctypes.c_int),
+        ("value", ctypes.c_uint), ("_padding", ctypes.c_uint),
+    ]
+
+
+def _instant_power(lib, handle):
+    query = getattr(lib, "nvmlDeviceGetFieldValues", None)
+    if query:
+        field = _FieldValue(field_id=186)  # NVML_FI_DEV_POWER_INSTANT, GPU scope
+        if (query(handle, 1, ctypes.byref(field)) == 0 and field.status == 0
+                and field.kind == 1 and 0 < field.value < 0xFFFFFFFF):
+            return field.value
+
+
 def _gpu_readers(lib, handle):
     readers = {}
     utilization = getattr(lib, "nvmlDeviceGetUtilizationRates", None)
@@ -40,6 +60,11 @@ def _gpu_readers(lib, handle):
     limit = ctypes.c_uint()
     if power and default and default(handle, ctypes.byref(limit)) == 0 and 0 < limit.value < 0xFFFFFFFF:
         def gpu_power_pct():
+            # The rolling average can peak after a short benchmark exits.
+            # Prefer the live reading when supported. Keep the aggregate
+            # counter for drivers without the field interface.
+            if (milliwatts := _instant_power(lib, handle)) is not None:
+                return 100 * milliwatts / limit.value
             usage = ctypes.c_uint()
             if power(handle, ctypes.byref(usage)) == 0 and usage.value < 0xFFFFFFFF:
                 return 100 * usage.value / limit.value

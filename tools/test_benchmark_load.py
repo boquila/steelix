@@ -319,6 +319,32 @@ class LoadTests(unittest.TestCase):
         driver.nvmlDeviceGetPowerUsage = Mock(return_value=3)
         self.assertIsNone(load._gpu_readers(driver, None)["gpu_power_pct"]())
 
+    def test_live_gpu_power_precedes_stale_averages_and_checks_field_status(self):
+        def read_field(handle, count, ptr):
+            self.assertEqual((count, ptr._obj.field_id, ptr._obj.scope_id), (1, 186, 0))
+            ptr._obj.kind, ptr._obj.status, ptr._obj.value = sample
+            return result
+
+        def limit(handle, ptr):
+            ptr._obj.value = 360_000
+            return 0
+
+        def average(handle, ptr):
+            ptr._obj.value = 216_000
+            return 0
+
+        driver = SimpleNamespace(nvmlDeviceGetFieldValues=read_field,
+                                 nvmlDeviceGetPowerUsage=Mock(side_effect=average),
+                                 nvmlDeviceGetPowerManagementDefaultLimit=limit)
+        power = load._gpu_readers(driver, None)["gpu_power_pct"]
+        sample, result = (1, 0, 36_000), 0
+        self.assertEqual(power(), 10)
+        driver.nvmlDeviceGetPowerUsage.assert_not_called()
+        for sample in ((1, 3, 36_000), (0, 0, 36_000), (1, 0, 0), (1, 0, 0xFFFFFFFF)):
+            self.assertEqual(power(), 60)
+        sample, result = (1, 0, 36_000), 3
+        self.assertEqual(power(), 60)
+
 
 if __name__ == "__main__":
     unittest.main()
