@@ -65,12 +65,12 @@ Default ONNX Runtime CUDA vs ONNX Runtime CPU. Each batch counts separately, so 
 </details>
 
 <details>
-<summary>Method · 2026-12-29</summary>
+<summary>Method · 2026-12-30</summary>
 
 | Setting | Details |
 | --- | --- |
 | System | AMD Ryzen 9 9950X3D 16-Core Processor · Windows-11-10.0.26300-SP0. Steelix prefers separate cores sharing a cache. ONNX Runtime uses default thread placement. |
-| Steelix CUDA [`98fdbb6`](https://github.com/boquila/steelix/commit/98fdbb69be9436ecd0e75f93971e99f513001b63) | NVIDIA GeForce RTX 5080 (Vulkan HAL) · command replay. Shapes fixed at load. |
+| Steelix CUDA [`86b23cd`](https://github.com/boquila/steelix/commit/86b23cdce1c6ee1c0fd19db2630f371cc0eb6497) | NVIDIA GeForce RTX 5080 (Vulkan HAL) · command replay. Shapes fixed at load. |
 | ONNX Runtime `rel-1.31.0` | NVIDIA GeForce RTX 5080. Dynamic shapes except YOLO. |
 | Same graphs and inputs | FP32 images and audio. INT64 `input_ids` and `attention_mask`. |
 | YOLO26n-seg | Unranked detections, mask prototypes. Reshape and resize constants adjusted at batches 4 and 8. All file hashes matched. |

@@ -982,18 +982,18 @@
     "exit_code": 1,
     "counts": {
       "both zero": 234,
-      "loss": 126
+      "loss": 114
     },
     "studies": [
       {
         "source": "performance-comparison.json",
         "revisions": [
           "6100b837b3fd51c5490d706bbddaac833b181b1a",
-          "98fdbb69be9436ecd0e75f93971e99f513001b63"
+          "86b23cdce1c6ee1c0fd19db2630f371cc0eb6497"
         ],
         "counts": {
           "both zero": 234,
-          "loss": 126
+          "loss": 114
         },
         "findings": [
           {
@@ -1116,48 +1116,9 @@
               "EmbeddingGemma 300M Steelix CUDA vs Steelix CPU batch 1",
               "EmbeddingGemma 300M Steelix CUDA vs Steelix CPU batch 4",
               "EmbeddingGemma 300M Steelix CUDA vs Steelix CPU batch 8",
+              "Perch v2 Steelix CUDA vs Steelix CPU batch 8",
               "SpeciesNet v4.0.0a Steelix CUDA vs Steelix CPU batch 1",
               "SpeciesNet v4.0.0a Steelix CUDA vs Steelix CPU batch 4"
-            ]
-          },
-          {
-            "status": "loss",
-            "metrics": [
-              "mean_ms",
-              "median_ms",
-              "p95_ms",
-              "p99_ms",
-              "ram",
-              "samples_per_second",
-              "vram"
-            ],
-            "cases": [
-              "DINOv3 ViT-S/16 Steelix CUDA vs Steelix WGPU (Vulkan) batch 8",
-              "YOLO26n-seg Steelix CUDA vs Steelix WGPU (Vulkan) batch 1"
-            ]
-          },
-          {
-            "status": "loss",
-            "metrics": [
-              "mean_ms",
-              "p95_ms",
-              "ram",
-              "samples_per_second",
-              "vram"
-            ],
-            "cases": [
-              "YOLO26n-seg Steelix CUDA vs Steelix WGPU (Vulkan) batch 8"
-            ]
-          },
-          {
-            "status": "loss",
-            "metrics": [
-              "median_ms",
-              "ram",
-              "vram"
-            ],
-            "cases": [
-              "DINOv3 ViT-S/16 Steelix CUDA vs Steelix WGPU (Vulkan) batch 4"
             ]
           },
           {
@@ -1167,7 +1128,6 @@
             ],
             "cases": [
               "Perch v2 Steelix CUDA vs Steelix CPU batch 4",
-              "Perch v2 Steelix CUDA vs Steelix CPU batch 8",
               "SpeciesNet v4.0.0a Steelix CUDA vs ONNX Runtime WebGPU/D3D12 batch 4",
               "SpeciesNet v4.0.0a Steelix CUDA vs ONNX Runtime WebGPU/D3D12 batch 8",
               "SpeciesNet v4.0.0a Steelix CUDA vs ONNX Runtime WebGPU/Vulkan batch 4",
@@ -1190,6 +1150,8 @@
               "DINOv3 ViT-S/16 Steelix CUDA vs ONNX Runtime WebGPU/Vulkan batch 4",
               "DINOv3 ViT-S/16 Steelix CUDA vs ONNX Runtime WebGPU/Vulkan batch 8",
               "DINOv3 ViT-S/16 Steelix CUDA vs Steelix WGPU (Vulkan) batch 1",
+              "DINOv3 ViT-S/16 Steelix CUDA vs Steelix WGPU (Vulkan) batch 4",
+              "DINOv3 ViT-S/16 Steelix CUDA vs Steelix WGPU (Vulkan) batch 8",
               "EmbeddingGemma 300M Steelix CUDA vs Steelix WGPU (Vulkan) batch 1",
               "EmbeddingGemma 300M Steelix CUDA vs Steelix WGPU (Vulkan) batch 4",
               "EmbeddingGemma 300M Steelix CUDA vs Steelix WGPU (Vulkan) batch 8",
@@ -1203,7 +1165,9 @@
               "SpeciesNet v4.0.0a Steelix CUDA vs Steelix WGPU (Vulkan) batch 8",
               "YOLO26n-seg Steelix CUDA vs ONNX Runtime WebGPU/D3D12 batch 1",
               "YOLO26n-seg Steelix CUDA vs ONNX Runtime WebGPU/Vulkan batch 1",
-              "YOLO26n-seg Steelix CUDA vs Steelix WGPU (Vulkan) batch 4"
+              "YOLO26n-seg Steelix CUDA vs Steelix WGPU (Vulkan) batch 1",
+              "YOLO26n-seg Steelix CUDA vs Steelix WGPU (Vulkan) batch 4",
+              "YOLO26n-seg Steelix CUDA vs Steelix WGPU (Vulkan) batch 8"
             ]
           },
           {
@@ -1226,6 +1190,7 @@
               "EmbeddingGemma 300M Steelix CUDA vs Steelix WGPU (Vulkan) batch 1 to 8",
               "Perch v2 Steelix CUDA vs ONNX Runtime WebGPU/Vulkan batch 1 to 4",
               "Perch v2 Steelix CUDA vs ONNX Runtime WebGPU/Vulkan batch 1 to 8",
+              "Perch v2 Steelix CUDA vs Steelix WGPU (Vulkan) batch 1 to 8",
               "SpeciesNet v4.0.0a Steelix CUDA vs ONNX Runtime WebGPU/D3D12 batch 1 to 4",
               "SpeciesNet v4.0.0a Steelix CUDA vs ONNX Runtime WebGPU/D3D12 batch 1 to 8",
               "SpeciesNet v4.0.0a Steelix CUDA vs ONNX Runtime WebGPU/Vulkan batch 1 to 4",

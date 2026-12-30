@@ -6,7 +6,7 @@
 
 - 2026-12-29 ([6100b83](https://github.com/boquila/steelix/commit/6100b837b3fd51c5490d706bbddaac833b181b1a)) · ONNX Runtime CPU and WebGPU, Steelix CPU and WGPU
 
-Within Steelix, CUDA won 12/15 against Steelix WGPU (Vulkan) and 15/15 against Steelix CPU.
+Within Steelix, CUDA won 15/15 against Steelix WGPU (Vulkan) and 15/15 against Steelix CPU.
 The test used NVIDIA GeForce RTX 5080 and AMD Ryzen 9 9950X3D 16-Core Processor with 8 benchmark threads.
 
 CUDA exceeded the per-value tolerance for 795 of 1,277,952 EmbeddingGemma token values. For each token (a piece of text), the 768 values passed the error and similarity checks as a group.
@@ -51,7 +51,7 @@ Across the three batches, all 1,629 candidate boxes with a top class score of at
 
 - A batch groups inputs in one call. An input is an image, a five-second audio clip or a text passage.
 - The WebGPU ratio divides each median rate by the best available ONNX Runtime WebGPU median for the same model and batch. A ratio of 1× means equal throughput. Ratios share one scale. Time and throughput scales vary by model.
-- Steelix CUDA [`98fdbb69`](https://github.com/boquila/steelix/commit/98fdbb69be9436ecd0e75f93971e99f513001b63) and ONNX Runtime used the [same verified models and inputs](../tools/study.json). ONNX Runtime 1.27.0 CPU supplied the reference answers. Steelix looked up EmbeddingGemma tokens on the CPU before uploading them. [CUDA matrix precision](runtime.md#cuda) includes 32-bit accumulation on Tensor Cores when weights fit exactly in BF16.
+- Steelix CUDA [`86b23cdc`](https://github.com/boquila/steelix/commit/86b23cdce1c6ee1c0fd19db2630f371cc0eb6497) and ONNX Runtime used the [same verified models and inputs](../tools/study.json). ONNX Runtime 1.27.0 CPU supplied the reference answers. Steelix looked up EmbeddingGemma tokens on the CPU before uploading them. [CUDA matrix precision](runtime.md#cuda) includes 32-bit accumulation on Tensor Cores when weights fit exactly in BF16.
 - Accuracy checks ran before timing. The CUDA driver could reuse compiled kernels from its cache. A first run with an empty cache can take longer.
 - Each timing is the median across three trials of 100 calls after ten warm-up calls. Memory and allocations use separate passes. GPU utilization readings were incomplete. CPU load and GPU board power were also sampled.
 - Rust counts allocations in Rust code. Microsoft AddressSanitizer (ASan) counts heap requests it can observe, including resizes. These counts overlap. Drivers may bypass ASan.

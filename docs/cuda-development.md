@@ -1,22 +1,22 @@
 # Steelix CUDA performance and correctness
 
-**Steelix CUDA processed more inputs per second in 14 of 15 cases.** EmbeddingGemma at batch 4 fell 0.11%. Small differences can change between runs on this shared RTX 5080.
+**Steelix CUDA led on throughput in all 15 README cases** against Steelix WGPU (Vulkan) and default ONNX Runtime CUDA. It used more RAM and video memory than WGPU. ONNX Runtime CUDA gained more from batching in eight of ten comparisons. The CUDA runs used the same RTX 5080 at different times.
 
 [Throughput and first results](cuda.md) · [Seven-backend overview](performance-comparison.md) · [Compare selected models](../tools/ultralytics/README.md#compare-selected-models) · [Use CUDA from Rust](runtime.md#cuda)
 
-### What changed in [`98fdbb6`](https://github.com/boquila/steelix/commit/98fdbb69be9436ecd0e75f93971e99f513001b63)
+### What changed in [`86b23cd`](https://github.com/boquila/steelix/commit/86b23cdce1c6ee1c0fd19db2630f371cc0eb6497)
 
-Steelix CUDA now handles some narrow layers in blocks of 32 columns instead of 64. This cuts the work spent on empty columns. Some image filters also process four terms per loop. For models that return images or masks, it can also process several images together and copy results straight into reusable output buffers. [Memory limits and fallback](runtime.md#cuda)
+CUDA now runs independent parts of the network together. It combines more steps so the GPU spends less time copying intermediate results. Fourteen of 15 cases got faster. The small drop on Perch v2 did not repeat consistently.
 
-Change in Steelix CUDA inputs per second from [the previous measurements at `6100b83`](https://github.com/boquila/steelix/blob/4048fe768b92e0fb54533e95ffd9d93da75a0b8c/docs/performance-comparison.json) to [this run](performance-comparison.json). Higher is better. Each full block is 0.5 percentage points.
+Throughput change from [`98fdbb6`](https://github.com/boquila/steelix/blob/0144383cdbcfa1d479ce9cdd89b2d54637f77244/docs/performance-comparison.json) to [this run](performance-comparison.json). Higher is better. Each full block is two percentage points.
 
 ```text
                   Batch 1               Batch 4               Batch 8
-YOLO26n-seg      │█████████▏ +4.58%   │████████▍  +4.19%   │█████▏     +2.57%
-SpeciesNet       │██████▋    +3.32%   │██▉        +1.41%   │███▉       +1.95%
-DINOv3           │█████████▊ +4.90%   │███▏       +1.55%   │██▋        +1.28%
-Perch v2         │▍          +0.17%   │████       +1.99%   │██▏        +1.05%
-EmbeddingGemma   │▏          +0.08%  ▎│           -0.11%   │██▎        +1.14%
+YOLO26n-seg      │█████████▊ +19.39%   │█████▍     +10.70%   │████▋       +9.18%
+SpeciesNet       │▏           +0.36%   │█▉          +3.63%   │█▍          +2.69%
+DINOv3           │█▋          +3.32%   │██▏         +4.28%   │██▊         +5.60%
+Perch v2         │█▉          +3.74%   │▌           +1.01%  ▏│            -0.32%
+EmbeddingGemma   │█▊          +3.39%   │█▌          +2.92%   │▋           +1.15%
 ```
 
 **Both warm allocation checks recorded zero in all 15 cases.** After ten warm-ups, separate processes counted Rust allocations and Windows AddressSanitizer heap requests for 100 calls each. These counters overlap and can miss internal driver activity. [Peak memory and allocation charts](cuda.md)
@@ -26,13 +26,15 @@ The CPU prepares inputs, including the text lookup. After upload, Steelix runs t
 <details>
 <summary>How the latest measurements were checked</summary>
 
-The five models used the same graphs, inputs, Windows machine and driver. Only Steelix CUDA ran again. Steelix CPU and WGPU (Vulkan) and ONNX Runtime CPU and WebGPU retain their [`6100b83` measurements](performance-comparison.csv). ONNX Runtime CUDA retains its separate [`1d40f19` run](https://github.com/boquila/steelix/commit/1d40f19448c635efe9d9ca758d01b146c646d451). The driver could reuse compiled kernels. The model output checks matched the previous CUDA checks in all 15 cases.
+The five models used the same graphs, inputs, Windows machine and driver. Only Steelix CUDA ran again. Steelix CPU and WGPU (Vulkan) and ONNX Runtime CPU and WebGPU retain their [`6100b83` measurements](performance-comparison.csv). ONNX Runtime CUDA retains its separate [`1d40f19` run](https://github.com/boquila/steelix/commit/1d40f19448c635efe9d9ca758d01b146c646d451). The driver could reuse compiled kernels.
 
-We sampled CPU use and GPU board power around each timing. Windows reported zero GPU utilization even during CUDA work, so other GPU activity cannot be ruled out. We repeated any timing with CPU readings above 20%. Three trials exceeded that threshold. They remain in the [raw data](performance-comparison.json) under `excluded_for_cpu_over_20_pct`. The peak reading during the 45 retained timings was 19.6%.
+Steelix CUDA’s output checks matched the previous build in all 15 cases. Some EmbeddingGemma values exceeded the individual limit. Every vector passed the group checks. ONNX Runtime CUDA exceeded the CPU tolerance in all 15 cases. Its original runs did not measure RAM, video memory or allocations. [Output differences](performance-comparison.md#output-differences)
 
-The small EmbeddingGemma drop at batch 4 did not repeat consistently. In [four additional pairs](cuda-followup.json.gz) of 100 calls each, we alternated which build ran first. Each won twice. The median throughput of the newer build was 0.13% higher. The chart keeps the original result.
+We sampled CPU use and GPU board power around each timing. CPU use peaked at 17.4% across 45 timings. Windows reported zero GPU utilization even during CUDA work, so other GPU activity cannot be ruled out.
 
-CUDA led Steelix WGPU in 12 settings. WGPU led on YOLO26n-seg at batches 1 and 8 and DINOv3 at batch 8. CUDA loaded faster and returned its first result sooner in all 15 settings. It also used more system RAM and video memory in each case.
+Perch v2 at batch 8 lost 0.32% in the main study. In [four additional pairs](cuda-perch-repeat.json.gz) of 100 calls each, we alternated which build ran first. Median throughput differed by less than 0.01%. The chart keeps the original result.
+
+[Previous CUDA changes and measurements](https://github.com/boquila/steelix/blob/0144383cdbcfa1d479ce9cdd89b2d54637f77244/docs/cuda-development.md)
 
 </details>
 
@@ -193,13 +195,13 @@ Every affected Steelix pose score was below 0.000046. Changing only the ONNX Run
 
 In the five-model study, ONNX Runtime gained more from batching in 17 comparisons with Steelix CPU and WGPU. Four were on CPU, eight on WebGPU with Vulkan and five on WebGPU with Direct3D 12. All 45 ties were zero allocation counts.
 
-The CUDA check recorded 126 losses across individual metrics.
+The CUDA check recorded 114 losses across individual metrics. It compares Steelix CUDA against Steelix CPU, Steelix WGPU and the two ONNX Runtime WebGPU paths.
 
-- Against Steelix WGPU (Vulkan), CUDA lost three times each on throughput, average time, median time and p95, twice on p99, six on batch scaling and 15 each on RAM and video memory.
-- Against Steelix CPU, CUDA lost 12 times on loading, seven on time to first result and 15 on RAM.
+- Against Steelix WGPU (Vulkan), CUDA lost seven times on batch scaling and 15 each on RAM and video memory.
+- Against Steelix CPU, CUDA lost 13 times on loading, seven on time to first result and 15 on RAM.
 - Against ONNX Runtime WebGPU (Vulkan), CUDA lost ten times on batch scaling, seven on RAM and six on video memory. On Direct3D 12 the counts were six, eight and five.
 
-The CUDA check recorded 234 ties, all at zero allocations. Neither check had a missing result or a nonzero tie in the new study. Batch scaling measures how much faster a backend gets when it handles several inputs at once. A smaller gain can still leave it faster overall.
+The CUDA check recorded 234 ties, all at zero allocations. Neither check had a missing result or a nonzero tie in the five-model study for the backends it scored. Batch scaling measures how much faster a backend gets when it handles several inputs at once. A smaller gain can still leave it faster overall.
 
 <details>
 <summary>Results carried forward from earlier studies</summary>
