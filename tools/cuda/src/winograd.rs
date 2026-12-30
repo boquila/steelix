@@ -130,13 +130,12 @@ pub unsafe fn wino_small_short(
     unsafe { convolve::<16, 4, false, 1>(x, weights, bias, x, out, tiles, h, w, k, n, kind) };
 }
 
-// Only the large eight-tile variants are eligible. The ordinary kernels
-// neither load a skip vector nor branch on activation codes.
+// Compile out the skip load and add entirely for the ordinary kernels.
 macro_rules! residual {
-    ($entry:ident, $n:literal) => {
+    ($entry:ident, $n:literal, $tiles:literal) => {
         /// # Safety
-        /// Same buffers and launch as the eight-tile kernel with this
-        /// output width. The skip tensor has the output shape and must
+        /// Same buffers and launch as the corresponding kernel without
+        /// the suffix. The skip tensor has the output shape and must
         /// be 16-byte aligned and disjoint from the destination.
         #[kernel]
         pub unsafe fn $entry(
@@ -153,15 +152,31 @@ macro_rules! residual {
             kind: u32,
         ) {
             unsafe {
-                convolve::<$n, 8, true, 1>(x, weights, bias, skip, out, tiles, h, w, k, n, kind)
+                convolve::<$n, $tiles, true, 1>(
+                    x, weights, bias, skip, out, tiles, h, w, k, n, kind,
+                )
             };
         }
     };
 }
 
-residual!(wino_short_add, 16);
-residual!(wino_fused_add, 32);
-residual!(wino_wide_add, 64);
+residual!(wino_short_add, 16, 8);
+residual!(wino_fused_add, 32, 8);
+residual!(wino_wide_add, 64, 8);
+residual!(wino_small_short_add, 16, 4);
+residual!(wino_small_add, 32, 4);
+
+#[device]
+unsafe fn store<const ADD: bool>(out: *mut f32, skip: *const f32, dst: u32, mut pixel: [f32; 4]) {
+    if ADD {
+        let lhs = unsafe { *skip.cast::<F32x4>().add(dst as usize) };
+        #[unroll]
+        for c in 0..4 {
+            pixel[c] = cuda_device::float::add_rn_f32(lhs.0[c], pixel[c]);
+        }
+    }
+    unsafe { *out.cast::<F32x4>().add(dst as usize) = F32x4(pixel) };
+}
 
 // Each thread accumulates four channels per panel in one transform
 // plane. A second panel shares the input loads and both barriers.
@@ -357,7 +372,7 @@ unsafe fn convolve<const N: u32, const TILES: usize, const ADD: bool, const PANE
                 let value = inverse(rows[0][c], rows[1][c], rows[2][c], y);
                 pixel[c] = activate(fma_rn_f32(value, 65536., b.0[c]), kind);
             }
-            unsafe { *out.cast::<F32x4>().add(base as usize) = F32x4(pixel) };
+            unsafe { store::<ADD>(out, skip, base, pixel) };
         }
         return;
     }
@@ -404,14 +419,7 @@ unsafe fn convolve<const N: u32, const TILES: usize, const ADD: bool, const PANE
             for y in 0..2 {
                 if top + (y as u32) < h && left + (x as u32) < w {
                     let dst = base + (y as u32 * w + x as u32) * outputs;
-                    if ADD {
-                        let lhs = unsafe { *skip.cast::<F32x4>().add(dst as usize) };
-                        #[unroll]
-                        for c in 0..4 {
-                            pixels[y][c] = cuda_device::float::add_rn_f32(lhs.0[c], pixels[y][c]);
-                        }
-                    }
-                    unsafe { *out.cast::<F32x4>().add(dst as usize) = F32x4(pixels[y]) };
+                    unsafe { store::<ADD>(out, skip, dst, pixels[y]) };
                 }
             }
         }

@@ -28,19 +28,52 @@ pub(super) fn planar_rgb(plan: &mut Plan, ops: &mut Vec<Launch>) {
     let [permute, conv, ..] = &mut ops[..] else {
         return;
     };
-    let [_, h, w, channels] = c.input;
-    if permute.entry == "permute"
-        && matches!(conv.entry, "conv_rgb" | "conv_rgb6" | "conv_rgb7")
-        && first.src == [plan.input]
-        && second.src[0] == first.dst
-        && shape.as_slice() == c.input
-        && channels == 3
-        && strides.as_slice() == [3 * h * w, w, 1, h * w]
+    let &[batch, h, w, 3] = shape.as_slice() else {
+        return;
+    };
+    if permute.entry != "permute"
+        || first.src != [plan.input]
+        || second.src[0] != first.dst
+        || conv.buffers.first() != Some(&first.dst)
+        || strides.as_slice() != [3 * h * w, w, 1, h * w]
     {
-        plan.input = first.dst;
-        conv.params[3] = 1;
-        ops.remove(0);
+        return;
     }
+    match conv.entry {
+        "conv_rgb" | "conv_rgb6" | "conv_rgb7" if shape.as_slice() == c.input => {
+            conv.params[3] = 1;
+        }
+        "conv_patches" => {
+            // Lowering folds each complete horizontal strip into channels.
+            // Use the resulting launch dimensions for either an ordinary
+            // RGB convolution or a graph that already folded those strips.
+            let (cols, channels) = (conv.params[2], conv.params[3]);
+            let kw = channels / 3;
+            let (pixels, n) = (conv.params[0], conv.params[6]);
+            if (c.input[0], c.input[1]) != (batch, h)
+                || !channels.is_multiple_of(48)
+                || cols.checked_mul(kw) != Some(w as u32)
+                || pixels < 512
+                || n < 256
+            {
+                return;
+            }
+            conv.entry = "conv_patches_rgb";
+            conv.blocks = pixels.div_ceil(32) * n.div_ceil(64);
+            conv.params = vec![
+                pixels,
+                h as u32,
+                w as u32,
+                c.kernel[0] as u32,
+                kw,
+                n,
+                conv.params[14],
+            ];
+        }
+        _ => return,
+    }
+    plan.input = first.dst;
+    ops.remove(0);
 }
 
 // The column mean uses the same warp sum and rounded FP32 division.
@@ -572,13 +605,12 @@ fn chain(a: &Launch, rest: &[Launch], counts: &[usize]) -> Option<(Launch, usize
     if a.entry == "resize" && b.entry == "matmul_join" {
         return resized_join(a, b).map(|op| (op, 1));
     }
-    // Keep short grids available to the four-tile scheduler. The result
-    // of the activation is the right operand, just as in binary_rows.
+    // Narrow layers can also fold a skip into a four-tile block.
+    // Leave wider expansions available to the dual-panel scheduler.
     if b.entry == "binary_rows"
-        && a.blocks >= 512
         && matches!(a.entry, "wino_short" | "wino_fused" | "wino_wide")
         && let &[tiles, h, w, k, n, _] = a.params.as_slice()
-        && k > 32
+        && ((a.blocks >= 512 && k > 32) || (k <= 64 && (n <= 32 || n <= k)))
         && let &[len, ADD, left, right] = b.params.as_slice()
         && len == left
         && len == right
@@ -974,6 +1006,126 @@ fn gated_projection(scale: &Launch, product: &Launch, add: &Launch) -> Option<La
     })
 }
 
+// Select rows only after proving both projections use packed panels. Even
+// one selected row keeps the four-warp reduction and the fused operand order.
+pub(super) fn select_panels(plan: &mut Plan, uses: &[usize], ops: &mut [Launch]) {
+    for end in 4..ops.len() {
+        if ops[end].entry != "gather" {
+            continue;
+        }
+        let (before, tail) = ops.split_at_mut(end - 4);
+        let (chain, after) = tail.split_at_mut(5);
+        let [first, up, down, last, pick] = chain else {
+            unreachable!()
+        };
+        if !matches!(first.entry, "layer_norm_short" | "layer_norm_unrolled")
+            || first.entry != last.entry
+            || up.entry != "matmul_panels_post"
+            || down.entry != up.entry
+        {
+            continue;
+        }
+        let &[len, tokens, width, count, 0] = pick.params.as_slice() else {
+            continue;
+        };
+        let &[rows, k, hidden, 0, gelu] = up.params.as_slice() else {
+            continue;
+        };
+        let &[r, h, n, 0, post] = down.params.as_slice() else {
+            continue;
+        };
+        if rows < 256
+            || count == 0
+            || count > tokens / 2
+            || !rows.is_multiple_of(tokens)
+            || k != width
+            || (r, h, n) != (rows, hidden, width)
+            || first.params[..2] != [rows, width]
+            || last.params[..2] != [rows, width]
+            || !matches!(gelu & !BIAS_FIRST, GELU | ERF_GELU)
+            || post & !(BIAS_FIRST | SKIP_FIRST) != ADD
+        {
+            continue;
+        }
+        let keep = rows / tokens * count;
+        let x = first.buffers[0];
+        let a = first.buffers[3];
+        let b = up.buffers[5];
+        let c = down.buffers[5];
+        let d = last.buffers[3];
+        let selected = pick.buffers[2];
+        // The extra pointers are the unused comparison flags and, on GELU,
+        // the unused residual. Both norm parameters and biases are per channel.
+        let fixed = |id: usize, n: u32| {
+            plan.slots[id]
+                .initial
+                .as_ref()
+                .is_some_and(|v| v.len() == n as usize)
+        };
+        if len != keep * width
+            || [up.buffers[0], up.buffers[2], up.buffers[4]] != [a, a, up.buffers[3]]
+            || [down.buffers[0], down.buffers[2], down.buffers[4]] != [b, b, x]
+            || last.buffers[0] != c
+            || pick.buffers[0] != d
+            || !fixed(up.buffers[3], hidden)
+            || !fixed(down.buffers[3], width)
+            || [
+                first.buffers[1],
+                first.buffers[2],
+                last.buffers[1],
+                last.buffers[2],
+            ]
+            .iter()
+            .any(|&id| !fixed(id, width))
+        {
+            continue;
+        }
+        let index = &plan.slots[pick.buffers[1]];
+        if !index.initial.as_ref().is_some_and(|ids| {
+            ids.len() == count as usize
+                && ids.iter().all(|v| {
+                    v.fract() == 0.
+                        && f64::from(*v) >= -f64::from(tokens)
+                        && f64::from(*v) < f64::from(tokens)
+                })
+        }) {
+            continue;
+        }
+        let private = [a, b, c, d];
+        if private
+            .iter()
+            .any(|&id| uses[id] != 1 || plan.slots[id].initial.is_some())
+            || private.contains(&x)
+            || private.contains(&selected)
+            || before
+                .iter()
+                .chain(after.iter())
+                .any(|op| op.buffers.iter().any(|id| private.contains(id)))
+        {
+            continue;
+        }
+        // Use the private final norm slot for the selected input. Both
+        // consumers, including the skip, now see the identical sequence.
+        pick.buffers[0] = x;
+        pick.buffers[2] = d;
+        first.buffers[0] = d;
+        down.buffers[4] = d;
+        last.buffers[3] = selected;
+        for norm in [first, last] {
+            norm.params[0] = keep;
+            norm.blocks = keep.div_ceil(4);
+        }
+        for op in [up, down] {
+            op.params[0] = keep;
+            op.blocks = keep.div_ceil(16) * (op.params[2] / 32);
+        }
+        for id in private {
+            plan.slots[id].size = (keep * if id == b { hidden } else { width }) as usize;
+        }
+        chain.rotate_right(1);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1120,6 +1272,128 @@ mod tests {
             if keep_permuted {
                 assert_eq!(out.last().unwrap().as_slice()[1], x[h * w]);
             }
+        }
+        Ok(())
+    }
+
+    fn patch_plan(b: usize, oh: usize, ow: usize, kw: usize, n: usize) -> Plan {
+        use crate::backend::{Activation, Conv};
+        let (h, w) = (oh * 3, ow * kw);
+        let len = b * h * w * 3;
+        let output = [b, oh, ow, n];
+        let empty = |size| Slot {
+            size,
+            initial: None,
+        };
+        let weights = |size| Slot {
+            size,
+            initial: Some((0..size).map(|i| (i % 103) as f32 / 119. - 0.4).collect()),
+        };
+        Plan {
+            slots: vec![
+                empty(len),
+                empty(len),
+                weights(9 * kw * n),
+                weights(n),
+                empty(b * oh * ow * n),
+            ],
+            input: 0,
+            input_shape: vec![b, 3, h, w],
+            outputs: vec![4],
+            output_shapes: vec![output.to_vec()],
+            steps: vec![
+                Step {
+                    op: Op::Permute {
+                        shape: vec![b, h, w, 3],
+                        strides: vec![3 * h * w, w, 1, h * w],
+                    },
+                    src: vec![0],
+                    dst: 1,
+                    len,
+                },
+                Step {
+                    op: Op::Conv(Conv {
+                        input: [b, h, w, 3],
+                        output,
+                        kernel: [3, kw],
+                        stride: [3, kw],
+                        pad: [0, 0],
+                        groups: 1,
+                        activation: Activation::Silu,
+                    }),
+                    src: vec![1, 2, 3],
+                    dst: 4,
+                    len: b * oh * ow * n,
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn planar_patch_projection_requires_complete_aligned_strips_and_a_large_grid() -> Result<()> {
+        use crate::cuda::{KERNELS, abi};
+        let lower = |mut p: Plan| -> Result<_> {
+            let mut ops = schedule::lower(&p, &[])?.0;
+            planar_rgb(&mut p, &mut ops);
+            abi::verify(&[KERNELS], &ops)?;
+            Ok((p.input, ops))
+        };
+        let (id, ops) = lower(patch_plan(3, 13, 15, 32, 260))?;
+        assert_eq!((id, ops.len()), (1, 1));
+        assert_eq!(ops[0].entry, "conv_patches_rgb");
+        assert_eq!(ops[0].buffers, [1, 2, 3, 4]);
+        assert_eq!(ops[0].params, [585, 39, 480, 3, 32, 260, 1]);
+        assert_eq!((ops[0].blocks, ops[0].threads), (95, 128));
+        assert_eq!(lower(patch_plan(2, 16, 16, 16, 256))?.0, 1);
+        let mut folded = patch_plan(2, 16, 16, 16, 256);
+        let Op::Conv(c) = &mut folded.steps[1].op else {
+            unreachable!()
+        };
+        c.input = [2, 48, 16, 48];
+        c.kernel[1] = 1;
+        c.stride[1] = 1;
+        assert_eq!(lower(folded)?.1[0].entry, "conv_patches_rgb");
+        assert_eq!(lower(patch_plan(1, 7, 73, 16, 256))?.0, 0);
+        assert_eq!(lower(patch_plan(2, 16, 16, 16, 252))?.0, 0);
+        // Same word count and channel stride, but folding across image rows.
+        let mut crossed = patch_plan(2, 16, 16, 16, 256);
+        let Op::Permute { shape, strides } = &mut crossed.steps[0].op else {
+            unreachable!()
+        };
+        shape[1] *= 2;
+        shape[2] /= 2;
+        strides[1] /= 2;
+        assert_eq!(lower(crossed)?.0, 0);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires an NVIDIA CUDA device"]
+    fn planar_patch_projection_matches_retained_permutation_bit_for_bit() -> Result<()> {
+        // Odd image height, two strips per patch row, partial M and N tiles.
+        let mut p = patch_plan(3, 13, 15, 32, 260);
+        let mut direct = Cuda.compile_imported(ImportedPlan(p.clone()))?;
+        p.outputs.push(1);
+        p.output_shapes.push(vec![3, 39, 480, 3]);
+        let mut x = (0..p.slots[0].size)
+            .map(|i| (i % 127) as f32 / 151. - 0.5)
+            .collect::<Vec<_>>();
+        let output = || Tensor::from_array(([3, 13, 15, 260], vec![f32::NAN; 585 * 260]));
+        let mut actual = [output()?];
+        let mut expected = [
+            output()?,
+            Tensor::from_array(([3, 39, 480, 3], vec![f32::NAN; x.len()]))?,
+        ];
+        let mut separate = Cuda.compile_imported(ImportedPlan(p))?;
+        for _ in 0..2 {
+            direct.run(&x, &mut actual)?;
+            separate.run(&x, &mut expected)?;
+            assert_eq!(expected[1].as_slice()[1], x[39 * 480]);
+            for (&a, &b) in actual[0].as_slice().iter().zip(expected[0].as_slice()) {
+                assert!(b.is_finite());
+                assert_eq!(a.to_bits(), b.to_bits());
+            }
+            x.reverse();
         }
         Ok(())
     }

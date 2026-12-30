@@ -462,3 +462,137 @@ pub unsafe fn conv_patches(
         }
     }
 }
+
+/// Project 32 patches by 64 output channels directly from a planar RGB image.
+/// Four lanes load a 16-pixel strip across all three color planes.
+///
+/// # Safety
+/// Launch ceil(pixels/32) * ceil(n/64) blocks of 128 threads. Input is
+/// [batch,3,h,w], output [batch,oh,ow,n]. Positive dimensions h=oh*kh,
+/// w=ow*kw, pixels=batch*oh*ow, kw divisible by 16 and n by four. Weights
+/// are [kh,kw,3,n] with n bias values. All buffers are 16-byte aligned,
+/// at most 2^28 floats each and disjoint from the output.
+#[kernel]
+pub unsafe fn conv_patches_rgb(
+    x: *const f32,
+    weights: *const f32,
+    bias: *const f32,
+    out: *mut f32,
+    pixels: u32,
+    h: u32,
+    w: u32,
+    kh: u32,
+    kw: u32,
+    n: u32,
+    kind: u32,
+) {
+    // Two stages of 48 input terms by 40 padded rows and 16 terms by 64 filters.
+    static mut INPUT: SharedArray<F32x2, 1920> = SharedArray::UNINIT;
+    static mut FILTER: SharedArray<F32x4, 512> = SharedArray::UNINIT;
+    let left = unsafe { SharedArray::as_raw_mut_ptr(&raw mut INPUT) };
+    let right = unsafe { SharedArray::as_raw_mut_ptr(&raw mut FILTER) };
+    let tid = thread::threadIdx_x();
+    let block = thread::blockIdx_x();
+    let across = n.div_ceil(64);
+    let row = block / across * 32;
+    let lane = tid % 16;
+    let group = tid / 16;
+    let col = block % across * 64 + 4 * lane;
+    let channel = col.min(n - 4);
+    let mut acc = [unsafe { (*bias.add(channel as usize).cast::<F32x4>()).0 }; 4];
+    let plane = h * w;
+    let ow = w / kw;
+    let pixel = (row + tid / 4).min(pixels - 1);
+    // The flattened patch row includes the image index. Skip the other
+    // two color planes for every completed image.
+    let line = pixel / ow * kh;
+    let mut src = (line / h * 2 * h + line) * w + pixel % ow * kw + tid % 4 * 4;
+    let mut tap = group * n + channel;
+    let mut rgb = [F32x4([0.; 4]); 3];
+    let mut b = [F32x4([0.; 4]); 2];
+    #[unroll]
+    for c in 0..3 {
+        rgb[c] = unsafe { *x.add((src + c as u32 * plane) as usize).cast::<F32x4>() };
+    }
+    #[unroll]
+    for j in 0..2 {
+        let pos = tap + j as u32 * 8 * n;
+        b[j] = unsafe { *weights.add(pos as usize).cast::<F32x4>() };
+    }
+    let strips = kh * (kw / 16);
+    let mut offset = 0u32;
+    for strip in 0..strips {
+        let l = unsafe { left.add((strip % 2 * 960) as usize) };
+        // The extra eight rows in each column rotate the four interleaved lanes.
+        #[unroll]
+        for c in 0..3 {
+            #[unroll]
+            for i in 0..4 {
+                let pos = ((16 * c + 4 * i) as u32 + tid % 4) * 40 + tid / 4;
+                unsafe { *l.cast::<f32>().add(pos as usize) = rgb[c].0[i] };
+            }
+        }
+        if strip + 1 < strips {
+            offset += 16;
+            src += 16;
+            if offset == kw {
+                offset = 0;
+                src += w - kw;
+            }
+            #[unroll]
+            for c in 0..3 {
+                rgb[c] = unsafe { *x.add((src + c as u32 * plane) as usize).cast::<F32x4>() };
+            }
+        }
+        // Alternate both filter stages continuously, including across strips.
+        #[unroll]
+        for part in 0..3u32 {
+            let r = unsafe { right.add(((strip + part) % 2 * 256) as usize) };
+            #[unroll]
+            for j in 0..2 {
+                unsafe { *r.add(j * 128 + tid as usize) = b[j] };
+            }
+            thread::sync_threads();
+            if part < 2 || strip + 1 < strips {
+                tap += 16 * n;
+                #[unroll]
+                for j in 0..2 {
+                    let pos = tap + j as u32 * 8 * n;
+                    b[j] = unsafe { *weights.add(pos as usize).cast::<F32x4>() };
+                }
+            }
+            // Read the three planes in HWC order, preserving every FP32 FMA.
+            #[unroll]
+            for p in 0..16u32 {
+                let filter = unsafe { *r.add((p * 16 + lane) as usize) };
+                let term = part * 16 + p;
+                let column = term / 3;
+                let base = ((term % 3) * 16 + column % 4 * 4 + column / 4) * 20;
+                #[unroll]
+                for j in 0..2 {
+                    let a = unsafe { *l.add(base as usize + group as usize * 2 + j) };
+                    #[unroll]
+                    for i in 0..2 {
+                        #[unroll]
+                        for c in 0..4 {
+                            let s = &mut acc[2 * j + i][c];
+                            *s = fma_rn_f32(a.0[i], filter.0[c], *s);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    #[unroll]
+    for i in 0..4 {
+        let pixel = row + group * 4 + i as u32;
+        if pixel < pixels && col < n {
+            let mut v = acc[i];
+            #[unroll]
+            for c in 0..4 {
+                v[c] = activate(v[c], kind);
+            }
+            unsafe { *out.add((pixel * n + col) as usize).cast::<F32x4>() = F32x4(v) };
+        }
+    }
+}

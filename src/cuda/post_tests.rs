@@ -167,7 +167,7 @@ fn larger_projection_grids_keep_eight_rows_per_lane() -> Result<()> {
 
 #[test]
 fn wide_post_requires_full_columns_and_occupied_waves() -> Result<()> {
-    use schedule::{GELU, MUL};
+    use schedule::{ERF_GELU, GELU, MUL};
 
     // With 16 processors the first two waves need 14 and 28 wide tiles.
     for (tiles, k, n, post, wide) in [
@@ -178,6 +178,9 @@ fn wide_post_requires_full_columns_and_occupied_waves() -> Result<()> {
         (14, 272, 124, GELU, false),
         (27, 528, 128, GELU, false),
         (28, 528, 128, GELU, true),
+        (30, 528, 128, ERF_GELU, false),
+        (31, 528, 128, ERF_GELU, true),
+        (32, 528, 128, ERF_GELU, true),
     ] {
         let blocks = tiles * n.div_ceil(64);
         let op = schedule::Launch {

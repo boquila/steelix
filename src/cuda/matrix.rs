@@ -284,16 +284,18 @@ fn square_tile(op: &mut Launch, processors: u32) {
 }
 
 // Two adjacent column tiles can share their input rows. A short last
-// wave costs more than the saved loads, so require at least 7/8 occupancy
-// across the waves of 128-column blocks. Restrict this to GELU, where
-// the wider reduction shares input loads without another residual read.
+// wave can cost more than the saved loads. The longer erf activation
+// needs almost complete waves to benefit.
 fn wide_post(op: &mut Launch, processors: u32) {
+    use super::schedule::{ERF_GELU, GELU};
     let blocks = op.blocks / 2;
-    if op.params[3] == super::schedule::GELU
-        && op.params[1] > DOT_GROUP
-        && op.params[2].is_multiple_of(128)
-        && 8 * blocks >= 7 * blocks.next_multiple_of(processors)
-    {
+    let waves = blocks.next_multiple_of(processors);
+    let occupied = match op.params[3] {
+        GELU => 8 * blocks >= 7 * waves,
+        ERF_GELU => 32 * blocks >= 31 * waves,
+        _ => false,
+    };
+    if occupied && op.params[1] > DOT_GROUP && op.params[2].is_multiple_of(128) {
         op.entry = "matmul_wide_post";
         op.threads = 256;
         op.blocks = blocks;
@@ -593,9 +595,8 @@ pub(super) fn split(
         match op.entry {
             "matmul_post" => wide_post(&mut op, processors),
             "matmul_pipeline" | "matmul_join" => square_tile(&mut op, processors),
-            "wino_fused" | "wino_wide" | "wino_short" | "wino_short_add" => {
-                super::winograd::tune(&mut op, processors)
-            }
+            "wino_fused" | "wino_wide" | "wino_short" | "wino_short_add" | "wino_fused_add"
+            | "wino_wide_add" => super::winograd::tune(&mut op, processors),
             _ => {}
         }
         result.push(op);

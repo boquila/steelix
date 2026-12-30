@@ -176,6 +176,7 @@ impl Cuda {
             fuse::planar_rgb(&mut plan, &mut launches);
         }
         matrix::pack_linear(&uses, &mut plan, &mut launches);
+        fuse::select_panels(&mut plan, &uses, &mut launches);
         let mut program = Program::build(&plan, device, launches, words)?;
         // The stream has finished reading the weights. Release them before
         // allocating page-locked host storage for the output tensors.

@@ -214,3 +214,191 @@ fn selected_rows_replay_bitwise_against_full_cuda_projections() -> Result<()> {
     }
     Ok(())
 }
+
+const H: usize = 512;
+
+fn packed_tail(batch: usize, tokens: usize, ids: &[f32]) -> Plan {
+    let rows = batch * tokens;
+    let mut p = graph(batch, tokens);
+    // Replace the scale by a second layer norm at the input, use an
+    // independent expansion width and put both additions on the left.
+    let mut norm = p.steps[7].clone();
+    norm.src[0] = p.input;
+    norm.dst = p.steps.remove(5).dst;
+    p.steps[5].src = vec![p.input, p.steps[4].dst];
+    p.steps[0].src[0] = norm.dst;
+    p.steps.insert(0, norm);
+    for (id, seed) in [(1, 13), (2, 23)] {
+        p.slots[id] = Slot {
+            size: C * H,
+            initial: Some(
+                (0..C * H)
+                    .map(|i| ((i * seed % 97) as f32 - 48.) / 2048.)
+                    .collect(),
+            ),
+        };
+    }
+    let bias = p.slots.len();
+    p.slots.push(Slot {
+        size: H,
+        initial: Some(values(H, 47)),
+    });
+    p.steps[1].op = Op::MatMul {
+        m: rows,
+        k: C,
+        n: H,
+    };
+    p.steps[4].op = Op::MatMul {
+        m: rows,
+        k: H,
+        n: C,
+    };
+    for s in &mut p.steps[1..4] {
+        s.len = rows * H;
+        p.slots[s.dst].size = s.len;
+    }
+    p.steps[2].op = Op::Binary {
+        kind: Binary::Add,
+        shape: vec![rows, H],
+        a: vec![0, 1],
+        b: vec![H, 1],
+    };
+    p.steps[2].src = vec![bias, p.steps[1].dst];
+    p.steps[3].op = Op::Map(Map::ErfGelu);
+    let indices = ids.len();
+    p.slots[INDEX] = Slot {
+        size: indices,
+        initial: Some(ids.to_vec()),
+    };
+    let g = p.steps.last_mut().unwrap();
+    g.op = Op::Gather {
+        width: tokens,
+        inner: C,
+        indices,
+    };
+    g.len = batch * indices * C;
+    p.slots[g.dst].size = g.len;
+    p.output_shapes[0][1] = indices;
+    p
+}
+
+fn packed_ops(mut p: Plan) -> Result<(Plan, Vec<schedule::Launch>)> {
+    let layouts = layout::fuse(&mut p);
+    let (uses, counts) = fuse::consumers(&p);
+    let mut p = storage::prepare(ImportedPlan(p))?;
+    let (mut ops, _) = schedule::lower(&p, &[])?;
+    layout::apply(&p, &mut ops, layouts);
+    matrix::pack(&uses, &mut p, &mut ops);
+    let ops = fuse::fuse(&counts, ops);
+    Ok((p, ops))
+}
+
+#[test]
+fn packed_selection_keeps_panel_math_and_skip_order() -> Result<()> {
+    for (batch, tokens, ids) in [(1, 269, &[-1.][..]), (7, TOKENS, &[-1., 2., -1.])] {
+        let (mut p, mut ops) = packed_ops(packed_tail(batch, tokens, ids))?;
+        let uses = p.uses();
+        fuse::select_panels(&mut p, &uses, &mut ops);
+        let [pick, first, up, down, last] = &ops[..] else {
+            panic!()
+        };
+        let m = (batch * ids.len()) as u32;
+        assert_eq!(pick.entry, "gather");
+        assert_eq!(&pick.buffers[..2], &[0, INDEX]);
+        assert_eq!(first.buffers[0], pick.buffers[2]);
+        assert_eq!(down.buffers[4], pick.buffers[2]);
+        assert_eq!(last.buffers[3], p.outputs[0]);
+        assert_eq!(
+            up.params,
+            [m, C as u32, H as u32, 0, 32 | schedule::ERF_GELU]
+        );
+        assert_eq!(down.params, [m, H as u32, C as u32, 0, 64]);
+        for op in [first, last] {
+            assert_eq!(op.blocks, m.div_ceil(4));
+            assert_eq!(op.params[0], m);
+        }
+        for op in [up, down] {
+            assert_eq!(op.entry, "matmul_panels_post");
+            assert_eq!(op.blocks, m.div_ceil(16) * (op.params[2] / 32));
+            assert_eq!(p.slots[op.buffers[5]].size, (m * op.params[2]) as usize);
+        }
+        let (ops, _) = matrix::split(ops, p.slots.len(), 32);
+        abi::verify(&[KERNELS, TENSOR], &ops)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn packed_selection_rejects_shared_or_variable_data() -> Result<()> {
+    let (base, mut ops) = packed_ops(packed_tail(2, TOKENS, &[-1., 1.]))?;
+    assert_eq!(ops.len(), 5);
+    let original = ops.iter().map(|op| op.buffers.clone()).collect::<Vec<_>>();
+    for case in 0..11 {
+        let mut p = base.clone();
+        match case {
+            0..=3 => p.outputs.push(*ops[case].buffers.last().unwrap()),
+            4 => p.slots[INDEX].initial = None,
+            5 => p.slots[INDEX].initial = Some(vec![0., TOKENS as f32]),
+            6 => p.slots[INDEX].initial = Some(vec![1.5, 1.]),
+            7 => p.slots[ops[0].buffers[1]].initial = None,
+            8 => p.slots[ops[1].buffers[3]].initial = None,
+            9 => ops[2].buffers[4] = ops[0].buffers[3],
+            _ => ops[4].params[4] = 1,
+        }
+        let uses = p.uses();
+        fuse::select_panels(&mut p, &uses, &mut ops);
+        assert_eq!(ops[4].entry, "gather", "case {case}");
+        ops[2].buffers[4] = original[2][4];
+        assert!(ops.iter().zip(&original).all(|(op, b)| op.buffers == *b));
+    }
+    // Fusion can introduce a second reader after the original use counts
+    // were collected. It must still be able to read every normalized row.
+    let (mut plan, mut ops) = packed_ops(packed_tail(2, TOKENS, &[0.]))?;
+    let uses = plan.uses();
+    let rows = ops[0].buffers[3];
+    let len = plan.slots[rows].size;
+    let extra = plan.slots.len();
+    plan.slots.push(Slot {
+        size: len,
+        initial: None,
+    });
+    ops.push(schedule::Launch {
+        entry: "copy_vectors",
+        threads: 256,
+        blocks: len.div_ceil(1024) as u32,
+        buffers: vec![rows, extra],
+        params: vec![len as u32, C as u32, 0, 0, C as u32, C as u32],
+        layout: None,
+    });
+    fuse::select_panels(&mut plan, &uses, &mut ops);
+    assert_eq!(ops[4].entry, "gather");
+    assert_eq!(plan.slots[rows].size, len);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires an NVIDIA CUDA device with SM80 or later"]
+fn packed_selection_replays_exactly_against_all_rows() -> Result<()> {
+    for (batch, tokens, ids) in [(1, 269, &[-1.][..]), (7, TOKENS, &[-1., 2., -1.])] {
+        let p = packed_tail(batch, tokens, ids);
+        let mut visible = p.clone();
+        visible.outputs.push(p.steps[7].dst);
+        visible.output_shapes.push(vec![batch, tokens, C]);
+        let mut full = Cuda.compile_imported(ImportedPlan(visible))?;
+        let mut short = Cuda.compile_imported(ImportedPlan(p))?;
+        let size = batch * ids.len() * C;
+        let output = || Tensor::from_array(([batch, ids.len(), C], vec![f32::NAN; size]));
+        let all = Tensor::from_array(([batch, tokens, C], vec![f32::NAN; batch * tokens * C]))?;
+        let (mut expected, mut actual) = ([output()?, all], [output()?]);
+        for seed in [11, 23, 11] {
+            let x = values(batch * tokens * C, seed);
+            full.run(&x, &mut expected)?;
+            short.run(&x, &mut actual)?;
+            for (&a, &b) in expected[0].as_slice().iter().zip(actual[0].as_slice()) {
+                assert!(a.is_finite());
+                assert_eq!(a.to_bits(), b.to_bits());
+            }
+        }
+    }
+    Ok(())
+}

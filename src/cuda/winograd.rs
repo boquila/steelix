@@ -250,19 +250,29 @@ pub(super) fn tune(op: &mut Launch, processors: u32) {
             return;
         }
     }
+    let add = op.entry.ends_with("_add");
+    if add && k.max(n) > 64 {
+        return;
+    }
     let width = match op.entry {
         // A wide block reuses these large filter panels across twice as
         // many tiles. Keep it when the grid can occupy the whole device.
         "wino_wide" if k >= 512 && n >= 512 && op.blocks >= processors => return,
-        "wino_fused" | "wino_wide"
+        "wino_fused" | "wino_wide" | "wino_fused_add" | "wino_wide_add"
             if k.is_multiple_of(32)
                 && (k <= 32 || tiles.div_ceil(8) * (n / 32) <= 5 * processors) =>
         {
-            op.entry = "wino_small";
+            op.entry = if add { "wino_small_add" } else { "wino_small" };
             32
         }
-        "wino_short" if k.is_multiple_of(16) && (k <= 32 || op.blocks <= 3 * processors) => {
-            op.entry = "wino_small_short";
+        "wino_short" | "wino_short_add"
+            if k.is_multiple_of(16) && (k <= 32 || op.blocks <= 3 * processors) =>
+        {
+            op.entry = if add {
+                "wino_small_short_add"
+            } else {
+                "wino_small_short"
+            };
             16
         }
         _ => return,
@@ -645,7 +655,18 @@ mod tests {
             assert_eq!((ops[0].entry, ops[0].blocks), (entry, 699));
             assert_eq!(ops[0].buffers, [0, 1, 2, 0, 4]);
         }
-        let mut retained = residual_graph(48);
+        // 1,863 tiles leave three live tiles in the final four-tile group.
+        for (c, entry, blocks) in [
+            (16, "wino_small_short_add", 466),
+            (32, "wino_small_add", 466),
+            (64, "wino_wide_add", 233),
+        ] {
+            let ops = lower(residual_graph(c))?;
+            assert_eq!(ops.len(), 1);
+            assert_eq!((ops[0].entry, ops[0].blocks), (entry, blocks));
+            assert_eq!(ops[0].buffers, [0, 1, 2, 0, 4]);
+        }
+        let mut retained = residual_graph(32);
         retained.outputs.push(3);
         retained.output_shapes.push(retained.input_shape.clone());
         assert_eq!(lower(retained)?[1].entry, "binary_rows");
@@ -664,7 +685,7 @@ mod tests {
     #[test]
     #[ignore = "requires an NVIDIA CUDA device"]
     fn residual_replay_matches_a_retained_activation_bit_for_bit() -> Result<()> {
-        for c in [48, 80, 96, 192] {
+        for c in [16, 32, 48, 64, 80, 96, 192] {
             let mut p = residual_graph(c);
             let len = p.slots[0].size;
             let make = || Tensor::from_array(([3, 53, 45, c], vec![f32::NAN; len]));
