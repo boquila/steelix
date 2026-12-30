@@ -1,22 +1,22 @@
 # Steelix CUDA performance and correctness
 
-**Steelix CUDA led on throughput in all 15 README cases** against Steelix WGPU (Vulkan) and default ONNX Runtime CUDA. It used more RAM and video memory than WGPU. ONNX Runtime CUDA gained more from batching in eight of ten comparisons. The CUDA runs used the same RTX 5080 at different times.
+**Steelix CUDA led on throughput in all 15 README cases** against Steelix WGPU (Vulkan) and default ONNX Runtime CUDA. It used more RAM and video memory than WGPU. ONNX Runtime CUDA gained more from batching in 8 of 10 comparisons. The CUDA runs used the same RTX 5080 at different times.
 
 [Throughput and first results](cuda.md) · [Seven-backend overview](performance-comparison.md) · [Compare selected models](../tools/ultralytics/README.md#compare-selected-models) · [Use CUDA from Rust](runtime.md#cuda)
 
-### What changed in [`86b23cd`](https://github.com/boquila/steelix/commit/86b23cdce1c6ee1c0fd19db2630f371cc0eb6497)
+### What changed in [`8f552a0`](https://github.com/boquila/steelix/commit/8f552a004f555d48b7caae4b4eb88150cb773816)
 
-CUDA now runs independent parts of the network together. It combines more steps so the GPU spends less time copying intermediate results. Fourteen of 15 cases got faster. The small drop on Perch v2 did not repeat consistently.
+CUDA now processes more projections together, skips work on repeated rows and reuses nearby pixels. Throughput rose in 13 of 15 cases. DINOv3 was slightly slower at batch 1. Steelix WGPU (Vulkan) loaded EmbeddingGemma and returned its first result faster at batch 1. [Cold starts and warm runs](cuda.md)
 
-Throughput change from [`98fdbb6`](https://github.com/boquila/steelix/blob/0144383cdbcfa1d479ce9cdd89b2d54637f77244/docs/performance-comparison.json) to [this run](performance-comparison.json). Higher is better. Each full block is two percentage points.
+Throughput change from [`86b23cd`](https://github.com/boquila/steelix/blob/28bca5fc75b4a5424b96eee65220b0794a64c1fe/docs/performance-comparison.json) to [this run](performance-comparison.json). Higher is better. Each full block is 2 percentage points.
 
 ```text
-                  Batch 1               Batch 4               Batch 8
-YOLO26n-seg      │█████████▊ +19.39%   │█████▍     +10.70%   │████▋       +9.18%
-SpeciesNet       │▏           +0.36%   │█▉          +3.63%   │█▍          +2.69%
-DINOv3           │█▋          +3.32%   │██▏         +4.28%   │██▊         +5.60%
-Perch v2         │█▉          +3.74%   │▌           +1.01%  ▏│            -0.32%
-EmbeddingGemma   │█▊          +3.39%   │█▌          +2.92%   │▋           +1.15%
+                   Batch 1                 Batch 4                 Batch 8
+YOLO26n-seg       │▊               +1.41%  │▏               +0.20% ▏│                -0.05%
+SpeciesNet        │██▍             +4.67%  │████▏           +8.26%  │████▍           +8.65%
+DINOv3           ▎│                -0.46%  │█               +1.95%  │█▌              +2.92%
+Perch v2          │▏               +0.12%  │█▏              +2.21%  │█▋              +3.14%
+EmbeddingGemma    │███████████▍   +22.67%  │█████▊         +11.59%  │█████▎         +10.60%
 ```
 
 **Both warm allocation checks recorded zero in all 15 cases.** After ten warm-ups, separate processes counted Rust allocations and Windows AddressSanitizer heap requests for 100 calls each. These counters overlap and can miss internal driver activity. [Peak memory and allocation charts](cuda.md)
@@ -30,11 +30,11 @@ The five models used the same graphs, inputs, Windows machine and driver. Only S
 
 Steelix CUDA’s output checks matched the previous build in all 15 cases. Some EmbeddingGemma values exceeded the individual limit. Every vector passed the group checks. ONNX Runtime CUDA exceeded the CPU tolerance in all 15 cases. Its original runs did not measure RAM, video memory or allocations. [Output differences](performance-comparison.md#output-differences)
 
-We sampled CPU use and GPU board power around each timing. CPU use peaked at 17.4% across 45 timings. Windows reported zero GPU utilization even during CUDA work, so other GPU activity cannot be ruled out.
+We sampled CPU use and GPU board power around each timing. CPU use peaked at 17.2% across 45 timings. Windows reported zero GPU utilization even during CUDA work, so other GPU activity cannot be ruled out.
 
-Perch v2 at batch 8 lost 0.32% in the main study. In [four additional pairs](cuda-perch-repeat.json.gz) of 100 calls each, we alternated which build ran first. Median throughput differed by less than 0.01%. The chart keeps the original result.
+[Four more pairs per case](cuda-repeat.json.gz) alternated the two Steelix CUDA builds. DINOv3 at batch 1 stayed 0.49% slower. YOLO26n-seg at batch 8 went from 0.05% slower to 0.22% faster. Their outputs matched byte for byte. The charts keep the original trials.
 
-[Previous CUDA changes and measurements](https://github.com/boquila/steelix/blob/0144383cdbcfa1d479ce9cdd89b2d54637f77244/docs/cuda-development.md)
+[Previous CUDA changes and measurements](https://github.com/boquila/steelix/blob/28bca5fc75b4a5424b96eee65220b0794a64c1fe/docs/cuda-development.md)
 
 </details>
 
@@ -195,11 +195,11 @@ Every affected Steelix pose score was below 0.000046. Changing only the ONNX Run
 
 In the five-model study, ONNX Runtime gained more from batching in 17 comparisons with Steelix CPU and WGPU. Four were on CPU, eight on WebGPU with Vulkan and five on WebGPU with Direct3D 12. All 45 ties were zero allocation counts.
 
-The CUDA check recorded 114 losses across individual metrics. It compares Steelix CUDA against Steelix CPU, Steelix WGPU and the two ONNX Runtime WebGPU paths.
+The CUDA check recorded 116 losses across individual metrics. It compares Steelix CUDA against Steelix CPU, Steelix WGPU and the two ONNX Runtime WebGPU paths.
 
-- Against Steelix WGPU (Vulkan), CUDA lost seven times on batch scaling and 15 each on RAM and video memory.
-- Against Steelix CPU, CUDA lost 13 times on loading, seven on time to first result and 15 on RAM.
-- Against ONNX Runtime WebGPU (Vulkan), CUDA lost ten times on batch scaling, seven on RAM and six on video memory. On Direct3D 12 the counts were six, eight and five.
+- Against Steelix WGPU (Vulkan), CUDA lost six times on batch scaling, once each on loading and first result, and 15 each on RAM and video memory.
+- Against Steelix CPU, CUDA lost 13 times on loading, nine on time to first result and 15 on RAM.
+- Against ONNX Runtime WebGPU (Vulkan), CUDA lost ten times on batch scaling, seven on RAM and six on video memory. On Direct3D 12 the counts were six, seven and five.
 
 The CUDA check recorded 234 ties, all at zero allocations. Neither check had a missing result or a nonzero tie in the five-model study for the backends it scored. Batch scaling measures how much faster a backend gets when it handles several inputs at once. A smaller gain can still leave it faster overall.
 
