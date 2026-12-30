@@ -78,6 +78,44 @@ mod convolution {
 
     #[test]
     #[ignore = "requires an NVIDIA CUDA device"]
+    fn split_convolution_preserves_sum_order_and_excludes_padding() -> Result<()> {
+        let mut p = plan(96, 32, 1, 1);
+        let Op::Conv(conv) = &mut p.steps[0].op else {
+            unreachable!()
+        };
+        conv.activation = Activation::Identity;
+        p.slots[2].initial.as_mut().unwrap().fill(0.);
+        let weights = p.slots[1].initial.as_mut().unwrap();
+        weights.fill(0.);
+        // The warp combines channels 0 and 8 before adding channel 4.
+        // A left-to-right sum would lose the 1 between the two large terms.
+        for (k, value) in [(0, 33_554_432.), (4, 1.), (8, -33_554_432.)] {
+            let start = (4 * 96 + k) * 32;
+            weights[start..start + 32].fill(value);
+        }
+        weights[3 * 96 * 32 + 2] = f32::NAN;
+        weights[5 * 96 * 32 + 31] = f32::NAN;
+        let (ops, _) = schedule::lower(&p, &[])?;
+        assert_eq!(ops[0].entry, "conv_spatial_split");
+        let mut out = [Tensor::from_array((
+            p.output_shapes[0].clone(),
+            vec![0.; p.slots[3].size],
+        ))?];
+        Cuda.compile(&p)?
+            .run(&vec![1.; p.slots[0].size], &mut out)?;
+        for (i, &v) in out[0].as_slice().iter().enumerate() {
+            let (x, c) = (i / 32 % 17, i % 32);
+            if (c == 2 && x != 0) || (c == 31 && x != 16) {
+                assert!(v.is_nan(), "x={x}, c={c}");
+            } else {
+                assert_eq!(v, 1., "x={x}, c={c}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires an NVIDIA CUDA device"]
     fn narrow_pipeline_matches_wide_channels_bit_for_bit() -> Result<()> {
         for (k, n, stride, pad) in [(16, 24, 1, 0), (32, 28, 2, 0), (48, 32, 2, 1)] {
             let input: Vec<_> = (0..2 * 13 * 17 * k)
@@ -118,7 +156,10 @@ fn short_products_tile_each_batch_separately() -> crate::Result<()> {
         (256, 36, 3, "matmul_half_width", 6),
         (256, 36, 2, "matmul_half_width", 6),
         (256, 36, 1, "matmul_pipeline", 3),
-        (272, 36, 3, "matmul_pipeline", 3),
+        (272, 36, 3, "matmul_square", 12),
+        (384, 36, 2, "matmul_square", 12),
+        (400, 36, 5, "matmul_pipeline", 3),
+        (400, 36, 6, "matmul_square", 12),
         // At two waves a 96-column product saves a quarter of the work.
         (64, 96, 3, "matmul_half_width", 9),
         (64, 100, 3, "matmul_pipeline", 6),
@@ -145,6 +186,16 @@ fn short_products_tile_each_batch_separately() -> crate::Result<()> {
 #[test]
 #[ignore = "requires an NVIDIA CUDA device"]
 fn half_width_preserves_batched_dot_products_bit_for_bit() -> crate::Result<()> {
+    check_batched_product(16, 65, 256, 68)
+}
+
+#[test]
+#[ignore = "requires an NVIDIA CUDA device"]
+fn square_tiles_preserve_partial_groups_and_batched_edges() -> crate::Result<()> {
+    check_batched_product(2, 65, 384, 388)
+}
+
+fn check_batched_product(batch: usize, m: usize, k: usize, n: usize) -> crate::Result<()> {
     use crate::{
         Tensor,
         backend::{Backend, Plan, Slot},
@@ -152,7 +203,6 @@ fn half_width_preserves_batched_dot_products_bit_for_bit() -> crate::Result<()> 
     };
 
     // Both axes end in partial tiles. Each batch has a different right matrix.
-    let (batch, m, k, n) = (16, 65, 256, 68);
     let len = batch * m * n;
     let values = |count: usize, seed: usize| -> Vec<f32> {
         (0..count)
@@ -166,6 +216,15 @@ fn half_width_preserves_batched_dot_products_bit_for_bit() -> crate::Result<()> 
     input[..k - 1].fill(0.);
     input[k - 1] = -f32::MIN_POSITIVE;
     weights[(k - 1) * n] = f32::MIN_POSITIVE;
+    if k > 257 {
+        // The second group loses its unit term before adding the first
+        // group. Accumulating one flat dot product would instead return 1.
+        input[k..2 * k].fill(0.);
+        input[k + 255..k + 258].fill(1.);
+        weights[255 * n + 1] = 33_554_432.;
+        weights[256 * n + 1] = -33_554_432.;
+        weights[257 * n + 1] = 1.;
+    }
     let plan = Plan {
         slots: vec![
             Slot {
@@ -198,10 +257,13 @@ fn half_width_preserves_batched_dot_products_bit_for_bit() -> crate::Result<()> 
     for (i, &actual) in out[0].as_slice().iter().enumerate() {
         let row = i / n;
         let base = row / m * k * n + i % n;
-        let dot = (0..k).fold(0.0f32, |sum, j| {
-            input[row * k + j].mul_add(weights[base + j * n], sum)
-        });
-        assert_eq!(actual.to_bits(), (0.0 + dot).to_bits(), "element {i}");
+        let mut expected = 0.0f32;
+        for start in (0..k).step_by(256) {
+            expected += (start..(start + 256).min(k)).fold(0.0f32, |sum, j| {
+                input[row * k + j].mul_add(weights[base + j * n], sum)
+            });
+        }
+        assert_eq!(actual.to_bits(), expected.to_bits(), "element {i}");
     }
     Ok(())
 }

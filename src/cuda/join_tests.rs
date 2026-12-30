@@ -13,6 +13,7 @@ const CASES: &[(&[usize], usize)] = &[
     (&[64, 112, 96], 100),
     (&[16, 240, 16], 68),
     (&[256, 256, 240], 16),
+    (&[80, 160, 144], 228),
 ];
 
 fn values(len: usize, seed: usize) -> Vec<f32> {
@@ -181,6 +182,8 @@ fn joined_tiles_keep_live_inputs_and_match_the_kernel_signatures() -> Result<()>
             let op = &ops[parts.len()];
             let (entry, rows, cols) = if processors == 32 && k <= 256 {
                 ("matmul_join_short", 16, 32)
+            } else if processors == 32 {
+                ("matmul_join_square", 32, 32)
             } else {
                 ("matmul_join", 64, 64)
             };
@@ -216,7 +219,9 @@ fn joined_convolutions_replay_against_cpu_and_unfused_cuda() -> Result<()> {
             cpu.run(&x, &mut reference)?;
             direct.run(&x, &mut plain)?;
             joined.run(&x, &mut actual)?;
-            assert_eq!(actual[0].as_slice(), plain[0].as_slice());
+            let fused = actual[0].as_slice().iter().map(|v| v.to_bits());
+            let unfused = plain[0].as_slice().iter().map(|v| v.to_bits());
+            assert!(fused.eq(unfused), "{parts:?} seed={seed}");
             for (i, (&a, &b)) in actual[0]
                 .as_slice()
                 .iter()

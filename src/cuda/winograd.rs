@@ -127,6 +127,32 @@ pub(super) fn pack(uses: &[usize], plan: &mut Plan, launches: &mut [Launch]) {
     }
 }
 
+// A four-tile block needs twice as many input channels per step. It
+// exposes more parallel work on short grids, but reloads the filters
+// twice as often. Keep eight tiles when a large grid can amortize those
+// loads over a longer reduction.
+pub(super) fn tune(op: &mut Launch, processors: u32) {
+    let &[tiles, _, _, k, n, _] = op.params.as_slice() else {
+        return;
+    };
+    let width = match op.entry {
+        "wino_fused" | "wino_wide"
+            if k.is_multiple_of(32)
+                && (k <= 32 || tiles.div_ceil(8) * (n / 32) <= 5 * processors) =>
+        {
+            op.entry = "wino_small";
+            32
+        }
+        "wino_short" if k.is_multiple_of(16) && (k <= 32 || op.blocks <= 3 * processors) => {
+            op.entry = "wino_small_short";
+            16
+        }
+        _ => return,
+    };
+    op.blocks = tiles.div_ceil(4) * (n / width);
+    op.threads = 4 * width;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -269,6 +295,70 @@ mod tests {
     }
 
     #[test]
+    fn four_tile_launches_cover_tail_tiles_and_respect_grid_limits() -> Result<()> {
+        for (shape, n, processors, entry, blocks, threads) in [
+            ([3, 5, 5, 96], 32, 1, "wino_small", 7, 128),
+            ([2, 5, 5, 48], 16, 1, "wino_small_short", 5, 64),
+            ([3, 5, 9, 64], 32, 1, "wino_fused", 6, 128),
+            ([3, 5, 9, 32], 32, 1, "wino_small", 12, 128),
+            ([3, 5, 9, 48], 48, 6, "wino_small_short", 36, 64),
+            ([3, 5, 9, 48], 48, 5, "wino_short", 18, 64),
+            ([3, 37, 37, 96], 64, 55, "wino_small", 542, 128),
+            ([3, 37, 37, 96], 64, 54, "wino_wide", 136, 256),
+            ([3, 5, 5, 112], 32, 8, "wino_fused", 4, 128),
+            ([2, 5, 5, 56], 16, 8, "wino_short", 3, 64),
+        ] {
+            let mut p = convolution(shape, n);
+            let (mut ops, _) = schedule::lower(&p, &[])?;
+            pack(&p.uses(), &mut p, &mut ops);
+            let (ops, scratch) = crate::cuda::matrix::split(ops, p.slots.len(), processors);
+            crate::cuda::abi::verify(&[crate::cuda::KERNELS], &ops)?;
+            let op = &ops[0];
+            assert_eq!((op.entry, op.blocks, op.threads), (entry, blocks, threads));
+            assert_eq!(scratch, 0);
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires an NVIDIA CUDA device"]
+    fn four_tile_inverse_matches_eight_tiles_bit_for_bit() -> Result<()> {
+        fn padded(rows: usize, width: usize, pitch: usize) -> Vec<f32> {
+            let mut out = vec![0.; rows * pitch];
+            let source = data(rows * width);
+            for (dst, src) in out.chunks_exact_mut(pitch).zip(source.chunks_exact(width)) {
+                dst[..width].copy_from_slice(src);
+            }
+            out
+        }
+
+        // Each image has nine tiles. Blocks cross image boundaries, end
+        // mid-group and reuse both shared stages on the third input panel.
+        for (batch, k, n, extra) in [(3, 96, 32, 16), (2, 48, 16, 8)] {
+            let run = |channels| -> Result<_> {
+                let mut p = convolution([batch, 5, 5, channels], n);
+                p.slots[1].initial = Some(padded(9, k * n, channels * n));
+                let input = padded(batch * 25, k, channels);
+                let target = ([batch, 5, 5, n], vec![f32::NAN; batch * 25 * n]);
+                let mut out = [Tensor::from_array(target)?];
+                Cuda.compile_imported(ImportedPlan(p))?
+                    .run(&input, &mut out)?;
+                let [output] = out;
+                Ok(output)
+            };
+            // Zero channels force the original eight-tile kernel while
+            // preserving the input terms of each convolution.
+            let small = run(k)?;
+            let large = run(k + extra)?;
+            for (a, b) in small.as_slice().iter().zip(large.as_slice()) {
+                assert!(b.is_finite());
+                assert_eq!(a.to_bits(), b.to_bits());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn filter_transform_preserves_cancellation_residue() {
         // In FP32 the outer taps sum to the negated center tap after rounding.
         for (stride, plane) in [(1, 1), (3, 4)] {
@@ -330,6 +420,7 @@ mod tests {
             (NARROW, 16),
             ([3, 5, 11, 32], 48),
             ([3, 39, 35, 96], 64),
+            ([3, 39, 35, 64], 256),
             ([2, 27, 25, 32], 192),
         ] {
             let plan = convolution(shape, channels);

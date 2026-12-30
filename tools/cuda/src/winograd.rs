@@ -1,6 +1,6 @@
 //! F(2x2, 3x3) with all sixteen planes kept on chip.
 use crate::activate;
-use cuda_device::{SharedArray, device, float::fma_rn_f32, kernel, thread, vector::F32x4};
+use cuda_device::{SharedArray, device, float::fma_rn_f32, kernel, thread, vector::F32x4, warp};
 
 /// One block accumulates eight output tiles and 32 output channels. Each
 /// lane owns one plane and four output channels across all eight tiles.
@@ -25,7 +25,7 @@ pub unsafe fn wino_fused(
     n: u32,
     kind: u32,
 ) {
-    unsafe { tiles8::<32>(x, weights, bias, out, tiles, h, w, k, n, kind) };
+    unsafe { convolve::<32, 8>(x, weights, bias, out, tiles, h, w, k, n, kind) };
 }
 
 /// # Safety
@@ -44,7 +44,7 @@ pub unsafe fn wino_short(
     n: u32,
     kind: u32,
 ) {
-    unsafe { tiles8::<16>(x, weights, bias, out, tiles, h, w, k, n, kind) };
+    unsafe { convolve::<16, 8>(x, weights, bias, out, tiles, h, w, k, n, kind) };
 }
 
 /// # Safety
@@ -65,13 +65,17 @@ pub unsafe fn wino_wide(
     n: u32,
     kind: u32,
 ) {
-    unsafe { tiles8::<64>(x, weights, bias, out, tiles, h, w, k, n, kind) };
+    unsafe { convolve::<64, 8>(x, weights, bias, out, tiles, h, w, k, n, kind) };
 }
 
-// Each block computes eight tiles across N output channels. One thread
-// handles a four-channel vector in one of the sixteen transform planes.
-#[device]
-unsafe fn tiles8<const N: u32>(
+/// Four tiles give a short grid more independent blocks. Each lane does
+/// the inverse transform for one pixel and four output channels.
+///
+/// # Safety
+/// Same buffers and geometry as wino_fused, with k divisible by 32.
+/// Launch ceil(tiles/4) * (n/32) blocks of 128 threads.
+#[kernel]
+pub unsafe fn wino_small(
     x: *const f32,
     weights: *const f32,
     bias: *const f32,
@@ -83,7 +87,45 @@ unsafe fn tiles8<const N: u32>(
     n: u32,
     kind: u32,
 ) {
-    let input_vectors = N / 8;
+    unsafe { convolve::<32, 4>(x, weights, bias, out, tiles, h, w, k, n, kind) };
+}
+
+/// # Safety
+/// Same buffers and geometry as wino_short, with k divisible by 16.
+/// Launch ceil(tiles/4) * (n/16) blocks of 64 threads.
+#[kernel]
+pub unsafe fn wino_small_short(
+    x: *const f32,
+    weights: *const f32,
+    bias: *const f32,
+    out: *mut f32,
+    tiles: u32,
+    h: u32,
+    w: u32,
+    k: u32,
+    n: u32,
+    kind: u32,
+) {
+    unsafe { convolve::<16, 4>(x, weights, bias, out, tiles, h, w, k, n, kind) };
+}
+
+// Each block computes TILES tiles across N output channels. One thread
+// handles a four-channel vector in one of the sixteen transform planes.
+#[device]
+unsafe fn convolve<const N: u32, const TILES: usize>(
+    x: *const f32,
+    weights: *const f32,
+    bias: *const f32,
+    out: *mut f32,
+    tiles: u32,
+    h: u32,
+    w: u32,
+    k: u32,
+    n: u32,
+    kind: u32,
+) {
+    let input_vectors = N / TILES as u32;
+    let channels_per_step = 4 * input_vectors;
     let output_vectors = N / 4;
     let threads = N * 4;
     // Two stages of four columns. Pad the short rows by four vectors and
@@ -103,30 +145,31 @@ unsafe fn tiles8<const N: u32>(
     };
     let tid = thread::threadIdx_x();
     let block = thread::blockIdx_x();
-    let first = block / (n / N) * 8;
+    let first = block / (n / N) * TILES as u32;
     let col = block % (n / N) * output_vectors + tid % output_vectors;
     let plane = tid / output_vectors;
     let span = w.div_ceil(2);
     let high = h.div_ceil(2);
-    let tile = (first + tid / input_vectors % 8).min(tiles - 1);
+    // Each warp loads four rows of eight vectors. The same lane within
+    // each row owns the same tile and four input channels.
+    let input_row = tid / 8 % 4;
+    let vector = tid / 32 * 8 + tid % 8;
+    let tile = (first + vector / input_vectors).min(tiles - 1);
     let row = tile / span;
-    let top = (row % high * 2 + tid / N).wrapping_sub(1);
+    let top = (row % high * 2 + input_row).wrapping_sub(1);
     let left = (tile % span * 2).wrapping_sub(1);
     let channels = k / 4;
     let outputs = n / 4;
-    let origin = ((row / high * h + top.min(h - 1)) * w) * channels + tid % input_vectors;
+    let origin = ((row / high * h + top.min(h - 1)) * w) * channels + vector % input_vectors;
     let input = x.cast::<F32x4>();
     let weights = weights.cast::<F32x4>();
     let filter = (plane * k) * outputs + col;
-    let y = plane / 4;
-    let row0 = if y == 3 { 1 } else { y };
-    let row1 = if y < 2 { 2 } else { 2 * y - 3 };
-    let sign = if y == 1 { 1.0 } else { -1.0 };
-    let u = (plane % 4 * column_stride + row0 * row_stride) as usize;
-    let v = (plane % 4 * column_stride + row1 * row_stride) as usize;
-    let mut acc = [[0.0f32; 4]; 8];
-    let write = (tid / N * row_stride + tid % N) as usize;
-    for step in 0..k / (N / 2) {
+    let peer = (if input_row < 2 { 16 } else { 8 }) + tid % 8;
+    let sign = if input_row == 1 { 1.0 } else { -1.0 };
+    let read = (plane % 4 * column_stride + plane / 4 * row_stride) as usize;
+    let mut acc = [[0.0f32; 4]; TILES];
+    let write = (input_row * row_stride + vector) as usize;
+    for step in 0..k / channels_per_step {
         let stage = unsafe { data.add((step % 2 * 4 * column_stride) as usize) };
         // Each lane produces one four-channel row. Duplicate the last
         // whole tile at a partial edge so no lane leaves before a barrier.
@@ -151,44 +194,89 @@ unsafe fn tiles8<const N: u32>(
             b[2][j] = a[2][j] - a[1][j];
             b[3][j] = a[1][j] - a[3][j];
         }
+        // Transform vertically once per input vector. Even padded lanes
+        // participate in every shuffle. From rows a,b,c,d form a-c, b+c,
+        // c-b, b-d with the same FMA operands as the per-output transform.
         #[unroll]
         for i in 0..4 {
+            #[unroll]
+            for j in 0..4 {
+                let own = b[i][j];
+                let other = warp::shuffle_f32(own, peer);
+                let hi = if input_row == 3 { other } else { own };
+                let lo = if input_row == 3 { own } else { other };
+                b[i][j] = fma_rn_f32(sign, lo, hi);
+            }
             unsafe { *stage.add(i * column_stride as usize + write) = F32x4(b[i]) };
         }
         thread::sync_threads();
-        // Finish the vertical transform as each input slice is consumed.
         #[unroll(4)]
         for q in 0..input_vectors as usize {
             let mut f = [[0.0f32; 4]; 4];
             #[unroll]
             for i in 0..4 {
-                let pos = filter + (step * (N / 2) + (4 * q + i) as u32) * outputs;
+                let pos = filter + (step * channels_per_step + (4 * q + i) as u32) * outputs;
                 f[i] = unsafe { (*weights.add(pos as usize)).0 };
             }
             #[unroll]
-            for r in 0..8 {
-                let hi = unsafe { *stage.add(u + r * input_vectors as usize + q) };
-                let lo = unsafe { *stage.add(v + r * input_vectors as usize + q) };
+            for r in 0..TILES {
+                let input = unsafe { *stage.add(read + r * input_vectors as usize + q) };
                 #[unroll]
                 for i in 0..4 {
-                    let input = fma_rn_f32(sign, lo.0[i], hi.0[i]);
                     #[unroll]
                     for j in 0..4 {
-                        acc[r][j] = fma_rn_f32(input, f[i][j], acc[r][j]);
+                        acc[r][j] = fma_rn_f32(input.0[i], f[i][j], acc[r][j]);
                     }
                 }
             }
         }
     }
 
-    // Reuse both input stages. Each thread writes one vector
-    // per tile, then half the threads read all planes of a single tile.
+    // Reuse both input stages. Each thread writes a vector per tile.
     thread::sync_threads();
     #[unroll]
-    for r in 0..8 {
+    for r in 0..TILES {
         unsafe { *data.add(r * threads as usize + tid as usize) = F32x4(acc[r]) };
     }
     thread::sync_threads();
+    if TILES == 4 {
+        // Each of the four groups of N lanes handles one pixel position
+        // across all tiles. Read only the 3x3 planes that contribute to it.
+        let local = tid / output_vectors % 4;
+        let tile = first + local;
+        let x = tid / N % 2;
+        let y = tid / N / 2;
+        let row = tile / span;
+        let top = row % high * 2 + y;
+        let left = tile % span * 2 + x;
+        if tile < tiles && top < h && left < w {
+            let base = ((row / high * h + top) * w + left) * outputs + col;
+            let offset = local * threads + (4 * y + x) * output_vectors + tid % output_vectors;
+            let b = unsafe { *bias.cast::<F32x4>().add(col as usize) };
+            let mut rows = [[0.0f32; 4]; 3];
+            #[unroll]
+            for r in 0..3 {
+                let mut p = [[0.0f32; 4]; 3];
+                #[unroll]
+                for i in 0..3 {
+                    let pos = offset + (r * 4 + i) as u32 * output_vectors;
+                    p[i] = unsafe { (*data.add(pos as usize)).0 };
+                }
+                #[unroll]
+                for c in 0..4 {
+                    rows[r][c] = inverse(p[0][c], p[1][c], p[2][c], x);
+                }
+            }
+            let mut pixel = [0.0; 4];
+            #[unroll]
+            for c in 0..4 {
+                let value = inverse(rows[0][c], rows[1][c], rows[2][c], y);
+                pixel[c] = activate(fma_rn_f32(value, 65536., b.0[c]), kind);
+            }
+            unsafe { *out.cast::<F32x4>().add(base as usize) = F32x4(pixel) };
+        }
+        return;
+    }
     let tile = first + tid / output_vectors;
     if tid < threads / 2 && tile < tiles {
         let row = tile / span;
@@ -232,4 +320,10 @@ unsafe fn tiles8<const N: u32>(
             }
         }
     }
+}
+
+// Preserve both rounding steps of the eight-tile inverse.
+#[inline(always)]
+fn inverse(a: f32, b: f32, c: f32, side: u32) -> f32 {
+    if side == 0 { a + (b + c) } else { (a - b) - c }
 }

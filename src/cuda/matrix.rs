@@ -234,6 +234,36 @@ fn compact_tile(op: &mut Launch, processors: u32) {
     op.blocks = op.blocks / m.div_ceil(64) * m.div_ceil(32);
 }
 
+// On a short grid, four smaller blocks can run at once instead of
+// leaving processors idle. Keep the 64-row tiles for larger products.
+fn square_tile(op: &mut Launch, processors: u32) {
+    let (m, k, n) = (op.params[0], op.params[1], op.params[2]);
+    if op.blocks <= processors / 2 || (k <= 384 && op.blocks <= processors + processors / 2) {
+        let batch = op.blocks / tiles_64(m, n);
+        op.entry = if op.entry == "matmul_join" {
+            "matmul_join_square"
+        } else {
+            "matmul_square"
+        };
+        op.blocks = batch * m.div_ceil(32) * n.div_ceil(32);
+    }
+}
+
+// Two adjacent column tiles can share their input rows. A short last
+// wave costs more than the saved loads, so require at least 7/8 occupancy
+// across the waves of 128-column blocks.
+fn wide_post(op: &mut Launch, processors: u32) {
+    let blocks = op.blocks / 2;
+    if op.params[1] > DOT_GROUP
+        && op.params[2].is_multiple_of(128)
+        && 8 * blocks >= 7 * blocks.next_multiple_of(processors)
+    {
+        op.entry = "matmul_wide_post";
+        op.threads = 256;
+        op.blocks = blocks;
+    }
+}
+
 // For long products with at most one and a half waves of output tiles,
 // give each 256-term group its own block. A second launch adds the groups
 // in their original order. The stream reuses at most 24 MiB of scratch.
@@ -246,6 +276,7 @@ pub(super) fn split(
     let mut result = Vec::with_capacity(launches.len());
     let mut workspace = 0;
     let mut previous = None;
+    let processors = processors.max(1);
     let mut iter = launches.into_iter();
     while let Some(mut op) = iter.next() {
         // A constant matrix maps bit-identical rows to the same output.
@@ -382,6 +413,12 @@ pub(super) fn split(
         }
         if op.entry == "matmul_post" {
             compact_tile(&mut op, processors);
+        }
+        match op.entry {
+            "matmul_post" => wide_post(&mut op, processors),
+            "matmul_pipeline" | "matmul_join" => square_tile(&mut op, processors),
+            "wino_fused" | "wino_wide" | "wino_short" => super::winograd::tune(&mut op, processors),
+            _ => {}
         }
         result.push(op);
     }

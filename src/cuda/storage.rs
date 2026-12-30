@@ -1,6 +1,6 @@
 //! Assign aligned device ranges after all CUDA kernel fusions.
-//! The private stream executes launches in order, so an expired tensor's
-//! storage can hold several smaller tensors in later launches.
+//! Graph dependencies preserve the order of every use of a shared range,
+//! so an expired tensor can make room for several smaller ones.
 use super::{CudaSlice, CudaStream, ImportedPlan, Launch, Plan, Result};
 use crate::{arena, backend::MAX_ELEMENTS};
 use anyhow::{Context, ensure};
@@ -138,6 +138,18 @@ impl Storage {
             buffers.push(stream.clone_htod(data)?);
         }
         Ok(Self { buffers, locations })
+    }
+
+    // Buffer zero holds all activations and scratch. Other allocations
+    // contain immutable weights and cannot create graph dependencies.
+    pub(super) fn activation_ranges(&self) -> Vec<Option<Range<usize>>> {
+        self.locations
+            .iter()
+            .map(|location| match location {
+                Some((0, range)) => Some(range.clone()),
+                _ => None,
+            })
+            .collect()
     }
 
     pub(super) fn view(&self, id: usize) -> CudaView<'_, f32> {

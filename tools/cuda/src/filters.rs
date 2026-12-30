@@ -1,6 +1,12 @@
 //! NHWC convolution filters. Each path skips padding even for nonfinite weights.
 use crate::{activate, index};
-use cuda_device::{SharedArray, device, float::fma_rn_f32, kernel, thread, vector::F32x4, warp};
+use cuda_device::{
+    SharedArray, device,
+    float::fma_rn_f32,
+    kernel, thread,
+    vector::{F32x2, F32x4},
+    warp,
+};
 
 /// Each thread computes two or four pixels across four adjacent channels.
 ///
@@ -353,6 +359,17 @@ pub unsafe fn conv_fast3(
     }
 }
 
+// Reduce two outputs across a lane bit. The low lane keeps the first,
+// the high lane the second. Preserve the low-plus-high operand order.
+#[inline(always)]
+fn fold_outputs(a: f32, b: f32, bit: u32) -> f32 {
+    let low = warp::lane_id() & bit == 0;
+    let keep = if low { a } else { b };
+    let send = if low { b } else { a };
+    let other = warp::shuffle_xor_f32(send, bit);
+    if low { keep + other } else { other + keep }
+}
+
 /// One block computes four adjacent pixels and sixteen output channels.
 /// Each warp owns one tap. Its eight groups split the input channels.
 ///
@@ -437,26 +454,25 @@ pub unsafe fn conv_spatial_split(
         }
     }
 
+    // Shuffle bits 16, 8 and 4 in the original order, distributing the
+    // four pixels and the two channel pairs to all 32 lanes of the warp.
+    let mut cols = [0.0f32; 4];
     #[unroll]
-    for i in 0..4 {
-        let mut part = [0.0f32; 4];
-        #[unroll]
-        for j in 0..4 {
-            let mut v = acc[i][j];
-            v += warp::shuffle_xor_f32(v, 16);
-            v += warp::shuffle_xor_f32(v, 8);
-            v += warp::shuffle_xor_f32(v, 4);
-            part[j] = v;
-        }
-        if lane < 4 {
-            // Discard the whole padded tap even if its weight was NaN.
-            if (i == 0 && left < px) || (i == 3 && right >= w + px) {
-                part = [0.0; 4];
-            }
-            let pos = tap * 16 + i as u32 * 4 + lane;
-            unsafe { *sums.add(pos as usize) = F32x4(part) };
-        }
+    for j in 0..4 {
+        let even = fold_outputs(acc[0][j], acc[2][j], 16);
+        let odd = fold_outputs(acc[1][j], acc[3][j], 16);
+        cols[j] = fold_outputs(even, odd, 8);
     }
+    let mut pair = [
+        fold_outputs(cols[0], cols[2], 4),
+        fold_outputs(cols[1], cols[3], 4),
+    ];
+    let pixel = lane / 8;
+    if (pixel == 0 && left < px) || (pixel == 3 && right >= w + px) {
+        pair = [0.0; 2];
+    }
+    let pos = tap * 32 + pixel * 8 + lane % 4 * 2 + lane / 4 % 2;
+    unsafe { *sums.cast::<F32x2>().add(pos as usize) = F32x2(pair) };
     thread::sync_threads();
     if tid < 16 && col + tid / 4 >= first {
         let mut total = unsafe { (*bias.cast::<F32x4>().add(channel as usize)).0 };

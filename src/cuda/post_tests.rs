@@ -28,13 +28,13 @@ fn constant(size: usize, seed: usize) -> Slot {
     }
 }
 
-fn projection(m: usize, k: usize, residual: bool) -> Plan {
-    let len = m * N;
+fn projection(m: usize, k: usize, n: usize, residual: bool) -> Plan {
+    let len = m * n;
     let binary = |kind, x, y, dst, stride| Step {
         op: Op::Binary {
             kind,
-            shape: vec![m, N],
-            a: vec![N, 1],
+            shape: vec![m, n],
+            a: vec![n, 1],
             b: vec![stride, 1],
         },
         src: vec![x, y],
@@ -43,15 +43,15 @@ fn projection(m: usize, k: usize, residual: bool) -> Plan {
     };
     let mut slots = vec![
         empty(m * k),
-        constant(k * N, 3),
-        constant(N, 5),
+        constant(k * n, 3),
+        constant(n, 5),
         empty(len),
         empty(len),
         empty(len),
     ];
     let mut steps = vec![
         Step {
-            op: Op::MatMul { m, k, n: N },
+            op: Op::MatMul { m, k, n },
             src: vec![0, 1],
             dst: 3,
             len,
@@ -59,9 +59,9 @@ fn projection(m: usize, k: usize, residual: bool) -> Plan {
         binary(Binary::Add, 3, 2, 4, 0),
     ];
     if residual {
-        slots.extend([constant(N, 7), constant(len, 11), empty(len)]);
+        slots.extend([constant(n, 7), constant(len, 11), empty(len)]);
         steps.push(binary(Binary::Mul, 4, 6, 5, 0));
-        steps.push(binary(Binary::Add, 5, 7, 8, N));
+        steps.push(binary(Binary::Add, 5, 7, 8, n));
     } else {
         steps.push(Step {
             op: Op::Map(Map::Gelu),
@@ -76,7 +76,7 @@ fn projection(m: usize, k: usize, residual: bool) -> Plan {
         input: 0,
         input_shape: vec![m, k],
         outputs: vec![if residual { 8 } else { 5 }, 0],
-        output_shapes: vec![vec![m, N], vec![m, k]],
+        output_shapes: vec![vec![m, n], vec![m, k]],
         steps,
     }
 }
@@ -85,7 +85,7 @@ fn projection(m: usize, k: usize, residual: bool) -> Plan {
 fn projection_applies_bias_once_after_all_partial_sums() -> Result<()> {
     for k in [320, 784] {
         for residual in [false, true] {
-            let p = projection(M, k, residual);
+            let p = projection(M, k, N, residual);
             let (_, counts) = fuse::consumers(&p);
             let p = storage::prepare(ImportedPlan(p))?;
             let ops = fuse::fuse(&counts, schedule::lower(&p, &[])?.0);
@@ -154,7 +154,7 @@ fn compact_tiles_preserve_batches_and_column_tails() -> Result<()> {
 
 #[test]
 fn larger_projection_grids_keep_eight_rows_per_lane() -> Result<()> {
-    let graph = projection(M, 320, false);
+    let graph = projection(M, 320, N, false);
     let (_, counts) = fuse::consumers(&graph);
     let plan = storage::prepare(ImportedPlan(graph))?;
     let ops = fuse::fuse(&counts, schedule::lower(&plan, &[])?.0);
@@ -166,9 +166,44 @@ fn larger_projection_grids_keep_eight_rows_per_lane() -> Result<()> {
 }
 
 #[test]
+fn wide_post_requires_full_columns_and_occupied_waves() -> Result<()> {
+    use schedule::{GELU, MUL};
+
+    // With 16 processors the first two waves need 14 and 28 wide tiles.
+    for (tiles, k, n, post, wide) in [
+        (13, 272, 128u32, MUL, false),
+        (14, 272, 128, MUL, true),
+        (14, 256, 128, MUL, false),
+        (14, 272, 124, MUL, false),
+        (27, 528, 128, GELU, false),
+        (28, 528, 128, GELU, true),
+    ] {
+        let blocks = tiles * n.div_ceil(64);
+        let op = schedule::Launch {
+            entry: "matmul_post",
+            blocks,
+            threads: 128,
+            buffers: (0..6).collect(),
+            params: vec![tiles * 64 - 3, k, n, post],
+            layout: None,
+        };
+        let (ops, scratch) = matrix::split(vec![op], 6, 16);
+        abi::verify(&[KERNELS], &ops)?;
+        assert_eq!((ops.len(), scratch), (1, 0));
+        let expected = if wide {
+            ("matmul_wide_post", blocks / 2, 256)
+        } else {
+            ("matmul_post", blocks, 128)
+        };
+        assert_eq!((ops[0].entry, ops[0].blocks, ops[0].threads), expected);
+    }
+    Ok(())
+}
+
+#[test]
 fn projection_requires_connected_steps_and_disjoint_writes() -> Result<()> {
     for residual in [false, true] {
-        let p = projection(M, 320, residual);
+        let p = projection(M, 320, N, residual);
         for step in &p.steps[..p.steps.len() - 1] {
             let mut retained = p.clone();
             retained.outputs.push(step.dst);
@@ -207,15 +242,29 @@ fn outputs(p: &Plan) -> Result<Vec<Tensor>> {
 #[test]
 #[ignore = "requires an NVIDIA CUDA device"]
 fn projection_matches_unfused_cuda_for_partial_tiles_and_groups() -> Result<()> {
-    for k in [320, 784] {
-        let x: Vec<_> = (0..M * k).map(|i| (i % 37) as f32 / 31. - 0.5).collect();
+    use super::sys::CUdevice_attribute;
+
+    // Fill exactly one and two waves of wide tiles on the current GPU.
+    let count = CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT;
+    let sm = super::load()?.device.ctx.attribute(count)? as usize;
+    for (m, k, n) in [
+        (M, 320, N),
+        (M, 784, N),
+        (sm * 64 - 3, 272, 128),
+        (sm * 64, 528, 256),
+    ] {
+        let x: Vec<_> = (0..m * k).map(|i| (i % 37) as f32 / 31. - 0.5).collect();
         for residual in [false, true] {
-            let p = projection(M, k, residual);
+            let p = projection(m, k, n, residual);
             let (mut expected, mut actual) = (outputs(&p)?, outputs(&p)?);
             Cuda.compile(&p)?.run(&x, &mut expected)?;
             Cuda.compile_imported(ImportedPlan(p))?
                 .run(&x, &mut actual)?;
-            assert_eq!(actual[0].as_slice(), expected[0].as_slice());
+            assert_eq!(actual[0].as_slice().len(), expected[0].as_slice().len());
+            for (a, b) in actual[0].as_slice().iter().zip(expected[0].as_slice()) {
+                assert!(b.is_finite());
+                assert_eq!(a.to_bits(), b.to_bits());
+            }
             assert_eq!(actual[1].as_slice(), x);
         }
     }
@@ -232,7 +281,7 @@ fn small_grid_projections_replay_against_cpu() -> Result<()> {
         (65, 784, true, "matmul_compact_split"),
         (128, 784, false, "matmul_split"),
     ] {
-        let mut p = projection(m, k, residual);
+        let mut p = projection(m, k, N, residual);
         // Keep the fused result and input live across three independent
         // products. Distinct weights expose swapped or overlapping outputs.
         for seed in [13, 17, 19] {

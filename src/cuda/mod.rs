@@ -5,6 +5,7 @@
 //! Missing drivers and unsupported operations return errors when compiling a plan.
 
 mod abi;
+mod branches;
 mod context;
 #[cfg(test)]
 mod context_tests;
@@ -340,8 +341,14 @@ fn capture(
     if launches.is_empty() {
         return Ok(None);
     }
+    let mut branches = branches::Branches::plan(launches, slots);
     stream.begin_capture(CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)?;
-    let result = launches.iter().try_for_each(|op| {
+    let result = launches.iter().enumerate().try_for_each(|(i, op)| {
+        if i != 0
+            && let Some(branches) = &mut branches
+        {
+            branches.advance(stream)?;
+        }
         let function = &functions[op.entry];
         let descriptor = op.layout.map(|start| layouts.unwrap().slice(start..));
         // The graph retains device addresses. Only the launch builder
