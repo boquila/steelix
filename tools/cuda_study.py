@@ -28,7 +28,8 @@ NOTES = [
     "RAM is the process peak working set. VRAM samples sum process-local video memory across adapters roughly every 5 ms.",
     "Activity counts cover accepted trials only. Repeated zero utilization readings can coexist with CPU and board power samples.",
     "Per-call counters divide each pass total by its own run count. Counts can vary between calls.",
-    "Rust requests count allocations plus resizes. ASan heap requests overlap with Rust. Do not add them.",
+    "Rust requests count allocations plus resizes. For ONNX Runtime they cover only the Rust benchmark wrapper.",
+    "Rust bytes count new allocations and growth on resize. ASan records bytes requested. The counters overlap.",
     "One warm call processes the entire requested batch, even when execution is sequential.",
     "Outputs use the saved ONNX Runtime CPU reference. DIFF marks failed study checks, including decision changes.",
     "Outcomes name the favorable runtime, tie or missing. Numerical comparisons include DIFF cases.",
@@ -212,7 +213,13 @@ def coverage_summary(cases):
                    for r in cases if r["outcomes"][RATE] == "missing")
     coverage = (f"Cases ({len(cases)}) · {len(timed)} timed · {gaps['unsupported']} unsupported · "
                 f"{gaps['partial']} partial · {gaps['missing']} missing")
-    return timed, passed, (lead, speed, checks, coverage)
+    ranges = [(r["steelix"]["range"], r["ort"]["range"]) for r in passed
+              if all(r[s].get("range") for s in SIDES)]
+    timing = "Speed uses median inputs/s from separate runs."
+    if ranges:
+        overlap = sum(a[0] <= b[1] and b[0] <= a[1] for a, b in ranges)
+        timing += f" Overlapping trial ranges where both passed · {overlap} of {len(ranges)} recorded pairs"
+    return timed, passed, (lead, speed, checks, coverage, timing)
 
 
 INK, MUTED = "#172633", "#435568"
@@ -253,7 +260,7 @@ def overview(report):
     label(22, 93, intro[1], 18, bold=True)
     label(22, 118, intro[2], 16, MUTED)
     label(22, 141, intro[3], 16, MUTED)
-    label(22, 164, "One case per study, model and batch size · Separate runs · ORT used default CUDA settings", 16, MUTED)
+    label(22, 164, intro[4], 16, MUTED)
     rect(0, 181, 920, 35, "#F1F5F8")
     label(22, 204, "Better result", bold=True)
     label(258, 204, f"Number of cases (0–{n})", bold=True)
@@ -295,8 +302,10 @@ def overview(report):
         row("Batch gain ↑ · both passed", "scaling", [r for r in larger if qualified(r, "scaling")], group=True)
         row(f"Batch gain ↑ · all ({len(larger)})", "scaling", larger)
     notes = [
+        "Each case covers one study, model and batch size. ORT used default CUDA settings.",
         "↑ Higher is better. ↓ Lower is better. First results include loading. Missing includes unsupported cases.",
         "Both passed means both runtimes met the ONNX Runtime CPU output checks. Other rows keep all readings.",
+        "Rust requests include allocations and resizes. For ORT they cover only the Rust benchmark wrapper.",
         f"Warm allocation counts overlap. Zero ties · Rust {zeros[0]} · Windows AddressSanitizer (ASan) heap {zeros[1]}",
     ]
     if larger:
@@ -321,9 +330,10 @@ def interactive(report):
     raw = json.dumps(report, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode()
     payload = b64encode(gzip.compress(raw, compresslevel=5, mtime=0)).decode()
     template = Path(__file__).with_suffix(".html").read_text(encoding="utf-8")
-    _, _, (lead, speed, checks, coverage) = coverage_summary(report["cases"])
+    _, _, (lead, speed, checks, coverage, timing) = coverage_summary(report["cases"])
     return (template.replace("@LEAD@", escape(lead)).replace("@SPEED@", escape(speed))
             .replace("@CHECKS@", escape(checks)).replace("@COVERAGE@", escape(coverage))
+            .replace("@TIMING@", escape(timing))
             .replace("@DATA@", payload))
 
 

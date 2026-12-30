@@ -97,10 +97,11 @@ footer p{max-width:95ch}.back{display:none}.tiny{font-size:12px}.list-note{borde
  <div class="flex"><button id="csv" disabled>Filtered CSV</button><button id="json" disabled>All cases · JSON</button></div></div>
  <h1 id="headline">@LEAD@</h1>
  <p class="speed">@SPEED@</p>
+ <p>@TIMING@</p>
  <p>@CHECKS@</p>
  <p class="coverage">@COVERAGE@</p>
  <p id="host"></p>
- <p class="meta">Both passed means both met the ONNX Runtime CPU output checks. The full timing count includes output differences. ORT used default CUDA settings. Separate runs used the same hardware, models and inputs. Other programs may affect close results. This report excludes the README study.</p>
+ <p class="meta">Both passed means both met the ONNX Runtime CPU output checks. The full timing count includes output differences. ORT used default CUDA settings. Both runtimes used the same hardware, models and inputs. Other programs may affect close results. This report excludes the README study.</p>
 </header>
 <noscript>This offline report needs JavaScript to display saved results.</noscript>
 <section id="loading" class="box cap" aria-live="polite">Opening saved results…</section>
@@ -161,7 +162,7 @@ footer p{max-width:95ch}.back{display:none}.tiny{font-size:12px}.list-note{borde
   <p>We use the median result across trials. Within each trial, p95 and p99 select calls at the 95th and 99th percentiles, sorted fastest to slowest. With 5 or 10 calls both select the slowest call. Compare batching separately against each runtime’s own batch 1.</p>
   <p>ONNX Runtime CUDA used default settings. They permit TF32, a lower-precision math mode, and can send some operations to the CPU. The CPU reference uses ONNX Runtime. Output checks include study-specific tolerances and decisions.</p>
   <p>The checked bars use strict output tolerances. Detector cases keep raw differences even when every detection scoring at least 0.001 matched. Open the output details to see the recorded checks.</p>
-  <p>Peak RAM is the process’s highest working set. The VRAM sampler checks the process’s local video memory across adapters roughly every 5 ms, so it can miss short peaks. One MiB is 1,048,576 bytes. Memory and allocation counts come from separate passes. One allocation call covers a full requested batch, even in sequential execution. Rust, Windows AddressSanitizer (ASan) and ONNX Runtime memory pool counts overlap. Drivers and custom allocators can bypass the heap collector.</p>
+  <p>Peak RAM is the process’s highest working set. The VRAM sampler checks the process’s local video memory across adapters roughly every 5 ms, so it can miss short peaks. One MiB is 1,048,576 bytes. Memory and allocation counts come from separate passes. Rust bytes include new allocations and growth on resize. Windows AddressSanitizer (ASan) counts requested heap bytes. Drivers and custom allocators can bypass the heap collector.</p>
   <p>Switch to batching to compare each runtime’s gain relative to its own batch 1. In this view the output filters include the batch 1 checks. A larger gain can still mean lower absolute throughput. Some Ultralytics models use a separate ONNX export for each batch size. Both runtimes use the same file at each size.</p>
   <p>Missing results have no recorded value. Unsupported means the runtime rejected the graph. A partial set of trials has no published timing. Some monitoring counters can be unavailable even while the GPU is running.</p>
   <p>Both bars count cases matching the filters before you pick an outcome. They use the same scale. The first requires complete timings, both output checks and both readings for the selected metric. The second keeps every result, including output differences. The CSV keeps each visible case, including other pages, at its recorded precision. The JSON contains all cases, output checks and build details.</p>
@@ -188,8 +189,8 @@ const groups=[
  ["Warm allocations",[
   ["rust_requests_per_call","Rust requests","per call"],["asan_requests_per_call","ASan heap requests","per call"],
   ["rust_allocations_per_call","Rust allocations","per call"],["rust_reallocations_per_call","Rust resizes","per call"],
-  ["rust_deallocations_per_call","Rust frees","per call"],["rust_bytes_allocated_per_call","Rust bytes","bytes/call"],
-  ["asan_frees_per_call","ASan heap frees","per call"],["asan_requested_bytes_per_call","ASan heap bytes","bytes/call"]]],
+  ["rust_deallocations_per_call","Rust frees","per call"],["rust_bytes_allocated_per_call","Rust allocated bytes","bytes/call"],
+  ["asan_frees_per_call","ASan heap frees","per call"],["asan_requested_bytes_per_call","ASan requested bytes","bytes/call"]]],
  ["Accuracy",[["outside_tolerance","Outside tolerance","values"],["max_abs","Largest absolute error","absolute"]]]
 ];
 const metrics=Object.fromEntries(groups.flatMap(g=>g[1]).map(([k,title,unit,high])=>[k,{title,unit,high:!!high}]));
@@ -308,8 +309,10 @@ function showPage(){
  $("list").innerHTML=view.map((r,j)=>{
   const w=outcomeOf(r),d=delta(r);
   const notes=sides.filter(s=>r[s].execution_batch<r.batch).map(s=>(s==="ort"?"O":"S")+" groups of "+r[s].execution_batch);
-  if(metric===SCALE&&batchFile(r)==="different")notes.push("Different ONNX file from batch 1");
-  if(metric===SCALE&&sides.some(s=>r[s].batch1_accuracy==="DIFF"))notes.push("Batch 1 DIFF");
+  if(metric===SCALE){
+   if(batchFile(r)==="different")notes.push("Different ONNX file from batch 1");
+   for(const s of sides)if(r[s].batch1_accuracy==="DIFF")notes.push((s==="ort"?"O":"S")+" batch 1 DIFF");
+  }
   if(r.ort.cpu_nodes)notes.push("O used CPU");
   const summary=sides.map(s=>full[s]+" "+(val(r[s],metric)??"missing")+" "+metrics[metric].unit+", "+(r[s].accuracy||r[s].status)).join(". ");
   const label=`${r.model}, ${studyName(r.study)} batch ${r.batch}. ${summary}. Outcome ${names[w]}. ${notes.join(". ")}`;
@@ -375,11 +378,13 @@ function detail(){
   const charts='<div class="plots sp">'+items.map(([k])=>plot(r,k)).join("")+"</div>";
   if(i===1)return charts+'<p class="tiny">Batch 1'+(batchFile(r)?" · "+batchFile(r)+" ONNX file":"")+" · "+sides.map(s=>full[s]+" "+num(r[s].batch1_rate)+" inputs/s "+(r[s].batch1_accuracy||"")).join(" · ")+"</p>";
   if(i===0)return charts;
-  return `<details ${items.some(([k])=>k===metric)?"open":""}><summary>${name}</summary>${charts}</details>`;
+  const note=name==="Warm allocations"?`<p class="tiny sp">Averages per warm call, including the full requested batch. Rust requests include allocations and resizes. For ONNX Runtime they cover only the Rust benchmark wrapper. The counters overlap.</p>
+   <p class="tiny sp">ONNX Runtime pools per call · CPU ${num(r.ort.cpu_requests_per_call)} requests, ${num(r.ort.cpu_backing_allocations_per_call)} new allocations · CUDA ${num(r.ort.cuda_requests_per_call)} requests, ${num(r.ort.cuda_backing_allocations_per_call)} new allocations. Pools can reuse existing memory.</p>`:"";
+  return `<details ${items.some(([k])=>k===metric)?"open":""}><summary>${name}</summary>${note}${charts}</details>`;
  }).join("");
  const extra=sides.map(s=>{
   const v=r[s];
-  return `<p><b>${full[s]}</b> · ${v.accepted_trials??"—"} accepted trials · ${v.retries??"—"} retries · ${v.memory_runs??"—"} memory calls · ${v.allocation_runs??"—"} allocation calls · ${v.gpu_samples??"—"} VRAM samples</p>
+  return `<p><b>${full[s]}</b> · ${v.accepted_trials??"—"} accepted trials · ${v.retries??"—"} retries · ${v.memory_runs??"—"} calls measured for memory · ${v.allocation_runs??"—"} calls measured for allocations · ${v.gpu_samples??"—"} VRAM samples</p>
    <p>Trials with CPU readings ${v.cpu_sampled_trials??"—"} · board power readings ${v.power_sampled_trials??"—"} · nonzero GPU utilization ${v.gpu_nonzero_trials??"—"}</p>`;
  }).join("");
  const placement=r.ort.cuda_nodes==null?"":`<p>ONNX Runtime profile · ${r.ort.cuda_nodes} CUDA compute nodes · ${r.ort.cpu_nodes} CPU compute nodes · ${r.ort.transfers??"—"} copy nodes.</p>`;
@@ -394,8 +399,7 @@ function detail(){
   ${sides.map(s=>outputSummary(r,s)).join("")}
   <details><summary>Output differences and decisions</summary><p>Raw checks compare values at the same positions. A changed decision can trigger DIFF even when values are close. Detector matching checks all fields, including coordinates and any mask coefficients. An unmatched record can still describe the same object.</p><p>Each output is compared with the same saved ONNX Runtime CPU answer.</p>
    <pre>${esc(JSON.stringify({"Steelix CUDA":r.steelix.outputs??null,"ONNX Runtime CUDA":r.ort.outputs??null},null,2))}</pre></details>
-  <details><summary>Execution and sampling</summary>${extra}${placement}
-   <p>ONNX Runtime memory pool requests per warm call · CPU ${num(r.ort.cpu_requests_per_call)} · CUDA ${num(r.ort.cuda_requests_per_call)}. The allocation counters overlap.</p></details>
+  <details><summary>Execution and sampling</summary>${extra}${placement}</details>
   <details><summary>Exact values, file hashes and revisions</summary><pre>${esc(JSON.stringify(r,null,2))}</pre></details>
   <button type="button" class="back sp">Back to results</button>`;
 }

@@ -80,13 +80,34 @@ class ComparisonTests(unittest.TestCase):
             self.assertNotIn(key, two["steelix_minus_ort"])
         self.assertNotIn("steelix_sampled_peak_vram_mib", study.flat(two))
 
+    def test_trial_overlap_uses_only_passing_pairs_with_ranges(self):
+        def baseline():
+            return dict(measured(100), range=[95, 105])
+
+        rows = compare((1, dict(measured(101), range=[99, 110]), baseline()),
+                       (2, dict(measured(120), range=[110, 130]), baseline()),
+                       (4, dict(baseline(), accuracy="DIFF"), baseline()),
+                       (8, measured(130), baseline()))
+        data = dict(ort_identity={"host": {"ort_gpu": "device"}}, cases=rows)
+        for render in (study.overview, study.interactive):
+            output = render(data)
+            self.assertIn("1 of 2 recorded pairs", output)
+            self.assertIn("Steelix was faster in 3 of 3 cases", output)
+        self.assertEqual(rows[0]["outcomes"][study.RATE], "steelix")
+
     def test_exports_keep_unavailable_cases_and_exact_values(self):
-        rows = compare((1, measured(3.125), measured(2.5)),
+        ort = dict(measured(2.5), cuda_requests_per_call=70, cuda_backing_allocations_per_call=0)
+        rows = compare((1, measured(3.125), ort),
                        (4, dict(status="unsupported", alloc={}, error="X </script>"), measured(4)))
         data = dict(ort_identity={"host": {"ort_gpu": "device & name"}}, cases=rows)
-        xml = ElementTree.fromstring(study.overview(data))
-        self.assertIn("1 unsupported", "".join(xml.itertext()))
+        svg = "".join(ElementTree.fromstring(study.overview(data)).itertext())
+        self.assertIn("1 unsupported", svg)
+        self.assertNotIn("Overlapping trial ranges", svg)
         html = study.interactive(data)
+        for text in (svg, html):
+            self.assertIn("only the Rust benchmark wrapper", text)
+        self.assertEqual(study.flat(rows[0])["ort_cuda_requests_per_call"], 70)
+        self.assertEqual(study.flat(rows[0])["ort_cuda_backing_allocations_per_call"], 0)
         self.assertNotIn("X </script>", html)
         self.assertNotRegex(html, r"@[A-Z]+@")
         payload = re.search(r'id="data">([^<]+)</script>', html)[1]
