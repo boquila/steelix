@@ -12,7 +12,7 @@ Run ONNX models in Rust on CPU, WGPU or NVIDIA CUDA. In the browser, use CPU or 
 
 Both CUDA backends ran separately on the same RTX 5080, driver, models and inputs. ONNX Runtime CUDA used default settings. Asterisks mark [differences from the CPU reference](https://github.com/boquila/steelix/blob/28bca5fc75b4a5424b96eee65220b0794a64c1fe/docs/performance-comparison.md#output-differences).
 
-[Steelix CUDA `86b23cd`](https://github.com/boquila/steelix/commit/86b23cdce1c6ee1c0fd19db2630f371cc0eb6497) · [Steelix CPU and WGPU `6100b83`](https://github.com/boquila/steelix/commit/6100b837b3fd51c5490d706bbddaac833b181b1a) · [CUDA results](https://github.com/boquila/steelix/blob/28bca5fc75b4a5424b96eee65220b0794a64c1fe/docs/cuda.md) · [Archived GPU-only study](https://github.com/boquila/steelix/blob/6334a8663c96eafd57e2adad951e0532770784ed/docs/performance-comparison.md)
+[Steelix CUDA `86b23cd`](https://github.com/boquila/steelix/commit/86b23cdce1c6ee1c0fd19db2630f371cc0eb6497) · [Steelix CPU and WGPU `6100b83`](https://github.com/boquila/steelix/commit/6100b837b3fd51c5490d706bbddaac833b181b1a) · [CUDA results](https://github.com/boquila/steelix/blob/2b9b682a0d5e8ae1b0399e4f53b68d3528d59c9a/docs/cuda.md) · [Archived GPU-only study](https://github.com/boquila/steelix/blob/6334a8663c96eafd57e2adad951e0532770784ed/docs/performance-comparison.md)
 
 ## Case studies
 
