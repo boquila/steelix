@@ -230,7 +230,7 @@ def coverage_summary(cases):
                 f"{gaps['partial']} partial · {gaps['missing']} missing")
     ranges = [(r["steelix"]["range"], r["ort"]["range"]) for r in passed
               if all(r[s].get("range") for s in SIDES)]
-    timing = "Speed uses median inputs/s from separate runs."
+    timing = "Median inputs/s, separate runs."
     if ranges:
         overlap = sum(a[0] <= b[1] and b[0] <= a[1] for a, b in ranges)
         timing += f" Overlapping trial ranges where both passed · {overlap} of {len(ranges)} recorded pairs"

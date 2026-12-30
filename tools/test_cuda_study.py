@@ -138,6 +138,8 @@ class ComparisonTests(unittest.TestCase):
             self.assertIn("only the Rust benchmark wrapper", text)
         self.assertEqual(study.flat(rows[0])["ort_cuda_requests_per_call"], 70)
         self.assertEqual(study.flat(rows[0])["ort_cuda_backing_allocations_per_call"], 0)
+        self.assertIn("0.0001 + 0.0001 × |CPU value|", html)
+        self.assertIn("Record dates in UTC", html)
         self.assertNotIn("X </script>", html)
         self.assertNotRegex(html, r"@[A-Z]+@")
         payload = re.search(r'id="data">([^<]+)</script>', html)[1]

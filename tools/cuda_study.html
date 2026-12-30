@@ -25,8 +25,8 @@ header .meta{font-size:13px;color:#a6c1cc}.mast{gap:4px 18px}.mast button{backgr
 .mast button:hover{background:#294958}
 .box{background:white;border:1px solid #d5dfe3;border-radius:13px;overflow:hidden}
 .scope{border-radius:0 0 14px 14px;border-top:none;padding:17px 22px}
-.tools{display:grid;gap:10px;grid-template-columns:1.25fr 1fr .75fr 1.4fr 1.3fr 1.12fr auto;align-items:end}
-label{font-size:12px;font-weight:650;min-width:0}label input,label select{display:block;width:100%;margin-top:4px;font-size:14px;font-weight:500;min-width:0}
+.tools{display:flex;flex-wrap:wrap;gap:10px;align-items:end}
+label{font-size:12px;font-weight:650;flex:auto;min-width:min-content}label input,label select{display:block;width:100%;margin-top:4px;font-size:14px;font-weight:500;min-width:0}
 #reset{font-size:13px}
 .summary{margin-top:16px;display:grid;grid-template-columns:minmax(230px,1fr) minmax(0,1.8fr);gap:10px 24px;align-items:center}
 .scope-row{display:flex;flex-wrap:wrap;justify-content:space-between;gap:0 12px;color:var(--text);font-size:12px;margin:5px 0 3px}
@@ -84,9 +84,9 @@ details .plots{margin-top:8px}
 footer{padding:16px 22px;margin-top:14px}footer details{border:0;padding:0}
 footer p{max-width:95ch}.back{display:none}.tiny{font-size:12px}.list-note{border-top:1px solid var(--faint);padding:9px 17px;font-size:12px}
 @media(min-width:1450px){.case{grid-template-columns:minmax(175px,1fr) minmax(260px,1.45fr) minmax(76px,.45fr)}}
-@media(max-width:1180px){.tools{grid-template-columns:1.1fr 1fr 1fr 1.2fr}.content{grid-template-columns:minmax(0,1.25fr) minmax(340px,1fr)}.case{gap:8px;grid-template-columns:1fr minmax(200px,1.7fr) 78px;padding:10px}.case .strip{grid-template-columns:11px minmax(28px,1fr) var(--digits) 50px;gap:4px}}
+@media(max-width:1180px){.content{grid-template-columns:minmax(0,1.25fr) minmax(340px,1fr)}.case{gap:8px;grid-template-columns:1fr minmax(200px,1.7fr) 78px;padding:10px}.case .strip{grid-template-columns:11px minmax(28px,1fr) var(--digits) 50px;gap:4px}}
 @media(max-width:925px){.content{grid-template-columns:1fr}.back{display:inline-block}.summary{grid-template-columns:1fr}.case{grid-template-columns:.9fr 1.6fr .5fr}.cap,header,.scope,.detail,footer{padding:14px}#list{max-height:60vh}.detail{scroll-margin-top:10px}}
-@media(max-width:620px){main{padding:8px}.tools{grid-template-columns:1fr 1fr;gap:7px}.tools label:first-child{grid-column:1/-1}.case{grid-template-columns:1fr auto;gap:7px}.case .pair{grid-row:2;grid-column:1/-1}.case .strip{grid-template-columns:12px minmax(45px,1fr) var(--digits) 58px}.case .result small{display:inline-block;margin-left:4px}.case small{margin:0}.case .heading b{display:inline;margin-right:6px}.case .heading small{display:inline}.chips{gap:0}.chips button{font-size:11px;padding:4px 5px}.summaryPair{gap:8px}.plots{grid-template-columns:1fr;gap:0}.plot{padding:7px 0}.nav{padding:10px}.legend{gap:6px 12px}.mast{gap:6px}.mast button{font-size:12px;padding:5px 8px}.scope{padding:12px}.identity b{display:block}.detail-top .flex{gap:6px}}
+@media(max-width:620px){main{padding:8px}.tools{gap:7px}.tools label:first-child{flex-basis:100%}.case{grid-template-columns:1fr auto;gap:7px}.case .pair{grid-row:2;grid-column:1/-1}.case .strip{grid-template-columns:12px minmax(45px,1fr) var(--digits) 58px}.case .result small{display:inline-block;margin-left:4px}.case small{margin:0}.case .heading b{display:inline;margin-right:6px}.case .heading small:first-of-type{display:inline}.chips{gap:0}.chips button{font-size:11px;padding:4px 5px}.summaryPair{gap:8px}.plots{grid-template-columns:1fr;gap:0}.plot{padding:7px 0}.nav{padding:10px}.legend{gap:6px 12px}.mast{gap:6px}.mast button{font-size:12px;padding:5px 8px}.scope{padding:12px}.identity b{display:block}.detail-top .flex{gap:6px}}
 @media(forced-colors:active){.track i,.dot,.scale>span{forced-color-adjust:none}.case[aria-pressed=true],.chips button[aria-pressed=true]{outline:2px solid Highlight;outline-offset:-3px}}
 </style>
 </head>
@@ -158,7 +158,7 @@ footer p{max-width:95ch}.back{display:none}.tiny{font-size:12px}.list-note{borde
 </div>
 <footer class="box">
  <details><summary>How to read these measurements</summary>
-  <p>Each model uses a verified ONNX file. A shared model name in two studies can refer to different files or inputs. Graph and input hashes in the selected case identify the exact pair.</p>
+  <p>Dates refer to record creation. Resumed or reused trials can span multiple dates. Each model uses a verified ONNX file. A shared model name in two studies can refer to different files or inputs. Graph and input hashes in the selected case identify the exact pair.</p>
   <p>Throughput counts all inputs processed per second, including transfers to and from the GPU. Latency covers the entire requested batch, even when processed in smaller groups. Loading includes runtime and session setup after input files have been read. It excludes process startup. First result includes loading and the first batch. Warm time is the median after warm-up.</p>
   <p>We use the median result across trials. Within each trial, p95 and p99 select calls at the 95th and 99th percentiles, sorted fastest to slowest. With 5 or 10 calls both select the slowest call. Compare batching separately against each runtime’s own batch 1.</p>
   <p>ONNX Runtime CUDA used default settings. They permit TF32, a lower-precision math mode, and can send some operations to the CPU. The CPU reference uses ONNX Runtime. Output checks include study-specific tolerances and decisions.</p>
@@ -320,7 +320,7 @@ function showPage(){
   const summary=sides.map(s=>full[s]+" "+(val(r[s],metric)??"missing")+" "+metrics[metric].unit+", "+(r[s].accuracy||r[s].status)).join(". ");
   const label=`${r.model}, ${studyName(r.study)} batch ${r.batch}. ${summary}. Outcome ${names[w]}. ${notes.join(". ")}`;
   return `<button type="button" class="case" data-row="${a+j}" aria-pressed="${current===r}" aria-controls="detail" aria-label="${esc(label)}">
-    <span class="heading"><b>${esc(r.model)}</b><small>${esc(studyName(r.study))} · Batch ${r.batch}</small><small>${notes.join(" · ")}</small></span>
+    <span class="heading"><b>${esc(r.model)}</b> <small>${esc(studyName(r.study))} · Batch ${r.batch}</small><small>${notes.join(" · ")}</small></span>
     ${pair(r,metric,true)}
     <span class="result ${w}">${names[w]}<small title="${d??""}">${signed(d)}</small></span>
   </button>`;
@@ -387,20 +387,21 @@ function detail(){
  }).join("");
  const extra=sides.map(s=>{
   const v=r[s];
-  return `<p><b>${full[s]}</b> · ${v.accepted_trials??"—"} accepted trials · ${v.retries??"—"} retries · ${v.memory_runs??"—"} calls measured for memory · ${v.allocation_runs??"—"} calls measured for allocations · ${v.gpu_samples??"—"} VRAM samples</p>
+  return `<p><b>${full[s]}</b> · ${v.accepted_trials??"—"} accepted trials${v.reused_timing_trials?" ("+v.reused_timing_trials+" reused)":""} · ${v.retries??"—"} retries · ${v.memory_runs??"—"} calls measured for memory · ${v.allocation_runs??"—"} calls measured for allocations · ${v.gpu_samples??"—"} VRAM samples</p>
    <p>Trials with CPU readings ${v.cpu_sampled_trials??"—"} · board power readings ${v.power_sampled_trials??"—"} · nonzero GPU utilization ${v.gpu_nonzero_trials??"—"}</p>`;
  }).join("");
  const placement=r.ort.cuda_nodes==null?"":`<p>ONNX Runtime profile · ${r.ort.cuda_nodes} CUDA compute nodes · ${r.ort.cpu_nodes} CPU compute nodes · ${r.ort.transfers??"—"} copy nodes.</p>`;
  const notes=r.runs<20?" With this many calls, p95 and p99 both measure the slowest call in each trial.":"";
  panel.innerHTML=`<div class="detail-top">
-  <div class="flex spread"><small>${esc(studyName(r.study))}${r.task?" · "+esc(r.task):""} · Batch ${r.batch} · UTC dates</small><button type="button" id="focusCase">All model batches</button></div>
+  <div class="flex spread"><small>${esc(studyName(r.study))}${r.task?" · "+esc(r.task):""} · Batch ${r.batch} · Record dates in UTC</small><button type="button" id="focusCase">All model batches</button></div>
   <h2>${esc(r.model)}</h2><div class="summaryPair sp">${sides.map(s=>runtimeCard(r,s)).join("")}</div></div>
   ${notices.map(n=>'<p class="warn wrap">'+esc(n)+'</p>').join("")}
   <p class="tiny sp">Timing plan · ${r.repeats} trials · ${r.warmup} warm-ups and ${r.runs} calls per trial.${notes}</p>
   <p class="tiny sp">↑ Higher is better &nbsp; ↓ Lower is better &nbsp; · &nbsp; First result includes loading.</p>
   ${sections}
   ${sides.map(s=>outputSummary(r,s)).join("")}
-  <details><summary>Output differences and decisions</summary><p>Raw checks compare values at the same positions. A changed decision can trigger DIFF even when values are close. Detector matching checks all fields, including coordinates and any mask coefficients. An unmatched record can still describe the same object.</p><p>Each output is compared with the same saved ONNX Runtime CPU answer.</p>
+  <details><summary>Output differences and decisions</summary><p>We compare the same output positions, including detections below 0.001. Any absolute error above 0.0001 + 0.0001 × |CPU value| triggers DIFF. BoquilaHub integer outputs and point-cloud semantic labels, tree IDs, grid and inverse indices must match exactly.</p>
+   <p>Changes to checked decisions also trigger DIFF. For detectors, BoquilaHub checks score crossings at 0.001. Ultralytics checks class and threshold at each candidate or matches final detections one-to-one at scores ≥0.001, including coordinates and mask coefficients.</p><p>Each output is compared with the same saved ONNX Runtime CPU answer.</p>
    <pre>${esc(JSON.stringify({"Steelix CUDA":r.steelix.outputs??null,"ONNX Runtime CUDA":r.ort.outputs??null},null,2))}</pre></details>
   <details><summary>Execution and sampling</summary>${extra}${placement}</details>
   <details><summary>Exact values, file hashes and revisions</summary><pre>${esc(JSON.stringify(r,null,2))}</pre></details>
@@ -447,7 +448,10 @@ function connect(){
   const b=e.target.closest("button[data-row]");if(!b)return;
   for(const item of $("list").children)item.setAttribute("aria-pressed",String(b===item));
   current=filtered[+b.dataset.row];detail();
-  if(window.matchMedia("(max-width:925px)").matches)$("detail").focus();
+  if(window.matchMedia("(max-width:925px)").matches){
+   $("detail").focus({preventScroll:true});
+   $("detail").scrollIntoView({block:"start"});
+  }
  };
  $("detail").onclick=e=>{
   if(e.target.classList.contains("back")){$("list").querySelector('[aria-pressed="true"]')?.focus();return}
@@ -463,7 +467,8 @@ function connect(){
 function init(report){
  dataset=report;rows=report.cases;
  const host=report.ort_identity.host,count=new Set(rows.map(r=>JSON.stringify([r.study,r.model]))).size;
- $("host").textContent=`${host.ort_gpu} · ${host.cpu} · ${host.threads} threads · ONNX Runtime ${host.reference} CPU reference · ${count} model entries`;
+ const branch=report.ort_identity.ort_build?.match(/git-branch=([^,]+)/)?.[1];
+ $("host").textContent=`${host.ort_gpu}${host.platform?" · "+host.platform:""}${branch?" · ORT CUDA build "+branch:""} · ${host.cpu} · ${host.threads} threads · ONNX Runtime ${host.reference} CPU reference · ${count} model entries`;
  $("builds").textContent=JSON.stringify({onnx_runtime_cuda:report.ort_identity,steelix_cuda:report.steelix_binaries},null,2);
  for(const [label,items] of groups){
   const group=document.createElement("optgroup");group.label=label;
