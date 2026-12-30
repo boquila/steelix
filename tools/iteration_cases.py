@@ -160,9 +160,7 @@ def archive(*, partial=False):
             if not partial:
                 raise ValueError(f"Incomplete CUDA controls for {source}/{name}")
             continue
-        warmup = series.pop("warmup")  # Already stored in the original methodology.
-        if "memory" in series:
-            cuda.validate_memory(source, series["memory"], warmup)
+        series.pop("warmup")  # Already stored in the original methodology.
         completed[source, name, check["batch"]] = series
     previous = _archived(identity)
     if not completed or not previous.keys() <= completed.keys():
@@ -170,6 +168,18 @@ def archive(*, partial=False):
     if completed != previous:
         iteration_cache.write(ARCHIVE, dict(identity, cases=list(completed.values())))
     return len(completed)
+
+
+def _validate_outputs(source, name, check):
+    outputs = check.get("outputs")
+    if (type(check.get("outputs_valid")) is not bool or not isinstance(outputs, list)
+            or not outputs or any(not isinstance(o, dict) or not o for o in outputs)):
+        raise ValueError(f"Incomplete CUDA output check for {name}")
+    if source == "hub" and name in study.PROFILE_MODELS:
+        expected = study.PROFILE_MODELS[name]["outputs"]
+        result = point_cloud_report.check_outputs(check, expected)
+        if check["outputs_valid"] != (result == "matched"):
+            raise ValueError(f"Inconsistent CUDA output check for {name}")
 
 
 def controls(selected, anchor, runner, *, plan, diagnostics=None):
@@ -209,13 +219,18 @@ def controls(selected, anchor, runner, *, plan, diagnostics=None):
                         or len(trials) > method["repeats"] or check["execution_batch"] != method["execution_batch"]
                         or (saved["study"], check["model"], check["batch"]) != (source, name, batch)):
                     raise ValueError(f"Recorded CUDA control changed at {path}")
+                if "memory" in saved:
+                    cuda.validate_memory(source, saved["memory"], method["warmup"])
                 if "allocations" in saved:
                     cuda.allocation_summary(source, saved["allocations"], method["warmup"],
                                             pinned["binary_sha256"], pending=not trials)
                 webgpu_trace.validate(check, (source, name, batch), gpu=cuda.PROVIDER)
+                _validate_outputs(source, name, check)
                 for i, row in enumerate(trials, 1):
                     benchmark_load.validate_activity(row["activity"])
-                    if (row["trial"] != i or not valid_timing(row, method["runs"])
+                    if (row.get("mode") != "timing" or "profile" in row or "error" in row
+                            or type(row.get("trial")) is not int or row["trial"] != i
+                            or not valid_timing(row, method["runs"])
                             or row.get("memory") is not None or row.get("allocation_counters") is not None
                             or (row["model"], row["batch"], row["backend"], row["runtime"]) != (name, batch, "cuda", "ort")
                             or row["device"] != "CUDA device 0" or row["execution_batch"] != method["execution_batch"]):

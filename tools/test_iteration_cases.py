@@ -133,6 +133,35 @@ class ControlArchiveTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Conflicting"):
             self.results(1)
 
+    def test_plan_rejects_incomplete_checks_and_diagnostic_trials(self):
+        trial = self.saved["trials"][0]
+        for change in (dict(mode="memory"), dict(profile="trace"), dict(trial=True)):
+            partial = dict(self.saved, trials=[dict(trial, **change)])
+            cases.iteration_cache.write(self.folder / "1.json.gz", partial)
+            with self.assertRaisesRegex(ValueError, "CUDA trial"):
+                self.results(1, plan=True)
+        for change in (dict(outputs=[]), dict(outputs_valid=1)):
+            invalid = dict(self.saved, check=dict(self.saved["check"], **change))
+            cases.iteration_cache.write(self.folder / "1.json.gz", invalid)
+            with self.assertRaisesRegex(ValueError, "CUDA output check"):
+                self.results(1, plan=True)
+
+    def test_plan_checks_the_recorded_memory_pass(self):
+        changed = dict(self.saved, memory=dict(self.saved["memory"], runs=1))
+        cases.iteration_cache.write(self.folder / "1.json.gz", changed)
+        with self.assertRaisesRegex(ValueError, "memory"):
+            self.results(1, plan=True)
+
+    def test_cloud_check_keeps_valid_differences(self):
+        logits = dict(name="logits", shape=[33], outside_tolerance=0,
+                      changed_labels=1, max_abs=1e-6, mean_abs=1e-7)
+        check = dict(outputs=[logits], outputs_valid=False)
+        cases._validate_outputs("hub", "species", check)
+        with self.assertRaisesRegex(ValueError, "Inconsistent"):
+            cases._validate_outputs("hub", "species", dict(check, outputs_valid=True))
+        with self.assertRaisesRegex(ValueError, "shapes"):
+            cases._validate_outputs("hub", "species", dict(check, outputs=[dict(logits, shape=[1])]))
+
     def test_broken_archive_does_not_schedule_replacement_measurements(self):
         cases.archive(partial=True)
         data = cases.iteration_cache.read(cases.ARCHIVE)
