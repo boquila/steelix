@@ -24,6 +24,8 @@ const PAIR: u32 = 4;
 const RESIZED: u32 = 5;
 const POINTWISE: u32 = 6;
 const UNIFORM: u32 = 7;
+const ONE_GROUP: u32 = 8;
+const TRANSPOSED: u32 = 9;
 
 // Flattened nearest-neighbor 2x expansion. Each pair of output rows
 // maps to one input row, including when a tile crosses an image.
@@ -165,14 +167,61 @@ pub unsafe fn matmul_pipeline(
     };
 }
 
-/// Use four rows per thread for a 64 by 32 output tile. One group of
-/// up to 256 terms fits in a single set of accumulators.
+macro_rules! single_group {
+    ($entry:ident, $rows:literal, $width:literal) => {
+        /// A single set of accumulators covers the entire dot product.
+        ///
+        /// # Safety
+        /// Same buffers and alignment as matmul_pipeline with k at most 256.
+        /// Launch batch * ceil(m/64) * ceil(n/width) blocks of 128 threads.
+        /// Width is 32 for matmul_half_width and 64 for matmul_one_group.
+        #[kernel]
+        pub unsafe fn $entry(
+            a: *const f32,
+            b: *const f32,
+            bias: *const f32,
+            dst: *mut f32,
+            m: u32,
+            k: u32,
+            n: u32,
+            kind: u32,
+        ) {
+            let work = thread::blockIdx_x();
+            unsafe {
+                product::<16, false, ONE_GROUP, $rows, $width>(
+                    Rows::plain(a),
+                    b,
+                    bias,
+                    [dst; 2],
+                    m,
+                    k,
+                    n,
+                    kind,
+                    0,
+                    work,
+                    a,
+                    a,
+                    1,
+                )
+            };
+        }
+    };
+}
+
+single_group!(matmul_half_width, 4, 32);
+single_group!(matmul_one_group, 8, 64);
+
+/// Store four adjacent spatial values of each channel per lane.
 ///
 /// # Safety
-/// Same buffers and alignment as matmul_pipeline, with k at most 256.
-/// Launch batch * ceil(m/64) * ceil(n/32) blocks of 128 threads.
+/// Launch ceil(m/64)*ceil(n/32) blocks of 128 threads. One m-by-k
+/// matrix of flattened samples shares one k-by-n right operand. Require
+/// 0 < k <= 256, k divisible by 16, n and spatial positive multiples
+/// of four, m a positive multiple of spatial. Bias holds n values unless
+/// kind == 5. Output [m/spatial,n,spatial] is disjoint from all inputs.
+/// All buffers are 16-byte aligned, full-sized and at most 2^28 floats.
 #[kernel]
-pub unsafe fn matmul_half_width(
+pub unsafe fn matmul_half_transpose(
     a: *const f32,
     b: *const f32,
     bias: *const f32,
@@ -181,10 +230,11 @@ pub unsafe fn matmul_half_width(
     k: u32,
     n: u32,
     kind: u32,
+    spatial: u32,
 ) {
     let work = thread::blockIdx_x();
     unsafe {
-        product::<16, false, STANDARD, 4, 32>(
+        product::<16, false, TRANSPOSED, 4, 32>(
             Rows::plain(a),
             b,
             bias,
@@ -197,7 +247,7 @@ pub unsafe fn matmul_half_width(
             work,
             a,
             a,
-            1,
+            spatial,
         )
     };
 }
@@ -727,41 +777,57 @@ macro_rules! grouped_bias {
 grouped_bias!(matmul_three_bias, 8);
 grouped_bias!(matmul_three_bias_tall, 12, 3);
 
-/// # Safety
-/// Same arguments and alignment as matmul_post. Launch 128 threads
-/// in batch * ceil(m/96) * ceil(n/64) blocks. K is divisible by 16.
-#[kernel]
-#[cuda_device::launch_bounds(128, 3)]
-pub unsafe fn matmul_stripe_post(
-    x: *const f32,
-    weights: *const f32,
-    bias: *const f32,
-    scale: *const f32,
-    skip: *const f32,
-    dst: *mut f32,
-    m: u32,
-    k: u32,
-    n: u32,
-    post: u32,
-) {
-    unsafe {
-        product::<16, false, POST, 12, 64>(
-            Rows::plain(x),
-            weights,
-            bias,
-            [dst; 2],
-            m,
-            k,
-            n,
-            post,
-            0,
-            thread::blockIdx_x(),
-            scale,
-            skip,
-            1,
-        )
+// Keep the offset out of the ordinary kernel. Even a zero offset
+// passed at runtime increases register use on full grids.
+macro_rules! stripe {
+    ($entry:ident $(, $start:ident)?) => {
+        /// # Safety
+        /// Same alignment as matmul_post. Only the tail skips whole rows for a
+        /// single batch with m + start rows in x, skip and dst. Launch 128 threads
+        /// in batch * ceil(m/96) * ceil(n/64) blocks. K is divisible by 16.
+        #[kernel]
+        #[cuda_device::launch_bounds(128, 3)]
+        pub unsafe fn $entry(
+            x: *const f32,
+            weights: *const f32,
+            bias: *const f32,
+            scale: *const f32,
+            skip: *const f32,
+            dst: *mut f32,
+            m: u32,
+            k: u32,
+            n: u32,
+            post: u32,
+            $($start: u32,)?
+        ) {
+            unsafe {
+                $(
+                    let x = x.add(($start * k) as usize);
+                    let skip = skip.add(($start * n) as usize);
+                    let dst = dst.add(($start * n) as usize);
+                )?
+                product::<16, false, POST, 12, 64>(
+                    Rows::plain(x),
+                    weights,
+                    bias,
+                    [dst; 2],
+                    m,
+                    k,
+                    n,
+                    post,
+                    0,
+                    thread::blockIdx_x(),
+                    scale,
+                    skip,
+                    1,
+                )
+            };
+        }
     };
 }
+
+stripe!(matmul_stripe_post);
+stripe!(matmul_stripe_tail, start);
 
 // The split specialization needs only one set of accumulators per block.
 // GATED scales the input per sample. POST scales the output per column.
@@ -881,6 +947,13 @@ unsafe fn product<
         acc = [initial.0; ROWS];
     }
     let mut sum = [[0.0f32; 4]; ROWS];
+    // Keep global panel loads in their original lanes. Swap only the
+    // shared reads so a group of eight lanes writes a contiguous 128 B.
+    let (x, y) = if MODE == TRANSPOSED {
+        (thread / 8 % 8, thread % 8 + thread / 64 * 8)
+    } else {
+        (x, y)
+    };
     let mut start = 0u32;
     while start < count {
         let stage = start / TILE % 2;
@@ -989,7 +1062,12 @@ unsafe fn product<
                 }
             }
         }
-        if !SPLIT && MODE != POINTWISE && ROWS >= 8 && (start % GROUP == 0 || start == k) {
+        if !SPLIT
+            && MODE != POINTWISE
+            && MODE != ONE_GROUP
+            && MODE != TRANSPOSED
+            && (start % GROUP == 0 || start == k)
+        {
             #[unroll]
             for i in 0..ROWS {
                 #[unroll]
@@ -999,6 +1077,33 @@ unsafe fn product<
                 }
             }
         }
+    }
+
+    if MODE == TRANSPOSED {
+        let row = row + y * 4;
+        let col = column + x * 4;
+        if row < m && col < n {
+            let b = unsafe { coefficients::<MODE>(bias, scale, col, kind).0 };
+            // A 64-row tile may cross images. Each four-row lane always
+            // belongs to exactly one image, even at a partial edge.
+            let base = (row / spatial * n + col) * spatial + row % spatial;
+            #[unroll]
+            for j in 0..4 {
+                let mut values = [0.0f32; 4];
+                #[unroll]
+                for i in 0..4 {
+                    let v = add_rn_f32(0., acc[i][j]);
+                    values[i] = if kind == 5 {
+                        v
+                    } else {
+                        activate(v + b.0[j], kind)
+                    };
+                }
+                let offset = base + j as u32 * spatial;
+                unsafe { *outputs[0].add(offset as usize).cast::<F32x4>() = F32x4(values) };
+            }
+        }
+        return;
     }
 
     // All eight rows in a lane share the same four output columns.
@@ -1070,7 +1175,7 @@ unsafe fn product<
                 } else {
                     (outputs[0], out)
                 };
-                if ROWS == 4 {
+                if MODE == ONE_GROUP {
                     // Match the ordinary single group's addition to positive zero.
                     #[unroll]
                     for j in 0..4 {

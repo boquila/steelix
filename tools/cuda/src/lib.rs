@@ -93,7 +93,8 @@ pub(crate) fn gelu(v: f32, kind: u32) -> f32 {
 fn activate(x: f32, kind: u32) -> f32 {
     match kind {
         1 => x / (1.0 + exp(-x)),
-        2 => x * (x * (1.0 / 6.0) + 0.5).max(0.0).min(1.0),
+        // Match the rounded product in map_values' standalone HardSigmoid.
+        2 => x * (float::mul_rn_f32(x, 1.0 / 6.0) + 0.5).max(0.0).min(1.0),
         3 => 1.0 / (1.0 + exp(-x)),
         4 => x.max(0.0),
         _ => x,

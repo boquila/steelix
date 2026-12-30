@@ -804,13 +804,15 @@ fn launch(
                 && len >= 1024
                 && ic == 1
                 && oc.is_multiple_of(4)
-                && [kh, kw] == [7, 7]
                 && c.stride == [2, 2]
-                && c.pad == [3, 3]
-                && (oh, ow) == (h.div_ceil(2), w.div_ceil(2))
+                && ((three && len >= 128 * 1024 && py <= 1 && px <= 1 && h.min(w) >= 3)
+                    || ([kh, kw] == [7, 7]
+                        && c.pad == [3, 3]
+                        && (oh, ow) == (h.div_ceil(2), w.div_ceil(2))))
             {
                 let tiles = rows * ow.div_ceil(4) * (oc / 4);
-                make("conv_gray7", tiles.div_ceil(128), 128, args)
+                let entry = if three { "conv_gray3" } else { "conv_gray7" };
+                make(entry, tiles.div_ceil(128), 128, args)
             } else if let Some(entry) = rgb
                 && c.groups == 1
                 && ic == 3

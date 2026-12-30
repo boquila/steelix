@@ -500,6 +500,122 @@ mod convolution {
         p
     }
 
+    fn planar_product(w: usize) -> Plan {
+        let (batch, h, k, n) = (3, 31, 48, 84);
+        let mut p = pointwise(k, n);
+        let Op::Conv(c) = &mut p.steps[0].op else {
+            unreachable!()
+        };
+        c.input = [batch, h, w, k];
+        c.output = [batch, h, w, n];
+        p.input_shape = c.input.to_vec();
+        let len = batch * h * w * n;
+        p.slots[0].size = batch * h * w * k;
+        p.slots[3].size = len;
+        p.steps[0].len = len;
+        p.slots.push(Slot {
+            size: len,
+            initial: None,
+        });
+        p.outputs[0] = 4;
+        p.output_shapes[0] = vec![batch, n, h, w];
+        p.steps.push(Step {
+            op: Op::Permute {
+                shape: p.output_shapes[0].clone(),
+                strides: vec![h * w * n, 1, w * n, n],
+            },
+            src: vec![3],
+            dst: 4,
+            len,
+        });
+        p
+    }
+
+    #[test]
+    fn only_a_private_aligned_product_can_write_the_transpose() -> Result<()> {
+        use crate::cuda::fuse;
+
+        for (w, retain, expected) in [(108, false, true), (107, false, false), (108, true, false)] {
+            let mut p = planar_product(w);
+            if retain {
+                p.outputs.push(3);
+                p.output_shapes.push(vec![3, 31, w, 84]);
+            }
+            // Leave unrelated work between producer and consumer.
+            let len = p.slots[0].size;
+            p.slots.push(Slot {
+                size: len,
+                initial: None,
+            });
+            p.steps.insert(
+                1,
+                Step {
+                    op: Op::Unary(Activation::Sigmoid),
+                    src: vec![0],
+                    dst: 5,
+                    len,
+                },
+            );
+            let lower = || -> Result<_> {
+                Ok(matrix::split(schedule::lower(&p, &[])?.0, p.slots.len(), 84).0)
+            };
+            let mut ops = lower()?;
+            assert_eq!(ops[0].entry, "matmul_half_width");
+            let uses = p.uses();
+            fuse::transpose_products(&uses, &mut ops);
+            abi::verify(&[KERNELS], &ops)?;
+            assert_eq!(ops[1].buffers, [0, 5]);
+            if expected {
+                assert_eq!(ops.len(), 2);
+                assert_eq!(ops[0].entry, "matmul_half_transpose");
+                assert_eq!(ops[0].params, [3 * 31 * 108, 48, 84, 1, 31 * 108]);
+                assert_eq!(ops[0].buffers, [0, 1, 2, 4]);
+                for case in 0..4 {
+                    let mut ops = lower()?;
+                    match case {
+                        0 => ops[0].blocks *= 2,
+                        1 => ops[1].buffers[0] = 3,
+                        2 => ops[2].buffers[1] = 0,
+                        _ => ops[2].params[1] = 80,
+                    }
+                    fuse::transpose_products(&uses, &mut ops);
+                    assert_eq!(ops.len(), 3);
+                }
+            } else {
+                assert_eq!(ops.len(), 3);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires an NVIDIA CUDA device"]
+    fn planar_product_matches_separate_transpose_bitwise() -> Result<()> {
+        use crate::backend::ImportedPlan;
+
+        // Odd sample count, partial channel and row tiles. Each 64-row
+        // block that crosses a sample boundary must change output planes.
+        let p = planar_product(108);
+        let blank =
+            || Tensor::from_array((p.output_shapes[0].clone(), vec![f32::NAN; p.slots[4].size]));
+        let (mut expected, mut actual) = ([blank()?], [blank()?]);
+        let mut input: Vec<_> = (0..p.slots[0].size)
+            .map(|i| (i % 251) as f32 / 256. - 0.5)
+            .collect();
+        let mut separate = Cuda.compile(&p)?;
+        let mut fused = Cuda.compile_imported(ImportedPlan(p))?;
+        for _ in 0..2 {
+            separate.run(&input, &mut expected)?;
+            fused.run(&input, &mut actual)?;
+            for (a, b) in actual[0].as_slice().iter().zip(expected[0].as_slice()) {
+                assert!(b.is_finite());
+                assert_eq!(a.to_bits(), b.to_bits());
+            }
+            input.reverse();
+        }
+        Ok(())
+    }
+
     #[test]
     fn four_channel_tail_is_specific_to_pointwise_convolutions() -> Result<()> {
         for (k, n, entry) in [
@@ -698,31 +814,35 @@ mod convolution {
         Ok(())
     }
 
-    fn gray7(h: usize, w: usize, n: usize) -> Plan {
-        let mut p = plan(1, n, 2, 3);
+    fn gray(side: usize, h: usize, w: usize, n: usize, pad: [usize; 2]) -> Plan {
+        let mut p = plan(1, n, 2, pad[0]);
         let Op::Conv(c) = &mut p.steps[0].op else {
             unreachable!()
         };
         c.input = [2, h, w, 1];
-        c.output = [2, h.div_ceil(2), w.div_ceil(2), n];
-        c.kernel = [7, 7];
+        let dim = |d, p| (d + 2 * p - side) / 2 + 1;
+        c.output = [2, dim(h, pad[0]), dim(w, pad[1]), n];
+        c.pad = pad;
+        c.kernel = [side; 2];
         c.activation = Activation::Identity;
         p.input_shape = c.input.to_vec();
         p.output_shapes[0] = c.output.to_vec();
         p.slots[0].size = c.input.iter().product();
         p.slots[3].size = c.output.iter().product();
         p.steps[0].len = p.slots[3].size;
-        let mut weights = vec![-0.; 49 * n];
+        let mut weights = vec![-0.; side * side * n];
         for (tap, row) in weights.chunks_exact_mut(n).enumerate() {
             for (j, v) in row[4..].iter_mut().enumerate() {
                 *v = ((tap * 37 + j * 7) % 97) as f32 / 83. - 0.6;
             }
         }
-        // The middle and next tap cancel on the first input row.
-        weights[24 * n] = 33_554_432.;
-        weights[25 * n] = -33_554_432.;
-        weights[21 * n + 2] = f32::NAN;
-        weights[27 * n + 3] = f32::INFINITY;
+        // The middle and next tap cancel on the first output row.
+        let row = side / 2 * side;
+        let center = row + side / 2;
+        weights[center * n] = 33_554_432.;
+        weights[(center + 1) * n] = -33_554_432.;
+        weights[row * n + 2] = f32::NAN;
+        weights[(row + side - 1) * n + 3] = f32::INFINITY;
         p.slots[1] = Slot {
             size: weights.len(),
             initial: Some(weights),
@@ -739,7 +859,7 @@ mod convolution {
             (19, 34, 20, 4), // 2 images, 10 rows, 5 strips, 5 channel vectors.
             (19, 34, 21, 0),
         ] {
-            let p = gray7(h, w, n);
+            let p = gray(7, h, w, n, [3, 3]);
             let ops = schedule::lower(&p, &[])?.0;
             abi::verify(&[KERNELS], &ops)?;
             if blocks == 0 {
@@ -753,25 +873,51 @@ mod convolution {
     }
 
     #[test]
+    fn gray3_requires_a_large_output_and_complete_channel_vectors() -> Result<()> {
+        for (h, n, entry) in [
+            (125, 16, "conv"),
+            (127, 16, "conv_gray3"), // Two 64x64 outputs of 16 channels.
+            (127, 17, "conv"),
+        ] {
+            let p = gray(3, h, 127, n, [1, 1]);
+            let ops = schedule::lower(&p, &[])?.0;
+            abi::verify(&[KERNELS], &ops)?;
+            assert_eq!(ops[0].entry, entry);
+            if entry == "conv_gray3" {
+                assert_eq!((ops[0].blocks, ops[0].threads), (64, 128));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     #[ignore = "requires an NVIDIA CUDA device"]
-    fn gray7_matches_scalar_conv_at_all_borders_and_strip_tails() -> Result<()> {
+    fn gray_strips_match_scalar_conv_at_all_borders_and_tails() -> Result<()> {
         use crate::backend::ImportedPlan;
-        for (h, w, n) in [
-            (1, 31, 32),
-            (31, 1, 32),
-            (17, 11, 12),
-            (13, 14, 20),
-            (19, 34, 28),
+        for (side, h, w, n, pad) in [
+            (7, 1, 31, 32, [3, 3]),
+            (7, 31, 1, 32, [3, 3]),
+            (7, 17, 11, 12, [3, 3]),
+            (7, 13, 14, 20, [3, 3]),
+            (7, 19, 34, 28, [3, 3]),
+            (3, 95, 113, 28, [1, 1]),
+            (3, 109, 134, 20, [0, 0]),
+            (3, 127, 99, 24, [0, 1]),
+            (3, 85, 129, 28, [1, 0]),
         ] {
             let run = |channels| -> Result<_> {
-                let p = gray7(h, w, channels);
-                let expected = if channels == n { "conv_gray7" } else { "conv" };
+                let p = gray(side, h, w, channels, pad);
+                let expected = match (channels == n, side) {
+                    (false, _) => "conv",
+                    (true, 3) => "conv_gray3",
+                    _ => "conv_gray7",
+                };
                 assert_eq!(schedule::lower(&p, &[])?.0[0].entry, expected);
                 let shape = p.output_shapes[0].clone();
                 let mut out = [Tensor::from_array((shape, vec![0.; p.steps[0].len]))?];
                 let x: Vec<_> = (0..2 * h * w)
                     .map(|i| {
-                        if i < w {
+                        if i < 2 * w {
                             1.
                         } else {
                             (i % 103 + 1) as f32 / 71.
@@ -793,10 +939,10 @@ mod convolution {
                 .zip(control.as_slice().chunks_exact(n + 1))
                 .enumerate()
             {
-                let center = i % w.div_ceil(2) * 2;
+                let origin = i % actual.shape()[2] * 2;
                 assert_eq!(a[1].to_bits(), (-0.0f32).to_bits());
-                assert_eq!(a[2].is_nan(), center >= 3);
-                assert_eq!(a[3].is_infinite(), center + 3 < w);
+                assert_eq!(a[2].is_nan(), origin >= pad[1]);
+                assert_eq!(a[3].is_infinite(), origin + side - 1 < w + pad[1]);
                 for (&x, &y) in a.iter().zip(b) {
                     assert!(x.is_nan() && y.is_nan() || x.to_bits() == y.to_bits());
                 }
@@ -922,8 +1068,8 @@ mod convolution {
         Ok(())
     }
 
-    fn depthwise3(n: usize) -> Plan {
-        let mut p = large_filter(7, 72, 49, n);
+    fn depthwise3(h: usize, w: usize, n: usize) -> Plan {
+        let mut p = large_filter(7, h, w, n);
         let Op::Conv(c) = &mut p.steps[0].op else {
             unreachable!()
         };
@@ -935,29 +1081,41 @@ mod convolution {
     }
 
     #[test]
-    fn wider_depthwise_requires_channels_and_enough_blocks() -> Result<()> {
-        // Two images of 72 rows, 13 groups per row and 48 channel vectors
-        // give 702 blocks, enough for four per processor up to 175.
-        for (c, units, wide) in [(192, 175, true), (192, 176, false), (188, 60, false)] {
-            let p = depthwise3(c);
+    fn depthwise_tiles_require_enough_blocks_and_valid_halos() -> Result<()> {
+        // Full patches need two blocks per processor and partial ones three.
+        // Short images keep the horizontal path, including partial strips.
+        for (h, w, c, units, entry, blocks) in [
+            (24, 24, 192, 48, "conv_depthwise_box", 96),
+            (24, 24, 192, 49, "conv_depthwise", 216),
+            (59, 55, 192, 190, "conv_depthwise_box", 570),
+            (59, 55, 192, 191, "conv_depthwise", 1239),
+            (4, 933, 192, 175, "conv_depthwise4", 702),
+            (4, 933, 192, 176, "conv_depthwise", 1401),
+            (4, 933, 188, 60, "conv_depthwise", 1372),
+        ] {
+            let p = depthwise3(h, w, c);
             let ops = schedule::lower(&p, &[])?.0;
             let (ops, scratch) = matrix::split(ops, p.slots.len(), units);
             abi::verify(&[KERNELS], &ops)?;
             assert_eq!(scratch, 0);
-            if wide {
-                assert_eq!((ops[0].entry, ops[0].blocks), ("conv_depthwise4", 702));
-            } else {
-                assert_eq!(ops[0].entry, "conv_depthwise");
-            }
+            assert_eq!(
+                (ops[0].entry, ops[0].blocks, ops[0].threads),
+                (entry, blocks, 128)
+            );
         }
+        let p = depthwise3(59, 55, 192);
+        let mut ops = schedule::lower(&p, &[])?.0;
+        ops[0].params[11] = 0;
+        let (ops, _) = matrix::split(ops, p.slots.len(), 190);
+        assert_eq!(ops[0].entry, "conv_depthwise");
         Ok(())
     }
 
     #[test]
     #[ignore = "requires an NVIDIA CUDA device"]
-    fn wider_depthwise_matches_pairs_in_the_last_partial_window() -> Result<()> {
-        let run = |channels| -> Result<_> {
-            let mut p = depthwise3(channels);
+    fn depthwise_tiles_match_scalar_at_borders_and_partial_rows() -> Result<()> {
+        let run = |h, w, channels| -> Result<_> {
+            let mut p = depthwise3(h, w, channels);
             let weights = p.slots[1].initial.as_mut().unwrap();
             for (tap, row) in weights.chunks_exact_mut(channels).enumerate() {
                 row.fill((tap as f32 - 4.) / 31.);
@@ -975,17 +1133,17 @@ mod convolution {
             let [y] = out;
             Ok(y)
         };
-        let pairs = run(188)?;
-        let wide = run(192)?;
-        for (a, b) in pairs
-            .as_slice()
-            .as_chunks::<188>()
-            .0
-            .iter()
-            .zip(wide.as_slice().as_chunks::<192>().0)
-        {
-            for (u, v) in a.iter().zip(b) {
-                assert!(u.is_nan() && v.is_nan() || u.to_bits() == v.to_bits());
+        for (h, w, n) in [(4, 933, 188), (4, 933, 192), (59, 55, 192)] {
+            let tiled = run(h, w, n)?;
+            let scalar = run(h, w, n + 1)?; // An extra channel forces scalar convolution.
+            for (a, b) in tiled
+                .as_slice()
+                .chunks_exact(n)
+                .zip(scalar.as_slice().chunks_exact(n + 1))
+            {
+                for (u, v) in a.iter().zip(b) {
+                    assert!(u.is_nan() && v.is_nan() || u.to_bits() == v.to_bits());
+                }
             }
         }
         Ok(())
@@ -1251,6 +1409,11 @@ fn short_products_tile_each_batch_separately() -> crate::Result<()> {
         // At two waves a 96-column product saves a quarter of the work.
         (64, 96, 3, "matmul_half_width", 9),
         (64, 100, 3, "matmul_pipeline", 6),
+        // Eight full-width blocks per processor, at most one 256-term group.
+        (256, 448, 3, "matmul_pipeline", 21),
+        (16, 452, 3, "matmul_one_group", 24),
+        (256, 452, 3, "matmul_one_group", 24),
+        (272, 452, 3, "matmul_pipeline", 24),
     ] {
         let step = Step {
             op: Op::MatMul { m, k, n },
@@ -1268,6 +1431,18 @@ fn short_products_tile_each_batch_separately() -> crate::Result<()> {
         );
         assert_eq!(scratch, 0);
     }
+    // Equal grids on either side of the full-width cutoff.
+    for (n, entry) in [(124, "matmul_pipeline"), (128, "matmul_one_group")] {
+        let step = Step {
+            op: Op::MatMul { m: 65, k: 64, n },
+            src: vec![0, 1],
+            dst: 2,
+            len: 4 * 65 * n,
+        };
+        let product = matrix::dense(&step, 65, 64, n as u32, None).unwrap();
+        let (ops, _) = matrix::split(vec![product], 3, 2);
+        assert_eq!((ops[0].entry, ops[0].blocks), (entry, 16));
+    }
     Ok(())
 }
 
@@ -1275,6 +1450,13 @@ fn short_products_tile_each_batch_separately() -> crate::Result<()> {
 #[ignore = "requires an NVIDIA CUDA device"]
 fn half_width_preserves_batched_dot_products_bit_for_bit() -> crate::Result<()> {
     check_batched_product(16, 65, 256, 68)
+}
+
+#[test]
+#[ignore = "requires an NVIDIA CUDA device"]
+fn full_width_single_group_preserves_batched_edges_and_signed_zero() -> crate::Result<()> {
+    // Both axes end in partial tiles. 1,344 blocks cover up to 168 processors.
+    check_batched_product(48, 65, 16, 836)
 }
 
 #[test]

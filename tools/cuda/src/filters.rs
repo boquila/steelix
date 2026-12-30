@@ -90,6 +90,120 @@ pub unsafe fn conv_depthwise4(
     }
 }
 
+/// Each lane covers three rows by three columns in a pair of channels.
+/// The patch reads 25 input vectors and nine filter vectors.
+///
+/// # Safety
+/// Same buffers as conv_depthwise with a 3x3 filter, unit strides, one
+/// pixel of padding and unchanged spatial size. Launch 128 threads per
+/// block covering batch * ceil(h/3) * ceil(w/3) * (oc/2) threads.
+#[kernel]
+pub unsafe fn conv_depthwise_box(
+    x: *const f32,
+    weights: *const f32,
+    bias: *const f32,
+    out: *mut f32,
+    pixels: u32,
+    h: u32,
+    w: u32,
+    ic: u32,
+    oh: u32,
+    ow: u32,
+    oc: u32,
+    kh: u32,
+    kw: u32,
+    sy: u32,
+    sx: u32,
+    py: u32,
+    px: u32,
+    groups: u32,
+    kind: u32,
+) {
+    let _ = (ic, oh, ow, kh, kw, sy, sx, py, px, groups);
+    let tid = index();
+    let channels = oc / 2;
+    let channel = tid % channels;
+    let tile = tid / channels;
+    let across = w.div_ceil(3);
+    let strip = tile / across;
+    let down = h.div_ceil(3);
+    let batch = strip / down;
+    if batch >= pixels / (h * w) {
+        return;
+    }
+    let top = strip % down * 3;
+    let left = tile % across * 3;
+    let x = x.cast::<F32x2>();
+    let weights = weights.cast::<F32x2>();
+    let out = out.cast::<F32x2>();
+    let bias = unsafe { (*bias.cast::<F32x2>().add(channel as usize)).0 };
+    let mut acc = [[bias; 3]; 3];
+    let mut filters = [[[0.0f32; 2]; 3]; 3];
+    #[unroll]
+    for r in 0..3 {
+        #[unroll]
+        for j in 0..3 {
+            let tap = (3 * r + j) as u32 * channels + channel;
+            filters[r][j] = unsafe { (*weights.add(tap as usize)).0 };
+        }
+    }
+
+    // A row enters once, in increasing order for every output.
+    // Its five vectors feed up to three consecutive filter rows.
+    #[unroll]
+    for r in 0..5 {
+        let y = (top + r as u32).wrapping_sub(1);
+        if y < h {
+            let row = (batch * h + y) * w;
+            let mut data = [[0.0f32; 2]; 5];
+            #[unroll]
+            for j in 0..5 {
+                let col = (left + j as u32).saturating_sub(1).min(w - 1);
+                let pos = (row + col) * channels + channel;
+                data[j] = unsafe { (*x.add(pos as usize)).0 };
+            }
+            #[unroll]
+            for dy in 0..3 {
+                if r >= dy && r < dy + 3 {
+                    #[unroll]
+                    for j in 0..3 {
+                        let f = filters[r - dy][j];
+                        #[unroll]
+                        for dx in 0..3 {
+                            // Clamping protects the loads. Omit padding
+                            // from the dot even for nonfinite taps.
+                            if (j + dx != 0 || left != 0) && (j != 2 || left + dx as u32 + 1 < w) {
+                                #[unroll]
+                                for c in 0..2 {
+                                    let a = &mut acc[dy][dx][c];
+                                    *a = fma_rn_f32(data[j + dx][c], f[c], *a);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    #[unroll]
+    for dy in 0..3 {
+        #[unroll]
+        for dx in 0..3 {
+            let y = top + dy as u32;
+            let col = left + dx as u32;
+            if y < h && col < w {
+                let dst = ((batch * h + y) * w + col) * channels + channel;
+                let mut v = acc[dy][dx];
+                #[unroll]
+                for c in 0..2 {
+                    v[c] = activate(v[c], kind);
+                }
+                unsafe { *out.add(dst as usize) = F32x2(v) };
+            }
+        }
+    }
+}
+
 // K is the filter width and height, P the number of horizontal results.
 // W is the largest input span: K+2 for pairs at stride 1 or 2, K+3 for
 // four results at stride 1. Each lane handles four consecutive channels.

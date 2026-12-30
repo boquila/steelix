@@ -601,7 +601,7 @@ fn square_tile(op: &mut Launch, processors: u32) {
 // wave can cost more than the saved loads. The longer erf activation
 // needs almost complete waves to benefit.
 fn wide_post(op: &mut Launch, processors: u32) {
-    use super::schedule::{ERF_GELU, GELU};
+    use super::schedule::{ERF_GELU, GELU, MUL};
     // Each 96-row block computes 50% more outputs. Require enough
     // whole waves to cover the same outputs without extra work.
     let (m, k, n) = (op.params[0], op.params[1], op.params[2]);
@@ -622,8 +622,12 @@ fn wide_post(op: &mut Launch, processors: u32) {
     }
     let blocks = op.blocks / 2;
     let waves = blocks.next_multiple_of(processors);
+    let filled = 8 * blocks >= 7 * waves;
     let occupied = match op.params[3] {
-        GELU => 8 * blocks >= 7 * waves,
+        GELU => filled,
+        // Keep scaled residuals on the wide tile only for one to four
+        // nearly full waves. Split and taller grids already took priority.
+        MUL => filled && n >= 384 && k >= n && (processors..=4 * processors).contains(&blocks),
         ERF_GELU => 32 * blocks >= 31 * waves,
         _ => false,
     };
@@ -733,6 +737,44 @@ fn rms_pair(a: &mut Launch, b: &Launch) -> bool {
     true
 }
 
+// For a long contraction, let the 96-row blocks fill complete waves.
+// Split only the remaining rows into 256-term groups. Run those rows
+// first so both existing split kernels start at the original pointers.
+fn stripe_start(op: &Launch, processors: u32) -> Option<u32> {
+    use super::fuse::{BIAS_FIRST, SKIP_FIRST};
+
+    let &[m, k, n, post] = op.params.as_slice() else {
+        return None;
+    };
+    if op.entry != "matmul_post"
+        || post & !(BIAS_FIRST | SKIP_FIRST) != super::schedule::MUL
+        || n < 512
+        || !n.is_multiple_of(64)
+        || k < 2048
+        || k < n
+        || op.blocks != tiles_64(m, n)
+        || op.blocks <= 3 * processors
+        || op.buffers.len() != 6
+        || op.buffers[..5].contains(&op.buffers[5])
+    {
+        return None;
+    }
+    let columns = n / 64;
+    let waves = m.div_ceil(96) * columns / processors;
+    let full = waves * processors / columns;
+    let short = m.checked_sub(full * 96)?;
+    let blocks = tiles_64(short, n);
+    // A regular tall grid may cost no more waves than the original.
+    // Otherwise distribute at most 3/4 of a wave of short tiles.
+    if short == 0
+        || 3 * (waves + 1) <= 2 * op.blocks.div_ceil(processors)
+        || blocks * 4 > processors * 3
+    {
+        return None;
+    }
+    Some(short)
+}
+
 // When a wide GELU projection leaves over an eighth of the available
 // blocks idle, extra parallel work can pay for a second launch.
 fn split_expansion(op: &Launch, processors: u32) -> bool {
@@ -808,17 +850,28 @@ pub(super) fn split(
             continue;
         }
         previous = None;
-        // Reuse a wider horizontal window only on channel-rich images
-        // with at least four blocks per processor after widening.
         if op.entry == "conv_depthwise"
-            && let &[pixels, _, _, _, _, ow, c, 3, 3, 1, 1, ..] = op.params.as_slice()
-            && ow >= 4
-            && c >= 192
+            && let &[pixels, h, w, _, oh, ow, c, 3, 3, 1, 1, py, px, ..] = op.params.as_slice()
         {
-            let blocks = (pixels / ow * ow.div_ceil(4) * (c / 4)).div_ceil(128);
-            if blocks / 4 >= processors {
-                op.entry = "conv_depthwise4";
+            // Reuse vertical neighbors when at least seven of nine outputs
+            // per tile are useful on average. Partial tiles need a larger
+            // grid to cover the cost of the edge checks.
+            let tiles = pixels / (oh * ow) * oh.div_ceil(3) * ow.div_ceil(3);
+            let blocks = (tiles * (c / 2)).div_ceil(128);
+            let waves = if pixels == 9 * tiles { 2 } else { 3 };
+            if (h, w) == (oh, ow)
+                && [py, px] == [1, 1]
+                && pixels >= 7 * tiles
+                && blocks / waves >= processors
+            {
+                op.entry = "conv_depthwise_box";
                 op.blocks = blocks;
+            } else if ow >= 4 && c >= 192 {
+                let blocks = (pixels / ow * ow.div_ceil(4) * (c / 4)).div_ceil(128);
+                if blocks / 4 >= processors {
+                    op.entry = "conv_depthwise4";
+                    op.blocks = blocks;
+                }
             }
         }
         // Share keys and values across more queries once there are
@@ -875,6 +928,10 @@ pub(super) fn split(
             if op.entry == "matmul_pipeline" && half_width {
                 op.entry = "matmul_half_width";
                 op.blocks = op.blocks / n.div_ceil(64) * n.div_ceil(32);
+            } else if op.entry == "matmul_pipeline" && n >= 128 && op.blocks / 8 >= processors {
+                // Large grids can reuse the single-group reduction without
+                // doubling the number of blocks across full-width rows.
+                op.entry = "matmul_one_group";
             } else if small {
                 let batch = op.blocks / tiles_64(m, n);
                 op.entry = if op.entry == "matmul_join" {
@@ -885,6 +942,7 @@ pub(super) fn split(
                 op.blocks = batch * m.div_ceil(16) * n.div_ceil(32);
             }
         }
+        let short = stripe_start(&op, processors);
         // Split a gated product while at least one quarter of
         // the second wave would be idle.
         let gated = op.entry == "matmul_gated_residual";
@@ -896,10 +954,10 @@ pub(super) fn split(
         if (gated || matches!(op.entry, "matmul_pipeline" | "matmul_post"))
             && let &[m, k, n, kind] = op.params.as_slice()
             && k >= SPLIT_K_MIN
-            && (op.blocks <= limit || split_expansion(&op, processors))
+            && (op.blocks <= limit || short.is_some() || split_expansion(&op, processors))
         {
             let batch = op.blocks / tiles_64(m, n);
-            let len = batch * m * n;
+            let len = batch * short.unwrap_or(m) * n;
             let parts = k.div_ceil(DOT_GROUP);
             if len <= LIMIT / parts {
                 workspace = workspace.max(len * parts);
@@ -924,6 +982,20 @@ pub(super) fn split(
                     });
                     continue;
                 }
+                // Only shorten the original product once the split is
+                // accepted and the scratch budget covers every group.
+                let stripe = short.map(|start| {
+                    op.params[0] = start;
+                    op.blocks = tiles_64(start, n);
+                    Launch {
+                        entry: "matmul_stripe_tail",
+                        blocks: (m - start) / 96 * (n / 64),
+                        threads: 128,
+                        buffers: op.buffers.clone(),
+                        params: vec![m - start, k, n, kind, start],
+                        layout: None,
+                    }
+                });
                 let finish = Launch {
                     entry: if op.entry == "matmul_post" {
                         "matmul_finish_post"
@@ -945,6 +1017,7 @@ pub(super) fn split(
                 op.params[3] = len;
                 compact_tile(&mut op, processors);
                 result.extend([op, finish]);
+                result.extend(stripe);
                 continue;
             }
         }

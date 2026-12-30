@@ -76,6 +76,54 @@ pub(super) fn planar_rgb(plan: &mut Plan, ops: &mut Vec<Launch>) {
     ops.remove(0);
 }
 
+// Only the selected 64x32 tile owns four adjacent rows per lane.
+// Track the most recent touch in the retained prefix. This also covers
+// independent work scheduled between a projection and its transpose.
+pub(super) fn transpose_products(uses: &[usize], ops: &mut Vec<Launch>) {
+    if !ops.iter().any(|op| op.entry == "transpose_tiles") {
+        return;
+    }
+    let mut last = vec![usize::MAX; uses.len()];
+    let mut kept = 0;
+    for i in 0..ops.len() {
+        let (prefix, rest) = ops.split_at_mut(i);
+        let op = &rest[0];
+        if op.entry == "transpose_tiles"
+            && let &[src, dst] = op.buffers.as_slice()
+            && uses.get(src) == Some(&1)
+            && last.get(dst) == Some(&usize::MAX)
+            && let Some(product) = prefix.get_mut(last[src])
+            && product.entry == "matmul_half_width"
+            && product.buffers.last() == Some(&src)
+            && let &[spatial, n] = op.params.as_slice()
+            && let &[m, _, width, _] = product.params.as_slice()
+            && width == n
+            && spatial >= 16
+            && spatial.is_multiple_of(4)
+            && m.is_multiple_of(spatial)
+            // Only a single right operand may span multiple images.
+            && product.blocks == m.div_ceil(64) * n.div_ceil(32)
+            && op.blocks == m / spatial * spatial.div_ceil(32) * n.div_ceil(32)
+        {
+            product.entry = "matmul_half_transpose";
+            product.buffers[3] = dst;
+            product.params.push(spatial);
+            last[dst] = last[src];
+            last[src] = usize::MAX;
+            continue;
+        }
+        for &id in &op.buffers {
+            // Split products can also name the extra workspace slot.
+            if let Some(position) = last.get_mut(id) {
+                *position = kept;
+            }
+        }
+        ops.swap(i, kept);
+        kept += 1;
+    }
+    ops.truncate(kept);
+}
+
 // The column mean uses the same warp sum and rounded FP32 division.
 // Only consume a private sum divided by its exact constant width.
 pub(super) fn column_means(plan: &Plan, uses: &[usize], ops: &mut Vec<Launch>) {
@@ -420,11 +468,20 @@ fn paired_outputs(op: &Launch, rest: &[Launch], uses: usize) -> Option<(Launch, 
     let &[x, weights, bias, tmp] = op.buffers.as_slice() else {
         return None;
     };
-    if op.blocks < 96 || k > DOT_GROUP || kind == NO_BIAS || !n.is_multiple_of(8) {
+    if op.blocks < 96 || kind == NO_BIAS || !n.is_multiple_of(8) {
         return None;
     }
     let half = n / 2;
     let first = rest.first()?;
+    // The pair kernel preserves the 256-term groups. For longer dots,
+    // fold only large transposes that would keep the original 64x64 tile.
+    if k > DOT_GROUP
+        && (first.entry != "transpose_vectors"
+            || op.blocks < 512
+            || k >= super::matrix::SPLIT_K_MIN)
+    {
+        return None;
+    }
     let &[src, left] = first.buffers.as_slice() else {
         return None;
     };
@@ -548,6 +605,7 @@ fn activated(a: &Launch, b: &Launch) -> Option<Launch> {
             | "conv_rgb"
             | "conv_rgb6"
             | "conv_rgb7"
+            | "conv_gray3"
             | "conv_gray7"
             | "conv_tiled"
             | "conv_pipeline"
@@ -589,6 +647,71 @@ fn activated(a: &Launch, b: &Launch) -> Option<Launch> {
         params,
         layout: None,
     })
+}
+
+// Apply the row bias and gate to a small table instead of every looked-up row.
+// ClassIndex maps all out-of-range values to -1. Ordinary Gather wraps that
+// index to the extra row, which starts at zero like Remap's padding.
+pub(super) fn class_tables(plan: &mut Plan, uses: &[usize], ops: &mut [Launch]) {
+    for i in 0..ops.len() {
+        let [index, gather, add, gate, ..] = &mut ops[i..] else {
+            break;
+        };
+        if index.entry != "map_values"
+            || gather.entry != "gather"
+            || add.entry != "binary_rows"
+            || gate.entry != "cubic_tanh"
+        {
+            continue;
+        }
+        let &[len, rows @ 1..=16_777_216, width @ 1..=u32::MAX, count, 3] =
+            gather.params.as_slice()
+        else {
+            continue;
+        };
+        let (&[table, ids, selected], &[x, bias, shifted], &[y, _, _, _, _, out]) =
+            (&gather.buffers[..], &add.buffers[..], &gate.buffers[..])
+        else {
+            continue;
+        };
+        if count < 16 * rows || count.checked_mul(width) != Some(len)
+            || index.params != [count, 9, (rows as f32).to_bits(), 0, 0, 0]
+            || index.buffers.last() != Some(&ids)
+            || add.params != [len, ADD, len, width] || gate.params != [len]
+            || x != selected || y != shifted
+            || uses[table] != 1 || uses[selected] != 1
+            // The unfused cubic gate reads its input five times.
+            || uses[shifted] != 5 || plan.slots[bias].initial.is_none()
+        {
+            continue;
+        }
+        // The extra row still fits inside the original activation length.
+        let small = (rows + 1) * width;
+        let Some(weights) = &mut plan.slots[table].initial else {
+            continue;
+        };
+        if weights.len() != (rows * width) as usize
+            || weights.try_reserve_exact(width as usize).is_err()
+        {
+            continue;
+        }
+        weights.resize(small as usize, 0.);
+        for id in [table, shifted, selected] {
+            plan.slots[id].size = small as usize;
+        }
+        add.buffers[0] = table;
+        add.params[0] = small;
+        add.params[2] = small;
+        add.blocks = small.div_ceil(256);
+        gate.buffers[5] = selected;
+        gate.params[0] = small;
+        gate.blocks = add.blocks;
+        gather.buffers[0] = selected;
+        gather.buffers[2] = out;
+        gather.params[1] = rows + 1;
+        gather.params[4] = 0;
+        ops[i + 1..i + 4].rotate_left(1);
+    }
 }
 
 // Match the expanded cubic tanh gate without requiring fixed coefficients.
@@ -843,8 +966,12 @@ fn chain(a: &Launch, rest: &[Launch], counts: &[usize]) -> Option<(Launch, usize
             1,
         ));
     }
-    if a.entry == "channel_scale" && counts[1] == 1 {
-        return gated_projection(a, b, rest.get(1)?).map(|op| (op, 2));
+    if counts[1] == 1
+        && b.entry == "matmul_pipeline"
+        && let Some(add) = rest.get(1)
+        && let Some(gated) = gated_projection(a, b, add)
+    {
+        return Some((gated, 2));
     }
     if a.entry == "rms_norm_unrolled" {
         if let Some(fused) = normalized_rotation(a, b) {
@@ -933,7 +1060,7 @@ fn chain(a: &Launch, rest: &[Launch], counts: &[usize]) -> Option<(Launch, usize
 // Only projection kernels consume these bits. Standalone elementwise
 // chains keep their existing operand layout and post-operation codes.
 pub(super) const BIAS_FIRST: u32 = 32;
-const SKIP_FIRST: u32 = 64;
+pub(super) const SKIP_FIRST: u32 = 64;
 
 pub(super) const NO_SKIP: u32 = 128;
 
@@ -1166,14 +1293,21 @@ fn projection(product: &Launch, tail: &Launch) -> Option<Launch> {
 // Read the per-sample gate while loading a matrix tile. A tile may span
 // multiple samples. Long products can also split the reduction across blocks.
 fn gated_projection(scale: &Launch, product: &Launch, add: &Launch) -> Option<Launch> {
-    let &[len, sample, channels] = scale.params.as_slice() else {
-        return None;
-    };
     let &[m, k, n, 0] = product.params.as_slice() else {
         return None;
     };
-    if product.entry != "matmul_pipeline"
-        || (product.blocks < 128 && k < super::matrix::SPLIT_K_MIN)
+    let (len, sample, channels) = match (scale.entry, scale.params.as_slice()) {
+        ("channel_scale", &[len, sample, channels]) => (len, sample, channels),
+        // A single channel vector repeated over the entire input has one
+        // gate for all m rows. Leave short dots to the small-grid scheduler.
+        ("binary_rows", &[len, MUL, left, channels])
+            if left == len && k >= super::matrix::SPLIT_K_MIN =>
+        {
+            (len, len, channels)
+        }
+        _ => return None,
+    };
+    if (product.blocks < 128 && k < super::matrix::SPLIT_K_MIN)
         || k != channels
         || m * k != len
         || !sample.is_multiple_of(k)

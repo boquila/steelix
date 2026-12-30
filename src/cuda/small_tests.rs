@@ -116,3 +116,50 @@ fn short_products_apply_bias_after_the_same_partial_sums() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+#[ignore = "requires an NVIDIA CUDA device"]
+fn folded_hard_swish_matches_the_retained_gate() -> Result<()> {
+    use crate::backend::Map;
+
+    // At the next float above -3 a contracted gate gives 0.5 after
+    // scaling and cancellation. The separately rounded gate gives 2^-22.
+    let x = [-8., -3., (-3f32).next_up(), -2.3, -1.5, 0., 0.25, 3., 9.];
+    let gain = 33_554_432.;
+    let len = x.len();
+    let step = |op, dst| Step {
+        op,
+        src: vec![0],
+        dst,
+        len,
+    };
+    let plan = Plan {
+        slots: (0..5)
+            .map(|_| Slot {
+                size: len,
+                initial: None,
+            })
+            .collect(),
+        input: 0,
+        input_shape: vec![len],
+        outputs: vec![1, 2, 3, 4],
+        output_shapes: vec![vec![len]; 4],
+        steps: vec![
+            step(Op::Map(Map::HardSigmoid(1. / 6., 0.5)), 1),
+            step(Op::Map(Map::HardSwish), 2),
+            step(Op::Unary(Activation::HardSwish), 3),
+            step(Op::Map(Map::AffineHardSwish([1., 0., gain, 3.])), 4),
+        ],
+    };
+    let blank = || Tensor::from_array(([len], vec![f32::NAN; len]));
+    let mut outputs = [blank()?, blank()?, blank()?, blank()?];
+    Cuda.compile(&plan)?.run(&x, &mut outputs)?;
+    for (i, &v) in x.iter().enumerate() {
+        let gate = (v * (1. / 6.) + 0.5).clamp(0., 1.);
+        assert_eq!(outputs[0].as_slice()[i], gate);
+        assert_eq!(outputs[1].as_slice()[i], v * gate);
+        assert_eq!(outputs[2].as_slice()[i], v * gate);
+        assert_eq!(outputs[3].as_slice()[i], v * gate * gain + 3.);
+    }
+    Ok(())
+}

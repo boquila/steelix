@@ -295,6 +295,33 @@ fn linear_activations_match_after_the_same_partial_sums() -> Result<()> {
 }
 
 #[test]
+fn shared_gate_requires_one_full_channel_vector() -> Result<()> {
+    let p = projection_for([1, 9, 23, 848], [1, 9, 23, 116]);
+    let (_, counts) = fuse::consumers(&p);
+    let lower = || schedule::lower(&p, &[]).map(|x| x.0);
+    let ops = lower()?;
+    assert_eq!(ops[0].entry, "binary_rows");
+    let fused = fuse::fuse(&counts, ops);
+    assert_eq!(fused.len(), 1);
+    assert_eq!(fused[0].entry, "matmul_gated_residual");
+    assert_eq!(fused[0].params, [207, 848, 116, 207]);
+    for mask in [[2, 1, 1], [1, 2, 1]] {
+        assert_eq!(fuse::fuse(&mask, lower()?).len(), 3);
+    }
+    for (parameter, wrong) in [(1, schedule::ADD), (2, 848), (3, 424)] {
+        let mut ops = lower()?;
+        ops[0].params[parameter] = wrong;
+        assert_eq!(fuse::fuse(&counts, ops).len(), 3);
+    }
+    let short = projection_for([1, 9, 23, 752], [1, 9, 23, 116]);
+    assert_eq!(
+        fuse::fuse(&counts, schedule::lower(&short, &[])?.0).len(),
+        3
+    );
+    Ok(())
+}
+
+#[test]
 fn long_gate_preserves_skip_and_bounds_the_workspace() -> Result<()> {
     // Sample boundaries cross row tiles, and the final group has 16 terms.
     let p = projection_for([3, 7, 11, 784], [3, 7, 11, 84]);
@@ -369,6 +396,7 @@ fn long_gate_preserves_skip_and_bounds_the_workspace() -> Result<()> {
 #[ignore = "requires an NVIDIA CUDA device"]
 fn long_gate_matches_separate_products_bitwise() -> Result<()> {
     for (batch, h, w, k, n) in [
+        (1, 9, 23, 848, 116),
         (3, 7, 11, 784, 84),
         (7, 3, 5, 768, 28),
         (8, 14, 16, 1280, 320),

@@ -7,8 +7,13 @@ use crate::{
 // The final tile has one row. A group boundary can cross a four-row store.
 const W: usize = 41;
 const M: usize = 3 * 51 * W;
-const K: usize = 32;
-const CASES: [(usize, bool); 4] = [(32, false), (128, false), (32, true), (128, true)];
+const CASES: [(usize, usize, bool); 5] = [
+    (32, 32, false),
+    (32, 128, false),
+    (32, 32, true),
+    (32, 128, true),
+    (304, 344, true),
+];
 
 fn values(len: usize, seed: usize) -> Vec<f32> {
     (0..len)
@@ -16,7 +21,7 @@ fn values(len: usize, seed: usize) -> Vec<f32> {
         .collect()
 }
 
-fn graph(n: usize, transpose: bool) -> Plan {
+fn graph(k: usize, n: usize, transpose: bool) -> Plan {
     let c = n / 2;
     let empty = |size| Slot {
         size,
@@ -26,11 +31,11 @@ fn graph(n: usize, transpose: bool) -> Plan {
         size,
         initial: Some(values(size, seed)),
     };
-    let input = [3, 51, W, K];
+    let input = [3, 51, W, k];
     let mut p = Plan {
         slots: vec![
-            empty(M * K),
-            constant(K * n, 13),
+            empty(M * k),
+            constant(k * n, 13),
             constant(n, 29),
             empty(M * n),
         ],
@@ -100,8 +105,8 @@ fn lower(p: &Plan) -> Result<Vec<schedule::Launch>> {
 
 #[test]
 fn paired_outputs_require_a_private_complete_partition() -> Result<()> {
-    for (n, transpose) in CASES {
-        let mut p = graph(n, transpose);
+    for (k, n, transpose) in CASES {
+        let mut p = graph(k, n, transpose);
         let ops = lower(&p)?;
         abi::verify(&[KERNELS], &ops)?;
         assert_eq!(ops.len(), 1);
@@ -109,7 +114,7 @@ fn paired_outputs_require_a_private_complete_partition() -> Result<()> {
         assert_eq!(op.entry, "matmul_pair");
         let (right, w) = if transpose { (4, W as u32) } else { (5, 0) };
         assert_eq!(op.buffers, [0, 1, 2, 4, right]);
-        assert_eq!(op.params, [M as u32, K as u32, n as u32, 1, w]);
+        assert_eq!(op.params, [M as u32, k as u32, n as u32, 1, w]);
         assert_eq!(op.blocks as usize, M.div_ceil(64) * n.div_ceil(64));
         assert_eq!(op.threads, 128);
 
@@ -128,25 +133,30 @@ fn paired_outputs_reject_aliases_and_incompatible_layouts() -> Result<()> {
         assert_eq!(fuse::fuse(&fuse::consumers(p).1, ops).len(), p.steps.len());
         Ok(())
     };
-    let split = graph(128, false);
+    let split = graph(32, 128, false);
     reject(&split, |ops| ops.swap(1, 2))?;
     reject(&split, |ops| ops[2].params[4] += 4)?;
     reject(&split, |ops| ops[2].params[2] -= 4)?;
     reject(&split, |ops| ops[2].buffers[1] = 4)?;
     reject(&split, |ops| ops[1].buffers[1] = 0)?;
-    let transpose = graph(32, true);
+    let transpose = graph(32, 32, true);
     reject(&transpose, |ops| ops[1].params[0] = 0)?;
     reject(&transpose, |ops| ops[1].params[0] += 1)?;
     reject(&transpose, |ops| ops[1].params[2] *= 2)?;
     reject(&transpose, |ops| ops[0].blocks = 95)?;
+    // Leave compact grids, split-K candidates and long copies unchanged.
+    for (k, n, transpose) in [(304, 256, true), (768, 344, true), (304, 344, false)] {
+        let p = graph(k, n, transpose);
+        assert_eq!(lower(&p)?.len(), p.steps.len());
+    }
     Ok(())
 }
 
 #[test]
 #[ignore = "requires an NVIDIA CUDA device"]
 fn paired_outputs_replay_like_separate_cuda_launches() -> Result<()> {
-    for (n, transpose) in CASES {
-        let p = graph(n, transpose);
+    for (k, n, transpose) in CASES {
+        let p = graph(k, n, transpose);
         let outputs = || {
             p.output_shapes
                 .iter()
@@ -159,7 +169,7 @@ fn paired_outputs_replay_like_separate_cuda_launches() -> Result<()> {
         let mut plain = Cuda.compile(&p)?;
         let mut paired = Cuda.compile_imported(ImportedPlan(p))?;
         for seed in [11, 23] {
-            let x = values(M * K, seed);
+            let x = values(M * k, seed);
             plain.run(&x, &mut expected)?;
             paired.run(&x, &mut actual)?;
             for (j, (a, b)) in expected.iter().zip(&actual).enumerate() {

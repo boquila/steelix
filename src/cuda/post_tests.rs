@@ -173,6 +173,16 @@ fn wide_post_requires_full_columns_and_occupied_waves() -> Result<()> {
     for (tiles, k, n, post, wide) in [
         (13, 272, 128u32, GELU, false),
         (14, 272, 128, MUL, false),
+        (5, 400, 384, MUL, false),
+        (4, 576, 512, MUL, true),
+        (10, 400, 384, MUL, true),
+        (10, 368, 384, MUL, false),
+        (10, 400, 384, MUL | fuse::BIAS_FIRST, false),
+        (7, 576, 508, MUL, false),
+        (7, 576, 512, MUL, true),
+        (9, 576, 512, MUL, false),
+        (14, 576, 512, MUL, true),
+        (19, 576, 512, MUL, false),
         (14, 272, 128, GELU, true),
         (14, 256, 128, GELU, false),
         (14, 272, 124, GELU, false),
@@ -457,6 +467,7 @@ fn projection_matches_unfused_cuda_for_partial_tiles_and_groups() -> Result<()> 
         (16_321, 80, N), // 512 tiles, partial final row and column tiles.
         (sm * 64 - 3, 272, 128),
         (sm * 64, 528, 256),
+        (sm.div_ceil(4) * 64 - 3, 528, 512),
         (765, 1040, 1024),
         (232, 816, 3072),
     ] {
@@ -1093,6 +1104,209 @@ fn biased_gate_matches_separate_cuda_operations_bitwise() -> Result<()> {
                 assert!(a.is_nan() && b.is_nan() || a.to_bits() == b.to_bits());
             }
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn split_only_private_short_rows_of_long_contractions() -> Result<()> {
+    use schedule::MUL;
+
+    // 32 SMs, 8 column tiles. Eight 96-row tiles fill two waves.
+    // The last 33 rows use nine ordered 256-wide groups.
+    let select = |m: u32, k: u32, n: u32, batches: u32, kind, dst| {
+        let op = schedule::Launch {
+            entry: "matmul_post",
+            blocks: batches * m.div_ceil(64) * n.div_ceil(64),
+            threads: 128,
+            buffers: vec![0, 1, 2, 3, 4, dst],
+            params: vec![m, k, n, kind],
+            layout: None,
+        };
+        matrix::split(vec![op], 6, 32)
+    };
+    for kind in [MUL, MUL | fuse::BIAS_FIRST | fuse::SKIP_FIRST] {
+        let (ops, scratch) = select(801, 2064, 512, 1, kind, 5);
+        abi::verify(&[KERNELS], &ops)?;
+        assert_eq!(scratch, 33 * 512 * 9);
+        assert_eq!(ops.len(), 3);
+        assert_eq!(ops[0].entry, "matmul_split");
+        assert_eq!(ops[0].params, [33, 2064, 512, 33 * 512]);
+        assert_eq!(ops[1].entry, "matmul_finish_post");
+        assert_eq!(ops[1].buffers, [6, 2, 3, 4, 5]);
+        assert_eq!(ops[1].params, [33 * 512, 2064, 512, kind]);
+        assert_eq!(ops[2].entry, "matmul_stripe_tail");
+        assert_eq!(ops[2].blocks, 64);
+        assert_eq!(ops[2].params, [768, 2064, 512, kind, 33]);
+        assert_eq!(ops[2].buffers, [0, 1, 2, 3, 4, 5]);
+    }
+    // Nine column tiles leave room for seven full stripes in two waves.
+    let (ops, scratch) = select(701, 2080, 576, 1, MUL, 5);
+    assert_eq!(ops[0].params, [29, 2080, 576, 29 * 576]);
+    assert_eq!(ops[2].blocks, 63);
+    assert_eq!(ops[2].params, [672, 2080, 576, MUL, 29]);
+    assert_eq!(scratch, 29 * 576 * 9);
+
+    // A one-row prefix still uses the compact split tile.
+    let (ops, scratch) = select(769, 2048, 512, 1, MUL, 5);
+    abi::verify(&[KERNELS], &ops)?;
+    assert_eq!(scratch, 512 * 8);
+    assert_eq!(ops[0].entry, "matmul_compact_split");
+    assert_eq!(ops[0].blocks, 64);
+    assert_eq!(ops[0].params, [1, 2048, 512, 512]);
+    assert_eq!(ops[1].entry, "matmul_finish_post");
+    assert_eq!(ops[2].params, [768, 2048, 512, MUL, 1]);
+    for (m, k, n, batches, post, dst) in [
+        (768, 2064, 512, 1, MUL, 5),
+        (801, 2032, 512, 1, MUL, 5),
+        (801, 2064, 516, 1, MUL, 5),
+        (801, 2064, 512, 2, MUL, 5),
+        (801, 2064, 512, 1, MUL | fuse::NO_SKIP, 5),
+        (801, 2064, 512, 1, MUL, 0),
+        (1023, 2064, 512, 1, MUL, 5),
+        (959, 32_768, 512, 1, MUL, 5),
+    ] {
+        let (ops, scratch) = select(m, k, n, batches, post, dst);
+        assert_eq!((ops.len(), scratch), (1, 0));
+        assert_eq!(ops[0].params[0], m);
+        // The last two grids now fit two full or nearly full wide waves.
+        let wide = matches!(m, 1023 | 959);
+        assert_eq!(ops[0].entry == "matmul_wide_post", wide);
+        let width = if wide { 128 } else { 64 };
+        assert_eq!(ops[0].blocks, batches * m.div_ceil(64) * n.div_ceil(width));
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires an NVIDIA CUDA device"]
+fn shifted_stripe_matches_unfused_bias_scale_and_skip() -> Result<()> {
+    use crate::backend::Executable;
+
+    // Force the offset independently of the test GPU's processor count.
+    // Shift both input and residual, including a one-row compact prefix.
+    for (m, k, n, start) in [
+        (801, 2080, 512, 33),
+        (769, 2048, 512, 1),
+        (701, 2080, 576, 29),
+    ] {
+        let p = reversed_projection(m, k, n, true);
+        let (mut expected, mut actual) = (outputs(&p)?, outputs(&p)?);
+        let mut plain = Cuda.compile(&p)?;
+        let (_, counts) = fuse::consumers(&p);
+        let (ops, words) = schedule::lower(&p, &[])?;
+        let (ops, scratch) = matrix::split(fuse::fuse(&counts, ops), p.slots.len(), 32);
+        assert_eq!(ops.len(), 3);
+        assert_eq!(ops[2].entry, "matmul_stripe_tail");
+        assert_eq!(ops[2].params[4], start);
+        let bound = super::load()?;
+        let mut fused = super::Program::upload(&p, bound.device, ops, words, scratch)?;
+        let mut x: Vec<_> = (0..m * k).map(|i| (i % 997) as f32 / 1024. - 0.5).collect();
+        for _ in 0..2 {
+            plain.run(&x, &mut expected)?;
+            fused.run(&x, &mut actual)?;
+            for (&a, &b) in actual[0].as_slice().iter().zip(expected[0].as_slice()) {
+                assert!(b.is_finite());
+                assert_eq!(a.to_bits(), b.to_bits());
+            }
+            x.reverse();
+        }
+    }
+    Ok(())
+}
+
+fn indexed_gate(count: usize) -> Plan {
+    let len = count * 7;
+    let mut p = cubic_gate(len, [0.125, -0.75, 0.9, 0.25]);
+    p.input = 14;
+    p.input_shape = vec![count];
+    p.slots.extend([
+        empty(count),
+        empty(count),
+        constant(35, 3),
+        empty(len),
+        constant(7, 5),
+    ]);
+    p.steps.splice(
+        0..0,
+        [
+            Step {
+                op: Op::Map(Map::ClassIndex(5)),
+                src: vec![14],
+                dst: 15,
+                len: count,
+            },
+            Step {
+                op: Op::Remap { inner: 7 },
+                src: vec![16, 15],
+                dst: 17,
+                len,
+            },
+            Step {
+                op: Op::Binary {
+                    kind: Binary::Add,
+                    shape: vec![count, 7],
+                    a: vec![7, 1],
+                    b: vec![0, 1],
+                },
+                src: vec![17, 18],
+                dst: 0,
+                len,
+            },
+        ],
+    );
+    p
+}
+
+#[test]
+fn class_table_requires_private_rows_and_a_matching_sentinel() -> Result<()> {
+    let lower = |mut p: Plan| -> Result<_> {
+        let (uses, counts) = fuse::consumers(&p);
+        let mut ops = fuse::fuse(&counts, schedule::lower(&p, &[])?.0);
+        fuse::class_tables(&mut p, &uses, &mut ops);
+        abi::verify(&[KERNELS], &ops)?;
+        Ok((p, ops))
+    };
+    let (p, ops) = lower(indexed_gate(103))?;
+    assert_eq!(ops.len(), 4);
+    assert_eq!(ops[1].params, [42, 0, 42, 7]);
+    assert_eq!(ops[2].buffers, [0, 1, 2, 3, 4, 17]);
+    assert_eq!(ops[3].buffers, [17, 15, 13]);
+    assert_eq!(ops[3].params, [721, 6, 7, 103, 0]);
+    assert_eq!(&p.slots[16].initial.as_ref().unwrap()[35..], &[0.; 7]);
+    for id in [0, 16, 17] {
+        let mut p = indexed_gate(103);
+        p.outputs.push(id);
+        p.output_shapes.push(vec![p.slots[id].size]);
+        assert_eq!(lower(p)?.1[1].entry, "gather");
+    }
+    let mut p = indexed_gate(103);
+    p.steps[0].op = Op::Map(Map::ClassIndex(6));
+    assert_eq!(lower(p)?.1[1].entry, "gather");
+    assert_eq!(lower(indexed_gate(79))?.1[1].entry, "gather");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires an NVIDIA CUDA device"]
+fn class_table_preserves_padding_before_bias() -> Result<()> {
+    let mut p = indexed_gate(103);
+    let mut actual = outputs(&p)?;
+    let mut fast = Cuda.compile_imported(ImportedPlan(p.clone()))?;
+    p.outputs.push(17); // Retain the raw Remap result to prevent moving the gate.
+    p.output_shapes.push(vec![721]);
+    let mut expected = outputs(&p)?;
+    let mut plain = Cuda.compile_imported(ImportedPlan(p))?;
+    let labels = [-1., -8., 0., 1., 4., 5., 0.5, f32::NAN, f32::INFINITY];
+    let mut x: Vec<_> = labels.into_iter().cycle().take(103).collect();
+    for _ in 0..2 {
+        plain.run(&x, &mut expected)?;
+        fast.run(&x, &mut actual)?;
+        assert_ne!(expected[0].as_slice()[0], 0.);
+        for (&a, &b) in actual[0].as_slice().iter().zip(expected[0].as_slice()) {
+            assert_eq!(a.to_bits(), b.to_bits());
+        }
+        x.reverse();
     }
     Ok(())
 }

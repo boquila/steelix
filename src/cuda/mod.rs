@@ -202,6 +202,7 @@ impl Cuda {
             matrix::pack(&uses, &mut plan, &mut ops);
         }
         let mut launches = fuse::fuse(&counts, ops);
+        fuse::class_tables(&mut plan, &uses, &mut launches);
         fuse::column_means(&plan, &uses, &mut launches);
         fuse::decomposed_norms(&plan, &uses, &words, &mut launches);
         if uses[plan.input] == 1 && counts.first() == Some(&1) {
@@ -210,6 +211,7 @@ impl Cuda {
         matrix::pack_linear(&uses, &mut plan, &mut launches);
         fuse::select_panels(&mut plan, &uses, &mut launches);
         let (mut launches, workspace) = device.tile(launches, plan.slots.len())?;
+        fuse::transpose_products(&uses, &mut launches);
         let workspace = workspace.max(guarded::prepare(&mut plan, &mut launches));
         let mut program = Program::upload(&plan, device, launches, words, workspace)?;
         // The stream has finished reading the weights. Release them before

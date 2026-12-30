@@ -267,6 +267,8 @@ fn hard_swish_requires_exact_parameters_and_private_gate() {
     for (alpha, beta, visible) in [
         (0.2, 0.5, false),
         (1. / 6., 0.4, false),
+        (f32::from_bits(0x3e2a_aaad), 0.5, false),
+        (1. / 6., 0.5f32.next_up(), false),
         (1. / 6., 0.5, true),
     ] {
         let mut gate = node("HardSigmoid", &["x"], &["h"]);
