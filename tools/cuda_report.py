@@ -13,7 +13,16 @@ BATCHES = (1, 4, 8)
 RATE = "samples_per_second"
 ORT_CUDA = "ONNX Runtime CUDA"
 MISSING = "ONNX Runtime CUDA did not record RAM, VRAM or allocation counts."
-PRECISION = "FP32, including three-part inputs for exact BF16 weights on SM80+"
+LEGACY_PRECISION = "FP32, including three-part inputs for exact BF16 weights on SM80+"
+PRECISION = ("On SM80+, eligible products with exact BF16 weights accumulate in FP32. "
+             "GPU checks can permit two FP16 input terms in place of three BF16 terms")
+
+
+def recorded_precision(series):
+    """Absence is allowed on old records. Never infer their math from today's code."""
+    if "precision" in series and series["precision"] not in (LEGACY_PRECISION, PRECISION):
+        raise ValueError("Unknown Steelix CUDA precision")
+    return series.get("precision")
 
 
 def validate_counters(trial):
@@ -41,8 +50,7 @@ def validate_counters(trial):
 def cuda_metrics(model):
     """Validate the extra path independently of the two ONNX Runtime providers."""
     cuda = model["cuda"]
-    if cuda.get("precision") != PRECISION:
-        raise ValueError("Missing or changed CUDA precision")
+    recorded_precision(cuda)
     hashes = cuda["binaries"]
     heap = "msvc-asan" in hashes
     builds = ["steelix-timing", "steelix-allocations"]
@@ -120,6 +128,8 @@ def collect(data, *, include_ort_cuda=False):
         if model.get("graph_validation", dict.fromkeys(methods, "file_sha256")) != methods:
             raise ValueError("Missing or incorrect graph validation method")
         gate.validate_protocol(model)
+        if recorded_precision(model["cuda"]) != recorded_precision(first["cuda"]):
+            raise ValueError("CUDA precision changed during the study")
         if model["cuda"]["binaries"] != first["cuda"]["binaries"]:
             raise ValueError("CUDA benchmark binaries changed during the study")
         name = models[model["model"]][0]
@@ -268,6 +278,9 @@ def document(data, keys, rows):
     first = data["models"][0]
     host = first["host"]
     revision = first["cuda"].get("revision", first["revision"])
+    policy = recorded_precision(first["cuda"])
+    arithmetic = (" includes 32-bit accumulation on Tensor Cores when weights fit exactly in BF16"
+                  if policy == LEGACY_PRECISION else " · " + (policy or "Not recorded"))
     api_note = " D3D12 means Direct3D 12." if "windows_webgpu" in first else ""
     text = next(m for m in data["models"] if m["model"] == GEMMA)
     tokens = [c["outputs"][0] for c in text["cuda"]["checks"]]
@@ -336,7 +349,7 @@ The check includes every score, even below 0.001. The limit for each value is 0.
 
 - A batch groups inputs in one call. An input is an image, a five-second audio clip or a text passage.
 - The {baseline} ratio divides each median rate by the best available ONNX Runtime {baseline} median for the same model and batch. A ratio of 1× means equal throughput. Ratios share one scale. Time and throughput scales vary by model.
-- Steelix CUDA [`{revision[:8]}`](https://github.com/boquila/steelix/commit/{revision}) and ONNX Runtime used the [same verified models and inputs](../tools/study.json). ONNX Runtime {first.get("reference", "")} CPU supplied the reference answers. Steelix looked up EmbeddingGemma tokens on the CPU before uploading them. [CUDA matrix precision](runtime.md#cuda) includes 32-bit accumulation on Tensor Cores when weights fit exactly in BF16.
+- Steelix CUDA [`{revision[:8]}`](https://github.com/boquila/steelix/commit/{revision}) and ONNX Runtime used the [same verified models and inputs](../tools/study.json). ONNX Runtime {first.get("reference", "")} CPU supplied the reference answers. Steelix looked up EmbeddingGemma tokens on the CPU before uploading them. [CUDA matrix precision](runtime.md#cuda){arithmetic}.
 - Accuracy checks ran before timing. The CUDA driver could reuse compiled kernels from its cache. A first run with an empty cache can take longer.
 - Each timing is the median across three trials of 100 calls after ten warm-up calls. Memory and allocations use separate passes.{monitoring}
 - Rust counts allocations in Rust code. Microsoft AddressSanitizer (ASan) counts heap requests it can observe, including resizes. These counts overlap. Drivers may bypass ASan.

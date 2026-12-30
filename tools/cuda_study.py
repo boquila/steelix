@@ -10,7 +10,6 @@ from pathlib import Path
 import benchmark_ort_cuda as cuda
 import benchmark_performance as suite
 from benchmark_io import save_bytes, save_csv, save_study
-from cuda_report import PRECISION
 import iteration_cache as cache
 import iteration_cases as cases
 import iteration_cuda
@@ -46,6 +45,8 @@ def reduce_case(src, case, data, steelix):
     provenance = data.get("timing_origin", data)
     row = dict(revision=provenance["revision"], created_utc=provenance["created_utc"],
                binary_sha256=data["config"]["binary"] if steelix else data["binary_sha256"], alloc={})
+    if steelix and "precision" in data:
+        row["precision"] = data["precision"]
     if "unsupported" in data:
         return dict(row, status="unsupported", error=data["unsupported"])
     if steelix and "reused_timing_trials" in data:
@@ -162,8 +163,8 @@ def collect(*, folder=None):
                          ort=reduce_case(src, case, control, False))
         if "task" in inputs:
             rows[key]["task"] = inputs["task"]
-        rows[key]["ort"]["precision"] = anchor["ort_cuda"]["precision"]
-        rows[key]["steelix"]["precision"] = PRECISION
+        if control:
+            rows[key]["ort"]["precision"] = anchor["ort_cuda"]["precision"]
     compare(rows)
     return dict(notes=NOTES, ort_identity=cases._identity(anchor), steelix_binaries=builds or {},
                 cases=list(rows.values()))

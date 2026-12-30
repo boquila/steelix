@@ -13,7 +13,7 @@ import zlib
 
 from benchmark_io import valid_timing
 from benchmark_load import validate_activity
-from cuda_report import PRECISION, validate_counters
+from cuda_report import recorded_precision, validate_counters
 from performance_gate import valid_outputs, validate_inputs, validate_protocol
 from study import hardware_name
 import benchmark_performance as suite
@@ -306,7 +306,8 @@ def matches_comparison(data, *, binaries, windows, cuda, host, dawn_vulkan):
                 return False
             if windows is not None and model["windows_webgpu"]["libraries"] != stock:
                 return False
-            if extra is not None and (model["cuda"]["binaries"] != extra or model["cuda"]["precision"] != PRECISION):
+            if extra is not None and (model["cuda"]["binaries"] != extra
+                                      or recorded_precision(model["cuda"]) != recorded_precision(first["cuda"])):
                 return False
         return True
     except (AttributeError, IndexError, KeyError, OSError, TypeError, ValueError):
@@ -337,8 +338,8 @@ def lookup(models, name, backend, batch, host, case, binary_sha256, mode):
             return None
         if any(k in os.environ or k in host.get("environment", {}) for k in ENVIRONMENT[backend]):
             return None
-        if backend == "cuda" and series["precision"] != PRECISION:
-            return None
+        if backend == "cuda":
+            recorded_precision(series)
         if backend == "wgpu" and host["wgpu_backend"] != saved["wgpu_backend"]:
             return None
 

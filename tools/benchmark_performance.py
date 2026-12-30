@@ -599,7 +599,6 @@ def restore_controls(data, saved, args, *, windows, other_study):
         data[key] = [row for row in saved[key] if row["runtime"] == "ort" or "steelix_control" in data]
     if (not args.probe and "cuda" in data and "cuda" in saved
             and data["cuda"]["binaries"] == saved["cuda"]["binaries"]
-            and data["cuda"]["precision"] == saved["cuda"]["precision"]
             and not any(k in os.environ for k in iteration_cache.ENVIRONMENT["cuda"])):
         import cuda_report
 

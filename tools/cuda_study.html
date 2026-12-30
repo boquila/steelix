@@ -388,6 +388,7 @@ function detail(){
  const extra=sides.map(s=>{
   const v=r[s];
   return `<p><b>${full[s]}</b> · ${v.accepted_trials??"—"} accepted trials${v.reused_timing_trials?" ("+v.reused_timing_trials+" reused)":""} · ${v.retries??"—"} retries · ${v.memory_runs??"—"} calls measured for memory · ${v.allocation_runs??"—"} calls measured for allocations · ${v.gpu_samples??"—"} VRAM samples</p>
+   <p>Precision · ${esc(v.precision??"Not recorded")}</p>
    <p>Trials with CPU readings ${v.cpu_sampled_trials??"—"} · board power readings ${v.power_sampled_trials??"—"} · nonzero GPU utilization ${v.gpu_nonzero_trials??"—"}</p>`;
  }).join("");
  const placement=r.ort.cuda_nodes==null?"":`<p>ONNX Runtime profile · ${r.ort.cuda_nodes} CUDA compute nodes · ${r.ort.cpu_nodes} CPU compute nodes · ${r.ort.transfers??"—"} copy nodes.</p>`;

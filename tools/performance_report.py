@@ -881,7 +881,12 @@ def document(results):
 
     builds = build_row("steelix", "CPU and WGPU", f'{host["steelix_gpu"]}{replay}. Shapes fixed at load.')
     if "cuda" in data:
-        builds += "\n" + build_row("cuda", "CUDA", data["cuda"]["trials"][0]["device"])
+        from cuda_report import PRECISION, recorded_precision
+
+        device = data["cuda"]["trials"][0]["device"]
+        if recorded_precision(data["cuda"]) == PRECISION:
+            device += " · " + PRECISION
+        builds += "\n" + build_row("cuda", "CUDA", device)
     reproduce = (
         "[Run the benchmark](../tools/ultralytics/README.md#match-the-graphics-api) · "
         "[Redraw](../tools/ultralytics/README.md#redraw-without-inference)"

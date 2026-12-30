@@ -9,6 +9,7 @@ from types import SimpleNamespace
 
 import benchmark_ort_cuda as cuda
 import benchmark_performance as suite
+from cuda_report import recorded_precision
 import iteration_cache as cache
 import iteration_cases as cases
 import performance_report as report
@@ -39,7 +40,9 @@ def runners(args, anchor, host_settings):
     if (host["environment"] or host["steelix_gpu"] != anchor["host"]["ort_gpu"]
             or any(host[k] != anchor["host"][k] for k in cache.HOST_FIELDS)):
         raise ValueError("Use the original host, driver, GPU, reference and thread settings")
+    precision = None
     if hashes == anchor["cuda"]["binaries"]:
+        precision = recorded_precision(anchor["cuda"])
         revision = report.provenance(anchor, "cuda")["revision"]
     elif folder.resolve() == (suite.BUILD_CACHE / "release").resolve():
         raise ValueError("The original benchmark runners differ from the published CUDA build")
@@ -47,7 +50,8 @@ def runners(args, anchor, host_settings):
         revision = suite.command("git", "rev-parse", "--verify", args.revision + "^{commit}")
     else:
         raise ValueError("Specify --revision for the supplied Steelix CUDA executables")
-    return SimpleNamespace(files=files, stamps=stamps, hashes=hashes, host=host, revision=revision)
+    return SimpleNamespace(files=files, stamps=stamps, hashes=hashes, host=host, revision=revision,
+                           precision=precision)
 
 
 def stage(src, name, batch, assets, folder, control, *, need_answer=True):
@@ -229,6 +233,8 @@ def measure(path, src, assets, control, build, checked_trial):
     data = cache.read(path)
     if data is None:
         data = dict(identity, **origin(build), trials=[])
+        if (policy := getattr(build, "precision", None)) is not None:
+            data["precision"] = policy
     elif any(data[k] != v for k, v in identity.items()):
         raise ValueError(f"{path} belongs to a different study or build. Keep each sweep in a separate directory.")
     elif "check" not in data and "unsupported" not in data:
@@ -346,7 +352,7 @@ def resolve(selected, anchor, *, folder, published_controls=False):
     controls = cases.controls(selected, anchor, None, plan=True,
                               archived_only=published_controls or folder is None)
     jobs = ((s, n, b) for (s, n), (_, batches) in selected.items() for b in batches)
-    rows, builds = {}, None
+    rows, builds, precision = {}, None, None
     for key, (src, name, control, check, reused) in zip(jobs, controls, strict=True):
         batch = key[2]
         if (src, name) != key[:2] or reused and check["batch"] != batch:
@@ -368,6 +374,12 @@ def resolve(selected, anchor, *, folder, published_controls=False):
             if builds is not None and builds != row["binaries"]:
                 raise ValueError("Refusing to combine different Steelix CUDA builds")
             builds = row["binaries"]
+            if builds == anchor.get("cuda", {}).get("binaries"):
+                precision = recorded_precision(anchor["cuda"]) or precision
+            label = recorded_precision(row)
+            if label and precision and label != precision:
+                raise ValueError("Conflicting Steelix CUDA precision for one build")
+            precision = label or precision
         rows[key] = control, row
     return rows, builds
 

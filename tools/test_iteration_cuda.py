@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
+import cuda_report
 import iterate
 import iteration_cuda as matched
 from iteration_cuda import cache, cases, cuda, quick, study, suite
@@ -60,7 +61,8 @@ class MatchedTests(unittest.TestCase):
         files = ("steelix-timing", "steelix-allocations", "steelix-heap", "msvc-asan")
         self.hashes = {name: str(i) * 64 for i, name in enumerate(files)}
         runners = SimpleNamespace(files={k: k for k in files}, hashes=self.hashes, stamps=dict.fromkeys(files, 1),
-                                  host=dict(host, environment={}, steelix_gpu="GPU"), revision="f" * 40)
+                                  host=dict(host, environment={}, steelix_gpu="GPU"), revision="f" * 40,
+                                  precision=cuda_report.PRECISION)
         self.runners = self.enterContext(patch.object(matched, "runners", return_value=runners))
         self.enterContext(patch.object(cuda, "runner_stamp", return_value=1))
         self.stage = self.enterContext(patch.object(quick, "stage", return_value=({1: inputs}, None)))
@@ -106,6 +108,7 @@ class MatchedTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "busy"):
             iterate.main(ARGS)
         before = cache.read(self.path)
+        self.assertEqual(before["precision"], cuda_report.PRECISION)
         self.assertEqual(len(before["trials"]), 1)
         self.assertIn("heap", before["allocations"]["counters"])
         self.launch.reset_mock()
@@ -115,6 +118,19 @@ class MatchedTests(unittest.TestCase):
         self.assertEqual([(c.args[4], c.args[5]) for c in self.launch.call_args_list], [("timing", 5)] * 2)
         self.assertEqual(iterate.main(ARGS), 0)
         self.assertEqual(self.launch.call_count, 2)
+
+    def test_external_build_stays_unlabelled_on_replay(self):
+        self.runners.return_value.precision = None
+        self.assertEqual(iterate.main(ARGS), 0)
+        data = cache.read(self.path)
+        self.assertNotIn("precision", data)
+        self.launch.reset_mock()
+        self.assertEqual(iterate.main(ARGS), 0)
+        self.assertEqual(cache.read(self.path), data)
+        cache.write(self.path, dict(data, precision="FP16"))
+        with self.assertRaisesRegex(ValueError, "precision"):
+            iterate.main(ARGS)
+        self.launch.assert_not_called()
 
     def test_changed_reference_blocks_measurement_before_staging(self):
         self.reference.write_bytes(b"changed")

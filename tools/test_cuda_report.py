@@ -41,6 +41,19 @@ class CudaReport(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "precision"):
             report.collect(data)
 
+    def test_precision_in_reports_comes_from_the_record(self):
+        data = fixture()
+        for value in (report.PRECISION, report.LEGACY_PRECISION, None):
+            for m in data["models"]:
+                if value:
+                    m["cuda"]["precision"] = value
+                else:
+                    del m["cuda"]["precision"]
+            page = report.document(data, *report.collect(data))
+            self.assertEqual("Not recorded" in page, value is None)
+            self.assertEqual("32-bit accumulation on Tensor Cores" in page, value == report.LEGACY_PRECISION)
+            self.assertEqual("two FP16 input terms" in page, value == report.PRECISION)
+
     def test_raw_detector_errors_and_strict_threshold(self):
         data = fixture()
         detector = next(m for m in data["models"] if m["model"] == "yolo26n-seg")
