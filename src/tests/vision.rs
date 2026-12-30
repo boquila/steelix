@@ -1,4 +1,5 @@
 use super::*;
+use crate::backend::{Executable, ImportedPlan, Plan};
 
 fn with_ints(mut node: Node, name: &str, values: &[i64]) -> Node {
     node.attrs.push(Attr {
@@ -313,6 +314,142 @@ fn overlapping_strides_preserve_channels_and_batches() -> crate::Result<()> {
         assert_eq!(v, expected);
     }
     Ok(())
+}
+
+struct Limited<B>(B, usize);
+impl<B: Backend> Backend for Limited<B> {
+    fn image_input_limit(&self) -> usize {
+        self.1
+    }
+    fn compile(&self, plan: &Plan) -> crate::Result<Box<dyn Executable>> {
+        self.0.compile(plan)
+    }
+    fn compile_imported(&self, plan: ImportedPlan) -> crate::Result<Box<dyn Executable>> {
+        self.0.compile_imported(plan)
+    }
+}
+
+fn declare_single_channel_output(bytes: &[u8]) -> crate::Result<Vec<u8>> {
+    let mut m = Model::decode(bytes)?;
+    let graph = m.graph.as_mut().unwrap();
+    let mut ty = graph.inputs[0].ty.clone().unwrap();
+    let shape = ty.tensor.as_mut().unwrap().shape.as_mut().unwrap();
+    shape.dims.remove(1);
+    graph.outputs[0].ty = Some(ty);
+    Ok(m.encode_to_vec())
+}
+
+fn check_image_tiles<B: Backend + 'static>(
+    backend: impl Fn() -> B,
+    cases: &[(usize, usize, usize)],
+) -> crate::Result<()> {
+    // Two results exceed the minimum pinned readback size.
+    let bytes = model(
+        &[1, 1, 128, 259],
+        vec![
+            node("Conv", &["x", "w"], &["z"]),
+            node("Reshape", &["z", "shape"], &["y"]),
+        ],
+        vec![
+            floats("w", &[1, 1, 1, 1], &[2.]),
+            integers("shape", &[1, 128, 259]),
+        ],
+        &["y"],
+    );
+    let bytes = declare_single_channel_output(&bytes)?;
+    let open = |batch: usize, declared: usize, cap: usize| {
+        Session::builder()
+            .with_backend(Limited(backend(), 4 * 128 * 259 * cap))
+            .with_batch_size(batch)
+            .with_input_shape([declared, 1, 128, 259])
+            .commit_from_memory(&bytes)
+    };
+    for &(batch, cap, tile) in cases {
+        let mut s = open(batch, batch, cap)?;
+        assert_eq!(s.execution_batch_size(), tile);
+        for offset in [0., -3.] {
+            let x: Vec<_> = (0..batch * 128 * 259).map(|i| i as f32 + offset).collect();
+            let y = s.infer(&x)?;
+            assert_eq!(y[0].shape(), [batch, 128, 259]);
+            assert!(y[0].as_slice().iter().zip(x).all(|(&y, x)| y == 2. * x));
+        }
+    }
+    assert!(open(8, 2, 3).is_err());
+    Ok(())
+}
+
+#[test]
+fn fixed_tiles_keep_single_sample_extents_and_reductions() -> crate::Result<()> {
+    let attr = |name: &str, i| Attr {
+        name: name.into(),
+        i,
+        ..Default::default()
+    };
+    for kind in ["Size", "Shape", "Reshape"] {
+        let mut nodes = vec![node("Conv", &["x", "w"], &["z"])];
+        if kind == "Reshape" {
+            // Inferring the width from two images would mix their softmax rows.
+            nodes.push(node("Reshape", &["z", "matrix"], &["rows"]));
+            let mut norm = node("Softmax", &["rows"], &["shifted"]);
+            norm.attrs.push(attr("axis", 1));
+            nodes.push(norm);
+        } else {
+            // Both the element count and the leading dimension are observable.
+            let mut extent = node(kind, &["z"], &["extent"]);
+            if kind == "Shape" {
+                extent.attrs.push(attr("end", 1));
+            }
+            let mut cast = node("Cast", &["extent"], &["offset"]);
+            cast.attrs.push(attr("to", 1));
+            nodes.extend([extent, cast, node("Add", &["z", "offset"], &["shifted"])]);
+        }
+        nodes.push(node("Reshape", &["shifted", "output"], &["y"]));
+        let bytes = model(
+            &[1, 1, 2, 3],
+            nodes,
+            vec![
+                floats("w", &[1, 1, 1, 1], &[2.]),
+                integers("matrix", &[2, -1]),
+                integers("output", &[1, 2, 3]),
+            ],
+            &["y"],
+        );
+        let bytes = declare_single_channel_output(&bytes)?;
+        let mut single = Session::from_memory(&bytes)?;
+        let mut tiled = Session::builder()
+            .with_backend(Limited(Cpu::default(), 3 * 6 * size_of::<f32>()))
+            .with_batch_size(8)
+            .with_input_shape([8, 1, 2, 3])
+            .commit_from_memory(&bytes)?;
+        assert_eq!(tiled.execution_batch_size(), 2, "{kind}");
+        let x: Vec<_> = (0..48).map(|i| (i % 13) as f32 * 0.125).collect();
+        let out = tiled.infer(&x)?;
+        assert_eq!(out[0].shape(), [8, 2, 3]);
+        for (src, dst) in x
+            .as_chunks::<6>()
+            .0
+            .iter()
+            .zip(out[0].as_slice().as_chunks::<6>().0)
+        {
+            assert_eq!(dst, single.infer(src)?[0].as_slice(), "{kind}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn fixed_image_tiles_preserve_input_shape_checks_and_order() -> crate::Result<()> {
+    check_image_tiles(
+        Cpu::default,
+        &[(1, 2, 1), (8, 0, 8), (8, 3, 2), (8, 5, 4), (5, 2, 5)],
+    )
+}
+
+#[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
+#[test]
+#[ignore = "requires an NVIDIA CUDA device"]
+fn fixed_image_tiles_replay_changing_inputs_on_cuda() -> crate::Result<()> {
+    check_image_tiles(|| crate::cuda::Cuda, &[(8, 3, 2), (8, 5, 4)])
 }
 
 fn dense_image_batch(

@@ -3,7 +3,7 @@
 use crate::index;
 use cuda_device::{
     SharedArray,
-    float::mul_rn_f32,
+    float::{add_rn_f32, mul_rn_f32},
     kernel, thread,
     vector::{F32x4, U32x4},
 };
@@ -350,6 +350,52 @@ pub unsafe fn split_heads64(
     groups: u32,
     heads: u32,
 ) {
+    unsafe {
+        split::<false>(
+            input, input, q_scale, k_scale, q, k, v, tokens, groups, heads,
+        )
+    };
+}
+
+/// Add the per-head biases as we prepare the attention keys and values.
+///
+/// # Safety
+/// Same dimensions and buffer requirements as [`split_heads64`]. The
+/// additional bias holds 3 * heads * 64 aligned, read-only floats.
+/// Heads divides groups. The result buffers must be disjoint from it.
+#[kernel]
+pub unsafe fn attention_inputs(
+    input: *const F32x4,
+    bias: *const F32x4,
+    q_scale: *const f32,
+    k_scale: *const f32,
+    q: *mut F32x4,
+    k: *mut f32,
+    v: *mut F32x4,
+    tokens: u32,
+    groups: u32,
+    heads: u32,
+) {
+    unsafe {
+        split::<true>(
+            input, bias, q_scale, k_scale, q, k, v, tokens, groups, heads,
+        )
+    };
+}
+
+#[cuda_device::device]
+unsafe fn split<const BIASED: bool>(
+    input: *const F32x4,
+    bias: *const F32x4,
+    q_scale: *const f32,
+    k_scale: *const f32,
+    q: *mut F32x4,
+    k: *mut f32,
+    v: *mut F32x4,
+    tokens: u32,
+    groups: u32,
+    heads: u32,
+) {
     static mut KEYS: SharedArray<f32, 2048> = SharedArray::UNINIT;
     let keys = unsafe { SharedArray::as_raw_mut_ptr(&raw mut KEYS) };
     let tiles = tokens.div_ceil(32);
@@ -359,6 +405,15 @@ pub unsafe fn split_heads64(
     let x = tid % 16;
     let src = group + 2 * (group / heads * heads);
     let (sq, sk) = unsafe { (*q_scale, *k_scale) };
+    let off = (group % heads) * 16 + x;
+    let bias_at = |i: u32| {
+        if BIASED {
+            unsafe { *bias.add((off + heads * 16 * i) as usize) }
+        } else {
+            F32x4([0.; 4])
+        }
+    };
+    let (bq, bk, bv) = (bias_at(0), bias_at(1), bias_at(2));
     #[unroll]
     for half in 0..2u32 {
         let row = tid / 16 + half * 16;
@@ -366,13 +421,18 @@ pub unsafe fn split_heads64(
         if t < tokens {
             let base = (t * groups * 3 + src) * 16 + x;
             let mut query = unsafe { *input.add(base as usize) };
-            let key = unsafe { *input.add((base + heads * 16) as usize) };
-            let value = unsafe { *input.add((base + heads * 32) as usize) };
+            let mut key = unsafe { *input.add((base + heads * 16) as usize) };
+            let mut value = unsafe { *input.add((base + heads * 32) as usize) };
             // XOR permutes the 16 vectors in a row. A warp can write two
             // complete rows or read one complete column without bank conflicts.
             let pos = row * 16 + (x ^ (row / 2));
             #[unroll]
             for j in 0..4 {
+                if BIASED {
+                    query.0[j] = add_rn_f32(bq.0[j], query.0[j]);
+                    key.0[j] = add_rn_f32(bk.0[j], key.0[j]);
+                    value.0[j] = add_rn_f32(bv.0[j], value.0[j]);
+                }
                 query.0[j] = mul_rn_f32(query.0[j], sq);
                 unsafe { *keys.add(pos as usize + j * 512) = mul_rn_f32(key.0[j], sk) };
             }

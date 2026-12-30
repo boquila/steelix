@@ -352,6 +352,40 @@ fn panel(weight: usize, dst: usize, width: u32) -> schedule::Launch {
 }
 
 #[test]
+fn wide_panels_require_full_columns_and_enough_independent_tiles() -> Result<()> {
+    // Both 383 and 384 rows use 24 row tiles. Only 384 qualifies for reuse.
+    let tail = |width| {
+        let mut op = panel(1, 2, width);
+        op.params[0] = 383;
+        op
+    };
+    let mut post = tail(1536);
+    post.entry = "matmul_panels_post";
+    post.buffers = vec![0, 1, 0, 3, 4, 2];
+    post.params.push(96);
+    for (op, bias, skip, kind) in [(tail(1536), 0, 0, matrix::NO_BIAS), (post, 3, 4, 96)] {
+        let (ops, words) = matrix::split(vec![op], 5, 64);
+        assert_eq!((ops.len(), words), (1, 0));
+        let wide = &ops[0];
+        assert!(wide.tensor());
+        assert_eq!(wide.entry, "matmul_panels_wide");
+        assert_eq!((wide.blocks, wide.threads), (576, 128));
+        assert_eq!(wide.params, [383, 384, 1536, kind]);
+        assert_eq!(wide.buffers, [0, 1, bias, skip, 2]);
+        super::abi::verify(&[super::TENSOR], &ops)?;
+    }
+    for (op, processors) in [(tail(1536), 65), (tail(1568), 64), (panel(1, 2, 1536), 64)] {
+        let (ops, _) = matrix::split(vec![op], 5, processors);
+        assert_eq!(ops.last().unwrap().entry, "matmul_panels");
+    }
+    let mut other = tail(1536);
+    other.buffers = vec![0, 3, 0, 4];
+    let (ops, _) = matrix::split(vec![tail(1536), other], 5, 64);
+    assert_eq!(ops[0].entry, "matmul_panels_group");
+    Ok(())
+}
+
+#[test]
 fn five_projections_share_one_scan_across_a_triple_and_a_pair() {
     let projections = vec![
         panel(1, 2, 256),
@@ -559,6 +593,35 @@ fn shared_row_flags_refresh_across_replays() -> Result<()> {
                     .zip(expected[0].as_slice())
                     .all(|(a, b)| a.to_bits() == b.to_bits())
             );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires an NVIDIA CUDA device with compute capability 8.0+"]
+fn wide_panels_without_bias_preserve_each_column_and_the_last_row() -> Result<()> {
+    if super::load()?.device.ctx.compute_capability()? < (8, 0) {
+        return Ok(());
+    }
+    // 97 * 24 wide blocks satisfy the occupancy gate through 256 SMs.
+    // Each column selects one input, scaled exactly by a power of two.
+    let (m, k, n) = (1537, 256, 1536);
+    let mut p = product(m, k, n);
+    let w = p.slots[1].initial.as_mut().unwrap();
+    w.fill(0.);
+    for col in 0..n {
+        w[(k - 1 - col % k) * n + col] = (1u32 << (col / k)) as f32;
+    }
+    let mut gpu = Cuda.compile_imported(ImportedPlan(p))?;
+    let mut out = [Tensor::from_array(([m, n], vec![f32::NAN; m * n]))?];
+    for sign in [-1., 1.] {
+        let x: Vec<_> = (1..=m * k).map(|i| sign * i as f32).collect();
+        gpu.run(&x, &mut out)?;
+        for (i, &v) in out[0].as_slice().iter().enumerate() {
+            let col = i % n;
+            let input = x[(i / n + 1) * k - 1 - col % k];
+            assert_eq!(v, input * (1u32 << (col / k)) as f32, "output[{i}]");
         }
     }
     Ok(())

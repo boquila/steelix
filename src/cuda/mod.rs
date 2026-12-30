@@ -116,6 +116,10 @@ impl Backend for Cuda {
         Ok(dynamic_context(ctx))
     }
 
+    fn image_input_limit(&self) -> usize {
+        64 * 1024 * 1024
+    }
+
     fn image_workspace(&self) -> u64 {
         // Amortize graph replay and readback across dense image tiles.
         128 * 1024 * 1024

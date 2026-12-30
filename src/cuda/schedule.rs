@@ -19,7 +19,11 @@ impl Launch {
     pub fn tensor(&self) -> bool {
         matches!(
             self.entry,
-            "matmul_panels" | "matmul_panels_group" | "matmul_panels_post" | "panel_changes"
+            "matmul_panels"
+                | "matmul_panels_group"
+                | "matmul_panels_post"
+                | "matmul_panels_wide"
+                | "panel_changes"
         )
     }
 
@@ -371,7 +375,12 @@ fn launch(
                 && n >= 2048
                 && n.is_multiple_of(4)
             {
-                ("max_projection_pair", batch / 2 * n.div_ceil(128))
+                let entry = if k.is_multiple_of(16) {
+                    "max_projection_pair16"
+                } else {
+                    "max_projection_pair"
+                };
+                (entry, batch / 2 * n.div_ceil(128))
             } else if (32..=64).contains(&rows)
                 && k.is_multiple_of(16)
                 && n >= 128
@@ -751,6 +760,12 @@ fn launch(
             let three = [kh, kw] == [3, 3] && sy <= 2 && sx <= 2;
             let five = [kh, kw] == [5, 5] && sy <= 2 && sx <= 2;
             let seven = [kh, kw] == [7, 7] && sx == 1 && sy <= 2;
+            let rgb = match ([kh, kw], c.stride, c.pad) {
+                ([3, 3], [2, 2], [1, 1]) if w == 2 * ow => Some("conv_rgb"),
+                ([6, 6], [2, 2], [2, 2]) if w == 2 * ow => Some("conv_rgb6"),
+                ([7, 7], [1, 1], [3, 3]) if (h, w) == (oh, ow) => Some("conv_rgb7"),
+                _ => None,
+            };
             if (three || five || seven)
                 && c.groups == ic as usize
                 && ic == oc
@@ -768,22 +783,15 @@ fn launch(
                     128,
                     args,
                 )
-            } else if ((three && c.pad == [1, 1]) || ([kh, kw] == [6, 6] && c.pad == [2, 2]))
+            } else if let Some(entry) = rgb
                 && c.groups == 1
                 && ic == 3
                 && oc.is_multiple_of(4)
-                && c.stride == [2, 2]
                 && ow.is_multiple_of(4)
-                && w == 2 * ow
             {
                 let mut args = args;
                 args[3] = 0; // Three channels are implicit. Use this word for the input layout.
-                make(
-                    if three { "conv_rgb" } else { "conv_rgb6" },
-                    (len / 16).div_ceil(128),
-                    128,
-                    args,
-                )
+                make(entry, (len / 16).div_ceil(128), 128, args)
             } else if three
                 && c.groups == 1
                 && oc == 8

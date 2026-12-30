@@ -17,7 +17,11 @@ const MAX_KERNELS: usize = 2048;
 fn output_count(entry: &str) -> usize {
     match entry {
         "matmul_pair" | "rotary_pair" => 2,
-        "matmul_three" | "matmul_compact_three" | "matmul_panels_group" | "split_heads64" => 3,
+        "matmul_three"
+        | "matmul_compact_three"
+        | "matmul_panels_group"
+        | "split_heads64"
+        | "attention_inputs" => 3,
         _ => 1,
     }
 }
@@ -215,6 +219,21 @@ mod tests {
         assert_eq!(&parents[3][..], &[1]);
         assert_eq!(&parents[4][..], &[2, 3]);
         assert_eq!(&parents[5][..], &[4]);
+    }
+
+    #[test]
+    fn all_attention_inputs_are_writers() {
+        let ranges: Vec<_> = (0..10).map(|i| Some(i..i + 1)).collect();
+        let ops = [
+            kernel("attention_inputs", &[0, 1, 2, 3, 4, 5, 6]),
+            kernel("activation", &[4, 7]),
+            kernel("activation", &[5, 8]),
+            kernel("activation", &[6, 9]),
+        ];
+        let parents = dependencies(&ops, &ranges);
+        for p in &parents[1..] {
+            assert_eq!(p.as_slice(), &[0]);
+        }
     }
 
     #[test]

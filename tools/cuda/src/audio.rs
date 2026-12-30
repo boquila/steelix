@@ -346,109 +346,149 @@ pub unsafe fn max_projection_fast(
     }
 }
 
-/// Share the same weight tile across two independent 64-row reductions.
-///
-/// # Safety
-/// Launch (batch / 2) * ceil(n / 128) blocks of 256. Require rows == 64,
-/// even positive batch, positive k divisible by eight and n divisible by four.
-/// The 16-byte aligned, row-major x, weights and disjoint out cover
-/// batch * rows * k, k * n and batch * n floats, all at most 2^28.
-#[kernel]
-pub unsafe fn max_projection_pair(
-    x: *const f32,
-    weights: *const f32,
-    out: *mut f32,
-    rows: u32,
-    k: u32,
-    n: u32,
-) {
-    static mut INPUT: SharedArray<F32x4, 576> = SharedArray::UNINIT;
-    static mut WEIGHTS: SharedArray<F32x4, 512> = SharedArray::UNINIT;
-    let left = unsafe { SharedArray::as_raw_mut_ptr(&raw mut INPUT) };
-    let right = unsafe { SharedArray::as_raw_mut_ptr(&raw mut WEIGHTS) };
-    let tid = thread::threadIdx_x();
-    let pairs = thread::gridDim_x() / n.div_ceil(128);
-    let batch = thread::blockIdx_x() % pairs * 2;
-    let col = thread::blockIdx_x() / pairs * 128 + tid % 32 * 4;
-    let a = (batch * rows + tid / 2) * k + tid % 2 * 4;
-    let b = tid / 32 * n + col.min(n - 4);
-    let mut values = unsafe { *x.add(a as usize).cast::<F32x4>() };
-    let mut coeffs = unsafe { *weights.add(b as usize).cast::<F32x4>() };
-    let mut acc = [[0.0f32; 8]; 8];
-    let mut start = 0;
-    while start < k {
-        let stage = start / 8 % 2;
-        let l = unsafe { left.add((stage * 288) as usize) };
-        let r = unsafe { right.add((stage * 256) as usize) };
-        // The extra sixteen entries separate the two halves of each warp
-        // into distinct banks when transposing from two vectors per row.
-        #[unroll]
-        for i in 0..4 {
-            let pos = (i as u32 * 2 + tid % 2) * 144 + tid / 2;
-            unsafe { *l.cast::<f32>().add(pos as usize) = values.0[i] };
-        }
-        unsafe { *r.add(tid as usize) = coeffs };
-        thread::sync_threads();
-        start += 8;
-        if start < k {
-            unsafe {
-                values = *x.add((a + start) as usize).cast::<F32x4>();
-                coeffs = *weights.add((b + start * n) as usize).cast::<F32x4>();
+// Each lane owns an 8x8 result. At depth 16 each warp covers half the
+// columns and twice as many rows. Both tiles keep the same eight-row
+// groups and the same order within each dot product and maximum.
+// Keep shared arrays local to the kernel so their address space is known.
+macro_rules! projection_pair {
+    ($name:ident, $tile:literal, $inputs:literal, $weights:literal) => {
+        /// Share one weight tile across two independent 64-row reductions.
+        ///
+        /// # Safety
+        /// Launch (batch / 2) * ceil(n / 128) blocks of 256. Require rows == 64,
+        /// even positive batch, positive k divisible by the tile depth and n divisible by four.
+        /// The 16-byte aligned, row-major x, weights and disjoint out cover
+        /// batch * rows * k, k * n and batch * n floats, all at most 2^28.
+        #[kernel]
+        pub unsafe fn $name(
+            x: *const f32,
+            weights: *const f32,
+            out: *mut f32,
+            rows: u32,
+            k: u32,
+            n: u32,
+        ) {
+            const TILE: u32 = $tile;
+            static mut INPUT: SharedArray<F32x4, $inputs> = SharedArray::UNINIT;
+            static mut WEIGHTS: SharedArray<F32x4, $weights> = SharedArray::UNINIT;
+            let left = unsafe { SharedArray::as_raw_mut_ptr(&raw mut INPUT) };
+            let right = unsafe { SharedArray::as_raw_mut_ptr(&raw mut WEIGHTS) };
+            let vectors = TILE / 4;
+            let lanes = 128 / TILE;
+            let pitch = 128 + lanes;
+            let inputs = pitch * vectors;
+            let coeffs_per_stage = TILE * 32;
+            let tid = thread::threadIdx_x();
+            let pairs = thread::gridDim_x() / n.div_ceil(128);
+            let batch = thread::blockIdx_x() % pairs * 2;
+            let col = thread::blockIdx_x() / pairs * 128 + tid % 32 * 4;
+            let a = (batch * rows + tid / vectors) * k + tid % vectors * 4;
+            let b = tid / 32 * n + col.min(n - 4);
+            let mut values = unsafe { *x.add(a as usize).cast::<F32x4>() };
+            let mut coeffs = unsafe { *weights.add(b as usize).cast::<F32x4>() };
+            let (mut bottom, mut upper) = (values, coeffs);
+            if TILE == 16 {
+                unsafe {
+                    bottom = *x.add((a + 64 * k) as usize).cast::<F32x4>();
+                    upper = *weights.add((b + 8 * n) as usize).cast::<F32x4>();
+                }
             }
-        }
-        #[unroll]
-        for p in 0..8u32 {
-            let col4 = p * 32 + tid % 16;
-            let row4 = (p % 4 * 2 + p / 4) * 36 + tid / 128 * 16 + tid / 16 % 8;
-            let lo = unsafe { *r.add(col4 as usize) };
-            let hi = unsafe { *r.add((col4 + 16) as usize) };
-            #[unroll]
-            for h in 0..2 {
-                let v = unsafe { *l.add((row4 + h as u32 * 8) as usize) };
+            let mut acc = [[0.0f32; 8]; 8];
+            let mut start = 0;
+            while start < k {
+                let stage = start / TILE % 2;
+                let l = unsafe { left.add((stage * inputs) as usize) };
+                let r = unsafe { right.add((stage * coeffs_per_stage) as usize) };
+                // Pad by one subwarp to keep the transpose stores in distinct banks.
                 #[unroll]
                 for i in 0..4 {
+                    let pos = (i as u32 * vectors + tid % vectors) * pitch + tid / vectors;
+                    unsafe {
+                        *l.cast::<f32>().add(pos as usize) = values.0[i];
+                        if TILE == 16 {
+                            *l.cast::<f32>().add((pos + 64) as usize) = bottom.0[i];
+                        }
+                    }
+                }
+                unsafe {
+                    *r.add(tid as usize) = coeffs;
+                    if TILE == 16 {
+                        *r.add((tid + 256) as usize) = upper;
+                    }
+                }
+                thread::sync_threads();
+                start += TILE;
+                if start < k {
+                    unsafe {
+                        values = *x.add((a + start) as usize).cast::<F32x4>();
+                        coeffs = *weights.add((b + start * n) as usize).cast::<F32x4>();
+                        if TILE == 16 {
+                            bottom = *x.add((a + 64 * k + start) as usize).cast::<F32x4>();
+                            upper = *weights.add((b + (start + 8) * n) as usize).cast::<F32x4>();
+                        }
+                    }
+                }
+                #[unroll]
+                for p in 0..TILE {
+                    let offset = if TILE == 16 { tid / 64 % 2 * 16 } else { 0 };
+                    let col4 = p * 32 + offset + tid % lanes;
+                    let row4 =
+                        (p % 4 * vectors + p / 4) * (pitch / 4) + tid / 128 * 16 + tid / lanes % 8;
+                    let lo = unsafe { *r.add(col4 as usize) };
+                    let hi = unsafe { *r.add((col4 + lanes) as usize) };
                     #[unroll]
-                    for j in 0..4 {
-                        let row = &mut acc[h * 4 + i];
-                        row[j] = float::fma_rn_f32(v.0[i], lo.0[j], row[j]);
-                        row[j + 4] = float::fma_rn_f32(v.0[i], hi.0[j], row[j + 4]);
+                    for h in 0..2 {
+                        let v = unsafe { *l.add((row4 + h as u32 * 8) as usize) };
+                        #[unroll]
+                        for i in 0..4 {
+                            #[unroll]
+                            for j in 0..4 {
+                                let row = &mut acc[h * 4 + i];
+                                row[j] = float::fma_rn_f32(v.0[i], lo.0[j], row[j]);
+                                row[j + 4] = float::fma_rn_f32(v.0[i], hi.0[j], row[j + 4]);
+                            }
+                        }
                     }
                 }
             }
-        }
-    }
 
-    // Both inactive tiles are free for each group's eight partial maxima.
-    let low = unsafe { right.add((k / 8 % 2 * 256) as usize) };
-    let high = unsafe { left.add((k / 8 % 2 * 288) as usize) };
-    let mut lo = [f32::NEG_INFINITY; 4];
-    let mut hi = [f32::NEG_INFINITY; 4];
-    #[unroll]
-    for i in 0..8 {
-        #[unroll]
-        for j in 0..4 {
-            lo[j] = lo[j].max(acc[i][j]);
-            hi[j] = hi[j].max(acc[i][j + 4]);
-        }
-    }
-    unsafe {
-        *low.add(tid as usize) = F32x4(lo);
-        *high.add(tid as usize) = F32x4(hi);
-    }
-    thread::sync_threads();
-    if tid < 64 && col < n {
-        let peaks = if tid % 32 < 16 { low } else { high };
-        let base = tid / 32 * 128 + tid % 16;
-        let mut best = unsafe { *peaks.add(base as usize) };
-        #[unroll]
-        for i in 1..8u32 {
-            let part = unsafe { *peaks.add((base + 16 * i) as usize) };
+            // Both inactive tiles are free for each group's eight partial maxima.
+            let low = unsafe { right.add((k / TILE % 2 * coeffs_per_stage) as usize) };
+            let high = unsafe { left.add((k / TILE % 2 * inputs) as usize) };
+            let mut lo = [f32::NEG_INFINITY; 4];
+            let mut hi = [f32::NEG_INFINITY; 4];
             #[unroll]
-            for j in 0..4 {
-                best.0[j] = best.0[j].max(part.0[j]);
+            for i in 0..8 {
+                #[unroll]
+                for j in 0..4 {
+                    lo[j] = lo[j].max(acc[i][j]);
+                    hi[j] = hi[j].max(acc[i][j + 4]);
+                }
+            }
+            unsafe {
+                *low.add(tid as usize) = F32x4(lo);
+                *high.add(tid as usize) = F32x4(hi);
+            }
+            thread::sync_threads();
+            if tid < 64 && col < n {
+                let peaks = if tid % (2 * lanes) < lanes { low } else { high };
+                let offset = if TILE == 16 { tid % 32 / 16 * 64 } else { 0 };
+                let base = tid / 32 * 128 + offset + tid % lanes;
+                let mut best = unsafe { *peaks.add(base as usize) };
+                #[unroll]
+                for i in 1..8u32 {
+                    let part = unsafe { *peaks.add((base + lanes * i) as usize) };
+                    #[unroll]
+                    for j in 0..4 {
+                        best.0[j] = best.0[j].max(part.0[j]);
+                    }
+                }
+                let pos = (batch + tid / 32) * n + col;
+                unsafe { *out.add(pos as usize).cast::<F32x4>() = best };
             }
         }
-        let pos = (batch + tid / 32) * n + col;
-        unsafe { *out.add(pos as usize).cast::<F32x4>() = best };
-    }
+    };
 }
+
+projection_pair!(max_projection_pair, 8, 576, 512);
+projection_pair!(max_projection_pair16, 16, 1088, 1024);

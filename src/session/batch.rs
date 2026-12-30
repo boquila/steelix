@@ -6,6 +6,43 @@ use crate::{
 };
 use anyhow::{bail, ensure};
 
+// Choose a divisor before lowering large feature maps. The requested
+// batch still validates input overrides. No padding or second model decode.
+pub(super) fn input_tile(model: &crate::onnx::Model, batch: usize, limit: usize) -> Option<usize> {
+    let graph = model.graph.as_ref()?;
+    let ([x], [y]) = (graph.inputs.as_slice(), graph.outputs.as_slice()) else {
+        return None;
+    };
+    let x_type = x.ty.as_ref()?.tensor.as_ref()?;
+    let y_type = y.ty.as_ref()?.tensor.as_ref()?;
+    let [one, c, h, w] = x_type.shape.as_ref()?.dims.as_slice() else {
+        return None;
+    };
+    let [single, rows, cols] = y_type.shape.as_ref()?.dims.as_slice() else {
+        return None;
+    };
+    if one.value != Some(1) || single.value != Some(1) || x_type.elem != 1 || y_type.elem != 1 {
+        return None;
+    }
+    let size = |d: &crate::onnx::Dim| usize::try_from(d.value?).ok().filter(|&v| v != 0);
+    let input = size(c)?.checked_mul(size(h)?)?.checked_mul(size(w)?)?;
+    let cap = limit / size_of::<f32>() / input;
+    if batch <= cap || size(rows)?.checked_mul(size(cols)?)? > input {
+        return None;
+    }
+    let first = graph.nodes.first()?;
+    if first.op != "Conv"
+        || first.input.first()? != &x.name
+        || graph
+            .nodes
+            .iter()
+            .any(|n| n.attrs.iter().any(|a| a.g.is_some()))
+    {
+        return None;
+    }
+    (2..=cap.min(4)).rev().find(|&n| batch.is_multiple_of(n))
+}
+
 // For fixed single-image exports with dense outputs, avoid keeping large
 // full-resolution feature maps live for the entire batch.
 pub(super) fn image_tile(graph: &crate::import::Loaded, workspace: u64) -> Option<usize> {
@@ -91,6 +128,11 @@ pub(crate) fn independent(plan: &mut Plan, batch: usize) -> Result<()> {
                 output[0] *= batch;
             }
             Op::Resize { input, .. } => input[0] *= batch,
+            // All resized inputs must advance to the next image. A constant
+            // map would need a separate broadcast stride.
+            Op::ResizeSum { output, .. } if step.src.iter().all(|&id| stride(id) > 0) => {
+                output[0] *= batch;
+            }
             Op::Copy {
                 rows,
                 src_pitch,
@@ -211,6 +253,75 @@ pub(crate) fn independent(plan: &mut Plan, batch: usize) -> Result<()> {
 mod tests {
     use super::*;
     use crate::backend::{Activation, ImportedPlan, MAX_ELEMENTS, Slot, Step};
+
+    #[test]
+    fn resized_sums_advance_only_per_sample_maps() -> crate::Result<()> {
+        let map = Slot {
+            size: 6,
+            initial: None,
+        };
+        let mut p = Plan {
+            input: 0,
+            input_shape: vec![1, 2, 3, 1],
+            outputs: vec![2],
+            output_shapes: vec![vec![1, 2, 3, 1]],
+            slots: vec![
+                map.clone(),
+                Slot {
+                    size: 1,
+                    initial: Some(vec![2.]),
+                },
+                map,
+            ],
+            steps: vec![Step {
+                op: Op::ResizeSum {
+                    output: [1, 2, 3, 1],
+                    scales: vec![[1, 1], [2, 3]],
+                },
+                src: vec![0, 1],
+                dst: 2,
+                len: 6,
+            }],
+        };
+        assert!(independent(&mut p, 2).is_err());
+        p.slots[1].initial = None;
+        p.steps.insert(
+            0,
+            Step {
+                op: Op::MaxPool {
+                    average: false,
+                    input: [1, 2, 3, 1],
+                    output: [1, 1, 1, 1],
+                    kernel: [2, 3],
+                    stride: [1; 2],
+                    pad: [0; 2],
+                },
+                src: vec![0],
+                dst: 1,
+                len: 1,
+            },
+        );
+        independent(&mut p, 2)?;
+        assert!(matches!(
+            p.steps[1].op,
+            Op::ResizeSum {
+                output: [2, 2, 3, 1],
+                ..
+            }
+        ));
+        use crate::{Tensor, backend::Backend, cpu::Cpu};
+        let mut exec = Cpu::default().compile_imported(ImportedPlan(p))?;
+        let mut out = [Tensor::from_array(([2, 2, 3, 1], vec![0.; 12]))?];
+        exec.run(
+            &[1., 2., 3., 4., 5., 6., 7., 8., 9., 10., 11., 12.],
+            &mut out,
+        )?;
+        assert_eq!(
+            out[0].as_slice(),
+            &[7., 8., 9., 10., 11., 12., 19., 20., 21., 22., 23., 24.]
+        );
+        Ok(())
+    }
 
     #[test]
     fn expanding_metadata_never_allocates_an_oversized_buffer() {

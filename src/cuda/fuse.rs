@@ -30,7 +30,7 @@ pub(super) fn planar_rgb(plan: &mut Plan, ops: &mut Vec<Launch>) {
     };
     let [_, h, w, channels] = c.input;
     if permute.entry == "permute"
-        && matches!(conv.entry, "conv_rgb" | "conv_rgb6")
+        && matches!(conv.entry, "conv_rgb" | "conv_rgb6" | "conv_rgb7")
         && first.src == [plan.input]
         && second.src[0] == first.dst
         && shape.as_slice() == c.input
@@ -410,6 +410,82 @@ fn resized_join(resize: &Launch, join: &Launch) -> Option<Launch> {
     })
 }
 
+// Fold a private output into kernels that already implement the same
+// activation after their last rounded sum. A convolution has one bias
+// per channel. A plain matrix product instead uses NO_BIAS, never zero.
+fn activated(a: &Launch, b: &Launch) -> Option<Launch> {
+    let (len, kind) = match (b.entry, b.params.as_slice()) {
+        ("activation", &[len, kind @ 1..=4]) => (len, kind),
+        ("map_values", &[len, kind @ (GELU | TANH_GELU | ERF_GELU), ..])
+            if a.entry == "conv_line" =>
+        {
+            (len, kind)
+        }
+        _ => return None,
+    };
+    let &[src, dst] = b.buffers.as_slice() else {
+        return None;
+    };
+    if a.buffers.len() < 4
+        || a.buffers.last() != Some(&src)
+        || a.buffers.contains(&dst)
+        || a.layout.is_some()
+    {
+        return None;
+    }
+    let index = match (a.entry, a.params.as_slice()) {
+        ("linear" | "matmul_pipeline" | "matmul_narrow" | "matmul_pointwise", &[m, _, n, 0])
+            if m.checked_mul(n) == Some(len) =>
+        {
+            3
+        }
+        ("matmul_join" | "matmul_uniform", &[m, _, n, 0, ..]) if m.checked_mul(n) == Some(len) => 3,
+        ("conv_line", &[pixels, _, _, _, n, _, _, _, 0]) if pixels.checked_mul(n) == Some(len) => 8,
+        (
+            "conv"
+            | "conv_rgb"
+            | "conv_rgb6"
+            | "conv_rgb7"
+            | "conv_tiled"
+            | "conv_pipeline"
+            | "conv_pipeline_narrow"
+            | "conv_depthwise"
+            | "conv_depthwise7"
+            | "conv_fast3"
+            | "conv_eight"
+            | "conv_patches"
+            | "conv_spatial_split",
+            &[pixels, _, _, _, _, _, n, _, _, _, _, _, _, _, 0],
+        ) if pixels.checked_mul(n) == Some(len) => 14,
+        ("wino_short" | "wino_fused" | "wino_wide", &[tiles, h, w, _, n, 0]) => {
+            let frame = h.checked_mul(w)?.checked_mul(n)?;
+            if frame == 0
+                || !len.is_multiple_of(frame)
+                || (len / frame)
+                    .checked_mul(h.div_ceil(2))?
+                    .checked_mul(w.div_ceil(2))?
+                    != tiles
+            {
+                return None;
+            }
+            5
+        }
+        _ => return None,
+    };
+    let mut params = a.params.clone();
+    params[index] = kind;
+    let mut buffers = a.buffers.clone();
+    *buffers.last_mut()? = dst;
+    Some(Launch {
+        entry: a.entry,
+        threads: a.threads,
+        blocks: a.blocks,
+        buffers,
+        params,
+        layout: None,
+    })
+}
+
 fn chain(a: &Launch, rest: &[Launch], counts: &[usize]) -> Option<(Launch, usize)> {
     let b = rest.first()?;
     if a.entry == "rotary_heads" && b.entry == "rotary_heads" {
@@ -421,41 +497,45 @@ fn chain(a: &Launch, rest: &[Launch], counts: &[usize]) -> Option<(Launch, usize
     if counts[0] != 1 {
         return None;
     }
-    if a.entry == "matmul_pipeline" && b.entry == "softmax" && counts[1] == 1 {
-        return long::pattern(a, b, rest.get(1)?).map(|op| (op, 2));
-    }
-    // A bias-first convolution already rounds the full sum before
-    // activate(). Fuse only its identity epilogue and a private output.
-    let activation = match (a.entry, a.params.as_slice(), b.entry, b.params.as_slice()) {
-        ("linear", &[m, _, n, 0], "activation", &[len, kind @ 1..=4]) => Some((m, n, len, kind)),
-        (
-            "conv_line",
-            &[m, _, _, _, n, _, _, _, 0],
-            "map_values",
-            &[len, kind @ (GELU | TANH_GELU | ERF_GELU), ..],
-        ) => Some((m, n, len, kind)),
-        _ => None,
-    };
-    if let Some((pixels, oc, len, kind)) = activation
-        && pixels.checked_mul(oc) == Some(len)
-        && let &[x, weights, bias, tmp] = a.buffers.as_slice()
-        && let &[src, dst] = b.buffers.as_slice()
-        && tmp == src
-        && !a.buffers.contains(&dst)
+    // The layout pass has already checked the split and both scales.
+    // The row bias repeats per sample, even for token-major input.
+    if a.entry == "binary_rows"
+        && b.entry == "split_heads64"
+        && let &[tokens @ 128..=320, groups, heads] = b.params.as_slice()
+        && heads != 0
+        && groups != 0
+        && groups.is_multiple_of(heads)
+        && let &[len, ADD, period, right] = a.params.as_slice()
+        && len == tokens.checked_mul(groups)?.checked_mul(3 * 64)?
+        && (period, right) == (3 * heads * 64, len)
+        && let &[bias, raw, tmp] = a.buffers.as_slice()
+        && let &[src, qs, ks, q, k, v] = b.buffers.as_slice()
+        && src == tmp
+        && ![raw, bias, qs, ks].contains(&tmp)
+        && q != k
+        && k != v
+        && q != v
+        && ![q, k, v]
+            .iter()
+            .any(|id| [raw, bias, qs, ks, tmp].contains(id))
     {
-        let mut params = a.params.clone();
-        *params.last_mut()? = kind;
         return Some((
             Launch {
-                entry: a.entry,
-                threads: a.threads,
-                blocks: a.blocks,
-                buffers: vec![x, weights, bias, dst],
-                params,
+                entry: "attention_inputs",
+                blocks: b.blocks,
+                threads: b.threads,
+                buffers: vec![raw, bias, qs, ks, q, k, v],
+                params: b.params.clone(),
                 layout: None,
             },
             1,
         ));
+    }
+    if a.entry == "matmul_pipeline" && b.entry == "softmax" && counts[1] == 1 {
+        return long::pattern(a, b, rest.get(1)?).map(|op| (op, 2));
+    }
+    if let Some(op) = activated(a, b) {
+        return Some((op, 1));
     }
     // A residual on the original image can be read directly through
     // the same aligned pointer, without changing the order of addition.
@@ -630,7 +710,13 @@ fn projection_bias(a: &Launch, b: &Launch, next: Option<&Launch>) -> Option<(Lau
     let &[u, v, biased] = b.buffers.as_slice() else {
         return None;
     };
-    if k <= DOT_GROUP || len != m * n || a.blocks != m.div_ceil(64) * n.div_ceil(64) || u == v {
+    // On large grids even a short projection can avoid a separate
+    // read and write of the entire result.
+    if (k <= DOT_GROUP && a.blocks < 512)
+        || len != m * n
+        || a.blocks != m.div_ceil(64) * n.div_ceil(64)
+        || u == v
+    {
         return None;
     }
     let (bias, order) = if (u, left, right) == (tmp, len, n) {

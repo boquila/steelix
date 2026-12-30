@@ -43,6 +43,12 @@ pub enum DynamicDevice {
 }
 
 pub trait Backend {
+    /// Target input bytes for fixed images with a compact result.
+    #[doc(hidden)]
+    fn image_input_limit(&self) -> usize {
+        0
+    }
+
     /// Target bytes per intermediate when tiling dense image batches.
     #[doc(hidden)]
     fn image_workspace(&self) -> u64 {

@@ -514,22 +514,27 @@ fn packed_tails_match_unfused_panels_for_partial_and_repeated_rows() -> Result<(
         (37, true, true),
         (384, false, true),
         (384, true, false),
+        (4093, false, true),
+        (4093, true, true),
     ] {
         let p = packed_tail(m, skip, reverse);
         let mut actual = outputs(&p)?;
         let mut fused = Cuda.compile_imported(ImportedPlan(p))?;
         // A retained matrix output prevents fusion without disabling packing.
-        let mut reference = packed_tail(m, skip, reverse);
+        // For large grids, padding to full rows enables the comparison
+        // scan and keeps the reference on the original 32-column path.
+        let rows = m.next_multiple_of(16);
+        let mut reference = packed_tail(rows, skip, reverse);
         reference.outputs.push(3);
-        reference.output_shapes.push(vec![m, 256]);
+        reference.output_shapes.push(vec![rows, 256]);
         let mut expected = outputs(&reference)?;
         let mut plain = Cuda.compile_imported(ImportedPlan(reference))?;
         for width in [m, 1, 7] {
-            let x: Vec<_> = (0..m * 384)
+            let x: Vec<_> = (0..rows * 384)
                 .map(|i| ((i / 384 / width + i % 384) % 37) as f32 / 31. - 0.5)
                 .collect();
             plain.run(&x, &mut expected)?;
-            fused.run(&x, &mut actual)?;
+            fused.run(&x[..m * 384], &mut actual)?;
             for (&a, &b) in actual[0].as_slice().iter().zip(expected[0].as_slice()) {
                 assert!(b.is_finite());
                 assert_eq!(a.to_bits(), b.to_bits());
@@ -596,7 +601,7 @@ fn bias_tails_require_single_consumers_and_an_exact_scalar() -> Result<()> {
 #[test]
 #[ignore = "requires an NVIDIA CUDA device"]
 fn bias_tails_match_ordinary_products_across_group_boundaries() -> Result<()> {
-    for (m, k, n) in [(M, 320, N), (M, 784, N), (1041, 384, 512)] {
+    for (m, k, n) in [(M, 320, N), (M, 784, N), (1041, 384, 512), (8191, 256, 256)] {
         let x: Vec<_> = (0..m * k).map(|i| (i % 37) as f32 / 31. - 0.5).collect();
         for (scale, reverse) in [(false, true), (true, false), (true, true)] {
             let p = bias_tail(m, k, n, scale, reverse);

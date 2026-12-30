@@ -1,4 +1,4 @@
-//! RGB input with a 3x3 or 6x6 filter and stride two. Each lane computes four
+//! RGB filters with overlapping horizontal windows. Each lane computes four
 //! horizontal pixels by four channels.
 use crate::{activate, index};
 use cuda_device::{
@@ -208,6 +208,109 @@ pub unsafe fn conv_rgb6(
                 // Skipping padded taps also preserves behavior for infinite weights.
                 if (i > 0 || tap >= 6 || u != 0) && (i < 3 || tap < 12 || u + 8 < w) {
                     let v = window[i * 6 + tap];
+                    #[unroll]
+                    for j in 0..4 {
+                        acc[i][j] = fma_rn_f32(v, f.0[j], acc[i][j]);
+                    }
+                }
+            }
+        }
+    }
+    #[unroll]
+    for i in 0..4 {
+        #[unroll]
+        for j in 0..4 {
+            acc[i][j] = activate(acc[i][j], kind);
+        }
+        let dst = (tile * 4 + i as u32) * outputs + channel;
+        unsafe { *out.cast::<F32x4>().add(dst as usize) = F32x4(acc[i]) };
+    }
+}
+
+/// Four adjacent output pixels by four output channels. Each line needs
+/// ten RGB pixels, covered by three aligned quartets including the halo.
+///
+/// # Safety
+/// As for [`conv_rgb`], with filters [7, 7, 3, oc], stride one, pad three,
+/// h=oh, w=ow and both ow and oc divisible by four.
+#[kernel]
+pub unsafe fn conv_rgb7(
+    x: *const f32,
+    weights: *const f32,
+    bias: *const f32,
+    out: *mut f32,
+    pixels: u32,
+    h: u32,
+    w: u32,
+    planar: u32,
+    oh: u32,
+    ow: u32,
+    oc: u32,
+    kh: u32,
+    kw: u32,
+    sy: u32,
+    sx: u32,
+    py: u32,
+    px: u32,
+    groups: u32,
+    kind: u32,
+) {
+    let _ = (kh, kw, sy, sx, py, px, groups);
+    let tid = index();
+    let outputs = oc / 4;
+    let channel = tid % outputs;
+    let tile = tid / outputs;
+    if tile >= pixels / 4 {
+        return;
+    }
+    let row = tile / (ow / 4);
+    let u = tile % (ow / 4) * 4;
+    let top = row % oh;
+    let plane = h * w;
+    let batch = row / oh * 3 * plane;
+    let weights = weights.cast::<F32x4>();
+    let mut acc = [unsafe { (*bias.cast::<F32x4>().add(channel as usize)).0 }; 4];
+    #[nounroll]
+    for r in 0..7u32 {
+        let y = (top + r).wrapping_sub(3);
+        if y >= h {
+            continue;
+        }
+        let mut window = [0.0; 36];
+        #[unroll]
+        for group in 0..3 {
+            let at = (u + group as u32 * 4).wrapping_sub(4);
+            if at < w {
+                let pixel = y * w + at;
+                #[unroll]
+                for c in 0..3 {
+                    let pos = if planar == 1 {
+                        c as u32 * plane + pixel
+                    } else {
+                        3 * pixel + c as u32 * 4
+                    };
+                    let v = unsafe { *x.add((batch + pos) as usize).cast::<F32x4>() };
+                    #[unroll]
+                    for j in 0..4 {
+                        if planar == 1 {
+                            window[group * 12 + j * 3 + c] = v.0[j];
+                        } else {
+                            window[group * 12 + c * 4 + j] = v.0[j];
+                        }
+                    }
+                }
+            }
+        }
+        #[unroll]
+        for tap in 0..21 {
+            let address = (r * 21 + tap as u32) * outputs + channel;
+            let f = unsafe { *weights.add(address as usize) };
+            #[unroll]
+            for i in 0..4 {
+                // Skip padding even for infinite weights and signed zero.
+                let col = i + tap / 3;
+                if (col >= 3 || u != 0) && (col < 7 || u + 4 < w) {
+                    let v = window[3 + i * 3 + tap];
                     #[unroll]
                     for j in 0..4 {
                         acc[i][j] = fma_rn_f32(v, f.0[j], acc[i][j]);

@@ -696,3 +696,42 @@ fn broadcast_and_partial_copies_reuse_input_storage() -> Result<()> {
         ],
     })
 }
+
+#[test]
+#[ignore = "requires an NVIDIA CUDA device"]
+fn max_projection_keeps_each_samples_negative_peaks() -> Result<()> {
+    for (batch, k, n) in [(2, 136, 2052), (4, 144, 2180), (3, 160, 2052)] {
+        let mut p = single_plan(
+            Op::MaxProjection { rows: 64, k, n },
+            batch * 64 * k,
+            &[k * n],
+            batch * n,
+        );
+        let weights = p.slots[1].initial.as_mut().unwrap();
+        weights.fill(0.);
+        for col in 0..n {
+            weights[col % k * n + col] = (1 + col / k) as f32;
+        }
+        let mut exec = Cuda.compile(&p)?;
+        let mut out = [Tensor::from_array((
+            [batch * n],
+            vec![f32::NAN; batch * n],
+        ))?];
+        for seed in [11, 42] {
+            let mut input = vec![-32768.; batch * 64 * k];
+            for b in 0..batch {
+                for d in 0..k {
+                    let row = (5 * d + 13 * b + seed) % 64;
+                    input[(b * 64 + row) * k + d] = -((b * k + d + seed) as f32);
+                }
+            }
+            exec.run(&input, &mut out)?;
+            for (i, &got) in out[0].as_slice().iter().enumerate() {
+                let col = i % n;
+                let peak = -((i / n * k + col % k + seed) as f32);
+                assert_eq!(got, peak * (1 + col / k) as f32, "k={k}, i={i}");
+            }
+        }
+    }
+    Ok(())
+}

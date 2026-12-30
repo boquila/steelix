@@ -532,6 +532,105 @@ mod tests {
         Ok(())
     }
 
+    fn biased_split(batch: usize, heads: usize, tokens: usize) -> Plan {
+        use crate::backend::{Binary, Slot, Step};
+        let mut p = attention::split_plan(batch, heads, tokens);
+        let width = 3 * heads * 64;
+        let len = batch * tokens * width;
+        let bias = p.slots.len();
+        p.slots.push(Slot {
+            size: width,
+            initial: Some((0..width).map(|i| (i % 71) as f32 * 0.007 - 0.2).collect()),
+        });
+        let dst = p.slots.len();
+        p.slots.push(Slot {
+            size: len,
+            initial: None,
+        });
+        for step in &mut p.steps[..3] {
+            step.src[0] = dst;
+        }
+        p.steps.insert(
+            0,
+            Step {
+                op: Op::Binary {
+                    kind: Binary::Add,
+                    shape: vec![batch * tokens, width],
+                    a: vec![0, 1],
+                    b: vec![width, 1],
+                },
+                src: vec![bias, p.input],
+                dst,
+                len,
+            },
+        );
+        p
+    }
+
+    #[test]
+    fn attention_inputs_require_private_bias_first_and_disjoint_writes() -> Result<()> {
+        use crate::cuda::fuse as kernels;
+        let mut p = biased_split(2, 3, 137);
+        let layouts = fuse(&mut p);
+        let (_, counts) = kernels::consumers(&p);
+        let lower = || -> Result<_> {
+            let (mut ops, _) = schedule::lower(&p, &[])?;
+            apply(&p, &mut ops, layouts.clone());
+            Ok(ops)
+        };
+        let ops = kernels::fuse(&counts, lower()?);
+        let [prep, att] = ops.as_slice() else {
+            panic!("expected two launches")
+        };
+        assert_eq!(prep.entry, "attention_inputs");
+        assert_eq!(prep.params, [137, 6, 3]);
+        assert_eq!((prep.blocks, prep.threads), (30, 256));
+        assert_eq!(&prep.buffers[..2], &[p.input, p.steps[0].src[0]]);
+        assert_eq!(&prep.buffers[2..4], &p.steps[1].src[1..]);
+        assert_eq!(&prep.buffers[4..], &att.buffers[..3]);
+        assert_eq!(att.params[2], 6);
+        assert_eq!(att.buffers[3], p.outputs[0]);
+        assert_eq!(kernels::fuse(&[2, 1, 1], lower()?).len(), 3);
+        let mut reversed = lower()?;
+        reversed[0].buffers.swap(0, 1);
+        reversed[0].params.swap(2, 3);
+        assert_eq!(kernels::fuse(&counts, reversed).len(), 3);
+        let mut broadcast = lower()?;
+        broadcast[0].params[2] *= 2;
+        assert_eq!(kernels::fuse(&counts, broadcast).len(), 3);
+        for (dst, alias) in [(3, p.input), (4, prep.buffers[1]), (5, prep.buffers[4])] {
+            let mut bad = lower()?;
+            bad[1].buffers[dst] = alias;
+            assert_eq!(kernels::fuse(&counts, bad).len(), 3);
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires an NVIDIA CUDA device"]
+    fn attention_inputs_match_explicit_bias_and_two_scales() -> Result<()> {
+        for (batch, heads, tokens) in [(1, 5, 128), (2, 3, 137), (3, 2, 320)] {
+            let p = biased_split(batch, heads, tokens);
+            let n = batch * heads * tokens * 64;
+            let blank = || Tensor::from_array(([tokens, batch, heads, 64], vec![f32::NAN; n]));
+            let (mut expected, mut actual) = ([blank()?], [blank()?]);
+            let mut explicit = Cuda.compile(&p)?;
+            let mut fused = Cuda.compile_imported(ImportedPlan(p))?;
+            for seed in [17, 47] {
+                let x: Vec<_> = (0..3 * n)
+                    .map(|i| ((i * seed + i / 7) % 103) as f32 * 0.003 - 0.17)
+                    .collect();
+                explicit.run(&x, &mut expected)?;
+                fused.run(&x, &mut actual)?;
+                for (&a, &b) in expected[0].as_slice().iter().zip(actual[0].as_slice()) {
+                    assert!(a.is_finite());
+                    assert_eq!(a.to_bits(), b.to_bits());
+                }
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn split_heads_preserve_scales_and_token_order() -> Result<()> {
         for (batch, heads, t) in [(1, 2, 128), (2, 3, 137), (3, 2, 320)] {

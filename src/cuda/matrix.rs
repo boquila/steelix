@@ -415,6 +415,22 @@ pub(super) fn split(
                 result.push(group);
                 let _ = iter.nth(consumed - 1);
             } else {
+                // Each wide block reuses the split input across twice as many
+                // columns. Leave small grids and the repeated-row scan alone.
+                if op.params[3] == 0
+                    && op.params[2].is_multiple_of(64)
+                    && op.blocks / 2 >= 9 * processors
+                {
+                    if op.entry == "matmul_panels" {
+                        op.buffers.insert(2, op.buffers[0]);
+                        op.params[3] = NO_BIAS;
+                    } else {
+                        op.buffers.remove(2);
+                        op.params.remove(3);
+                    }
+                    op.entry = "matmul_panels_wide";
+                    op.blocks /= 2;
+                }
                 result.push(op);
             }
             continue;

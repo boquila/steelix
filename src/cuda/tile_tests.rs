@@ -55,6 +55,81 @@ mod convolution {
         }
     }
 
+    fn activated_image(k: usize, n: usize, stride: usize) -> Plan {
+        let mut p = plan(k, n, stride, 1);
+        let Op::Conv(c) = &mut p.steps[0].op else {
+            unreachable!()
+        };
+        c.activation = Activation::Identity;
+        let len = p.steps[0].len;
+        p.slots.push(Slot {
+            size: len,
+            initial: None,
+        });
+        p.steps.push(Step {
+            op: Op::Unary(Activation::Relu),
+            src: vec![3],
+            dst: 4,
+            len,
+        });
+        p.outputs[0] = 4;
+        p
+    }
+
+    #[test]
+    fn image_activation_requires_a_private_complete_result() -> Result<()> {
+        use crate::cuda::fuse;
+        let p = activated_image(32, 32, 2);
+        let lower = || schedule::lower(&p, &[]).map(|v| v.0);
+        let ops = fuse::fuse(&[1, 1], lower()?);
+        assert_eq!(ops.len(), 1);
+        assert_eq!(ops[0].params[14], 4);
+        assert_eq!(ops[0].buffers, [0, 1, 2, 4]);
+        assert_eq!(fuse::fuse(&[2, 1], lower()?).len(), 2);
+        let mut v = lower()?;
+        v[0].params[14] = 1;
+        assert_eq!(fuse::fuse(&[1, 1], v).len(), 2);
+        let mut v = lower()?;
+        v[1].params[0] -= 1;
+        assert_eq!(fuse::fuse(&[1, 1], v).len(), 2);
+        let mut v = lower()?;
+        v[1].buffers[1] = 0;
+        assert_eq!(fuse::fuse(&[1, 1], v).len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires an NVIDIA CUDA device"]
+    fn image_activation_matches_separate_readback_on_partial_tiles() -> Result<()> {
+        use crate::backend::ImportedPlan;
+        for (k, n, stride) in [(7, 13, 1), (32, 32, 2), (64, 64, 1), (48, 96, 1)] {
+            let p = activated_image(k, n, stride);
+            let shape = p.output_shapes[0].clone();
+            let out = || Tensor::from_array((shape.clone(), vec![f32::NAN; p.slots[4].size]));
+            let mut reference = p.clone();
+            // Keep the same filter selection. Exposing the pre-activation
+            // requires a separate ReLU launch.
+            reference.outputs.push(3);
+            reference.output_shapes.push(shape.clone());
+            let mut expected = [out()?, out()?];
+            let mut actual = [out()?];
+            let mut a = Cuda.compile_imported(ImportedPlan(reference))?;
+            let mut b = Cuda.compile_imported(ImportedPlan(p))?;
+            for shift in [0, 39] {
+                let x: Vec<_> = (0..2 * 13 * 17 * k)
+                    .map(|i| ((i * 3 + shift) % 79) as f32 / 49. - 0.9)
+                    .collect();
+                a.run(&x, &mut expected)?;
+                b.run(&x, &mut actual)?;
+                for (&u, &v) in expected[0].as_slice().iter().zip(actual[0].as_slice()) {
+                    assert!(u.is_finite());
+                    assert_eq!(u.to_bits(), v.to_bits());
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn line(
         k: usize,
         n: usize,
@@ -344,6 +419,123 @@ mod convolution {
             activation: Activation::Silu,
         });
         p
+    }
+
+    fn rgb7(h: usize, w: usize, n: usize, planar: bool) -> Plan {
+        let mut p = large_filter(7, h, w, n);
+        let Op::Conv(c) = &mut p.steps[0].op else {
+            unreachable!()
+        };
+        c.groups = 1;
+        c.activation = Activation::Identity;
+        c.input[3] = 3;
+        p.input_shape = c.input.to_vec();
+        let size = 2 * h * w * 3;
+        p.slots[0].size = size;
+        let mut weights = vec![0.; 147 * n];
+        for (tap, row) in weights.chunks_exact_mut(n).enumerate() {
+            for (j, v) in row.iter_mut().enumerate() {
+                *v = if j < 4 {
+                    -0.
+                } else {
+                    ((tap * 37 + j * 7) % 97) as f32 / 83. - 0.6
+                };
+            }
+        }
+        // Bias-first cancellation, signed zero, and both clipped borders.
+        weights[72 * n] = 33_554_432.;
+        weights[73 * n] = -33_554_432.;
+        weights[63 * n + 2] = f32::NAN;
+        weights[81 * n + 3] = f32::INFINITY;
+        p.slots[1] = Slot {
+            size: weights.len(),
+            initial: Some(weights),
+        };
+        p.slots[2].initial.as_mut().unwrap()[..2].copy_from_slice(&[1., -0.]);
+        if planar {
+            p.slots.push(Slot {
+                size,
+                initial: None,
+            });
+            p.steps[0].src[0] = 4;
+            p.steps.insert(
+                0,
+                Step {
+                    op: Op::Permute {
+                        shape: p.input_shape.clone(),
+                        strides: vec![3 * h * w, w, 1, h * w],
+                    },
+                    src: vec![0],
+                    dst: 4,
+                    len: size,
+                },
+            );
+            p.input_shape = vec![2, 3, h, w];
+        }
+        p
+    }
+
+    #[test]
+    fn rgb7_requires_full_quartets_and_consumes_planar_input() -> Result<()> {
+        for (w, n, entry) in [(20, 12, "conv_rgb7"), (19, 12, "conv"), (20, 13, "conv")] {
+            let mut p = rgb7(11, w, n, true);
+            let mut ops = schedule::lower(&p, &[])?.0;
+            crate::cuda::fuse::planar_rgb(&mut p, &mut ops);
+            abi::verify(&[KERNELS], &ops)?;
+            assert_eq!(ops.last().unwrap().entry, entry);
+            if entry == "conv_rgb7" {
+                assert_eq!((ops.len(), p.input, ops[0].params[3]), (1, 4, 1));
+                assert_eq!((ops[0].blocks, ops[0].threads), (3, 128));
+            } else {
+                assert_eq!(ops.len(), 2);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires an NVIDIA CUDA device"]
+    fn rgb7_matches_scalar_conv_at_all_borders_in_both_layouts() -> Result<()> {
+        use crate::backend::ImportedPlan;
+        for (h, w, n) in [(1, 4, 4), (7, 8, 8), (11, 20, 12)] {
+            for planar in [false, true] {
+                let run = |channels| -> Result<_> {
+                    let p = rgb7(h, w, channels, planar);
+                    let shape = p.output_shapes[0].clone();
+                    let mut out = [Tensor::from_array((shape, vec![0.; 2 * h * w * channels]))?];
+                    let x: Vec<_> = (0..2 * h * w * 3)
+                        .map(|i| {
+                            let c = if planar { i / (h * w) % 3 } else { i % 3 };
+                            if c < 2 {
+                                1.
+                            } else {
+                                (i % 103 + 1) as f32 / 71.
+                            }
+                        })
+                        .collect();
+                    Cuda.compile_imported(ImportedPlan(p))?.run(&x, &mut out)?;
+                    let [result] = out;
+                    Ok(result)
+                };
+                let actual = run(n)?;
+                let control = run(n + 1)?; // An extra channel forces scalar conv.
+                for (i, (a, b)) in actual
+                    .as_slice()
+                    .chunks_exact(n)
+                    .zip(control.as_slice().chunks_exact(n + 1))
+                    .enumerate()
+                {
+                    assert_eq!(a[0], 0.);
+                    assert_eq!(a[1].to_bits(), (-0.0f32).to_bits());
+                    assert_eq!(a[2].is_nan(), i % w >= 3);
+                    assert_eq!(a[3].is_infinite(), i % w + 3 < w);
+                    for (&x, &y) in a.iter().zip(b) {
+                        assert!(x.is_nan() && y.is_nan() || x.to_bits() == y.to_bits());
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     #[test]

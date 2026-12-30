@@ -103,6 +103,7 @@ impl SessionBuilder {
         weights: Option<import::Weights<'_>>,
     ) -> Result<Session> {
         let workspace = self.backend.image_workspace();
+        let limit = self.backend.image_input_limit();
         if let Some(ready) = self.backend.prepare() {
             self.backend = ready;
         }
@@ -147,11 +148,16 @@ impl SessionBuilder {
                 execution_batch: 1,
             });
         }
+        let tile = self
+            .batch
+            .filter(|&b| b > 2 && limit != 0)
+            .and_then(|b| batch::input_tile(&model, b, limit));
         let mut first = Some(model);
         let (mut session, metadata) = self.specialize(
             || first.take().map_or_else(&mut read, Ok),
             weights,
             workspace,
+            tile,
             |graph, repeats| {
                 let single = self.build(graph)?;
                 if repeats == 1 {
@@ -208,6 +214,7 @@ impl SessionBuilder {
         mut read: impl FnMut() -> Result<Model>,
         weights: Option<import::Weights<'_>>,
         workspace: u64,
+        tile: Option<usize>,
         build: impl Fn(import::Loaded, usize) -> Result<T>,
         switch: impl FnOnce(Branches<T>) -> Result<T>,
     ) -> Result<(T, ModelMetadata)> {
@@ -233,6 +240,19 @@ impl SessionBuilder {
         };
         let batch = self.batch.unwrap_or(1);
         let mut choice = import::PathChoice::default();
+        // A graph specialized at the smaller batch can read that batch
+        // through a shape program or reduce across samples. Instead,
+        // repeat the original single-sample operations for every image.
+        if let Some(tile) = tile
+            && let Ok(mut graph) = load(Some(1), &mut choice)
+            && batch::independent(&mut graph.plan, tile).is_ok()
+        {
+            graph.inputs = expand(&graph.inputs, tile)?;
+            graph.outputs = expand(&graph.outputs, tile)?;
+            if let Ok(session) = build(graph, batch / tile) {
+                return Ok((session, metadata));
+            }
+        }
         let first = load(self.batch, &mut choice).and_then(|g| {
             if let Some(tile) = batch::image_tile(&g, workspace) {
                 drop(g);
