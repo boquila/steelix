@@ -1,4 +1,4 @@
-//! RGB filters with overlapping horizontal windows. Each lane computes four
+//! Image filters with overlapping horizontal windows. Each lane computes four
 //! horizontal pixels by four channels.
 use crate::{activate, index};
 use cuda_device::{float::fma_rn_f32, kernel, vector::F32x4};
@@ -332,5 +332,96 @@ pub unsafe fn conv_rgb7(
         }
         let dst = (tile * 4 + i as u32) * outputs + channel;
         unsafe { *out.cast::<F32x4>().add(dst as usize) = F32x4(acc[i]) };
+    }
+}
+
+/// Four adjacent output pixels by four channels for a single-channel image.
+///
+/// # Safety
+/// Launch ceil((pixels/ow)*ceil(ow/4)*(oc/4)/128) blocks of 128 threads.
+/// Input [batch,h,w], output [batch,oh,ow,oc] with oh=ceil(h/2), ow=ceil(w/2)
+/// and pixels=batch*oh*ow. Filters [7,7,1,oc], stride two, padding three.
+/// Dimensions are positive with oc divisible by four. Arrays are 16-byte
+/// aligned and at most 2^28 floats. Output must be disjoint from all inputs.
+#[kernel]
+pub unsafe fn conv_gray7(
+    x: *const f32,
+    weights: *const f32,
+    bias: *const f32,
+    out: *mut f32,
+    pixels: u32,
+    h: u32,
+    w: u32,
+    ic: u32,
+    oh: u32,
+    ow: u32,
+    oc: u32,
+    kh: u32,
+    kw: u32,
+    sy: u32,
+    sx: u32,
+    py: u32,
+    px: u32,
+    groups: u32,
+    kind: u32,
+) {
+    let _ = (ic, kh, kw, sy, sx, py, px, groups);
+    let outputs = oc / 4;
+    let tid = index();
+    let channel = tid % outputs;
+    let tile = tid / outputs;
+    let strips = ow.div_ceil(4);
+    if tile >= pixels / ow * strips {
+        return;
+    }
+    let row = tile / strips;
+    let first = tile % strips * 4;
+    let left = first * 2;
+    let top = row % oh * 2;
+    let batch = row / oh * h * w;
+    let weights = weights.cast::<F32x4>();
+    let mut acc = [unsafe { (*bias.cast::<F32x4>().add(channel as usize)).0 }; 4];
+    #[nounroll]
+    for r in 0..7u32 {
+        let y = (top + r).wrapping_sub(3);
+        if y >= h {
+            continue;
+        }
+        let mut window = [0.; 13];
+        #[unroll]
+        for i in 0..13 {
+            let col = (left + i as u32).wrapping_sub(3);
+            if col < w {
+                window[i] = unsafe { *x.add((batch + y * w + col) as usize) };
+            }
+        }
+        #[unroll]
+        for tap in 0..7 {
+            let address = (r * 7 + tap as u32) * outputs + channel;
+            let f = unsafe { *weights.add(address as usize) };
+            #[unroll]
+            for i in 0..4 {
+                let at = i * 2 + tap;
+                // Skip padded taps even when the weight is infinite.
+                if (left + at as u32).wrapping_sub(3) < w {
+                    #[unroll]
+                    for j in 0..4 {
+                        acc[i][j] = fma_rn_f32(window[at], f.0[j], acc[i][j]);
+                    }
+                }
+            }
+        }
+    }
+    #[unroll]
+    for i in 0..4 {
+        let col = first + i as u32;
+        if col < ow {
+            #[unroll]
+            for j in 0..4 {
+                acc[i][j] = activate(acc[i][j], kind);
+            }
+            let dst = (row * ow + col) * outputs + channel;
+            unsafe { *out.cast::<F32x4>().add(dst as usize) = F32x4(acc[i]) };
+        }
     }
 }

@@ -548,6 +548,7 @@ fn activated(a: &Launch, b: &Launch) -> Option<Launch> {
             | "conv_rgb"
             | "conv_rgb6"
             | "conv_rgb7"
+            | "conv_gray7"
             | "conv_tiled"
             | "conv_pipeline"
             | "conv_pipeline8"
@@ -590,6 +591,66 @@ fn activated(a: &Launch, b: &Launch) -> Option<Launch> {
     })
 }
 
+// Match the expanded cubic tanh gate without requiring fixed coefficients.
+// Each scalar may be computed on device. Keep every input live until the gate.
+fn cubic_tanh(first: &Launch, rest: &[Launch], counts: &[usize]) -> Option<Launch> {
+    let [square, cube, sum, scale, tanh, offset, gain, out, ..] = rest else {
+        return None;
+    };
+    let &[len, MUL, 1, n] = first.params.as_slice() else {
+        return None;
+    };
+    if len != n || len <= 1 || !counts.starts_with(&[1; 8]) {
+        return None;
+    }
+    // The left operand is either x or a broadcast scalar.
+    let binary = |op: &Launch, kind, input: Option<usize>, prev| {
+        let &[left, right, dst] = op.buffers.as_slice() else {
+            return None;
+        };
+        let period = if input.is_some() { len } else { 1 };
+        (op.entry == "binary_rows"
+            && op.layout.is_none()
+            && op.params == [len, kind, period, len]
+            && input.is_none_or(|x| left == x)
+            && right == prev)
+            .then_some((left, dst))
+    };
+    let x = *first.buffers.get(1)?;
+    let (a, t1) = binary(first, MUL, None, x)?;
+    let (_, t2) = binary(square, MUL, Some(x), t1)?;
+    let (_, t3) = binary(cube, MUL, Some(x), t2)?;
+    let (_, t4) = binary(sum, ADD, Some(x), t3)?;
+    let (b, t5) = binary(scale, MUL, None, t4)?;
+    let &[arg, t6] = tanh.buffers.as_slice() else {
+        return None;
+    };
+    if tanh.entry != "map_values"
+        || tanh.layout.is_some()
+        || tanh.params != [len, 8, 0, 0, 0, 0]
+        || arg != t5
+    {
+        return None;
+    }
+    let (c, t7) = binary(offset, ADD, None, t6)?;
+    let (d, t8) = binary(gain, MUL, None, t7)?;
+    let (_, dst) = binary(out, MUL, Some(x), t8)?;
+    let writes = [t1, t2, t3, t4, t5, t6, t7, t8, dst];
+    for (i, id) in writes.iter().enumerate() {
+        if [x, a, b, c, d].contains(id) || writes[..i].contains(id) {
+            return None;
+        }
+    }
+    Some(Launch {
+        entry: "cubic_tanh",
+        threads: 256,
+        blocks: len.div_ceil(256),
+        buffers: vec![x, a, b, c, d, dst],
+        params: vec![len],
+        layout: None,
+    })
+}
+
 fn chain(a: &Launch, rest: &[Launch], counts: &[usize]) -> Option<(Launch, usize)> {
     let b = rest.first()?;
     if a.entry == "rotary_heads" && b.entry == "rotary_heads" {
@@ -600,6 +661,11 @@ fn chain(a: &Launch, rest: &[Launch], counts: &[usize]) -> Option<(Launch, usize
     }
     if counts[0] != 1 {
         return None;
+    }
+    if a.entry == "binary_rows"
+        && let Some(gate) = cubic_tanh(a, rest, counts)
+    {
+        return Some((gate, 8));
     }
     // The layout pass has already checked the split and both scales.
     // The row bias repeats per sample, even for token-major input.

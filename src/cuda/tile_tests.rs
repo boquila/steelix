@@ -314,6 +314,54 @@ mod convolution {
         p
     }
 
+    fn transpose_line(p: &mut Plan, valid: bool) {
+        let Op::Conv(c) = &mut p.steps[0].op else {
+            unreachable!()
+        };
+        if valid {
+            // Fold independent rows into the batch and keep only full windows.
+            let [b, rows, w, k] = c.input;
+            c.input = [b * rows, 1, w, k];
+            c.pad = [0; 2];
+            c.output = [b * rows, 1, w + 1 - c.kernel[1], c.output[3]];
+            p.slots[3].size = c.output.iter().product();
+        }
+        c.input.swap(1, 2);
+        c.output.swap(1, 2);
+        c.kernel.swap(0, 1);
+        c.pad.swap(0, 1);
+        c.stride.swap(0, 1);
+        p.input_shape = c.input.to_vec();
+        p.output_shapes[0] = c.output.to_vec();
+        p.steps[0].len = p.slots[3].size;
+    }
+
+    #[test]
+    fn column_dispatch_requires_one_contiguous_signal_per_image() -> Result<()> {
+        for (taps, stride, expected) in [
+            (3, 1, "conv_line"),
+            (3, 2, "conv_line"),
+            (3, 3, "conv_tiled"),
+            (5, 1, "conv_tiled"), // Three columns per image.
+        ] {
+            let mut p = line(32, 68, taps, stride, None);
+            let rows = schedule::lower(&p, &[])?.0;
+            transpose_line(&mut p, false);
+            let columns = schedule::lower(&p, &[])?.0;
+            assert_eq!(columns[0].entry, expected);
+            if expected == "conv_line" {
+                assert_eq!(columns[0].params, rows[0].params);
+                assert_eq!(columns[0].blocks, rows[0].blocks);
+            }
+        }
+        let mut p = line(32, 36, 5, 1, None);
+        transpose_line(&mut p, true);
+        let ops = schedule::lower(&p, &[])?.0;
+        assert_eq!(ops[0].entry, "conv_line");
+        assert_eq!(ops[0].params, [402, 71, 32, 67, 36, 5, 1, 0, 0]);
+        Ok(())
+    }
+
     #[test]
     fn line_dispatch_checks_alignment_and_bounds() -> Result<()> {
         for (k, n, stride, expected) in [
@@ -371,8 +419,11 @@ mod convolution {
             (48, 36, 3, 2, Some(Map::TanhGelu)),
             (16, 32, 5, 1, Some(Map::Gelu)),
         ] {
-            let run = |channels| -> Result<_> {
+            let run = |channels, column| -> Result<_> {
                 let mut p = line(k, channels, width, stride, post);
+                if column {
+                    transpose_line(&mut p, width == 5);
+                }
                 let input: Vec<_> = (0..p.slots[0].size)
                     .map(|i| {
                         if i % k < 2 {
@@ -401,8 +452,24 @@ mod convolution {
                 let [output] = out;
                 Ok(output)
             };
-            let actual = run(n)?;
-            let reference = run(n + 1)?; // Force conv_tiled on the same input and filter columns.
+            let actual = run(n, false)?;
+            if width == 3 {
+                let column = run(n, true)?;
+                for (x, y) in actual.as_slice().iter().zip(column.as_slice()) {
+                    assert_eq!(x.to_bits(), y.to_bits());
+                }
+            } else if width == 5 && stride == 1 && post.is_none() {
+                let column = run(n, true)?;
+                let center = actual
+                    .as_slice()
+                    .chunks_exact(71 * n)
+                    .flat_map(|row| &row[2 * n..69 * n]);
+                assert_eq!(column.as_slice().len(), 6 * 67 * n);
+                for (x, y) in center.zip(column.as_slice()) {
+                    assert_eq!(x.to_bits(), y.to_bits());
+                }
+            }
+            let reference = run(n + 1, false)?; // Extra channel forces conv_tiled.
             let rows = actual.as_slice().chunks_exact(n);
             for (i, (a, b)) in rows
                 .zip(reference.as_slice().chunks_exact(n + 1))
@@ -623,6 +690,113 @@ mod convolution {
                 .zip(control.as_slice().as_chunks::<9>().0)
             {
                 assert!(a[2].is_finite());
+                for (&x, &y) in a.iter().zip(b) {
+                    assert!(x.is_nan() && y.is_nan() || x.to_bits() == y.to_bits());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn gray7(h: usize, w: usize, n: usize) -> Plan {
+        let mut p = plan(1, n, 2, 3);
+        let Op::Conv(c) = &mut p.steps[0].op else {
+            unreachable!()
+        };
+        c.input = [2, h, w, 1];
+        c.output = [2, h.div_ceil(2), w.div_ceil(2), n];
+        c.kernel = [7, 7];
+        c.activation = Activation::Identity;
+        p.input_shape = c.input.to_vec();
+        p.output_shapes[0] = c.output.to_vec();
+        p.slots[0].size = c.input.iter().product();
+        p.slots[3].size = c.output.iter().product();
+        p.steps[0].len = p.slots[3].size;
+        let mut weights = vec![-0.; 49 * n];
+        for (tap, row) in weights.chunks_exact_mut(n).enumerate() {
+            for (j, v) in row[4..].iter_mut().enumerate() {
+                *v = ((tap * 37 + j * 7) % 97) as f32 / 83. - 0.6;
+            }
+        }
+        // The middle and next tap cancel on the first input row.
+        weights[24 * n] = 33_554_432.;
+        weights[25 * n] = -33_554_432.;
+        weights[21 * n + 2] = f32::NAN;
+        weights[27 * n + 3] = f32::INFINITY;
+        p.slots[1] = Slot {
+            size: weights.len(),
+            initial: Some(weights),
+        };
+        p.slots[2].initial.as_mut().unwrap()[..2].copy_from_slice(&[1., -0.]);
+        p
+    }
+
+    #[test]
+    fn gray7_dispatch_covers_partial_strips_and_checks_channels() -> Result<()> {
+        for (h, w, n, blocks) in [
+            (1, 253, 4, 0),  // 1016 outputs, keep the scalar kernel.
+            (1, 255, 4, 1),  // Exactly 1024 outputs.
+            (19, 34, 20, 4), // 2 images, 10 rows, 5 strips, 5 channel vectors.
+            (19, 34, 21, 0),
+        ] {
+            let p = gray7(h, w, n);
+            let ops = schedule::lower(&p, &[])?.0;
+            abi::verify(&[KERNELS], &ops)?;
+            if blocks == 0 {
+                assert_eq!(ops[0].entry, "conv");
+            } else {
+                assert_eq!(ops[0].entry, "conv_gray7");
+                assert_eq!((ops[0].blocks, ops[0].threads), (blocks, 128));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires an NVIDIA CUDA device"]
+    fn gray7_matches_scalar_conv_at_all_borders_and_strip_tails() -> Result<()> {
+        use crate::backend::ImportedPlan;
+        for (h, w, n) in [
+            (1, 31, 32),
+            (31, 1, 32),
+            (17, 11, 12),
+            (13, 14, 20),
+            (19, 34, 28),
+        ] {
+            let run = |channels| -> Result<_> {
+                let p = gray7(h, w, channels);
+                let expected = if channels == n { "conv_gray7" } else { "conv" };
+                assert_eq!(schedule::lower(&p, &[])?.0[0].entry, expected);
+                let shape = p.output_shapes[0].clone();
+                let mut out = [Tensor::from_array((shape, vec![0.; p.steps[0].len]))?];
+                let x: Vec<_> = (0..2 * h * w)
+                    .map(|i| {
+                        if i < w {
+                            1.
+                        } else {
+                            (i % 103 + 1) as f32 / 71.
+                        }
+                    })
+                    .collect();
+                Cuda.compile_imported(ImportedPlan(p))?.run(&x, &mut out)?;
+                let [result] = out;
+                Ok(result)
+            };
+            let actual = run(n)?;
+            let control = run(n + 1)?;
+            if w > 1 {
+                assert_eq!(actual.as_slice()[0], 0.);
+            }
+            for (i, (a, b)) in actual
+                .as_slice()
+                .chunks_exact(n)
+                .zip(control.as_slice().chunks_exact(n + 1))
+                .enumerate()
+            {
+                let center = i % w.div_ceil(2) * 2;
+                assert_eq!(a[1].to_bits(), (-0.0f32).to_bits());
+                assert_eq!(a[2].is_nan(), center >= 3);
+                assert_eq!(a[3].is_infinite(), center + 3 < w);
                 for (&x, &y) in a.iter().zip(b) {
                     assert!(x.is_nan() && y.is_nan() || x.to_bits() == y.to_bits());
                 }

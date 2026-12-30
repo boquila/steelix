@@ -112,7 +112,7 @@ fn projection_rows(p: &Plan) -> Vec<usize> {
 
 #[test]
 fn short_grids_keep_full_projections() {
-    for (tokens, expected) in [(255, 255), (256, 3)] {
+    for (tokens, expected) in [(127, 127), (128, 3), (199, 3), (256, 3)] {
         let mut p = graph(1, tokens);
         layout::fuse(&mut p);
         assert_eq!(projection_rows(&p), [expected; 2], "{tokens} tokens");

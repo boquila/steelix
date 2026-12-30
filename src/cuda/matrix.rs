@@ -35,7 +35,7 @@ pub(super) fn tiled_projections(plan: &Plan) -> bool {
             continue;
         };
         // On short sequences the extra selections cost more than the saved rows.
-        if m < 256 || k < 32 || !k.is_multiple_of(16) || n < 16 || !n.is_multiple_of(4) {
+        if m < 128 || k < 32 || !k.is_multiple_of(16) || n < 16 || !n.is_multiple_of(4) {
             return false;
         }
         if k.is_multiple_of(128)
@@ -314,9 +314,11 @@ fn shared_residual(before: &[Launch], tail: &[Launch], scratch: usize) -> Option
 // from its producer through every query tile. No extra storage or copy.
 pub(super) fn pair_keys(ops: &mut [Launch], outputs: &[usize]) {
     for i in 1..ops.len() {
-        if ops[i].entry != "attention64_wide" {
-            continue;
-        }
+        let rows = match ops[i].entry {
+            "attention64" => 8,
+            "attention64_wide" => 16,
+            _ => continue,
+        };
         let (before, tail) = ops.split_at_mut(i - 1);
         let [prep, att, after @ ..] = tail else {
             unreachable!()
@@ -327,12 +329,13 @@ pub(super) fn pair_keys(ops: &mut [Launch], outputs: &[usize]) {
         let &[q, key, v, dst] = att.buffers.as_slice() else {
             continue;
         };
-        let groups = att.blocks / tokens.div_ceil(16);
+        let groups = att.blocks / tokens.div_ceil(rows);
+        let blocks = groups * tokens.div_ceil(16);
         if queries != tokens
             || heads == 0
             || groups == 0
             || !groups.is_multiple_of(heads)
-            || groups * tokens.div_ceil(16) != att.blocks
+            || groups * tokens.div_ceil(rows) != att.blocks
             || [q, v, dst].contains(&key)
             || outputs.contains(&key)
         {
@@ -343,7 +346,7 @@ pub(super) fn pair_keys(ops: &mut [Launch], outputs: &[usize]) {
         let entry = match prep.entry {
             "rotary_pair"
                 if prep.params[1] == tokens
-                    && prep.blocks == att.blocks
+                    && prep.blocks == blocks
                     && prep.buffers[4..] == [q, key] =>
             {
                 "rotary_pair_packed"
@@ -367,8 +370,7 @@ pub(super) fn pair_keys(ops: &mut [Launch], outputs: &[usize]) {
         }
         prep.entry = entry;
         att.entry = "attention64_packed";
-        // Each pair of warps computes two sets of eight rows for 64 keys.
-        att.threads = tokens.max(256).next_multiple_of(64);
+        att.blocks = blocks;
     }
 }
 
@@ -505,11 +507,16 @@ fn wide_post(op: &mut Launch, processors: u32) {
     // Each 96-row block computes 50% more outputs. Require enough
     // whole waves to cover the same outputs without extra work.
     let (m, k, n) = (op.params[0], op.params[1], op.params[2]);
-    if k >= 1024 && n >= 1024 && n.is_multiple_of(64) {
+    if n >= 384 && n.is_multiple_of(64) {
         let taller = op.blocks / m.div_ceil(64) * m.div_ceil(96);
-        if taller >= processors
-            && 3 * taller.div_ceil(processors) <= 2 * op.blocks.div_ceil(processors)
-        {
+        // Smaller widths need six full waves of nonexpanding products.
+        // Leave GELU projections available to the wide tile below.
+        let occupied = if n >= 1024 {
+            k >= 1024 && taller >= processors
+        } else {
+            k >= n && taller / 6 >= processors && !matches!(op.params[3], GELU | ERF_GELU)
+        };
+        if occupied && 3 * taller.div_ceil(processors) <= 2 * op.blocks.div_ceil(processors) {
             op.entry = "matmul_stripe_post";
             op.blocks = taller;
             return;

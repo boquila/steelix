@@ -719,16 +719,19 @@ fn launch(
             {
                 return Ok(product);
             }
-            // No vertical movement. Each input row is an independent
-            // signal, including when a tile crosses a batch boundary.
+            // Rows are independent signals. A single column has the same
+            // contiguous layout when the filter spans only that column.
+            let line = if kh == 1 && kw > 1 && sy == 1 && py == 0 && h == oh {
+                Some([w, ow, kw, sx, px])
+            } else if w == 1 && ow == 1 && kw == 1 && sx == 1 && px == 0 && kh > sy {
+                Some([h, oh, kh, sy, py])
+            } else {
+                None
+            };
             if c.groups == 1
-                && kh == 1
-                && kw > 1
-                && sy == 1
-                && py == 0
-                && h == oh
-                && sx <= 2
-                && px <= kw
+                && let Some([span, width, taps, stride, pad]) = line
+                && stride <= 2
+                && pad <= taps
                 && ic.is_multiple_of(16)
                 && oc.is_multiple_of(4)
                 && oc >= 32
@@ -738,7 +741,17 @@ fn launch(
                     "conv_line",
                     pixels.div_ceil(64) * oc.div_ceil(64),
                     128,
-                    vec![pixels, w, ic, ow, oc, kw, sx, px, activation(c.activation)],
+                    vec![
+                        pixels,
+                        span,
+                        ic,
+                        width,
+                        oc,
+                        taps,
+                        stride,
+                        pad,
+                        activation(c.activation),
+                    ],
                 ));
             }
             let args = vec![
@@ -785,6 +798,17 @@ fn launch(
                     128,
                     args,
                 )
+            } else if c.groups == 1
+                && len >= 1024
+                && ic == 1
+                && oc.is_multiple_of(4)
+                && [kh, kw] == [7, 7]
+                && c.stride == [2, 2]
+                && c.pad == [3, 3]
+                && (oh, ow) == (h.div_ceil(2), w.div_ceil(2))
+            {
+                let tiles = rows * ow.div_ceil(4) * (oc / 4);
+                make("conv_gray7", tiles.div_ceil(128), 128, args)
             } else if let Some(entry) = rgb
                 && c.groups == 1
                 && ic == 3

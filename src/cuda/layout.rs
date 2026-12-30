@@ -865,12 +865,14 @@ mod tests {
     }
 
     #[test]
-    fn packed_keys_require_matching_private_wide_attention() -> Result<()> {
+    fn packed_keys_require_matching_private_attention() -> Result<()> {
         use crate::cuda::{KERNELS, abi, fuse as kernels, matrix};
         for (p, entry, threads) in [
             (rotary_attention(159, true), "rotary_pair_packed", 256),
-            (rotary_attention(288, false), "rotary_pair_packed", 320),
-            (biased_split(3, 5, 257), "attention_inputs_packed", 320),
+            (rotary_attention(256, false), "rotary_pair_packed", 256),
+            (biased_split(3, 5, 257), "attention_inputs_packed", 288),
+            (rotary_attention(288, false), "rotary_pair_packed", 288),
+            (biased_split(2, 3, 289), "attention_inputs_packed", 320),
             (biased_split(2, 3, 320), "attention_inputs_packed", 320),
         ] {
             let lower = |processors| -> Result<_> {
@@ -889,12 +891,18 @@ mod tests {
             assert_eq!(ops[i - 1].entry, entry);
             assert_eq!(ops[i].entry, "attention64_packed");
             assert_eq!((ops[i].blocks, ops[i].threads), (blocks, threads));
+            let mut narrow = lower(2048)?;
+            assert_eq!(narrow[i].entry, "attention64");
+            matrix::pair_keys(&mut narrow, &p.outputs);
+            assert_eq!(narrow[i - 1].entry, entry);
+            assert_eq!(narrow[i].entry, "attention64_packed");
+            assert_eq!((narrow[i].blocks, narrow[i].threads), (blocks, threads));
             for case in 0..8 {
-                let mut ops = lower(if case == 0 { 2048 } else { 1 })?;
+                let mut ops = lower(1)?;
                 let mut outputs = p.outputs.clone();
                 let key = ops[i].buffers[1];
                 match case {
-                    0 => (),
+                    0 => ops[i].blocks -= 1,
                     1 => outputs.push(key),
                     2 => ops[i].params[1] -= 1,
                     3 => ops[i - 1].blocks += 1,
@@ -915,7 +923,13 @@ mod tests {
     #[test]
     #[ignore = "requires an NVIDIA CUDA device"]
     fn packed_rotary_keys_match_visible_transpose_bitwise() -> Result<()> {
-        for (tokens, scale) in [(159, true), (257, false), (301, true)] {
+        for (tokens, scale) in [
+            (159, true),
+            (201, false),
+            (257, false),
+            (288, true),
+            (301, true),
+        ] {
             let mut p = rotary_attention(tokens, scale);
             // Increase the batch axis of the paired-head fixture so the
             // ordinary scheduler uses wide attention on a full-size GPU.
@@ -998,7 +1012,13 @@ mod tests {
     #[test]
     #[ignore = "requires an NVIDIA CUDA device"]
     fn attention_inputs_match_explicit_bias_and_two_scales() -> Result<()> {
-        for (batch, heads, tokens) in [(1, 5, 128), (2, 3, 137), (5, 5, 257), (3, 2, 320)] {
+        for (batch, heads, tokens) in [
+            (1, 5, 128),
+            (2, 3, 137),
+            (5, 5, 257),
+            (3, 7, 289),
+            (3, 2, 320),
+        ] {
             let p = biased_split(batch, heads, tokens);
             let n = batch * heads * tokens * 64;
             let blank = || Tensor::from_array(([tokens, batch, heads, 64], vec![f32::NAN; n]));

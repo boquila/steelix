@@ -31,11 +31,7 @@ pub unsafe fn attention64(
     heads: u32,
     scale: f32,
 ) {
-    static mut QUERIES: SharedArray<F32x4, 128> = SharedArray::UNINIT;
-    static mut TILE: SharedArray<F32x4, 640> = SharedArray::UNINIT;
-    let panel = unsafe { SharedArray::as_raw_mut_ptr(&raw mut QUERIES) };
-    let tile = unsafe { SharedArray::as_raw_mut_ptr(&raw mut TILE) };
-    unsafe { compute::<8, false>(q, k, v, dst, tokens, queries, heads, scale, panel, tile) };
+    unsafe { compute::<8, false>(q, k, v, dst, tokens, queries, heads, scale) };
 }
 
 macro_rules! wide_attention {
@@ -46,7 +42,7 @@ macro_rules! wide_attention {
         /// Same dimensions and buffer requirements as [`attention64`]. Launch
         /// batch * heads * ceil(queries / 16) blocks of the same size.
         /// Packed keys have shape [batch, heads, 16, tokens, 4], aligned to 16
-        /// bytes. For packed keys round the thread count up to a multiple of 64.
+        /// bytes, and require at least 128 tokens.
         #[kernel]
         pub unsafe fn $name(
             q: *const f32,
@@ -58,13 +54,7 @@ macro_rules! wide_attention {
             heads: u32,
             scale: f32,
         ) {
-            static mut QUERIES: SharedArray<F32x4, 256> = SharedArray::UNINIT;
-            static mut TILE: SharedArray<F32x4, 1280> = SharedArray::UNINIT;
-            let panel = unsafe { SharedArray::as_raw_mut_ptr(&raw mut QUERIES) };
-            let tile = unsafe { SharedArray::as_raw_mut_ptr(&raw mut TILE) };
-            unsafe {
-                compute::<16, $packed>(q, k, v, dst, tokens, queries, heads, scale, panel, tile)
-            };
+            unsafe { compute::<16, $packed>(q, k, v, dst, tokens, queries, heads, scale) };
         }
     };
 }
@@ -73,6 +63,7 @@ wide_attention!(attention64_packed, true);
 
 // All variants keep four independent key groups and the same FP32 order.
 // Each block needs ROWS * 64 floats for queries and ROWS * 320 for scores.
+// Keep shared addresses local so loads use the shared-memory address space.
 #[device]
 unsafe fn compute<const ROWS: usize, const PACKED: bool>(
     q: *const f32,
@@ -83,9 +74,15 @@ unsafe fn compute<const ROWS: usize, const PACKED: bool>(
     queries: u32,
     heads: u32,
     scale: f32,
-    panel: *mut F32x4,
-    tile: *mut F32x4,
 ) {
+    let panel = if ROWS == 8 {
+        static mut NARROW: SharedArray<F32x4, 768> = SharedArray::UNINIT;
+        unsafe { SharedArray::as_raw_mut_ptr(&raw mut NARROW) }
+    } else {
+        static mut WIDE: SharedArray<F32x4, 1536> = SharedArray::UNINIT;
+        unsafe { SharedArray::as_raw_mut_ptr(&raw mut WIDE) }
+    };
+    let tile = unsafe { panel.add(ROWS * 16) };
     let scores = tile.cast::<f32>();
     let tid = thread::threadIdx_x();
     let lane = warp::lane_id();
@@ -113,12 +110,22 @@ unsafe fn compute<const ROWS: usize, const PACKED: bool>(
     thread::sync_threads();
 
     if PACKED {
-        // Two warps cover 64 keys, one warp per eight query rows.
-        // Round the launch to full 64-thread groups, including the last key.
-        let key = tid / 64 * 64 + lane;
-        let first_row = (tid as usize / 32 % 2) * 8;
+        // Two warps cover 64 keys, one warp per eight query rows. For
+        // up to 32 remaining keys, one warp splits the rows across its halves.
+        let short = tid / 64 * 64 + 32 >= tokens;
+        let width = if short { 16 } else { 32 };
+        let key = if short {
+            tid / 32 * 32 + lane % 16
+        } else {
+            tid / 64 * 64 + lane
+        };
+        let first_row = if short {
+            lane as usize / 16 * 8
+        } else {
+            tid as usize / 32 % 2 * 8
+        };
         if key < tokens {
-            let next = (key + 32).min(tokens - 1);
+            let next = (key + width).min(tokens - 1);
             let mut dots = [0.0; 16];
             #[unroll(2)]
             for vec in 0..16u32 {
@@ -144,8 +151,8 @@ unsafe fn compute<const ROWS: usize, const PACKED: bool>(
             for r in 0..8 {
                 let at = (first_row + r) * 320 + key as usize;
                 unsafe { *scores.add(at) = dots[r] * scale };
-                if key + 32 < tokens {
-                    unsafe { *scores.add(at + 32) = dots[r + 8] * scale };
+                if key + width < tokens {
+                    unsafe { *scores.add(at + width as usize) = dots[r + 8] * scale };
                 }
             }
         }
@@ -185,7 +192,7 @@ unsafe fn compute<const ROWS: usize, const PACKED: bool>(
             let mut peak = f32::NEG_INFINITY;
             #[unroll]
             for i in 0..10 {
-                if lane + i as u32 * 32 < tokens {
+                if (PACKED && i < 4) || lane + i as u32 * 32 < tokens {
                     logits[i] = unsafe { *scores.add(base as usize + i * 32) };
                     peak = peak.max(logits[i]);
                 }
@@ -194,7 +201,7 @@ unsafe fn compute<const ROWS: usize, const PACKED: bool>(
             let mut sum = 0.0;
             #[unroll]
             for i in 0..10 {
-                if lane + i as u32 * 32 < tokens {
+                if (PACKED && i < 4) || lane + i as u32 * 32 < tokens {
                     logits[i] = exp(logits[i] - peak);
                     sum += logits[i];
                 }
@@ -202,9 +209,8 @@ unsafe fn compute<const ROWS: usize, const PACKED: bool>(
             let inv = 1.0 / warp::reduce_sum_f32(sum);
             #[unroll]
             for i in 0..10 {
-                if lane + i as u32 * 32 < tokens {
-                    unsafe { *scores.add(base as usize + i * 32) = logits[i] * inv };
-                }
+                // Padding fits in the tile. The value loop reads only real keys.
+                unsafe { *scores.add(base as usize + i * 32) = logits[i] * inv };
             }
         }
     }

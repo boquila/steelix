@@ -270,3 +270,32 @@ pub unsafe fn elementwise_chain(
         };
     }
 }
+
+/// Evaluate a cubic tanh gate with the original nine operations. Round
+/// separately even around the cubic and the tanh approximation.
+///
+/// # Safety
+/// Launch a 1D grid over len floats. X and out hold len values, each
+/// coefficient points to one float, and out is disjoint from all inputs.
+#[kernel]
+pub unsafe fn cubic_tanh(
+    x: *const f32,
+    cubic: *const f32,
+    scale: *const f32,
+    offset: *const f32,
+    gain: *const f32,
+    out: *mut f32,
+    len: u32,
+) {
+    use cuda_device::float::{add_rn_f32, mul_rn_f32};
+    let i = index();
+    if i < len {
+        unsafe {
+            let v = *x.add(i as usize);
+            let t = mul_rn_f32(v, mul_rn_f32(v, mul_rn_f32(*cubic, v)));
+            let y = tanh(mul_rn_f32(*scale, add_rn_f32(v, t)));
+            let gate = mul_rn_f32(*gain, add_rn_f32(*offset, y));
+            *out.add(i as usize) = mul_rn_f32(v, gate);
+        }
+    }
+}

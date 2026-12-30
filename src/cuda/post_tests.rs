@@ -181,6 +181,8 @@ fn wide_post_requires_full_columns_and_occupied_waves() -> Result<()> {
         (30, 528, 128, ERF_GELU, false),
         (31, 528, 128, ERF_GELU, true),
         (32, 528, 128, ERF_GELU, true),
+        (24, 400, 384, GELU, true),
+        (48, 400, 384, ERF_GELU, true),
     ] {
         let blocks = tiles * n.div_ceil(64);
         let op = schedule::Launch {
@@ -213,6 +215,13 @@ fn tall_post_prices_complete_waves_and_preserves_batches() -> Result<()> {
         (769, 1040, 1024, 1, false),
         (765, 1008, 1024, 1, false),
         (765, 1040, 1028, 1, false),
+        (1536, 400, 384, 1, true),
+        (1537, 400, 384, 1, false),
+        (768, 400, 384, 1, false),
+        (768, 400, 384, 2, true),
+        (1536, 368, 384, 1, false),
+        (3072, 448, 320, 1, false),
+        (1536, 400, 388, 1, false),
     ] {
         let blocks = batches * m.div_ceil(64) * n.div_ceil(64);
         let op = schedule::Launch {
@@ -811,6 +820,108 @@ fn grouped_bias_matches_separate_projections_bit_for_bit() -> Result<()> {
                 }
             }
             x.reverse();
+        }
+    }
+    Ok(())
+}
+
+fn cubic_gate(len: usize, coefficients: [f32; 4]) -> Plan {
+    let mut slots = vec![empty(len)];
+    slots.extend(coefficients.map(|value| Slot {
+        size: 1,
+        initial: Some(vec![value]),
+    }));
+    slots.extend((0..9).map(|_| empty(len)));
+    let binary = |kind, lhs, rhs, dst| Step {
+        op: Op::Binary {
+            kind,
+            shape: vec![len],
+            a: vec![usize::from(lhs == 0)],
+            b: vec![1],
+        },
+        src: vec![lhs, rhs],
+        dst,
+        len,
+    };
+    Plan {
+        slots,
+        input: 0,
+        input_shape: vec![len],
+        outputs: vec![13],
+        output_shapes: vec![vec![len]],
+        steps: vec![
+            binary(Binary::Mul, 1, 0, 5),
+            binary(Binary::Mul, 0, 5, 6),
+            binary(Binary::Mul, 0, 6, 7),
+            binary(Binary::Add, 0, 7, 8),
+            binary(Binary::Mul, 2, 8, 9),
+            Step {
+                op: Op::Map(Map::Tanh),
+                src: vec![9],
+                dst: 10,
+                len,
+            },
+            binary(Binary::Add, 3, 10, 11),
+            binary(Binary::Mul, 4, 11, 12),
+            binary(Binary::Mul, 0, 12, 13),
+        ],
+    }
+}
+
+#[test]
+fn cubic_tanh_requires_private_edges_and_scalar_coefficients() -> Result<()> {
+    let p = cubic_gate(521, [0.125, -0.75, 0.9, 0.25]);
+    let (_, counts) = fuse::consumers(&p);
+    let lower = || schedule::lower(&p, &[]).map(|(ops, _)| ops);
+    let ops = fuse::fuse(&counts, lower()?);
+    abi::verify(&[KERNELS], &ops)?;
+    assert_eq!(ops.len(), 1);
+    assert_eq!(ops[0].entry, "cubic_tanh");
+    assert_eq!(ops[0].buffers, [0, 1, 2, 3, 4, 13]);
+    assert_eq!(ops[0].params, [521]);
+    assert_eq!((ops[0].blocks, ops[0].threads), (3, 256));
+    for i in 0..8 {
+        let mut shared = counts.clone();
+        shared[i] += 1;
+        assert_ne!(fuse::fuse(&shared, lower()?)[0].entry, "cubic_tanh");
+    }
+    let mut period = lower()?;
+    period[4].params[2] = 521;
+    assert_ne!(fuse::fuse(&counts, period)[0].entry, "cubic_tanh");
+    for (op, input, slot) in [(2, 1, 5), (5, 0, 8), (6, 0, 7), (8, 0, 6), (8, 2, 4)] {
+        let mut alias = lower()?;
+        alias[op].buffers[input] = slot;
+        assert_ne!(fuse::fuse(&counts, alias)[0].entry, "cubic_tanh");
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires an NVIDIA CUDA device"]
+fn cubic_tanh_matches_separate_cuda_operations_bitwise() -> Result<()> {
+    for (len, coefficients) in [
+        (521, [0.125, -0.75, 0.9, -0.25]),
+        (2048, [0.044715, 0.797_884_6, 1., 0.5]),
+    ] {
+        let p = cubic_gate(len, coefficients);
+        let mut actual = outputs(&p)?;
+        let mut fused = Cuda.compile_imported(ImportedPlan(p))?;
+        // A public intermediate keeps the original chain intact.
+        let mut p = cubic_gate(len, coefficients);
+        p.outputs.push(5);
+        p.output_shapes.push(vec![len]);
+        let mut expected = outputs(&p)?;
+        let mut plain = Cuda.compile_imported(ImportedPlan(p))?;
+        for scale in [0.001, 0.75, 97.] {
+            let mut x: Vec<_> = (0..len)
+                .map(|i| (i as f32 / len as f32 - 0.5) * scale)
+                .collect();
+            x[..5].copy_from_slice(&[-0., 0., f32::NAN, f32::INFINITY, f32::NEG_INFINITY]);
+            plain.run(&x, &mut expected)?;
+            fused.run(&x, &mut actual)?;
+            for (&a, &b) in actual[0].as_slice().iter().zip(expected[0].as_slice()) {
+                assert!(a.is_nan() && b.is_nan() || a.to_bits() == b.to_bits());
+            }
         }
     }
     Ok(())
