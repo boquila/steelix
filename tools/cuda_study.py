@@ -16,6 +16,7 @@ import iteration_cuda
 import performance_gate as gate
 import performance_report as report
 import study
+from tools.ultralytics.accuracy import decision_changes
 
 NOTES = [
     "Paired measurements use separate runs on the same host, graphs and inputs.",
@@ -37,6 +38,19 @@ NOTES = [
     "Differences subtract ONNX Runtime CUDA from Steelix CUDA in the original metric units.",
     "Partial timing sets have no rate or latency. Missing readings stay empty. Batch 1 has no scaling outcome.",
 ]
+
+
+def decision_check(outputs):
+    """Keep scalar errors separate from the recorded decision and detection rules."""
+    counts = []
+    for o in outputs:
+        if {"changed_decisions", "missing_above_0_001", "unmatched_anchors"} & o.keys():
+            counts.append(decision_changes(o))
+        elif "changed_labels" in o:
+            counts.append(o["changed_labels"])
+        elif "threshold_crossings" in o:
+            counts.append(o["threshold_crossings"])
+    return "changed" if any(counts) else "matched" if counts else "not checked"
 
 
 def reduce_case(src, case, data, steelix):
@@ -72,6 +86,7 @@ def reduce_case(src, case, data, steelix):
     row.update(status="timed" if len(trials) == case["repeats"] else "partial",
                accepted_trials=len(trials), execution_batch=data["execution_batch"] if steelix else check["execution_batch"],
                accuracy="PASS" if check["outputs_valid"] else "DIFF", outputs=check["outputs"],
+               decision_check=decision_check(check["outputs"]),
                max_abs=maximum, outside_tolerance=outside,
                activity=sorted({t["activity"]["status"] for t in trials}),
                cpu_sampled_trials=sum(bool(t.get("cpu_pct")) for t in during),
@@ -135,6 +150,7 @@ def compare(rows):
                 if (base.get("samples_per_second") and current.get("samples_per_second")
                         and base["binary_sha256"] == current["binary_sha256"]):
                     current.update(batch1_rate=base["samples_per_second"], batch1_accuracy=base["accuracy"],
+                                   batch1_decision_check=base.get("decision_check"),
                                    scaling=current["samples_per_second"] / base["samples_per_second"])
             outcomes["scaling"] = gate.outcome(left.get("scaling"), right.get("scaling"), higher=True)
         row["outcomes"] = outcomes
@@ -251,6 +267,12 @@ RUST, HEAP = "rust_requests_per_call", "asan_requests_per_call"
 
 def context_notes(rows):
     """Keep operator placement, output checks and system load separate."""
+    for key, name in zip(SIDES, ("Steelix", "ORT")):
+        counts = Counter(r[key]["decision_check"] for r in rows
+                         if r[key].get("accuracy") == "DIFF" and "decision_check" in r[key])
+        if counts:
+            yield (f"Decision or detector checks in {name} DIFF cases · {counts['changed']} changed · "
+                   f"{counts['matched']} matched · {counts['not checked']} not checked.")
     profiles = [r["ort"] for r in rows if r["ort"].get("cpu_nodes") is not None]
     if profiles:
         cpu = sum(x["cpu_nodes"] > 0 for x in profiles)

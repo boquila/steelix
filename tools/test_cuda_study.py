@@ -158,3 +158,34 @@ class ComparisonTests(unittest.TestCase):
         payload = re.search(r'id="data">([^<]+)</script>', html)[1]
         self.assertEqual(json.loads(gzip.decompress(b64decode(payload))), data)
         self.assertEqual(study.flat(rows[0])["steelix_minus_ort_samples_per_second"], .625)
+
+
+    def test_decision_checks_distinguish_ordered_rows_from_missing_detections(self):
+        self.assertEqual(study.decision_check([dict(outside=15)]), "not checked")
+        for item in (dict(changed_labels=1), dict(threshold_crossings=1),
+                     dict(changed_decisions=1), dict(unmatched_anchors=1, changed_decisions=0),
+                     dict(missing_above_0_001=0, extra_above_0_001=1)):
+            self.assertEqual(study.decision_check([dict(outside=0), item]), "changed")
+        for item in (dict(changed_steps=2, changed_decisions=0),
+                     dict(missing_above_0_001=0, extra_above_0_001=0, threshold_crossings=2)):
+            self.assertEqual(study.decision_check([item]), "matched")
+
+    def test_diagnostics_do_not_reclassify_raw_differences(self):
+        def result(status):
+            return dict(measured(100, accuracy="DIFF"), decision_check=status)
+        rows = compare((1, measured(110), result("changed")),
+                       (4, measured(120), result("matched")), (8, measured(130), result("not checked")))
+        self.assertEqual(rows[1]["ort"]["batch1_decision_check"], "changed")
+        self.assertEqual(study.coverage_summary(rows)[1], [])
+        self.assertIn("1 changed · 1 matched · 1 not checked", " ".join(study.context_notes(rows)))
+
+    def test_hub_detector_requires_threshold_checks(self):
+        row = dict(name="boxes", shape=[1, 300, 6], outside=0, max_abs=0., max_score_error=0.,
+                   outside_rows=0, highest_affected_score=0., **{"rows_above_0.001": 1, "rows_outside_above_0.001": 0})
+        check = dict(outputs_valid=True, outputs=[row])
+        for invalid in ({}, {"threshold_crossings": 2}):
+            row.update(invalid)
+            with self.assertRaisesRegex(ValueError, "Incomplete Hub detector"):
+                study.iteration_cuda.accuracy("hub", "demo", 1, check, {})
+        row["threshold_crossings"] = 0
+        self.assertEqual(study.iteration_cuda.accuracy("hub", "demo", 1, check, {}), (0., 0))

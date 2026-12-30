@@ -83,6 +83,16 @@ def accuracy(src, name, batch, check, inputs):
         cases.records.validate_outputs(outputs, batch, inputs["task"])
         failed = any(outside) or any(quick.accuracy.decision_changes(o) for o in outputs)
     elif src == "hub" and name not in study.PROFILE_MODELS:
+        for o in outputs:
+            if o["shape"][1:] == [300, 6]:
+                counts = ("outside_rows", "rows_above_0.001", "threshold_crossings", "rows_outside_above_0.001")
+                if (o["shape"][0] != batch or any(type(o.get(k)) is not int or not 0 <= o[k] <= batch * 300
+                                                 for k in counts)
+                        or o["threshold_crossings"] > o["rows_above_0.001"]
+                        or o["rows_outside_above_0.001"] > min(o["outside_rows"], o["rows_above_0.001"])
+                        or any(type(o.get(k)) not in (int, float) or not isfinite(o[k]) or o[k] < 0
+                               for k in ("max_score_error", "highest_affected_score"))):
+                    raise ValueError(f"Incomplete Hub detector check for {name}")
         failed = quick.hub.failed(check)
     else:
         failed = cases.other.differs(outputs)

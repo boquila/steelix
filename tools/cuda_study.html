@@ -117,6 +117,9 @@ footer p{max-width:95ch}.back{display:none}.tiny{font-size:12px}.list-note{borde
    <option value="">All cases</option>
    <optgroup label="Output checks"><option value="passed">Both passed with readings</option><option value="diff">Any DIFF</option>
    <option value="sdiff">Steelix DIFF</option><option value="odiff">ONNX Runtime DIFF</option></optgroup>
+   <optgroup label="Decision or detector checks">
+    <option value="sdecision">Steelix changed</option><option value="odecision">ONNX Runtime changed</option>
+    <option value="decisions">Both matched these checks</option></optgroup>
    <optgroup label="Coverage"><option value="unsupported">Unsupported</option><option value="missing">No timing pair</option>
    <option value="partial">Partial timing</option><option value="smaller">Smaller execution groups</option>
    <option value="same">Same ONNX file as batch 1</option>
@@ -165,6 +168,7 @@ footer p{max-width:95ch}.back{display:none}.tiny{font-size:12px}.list-note{borde
   <p>ONNX Runtime CUDA used default settings. They permit TF32, a lower-precision math mode, and can send some operations to the CPU. The CPU reference uses ONNX Runtime. Output checks include study-specific tolerances and decisions.</p>
   <p>The full batch filter requires both runtimes to process the whole batch together and the ONNX Runtime profile to show no CPU compute operations. Data transfers are counted separately. For batching, both sizes must qualify.</p>
   <p>The checked bars use strict output tolerances. Detector cases keep raw differences even when every detection scoring at least 0.001 matched. Open the output details to see the recorded checks.</p>
+  <p>Decision or detector checks cover the labels, decoded text, score thresholds or detector matches recorded for each task. A detector can fail on its coordinates even when the class is unchanged. “Matched” applies only to these checks. Any out-of-tolerance value still gives DIFF.</p>
   <p>Peak RAM is the process’s highest working set. The VRAM sampler checks the process’s local video memory across adapters roughly every 5 ms, so it can miss short peaks. One MiB is 1,048,576 bytes. Memory and allocation counts come from separate passes. Rust bytes include new allocations and growth on resize. Windows AddressSanitizer (ASan) counts requested heap bytes. Drivers and custom allocators can bypass the heap collector.</p>
   <p>Switch to batching to compare each runtime’s gain relative to its own batch 1. In this view the output filters include the batch 1 checks. A larger gain can still mean lower absolute throughput. Some Ultralytics models use a separate ONNX export for each batch size. Both runtimes use the same file at each size.</p>
   <p>Missing results have no recorded value. Unsupported means the runtime rejected the graph. A partial set of trials has no published timing. Some monitoring counters can be unavailable even while the GPU is running.</p>
@@ -245,6 +249,11 @@ function matches(r,f){
   case "sdiff":return differs(r.steelix);
   case "odiff":return differs(r.ort);
   case "diff":return both.some(differs);
+  case "sdecision":case "odecision":{
+   const v=f==="sdecision"?r.steelix:r.ort;
+   return v.decision_check==="changed"||(metric===SCALE&&v.batch1_decision_check==="changed");
+  }
+  case "decisions":return both.every(v=>v.decision_check==="matched"&&(metric!==SCALE||v.batch1_decision_check==="matched"));
   case "missing":return both.some(t=>t.status!=="timed");
   case "unsupported":case "partial":return both.some(t=>t.status===f);
   case "same":case "different":return batchFile(r)===f;
@@ -347,6 +356,8 @@ function outputSummary(row,s){
  if(!o){
   const checks=v.outputs?.filter(x=>x.changed_decisions!=null||x.changed_labels!=null)??[];
   if(!checks.length)return "";
+  const steps=checks.find(x=>x.changed_steps!=null);
+  if(steps)return `<p class="tiny sp"><b>${full[s]}</b> · ${steps.changed_steps} changed time steps · ${steps.changed_decisions} changed text results · ${v.outside_tolerance} values outside tolerance.</p>`;
   const n=checks.reduce((total,x)=>total+(x.changed_decisions??x.changed_labels),0);
   return `<p class="tiny sp"><b>${full[s]}</b> · ${n} changed decisions · ${v.outside_tolerance} values outside tolerance.</p>`;
  }
@@ -358,7 +369,7 @@ function outputSummary(row,s){
   result=missing||extra?`Unmatched records at ≥0.001 · ${missing} reference · ${extra} result.`:
    `All${o.threshold_crossings?"":" "+high} records at ≥0.001 matched one-to-one.`;
  }else if(o.unmatched_anchors!=null){
-  result=`${o.unmatched_anchors} of ${high} candidates at ≥0.001 differed in values, class or threshold.`;
+  result=`${o.unmatched_anchors} of ${high} candidates at ≥0.001 differed in values, class or threshold. Changed winning classes · ${o.changed_decisions}.`;
  }else result=`${bad} of ${high} ordered rows at ≥0.001 exceeded tolerance.`;
  const low=o.outside_rows&&!bad?" (all below 0.001)":"";
  const other=v.outside_tolerance-o.outside;
