@@ -327,9 +327,10 @@ class RunTests(unittest.TestCase):
             [("steelix", None), ("ort", None), ("ort", None), ("steelix", None)] * 2
             + [("steelix", "1"), ("ort", "1")],
         )
-        self.reference.assert_called_once_with(
-            self.cache / "work-cpu-2", [2, 3], control=False
-        )
+        work = self.reference.call_args.args[0]
+        self.reference.assert_called_once_with(work, [2, 3], control=False)
+        self.assertEqual(work.parent, self.cache)
+        self.assertFalse(work.exists())
         for rt in bench.RUNTIMES:
             result = json.loads((self.cache / f"{rt}-cpu-2/sample.json").read_bytes())
             self.assertEqual(len(result["trials"]), 5)
@@ -363,9 +364,10 @@ class RunTests(unittest.TestCase):
                 self.args, "cpu", 4, bench.RUNTIMES, self.cache.parent / "assets"
             )
         self.assertEqual(failures, ["sample"])
-        self.reference.assert_called_once_with(
-            self.cache / "work-cpu-4-photos", [2, 3], control=True
-        )
+        work = self.reference.call_args.args[0]
+        self.reference.assert_called_once_with(work, [2, 3], control=True)
+        self.assertEqual(work.parent, self.cache)
+        self.assertFalse(work.exists())
         for rt in bench.RUNTIMES:
             path = self.cache / f"{rt}-cpu-4-photos/sample.json"
             case = json.loads(path.read_bytes())

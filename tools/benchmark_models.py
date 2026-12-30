@@ -5,9 +5,9 @@ import hashlib
 import json
 import os
 import re
-import shutil
 import subprocess
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import numpy as np
 import webgpu_trace
@@ -45,10 +45,11 @@ def runner_paths(runtimes):
 
 def prepare(path, batch, work, photos=None):
     import onnx
+    from benchmark_performance import link_or_copy
 
     # Both processes open the same standalone graph with identical load boundaries.
     graph_file = work / "model.onnx"
-    shutil.copyfile(path, graph_file)
+    link_or_copy(path, graph_file)
     signature = digest(graph_file)
     spec = (
         MODELS.get(path.stem, {})
@@ -394,14 +395,19 @@ def run(args, backend, batch, runtimes, photos=None):
     hub_gpu = (pinned and backend == "wgpu" and "ort" in runtimes
                and (paired or bool(getattr(args, "dawn_vulkan", None))))
     directory = CACHE if pinned and (paired or hub_gpu) else DIRECTORY / "custom"
-    # Four-photo controls and synthetic batch 4 must never share output files.
+    # Only checkpoints and the shader cache need to survive this run.
+    directory.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=directory, prefix="work-") as tmp:
+        return _run(args, backend, batch, runtimes, photos, hub_gpu, Path(tmp))
+
+
+def _run(args, backend, batch, runtimes, photos, hub_gpu, work):
+    directory = work.parent
     case_id = f"{backend}-{batch}" + ("-photos" if photos else "")
-    work = directory / f"work-{case_id}"
-    work.mkdir(parents=True, exist_ok=True)
     bins = runner_paths(runtimes)
     builds = {r: digest(exe) for r, exe in bins.items()}
     host = host_identity(BIN)
-    repeats = REPEATS if (paired or hub_gpu) and not photos else 1
+    repeats = REPEATS if (len(runtimes) > 1 or hub_gpu) and not photos else 1
     env = runner_env()
     env["BENCH_WARMUP"] = str(1 if photos else args.warmup)
     shader_cache = directory / "shader-cache"

@@ -28,6 +28,32 @@ class StudyStorage(unittest.TestCase):
                     release, copied / dawn.name, (release / name for name in names)
                 ), copied)
 
+    def test_new_model_uses_verified_webgpu_runner_after_cargo_clean(self):
+        import os
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as folder:
+            data = Path(folder)
+            release = data / "ort-webgpu/release"
+            release.mkdir(parents=True)
+            runner = release / ("ort-timing.exe" if os.name == "nt" else "ort-timing")
+            runner.write_bytes(b"pinned")
+            before = {"binaries": {"ort-timing": quick.study.digest(runner)}, "host": {}}
+            args = SimpleNamespace(windows_control=False, dawn_vulkan=None)
+            binaries = {("steelix", "timing"): data / "steelix"}
+            study = {"models": [before]}
+            with (patch.multiple(quick.suite, CACHE=data, BUILD_CACHE=data / "missing",
+                                 WEBGPU_BUILD_CACHE=data / "cleaned"),
+                  patch.object(quick.suite, "read_study", return_value=study)):
+                runners, _ = quick.suite.new_model_runners(args, binaries, before)
+                self.assertEqual(runners["ort", "timing"], runner)
+                self.assertEqual(quick.point_clouds.verified_runners(data, True)["ort", "timing"], runner)
+                runner.write_bytes(b"changed")
+                with self.assertRaisesRegex(ValueError, "original ONNX Runtime"):
+                    quick.suite.new_model_runners(args, binaries, before)
+                self.assertFalse(quick.point_clouds.verified_runners(data, True))
+
     def test_builds_and_data_have_separate_roots(self):
         root = quick.study.ROOT
         self.assertNotEqual(quick.suite.BUILD_CACHE, quick.suite.WEBGPU_BUILD_CACHE)

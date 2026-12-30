@@ -919,7 +919,7 @@ def new_model_runners(args, binaries, saved):
     suffix = ".exe" if os.name == "nt" else ""
     modes = [mode for runtime, mode in binaries if runtime == "steelix"]
     missing = "original ONNX Runtime WebGPU executables"
-    for build_dir in (BUILD_CACHE, WEBGPU_BUILD_CACHE):
+    for build_dir in (BUILD_CACHE, WEBGPU_BUILD_CACHE, CACHE / "ort-webgpu"):
         release = build_dir / "release"
         paths = {("ort", m): release / f"ort-{m}{suffix}" for m in modes}
         if not all(p.is_file() and file_digest(p) == saved["binaries"].get(f"ort-{m}")

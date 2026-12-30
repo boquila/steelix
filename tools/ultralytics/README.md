@@ -170,7 +170,7 @@ The README uses the default CUDA provider. The benchmark calls the native ONNX R
 
 Only a new model needs an ONNX Runtime CUDA measurement. The final Windows command reuses all completed batches and collects missing controls on the same host. Keep the original GPU at CUDA device 0 and unset `NVIDIA_TF32_OVERRIDE` and `CUDA_LAUNCH_BLOCKING`. The ONNX Runtime executable needs the original [CUDA and cuDNN libraries](https://onnxruntime.ai/docs/execution-providers/CUDA-ExecutionProvider.html#requirements) on the library search path. This study used CUDA 13 with cuDNN 9. Steelix CUDA only needs the NVIDIA driver.
 
-Keep the original `ort-bench` executable and the separate `ort-timing`, `ort-allocations` and `ort-heap` WebGPU executables. The pipeline checks their hashes before using them. Interrupted CUDA timings resume from accepted trials. The CUDA supplement affects the throughput overview only. The WebGPU comparisons retain their own baselines.
+Keep the original `ort-bench` executable in `.steelix-local/data/benchmark/ort-cuda/`. For a new model after `cargo clean`, the README and point cloud studies can also find `ort-timing`, `ort-allocations`, `ort-heap` and the packaged WebGPU libraries in `.steelix-local/data/benchmark/ort-webgpu/release/`. Keep the Vulkan library in the adjacent `vulkan/` directory and pass its path to `--dawn-vulkan`. The pipeline checks the original runner hashes before using them. Interrupted CUDA timings resume from accepted trials. The CUDA supplement affects the throughput overview only. The WebGPU comparisons retain their own baselines.
 
 ### Redraw without inference
 

@@ -86,7 +86,7 @@ def verified_runners(cache, probe):
     modes = ["timing"] if probe else ["timing", "allocations"]
     if not probe and os.name == "nt":
         modes.append("heap")
-    for folder in dict.fromkeys((cache, native.BUILD_CACHE)):
+    for folder in dict.fromkeys((cache, native.BUILD_CACHE, native.CACHE / "ort-webgpu")):
         paths = {("ort", m): folder / "release" / f"ort-{m}{suffix}" for m in modes}
         if not all(path.is_file() for path in paths.values()):
             continue
