@@ -164,3 +164,158 @@ fn identity_with_empty_and_constant_outputs_needs_only_input_storage() -> Result
     assert_eq!(packing.words, 64);
     Ok(())
 }
+
+#[test]
+fn small_constants_keep_exact_views_and_a_bounded_upload() -> Result<()> {
+    let mut sizes = vec![1, 3, 4097, 65];
+    sizes.extend([4096; 64]);
+    // Two padded ranges occupy 192 words. Fill the remaining 3904 words
+    // after 63 full tensors. An oversized tensor and the 64th stay direct.
+    sizes.extend([3904, 1]);
+    let mut p = plan(&sizes, &(1..sizes.len()).collect::<Vec<_>>());
+    for (id, slot) in p.slots.iter_mut().enumerate().skip(1) {
+        slot.initial = Some(vec![id as f32; slot.size]);
+    }
+    let mut ids = Packing::new(&p, &[], 0)?.constants;
+    let mut locations = vec![None; sizes.len()];
+    let mut staging = Vec::new();
+    super::pack_constants(&p, &mut ids, &mut locations, &mut staging);
+    assert_eq!(ids, [2, 67, 69]);
+    assert_eq!(staging.len() * size_of::<f32>(), 1024 * 1024);
+    for (id, slot) in p.slots.iter().enumerate().skip(1) {
+        if ids.contains(&id) {
+            assert!(locations[id].is_none());
+            continue;
+        }
+        let (buffer, range) = locations[id].as_ref().unwrap();
+        assert_eq!((*buffer, range.start % 64), (1, 0));
+        assert_eq!(&staging[range.clone()], slot.initial.as_deref().unwrap());
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires an NVIDIA CUDA device"]
+fn packed_constants_are_readable_after_staging_drops() -> Result<()> {
+    use crate::{Tensor, backend::Backend, cuda::Cuda};
+    let mut p = plan(&[2, 3, 4097, 65], &[3, 2, 1, 3, 0]);
+    for (id, slot) in p.slots.iter_mut().enumerate().skip(1) {
+        slot.initial = Some(vec![id as f32; slot.size]);
+    }
+    let mut exec = Cuda.compile(&p)?;
+    let mut outputs = p
+        .output_shapes
+        .iter()
+        .map(|s| Tensor::from_array((s.clone(), vec![0.; s[0]])))
+        .collect::<Result<Vec<_>>>()?;
+    for input in [[1., -2.], [7., 6.]] {
+        exec.run(&input, &mut outputs)?;
+        for (&id, out) in p.outputs.iter().zip(&outputs) {
+            assert_eq!(
+                out.as_slice(),
+                p.slots[id].initial.as_deref().unwrap_or(&input)
+            );
+        }
+    }
+    Ok(())
+}
+
+fn split_plan() -> Plan {
+    use crate::backend::{Map, Op, Step};
+    let n = 1 << 19;
+    let total = 2 * n + 11;
+    let copy = |dst, from| Step {
+        src: vec![0],
+        dst,
+        op: Op::Copy {
+            rows: 1,
+            width: n,
+            from,
+            to: 0,
+            src_pitch: total,
+            dst_pitch: n,
+        },
+        len: n,
+    };
+    let mut p = plan(&[total, n, n, n], &[2, 3, 2]);
+    p.steps = vec![
+        copy(1, 5),
+        copy(2, n + 11),
+        Step {
+            src: vec![1],
+            dst: 3,
+            op: Op::Map(Map::Neg),
+            len: n,
+        },
+    ];
+    p
+}
+
+#[test]
+fn split_input_owns_every_destination_before_replay() -> Result<()> {
+    let mut p = split_plan();
+    let (mut ops, _) = crate::cuda::schedule::lower(&p, &[])?;
+    let n = p.slots[1].size;
+    let packing = Packing::new(&p, &ops, 0)?;
+    assert_eq!(packing.parts, [(1, 5..5 + n), (2, n + 11..2 * n + 11)]);
+    assert!(packing.ranges[0].is_none());
+    disjoint(&packing, &[1, 2, 3]);
+    assert_eq!(packing.words, 3 * n);
+    // Repeated reads are legal, repeated destinations are not.
+    ops[1].params[2] = 5;
+    assert_eq!(super::input_parts(&p, &ops).len(), 2);
+    ops[1].buffers[1] = 1;
+    assert!(super::input_parts(&p, &ops).is_empty());
+    ops[1].buffers[1] = 2;
+    ops[1].params[2] = u32::MAX;
+    assert!(super::input_parts(&p, &ops).is_empty());
+    ops[1].params[2] = 5;
+    ops[2].buffers[0] = 0;
+    assert!(super::input_parts(&p, &ops).is_empty());
+    ops[2].buffers[0] = 1;
+    p.outputs.push(0);
+    assert!(super::input_parts(&p, &ops).is_empty());
+    Ok(())
+}
+
+#[test]
+fn borrowed_input_ranges_clip_to_the_destination() -> Result<()> {
+    let input = [1., 2., 3., 4., 5., 6., 7., 8., 9.];
+    let row = [10., 11., 12.];
+    let feeds = [(1, &row[..]), (5, &row[..])];
+    let mut dst = [0.; 5];
+    super::segments(&input, &feeds, 2..7, |offset, data| {
+        dst[offset..offset + data.len()].copy_from_slice(data);
+        Ok(())
+    })?;
+    assert_eq!(dst, [11., 12., 5., 10., 11.]);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires an NVIDIA CUDA device"]
+fn borrowed_inputs_and_packed_inputs_share_a_cuda_graph() -> Result<()> {
+    use crate::{backend::Backend, cuda::Cuda};
+    let p = split_plan();
+    let n = p.slots[1].size;
+    let packed = vec![3.; p.slots[0].size];
+    let mut exec = Cuda.compile_imported(ImportedPlan(p))?;
+    assert!(exec.borrows_feeds());
+    let mut row = vec![0.; n];
+    assert!(
+        exec.run_feeds(&packed, &[(usize::MAX, &row)], &mut [])
+            .is_err()
+    );
+    for seed in [11., -7.] {
+        row.fill(seed);
+        let out = exec.run_feeds(&packed, &[(5, &row), (n + 11, &row)], &mut [])?;
+        for (tensor, expected) in out.iter().zip([seed, -seed, seed]) {
+            assert!(tensor.as_slice().iter().all(|&x| x == expected));
+        }
+        let out = exec.run_borrowed(&packed, &mut [])?;
+        for (tensor, expected) in out.iter().zip([3., -3., 3.]) {
+            assert!(tensor.as_slice().iter().all(|&x| x == expected));
+        }
+    }
+    Ok(())
+}

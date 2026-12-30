@@ -28,7 +28,88 @@ pub(super) fn prepare(ImportedPlan(mut plan): ImportedPlan) -> Result<Plan> {
     Ok(plan)
 }
 
+// Multi-input plans start with one whole-slot copy per live feed. Move
+// these writes before replay, retaining 256-byte alignment for every slot.
+// Holes in the source are unused inputs removed by the importer.
+fn input_parts(plan: &Plan, ops: &[Launch]) -> Vec<(usize, Range<usize>)> {
+    let input = plan.input;
+    let total = plan.slots[input].size;
+    if total < 1 << 20 || plan.input_shape.as_slice() != [total] || plan.outputs.contains(&input) {
+        return Vec::new();
+    }
+    let n = ops
+        .iter()
+        .take_while(|op| {
+            matches!(op.entry, "copy_rows" | "copy_vectors") && op.buffers.first() == Some(&input)
+        })
+        .count();
+    // Keep small, fragmented inputs on one host-to-device transfer.
+    if !(1..=64).contains(&n)
+        || total < n * 65_536
+        || ops[n..].iter().any(|op| op.buffers.contains(&input))
+    {
+        return Vec::new();
+    }
+    let mut parts = Vec::with_capacity(n);
+    for op in &ops[..n] {
+        let (&[_, dst], &[count, width, from, 0, src_pitch, dst_pitch]) =
+            (op.buffers.as_slice(), op.params.as_slice())
+        else {
+            return Vec::new();
+        };
+        let slot = &plan.slots[dst];
+        let start = from as usize;
+        if count == 0
+            || count != width
+            || dst_pitch != width
+            || src_pitch as usize != total
+            || slot.size != count as usize
+            || slot.initial.is_some()
+            || start > total
+            || slot.size > total - start
+            || dst == input
+            || parts.iter().any(|(id, _)| *id == dst)
+        {
+            return Vec::new();
+        }
+        parts.push((dst, start..start + slot.size));
+    }
+    parts
+}
+
+// Borrowed FP32 feeds overlay the packed buffer. Integer/scalar inputs
+// and prepared embedding rows still come from that buffer. Intersect each
+// source separately so slices and repeated reads need no host staging.
+fn segments(
+    input: &[f32],
+    feeds: &[(usize, &[f32])],
+    range: Range<usize>,
+    mut send: impl FnMut(usize, &[f32]) -> Result<()>,
+) -> Result<()> {
+    let mut pos = range.start;
+    for &(offset, values) in feeds {
+        if offset >= range.end {
+            break;
+        }
+        let stop = (offset + values.len()).min(range.end);
+        if values.is_empty() || stop <= pos {
+            continue;
+        }
+        if pos < offset {
+            send(pos - range.start, &input[pos..offset])?;
+            pos = offset;
+        }
+        send(pos - range.start, &values[pos - offset..stop - offset])?;
+        pos = stop;
+    }
+    if pos < range.end {
+        send(pos - range.start, &input[pos..range.end])?;
+    }
+    Ok(())
+}
+
 struct Packing {
+    parts: Vec<(usize, Range<usize>)>,
     ranges: Vec<Option<Range<usize>>>,
     words: usize,
     constants: Vec<usize>,
@@ -40,8 +121,15 @@ impl Packing {
         let mut spans = vec![(usize::MAX, 0); n];
         // Count upload and readback as separate operations. A multipart
         // write owns its entire destination starting at the first piece.
-        spans[plan.input] = (0, 0);
-        for (i, op) in launches.iter().enumerate() {
+        let parts = input_parts(plan, launches);
+        if parts.is_empty() {
+            spans[plan.input] = (0, 0);
+        } else {
+            for &(id, _) in &parts {
+                spans[id] = (0, 0);
+            }
+        }
+        for (i, op) in launches.iter().enumerate().skip(parts.len()) {
             for &id in &op.buffers {
                 let (first, last) = &mut spans[id];
                 *first = (*first).min(i + 1);
@@ -103,6 +191,7 @@ impl Packing {
             ranges[id] = Some(start..start + size);
         }
         Ok(Self {
+            parts,
             ranges,
             words,
             constants,
@@ -110,9 +199,52 @@ impl Packing {
     }
 }
 
+// Stage short immutable weights together. Larger tensors and any overflow
+// still upload directly from the plan. All sizes below are in f32 words.
+fn pack_constants(
+    plan: &Plan,
+    ids: &mut Vec<usize>,
+    locations: &mut [Option<(usize, Range<usize>)>],
+    staging: &mut Vec<f32>,
+) {
+    const ALIGN: usize = 256 / size_of::<f32>();
+    const SMALL: usize = 16 * 1024 / size_of::<f32>();
+    const LIMIT: usize = 1024 * 1024 / size_of::<f32>();
+    let data = |id: usize| plan.slots[id].initial.as_deref().unwrap();
+    let (mut count, mut words) = (0, 0);
+    for &id in ids.iter() {
+        let len = data(id).len();
+        if len <= SMALL {
+            count += 1;
+            words += len.next_multiple_of(ALIGN);
+            if words >= LIMIT {
+                break;
+            }
+        }
+    }
+    // Reserve once before changing any locations. Fall back on allocation failure.
+    if count < 2 || staging.try_reserve_exact(words.min(LIMIT)).is_err() {
+        return;
+    }
+    ids.retain(|&id| {
+        let values = data(id);
+        let start = staging.len().next_multiple_of(ALIGN);
+        if values.len() > SMALL || start + values.len() > LIMIT {
+            return true;
+        }
+        staging.resize(start, 0.);
+        staging.extend_from_slice(values);
+        // Buffer zero is the activation arena. The first immutable buffer
+        // contains the packed weights with padding excluded from each view.
+        locations[id] = Some((1, start..staging.len()));
+        false
+    });
+}
+
 /// Each referenced slot maps to either an activation range or an immutable
 /// weight allocation. All device addresses stay stable for graph replay.
 pub(super) struct Storage {
+    pub(super) parts: Vec<(usize, Range<usize>)>,
     buffers: Vec<CudaSlice<f32>>,
     locations: Vec<Option<(usize, Range<usize>)>>,
 }
@@ -123,21 +255,53 @@ impl Storage {
         plan: &Plan,
         launches: &[Launch],
         workspace: usize,
+        staging: &mut Vec<f32>,
     ) -> Result<Self> {
-        let packing = Packing::new(plan, launches, workspace)?;
-        let mut buffers = Vec::with_capacity(1 + packing.constants.len());
-        buffers.push(stream.alloc_zeros(packing.words.max(1))?);
+        let mut packing = Packing::new(plan, launches, workspace)?;
         let mut locations: Vec<_> = packing
             .ranges
             .into_iter()
             .map(|r| r.map(|range| (0, range)))
             .collect();
+        pack_constants(plan, &mut packing.constants, &mut locations, staging);
+        let mut buffers =
+            Vec::with_capacity(1 + usize::from(!staging.is_empty()) + packing.constants.len());
+        buffers.push(stream.alloc_zeros(packing.words.max(1))?);
+        if !staging.is_empty() {
+            buffers.push(stream.clone_htod(staging.as_slice())?);
+        }
         for id in packing.constants {
             let data = plan.slots[id].initial.as_deref().unwrap();
             locations[id] = Some((buffers.len(), 0..data.len()));
             buffers.push(stream.clone_htod(data)?);
         }
-        Ok(Self { buffers, locations })
+        Ok(Self {
+            buffers,
+            locations,
+            parts: packing.parts,
+        })
+    }
+
+    pub(super) fn write_input(
+        &mut self,
+        stream: &Arc<CudaStream>,
+        id: usize,
+        input: &[f32],
+        feeds: &[(usize, &[f32])],
+    ) -> Result<()> {
+        if self.parts.is_empty() {
+            stream.memcpy_htod(input, &mut self.input(id))?;
+            return Ok(());
+        }
+        for i in 0..self.parts.len() {
+            let (id, range) = self.parts[i].clone();
+            let mut dst = self.input(id);
+            segments(input, feeds, range, |offset, data| {
+                stream.memcpy_htod(data, &mut dst.slice_mut(offset..offset + data.len()))?;
+                Ok(())
+            })?;
+        }
+        Ok(())
     }
 
     // Buffer zero holds all activations and scratch. Other allocations

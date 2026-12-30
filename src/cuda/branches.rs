@@ -293,7 +293,10 @@ mod tests {
         abi::verify(&[KERNELS], &ops)?;
         let bound = load()?;
         let stream = bound.device.ctx.new_stream()?;
-        let mut slots = synchronized(&stream, || Storage::upload(&stream, &plan, &ops, 0))?;
+        let mut staging = Vec::new();
+        let mut slots = synchronized(&stream, || {
+            Storage::upload(&stream, &plan, &ops, 0, &mut staging)
+        })?;
         let ranges = slots.activation_ranges();
         assert_eq!(ranges[3], ranges[0]);
         let kernel = bound.device.module.load_function("map_values")?;

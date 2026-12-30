@@ -283,8 +283,11 @@ impl Program {
                 slot.insert(source.load_function(op.entry).with_context(|| op.entry)?);
             }
         }
+        // Keep host staging alive until the stream drains, including on
+        // partial failure or unwinding. Replay uses only the device copy.
+        let mut staging = Vec::new();
         let (slots, layouts, index_error) = synchronized(&stream, || {
-            let slots = Storage::upload(&stream, plan, &launches, workspace)
+            let slots = Storage::upload(&stream, plan, &launches, workspace, &mut staging)
                 .context("could not allocate CUDA plan storage")?;
             let layouts = (!words.is_empty())
                 .then(|| stream.clone_htod(&words))
@@ -297,13 +300,14 @@ impl Program {
             Ok((slots, layouts, index_error))
         })
         .context("CUDA upload failed")?;
+        drop(staging);
         let graph = capture(
             &stream,
             &functions,
             &slots,
             layouts.as_ref(),
             index_error.as_ref(),
-            &launches,
+            &launches[slots.parts.len()..],
         )?;
         Ok(Box::new(Self {
             name,
@@ -424,15 +428,50 @@ impl Executable for Program {
         input: &[f32],
         outputs: &'a mut [Tensor],
     ) -> Result<&'a [Tensor]> {
+        self.run_feeds(input, &[], outputs)
+    }
+
+    fn borrows_feeds(&self) -> bool {
+        self.repeats == 1 && !self.slots.parts.is_empty()
+    }
+
+    fn run_feeds<'a>(
+        &'a mut self,
+        input: &[f32],
+        feeds: &[(usize, &[f32])],
+        outputs: &'a mut [Tensor],
+    ) -> Result<&'a [Tensor]> {
+        if !feeds.is_empty() {
+            ensure!(self.borrows_feeds(), "unexpected CUDA input views");
+            let mut end = 0;
+            for &(start, src) in feeds {
+                ensure!(
+                    start >= end && start <= input.len() && src.len() <= input.len() - start,
+                    "invalid CUDA input view"
+                );
+                end = start + src.len();
+            }
+        }
         if self.lends_outputs() {
-            self.run(input, &mut [])?;
+            self.submit(input, feeds, &mut [])?;
             return Ok(self.readback.as_ref().unwrap().views());
         }
-        self.run(input, outputs)?;
+        self.submit(input, feeds, outputs)?;
         Ok(outputs)
     }
 
     fn run(&mut self, input: &[f32], outputs: &mut [Tensor]) -> Result<()> {
+        self.submit(input, &[], outputs)
+    }
+}
+
+impl Program {
+    fn submit(
+        &mut self,
+        input: &[f32],
+        feeds: &[(usize, &[f32])],
+        outputs: &mut [Tensor],
+    ) -> Result<()> {
         ensure!(
             input.len() == self.input_len * self.repeats,
             "CUDA input length does not match the plan"
@@ -447,44 +486,45 @@ impl Executable for Program {
                         .all(|(&(_, len), out)| out.data.len() == len * self.repeats)),
             "CUDA output buffers do not match the plan"
         );
-        for tile in 0..self.repeats {
-            let base = tile * self.input_len;
-            let input = &input[base..base + self.input_len];
-            self.run_tile(input, outputs, tile)?;
-        }
-        Ok(())
-    }
-}
-
-impl Program {
-    fn run_tile(&mut self, input: &[f32], outputs: &mut [Tensor], tile: usize) -> Result<()> {
         let mut error = [0u32];
         synchronized(&self.stream, || {
-            if !input.is_empty() {
-                self.stream
-                    .memcpy_htod(input, &mut self.slots.input(self.input))?;
-            }
+            // Gather only stores 1 on error. Keep it set across every replay.
             if self.dynamic_indices
                 && let Some(flag) = &mut self.index_error
             {
                 self.stream.memset_zeros(flag)?;
             }
-            if let Some(graph) = &self.graph {
-                graph.0.launch()?;
-            }
-            if outputs.is_empty()
-                && let Some(pages) = &mut self.readback
-            {
-                // SAFETY: this program exclusively owns the pages and stream.
-                // Even a partial submission is synchronized before return.
-                unsafe { pages.enqueue(&self.stream, &self.slots, &self.outputs, tile)? };
-            }
-            for (&(id, len), output) in self.outputs.iter().zip(outputs.iter_mut()) {
-                let start = tile * len;
-                let dst = &mut output.as_mut_slice()[start..start + len];
-                if !dst.is_empty() {
-                    let src = self.slots.view(id).slice(..dst.len());
-                    self.stream.memcpy_dtoh(&src, dst)?;
+            for tile in 0..self.repeats {
+                if self.input_len != 0 {
+                    let start = tile * self.input_len;
+                    let src = &input[start..start + self.input_len];
+                    self.slots
+                        .write_input(&self.stream, self.input, src, feeds)?;
+                }
+                if let Some(graph) = &self.graph {
+                    graph.0.launch()?;
+                }
+                // This stream finishes all tile copies before reusing the device slots.
+                let mut offset = 0;
+                for (i, &(id, len)) in self.outputs.iter().enumerate() {
+                    if len == 0 {
+                        continue;
+                    }
+                    let (base, start) = if outputs.is_empty() {
+                        let pages = self.readback.as_mut().unwrap();
+                        let start = offset + tile * len;
+                        offset += self.repeats * len;
+                        (pages.as_mut_ptr(), start)
+                    } else {
+                        (outputs[i].data.as_mut_ptr(), tile * len)
+                    };
+                    // SAFETY: expand reserves consecutive tiles per pinned output.
+                    // Caller Vec lengths were checked above. Borrow only this tile,
+                    // never a full slice containing a pending DMA destination.
+                    // Both allocations stay live until the drain, even on failure.
+                    let dst = unsafe { std::slice::from_raw_parts_mut(base.add(start), len) };
+                    self.stream
+                        .memcpy_dtoh(&self.slots.view(id).slice(..len), dst)?;
                 }
             }
             if self.dynamic_indices

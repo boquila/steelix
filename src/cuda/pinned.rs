@@ -1,8 +1,8 @@
 //! Reusable page-locked host memory for CUDA uploads and readback.
-use super::{CudaContext, CudaStream, Plan, Storage, Tensor, context::Restore, open_context};
+use super::{CudaContext, Plan, Tensor, context::Restore, open_context};
 use crate::Result;
 use anyhow::{Context, ensure};
-use cudarc::driver::{DriverError, PinnedHostSlice};
+use cudarc::driver::PinnedHostSlice;
 use std::{ptr::NonNull, sync::Arc};
 
 const MAX_FLOATS: usize = 64 * 1024 * 1024 / size_of::<f32>();
@@ -143,30 +143,10 @@ impl Readback {
         Some(())
     }
 
-    /// # Safety
-    /// Synchronize this stream even after partial submission before exposing,
-    /// reusing or dropping the readback. Never submit to another stream.
-    pub(super) unsafe fn enqueue(
-        &mut self,
-        stream: &Arc<CudaStream>,
-        slots: &Storage,
-        outputs: &[(usize, usize)],
-        tile: usize,
-    ) -> Result<(), DriverError> {
-        // SAFETY: this exclusive borrow prevents outstanding readers. All
-        // views were created over these pages and are private to this owner.
-        let mut dst = unsafe {
-            std::slice::from_raw_parts_mut(self.pages.base.as_ptr(), self.pages.allocation.len())
-        };
-        for (&(id, len), view) in outputs.iter().zip(&self.views) {
-            let (head, rest) = dst.split_at_mut(view.shape().iter().product());
-            if len > 0 {
-                let start = tile * len;
-                stream.memcpy_dtoh(&slots.view(id).slice(..len), &mut head[start..start + len])?;
-            }
-            dst = rest;
-        }
-        Ok(())
+    // Tiles go to disjoint offsets without borrowing earlier in-flight ranges.
+    // The program must drain its stream before exposing views or dropping pages.
+    pub(super) fn as_mut_ptr(&mut self) -> *mut f32 {
+        self.pages.base.as_ptr()
     }
 
     pub(super) fn views(&self) -> &[Tensor] {
@@ -329,10 +309,14 @@ mod tests {
             }],
         }))?;
         assert!(exec.prepare_repeats(3));
-        let Err(error) = exec.run_borrowed(&[0., 3., 1.], &mut []) else {
-            panic!("invalid middle index was ignored");
-        };
-        assert!(error.to_string().contains("index out of bounds"));
+        for bad in [0, 1, 2] {
+            let mut ids = [0., 2., 1.];
+            ids[bad] = 3.;
+            let Err(error) = exec.run_borrowed(&ids, &mut []) else {
+                panic!("invalid index in tile {bad} was ignored");
+            };
+            assert!(error.to_string().contains("index out of bounds"));
+        }
 
         let values = exec.run_borrowed(&[2., 1., 0.], &mut [])?;
         assert_eq!(values[0].shape(), [3, n]);
