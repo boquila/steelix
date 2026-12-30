@@ -182,9 +182,9 @@ Keep the original `ort-bench` executable in `.steelix-local/data/benchmark/ort-c
 python tools/iterate.py --backend cuda --matched --all --plan
 ```
 
-Remove `--plan` to fill gaps. Give model names instead of `--all` for a smaller run. Named models default to batch 1. The full sweep uses each study’s published batch sizes, warm-up and trial counts. A difference from the CPU reference stays visible and returns a nonzero exit code after the sweep.
+Remove `--plan` to fill gaps. Give model names instead of `--all` for a smaller run. Named models default to batch 1. The full sweep uses each study’s published batch sizes, warm-up and trial counts. A Steelix output difference or unsupported graph returns a nonzero exit code after the sweep. The summary counts ONNX Runtime differences separately.
 
-New measurements need the saved CPU answers and the three Windows release runners `steelix-cuda-timing.exe`, `steelix-cuda-allocations.exe` and `steelix-cuda-heap.exe`. Use the README build or pass `--diagnostics DIR --revision COMMIT` for another build. Timing, memory, Rust allocations and Windows heap requests run in separate processes. Resume the same command after an interruption.
+New measurements need the saved CPU answers and the three Windows release runners `steelix-cuda-timing.exe`, `steelix-cuda-allocations.exe` and `steelix-cuda-heap.exe`. Use the README build or pass `--diagnostics DIR --revision COMMIT` for another build. Timing, memory, Rust allocations and Windows heap requests run in separate processes. Resume the same command after an interruption. Omit `--diagnostics` and `--revision` to read complete results without checking for local executables.
 
 When each sweep is complete, verify and publish its compressed records without loading any models.
 
@@ -201,6 +201,8 @@ python tools/iterate.py --backend cuda --matched --publish
 | Other | `python tools/benchmark_performance.py --study other` |
 | BoquilaHub | `python tools/study_report.py --render` |
 | Ultralytics | `python tools/ultralytics/report.py` |
+| CUDA overview for all three studies | `python tools/cuda_study.py` |
+| Searchable CUDA measurements, including every output check | `python tools/cuda_study.py --out .steelix-local/data/cuda-study.html` |
 
 ### Build Dawn
 

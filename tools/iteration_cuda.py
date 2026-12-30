@@ -62,7 +62,7 @@ def stage(src, name, batch, assets, folder, control, *, need_answer=True):
         return quick.cached_references(refs, name, inputs, None)[batch]
 
 
-def accuracy(src, name, batch, check):
+def accuracy(src, name, batch, check, inputs):
     """Apply the same output rules to fresh, interrupted and archived measurements."""
     cases._validate_outputs(src, name, check)
     outputs = check["outputs"]
@@ -76,6 +76,7 @@ def accuracy(src, name, batch, check):
                    for o, n in zip(outputs, outside))):
         raise ValueError(f"Incomplete output checks for {src}/{name}")
     if src == "ultralytics":
+        cases.records.validate_outputs(outputs, batch, inputs["task"])
         failed = any(outside) or any(quick.accuracy.decision_changes(o) for o in outputs)
     elif src == "hub" and name not in study.PROFILE_MODELS:
         failed = quick.hub.failed(check)
@@ -92,11 +93,10 @@ def verify_output(src, name, data, control):
             raise ValueError(f"Conflicting unsupported record for {src}/{name}")
         return
     check = data["check"]
-    accuracy(src, name, data["config"]["batch"], check)
-    if control:
-        signatures = [[(o["name"], o["shape"]) for o in c["outputs"]] for c in (check, control["check"])]
-        if signatures[0] != signatures[1]:
-            raise ValueError(f"Output signatures differ for {src}/{name}")
+    accuracy(src, name, data["config"]["batch"], check, control["inputs"])
+    signatures = [[(o["name"], o["shape"]) for o in c["outputs"]] for c in (check, control["check"])]
+    if signatures[0] != signatures[1]:
+        raise ValueError(f"Output signatures differ for {src}/{name}")
 
 
 def verify_trials(config, rows, n):
@@ -353,7 +353,7 @@ def resolve(selected, anchor, *, folder, published_controls=False):
             raise ValueError(f"Unexpected CUDA control order for {key}")
         if control:
             check_origin(control)
-            accuracy(src, name, batch, check)
+            accuracy(src, name, batch, check, control["inputs"])
         row = published.get(key)
         if folder is not None:
             local = cache.read(folder / src / name / f"{batch}.json.gz")
@@ -406,6 +406,7 @@ def run(args, selected, anchor, host_settings, checked_trial):
         if builds is not None and build.hashes != builds:
             raise ValueError("CUDA runners differ from the recorded study")
     totals = Counter()
+    ort_diffs = passed = 0
     for (src, name, batch), (control, row) in rows.items():
         if not complete(row):
             path = LOCAL / src / name / f"{batch}.json.gz"
@@ -414,7 +415,11 @@ def run(args, selected, anchor, host_settings, checked_trial):
         if "check" in row:
             status = "PASS" if row["check"]["outputs_valid"] else "DIFF"
         totals[status] += 1
-        warning = "" if control["check"]["outputs_valid"] else " | ONNX Runtime CUDA DIFF"
+        verified = control["check"]["outputs_valid"]
+        ort_diffs += not verified
+        passed += status == "PASS" and verified
+        warning = "" if verified else " | ONNX Runtime CUDA DIFF"
         print(f"{src}/{name} batch {batch} | Steelix CUDA {status}{warning}", flush=True)
-    print(dict(totals))
+    print(f"{len(rows)} cases | {passed} passed both checks | {totals['DIFF']} Steelix CUDA DIFF"
+          f" | {ort_diffs} ONNX Runtime CUDA DIFF | {totals['unsupported']} unsupported")
     return int(bool(totals["DIFF"] or totals["unsupported"]))
