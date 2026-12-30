@@ -170,7 +170,26 @@ The README uses the default CUDA provider. The benchmark calls the native ONNX R
 
 Only a new model needs an ONNX Runtime CUDA measurement. The final Windows command reuses all completed batches and collects missing controls on the same host. Keep the original GPU at CUDA device 0 and unset `NVIDIA_TF32_OVERRIDE` and `CUDA_LAUNCH_BLOCKING`. The ONNX Runtime executable needs the original [CUDA and cuDNN libraries](https://onnxruntime.ai/docs/execution-providers/CUDA-ExecutionProvider.html#requirements) on the library search path. This study used CUDA 13 with cuDNN 9. Steelix CUDA only needs the NVIDIA driver.
 
-Keep the original `ort-bench` executable in `.steelix-local/data/benchmark/ort-cuda/`. For a new model after `cargo clean`, the README and point cloud studies can also find `ort-timing`, `ort-allocations`, `ort-heap` and the packaged WebGPU libraries in `.steelix-local/data/benchmark/ort-webgpu/release/`. Keep the Vulkan library in the adjacent `vulkan/` directory and pass its path to `--dawn-vulkan`. The pipeline checks the original runner hashes before using them. Interrupted CUDA timings resume from accepted trials. The CUDA supplement affects the throughput overview only. The WebGPU comparisons retain their own baselines.
+Keep the original `ort-bench` executable in `.steelix-local/data/benchmark/ort-cuda/`. For a new model after `cargo clean`, the README and point cloud studies can also find `ort-timing`, `ort-allocations`, `ort-heap` and the packaged WebGPU libraries in `.steelix-local/data/benchmark/ort-webgpu/release/`. Keep the Vulkan library in the adjacent `vulkan/` directory and pass its path to `--dawn-vulkan`. The pipeline checks the original runner hashes before using them. Interrupted CUDA timings resume from accepted trials. The latency and batching charts also show the CUDA timings. The WebGPU comparisons retain their own baselines.
+
+### Compare the two CUDA backends
+
+`--matched` times Steelix on the same inputs as the saved ONNX Runtime CUDA runs. It never launches ONNX Runtime CUDA. The README suite has its own comparison. This command covers Hub, Other and Ultralytics.
+
+```sh
+python tools/iterate.py --backend cuda --matched --all --plan
+```
+
+Remove `--plan` to fill gaps. Give model names instead of `--all` for a smaller run. Named models default to batch 1. The full sweep uses each study’s published batch sizes, warm-up and trial counts. A difference from the CPU reference stays visible and returns a nonzero exit code after the sweep.
+
+New measurements need the saved CPU answers and the three Windows release runners `steelix-cuda-timing.exe`, `steelix-cuda-allocations.exe` and `steelix-cuda-heap.exe`. Use the README build or pass `--diagnostics DIR --revision COMMIT` for another build. Timing, memory, Rust allocations and Windows heap requests run in separate processes. Resume the same command after an interruption.
+
+When each sweep is complete, verify and publish its compressed records without loading any models.
+
+```sh
+python tools/iterate.py --backend ort-cuda --publish
+python tools/iterate.py --backend cuda --matched --publish
+```
 
 ### Redraw without inference
 

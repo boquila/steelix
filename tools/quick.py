@@ -132,6 +132,8 @@ def cached_references(cache, name, cases, run):
         missing[batch] = path, key
 
     if missing:
+        if run is None:
+            raise ValueError(f"Missing or incompatible saved CPU reference for {name}")
         fresh = run(tuple(missing))
         for batch, (path, key) in missing.items():
             answers[batch] = list(fresh[batch])
@@ -166,9 +168,14 @@ def stage_hub(name, batches, cache):
 def prepare(source, name, batches, cache, assets, *, references=None, paths=None):
     if references is None:
         references = cache.parent if source == "suite" else cache
+    cases, reference = stage(source, name, batches, cache, assets, paths=paths)
+    return cases, cached_references(references, name, cases, reference)
+
+
+def stage(source, name, batches, cache, assets, *, paths=None):
+    """Stage verified inputs. Defer CPU inference until a reference is requested."""
     if source == "other":
-        cases, reference = other.prepare(name, batches, cache)
-        return cases, cached_references(references, name, cases, reference)
+        return other.prepare(name, batches, cache)
     if source == "suite":
         paths = paths or argparse.Namespace(
             assets=suite.ASSETS, models=study.DIRECTORY / "models",
@@ -182,7 +189,7 @@ def prepare(source, name, batches, cache, assets, *, references=None, paths=None
             return {b: zip(names, expected[b], strict=True) for b in missing}
 
         # Keep the existing CPU answers separate from the per-model linked graphs.
-        return cases, cached_references(references, name, cases, run)
+        return cases, run
 
     joint = source == "ultralytics" or name in study.PROFILE_MODELS
     if source == "ultralytics":
@@ -198,7 +205,7 @@ def prepare(source, name, batches, cache, assets, *, references=None, paths=None
         return {b: [(k, v) for k, v, _ in hub.reference(cache / str(b), cases[b]["shape"], joint=joint)]
                 for b in missing}
 
-    return cases, cached_references(references, name, cases, run)
+    return cases, run
 
 
 def check(source, name, batch, cache, case, expected):

@@ -182,8 +182,10 @@ def _validate_outputs(source, name, check):
             raise ValueError(f"Inconsistent CUDA output check for {name}")
 
 
-def controls(selected, anchor, runner, *, plan, diagnostics=None):
+def controls(selected, anchor, runner, *, plan, diagnostics=None, archived_only=False):
     """Resolve local and published controls before staging only missing batches."""
+    if archived_only and not plan:
+        raise ValueError("An archived comparison cannot run a control")
     pinned = anchor["ort_cuda"]
     identity = _identity(anchor)
     archived = _archived(identity)
@@ -200,8 +202,8 @@ def controls(selected, anchor, runner, *, plan, diagnostics=None):
         pending = {}
         for batch in batches:
             path = iteration_cache.ROOT / source / name / "ort-cuda" / f"{batch}.json.gz"
-            saved = iteration_cache.read(path)
             original = archived.get((source, name, batch))
+            saved = original if archived_only else iteration_cache.read(path)
             if original is not None and saved != original:
                 # A local interruption may have left a strict prefix of these same trials.
                 if saved is not None and saved != dict(original, trials=original["trials"][:len(saved["trials"])]):

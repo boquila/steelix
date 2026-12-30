@@ -69,6 +69,15 @@ def host_settings(backend):
     return host
 
 
+def checked_trial(job, mode, trial, run, *, quick=False):
+    _, name, batch, backend = job
+    info, activity = benchmark_load.run(run, gpu=backend != "cpu", threads=study.THREADS, quick=quick)
+    if activity["status"] == "possible_conflict":
+        raise ValueError(f"{name} batch {batch} was busy twice. Resume when the machine is quiet.")
+    return dict(info, runtime="steelix", backend=backend, model=name, batch=batch,
+                mode=mode, trial=trial, activity=activity)
+
+
 def measure(job, config, binary, folder, path):
     source, name, batch, backend = job
     mode = config["mode"]
@@ -82,11 +91,7 @@ def measure(job, config, binary, folder, path):
         return info
 
     for trial in range(len(rows) + 1, config["repeats"] + 1):
-        info, activity = benchmark_load.run(run, gpu=backend != "cpu", threads=study.THREADS, quick=short)
-        if activity["status"] == "possible_conflict":
-            raise ValueError(f"{name} batch {batch} was busy twice. Resume when the machine is quiet.")
-        rows.append(dict(info, runtime="steelix", backend=backend, model=name, batch=batch,
-                         mode=mode, trial=trial, activity=activity))
+        rows.append(checked_trial(job, mode, trial, run, quick=short))
         if study.digest(binary) != config["binary"]:
             raise ValueError(f"Runner changed while measuring {name}")
         # A quick run saves its verification output after the timer stops.
@@ -358,9 +363,12 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("models", nargs="*", help="Model names as in quick.py")
     parser.add_argument("--all", action="store_true", help="Select every supported model in the chosen studies")
-    parser.add_argument("--plan", action="store_true", help="List ONNX Runtime CUDA work without running anything")
+    parser.add_argument("--plan", action="store_true", help="List CUDA study work without running anything")
+    parser.add_argument("--matched", action="store_true", help="Time Steelix CUDA against recorded CUDA controls")
+    parser.add_argument("--revision", help="Source commit of supplied Steelix CUDA runners")
+    parser.add_argument("--publish", action="store_true", help="Verify and archive the complete saved CUDA study")
     parser.add_argument("--quick", action="store_true", help="Check Steelix outputs and time ten calls in one process")
-    parser.add_argument("--batches", nargs="+", type=int, choices=study.BATCHES, default=[1])
+    parser.add_argument("--batches", nargs="+", type=int, choices=study.BATCHES)
     parser.add_argument("--backend", choices=("cuda", "wgpu", "cpu", "ort-cuda"), default="cuda")
     parser.add_argument("--study", choices=quick.SOURCES)
     parser.add_argument("--dir", type=Path, help="Local Ultralytics or prepared Hub samples")
@@ -369,27 +377,46 @@ def main(argv=None):
     parser.add_argument("--allocations", action="store_true", help="Count Rust requests in a separate build")
     parser.add_argument("--runner", type=Path, help="Use an already-built release runner")
     parser.add_argument("--diagnostics", type=Path, metavar="DIR",
-                        help="Count allocations and Windows heap requests on new non-suite ORT CUDA cases")
+                        help="Directory of CUDA allocation and Windows heap runners for the selected runtime")
     args = parser.parse_args(argv)
     if min(args.runs, args.repeats) < 1:
         parser.error("Use positive --runs and --repeats")
     if args.runner and args.allocations:
         parser.error("Omit --runner to build the separate allocation collector")
     ort = args.backend == "ort-cuda"
-    if args.diagnostics and not ort:
-        parser.error("--diagnostics requires --backend ort-cuda")
-    if args.plan and not ort:
-        parser.error("--plan requires --backend ort-cuda")
+    if args.matched and (args.backend != "cuda" or args.runner or args.quick):
+        parser.error("--matched uses Steelix CUDA with the study protocol and separate diagnostics")
+    if args.revision and not (args.matched and args.diagnostics):
+        parser.error("--revision requires --matched and --diagnostics")
+    if (args.diagnostics or args.plan or args.publish) and not (ort or args.matched):
+        parser.error("Choose --backend ort-cuda or --backend cuda --matched")
     if args.quick and ort:
         parser.error("--quick measures Steelix. ONNX Runtime CUDA uses each study's original timing settings.")
-    if (ort or args.quick) and (args.allocations or (args.runs, args.repeats) != (suite.RUNS, suite.TRIALS)):
+    if (ort or args.quick or args.matched) and (args.allocations or (args.runs, args.repeats) != (suite.RUNS, suite.TRIALS)):
         parser.error("Custom trial counts and allocation checks require a regular Steelix measurement")
     if args.runner and not args.runner.name.startswith("ort-" if ort else "steelix-"):
         parser.error("Use a runner named ort-* or steelix-* matching the selected runtime")
 
+    if args.publish:
+        if any((args.models, args.batches, args.study, args.runner, args.dir, args.diagnostics, args.plan)):
+            parser.error("--publish verifies all saved cases without a model selection or runner")
+        if ort:
+            from iteration_cases import archive
+        else:
+            from iteration_cuda import archive
+        count = archive()
+        print(f"{count} CUDA cases verified and archived")
+        return 0
+    args.batches = args.batches or (study.BATCHES if args.matched and args.all else [1])
     start = time.monotonic()
     selected = quick.select_models(parser, args.models, args.batches, args.study, args.dir, include_all=args.all)
     base = json.loads(cache.PUBLISHED.read_bytes())
+    if args.matched:
+        import iteration_cuda
+
+        if args.study == "suite" or not args.all and any(s == "suite" for s, _ in selected):
+            parser.error("Use --matched for Hub, Other or Ultralytics. The README suite is already paired.")
+        return iteration_cuda.run(args, selected, base["models"][0], host_settings, checked_trial)
     if ort:
         records = ort_rows(parser, args, selected, base)
     else:
