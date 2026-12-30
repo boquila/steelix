@@ -16,6 +16,11 @@ class CudaRegeneration(unittest.TestCase):
     def setUp(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         (root / "src").mkdir()
+        self.opcodes = root / "src/dynamic.rs"
+        self.opcodes.write_bytes(b"mod op { pub(super) const ADD: u32 = 0; }")
+        (root / "src/dynamic").mkdir()
+        (root / "src/dynamic/encoding.rs").write_bytes(b'const OPS: &[&str] = &["Add"];')
+        self.enterContext(patch.object(regenerate, "BUNDLES", root / "src/cuda"))
         self.source = root / "src/lib.rs"
         self.source.write_bytes(b"#![no_std]\n")
         for name in ("Cargo.toml", "Cargo.lock"):
@@ -46,6 +51,11 @@ class CudaRegeneration(unittest.TestCase):
         for path in (self.source, self.path):
             path.write_bytes(path.read_bytes().replace(b"\n", b"\r\n"))
         self.verify()
+
+    def test_wrong_device_opcode(self):
+        self.opcodes.write_bytes(b"mod op { pub(super) const ADD: u32 = 1; }")
+        with self.assertRaisesRegex(SystemExit, "opcodes differ"):
+            self.verify()
 
     def test_missing_bundle(self):
         self.path.unlink()

@@ -5,7 +5,7 @@ use crate::Result;
 use anyhow::ensure;
 use std::ptr;
 
-pub(super) fn verify(graph: &CudaGraph, expected: usize) -> Result<()> {
+pub(crate) fn verify(graph: &CudaGraph, expected: usize) -> Result<()> {
     let mut count = 0;
     // SAFETY: the freshly captured graph is live and exclusively accessed
     // on this thread. A null array queries the number of nodes.

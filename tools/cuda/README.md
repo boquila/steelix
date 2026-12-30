@@ -5,6 +5,7 @@
 | Bundled instructions | GPU support | Device crate build |
 | --- | --- | --- |
 | [General kernels](../../src/cuda/kernels.ptx) | Compute capability 7.5 or later | `sm_75`, default features |
+| [Data-dependent kernels](../../src/cuda/dynamic.ptx) | Compute capability 7.5 or later | `sm_75`, `--features dynamic` |
 | [Tensor Core kernels](../../src/cuda/tensor.ptx) | Compute capability 8.0 or later | `sm_80`, `--features tensor` |
 
 ## Rebuild after editing the Rust kernels
@@ -20,11 +21,11 @@ python tools/cuda/regenerate.py --check
 
 On Windows, start in x64 Developer PowerShell for Visual Studio. Set `LIBCLANG_PATH` and `VCPKG_ROOT` before installing and rebuilding. With an existing x64 libffi installation, set `LIBFFI_LIB_DIR` to the directory containing `ffi.lib` and `LIBFFI_BIN_DIR` to the matching DLL directory.
 
-The first run builds the compiler backend. Both builds share this crate's lockfile and Cargo cache. `--check` rebuilds both bundles and compares the text without replacing either file. Commit the generated PTX with its sources. Keep kernel argument order, types and launch dimensions in sync with the [Rust scheduler](../../src/cuda/schedule.rs).
+The first run builds the compiler backend. All builds share this crate's lockfile and Cargo cache. `--check` rebuilds every bundle and compares the text without replacing any files. Commit the generated PTX with its sources. Keep kernel argument order, types and launch dimensions in sync with the [Rust scheduler](../../src/cuda/schedule.rs).
 
 CI runs `python tools/cuda/regenerate.py --verify-sources` without installing the compiler. It checks the target GPU architecture and separate SHA-256 checksums for the device sources and generated PTX. Both checks tolerate Windows and Linux line endings. Run `--check` locally to confirm that the compiler reproduces the bundled instructions.
 
-When finished, run `cargo clean --manifest-path tools/cuda/Cargo.toml --target-dir tools/cuda/target` from the repository root to remove only the default device build cache. Leave shared caches in place. After the compiler exits, you can discard the ignored `.oxide-artifacts/`, `.steelix_kernels.oxide-pipeline.lock` and `steelix_kernels.{ll,opt.ll,ptx}` under `tools/cuda/`. Keep both tracked bundles in `src/cuda/`.
+When finished, run `cargo clean --manifest-path tools/cuda/Cargo.toml --target-dir tools/cuda/target` from the repository root to remove only the default device build cache. Leave shared caches in place. After the compiler exits, you can discard the ignored `.oxide-artifacts/`, `.steelix_kernels.oxide-pipeline.lock` and `steelix_kernels.{ll,opt.ll,ptx}` under `tools/cuda/`. Keep all tracked bundles in `src/cuda/`.
 
 ## Test
 

@@ -1,4 +1,4 @@
-//! NVIDIA CUDA backend for fixed-shape plans on Windows and Linux.
+//! NVIDIA CUDA backend for fixed and data-dependent shapes on Windows and Linux.
 //!
 //! Enable `cuda` and call `Session::builder().with_backend(steelix::cuda::Cuda)`.
 //! The driver compiles the bundled Rust kernels for the first visible GPU.
@@ -56,7 +56,9 @@ use crate::{
     Result, Tensor,
     backend::{Backend, Executable, ImportedPlan, Plan},
 };
+pub(crate) use abi::verify_signatures;
 use anyhow::{Context, ensure};
+pub(crate) use context::Restore;
 use cudarc::{
     driver::{
         CudaContext, CudaGraph, CudaModule, CudaSlice, CudaStream, LaunchConfig, PushKernelArg,
@@ -65,6 +67,8 @@ use cudarc::{
     nvrtc::Ptx,
 };
 pub use pinned::PinnedInput;
+#[cfg(test)]
+pub(crate) use residency::verify as verify_graph;
 use schedule::Launch;
 use std::{collections::HashMap, sync::Arc};
 use storage::Storage;
@@ -72,7 +76,6 @@ use storage::Storage;
 const KERNELS: &str = include_str!("kernels.ptx");
 const TENSOR: &str = include_str!("tensor.ptx");
 
-#[derive(Clone)]
 struct Device {
     ctx: Arc<CudaContext>,
     module: Arc<CudaModule>,
@@ -85,11 +88,34 @@ struct Bound {
     _caller: Option<context::Restore>,
 }
 
+// Device setup can finish on a worker. Do not retain a caller's
+// thread-local context guard across the public DynamicDevice boundary.
+#[doc(hidden)]
+pub struct DynamicContext {
+    pub(crate) ctx: Arc<CudaContext>,
+    restore: Option<Restore>,
+}
+
+fn dynamic_context(ctx: Arc<CudaContext>) -> crate::backend::DynamicDevice {
+    crate::backend::DynamicDevice::Cuda(DynamicContext { ctx, restore: None })
+}
+
+impl Drop for DynamicContext {
+    fn drop(&mut self) {
+        self.restore = Restore::bind(&self.ctx).unwrap_or_default();
+    }
+}
+
 /// Run a session on CUDA device zero. Use `CUDA_VISIBLE_DEVICES` to select the GPU.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Cuda;
 
 impl Backend for Cuda {
+    fn dynamic_device(&self) -> Result<crate::backend::DynamicDevice> {
+        let (_caller, ctx) = graph_context()?;
+        Ok(dynamic_context(ctx))
+    }
+
     fn image_workspace(&self) -> u64 {
         // Amortize graph replay and readback across dense image tiles.
         128 * 1024 * 1024
@@ -151,7 +177,7 @@ impl Cuda {
 
 // CUDA graph objects are not internally synchronized. The session uniquely
 // owns this graph, only replays it through &mut self, and waits before return.
-struct Replay(CudaGraph);
+pub(crate) struct Replay(pub(crate) CudaGraph);
 // SAFETY: moving an idle graph between threads is allowed. No shared access
 // escapes this module. cudarc rebinds the stream's context on the new thread.
 unsafe impl Send for Replay {}
@@ -205,14 +231,22 @@ fn open_context() -> Result<(context::Restore, Arc<CudaContext>)> {
     Ok((caller, ctx))
 }
 
-fn load() -> Result<Bound> {
+fn graph_context() -> Result<(Restore, Arc<CudaContext>)> {
     let (caller, ctx) = open_context()?;
     // SAFETY: each compiled plan owns disjoint buffers and uses exactly
     // one private stream. Cross-stream events cannot enter its graph.
     unsafe { ctx.disable_event_tracking() };
-    let module = ctx
-        .load_module(Ptx::from_src(KERNELS))
-        .context("could not load Steelix CUDA kernels")?;
+    Ok((caller, ctx))
+}
+
+fn fixed_module(ctx: &Arc<CudaContext>) -> Result<Arc<CudaModule>> {
+    ctx.load_module(Ptx::from_src(KERNELS))
+        .context("could not load Steelix CUDA kernels")
+}
+
+fn load() -> Result<Bound> {
+    let (caller, ctx) = graph_context()?;
+    let module = fixed_module(&ctx)?;
     Ok(Bound {
         device: Device { ctx, module },
         _caller: Some(caller),
@@ -222,7 +256,10 @@ fn load() -> Result<Bound> {
 // A host slice may be needed until the last submitted transfer completes,
 // including on a partial failure or unwind. Bind before taking any host
 // pointers. A deferred context error must not skip the stream wait.
-fn synchronized<T>(stream: &CudaStream, submit: impl FnOnce() -> Result<T>) -> Result<T> {
+pub(crate) fn synchronized<T>(
+    stream: &CudaStream,
+    submit: impl FnOnce() -> Result<T>,
+) -> Result<T> {
     struct Drain<'a> {
         stream: &'a CudaStream,
         status: &'a mut Result<(), cudarc::driver::DriverError>,

@@ -38,6 +38,8 @@ pub enum DynamicDevice {
     Cpu(usize),
     #[cfg(all(feature = "wgpu", not(target_family = "wasm")))]
     Gpu(crate::gpu::DeviceContext),
+    #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
+    Cuda(crate::cuda::DynamicContext),
 }
 
 pub trait Backend {

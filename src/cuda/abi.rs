@@ -6,6 +6,24 @@ use anyhow::{Context, bail, ensure};
 use std::collections::HashMap;
 
 pub(super) fn verify(bundles: &[&str], launches: &[Launch]) -> Result<()> {
+    let expected = launches.iter().map(|op| {
+        let pointers = op.buffers.len()
+            + usize::from(op.layout.is_some())
+            + usize::from(op.needs_index_flag());
+        (op.entry, pointers, op.params.len())
+    });
+    let expansion = launches
+        .iter()
+        .any(super::winograd::selected)
+        .then_some(("wino_expand", 1, 1));
+    let expected = expected.chain(expansion);
+    verify_signatures(bundles, expected)
+}
+
+pub(crate) fn verify_signatures(
+    bundles: &[&str],
+    expected: impl Iterator<Item = (&'static str, usize, usize)>,
+) -> Result<()> {
     let mut signatures = HashMap::new();
     for ptx in bundles {
         for entry in ptx.split(".visible .entry ").skip(1) {
@@ -37,18 +55,7 @@ pub(super) fn verify(bundles: &[&str], launches: &[Launch]) -> Result<()> {
             );
         }
     }
-    if launches.iter().any(super::winograd::selected) {
-        ensure!(
-            signatures.get("wino_expand") == Some(&(1, 1)),
-            "missing or invalid CUDA filter expansion signature"
-        );
-    }
-    for op in launches {
-        let name = op.entry;
-        let pointers = op.buffers.len()
-            + usize::from(op.layout.is_some())
-            + usize::from(op.needs_index_flag());
-        let words = op.params.len();
+    for (name, pointers, words) in expected {
         let actual = signatures
             .get(name)
             .with_context(|| format!("missing CUDA kernel {name}"))?;

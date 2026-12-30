@@ -953,6 +953,14 @@ fn attention_chain_preserves_visible_intermediates() -> Result<()> {
 #[test]
 #[ignore = "requires Vulkan with 64-bit shaders and immediate data"]
 fn changing_projection_rows_match_cpu_on_wgpu() -> Result<()> {
+    check_changing_rows(open_gpu)
+}
+
+#[cfg(any(
+    all(feature = "wgpu", not(target_family = "wasm")),
+    all(feature = "cuda", any(target_os = "linux", target_os = "windows"))
+))]
+fn check_changing_rows(open_gpu: impl Fn(&[u8]) -> Result<Session>) -> Result<()> {
     for (depth, width) in [(256, 256), (259, 260)] {
         let matrix = |name: &str, rows: usize, cols: usize, d: usize| {
             real(
@@ -1032,3 +1040,148 @@ fn shared_and_empty_attention_projections_preserve_the_unfused_result() -> Resul
     }
     Ok(())
 }
+
+fn check_grouped_signals(open: impl Fn(&[u8]) -> Result<Session>) -> Result<()> {
+    let group = || Attr {
+        name: "group".into(),
+        i: 2,
+        ..Default::default()
+    };
+    let mut down = node("Conv", &["signal", "w", "bias"], &["down"]);
+    down.attrs = vec![
+        group(),
+        list("strides", &[2]),
+        list("dilations", &[2]),
+        list("pads", &[3, 1]),
+    ];
+    let mut up = node("ConvTranspose", &["signal", "v"], &["up"]);
+    up.attrs = vec![
+        group(),
+        list("strides", &[3]),
+        list("dilations", &[2]),
+        list("pads", &[7, 0]),
+        list("output_padding", &[1]),
+    ];
+    let mut w = vec![0.; 68 * 9];
+    for (f, row) in w.as_chunks_mut::<9>().0.iter_mut().enumerate() {
+        row[f % 9] = 1.;
+    }
+    let v: Vec<_> = (0..6 * 11 * 5).map(|i| (i % 13) as f32 - 6.).collect();
+    let bytes = model(Graph {
+        inputs: vec![value("x", 1, &[1620])],
+        initializers: vec![
+            ints("shape", &[3], &[2, 6, -1]),
+            real("w", &[68, 3, 3], w),
+            real("bias", &[68], (0..68).map(|i| i as f32).collect()),
+            real("v", &[6, 11, 5], v.clone()),
+        ],
+        nodes: vec![
+            node("NonZero", &["x"], &["indices"]),
+            node("Gather", &["x", "indices"], &["active"]),
+            node("Reshape", &["active", "shape"], &["signal"]),
+            down,
+            up,
+        ],
+        outputs: vec![value("down", 1, &[2, 68, -1]), value("up", 1, &[2, 22, -1])],
+        ..Default::default()
+    });
+    let mut session = open(&bytes)?;
+    // Both paths start with 9 inner terms and 34 or 33 phase rows per group.
+    // The short replay uses direct evaluation, then we return to full tiles.
+    for width in [135usize, 1, 73] {
+        let mut x = [0.; 1620];
+        for (i, dst) in x[..12 * width].iter_mut().enumerate() {
+            *dst = (i % 79 + 1) as f32;
+        }
+        let y = session.infer(&x)?;
+        let n = width.div_ceil(2);
+        assert_eq!(y["down"].shape(), [2, 68, n]);
+        for (row, values) in y["down"].as_slice().chunks_exact(n).enumerate() {
+            let f = row % 68;
+            let c = row / 34 * 3 + f / 3 % 3;
+            for (j, &out) in values.iter().enumerate() {
+                let at = (2 * j + 2 * (f % 3)).wrapping_sub(3);
+                let sample = if at < width { x[c * width + at] } else { 0. };
+                assert_eq!(out, sample + f as f32);
+            }
+        }
+        assert_eq!(y["up"].shape(), [2, 22, width * 3]);
+        // Independent scatter with the original, unpacked ONNX filter.
+        let mut expected = vec![0.; 2 * 22 * width * 3];
+        for (c, data) in x[..12 * width].chunks_exact(width).enumerate() {
+            for f in 0..11 {
+                let row = (c / 3 * 11 + f) * width * 3;
+                let filter = (c % 6 * 11 + f) * 5;
+                for (j, &sample) in data.iter().enumerate() {
+                    for tap in 0..5 {
+                        let at = (3 * j + 2 * tap).wrapping_sub(7);
+                        if at < 3 * width {
+                            expected[row + at] += sample * v[filter + tap];
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(y["up"].as_slice(), expected);
+    }
+    Ok(())
+}
+
+fn check_last_axis_resize(open: impl Fn(&[u8]) -> Result<Session>) -> Result<()> {
+    let text = |name: &str, s: &str| Attr {
+        name: name.into(),
+        s: s.as_bytes().to_vec(),
+        ..Default::default()
+    };
+    let linear = |name: &str, mode: &str, size: &str| {
+        let mut n = node("Resize", &["active", "", "", size], &[name]);
+        n.attrs = vec![
+            text("mode", "linear"),
+            text("coordinate_transformation_mode", mode),
+        ];
+        n
+    };
+    let mut nearest = node("Resize", &["active", "", "scales"], &["nearest"]);
+    nearest.attrs = vec![
+        text("nearest_mode", "floor"),
+        text("coordinate_transformation_mode", "asymmetric"),
+    ];
+    let bytes = model(Graph {
+        inputs: vec![value("x", 1, &[5])],
+        initializers: vec![
+            ints("one", &[2], &[1, 1]),
+            ints("five", &[2], &[1, 5]),
+            real("scales", &[2], vec![1., 1.6]),
+        ],
+        nodes: vec![
+            node("NonZero", &["x"], &["indices"]),
+            node("Gather", &["x", "indices"], &["active"]),
+            nearest,
+            linear("mid", "half_pixel", "one"),
+            linear("left", "pytorch_half_pixel", "one"),
+            linear("corners", "align_corners", "five"),
+        ],
+        outputs: ["nearest", "mid", "left", "corners"]
+            .into_iter()
+            .map(|name| value(name, 1, &[1, -1]))
+            .collect(),
+        ..Default::default()
+    });
+    let mut session = open(&bytes)?;
+    let y = session.infer(&[2., 4., 0., 8., 0.])?;
+    // 1.6 differs from recomputing 4/3 from the truncated output length.
+    assert_eq!(y["nearest"].as_slice(), [2., 2., 4., 4.]);
+    assert_eq!(y["mid"].as_slice(), [4.]);
+    assert_eq!(y["left"].as_slice(), [2.]);
+    assert_eq!(y["corners"].as_slice(), [2., 3., 4., 6., 8.]);
+    Ok(())
+}
+
+#[test]
+fn grouped_signals_and_last_axis_resize() -> Result<()> {
+    check_grouped_signals(Session::from_memory)?;
+    check_last_axis_resize(Session::from_memory)
+}
+
+#[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
+mod cuda;

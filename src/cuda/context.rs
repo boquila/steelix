@@ -7,7 +7,7 @@ use cudarc::driver::{CudaContext, DriverError, result, sys};
 // guard to a different thread. Program's last field is populated only in
 // Drop, so it always runs on the thread that destroys the other fields.
 #[must_use]
-pub(super) struct Restore(());
+pub(crate) struct Restore(());
 
 impl Restore {
     // cudarc can replace the calling thread's current context during
@@ -24,7 +24,7 @@ impl Restore {
         Ok(Self(()))
     }
 
-    pub(super) fn bind(ctx: &CudaContext) -> Result<Option<Self>, DriverError> {
+    pub(crate) fn bind(ctx: &CudaContext) -> Result<Option<Self>, DriverError> {
         if result::ctx::get_current()? == Some(ctx.cu_ctx()) {
             return Ok(None);
         }

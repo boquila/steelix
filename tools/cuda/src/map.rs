@@ -21,7 +21,7 @@ fn floor(x: f32) -> f32 {
 }
 
 #[inline(always)]
-fn erf(x: f32) -> f32 {
+pub(super) fn erf(x: f32) -> f32 {
     // Near zero the subtraction in Abramowitz and Stegun 7.1.26 loses
     // significant digits. Use the first five Taylor terms in that range.
     if x.abs() < 0.25 {
@@ -51,7 +51,7 @@ fn digit(i: u32) -> u64 {
 }
 
 #[inline(always)]
-fn trig(x: f32, cosine: bool) -> f32 {
+pub(super) fn trig(x: f32, cosine: bool) -> f32 {
     if x.abs() < 1.0 {
         return if cosine {
             float::cos_approx_f32(x)

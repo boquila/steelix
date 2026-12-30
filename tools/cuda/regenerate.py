@@ -3,6 +3,7 @@
 import argparse
 import hashlib
 import os
+import re
 from pathlib import Path
 import subprocess
 
@@ -12,7 +13,20 @@ CARGO = ["cargo", "+1.99.1"]
 TARGETS = (
     (BUNDLES / "kernels.ptx", "sm_75", ()),
     (BUNDLES / "tensor.ptx", "sm_80", ("--features", "tensor")),
+    (BUNDLES / "dynamic.ptx", "sm_75", ("--features", "dynamic")),
 )
+
+
+def check_opcodes():
+    """Catch drift between the host instruction table and the CUDA constants."""
+    host = (BUNDLES.parent / "dynamic/encoding.rs").read_text(encoding="utf-8")
+    table = host.split("const OPS:", 1)[1].split(";", 1)[0]
+    names = re.findall(r'"(\w+)"', table)
+    device = (HERE / "src/dynamic.rs").read_text(encoding="utf-8")
+    module = device.split("mod op {", 1)[1].split("}", 1)[0]
+    codes = re.findall(r"const (\w+): u32 = (\d+);", module)
+    if not names or codes != [(op.upper(), str(i)) for i, op in enumerate(names)]:
+        raise SystemExit("CUDA dynamic opcodes differ from src/dynamic/encoding.rs")
 
 
 def source_stamp():
@@ -78,6 +92,7 @@ def main():
     mode.add_argument("--check", action="store_true", help="rebuild and fail if the bundled PTX differs")
     mode.add_argument("--verify-sources", action="store_true", help="verify sources and PTX without compiling")
     args = parser.parse_args()
+    check_opcodes()
     stamp = source_stamp()
     if args.verify_sources:
         for path, arch, _ in TARGETS:
@@ -88,8 +103,8 @@ def main():
         [*CARGO, "metadata", "--format-version", "1", "--locked"],
         cwd=HERE, check=True, stdout=subprocess.DEVNULL,
     )
-    # Both builds write the same intermediate. Read each immediately and
-    # finish both builds before changing either bundled file.
+    # All builds write the same intermediate. Read each immediately and
+    # finish all builds before changing the bundled files.
     outputs = {}
     for path, arch, flags in TARGETS:
         body = build(arch, *flags)

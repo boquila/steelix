@@ -1,37 +1,47 @@
-//! Open the driver and load the common kernels while the importer builds the plan.
+//! Open the driver during import. Only fixed plans need the common kernels.
 use super::{
-    Backend, Bound, Cuda, Device, Executable, ImportedPlan, Plan, Result, context::Restore, load,
+    Backend, Bound, Cuda, CudaContext, CudaModule, Device, Executable, ImportedPlan, Plan, Restore,
+    Result, fixed_module, graph_context,
 };
 use anyhow::{Context, anyhow};
 use std::cell::{Cell, OnceCell};
+use std::sync::Arc;
 use std::thread::{Builder, JoinHandle};
 
+type Job = JoinHandle<Result<Arc<CudaContext>>>;
+
 struct Opening {
-    job: Cell<Option<JoinHandle<Result<Device>>>>,
-    ready: OnceCell<Result<Device>>,
+    job: Cell<Option<Job>>,
+    ready: OnceCell<Result<Arc<CudaContext>>>,
+    fixed: OnceCell<Result<Arc<CudaModule>>>,
 }
 
 pub(super) fn start() -> Option<Box<dyn Backend>> {
     // If a worker cannot be started, the builder will use Cuda synchronously.
-    let job = Builder::new()
-        .name("steelix-cuda".to_owned())
-        // Restore the worker's context here. Only the device crosses threads.
-        .spawn(|| Ok(load()?.device))
-        .ok()?;
-    Some(Box::new(Opening::new(job)))
+    Some(Box::new(Opening::spawn().ok()?))
 }
 
 impl Opening {
-    fn new(job: JoinHandle<Result<Device>>) -> Self {
+    fn spawn() -> std::io::Result<Self> {
+        Builder::new()
+            .name("steelix-cuda".to_owned())
+            .spawn(|| {
+                // Restore the worker's context before returning its handle.
+                let (_caller, ctx) = graph_context()?;
+                Ok(ctx)
+            })
+            .map(Self::new)
+    }
+
+    fn new(job: Job) -> Self {
         Self {
             job: Cell::new(Some(job)),
             ready: OnceCell::new(),
+            fixed: OnceCell::new(),
         }
     }
 
-    fn get(&self) -> Result<Bound> {
-        // A batch retry or conditional branch can reuse the same module.
-        // Each compiled program still owns its stream, graph and buffers.
+    fn context(&self) -> Result<&Arc<CudaContext>> {
         let result = self.ready.get_or_init(|| {
             self.job
                 .take()
@@ -39,10 +49,23 @@ impl Opening {
                 .join()
                 .map_err(|_| anyhow!("CUDA device setup panicked"))?
         });
-        let device = result.as_ref().map_err(|e| anyhow!("{e:#}"))?;
-        let caller = Restore::bind(&device.ctx)?;
+        result.as_ref().map_err(|e| anyhow!("{e:#}"))
+    }
+
+    fn get(&self) -> Result<Bound> {
+        let ctx = self.context()?;
+        let caller = Restore::bind(ctx)?;
+        // Batch retries and branches share one fixed module or its error.
+        let module = self
+            .fixed
+            .get_or_init(|| fixed_module(ctx))
+            .as_ref()
+            .map_err(|e| anyhow!("{e:#}"))?;
         Ok(Bound {
-            device: device.clone(),
+            device: Device {
+                ctx: ctx.clone(),
+                module: module.clone(),
+            },
             _caller: caller,
         })
     }
@@ -52,14 +75,19 @@ impl Drop for Opening {
     fn drop(&mut self) {
         // Decoding or lowering can fail before get() is called.
         let result = self.ready.take().or_else(|| self.job.take()?.join().ok());
-        if let Some(Ok(device)) = result {
-            let _caller = Restore::bind(&device.ctx).unwrap_or_default();
-            drop(device);
+        if let Some(Ok(ctx)) = result {
+            let _caller = Restore::bind(&ctx).unwrap_or_default();
+            drop(self.fixed.take());
+            drop(ctx);
         }
     }
 }
 
 impl Backend for Opening {
+    fn dynamic_device(&self) -> Result<crate::backend::DynamicDevice> {
+        Ok(super::dynamic_context(self.context()?.clone()))
+    }
+
     fn compile(&self, plan: &Plan) -> Result<Box<dyn Executable>> {
         Cuda::direct(plan, || self.get())
     }
@@ -73,6 +101,18 @@ impl Backend for Opening {
 mod tests {
     use super::*;
     use std::{sync::mpsc, thread};
+
+    #[test]
+    #[ignore = "requires an NVIDIA CUDA device"]
+    fn only_fixed_plans_load_the_common_module() -> Result<()> {
+        let opening = Opening::spawn()?;
+        let _dynamic = opening.dynamic_device()?;
+        assert!(opening.fixed.get().is_none());
+        let first = opening.get()?;
+        let retry = opening.get()?;
+        assert!(Arc::ptr_eq(&first.device.module, &retry.device.module));
+        Ok(())
+    }
 
     #[test]
     fn import_failure_joins_the_setup_worker() {

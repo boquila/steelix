@@ -34,7 +34,7 @@ fn main() -> steelix::Result<()> {
 
 Reuse a session for a fixed input shape. Steelix keeps weights and working buffers on the GPU and replays the operations as a CUDA graph. Independent operations can run together. Steelix uses a private stream and restores the calling thread’s CUDA context after loading, running or dropping a session.
 
-CUDA supports cached attention, byte quantization and dequantization, integer matrix products, packed embedding tables and selected low-bit projections. Models with data-dependent shapes still need CPU or WGPU. Steelix reports missing drivers and unsupported operations when compiling a plan. An error in a conditional branch can surface when that branch is selected.
+CUDA supports cached attention, byte quantization and dequantization, integer matrix products, packed embedding tables and selected low-bit projections. For models whose output size depends on input values, see [data-dependent shapes](#data-dependent-shapes). Steelix reports missing drivers and unsupported operations when compiling a plan. An error in a conditional branch can surface when that branch is selected.
 
 On GPUs with compute capability 8.0 or later, eligible matrix products use Tensor Cores, dedicated hardware for multiplying matrices. Steelix packs a constant matrix only when each weight fits exactly in the 16-bit BF16 format. Nonzero weights with magnitudes below 2⁻¹²⁶ or above 2⁶⁴ stay in 32-bit floats. It splits each 32-bit input into three parts and accumulates their products in 32-bit floats. Rounding and the treatment of very small values can differ from CPU and WGPU.
 
@@ -86,7 +86,7 @@ fn main() -> steelix::Result<()> {
 
 The CPU prepares inputs before upload, including [some embedding lookups](#multiple-inputs). With a hardware adapter, each fixed-shape CUDA or WGPU run keeps intermediate tensors on the GPU after upload. The CPU submits work and waits for outputs and any index error flag.
 
-Steelix can split [batches](#batches) into separate runs. For [data-dependent shapes](#data-dependent-shapes), WGPU may ask the CPU to grow buffers and retry. CUDA requires fixed shapes.
+Steelix can split [batches](#batches) into separate runs. For [data-dependent shapes](#data-dependent-shapes), CUDA and WGPU compute shapes on the GPU. If a buffer is too small, the GPU reports the required capacity. Steelix grows the buffer, retries and reuses the space on later calls. Intermediate tensors stay on the GPU.
 
 ## Run a model
 
@@ -156,7 +156,7 @@ Use trusted graphs with nodes in dependency order. Steelix skips full schema val
 
 `Unique`, `NonZero`, `ScatterElements`, bounded `Loop` and time-major `LSTM` require opset 13+, embedded weights and FP32 or INT64 inputs and outputs. Skip `with_batch_size`. Read shapes after inference.
 
-Use CPU or Vulkan with 64-bit integer and floating-point shaders and 16 bytes of immediate data. Direct3D 12, Metal and browser WebGPU require fixed intermediate shapes.
+Use CPU, CUDA or WGPU on Vulkan. Vulkan requires 64-bit integer and floating-point shaders and 16 bytes of immediate data. Direct3D 12, Metal and browser WebGPU require fixed intermediate shapes.
 
 ## Inspect a model
 
