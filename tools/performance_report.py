@@ -750,7 +750,7 @@ def ort_cuda_method(models, *, reused=False):
         monitoring = (" GPU utilization stayed at zero during confirmed CUDA work. CPU load was sampled "
                       "throughout and GPU power was available for some trials. Other software may affect timings.")
     return (
-        f"**Throughput only.** ONNX Runtime CUDA ran separately on {dates} ({revisions}) on the same "
+        f"**Timings and output checks.** ONNX Runtime CUDA ran separately on {dates} ({revisions}) on the same "
         f"GPU, driver, graphs and inputs.{unchanged} ONNX Runtime ships separate CUDA and "
         "WebGPU builds. Both use the same release and source revision. Timings include transfers to and from host memory. "
         "Separate profiles verified GPU execution." + cpu + monitoring +
@@ -772,7 +772,7 @@ def document(results):
             )
         elif set(methods.values()) == {"file_sha256"}:
             export_check = " All file hashes matched."
-    host, rev, m = data["host"], data["revision"], data["methodology"]
+    host, m = data["host"], data["methodology"]
     api, baseline = latency_plot.gpu_backends(results)
     vulkan = host.get("ort_webgpu") == "Vulkan"
     replay = (
@@ -824,7 +824,7 @@ def document(results):
             heap_activity.append(
                 f"Steelix {device} on {name} at batch {t['batch']} made "
                 f"{sample['requests']:,} heap requests in {sample['runs']} calls. "
-                f"Rust accounted for {sample['rust_requests']:,} of them."
+                f"The Rust allocator recorded {sample['rust_requests']:,} requests in the same pass."
             )
     if heap_activity:
         heap_note += "\n\n" + " ".join(heap_activity)
@@ -873,9 +873,15 @@ def document(results):
         details = ort_cuda_details(models)
     if controls:
         order = "with separate runs as noted above"
-    build = "Benchmark" if controls else "Steelix"
-    if "steelix_control" in data and "cuda" in data and "revision" not in data["cuda"]:
-        build = "Steelix CUDA"
+
+    def build_row(key, backend, device):
+        revisions = dict.fromkeys(provenance(item, key)["revision"] for item in models)
+        links = ", ".join(f"[`{r[:7]}`](https://github.com/boquila/steelix/commit/{r})" for r in revisions)
+        return f"| Steelix {backend} {links} | {device} |"
+
+    builds = build_row("steelix", "CPU and WGPU", f'{host["steelix_gpu"]}{replay}. Shapes fixed at load.')
+    if "cuda" in data:
+        builds += "\n" + build_row("cuda", "CUDA", data["cuda"]["trials"][0]["device"])
     reproduce = (
         "[Run the benchmark](../tools/ultralytics/README.md#match-the-graphics-api) · "
         "[Redraw](../tools/ultralytics/README.md#redraw-without-inference)"
@@ -933,7 +939,7 @@ def document(results):
 | Setting | Details |
 | --- | --- |
 | System | {host["cpu"]} · {host["platform"]}. {cpu_setup(host)} |
-| {build} [`{rev[:7]}`](https://github.com/boquila/steelix/commit/{rev}) | {host["steelix_gpu"]}{replay}. Shapes fixed at load. |
+{builds}
 | ONNX Runtime `{version}` | {host.get("ort_gpu", "GPU unavailable")}. Dynamic shapes except YOLO. |
 | Same graphs and inputs | FP32 images and audio. INT64 `input_ids` and `attention_mask`. |
 | YOLO26n-seg | Unranked detections, mask prototypes. Reshape and resize constants adjusted at batches 4 and 8.{export_check} |
@@ -944,7 +950,7 @@ def document(results):
 | Checks | Absolute error ≤ `0.0001 × (1 + abs(reference))`. Tokens including padding · same limit on root mean square error across 768 values, cosine similarity ≥ 0.9999999. |
 | Timing | Median of {m["repeats"]} processes, {order}. {m["warmup"]} warm-ups, {m["runs"]} calls. Nearest-rank percentiles. Other apps active. |
 | Scope | Preloaded inputs to host outputs. Startup includes reads and device setup. Checks may warm the shader cache. |
-| Memory | Startup plus 40 calls. Windows totals local video memory for the process across adapters. The sampler waits 5 ms between queries and may miss short peaks. |
+| Memory | Loading, {m["warmup"]} warm-ups and 40 calls. Windows totals local video memory for the process across adapters. The sampler waits 5 ms between queries and may miss short peaks. |
 | Allocations | Separate Rust and [ASan](https://learn.microsoft.com/en-us/cpp/sanitizers/asan-runtime) builds, all threads. ASan resize = free + request. Controls · Rust, C, process and private heaps. |
 | ONNX Runtime | CPU requests may reuse memory. [Backing allocations](https://github.com/microsoft/onnxruntime/blob/402979a/onnxruntime/core/framework/bfc_arena.cc) include reserves, extensions and shrinkages. [WebGPU counts live buffers](https://github.com/microsoft/onnxruntime/blob/402979a/onnxruntime/core/providers/webgpu/allocator.cc#L47-L72). The benchmark does not record cumulative WebGPU allocation counts. |
 

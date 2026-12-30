@@ -181,6 +181,29 @@ class ProvenanceTests(unittest.TestCase):
         for filename in (f"{STEM}.csv", f"{STEM}.md", "cuda.md"):
             self.assertEqual((self.out / filename).read_bytes(), (DOCS / filename).read_bytes().replace(b"\r\n", b"\n"))
 
+    def test_method_pairs_each_steelix_revision_with_its_device(self):
+        from performance_report import collect
+
+        _, results = collect(self.data)
+        first = self.data["models"][0]
+        for pinned in (False, True):
+            for model, _ in results:
+                date = model["created_utc"]
+                model["steelix_control"] = dict(revision="b" * 40, created_utc=date)
+                if pinned:
+                    model["cuda"].update(revision="c" * 40, created_utc=date)
+                else:
+                    model["cuda"].pop("revision", None)
+            lines = document(results).splitlines()
+            wgpu, = [line for line in lines if line.startswith("| Steelix CPU and WGPU ")]
+            cuda, = [line for line in lines if line.startswith("| Steelix CUDA ")]
+            self.assertIn("b" * 40, wgpu)
+            self.assertIn(first["host"]["steelix_gpu"], wgpu)
+            self.assertIn("c" * 40 if pinned else first["revision"], cuda)
+            self.assertIn(first["cuda"]["trials"][0]["device"], cuda)
+            self.assertNotIn("Vulkan", cuda)
+            self.assertNotIn("command replay", cuda)
+
     def test_separate_series_keep_their_sources_in_both_csv_files_and_reports(self):
         from performance_report import compare_models
 
