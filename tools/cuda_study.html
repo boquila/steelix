@@ -101,7 +101,7 @@ footer p{max-width:95ch}.back{display:none}.tiny{font-size:12px}.list-note{borde
  <p>@CHECKS@</p>
  <p class="coverage">@COVERAGE@</p>
  <p id="host"></p>
- <p class="meta">Both passed means both met the ONNX Runtime CPU output checks. The full timing count includes output differences. ORT used default CUDA settings. Both runtimes used the same hardware, models and inputs. Other programs may affect close results. This report excludes the README study.</p>
+ <p class="meta">Both passed means both met the ONNX Runtime CPU output checks. The full timing count includes output differences. ORT used default CUDA settings. Paired timings use the same hardware, models and inputs. Other programs may affect close results. This report excludes the README study.</p>
 </header>
 <noscript>This offline report needs JavaScript to display saved results.</noscript>
 <section id="loading" class="box cap" aria-live="polite">Opening saved results…</section>
@@ -120,6 +120,7 @@ footer p{max-width:95ch}.back{display:none}.tiny{font-size:12px}.list-note{borde
    <option value="partial">Partial timing</option><option value="smaller">Smaller execution groups</option>
    <option value="same">Same ONNX file as batch 1</option>
    <option value="different">Different ONNX file from batch 1</option>
+   <option value="fullgpu">Full batch · no ORT CPU compute</option>
    <option value="cpu">ONNX Runtime CPU work</option><option value="activity">Incomplete monitoring</option>
    <option value="retry">Timing retries</option></optgroup>
    <optgroup label="Across all metrics"><option value="anyort">Any Steelix loss</option>
@@ -161,6 +162,7 @@ footer p{max-width:95ch}.back{display:none}.tiny{font-size:12px}.list-note{borde
   <p>Throughput counts all inputs processed per second, including transfers to and from the GPU. Latency covers the entire requested batch, even when processed in smaller groups. Loading includes runtime and session setup after input files have been read. It excludes process startup. First result includes loading and the first batch. Warm time is the median after warm-up.</p>
   <p>We use the median result across trials. Within each trial, p95 and p99 select calls at the 95th and 99th percentiles, sorted fastest to slowest. With 5 or 10 calls both select the slowest call. Compare batching separately against each runtime’s own batch 1.</p>
   <p>ONNX Runtime CUDA used default settings. They permit TF32, a lower-precision math mode, and can send some operations to the CPU. The CPU reference uses ONNX Runtime. Output checks include study-specific tolerances and decisions.</p>
+  <p>The full batch filter requires both runtimes to process the whole batch together and the ONNX Runtime profile to show no CPU compute operations. Data transfers are counted separately. For batching, both sizes must qualify.</p>
   <p>The checked bars use strict output tolerances. Detector cases keep raw differences even when every detection scoring at least 0.001 matched. Open the output details to see the recorded checks.</p>
   <p>Peak RAM is the process’s highest working set. The VRAM sampler checks the process’s local video memory across adapters roughly every 5 ms, so it can miss short peaks. One MiB is 1,048,576 bytes. Memory and allocation counts come from separate passes. Rust bytes include new allocations and growth on resize. Windows AddressSanitizer (ASan) counts requested heap bytes. Drivers and custom allocators can bypass the heap collector.</p>
   <p>Switch to batching to compare each runtime’s gain relative to its own batch 1. In this view the output filters include the batch 1 checks. A larger gain can still mean lower absolute throughput. Some Ultralytics models use a separate ONNX export for each batch size. Both runtimes use the same file at each size.</p>
@@ -246,6 +248,7 @@ function matches(r,f){
   case "unsupported":case "partial":return both.some(t=>t.status===f);
   case "same":case "different":return batchFile(r)===f;
   case "smaller":return both.some(t=>t.execution_batch&&t.execution_batch<r.batch);
+  case "fullgpu":return r.full_gpu_batch&&(metric!==SCALE||r.batch1_full_gpu_batch);
   case "cpu":return r.ort.cpu_nodes>0;
   case "activity":return both.some(t=>t.activity?.includes("unmonitored"));
   case "retry":return both.some(t=>t.retries>0);
@@ -379,7 +382,7 @@ function detail(){
   if(i===1)return charts+'<p class="tiny">Batch 1'+(batchFile(r)?" · "+batchFile(r)+" ONNX file":"")+" · "+sides.map(s=>full[s]+" "+num(r[s].batch1_rate)+" inputs/s "+(r[s].batch1_accuracy||"")).join(" · ")+"</p>";
   if(i===0)return charts;
   const note=name==="Warm allocations"?`<p class="tiny sp">Averages per warm call, including the full requested batch. Rust requests include allocations and resizes. For ONNX Runtime they cover only the Rust benchmark wrapper. The counters overlap.</p>
-   <p class="tiny sp">ONNX Runtime pools per call · CPU ${num(r.ort.cpu_requests_per_call)} requests, ${num(r.ort.cpu_backing_allocations_per_call)} new allocations · CUDA ${num(r.ort.cuda_requests_per_call)} requests, ${num(r.ort.cuda_backing_allocations_per_call)} new allocations. Pools can reuse existing memory.</p>`:"";
+   <p class="tiny sp">ONNX Runtime pools per call · CPU ${num(r.ort.cpu_requests_per_call)} requests, ${num(r.ort.cpu_backing_allocations_per_call)} new allocations · CUDA ${num(r.ort.cuda_requests_per_call)} requests, ${num(r.ort.cuda_backing_allocations_per_call)} new allocations. Requests can reuse existing memory without new backing allocations.</p>`:"";
   return `<details ${items.some(([k])=>k===metric)?"open":""}><summary>${name}</summary>${note}${charts}</details>`;
  }).join("");
  const extra=sides.map(s=>{

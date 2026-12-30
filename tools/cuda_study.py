@@ -19,7 +19,7 @@ import performance_report as report
 import study
 
 NOTES = [
-    "Steelix CUDA and ONNX Runtime CUDA ran separately on the same host, graphs and inputs.",
+    "Paired measurements use separate runs on the same host, graphs and inputs.",
     "Each timing metric is the median of trial values. First result includes loading. Time is ms per batch.",
     "Loading starts after reading the prepared input. It includes runtime and session setup. Process startup is excluded.",
     "Nearest-rank p95 and p99 both equal the slowest call with 5 or 10 calls per trial.",
@@ -108,9 +108,17 @@ def reduce_case(src, case, data, steelix):
     return row
 
 
+def full_gpu_batch(row, batch):
+    """Matched timed runs without sequential groups or profiled ORT CPU compute."""
+    ort = row.get("ort", {})
+    return (ort.get("cpu_nodes") == 0 and (ort.get("cuda_nodes") or 0) > 0
+            and all(row[k]["status"] == "timed" and row[k].get("execution_batch") == batch for k in SIDES))
+
+
 def compare(rows):
     for (src, name, batch), row in rows.items():
         left, right = row["steelix"], row["ort"]
+        row["full_gpu_batch"] = full_gpu_batch(row, batch)
         outcomes = gate.metric_scores("GPU", row)
         for field in ("max_abs", "outside_tolerance"):
             outcomes[field] = gate.outcome(left.get(field), right.get(field))
@@ -119,6 +127,7 @@ def compare(rows):
         if batch != 1:
             first = rows.get((src, name, 1), {})
             row["batch1_graph_sha256"] = first.get("graph_sha256")
+            row["batch1_full_gpu_batch"] = full_gpu_batch(first, 1)
             for runtime in ("steelix", "ort"):
                 base = first.get(runtime, {})
                 current = row[runtime]
@@ -203,15 +212,21 @@ def coverage_summary(cases):
         leader = "Steelix" if wins["steelix"] > wins["ort"] else "ONNX Runtime"
         count = "the only case" if len(passed) == 1 else f"{max(wins[k] for k in SIDES)} of {len(passed)} cases"
         lead = f"{leader} was faster in {count} where both outputs passed."
-    speed = (f"All timed cases ({len(timed)}) · Steelix led {raw['steelix']} · ORT led {raw['ort']} · {raw['tie']} tied"
-             if timed else "A throughput comparison requires complete timing trials for both runtimes.")
-    diffs = Counter(tuple(r[s]["accuracy"] == "DIFF" for s in SIDES) for r in timed)
-    checks = (f"Timed cases with an output difference ({len(timed) - len(passed)}) · Steelix only {diffs[True, False]} · "
-              f"ORT only {diffs[False, True]} · Both {diffs[True, True]}")
+    if timed:
+        speed = f"All timed cases ({len(timed)}) · Steelix led {raw['steelix']} · ORT led {raw['ort']} · {raw['tie']} tied"
+        diffs = Counter(tuple(r[s]["accuracy"] == "DIFF" for s in SIDES) for r in timed)
+        checks = (f"Timed cases with an output difference ({len(timed) - len(passed)}) · Steelix only {diffs[True, False]} · "
+                  f"ORT only {diffs[False, True]} · Both {diffs[True, True]}")
+    else:
+        counts = [Counter(r[k].get("accuracy") for r in cases) for k in SIDES]
+        left, right = (sum(r[k]["status"] == "timed" for r in cases) for k in SIDES)
+        speed = f"Complete timings · Steelix {left} · ORT {right}"
+        checks = "Output checks · " + " · ".join(
+            f"{name} {n['PASS']} passed, {n['DIFF']} DIFF" for name, n in zip(("Steelix", "ORT"), counts))
     # Give each case one coverage label, even when both sides are incomplete.
     gaps = Counter(next(k for k in ("unsupported", "partial", "missing") if any(r[s]["status"] == k for s in SIDES))
                    for r in cases if r["outcomes"][RATE] == "missing")
-    coverage = (f"Cases ({len(cases)}) · {len(timed)} timed · {gaps['unsupported']} unsupported · "
+    coverage = (f"Pairs ({len(cases)}) · {len(timed)} timed · {gaps['unsupported']} unsupported · "
                 f"{gaps['partial']} partial · {gaps['missing']} missing")
     ranges = [(r["steelix"]["range"], r["ort"]["range"]) for r in passed
               if all(r[s].get("range") for s in SIDES)]
@@ -238,7 +253,7 @@ def overview(report):
     cases = report["cases"]
     timed, passed, intro = coverage_summary(cases)
     larger = [r for r in cases if r["batch"] > 1]
-    unchecked = sum(any("unmonitored" in r[k].get("activity", ()) for k in ("steelix", "ort")) for r in timed)
+    unchecked = sum(any("unmonitored" in r[k].get("activity", ()) for k in SIDES) for r in cases)
     zeros = [sum(r["outcomes"].get(key) == "tie" and r["steelix"]["alloc"][key] == 0 for r in cases)
              for key in (RUST, HEAP)]
     n = len(cases)
@@ -313,9 +328,13 @@ def overview(report):
         changed = sum(1 for r in larger if r.get("batch1_graph_sha256") and r["batch1_graph_sha256"] != r["graph_sha256"])
         if changed:
             notes.append(f"{changed} of {len(larger)} larger batches use a different ONNX file from batch 1. Both runtimes use the same file at each size.")
-    cpu = sum(bool(r["ort"].get("cpu_nodes")) for r in timed)
+    pools = [r["ort"]["cuda_backing_allocations_per_call"] for r in cases
+             if r["ort"].get("cuda_requests_per_call") and "cuda_backing_allocations_per_call" in r["ort"]]
+    if pools:
+        notes.append(f"ORT CUDA pool after warm-up · Cases with requests {len(pools)} · Of those, {pools.count(0)} needed no new backing allocations.")
+    cpu = sum(bool(r["ort"].get("cpu_nodes")) for r in cases)
     if cpu or unchecked:
-        notes.append(f"ORT ran CPU operations in {cpu} timed cases. Other GPU activity was unverified in {unchecked}.")
+        notes.append(f"Cases with ORT CPU compute · {cpu}. Cases where competing GPU activity was unverified · {unchecked}.")
     rect(0, y - 9, 920, 21 * len(notes) + 22, "#F1F5F8")
     for line in notes:
         label(22, y + 14, line, 15, MUTED)

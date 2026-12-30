@@ -37,6 +37,36 @@ class ComparisonTests(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 study.main([])
 
+    def test_controls_without_a_timing_pair_report_their_checks(self):
+        baseline = dict(measured(10, accuracy="DIFF"), cuda_requests_per_call=2,
+                        cuda_backing_allocations_per_call=0, cpu_nodes=1, activity=["unmonitored"])
+        rows = compare((1, dict(status="missing", alloc={}), baseline))
+        data = dict(ort_identity={"host": {"ort_gpu": "device"}}, cases=rows)
+        svg = study.overview(data)
+        for result in (svg, study.interactive(data)):
+            self.assertIn("Complete timings · Steelix 0 · ORT 1", result)
+            self.assertIn("ORT 0 passed, 1 DIFF", result)
+            self.assertNotIn("Timed cases with an output difference (0)", result)
+        self.assertIn("1 needed no new backing allocations", svg)
+        self.assertIn("Cases with ORT CPU compute · 1", svg)
+
+    def test_full_gpu_batch_requires_both_timings_and_known_placement(self):
+        def result(batch):
+            return dict(measured(100), execution_batch=batch, cpu_nodes=0, cuda_nodes=5)
+
+        one, four = compare((1, result(1), dict(result(1), cpu_nodes=1)),
+                            (4, result(4), dict(result(4), accuracy="DIFF")))
+        self.assertFalse(one["full_gpu_batch"])
+        self.assertTrue(four["full_gpu_batch"])
+        self.assertFalse(four["batch1_full_gpu_batch"])
+        self.assertFalse(study.qualified(four))
+        for key in study.SIDES:
+            for change in (dict(execution_batch=1), dict(status="partial")):
+                row = {**four, key: dict(four[key], **change)}
+                self.assertFalse(study.full_gpu_batch(row, 4))
+        for change in (dict(cpu_nodes=None), dict(cuda_nodes=None), dict(cuda_nodes=0)):
+            self.assertFalse(study.full_gpu_batch(dict(four, ort=dict(four["ort"], **change)), 4))
+
     def test_missing_detection_checks_cannot_pass(self):
         check = dict(outputs_valid=True, outputs=[dict(name="scores", shape=[1, 300, 6], outside=0, max_abs=0.)])
         with self.assertRaisesRegex(ValueError, "Incomplete detect"):
