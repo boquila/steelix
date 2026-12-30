@@ -195,13 +195,14 @@ Every affected Steelix pose score was below 0.000046. Changing only the ONNX Run
 
 In the five-model study, ONNX Runtime gained more from batching in 17 comparisons with Steelix CPU and WGPU. Four were on CPU, eight on WebGPU with Vulkan and five on WebGPU with Direct3D 12. All 45 ties were zero allocation counts.
 
-The CUDA check recorded 116 losses across individual metrics. It compares Steelix CUDA against Steelix CPU, Steelix WGPU and the two ONNX Runtime WebGPU paths.
+The CUDA check recorded 124 losses across individual metrics.
 
+- Against ONNX Runtime CUDA, Steelix CUDA lost eight times on batch scaling. Steelix CUDA had higher throughput in all 15 cases. All 15 ONNX Runtime CUDA outputs exceeded the CPU reference limits. All 15 Steelix CUDA outputs passed.
 - Against Steelix WGPU (Vulkan), CUDA lost six times on batch scaling, once each on loading and first result, and 15 each on RAM and video memory.
 - Against Steelix CPU, CUDA lost 13 times on loading, nine on time to first result and 15 on RAM.
 - Against ONNX Runtime WebGPU (Vulkan), CUDA lost ten times on batch scaling, seven on RAM and six on video memory. On Direct3D 12 the counts were six, seven and five.
 
-The CUDA check recorded 234 ties, all at zero allocations. Neither check had a missing result or a nonzero tie in the five-model study for the backends it scored. Batch scaling measures how much faster a backend gets when it handles several inputs at once. A smaller gain can still leave it faster overall.
+The saved ONNX Runtime CUDA runs lack comparable RAM, video memory and seven allocation measurements. That leaves 135 missing comparisons across 15 cases. The CUDA check recorded 234 ties, all at zero allocations. Neither check found a nonzero tie. Batch scaling measures how much faster a backend gets when it handles several inputs at once. A smaller gain can still leave it faster overall.
 
 <details>
 <summary>Results carried forward from earlier studies</summary>

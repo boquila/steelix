@@ -60,6 +60,18 @@ class CudaGate(unittest.TestCase):
             (f"{dx} batch 1", "missing"), (f"{vk} batch 8", "missing"),
         ])
 
+    def test_cuda_supplement_reports_missing_resources_and_failed_checks(self):
+        data = fixture()
+        checks = [c for m in data["models"] for c in m["ort_cuda"]["checks"]]
+        rows = [r for r in gate.audit(data) if " vs ONNX Runtime CUDA batch " in r[0]]
+        self.assertEqual(len(checks), 15)
+        self.assertEqual(sum(status == "missing" for _, _, status in rows), 9 * len(checks))
+        self.assertEqual(sum(status == "raw differences" for _, _, status in rows),
+                         sum(not c["outputs_valid"] for c in checks))
+        for model in data["models"]:
+            del model["ort_cuda"]
+        self.assertFalse(any(" vs ONNX Runtime CUDA " in r[0] for r in gate.audit(data)))
+
     def test_audit_validates_measurements_before_scoring(self):
         data = fixture()
         rows = list(gate.audit(data))

@@ -50,6 +50,19 @@ class ComparisonTests(unittest.TestCase):
         self.assertIn("1 needed no new backing allocations", svg)
         self.assertIn("Cases with ORT CPU compute · 1", svg)
 
+    def test_profile_counts_do_not_explain_output_differences(self):
+        ort = dict(measured(100, accuracy="DIFF"), cpu_nodes=0, execution_batch=1,
+                   activity=["unmonitored"], accepted_trials=3, cpu_sampled_trials=3, power_sampled_trials=3)
+        rows = compare((1, measured(110), dict(ort, cpu_nodes=2)), (4, measured(200), ort))
+        data = dict(ort_identity={"host": {"ort_gpu": "device"}}, cases=rows)
+        for render in (study.overview, study.interactive):
+            output = render(data)
+            self.assertIn("Of 2 ORT cases marked DIFF, 1 showed no CPU compute", output)
+            self.assertIn("smaller groups · Steelix 0 · ORT 1", output)
+            self.assertIn("every accepted trial", output)
+        rows[1]["ort"]["power_sampled_trials"] = 2
+        self.assertNotIn("every accepted trial", study.overview(data))
+
     def test_full_gpu_batch_requires_both_timings_and_known_placement(self):
         def result(batch):
             return dict(measured(100), execution_batch=batch, cpu_nodes=0, cuda_nodes=5)

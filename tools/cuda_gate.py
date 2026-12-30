@@ -16,7 +16,7 @@ def gain(first, current):
 
 
 def findings(keys, rows):
-    # The report orders CUDA, WGPU, CPU, then the individual WebGPU paths.
+    # The report orders CUDA, WGPU, CPU, then the ONNX Runtime GPU paths.
     # The gate's "ort" slot also holds Steelix WGPU and CPU comparisons.
     first = {}
     for model, batch, cases in rows:
@@ -28,6 +28,8 @@ def findings(keys, rows):
             pair = {"steelix": cases[0], "ort": cases[i]}
             for case, metric, status in gate.exceptions(f"{name} batch {batch}", device, pair):
                 yield case, metric, "loss" if status == "ort" else status
+            if keys[i][0] == cuda_report.ORT_CUDA and not cases[i]["outputs_valid"]:
+                yield f"{name} batch {batch}", "ONNX Runtime CUDA output check", "raw differences"
             if batch != 1:
                 left = gain(first[model][0], cases[0])
                 right = gain(first[model][i], cases[i])
@@ -42,7 +44,7 @@ def audit(suite):
         raise ValueError("Missing CUDA comparisons. Run the five-model study with --cuda.")
     gate.validate_series(suite, final=True)
     # Use the same verified checks, trial medians and metric units as the plots.
-    yield from findings(*cuda_report.collect(suite))
+    yield from findings(*cuda_report.collect(suite, include_ort_cuda=True))
 
 
 def main():

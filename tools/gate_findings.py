@@ -40,9 +40,11 @@ def pack(source, rows, models=(), revision=None, *, include_cuda=False):
     groups = defaultdict(list)
     for (status, case), names in metrics.items():
         groups[status, tuple(sorted(names))].append(case)
-    # Both WebGPU paths share the ORT control. Neither gate scores ORT CUDA.
+    # Both WebGPU paths share the same control. Only the CUDA gate includes the timing supplement.
     compared = ("steelix", "ort", "cuda") if include_cuda else ("steelix", "ort")
     revisions = {report.provenance(m, key)["revision"] for m in models for key in compared}
+    if include_cuda:
+        revisions.update(m["ort_cuda"]["revision"] for m in models if "ort_cuda" in m)
     item = {
         "source": source,
         "revisions": sorted(revisions) or ([revision] if revision else []),

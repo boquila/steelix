@@ -27,10 +27,10 @@ class PublishedGateFindings(unittest.TestCase):
         with patch("sys.stderr"):
             self.assertEqual(gate_findings.pack("suite", [], [model])["revisions"], ["cpu-wgpu", "ort"])
             cuda = gate_findings.pack("suite", [], [model], include_cuda=True)
-            self.assertEqual(cuda["revisions"], ["cpu-wgpu", "fresh", "ort"])
+            self.assertEqual(cuda["revisions"], ["cpu-wgpu", "fresh", "ort", "overview"])
             model["cuda"] = source("cuda")
             cuda = gate_findings.pack("suite", [], [model], include_cuda=True)
-            self.assertEqual(cuda["revisions"], ["cpu-wgpu", "cuda", "ort"])
+            self.assertEqual(cuda["revisions"], ["cpu-wgpu", "cuda", "ort", "overview"])
 
     def test_findings_match_each_study(self):
         data = json.loads((DOCS / "gate-findings.json").read_bytes())
@@ -63,6 +63,8 @@ class PublishedGateFindings(unittest.TestCase):
                 models, rows = expected[name]
                 fields = ("steelix_control", "ort_control") + (("cuda",) if include_cuda else ())
                 revisions = {m.get(field, {}).get("revision", m["revision"]) for m in models for field in fields}
+                if include_cuda:
+                    revisions.update(m["ort_cuda"]["revision"] for m in models if "ort_cuda" in m)
                 self.assertEqual(study["revisions"], sorted(revisions))
                 errors = [dict(model=m["model"], **c)
                           for m in models for series in (m, m.get("windows_webgpu", {}))

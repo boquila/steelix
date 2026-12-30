@@ -249,12 +249,35 @@ COLUMNS = (
 RUST, HEAP = "rust_requests_per_call", "asan_requests_per_call"
 
 
+def context_notes(rows):
+    """Keep operator placement, output checks and system load separate."""
+    profiles = [r["ort"] for r in rows if r["ort"].get("cpu_nodes") is not None]
+    if profiles:
+        cpu = sum(x["cpu_nodes"] > 0 for x in profiles)
+        diffs = [x for x in profiles if x.get("accuracy") == "DIFF"]
+        line = f"Cases with ORT CPU compute · {cpu} of {len(profiles)}."
+        if diffs:
+            gpu = sum(x["cpu_nodes"] == 0 for x in diffs)
+            line += f" Of {len(diffs)} ORT cases marked DIFF, {gpu} showed no CPU compute."
+        yield line
+    small = [sum(r[k].get("execution_batch", r["batch"]) < r["batch"] for r in rows) for k in SIDES]
+    if any(small):
+        yield (f"Cases run in smaller groups · Steelix {small[0]} · ORT {small[1]}. "
+               "Rates and times include the full requested batch.")
+    unchecked = sum(any("unmonitored" in r[k].get("activity", ()) for k in SIDES) for r in rows)
+    if unchecked:
+        line = f"Other GPU activity could not be ruled out in {unchecked} cases."
+        timed = [r[k] for r in rows for k in SIDES if r[k].get("accepted_trials")]
+        if timed and all(t.get("cpu_sampled_trials") == t.get("power_sampled_trials") == t["accepted_trials"] for t in timed):
+            line += " CPU load and GPU power were sampled in every accepted trial."
+        yield line
+
+
 def overview(report):
     """Count cases on one common scale. Never score a missing value as a tie."""
     cases = report["cases"]
     timed, passed, intro = coverage_summary(cases)
     larger = [r for r in cases if r["batch"] > 1]
-    unchecked = sum(any("unmonitored" in r[k].get("activity", ()) for k in SIDES) for r in cases)
     zeros = [sum(r["outcomes"].get(key) == "tie" and r["steelix"]["alloc"][key] == 0 for r in cases)
              for key in (RUST, HEAP)]
     n = len(cases)
@@ -318,7 +341,7 @@ def overview(report):
         row("Batch gain ↑ · both passed", "scaling", [r for r in larger if qualified(r, "scaling")], group=True)
         row(f"Batch gain ↑ · all ({len(larger)})", "scaling", larger)
     notes = [
-        "Each case covers one study, model and batch size. ORT used default CUDA settings.",
+        "Each case covers one study, model and batch size. ORT used CUDA defaults, which allow lower-precision TF32 math.",
         "↑ Higher is better. ↓ Lower is better. First results include loading. Missing includes unsupported cases.",
         "Both passed means both runtimes met the ONNX Runtime CPU output checks. Other rows keep all readings.",
         "Rust requests include allocations and resizes. For ORT they cover only the Rust benchmark wrapper.",
@@ -333,9 +356,7 @@ def overview(report):
              if r["ort"].get("cuda_requests_per_call") and "cuda_backing_allocations_per_call" in r["ort"]]
     if pools:
         notes.append(f"ORT CUDA pool after warm-up · Cases with requests {len(pools)} · Of those, {pools.count(0)} needed no new backing allocations.")
-    cpu = sum(bool(r["ort"].get("cpu_nodes")) for r in cases)
-    if cpu or unchecked:
-        notes.append(f"Cases with ORT CPU compute · {cpu}. Cases where competing GPU activity was unverified · {unchecked}.")
+    notes.extend(context_notes(cases))
     rect(0, y - 9, 920, 21 * len(notes) + 22, "#F1F5F8")
     for line in notes:
         label(22, y + 14, line, 15, MUTED)
@@ -354,6 +375,7 @@ def interactive(report):
     return (template.replace("@LEAD@", escape(lead)).replace("@SPEED@", escape(speed))
             .replace("@CHECKS@", escape(checks)).replace("@COVERAGE@", escape(coverage))
             .replace("@TIMING@", escape(timing))
+            .replace("@CONTEXT@", escape(" ".join(context_notes(report["cases"]))))
             .replace("@DATA@", payload))
 
 
