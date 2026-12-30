@@ -257,7 +257,13 @@ def show(row):
 def ort_summary(source, name, series, check, reused):
     batch = check["batch"]
     trials = [t for t in series["trials"] if t["batch"] == batch]
-    metrics = report.metrics([report.trial_row(t) for t in trials], {}, {})
+    memory = series.get("memory", {})
+    if "allocations" in series:
+        metrics_extra = supplement.allocation_summary(source, series["allocations"], series["warmup"],
+                                                      series["binary_sha256"])
+    else:
+        metrics_extra = {}
+    metrics = report.metrics([report.trial_row(t) for t in trials], memory.get("counters", {}), {})
     low, high = metrics.pop("range")
     metrics.pop("alloc")
     outputs = check["outputs"]
@@ -266,13 +272,14 @@ def ort_summary(source, name, series, check, reused):
                 binary_sha256=series["binary_sha256"], reused="timing" if reused else "",
                 execution_batch=check.get("execution_batch", batch),
                 warmup=series.get("warmup", suite.WARMUP), runs=len(trials[0]["latency_ns"]), repeats=len(trials),
+                memory_runs=memory.get("runs"), memory_warmup=memory.get("warmup"),
                 cuda_nodes=check["provider_nodes"][supplement.PROVIDER],
                 cpu_nodes=check["provider_nodes"].get("CPUExecutionProvider", 0),
                 outputs_passed=check["outputs_valid"], outside_tolerance=sum(
                     o.get("outside_tolerance", o.get("outside", 0)) for o in outputs),
                 max_abs=max((o["max_abs"] for o in outputs if "max_abs" in o), default=None),
                 activity=",".join(sorted({t["activity"]["status"] for t in trials})),
-                low_inputs_s=low, high_inputs_s=high, **metrics)
+                low_inputs_s=low, high_inputs_s=high, **metrics, **metrics_extra)
 
 
 def ort_rows(parser, args, selected, base):
@@ -319,7 +326,10 @@ def ort_rows(parser, args, selected, base):
         anchor = next((m for m in base["models"] if "ort_cuda" in m), None)
         if anchor is None:
             parser.error("Restore the README's ONNX Runtime CUDA results to verify the runner")
-        for source, name, series, check, reused in iteration_cases.controls(others, anchor, runner, plan=args.plan):
+        for source, name, series, check, reused in iteration_cases.controls(
+                others, anchor, runner, plan=args.plan, diagnostics=args.diagnostics):
+            if reused and "memory" in series:
+                supplement.validate_memory(source, series["memory"], series["warmup"])
             if args.plan:
                 missing += not reused
             else:
@@ -358,12 +368,16 @@ def main(argv=None):
     parser.add_argument("--repeats", type=int, default=suite.TRIALS)
     parser.add_argument("--allocations", action="store_true", help="Count Rust requests in a separate build")
     parser.add_argument("--runner", type=Path, help="Use an already-built release runner")
+    parser.add_argument("--diagnostics", type=Path, metavar="DIR",
+                        help="Count allocations and Windows heap requests on new non-suite ORT CUDA cases")
     args = parser.parse_args(argv)
     if min(args.runs, args.repeats) < 1:
         parser.error("Use positive --runs and --repeats")
     if args.runner and args.allocations:
         parser.error("Omit --runner to build the separate allocation collector")
     ort = args.backend == "ort-cuda"
+    if args.diagnostics and not ort:
+        parser.error("--diagnostics requires --backend ort-cuda")
     if args.plan and not ort:
         parser.error("--plan requires --backend ort-cuda")
     if args.quick and ort:

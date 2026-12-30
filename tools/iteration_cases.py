@@ -17,6 +17,8 @@ import study
 import webgpu_trace
 from tools.ultralytics import records
 
+ARCHIVE = study.ROOT / "docs/ort-cuda.json.gz"
+
 
 def _hub():
     for name, model in suite.read_study(quick.hub.PUBLISHED).items():
@@ -120,18 +122,81 @@ def protocol(source, name, batch):
     return dict(execution_batch=execution, runs=5, warmup=2, repeats=study.REPEATS)
 
 
-def controls(selected, anchor, runner, *, plan):
-    """Keep the per-batch checkpoint as the final result. Only stage missing batches."""
+def _identity(anchor):
     pinned = anchor["ort_cuda"]
     build = {k: pinned[k] for k in ("binary_sha256", "libraries", "device", "precision", "provider_options")}
+    host = {k: anchor["host"][k] for k in (*iteration_cache.HOST_FIELDS, "ort_gpu")}
+    return dict(schema="steelix-ort-cuda-v1", host=host, build=build, ort_build=pinned["ort_build"])
+
+
+def _archived(identity):
+    data = iteration_cache.read(ARCHIVE)
+    if data is None:
+        return {}
+    rows = data.pop("cases", None)
+    if data != identity or not isinstance(rows, list):
+        raise ValueError(f"Incompatible ONNX Runtime CUDA archive {ARCHIVE}")
+    index = {}
+    for row in rows:
+        key = row["study"], row["check"]["model"], row["check"]["batch"]
+        if key in index or len(row["trials"]) != row["methodology"]["repeats"]:
+            raise ValueError(f"Duplicate or incomplete archived CUDA control for {key}")
+        index[key] = row
+    return index
+
+
+def archive(*, partial=False):
+    """Publish checked cases without staging a graph or launching a runner."""
+    models = suite.read_study(iteration_cache.PUBLISHED)["models"]
+    cuda.validate(models)
+    anchor = models[0]
+    identity = _identity(anchor)
+    selected = {}
+    for source, name, batch in sorted(catalog(("hub", "ultralytics", "other"))):
+        selected.setdefault((source, name), (None, []))[1].append(batch)
+    completed = {}
+    for source, name, series, check, reused in controls(selected, anchor, None, plan=True):
+        if not reused:
+            if not partial:
+                raise ValueError(f"Incomplete CUDA controls for {source}/{name}")
+            continue
+        warmup = series.pop("warmup")  # Already stored in the original methodology.
+        if "memory" in series:
+            cuda.validate_memory(source, series["memory"], warmup)
+        completed[source, name, check["batch"]] = series
+    previous = _archived(identity)
+    if not completed or not previous.keys() <= completed.keys():
+        raise ValueError("Refusing to publish an empty archive or drop recorded CUDA controls")
+    if completed != previous:
+        iteration_cache.write(ARCHIVE, dict(identity, cases=list(completed.values())))
+    return len(completed)
+
+
+def controls(selected, anchor, runner, *, plan, diagnostics=None):
+    """Resolve local and published controls before staging only missing batches."""
+    pinned = anchor["ort_cuda"]
+    identity = _identity(anchor)
+    archived = _archived(identity)
+    build = identity["build"]
     key = cuda.digest([build, pinned["ort_build"], cuda.control_host(anchor)])
     published = catalog(source for source, _ in selected)
+
+    @cache
+    def collectors():
+        return cuda.allocation_runners(diagnostics, anchor, runner)
+
     live = None
     for (source, name), (assets, batches) in selected.items():
         pending = {}
         for batch in batches:
             path = iteration_cache.ROOT / source / name / "ort-cuda" / f"{batch}.json.gz"
             saved = iteration_cache.read(path)
+            original = archived.get((source, name, batch))
+            if original is not None and saved != original:
+                # A local interruption may have left a strict prefix of these same trials.
+                if saved is not None and saved != dict(original, trials=original["trials"][:len(saved["trials"])]):
+                    raise ValueError(f"Conflicting local and archived CUDA controls at {path}")
+                saved = original
             method = protocol(source, name, batch)
             inputs = published.get((source, name, batch), {}).get("inputs")
             if saved:
@@ -144,10 +209,14 @@ def controls(selected, anchor, runner, *, plan):
                         or len(trials) > method["repeats"] or check["execution_batch"] != method["execution_batch"]
                         or (saved["study"], check["model"], check["batch"]) != (source, name, batch)):
                     raise ValueError(f"Recorded CUDA control changed at {path}")
+                if "allocations" in saved:
+                    cuda.allocation_summary(source, saved["allocations"], method["warmup"],
+                                            pinned["binary_sha256"], pending=not trials)
                 webgpu_trace.validate(check, (source, name, batch), gpu=cuda.PROVIDER)
                 for i, row in enumerate(trials, 1):
                     benchmark_load.validate_activity(row["activity"])
                     if (row["trial"] != i or not valid_timing(row, method["runs"])
+                            or row.get("memory") is not None or row.get("allocation_counters") is not None
                             or (row["model"], row["batch"], row["backend"], row["runtime"]) != (name, batch, "cuda", "ort")
                             or row["device"] != "CUDA device 0" or row["execution_batch"] != method["execution_batch"]):
                         raise ValueError(f"Incomplete CUDA trial at {path}")
@@ -180,5 +249,5 @@ def controls(selected, anchor, runner, *, plan):
                 reference = references / str(batch) / f"{name}.ort-cpu.npz"
                 token = cuda.digest([key, source, method, cases[batch]])
                 cuda.run_case(model, batch, runner, folder, answers[batch], reference, path, token,
-                              source=source, stamp=stamp)
+                              source=source, stamp=stamp, diagnostics=collectors if diagnostics else None)
                 yield source, name, record, record["checks"][0], False

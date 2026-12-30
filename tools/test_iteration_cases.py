@@ -1,5 +1,8 @@
 """Verify the offline study index without preparing inputs or running models."""
 from collections import Counter
+import io
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
@@ -55,6 +58,88 @@ class IterationCasesTests(unittest.TestCase):
         with patch.object(cases.suite, "read_study", return_value=archive):
             with self.assertRaisesRegex(ValueError, "feeds or output signatures changed"):
                 cases.catalog(["other"])
+
+
+class ControlArchiveTests(unittest.TestCase):
+    def setUp(self):
+        root = Path(self.enterContext(TemporaryDirectory()))
+        self.enterContext(patch.object(cases, "ARCHIVE", root / "ort-cuda.json.gz"))
+        self.enterContext(patch.object(cases.iteration_cache, "ROOT", root / "local"))
+        self.enterContext(patch.object(cases.cuda, "identity", side_effect=AssertionError("unexpected device")))
+        self.enterContext(patch.object(cases.quick, "prepare", side_effect=AssertionError("unexpected staging")))
+        self.anchor = cases.suite.read_study(cases.iteration_cache.PUBLISHED)["models"][0]
+        self.inputs = {k: v for k, v in cases.catalog(["other"]).items() if k[1] == "minilm" and k[2] != 8}
+        self.enterContext(patch.object(cases, "catalog", return_value=self.inputs))
+        self.folder = cases.iteration_cache.ROOT / "other/minilm/ort-cuda"
+        self.saved = self.save_case(1)
+
+    def save_case(self, batch):
+        source, name = "other", "minilm"
+        inputs = self.inputs[source, name, batch]["inputs"]
+        method = cases.protocol(source, name, batch)
+        pinned = self.anchor["ort_cuda"]
+        key = cases.cuda.digest([cases._identity(self.anchor)["build"], pinned["ort_build"],
+                                 cases.cuda.control_host(self.anchor)])
+        token = cases.cuda.digest([key, source, method, inputs])
+        check = dict(pinned["checks"][0], model=name, batch=batch, execution_batch=batch)
+        saved = {k: pinned[k] for k in ("created_utc", "revision", "ort_build", "binary_sha256", "device")}
+        saved.update(study=source, inputs=inputs, methodology=method, check=check,
+                     key=cases.cuda.digest([token, name, batch, check["reference_sha256"]]),
+                     trials=[dict(t, model=name, execution_batch=batch) for t in pinned["trials"] if t["batch"] == batch],
+                     memory=dict(runs=40, warmup=10, counters=dict(peak_rss_bytes=100, peak_dedicated_vram_bytes=80,
+                                                                  gpu_samples=3)))
+        cases.iteration_cache.write(self.folder / f"{batch}.json.gz", saved)
+        return saved
+
+    def results(self, *batches, plan=False):
+        return list(cases.controls({("other", "minilm"): (None, batches)}, self.anchor, None, plan=plan))
+
+    def test_complete_and_partial_archives_replay_without_assets_or_runner(self):
+        import iterate
+
+        with self.assertRaisesRegex(ValueError, "Incomplete"):
+            cases.archive()
+        self.assertFalse(cases.ARCHIVE.exists())
+        self.assertEqual(cases.archive(partial=True), 1)
+        with patch.object(cases.iteration_cache, "ROOT", self.folder / "empty"):
+            self.assertEqual([r[-1] for r in self.results(1, 4, plan=True)], [True, False])
+            self.assertEqual(self.results(1)[0][2], dict(self.saved, warmup=10))
+        second = self.save_case(4)
+        self.assertEqual(cases.archive(), 2)
+        self.assertEqual(cases.iteration_cache.read(cases.ARCHIVE)["cases"], [self.saved, second])
+        args = ["minilm", "--study", "other", "--backend", "ort-cuda", "--batches", "1", "4"]
+        with (patch.object(cases.iteration_cache, "ROOT", self.folder / "empty"),
+              patch.object(cases.cuda, "RUNNER", None), patch("sys.stdout", new_callable=io.StringIO) as out):
+            self.assertEqual(iterate.main([*args, "--plan"]), 0)
+            self.assertIn("2 recorded | 0 pending", out.getvalue())
+            self.assertFalse(cases.iteration_cache.ROOT.exists())
+            self.assertEqual(iterate.main(args), 0)
+            self.assertIn("2 reused timings", out.getvalue())
+            self.assertEqual(cases.archive(), 2)
+
+    def test_local_prefix_is_reusable_but_changed_trials_and_builds_are_rejected(self):
+        cases.archive(partial=True)
+        partial = dict(self.saved, trials=self.saved["trials"][:1])
+        path = self.folder / "1.json.gz"
+        cases.iteration_cache.write(path, partial)
+        self.assertEqual(self.results(1)[0][2]["trials"], self.saved["trials"])
+        self.assertEqual(cases.iteration_cache.read(path), partial)
+        for target, change in [(self.anchor["host"], dict(cpu="other")),
+                               (self.anchor["ort_cuda"], dict(libraries={}))]:
+            with patch.dict(target, change), self.assertRaisesRegex(ValueError, "Incompatible"):
+                self.results(1, plan=True)
+        partial["trials"][0]["elapsed_ns"] += 1
+        cases.iteration_cache.write(path, partial)
+        with self.assertRaisesRegex(ValueError, "Conflicting"):
+            self.results(1)
+
+    def test_broken_archive_does_not_schedule_replacement_measurements(self):
+        cases.archive(partial=True)
+        data = cases.iteration_cache.read(cases.ARCHIVE)
+        for rows in ([self.saved, self.saved], [dict(self.saved, trials=[])]):
+            cases.iteration_cache.write(cases.ARCHIVE, dict(data, cases=rows))
+            with self.assertRaisesRegex(ValueError, "Duplicate or incomplete"):
+                self.results(1)
 
 
 if __name__ == "__main__":

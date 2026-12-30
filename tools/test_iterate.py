@@ -22,6 +22,7 @@ class IterateTests(unittest.TestCase):
         self.enterContext(patch.object(iterate.suite, "RAW", root / "measurements.json"))
         self.enterContext(patch.object(iterate.supplement, "DEFAULT", root / "with-ort-cuda.json"))
         self.enterContext(patch.object(iterate.supplement, "RUNNER", root / "ort-bench"))
+        self.enterContext(patch("iteration_cases.ARCHIVE", root / "ort-cuda.json.gz"))
         self.enterContext(patch.object(iterate.cache, "ROOT", root / "results"))
         self.enterContext(patch.object(iterate.quick, "CACHE", root / "references"))
         self.enterContext(patch.object(iterate.suite, "command", return_value="a" * 40))
@@ -197,9 +198,10 @@ class IterateTests(unittest.TestCase):
         for mock in (self.build, gpu, self.prepare, self.launch, self.activity):
             mock.assert_not_called()
 
-    def test_ort_cuda_resumes_the_remaining_trials_and_skips_completed_models(self):
+    def mock_ort_cuda(self, platform):
         import iteration_cases
 
+        self.enterContext(patch.object(iterate.supplement, "os")).name = platform
         inputs = iteration_cases.catalog(["hub", "ultralytics", "other"])
         runner = iterate.supplement.RUNNER
         runner.write_bytes(b"test")
@@ -223,6 +225,10 @@ class IterateTests(unittest.TestCase):
 
         self.prepare.side_effect = prepare
         self.launch.side_effect = launch
+        return runner, gpu
+
+    def test_ort_cuda_resumes_the_remaining_trials_and_skips_completed_models(self):
+        runner, gpu = self.mock_ort_cuda("posix")
         args = ["OWL", "yolo26n", "minilm", iterate.study.GEMMA, "--backend", "ort-cuda", "--batches", "4"]
         statuses = iter(["unmonitored", "possible_conflict"])
         self.activity.side_effect = lambda run, **kw: (run(), dict(status=next(statuses), attempts=[]))
@@ -235,6 +241,8 @@ class IterateTests(unittest.TestCase):
         self.assertEqual([c.kwargs["sequential"] for c in self.launch.call_args_list], [True]*4 + [False]*10)
         self.assertEqual(self.check.call_count, 3)
         self.assertEqual([r["execution_batch"] for r in self.latest()], ["4", "1", "4", "4"])
+        self.assertTrue(all(not r["ram"] and not r["vram"] for r in self.latest()))
+        iterate.supplement.os.name = "nt"  # Never backfill archived controls.
         runner.unlink()
         for mock in (gpu, self.prepare, self.launch, self.activity):
             mock.reset_mock()
@@ -242,6 +250,141 @@ class IterateTests(unittest.TestCase):
         self.assertTrue(all(r["reused"] == "timing" for r in self.latest()))
         for mock in (self.build, gpu, self.prepare, self.launch, self.activity):
             mock.assert_not_called()
+
+    def test_new_windows_controls_checkpoint_memory_before_timing(self):
+        runner, gpu = self.mock_ort_cuda("nt")
+        args = ["OWL", "yolo26n", "minilm", "--backend", "ort-cuda", "--batches", "4"]
+        self.activity.side_effect = RuntimeError("interrupted")
+        with self.assertRaisesRegex(RuntimeError, "interrupted"):
+            iterate.main(args)
+        path = iterate.cache.ROOT / "hub/OWL/ort-cuda/4.json.gz"
+        saved = iterate.cache.read(path)
+        self.assertEqual(saved["trials"], [])
+        self.assertEqual(saved["memory"]["counters"]["gpu_samples"], 3)
+        self.activity.side_effect = self.guard
+        self.assertEqual(iterate.main(args), 0)
+        memory = [c for c in self.launch.call_args_list if c.args[4] == "memory"]
+        self.assertEqual([(c.args[0], c.args[5], c.kwargs["warmup"], c.kwargs["sequential"]) for c in memory],
+                         [("OWL", 5, 2, True), ("yolo26n", 10, 3, False), ("minilm", 40, 10, False)])
+        self.assertTrue(all(not c.kwargs["save"] and not c.kwargs["profile"] for c in memory))
+        complete = iterate.cache.read(path)
+        self.assertEqual(complete["memory"], saved["memory"])
+        self.assertEqual(len(complete["trials"]), 5)
+        self.assertTrue(all(t["memory"] is None for t in complete["trials"]))
+        runner.unlink()
+        self.launch.reset_mock()
+        gpu.reset_mock()
+        self.assertEqual(iterate.main(args), 0)
+        self.assertEqual([(r["memory_runs"], r["memory_warmup"]) for r in self.latest()],
+                         [("5", "2"), ("10", "3"), ("40", "10")])
+        self.assertTrue(all((float(r["ram"]), float(r["vram"])) == (1, 2) for r in self.latest()))
+        counters = saved["memory"]["counters"]
+        missing = dict(counters, peak_dedicated_vram_bytes=None, gpu_samples=0)
+        iterate.cache.write(path, dict(complete, memory=dict(saved["memory"], counters=missing)))
+        self.assertEqual(iterate.main(args), 0)
+        self.assertEqual(self.latest()[0]["vram"], "")
+        for invalid in (dict(runs=99), dict(warmup=0), dict(counters=None),
+                        dict(counters=dict(counters, gpu_samples=0)), dict(counters=dict(counters, rss_bytes=-1))):
+            iterate.cache.write(path, dict(complete, memory=dict(saved["memory"], **invalid)))
+            with self.assertRaisesRegex(ValueError, "memory"):
+                iterate.main(args)
+        self.launch.assert_not_called()
+        gpu.assert_not_called()
+
+    def test_ort_cuda_diagnostics_are_separate_and_only_for_new_cases(self):
+        counts = iterate.suite.heap_counts
+        runner, gpu = self.mock_ort_cuda("nt")
+        args = ["OWL", "yolo26n", "minilm", "--backend", "ort-cuda", "--batches", "4",
+                "--diagnostics", str(runner.parent)]
+        plain, heap, dll = (runner.with_name(f) for f in ("ort-allocations.exe", "ort-heap.exe", "asan.dll"))
+        for path in (plain, heap, dll):
+            path.write_bytes(path.name.encode())
+        runtime = self.enterContext(patch.object(counts, "runtime", return_value=dll))
+        original = self.launch.side_effect
+        interrupted = True
+
+        def launch(name, binary, batch, backend, mode, runs, **kw):
+            nonlocal interrupted
+            info, version = original(name, binary, batch, backend, mode, runs, **kw)
+            if mode != "allocations":
+                return info, version
+            self.assertFalse(kw["save"] or kw["profile"])
+            self.assertEqual(kw["asan"], dll if binary == heap else None)
+            self.assertEqual(kw["sequential"], name == "OWL")
+            before = dict(NumAllocs="6", NumArenaExtensions="2", NumArenaShrinkages="0", NumReserves="0")
+            after = dict(NumAllocs="19", NumArenaExtensions="1", NumArenaShrinkages="1", NumReserves="3")
+            info["allocation_counters"] = dict(allocations=7, reallocations=0, deallocations=7, bytes_allocated=73,
+                                               native_before=dict(cpu=before, cuda=before),
+                                               native_after=dict(cpu=before, cuda=after))
+            if binary == heap:
+                if interrupted:
+                    interrupted = False
+                    heap.write_bytes(b"changed")
+                info["allocation_counters"].update(allocations=9, heap=dict(
+                    collector=counts.COLLECTOR, controls=counts.CONTROLS, runtime_sha256=iterate.study.digest(dll),
+                    runs=runs, requests=12, frees=12, bytes=100, rust_requests=9, rust_frees=7))
+            return info, version
+
+        self.launch.side_effect = launch
+        with self.assertRaisesRegex(ValueError, "changed CUDA allocation diagnostics"):
+            iterate.main(args)
+        path = iterate.cache.ROOT / "hub/OWL/ort-cuda/4.json.gz"
+        partial = iterate.cache.read(path)
+        self.assertNotIn("heap", partial["allocations"]["counters"])
+        self.assertEqual(partial["trials"], [])
+        with self.assertRaisesRegex(ValueError, "Changed CUDA diagnostic binaries"):
+            iterate.main(args)
+        heap.write_bytes(heap.name.encode())
+        with patch.object(iterate.study, "digest", wraps=iterate.study.digest) as digest:
+            self.assertEqual(iterate.main(args), 0)
+            for exe in (plain, heap):
+                self.assertEqual(sum(call.args[0] == exe for call in digest.call_args_list), 1)
+        passes = [(c.args[1], c.args[5], c.kwargs["warmup"]) for c in self.launch.call_args_list
+                  if c.args[4] == "allocations"]
+        self.assertEqual(passes, [(plain, 5, 2), (heap, 5, 2), (heap, 5, 2), (plain, 10, 3), (heap, 10, 3),
+                                  (plain, 100, 10), (heap, 100, 10)])
+        self.assertEqual([r["allocation_runs"] for r in self.latest()], ["5", "10", "100"])
+        for row in self.latest():
+            self.assertEqual((row["rust_allocations"], row["asan_requests"], row["ort_cpu_requests"],
+                              row["ort_cuda_requests"], row["ort_cuda_backing_allocations"]),
+                             ("7", "12", "0", "13", "3"))
+            self.assertEqual(row["allocation_binary_sha256"], iterate.study.digest(plain))
+            self.assertEqual(row["heap_binary_sha256"], iterate.study.digest(heap))
+        for binary in (runner, plain, heap, dll):
+            binary.unlink()
+        for mock in (self.launch, self.prepare, runtime, gpu):
+            mock.reset_mock()
+        self.assertEqual(iterate.main(args), 0)
+        saved = iterate.cache.read(path)
+        self.assertTrue(all(t["allocation_counters"] is None for t in saved["trials"]))
+        counters = saved["allocations"]["counters"]
+        counters["native_after"]["cuda"]["NumAllocs"] = "0"
+        iterate.cache.write(path, saved)
+        with self.assertRaisesRegex(ValueError, "arena deltas"):
+            iterate.main(args)
+        counters["native_before"]["cuda"] = counters["native_after"]["cuda"] = None
+        iterate.cache.write(path, saved)
+        self.assertEqual(iterate.main(args), 0)
+        self.assertEqual(self.latest()[0]["ort_cuda_requests"], "")
+        counters["heap"]["controls"]["empty"][0] = 1
+        iterate.cache.write(path, saved)
+        with self.assertRaisesRegex(ValueError, "heap calibration"):
+            iterate.main(args)
+        for mock in (self.launch, self.prepare, runtime, gpu):
+            mock.assert_not_called()
+
+    def test_ort_cuda_diagnostics_do_not_backfill_existing_controls(self):
+        runner, gpu = self.mock_ort_cuda("nt")
+        args = ["OWL", iterate.study.GEMMA, "--backend", "ort-cuda", "--batches", "4"]
+        self.assertEqual(iterate.main(args), 0)
+        runner.unlink()
+        self.launch.reset_mock()
+        gpu.reset_mock()
+        with patch.object(iterate.suite.heap_counts, "runtime", side_effect=AssertionError):
+            self.assertEqual(iterate.main([*args, "--diagnostics", str(runner.parent)]), 0)
+        self.assertTrue(all("allocation_runs" not in row for row in self.latest()))
+        gpu.assert_not_called()
+        self.launch.assert_not_called()
 
     def test_ort_cuda_reuses_gemma_without_local_binaries_or_hardware(self):
         name = iterate.study.GEMMA

@@ -157,10 +157,14 @@ For new models, the two WebGPU paths run the same executable with default operat
 Preview missing timings without running models. Remove `--plan` to measure only those cases.
 
 ```sh
-python tools/iterate.py --backend ort-cuda --all --plan
+python tools/iterate.py --backend ort-cuda --all --batches 1 2 4 8 --plan
 ```
 
-Batch 1 is the default. Add `--batches 1 4 8` or restrict the sweep with `--study`. Each study keeps its original inputs and trial counts. The same model name can refer to different graphs or inputs across studies. Completed cases skip preparation entirely. Interrupted cases resume at the next missing trial. Each new case checks output accuracy and CPU use separately from timing. The summary goes to `.steelix-local/data/iterations/latest.csv`.
+The command above covers all published batch sizes, including batch 2 on Hub. Omit `--batches` for batch 1 or restrict the sweep with `--study`. Each study keeps its original inputs and trial counts. The same model name can refer to different graphs or inputs across studies.
+
+Completed cases skip preparation. Interrupted cases resume at the first missing pass. New cases check output accuracy and record which operators ran on the CPU. The timing pass checks for competing workloads. The summary goes to `.steelix-local/data/iterations/latest.csv`.
+
+On Windows, new cases outside the README also measure peak RAM and GPU memory in a separate process. Add `--diagnostics DIR` to count allocations. Supply the two separate ONNX Runtime CUDA builds `ort-allocations.exe` and `ort-heap.exe` in that directory with the matching provider libraries. Timing still uses the original executable. The CSV gives the call count and separate totals for the Rust wrapper, ONNX Runtime memory pools and the Windows heap. These counters overlap. Blank cells mean the counter was unavailable.
 
 The README uses the default CUDA provider. The benchmark calls the native ONNX Runtime API with host inputs and outputs, eight CPU threads, no provider options, and normal CPU fallback. [TF32 is allowed by default](https://onnxruntime.ai/docs/execution-providers/CUDA-ExecutionProvider.html#use_tf32). Separate profiles check where the operators ran. Asterisks mark differences from the CPU reference. Those timings still count when selecting the fastest ONNX Runtime GPU backend.
 

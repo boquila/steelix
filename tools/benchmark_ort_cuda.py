@@ -19,6 +19,8 @@ from benchmark_io import save_study as save, valid_timing
 
 PROVIDER = "CUDAExecutionProvider"
 PROFILE = "FP32 inputs (CUDA defaults, TF32 allowed)"
+# Match the other studies' memory passes. Ordinary Hub models use one timing-length pass.
+MEMORY_RUNS = {"hub": 5, "ultralytics": 10, "other": 40}
 CUDA_DLLS = ("cublas64_13.dll", "cublasLt64_13.dll", "cudart64_13.dll", "cudnn64_9.dll")
 DEFAULT = suite.CACHE / "with-ort-cuda.json"
 PUBLISHED = suite.ROOT / "docs/performance-comparison.json"
@@ -208,22 +210,110 @@ def runner_stamp(binary):
     return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns
 
 
-def run_case(model, batch, binary, folder, expected, reference, pending, study_key, *, source="suite", stamp=None):
+def validate_memory(source, measurement, warmup):
+    """Keep unavailable Windows counters missing and reject malformed peaks."""
+    from cuda_report import validate_counters
+
+    if (not isinstance(measurement, dict) or type(measurement.get("runs")) is not int
+            or measurement["runs"] != MEMORY_RUNS[source] or type(measurement.get("warmup")) is not int
+            or measurement["warmup"] != warmup or not isinstance(raw := measurement.get("counters"), dict)
+            or not {"peak_rss_bytes", "peak_dedicated_vram_bytes"} <= raw.keys()
+            or type(raw.get("gpu_samples")) is not int or raw["gpu_samples"] < 0):
+        raise ValueError(f"Invalid ONNX Runtime CUDA memory pass for {source}")
+    validate_counters(dict(memory=raw, allocation_counters=None))
+    rss = raw.get("rss_bytes")
+    if rss is not None and (type(rss) is not int or not 0 < rss <= (raw["peak_rss_bytes"] or 0)):
+        raise ValueError(f"Invalid ONNX Runtime CUDA memory usage for {source}")
+
+
+ALLOCATION_RUNS = {"hub": 5, "ultralytics": 10, "other": 100}
+
+
+def allocation_runners(folder, anchor, runner):
+    """Resolve the separate collectors only for a new non-suite CUDA case."""
+    plain, heap = ((folder / f"ort-{mode}.exe").resolve(strict=True) for mode in ("allocations", "heap"))
+    dll = suite.heap_counts.runtime()
+    if not dll or plain.parent != heap.parent:
+        raise ValueError("CUDA diagnostics need both runners together and the MSVC ASan runtime")
+    stamps = {exe: runner_stamp(exe) for exe in (plain, heap)}
+    # The timing runner already verified the (often large) provider libraries.
+    if plain.parent == runner.parent:
+        sha = study.digest(plain)
+    else:
+        live = identity(plain, anchor)
+        if live["libraries"] != anchor["ort_cuda"]["libraries"]:
+            raise ValueError("CUDA diagnostics changed the ONNX Runtime provider")
+        sha = live["binary_sha256"]
+    hashes = dict(allocation_binary_sha256=sha, heap_binary_sha256=study.digest(heap),
+                  asan_runtime_sha256=study.digest(dll))
+    return plain, heap, dll, hashes, stamps
+
+
+def allocation_summary(source, measurement, warmup, timing_sha, *, pending=False):
+    """Raw totals for each pass. Rust, arena and ASan requests overlap."""
+    from cuda_report import validate_counters
+
+    runs = ALLOCATION_RUNS[source]
+    fields = ("allocation_binary_sha256", "heap_binary_sha256", "asan_runtime_sha256")
+    if (not isinstance(measurement, dict) or type(measurement.get("runs")) is not int
+            or measurement["runs"] != runs or type(measurement.get("warmup")) is not int
+            or measurement["warmup"] != warmup or not isinstance(c := measurement.get("counters"), dict)
+            or any(not isinstance(measurement.get(k), str) or not re.fullmatch("[0-9a-f]{64}", measurement[k])
+                   for k in fields)
+            or len({timing_sha, *(measurement[k] for k in fields)}) != 4 or c.get("total_allocations") is not None):
+        raise ValueError("Invalid CUDA allocation diagnostic metadata")
+    validate_counters(dict(memory=None, allocation_counters=c))
+    totals = dict(allocation_runs=runs, allocation_warmup=warmup, **{k: measurement[k] for k in fields})
+    for k in ("allocations", "reallocations", "deallocations", "bytes_allocated"):
+        totals["rust_" + k] = c[k]
+    keys = ("NumAllocs", "NumArenaExtensions", "NumArenaShrinkages", "NumReserves")
+    snapshots = c.get("native_before"), c.get("native_after")
+    if not all(isinstance(s, dict) and {"cpu", "cuda"} <= s.keys() for s in snapshots):
+        raise ValueError("Missing CUDA diagnostic arena snapshot")
+    for device in ("cpu", "cuda"):
+        before, after = (s[device] for s in snapshots)
+        if before in (None, {}) and after in (None, {}):
+            continue
+        if any(not isinstance(s, dict) or not re.fullmatch("[0-9]+", str(s.get(k)))
+               for s in (before, after) for k in keys):
+            raise ValueError("Invalid CUDA diagnostic arena snapshot")
+        requests, extensions, shrinks, reserves = (int(after[k]) - int(before[k]) for k in keys)
+        if min(requests, extensions + shrinks, shrinks, reserves) < 0:
+            raise ValueError("Invalid CUDA diagnostic arena deltas")
+        totals[f"ort_{device}_requests"] = requests
+        totals[f"ort_{device}_backing_allocations"] = extensions + shrinks + reserves
+    if pending and "heap" not in c:
+        return totals
+    heap = c.get("heap")
+    if not isinstance(heap, dict) or heap.get("runtime_sha256") != measurement["asan_runtime_sha256"]:
+        raise ValueError("Missing or changed CUDA diagnostic heap runtime")
+    suite.heap_counts.counts(heap, runs)
+    totals.update(asan_requests=heap["requests"], asan_frees=heap["frees"], asan_requested_bytes=heap["bytes"])
+    return totals
+
+
+def run_case(model, batch, binary, folder, expected, reference, pending, study_key,
+             *, source="suite", stamp=None, diagnostics=None):
     import iteration_cache
 
     method = model["methodology"]
     runs, repeats = method["runs"], method["repeats"]
     sequential = method.get("execution_batch", batch) != batch
 
-    def run(save):
-        info, version = suite.launch(model["model"], binary, batch, "cuda", "timing",
-                                     1 if save else runs, save=save, profile=save, cache=folder,
+    def run(save=False, mode="timing", count=runs, *, runner=binary, asan=None):
+        info, version = suite.launch(model["model"], runner, batch, "cuda", mode,
+                                     1 if save else count, save=save, profile=save, cache=folder, asan=asan,
                                      warmup=method["warmup"], sequential=sequential)
+        if mode == "allocations":
+            if info["memory"] is not None or runner_stamp(runner) != stamps[runner]:
+                raise ValueError("Mixed or changed CUDA allocation diagnostics")
+        elif info.get("allocation_counters") is not None:
+            raise ValueError("Allocation counters require a separate process")
         if info["device"] != "CUDA device 0":
             raise ValueError("ONNX Runtime did not select the expected CUDA device")
         if record.setdefault("ort_build", version) != version:
             raise ValueError("ONNX Runtime build changed during timing")
-        info.update(model=model["model"], batch=batch, runtime="ort", backend="cuda", mode="timing",
+        info.update(model=model["model"], batch=batch, runtime="ort", backend="cuda", mode=mode,
                     cpu_fallback_allowed=True)
         if source != "suite":
             info["execution_batch"] = method["execution_batch"]
@@ -252,6 +342,12 @@ def run_case(model, batch, binary, folder, expected, reference, pending, study_k
         if source != "suite":
             result.update(study=source, inputs=model["inputs"][str(batch)], methodology=method,
                           binary_sha256=record["binary_sha256"], device=record["device"])
+            if "memory" in record:
+                result["memory"] = record["memory"]
+            if "allocations" in record:
+                allocation_summary(source, record["allocations"], method["warmup"], record["binary_sha256"],
+                                   pending=not rows)
+                result["allocations"] = record["allocations"]
         iteration_cache.write(pending, result)
 
     saved = iteration_cache.read(pending)
@@ -277,10 +373,45 @@ def run_case(model, batch, binary, folder, expected, reference, pending, study_k
             record["revision"] = saved["revision"]
         check, rows = saved["check"], saved["trials"]
         verify()
+        if source != "suite" and "memory" in saved:
+            validate_memory(source, saved["memory"], method["warmup"])
+            record["memory"] = saved["memory"]
+        if source != "suite" and "allocations" in saved:
+            record["allocations"] = saved["allocations"]
+
+    # Never backfill an existing timing. The Windows sampler runs in its own process.
+    if source != "suite" and os.name == "nt" and not rows and "memory" not in record:
+        count = MEMORY_RUNS[source]
+        info = run(mode="memory", count=count)
+        measurement = dict(runs=count, warmup=method["warmup"], counters=info["memory"])
+        validate_memory(source, measurement, method["warmup"])
+        record["memory"] = measurement
+        checkpoint()
+
+    # No backfill. Resume a completed counter pass without collecting it twice.
+    if source != "suite" and not rows and "heap" not in record.get("allocations", {}).get("counters", {}):
+        if diagnostics:
+            plain, heap, dll, hashes, stamps = diagnostics()
+            count = ALLOCATION_RUNS[source]
+            if "allocations" not in record:
+                info = run(mode="allocations", count=count, runner=plain)
+                counters = info["allocation_counters"]
+                if not isinstance(counters, dict) or "heap" in counters:
+                    raise ValueError("Expected the regular allocation runner")
+                record["allocations"] = dict(runs=count, warmup=method["warmup"], counters=counters, **hashes)
+                checkpoint()
+            measurement = record["allocations"]
+            if any(measurement[k] != h for k, h in hashes.items()):
+                raise ValueError("Changed CUDA diagnostic binaries during resume")
+            info = run(mode="allocations", count=count, runner=heap, asan=dll)
+            measurement["counters"]["heap"] = info["allocation_counters"]["heap"]
+            checkpoint()
+        elif "allocations" in record:
+            raise ValueError("Resume the interrupted heap pass with --diagnostics DIR")
 
     guard = {} if source == "suite" else {"quick": True}
     for trial in range(len(rows) + 1, repeats + 1):
-        info, activity = benchmark_load.run(lambda: run(False), **guard)
+        info, activity = benchmark_load.run(run, **guard)
         if activity["status"] == "possible_conflict":
             raise ValueError(f"Competing workload during {name} batch {batch}. Resume when quiet.")
         benchmark_load.validate_activity(activity)
