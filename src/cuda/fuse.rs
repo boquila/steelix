@@ -1,4 +1,5 @@
 mod channel;
+mod long;
 
 use super::{
     matrix::{DOT_GROUP, NO_BIAS},
@@ -64,6 +65,141 @@ pub(super) fn column_means(plan: &Plan, uses: &[usize], ops: &mut Vec<Launch>) {
             false
         }
     });
+}
+
+// Check the actual descriptors, not just the input lengths. In reversed
+// axis order, the left source advances contiguously, while the right
+// source stays fixed inside a row and advances once per complete row.
+fn row_broadcast(op: &Launch, words: &[u32], kind: u32, len: u32, width: u32) -> Option<()> {
+    if len == width {
+        return (op.entry == "binary_rows" && op.params == [len, kind, len, 1]).then_some(());
+    }
+    let &[n, k, rank] = op.params.as_slice() else {
+        return None;
+    };
+    if op.entry != "binary" || n != len || k != kind {
+        return None;
+    }
+    let layout = words
+        .get(op.layout?..)?
+        .get(..(rank as usize).checked_mul(3)?)?;
+    let mut stride = 1u32;
+    for axis in layout.as_chunks::<3>().0 {
+        if axis[0] == 1 {
+            continue;
+        }
+        let next = stride.checked_mul(axis[0])?;
+        if axis[1] != stride || axis[2] != stride / width || (stride < width && next > width) {
+            return None;
+        }
+        stride = next;
+    }
+    (stride == len).then_some(())
+}
+
+fn decomposed_norm(plan: &Plan, uses: &[usize], words: &[u32], ops: &[Launch]) -> Option<Launch> {
+    let [mean, sub, pow, var, add, sqrt, div, affine, ..] = ops else {
+        return None;
+    };
+    let &[rows, width @ 2..=1024, 1, 1] = mean.params.as_slice() else {
+        return None;
+    };
+    let len = rows.checked_mul(width)?;
+    if mean.entry != "reduce"
+        || len == 0
+        || len as usize > crate::backend::MAX_ELEMENTS
+        || pow.entry != "binary_rows"
+        || pow.params != [len, 13, len, 1]
+        || var.entry != "reduce"
+        || var.params != mean.params
+        || add.entry != "binary_rows"
+        || add.params != [rows, ADD, rows, 1]
+        || sqrt.entry != "map_values"
+        || sqrt.params != [rows, 6, 0, 0, 0, 0]
+        || affine.entry != "elementwise_chain"
+        || affine.params != [len, MUL, width, ADD, width, 0]
+    {
+        return None;
+    }
+    row_broadcast(sub, words, 1, len, width)?;
+    row_broadcast(div, words, DIV, len, width)?;
+    let (&[x, mu], &[_, _, centered], &[_, power, square], &[_, variance]) = (
+        mean.buffers.as_slice(),
+        sub.buffers.as_slice(),
+        pow.buffers.as_slice(),
+        var.buffers.as_slice(),
+    ) else {
+        return None;
+    };
+    let (&[_, eps, shifted], &[_, root], &[_, _, normalized], &[_, scale, bias, _, dst]) = (
+        add.buffers.as_slice(),
+        sqrt.buffers.as_slice(),
+        div.buffers.as_slice(),
+        affine.buffers.as_slice(),
+    ) else {
+        return None;
+    };
+    if sub.buffers != [x, mu, centered]
+        || pow.buffers[0] != centered
+        || var.buffers[0] != square
+        || add.buffers[0] != variance
+        || sqrt.buffers[0] != shifted
+        || div.buffers != [centered, root, normalized]
+        || affine.buffers != [normalized, scale, bias, normalized, dst]
+        || plan.slots[power].initial.as_deref() != Some(&[2.][..])
+    {
+        return None;
+    }
+    let &[epsilon] = plan.slots[eps].initial.as_deref()? else {
+        return None;
+    };
+    if !epsilon.is_finite() || epsilon < 0. {
+        return None;
+    }
+    let writes = [
+        mu, centered, square, variance, shifted, root, normalized, dst,
+    ];
+    for (i, &id) in writes.iter().enumerate() {
+        if [x, power, eps, scale, bias].contains(&id)
+            || writes[..i].contains(&id)
+            || (id != dst && uses[id] != if id == centered { 2 } else { 1 })
+        {
+            return None;
+        }
+    }
+    Some(Launch {
+        entry: if width <= 384 {
+            "decomposed_norm_short"
+        } else {
+            "decomposed_norm_full"
+        },
+        blocks: rows.div_ceil(4),
+        threads: 128,
+        buffers: vec![x, scale, bias, dst],
+        params: vec![rows, width, epsilon.to_bits()],
+        layout: None,
+    })
+}
+
+// Run after the final Mul and Add have become an elementwise_chain.
+// Compact the launches in place, keeping all other operators in order.
+pub(super) fn decomposed_norms(plan: &Plan, uses: &[usize], words: &[u32], ops: &mut Vec<Launch>) {
+    let (mut read, mut write) = (0, 0);
+    while read < ops.len() {
+        if ops[read].entry == "reduce"
+            && let Some(norm) = decomposed_norm(plan, uses, words, &ops[read..])
+        {
+            ops[write] = norm;
+            read += 8;
+        } else {
+            if read != write {
+                ops.swap(read, write);
+            }
+            read += 1;
+        }
+        write += 1;
+    }
+    ops.truncate(write);
 }
 
 // Run while each original step still corresponds to exactly one launch.
@@ -285,6 +421,70 @@ fn chain(a: &Launch, rest: &[Launch], counts: &[usize]) -> Option<(Launch, usize
     if counts[0] != 1 {
         return None;
     }
+    if a.entry == "matmul_pipeline" && b.entry == "softmax" && counts[1] == 1 {
+        return long::pattern(a, b, rest.get(1)?).map(|op| (op, 2));
+    }
+    // A bias-first convolution already rounds the full sum before
+    // activate(). Fuse only its identity epilogue and a private output.
+    let activation = match (a.entry, a.params.as_slice(), b.entry, b.params.as_slice()) {
+        ("linear", &[m, _, n, 0], "activation", &[len, kind @ 1..=4]) => Some((m, n, len, kind)),
+        (
+            "conv_line",
+            &[m, _, _, _, n, _, _, _, 0],
+            "map_values",
+            &[len, kind @ (GELU | TANH_GELU | ERF_GELU), ..],
+        ) => Some((m, n, len, kind)),
+        _ => None,
+    };
+    if let Some((pixels, oc, len, kind)) = activation
+        && pixels.checked_mul(oc) == Some(len)
+        && let &[x, weights, bias, tmp] = a.buffers.as_slice()
+        && let &[src, dst] = b.buffers.as_slice()
+        && tmp == src
+        && !a.buffers.contains(&dst)
+    {
+        let mut params = a.params.clone();
+        *params.last_mut()? = kind;
+        return Some((
+            Launch {
+                entry: a.entry,
+                threads: a.threads,
+                blocks: a.blocks,
+                buffers: vec![x, weights, bias, dst],
+                params,
+                layout: None,
+            },
+            1,
+        ));
+    }
+    // A residual on the original image can be read directly through
+    // the same aligned pointer, without changing the order of addition.
+    if a.entry == "conv_fast3"
+        && b.entry == "binary_rows"
+        && let &[pixels, h, w, k, oh, ow, n, 3, 3, 1, 1, _, _, 1, kind] = a.params.as_slice()
+        && (h, w, k) == (oh, ow, n)
+        && kind <= 4
+        && let &[x, weights, bias, tmp] = a.buffers.as_slice()
+        && let &[left, right, dst] = b.buffers.as_slice()
+        && ((left, right) == (tmp, x) || (left, right) == (x, tmp))
+        && ![x, weights, bias, tmp].contains(&dst)
+        && x != tmp
+        && b.params == [pixels * n, ADD, pixels * n, pixels * n]
+    {
+        let mut params = a.params.clone();
+        params[14] |= 256 | if left == x { 512 } else { 0 };
+        return Some((
+            Launch {
+                entry: a.entry,
+                blocks: a.blocks,
+                threads: a.threads,
+                buffers: vec![x, weights, bias, dst],
+                params,
+                layout: None,
+            },
+            1,
+        ));
+    }
     if a.entry == "resize" && b.entry == "matmul_join" {
         return resized_join(a, b).map(|op| (op, 1));
     }
@@ -381,15 +581,28 @@ fn chain(a: &Launch, rest: &[Launch], counts: &[usize]) -> Option<(Launch, usize
         };
         return Some((op, 1));
     }
+    if a.entry == "matmul_pipeline"
+        && b.entry == "binary_rows"
+        && counts[1] == 1
+        && let Some(op) = projection_bias(a, b, rest.get(1))
+    {
+        return Some(op);
+    }
     if a.entry == "matmul_pipeline" && b.entry == "elementwise_chain" {
         return projection(a, b).map(|op| (op, 1));
     }
-    if matches!(a.entry, "matmul_pipeline" | "linear" | "matmul_small")
-        && b.entry == "binary_rows"
+    if matches!(
+        a.entry,
+        "matmul_pipeline" | "matmul_panels" | "linear" | "matmul_small"
+    ) && b.entry == "binary_rows"
         && counts[1] == 1
     {
-        let (tail, consumed) =
-            elementwise(b, &rest[1..], &counts[1..], a.entry == "matmul_pipeline")?;
+        let (tail, consumed) = elementwise(
+            b,
+            &rest[1..],
+            &counts[1..],
+            matches!(a.entry, "matmul_pipeline" | "matmul_panels"),
+        )?;
         return projection(a, &tail).map(|op| (op, 1 + consumed));
     }
     elementwise(a, rest, counts, false)
@@ -399,6 +612,64 @@ fn chain(a: &Launch, rest: &[Launch], counts: &[usize]) -> Option<(Launch, usize
 // chains keep their existing operand layout and post-operation codes.
 const BIAS_FIRST: u32 = 32;
 const SKIP_FIRST: u32 = 64;
+
+const NO_SKIP: u32 = 128;
+
+// A private product may end with a row bias alone or a row bias followed
+// by scalar scaling. Leave full activation and residual tails to projection.
+fn projection_bias(a: &Launch, b: &Launch, next: Option<&Launch>) -> Option<(Launch, usize)> {
+    let &[m, k, n, NO_BIAS] = a.params.as_slice() else {
+        return None;
+    };
+    let &[x, weights, _, tmp] = a.buffers.as_slice() else {
+        return None;
+    };
+    let &[len, ADD, left, right] = b.params.as_slice() else {
+        return None;
+    };
+    let &[u, v, biased] = b.buffers.as_slice() else {
+        return None;
+    };
+    if k <= DOT_GROUP || len != m * n || a.blocks != m.div_ceil(64) * n.div_ceil(64) || u == v {
+        return None;
+    }
+    let (bias, order) = if (u, left, right) == (tmp, len, n) {
+        (v, 0)
+    } else if (v, left, right) == (tmp, n, len) {
+        (u, BIAS_FIRST)
+    } else {
+        return None;
+    };
+    let (post, scale, dst, consumed) = match next {
+        Some(op) if op.entry == "binary_rows" => {
+            let &[src, factor, dst] = op.buffers.as_slice() else {
+                return None;
+            };
+            if src != biased || op.params != [len, MUL, len, 1] || [tmp, biased].contains(&factor) {
+                return None;
+            }
+            (MUL, factor, dst, 2)
+        }
+        Some(op) if matches!(op.entry, "activation" | "map_values" | "elementwise_chain") => {
+            return None;
+        }
+        _ => (ADD, bias, biased, 1),
+    };
+    if [x, weights, bias, scale].contains(&dst) {
+        return None;
+    }
+    Some((
+        Launch {
+            entry: "matmul_post",
+            blocks: a.blocks,
+            threads: a.threads,
+            buffers: vec![x, weights, bias, scale, bias, dst],
+            params: vec![m, k, n, NO_SKIP | order | post],
+            layout: None,
+        },
+        consumed,
+    ))
+}
 
 fn elementwise(
     a: &Launch,
@@ -419,16 +690,24 @@ fn elementwise(
         ("map_values", &[n, TANH_GELU, ..], &[x, t]) => (n, TANH_GELU, x, x, n, t),
         _ => return None,
     };
-    if b.params.first() != Some(&len) || b.buffers.first() != Some(&tmp) {
+    if b.params.first() != Some(&len) {
         return None;
     }
     let (post, z, width, mut dst) = match (b.entry, &b.params[..], &b.buffers[..]) {
-        ("activation", &[_, k], &[_, dst]) => (k + 3, x, len, dst),
-        ("map_values", &[_, k @ (GELU | TANH_GELU | ERF_GELU), ..], &[_, dst]) => (k, x, len, dst),
-        ("binary_rows", &[_, k @ (ADD | MUL), left, w], &[_, z, dst])
-            if left == len && z != tmp =>
+        ("activation", &[_, k], &[src, dst]) if src == tmp => (k + 3, x, len, dst),
+        ("map_values", &[_, k @ (GELU | TANH_GELU | ERF_GELU), ..], &[src, dst]) if src == tmp => {
+            (k, x, len, dst)
+        }
+        ("binary_rows", &[_, k @ (ADD | MUL), left, w], &[src, z, dst])
+            if src == tmp && left == len && z != tmp =>
         {
             (k, z, w, dst)
+        }
+        ("binary_rows", &[_, ADD, left, right], &[z, src, dst])
+            if projected && src == tmp && z != tmp && left == len && right == len =>
+        {
+            order |= SKIP_FIRST;
+            (ADD, z, len, dst)
         }
         _ => return None,
     };
@@ -471,9 +750,13 @@ fn elementwise(
 // run on the product held in registers. Do not overwrite any input that
 // another tile could still be reading.
 fn projection(product: &Launch, tail: &Launch) -> Option<Launch> {
-    let &[m, k, n, NO_BIAS] = product.params.as_slice() else {
+    let &[m, k, n, kind] = product.params.as_slice() else {
         return None;
     };
+    let packed = product.entry == "matmul_panels";
+    if kind != if packed { 0 } else { NO_BIAS } {
+        return None;
+    }
     let &[x, weights, _, tmp] = product.buffers.as_slice() else {
         return None;
     };
@@ -519,9 +802,25 @@ fn projection(product: &Launch, tail: &Launch) -> Option<Launch> {
     }
     let (scale, skip) = match (post & !(BIAS_FIRST | SKIP_FIRST), add) {
         (GELU | ERF_GELU, 0) if period == len && post & SKIP_FIRST == 0 => (bias, bias),
+        // For a direct add the third operand is the entire residual.
+        (ADD, 0) if period == len && scale != tmp && scale != dst => (bias, scale),
         (MUL, 1) if period == n && ![scale, skip].contains(&dst) => (scale, skip),
         _ => return None,
     };
+    if packed {
+        // Preserve the third operand and fourth parameter for panel_changes.
+        if post & 31 == MUL {
+            return None;
+        }
+        return Some(Launch {
+            entry: "matmul_panels_post",
+            blocks: product.blocks,
+            threads: product.threads,
+            buffers: vec![x, weights, x, bias, skip, dst],
+            params: vec![m, k, n, 0, post],
+            layout: None,
+        });
+    }
     Some(Launch {
         entry: "matmul_post",
         blocks: product.blocks,
@@ -533,7 +832,7 @@ fn projection(product: &Launch, tail: &Launch) -> Option<Launch> {
 }
 
 // Read the per-sample gate while loading a matrix tile. A tile may span
-// multiple samples. Leave small grids available to the split-K scheduler.
+// multiple samples. Long products can also split the reduction across blocks.
 fn gated_projection(scale: &Launch, product: &Launch, add: &Launch) -> Option<Launch> {
     let &[len, sample, channels] = scale.params.as_slice() else {
         return None;
@@ -542,7 +841,7 @@ fn gated_projection(scale: &Launch, product: &Launch, add: &Launch) -> Option<La
         return None;
     };
     if product.entry != "matmul_pipeline"
-        || product.blocks < 128
+        || (product.blocks < 128 && k < super::matrix::SPLIT_K_MIN)
         || k != channels
         || m * k != len
         || !sample.is_multiple_of(k)
@@ -781,5 +1080,38 @@ mod tests {
         program.run(&[1., 2., -3., 4., -5., 6.], &mut outputs)?;
         assert_eq!(outputs[0].as_slice(), [7., 6., -3., 16., -29., -3.]);
         Ok(())
+    }
+
+    #[test]
+    fn fast3_fuses_only_a_private_matching_residual() {
+        let conv = Launch {
+            entry: "conv_fast3",
+            blocks: 12,
+            threads: 128,
+            buffers: vec![1, 2, 3, 4],
+            params: vec![54, 3, 9, 20, 3, 9, 20, 3, 3, 1, 1, 1, 1, 1, 4],
+            layout: None,
+        };
+        let mut add = Launch {
+            entry: "binary_rows",
+            blocks: 5,
+            threads: 256,
+            buffers: vec![4, 1, 5],
+            params: vec![1080, ADD, 1080, 1080],
+            layout: None,
+        };
+        let select =
+            |add: &Launch, n| chain(&conv, std::slice::from_ref(add), &[n, 0]).map(|(op, _)| op);
+        assert!(select(&add, 2).is_none());
+        let op = select(&add, 1).unwrap();
+        assert_eq!(op.params[14], 260);
+        assert_eq!(op.buffers, [1, 2, 3, 5]);
+        add.buffers.swap(0, 1);
+        assert_eq!(select(&add, 1).unwrap().params[14], 772);
+        add.buffers[2] = 1;
+        assert!(select(&add, 1).is_none());
+        add.buffers[2] = 5;
+        add.params[2] = 20;
+        assert!(select(&add, 1).is_none());
     }
 }

@@ -55,6 +55,157 @@ mod convolution {
         }
     }
 
+    fn line(
+        k: usize,
+        n: usize,
+        width: usize,
+        stride: usize,
+        post: Option<crate::backend::Map>,
+    ) -> Plan {
+        let mut p = plan(k, n, 1, 1);
+        let Op::Conv(c) = &mut p.steps[0].op else {
+            unreachable!()
+        };
+        let h = if width == 3 { 1 } else { 3 };
+        let input = [2, h, 71, k];
+        let output = [2, h, 71usize.div_ceil(stride), n];
+        c.input = input;
+        c.output = output;
+        c.kernel = [1, width];
+        c.pad = [0, width / 2];
+        c.stride = [1, stride];
+        c.activation = Activation::Identity;
+        p.input_shape = input.to_vec();
+        p.output_shapes[0] = output.to_vec();
+        p.slots[0].size = input.iter().product();
+        p.slots[1].size = width * k * n;
+        p.slots[1].initial.as_mut().unwrap().truncate(width * k * n);
+        let len = output.iter().product();
+        p.slots[3].size = len;
+        p.steps[0].len = len;
+        if let Some(kind) = post {
+            p.slots.push(Slot {
+                size: len,
+                initial: None,
+            });
+            p.steps.push(Step {
+                op: Op::Map(kind),
+                src: vec![3],
+                dst: 4,
+                len,
+            });
+            p.outputs[0] = 4;
+        }
+        p
+    }
+
+    #[test]
+    fn line_dispatch_checks_alignment_and_bounds() -> Result<()> {
+        for (k, n, stride, expected) in [
+            (16, 32, 1, "conv_line"),
+            (48, 68, 2, "conv_line"),
+            (24, 64, 1, "conv_tiled"),
+            (48, 69, 2, "conv_tiled"),
+            (16, 32, 3, "conv_tiled"),
+        ] {
+            let p = line(k, n, 3, stride, None);
+            let ops = schedule::lower(&p, &[])?.0;
+            abi::verify(&[KERNELS], &ops)?;
+            assert_eq!(ops[0].entry, expected);
+            if expected == "conv_line" {
+                let tiles = (p.steps[0].len / n).div_ceil(64) * n.div_ceil(64);
+                assert_eq!((ops[0].blocks, ops[0].threads), (tiles as u32, 128));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn line_gelu_requires_an_unactivated_private_result() -> Result<()> {
+        use crate::{backend::Map, cuda::fuse};
+        let mut p = line(32, 68, 5, 1, Some(Map::ErfGelu));
+        let (_, counts) = fuse::consumers(&p);
+        let fused = fuse::fuse(&counts, schedule::lower(&p, &[])?.0);
+        assert_eq!(fused.len(), 1);
+        assert_eq!(fused[0].entry, "conv_line");
+        assert_eq!(fused[0].buffers, [0, 1, 2, 4]);
+        assert_eq!(fused[0].params[8], schedule::ERF_GELU);
+        abi::verify(&[KERNELS], &fused)?;
+        assert_eq!(fuse::fuse(&[2, 1], schedule::lower(&p, &[])?.0).len(), 2);
+        let mut alias = schedule::lower(&p, &[])?.0;
+        alias[1].buffers[1] = 0;
+        assert_eq!(fuse::fuse(&counts, alias).len(), 2);
+        let Op::Conv(c) = &mut p.steps[0].op else {
+            unreachable!()
+        };
+        c.activation = Activation::Silu;
+        assert_eq!(fuse::fuse(&counts, schedule::lower(&p, &[])?.0).len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires an NVIDIA CUDA device"]
+    fn line_matches_conv_tiled_for_crossing_rows_and_padded_nonfinite_taps() -> Result<()> {
+        use crate::backend::{ImportedPlan, Map};
+        for (k, n, width, stride, post) in [
+            (16, 32, 3, 1, None),
+            (48, 68, 3, 2, None),
+            (32, 36, 5, 1, None),
+            (64, 64, 7, 2, None),
+            (32, 68, 3, 1, Some(Map::ErfGelu)),
+            (48, 36, 3, 2, Some(Map::TanhGelu)),
+            (16, 32, 5, 1, Some(Map::Gelu)),
+        ] {
+            let run = |channels| -> Result<_> {
+                let mut p = line(k, channels, width, stride, post);
+                let input: Vec<_> = (0..p.slots[0].size)
+                    .map(|i| {
+                        if i % k < 2 {
+                            1.
+                        } else {
+                            (i % 79 + 1) as f32 / 73.
+                        }
+                    })
+                    .collect();
+                // Bias-first FMA loses 1 before cancellation. A per-tap partial
+                // sum would instead return 1. Also preserve negative zero.
+                let weights = p.slots[1].initial.as_mut().unwrap();
+                for row in weights.chunks_exact_mut(channels) {
+                    row[..4].fill(-0.);
+                }
+                let center = width / 2 * k * channels;
+                weights[center] = 33_554_432.;
+                weights[center + channels] = -33_554_432.;
+                weights[2] = f32::NAN;
+                weights[(width - 1) * k * channels + 3] = f32::INFINITY;
+                p.slots[2].initial.as_mut().unwrap()[..2].copy_from_slice(&[1., -0.]);
+                let shape = p.output_shapes[0].clone();
+                let mut out = [Tensor::from_array((shape, vec![f32::NAN; p.steps[0].len]))?];
+                Cuda.compile_imported(ImportedPlan(p))?
+                    .run(&input, &mut out)?;
+                let [output] = out;
+                Ok(output)
+            };
+            let actual = run(n)?;
+            let reference = run(n + 1)?; // Force conv_tiled on the same input and filter columns.
+            let rows = actual.as_slice().chunks_exact(n);
+            for (i, (a, b)) in rows
+                .zip(reference.as_slice().chunks_exact(n + 1))
+                .enumerate()
+            {
+                let col = i % 71usize.div_ceil(stride) * stride;
+                assert_eq!(a[0], 0.);
+                assert_eq!(a[1].to_bits(), (-0.0f32).to_bits());
+                assert_eq!(a[2].is_nan(), col >= width / 2);
+                assert_eq!(a[3].is_finite(), col + width / 2 >= 71);
+                for (x, y) in a.iter().zip(b) {
+                    assert!(x.is_nan() && y.is_nan() || x.to_bits() == y.to_bits());
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn pointwise(k: usize, n: usize) -> Plan {
         let mut p = plan(k, n, 1, 1);
         let Op::Conv(c) = &mut p.steps[0].op else {

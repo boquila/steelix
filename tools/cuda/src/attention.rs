@@ -1,6 +1,7 @@
 //! Each block shares a key tile. Scores and probabilities stay on the GPU
 //! in block-local storage, which is reused for the final partial products.
 mod channel;
+mod long;
 
 use crate::exp;
 use cuda_device::{

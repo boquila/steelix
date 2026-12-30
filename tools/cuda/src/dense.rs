@@ -23,6 +23,7 @@ const JOINED: u32 = 3;
 const PAIR: u32 = 4;
 const RESIZED: u32 = 5;
 const POINTWISE: u32 = 6;
+const UNIFORM: u32 = 7;
 
 // Flattened nearest-neighbor 2x expansion. Each pair of output rows
 // maps to one input row, including when a tile crosses an image.
@@ -35,9 +36,7 @@ fn smaller(row: u32, ow: u32) -> u32 {
 // 16-channel reduction tile is always read from a single source.
 #[derive(Clone, Copy)]
 pub(super) struct Rows {
-    a: *const f32,
-    b: *const f32,
-    c: *const f32,
+    inputs: [*const f32; 8],
     first: u32,
     second: u32,
 }
@@ -46,9 +45,7 @@ impl Rows {
     #[inline(always)]
     pub(super) fn plain(a: *const f32) -> Self {
         Self {
-            a,
-            b: a,
-            c: a,
+            inputs: [a; 8],
             first: 0,
             second: 0,
         }
@@ -63,9 +60,7 @@ impl Rows {
         second: u32,
     ) -> Self {
         Self {
-            a,
-            b,
-            c,
+            inputs: [a, b, c, a, a, a, a, a],
             first,
             second,
         }
@@ -73,6 +68,34 @@ impl Rows {
 
     #[inline(always)]
     unsafe fn sample<const MODE: u32>(self, k: u32, row: u32, small: u32, col: u32) -> F32x4 {
+        if MODE == UNIFORM {
+            // A whole 16-channel tile reads one source. Compare against
+            // boundaries instead of dividing or dynamically indexing an
+            // array of pointers in local memory.
+            let w = self.first;
+            let p = self.inputs;
+            let (src, offset) = if col < 4 * w {
+                if col < 2 * w {
+                    if col < w { (p[0], 0) } else { (p[1], w) }
+                } else if col < 3 * w {
+                    (p[2], 2 * w)
+                } else {
+                    (p[3], 3 * w)
+                }
+            } else if col < 6 * w {
+                if col < 5 * w {
+                    (p[4], 4 * w)
+                } else {
+                    (p[5], 5 * w)
+                }
+            } else if col < 7 * w {
+                (p[6], 6 * w)
+            } else {
+                (p[7], 7 * w)
+            };
+            let index = row * w + col - offset;
+            return unsafe { *src.add(index as usize).cast::<F32x4>() };
+        }
         let row = if MODE == RESIZED && col < self.first {
             small
         } else {
@@ -85,13 +108,13 @@ impl Rows {
     pub(super) unsafe fn read(self, joined: bool, k: u32, row: u32, col: u32) -> F32x4 {
         let boundary = self.first + self.second;
         let (src, width, offset) = if !joined {
-            (self.a, k, 0)
+            (self.inputs[0], k, 0)
         } else if col < self.first {
-            (self.a, self.first, 0)
+            (self.inputs[0], self.first, 0)
         } else if col < boundary {
-            (self.b, self.second, self.first)
+            (self.inputs[1], self.second, self.first)
         } else {
-            (self.c, k - boundary, boundary)
+            (self.inputs[2], k - boundary, boundary)
         };
         unsafe {
             *src.add((row * width + col - offset) as usize)
@@ -251,6 +274,44 @@ pub unsafe fn matmul_join(
     };
 }
 
+/// Read 4 to 8 adjacent, equally wide groups without copying their rows.
+///
+/// # Safety
+/// Same launch, weights, bias and output as matmul_pipeline with batch one.
+/// Width is a positive multiple of 16. The first k/width pointers each hold
+/// m aligned rows of width floats. The remaining pointers repeat a.
+#[kernel]
+pub unsafe fn matmul_uniform(
+    a: *const f32,
+    b: *const f32,
+    c: *const f32,
+    d: *const f32,
+    e: *const f32,
+    f: *const f32,
+    g: *const f32,
+    h: *const f32,
+    weights: *const f32,
+    bias: *const f32,
+    dst: *mut f32,
+    m: u32,
+    k: u32,
+    n: u32,
+    kind: u32,
+    width: u32,
+) {
+    let rows = Rows {
+        inputs: [a, b, c, d, e, f, g, h],
+        first: width,
+        second: 0,
+    };
+    let work = thread::blockIdx_x();
+    unsafe {
+        product::<16, false, UNIFORM, 8, 64>(
+            rows, weights, bias, [dst; 2], m, k, n, kind, 0, work, a, a, 1,
+        )
+    };
+}
+
 /// Fuse nearest-neighbor 2x expansion of the first of two channel groups.
 ///
 /// # Safety
@@ -332,7 +393,8 @@ pub unsafe fn matmul_gated_residual(
 /// reads the n scale values before adding the residual.
 /// For post=15 or 17, scale and skip are ignored. Bits 5 and 6 put
 /// the bias and skip on the left of their additions, respectively.
-/// Output is disjoint from inputs.
+/// Bit 7 omits the skip in modes 0 and 2. Mode 2 then reads one
+/// scalar instead of n factors. Output is disjoint from inputs.
 #[kernel]
 pub unsafe fn matmul_post(
     x: *const f32,
@@ -472,6 +534,44 @@ pub unsafe fn matmul_pointwise(
             a,
             a,
             1,
+        )
+    };
+}
+
+/// Apply the same gate as matmul_gated_residual to one 256-term group.
+///
+/// # Safety
+/// Same x, gate, weights and dimensions as matmul_gated_residual. Launch
+/// ceil(m/64) * ceil(n/64) * ceil(k/256) blocks of 128. The disjoint,
+/// aligned scratch holds m*n*ceil(k/256) floats, bounded by 2^28.
+#[kernel]
+pub unsafe fn matmul_gated_split(
+    x: *const f32,
+    gate: *const f32,
+    weights: *const f32,
+    tmp: *mut f32,
+    m: u32,
+    k: u32,
+    n: u32,
+    spatial: u32,
+) {
+    // SPLIT stores just the partial products. The final kernel adds
+    // the bias and residual once, after all groups have been summed.
+    unsafe {
+        product::<16, true, GATED, 8, 64>(
+            Rows::plain(x),
+            weights,
+            x,
+            [tmp; 2],
+            m,
+            k,
+            n,
+            5,
+            m * n,
+            thread::blockIdx_x(),
+            gate,
+            x,
+            spatial,
         )
     };
 }
@@ -828,7 +928,11 @@ unsafe fn coefficients<const MODE: u32>(
         unsafe { *bias.add(col as usize).cast::<F32x4>() }
     };
     let factor = if MODE == POST && kind & 31 == 2 {
-        unsafe { *scale.add(col as usize).cast::<F32x4>() }
+        if kind & 128 != 0 {
+            F32x4([unsafe { *scale }; 4])
+        } else {
+            unsafe { *scale.add(col as usize).cast::<F32x4>() }
+        }
     } else {
         F32x4([0.; 4])
     };
@@ -864,6 +968,7 @@ unsafe fn store_loaded<const MODE: u32>(
 ) {
     let bias_first = MODE == POST && kind & 32 != 0;
     let skip_first = MODE == POST && kind & 64 != 0;
+    let no_skip = MODE == POST && kind & 128 != 0;
     let kind = if MODE == POST { kind & 31 } else { kind };
     if kind != 5 {
         #[unroll]
@@ -889,14 +994,16 @@ unsafe fn store_loaded<const MODE: u32>(
                 v[j] = mul_rn_f32(v[j], factor.0[j]);
             }
         }
-        let skip = unsafe { *residual.add(pos as usize).cast::<F32x4>() };
-        #[unroll]
-        for j in 0..4 {
-            v[j] = if skip_first {
-                add_rn_f32(skip.0[j], v[j])
-            } else {
-                add_rn_f32(v[j], skip.0[j])
-            };
+        if !no_skip {
+            let skip = unsafe { *residual.add(pos as usize).cast::<F32x4>() };
+            #[unroll]
+            for j in 0..4 {
+                v[j] = if skip_first {
+                    add_rn_f32(skip.0[j], v[j])
+                } else {
+                    add_rn_f32(v[j], skip.0[j])
+                };
+            }
         }
     }
     unsafe { *dst.add(pos as usize).cast::<F32x4>() = F32x4(v) };
@@ -990,6 +1097,40 @@ pub unsafe fn linear(
     n: u32,
     kind: u32,
 ) {
+    unsafe { linear_rows::<false>(x, weights, bias, out, m, k, n, kind) };
+}
+
+/// Restore exact FP32 weights from adjacent BF16 rows before each FMA.
+///
+/// # Safety
+/// Same launch and buffers as linear with one batch and kind 5. K must be
+/// divisible by 128 and N by 32. Weights hold k*n/2 packed words. The low
+/// half is the even row and the high half is the odd row of each pair.
+#[kernel]
+pub unsafe fn linear_packed(
+    x: *const f32,
+    weights: *const f32,
+    bias: *const f32,
+    out: *mut f32,
+    m: u32,
+    k: u32,
+    n: u32,
+    kind: u32,
+) {
+    unsafe { linear_rows::<true>(x, weights, bias, out, m, k, n, kind) };
+}
+
+#[cuda_device::device]
+unsafe fn linear_rows<const PACKED: bool>(
+    x: *const f32,
+    weights: *const f32,
+    bias: *const f32,
+    out: *mut f32,
+    m: u32,
+    k: u32,
+    n: u32,
+    kind: u32,
+) {
     static mut SUMS: SharedArray<f32, 32> = SharedArray::UNINIT;
     let sums = unsafe { SharedArray::as_raw_mut_ptr(&raw mut SUMS) };
     let block = thread::blockIdx_x();
@@ -997,18 +1138,29 @@ pub unsafe fn linear(
     let across = n.div_ceil(8);
     let row = block / across;
     let col = block % across * 8 + tid % 8;
-    let base = row / m * k;
+    let base = if PACKED { 0 } else { row / m * k };
+    let kind = if PACKED { 5 } else { kind };
     let mut sum = 0.0f32;
     if col < n {
         #[unroll(8)]
         for i in 0..k / 16 {
             let j = i * 16 + tid / 8;
             let a = unsafe { *x.add((row * k + j) as usize) };
-            let b = unsafe { *weights.add(((base + j) * n + col) as usize) };
+            let b = if PACKED {
+                let at = (j / 2 * n + col) as usize;
+                let bits = unsafe { *weights.cast::<u32>().add(at) };
+                f32::from_bits(if j & 1 == 0 {
+                    bits << 16
+                } else {
+                    bits & 0xffff_0000
+                })
+            } else {
+                unsafe { *weights.add(((base + j) * n + col) as usize) }
+            };
             sum = fma_rn_f32(a, b, sum);
         }
         let j = k / 16 * 16 + tid / 8;
-        if j < k {
+        if !PACKED && j < k {
             let a = unsafe { *x.add((row * k + j) as usize) };
             let b = unsafe { *weights.add(((base + j) * n + col) as usize) };
             sum = fma_rn_f32(a, b, sum);

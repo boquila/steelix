@@ -420,6 +420,81 @@ pub(super) fn status(
 }
 
 #[test]
+fn dynamic_status_reuses_float_and_integer_output_storage() -> Result<()> {
+    let ports = [
+        Port {
+            name: "x".into(),
+            ty: ElementType::Float32,
+            dims: vec![None],
+        },
+        Port {
+            name: "ids".into(),
+            ty: ElementType::Int64,
+            dims: vec![Some(1), None],
+        },
+    ];
+    let mut out = ports
+        .each_ref()
+        .map(|p| Tensor::buffer(&Outlet::typed(p.name.clone(), p.shape(), p.ty)));
+    let mut warm = None;
+    for (pass, n) in [17usize, 1, 0, 9, 17].into_iter().enumerate() {
+        let mut words = [0u32; 1 + 22 + 3 * 17];
+        let second = 12 + n;
+        let end = second + 11 + 2 * n;
+        let count = n as u32;
+        words[1..5].copy_from_slice(&[1, 1, count, count]);
+        words[second..second + 5].copy_from_slice(&[7, 2, count, 1, count]);
+        let id = |i: usize| {
+            let offset = (100 * pass + i) as i64;
+            if i.is_multiple_of(2) {
+                i64::MIN + offset
+            } else {
+                i64::MAX - offset
+            }
+        };
+        for i in 0..n {
+            words[12 + i] = ((pass + i) as f32).to_bits();
+            let j = second + 11 + 2 * i;
+            words[j] = id(i) as u32;
+            words[j + 1] = (id(i) >> 32) as u32;
+        }
+        if pass == 1 {
+            // A truncated second result must not poison the next valid one.
+            assert!(status("GPU", &[], &ports, &words[..end - 1], &mut out).is_err());
+        }
+        assert_eq!(status("GPU", &[], &ports, &words[..end], &mut out)?, 0);
+        assert_eq!(out[0].shape(), [n]);
+        assert_eq!(out[1].shape(), [1, n]);
+        assert!(
+            out[0]
+                .as_slice()
+                .iter()
+                .copied()
+                .eq((0..n).map(|i| (pass + i) as f32))
+        );
+        let OutputData::Int64(ids) = &out[1].typed else {
+            panic!("missing INT64 values")
+        };
+        assert!(ids.iter().copied().eq((0..n).map(id)));
+        assert!(
+            out[1]
+                .as_slice()
+                .iter()
+                .copied()
+                .eq(ids.iter().map(|&v| v as f32))
+        );
+        let storage = (
+            out.each_ref()
+                .map(|v| (v.shape.as_ptr(), v.data.as_ptr(), v.data.capacity())),
+            ids.as_ptr(),
+            ids.capacity(),
+        );
+        assert_eq!(*warm.get_or_insert(storage), storage);
+    }
+    Ok(())
+}
+
+#[test]
 fn dynamic_words_match_device_layout() -> Result<()> {
     let node = |op: &str| Node {
         op: op.into(),

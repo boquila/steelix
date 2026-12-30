@@ -122,6 +122,40 @@ pub(super) fn pack(uses: &[usize], plan: &mut Plan, launches: &mut [Launch]) {
         });
 }
 
+// Run after fusion so a trailing bias and activation can still be folded
+// into the original kernel. Only the weight storage changes, not the math.
+pub(super) fn pack_linear(uses: &[usize], plan: &mut Plan, launches: &mut [Launch]) {
+    for op in launches {
+        if op.entry != "linear" {
+            continue;
+        }
+        let &[m @ 1..=8, k, n, NO_BIAS] = op.params.as_slice() else {
+            continue;
+        };
+        let id = op.buffers[1];
+        if uses[id] != 1
+            || !k.is_multiple_of(128)
+            || !n.is_multiple_of(32)
+            || op.blocks != m * n.div_ceil(8)
+        {
+            continue;
+        }
+        let slot = &mut plan.slots[id];
+        let Some(weights) = &mut slot.initial else {
+            continue;
+        };
+        if weights.len() >= 32
+            && weights.len() as u64 == u64::from(k) * u64::from(n)
+            && packable_bf16(&weights[..32])
+            && packable_bf16(&weights[32..])
+        {
+            pack_rows(weights, n as usize);
+            slot.size = weights.len();
+            op.entry = "linear_packed";
+        }
+    }
+}
+
 // Plain products and pointwise convolutions use the same matrix tiles.
 // The no-bias mode takes a dummy, read-only pointer in the bias position.
 pub(super) const NO_BIAS: u32 = 5;
@@ -266,6 +300,75 @@ fn wide_post(op: &mut Launch, processors: u32) {
     }
 }
 
+// A zero flag certifies that a panel repeats the preceding row. The
+// packed products copy that row exactly. Keep the same flags through
+// row-wise operations only when every varying operand is covered.
+fn share_scans(ops: &mut Vec<Launch>) {
+    use super::schedule::{MUL, TANH_GELU};
+
+    let mut same = std::collections::HashMap::new();
+    let mut rows = 0;
+    let mut norm = None;
+    ops.retain_mut(|op| {
+        let prior = norm.take();
+        match (op.entry, &op.params[..], &op.buffers[..]) {
+            ("panel_changes", &[k], &[x, _]) => {
+                let m = op.blocks * 4;
+                if m == rows && same.get(&x) == Some(&k) {
+                    return false;
+                }
+                rows = m;
+                same.clear();
+                same.insert(x, k);
+                // Check the input of a row norm so the flags also apply
+                // to that input if it is later added as a residual.
+                if let Some((src, dst, height, width)) = prior
+                    && (x, m, k) == (dst, height, width)
+                {
+                    op.buffers[0] = src;
+                    same.insert(src, k);
+                }
+            }
+            ("rms_norm_unrolled", &[m, k, _], &[x, _, dst]) => {
+                norm = Some((x, dst, m, k));
+                if m == rows && same.get(&x) == Some(&k) {
+                    same.insert(dst, k);
+                } else {
+                    same.clear();
+                }
+            }
+            ("matmul_panels_group", &[m, k, n, p, 0, 1], &[x, _, _, _, _, a, b, _])
+                if m == rows && same.get(&x) == Some(&k) =>
+            {
+                same.insert(a, n);
+                same.insert(b, p);
+            }
+            ("elementwise_chain", &[len, TANH_GELU, _, MUL, width, 0], &[x, _, y, _, dst])
+                if width == len
+                    && rows != 0
+                    && len.is_multiple_of(rows)
+                    && same.get(&x) == Some(&(len / rows))
+                    && same.get(&y) == Some(&(len / rows)) =>
+            {
+                same.insert(dst, len / rows);
+            }
+            ("matmul_panels", &[m, k, n, 1], &[x, _, _, dst])
+                if m == rows && same.get(&x) == Some(&k) =>
+            {
+                same.insert(dst, n);
+            }
+            ("rms_norm_residual", &[m, k, _], &[x, _, skip, dst])
+                if m == rows && same.get(&x) == Some(&k) && same.get(&skip) == Some(&k) =>
+            {
+                same.insert(dst, k);
+            }
+            // This also discards the proof on any other scratch use.
+            _ => same.clear(),
+        }
+        true
+    });
+}
+
 // For long products with at most one and a half waves of output tiles,
 // give each 256-term group its own block. A second launch adds the groups
 // in their original order. The stream reuses at most 24 MiB of scratch.
@@ -284,7 +387,7 @@ pub(super) fn split(
         // A constant matrix maps bit-identical rows to the same output.
         // Scan the live input on every replay. Only adjacent
         // projections reading the same matrix can share the scan.
-        if op.entry == "matmul_panels" {
+        if matches!(op.entry, "matmul_panels" | "matmul_panels_post") {
             if scan_panels(&op.params) {
                 let (m, k) = (op.params[0], op.params[1]);
                 let source = op.buffers[0];
@@ -306,7 +409,9 @@ pub(super) fn split(
             } else {
                 previous = None;
             }
-            if let Some((group, consumed)) = panel_group(&op, iter.as_slice()) {
+            if op.entry == "matmul_panels"
+                && let Some((group, consumed)) = panel_group(&op, iter.as_slice())
+            {
                 result.push(group);
                 let _ = iter.nth(consumed - 1);
             } else {
@@ -379,7 +484,9 @@ pub(super) fn split(
                 op.blocks = batch * m.div_ceil(16) * n.div_ceil(32);
             }
         }
-        if matches!(op.entry, "matmul_pipeline" | "matmul_post")
+        // Keep large gated grids on their existing single-pass path.
+        let gated = op.entry == "matmul_gated_residual" && op.blocks < 128;
+        if (gated || matches!(op.entry, "matmul_pipeline" | "matmul_post"))
             && op.blocks <= processors + processors / 2
             && let &[m, k, n, kind] = op.params.as_slice()
             && k >= SPLIT_K_MIN
@@ -389,6 +496,27 @@ pub(super) fn split(
             let parts = k.div_ceil(DOT_GROUP);
             if len <= LIMIT / parts {
                 workspace = workspace.max(len * parts);
+                if gated {
+                    // The gate belongs to the input. Finish with bias + skip
+                    // only, preserving the existing 256-term accumulation.
+                    let &[_, _, _, bias, skip, dst] = op.buffers.as_slice() else {
+                        unreachable!()
+                    };
+                    op.entry = "matmul_gated_split";
+                    op.blocks *= parts;
+                    op.buffers.truncate(3);
+                    op.buffers.push(scratch);
+                    result.push(op);
+                    result.push(Launch {
+                        entry: "matmul_finish_post",
+                        blocks: len.div_ceil(512),
+                        threads: 128,
+                        buffers: vec![scratch, bias, bias, skip, dst],
+                        params: vec![len, k, n, super::schedule::ADD],
+                        layout: None,
+                    });
+                    continue;
+                }
                 let finish = Launch {
                     entry: if op.entry == "matmul_post" {
                         "matmul_finish_post"
@@ -423,6 +551,9 @@ pub(super) fn split(
             _ => {}
         }
         result.push(op);
+    }
+    if workspace != 0 {
+        share_scans(&mut result);
     }
     (result, workspace as usize)
 }

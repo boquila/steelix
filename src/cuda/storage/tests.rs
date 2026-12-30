@@ -166,6 +166,17 @@ fn identity_with_empty_and_constant_outputs_needs_only_input_storage() -> Result
 }
 
 #[test]
+fn direct_weight_slabs_exclude_padding_and_transformed_filters() {
+    let shape = |pairs: &[(usize, usize)]| super::slab_size(pairs.iter().copied());
+    let full = 16 * 1024 * 1024 / size_of::<f32>();
+    assert_eq!(shape(&[(full, full); 5]), (4, 4 * full));
+    assert_eq!(shape(&[(full + 1, full + 1)]), (0, 0));
+    assert_eq!(shape(&[(4097, 4097), (65, 65), (16, 9)]), (2, 4160 + 65));
+    assert_eq!(shape(&[(16, 9), (4097, 4097)]), (0, 0));
+    assert_eq!(shape(&[(0, 0)]), (0, 0));
+}
+
+#[test]
 fn small_constants_keep_exact_views_and_a_bounded_upload() -> Result<()> {
     let mut sizes = vec![1, 3, 4097, 65];
     sizes.extend([4096; 64]);
@@ -198,7 +209,7 @@ fn small_constants_keep_exact_views_and_a_bounded_upload() -> Result<()> {
 #[ignore = "requires an NVIDIA CUDA device"]
 fn packed_constants_are_readable_after_staging_drops() -> Result<()> {
     use crate::{Tensor, backend::Backend, cuda::Cuda};
-    let mut p = plan(&[2, 3, 4097, 65], &[3, 2, 1, 3, 0]);
+    let mut p = plan(&[2, 3, 4097, 65, 8193], &[3, 2, 4, 1, 3, 0, 4]);
     for (id, slot) in p.slots.iter_mut().enumerate().skip(1) {
         slot.initial = Some(vec![id as f32; slot.size]);
     }

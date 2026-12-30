@@ -199,6 +199,27 @@ impl Packing {
     }
 }
 
+// Group consecutive uploads without copying weights into a second host
+// buffer. A transformed filter has a different device size and stays separate.
+const ALIGN: usize = 256 / size_of::<f32>();
+
+fn slab_size(sizes: impl Iterator<Item = (usize, usize)>) -> (usize, usize) {
+    const LIMIT: usize = 64 * 1024 * 1024 / size_of::<f32>();
+    let (mut count, mut words) = (0, 0usize);
+    for (size, len) in sizes {
+        if size == 0 || size != len || size > LIMIT / 4 {
+            break;
+        }
+        let end = words.next_multiple_of(ALIGN) + size;
+        if end > LIMIT {
+            break;
+        }
+        words = end;
+        count += 1;
+    }
+    (count, words)
+}
+
 // Stage short immutable weights together. Larger tensors and any overflow
 // still upload directly from the plan. All sizes below are in f32 words.
 fn pack_constants(
@@ -207,7 +228,6 @@ fn pack_constants(
     locations: &mut [Option<(usize, Range<usize>)>],
     staging: &mut Vec<f32>,
 ) {
-    const ALIGN: usize = 256 / size_of::<f32>();
     const SMALL: usize = 16 * 1024 / size_of::<f32>();
     const LIMIT: usize = 1024 * 1024 / size_of::<f32>();
     let data = |id: usize| plan.slots[id].initial.as_deref().unwrap();
@@ -274,7 +294,41 @@ impl Storage {
         if !staging.is_empty() {
             buffers.push(stream.clone_htod(staging.as_slice())?);
         }
-        for id in packing.constants {
+        let mut ids = packing.constants.as_slice();
+        let mut group = true;
+        while let Some((&id, tail)) = ids.split_first() {
+            if group {
+                let (count, words) = slab_size(ids.iter().map(|&id| {
+                    let slot = &plan.slots[id];
+                    (slot.size, slot.initial.as_ref().unwrap().len())
+                }));
+                if count >= 2 {
+                    // SAFETY: only disjoint, fully uploaded tensor ranges are
+                    // exposed. No view includes padding. The owning plan stays
+                    // alive until the stream drains, including after an error.
+                    match unsafe { stream.alloc::<f32>(words) } {
+                        Ok(mut block) => {
+                            let mut end = 0usize;
+                            for &id in &ids[..count] {
+                                let data = plan.slots[id].initial.as_deref().unwrap();
+                                let start = end.next_multiple_of(ALIGN);
+                                end = start + data.len();
+                                stream.memcpy_htod(data, &mut block.slice_mut(start..end))?;
+                                locations[id] = Some((buffers.len(), start..end));
+                            }
+                            buffers.push(block);
+                            ids = &ids[count..];
+                            continue;
+                        }
+                        // Smaller individual allocations may still fit.
+                        Err(e) if e.0 == super::sys::CUresult::CUDA_ERROR_OUT_OF_MEMORY => {
+                            group = false;
+                        }
+                        Err(e) => return Err(e.into()),
+                    }
+                }
+            }
+            ids = tail;
             let data = plan.slots[id].initial.as_deref().unwrap();
             let size = plan.slots[id].size;
             locations[id] = Some((buffers.len(), 0..size));

@@ -28,6 +28,33 @@ fn quantized<B: Backend + 'static>(backend: impl Fn() -> B) {
 }
 
 fn integer_projections<B: Backend + 'static>(backend: impl Fn() -> B) {
+    // Both rows share a scale. One FP32 step across a tie changes the byte.
+    // Nonzero column sums also exercise the packed zero-point correction.
+    {
+        let bytes = model(
+            &[2, 4],
+            vec![
+                node("DynamicQuantizeLinear", &["x"], &["a", "s", "z"]),
+                node("MatMulInteger", &["a", "w", "z", "wz"], &["y"]),
+            ],
+            vec![
+                byte("w", &[4, 2], vec![0, 255, 255, 0, 129, 126, 130, 130]),
+                byte("wz", &[2], vec![128, 128]),
+            ],
+            &["a", "s", "z", "y"],
+        );
+        let mut session = Session::builder()
+            .with_backend(backend())
+            .commit_from_memory(&bytes)
+            .unwrap();
+        let x = [-3., 0.5, 1.5, 252., 127.5, 127.5_f32.next_down(), 0., -0.5];
+        let out = session.infer(&x).unwrap();
+        assert_eq!(out[0].as_slice(), [0., 3., 5., 255., 131., 130., 3., 3.]);
+        assert_eq!(out[1].as_slice(), [1.]);
+        assert_eq!(out[2].as_slice(), [3.]);
+        assert_eq!(out[3].as_slice(), [890., 119., -255., 0.]);
+    }
+
     // All three results of dynamic quantization are independently observable.
     let bytes = model(
         &[2, 2],

@@ -256,6 +256,9 @@ pub unsafe fn conv_eight(
 /// 3×3 filters, unit stride, ic and oc divisible by four, ow >= 6, px <= 1
 /// and ow + 1 <= w + px. Use 16-byte aligned, full-size NHWC inputs and
 /// outputs, [3, 3, ic, oc] filters, and oc biases. The output is disjoint.
+/// Bit 8 of kind adds the input after activation. In this mode every
+/// output has a matching input at the same offset, and bit 9 selects
+/// the input as the first operand.
 /// Each buffer contains at most 2^28 floats.
 #[kernel]
 pub unsafe fn conv_fast3(
@@ -351,9 +354,20 @@ pub unsafe fn conv_fast3(
             let mut result = [0.0f32; 4];
             #[unroll]
             for j in 0..4 {
-                result[j] = activate(acc[i][j], kind);
+                result[j] = activate(acc[i][j], kind & 255);
             }
             let offset = (row * ow + pixel) * output + channel;
+            if kind & 256 != 0 {
+                let skip = unsafe { (*x.add(offset as usize)).0 };
+                #[unroll]
+                for j in 0..4 {
+                    result[j] = if kind & 512 != 0 {
+                        cuda_device::float::add_rn_f32(skip[j], result[j])
+                    } else {
+                        cuda_device::float::add_rn_f32(result[j], skip[j])
+                    };
+                }
+            }
             unsafe { *out.cast::<F32x4>().add(offset as usize) = F32x4(result) };
         }
     }

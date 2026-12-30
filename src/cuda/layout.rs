@@ -48,14 +48,19 @@ pub(super) fn fuse(plan: &mut Plan) -> Vec<(usize, Layout)> {
     {
         return Vec::new();
     }
-    let mut writes = Vec::new();
+    // Count writes and remember the last first-operand reader. A second
+    // projection can read the original parts without a graph-wide search.
+    let mut access = Vec::new();
     if has_copies {
-        writes.resize(plan.slots.len(), 0);
-        for step in &plan.steps {
-            writes[step.dst] += 1;
+        access.resize(plan.slots.len(), (0, 0));
+        for (i, step) in plan.steps.iter().enumerate() {
+            access[step.dst].0 += 1;
+            if let Some(&id) = step.src.first() {
+                access[id].1 = i;
+            }
         }
     }
-    let uses = plan.uses();
+    let mut uses = plan.uses();
     let producer = plan.producers();
     let mut skip = vec![false; plan.steps.len()];
     let mut layouts = vec![None; plan.steps.len()];
@@ -98,8 +103,31 @@ pub(super) fn fuse(plan: &mut Plan) -> Vec<(usize, Layout)> {
             }
             layouts[i] = Some(Layout::Rotary(layout));
             plan.steps[i] = step;
-        } else if let Some((src, widths)) = joined(plan, i, &uses, &writes, &producer) {
-            let count = writes[plan.steps[i].src[0]];
+        } else if let Some((src, widths)) = joined(plan, i, i, &uses, &access, &producer) {
+            let cat = plan.steps[i].src[0];
+            let (count, end) = access[cat];
+            if uses[cat] == 2 {
+                // Both readers must independently match the same copies.
+                // Never remove a retained result or a shared source write.
+                if end <= i
+                    || skip[end]
+                    || layouts[end].is_some()
+                    || plan.steps[end].src.first() != Some(&cat)
+                    || plan.steps[end].dst == plan.steps[i].dst
+                {
+                    continue;
+                }
+                let Some((other, second)) = joined(plan, end, i, &uses, &access, &producer) else {
+                    continue;
+                };
+                plan.steps[end].src = other;
+                layouts[end] = Some(Layout::Joined(second));
+                // One copy formerly read each source. Two projections now
+                // read it, so upstream private-result fusions must see both.
+                for id in std::iter::once(&src[0]).chain(&src[3..]) {
+                    uses[*id] += 1;
+                }
+            }
             skip[i - count..i].fill(true);
             plan.steps[i].src = src;
             layouts[i] = Some(Layout::Joined(widths));
@@ -122,8 +150,9 @@ pub(super) fn fuse(plan: &mut Plan) -> Vec<(usize, Layout)> {
 fn joined(
     plan: &Plan,
     i: usize,
+    copies_end: usize,
     uses: &[usize],
-    writes: &[usize],
+    access: &[(usize, usize)],
     last: &[Option<usize>],
 ) -> Option<(Vec<usize>, [u32; 2])> {
     let step = &plan.steps[i];
@@ -134,7 +163,10 @@ fn joined(
     let [batch, h, w, k] = c.input;
     let rows = batch.checked_mul(h)?.checked_mul(w)?;
     let n = c.output[3];
-    let count = *writes.get(cat)?;
+    let (count, _) = *access.get(cat)?;
+    // This pass runs before device discovery. Leave up to 1.5 waves
+    // on a 256-SM device available to the split-K scheduler.
+    let large = rows.div_ceil(64).checked_mul(n.div_ceil(64))? > 384;
     if c.groups != 1
         || c.kernel != [1, 1]
         || c.stride != [1, 1]
@@ -143,10 +175,13 @@ fn joined(
         || rows < 16
         || n < 16
         || !n.is_multiple_of(4)
-        || k >= super::matrix::SPLIT_K_MIN as usize
+        || (k >= super::matrix::SPLIT_K_MIN as usize && !large)
         || !k.is_multiple_of(16)
-        || !(2..=3).contains(&count)
-        || uses[cat] != 1
+        || !(2..=8).contains(&count)
+        // Preserve the smaller tiles on short grids.
+        || (count > 3 && (uses[cat] != 1
+            || rows.div_ceil(64).checked_mul(n.div_ceil(64))? <= 384))
+        || !(uses[cat] == 1 || (large && uses[cat] == 2))
         || cat == plan.input
         || plan.slots[cat].initial.is_some()
         || plan.slots[cat].size > MAX_ELEMENTS
@@ -162,11 +197,11 @@ fn joined(
 
     // Require a complete, ordered partition. Each source row starts at
     // channel zero, so a 16-channel tile can never straddle two sources.
-    let start = i.checked_sub(count)?;
-    let mut sources = [0; 3];
-    let mut widths = [0; 3];
+    let start = copies_end.checked_sub(count)?;
+    let mut sources = [0; 8];
+    let mut widths = [0; 2];
     let mut offset = 0usize;
-    for (j, copy) in plan.steps[start..i].iter().enumerate() {
+    for (j, copy) in plan.steps[start..copies_end].iter().enumerate() {
         let Op::Copy {
             rows: r,
             width,
@@ -197,7 +232,12 @@ fn joined(
         {
             return None;
         }
-        widths[j] = width as u32;
+        if count > 3 && j > 0 && width != widths[0] as usize {
+            return None;
+        }
+        if j < 2 {
+            widths[j] = width as u32;
+        }
         offset = offset.checked_add(width)?;
         sources[j] = id;
     }
@@ -207,7 +247,7 @@ fn joined(
     let mut src = Vec::with_capacity(count + 2);
     src.extend([sources[0], weight, bias]);
     src.extend_from_slice(&sources[1..count]);
-    Some((src, [widths[0], widths[1]]))
+    Some((src, widths))
 }
 
 // Specialize the marked launches before any lowering pass changes their order.
@@ -260,6 +300,17 @@ pub(super) fn apply(plan: &Plan, ops: &mut [Launch], layouts: Vec<(usize, Layout
                 };
                 let op = &mut ops[i];
                 debug_assert_eq!(op.entry, "matmul_pipeline");
+                if rest.len() >= 2 {
+                    // Fixed ABI. The kernel never reads the trailing aliases.
+                    op.entry = "matmul_uniform";
+                    op.buffers.clear();
+                    op.buffers.extend([*a, *b]);
+                    op.buffers.extend_from_slice(rest);
+                    op.buffers.resize(8, *a);
+                    op.buffers.extend([*weight, *bias, step.dst]);
+                    op.params.push(widths[0]);
+                    continue;
+                }
                 op.entry = "matmul_join";
                 op.buffers.clear();
                 op.buffers

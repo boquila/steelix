@@ -251,16 +251,44 @@ fn reversed_projection(m: usize, k: usize, n: usize, residual: bool) -> Plan {
     p
 }
 
+fn unscaled_projection(m: usize, k: usize, n: usize, bias_first: bool, skip_first: bool) -> Plan {
+    let mut p = if bias_first {
+        reversed_projection(m, k, n, true)
+    } else {
+        projection(m, k, n, true)
+    };
+    p.steps.remove(2);
+    p.steps[2].src[usize::from(bias_first)] = 4;
+    // Both operands of the final add have identical full-row strides.
+    if skip_first != bias_first {
+        p.steps[2].src.swap(0, 1);
+    }
+    p
+}
+
 #[test]
-fn reversed_projections_require_private_steps_and_disjoint_writes() -> Result<()> {
-    for (residual, post) in [(false, 32 | 17), (true, 32 | 64 | 2)] {
-        let p = reversed_projection(M, 320, N, residual);
+fn projection_tails_require_private_steps_and_disjoint_writes() -> Result<()> {
+    for (p, post) in [
+        (reversed_projection(M, 320, N, false), 32 | 17),
+        (reversed_projection(M, 320, N, true), 32 | 64 | 2),
+        (unscaled_projection(M, 320, N, false, false), 0),
+        (unscaled_projection(M, 320, N, true, false), 32),
+        (unscaled_projection(M, 320, N, false, true), 64),
+        (unscaled_projection(M, 320, N, true, true), 32 | 64),
+    ] {
         let (_, counts) = fuse::consumers(&p);
         let lower = || schedule::lower(&p, &[]).map(|v| v.0);
         let ops = fuse::fuse(&counts, lower()?);
         assert_eq!(ops.len(), 1);
         assert_eq!(ops[0].entry, "matmul_post");
         assert_eq!(ops[0].params[3], post);
+        if post & 31 == 0 {
+            assert_eq!(ops[0].buffers, [0, 1, 2, 2, 7, 8]);
+            // A broadcast add cannot feed a full-size residual load.
+            let mut rows = lower()?;
+            rows[2].params[if post & 64 == 0 { 3 } else { 2 }] = N as u32;
+            assert_eq!(fuse::fuse(&counts, rows)[0].entry, "matmul_pipeline");
+        }
         for i in 0..counts.len() - 1 {
             let mut retained = counts.clone();
             retained[i] += 1;
@@ -302,6 +330,10 @@ fn projection_matches_unfused_cuda_for_partial_tiles_and_groups() -> Result<()> 
             projection(m, k, n, true),
             reversed_projection(m, k, n, false),
             reversed_projection(m, k, n, true),
+            unscaled_projection(m, k, n, false, false),
+            unscaled_projection(m, k, n, true, false),
+            unscaled_projection(m, k, n, false, true),
+            unscaled_projection(m, k, n, true, true),
         ] {
             let (mut expected, mut actual) = (outputs(&p)?, outputs(&p)?);
             Cuda.compile(&p)?.run(&x, &mut expected)?;
@@ -408,4 +440,177 @@ fn split_products_share_the_largest_workspace_within_both_limits() {
         assert_eq!((ops.len(), words), (1, 0));
         assert_eq!(ops[0].entry, "matmul_pipeline");
     }
+}
+
+fn packed_tail(rows: usize, residual: bool, reverse: bool) -> Plan {
+    let mut p = if residual {
+        unscaled_projection(rows, 384, 256, reverse, reverse)
+    } else if reverse {
+        reversed_projection(rows, 384, 256, false)
+    } else {
+        projection(rows, 384, 256, false)
+    };
+    // These constants round-trip through BF16 without any discarded bits.
+    for (i, v) in p.slots[1].initial.as_mut().unwrap().iter_mut().enumerate() {
+        *v = ((i * 43 % 251) as f32 - 125.) / 256.;
+    }
+    p
+}
+
+#[test]
+fn packed_tails_keep_scans_and_require_private_products() -> Result<()> {
+    for (m, skip, reverse, post) in [
+        (37, false, false, 15),
+        (37, true, true, 32 | 64),
+        (384, false, true, 32 | 17),
+        (384, true, false, 0),
+    ] {
+        let mut p = packed_tail(m, skip, reverse);
+        let (uses, counts) = fuse::consumers(&p);
+        let mut launches = schedule::lower(&p, &[])?.0;
+        matrix::pack(&uses, &mut p, &mut launches);
+        let fused = fuse::fuse(&counts, launches);
+        assert_eq!(fused.len(), 1);
+        let (ops, words) = matrix::split(fused, p.slots.len(), 32);
+        abi::verify(&[KERNELS, TENSOR], &ops)?;
+        let op = ops.last().unwrap();
+        assert_eq!(op.entry, "matmul_panels_post");
+        assert!(op.tensor());
+        let scan = u32::from(m == 384);
+        assert_eq!(op.params, [m as u32, 384, 256, scan, post]);
+        assert_eq!(words, if m == 384 { m / 4 } else { 0 });
+        if scan != 0 {
+            assert_eq!(ops[0].entry, "panel_changes");
+            assert_eq!(op.buffers[2], p.slots.len());
+        }
+        let lower = || -> Result<Vec<schedule::Launch>> {
+            let mut p = packed_tail(m, skip, reverse);
+            let mut ops = schedule::lower(&p, &[])?.0;
+            matrix::pack(&uses, &mut p, &mut ops);
+            Ok(ops)
+        };
+        for i in 0..2 {
+            let mut retained = counts.clone();
+            retained[i] += 1;
+            assert_eq!(fuse::fuse(&retained, lower()?)[0].entry, "matmul_panels");
+        }
+        for &alias in &[0, 1, 2, 7][..if skip { 4 } else { 3 }] {
+            let mut launches = lower()?;
+            *launches.last_mut().unwrap().buffers.last_mut().unwrap() = alias;
+            assert_eq!(fuse::fuse(&counts, launches)[0].entry, "matmul_panels");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires an NVIDIA CUDA device with compute capability 8.0+"]
+fn packed_tails_match_unfused_panels_for_partial_and_repeated_rows() -> Result<()> {
+    if super::load()?.device.ctx.compute_capability()? < (8, 0) {
+        return Ok(());
+    }
+    for (m, skip, reverse) in [
+        (37, false, false),
+        (37, true, true),
+        (384, false, true),
+        (384, true, false),
+    ] {
+        let p = packed_tail(m, skip, reverse);
+        let mut actual = outputs(&p)?;
+        let mut fused = Cuda.compile_imported(ImportedPlan(p))?;
+        // A retained matrix output prevents fusion without disabling packing.
+        let mut reference = packed_tail(m, skip, reverse);
+        reference.outputs.push(3);
+        reference.output_shapes.push(vec![m, 256]);
+        let mut expected = outputs(&reference)?;
+        let mut plain = Cuda.compile_imported(ImportedPlan(reference))?;
+        for width in [m, 1, 7] {
+            let x: Vec<_> = (0..m * 384)
+                .map(|i| ((i / 384 / width + i % 384) % 37) as f32 / 31. - 0.5)
+                .collect();
+            plain.run(&x, &mut expected)?;
+            fused.run(&x, &mut actual)?;
+            for (&a, &b) in actual[0].as_slice().iter().zip(expected[0].as_slice()) {
+                assert!(b.is_finite());
+                assert_eq!(a.to_bits(), b.to_bits());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn bias_tail(m: usize, k: usize, n: usize, scale: bool, reverse: bool) -> Plan {
+    let mut p = if reverse {
+        reversed_projection(m, k, n, false)
+    } else {
+        projection(m, k, n, false)
+    };
+    p.steps.pop();
+    p.slots.pop();
+    p.outputs[0] = 4;
+    if scale {
+        p.slots.extend([constant(1, 5), empty(m * n)]);
+        p.steps.push(Step {
+            op: Op::Binary {
+                kind: Binary::Mul,
+                shape: vec![m, n],
+                a: vec![n, 1],
+                b: vec![0, 0],
+            },
+            src: vec![4, 5],
+            dst: 6,
+            len: m * n,
+        });
+        p.outputs[0] = 6;
+    }
+    p
+}
+
+#[test]
+fn bias_tails_require_single_consumers_and_an_exact_scalar() -> Result<()> {
+    for (scale, reverse, post) in [(false, true, 160), (true, false, 130), (true, true, 162)] {
+        let p = bias_tail(M, 320, N, scale, reverse);
+        let lower = || schedule::lower(&p, &[]).map(|r| r.0);
+        let (_, uses) = fuse::consumers(&p);
+        let ops = fuse::fuse(&uses, lower()?);
+        assert_eq!(ops.len(), 1);
+        assert_eq!(ops[0].entry, "matmul_post");
+        assert_eq!(ops[0].params[3], post);
+        let mut retained = uses.clone();
+        retained[0] += 1;
+        assert_eq!(fuse::fuse(&retained, lower()?)[0].entry, "matmul_pipeline");
+        for alias in 0..=2 {
+            let mut collision = lower()?;
+            *collision.last_mut().unwrap().buffers.last_mut().unwrap() = alias;
+            assert_eq!(fuse::fuse(&uses, collision)[0].entry, "matmul_pipeline");
+        }
+        if scale {
+            let mut row = lower()?;
+            row[2].params[3] = N as u32;
+            assert_eq!(fuse::fuse(&uses, row)[0].entry, "matmul_pipeline");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires an NVIDIA CUDA device"]
+fn bias_tails_match_ordinary_products_across_group_boundaries() -> Result<()> {
+    for (m, k, n) in [(M, 320, N), (M, 784, N), (1041, 384, 512)] {
+        let x: Vec<_> = (0..m * k).map(|i| (i % 37) as f32 / 31. - 0.5).collect();
+        for (scale, reverse) in [(false, true), (true, false), (true, true)] {
+            let p = bias_tail(m, k, n, scale, reverse);
+            let mut expected = outputs(&p)?;
+            let mut actual = outputs(&p)?;
+            Cuda.compile(&p)?.run(&x, &mut expected)?;
+            Cuda.compile_imported(ImportedPlan(p))?
+                .run(&x, &mut actual)?;
+            assert_eq!(actual[0].as_slice().len(), expected[0].as_slice().len());
+            for (&a, &b) in actual[0].as_slice().iter().zip(expected[0].as_slice()) {
+                assert!(b.is_finite());
+                assert_eq!(a.to_bits(), b.to_bits());
+            }
+        }
+    }
+    Ok(())
 }

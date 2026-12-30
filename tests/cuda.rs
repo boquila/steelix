@@ -241,6 +241,51 @@ fn topk_handles_full_rows_nonfinite_values_and_ties() -> Result<()> {
 
 #[test]
 #[ignore = "requires an NVIDIA CUDA device"]
+fn topk_compacts_multiple_rows_and_preserves_cutoff_order() -> Result<()> {
+    for (width, k) in [
+        (131, 128),
+        (509, 173),
+        (513, 512),
+        (1379, 127),
+        (2197, 289),
+        (65535, 300),
+        (65536, 300),
+    ] {
+        let p = single_plan(Op::TopK { width, k }, 3 * width, &[], 3 * k);
+        let mut exec = Cuda.compile(&p)?;
+        let mut out = [Tensor::from_array(([3 * k], vec![f32::NAN; 3 * k]))?];
+        for seed in [11usize, 23] {
+            let mut input = data(width, seed);
+            input.extend((0..width).map(|i| match (i + seed) % 7 {
+                0 => f32::NAN,
+                1 => f32::NEG_INFINITY,
+                2 => -0.,
+                3 => 0.,
+                4 => f32::INFINITY,
+                _ => -1.,
+            }));
+            // Carry the rank through the score bits into the index tie-breaker.
+            input.extend((0..width).map(|_| -f32::from_bits(1)));
+            exec.run(&input, &mut out)?;
+            for (row, values) in input.chunks_exact(width).enumerate() {
+                let score = |j: usize| values[j].max(f32::NEG_INFINITY);
+                let mut expected: Vec<_> = (0..width).collect();
+                expected.sort_by(|&a, &b| score(b).partial_cmp(&score(a)).unwrap());
+                for (i, &column) in expected[..k].iter().enumerate() {
+                    assert_eq!(
+                        out[0].as_slice()[row * k + i],
+                        column as f32,
+                        "width {width}, k {k}, row {row}, rank {i}"
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires an NVIDIA CUDA device"]
 fn topk_merges_partial_runs_across_thread_strides() -> Result<()> {
     let width = 773;
     let mut values = data(width, 11);

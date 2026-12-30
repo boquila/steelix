@@ -19,7 +19,7 @@ impl Launch {
     pub fn tensor(&self) -> bool {
         matches!(
             self.entry,
-            "matmul_panels" | "matmul_panels_group" | "panel_changes"
+            "matmul_panels" | "matmul_panels_group" | "matmul_panels_post" | "panel_changes"
         )
     }
 
@@ -707,6 +707,28 @@ fn launch(
                 && let Some(product) = dense(step, pixels, ic, oc, Some(activation(c.activation)))
             {
                 return Ok(product);
+            }
+            // No vertical movement. Each input row is an independent
+            // signal, including when a tile crosses a batch boundary.
+            if c.groups == 1
+                && kh == 1
+                && kw > 1
+                && sy == 1
+                && py == 0
+                && h == oh
+                && sx <= 2
+                && px <= kw
+                && ic.is_multiple_of(16)
+                && oc.is_multiple_of(4)
+                && oc >= 32
+                && pixels >= 64
+            {
+                return Ok(make(
+                    "conv_line",
+                    pixels.div_ceil(64) * oc.div_ceil(64),
+                    128,
+                    vec![pixels, w, ic, ow, oc, kw, sx, px, activation(c.activation)],
+                ));
             }
             let args = vec![
                 pixels,

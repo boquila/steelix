@@ -1,6 +1,7 @@
 //! Scalar operations on device data. No dependency on CUDA libdevice.
 use crate::{activate, exp, index};
-use core::f32::consts::{FRAC_1_SQRT_2, FRAC_PI_2, LN_2, SQRT_2};
+pub(super) use crate::{erf, gelu};
+use core::f32::consts::{FRAC_PI_2, LN_2};
 use cuda_device::{float, kernel, ptx_asm};
 
 // Round in floating point so large integers, infinities and -0 survive.
@@ -18,22 +19,6 @@ fn trunc(x: f32) -> f32 {
 fn floor(x: f32) -> f32 {
     let t = trunc(x);
     if x < t { t - 1.0 } else { t }
-}
-
-#[inline(always)]
-pub(super) fn erf(x: f32) -> f32 {
-    // Near zero the subtraction in Abramowitz and Stegun 7.1.26 loses
-    // significant digits. Use the first five Taylor terms in that range.
-    if x.abs() < 0.25 {
-        let s = x * x;
-        return x
-            * core::f32::consts::FRAC_2_SQRT_PI
-            * (1.0 + s * (-1.0 / 3.0 + s * (0.1 + s * (-1.0 / 42.0 + s / 216.0))));
-    }
-    let t = 1.0 / (1.0 + 0.3275911 * x.abs());
-    let p = ((((1.0614054 * t - 1.4531521) * t + 1.4214138) * t - 0.28449672) * t + 0.2548296) * t;
-    let u = float::fma_rn_f32(-p, exp(-x * x), 1.0);
-    if x < 0.0 { -u } else { u }
 }
 
 // Low word first of floor(2/pi * 2^192), used for angle reduction.
@@ -220,17 +205,6 @@ pub(super) fn tanh(v: f32) -> f32 {
         let e = exp(-2.0 * v.abs());
         let t = (1.0 - e) / (1.0 + e);
         if v < 0.0 { -t } else { t }
-    }
-}
-
-#[inline(always)]
-pub(super) fn gelu(v: f32, kind: u32) -> f32 {
-    match kind {
-        15 => 0.5 * v * (1.0 + erf(v * FRAC_1_SQRT_2)),
-        // (1 + tanh(t))/2 = sigmoid(2t). The hardware tanh approximation
-        // loses enough precision to accumulate visible errors in deep stacks.
-        16 => v / (1.0 + exp(-1.5957692 * float::fma_rn_f32(0.044715, v * v * v, v))),
-        _ => v * (1.0 + erf(v / SQRT_2)) * 0.5,
     }
 }
 

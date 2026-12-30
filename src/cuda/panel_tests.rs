@@ -40,6 +40,78 @@ fn product(m: usize, k: usize, n: usize) -> Plan {
 }
 
 #[test]
+fn packed_linear_respects_shape_lifetime_and_precision() -> Result<()> {
+    for (m, k, n) in [(1, 128, 32), (3, 384, 96), (8, 256, 64)] {
+        let mut plan = product(m, k, n);
+        let (mut launches, _) = schedule::lower(&plan, &[])?;
+        matrix::pack_linear(&plan.uses(), &mut plan, &mut launches);
+        let op = &launches[0];
+        assert_eq!(op.entry, "linear_packed");
+        assert_eq!(op.params, [m as u32, k as u32, n as u32, matrix::NO_BIAS]);
+        assert_eq!(op.blocks as usize, m * n / 8);
+        assert_eq!(op.threads, 128);
+        assert!(!op.tensor());
+        assert_eq!(plan.slots[1].size, k * n / 2);
+        super::abi::verify(&[super::KERNELS], &launches)?;
+    }
+    for (k, n, retained, inexact, batch, kind) in [
+        (129, 32, false, false, 1, 5),
+        (128, 33, false, false, 1, 5),
+        (128, 32, true, false, 1, 5),
+        (128, 32, false, true, 1, 5),
+        (128, 32, false, false, 2, 5),
+        (128, 32, false, false, 1, 0),
+        (128, 32, false, false, 1, 6),
+    ] {
+        let mut plan = product(2, k, n);
+        if retained {
+            plan.outputs.push(1);
+            plan.output_shapes.push(vec![k, n]);
+        }
+        if inexact {
+            plan.slots[1].initial.as_mut().unwrap()[k * n - 1] = 1. + f32::EPSILON;
+        }
+        let (mut launches, _) = schedule::lower(&plan, &[])?;
+        launches[0].blocks *= batch;
+        launches[0].params[3] = kind;
+        let before = plan.slots[1].initial.clone();
+        matrix::pack_linear(&plan.uses(), &mut plan, &mut launches);
+        assert_eq!(launches[0].entry, "linear");
+        assert_eq!(plan.slots[1].size, k * n);
+        assert_eq!(plan.slots[1].initial, before);
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires an NVIDIA CUDA device"]
+fn packed_linear_matches_ordinary_cuda_bit_for_bit() -> Result<()> {
+    let (m, k, n) = (3, 384, 96);
+    let mut plan = product(m, k, n);
+    let weights = plan.slots[1].initial.as_mut().unwrap();
+    weights[0] = -0.;
+    weights[n] = 0.;
+    weights[(k - 2) * n + n - 1] = -1.;
+    weights[k * n - 1] = 0.125;
+    // Direct plans retain the original FP32 weight matrix.
+    let mut ordinary = Cuda.compile(&plan)?;
+    let mut packed = Cuda.compile_imported(ImportedPlan(plan))?;
+    let mut a = [Tensor::from_array(([m, n], vec![0.; m * n]))?];
+    let mut b = [Tensor::from_array(([m, n], vec![0.; m * n]))?];
+    for seed in [29, 47] {
+        let x: Vec<_> = (0..m * k)
+            .map(|i| (((i * 43 + seed) % 211) as f32 - 101.) / 187.)
+            .collect();
+        ordinary.run(&x, &mut a)?;
+        packed.run(&x, &mut b)?;
+        for (&left, &right) in a[0].as_slice().iter().zip(b[0].as_slice()) {
+            assert_eq!(left.to_bits(), right.to_bits());
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn packed_words_preserve_each_adjacent_pair_of_rows() -> Result<()> {
     let mut plan = storage::prepare(ImportedPlan(product(M, K, N)))?;
     let (mut launches, _) = schedule::lower(&plan, &[])?;
@@ -349,6 +421,144 @@ fn packed_groups_replay_like_separate_projections() -> Result<()> {
                     assert_eq!(x.to_bits(), y.to_bits(), "row {row:?}, element {i}");
                 }
             }
+        }
+    }
+    Ok(())
+}
+
+// Two projections, a row-local gate, a third projection and a residual.
+// The final projection must still observe every nonrepeated output row.
+fn gated_residual(m: usize) -> Plan {
+    use crate::backend::{Binary, Map};
+    let (k, n) = (384, 512);
+    let mut p = grouped(m, k, &[n, n]);
+    let empty = |width| Slot {
+        size: m * width,
+        initial: None,
+    };
+    let norm = |x, dst| Step {
+        op: Op::RmsNorm {
+            width: k,
+            epsilon: 1e-5,
+        },
+        src: vec![x, 5],
+        dst,
+        len: m * k,
+    };
+    let binary = |kind, width, x, y, dst| Step {
+        op: Op::Binary {
+            kind,
+            shape: vec![m, width],
+            a: vec![width, 1],
+            b: vec![width, 1],
+        },
+        src: vec![x, y],
+        dst,
+        len: m * width,
+    };
+    p.slots.push(Slot {
+        size: k,
+        initial: Some(vec![1.; k]),
+    });
+    p.slots.extend([empty(k), empty(n), empty(n)]);
+    for step in &mut p.steps {
+        step.src[0] = 6;
+    }
+    p.steps.insert(0, norm(0, 6));
+    p.steps.push(Step {
+        op: Op::Map(Map::TanhGelu),
+        src: vec![2],
+        dst: 7,
+        len: m * n,
+    });
+    p.steps.push(binary(Binary::Mul, n, 7, 4, 8));
+    p.slots.extend(product(m, n, k).slots.into_iter().skip(1));
+    p.steps.push(Step {
+        op: Op::MatMul { m, k: n, n: k },
+        src: vec![8, 9],
+        dst: 10,
+        len: m * k,
+    });
+    p.slots.extend([empty(k), empty(k), empty(k)]);
+    p.steps.extend([
+        norm(10, 11),
+        binary(Binary::Add, k, 0, 11, 12),
+        norm(12, 13),
+    ]);
+    p.slots.extend(product(m, k, k).slots.into_iter().skip(1));
+    p.steps.push(Step {
+        op: Op::MatMul { m, k, n: k },
+        src: vec![13, 14],
+        dst: 15,
+        len: m * k,
+    });
+    p.outputs = vec![15];
+    p.output_shapes = vec![vec![m, k]];
+    p
+}
+
+#[test]
+fn share_only_proven_row_repetitions() -> Result<()> {
+    for (m, change, expected) in [
+        (128, "", 0),
+        (384, "", 1),
+        (384, "gate", 3),
+        (384, "skip", 2),
+    ] {
+        let mut p = gated_residual(m);
+        // An unrelated input of the very same dimensions must force a new scan.
+        if !change.is_empty() {
+            let (step, arg, size) = if change == "gate" {
+                (4, 1, m * 512)
+            } else {
+                (7, 0, m * 384)
+            };
+            p.steps[step].src[arg] = p.slots.len();
+            p.slots.push(Slot {
+                size,
+                initial: Some(vec![0.; size]),
+            });
+        }
+        let (uses, counts) = super::fuse::consumers(&p);
+        let (mut launches, _) = schedule::lower(&p, &[])?;
+        matrix::pack(&uses, &mut p, &mut launches);
+        let (ops, _) = matrix::split(super::fuse::fuse(&counts, launches), p.slots.len(), 80);
+        let scans: Vec<_> = ops
+            .iter()
+            .filter(|op| op.entry == "panel_changes")
+            .collect();
+        assert_eq!(scans.len(), expected, "m={m} change={change}");
+        if m == 384 {
+            assert_eq!(scans[0].buffers[0], 0);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires an NVIDIA CUDA device, compute capability 8.0+"]
+fn shared_row_flags_refresh_across_replays() -> Result<()> {
+    assert!(super::load()?.device.ctx.compute_capability()? >= (8, 0));
+    let (m, k) = (384, 384);
+    let mut all = Cuda.compile_imported(ImportedPlan(gated_residual(m)))?;
+    // At 128 rows no scans run, but every projection uses the same arithmetic.
+    let mut part = Cuda.compile_imported(ImportedPlan(gated_residual(128)))?;
+    let mut actual = [Tensor::from_array(([m, k], vec![f32::NAN; m * k]))?];
+    let mut expected = [Tensor::from_array(([128, k], vec![f32::NAN; 128 * k]))?];
+    for end in [0, 15, 16, 31, 127, 383, 0] {
+        let mut input = vec![1.; m * k];
+        input[(end + 1) * k - 1] = -1.;
+        all.run(&input, &mut actual)?;
+        for (src, dst) in input
+            .chunks_exact(128 * k)
+            .zip(actual[0].as_slice().chunks_exact(128 * k))
+        {
+            part.run(src, &mut expected)?;
+            assert!(
+                dst.iter()
+                    .zip(expected[0].as_slice())
+                    .all(|(a, b)| a.to_bits() == b.to_bits())
+            );
         }
     }
     Ok(())

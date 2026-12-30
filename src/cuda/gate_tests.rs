@@ -236,3 +236,145 @@ fn residual_matches_separate_cuda_add_bitwise() -> Result<()> {
     }
     Ok(())
 }
+
+fn activated_linear() -> Plan {
+    let mut p = projection_for([5, 1, 1, 35], [5, 1, 1, 67]);
+    p.steps.remove(0);
+    p.steps[0].src[0] = p.input;
+    p.steps[1].src = vec![5];
+    p.steps[1].op = Op::Unary(Activation::Sigmoid);
+    p
+}
+
+#[test]
+fn linear_folds_only_a_private_unactivated_convolution() -> Result<()> {
+    let p = activated_linear();
+    let lower = || schedule::lower(&p, &[]).map(|v| v.0);
+    let ops = fuse::fuse(&[1, 1], lower()?);
+    assert_eq!(ops.len(), 1);
+    assert_eq!(ops[0].entry, "linear");
+    assert_eq!(ops[0].params, [5, 35, 67, 3]);
+    assert_eq!(ops[0].buffers, [0, 3, 4, 7]);
+    assert_eq!(fuse::fuse(&[2, 1], lower()?).len(), 2);
+    for kind in [1, 5, 6] {
+        let mut v = lower()?;
+        v[0].params[3] = kind;
+        assert_eq!(fuse::fuse(&[1, 1], v).len(), 2);
+    }
+    for alias in [0, 3, 4, 5] {
+        let mut v = lower()?;
+        v[1].buffers[1] = alias;
+        assert_eq!(fuse::fuse(&[1, 1], v).len(), 2);
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires an NVIDIA CUDA device"]
+fn linear_activations_match_after_the_same_partial_sums() -> Result<()> {
+    let mut p = activated_linear();
+    let input: Vec<_> = (0..175).map(|i| (i % 41) as f32 / 27. - 0.6).collect();
+    let output = || Tensor::from_array(([5, 1, 1, 67], vec![f32::NAN; 335]));
+    for kind in [
+        Activation::Silu,
+        Activation::HardSwish,
+        Activation::Sigmoid,
+        Activation::Relu,
+    ] {
+        p.steps[1].op = Op::Unary(kind);
+        let (mut reference, mut got) = ([output()?], [output()?]);
+        Cuda.compile(&p)?.run(&input, &mut reference)?;
+        Cuda.compile_imported(ImportedPlan(p.clone()))?
+            .run(&input, &mut got)?;
+        for (&a, &b) in got[0].as_slice().iter().zip(reference[0].as_slice()) {
+            assert!(b.is_finite());
+            assert_eq!(a.to_bits(), b.to_bits());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn long_gate_preserves_skip_and_bounds_the_workspace() -> Result<()> {
+    // Sample boundaries cross row tiles, and the final group has 16 terms.
+    let p = projection_for([3, 7, 11, 784], [3, 7, 11, 84]);
+    let (_, counts) = fuse::consumers(&p);
+    let lower = || schedule::lower(&p, &[]).map(|v| v.0);
+    let fused = || -> Result<_> { Ok(fuse::fuse(&counts, lower()?)) };
+    let (ops, words) = super::matrix::split(fused()?, 8, 32);
+    assert_eq!(ops.len(), 2);
+    assert_eq!(words, 4 * 231 * 84);
+    assert_eq!(ops[0].entry, "matmul_gated_split");
+    assert_eq!(ops[0].blocks, 32);
+    assert_eq!(ops[0].params, [231, 784, 84, 77]);
+    assert_eq!(ops[0].buffers, [0, 1, 3, 8]);
+    assert_eq!(ops[1].entry, "matmul_finish_post");
+    assert_eq!(ops[1].params, [231 * 84, 784, 84, schedule::ADD]);
+    assert_eq!(ops[1].buffers, [8, 4, 4, 6, 7]);
+    super::abi::verify(&[super::KERNELS], &ops)?;
+
+    // A six by sixteen tile grid reaches 24 MiB at exactly 16 groups.
+    // The next group must leave the unsplit projection intact.
+    for (k, expected) in [(4096, 6 * 1024 * 1024), (4112, 0)] {
+        let mut ops = fused()?;
+        ops[0].blocks = 96;
+        ops[0].params = vec![384, k, 1024, 64];
+        let (ops, words) = super::matrix::split(ops, 8, 96);
+        assert_eq!(words, expected);
+        if expected == 0 {
+            assert_eq!(ops.len(), 1);
+            assert_eq!(ops[0].entry, "matmul_gated_residual");
+        } else {
+            assert_eq!(ops[0].entry, "matmul_gated_split");
+            assert_eq!(ops[0].blocks, 96 * 16);
+        }
+    }
+
+    // On a smaller device the grid already fills the processors.
+    let (single, words) = super::matrix::split(fused()?, 8, 4);
+    assert_eq!(words, 0);
+    assert_eq!(single.last().unwrap().buffers.last(), Some(&7));
+    for mask in [[2, 1, 1], [1, 2, 1]] {
+        assert_eq!(fuse::fuse(&mask, lower()?).len(), 3);
+    }
+    for alias in [0, 1, 3, 4, 6] {
+        let mut v = lower()?;
+        v[2].buffers[2] = alias;
+        assert_eq!(fuse::fuse(&counts, v).len(), 3);
+    }
+    let mut reversed = lower()?;
+    reversed[2].buffers.swap(0, 1);
+    assert_eq!(fuse::fuse(&counts, reversed).len(), 3);
+    let mut incompatible = lower()?;
+    incompatible[0].params[1] -= 4;
+    assert_eq!(fuse::fuse(&counts, incompatible).len(), 3);
+    let short = projection_for([3, 7, 11, 752], [3, 7, 11, 84]);
+    let (ops, _) = schedule::lower(&short, &[])?;
+    assert_eq!(fuse::fuse(&counts, ops).len(), 3);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires an NVIDIA CUDA device"]
+fn long_gate_matches_separate_products_bitwise() -> Result<()> {
+    for (batch, h, w, k, n) in [(3, 7, 11, 784, 84), (7, 3, 5, 768, 28)] {
+        let shape = [batch, h, w, n];
+        let p = projection_for([batch, h, w, k], shape);
+        let mut plain = Cuda.compile(&p)?;
+        let mut fused = Cuda.compile_imported(ImportedPlan(p))?;
+        let output = || Tensor::from_array((shape, vec![f32::NAN; shape.iter().product()]));
+        let (mut reference, mut got) = ([output()?], [output()?]);
+        for seed in [11, 23] {
+            let input: Vec<_> = (0..batch * h * w * k)
+                .map(|i| (i * seed % 59) as f32 / 31. - 0.9)
+                .collect();
+            plain.run(&input, &mut reference)?;
+            fused.run(&input, &mut got)?;
+            for (&a, &b) in got[0].as_slice().iter().zip(reference[0].as_slice()) {
+                assert!(b.is_finite());
+                assert_eq!(a.to_bits(), b.to_bits());
+            }
+        }
+    }
+    Ok(())
+}

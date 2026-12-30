@@ -6,8 +6,10 @@ pub mod dynamic;
 #[cfg(feature = "tensor")]
 pub mod panels;
 
+use core::f32::consts::{FRAC_1_SQRT_2, SQRT_2};
+use cuda_device::float;
 #[cfg(not(feature = "tensor"))]
-use cuda_device::{float, kernel, thread};
+use cuda_device::{kernel, thread};
 
 #[cfg(not(any(feature = "tensor", feature = "dynamic")))]
 pub mod attention;
@@ -54,10 +56,36 @@ fn index() -> u32 {
     thread::blockIdx_x() * thread::blockDim_x() + thread::threadIdx_x()
 }
 
-#[cfg(not(feature = "tensor"))]
 #[inline(always)]
 fn exp(x: f32) -> f32 {
     float::ex2_approx_f32(x * core::f32::consts::LOG2_E)
+}
+
+#[inline(always)]
+pub(crate) fn erf(x: f32) -> f32 {
+    // Near zero the subtraction in Abramowitz and Stegun 7.1.26 loses
+    // significant digits. Use the first five Taylor terms in that range.
+    if x.abs() < 0.25 {
+        let s = x * x;
+        return x
+            * core::f32::consts::FRAC_2_SQRT_PI
+            * (1.0 + s * (-1.0 / 3.0 + s * (0.1 + s * (-1.0 / 42.0 + s / 216.0))));
+    }
+    let t = 1.0 / (1.0 + 0.3275911 * x.abs());
+    let p = ((((1.0614054 * t - 1.4531521) * t + 1.4214138) * t - 0.28449672) * t + 0.2548296) * t;
+    let u = float::fma_rn_f32(-p, exp(-x * x), 1.0);
+    if x < 0.0 { -u } else { u }
+}
+
+#[inline(always)]
+pub(crate) fn gelu(v: f32, kind: u32) -> f32 {
+    match kind {
+        15 => 0.5 * v * (1.0 + erf(v * FRAC_1_SQRT_2)),
+        // (1 + tanh(t))/2 = sigmoid(2t). The hardware tanh approximation
+        // loses enough precision to accumulate visible errors in deep stacks.
+        16 => v / (1.0 + exp(-1.5957692 * float::fma_rn_f32(0.044715, v * v * v, v))),
+        _ => v * (1.0 + erf(v / SQRT_2)) * 0.5,
+    }
 }
 
 #[cfg(not(feature = "tensor"))]

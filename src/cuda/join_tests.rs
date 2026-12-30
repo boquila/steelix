@@ -14,6 +14,12 @@ const CASES: &[(&[usize], usize)] = &[
     (&[16, 240, 16], 68),
     (&[256, 256, 240], 16),
     (&[80, 160, 144], 228),
+    // Three row tiles and 129 column tiles, with both edges partial.
+    (&[16; 4], 8196),
+    (&[32; 5], 8200),
+    (&[48; 6], 8204),
+    (&[16; 7], 8208),
+    (&[32; 8], 8212),
 ];
 
 fn values(len: usize, seed: usize) -> Vec<f32> {
@@ -128,7 +134,15 @@ fn joined_convolution_requires_a_private_complete_partition() {
     aliased.steps[4].dst = 5;
     reject(aliased);
     reject(graph(&[8, 24], 64));
-    reject(graph(&[16; 4], 64));
+    reject(graph(&[16, 16, 32, 16], 8196));
+    reject(graph(&[32, 16, 16, 16], 8196));
+    reject(graph(&[16; 9], 8196));
+    let mut exposed = graph(&[32; 5], 8196);
+    exposed.outputs.push(1);
+    exposed.output_shapes.push(exposed.input_shape.clone());
+    reject(exposed);
+    // Three by 128 tiles stays on the ordinary path.
+    reject(graph(&[32; 5], 8192));
     reject(graph(&[16, 32], 63));
     reject(graph(&[384, 384], 64));
     let mut near_limit = graph(&[384, 368], 64);
@@ -180,6 +194,16 @@ fn joined_tiles_keep_live_inputs_and_match_the_kernel_signatures() -> Result<()>
             assert_eq!(scratch, 0);
             assert_eq!(ops.len(), parts.len() + 1);
             let op = &ops[parts.len()];
+            if parts.len() > 3 {
+                assert_eq!((op.entry, op.threads), ("matmul_uniform", 128));
+                assert_eq!(op.blocks as usize, ROWS.div_ceil(64) * n.div_ceil(64));
+                let mut expected = (5..5 + parts.len()).collect::<Vec<_>>();
+                expected.resize(8, 5);
+                expected.extend([2, 3, 4]);
+                assert_eq!(op.buffers, expected);
+                assert_eq!(op.params, [ROWS as u32, k as u32, n as u32, 1, widths[0]]);
+                continue;
+            }
             let (entry, rows, cols) = if processors == 32 && k <= 256 {
                 ("matmul_join_short", 16, 32)
             } else if processors == 32 {
@@ -207,6 +231,9 @@ fn joined_tiles_keep_live_inputs_and_match_the_kernel_signatures() -> Result<()>
 #[ignore = "requires an NVIDIA CUDA device"]
 fn joined_convolutions_replay_against_cpu_and_unfused_cuda() -> Result<()> {
     for &(parts, n) in CASES {
+        if parts.len() > 3 && parts.len() != 5 {
+            continue;
+        }
         let p = graph(parts, n);
         let len = p.slots[p.input].size;
         let mut cpu = Cpu { threads: 1 }.compile(&p)?;
@@ -240,8 +267,14 @@ fn joined_convolutions_replay_against_cpu_and_unfused_cuda() -> Result<()> {
 
 // the same live input as a reshape, with a different number of channels.
 fn resized_graph() -> Plan {
-    let input = [3, 13, 19, 64];
-    let output = [3, 26, 38, 132];
+    resized_channels(64, 132)
+}
+
+fn resized_channels(first: usize, n: usize) -> Plan {
+    let second = first / 4;
+    let k = first + second;
+    let input = [3, 13, 19, first];
+    let output = [3, 26, 38, n];
     let rows = 3 * 26 * 38;
     let empty = |size| Slot {
         size,
@@ -258,20 +291,20 @@ fn resized_graph() -> Plan {
             from: 0,
             to,
             src_pitch: width,
-            dst_pitch: 80,
+            dst_pitch: k,
         },
         src: vec![id],
         dst: 2,
-        len: rows * 80,
+        len: rows * k,
     };
     Plan {
         slots: vec![
-            empty(rows * 16),
-            empty(rows * 64),
-            empty(rows * 80),
-            filled(80 * 132),
-            filled(132),
-            empty(rows * 132),
+            empty(rows * second),
+            empty(rows * first),
+            empty(rows * k),
+            filled(k * n),
+            filled(n),
+            empty(rows * n),
         ],
         steps: vec![
             Step {
@@ -281,13 +314,13 @@ fn resized_graph() -> Plan {
                 },
                 src: vec![0],
                 dst: 1,
-                len: rows * 64,
+                len: rows * first,
             },
-            copy(1, 64, 0),
-            copy(0, 16, 64),
+            copy(1, first, 0),
+            copy(0, second, first),
             Step {
                 op: Op::Conv(Conv {
-                    input: [3, 26, 38, 80],
+                    input: [3, 26, 38, k],
                     output,
                     kernel: [1, 1],
                     stride: [1, 1],
@@ -297,7 +330,7 @@ fn resized_graph() -> Plan {
                 }),
                 src: vec![2, 3, 4],
                 dst: 5,
-                len: rows * 132,
+                len: rows * n,
             },
         ],
         input: 0,
@@ -305,6 +338,102 @@ fn resized_graph() -> Plan {
         outputs: vec![5],
         output_shapes: vec![output.to_vec()],
     }
+}
+
+#[test]
+fn long_joins_preserve_split_k_on_short_grids() -> Result<()> {
+    // 47 row tiles. The two projections cover 376 and 423 blocks.
+    for (n, expected) in [(512, false), (576, true)] {
+        let mut p = resized_channels(640, n);
+        let layouts = layout::fuse(&mut p);
+        assert_eq!(layouts.len(), usize::from(expected));
+        let (_, counts) = fuse::consumers(&p);
+        let (mut ops, _) = schedule::lower(&p, &[])?;
+        layout::apply(&p, &mut ops, layouts);
+        let ops = fuse::fuse(&counts, ops);
+        let (ops, scratch) = matrix::split(ops, p.slots.len(), 256);
+        abi::verify(&[KERNELS, TENSOR], &ops)?;
+        if expected {
+            assert_eq!(ops.len(), 1);
+            assert_eq!(ops[0].entry, "matmul_join_resize");
+            assert_eq!(ops[0].params, [2964, 800, 576, 1, 640, 38]);
+            assert_eq!(scratch, 0);
+        } else {
+            assert!(scratch > 0);
+            assert!(ops.iter().any(|op| op.entry == "matmul_split"));
+        }
+    }
+    Ok(())
+}
+
+fn shared_join() -> Plan {
+    let mut p = resized_channels(640, 576);
+    let mut other = p.steps.last().unwrap().clone();
+    let Op::Conv(c) = &mut other.op else {
+        unreachable!()
+    };
+    c.activation = Activation::Relu;
+    other.dst = p.slots.len();
+    p.slots.push(p.slots[5].clone());
+    p.outputs.push(other.dst);
+    p.output_shapes.push(c.output.to_vec());
+    p.steps.push(other);
+    p
+}
+
+#[test]
+fn two_joined_readers_require_two_compatible_projections() -> Result<()> {
+    let mut p = shared_join();
+    let layouts = layout::fuse(&mut p);
+    assert_eq!(layouts.len(), 2);
+    let (uses, counts) = fuse::consumers(&p);
+    assert_eq!((uses[1], uses[2]), (2, 0));
+    let (mut ops, _) = schedule::lower(&p, &[])?;
+    layout::apply(&p, &mut ops, layouts);
+    let ops = fuse::fuse(&counts, ops);
+    assert_eq!(ops.len(), 3);
+    assert_eq!(ops[0].entry, "resize");
+    assert!(ops[1..].iter().all(|op| op.entry == "matmul_join"));
+    let mut visible = shared_join();
+    visible.outputs.push(2);
+    visible.output_shapes.push(vec![3, 26, 38, 800]);
+    assert!(layout::fuse(&mut visible).is_empty());
+    let mut incompatible = shared_join();
+    let Op::Conv(c) = &mut incompatible.steps[4].op else {
+        unreachable!()
+    };
+    c.stride = [1, 2];
+    assert!(layout::fuse(&mut incompatible).is_empty());
+    let mut overwrite = shared_join();
+    overwrite.steps[4].dst = 1;
+    assert!(layout::fuse(&mut overwrite).is_empty());
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires an NVIDIA CUDA device"]
+fn long_join_keeps_all_groups_bit_for_bit() -> Result<()> {
+    let p = shared_join();
+    let input = values(p.slots[0].size, 17);
+    let outputs = || -> Result<Vec<_>> {
+        p.output_shapes
+            .iter()
+            .map(|shape| {
+                Tensor::from_array((shape.clone(), vec![f32::NAN; shape.iter().product()]))
+            })
+            .collect()
+    };
+    let (mut ordinary, mut joined) = (outputs()?, outputs()?);
+    Cuda.compile(&p)?.run(&input, &mut ordinary)?;
+    Cuda.compile_imported(ImportedPlan(p))?
+        .run(&input, &mut joined)?;
+    for (a, b) in ordinary.iter().zip(joined.iter()) {
+        for (x, y) in a.as_slice().iter().zip(b.as_slice()) {
+            assert!(x.is_finite());
+            assert_eq!(x.to_bits(), y.to_bits());
+        }
+    }
+    Ok(())
 }
 
 #[test]

@@ -1,5 +1,5 @@
 //! Reusable page-locked host memory for CUDA uploads and readback.
-use super::{CudaContext, Plan, Tensor, context::Restore, open_context};
+use super::{CudaContext, Tensor, context::Restore, open_context};
 use crate::Result;
 use anyhow::{Context, ensure};
 use cudarc::driver::PinnedHostSlice;
@@ -94,11 +94,11 @@ pub(super) struct Readback {
 }
 
 impl Readback {
-    pub(super) fn new(ctx: &Arc<CudaContext>, plan: &Plan) -> Option<Self> {
-        let len = plan.output_shapes.iter().try_fold(0usize, |total, shape| {
+    pub(super) fn new(ctx: &Arc<CudaContext>, shapes: Vec<Vec<usize>>) -> Option<Self> {
+        let len = shapes.iter().try_fold(0usize, |total, shape| {
             total.checked_add(shape.iter().copied().try_fold(1usize, usize::checked_mul)?)
         })?;
-        Self::allocate(ctx, len, plan.output_shapes.iter().cloned(), 1)
+        Self::allocate(ctx, len, shapes.into_iter(), 1)
     }
 
     fn allocate(
@@ -159,7 +159,7 @@ mod tests {
     use super::*;
     use crate::{
         Result, Session, TensorData,
-        backend::{Activation, Backend, ImportedPlan, Op, Slot, Step},
+        backend::{Activation, Backend, ImportedPlan, Op, Plan, Slot, Step},
         cuda::{Cuda, context_tests::caller},
     };
 

@@ -2,11 +2,13 @@
 use cuda_device::{
     SharedArray,
     convert::{cvt_bf16x2_f32, cvt_f32x2_bf16x2, cvt_rz_bf16x2_f32},
-    device, kernel, thread,
+    device, float, kernel, thread,
     vector::{F32x4, U32x4},
     warp,
     wmma::mma_m16n8k16_f32_bf16,
 };
+
+use crate::gelu;
 
 const WARPS: u32 = 4;
 
@@ -93,7 +95,8 @@ unsafe fn starts(flags: *const u32, tile: u32) -> bool {
 /// B contains k/2*n words. Pack adjacent K rows at the same column
 /// into one word, with the earlier BF16 in its low half. Only pack finite
 /// constants exactly representable in BF16. When reuse != 0, m must be
-/// divisible by 16 and flags must come from panel_changes for this A.
+/// divisible by 16. A zero flag certifies equal input rows. A scan
+/// can also cover outputs of deterministic operations on the same rows.
 /// Otherwise flags is an unused read-only pointer.
 #[kernel]
 pub unsafe fn matmul_panels(
@@ -110,7 +113,7 @@ pub unsafe fn matmul_panels(
     let across = n / 32;
     let tile = block / across;
     let col = block % across * 32;
-    unsafe { project(a, b, flags, dst, m, k, n, reuse, tile, col) };
+    unsafe { project::<false>(a, b, flags, dst, m, k, n, reuse, tile, col, a, a, 0) };
 }
 
 /// Combine independent products of the same left matrix. Adjacent blocks
@@ -151,12 +154,84 @@ pub unsafe fn matmul_panels_group(
     } else {
         (b2, d2, n2, col - n0 - n1)
     };
-    unsafe { project(a, b, flags, dst, m, k, n, reuse, tile, local) };
+    unsafe { project::<false>(a, b, flags, dst, m, k, n, reuse, tile, local, a, a, 0) };
 }
 
-// One 16 by 32 tile with identical reduction order in both entry points.
+/// Keep the final FP32 bias and activation or residual in registers.
+///
+/// # Safety
+/// Same launch, storage and alignment as matmul_panels. Bias holds n
+/// elements. The low five bits of post are 15 or 17 for GELU or 0 to add
+/// an m*n residual. Bits 5 and 6 put bias and residual on the left.
+/// All read-only operands are disjoint from the destination.
+#[kernel]
+pub unsafe fn matmul_panels_post(
+    a: *const f32,
+    b: *const u32,
+    flags: *const u32,
+    bias: *const f32,
+    skip: *const f32,
+    dst: *mut f32,
+    m: u32,
+    k: u32,
+    n: u32,
+    reuse: u32,
+    post: u32,
+) {
+    let block = thread::blockIdx_x();
+    let across = n / 32;
+    let tile = block / across;
+    let col = block % across * 32;
+    unsafe {
+        project::<true>(
+            a, b, flags, dst, m, k, n, reuse, tile, col, bias, skip, post,
+        )
+    };
+}
+
+// The residual may vary even when adjacent input rows are equal.
+// Apply the tail separately at every output address, never to the
+// representative row used for subsequent panels.
 #[device]
-unsafe fn project(
+unsafe fn finish(
+    mut result: [f32; 4],
+    bias: *const f32,
+    skip: *const f32,
+    channel: u32,
+    out: u32,
+    post: u32,
+) -> F32x4 {
+    let b = unsafe { *bias.add(channel as usize).cast::<F32x4>() };
+    #[unroll]
+    for j in 0..4 {
+        result[j] = if post & 32 != 0 {
+            float::add_rn_f32(b.0[j], result[j])
+        } else {
+            float::add_rn_f32(result[j], b.0[j])
+        };
+    }
+    if post & 31 == 0 {
+        let v = unsafe { *skip.add(out as usize).cast::<F32x4>() };
+        #[unroll]
+        for j in 0..4 {
+            result[j] = if post & 64 != 0 {
+                float::add_rn_f32(v.0[j], result[j])
+            } else {
+                float::add_rn_f32(result[j], v.0[j])
+            };
+        }
+    } else {
+        #[unroll]
+        for j in 0..4 {
+            result[j] = gelu(result[j], post & 31);
+        }
+    }
+    F32x4(result)
+}
+
+// One 16 by 32 tile with identical reduction order in all entry points.
+#[device]
+unsafe fn project<const POST: bool>(
     a: *const f32,
     b: *const u32,
     flags: *const u32,
@@ -167,6 +242,9 @@ unsafe fn project(
     reuse: u32,
     tile: u32,
     col: u32,
+    bias: *const f32,
+    skip: *const f32,
+    post: u32,
 ) {
     static mut SUMS: SharedArray<F32x4, { WARPS as usize * 128 }> = SharedArray::UNINIT;
     let sums = unsafe { SharedArray::as_raw_mut_ptr(&raw mut SUMS) };
@@ -250,10 +328,16 @@ unsafe fn project(
                 result[c] += partial.0[c];
             }
         }
-        let mut out = r * n + col + sub * 8 + warp % 2 * 4;
+        let channel = col + sub * 8 + warp % 2 * 4;
+        let mut out = r * n + channel;
         let mut next = tile + 1;
         loop {
-            unsafe { *dst.add(out as usize).cast::<F32x4>() = F32x4(result) };
+            let value = if POST {
+                unsafe { finish(result, bias, skip, channel, out, post) }
+            } else {
+                F32x4(result)
+            };
+            unsafe { *dst.add(out as usize).cast::<F32x4>() = value };
             if reuse == 0 || next >= down || unsafe { starts(flags, next) } {
                 break;
             }

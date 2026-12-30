@@ -139,7 +139,7 @@ impl Cuda {
         let (io, lookups) = plan.direct_io()?;
         let (ops, words) = schedule::lower(plan, &lookups)?;
         let bound = open()?;
-        Ok(io.wrap(Program::build(plan, bound.device, ops, words, None)?))
+        Ok(io.wrap(Program::build(plan, bound.device, ops, words)?))
     }
 
     fn imported(
@@ -167,11 +167,18 @@ impl Cuda {
         }
         let mut launches = fuse::fuse(&counts, ops);
         fuse::column_means(&plan, &uses, &mut launches);
+        fuse::decomposed_norms(&plan, &uses, &words, &mut launches);
         if uses[plan.input] == 1 && counts.first() == Some(&1) {
             fuse::planar_rgb(&mut plan, &mut launches);
         }
-        let readback = pinned::Readback::new(&device.ctx, &plan);
-        Program::build(&plan, device, launches, words, readback)
+        matrix::pack_linear(&uses, &mut plan, &mut launches);
+        let mut program = Program::build(&plan, device, launches, words)?;
+        // The stream has finished reading the weights. Release them before
+        // allocating page-locked host storage for the output tensors.
+        let shapes = std::mem::take(&mut plan.output_shapes);
+        drop(plan);
+        program.readback = pinned::Readback::new(program.stream.context(), shapes);
+        Ok(program)
     }
 }
 
@@ -294,8 +301,7 @@ impl Program {
         device: Device,
         launches: Vec<Launch>,
         words: Vec<u32>,
-        readback: Option<pinned::Readback>,
-    ) -> Result<Box<dyn Executable>> {
+    ) -> Result<Box<Self>> {
         let Device { ctx, module } = device;
         let processors =
             ctx.attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)?;
@@ -378,7 +384,7 @@ impl Program {
                 .zip(&plan.output_shapes)
                 .map(|(&slot, shape)| (slot, shape.iter().product()))
                 .collect(),
-            readback,
+            readback: None,
             stream,
             restore: None,
         }))
@@ -408,7 +414,7 @@ fn capture(
         let descriptor = op.layout.map(|start| layouts.unwrap().slice(start..));
         // The graph retains device addresses. Only the launch builder
         // needs the host views, which fit on the stack.
-        let args: smallvec::SmallVec<[_; 8]> =
+        let args: smallvec::SmallVec<[_; 11]> =
             op.buffers.iter().map(|&id| slots.view(id)).collect();
         let mut kernel = stream.launch_builder(function);
         for view in &args {

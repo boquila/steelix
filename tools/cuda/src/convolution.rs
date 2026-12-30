@@ -37,8 +37,8 @@ pub unsafe fn conv_pipeline(
 ) {
     let _ = (kh, kw, groups);
     unsafe {
-        pipeline::<8>(
-            x, weights, bias, out, pixels, h, w, ic, oh, ow, oc, sy, sx, py, px, kind,
+        pipeline::<8, false>(
+            x, weights, bias, out, pixels, h, w, ic, oh, ow, oc, sy, sx, py, px, kind, 3,
         )
     };
 }
@@ -70,8 +70,39 @@ pub unsafe fn conv_pipeline_narrow(
 ) {
     let _ = (kh, kw, groups);
     unsafe {
-        pipeline::<4>(
-            x, weights, bias, out, pixels, h, w, ic, oh, ow, oc, sy, sx, py, px, kind,
+        pipeline::<4, false>(
+            x, weights, bias, out, pixels, h, w, ic, oh, ow, oc, sy, sx, py, px, kind, 3,
+        )
+    };
+}
+
+/// Filter each horizontal line independently, including tails and
+/// tiles spanning multiple rows. Carry the original bias-first FMA order.
+///
+/// # Safety
+/// Same launch, alignment and channel constraints as conv_pipeline.
+/// Each of pixels / ow input rows has w pixels. Weights hold kw * ic * oc
+/// floats. Require kw > 1, sx in 1..=2, px <= kw, one group and no
+/// vertical stride or padding.
+#[kernel]
+pub unsafe fn conv_line(
+    x: *const f32,
+    weights: *const f32,
+    bias: *const f32,
+    out: *mut f32,
+    pixels: u32,
+    w: u32,
+    ic: u32,
+    ow: u32,
+    oc: u32,
+    kw: u32,
+    sx: u32,
+    px: u32,
+    kind: u32,
+) {
+    unsafe {
+        pipeline::<8, true>(
+            x, weights, bias, out, pixels, 1, w, ic, 1, ow, oc, 1, sx, 0, px, kind, kw,
         )
     };
 }
@@ -79,7 +110,7 @@ pub unsafe fn conv_pipeline_narrow(
 // Each lane accumulates four channels at ROWS pixels. Both tile widths
 // load the same 64 input pixels and preserve the reduction order per tap.
 #[device]
-unsafe fn pipeline<const ROWS: usize>(
+unsafe fn pipeline<const ROWS: usize, const LINE: bool>(
     x: *const f32,
     weights: *const f32,
     bias: *const f32,
@@ -96,6 +127,7 @@ unsafe fn pipeline<const ROWS: usize>(
     py: u32,
     px: u32,
     kind: u32,
+    kw: u32,
 ) {
     static mut INPUT: SharedArray<F32x4, 576> = SharedArray::UNINIT;
     static mut VALID: SharedArray<u32, 128> = SharedArray::UNINIT;
@@ -121,7 +153,7 @@ unsafe fn pipeline<const ROWS: usize>(
     };
     let channel = col.min(oc - 4);
     let mut total = [unsafe { (*bias.add(channel as usize).cast::<F32x4>()).0 }; ROWS];
-    let mut acc = [[0.0f32; 4]; ROWS];
+    let mut acc = if LINE { total } else { [[0.0f32; 4]; ROWS] };
     // Two pixels per loading thread. Compute the image coordinates once,
     // even if the output tile crosses a row or batch boundary.
     let mut base = [0u32; 2];
@@ -156,7 +188,8 @@ unsafe fn pipeline<const ROWS: usize>(
     }
     let mut k = 0u32;
     let mut tap = 0u32;
-    for step in 0..9 * (ic / 16) {
+    let steps = (if LINE { kw } else { 9 }) * (ic / 16);
+    for step in 0..steps {
         let stage = step % 2;
         let l = unsafe { left.add((stage * 288) as usize) };
         let r = unsafe { right.add((stage * 16 * lanes) as usize) };
@@ -184,7 +217,7 @@ unsafe fn pipeline<const ROWS: usize>(
             }
         }
         thread::sync_threads();
-        if step + 1 < 9 * (ic / 16) {
+        if step + 1 < steps {
             let next = b + (step + 1) * 16 * oc;
             unsafe {
                 lo = *weights.add(next as usize).cast::<F32x4>();
@@ -195,8 +228,7 @@ unsafe fn pipeline<const ROWS: usize>(
             if end {
                 tap += 1;
                 k = 0;
-                let dy = tap / 3;
-                let dx = tap % 3;
+                let (dy, dx) = if LINE { (0, tap) } else { (tap / 3, tap % 3) };
                 let shift = (dy * w + dx) * ic;
                 #[unroll]
                 for i in 0..2 {
@@ -239,10 +271,19 @@ unsafe fn pipeline<const ROWS: usize>(
                 let inside = unsafe { *valid_rows.add(local as usize) != 0 };
                 #[unroll]
                 for j in 0..4 {
-                    if inside {
-                        total[i][j] += acc[i][j];
+                    if LINE {
+                        // Continue the same accumulator across all valid taps.
+                        // Discard a padded tap even if its product was NaN.
+                        if inside {
+                            total[i][j] = acc[i][j];
+                        }
+                        acc[i][j] = total[i][j];
+                    } else {
+                        if inside {
+                            total[i][j] += acc[i][j];
+                        }
+                        acc[i][j] = 0.0;
                     }
-                    acc[i][j] = 0.0;
                 }
             }
         }
@@ -254,7 +295,11 @@ unsafe fn pipeline<const ROWS: usize>(
             let mut v = total[i];
             #[unroll]
             for j in 0..4 {
-                v[j] = activate(v[j], kind);
+                v[j] = if LINE && kind >= 15 {
+                    crate::map::gelu(v[j], kind)
+                } else {
+                    activate(v[j], kind)
+                };
             }
             unsafe { *out.add((pixel * oc + col) as usize).cast::<F32x4>() = F32x4(v) };
         }

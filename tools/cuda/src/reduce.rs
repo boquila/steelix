@@ -350,6 +350,71 @@ unrolled_norm!(layer_norm_unrolled, 32, with bias);
 // Hold at most 12 values, scales and biases per lane for rows up to 384.
 unrolled_norm!(layer_norm_short, 12, with bias);
 
+// A graph built from two ReduceMean steps has a different FP32 order
+// from LayerNormalization. Each lane uses one running sum, Pow(x, 2)
+// rounds before the second sum, and Div divides by the root directly.
+macro_rules! decomposed_norm {
+    ($name:ident, $items:literal) => {
+        /// # Safety
+        /// One whole warp per row. The positive width fits in $items
+        /// segments of 32 floats. Input and output cover rows * width
+        /// (at most 2^28), scale and bias cover width, output is disjoint.
+        #[kernel]
+        pub unsafe fn $name(
+            x: *const f32,
+            scale: *const f32,
+            bias: *const f32,
+            out: *mut f32,
+            rows: u32,
+            width: u32,
+            epsilon: f32,
+        ) {
+            use cuda_device::float::mul_rn_f32;
+            let row = row_index();
+            if row >= rows {
+                return;
+            }
+            let first = row * width;
+            let mut values = [0.0f32; $items];
+            let mut sum = 0.0;
+            #[unroll]
+            for i in 0..$items {
+                let j = warp::lane_id() + 32 * i as u32;
+                if j < width {
+                    values[i] = unsafe { *x.add((first + j) as usize) };
+                    sum = add_rn_f32(sum, values[i]);
+                }
+            }
+            // Separate reductions publish lane zero to every reader.
+            let mean = warp::shuffle_f32(warp::reduce_sum_f32(sum), 0) / width as f32;
+            let mut squares = 0.0;
+            #[unroll]
+            for i in 0..$items {
+                let j = warp::lane_id() + 32 * i as u32;
+                if j < width {
+                    let v = values[i] - mean;
+                    values[i] = v;
+                    squares = add_rn_f32(squares, mul_rn_f32(v, v));
+                }
+            }
+            let total = warp::shuffle_f32(warp::reduce_sum_f32(squares), 0);
+            let root = sqrt_rn_f32(add_rn_f32(total / width as f32, epsilon));
+            #[unroll]
+            for i in 0..$items {
+                let j = warp::lane_id() + 32 * i as u32;
+                if j < width {
+                    unsafe {
+                        let v = mul_rn_f32(values[i] / root, *scale.add(j as usize));
+                        *out.add((first + j) as usize) = add_rn_f32(v, *bias.add(j as usize));
+                    }
+                }
+            }
+        }
+    };
+}
+decomposed_norm!(decomposed_norm_short, 12);
+decomposed_norm!(decomposed_norm_full, 32);
+
 /// Normalize and rotate one 256-channel head per warp. Each lane holds
 /// the same four columns in both halves, so no intermediate write is needed.
 ///
