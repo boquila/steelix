@@ -269,21 +269,38 @@ pub unsafe fn rms_norm(
     }
 }
 
+// Match the original unrolled kernels. The first two squares have one
+// rounding between them. Keep it on stripe 1 even when the previous
+// normalization produced these values in registers.
+#[cuda_device::device]
+fn stripe_inverse<const N: usize>(v: &[f32; N], width: u32, epsilon: f32) -> f32 {
+    use cuda_device::float::{fma_rn_f32, mul_rn_f32};
+    let square = mul_rn_f32(v[1], v[1]);
+    let mut sum = fma_rn_f32(v[0], v[0], square);
+    #[unroll]
+    for i in 2..N {
+        sum = fma_rn_f32(v[i], v[i], sum);
+    }
+    1.0 / sqrt_rn_f32(warp::reduce_sum_f32(sum) / width as f32 + epsilon)
+}
+
 // Load each contiguous 32-float segment across an entire warp. This
 // preserves the source order of every lane's additions in reduce.rs.
 macro_rules! unrolled_norm {
-    ($name:ident, $items:literal $(, with $bias:ident)? $(, add $residual:ident)?) => {
+    ($name:ident, $items:literal $(, with $bias:ident)? $(, add $residual:ident)? $(, then $next:ident, $normalized:ident, $eps:ident)?) => {
         /// # Safety
         /// One warp per row. The positive width is divisible by 128 and
         /// fits the chosen number of 32-float segments. The input,
         /// optional residual and output each hold rows * width
         /// floats (at most 2^28). Each can exactly alias another or be
-        /// disjoint. Scale and optional bias hold width floats outside output.
+        /// disjoint. Both outputs, when present, are disjoint. Scales and
+        /// optional bias hold width floats outside both outputs.
         #[kernel]
         pub unsafe fn $name(
             x: *const f32, scale: *const f32,
             $($bias: *const f32,)? $($residual: *const f32,)?
-            out: *mut f32, rows: u32, width: u32, epsilon: f32,
+            $($next: *const f32,)? out: *mut f32, $($normalized: *mut f32,)?
+            rows: u32, width: u32, epsilon: f32, $($eps: f32,)?
         ) {
             let row = row_index();
             if row >= rows {
@@ -323,12 +340,7 @@ macro_rules! unrolled_norm {
                     }
                 }
             )?
-            let mut sum = 0.0;
-            #[unroll]
-            for i in 0..$items {
-                sum += values[i] * values[i];
-            }
-            let inv = 1.0 / sqrt_rn_f32(warp::reduce_sum_f32(sum) / width as f32 + epsilon);
+            let inv = stripe_inverse(&values, width, epsilon);
             #[unroll]
             for i in 0..$items {
                 if i as u32 * 32 < width {
@@ -338,12 +350,28 @@ macro_rules! unrolled_norm {
                     // Explicit rounding prevents contraction across the
                     // original FP32 buffer between normalization and add.
                     $(let _ = $residual; let v = add_rn_f32(skip[i], v);)?
+                    $(
+                        values[i] = v;
+                        weights[i] = unsafe { *$next.add((j - first) as usize) };
+                    )?
                     unsafe { *out.add(j as usize) = v };
                 }
             }
+            $(
+                // Read the rounded residual for the second RMS.
+                let inv = stripe_inverse(&values, width, $eps);
+                #[unroll]
+                for i in 0..$items {
+                    if i as u32 * 32 < width {
+                        let j = first + warp::lane_id() + i as u32 * 32;
+                        unsafe { *$normalized.add(j as usize) = values[i] * inv * weights[i] };
+                    }
+                }
+            )?
         }
     };
 }
+unrolled_norm!(rms_norm_next, 32, add residual, then next, normalized, next_epsilon);
 unrolled_norm!(rms_norm_unrolled, 32);
 unrolled_norm!(rms_norm_residual, 32, add residual);
 unrolled_norm!(layer_norm_unrolled, 32, with bias);

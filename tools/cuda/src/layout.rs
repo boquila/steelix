@@ -330,13 +330,14 @@ pub unsafe fn transpose_vectors(
     }
 }
 
-/// Prepare [token, batch, 3, head, 64] for the usual attention kernels.
-/// Queries are head-major, keys transposed and values token-major.
+/// Prepare [token, batch, 3, head, 64] or [batch, token, 3, head, 64].
+/// Values follow the input order. Queries and keys remain head-major.
 ///
 /// # Safety
-/// Launch groups * ceil(tokens/32) blocks of 256 threads. Positive groups
-/// is batch * heads, tokens is 128..=320. Each disjoint output holds
-/// groups*tokens*64 floats, input holds three times as many (at most
+/// Launch batch * heads * ceil(tokens/32) blocks of 256 threads. Positive
+/// groups is the token stride in heads: batch * heads for token-major input
+/// or heads for batch-major. Tokens is 128..=320. Each disjoint output holds
+/// batch*heads*tokens*64 floats, input holds three times as many (at most
 /// 2^28). All are 16-byte aligned. The two scale pointers each hold a float.
 #[kernel]
 pub unsafe fn split_heads64(
@@ -403,7 +404,13 @@ unsafe fn split<const BIASED: bool>(
     let first = thread::blockIdx_x() % tiles * 32;
     let tid = thread::threadIdx_x();
     let x = tid % 16;
-    let src = group + 2 * (group / heads * heads);
+    let sample = group / heads * heads;
+    let offset = if groups == heads {
+        sample * (tokens - 1)
+    } else {
+        0
+    };
+    let src = group + 2 * sample + 3 * offset;
     let (sq, sk) = unsafe { (*q_scale, *k_scale) };
     let off = (group % heads) * 16 + x;
     let bias_at = |i: u32| {
@@ -438,7 +445,7 @@ unsafe fn split<const BIASED: bool>(
             }
             unsafe {
                 *q.add(((group * tokens + t) * 16 + x) as usize) = query;
-                *v.add(((t * groups + group) * 16 + x) as usize) = value;
+                *v.add(((t * groups + group + offset) * 16 + x) as usize) = value;
             }
         }
     }

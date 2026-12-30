@@ -6,8 +6,8 @@ use cuda_device::{SharedArray, device, float::fma_rn_f32, kernel, thread, vector
 /// lane owns one plane and four output channels across all eight tiles.
 ///
 /// # Safety
-/// Launch ceil(tiles/8) * (n/32) blocks of 128 threads. Positive h,w,k,n,
-/// tiles=batch*ceil(h/2)*ceil(w/2), k divisible by 16 and n by 32.
+/// Launch ceil(tiles/8) * ceil(n/32) blocks of 128 threads. Positive h,w,k,n,
+/// tiles=batch*ceil(h/2)*ceil(w/2), k divisible by 16 and n by 16.
 /// Input/output are [batch,h,w,k/n], bias has n values, weights contain
 /// [16,k,n] transformed filter coefficients divided by 16384, y-major.
 /// Buffers are 16-byte aligned, at most 2^28 floats, output disjoint.
@@ -25,7 +25,28 @@ pub unsafe fn wino_fused(
     n: u32,
     kind: u32,
 ) {
-    unsafe { convolve::<32, 8, false>(x, weights, bias, x, out, tiles, h, w, k, n, kind) };
+    unsafe { convolve::<32, 8, false, 1>(x, weights, bias, x, out, tiles, h, w, k, n, kind) };
+}
+
+/// Reuse each input transform for two adjacent 32-channel panels.
+///
+/// # Safety
+/// Same buffers and dimensions as wino_fused. Require n divisible by 64.
+/// Launch ceil(tiles/8) * (n/64) blocks of 128 threads.
+#[kernel]
+pub unsafe fn wino_dual(
+    x: *const f32,
+    weights: *const f32,
+    bias: *const f32,
+    out: *mut f32,
+    tiles: u32,
+    h: u32,
+    w: u32,
+    k: u32,
+    n: u32,
+    kind: u32,
+) {
+    unsafe { convolve::<32, 8, false, 2>(x, weights, bias, x, out, tiles, h, w, k, n, kind) };
 }
 
 /// # Safety
@@ -44,7 +65,7 @@ pub unsafe fn wino_short(
     n: u32,
     kind: u32,
 ) {
-    unsafe { convolve::<16, 8, false>(x, weights, bias, x, out, tiles, h, w, k, n, kind) };
+    unsafe { convolve::<16, 8, false, 1>(x, weights, bias, x, out, tiles, h, w, k, n, kind) };
 }
 
 /// # Safety
@@ -65,14 +86,14 @@ pub unsafe fn wino_wide(
     n: u32,
     kind: u32,
 ) {
-    unsafe { convolve::<64, 8, false>(x, weights, bias, x, out, tiles, h, w, k, n, kind) };
+    unsafe { convolve::<64, 8, false, 1>(x, weights, bias, x, out, tiles, h, w, k, n, kind) };
 }
 
 /// Four tiles give a short grid more independent blocks. Each lane does
 /// the inverse transform for one pixel and four output channels.
 ///
 /// # Safety
-/// Same buffers and geometry as wino_fused, with k divisible by 32.
+/// Same buffers and geometry as wino_fused, with k and n divisible by 32.
 /// Launch ceil(tiles/4) * (n/32) blocks of 128 threads.
 #[kernel]
 pub unsafe fn wino_small(
@@ -87,7 +108,7 @@ pub unsafe fn wino_small(
     n: u32,
     kind: u32,
 ) {
-    unsafe { convolve::<32, 4, false>(x, weights, bias, x, out, tiles, h, w, k, n, kind) };
+    unsafe { convolve::<32, 4, false, 1>(x, weights, bias, x, out, tiles, h, w, k, n, kind) };
 }
 
 /// # Safety
@@ -106,7 +127,7 @@ pub unsafe fn wino_small_short(
     n: u32,
     kind: u32,
 ) {
-    unsafe { convolve::<16, 4, false>(x, weights, bias, x, out, tiles, h, w, k, n, kind) };
+    unsafe { convolve::<16, 4, false, 1>(x, weights, bias, x, out, tiles, h, w, k, n, kind) };
 }
 
 // Only the large eight-tile variants are eligible. The ordinary kernels
@@ -132,7 +153,7 @@ macro_rules! residual {
             kind: u32,
         ) {
             unsafe {
-                convolve::<$n, 8, true>(x, weights, bias, skip, out, tiles, h, w, k, n, kind)
+                convolve::<$n, 8, true, 1>(x, weights, bias, skip, out, tiles, h, w, k, n, kind)
             };
         }
     };
@@ -142,10 +163,10 @@ residual!(wino_short_add, 16);
 residual!(wino_fused_add, 32);
 residual!(wino_wide_add, 64);
 
-// Each block computes TILES tiles across N output channels. One thread
-// handles a four-channel vector in one of the sixteen transform planes.
+// Each thread accumulates four channels per panel in one transform
+// plane. A second panel shares the input loads and both barriers.
 #[device]
-unsafe fn convolve<const N: u32, const TILES: usize, const ADD: bool>(
+unsafe fn convolve<const N: u32, const TILES: usize, const ADD: bool, const PANELS: usize>(
     x: *const f32,
     weights: *const f32,
     bias: *const f32,
@@ -166,7 +187,11 @@ unsafe fn convolve<const N: u32, const TILES: usize, const ADD: bool>(
     // shift each column to separate the horizontal broadcasts across banks.
     let row_stride = if N == 16 { 20 } else { N };
     let column_stride = 4 * row_stride + N / 16;
-    let data = if N == 16 {
+    let data = if PANELS == 2 {
+        // Two 8-tile panels of 128 vectors for the inverse transform.
+        static mut PAIR: SharedArray<F32x4, 2048> = SharedArray::UNINIT;
+        unsafe { SharedArray::as_raw_mut_ptr(&raw mut PAIR) }
+    } else if N == 16 {
         static mut SHORT: SharedArray<F32x4, 648> = SharedArray::UNINIT;
         unsafe { SharedArray::as_raw_mut_ptr(&raw mut SHORT) }
     } else if N == 32 {
@@ -182,13 +207,16 @@ unsafe fn convolve<const N: u32, const TILES: usize, const ADD: bool>(
     // On large grids keep a group of filters hot while consecutive
     // blocks advance through the image, then start the next group.
     let rows = tiles.div_ceil(TILES as u32);
-    let (down, across) = if TILES == 8 && rows >= 128 && n > N {
+    let width = N * PANELS as u32;
+    let tail = N == 32 && TILES == 8 && PANELS == 1;
+    let columns = if tail { n.div_ceil(width) } else { n / width };
+    let (down, across) = if TILES == 8 && rows >= 128 && n > width {
         (block % rows, block / rows)
     } else {
-        (block / (n / N), block % (n / N))
+        (block / columns, block % columns)
     };
     let first = down * TILES as u32;
-    let col = across * output_vectors + tid % output_vectors;
+    let col = across * PANELS as u32 * output_vectors + tid % output_vectors;
     let plane = tid / output_vectors;
     let span = w.div_ceil(2);
     let high = h.div_ceil(2);
@@ -205,11 +233,13 @@ unsafe fn convolve<const N: u32, const TILES: usize, const ADD: bool>(
     let origin = ((row / high * h + top.min(h - 1)) * w) * channels + vector % input_vectors;
     let input = x.cast::<F32x4>();
     let weights = weights.cast::<F32x4>();
-    let filter = (plane * k) * outputs + col;
+    // Keep every lane active through the shuffles and barriers. Extra
+    // columns borrow a valid filter vector and never publish a result.
+    let filter = (plane * k) * outputs + if tail { col.min(outputs - 1) } else { col };
     let peer = (if input_row < 2 { 16 } else { 8 }) + tid % 8;
     let sign = if input_row == 1 { 1.0 } else { -1.0 };
     let read = (plane % 4 * column_stride + plane / 4 * row_stride) as usize;
-    let mut acc = [[0.0f32; 4]; TILES];
+    let mut acc = [[[0.0f32; 4]; TILES]; PANELS];
     let write = (input_row * row_stride + vector) as usize;
     for step in 0..k / channels_per_step {
         let stage = unsafe { data.add((step % 2 * 4 * column_stride) as usize) };
@@ -252,13 +282,17 @@ unsafe fn convolve<const N: u32, const TILES: usize, const ADD: bool>(
             unsafe { *stage.add(i * column_stride as usize + write) = F32x4(b[i]) };
         }
         thread::sync_threads();
-        #[unroll(4)]
+        #[unroll(4 / PANELS as u32)]
         for q in 0..input_vectors as usize {
-            let mut f = [[0.0f32; 4]; 4];
+            let mut f = [[[0.0f32; 4]; 4]; PANELS];
             #[unroll]
             for i in 0..4 {
                 let pos = filter + (step * channels_per_step + (4 * q + i) as u32) * outputs;
-                f[i] = unsafe { (*weights.add(pos as usize)).0 };
+                #[unroll]
+                for p in 0..PANELS {
+                    let at = pos + p as u32 * output_vectors;
+                    f[p][i] = unsafe { (*weights.add(at as usize)).0 };
+                }
             }
             #[unroll]
             for r in 0..TILES {
@@ -267,7 +301,11 @@ unsafe fn convolve<const N: u32, const TILES: usize, const ADD: bool>(
                 for i in 0..4 {
                     #[unroll]
                     for j in 0..4 {
-                        acc[r][j] = fma_rn_f32(input.0[i], f[i][j], acc[r][j]);
+                        #[unroll]
+                        for p in 0..PANELS {
+                            let value = &mut acc[p][r][j];
+                            *value = fma_rn_f32(input.0[i], f[p][i][j], *value);
+                        }
                     }
                 }
             }
@@ -278,7 +316,11 @@ unsafe fn convolve<const N: u32, const TILES: usize, const ADD: bool>(
     thread::sync_threads();
     #[unroll]
     for r in 0..TILES {
-        unsafe { *data.add(r * threads as usize + tid as usize) = F32x4(acc[r]) };
+        #[unroll]
+        for p in 0..PANELS {
+            let i = (p * TILES + r) * threads as usize + tid as usize;
+            unsafe { *data.add(i) = F32x4(acc[p][r]) };
+        }
     }
     thread::sync_threads();
     if TILES == 4 {
@@ -319,13 +361,18 @@ unsafe fn convolve<const N: u32, const TILES: usize, const ADD: bool>(
         }
         return;
     }
-    let tile = first + tid / output_vectors;
-    if tid < threads / 2 && tile < tiles {
+    // Each half block reconstructs one panel using its own 16 planes.
+    let panel = if PANELS == 2 { tid / (threads / 2) } else { 0 };
+    let lane = tid - panel * (threads / 2);
+    let col = col + panel * output_vectors;
+    let tile = first + lane / output_vectors;
+    if lane < threads / 2 && tile < tiles && (!tail || col < outputs) {
         let row = tile / span;
         let top = row % high * 2;
         let left = tile % span * 2;
         let base = ((row / high * h + top) * w + left) * outputs + col;
-        let offset = (tid / output_vectors * threads + tid % output_vectors) as usize;
+        let source = panel * TILES as u32 + lane / output_vectors;
+        let offset = (source * threads + lane % output_vectors) as usize;
         let b = unsafe { *bias.cast::<F32x4>().add(col as usize) };
         let mut horizontal = [[[0.0f32; 4]; 2]; 4];
         #[unroll]

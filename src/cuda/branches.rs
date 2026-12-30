@@ -16,7 +16,7 @@ const MAX_KERNELS: usize = 2048;
 // error flag are separate arguments after these buffers.
 fn output_count(entry: &str) -> usize {
     match entry {
-        "matmul_pair" | "rotary_pair" => 2,
+        "matmul_pair" | "rotary_pair" | "rms_norm_next" => 2,
         "matmul_three"
         | "matmul_compact_three"
         | "matmul_panels_group"
@@ -237,16 +237,18 @@ mod tests {
     }
 
     #[test]
-    fn both_rotary_outputs_are_writers() {
+    fn both_outputs_are_writers() {
         let ranges: Vec<_> = (0..8).map(|i| Some(i..i + 1)).collect();
-        let ops = [
-            kernel("rotary_pair", &[0, 1, 2, 3, 4, 5]),
-            kernel("activation", &[4, 6]),
-            kernel("activation", &[5, 7]),
-        ];
-        let parents = dependencies(&ops, &ranges);
-        assert_eq!(&parents[1][..], &[0]);
-        assert_eq!(&parents[2][..], &[0]);
+        for entry in ["rotary_pair", "rms_norm_next"] {
+            let ops = [
+                kernel(entry, &[0, 1, 2, 3, 4, 5]),
+                kernel("activation", &[4, 6]),
+                kernel("activation", &[5, 7]),
+            ];
+            let parents = dependencies(&ops, &ranges);
+            assert_eq!(&parents[1][..], &[0]);
+            assert_eq!(&parents[2][..], &[0]);
+        }
     }
 
     #[test]

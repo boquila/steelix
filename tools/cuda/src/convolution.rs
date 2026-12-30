@@ -37,7 +37,41 @@ pub unsafe fn conv_pipeline(
 ) {
     let _ = (kh, kw, groups);
     unsafe {
-        pipeline::<8, false>(
+        pipeline::<8, false, 16>(
+            x, weights, bias, out, pixels, h, w, ic, oh, ow, oc, sy, sx, py, px, kind, 3,
+        )
+    };
+}
+
+/// # Safety
+/// Same geometry, layout and alignment as conv_pipeline. Require ic
+/// divisible by eight. Carry the bias through every valid tap, matching
+/// conv_tiled even when its reduction crosses several channel groups.
+#[kernel]
+pub unsafe fn conv_pipeline8(
+    x: *const f32,
+    weights: *const f32,
+    bias: *const f32,
+    out: *mut f32,
+    pixels: u32,
+    h: u32,
+    w: u32,
+    ic: u32,
+    oh: u32,
+    ow: u32,
+    oc: u32,
+    kh: u32,
+    kw: u32,
+    sy: u32,
+    sx: u32,
+    py: u32,
+    px: u32,
+    groups: u32,
+    kind: u32,
+) {
+    let _ = (kh, kw, groups);
+    unsafe {
+        pipeline::<8, false, 8>(
             x, weights, bias, out, pixels, h, w, ic, oh, ow, oc, sy, sx, py, px, kind, 3,
         )
     };
@@ -70,7 +104,7 @@ pub unsafe fn conv_pipeline_narrow(
 ) {
     let _ = (kh, kw, groups);
     unsafe {
-        pipeline::<4, false>(
+        pipeline::<4, false, 16>(
             x, weights, bias, out, pixels, h, w, ic, oh, ow, oc, sy, sx, py, px, kind, 3,
         )
     };
@@ -101,7 +135,7 @@ pub unsafe fn conv_line(
     kind: u32,
 ) {
     unsafe {
-        pipeline::<8, true>(
+        pipeline::<8, true, 16>(
             x, weights, bias, out, pixels, 1, w, ic, 1, ow, oc, 1, sx, 0, px, kind, kw,
         )
     };
@@ -110,7 +144,7 @@ pub unsafe fn conv_line(
 // Each lane accumulates four channels at ROWS pixels. Both tile widths
 // load the same 64 input pixels and preserve the reduction order per tap.
 #[device]
-unsafe fn pipeline<const ROWS: usize, const LINE: bool>(
+unsafe fn pipeline<const ROWS: usize, const LINE: bool, const DEPTH: u32>(
     x: *const f32,
     weights: *const f32,
     bias: *const f32,
@@ -132,7 +166,7 @@ unsafe fn pipeline<const ROWS: usize, const LINE: bool>(
     static mut INPUT: SharedArray<F32x4, 576> = SharedArray::UNINIT;
     static mut VALID: SharedArray<u32, 128> = SharedArray::UNINIT;
     let left = unsafe { SharedArray::as_raw_mut_ptr(&raw mut INPUT) };
-    let right = if ROWS == 4 {
+    let right = if ROWS == 4 || DEPTH == 8 {
         static mut NARROW: SharedArray<F32x4, 256> = SharedArray::UNINIT;
         unsafe { SharedArray::as_raw_mut_ptr(&raw mut NARROW) }
     } else {
@@ -153,20 +187,28 @@ unsafe fn pipeline<const ROWS: usize, const LINE: bool>(
     };
     let channel = col.min(oc - 4);
     let mut total = [unsafe { (*bias.add(channel as usize).cast::<F32x4>()).0 }; ROWS];
-    let mut acc = if LINE { total } else { [[0.0f32; 4]; ROWS] };
-    // Two pixels per loading thread. Compute the image coordinates once,
-    // even if the output tile crosses a row or batch boundary.
+    let continuous = LINE || DEPTH == 8;
+    let mut acc = if continuous {
+        total
+    } else {
+        [[0.0f32; 4]; ROWS]
+    };
+    // Stage 64 pixels with one or two vectors per thread. Pad each
+    // shared row to separate the transposed stores of one warp.
+    let vectors = DEPTH / 4;
+    let loads = (DEPTH / 8) as usize;
+    let pitch = 64 + 32 / vectors;
     let mut base = [0u32; 2];
     let mut top = [0u32; 2];
     let mut first = [0u32; 2];
-    #[unroll]
-    for i in 0..2 {
-        let pixel = (row + tid / 4 + i as u32 * 32).min(pixels - 1);
+    #[unroll(2)]
+    for i in 0..loads {
+        let pixel = (row + tid / vectors + i as u32 * 32).min(pixels - 1);
         let y = pixel / ow;
         top[i] = y % oh * sy;
         first[i] = pixel % ow * sx;
         let source = (y / oh * h + top[i]) * w + first[i];
-        base[i] = source.wrapping_sub(py * w + px).wrapping_mul(ic) + tid % 4 * 4;
+        base[i] = source.wrapping_sub(py * w + px).wrapping_mul(ic) + tid % vectors * 4;
     }
 
     // The filter is a dense matrix along the reduction axis. Advance the
@@ -174,54 +216,58 @@ unsafe fn pipeline<const ROWS: usize, const LINE: bool>(
     let b = group * oc + channel;
     let mut lo = unsafe { *weights.add(b as usize).cast::<F32x4>() };
     let mut hi = lo;
-    if ROWS == 8 {
+    if ROWS == 8 && DEPTH == 16 {
         hi = unsafe { *weights.add((b + 8 * oc) as usize).cast::<F32x4>() };
     }
     let mut src = [0u32; 2];
     let mut valid = [false; 2];
     let mut values = [F32x4([0.0; 4]); 2];
-    #[unroll]
-    for i in 0..2 {
+    #[unroll(2)]
+    for i in 0..loads {
         valid[i] = top[i].wrapping_sub(py) < h && first[i].wrapping_sub(px) < w;
         src[i] = if valid[i] { base[i] } else { 0 };
         values[i] = unsafe { *x.add(src[i] as usize).cast::<F32x4>() };
     }
     let mut k = 0u32;
     let mut tap = 0u32;
-    let steps = (if LINE { kw } else { 9 }) * (ic / 16);
+    let steps = (if LINE { kw } else { 9 }) * (ic / DEPTH);
     for step in 0..steps {
         let stage = step % 2;
         let l = unsafe { left.add((stage * 288) as usize) };
-        let r = unsafe { right.add((stage * 16 * lanes) as usize) };
+        let r = unsafe { right.add((stage * DEPTH * lanes) as usize) };
         let valid_rows = unsafe { mask.add((stage * 64) as usize) };
         #[unroll]
         for i in 0..4 {
-            let pos = (i as u32 * 4 + tid % 4) * 72 + tid / 4;
+            let pos = (i as u32 * vectors + tid % vectors) * pitch + tid / vectors;
             unsafe {
                 *l.cast::<f32>().add(pos as usize) = values[0].0[i];
-                *l.cast::<f32>().add((pos + 32) as usize) = values[1].0[i];
+                if DEPTH == 16 {
+                    *l.cast::<f32>().add((pos + 32) as usize) = values[1].0[i];
+                }
             }
         }
         unsafe {
             *r.add(tid as usize) = lo;
-            if ROWS == 8 {
+            if ROWS == 8 && DEPTH == 16 {
                 *r.add((tid + 128) as usize) = hi;
             }
         }
-        k += 16;
+        k += DEPTH;
         let end = k == ic;
-        if end && tid % 4 == 0 {
+        if end && tid % vectors == 0 {
             unsafe {
-                *valid_rows.add((tid / 4) as usize) = valid[0] as u32;
-                *valid_rows.add((tid / 4 + 32) as usize) = valid[1] as u32;
+                *valid_rows.add((tid / vectors) as usize) = valid[0] as u32;
+                if DEPTH == 16 {
+                    *valid_rows.add((tid / vectors + 32) as usize) = valid[1] as u32;
+                }
             }
         }
         thread::sync_threads();
         if step + 1 < steps {
-            let next = b + (step + 1) * 16 * oc;
+            let next = b + (step + 1) * DEPTH * oc;
             unsafe {
                 lo = *weights.add(next as usize).cast::<F32x4>();
-                if ROWS == 8 {
+                if ROWS == 8 && DEPTH == 16 {
                     hi = *weights.add((next + 8 * oc) as usize).cast::<F32x4>();
                 }
             }
@@ -230,8 +276,8 @@ unsafe fn pipeline<const ROWS: usize, const LINE: bool>(
                 k = 0;
                 let (dy, dx) = if LINE { (0, tap) } else { (tap / 3, tap % 3) };
                 let shift = (dy * w + dx) * ic;
-                #[unroll]
-                for i in 0..2 {
+                #[unroll(2)]
+                for i in 0..loads {
                     valid[i] =
                         (top[i] + dy).wrapping_sub(py) < h && (first[i] + dx).wrapping_sub(px) < w;
                     src[i] = if valid[i] {
@@ -241,15 +287,15 @@ unsafe fn pipeline<const ROWS: usize, const LINE: bool>(
                     };
                 }
             }
-            #[unroll]
-            for i in 0..2 {
+            #[unroll(2)]
+            for i in 0..loads {
                 values[i] = unsafe { *x.add((src[i] + k) as usize).cast::<F32x4>() };
             }
         }
         #[unroll]
-        for p in 0..16u32 {
+        for p in 0..DEPTH {
             let filter = unsafe { *r.add((p * lanes + lane) as usize) };
-            let pos = (p % 4 * 4 + p / 4) * 18 + group;
+            let pos = (p % 4 * vectors + p / 4) * (pitch / 4) + group;
             #[unroll]
             for half in 0..ROWS / 4 {
                 let a = unsafe { *l.add((pos + half as u32 * 8) as usize) };
@@ -271,7 +317,7 @@ unsafe fn pipeline<const ROWS: usize, const LINE: bool>(
                 let inside = unsafe { *valid_rows.add(local as usize) != 0 };
                 #[unroll]
                 for j in 0..4 {
-                    if LINE {
+                    if continuous {
                         // Continue the same accumulator across all valid taps.
                         // Discard a padded tap even if its product was NaN.
                         if inside {

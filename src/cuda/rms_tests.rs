@@ -9,9 +9,14 @@ const SHAPE: [usize; 2] = [5, 384];
 const LEN: usize = SHAPE[0] * SHAPE[1];
 
 fn residual() -> Plan {
-    let width = SHAPE[1];
+    residual_at(SHAPE)
+}
+
+fn residual_at(shape: [usize; 2]) -> Plan {
+    let len = shape[0] * shape[1];
+    let width = shape[1];
     let empty = || Slot {
-        size: LEN,
+        size: len,
         initial: None,
     };
     let constant = |size| Slot {
@@ -19,11 +24,11 @@ fn residual() -> Plan {
         initial: Some((0..size).map(|i| (i % 41) as f32 / 13. - 1.).collect()),
     };
     Plan {
-        slots: vec![empty(), constant(width), constant(LEN), empty(), empty()],
+        slots: vec![empty(), constant(width), constant(len), empty(), empty()],
         input: 0,
-        input_shape: SHAPE.to_vec(),
+        input_shape: shape.to_vec(),
         outputs: vec![4],
-        output_shapes: vec![SHAPE.to_vec()],
+        output_shapes: vec![shape.to_vec()],
         steps: vec![
             Step {
                 op: Op::RmsNorm {
@@ -32,18 +37,18 @@ fn residual() -> Plan {
                 },
                 src: vec![0, 1],
                 dst: 3,
-                len: LEN,
+                len,
             },
             Step {
                 op: Op::Binary {
                     kind: Binary::Add,
-                    shape: SHAPE.to_vec(),
+                    shape: shape.to_vec(),
                     a: vec![width, 1],
                     b: vec![width, 1],
                 },
                 src: vec![2, 3],
                 dst: 4,
-                len: LEN,
+                len,
             },
         ],
     }
@@ -487,6 +492,103 @@ fn decomposed_norm_matches_separate_cuda_launches_bitwise() -> Result<()> {
             for (a, b) in actual[0].as_slice().iter().zip(reference[0].as_slice()) {
                 assert!(b.is_finite());
                 assert_eq!(a.to_bits(), b.to_bits(), "width {width}");
+            }
+        }
+    }
+    Ok(())
+}
+
+fn rms_pair_plan(width: usize) -> Plan {
+    let mut p = residual_at([5, width]);
+    // At zero input these two rows distinguish rounding the first square
+    // instead of the second, and splitting the final fused multiply-add.
+    let skip = p.slots[2].initial.as_mut().unwrap();
+    for (row, col) in [(0, 32), (width, width - 32)] {
+        skip[row..row + width].fill(0.);
+        skip[row] = 0.1;
+        skip[row + col] = 0.27;
+    }
+    p.slots.push(Slot {
+        size: width,
+        initial: Some((0..width).map(|j| (j % 17) as f32 * 0.125 - 1.).collect()),
+    });
+    p.slots.push(Slot {
+        size: 5 * width,
+        initial: None,
+    });
+    p.steps.push(Step {
+        op: Op::RmsNorm {
+            width,
+            epsilon: 1e-6,
+        },
+        src: vec![4, 5],
+        dst: 6,
+        len: 5 * width,
+    });
+    p.outputs.push(6);
+    p.output_shapes.push(vec![5, width]);
+    p
+}
+
+#[test]
+fn rms_pair_preserves_outputs_and_requires_matching_rows() -> Result<()> {
+    let split = |ops| super::matrix::split(ops, 7, 32).0;
+    for width in [128, 768, 1024] {
+        let ops = split(lower(rms_pair_plan(width))?);
+        let [op] = ops.as_slice() else {
+            panic!("expected one launch")
+        };
+        assert_eq!(op.entry, "rms_norm_next");
+        assert_eq!(op.buffers, [0, 1, 2, 5, 4, 6]);
+        assert_eq!(
+            op.params,
+            [5, width as u32, 1e-5f32.to_bits(), 1e-6f32.to_bits()]
+        );
+        super::abi::verify(&[super::KERNELS], &ops)?;
+    }
+    for (arg, slot) in [(0, 0), (1, 4), (2, 1), (2, 4)] {
+        let mut bad = lower(rms_pair_plan(768))?;
+        bad[1].buffers[arg] = slot;
+        assert_eq!(split(bad).len(), 2);
+    }
+    let mut bad = lower(rms_pair_plan(768))?;
+    bad[1].params[..2].copy_from_slice(&[15, 256]);
+    assert_eq!(split(bad).len(), 2);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires an NVIDIA CUDA device"]
+fn both_rms_pair_outputs_match_separate_cuda_steps() -> Result<()> {
+    for width in [128, 768, 1024] {
+        let p = rms_pair_plan(width);
+        let mut plain = Cuda.compile(&p)?;
+        let mut fused = Cuda.compile_imported(ImportedPlan(p))?;
+        let blank = || Tensor::from_array(([5, width], vec![f32::NAN; 5 * width]));
+        let mut expected = [blank()?, blank()?];
+        let mut actual = [blank()?, blank()?];
+        for seed in [11, 37] {
+            let mut x: Vec<_> = (0..5 * width)
+                .map(|i| ((i * seed + i / 7) % 97) as f32 * 0.031 - 1.)
+                .collect();
+            x[..2 * width].fill(0.);
+            plain.run(&x, &mut expected)?;
+            fused.run(&x, &mut actual)?;
+            // The unrolled kernels share a reduction helper. Check its
+            // operation order independently on the two sparse rows.
+            let (a, b) = (0.1f32, 0.27f32);
+            for (row, sum) in [a.mul_add(a, b * b), b.mul_add(b, a * a)]
+                .into_iter()
+                .enumerate()
+            {
+                let inv = 1. / (sum / width as f32 + 1e-6).sqrt();
+                assert_eq!(actual[1].as_slice()[row * width], -a * inv);
+            }
+            for (reference, result) in expected.iter().zip(&actual) {
+                for (&u, &v) in reference.as_slice().iter().zip(result.as_slice()) {
+                    assert!(u.is_finite());
+                    assert_eq!(u.to_bits(), v.to_bits());
+                }
             }
         }
     }

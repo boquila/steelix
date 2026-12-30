@@ -8,7 +8,7 @@ pub(super) enum Layout {
     Joined([u32; 2]),
     Selected,
     Interleaved(usize),
-    Split(attention::Split),
+    Split(attention::Split, usize),
 }
 
 pub(super) fn fuse(plan: &mut Plan) -> Vec<(usize, Layout)> {
@@ -78,14 +78,25 @@ pub(super) fn fuse(plan: &mut Plan) -> Vec<(usize, Layout)> {
             // Keep the first copy as the preparation launch. Its source
             // list keeps both multipliers live through storage planning.
             let start = i - 9;
+            let mut stride = split.groups;
+            if let Some((front, back)) = batch_major(plan, start, i, &uses, split)
+                && !skip[front..=back].contains(&true)
+                && layouts[front..=back].iter().all(Option::is_none)
+            {
+                plan.steps[front + 1].src[0] = plan.steps[front].src[0];
+                plan.steps[back - 1].dst = plan.steps[back].dst;
+                skip[front] = true;
+                skip[back] = true;
+                stride = split.heads;
+            }
             plan.steps[start].src.extend([split.q_scale, split.k_scale]);
             plan.steps[start].dst = plan.steps[i].src[0];
             plan.steps[i].dst = plan.steps[i + 1].dst;
             skip[start + 1..i].fill(true);
             skip[i + 1] = true;
-            layouts[start] = Some(Layout::Split(split));
-            // Folding batch into heads gives token-major V and output.
-            layouts[i] = Some(Layout::Interleaved(split.groups));
+            layouts[start] = Some(Layout::Split(split, stride));
+            // Values and outputs must traverse tokens at the same stride.
+            layouts[i] = Some(Layout::Interleaved(stride));
         } else if let Some((value, heads)) = attention::interleaved(plan, i, &uses, &producer)
             && !skip[value]
             && !skip[i + 1]
@@ -143,6 +154,82 @@ pub(super) fn fuse(plan: &mut Plan) -> Vec<(usize, Layout)> {
         .enumerate()
         .filter_map(|(i, layout)| layout.map(|l| (i, l)))
         .collect()
+}
+
+// Two row-wise projections commute with a sample/token transpose.
+// The inner split has already proved Q, K, V, both scales and the return
+// layout. Require every additional intermediate to be private as well.
+fn batch_major(
+    p: &Plan,
+    start: usize,
+    i: usize,
+    uses: &[usize],
+    split: attention::Split,
+) -> Option<(usize, usize)> {
+    use crate::backend::{Binary, Step};
+    let front = start.checked_sub(3)?;
+    let [to_tokens, left, pre] = p.steps.get(front..start)? else {
+        return None;
+    };
+    let [out, right, post, to_batch] = p.steps.get(i + 1..=i + 4)? else {
+        return None;
+    };
+    let batch = split.groups / split.heads;
+    let width = split.heads * 64;
+    let rows = batch * split.tokens;
+    let transpose = |s: &Step, a: usize, b: usize| {
+        s.src.len() == 1
+            && s.len == rows * width
+            && matches!(&s.op, Op::Permute { shape, strides }
+                if shape.len() == strides.len() && super::transpose::dimensions(shape, strides)
+                    == Some([a as u32, b as u32, width as u32]))
+    };
+    let projection = |src: usize, mul: &Step, add: &Step, cols: usize| {
+        let &[x, w] = mul.src.as_slice() else {
+            return false;
+        };
+        let &[lhs, rhs] = add.src.as_slice() else {
+            return false;
+        };
+        let Op::Binary {
+            kind: Binary::Add,
+            shape,
+            a,
+            b,
+        } = &add.op
+        else {
+            return false;
+        };
+        let (bias, data, repeated) = if lhs == mul.dst {
+            (rhs, a, b)
+        } else if rhs == mul.dst {
+            (lhs, b, a)
+        } else {
+            return false;
+        };
+        x == src
+            && p.slots[w].initial.is_some()
+            && p.slots[bias].initial.is_some()
+            && matches!(mul.op, Op::MatMul {m,k,n} if (m,k,n) == (rows,width,cols))
+            && mul.len == rows * cols
+            && add.len == mul.len
+            && shape.last() == Some(&cols)
+            && attention::contiguous(shape, data, 1)
+            && repeated.len() == shape.len()
+            && matches!(repeated.as_slice(), [outer @ .., 1] if outer.iter().all(|&s| s == 0))
+    };
+    (batch > 1
+        && transpose(to_tokens, batch, split.tokens)
+        && transpose(to_batch, split.tokens, batch)
+        && projection(to_tokens.dst, left, pre, 3 * width)
+        && projection(out.dst, right, post, width)
+        && pre.dst == split.input
+        && uses[pre.dst] == 3
+        && to_batch.src == [post.dst]
+        && [to_tokens, left, out, right, post]
+            .iter()
+            .all(|s| uses[s.dst] == 1))
+    .then_some((front, i + 4))
 }
 
 // Only erase a concatenation which completely fills a private slot directly
@@ -254,7 +341,7 @@ fn joined(
 pub(super) fn apply(plan: &Plan, ops: &mut [Launch], layouts: Vec<(usize, Layout)>) {
     for (i, layout) in layouts {
         let layout = match layout {
-            Layout::Split(split) => {
+            Layout::Split(split, stride) => {
                 let mut buffers = plan.steps[i].src.clone();
                 buffers.extend_from_slice(&plan.steps[i + 1].src);
                 let groups = split.groups as u32;
@@ -264,7 +351,7 @@ pub(super) fn apply(plan: &Plan, ops: &mut [Launch], layouts: Vec<(usize, Layout
                     threads: 256,
                     blocks: groups * tokens.div_ceil(32),
                     buffers,
-                    params: vec![tokens, groups, split.heads as u32],
+                    params: vec![tokens, stride as u32, split.heads as u32],
                     layout: None,
                 };
                 continue;
@@ -565,6 +652,189 @@ mod tests {
             },
         );
         p
+    }
+
+    fn projected_split(b: usize, h: usize, t: usize) -> Plan {
+        use crate::backend::{Binary, Slot, Step};
+        let mut p = biased_split(b, h, t);
+        let (m, n) = (b * t, h * 64);
+        let len = m * n;
+        let mut slot = |size: usize, seed: usize| {
+            let id = p.slots.len();
+            let initial = (seed != 0).then(|| {
+                (0..size)
+                    .map(|j| ((j * seed % 101) as f32 - 50.) / 2048.)
+                    .collect()
+            });
+            p.slots.push(Slot { size, initial });
+            id
+        };
+        let input = slot(len, 0);
+        let first = slot(len, 0);
+        let second = slot(len, 0);
+        let biased = slot(len, 0);
+        let back = slot(len, 0);
+        let dst = slot(len, 0);
+        p.steps.splice(
+            0..0,
+            [
+                Step {
+                    op: Op::Permute {
+                        shape: vec![t, b, n],
+                        strides: vec![n, t * n, 1],
+                    },
+                    src: vec![input],
+                    dst: first,
+                    len,
+                },
+                Step {
+                    op: Op::MatMul { m, k: n, n: 3 * n },
+                    src: vec![first, slot(3 * n * n, 17)],
+                    dst: p.input,
+                    len: 3 * len,
+                },
+            ],
+        );
+        p.steps.extend([
+            Step {
+                op: Op::MatMul { m, k: n, n },
+                src: vec![p.outputs[0], slot(n * n, 23)],
+                dst: second,
+                len,
+            },
+            Step {
+                op: Op::Binary {
+                    kind: Binary::Add,
+                    shape: vec![t, b, n],
+                    a: vec![b * n, n, 1],
+                    b: vec![0, 0, 1],
+                },
+                src: vec![second, slot(n, 37)],
+                dst: biased,
+                len,
+            },
+            Step {
+                op: Op::Permute {
+                    shape: vec![b, t, n],
+                    strides: vec![n, b * n, 1],
+                },
+                src: vec![biased],
+                dst: back,
+                len,
+            },
+            Step {
+                op: Op::Binary {
+                    kind: Binary::Add,
+                    shape: vec![m, n],
+                    a: vec![n, 1],
+                    b: vec![n, 1],
+                },
+                src: vec![input, back],
+                dst,
+                len,
+            },
+        ]);
+        p.input = input;
+        p.input_shape = vec![b, t, n];
+        p.outputs[0] = dst;
+        p.output_shapes[0] = p.input_shape.clone();
+        p
+    }
+
+    #[test]
+    fn sample_major_attention_requires_private_inverse_transposes() -> Result<()> {
+        use crate::cuda::{fuse as kernels, matrix};
+        let plan = projected_split(2, 6, 137);
+        let mut p = plan.clone();
+        let layouts = fuse(&mut p);
+        let (uses, counts) = kernels::consumers(&p);
+        let (mut launches, _) = schedule::lower(&p, &[])?;
+        apply(&p, &mut launches, layouts);
+        matrix::pack(&uses, &mut p, &mut launches);
+        let ops = kernels::fuse(&counts, launches);
+        let [left, prep, att, right] = ops.as_slice() else {
+            panic!("expected four launches")
+        };
+        assert_eq!(left.buffers[0], plan.input);
+        assert_eq!(prep.entry, "attention_inputs");
+        assert_eq!(prep.params, [137, 6, 6]);
+        assert_eq!(prep.blocks, 12 * 5);
+        assert_eq!(att.params[2], 6);
+        assert_eq!(right.entry, "matmul_panels_post");
+        assert_eq!(right.buffers.last(), Some(&plan.outputs[0]));
+        let unchanged = |mut p: Plan| {
+            let layouts = fuse(&mut p);
+            assert!(matches!(p.steps[0].op, Op::Permute { .. }));
+            assert!(
+                layouts
+                    .iter()
+                    .all(|(_, l)| !matches!(l, Layout::Split(_, 6)))
+            );
+        };
+        for i in [0, 1, 2, 13, 14, 15] {
+            let mut p = plan.clone();
+            p.outputs.push(p.steps[i].dst);
+            p.output_shapes.push(vec![p.steps[i].len]);
+            unchanged(p);
+        }
+        let mut other = plan.clone();
+        other.steps[17].src[0] = other.steps[14].dst;
+        unchanged(other);
+        for i in [0, 16] {
+            let mut p = plan.clone();
+            let Op::Permute { shape, strides } = &mut p.steps[i].op else {
+                unreachable!()
+            };
+            *strides = vec![shape[1] * 384, 384, 1];
+            unchanged(p);
+        }
+        let mut bad = plan.clone();
+        let Op::Binary { b, .. } = &mut bad.steps[15].op else {
+            unreachable!()
+        };
+        b[1] = 384;
+        unchanged(bad);
+        let mut bad = plan;
+        let Op::MatMul { m, k, .. } = &mut bad.steps[1].op else {
+            unreachable!()
+        };
+        std::mem::swap(m, k);
+        unchanged(bad);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires an NVIDIA CUDA device"]
+    fn sample_major_attention_matches_explicit_transposes() -> Result<()> {
+        for (batch, heads, tokens) in [(2, 2, 137), (3, 6, 257)] {
+            let p = projected_split(batch, heads, tokens);
+            let n = batch * heads * tokens * 64;
+            let output = || Tensor::from_array(([batch, tokens, heads * 64], vec![f32::NAN; n]));
+            let (mut expected, mut actual) = (
+                [
+                    output()?,
+                    Tensor::from_array(([tokens, batch, heads * 64], vec![f32::NAN; n]))?,
+                ],
+                [output()?],
+            );
+            let mut explicit = p.clone();
+            explicit.outputs.push(p.steps[0].dst);
+            explicit.output_shapes.push(vec![tokens, batch, heads * 64]);
+            let mut a = Cuda.compile_imported(ImportedPlan(explicit))?;
+            let mut b = Cuda.compile_imported(ImportedPlan(p))?;
+            for seed in [11, 37] {
+                let x: Vec<_> = (0..n)
+                    .map(|i| ((i * seed + i / 7) % 131) as f32 * 0.007 - 0.4)
+                    .collect();
+                a.run(&x, &mut expected)?;
+                b.run(&x, &mut actual)?;
+                for (&u, &v) in expected[0].as_slice().iter().zip(actual[0].as_slice()) {
+                    assert!(u.is_finite());
+                    assert_eq!(u.to_bits(), v.to_bits());
+                }
+            }
+        }
+        Ok(())
     }
 
     #[test]

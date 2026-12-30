@@ -387,7 +387,9 @@ mod convolution {
 
     // Exercise both the two-pixel halo and a tail shorter than four pixels.
     fn large_filter(side: usize, h: usize, w: usize, n: usize) -> Plan {
-        let (k, stride, pad, groups) = if side == 6 {
+        let (k, stride, pad, groups) = if side == 3 {
+            (3, 2, 0, 1)
+        } else if side == 6 {
             (3, 2, 2, 1)
         } else {
             (n, 1, 3, n)
@@ -419,6 +421,73 @@ mod convolution {
             activation: Activation::Silu,
         });
         p
+    }
+
+    #[test]
+    #[ignore = "requires an NVIDIA CUDA device"]
+    fn planar_rgb_mixed_padding_matches_scalar_at_both_halos() -> Result<()> {
+        use crate::backend::ImportedPlan;
+        const H: usize = 10;
+        const W: usize = 24;
+        let x: Vec<_> = (0..6 * H * W).map(|i| (i % 103 + 1) as f32 / 71.).collect();
+        for pad in [[1, 0], [0, 1]] {
+            let run = |n| -> Result<_> {
+                let mut p = large_filter(3, H, W, n);
+                let Op::Conv(c) = &mut p.steps[0].op else {
+                    unreachable!()
+                };
+                c.pad = pad;
+                c.activation = Activation::Identity;
+                // Keep the first eight channels identical when widening the control.
+                let weights = p.slots[1].initial.as_mut().unwrap();
+                for (i, row) in weights.chunks_exact_mut(n).enumerate() {
+                    row.fill(i as f32 / 31. - 0.4);
+                }
+                weights[0] = f32::NAN;
+                weights[26 * n + 1] = f32::INFINITY;
+                p.slots.push(Slot {
+                    size: x.len(),
+                    initial: None,
+                });
+                p.steps[0].src[0] = 4;
+                p.steps.insert(
+                    0,
+                    Step {
+                        op: Op::Permute {
+                            shape: std::mem::replace(&mut p.input_shape, vec![2, 3, H, W]),
+                            strides: vec![3 * H * W, W, 1, H * W],
+                        },
+                        src: vec![0],
+                        dst: 4,
+                        len: x.len(),
+                    },
+                );
+                let ops = schedule::lower(&p, &[])?.0;
+                assert_eq!(ops[1].entry, if n == 8 { "conv_rgb" } else { "conv" });
+                let mut out = [Tensor::from_array((
+                    p.output_shapes[0].clone(),
+                    vec![f32::NAN; p.slots[3].size],
+                ))?];
+                Cuda.compile_imported(ImportedPlan(p))?.run(&x, &mut out)?;
+                let [result] = out;
+                Ok(result)
+            };
+            let actual = run(8)?;
+            let control = run(9)?; // The ninth channel forces scalar convolution.
+            for (a, b) in actual
+                .as_slice()
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .zip(control.as_slice().as_chunks::<9>().0)
+            {
+                assert!(a[2].is_finite());
+                for (&x, &y) in a.iter().zip(b) {
+                    assert!(x.is_nan() && y.is_nan() || x.to_bits() == y.to_bits());
+                }
+            }
+        }
+        Ok(())
     }
 
     fn rgb7(h: usize, w: usize, n: usize, planar: bool) -> Plan {
@@ -541,6 +610,8 @@ mod convolution {
     #[test]
     fn large_filters_require_complete_vectors() -> Result<()> {
         for (side, w, n, entry) in [
+            (3, 24, 12, "conv_rgb"),
+            (3, 23, 12, "conv"),
             (6, 24, 12, "conv_rgb6"),
             (6, 23, 12, "conv"),
             (6, 24, 9, "conv"),
@@ -559,7 +630,14 @@ mod convolution {
     #[ignore = "requires an NVIDIA CUDA device"]
     fn large_filters_match_cpu_at_both_padded_borders() -> Result<()> {
         use crate::cpu::Cpu;
-        for (side, h, w, n) in [(6, 11, 24, 12), (6, 2, 8, 4), (7, 13, 17, 12), (7, 2, 3, 8)] {
+        for (side, h, w, n) in [
+            (3, 11, 24, 12),
+            (3, 2, 8, 4),
+            (6, 11, 24, 12),
+            (6, 2, 8, 4),
+            (7, 13, 17, 12),
+            (7, 2, 3, 8),
+        ] {
             let plan = large_filter(side, h, w, n);
             let mut cpu = Cpu { threads: 1 }.compile(&plan)?;
             let mut gpu = Cuda.compile(&plan)?;
@@ -583,8 +661,63 @@ mod convolution {
     }
 
     #[test]
+    #[ignore = "requires an NVIDIA CUDA device"]
+    fn strided_channels_preserve_tap_order_and_skip_nonfinite_padding() -> Result<()> {
+        for (k, n, pad) in [(8, 36, 1), (24, 68, 0), (40, 96, 1)] {
+            let run = |channels| -> Result<_> {
+                let mut p = plan(k, channels, 2, pad);
+                let Op::Conv(c) = &mut p.steps[0].op else {
+                    unreachable!()
+                };
+                c.activation = Activation::Identity;
+                let weights = p.slots[1].initial.as_mut().unwrap();
+                for row in weights.chunks_exact_mut(channels) {
+                    row[..2].fill(-0.);
+                }
+                weights[4 * k * channels] = 33_554_432.;
+                weights[(4 * k + 1) * channels] = -33_554_432.;
+                weights[2] = f32::NAN;
+                weights[8 * k * channels + 3] = f32::INFINITY;
+                p.slots[2].initial.as_mut().unwrap()[..2].copy_from_slice(&[1., -0.]);
+                let shape = p.output_shapes[0].clone();
+                let mut out = [Tensor::from_array((shape, vec![f32::NAN; p.steps[0].len]))?];
+                let x: Vec<_> = (0..p.slots[0].size)
+                    .map(|i| {
+                        if i % k < 2 {
+                            1.
+                        } else {
+                            (i % 79 + 1) as f32 / 73.
+                        }
+                    })
+                    .collect();
+                Cuda.compile(&p)?.run(&x, &mut out)?;
+                let [result] = out;
+                Ok(result)
+            };
+            let actual = run(n)?;
+            let control = run(n + 1)?; // An extra column selects conv_tiled.
+            for (a, b) in actual
+                .as_slice()
+                .chunks_exact(n)
+                .zip(control.as_slice().chunks_exact(n + 1))
+            {
+                assert_eq!(a[0], 0.);
+                assert_eq!(a[1].to_bits(), (-0.0f32).to_bits());
+                for (&x, &y) in a.iter().zip(b) {
+                    assert!(x.is_nan() && y.is_nan() || x.to_bits() == y.to_bits());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn narrow_pipeline_covers_partial_tiles_and_preserves_other_dispatches() -> Result<()> {
         for (k, n, entry) in [
+            (8, 32, "conv_pipeline8"),
+            (24, 68, "conv_pipeline8"),
+            (24, 69, "conv_tiled"),
+            (12, 36, "conv_tiled"),
             (16, 20, "conv"),
             (16, 24, "conv_pipeline_narrow"),
             (32, 28, "conv_pipeline_narrow"),
@@ -804,19 +937,18 @@ mod attention {
         cuda::{Cuda, schedule},
     };
 
-    // Both the final 16-query tile and the last group of four keys are partial.
+    // The final 16-query tile is partial.
     const B: usize = 64;
     const Q: usize = 129;
-    const T: usize = 259;
     const LEN: usize = B * Q * 64;
 
-    fn plan() -> Plan {
-        let mut keys = vec![0.; B * T * 64];
-        let mut values = vec![0.; B * T * 64];
+    fn plan(tokens: usize) -> Plan {
+        let mut keys = vec![0.; B * tokens * 64];
+        let mut values = vec![0.; B * tokens * 64];
         for b in 0..B {
-            keys[(b + 1) * 64 * T - 1] = 1.;
+            keys[(b + 1) * 64 * tokens - 1] = 1.;
             for c in 0..64 {
-                values[((b + 1) * T - 1) * 64 + c] = (b + c + 1) as f32;
+                values[((b + 1) * tokens - 1) * 64 + c] = (b + c + 1) as f32;
             }
         }
         let constant = |data: Vec<f32>| Slot {
@@ -835,7 +967,7 @@ mod attention {
             output_shapes: vec![vec![B, Q, 64]],
             steps: vec![Step {
                 op: Op::Attention64 {
-                    tokens: T,
+                    tokens,
                     queries: Q,
                     scale: 0.125,
                 },
@@ -848,16 +980,20 @@ mod attention {
 
     #[test]
     fn wide_tiles_require_enough_blocks() -> Result<()> {
-        let p = plan();
-        // 64 batches times 17 regular tiles reaches the four-wave threshold.
-        for (processors, entry, tiles) in [(272, "attention64_wide", 9), (273, "attention64", 17)] {
-            let (ops, _) = schedule::lower(&p, &[])?;
-            let (ops, scratch) = matrix::split(ops, p.slots.len(), processors);
-            assert_eq!(
-                (ops[0].entry, ops[0].blocks, ops[0].threads),
-                (entry, B as u32 * tiles, 256)
-            );
-            assert_eq!(scratch, 0);
+        for (tokens, threads) in [(256, 256), (257, 288), (288, 288), (289, 320), (320, 320)] {
+            let p = plan(tokens);
+            // 64 batches times 17 regular tiles reaches the four-wave threshold.
+            for (processors, entry, tiles) in
+                [(272, "attention64_wide", 9), (273, "attention64", 17)]
+            {
+                let (ops, _) = schedule::lower(&p, &[])?;
+                let (ops, scratch) = matrix::split(ops, p.slots.len(), processors);
+                assert_eq!(
+                    (ops[0].entry, ops[0].blocks, ops[0].threads),
+                    (entry, B as u32 * tiles, threads)
+                );
+                assert_eq!(scratch, 0);
+            }
         }
         Ok(())
     }
@@ -870,17 +1006,19 @@ mod attention {
             row[63] = (i % 31) as f32 - 15.;
         }
         let mut out = [Tensor::from_array(([B, Q, 64], vec![f32::NAN; LEN]))?];
-        Cuda.compile(&plan())?.run(&x, &mut out)?;
-        for (i, row) in out[0].as_slice().as_chunks::<64>().0.iter().enumerate() {
-            // Only the last key has a nonzero score and contributes a value.
-            let weight = (0.125 * x[i * 64 + 63]).exp();
-            let probability = weight / ((T - 1) as f32 + weight);
-            for (c, &v) in row.iter().enumerate() {
-                let expected = probability * (i / Q + c + 1) as f32;
-                assert!(
-                    (v - expected).abs() <= 2e-6 * (1. + expected),
-                    "row {i}, channel {c}"
-                );
+        for tokens in [257, 259, 320] {
+            Cuda.compile(&plan(tokens))?.run(&x, &mut out)?;
+            for (i, row) in out[0].as_slice().as_chunks::<64>().0.iter().enumerate() {
+                // Only the last key has a nonzero score and contributes a value.
+                let weight = (0.125 * x[i * 64 + 63]).exp();
+                let probability = weight / ((tokens - 1) as f32 + weight);
+                for (c, &v) in row.iter().enumerate() {
+                    let expected = probability * (i / Q + c + 1) as f32;
+                    assert!(
+                        (v - expected).abs() <= 2e-6 * (1. + expected),
+                        "tokens {tokens}, row {i}, channel {c}"
+                    );
+                }
             }
         }
         Ok(())

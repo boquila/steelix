@@ -267,6 +267,53 @@ fn unscaled_projection(m: usize, k: usize, n: usize, bias_first: bool, skip_firs
 }
 
 #[test]
+fn short_projection_tails_require_large_private_fp32_products() -> Result<()> {
+    // With N = 68 the extra row crosses the 512-block threshold.
+    let short = projection(16_320, 80, N, false);
+    let (_, counts) = fuse::consumers(&short);
+    let ops = fuse::fuse(&counts, schedule::lower(&short, &[])?.0);
+    assert_eq!(ops[0].entry, "matmul_pipeline");
+    for (p, post) in [
+        (projection(16_321, 80, N, false), 15),
+        (reversed_projection(16_321, 80, N, false), 32 | 17),
+        (unscaled_projection(16_321, 80, N, true, true), 32 | 64),
+        (projection(16_321, 256, N, true), 2),
+    ] {
+        let (_, counts) = fuse::consumers(&p);
+        let lower = || schedule::lower(&p, &[]).map(|r| r.0);
+        let ops = fuse::fuse(&counts, lower()?);
+        assert_eq!(ops.len(), 1);
+        assert_eq!((ops[0].entry, ops[0].blocks), ("matmul_post", 512));
+        assert_eq!(ops[0].params[3], post);
+        for i in 0..counts.len() - 1 {
+            let mut retained = counts.clone();
+            retained[i] += 1;
+            assert_eq!(fuse::fuse(&retained, lower()?)[0].entry, "matmul_pipeline");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn projection_preserves_shared_bias_outputs_and_never_skips_a_visible_scale() -> Result<()> {
+    for scale in [false, true] {
+        let p = bias_tail(16_321, 32, N, scale, true);
+        let (_, mut counts) = fuse::consumers(&p);
+        counts[1] += 2;
+        let ops = fuse::fuse(&counts, schedule::lower(&p, &[])?.0);
+        if scale {
+            assert_eq!(ops[0].entry, "matmul_pipeline");
+        } else {
+            assert_eq!(ops.len(), 1);
+            assert_eq!(ops[0].entry, "matmul_post");
+            assert_eq!(ops[0].params[3], 128 | 32);
+            assert_eq!(ops[0].buffers.last(), Some(&p.outputs[0]));
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn projection_tails_require_private_steps_and_disjoint_writes() -> Result<()> {
     for (p, post) in [
         (reversed_projection(M, 320, N, false), 32 | 17),
@@ -321,6 +368,7 @@ fn projection_matches_unfused_cuda_for_partial_tiles_and_groups() -> Result<()> 
     for (m, k, n) in [
         (M, 320, N),
         (M, 784, N),
+        (16_321, 80, N), // 512 tiles, partial final row and column tiles.
         (sm * 64 - 3, 272, 128),
         (sm * 64, 528, 256),
     ] {

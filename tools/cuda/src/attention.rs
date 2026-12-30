@@ -13,7 +13,8 @@ use cuda_device::{
 };
 
 /// # Safety
-/// Launch batch * heads * ceil(queries / 8) blocks of 256 threads.
+/// Launch batch * heads * ceil(queries / 8) blocks of 256, 288 or 320
+/// threads. Use at least one thread for every key.
 /// Queries are [batch, heads, queries, 64], keys [batch, heads, 64, tokens],
 /// values [batch, tokens, heads, 64], output [batch, queries, heads, 64].
 /// For head-major values and output, pass heads = 1 and fold heads into batch.
@@ -41,7 +42,7 @@ pub unsafe fn attention64(
 ///
 /// # Safety
 /// Same dimensions and buffer requirements as [`attention64`]. Launch
-/// batch * heads * ceil(queries / 16) blocks of 256 threads.
+/// batch * heads * ceil(queries / 16) blocks of the same size.
 #[kernel]
 pub unsafe fn attention64_wide(
     q: *const f32,
@@ -102,8 +103,8 @@ unsafe fn compute<const ROWS: usize>(
     thread::sync_threads();
 
     // A warp reads consecutive keys. Apply the scale after all 64 terms.
-    let mut key = tid;
-    while key < tokens {
+    let key = tid;
+    if key < tokens {
         let start = head * 64 * tokens + key;
         let mut dots = [0.0; ROWS];
         #[unroll(8)]
@@ -122,37 +123,39 @@ unsafe fn compute<const ROWS: usize>(
         for r in 0..ROWS {
             unsafe { *scores.add(r * 320 + key as usize) = dots[r] * scale };
         }
-        key += 256;
     }
     thread::sync_threads();
 
-    // Each warp normalizes one or two rows in the same reduction order as
+    // Extra warps only compute scores. They still cross every barrier.
+    // The first eight warps normalize rows in the same reduction order as
     // the separate softmax kernel. No padding enters the sum.
-    for t in 0..ROWS as u32 / 8 {
-        let base = (tid / 32 + t * 8) * 320 + lane;
-        let mut logits = [f32::NEG_INFINITY; 10];
-        let mut peak = f32::NEG_INFINITY;
-        #[unroll]
-        for i in 0..10 {
-            if lane + i as u32 * 32 < tokens {
-                logits[i] = unsafe { *scores.add(base as usize + i * 32) };
-                peak = peak.max(logits[i]);
+    if tid < 256 {
+        for t in 0..ROWS as u32 / 8 {
+            let base = (tid / 32 + t * 8) * 320 + lane;
+            let mut logits = [f32::NEG_INFINITY; 10];
+            let mut peak = f32::NEG_INFINITY;
+            #[unroll]
+            for i in 0..10 {
+                if lane + i as u32 * 32 < tokens {
+                    logits[i] = unsafe { *scores.add(base as usize + i * 32) };
+                    peak = peak.max(logits[i]);
+                }
             }
-        }
-        peak = warp::reduce_max_f32(peak);
-        let mut sum = 0.0;
-        #[unroll]
-        for i in 0..10 {
-            if lane + i as u32 * 32 < tokens {
-                logits[i] = exp(logits[i] - peak);
-                sum += logits[i];
+            peak = warp::reduce_max_f32(peak);
+            let mut sum = 0.0;
+            #[unroll]
+            for i in 0..10 {
+                if lane + i as u32 * 32 < tokens {
+                    logits[i] = exp(logits[i] - peak);
+                    sum += logits[i];
+                }
             }
-        }
-        let inv = 1.0 / warp::reduce_sum_f32(sum);
-        #[unroll]
-        for i in 0..10 {
-            if lane + i as u32 * 32 < tokens {
-                unsafe { *scores.add(base as usize + i * 32) = logits[i] * inv };
+            let inv = 1.0 / warp::reduce_sum_f32(sum);
+            #[unroll]
+            for i in 0..10 {
+                if lane + i as u32 * 32 < tokens {
+                    unsafe { *scores.add(base as usize + i * 32) = logits[i] * inv };
+                }
             }
         }
     }
@@ -164,7 +167,7 @@ unsafe fn compute<const ROWS: usize>(
     let start = (tid as usize / 32 % 2) * (ROWS / 2);
     let vbase = (sample * tokens + channel) * 64 + 2 * lane;
     let mut total = [0.0; ROWS];
-    let mut key = group * 4;
+    let mut key = if tid < 256 { group * 4 } else { tokens };
     while key + 4 <= tokens {
         let mut values = [F32x2([0.0; 2]); 4];
         #[unroll]
@@ -204,11 +207,13 @@ unsafe fn compute<const ROWS: usize>(
 
     // All probabilities have been consumed. Reuse that space to sum
     // four partial products per output and write full four-channel vectors.
-    #[unroll]
-    for r in 0..ROWS / 2 {
-        let at = (r + start) * 128 + (group * 32 + lane) as usize;
-        let pair = F32x2([total[r * 2], total[r * 2 + 1]]);
-        unsafe { *scores.cast::<F32x2>().add(at) = pair };
+    if tid < 256 {
+        #[unroll]
+        for r in 0..ROWS / 2 {
+            let at = (r + start) * 128 + (group * 32 + lane) as usize;
+            let pair = F32x2([total[r * 2], total[r * 2 + 1]]);
+            unsafe { *scores.cast::<F32x2>().add(at) = pair };
+        }
     }
     thread::sync_threads();
     let row = tid / 16;

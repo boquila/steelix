@@ -11,7 +11,7 @@ use cuda_device::{
 /// Launch ceil(pixels / 4 * (oc / 4) / 128) blocks of 128 threads.
 /// Input is RGB in NHWC (planar = 0) or NCHW (planar = 1). Output
 /// is NHWC and weights are [3, 3, 3, oc]. Require 16-byte alignment,
-/// one group, stride [2,2], pad [1,1], w=2*ow and both ow and oc
+/// one group, stride [2,2], top and left padding <= 1, w=2*ow and both ow and oc
 /// divisible by four.
 /// All dimensions are positive. Arrays have at most 2^28 floats.
 /// The output cannot alias any input.
@@ -52,21 +52,23 @@ pub unsafe fn conv_rgb(
     let batch = row / oh * 3 * plane;
     let weights = weights.cast::<F32x4>();
     let mut acc = [unsafe { (*bias.cast::<F32x4>().add(channel as usize)).0 }; 4];
+    let left = px == 1;
+    let halo = if left { u != 0 } else { u + 8 < w };
     for r in 0..3u32 {
-        let y = (top + r).wrapping_sub(1);
+        let y = (top + r).wrapping_sub(py);
         if y >= h {
             continue;
         }
-        // Eight aligned pixels and their left neighbor. Keep the same RGB
-        // tap order in registers so both layouts use identical arithmetic.
+        // Keep the extra neighbor in the first three registers. With no
+        // left pad the tap sequence wraps to that neighbor on the right.
         let pixel = y * w + u;
         let mut window = [0.0; 27];
         if planar == 1 {
             #[unroll]
             for c in 0..3 {
                 let p = unsafe { x.add((batch + c as u32 * plane + pixel) as usize) };
-                if u != 0 {
-                    window[c] = unsafe { *p.sub(1) };
+                if halo {
+                    window[c] = unsafe { if left { *p.sub(1) } else { *p.add(8) } };
                 }
                 #[unroll]
                 for v in 0..2 {
@@ -79,11 +81,11 @@ pub unsafe fn conv_rgb(
             }
         } else {
             let p = unsafe { x.add((batch + 3 * pixel) as usize).cast::<F32x4>() };
-            if u != 0 {
-                let left = unsafe { *p.sub(1) };
+            if halo {
+                let edge = unsafe { if left { *p.sub(1) } else { *p.add(6) } };
                 #[unroll]
                 for c in 0..3 {
-                    window[c] = left.0[1 + c];
+                    window[c] = if left { edge.0[c + 1] } else { edge.0[c] };
                 }
             }
             #[unroll]
@@ -101,8 +103,14 @@ pub unsafe fn conv_rgb(
             let f = unsafe { *weights.add(address as usize) };
             #[unroll]
             for i in 0..4 {
-                if i > 0 || tap >= 3 || u != 0 {
-                    let v = window[i * 6 + tap];
+                let pos = i * 6 + tap;
+                let valid = if left { pos >= 3 } else { pos < 24 };
+                if halo || valid {
+                    let v = if left {
+                        window[pos]
+                    } else {
+                        window[(pos + 3) % 27]
+                    };
                     #[unroll]
                     for j in 0..4 {
                         acc[i][j] = fma_rn_f32(v, f.0[j], acc[i][j]);

@@ -369,6 +369,36 @@ fn share_scans(ops: &mut Vec<Launch>) {
     });
 }
 
+// Keep the residual for later readers as well as the next normalized
+// result. The second pass may have a different scale and epsilon.
+fn rms_pair(a: &mut Launch, b: &Launch) -> bool {
+    if a.entry != "rms_norm_residual" || b.entry != "rms_norm_unrolled" {
+        return false;
+    }
+    let (&[rows, width, _], &[r, w, eps]) = (a.params.as_slice(), b.params.as_slice()) else {
+        return false;
+    };
+    let (&[x, scale, skip, residual], &[src, next, dst]) =
+        (a.buffers.as_slice(), b.buffers.as_slice())
+    else {
+        return false;
+    };
+    if (r, w) != (rows, width)
+        || residual != src
+        || residual == dst
+        || [x, scale, skip, next]
+            .iter()
+            .any(|&id| id == residual || id == dst)
+    {
+        return false;
+    }
+    a.entry = "rms_norm_next";
+    a.buffers.insert(3, next);
+    a.buffers.push(dst);
+    a.params.push(eps);
+    true
+}
+
 // For long products with at most one and a half waves of output tiles,
 // give each 256-term group its own block. A second launch adds the groups
 // in their original order. The stream reuses at most 24 MiB of scratch.
@@ -563,7 +593,9 @@ pub(super) fn split(
         match op.entry {
             "matmul_post" => wide_post(&mut op, processors),
             "matmul_pipeline" | "matmul_join" => square_tile(&mut op, processors),
-            "wino_fused" | "wino_wide" | "wino_short" => super::winograd::tune(&mut op, processors),
+            "wino_fused" | "wino_wide" | "wino_short" | "wino_short_add" => {
+                super::winograd::tune(&mut op, processors)
+            }
             _ => {}
         }
         result.push(op);
@@ -571,6 +603,8 @@ pub(super) fn split(
     if workspace != 0 {
         share_scans(&mut result);
     }
+    // Scan sharing relies on the individual normalization steps.
+    result.dedup_by(|b, a| rms_pair(a, b));
     (result, workspace as usize)
 }
 

@@ -219,6 +219,37 @@ pub(super) fn tune(op: &mut Launch, processors: u32) {
     let &[tiles, _, _, k, n, _] = op.params.as_slice() else {
         return;
     };
+    // Expanding the channel count reuses the same input many times.
+    // Two panels per block halve those loads, at the cost of registers.
+    // Keep at least eight blocks per processor after pairing.
+    if op.entry == "wino_fused"
+        && n.is_multiple_of(64)
+        && k <= n / 2
+        && op.blocks / 16 >= processors
+    {
+        op.entry = "wino_dual";
+        op.blocks /= 2;
+        return;
+    }
+    // A final half block can be cheaper than repeating the input transform
+    // for every 16 channels. Only widen when enough blocks remain.
+    if matches!(op.entry, "wino_short" | "wino_short_add")
+        && k >= 48
+        && k.is_multiple_of(16)
+        && n >= 80
+    {
+        let blocks = tiles.div_ceil(8) * n.div_ceil(32);
+        if blocks >= 4 * processors {
+            op.entry = if op.entry == "wino_short" {
+                "wino_fused"
+            } else {
+                "wino_fused_add"
+            };
+            op.blocks = blocks;
+            op.threads = 128;
+            return;
+        }
+    }
     let width = match op.entry {
         // A wide block reuses these large filter panels across twice as
         // many tiles. Keep it when the grid can occupy the whole device.
@@ -459,6 +490,10 @@ mod tests {
     #[test]
     fn four_tile_launches_cover_tail_tiles_and_respect_grid_limits() -> Result<()> {
         for (shape, n, processors, entry, blocks, threads) in [
+            ([3, 63, 61, 48], 128, 93, "wino_dual", 744, 128),
+            ([3, 63, 61, 48], 128, 94, "wino_fused", 1488, 128),
+            ([3, 63, 61, 80], 128, 93, "wino_fused", 1488, 128),
+            ([3, 63, 61, 48], 96, 60, "wino_fused", 1116, 128),
             ([3, 5, 5, 96], 32, 1, "wino_small", 7, 128),
             ([2, 5, 5, 48], 16, 1, "wino_small_short", 5, 64),
             ([3, 5, 9, 64], 32, 1, "wino_fused", 6, 128),
@@ -469,6 +504,9 @@ mod tests {
             ([3, 37, 37, 96], 64, 54, "wino_wide", 136, 256),
             ([3, 5, 5, 112], 32, 8, "wino_fused", 4, 128),
             ([2, 5, 5, 56], 16, 8, "wino_short", 3, 64),
+            ([3, 5, 9, 80], 80, 4, "wino_fused", 18, 128),
+            ([3, 5, 9, 80], 80, 5, "wino_short", 30, 64),
+            ([3, 5, 9, 88], 80, 4, "wino_short", 30, 64),
         ] {
             let mut p = convolution(shape, n);
             let (mut ops, _) = schedule::lower(&p, &[])?;
@@ -484,7 +522,48 @@ mod tests {
 
     #[test]
     #[ignore = "requires an NVIDIA CUDA device"]
-    fn four_tile_inverse_matches_eight_tiles_bit_for_bit() -> Result<()> {
+    fn dual_panels_match_single_panels_across_odd_image_edges() -> Result<()> {
+        // A partial final block, 2,148 paired blocks, and three input stages.
+        let shape = [3, 107, 105, 48];
+        let input = data(shape.iter().product());
+        let run = |channels| -> Result<_> {
+            let mut p = convolution(shape, channels);
+            let w = p.slots[1].initial.as_mut().unwrap();
+            for (dst, src) in w
+                .chunks_exact_mut(channels)
+                .zip(data(9 * 48 * 128).as_chunks::<128>().0)
+            {
+                dst[..128].copy_from_slice(src);
+            }
+            let mut out = [Tensor::from_array((
+                p.output_shapes[0].clone(),
+                vec![f32::NAN; p.slots[3].size],
+            ))?];
+            Cuda.compile_imported(ImportedPlan(p))?
+                .run(&input, &mut out)?;
+            let [result] = out;
+            Ok(result)
+        };
+        let actual = run(128)?;
+        let control = run(160)?; // An extra panel forces the single-panel kernel.
+        for (a, b) in actual
+            .as_slice()
+            .as_chunks::<128>()
+            .0
+            .iter()
+            .zip(control.as_slice().as_chunks::<160>().0)
+        {
+            for (&x, &y) in a.iter().zip(b) {
+                assert!(x.is_finite());
+                assert_eq!(x.to_bits(), y.to_bits());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires an NVIDIA CUDA device"]
+    fn changed_tile_widths_match_full_groups_bit_for_bit() -> Result<()> {
         fn padded(rows: usize, width: usize, pitch: usize) -> Vec<f32> {
             let mut out = vec![0.; rows * pitch];
             let source = data(rows * width);
@@ -494,14 +573,17 @@ mod tests {
             out
         }
 
-        // Each image has nine tiles. Blocks cross image boundaries, end
-        // mid-group and reuse both shared stages on the third input panel.
-        for (batch, k, n, extra) in [(3, 96, 32, 16), (2, 48, 16, 8)] {
+        // Odd images end mid-group. The larger case also compares a
+        // partial 32-channel block with the 16-channel path.
+        for (batch, side, k, n, extra) in
+            [(3, 5, 96, 32, 16), (2, 5, 48, 16, 8), (3, 65, 80, 80, 8)]
+        {
+            let pixels = batch * side * side;
             let run = |channels| -> Result<_> {
-                let mut p = convolution([batch, 5, 5, channels], n);
+                let mut p = convolution([batch, side, side, channels], n);
                 p.slots[1].initial = Some(padded(9, k * n, channels * n));
-                let input = padded(batch * 25, k, channels);
-                let target = ([batch, 5, 5, n], vec![f32::NAN; batch * 25 * n]);
+                let input = padded(pixels, k, channels);
+                let target = ([batch, side, side, n], vec![f32::NAN; pixels * n]);
                 let mut out = [Tensor::from_array(target)?];
                 Cuda.compile_imported(ImportedPlan(p))?
                     .run(&input, &mut out)?;
@@ -554,6 +636,7 @@ mod tests {
         };
         for (c, entry) in [
             (48, "wino_short_add"),
+            (80, "wino_fused_add"),
             (96, "wino_fused_add"),
             (192, "wino_wide_add"),
         ] {
@@ -581,7 +664,7 @@ mod tests {
     #[test]
     #[ignore = "requires an NVIDIA CUDA device"]
     fn residual_replay_matches_a_retained_activation_bit_for_bit() -> Result<()> {
-        for c in [48, 96, 192] {
+        for c in [48, 80, 96, 192] {
             let mut p = residual_graph(c);
             let len = p.slots[0].size;
             let make = || Tensor::from_array(([3, 53, 45, c], vec![f32::NAN; len]));

@@ -417,7 +417,8 @@ fn launch(
             make(
                 "attention64",
                 len / 64 / queries * queries.div_ceil(8),
-                256,
+                // Give every key a lane. The first eight warps also compute the values.
+                (tokens as u32).max(256).next_multiple_of(32),
                 vec![tokens as u32, queries, 1, scale.to_bits()],
             )
         }
@@ -761,7 +762,7 @@ fn launch(
             let five = [kh, kw] == [5, 5] && sy <= 2 && sx <= 2;
             let seven = [kh, kw] == [7, 7] && sx == 1 && sy <= 2;
             let rgb = match ([kh, kw], c.stride, c.pad) {
-                ([3, 3], [2, 2], [1, 1]) if w == 2 * ow => Some("conv_rgb"),
+                ([3, 3], [2, 2], [0..=1, 0..=1]) if w == 2 * ow => Some("conv_rgb"),
                 ([6, 6], [2, 2], [2, 2]) if w == 2 * ow => Some("conv_rgb6"),
                 ([7, 7], [1, 1], [3, 3]) if (h, w) == (oh, ow) => Some("conv_rgb7"),
                 _ => None,
@@ -821,14 +822,17 @@ fn launch(
                 )
             } else if three
                 && c.groups == 1
-                && ic.is_multiple_of(16)
+                && (ic.is_multiple_of(16)
+                    || (ic.is_multiple_of(8) && c.stride != [1, 1] && oc >= 32))
                 && oc.is_multiple_of(4)
                 && oc >= 24
                 && pixels >= 64
                 && py <= 1
                 && px <= 1
             {
-                let entry = if oc <= 32 {
+                let entry = if !ic.is_multiple_of(16) {
+                    "conv_pipeline8"
+                } else if oc <= 32 {
                     "conv_pipeline_narrow"
                 } else {
                     "conv_pipeline"

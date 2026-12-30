@@ -448,6 +448,7 @@ fn activated(a: &Launch, b: &Launch) -> Option<Launch> {
             | "conv_rgb7"
             | "conv_tiled"
             | "conv_pipeline"
+            | "conv_pipeline8"
             | "conv_pipeline_narrow"
             | "conv_depthwise"
             | "conv_depthwise7"
@@ -501,7 +502,10 @@ fn chain(a: &Launch, rest: &[Launch], counts: &[usize]) -> Option<(Launch, usize
     // The row bias repeats per sample, even for token-major input.
     if a.entry == "binary_rows"
         && b.entry == "split_heads64"
-        && let &[tokens @ 128..=320, groups, heads] = b.params.as_slice()
+        && let &[tokens @ 128..=320, stride, heads] = b.params.as_slice()
+        && let Some(groups) = b.blocks.checked_div(tokens.div_ceil(32))
+        && groups * tokens.div_ceil(32) == b.blocks
+        && (stride == groups || stride == heads)
         && heads != 0
         && groups != 0
         && groups.is_multiple_of(heads)
@@ -663,10 +667,12 @@ fn chain(a: &Launch, rest: &[Launch], counts: &[usize]) -> Option<(Launch, usize
     }
     if a.entry == "matmul_pipeline"
         && b.entry == "binary_rows"
-        && counts[1] == 1
-        && let Some(op) = projection_bias(a, b, rest.get(1))
+        && let Some((op, consumed)) = projection_bias(a, b, rest.get(1))
+        // A bias-only projection still writes the complete biased result.
+        // Only a subsequent scale needs that intermediate to be private.
+        && (consumed == 1 || counts[1] == 1)
     {
-        return Some(op);
+        return Some((op, consumed));
     }
     if a.entry == "matmul_pipeline" && b.entry == "elementwise_chain" {
         return projection(a, b).map(|op| (op, 1));
@@ -695,6 +701,12 @@ const SKIP_FIRST: u32 = 64;
 
 const NO_SKIP: u32 = 128;
 
+// Leave small, short products on the compact tiles. Large FP32
+// grids can avoid another pass over the entire expanded result.
+fn projection_grid(product: &Launch, k: u32) -> bool {
+    k > DOT_GROUP || (product.entry == "matmul_pipeline" && product.blocks >= 512)
+}
+
 // A private product may end with a row bias alone or a row bias followed
 // by scalar scaling. Leave full activation and residual tails to projection.
 fn projection_bias(a: &Launch, b: &Launch, next: Option<&Launch>) -> Option<(Launch, usize)> {
@@ -710,9 +722,7 @@ fn projection_bias(a: &Launch, b: &Launch, next: Option<&Launch>) -> Option<(Lau
     let &[u, v, biased] = b.buffers.as_slice() else {
         return None;
     };
-    // On large grids even a short projection can avoid a separate
-    // read and write of the entire result.
-    if (k <= DOT_GROUP && a.blocks < 512)
+    if !projection_grid(a, k)
         || len != m * n
         || a.blocks != m.div_ceil(64) * n.div_ceil(64)
         || u == v
@@ -877,7 +887,7 @@ fn projection(product: &Launch, tail: &Launch) -> Option<Launch> {
             layout: None,
         });
     }
-    if k <= DOT_GROUP {
+    if !projection_grid(product, k) {
         return None;
     }
     let &[size, ADD, width, post, period, add] = tail.params.as_slice() else {
