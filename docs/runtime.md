@@ -42,7 +42,7 @@ On GPUs with compute capability 8.0 or later, eligible matrix products use Tenso
 
 For large products, Steelix can use two parts when the weights also fit exactly in a scaled 16-bit format called FP16. On each run, the GPU checks the current input and the partial sums. If the estimated error is too large, the GPU uses all three parts for that block. Both paths accumulate in 32-bit floats. Rounding and the treatment of very small values can differ from CPU and WGPU.
 
-Some 3×3 convolutions use a Winograd transform, which reduces multiplication by combining nearby pixels and filter weights. This changes rounding order. Steelix uploads the original weights and expands them once on the GPU. The expanded filters can use up to 112 MiB of extra video memory per plan.
+Some 3×3 convolutions use a Winograd transform, which reduces multiplication by combining nearby pixels and filter weights. This changes rounding order. Steelix uploads the original weights and expands them once on the GPU. The expanded filters can use up to 140 MiB of extra video memory per plan.
 
 For repeated rows, CUDA checks the live input bits on each run before reusing a result. Throughput on heavily padded text can differ from throughput on full passages.
 

@@ -299,3 +299,67 @@ pub unsafe fn cubic_tanh(
         }
     }
 }
+
+#[inline(always)]
+fn gated_value(x: f32, bias: f32, y: f32, offset: f32) -> f32 {
+    use cuda_device::float::{add_rn_f32, mul_rn_f32};
+    let a = add_rn_f32(x, bias);
+    let b = add_rn_f32(y, offset);
+    // Keep the separately rounded sigmoid and multiply.
+    mul_rn_f32(mul_rn_f32(a, activate(a, 3)), b)
+}
+
+/// # Safety
+/// Launch over len floats. Both rows of coefficients contain width > 0
+/// values. X, y and the disjoint output each hold len floats.
+#[kernel]
+pub unsafe fn biased_gate(
+    x: *const f32,
+    bias: *const f32,
+    y: *const f32,
+    offset: *const f32,
+    dst: *mut f32,
+    len: u32,
+    width: u32,
+) {
+    let i = index();
+    if i < len {
+        let c = (i % width) as usize;
+        let i = i as usize;
+        unsafe {
+            *dst.add(i) = gated_value(*x.add(i), *bias.add(c), *y.add(i), *offset.add(c));
+        }
+    }
+}
+
+/// # Safety
+/// As for biased_gate, with all buffers 16-byte aligned, len and width
+/// divisible by four and one thread per vector of four floats.
+#[kernel]
+pub unsafe fn biased_gate4(
+    x: *const f32,
+    bias: *const f32,
+    y: *const f32,
+    offset: *const f32,
+    dst: *mut f32,
+    len: u32,
+    width: u32,
+) {
+    use cuda_device::vector::F32x4;
+    let i = index();
+    if i < len / 4 {
+        let c = (i % (width / 4)) as usize;
+        let i = i as usize;
+        unsafe {
+            let mut a = *x.cast::<F32x4>().add(i);
+            let b = *y.cast::<F32x4>().add(i);
+            let left = *bias.cast::<F32x4>().add(c);
+            let right = *offset.cast::<F32x4>().add(c);
+            #[unroll]
+            for j in 0..4 {
+                a.0[j] = gated_value(a.0[j], left.0[j], b.0[j], right.0[j]);
+            }
+            *dst.cast::<F32x4>().add(i) = a;
+        }
+    }
+}

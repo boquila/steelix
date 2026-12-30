@@ -987,3 +987,112 @@ fn cubic_tanh_matches_separate_cuda_operations_bitwise() -> Result<()> {
     }
     Ok(())
 }
+
+fn gate_rows(m: usize, n: usize) -> Plan {
+    let len = m * n;
+    let binary = |kind, x, y, dst, stride| Step {
+        op: Op::Binary {
+            kind,
+            shape: vec![m, n],
+            a: vec![n, 1],
+            b: vec![stride, 1],
+        },
+        src: vec![x, y],
+        dst,
+        len,
+    };
+    let mut bias = constant(n, 5);
+    bias.initial.as_mut().unwrap()[..2].copy_from_slice(&[-0., 0.]);
+    let mut slots = vec![empty(len), bias, constant(len, 7), constant(n, 13)];
+    slots.extend((0..5).map(|_| empty(len)));
+    Plan {
+        slots,
+        input: 0,
+        input_shape: vec![m, n],
+        outputs: vec![8],
+        output_shapes: vec![vec![m, n]],
+        steps: vec![
+            binary(Binary::Add, 0, 1, 4, 0),
+            binary(Binary::Add, 2, 3, 5, 0),
+            Step {
+                op: Op::Unary(crate::backend::Activation::Sigmoid),
+                src: vec![4],
+                dst: 6,
+                len,
+            },
+            binary(Binary::Mul, 4, 6, 7, n),
+            binary(Binary::Mul, 7, 5, 8, n),
+        ],
+    }
+}
+
+#[test]
+fn biased_gate_requires_private_sums_and_matching_rows() -> Result<()> {
+    let p = gate_rows(29, 19);
+    let (_, counts) = fuse::consumers(&p);
+    let lower = || schedule::lower(&p, &[]).map(|(ops, _)| ops);
+    let ops = fuse::fuse(&counts, lower()?);
+    abi::verify(&[KERNELS], &ops)?;
+    assert_eq!(ops.len(), 1);
+    assert_eq!(ops[0].entry, "biased_gate");
+    assert_eq!(ops[0].buffers, [0, 1, 2, 3, 8]);
+    assert_eq!(ops[0].params, [551, 19]);
+    assert_eq!((ops[0].blocks, ops[0].threads), (3, 256));
+    for i in 0..4 {
+        let mut shared = counts.clone();
+        shared[i] += 1;
+        assert_ne!(fuse::fuse(&shared, lower()?)[0].entry, "biased_gate");
+    }
+    for (op, input, slot) in [(1, 0, 4), (2, 0, 5), (3, 1, 5), (4, 1, 4), (4, 2, 3)] {
+        let mut aliases = lower()?;
+        aliases[op].buffers[input] = slot;
+        assert_ne!(fuse::fuse(&counts, aliases)[0].entry, "biased_gate");
+    }
+    let mut different = lower()?;
+    different[1].params[3] = 1;
+    assert_ne!(fuse::fuse(&counts, different)[0].entry, "biased_gate");
+    let mut activation = lower()?;
+    activation[2].params[1] = 1;
+    assert_ne!(fuse::fuse(&counts, activation)[0].entry, "biased_gate");
+    for (m, n, entry, lanes) in [
+        (11, 256, "biased_gate", 256),
+        (1025, 257, "biased_gate", 256),
+        (523, 516, "biased_gate4", 1024),
+    ] {
+        let p = gate_rows(m, n);
+        let (_, counts) = fuse::consumers(&p);
+        let ops = fuse::fuse(&counts, schedule::lower(&p, &[])?.0);
+        abi::verify(&[KERNELS], &ops)?;
+        assert_eq!(ops.len(), 1);
+        assert_eq!(ops[0].entry, entry);
+        assert_eq!(ops[0].blocks, ((m * n) as u32).div_ceil(lanes));
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires an NVIDIA CUDA device"]
+fn biased_gate_matches_separate_cuda_operations_bitwise() -> Result<()> {
+    for (m, n) in [(29, 19), (11, 256), (523, 516)] {
+        let p = gate_rows(m, n);
+        let mut actual = outputs(&p)?;
+        let mut fused = Cuda.compile_imported(ImportedPlan(p))?;
+        let mut p = gate_rows(m, n);
+        p.outputs.push(4);
+        p.output_shapes.push(vec![m, n]);
+        let mut expected = outputs(&p)?;
+        let mut separate = Cuda.compile_imported(ImportedPlan(p))?;
+        for scale in [0.07, 3., 197.] {
+            let mut x: Vec<_> = (0..m * n)
+                .map(|i| (i as f32 / (m * n) as f32 - 0.5) * scale)
+                .collect();
+            x[..5].copy_from_slice(&[-0., 0., f32::NAN, f32::INFINITY, f32::NEG_INFINITY]);
+            separate.run(&x, &mut expected)?;
+            fused.run(&x, &mut actual)?;
+            for (&a, &b) in actual[0].as_slice().iter().zip(expected[0].as_slice()) {
+                assert!(a.is_nan() && b.is_nan() || a.to_bits() == b.to_bits());
+            }
+        }
+    }
+    Ok(())
+}

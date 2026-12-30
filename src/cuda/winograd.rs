@@ -3,8 +3,8 @@ use super::schedule::Launch;
 use crate::backend::Plan;
 
 // Bound the total size of transformed filters, including their original
-// nine planes. At most 112 MiB of this is extra storage in a session.
-const FILTER_BUDGET: usize = 256 * 1024 * 1024 / size_of::<f32>();
+// nine planes. At most 140 MiB of this is extra storage in a session.
+const FILTER_BUDGET: usize = 320 * 1024 * 1024 / size_of::<f32>();
 
 // The range check below limits the exponent spread of nonzero taps to
 // 23 bits. FP64 can sum all nine FP32 terms exactly across both transforms.
@@ -230,17 +230,42 @@ fn pack_limit(uses: &[usize], plan: &mut Plan, launches: &mut [Launch], mut rema
 // twice as often. Keep eight tiles when a large grid can amortize those
 // loads over a longer reduction.
 pub(super) fn tune(op: &mut Launch, processors: u32) {
-    let &[tiles, _, _, k, n, _] = op.params.as_slice() else {
+    let &[tiles, _, w, k, n, _] = op.params.as_slice() else {
         return;
     };
-    // Expanding the channel count reuses the same input many times.
-    // Two panels per block halve those loads, at the cost of registers.
-    // Keep at least eight blocks per processor after pairing.
-    if op.entry == "wino_fused"
+    // An expansion can reuse the same input across two filter panels
+    // if at least eight blocks per processor remain.
+    let dual = op.entry == "wino_fused"
         && n.is_multiple_of(64)
         && k <= n / 2
-        && op.blocks / 16 >= processors
+        && op.blocks / 16 >= processors;
+    // Pair horizontal neighbors only on a full grid. Each pair must
+    // stay on one scanline, including at the right edge of odd images.
+    let wide = matches!(op.entry, "wino_wide" | "wino_wide_add");
+    let rows = tiles.div_ceil(16);
+    let blocks = rows * n.div_ceil(32);
+    // A wide filter panel already reuses the input across 64 channels.
+    // Keep it unless each panel spans at least three waves of blocks.
+    let enough_work = if wide {
+        k.min(n) >= 320 && rows / 3 >= processors
+    } else {
+        k.min(n) >= 80 || (dual && k >= 48)
+    };
+    if enough_work
+        && k.is_multiple_of(16)
+        && w.div_ceil(2).is_multiple_of(2)
+        && blocks / 4 >= processors
     {
+        op.entry = if op.entry.ends_with("_add") {
+            "wino_pairs_add"
+        } else {
+            "wino_pairs"
+        };
+        op.blocks = blocks;
+        op.threads = 128;
+        return;
+    }
+    if dual {
         op.entry = "wino_dual";
         op.blocks /= 2;
         return;
@@ -481,6 +506,52 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires an NVIDIA CUDA device"]
+    fn adjacent_tiles_match_single_tiles_with_spatial_and_channel_tails() -> Result<()> {
+        use crate::{
+            backend::Executable,
+            cuda::{Program, fuse, load},
+        };
+
+        // Both dimensions are odd. Five input stages, a half output panel,
+        // a final partial group and an incomplete band all occur together.
+        let shape = [3, 123, 91, 80];
+        let input = data(shape.iter().product());
+        for add in [false, true] {
+            let run = |paired| -> Result<_> {
+                let mut p = convolution(shape, 80);
+                if add {
+                    p = with_residual(p);
+                }
+                let (uses, counts) = fuse::consumers(&p);
+                let (mut ops, words) = schedule::lower(&p, &[])?;
+                pack(&uses, &mut p, &mut ops);
+                let mut ops = fuse::fuse(&counts, ops);
+                assert_eq!(ops.len(), 1);
+                if paired {
+                    tune(&mut ops[0], 80);
+                    assert_eq!(
+                        ops[0].entry,
+                        if add { "wino_pairs_add" } else { "wino_pairs" }
+                    );
+                }
+                let bound = load()?;
+                let mut program = Program::upload(&p, bound.device, ops, words, 0)?;
+                let mut out = [Tensor::from_array((shape, vec![f32::NAN; input.len()]))?];
+                program.run(&input, &mut out)?;
+                Ok(out)
+            };
+            let [ordinary] = run(false)?;
+            let [paired] = run(true)?;
+            for (&a, &b) in ordinary.as_slice().iter().zip(paired.as_slice()) {
+                assert!(a.is_finite());
+                assert_eq!(a.to_bits(), b.to_bits());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn large_filters_keep_wide_tiles_only_on_a_full_grid() {
         for (k, n, processors, expected) in [
             (512, 512, 160, "wino_wide"),
@@ -512,7 +583,7 @@ mod tests {
     }
 
     #[test]
-    fn four_tile_launches_cover_tail_tiles_and_respect_grid_limits() -> Result<()> {
+    fn tile_launches_cover_tail_tiles_and_respect_grid_limits() -> Result<()> {
         for (shape, n, processors, entry, blocks, threads) in [
             ([3, 63, 61, 48], 128, 93, "wino_dual", 744, 128),
             ([3, 63, 61, 48], 128, 94, "wino_fused", 1488, 128),
@@ -531,6 +602,22 @@ mod tests {
             ([3, 5, 9, 80], 80, 4, "wino_fused", 18, 128),
             ([3, 5, 9, 80], 80, 5, "wino_short", 30, 64),
             ([3, 5, 9, 88], 80, 4, "wino_short", 30, 64),
+            // Width 87 ends with eight real tiles in a partial block.
+            // Width 85 would let a pair cross a row boundary.
+            ([3, 123, 87, 80], 80, 384, "wino_pairs", 1536, 128),
+            ([3, 123, 87, 80], 80, 385, "wino_fused", 3069, 128),
+            ([3, 123, 79, 80], 80, 80, "wino_pairs", 1395, 128),
+            ([3, 123, 85, 96], 96, 80, "wino_fused", 3000, 128),
+            ([3, 123, 87, 88], 80, 80, "wino_short", 5115, 64),
+            ([3, 123, 87, 320], 320, 170, "wino_pairs", 5120, 128),
+            ([3, 123, 87, 320], 320, 171, "wino_wide", 5115, 256),
+            ([3, 123, 87, 256], 320, 80, "wino_wide", 5115, 256),
+            ([3, 123, 87, 320], 256, 80, "wino_wide", 4092, 256),
+            ([3, 123, 87, 80], 192, 80, "wino_pairs", 3072, 128),
+            ([3, 123, 87, 48], 192, 383, "wino_pairs", 3072, 128),
+            ([3, 123, 87, 48], 192, 384, "wino_fused", 6138, 128),
+            ([3, 123, 85, 48], 192, 80, "wino_dual", 3000, 128),
+            ([3, 123, 87, 16], 192, 80, "wino_dual", 3069, 128),
         ] {
             let mut p = convolution(shape, n);
             let (mut ops, _) = schedule::lower(&p, &[])?;
@@ -629,7 +716,10 @@ mod tests {
     // Odd dimensions, partial final tile group, and a skip using the
     // original live input. The identical pair of strides means no broadcast.
     fn residual_graph(channels: usize) -> Plan {
-        let mut p = convolution([3, 53, 45, channels], channels);
+        with_residual(convolution([3, 53, 45, channels], channels))
+    }
+
+    fn with_residual(mut p: Plan) -> Plan {
         let len = p.slots[3].size;
         p.slots.push(p.slots[3].clone());
         p.steps.push(Step {

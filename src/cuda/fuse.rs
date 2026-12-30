@@ -651,6 +651,69 @@ fn cubic_tanh(first: &Launch, rest: &[Launch], counts: &[usize]) -> Option<Launc
     })
 }
 
+// Two row biases feed (a * sigmoid(a)) * b. Both reads of a and
+// every other temporary must be private to these five operations.
+fn biased_gate(left: &Launch, rest: &[Launch], counts: &[usize]) -> Option<Launch> {
+    let [right, sigmoid, gate, mul, ..] = rest else {
+        return None;
+    };
+    let &[len, ADD, period, width] = left.params.as_slice() else {
+        return None;
+    };
+    if !counts.starts_with(&[2, 1, 1, 1])
+        || len == 0
+        || period != len
+        || width == 0
+        || !len.is_multiple_of(width)
+        || [left, right, sigmoid, gate, mul]
+            .iter()
+            .any(|op| op.layout.is_some())
+        || right.entry != "binary_rows"
+        || right.params != left.params
+        || sigmoid.entry != "activation"
+        || sigmoid.params != [len, 3]
+        || gate.entry != "binary_rows"
+        || gate.params != [len, MUL, len, len]
+        || mul.entry != "binary_rows"
+        || mul.params != gate.params
+    {
+        return None;
+    }
+    let &[x, bias, a] = left.buffers.as_slice() else {
+        return None;
+    };
+    let &[y, offset, b] = right.buffers.as_slice() else {
+        return None;
+    };
+    let s = *sigmoid.buffers.last()?;
+    let t = *gate.buffers.last()?;
+    let dst = *mul.buffers.last()?;
+    if sigmoid.buffers != [a, s] || gate.buffers != [a, s, t] || mul.buffers != [t, b, dst] {
+        return None;
+    }
+    let writes = [a, b, s, t, dst];
+    for (i, id) in writes.iter().enumerate() {
+        if [x, bias, y, offset].contains(id) || writes[..i].contains(id) {
+            return None;
+        }
+    }
+    // CUDA storage aligns each slot to 256 bytes. A four-float load
+    // cannot cross a row. Keep small grids at one value per lane.
+    let vector = width.is_multiple_of(4) && len >= 1 << 18;
+    Some(Launch {
+        entry: if vector {
+            "biased_gate4"
+        } else {
+            "biased_gate"
+        },
+        threads: 256,
+        blocks: len.div_ceil(if vector { 1024 } else { 256 }),
+        buffers: vec![x, bias, y, offset, dst],
+        params: vec![len, width],
+        layout: None,
+    })
+}
+
 fn chain(a: &Launch, rest: &[Launch], counts: &[usize]) -> Option<(Launch, usize)> {
     let b = rest.first()?;
     if a.entry == "rotary_heads" && b.entry == "rotary_heads" {
@@ -658,6 +721,11 @@ fn chain(a: &Launch, rest: &[Launch], counts: &[usize]) -> Option<(Launch, usize
     }
     if a.entry == "matmul_pipeline" && matches!(b.entry, "copy_vectors" | "transpose_vectors") {
         return paired_outputs(a, rest, counts[0]);
+    }
+    if a.entry == "binary_rows"
+        && let Some(gate) = biased_gate(a, rest, counts)
+    {
+        return Some((gate, 4));
     }
     if counts[0] != 1 {
         return None;
