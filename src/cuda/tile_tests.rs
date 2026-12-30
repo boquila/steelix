@@ -55,6 +55,146 @@ mod convolution {
         }
     }
 
+    fn padded_image() -> Plan {
+        let [b, h, w, c] = [2, 13, 17, 12];
+        let len = b * h * w * c;
+        let row = w * c;
+        let wide = row + c;
+        let image = h * wide;
+        let padded = image + wide;
+        let frame = |src, signal, len, count| Step {
+            op: Op::Frames {
+                signal,
+                frames: 1,
+                len,
+                hop: len,
+                left: 0,
+            },
+            src: vec![src],
+            dst: src + 1,
+            len: count,
+        };
+        Plan {
+            slots: [len, b * image, b * padded, len]
+                .map(|size| Slot {
+                    size,
+                    initial: None,
+                })
+                .to_vec(),
+            input: 0,
+            input_shape: vec![b, h, w, c],
+            outputs: vec![3],
+            output_shapes: vec![vec![b, h, w, c]],
+            steps: vec![
+                frame(0, row, wide, b * image),
+                frame(1, image, padded, b * padded),
+                Step {
+                    op: Op::MaxPool {
+                        input: [b, h + 1, w + 1, c],
+                        output: [b, h, w, c],
+                        kernel: [2, 2],
+                        stride: [1, 1],
+                        pad: [0; 2],
+                        average: false,
+                    },
+                    src: vec![2],
+                    dst: 3,
+                    len,
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn pool_requires_both_private_trailing_zero_pads() -> Result<()> {
+        use crate::cuda::fuse;
+        let plan = padded_image();
+        let lower = || schedule::lower(&plan, &[]).map(|p| p.0);
+        let counts = [1, 1, 1];
+        let ops = fuse::fuse(&counts, lower()?);
+        abi::verify(&[KERNELS], &ops)?;
+        assert_eq!(ops.len(), 1);
+        assert_eq!(ops[0].entry, "pool_trailing");
+        assert_eq!(ops[0].buffers, [0, 3]);
+        for i in [0, 1] {
+            let mut retained = counts;
+            retained[i] += 1;
+            assert_eq!(fuse::fuse(&retained, lower()?).len(), 3);
+            let mut ops = lower()?;
+            ops[i].params[5] = 1;
+            assert_eq!(fuse::fuse(&counts, ops).len(), 3);
+        }
+        let mut ops = lower()?;
+        ops[2].params[12] = 1;
+        assert_eq!(fuse::fuse(&counts, ops).len(), 3);
+        let mut ops = lower()?;
+        let mut branch = lower()?.remove(0);
+        branch.buffers[1] = 4;
+        ops.insert(2, branch);
+        let ops = fuse::fuse(&[1; 4], ops);
+        assert_eq!(ops.len(), 2);
+        assert_eq!(ops[0].buffers, [0, 4]);
+        assert_eq!(ops[1].entry, "pool_trailing");
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires an NVIDIA CUDA device"]
+    fn trailing_pool_matches_padded_max_for_nan_and_zero() -> Result<()> {
+        use crate::backend::ImportedPlan;
+        let p = padded_image();
+        let mut control = p.clone();
+        control.outputs.push(2);
+        control.output_shapes.push(vec![2, 14, 18, 12]);
+        let tensor = |p: &Plan, i: usize| {
+            Tensor::from_array((
+                p.output_shapes[i].clone(),
+                vec![0.; p.slots[p.outputs[i]].size],
+            ))
+        };
+        let mut expected = [tensor(&control, 0)?, tensor(&control, 1)?];
+        let mut actual = [tensor(&p, 0)?];
+        let mut a = Cuda.compile_imported(ImportedPlan(control))?;
+        let mut b = Cuda.compile_imported(ImportedPlan(p))?;
+        for shift in [0, 5] {
+            let x: Vec<_> = (0..expected[0].as_slice().len())
+                .map(|i| [f32::NAN, -0., 0., -3., 2., f32::NEG_INFINITY, 1.][(i + shift) % 7])
+                .collect();
+            a.run(&x, &mut expected)?;
+            b.run(&x, &mut actual)?;
+            for (u, v) in expected[0].as_slice().iter().zip(actual[0].as_slice()) {
+                assert_eq!(u.to_bits(), v.to_bits());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn pool_preserves_an_independent_activated_branch() -> Result<()> {
+        use crate::cuda::fuse;
+        let make = || -> Result<_> {
+            let mut ops = schedule::lower(&padded_image(), &[])?.0;
+            let mut branch = schedule::lower(&activated_image(12, 12, 1), &[])?.0;
+            branch[0].buffers = vec![0, 4, 5, 6];
+            branch[1].buffers = vec![6, 7];
+            ops.insert(2, branch.remove(0));
+            ops.extend(branch);
+            Ok(ops)
+        };
+        let ops = fuse::fuse(&[1; 5], make()?);
+        assert_eq!(ops.len(), 2);
+        assert_eq!(ops[0].buffers, [0, 4, 5, 7]);
+        assert_eq!(ops[0].params[14], 4);
+        assert_eq!(ops[1].entry, "pool_trailing");
+        let retained = fuse::fuse(&[1, 1, 2, 1, 1], make()?);
+        assert_eq!(retained.len(), 3);
+        assert_eq!(retained[2].entry, "activation");
+        let mut overlap = make()?;
+        overlap[4].buffers[1] = 3;
+        assert_eq!(fuse::fuse(&[1; 5], overlap).len(), 3);
+        Ok(())
+    }
+
     fn activated_image(k: usize, n: usize, stride: usize) -> Plan {
         let mut p = plan(k, n, stride, 1);
         let Op::Conv(c) = &mut p.steps[0].op else {
@@ -430,9 +570,9 @@ mod convolution {
         const H: usize = 10;
         const W: usize = 24;
         let x: Vec<_> = (0..6 * H * W).map(|i| (i % 103 + 1) as f32 / 71.).collect();
-        for pad in [[1, 0], [0, 1]] {
+        for (side, pad) in [(3, [1, 0]), (3, [0, 1]), (6, [2, 2])] {
             let run = |n| -> Result<_> {
-                let mut p = large_filter(3, H, W, n);
+                let mut p = large_filter(side, H, W, n);
                 let Op::Conv(c) = &mut p.steps[0].op else {
                     unreachable!()
                 };
@@ -444,7 +584,7 @@ mod convolution {
                     row.fill(i as f32 / 31. - 0.4);
                 }
                 weights[0] = f32::NAN;
-                weights[26 * n + 1] = f32::INFINITY;
+                weights[(side * side * 3 - 1) * n + 1] = f32::INFINITY;
                 p.slots.push(Slot {
                     size: x.len(),
                     initial: None,
@@ -463,7 +603,8 @@ mod convolution {
                     },
                 );
                 let ops = schedule::lower(&p, &[])?.0;
-                assert_eq!(ops[1].entry, if n == 8 { "conv_rgb" } else { "conv" });
+                let rgb = if side == 3 { "conv_rgb" } else { "conv_rgb6" };
+                assert_eq!(ops[1].entry, if n == 8 { rgb } else { "conv" });
                 let mut out = [Tensor::from_array((
                     p.output_shapes[0].clone(),
                     vec![f32::NAN; p.slots[3].size],
@@ -602,6 +743,75 @@ mod convolution {
                         assert!(x.is_nan() && y.is_nan() || x.to_bits() == y.to_bits());
                     }
                 }
+            }
+        }
+        Ok(())
+    }
+
+    fn depthwise3(n: usize) -> Plan {
+        let mut p = large_filter(7, 72, 49, n);
+        let Op::Conv(c) = &mut p.steps[0].op else {
+            unreachable!()
+        };
+        c.kernel = [3; 2];
+        c.pad = [1; 2];
+        p.slots[1].size = 9 * n;
+        p.slots[1].initial.as_mut().unwrap().truncate(9 * n);
+        p
+    }
+
+    #[test]
+    fn wider_depthwise_requires_channels_and_enough_blocks() -> Result<()> {
+        // Two images of 72 rows, 13 groups per row and 48 channel vectors
+        // give 702 blocks, enough for four per processor up to 175.
+        for (c, units, wide) in [(192, 175, true), (192, 176, false), (188, 60, false)] {
+            let p = depthwise3(c);
+            let ops = schedule::lower(&p, &[])?.0;
+            let (ops, scratch) = matrix::split(ops, p.slots.len(), units);
+            abi::verify(&[KERNELS], &ops)?;
+            assert_eq!(scratch, 0);
+            if wide {
+                assert_eq!((ops[0].entry, ops[0].blocks), ("conv_depthwise4", 702));
+            } else {
+                assert_eq!(ops[0].entry, "conv_depthwise");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires an NVIDIA CUDA device"]
+    fn wider_depthwise_matches_pairs_in_the_last_partial_window() -> Result<()> {
+        let run = |channels| -> Result<_> {
+            let mut p = depthwise3(channels);
+            let weights = p.slots[1].initial.as_mut().unwrap();
+            for (tap, row) in weights.chunks_exact_mut(channels).enumerate() {
+                row.fill((tap as f32 - 4.) / 31.);
+            }
+            weights[0] = f32::NAN;
+            weights[8 * channels + 1] = f32::INFINITY;
+            let x: Vec<_> = (0..p.slots[0].size)
+                .map(|i| ((i / channels + i % channels) % 31) as f32 / 29.)
+                .collect();
+            let mut out = [Tensor::from_array((
+                p.output_shapes[0].clone(),
+                vec![0.; x.len()],
+            ))?];
+            Cuda.compile(&p)?.run(&x, &mut out)?;
+            let [y] = out;
+            Ok(y)
+        };
+        let pairs = run(188)?;
+        let wide = run(192)?;
+        for (a, b) in pairs
+            .as_slice()
+            .as_chunks::<188>()
+            .0
+            .iter()
+            .zip(wide.as_slice().as_chunks::<192>().0)
+        {
+            for (u, v) in a.iter().zip(b) {
+                assert!(u.is_nan() && v.is_nan() || u.to_bits() == v.to_bits());
             }
         }
         Ok(())

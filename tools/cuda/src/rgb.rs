@@ -1,11 +1,7 @@
 //! RGB filters with overlapping horizontal windows. Each lane computes four
 //! horizontal pixels by four channels.
 use crate::{activate, index};
-use cuda_device::{
-    float::fma_rn_f32,
-    kernel,
-    vector::{F32x2, F32x4},
-};
+use cuda_device::{float::fma_rn_f32, kernel, vector::F32x4};
 
 /// # Safety
 /// Launch ceil(pixels / 4 * (oc / 4) / 128) blocks of 128 threads.
@@ -175,18 +171,18 @@ pub unsafe fn conv_rgb6(
     let batch = row / oh * 3 * plane;
     let weights = weights.cast::<F32x4>();
     let mut acc = [unsafe { (*bias.cast::<F32x4>().add(channel as usize)).0 }; 4];
-    // Four consecutive windows cover twelve RGB pixels. Read each pair
-    // of adjacent pixels once, including at the left and right edges.
+    // Four adjacent 6-wide windows span twelve input pixels. Load
+    // aligned quartets and skip both unused pairs in the outer quartets.
     #[nounroll]
     for r in 0..6u32 {
         let y = (top + r).wrapping_sub(2);
         if y >= h {
             continue;
         }
-        let mut window = [0.0; 36];
+        let mut window = [0.0; 48];
         #[unroll]
-        for j in 0..6 {
-            let at = (u + j as u32 * 2).wrapping_sub(2);
+        for group in 0..4 {
+            let at = (u + group as u32 * 4).wrapping_sub(4);
             if at < w {
                 let pixel = y * w + at;
                 #[unroll]
@@ -194,15 +190,16 @@ pub unsafe fn conv_rgb6(
                     let pos = if planar == 1 {
                         c as u32 * plane + pixel
                     } else {
-                        3 * pixel + c as u32 * 2
+                        3 * pixel + c as u32 * 4
                     };
-                    let values = unsafe { *x.add((batch + pos) as usize).cast::<F32x2>() };
-                    if planar == 1 {
-                        window[j * 6 + c] = values.0[0];
-                        window[j * 6 + c + 3] = values.0[1];
-                    } else {
-                        window[j * 6 + c * 2] = values.0[0];
-                        window[j * 6 + c * 2 + 1] = values.0[1];
+                    let v = unsafe { *x.add((batch + pos) as usize).cast::<F32x4>() };
+                    #[unroll]
+                    for j in 0..4 {
+                        if planar == 1 {
+                            window[group * 12 + j * 3 + c] = v.0[j];
+                        } else {
+                            window[group * 12 + c * 4 + j] = v.0[j];
+                        }
                     }
                 }
             }
@@ -215,7 +212,7 @@ pub unsafe fn conv_rgb6(
             for i in 0..4 {
                 // Skipping padded taps also preserves behavior for infinite weights.
                 if (i > 0 || tap >= 6 || u != 0) && (i < 3 || tap < 12 || u + 8 < w) {
-                    let v = window[i * 6 + tap];
+                    let v = window[6 + i * 6 + tap];
                     #[unroll]
                     for j in 0..4 {
                         acc[i][j] = fma_rn_f32(v, f.0[j], acc[i][j]);

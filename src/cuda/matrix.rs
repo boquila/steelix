@@ -264,6 +264,114 @@ fn panel_group(a: &Launch, rest: &[Launch]) -> Option<(Launch, usize)> {
     ))
 }
 
+// Each block writes one byte for four rows. A product reads those
+// bytes together as one 32-bit flag per panel of 16 rows.
+fn panel_scan(m: u32, k: u32, src: usize, scratch: usize, workspace: &mut u32) -> Launch {
+    *workspace = (*workspace).max(m / 16);
+    Launch {
+        entry: "panel_changes",
+        blocks: m / 4,
+        threads: 128,
+        buffers: vec![src, scratch],
+        params: vec![k],
+        layout: None,
+    }
+}
+
+// Compare the residual itself when it also feeds the next skip.
+// Its normalization can turn different rows into equal ones. Equal
+// residuals prove both paths equal through the next normalization.
+fn shared_residual(before: &[Launch], tail: &[Launch], scratch: usize) -> Option<usize> {
+    let first = before.last()?;
+    let [pair, _, down, norm, triple, ..] = tail else {
+        return None;
+    };
+    if first.entry != "rms_norm_next"
+        || norm.entry != first.entry
+        || triple.entry != "matmul_panels_group"
+        || first.buffers.contains(&scratch)
+        || tail[..5].iter().any(|op| op.buffers.contains(&scratch))
+    {
+        return None;
+    }
+    let shape = &pair.params[..2];
+    let skip = first.buffers[4];
+    (first.params[..2] == *shape
+        && first.buffers[5] == pair.buffers[0]
+        && down.params[2] == shape[1]
+        && norm.params[..2] == *shape
+        && norm.buffers[0] == down.buffers[3]
+        && norm.buffers[2] == skip
+        && !down.buffers.contains(&skip)
+        && triple.params[..2] == *shape
+        && triple.params[4] != 0
+        && triple.params[5] == 0
+        && triple.buffers[..2] == [norm.buffers[5]; 2])
+        .then_some(skip)
+}
+
+// A private key can keep four adjacent channels in one aligned vector
+// from its producer through every query tile. No extra storage or copy.
+pub(super) fn pair_keys(ops: &mut [Launch], outputs: &[usize]) {
+    for i in 1..ops.len() {
+        if ops[i].entry != "attention64_wide" {
+            continue;
+        }
+        let (before, tail) = ops.split_at_mut(i - 1);
+        let [prep, att, after @ ..] = tail else {
+            unreachable!()
+        };
+        let &[tokens @ 128..=320, queries, heads, _] = att.params.as_slice() else {
+            continue;
+        };
+        let &[q, key, v, dst] = att.buffers.as_slice() else {
+            continue;
+        };
+        let groups = att.blocks / tokens.div_ceil(16);
+        if queries != tokens
+            || heads == 0
+            || groups == 0
+            || !groups.is_multiple_of(heads)
+            || groups * tokens.div_ceil(16) != att.blocks
+            || [q, v, dst].contains(&key)
+            || outputs.contains(&key)
+        {
+            continue;
+        }
+        // Both producers check disjoint writes, scale order and strides
+        // before scheduling. Only the key changes representation.
+        let entry = match prep.entry {
+            "rotary_pair"
+                if prep.params[1] == tokens
+                    && prep.blocks == att.blocks
+                    && prep.buffers[4..] == [q, key] =>
+            {
+                "rotary_pair_packed"
+            }
+            "attention_inputs"
+                if prep.params[..2] == [tokens, heads]
+                    && prep.blocks == groups * tokens.div_ceil(32)
+                    && prep.buffers[4..] == [q, key, v] =>
+            {
+                "attention_inputs_packed"
+            }
+            _ => continue,
+        };
+        if prep.buffers[..4].contains(&key)
+            || before
+                .iter()
+                .chain(after.iter())
+                .any(|op| op.buffers.contains(&key))
+        {
+            continue;
+        }
+        prep.entry = entry;
+        att.entry = "attention64_packed";
+        // Each pair of warps computes two sets of eight rows for 64 keys.
+        att.threads = tokens.max(256).next_multiple_of(64);
+    }
+}
+
 // Pair equal, private products feeding a GELU gate. After scan
 // sharing the next projection either reads every row or skips exactly
 // the same 16-row panels. No intervening launch can change the flags.
@@ -331,42 +439,8 @@ pub(super) fn private_gates(ops: &mut Vec<Launch>, outputs: &[usize], scratch: u
         // A wide gate and its reduction amortize one comparison even
         // on shorter grids. Neither original product used the workspace.
         if reuse == 0 && (128..384).contains(&m) && m.is_multiple_of(16) && k >= 768 && n >= 1024 {
-            // Compare the residual itself when it also feeds the next
-            // skip. Its normalization can turn different rows into equal
-            // ones. Equal residuals prove both paths equal, including the
-            // add, the next normalization and all three projections.
-            let residual = if let Some(first) = before.last()
-                && let [norm, triple, ..] = after
-                && first.entry == "rms_norm_next"
-                && norm.entry == first.entry
-                && triple.entry == "matmul_panels_group"
-                && first.params[..2] == [m, k]
-                && first.buffers[5] == x
-                && down.params[2] == k
-                && norm.params[..2] == [m, k]
-                && norm.buffers[0] == down.buffers[3]
-                && norm.buffers[2] == first.buffers[4]
-                && !down.buffers.contains(&first.buffers[4])
-                && triple.params[..2] == [m, k]
-                && triple.params[4] != 0
-                && triple.params[5] == 0
-                && triple.buffers[..2] == [norm.buffers[5]; 2]
-                && !first.buffers.contains(&scratch)
-                && !tail[..5].iter().any(|op| op.buffers.contains(&scratch))
-            {
-                Some(first.buffers[4])
-            } else {
-                None
-            };
-            words = words.max(m / 4);
-            ops[i - 1] = Launch {
-                entry: "panel_changes",
-                blocks: m / 4,
-                threads: 128,
-                buffers: vec![residual.unwrap_or(x), scratch],
-                params: vec![k],
-                layout: None,
-            };
+            let residual = shared_residual(before, tail, scratch);
+            ops[i - 1] = panel_scan(m, k, residual.unwrap_or(x), scratch, &mut words);
             ops[i] = fused;
             ops[i].buffers[2] = scratch;
             ops[i].params[3] = 1;
@@ -578,15 +652,7 @@ pub(super) fn split(
                 let source = op.buffers[0];
                 let identity = (source, m, k);
                 if previous != Some(identity) {
-                    workspace = workspace.max(m / 4);
-                    result.push(Launch {
-                        entry: "panel_changes",
-                        blocks: m / 4,
-                        threads: 128,
-                        buffers: vec![source, scratch],
-                        params: vec![k],
-                        layout: None,
-                    });
+                    result.push(panel_scan(m, k, source, scratch, &mut workspace));
                 }
                 previous = Some(identity);
                 op.buffers[2] = scratch;
@@ -621,6 +687,19 @@ pub(super) fn split(
             continue;
         }
         previous = None;
+        // Reuse a wider horizontal window only on channel-rich images
+        // with at least four blocks per processor after widening.
+        if op.entry == "conv_depthwise"
+            && let &[pixels, _, _, _, _, ow, c, 3, 3, 1, 1, ..] = op.params.as_slice()
+            && ow >= 4
+            && c >= 192
+        {
+            let blocks = (pixels / ow * ow.div_ceil(4) * (c / 4)).div_ceil(128);
+            if blocks / 4 >= processors {
+                op.entry = "conv_depthwise4";
+                op.blocks = blocks;
+            }
+        }
         // Share keys and values across more queries once there are
         // enough blocks to fill the device with the wider tile.
         if op.entry == "attention64" && op.blocks >= 4 * processors {

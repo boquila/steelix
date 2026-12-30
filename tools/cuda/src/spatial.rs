@@ -298,3 +298,41 @@ pub unsafe fn depth_transpose(
     }
     unsafe { *out.add(i as usize) = sum };
 }
+
+/// Max pool over the current pixel, its right neighbor and the pair below.
+/// Missing pixels are explicit +0. Compare in row order, including for
+/// NaNs and ties between signed zeros.
+///
+/// # Safety
+/// Launch one thread per vector. Both buffers are disjoint, aligned NHWC
+/// tensors of the same shape. c is the number of four-float vectors per pixel.
+/// All dimensions are positive. Each tensor has len <= 2^28 floats.
+#[kernel]
+pub unsafe fn pool_trailing(x: *const f32, out: *mut f32, len: u32, h: u32, w: u32, c: u32) {
+    use cuda_device::vector::F32x4;
+    let i = index();
+    if i >= len / 4 {
+        return;
+    }
+    let pixel = i / c;
+    let row = pixel / w % h;
+    let col = pixel % w;
+    let mut best = [f32::NEG_INFINITY; 4];
+    #[unroll]
+    for tap in 0..4u32 {
+        let valid = row + tap / 2 < h && col + tap % 2 < w;
+        let v = if valid {
+            let pos = i + (tap / 2 * w + tap % 2) * c;
+            unsafe { (*x.cast::<F32x4>().add(pos as usize)).0 }
+        } else {
+            [0.; 4]
+        };
+        #[unroll]
+        for j in 0..4 {
+            if v[j] > best[j] {
+                best[j] = v[j];
+            }
+        }
+    }
+    unsafe { *out.cast::<F32x4>().add(i as usize) = F32x4(best) };
+}

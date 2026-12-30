@@ -565,7 +565,7 @@ fn packed_tails_keep_scans_and_require_private_products() -> Result<()> {
         assert!(op.tensor());
         let scan = u32::from(m == 384);
         assert_eq!(op.params, [m as u32, 384, 256, scan, post]);
-        assert_eq!(words, if m == 384 { m / 4 } else { 0 });
+        assert_eq!(words, if m == 384 { m / 16 } else { 0 });
         if scan != 0 {
             assert_eq!(ops[0].entry, "panel_changes");
             assert_eq!(op.buffers[2], p.slots.len());

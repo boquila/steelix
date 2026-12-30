@@ -16,13 +16,14 @@ const MAX_KERNELS: usize = 2048;
 // error flag are separate arguments after these buffers.
 fn output_count(entry: &str) -> usize {
     match entry {
-        "matmul_pair" | "rotary_pair" | "rms_norm_next" => 2,
+        "matmul_pair" | "rotary_pair" | "rotary_pair_packed" | "rms_norm_next" => 2,
         "matmul_three"
         | "matmul_three_bias"
         | "matmul_compact_three"
         | "matmul_panels_group"
         | "split_heads64"
-        | "attention_inputs" => 3,
+        | "attention_inputs"
+        | "attention_inputs_packed" => 3,
         _ => 1,
     }
 }
@@ -225,22 +226,24 @@ mod tests {
     #[test]
     fn all_attention_inputs_are_writers() {
         let ranges: Vec<_> = (0..10).map(|i| Some(i..i + 1)).collect();
-        let ops = [
-            kernel("attention_inputs", &[0, 1, 2, 3, 4, 5, 6]),
-            kernel("activation", &[4, 7]),
-            kernel("activation", &[5, 8]),
-            kernel("activation", &[6, 9]),
-        ];
-        let parents = dependencies(&ops, &ranges);
-        for p in &parents[1..] {
-            assert_eq!(p.as_slice(), &[0]);
+        for entry in ["attention_inputs", "attention_inputs_packed"] {
+            let ops = [
+                kernel(entry, &[0, 1, 2, 3, 4, 5, 6]),
+                kernel("activation", &[4, 7]),
+                kernel("activation", &[5, 8]),
+                kernel("activation", &[6, 9]),
+            ];
+            let parents = dependencies(&ops, &ranges);
+            for p in &parents[1..] {
+                assert_eq!(p.as_slice(), &[0]);
+            }
         }
     }
 
     #[test]
     fn both_outputs_are_writers() {
         let ranges: Vec<_> = (0..8).map(|i| Some(i..i + 1)).collect();
-        for entry in ["rotary_pair", "rms_norm_next"] {
+        for entry in ["rotary_pair", "rotary_pair_packed", "rms_norm_next"] {
             let ops = [
                 kernel(entry, &[0, 1, 2, 3, 4, 5]),
                 kernel("activation", &[4, 6]),

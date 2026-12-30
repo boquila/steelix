@@ -235,6 +235,55 @@ pub(super) fn decomposed_norms(plan: &Plan, uses: &[usize], words: &[u32], ops: 
     ops.truncate(write);
 }
 
+// A frame with zero left offset and one output window can append zeros
+// to each row or each image. Keep the pool in place across an independent
+// branch. The caller checked both padded tensors have a single consumer.
+fn padded_pool(a: &Launch, rest: &mut [Launch]) -> Option<()> {
+    let [b, tail @ ..] = rest else {
+        return None;
+    };
+    let (&[x, rows], &[src, images]) = (a.buffers.as_slice(), b.buffers.as_slice()) else {
+        return None;
+    };
+    let pool = match tail {
+        [p, ..] if p.entry == "pool" => p,
+        [other, p, ..] if other.buffers.last() != Some(&x) => p,
+        _ => return None,
+    };
+    let &[len, ph, pw, c, h, w, 2, 2, 1, 1, 0, 0, 0] = pool.params.as_slice() else {
+        return None;
+    };
+    let &[input, dst] = pool.buffers.as_slice() else {
+        return None;
+    };
+    let row = w.checked_mul(c)?;
+    let wide = pw.checked_mul(c)?;
+    let plane = h.checked_mul(wide)?;
+    let padded = ph.checked_mul(wide)?;
+    let size = h.checked_mul(row)?;
+    let batch = len.checked_div(size)?;
+    if b.entry != "frames"
+        || pool.entry != "pool"
+        || src != rows
+        || input != images
+        || dst == x
+        || !c.is_multiple_of(4)
+        || len == 0
+        || batch * size != len
+        || ph != h.checked_add(1)?
+        || pw != w.checked_add(1)?
+        || a.params != [batch.checked_mul(plane)?, row, 1, wide, wide, 0]
+        || b.params != [batch.checked_mul(padded)?, plane, 1, padded, padded, 0]
+    {
+        return None;
+    }
+    pool.entry = "pool_trailing";
+    pool.blocks = (len / 4).div_ceil(256);
+    pool.params = vec![len, h, w, c / 4];
+    pool.buffers[0] = x;
+    Some(())
+}
+
 // Run while each original step still corresponds to exactly one launch.
 pub(super) fn fuse(counts: &[usize], ops: Vec<Launch>) -> Vec<Launch> {
     if ops.len() != counts.len() {
@@ -245,6 +294,26 @@ pub(super) fn fuse(counts: &[usize], ops: Vec<Launch>) -> Vec<Launch> {
     let mut iter = ops.into_iter();
     while let Some(op) = iter.next() {
         let i = counts.len() - iter.len() - 1;
+        if op.entry == "frames"
+            && counts[i..].starts_with(&[1, 1])
+            && padded_pool(&op, iter.as_mut_slice()).is_some()
+        {
+            let _ = iter.next();
+            continue;
+        }
+        // A private activation can move before an unrelated pool if its
+        // destination does not overlap either side of the pool.
+        if let [pool, next, ..] = iter.as_slice()
+            && pool.entry == "pool_trailing"
+            && counts[i] == 1
+            && let Some(fused) = activated(&op, next)
+            && !pool.buffers.contains(fused.buffers.last().unwrap())
+        {
+            result.push(fused);
+            result.push(iter.next().unwrap());
+            let _ = iter.next();
+            continue;
+        }
         if let Some((fused, chain)) = channel::pattern(&op, iter.as_slice(), &counts[i..]) {
             for (j, other) in iter.by_ref().take(chain[3] + 1).enumerate() {
                 if !chain.contains(&j) {

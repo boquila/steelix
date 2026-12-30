@@ -35,36 +35,46 @@ pub unsafe fn attention64(
     static mut TILE: SharedArray<F32x4, 640> = SharedArray::UNINIT;
     let panel = unsafe { SharedArray::as_raw_mut_ptr(&raw mut QUERIES) };
     let tile = unsafe { SharedArray::as_raw_mut_ptr(&raw mut TILE) };
-    unsafe { compute::<8>(q, k, v, dst, tokens, queries, heads, scale, panel, tile) };
+    unsafe { compute::<8, false>(q, k, v, dst, tokens, queries, heads, scale, panel, tile) };
 }
 
-/// Share each key and value load across twice as many queries.
-///
-/// # Safety
-/// Same dimensions and buffer requirements as [`attention64`]. Launch
-/// batch * heads * ceil(queries / 16) blocks of the same size.
-#[kernel]
-pub unsafe fn attention64_wide(
-    q: *const f32,
-    k: *const f32,
-    v: *const f32,
-    dst: *mut f32,
-    tokens: u32,
-    queries: u32,
-    heads: u32,
-    scale: f32,
-) {
-    static mut QUERIES: SharedArray<F32x4, 256> = SharedArray::UNINIT;
-    static mut TILE: SharedArray<F32x4, 1280> = SharedArray::UNINIT;
-    let panel = unsafe { SharedArray::as_raw_mut_ptr(&raw mut QUERIES) };
-    let tile = unsafe { SharedArray::as_raw_mut_ptr(&raw mut TILE) };
-    unsafe { compute::<16>(q, k, v, dst, tokens, queries, heads, scale, panel, tile) };
+macro_rules! wide_attention {
+    ($name:ident, $packed:literal) => {
+        /// Share each key and value load across twice as many queries.
+        ///
+        /// # Safety
+        /// Same dimensions and buffer requirements as [`attention64`]. Launch
+        /// batch * heads * ceil(queries / 16) blocks of the same size.
+        /// Packed keys have shape [batch, heads, 16, tokens, 4], aligned to 16
+        /// bytes. For packed keys round the thread count up to a multiple of 64.
+        #[kernel]
+        pub unsafe fn $name(
+            q: *const f32,
+            k: *const f32,
+            v: *const f32,
+            dst: *mut f32,
+            tokens: u32,
+            queries: u32,
+            heads: u32,
+            scale: f32,
+        ) {
+            static mut QUERIES: SharedArray<F32x4, 256> = SharedArray::UNINIT;
+            static mut TILE: SharedArray<F32x4, 1280> = SharedArray::UNINIT;
+            let panel = unsafe { SharedArray::as_raw_mut_ptr(&raw mut QUERIES) };
+            let tile = unsafe { SharedArray::as_raw_mut_ptr(&raw mut TILE) };
+            unsafe {
+                compute::<16, $packed>(q, k, v, dst, tokens, queries, heads, scale, panel, tile)
+            };
+        }
+    };
 }
+wide_attention!(attention64_wide, false);
+wide_attention!(attention64_packed, true);
 
-// Both variants keep four independent key groups and the same FP32 order.
+// All variants keep four independent key groups and the same FP32 order.
 // Each block needs ROWS * 64 floats for queries and ROWS * 320 for scores.
 #[device]
-unsafe fn compute<const ROWS: usize>(
+unsafe fn compute<const ROWS: usize, const PACKED: bool>(
     q: *const f32,
     k: *const f32,
     v: *const f32,
@@ -102,26 +112,65 @@ unsafe fn compute<const ROWS: usize>(
     }
     thread::sync_threads();
 
-    // A warp reads consecutive keys. Apply the scale after all 64 terms.
-    let key = tid;
-    if key < tokens {
-        let start = head * 64 * tokens + key;
-        let mut dots = [0.0; ROWS];
-        #[unroll(8)]
-        for d in 0..64u32 {
-            let x = unsafe { *k.add((start + d * tokens) as usize) };
-            #[unroll]
-            for h in 0..ROWS / 4 {
-                let y = unsafe { *panel.add(h * 64 + d as usize) };
+    if PACKED {
+        // Two warps cover 64 keys, one warp per eight query rows.
+        // Round the launch to full 64-thread groups, including the last key.
+        let key = tid / 64 * 64 + lane;
+        let first_row = (tid as usize / 32 % 2) * 8;
+        if key < tokens {
+            let next = (key + 32).min(tokens - 1);
+            let mut dots = [0.0; 16];
+            #[unroll(2)]
+            for vec in 0..16u32 {
+                let at = (head * 16 + vec) * tokens;
+                let x = unsafe { *k.cast::<F32x4>().add((at + key) as usize) };
+                let z = unsafe { *k.cast::<F32x4>().add((at + next) as usize) };
                 #[unroll]
-                for j in 0..4 {
-                    dots[h * 4 + j] = fma_rn_f32(y.0[j], x, dots[h * 4 + j]);
+                for d in 0..4 {
+                    #[unroll]
+                    for h in 0..2 {
+                        let y =
+                            unsafe { *panel.add((first_row / 4 + h) * 64 + vec as usize * 4 + d) };
+                        #[unroll]
+                        for j in 0..4 {
+                            let r = h * 4 + j;
+                            dots[r] = fma_rn_f32(y.0[j], x.0[d], dots[r]);
+                            dots[r + 8] = fma_rn_f32(y.0[j], z.0[d], dots[r + 8]);
+                        }
+                    }
+                }
+            }
+            #[unroll]
+            for r in 0..8 {
+                let at = (first_row + r) * 320 + key as usize;
+                unsafe { *scores.add(at) = dots[r] * scale };
+                if key + 32 < tokens {
+                    unsafe { *scores.add(at + 32) = dots[r + 8] * scale };
                 }
             }
         }
-        #[unroll]
-        for r in 0..ROWS {
-            unsafe { *scores.add(r * 320 + key as usize) = dots[r] * scale };
+    } else {
+        // A warp reads consecutive keys. Apply the scale after all 64 terms.
+        let key = tid;
+        if key < tokens {
+            let start = head * 64 * tokens + key;
+            let mut dots = [0.0; ROWS];
+            #[unroll(8)]
+            for d in 0..64u32 {
+                let x = unsafe { *k.add((start + d * tokens) as usize) };
+                #[unroll]
+                for h in 0..ROWS / 4 {
+                    let y = unsafe { *panel.add(h * 64 + d as usize) };
+                    #[unroll]
+                    for j in 0..4 {
+                        dots[h * 4 + j] = fma_rn_f32(y.0[j], x, dots[h * 4 + j]);
+                    }
+                }
+            }
+            #[unroll]
+            for r in 0..ROWS {
+                unsafe { *scores.add(r * 320 + key as usize) = dots[r] * scale };
+            }
         }
     }
     thread::sync_threads();

@@ -55,6 +55,41 @@ pub unsafe fn conv_depthwise(
     }
 }
 
+/// Reuse six input columns for four neighboring results on large grids.
+///
+/// # Safety
+/// Same buffers and alignment as conv_depthwise. Require 3x3 filters,
+/// unit stride and P = 4 for the launch geometry.
+#[kernel]
+pub unsafe fn conv_depthwise4(
+    x: *const f32,
+    weights: *const f32,
+    bias: *const f32,
+    out: *mut f32,
+    pixels: u32,
+    h: u32,
+    w: u32,
+    ic: u32,
+    oh: u32,
+    ow: u32,
+    oc: u32,
+    kh: u32,
+    kw: u32,
+    sy: u32,
+    sx: u32,
+    py: u32,
+    px: u32,
+    groups: u32,
+    kind: u32,
+) {
+    let _ = (ic, kh, kw, groups);
+    unsafe {
+        depthwise::<3, 4, 6>(
+            x, weights, bias, out, pixels, h, w, oh, ow, oc, sy, sx, py, px, kind,
+        );
+    }
+}
+
 // K is the filter width and height, P the number of horizontal results.
 // W is the largest input span: K+2 for pairs at stride 1 or 2, K+3 for
 // four results at stride 1. Each lane handles four consecutive channels.

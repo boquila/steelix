@@ -312,6 +312,7 @@ impl Program {
             ctx.attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)?;
         let (mut launches, workspace) =
             matrix::split(launches, plan.slots.len(), processors as u32);
+        matrix::pair_keys(&mut launches, &plan.outputs);
         let workspace = workspace.max(matrix::private_gates(
             &mut launches,
             &plan.outputs,

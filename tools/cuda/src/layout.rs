@@ -352,40 +352,47 @@ pub unsafe fn split_heads64(
     heads: u32,
 ) {
     unsafe {
-        split::<false>(
+        split::<false, false>(
             input, input, q_scale, k_scale, q, k, v, tokens, groups, heads,
         )
     };
 }
 
-/// Add the per-head biases as we prepare the attention keys and values.
-///
-/// # Safety
-/// Same dimensions and buffer requirements as [`split_heads64`]. The
-/// additional bias holds 3 * heads * 64 aligned, read-only floats.
-/// Heads divides groups. The result buffers must be disjoint from it.
-#[kernel]
-pub unsafe fn attention_inputs(
-    input: *const F32x4,
-    bias: *const F32x4,
-    q_scale: *const f32,
-    k_scale: *const f32,
-    q: *mut F32x4,
-    k: *mut f32,
-    v: *mut F32x4,
-    tokens: u32,
-    groups: u32,
-    heads: u32,
-) {
-    unsafe {
-        split::<true>(
-            input, bias, q_scale, k_scale, q, k, v, tokens, groups, heads,
-        )
+macro_rules! biased_heads {
+    ($name:ident, $packed:literal) => {
+        /// Add the per-head biases as we prepare the attention keys and values.
+        ///
+        /// # Safety
+        /// Same dimensions and buffer requirements as [`split_heads64`]. The
+        /// additional bias holds 3 * heads * 64 aligned, read-only floats.
+        /// Heads divides groups. The result buffers must be disjoint from it.
+        /// The packed variant stores keys as [batch, heads, 16, tokens, 4].
+        #[kernel]
+        pub unsafe fn $name(
+            input: *const F32x4,
+            bias: *const F32x4,
+            q_scale: *const f32,
+            k_scale: *const f32,
+            q: *mut F32x4,
+            k: *mut f32,
+            v: *mut F32x4,
+            tokens: u32,
+            groups: u32,
+            heads: u32,
+        ) {
+            unsafe {
+                split::<true, $packed>(
+                    input, bias, q_scale, k_scale, q, k, v, tokens, groups, heads,
+                )
+            };
+        }
     };
 }
+biased_heads!(attention_inputs, false);
+biased_heads!(attention_inputs_packed, true);
 
 #[cuda_device::device]
-unsafe fn split<const BIASED: bool>(
+unsafe fn split<const BIASED: bool, const PACKED: bool>(
     input: *const F32x4,
     bias: *const F32x4,
     q_scale: *const f32,
@@ -441,13 +448,23 @@ unsafe fn split<const BIASED: bool>(
                     value.0[j] = add_rn_f32(bv.0[j], value.0[j]);
                 }
                 query.0[j] = mul_rn_f32(query.0[j], sq);
-                unsafe { *keys.add(pos as usize + j * 512) = mul_rn_f32(key.0[j], sk) };
+                key.0[j] = mul_rn_f32(key.0[j], sk);
+                if !PACKED {
+                    unsafe { *keys.add(pos as usize + j * 512) = key.0[j] };
+                }
             }
             unsafe {
+                if PACKED {
+                    let at = (group * 16 + x) * tokens + t;
+                    *k.cast::<F32x4>().add(at as usize) = key;
+                }
                 *q.add(((group * tokens + t) * 16 + x) as usize) = query;
                 *v.add(((t * groups + group + offset) * 16 + x) as usize) = value;
             }
         }
+    }
+    if PACKED {
+        return;
     }
     thread::sync_threads();
     let row = tid % 32;

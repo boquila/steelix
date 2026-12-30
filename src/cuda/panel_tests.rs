@@ -239,7 +239,7 @@ fn only_adjacent_projections_of_the_same_input_share_a_scan() {
         scratch,
         80,
     );
-    assert_eq!(words, 400 / 4);
+    assert_eq!(words, 400 / 16);
     let mut scans = Vec::new();
     for (i, op) in ops.iter().enumerate() {
         if op.entry == "panel_changes" {
@@ -330,7 +330,7 @@ fn packed_groups_keep_distinct_widths_and_share_one_scan() -> Result<()> {
             assert_eq!(op.params, [M as u32, K as u32, 64, 96, 0, 0]);
             assert_eq!(op.buffers, [0, 0, 1, 3, 1, 2, 4, 2]);
         } else {
-            assert_eq!((ops.len(), words), (2, m / 4));
+            assert_eq!((ops.len(), words), (2, m / 16));
             assert_eq!(ops[0].entry, "panel_changes");
             assert_eq!(ops[0].buffers, [0, 7]);
             assert_eq!(op.params, [384, 384, 256, 320, 288, 1]);
@@ -399,7 +399,7 @@ fn five_projections_share_one_scan_across_a_triple_and_a_pair() {
     let [scan, triple, pair] = ops.as_slice() else {
         panic!("expected one scan and two projection groups");
     };
-    assert_eq!(words, 384 / 4);
+    assert_eq!(words, 384 / 16);
     assert_eq!(scan.entry, "panel_changes");
     assert_eq!(scan.buffers, [0, scratch]);
     assert_eq!(triple.entry, "matmul_panels_group");
@@ -715,7 +715,7 @@ fn wide_short_gates_add_one_private_scan_only_for_whole_tiles() -> Result<()> {
     ] {
         let mut ops = input(m, k, n);
         let words = matrix::private_gates(&mut ops, &[7], 8);
-        assert_eq!(words, if scan { m as usize / 4 } else { 0 });
+        assert_eq!(words, if scan { m as usize / 16 } else { 0 });
         if scan {
             assert_eq!(ops[0].entry, "panel_changes");
             assert_eq!(ops[0].buffers, [0, 8]);

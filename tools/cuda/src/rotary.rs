@@ -69,50 +69,57 @@ pub unsafe fn rotary_heads(
     scale: f32,
 ) {
     unsafe {
-        heads_tile::<1>(
+        heads_tile::<1, false>(
             [x; 2], cos, sin, [out; 2], heads, tokens, prefix, flags, scale,
         )
     };
 }
 
-/// Rotate a query and transposed key together using the same coefficients.
-///
-/// # Safety
-/// Same dimensions and launch as rotary_heads. q and k are token-major.
-/// queries is head-major and keys has its last two axes transposed. Both
-/// outputs are disjoint from each other and all inputs. Flags are 0 or 2,
-/// applying the same optional post-rotation scale to both.
-#[kernel]
-pub unsafe fn rotary_pair(
-    q: *const f32,
-    k: *const f32,
-    cos: *const f32,
-    sin: *const f32,
-    queries: *mut f32,
-    keys: *mut f32,
-    heads: u32,
-    tokens: u32,
-    prefix: u32,
-    flags: u32,
-    scale: f32,
-) {
-    unsafe {
-        heads_tile::<2>(
-            [q, k],
-            cos,
-            sin,
-            [queries, keys],
-            heads,
-            tokens,
-            prefix,
-            flags,
-            scale,
-        )
+macro_rules! paired_rotation {
+    ($name:ident, $packed:literal) => {
+        /// Rotate a query and transposed key together using the same coefficients.
+        ///
+        /// # Safety
+        /// Same dimensions and launch as rotary_heads. q and k are token-major.
+        /// queries is head-major and keys has its last two axes transposed. Both
+        /// outputs are disjoint from each other and all inputs. Flags are 0 or 2,
+        /// applying the same optional post-rotation scale to both.
+        /// The packed variant stores keys as [batch, heads, 16, tokens, 4].
+        #[kernel]
+        pub unsafe fn $name(
+            q: *const f32,
+            k: *const f32,
+            cos: *const f32,
+            sin: *const f32,
+            queries: *mut f32,
+            keys: *mut f32,
+            heads: u32,
+            tokens: u32,
+            prefix: u32,
+            flags: u32,
+            scale: f32,
+        ) {
+            unsafe {
+                heads_tile::<2, $packed>(
+                    [q, k],
+                    cos,
+                    sin,
+                    [queries, keys],
+                    heads,
+                    tokens,
+                    prefix,
+                    flags,
+                    scale,
+                )
+            };
+        }
     };
 }
+paired_rotation!(rotary_pair, false);
+paired_rotation!(rotary_pair_packed, true);
 
 #[device]
-unsafe fn heads_tile<const COUNT: usize>(
+unsafe fn heads_tile<const COUNT: usize, const PACKED: bool>(
     input: [*const f32; 2],
     cos: *const f32,
     sin: *const f32,
@@ -123,7 +130,6 @@ unsafe fn heads_tile<const COUNT: usize>(
     flags: u32,
     scale: f32,
 ) {
-    static mut TILE: SharedArray<f32, 1040> = SharedArray::UNINIT;
     let tid = thread::threadIdx_x();
     let blocks = tokens.div_ceil(16);
     let head = thread::blockIdx_x() / blocks;
@@ -174,7 +180,17 @@ unsafe fn heads_tile<const COUNT: usize>(
             *output[0].add(dst + 32).cast::<F32x4>() = hi[0];
         }
     }
-    if COUNT == 2 || flags & 1 != 0 {
+    if PACKED {
+        if start + row < tokens {
+            let target = output[1].cast::<F32x4>();
+            let low = (head * 16 + col / 4) * tokens + token;
+            unsafe {
+                *target.add(low as usize) = lo[1];
+                *target.add((low + tokens * 8) as usize) = hi[1];
+            }
+        }
+    } else if COUNT == 2 || flags & 1 != 0 {
+        static mut TILE: SharedArray<f32, 1040> = SharedArray::UNINIT;
         let (lo, hi, out) = (lo[COUNT - 1], hi[COUNT - 1], output[COUNT - 1]);
         // Padding shifts successive rows by one shared bank. On the way
         // out, the two halves of a warp start sixteen banks apart.
