@@ -153,7 +153,11 @@ impl Packing {
                 continue;
             }
             let size = if let Some(slot) = plan.slots.get(id) {
-                if slot.initial.as_ref().is_some_and(|v| !v.is_empty()) {
+                if slot
+                    .initial
+                    .as_ref()
+                    .is_some_and(|v| slot.size != 0 || !v.is_empty())
+                {
                     constants.push(id);
                     continue;
                 }
@@ -280,6 +284,7 @@ impl Storage {
         workspace: usize,
         expand: Option<&cudarc::driver::CudaFunction>,
         staging: &mut Vec<f32>,
+        resident: Vec<super::Resident>,
     ) -> Result<Self> {
         let mut packing = Packing::new(plan, launches, workspace)?;
         let mut locations: Vec<_> = packing
@@ -287,6 +292,14 @@ impl Storage {
             .into_iter()
             .map(|r| r.map(|range| (0, range)))
             .collect();
+        // Release uploads discarded by shape retries or layout fusions
+        // before reserving the activation arena.
+        let streamed = |id: usize| plan.slots[id].initial.as_ref().is_some_and(Vec::is_empty);
+        let mut resident = resident;
+        resident.retain(|(slot, _)| {
+            slot.get()
+                .is_some_and(|&id| packing.constants.binary_search(&id).is_ok() && streamed(id))
+        });
         pack_constants(plan, &mut packing.constants, &mut locations, staging);
         let mut buffers =
             Vec::with_capacity(1 + usize::from(!staging.is_empty()) + packing.constants.len());
@@ -294,6 +307,22 @@ impl Storage {
         if !staging.is_empty() {
             buffers.push(stream.clone_htod(staging.as_slice())?);
         }
+        if !resident.is_empty() {
+            for (slot, data) in resident {
+                let id = *slot.get().context("missing CUDA matrix slot")?;
+                ensure!(
+                    streamed(id) && plan.slots[id].size == data.len() && locations[id].is_none(),
+                    "invalid resident CUDA matrix"
+                );
+                locations[id] = Some((buffers.len(), 0..data.len()));
+                buffers.push(data);
+            }
+            packing.constants.retain(|&id| locations[id].is_none());
+        }
+        ensure!(
+            !packing.constants.iter().any(|&id| streamed(id)),
+            "missing resident CUDA matrix"
+        );
         let mut ids = packing.constants.as_slice();
         let mut group = true;
         while let Some((&id, tail)) = ids.split_first() {

@@ -34,6 +34,8 @@ fn main() -> steelix::Result<()> {
 
 Reuse a session for a fixed input shape. Steelix keeps weights and working buffers on the GPU and replays the operations as a CUDA graph. Independent operations can run together. Steelix uses a private stream and restores the calling thread’s CUDA context after loading, running or dropping a session.
 
+For ONNX files of at least 512 MiB, Steelix can copy large, private matrix weights to CUDA while reading the rest of the file. The upload queue holds up to eight matrices. If the importer needs the original values to compute a constant, it reads the file again.
+
 CUDA supports cached attention, byte quantization and dequantization, integer matrix products, packed embedding tables and selected low-bit projections. For models whose output size depends on input values, see [data-dependent shapes](#data-dependent-shapes). Steelix reports missing drivers and unsupported operations when compiling a plan. An error in a conditional branch can surface when that branch is selected.
 
 On GPUs with compute capability 8.0 or later, eligible matrix products use Tensor Cores, dedicated hardware for multiplying matrices. Steelix packs a constant matrix only when each weight fits exactly in the 16-bit BF16 format. Nonzero weights with magnitudes below 2⁻¹²⁶ or above 2⁶⁴ stay in 32-bit floats. It splits each 32-bit input into three parts and accumulates their products in 32-bit floats. Rounding and the treatment of very small values can differ from CPU and WGPU.

@@ -15,13 +15,30 @@ fn tiles_64(m: u32, n: u32) -> u32 {
 // input split loses 2^-126 per term, 2^23 terms with weights up to
 // 2^64 contribute at most 2^-39 in total. The tensor size limit and
 // the minimum of 32 columns cap the reduction length at 2^23.
-fn packable_bf16(values: &[f32]) -> bool {
+pub(super) fn packable_bf16(values: &[f32]) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    if values.len() >= 1024 && std::is_x86_feature_detected!("avx2") {
+        // SAFETY: the CPU supports the vector instructions used in this scan.
+        return unsafe { scan_avx2(values) };
+    }
+    scan_words(values)
+}
+
+#[inline(always)]
+fn scan_words(values: &[f32]) -> bool {
     const MAX: u32 = (127 + 64) << 23;
-    values.iter().fold(0u32, |bad, x| {
+    let bad = values.iter().fold(0u32, |bad, x| {
         let bits = x.abs().to_bits();
-        let subnormal = bits != 0 && bits < f32::MIN_POSITIVE.to_bits();
-        bad | (bits & 0xffff) | u32::from(bits > MAX || subnormal)
-    }) == 0
+        let subnormal = (bits != 0) & (bits < f32::MIN_POSITIVE.to_bits());
+        bad | bits | u32::from((bits > MAX) | subnormal)
+    });
+    bad & 0xffff == 0
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn scan_avx2(values: &[f32]) -> bool {
+    scan_words(values)
 }
 
 // The shared row-selection pass can reduce a projection to a single

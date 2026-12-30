@@ -872,3 +872,38 @@ fn short_scan_replays_sparse_and_distinct_residuals_exactly() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn panel_validation_checks_tail_lanes_before_any_overwrite() -> Result<()> {
+    for (bits, expected) in [
+        (0, true),
+        (0x0080_0000, true),
+        (0x5f80_0000, true),
+        (0x0001_0000, false),
+        (0x5f81_0000, false),
+        (0x3f80_0001, false),
+        (0x7f80_0000, false),
+        (0x7fc0_0000, false),
+    ] {
+        for lane in 0..8 {
+            let mut p = product(85, 128, 96);
+            let w = p.slots[1].initial.as_mut().unwrap();
+            let at = w.len() - 8 + lane;
+            w[at] = f32::from_bits(bits | (lane as u32 % 2) << 31);
+            let before = w.clone();
+            let (mut launches, _) = schedule::lower(&p, &[])?;
+            matrix::pack(&p.uses(), &mut p, &mut launches);
+            assert_eq!(launches[0].tensor(), expected);
+            if !expected {
+                let after = p.slots[1].initial.as_ref().unwrap();
+                assert!(
+                    after
+                        .iter()
+                        .map(|x| x.to_bits())
+                        .eq(before.into_iter().map(f32::to_bits))
+                );
+            }
+        }
+    }
+    Ok(())
+}

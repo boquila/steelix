@@ -11,6 +11,8 @@ use prost::{
 pub struct Initializer {
     tensor: Tensor,
     raw_floats: Vec<f32>,
+    #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
+    pub(crate) cuda_slot: Option<std::sync::Arc<std::sync::OnceLock<usize>>>,
 }
 
 // Large projections can pack 32-column CPU panels in place. Reserve only the
@@ -34,6 +36,24 @@ fn initializer_capacity(dims: &[i64], len: usize) -> usize {
 }
 
 impl Initializer {
+    #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
+    pub(crate) fn inline_matrix(&mut self) -> Option<&mut Vec<f32>> {
+        let t = &self.tensor;
+        let &[k, n] = t.dims.as_slice() else {
+            return None;
+        };
+        (t.dtype == 1
+            && t.location == 0
+            && t.external.is_empty()
+            && !t.name.is_empty()
+            && t.raw.is_empty()
+            && t.floats.is_empty()
+            && k > 0
+            && n > 0
+            && k.checked_mul(n) == Some(self.raw_floats.len() as i64))
+        .then_some(&mut self.raw_floats)
+    }
+
     pub(crate) fn name(&self) -> &str {
         &self.tensor.name
     }
@@ -120,6 +140,10 @@ impl Message for Initializer {
     fn clear(&mut self) {
         self.tensor.clear();
         self.raw_floats.clear();
+        #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
+        {
+            self.cuda_slot = None;
+        }
     }
 }
 

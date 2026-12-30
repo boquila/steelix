@@ -10,7 +10,10 @@ use std::thread::{Builder, JoinHandle};
 
 type Job = JoinHandle<Result<Arc<CudaContext>>>;
 
+pub(super) mod stream;
+
 struct Opening {
+    pending: Cell<Vec<super::Resident>>,
     job: Cell<Option<Job>>,
     ready: OnceCell<Result<Arc<CudaContext>>>,
     fixed: OnceCell<Result<Arc<CudaModule>>>,
@@ -35,6 +38,7 @@ impl Opening {
 
     fn new(job: Job) -> Self {
         Self {
+            pending: Cell::default(),
             job: Cell::new(Some(job)),
             ready: OnceCell::new(),
             fixed: OnceCell::new(),
@@ -63,6 +67,7 @@ impl Opening {
             .map_err(|e| anyhow!("{e:#}"))?;
         Ok(Bound {
             device: Device {
+                resident: self.pending.take(),
                 ctx: ctx.clone(),
                 module: module.clone(),
             },
@@ -77,6 +82,7 @@ impl Drop for Opening {
         let result = self.ready.take().or_else(|| self.job.take()?.join().ok());
         if let Some(Ok(ctx)) = result {
             let _caller = Restore::bind(&ctx).unwrap_or_default();
+            drop(self.pending.take());
             drop(self.fixed.take());
             drop(ctx);
         }
@@ -84,6 +90,14 @@ impl Drop for Opening {
 }
 
 impl Backend for Opening {
+    fn image_input_limit(&self) -> usize {
+        Cuda.image_input_limit()
+    }
+
+    fn image_workspace(&self) -> u64 {
+        Cuda.image_workspace()
+    }
+
     fn dynamic_device(&self) -> Result<crate::backend::DynamicDevice> {
         Ok(super::dynamic_context(self.context()?.clone()))
     }

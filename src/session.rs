@@ -34,6 +34,8 @@ pub struct Session {
 
 /// Model loading options returned by [Session::builder].
 pub struct SessionBuilder {
+    #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
+    cuda_file: bool,
     backend: Box<dyn Backend>,
     shape: Option<Vec<usize>>,
     shapes: HashMap<String, Vec<usize>>,
@@ -42,6 +44,11 @@ pub struct SessionBuilder {
 impl SessionBuilder {
     /// Choose an execution backend. The default is [Cpu].
     pub fn with_backend(mut self, backend: impl Backend + 'static) -> Self {
+        #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
+        {
+            // Only the built-in backend accepts device-resident initializers.
+            self.cuda_file = (&backend as &dyn std::any::Any).is::<crate::cuda::Cuda>();
+        }
         self.backend = Box::new(backend);
         self
     }
@@ -79,6 +86,20 @@ impl SessionBuilder {
         ));
         #[cfg(all(target_family = "wasm", target_os = "unknown"))]
         let weights = None;
+        #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
+        // Smaller files can finish decoding while the CUDA context opens.
+        if self.cuda_file && file.metadata()?.len() >= 512 * 1024 * 1024 {
+            let decoder: crate::cuda::StreamModel = blocks::decode(&mut file)?;
+            if let Some((model, backend)) = decoder.finish() {
+                let mut builder = self;
+                builder.backend = backend;
+                let mut first = Some(model);
+                return builder.commit(
+                    || first.take().map_or_else(|| blocks::decode(&mut file), Ok),
+                    weights,
+                );
+            }
+        }
         self.commit(|| blocks::decode(&mut file), weights)
     }
     /// Load a trusted ONNX model with embedded weights.
@@ -220,16 +241,31 @@ impl SessionBuilder {
     ) -> Result<(T, ModelMetadata)> {
         let mut metadata = ModelMetadata::default();
         let mut load = |batch, choice: &mut import::PathChoice| {
-            let mut model = read()?;
-            metadata = ModelMetadata::take(&mut model);
-            let graph = import::load_from(
-                model,
-                self.shape.clone(),
-                self.batch.zip(batch),
-                weights,
-                &self.shapes,
-                choice,
-            )?;
+            let model = read()?;
+            let mut import = |mut model| {
+                metadata = ModelMetadata::take(&mut model);
+                import::load_from(
+                    model,
+                    self.shape.clone(),
+                    self.batch.zip(batch),
+                    weights,
+                    &self.shapes,
+                    choice,
+                )
+            };
+            let graph = import(model);
+            #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
+            // A host fold can depend on the input shape or the selected If
+            // branch. Retry once from the same file with all payloads present.
+            let graph = if graph
+                .as_ref()
+                .is_err_and(|e| e.is::<crate::cuda::NeedsHostWeights>())
+            {
+                import(read()?)
+            } else {
+                graph
+            };
+            let graph = graph?;
             if let Some(b) = batch {
                 ensure!(
                     graph.outputs.iter().all(|o| o.shape().first() == Some(&b)),
@@ -338,6 +374,8 @@ impl Session {
     /// Choose a backend or set concrete input shapes before loading a model.
     pub fn builder() -> SessionBuilder {
         SessionBuilder {
+            #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
+            cuda_file: false,
             backend: Box::new(Cpu::default()),
             shape: None,
             shapes: HashMap::new(),

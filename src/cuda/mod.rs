@@ -76,7 +76,12 @@ use storage::Storage;
 const KERNELS: &str = include_str!("kernels.ptx");
 const TENSOR: &str = include_str!("tensor.ptx");
 
+pub(crate) use opening::stream::{NeedsHostWeights, StreamModel};
+
+type Resident = (Arc<std::sync::OnceLock<usize>>, CudaSlice<f32>);
+
 struct Device {
+    resident: Vec<Resident>,
     ctx: Arc<CudaContext>,
     module: Arc<CudaModule>,
 }
@@ -245,8 +250,8 @@ fn open_context() -> Result<(context::Restore, Arc<CudaContext>)> {
 
 fn graph_context() -> Result<(Restore, Arc<CudaContext>)> {
     let (caller, ctx) = open_context()?;
-    // SAFETY: each compiled plan owns disjoint buffers and uses exactly
-    // one private stream. Cross-stream events cannot enter its graph.
+    // SAFETY: each compiled plan owns disjoint buffers. Any early weight
+    // uploads finish before the plan uses them on its private stream.
     unsafe { ctx.disable_event_tracking() };
     Ok((caller, ctx))
 }
@@ -260,7 +265,11 @@ fn load() -> Result<Bound> {
     let (caller, ctx) = graph_context()?;
     let module = fixed_module(&ctx)?;
     Ok(Bound {
-        device: Device { ctx, module },
+        device: Device {
+            ctx,
+            module,
+            resident: Vec::new(),
+        },
         _caller: Some(caller),
     })
 }
@@ -307,7 +316,11 @@ impl Program {
         launches: Vec<Launch>,
         words: Vec<u32>,
     ) -> Result<Box<Self>> {
-        let Device { ctx, module } = device;
+        let Device {
+            ctx,
+            module,
+            resident,
+        } = device;
         let processors =
             ctx.attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)?;
         let (mut launches, workspace) =
@@ -356,6 +369,7 @@ impl Program {
                 workspace,
                 expand.as_ref(),
                 &mut staging,
+                resident,
             )
             .context("could not allocate CUDA plan storage")?;
             let layouts = (!words.is_empty())
