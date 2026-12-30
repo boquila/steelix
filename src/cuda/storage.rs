@@ -173,8 +173,8 @@ impl Packing {
         // Simultaneous reads and writes have the same conflicts in reverse.
         // Breaking size ties from the output end can avoid holes between
         // long-lived results. Only the offsets change, never the schedule.
-        // Cap the extra planning work at about 130K pairs per pass.
-        if (3..=512).contains(&live.len()) {
+        // Cap the extra planning work at about 524K pairs per pass.
+        if (3..=1024).contains(&live.len()) {
             for v in &mut live {
                 (v.first, v.last) = (end - v.last, end - v.first);
             }

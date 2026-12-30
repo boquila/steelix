@@ -660,12 +660,55 @@ mod convolution {
         Ok(())
     }
 
+    fn square2(k: usize, n: usize, pad: usize) -> Plan {
+        let mut p = plan(k, n, 1, 1);
+        let Op::Conv(c) = &mut p.steps[0].op else {
+            unreachable!()
+        };
+        // Padding can be entirely on the leading or trailing edges.
+        c.pad = [pad; 2];
+        c.kernel = [2; 2];
+        p.slots[1].size = 4 * k * n;
+        p.slots[1].initial.as_mut().unwrap().truncate(4 * k * n);
+        p
+    }
+
+    #[test]
+    fn four_tap_dispatch_requires_aligned_narrow_filters() -> Result<()> {
+        for (k, n, expected) in [
+            (16, 16, "conv_square2"),
+            (48, 28, "conv_square2"),
+            (32, 32, "conv_square2"),
+            (24, 32, "conv_tiled"),
+            (32, 36, "conv_tiled"),
+            (16, 19, "conv"),
+        ] {
+            let ops = schedule::lower(&square2(k, n, 0), &[])?.0;
+            abi::verify(&[KERNELS], &ops)?;
+            assert_eq!(ops[0].entry, expected);
+            if expected == "conv_square2" {
+                assert_eq!((ops[0].blocks, ops[0].threads), (7, 128));
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     #[ignore = "requires an NVIDIA CUDA device"]
     fn strided_channels_preserve_tap_order_and_skip_nonfinite_padding() -> Result<()> {
-        for (k, n, pad) in [(8, 36, 1), (24, 68, 0), (40, 96, 1)] {
+        for (side, k, n, pad) in [
+            (3, 8, 36, 1),
+            (3, 24, 68, 0),
+            (3, 40, 96, 1),
+            (2, 16, 32, 0),
+            (2, 48, 20, 1),
+        ] {
             let run = |channels| -> Result<_> {
-                let mut p = plan(k, channels, 2, pad);
+                let mut p = if side == 2 {
+                    square2(k, channels, pad)
+                } else {
+                    plan(k, channels, 2, pad)
+                };
                 let Op::Conv(c) = &mut p.steps[0].op else {
                     unreachable!()
                 };
@@ -674,10 +717,11 @@ mod convolution {
                 for row in weights.chunks_exact_mut(channels) {
                     row[..2].fill(-0.);
                 }
-                weights[4 * k * channels] = 33_554_432.;
-                weights[(4 * k + 1) * channels] = -33_554_432.;
+                let center = if side == 2 { pad * 3 } else { 4 };
+                weights[center * k * channels] = 33_554_432.;
+                weights[(center * k + 1) * channels] = -33_554_432.;
                 weights[2] = f32::NAN;
-                weights[8 * k * channels + 3] = f32::INFINITY;
+                weights[(side * side - 1) * k * channels + 3] = f32::INFINITY;
                 p.slots[2].initial.as_mut().unwrap()[..2].copy_from_slice(&[1., -0.]);
                 let shape = p.output_shapes[0].clone();
                 let mut out = [Tensor::from_array((shape, vec![f32::NAN; p.steps[0].len]))?];
@@ -695,7 +739,7 @@ mod convolution {
                 Ok(result)
             };
             let actual = run(n)?;
-            let control = run(n + 1)?; // An extra column selects conv_tiled.
+            let control = run(n + 1)?; // Extra column selects conv or conv_tiled.
             for (a, b) in actual
                 .as_slice()
                 .chunks_exact(n)

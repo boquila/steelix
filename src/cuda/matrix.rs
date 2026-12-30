@@ -163,32 +163,51 @@ pub(super) const NO_BIAS: u32 = 5;
 // Combine three products only when all inputs can be read concurrently.
 // The physical plan may have recycled a destination as a later source.
 fn projections(a: &Launch, rest: &[Launch]) -> Option<Launch> {
+    use super::fuse::{BIAS_FIRST, NO_SKIP};
     let [b, c, ..] = rest else { return None };
-    if a.entry != "matmul_pipeline"
-        || a.params[3] != NO_BIAS
-        || [b, c].iter().any(|op| {
-            op.entry != a.entry
-                || op.blocks != a.blocks
-                || op.params != a.params
-                || op.buffers[0] != a.buffers[0]
-        })
+    let &[m, k, n, kind] = a.params.as_slice() else {
+        return None;
+    };
+    if !matches!(a.entry, "matmul_pipeline" | "matmul_post")
+        || b.entry != "matmul_pipeline"
+        || b.params != [m, k, n, NO_BIAS]
+        || c.entry != a.entry
+        || c.params != a.params
+        || [b, c]
+            .iter()
+            .any(|op| op.blocks != a.blocks || op.buffers[0] != a.buffers[0])
     {
         return None;
     }
     let mut buffers = vec![a.buffers[0], a.buffers[1], b.buffers[1], c.buffers[1]];
+    let mut params = vec![m, k, n];
+    let entry = if a.entry == "matmul_post" {
+        // A wider grid can replace three split reductions. Keep the
+        // split path for long, narrow products with few columns.
+        if kind & !BIAS_FIRST != NO_SKIP || m < 128 || k < SPLIT_K_MIN || k > n {
+            return None;
+        }
+        buffers.extend([a.buffers[2], c.buffers[2]]);
+        params.push(kind);
+        "matmul_three_bias"
+    } else if kind == NO_BIAS {
+        "matmul_three"
+    } else {
+        return None;
+    };
     for op in [a, b, c] {
-        let dst = op.buffers[3];
+        let dst = *op.buffers.last()?;
         if buffers.contains(&dst) {
             return None;
         }
         buffers.push(dst);
     }
     Some(Launch {
-        entry: "matmul_three",
+        entry,
         blocks: a.blocks * 3,
         threads: 128,
         buffers,
-        params: a.params[..3].to_vec(),
+        params,
         layout: None,
     })
 }
@@ -245,6 +264,127 @@ fn panel_group(a: &Launch, rest: &[Launch]) -> Option<(Launch, usize)> {
     ))
 }
 
+// Pair equal, private products feeding a GELU gate. After scan
+// sharing the next projection either reads every row or skips exactly
+// the same 16-row panels. No intervening launch can change the flags.
+pub(super) fn private_gates(ops: &mut Vec<Launch>, outputs: &[usize], scratch: usize) -> usize {
+    use super::schedule::{MUL, TANH_GELU};
+
+    let mut words = 0;
+    let mut i = 0;
+    while i + 2 < ops.len() {
+        let (before, tail) = ops.split_at(i);
+        let [pair, act, down, after @ ..] = tail else {
+            unreachable!()
+        };
+        i += 1;
+        if pair.entry != "matmul_panels_group"
+            || act.entry != "elementwise_chain"
+            || down.entry != "matmul_panels"
+        {
+            continue;
+        }
+        let &[m, k, n, width, 0, reuse] = pair.params.as_slice() else {
+            continue;
+        };
+        let &[x, flags, left, right, _, first, second, _] = pair.buffers.as_slice() else {
+            continue;
+        };
+        let &[a, _, b, _, tmp] = act.buffers.as_slice() else {
+            continue;
+        };
+        let len = m * n;
+        let private = [first, second, tmp];
+        if n != width
+            || reuse > 1
+            || act.params != [len, TANH_GELU, len, MUL, len, 0]
+            || down.params[..2] != [m, n]
+            || down.params[3] != reuse
+            || down.buffers[0] != tmp
+            || (reuse != 0 && down.buffers[2] != flags)
+            || pair.buffers.contains(&tmp)
+            || private.contains(&down.buffers[1])
+            || private.contains(&down.buffers[3])
+            || outputs.iter().any(|id| private.contains(id))
+            || before
+                .iter()
+                .chain(after)
+                .any(|op| op.buffers.iter().any(|id| private.contains(id)))
+        {
+            continue;
+        }
+        let (gate, other) = if (a, b) == (first, second) {
+            (left, right)
+        } else if (a, b) == (second, first) {
+            (right, left)
+        } else {
+            continue;
+        };
+        let fused = Launch {
+            entry: "matmul_gate_wide",
+            blocks: m.div_ceil(16) * (n / 32),
+            threads: 128,
+            buffers: vec![x, gate, flags, other, tmp],
+            params: vec![m, k, n, reuse],
+            layout: None,
+        };
+        // A wide gate and its reduction amortize one comparison even
+        // on shorter grids. Neither original product used the workspace.
+        if reuse == 0 && (128..384).contains(&m) && m.is_multiple_of(16) && k >= 768 && n >= 1024 {
+            // Compare the residual itself when it also feeds the next
+            // skip. Its normalization can turn different rows into equal
+            // ones. Equal residuals prove both paths equal, including the
+            // add, the next normalization and all three projections.
+            let residual = if let Some(first) = before.last()
+                && let [norm, triple, ..] = after
+                && first.entry == "rms_norm_next"
+                && norm.entry == first.entry
+                && triple.entry == "matmul_panels_group"
+                && first.params[..2] == [m, k]
+                && first.buffers[5] == x
+                && down.params[2] == k
+                && norm.params[..2] == [m, k]
+                && norm.buffers[0] == down.buffers[3]
+                && norm.buffers[2] == first.buffers[4]
+                && !down.buffers.contains(&first.buffers[4])
+                && triple.params[..2] == [m, k]
+                && triple.params[4] != 0
+                && triple.params[5] == 0
+                && triple.buffers[..2] == [norm.buffers[5]; 2]
+                && !first.buffers.contains(&scratch)
+                && !tail[..5].iter().any(|op| op.buffers.contains(&scratch))
+            {
+                Some(first.buffers[4])
+            } else {
+                None
+            };
+            words = words.max(m / 4);
+            ops[i - 1] = Launch {
+                entry: "panel_changes",
+                blocks: m / 4,
+                threads: 128,
+                buffers: vec![residual.unwrap_or(x), scratch],
+                params: vec![k],
+                layout: None,
+            };
+            ops[i] = fused;
+            ops[i].buffers[2] = scratch;
+            ops[i].params[3] = 1;
+            ops[i + 1].buffers[2] = scratch;
+            ops[i + 1].params[3] = 1;
+            if residual.is_some() {
+                ops[i + 3].buffers[1] = scratch;
+                ops[i + 3].params[5] = 1;
+            }
+            i += 1;
+        } else {
+            ops[i - 1] = fused;
+            ops.remove(i);
+        }
+    }
+    words as usize
+}
+
 fn scan_panels(params: &[u32]) -> bool {
     let (m, k, n) = (params[0], params[1], params[2]);
     m >= 384 && m.is_multiple_of(16) && k >= 384 && n >= 256
@@ -288,6 +428,19 @@ fn square_tile(op: &mut Launch, processors: u32) {
 // needs almost complete waves to benefit.
 fn wide_post(op: &mut Launch, processors: u32) {
     use super::schedule::{ERF_GELU, GELU};
+    // Each 96-row block computes 50% more outputs. Require enough
+    // whole waves to cover the same outputs without extra work.
+    let (m, k, n) = (op.params[0], op.params[1], op.params[2]);
+    if k >= 1024 && n >= 1024 && n.is_multiple_of(64) {
+        let taller = op.blocks / m.div_ceil(64) * m.div_ceil(96);
+        if taller >= processors
+            && 3 * taller.div_ceil(processors) <= 2 * op.blocks.div_ceil(processors)
+        {
+            op.entry = "matmul_stripe_post";
+            op.blocks = taller;
+            return;
+        }
+    }
     let blocks = op.blocks / 2;
     let waves = blocks.next_multiple_of(processors);
     let occupied = match op.params[3] {

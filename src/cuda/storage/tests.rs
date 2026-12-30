@@ -70,19 +70,29 @@ fn reversing_equal_size_ties_closes_a_gap_between_live_results() -> Result<()> {
     // In aligned units the lifetimes are 2 at [0,2], 1 at [1,4],
     // 2 at [2,3], 1 at [3,6] and 3 at [4,5]. The forward order uses
     // six units. Reversing the lifetimes reaches the five-unit peak.
-    let p = plan(&[128, 64, 128, 64, 192], &[3]);
-    let ops = [
-        launch(&[0, 1]),
-        launch(&[0, 2]),
-        launch(&[2, 3]),
-        launch(&[1, 4]),
-        launch(&[3, 4]),
-    ];
-    let packing = Packing::new(&p, &ops, 0)?;
-    assert_eq!(packing.words, 5 * 64);
-    disjoint(&packing, &[0, 1, 2]);
-    disjoint(&packing, &[1, 2, 3]);
-    disjoint(&packing, &[1, 3, 4]);
+    // Extend the graph to the retry limit with short-lived temporaries.
+    // Only metadata is planned, even for the 80 MiB case.
+    for (count, unit) in [(5, 64), (1024, 1 << 22)] {
+        let mut sizes = vec![2 * unit, unit, 2 * unit, unit, 3 * unit];
+        sizes.resize(count, 1);
+        let p = plan(&sizes, &[3]);
+        let mut ops = vec![
+            launch(&[0, 1]),
+            launch(&[0, 2]),
+            launch(&[2, 3]),
+            launch(&[1, 4]),
+            launch(&[3, 4]),
+        ];
+        ops.extend((5..count).map(|id| launch(&[id])));
+        let packing = Packing::new(&p, &ops, 0)?;
+        assert_eq!(packing.words, 5 * unit);
+        disjoint(&packing, &[0, 1, 2]);
+        disjoint(&packing, &[1, 2, 3]);
+        disjoint(&packing, &[1, 3, 4]);
+        for id in 5..count {
+            disjoint(&packing, &[3, id]);
+        }
+    }
     Ok(())
 }
 

@@ -316,8 +316,11 @@ fn overlapping_strides_preserve_channels_and_batches() -> crate::Result<()> {
     Ok(())
 }
 
-struct Limited<B>(B, usize);
+struct Limited<B>(B, usize, u64);
 impl<B: Backend> Backend for Limited<B> {
+    fn image_workspace(&self) -> u64 {
+        self.2
+    }
     fn image_input_limit(&self) -> usize {
         self.1
     }
@@ -359,7 +362,7 @@ fn check_image_tiles<B: Backend + 'static>(
     let bytes = declare_single_channel_output(&bytes)?;
     let open = |batch: usize, declared: usize, cap: usize| {
         Session::builder()
-            .with_backend(Limited(backend(), 4 * 128 * 259 * cap))
+            .with_backend(Limited(backend(), 4 * 128 * 259 * cap, 0))
             .with_batch_size(batch)
             .with_input_shape([declared, 1, 128, 259])
             .commit_from_memory(&bytes)
@@ -417,7 +420,7 @@ fn fixed_tiles_keep_single_sample_extents_and_reductions() -> crate::Result<()> 
         let bytes = declare_single_channel_output(&bytes)?;
         let mut single = Session::from_memory(&bytes)?;
         let mut tiled = Session::builder()
-            .with_backend(Limited(Cpu::default(), 3 * 6 * size_of::<f32>()))
+            .with_backend(Limited(Cpu::default(), 3 * 6 * size_of::<f32>(), 0))
             .with_batch_size(8)
             .with_input_shape([8, 1, 2, 3])
             .commit_from_memory(&bytes)?;
@@ -432,6 +435,62 @@ fn fixed_tiles_keep_single_sample_extents_and_reductions() -> crate::Result<()> 
             .zip(out[0].as_slice().as_chunks::<6>().0)
         {
             assert_eq!(dst, single.infer(src)?[0].as_slice(), "{kind}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn fixed_tiles_bound_the_combined_table_and_image() -> crate::Result<()> {
+    // The two outputs together fit a two-channel input exactly. With one
+    // channel the same results exceed the limit and keep the original batch.
+    // Four one-channel feature maps occupy 240 bytes. At the workspace
+    // boundary, the full batch avoids an extra copy of the image result.
+    for (channels, workspace, expected) in [(2, 239, 4), (2, 240, 8), (1, 239, 8)] {
+        let bytes = model(
+            &[1, channels, 3, 5],
+            vec![
+                node("Conv", &["x", "w"], &["z"]),
+                node("Reshape", &["z", "shape"], &["table"]),
+                node("Relu", &["z"], &["image"]),
+            ],
+            vec![
+                floats("w", &[1, channels, 1, 1], &[1., -1.][..channels as usize]),
+                integers("shape", &[1, 3, 5]),
+            ],
+            &["table", "image"],
+        );
+        let mut m = Model::decode(declare_single_channel_output(&bytes)?.as_slice())?;
+        let g = m.graph.as_mut().unwrap();
+        let mut ty = g.inputs[0].ty.clone().unwrap();
+        ty.tensor.as_mut().unwrap().shape.as_mut().unwrap().dims[1].value = Some(1);
+        g.outputs[1].ty = Some(ty);
+        let words = channels as usize * 15;
+        for _ in 0..2 {
+            let bytes = m.encode_to_vec();
+            let mut plain = Session::from_memory(&bytes)?;
+            let mut tiled = Session::builder()
+                .with_backend(Limited(
+                    Cpu::default(),
+                    4 * words * size_of::<f32>(),
+                    workspace,
+                ))
+                .with_batch_size(8)
+                .commit_from_memory(&bytes)?;
+            assert_eq!(tiled.execution_batch_size(), expected);
+            let x: Vec<_> = (0..8 * words).map(|i| (i % 23) as f32 - 11.).collect();
+            let y = tiled.infer(&x)?;
+            for (i, src) in x.chunks_exact(words).enumerate() {
+                let reference = plain.infer(src)?;
+                for j in 0..2 {
+                    assert_eq!(y[j].shape()[0], 8);
+                    assert_eq!(
+                        &y[j].as_slice()[15 * i..15 * (i + 1)],
+                        reference[j].as_slice()
+                    );
+                }
+            }
+            m.graph.as_mut().unwrap().outputs.reverse();
         }
     }
     Ok(())

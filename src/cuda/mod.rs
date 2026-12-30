@@ -310,7 +310,13 @@ impl Program {
         let Device { ctx, module } = device;
         let processors =
             ctx.attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)?;
-        let (launches, workspace) = matrix::split(launches, plan.slots.len(), processors as u32);
+        let (mut launches, workspace) =
+            matrix::split(launches, plan.slots.len(), processors as u32);
+        let workspace = workspace.max(matrix::private_gates(
+            &mut launches,
+            &plan.outputs,
+            plan.slots.len(),
+        ));
         abi::verify(&[KERNELS, TENSOR], &launches)?;
         let name = format!("{} (CUDA)", ctx.name()?);
         let stream = ctx.new_stream()?;

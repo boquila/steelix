@@ -245,12 +245,14 @@ impl SessionBuilder {
         // repeat the original single-sample operations for every image.
         if let Some(tile) = tile
             && let Ok(mut graph) = load(Some(1), &mut choice)
-            && batch::independent(&mut graph.plan, tile).is_ok()
         {
-            graph.inputs = expand(&graph.inputs, tile)?;
-            graph.outputs = expand(&graph.outputs, tile)?;
-            if let Ok(session) = build(graph, batch / tile) {
-                return Ok((session, metadata));
+            let group = batch::input_group(&graph.plan, batch, tile, workspace);
+            if batch::independent(&mut graph.plan, group).is_ok() {
+                graph.inputs = expand(&graph.inputs, group)?;
+                graph.outputs = expand(&graph.outputs, group)?;
+                if let Ok(session) = build(graph, batch / group) {
+                    return Ok((session, metadata));
+                }
             }
         }
         let first = load(self.batch, &mut choice).and_then(|g| {

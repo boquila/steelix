@@ -482,6 +482,7 @@ fn activated(a: &Launch, b: &Launch) -> Option<Launch> {
             | "conv_tiled"
             | "conv_pipeline"
             | "conv_pipeline8"
+            | "conv_square2"
             | "conv_pipeline_narrow"
             | "conv_depthwise"
             | "conv_depthwise7"
@@ -728,10 +729,10 @@ fn chain(a: &Launch, rest: &[Launch], counts: &[usize]) -> Option<(Launch, usize
 
 // Only projection kernels consume these bits. Standalone elementwise
 // chains keep their existing operand layout and post-operation codes.
-const BIAS_FIRST: u32 = 32;
+pub(super) const BIAS_FIRST: u32 = 32;
 const SKIP_FIRST: u32 = 64;
 
-const NO_SKIP: u32 = 128;
+pub(super) const NO_SKIP: u32 = 128;
 
 // Leave small, short products on the compact tiles. Large FP32
 // grids can avoid another pass over the entire expanded result.

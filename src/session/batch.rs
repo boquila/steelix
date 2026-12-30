@@ -10,24 +10,43 @@ use anyhow::{bail, ensure};
 // batch still validates input overrides. No padding or second model decode.
 pub(super) fn input_tile(model: &crate::onnx::Model, batch: usize, limit: usize) -> Option<usize> {
     let graph = model.graph.as_ref()?;
-    let ([x], [y]) = (graph.inputs.as_slice(), graph.outputs.as_slice()) else {
+    let [x] = graph.inputs.as_slice() else {
         return None;
     };
     let x_type = x.ty.as_ref()?.tensor.as_ref()?;
-    let y_type = y.ty.as_ref()?.tensor.as_ref()?;
     let [one, c, h, w] = x_type.shape.as_ref()?.dims.as_slice() else {
         return None;
     };
-    let [single, rows, cols] = y_type.shape.as_ref()?.dims.as_slice() else {
-        return None;
-    };
-    if one.value != Some(1) || single.value != Some(1) || x_type.elem != 1 || y_type.elem != 1 {
+    if one.value != Some(1) || x_type.elem != 1 {
         return None;
     }
     let size = |d: &crate::onnx::Dim| usize::try_from(d.value?).ok().filter(|&v| v != 0);
     let input = size(c)?.checked_mul(size(h)?)?.checked_mul(size(w)?)?;
     let cap = limit / size_of::<f32>() / input;
-    if batch <= cap || size(rows)?.checked_mul(size(cols)?)? > input {
+    if batch <= cap {
+        return None;
+    }
+    // One table and an optional image must fit together within the input
+    // size. The imported single-sample plan still has to pass independent().
+    let mut table = false;
+    let mut remaining = input;
+    for y in &graph.outputs {
+        let ty = y.ty.as_ref()?.tensor.as_ref()?;
+        let (single, dims) = ty.shape.as_ref()?.dims.split_first()?;
+        if single.value != Some(1) || ty.elem != 1 {
+            return None;
+        }
+        match dims {
+            [_, _] if !table => table = true,
+            [_, _, _] if graph.outputs.len() == 2 => {}
+            _ => return None,
+        }
+        let words = dims
+            .iter()
+            .try_fold(1usize, |n, d| n.checked_mul(size(d)?))?;
+        remaining = remaining.checked_sub(words)?;
+    }
+    if !table {
         return None;
     }
     let first = graph.nodes.first()?;
@@ -41,6 +60,23 @@ pub(super) fn input_tile(model: &crate::onnx::Model, batch: usize, limit: usize)
         return None;
     }
     (2..=cap.min(4)).rev().find(|&n| batch.is_multiple_of(n))
+}
+
+// When the model also returns an image, smaller tiles require an extra
+// host copy of that result. Keep the full batch if the convolution outputs
+// already fit the backend's target at the proposed tile size.
+pub(super) fn input_group(p: &Plan, batch: usize, tile: usize, workspace: u64) -> usize {
+    if p.outputs.len() > 1 && workspace != 0 {
+        let words = workspace / size_of::<f32>() as u64 / tile as u64;
+        if !p
+            .steps
+            .iter()
+            .any(|s| matches!(s.op, Op::Conv(_)) && s.len as u64 > words)
+        {
+            return batch;
+        }
+    }
+    tile
 }
 
 // For fixed single-image exports with dense outputs, avoid keeping large

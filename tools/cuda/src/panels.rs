@@ -35,12 +35,14 @@ fn split(x: f32, y: f32) -> (u32, u32, u32) {
 ///
 /// # Safety
 /// Launch m / 4 blocks of 128 threads. A holds one m by k matrix, flags
-/// holds m / 4 u32 entries, both disjoint and aligned to 16 bytes. Positive
+/// holds m / 16 u32 entries, both disjoint and aligned to 16 bytes. Positive
 /// m and k must be multiples of 16 and 128, with m * k <= 2^28.
 #[kernel]
 pub unsafe fn panel_changes(a: *const u32, flags: *mut u32, k: u32) {
     static mut DIFFS: SharedArray<u32, 4> = SharedArray::UNINIT;
     let block = thread::blockIdx_x();
+    // Four disjoint bytes form one aligned flag word for the reader.
+    let flags = flags.cast::<u8>();
     let tid = thread::threadIdx_x();
     // Bound a representative's output work to eight consecutive panels.
     if block % 32 < 4 {
@@ -49,18 +51,25 @@ pub unsafe fn panel_changes(a: *const u32, flags: *mut u32, k: u32) {
         }
         return;
     }
-    let base = block * k + tid;
+    // A group changes if any of its four rows differs from the
+    // preceding group's final row. Read that reference only once.
+    let width = k / 4;
+    let first = block * k + tid;
     let ptr = a.cast::<U32x4>();
     let mut diff = 0u32;
-    #[unroll(4)]
-    for step in 0..k / 128 {
-        let cur = base + step * 128;
-        let x = unsafe { *ptr.add(cur as usize) };
-        let y = unsafe { *ptr.add((cur - k / 4) as usize) };
+    let mut col = tid;
+    while col < width {
+        let pos = first + (col - tid);
+        let prev = unsafe { *ptr.add((pos - width) as usize) };
         #[unroll]
-        for j in 0..4 {
-            diff |= x.0[j] ^ y.0[j];
+        for i in 0..4u32 {
+            let row = unsafe { *ptr.add((pos + i * width) as usize) };
+            #[unroll]
+            for c in 0..4 {
+                diff |= row.0[c] ^ prev.0[c];
+            }
         }
+        col += 128;
     }
     let changed = warp::any(diff != 0);
     let partial = unsafe { SharedArray::as_raw_mut_ptr(&raw mut DIFFS) };
@@ -74,14 +83,13 @@ pub unsafe fn panel_changes(a: *const u32, flags: *mut u32, k: u32) {
         for j in 0..4 {
             flag |= unsafe { *partial.add(j) };
         }
-        unsafe { *flags.add(block as usize) = flag };
+        unsafe { *flags.add(block as usize) = flag as u8 };
     }
 }
 
 #[inline(always)]
 unsafe fn starts(flags: *const u32, tile: u32) -> bool {
-    let v = unsafe { *flags.cast::<U32x4>().add(tile as usize) };
-    (v.0[0] | v.0[1] | v.0[2] | v.0[3]) != 0
+    unsafe { *flags.add(tile as usize) != 0 }
 }
 
 /// Four warps split the reduction of a 16 by 32 output tile. The two
@@ -113,7 +121,7 @@ pub unsafe fn matmul_panels(
     let across = n / 32;
     let tile = block / across;
     let col = block % across * 32;
-    unsafe { project::<false, 4>(a, b, flags, dst, m, k, n, reuse, tile, col, a, a, 0) };
+    unsafe { project::<false, 4, false>(a, b, flags, dst, m, k, n, reuse, tile, col, a, a, 0, b) };
 }
 
 /// Combine independent products of the same left matrix. Adjacent blocks
@@ -154,7 +162,9 @@ pub unsafe fn matmul_panels_group(
     } else {
         (b2, d2, n2, col - n0 - n1)
     };
-    unsafe { project::<false, 4>(a, b, flags, dst, m, k, n, reuse, tile, local, a, a, 0) };
+    unsafe {
+        project::<false, 4, false>(a, b, flags, dst, m, k, n, reuse, tile, local, a, a, 0, b)
+    };
 }
 
 /// Keep the final FP32 bias and activation or residual in registers.
@@ -183,8 +193,8 @@ pub unsafe fn matmul_panels_post(
     let tile = block / across;
     let col = block % across * 32;
     unsafe {
-        project::<true, 4>(
-            a, b, flags, dst, m, k, n, reuse, tile, col, bias, skip, post,
+        project::<true, 4, false>(
+            a, b, flags, dst, m, k, n, reuse, tile, col, bias, skip, post, b,
         )
     };
 }
@@ -212,7 +222,56 @@ pub unsafe fn matmul_panels_wide(
     let across = n / 64;
     let tile = block / across;
     let col = block % across * 64;
-    unsafe { project::<true, 8>(a, b, a.cast(), dst, m, k, n, 0, tile, col, bias, skip, post) };
+    unsafe {
+        project::<true, 8, false>(
+            a,
+            b,
+            a.cast(),
+            dst,
+            m,
+            k,
+            n,
+            0,
+            tile,
+            col,
+            bias,
+            skip,
+            post,
+            b,
+        )
+    };
+}
+
+/// Both matrices use the ordinary packed k/2 by n format. The first
+/// supplies the GELU input. Each output row retains all three MMA terms.
+///
+/// # Safety
+/// SM80+, 128 threads, ceil(m/16) * (n/32) blocks. Positive dimensions,
+/// k divisible by 128 and n by 32. The 16-byte aligned, row-major inputs
+/// and disjoint output hold at most 2^28 logical floats apiece.
+/// With reuse, m is divisible by 16 and flags are panel_changes for A
+/// or a certified source. Only active 16-row panels are written. The
+/// sole reader must be a packed product using exactly the same flags.
+#[kernel]
+#[cuda_device::launch_bounds(128, 4)]
+pub unsafe fn matmul_gate_wide(
+    a: *const f32,
+    b: *const u32,
+    flags: *const u32,
+    other: *const u32,
+    dst: *mut f32,
+    m: u32,
+    k: u32,
+    n: u32,
+    reuse: u32,
+) {
+    let block = thread::blockIdx_x();
+    let across = n / 32;
+    let tile = block / across;
+    let col = block % across * 32;
+    unsafe {
+        project::<false, 8, true>(a, b, flags, dst, m, k, n, reuse, tile, col, a, a, 0, other)
+    }
 }
 
 // The residual may vary even when adjacent input rows are equal.
@@ -257,7 +316,7 @@ unsafe fn finish(
 
 // Four or eight interleaved fragments share the same four-warp reduction.
 #[device]
-unsafe fn project<const POST: bool, const FRAGMENTS: usize>(
+unsafe fn project<const POST: bool, const FRAGMENTS: usize, const GATE: bool>(
     a: *const f32,
     b: *const u32,
     flags: *const u32,
@@ -271,6 +330,7 @@ unsafe fn project<const POST: bool, const FRAGMENTS: usize>(
     bias: *const f32,
     skip: *const f32,
     post: u32,
+    other: *const u32,
 ) {
     let sums = if FRAGMENTS == 4 {
         static mut NARROW: SharedArray<F32x4, 512> = SharedArray::UNINIT;
@@ -280,7 +340,7 @@ unsafe fn project<const POST: bool, const FRAGMENTS: usize>(
         unsafe { SharedArray::as_raw_mut_ptr(&raw mut WIDE) }
     };
     let down = m.div_ceil(16);
-    if FRAGMENTS == 4 && reuse != 0 && !unsafe { starts(flags, tile) } {
+    if (FRAGMENTS == 4 || GATE) && reuse != 0 && !unsafe { starts(flags, tile) } {
         return;
     }
     let warp = thread::threadIdx_x() / 32;
@@ -310,7 +370,10 @@ unsafe fn project<const POST: bool, const FRAGMENTS: usize>(
                 lhs[i][1] = (*a.add((bottom + p) as usize).cast::<F32x4>()).0;
                 rhs[i][0] = (*b.add(q as usize).cast::<U32x4>()).0;
                 rhs[i][1] = (*b.add((q + n) as usize).cast::<U32x4>()).0;
-                if FRAGMENTS == 8 {
+                if GATE {
+                    rhs[i][2] = (*other.add(q as usize).cast::<U32x4>()).0;
+                    rhs[i][3] = (*other.add((q + n) as usize).cast::<U32x4>()).0;
+                } else if FRAGMENTS == 8 {
                     rhs[i][2] = (*b.add((q + 32) as usize).cast::<U32x4>()).0;
                     rhs[i][3] = (*b.add((q + n + 32) as usize).cast::<U32x4>()).0;
                 }
@@ -356,6 +419,7 @@ unsafe fn project<const POST: bool, const FRAGMENTS: usize>(
     thread::sync_threads();
     let r = row + warp / 2 * 8;
     if r < m {
+        let mut gate = [0.0; 4];
         for stripe in 0..FRAGMENTS as u32 / 4 {
             let mut result = [0.0f32; 4];
             #[unroll]
@@ -367,7 +431,17 @@ unsafe fn project<const POST: bool, const FRAGMENTS: usize>(
                     result[c] += partial.0[c];
                 }
             }
-            let channel = col + stripe * 32 + sub * 8 + warp % 2 * 4;
+            if GATE {
+                if stripe == 0 {
+                    gate = result;
+                    continue;
+                }
+                #[unroll]
+                for c in 0..4 {
+                    result[c] = float::mul_rn_f32(gelu(gate[c], 16), result[c]);
+                }
+            }
+            let channel = col + if GATE { 0 } else { stripe * 32 } + sub * 8 + warp % 2 * 4;
             let mut out = r * n + channel;
             let mut next = tile + 1;
             loop {

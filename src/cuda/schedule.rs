@@ -21,6 +21,7 @@ impl Launch {
             self.entry,
             "matmul_panels"
                 | "matmul_panels_group"
+                | "matmul_gate_wide"
                 | "matmul_panels_post"
                 | "matmul_panels_wide"
                 | "panel_changes"
@@ -867,6 +868,17 @@ fn launch(
                     128,
                     args,
                 )
+            } else if c.groups == 1
+                && [kh, kw] == [2, 2]
+                && c.stride == [1, 1]
+                && py <= 1
+                && px <= 1
+                && ic.is_multiple_of(16)
+                && (16..=32).contains(&oc)
+                && oc.is_multiple_of(4)
+                && pixels >= 256
+            {
+                make("conv_square2", pixels.div_ceil(64), 128, args)
             } else if c.groups == 1 && ic >= 8 && oc >= 32 && pixels >= 16 {
                 make(
                     "conv_tiled",

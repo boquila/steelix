@@ -319,7 +319,8 @@ fn joined(
         {
             return None;
         }
-        if count > 3 && j > 0 && width != widths[0] as usize {
+        // The wider join has one leading width and a uniform tail.
+        if count > 3 && j > 1 && width != widths[1] as usize {
             return None;
         }
         if j < 2 {
@@ -395,7 +396,7 @@ pub(super) fn apply(plan: &Plan, ops: &mut [Launch], layouts: Vec<(usize, Layout
                     op.buffers.extend_from_slice(rest);
                     op.buffers.resize(8, *a);
                     op.buffers.extend([*weight, *bias, step.dst]);
-                    op.params.push(widths[0]);
+                    op.params.extend(widths);
                     continue;
                 }
                 op.entry = "matmul_join";

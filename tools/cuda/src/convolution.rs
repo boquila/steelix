@@ -37,7 +37,7 @@ pub unsafe fn conv_pipeline(
 ) {
     let _ = (kh, kw, groups);
     unsafe {
-        pipeline::<8, false, 16>(
+        pipeline::<8, 3, 16>(
             x, weights, bias, out, pixels, h, w, ic, oh, ow, oc, sy, sx, py, px, kind, 3,
         )
     };
@@ -71,7 +71,7 @@ pub unsafe fn conv_pipeline8(
 ) {
     let _ = (kh, kw, groups);
     unsafe {
-        pipeline::<8, false, 8>(
+        pipeline::<8, 3, 8>(
             x, weights, bias, out, pixels, h, w, ic, oh, ow, oc, sy, sx, py, px, kind, 3,
         )
     };
@@ -104,8 +104,41 @@ pub unsafe fn conv_pipeline_narrow(
 ) {
     let _ = (kh, kw, groups);
     unsafe {
-        pipeline::<4, false, 16>(
+        pipeline::<4, 3, 16>(
             x, weights, bias, out, pixels, h, w, ic, oh, ow, oc, sy, sx, py, px, kind, 3,
+        )
+    };
+}
+
+/// # Safety
+/// Same launch, bounds and alignment as conv_pipeline_narrow with
+/// 2 by 2 filters. Preserve the bias-first sum used by conv and conv_tiled.
+#[kernel]
+pub unsafe fn conv_square2(
+    x: *const f32,
+    weights: *const f32,
+    bias: *const f32,
+    out: *mut f32,
+    pixels: u32,
+    h: u32,
+    w: u32,
+    ic: u32,
+    oh: u32,
+    ow: u32,
+    oc: u32,
+    kh: u32,
+    kw: u32,
+    sy: u32,
+    sx: u32,
+    py: u32,
+    px: u32,
+    groups: u32,
+    kind: u32,
+) {
+    let _ = (kh, kw, groups);
+    unsafe {
+        pipeline::<4, 2, 16>(
+            x, weights, bias, out, pixels, h, w, ic, oh, ow, oc, sy, sx, py, px, kind, 2,
         )
     };
 }
@@ -135,7 +168,7 @@ pub unsafe fn conv_line(
     kind: u32,
 ) {
     unsafe {
-        pipeline::<8, true, 16>(
+        pipeline::<8, 1, 16>(
             x, weights, bias, out, pixels, 1, w, ic, 1, ow, oc, 1, sx, 0, px, kind, kw,
         )
     };
@@ -144,7 +177,7 @@ pub unsafe fn conv_line(
 // Each lane accumulates four channels at ROWS pixels. Both tile widths
 // load the same 64 input pixels and preserve the reduction order per tap.
 #[device]
-unsafe fn pipeline<const ROWS: usize, const LINE: bool, const DEPTH: u32>(
+unsafe fn pipeline<const ROWS: usize, const SIDE: u32, const DEPTH: u32>(
     x: *const f32,
     weights: *const f32,
     bias: *const f32,
@@ -187,7 +220,9 @@ unsafe fn pipeline<const ROWS: usize, const LINE: bool, const DEPTH: u32>(
     };
     let channel = col.min(oc - 4);
     let mut total = [unsafe { (*bias.add(channel as usize).cast::<F32x4>()).0 }; ROWS];
-    let continuous = LINE || DEPTH == 8;
+    // SIDE one denotes a horizontal filter of runtime width kw.
+    // The aligned 3x3 path alone rounds each tap before adding it.
+    let continuous = SIDE != 3 || DEPTH == 8;
     let mut acc = if continuous {
         total
     } else {
@@ -230,7 +265,7 @@ unsafe fn pipeline<const ROWS: usize, const LINE: bool, const DEPTH: u32>(
     }
     let mut k = 0u32;
     let mut tap = 0u32;
-    let steps = (if LINE { kw } else { 9 }) * (ic / DEPTH);
+    let steps = (if SIDE == 1 { kw } else { SIDE * SIDE }) * (ic / DEPTH);
     for step in 0..steps {
         let stage = step % 2;
         let l = unsafe { left.add((stage * 288) as usize) };
@@ -274,7 +309,11 @@ unsafe fn pipeline<const ROWS: usize, const LINE: bool, const DEPTH: u32>(
             if end {
                 tap += 1;
                 k = 0;
-                let (dy, dx) = if LINE { (0, tap) } else { (tap / 3, tap % 3) };
+                let (dy, dx) = if SIDE == 1 {
+                    (0, tap)
+                } else {
+                    (tap / SIDE, tap % SIDE)
+                };
                 let shift = (dy * w + dx) * ic;
                 #[unroll(2)]
                 for i in 0..loads {
@@ -341,7 +380,7 @@ unsafe fn pipeline<const ROWS: usize, const LINE: bool, const DEPTH: u32>(
             let mut v = total[i];
             #[unroll]
             for j in 0..4 {
-                v[j] = if LINE && kind >= 15 {
+                v[j] = if SIDE == 1 && kind >= 15 {
                     crate::map::gelu(v[j], kind)
                 } else {
                     activate(v[j], kind)

@@ -20,6 +20,9 @@ const CASES: &[(&[usize], usize)] = &[
     (&[48; 6], 8204),
     (&[16; 7], 8208),
     (&[32; 8], 8212),
+    (&[32, 16, 16, 16], 8196),
+    (&[16, 48, 48, 48, 48], 8200),
+    (&[160, 16, 16, 16, 16, 16, 16, 16], 8212),
 ];
 
 fn values(len: usize, seed: usize) -> Vec<f32> {
@@ -135,9 +138,9 @@ fn joined_convolution_requires_a_private_complete_partition() {
     reject(aliased);
     reject(graph(&[8, 24], 64));
     reject(graph(&[16, 16, 32, 16], 8196));
-    reject(graph(&[32, 16, 16, 16], 8196));
+    reject(graph(&[32, 16, 16, 32], 8196));
     reject(graph(&[16; 9], 8196));
-    let mut exposed = graph(&[32; 5], 8196);
+    let mut exposed = graph(&[64, 32, 32, 32, 32], 8196);
     exposed.outputs.push(1);
     exposed.output_shapes.push(exposed.input_shape.clone());
     reject(exposed);
@@ -201,7 +204,10 @@ fn joined_tiles_keep_live_inputs_and_match_the_kernel_signatures() -> Result<()>
                 expected.resize(8, 5);
                 expected.extend([2, 3, 4]);
                 assert_eq!(op.buffers, expected);
-                assert_eq!(op.params, [ROWS as u32, k as u32, n as u32, 1, widths[0]]);
+                assert_eq!(
+                    op.params,
+                    [ROWS as u32, k as u32, n as u32, 1, widths[0], widths[1]]
+                );
                 continue;
             }
             let (entry, rows, cols) = if processors == 32 && k <= 256 {
@@ -231,7 +237,7 @@ fn joined_tiles_keep_live_inputs_and_match_the_kernel_signatures() -> Result<()>
 #[ignore = "requires an NVIDIA CUDA device"]
 fn joined_convolutions_replay_against_cpu_and_unfused_cuda() -> Result<()> {
     for &(parts, n) in CASES {
-        if parts.len() > 3 && parts.len() != 5 {
+        if parts.len() > 3 && parts.len() != 5 && parts[0] == parts[1] {
             continue;
         }
         let p = graph(parts, n);

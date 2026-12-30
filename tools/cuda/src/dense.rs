@@ -72,28 +72,29 @@ impl Rows {
             // A whole 16-channel tile reads one source. Compare against
             // boundaries instead of dividing or dynamically indexing an
             // array of pointers in local memory.
-            let w = self.first;
+            let a = self.first;
+            let w = self.second;
             let p = self.inputs;
-            let (src, offset) = if col < 4 * w {
-                if col < 2 * w {
-                    if col < w { (p[0], 0) } else { (p[1], w) }
-                } else if col < 3 * w {
-                    (p[2], 2 * w)
+            let (src, stride, offset) = if col < a + 3 * w {
+                if col < a + w {
+                    if col < a { (p[0], a, 0) } else { (p[1], w, a) }
+                } else if col < a + 2 * w {
+                    (p[2], w, a + w)
                 } else {
-                    (p[3], 3 * w)
+                    (p[3], w, a + 2 * w)
                 }
-            } else if col < 6 * w {
-                if col < 5 * w {
-                    (p[4], 4 * w)
+            } else if col < a + 5 * w {
+                if col < a + 4 * w {
+                    (p[4], w, a + 3 * w)
                 } else {
-                    (p[5], 5 * w)
+                    (p[5], w, a + 4 * w)
                 }
-            } else if col < 7 * w {
-                (p[6], 6 * w)
+            } else if col < a + 6 * w {
+                (p[6], w, a + 5 * w)
             } else {
-                (p[7], 7 * w)
+                (p[7], w, a + 6 * w)
             };
-            let index = row * w + col - offset;
+            let index = row * stride + col - offset;
             return unsafe { *src.add(index as usize).cast::<F32x4>() };
         }
         let row = if MODE == RESIZED && col < self.first {
@@ -274,12 +275,13 @@ pub unsafe fn matmul_join(
     };
 }
 
-/// Read 4 to 8 adjacent, equally wide groups without copying their rows.
+/// Read one leading group and 3 to 7 equally wide groups without copying rows.
 ///
 /// # Safety
 /// Same launch, weights, bias and output as matmul_pipeline with batch one.
-/// Width is a positive multiple of 16. The first k/width pointers each hold
-/// m aligned rows of width floats. The remaining pointers repeat a.
+/// Both widths are positive multiples of 16. Input a has m aligned rows
+/// of first floats. The next 3 to 7 inputs have m rows of width floats
+/// each, totaling k channels including a. The unused pointers repeat a.
 #[kernel]
 pub unsafe fn matmul_uniform(
     a: *const f32,
@@ -297,12 +299,13 @@ pub unsafe fn matmul_uniform(
     k: u32,
     n: u32,
     kind: u32,
+    first: u32,
     width: u32,
 ) {
     let rows = Rows {
         inputs: [a, b, c, d, e, f, g, h],
-        first: width,
-        second: 0,
+        first,
+        second: width,
     };
     let work = thread::blockIdx_x();
     unsafe {
@@ -663,6 +666,93 @@ pub unsafe fn matmul_three(
     };
 }
 
+/// Three products with a row bias on the first and last. The common
+/// attention layout adds biases to the queries and values only.
+///
+/// # Safety
+/// Same dimensions and launch as matmul_three. Additionally each bias
+/// must have n aligned floats and be disjoint from all three outputs.
+/// Bit 5 of order puts both bias terms on the left.
+#[kernel]
+pub unsafe fn matmul_three_bias(
+    a: *const f32,
+    b0: *const f32,
+    b1: *const f32,
+    b2: *const f32,
+    bias0: *const f32,
+    bias2: *const f32,
+    d0: *mut f32,
+    d1: *mut f32,
+    d2: *mut f32,
+    m: u32,
+    k: u32,
+    n: u32,
+    order: u32,
+) {
+    // All three products omit the skip. The middle one omits bias as well.
+    // Its bias pointer still addresses n values for the shared epilogue.
+    let post = 128 | (order & 32);
+    let work = thread::blockIdx_x();
+    let (b, bias, mode, dst) = match work % 3 {
+        0 => (b0, bias0, post, d0),
+        1 => (b1, bias0, 128 | 5, d1),
+        _ => (b2, bias2, post, d2),
+    };
+    unsafe {
+        product::<16, false, POST, 8, 64>(
+            Rows::plain(a),
+            b,
+            bias,
+            [dst; 2],
+            m,
+            k,
+            n,
+            mode,
+            0,
+            work / 3,
+            a,
+            a,
+            1,
+        )
+    };
+}
+
+/// # Safety
+/// Same arguments and alignment as matmul_post. Launch 128 threads
+/// in batch * ceil(m/96) * ceil(n/64) blocks. K is divisible by 16.
+#[kernel]
+#[cuda_device::launch_bounds(128, 3)]
+pub unsafe fn matmul_stripe_post(
+    x: *const f32,
+    weights: *const f32,
+    bias: *const f32,
+    scale: *const f32,
+    skip: *const f32,
+    dst: *mut f32,
+    m: u32,
+    k: u32,
+    n: u32,
+    post: u32,
+) {
+    unsafe {
+        product::<16, false, POST, 12, 64>(
+            Rows::plain(x),
+            weights,
+            bias,
+            [dst; 2],
+            m,
+            k,
+            n,
+            post,
+            0,
+            thread::blockIdx_x(),
+            scale,
+            skip,
+            1,
+        )
+    };
+}
+
 // The split specialization needs only one set of accumulators per block.
 // GATED scales the input per sample. POST scales the output per column.
 #[device]
@@ -690,8 +780,12 @@ unsafe fn product<
     // Two stages. Pad A by the number of rows a warp loads so each
     // four-float vector within a row writes to a separate set of banks.
     let vectors = TILE / 4;
-    let stride = 64 + 32 / vectors;
-    let left = if TILE == 8 {
+    let height = if ROWS == 12 { 96 } else { 64 };
+    let stride = height + 32 / vectors;
+    let left = if ROWS == 12 {
+        static mut TALL: SharedArray<F32x4, 832> = SharedArray::UNINIT;
+        unsafe { SharedArray::as_raw_mut_ptr(&raw mut TALL) }
+    } else if TILE == 8 {
         static mut A8: SharedArray<F32x4, 320> = SharedArray::UNINIT;
         unsafe { SharedArray::as_raw_mut_ptr(&raw mut A8) }
     } else {
@@ -718,10 +812,10 @@ unsafe fn product<
     let width = WIDTH;
     let lanes = width / 4;
     let across = n.div_ceil(width);
-    let down = m.div_ceil(64);
+    let down = m.div_ceil(height);
     let tile = block / across;
     let batch = tile / down;
-    let row = tile % down * 64;
+    let row = tile % down * height;
     let column = block % across * width;
     let x = thread % lanes;
     let y = thread / lanes;
@@ -733,6 +827,7 @@ unsafe fn product<
     let base = start_k + thread % vectors * 4;
     let a0 = batch * m + row_a.min(m - 1);
     let a1 = batch * m + (row_a + 32).min(m - 1);
+    let a2 = batch * m + (row_a + 64).min(m - 1);
     let b0 = (batch * k + start_k + y) * n + col.min(n - 4);
     let b1 = b0 + 8 * n;
     let (u0, u1) = if MODE == RESIZED {
@@ -748,9 +843,14 @@ unsafe fn product<
     if two_left {
         bottom = unsafe { a.sample::<MODE>(k, a1, u1, base) };
     }
-    if TILE == 16 && ROWS == 8 {
+    if TILE == 16 && ROWS >= 8 {
         high = unsafe { *b.add(b1 as usize).cast::<F32x4>() };
     }
+    let mut extra = if ROWS == 12 {
+        unsafe { a.sample::<MODE>(k, a2, 0, base) }
+    } else {
+        top
+    };
     // A tile can straddle multiple images. Use each clamped input row to
     // locate its own gate vector, including at the last partial tile.
     let mut g0 = 0;
@@ -790,11 +890,14 @@ unsafe fn product<
                 if two_left {
                     *l.cast::<f32>().add((pos + 32) as usize) = bottom.0[i];
                 }
+                if ROWS == 12 {
+                    *l.cast::<f32>().add((pos + 64) as usize) = extra.0[i];
+                }
             }
         }
         unsafe {
             *r.add(thread as usize) = low;
-            if TILE == 16 && ROWS == 8 {
+            if TILE == 16 && ROWS >= 8 {
                 *r.add((thread + 2 * width) as usize) = high;
             }
         }
@@ -810,6 +913,9 @@ unsafe fn product<
                 } else {
                     top = a.sample::<MODE>(k, a0, u0, base + start);
                 }
+                if ROWS == 12 {
+                    extra = a.sample::<MODE>(k, a2, 0, base + start);
+                }
                 low = *b.add((b0 + next) as usize).cast::<F32x4>();
                 if MODE == GATED {
                     top_gate = *scale.add((g0 + start) as usize).cast::<F32x4>();
@@ -822,7 +928,7 @@ unsafe fn product<
                         a.sample::<MODE>(k, a1, u1, base + start)
                     };
                 }
-                if TILE == 16 && ROWS == 8 {
+                if TILE == 16 && ROWS >= 8 {
                     high = if MODE == POINTWISE && start + y + 8 >= k {
                         F32x4([0.; 4])
                     } else {
@@ -831,24 +937,49 @@ unsafe fn product<
                 }
             }
         }
-        #[unroll]
-        for p in 0..TILE {
-            let weights = unsafe { *r.add((p * lanes + x) as usize) };
-            let pos = (p % 4 * vectors + p / 4) * (stride / 4) + y;
+        if ROWS == 12 {
             #[unroll]
-            for h in 0..ROWS / 4 {
-                let values = unsafe { *l.add((pos + h as u32 * 8) as usize) };
+            for p in 0..16u32 {
+                let lane_row = thread / 8;
+                let at = (p % 4 * 4 + p / 4) * stride;
+                let x = thread % 8;
+                let lo = unsafe { *r.add((p * 16 + x) as usize) };
+                let hi = unsafe { *r.add((p * 16 + x + 8) as usize) };
+                let a = unsafe { *l.add((at / 4 + lane_row) as usize) };
+                let b = unsafe {
+                    *l.cast::<cuda_device::vector::F32x2>()
+                        .add((at / 2 + 32 + lane_row) as usize)
+                };
+                let values = [a.0[0], a.0[1], a.0[2], a.0[3], b.0[0], b.0[1]];
                 #[unroll]
-                for i in 0..4 {
+                for i in 0..6 {
                     #[unroll]
                     for j in 0..4 {
-                        let s = &mut acc[h * 4 + i][j];
-                        *s = fma_rn_f32(values.0[i], weights.0[j], *s);
+                        acc[i][j] = fma_rn_f32(values[i], lo.0[j], acc[i][j]);
+                        acc[i + 6][j] = fma_rn_f32(values[i], hi.0[j], acc[i + 6][j]);
+                    }
+                }
+            }
+        } else {
+            #[unroll]
+            for p in 0..TILE {
+                let weights = unsafe { *r.add((p * lanes + x) as usize) };
+                let pos = (p % 4 * vectors + p / 4) * (stride / 4) + y;
+                #[unroll]
+                for h in 0..ROWS / 4 {
+                    let values = unsafe { *l.add((pos + h as u32 * 8) as usize) };
+                    #[unroll]
+                    for i in 0..4 {
+                        #[unroll]
+                        for j in 0..4 {
+                            let s = &mut acc[h * 4 + i][j];
+                            *s = fma_rn_f32(values.0[i], weights.0[j], *s);
+                        }
                     }
                 }
             }
         }
-        if !SPLIT && MODE != POINTWISE && ROWS == 8 && (start % GROUP == 0 || start == k) {
+        if !SPLIT && MODE != POINTWISE && ROWS >= 8 && (start % GROUP == 0 || start == k) {
             #[unroll]
             for i in 0..ROWS {
                 #[unroll]
@@ -862,6 +993,17 @@ unsafe fn product<
 
     // All eight rows in a lane share the same four output columns.
     // Avoid loading their bias and scale again after every store.
+    let col = if ROWS == 12 {
+        column + thread % 8 * 4
+    } else {
+        col
+    };
+    let other = col + 32;
+    let extra_post = if ROWS == 12 && other < n {
+        unsafe { coefficients::<POST>(bias, scale, other, kind) }
+    } else {
+        (F32x4([0.; 4]), F32x4([0.; 4]))
+    };
     let post = if MODE == POST && col < n {
         unsafe { coefficients::<POST>(bias, scale, col, kind) }
     } else {
@@ -869,7 +1011,23 @@ unsafe fn product<
     };
     #[unroll]
     for i in 0..ROWS {
-        let row = row + y * 4 + i as u32 % 4 + i as u32 / 4 * 32;
+        let (row, second) = if ROWS == 12 {
+            let lane_row = thread / 8;
+            let offset = i as u32 % 6;
+            let offset = if offset < 4 {
+                lane_row * 4 + offset
+            } else {
+                64 + lane_row * 2 + (offset - 4)
+            };
+            (row + offset, i >= 6)
+        } else {
+            (row + y * 4 + i as u32 % 4 + i as u32 / 4 * 32, false)
+        };
+        let (col, post) = if second {
+            (other, extra_post)
+        } else {
+            (col, post)
+        };
         if row < m && col < n {
             let out = chunk * len + (batch * m + row) * n + col;
             if SPLIT {

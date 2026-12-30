@@ -18,6 +18,7 @@ fn output_count(entry: &str) -> usize {
     match entry {
         "matmul_pair" | "rotary_pair" | "rms_norm_next" => 2,
         "matmul_three"
+        | "matmul_three_bias"
         | "matmul_compact_three"
         | "matmul_panels_group"
         | "split_heads64"
