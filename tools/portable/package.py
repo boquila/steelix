@@ -65,14 +65,8 @@ def build():
     work.mkdir(parents=True, exist_ok=True)
     # Freeze in place so the CUDA libraries never need a second staging tree.
     stage(native)
-    subprocess.run([sys.executable, "-m", "PyInstaller", "--clean", "--noconfirm", "--onefile",
-                    "--name", "steelix-bench", "--noupx", "--specpath", work, "--workpath", work,
-                    "--distpath", dist, "--paths", ROOT / "tools",
-                    "--add-data", f"{native}:payload", "--add-data", f"{ROOT / 'tools/study.json'}:.",
-                    "--add-data", f"{ROOT / 'tools/passages.json'}:.",
-                    "--exclude-module", "onnx", "--exclude-module", "onnxruntime",
-                    "--exclude-module", "matplotlib", "--exclude-module", "torch",
-                    "--exclude-module", "cv2", "--exclude-module", "PIL", ROOT / "tools/portable/cli.py"],
+    subprocess.run([sys.executable, "-m", "PyInstaller", "--clean", "--noconfirm",
+                    "--workpath", work, "--distpath", dist, ROOT / "tools/portable/steelix-bench.spec"],
                    cwd=ROOT, check=True)
     archive()
 

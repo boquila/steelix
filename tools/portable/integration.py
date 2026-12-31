@@ -45,12 +45,14 @@ class PackagedBinary(unittest.TestCase):
 
 class Distribution(PackagedBinary):
     def test_scopes(self):
-        plan = self.invoke("--plan", "--study", "all", "--batches", "all")
+        plan = self.invoke("--plan")
         self.assertEqual(len(plan["cases"]), 535)
         self.assertEqual(sum("app" in c for c in plan["cases"]), 276)
         self.assertEqual(sum("photo_feed" in c for c in plan["cases"]), 2)
         self.assertTrue(all(len(key) == 64 for key in plan["files"]))
-        self.assertEqual(len(self.invoke("--plan")["cases"]), 535)
+        self.assertEqual(len(plan["files"]), 529)
+
+    def test_explicit_scopes(self):
         self.assertEqual(len(self.invoke("--plan", "--group", "hub", "--batches", "2")["cases"]), 36)
         subset = self.invoke("--plan", "--study", "ultralytics", "--models", "yolo11n", "--batches", "4", "8")
         self.assertCountEqual([(c["model"], c["batch"]) for c in subset["cases"]],
