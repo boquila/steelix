@@ -29,6 +29,9 @@ fn main() -> Result<()> {
     let mut views = Vec::with_capacity(input.len());
     // Some inputs describe one sample with a variable number of rows.
     let unbatched = case.dir.join("unbatched").try_exists()?;
+    let isa = (case.backend == Backend::Cpu)
+        .then(steelix::cpu::benchmark::selected)
+        .transpose()?;
     let start = Instant::now();
     let builder = Session::builder();
     let builder = match case.backend {
@@ -64,7 +67,11 @@ fn main() -> Result<()> {
         || serde_json::Value::Null,
     )?;
     eprintln!("execution_batch={}", session.execution_batch_size());
-    measurement.print(session.device_name());
+    match isa {
+        Some(isa) => measurement.cpu_isa(isa),
+        None => measurement,
+    }
+    .print(session.device_name());
     if std::env::var_os("SAVE_OUTPUTS").is_some() {
         let out = session.run(feeds(&input, &mut views)?)?;
         let mut metadata = Vec::new();

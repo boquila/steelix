@@ -8,6 +8,9 @@ use crate::{
     Result,
     backend::{Backend, Executable, ImportedPlan, Op, Plan},
 };
+#[cfg(feature = "bench-isa")]
+#[doc(hidden)]
+pub mod benchmark;
 mod quant;
 
 #[cfg(not(target_family = "wasm"))]

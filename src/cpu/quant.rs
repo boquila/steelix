@@ -49,7 +49,7 @@ pub(super) fn run<'a>(op: &Op, x: &[f32], src: &dyn Fn(usize) -> &'a [f32], dst:
                 && k.is_multiple_of(block)
                 && n.is_multiple_of(4)
                 && !zero_points
-                && is_x86_feature_detected!("avx512f")
+                && super::use_wide()
             {
                 dst.par_chunks_exact_mut(4)
                     .with_min_len((4096 / k).max(1))

@@ -1,0 +1,31 @@
+name: steelix-bench
+
+on:
+  push:
+    branches: [steelix-bench]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Verify the catalog, routing and restart behavior without inference
+    if: github.ref == 'refs/heads/steelix-bench'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Fetch source
+        run: |
+          git init -q
+          git fetch -q --depth=1 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" "$GITHUB_SHA"
+          git checkout -q --detach FETCH_HEAD
+
+      - name: Test with simulated workers
+        run: |
+          python3 -m venv .steelix-local/test
+          source .steelix-local/test/bin/activate
+          python -m pip install numpy==2.4.6 certifi psutil==7.2.2
+          python tools/portable/asset_tests.py
+          python tools/portable/policy_tests.py
+          python tools/portable/reuse_tests.py

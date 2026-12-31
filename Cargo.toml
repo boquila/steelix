@@ -32,6 +32,7 @@ additional-targets = ["wasm32-unknown-unknown"]
 
 [features]
 default = ["wgpu"]
+bench-isa = []
 cuda = ["dep:cudarc", "windows-sys/Win32_System_LibraryLoader"]
 wgpu = ["dep:wgpu", "dep:ash", "dep:pollster", "dep:futures-channel"]
 

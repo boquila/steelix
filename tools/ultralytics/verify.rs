@@ -68,9 +68,16 @@ fn main() -> Result<()> {
         return Err("wrong output batch size".into());
     }
     save(Path::new(dest), &results)?;
-    println!(
-        "{}",
-        json!({"provider":model.execution_provider(),"batch":images.len(),"shape":model.imgsz()})
-    );
+    let report =
+        json!({"provider":model.execution_provider(),"batch":images.len(),"shape":model.imgsz()});
+    #[cfg(feature = "adapter")]
+    let report = {
+        let mut report = report;
+        if provider == "steelix-cpu" {
+            report["cpu_isa"] = json!(steelix::cpu::benchmark::selected()?);
+        }
+        report
+    };
+    println!("{report}");
     Ok(())
 }

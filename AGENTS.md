@@ -17,13 +17,11 @@ Use **Steelix** as the short name and **Steelix runtime** as the full name.
 - Keep every Cargo `target/` directory disposable. `cargo clean` must always be safe. Never store data, scripts, model files, benchmark inputs, reference answers, results or worktrees there. Reserve it for rebuildable Cargo output.
 - Keep disk use small. Check free space and existing files before large builds or downloads. Reuse verified inputs and share a build cache across agents when possible. Avoid copying model weights or keeping a full build per experiment.
 - Keep study data in `.steelix-local/data/` and temporary work in a separate task-specific folder. Clean up your own scratch files, build caches and temporary worktrees when finished. Preserve unique results and other people's work.
-- **Every change to `main` must enter through a squash-merged pull request.** Never push directly to `main`, create a merge commit, or use rebase-and-merge. This also applies to docs, CI, and small fixes.
-- Start work on a dedicated branch from the latest `main`. Keep unrelated work on separate branches.
-- When the change is complete and tested, open a pull request targeting `main`.
-- Use all available subagent slots for independent implementation, code review, chart checks and benchmark verification when the work can run in parallel. Run hardware benchmarks serially so they do not compete for resources.
-- Prefer independent reviews by multiple subagents before merging. Have each reviewer examine the PR separately, then address any confirmed issues.
-- Wait for all required CI checks on the latest PR commit to pass before merging. Report relevant local checks in the PR.
-- Once the PR is ready, squash and merge it into `main`.
+- **`steelix-bench` is a standalone distribution branch.** Commit and push its changes here. Never open a PR into `main` or merge this branch into `main`.
+- Build and test the single-file benchmark through the branch's GitHub Actions workflow. Keep its artifacts separate from normal Steelix releases.
+- Use all available subagent slots for independent implementation and verification when the work can run in parallel. Run hardware benchmarks serially so they do not compete for resources.
+- Check the workflow on the latest commit before distributing a binary.
+- Never repeat a completed measurement for an unchanged worker. Keep the original result, date, revision and hashes. Verify the graph, inputs, host, driver and measurement settings before reuse. Preserve and report mismatches.
 
 ## Performance comparisons
 

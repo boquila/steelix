@@ -1,0 +1,41 @@
+name: Build steelix-bench
+
+on: workflow_dispatch
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    name: ${{ matrix.platform }}
+    if: github.ref == 'refs/heads/steelix-bench'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-24.04, platform: linux-x64 }
+          - { os: windows-2025, platform: windows-x64 }
+          - { os: macos-15, platform: macos-arm64 }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    steps:
+      - name: Fetch source
+        shell: bash
+        run: |
+          git init -q
+          git fetch -q --depth=1 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" "$GITHUB_SHA"
+          git checkout -q --detach FETCH_HEAD
+
+      - name: Build and verify executable
+        shell: pwsh
+        env:
+          STEELIX_BENCH_PUBLIC_URL: ${{ vars.STEELIX_BENCH_PUBLIC_URL }}
+        run: ./tools/portable/build.ps1
+
+      - name: Upload executable ZIP
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          path: .steelix-local/portable-dist/steelix-bench-${{ matrix.platform }}.zip
+          include-hidden-files: true
+          archive: false
+          if-no-files-found: error

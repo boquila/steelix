@@ -15,7 +15,14 @@ pub(super) use std::arch::x86_64::{
 
 #[inline]
 pub(super) fn enabled() -> bool {
-    is_x86_feature_detected!("avx512f")
+    #[cfg(feature = "bench-isa")]
+    {
+        super::benchmark::wide()
+    }
+    #[cfg(not(feature = "bench-isa"))]
+    {
+        is_x86_feature_detected!("avx512f")
+    }
 }
 
 #[inline]

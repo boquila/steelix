@@ -49,6 +49,7 @@ def build(root):
         spec = (HERE / "Cargo.toml.in").read_text().replace("@APP@", app.name)
         spec = spec.replace("@TOOLS@", os.path.relpath(HERE.parent, package).replace("\\", "/"))
         spec = spec.replace("@ADAPTER@", ', features = ["steelix"]' if app == adapter else "")
+        spec = spec.replace("@CHECK@", '"adapter"' if app == adapter else "")
         cargo = package / "Cargo.toml"
         cargo.write_text(spec, encoding="utf-8")
         if not (package / "Cargo.lock").exists():
