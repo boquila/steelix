@@ -912,7 +912,7 @@ def render(records, directory, profiles_file=None):
 | Reference | ONNX Runtime CPU {host["reference"]} for the paired batches.{cuda_reference} The species sample also appeared in training. |
 | — | No measurement. |
 
-Redraw the saved plots with `python tools/plot_bench.py`. For new measurements, use [steelix-bench](../tools/ultralytics/README.md#boquilahub) with `--study hub` or `--study clouds`. [Models and inputs](../tools/study.json)
+Redraw the saved plots with `uv run tools/plot_bench.py`. For new measurements, use [steelix-bench](../tools/ultralytics/README.md#boquilahub) with `--study hub` or `--study clouds`. [Models and inputs](../tools/study.json)
 
 </details>
 """

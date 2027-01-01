@@ -90,7 +90,7 @@ Default ONNX Runtime CUDA vs ONNX Runtime CPU. Each batch counts separately, so 
 
 ## Reproduce
 
-**Redraw the [saved plots](../tools/ultralytics/README.md#redraw-without-inference)** with `python tools/plot_bench.py`. Add `--check` to verify them without changing files. Run `python tools/performance_gate.py` to review exceptions.
+**Redraw the [saved plots](../tools/ultralytics/README.md#redraw-without-inference)** with `uv run tools/plot_bench.py`. Add `--check` to verify them without changing files. Run `python tools/performance_gate.py` to review exceptions.
 
 For new measurements, use the native [steelix-bench executable](../tools/ultralytics/README.md#reproduce-both-studies) with `--study five --batches 1 4 8`. Select only the missing backend. Preview the required files with `--plan` and supply a verified cache or model mirror.
 

@@ -316,4 +316,4 @@ Remove `--plan` for a missing measurement. The executable downloads the verified
 | Local ONNX file and photo | Use `--onnx yolo11n-seg.onnx --shape 1 3 640 640 --input photo.bin` in place of `--study hub --models yolo11n-seg`. Supply raw little-endian 32-bit floats in the plane order above. |
 | Runtime tests | `cargo test --release` |
 | WGPU tests | `cargo test --release -- --include-ignored` |
-| [Redraw published plots](../tools/ultralytics/README.md#redraw-without-inference) | Run `python tools/plot_bench.py` at the repository root. Add `--check` to verify saved plots without changing them. |
+| [Redraw published plots](../tools/ultralytics/README.md#redraw-without-inference) | Run `uv run tools/plot_bench.py` at the repository root. Add `--check` to verify saved plots without changing them. |

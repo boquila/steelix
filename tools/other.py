@@ -460,5 +460,5 @@ Counters overlap. For ONNX Runtime, Rust counts only the wrapper.
 
 [Verified models and inputs](../tools/study.json) · [CPU, WGPU and WebGPU trials](other.csv) · [Raw data](other.json.gz) · [{"Benchmark" if sources else "Steelix"} {first["revision"][:8]}](https://github.com/boquila/steelix/commit/{first["revision"]})
 
-Redraw the saved plots with `python tools/plot_bench.py`. For new measurements, use [steelix-bench](../tools/ultralytics/README.md#reproduce-both-studies) with `--study other`.
+Redraw the saved plots with `uv run tools/plot_bench.py`. For new measurements, use [steelix-bench](../tools/ultralytics/README.md#reproduce-both-studies) with `--study other`.
 """

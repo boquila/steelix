@@ -1,3 +1,7 @@
+# /// script
+# requires-python = ">=3.12"
+# dependencies = ["matplotlib==3.10.8", "numpy==2.4.4", "pillow==12.2.0"]
+# ///
 """Plot all published studies from the recorded measurements, or verify the saved plots."""
 import argparse
 import gzip
@@ -110,14 +114,15 @@ def main():
     count = len(cuda_plots.registry())
     if args.check:
         if snapshot(DOCS) != json.loads((DOCS / INDEX).read_bytes()):
-            raise ValueError("Saved reports do not match the recorded run. Run python tools/plot_bench.py")
+            raise ValueError("Saved reports do not match the recorded run. Run uv run tools/plot_bench.py")
     else:
         scratch = ROOT / ".steelix-local"
         scratch.mkdir(exist_ok=True)
         with tempfile.TemporaryDirectory(prefix="plot-bench-", dir=scratch) as temporary:
             out = Path(temporary)
             draw(out)
-            (out / CSV).write_bytes(gzip.compress(cuda_plots.csv_bytes(), mtime=0))
+            with (out / CSV).open("wb") as file, gzip.GzipFile("", "wb", fileobj=file, mtime=0) as stream:
+                stream.write(cuda_plots.csv_bytes())
             index = snapshot(out)
             (out / INDEX).write_text(json.dumps(index, indent=2) + "\n", encoding="utf-8", newline="\n")
             for name in [*index["reports"], CSV, INDEX]:

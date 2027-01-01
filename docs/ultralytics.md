@@ -101,6 +101,6 @@ Rust and Windows AddressSanitizer heap counts overlap. Drivers may bypass the he
 - Separate 10-call memory, Rust and heap passes. Peak RAM includes startup. DXGI samples process VRAM every ~5 ms and at exit. Brief peaks can be missed.
 - Count CPU and Vulkan outcomes on one runtime’s CSV rows. Filter the CUDA CSV to the Ultralytics study for this report.
 
-Redraw the saved plots with `python tools/plot_bench.py`. For new measurements, use [steelix-bench](../tools/ultralytics/README.md#reproduce-both-studies) with `--study ultralytics`.
+Redraw the saved plots with `uv run tools/plot_bench.py`. For new measurements, use [steelix-bench](../tools/ultralytics/README.md#reproduce-both-studies) with `--study ultralytics`.
 
 </details>
