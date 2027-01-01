@@ -690,6 +690,44 @@ fn open_gpu(bytes: &[u8]) -> Result<Session> {
 #[cfg(all(feature = "wgpu", not(target_family = "wasm")))]
 #[test]
 #[ignore = "requires Vulkan with 64-bit shaders and immediate data"]
+fn empty_transpose_perm_requires_scalar_on_wgpu() -> Result<()> {
+    let graph = |explicit_empty| {
+        let mut scalar = node("Transpose", &["one"], &["scalar"]);
+        scalar.attrs.push(list("perm", &[]));
+        let mut identity = node("Transpose", &["nz"], &["same"]);
+        identity.attrs.push(list("perm", &[0, 1]));
+        let mut reverse = node("Transpose", &["nz"], &["reversed"]);
+        if explicit_empty {
+            reverse.attrs.push(list("perm", &[]));
+        }
+        model(Graph {
+            inputs: vec![value("x", 1, &[3])],
+            initializers: vec![int("one", 1)],
+            nodes: vec![node("NonZero", &["x"], &["nz"]), scalar, identity, reverse],
+            outputs: vec![
+                value("scalar", 7, &[]),
+                value("same", 7, &[1, -1]),
+                value("reversed", 7, &[-1, 1]),
+            ],
+            ..Default::default()
+        })
+    };
+    let x = [0., 2., 4.];
+    let mut valid = open_gpu(&graph(false))?;
+    let y = valid.infer(&x)?;
+    assert!(y["scalar"].shape().is_empty());
+    assert_eq!(y["scalar"].data(), TensorData::Int64(&[1]));
+    assert_eq!(y["same"].shape(), [1, 2]);
+    assert_eq!(y["reversed"].shape(), [2, 1]);
+    assert_eq!(y["reversed"].data(), TensorData::Int64(&[1, 2]));
+    let mut invalid = open_gpu(&graph(true))?;
+    assert!(invalid.infer(&x).is_err());
+    Ok(())
+}
+
+#[cfg(all(feature = "wgpu", not(target_family = "wasm")))]
+#[test]
+#[ignore = "requires Vulkan with 64-bit shaders and immediate data"]
 fn gemm_bias_on_wgpu() -> Result<()> {
     check_gemm_bias(open_gpu)
 }
