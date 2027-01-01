@@ -389,15 +389,16 @@ pub fn load(ctx: &Context, case: &V, work: &Path) -> Result<Option<V>> {
         );
         t["source"] = source(&row, &row["timing_origin"], "timing", &id)?;
     }
-    let (memory, allocations) = match study {
-        "other" => (40, 100),
-        "ultralytics" => (10, 10),
-        _ => (5, 5),
-    };
     let mut measurement = json!({});
     let mut missing = vec![];
     let mut pending = vec![];
     if !ctx.args.timing_only {
+        let memory = settings["memory_runs"]
+            .as_u64()
+            .context("Missing memory calls")? as usize;
+        let allocations = settings["allocation_runs"]
+            .as_u64()
+            .context("Missing allocation calls")? as usize;
         for (mode, n) in [
             ("memory", memory),
             ("allocations", allocations),
@@ -421,10 +422,12 @@ pub fn load(ctx: &Context, case: &V, work: &Path) -> Result<Option<V>> {
     }
     imported["pass_id"] = json!(id);
     imported["timing_trials"] = json!(trials.len());
+    // The imported digest identifies an NPZ file. No ordered FP32 bytes or
+    // separate CPU output checks were saved in this kind of checkpoint.
     let mut cpu = json!({"device":"CPU","reference_sha256":row["config"]["reference"],
         "version":row["config"]["host"]["reference"],"imported":true});
     let mut policy = json!({});
-    let mut different = row["check"]["outputs_valid"] == false;
+    let mut different = measure::different(&check)?;
     if (trials.len() < count || !pending.is_empty()) && imported["same_workers"] == false {
         ensure!(
             trials.is_empty() || trials.len() == count,
@@ -470,10 +473,7 @@ pub fn load(ctx: &Context, case: &V, work: &Path) -> Result<Option<V>> {
             Some(&tensors),
         )?
         .0;
-        different |= crate::accuracy::differs(
-            case,
-            check["outputs"].as_array().context("Missing outputs")?,
-        );
+        different |= measure::different(&check)?;
     }
     let mut sample = |mode: &str, n: usize, tag: &str| {
         passes::run(

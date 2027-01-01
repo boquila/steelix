@@ -101,6 +101,44 @@ function Read-Study([string]$FileName) {
     return ([IO.File]::ReadAllText((Join-Path $sandbox $FileName)) | ConvertFrom-Json -AsHashtable)
 }
 
+function Assert-OutputChecks($Result) {
+    foreach ($side in $Result.checks.Keys) {
+        $valid = $Result.checks[$side].outputs_valid
+        Assert-Study ($valid -is [bool] -and $valid) "Missing or failed output check for $side"
+    }
+    $digest = $Result.checks['ort-cpu'].fp32_sha256
+    Assert-Study ($digest -cmatch '^[0-9a-f]{64}$') 'Missing CPU reference digest'
+    if ($Result.Contains('case') -and $Result.case.study -eq 'smoke') {
+        # The bundled linear graph returns [10, 12, 14] as little-endian float32.
+        Assert-Study ($digest -ceq '289bf7abb2b093ee43e9a1ed503732aedf0c5f1aee25025f3ea8e9bd44ffbcf4') 'Wrong smoke reference digest'
+    }
+}
+
+function Assert-CaseMetrics($Result, [int]$CounterRuns) {
+    Assert-OutputChecks $Result
+    Assert-Study ($Result.settings.memory_runs -eq $CounterRuns) 'Wrong memory pass length'
+    Assert-Study ($Result.settings.allocation_runs -eq $CounterRuns) 'Wrong allocation pass length'
+    foreach ($side in $Result.measurements.Keys) {
+        Assert-Study ($Result.checks.Contains($side)) "No output check for measured backend $side"
+        $data = $Result.measurements[$side]
+        # The mean summarizes trials. The pooled tails instead rank every call.
+        $means = @($data.timing | ForEach-Object { ($_.latency_ns | Measure-Object -Average).Average } | Sort-Object)
+        $low = [Math]::Floor(($means.Count - 1) / 2)
+        $high = [Math]::Floor($means.Count / 2)
+        $mean = ($means[$low] + $means[$high]) / 2e6
+        $samples = @($data.timing | ForEach-Object { $_.latency_ns } | Sort-Object)
+        $expected = @{
+            mean_ms = $mean
+            pooled_p95_ms = $samples[[Math]::Ceiling($samples.Count * 95 / 100) - 1] / 1e6
+            pooled_p99_ms = $samples[[Math]::Ceiling($samples.Count * 99 / 100) - 1] / 1e6
+        }
+        foreach ($metric in $expected.Keys) {
+            $actual = $data.summary[$metric]
+            Assert-Study ($null -ne $actual -and [Math]::Abs($actual - $expected[$metric]) -lt 1e-9) "Incorrect $metric for $side"
+        }
+    }
+}
+
 function Test-InterruptedStudy {
     # A different optional ONNX ModelProto.doc_string gives each case its own
     # graph digest while keeping all tensor shapes and expected outputs identical.
@@ -120,13 +158,16 @@ function Test-InterruptedStudy {
     $after = Read-Study 'recover.json'
     Assert-Study ($after.status -eq 'complete' -and $after.results.Count -eq $files.Count) 'Recovery left missing cases'
     foreach ($saved in $before.results) {
+        Assert-CaseMetrics $saved 5
         $restored = @($after.results | Where-Object { $_.case.graph -eq $saved.case.graph })
         Assert-Study ($restored.Count -eq 1) 'A resumed case was lost or duplicated'
+        Assert-Study ($restored[0].checks['ort-cpu'].fp32_sha256 -ceq $saved.checks['ort-cpu'].fp32_sha256) 'Restart changed the CPU reference'
         $old = $saved.measurements | ConvertTo-Json -Depth 100 -Compress
         $new = $restored[0].measurements | ConvertTo-Json -Depth 100 -Compress
         Assert-Study ($old -ceq $new) 'Restart changed raw timings, worker provenance or resource samples'
     }
     foreach ($result in $after.results) {
+        Assert-CaseMetrics $result 5
         foreach ($side in 'ort-cpu','steelix-cpu') {
             $trials = $result.measurements[$side].timing
             Assert-Study ($trials.Count -eq 8 -and $trials[0].latency_ns.Count -eq 5) 'Unexpected trial count'
@@ -148,6 +189,7 @@ function Test-OfflineStudy {
     Assert-Study (($report.backends -join ',') -eq 'ort-cpu,steelix-cpu') 'Unexpected default backends'
     $case = $report.results[0]
     Assert-Study ($case.case.model -eq 'linear') 'Default graph changed'
+    Assert-CaseMetrics $case 2
     foreach ($side in 'ort-cpu','steelix-cpu') {
         Assert-Study ($case.checks[$side].outputs[0].max_abs -eq 0) "Wrong answer from $side"
         $data = $case.measurements[$side]
@@ -155,6 +197,7 @@ function Test-OfflineStudy {
     }
     $null = Invoke-Benchmark -Variables $variables
     $again = Read-Study 'steelix-bench.json'
+    Assert-CaseMetrics $again.results[0] 2
     $old = $case.measurements | ConvertTo-Json -Depth 100 -Compress
     $new = $again.results[0].measurements | ConvertTo-Json -Depth 100 -Compress
     Assert-Study ($old -ceq $new) 'Repeated bare launch changed measurements'
@@ -190,9 +233,11 @@ function Test-VerifiedMirror {
     Assert-Study ($bad.status -eq 'error' -and ![IO.File]::Exists("$sandbox/mirror-cache/$($case.feed)")) 'Corrupt mirror input accepted'
     [IO.File]::WriteAllBytes($feed, [Convert]::FromHexString('0000803f00000040'))
     $good = Request-Study $options
+    Assert-CaseMetrics $good.results[0] 0
     Assert-Study ($good.assets.downloaded_bytes -gt 0 -and !$good.results[0].measurements['steelix-cpu'].memory) 'Timing-only mirror run failed'
     [IO.Directory]::Move($mirror, "$sandbox/offline")
     $cached = Request-Study $options
+    Assert-CaseMetrics $cached.results[0] 0
     Assert-Study ($cached.assets.downloaded_bytes -eq 0 -and $cached.passes.saved -eq 0) 'Verified inputs or passes were not reusable offline'
 }
 
@@ -205,6 +250,7 @@ function Test-VulkanProbe {
     $checked = Request-Study ($options + @('--allow-software','--expect-gpu','llvmpipe')) 0 $variables
     Assert-Study ($checked.status -eq 'checked_with_skips' -and ($checked.backends -join ',') -eq 'steelix-vulkan') 'Vulkan did not run without CUDA'
     $probe = $checked.preflight
+    Assert-OutputChecks $probe
     Assert-Study ($probe.adapter.type -eq 'cpu' -and !$probe.different -and $probe.checks['steelix-vulkan'].outputs[0].max_abs -eq 0) 'Software Vulkan result mismatch'
 }
 
@@ -249,6 +295,7 @@ try {
     [IO.File]::WriteAllText("$sandbox/steelix-bench.config.json", ($config | ConvertTo-Json))
     $null = Invoke-Benchmark
     $study = Read-Study 'sidecar.json'
+    Assert-CaseMetrics $study.results[0] 0
     Assert-Study ($study.results[0].case.study -eq 'local' -and ($study.backends -join ',') -eq 'steelix-cpu') 'Wrong sidecar selection'
     if ($TestInference) {
         $hub = Request-Study @('--plan','--group','hub','--batches','2')

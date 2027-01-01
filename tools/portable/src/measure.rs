@@ -1,7 +1,7 @@
 //! Verify each selected backend against the same CPU outputs, then run one
 //! worker at a time. Every pass goes through the durable store, including the
 //! verification, memory and allocation workers.
-use crate::{Args, Context, Unavailable, Unsupported, V, accuracy, backends, passes};
+use crate::{Args, Context, Unavailable, Unsupported, V, backends, passes};
 use anyhow::{Context as _, Result, bail, ensure};
 use serde_json::json;
 use std::{collections::BTreeMap, path::Path};
@@ -53,15 +53,12 @@ fn protocol(case: &V, args: &Args) -> Result<Protocol> {
 
 pub(crate) fn settings(case: &V, args: &Args) -> Result<V> {
     let p = protocol(case, args)?;
-    let mut settings = json!({
+    Ok(json!({
         "trials": p.trials, "runs": p.runs, "warmup": p.warmup,
         "threads": args.threads,
-    });
-    if args.import_matched.is_some() && case["study"] == "hub" {
-        settings["memory_runs"] = json!(p.memory);
-        settings["allocation_runs"] = json!(p.allocations);
-    }
-    Ok(settings)
+        "memory_runs": if args.timing_only { 0 } else { p.memory },
+        "allocation_runs": if args.timing_only { 0 } else { p.allocations },
+    }))
 }
 
 fn order<'a>(sides: &[&'a str], index: usize) -> Vec<&'a str> {
@@ -89,7 +86,9 @@ fn median_sorted(values: &[f64]) -> f64 {
 
 pub(crate) fn summarize(trials: &[V], batch: u64) -> Result<V> {
     ensure!(!trials.is_empty() && batch > 0, "Empty timing series");
-    let mut metrics = [const { Vec::new() }; 6];
+    let mut metrics = [const { Vec::new() }; 7];
+    let mut pooled = Vec::new();
+    let percentile = |sorted: &[f64], p: usize| sorted[(sorted.len() * p).div_ceil(100) - 1];
     for row in trials {
         let mut ns = row["latency_ns"]
             .as_array()
@@ -107,27 +106,33 @@ pub(crate) fn summarize(trials: &[V], batch: u64) -> Result<V> {
         let first = row["load_first_ns"]
             .as_f64()
             .context("Missing first result")?;
-        // Nearest rank within a trial, then the median across trials. Pooling
-        // the samples would change both latency tails for small studies.
-        let percentile = |p: usize| ns[(ns.len() * p).div_ceil(100) - 1];
+        // The standard comparison takes medians of per-trial metrics. Use
+        // the recorded call latencies for the mean, excluding loop overhead.
         metrics[0].push(batch as f64 * ns.len() as f64 * 1e9 / elapsed);
         metrics[1].push(load);
         metrics[2].push(first);
         metrics[3].push(median_sorted(&ns));
-        metrics[4].push(percentile(95));
-        metrics[5].push(percentile(99));
+        metrics[4].push(percentile(&ns, 95));
+        metrics[5].push(percentile(&ns, 99));
+        metrics[6].push(ns.iter().sum::<f64>() / ns.len() as f64);
+        pooled.extend(ns);
     }
-    let [rate, load, first, warm, p95, p99] = metrics.map(|mut values| {
+    let [rate, load, first, warm, p95, p99, mean] = metrics.map(|mut values| {
         values.sort_unstable_by(f64::total_cmp);
         median_sorted(&values)
     });
+    // Ultralytics uses nearest ranks over all calls from all trials.
+    pooled.sort_unstable_by(f64::total_cmp);
     Ok(json!({
         "inputs_per_second": rate,
         "load_ms": load / 1e6,
         "first_including_load_ms": first / 1e6,
         "warm_median_ms": warm / 1e6,
+        "mean_ms": mean / 1e6,
         "p95_ms": p95 / 1e6,
         "p99_ms": p99 / 1e6,
+        "pooled_p95_ms": percentile(&pooled, 95) / 1e6,
+        "pooled_p99_ms": percentile(&pooled, 99) / 1e6,
     }))
 }
 
@@ -161,12 +166,10 @@ fn ratios(measurements: &V, checks: &V) -> V {
     out
 }
 
-fn different(case: &V, check: &V) -> Result<bool> {
-    let outputs = check["outputs"]
-        .as_array()
-        .context("Missing verified outputs")?;
-    ensure!(!outputs.is_empty(), "Empty output check");
-    Ok(accuracy::differs(case, outputs))
+pub(crate) fn different(check: &V) -> Result<bool> {
+    Ok(!check["outputs_valid"]
+        .as_bool()
+        .context("Missing output verdict")?)
 }
 
 // Keep failures separate from confirmed device absence. Only the latter
@@ -261,7 +264,7 @@ fn validate(ctx: &Context<'_>, case: &V, work: &Path, preflight: bool) -> Result
             reference = Some(outputs);
             cpu_policy = policy;
         }
-        diff |= different(case, &data)?;
+        diff |= different(&data)?;
         devices[side] = data["device"].clone();
         let check = data
             .as_object_mut()
@@ -295,9 +298,10 @@ fn validate(ctx: &Context<'_>, case: &V, work: &Path, preflight: bool) -> Result
             None,
             reference.as_deref(),
         )?;
-        let changed = different(case, &control)?;
+        let changed = different(&control)?;
         report["checks"]["ort-cpu-unoptimized"] = json!({
-            "source": control["source"], "outputs": control["outputs"], "different": changed,
+            "source": control["source"], "outputs": control["outputs"],
+            "outputs_valid": !changed, "different": changed,
         });
         diff |= changed;
     }
@@ -501,9 +505,22 @@ mod tests {
             summarize(&rows, 2).unwrap(),
             json!({
                 "inputs_per_second": 600.0, "load_ms": 2.0, "first_including_load_ms": 3.0,
-                "warm_median_ms": 6.0, "p95_ms": 9.0, "p99_ms": 9.0
+                "warm_median_ms": 6.0, "mean_ms": 6.0, "p95_ms": 9.0, "p99_ms": 9.0,
+                "pooled_p95_ms": 15.0, "pooled_p99_ms": 15.0
             })
         );
+        let trials = (0..5)
+            .map(|i| trial((1 + i * 20..=20 + i * 20).collect(), 2_000_000_000))
+            .collect::<Vec<_>>();
+        let summary = summarize(&trials, 1).unwrap();
+        assert_eq!(summary["p95_ms"], 59.0);
+        assert_eq!(summary["p99_ms"], 60.0);
+        assert_eq!(summary["pooled_p95_ms"], 95.0);
+        assert_eq!(summary["pooled_p99_ms"], 99.0);
+        let skewed = [7, 10, 100].map(|n| trial(vec![1, 1, n], 200_000_000));
+        let summary = summarize(&skewed, 1).unwrap();
+        assert_eq!(summary["mean_ms"], 4.0);
+        assert_eq!(summary["warm_median_ms"], 1.0);
         let row = trial((1..=100).rev().collect(), 6_000_000_000);
         let summary = summarize(&[row], 1).unwrap();
         assert_eq!(summary["p95_ms"], 95.0);
@@ -625,6 +642,18 @@ mod tests {
             Args::try_parse_from(["steelix-bench", "--backend", "steelix-cuda"]).unwrap();
         let standard = protocol(&hub, &args).unwrap();
         assert_eq!((standard.memory, standard.allocations), (10, 10));
+        let settings_hub = settings(&hub, &args).unwrap();
+        assert_eq!(settings_hub["memory_runs"], 10);
+        assert_eq!(settings_hub["allocation_runs"], 10);
+        let other = json!({"study":"other"});
+        let full = settings(&other, &args).unwrap();
+        assert_eq!(full["memory_runs"], 40);
+        assert_eq!(full["allocation_runs"], 100);
+        args.timing_only = true;
+        let timing = settings(&other, &args).unwrap();
+        assert_eq!(timing["memory_runs"], 0);
+        assert_eq!(timing["allocation_runs"], 0);
+        args.timing_only = false;
         args.import_matched = Some("previous".into());
         let resumed = protocol(&hub, &args).unwrap();
         assert_eq!((resumed.memory, resumed.allocations), (5, 5));

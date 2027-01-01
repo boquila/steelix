@@ -292,6 +292,17 @@ pub fn compare(case: &V, actual: &[Tensor], reference: &[Tensor], work: &Path) -
                 ensure!(!x.data.is_empty(), "Empty output for {}", x.name);
                 if case.get("external").is_some() {
                     vector_errors(x, y, &mut row)?;
+                } else if case["study"] == "five"
+                    && matches!(x.name.as_str(), "image_embeds" | "embedding")
+                {
+                    // Report the least similar image or audio embedding in the batch.
+                    // The pass criterion for these outputs remains elementwise.
+                    let n = width(x)?;
+                    let mut minimum = 1f64;
+                    for (a, b) in x.data.chunks_exact(n).zip(y.data.chunks_exact(n)) {
+                        minimum = minimum.min(cosine(a, b)?);
+                    }
+                    row["min_cosine"] = json!(minimum);
                 }
                 detector::augment(case, x, y, &mut row)?;
             }
@@ -443,6 +454,51 @@ mod tests {
         assert_eq!(rows[0]["outside"], 1);
         assert_eq!(rows[1]["outside"], 1);
         assert_eq!(rows[2]["outside"], 0);
+        Ok(())
+    }
+
+    #[test]
+    fn five_reports_embedding_cosine_without_changing_accuracy() -> Result<()> {
+        for (model, name) in [("dinov3-vits16", "image_embeds"), ("perch-v2", "embedding")] {
+            let case = json!({"study":"five","model":model,"batch":2});
+            let y = [tensor(name, &[2, 2], &[1., 0., 0., 0.00001])];
+            let mut x = y.clone();
+            x[0].data[3] = -0.00001;
+            let rows = compare(&case, &x, &y, Path::new("."))?;
+            assert_eq!(rows[0]["min_cosine"], -1.);
+            assert_eq!(rows[0]["outside"], 0);
+            assert!(!differs(&case, &rows));
+            let mut saved = rows.clone();
+            saved[0].as_object_mut().unwrap().remove("min_cosine");
+            assert!(!differs(&case, &saved));
+
+            x[0].data[3] = 0.1;
+            let rows = compare(&case, &x, &y, Path::new("."))?;
+            assert_eq!(rows[0]["min_cosine"], 1.);
+            assert!(differs(&case, &rows));
+            let hub = json!({"study":"hub","model":model,"batch":2});
+            let rows = compare(&hub, &x, &y, Path::new("."))?;
+            assert!(rows[0].get("min_cosine").is_none());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn five_perch_preserves_label_decisions_and_skips_non_embedding_outputs() -> Result<()> {
+        let case = json!({"study":"five","model":"perch-v2","batch":1});
+        let y = [
+            tensor("embedding", &[1, 2], &[0., 1.]),
+            tensor("spatial_embedding", &[1, 1, 1, 2], &[0., 0.]),
+            tensor("spectrogram", &[1, 1, 2], &[0., 0.]),
+            tensor("label", &[1, 2], &[1., 1.]),
+        ];
+        let mut x = y.clone();
+        x[3].data[1] = 1.00001;
+        let rows = compare(&case, &x, &y, Path::new("."))?;
+        assert_eq!(rows[0]["min_cosine"], 1.);
+        assert!(rows[1..].iter().all(|r| r.get("min_cosine").is_none()));
+        assert_eq!(rows[3]["changed_decisions"], 1);
+        assert!(differs(&case, &rows));
         Ok(())
     }
 

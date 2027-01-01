@@ -14,6 +14,7 @@ Run these commands from the extracted folder. In PowerShell, use `.\steelix-benc
 | --- | --- |
 | See models that download directly | `./steelix-bench --list-models --study hub` |
 | Time one model on Steelix CUDA | `./steelix-bench --models dinov3-vits16 --backend steelix-cuda -o cuda.json` |
+| Collect Steelix CUDA for all five studies with prepared inputs | `./steelix-bench --study all --backend steelix-cuda --batches all --cache CACHE -o steelix-cuda.json` |
 | Add another model and Steelix CPU | `./steelix-bench --models dinov3-vits16 yolov11n --backend steelix-cuda steelix-cpu -o both.json` |
 | Compare Steelix with ONNX Runtime on CUDA using the full ZIP | `./steelix-bench --models dinov3-vits16 --backend cuda -o pair.json` |
 | Try a local file on both CPU backends | `./steelix-bench --onnx model.onnx --shape 1 3 224 224 --backend cpu -o local.json` |
@@ -100,8 +101,9 @@ The five studies cover the main comparison, BoquilaHub, point clouds, other name
 | --- | --- |
 | `hardware`, `build`, `selected`, `settings` | Host and drivers, binary hashes, exact graphs and inputs, batch sizes and run options |
 | `requested_backends`, `backends`, `skipped_backends` | Requested backends, selected backends and each skipped backend name mapped to its reason |
-| `results[].checks` | Output errors, device placement and execution batch |
-| `results[].measurements` | Raw timings in nanoseconds, load and first result including load, warm median, p95 and p99 in milliseconds, and throughput in inputs per second |
+| `results[].checks` | Each backend's `outputs_valid` verdict, errors, device and execution batch. New CPU checks include `fp32_sha256` for the ordered output values. Imported checks keep their original reference identity. |
+| `results[].settings` | Calls per pass, including `memory_runs` and `allocation_runs`. Both are zero for timing only. |
+| `results[].measurements` | Raw timings in nanoseconds, load and first result including load, warm mean, median, p95 and p99 in milliseconds, and throughput in inputs per second. Pooled percentiles use every timed call across trials. |
 | `results[].throughput_ratios` | Steelix throughput divided by the matching ONNX Runtime throughput. Higher is better. Ratios exclude GPU traces with CPU computation. |
 | `results[].application`, `photo_check` | Separate checks of decoded predictions and photo inputs where available |
 | `results[].missing`, `unsupported`, `error` | Missing counters, unsupported paths or failures |

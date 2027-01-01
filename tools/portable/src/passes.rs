@@ -128,6 +128,25 @@ fn reference_hash(tensors: &[Tensor]) -> Result<String> {
     Ok(hex::encode(hash.finalize()))
 }
 
+// Derive report fields on both paths without changing the saved pass or its
+// key. Only the CPU reference returns tensors. The published FP32 digest
+// covers their ordered bytes alone, unlike the layout-aware cache key above.
+fn finish(case: &V, mut data: V, tensors: Vec<Tensor>, verify: bool) -> Result<(V, Vec<Tensor>)> {
+    if verify {
+        let rows = data["outputs"]
+            .as_array()
+            .context("Missing verified outputs")?;
+        ensure!(!rows.is_empty(), "Empty output check");
+        data["outputs_valid"] = json!(!accuracy::differs(case, rows));
+        if !tensors.is_empty() {
+            let mut hash = Sha256::new();
+            write_values(&tensors, &mut hash)?;
+            data["fp32_sha256"] = json!(hex::encode(hash.finalize()));
+        }
+    }
+    Ok((data, tensors))
+}
+
 fn pack(tensors: &[Tensor]) -> Result<V> {
     let mut out = zstd::Encoder::new(EncoderStringWriter::new(&STANDARD), 1)?;
     write_values(tensors, &mut out)?;
@@ -282,7 +301,7 @@ pub fn run(
                     "Invalid saved output checks for {side}"
                 );
             }
-            return Ok((data, tensors));
+            return finish(case, data, tensors, verify);
         }
     }
 
@@ -335,7 +354,7 @@ pub fn run(
         }
         ctx.store.save(&key, &record)?;
     }
-    Ok((data, tensors))
+    finish(case, data, tensors, verify)
 }
 
 #[cfg(test)]
@@ -392,6 +411,57 @@ mod tests {
         assert_eq!(key, inputs(&case, true)?);
         case["feed"] = json!("changed");
         assert_ne!(key, inputs(&case, true)?);
+        Ok(())
+    }
+
+    #[test]
+    fn restored_cpu_digest_covers_only_ordered_fp32_bytes() -> Result<()> {
+        let case = json!({"study":"local"});
+        let tensors = [
+            Tensor {
+                name: "a".into(),
+                shape: vec![2],
+                data: vec![1.0, -0.0],
+            },
+            Tensor {
+                name: "b".into(),
+                shape: vec![],
+                data: vec![-2.0],
+            },
+        ];
+        let saved =
+            json!({"outputs":[{"outside":0},{"outside":0}],"source":{"pass_id":"original"}});
+        let restored = unpack(&pack(&tensors)?)?;
+        let (reference, mut values) = finish(&case, saved.clone(), restored, true)?;
+        assert_eq!(
+            reference["fp32_sha256"],
+            "8eaf3a7a05f8c3b441cdf6998233e29d3f11a71f810db22a18ee42ee6fbce8b2"
+        );
+        assert_eq!(reference["source"], saved["source"]);
+        assert_eq!(reference["outputs_valid"], true);
+        values[0].name = "renamed".into();
+        let (renamed, mut values) = finish(&case, saved.clone(), values, true)?;
+        assert_eq!(renamed["fp32_sha256"], reference["fp32_sha256"]);
+        assert_ne!(reference_hash(&values)?, reference_hash(&tensors)?);
+        values.reverse();
+        let (reordered, _) = finish(&case, saved, values, true)?;
+        assert_ne!(reordered["fp32_sha256"], reference["fp32_sha256"]);
+        Ok(())
+    }
+
+    #[test]
+    fn verification_flags_are_local_to_each_check() -> Result<()> {
+        let case = json!({"study":"hub"});
+        let passing = json!({"outputs":[{"outside":0}]});
+        let changed = json!({"outputs":[{"outside":0,"threshold_crossings":1}]});
+        let (steelix, _) = finish(&case, passing, vec![], true)?;
+        let (control, _) = finish(&case, changed, vec![], true)?;
+        assert_eq!(steelix["outputs_valid"], true);
+        assert_eq!(control["outputs_valid"], false);
+        assert!(steelix.get("fp32_sha256").is_none());
+        let raw = json!({"latency_ns":[1,2,3]});
+        assert_eq!(finish(&case, raw.clone(), vec![], false)?.0, raw);
+        assert!(finish(&case, json!({"outputs":[]}), vec![], true).is_err());
         Ok(())
     }
 
