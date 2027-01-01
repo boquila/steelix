@@ -10,7 +10,7 @@ from pathlib import Path
 import batch_scaling
 import point_cloud_report as profiles
 import webgpu_trace
-from latency_plot import bar_keys
+from latency_plot import bar_keys, milliseconds
 from matplotlib import pyplot as plt
 from matplotlib.patches import Rectangle
 from performance_report import backend_name
@@ -511,15 +511,17 @@ def model_label(name):
     return MODELS.get(name, {}).get("label", name)
 
 
-def chart(records, batch, path):
+def chart(records, batch, path, *, cuda=None):
+    """Keep paired CPU and Vulkan trials separate from the archived CUDA runs."""
     api = hub_api(records, (batch,))
     mixed = any(wgpu_api(row, batch) not in (api, None) for row in records.values())
     (graphics,) = {r.get("host", {}).get("ort_webgpu") for r in records.values()}
     ink = "#182734"
     muted = "#506478"
-    fig, ax = plt.subplots(figsize=(13, 2.1 + 0.53 * len(records)), dpi=140)
-    ax.set_xlim(0, 100)
-    ax.set_ylim(len(records) + 0.9, -4.5)
+    width = 134 if cuda else 97
+    fig, ax = plt.subplots(figsize=(width * 0.13, 3.2 + 0.53 * len(records)), dpi=140)
+    ax.set_xlim(0, width)
+    ax.set_ylim(len(records) + 1.65, -4.5)
     ax.axis("off")
 
     def label(x, y, t, size=9, color=ink, weight="normal", align="center"):
@@ -530,105 +532,130 @@ def chart(records, batch, path):
     label(
         0,
         -3.95,
-        f"ONNX case study   ·   Batch {batch}   ·   Milliseconds per batch   ↓",
+        f"Warm median latency   ·   Batch {batch}   ·   Milliseconds per input   ↓",
         17,
         weight="bold",
         align="left",
     )
     label(0, -2.9, "Shorter is faster", 10, muted, weight="bold", align="left")
-    label(0, -2.3, "Each pair has its own scale", 9, muted, align="left")
+    label(0, -2.3, "One GPU scale per row", 9, muted, align="left")
+    label(0, -1.72, "CPU has a separate scale", 9, muted, align="left")
     label(0, -1.0, "Model", 10, weight="bold", align="left")
-    if batch > 1:
-        joint = sum(
-            all(
-                row[f"steelix-{dev}-{batch}"]["execution_batch"] == batch
-                for dev in BACKENDS
-            )
-            for row in records.values()
-        )
-        label(
-            0,
-            -1.72,
-            f"Steelix joint batches   ·   {joint}/{len(records)}",
-            9,
-            weight="bold",
-            align="left",
-        )
     baseline = f"WebGPU ({graphics})" if graphics else "WebGPU"
-    keys = bar_keys(api, baseline, windows=False)
-    panels = (("cpu", 27, keys["CPU"]), ("wgpu", 63, keys["GPU"]))
-    missing = portable = False
-    for backend, x, entries in panels:
+    keys = bar_keys(api, baseline, windows=False, cuda=True, ort_cuda=True)
+    panels = {
+        "cpu": (24, keys["CPU"]),
+        "wgpu": (61, {rt: keys["GPU"][rt] for rt in RUNTIMES}),
+    }
+    if cuda:
+        panels["cuda"] = (98, {rt: keys["GPU"][rt] for rt in ("cuda", "ort_cuda")})
+    missing = portable = cpu_ops = False
+    for backend, (x, entries) in panels.items():
         for y, (name, color) in zip((-2.9, -2.3), entries.values(), strict=True):
             ax.add_patch(Rectangle((x, y - 0.19), 1.8, 0.38, color=color, lw=0))
             label(x + 2.4, y, name, 9.5, align="left")
-        wins, compared = win_count(records, backend, batch)
-        missing |= compared != len(records)
-        label(x, -1.0, f"Clear leads {wins}/{compared}", 10, weight="bold", align="left")
-        label(x + 32, -1.0, "Speedup", 8.5, muted, weight="bold")
+        if backend == "cuda":
+            heading = "Separate runs"
+        else:
+            wins, compared = win_count(records, backend, batch)
+            heading = f"Clear leads {wins}/{compared}"
+        label(x, -1.0, heading, 10, weight="bold", align="left")
+        label(x + 32, -1.0, "Ratio", 8.5, muted, weight="bold")
     for i, (name, record) in enumerate(
         sorted(records.items(), key=lambda x: x[0].lower())
     ):
         y = i + 0.2
         if i % 2 == 0:
-            ax.add_patch(Rectangle((0, y - 0.48), 100, 0.96, color="#f1f5f8", lw=0))
-        title = model_label(name)
-        if not matches(record, backends=tested(record, "steelix")):
-            title += " *"
-        if not matches(record, "ort", backends=tested(record, "ort")):
-            title += " °"
-        label(0.4, y, title, 9, align="left")
-        for backend, x, entries in panels:
-            s, o = (
-                latency(record.get(f"{runtime}-{backend}-{batch}"))
-                for runtime in RUNTIMES
-            )
-            for runtime, value, dy in zip(RUNTIMES, (s, o), (-0.19, 0.19), strict=True):
+            ax.add_patch(Rectangle((0, y - 0.48), width, 0.96, color="#f1f5f8", lw=0))
+        label(0.4, y, model_label(name), 9, align="left")
+        runs = {
+            dev: [record.get(f"{rt}-{dev}-{batch}", {}) for rt in RUNTIMES]
+            for dev in BACKENDS
+        }
+        times = {dev: [latency(run) for run in pair] for dev, pair in runs.items()}
+        if cuda:
+            runs["cuda"] = [cuda.get(name, {}).get(rt, {}) for rt in ("cuda", "ort_cuda")]
+            times["cuda"] = [run.get("median_ms") for run in runs["cuda"]]
+        cpu_max = max(t or 0 for t in times["cpu"])
+        gpu_max = max(t or 0 for dev, pair in times.items() if dev != "cpu" for t in pair)
+        for backend, (x, entries) in panels.items():
+            s, o = times[backend]
+            scale = cpu_max if backend == "cpu" else gpu_max
+            for runtime, run, value, dy in zip(
+                entries, runs[backend], (s, o), (-0.19, 0.19), strict=True
+            ):
+                if value is None:
+                    missing = True
+                    label(x, y + dy, "—", 8, muted, align="left")
+                    continue
                 color = entries[runtime][1]
-                key = f"{runtime}-{backend}-{batch}"
                 suffix = ""
                 if (
                     mixed
-                    and value is not None
                     and runtime == "steelix"
                     and backend == "wgpu"
                     and wgpu_api(record, batch) == api
                 ):
                     portable = True
                     suffix += " §"
-                if record[key].get("execution_batch", batch) != batch:
-                    suffix += " †"
-                if value is None:
-                    label(x, y + dy, "—", 8, muted, align="left")
-                    continue
-                width = 19 * value / max(s or value, o or value)
-                ax.add_patch(Rectangle((x, y + dy - 0.14), width, 0.28, fc=color, lw=0))
+                group = run.get("execution_batch") or batch
+                if group != batch:
+                    suffix += f" †{group}"
+                if run.get("cpu_nodes") or run.get("cpu_ops"):
+                    cpu_ops = True
+                    suffix += " +"
+                if backend == "cuda":
+                    flagged = run.get("outputs_valid") is False
+                elif record.get("profile"):
+                    flagged = run["status"] != "matched"
+                else:
+                    flagged = any(
+                        out.get("outside") or out.get("threshold_crossings")
+                        for out in run["outputs"]
+                    )
+                if flagged:
+                    suffix += " *"
+                length = 18 * value / scale
+                ax.add_patch(Rectangle((x, y + dy - 0.14), length, 0.28, fc=color, lw=0))
                 label(
-                    x + width + 0.6, y + dy, f"{value:,.2f}{suffix}", 8.3, align="left"
+                    x + length + 0.6, y + dy, f"{milliseconds(value / batch)}{suffix}", 8.3,
+                    color="#A62C21" if flagged else ink, align="left",
                 )
             factor = "—" if s is None or o is None else f"{o / s:.2f}×"
             if (
-                s and o
-                and s < o
-                and not clear_lead(
-                    record[f"steelix-{backend}-{batch}"],
-                    record[f"ort-{backend}-{batch}"],
-                )
+                backend != "cuda" and s and o and s < o
+                and not clear_lead(*runs[backend])
             ):
                 factor += " ~"
             label(x + 32, y, factor, weight="bold")
-    caption = "Raw mismatch   * Steelix   ° ORT.    ~ Small or variable lead."
+    caption = "* Output difference.    Ratio = ONNX Runtime time ÷ Steelix time.    ~ Small or variable lead."
+    if cpu_ops:
+        caption += "    + Includes CPU operations."
     if missing:
         caption += "    — No measurement."
-    if portable:
-        caption += "    § Vulkan without command replay."
-    if any(row[f"ort-wgpu-{batch}"].get("cpu_fallback_allowed") for row in records.values()):
-        caption += "    WebGPU may use CPU operations."
     if batch > 1:
-        caption += f"    † {batch} calls using one loaded session."
+        caption += "    † Inputs per call when split."
     label(0, len(records) + 0.45, caption, 8.5, muted, align="left")
+    notes = []
+    if cuda:
+        notes.append("CUDA ratios include flagged outputs and are excluded from clear leads.")
+    if portable:
+        notes.append("§ Vulkan without command replay.")
+    if any(row[f"ort-wgpu-{batch}"].get("cpu_fallback_allowed") for row in records.values()):
+        notes.append("WebGPU may use CPU operations.")
+    label(0, len(records) + 1.0, "    ".join(notes), 8.5, muted, align="left")
     fig.savefig(path, bbox_inches="tight", pad_inches=0.15)
     plt.close(fig)
+
+
+def _hub_digest(records):
+    encoded = json.dumps(records, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def published_hub(records):
+    """Only these paired trials were verified against the separate CUDA runs."""
+    return records.keys() == MODELS.keys() and _hub_digest(records) == MANIFEST["batch_snapshot"]["hub_sha256"]
 
 
 def paired_snapshot(records, directory):
@@ -637,8 +664,7 @@ def paired_snapshot(records, directory):
         return None
     first = next(iter(records.values()))
     binaries = first["binaries"]
-    encoded = json.dumps(records, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
-    digest = hashlib.sha256(encoded).hexdigest()
+    digest = _hub_digest(records)
     pin = MANIFEST["batch_snapshot"]
     if digest == pin["hub_sha256"]:
         return dict(pin, binaries=binaries)
@@ -661,6 +687,50 @@ def paired_snapshot(records, directory):
     return dict(revision=revision, binaries=binaries, hub_sha256=digest)
 
 
+def cuda_summary(cuda):
+    """Compare warm times without treating separate runs as paired trials."""
+    pairs = [
+        (name, b, pair["cuda"], pair["ort_cuda"])
+        for b, models in cuda.items()
+        for name, pair in models.items()
+        if all(pair.get(rt, {}).get("median_ms") for rt in ("cuda", "ort_cuda"))
+    ]
+    if not pairs:
+        return "CUDA timings unavailable.", ""
+    faster = sum(s["median_ms"] < o["median_ms"] for _, _, s, o in pairs)
+    passed = [(b, s, o) for _, b, s, o in pairs if s["outputs_valid"] and o["outputs_valid"]]
+    whole = sum(
+        s["execution_batch"] == o["execution_batch"] == b and o.get("cpu_nodes") == 0
+        for b, s, o in passed
+    )
+    steelix_flags = sum(not s["outputs_valid"] for _, _, s, _ in pairs)
+    ort_flags = sum(not o["outputs_valid"] for _, _, _, o in pairs)
+    cpu = sum(bool(o.get("cpu_nodes")) for _, _, _, o in pairs)
+    exceptions = {}
+    for name, batch, s, o in pairs:
+        if o["median_ms"] < s["median_ms"]:
+            exceptions.setdefault(model_label(name), []).append(str(batch))
+    summary = (
+        f"**Steelix CUDA had lower warm latency in {faster}/{len(pairs)} cases. "
+        f"Both CUDA output checks passed in {len(passed)}/{len(pairs)}.** "
+        f"Steelix CUDA flagged {steelix_flags} cases and ONNX Runtime CUDA flagged {ort_flags}. "
+        f"ONNX Runtime CUDA used CPU operations in {cpu} cases."
+    )
+    if exceptions:
+        summary += " ONNX Runtime CUDA was faster on " + ", ".join(
+            f"{name} (batches {', '.join(batches)})" for name, batches in exceptions.items()
+        ) + "."
+    steelix_split = sum(s["execution_batch"] < b for _, b, s, _ in pairs)
+    ort_split = sum(o["execution_batch"] < b for _, b, _, o in pairs)
+    batching = (
+        f"Steelix CUDA split {steelix_split} requests into smaller groups and "
+        f"ONNX Runtime CUDA split {ort_split}. The timings include every input in the request. "
+        f"Of the {len(passed)} cases that passed both CUDA checks, {whole} ran the full batch "
+        "on both runtimes without CPU operations."
+    )
+    return summary, batching
+
+
 def render(records, directory, profiles_file=None):
     raw = json.loads((profiles_file or profiles.DATA).read_bytes())
     results, rows = profiles.collect(raw)
@@ -669,8 +739,25 @@ def render(records, directory, profiles_file=None):
     batches = {b: singles if b == 1 else records for b in BATCHES}
     assets = directory / "assets"
     assets.mkdir(parents=True, exist_ok=True)
+    cuda = {b: {} for b in BATCHES}
+    include_hub = published_hub(records)
+    include_clouds = profiles.published_clouds(results)
+    if include_hub:
+        import cuda_plots
+        import hub_cuda_plot
+
+        hub_cuda_plot.render(records, assets)
+        for batch in BATCHES:
+            cuda[batch] = {name: cuda_plots.get("hub", name, batch) for name in records}
+    if include_clouds:
+        import cuda_plots
+
+        for model, _ in results:
+            name = model["model"]
+            cuda[1][name] = cuda_plots.get("clouds", name, 1)
+    cuda_intro, cuda_batching = cuda_summary(cuda)
     for batch, rows in batches.items():
-        chart(rows, batch, assets / f"hub-batch-{batch}.png")
+        chart(rows, batch, assets / f"hub-batch-{batch}.png", cuda=cuda[batch])
     batch_scaling.hub_chart(
         records,
         BATCHES[1:],
@@ -721,7 +808,7 @@ def render(records, directory, profiles_file=None):
         caveats.append(f"Failed detector checks on {titles(photo_failures)}.")
     elif set(different) == PHOTO_MODELS:
         caveats.append(
-            "All measured paths matched detections scoring ≥0.001 on four photos. "
+            "The CPU and Vulkan paths matched detections scoring ≥0.001 on four photos. "
             "ONNX Runtime CPU optimizations also shifted lower scores."
         )
     rejected = sorted(
@@ -740,17 +827,18 @@ def render(records, directory, profiles_file=None):
         for dev in BACKENDS
         for b in BATCHES[1:]
     )
-    batching = "Steelix ran whole batches." if joint else "† marks one call per input."
+    batching = "On CPU and Vulkan, Steelix ran whole batches." if joint else "On CPU and Vulkan, some batches were split."
     fixed = sum(not r["native"] for r in records.values())
     if fixed:
         batching += f" ONNX Runtime ran {fixed} fixed-size exports sequentially."
     if rejected:
         batching += f" It retried {titles(rejected)} sequentially after a batch error."
+    devices = f"CPU, {graphics} and CUDA" if include_hub else f"CPU and {graphics}"
     details = "\n\n".join(
         f"""<details>
 <summary>Batch {b}</summary>
 
-![Time and speedup at batch {b}](assets/hub-batch-{b}.png)
+![Median time per input and runtime ratios on {devices} at batch {b}](assets/hub-batch-{b}.png)
 
 </details>"""
         for b in BATCHES[1:]
@@ -764,26 +852,49 @@ def render(records, directory, profiles_file=None):
     ]
     if gains:
         leads = sum(a > b for a, b in gains)
-        batching += f" Steelix gained more from batching in {leads}/{len(gains)} comparisons."
+        batching += f" Steelix gained more from batching in {leads}/{len(gains)} comparisons on CPU and Vulkan."
     snapshot = paired_snapshot(records, directory)
     source = ""
     if snapshot:
         rev = snapshot["revision"]
         source = f" · [Steelix `{rev[:7]}`](https://github.com/boquila/steelix/commit/{rev})"
     exceptions = "\n".join(filter(None, [" ".join(caveats), profiles.notes(results)]))
+    cuda_origin = cuda_details = cuda_method = cuda_reference = ""
+    if include_hub or include_clouds:
+        cuda_origin = "The CUDA measurements come from separate feature builds available through the [standalone benchmark](https://github.com/boquila/steelix/tree/steelix-bench). "
+        cuda_study = "https://github.com/boquila/steelix/blob/98eb30358023781d16caed530eb648e2a36d115b/docs/cuda-study.md"
+        cuda_method = f"\n| [Separate CUDA runs]({cuda_study}) | ONNX Runtime CUDA on 30 December 2026 and Steelix CUDA on 1 January 2027. Same graphs, inputs, host, NVIDIA driver 610.88 and timing protocol for each case. The archives retain revisions and worker hashes. |"
+        cuda_reference = " The CUDA runs used CPU references from 1.27.0 and 1.31.0, which agreed within tolerance on these models."
+    if include_hub:
+        links = " · ".join(f"[Batch {b}](assets/hub-cuda-details-{b}.svg)" for b in BATCHES[1:])
+        cuda_details = f"""## CUDA timings and memory · {len(records)} models
+
+[Latency and resource charts](assets/hub-cuda-details-1.svg) for batch 1 · {links}
+
+[CUDA data](cuda-measurements.csv.gz) · [Steelix CUDA trials](steelix-cuda.json.gz) · [ONNX Runtime CUDA trials](ort-cuda.json.gz) · [Output checks and run history]({cuda_study})
+
+"""
+    if include_clouds:
+        devices = f"CPU, {graphics} and CUDA"
     summary = f"""# BoquilaHub · {total} ONNX models
 
-**Steelix won {wins}/{compared} median latency comparisons** on CPU and {graphics} (Steelix WGPU vs ONNX Runtime WebGPU).{gaps} Timings include any CPU operations used by WebGPU. Wins require ≥1.10× speedup, a lead every trial and passing output checks.
+{cuda_intro}
+
+**Steelix won {wins}/{compared} median latency comparisons** in the paired CPU and {graphics} trials (Steelix WGPU vs ONNX Runtime WebGPU).{gaps} Wins require ≥1.10× speedup, a lead every trial and passing output checks. WebGPU timings include any CPU operations.
 
 {exceptions}
 
-![Time and speedup per input](assets/hub-batch-1.png)
+{cuda_origin}An asterisk marks a raw output difference. A dash means no measurement.
 
-{profile_details}
+![Median time per input and runtime ratios on {devices} at batch 1](assets/hub-batch-1.png)
+
+{cuda_details}{profile_details}
 
 ## Batching
 
 {batching} Gains compare each runtime’s throughput with batch 1. One scan counts as one input.
+
+{cuda_batching} A † marks a split batch. The individual batch plots show the number of inputs per call.
 
 ![Throughput gains on variable batches](assets/hub-batching.png)
 
@@ -795,13 +906,14 @@ def render(records, directory, profiles_file=None):
 | Setting | Value |
 | --- | --- |
 | Hardware | {host["cpu"]} · {host["threads"]} inference threads · {adapter} · {host["platform"]} |
-| [Batch timings](hub-results.json) | ONNX Runtime {version}{source} · {REPEATS} trials × 5 calls after 2 warm-ups. Preloaded inputs to readable outputs. |
-| Speedup | ONNX Runtime ÷ Steelix time, median of trial medians |
-| Checks | Steelix on both backends, ONNX Runtime on the tested backend. Exact names, shapes, integers and masks. Float tolerance `0.0001 × (1 + abs(reference))`. |
-| Reference | ONNX Runtime CPU per input (Python {host["reference"]} for batches). The species sample also appeared in training. |
+| [CPU and Vulkan batch timings](hub-results.json) | ONNX Runtime {version}{source} · {REPEATS} trials × 5 calls after 2 warm-ups. Preloaded inputs to readable outputs. |
+| [Point cloud trials](hub-profiles.json) | 3 trials × 10 calls after 2 warm-ups. Only batch 1. |{cuda_method}
+| Ratio | ONNX Runtime ÷ Steelix time. Each bar shows the median of trial medians divided by the requested batch size. Above 1× favors Steelix. |
+| Checks | Exact names, shapes, integers and masks. Float tolerance `0.0001 × (1 + abs(reference))`. The four-photo checks apply only to CPU and Vulkan. |
+| Reference | ONNX Runtime CPU {host["reference"]} for the paired batches.{cuda_reference} The species sample also appeared in training. |
 | — | No measurement. |
 
-[Inputs](../tools/study.json) · [Reproduce](../tools/ultralytics/README.md#boquilahub) · Redraw with `python tools/study_report.py --render`.
+Redraw the saved plots with `python tools/plot_bench.py`. For new measurements, use [steelix-bench](../tools/ultralytics/README.md#boquilahub) with `--study hub` or `--study clouds`. [Models and inputs](../tools/study.json)
 
 </details>
 """

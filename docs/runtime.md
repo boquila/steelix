@@ -190,7 +190,7 @@ Slot sizes are capacities in floats. Step lengths specify output size. Copies ca
 
 ## Verify a model
 
-Run `python tools/study.py --only yolo11n-seg --no-media`. Copy `target/study/models/yolo11n-seg.onnx` into your project. Check both shapes with a blank image.
+Use the standalone `yolo11n-seg.onnx` graph from [BoquilaHub](../tools/study.json). The following example checks both output shapes with a blank image.
 
 ```rust
 use steelix::{Session, TensorRef, inputs};
@@ -209,19 +209,23 @@ fn main() -> steelix::Result<()> {
 
 For unnamed input, use `let outputs = session.infer(&pixels)?;`.
 
-For photos, supply 640×640 red, green and blue planes scaled to 0–1. Your app filters duplicate boxes and builds masks. Photo comparison requires NumPy, ONNX Runtime and Pillow.
+For photos, supply 640×640 red, green and blue planes scaled to 0–1. Your app filters duplicate boxes and builds masks.
+
+## Benchmark a model
+
+Use the native [steelix-bench executable](https://github.com/boquila/steelix/tree/steelix-bench) for new measurements. Preview a Hub model and backend from the extracted folder.
 
 ```sh
-cargo test --release
-cargo build --release --example bench
-python tools/compare.py yolo11n-seg.onnx --image photo.jpg
+./steelix-bench --study hub --models yolo11n-seg --backend steelix-cpu --plan
 ```
 
-| Check | Command or option |
+Remove `--plan` for a missing measurement. The executable downloads the verified graph, generates repeatable inputs and checks outputs against ONNX Runtime CPU. Keep the report and cache together to resume with the same command. To use the graph in the Rust example, copy the file named by its `sha256` in the [manifest](../tools/study.json) from the benchmark cache to `yolo11n-seg.onnx`.
+
+| Goal | Command or option |
 | --- | --- |
+| Multiple batch sizes | Add `--batches 1 4 8`. |
+| Steelix on GPU | Replace `steelix-cpu` with `steelix-vulkan`, `steelix-metal` or `steelix-cuda` on a supported device. |
+| Local ONNX file and photo | Use `--onnx yolo11n-seg.onnx --shape 1 3 640 640 --input photo.bin` in place of `--study hub --models yolo11n-seg`. Supply raw little-endian 32-bit floats in the plane order above. |
+| Runtime tests | `cargo test --release` |
 | WGPU tests | `cargo test --release -- --include-ignored` |
-| CPU comparison | `--backend cpu` |
-| Seeded pixels | Omit `--image` |
-| [Quick check](../tools/ultralytics/README.md#try-one-change) | `python tools/quick.py yolo11n-seg --study hub` checks both backends against ONNX Runtime CPU. |
-| One build | Add `--batches 1 4 8`, optionally `--backend cpu` or `--backend wgpu`. |
-| README plot | [Prepare models](performance-comparison.md#reproduce). Run the [Windows comparison](../tools/ultralytics/README.md#match-the-graphics-api) with `--windows-control`. |
+| [Redraw published plots](../tools/ultralytics/README.md#redraw-without-inference) | Run `python tools/plot_bench.py` at the repository root. Add `--check` to verify saved plots without changing them. |

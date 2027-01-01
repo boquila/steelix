@@ -1,6 +1,8 @@
 """Render BoquilaHub performance profiles from recorded measurements."""
 
 import csv
+import hashlib
+import json
 import math
 import re
 from collections import Counter
@@ -275,7 +277,20 @@ def audit(results):
             yield from performance_gate.exceptions(case, device, pair)
 
 
+def published_clouds(results):
+    """Match the 18 CPU and Vulkan records verified against the CUDA trials."""
+    models = [model for model, _ in results]
+    if len(models) != len(PROFILE_MODELS):
+        return False
+    encoded = json.dumps(models, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+    return hashlib.sha256(encoded).hexdigest() == "9f784e110cfa57f4d9136364fc092ad7381b516eddf4bb1ae754e9ddb2cae4b6"
+
+
 def plots(results, assets):
+    if published_clouds(results):
+        import cuda_plots
+
+        results = cuda_plots.augment(results, "clouds")
     labels = {m["model"]: (m["model"],) for m, _ in results}
 
     def draw(suffix, columns, title, caption):
@@ -415,7 +430,20 @@ def summary(results):
         if method["runs"] < 20
         else "p95 and p99 show when 95% and 99% of calls finished."
     )
-    return f"""## Startup and latency
+    cuda = ""
+    if published_clouds(results):
+        import cuda_plots
+
+        pairs = [cuda_plots.get("clouds", model["model"], 1) for model, _ in results]
+        steelix = sum(p["cuda"]["outputs_valid"] is False for p in pairs)
+        ort = sum(p["ort_cuda"]["outputs_valid"] is False for p in pairs)
+        cpu = sum(bool(p["ort_cuda"].get("cpu_nodes")) for p in pairs)
+        cuda = (
+            f"\n\n**Point cloud output differences** · Steelix CUDA {steelix}/{len(pairs)} "
+            f"· ONNX Runtime CUDA {ort}/{len(pairs)}. ONNX Runtime CUDA used CPU operations "
+            f"on {cpu} models. [Separate CUDA measurements](cuda-measurements.csv.gz)."
+        )
+    return f"""## Point clouds · startup and latency{cuda}
 
 ![Throughput, load, first and warm times](assets/hub-profiles-speed.png)
 
@@ -432,7 +460,7 @@ def summary(results):
 
 ![Warm latency](assets/hub-profiles-latency.png)
 
-## Memory and allocations
+## Point clouds · memory and allocations
 
 Separate {method["samples"]}-call passes. Rust and Windows heap counts overlap. Pool requests can reuse storage.
 
@@ -447,9 +475,9 @@ Separate {method["samples"]}-call passes. Rust and Windows heap counts overlap. 
 
 ![Differences from ONNX Runtime CPU](assets/hub-profiles-errors.png)
 
-[Trials](hub-profiles.json) · [Measurements](hub-profiles.csv) · [Losses, ties and gaps](hub-profiles-audit.csv)
+CPU, Steelix WGPU and ONNX Runtime WebGPU · [Trials](hub-profiles.json) · [Measurements](hub-profiles.csv) · [Losses, ties and gaps](hub-profiles-audit.csv)
 
-Steelix `{build}` · {method["repeats"]} trials × {method["runs"]} calls after {method["warmup"]} warm-ups, rotating order.
+Steelix CPU and WGPU `{build}` · {method["repeats"]} trials × {method["runs"]} calls after {method["warmup"]} warm-ups, rotating order.
 
 </details>"""
 

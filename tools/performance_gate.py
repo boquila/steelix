@@ -315,19 +315,37 @@ def batch_gains(results, models):
     }
 
 
+def _cuda_rows(results):
+    """Keep the separate CUDA runs out of the CPU and WebGPU regression gate."""
+    for model, groups in results:
+        gpu = {batch: pair for device, batch, pair in groups if device == "GPU"}
+        for batch, pair in gpu.items():
+            if not ("cuda" in pair or "ort_cuda" in pair):
+                continue
+            left, right = (pair.get(k, {"alloc": {}}) for k in ("cuda", "ort_cuda"))
+            scores = metric_scores("GPU", {"steelix": left, "ort": right})
+            if batch != 1:
+                gains = {g.key: g.ratio for g in batch_scaling.cuda_gains(gpu.get(1, {}), pair, batch)}
+                scores["batch_gain"] = outcome(gains.get("cuda"), gains.get("ort_cuda"), higher=True)
+            checks = tuple(side.get("outputs_valid") for side in (left, right))
+            yield model["model"], checks, batch, scores
+
+
 def chart(results, models, path):
     from matplotlib import pyplot as plt
     from matplotlib.patches import Rectangle
 
     rows = list(matrix(results))
+    cuda = list(_cuda_rows(results))
     gains = batch_gains(results, models)
     columns = list(METRICS.items())
     columns.insert(1, ("batch_gain", "Scaling ↑"))
     api, baseline = latency_plot.gpu_backends(results)
-    fig, ax = plt.subplots(figsize=(18, 2.35 + 0.38 * len(rows)))
+    header = -len(cuda) - 5 if cuda else 0
+    fig, ax = plt.subplots(figsize=(18, 2.35 + 0.38 * (len(rows) - header)))
     left = -6
     ax.set_xlim(left - 0.1, len(columns))
-    ax.set_ylim(len(rows) + 0.95, -4)
+    ax.set_ylim(len(rows) + 0.95, header - 4)
     ax.axis("off")
 
     def label(x, y, t, left=False, size=9, bold=False):
@@ -343,46 +361,72 @@ def chart(results, models, path):
         )
 
     windows = latency_plot.has_windows(results)
-    label(left, -3.5, "Which runtime leads?", True, 16, True)
+    label(left, header - 3.5, "Which runtime leads?", True, 16, True)
+    if cuda:
+        label(left, -3.5, "CPU and graphics APIs", True, 13, True)
     if windows:
         label(0, -3.5, "Steelix WGPU/Vulkan vs ONNX Runtime WebGPU on the listed graphics API", True, 11, True)
     label(
         left,
-        -2.55,
+        header - 2.55,
         "S = Steelix    ·    O = ONNX Runtime    ·    = tie    ·    ? missing    ·    ↑ higher wins    ·    ↓ lower wins    ·    Scaling = throughput relative to each runtime’s own batch 1",
         True,
         10,
     )
-    label(11.5, -1.68, "ASan heap", size=9, bold=True)
-    label(15, -1.68, "Rust only", size=9, bold=True)
-    for x in (10, 13):
-        ax.axvline(x, color="white", linewidth=3)
-    for j, (_, title) in enumerate(columns):
-        label(j + 0.5, -0.75, title.replace(" ", "\n"), size=8.5, bold=True)
     colors = {
         "steelix": ("#bcf4d0", "S"),
         "ort": ("#ded9fa", "O"),
         "tie": ("#eceff2", "="),
         "missing": ("#ffdea2", "?"),
     }
-    for i, (name, device, batch, scores) in enumerate(rows):
-        if i == 0 or name != rows[i - 1][0]:
-            label(left, i + 0.5, models[name][0], True, 10, True)
-        graphics = "Vulkan" if windows else "WGPU*"
-        label(-2.05, i + 0.5, graphics if device == "GPU" else device, True)
-        label(-0.72, i + 0.5, f"B{batch}")
-        if batch != 1:
-            scores["batch_gain"] = gains[models[name][0], device, batch]
-        for j, (key, _) in enumerate(columns):
-            if key not in scores:
-                continue
-            color, symbol = colors[scores[key]]
-            ax.add_patch(
-                Rectangle(
-                    (j + 0.025, i + 0.04), 0.95, 0.92, facecolor=color, edgecolor="none"
-                )
-            )
-            label(j + 0.5, i + 0.5, symbol, bold=True)
+
+    def grid(section, start, *, checks=False):
+        label(11.5, start - 1.68, "ASan heap", size=9, bold=True)
+        label(15, start - 1.68, "Rust only", size=9, bold=True)
+        ax.vlines((10, 13), start, start + len(section), color="white", linewidth=3)
+        for j, (_, title) in enumerate(columns):
+            label(j + 0.5, start - 0.75, title.replace(" ", "\n"), size=8.5, bold=True)
+        for i, (name, device, batch, scores) in enumerate(section):
+            y = start + i + 0.5
+            if i == 0 or name != section[i - 1][0]:
+                label(left, y, models[name][0], True, 10, True)
+            if checks:
+                for x, valid in zip((-2.25, -1.45), device, strict=True):
+                    label(x, y, {True: "Pass", False: "Diff", None: "?"}[valid], bold=valid is False)
+            else:
+                graphics = "Vulkan" if windows else "WGPU*"
+                label(-2.05, y, graphics if device == "GPU" else device, True)
+                if batch != 1:
+                    scores["batch_gain"] = gains[models[name][0], device, batch]
+            label(-0.72, y, f"B{batch}")
+            for j, (key, _) in enumerate(columns):
+                if key not in scores:
+                    continue
+                color, symbol = colors[scores[key]]
+                ax.add_patch(Rectangle((j + 0.025, y - 0.46), 0.95, 0.92, facecolor=color, edgecolor="none"))
+                label(j + 0.5, y, symbol, bold=True)
+
+    if cuda:
+        label(0, header - 3.5, "Steelix CUDA vs ONNX Runtime CUDA", True, 12, True)
+        counts = Counter(scores["samples_per_second"] for _, _, _, scores in cuda)
+        label(6.25, header - 3.5, "Rate wins", True, 10, True)
+        for x, status, key, title in ((7.7, "steelix", "cuda", "Steelix"), (12, "ort", "ort_cuda", "ONNX Runtime")):
+            width = 2 * counts[status] / len(cuda)
+            ax.add_patch(Rectangle((x, header - 3.82), 2, 0.64, facecolor="#eceff2"))
+            ax.add_patch(Rectangle((x, header - 3.82), width, 0.64, facecolor=latency_plot.COLORS[key]))
+            label(x + 2.15, header - 3.5, f"{title} {counts[status]}/{len(cuda)}", True, 10, True)
+        label(left, header - 1.68, "Output checks", True, 10, True)
+        for x, side in ((-2.25, "S"), (-1.45, "O")):
+            label(x, header - 0.75, side, bold=True)
+        label(-0.72, header - 0.75, "Batch", bold=True)
+        label(left, header - 0.75, "Model", True, bold=True)
+        label(0, header - 1.68, "Diff = failed the output check against ONNX Runtime CPU. All timings count.", True, 9)
+        grid(cuda, header, checks=True)
+        controls = [p["ort_cuda"] for _, groups in results for d, _, p in groups if d == "GPU" and "ort_cuda" in p]
+        if controls and all(r.get("ram") is None and r.get("vram") is None and not r.get("alloc") for r in controls):
+            label(left, -4.4, "ONNX Runtime CUDA did not record RAM, VRAM or allocation counts for this study.",
+                  True, 10, True)
+    grid(rows, 0)
     label(
         left,
         len(rows) + 0.55,
