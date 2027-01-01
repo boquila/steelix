@@ -13,6 +13,9 @@ if not getattr(sys, "frozen", False):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import assets
+import backends
+import config as study_config
+import local_models
 import hardware
 import runner
 import reuse
@@ -32,16 +35,25 @@ def positive(text):
 
 def arguments(argv):
     argv = sys.argv[1:] if argv is None else argv
-    p = argparse.ArgumentParser(prog="steelix-bench", description=__doc__)
+    p = argparse.ArgumentParser(prog="steelix-bench", description=__doc__, allow_abbrev=False,
+                                epilog="Try --models linear --backend steelix-cpu offline, or "
+                                       "--models yolov11n yolo11n-seg --backend steelix-cuda on NVIDIA.")
     mode = p.add_mutually_exclusive_group()
-    mode.add_argument("--check", action="store_true", help="offline hardware and paired inference check")
+    mode.add_argument("--check", action="store_true", help="offline hardware and output check")
+    mode.add_argument("--list-models", action="store_true", help="show model names grouped by study")
     mode.add_argument("--list", action="store_true", help="print the embedded catalog as JSON")
     mode.add_argument("--plan", action="store_true", help="list selected cases and required SHA-256 files")
-    p.add_argument("--study", "--group", nargs="+", choices=(*GROUPS, "all", "smoke"), default=["all"])
-    p.add_argument("--models", nargs="+", help="exact model names within the selected studies")
-    p.add_argument("--batches", nargs="+", default=["all"], help="batch sizes, or all supported sizes")
-    p.add_argument("--backend", choices=("auto", "all", "cpu", "cuda", "vulkan", "both", "gpu"),
-                   help="auto adds supported GPU pairs to CPU. all requires CPU, CUDA and Vulkan")
+    p.add_argument("--config", type=Path, help="JSON settings, overridden by command-line options")
+    p.add_argument("--study", "--group", nargs="+", choices=(*GROUPS, "all", "smoke"))
+    p.add_argument("--models", nargs="+", help="one or more exact names (prefers hub, batch 1)")
+    p.add_argument("--batches", nargs="+", help="batch sizes, or all supported sizes")
+    p.add_argument("--onnx", type=Path, nargs="+", help="standalone ONNX files with one float32 input each")
+    p.add_argument("--shape", type=positive, nargs="+", help="shared input dimensions, batch first")
+    p.add_argument("--input", type=Path, help="raw little-endian float32 input instead of generated data")
+    p.add_argument("--backend", nargs="+", metavar="NAME",
+                   help="one or more workers (steelix-cpu, steelix-cuda, ort-cuda, "
+                        f"steelix-{runner.API.lower()}, ort-{runner.API.lower()}, ort-cpu) or "
+                        "pairs (cpu, cuda, gpu). Default auto selects available pairs")
     graphics = p.add_mutually_exclusive_group()
     graphics.add_argument("--d3d12", action="store_true", help="add the Windows ORT control for every group")
     graphics.add_argument("--vulkan-only", action="store_true", help="omit CUDA and D3D12 in auto mode")
@@ -51,32 +63,35 @@ def arguments(argv):
     for name in ("trials", "runs", "warmup"):
         p.add_argument("--" + name, type=positive, help="override this study's count")
     p.add_argument("--timing-only", action="store_true", help="keep accuracy, skip memory and allocation passes")
-    p.add_argument("--skip-app", action="store_true", help="omit separate Ultralytics application checks")
+    p.add_argument("--skip-app", action="store_true", help="omit separate application and photo checks")
     p.add_argument("--base-url",
                    help="HTTPS mirror or local directory of files named by SHA-256")
     p.add_argument("--cache", type=Path, default=Path(os.environ.get("LOCALAPPDATA",
                    os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache"))) / "steelix-bench")
-    p.add_argument("--resume", action="store_true", help="reuse completed pairs in a matching output JSON")
+    p.add_argument("--resume", action="store_true", help="reuse completed cases in a matching output JSON")
     p.add_argument("--output", "-o", type=Path, help="default: steelix-bench.json, or - for stdout")
     p.add_argument("--expect-gpu", help="fail if the measured adapter name lacks this substring")
     p.add_argument("--allow-software", action="store_true", help="allow software Vulkan for CI only")
     p.add_argument("--asan", type=Path, help="locally installed matching MSVC x64 ASan DLL for heap counts")
+    argv = study_config.expand(argv, p)
     args = p.parse_args(argv)
-    if args.cpu_isa == "avx2" and args.backend in ("gpu", "vulkan", "cuda"):
-        p.error("--cpu-isa avx2 requires CPU measurements")
+    if args.list_models:
+        args.list = True
+    if args.onnx:
+        if args.models or args.study or args.batches or args.check or args.list:
+            p.error("--onnx cannot be combined with --models, --study, --batches, --check or --list")
+        if not args.shape:
+            p.error("--onnx requires --shape, for example --shape 1 3 224 224")
+    elif args.shape or args.input:
+        p.error("--shape and --input require --onnx")
     args.no_arguments = not argv or argv == ["--resume"]
     if args.cpu_isa == "avx2":
         args.no_arguments = all(arg in ("--cpu-isa", "avx2", "--cpu-isa=avx2", "--resume") for arg in argv)
-    if args.backend is None:
-        args.backend = "cpu" if args.cpu_isa == "avx2" else "auto"
-    if args.d3d12 and (os.name != "nt" or args.backend in ("cpu", "cuda")):
-        p.error("--d3d12 requires Windows and GPU measurements")
-    if (args.vulkan_only or args.backend in ("all", "vulkan", "cuda")) and runner.API == "Metal":
-        p.error("CUDA and Vulkan are unavailable on macOS, which uses Metal")
-    if args.vulkan_only and args.backend in ("all", "cuda"):
-        p.error("--vulkan-only conflicts with CUDA")
-    if args.expect_gpu and args.backend == "cpu":
-        p.error("--expect-gpu requires GPU measurements")
+    if not (args.models or args.onnx or args.study or args.batches or args.no_arguments or args.list):
+        if not args.plan or args.backend:
+            args.study = ["smoke"]
+    args.batches = args.batches or (["1"] if args.models else ["all"])
+    backends.configure(args, p)
     if args.threads > 1024:
         p.error("too many threads")
     if args.output is None:
@@ -95,10 +110,17 @@ def arguments(argv):
 def select(catalog, args):
     if args.list:
         return catalog
-    groups = set(args.study)
+    if args.onnx:
+        return local_models.cases(args)
+    groups = set(args.study or ["all"])
     if "all" in groups:
         groups.update(GROUPS)
     models = set(args.models or ())
+    if not args.study and models:
+        groups.add("smoke")
+        # Prefer the self-contained public study when a name occurs in several studies.
+        hub = {c["model"] for c in catalog if c["study"] == "hub"}
+        catalog = [c for c in catalog if c["model"] not in hub or c["study"] == "hub"]
     batches = None if args.batches == ["all"] else {positive(b) for b in args.batches}
     rows = [dict(row) for row in catalog if row["study"] in groups and
             (not models or row["model"] in models) and (batches is None or row["batch"] in batches)]
@@ -107,9 +129,11 @@ def select(catalog, args):
             raise ValueError(f"No matching {field}: {sorted(unknown)}")
     if not rows:
         raise ValueError("No matching cases")
-    if args.skip_app or args.backend == "cuda":
+    if args.skip_app or (args.backend != "auto" and not runner.application_sides({}, args)):
         for case in rows:
             case.pop("app", None)
+            if args.skip_app:
+                case.pop("photo_feed", None)
     return rows
 
 
@@ -165,12 +189,19 @@ def execute(args, report):
     public = build.pop("public_mirror", "")
     mirror_smoke = bool(args.base_url)
     args.base_url = args.base_url or os.environ.get("STEELIX_BENCH_URL") or public
+    backends.package_options(args, build)
     cases = select(catalog, args) if not args.check else []
     previous = json.loads(args.output.read_bytes()) if args.resume and args.output.is_file() else None
     args.reported_passes = set(reuse.reported_passes(previous))
     fixture = next(c for c in catalog if c["study"] == "smoke")
     report["build"] = build
+    if args.list_models:
+        names = {study: sorted({c["model"] for c in catalog if c["study"] == study})
+                 for study in (args.study if args.study and "all" not in args.study else ("smoke", *GROUPS))}
+        report.update(status="models", models=names)
+        return 0
     if args.list or args.plan:
+        report["backends"] = ["auto"] if args.backend == "auto" else runner.routes({}, args)
         report.update(status="catalog" if args.list else "plan", cases=cases,
                       files=sorted(set().union(*(assets.required(c) for c in cases))))
         return 0
@@ -180,31 +211,7 @@ def execute(args, report):
                 raise ValueError(f"Packaged file changed: {name}")
     args.hardware = report["hardware"]
     print(f"CPU: {args.hardware['cpu']}", file=sys.stderr)
-    graphics = any(a["type"] != "cpu" or args.allow_software for a in args.hardware["adapters"])
-    device = args.hardware.get("cuda")
-    cuda = bool(device)
-    reason = "No CUDA device 0"
-    if device and (device["driver_api"] < 13000 or device["compute_capability"] < [7, 5]):
-        cuda = False
-        reason = "The CUDA pair needs a CUDA 13 driver and compute capability 7.5 or newer"
-    if args.backend == "auto":
-        if not graphics:
-            report["gpu_skipped"] = f"No eligible {runner.API} adapter"
-        if not cuda and runner.API == "Vulkan":
-            report["cuda_skipped"] = reason
-        if not graphics and args.d3d12:
-            raise RuntimeError("The D3D12 control requires a Vulkan adapter")
-        if cuda and not args.vulkan_only:
-            args.backend = "all" if graphics else "cpu-cuda"
-        else:
-            args.backend = "both" if graphics else "cpu"
-    sides = runner.routes(fixture, args)
-    if args.expect_gpu and args.backend == "cpu":
-        raise RuntimeError("No matching GPU")
-    if "ort-cuda" in sides and not cuda:
-        raise RuntimeError(reason)
-    if "ort-" + runner.API.lower() in sides and not graphics:
-        raise RuntimeError(f"No {runner.API} GPU. Check graphics drivers or use --backend cpu.")
+    sides = backends.resolve(args, report)
     report["backends"] = sides
     args.build = build
     if os.name != "nt":
@@ -219,6 +226,13 @@ def execute(args, report):
     config = {k: getattr(args, k) for k in ("backend", "cpu_isa", "threads", "trials", "runs", "warmup", "d3d12",
                                             "vulkan_only", "timing_only", "skip_app", "allow_software", "expect_gpu")}
     config["asan_sha256"] = args.asan_sha256 = assets.digest(args.asan) if args.asan else None
+    if args.no_arguments and not args.base_url and (
+            (previous and previous.get("selected") == [fixture]) or
+            ((not previous or previous.get("status") == "awaiting_models") and
+             any(not (args.cache / sha).is_file()
+                                  for case in cases for sha in assets.required(case)))):
+        cases = [fixture]
+        print("Running the bundled linear model offline. Use --help to choose other models.", file=sys.stderr)
     report.update(settings=config, selected=cases, results=[], total_cases=len(cases), stages_seconds={})
     if (args.no_arguments and previous and previous.get("schema") == SCHEMA
             and previous.get("build") != build and previous.get("hardware") == args.hardware):
@@ -249,11 +263,18 @@ def execute(args, report):
         report.update(previous, resumed_cases=len(cases))
         print("All requested measurements already exist.", file=sys.stderr)
         return int(report["status"] == "differences")
-    if args.no_arguments and not args.base_url:
-        missing = {sha for case in cases for sha in assets.required(case) if not (args.cache / sha).is_file()}
-        if missing:
-            report.update(status="awaiting_models", missing_files=sorted(missing))
-            print("Model mirror pending. No measurements started.", file=sys.stderr)
+    remaining = [(i, c) for i, c in enumerate(cases)
+                 if not any(r["case"] == c for r in report["results"])]
+    files = [c for _, c in remaining if c["study"] != "local" and
+             (c["study"] != "smoke" or mirror_smoke)]
+    if not args.base_url and files:
+        missing = {sha for case in files for sha in assets.required(case) if not (args.cache / sha).is_file()}
+        unavailable = missing - assets.graph_sources().keys()
+        if unavailable:
+            report.update(status="awaiting_models", missing_files=sorted(missing),
+                          mirror_required=sorted(unavailable))
+            print("These cases need --base-url or cached files. Try --study hub --models yolov11n "
+                  "or --models linear offline. Use --skip-app to omit photo checks.", file=sys.stderr)
             return 2
     with tempfile.TemporaryDirectory(prefix="steelix-bench-") as tmp:
         temp = Path(tmp)
@@ -269,7 +290,7 @@ def execute(args, report):
         args.checked = report["preflight"]["adapter"]
         if "steelix-cpu" in sides:
             isa = report["preflight"]["checks"]["steelix-cpu"]["cpu_isa"]
-            print(f"Steelix CPU {isa} | ONNX Runtime CPU auto", file=sys.stderr)
+            print(f"Steelix CPU {isa}", file=sys.stderr)
         if args.checked:
             print(f"Verified GPU: {args.checked['name']}", file=sys.stderr)
         report["stages_seconds"]["preflight"] = time.monotonic() - start
@@ -277,9 +298,6 @@ def execute(args, report):
             report["status"] = "checked"
             return 0
         start = time.monotonic()
-        remaining = [(i, c) for i, c in enumerate(cases)
-                     if not any(r["case"] == c for r in report["results"])]
-        files = [c for _, c in remaining if c["study"] != "smoke" or mirror_smoke]
         report["assets"] = assets.download(files, args.base_url, args.cache) if files else {"downloaded_bytes": 0}
         report["stages_seconds"]["download"] = time.monotonic() - start
         report["status"] = "running"
@@ -295,7 +313,10 @@ def execute(args, report):
                 with tempfile.TemporaryDirectory(dir=temp) as td:
                     work = Path(td) / "run"
                     offline = case["study"] == "smoke" and not mirror_smoke
-                    assets.stage(case, args.cache, work, args.bundle / "linear.onnx" if offline else None)
+                    if case["study"] == "local":
+                        local_models.stage(case, args, work)
+                    else:
+                        assets.stage(case, args.cache, work, args.bundle / "linear.onnx" if offline else None)
                     result.update(runner.measure(case, work, args, i))
                     if "photo_feed" in case:
                         photos = dict(case, feed=case["photo_feed"])
@@ -316,6 +337,10 @@ def execute(args, report):
                 print(f"ERROR {exc}", file=sys.stderr)
             result["duration_seconds"] = time.monotonic() - start
             report["results"].append(result)
+            for check in (result, result.get("photo_check", {})):
+                for key in ("unsupported", "failures"):
+                    for side, message in check.get(key, {}).items():
+                        print(f"{side}: {message}", file=sys.stderr)
             if "error" not in result:
                 print_result(result)
             done = len(report["results"]) - report["resumed_cases"]
@@ -352,6 +377,10 @@ def main(argv=None):
         if str(args.output) != "-" and args.output.exists():
             # A bad resume or interrupted run must never overwrite a good checkpoint.
             return status
+    if args.list_models and status == 0 and str(args.output) == "-":
+        for study, names in report["models"].items():
+            print(f"{study}: " + " ".join(names))
+        return 0
     if args.no_arguments and "finished_utc" in report:
         return status
     report.update(finished_utc=utc(), invocation_seconds=time.monotonic()-start)

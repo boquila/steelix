@@ -26,7 +26,7 @@ import webgpu_trace
 EXE = ".exe" if os.name == "nt" else ""
 API = "Metal" if sys.platform == "darwin" else "Vulkan"
 # Fresh processes, timed calls, warm-ups, memory samples, allocation samples.
-DEFAULTS = {"smoke": (1, 3, 1, 2, 2), "five": (3, 100, 10, 40, 100),
+DEFAULTS = {"smoke": (1, 3, 1, 2, 2), "local": (1, 10, 2, 5, 5), "five": (3, 100, 10, 40, 100),
             "other": (3, 100, 10, 40, 100), "clouds": (3, 10, 2, 5, 5),
             "hub": (5, 5, 2, 10, 10), "ultralytics": (5, 20, 3, 10, 10)}
 ENV_FLAGS = ("STEELIX_BENCH_CPU_ISA", "SAVE_OUTPUTS", "ORT_PROFILE_PATH", "ORT_WEBGPU_DEFAULTS", "ORT_CPU_NO_OPT",
@@ -41,6 +41,10 @@ class Unsupported(RuntimeError):
 
 
 def routes(case, args):
+    if getattr(args, "sides", None) is not None:
+        if not args.sides:
+            raise ValueError("Select at least one benchmark backend")
+        return list(args.sides)
     sides = []
     if args.backend in ("cpu", "cpu-cuda", "both", "all"):
         sides.extend(["ort-cpu", "steelix-cpu"])
@@ -302,8 +306,12 @@ def profile_errors(case, actual, reference, work):
         row = dict(name=name, shape=list(x.shape), max_abs=float(errors.max(initial=0)),
                    mean_abs=float(errors.mean(dtype=np.float64)) if errors.size else 0.,
                    outside=int(outside.sum()))
+        rows.append(row)
+        if case["study"] == "local":
+            # Local filenames and output names carry no study-specific semantics.
+            continue
         if name == "logits" or (clouds and name in ("masked_scores", "unmasked_scores")) or (
-                not rows and case["model"] in ("silero-vad", "magika")):
+                len(rows) == 1 and case["model"] in ("silero-vad", "magika")):
             def labels(z):
                 return z >= .5 if z.shape[-1] == 1 else z.argmax(-1)
             row["changed_decisions"] = int(np.count_nonzero(labels(x) != labels(y)))
@@ -316,12 +324,11 @@ def profile_errors(case, actual, reference, work):
         if name == "waveform":
             centered = (z - z.mean(axis=-1, keepdims=True, dtype=np.float64) for z in (x, y))
             row["correlation"] = min_cosine(*centered)
-        rows.append(row)
     return rows
 
 
 def differences(case, actual, reference, work=None):
-    if case["study"] in ("clouds", "other"):
+    if case["study"] in ("clouds", "other", "local"):
         return profile_errors(case, actual, reference, work)
     if case["study"] == "ultralytics" and any(v.shape[:1] != (case["batch"],) for v in actual.values()):
         raise ValueError("Unexpected Ultralytics batch size")
@@ -406,20 +413,27 @@ def validate(case, work, args, policies):
 
 
 def application_sides(case, args):
-    sides = ["cpu", "steelix-cpu"]
-    if f"steelix-{API.lower()}" in routes(case, args):
+    selected = routes(case, args)
+    sides = []
+    if "steelix-cpu" in selected:
+        sides.append("steelix-cpu")
+    if f"steelix-{API.lower()}" in selected:
         sides.append("steelix-wgpu")
-    return sides
+    # The stock application supplies the reference for each selected adapter.
+    return ["cpu", *sides] if sides else []
 
 
 def application(case, cache, work, args):
+    sides = application_sides(case, args)
+    if not sides:
+        return {}
     folder = args.bundle / "applications"
     graph = work / (case["model"] + ".onnx")
     link(cache / case["app"], graph)
     names = ("boats", "zidane", "bus") if case["model"].endswith("-obb") else ("bus", "zidane", "boats")
     photos = [folder / (names[i % 3] + ".jpg") for i in range(case["batch"])]
     result = {}
-    for side in application_sides(case, args):
+    for side in sides:
         exe = folder / (("stock" if side == "cpu" else "adapter") + EXE)
         binaries = reuse.identity(args, exe, side)
         images = [args.build["files_sha256"][f"applications/{p.name}"] for p in photos]
@@ -487,7 +501,7 @@ def ratios_for(measurements):
 
 
 def complete(result, args):
-    """Only reuse entire pairs with the requested raw trials and separate passes."""
+    """Only reuse the selected backends with all requested trials and separate passes."""
     case = result["case"]
     expected = settings(case, args)
     sides = set(routes(case, args))
@@ -502,9 +516,11 @@ def complete(result, args):
             return False
         if "app" in case:
             app = result["application"]
-            check_cpu_isa(app["steelix-cpu"], args.cpu_isa)
-            if any(app[s]["batch"] != case["batch"] for s in application_sides(case, args)):
+            if set(app) != set(application_sides(case, args)) or any(
+                    row["batch"] != case["batch"] for row in app.values()):
                 return False
+            if "steelix-cpu" in app:
+                check_cpu_isa(app["steelix-cpu"], args.cpu_isa)
         if "photo_feed" in case and not sides <= result["photo_check"]["checks"].keys():
             return False
         for side, values in data.items():

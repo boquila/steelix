@@ -17,6 +17,11 @@ NAME = "steelix-bench" + (".exe" if os.name == "nt" else "")
 PLATFORM = {"win32": "windows-x64", "linux": "linux-x64", "darwin": "macos-arm64"}[sys.platform]
 
 
+COMPACT = os.environ.get("STEELIX_BENCH_COMPACT") == "1"
+if COMPACT:
+    PLATFORM += "-compact"
+
+
 class PackagedBinary(unittest.TestCase):
     def setUp(self):
         d = tempfile.TemporaryDirectory()
@@ -44,13 +49,45 @@ class PackagedBinary(unittest.TestCase):
 
 
 class Distribution(PackagedBinary):
+    def test_standalone(self):
+        """Only the unzipped executable is needed to plan and check a single backend."""
+        backend = "steelix-metal" if sys.platform == "darwin" else "steelix-cuda"
+        plan = self.invoke("--plan", "--models", "linear", "--backend", backend)
+        self.assertEqual(plan["backends"], [backend])
+        self.assertEqual([case["model"] for case in plan["cases"]], ["linear"])
+        self.assertEqual(list(self.root.iterdir()), [self.exe])
+
+        report = self.invoke("--check", "--backend", "steelix-cpu")
+        self.assertEqual(report["status"], "checked")
+        self.assertEqual(report["backends"], ["steelix-cpu"])
+        self.assertEqual(report["results"], [])
+        probe = report["preflight"]
+        self.assertFalse(probe["different"])
+        self.assertEqual(set(probe["checks"]), {"steelix-cpu", "ort-cpu"})
+        self.assertEqual(probe["checks"]["steelix-cpu"]["outputs"][0]["max_abs"], 0)
+        self.assertNotIn("measurements", probe)
+
+        # Launch as a user would by double-clicking a configured executable.
+        shutil.copyfile(ROOT / "tests/fixtures/linear.onnx", self.root / "example.onnx")
+        settings = dict(onnx="example.onnx", shape=[1, 2], backend="steelix-cpu", cache="cache",
+                        trials=1, runs=1, warmup=1, timing_only=True)
+        (self.root / "steelix-bench.config.json").write_text(json.dumps(settings))
+        proc = subprocess.run([self.exe], cwd=self.root, capture_output=True, timeout=180)
+        self.assertEqual(proc.returncode, 0, proc.stderr.decode(errors="replace"))
+        study = json.loads((self.root / "steelix-bench.json").read_bytes())
+        case, = study["results"]
+        self.assertEqual(case["case"]["study"], "local")
+        self.assertEqual(list(case["measurements"]), ["steelix-cpu"])
+        self.assertEqual(study["assets"]["downloaded_bytes"], 0)
+
     def test_scopes(self):
         plan = self.invoke("--plan")
         self.assertEqual(len(plan["cases"]), 535)
-        self.assertEqual(sum("app" in c for c in plan["cases"]), 276)
+        self.assertEqual(sum("app" in c for c in plan["cases"]), 0 if COMPACT else 276)
         self.assertEqual(sum("photo_feed" in c for c in plan["cases"]), 2)
         self.assertTrue(all(len(key) == 64 for key in plan["files"]))
-        self.assertEqual(len(plan["files"]), 529)
+        if not COMPACT:
+            self.assertEqual(len(plan["files"]), 529)
 
     def test_explicit_scopes(self):
         self.assertEqual(len(self.invoke("--plan", "--group", "hub", "--batches", "2")["cases"]), 36)

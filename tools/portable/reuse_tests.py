@@ -17,13 +17,13 @@ import reuse
 import runner
 
 
-class Restart(unittest.TestCase):
+class SimulatedWorkers(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
         self.enterContext(chdir(tmp.name))
-        self.enterContext(redirect_stderr(StringIO()))
+        self.log = self.enterContext(redirect_stderr(StringIO()))
         self.enterContext(patch.dict(os.environ, LOCALAPPDATA=tmp.name, STEELIX_BENCH_URL=""))
         self.enterContext(patch.object(cli, "BUNDLE", self.root))
         self.enterContext(patch.object(runner, "API", "Vulkan"))
@@ -43,22 +43,26 @@ class Restart(unittest.TestCase):
                 self.manifest["files_sha256"][path.relative_to(self.root).as_posix()] = cli.assets.digest(path)
         self.output = self.root / "steelix-bench.json"
         self.cache = self.args.cache
-        self.cache.mkdir()
         shutil.copyfile(ROOT / "tests/fixtures/linear.onnx", "linear.onnx")
-        shutil.copyfile("linear.onnx", self.cache / self.case["graph"])
-        (self.cache / self.case["feed"]).write_bytes(bytes.fromhex("0000803f00000040"))
         self.calls = []
         self.interrupt = None
-        self.fail = None
+        self.fail_call = None
         self.enterContext(patch.object(runner, "_run", side_effect=self.worker))
         self.enterContext(patch.object(runner.webgpu_trace, "validate"))
         self.enterContext(patch.object(runner, "DEFAULTS", dict(runner.DEFAULTS, five=(2, 1, 1, 1, 1))))
 
+    def seed_study(self):
+        self.cache.mkdir()
+        shutil.copyfile("linear.onnx", self.cache / self.case["graph"])
+        (self.cache / self.case["feed"]).write_bytes(bytes.fromhex("0000803f00000040"))
+
     def worker(self, case, side, mode, runs, warmup, work, args, policy, control, shader):
+        self.assertEqual(cli.assets.digest(work / "model.onnx"), case["graph"])
+        self.assertEqual(cli.assets.digest(work / "input.bin"), case["feed"])
         call = (case["model"], side, args.trial, control)
         if self.interrupt == call:
             raise KeyboardInterrupt
-        if self.fail == call:
+        if self.fail_call == call:
             raise RuntimeError("interrupted worker")
         self.assertNotIn(call, self.calls)
         self.calls.append(call)
@@ -77,20 +81,42 @@ class Restart(unittest.TestCase):
             data["allocation_counters"] = dict(allocations=0, reallocations=0, deallocations=0, bytes_allocated=0)
         return data
 
-    def launch(self, expected=0):
+    def launch(self, expected=0, *, args=(), output=None):
         (self.root / "build.json").write_text(json.dumps(self.manifest))
-        self.assertEqual(cli.main([]), expected)
-        return json.loads(self.output.read_bytes())
+        argv = list(args)
+        if output:
+            argv.extend(["--output", output])
+        self.assertEqual(cli.main(argv), expected, self.log.getvalue())
+        return json.loads((Path(output) if output else self.output).read_bytes())
 
-    def test_pending_mirror_does_not_run_smoke(self):
+
+class FreshLaunch(SimulatedWorkers):
+    def test_fresh_launch_runs_bundled_graph_without_mirror(self):
         self.manifest["cases"] = [fixture(), *catalog()]
-        report = self.launch(2)
+        with patch("urllib.request.urlopen", side_effect=AssertionError("network access")):
+            report = self.launch()
+        self.assertEqual(report["status"], "complete")
+        self.assertEqual(report["selected"], [fixture()])
+        self.assertEqual(report["assets"]["downloaded_bytes"], 0)
+        self.assertEqual(set(report["results"][0]["measurements"]), set(self.sides))
+        self.assertEqual({name for name, *_ in self.calls}, {"linear"})
+        self.assertEqual(self.launch(), report)
+
+    def test_explicit_all_requires_missing_files_before_workers(self):
+        self.manifest["cases"] = [fixture(), *catalog()]
+        report = self.launch(2, args=["--study", "all"])
         self.assertEqual(report["status"], "awaiting_models")
         self.assertEqual(report["total_cases"], 535)
         self.assertEqual(len(report["missing_files"]), 529)
         self.assertEqual(set(report["backends"]), {"ort-cpu", "ort-vulkan", "ort-cuda",
                                                    "steelix-cpu", "steelix-vulkan", "steelix-cuda"})
         self.assertEqual(self.calls, [])
+
+
+class Restart(SimulatedWorkers):
+    def setUp(self):
+        super().setUp()
+        self.seed_study()
 
     def test_interruption_then_rebuild_only_changed_worker(self):
         self.interrupt = ("test", "ort-cuda", "timing-1", False)
@@ -118,11 +144,11 @@ class Restart(unittest.TestCase):
             self.assertEqual(row["allocations"]["source"]["revision"], "B" if side.startswith("steelix") else "A")
 
     def test_one_failed_worker_does_not_lose_other_paths(self):
-        self.fail = ("test", "ort-vulkan", "timing-1", False)
+        self.fail_call = ("test", "ort-vulkan", "timing-1", False)
         result = self.launch(2)["results"][0]
         self.assertEqual(len(result["partial_trials"]["ort-vulkan"]), 1)
         self.assertEqual(len(result["measurements"]), 5)
-        self.fail = None
+        self.fail_call = None
         self.assertEqual(self.launch()["passes"]["saved"], 3)
 
     def test_does_not_rerun_after_cache_loss(self):

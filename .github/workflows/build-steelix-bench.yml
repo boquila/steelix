@@ -1,6 +1,13 @@
 name: Build steelix-bench
+run-name: Build steelix-bench (${{ inputs.compact && 'compact' || 'full' }})
 
-on: workflow_dispatch
+on:
+  workflow_dispatch:
+    inputs:
+      compact:
+        description: Small download without ONNX Runtime CUDA, custom Windows Dawn or application checks
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -18,6 +25,8 @@ jobs:
           - { os: macos-15, platform: macos-arm64 }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 120
+    env:
+      STEELIX_BENCH_COMPACT: ${{ inputs.compact && '1' || '0' }}
     steps:
       - name: Fetch source
         shell: bash
@@ -35,7 +44,7 @@ jobs:
       - name: Upload executable ZIP
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          path: .steelix-local/portable-dist/steelix-bench-${{ matrix.platform }}.zip
+          path: .steelix-local/portable-dist/steelix-bench-${{ matrix.platform }}${{ inputs.compact && '-compact' || '' }}.zip
           include-hidden-files: true
           archive: false
           if-no-files-found: error

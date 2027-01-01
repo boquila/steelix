@@ -115,6 +115,9 @@ def run(invoke, case, side, mode, runs, warmup, work, args, policy, control, sha
     verify = mode == "verify"
     binaries = identity(args, runner.worker(side, mode, args), side)
     inputs = {k: v for k, v in case.items() if k not in ("app", "photo_feed")}
+    if case["study"] == "local":
+        # A renamed local file is still the same verified graph and input.
+        inputs.pop("model")
     key = fingerprint(dict(hardware=args.hardware, inputs=inputs, side=side, mode=mode,
                            trial="verify" if verify else args.trial, runs=runs, warmup=warmup,
                            threads=args.threads, policy=policy, control=control, binaries=binaries,

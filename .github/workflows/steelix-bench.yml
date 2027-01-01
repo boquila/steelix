@@ -26,6 +26,4 @@ jobs:
           python3 -m venv .steelix-local/test
           source .steelix-local/test/bin/activate
           python -m pip install numpy==2.4.6 certifi psutil==7.2.2
-          python tools/portable/asset_tests.py
-          python tools/portable/policy_tests.py
-          python tools/portable/reuse_tests.py
+          python -m unittest discover -s tools/portable -p '*_tests.py' -v

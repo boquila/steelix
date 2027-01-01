@@ -1,24 +1,61 @@
 # steelix-bench
 
-**Run the executable with no arguments to write `steelix-bench.json`.** It includes both runtimes, the CUDA libraries and the launcher. You do not need to install Python, a CUDA toolkit or a model manager.
+**[Download the compact ZIP](https://github.com/boquila/steelix/actions/workflows/build-steelix-bench.yml?query=branch%3Asteelix-bench+is%3Asuccess)** for Windows x64, Linux x64 or Apple Silicon. Sign in to GitHub, open a successful compact build and choose your platform under **Artifacts**. Extract the single executable into a writable folder. No Python, CUDA toolkit or source checkout is needed.
 
-**The model mirror is pending.** Until a build includes its URL or the verified files are already cached, a fresh launch writes `awaiting_models` with the missing file hashes. It performs no inference. The full catalog covers 535 cases across 174 model names. Each case uses one model and one supported batch size, the number of inputs in a request.
+**Run it once offline.** Double-click `steelix-bench.exe` on Windows or run `./steelix-bench` in a terminal. On a fresh machine it tests the included `linear` model and writes `steelix-bench.json`. This small model checks the installation. Use a real model to study speed.
 
-| Operating system | How to start after extracting the ZIP |
+## Choose models and backends
+
+Run these commands from the extracted folder. In PowerShell, use `.\steelix-bench.exe` in place of `./steelix-bench`.
+
+| Goal | Command |
 | --- | --- |
-| Windows x64 | Double-click `steelix-bench.exe` in a writable folder |
-| Linux x64 | Run `./steelix-bench` from the extracted folder |
-| Apple Silicon | Run `./steelix-bench` from Terminal. The graphics paths use Metal. |
+| See models that download directly | `./steelix-bench --list-models --study hub` |
+| Time one model on Steelix CUDA | `./steelix-bench --models dinov3-vits16 --backend steelix-cuda -o cuda.json` |
+| Add another model and Steelix CPU | `./steelix-bench --models dinov3-vits16 yolov11n --backend steelix-cuda steelix-cpu -o both.json` |
+| Compare Steelix with ONNX Runtime on CUDA using the full ZIP | `./steelix-bench --models dinov3-vits16 --backend cuda -o pair.json` |
+| Try a local file on both CPU backends | `./steelix-bench --onnx model.onnx --shape 1 3 224 224 --backend cpu -o local.json` |
 
-On Windows and Linux with a compatible NVIDIA GPU, the default launch selects all six paths. GPU drivers must already be installed. The CUDA pair requires a CUDA 13 capable driver and compute capability 7.5 or newer. The report identifies missing devices, unsupported graphs and unavailable counters.
+Only the selected backends are timed. ONNX Runtime CPU checks the answers even for a Steelix-only run. Add `--plan` to preview a selection offline. Add `--timing-only` to skip memory and allocation measurements.
+
+**Send a study to another machine** by putting this optional `steelix-bench.config.json` next to the executable and launching it without arguments.
+
+```json
+{
+  "models": ["dinov3-vits16", "yolov11n"],
+  "backend": ["steelix-cuda"],
+  "batches": [1],
+  "output": "my-study.json"
+}
+```
+
+Edit the lists or override a setting with `./steelix-bench --config steelix-bench.config.json --backend steelix-cpu -o cpu.json`. File paths in JSON are relative to that file. A launch without arguments looks in the working folder first, then beside the executable.
+
+<details>
+<summary>Model sources and input shapes</summary>
+
+- The 36 Hub models download on demand. The launcher checks each graph and its generated input against recorded SHA-256 hashes. A model name alone prefers Hub and batch 1, one input per request. Use `--batches 1 4 8` or `--batches all` for more sizes. Two optional batch-4 photo checks need additional files. Use `--skip-app` to omit photo and application checks.
+- For local files, `--onnx a.onnx b.onnx --shape 1 3 224 224` requires standalone graphs with the same single float32 input shape, batch size first. Use `--input data.bin` for raw little-endian float32 values. Otherwise the launcher generates identical repeatable inputs for both graphs. Use representative data for accuracy studies.
+- The full catalog covers 535 cases across five studies. Use `--study` to select a specific study when names overlap. Some studies need a verified cache or `--base-url` mirror. `--study all` lists missing hashes in the report before starting work. A launch without options retains the full study when a mirror is configured or its files are already cached.
+
+</details>
+
+<details>
+<summary>Backends and GPU requirements</summary>
 
 | Device | Steelix runtime | ONNX Runtime |
 | --- | --- | --- |
-| CPU | Steelix CPU | ONNX Runtime CPU |
-| NVIDIA CUDA | Steelix CUDA | ONNX Runtime CUDA |
-| Vulkan | Steelix WGPU (Vulkan) | ONNX Runtime WebGPU (Dawn Vulkan) |
+| CPU | `steelix-cpu` | `ort-cpu` |
+| NVIDIA CUDA on Windows and Linux | `steelix-cuda` | `ort-cuda` in the full ZIP |
+| Vulkan on Windows and Linux | `steelix-vulkan` (WGPU) | `ort-vulkan` (WebGPU), full ZIP required on Windows |
+| Metal on Apple Silicon | `steelix-metal` (WGPU) | `ort-metal` (WebGPU) |
+| Direct3D 12 on Windows | | `ort-d3d12` (WebGPU) |
 
-**Run the same file again to resume.** Each finished pass is saved before the next worker starts. Keep the report and the per-user `steelix-bench` cache together. The cache lives under `%LOCALAPPDATA%` on Windows and `$XDG_CACHE_HOME` or `~/.cache` elsewhere. If both are deleted, the program has no record of earlier work.
+GPU drivers must already be installed. Steelix CUDA needs a CUDA 12 capable driver and compute capability 7.5 or newer. ONNX Runtime CUDA needs a CUDA 13 capable driver. The full ZIP also includes separate application checks.
+
+</details>
+
+**Run again to resume** with the same sidecar or add `--resume` to the same command. Choose a new output file when changing the study. Matching measurements carry over through the per-user `steelix-bench` cache in `%LOCALAPPDATA%` on Windows and `$XDG_CACHE_HOME` or `~/.cache` elsewhere. Keep the report and cache together.
 
 The launcher verifies the files, machine, drivers and settings before reusing a result. It tracks the actual worker and library hashes separately. A new launcher revision or a changed Steelix worker leaves matching ONNX Runtime measurements intact. The original times, dates and revisions stay attached to each pass. A changed build archives the old report beside the new one.
 
@@ -45,7 +82,7 @@ Exit code 0 indicates success, 1 indicates output differences and 2 indicates mi
 <details>
 <summary>Prepare a build or inspect its catalog</summary>
 
-Run the [manual build workflow](.github/workflows/build-steelix-bench.yml) on this branch to produce a ZIP for each platform. The workflow tests the catalog and simulated workers without running inference. Local builders can use `pwsh -File tools/portable/build.ps1`. Build outputs go to `.steelix-local/portable-dist/`.
+Run the [manual build workflow](.github/workflows/build-steelix-bench.yml) on this branch. Select `compact` for smaller ZIPs. The workflow tests simulated workers, extracts the executable into an empty folder, checks a known result and runs a local CPU study from a configuration file.
 
 Set the public HTTPS mirror once in [`PUBLIC_MIRROR`](tools/portable/catalog.py) or in the GitHub Actions variable `STEELIX_BENCH_PUBLIC_URL` before building. The address is embedded in the binary. Keep credentials out of it. Serve each object at `<base-url>/<sha256>` with no extension. The [mirror helper](tools/portable/mirror.py) can prepare files from study caches on the build machine.
 

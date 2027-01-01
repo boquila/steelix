@@ -3,21 +3,16 @@ from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import math
-import http.client
 from pathlib import Path
 import shutil
-import ssl
 import sys
 import tempfile
-import time
-import urllib.error
 import urllib.parse
-import urllib.request
 
-import certifi
 import numpy as np
 
 from catalog import SMOKE_INPUT
+from sources import graph_sources, transfer
 
 
 def digest(path):
@@ -36,17 +31,19 @@ def fetch(base, cache, sha):
     dest = cache / sha
     if dest.is_file() and digest(dest) == sha:
         return 0
-    if not base:
+    source = None if base else graph_sources().get(sha)
+    if not base and not source:
         issue = "SHA-256 mismatch" if dest.is_file() else "Missing file"
         raise ValueError(f"{issue} in cache for {sha}. No model mirror configured. "
                          "Set --base-url to a directory or HTTPS mirror, or run --study smoke offline.")
-    remote = urllib.parse.urlsplit(base).scheme in ("https", "http")
+    if base and urllib.parse.urlsplit(base).scheme in ("https", "http"):
+        source = base.rstrip("/") + "/" + sha
     # A temporary file per transfer avoids cross-talk between concurrent invocations.
     with tempfile.NamedTemporaryFile(dir=cache, delete=False) as out:
         tmp = Path(out.name)
         try:
-            if remote:
-                size = transfer(base.rstrip("/") + "/" + sha, out, sha)
+            if source:
+                size = transfer(source, out, sha)
             else:
                 with (Path(base) / sha).open("rb") as stream:
                     shutil.copyfileobj(stream, out)
@@ -59,36 +56,6 @@ def fetch(base, cache, sha):
         finally:
             out.close()
             tmp.unlink(missing_ok=True)
-
-
-def transfer(source, out, sha):
-    """Retry a broken connection from the last received byte if the server supports ranges."""
-    context = ssl.create_default_context(cafile=certifi.where())
-    transferred = 0
-    for attempt in range(3):
-        offset = out.tell()
-        headers = {"Range": f"bytes={offset}-"} if offset else {}
-        request = urllib.request.Request(source, headers=headers)
-        try:
-            with urllib.request.urlopen(request, context=context, timeout=120) as stream:
-                if stream.status == 206:
-                    if not stream.headers.get("Content-Range", "").startswith(f"bytes {offset}-"):
-                        raise ValueError(f"Unexpected download range for {sha}")
-                else:
-                    out.seek(0)
-                    out.truncate()
-                before = out.tell()
-                while chunk := stream.read(1024 * 1024):
-                    out.write(chunk)
-                    transferred += len(chunk)
-                length = stream.headers.get("Content-Length")
-                if length is not None and out.tell() - before != int(length):
-                    raise ConnectionError("Server closed the connection early")
-                return transferred
-        except (urllib.error.URLError, ConnectionError, TimeoutError, http.client.HTTPException) as exc:
-            if attempt == 2 or (isinstance(exc, urllib.error.HTTPError) and exc.code < 500 and exc.code != 429):
-                raise RuntimeError(f"Download failed for {sha}: {exc}") from exc
-            time.sleep(2**attempt)
 
 
 def download(cases, base, cache):
