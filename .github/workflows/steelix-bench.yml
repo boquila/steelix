@@ -21,9 +21,9 @@ jobs:
           git fetch -q --depth=1 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" "$GITHUB_SHA"
           git checkout -q --detach FETCH_HEAD
 
-      - name: Test with simulated workers
+      - name: Test the native launcher with simulated workers
+        env:
+          RUSTUP_TOOLCHAIN: '1.100.0'
         run: |
-          python3 -m venv .steelix-local/test
-          source .steelix-local/test/bin/activate
-          python -m pip install numpy==2.4.6 certifi psutil==7.2.2
-          python -m unittest discover -s tools/portable -p '*_tests.py' -v
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
+          cargo test --locked --manifest-path tools/portable/Cargo.toml

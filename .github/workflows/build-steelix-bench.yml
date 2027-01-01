@@ -49,7 +49,7 @@ jobs:
           test -f "${driver[0]}"
           echo "STEELIX_BENCH_TEST_VULKAN=${driver[0]}" >> "$GITHUB_ENV"
 
-      - name: Verify the packaged executable in an isolated folder
+      - name: Build the native launcher and verify its ZIP in an isolated folder
         shell: pwsh
         env:
           STEELIX_BENCH_PUBLIC_URL: ${{ vars.STEELIX_BENCH_PUBLIC_URL }}
