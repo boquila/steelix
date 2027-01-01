@@ -20,7 +20,7 @@ The [Steelix CUDA feature build `8f552a0`](https://github.com/boquila/steelix/co
 
 Of 520 additional CUDA cases, only 29 passed both output checks. Steelix CUDA led on throughput in all 29, including 14 where ONNX Runtime CUDA also used CPU operations. The [native run](https://github.com/boquila/steelix/commit/ee897c788b2cfdf5288893dfaeffb8667cc93d6d) retained [20 earlier timings](https://github.com/boquila/steelix/commit/7160c5e165f56e2f91aeab1e0e7db473b473a935) from the same worker.
 
-Run `python tools/plot_bench.py` to redraw the CPU, Vulkan and CUDA plots from saved measurements.
+Run `uv run tools/plot_bench.py` to redraw the CPU, Vulkan and CUDA plots from saved measurements.
 
 <details>
 <summary>Ultralytics by task · CPU, Vulkan and CUDA · batches 1, 4 and 8</summary>
