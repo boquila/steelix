@@ -40,9 +40,11 @@ Edit the lists or override a setting with `./steelix-bench --config steelix-benc
 | Include Steelix CPU, Vulkan and CUDA where available | `./steelix-bench --models dinov3-vits16 --backend steelix-cpu steelix-vulkan steelix-cuda --skip-unavailable -o mixed.json` |
 | Time only available Steelix GPUs | `./steelix-bench --models dinov3-vits16 --backend steelix-vulkan steelix-metal steelix-cuda --skip-unavailable -o gpu.json` |
 
-A GPU-only request never adds CPU timing. If no requested backend remains, the command exits with code 2. `--expect-gpu` still requires a matching GPU. Wrong answers and runtime errors still give a nonzero exit code.
+A GPU-only request never adds CPU timing. If no requested backend remains, the command exits with code 2. `--expect-gpu` still requires a matching GPU. All GPU workers in a study must use the same device. If Vulkan and CUDA choose different GPUs, run them separately with different output files.
 
 `--plan` shows exclusions known from the platform and package. Use `--check` with the same backend options to test the bundled model on live hardware. A successful check or study with skips returns code 0 and status `checked_with_skips` or `complete_with_skips`. Review `skipped_backends` before accepting the report.
+
+An inconclusive device check, such as a timeout, goes in `backend_errors`. With the flag, other workers can still run, but the study returns `incomplete` and exit code 2. Wrong answers and runtime failures still return a nonzero exit code. On resume, the flag rechecks GPU startup. If only the usable workers changed, the launcher archives the old report and reuses matching measurements.
 
 <details>
 <summary>Model sources and input shapes</summary>
@@ -81,7 +83,7 @@ GPU drivers must already be installed. `--backend auto` tries detected paths. Wh
 | Plan traffic | Run `./steelix-bench --config steelix-bench.config.json --plan`. Check the cases, `uncached_files`, `known_graph_bytes` and `mirror_required`. The byte estimate excludes unknown sizes and scratch files. Stage verified files on an internal mirror and stagger starts. |
 | Check a real GPU | Run `./steelix-bench --check --backend steelix-cuda` on a representative NVIDIA machine. This starts fresh workers on a small known graph. Then run the selected models and check the actual device, output differences and missing counters. |
 | Launch a managed study | Use `./steelix-bench --config steelix-bench.config.json --resume` so a missing file fails the launch. |
-| Collect results | Require exit code 0, the pinned revision, intended device, models, batches and status `complete`. Accept `complete_with_skips` only if every omission was expected. A failed retry can leave the previous report intact. Review diagnostics for local file paths before sharing. Stop expansion on a failure, unexpected device or changed answers. |
+| Collect results | Require exit code 0, the pinned revision, intended device, exact models, batches, workers and status `complete`. Match `results[].measurements` to your worker list. Accept `complete_with_skips` only if every omission was expected. A failed retry can leave the previous report intact. Review diagnostics for local file paths before sharing. Stop expansion on a failure, unexpected device or changed answers. |
 
 **Run again to resume** with the same sidecar or add `--resume` to the same command. Choose a new output file when changing the study. Matching measurements carry over through the per-user `steelix-bench` cache in `%LOCALAPPDATA%` on Windows and `$XDG_CACHE_HOME` or `~/.cache` elsewhere. Keep the report and cache together.
 

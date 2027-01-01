@@ -114,8 +114,10 @@ def _device_issue(side, args):
 
 def _automatic(args, report):
     """Auto requests only detected, packaged workers. Preserve the default matched CUDA pair."""
+    # A probe that failed cannot establish absence. Let resolve() report those failures.
+    errors = args.hardware.get("probe_errors", {})
     graphics = runner.expand_backend("gpu")
-    if reason := _device_issue(graphics[0], args):
+    if runner.API.lower() not in errors and (reason := _device_issue(graphics[0], args)):
         report["gpu_skipped"] = reason
         graphics = []
     cuda = []
@@ -123,7 +125,7 @@ def _automatic(args, report):
         for side in runner.expand_backend("cuda"):
             if _package_issue(side, args.compact):
                 continue
-            if reason := _device_issue(side, args):
+            if "cuda" not in errors and (reason := _device_issue(side, args)):
                 report["cuda_skipped"] = reason
             else:
                 cuda.append(side)

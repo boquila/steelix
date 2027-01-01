@@ -156,11 +156,18 @@ class IsolatedProbes(unittest.TestCase):
                    "Try using the full path with constructor syntax." if windows else
                    "libcuda.so.1: cannot open shared object file: No such file or directory")
         loader = "WinDLL" if windows else "CDLL"
-        with patch.object(hardware.c, loader, side_effect=OSError(message)):
+        wrapped = OSError("PyInstaller could not load the driver")
+        wrapped.__cause__ = OSError(message)
+        for error in (OSError(message), wrapped):
+            with patch.object(hardware.c, loader, side_effect=error):
+                self.child("cuda")
+            data = self.inventory("CUDA")
+            self.assertNotIn("probe_errors", data)
+            self.assertEqual(data["warnings"], ["CUDA unavailable: " + message])
+        wrapped.__cause__ = PermissionError("private-path")
+        with patch.object(hardware.c, loader, side_effect=wrapped):
             self.child("cuda")
-        data = self.inventory("CUDA")
-        self.assertNotIn("probe_errors", data)
-        self.assertEqual(data["warnings"], ["CUDA unavailable: " + message])
+        self.assertIn("cannot load", self.inventory("CUDA")["probe_errors"]["cuda"])
 
     def test_cuda_discovery_status_and_identity_failures(self):
         driver = self.enterContext(patch.object(hardware, "_driver")).return_value

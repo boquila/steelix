@@ -74,6 +74,15 @@ class AvailabilityPlan(SimulatedWorkers):
         self.assertIn("GPU", report["error"])
         self.assertFalse(self.calls)
 
+    @patch.object(runner, "API", "Metal")
+    def test_explicit_vulkan_is_never_translated_to_metal(self):
+        args = ["--backend", "vulkan", "cuda", "gpu", "all", "--skip-unavailable", "--plan"]
+        report = self.launch(args=args, output="preview.json")
+        allowed = ["steelix-metal", "ort-metal", "ort-cpu", "steelix-cpu"]
+        excluded = ["steelix-vulkan", "ort-vulkan", "steelix-cuda", "ort-cuda"]
+        self.assert_selection(report, excluded + allowed, allowed)
+        self.assertFalse(self.calls)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

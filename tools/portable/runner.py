@@ -198,8 +198,10 @@ def validate_device(side, data, args):
         raise ValueError("ONNX Runtime did not use Metal")
 
 
-def run(case, side, mode, runs, warmup, work, args, policy, control=False, shader=None, verified=None):
-    data = reuse.run(_run, case, side, mode, runs, warmup, work, args, policy, control, shader, verified)
+def run(case, side, mode, runs, warmup, work, args, policy, control=False, shader=None, verified=None,
+        live_probe=False):
+    data = reuse.run(_run, case, side, mode, runs, warmup, work, args, policy, control, shader,
+                     verified, live_probe)
     validate_device(side, data, args)
     if mode == "verify" and side.startswith("ort-") and side != "ort-cpu":
         webgpu_trace.validate(data, side, gpu=provider(side))
@@ -209,7 +211,7 @@ def run(case, side, mode, runs, warmup, work, args, policy, control=False, shade
 def startup_issue(side, stderr):
     """Only recognize device acquisition errors, never operator, placement or output failures."""
     if side == "steelix-cuda":
-        for marker in ("CUDA driver not found", "could not initialize CUDA device 0",
+        for marker in ("CUDA driver not found", "CUDA_ERROR_NO_DEVICE", "CUDA_ERROR_INSUFFICIENT_DRIVER",
                        "Steelix requires a CUDA 12 or newer driver",
                        "Steelix requires CUDA compute capability 7.5 or newer"):
             if marker in stderr:
@@ -277,7 +279,7 @@ def _run(case, side, mode, runs, warmup, work, args, policy, control=False, shad
                 "unsupported dynamic CUDA operation ", "unsupported CUDA operation ",
                 "unsupported CUDA loop operation ", "unsupported operator ", "tensor exceeds storage limit")):
             raise Unsupported(stderr[-1800:].strip())
-        if probe and (reason := startup_issue(side, stderr)):
+        if probe and proc.returncode == 1 and (reason := startup_issue(side, stderr)):
             raise BackendUnavailable(reason)
         # Only the known Hub broadcasting failure may switch to sample-at-a-time ORT.
         match = BROADCAST_ERROR.search(stderr)
@@ -446,8 +448,12 @@ def validate(case, work, args, policies, preflight=False):
         if side.startswith("ort-") and case["batch"] > 1 and not case.get("native", True):
             policy["sequential"] = True
         try:
-            data = run(case, side, "verify", 1, 1, work, args, policy)
+            live = preflight and args.skip_unavailable and not side.endswith("-cpu")
+            data = run(case, side, "verify", 1, 1, work, args, policy, live_probe=live)
         except Unsupported as exc:
+            if preflight and args.skip_unavailable and not side.endswith("-cpu"):
+                failures[side] = str(exc)
+                continue
             if case["study"] == "smoke" or side == "ort-cpu":
                 raise
             unsupported[side] = str(exc)

@@ -13,11 +13,16 @@ import time
 if not getattr(sys, "frozen", False):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+import hardware
+
+# A driver probe needs neither the model catalog nor the numerical libraries.
+if __name__ == "__main__" and len(sys.argv) == 3 and sys.argv[1] == "--_probe":
+    raise SystemExit(hardware.probe_main(sys.argv[2]))
+
 import assets
 import backends
 import config as study_config
 import local_models
-import hardware
 import runner
 import reuse
 import report_io
@@ -267,6 +272,8 @@ def execute(args, report):
                                             "vulkan_only", "timing_only", "skip_app", "allow_software", "expect_gpu")}
     if args.skip_unavailable:
         config["skip_unavailable"] = True
+        # Application inputs can be dropped below when no eligible worker remains.
+        config["requested_cases_sha256"] = reuse.fingerprint(cases)
     config["asan_sha256"] = args.asan_sha256 = assets.digest(args.asan) if args.asan else None
     report.update(settings=config, selected=cases, results=[], total_cases=len(cases), stages_seconds={})
     prior = read_checkpoint(args, report)
@@ -407,13 +414,17 @@ def checkpoint(args, report, prior):
     if prior is None:
         return None
     startup_error = prior.get("status") == "error" and not prior.get("results")
-    if not startup_error:
+    # The same request, inputs and host may have different usable workers on retry.
+    # Archive the old report and reassemble from verified per-worker passes.
+    changed_subset = (args.skip_unavailable and prior.get("requested_backends") == report["requested_backends"]
+                      and prior.get("backends") != report["backends"])
+    if not (startup_error or changed_subset):
         for field in ("selected", "backends"):
             if prior.get(field) != report[field]:
                 raise ValueError(f"Cannot resume: {field} changed. Use a new --output.")
-    if not startup_error and prior.get("build") == report["build"]:
-        return prior
-    if not startup_error and not args.automatic:
+        if prior.get("build") == report["build"]:
+            return prior
+    if not startup_error and prior.get("build") != report["build"] and not args.automatic:
         raise ValueError("Cannot resume: build changed. Use a new --output.")
     archived = args.output.with_name(f"{args.output.stem}-{reuse.fingerprint(prior)[:16]}.json")
     if not archived.exists():
@@ -459,9 +470,6 @@ def launch(args):
 
 
 def main(argv=None):
-    argv = sys.argv[1:] if argv is None else argv
-    if len(argv) == 2 and argv[0] == "--_probe":
-        return hardware.probe_main(argv[1])
     args = arguments(argv)
     try:
         with report_io.lock(args.output):

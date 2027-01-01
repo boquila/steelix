@@ -106,6 +106,21 @@ class AvailabilityProbe(SimulatedWorkers):
         self.assertIn(self.reason, result["error"])
         self.assertIn("steelix-cpu", result["measurements"])
 
+    def test_cached_startup_success_cannot_mask_changed_outputs(self):
+        self.problem = None
+        first = self.launch(args=self.mixed)
+        self.calls.clear()
+        resumed = self.launch(args=[*self.mixed, "--resume"])
+        self.assertEqual(resumed["results"], first["results"])
+        self.assertEqual(self.calls, [("linear", "steelix-cuda", "verify", False)])
+        self.problem = "wrong outputs"
+        self.calls.clear()
+        failed = self.launch(2, args=self.mixed, output="wrong-output.json")
+        self.assertEqual(failed["status"], "error")
+        self.assertTrue(failed["preflight"]["different"])
+        self.assertFalse(failed["skipped_backends"])
+        self.assertTrue(all(call[2] == "verify" for call in self.calls))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

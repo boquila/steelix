@@ -89,6 +89,9 @@ def _driver(windows, linux):
     try:
         return c.WinDLL(name, winmode=0x800) if os.name == "nt" else c.CDLL(name)
     except OSError as exc:
+        # PyInstaller wraps the system loader's exception in PyInstallerImportError.
+        if isinstance(exc.__cause__, OSError):
+            exc = exc.__cause__
         # Preserve common loader diagnostics that are already in saved inventories.
         missing = {f"{name}: cannot open shared object file: No such file or directory",
                    f"Could not find module '{name}' (or one of its dependencies). "

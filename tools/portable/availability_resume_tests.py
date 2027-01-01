@@ -1,6 +1,8 @@
 """Resume a study with unavailable devices without losing its measured subset."""
+import json
 import unittest
 
+import runner
 from reuse_tests import SimulatedWorkers
 
 
@@ -67,6 +69,63 @@ class AvailabilityResume(SimulatedWorkers):
         self.fail_call = None
         self.calls.clear()
         self.assertEqual(self.partial("--resume")["results"], first["results"])
+
+
+class StartupChange(SimulatedWorkers):
+    """Keep the hardware inventory fixed while a worker changes availability."""
+    requested = ["--models", "test", "--backend", "steelix-cpu", "steelix-cuda", "--skip-unavailable"]
+    startup_error = None
+
+    def setUp(self):
+        super().setUp()
+        self.seed_study()
+
+    def worker(self, case, side, mode, *args):
+        data = super().worker(case, side, mode, *args)
+        if self.startup_error and (case["study"], side, mode) == ("smoke", "steelix-cuda", "verify"):
+            raise self.startup_error
+        return data
+
+    def resume(self, first):
+        self.calls.clear()
+        report = self.launch(args=[*self.requested, "--resume"])
+        self.assertIn(("linear", "steelix-cuda", "verify", False), self.calls)
+        archive, = self.root.glob("steelix-bench-*.json")
+        self.assertEqual(json.loads(archive.read_bytes()), first)
+        self.assertEqual(report["results"][0]["measurements"]["steelix-cpu"],
+                         first["results"][0]["measurements"]["steelix-cpu"])
+        return report
+
+    def test_retry_after_startup_failure_measures_only_recovered_worker(self):
+        self.startup_error = RuntimeError("transient worker exit")
+        first = self.launch(2, args=self.requested)
+        self.assertEqual(first["status"], "incomplete")
+        self.assertIn("steelix-cuda", first["backend_errors"])
+        self.assertEqual(first["backends"], ["steelix-cpu"])
+
+        self.startup_error = None
+        report = self.resume(first)
+        self.assertEqual(report["status"], "complete")
+        self.assertFalse(report.get("backend_errors"))
+        self.assertFalse(report["skipped_backends"])
+        self.assertEqual(report["backends"], ["steelix-cpu", "steelix-cuda"])
+        self.assertEqual(list(report["results"][0]["measurements"]), report["backends"])
+        self.assertCountEqual([c for c in self.calls if c[2] != "verify"],
+                              [("test", "steelix-cuda", trial, False)
+                               for trial in ("timing-0", "timing-1", "memory", "allocations")])
+
+    def test_live_startup_failure_cannot_restore_previous_gpu_success(self):
+        first = self.launch(args=self.requested)
+        self.assertEqual(first["status"], "complete")
+        self.assertIn("steelix-cuda", first["results"][0]["measurements"])
+
+        self.startup_error = runner.BackendUnavailable("CUDA driver initialization failed")
+        report = self.resume(first)
+        self.assertEqual(report["status"], "complete_with_skips")
+        self.assertEqual(report["backends"], ["steelix-cpu"])
+        self.assertEqual(report["skipped_backends"], {"steelix-cuda": str(self.startup_error)})
+        self.assertEqual(list(report["results"][0]["measurements"]), ["steelix-cpu"])
+        self.assertFalse([c for c in self.calls if c[2] != "verify"])
 
 
 if __name__ == "__main__":

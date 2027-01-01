@@ -131,7 +131,8 @@ def source(args, binaries):
                 binary_sha256=binaries["binary"], dependencies_sha256=fingerprint(binaries["libraries"]))
 
 
-def run(invoke, case, side, mode, runs, warmup, work, args, policy, control, shader, verified=None):
+def run(invoke, case, side, mode, runs, warmup, work, args, policy, control, shader, verified=None,
+        live_probe=False):
     import runner
 
     def validate_execution(data):
@@ -164,6 +165,16 @@ def run(invoke, case, side, mode, runs, warmup, work, args, policy, control, sha
             raise ValueError(f"Invalid saved {side} {mode} pass")
         validate_execution(data)
         policy.update(record["policy"])
+        if verify and live_probe:
+            # A prior success can't prove today's driver can start the worker.
+            # Validate fresh tensors without replacing any recorded measurement.
+            current = invoke(case, side, mode, runs, warmup, work, args, policy, control, shader)
+            for field in runner.EXECUTION_FIELDS:
+                if current.get(field) != data.get(field):
+                    raise ValueError(f"{side}: {field} changed since the saved startup check")
+            current["source"] = dict(source(args, binaries), live_probe=True)
+            args.pending = None
+            return current
         if verify:
             args.pending = (key, record, True)
         return data
@@ -215,6 +226,8 @@ def outputs(work, args):
 
 
 def errors(work, args, compare):
+    if args.pending is None:
+        return compare(dict(read_outputs(work)))
     key, record, saved = args.pending
     if not saved:
         record["errors"] = compare(dict(read_outputs(work)))
