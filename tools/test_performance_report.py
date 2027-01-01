@@ -1264,7 +1264,7 @@ class ReportTests(unittest.TestCase):
             report = (out / f"{STEM}.md").read_text(encoding="utf-8")
             self.check_plots(report, out, "performance")
             self.assertIn("[BoquilaHub](hub.md)", report)
-            self.assertIn("python tools/plot_bench.py", report)
+            self.assertIn("uv run tools/plot_bench.py", report)
             self.assertIn("steelix-bench", report)
             self.assertIn("onnx/model.onnx_data", report)
             self.assertIn("INT64 `input_ids` and `attention_mask`", report)

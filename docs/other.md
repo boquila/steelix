@@ -73,4 +73,4 @@ CPU and graphics measurements date from 2026-12-27, 2026-12-28 UTC. The CUDA cha
 
 [Verified models and inputs](../tools/study.json) · [CPU, WGPU and WebGPU trials](other.csv) · [Raw data](other.json.gz) · [Steelix 7ba62e02](https://github.com/boquila/steelix/commit/7ba62e02cc5a99bd493bff7ebacb86eafec7fab7)
 
-Redraw the saved plots with `python tools/plot_bench.py`. For new measurements, use [steelix-bench](../tools/ultralytics/README.md#reproduce-both-studies) with `--study other`.
+Redraw the saved plots with `uv run tools/plot_bench.py`. For new measurements, use [steelix-bench](../tools/ultralytics/README.md#reproduce-both-studies) with `--study other`.

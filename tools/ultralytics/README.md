@@ -7,10 +7,12 @@
 **Redraw all published plots from saved measurements.** Run this command from the repository root.
 
 ```sh
-python tools/plot_bench.py
+uv run tools/plot_bench.py
 ```
 
-Redrawing needs NumPy, Matplotlib and Pillow. To verify the saved plots without changing them, run `python tools/plot_bench.py --check`. This check needs only Pillow beyond the Python standard library. Both commands work offline without a GPU, model files or benchmark executables.
+[uv](https://docs.astral.sh/uv/) sets up the plotting packages on the first run. Add `--check` to verify the saved plots without changing them. Once cached, `uv run --offline tools/plot_bench.py` works without a network connection, GPU, model files or benchmark executables.
+
+If you already have NumPy, Matplotlib and Pillow, `python tools/plot_bench.py` works too. With just Pillow installed, use `python tools/plot_bench.py --check` for verification.
 
 The plots use three CUDA archives. A case is one model and batch size in a study.
 

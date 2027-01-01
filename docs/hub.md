@@ -100,6 +100,6 @@ Steelix CUDA split 16 requests into smaller groups and ONNX Runtime CUDA split 7
 | Reference | ONNX Runtime CPU 1.27.0 for the paired batches. The CUDA runs used CPU references from 1.27.0 and 1.31.0, which agreed within tolerance on these models. The species sample also appeared in training. |
 | — | No measurement. |
 
-Redraw the saved plots with `python tools/plot_bench.py`. For new measurements, use [steelix-bench](../tools/ultralytics/README.md#boquilahub) with `--study hub` or `--study clouds`. [Models and inputs](../tools/study.json)
+Redraw the saved plots with `uv run tools/plot_bench.py`. For new measurements, use [steelix-bench](../tools/ultralytics/README.md#boquilahub) with `--study hub` or `--study clouds`. [Models and inputs](../tools/study.json)
 
 </details>
