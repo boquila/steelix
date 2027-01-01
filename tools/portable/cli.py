@@ -1,5 +1,6 @@
 """Compare Steelix and ONNX Runtime on CPU, CUDA and Vulkan (Metal on Apple Silicon)."""
 import argparse
+from contextlib import ExitStack
 from datetime import datetime, timezone
 import json
 import os
@@ -19,6 +20,8 @@ import local_models
 import hardware
 import runner
 import reuse
+import report_io
+from report_io import write
 
 SCHEMA = "steelix-bench/v2"
 GROUPS = ("five", "hub", "clouds", "other", "ultralytics")
@@ -44,16 +47,16 @@ def arguments(argv):
     mode.add_argument("--list", action="store_true", help="print the embedded catalog as JSON")
     mode.add_argument("--plan", action="store_true", help="list selected cases and required SHA-256 files")
     p.add_argument("--config", type=Path, help="JSON settings, overridden by command-line options")
-    p.add_argument("--study", "--group", nargs="+", choices=(*GROUPS, "all", "smoke"))
-    p.add_argument("--models", nargs="+", help="one or more exact names (prefers hub, batch 1)")
-    p.add_argument("--batches", nargs="+", help="batch sizes, or all supported sizes")
-    p.add_argument("--onnx", type=Path, nargs="+", help="standalone ONNX files with one float32 input each")
+    p.add_argument("--study", "--group", action="extend", nargs="+", choices=(*GROUPS, "all", "smoke"))
+    p.add_argument("--models", action="extend", nargs="+", help="one or more exact names (prefers hub, batch 1)")
+    p.add_argument("--batches", action="extend", nargs="+", help="batch sizes, or all supported sizes")
+    p.add_argument("--onnx", action="extend", type=Path, nargs="+", help="standalone ONNX files with one float32 input each")
     p.add_argument("--shape", type=positive, nargs="+", help="shared input dimensions, batch first")
     p.add_argument("--input", type=Path, help="raw little-endian float32 input instead of generated data")
-    p.add_argument("--backend", nargs="+", metavar="NAME",
+    p.add_argument("--backend", action="extend", nargs="+", metavar="NAME",
                    help="one or more workers (steelix-cpu, steelix-cuda, ort-cuda, "
                         f"steelix-{runner.API.lower()}, ort-{runner.API.lower()}, ort-cpu) or "
-                        "pairs (cpu, cuda, gpu). Default auto selects available pairs")
+                        "pairs (cpu, cuda, gpu). Default CPU. Use auto for detected GPU paths")
     graphics = p.add_mutually_exclusive_group()
     graphics.add_argument("--d3d12", action="store_true", help="add the Windows ORT control for every group")
     graphics.add_argument("--vulkan-only", action="store_true", help="omit CUDA and D3D12 in auto mode")
@@ -73,6 +76,7 @@ def arguments(argv):
     p.add_argument("--expect-gpu", help="fail if the measured adapter name lacks this substring")
     p.add_argument("--allow-software", action="store_true", help="allow software Vulkan for CI only")
     p.add_argument("--asan", type=Path, help="locally installed matching MSVC x64 ASan DLL for heap counts")
+    automatic = not argv
     argv = study_config.expand(argv, p)
     args = p.parse_args(argv)
     if args.list_models:
@@ -87,9 +91,13 @@ def arguments(argv):
     args.no_arguments = not argv or argv == ["--resume"]
     if args.cpu_isa == "avx2":
         args.no_arguments = all(arg in ("--cpu-isa", "avx2", "--cpu-isa=avx2", "--resume") for arg in argv)
-    if not (args.models or args.onnx or args.study or args.batches or args.no_arguments or args.list):
-        if not args.plan or args.backend:
-            args.study = ["smoke"]
+    args.automatic = automatic
+    if args.check and (args.models or args.study or args.batches):
+        p.error("--check only verifies the bundled graph. Use --backend to select devices.")
+    if not (args.models or args.onnx or args.study or args.list):
+        args.study = ["smoke"]
+    if not args.backend and not (args.d3d12 or args.expect_gpu or args.vulkan_only):
+        args.backend = ["cpu"]
     args.batches = args.batches or (["1"] if args.models else ["all"])
     backends.configure(args, p)
     if args.threads > 1024:
@@ -101,6 +109,10 @@ def arguments(argv):
     if args.asan and (os.name != "nt" or not args.asan.is_file()
                       or args.asan.name.lower() != "clang_rt.asan_dynamic-x86_64.dll"):
         p.error("--asan requires a local clang_rt.asan_dynamic-x86_64.dll on Windows")
+    try:
+        study_config.validate_paths(args)
+    except (OSError, ValueError, RuntimeError) as exc:
+        p.error(str(exc))
     args.resume |= args.no_arguments
     args.bundle = BUNDLE
     args.cache = args.cache.resolve()
@@ -127,6 +139,16 @@ def select(catalog, args):
     for requested, field in ((models, "model"), (batches or set(), "batch")):
         if unknown := requested - {row[field] for row in rows}:
             raise ValueError(f"No matching {field}: {sorted(unknown)}")
+    if models and batches:
+        missing = {(model, batch) for model in models for batch in batches}
+        missing.difference_update((row["model"], row["batch"]) for row in rows)
+        if missing:
+            raise ValueError(f"No matching model and batch: {sorted(missing)}")
+    if models and not args.study:
+        for model in sorted(models):
+            studies = {c["study"] for c in rows if c["model"] == model}
+            if len(studies) > 1:
+                raise ValueError(f"Choose --study for {model}: {sorted(studies)}")
     if not rows:
         raise ValueError("No matching cases")
     if args.skip_app or (args.backend != "auto" and not runner.application_sides({}, args)):
@@ -137,27 +159,22 @@ def select(catalog, args):
     return rows
 
 
-def write(path, report):
-    raw = json.dumps(report, allow_nan=False, ensure_ascii=True, separators=(",", ":")) + "\n"
-    if str(path) == "-":
-        print(raw, end="")
-        return
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile("w", dir=path.parent, delete=False, encoding="utf-8") as file:
-        tmp = Path(file.name)
-        file.write(raw)
-    try:
-        tmp.replace(path)
-    finally:
-        tmp.unlink(missing_ok=True)
-
-
 def utc():
     return datetime.now(timezone.utc).isoformat()
 
 
 def print_result(result):
     rows = result["measurements"]
+    if models and batches:
+        missing = {(model, batch) for model in models for batch in batches}
+        missing.difference_update((row["model"], row["batch"]) for row in rows)
+        if missing:
+            raise ValueError(f"No matching model and batch: {sorted(missing)}")
+    if models and not args.study:
+        for model in sorted(models):
+            studies = {c["study"] for c in rows if c["model"] == model}
+            if len(studies) > 1:
+                raise ValueError(f"Choose --study for {model}: {sorted(studies)}")
     if not rows:
         return
     fastest = max(row["summary"]["inputs_per_second"] for row in rows.values())
@@ -171,6 +188,8 @@ def print_result(result):
             name += (" WGPU " if runtime == "steelix" else " WebGPU ") + api
         else:
             name += " CUDA" if backend == "cuda" else " CPU"
+        if result["checks"][side].get("cpu_ops"):
+            name += " + CPU"
         summary = row["summary"]
         rate = summary["inputs_per_second"]
         bar = "#" * max(1, round(18 * rate / fastest))
@@ -181,18 +200,12 @@ def execute(args, report):
     if str(args.output) != "-" and args.output.exists() and not args.resume:
         raise ValueError(f"{args.output} already exists. Use --resume or choose a new --output.")
     build = json.loads((args.bundle / "build.json").read_bytes())
-    if sys.platform == "darwin":
-        # PyInstaller can rewrite Mach-O library paths and ad-hoc signatures.
-        # Identify the workers actually extracted on this Mac in the report.
-        build["files_sha256"] = {name: assets.digest(args.bundle / name) for name in build["files_sha256"]}
     catalog = build.pop("cases")
     public = build.pop("public_mirror", "")
     mirror_smoke = bool(args.base_url)
     args.base_url = args.base_url or os.environ.get("STEELIX_BENCH_URL") or public
     backends.package_options(args, build)
     cases = select(catalog, args) if not args.check else []
-    previous = json.loads(args.output.read_bytes()) if args.resume and args.output.is_file() else None
-    args.reported_passes = set(reuse.reported_passes(previous))
     fixture = next(c for c in catalog if c["study"] == "smoke")
     report["build"] = build
     if args.list_models:
@@ -204,11 +217,25 @@ def execute(args, report):
         report["backends"] = ["auto"] if args.backend == "auto" else runner.routes({}, args)
         report.update(status="catalog" if args.list else "plan", cases=cases,
                       files=sorted(set().union(*(assets.required(c) for c in cases))))
+        if args.plan:
+            sources = assets.graph_sources()
+            required = {key for c in cases if c["study"] != "local" and
+                        (c["study"] != "smoke" or mirror_smoke) for key in assets.required(c)}
+            uncached = {key for key in required if not (args.cache / key).is_file()}
+            report.update(uncached_files=sorted(uncached),
+                          known_graph_bytes=sum(sources[k]["length"] for k in uncached if k in sources),
+                          mirror_required=sorted(uncached - sources.keys()))
         return 0
-    if sys.platform != "darwin":
-        for name, expected in build["files_sha256"].items():
-            if assets.digest(args.bundle / name) != expected:
-                raise ValueError(f"Packaged file changed: {name}")
+    for name, expected in build["files_sha256"].items():
+        actual = assets.digest(args.bundle / name)
+        if actual == expected:
+            continue
+        if sys.platform == "darwin" and (name.endswith(".dylib") or
+                name.startswith(("runners/", "applications/")) and not Path(name).suffix):
+            # PyInstaller rewrites Mach-O paths and signatures on macOS.
+            build["files_sha256"][name] = actual
+        else:
+            raise ValueError(f"Packaged file changed: {name}")
     args.hardware = report["hardware"]
     print(f"CPU: {args.hardware['cpu']}", file=sys.stderr)
     sides = backends.resolve(args, report)
@@ -226,42 +253,17 @@ def execute(args, report):
     config = {k: getattr(args, k) for k in ("backend", "cpu_isa", "threads", "trials", "runs", "warmup", "d3d12",
                                             "vulkan_only", "timing_only", "skip_app", "allow_software", "expect_gpu")}
     config["asan_sha256"] = args.asan_sha256 = assets.digest(args.asan) if args.asan else None
-    if args.no_arguments and not args.base_url and (
-            (previous and previous.get("selected") == [fixture]) or
-            ((not previous or previous.get("status") == "awaiting_models") and
-             any(not (args.cache / sha).is_file() for case in cases for sha in assets.required(case)))):
-        cases = [fixture]
-        print("Running the bundled linear model offline. Use --help to choose other models.", file=sys.stderr)
     report.update(settings=config, selected=cases, results=[], total_cases=len(cases), stages_seconds={})
-    if (args.no_arguments and previous and previous.get("schema") == SCHEMA
-            and previous.get("build") != build and previous.get("hardware") == args.hardware):
-        # Keep the original report with its exact build and measurement dates.
-        archived = args.output.with_name(f"{args.output.stem}-{reuse.fingerprint(previous)[:16]}.json")
-        if not archived.exists():
-            write(archived, previous)
-        if args.reported_passes and not args.db.execute("SELECT 1 FROM passes LIMIT 1").fetchone():
-            raise ValueError("Restore the measurements cache before applying this build. Saved results are intact.")
-        previous = None
-    if previous is not None:
-        for field in ("schema", "build", "hardware", "settings", "selected"):
-            if previous.get(field) != report[field]:
-                raise ValueError(f"Cannot resume: {field} changed. Use a new --output.")
+    previous = checkpoint(args, report)
+    if previous and reuse.confirmed(args, previous):
         for result in previous["results"]:
-            if "error" in result:
-                continue
-            case = result["case"]
-            if case not in cases or any(r["case"] == case for r in report["results"]):
-                raise ValueError("Invalid benchmark checkpoint")
-            if not runner.complete(result, args):
-                print(f"Recovering saved passes for: {case['model']} batch {case['batch']}", file=sys.stderr)
-                continue
-            report["results"].append(result)
+            if "error" not in result and runner.complete(result, args):
+                report["results"].append(result)
     report["resumed_cases"] = len(report["results"])
-
     if previous and len(cases) == len(report["results"]) and previous.get("status") in ("complete", "differences"):
         report.update(previous, resumed_cases=len(cases))
         print("All requested measurements already exist.", file=sys.stderr)
-        return int(report["status"] == "differences")
+        return summarize(report)
     remaining = [(i, c) for i, c in enumerate(cases)
                  if not any(r["case"] == c for r in report["results"])]
     files = [c for _, c in remaining if c["study"] != "local" and
@@ -302,7 +304,7 @@ def execute(args, report):
         report["status"] = "running"
         report["passes"] = args.reuse
         progress = time.monotonic()
-        if str(args.output) != "-":
+        if str(args.output) != "-" and previous is None:
             write(args.output, report)
         for i, case in remaining:
             print(f"{i+1}/{len(cases)} {case['study']} {case['model']} batch {case['batch']}", file=sys.stderr)
@@ -348,45 +350,96 @@ def execute(args, report):
             # Raw passes are durable immediately. Limit rewrites of large reports.
             if str(args.output) != "-" and (done == 1 or done % 10 == 0):
                 write(args.output, report)
-        errors = sum("error" in r for r in report["results"])
-        unsupported = sum(bool(r.get("unsupported") or r.get("photo_check", {}).get("unsupported"))
-                          for r in report["results"])
-        report["unsupported_cases"] = unsupported
-        diffs = sum(bool(r.get("different")) for r in report["results"])
-        report.update(failed_cases=errors, different_cases=diffs, completed_cases=len(cases)-errors,
-                      status="incomplete" if errors or unsupported else "differences" if diffs else "complete")
-        return 2 if errors or unsupported else int(bool(diffs))
+        return summarize(report)
+
+
+def summarize(report):
+    results = report["results"]
+    errors = unsupported = completed = 0
+    for result in results:
+        failed = "error" in result
+        skipped = bool(result.get("unsupported") or result.get("photo_check", {}).get("unsupported"))
+        errors += failed
+        unsupported += skipped
+        completed += not (failed or skipped)
+    diffs = sum(bool(r.get("different")) for r in results)
+    incomplete = completed != report["total_cases"]
+    report.update(failed_cases=errors, unsupported_cases=unsupported, different_cases=diffs,
+                  completed_cases=completed, status="incomplete" if incomplete else
+                  "differences" if diffs else "complete")
+    return 2 if incomplete else int(bool(diffs))
+
+
+def checkpoint(args, report):
+    args.reported_passes = set()
+    if not args.resume or not args.output.is_file():
+        return None
+    prior = json.loads(args.output.read_bytes())
+    if not isinstance(prior, dict) or prior.get("schema") != SCHEMA:
+        raise ValueError("Not a benchmark checkpoint. Choose a new --output.")
+    # A missing GPU or other early failure may precede measurement setup.
+    startup_error = prior.get("status") == "error" and "results" not in prior
+    if not startup_error:
+        for field in ("hardware", "settings", "selected", "backends"):
+            if prior.get(field) != report[field]:
+                raise ValueError(f"Cannot resume: {field} changed. Use a new --output.")
+    args.reported_passes = set(reuse.reported_passes(prior))
+    reuse.require_passes(args, args.reported_passes)
+    if not startup_error and prior.get("build") == report["build"]:
+        return prior
+    if not startup_error and not args.automatic:
+        raise ValueError("Cannot resume: build changed. Use a new --output.")
+    archived = args.output.with_name(f"{args.output.stem}-{reuse.fingerprint(prior)[:16]}.json")
+    if not archived.exists():
+        write(archived, prior)
+    elif json.loads(archived.read_bytes()) != prior:
+        raise ValueError("An existing archive differs. Use a new --output.")
+    return None
+
+
+def launch(args):
+    start = time.monotonic()
+    report = dict(schema=SCHEMA, started_utc=utc())
+    with ExitStack() as stack:
+        if not (args.list or args.plan):
+            if args.check:
+                # A health probe must execute even if there is an identical saved check.
+                args.cache = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="steelix-check-")))
+            stack.enter_context(reuse.session(args))
+            report["hardware"] = hardware.snapshot()
+        try:
+            status = execute(args, report)
+        except (Exception, KeyboardInterrupt) as exc:
+            report.update(status="error", error=str(exc) or type(exc).__name__)
+            print(report["error"], file=sys.stderr)
+            status = 2
+            if str(args.output) != "-" and args.output.exists():
+                return status
+        if args.list_models and status == 0 and str(args.output) == "-":
+            for study, names in report["models"].items():
+                print(f"{study}: " + " ".join(names))
+            return 0
+        if "finished_utc" in report:
+            if args.automatic:
+                return status
+        else:
+            report.update(finished_utc=utc(), invocation_seconds=time.monotonic()-start)
+        if report["status"] in ("complete", "differences", "incomplete") and str(args.output) != "-":
+            reuse.remember(args, report)
+        write(args.output, report)
+        if str(args.output) != "-":
+            print(f"{report['status']}: {args.output}", file=sys.stderr)
+        return status
 
 
 def main(argv=None):
     args = arguments(argv)
-    start = time.monotonic()
-    report = dict(schema=SCHEMA, started_utc=utc())
     try:
-        if args.list or args.plan:
-            status = execute(args, report)
-        else:
-            with reuse.session(args):
-                report["hardware"] = hardware.snapshot()
-                status = execute(args, report)
+        with report_io.lock(args.output):
+            return launch(args)
     except (Exception, KeyboardInterrupt) as exc:
-        report.update(status="error", error=str(exc) or type(exc).__name__)
-        print(report["error"], file=sys.stderr)
-        status = 2
-        if str(args.output) != "-" and args.output.exists():
-            # A bad resume or interrupted run must never overwrite a good checkpoint.
-            return status
-    if args.list_models and status == 0 and str(args.output) == "-":
-        for study, names in report["models"].items():
-            print(f"{study}: " + " ".join(names))
-        return 0
-    if args.no_arguments and "finished_utc" in report:
-        return status
-    report.update(finished_utc=utc(), invocation_seconds=time.monotonic()-start)
-    write(args.output, report)
-    if str(args.output) != "-":
-        print(f"{report['status']}: {args.output}", file=sys.stderr)
-    return status
+        print(f"Benchmark failed: {exc or type(exc).__name__}", file=sys.stderr)
+        return 2
 
 
 if __name__ == "__main__":

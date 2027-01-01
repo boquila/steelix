@@ -321,7 +321,7 @@ fn main() -> Result<()> {
     };
     measurement.print(&device);
     eprintln!("{}", ort::info());
-    if std::env::var_os("SAVE_OUTPUTS").is_some() {
+    if let Some(output_mode) = std::env::var_os("SAVE_OUTPUTS") {
         // Repeat the measured workload after all timers and counters stop.
         // Keep every sample in order, even when ORT runs them one at a time.
         let mut metadata: Vec<(String, Vec<i64>)> = Vec::new();
@@ -332,6 +332,11 @@ fn main() -> Result<()> {
                 // Save labels and masks in the same float storage that Steelix
                 // exposes. Reject lossy integer conversions after timing.
                 use ort::value::TensorElementType;
+                if output_mode == "local-fp32"
+                    && t.dtype().tensor_type() != Some(TensorElementType::Float32)
+                {
+                    return Err(format!("local ONNX output {name} must be float32").into());
+                }
                 let dims = match t.dtype().tensor_type() {
                     Some(TensorElementType::Int64) => {
                         let (dims, labels) = t.try_extract_tensor::<i64>()?;

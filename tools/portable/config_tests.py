@@ -64,16 +64,71 @@ class Configuration(unittest.TestCase):
             self.configure(models="one", resume=False)
             self.assertFalse(arguments([]).resume)
             (self.root / config.DEFAULT).write_text('{"models": "two", "output": "-"}')
-            self.assertEqual(arguments([]).models, ["two"])
+            self.assertEqual(arguments([]).models, ["one"])
             self.assertFalse(arguments([]).resume)
             self.assertIsNone(arguments(["--plan"]).models)
+            self.assertEqual(arguments(["--config", config.DEFAULT]).models, ["two"])
+            self.path.unlink()
+            self.assertIsNone(arguments([]).models)
+        # Source-only invocations still discover a test sidecar in their working folder.
+        self.assertEqual(arguments([]).models, ["two"])
+        self.assertFalse(arguments([]).resume)
+
+    def test_auto_sidecar_rejects_preview_modes(self):
+        for key in ("plan", "list", "list_models", "check"):
+            (self.root / config.DEFAULT).write_text(json.dumps({key: True}))
+            with self.subTest(key=key), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                arguments([])
+            self.assertTrue(getattr(arguments(["--config", config.DEFAULT]), key))
+
+    def test_sidecar_directory_is_not_an_absent_sidecar(self):
+        (self.root / config.DEFAULT).mkdir()
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            arguments([])
 
     def test_preview_keeps_results(self):
         cli = self.configure(models="one", resume=True, output="saved.json")
-        for mode in ("--plan", "--list", "--check"):
+        for mode in ("--plan", "--list", "--list-models", "--check"):
             args = arguments([*cli, mode])
             self.assertFalse(args.resume)
             self.assertEqual(args.output, Path("-"))
+        for output in (["-o", "-"], ["--output=-"], ["-o-"]):
+            args = arguments([*cli, *output])
+            self.assertFalse(args.resume)
+            self.assertEqual(args.output, Path("-"))
+
+    def test_inspection_skips_configured_local_files(self):
+        cli = self.configure(onnx="absent.onnx", shape=[1, 2], input="absent.bin", backend="steelix-cpu",
+                             resume=True, output="saved.json")
+        for mode in ("--check", "--list", "--list-models"):
+            args = arguments([*cli, mode])
+            self.assertIsNone(args.onnx)
+            self.assertIsNone(args.shape)
+            self.assertIsNone(args.input)
+            self.assertEqual(runner.routes({}, args), ["steelix-cpu"])
+            self.assertFalse(args.resume)
+            self.assertEqual(args.output, Path("-"))
+        plan = arguments([*cli, "--plan"])
+        self.assertEqual(plan.onnx, [self.folder / "absent.onnx"])
+        self.assertEqual(plan.shape, [1, 2])
+
+    def test_scalar_duplicates_and_path_collisions(self):
+        cli = self.configure(onnx="a.onnx", shape=[1, 2], output="configured.json")
+        self.assertEqual(arguments([*cli, "-ooverride.json"]).output, Path("override.json"))
+        for argv in (
+            ["--threads", "1", "--threads=2"],
+            [*cli, "--config", str(self.path)],
+            [*cli, "--output=one.json", "-otwo.json"],
+            ["-o", "first.json", "--output", "second.json"],
+            [*cli, "-o", str(self.folder / "a.onnx")],
+            [*cli, "--input", str(self.folder / "a.onnx")],
+            ["--onnx", "a.onnx", "./a.onnx", "--shape", "1", "2"],
+            ["--onnx", "a.onnx", "--shape", "1", "2", "-o", "folder/../a.onnx"],
+            ["--input", "a.bin", "--onnx", "model.onnx", "--shape", "1", "2", "-o", "a.bin"],
+            ["--output", "cache", "--cache", "./cache"],
+        ):
+            with self.subTest(argv=argv), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                arguments(argv)
 
     def test_invalid_settings(self):
         for data in ("[]", "{", '{"models":"one","models":"two"}', '{"models":[]}', '{"study":"bad"}',

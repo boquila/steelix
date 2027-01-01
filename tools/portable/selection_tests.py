@@ -13,6 +13,25 @@ from sources import graph_sources
 
 
 class Selection(SimulatedWorkers):
+    def test_repeated_selectors_and_missing_combinations(self):
+        self.manifest["cases"] = [fixture(), *catalog()]
+        args = ["--plan", "--models", "linear", "--models", "yolov11n",
+                "--backend", "steelix-cuda", "--backend", "ort-cuda"]
+        plan = self.launch(args=args, output="preview.json")
+        self.assertEqual(plan["backends"], ["steelix-cuda", "ort-cuda"])
+        self.assertEqual(len(plan["cases"]), 2)
+        self.assertEqual(len(plan["uncached_files"]), 1)
+        self.assertGreater(plan["known_graph_bytes"], 0)
+        error = self.launch(2, args=[*args, "--batches", "1", "4"], output="missing.json")
+        self.assertIn("linear", error["error"])
+
+    def test_unsupported_is_not_complete(self):
+        report = {"total_cases": 2, "results": [{"unsupported": {"steelix-cuda": "unavailable"}},
+                                               {"photo_check": {"unsupported": {"ort-vulkan": "unavailable"}}}]}
+        self.assertEqual(cli.summarize(report), 2)
+        self.assertEqual(report["unsupported_cases"], 2)
+        self.assertEqual(report["completed_cases"], 0)
+
     def test_compact_build_supports_steelix_cuda_without_provider_libraries(self):
         self.manifest["compact"] = True
         report = self.launch(2, args=["--backend", "cuda"], output="pair.json")
@@ -25,7 +44,7 @@ class Selection(SimulatedWorkers):
 
     def test_compact_plan_omits_application_and_photo_downloads(self):
         self.manifest.update(compact=True, cases=[fixture(), *catalog()])
-        plan = self.launch(args=["--plan"], output="compact-plan.json")
+        plan = self.launch(args=["--plan", "--study", "all"], output="compact-plan.json")
         self.assertEqual(len(plan["cases"]), 535)
         self.assertEqual(len(plan["files"]), 439)
         self.assertFalse(any("app" in c or "photo_feed" in c for c in plan["cases"]))
@@ -33,7 +52,7 @@ class Selection(SimulatedWorkers):
     def test_compact_auto_uses_only_packaged_workers(self):
         self.manifest["compact"] = True
         self.host["cuda"]["driver_api"] = 12000
-        report = self.launch()
+        report = self.launch(args=["--backend", "auto"])
         self.assertIn("steelix-cuda", report["backends"])
         self.assertNotIn("ort-cuda", report["backends"])
         self.assertEqual(list(report["results"][0]["measurements"]), report["backends"])

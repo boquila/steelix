@@ -36,19 +36,54 @@ class PackagedBinary(unittest.TestCase):
                 # Python's extract() ignores the executable bit stored in the ZIP.
                 self.exe.chmod(mode & 0o777)
 
-    def invoke(self, *args, status=0, output="-", env=None, timeout=180):
-        variables = os.environ.copy()
-        for key in ("PYTHONPATH", "PYTHONHOME", "STEELIX_BENCH_URL"):
-            variables.pop(key, None)
-        proc = subprocess.run([self.exe, *args, "--cache", "cache", "-o", output],
-                              cwd=self.root, capture_output=True, timeout=timeout, env=variables | (env or {}))
+    def launch(self, *args, status=0, env=None, timeout=180):
+        # Do not let the build venv, SDKs or runner's cache mask missing dependencies.
+        keep = ("SYSTEMROOT", "WINDIR", "COMSPEC", "TEMP", "TMP", "TMPDIR", "LANG", "LC_ALL")
+        variables = {key: os.environ[key] for key in keep if key in os.environ}
+        variables.update(HOME=str(self.root), XDG_CACHE_HOME=str(self.root / "xdg-cache"),
+                         XDG_STATE_HOME=str(self.root / "xdg-state"), PATH="/usr/bin:/bin",
+                         HTTP_PROXY="http://127.0.0.1:1", HTTPS_PROXY="http://127.0.0.1:1",
+                         NO_PROXY="127.0.0.1,localhost")
+        if os.name == "nt":
+            system = Path(variables["SYSTEMROOT"])
+            variables.update(USERPROFILE=str(self.root), LOCALAPPDATA=str(self.root / "local"),
+                             APPDATA=str(self.root / "roaming"),
+                             PATH=os.pathsep.join((str(system / "System32"), str(system))))
+        proc = subprocess.run([self.exe, *args], cwd=self.root, capture_output=True,
+                              timeout=timeout, env=variables | (env or {}))
         self.assertEqual(proc.returncode, status, proc.stderr.decode(errors="replace"))
+        return proc
+
+    def invoke(self, *args, status=0, output="-", env=None, timeout=180):
+        proc = self.launch(*args, "--cache", "cache", "-o", output, status=status, env=env, timeout=timeout)
         if output != "-":
             self.assertFalse(proc.stdout)
         return json.loads(proc.stdout if output == "-" else (self.root / output).read_bytes())
 
 
 class Distribution(PackagedBinary):
+    def test_offline_launch_and_resume(self):
+        """A default launch must stay offline even when a fleet mirror is configured."""
+        self.assertEqual(list(self.root.iterdir()), [self.exe])
+        env = {"STEELIX_BENCH_URL": str(self.root / "unavailable-mirror")}
+        self.launch(env=env)
+        path = self.root / "steelix-bench.json"
+        report = json.loads(path.read_bytes())
+        self.assertEqual(report["status"], "complete")
+        self.assertEqual(report["assets"]["downloaded_bytes"], 0)
+        self.assertEqual(set(report["backends"]), {"ort-cpu", "steelix-cpu"})
+        case, = report["results"]
+        self.assertEqual(case["case"]["model"], "linear")
+        self.assertEqual(set(case["measurements"]), {"ort-cpu", "steelix-cpu"})
+        for side, data in case["measurements"].items():
+            self.assertEqual(case["checks"][side]["outputs"][0]["max_abs"], 0)
+            self.assertIn("memory", data)
+            self.assertIn("allocations", data)
+        self.launch(env=env)
+        resumed = json.loads(path.read_bytes())
+        self.assertEqual(resumed["finished_utc"], report["finished_utc"])
+        self.assertEqual(resumed["results"], report["results"])
+
     def test_standalone(self):
         """Only the unzipped executable is needed to plan and check a single backend."""
         backend = "steelix-metal" if sys.platform == "darwin" else "steelix-cuda"
@@ -59,6 +94,9 @@ class Distribution(PackagedBinary):
 
         report = self.invoke("--check", "--backend", "steelix-cpu")
         self.assertEqual(report["status"], "checked")
+        if os.environ.get("GITHUB_SHA"):
+            self.assertEqual(report["build"]["revision"], os.environ["GITHUB_SHA"])
+        self.assertEqual(report["build"].get("compact", False), COMPACT)
         self.assertEqual(report["backends"], ["steelix-cpu"])
         self.assertEqual(report["results"], [])
         probe = report["preflight"]
@@ -72,8 +110,7 @@ class Distribution(PackagedBinary):
         settings = dict(onnx="example.onnx", shape=[1, 2], backend="steelix-cpu", cache="cache",
                         trials=1, runs=1, warmup=1, timing_only=True)
         (self.root / "steelix-bench.config.json").write_text(json.dumps(settings))
-        proc = subprocess.run([self.exe], cwd=self.root, capture_output=True, timeout=180)
-        self.assertEqual(proc.returncode, 0, proc.stderr.decode(errors="replace"))
+        self.launch()
         study = json.loads((self.root / "steelix-bench.json").read_bytes())
         case, = study["results"]
         self.assertEqual(case["case"]["study"], "local")
@@ -81,7 +118,7 @@ class Distribution(PackagedBinary):
         self.assertEqual(study["assets"]["downloaded_bytes"], 0)
 
     def test_scopes(self):
-        plan = self.invoke("--plan")
+        plan = self.invoke("--plan", "--study", "all")
         self.assertEqual(len(plan["cases"]), 535)
         self.assertEqual(sum("app" in c for c in plan["cases"]), 0 if COMPACT else 276)
         self.assertEqual(sum("photo_feed" in c for c in plan["cases"]), 0 if COMPACT else 2)
@@ -165,7 +202,8 @@ class Distribution(PackagedBinary):
                                      output=out, status=2), repaired)
 
     def test_mirror(self):
-        args = ["--study", "smoke", "--backend", "cpu", "--timing-only"]
+        args = ["--study", "smoke", "--backend", "steelix-cpu", "--timing-only",
+                "--trials", "1", "--runs", "1", "--warmup", "1"]
         case, = self.invoke(*args, "--plan")["cases"]
         host = self.root / "host"
         host.mkdir()
@@ -216,7 +254,7 @@ FileHandle.standardOutput.write(try JSONEncoder().encode(names))
             report = self.invoke("--check", "--backend", "gpu", status=2)
             self.assertIn("No Metal GPU", report["error"])
             self.skipTest("Host exposes no MTLDevice. Confirmed explicit GPU failure.")
-        report = self.invoke("--study", "smoke")
+        report = self.invoke("--study", "smoke", "--backend", "auto")
         case, = report["results"]
         self.assertEqual(set(case["measurements"]), {"ort-cpu", "steelix-cpu", "ort-metal", "steelix-metal"})
         self.assertIn(case["adapter"], hardware["adapters"])

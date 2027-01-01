@@ -60,5 +60,6 @@ python tools/portable/package.py
 if ($TestInference) {
     python tools/portable/integration.py
 } else {
-    python tools/portable/integration.py Distribution.test_scopes Distribution.test_standalone
+    python tools/portable/integration.py Distribution.test_scopes Distribution.test_standalone `
+        Distribution.test_offline_launch_and_resume Distribution.test_mirror
 }

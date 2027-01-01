@@ -19,7 +19,7 @@ from benchmark_performance import min_cosine, vector_errors
 import heap_counts
 import other
 import reuse
-from study import BROADCAST_ERROR, PROFILE_MODELS, ort_build
+from study import BROADCAST_ERROR, MODELS, PROFILE_MODELS, ort_build
 from ultralytics import accuracy, compare
 import webgpu_trace
 
@@ -135,7 +135,7 @@ def child_env(folder, side=None, cpu_isa="auto"):
     if side in ("ort-cuda", "steelix-cuda"):
         env.pop("WGPU_BACKEND", None)
         if os.name == "nt":
-            env["PATH"] = str(Path(folder).parent / "cuda") + os.pathsep + env["PATH"]
+            env["PATH"] = os.pathsep.join(filter(None, (str(Path(folder).parent / "cuda"), env.get("PATH"))))
     else:
         env["WGPU_BACKEND"] = API.lower()
     if sys.platform == "darwin":
@@ -200,11 +200,14 @@ def _run(case, side, mode, runs, warmup, work, args, policy, control=False, shad
     env["BENCH_WARMUP"] = str(warmup)
     env["__GL_SHADER_DISK_CACHE_PATH"] = str(shader or args.shaders)
     if mode == "heap":
-        env["PATH"] = str(args.asan.parent) + os.pathsep + env["PATH"]
+        env["PATH"] = os.pathsep.join(filter(None, (str(args.asan.parent), env.get("PATH"))))
         env["ASAN_OPTIONS"] = "malloc_context_size=1"
     if verify:
-        env["SAVE_OUTPUTS"] = "1"
+        env["SAVE_OUTPUTS"] = "local-fp32" if runtime == "ort" and case["study"] == "local" else "1"
         (work / "outputs.json").unlink(missing_ok=True)
+        # A missing tensor must never be supplied by a previous worker's answer.
+        for path in work.glob("out[0-9]*.bin"):
+            path.unlink()
     if control:
         env["ORT_CPU_NO_OPT"] = "1"
     if runtime == "ort":
@@ -327,6 +330,27 @@ def profile_errors(case, actual, reference, work):
     return rows
 
 
+def hub_detector(case):
+    if case["study"] == "hub":
+        return MODELS.get(case["model"], {}).get("detector", {}).get("task")
+    return None
+
+
+def hub_dense_errors(task, actual, expected):
+    from benchmark_models import dense_errors
+
+    if task == "objectness":
+        # Older heads have one row per anchor. Class confidence includes objectness.
+        def decode(rows):
+            scores = rows[:, :, 4:5] * rows[:, :, 5:]
+            return np.concatenate((rows[:, :, :4], scores), axis=2).transpose(0, 2, 1)
+
+        actual, expected = decode(actual), decode(expected)
+        task = "detect"
+    outside = ~np.isclose(actual, expected, rtol=1e-4, atol=1e-4)
+    return dense_errors(task, actual, expected, outside)
+
+
 def differences(case, actual, reference, work=None):
     if case["study"] in ("clouds", "other", "local"):
         return profile_errors(case, actual, reference, work)
@@ -334,6 +358,11 @@ def differences(case, actual, reference, work=None):
         raise ValueError("Unexpected Ultralytics batch size")
     task = "segment" if case["study"] == "five" and case["model"] == "yolo26n-seg" else case.get("task")
     results = accuracy.compare(task, actual, reference)
+    detector = hub_detector(case)
+    if detector:
+        shape = (case["batch"], *MODELS[case["model"]]["detector"]["shape"])
+        if "output0" not in reference or reference["output0"].shape != shape:
+            raise ValueError(f"Expected Hub detector output0 with shape {shape}")
     for row in results:
         name = row["name"]
         x, y = actual[name], reference[name]
@@ -342,7 +371,9 @@ def differences(case, actual, reference, work=None):
             row.update(vector_errors(x, y))
         if case["model"] == "SpeciesNetv4.0.0a" or name == "label":
             row["changed_decisions"] = int(np.count_nonzero(x.argmax(-1) != y.argmax(-1)))
-        if case["study"] == "hub" and x.shape[1:] == (300, 6):
+        if detector and name == "output0":
+            row.update(hub_dense_errors(detector, x, y))
+        elif case["study"] == "hub" and x.shape[1:] == (300, 6):
             from benchmark_models import detection_errors
             row.update(detection_errors(x, y), **accuracy.detector_matches(x, y))
     return results

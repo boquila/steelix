@@ -63,6 +63,39 @@ class LocalModels(unittest.TestCase):
         self.file.write_bytes(b"different")
         with self.assertRaisesRegex(ValueError, "graph changed"):
             local_models.stage(case, self.args, self.root / "changed")
+        # All workers continue reading the original bytes after in-place edits.
+        self.assertEqual((work / "model.onnx").read_bytes(), b"graph")
+        self.assertEqual(
+            (work / "input.bin").read_bytes(), np.array([1.0, 2.0], dtype="<f4").tobytes()
+        )
+
+    def test_snapshot_bounds_copy_when_source_grows(self):
+        dest = self.root / "snapshot"
+        with self.assertRaisesRegex(ValueError, "graph changed"):
+            local_models.snapshot(self.file, dest, 3, "graph")
+        self.assertEqual(dest.stat().st_size, 3)
+
+    def test_available_ram_checked_for_generated_and_raw_inputs(self):
+        raw = self.root / "raw.bin"
+        raw.write_bytes(bytes(8))
+        for source in (None, raw):
+            self.args.input = source
+            (case,) = local_models.cases(self.args)
+            with self.subTest(source=source), patch.object(
+                local_models.psutil, "virtual_memory", return_value=SimpleNamespace(available=15)
+            ):
+                with self.assertRaisesRegex(ValueError, "16 bytes.*RAM"):
+                    local_models.cases(self.args)
+                with self.assertRaisesRegex(ValueError, "16 bytes.*RAM"):
+                    local_models.stage(case, self.args, self.root / "work")
+
+    def test_insufficient_scratch_space_prevents_copy(self):
+        (case,) = local_models.cases(self.args)
+        work = self.root / "work"
+        with patch.object(local_models.shutil, "disk_usage", return_value=SimpleNamespace(free=12)):
+            with self.assertRaisesRegex(ValueError, "scratch space"):
+                local_models.stage(case, self.args, work)
+        self.assertEqual(list(work.iterdir()), [])
 
     def test_invalid_requests(self):
         for shape in (None, [], [0], [1, -2], [1_000_000] * 4):

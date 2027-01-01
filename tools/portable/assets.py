@@ -1,9 +1,10 @@
 """Verified, content-addressed model mirror. No executable code comes from the mirror."""
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import hashlib
 import json
 import math
 from pathlib import Path
+import re
 import shutil
 import sys
 import tempfile
@@ -12,7 +13,7 @@ import urllib.parse
 import numpy as np
 
 from catalog import SMOKE_INPUT
-from sources import graph_sources, transfer
+from sources import copy_object, graph_sources, transfer
 
 
 def digest(path):
@@ -36,18 +37,23 @@ def fetch(base, cache, sha):
         issue = "SHA-256 mismatch" if dest.is_file() else "Missing file"
         raise ValueError(f"{issue} in cache for {sha}. No model mirror configured. "
                          "Set --base-url to a directory or HTTPS mirror, or run --study smoke offline.")
-    if base and urllib.parse.urlsplit(base).scheme in ("https", "http"):
-        source = base.rstrip("/") + "/" + sha
-    # A temporary file per transfer avoids cross-talk between concurrent invocations.
-    with tempfile.NamedTemporaryFile(dir=cache, delete=False) as out:
+    if base:
+        url = urllib.parse.urlsplit(str(base))
+        if url.scheme in ("https", "http"):
+            if not url.hostname or url.fragment:
+                raise ValueError("Expected a mirror URL with a host and no fragment")
+            source = url._replace(path=url.path.rstrip("/") + "/" + sha).geturl()
+        elif "://" in str(base):
+            raise ValueError("Expected a local directory or HTTPS mirror")
+    with tempfile.NamedTemporaryFile(dir=cache, prefix=f".steelix-download-{sha}-",
+                                     suffix=".part", delete=False) as out:
         tmp = Path(out.name)
         try:
             if source:
                 size = transfer(source, out, sha)
             else:
                 with (Path(base) / sha).open("rb") as stream:
-                    shutil.copyfileobj(stream, out)
-                size = out.tell()
+                    size = copy_object(stream, out)
             out.close()
             if not size or digest(tmp) != sha:
                 raise ValueError(f"SHA-256 mismatch for {sha}")
@@ -60,12 +66,27 @@ def fetch(base, cache, sha):
 
 def download(cases, base, cache):
     cache.mkdir(parents=True, exist_ok=True)
+    # reuse.session holds the exclusive cache lock. Only reclaim interrupted
+    # transfers in our own namespace, never verified objects or user files.
+    for path in cache.glob(".steelix-download-*.part"):
+        if re.fullmatch(r"\.steelix-download-[0-9a-f]{64}-[a-z0-9_]+\.part", path.name) and path.is_file():
+            path.unlink()
     ids = sorted(set().union(*(required(case) for case in cases)))
+    sources = graph_sources()
+    known = sum(sources[key]["length"] for key in ids if not (cache / key).exists()
+                and isinstance(sources.get(key), dict))
+    if known and shutil.disk_usage(cache).free < known + (64 << 20):
+        raise OSError(f"Insufficient free space in cache for {known} bytes of model downloads")
     total = 0
     with ThreadPoolExecutor(max_workers=4) as pool:
-        for i, size in enumerate(pool.map(lambda key: fetch(base, cache, key), ids), 1):
-            total += size
-            print(f"Verified {i}/{len(ids)} files", file=sys.stderr)
+        pending = [pool.submit(fetch, base, cache, key) for key in ids]
+        try:
+            for i, job in enumerate(as_completed(pending), 1):
+                total += job.result()
+                print(f"Verified {i}/{len(ids)} files", file=sys.stderr)
+        finally:
+            for job in pending:
+                job.cancel()
     return dict(files=len(ids), downloaded_bytes=total)
 
 

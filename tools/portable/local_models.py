@@ -2,13 +2,26 @@
 
 import json
 import math
+import shutil
 from collections import Counter
 from hashlib import sha256
 from pathlib import Path
 
 import numpy as np
 import psutil
-from assets import digest, link
+from assets import digest
+
+
+def input_bytes(shape):
+    size = 4 * math.prod(shape)
+    # The native workers hold both the source bytes and decoded floats while loading.
+    available = psutil.virtual_memory().available
+    if 2 * size > available:
+        raise ValueError(
+            f"--shape needs at least {2 * size} bytes to load the input, "
+            f"only {available} bytes of RAM available"
+        )
+    return size
 
 
 def generated(shape):
@@ -25,6 +38,7 @@ def cases(args):
     shape = args.shape
     if not shape or any(type(d) is not int or d < 1 for d in shape):
         raise ValueError("--onnx needs a positive --shape starting with the batch size")
+    size = input_bytes(shape)
     graphs = {}
     for path in map(Path, args.onnx):
         if not path.is_file() or not path.stat().st_size:
@@ -34,7 +48,6 @@ def cases(args):
             raise ValueError(f"Duplicate ONNX graph: {graphs[key]} and {path}")
         graphs[key] = path
 
-    size = 4 * math.prod(shape)
     if args.input is not None:
         source = Path(args.input)
         if not source.is_file() or source.stat().st_size != size:
@@ -43,11 +56,6 @@ def cases(args):
             )
         feed = digest(source)
     else:
-        # Each worker reads the whole tensor. Catch shape typos before generating it.
-        if size > psutil.virtual_memory().total:
-            raise ValueError(
-                f"--shape requires {size} bytes of generated input, more than system RAM"
-            )
         h = sha256()
         for chunk in generated(shape):
             h.update(chunk)
@@ -69,19 +77,44 @@ def cases(args):
     ]
 
 
+def snapshot(source, dest, size, label):
+    """Isolate all workers from in-place edits, even if the source keeps growing."""
+    with source.open("rb") as src, dest.open("xb") as out:
+        remaining = size
+        while remaining:
+            chunk = src.read(min(remaining, 1 << 20))
+            if not chunk:
+                raise ValueError(f"{label} changed after planning")
+            out.write(chunk)
+            remaining -= len(chunk)
+        if src.read(1):
+            raise ValueError(f"{label} changed after planning")
+
+
 def stage(case, args, work):
+    size = input_bytes(case["shape"])
+    source = args.local_graphs[case["graph"]]
+    graph_size = source.stat().st_size
+    shape_json = json.dumps(case["shape"])
     work.mkdir(parents=True)
+    required = graph_size + size + len(shape_json)
+    free = shutil.disk_usage(work).free
+    if required > free:
+        raise ValueError(
+            f"Local graph and input need {required} bytes of scratch space, "
+            f"only {free} bytes available"
+        )
     graph = work / "model.onnx"
-    link(args.local_graphs[case["graph"]].resolve(), graph)
+    snapshot(source, graph, graph_size, "Local ONNX graph")
     if digest(graph) != case["graph"]:
         raise ValueError(f"Local ONNX graph changed after planning: {case['model']}")
     data = work / "input.bin"
     if args.input is not None:
-        link(Path(args.input).resolve(), data)
+        snapshot(Path(args.input), data, size, "Local FP32 input")
     else:
         with data.open("wb") as stream:
             for chunk in generated(case["shape"]):
                 stream.write(chunk)
     if digest(data) != case["feed"]:
         raise ValueError("Local FP32 input changed after planning")
-    (work / "input-shape.json").write_text(json.dumps(case["shape"]))
+    (work / "input-shape.json").write_text(shape_json, encoding="ascii")

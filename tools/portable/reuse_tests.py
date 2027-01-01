@@ -98,13 +98,44 @@ class FreshLaunch(SimulatedWorkers):
         self.assertEqual(report["status"], "complete")
         self.assertEqual(report["selected"], [fixture()])
         self.assertEqual(report["assets"]["downloaded_bytes"], 0)
-        self.assertEqual(set(report["results"][0]["measurements"]), set(self.sides))
+        self.assertEqual(set(report["results"][0]["measurements"]), {"ort-cpu", "steelix-cpu"})
         self.assertEqual({name for name, *_ in self.calls}, {"linear"})
         self.assertEqual(self.launch(), report)
 
+    def test_cached_catalog_and_mirror_never_expand_a_bare_launch(self):
+        self.seed_study()
+        self.manifest["public_mirror"] = "unused-mirror"
+        report = self.launch()
+        self.assertEqual(report["selected"], [fixture()])
+        self.assertEqual(report["backends"], ["ort-cpu", "steelix-cpu"])
+
+    def test_check_runs_live_and_leaves_existing_cache_alone(self):
+        self.launch()
+        self.calls.clear()
+        report = self.launch(args=["--check"], output="check.json")
+        self.assertEqual(report["status"], "checked")
+        self.assertEqual({side for _, side, *_ in self.calls}, {"ort-cpu", "steelix-cpu"})
+        self.calls.clear()
+        self.fail_call = ("linear", "steelix-cpu", "verify", False)
+        error = self.launch(2, args=["--check"], output="second.json")
+        self.assertEqual(error["status"], "error")
+
+    def test_automatic_retry_after_device_returns(self):
+        Path("steelix-bench.config.json").write_text('{"backend":"steelix-cuda"}')
+        device = self.host.pop("cuda")
+        self.assertEqual(self.launch(2)["status"], "error")
+        self.host["cuda"] = device
+        self.assertEqual(self.launch()["status"], "complete")
+        self.assertEqual(len(list(self.root.glob("steelix-bench-*.json"))), 1)
+
+    def test_existing_unrelated_json_is_preserved(self):
+        self.output.write_text("null")
+        self.assertIsNone(self.launch(2))
+        self.assertFalse(self.calls)
+
     def test_explicit_all_requires_missing_files_before_workers(self):
         self.manifest["cases"] = [fixture(), *catalog()]
-        report = self.launch(2, args=["--study", "all"])
+        report = self.launch(2, args=["--study", "all", "--backend", "auto"])
         self.assertEqual(report["status"], "awaiting_models")
         self.assertEqual(report["total_cases"], 535)
         self.assertEqual(len(report["missing_files"]), 529)
@@ -117,6 +148,7 @@ class Restart(SimulatedWorkers):
     def setUp(self):
         super().setUp()
         self.seed_study()
+        Path("steelix-bench.config.json").write_text('{"study":"all","backend":"auto"}')
 
     def test_interruption_then_rebuild_only_changed_worker(self):
         self.interrupt = ("test", "ort-cuda", "timing-1", False)
@@ -150,6 +182,32 @@ class Restart(SimulatedWorkers):
         self.assertEqual(len(result["measurements"]), 5)
         self.fail_call = None
         self.assertEqual(self.launch()["passes"]["saved"], 3)
+
+    def test_never_trust_edited_timing_or_verdict(self):
+        first = self.launch()
+        trials = first["results"][0]["measurements"]["steelix-cpu"]["timing"]
+        trials[1] = trials[0]
+        first["status"] = "differences"
+        self.output.write_text(json.dumps(first))
+        self.calls.clear()
+        restored = self.launch()
+        rebuilt = restored["results"][0]["measurements"]["steelix-cpu"]["timing"]
+        self.assertEqual(restored["status"], "complete")
+        self.assertNotEqual(rebuilt[0]["source"]["pass_id"], rebuilt[1]["source"]["pass_id"])
+        self.assertFalse(self.calls)
+
+    def test_repeated_resume_after_partial_cache_loss_keeps_checkpoint(self):
+        self.fail_call = ("test", "ort-vulkan", "timing-1", False)
+        first = self.launch(2)
+        key = first["results"][0]["partial_trials"]["ort-vulkan"][0]["source"]["pass_id"]
+        with reuse.session(self.args):
+            with self.args.db:
+                self.args.db.execute("DELETE FROM passes WHERE id=?", (key,))
+        self.fail_call = None
+        self.calls.clear()
+        self.assertEqual(self.launch(2), first)
+        self.assertEqual(self.launch(2), first)
+        self.assertFalse(self.calls)
 
     def test_does_not_rerun_after_cache_loss(self):
         first = self.launch()

@@ -25,7 +25,7 @@ class Policy(unittest.TestCase):
         self.assertTrue(args.no_arguments)
         self.assertEqual(args.backend, "cpu")
         self.assertEqual(arguments(["--cpu-isa=avx2", "--backend", "both"]).backend, "both")
-        self.assertEqual(arguments([]).backend, "auto")
+        self.assertEqual(arguments([]).backend, "cpu")
         key = "STEELIX_BENCH_CPU_ISA"
         with patch.dict(os.environ, {key: "avx2"}):
             self.assertNotIn(key, runner.child_env(".", "steelix-cpu", "auto"))

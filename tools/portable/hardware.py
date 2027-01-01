@@ -1,13 +1,49 @@
-"""Read the host at the start of the run. Do not collect serials, hostnames or account names."""
+"""Read the host without recording serials, hostnames, system IDs or account names."""
 
 import ctypes as c
+import hmac
 import os
 from pathlib import Path
 import platform
+import socket
 import subprocess
 import sys
 
 import psutil
+
+
+def _state_path():
+    if os.name == "nt":
+        root = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData/Local")
+        return root / "steelix-bench-state/install.key"
+    if sys.platform == "darwin":
+        root = Path.home() / "Library/Application Support"
+    else:
+        root = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
+        if not root.is_absolute():
+            root = Path.home() / ".local/state"
+    return root / "steelix-bench/install.key"
+
+
+def _host_id():
+    # Keep the secret separate from movable reports, installations and model caches.
+    # The keyed hostname distinguishes machines sharing a network home directory.
+    try:
+        path = _state_path()
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        try:
+            with open(path, "xb", opener=lambda name, flags: os.open(name, flags, 0o600)) as stream:
+                stream.write(os.urandom(32))
+        except FileExistsError:
+            pass
+        with path.open("rb") as stream:
+            key = stream.read(33)
+        if len(key) != 32:
+            raise OSError("damaged installation key")
+        return hmac.digest(key, socket.gethostname().encode(), "sha256").hex()
+    except (OSError, RuntimeError, UnicodeError):
+        raise RuntimeError("Cannot verify benchmark host. Check the per-user "
+                           "steelix-bench installation key and permissions.") from None
 
 
 def _text(raw):
@@ -99,6 +135,13 @@ def _linux():
         version = path / "module/version"
         drivers.append(dict(module=path.resolve().name,
                             version=version.read_text().strip() if version.exists() else platform.release()))
+    # CUDA compute nodes can have no DRM card. The driver API number alone
+    # does not distinguish NVIDIA driver updates within a CUDA release.
+    nvidia = Path("/sys/module/nvidia/version")
+    if nvidia.is_file():
+        module = dict(module="nvidia", version=nvidia.read_text().strip())
+        if module not in drivers:
+            drivers.append(module)
     return cpu, drivers
 
 
@@ -152,12 +195,15 @@ def cuda():
     if (driver.cuDeviceGetAttribute(c.byref(major), 75, device)
             or driver.cuDeviceGetAttribute(c.byref(minor), 76, device)):
         raise OSError("cannot read CUDA compute capability")
+    bus = c.create_string_buffer(32)
+    if driver.cuDeviceGetPCIBusId(bus, len(bus), device) or not bus.value:
+        raise OSError("cannot identify the PCI location of CUDA device 0")
     return dict(name=_text(name), type="discrete", ordinal=0, driver_api=version.value,
-                compute_capability=[major.value, minor.value])
+                compute_capability=[major.value, minor.value], pci_bus_id=_text(bus))
 
 
 def snapshot():
-    data = dict(os=platform.system(), os_version=platform.version(), architecture=platform.machine(),
+    data = dict(host_id=_host_id(), os=platform.system(), os_version=platform.version(), architecture=platform.machine(),
                 platform=platform.platform(), cpu=platform.processor(), physical_cores=psutil.cpu_count(False),
                 logical_cpus=psutil.cpu_count(), ram_bytes=psutil.virtual_memory().total,
                 adapters=[], display_drivers=[], warnings=[])
@@ -187,7 +233,11 @@ def snapshot():
             data["warnings"].append(str(exc))
     try:
         data["cpu"], data["display_drivers"] = _windows() if os.name == "nt" else _linux()
-        data["available_cpus"] = len(psutil.Process().cpu_affinity())
+    except OSError as exc:
+        data["warnings"].append(str(exc))
+    try:
+        data["cpu_affinity"] = sorted(psutil.Process().cpu_affinity())
+        data["available_cpus"] = len(data["cpu_affinity"])
     except (OSError, psutil.Error, AttributeError) as exc:
         data["warnings"].append(str(exc))
     try:

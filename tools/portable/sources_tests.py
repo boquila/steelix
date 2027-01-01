@@ -3,12 +3,14 @@ from hashlib import sha256
 from io import BytesIO
 from pathlib import Path
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
+from urllib.error import HTTPError
 
 import assets
 from catalog import catalog
-from sources import graph_sources
+from sources import copy_object, graph_sources, retry_delay
 
 
 def response(data, content_range=None):
@@ -80,6 +82,60 @@ class PublicGraphs(unittest.TestCase):
         req = request.call_args.args[0]
         self.assertEqual(req.full_url, f"https://mirror.example/{self.sha}")
         self.assertIsNone(req.get_header("Range"))
+
+    @patch("ssl.create_default_context")
+    @patch("urllib.request.urlopen")
+    def test_signed_directory_and_host_trust(self, request, context):
+        request.return_value = response(b"graph")
+        assets.fetch("https://mirror.example/models/?sig=a%2Bb", self.cache, self.sha)
+        req = request.call_args.args[0]
+        self.assertEqual(req.full_url, f"https://mirror.example/models/{self.sha}?sig=a%2Bb")
+        context.assert_called_once_with()
+        context.return_value.load_verify_locations.assert_called_once()
+
+    @patch("urllib.request.urlopen")
+    def test_mirror_must_match_known_length(self, request):
+        request.return_value = response(b"graph-trailer")
+        with self.assertRaisesRegex(ValueError, "Oversized mirror"):
+            assets.fetch("https://mirror.example/models", self.cache, self.sha)
+        self.assertFalse(list(self.cache.iterdir()))
+
+    @patch("time.sleep")
+    @patch("urllib.request.urlopen")
+    def test_backoff_respects_retry_after(self, request, sleep):
+        request.side_effect = [HTTPError("https://example.org/", 429, "slow down", {"Retry-After": "30"}, None),
+                               response(b"graph", "bytes 3-7/12")]
+        self.assertEqual(assets.fetch("", self.cache, self.sha), 5)
+        delay, = sleep.call_args.args
+        self.assertTrue(30 <= delay <= 40)
+        with patch("time.time", return_value=0):
+            exc = HTTPError("https://example.org/", 503, "", {"Retry-After": "Thu, 01 Jan 1970 00:01:00 GMT"}, None)
+            self.assertTrue(60 <= retry_delay(exc, 1) <= 70)
+            exc.headers["Retry-After"] = "900"
+            self.assertIsNone(retry_delay(exc, 1))
+            exc.close()
+
+    @patch("urllib.request.urlopen")
+    def test_recover_stale_download_only(self, request):
+        stale = self.cache / f".steelix-download-{self.sha}-example.part"
+        unrelated = self.cache / "my-other-file.part"
+        for path in (stale, unrelated):
+            path.write_bytes(b"partial")
+        request.return_value = response(b"graph", "bytes 3-7/12")
+        assets.download([dict(study="hub", graph=self.sha)], "", self.cache)
+        self.assertFalse(stale.exists())
+        self.assertEqual(unrelated.read_bytes(), b"partial")
+        self.assertEqual((self.cache / self.sha).read_bytes(), b"graph")
+
+    @patch("shutil.disk_usage", return_value=SimpleNamespace(free=1024))
+    @patch("urllib.request.urlopen")
+    def test_low_disk_and_slow_stream(self, request, usage):
+        request.return_value = response(b"graph", "bytes 3-7/12")
+        with self.assertRaisesRegex(OSError, "free space"):
+            assets.fetch("", self.cache, self.sha)
+        self.assertFalse(list(self.cache.iterdir()))
+        with self.assertRaisesRegex(RuntimeError, "transfer limit"):
+            copy_object(BytesIO(b"graph"), BytesIO(), deadline=-1)
 
 
 if __name__ == "__main__":

@@ -1,4 +1,5 @@
 """Backend selection, application checks and local graph outputs without hardware."""
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -19,6 +20,56 @@ class SelectedWorkers(unittest.TestCase):
         self.args = SimpleNamespace(threads=1, runs=1, trials=1, warmup=1, timing_only=True,
                                     hardware=dict(cuda=self.gpu, adapters=[self.gpu]),
                                     cpu_isa="auto", expect_gpu=None, allow_software=False)
+
+    def test_hub_detector_decisions_within_element_tolerance(self):
+        for model in ("yolov11n", "yolo11n-seg"):
+            case = dict(study="hub", model=model, batch=1)
+            channels = 84 if model == "yolov11n" else 116
+            ref = np.zeros((1, channels, 8400), dtype=np.float32)
+            ref[0, 4, 0] = .00099
+            ref[0, 4:6, 1] = [.5, .49999]
+            if channels == 116:
+                ref[0, 84, :] = .9  # Mask coefficients are not class scores.
+            actual = ref.copy()
+            actual[0, 4, 0] = .00101
+            actual[0, 5, 1] = .50001
+            row, = runner.differences(case, {"output0": actual}, {"output0": ref})
+            self.assertEqual(row["outside"], 0)
+            self.assertEqual(row["threshold_crossings"], 1)
+            self.assertEqual(row["changed_decisions"], 1)
+            self.assertTrue(runner.differs(case, {"outputs": [row]}))
+            self.assertIsNone(runner.hub_detector(dict(case, study="local")))
+            with self.assertRaisesRegex(ValueError, "shape"):
+                runner.differences(case, {"output0": actual[:, :, :1]}, {"output0": ref[:, :, :1]})
+
+    def test_hub_objectness_weights_class_confidence(self):
+        case = dict(study="hub", model="MDv1000-spruce", batch=1)
+        ref = np.zeros((1, 25200, 8), dtype=np.float32)
+        ref[0, 0, 4:6] = [.00199, .5]
+        actual = ref.copy()
+        actual[0, 0, 4] = .00201
+        row, = runner.differences(case, {"output0": actual}, {"output0": ref})
+        self.assertEqual(row["outside"], 0)
+        self.assertEqual(row["threshold_crossings"], 1)
+        self.assertTrue(runner.differs(case, {"outputs": [row]}))
+
+    def test_fresh_verify_clears_previous_worker_outputs(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(runner, "run_child") as child:
+            work = self.args.shaders = self.args.bundle = Path(tmp)
+            child.return_value = SimpleNamespace(returncode=1, stderr=b"test worker"), None
+            for study, mode in (("local", "local-fp32"), ("hub", "1")):
+                for filename in ("outputs.json", "out0.bin", "out11.bin", "input.bin"):
+                    (work / filename).touch()
+                with self.assertRaisesRegex(RuntimeError, "test worker"):
+                    runner._run({"study": study}, "ort-cpu", "verify", 1, 1, work, self.args, {})
+                self.assertEqual(child.call_args.args[1]["SAVE_OUTPUTS"], mode)
+                self.assertEqual(list(work.iterdir()), [work / "input.bin"])
+
+    def test_cuda_environment_with_no_path(self):
+        with patch.dict(os.environ, {}, clear=True):
+            env = runner.child_env("runners", "steelix-cuda")
+            if os.name == "nt":
+                self.assertEqual(env["PATH"], "cuda")
 
     def test_application_uses_only_selected_adapters(self):
         self.args.sides = []

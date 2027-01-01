@@ -18,6 +18,7 @@
       ]
     },
     "boquilanet-cl": {
+      "detector": {"task": "detect", "shape": [17, 21504]},
       "native": false,
       "source": "https://huggingface.co/boquila/boquilanet-0.1/resolve/main/boquilanet-cl.bq",
       "offset": 361,
@@ -31,6 +32,7 @@
       ]
     },
     "boquilanet-gen": {
+      "detector": {"task": "detect", "shape": [5, 21504]},
       "native": false,
       "source": "https://huggingface.co/boquila/boquilanet-0.1/resolve/main/boquilanet-gen.bq",
       "offset": 152,
@@ -70,6 +72,7 @@
       ]
     },
     "MDv5a": {
+      "detector": {"task": "objectness", "shape": [102000, 8]},
       "native": false,
       "source": "https://huggingface.co/boquila/megadetector-v5/resolve/main/MDv5a.bq",
       "offset": 187,
@@ -83,6 +86,7 @@
       ]
     },
     "MDv5b": {
+      "detector": {"task": "objectness", "shape": [102000, 8]},
       "native": false,
       "source": "https://huggingface.co/boquila/megadetector-v5/resolve/main/MDv5b.bq",
       "offset": 187,
@@ -96,6 +100,7 @@
       ]
     },
     "MDv1000-cedar": {
+      "detector": {"task": "detect", "shape": [7, 8400]},
       "native": true,
       "source": "https://huggingface.co/boquila/megadetector-v1000/resolve/main/MDv1000-cedar.bq",
       "offset": 187,
@@ -109,6 +114,7 @@
       ]
     },
     "MDv1000-larch": {
+      "detector": {"task": "detect", "shape": [7, 8400]},
       "native": false,
       "source": "https://huggingface.co/boquila/megadetector-v1000/resolve/main/MDv1000-larch.bq",
       "offset": 187,
@@ -122,6 +128,7 @@
       ]
     },
     "MDv1000-redwood": {
+      "detector": {"task": "objectness", "shape": [102000, 8]},
       "native": false,
       "source": "https://huggingface.co/boquila/megadetector-v1000/resolve/main/MDv1000-redwood.bq",
       "offset": 187,
@@ -135,6 +142,7 @@
       ]
     },
     "MDv1000-sorrel": {
+      "detector": {"task": "detect", "shape": [7, 18900]},
       "native": false,
       "source": "https://huggingface.co/boquila/megadetector-v1000/resolve/main/MDv1000-sorrel.bq",
       "offset": 187,
@@ -148,6 +156,7 @@
       ]
     },
     "MDv1000-spruce": {
+      "detector": {"task": "objectness", "shape": [25200, 8]},
       "native": false,
       "source": "https://huggingface.co/boquila/megadetector-v1000/resolve/main/MDv1000-spruce.bq",
       "offset": 187,
@@ -161,6 +170,7 @@
       ]
     },
     "MDV6-yolov9c": {
+      "detector": {"task": "detect", "shape": [7, 8400]},
       "native": false,
       "source": "https://huggingface.co/boquila/megadetector-v6/resolve/main/MDV6-yolov9c.bq",
       "offset": 187,
@@ -174,6 +184,7 @@
       ]
     },
     "MDV6-yolov9e": {
+      "detector": {"task": "detect", "shape": [7, 8400]},
       "native": false,
       "source": "https://huggingface.co/boquila/megadetector-v6/resolve/main/MDV6-yolov9e.bq",
       "offset": 187,
@@ -187,6 +198,7 @@
       ]
     },
     "MDV6-yolov9-e-1280": {
+      "detector": {"task": "detect", "shape": [7, 33600]},
       "native": false,
       "source": "https://huggingface.co/boquila/megadetector-v6/resolve/main/MDV6-yolov9-e-1280.bq",
       "offset": 187,
@@ -200,6 +212,7 @@
       ]
     },
     "flat-bugN": {
+      "detector": {"task": "segment", "shape": [37, 21504]},
       "native": false,
       "source": "https://huggingface.co/boquila/flat-bug/resolve/main/flat-bugN.bq",
       "offset": 153,
@@ -213,6 +226,7 @@
       ]
     },
     "flat-bugS": {
+      "detector": {"task": "segment", "shape": [37, 21504]},
       "native": false,
       "source": "https://huggingface.co/boquila/flat-bug/resolve/main/flat-bugS.bq",
       "offset": 153,
@@ -226,6 +240,7 @@
       ]
     },
     "flat-bugM": {
+      "detector": {"task": "segment", "shape": [37, 21504]},
       "native": false,
       "source": "https://huggingface.co/boquila/flat-bug/resolve/main/flat-bugM.bq",
       "offset": 153,
@@ -239,6 +254,7 @@
       ]
     },
     "flat-bugL": {
+      "detector": {"task": "segment", "shape": [37, 21504]},
       "native": false,
       "source": "https://huggingface.co/boquila/flat-bug/resolve/main/flat-bugL.bq",
       "offset": 153,
@@ -252,6 +268,7 @@
       ]
     },
     "yolov11n": {
+      "detector": {"task": "detect", "shape": [84, 8400]},
       "native": false,
       "source": "https://huggingface.co/boquila/yolov11/resolve/main/yolov11n.bq",
       "offset": 1390,
@@ -265,6 +282,7 @@
       ]
     },
     "yolo11n-seg": {
+      "detector": {"task": "segment", "shape": [116, 8400]},
       "native": false,
       "source": "https://huggingface.co/boquila/yolov11/resolve/main/yolo11n-seg.bq",
       "offset": 1391,
@@ -278,6 +296,7 @@
       ]
     },
     "pyronear-yolov8s": {
+      "detector": {"task": "detect", "shape": [5, 21504]},
       "native": false,
       "source": "https://huggingface.co/boquila/pyronear/resolve/main/pyronear-yolov8s.bq",
       "offset": 151,
@@ -291,6 +310,7 @@
       ]
     },
     "pyronear-yolov11s": {
+      "detector": {"task": "detect", "shape": [5, 21504]},
       "native": false,
       "source": "https://huggingface.co/boquila/pyronear/resolve/main/pyronear-yolov11s.bq",
       "offset": 151,
@@ -304,6 +324,7 @@
       ]
     },
     "cfd-yolov12x-1.00": {
+      "detector": {"task": "detect", "shape": [5, 21504]},
       "native": false,
       "source": "https://huggingface.co/boquila/cfd/resolve/main/cfd-yolov12x-1.00.bq",
       "offset": 118,

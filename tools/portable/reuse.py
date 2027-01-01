@@ -47,6 +47,8 @@ def session(args):
         args.db = sqlite3.connect(folder / "passes.sqlite")
         try:
             args.db.execute("CREATE TABLE IF NOT EXISTS passes (id TEXT PRIMARY KEY, body BLOB, checksum TEXT)")
+            args.db.execute("CREATE TABLE IF NOT EXISTS reports (digest TEXT PRIMARY KEY)")
+            args.db.execute("CREATE TABLE IF NOT EXISTS recorded (id TEXT PRIMARY KEY)")
             args.reuse = {"saved": 0, "reused": 0}
             yield
         finally:
@@ -56,6 +58,8 @@ def session(args):
 def load(args, key):
     row = args.db.execute("SELECT body, checksum FROM passes WHERE id=?", (key,)).fetchone()
     if row is None:
+        if args.db.execute("SELECT 1 FROM recorded WHERE id=?", (key,)).fetchone():
+            raise ValueError(f"Missing recorded pass {key}. Restore the measurements cache.")
         return None
     body, checksum = row
     if sha256(key.encode() + body).hexdigest() != checksum:
@@ -67,6 +71,7 @@ def load(args, key):
 def save(args, key, record):
     body = encode(record)
     with args.db:
+        args.db.execute("INSERT OR IGNORE INTO recorded VALUES (?)", (key,))
         args.db.execute("INSERT INTO passes VALUES (?,?,?)",
                         (key, body, sha256(key.encode() + body).hexdigest()))
     args.reuse["saved"] += 1
@@ -82,6 +87,24 @@ def reported_passes(value):
     elif isinstance(value, list):
         for child in value:
             yield from reported_passes(child)
+
+
+def require_passes(args, keys):
+    """Stop before rewriting the only surviving copy of a partial measurement."""
+    for key in keys:
+        row = args.db.execute("SELECT body, checksum FROM passes WHERE id=?", (key,)).fetchone()
+        if row is None or sha256(key.encode() + row[0]).hexdigest() != row[1]:
+            raise ValueError(f"Missing or damaged measurement {key}. Restore the measurements cache.")
+
+
+def remember(args, report):
+    # A report copied or edited independently of this cache cannot attest to a run.
+    with args.db:
+        args.db.execute("INSERT OR IGNORE INTO reports VALUES (?)", (fingerprint(report),))
+
+
+def confirmed(args, report):
+    return args.db.execute("SELECT 1 FROM reports WHERE digest=?", (fingerprint(report),)).fetchone() is not None
 
 
 def identity(args, exe, side):
@@ -118,6 +141,8 @@ def run(invoke, case, side, mode, runs, warmup, work, args, policy, control, sha
     if case["study"] == "local":
         # A renamed local file is still the same verified graph and input.
         inputs.pop("model")
+    if verify and not reference and (task := runner.hub_detector(case)):
+        inputs["detector_check"] = task
     key = fingerprint(dict(hardware=args.hardware, inputs=inputs, side=side, mode=mode,
                            trial="verify" if verify else args.trial, runs=runs, warmup=warmup,
                            threads=args.threads, policy=policy, control=control, binaries=binaries,
