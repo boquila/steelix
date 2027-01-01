@@ -62,16 +62,24 @@ class PackagedBinary(unittest.TestCase):
 
 
 class Distribution(PackagedBinary):
-    def test_offline_launch_and_resume(self):
-        """A default launch must stay offline even when a fleet mirror is configured."""
+    def test_offline_launch_resume_and_skips(self):
+        """Check strict and opt-in handling of unavailable GPUs against the same CPU study."""
         self.assertEqual(list(self.root.iterdir()), [self.exe])
-        env = {"STEELIX_BENCH_URL": str(self.root / "unavailable-mirror")}
+        env = {"STEELIX_BENCH_URL": str(self.root / "unavailable-mirror"), "CUDA_VISIBLE_DEVICES": "-1"}
+        missing = ["steelix-cuda"]
+        if sys.platform == "linux":
+            driver = str(self.root / "nonexistent-vulkan-driver.json")
+            env.update(VK_DRIVER_FILES=driver, VK_ICD_FILENAMES=driver)
+        if sys.platform in ("linux", "darwin"):
+            # Apple has Metal only. A Windows runner may have a working Vulkan driver.
+            missing.append("steelix-vulkan")
+        cpu = ["ort-cpu", "steelix-cpu"]
         self.launch(env=env)
         path = self.root / "steelix-bench.json"
         report = json.loads(path.read_bytes())
         self.assertEqual(report["status"], "complete")
         self.assertEqual(report["assets"]["downloaded_bytes"], 0)
-        self.assertEqual(set(report["backends"]), {"ort-cpu", "steelix-cpu"})
+        self.assertEqual(report["backends"], cpu)
         case, = report["results"]
         self.assertEqual(case["case"]["model"], "linear")
         self.assertEqual(set(case["measurements"]), {"ort-cpu", "steelix-cpu"})
@@ -83,6 +91,42 @@ class Distribution(PackagedBinary):
         resumed = json.loads(path.read_bytes())
         self.assertEqual(resumed["finished_utc"], report["finished_utc"])
         self.assertEqual(resumed["results"], report["results"])
+
+        def request(*args, status=0):
+            # Match the default cache and settings so adding a missing GPU cannot retime CPU.
+            return json.loads(self.launch(*args, "-o", "-", status=status, env=env).stdout)
+
+        mixed = ["--backend", "cpu", *missing]
+        strict = request("--check", *mixed, status=2)
+        self.assertEqual(strict["status"], "error")
+        self.assertTrue(strict["error"].strip())
+        if sys.platform == "linux":
+            self.assertEqual(strict["hardware"]["adapters"], [])
+
+        def assert_skips(result):
+            self.assertEqual(set(result["skipped_backends"]), set(missing))
+            for name in missing:
+                self.assertTrue(result["skipped_backends"][name].strip())
+
+        none = request("--check", "--skip-unavailable", "--backend", *missing, status=2)
+        self.assertEqual(none["status"], "error")
+        self.assertTrue(none["error"].strip())
+        assert_skips(none)
+
+        checked = request("--check", "--skip-unavailable", *mixed)
+        self.assertEqual(checked["status"], "checked_with_skips")
+        self.assertEqual(checked["results"], [])
+        study = request("--skip-unavailable", *mixed)
+        self.assertEqual(study["status"], "complete_with_skips")
+        for result in (checked, study):
+            self.assertEqual(result["requested_backends"], [*cpu, *missing])
+            self.assertEqual(result["backends"], cpu)
+            self.assertEqual(set(result["preflight"]["checks"]), set(cpu))
+            assert_skips(result)
+        reused, = study["results"]
+        self.assertEqual(set(reused["checks"]), set(cpu))
+        self.assertEqual(reused["measurements"], case["measurements"])
+        self.assertEqual(study["passes"]["saved"], 0)
 
     def test_standalone(self):
         """Only the unzipped executable is needed to plan and check a single backend."""

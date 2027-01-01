@@ -31,6 +31,19 @@ The default is CPU. Only selected backends are timed. ONNX Runtime CPU checks th
 
 Edit the lists or override a setting with `./steelix-bench --config steelix-bench.config.json --backend steelix-cpu -o cpu.json`. File paths in JSON are relative to that file. The executable only loads the adjacent configuration automatically when launched without arguments or with just `--resume`. To preview it, use `./steelix-bench --config steelix-bench.config.json --plan`.
 
+### Run one study on different machines
+
+**Explicit requests are strict by default.** Add `--skip-unavailable` or set `"skip_unavailable": true` in JSON to run the requested backends available on each machine.
+
+| Goal | Command |
+| --- | --- |
+| Include Steelix CPU, Vulkan and CUDA where available | `./steelix-bench --models dinov3-vits16 --backend steelix-cpu steelix-vulkan steelix-cuda --skip-unavailable -o mixed.json` |
+| Time only available Steelix GPUs | `./steelix-bench --models dinov3-vits16 --backend steelix-vulkan steelix-metal steelix-cuda --skip-unavailable -o gpu.json` |
+
+A GPU-only request never adds CPU timing. If no requested backend remains, the command exits with code 2. `--expect-gpu` still requires a matching GPU. Wrong answers and runtime errors still give a nonzero exit code.
+
+`--plan` shows exclusions known from the platform and package. Use `--check` with the same backend options to test the bundled model on live hardware. A successful check or study with skips returns code 0 and status `checked_with_skips` or `complete_with_skips`. Review `skipped_backends` before accepting the report.
+
 <details>
 <summary>Model sources and input shapes</summary>
 
@@ -51,6 +64,8 @@ Edit the lists or override a setting with `./steelix-bench --config steelix-benc
 | Metal on Apple Silicon | `steelix-metal` (WGPU) | `ort-metal` (WebGPU) |
 | Direct3D 12 on Windows | | `ort-d3d12` (WebGPU) |
 
+Use individual names or request both runtimes with `cpu`, `cuda`, `vulkan` or `metal`. The `gpu` pair uses Vulkan on Windows and Linux and Metal on macOS. `all` requests CPU and the platform graphics pair, plus CUDA on Windows and Linux.
+
 GPU drivers must already be installed. `--backend auto` tries detected paths. When several GPUs are present, request individual backends and use `--expect-gpu` to confirm the adapter. Windows Direct3D 12 checks also require a matching Vulkan inventory entry. Steelix CUDA needs a CUDA 12 capable driver and compute capability 7.5 or newer. ONNX Runtime CUDA needs a CUDA 13 capable driver. The full ZIP also includes separate application checks.
 
 </details>
@@ -66,7 +81,7 @@ GPU drivers must already be installed. `--backend auto` tries detected paths. Wh
 | Plan traffic | Run `./steelix-bench --config steelix-bench.config.json --plan`. Check the cases, `uncached_files`, `known_graph_bytes` and `mirror_required`. The byte estimate excludes unknown sizes and scratch files. Stage verified files on an internal mirror and stagger starts. |
 | Check a real GPU | Run `./steelix-bench --check --backend steelix-cuda` on a representative NVIDIA machine. This starts fresh workers on a small known graph. Then run the selected models and check the actual device, output differences and missing counters. |
 | Launch a managed study | Use `./steelix-bench --config steelix-bench.config.json --resume` so a missing file fails the launch. |
-| Collect results | Require exit code 0, status `complete`, the pinned revision, the intended device and the exact requested models, batches and backends. A failed retry can leave the previous report intact. Review diagnostics for local file paths before sharing. Stop expansion on a failure, unexpected device or changed answers. |
+| Collect results | Require exit code 0, the pinned revision, intended device, models, batches and status `complete`. Accept `complete_with_skips` only if every omission was expected. A failed retry can leave the previous report intact. Review diagnostics for local file paths before sharing. Stop expansion on a failure, unexpected device or changed answers. |
 
 **Run again to resume** with the same sidecar or add `--resume` to the same command. Choose a new output file when changing the study. Matching measurements carry over through the per-user `steelix-bench` cache in `%LOCALAPPDATA%` on Windows and `$XDG_CACHE_HOME` or `~/.cache` elsewhere. Keep the report and cache together.
 
@@ -80,6 +95,7 @@ The five studies cover the main comparison, BoquilaHub, point clouds, other name
 | JSON field | Meaning |
 | --- | --- |
 | `hardware`, `build`, `selected`, `settings` | Host and drivers, binary hashes, exact graphs and inputs, batch sizes and run options |
+| `requested_backends`, `backends`, `skipped_backends` | Requested backends, selected backends and each skipped backend name mapped to its reason |
 | `results[].checks` | Output errors, device placement and execution batch |
 | `results[].measurements` | Raw timings in nanoseconds, load and first result including load, warm median, p95 and p99 in milliseconds, and throughput in inputs per second |
 | `results[].throughput_ratios` | Steelix throughput divided by the matching ONNX Runtime throughput. Higher is better. Ratios exclude GPU traces with CPU computation. |

@@ -2,6 +2,7 @@
 
 import ctypes as c
 import hmac
+import json
 import os
 from pathlib import Path
 import platform
@@ -75,6 +76,30 @@ def _version(number):
     return f"{(number >> 22) & 127}.{(number >> 12) & 1023}.{number & 4095}"
 
 
+class _ProbeError(OSError):
+    """A stable, public diagnostic, without loader paths or driver output."""
+
+
+class _Unavailable(_ProbeError):
+    """No eligible device or compatible driver was present."""
+
+
+def _driver(windows, linux):
+    name = windows if os.name == "nt" else linux
+    try:
+        return c.WinDLL(name, winmode=0x800) if os.name == "nt" else c.CDLL(name)
+    except OSError as exc:
+        # Preserve common loader diagnostics that are already in saved inventories.
+        missing = {f"{name}: cannot open shared object file: No such file or directory",
+                   f"Could not find module '{name}' (or one of its dependencies). "
+                   "Try using the full path with constructor syntax."}
+        if str(exc) in missing:
+            raise _Unavailable(str(exc)) from None
+        if isinstance(exc, FileNotFoundError):
+            raise _Unavailable(f"{name} not found") from None
+        raise _ProbeError(f"cannot load {name}") from None
+
+
 def vulkan():
     """Query the system loader without requiring a Vulkan SDK or vulkaninfo (64-bit ABI)."""
     if c.sizeof(c.c_void_p) != 8:
@@ -96,7 +121,7 @@ def vulkan():
         _fields_ = [("api", u32), ("driver", u32), ("vendor", u32), ("device", u32),
                     ("kind", u32), ("name", c.c_char * 256), ("rest", c.c_uint64 * 512)]
 
-    vk = (c.WinDLL("vulkan-1.dll", winmode=0x800) if os.name == "nt" else c.CDLL("libvulkan.so.1"))
+    vk = _driver("vulkan-1.dll", "libvulkan.so.1")
     vk.vkCreateInstance.argtypes = [ptr, ptr, ptr]
     vk.vkDestroyInstance.argtypes = [ptr, ptr]
     vk.vkEnumeratePhysicalDevices.argtypes = [ptr, ptr, ptr]
@@ -104,14 +129,18 @@ def vulkan():
     vk.vkGetPhysicalDeviceMemoryProperties.argtypes = [ptr, ptr]
     instance = ptr()
     if err := vk.vkCreateInstance(c.byref(CreateInfo(type=1)), None, c.byref(instance)):
-        raise OSError(f"vkCreateInstance failed ({err})")
+        # VK_ERROR_INCOMPATIBLE_DRIVER includes hosts without an installed ICD.
+        error = _Unavailable if err == -9 else _ProbeError
+        raise error(f"vkCreateInstance failed ({err})")
     try:
         count = u32()
-        if vk.vkEnumeratePhysicalDevices(instance, c.byref(count), None) or not count.value:
-            raise OSError("no Vulkan adapters")
+        if err := vk.vkEnumeratePhysicalDevices(instance, c.byref(count), None):
+            raise _ProbeError(f"vkEnumeratePhysicalDevices failed ({err})")
+        if not count.value:
+            raise _Unavailable("no Vulkan adapters")
         handles = (ptr * count.value)()
         if vk.vkEnumeratePhysicalDevices(instance, c.byref(count), handles):
-            raise OSError("Vulkan adapter list changed")
+            raise _ProbeError("Vulkan adapter list changed")
         adapters = []
         for handle in handles[:count.value]:
             info, memory = Properties(), Memory()
@@ -204,28 +233,102 @@ def metal():
 
 def cuda():
     """Identify the same visible device 0 used by both native CUDA workers."""
-    driver = c.WinDLL("nvcuda.dll", winmode=0x800) if os.name == "nt" else c.CDLL("libcuda.so.1")
+    driver = _driver("nvcuda.dll", "libcuda.so.1")
+
+    def call(name, *args):
+        if code := getattr(driver, name)(*args):
+            # Driver incompatibility or no visible device during discovery.
+            absent = code in (35, 100, 101, 803) and name in ("cuInit", "cuDeviceGet")
+            error = _Unavailable if absent else _ProbeError
+            raise error(f"{name} failed ({code})")
+
     device, version = c.c_int(), c.c_int()
     name = c.create_string_buffer(256)
-    if (driver.cuInit(0) or driver.cuDeviceGet(c.byref(device), 0)
-            or driver.cuDeviceGetName(name, len(name), device)
-            or driver.cuDriverGetVersion(c.byref(version))):
-        raise OSError("no usable CUDA device 0")
+    call("cuInit", 0)
+    call("cuDeviceGet", c.byref(device), 0)
+    call("cuDeviceGetName", name, len(name), device)
+    call("cuDriverGetVersion", c.byref(version))
     # CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR / MINOR
     major, minor = c.c_int(), c.c_int()
-    if (driver.cuDeviceGetAttribute(c.byref(major), 75, device)
-            or driver.cuDeviceGetAttribute(c.byref(minor), 76, device)):
-        raise OSError("cannot read CUDA compute capability")
+    call("cuDeviceGetAttribute", c.byref(major), 75, device)
+    call("cuDeviceGetAttribute", c.byref(minor), 76, device)
     bus = c.create_string_buffer(32)
-    if driver.cuDeviceGetPCIBusId(bus, len(bus), device) or not bus.value:
-        raise OSError("cannot identify the PCI location of CUDA device 0")
+    call("cuDeviceGetPCIBusId", bus, len(bus), device)
+    if not bus.value:
+        raise _ProbeError("cannot identify the PCI location of CUDA device 0")
     # Several CUDA partitions can have the same model name and PCI location.
     logical = c.create_string_buffer(16)
-    if driver.cuDeviceGetUuid_v2(logical, device):
-        raise OSError("cannot distinguish CUDA device 0 from other partitions")
+    call("cuDeviceGetUuid_v2", logical, device)
+    if not any(logical.raw):
+        raise _ProbeError("cannot distinguish CUDA device 0 from other partitions")
     return dict(name=_text(name), type="discrete", ordinal=0, driver_api=version.value,
                 logical_device_id=_private_id(b"cuda:" + logical.raw),
                 compute_capability=[major.value, minor.value], pci_bus_id=_text(bus))
+
+
+def probe_main(name):
+    """Internal child process, entered before any config or report handling."""
+    probe = {"cuda": cuda, "vulkan": vulkan, "metal": metal}.get(name)
+    if probe is None:
+        return 2
+    try:
+        reply = {"result": probe()}
+    except _ProbeError as exc:
+        reply = {"error": str(exc), "unavailable": isinstance(exc, _Unavailable)}
+    except (OSError, AttributeError, RuntimeError, ValueError):
+        reply = {"error": "cannot verify device inventory"}
+    print(json.dumps(reply, ensure_ascii=True))
+    return 0
+
+
+def _probe(name):
+    # A bad driver can segfault or hang the interpreter. Reuse PyInstaller's
+    # existing extraction when invoking the same binary as a worker.
+    cmd = [sys.executable]
+    if not getattr(sys, "frozen", False):
+        cmd.append(str(Path(__file__).resolve().with_name("cli.py")))
+    env = os.environ.copy()
+    env.pop("PYINSTALLER_RESET_ENVIRONMENT", None)
+    try:
+        proc = subprocess.run([*cmd, "--_probe", name], env=env, stdin=subprocess.DEVNULL,
+                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=20)
+    except subprocess.TimeoutExpired:
+        raise _ProbeError("inventory probe timed out after 20 seconds") from None
+    except OSError:
+        raise _ProbeError("cannot start inventory probe") from None
+    if proc.returncode:
+        raise _ProbeError(f"inventory probe exited with code {proc.returncode}")
+    try:
+        reply = json.loads(proc.stdout)
+    except ValueError:
+        reply = None
+    if isinstance(reply, dict):
+        if isinstance(reply.get("error"), str):
+            error = _Unavailable if reply.get("unavailable") is True else _ProbeError
+            raise error(reply["error"])
+        result = reply.get("result")
+        if name == "cuda" and isinstance(result, dict):
+            capability = result.get("compute_capability")
+            if (result.get("logical_device_id") and result.get("pci_bus_id") and result.get("name")
+                    and result.get("type") == "discrete" and result.get("ordinal") == 0
+                    and type(result.get("driver_api")) is int and result["driver_api"] > 0
+                    and isinstance(capability, list) and len(capability) == 2
+                    and all(type(value) is int for value in capability)):
+                return result
+        elif name != "cuda" and isinstance(result, list) and all(
+                isinstance(a, dict) and a.get("name") and a.get("type") for a in result):
+            return result
+    raise _ProbeError("invalid inventory probe response")
+
+
+def _inventory(data, api):
+    name = api.lower()
+    try:
+        data["cuda" if name == "cuda" else "adapters"] = _probe(name)
+    except _ProbeError as exc:
+        data["warnings"].append(f"{api} unavailable: {exc}")
+        if not isinstance(exc, _Unavailable):
+            data.setdefault("probe_errors", {})[name] = str(exc)
 
 
 def snapshot():
@@ -243,15 +346,9 @@ def snapshot():
                 ["/usr/sbin/sysctl", "-n", "machdep.cpu.brand_string"], text=True).strip()
         except (OSError, subprocess.SubprocessError) as exc:
             data["warnings"].append(str(exc))
-        try:
-            data["adapters"] = metal()
-        except (OSError, AttributeError) as exc:
-            data["warnings"].append(f"Metal unavailable: {exc}")
+        _inventory(data, "Metal")
         return data
-    try:
-        data["cuda"] = cuda()
-    except (OSError, AttributeError) as exc:
-        data["warnings"].append(f"CUDA unavailable: {exc}")
+    _inventory(data, "CUDA")
     if sys.platform == "linux":
         try:
             data["distribution"] = platform.freedesktop_os_release().get("PRETTY_NAME")
@@ -266,8 +363,5 @@ def snapshot():
         data["available_cpus"] = len(data["cpu_affinity"])
     except (OSError, psutil.Error, AttributeError) as exc:
         data["warnings"].append(str(exc))
-    try:
-        data["adapters"] = vulkan()
-    except (OSError, AttributeError) as exc:
-        data["warnings"].append(f"Vulkan unavailable: {exc}")
+    _inventory(data, "Vulkan")
     return data

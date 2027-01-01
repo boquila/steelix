@@ -40,23 +40,33 @@ class Unsupported(RuntimeError):
     """This backend cannot run the graph. Other routes can still be measured."""
 
 
+class BackendUnavailable(RuntimeError):
+    """A requested device or driver cannot start the bundled verification graph."""
+
+
+def expand_backend(backend, d3d12=False):
+    """Expand a pair using the API named by the caller, even on a different OS."""
+    sides = []
+    if backend in ("cpu", "cpu-cuda", "both", "all"):
+        sides.extend(["ort-cpu", "steelix-cpu"])
+    if backend in ("gpu", "vulkan", "metal", "both", "all"):
+        api = backend if backend in ("vulkan", "metal") else API.lower()
+        sides.extend([f"steelix-{api}", f"ort-{api}"])
+        if d3d12:
+            sides.append("ort-d3d12")
+    if backend in ("cuda", "cpu-cuda") or backend == "all" and API == "Vulkan":
+        sides.extend(["steelix-cuda", "ort-cuda"])
+    if not sides:
+        raise ValueError(f"Unresolved backend selection: {backend}")
+    return sides
+
+
 def routes(case, args):
     if getattr(args, "sides", None) is not None:
         if not args.sides:
             raise ValueError("Select at least one benchmark backend")
         return list(args.sides)
-    sides = []
-    if args.backend in ("cpu", "cpu-cuda", "both", "all"):
-        sides.extend(["ort-cpu", "steelix-cpu"])
-    if args.backend in ("gpu", "vulkan", "both", "all"):
-        sides.extend([f"steelix-{API.lower()}", f"ort-{API.lower()}"])
-        if args.d3d12:
-            sides.append("ort-d3d12")
-    if args.backend in ("cuda", "cpu-cuda", "all"):
-        sides.extend(["steelix-cuda", "ort-cuda"])
-    if not sides:
-        raise ValueError(f"Unresolved backend selection: {args.backend}")
-    return sides
+    return expand_backend(args.backend, args.d3d12)
 
 
 def order(sides, index):
@@ -72,6 +82,11 @@ def order(sides, index):
 
 def canonical(name):
     return re.sub(r"\s+|\(tm\)|\(r\)|®|™", "", name.casefold())
+
+
+def software_adapter(adapter):
+    return adapter["type"] == "cpu" or bool(re.search(
+        "swiftshader|llvmpipe|lavapipe|basic render", adapter["name"], re.I))
 
 
 def check_adapter(devices, adapters, args):
@@ -95,16 +110,16 @@ def check_adapter(devices, adapters, args):
     gpu = matches[0]
     if args.expect_gpu and args.expect_gpu.casefold() not in gpu["name"].casefold():
         raise ValueError(f"Expected {args.expect_gpu}, got {gpu['name']}")
-    if gpu["type"] == "cpu" or re.search("swiftshader|llvmpipe|lavapipe|basic render", gpu["name"], re.I):
+    if software_adapter(gpu):
         if not args.allow_software:
             raise ValueError("Software Vulkan device rejected. Use --allow-software only for testing.")
     return gpu
 
 
-def run_child(cmd, env, work, sample=False):
+def run_child(cmd, env, work, sample=False, timeout=600):
     # Sample process peak RSS on Linux and macOS only in the dedicated memory pass.
     if not sample or os.name == "nt":
-        return subprocess.run(cmd, env=env, cwd=work, capture_output=True, timeout=600), None
+        return subprocess.run(cmd, env=env, cwd=work, capture_output=True, timeout=timeout), None
     with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
         proc = subprocess.Popen(cmd, cwd=work, env=env, stdout=out, stderr=err)
         peak = 0
@@ -112,8 +127,8 @@ def run_child(cmd, env, work, sample=False):
         try:
             p = psutil.Process(proc.pid)
             while proc.poll() is None:
-                if time.monotonic() - start > 600:
-                    raise subprocess.TimeoutExpired(cmd, 600)
+                if time.monotonic() - start > timeout:
+                    raise subprocess.TimeoutExpired(cmd, timeout)
                 try:
                     peak = max(peak, p.memory_info().rss)
                 except psutil.NoSuchProcess:
@@ -191,6 +206,24 @@ def run(case, side, mode, runs, warmup, work, args, policy, control=False, shade
     return data
 
 
+def startup_issue(side, stderr):
+    """Only recognize device acquisition errors, never operator, placement or output failures."""
+    if side == "steelix-cuda":
+        for marker in ("CUDA driver not found", "could not initialize CUDA device 0",
+                       "Steelix requires a CUDA 12 or newer driver",
+                       "Steelix requires CUDA compute capability 7.5 or newer"):
+            if marker in stderr:
+                return marker
+    if side == "ort-cuda":
+        for marker in ("CUDA driver version is insufficient for CUDA runtime version",
+                       "no CUDA-capable device is detected"):
+            if marker in stderr:
+                return marker
+    if side in ("steelix-metal", "steelix-vulkan") and "requesting a WGPU adapter" in stderr:
+        return f"Steelix could not acquire a {API} adapter"
+    return None
+
+
 def _run(case, side, mode, runs, warmup, work, args, policy, control=False, shader=None):
     runtime, device = side.split("-")
     verify = mode == "verify"
@@ -227,7 +260,11 @@ def _run(case, side, mode, runs, warmup, work, args, policy, control=False, shad
             env["ORT_PROFILE_PATH"] = "trace"
     worker_mode = {"heap": "allocations", "verify": "timing"}.get(mode, mode)
     cmd = [exe, work, backend, str(args.threads), str(runs), worker_mode]
-    proc, peak = run_child(cmd, env, work, mode == "memory")
+    probe = verify and case["study"] == "smoke" and backend != "cpu"
+    if probe:
+        proc, peak = run_child(cmd, env, work, timeout=90)
+    else:
+        proc, peak = run_child(cmd, env, work, mode == "memory")
     stderr = proc.stderr.decode("utf-8", "replace")
     if proc.returncode:
         if verify and runtime == "ort" and backend == "wgpu":
@@ -240,6 +277,8 @@ def _run(case, side, mode, runs, warmup, work, args, policy, control=False, shad
                 "unsupported dynamic CUDA operation ", "unsupported CUDA operation ",
                 "unsupported CUDA loop operation ", "unsupported operator ", "tensor exceeds storage limit")):
             raise Unsupported(stderr[-1800:].strip())
+        if probe and (reason := startup_issue(side, stderr)):
+            raise BackendUnavailable(reason)
         # Only the known Hub broadcasting failure may switch to sample-at-a-time ORT.
         match = BROADCAST_ERROR.search(stderr)
         if (match and verify and runtime == "ort" and case["study"] == "hub"
@@ -392,10 +431,11 @@ def differs(case, check):
                for row in rows)
 
 
-def validate(case, work, args, policies):
+def validate(case, work, args, policies, preflight=False):
     checks = {}
     devices = {}
     unsupported = {}
+    unavailable = {}
     failures = {}
     reference = None
     args.trial = "verify"
@@ -413,6 +453,13 @@ def validate(case, work, args, policies):
             unsupported[side] = str(exc)
             continue
         except (RuntimeError, subprocess.TimeoutExpired) as exc:
+            if preflight and not side.endswith("-cpu"):
+                if isinstance(exc, BackendUnavailable):
+                    unavailable[side] = str(exc)
+                    continue
+                if args.skip_unavailable:
+                    failures[side] = str(exc)
+                    continue
             if case["study"] == "smoke" or side == "ort-cpu":
                 raise
             failures[side] = str(exc)
@@ -439,8 +486,11 @@ def validate(case, work, args, policies):
         control["different"] = differs(case, control)
         checks["ort-cpu-unoptimized"] = control
         different |= control["different"]
-    return dict(adapter=adapter, checks=checks, different=different, reference="ort-cpu",
-                unsupported=unsupported, failures=failures)
+    result = dict(adapter=adapter, checks=checks, different=different, reference="ort-cpu",
+                  unsupported=unsupported, failures=failures)
+    if preflight:
+        result["unavailable"] = unavailable
+    return result
 
 
 def application_sides(case, args):
@@ -594,10 +644,10 @@ def complete(result, args):
         return False
 
 
-def measure(case, work, args, index, verify_only=False):
+def measure(case, work, args, index, verify_only=False, preflight=False):
     sides = routes(case, args)
     policies = {s: {} for s in sides}
-    report = validate(case, work, args, policies)
+    report = validate(case, work, args, policies, preflight)
     report["execution"] = policies
     if verify_only:
         return report

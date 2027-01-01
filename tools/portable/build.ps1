@@ -59,5 +59,5 @@ if ($TestInference) {
     python tools/portable/integration.py
 } else {
     python tools/portable/integration.py Distribution.test_scopes Distribution.test_standalone `
-        Distribution.test_offline_launch_and_resume Distribution.test_mirror
+        Distribution.test_offline_launch_resume_and_skips Distribution.test_mirror
 }

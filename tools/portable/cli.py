@@ -57,6 +57,8 @@ def arguments(argv):
                    help="one or more workers (steelix-cpu, steelix-cuda, ort-cuda, "
                         f"steelix-{runner.API.lower()}, ort-{runner.API.lower()}, ort-cpu) or "
                         "pairs (cpu, cuda, gpu). Default CPU. Use auto for detected GPU paths")
+    p.add_argument("--skip-unavailable", action="store_true",
+                   help="skip unavailable requested backends and report why. At least one must run")
     graphics = p.add_mutually_exclusive_group()
     graphics.add_argument("--d3d12", action="store_true", help="add the Windows ORT control for every group")
     graphics.add_argument("--vulkan-only", action="store_true", help="omit CUDA and D3D12 in auto mode")
@@ -188,6 +190,27 @@ def print_result(result):
         print(f"{name:28} {bar:18} {rate:9.2f} inputs/s  {summary['warm_median_ms']:8.2f} ms", file=sys.stderr)
 
 
+def preflight(args, report, fixture):
+    """Verify the bundled graph before any model download or timing."""
+    start = time.monotonic()
+    args.shaders = args.cache / "shaders" / reuse.fingerprint(args.hardware)
+    args.shaders.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="steelix-probe-") as tmp:
+        probe = Path(tmp) / "probe"
+        assets.stage(fixture, args.cache, probe, args.bundle / "linear.onnx")
+        check = report["preflight"] = runner.measure(fixture, probe, args, 0, verify_only=True, preflight=True)
+    report["stages_seconds"]["preflight"] = time.monotonic() - start
+    if check["different"]:
+        raise ValueError("The offline linear graph failed its output check")
+    backends.exclude(args, report, check["unavailable"], check["failures"])
+    args.checked = check["adapter"]
+    if "steelix-cpu" in report["backends"]:
+        isa = check["checks"]["steelix-cpu"]["cpu_isa"]
+        print(f"Steelix CPU {isa}", file=sys.stderr)
+    if args.checked:
+        print(f"Verified GPU: {args.checked['name']}", file=sys.stderr)
+
+
 def execute(args, report):
     if str(args.output) != "-" and args.output.exists() and not args.resume:
         raise ValueError(f"{args.output} already exists. Use --resume or choose a new --output.")
@@ -196,7 +219,7 @@ def execute(args, report):
     public = build.pop("public_mirror", "")
     mirror_smoke = bool(args.base_url)
     args.base_url = args.base_url or os.environ.get("STEELIX_BENCH_URL") or public
-    backends.package_options(args, build)
+    backends.package_options(args, build, report)
     cases = select(catalog, args) if not args.check else []
     fixture = next(c for c in catalog if c["study"] == "smoke")
     report["build"] = build
@@ -206,7 +229,6 @@ def execute(args, report):
         report.update(status="models", models=names)
         return 0
     if args.list or args.plan:
-        report["backends"] = ["auto"] if args.backend == "auto" else runner.routes({}, args)
         report.update(status="catalog" if args.list else "plan", cases=cases,
                       files=sorted(set().union(*(assets.required(c) for c in cases))))
         if args.plan:
@@ -230,8 +252,7 @@ def execute(args, report):
             raise ValueError(f"Packaged file changed: {name}")
     args.hardware = report["hardware"]
     print(f"CPU: {args.hardware['cpu']}", file=sys.stderr)
-    sides = backends.resolve(args, report)
-    report["backends"] = sides
+    backends.resolve(args, report)
     args.build = build
     if os.name != "nt":
         for name in ("runners", "applications", "cuda"):
@@ -244,15 +265,28 @@ def execute(args, report):
         raise ValueError("This build has no heap worker")
     config = {k: getattr(args, k) for k in ("backend", "cpu_isa", "threads", "trials", "runs", "warmup", "d3d12",
                                             "vulkan_only", "timing_only", "skip_app", "allow_software", "expect_gpu")}
+    if args.skip_unavailable:
+        config["skip_unavailable"] = True
     config["asan_sha256"] = args.asan_sha256 = assets.digest(args.asan) if args.asan else None
     report.update(settings=config, selected=cases, results=[], total_cases=len(cases), stages_seconds={})
-    previous = checkpoint(args, report)
+    prior = read_checkpoint(args, report)
+    if args.skip_unavailable:
+        # A device can be visible but unusable. Resolve the final worker set
+        # before matching checkpoints or requesting application-only assets.
+        preflight(args, report, fixture)
+        if not runner.application_sides({}, args):
+            for case in cases:
+                case.pop("app", None)
+    previous = checkpoint(args, report, prior)
     if previous and reuse.confirmed(args, previous):
         for result in previous["results"]:
             if "error" not in result and runner.complete(result, args):
                 report["results"].append(result)
     report["resumed_cases"] = len(report["results"])
-    if previous and len(cases) == len(report["results"]) and previous.get("status") in ("complete", "differences"):
+    if (previous and len(cases) == len(report["results"])
+            and previous.get("status") in ("complete", "complete_with_skips", "differences")
+            and previous.get("skipped_backends", {}) == report["skipped_backends"]
+            and not report.get("backend_errors")):
         report.update(previous, resumed_cases=len(cases))
         print("All requested measurements already exist.", file=sys.stderr)
         return summarize(report)
@@ -269,27 +303,16 @@ def execute(args, report):
             print("These cases need --base-url or cached files. Try --study hub --models yolov11n "
                   "or --models linear offline. Use --skip-app to omit photo checks.", file=sys.stderr)
             return 2
+    if not args.skip_unavailable:
+        preflight(args, report, fixture)
+    if args.check:
+        if report.get("backend_errors"):
+            raise ValueError("One or more requested GPU checks failed. See backend_errors.")
+        report["status"] = "checked_with_skips" if report["skipped_backends"] else "checked"
+        return 0
     with tempfile.TemporaryDirectory(prefix="steelix-bench-") as tmp:
         temp = Path(tmp)
         report["scratch_free_bytes"] = shutil.disk_usage(temp).free
-        args.shaders = args.cache / "shaders" / reuse.fingerprint(args.hardware)
-        args.shaders.mkdir(parents=True, exist_ok=True)
-        probe = temp / "probe"
-        start = time.monotonic()
-        assets.stage(fixture, args.cache, probe, args.bundle / "linear.onnx")
-        report["preflight"] = runner.measure(fixture, probe, args, 0, verify_only=True)
-        if report["preflight"]["different"]:
-            raise ValueError("The offline linear graph failed its output check")
-        args.checked = report["preflight"]["adapter"]
-        if "steelix-cpu" in sides:
-            isa = report["preflight"]["checks"]["steelix-cpu"]["cpu_isa"]
-            print(f"Steelix CPU {isa}", file=sys.stderr)
-        if args.checked:
-            print(f"Verified GPU: {args.checked['name']}", file=sys.stderr)
-        report["stages_seconds"]["preflight"] = time.monotonic() - start
-        if args.check:
-            report["status"] = "checked"
-            return 0
         start = time.monotonic()
         report["assets"] = assets.download(files, args.base_url, args.cache) if files else {"downloaded_bytes": 0}
         report["stages_seconds"]["download"] = time.monotonic() - start
@@ -355,14 +378,15 @@ def summarize(report):
         unsupported += skipped
         completed += not (failed or skipped)
     diffs = sum(bool(r.get("different")) for r in results)
-    incomplete = completed != report["total_cases"]
+    incomplete = completed != report["total_cases"] or bool(report.get("backend_errors"))
+    success = "complete_with_skips" if report.get("skipped_backends") else "complete"
     report.update(failed_cases=errors, unsupported_cases=unsupported, different_cases=diffs,
                   completed_cases=completed, status="incomplete" if incomplete else
-                  "differences" if diffs else "complete")
+                  "differences" if diffs else success)
     return 2 if incomplete else int(bool(diffs))
 
 
-def checkpoint(args, report):
+def read_checkpoint(args, report):
     args.reported_passes = set()
     if not args.resume or not args.output.is_file():
         return None
@@ -370,13 +394,23 @@ def checkpoint(args, report):
     if not isinstance(prior, dict) or prior.get("schema") != SCHEMA:
         raise ValueError(f"Expected a {SCHEMA} checkpoint. Preserve earlier reports and choose a new --output.")
     # A missing GPU or other early failure may precede measurement setup.
-    startup_error = prior.get("status") == "error" and "results" not in prior
-    if not startup_error:
-        for field in ("hardware", "settings", "selected", "backends"):
+    if prior.get("status") != "error" or prior.get("results"):
+        for field in ("hardware", "settings"):
             if prior.get(field) != report[field]:
                 raise ValueError(f"Cannot resume: {field} changed. Use a new --output.")
     args.reported_passes = set(reuse.reported_passes(prior))
     reuse.require_passes(args, args.reported_passes)
+    return prior
+
+
+def checkpoint(args, report, prior):
+    if prior is None:
+        return None
+    startup_error = prior.get("status") == "error" and not prior.get("results")
+    if not startup_error:
+        for field in ("selected", "backends"):
+            if prior.get(field) != report[field]:
+                raise ValueError(f"Cannot resume: {field} changed. Use a new --output.")
     if not startup_error and prior.get("build") == report["build"]:
         return prior
     if not startup_error and not args.automatic:
@@ -393,13 +427,13 @@ def launch(args):
     start = time.monotonic()
     report = dict(schema=SCHEMA, started_utc=utc())
     with ExitStack() as stack:
-        if not (args.list or args.plan):
-            if args.check:
-                # A health probe must execute even if there is an identical saved check.
-                args.cache = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="steelix-check-")))
-            stack.enter_context(reuse.session(args))
-            report["hardware"] = hardware.snapshot()
         try:
+            if not (args.list or args.plan):
+                if args.check:
+                    # A health probe must execute even if there is an identical saved check.
+                    args.cache = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="steelix-check-")))
+                stack.enter_context(reuse.session(args))
+                report["hardware"] = hardware.snapshot()
             status = execute(args, report)
         except (Exception, KeyboardInterrupt) as exc:
             report.update(status="error", error=str(exc) or type(exc).__name__)
@@ -416,7 +450,7 @@ def launch(args):
                 return status
         else:
             report.update(finished_utc=utc(), invocation_seconds=time.monotonic()-start)
-        if report["status"] in ("complete", "differences", "incomplete") and str(args.output) != "-":
+        if report["status"] in ("complete", "complete_with_skips", "differences", "incomplete") and str(args.output) != "-":
             reuse.remember(args, report)
         write(args.output, report)
         if str(args.output) != "-":
@@ -425,6 +459,9 @@ def launch(args):
 
 
 def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    if len(argv) == 2 and argv[0] == "--_probe":
+        return hardware.probe_main(argv[1])
     args = arguments(argv)
     try:
         with report_io.lock(args.output):
