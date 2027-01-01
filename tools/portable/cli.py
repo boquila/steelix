@@ -165,16 +165,6 @@ def utc():
 
 def print_result(result):
     rows = result["measurements"]
-    if models and batches:
-        missing = {(model, batch) for model in models for batch in batches}
-        missing.difference_update((row["model"], row["batch"]) for row in rows)
-        if missing:
-            raise ValueError(f"No matching model and batch: {sorted(missing)}")
-    if models and not args.study:
-        for model in sorted(models):
-            studies = {c["study"] for c in rows if c["model"] == model}
-            if len(studies) > 1:
-                raise ValueError(f"Choose --study for {model}: {sorted(studies)}")
     if not rows:
         return
     fastest = max(row["summary"]["inputs_per_second"] for row in rows.values())
