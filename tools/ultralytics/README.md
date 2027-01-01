@@ -176,6 +176,8 @@ Keep the original `ort-bench` executable in `.steelix-local/data/benchmark/ort-c
 
 ### Compare the two CUDA backends
 
+[Open the published plots](../../docs/cuda-study.md) or download the [offline interactive report](../../docs/cuda-study.html). The [Steelix CUDA archive](../../docs/steelix-cuda.json.gz) registers all 520 cases from the standalone benchmark. It retains the original worker hashes and CPU checks. Point clouds appear separately in the charts and use Hub keys in the ONNX Runtime archive.
+
 `--matched` times Steelix on the same inputs as the saved ONNX Runtime CUDA runs. It never launches ONNX Runtime CUDA. The README suite has its own comparison. This command covers Hub, Other and Ultralytics.
 
 ```sh
@@ -201,7 +203,8 @@ python tools/iterate.py --backend cuda --matched --publish
 | Other | `python tools/benchmark_performance.py --study other` |
 | BoquilaHub | `python tools/study_report.py --render` |
 | Ultralytics | `python tools/ultralytics/report.py` |
-| CUDA overview for all three studies | `python tools/cuda_study.py` |
+| CUDA overview across all four groups | `python tools/cuda_study.py` |
+| All published CUDA charts, interactive HTML and compressed CSV | `python tools/cuda_study.py --publish` |
 | Searchable CUDA measurements, including every output check | `python tools/cuda_study.py --out .steelix-local/data/cuda-study.html` |
 
 ### Build Dawn

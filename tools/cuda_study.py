@@ -31,7 +31,7 @@ NOTES = [
     "Rust requests count allocations plus resizes. For ONNX Runtime they cover only the Rust benchmark wrapper.",
     "Rust bytes count new allocations and growth on resize. ASan records bytes requested. The counters overlap.",
     "One warm call processes the entire requested batch, even when execution is sequential.",
-    "Outputs use the saved ONNX Runtime CPU reference. DIFF marks failed study checks, including decision changes.",
+    "Each runtime uses its recorded ONNX Runtime CPU reference. DIFF includes changed decisions.",
     "Outcomes name the favorable runtime, tie or missing. Numerical comparisons include DIFF cases.",
     "Scaling uses each runtime's batch 1 rate. Compare output checks at both sizes.",
     "Some batch sizes need separate ONNX exports. Both runtimes use the same file at each size.",
@@ -174,12 +174,28 @@ def collect(*, folder=None):
         rows[key] = dict(study=src, model=name, batch=batch, warmup=case["warmup"], runs=case["runs"],
                          repeats=case["repeats"], graph_sha256=inputs.get("graph") or inputs.get("sha256") or inputs["model_sha256"],
                          input_sha256=inputs.get("input") or inputs["input_sha256"],
-                         reference_sha256=control["check"]["reference_sha256"] if control else None,
+                         ort_cpu_reference_npz_sha256=control["check"]["reference_sha256"] if control else None,
                          ort_key=control["key"] if control else None, steelix=reduce_case(src, case, data, True),
                          ort=reduce_case(src, case, control, False))
+        row = rows[key]
+        row["suite"] = (data or {}).get("suite", src)
+        if data:
+            row["steelix"]["cpu_reference"] = data.get("cpu_reference", anchor["host"]["reference"])
+            if "cpu_comparison" in data:
+                audit = data["cpu_comparison"]
+                row["cpu_reference_values_changed"] = audit["changed_values"]
+                row["cpu_reference_values_outside_tolerance"] = audit["outside"]
+                row["cpu_reference_max_abs"] = audit["max_abs"]
+                row["steelix"]["cpu_outputs_sha256"] = audit["native_fp32_sha256"]
+                row["ort"]["cpu_outputs_sha256"] = audit["original_fp32_sha256"]
+            if data.get("cpu_control"):
+                check = data["cpu_control"]
+                row["unoptimized_cpu_different"] = check["different"]
+                row["steelix"]["unoptimized_cpu_outputs"] = check["outputs"]
         if "task" in inputs:
             rows[key]["task"] = inputs["task"]
         if control:
+            rows[key]["ort"]["cpu_reference"] = anchor["host"]["reference"]
             rows[key]["ort"]["precision"] = anchor["ort_cuda"]["precision"]
     compare(rows)
     return dict(notes=NOTES, ort_identity=cases._identity(anchor), steelix_binaries=builds or {},
@@ -331,13 +347,13 @@ def overview(report):
 
     y = 238
 
-    def row(title, key, selection=cases, group=False):
+    def row(title, key, selection=cases, group=False, detail=False):
         nonlocal y
         if group:
             rect(22, y - 15, 876, 1, "#D7E0E7")
             y += 9
         counts = Counter(r["outcomes"].get(key, "missing") for r in selection)
-        label(22, y, title, 16, INK, key == RATE)
+        label(40 if detail else 22, y, title, 16, MUTED if detail else INK, key == RATE and not detail)
         start = 258
         for outcome, _, color, x in COLUMNS:
             count = counts[outcome]
@@ -350,6 +366,11 @@ def overview(report):
 
     row("Inputs/s ↑ · both passed", RATE, passed)
     row("Inputs/s ↑ · all cases", RATE)
+    for suite, name in (("ultralytics", "Ultralytics"), ("hub", "BoquilaHub"),
+                        ("other", "Other models"), ("clouds", "Point clouds")):
+        subset = [r for r in cases if r.get("suite", r.get("study")) == suite]
+        if subset:
+            row(f"{name} ({len(subset)})", RATE, subset, detail=True)
     row("Load time (ms) ↓", "load_ms", group=True)
     row("First result (ms) ↓", "load_first_ms")
     row("Warm median (ms) ↓", "median_ms")
@@ -365,10 +386,22 @@ def overview(report):
     notes = [
         "Each case covers one study, model and batch size. ORT used CUDA defaults, which allow lower-precision TF32 math.",
         "↑ Higher is better. ↓ Lower is better. First results include loading. Missing includes unsupported cases.",
-        "Both passed means both runtimes met the ONNX Runtime CPU output checks. Other rows keep all readings.",
+        "Both passed means each runtime met its own ORT CPU checks. The separate five-model README study is excluded.",
         "Rust requests include allocations and resizes. For ORT they cover only the Rust benchmark wrapper.",
-        f"Warm allocation counts overlap. Zero ties · Rust {zeros[0]} · Windows AddressSanitizer (ASan) heap {zeros[1]}",
+        f"Warm counts overlap. Zero request ties · Rust {zeros[0]} · Windows AddressSanitizer (ASan) heap {zeros[1]}",
     ]
+    different_refs = sum(r["steelix"]["cpu_reference"] != r["ort"]["cpu_reference"] for r in cases
+                         if all(r[side].get("cpu_reference") for side in SIDES))
+    if different_refs:
+        message = f"Different ORT CPU versions · {different_refs} pairs"
+        if all("cpu_reference_values_changed" in r for r in cases):
+            changed = sum(r["cpu_reference_values_changed"] > 0 for r in cases)
+            outside = sum(r["cpu_reference_values_outside_tolerance"] > 0 for r in cases)
+            message += f" · CPU answers differed in {changed} · Outside tolerance in {outside}"
+        notes.append(message)
+    if passed and all("full_gpu_batch" in r for r in passed):
+        count = sum(r["full_gpu_batch"] for r in passed)
+        notes.append(f"Of {len(passed)} pairs passing both checks, {count} used full batches with no ORT CPU compute.")
     if larger:
         notes.append("Batch gain divides each larger batch’s rate by its own batch 1 rate. Both sizes must pass for the checked row.")
         changed = sum(1 for r in larger if r.get("batch1_graph_sha256") and r["batch1_graph_sha256"] != r["graph_sha256"])
@@ -402,13 +435,87 @@ def interactive(report):
 
 
 CHART = study.ROOT / "docs/assets/cuda-study.svg"
+TASKS = {
+    "detect": "Object detection", "obb": "Rotated boxes", "classify": "Classification",
+    "depth": "Depth", "orientation": "Text orientation", "pose": "Pose",
+    "recognition": "Text recognition", "reid": "Re-identification",
+    "segment": "Instance masks", "semantic": "Semantic masks",
+}
+
+
+def timings(title, rows):
+    """Keep both absolute values visible, even when rates vary by orders of magnitude."""
+    metrics = [(RATE, "Inputs/s ↑"), ("load_ms", "Load ↓"), ("load_first_ms", "First ↓"),
+               ("median_ms", "Warm ↓"), ("p95_ms", "p95 ↓"), ("p99_ms", "p99 ↓")]
+    height = 133 + 54 * len(rows)
+    colors = {key: color for key, _, color, _ in COLUMNS}
+    out = [f'<svg xmlns="http://www.w3.org/2000/svg" width="1360" height="{height}" viewBox="0 0 1360 {height}" '
+           f'font-family="Segoe UI, Arial, sans-serif" font-size="16" fill="{INK}" role="img">',
+           f'<title>{escape(title)} · Steelix CUDA vs ONNX Runtime CUDA</title>',
+           '<rect width="100%" height="100%" fill="white"/>',
+           f'<text x="16" y="31" font-size="24" font-weight="700">{escape(title)}</text>',
+           f'<text x="870" y="30" fill="{colors["steelix"]}" font-weight="700">Steelix CUDA</text>',
+           f'<text x="1045" y="30" fill="{colors["ort"]}" font-weight="700">ONNX Runtime CUDA (ORT)</text>',
+           '<text x="16" y="58">↑ Higher is better. ↓ Lower is better. Times in ms per batch. First includes loading. '
+           'Warm is the median after warm-up. Bars share a scale within each pair.</text>',
+           '<text x="16" y="81">DIFF marks a difference from that run’s CPU reference. '
+           '* ORT ran operations on CPU. Group is the number of inputs processed together.</text>',
+           '<rect y="94" width="1360" height="32" fill="#E9EFF4"/>',
+           '<g font-weight="600"><text x="16" y="116">Model</text><text x="280" y="116">Batch</text>'
+           '<text x="347" y="116">Group</text><text x="429" y="116">Check</text>']
+    for j, (_, label) in enumerate(metrics):
+        out.append(f'<text x="{510 + 142*j}" y="116">{label}</text>')
+    out.append("</g>")
+    for i, row in enumerate(rows):
+        out.append(f'<g transform="translate(0 {127 + 54*i})">')
+        if i % 2:
+            out.append('<rect width="1360" height="54" fill="#F2F6F9"/>')
+        model = escape(row["model"])
+        out.append(f'<text x="16" y="33" font-size="15">{model}</text>'
+                   f'<text x="302" y="33" text-anchor="middle">{row["batch"]}</text>')
+        for side, y in zip(SIDES, (21, 44)):
+            r = row[side]
+            star = "*" if r.get("cpu_nodes") else ""
+            out.append(f'<g fill="{colors[side]}"><text x="365" y="{y}">{r["execution_batch"]}{star}</text>'
+                       f'<text x="429" y="{y}" font-weight="600">{r["accuracy"]}</text>')
+            for j, (key, _) in enumerate(metrics):
+                value = r[key]
+                width = 60 * value / max(row[s][key] for s in SIDES)
+                x = 510 + 142*j
+                out.append(f'<rect x="{x}" y="{y-11}" width="{width:.3f}" height="10"/>'
+                           f'<text x="{x+130}" y="{y}" text-anchor="end">{value:.5g}</text>')
+            out.append("</g>")
+        out.append("</g>")
+    return "\n".join(out) + "\n</svg>\n"
+
+
+def sheets(rows):
+    """One chart per study, splitting the large catalogs by batch or task."""
+    groups = {}
+    for r in rows:
+        suite = r["suite"]
+        if suite == "ultralytics":
+            key = "ultralytics-" + r["task"], "Ultralytics · " + TASKS[r["task"]]
+        elif suite == "hub":
+            key = f'hub-{r["batch"]}', f'BoquilaHub · Batch {r["batch"]}'
+        else:
+            key = suite, {"other": "Other models", "clouds": "Point clouds"}[suite]
+        groups.setdefault(key, []).append(r)
+    for (slug, title), cases in groups.items():
+        yield slug, timings(title, cases)
+    slower = [r for r in rows if r["outcomes"][RATE] == "ort"]
+    if slower:
+        yield "exceptions", timings("Where ONNX Runtime CUDA processed more inputs per second", slower)
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--out", type=Path, default=CHART,
+    output = parser.add_mutually_exclusive_group()
+    output.add_argument("--out", type=Path, default=CHART,
                         help="Output SVG, HTML, JSON or CSV. JSON and CSV also support .gz.")
-    path = parser.parse_args(argv).out.resolve()
+    output.add_argument("--publish", action="store_true", help="Redraw the overview, timing charts, HTML and CSV.")
+    args = parser.parse_args(argv)
+    path = args.out.resolve()
     if "target" in (part.casefold() for part in path.parts):
         parser.error("Store reports outside Cargo target directories")
     sources = (iteration_cuda.ARCHIVE, cases.ARCHIVE, cache.PUBLISHED, cases.quick.hub.PUBLISHED,
@@ -422,6 +529,11 @@ def main(argv=None):
         row[side]["status"] in ("missing", "partial") for row in result["cases"] for side in SIDES
     ):
         parser.error("The published study is incomplete. Use --out to preview a partial report.")
+    if args.publish:
+        for slug, chart in sheets(result["cases"]):
+            save_bytes(CHART.parent / "cuda-study" / (slug + ".svg"), chart.encode())
+        save_bytes(CHART.parents[1] / "cuda-study.html", interactive(result).encode())
+        save_csv(CHART.parents[1] / "cuda-study.csv.gz", [flat(row) for row in result["cases"]])
     if path.name.endswith((".csv", ".csv.gz")):
         save_csv(path, [flat(row) for row in result["cases"]])
     elif path.name.endswith((".json", ".json.gz")):

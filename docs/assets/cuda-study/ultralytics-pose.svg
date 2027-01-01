@@ -1,0 +1,895 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1360" height="2563" viewBox="0 0 1360 2563" font-family="Segoe UI, Arial, sans-serif" font-size="16" fill="#172633" role="img">
+<title>Ultralytics · Pose · Steelix CUDA vs ONNX Runtime CUDA</title>
+<rect width="100%" height="100%" fill="white"/>
+<text x="16" y="31" font-size="24" font-weight="700">Ultralytics · Pose</text>
+<text x="870" y="30" fill="#B85400" font-weight="700">Steelix CUDA</text>
+<text x="1045" y="30" fill="#A72D69" font-weight="700">ONNX Runtime CUDA (ORT)</text>
+<text x="16" y="58">↑ Higher is better. ↓ Lower is better. Times in ms per batch. First includes loading. Warm is the median after warm-up. Bars share a scale within each pair.</text>
+<text x="16" y="81">DIFF marks a difference from that run’s CPU reference. * ORT ran operations on CPU. Group is the number of inputs processed together.</text>
+<rect y="94" width="1360" height="32" fill="#E9EFF4"/>
+<g font-weight="600"><text x="16" y="116">Model</text><text x="280" y="116">Batch</text><text x="347" y="116">Group</text><text x="429" y="116">Check</text>
+<text x="510" y="116">Inputs/s ↑</text>
+<text x="652" y="116">Load ↓</text>
+<text x="794" y="116">First ↓</text>
+<text x="936" y="116">Warm ↓</text>
+<text x="1078" y="116">p95 ↓</text>
+<text x="1220" y="116">p99 ↓</text>
+</g>
+<g transform="translate(0 127)">
+<text x="16" y="33" font-size="15">yolo11l-pose</text><text x="302" y="33" text-anchor="middle">1</text>
+<g fill="#B85400"><text x="365" y="21">1</text><text x="429" y="21" font-weight="600">DIFF</text>
+<rect x="510" y="10" width="60.000" height="10"/><text x="640" y="21" text-anchor="end">200.39</text>
+<rect x="652" y="10" width="26.700" height="10"/><text x="782" y="21" text-anchor="end">111.96</text>
+<rect x="794" y="10" width="10.631" height="10"/><text x="924" y="21" text-anchor="end">117.21</text>
+<rect x="936" y="10" width="33.229" height="10"/><text x="1066" y="21" text-anchor="end">4.964</text>
+<rect x="1078" y="10" width="32.780" height="10"/><text x="1208" y="21" text-anchor="end">5.0197</text>
+<rect x="1220" y="10" width="35.058" height="10"/><text x="1350" y="21" text-anchor="end">5.3991</text>
+</g>
+<g fill="#A72D69"><text x="365" y="44">1</text><text x="429" y="44" font-weight="600">DIFF</text>
+<rect x="510" y="33" width="33.335" height="10"/><text x="640" y="44" text-anchor="end">111.33</text>
+<rect x="652" y="33" width="60.000" height="10"/><text x="782" y="44" text-anchor="end">251.59</text>
+<rect x="794" y="33" width="60.000" height="10"/><text x="924" y="44" text-anchor="end">661.5</text>
+<rect x="936" y="33" width="60.000" height="10"/><text x="1066" y="44" text-anchor="end">8.9632</text>
+<rect x="1078" y="33" width="60.000" height="10"/><text x="1208" y="44" text-anchor="end">9.1879</text>
+<rect x="1220" y="33" width="60.000" height="10"/><text x="1350" y="44" text-anchor="end">9.2404</text>
+</g>
+</g>
+<g transform="translate(0 181)">
+<rect width="1360" height="54" fill="#F2F6F9"/>
+<text x="16" y="33" font-size="15">yolo11l-pose</text><text x="302" y="33" text-anchor="middle">4</text>
+<g fill="#B85400"><text x="365" y="21">4</text><text x="429" y="21" font-weight="600">DIFF</text>
+<rect x="510" y="10" width="60.000" height="10"/><text x="640" y="21" text-anchor="end">279.77</text>
+<rect x="652" y="10" width="26.838" height="10"/><text x="782" y="21" text-anchor="end">111.43</text>
+<rect x="794" y="10" width="11.574" height="10"/><text x="924" y="21" text-anchor="end">125.97</text>
+<rect x="936" y="10" width="45.144" height="10"/><text x="1066" y="21" text-anchor="end">14.222</text>
+<rect x="1078" y="10" width="46.215" height="10"/><text x="1208" y="21" text-anchor="end">14.642</text>
+<rect x="1220" y="10" width="46.147" height="10"/><text x="1350" y="21" text-anchor="end">14.679</text>
+</g>
+<g fill="#A72D69"><text x="365" y="44">4</text><text x="429" y="44" font-weight="600">DIFF</text>
+<rect x="510" y="33" width="45.316" height="10"/><text x="640" y="44" text-anchor="end">211.3</text>
+<rect x="652" y="33" width="60.000" height="10"/><text x="782" y="44" text-anchor="end">249.11</text>
+<rect x="794" y="33" width="60.000" height="10"/><text x="924" y="44" text-anchor="end">653.01</text>
+<rect x="936" y="33" width="60.000" height="10"/><text x="1066" y="44" text-anchor="end">18.902</text>
+<rect x="1078" y="33" width="60.000" height="10"/><text x="1208" y="44" text-anchor="end">19.009</text>
+<rect x="1220" y="33" width="60.000" height="10"/><text x="1350" y="44" text-anchor="end">19.086</text>
+</g>
+</g>
+<g transform="translate(0 235)">
+<text x="16" y="33" font-size="15">yolo11l-pose</text><text x="302" y="33" text-anchor="middle">8</text>
+<g fill="#B85400"><text x="365" y="21">8</text><text x="429" y="21" font-weight="600">DIFF</text>
+<rect x="510" y="10" width="60.000" height="10"/><text x="640" y="21" text-anchor="end">288.72</text>
+<rect x="652" y="10" width="27.702" height="10"/><text x="782" y="21" text-anchor="end">116.5</text>
+<rect x="794" y="10" width="13.027" height="10"/><text x="924" y="21" text-anchor="end">144.05</text>
+<rect x="936" y="10" width="42.558" height="10"/><text x="1066" y="21" text-anchor="end">27.679</text>
+<rect x="1078" y="10" width="43.330" height="10"/><text x="1208" y="21" text-anchor="end">28.238</text>
+<rect x="1220" y="10" width="43.358" height="10"/><text x="1350" y="21" text-anchor="end">28.317</text>
+</g>
+<g fill="#A72D69"><text x="365" y="44">8</text><text x="429" y="44" font-weight="600">DIFF</text>
+<rect x="510" y="33" width="42.599" height="10"/><text x="640" y="44" text-anchor="end">204.99</text>
+<rect x="652" y="33" width="60.000" height="10"/><text x="782" y="44" text-anchor="end">252.32</text>
+<rect x="794" y="33" width="60.000" height="10"/><text x="924" y="44" text-anchor="end">663.45</text>
+<rect x="936" y="33" width="60.000" height="10"/><text x="1066" y="44" text-anchor="end">39.023</text>
+<rect x="1078" y="33" width="60.000" height="10"/><text x="1208" y="44" text-anchor="end">39.101</text>
+<rect x="1220" y="33" width="60.000" height="10"/><text x="1350" y="44" text-anchor="end">39.186</text>
+</g>
+</g>
+<g transform="translate(0 289)">
+<rect width="1360" height="54" fill="#F2F6F9"/>
+<text x="16" y="33" font-size="15">yolo11m-pose</text><text x="302" y="33" text-anchor="middle">1</text>
+<g fill="#B85400"><text x="365" y="21">1</text><text x="429" y="21" font-weight="600">PASS</text>
+<rect x="510" y="10" width="60.000" height="10"/><text x="640" y="21" text-anchor="end">258.11</text>
+<rect x="652" y="10" width="29.964" height="10"/><text x="782" y="21" text-anchor="end">113.13</text>
+<rect x="794" y="10" width="11.576" height="10"/><text x="924" y="21" text-anchor="end">117.2</text>
+<rect x="936" y="10" width="35.495" height="10"/><text x="1066" y="21" text-anchor="end">3.8535</text>
+<rect x="1078" y="10" width="35.051" height="10"/><text x="1208" y="21" text-anchor="end">3.8883</text>
+<rect x="1220" y="10" width="38.390" height="10"/><text x="1350" y="21" text-anchor="end">4.2933</text>
+</g>
+<g fill="#A72D69"><text x="365" y="44">1</text><text x="429" y="44" font-weight="600">DIFF</text>
+<rect x="510" y="33" width="35.522" height="10"/><text x="640" y="44" text-anchor="end">152.81</text>
+<rect x="652" y="33" width="60.000" height="10"/><text x="782" y="44" text-anchor="end">226.54</text>
+<rect x="794" y="33" width="60.000" height="10"/><text x="924" y="44" text-anchor="end">607.46</text>
+<rect x="936" y="33" width="60.000" height="10"/><text x="1066" y="44" text-anchor="end">6.5138</text>
+<rect x="1078" y="33" width="60.000" height="10"/><text x="1208" y="44" text-anchor="end">6.656</text>
+<rect x="1220" y="33" width="60.000" height="10"/><text x="1350" y="44" text-anchor="end">6.7101</text>
+</g>
+</g>
+<g transform="translate(0 343)">
+<text x="16" y="33" font-size="15">yolo11m-pose</text><text x="302" y="33" text-anchor="middle">4</text>
+<g fill="#B85400"><text x="365" y="21">4</text><text x="429" y="21" font-weight="600">DIFF</text>
+<rect x="510" y="10" width="60.000" height="10"/><text x="640" y="21" text-anchor="end">346.76</text>
+<rect x="652" y="10" width="28.872" height="10"/><text x="782" y="21" text-anchor="end">108.64</text>
+<rect x="794" y="10" width="12.049" height="10"/><text x="924" y="21" text-anchor="end">120.54</text>
+<rect x="936" y="10" width="46.151" height="10"/><text x="1066" y="21" text-anchor="end">11.481</text>
+<rect x="1078" y="10" width="47.621" height="10"/><text x="1208" y="21" text-anchor="end">11.926</text>
+<rect x="1220" y="10" width="47.734" height="10"/><text x="1350" y="21" text-anchor="end">11.983</text>
+</g>
+<g fill="#A72D69"><text x="365" y="44">4</text><text x="429" y="44" font-weight="600">DIFF</text>
+<rect x="510" y="33" width="46.365" height="10"/><text x="640" y="44" text-anchor="end">267.96</text>
+<rect x="652" y="33" width="60.000" height="10"/><text x="782" y="44" text-anchor="end">225.77</text>
+<rect x="794" y="33" width="60.000" height="10"/><text x="924" y="44" text-anchor="end">600.26</text>
+<rect x="936" y="33" width="60.000" height="10"/><text x="1066" y="44" text-anchor="end">14.927</text>
+<rect x="1078" y="33" width="60.000" height="10"/><text x="1208" y="44" text-anchor="end">15.026</text>
+<rect x="1220" y="33" width="60.000" height="10"/><text x="1350" y="44" text-anchor="end">15.062</text>
+</g>
+</g>
+<g transform="translate(0 397)">
+<rect width="1360" height="54" fill="#F2F6F9"/>
+<text x="16" y="33" font-size="15">yolo11m-pose</text><text x="302" y="33" text-anchor="middle">8</text>
+<g fill="#B85400"><text x="365" y="21">8</text><text x="429" y="21" font-weight="600">DIFF</text>
+<rect x="510" y="10" width="60.000" height="10"/><text x="640" y="21" text-anchor="end">355.45</text>
+<rect x="652" y="10" width="31.850" height="10"/><text x="782" y="21" text-anchor="end">115.23</text>
+<rect x="794" y="10" width="13.860" height="10"/><text x="924" y="21" text-anchor="end">138.29</text>
+<rect x="936" y="10" width="43.674" height="10"/><text x="1066" y="21" text-anchor="end">22.482</text>
+<rect x="1078" y="10" width="44.620" height="10"/><text x="1208" y="21" text-anchor="end">22.999</text>
+<rect x="1220" y="10" width="44.845" height="10"/><text x="1350" y="21" text-anchor="end">23.154</text>
+</g>
+<g fill="#A72D69"><text x="365" y="44">8</text><text x="429" y="44" font-weight="600">DIFF</text>
+<rect x="510" y="33" width="43.728" height="10"/><text x="640" y="44" text-anchor="end">259.05</text>
+<rect x="652" y="33" width="60.000" height="10"/><text x="782" y="44" text-anchor="end">217.07</text>
+<rect x="794" y="33" width="60.000" height="10"/><text x="924" y="44" text-anchor="end">598.65</text>
+<rect x="936" y="33" width="60.000" height="10"/><text x="1066" y="44" text-anchor="end">30.885</text>
+<rect x="1078" y="33" width="60.000" height="10"/><text x="1208" y="44" text-anchor="end">30.926</text>
+<rect x="1220" y="33" width="60.000" height="10"/><text x="1350" y="44" text-anchor="end">30.979</text>
+</g>
+</g>
+<g transform="translate(0 451)">
+<text x="16" y="33" font-size="15">yolo11n-pose</text><text x="302" y="33" text-anchor="middle">1</text>
+<g fill="#B85400"><text x="365" y="21">1</text><text x="429" y="21" font-weight="600">PASS</text>
+<rect x="510" y="10" width="60.000" height="10"/><text x="640" y="21" text-anchor="end">608.36</text>
+<rect x="652" y="10" width="29.292" height="10"/><text x="782" y="21" text-anchor="end">91.135</text>
+<rect x="794" y="10" width="11.148" height="10"/><text x="924" y="21" text-anchor="end">93.031</text>
+<rect x="936" y="10" width="24.183" height="10"/><text x="1066" y="21" text-anchor="end">1.6206</text>
+<rect x="1078" y="10" width="25.844" height="10"/><text x="1208" y="21" text-anchor="end">1.7846</text>
+<rect x="1220" y="10" width="26.596" height="10"/><text x="1350" y="21" text-anchor="end">1.8399</text>
+</g>
+<g fill="#A72D69"><text x="365" y="44">1</text><text x="429" y="44" font-weight="600">DIFF</text>
+<rect x="510" y="33" width="24.565" height="10"/><text x="640" y="44" text-anchor="end">249.07</text>
+<rect x="652" y="33" width="60.000" height="10"/><text x="782" y="44" text-anchor="end">186.67</text>
+<rect x="794" y="33" width="60.000" height="10"/><text x="924" y="44" text-anchor="end">500.72</text>
+<rect x="936" y="33" width="60.000" height="10"/><text x="1066" y="44" text-anchor="end">4.0209</text>
+<rect x="1078" y="33" width="60.000" height="10"/><text x="1208" y="44" text-anchor="end">4.1431</text>
+<rect x="1220" y="33" width="60.000" height="10"/><text x="1350" y="44" text-anchor="end">4.1508</text>
+</g>
+</g>
+<g transform="translate(0 505)">
+<rect width="1360" height="54" fill="#F2F6F9"/>
+<text x="16" y="33" font-size="15">yolo11n-pose</text><text x="302" y="33" text-anchor="middle">4</text>
+<g fill="#B85400"><text x="365" y="21">4</text><text x="429" y="21" font-weight="600">DIFF</text>
+<rect x="510" y="10" width="60.000" height="10"/><text x="640" y="21" text-anchor="end">1135.8</text>
+<rect x="652" y="10" width="31.048" height="10"/><text x="782" y="21" text-anchor="end">96.188</text>
+<rect x="794" y="10" width="10.129" height="10"/><text x="924" y="21" text-anchor="end">100.28</text>
+<rect x="936" y="10" width="35.577" height="10"/><text x="1066" y="21" text-anchor="end">3.5104</text>
+<rect x="1078" y="10" width="35.872" height="10"/><text x="1208" y="21" text-anchor="end">3.6012</text>
+<rect x="1220" y="10" width="35.870" height="10"/><text x="1350" y="21" text-anchor="end">3.6301</text>
+</g>
+<g fill="#A72D69"><text x="365" y="44">4</text><text x="429" y="44" font-weight="600">DIFF</text>
+<rect x="510" y="33" width="35.750" height="10"/><text x="640" y="44" text-anchor="end">676.74</text>
+<rect x="652" y="33" width="60.000" height="10"/><text x="782" y="44" text-anchor="end">185.89</text>
+<rect x="794" y="33" width="60.000" height="10"/><text x="924" y="44" text-anchor="end">594.01</text>
+<rect x="936" y="33" width="60.000" height="10"/><text x="1066" y="44" text-anchor="end">5.9203</text>
+<rect x="1078" y="33" width="60.000" height="10"/><text x="1208" y="44" text-anchor="end">6.0235</text>
+<rect x="1220" y="33" width="60.000" height="10"/><text x="1350" y="44" text-anchor="end">6.0721</text>
+</g>
+</g>
+<g transform="translate(0 559)">
+<text x="16" y="33" font-size="15">yolo11n-pose</text><text x="302" y="33" text-anchor="middle">8</text>
+<g fill="#B85400"><text x="365" y="21">8</text><text x="429" y="21" font-weight="600">DIFF</text>
+<rect x="510" y="10" width="60.000" height="10"/><text x="640" y="21" text-anchor="end">1320.6</text>
+<rect x="652" y="10" width="30.374" height="10"/><text x="782" y="21" text-anchor="end">93.603</text>
+<rect x="794" y="10" width="10.182" height="10"/><text x="924" y="21" text-anchor="end">100.53</text>
+<rect x="936" y="10" width="40.299" height="10"/><text x="1066" y="21" text-anchor="end">6.055</text>
+<rect x="1078" y="10" width="40.127" height="10"/><text x="1208" y="21" text-anchor="end">6.13</text>
+<rect x="1220" y="10" width="41.701" height="10"/><text x="1350" y="21" text-anchor="end">6.3939</text>
+</g>
+<g fill="#A72D69"><text x="365" y="44">8</text><text x="429" y="44" font-weight="600">DIFF</text>
+<rect x="510" y="33" width="40.352" height="10"/><text x="640" y="44" text-anchor="end">888.13</text>
+<rect x="652" y="33" width="60.000" height="10"/><text x="782" y="44" text-anchor="end">184.9</text>
+<rect x="794" y="33" width="60.000" height="10"/><text x="924" y="44" text-anchor="end">592.4</text>
+<rect x="936" y="33" width="60.000" height="10"/><text x="1066" y="44" text-anchor="end">9.0151</text>
+<rect x="1078" y="33" width="60.000" height="10"/><text x="1208" y="44" text-anchor="end">9.1658</text>
+<rect x="1220" y="33" width="60.000" height="10"/><text x="1350" y="44" text-anchor="end">9.1996</text>
+</g>
+</g>
+<g transform="translate(0 613)">
+<rect width="1360" height="54" fill="#F2F6F9"/>
+<text x="16" y="33" font-size="15">yolo11s-pose</text><text x="302" y="33" text-anchor="middle">1</text>
+<g fill="#B85400"><text x="365" y="21">1</text><text x="429" y="21" font-weight="600">DIFF</text>
+<rect x="510" y="10" width="60.000" height="10"/><text x="640" y="21" text-anchor="end">322.78</text>
+<rect x="652" y="10" width="30.243" height="10"/><text x="782" y="21" text-anchor="end">96.196</text>
+<rect x="794" y="10" width="10.157" height="10"/><text x="924" y="21" text-anchor="end">99.319</text>
+<rect x="936" y="10" width="40.511" height="10"/><text x="1066" y="21" text-anchor="end">2.9901</text>
+<rect x="1078" y="10" width="43.992" height="10"/><text x="1208" y="21" text-anchor="end">3.3594</text>
+<rect x="1220" y="10" width="44.725" height="10"/><text x="1350" y="21" text-anchor="end">3.4284</text>
+</g>
+<g fill="#A72D69"><text x="365" y="44">1</text><text x="429" y="44" font-weight="600">DIFF</text>
+<rect x="510" y="33" width="41.815" height="10"/><text x="640" y="44" text-anchor="end">224.95</text>
+<rect x="652" y="33" width="60.000" height="10"/><text x="782" y="44" text-anchor="end">190.84</text>
+<rect x="794" y="33" width="60.000" height="10"/><text x="924" y="44" text-anchor="end">586.69</text>
+<rect x="936" y="33" width="60.000" height="10"/><text x="1066" y="44" text-anchor="end">4.4284</text>
+<rect x="1078" y="33" width="60.000" height="10"/><text x="1208" y="44" text-anchor="end">4.5818</text>
+<rect x="1220" y="33" width="60.000" height="10"/><text x="1350" y="44" text-anchor="end">4.5993</text>
+</g>
+</g>
+<g transform="translate(0 667)">
+<text x="16" y="33" font-size="15">yolo11s-pose</text><text x="302" y="33" text-anchor="middle">4</text>
+<g fill="#B85400"><text x="365" y="21">4</text><text x="429" y="21" font-weight="600">DIFF</text>
+<rect x="510" y="10" width="60.000" height="10"/><text x="640" y="21" text-anchor="end">630.78</text>
+<rect x="652" y="10" width="30.091" height="10"/><text x="782" y="21" text-anchor="end">100.28</text>
+<rect x="794" y="10" width="10.668" height="10"/><text x="924" y="21" text-anchor="end">107.11</text>
+<rect x="936" y="10" width="47.523" height="10"/><text x="1066" y="21" text-anchor="end">6.3261</text>
+<rect x="1078" y="10" width="48.288" height="10"/><text x="1208" y="21" text-anchor="end">6.5631</text>
+<rect x="1220" y="10" width="49.100" height="10"/><text x="1350" y="21" text-anchor="end">6.7212</text>
+</g>
+<g fill="#A72D69"><text x="365" y="44">4</text><text x="429" y="44" font-weight="600">DIFF</text>
+<rect x="510" y="33" width="47.562" height="10"/><text x="640" y="44" text-anchor="end">500.02</text>
+<rect x="652" y="33" width="60.000" height="10"/><text x="782" y="44" text-anchor="end">199.95</text>
+<rect x="794" y="33" width="60.000" height="10"/><text x="924" y="44" text-anchor="end">602.41</text>
+<rect x="936" y="33" width="60.000" height="10"/><text x="1066" y="44" text-anchor="end">7.9868</text>
+<rect x="1078" y="33" width="60.000" height="10"/><text x="1208" y="44" text-anchor="end">8.155</text>
+<rect x="1220" y="33" width="60.000" height="10"/><text x="1350" y="44" text-anchor="end">8.2133</text>
+</g>
+</g>
+<g transform="translate(0 721)">
+<rect width="1360" height="54" fill="#F2F6F9"/>
+<text x="16" y="33" font-size="15">yolo11s-pose</text><text x="302" y="33" text-anchor="middle">8</text>
+<g fill="#B85400"><text x="365" y="21">8</text><text x="429" y="21" font-weight="600">DIFF</text>
+<rect x="510" y="10" width="60.000" height="10"/><text x="640" y="21" text-anchor="end">710.15</text>
+<rect x="652" y="10" width="30.545" height="10"/><text x="782" y="21" text-anchor="end">100.33</text>
+<rect x="794" y="10" width="11.297" height="10"/><text x="924" y="21" text-anchor="end">112.44</text>
+<rect x="936" y="10" width="45.316" height="10"/><text x="1066" y="21" text-anchor="end">11.231</text>
+<rect x="1078" y="10" width="46.916" height="10"/><text x="1208" y="21" text-anchor="end">11.683</text>
+<rect x="1220" y="10" width="47.007" height="10"/><text x="1350" y="21" text-anchor="end">11.726</text>
+</g>
+<g fill="#A72D69"><text x="365" y="44">8</text><text x="429" y="44" font-weight="600">DIFF</text>
+<rect x="510" y="33" width="45.437" height="10"/><text x="640" y="44" text-anchor="end">537.79</text>
+<rect x="652" y="33" width="60.000" height="10"/><text x="782" y="44" text-anchor="end">197.09</text>
+<rect x="794" y="33" width="60.000" height="10"/><text x="924" y="44" text-anchor="end">597.16</text>
+<rect x="936" y="33" width="60.000" height="10"/><text x="1066" y="44" text-anchor="end">14.871</text>
+<rect x="1078" y="33" width="60.000" height="10"/><text x="1208" y="44" text-anchor="end">14.941</text>
+<rect x="1220" y="33" width="60.000" height="10"/><text x="1350" y="44" text-anchor="end">14.967</text>
+</g>
+</g>
+<g transform="translate(0 775)">
+<text x="16" y="33" font-size="15">yolo11x-pose</text><text x="302" y="33" text-anchor="middle">1</text>
+<g fill="#B85400"><text x="365" y="21">1</text><text x="429" y="21" font-weight="600">PASS</text>
+<rect x="510" y="10" width="60.000" height="10"/><text x="640" y="21" text-anchor="end">107.89</text>
+<rect x="652" y="10" width="26.255" height="10"/><text x="782" y="21" text-anchor="end">134.56</text>
+<rect x="794" y="10" width="12.054" height="10"/><text x="924" y="21" text-anchor="end">144.2</text>
+<rect x="936" y="10" width="47.182" height="10"/><text x="1066" y="21" text-anchor="end">9.236</text>
+<rect x="1078" y="10" width="48.722" height="10"/><text x="1208" y="21" text-anchor="end">9.582</text>
+<rect x="1220" y="10" width="49.276" height="10"/><text x="1350" y="21" text-anchor="end">9.6916</text>
+</g>
+<g fill="#A72D69"><text x="365" y="44">1</text><text x="429" y="44" font-weight="600">DIFF</text>
+<rect x="510" y="33" width="47.429" height="10"/><text x="640" y="44" text-anchor="end">85.288</text>
+<rect x="652" y="33" width="60.000" height="10"/><text x="782" y="44" text-anchor="end">307.51</text>
+<rect x="794" y="33" width="60.000" height="10"/><text x="924" y="44" text-anchor="end">717.78</text>
+<rect x="936" y="33" width="60.000" height="10"/><text x="1066" y="44" text-anchor="end">11.745</text>
+<rect x="1078" y="33" width="60.000" height="10"/><text x="1208" y="44" text-anchor="end">11.8</text>
+<rect x="1220" y="33" width="60.000" height="10"/><text x="1350" y="44" text-anchor="end">11.801</text>
+</g>
+</g>
+<g transform="translate(0 829)">
+<rect width="1360" height="54" fill="#F2F6F9"/>
+<text x="16" y="33" font-size="15">yolo11x-pose</text><text x="302" y="33" text-anchor="middle">4</text>
+<g fill="#B85400"><text x="365" y="21">4</text><text x="429" y="21" font-weight="600">DIFF</text>
+<rect x="510" y="10" width="60.000" height="10"/><text x="640" y="21" text-anchor="end">136.33</text>
+<rect x="652" y="10" width="26.203" height="10"/><text x="782" y="21" text-anchor="end">136.65</text>
+<rect x="794" y="10" width="13.460" height="10"/><text x="924" y="21" text-anchor="end">165.23</text>
+<rect x="936" y="10" width="53.704" height="10"/><text x="1066" y="21" text-anchor="end">29.357</text>
+<rect x="1078" y="10" width="54.533" height="10"/><text x="1208" y="21" text-anchor="end">29.926</text>
+<rect x="1220" y="10" width="54.287" height="10"/><text x="1350" y="21" text-anchor="end">30.073</text>
+</g>
+<g fill="#A72D69"><text x="365" y="44">4</text><text x="429" y="44" font-weight="600">DIFF</text>
+<rect x="510" y="33" width="53.652" height="10"/><text x="640" y="44" text-anchor="end">121.9</text>
+<rect x="652" y="33" width="60.000" height="10"/><text x="782" y="44" text-anchor="end">312.91</text>
+<rect x="794" y="33" width="60.000" height="10"/><text x="924" y="44" text-anchor="end">736.51</text>
+<rect x="936" y="33" width="60.000" height="10"/><text x="1066" y="44" text-anchor="end">32.799</text>
+<rect x="1078" y="33" width="60.000" height="10"/><text x="1208" y="44" text-anchor="end">32.926</text>
+<rect x="1220" y="33" width="60.000" height="10"/><text x="1350" y="44" text-anchor="end">33.237</text>
+</g>
+</g>
+<g transform="translate(0 883)">
+<text x="16" y="33" font-size="15">yolo11x-pose</text><text x="302" y="33" text-anchor="middle">8</text>
+<g fill="#B85400"><text x="365" y="21">8</text><text x="429" y="21" font-weight="600">DIFF</text>
+<rect x="510" y="10" width="60.000" height="10"/><text x="640" y="21" text-anchor="end">138.52</text>
+<rect x="652" y="10" width="27.880" height="10"/><text x="782" y="21" text-anchor="end">141.04</text>
+<rect x="794" y="10" width="16.105" height="10"/><text x="924" y="21" text-anchor="end">196.82</text>
+<rect x="936" y="10" width="51.432" height="10"/><text x="1066" y="21" text-anchor="end">57.74</text>
+<rect x="1078" y="10" width="51.784" height="10"/><text x="1208" y="21" text-anchor="end">58.379</text>
+<rect x="1220" y="10" width="51.826" height="10"/><text x="1350" y="21" text-anchor="end">58.44</text>
+</g>
+<g fill="#A72D69"><text x="365" y="44">8</text><text x="429" y="44" font-weight="600">DIFF</text>
+<rect x="510" y="33" width="51.414" height="10"/><text x="640" y="44" text-anchor="end">118.7</text>
+<rect x="652" y="33" width="60.000" height="10"/><text x="782" y="44" text-anchor="end">303.54</text>
+<rect x="794" y="33" width="60.000" height="10"/><text x="924" y="44" text-anchor="end">733.26</text>
+<rect x="936" y="33" width="60.000" height="10"/><text x="1066" y="44" text-anchor="end">67.359</text>
+<rect x="1078" y="33" width="60.000" height="10"/><text x="1208" y="44" text-anchor="end">67.641</text>
+<rect x="1220" y="33" width="60.000" height="10"/><text x="1350" y="44" text-anchor="end">67.657</text>
+</g>
+</g>
+<g transform="translate(0 937)">
+<rect width="1360" height="54" fill="#F2F6F9"/>
+<text x="16" y="33" font-size="15">yolo26l-pose</text><text x="302" y="33" text-anchor="middle">1</text>
+<g fill="#B85400"><text x="365" y="21">1</text><text x="429" y="21" font-weight="600">DIFF</text>
+<rect x="510" y="10" width="60.000" height="10"/><text x="640" y="21" text-anchor="end">139.03</text>
+<rect x="652" y="10" width="28.027" height="10"/><text x="782" y="21" text-anchor="end">115.78</text>
+<rect x="794" y="10" width="10.648" height="10"/><text x="924" y="21" text-anchor="end">123.27</text>
+<rect x="936" y="10" width="48.430" height="10"/><text x="1066" y="21" text-anchor="end">7.2256</text>
+<rect x="1078" y="10" width="49.137" height="10"/><text x="1208" y="21" text-anchor="end">7.4615</text>
+<rect x="1220" y="10" width="49.808" height="10"/><text x="1350" y="21" text-anchor="end">7.6265</text>
+</g>
+<g fill="#A72D69"><text x="365" y="44">1</text><text x="429" y="44" font-weight="600">DIFF</text>
+<rect x="510" y="33" width="48.579" height="10"/><text x="640" y="44" text-anchor="end">112.57</text>
+<rect x="652" y="33" width="60.000" height="10"/><text x="782" y="44" text-anchor="end">247.86</text>
+<rect x="794" y="33" width="60.000" height="10"/><text x="924" y="44" text-anchor="end">694.64</text>
+<rect x="936" y="33" width="60.000" height="10"/><text x="1066" y="44" text-anchor="end">8.9519</text>
+<rect x="1078" y="33" width="60.000" height="10"/><text x="1208" y="44" text-anchor="end">9.111</text>
+<rect x="1220" y="33" width="60.000" height="10"/><text x="1350" y="44" text-anchor="end">9.187</text>
+</g>
+</g>
+<g transform="translate(0 991)">
+<text x="16" y="33" font-size="15">yolo26l-pose</text><text x="302" y="33" text-anchor="middle">4</text>
+<g fill="#B85400"><text x="365" y="21">4</text><text x="429" y="21" font-weight="600">DIFF</text>
+<rect x="510" y="10" width="60.000" height="10"/><text x="640" y="21" text-anchor="end">229.09</text>
+<rect x="652" y="10" width="26.432" height="10"/><text x="782" y="21" text-anchor="end">112.84</text>
+<rect x="794" y="10" width="11.068" height="10"/><text x="924" y="21" text-anchor="end">130.93</text>
+<rect x="936" y="10" width="55.992" height="10"/><text x="1066" y="21" text-anchor="end">17.378</text>
+<rect x="1078" y="10" width="56.974" height="10"/><text x="1208" y="21" text-anchor="end">17.837</text>
+<rect x="1220" y="10" width="56.646" height="10"/><text x="1350" y="21" text-anchor="end">17.857</text>
+</g>
+<g fill="#A72D69"><text x="365" y="44">4</text><text x="429" y="44" font-weight="600">DIFF</text>
+<rect x="510" y="33" width="56.226" height="10"/><text x="640" y="44" text-anchor="end">214.68</text>
+<rect x="652" y="33" width="60.000" height="10"/><text x="782" y="44" text-anchor="end">256.15</text>
+<rect x="794" y="33" width="60.000" height="10"/><text x="924" y="44" text-anchor="end">709.81</text>
+<rect x="936" y="33" width="60.000" height="10"/><text x="1066" y="44" text-anchor="end">18.622</text>
+<rect x="1078" y="33" width="60.000" height="10"/><text x="1208" y="44" text-anchor="end">18.784</text>
+<rect x="1220" y="33" width="60.000" height="10"/><text x="1350" y="44" text-anchor="end">18.914</text>
+</g>
+</g>
+<g transform="translate(0 1045)">
+<rect width="1360" height="54" fill="#F2F6F9"/>
+<text x="16" y="33" font-size="15">yolo26l-pose</text><text x="302" y="33" text-anchor="middle">8</text>
+<g fill="#B85400"><text x="365" y="21">8</text><text x="429" y="21" font-weight="600">DIFF</text>
+<rect x="510" y="10" width="60.000" height="10"/><text x="640" y="21" text-anchor="end">246.38</text>
+<rect x="652" y="10" width="27.112" height="10"/><text x="782" y="21" text-anchor="end">115.1</text>
+<rect x="794" y="10" width="12.440" height="10"/><text x="924" y="21" text-anchor="end">147.72</text>
+<rect x="936" y="10" width="50.353" height="10"/><text x="1066" y="21" text-anchor="end">32.412</text>
+<rect x="1078" y="10" width="50.878" height="10"/><text x="1208" y="21" text-anchor="end">32.852</text>
+<rect x="1220" y="10" width="51.124" height="10"/><text x="1350" y="21" text-anchor="end">33.02</text>
+</g>
+<g fill="#A72D69"><text x="365" y="44">8</text><text x="429" y="44" font-weight="600">DIFF</text>
+<rect x="510" y="33" width="50.439" height="10"/><text x="640" y="44" text-anchor="end">207.12</text>
+<rect x="652" y="33" width="60.000" height="10"/><text x="782" y="44" text-anchor="end">254.72</text>
+<rect x="794" y="33" width="60.000" height="10"/><text x="924" y="44" text-anchor="end">712.47</text>
+<rect x="936" y="33" width="60.000" height="10"/><text x="1066" y="44" text-anchor="end">38.622</text>
+<rect x="1078" y="33" width="60.000" height="10"/><text x="1208" y="44" text-anchor="end">38.742</text>
+<rect x="1220" y="33" width="60.000" height="10"/><text x="1350" y="44" text-anchor="end">38.752</text>
+</g>
+</g>
+<g transform="translate(0 1099)">
+<text x="16" y="33" font-size="15">yolo26m-pose</text><text x="302" y="33" text-anchor="middle">1</text>
+<g fill="#B85400"><text x="365" y="21">1</text><text x="429" y="21" font-weight="600">DIFF</text>
+<rect x="510" y="10" width="60.000" height="10"/><text x="640" y="21" text-anchor="end">162.23</text>
+<rect x="652" y="10" width="27.214" height="10"/><text x="782" y="21" text-anchor="end">104.35</text>
+<rect x="794" y="10" width="10.161" height="10"/><text x="924" y="21" text-anchor="end">110.77</text>
+<rect x="936" y="10" width="55.503" height="10"/><text x="1066" y="21" text-anchor="end">6.1176</text>
+<rect x="1078" y="10" width="57.437" height="10"/><text x="1208" y="21" text-anchor="end">6.4217</text>
+<rect x="1220" y="10" width="60.000" height="10"/><text x="1350" y="21" text-anchor="end">6.7627</text>
+</g>
+<g fill="#A72D69"><text x="365" y="44">1</text><text x="429" y="44" font-weight="600">DIFF</text>
+<rect x="510" y="33" width="55.983" height="10"/><text x="640" y="44" text-anchor="end">151.37</text>
+<rect x="652" y="33" width="60.000" height="10"/><text x="782" y="44" text-anchor="end">230.06</text>
+<rect x="794" y="33" width="60.000" height="10"/><text x="924" y="44" text-anchor="end">654.15</text>
+<rect x="936" y="33" width="60.000" height="10"/><text x="1066" y="44" text-anchor="end">6.6133</text>
+<rect x="1078" y="33" width="60.000" height="10"/><text x="1208" y="44" text-anchor="end">6.7083</text>
+<rect x="1220" y="33" width="59.728" height="10"/><text x="1350" y="44" text-anchor="end">6.732</text>
+</g>
+</g>
+<g transform="translate(0 1153)">
+<rect width="1360" height="54" fill="#F2F6F9"/>
+<text x="16" y="33" font-size="15">yolo26m-pose</text><text x="302" y="33" text-anchor="middle">4</text>
+<g fill="#B85400"><text x="365" y="21">4</text><text x="429" y="21" font-weight="600">DIFF</text>
+<rect x="510" y="10" width="60.000" height="10"/><text x="640" y="21" text-anchor="end">271.12</text>
+<rect x="652" y="10" width="27.511" height="10"/><text x="782" y="21" text-anchor="end">106.74</text>
+<rect x="794" y="10" width="11.109" height="10"/><text x="924" y="21" text-anchor="end">121.63</text>
+<rect x="936" y="10" width="59.032" height="10"/><text x="1066" y="21" text-anchor="end">14.692</text>
+<rect x="1078" y="10" width="60.000" height="10"/><text x="1208" y="21" text-anchor="end">15.105</text>
+<rect x="1220" y="10" width="60.000" height="10"/><text x="1350" y="21" text-anchor="end">15.133</text>
+</g>
+<g fill="#A72D69"><text x="365" y="44">4</text><text x="429" y="44" font-weight="600">DIFF</text>
+<rect x="510" y="33" width="59.292" height="10"/><text x="640" y="44" text-anchor="end">267.92</text>
+<rect x="652" y="33" width="60.000" height="10"/><text x="782" y="44" text-anchor="end">232.8</text>
+<rect x="794" y="33" width="60.000" height="10"/><text x="924" y="44" text-anchor="end">656.91</text>
+<rect x="936" y="33" width="60.000" height="10"/><text x="1066" y="44" text-anchor="end">14.933</text>
+<rect x="1078" y="33" width="59.689" height="10"/><text x="1208" y="44" text-anchor="end">15.027</text>
+<rect x="1220" y="33" width="59.677" height="10"/><text x="1350" y="44" text-anchor="end">15.051</text>
+</g>
+</g>
+<g transform="translate(0 1207)">
+<text x="16" y="33" font-size="15">yolo26m-pose</text><text x="302" y="33" text-anchor="middle">8</text>
+<g fill="#B85400"><text x="365" y="21">8</text><text x="429" y="21" font-weight="600">DIFF</text>
+<rect x="510" y="10" width="60.000" height="10"/><text x="640" y="21" text-anchor="end">291.06</text>
+<rect x="652" y="10" width="29.152" height="10"/><text x="782" y="21" text-anchor="end">108.31</text>
+<rect x="794" y="10" width="12.478" height="10"/><text x="924" y="21" text-anchor="end">135.66</text>
+<rect x="936" y="10" width="53.107" height="10"/><text x="1066" y="21" text-anchor="end">27.415</text>
+<rect x="1078" y="10" width="53.719" height="10"/><text x="1208" y="21" text-anchor="end">27.833</text>
+<rect x="1220" y="10" width="53.879" height="10"/><text x="1350" y="21" text-anchor="end">27.939</text>
+</g>
+<g fill="#A72D69"><text x="365" y="44">8</text><text x="429" y="44" font-weight="600">DIFF</text>
+<rect x="510" y="33" width="53.192" height="10"/><text x="640" y="44" text-anchor="end">258.04</text>
+<rect x="652" y="33" width="60.000" height="10"/><text x="782" y="44" text-anchor="end">222.92</text>
+<rect x="794" y="33" width="60.000" height="10"/><text x="924" y="44" text-anchor="end">652.33</text>
+<rect x="936" y="33" width="60.000" height="10"/><text x="1066" y="44" text-anchor="end">30.973</text>
+<rect x="1078" y="33" width="60.000" height="10"/><text x="1208" y="44" text-anchor="end">31.087</text>
+<rect x="1220" y="33" width="60.000" height="10"/><text x="1350" y="44" text-anchor="end">31.113</text>
+</g>
+</g>
+<g transform="translate(0 1261)">
+<rect width="1360" height="54" fill="#F2F6F9"/>
+<text x="16" y="33" font-size="15">yolo26n-pose</text><text x="302" y="33" text-anchor="middle">1</text>
+<g fill="#B85400"><text x="365" y="21">1</text><text x="429" y="21" font-weight="600">DIFF</text>
+<rect x="510" y="10" width="60.000" height="10"/><text x="640" y="21" text-anchor="end">495.88</text>
+<rect x="652" y="10" width="30.027" height="10"/><text x="782" y="21" text-anchor="end">93.499</text>
+<rect x="794" y="10" width="10.920" height="10"/><text x="924" y="21" text-anchor="end">95.682</text>
+<rect x="936" y="10" width="26.328" height="10"/><text x="1066" y="21" text-anchor="end">2.0013</text>
+<rect x="1078" y="10" width="26.248" height="10"/><text x="1208" y="21" text-anchor="end">2.051</text>
+<rect x="1220" y="10" width="28.142" height="10"/><text x="1350" y="21" text-anchor="end">2.221</text>
+</g>
+<g fill="#A72D69"><text x="365" y="44">1</text><text x="429" y="44" font-weight="600">DIFF</text>
+<rect x="510" y="33" width="26.497" height="10"/><text x="640" y="44" text-anchor="end">218.99</text>
+<rect x="652" y="33" width="60.000" height="10"/><text x="782" y="44" text-anchor="end">186.83</text>
+<rect x="794" y="33" width="60.000" height="10"/><text x="924" y="44" text-anchor="end">525.73</text>
+<rect x="936" y="33" width="60.000" height="10"/><text x="1066" y="44" text-anchor="end">4.561</text>
+<rect x="1078" y="33" width="60.000" height="10"/><text x="1208" y="44" text-anchor="end">4.6883</text>
+<rect x="1220" y="33" width="60.000" height="10"/><text x="1350" y="44" text-anchor="end">4.7352</text>
+</g>
+</g>
+<g transform="translate(0 1315)">
+<text x="16" y="33" font-size="15">yolo26n-pose</text><text x="302" y="33" text-anchor="middle">4</text>
+<g fill="#B85400"><text x="365" y="21">4</text><text x="429" y="21" font-weight="600">DIFF</text>
+<rect x="510" y="10" width="60.000" height="10"/><text x="640" y="21" text-anchor="end">1004.5</text>
+<rect x="652" y="10" width="29.138" height="10"/><text x="782" y="21" text-anchor="end">94.32</text>
+<rect x="794" y="10" width="9.586" height="10"/><text x="924" y="21" text-anchor="end">98.683</text>
+<rect x="936" y="10" width="39.689" height="10"/><text x="1066" y="21" text-anchor="end">3.9572</text>
+<rect x="1078" y="10" width="40.026" height="10"/><text x="1208" y="21" text-anchor="end">4.0506</text>
+<rect x="1220" y="10" width="40.805" height="10"/><text x="1350" y="21" text-anchor="end">4.179</text>
+</g>
+<g fill="#A72D69"><text x="365" y="44">4</text><text x="429" y="44" font-weight="600">DIFF</text>
+<rect x="510" y="33" width="39.999" height="10"/><text x="640" y="44" text-anchor="end">669.63</text>
+<rect x="652" y="33" width="60.000" height="10"/><text x="782" y="44" text-anchor="end">194.22</text>
+<rect x="794" y="33" width="60.000" height="10"/><text x="924" y="44" text-anchor="end">617.68</text>
+<rect x="936" y="33" width="60.000" height="10"/><text x="1066" y="44" text-anchor="end">5.9822</text>
+<rect x="1078" y="33" width="60.000" height="10"/><text x="1208" y="44" text-anchor="end">6.0719</text>
+<rect x="1220" y="33" width="60.000" height="10"/><text x="1350" y="44" text-anchor="end">6.1449</text>
+</g>
+</g>
+<g transform="translate(0 1369)">
+<rect width="1360" height="54" fill="#F2F6F9"/>
+<text x="16" y="33" font-size="15">yolo26n-pose</text><text x="302" y="33" text-anchor="middle">8</text>
+<g fill="#B85400"><text x="365" y="21">8</text><text x="429" y="21" font-weight="600">DIFF</text>
+<rect x="510" y="10" width="60.000" height="10"/><text x="640" y="21" text-anchor="end">1130.4</text>
+<rect x="652" y="10" width="29.685" height="10"/><text x="782" y="21" text-anchor="end">92.855</text>
+<rect x="794" y="10" width="9.931" height="10"/><text x="924" y="21" text-anchor="end">100.41</text>
+<rect x="936" y="10" width="48.074" height="10"/><text x="1066" y="21" text-anchor="end">7.0629</text>
+<rect x="1078" y="10" width="48.012" height="10"/><text x="1208" y="21" text-anchor="end">7.1531</text>
+<rect x="1220" y="10" width="49.850" height="10"/><text x="1350" y="21" text-anchor="end">7.4573</text>
+</g>
+<g fill="#A72D69"><text x="365" y="44">8</text><text x="429" y="44" font-weight="600">DIFF</text>
+<rect x="510" y="33" width="48.177" height="10"/><text x="640" y="44" text-anchor="end">907.65</text>
+<rect x="652" y="33" width="60.000" height="10"/><text x="782" y="44" text-anchor="end">187.68</text>
+<rect x="794" y="33" width="60.000" height="10"/><text x="924" y="44" text-anchor="end">606.66</text>
+<rect x="936" y="33" width="60.000" height="10"/><text x="1066" y="44" text-anchor="end">8.8149</text>
+<rect x="1078" y="33" width="60.000" height="10"/><text x="1208" y="44" text-anchor="end">8.9392</text>
+<rect x="1220" y="33" width="60.000" height="10"/><text x="1350" y="44" text-anchor="end">8.9756</text>
+</g>
+</g>
+<g transform="translate(0 1423)">
+<text x="16" y="33" font-size="15">yolo26s-pose</text><text x="302" y="33" text-anchor="middle">1</text>
+<g fill="#B85400"><text x="365" y="21">1</text><text x="429" y="21" font-weight="600">DIFF</text>
+<rect x="510" y="10" width="60.000" height="10"/><text x="640" y="21" text-anchor="end">263.27</text>
+<rect x="652" y="10" width="28.835" height="10"/><text x="782" y="21" text-anchor="end">99.621</text>
+<rect x="794" y="10" width="9.896" height="10"/><text x="924" y="21" text-anchor="end">103.43</text>
+<rect x="936" y="10" width="45.656" height="10"/><text x="1066" y="21" text-anchor="end">3.7778</text>
+<rect x="1078" y="10" width="44.551" height="10"/><text x="1208" y="21" text-anchor="end">3.7976</text>
+<rect x="1220" y="10" width="48.073" height="10"/><text x="1350" y="21" text-anchor="end">4.1766</text>
+</g>
+<g fill="#A72D69"><text x="365" y="44">1</text><text x="429" y="44" font-weight="600">DIFF</text>
+<rect x="510" y="33" width="45.842" height="10"/><text x="640" y="44" text-anchor="end">201.15</text>
+<rect x="652" y="33" width="60.000" height="10"/><text x="782" y="44" text-anchor="end">207.29</text>
+<rect x="794" y="33" width="60.000" height="10"/><text x="924" y="44" text-anchor="end">627.14</text>
+<rect x="936" y="33" width="60.000" height="10"/><text x="1066" y="44" text-anchor="end">4.9648</text>
+<rect x="1078" y="33" width="60.000" height="10"/><text x="1208" y="44" text-anchor="end">5.1145</text>
+<rect x="1220" y="33" width="60.000" height="10"/><text x="1350" y="44" text-anchor="end">5.2128</text>
+</g>
+</g>
+<g transform="translate(0 1477)">
+<rect width="1360" height="54" fill="#F2F6F9"/>
+<text x="16" y="33" font-size="15">yolo26s-pose</text><text x="302" y="33" text-anchor="middle">4</text>
+<g fill="#B85400"><text x="365" y="21">4</text><text x="429" y="21" font-weight="600">DIFF</text>
+<rect x="510" y="10" width="60.000" height="10"/><text x="640" y="21" text-anchor="end">562.81</text>
+<rect x="652" y="10" width="28.227" height="10"/><text x="782" y="21" text-anchor="end">98.856</text>
+<rect x="794" y="10" width="10.147" height="10"/><text x="924" y="21" text-anchor="end">106.38</text>
+<rect x="936" y="10" width="52.257" height="10"/><text x="1066" y="21" text-anchor="end">7.0668</text>
+<rect x="1078" y="10" width="54.786" height="10"/><text x="1208" y="21" text-anchor="end">7.5041</text>
+<rect x="1220" y="10" width="54.510" height="10"/><text x="1350" y="21" text-anchor="end">7.5056</text>
+</g>
+<g fill="#A72D69"><text x="365" y="44">4</text><text x="429" y="44" font-weight="600">DIFF</text>
+<rect x="510" y="33" width="52.634" height="10"/><text x="640" y="44" text-anchor="end">493.72</text>
+<rect x="652" y="33" width="60.000" height="10"/><text x="782" y="44" text-anchor="end">210.13</text>
+<rect x="794" y="33" width="60.000" height="10"/><text x="924" y="44" text-anchor="end">629.06</text>
+<rect x="936" y="33" width="60.000" height="10"/><text x="1066" y="44" text-anchor="end">8.114</text>
+<rect x="1078" y="33" width="60.000" height="10"/><text x="1208" y="44" text-anchor="end">8.2182</text>
+<rect x="1220" y="33" width="60.000" height="10"/><text x="1350" y="44" text-anchor="end">8.2616</text>
+</g>
+</g>
+<g transform="translate(0 1531)">
+<text x="16" y="33" font-size="15">yolo26s-pose</text><text x="302" y="33" text-anchor="middle">8</text>
+<g fill="#B85400"><text x="365" y="21">8</text><text x="429" y="21" font-weight="600">DIFF</text>
+<rect x="510" y="10" width="60.000" height="10"/><text x="640" y="21" text-anchor="end">615.75</text>
+<rect x="652" y="10" width="28.373" height="10"/><text x="782" y="21" text-anchor="end">98.586</text>
+<rect x="794" y="10" width="10.778" height="10"/><text x="924" y="21" text-anchor="end">111.99</text>
+<rect x="936" y="10" width="53.520" height="10"/><text x="1066" y="21" text-anchor="end">12.918</text>
+<rect x="1078" y="10" width="55.225" height="10"/><text x="1208" y="21" text-anchor="end">13.41</text>
+<rect x="1220" y="10" width="55.400" height="10"/><text x="1350" y="21" text-anchor="end">13.48</text>
+</g>
+<g fill="#A72D69"><text x="365" y="44">8</text><text x="429" y="44" font-weight="600">DIFF</text>
+<rect x="510" y="33" width="53.806" height="10"/><text x="640" y="44" text-anchor="end">552.19</text>
+<rect x="652" y="33" width="60.000" height="10"/><text x="782" y="44" text-anchor="end">208.47</text>
+<rect x="794" y="33" width="60.000" height="10"/><text x="924" y="44" text-anchor="end">623.45</text>
+<rect x="936" y="33" width="60.000" height="10"/><text x="1066" y="44" text-anchor="end">14.482</text>
+<rect x="1078" y="33" width="60.000" height="10"/><text x="1208" y="44" text-anchor="end">14.569</text>
+<rect x="1220" y="33" width="60.000" height="10"/><text x="1350" y="44" text-anchor="end">14.599</text>
+</g>
+</g>
+<g transform="translate(0 1585)">
+<rect width="1360" height="54" fill="#F2F6F9"/>
+<text x="16" y="33" font-size="15">yolo26x-pose</text><text x="302" y="33" text-anchor="middle">1</text>
+<g fill="#B85400"><text x="365" y="21">1</text><text x="429" y="21" font-weight="600">DIFF</text>
+<rect x="510" y="10" width="60.000" height="10"/><text x="640" y="21" text-anchor="end">108.22</text>
+<rect x="652" y="10" width="24.700" height="10"/><text x="782" y="21" text-anchor="end">127.47</text>
+<rect x="794" y="10" width="11.220" height="10"/><text x="924" y="21" text-anchor="end">136.86</text>
+<rect x="936" y="10" width="48.180" height="10"/><text x="1066" y="21" text-anchor="end">9.1838</text>
+<rect x="1078" y="10" width="49.342" height="10"/><text x="1208" y="21" text-anchor="end">9.529</text>
+<rect x="1220" y="10" width="49.884" height="10"/><text x="1350" y="21" text-anchor="end">9.6444</text>
+</g>
+<g fill="#A72D69"><text x="365" y="44">1</text><text x="429" y="44" font-weight="600">DIFF</text>
+<rect x="510" y="33" width="48.393" height="10"/><text x="640" y="44" text-anchor="end">87.283</text>
+<rect x="652" y="33" width="60.000" height="10"/><text x="782" y="44" text-anchor="end">309.66</text>
+<rect x="794" y="33" width="60.000" height="10"/><text x="924" y="44" text-anchor="end">731.89</text>
+<rect x="936" y="33" width="60.000" height="10"/><text x="1066" y="44" text-anchor="end">11.437</text>
+<rect x="1078" y="33" width="60.000" height="10"/><text x="1208" y="44" text-anchor="end">11.587</text>
+<rect x="1220" y="33" width="60.000" height="10"/><text x="1350" y="44" text-anchor="end">11.6</text>
+</g>
+</g>
+<g transform="translate(0 1639)">
+<text x="16" y="33" font-size="15">yolo26x-pose</text><text x="302" y="33" text-anchor="middle">4</text>
+<g fill="#B85400"><text x="365" y="21">4</text><text x="429" y="21" font-weight="600">DIFF</text>
+<rect x="510" y="10" width="60.000" height="10"/><text x="640" y="21" text-anchor="end">137.48</text>
+<rect x="652" y="10" width="24.753" height="10"/><text x="782" y="21" text-anchor="end">131.53</text>
+<rect x="794" y="10" width="12.734" height="10"/><text x="924" y="21" text-anchor="end">160.04</text>
+<rect x="936" y="10" width="54.263" height="10"/><text x="1066" y="21" text-anchor="end">29.121</text>
+<rect x="1078" y="10" width="55.317" height="10"/><text x="1208" y="21" text-anchor="end">29.765</text>
+<rect x="1220" y="10" width="55.298" height="10"/><text x="1350" y="21" text-anchor="end">29.801</text>
+</g>
+<g fill="#A72D69"><text x="365" y="44">4</text><text x="429" y="44" font-weight="600">DIFF</text>
+<rect x="510" y="33" width="54.210" height="10"/><text x="640" y="44" text-anchor="end">124.21</text>
+<rect x="652" y="33" width="60.000" height="10"/><text x="782" y="44" text-anchor="end">318.83</text>
+<rect x="794" y="33" width="60.000" height="10"/><text x="924" y="44" text-anchor="end">754.05</text>
+<rect x="936" y="33" width="60.000" height="10"/><text x="1066" y="44" text-anchor="end">32.2</text>
+<rect x="1078" y="33" width="60.000" height="10"/><text x="1208" y="44" text-anchor="end">32.284</text>
+<rect x="1220" y="33" width="60.000" height="10"/><text x="1350" y="44" text-anchor="end">32.334</text>
+</g>
+</g>
+<g transform="translate(0 1693)">
+<rect width="1360" height="54" fill="#F2F6F9"/>
+<text x="16" y="33" font-size="15">yolo26x-pose</text><text x="302" y="33" text-anchor="middle">8</text>
+<g fill="#B85400"><text x="365" y="21">8</text><text x="429" y="21" font-weight="600">DIFF</text>
+<rect x="510" y="10" width="60.000" height="10"/><text x="640" y="21" text-anchor="end">138.6</text>
+<rect x="652" y="10" width="26.855" height="10"/><text x="782" y="21" text-anchor="end">137.02</text>
+<rect x="794" y="10" width="15.619" height="10"/><text x="924" y="21" text-anchor="end">193.01</text>
+<rect x="936" y="10" width="52.092" height="10"/><text x="1066" y="21" text-anchor="end">57.748</text>
+<rect x="1078" y="10" width="52.486" height="10"/><text x="1208" y="21" text-anchor="end">58.26</text>
+<rect x="1220" y="10" width="52.584" height="10"/><text x="1350" y="21" text-anchor="end">58.461</text>
+</g>
+<g fill="#A72D69"><text x="365" y="44">8</text><text x="429" y="44" font-weight="600">DIFF</text>
+<rect x="510" y="33" width="52.058" height="10"/><text x="640" y="44" text-anchor="end">120.25</text>
+<rect x="652" y="33" width="60.000" height="10"/><text x="782" y="44" text-anchor="end">306.13</text>
+<rect x="794" y="33" width="60.000" height="10"/><text x="924" y="44" text-anchor="end">741.47</text>
+<rect x="936" y="33" width="60.000" height="10"/><text x="1066" y="44" text-anchor="end">66.515</text>
+<rect x="1078" y="33" width="60.000" height="10"/><text x="1208" y="44" text-anchor="end">66.6</text>
+<rect x="1220" y="33" width="60.000" height="10"/><text x="1350" y="44" text-anchor="end">66.706</text>
+</g>
+</g>
+<g transform="translate(0 1747)">
+<text x="16" y="33" font-size="15">yolov8l-pose</text><text x="302" y="33" text-anchor="middle">1</text>
+<g fill="#B85400"><text x="365" y="21">1</text><text x="429" y="21" font-weight="600">PASS</text>
+<rect x="510" y="10" width="60.000" height="10"/><text x="640" y="21" text-anchor="end">135.01</text>
+<rect x="652" y="10" width="27.501" height="10"/><text x="782" y="21" text-anchor="end">118.06</text>
+<rect x="794" y="10" width="13.815" height="10"/><text x="924" y="21" text-anchor="end">125.7</text>
+<rect x="936" y="10" width="48.324" height="10"/><text x="1066" y="21" text-anchor="end">7.3656</text>
+<rect x="1078" y="10" width="49.572" height="10"/><text x="1208" y="21" text-anchor="end">7.6205</text>
+<rect x="1220" y="10" width="50.324" height="10"/><text x="1350" y="21" text-anchor="end">7.7825</text>
+</g>
+<g fill="#A72D69"><text x="365" y="44">1</text><text x="429" y="44" font-weight="600">DIFF</text>
+<rect x="510" y="33" width="48.590" height="10"/><text x="640" y="44" text-anchor="end">109.34</text>
+<rect x="652" y="33" width="60.000" height="10"/><text x="782" y="44" text-anchor="end">257.58</text>
+<rect x="794" y="33" width="60.000" height="10"/><text x="924" y="44" text-anchor="end">545.93</text>
+<rect x="936" y="33" width="60.000" height="10"/><text x="1066" y="44" text-anchor="end">9.1454</text>
+<rect x="1078" y="33" width="60.000" height="10"/><text x="1208" y="44" text-anchor="end">9.2236</text>
+<rect x="1220" y="33" width="60.000" height="10"/><text x="1350" y="44" text-anchor="end">9.2788</text>
+</g>
+</g>
+<g transform="translate(0 1801)">
+<rect width="1360" height="54" fill="#F2F6F9"/>
+<text x="16" y="33" font-size="15">yolov8l-pose</text><text x="302" y="33" text-anchor="middle">4</text>
+<g fill="#B85400"><text x="365" y="21">4</text><text x="429" y="21" font-weight="600">DIFF</text>
+<rect x="510" y="10" width="60.000" height="10"/><text x="640" y="21" text-anchor="end">189.7</text>
+<rect x="652" y="10" width="27.177" height="10"/><text x="782" y="21" text-anchor="end">118.02</text>
+<rect x="794" y="10" width="15.016" height="10"/><text x="924" y="21" text-anchor="end">139.12</text>
+<rect x="936" y="10" width="52.839" height="10"/><text x="1066" y="21" text-anchor="end">21.077</text>
+<rect x="1078" y="10" width="53.769" height="10"/><text x="1208" y="21" text-anchor="end">21.559</text>
+<rect x="1220" y="10" width="53.864" height="10"/><text x="1350" y="21" text-anchor="end">21.66</text>
+</g>
+<g fill="#A72D69"><text x="365" y="44">4</text><text x="429" y="44" font-weight="600">DIFF</text>
+<rect x="510" y="33" width="52.805" height="10"/><text x="640" y="44" text-anchor="end">166.95</text>
+<rect x="652" y="33" width="60.000" height="10"/><text x="782" y="44" text-anchor="end">260.57</text>
+<rect x="794" y="33" width="60.000" height="10"/><text x="924" y="44" text-anchor="end">555.87</text>
+<rect x="936" y="33" width="60.000" height="10"/><text x="1066" y="44" text-anchor="end">23.933</text>
+<rect x="1078" y="33" width="60.000" height="10"/><text x="1208" y="44" text-anchor="end">24.057</text>
+<rect x="1220" y="33" width="60.000" height="10"/><text x="1350" y="44" text-anchor="end">24.127</text>
+</g>
+</g>
+<g transform="translate(0 1855)">
+<text x="16" y="33" font-size="15">yolov8l-pose</text><text x="302" y="33" text-anchor="middle">8</text>
+<g fill="#B85400"><text x="365" y="21">8</text><text x="429" y="21" font-weight="600">DIFF</text>
+<rect x="510" y="10" width="60.000" height="10"/><text x="640" y="21" text-anchor="end">198.11</text>
+<rect x="652" y="10" width="28.455" height="10"/><text x="782" y="21" text-anchor="end">123.46</text>
+<rect x="794" y="10" width="17.301" height="10"/><text x="924" y="21" text-anchor="end">162.61</text>
+<rect x="936" y="10" width="50.583" height="10"/><text x="1066" y="21" text-anchor="end">40.418</text>
+<rect x="1078" y="10" width="51.074" height="10"/><text x="1208" y="21" text-anchor="end">40.881</text>
+<rect x="1220" y="10" width="51.112" height="10"/><text x="1350" y="21" text-anchor="end">40.947</text>
+</g>
+<g fill="#A72D69"><text x="365" y="44">8</text><text x="429" y="44" font-weight="600">DIFF</text>
+<rect x="510" y="33" width="50.546" height="10"/><text x="640" y="44" text-anchor="end">166.89</text>
+<rect x="652" y="33" width="60.000" height="10"/><text x="782" y="44" text-anchor="end">260.34</text>
+<rect x="794" y="33" width="60.000" height="10"/><text x="924" y="44" text-anchor="end">563.93</text>
+<rect x="936" y="33" width="60.000" height="10"/><text x="1066" y="44" text-anchor="end">47.943</text>
+<rect x="1078" y="33" width="60.000" height="10"/><text x="1208" y="44" text-anchor="end">48.026</text>
+<rect x="1220" y="33" width="60.000" height="10"/><text x="1350" y="44" text-anchor="end">48.068</text>
+</g>
+</g>
+<g transform="translate(0 1909)">
+<rect width="1360" height="54" fill="#F2F6F9"/>
+<text x="16" y="33" font-size="15">yolov8m-pose</text><text x="302" y="33" text-anchor="middle">1</text>
+<g fill="#B85400"><text x="365" y="21">1</text><text x="429" y="21" font-weight="600">DIFF</text>
+<rect x="510" y="10" width="59.913" height="10"/><text x="640" y="21" text-anchor="end">177.81</text>
+<rect x="652" y="10" width="30.122" height="10"/><text x="782" y="21" text-anchor="end">112.22</text>
+<rect x="794" y="10" width="13.415" height="10"/><text x="924" y="21" text-anchor="end">118.07</text>
+<rect x="936" y="10" width="59.557" height="10"/><text x="1066" y="21" text-anchor="end">5.5735</text>
+<rect x="1078" y="10" width="60.000" height="10"/><text x="1208" y="21" text-anchor="end">5.9313</text>
+<rect x="1220" y="10" width="60.000" height="10"/><text x="1350" y="21" text-anchor="end">6.0355</text>
+</g>
+<g fill="#A72D69"><text x="365" y="44">1</text><text x="429" y="44" font-weight="600">DIFF</text>
+<rect x="510" y="33" width="60.000" height="10"/><text x="640" y="44" text-anchor="end">178.07</text>
+<rect x="652" y="33" width="60.000" height="10"/><text x="782" y="44" text-anchor="end">223.53</text>
+<rect x="794" y="33" width="60.000" height="10"/><text x="924" y="44" text-anchor="end">528.09</text>
+<rect x="936" y="33" width="60.000" height="10"/><text x="1066" y="44" text-anchor="end">5.6149</text>
+<rect x="1078" y="33" width="58.090" height="10"/><text x="1208" y="44" text-anchor="end">5.7425</text>
+<rect x="1220" y="33" width="57.234" height="10"/><text x="1350" y="44" text-anchor="end">5.7573</text>
+</g>
+</g>
+<g transform="translate(0 1963)">
+<text x="16" y="33" font-size="15">yolov8m-pose</text><text x="302" y="33" text-anchor="middle">4</text>
+<g fill="#B85400"><text x="365" y="21">4</text><text x="429" y="21" font-weight="600">DIFF</text>
+<rect x="510" y="10" width="60.000" height="10"/><text x="640" y="21" text-anchor="end">303.82</text>
+<rect x="652" y="10" width="30.031" height="10"/><text x="782" y="21" text-anchor="end">111.37</text>
+<rect x="794" y="10" width="14.016" height="10"/><text x="924" y="21" text-anchor="end">125.15</text>
+<rect x="936" y="10" width="54.484" height="10"/><text x="1066" y="21" text-anchor="end">13.236</text>
+<rect x="1078" y="10" width="56.000" height="10"/><text x="1208" y="21" text-anchor="end">13.698</text>
+<rect x="1220" y="10" width="56.016" height="10"/><text x="1350" y="21" text-anchor="end">13.748</text>
+</g>
+<g fill="#A72D69"><text x="365" y="44">4</text><text x="429" y="44" font-weight="600">DIFF</text>
+<rect x="510" y="33" width="54.208" height="10"/><text x="640" y="44" text-anchor="end">274.49</text>
+<rect x="652" y="33" width="60.000" height="10"/><text x="782" y="44" text-anchor="end">222.5</text>
+<rect x="794" y="33" width="60.000" height="10"/><text x="924" y="44" text-anchor="end">535.75</text>
+<rect x="936" y="33" width="60.000" height="10"/><text x="1066" y="44" text-anchor="end">14.576</text>
+<rect x="1078" y="33" width="60.000" height="10"/><text x="1208" y="44" text-anchor="end">14.677</text>
+<rect x="1220" y="33" width="60.000" height="10"/><text x="1350" y="44" text-anchor="end">14.726</text>
+</g>
+</g>
+<g transform="translate(0 2017)">
+<rect width="1360" height="54" fill="#F2F6F9"/>
+<text x="16" y="33" font-size="15">yolov8m-pose</text><text x="302" y="33" text-anchor="middle">8</text>
+<g fill="#B85400"><text x="365" y="21">8</text><text x="429" y="21" font-weight="600">DIFF</text>
+<rect x="510" y="10" width="60.000" height="10"/><text x="640" y="21" text-anchor="end">325.73</text>
+<rect x="652" y="10" width="29.358" height="10"/><text x="782" y="21" text-anchor="end">110.11</text>
+<rect x="794" y="10" width="14.697" height="10"/><text x="924" y="21" text-anchor="end">134.73</text>
+<rect x="936" y="10" width="48.149" height="10"/><text x="1066" y="21" text-anchor="end">24.515</text>
+<rect x="1078" y="10" width="48.955" height="10"/><text x="1208" y="21" text-anchor="end">24.985</text>
+<rect x="1220" y="10" width="49.121" height="10"/><text x="1350" y="21" text-anchor="end">25.093</text>
+</g>
+<g fill="#A72D69"><text x="365" y="44">8</text><text x="429" y="44" font-weight="600">DIFF</text>
+<rect x="510" y="33" width="48.237" height="10"/><text x="640" y="44" text-anchor="end">261.86</text>
+<rect x="652" y="33" width="60.000" height="10"/><text x="782" y="44" text-anchor="end">225.03</text>
+<rect x="794" y="33" width="60.000" height="10"/><text x="924" y="44" text-anchor="end">550.04</text>
+<rect x="936" y="33" width="60.000" height="10"/><text x="1066" y="44" text-anchor="end">30.549</text>
+<rect x="1078" y="33" width="60.000" height="10"/><text x="1208" y="44" text-anchor="end">30.622</text>
+<rect x="1220" y="33" width="60.000" height="10"/><text x="1350" y="44" text-anchor="end">30.651</text>
+</g>
+</g>
+<g transform="translate(0 2071)">
+<text x="16" y="33" font-size="15">yolov8n-pose</text><text x="302" y="33" text-anchor="middle">1</text>
+<g fill="#B85400"><text x="365" y="21">1</text><text x="429" y="21" font-weight="600">PASS</text>
+<rect x="510" y="10" width="60.000" height="10"/><text x="640" y="21" text-anchor="end">615.37</text>
+<rect x="652" y="10" width="30.928" height="10"/><text x="782" y="21" text-anchor="end">92.862</text>
+<rect x="794" y="10" width="12.029" height="10"/><text x="924" y="21" text-anchor="end">94.58</text>
+<rect x="936" y="10" width="27.814" height="10"/><text x="1066" y="21" text-anchor="end">1.6159</text>
+<rect x="1078" y="10" width="27.667" height="10"/><text x="1208" y="21" text-anchor="end">1.6854</text>
+<rect x="1220" y="10" width="28.276" height="10"/><text x="1350" y="21" text-anchor="end">1.7241</text>
+</g>
+<g fill="#A72D69"><text x="365" y="44">1</text><text x="429" y="44" font-weight="600">DIFF</text>
+<rect x="510" y="33" width="28.036" height="10"/><text x="640" y="44" text-anchor="end">287.54</text>
+<rect x="652" y="33" width="60.000" height="10"/><text x="782" y="44" text-anchor="end">180.15</text>
+<rect x="794" y="33" width="60.000" height="10"/><text x="924" y="44" text-anchor="end">471.75</text>
+<rect x="936" y="33" width="60.000" height="10"/><text x="1066" y="44" text-anchor="end">3.4857</text>
+<rect x="1078" y="33" width="60.000" height="10"/><text x="1208" y="44" text-anchor="end">3.6551</text>
+<rect x="1220" y="33" width="60.000" height="10"/><text x="1350" y="44" text-anchor="end">3.6584</text>
+</g>
+</g>
+<g transform="translate(0 2125)">
+<rect width="1360" height="54" fill="#F2F6F9"/>
+<text x="16" y="33" font-size="15">yolov8n-pose</text><text x="302" y="33" text-anchor="middle">4</text>
+<g fill="#B85400"><text x="365" y="21">4</text><text x="429" y="21" font-weight="600">DIFF</text>
+<rect x="510" y="10" width="60.000" height="10"/><text x="640" y="21" text-anchor="end">1211.2</text>
+<rect x="652" y="10" width="34.599" height="10"/><text x="782" y="21" text-anchor="end">98.696</text>
+<rect x="794" y="10" width="12.900" height="10"/><text x="924" y="21" text-anchor="end">102.67</text>
+<rect x="936" y="10" width="38.237" height="10"/><text x="1066" y="21" text-anchor="end">3.2814</text>
+<rect x="1078" y="10" width="38.364" height="10"/><text x="1208" y="21" text-anchor="end">3.3632</text>
+<rect x="1220" y="10" width="38.969" height="10"/><text x="1350" y="21" text-anchor="end">3.4729</text>
+</g>
+<g fill="#A72D69"><text x="365" y="44">4</text><text x="429" y="44" font-weight="600">DIFF</text>
+<rect x="510" y="33" width="38.414" height="10"/><text x="640" y="44" text-anchor="end">775.44</text>
+<rect x="652" y="33" width="60.000" height="10"/><text x="782" y="44" text-anchor="end">171.15</text>
+<rect x="794" y="33" width="60.000" height="10"/><text x="924" y="44" text-anchor="end">477.53</text>
+<rect x="936" y="33" width="60.000" height="10"/><text x="1066" y="44" text-anchor="end">5.1489</text>
+<rect x="1078" y="33" width="60.000" height="10"/><text x="1208" y="44" text-anchor="end">5.2599</text>
+<rect x="1220" y="33" width="60.000" height="10"/><text x="1350" y="44" text-anchor="end">5.3472</text>
+</g>
+</g>
+<g transform="translate(0 2179)">
+<text x="16" y="33" font-size="15">yolov8n-pose</text><text x="302" y="33" text-anchor="middle">8</text>
+<g fill="#B85400"><text x="365" y="21">8</text><text x="429" y="21" font-weight="600">DIFF</text>
+<rect x="510" y="10" width="60.000" height="10"/><text x="640" y="21" text-anchor="end">1282.6</text>
+<rect x="652" y="10" width="32.413" height="10"/><text x="782" y="21" text-anchor="end">95.981</text>
+<rect x="794" y="10" width="12.706" height="10"/><text x="924" y="21" text-anchor="end">102.94</text>
+<rect x="936" y="10" width="43.811" height="10"/><text x="1066" y="21" text-anchor="end">6.1969</text>
+<rect x="1078" y="10" width="45.286" height="10"/><text x="1208" y="21" text-anchor="end">6.515</text>
+<rect x="1220" y="10" width="46.274" height="10"/><text x="1350" y="21" text-anchor="end">6.6674</text>
+</g>
+<g fill="#A72D69"><text x="365" y="44">8</text><text x="429" y="44" font-weight="600">DIFF</text>
+<rect x="510" y="33" width="44.000" height="10"/><text x="640" y="44" text-anchor="end">940.59</text>
+<rect x="652" y="33" width="60.000" height="10"/><text x="782" y="44" text-anchor="end">177.67</text>
+<rect x="794" y="33" width="60.000" height="10"/><text x="924" y="44" text-anchor="end">486.1</text>
+<rect x="936" y="33" width="60.000" height="10"/><text x="1066" y="44" text-anchor="end">8.4868</text>
+<rect x="1078" y="33" width="60.000" height="10"/><text x="1208" y="44" text-anchor="end">8.6319</text>
+<rect x="1220" y="33" width="60.000" height="10"/><text x="1350" y="44" text-anchor="end">8.6451</text>
+</g>
+</g>
+<g transform="translate(0 2233)">
+<rect width="1360" height="54" fill="#F2F6F9"/>
+<text x="16" y="33" font-size="15">yolov8s-pose</text><text x="302" y="33" text-anchor="middle">1</text>
+<g fill="#B85400"><text x="365" y="21">1</text><text x="429" y="21" font-weight="600">PASS</text>
+<rect x="510" y="10" width="60.000" height="10"/><text x="640" y="21" text-anchor="end">325.07</text>
+<rect x="652" y="10" width="30.985" height="10"/><text x="782" y="21" text-anchor="end">99.022</text>
+<rect x="794" y="10" width="12.592" height="10"/><text x="924" y="21" text-anchor="end">102.28</text>
+<rect x="936" y="10" width="47.993" height="10"/><text x="1066" y="21" text-anchor="end">3.061</text>
+<rect x="1078" y="10" width="49.245" height="10"/><text x="1208" y="21" text-anchor="end">3.2396</text>
+<rect x="1220" y="10" width="50.249" height="10"/><text x="1350" y="21" text-anchor="end">3.3438</text>
+</g>
+<g fill="#A72D69"><text x="365" y="44">1</text><text x="429" y="44" font-weight="600">DIFF</text>
+<rect x="510" y="33" width="48.135" height="10"/><text x="640" y="44" text-anchor="end">260.79</text>
+<rect x="652" y="33" width="60.000" height="10"/><text x="782" y="44" text-anchor="end">191.75</text>
+<rect x="794" y="33" width="60.000" height="10"/><text x="924" y="44" text-anchor="end">487.35</text>
+<rect x="936" y="33" width="60.000" height="10"/><text x="1066" y="44" text-anchor="end">3.8268</text>
+<rect x="1078" y="33" width="60.000" height="10"/><text x="1208" y="44" text-anchor="end">3.9471</text>
+<rect x="1220" y="33" width="60.000" height="10"/><text x="1350" y="44" text-anchor="end">3.9927</text>
+</g>
+</g>
+<g transform="translate(0 2287)">
+<text x="16" y="33" font-size="15">yolov8s-pose</text><text x="302" y="33" text-anchor="middle">4</text>
+<g fill="#B85400"><text x="365" y="21">4</text><text x="429" y="21" font-weight="600">DIFF</text>
+<rect x="510" y="10" width="60.000" height="10"/><text x="640" y="21" text-anchor="end">571.92</text>
+<rect x="652" y="10" width="31.261" height="10"/><text x="782" y="21" text-anchor="end">100.82</text>
+<rect x="794" y="10" width="13.058" height="10"/><text x="924" y="21" text-anchor="end">108.7</text>
+<rect x="936" y="10" width="53.564" height="10"/><text x="1066" y="21" text-anchor="end">6.97</text>
+<rect x="1078" y="10" width="54.675" height="10"/><text x="1208" y="21" text-anchor="end">7.2157</text>
+<rect x="1220" y="10" width="55.929" height="10"/><text x="1350" y="21" text-anchor="end">7.4188</text>
+</g>
+<g fill="#A72D69"><text x="365" y="44">4</text><text x="429" y="44" font-weight="600">DIFF</text>
+<rect x="510" y="33" width="53.698" height="10"/><text x="640" y="44" text-anchor="end">511.86</text>
+<rect x="652" y="33" width="60.000" height="10"/><text x="782" y="44" text-anchor="end">193.51</text>
+<rect x="794" y="33" width="60.000" height="10"/><text x="924" y="44" text-anchor="end">499.47</text>
+<rect x="936" y="33" width="60.000" height="10"/><text x="1066" y="44" text-anchor="end">7.8076</text>
+<rect x="1078" y="33" width="60.000" height="10"/><text x="1208" y="44" text-anchor="end">7.9185</text>
+<rect x="1220" y="33" width="60.000" height="10"/><text x="1350" y="44" text-anchor="end">7.9588</text>
+</g>
+</g>
+<g transform="translate(0 2341)">
+<rect width="1360" height="54" fill="#F2F6F9"/>
+<text x="16" y="33" font-size="15">yolov8s-pose</text><text x="302" y="33" text-anchor="middle">8</text>
+<g fill="#B85400"><text x="365" y="21">8</text><text x="429" y="21" font-weight="600">DIFF</text>
+<rect x="510" y="10" width="60.000" height="10"/><text x="640" y="21" text-anchor="end">682.87</text>
+<rect x="652" y="10" width="33.641" height="10"/><text x="782" y="21" text-anchor="end">108.6</text>
+<rect x="794" y="10" width="14.389" height="10"/><text x="924" y="21" text-anchor="end">120.99</text>
+<rect x="936" y="10" width="44.333" height="10"/><text x="1066" y="21" text-anchor="end">11.671</text>
+<rect x="1078" y="10" width="45.326" height="10"/><text x="1208" y="21" text-anchor="end">12.08</text>
+<rect x="1220" y="10" width="45.426" height="10"/><text x="1350" y="21" text-anchor="end">12.111</text>
+</g>
+<g fill="#A72D69"><text x="365" y="44">8</text><text x="429" y="44" font-weight="600">DIFF</text>
+<rect x="510" y="33" width="44.392" height="10"/><text x="640" y="44" text-anchor="end">505.24</text>
+<rect x="652" y="33" width="60.000" height="10"/><text x="782" y="44" text-anchor="end">193.68</text>
+<rect x="794" y="33" width="60.000" height="10"/><text x="924" y="44" text-anchor="end">504.49</text>
+<rect x="936" y="33" width="60.000" height="10"/><text x="1066" y="44" text-anchor="end">15.796</text>
+<rect x="1078" y="33" width="60.000" height="10"/><text x="1208" y="44" text-anchor="end">15.992</text>
+<rect x="1220" y="33" width="60.000" height="10"/><text x="1350" y="44" text-anchor="end">15.996</text>
+</g>
+</g>
+<g transform="translate(0 2395)">
+<text x="16" y="33" font-size="15">yolov8x-pose</text><text x="302" y="33" text-anchor="middle">1</text>
+<g fill="#B85400"><text x="365" y="21">1</text><text x="429" y="21" font-weight="600">DIFF</text>
+<rect x="510" y="10" width="60.000" height="10"/><text x="640" y="21" text-anchor="end">101.39</text>
+<rect x="652" y="10" width="29.446" height="10"/><text x="782" y="21" text-anchor="end">148</text>
+<rect x="794" y="10" width="16.041" height="10"/><text x="924" y="21" text-anchor="end">158.01</text>
+<rect x="936" y="10" width="51.821" height="10"/><text x="1066" y="21" text-anchor="end">9.8079</text>
+<rect x="1078" y="10" width="53.516" height="10"/><text x="1208" y="21" text-anchor="end">10.191</text>
+<rect x="1220" y="10" width="53.626" height="10"/><text x="1350" y="21" text-anchor="end">10.237</text>
+</g>
+<g fill="#A72D69"><text x="365" y="44">1</text><text x="429" y="44" font-weight="600">DIFF</text>
+<rect x="510" y="33" width="52.062" height="10"/><text x="640" y="44" text-anchor="end">87.976</text>
+<rect x="652" y="33" width="60.000" height="10"/><text x="782" y="44" text-anchor="end">301.56</text>
+<rect x="794" y="33" width="60.000" height="10"/><text x="924" y="44" text-anchor="end">591.03</text>
+<rect x="936" y="33" width="60.000" height="10"/><text x="1066" y="44" text-anchor="end">11.356</text>
+<rect x="1078" y="33" width="60.000" height="10"/><text x="1208" y="44" text-anchor="end">11.426</text>
+<rect x="1220" y="33" width="60.000" height="10"/><text x="1350" y="44" text-anchor="end">11.454</text>
+</g>
+</g>
+<g transform="translate(0 2449)">
+<rect width="1360" height="54" fill="#F2F6F9"/>
+<text x="16" y="33" font-size="15">yolov8x-pose</text><text x="302" y="33" text-anchor="middle">4</text>
+<g fill="#B85400"><text x="365" y="21">4</text><text x="429" y="21" font-weight="600">DIFF</text>
+<rect x="510" y="10" width="60.000" height="10"/><text x="640" y="21" text-anchor="end">124.65</text>
+<rect x="652" y="10" width="30.915" height="10"/><text x="782" y="21" text-anchor="end">149.45</text>
+<rect x="794" y="10" width="18.630" height="10"/><text x="924" y="21" text-anchor="end">180.48</text>
+<rect x="936" y="10" width="56.144" height="10"/><text x="1066" y="21" text-anchor="end">32.1</text>
+<rect x="1078" y="10" width="56.792" height="10"/><text x="1208" y="21" text-anchor="end">32.534</text>
+<rect x="1220" y="10" width="57.057" height="10"/><text x="1350" y="21" text-anchor="end">32.714</text>
+</g>
+<g fill="#A72D69"><text x="365" y="44">4</text><text x="429" y="44" font-weight="600">DIFF</text>
+<rect x="510" y="33" width="56.124" height="10"/><text x="640" y="44" text-anchor="end">116.59</text>
+<rect x="652" y="33" width="60.000" height="10"/><text x="782" y="44" text-anchor="end">290.06</text>
+<rect x="794" y="33" width="60.000" height="10"/><text x="924" y="44" text-anchor="end">581.26</text>
+<rect x="936" y="33" width="60.000" height="10"/><text x="1066" y="44" text-anchor="end">34.304</text>
+<rect x="1078" y="33" width="60.000" height="10"/><text x="1208" y="44" text-anchor="end">34.372</text>
+<rect x="1220" y="33" width="60.000" height="10"/><text x="1350" y="44" text-anchor="end">34.401</text>
+</g>
+</g>
+<g transform="translate(0 2503)">
+<text x="16" y="33" font-size="15">yolov8x-pose</text><text x="302" y="33" text-anchor="middle">8</text>
+<g fill="#B85400"><text x="365" y="21">8</text><text x="429" y="21" font-weight="600">DIFF</text>
+<rect x="510" y="10" width="60.000" height="10"/><text x="640" y="21" text-anchor="end">127.22</text>
+<rect x="652" y="10" width="30.507" height="10"/><text x="782" y="21" text-anchor="end">152.43</text>
+<rect x="794" y="10" width="20.722" height="10"/><text x="924" y="21" text-anchor="end">213.2</text>
+<rect x="936" y="10" width="50.728" height="10"/><text x="1066" y="21" text-anchor="end">62.904</text>
+<rect x="1078" y="10" width="50.905" height="10"/><text x="1208" y="21" text-anchor="end">63.206</text>
+<rect x="1220" y="10" width="50.954" height="10"/><text x="1350" y="21" text-anchor="end">63.278</text>
+</g>
+<g fill="#A72D69"><text x="365" y="44">8</text><text x="429" y="44" font-weight="600">DIFF</text>
+<rect x="510" y="33" width="50.701" height="10"/><text x="640" y="44" text-anchor="end">107.5</text>
+<rect x="652" y="33" width="60.000" height="10"/><text x="782" y="44" text-anchor="end">299.8</text>
+<rect x="794" y="33" width="60.000" height="10"/><text x="924" y="44" text-anchor="end">617.29</text>
+<rect x="936" y="33" width="60.000" height="10"/><text x="1066" y="44" text-anchor="end">74.401</text>
+<rect x="1078" y="33" width="60.000" height="10"/><text x="1208" y="44" text-anchor="end">74.498</text>
+<rect x="1220" y="33" width="60.000" height="10"/><text x="1350" y="44" text-anchor="end">74.511</text>
+</g>
+</g>
+</svg>

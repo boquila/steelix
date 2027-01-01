@@ -9,6 +9,7 @@ from types import SimpleNamespace
 
 import benchmark_ort_cuda as cuda
 import benchmark_performance as suite
+import cuda_study_native as native
 from cuda_report import recorded_precision
 import iteration_cache as cache
 import iteration_cases as cases
@@ -158,7 +159,17 @@ def verify(key, case, data, control, host):
             or c["reference"] != control["check"]["reference_sha256"]
             or control.get("allocations", {}).get("asan_runtime_sha256", builds["msvc-asan"]) != builds["msvc-asan"]):
         raise ValueError(f"Different ONNX Runtime control at {key}")
+    verify_measurements(key, data, control)
+
+
+def verify_measurements(key, data, control):
+    """Check trial, output and collector records from either archive format."""
+    src, name, _ = key
+    c, builds = data["config"], data["binaries"]
     check_origin(data)
+    if isinstance(data, native.Case):
+        for trial in data["trials"]:
+            check_origin(trial["source"])
     if "reused_timing_trials" in data:
         reused = data["reused_timing_trials"]
         if type(reused) is not int or not 1 <= reused <= len(data["trials"]):
@@ -349,6 +360,8 @@ def archived():
     data = cache.read(ARCHIVE)
     if data is None:
         return {}
+    if data.get("schema") == native.SCHEMA:
+        return native.index(data, cases.ARCHIVE)
     if data.get("schema") != SCHEMA or not isinstance(data.get("cases"), list) or not data["cases"]:
         raise ValueError("Incompatible Steelix CUDA archive")
     rows = {}
@@ -379,6 +392,10 @@ def resolve(selected, anchor, *, folder, published_controls=False):
         row = published.get(key)
         if folder is not None:
             local = cache.read(folder / src / name / f"{batch}.json.gz")
+            # Only ignore an earlier checkpoint if the native report imported
+            # that exact file, including its original per-pass provenance.
+            if isinstance(row, native.Case) and local and cache.key(local) == row["original_record"]:
+                local = None
             if local is not None:
                 if row is not None and row != local:
                     raise ValueError(f"Conflicting local and archived Steelix results for {key}")
@@ -386,7 +403,12 @@ def resolve(selected, anchor, *, folder, published_controls=False):
         if row is not None:
             if not control:
                 raise ValueError(f"No matching ONNX Runtime CUDA control for {key}")
-            verify(key, dict(inputs=control["inputs"], **control["methodology"]), row, control, anchor["host"])
+            if isinstance(row, native.Case):
+                if row["ort_key"] != control["key"]:
+                    raise ValueError(f"Different ONNX Runtime CUDA control for {key}")
+                verify_measurements(key, row, control)
+            else:
+                verify(key, dict(inputs=control["inputs"], **control["methodology"]), row, control, anchor["host"])
             if builds is not None and builds != row["binaries"]:
                 raise ValueError("Refusing to combine different Steelix CUDA builds")
             builds = row["binaries"]
@@ -414,6 +436,8 @@ def archive(folder=None, *, partial=False):
     if any(done.get(k) != row for k, row in previous.items()):
         raise ValueError("Refusing to change an archived measurement")
     if done != previous:
+        if any(isinstance(row, native.Case) for row in previous.values()):
+            raise ValueError("Keep the original standalone CUDA report intact")
         cache.write(ARCHIVE, dict(schema=SCHEMA, cases=list(done.values())))
     return len(done)
 

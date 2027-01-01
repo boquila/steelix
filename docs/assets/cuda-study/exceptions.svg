@@ -1,0 +1,76 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1360" height="295" viewBox="0 0 1360 295" font-family="Segoe UI, Arial, sans-serif" font-size="16" fill="#172633" role="img">
+<title>Where ONNX Runtime CUDA processed more inputs per second · Steelix CUDA vs ONNX Runtime CUDA</title>
+<rect width="100%" height="100%" fill="white"/>
+<text x="16" y="31" font-size="24" font-weight="700">Where ONNX Runtime CUDA processed more inputs per second</text>
+<text x="870" y="30" fill="#B85400" font-weight="700">Steelix CUDA</text>
+<text x="1045" y="30" fill="#A72D69" font-weight="700">ONNX Runtime CUDA (ORT)</text>
+<text x="16" y="58">↑ Higher is better. ↓ Lower is better. Times in ms per batch. First includes loading. Warm is the median after warm-up. Bars share a scale within each pair.</text>
+<text x="16" y="81">DIFF marks a difference from that run’s CPU reference. * ORT ran operations on CPU. Group is the number of inputs processed together.</text>
+<rect y="94" width="1360" height="32" fill="#E9EFF4"/>
+<g font-weight="600"><text x="16" y="116">Model</text><text x="280" y="116">Batch</text><text x="347" y="116">Group</text><text x="429" y="116">Check</text>
+<text x="510" y="116">Inputs/s ↑</text>
+<text x="652" y="116">Load ↓</text>
+<text x="794" y="116">First ↓</text>
+<text x="936" y="116">Warm ↓</text>
+<text x="1078" y="116">p95 ↓</text>
+<text x="1220" y="116">p99 ↓</text>
+</g>
+<g transform="translate(0 127)">
+<text x="16" y="33" font-size="15">dinov3-vitl16</text><text x="302" y="33" text-anchor="middle">4</text>
+<g fill="#B85400"><text x="365" y="21">4</text><text x="429" y="21" font-weight="600">PASS</text>
+<rect x="510" y="10" width="57.407" height="10"/><text x="640" y="21" text-anchor="end">217.73</text>
+<rect x="652" y="10" width="13.937" height="10"/><text x="782" y="21" text-anchor="end">258.84</text>
+<rect x="794" y="10" width="12.496" height="10"/><text x="924" y="21" text-anchor="end">275.56</text>
+<rect x="936" y="10" width="60.000" height="10"/><text x="1066" y="21" text-anchor="end">18.511</text>
+<rect x="1078" y="10" width="60.000" height="10"/><text x="1208" y="21" text-anchor="end">18.968</text>
+<rect x="1220" y="10" width="60.000" height="10"/><text x="1350" y="21" text-anchor="end">18.968</text>
+</g>
+<g fill="#A72D69"><text x="365" y="44">4*</text><text x="429" y="44" font-weight="600">DIFF</text>
+<rect x="510" y="33" width="60.000" height="10"/><text x="640" y="44" text-anchor="end">227.56</text>
+<rect x="652" y="33" width="60.000" height="10"/><text x="782" y="44" text-anchor="end">1114.3</text>
+<rect x="794" y="33" width="60.000" height="10"/><text x="924" y="44" text-anchor="end">1323.1</text>
+<rect x="936" y="33" width="57.022" height="10"/><text x="1066" y="44" text-anchor="end">17.593</text>
+<rect x="1078" y="33" width="55.964" height="10"/><text x="1208" y="44" text-anchor="end">17.693</text>
+<rect x="1220" y="33" width="55.964" height="10"/><text x="1350" y="44" text-anchor="end">17.693</text>
+</g>
+</g>
+<g transform="translate(0 181)">
+<rect width="1360" height="54" fill="#F2F6F9"/>
+<text x="16" y="33" font-size="15">dinov3-vitl16</text><text x="302" y="33" text-anchor="middle">8</text>
+<g fill="#B85400"><text x="365" y="21">8</text><text x="429" y="21" font-weight="600">PASS</text>
+<rect x="510" y="10" width="49.624" height="10"/><text x="640" y="21" text-anchor="end">232.13</text>
+<rect x="652" y="10" width="13.907" height="10"/><text x="782" y="21" text-anchor="end">262.09</text>
+<rect x="794" y="10" width="13.000" height="10"/><text x="924" y="21" text-anchor="end">293.23</text>
+<rect x="936" y="10" width="60.000" height="10"/><text x="1066" y="21" text-anchor="end">34.403</text>
+<rect x="1078" y="10" width="60.000" height="10"/><text x="1208" y="21" text-anchor="end">35.806</text>
+<rect x="1220" y="10" width="60.000" height="10"/><text x="1350" y="21" text-anchor="end">35.806</text>
+</g>
+<g fill="#A72D69"><text x="365" y="44">8*</text><text x="429" y="44" font-weight="600">DIFF</text>
+<rect x="510" y="33" width="60.000" height="10"/><text x="640" y="44" text-anchor="end">280.67</text>
+<rect x="652" y="33" width="60.000" height="10"/><text x="782" y="44" text-anchor="end">1130.7</text>
+<rect x="794" y="33" width="60.000" height="10"/><text x="924" y="44" text-anchor="end">1353.4</text>
+<rect x="936" y="33" width="49.698" height="10"/><text x="1066" y="44" text-anchor="end">28.496</text>
+<rect x="1078" y="33" width="47.867" height="10"/><text x="1208" y="44" text-anchor="end">28.566</text>
+<rect x="1220" y="33" width="47.867" height="10"/><text x="1350" y="44" text-anchor="end">28.566</text>
+</g>
+</g>
+<g transform="translate(0 235)">
+<text x="16" y="33" font-size="15">yolov8m-pose</text><text x="302" y="33" text-anchor="middle">1</text>
+<g fill="#B85400"><text x="365" y="21">1</text><text x="429" y="21" font-weight="600">DIFF</text>
+<rect x="510" y="10" width="59.913" height="10"/><text x="640" y="21" text-anchor="end">177.81</text>
+<rect x="652" y="10" width="30.122" height="10"/><text x="782" y="21" text-anchor="end">112.22</text>
+<rect x="794" y="10" width="13.415" height="10"/><text x="924" y="21" text-anchor="end">118.07</text>
+<rect x="936" y="10" width="59.557" height="10"/><text x="1066" y="21" text-anchor="end">5.5735</text>
+<rect x="1078" y="10" width="60.000" height="10"/><text x="1208" y="21" text-anchor="end">5.9313</text>
+<rect x="1220" y="10" width="60.000" height="10"/><text x="1350" y="21" text-anchor="end">6.0355</text>
+</g>
+<g fill="#A72D69"><text x="365" y="44">1</text><text x="429" y="44" font-weight="600">DIFF</text>
+<rect x="510" y="33" width="60.000" height="10"/><text x="640" y="44" text-anchor="end">178.07</text>
+<rect x="652" y="33" width="60.000" height="10"/><text x="782" y="44" text-anchor="end">223.53</text>
+<rect x="794" y="33" width="60.000" height="10"/><text x="924" y="44" text-anchor="end">528.09</text>
+<rect x="936" y="33" width="60.000" height="10"/><text x="1066" y="44" text-anchor="end">5.6149</text>
+<rect x="1078" y="33" width="58.090" height="10"/><text x="1208" y="44" text-anchor="end">5.7425</text>
+<rect x="1220" y="33" width="57.234" height="10"/><text x="1350" y="44" text-anchor="end">5.7573</text>
+</g>
+</g>
+</svg>

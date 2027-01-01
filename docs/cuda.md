@@ -23,7 +23,7 @@ A dash marks an unavailable result. The latency and batching charts include the 
 
 [Compare with ONNX Runtime](performance-comparison.md) · [Trial values](performance-comparison.csv) · [Raw measurements](performance-comparison.json) · [CUDA comparison checks](../tools/cuda_gate.py)
 
-[Compare CUDA revisions and check the default build](cuda-development.md) · [All performance checks](gate-findings.json)
+[Compare 520 more CUDA cases](cuda-study.md) · [Compare CUDA revisions and check the default build](cuda-development.md) · [All performance checks](gate-findings.json)
 
 ![Throughput relative to batch 1](assets/cuda-batching.png)
 

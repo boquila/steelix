@@ -1,0 +1,153 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="920" height="1078" viewBox="0 0 920 1078" font-family="Segoe UI, Arial, sans-serif" role="img">
+<rect width="920" height="1078" fill="#FFFFFF"/>
+<title>Steelix CUDA vs ONNX Runtime (ORT) CUDA</title>
+<desc>Steelix was faster in 29 of 29 cases where both outputs passed. All timed cases (520) · Steelix led 517 · ORT led 3 · 0 tied Timed cases with an output difference (491) · Steelix only 0 · ORT only 366 · Both 125 Pairs (520) · 520 timed · 0 unsupported · 0 partial · 0 missing Median inputs/s, separate runs. Overlapping trial ranges where both passed · 0 of 29 recorded pairs</desc>
+<text x="22" y="34" text-anchor="start" font-size="25" font-weight="700" fill="#172633">Steelix CUDA vs ONNX Runtime (ORT) CUDA</text>
+<text x="898" y="33" text-anchor="end" font-size="17" font-weight="700" fill="#435568">NVIDIA GeForce RTX 5080</text>
+<text x="22" y="67" text-anchor="start" font-size="21" font-weight="700" fill="#172633">Steelix was faster in 29 of 29 cases where both outputs passed.</text>
+<text x="22" y="93" text-anchor="start" font-size="18" font-weight="700" fill="#172633">All timed cases (520) · Steelix led 517 · ORT led 3 · 0 tied</text>
+<text x="22" y="118" text-anchor="start" font-size="16" font-weight="400" fill="#435568">Timed cases with an output difference (491) · Steelix only 0 · ORT only 366 · Both 125</text>
+<text x="22" y="141" text-anchor="start" font-size="16" font-weight="400" fill="#435568">Pairs (520) · 520 timed · 0 unsupported · 0 partial · 0 missing</text>
+<text x="22" y="164" text-anchor="start" font-size="16" font-weight="400" fill="#435568">Median inputs/s, separate runs. Overlapping trial ranges where both passed · 0 of 29 recorded pairs</text>
+<rect x="0.00" y="181" width="920.00" height="35" fill="#F1F5F8"/>
+<text x="22" y="204" text-anchor="start" font-size="16" font-weight="700" fill="#172633">Better result</text>
+<text x="258" y="204" text-anchor="start" font-size="16" font-weight="700" fill="#172633">Number of cases (0–520)</text>
+<rect x="595.00" y="194" width="10.00" height="10" fill="#B85400"/>
+<text x="642" y="204" text-anchor="middle" font-size="16" font-weight="700" fill="#172633">Steelix</text>
+<rect x="683.00" y="194" width="10.00" height="10" fill="#A72D69"/>
+<text x="722" y="204" text-anchor="middle" font-size="16" font-weight="700" fill="#172633">ORT</text>
+<rect x="751.00" y="194" width="10.00" height="10" fill="#63788B"/>
+<text x="790" y="204" text-anchor="middle" font-size="16" font-weight="700" fill="#172633">Tied</text>
+<rect x="823.00" y="194" width="10.00" height="10" fill="#CCD6DF"/>
+<text x="870" y="204" text-anchor="middle" font-size="16" font-weight="700" fill="#172633">Missing</text>
+<text x="22" y="238" text-anchor="start" font-size="16" font-weight="700" fill="#172633">Inputs/s ↑ · both passed</text>
+<rect x="258.00" y="225" width="18.29" height="15" fill="#B85400"/>
+<text x="642" y="238" text-anchor="middle" font-size="17" font-weight="700" fill="#B85400">29</text>
+<text x="722" y="238" text-anchor="middle" font-size="17" font-weight="700" fill="#A72D69">0</text>
+<text x="790" y="238" text-anchor="middle" font-size="17" font-weight="700" fill="#172633">0</text>
+<text x="870" y="238" text-anchor="middle" font-size="17" font-weight="700" fill="#172633">0</text>
+<text x="22" y="266" text-anchor="start" font-size="16" font-weight="700" fill="#172633">Inputs/s ↑ · all cases</text>
+<rect x="258.00" y="253" width="326.11" height="15" fill="#B85400"/>
+<text x="642" y="266" text-anchor="middle" font-size="17" font-weight="700" fill="#B85400">517</text>
+<rect x="584.11" y="253" width="1.89" height="15" fill="#A72D69"/>
+<text x="722" y="266" text-anchor="middle" font-size="17" font-weight="700" fill="#A72D69">3</text>
+<text x="790" y="266" text-anchor="middle" font-size="17" font-weight="700" fill="#172633">0</text>
+<text x="870" y="266" text-anchor="middle" font-size="17" font-weight="700" fill="#172633">0</text>
+<text x="40" y="294" text-anchor="start" font-size="16" font-weight="400" fill="#435568">Ultralytics (330)</text>
+<rect x="258.00" y="281" width="207.52" height="15" fill="#B85400"/>
+<text x="642" y="294" text-anchor="middle" font-size="17" font-weight="700" fill="#B85400">329</text>
+<rect x="465.52" y="281" width="0.63" height="15" fill="#A72D69"/>
+<text x="722" y="294" text-anchor="middle" font-size="17" font-weight="700" fill="#A72D69">1</text>
+<text x="790" y="294" text-anchor="middle" font-size="17" font-weight="700" fill="#172633">0</text>
+<text x="870" y="294" text-anchor="middle" font-size="17" font-weight="700" fill="#172633">0</text>
+<text x="40" y="322" text-anchor="start" font-size="16" font-weight="400" fill="#435568">BoquilaHub (144)</text>
+<rect x="258.00" y="309" width="89.57" height="15" fill="#B85400"/>
+<text x="642" y="322" text-anchor="middle" font-size="17" font-weight="700" fill="#B85400">142</text>
+<rect x="347.57" y="309" width="1.26" height="15" fill="#A72D69"/>
+<text x="722" y="322" text-anchor="middle" font-size="17" font-weight="700" fill="#A72D69">2</text>
+<text x="790" y="322" text-anchor="middle" font-size="17" font-weight="700" fill="#172633">0</text>
+<text x="870" y="322" text-anchor="middle" font-size="17" font-weight="700" fill="#172633">0</text>
+<text x="40" y="350" text-anchor="start" font-size="16" font-weight="400" fill="#435568">Other models (28)</text>
+<rect x="258.00" y="337" width="17.66" height="15" fill="#B85400"/>
+<text x="642" y="350" text-anchor="middle" font-size="17" font-weight="700" fill="#B85400">28</text>
+<text x="722" y="350" text-anchor="middle" font-size="17" font-weight="700" fill="#A72D69">0</text>
+<text x="790" y="350" text-anchor="middle" font-size="17" font-weight="700" fill="#172633">0</text>
+<text x="870" y="350" text-anchor="middle" font-size="17" font-weight="700" fill="#172633">0</text>
+<text x="40" y="378" text-anchor="start" font-size="16" font-weight="400" fill="#435568">Point clouds (18)</text>
+<rect x="258.00" y="365" width="11.35" height="15" fill="#B85400"/>
+<text x="642" y="378" text-anchor="middle" font-size="17" font-weight="700" fill="#B85400">18</text>
+<text x="722" y="378" text-anchor="middle" font-size="17" font-weight="700" fill="#A72D69">0</text>
+<text x="790" y="378" text-anchor="middle" font-size="17" font-weight="700" fill="#172633">0</text>
+<text x="870" y="378" text-anchor="middle" font-size="17" font-weight="700" fill="#172633">0</text>
+<rect x="22.00" y="391" width="876.00" height="1" fill="#D7E0E7"/>
+<text x="22" y="415" text-anchor="start" font-size="16" font-weight="400" fill="#172633">Load time (ms) ↓</text>
+<rect x="258.00" y="402" width="328.00" height="15" fill="#B85400"/>
+<text x="642" y="415" text-anchor="middle" font-size="17" font-weight="700" fill="#B85400">520</text>
+<text x="722" y="415" text-anchor="middle" font-size="17" font-weight="700" fill="#A72D69">0</text>
+<text x="790" y="415" text-anchor="middle" font-size="17" font-weight="700" fill="#172633">0</text>
+<text x="870" y="415" text-anchor="middle" font-size="17" font-weight="700" fill="#172633">0</text>
+<text x="22" y="443" text-anchor="start" font-size="16" font-weight="400" fill="#172633">First result (ms) ↓</text>
+<rect x="258.00" y="430" width="328.00" height="15" fill="#B85400"/>
+<text x="642" y="443" text-anchor="middle" font-size="17" font-weight="700" fill="#B85400">520</text>
+<text x="722" y="443" text-anchor="middle" font-size="17" font-weight="700" fill="#A72D69">0</text>
+<text x="790" y="443" text-anchor="middle" font-size="17" font-weight="700" fill="#172633">0</text>
+<text x="870" y="443" text-anchor="middle" font-size="17" font-weight="700" fill="#172633">0</text>
+<text x="22" y="471" text-anchor="start" font-size="16" font-weight="400" fill="#172633">Warm median (ms) ↓</text>
+<rect x="258.00" y="458" width="326.74" height="15" fill="#B85400"/>
+<text x="642" y="471" text-anchor="middle" font-size="17" font-weight="700" fill="#B85400">518</text>
+<rect x="584.74" y="458" width="1.26" height="15" fill="#A72D69"/>
+<text x="722" y="471" text-anchor="middle" font-size="17" font-weight="700" fill="#A72D69">2</text>
+<text x="790" y="471" text-anchor="middle" font-size="17" font-weight="700" fill="#172633">0</text>
+<text x="870" y="471" text-anchor="middle" font-size="17" font-weight="700" fill="#172633">0</text>
+<text x="22" y="499" text-anchor="start" font-size="16" font-weight="400" fill="#172633">Warm p95 (ms) ↓</text>
+<rect x="258.00" y="486" width="325.48" height="15" fill="#B85400"/>
+<text x="642" y="499" text-anchor="middle" font-size="17" font-weight="700" fill="#B85400">516</text>
+<rect x="583.48" y="486" width="2.52" height="15" fill="#A72D69"/>
+<text x="722" y="499" text-anchor="middle" font-size="17" font-weight="700" fill="#A72D69">4</text>
+<text x="790" y="499" text-anchor="middle" font-size="17" font-weight="700" fill="#172633">0</text>
+<text x="870" y="499" text-anchor="middle" font-size="17" font-weight="700" fill="#172633">0</text>
+<text x="22" y="527" text-anchor="start" font-size="16" font-weight="400" fill="#172633">Warm p99 (ms) ↓</text>
+<rect x="258.00" y="514" width="324.22" height="15" fill="#B85400"/>
+<text x="642" y="527" text-anchor="middle" font-size="17" font-weight="700" fill="#B85400">514</text>
+<rect x="582.22" y="514" width="3.78" height="15" fill="#A72D69"/>
+<text x="722" y="527" text-anchor="middle" font-size="17" font-weight="700" fill="#A72D69">6</text>
+<text x="790" y="527" text-anchor="middle" font-size="17" font-weight="700" fill="#172633">0</text>
+<text x="870" y="527" text-anchor="middle" font-size="17" font-weight="700" fill="#172633">0</text>
+<rect x="22.00" y="540" width="876.00" height="1" fill="#D7E0E7"/>
+<text x="22" y="564" text-anchor="start" font-size="16" font-weight="400" fill="#172633">Peak RAM (MiB) ↓</text>
+<rect x="258.00" y="551" width="328.00" height="15" fill="#B85400"/>
+<text x="642" y="564" text-anchor="middle" font-size="17" font-weight="700" fill="#B85400">520</text>
+<text x="722" y="564" text-anchor="middle" font-size="17" font-weight="700" fill="#A72D69">0</text>
+<text x="790" y="564" text-anchor="middle" font-size="17" font-weight="700" fill="#172633">0</text>
+<text x="870" y="564" text-anchor="middle" font-size="17" font-weight="700" fill="#172633">0</text>
+<text x="22" y="592" text-anchor="start" font-size="16" font-weight="400" fill="#172633">Sampled peak VRAM (MiB) ↓</text>
+<rect x="258.00" y="579" width="328.00" height="15" fill="#B85400"/>
+<text x="642" y="592" text-anchor="middle" font-size="17" font-weight="700" fill="#B85400">520</text>
+<text x="722" y="592" text-anchor="middle" font-size="17" font-weight="700" fill="#A72D69">0</text>
+<text x="790" y="592" text-anchor="middle" font-size="17" font-weight="700" fill="#172633">0</text>
+<text x="870" y="592" text-anchor="middle" font-size="17" font-weight="700" fill="#172633">0</text>
+<rect x="22.00" y="605" width="876.00" height="1" fill="#D7E0E7"/>
+<text x="22" y="629" text-anchor="start" font-size="16" font-weight="400" fill="#172633">Rust requests per call ↓</text>
+<rect x="258.00" y="616" width="328.00" height="15" fill="#B85400"/>
+<text x="642" y="629" text-anchor="middle" font-size="17" font-weight="700" fill="#B85400">520</text>
+<text x="722" y="629" text-anchor="middle" font-size="17" font-weight="700" fill="#A72D69">0</text>
+<text x="790" y="629" text-anchor="middle" font-size="17" font-weight="700" fill="#172633">0</text>
+<text x="870" y="629" text-anchor="middle" font-size="17" font-weight="700" fill="#172633">0</text>
+<text x="22" y="657" text-anchor="start" font-size="16" font-weight="400" fill="#172633">ASan heap requests/call ↓</text>
+<rect x="258.00" y="644" width="328.00" height="15" fill="#B85400"/>
+<text x="642" y="657" text-anchor="middle" font-size="17" font-weight="700" fill="#B85400">520</text>
+<text x="722" y="657" text-anchor="middle" font-size="17" font-weight="700" fill="#A72D69">0</text>
+<text x="790" y="657" text-anchor="middle" font-size="17" font-weight="700" fill="#172633">0</text>
+<text x="870" y="657" text-anchor="middle" font-size="17" font-weight="700" fill="#172633">0</text>
+<rect x="22.00" y="670" width="876.00" height="1" fill="#D7E0E7"/>
+<text x="22" y="694" text-anchor="start" font-size="16" font-weight="400" fill="#172633">Batch gain ↑ · both passed</text>
+<rect x="258.00" y="681" width="3.15" height="15" fill="#B85400"/>
+<text x="642" y="694" text-anchor="middle" font-size="17" font-weight="700" fill="#B85400">5</text>
+<rect x="261.15" y="681" width="3.15" height="15" fill="#A72D69"/>
+<text x="722" y="694" text-anchor="middle" font-size="17" font-weight="700" fill="#A72D69">5</text>
+<text x="790" y="694" text-anchor="middle" font-size="17" font-weight="700" fill="#172633">0</text>
+<text x="870" y="694" text-anchor="middle" font-size="17" font-weight="700" fill="#172633">0</text>
+<text x="22" y="722" text-anchor="start" font-size="16" font-weight="400" fill="#172633">Batch gain ↑ · all (346)</text>
+<rect x="258.00" y="709" width="70.65" height="15" fill="#B85400"/>
+<text x="642" y="722" text-anchor="middle" font-size="17" font-weight="700" fill="#B85400">112</text>
+<rect x="328.65" y="709" width="147.60" height="15" fill="#A72D69"/>
+<text x="722" y="722" text-anchor="middle" font-size="17" font-weight="700" fill="#A72D69">234</text>
+<text x="790" y="722" text-anchor="middle" font-size="17" font-weight="700" fill="#172633">0</text>
+<text x="870" y="722" text-anchor="middle" font-size="17" font-weight="700" fill="#172633">0</text>
+<rect x="0.00" y="741" width="920.00" height="337" fill="#F1F5F8"/>
+<text x="22" y="764" text-anchor="start" font-size="15" font-weight="400" fill="#435568">Each case covers one study, model and batch size. ORT used CUDA defaults, which allow lower-precision TF32 math.</text>
+<text x="22" y="785" text-anchor="start" font-size="15" font-weight="400" fill="#435568">↑ Higher is better. ↓ Lower is better. First results include loading. Missing includes unsupported cases.</text>
+<text x="22" y="806" text-anchor="start" font-size="15" font-weight="400" fill="#435568">Both passed means each runtime met its own ORT CPU checks. The separate five-model README study is excluded.</text>
+<text x="22" y="827" text-anchor="start" font-size="15" font-weight="400" fill="#435568">Rust requests include allocations and resizes. For ORT they cover only the Rust benchmark wrapper.</text>
+<text x="22" y="848" text-anchor="start" font-size="15" font-weight="400" fill="#435568">Warm counts overlap. Zero request ties · Rust 0 · Windows AddressSanitizer (ASan) heap 0</text>
+<text x="22" y="869" text-anchor="start" font-size="15" font-weight="400" fill="#435568">Different ORT CPU versions · 499 pairs · CPU answers differed in 161 · Outside tolerance in 7</text>
+<text x="22" y="890" text-anchor="start" font-size="15" font-weight="400" fill="#435568">Of 29 pairs passing both checks, 15 used full batches with no ORT CPU compute.</text>
+<text x="22" y="911" text-anchor="start" font-size="15" font-weight="400" fill="#435568">Batch gain divides each larger batch’s rate by its own batch 1 rate. Both sizes must pass for the checked row.</text>
+<text x="22" y="932" text-anchor="start" font-size="15" font-weight="400" fill="#435568">184 of 346 larger batches use a different ONNX file from batch 1. Both runtimes use the same file at each size.</text>
+<text x="22" y="953" text-anchor="start" font-size="15" font-weight="400" fill="#435568">ORT CUDA pool after warm-up · Cases with requests 520 · Of those, 520 needed no new backing allocations.</text>
+<text x="22" y="974" text-anchor="start" font-size="15" font-weight="400" fill="#435568">Decision or detector checks in Steelix DIFF cases · 15 changed · 105 matched · 5 not checked.</text>
+<text x="22" y="995" text-anchor="start" font-size="15" font-weight="400" fill="#435568">Decision or detector checks in ORT DIFF cases · 221 changed · 89 matched · 181 not checked.</text>
+<text x="22" y="1016" text-anchor="start" font-size="15" font-weight="400" fill="#435568">Cases with ORT CPU compute · 131 of 520. Of 491 ORT cases marked DIFF, 374 showed no CPU compute.</text>
+<text x="22" y="1037" text-anchor="start" font-size="15" font-weight="400" fill="#435568">Cases run in smaller groups · Steelix 19 · ORT 76. Rates and times include the full requested batch.</text>
+<text x="22" y="1058" text-anchor="start" font-size="15" font-weight="400" fill="#435568">Other GPU activity could not be ruled out in 520 cases.</text>
+</svg>

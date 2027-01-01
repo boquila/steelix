@@ -49,7 +49,7 @@ label{font-size:12px;font-weight:650;flex:auto;min-width:min-content}label input
 .case:last-child{border-bottom:0}.case:focus-visible{outline-offset:-3px}
 .case[aria-pressed=true]{background:#eaf4f5;border-left-color:#13706d}
 .case b{font-size:14px;line-height:1.25;display:block;overflow-wrap:anywhere}
-.case small{display:block;margin-top:3px}
+.case small{display:block;margin-top:3px}.case .exceptions{color:var(--amber);font-weight:600}
 .flag{display:inline-flex;justify-content:center;align-items:center;font-size:11px;line-height:1.4;font-weight:720;border-radius:5px;padding:2px 6px;background:#edf0f2;color:#435563;white-space:nowrap}
 .flag.good{background:#d9f1e7;color:#125c44}.flag.diff{background:#ffead6;color:#883902}.flag.bad{color:#8b2f3c;background:#fbe2e4}
 .result{font-weight:660;font-size:13px;text-align:right;line-height:1.3}.result small{font-weight:500;overflow-wrap:anywhere}
@@ -101,7 +101,8 @@ footer p{max-width:95ch}.back{display:none}.tiny{font-size:12px}.list-note{borde
  <p>@CHECKS@</p>
  <p class="coverage">@COVERAGE@</p>
  <p id="host"></p>
- <p class="meta">Both passed means both met the ONNX Runtime CPU output checks. The full timing count includes output differences. ORT used CUDA defaults, which allow lower-precision TF32 math. Runs used the same hardware, models and inputs. This report excludes the README study.</p>
+ <p id="references"></p>
+ <p class="meta">Both passed means each CUDA result met its own ONNX Runtime CPU checks. Full timing counts include output differences. ORT used CUDA defaults, which allow lower-precision TF32 math. Runs used the same hardware, models and inputs. This report excludes the README study.</p>
  <p class="meta">@CONTEXT@</p>
 </header>
 <noscript>This offline report needs JavaScript to display saved results.</noscript>
@@ -116,12 +117,16 @@ footer p{max-width:95ch}.back{display:none}.tiny{font-size:12px}.list-note{borde
   <label>Show cases<select id="filter">
    <option value="">All cases</option>
    <optgroup label="Output checks"><option value="passed">Both passed with readings</option><option value="diff">Any DIFF</option>
-   <option value="sdiff">Steelix DIFF</option><option value="odiff">ONNX Runtime DIFF</option></optgroup>
+   <option value="sdiff">Steelix DIFF</option><option value="odiff">ONNX Runtime DIFF</option>
+   <option value="refs">Different CPU reference versions</option>
+   <option value="refdiff">CPU references outside tolerance</option></optgroup>
    <optgroup label="Decision or detector checks">
     <option value="sdecision">Steelix changed</option><option value="odecision">ONNX Runtime changed</option>
+    <option value="sdetector">Steelix detector flags at ≥0.001</option><option value="odetector">ORT detector flags at ≥0.001</option>
     <option value="decisions">Both matched these checks</option></optgroup>
    <optgroup label="Coverage"><option value="unsupported">Unsupported</option><option value="missing">No timing pair</option>
    <option value="partial">Partial timing</option><option value="smaller">Smaller execution groups</option>
+   <option value="groups">Different execution group sizes</option>
    <option value="same">Same ONNX file as batch 1</option>
    <option value="different">Different ONNX file from batch 1</option>
    <option value="fullgpu">Full batch · no ORT CPU compute</option>
@@ -151,7 +156,7 @@ footer p{max-width:95ch}.back{display:none}.tiny{font-size:12px}.list-note{borde
    <div class="flex spread"><h2 id="resultsHeading">Compare cases</h2><span id="counts" aria-live="polite"></span></div>
    <div class="legend sp"><span><i class="steelix dot"></i>S · Steelix CUDA</span><span><i class="ort dot"></i>O · ONNX Runtime CUDA</span></div>
    <p id="guide"></p>
-   <p><b>DIFF</b> means an output exceeded a limit or a checked decision differed from the CPU reference. <b>N/A</b> marks unsupported models. A dash means no reading.</p>
+   <p><b>DIFF</b> means an output exceeded a limit or a checked decision differed from its CPU reference. <b>N/A</b> marks unsupported models. A dash means no reading.</p>
   </div>
   <div id="list" aria-label="Cases, select one for details"></div>
   <div id="empty" hidden><h3>No matching cases</h3><p>Change a filter or reset to see all results.</p></div>
@@ -165,9 +170,9 @@ footer p{max-width:95ch}.back{display:none}.tiny{font-size:12px}.list-note{borde
   <p>Dates refer to record creation. Resumed or reused trials can span multiple dates. Each model uses a verified ONNX file. A shared model name in two studies can refer to different files or inputs. Graph and input hashes in the selected case identify the exact pair.</p>
   <p>Throughput counts all inputs processed per second, including transfers to and from the GPU. Latency covers the entire requested batch, even when processed in smaller groups. Loading includes runtime and session setup after input files have been read. It excludes process startup. First result includes loading and the first batch. Warm time is the median after warm-up.</p>
   <p>We use the median result across trials. Within each trial, p95 and p99 select calls at the 95th and 99th percentiles, sorted fastest to slowest. With 5 or 10 calls both select the slowest call. Compare batching separately against each runtime’s own batch 1.</p>
-  <p>ONNX Runtime CUDA used default settings. They permit TF32, a lower-precision math mode, and can send some operations to the CPU. The CPU reference uses ONNX Runtime. Output checks include study-specific tolerances and decisions.</p>
+  <p>ONNX Runtime CUDA used default settings. They permit TF32, a lower-precision math mode, and can send some operations to the CPU. The versions on the runtime cards identify the ONNX Runtime CPU build used to check each result. Different versions can produce different reference answers.</p>
   <p>The full batch filter requires both runtimes to process the whole batch together and the ONNX Runtime profile to show no CPU compute operations. Data transfers are counted separately. For batching, both sizes must qualify.</p>
-  <p>The checked bars use strict output tolerances. Detector cases keep raw differences even when every detection scoring at least 0.001 matched. Open the output details to see the recorded checks.</p>
+  <p>The checked bars use strict output tolerances. Detector cases keep raw differences even when every detection scoring at least 0.001 matched. The detector filters show rows outside tolerance at or above 0.001, crossings of that threshold and unmatched detections. Open the output details to see the recorded checks.</p>
   <p>Decision or detector checks cover the labels, decoded text, score thresholds or detector matches recorded for each task. A detector can fail on its coordinates even when the class is unchanged. “Matched” applies only to these checks. Any out-of-tolerance value still gives DIFF.</p>
   <p>Peak RAM is the process’s highest working set. The VRAM sampler checks the process’s local video memory across adapters roughly every 5 ms, so it can miss short peaks. One MiB is 1,048,576 bytes. Memory and allocation counts come from separate passes. Rust bytes include new allocations and growth on resize. Windows AddressSanitizer (ASan) counts requested heap bytes. Drivers and custom allocators can bypass the heap collector.</p>
   <p>Switch to batching to compare each runtime’s gain relative to its own batch 1. In this view the output filters include the batch 1 checks. A larger gain can still mean lower absolute throughput. Some Ultralytics models use a separate ONNX export for each batch size. Both runtimes use the same file at each size.</p>
@@ -183,7 +188,10 @@ footer p{max-width:95ch}.back{display:none}.tiny{font-size:12px}.list-note{borde
 "use strict";
 const $=id=>document.getElementById(id);
 const esc=value=>String(value??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
-const studyName=s=>({hub:"BoquilaHub",ultralytics:"Ultralytics",other:"Other models"}[s]||s);
+const suite=r=>r.suite??r.study;
+const studyName=s=>({hub:"BoquilaHub",clouds:"Point clouds",ultralytics:"Ultralytics",other:"Other models"}[s]||s);
+const modelKey=r=>JSON.stringify([suite(r),r.model]);
+const baseline=new Map();
 const sides=["steelix","ort"], names={steelix:"Steelix",ort:"ONNX Runtime",tie:"Tie",missing:"Missing"};
 const full={steelix:"Steelix CUDA",ort:"ONNX Runtime CUDA"};
 const RATE="samples_per_second", SCALE="scaling";
@@ -204,11 +212,15 @@ const metrics=Object.fromEntries(groups.flatMap(g=>g[1]).map(([k,title,unit,high
 const PAGE_SIZE=24;
 let dataset,rows=[],filtered=[],page=0,current=null,metric=RATE,outcome="";
 const val=(r,k)=>r[k]??r.alloc?.[k]??null;
-const num=(n,d=5)=>n==null?"—":n===0?"0":Number(n.toPrecision(d)).toString().replace("e-","e−");
+const num=(n,d=5)=>n==null?"—":n===0?"0":(Math.abs(n)<1e-4?n.toExponential(d-1):Number(n.toPrecision(d)).toString()).replace("e-","e−");
 const signed=n=>n==null?"":(n>0?"+":"")+num(n,4);
 const date=r=>r.created_utc?.slice(0,10)??"";
 const outcomeOf=(r,k=metric)=>r.outcomes[k]??"missing";
 const delta=(r,k=metric)=>r.steelix_minus_ort[k]??null;
+const differentGroups=r=>r.steelix.execution_batch>0&&r.ort.execution_batch>0&&r.steelix.execution_batch!==r.ort.execution_batch;
+const differentReferences=r=>!!(r.steelix.cpu_reference&&r.ort.cpu_reference&&r.steelix.cpu_reference!==r.ort.cpu_reference);
+const detectorFlag=v=>v.outputs?.some(o=>o["rows_outside_above_0.001"]>0||o.threshold_crossings>0||
+ o.unmatched_anchors>0||o.missing_above_0_001>0||o.extra_above_0_001>0);
 function batchFile(r){
  if(!r.batch1_graph_sha256||!r.graph_sha256||r.batch===1)return "";
  return r.batch1_graph_sha256===r.graph_sha256?"same":"different";
@@ -241,6 +253,8 @@ function pair(row,k,checks=false){
 }
 function matches(r,f){
  const both=[r.steelix,r.ort];
+ const first=metric===SCALE&&baseline.get(modelKey(r));
+ const either=predicate=>predicate(r)||!!(first&&predicate(first));
  const passes=v=>v.status==="timed"&&v.accuracy==="PASS"&&(metric!==SCALE||v.batch1_accuracy==="PASS");
  const differs=v=>v.accuracy==="DIFF"||(metric===SCALE&&v.batch1_accuracy==="DIFF");
  if(f.startsWith("any"))return Object.values(r.outcomes).includes(f.slice(3));
@@ -249,6 +263,10 @@ function matches(r,f){
   case "sdiff":return differs(r.steelix);
   case "odiff":return differs(r.ort);
   case "diff":return both.some(differs);
+  case "refs":return either(differentReferences);
+  case "refdiff":return either(row=>row.cpu_reference_values_outside_tolerance>0);
+  case "sdetector":return either(row=>detectorFlag(row.steelix));
+  case "odetector":return either(row=>detectorFlag(row.ort));
   case "sdecision":case "odecision":{
    const v=f==="sdecision"?r.steelix:r.ort;
    return v.decision_check==="changed"||(metric===SCALE&&v.batch1_decision_check==="changed");
@@ -258,15 +276,16 @@ function matches(r,f){
   case "unsupported":case "partial":return both.some(t=>t.status===f);
   case "same":case "different":return batchFile(r)===f;
   case "smaller":return both.some(t=>t.execution_batch&&t.execution_batch<r.batch);
+  case "groups":return differentGroups(r);
   case "fullgpu":return r.full_gpu_batch&&(metric!==SCALE||r.batch1_full_gpu_batch);
-  case "cpu":return r.ort.cpu_nodes>0;
+  case "cpu":return either(row=>row.ort.cpu_nodes>0);
   case "activity":return both.some(t=>t.activity?.includes("unmonitored"));
   case "retry":return both.some(t=>t.retries>0);
   default:return true;
  }
 }
 function order(sort){
- const byName=(r,t)=>r.model.localeCompare(t.model,"en",{numeric:true})||r.study.localeCompare(t.study)||r.batch-t.batch;
+ const byName=(r,t)=>r.model.localeCompare(t.model,"en",{numeric:true})||suite(r).localeCompare(suite(t))||r.batch-t.batch;
  if(sort==="model")return byName;
  const score=r=>{
   if(sides.includes(sort))return val(r[sort],metric);
@@ -292,9 +311,9 @@ function draw(){
  if(scaling&&$("batch").value==="1")$("batch").value="";
  for(const opt of $("batch").options)if(opt.value==="1")opt.disabled=scaling;
  const q=$("search").value.trim().toLowerCase().split(/\s+/),study=$("study").value,batch=$("batch").value,f=$("filter").value;
- const subset=rows.filter(r=>(!study||r.study===study)&&(!batch||r.batch===+batch)&&(!scaling||r.batch>1)
+ const subset=rows.filter(r=>(!study||suite(r)===study)&&(!batch||r.batch===+batch)&&(!scaling||r.batch>1)
   &&(!f||matches(r,f))&&($("search").dataset.exact?r.model===$("search").value:
-   q.every(t=>(r.model+" "+r.study+" "+studyName(r.study)+" "+(r.task||"")).toLowerCase().includes(t))));
+   q.every(t=>(r.model+" "+suite(r)+" "+studyName(suite(r))+" "+(r.task||"")).toLowerCase().includes(t))));
  distribution("pass",subset.filter(r=>matches(r,"passed")),subset.length);
  const counts=distribution("all",subset,subset.length);
  $("chips").innerHTML=Object.entries({"":subset.length,...counts}).map(([k,n])=>
@@ -321,16 +340,26 @@ function showPage(){
  if(!view.includes(current))current=view[0]||null;
  $("list").innerHTML=view.map((r,j)=>{
   const w=outcomeOf(r),d=delta(r);
-  const notes=sides.filter(s=>r[s].execution_batch<r.batch).map(s=>(s==="ort"?"O":"S")+" groups of "+r[s].execution_batch);
+  const notes=[];
+  if(differentGroups(r))notes.push("Group sizes · Steelix "+r.steelix.execution_batch+" / ORT "+r.ort.execution_batch);
+  else if(r.steelix.execution_batch>0&&r.steelix.execution_batch===r.ort.execution_batch&&r.steelix.execution_batch<r.batch)
+   notes.push("Both in groups of "+r.steelix.execution_batch);
+  else for(const s of sides)if(r[s].execution_batch>0&&r[s].execution_batch<r.batch)notes.push(names[s]+" groups of "+r[s].execution_batch);
+  if(r.ort.cpu_nodes)notes.push("ORT used CPU");
+  for(const s of sides)if(detectorFlag(r[s]))notes.push((s==="ort"?"ORT":"Steelix")+" detector flag ≥0.001");
   if(metric===SCALE){
+   const first=baseline.get(modelKey(r));
+   if(first?.ort.cpu_nodes)notes.push("ORT used CPU at batch 1");
    if(batchFile(r)==="different")notes.push("Different ONNX file from batch 1");
-   for(const s of sides)if(r[s].batch1_accuracy==="DIFF")notes.push((s==="ort"?"O":"S")+" batch 1 DIFF");
+   for(const s of sides){
+    if(r[s].batch1_accuracy==="DIFF")notes.push((s==="ort"?"ORT":"Steelix")+" batch 1 DIFF");
+    if(first&&detectorFlag(first[s]))notes.push((s==="ort"?"ORT":"Steelix")+" batch 1 detector flag ≥0.001");
+   }
   }
-  if(r.ort.cpu_nodes)notes.push("O used CPU");
   const summary=sides.map(s=>full[s]+" "+(val(r[s],metric)??"missing")+" "+metrics[metric].unit+", "+(r[s].accuracy||r[s].status)).join(". ");
-  const label=`${r.model}, ${studyName(r.study)} batch ${r.batch}. ${summary}. Outcome ${names[w]}. ${notes.join(". ")}`;
+  const label=`${r.model}, ${studyName(suite(r))} batch ${r.batch}. ${summary}. Outcome ${names[w]}. ${notes.join(". ")}`;
   return `<button type="button" class="case" data-row="${a+j}" aria-pressed="${current===r}" aria-controls="detail" aria-label="${esc(label)}">
-    <span class="heading"><b>${esc(r.model)}</b> <small>${esc(studyName(r.study))} · Batch ${r.batch}</small><small>${notes.join(" · ")}</small></span>
+    <span class="heading"><b>${esc(r.model)}</b> <small>${esc(studyName(suite(r)))} · Batch ${r.batch}</small>${notes.length?'<small class="exceptions">'+esc(notes.join(" · "))+'</small>':""}</span>
     ${pair(r,metric,true)}
     <span class="result ${w}">${names[w]}<small title="${d??""}">${signed(d)}</small></span>
   </button>`;
@@ -340,10 +369,12 @@ function showPage(){
 }
 function runtimeCard(r,s){
  const v=r[s],n=v.execution_batch;
- const mode=!n?"":n===r.batch?"Full batch":n===1?"One input at a time":"Groups of "+n;
+ const mode=!n?"Group size unknown":n===r.batch?"Full batch of "+n:n===1?"One input at a time":"Groups of "+n;
  const status={timed:mode,missing:"Missing result",unsupported:"Unsupported graph",partial:`Partial · ${v.accepted_trials} of ${r.repeats} trials`};
  return `<div class="identity ${s}"><div class="flex spread"><b>${full[s]}</b>${check(v)}</div>
-  <small>${status[v.status]}${date(v)?" · "+esc(date(v)):""}</small></div>`;
+  <small>${esc(status[v.status])}${date(v)?" · "+esc(date(v)):""}</small>
+  ${v.cpu_reference?'<small>CPU reference · ORT '+esc(v.cpu_reference)+'</small>':""}
+  ${v.decision_check?'<small>Decision check · '+esc(v.decision_check)+'</small>':""}</div>`;
 }
 function plot(row,k){
  const m=metrics[k];
@@ -371,10 +402,12 @@ function outputSummary(row,s){
  }else if(o.unmatched_anchors!=null){
   result=`${o.unmatched_anchors} of ${high} candidates at ≥0.001 differed in values, class or threshold. Changed winning classes · ${o.changed_decisions}.`;
  }else result=`${bad} of ${high} ordered rows at ≥0.001 exceeded tolerance.`;
- const low=o.outside_rows&&!bad?" (all below 0.001)":"";
- const other=v.outside_tolerance-o.outside;
+ const low=o.outside_rows&&bad===0?" (all below 0.001)":"";
+ const outside=o.outside??o.outside_tolerance;
+ const other=v.outside_tolerance-outside;
  return `<p class="tiny sp"><b>${full[s]}</b> · ${esc(result)}
-  ${o.outside} values in ${o.outside_rows} rows exceeded tolerance${low}. Max score error ${num(o.max_score_error)}.
+  ${outside} values in ${o.outside_rows} rows exceeded tolerance${low}. Max score error ${num(o.max_score_error)}.
+  ${bad?bad+" rows at ≥0.001 exceeded tolerance.":""}
   ${o.threshold_crossings?o.threshold_crossings+" positions crossed 0.001.":""}
   ${other>0?other+" values outside tolerance in other outputs.":""}</p>`;
 }
@@ -388,11 +421,19 @@ function detail(){
  }
  const partial=sides.filter(s=>r[s].activity?.includes("unmonitored"));
  if(partial.length)notices.push((partial.length===2?"Both runtimes":full[partial[0]])+" had incomplete activity readings. Other programs may affect close results.");
- if(r.ort.cpu_nodes)notices.push("ONNX Runtime CUDA used CPU operations. The profile counts indicate where operations ran. These counts cannot tell us how much time the CPU took.");
+ if(differentGroups(r))notices.push("The two runtimes processed different group sizes. Both timings cover all "+r.batch+" inputs.");
+ if(r.cpu_reference_values_outside_tolerance>0)notices.push("CPU reference answers differed beyond tolerance in "+r.cpu_reference_values_outside_tolerance+" values. Each runtime keeps its original check.");
+ if(r.ort.cpu_nodes)notices.push("ONNX Runtime CUDA ran "+r.ort.cpu_nodes+" operations on the CPU. The profile does not measure their share of runtime.");
  const sections=groups.map(([name,items],i)=>{
   if(i===1&&r.batch===1)return "";
   const charts='<div class="plots sp">'+items.map(([k])=>plot(r,k)).join("")+"</div>";
-  if(i===1)return charts+'<p class="tiny">Batch 1'+(batchFile(r)?" · "+batchFile(r)+" ONNX file":"")+" · "+sides.map(s=>full[s]+" "+num(r[s].batch1_rate)+" inputs/s "+(r[s].batch1_accuracy||"")).join(" · ")+"</p>";
+  if(i===1){
+   const first=baseline.get(modelKey(r));
+   return charts+'<p class="tiny">Batch 1'+(batchFile(r)?" · "+batchFile(r)+" ONNX file":"")+" · "+sides.map(s=>{
+    const ref=first?.[s].cpu_reference;
+    return full[s]+" "+num(r[s].batch1_rate)+" inputs/s "+(r[s].batch1_accuracy||"")+(ref?" (ORT "+esc(ref)+" CPU)":"");
+   }).join(" · ")+(first?.ort.cpu_nodes?" · ORT used CPU at batch 1":"")+"</p>";
+  }
   if(i===0)return charts;
   const note=name==="Warm allocations"?`<p class="tiny sp">Averages per warm call, including the full requested batch. Rust requests include allocations and resizes. For ONNX Runtime they cover only the Rust benchmark wrapper. The counters overlap.</p>
    <p class="tiny sp">ONNX Runtime pools per call · CPU ${num(r.ort.cpu_requests_per_call)} requests, ${num(r.ort.cpu_backing_allocations_per_call)} new allocations · CUDA ${num(r.ort.cuda_requests_per_call)} requests, ${num(r.ort.cuda_backing_allocations_per_call)} new allocations. Requests can reuse existing memory without new backing allocations.</p>`:"";
@@ -407,7 +448,7 @@ function detail(){
  const placement=r.ort.cuda_nodes==null?"":`<p>ONNX Runtime profile · ${r.ort.cuda_nodes} CUDA compute nodes · ${r.ort.cpu_nodes} CPU compute nodes · ${r.ort.transfers??"—"} copy nodes.</p>`;
  const notes=r.runs<20?" With this many calls, p95 and p99 both measure the slowest call in each trial.":"";
  panel.innerHTML=`<div class="detail-top">
-  <div class="flex spread"><small>${esc(studyName(r.study))}${r.task?" · "+esc(r.task):""} · Batch ${r.batch} · Record dates in UTC</small><button type="button" id="focusCase">All model batches</button></div>
+  <div class="flex spread"><small>${esc(studyName(suite(r)))}${r.task?" · "+esc(r.task):""} · Batch ${r.batch} · Record dates in UTC</small><button type="button" id="focusCase">All model batches</button></div>
   <h2>${esc(r.model)}</h2><div class="summaryPair sp">${sides.map(s=>runtimeCard(r,s)).join("")}</div></div>
   ${notices.map(n=>'<p class="warn wrap">'+esc(n)+'</p>').join("")}
   <p class="tiny sp">Timing plan · ${r.repeats} trials · ${r.warmup} warm-ups and ${r.runs} calls per trial.${notes}</p>
@@ -415,8 +456,11 @@ function detail(){
   ${sections}
   ${sides.map(s=>outputSummary(r,s)).join("")}
   <details><summary>Output differences and decisions</summary><p>We compare the same output positions, including detections below 0.001. Any absolute error above 0.0001 + 0.0001 × |CPU value| triggers DIFF. BoquilaHub integer outputs and point-cloud semantic labels, tree IDs, grid and inverse indices must match exactly.</p>
-   <p>Changes to checked decisions also trigger DIFF. For detectors, BoquilaHub checks score crossings at 0.001. Ultralytics checks class and threshold at each candidate or matches final detections one-to-one at scores ≥0.001, including coordinates and mask coefficients.</p><p>Each output is compared with the same saved ONNX Runtime CPU answer.</p>
-   <pre>${esc(JSON.stringify({"Steelix CUDA":r.steelix.outputs??null,"ONNX Runtime CUDA":r.ort.outputs??null},null,2))}</pre></details>
+   <p>Changes to checked decisions also trigger DIFF. For detectors, BoquilaHub checks score crossings at 0.001. Ultralytics checks class and threshold at each candidate or matches final detections one-to-one at scores ≥0.001, including coordinates and mask coefficients.</p>
+   <p>Each output was checked against its own ONNX Runtime CPU reference.</p>
+   ${r.cpu_reference_values_changed==null?"":`<p>CPU reference comparison · ${r.cpu_reference_values_changed} values differed · ${r.cpu_reference_values_outside_tolerance} outside tolerance · Largest absolute difference ${num(r.cpu_reference_max_abs)}.</p>`}
+   ${r.unoptimized_cpu_different==null?"":`<p>With graph optimizations disabled, ONNX Runtime CPU ${r.unoptimized_cpu_different?"also differed from":"matched"} the Steelix run’s CPU reference.</p>`}
+   <pre>${esc(JSON.stringify({"Steelix CUDA":r.steelix.outputs??null,"ONNX Runtime CUDA":r.ort.outputs??null,"ONNX Runtime CPU without graph optimizations":r.steelix.unoptimized_cpu_outputs},null,2))}</pre></details>
   <details><summary>Execution and sampling</summary>${extra}${placement}</details>
   <details><summary>Exact values, file hashes and revisions</summary><pre>${esc(JSON.stringify(r,null,2))}</pre></details>
   <button type="button" class="back sp">Back to results</button>`;
@@ -470,7 +514,7 @@ function connect(){
  $("detail").onclick=e=>{
   if(e.target.classList.contains("back")){$("list").querySelector('[aria-pressed="true"]')?.focus();return}
   if(e.target.id!=="focusCase")return;
-  $("study").value=current.study;$("search").value=current.model;$("search").dataset.exact="yes";$("filter").value="";$("batch").value="";
+  $("study").value=suite(current);$("search").value=current.model;$("search").dataset.exact="yes";$("filter").value="";$("batch").value="";
   if(metric===SCALE)$("metric").value=RATE;
   outcome="";$("sort").value="model";draw();$("list").querySelector('[aria-pressed="true"]')?.focus();
  };
@@ -480,16 +524,29 @@ function connect(){
 }
 function init(report){
  dataset=report;rows=report.cases;
- const host=report.ort_identity.host,count=new Set(rows.map(r=>JSON.stringify([r.study,r.model]))).size;
+ baseline.clear();
+ for(const r of rows)if(r.batch===1)baseline.set(modelKey(r),r);
+ const host=report.ort_identity.host,count=new Set(rows.map(modelKey)).size;
  const branch=report.ort_identity.ort_build?.match(/git-branch=([^,]+)/)?.[1];
- $("host").textContent=`${host.ort_gpu}${host.platform?" · "+host.platform:""}${branch?" · ORT CUDA build "+branch:""} · ${host.cpu} · ${host.threads} threads · ONNX Runtime ${host.reference} CPU reference · ${count} model entries`;
+ $("host").textContent=`${host.ort_gpu}${host.platform?" · "+host.platform:""}${branch?" · ORT CUDA build "+branch:""} · ${host.cpu} · ${host.threads} threads · ${count} model entries`;
+ const refs=sides.map(s=>{
+  const versions=[...new Set(rows.map(r=>r[s].cpu_reference).filter(Boolean))].sort();
+  return versions.length?full[s]+" checked with ORT CPU "+versions.join(" and "):"";
+ }).filter(Boolean);
+ const different=rows.filter(differentReferences).length;
+ const outside=rows.filter(r=>r.cpu_reference_values_outside_tolerance>0).length;
+ const passed=rows.filter(r=>sides.every(s=>r[s].accuracy==="PASS"&&r[s].status==="timed"));
+ $("references").textContent=refs.join(" · ")+(different?" · Different CPU reference versions in "+different+" cases":"")+
+  (outside?" · CPU answers outside tolerance in "+outside:"")+
+  (passed.length?" · Of "+passed.length+" passing pairs, "+passed.filter(r=>r.full_gpu_batch).length+" used full batches without ORT CPU compute.":"");
+ $("references").hidden=!refs.length;
  $("builds").textContent=JSON.stringify({onnx_runtime_cuda:report.ort_identity,steelix_cuda:report.steelix_binaries},null,2);
  for(const [label,items] of groups){
   const group=document.createElement("optgroup");group.label=label;
   for(const [key,title] of items)group.append(new Option(title,key));
   $("metric").append(group);
  }
- for(const src of [...new Set(rows.map(r=>r.study))].sort())$("study").add(new Option(studyName(src),src));
+ for(const src of [...new Set(rows.map(suite))].sort((a,b)=>studyName(a).localeCompare(studyName(b))))$("study").add(new Option(studyName(src),src));
  for(const b of [...new Set(rows.map(r=>r.batch))].sort((a,b)=>a-b))$("batch").add(new Option("Batch "+b,b));
  $("metric").value=RATE;connect();draw();
  $("json").disabled=false;$("loading").hidden=true;$("app").hidden=false;
