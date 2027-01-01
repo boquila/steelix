@@ -104,8 +104,8 @@ def validate_paths(args):
 
 
 def expand(argv, parser):
-    """Load an explicit study, or discover a sidecar only on a no-argument launch."""
-    automatic = not argv
+    """Load an explicit study, or discover a sidecar on a bare launch or bare --resume."""
+    automatic = not argv or argv == ["--resume"]
     overrides = _overrides(parser, argv)
     if automatic:
         # A service or scheduled task can inherit an unrelated working directory.
@@ -128,7 +128,7 @@ def expand(argv, parser):
         settings = json.loads(data, object_pairs_hook=_unique)
         expanded = ["--config", str(path), *_options(settings, path, parser, overrides, automatic), *argv]
         args = parser.parse_args(expanded)
-        if automatic and "resume" not in settings and str(args.output) != "-":
+        if automatic and not argv and "resume" not in settings and str(args.output) != "-":
             expanded.append("--resume")
         return expanded
     except (OSError, ValueError, RuntimeError) as exc:

@@ -8,6 +8,7 @@ import platform
 import socket
 import subprocess
 import sys
+import tempfile
 
 import psutil
 
@@ -25,25 +26,45 @@ def _state_path():
     return root / "steelix-bench/install.key"
 
 
-def _host_id():
-    # Keep the secret separate from movable reports, installations and model caches.
-    # The keyed hostname distinguishes machines sharing a network home directory.
-    try:
-        path = _state_path()
+def _install_key():
+    # A concurrent probe must see either the entire key or no key at all.
+    path = _state_path()
+    if not path.exists():
         path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        tmp = None
         try:
-            with open(path, "xb", opener=lambda name, flags: os.open(name, flags, 0o600)) as stream:
+            with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as stream:
+                tmp = Path(stream.name)
                 stream.write(os.urandom(32))
+                stream.flush()
+                os.fsync(stream.fileno())
+            if os.name == "nt":
+                tmp.rename(path)
+            else:
+                os.link(tmp, path)
         except FileExistsError:
-            pass
-        with path.open("rb") as stream:
-            key = stream.read(33)
-        if len(key) != 32:
-            raise OSError("damaged installation key")
-        return hmac.digest(key, socket.gethostname().encode(), "sha256").hex()
+            pass  # Another process published its key first.
+        finally:
+            if tmp is not None:
+                tmp.unlink(missing_ok=True)
+    with path.open("rb") as stream:
+        key = stream.read(33)
+    if len(key) != 32:
+        raise OSError("damaged installation key")
+    return key
+
+
+def _private_id(value):
+    # Neither the local key nor the raw identifier is included in the report.
+    try:
+        return hmac.digest(_install_key(), value, "sha256").hex()
     except (OSError, RuntimeError, UnicodeError):
         raise RuntimeError("Cannot verify benchmark host. Check the per-user "
                            "steelix-bench installation key and permissions.") from None
+
+
+def _host_id():
+    return _private_id(b"host:" + socket.gethostname().encode())
 
 
 def _text(raw):
@@ -198,7 +219,12 @@ def cuda():
     bus = c.create_string_buffer(32)
     if driver.cuDeviceGetPCIBusId(bus, len(bus), device) or not bus.value:
         raise OSError("cannot identify the PCI location of CUDA device 0")
+    # Several CUDA partitions can have the same model name and PCI location.
+    logical = c.create_string_buffer(16)
+    if driver.cuDeviceGetUuid_v2(logical, device):
+        raise OSError("cannot distinguish CUDA device 0 from other partitions")
     return dict(name=_text(name), type="discrete", ordinal=0, driver_api=version.value,
+                logical_device_id=_private_id(b"cuda:" + logical.raw),
                 compute_capability=[major.value, minor.value], pci_bus_id=_text(bus))
 
 

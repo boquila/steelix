@@ -29,7 +29,7 @@ The default is CPU. Only selected backends are timed. ONNX Runtime CPU checks th
 }
 ```
 
-Edit the lists or override a setting with `./steelix-bench --config steelix-bench.config.json --backend steelix-cpu -o cpu.json`. File paths in JSON are relative to that file. The executable only loads the adjacent configuration automatically when launched without arguments. To preview it, use `./steelix-bench --config steelix-bench.config.json --plan`.
+Edit the lists or override a setting with `./steelix-bench --config steelix-bench.config.json --backend steelix-cpu -o cpu.json`. File paths in JSON are relative to that file. The executable only loads the adjacent configuration automatically when launched without arguments or with just `--resume`. To preview it, use `./steelix-bench --config steelix-bench.config.json --plan`.
 
 <details>
 <summary>Model sources and input shapes</summary>
@@ -65,11 +65,12 @@ GPU drivers must already be installed. `--backend auto` tries detected paths. Wh
 | Isolate each machine | Use a writable local folder and per-user cache. Deploy the executable and settings only. Leave reports, caches and installation keys off the system image. The temporary directory must allow execution. |
 | Plan traffic | Run `./steelix-bench --config steelix-bench.config.json --plan`. Check the cases, `uncached_files`, `known_graph_bytes` and `mirror_required`. The byte estimate excludes unknown sizes and scratch files. Stage verified files on an internal mirror and stagger starts. |
 | Check a real GPU | Run `./steelix-bench --check --backend steelix-cuda` on a representative NVIDIA machine. This starts fresh workers on a small known graph. Then run the selected models and check the actual device, output differences and missing counters. |
-| Collect results | Require this launch's exit code and matching report. A failed retry can leave the previous report intact. Review diagnostics for local file paths before sharing. Stop expansion on a failure, unexpected device or changed answers. |
+| Launch a managed study | Use `./steelix-bench --config steelix-bench.config.json --resume` so a missing file fails the launch. |
+| Collect results | Require exit code 0, status `complete`, the pinned revision, the intended device and the exact requested models, batches and backends. A failed retry can leave the previous report intact. Review diagnostics for local file paths before sharing. Stop expansion on a failure, unexpected device or changed answers. |
 
 **Run again to resume** with the same sidecar or add `--resume` to the same command. Choose a new output file when changing the study. Matching measurements carry over through the per-user `steelix-bench` cache in `%LOCALAPPDATA%` on Windows and `$XDG_CACHE_HOME` or `~/.cache` elsewhere. Keep the report and cache together.
 
-The launcher verifies the files, machine, drivers and settings before reusing a result. It tracks the actual worker and library hashes separately. A new launcher revision or a changed Steelix worker leaves matching ONNX Runtime measurements intact. The original times, dates and revisions stay attached to each pass. An automatic launch archives the original report on a compatible build change. A different machine or study needs its own output. Earlier builds without a host identifier cannot be resumed safely. Preserve their reports and review them separately.
+The launcher verifies the files, machine, drivers and settings before reusing a result. It tracks the actual worker and library hashes separately. A new launcher revision or a changed Steelix worker leaves matching ONNX Runtime measurements intact. The original times, dates and revisions stay attached to each pass. An automatic launch archives the original report on a compatible build change. A different machine or study needs its own output. Reports now use `steelix-bench/v3`. Preserve v2 reports separately and choose a new output file when upgrading. The older reports lack machine identity and cannot be resumed safely.
 
 <details>
 <summary>What the report contains</summary>
@@ -85,7 +86,7 @@ The five studies cover the main comparison, BoquilaHub, point clouds, other name
 | `results[].application`, `photo_check` | Separate checks of decoded predictions and photo inputs where available |
 | `results[].missing`, `unsupported`, `error` | Missing counters, unsupported paths or failures |
 
-The report includes a per-installation host identifier derived from a random local key and the hostname. Keep that key private. Machines sharing a physical GPU across multiple virtual partitions should use separate caches and outputs.
+A random installation key produces local identifiers for the host and CUDA device. Reports contain these identifiers and the PCI location. The key, hostname and raw GPU UUID stay private. Use separate caches and outputs per machine.
 
 Memory and allocation counts use separate passes. Linux and macOS sample process RAM. Windows GPU memory is the process total across adapters where the driver exposes it. Rust allocation counts and runtime memory pools overlap. Windows heap collection additionally requires a matching local MSVC AddressSanitizer library supplied with `--asan`.
 

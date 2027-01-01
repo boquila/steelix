@@ -23,7 +23,7 @@ import reuse
 import report_io
 from report_io import write
 
-SCHEMA = "steelix-bench/v2"
+SCHEMA = "steelix-bench/v3"
 GROUPS = ("five", "hub", "clouds", "other", "ultralytics")
 ROOT = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parents[2] / ".steelix-local/portable"))
 BUNDLE = ROOT / "payload" if getattr(sys, "frozen", False) else ROOT
@@ -76,7 +76,7 @@ def arguments(argv):
     p.add_argument("--expect-gpu", help="fail if the measured adapter name lacks this substring")
     p.add_argument("--allow-software", action="store_true", help="allow software Vulkan for CI only")
     p.add_argument("--asan", type=Path, help="locally installed matching MSVC x64 ASan DLL for heap counts")
-    automatic = not argv
+    automatic = not argv or argv == ["--resume"]
     argv = study_config.expand(argv, p)
     args = p.parse_args(argv)
     if args.list_models:
@@ -92,6 +92,8 @@ def arguments(argv):
     if args.cpu_isa == "avx2":
         args.no_arguments = all(arg in ("--cpu-isa", "avx2", "--cpu-isa=avx2", "--resume") for arg in argv)
     args.automatic = automatic
+    if argv == ["--resume"] and not Path("steelix-bench.json").is_file():
+        p.error("No adjacent configuration or default report. Specify --config or the original options.")
     if args.check and (args.models or args.study or args.batches):
         p.error("--check only verifies the bundled graph. Use --backend to select devices.")
     if not (args.models or args.onnx or args.study or args.list):
@@ -366,7 +368,7 @@ def checkpoint(args, report):
         return None
     prior = json.loads(args.output.read_bytes())
     if not isinstance(prior, dict) or prior.get("schema") != SCHEMA:
-        raise ValueError("Not a benchmark checkpoint. Choose a new --output.")
+        raise ValueError(f"Expected a {SCHEMA} checkpoint. Preserve earlier reports and choose a new --output.")
     # A missing GPU or other early failure may precede measurement setup.
     startup_error = prior.get("status") == "error" and "results" not in prior
     if not startup_error:

@@ -1,5 +1,7 @@
 """Verify the cache identity without probing the test host or writing user state."""
 import os
+from pathlib import Path
+import tempfile
 import unittest
 from unittest.mock import MagicMock, patch
 
@@ -7,31 +9,34 @@ import hardware
 
 
 class Identity(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.key = self.root / "install.key"
+        self.enterContext(patch.object(hardware, "_state_path", return_value=self.key))
+
     def test_hostname_and_local_secret_scope_reports(self):
-        path = self.enterContext(patch.object(hardware, "_state_path")).return_value
-        read = path.open.return_value.__enter__.return_value.read
-        read.return_value = b"a" * 32
-        write = self.enterContext(patch("builtins.open"))
-        random = self.enterContext(patch.object(hardware.os, "urandom", return_value=b"a" * 32))
         name = self.enterContext(patch.object(hardware.socket, "gethostname", return_value="private-node"))
         first = hardware._host_id()
-        write.return_value.__enter__.return_value.write.assert_called_once_with(b"a" * 32)
-        write.side_effect = FileExistsError
         self.assertRegex(first, "^[0-9a-f]{64}$")
+        self.assertEqual(self.key.stat().st_size, 32)
         self.assertEqual(hardware._host_id(), first)
         name.return_value = "other-node"
         self.assertNotEqual(hardware._host_id(), first)
         name.return_value = "private-node"
-        read.return_value = b"b" * 32
+        self.key.write_bytes(b"b" * 32)
         self.assertNotEqual(hardware._host_id(), first)
-        random.assert_called_once_with(32)
-        read.return_value = b"short"
+        self.key.write_bytes(b"short")
         with self.assertRaisesRegex(RuntimeError, "Cannot verify benchmark host"):
             hardware._host_id()
-        write.side_effect = PermissionError("private-path")
-        with self.assertRaises(RuntimeError) as exc:
-            hardware._host_id()
+        self.assertEqual(self.key.read_bytes(), b"short")
+
+    def test_interrupted_first_launch_does_not_publish_partial_key(self):
+        with patch.object(hardware.os, "fsync", side_effect=OSError("private-path")):
+            with self.assertRaises(RuntimeError) as exc:
+                hardware._host_id()
         self.assertNotIn("private-path", str(exc.exception))
+        self.assertFalse(list(self.root.iterdir()))
+        self.assertTrue(hardware._host_id())
 
     def test_cuda_ordinal_remapping_changes_cache_identity(self):
         loader = "WinDLL" if os.name == "nt" else "CDLL"
@@ -43,9 +48,17 @@ class Identity(unittest.TestCase):
             buffer.value = location
             return 0
         driver.cuDeviceGetPCIBusId.side_effect = locate
+        def uuid(buffer, device):
+            buffer.raw = partition
+            return 0
+        partition = b"a" * 16
+        driver.cuDeviceGetUuid_v2.side_effect = uuid
         location = b"0000:01:00.0"
         first = hardware.cuda()
         self.assertEqual(first["pci_bus_id"], location.decode())
+        partition = b"b" * 16
+        self.assertNotEqual(first, hardware.cuda())
+        partition = b"a" * 16
         location = b"0000:02:00.0"
         self.assertNotEqual(first, hardware.cuda())
         location = b""

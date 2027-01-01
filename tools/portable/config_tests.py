@@ -61,6 +61,7 @@ class Configuration(unittest.TestCase):
             args = arguments([])
             self.assertEqual(args.models, ["one"])
             self.assertTrue(args.resume)
+            self.assertEqual(arguments(["--resume"]).models, ["one"])
             self.configure(models="one", resume=False)
             self.assertFalse(arguments([]).resume)
             (self.root / config.DEFAULT).write_text('{"models": "two", "output": "-"}')
