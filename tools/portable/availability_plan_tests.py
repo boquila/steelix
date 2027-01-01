@@ -46,7 +46,6 @@ class AvailabilityPlan(SimulatedWorkers):
         self.assertFalse(self.calls)
 
     @patch.object(runner, "API", "Metal")
-    @patch("sys.platform", "darwin")
     def test_cross_platform_sidecar_plan_and_bare_launch_agree(self):
         self.host.pop("cuda")
         requested = ["steelix-cuda", "steelix-cpu", "steelix-vulkan", "ort-vulkan", "ort-cuda"]
