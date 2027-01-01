@@ -53,6 +53,8 @@ fn direct_compile_rejects_bad_storage_and_sources() {
         assert!(cpu.compile(&p).is_err());
         #[cfg(feature = "wgpu")]
         assert!(crate::gpu::Wgpu.compile(&p).is_err());
+        #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
+        assert!(crate::cuda::Cuda.compile(&p).is_err());
         assert!(cpu.compile_owned(p).is_err());
     };
     for src in [vec![], vec![0, 0], vec![1], vec![usize::MAX]] {

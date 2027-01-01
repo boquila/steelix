@@ -1,0 +1,931 @@
+phase,model,batch,steelix_backend,metric,unit,better,main_e1d5c50,branch_6100b83,branch_minus_main,change_percent,outcome,paired_outcomes
+initial,yolo26n-seg,1,CPU,samples_per_second,inputs/s,higher,198.57799660920415,197.82086215136422,-0.7571344578399248,-0.38127812283751394,loss,loss gain
+initial,yolo26n-seg,1,CPU,load_ms,ms,lower,7.08315,7.1080000000000005,0.024850000000000705,0.35083260978521214,loss,loss gain
+initial,yolo26n-seg,1,CPU,load_first_ms,ms,lower,14.42535,14.087900000000001,-0.3374499999999987,-2.3392846620705843,gain,loss gain
+initial,yolo26n-seg,1,CPU,mean_ms,ms,lower,5.0358175,5.054942499999999,0.01912499999999895,0.37977944991054446,loss,loss gain
+initial,yolo26n-seg,1,CPU,median_ms,ms,lower,5.031625,5.02915,-0.002475000000000449,-0.04918888033190738,gain,loss gain
+initial,yolo26n-seg,1,CPU,p95_ms,ms,lower,5.07605,5.20195,0.12589999999999968,2.480275016991551,loss,loss gain
+initial,yolo26n-seg,1,CPU,p99_ms,ms,lower,5.130800000000001,5.27475,0.14394999999999936,2.80560536368597,loss,loss gain
+initial,yolo26n-seg,1,CPU,ram,MiB,lower,48.88671875,48.7265625,-0.16015625,-0.3276068717538938,gain,
+initial,yolo26n-seg,1,CPU,asan_requests_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+initial,yolo26n-seg,1,CPU,asan_frees_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+initial,yolo26n-seg,1,CPU,asan_requested_bytes_per_call,bytes/call,lower,0.0,0.0,0.0,,tie,
+initial,yolo26n-seg,1,CPU,rust_allocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+initial,yolo26n-seg,1,CPU,rust_reallocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+initial,yolo26n-seg,1,CPU,rust_deallocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+initial,yolo26n-seg,1,CPU,rust_bytes_allocated_per_call,bytes/call,lower,0.0,0.0,0.0,,tie,
+initial,yolo26n-seg,1,WGPU (Vulkan HAL),samples_per_second,inputs/s,higher,752.0988755552228,753.5574145366404,1.4585389814176324,0.193929153309913,gain,loss gain
+initial,yolo26n-seg,1,WGPU (Vulkan HAL),load_ms,ms,lower,125.7645,125.54645,-0.21805000000000518,-0.17337961030339244,gain,gain loss
+initial,yolo26n-seg,1,WGPU (Vulkan HAL),load_first_ms,ms,lower,127.25765000000001,127.0224,-0.23525000000000773,-0.18486118516254368,gain,gain loss
+initial,yolo26n-seg,1,WGPU (Vulkan HAL),mean_ms,ms,lower,1.3295400000000002,1.3269525,-0.002587500000000187,-0.19461618304076334,gain,loss gain
+initial,yolo26n-seg,1,WGPU (Vulkan HAL),median_ms,ms,lower,1.3280750000000001,1.327125,-0.0009500000000000064,-0.07153210473805904,gain,gain gain
+initial,yolo26n-seg,1,WGPU (Vulkan HAL),p95_ms,ms,lower,1.35225,1.33515,-0.017099999999999893,-1.2645590682196284,gain,gain gain
+initial,yolo26n-seg,1,WGPU (Vulkan HAL),p99_ms,ms,lower,1.35315,1.34795,-0.0052000000000000934,-0.38428851199054925,gain,loss gain
+initial,yolo26n-seg,1,WGPU (Vulkan HAL),ram,MiB,lower,97.6953125,98.50390625,0.80859375,0.8276689324270281,loss,
+initial,yolo26n-seg,1,WGPU (Vulkan HAL),vram,MiB,lower,67.234375,67.234375,0.0,0.0,tie,
+initial,yolo26n-seg,1,WGPU (Vulkan HAL),asan_requests_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+initial,yolo26n-seg,1,WGPU (Vulkan HAL),asan_frees_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+initial,yolo26n-seg,1,WGPU (Vulkan HAL),asan_requested_bytes_per_call,bytes/call,lower,0.0,0.0,0.0,,tie,
+initial,yolo26n-seg,1,WGPU (Vulkan HAL),rust_allocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+initial,yolo26n-seg,1,WGPU (Vulkan HAL),rust_reallocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+initial,yolo26n-seg,1,WGPU (Vulkan HAL),rust_deallocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+initial,yolo26n-seg,1,WGPU (Vulkan HAL),rust_bytes_allocated_per_call,bytes/call,lower,0.0,0.0,0.0,,tie,
+initial,yolo26n-seg,4,CPU,samples_per_second,inputs/s,higher,216.28656829638658,217.19313992957171,0.9065716331851377,0.4191529970288377,gain,gain gain
+initial,yolo26n-seg,4,CPU,load_ms,ms,lower,6.734,6.75445,0.0204500000000003,0.3036828036828032,loss,gain loss
+initial,yolo26n-seg,4,CPU,load_first_ms,ms,lower,28.378,30.0089,1.6309000000000005,5.747057579815351,loss,loss loss
+initial,yolo26n-seg,4,CPU,mean_ms,ms,lower,18.4940725,18.4176575,-0.07641500000000079,-0.41318644122326775,gain,gain gain
+initial,yolo26n-seg,4,CPU,median_ms,ms,lower,18.464199999999998,18.405099999999997,-0.05910000000000082,-0.3200788552983669,gain,gain loss
+initial,yolo26n-seg,4,CPU,p95_ms,ms,lower,18.73375,18.55375,-0.17999999999999972,-0.9608327216921286,gain,gain gain
+initial,yolo26n-seg,4,CPU,p99_ms,ms,lower,18.7992,18.65075,-0.14845000000000041,-0.7896612621813737,gain,gain gain
+initial,yolo26n-seg,4,CPU,ram,MiB,lower,106.9296875,106.51953125,-0.41015625,-0.38357565573171604,gain,
+initial,yolo26n-seg,4,CPU,asan_requests_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+initial,yolo26n-seg,4,CPU,asan_frees_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+initial,yolo26n-seg,4,CPU,asan_requested_bytes_per_call,bytes/call,lower,0.0,0.0,0.0,,tie,
+initial,yolo26n-seg,4,CPU,rust_allocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+initial,yolo26n-seg,4,CPU,rust_reallocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+initial,yolo26n-seg,4,CPU,rust_deallocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+initial,yolo26n-seg,4,CPU,rust_bytes_allocated_per_call,bytes/call,lower,0.0,0.0,0.0,,tie,
+initial,yolo26n-seg,4,WGPU (Vulkan HAL),samples_per_second,inputs/s,higher,1099.9860346074574,1108.5672631894129,8.581228581955429,0.7801215935453021,gain,gain loss
+initial,yolo26n-seg,4,WGPU (Vulkan HAL),load_ms,ms,lower,134.97514999999999,128.8455,-6.129649999999998,-4.541317420280699,gain,gain gain
+initial,yolo26n-seg,4,WGPU (Vulkan HAL),load_first_ms,ms,lower,138.8606,132.82115,-6.039450000000016,-4.349289863359385,gain,gain gain
+initial,yolo26n-seg,4,WGPU (Vulkan HAL),mean_ms,ms,lower,3.6372600000000004,3.6083499999999997,-0.028910000000000657,-0.7948290746331188,gain,gain loss
+initial,yolo26n-seg,4,WGPU (Vulkan HAL),median_ms,ms,lower,3.629625,3.6243,-0.005325000000000024,-0.1467093708027667,gain,gain loss
+initial,yolo26n-seg,4,WGPU (Vulkan HAL),p95_ms,ms,lower,3.71075,3.6683,-0.0424500000000001,-1.1439735902445625,gain,gain gain
+initial,yolo26n-seg,4,WGPU (Vulkan HAL),p99_ms,ms,lower,3.7277,3.69705,-0.030650000000000066,-0.8222228183598523,gain,gain loss
+initial,yolo26n-seg,4,WGPU (Vulkan HAL),ram,MiB,lower,129.98828125,127.76953125,-2.21875,-1.7068846350332012,gain,
+initial,yolo26n-seg,4,WGPU (Vulkan HAL),vram,MiB,lower,137.421875,143.359375,5.9375,4.320636725412164,loss,
+initial,yolo26n-seg,4,WGPU (Vulkan HAL),asan_requests_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+initial,yolo26n-seg,4,WGPU (Vulkan HAL),asan_frees_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+initial,yolo26n-seg,4,WGPU (Vulkan HAL),asan_requested_bytes_per_call,bytes/call,lower,0.0,0.0,0.0,,tie,
+initial,yolo26n-seg,4,WGPU (Vulkan HAL),rust_allocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+initial,yolo26n-seg,4,WGPU (Vulkan HAL),rust_reallocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+initial,yolo26n-seg,4,WGPU (Vulkan HAL),rust_deallocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+initial,yolo26n-seg,4,WGPU (Vulkan HAL),rust_bytes_allocated_per_call,bytes/call,lower,0.0,0.0,0.0,,tie,
+initial,yolo26n-seg,8,CPU,samples_per_second,inputs/s,higher,215.48443211133036,214.27493031659526,-1.2095017947351039,-0.5612942813939426,loss,loss gain
+initial,yolo26n-seg,8,CPU,load_ms,ms,lower,6.88365,6.77555,-0.10810000000000031,-1.5703878029824314,gain,gain gain
+initial,yolo26n-seg,8,CPU,load_first_ms,ms,lower,51.89495,50.78125,-1.1137000000000015,-2.1460662357319915,gain,gain loss
+initial,yolo26n-seg,8,CPU,mean_ms,ms,lower,37.128370000000004,37.33509,0.20671999999999713,0.5567710082613253,loss,loss gain
+initial,yolo26n-seg,8,CPU,median_ms,ms,lower,37.10965,37.341499999999996,0.23184999999999434,0.6247701069667766,loss,loss gain
+initial,yolo26n-seg,8,CPU,p95_ms,ms,lower,37.3568,37.4513,0.09450000000000358,0.25296599280453247,loss,loss gain
+initial,yolo26n-seg,8,CPU,p99_ms,ms,lower,37.38145,37.65735,0.27590000000000003,0.7380666079031206,loss,loss gain
+initial,yolo26n-seg,8,CPU,ram,MiB,lower,190.25,190.375,0.125,0.06570302233903647,loss,
+initial,yolo26n-seg,8,CPU,asan_requests_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+initial,yolo26n-seg,8,CPU,asan_frees_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+initial,yolo26n-seg,8,CPU,asan_requested_bytes_per_call,bytes/call,lower,0.0,0.0,0.0,,tie,
+initial,yolo26n-seg,8,CPU,rust_allocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+initial,yolo26n-seg,8,CPU,rust_reallocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+initial,yolo26n-seg,8,CPU,rust_deallocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+initial,yolo26n-seg,8,CPU,rust_bytes_allocated_per_call,bytes/call,lower,0.0,0.0,0.0,,tie,
+initial,yolo26n-seg,8,WGPU (Vulkan HAL),samples_per_second,inputs/s,higher,1169.323383866359,1165.7793852037375,-3.5439986626215614,-0.3030811417542467,loss,loss loss
+initial,yolo26n-seg,8,WGPU (Vulkan HAL),load_ms,ms,lower,147.90505000000002,139.67655000000002,-8.228499999999997,-5.563366497628042,gain,gain gain
+initial,yolo26n-seg,8,WGPU (Vulkan HAL),load_first_ms,ms,lower,154.88235,147.02805,-7.854299999999995,-5.071139481031894,gain,gain gain
+initial,yolo26n-seg,8,WGPU (Vulkan HAL),mean_ms,ms,lower,6.84133,6.862135,0.020805000000000184,0.30410753464604756,loss,loss loss
+initial,yolo26n-seg,8,WGPU (Vulkan HAL),median_ms,ms,lower,6.837275,6.860125,0.022850000000000037,0.33419746902092484,loss,loss loss
+initial,yolo26n-seg,8,WGPU (Vulkan HAL),p95_ms,ms,lower,6.8823,6.90565,0.02334999999999976,0.33927611408977043,loss,loss gain
+initial,yolo26n-seg,8,WGPU (Vulkan HAL),p99_ms,ms,lower,6.8855,6.97185,0.08634999999999948,1.2540846706847741,loss,loss gain
+initial,yolo26n-seg,8,WGPU (Vulkan HAL),ram,MiB,lower,175.1171875,174.08984375,-1.02734375,-0.5866607182690164,gain,
+initial,yolo26n-seg,8,WGPU (Vulkan HAL),vram,MiB,lower,240.609375,240.609375,0.0,0.0,tie,
+initial,yolo26n-seg,8,WGPU (Vulkan HAL),asan_requests_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+initial,yolo26n-seg,8,WGPU (Vulkan HAL),asan_frees_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+initial,yolo26n-seg,8,WGPU (Vulkan HAL),asan_requested_bytes_per_call,bytes/call,lower,0.0,0.0,0.0,,tie,
+initial,yolo26n-seg,8,WGPU (Vulkan HAL),rust_allocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+initial,yolo26n-seg,8,WGPU (Vulkan HAL),rust_reallocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+initial,yolo26n-seg,8,WGPU (Vulkan HAL),rust_deallocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+initial,yolo26n-seg,8,WGPU (Vulkan HAL),rust_bytes_allocated_per_call,bytes/call,lower,0.0,0.0,0.0,,tie,
+initial,SpeciesNetv4.0.0a,1,CPU,samples_per_second,inputs/s,higher,36.72948787456697,37.188022644569486,0.4585347700025153,1.2484104640076543,gain,gain gain
+initial,SpeciesNetv4.0.0a,1,CPU,load_ms,ms,lower,95.2184,95.9297,0.7112999999999943,0.7470194836292077,loss,gain loss
+initial,SpeciesNetv4.0.0a,1,CPU,load_first_ms,ms,lower,123.9154,124.5899,0.6744999999999948,0.5443229816471495,loss,gain loss
+initial,SpeciesNetv4.0.0a,1,CPU,mean_ms,ms,lower,27.2265375,26.8905075,-0.33603000000000094,-1.2342002724364032,gain,gain gain
+initial,SpeciesNetv4.0.0a,1,CPU,median_ms,ms,lower,27.144750000000002,26.895274999999998,-0.2494750000000039,-0.919054329106006,gain,gain gain
+initial,SpeciesNetv4.0.0a,1,CPU,p95_ms,ms,lower,27.36335,27.0541,-0.30925000000000225,-1.1301613289308565,gain,gain gain
+initial,SpeciesNetv4.0.0a,1,CPU,p99_ms,ms,lower,28.866500000000002,27.11195,-1.7545500000000018,-6.07815287617135,gain,gain gain
+initial,SpeciesNetv4.0.0a,1,CPU,ram,MiB,lower,257.27734375,257.1015625,-0.17578125,-0.06832364149825798,gain,
+initial,SpeciesNetv4.0.0a,1,CPU,asan_requests_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+initial,SpeciesNetv4.0.0a,1,CPU,asan_frees_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+initial,SpeciesNetv4.0.0a,1,CPU,asan_requested_bytes_per_call,bytes/call,lower,0.0,0.0,0.0,,tie,
+initial,SpeciesNetv4.0.0a,1,CPU,rust_allocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+initial,SpeciesNetv4.0.0a,1,CPU,rust_reallocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+initial,SpeciesNetv4.0.0a,1,CPU,rust_deallocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+initial,SpeciesNetv4.0.0a,1,CPU,rust_bytes_allocated_per_call,bytes/call,lower,0.0,0.0,0.0,,tie,
+initial,SpeciesNetv4.0.0a,1,WGPU (Vulkan HAL),samples_per_second,inputs/s,higher,165.6676163849507,166.0907688691711,0.4231524842203953,0.25542257047819206,gain,gain gain
+initial,SpeciesNetv4.0.0a,1,WGPU (Vulkan HAL),load_ms,ms,lower,150.7314,157.1049,6.373499999999979,4.228382407381592,loss,loss gain
+initial,SpeciesNetv4.0.0a,1,WGPU (Vulkan HAL),load_first_ms,ms,lower,156.6612,163.0392,6.377999999999986,4.07120588888632,loss,loss gain
+initial,SpeciesNetv4.0.0a,1,WGPU (Vulkan HAL),mean_ms,ms,lower,6.036054999999999,6.020675000000001,-0.015379999999998617,-0.2548021845393822,gain,gain gain
+initial,SpeciesNetv4.0.0a,1,WGPU (Vulkan HAL),median_ms,ms,lower,6.0173000000000005,6.018549999999999,0.0012499999999988631,0.020773436591148275,loss,loss gain
+initial,SpeciesNetv4.0.0a,1,WGPU (Vulkan HAL),p95_ms,ms,lower,6.070399999999999,6.04615,-0.02424999999999944,-0.39947944122297185,gain,gain gain
+initial,SpeciesNetv4.0.0a,1,WGPU (Vulkan HAL),p99_ms,ms,lower,6.33155,6.05755,-0.274,-4.327534332035599,gain,gain gain
+initial,SpeciesNetv4.0.0a,1,WGPU (Vulkan HAL),ram,MiB,lower,281.9296875,281.05859375,-0.87109375,-0.3089755313547826,gain,
+initial,SpeciesNetv4.0.0a,1,WGPU (Vulkan HAL),vram,MiB,lower,266.109375,266.109375,0.0,0.0,tie,
+initial,SpeciesNetv4.0.0a,1,WGPU (Vulkan HAL),asan_requests_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+initial,SpeciesNetv4.0.0a,1,WGPU (Vulkan HAL),asan_frees_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+initial,SpeciesNetv4.0.0a,1,WGPU (Vulkan HAL),asan_requested_bytes_per_call,bytes/call,lower,0.0,0.0,0.0,,tie,
+initial,SpeciesNetv4.0.0a,1,WGPU (Vulkan HAL),rust_allocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+initial,SpeciesNetv4.0.0a,1,WGPU (Vulkan HAL),rust_reallocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+initial,SpeciesNetv4.0.0a,1,WGPU (Vulkan HAL),rust_deallocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+initial,SpeciesNetv4.0.0a,1,WGPU (Vulkan HAL),rust_bytes_allocated_per_call,bytes/call,lower,0.0,0.0,0.0,,tie,
+initial,SpeciesNetv4.0.0a,4,CPU,samples_per_second,inputs/s,higher,41.97330064999005,42.08474060194048,0.11143995195043033,0.26550199823385245,gain,loss gain
+initial,SpeciesNetv4.0.0a,4,CPU,load_ms,ms,lower,96.4867,96.3571,-0.12959999999999638,-0.13431903049849758,gain,gain gain
+initial,SpeciesNetv4.0.0a,4,CPU,load_first_ms,ms,lower,192.0726,193.05575,0.9831499999999949,0.5118637431887674,loss,loss gain
+initial,SpeciesNetv4.0.0a,4,CPU,mean_ms,ms,lower,95.3008275,95.04621,-0.25461749999999483,-0.2671723915513735,gain,loss gain
+initial,SpeciesNetv4.0.0a,4,CPU,median_ms,ms,lower,95.118975,95.01910000000001,-0.09987499999999727,-0.10500008016276485,gain,loss gain
+initial,SpeciesNetv4.0.0a,4,CPU,p95_ms,ms,lower,96.2577,95.39185,-0.8658499999999947,-0.8995124545880473,gain,gain gain
+initial,SpeciesNetv4.0.0a,4,CPU,p99_ms,ms,lower,98.04965,95.65775,-2.391900000000007,-2.4394783663174824,gain,gain gain
+initial,SpeciesNetv4.0.0a,4,CPU,ram,MiB,lower,286.9296875,286.49609375,-0.43359375,-0.15111498352710084,gain,
+initial,SpeciesNetv4.0.0a,4,CPU,asan_requests_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+initial,SpeciesNetv4.0.0a,4,CPU,asan_frees_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+initial,SpeciesNetv4.0.0a,4,CPU,asan_requested_bytes_per_call,bytes/call,lower,0.0,0.0,0.0,,tie,
+initial,SpeciesNetv4.0.0a,4,CPU,rust_allocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+initial,SpeciesNetv4.0.0a,4,CPU,rust_reallocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+initial,SpeciesNetv4.0.0a,4,CPU,rust_deallocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+initial,SpeciesNetv4.0.0a,4,CPU,rust_bytes_allocated_per_call,bytes/call,lower,0.0,0.0,0.0,,tie,
+initial,SpeciesNetv4.0.0a,4,WGPU (Vulkan HAL),samples_per_second,inputs/s,higher,340.2814559143653,340.6419076281157,0.3604517137503649,0.10592752190441423,gain,gain gain
+initial,SpeciesNetv4.0.0a,4,WGPU (Vulkan HAL),load_ms,ms,lower,154.2111,151.1748,-3.036299999999983,-1.9689244159467045,gain,gain gain
+initial,SpeciesNetv4.0.0a,4,WGPU (Vulkan HAL),load_first_ms,ms,lower,166.02415000000002,162.98020000000002,-3.0439499999999953,-1.8334380871698475,gain,gain gain
+initial,SpeciesNetv4.0.0a,4,WGPU (Vulkan HAL),mean_ms,ms,lower,11.754835,11.742329999999999,-0.012505000000000877,-0.10638175695363294,gain,gain gain
+initial,SpeciesNetv4.0.0a,4,WGPU (Vulkan HAL),median_ms,ms,lower,11.755725,11.736725,-0.019000000000000128,-0.16162337924713333,gain,gain gain
+initial,SpeciesNetv4.0.0a,4,WGPU (Vulkan HAL),p95_ms,ms,lower,11.80925,11.8125,0.003249999999999531,0.027520799373359495,loss,gain loss
+initial,SpeciesNetv4.0.0a,4,WGPU (Vulkan HAL),p99_ms,ms,lower,11.8215,11.827,0.005499999999999616,0.046525398638075366,loss,gain loss
+initial,SpeciesNetv4.0.0a,4,WGPU (Vulkan HAL),ram,MiB,lower,289.2578125,289.59375,0.3359375,0.11613774476704197,loss,
+initial,SpeciesNetv4.0.0a,4,WGPU (Vulkan HAL),vram,MiB,lower,332.046875,332.046875,0.0,0.0,tie,
+initial,SpeciesNetv4.0.0a,4,WGPU (Vulkan HAL),asan_requests_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+initial,SpeciesNetv4.0.0a,4,WGPU (Vulkan HAL),asan_frees_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+initial,SpeciesNetv4.0.0a,4,WGPU (Vulkan HAL),asan_requested_bytes_per_call,bytes/call,lower,0.0,0.0,0.0,,tie,
+initial,SpeciesNetv4.0.0a,4,WGPU (Vulkan HAL),rust_allocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+initial,SpeciesNetv4.0.0a,4,WGPU (Vulkan HAL),rust_reallocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+initial,SpeciesNetv4.0.0a,4,WGPU (Vulkan HAL),rust_deallocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+initial,SpeciesNetv4.0.0a,4,WGPU (Vulkan HAL),rust_bytes_allocated_per_call,bytes/call,lower,0.0,0.0,0.0,,tie,
+initial,SpeciesNetv4.0.0a,8,CPU,samples_per_second,inputs/s,higher,43.07836202668175,43.068688601355205,-0.009673425326546692,-0.022455415831634795,loss,gain loss
+initial,SpeciesNetv4.0.0a,8,CPU,load_ms,ms,lower,96.98405,96.3888,-0.595249999999993,-0.6137607163239633,gain,loss gain
+initial,SpeciesNetv4.0.0a,8,CPU,load_first_ms,ms,lower,283.62255,282.24885,-1.3736999999999853,-0.48434089602535924,gain,gain gain
+initial,SpeciesNetv4.0.0a,8,CPU,mean_ms,ms,lower,185.707945,185.75162,0.04367500000000746,0.023518110654885405,loss,gain loss
+initial,SpeciesNetv4.0.0a,8,CPU,median_ms,ms,lower,185.56595,185.49984999999998,-0.06610000000000582,-0.03562075908861706,gain,gain loss
+initial,SpeciesNetv4.0.0a,8,CPU,p95_ms,ms,lower,186.5225,186.87144999999998,0.34894999999997367,0.18708198742778404,loss,gain loss
+initial,SpeciesNetv4.0.0a,8,CPU,p99_ms,ms,lower,186.87455,187.5452,0.6706499999999949,0.35887711836630753,loss,gain loss
+initial,SpeciesNetv4.0.0a,8,CPU,ram,MiB,lower,328.18359375,328.22265625,0.0390625,0.011902636433980263,loss,
+initial,SpeciesNetv4.0.0a,8,CPU,asan_requests_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+initial,SpeciesNetv4.0.0a,8,CPU,asan_frees_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+initial,SpeciesNetv4.0.0a,8,CPU,asan_requested_bytes_per_call,bytes/call,lower,0.0,0.0,0.0,,tie,
+initial,SpeciesNetv4.0.0a,8,CPU,rust_allocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+initial,SpeciesNetv4.0.0a,8,CPU,rust_reallocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+initial,SpeciesNetv4.0.0a,8,CPU,rust_deallocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+initial,SpeciesNetv4.0.0a,8,CPU,rust_bytes_allocated_per_call,bytes/call,lower,0.0,0.0,0.0,,tie,
+initial,SpeciesNetv4.0.0a,8,WGPU (Vulkan HAL),samples_per_second,inputs/s,higher,396.3843547264622,396.6311665067916,0.24681178032938078,0.06226577244696774,gain,gain loss
+initial,SpeciesNetv4.0.0a,8,WGPU (Vulkan HAL),load_ms,ms,lower,162.40735,165.02445,2.6170999999999935,1.6114418466898206,loss,gain loss
+initial,SpeciesNetv4.0.0a,8,WGPU (Vulkan HAL),load_first_ms,ms,lower,182.53865000000002,185.13145,2.5927999999999827,1.420411512849462,loss,gain loss
+initial,SpeciesNetv4.0.0a,8,WGPU (Vulkan HAL),mean_ms,ms,lower,20.18211,20.169805,-0.012305000000001343,-0.06096983912980969,gain,gain loss
+initial,SpeciesNetv4.0.0a,8,WGPU (Vulkan HAL),median_ms,ms,lower,20.1689,20.162525000000002,-0.006374999999998465,-0.03160806985010867,gain,gain loss
+initial,SpeciesNetv4.0.0a,8,WGPU (Vulkan HAL),p95_ms,ms,lower,20.32135,20.24775,-0.073599999999999,-0.36218066220993217,gain,gain loss
+initial,SpeciesNetv4.0.0a,8,WGPU (Vulkan HAL),p99_ms,ms,lower,20.42145,20.318550000000002,-0.10289999999999822,-0.5038819476579692,gain,gain loss
+initial,SpeciesNetv4.0.0a,8,WGPU (Vulkan HAL),ram,MiB,lower,299.69921875,300.34375,0.64453125,0.2150593694198566,loss,
+initial,SpeciesNetv4.0.0a,8,WGPU (Vulkan HAL),vram,MiB,lower,420.421875,420.421875,0.0,0.0,tie,
+initial,SpeciesNetv4.0.0a,8,WGPU (Vulkan HAL),asan_requests_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+initial,SpeciesNetv4.0.0a,8,WGPU (Vulkan HAL),asan_frees_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+initial,SpeciesNetv4.0.0a,8,WGPU (Vulkan HAL),asan_requested_bytes_per_call,bytes/call,lower,0.0,0.0,0.0,,tie,
+initial,SpeciesNetv4.0.0a,8,WGPU (Vulkan HAL),rust_allocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+initial,SpeciesNetv4.0.0a,8,WGPU (Vulkan HAL),rust_reallocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+initial,SpeciesNetv4.0.0a,8,WGPU (Vulkan HAL),rust_deallocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+initial,SpeciesNetv4.0.0a,8,WGPU (Vulkan HAL),rust_bytes_allocated_per_call,bytes/call,lower,0.0,0.0,0.0,,tie,
+initial,dinov3-vits16,1,CPU,samples_per_second,inputs/s,higher,216.31664035339423,216.93162305880145,0.6149827054072148,0.2842974559897682,gain,loss gain
+initial,dinov3-vits16,1,CPU,load_ms,ms,lower,20.937350000000002,21.2872,0.34984999999999644,1.6709373440287223,loss,loss loss
+initial,dinov3-vits16,1,CPU,load_first_ms,ms,lower,26.084699999999998,26.20465,0.11995000000000289,0.4598481101948826,loss,gain loss
+initial,dinov3-vits16,1,CPU,mean_ms,ms,lower,4.6228075,4.6096225,-0.013185000000000002,-0.2852162890191745,gain,loss gain
+initial,dinov3-vits16,1,CPU,median_ms,ms,lower,4.615325,4.592325000000001,-0.022999999999999687,-0.4983397702220227,gain,gain gain
+initial,dinov3-vits16,1,CPU,p95_ms,ms,lower,4.7051,4.72935,0.024250000000000327,0.515398184948257,loss,loss loss
+initial,dinov3-vits16,1,CPU,p99_ms,ms,lower,4.736750000000001,4.73025,-0.0065000000000008384,-0.1372248904840001,gain,loss gain
+initial,dinov3-vits16,1,CPU,ram,MiB,lower,95.81640625,96.14453125,0.328125,0.3424517917566927,loss,
+initial,dinov3-vits16,1,CPU,asan_requests_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+initial,dinov3-vits16,1,CPU,asan_frees_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+initial,dinov3-vits16,1,CPU,asan_requested_bytes_per_call,bytes/call,lower,0.0,0.0,0.0,,tie,
+initial,dinov3-vits16,1,CPU,rust_allocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+initial,dinov3-vits16,1,CPU,rust_reallocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+initial,dinov3-vits16,1,CPU,rust_deallocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+initial,dinov3-vits16,1,CPU,rust_bytes_allocated_per_call,bytes/call,lower,0.0,0.0,0.0,,tie,
+initial,dinov3-vits16,1,WGPU (Vulkan HAL),samples_per_second,inputs/s,higher,939.222496668666,945.5959316500878,6.373434981421724,0.6785862779083551,gain,gain gain
+initial,dinov3-vits16,1,WGPU (Vulkan HAL),load_ms,ms,lower,134.95735000000002,128.74960000000002,-6.207750000000004,-4.599786525150352,gain,gain gain
+initial,dinov3-vits16,1,WGPU (Vulkan HAL),load_first_ms,ms,lower,136.10635,129.89405,-6.212299999999999,-4.564298432806401,gain,gain gain
+initial,dinov3-vits16,1,WGPU (Vulkan HAL),mean_ms,ms,lower,1.0646,1.057415,-0.007184999999999997,-0.6749013714070995,gain,gain gain
+initial,dinov3-vits16,1,WGPU (Vulkan HAL),median_ms,ms,lower,1.062075,1.05585,-0.006225000000000147,-0.5861167996610517,gain,gain gain
+initial,dinov3-vits16,1,WGPU (Vulkan HAL),p95_ms,ms,lower,1.08135,1.06885,-0.012499999999999956,-1.1559624543394764,gain,gain gain
+initial,dinov3-vits16,1,WGPU (Vulkan HAL),p99_ms,ms,lower,1.0984500000000001,1.0751499999999998,-0.02330000000000032,-2.12117074058904,gain,gain gain
+initial,dinov3-vits16,1,WGPU (Vulkan HAL),ram,MiB,lower,145.87109375,150.1015625,4.23046875,2.900141927536626,loss,
+initial,dinov3-vits16,1,WGPU (Vulkan HAL),vram,MiB,lower,102.234375,102.234375,0.0,0.0,tie,
+initial,dinov3-vits16,1,WGPU (Vulkan HAL),asan_requests_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+initial,dinov3-vits16,1,WGPU (Vulkan HAL),asan_frees_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+initial,dinov3-vits16,1,WGPU (Vulkan HAL),asan_requested_bytes_per_call,bytes/call,lower,0.0,0.0,0.0,,tie,
+initial,dinov3-vits16,1,WGPU (Vulkan HAL),rust_allocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+initial,dinov3-vits16,1,WGPU (Vulkan HAL),rust_reallocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+initial,dinov3-vits16,1,WGPU (Vulkan HAL),rust_deallocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+initial,dinov3-vits16,1,WGPU (Vulkan HAL),rust_bytes_allocated_per_call,bytes/call,lower,0.0,0.0,0.0,,tie,
+initial,dinov3-vits16,4,CPU,samples_per_second,inputs/s,higher,236.4462207986836,238.59792636386243,2.1517055651788155,0.9100190131652974,gain,gain gain
+initial,dinov3-vits16,4,CPU,load_ms,ms,lower,21.411250000000003,21.32245,-0.08880000000000265,-0.4147352443225061,gain,gain loss
+initial,dinov3-vits16,4,CPU,load_first_ms,ms,lower,40.1728,39.4923,-0.6805000000000021,-1.693932212840532,gain,gain loss
+initial,dinov3-vits16,4,CPU,mean_ms,ms,lower,16.917257499999998,16.7670925,-0.15016499999999766,-0.8876438749011006,gain,gain gain
+initial,dinov3-vits16,4,CPU,median_ms,ms,lower,16.908825,16.740850000000002,-0.16797499999999843,-0.9934161599046587,gain,gain gain
+initial,dinov3-vits16,4,CPU,p95_ms,ms,lower,17.05825,17.0084,-0.049849999999999284,-0.292233963038413,gain,gain loss
+initial,dinov3-vits16,4,CPU,p99_ms,ms,lower,17.1353,17.2253,0.08999999999999986,0.5252315395703588,loss,gain loss
+initial,dinov3-vits16,4,CPU,ram,MiB,lower,103.125,102.875,-0.25,-0.24242424242424399,gain,
+initial,dinov3-vits16,4,CPU,asan_requests_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+initial,dinov3-vits16,4,CPU,asan_frees_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+initial,dinov3-vits16,4,CPU,asan_requested_bytes_per_call,bytes/call,lower,0.0,0.0,0.0,,tie,
+initial,dinov3-vits16,4,CPU,rust_allocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+initial,dinov3-vits16,4,CPU,rust_reallocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+initial,dinov3-vits16,4,CPU,rust_deallocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+initial,dinov3-vits16,4,CPU,rust_bytes_allocated_per_call,bytes/call,lower,0.0,0.0,0.0,,tie,
+initial,dinov3-vits16,4,WGPU (Vulkan HAL),samples_per_second,inputs/s,higher,2125.302661872872,2103.60675730719,-21.695904565681758,-1.0208383471633553,loss,loss loss
+initial,dinov3-vits16,4,WGPU (Vulkan HAL),load_ms,ms,lower,137.97424999999998,142.1069,4.132650000000012,2.9952328061214395,loss,loss loss
+initial,dinov3-vits16,4,WGPU (Vulkan HAL),load_first_ms,ms,lower,139.9492,144.11610000000002,4.166900000000027,2.9774375273313725,loss,loss loss
+initial,dinov3-vits16,4,WGPU (Vulkan HAL),mean_ms,ms,lower,1.88197,1.90141,0.019440000000000124,1.0329601428290536,loss,loss loss
+initial,dinov3-vits16,4,WGPU (Vulkan HAL),median_ms,ms,lower,1.8805999999999998,1.8979249999999999,0.017325000000000035,0.9212485377007251,loss,loss loss
+initial,dinov3-vits16,4,WGPU (Vulkan HAL),p95_ms,ms,lower,1.8955,1.919,0.023500000000000076,1.239778422579807,loss,loss loss
+initial,dinov3-vits16,4,WGPU (Vulkan HAL),p99_ms,ms,lower,1.9013499999999999,1.9358,0.03445000000000009,1.8118705130565127,loss,loss loss
+initial,dinov3-vits16,4,WGPU (Vulkan HAL),ram,MiB,lower,151.43359375,148.32421875,-3.109375,-2.053292748987545,gain,
+initial,dinov3-vits16,4,WGPU (Vulkan HAL),vram,MiB,lower,107.546875,107.546875,0.0,0.0,tie,
+initial,dinov3-vits16,4,WGPU (Vulkan HAL),asan_requests_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+initial,dinov3-vits16,4,WGPU (Vulkan HAL),asan_frees_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+initial,dinov3-vits16,4,WGPU (Vulkan HAL),asan_requested_bytes_per_call,bytes/call,lower,0.0,0.0,0.0,,tie,
+initial,dinov3-vits16,4,WGPU (Vulkan HAL),rust_allocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+initial,dinov3-vits16,4,WGPU (Vulkan HAL),rust_reallocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+initial,dinov3-vits16,4,WGPU (Vulkan HAL),rust_deallocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+initial,dinov3-vits16,4,WGPU (Vulkan HAL),rust_bytes_allocated_per_call,bytes/call,lower,0.0,0.0,0.0,,tie,
+initial,dinov3-vits16,8,CPU,samples_per_second,inputs/s,higher,235.6526207685567,234.32143845321605,-1.3311823153406408,-0.5648917932671971,loss,loss gain
+initial,dinov3-vits16,8,CPU,load_ms,ms,lower,22.1927,22.32595,0.1332500000000003,0.6004226615058172,loss,loss gain
+initial,dinov3-vits16,8,CPU,load_first_ms,ms,lower,58.85495,59.5512,0.6962499999999991,1.1829931042333763,loss,loss gain
+initial,dinov3-vits16,8,CPU,mean_ms,ms,lower,33.9534525,34.1408025,0.18735000000000213,0.551784829539792,loss,loss gain
+initial,dinov3-vits16,8,CPU,median_ms,ms,lower,33.849675,34.027325000000005,0.17765000000000697,0.5248204007867407,loss,loss gain
+initial,dinov3-vits16,8,CPU,p95_ms,ms,lower,35.025800000000004,34.9256,-0.10020000000000095,-0.2860748362635612,gain,loss gain
+initial,dinov3-vits16,8,CPU,p99_ms,ms,lower,35.096999999999994,35.2292,0.13220000000000454,0.3766703706869601,loss,loss gain
+initial,dinov3-vits16,8,CPU,ram,MiB,lower,112.50390625,112.55859375,0.0546875,0.04860942328390738,loss,
+initial,dinov3-vits16,8,CPU,asan_requests_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+initial,dinov3-vits16,8,CPU,asan_frees_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+initial,dinov3-vits16,8,CPU,asan_requested_bytes_per_call,bytes/call,lower,0.0,0.0,0.0,,tie,
+initial,dinov3-vits16,8,CPU,rust_allocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+initial,dinov3-vits16,8,CPU,rust_reallocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+initial,dinov3-vits16,8,CPU,rust_deallocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+initial,dinov3-vits16,8,CPU,rust_bytes_allocated_per_call,bytes/call,lower,0.0,0.0,0.0,,tie,
+initial,dinov3-vits16,8,WGPU (Vulkan HAL),samples_per_second,inputs/s,higher,2479.6745304977267,2485.781604891898,6.107074394171377,0.24628532168475825,gain,gain gain
+initial,dinov3-vits16,8,WGPU (Vulkan HAL),load_ms,ms,lower,124.8938,129.85465,4.9608499999999935,3.972054657637125,loss,loss loss
+initial,dinov3-vits16,8,WGPU (Vulkan HAL),load_first_ms,ms,lower,128.2049,133.1288,4.923900000000003,3.840648836354932,loss,loss loss
+initial,dinov3-vits16,8,WGPU (Vulkan HAL),mean_ms,ms,lower,3.22612,3.2182174999999997,-0.007902500000000146,-0.2449536905012928,gain,gain gain
+initial,dinov3-vits16,8,WGPU (Vulkan HAL),median_ms,ms,lower,3.225025,3.2182,-0.006825000000000081,-0.21162626646304972,gain,gain loss
+initial,dinov3-vits16,8,WGPU (Vulkan HAL),p95_ms,ms,lower,3.2614,3.2418,-0.019600000000000062,-0.6009689090574644,gain,gain gain
+initial,dinov3-vits16,8,WGPU (Vulkan HAL),p99_ms,ms,lower,3.2645999999999997,3.2512499999999998,-0.013349999999999973,-0.40893218158426503,gain,gain gain
+initial,dinov3-vits16,8,WGPU (Vulkan HAL),ram,MiB,lower,150.40234375,153.30859375,2.90625,1.9323169623146175,loss,
+initial,dinov3-vits16,8,WGPU (Vulkan HAL),vram,MiB,lower,119.546875,119.546875,0.0,0.0,tie,
+initial,dinov3-vits16,8,WGPU (Vulkan HAL),asan_requests_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+initial,dinov3-vits16,8,WGPU (Vulkan HAL),asan_frees_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+initial,dinov3-vits16,8,WGPU (Vulkan HAL),asan_requested_bytes_per_call,bytes/call,lower,0.0,0.0,0.0,,tie,
+initial,dinov3-vits16,8,WGPU (Vulkan HAL),rust_allocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+initial,dinov3-vits16,8,WGPU (Vulkan HAL),rust_reallocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+initial,dinov3-vits16,8,WGPU (Vulkan HAL),rust_deallocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+initial,dinov3-vits16,8,WGPU (Vulkan HAL),rust_bytes_allocated_per_call,bytes/call,lower,0.0,0.0,0.0,,tie,
+initial,perch-v2,1,CPU,samples_per_second,inputs/s,higher,111.34839958702631,114.62640569075164,3.278006103725332,2.9439184720058353,gain,gain gain
+initial,perch-v2,1,CPU,load_ms,ms,lower,111.59095,104.83195,-6.759,-6.056942789715469,gain,gain gain
+initial,perch-v2,1,CPU,load_first_ms,ms,lower,123.70615000000001,116.6383,-7.067850000000007,-5.713418451709962,gain,gain gain
+initial,perch-v2,1,CPU,mean_ms,ms,lower,8.981087500000001,8.7238625,-0.2572250000000018,-2.8640740890232053,gain,gain gain
+initial,perch-v2,1,CPU,median_ms,ms,lower,8.8125,8.707,-0.10549999999999926,-1.1971631205673683,gain,gain gain
+initial,perch-v2,1,CPU,p95_ms,ms,lower,9.5763,8.86805,-0.7082499999999996,-7.395862702713984,gain,gain gain
+initial,perch-v2,1,CPU,p99_ms,ms,lower,10.43815,8.975249999999999,-1.4629000000000012,-14.014935596825119,gain,gain gain
+initial,perch-v2,1,CPU,ram,MiB,lower,414.01953125,413.03125,-0.98828125,-0.23870401645453843,gain,
+initial,perch-v2,1,CPU,asan_requests_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+initial,perch-v2,1,CPU,asan_frees_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+initial,perch-v2,1,CPU,asan_requested_bytes_per_call,bytes/call,lower,0.0,0.0,0.0,,tie,
+initial,perch-v2,1,CPU,rust_allocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+initial,perch-v2,1,CPU,rust_reallocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+initial,perch-v2,1,CPU,rust_deallocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+initial,perch-v2,1,CPU,rust_bytes_allocated_per_call,bytes/call,lower,0.0,0.0,0.0,,tie,
+initial,perch-v2,1,WGPU (Vulkan HAL),samples_per_second,inputs/s,higher,518.2414743961135,519.2473298704001,1.0058554742865908,0.19409011512609986,gain,gain gain
+initial,perch-v2,1,WGPU (Vulkan HAL),load_ms,ms,lower,154.88645000000002,155.22785,0.3413999999999646,0.22041953960463267,loss,loss gain
+initial,perch-v2,1,WGPU (Vulkan HAL),load_first_ms,ms,lower,156.8965,157.2376,0.3410999999999831,0.21740446727618323,loss,loss gain
+initial,perch-v2,1,WGPU (Vulkan HAL),mean_ms,ms,lower,1.9295125,1.9257875,-0.0037249999999999783,-0.19305394497314277,gain,gain gain
+initial,perch-v2,1,WGPU (Vulkan HAL),median_ms,ms,lower,1.929125,1.9254,-0.0037249999999999783,-0.19309272338495775,gain,gain gain
+initial,perch-v2,1,WGPU (Vulkan HAL),p95_ms,ms,lower,1.93695,1.93785,0.0009000000000001229,0.04646480291179422,loss,loss loss
+initial,perch-v2,1,WGPU (Vulkan HAL),p99_ms,ms,lower,1.94465,1.9402,-0.004450000000000065,-0.22883295194507935,gain,gain gain
+initial,perch-v2,1,WGPU (Vulkan HAL),ram,MiB,lower,451.73828125,451.80078125,0.0625,0.013835444679832776,loss,
+initial,perch-v2,1,WGPU (Vulkan HAL),vram,MiB,lower,425.484375,425.484375,0.0,0.0,tie,
+initial,perch-v2,1,WGPU (Vulkan HAL),asan_requests_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+initial,perch-v2,1,WGPU (Vulkan HAL),asan_frees_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+initial,perch-v2,1,WGPU (Vulkan HAL),asan_requested_bytes_per_call,bytes/call,lower,0.0,0.0,0.0,,tie,
+initial,perch-v2,1,WGPU (Vulkan HAL),rust_allocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+initial,perch-v2,1,WGPU (Vulkan HAL),rust_reallocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+initial,perch-v2,1,WGPU (Vulkan HAL),rust_deallocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+initial,perch-v2,1,WGPU (Vulkan HAL),rust_bytes_allocated_per_call,bytes/call,lower,0.0,0.0,0.0,,tie,
+initial,perch-v2,4,CPU,samples_per_second,inputs/s,higher,132.56377524375227,132.06326757420538,-0.5005076695468915,-0.377559909278824,loss,loss gain
+initial,perch-v2,4,CPU,load_ms,ms,lower,116.4982,106.65825000000001,-9.839949999999988,-8.446439515803672,gain,gain gain
+initial,perch-v2,4,CPU,load_first_ms,ms,lower,150.17075,140.1754,-9.995350000000002,-6.6559899314613595,gain,gain gain
+initial,perch-v2,4,CPU,mean_ms,ms,lower,30.175002499999998,30.288125,0.1131225000000029,0.3748881213845978,loss,loss gain
+initial,perch-v2,4,CPU,median_ms,ms,lower,30.1515,30.256475000000002,0.10497500000000315,0.3481584664112969,loss,loss gain
+initial,perch-v2,4,CPU,p95_ms,ms,lower,30.50175,30.733150000000002,0.23140000000000072,0.7586449957789343,loss,loss gain
+initial,perch-v2,4,CPU,p99_ms,ms,lower,31.00025,30.8873,-0.11295000000000144,-0.36435190038790477,gain,gain gain
+initial,perch-v2,4,CPU,ram,MiB,lower,438.7578125,437.48046875,-1.27734375,-0.2911272947418997,gain,
+initial,perch-v2,4,CPU,asan_requests_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+initial,perch-v2,4,CPU,asan_frees_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+initial,perch-v2,4,CPU,asan_requested_bytes_per_call,bytes/call,lower,0.0,0.0,0.0,,tie,
+initial,perch-v2,4,CPU,rust_allocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+initial,perch-v2,4,CPU,rust_reallocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+initial,perch-v2,4,CPU,rust_deallocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+initial,perch-v2,4,CPU,rust_bytes_allocated_per_call,bytes/call,lower,0.0,0.0,0.0,,tie,
+initial,perch-v2,4,WGPU (Vulkan HAL),samples_per_second,inputs/s,higher,1127.8472652810058,1120.602243653977,-7.245021627028791,-0.6423761310644927,loss,loss loss
+initial,perch-v2,4,WGPU (Vulkan HAL),load_ms,ms,lower,158.8728,164.1541,5.2812999999999874,3.3242317124139387,loss,loss loss
+initial,perch-v2,4,WGPU (Vulkan HAL),load_first_ms,ms,lower,162.5053,167.8372,5.33189999999999,3.2810622176630444,loss,loss loss
+initial,perch-v2,4,WGPU (Vulkan HAL),mean_ms,ms,lower,3.546435,3.5693425000000003,0.022907500000000525,0.6459303497738045,loss,loss loss
+initial,perch-v2,4,WGPU (Vulkan HAL),median_ms,ms,lower,3.54285,3.56765,0.024799999999999933,0.7000014112931607,loss,loss loss
+initial,perch-v2,4,WGPU (Vulkan HAL),p95_ms,ms,lower,3.57245,3.60325,0.03080000000000016,0.8621534241207041,loss,loss loss
+initial,perch-v2,4,WGPU (Vulkan HAL),p99_ms,ms,lower,3.5749500000000003,3.61845,0.04349999999999987,1.2168002349683071,loss,loss loss
+initial,perch-v2,4,WGPU (Vulkan HAL),ram,MiB,lower,453.578125,453.2265625,-0.3515625,-0.0775086981983586,gain,
+initial,perch-v2,4,WGPU (Vulkan HAL),vram,MiB,lower,458.671875,458.671875,0.0,0.0,tie,
+initial,perch-v2,4,WGPU (Vulkan HAL),asan_requests_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+initial,perch-v2,4,WGPU (Vulkan HAL),asan_frees_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+initial,perch-v2,4,WGPU (Vulkan HAL),asan_requested_bytes_per_call,bytes/call,lower,0.0,0.0,0.0,,tie,
+initial,perch-v2,4,WGPU (Vulkan HAL),rust_allocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+initial,perch-v2,4,WGPU (Vulkan HAL),rust_reallocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+initial,perch-v2,4,WGPU (Vulkan HAL),rust_deallocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+initial,perch-v2,4,WGPU (Vulkan HAL),rust_bytes_allocated_per_call,bytes/call,lower,0.0,0.0,0.0,,tie,
+initial,perch-v2,8,CPU,samples_per_second,inputs/s,higher,134.4431985868764,134.51523428667676,0.0720356998003524,0.053580769096184255,gain,gain loss
+initial,perch-v2,8,CPU,load_ms,ms,lower,111.6748,109.74789999999999,-1.9269000000000176,-1.7254564145178786,gain,gain gain
+initial,perch-v2,8,CPU,load_first_ms,ms,lower,174.8243,172.24585000000002,-2.5784499999999753,-1.4748807803034114,gain,gain loss
+initial,perch-v2,8,CPU,mean_ms,ms,lower,59.504532499999996,59.47313,-0.03140249999999867,-0.05277329084133475,gain,gain loss
+initial,perch-v2,8,CPU,median_ms,ms,lower,59.446825000000004,59.394149999999996,-0.0526750000000078,-0.08860860104809021,gain,gain loss
+initial,perch-v2,8,CPU,p95_ms,ms,lower,60.14625,60.71375,0.5674999999999955,0.9435334704989806,loss,loss loss
+initial,perch-v2,8,CPU,p99_ms,ms,lower,60.3905,61.72625,1.3357499999999973,2.211854513541023,loss,loss loss
+initial,perch-v2,8,CPU,ram,MiB,lower,470.12890625,469.59765625,-0.53125,-0.11300092228694325,gain,
+initial,perch-v2,8,CPU,asan_requests_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+initial,perch-v2,8,CPU,asan_frees_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+initial,perch-v2,8,CPU,asan_requested_bytes_per_call,bytes/call,lower,0.0,0.0,0.0,,tie,
+initial,perch-v2,8,CPU,rust_allocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+initial,perch-v2,8,CPU,rust_reallocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+initial,perch-v2,8,CPU,rust_deallocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+initial,perch-v2,8,CPU,rust_bytes_allocated_per_call,bytes/call,lower,0.0,0.0,0.0,,tie,
+initial,perch-v2,8,WGPU (Vulkan HAL),samples_per_second,inputs/s,higher,1385.6325935160185,1383.1536240445685,-2.47896947145,-0.17890525115028533,loss,loss gain
+initial,perch-v2,8,WGPU (Vulkan HAL),load_ms,ms,lower,166.05790000000002,165.8933,-0.16460000000000719,-0.09912205321156442,gain,loss gain
+initial,perch-v2,8,WGPU (Vulkan HAL),load_first_ms,ms,lower,171.9492,171.7098,-0.23939999999998918,-0.13922716709352523,gain,loss gain
+initial,perch-v2,8,WGPU (Vulkan HAL),mean_ms,ms,lower,5.7734775,5.7837025,0.01022500000000015,0.17710296783870483,loss,loss gain
+initial,perch-v2,8,WGPU (Vulkan HAL),median_ms,ms,lower,5.770925,5.780575,0.009649999999999714,0.16721756044308922,loss,loss gain
+initial,perch-v2,8,WGPU (Vulkan HAL),p95_ms,ms,lower,5.802300000000001,5.81295,0.01064999999999916,0.1835479034175913,loss,loss gain
+initial,perch-v2,8,WGPU (Vulkan HAL),p99_ms,ms,lower,5.83075,5.82655,-0.0041999999999999815,-0.07203189984136271,gain,loss gain
+initial,perch-v2,8,WGPU (Vulkan HAL),ram,MiB,lower,456.16015625,455.8046875,-0.35546875,-0.07792630398109068,gain,
+initial,perch-v2,8,WGPU (Vulkan HAL),vram,MiB,lower,507.796875,507.796875,0.0,0.0,tie,
+initial,perch-v2,8,WGPU (Vulkan HAL),asan_requests_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+initial,perch-v2,8,WGPU (Vulkan HAL),asan_frees_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+initial,perch-v2,8,WGPU (Vulkan HAL),asan_requested_bytes_per_call,bytes/call,lower,0.0,0.0,0.0,,tie,
+initial,perch-v2,8,WGPU (Vulkan HAL),rust_allocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+initial,perch-v2,8,WGPU (Vulkan HAL),rust_reallocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+initial,perch-v2,8,WGPU (Vulkan HAL),rust_deallocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+initial,perch-v2,8,WGPU (Vulkan HAL),rust_bytes_allocated_per_call,bytes/call,lower,0.0,0.0,0.0,,tie,
+initial,embeddinggemma-300m,1,CPU,samples_per_second,inputs/s,higher,109.09395925897118,107.78987437553738,-1.3040848834338021,-1.1953777205373162,loss,gain loss
+initial,embeddinggemma-300m,1,CPU,load_ms,ms,lower,136.62509999999997,136.6516,0.026500000000027057,0.01939614316843752,loss,gain loss
+initial,embeddinggemma-300m,1,CPU,load_first_ms,ms,lower,147.27429999999998,147.6926,0.4183000000000163,0.2840278310608291,loss,gain loss
+initial,embeddinggemma-300m,1,CPU,mean_ms,ms,lower,9.166237500000001,9.2796025,0.11336499999999816,1.2367669940910764,loss,gain loss
+initial,embeddinggemma-300m,1,CPU,median_ms,ms,lower,9.167725,9.211275,0.043549999999999756,0.475036064018064,loss,gain loss
+initial,embeddinggemma-300m,1,CPU,p95_ms,ms,lower,9.262,9.54875,0.2867499999999996,3.095983588857698,loss,loss loss
+initial,embeddinggemma-300m,1,CPU,p99_ms,ms,lower,9.346,9.99955,0.6535499999999992,6.992831157714519,loss,loss loss
+initial,embeddinggemma-300m,1,CPU,ram,MiB,lower,422.40234375,422.09375,-0.30859375,-0.07305682711425954,gain,
+initial,embeddinggemma-300m,1,CPU,asan_requests_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+initial,embeddinggemma-300m,1,CPU,asan_frees_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+initial,embeddinggemma-300m,1,CPU,asan_requested_bytes_per_call,bytes/call,lower,0.0,0.0,0.0,,tie,
+initial,embeddinggemma-300m,1,CPU,rust_allocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+initial,embeddinggemma-300m,1,CPU,rust_reallocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+initial,embeddinggemma-300m,1,CPU,rust_deallocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+initial,embeddinggemma-300m,1,CPU,rust_bytes_allocated_per_call,bytes/call,lower,0.0,0.0,0.0,,tie,
+initial,embeddinggemma-300m,1,WGPU (Vulkan HAL),samples_per_second,inputs/s,higher,387.6590558509752,386.27475324630484,-1.3843026046703812,-0.35709280713992486,loss,gain loss
+initial,embeddinggemma-300m,1,WGPU (Vulkan HAL),load_ms,ms,lower,160.00615,157.40640000000002,-2.599749999999972,-1.624781297468858,gain,gain gain
+initial,embeddinggemma-300m,1,WGPU (Vulkan HAL),load_first_ms,ms,lower,162.75335,160.16075,-2.5926000000000045,-1.5929626026131016,gain,gain gain
+initial,embeddinggemma-300m,1,WGPU (Vulkan HAL),mean_ms,ms,lower,2.5795025000000003,2.5886625,0.009159999999999613,0.3551072348253026,loss,gain loss
+initial,embeddinggemma-300m,1,WGPU (Vulkan HAL),median_ms,ms,lower,2.57925,2.5878249999999996,0.008574999999999555,0.3324609867209283,loss,gain loss
+initial,embeddinggemma-300m,1,WGPU (Vulkan HAL),p95_ms,ms,lower,2.5932,2.60855,0.015350000000000197,0.5919327471849423,loss,loss loss
+initial,embeddinggemma-300m,1,WGPU (Vulkan HAL),p99_ms,ms,lower,2.5938,2.61145,0.017650000000000166,0.6804688102397982,loss,loss loss
+initial,embeddinggemma-300m,1,WGPU (Vulkan HAL),ram,MiB,lower,462.2578125,462.09765625,-0.16015625,-0.03464652098227328,gain,
+initial,embeddinggemma-300m,1,WGPU (Vulkan HAL),vram,MiB,lower,242.046875,242.046875,0.0,0.0,tie,
+initial,embeddinggemma-300m,1,WGPU (Vulkan HAL),asan_requests_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+initial,embeddinggemma-300m,1,WGPU (Vulkan HAL),asan_frees_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+initial,embeddinggemma-300m,1,WGPU (Vulkan HAL),asan_requested_bytes_per_call,bytes/call,lower,0.0,0.0,0.0,,tie,
+initial,embeddinggemma-300m,1,WGPU (Vulkan HAL),rust_allocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+initial,embeddinggemma-300m,1,WGPU (Vulkan HAL),rust_reallocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+initial,embeddinggemma-300m,1,WGPU (Vulkan HAL),rust_deallocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+initial,embeddinggemma-300m,1,WGPU (Vulkan HAL),rust_bytes_allocated_per_call,bytes/call,lower,0.0,0.0,0.0,,tie,
+initial,embeddinggemma-300m,4,CPU,samples_per_second,inputs/s,higher,140.63455550905627,144.34248535311895,3.707929844062676,2.636570955581319,gain,gain gain
+initial,embeddinggemma-300m,4,CPU,load_ms,ms,lower,134.19165,123.7942,-10.397450000000006,-7.748209370702275,gain,gain gain
+initial,embeddinggemma-300m,4,CPU,load_first_ms,ms,lower,164.23795,154.00735,-10.23060000000001,-6.229132791781689,gain,gain gain
+initial,embeddinggemma-300m,4,CPU,mean_ms,ms,lower,28.45033,27.7137525,-0.7365775000000028,-2.5889945740524056,gain,gain gain
+initial,embeddinggemma-300m,4,CPU,median_ms,ms,lower,27.959775,27.697,-0.2627750000000013,-0.9398323126706187,gain,gain gain
+initial,embeddinggemma-300m,4,CPU,p95_ms,ms,lower,30.441250000000004,27.94885,-2.4924000000000035,-8.187574426148736,gain,gain gain
+initial,embeddinggemma-300m,4,CPU,p99_ms,ms,lower,31.84505,28.11425,-3.730800000000002,-11.715478543761126,gain,gain gain
+initial,embeddinggemma-300m,4,CPU,ram,MiB,lower,422.109375,422.02734375,-0.08203125,-0.019433647973343682,gain,
+initial,embeddinggemma-300m,4,CPU,asan_requests_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+initial,embeddinggemma-300m,4,CPU,asan_frees_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+initial,embeddinggemma-300m,4,CPU,asan_requested_bytes_per_call,bytes/call,lower,0.0,0.0,0.0,,tie,
+initial,embeddinggemma-300m,4,CPU,rust_allocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+initial,embeddinggemma-300m,4,CPU,rust_reallocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+initial,embeddinggemma-300m,4,CPU,rust_deallocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+initial,embeddinggemma-300m,4,CPU,rust_bytes_allocated_per_call,bytes/call,lower,0.0,0.0,0.0,,tie,
+initial,embeddinggemma-300m,4,WGPU (Vulkan HAL),samples_per_second,inputs/s,higher,1109.5563312704123,1112.9674258420987,3.4110945716863625,0.3074286969982687,gain,gain gain
+initial,embeddinggemma-300m,4,WGPU (Vulkan HAL),load_ms,ms,lower,165.20075,162.8149,-2.385850000000005,-1.4442125716741638,gain,loss gain
+initial,embeddinggemma-300m,4,WGPU (Vulkan HAL),load_first_ms,ms,lower,169.26205,166.85784999999998,-2.404200000000003,-1.420401088135237,gain,loss gain
+initial,embeddinggemma-300m,4,WGPU (Vulkan HAL),mean_ms,ms,lower,3.604865,3.5938525,-0.011012500000000092,-0.3054899420644075,gain,gain gain
+initial,embeddinggemma-300m,4,WGPU (Vulkan HAL),median_ms,ms,lower,3.5953749999999998,3.5874499999999996,-0.007925000000000182,-0.2204220700205206,gain,gain gain
+initial,embeddinggemma-300m,4,WGPU (Vulkan HAL),p95_ms,ms,lower,3.6698,3.6169000000000002,-0.052899999999999725,-1.4414954493432774,gain,gain gain
+initial,embeddinggemma-300m,4,WGPU (Vulkan HAL),p99_ms,ms,lower,3.67915,3.6286,-0.05054999999999987,-1.373958658929364,gain,gain gain
+initial,embeddinggemma-300m,4,WGPU (Vulkan HAL),ram,MiB,lower,450.1640625,458.4453125,8.28125,1.8396070876937287,loss,
+initial,embeddinggemma-300m,4,WGPU (Vulkan HAL),vram,MiB,lower,256.671875,256.671875,0.0,0.0,tie,
+initial,embeddinggemma-300m,4,WGPU (Vulkan HAL),asan_requests_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+initial,embeddinggemma-300m,4,WGPU (Vulkan HAL),asan_frees_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+initial,embeddinggemma-300m,4,WGPU (Vulkan HAL),asan_requested_bytes_per_call,bytes/call,lower,0.0,0.0,0.0,,tie,
+initial,embeddinggemma-300m,4,WGPU (Vulkan HAL),rust_allocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+initial,embeddinggemma-300m,4,WGPU (Vulkan HAL),rust_reallocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+initial,embeddinggemma-300m,4,WGPU (Vulkan HAL),rust_deallocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+initial,embeddinggemma-300m,4,WGPU (Vulkan HAL),rust_bytes_allocated_per_call,bytes/call,lower,0.0,0.0,0.0,,tie,
+initial,embeddinggemma-300m,8,CPU,samples_per_second,inputs/s,higher,151.25060801751346,149.72606811640577,-1.524539901107687,-1.0079562132610742,loss,loss loss
+initial,embeddinggemma-300m,8,CPU,load_ms,ms,lower,125.67214999999999,124.21205,-1.4600999999999829,-1.1618325937767349,gain,loss gain
+initial,embeddinggemma-300m,8,CPU,load_first_ms,ms,lower,179.04430000000002,178.01139999999998,-1.0329000000000406,-0.5768963323602216,gain,loss gain
+initial,embeddinggemma-300m,8,CPU,mean_ms,ms,lower,52.89295,53.439775,0.5468249999999983,1.033833431487552,loss,loss loss
+initial,embeddinggemma-300m,8,CPU,median_ms,ms,lower,52.54885,52.995149999999995,0.4462999999999937,0.8493049800328611,loss,loss loss
+initial,embeddinggemma-300m,8,CPU,p95_ms,ms,lower,54.944599999999994,54.810950000000005,-0.13364999999998872,-0.2432450140686937,gain,gain gain
+initial,embeddinggemma-300m,8,CPU,p99_ms,ms,lower,57.8217,56.29225,-1.529449999999997,-2.6451142045287424,gain,gain loss
+initial,embeddinggemma-300m,8,CPU,ram,MiB,lower,422.1640625,422.09375,-0.0703125,-0.016655254732866887,gain,
+initial,embeddinggemma-300m,8,CPU,asan_requests_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+initial,embeddinggemma-300m,8,CPU,asan_frees_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+initial,embeddinggemma-300m,8,CPU,asan_requested_bytes_per_call,bytes/call,lower,0.0,0.0,0.0,,tie,
+initial,embeddinggemma-300m,8,CPU,rust_allocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+initial,embeddinggemma-300m,8,CPU,rust_reallocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+initial,embeddinggemma-300m,8,CPU,rust_deallocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+initial,embeddinggemma-300m,8,CPU,rust_bytes_allocated_per_call,bytes/call,lower,0.0,0.0,0.0,,tie,
+initial,embeddinggemma-300m,8,WGPU (Vulkan HAL),samples_per_second,inputs/s,higher,1399.3888271200472,1399.2889948398877,-0.09983228015948953,-0.007133991512919824,loss,gain loss
+initial,embeddinggemma-300m,8,WGPU (Vulkan HAL),load_ms,ms,lower,162.30395,159.58675,-2.717199999999991,-1.674142865900674,gain,gain gain
+initial,embeddinggemma-300m,8,WGPU (Vulkan HAL),load_first_ms,ms,lower,168.76195,166.05335000000002,-2.70859999999999,-1.6049826397478761,gain,gain gain
+initial,embeddinggemma-300m,8,WGPU (Vulkan HAL),mean_ms,ms,lower,5.7166325,5.71706,0.00042749999999980304,0.007478178805442326,loss,gain loss
+initial,embeddinggemma-300m,8,WGPU (Vulkan HAL),median_ms,ms,lower,5.706475,5.705,-0.001475000000000115,-0.025847830753666923,gain,gain loss
+initial,embeddinggemma-300m,8,WGPU (Vulkan HAL),p95_ms,ms,lower,5.7649,5.76715,0.0022500000000000853,0.039029297993020684,loss,gain loss
+initial,embeddinggemma-300m,8,WGPU (Vulkan HAL),p99_ms,ms,lower,5.797499999999999,5.77805,-0.01944999999999908,-0.33548943510132156,gain,gain gain
+initial,embeddinggemma-300m,8,WGPU (Vulkan HAL),ram,MiB,lower,461.6328125,457.83984375,-3.79296875,-0.8216419299700406,gain,
+initial,embeddinggemma-300m,8,WGPU (Vulkan HAL),vram,MiB,lower,263.421875,263.421875,0.0,0.0,tie,
+initial,embeddinggemma-300m,8,WGPU (Vulkan HAL),asan_requests_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+initial,embeddinggemma-300m,8,WGPU (Vulkan HAL),asan_frees_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+initial,embeddinggemma-300m,8,WGPU (Vulkan HAL),asan_requested_bytes_per_call,bytes/call,lower,0.0,0.0,0.0,,tie,
+initial,embeddinggemma-300m,8,WGPU (Vulkan HAL),rust_allocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+initial,embeddinggemma-300m,8,WGPU (Vulkan HAL),rust_reallocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+initial,embeddinggemma-300m,8,WGPU (Vulkan HAL),rust_deallocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+initial,embeddinggemma-300m,8,WGPU (Vulkan HAL),rust_bytes_allocated_per_call,bytes/call,lower,0.0,0.0,0.0,,tie,
+retest,yolo26n-seg,1,CPU,samples_per_second,inputs/s,higher,195.7508218555996,196.7890947847833,1.0382729291836768,0.5304053997533531,gain,gain loss
+retest,yolo26n-seg,1,CPU,load_ms,ms,lower,7.18045,6.8812999999999995,-0.2991500000000009,-4.1661734292419155,gain,gain gain
+retest,yolo26n-seg,1,CPU,load_first_ms,ms,lower,14.2153,14.22385,0.00855000000000139,0.060146461910770554,loss,loss loss
+retest,yolo26n-seg,1,CPU,mean_ms,ms,lower,5.108855,5.0817125,-0.02714250000000007,-0.5312834284785906,gain,gain loss
+retest,yolo26n-seg,1,CPU,median_ms,ms,lower,5.06115,5.054225,-0.006924999999999848,-0.13682661055293144,gain,gain loss
+retest,yolo26n-seg,1,CPU,p95_ms,ms,lower,5.436450000000001,5.19895,-0.2375000000000007,-4.368659695205523,gain,gain loss
+retest,yolo26n-seg,1,CPU,p99_ms,ms,lower,5.4608,5.3721499999999995,-0.08865000000000034,-1.6233885145033766,gain,gain loss
+retest,yolo26n-seg,1,CPU,ram,MiB,lower,48.59375,48.984375,0.390625,0.8038585209003246,loss,
+retest,yolo26n-seg,1,CPU,asan_requests_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+retest,yolo26n-seg,1,CPU,asan_frees_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+retest,yolo26n-seg,1,CPU,asan_requested_bytes_per_call,bytes/call,lower,0.0,0.0,0.0,,tie,
+retest,yolo26n-seg,1,CPU,rust_allocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+retest,yolo26n-seg,1,CPU,rust_reallocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+retest,yolo26n-seg,1,CPU,rust_deallocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+retest,yolo26n-seg,1,CPU,rust_bytes_allocated_per_call,bytes/call,lower,0.0,0.0,0.0,,tie,
+retest,yolo26n-seg,1,WGPU (Vulkan HAL),samples_per_second,inputs/s,higher,752.5845122969542,750.9611640695739,-1.6233482273803475,-0.2157031138503962,loss,loss gain
+retest,yolo26n-seg,1,WGPU (Vulkan HAL),load_ms,ms,lower,124.25330000000001,123.33189999999999,-0.9214000000000198,-0.7415497214158684,gain,gain gain
+retest,yolo26n-seg,1,WGPU (Vulkan HAL),load_first_ms,ms,lower,125.76585,124.83555,-0.9303000000000026,-0.7397079572872944,gain,gain gain
+retest,yolo26n-seg,1,WGPU (Vulkan HAL),mean_ms,ms,lower,1.3286675,1.331375,0.002707500000000085,0.20377558719544275,loss,loss gain
+retest,yolo26n-seg,1,WGPU (Vulkan HAL),median_ms,ms,lower,1.3264749999999998,1.3303,0.0038250000000001894,0.2883582427109621,loss,loss gain
+retest,yolo26n-seg,1,WGPU (Vulkan HAL),p95_ms,ms,lower,1.34155,1.34225,0.0006999999999999229,0.052178450300011114,loss,loss gain
+retest,yolo26n-seg,1,WGPU (Vulkan HAL),p99_ms,ms,lower,1.3550499999999999,1.3538999999999999,-0.0011499999999999844,-0.08486771705841223,gain,loss gain
+retest,yolo26n-seg,1,WGPU (Vulkan HAL),ram,MiB,lower,98.34765625,97.34765625,-1.0,-1.016801048576077,gain,
+retest,yolo26n-seg,1,WGPU (Vulkan HAL),vram,MiB,lower,67.234375,67.234375,0.0,0.0,tie,
+retest,yolo26n-seg,1,WGPU (Vulkan HAL),asan_requests_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+retest,yolo26n-seg,1,WGPU (Vulkan HAL),asan_frees_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+retest,yolo26n-seg,1,WGPU (Vulkan HAL),asan_requested_bytes_per_call,bytes/call,lower,0.0,0.0,0.0,,tie,
+retest,yolo26n-seg,1,WGPU (Vulkan HAL),rust_allocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+retest,yolo26n-seg,1,WGPU (Vulkan HAL),rust_reallocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+retest,yolo26n-seg,1,WGPU (Vulkan HAL),rust_deallocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+retest,yolo26n-seg,1,WGPU (Vulkan HAL),rust_bytes_allocated_per_call,bytes/call,lower,0.0,0.0,0.0,,tie,
+retest,yolo26n-seg,4,CPU,samples_per_second,inputs/s,higher,216.16894416006167,215.3659076860108,-0.8030364740508844,-0.3714855883536483,loss,gain loss
+retest,yolo26n-seg,4,CPU,load_ms,ms,lower,7.08395,7.00625,-0.0777000000000001,-1.096845686375536,gain,loss gain
+retest,yolo26n-seg,4,CPU,load_first_ms,ms,lower,30.9926,28.99165,-2.0009499999999996,-6.456218581209705,gain,gain gain
+retest,yolo26n-seg,4,CPU,mean_ms,ms,lower,18.5040075,18.57436,0.07035249999999849,0.3802014239347784,loss,gain loss
+retest,yolo26n-seg,4,CPU,median_ms,ms,lower,18.454725000000003,18.459375,0.004649999999998045,0.025196799193683006,loss,loss gain
+retest,yolo26n-seg,4,CPU,p95_ms,ms,lower,18.85455,19.23395,0.3794000000000004,2.0122463808470714,loss,gain loss
+retest,yolo26n-seg,4,CPU,p99_ms,ms,lower,19.19585,20.1443,0.9484500000000011,4.940911707478435,loss,gain loss
+retest,yolo26n-seg,4,CPU,ram,MiB,lower,106.96484375,107.2265625,0.26171875,0.24467735456306094,loss,
+retest,yolo26n-seg,4,CPU,asan_requests_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+retest,yolo26n-seg,4,CPU,asan_frees_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+retest,yolo26n-seg,4,CPU,asan_requested_bytes_per_call,bytes/call,lower,0.0,0.0,0.0,,tie,
+retest,yolo26n-seg,4,CPU,rust_allocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+retest,yolo26n-seg,4,CPU,rust_reallocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+retest,yolo26n-seg,4,CPU,rust_deallocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+retest,yolo26n-seg,4,CPU,rust_bytes_allocated_per_call,bytes/call,lower,0.0,0.0,0.0,,tie,
+retest,yolo26n-seg,4,WGPU (Vulkan HAL),samples_per_second,inputs/s,higher,1098.6044142427386,1097.2853186991479,-1.31909554359072,-0.12007011136032641,loss,gain loss
+retest,yolo26n-seg,4,WGPU (Vulkan HAL),load_ms,ms,lower,130.62865,131.3775,0.7488500000000045,0.5732662781097408,loss,loss gain
+retest,yolo26n-seg,4,WGPU (Vulkan HAL),load_first_ms,ms,lower,134.4773,135.32995,0.8526499999999828,0.6340475306984672,loss,loss gain
+retest,yolo26n-seg,4,WGPU (Vulkan HAL),mean_ms,ms,lower,3.641755,3.646465,0.004710000000000214,0.12933324729422768,loss,gain loss
+retest,yolo26n-seg,4,WGPU (Vulkan HAL),median_ms,ms,lower,3.630275,3.63625,0.0059749999999998415,0.1645880821700807,loss,gain loss
+retest,yolo26n-seg,4,WGPU (Vulkan HAL),p95_ms,ms,lower,3.6856999999999998,3.7074499999999997,0.021749999999999936,0.5901185663510278,loss,loss loss
+retest,yolo26n-seg,4,WGPU (Vulkan HAL),p99_ms,ms,lower,3.7584999999999997,3.76555,0.007050000000000445,0.18757483038447376,loss,gain loss
+retest,yolo26n-seg,4,WGPU (Vulkan HAL),ram,MiB,lower,131.48828125,129.953125,-1.53515625,-1.1675232464870344,gain,
+retest,yolo26n-seg,4,WGPU (Vulkan HAL),vram,MiB,lower,143.359375,143.359375,0.0,0.0,tie,
+retest,yolo26n-seg,4,WGPU (Vulkan HAL),asan_requests_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+retest,yolo26n-seg,4,WGPU (Vulkan HAL),asan_frees_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+retest,yolo26n-seg,4,WGPU (Vulkan HAL),asan_requested_bytes_per_call,bytes/call,lower,0.0,0.0,0.0,,tie,
+retest,yolo26n-seg,4,WGPU (Vulkan HAL),rust_allocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+retest,yolo26n-seg,4,WGPU (Vulkan HAL),rust_reallocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+retest,yolo26n-seg,4,WGPU (Vulkan HAL),rust_deallocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+retest,yolo26n-seg,4,WGPU (Vulkan HAL),rust_bytes_allocated_per_call,bytes/call,lower,0.0,0.0,0.0,,tie,
+retest,yolo26n-seg,8,CPU,samples_per_second,inputs/s,higher,209.37542401298805,213.11975701362587,3.7443330006378233,1.7883345279365415,gain,gain gain
+retest,yolo26n-seg,8,CPU,load_ms,ms,lower,7.1798,7.5161500000000006,0.33635000000000037,4.684670882197284,loss,loss loss
+retest,yolo26n-seg,8,CPU,load_first_ms,ms,lower,50.2447,51.3112,1.0664999999999978,2.1226119371794416,loss,loss loss
+retest,yolo26n-seg,8,CPU,mean_ms,ms,lower,38.2226,37.5372225,-0.6853775000000013,-1.7931210854311375,gain,gain gain
+retest,yolo26n-seg,8,CPU,median_ms,ms,lower,37.9041,37.234399999999994,-0.669700000000006,-1.7668273353014685,gain,gain gain
+retest,yolo26n-seg,8,CPU,p95_ms,ms,lower,40.0822,38.8622,-1.2199999999999989,-3.043745103811668,gain,loss gain
+retest,yolo26n-seg,8,CPU,p99_ms,ms,lower,40.6414,39.6173,-1.0240999999999971,-2.519844296702367,gain,loss gain
+retest,yolo26n-seg,8,CPU,ram,MiB,lower,190.3984375,190.08984375,-0.30859375,-0.1620778794468869,gain,
+retest,yolo26n-seg,8,CPU,asan_requests_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+retest,yolo26n-seg,8,CPU,asan_frees_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+retest,yolo26n-seg,8,CPU,asan_requested_bytes_per_call,bytes/call,lower,0.0,0.0,0.0,,tie,
+retest,yolo26n-seg,8,CPU,rust_allocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+retest,yolo26n-seg,8,CPU,rust_reallocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+retest,yolo26n-seg,8,CPU,rust_deallocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+retest,yolo26n-seg,8,CPU,rust_bytes_allocated_per_call,bytes/call,lower,0.0,0.0,0.0,,tie,
+retest,yolo26n-seg,8,WGPU (Vulkan HAL),samples_per_second,inputs/s,higher,1153.5236254352305,1169.7746364904883,16.251011055257777,1.408814756535759,gain,gain gain
+retest,yolo26n-seg,8,WGPU (Vulkan HAL),load_ms,ms,lower,145.91525000000001,143.8947,-2.0205500000000143,-1.384742170540787,gain,loss gain
+retest,yolo26n-seg,8,WGPU (Vulkan HAL),load_first_ms,ms,lower,153.01080000000002,151.64620000000002,-1.3645999999999958,-0.8918324719562221,gain,loss gain
+retest,yolo26n-seg,8,WGPU (Vulkan HAL),mean_ms,ms,lower,6.9350725,6.8386325,-0.0964400000000003,-1.390612715296058,gain,gain gain
+retest,yolo26n-seg,8,WGPU (Vulkan HAL),median_ms,ms,lower,6.907325,6.840275,-0.06705000000000005,-0.9707086317785829,gain,gain gain
+retest,yolo26n-seg,8,WGPU (Vulkan HAL),p95_ms,ms,lower,7.04275,6.8779,-0.1648499999999995,-2.34070498029888,gain,gain gain
+retest,yolo26n-seg,8,WGPU (Vulkan HAL),p99_ms,ms,lower,7.193149999999999,6.8868,-0.30634999999999923,-4.258912993611963,gain,gain gain
+retest,yolo26n-seg,8,WGPU (Vulkan HAL),ram,MiB,lower,174.265625,175.68359375,1.41796875,0.8136824172868318,loss,
+retest,yolo26n-seg,8,WGPU (Vulkan HAL),vram,MiB,lower,240.609375,240.609375,0.0,0.0,tie,
+retest,yolo26n-seg,8,WGPU (Vulkan HAL),asan_requests_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+retest,yolo26n-seg,8,WGPU (Vulkan HAL),asan_frees_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+retest,yolo26n-seg,8,WGPU (Vulkan HAL),asan_requested_bytes_per_call,bytes/call,lower,0.0,0.0,0.0,,tie,
+retest,yolo26n-seg,8,WGPU (Vulkan HAL),rust_allocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+retest,yolo26n-seg,8,WGPU (Vulkan HAL),rust_reallocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+retest,yolo26n-seg,8,WGPU (Vulkan HAL),rust_deallocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+retest,yolo26n-seg,8,WGPU (Vulkan HAL),rust_bytes_allocated_per_call,bytes/call,lower,0.0,0.0,0.0,,tie,
+retest,SpeciesNetv4.0.0a,1,CPU,samples_per_second,inputs/s,higher,36.6382119366895,36.96956943035484,0.33135749366533673,0.9044041074873332,gain,gain gain
+retest,SpeciesNetv4.0.0a,1,CPU,load_ms,ms,lower,102.1294,96.2212,-5.908200000000008,-5.785013913721226,gain,gain gain
+retest,SpeciesNetv4.0.0a,1,CPU,load_first_ms,ms,lower,131.42185,124.8757,-6.5461500000000115,-4.9810210402608135,gain,gain gain
+retest,SpeciesNetv4.0.0a,1,CPU,mean_ms,ms,lower,27.293574999999997,27.04905,-0.24452499999999588,-0.8959068205612319,gain,gain gain
+retest,SpeciesNetv4.0.0a,1,CPU,median_ms,ms,lower,27.1509,27.032725,-0.11817500000000081,-0.4352526067275875,gain,gain gain
+retest,SpeciesNetv4.0.0a,1,CPU,p95_ms,ms,lower,28.1619,27.247799999999998,-0.9141000000000012,-3.245874745667021,gain,gain gain
+retest,SpeciesNetv4.0.0a,1,CPU,p99_ms,ms,lower,28.754849999999998,27.43545,-1.3193999999999981,-4.588443340862492,gain,gain gain
+retest,SpeciesNetv4.0.0a,1,CPU,ram,MiB,lower,258.00390625,257.35546875,-0.6484375,-0.25132855910006136,gain,
+retest,SpeciesNetv4.0.0a,1,CPU,asan_requests_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+retest,SpeciesNetv4.0.0a,1,CPU,asan_frees_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+retest,SpeciesNetv4.0.0a,1,CPU,asan_requested_bytes_per_call,bytes/call,lower,0.0,0.0,0.0,,tie,
+retest,SpeciesNetv4.0.0a,1,CPU,rust_allocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+retest,SpeciesNetv4.0.0a,1,CPU,rust_reallocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+retest,SpeciesNetv4.0.0a,1,CPU,rust_deallocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+retest,SpeciesNetv4.0.0a,1,CPU,rust_bytes_allocated_per_call,bytes/call,lower,0.0,0.0,0.0,,tie,
+retest,SpeciesNetv4.0.0a,1,WGPU (Vulkan HAL),samples_per_second,inputs/s,higher,166.73022066227117,166.46044227547486,-0.26977838679630395,-0.1618053318256929,loss,gain loss
+retest,SpeciesNetv4.0.0a,1,WGPU (Vulkan HAL),load_ms,ms,lower,149.34429999999998,153.3122,3.9679000000000144,2.656880778175008,loss,gain loss
+retest,SpeciesNetv4.0.0a,1,WGPU (Vulkan HAL),load_first_ms,ms,lower,155.2557,159.23975000000002,3.9840500000000247,2.566121565907098,loss,gain loss
+retest,SpeciesNetv4.0.0a,1,WGPU (Vulkan HAL),mean_ms,ms,lower,5.9975575,6.007305,0.009747499999999576,0.16252449434623895,loss,gain loss
+retest,SpeciesNetv4.0.0a,1,WGPU (Vulkan HAL),median_ms,ms,lower,5.9961,6.007,0.010899999999999466,0.1817848268040878,loss,gain loss
+retest,SpeciesNetv4.0.0a,1,WGPU (Vulkan HAL),p95_ms,ms,lower,6.021850000000001,6.023149999999999,0.0012999999999987466,0.021588050183884988,loss,gain loss
+retest,SpeciesNetv4.0.0a,1,WGPU (Vulkan HAL),p99_ms,ms,lower,6.0264,6.028650000000001,0.0022500000000009734,0.037335722819609174,loss,gain loss
+retest,SpeciesNetv4.0.0a,1,WGPU (Vulkan HAL),ram,MiB,lower,281.11328125,281.0234375,-0.08984375,-0.031959980546103495,gain,
+retest,SpeciesNetv4.0.0a,1,WGPU (Vulkan HAL),vram,MiB,lower,264.109375,266.109375,2.0,0.7572620244926886,loss,
+retest,SpeciesNetv4.0.0a,1,WGPU (Vulkan HAL),asan_requests_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+retest,SpeciesNetv4.0.0a,1,WGPU (Vulkan HAL),asan_frees_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+retest,SpeciesNetv4.0.0a,1,WGPU (Vulkan HAL),asan_requested_bytes_per_call,bytes/call,lower,0.0,0.0,0.0,,tie,
+retest,SpeciesNetv4.0.0a,1,WGPU (Vulkan HAL),rust_allocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+retest,SpeciesNetv4.0.0a,1,WGPU (Vulkan HAL),rust_reallocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+retest,SpeciesNetv4.0.0a,1,WGPU (Vulkan HAL),rust_deallocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+retest,SpeciesNetv4.0.0a,1,WGPU (Vulkan HAL),rust_bytes_allocated_per_call,bytes/call,lower,0.0,0.0,0.0,,tie,
+retest,SpeciesNetv4.0.0a,4,CPU,samples_per_second,inputs/s,higher,42.07870708583758,42.24402844895685,0.16532136311926848,0.3928860332662376,gain,gain gain
+retest,SpeciesNetv4.0.0a,4,CPU,load_ms,ms,lower,99.75065000000001,102.056,2.30534999999999,2.311112759666223,loss,gain loss
+retest,SpeciesNetv4.0.0a,4,CPU,load_first_ms,ms,lower,198.93805,197.70065,-1.237400000000008,-0.6220026787233546,gain,gain loss
+retest,SpeciesNetv4.0.0a,4,CPU,mean_ms,ms,lower,95.05960250000001,94.6878825,-0.3717200000000105,-0.3910388747943805,gain,gain gain
+retest,SpeciesNetv4.0.0a,4,CPU,median_ms,ms,lower,94.78562500000001,94.572925,-0.21270000000001232,-0.224401115675521,gain,gain loss
+retest,SpeciesNetv4.0.0a,4,CPU,p95_ms,ms,lower,96.57804999999999,95.21860000000001,-1.3594499999999812,-1.4076179835894154,gain,gain gain
+retest,SpeciesNetv4.0.0a,4,CPU,p99_ms,ms,lower,98.3657,96.46715,-1.8985500000000002,-1.9300935183707346,gain,gain gain
+retest,SpeciesNetv4.0.0a,4,CPU,ram,MiB,lower,286.84765625,287.0625,0.21484375,0.0748982065283954,loss,
+retest,SpeciesNetv4.0.0a,4,CPU,asan_requests_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+retest,SpeciesNetv4.0.0a,4,CPU,asan_frees_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+retest,SpeciesNetv4.0.0a,4,CPU,asan_requested_bytes_per_call,bytes/call,lower,0.0,0.0,0.0,,tie,
+retest,SpeciesNetv4.0.0a,4,CPU,rust_allocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+retest,SpeciesNetv4.0.0a,4,CPU,rust_reallocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+retest,SpeciesNetv4.0.0a,4,CPU,rust_deallocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+retest,SpeciesNetv4.0.0a,4,CPU,rust_bytes_allocated_per_call,bytes/call,lower,0.0,0.0,0.0,,tie,
+retest,SpeciesNetv4.0.0a,4,WGPU (Vulkan HAL),samples_per_second,inputs/s,higher,336.8378293212895,339.7988273130268,2.9609979917372584,0.8790574377300464,gain,gain gain
+retest,SpeciesNetv4.0.0a,4,WGPU (Vulkan HAL),load_ms,ms,lower,154.6738,153.4956,-1.178200000000004,-0.7617321097690755,gain,loss gain
+retest,SpeciesNetv4.0.0a,4,WGPU (Vulkan HAL),load_first_ms,ms,lower,166.55745,165.4443,-1.1131499999999903,-0.6683279553091115,gain,loss gain
+retest,SpeciesNetv4.0.0a,4,WGPU (Vulkan HAL),mean_ms,ms,lower,11.8752075,11.7715225,-0.10368500000000047,-0.8731215854544061,gain,gain gain
+retest,SpeciesNetv4.0.0a,4,WGPU (Vulkan HAL),median_ms,ms,lower,11.86285,11.757549999999998,-0.1053000000000015,-0.8876450431388849,gain,gain gain
+retest,SpeciesNetv4.0.0a,4,WGPU (Vulkan HAL),p95_ms,ms,lower,11.98215,11.82485,-0.1573000000000011,-1.3127861026610455,gain,gain gain
+retest,SpeciesNetv4.0.0a,4,WGPU (Vulkan HAL),p99_ms,ms,lower,11.9952,11.8599,-0.13530000000000086,-1.1279511804721976,gain,gain gain
+retest,SpeciesNetv4.0.0a,4,WGPU (Vulkan HAL),ram,MiB,lower,289.05859375,289.61328125,0.5546875,0.19189448506060636,loss,
+retest,SpeciesNetv4.0.0a,4,WGPU (Vulkan HAL),vram,MiB,lower,332.046875,332.046875,0.0,0.0,tie,
+retest,SpeciesNetv4.0.0a,4,WGPU (Vulkan HAL),asan_requests_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+retest,SpeciesNetv4.0.0a,4,WGPU (Vulkan HAL),asan_frees_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+retest,SpeciesNetv4.0.0a,4,WGPU (Vulkan HAL),asan_requested_bytes_per_call,bytes/call,lower,0.0,0.0,0.0,,tie,
+retest,SpeciesNetv4.0.0a,4,WGPU (Vulkan HAL),rust_allocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+retest,SpeciesNetv4.0.0a,4,WGPU (Vulkan HAL),rust_reallocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+retest,SpeciesNetv4.0.0a,4,WGPU (Vulkan HAL),rust_deallocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+retest,SpeciesNetv4.0.0a,4,WGPU (Vulkan HAL),rust_bytes_allocated_per_call,bytes/call,lower,0.0,0.0,0.0,,tie,
+retest,SpeciesNetv4.0.0a,8,CPU,samples_per_second,inputs/s,higher,43.18102677257187,43.14920761616085,-0.03181915641101796,-0.07368781798220425,loss,loss gain
+retest,SpeciesNetv4.0.0a,8,CPU,load_ms,ms,lower,96.73044999999999,95.3459,-1.3845499999999902,-1.431348660116838,gain,gain gain
+retest,SpeciesNetv4.0.0a,8,CPU,load_first_ms,ms,lower,282.30205,281.36095,-0.9411000000000058,-0.3333663358094707,gain,gain loss
+retest,SpeciesNetv4.0.0a,8,CPU,mean_ms,ms,lower,185.267025,185.4029875,0.1359625000000051,0.07338731757580153,loss,loss gain
+retest,SpeciesNetv4.0.0a,8,CPU,median_ms,ms,lower,185.142675,185.25740000000002,0.11472500000002128,0.061965724541912515,loss,loss gain
+retest,SpeciesNetv4.0.0a,8,CPU,p95_ms,ms,lower,186.47415,186.5403,0.06614999999999327,0.03547408581832112,loss,gain loss
+retest,SpeciesNetv4.0.0a,8,CPU,p99_ms,ms,lower,187.12054999999998,186.7081,-0.41244999999997844,-0.2204194034273521,gain,gain loss
+retest,SpeciesNetv4.0.0a,8,CPU,ram,MiB,lower,327.80859375,328.4453125,0.63671875,0.19423491700329976,loss,
+retest,SpeciesNetv4.0.0a,8,CPU,asan_requests_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+retest,SpeciesNetv4.0.0a,8,CPU,asan_frees_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+retest,SpeciesNetv4.0.0a,8,CPU,asan_requested_bytes_per_call,bytes/call,lower,0.0,0.0,0.0,,tie,
+retest,SpeciesNetv4.0.0a,8,CPU,rust_allocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+retest,SpeciesNetv4.0.0a,8,CPU,rust_reallocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+retest,SpeciesNetv4.0.0a,8,CPU,rust_deallocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+retest,SpeciesNetv4.0.0a,8,CPU,rust_bytes_allocated_per_call,bytes/call,lower,0.0,0.0,0.0,,tie,
+retest,SpeciesNetv4.0.0a,8,WGPU (Vulkan HAL),samples_per_second,inputs/s,higher,396.6112968190425,396.9819834785371,0.370686659494595,0.0934634647241861,gain,gain gain
+retest,SpeciesNetv4.0.0a,8,WGPU (Vulkan HAL),load_ms,ms,lower,156.30085,165.4509,9.150049999999993,5.854126832963469,loss,loss loss
+retest,SpeciesNetv4.0.0a,8,WGPU (Vulkan HAL),load_first_ms,ms,lower,176.49265,185.57745,9.084800000000001,5.147409821315496,loss,loss loss
+retest,SpeciesNetv4.0.0a,8,WGPU (Vulkan HAL),mean_ms,ms,lower,20.170704999999998,20.151895,-0.01880999999999844,-0.0932540533412074,gain,gain gain
+retest,SpeciesNetv4.0.0a,8,WGPU (Vulkan HAL),median_ms,ms,lower,20.172175000000003,20.1568,-0.015375000000002359,-0.07621885096674719,gain,gain gain
+retest,SpeciesNetv4.0.0a,8,WGPU (Vulkan HAL),p95_ms,ms,lower,20.21395,20.19175,-0.022200000000001552,-0.10982514550595956,gain,gain gain
+retest,SpeciesNetv4.0.0a,8,WGPU (Vulkan HAL),p99_ms,ms,lower,20.23605,20.2055,-0.03054999999999808,-0.1509681978449251,gain,gain gain
+retest,SpeciesNetv4.0.0a,8,WGPU (Vulkan HAL),ram,MiB,lower,300.5546875,299.47265625,-1.08203125,-0.3600114371864471,gain,
+retest,SpeciesNetv4.0.0a,8,WGPU (Vulkan HAL),vram,MiB,lower,420.421875,420.421875,0.0,0.0,tie,
+retest,SpeciesNetv4.0.0a,8,WGPU (Vulkan HAL),asan_requests_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+retest,SpeciesNetv4.0.0a,8,WGPU (Vulkan HAL),asan_frees_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+retest,SpeciesNetv4.0.0a,8,WGPU (Vulkan HAL),asan_requested_bytes_per_call,bytes/call,lower,0.0,0.0,0.0,,tie,
+retest,SpeciesNetv4.0.0a,8,WGPU (Vulkan HAL),rust_allocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+retest,SpeciesNetv4.0.0a,8,WGPU (Vulkan HAL),rust_reallocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+retest,SpeciesNetv4.0.0a,8,WGPU (Vulkan HAL),rust_deallocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+retest,SpeciesNetv4.0.0a,8,WGPU (Vulkan HAL),rust_bytes_allocated_per_call,bytes/call,lower,0.0,0.0,0.0,,tie,
+retest,dinov3-vits16,1,CPU,samples_per_second,inputs/s,higher,216.27027664194136,217.8521764792051,1.5818998372637338,0.7314457917315886,gain,gain gain
+retest,dinov3-vits16,1,CPU,load_ms,ms,lower,21.0779,20.90215,-0.17575000000000074,-0.8338117174860882,gain,loss gain
+retest,dinov3-vits16,1,CPU,load_first_ms,ms,lower,26.1155,26.05355,-0.061949999999999505,-0.23721544676532647,gain,loss gain
+retest,dinov3-vits16,1,CPU,mean_ms,ms,lower,4.62374,4.59023,-0.03350999999999971,-0.7247379826720302,gain,gain gain
+retest,dinov3-vits16,1,CPU,median_ms,ms,lower,4.621124999999999,4.582425000000001,-0.038699999999998624,-0.8374584111011663,gain,gain gain
+retest,dinov3-vits16,1,CPU,p95_ms,ms,lower,4.704549999999999,4.65835,-0.04619999999999891,-0.9820280366878653,gain,gain gain
+retest,dinov3-vits16,1,CPU,p99_ms,ms,lower,4.769,4.673500000000001,-0.09549999999999947,-2.0025162507863126,gain,gain gain
+retest,dinov3-vits16,1,CPU,ram,MiB,lower,95.87109375,96.17578125,0.3046875,0.31780955873366157,loss,
+retest,dinov3-vits16,1,CPU,asan_requests_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+retest,dinov3-vits16,1,CPU,asan_frees_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+retest,dinov3-vits16,1,CPU,asan_requested_bytes_per_call,bytes/call,lower,0.0,0.0,0.0,,tie,
+retest,dinov3-vits16,1,CPU,rust_allocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+retest,dinov3-vits16,1,CPU,rust_reallocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+retest,dinov3-vits16,1,CPU,rust_deallocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+retest,dinov3-vits16,1,CPU,rust_bytes_allocated_per_call,bytes/call,lower,0.0,0.0,0.0,,tie,
+retest,dinov3-vits16,1,WGPU (Vulkan HAL),samples_per_second,inputs/s,higher,952.5011489599119,952.701478005634,0.20032904572212828,0.02103189544084838,gain,loss gain
+retest,dinov3-vits16,1,WGPU (Vulkan HAL),load_ms,ms,lower,125.54155,132.3877,6.846149999999994,5.453294148431342,loss,loss loss
+retest,dinov3-vits16,1,WGPU (Vulkan HAL),load_first_ms,ms,lower,126.66815,133.5109,6.842749999999995,5.4021077911061255,loss,loss loss
+retest,dinov3-vits16,1,WGPU (Vulkan HAL),mean_ms,ms,lower,1.04983,1.0496,-0.00022999999999995246,-0.021908308964302403,gain,loss gain
+retest,dinov3-vits16,1,WGPU (Vulkan HAL),median_ms,ms,lower,1.048125,1.0484499999999999,0.0003249999999999087,0.031007751937983663,loss,loss gain
+retest,dinov3-vits16,1,WGPU (Vulkan HAL),p95_ms,ms,lower,1.05775,1.05815,0.00039999999999995595,0.03781611912077043,loss,gain loss
+retest,dinov3-vits16,1,WGPU (Vulkan HAL),p99_ms,ms,lower,1.06925,1.06145,-0.007800000000000029,-0.7294832826747699,gain,gain gain
+retest,dinov3-vits16,1,WGPU (Vulkan HAL),ram,MiB,lower,149.734375,145.6640625,-4.0703125,-2.7183554210581273,gain,
+retest,dinov3-vits16,1,WGPU (Vulkan HAL),vram,MiB,lower,106.109375,102.234375,-3.875,-3.651892210278307,gain,
+retest,dinov3-vits16,1,WGPU (Vulkan HAL),asan_requests_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+retest,dinov3-vits16,1,WGPU (Vulkan HAL),asan_frees_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+retest,dinov3-vits16,1,WGPU (Vulkan HAL),asan_requested_bytes_per_call,bytes/call,lower,0.0,0.0,0.0,,tie,
+retest,dinov3-vits16,1,WGPU (Vulkan HAL),rust_allocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+retest,dinov3-vits16,1,WGPU (Vulkan HAL),rust_reallocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+retest,dinov3-vits16,1,WGPU (Vulkan HAL),rust_deallocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+retest,dinov3-vits16,1,WGPU (Vulkan HAL),rust_bytes_allocated_per_call,bytes/call,lower,0.0,0.0,0.0,,tie,
+retest,dinov3-vits16,4,CPU,samples_per_second,inputs/s,higher,234.37695755374264,234.8404319970093,0.463474443266648,0.1977474441617666,gain,loss gain
+retest,dinov3-vits16,4,CPU,load_ms,ms,lower,22.7284,21.157249999999998,-1.571150000000003,-6.912717129230406,gain,gain gain
+retest,dinov3-vits16,4,CPU,load_first_ms,ms,lower,41.32215,40.08995,-1.2321999999999989,-2.9819358382852768,gain,loss gain
+retest,dinov3-vits16,4,CPU,mean_ms,ms,lower,17.072935,17.03303,-0.03990500000000097,-0.23373251289249275,gain,loss gain
+retest,dinov3-vits16,4,CPU,median_ms,ms,lower,16.984074999999997,17.022225,0.03815000000000168,0.22462218283894053,loss,loss gain
+retest,dinov3-vits16,4,CPU,p95_ms,ms,lower,17.658549999999998,17.191000000000003,-0.4675499999999957,-2.647725889158481,gain,loss gain
+retest,dinov3-vits16,4,CPU,p99_ms,ms,lower,18.00495,17.219450000000002,-0.785499999999999,-4.3626891493728,gain,loss gain
+retest,dinov3-vits16,4,CPU,ram,MiB,lower,102.875,103.2109375,0.3359375,0.32654921020656147,loss,
+retest,dinov3-vits16,4,CPU,asan_requests_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+retest,dinov3-vits16,4,CPU,asan_frees_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+retest,dinov3-vits16,4,CPU,asan_requested_bytes_per_call,bytes/call,lower,0.0,0.0,0.0,,tie,
+retest,dinov3-vits16,4,CPU,rust_allocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+retest,dinov3-vits16,4,CPU,rust_reallocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+retest,dinov3-vits16,4,CPU,rust_deallocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+retest,dinov3-vits16,4,CPU,rust_bytes_allocated_per_call,bytes/call,lower,0.0,0.0,0.0,,tie,
+retest,dinov3-vits16,4,WGPU (Vulkan HAL),samples_per_second,inputs/s,higher,2136.4280317128264,2135.3662045287256,-1.0618271841008209,-0.04970105092889643,loss,loss gain
+retest,dinov3-vits16,4,WGPU (Vulkan HAL),load_ms,ms,lower,125.0475,123.44605,-1.6014499999999998,-1.280673344129235,gain,loss gain
+retest,dinov3-vits16,4,WGPU (Vulkan HAL),load_first_ms,ms,lower,127.02029999999999,125.41794999999999,-1.6023500000000013,-1.2614912734421169,gain,loss gain
+retest,dinov3-vits16,4,WGPU (Vulkan HAL),mean_ms,ms,lower,1.8721975,1.8731325,0.0009350000000001302,0.049941312281420736,loss,loss gain
+retest,dinov3-vits16,4,WGPU (Vulkan HAL),median_ms,ms,lower,1.871075,1.8721,0.0010250000000000536,0.05478134227649978,loss,loss gain
+retest,dinov3-vits16,4,WGPU (Vulkan HAL),p95_ms,ms,lower,1.8815,1.8851499999999999,0.003649999999999931,0.1939941536008405,loss,gain loss
+retest,dinov3-vits16,4,WGPU (Vulkan HAL),p99_ms,ms,lower,1.89715,1.8912,-0.0059499999999999,-0.31362833724269956,gain,gain gain
+retest,dinov3-vits16,4,WGPU (Vulkan HAL),ram,MiB,lower,150.88671875,151.54296875,0.65625,0.4349289357185482,loss,
+retest,dinov3-vits16,4,WGPU (Vulkan HAL),vram,MiB,lower,107.546875,107.546875,0.0,0.0,tie,
+retest,dinov3-vits16,4,WGPU (Vulkan HAL),asan_requests_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+retest,dinov3-vits16,4,WGPU (Vulkan HAL),asan_frees_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+retest,dinov3-vits16,4,WGPU (Vulkan HAL),asan_requested_bytes_per_call,bytes/call,lower,0.0,0.0,0.0,,tie,
+retest,dinov3-vits16,4,WGPU (Vulkan HAL),rust_allocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+retest,dinov3-vits16,4,WGPU (Vulkan HAL),rust_reallocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+retest,dinov3-vits16,4,WGPU (Vulkan HAL),rust_deallocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+retest,dinov3-vits16,4,WGPU (Vulkan HAL),rust_bytes_allocated_per_call,bytes/call,lower,0.0,0.0,0.0,,tie,
+retest,dinov3-vits16,8,CPU,samples_per_second,inputs/s,higher,231.9147198554537,233.55173206484068,1.6370122093869668,0.7058681787888599,gain,gain gain
+retest,dinov3-vits16,8,CPU,load_ms,ms,lower,21.3878,21.320050000000002,-0.06774999999999665,-0.31676937319404797,gain,gain loss
+retest,dinov3-vits16,8,CPU,load_first_ms,ms,lower,58.100750000000005,56.4201,-1.680650000000007,-2.892647685270855,gain,gain gain
+retest,dinov3-vits16,8,CPU,mean_ms,ms,lower,34.4953725,34.2541375,-0.2412350000000032,-0.6993256849161522,gain,gain gain
+retest,dinov3-vits16,8,CPU,median_ms,ms,lower,34.522725,34.25695,-0.2657749999999979,-0.7698552185553043,gain,gain gain
+retest,dinov3-vits16,8,CPU,p95_ms,ms,lower,34.9246,34.6666,-0.25799999999999557,-0.7387343018960713,gain,gain gain
+retest,dinov3-vits16,8,CPU,p99_ms,ms,lower,35.0733,34.8055,-0.26780000000000115,-0.7635437783157006,gain,gain gain
+retest,dinov3-vits16,8,CPU,ram,MiB,lower,112.24609375,112.578125,0.33203125,0.2958065077431682,loss,
+retest,dinov3-vits16,8,CPU,asan_requests_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+retest,dinov3-vits16,8,CPU,asan_frees_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+retest,dinov3-vits16,8,CPU,asan_requested_bytes_per_call,bytes/call,lower,0.0,0.0,0.0,,tie,
+retest,dinov3-vits16,8,CPU,rust_allocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+retest,dinov3-vits16,8,CPU,rust_reallocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+retest,dinov3-vits16,8,CPU,rust_deallocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+retest,dinov3-vits16,8,CPU,rust_bytes_allocated_per_call,bytes/call,lower,0.0,0.0,0.0,,tie,
+retest,dinov3-vits16,8,WGPU (Vulkan HAL),samples_per_second,inputs/s,higher,2490.249378152465,2489.3260732046233,-0.9233049478416433,-0.037076806682179164,loss,loss gain
+retest,dinov3-vits16,8,WGPU (Vulkan HAL),load_ms,ms,lower,127.83879999999999,124.4043,-3.4344999999999857,-2.686586544930014,gain,gain gain
+retest,dinov3-vits16,8,WGPU (Vulkan HAL),load_first_ms,ms,lower,131.13524999999998,127.68485000000001,-3.4503999999999735,-2.6311765905810747,gain,gain gain
+retest,dinov3-vits16,8,WGPU (Vulkan HAL),mean_ms,ms,lower,3.21241,3.213615,0.0012049999999996786,0.03751077851206208,loss,loss gain
+retest,dinov3-vits16,8,WGPU (Vulkan HAL),median_ms,ms,lower,3.2112249999999998,3.212875,0.0016500000000001513,0.051382260663768164,loss,loss gain
+retest,dinov3-vits16,8,WGPU (Vulkan HAL),p95_ms,ms,lower,3.23665,3.23925,0.0026000000000001577,0.08032997080313908,loss,loss gain
+retest,dinov3-vits16,8,WGPU (Vulkan HAL),p99_ms,ms,lower,3.24965,3.2407500000000002,-0.008899999999999686,-0.2738756481467153,gain,gain gain
+retest,dinov3-vits16,8,WGPU (Vulkan HAL),ram,MiB,lower,149.87109375,150.3046875,0.43359375,0.2893111267495474,loss,
+retest,dinov3-vits16,8,WGPU (Vulkan HAL),vram,MiB,lower,119.546875,119.546875,0.0,0.0,tie,
+retest,dinov3-vits16,8,WGPU (Vulkan HAL),asan_requests_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+retest,dinov3-vits16,8,WGPU (Vulkan HAL),asan_frees_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+retest,dinov3-vits16,8,WGPU (Vulkan HAL),asan_requested_bytes_per_call,bytes/call,lower,0.0,0.0,0.0,,tie,
+retest,dinov3-vits16,8,WGPU (Vulkan HAL),rust_allocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+retest,dinov3-vits16,8,WGPU (Vulkan HAL),rust_reallocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+retest,dinov3-vits16,8,WGPU (Vulkan HAL),rust_deallocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+retest,dinov3-vits16,8,WGPU (Vulkan HAL),rust_bytes_allocated_per_call,bytes/call,lower,0.0,0.0,0.0,,tie,
+retest,perch-v2,1,WGPU (Vulkan HAL),samples_per_second,inputs/s,higher,518.114967500167,518.3630622964245,0.24809479625741915,0.047884120671981556,gain,loss gain
+retest,perch-v2,1,WGPU (Vulkan HAL),load_ms,ms,lower,153.94235,153.53485,-0.40749999999999886,-0.26470948377752546,gain,gain loss
+retest,perch-v2,1,WGPU (Vulkan HAL),load_first_ms,ms,lower,155.94995,155.54495,-0.40500000000000114,-0.25969870461645117,gain,gain loss
+retest,perch-v2,1,WGPU (Vulkan HAL),mean_ms,ms,lower,1.929975,1.929055,-0.0009200000000000319,-0.047669011256623595,gain,loss gain
+retest,perch-v2,1,WGPU (Vulkan HAL),median_ms,ms,lower,1.928275,1.928175,-9.999999999998899e-05,-0.005185982289868107,gain,loss gain
+retest,perch-v2,1,WGPU (Vulkan HAL),p95_ms,ms,lower,1.9468,1.94655,-0.0002500000000000835,-0.012841586192735566,gain,loss gain
+retest,perch-v2,1,WGPU (Vulkan HAL),p99_ms,ms,lower,1.95595,1.95385,-0.0020999999999999908,-0.10736470768679673,gain,loss gain
+retest,perch-v2,1,WGPU (Vulkan HAL),ram,MiB,lower,451.73046875,451.65234375,-0.078125,-0.01729460494798163,gain,
+retest,perch-v2,1,WGPU (Vulkan HAL),vram,MiB,lower,425.484375,425.484375,0.0,0.0,tie,
+retest,perch-v2,1,WGPU (Vulkan HAL),asan_requests_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+retest,perch-v2,1,WGPU (Vulkan HAL),asan_frees_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+retest,perch-v2,1,WGPU (Vulkan HAL),asan_requested_bytes_per_call,bytes/call,lower,0.0,0.0,0.0,,tie,
+retest,perch-v2,1,WGPU (Vulkan HAL),rust_allocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+retest,perch-v2,1,WGPU (Vulkan HAL),rust_reallocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+retest,perch-v2,1,WGPU (Vulkan HAL),rust_deallocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+retest,perch-v2,1,WGPU (Vulkan HAL),rust_bytes_allocated_per_call,bytes/call,lower,0.0,0.0,0.0,,tie,
+retest,perch-v2,4,CPU,samples_per_second,inputs/s,higher,132.56047058380955,132.99222701678553,0.43175643297598754,0.32570526573607594,gain,gain gain
+retest,perch-v2,4,CPU,load_ms,ms,lower,103.0039,103.64095,0.6370500000000021,0.6184717277695428,loss,loss gain
+retest,perch-v2,4,CPU,load_first_ms,ms,lower,136.79795000000001,137.27994999999999,0.4819999999999709,0.352344461302212,loss,loss gain
+retest,perch-v2,4,CPU,mean_ms,ms,lower,30.175205,30.0773325,-0.09787249999999759,-0.324347423654614,gain,gain gain
+retest,perch-v2,4,CPU,median_ms,ms,lower,30.175125,30.109375,-0.06575000000000131,-0.21789470631853325,gain,gain gain
+retest,perch-v2,4,CPU,p95_ms,ms,lower,30.42165,30.4608,0.03914999999999935,0.12869124455774372,loss,loss gain
+retest,perch-v2,4,CPU,p99_ms,ms,lower,30.4473,30.46785,0.020550000000000068,0.06749366938940682,loss,loss gain
+retest,perch-v2,4,CPU,ram,MiB,lower,437.23046875,438.97265625,1.7421875,0.3984597653911681,loss,
+retest,perch-v2,4,CPU,asan_requests_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+retest,perch-v2,4,CPU,asan_frees_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+retest,perch-v2,4,CPU,asan_requested_bytes_per_call,bytes/call,lower,0.0,0.0,0.0,,tie,
+retest,perch-v2,4,CPU,rust_allocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+retest,perch-v2,4,CPU,rust_reallocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+retest,perch-v2,4,CPU,rust_deallocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+retest,perch-v2,4,CPU,rust_bytes_allocated_per_call,bytes/call,lower,0.0,0.0,0.0,,tie,
+retest,perch-v2,4,WGPU (Vulkan HAL),samples_per_second,inputs/s,higher,1127.1474170582137,1128.7796890587142,1.6322720005005067,0.14481442052722837,gain,gain gain
+retest,perch-v2,4,WGPU (Vulkan HAL),load_ms,ms,lower,154.52515,154.62225,0.09710000000001173,0.06283766752532838,loss,loss loss
+retest,perch-v2,4,WGPU (Vulkan HAL),load_first_ms,ms,lower,158.14825,158.235,0.08675000000002342,0.05485359464934003,loss,loss loss
+retest,perch-v2,4,WGPU (Vulkan HAL),mean_ms,ms,lower,3.54866,3.5435375000000002,-0.005122499999999697,-0.14435026178895027,gain,gain gain
+retest,perch-v2,4,WGPU (Vulkan HAL),median_ms,ms,lower,3.5455750000000004,3.54,-0.00557500000000033,-0.157238247674929,gain,loss gain
+retest,perch-v2,4,WGPU (Vulkan HAL),p95_ms,ms,lower,3.5700000000000003,3.5581,-0.011900000000000244,-0.33333333333334103,gain,gain gain
+retest,perch-v2,4,WGPU (Vulkan HAL),p99_ms,ms,lower,3.6007,3.57275,-0.027949999999999697,-0.776237953731207,gain,gain loss
+retest,perch-v2,4,WGPU (Vulkan HAL),ram,MiB,lower,453.5546875,453.47265625,-0.08203125,-0.018086297476527236,gain,
+retest,perch-v2,4,WGPU (Vulkan HAL),vram,MiB,lower,458.671875,458.671875,0.0,0.0,tie,
+retest,perch-v2,4,WGPU (Vulkan HAL),asan_requests_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+retest,perch-v2,4,WGPU (Vulkan HAL),asan_frees_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+retest,perch-v2,4,WGPU (Vulkan HAL),asan_requested_bytes_per_call,bytes/call,lower,0.0,0.0,0.0,,tie,
+retest,perch-v2,4,WGPU (Vulkan HAL),rust_allocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+retest,perch-v2,4,WGPU (Vulkan HAL),rust_reallocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+retest,perch-v2,4,WGPU (Vulkan HAL),rust_deallocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+retest,perch-v2,4,WGPU (Vulkan HAL),rust_bytes_allocated_per_call,bytes/call,lower,0.0,0.0,0.0,,tie,
+retest,perch-v2,8,CPU,samples_per_second,inputs/s,higher,136.16057619503943,136.2052703181804,0.04469412314097099,0.03282456962943048,gain,gain gain
+retest,perch-v2,8,CPU,load_ms,ms,lower,109.25864999999999,108.73115,-0.5274999999999892,-0.4827993023893251,gain,gain gain
+retest,perch-v2,8,CPU,load_first_ms,ms,lower,171.25175000000002,171.65595,0.4041999999999746,0.2360267851277298,loss,loss gain
+retest,perch-v2,8,CPU,mean_ms,ms,lower,58.75385,58.7346025,-0.01924749999999875,-0.03275955533126318,gain,gain gain
+retest,perch-v2,8,CPU,median_ms,ms,lower,58.719925,58.712,-0.007925000000000182,-0.013496270644075548,gain,loss gain
+retest,perch-v2,8,CPU,p95_ms,ms,lower,59.1416,58.915099999999995,-0.22650000000000148,-0.3829791551124728,gain,gain loss
+retest,perch-v2,8,CPU,p99_ms,ms,lower,59.36135,59.535,0.17364999999999498,0.2925304090961367,loss,loss loss
+retest,perch-v2,8,CPU,ram,MiB,lower,470.1796875,469.6484375,-0.53125,-0.11298871774421126,gain,
+retest,perch-v2,8,CPU,asan_requests_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+retest,perch-v2,8,CPU,asan_frees_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+retest,perch-v2,8,CPU,asan_requested_bytes_per_call,bytes/call,lower,0.0,0.0,0.0,,tie,
+retest,perch-v2,8,CPU,rust_allocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+retest,perch-v2,8,CPU,rust_reallocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+retest,perch-v2,8,CPU,rust_deallocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+retest,perch-v2,8,CPU,rust_bytes_allocated_per_call,bytes/call,lower,0.0,0.0,0.0,,tie,
+retest,perch-v2,8,WGPU (Vulkan HAL),samples_per_second,inputs/s,higher,1387.6898352787102,1383.9516375747494,-3.73819770396085,-0.26938279786491437,loss,loss loss
+retest,perch-v2,8,WGPU (Vulkan HAL),load_ms,ms,lower,156.56889999999999,155.49894999999998,-1.0699500000000057,-0.6833732625061595,gain,loss gain
+retest,perch-v2,8,WGPU (Vulkan HAL),load_first_ms,ms,lower,162.4615,161.3724,-1.089100000000002,-0.6703742117363243,gain,loss gain
+retest,perch-v2,8,WGPU (Vulkan HAL),mean_ms,ms,lower,5.7648525,5.7804475,0.015595000000000248,0.27051862992157893,loss,loss loss
+retest,perch-v2,8,WGPU (Vulkan HAL),median_ms,ms,lower,5.75975,5.77275,0.0129999999999999,0.22570424063543815,loss,loss gain
+retest,perch-v2,8,WGPU (Vulkan HAL),p95_ms,ms,lower,5.79865,5.8407,0.0420499999999997,0.7251687892871672,loss,loss loss
+retest,perch-v2,8,WGPU (Vulkan HAL),p99_ms,ms,lower,5.80395,5.8826,0.07864999999999966,1.3551116050276146,loss,loss loss
+retest,perch-v2,8,WGPU (Vulkan HAL),ram,MiB,lower,456.26171875,456.01171875,-0.25,-0.05479311319058766,gain,
+retest,perch-v2,8,WGPU (Vulkan HAL),vram,MiB,lower,507.796875,507.796875,0.0,0.0,tie,
+retest,perch-v2,8,WGPU (Vulkan HAL),asan_requests_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+retest,perch-v2,8,WGPU (Vulkan HAL),asan_frees_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+retest,perch-v2,8,WGPU (Vulkan HAL),asan_requested_bytes_per_call,bytes/call,lower,0.0,0.0,0.0,,tie,
+retest,perch-v2,8,WGPU (Vulkan HAL),rust_allocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+retest,perch-v2,8,WGPU (Vulkan HAL),rust_reallocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+retest,perch-v2,8,WGPU (Vulkan HAL),rust_deallocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+retest,perch-v2,8,WGPU (Vulkan HAL),rust_bytes_allocated_per_call,bytes/call,lower,0.0,0.0,0.0,,tie,
+retest,embeddinggemma-300m,1,CPU,samples_per_second,inputs/s,higher,110.52190844277932,110.23274003685924,-0.28916840592007986,-0.26163899085202,loss,loss loss
+retest,embeddinggemma-300m,1,CPU,load_ms,ms,lower,124.92075,129.0863,4.165549999999996,3.334554107304033,loss,loss loss
+retest,embeddinggemma-300m,1,CPU,load_first_ms,ms,lower,135.80725,139.9854,4.178149999999988,3.0765294194529336,loss,loss loss
+retest,embeddinggemma-300m,1,CPU,mean_ms,ms,lower,9.04785,9.0715675,0.023717500000000058,0.2621340981559195,loss,loss loss
+retest,embeddinggemma-300m,1,CPU,median_ms,ms,lower,9.034625,9.0739,0.03927499999999995,0.43471643814767535,loss,loss loss
+retest,embeddinggemma-300m,1,CPU,p95_ms,ms,lower,9.1308,9.148399999999999,0.01759999999999806,0.19275419459410248,loss,loss loss
+retest,embeddinggemma-300m,1,CPU,p99_ms,ms,lower,9.146650000000001,9.15695,0.010299999999999088,0.11260953463836376,loss,loss loss
+retest,embeddinggemma-300m,1,CPU,ram,MiB,lower,422.0390625,422.46484375,0.42578125,0.10088669221228752,loss,
+retest,embeddinggemma-300m,1,CPU,asan_requests_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+retest,embeddinggemma-300m,1,CPU,asan_frees_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+retest,embeddinggemma-300m,1,CPU,asan_requested_bytes_per_call,bytes/call,lower,0.0,0.0,0.0,,tie,
+retest,embeddinggemma-300m,1,CPU,rust_allocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+retest,embeddinggemma-300m,1,CPU,rust_reallocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+retest,embeddinggemma-300m,1,CPU,rust_deallocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+retest,embeddinggemma-300m,1,CPU,rust_bytes_allocated_per_call,bytes/call,lower,0.0,0.0,0.0,,tie,
+retest,embeddinggemma-300m,1,WGPU (Vulkan HAL),samples_per_second,inputs/s,higher,385.08897392787867,385.7867476490082,0.6977737211295221,0.18119805249479093,gain,gain gain
+retest,embeddinggemma-300m,1,WGPU (Vulkan HAL),load_ms,ms,lower,155.8501,154.13920000000002,-1.710899999999981,-1.0977856286264687,gain,gain gain
+retest,embeddinggemma-300m,1,WGPU (Vulkan HAL),load_first_ms,ms,lower,158.61545,156.89870000000002,-1.7167499999999905,-1.0823346653809462,gain,gain gain
+retest,embeddinggemma-300m,1,WGPU (Vulkan HAL),mean_ms,ms,lower,2.596695,2.5919925,-0.004702500000000054,-0.1810955849647411,gain,gain gain
+retest,embeddinggemma-300m,1,WGPU (Vulkan HAL),median_ms,ms,lower,2.5959250000000003,2.590875,-0.005050000000000221,-0.19453566647728016,gain,gain gain
+retest,embeddinggemma-300m,1,WGPU (Vulkan HAL),p95_ms,ms,lower,2.6108000000000002,2.6062,-0.0046000000000003816,-0.1761912057607007,gain,gain gain
+retest,embeddinggemma-300m,1,WGPU (Vulkan HAL),p99_ms,ms,lower,2.6126,2.61615,0.003550000000000164,0.13587996631707622,loss,gain loss
+retest,embeddinggemma-300m,1,WGPU (Vulkan HAL),ram,MiB,lower,450.8671875,450.64453125,-0.22265625,-0.04938399958412942,gain,
+retest,embeddinggemma-300m,1,WGPU (Vulkan HAL),vram,MiB,lower,242.046875,242.046875,0.0,0.0,tie,
+retest,embeddinggemma-300m,1,WGPU (Vulkan HAL),asan_requests_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+retest,embeddinggemma-300m,1,WGPU (Vulkan HAL),asan_frees_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+retest,embeddinggemma-300m,1,WGPU (Vulkan HAL),asan_requested_bytes_per_call,bytes/call,lower,0.0,0.0,0.0,,tie,
+retest,embeddinggemma-300m,1,WGPU (Vulkan HAL),rust_allocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+retest,embeddinggemma-300m,1,WGPU (Vulkan HAL),rust_reallocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+retest,embeddinggemma-300m,1,WGPU (Vulkan HAL),rust_deallocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+retest,embeddinggemma-300m,1,WGPU (Vulkan HAL),rust_bytes_allocated_per_call,bytes/call,lower,0.0,0.0,0.0,,tie,
+retest,embeddinggemma-300m,4,WGPU (Vulkan HAL),samples_per_second,inputs/s,higher,1112.4895904555838,1112.1637132676829,-0.3258771879009146,-0.029292605584507747,loss,loss gain
+retest,embeddinggemma-300m,4,WGPU (Vulkan HAL),load_ms,ms,lower,158.49085000000002,155.29295,-3.1979000000000326,-2.017719003967755,gain,gain gain
+retest,embeddinggemma-300m,4,WGPU (Vulkan HAL),load_first_ms,ms,lower,162.51569999999998,159.3075,-3.2081999999999766,-1.9740861959798184,gain,gain gain
+retest,embeddinggemma-300m,4,WGPU (Vulkan HAL),mean_ms,ms,lower,3.59542,3.59649,0.0010700000000003485,0.029760083662000447,loss,loss gain
+retest,embeddinggemma-300m,4,WGPU (Vulkan HAL),median_ms,ms,lower,3.5913250000000003,3.59585,0.004524999999999668,0.12599806478108544,loss,loss loss
+retest,embeddinggemma-300m,4,WGPU (Vulkan HAL),p95_ms,ms,lower,3.6270499999999997,3.6225500000000004,-0.004499999999999282,-0.12406776857223356,gain,loss gain
+retest,embeddinggemma-300m,4,WGPU (Vulkan HAL),p99_ms,ms,lower,3.6372,3.63215,-0.005049999999999777,-0.1388430660947959,gain,gain gain
+retest,embeddinggemma-300m,4,WGPU (Vulkan HAL),ram,MiB,lower,461.8984375,461.7890625,-0.109375,-0.02367944793058019,gain,
+retest,embeddinggemma-300m,4,WGPU (Vulkan HAL),vram,MiB,lower,260.609375,256.671875,-3.9375,-1.5108819473589552,gain,
+retest,embeddinggemma-300m,4,WGPU (Vulkan HAL),asan_requests_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+retest,embeddinggemma-300m,4,WGPU (Vulkan HAL),asan_frees_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+retest,embeddinggemma-300m,4,WGPU (Vulkan HAL),asan_requested_bytes_per_call,bytes/call,lower,0.0,0.0,0.0,,tie,
+retest,embeddinggemma-300m,4,WGPU (Vulkan HAL),rust_allocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+retest,embeddinggemma-300m,4,WGPU (Vulkan HAL),rust_reallocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+retest,embeddinggemma-300m,4,WGPU (Vulkan HAL),rust_deallocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+retest,embeddinggemma-300m,4,WGPU (Vulkan HAL),rust_bytes_allocated_per_call,bytes/call,lower,0.0,0.0,0.0,,tie,
+retest,embeddinggemma-300m,8,CPU,samples_per_second,inputs/s,higher,154.3545716415728,154.76959718562347,0.41502554405067826,0.2688780381668421,gain,gain loss
+retest,embeddinggemma-300m,8,CPU,load_ms,ms,lower,123.16104999999999,123.68465,0.523600000000016,0.4251344073471497,loss,gain loss
+retest,embeddinggemma-300m,8,CPU,load_first_ms,ms,lower,175.89800000000002,176.928,1.0299999999999727,0.5855666352090338,loss,gain loss
+retest,embeddinggemma-300m,8,CPU,mean_ms,ms,lower,51.828604999999996,51.6907875,-0.13781749999999704,-0.2659101089060756,gain,gain loss
+retest,embeddinggemma-300m,8,CPU,median_ms,ms,lower,51.87045,51.751175,-0.11927499999999469,-0.22994787976583497,gain,gain loss
+retest,embeddinggemma-300m,8,CPU,p95_ms,ms,lower,52.03495,51.88955,-0.1454000000000022,-0.2794275770419685,gain,gain loss
+retest,embeddinggemma-300m,8,CPU,p99_ms,ms,lower,52.092349999999996,51.986850000000004,-0.10549999999999216,-0.2025249388825645,gain,gain loss
+retest,embeddinggemma-300m,8,CPU,ram,MiB,lower,422.15234375,422.046875,-0.10546875,-0.024983575612325115,gain,
+retest,embeddinggemma-300m,8,CPU,asan_requests_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+retest,embeddinggemma-300m,8,CPU,asan_frees_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+retest,embeddinggemma-300m,8,CPU,asan_requested_bytes_per_call,bytes/call,lower,0.0,0.0,0.0,,tie,
+retest,embeddinggemma-300m,8,CPU,rust_allocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+retest,embeddinggemma-300m,8,CPU,rust_reallocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+retest,embeddinggemma-300m,8,CPU,rust_deallocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+retest,embeddinggemma-300m,8,CPU,rust_bytes_allocated_per_call,bytes/call,lower,0.0,0.0,0.0,,tie,
+retest,embeddinggemma-300m,8,WGPU (Vulkan HAL),samples_per_second,inputs/s,higher,1401.4490199114828,1399.4672570538937,-1.9817628575890467,-0.14140813040164346,loss,loss gain
+retest,embeddinggemma-300m,8,WGPU (Vulkan HAL),load_ms,ms,lower,167.244,167.21179999999998,-0.032200000000017326,-0.019253306546129778,gain,loss gain
+retest,embeddinggemma-300m,8,WGPU (Vulkan HAL),load_first_ms,ms,lower,173.7098,173.66989999999998,-0.039900000000017144,-0.022969343122847263,gain,loss gain
+retest,embeddinggemma-300m,8,WGPU (Vulkan HAL),mean_ms,ms,lower,5.70825,5.716335,0.008085000000000342,0.1416371041913056,loss,loss gain
+retest,embeddinggemma-300m,8,WGPU (Vulkan HAL),median_ms,ms,lower,5.70575,5.716725,0.010975000000000179,0.19234982254743294,loss,loss gain
+retest,embeddinggemma-300m,8,WGPU (Vulkan HAL),p95_ms,ms,lower,5.74085,5.7620000000000005,0.021150000000000446,0.3684123431199282,loss,loss loss
+retest,embeddinggemma-300m,8,WGPU (Vulkan HAL),p99_ms,ms,lower,5.75385,5.766249999999999,0.012399999999999523,0.21550787733430887,loss,loss loss
+retest,embeddinggemma-300m,8,WGPU (Vulkan HAL),ram,MiB,lower,461.8046875,461.71484375,-0.08984375,-0.01945492378745417,gain,
+retest,embeddinggemma-300m,8,WGPU (Vulkan HAL),vram,MiB,lower,263.421875,263.421875,0.0,0.0,tie,
+retest,embeddinggemma-300m,8,WGPU (Vulkan HAL),asan_requests_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+retest,embeddinggemma-300m,8,WGPU (Vulkan HAL),asan_frees_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+retest,embeddinggemma-300m,8,WGPU (Vulkan HAL),asan_requested_bytes_per_call,bytes/call,lower,0.0,0.0,0.0,,tie,
+retest,embeddinggemma-300m,8,WGPU (Vulkan HAL),rust_allocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+retest,embeddinggemma-300m,8,WGPU (Vulkan HAL),rust_reallocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+retest,embeddinggemma-300m,8,WGPU (Vulkan HAL),rust_deallocations_per_call,events/call,lower,0.0,0.0,0.0,,tie,
+retest,embeddinggemma-300m,8,WGPU (Vulkan HAL),rust_bytes_allocated_per_call,bytes/call,lower,0.0,0.0,0.0,,tie,
+combined,yolo26n-seg,1,CPU,samples_per_second,inputs/s,higher,197.61296965032255,197.76935857186487,0.15638892154231598,0.07913899670606295,gain,
+combined,yolo26n-seg,1,WGPU (Vulkan HAL),samples_per_second,inputs/s,higher,752.5845122969542,752.980879225199,0.39636692824478814,0.05266743093543802,gain,
+combined,yolo26n-seg,4,CPU,samples_per_second,inputs/s,higher,216.2307717910347,216.46056614606022,0.22979435502551837,0.10627273496834899,gain,
+combined,yolo26n-seg,4,WGPU (Vulkan HAL),samples_per_second,inputs/s,higher,1099.0827306592143,1108.5672631894129,9.484532530198521,0.8629498276721881,gain,
+combined,yolo26n-seg,8,CPU,samples_per_second,inputs/s,higher,213.49865177277917,213.73987555571512,0.24122378293594693,0.11298609191812137,gain,
+combined,yolo26n-seg,8,WGPU (Vulkan HAL),samples_per_second,inputs/s,higher,1163.1090276683167,1168.6961307336787,5.587103065362044,0.4803593586202748,gain,
+combined,SpeciesNetv4.0.0a,1,CPU,samples_per_second,inputs/s,higher,36.6382119366895,37.031669979841695,0.3934580431521937,1.0739007783242327,gain,
+combined,SpeciesNetv4.0.0a,1,WGPU (Vulkan HAL),samples_per_second,inputs/s,higher,166.35583339749968,166.0907688691711,-0.26506452832859395,-0.15933587834893181,loss,
+combined,SpeciesNetv4.0.0a,4,CPU,samples_per_second,inputs/s,higher,42.07870708583758,42.156466947289374,0.07775986145179559,0.18479622316620592,gain,
+combined,SpeciesNetv4.0.0a,4,WGPU (Vulkan HAL),samples_per_second,inputs/s,higher,339.4915393082195,340.2289860925263,0.737446784306826,0.21722096103176103,gain,
+combined,SpeciesNetv4.0.0a,8,CPU,samples_per_second,inputs/s,higher,43.111283528715006,43.14920761616085,0.037924087445844634,0.08796789225862245,gain,
+combined,SpeciesNetv4.0.0a,8,WGPU (Vulkan HAL),samples_per_second,inputs/s,higher,396.3843547264622,396.9819834785371,0.5976287520748542,0.1507700152513003,gain,
+combined,dinov3-vits16,1,CPU,samples_per_second,inputs/s,higher,216.27027664194136,216.9352696662784,0.6649930243370363,0.3074823940961702,gain,
+combined,dinov3-vits16,1,WGPU (Vulkan HAL),samples_per_second,inputs/s,higher,947.2676876538059,949.420117648267,2.1524299944611585,0.22722510463670798,gain,
+combined,dinov3-vits16,4,CPU,samples_per_second,inputs/s,higher,236.4462207986836,235.79864313957916,-0.6475776591044564,-0.2738794711613646,loss,
+combined,dinov3-vits16,4,WGPU (Vulkan HAL),samples_per_second,inputs/s,higher,2131.833975369571,2125.304292873451,-6.529682496120131,-0.3062941378907391,loss,
+combined,dinov3-vits16,8,CPU,samples_per_second,inputs/s,higher,232.478621735912,234.31252766845193,1.833905932539949,0.7888492794934088,gain,
+combined,dinov3-vits16,8,WGPU (Vulkan HAL),samples_per_second,inputs/s,higher,2486.642133351983,2489.3260732046233,2.6839398526403784,0.10793430291564654,gain,
+combined,perch-v2,1,CPU,samples_per_second,inputs/s,higher,111.34839958702631,114.62640569075164,3.278006103725332,2.9439184720058353,gain,
+combined,perch-v2,1,WGPU (Vulkan HAL),samples_per_second,inputs/s,higher,518.2414743961135,518.7557087236202,0.5142343275066423,0.09922677996889728,gain,
+combined,perch-v2,4,CPU,samples_per_second,inputs/s,higher,132.56047058380955,132.25154349965135,-0.30892708415819925,-0.23304615832884235,loss,
+combined,perch-v2,4,WGPU (Vulkan HAL),samples_per_second,inputs/s,higher,1127.840104822777,1125.936522570582,-1.903582252195065,-0.16878121677489366,loss,
+combined,perch-v2,8,CPU,samples_per_second,inputs/s,higher,135.4106526991003,135.55573419551877,0.14508149641847012,0.10714186330735842,gain,
+combined,perch-v2,8,WGPU (Vulkan HAL),samples_per_second,inputs/s,higher,1387.6898352787102,1383.4618190448273,-4.228016233882954,-0.3046802049273323,loss,
+combined,embeddinggemma-300m,1,CPU,samples_per_second,inputs/s,higher,109.88942195748676,109.89450806708511,0.005086109598352095,0.0046283887090714515,gain,
+combined,embeddinggemma-300m,1,WGPU (Vulkan HAL),samples_per_second,inputs/s,higher,386.03806848782165,385.7867476490082,-0.2513208388134558,-0.06510260498346909,loss,
+combined,embeddinggemma-300m,4,CPU,samples_per_second,inputs/s,higher,140.63455550905627,144.34248535311895,3.707929844062676,2.636570955581319,gain,
+combined,embeddinggemma-300m,4,WGPU (Vulkan HAL),samples_per_second,inputs/s,higher,1110.9677715884945,1112.9674258420987,1.9996542536041488,0.1799921028082574,gain,
+combined,embeddinggemma-300m,8,CPU,samples_per_second,inputs/s,higher,153.03661576553782,152.85124040495288,-0.18537536058494197,-0.1211313773881062,loss,
+combined,embeddinggemma-300m,8,WGPU (Vulkan HAL),samples_per_second,inputs/s,higher,1400.0693937824917,1399.4672570538937,-0.6021367285979977,-0.04300763456954737,loss,

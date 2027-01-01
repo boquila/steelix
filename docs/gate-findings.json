@@ -1,0 +1,1297 @@
+{
+  "format": "Each finding applies to every combination of its cases and metrics. Counts include each combination once. Unavailable routes give context and do not add findings.",
+  "statuses": {
+    "ort": "loss to ONNX Runtime",
+    "loss": "Steelix CUDA loss to named backend",
+    "both zero": "zero allocation tie",
+    "tie": "other tie",
+    "missing": "no comparable measurement available",
+    "raw differences": "output exceeded the reference limits",
+    "low scores only": "only low-scoring detections differed",
+    "decision changes": "selected labels or tokens differed"
+  },
+  "performance_gate": {
+    "exit_code": 1,
+    "counts": {
+      "both zero": 138,
+      "decision changes": 6,
+      "low scores only": 4,
+      "missing": 612,
+      "ort": 91,
+      "raw differences": 33
+    },
+    "studies": [
+      {
+        "source": "performance-comparison.json",
+        "revisions": [
+          "6100b837b3fd51c5490d706bbddaac833b181b1a"
+        ],
+        "counts": {
+          "both zero": 45,
+          "ort": 17
+        },
+        "findings": [
+          {
+            "status": "both zero",
+            "metrics": [
+              "rust_reallocations_per_call"
+            ],
+            "cases": [
+              "SpeciesNetv4.0.0a CPU vs CPU batch 1",
+              "SpeciesNetv4.0.0a CPU vs CPU batch 4",
+              "SpeciesNetv4.0.0a CPU vs CPU batch 8",
+              "SpeciesNetv4.0.0a WGPU (Vulkan HAL) vs WebGPU/D3D12 batch 1",
+              "SpeciesNetv4.0.0a WGPU (Vulkan HAL) vs WebGPU/D3D12 batch 4",
+              "SpeciesNetv4.0.0a WGPU (Vulkan HAL) vs WebGPU/D3D12 batch 8",
+              "SpeciesNetv4.0.0a WGPU (Vulkan HAL) vs WebGPU/Vulkan batch 1",
+              "SpeciesNetv4.0.0a WGPU (Vulkan HAL) vs WebGPU/Vulkan batch 4",
+              "SpeciesNetv4.0.0a WGPU (Vulkan HAL) vs WebGPU/Vulkan batch 8",
+              "dinov3-vits16 CPU vs CPU batch 1",
+              "dinov3-vits16 CPU vs CPU batch 4",
+              "dinov3-vits16 CPU vs CPU batch 8",
+              "dinov3-vits16 WGPU (Vulkan HAL) vs WebGPU/D3D12 batch 1",
+              "dinov3-vits16 WGPU (Vulkan HAL) vs WebGPU/D3D12 batch 4",
+              "dinov3-vits16 WGPU (Vulkan HAL) vs WebGPU/D3D12 batch 8",
+              "dinov3-vits16 WGPU (Vulkan HAL) vs WebGPU/Vulkan batch 1",
+              "dinov3-vits16 WGPU (Vulkan HAL) vs WebGPU/Vulkan batch 4",
+              "dinov3-vits16 WGPU (Vulkan HAL) vs WebGPU/Vulkan batch 8",
+              "embeddinggemma-300m CPU vs CPU batch 1",
+              "embeddinggemma-300m CPU vs CPU batch 4",
+              "embeddinggemma-300m CPU vs CPU batch 8",
+              "embeddinggemma-300m WGPU (Vulkan HAL) vs WebGPU/D3D12 batch 1",
+              "embeddinggemma-300m WGPU (Vulkan HAL) vs WebGPU/D3D12 batch 4",
+              "embeddinggemma-300m WGPU (Vulkan HAL) vs WebGPU/D3D12 batch 8",
+              "embeddinggemma-300m WGPU (Vulkan HAL) vs WebGPU/Vulkan batch 1",
+              "embeddinggemma-300m WGPU (Vulkan HAL) vs WebGPU/Vulkan batch 4",
+              "embeddinggemma-300m WGPU (Vulkan HAL) vs WebGPU/Vulkan batch 8",
+              "perch-v2 CPU vs CPU batch 1",
+              "perch-v2 CPU vs CPU batch 4",
+              "perch-v2 CPU vs CPU batch 8",
+              "perch-v2 WGPU (Vulkan HAL) vs WebGPU/D3D12 batch 1",
+              "perch-v2 WGPU (Vulkan HAL) vs WebGPU/D3D12 batch 4",
+              "perch-v2 WGPU (Vulkan HAL) vs WebGPU/D3D12 batch 8",
+              "perch-v2 WGPU (Vulkan HAL) vs WebGPU/Vulkan batch 1",
+              "perch-v2 WGPU (Vulkan HAL) vs WebGPU/Vulkan batch 4",
+              "perch-v2 WGPU (Vulkan HAL) vs WebGPU/Vulkan batch 8",
+              "yolo26n-seg CPU vs CPU batch 1",
+              "yolo26n-seg CPU vs CPU batch 4",
+              "yolo26n-seg CPU vs CPU batch 8",
+              "yolo26n-seg WGPU (Vulkan HAL) vs WebGPU/D3D12 batch 1",
+              "yolo26n-seg WGPU (Vulkan HAL) vs WebGPU/D3D12 batch 4",
+              "yolo26n-seg WGPU (Vulkan HAL) vs WebGPU/D3D12 batch 8",
+              "yolo26n-seg WGPU (Vulkan HAL) vs WebGPU/Vulkan batch 1",
+              "yolo26n-seg WGPU (Vulkan HAL) vs WebGPU/Vulkan batch 4",
+              "yolo26n-seg WGPU (Vulkan HAL) vs WebGPU/Vulkan batch 8"
+            ]
+          },
+          {
+            "status": "ort",
+            "metrics": [
+              "throughput gain"
+            ],
+            "cases": [
+              "DINOv3 ViT-S/16 CPU batch 1 to 4",
+              "DINOv3 ViT-S/16 CPU batch 1 to 8",
+              "DINOv3 ViT-S/16 WGPU (Vulkan HAL) vs WebGPU/D3D12 batch 1 to 4",
+              "DINOv3 ViT-S/16 WGPU (Vulkan HAL) vs WebGPU/D3D12 batch 1 to 8",
+              "DINOv3 ViT-S/16 WGPU (Vulkan HAL) vs WebGPU/Vulkan batch 1 to 4",
+              "DINOv3 ViT-S/16 WGPU (Vulkan HAL) vs WebGPU/Vulkan batch 1 to 8",
+              "EmbeddingGemma 300M CPU batch 1 to 4",
+              "EmbeddingGemma 300M WGPU (Vulkan HAL) vs WebGPU/D3D12 batch 1 to 4",
+              "EmbeddingGemma 300M WGPU (Vulkan HAL) vs WebGPU/D3D12 batch 1 to 8",
+              "EmbeddingGemma 300M WGPU (Vulkan HAL) vs WebGPU/Vulkan batch 1 to 4",
+              "EmbeddingGemma 300M WGPU (Vulkan HAL) vs WebGPU/Vulkan batch 1 to 8",
+              "Perch v2 WGPU (Vulkan HAL) vs WebGPU/Vulkan batch 1 to 4",
+              "Perch v2 WGPU (Vulkan HAL) vs WebGPU/Vulkan batch 1 to 8",
+              "SpeciesNet v4.0.0a CPU batch 1 to 4",
+              "SpeciesNet v4.0.0a WGPU (Vulkan HAL) vs WebGPU/D3D12 batch 1 to 4",
+              "YOLO26n-seg WGPU (Vulkan HAL) vs WebGPU/Vulkan batch 1 to 4",
+              "YOLO26n-seg WGPU (Vulkan HAL) vs WebGPU/Vulkan batch 1 to 8"
+            ]
+          }
+        ]
+      },
+      {
+        "source": "hub-results.json",
+        "revisions": [
+          "5e9a0577dff2589317635bb6ad2791bae84a106a"
+        ],
+        "counts": {
+          "low scores only": 4,
+          "ort": 39
+        },
+        "findings": [
+          {
+            "status": "low scores only",
+            "metrics": [
+              "ORT output check",
+              "Study output check"
+            ],
+            "cases": [
+              "cai_uk_mammals_yolo10x_v1.0.0",
+              "cai_uk_mammals_yolo26x_v1.0.0"
+            ]
+          },
+          {
+            "status": "ort",
+            "metrics": [
+              "throughput gain"
+            ],
+            "cases": [
+              "Alita WGPU (Vulkan HAL) vs WebGPU/Vulkan batch 1 to 2",
+              "Alita WGPU (Vulkan HAL) vs WebGPU/Vulkan batch 1 to 4",
+              "Alita WGPU (Vulkan HAL) vs WebGPU/Vulkan batch 1 to 8",
+              "HerdNet-General WGPU (Vulkan HAL) vs WebGPU/Vulkan batch 1 to 4",
+              "HerdNet-General WGPU (Vulkan HAL) vs WebGPU/Vulkan batch 1 to 8",
+              "MD_AudioBirds_V1 WGPU (Vulkan HAL) vs WebGPU/Vulkan batch 1 to 2",
+              "MD_AudioBirds_V1 WGPU (Vulkan HAL) vs WebGPU/Vulkan batch 1 to 4",
+              "MD_AudioBirds_V1 WGPU (Vulkan HAL) vs WebGPU/Vulkan batch 1 to 8",
+              "MDv1000-cedar WGPU (Vulkan HAL) vs WebGPU/Vulkan batch 1 to 2",
+              "MDv1000-cedar WGPU (Vulkan HAL) vs WebGPU/Vulkan batch 1 to 4",
+              "SpeciesNetv4.0.0b CPU batch 1 to 2",
+              "bioclip2 CPU batch 1 to 2",
+              "bioclip2 WGPU (Vulkan HAL) vs WebGPU/Vulkan batch 1 to 2",
+              "bioclip2 WGPU (Vulkan HAL) vs WebGPU/Vulkan batch 1 to 4",
+              "bioclip2 WGPU (Vulkan HAL) vs WebGPU/Vulkan batch 1 to 8",
+              "dinov3-vitb16 WGPU (Vulkan HAL) vs WebGPU/Vulkan batch 1 to 2",
+              "dinov3-vitb16 WGPU (Vulkan HAL) vs WebGPU/Vulkan batch 1 to 4",
+              "dinov3-vitb16 WGPU (Vulkan HAL) vs WebGPU/Vulkan batch 1 to 8",
+              "dinov3-vitl16 CPU batch 1 to 2",
+              "dinov3-vitl16 CPU batch 1 to 4",
+              "dinov3-vitl16 WGPU (Vulkan HAL) vs WebGPU/Vulkan batch 1 to 2",
+              "dinov3-vitl16 WGPU (Vulkan HAL) vs WebGPU/Vulkan batch 1 to 4",
+              "dinov3-vitl16 WGPU (Vulkan HAL) vs WebGPU/Vulkan batch 1 to 8",
+              "dinov3-vits16 CPU batch 1 to 2",
+              "dinov3-vits16 CPU batch 1 to 4",
+              "dinov3-vits16 CPU batch 1 to 8",
+              "dinov3-vits16 WGPU (Vulkan HAL) vs WebGPU/Vulkan batch 1 to 2",
+              "dinov3-vits16 WGPU (Vulkan HAL) vs WebGPU/Vulkan batch 1 to 4",
+              "dinov3-vits16 WGPU (Vulkan HAL) vs WebGPU/Vulkan batch 1 to 8",
+              "dinov3-vits16plus CPU batch 1 to 2",
+              "dinov3-vits16plus CPU batch 1 to 4",
+              "dinov3-vits16plus CPU batch 1 to 8",
+              "dinov3-vits16plus WGPU (Vulkan HAL) vs WebGPU/Vulkan batch 1 to 2",
+              "dinov3-vits16plus WGPU (Vulkan HAL) vs WebGPU/Vulkan batch 1 to 4",
+              "dinov3-vits16plus WGPU (Vulkan HAL) vs WebGPU/Vulkan batch 1 to 8",
+              "perch-v2 CPU batch 1 to 2",
+              "perch-v2 WGPU (Vulkan HAL) vs WebGPU/Vulkan batch 1 to 2",
+              "perch-v2 WGPU (Vulkan HAL) vs WebGPU/Vulkan batch 1 to 4",
+              "perch-v2 WGPU (Vulkan HAL) vs WebGPU/Vulkan batch 1 to 8"
+            ]
+          }
+        ]
+      },
+      {
+        "source": "hub-profiles.json",
+        "revisions": [
+          "6beae006f9a64b5f189ff5b36fce57a95b6bb7cd"
+        ],
+        "counts": {
+          "both zero": 18,
+          "missing": 612
+        },
+        "findings": [
+          {
+            "status": "both zero",
+            "metrics": [
+              "rust_reallocations_per_call"
+            ],
+            "cases": [
+              "age Steelix CPU vs ONNX Runtime CPU",
+              "age-lin Steelix CPU vs ONNX Runtime CPU",
+              "age-scratch Steelix CPU vs ONNX Runtime CPU",
+              "backbone Steelix CPU vs ONNX Runtime CPU",
+              "backbone-teacher Steelix CPU vs ONNX Runtime CPU",
+              "instance Steelix CPU vs ONNX Runtime CPU",
+              "instance-dec Steelix CPU vs ONNX Runtime CPU",
+              "instance-head Steelix CPU vs ONNX Runtime CPU",
+              "instance-scratch Steelix CPU vs ONNX Runtime CPU",
+              "prototypes Steelix CPU vs ONNX Runtime CPU",
+              "prototypes-teacher Steelix CPU vs ONNX Runtime CPU",
+              "semantic Steelix CPU vs ONNX Runtime CPU",
+              "semantic-dec Steelix CPU vs ONNX Runtime CPU",
+              "semantic-lin Steelix CPU vs ONNX Runtime CPU",
+              "semantic-scratch Steelix CPU vs ONNX Runtime CPU",
+              "species Steelix CPU vs ONNX Runtime CPU",
+              "species-lin Steelix CPU vs ONNX Runtime CPU",
+              "species-scratch Steelix CPU vs ONNX Runtime CPU"
+            ]
+          },
+          {
+            "status": "missing",
+            "metrics": [
+              "ONNX Runtime outputs",
+              "asan_frees_per_call",
+              "asan_requested_bytes_per_call",
+              "asan_requests_per_call",
+              "load_first_ms",
+              "load_ms",
+              "mean_ms",
+              "median_ms",
+              "p95_ms",
+              "p99_ms",
+              "ram",
+              "rust_allocations_per_call",
+              "rust_bytes_allocated_per_call",
+              "rust_deallocations_per_call",
+              "rust_reallocations_per_call",
+              "samples_per_second",
+              "vram"
+            ],
+            "cases": [
+              "age Steelix WGPU (Vulkan) vs ONNX Runtime WebGPU/D3D12",
+              "age Steelix WGPU (Vulkan) vs ONNX Runtime WebGPU/Vulkan",
+              "age-lin Steelix WGPU (Vulkan) vs ONNX Runtime WebGPU/D3D12",
+              "age-lin Steelix WGPU (Vulkan) vs ONNX Runtime WebGPU/Vulkan",
+              "age-scratch Steelix WGPU (Vulkan) vs ONNX Runtime WebGPU/D3D12",
+              "age-scratch Steelix WGPU (Vulkan) vs ONNX Runtime WebGPU/Vulkan",
+              "backbone Steelix WGPU (Vulkan) vs ONNX Runtime WebGPU/D3D12",
+              "backbone Steelix WGPU (Vulkan) vs ONNX Runtime WebGPU/Vulkan",
+              "backbone-teacher Steelix WGPU (Vulkan) vs ONNX Runtime WebGPU/D3D12",
+              "backbone-teacher Steelix WGPU (Vulkan) vs ONNX Runtime WebGPU/Vulkan",
+              "instance Steelix WGPU (Vulkan) vs ONNX Runtime WebGPU/D3D12",
+              "instance Steelix WGPU (Vulkan) vs ONNX Runtime WebGPU/Vulkan",
+              "instance-dec Steelix WGPU (Vulkan) vs ONNX Runtime WebGPU/D3D12",
+              "instance-dec Steelix WGPU (Vulkan) vs ONNX Runtime WebGPU/Vulkan",
+              "instance-head Steelix WGPU (Vulkan) vs ONNX Runtime WebGPU/D3D12",
+              "instance-head Steelix WGPU (Vulkan) vs ONNX Runtime WebGPU/Vulkan",
+              "instance-scratch Steelix WGPU (Vulkan) vs ONNX Runtime WebGPU/D3D12",
+              "instance-scratch Steelix WGPU (Vulkan) vs ONNX Runtime WebGPU/Vulkan",
+              "prototypes Steelix WGPU (Vulkan) vs ONNX Runtime WebGPU/D3D12",
+              "prototypes Steelix WGPU (Vulkan) vs ONNX Runtime WebGPU/Vulkan",
+              "prototypes-teacher Steelix WGPU (Vulkan) vs ONNX Runtime WebGPU/D3D12",
+              "prototypes-teacher Steelix WGPU (Vulkan) vs ONNX Runtime WebGPU/Vulkan",
+              "semantic Steelix WGPU (Vulkan) vs ONNX Runtime WebGPU/D3D12",
+              "semantic Steelix WGPU (Vulkan) vs ONNX Runtime WebGPU/Vulkan",
+              "semantic-dec Steelix WGPU (Vulkan) vs ONNX Runtime WebGPU/D3D12",
+              "semantic-dec Steelix WGPU (Vulkan) vs ONNX Runtime WebGPU/Vulkan",
+              "semantic-lin Steelix WGPU (Vulkan) vs ONNX Runtime WebGPU/D3D12",
+              "semantic-lin Steelix WGPU (Vulkan) vs ONNX Runtime WebGPU/Vulkan",
+              "semantic-scratch Steelix WGPU (Vulkan) vs ONNX Runtime WebGPU/D3D12",
+              "semantic-scratch Steelix WGPU (Vulkan) vs ONNX Runtime WebGPU/Vulkan",
+              "species Steelix WGPU (Vulkan) vs ONNX Runtime WebGPU/D3D12",
+              "species Steelix WGPU (Vulkan) vs ONNX Runtime WebGPU/Vulkan",
+              "species-lin Steelix WGPU (Vulkan) vs ONNX Runtime WebGPU/D3D12",
+              "species-lin Steelix WGPU (Vulkan) vs ONNX Runtime WebGPU/Vulkan",
+              "species-scratch Steelix WGPU (Vulkan) vs ONNX Runtime WebGPU/D3D12",
+              "species-scratch Steelix WGPU (Vulkan) vs ONNX Runtime WebGPU/Vulkan"
+            ]
+          }
+        ],
+        "unavailable_routes": [
+          {
+            "model": "prototypes",
+            "runtime": "ort",
+            "backend": "wgpu",
+            "webgpu_api": "vulkan",
+            "batch": 1,
+            "error": "GPU-only unsupported"
+          },
+          {
+            "model": "prototypes",
+            "runtime": "ort",
+            "backend": "wgpu",
+            "webgpu_api": "d3d12",
+            "batch": 1,
+            "error": "GPU-only unsupported"
+          },
+          {
+            "model": "instance-head",
+            "runtime": "ort",
+            "backend": "wgpu",
+            "webgpu_api": "vulkan",
+            "batch": 1,
+            "error": "GPU-only unsupported"
+          },
+          {
+            "model": "instance-head",
+            "runtime": "ort",
+            "backend": "wgpu",
+            "webgpu_api": "d3d12",
+            "batch": 1,
+            "error": "GPU-only unsupported"
+          },
+          {
+            "model": "age-lin",
+            "runtime": "ort",
+            "backend": "wgpu",
+            "webgpu_api": "vulkan",
+            "batch": 1,
+            "error": "GPU-only unsupported"
+          },
+          {
+            "model": "age-lin",
+            "runtime": "ort",
+            "backend": "wgpu",
+            "webgpu_api": "d3d12",
+            "batch": 1,
+            "error": "GPU-only unsupported"
+          },
+          {
+            "model": "age",
+            "runtime": "ort",
+            "backend": "wgpu",
+            "webgpu_api": "vulkan",
+            "batch": 1,
+            "error": "GPU-only unsupported"
+          },
+          {
+            "model": "age",
+            "runtime": "ort",
+            "backend": "wgpu",
+            "webgpu_api": "d3d12",
+            "batch": 1,
+            "error": "GPU-only unsupported"
+          },
+          {
+            "model": "age-scratch",
+            "runtime": "ort",
+            "backend": "wgpu",
+            "webgpu_api": "vulkan",
+            "batch": 1,
+            "error": "GPU-only unsupported"
+          },
+          {
+            "model": "age-scratch",
+            "runtime": "ort",
+            "backend": "wgpu",
+            "webgpu_api": "d3d12",
+            "batch": 1,
+            "error": "GPU-only unsupported"
+          },
+          {
+            "model": "backbone",
+            "runtime": "ort",
+            "backend": "wgpu",
+            "webgpu_api": "vulkan",
+            "batch": 1,
+            "error": "GPU-only unsupported"
+          },
+          {
+            "model": "backbone",
+            "runtime": "ort",
+            "backend": "wgpu",
+            "webgpu_api": "d3d12",
+            "batch": 1,
+            "error": "GPU-only unsupported"
+          },
+          {
+            "model": "backbone-teacher",
+            "runtime": "ort",
+            "backend": "wgpu",
+            "webgpu_api": "vulkan",
+            "batch": 1,
+            "error": "GPU-only unsupported"
+          },
+          {
+            "model": "backbone-teacher",
+            "runtime": "ort",
+            "backend": "wgpu",
+            "webgpu_api": "d3d12",
+            "batch": 1,
+            "error": "GPU-only unsupported"
+          },
+          {
+            "model": "instance",
+            "runtime": "ort",
+            "backend": "wgpu",
+            "webgpu_api": "vulkan",
+            "batch": 1,
+            "error": "GPU-only unsupported"
+          },
+          {
+            "model": "instance",
+            "runtime": "ort",
+            "backend": "wgpu",
+            "webgpu_api": "d3d12",
+            "batch": 1,
+            "error": "GPU-only unsupported"
+          },
+          {
+            "model": "instance-dec",
+            "runtime": "ort",
+            "backend": "wgpu",
+            "webgpu_api": "vulkan",
+            "batch": 1,
+            "error": "GPU-only unsupported"
+          },
+          {
+            "model": "instance-dec",
+            "runtime": "ort",
+            "backend": "wgpu",
+            "webgpu_api": "d3d12",
+            "batch": 1,
+            "error": "GPU-only unsupported"
+          },
+          {
+            "model": "instance-scratch",
+            "runtime": "ort",
+            "backend": "wgpu",
+            "webgpu_api": "vulkan",
+            "batch": 1,
+            "error": "GPU-only unsupported"
+          },
+          {
+            "model": "instance-scratch",
+            "runtime": "ort",
+            "backend": "wgpu",
+            "webgpu_api": "d3d12",
+            "batch": 1,
+            "error": "GPU-only unsupported"
+          },
+          {
+            "model": "prototypes-teacher",
+            "runtime": "ort",
+            "backend": "wgpu",
+            "webgpu_api": "vulkan",
+            "batch": 1,
+            "error": "GPU-only unsupported"
+          },
+          {
+            "model": "prototypes-teacher",
+            "runtime": "ort",
+            "backend": "wgpu",
+            "webgpu_api": "d3d12",
+            "batch": 1,
+            "error": "GPU-only unsupported"
+          },
+          {
+            "model": "semantic",
+            "runtime": "ort",
+            "backend": "wgpu",
+            "webgpu_api": "vulkan",
+            "batch": 1,
+            "error": "GPU-only unsupported"
+          },
+          {
+            "model": "semantic",
+            "runtime": "ort",
+            "backend": "wgpu",
+            "webgpu_api": "d3d12",
+            "batch": 1,
+            "error": "GPU-only unsupported"
+          },
+          {
+            "model": "semantic-dec",
+            "runtime": "ort",
+            "backend": "wgpu",
+            "webgpu_api": "vulkan",
+            "batch": 1,
+            "error": "GPU-only unsupported"
+          },
+          {
+            "model": "semantic-dec",
+            "runtime": "ort",
+            "backend": "wgpu",
+            "webgpu_api": "d3d12",
+            "batch": 1,
+            "error": "GPU-only unsupported"
+          },
+          {
+            "model": "semantic-lin",
+            "runtime": "ort",
+            "backend": "wgpu",
+            "webgpu_api": "vulkan",
+            "batch": 1,
+            "error": "GPU-only unsupported"
+          },
+          {
+            "model": "semantic-lin",
+            "runtime": "ort",
+            "backend": "wgpu",
+            "webgpu_api": "d3d12",
+            "batch": 1,
+            "error": "GPU-only unsupported"
+          },
+          {
+            "model": "semantic-scratch",
+            "runtime": "ort",
+            "backend": "wgpu",
+            "webgpu_api": "vulkan",
+            "batch": 1,
+            "error": "GPU-only unsupported"
+          },
+          {
+            "model": "semantic-scratch",
+            "runtime": "ort",
+            "backend": "wgpu",
+            "webgpu_api": "d3d12",
+            "batch": 1,
+            "error": "GPU-only unsupported"
+          },
+          {
+            "model": "species",
+            "runtime": "ort",
+            "backend": "wgpu",
+            "webgpu_api": "vulkan",
+            "batch": 1,
+            "error": "GPU-only unsupported"
+          },
+          {
+            "model": "species",
+            "runtime": "ort",
+            "backend": "wgpu",
+            "webgpu_api": "d3d12",
+            "batch": 1,
+            "error": "GPU-only unsupported"
+          },
+          {
+            "model": "species-lin",
+            "runtime": "ort",
+            "backend": "wgpu",
+            "webgpu_api": "vulkan",
+            "batch": 1,
+            "error": "GPU-only unsupported"
+          },
+          {
+            "model": "species-lin",
+            "runtime": "ort",
+            "backend": "wgpu",
+            "webgpu_api": "d3d12",
+            "batch": 1,
+            "error": "GPU-only unsupported"
+          },
+          {
+            "model": "species-scratch",
+            "runtime": "ort",
+            "backend": "wgpu",
+            "webgpu_api": "vulkan",
+            "batch": 1,
+            "error": "GPU-only unsupported"
+          },
+          {
+            "model": "species-scratch",
+            "runtime": "ort",
+            "backend": "wgpu",
+            "webgpu_api": "d3d12",
+            "batch": 1,
+            "error": "GPU-only unsupported"
+          }
+        ]
+      },
+      {
+        "source": "other.json.gz",
+        "revisions": [
+          "7ba62e02cc5a99bd493bff7ebacb86eafec7fab7"
+        ],
+        "counts": {
+          "both zero": 75,
+          "decision changes": 6,
+          "ort": 35,
+          "raw differences": 33
+        },
+        "findings": [
+          {
+            "status": "both zero",
+            "metrics": [
+              "rust_reallocations_per_call"
+            ],
+            "cases": [
+              "kokoro CPU vs CPU batch 1",
+              "kokoro WGPU (Vulkan HAL) vs WebGPU/D3D12 batch 1",
+              "kokoro WGPU (Vulkan HAL) vs WebGPU/Vulkan batch 1",
+              "magika CPU vs CPU batch 1",
+              "magika CPU vs CPU batch 4",
+              "magika CPU vs CPU batch 8",
+              "magika WGPU (Vulkan HAL) vs WebGPU/D3D12 batch 1",
+              "magika WGPU (Vulkan HAL) vs WebGPU/D3D12 batch 4",
+              "magika WGPU (Vulkan HAL) vs WebGPU/D3D12 batch 8",
+              "magika WGPU (Vulkan HAL) vs WebGPU/Vulkan batch 1",
+              "magika WGPU (Vulkan HAL) vs WebGPU/Vulkan batch 4",
+              "magika WGPU (Vulkan HAL) vs WebGPU/Vulkan batch 8",
+              "minilm CPU vs CPU batch 1",
+              "minilm CPU vs CPU batch 4",
+              "minilm CPU vs CPU batch 8",
+              "minilm WGPU (Vulkan HAL) vs WebGPU/D3D12 batch 1",
+              "minilm WGPU (Vulkan HAL) vs WebGPU/D3D12 batch 4",
+              "minilm WGPU (Vulkan HAL) vs WebGPU/D3D12 batch 8",
+              "minilm WGPU (Vulkan HAL) vs WebGPU/Vulkan batch 1",
+              "minilm WGPU (Vulkan HAL) vs WebGPU/Vulkan batch 4",
+              "minilm WGPU (Vulkan HAL) vs WebGPU/Vulkan batch 8",
+              "minilm-int8 CPU vs CPU batch 1",
+              "minilm-int8 CPU vs CPU batch 4",
+              "minilm-int8 CPU vs CPU batch 8",
+              "minilm-int8 WGPU (Vulkan HAL) vs WebGPU/D3D12 batch 1",
+              "minilm-int8 WGPU (Vulkan HAL) vs WebGPU/D3D12 batch 4",
+              "minilm-int8 WGPU (Vulkan HAL) vs WebGPU/D3D12 batch 8",
+              "minilm-int8 WGPU (Vulkan HAL) vs WebGPU/Vulkan batch 1",
+              "minilm-int8 WGPU (Vulkan HAL) vs WebGPU/Vulkan batch 4",
+              "minilm-int8 WGPU (Vulkan HAL) vs WebGPU/Vulkan batch 8",
+              "realesrgan CPU vs CPU batch 1",
+              "realesrgan CPU vs CPU batch 4",
+              "realesrgan CPU vs CPU batch 8",
+              "realesrgan WGPU (Vulkan HAL) vs WebGPU/D3D12 batch 1",
+              "realesrgan WGPU (Vulkan HAL) vs WebGPU/D3D12 batch 4",
+              "realesrgan WGPU (Vulkan HAL) vs WebGPU/D3D12 batch 8",
+              "realesrgan WGPU (Vulkan HAL) vs WebGPU/Vulkan batch 1",
+              "realesrgan WGPU (Vulkan HAL) vs WebGPU/Vulkan batch 4",
+              "realesrgan WGPU (Vulkan HAL) vs WebGPU/Vulkan batch 8",
+              "silero-vad CPU vs CPU batch 1",
+              "silero-vad CPU vs CPU batch 4",
+              "silero-vad CPU vs CPU batch 8",
+              "silero-vad WGPU (Vulkan HAL) vs WebGPU/D3D12 batch 1",
+              "silero-vad WGPU (Vulkan HAL) vs WebGPU/D3D12 batch 4",
+              "silero-vad WGPU (Vulkan HAL) vs WebGPU/D3D12 batch 8",
+              "silero-vad WGPU (Vulkan HAL) vs WebGPU/Vulkan batch 1",
+              "silero-vad WGPU (Vulkan HAL) vs WebGPU/Vulkan batch 4",
+              "silero-vad WGPU (Vulkan HAL) vs WebGPU/Vulkan batch 8",
+              "u2netp CPU vs CPU batch 1",
+              "u2netp CPU vs CPU batch 4",
+              "u2netp CPU vs CPU batch 8",
+              "u2netp WGPU (Vulkan HAL) vs WebGPU/D3D12 batch 1",
+              "u2netp WGPU (Vulkan HAL) vs WebGPU/D3D12 batch 4",
+              "u2netp WGPU (Vulkan HAL) vs WebGPU/D3D12 batch 8",
+              "u2netp WGPU (Vulkan HAL) vs WebGPU/Vulkan batch 1",
+              "u2netp WGPU (Vulkan HAL) vs WebGPU/Vulkan batch 4",
+              "u2netp WGPU (Vulkan HAL) vs WebGPU/Vulkan batch 8",
+              "whisper-decoder CPU vs CPU batch 1",
+              "whisper-decoder CPU vs CPU batch 4",
+              "whisper-decoder CPU vs CPU batch 8",
+              "whisper-decoder WGPU (Vulkan HAL) vs WebGPU/D3D12 batch 1",
+              "whisper-decoder WGPU (Vulkan HAL) vs WebGPU/D3D12 batch 4",
+              "whisper-decoder WGPU (Vulkan HAL) vs WebGPU/D3D12 batch 8",
+              "whisper-decoder WGPU (Vulkan HAL) vs WebGPU/Vulkan batch 1",
+              "whisper-decoder WGPU (Vulkan HAL) vs WebGPU/Vulkan batch 4",
+              "whisper-decoder WGPU (Vulkan HAL) vs WebGPU/Vulkan batch 8",
+              "whisper-encoder CPU vs CPU batch 1",
+              "whisper-encoder CPU vs CPU batch 4",
+              "whisper-encoder CPU vs CPU batch 8",
+              "whisper-encoder WGPU (Vulkan HAL) vs WebGPU/D3D12 batch 1",
+              "whisper-encoder WGPU (Vulkan HAL) vs WebGPU/D3D12 batch 4",
+              "whisper-encoder WGPU (Vulkan HAL) vs WebGPU/D3D12 batch 8",
+              "whisper-encoder WGPU (Vulkan HAL) vs WebGPU/Vulkan batch 1",
+              "whisper-encoder WGPU (Vulkan HAL) vs WebGPU/Vulkan batch 4",
+              "whisper-encoder WGPU (Vulkan HAL) vs WebGPU/Vulkan batch 8"
+            ]
+          },
+          {
+            "status": "decision changes",
+            "metrics": [
+              "1 changed labels or tokens"
+            ],
+            "cases": [
+              "silero-vad ort d3d12 batch 1",
+              "silero-vad ort d3d12 batch 4",
+              "silero-vad ort vulkan batch 1",
+              "silero-vad ort vulkan batch 4"
+            ]
+          },
+          {
+            "status": "decision changes",
+            "metrics": [
+              "2 changed labels or tokens"
+            ],
+            "cases": [
+              "silero-vad ort d3d12 batch 8",
+              "silero-vad ort vulkan batch 8"
+            ]
+          },
+          {
+            "status": "ort",
+            "metrics": [
+              "throughput gain"
+            ],
+            "cases": [
+              "Magika CPU batch 1 to 4",
+              "Magika CPU batch 1 to 8",
+              "Magika WGPU (Vulkan HAL) vs WebGPU/D3D12 batch 1 to 4",
+              "Magika WGPU (Vulkan HAL) vs WebGPU/D3D12 batch 1 to 8",
+              "Magika WGPU (Vulkan HAL) vs WebGPU/Vulkan batch 1 to 4",
+              "Magika WGPU (Vulkan HAL) vs WebGPU/Vulkan batch 1 to 8",
+              "MiniLM CPU batch 1 to 4",
+              "MiniLM CPU batch 1 to 8",
+              "MiniLM INT8 WGPU (Vulkan HAL) vs WebGPU/D3D12 batch 1 to 4",
+              "MiniLM INT8 WGPU (Vulkan HAL) vs WebGPU/D3D12 batch 1 to 8",
+              "MiniLM INT8 WGPU (Vulkan HAL) vs WebGPU/Vulkan batch 1 to 4",
+              "MiniLM INT8 WGPU (Vulkan HAL) vs WebGPU/Vulkan batch 1 to 8",
+              "MiniLM WGPU (Vulkan HAL) vs WebGPU/D3D12 batch 1 to 4",
+              "MiniLM WGPU (Vulkan HAL) vs WebGPU/D3D12 batch 1 to 8",
+              "MiniLM WGPU (Vulkan HAL) vs WebGPU/Vulkan batch 1 to 4",
+              "MiniLM WGPU (Vulkan HAL) vs WebGPU/Vulkan batch 1 to 8",
+              "Real-ESRGAN CPU batch 1 to 4 (both sequential)",
+              "Real-ESRGAN CPU batch 1 to 8 (both sequential)",
+              "Silero VAD CPU batch 1 to 4",
+              "Silero VAD WGPU (Vulkan HAL) vs WebGPU/D3D12 batch 1 to 4",
+              "Silero VAD WGPU (Vulkan HAL) vs WebGPU/D3D12 batch 1 to 8",
+              "Silero VAD WGPU (Vulkan HAL) vs WebGPU/Vulkan batch 1 to 8",
+              "SmolLM2 Q4 CPU batch 1 to 4",
+              "SmolLM2 Q4 CPU batch 1 to 8",
+              "SmolLM2 Q4 WGPU (Vulkan HAL) vs WebGPU/D3D12 batch 1 to 4",
+              "SmolLM2 Q4 WGPU (Vulkan HAL) vs WebGPU/D3D12 batch 1 to 8",
+              "SmolLM2 Q4 WGPU (Vulkan HAL) vs WebGPU/Vulkan batch 1 to 4",
+              "SmolLM2 Q4 WGPU (Vulkan HAL) vs WebGPU/Vulkan batch 1 to 8",
+              "U²-Netp CPU batch 1 to 8 (both sequential)",
+              "Whisper decoder CPU batch 1 to 4",
+              "Whisper decoder CPU batch 1 to 8",
+              "Whisper decoder WGPU (Vulkan HAL) vs WebGPU/Vulkan batch 1 to 4",
+              "Whisper decoder WGPU (Vulkan HAL) vs WebGPU/Vulkan batch 1 to 8",
+              "Whisper encoder CPU batch 1 to 4",
+              "Whisper encoder CPU batch 1 to 8"
+            ]
+          },
+          {
+            "status": "raw differences",
+            "metrics": [
+              "1 values outside tolerance"
+            ],
+            "cases": [
+              "whisper-encoder ort d3d12 batch 4"
+            ]
+          },
+          {
+            "status": "raw differences",
+            "metrics": [
+              "1024 values outside tolerance"
+            ],
+            "cases": [
+              "silero-vad ort d3d12 batch 4",
+              "silero-vad ort vulkan batch 4"
+            ]
+          },
+          {
+            "status": "raw differences",
+            "metrics": [
+              "12 values outside tolerance"
+            ],
+            "cases": [
+              "whisper-encoder steelix wgpu batch 8"
+            ]
+          },
+          {
+            "status": "raw differences",
+            "metrics": [
+              "12117 values outside tolerance"
+            ],
+            "cases": [
+              "minilm-int8 steelix cpu batch 1"
+            ]
+          },
+          {
+            "status": "raw differences",
+            "metrics": [
+              "12128 values outside tolerance"
+            ],
+            "cases": [
+              "minilm-int8 steelix wgpu batch 1"
+            ]
+          },
+          {
+            "status": "raw differences",
+            "metrics": [
+              "12132 values outside tolerance"
+            ],
+            "cases": [
+              "minilm-int8 ort cpu batch 1"
+            ]
+          },
+          {
+            "status": "raw differences",
+            "metrics": [
+              "19892 values outside tolerance"
+            ],
+            "cases": [
+              "kokoro ort cpu batch 1"
+            ]
+          },
+          {
+            "status": "raw differences",
+            "metrics": [
+              "2 values outside tolerance"
+            ],
+            "cases": [
+              "whisper-encoder ort cpu batch 8"
+            ]
+          },
+          {
+            "status": "raw differences",
+            "metrics": [
+              "20073 values outside tolerance"
+            ],
+            "cases": [
+              "kokoro steelix cpu batch 1"
+            ]
+          },
+          {
+            "status": "raw differences",
+            "metrics": [
+              "20184 values outside tolerance"
+            ],
+            "cases": [
+              "kokoro ort vulkan batch 1"
+            ]
+          },
+          {
+            "status": "raw differences",
+            "metrics": [
+              "20221 values outside tolerance"
+            ],
+            "cases": [
+              "kokoro steelix wgpu batch 1"
+            ]
+          },
+          {
+            "status": "raw differences",
+            "metrics": [
+              "20255 values outside tolerance"
+            ],
+            "cases": [
+              "kokoro ort d3d12 batch 1"
+            ]
+          },
+          {
+            "status": "raw differences",
+            "metrics": [
+              "2045 values outside tolerance"
+            ],
+            "cases": [
+              "silero-vad ort d3d12 batch 8",
+              "silero-vad ort vulkan batch 8"
+            ]
+          },
+          {
+            "status": "raw differences",
+            "metrics": [
+              "255 values outside tolerance"
+            ],
+            "cases": [
+              "silero-vad ort d3d12 batch 1",
+              "silero-vad ort vulkan batch 1"
+            ]
+          },
+          {
+            "status": "raw differences",
+            "metrics": [
+              "3 values outside tolerance"
+            ],
+            "cases": [
+              "whisper-encoder steelix cpu batch 4",
+              "whisper-encoder steelix wgpu batch 4"
+            ]
+          },
+          {
+            "status": "raw differences",
+            "metrics": [
+              "48630 values outside tolerance"
+            ],
+            "cases": [
+              "minilm-int8 ort cpu batch 4"
+            ]
+          },
+          {
+            "status": "raw differences",
+            "metrics": [
+              "48639 values outside tolerance"
+            ],
+            "cases": [
+              "minilm-int8 ort d3d12 batch 4",
+              "minilm-int8 ort vulkan batch 4"
+            ]
+          },
+          {
+            "status": "raw differences",
+            "metrics": [
+              "48647 values outside tolerance"
+            ],
+            "cases": [
+              "minilm-int8 steelix cpu batch 4"
+            ]
+          },
+          {
+            "status": "raw differences",
+            "metrics": [
+              "48648 values outside tolerance"
+            ],
+            "cases": [
+              "minilm-int8 steelix wgpu batch 4"
+            ]
+          },
+          {
+            "status": "raw differences",
+            "metrics": [
+              "5 values outside tolerance"
+            ],
+            "cases": [
+              "whisper-encoder ort vulkan batch 4",
+              "whisper-encoder steelix cpu batch 8"
+            ]
+          },
+          {
+            "status": "raw differences",
+            "metrics": [
+              "7 values outside tolerance"
+            ],
+            "cases": [
+              "whisper-encoder ort d3d12 batch 8"
+            ]
+          },
+          {
+            "status": "raw differences",
+            "metrics": [
+              "9 values outside tolerance"
+            ],
+            "cases": [
+              "whisper-encoder ort vulkan batch 8"
+            ]
+          },
+          {
+            "status": "raw differences",
+            "metrics": [
+              "97278 values outside tolerance"
+            ],
+            "cases": [
+              "minilm-int8 steelix wgpu batch 8"
+            ]
+          },
+          {
+            "status": "raw differences",
+            "metrics": [
+              "97301 values outside tolerance"
+            ],
+            "cases": [
+              "minilm-int8 ort cpu batch 8"
+            ]
+          },
+          {
+            "status": "raw differences",
+            "metrics": [
+              "97315 values outside tolerance"
+            ],
+            "cases": [
+              "minilm-int8 ort d3d12 batch 8"
+            ]
+          },
+          {
+            "status": "raw differences",
+            "metrics": [
+              "97316 values outside tolerance"
+            ],
+            "cases": [
+              "minilm-int8 steelix cpu batch 8"
+            ]
+          },
+          {
+            "status": "raw differences",
+            "metrics": [
+              "97317 values outside tolerance"
+            ],
+            "cases": [
+              "minilm-int8 ort vulkan batch 8"
+            ]
+          }
+        ]
+      }
+    ]
+  },
+  "cuda_gate": {
+    "exit_code": 1,
+    "counts": {
+      "both zero": 234,
+      "loss": 124,
+      "missing": 135,
+      "raw differences": 15
+    },
+    "studies": [
+      {
+        "source": "performance-comparison.json",
+        "revisions": [
+          "1d40f19448c635efe9d9ca758d01b146c646d451",
+          "6100b837b3fd51c5490d706bbddaac833b181b1a",
+          "8f552a004f555d48b7caae4b4eb88150cb773816"
+        ],
+        "counts": {
+          "both zero": 234,
+          "loss": 124,
+          "missing": 135,
+          "raw differences": 15
+        },
+        "findings": [
+          {
+            "status": "both zero",
+            "metrics": [
+              "asan_frees_per_call",
+              "asan_requested_bytes_per_call",
+              "asan_requests_per_call",
+              "rust_allocations_per_call",
+              "rust_bytes_allocated_per_call",
+              "rust_deallocations_per_call",
+              "rust_reallocations_per_call"
+            ],
+            "cases": [
+              "DINOv3 ViT-S/16 Steelix CUDA vs Steelix CPU batch 1",
+              "DINOv3 ViT-S/16 Steelix CUDA vs Steelix CPU batch 4",
+              "DINOv3 ViT-S/16 Steelix CUDA vs Steelix CPU batch 8",
+              "DINOv3 ViT-S/16 Steelix CUDA vs Steelix WGPU (Vulkan) batch 1",
+              "DINOv3 ViT-S/16 Steelix CUDA vs Steelix WGPU (Vulkan) batch 4",
+              "DINOv3 ViT-S/16 Steelix CUDA vs Steelix WGPU (Vulkan) batch 8",
+              "EmbeddingGemma 300M Steelix CUDA vs Steelix CPU batch 1",
+              "EmbeddingGemma 300M Steelix CUDA vs Steelix CPU batch 4",
+              "EmbeddingGemma 300M Steelix CUDA vs Steelix CPU batch 8",
+              "EmbeddingGemma 300M Steelix CUDA vs Steelix WGPU (Vulkan) batch 1",
+              "EmbeddingGemma 300M Steelix CUDA vs Steelix WGPU (Vulkan) batch 4",
+              "EmbeddingGemma 300M Steelix CUDA vs Steelix WGPU (Vulkan) batch 8",
+              "Perch v2 Steelix CUDA vs Steelix CPU batch 1",
+              "Perch v2 Steelix CUDA vs Steelix CPU batch 4",
+              "Perch v2 Steelix CUDA vs Steelix CPU batch 8",
+              "Perch v2 Steelix CUDA vs Steelix WGPU (Vulkan) batch 1",
+              "SpeciesNet v4.0.0a Steelix CUDA vs Steelix CPU batch 1",
+              "SpeciesNet v4.0.0a Steelix CUDA vs Steelix CPU batch 4",
+              "SpeciesNet v4.0.0a Steelix CUDA vs Steelix CPU batch 8",
+              "SpeciesNet v4.0.0a Steelix CUDA vs Steelix WGPU (Vulkan) batch 1",
+              "SpeciesNet v4.0.0a Steelix CUDA vs Steelix WGPU (Vulkan) batch 4",
+              "SpeciesNet v4.0.0a Steelix CUDA vs Steelix WGPU (Vulkan) batch 8",
+              "YOLO26n-seg Steelix CUDA vs Steelix CPU batch 1",
+              "YOLO26n-seg Steelix CUDA vs Steelix CPU batch 4",
+              "YOLO26n-seg Steelix CUDA vs Steelix CPU batch 8",
+              "YOLO26n-seg Steelix CUDA vs Steelix WGPU (Vulkan) batch 1",
+              "YOLO26n-seg Steelix CUDA vs Steelix WGPU (Vulkan) batch 4",
+              "YOLO26n-seg Steelix CUDA vs Steelix WGPU (Vulkan) batch 8"
+            ]
+          },
+          {
+            "status": "both zero",
+            "metrics": [
+              "rust_allocations_per_call",
+              "rust_bytes_allocated_per_call",
+              "rust_deallocations_per_call",
+              "rust_reallocations_per_call"
+            ],
+            "cases": [
+              "Perch v2 Steelix CUDA vs Steelix WGPU (Vulkan) batch 4",
+              "Perch v2 Steelix CUDA vs Steelix WGPU (Vulkan) batch 8"
+            ]
+          },
+          {
+            "status": "both zero",
+            "metrics": [
+              "rust_reallocations_per_call"
+            ],
+            "cases": [
+              "DINOv3 ViT-S/16 Steelix CUDA vs ONNX Runtime WebGPU/D3D12 batch 1",
+              "DINOv3 ViT-S/16 Steelix CUDA vs ONNX Runtime WebGPU/D3D12 batch 4",
+              "DINOv3 ViT-S/16 Steelix CUDA vs ONNX Runtime WebGPU/D3D12 batch 8",
+              "DINOv3 ViT-S/16 Steelix CUDA vs ONNX Runtime WebGPU/Vulkan batch 1",
+              "DINOv3 ViT-S/16 Steelix CUDA vs ONNX Runtime WebGPU/Vulkan batch 4",
+              "DINOv3 ViT-S/16 Steelix CUDA vs ONNX Runtime WebGPU/Vulkan batch 8",
+              "EmbeddingGemma 300M Steelix CUDA vs ONNX Runtime WebGPU/D3D12 batch 1",
+              "EmbeddingGemma 300M Steelix CUDA vs ONNX Runtime WebGPU/D3D12 batch 4",
+              "EmbeddingGemma 300M Steelix CUDA vs ONNX Runtime WebGPU/D3D12 batch 8",
+              "EmbeddingGemma 300M Steelix CUDA vs ONNX Runtime WebGPU/Vulkan batch 1",
+              "EmbeddingGemma 300M Steelix CUDA vs ONNX Runtime WebGPU/Vulkan batch 4",
+              "EmbeddingGemma 300M Steelix CUDA vs ONNX Runtime WebGPU/Vulkan batch 8",
+              "Perch v2 Steelix CUDA vs ONNX Runtime WebGPU/D3D12 batch 1",
+              "Perch v2 Steelix CUDA vs ONNX Runtime WebGPU/D3D12 batch 4",
+              "Perch v2 Steelix CUDA vs ONNX Runtime WebGPU/D3D12 batch 8",
+              "Perch v2 Steelix CUDA vs ONNX Runtime WebGPU/Vulkan batch 1",
+              "Perch v2 Steelix CUDA vs ONNX Runtime WebGPU/Vulkan batch 4",
+              "Perch v2 Steelix CUDA vs ONNX Runtime WebGPU/Vulkan batch 8",
+              "SpeciesNet v4.0.0a Steelix CUDA vs ONNX Runtime WebGPU/D3D12 batch 1",
+              "SpeciesNet v4.0.0a Steelix CUDA vs ONNX Runtime WebGPU/D3D12 batch 4",
+              "SpeciesNet v4.0.0a Steelix CUDA vs ONNX Runtime WebGPU/D3D12 batch 8",
+              "SpeciesNet v4.0.0a Steelix CUDA vs ONNX Runtime WebGPU/Vulkan batch 1",
+              "SpeciesNet v4.0.0a Steelix CUDA vs ONNX Runtime WebGPU/Vulkan batch 4",
+              "SpeciesNet v4.0.0a Steelix CUDA vs ONNX Runtime WebGPU/Vulkan batch 8",
+              "YOLO26n-seg Steelix CUDA vs ONNX Runtime WebGPU/D3D12 batch 1",
+              "YOLO26n-seg Steelix CUDA vs ONNX Runtime WebGPU/D3D12 batch 4",
+              "YOLO26n-seg Steelix CUDA vs ONNX Runtime WebGPU/D3D12 batch 8",
+              "YOLO26n-seg Steelix CUDA vs ONNX Runtime WebGPU/Vulkan batch 1",
+              "YOLO26n-seg Steelix CUDA vs ONNX Runtime WebGPU/Vulkan batch 4",
+              "YOLO26n-seg Steelix CUDA vs ONNX Runtime WebGPU/Vulkan batch 8"
+            ]
+          },
+          {
+            "status": "loss",
+            "metrics": [
+              "load_first_ms",
+              "load_ms",
+              "ram"
+            ],
+            "cases": [
+              "DINOv3 ViT-S/16 Steelix CUDA vs Steelix CPU batch 1",
+              "DINOv3 ViT-S/16 Steelix CUDA vs Steelix CPU batch 4",
+              "DINOv3 ViT-S/16 Steelix CUDA vs Steelix CPU batch 8",
+              "EmbeddingGemma 300M Steelix CUDA vs Steelix CPU batch 1",
+              "Perch v2 Steelix CUDA vs Steelix CPU batch 1",
+              "SpeciesNet v4.0.0a Steelix CUDA vs Steelix CPU batch 1",
+              "YOLO26n-seg Steelix CUDA vs Steelix CPU batch 1",
+              "YOLO26n-seg Steelix CUDA vs Steelix CPU batch 4",
+              "YOLO26n-seg Steelix CUDA vs Steelix CPU batch 8"
+            ]
+          },
+          {
+            "status": "loss",
+            "metrics": [
+              "load_first_ms",
+              "load_ms",
+              "ram",
+              "vram"
+            ],
+            "cases": [
+              "EmbeddingGemma 300M Steelix CUDA vs Steelix WGPU (Vulkan) batch 1"
+            ]
+          },
+          {
+            "status": "loss",
+            "metrics": [
+              "load_ms",
+              "ram"
+            ],
+            "cases": [
+              "EmbeddingGemma 300M Steelix CUDA vs Steelix CPU batch 4",
+              "EmbeddingGemma 300M Steelix CUDA vs Steelix CPU batch 8",
+              "Perch v2 Steelix CUDA vs Steelix CPU batch 8",
+              "SpeciesNet v4.0.0a Steelix CUDA vs Steelix CPU batch 4"
+            ]
+          },
+          {
+            "status": "loss",
+            "metrics": [
+              "ram"
+            ],
+            "cases": [
+              "Perch v2 Steelix CUDA vs Steelix CPU batch 4",
+              "SpeciesNet v4.0.0a Steelix CUDA vs ONNX Runtime WebGPU/D3D12 batch 4",
+              "SpeciesNet v4.0.0a Steelix CUDA vs ONNX Runtime WebGPU/D3D12 batch 8",
+              "SpeciesNet v4.0.0a Steelix CUDA vs ONNX Runtime WebGPU/Vulkan batch 4",
+              "SpeciesNet v4.0.0a Steelix CUDA vs ONNX Runtime WebGPU/Vulkan batch 8",
+              "SpeciesNet v4.0.0a Steelix CUDA vs Steelix CPU batch 8"
+            ]
+          },
+          {
+            "status": "loss",
+            "metrics": [
+              "ram",
+              "vram"
+            ],
+            "cases": [
+              "DINOv3 ViT-S/16 Steelix CUDA vs ONNX Runtime WebGPU/D3D12 batch 1",
+              "DINOv3 ViT-S/16 Steelix CUDA vs ONNX Runtime WebGPU/D3D12 batch 4",
+              "DINOv3 ViT-S/16 Steelix CUDA vs ONNX Runtime WebGPU/D3D12 batch 8",
+              "DINOv3 ViT-S/16 Steelix CUDA vs ONNX Runtime WebGPU/Vulkan batch 1",
+              "DINOv3 ViT-S/16 Steelix CUDA vs ONNX Runtime WebGPU/Vulkan batch 4",
+              "DINOv3 ViT-S/16 Steelix CUDA vs ONNX Runtime WebGPU/Vulkan batch 8",
+              "DINOv3 ViT-S/16 Steelix CUDA vs Steelix WGPU (Vulkan) batch 1",
+              "DINOv3 ViT-S/16 Steelix CUDA vs Steelix WGPU (Vulkan) batch 4",
+              "DINOv3 ViT-S/16 Steelix CUDA vs Steelix WGPU (Vulkan) batch 8",
+              "EmbeddingGemma 300M Steelix CUDA vs Steelix WGPU (Vulkan) batch 4",
+              "EmbeddingGemma 300M Steelix CUDA vs Steelix WGPU (Vulkan) batch 8",
+              "Perch v2 Steelix CUDA vs Steelix WGPU (Vulkan) batch 1",
+              "Perch v2 Steelix CUDA vs Steelix WGPU (Vulkan) batch 4",
+              "Perch v2 Steelix CUDA vs Steelix WGPU (Vulkan) batch 8",
+              "SpeciesNet v4.0.0a Steelix CUDA vs ONNX Runtime WebGPU/D3D12 batch 1",
+              "SpeciesNet v4.0.0a Steelix CUDA vs ONNX Runtime WebGPU/Vulkan batch 1",
+              "SpeciesNet v4.0.0a Steelix CUDA vs Steelix WGPU (Vulkan) batch 1",
+              "SpeciesNet v4.0.0a Steelix CUDA vs Steelix WGPU (Vulkan) batch 4",
+              "SpeciesNet v4.0.0a Steelix CUDA vs Steelix WGPU (Vulkan) batch 8",
+              "YOLO26n-seg Steelix CUDA vs ONNX Runtime WebGPU/D3D12 batch 1",
+              "YOLO26n-seg Steelix CUDA vs ONNX Runtime WebGPU/Vulkan batch 1",
+              "YOLO26n-seg Steelix CUDA vs Steelix WGPU (Vulkan) batch 1",
+              "YOLO26n-seg Steelix CUDA vs Steelix WGPU (Vulkan) batch 4",
+              "YOLO26n-seg Steelix CUDA vs Steelix WGPU (Vulkan) batch 8"
+            ]
+          },
+          {
+            "status": "loss",
+            "metrics": [
+              "throughput gain"
+            ],
+            "cases": [
+              "DINOv3 ViT-S/16 Steelix CUDA vs ONNX Runtime CUDA batch 1 to 4",
+              "DINOv3 ViT-S/16 Steelix CUDA vs ONNX Runtime CUDA batch 1 to 8",
+              "DINOv3 ViT-S/16 Steelix CUDA vs ONNX Runtime WebGPU/D3D12 batch 1 to 4",
+              "DINOv3 ViT-S/16 Steelix CUDA vs ONNX Runtime WebGPU/D3D12 batch 1 to 8",
+              "DINOv3 ViT-S/16 Steelix CUDA vs ONNX Runtime WebGPU/Vulkan batch 1 to 4",
+              "DINOv3 ViT-S/16 Steelix CUDA vs ONNX Runtime WebGPU/Vulkan batch 1 to 8",
+              "DINOv3 ViT-S/16 Steelix CUDA vs Steelix WGPU (Vulkan) batch 1 to 4",
+              "DINOv3 ViT-S/16 Steelix CUDA vs Steelix WGPU (Vulkan) batch 1 to 8",
+              "EmbeddingGemma 300M Steelix CUDA vs ONNX Runtime CUDA batch 1 to 4",
+              "EmbeddingGemma 300M Steelix CUDA vs ONNX Runtime CUDA batch 1 to 8",
+              "EmbeddingGemma 300M Steelix CUDA vs ONNX Runtime WebGPU/D3D12 batch 1 to 4",
+              "EmbeddingGemma 300M Steelix CUDA vs ONNX Runtime WebGPU/D3D12 batch 1 to 8",
+              "EmbeddingGemma 300M Steelix CUDA vs ONNX Runtime WebGPU/Vulkan batch 1 to 4",
+              "EmbeddingGemma 300M Steelix CUDA vs ONNX Runtime WebGPU/Vulkan batch 1 to 8",
+              "EmbeddingGemma 300M Steelix CUDA vs Steelix WGPU (Vulkan) batch 1 to 4",
+              "EmbeddingGemma 300M Steelix CUDA vs Steelix WGPU (Vulkan) batch 1 to 8",
+              "Perch v2 Steelix CUDA vs ONNX Runtime WebGPU/Vulkan batch 1 to 4",
+              "Perch v2 Steelix CUDA vs ONNX Runtime WebGPU/Vulkan batch 1 to 8",
+              "SpeciesNet v4.0.0a Steelix CUDA vs ONNX Runtime CUDA batch 1 to 4",
+              "SpeciesNet v4.0.0a Steelix CUDA vs ONNX Runtime CUDA batch 1 to 8",
+              "SpeciesNet v4.0.0a Steelix CUDA vs ONNX Runtime WebGPU/D3D12 batch 1 to 4",
+              "SpeciesNet v4.0.0a Steelix CUDA vs ONNX Runtime WebGPU/D3D12 batch 1 to 8",
+              "SpeciesNet v4.0.0a Steelix CUDA vs ONNX Runtime WebGPU/Vulkan batch 1 to 4",
+              "SpeciesNet v4.0.0a Steelix CUDA vs ONNX Runtime WebGPU/Vulkan batch 1 to 8",
+              "SpeciesNet v4.0.0a Steelix CUDA vs Steelix WGPU (Vulkan) batch 1 to 4",
+              "SpeciesNet v4.0.0a Steelix CUDA vs Steelix WGPU (Vulkan) batch 1 to 8",
+              "YOLO26n-seg Steelix CUDA vs ONNX Runtime CUDA batch 1 to 4",
+              "YOLO26n-seg Steelix CUDA vs ONNX Runtime CUDA batch 1 to 8",
+              "YOLO26n-seg Steelix CUDA vs ONNX Runtime WebGPU/Vulkan batch 1 to 4",
+              "YOLO26n-seg Steelix CUDA vs ONNX Runtime WebGPU/Vulkan batch 1 to 8"
+            ]
+          },
+          {
+            "status": "loss",
+            "metrics": [
+              "vram"
+            ],
+            "cases": [
+              "Perch v2 Steelix CUDA vs ONNX Runtime WebGPU/Vulkan batch 1"
+            ]
+          },
+          {
+            "status": "missing",
+            "metrics": [
+              "asan_frees_per_call",
+              "asan_requested_bytes_per_call",
+              "asan_requests_per_call",
+              "ram",
+              "rust_allocations_per_call",
+              "rust_bytes_allocated_per_call",
+              "rust_deallocations_per_call",
+              "rust_reallocations_per_call",
+              "vram"
+            ],
+            "cases": [
+              "DINOv3 ViT-S/16 Steelix CUDA vs ONNX Runtime CUDA batch 1",
+              "DINOv3 ViT-S/16 Steelix CUDA vs ONNX Runtime CUDA batch 4",
+              "DINOv3 ViT-S/16 Steelix CUDA vs ONNX Runtime CUDA batch 8",
+              "EmbeddingGemma 300M Steelix CUDA vs ONNX Runtime CUDA batch 1",
+              "EmbeddingGemma 300M Steelix CUDA vs ONNX Runtime CUDA batch 4",
+              "EmbeddingGemma 300M Steelix CUDA vs ONNX Runtime CUDA batch 8",
+              "Perch v2 Steelix CUDA vs ONNX Runtime CUDA batch 1",
+              "Perch v2 Steelix CUDA vs ONNX Runtime CUDA batch 4",
+              "Perch v2 Steelix CUDA vs ONNX Runtime CUDA batch 8",
+              "SpeciesNet v4.0.0a Steelix CUDA vs ONNX Runtime CUDA batch 1",
+              "SpeciesNet v4.0.0a Steelix CUDA vs ONNX Runtime CUDA batch 4",
+              "SpeciesNet v4.0.0a Steelix CUDA vs ONNX Runtime CUDA batch 8",
+              "YOLO26n-seg Steelix CUDA vs ONNX Runtime CUDA batch 1",
+              "YOLO26n-seg Steelix CUDA vs ONNX Runtime CUDA batch 4",
+              "YOLO26n-seg Steelix CUDA vs ONNX Runtime CUDA batch 8"
+            ]
+          },
+          {
+            "status": "raw differences",
+            "metrics": [
+              "ONNX Runtime CUDA output check"
+            ],
+            "cases": [
+              "DINOv3 ViT-S/16 Steelix CUDA vs ONNX Runtime CUDA batch 1",
+              "DINOv3 ViT-S/16 Steelix CUDA vs ONNX Runtime CUDA batch 4",
+              "DINOv3 ViT-S/16 Steelix CUDA vs ONNX Runtime CUDA batch 8",
+              "EmbeddingGemma 300M Steelix CUDA vs ONNX Runtime CUDA batch 1",
+              "EmbeddingGemma 300M Steelix CUDA vs ONNX Runtime CUDA batch 4",
+              "EmbeddingGemma 300M Steelix CUDA vs ONNX Runtime CUDA batch 8",
+              "Perch v2 Steelix CUDA vs ONNX Runtime CUDA batch 1",
+              "Perch v2 Steelix CUDA vs ONNX Runtime CUDA batch 4",
+              "Perch v2 Steelix CUDA vs ONNX Runtime CUDA batch 8",
+              "SpeciesNet v4.0.0a Steelix CUDA vs ONNX Runtime CUDA batch 1",
+              "SpeciesNet v4.0.0a Steelix CUDA vs ONNX Runtime CUDA batch 4",
+              "SpeciesNet v4.0.0a Steelix CUDA vs ONNX Runtime CUDA batch 8",
+              "YOLO26n-seg Steelix CUDA vs ONNX Runtime CUDA batch 1",
+              "YOLO26n-seg Steelix CUDA vs ONNX Runtime CUDA batch 4",
+              "YOLO26n-seg Steelix CUDA vs ONNX Runtime CUDA batch 8"
+            ]
+          }
+        ]
+      }
+    ]
+  }
+}

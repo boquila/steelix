@@ -1,0 +1,720 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1360" height="2077" viewBox="0 0 1360 2077" font-family="Segoe UI, Arial, sans-serif" font-size="16" fill="#172633" role="img">
+<title>Ultralytics · Text recognition · Steelix CUDA vs ONNX Runtime CUDA</title>
+<rect width="100%" height="100%" fill="white"/>
+<text x="16" y="31" font-size="24" font-weight="700">Ultralytics · Text recognition</text>
+<text x="870" y="30" fill="#B85400" font-weight="700">Steelix CUDA</text>
+<text x="1045" y="30" fill="#A72D69" font-weight="700">ONNX Runtime CUDA (ORT)</text>
+<text x="16" y="58">↑ Higher is better. ↓ Lower is better. Times in ms per batch. First includes loading. Warm is the median after warm-up. Bars share a scale within each pair.</text>
+<text x="16" y="81">DIFF marks a difference from that run’s CPU reference. * ORT ran operations on CPU. Group is the number of inputs processed together.</text>
+<rect y="94" width="1360" height="32" fill="#E9EFF4"/>
+<g font-weight="600"><text x="16" y="116">Model</text><text x="280" y="116">Batch</text><text x="347" y="116">Group</text><text x="429" y="116">Check</text>
+<text x="510" y="116">Inputs/s ↑</text>
+<text x="652" y="116">Load ↓</text>
+<text x="794" y="116">First ↓</text>
+<text x="936" y="116">Warm ↓</text>
+<text x="1078" y="116">p95 ↓</text>
+<text x="1220" y="116">p99 ↓</text>
+</g>
+<g transform="translate(0 127)">
+<text x="16" y="33" font-size="15">PP-OCRv6_medium_rec</text><text x="302" y="33" text-anchor="middle">1</text>
+<g fill="#B85400"><text x="365" y="21">1</text><text x="429" y="21" font-weight="600">PASS</text>
+<rect x="510" y="10" width="60.000" height="10"/><text x="640" y="21" text-anchor="end">803.77</text>
+<rect x="652" y="10" width="27.073" height="10"/><text x="782" y="21" text-anchor="end">99.544</text>
+<rect x="794" y="10" width="9.490" height="10"/><text x="924" y="21" text-anchor="end">101.02</text>
+<rect x="936" y="10" width="34.276" height="10"/><text x="1066" y="21" text-anchor="end">1.2376</text>
+<rect x="1078" y="10" width="33.223" height="10"/><text x="1208" y="21" text-anchor="end">1.27</text>
+<rect x="1220" y="10" width="34.197" height="10"/><text x="1350" y="21" text-anchor="end">1.3089</text>
+</g>
+<g fill="#A72D69"><text x="365" y="44">1*</text><text x="429" y="44" font-weight="600">DIFF</text>
+<rect x="510" y="33" width="34.123" height="10"/><text x="640" y="44" text-anchor="end">457.12</text>
+<rect x="652" y="33" width="60.000" height="10"/><text x="782" y="44" text-anchor="end">220.61</text>
+<rect x="794" y="33" width="60.000" height="10"/><text x="924" y="44" text-anchor="end">638.72</text>
+<rect x="936" y="33" width="60.000" height="10"/><text x="1066" y="44" text-anchor="end">2.1665</text>
+<rect x="1078" y="33" width="60.000" height="10"/><text x="1208" y="44" text-anchor="end">2.2936</text>
+<rect x="1220" y="33" width="60.000" height="10"/><text x="1350" y="44" text-anchor="end">2.2965</text>
+</g>
+</g>
+<g transform="translate(0 181)">
+<rect width="1360" height="54" fill="#F2F6F9"/>
+<text x="16" y="33" font-size="15">PP-OCRv6_medium_rec</text><text x="302" y="33" text-anchor="middle">4</text>
+<g fill="#B85400"><text x="365" y="21">4</text><text x="429" y="21" font-weight="600">PASS</text>
+<rect x="510" y="10" width="60.000" height="10"/><text x="640" y="21" text-anchor="end">1550</text>
+<rect x="652" y="10" width="29.446" height="10"/><text x="782" y="21" text-anchor="end">107.87</text>
+<rect x="794" y="10" width="11.494" height="10"/><text x="924" y="21" text-anchor="end">111.16</text>
+<rect x="936" y="10" width="42.548" height="10"/><text x="1066" y="21" text-anchor="end">2.5619</text>
+<rect x="1078" y="10" width="42.097" height="10"/><text x="1208" y="21" text-anchor="end">2.5791</text>
+<rect x="1220" y="10" width="48.083" height="10"/><text x="1350" y="21" text-anchor="end">2.9754</text>
+</g>
+<g fill="#A72D69"><text x="365" y="44">4*</text><text x="429" y="44" font-weight="600">DIFF</text>
+<rect x="510" y="33" width="42.825" height="10"/><text x="640" y="44" text-anchor="end">1106.3</text>
+<rect x="652" y="33" width="60.000" height="10"/><text x="782" y="44" text-anchor="end">219.81</text>
+<rect x="794" y="33" width="60.000" height="10"/><text x="924" y="44" text-anchor="end">580.25</text>
+<rect x="936" y="33" width="60.000" height="10"/><text x="1066" y="44" text-anchor="end">3.6128</text>
+<rect x="1078" y="33" width="60.000" height="10"/><text x="1208" y="44" text-anchor="end">3.6759</text>
+<rect x="1220" y="33" width="60.000" height="10"/><text x="1350" y="44" text-anchor="end">3.7128</text>
+</g>
+</g>
+<g transform="translate(0 235)">
+<text x="16" y="33" font-size="15">PP-OCRv6_medium_rec</text><text x="302" y="33" text-anchor="middle">8</text>
+<g fill="#B85400"><text x="365" y="21">8</text><text x="429" y="21" font-weight="600">PASS</text>
+<rect x="510" y="10" width="60.000" height="10"/><text x="640" y="21" text-anchor="end">1787</text>
+<rect x="652" y="10" width="28.441" height="10"/><text x="782" y="21" text-anchor="end">103.88</text>
+<rect x="794" y="10" width="11.627" height="10"/><text x="924" y="21" text-anchor="end">109.49</text>
+<rect x="936" y="10" width="51.824" height="10"/><text x="1066" y="21" text-anchor="end">4.4491</text>
+<rect x="1078" y="10" width="51.206" height="10"/><text x="1208" y="21" text-anchor="end">4.509</text>
+<rect x="1220" y="10" width="55.659" height="10"/><text x="1350" y="21" text-anchor="end">4.9027</text>
+</g>
+<g fill="#A72D69"><text x="365" y="44">8*</text><text x="429" y="44" font-weight="600">DIFF</text>
+<rect x="510" y="33" width="52.195" height="10"/><text x="640" y="44" text-anchor="end">1554.6</text>
+<rect x="652" y="33" width="60.000" height="10"/><text x="782" y="44" text-anchor="end">219.15</text>
+<rect x="794" y="33" width="60.000" height="10"/><text x="924" y="44" text-anchor="end">564.99</text>
+<rect x="936" y="33" width="60.000" height="10"/><text x="1066" y="44" text-anchor="end">5.151</text>
+<rect x="1078" y="33" width="60.000" height="10"/><text x="1208" y="44" text-anchor="end">5.2834</text>
+<rect x="1220" y="33" width="60.000" height="10"/><text x="1350" y="44" text-anchor="end">5.2851</text>
+</g>
+</g>
+<g transform="translate(0 289)">
+<rect width="1360" height="54" fill="#F2F6F9"/>
+<text x="16" y="33" font-size="15">arabic_PP-OCRv5_mobile_rec</text><text x="302" y="33" text-anchor="middle">1</text>
+<g fill="#B85400"><text x="365" y="21">1</text><text x="429" y="21" font-weight="600">PASS</text>
+<rect x="510" y="10" width="60.000" height="10"/><text x="640" y="21" text-anchor="end">1064.8</text>
+<rect x="652" y="10" width="31.743" height="10"/><text x="782" y="21" text-anchor="end">91.637</text>
+<rect x="794" y="10" width="9.771" height="10"/><text x="924" y="21" text-anchor="end">92.634</text>
+<rect x="936" y="10" width="22.664" height="10"/><text x="1066" y="21" text-anchor="end">0.9393</text>
+<rect x="1078" y="10" width="21.760" height="10"/><text x="1208" y="21" text-anchor="end">0.9421</text>
+<rect x="1220" y="10" width="21.715" height="10"/><text x="1350" y="21" text-anchor="end">0.9427</text>
+</g>
+<g fill="#A72D69"><text x="365" y="44">1*</text><text x="429" y="44" font-weight="600">DIFF</text>
+<rect x="510" y="33" width="22.731" height="10"/><text x="640" y="44" text-anchor="end">403.4</text>
+<rect x="652" y="33" width="60.000" height="10"/><text x="782" y="44" text-anchor="end">173.21</text>
+<rect x="794" y="33" width="60.000" height="10"/><text x="924" y="44" text-anchor="end">568.81</text>
+<rect x="936" y="33" width="60.000" height="10"/><text x="1066" y="44" text-anchor="end">2.4867</text>
+<rect x="1078" y="33" width="60.000" height="10"/><text x="1208" y="44" text-anchor="end">2.5977</text>
+<rect x="1220" y="33" width="60.000" height="10"/><text x="1350" y="44" text-anchor="end">2.6047</text>
+</g>
+</g>
+<g transform="translate(0 343)">
+<text x="16" y="33" font-size="15">arabic_PP-OCRv5_mobile_rec</text><text x="302" y="33" text-anchor="middle">4</text>
+<g fill="#B85400"><text x="365" y="21">4</text><text x="429" y="21" font-weight="600">PASS</text>
+<rect x="510" y="10" width="60.000" height="10"/><text x="640" y="21" text-anchor="end">3325.7</text>
+<rect x="652" y="10" width="30.572" height="10"/><text x="782" y="21" text-anchor="end">91.713</text>
+<rect x="794" y="10" width="8.679" height="10"/><text x="924" y="21" text-anchor="end">93.21</text>
+<rect x="936" y="10" width="28.177" height="10"/><text x="1066" y="21" text-anchor="end">1.2023</text>
+<rect x="1078" y="10" width="27.580" height="10"/><text x="1208" y="21" text-anchor="end">1.2221</text>
+<rect x="1220" y="10" width="26.800" height="10"/><text x="1350" y="21" text-anchor="end">1.2223</text>
+</g>
+<g fill="#A72D69"><text x="365" y="44">4*</text><text x="429" y="44" font-weight="600">DIFF</text>
+<rect x="510" y="33" width="28.105" height="10"/><text x="640" y="44" text-anchor="end">1557.8</text>
+<rect x="652" y="33" width="60.000" height="10"/><text x="782" y="44" text-anchor="end">179.99</text>
+<rect x="794" y="33" width="60.000" height="10"/><text x="924" y="44" text-anchor="end">644.4</text>
+<rect x="936" y="33" width="60.000" height="10"/><text x="1066" y="44" text-anchor="end">2.5601</text>
+<rect x="1078" y="33" width="60.000" height="10"/><text x="1208" y="44" text-anchor="end">2.6587</text>
+<rect x="1220" y="33" width="60.000" height="10"/><text x="1350" y="44" text-anchor="end">2.7365</text>
+</g>
+</g>
+<g transform="translate(0 397)">
+<rect width="1360" height="54" fill="#F2F6F9"/>
+<text x="16" y="33" font-size="15">arabic_PP-OCRv5_mobile_rec</text><text x="302" y="33" text-anchor="middle">8</text>
+<g fill="#B85400"><text x="365" y="21">8</text><text x="429" y="21" font-weight="600">PASS</text>
+<rect x="510" y="10" width="60.000" height="10"/><text x="640" y="21" text-anchor="end">4378.3</text>
+<rect x="652" y="10" width="30.542" height="10"/><text x="782" y="21" text-anchor="end">92.572</text>
+<rect x="794" y="10" width="8.763" height="10"/><text x="924" y="21" text-anchor="end">94.52</text>
+<rect x="936" y="10" width="37.997" height="10"/><text x="1066" y="21" text-anchor="end">1.8259</text>
+<rect x="1078" y="10" width="37.398" height="10"/><text x="1208" y="21" text-anchor="end">1.8355</text>
+<rect x="1220" y="10" width="36.174" height="10"/><text x="1350" y="21" text-anchor="end">1.8373</text>
+</g>
+<g fill="#A72D69"><text x="365" y="44">8*</text><text x="429" y="44" font-weight="600">DIFF</text>
+<rect x="510" y="33" width="38.081" height="10"/><text x="640" y="44" text-anchor="end">2778.8</text>
+<rect x="652" y="33" width="60.000" height="10"/><text x="782" y="44" text-anchor="end">181.86</text>
+<rect x="794" y="33" width="60.000" height="10"/><text x="924" y="44" text-anchor="end">647.16</text>
+<rect x="936" y="33" width="60.000" height="10"/><text x="1066" y="44" text-anchor="end">2.8832</text>
+<rect x="1078" y="33" width="60.000" height="10"/><text x="1208" y="44" text-anchor="end">2.9448</text>
+<rect x="1220" y="33" width="60.000" height="10"/><text x="1350" y="44" text-anchor="end">3.0474</text>
+</g>
+</g>
+<g transform="translate(0 451)">
+<text x="16" y="33" font-size="15">cyrillic_PP-OCRv5_mobile_rec</text><text x="302" y="33" text-anchor="middle">1</text>
+<g fill="#B85400"><text x="365" y="21">1</text><text x="429" y="21" font-weight="600">PASS</text>
+<rect x="510" y="10" width="60.000" height="10"/><text x="640" y="21" text-anchor="end">1068.3</text>
+<rect x="652" y="10" width="30.335" height="10"/><text x="782" y="21" text-anchor="end">90.343</text>
+<rect x="794" y="10" width="9.598" height="10"/><text x="924" y="21" text-anchor="end">91.337</text>
+<rect x="936" y="10" width="22.589" height="10"/><text x="1066" y="21" text-anchor="end">0.9336</text>
+<rect x="1078" y="10" width="21.907" height="10"/><text x="1208" y="21" text-anchor="end">0.9367</text>
+<rect x="1220" y="10" width="21.276" height="10"/><text x="1350" y="21" text-anchor="end">0.9474</text>
+</g>
+<g fill="#A72D69"><text x="365" y="44">1*</text><text x="429" y="44" font-weight="600">DIFF</text>
+<rect x="510" y="33" width="22.754" height="10"/><text x="640" y="44" text-anchor="end">405.11</text>
+<rect x="652" y="33" width="60.000" height="10"/><text x="782" y="44" text-anchor="end">178.69</text>
+<rect x="794" y="33" width="60.000" height="10"/><text x="924" y="44" text-anchor="end">570.99</text>
+<rect x="936" y="33" width="60.000" height="10"/><text x="1066" y="44" text-anchor="end">2.4798</text>
+<rect x="1078" y="33" width="60.000" height="10"/><text x="1208" y="44" text-anchor="end">2.5655</text>
+<rect x="1220" y="33" width="60.000" height="10"/><text x="1350" y="44" text-anchor="end">2.6717</text>
+</g>
+</g>
+<g transform="translate(0 505)">
+<rect width="1360" height="54" fill="#F2F6F9"/>
+<text x="16" y="33" font-size="15">cyrillic_PP-OCRv5_mobile_rec</text><text x="302" y="33" text-anchor="middle">4</text>
+<g fill="#B85400"><text x="365" y="21">4</text><text x="429" y="21" font-weight="600">PASS</text>
+<rect x="510" y="10" width="60.000" height="10"/><text x="640" y="21" text-anchor="end">3349.6</text>
+<rect x="652" y="10" width="34.100" height="10"/><text x="782" y="21" text-anchor="end">99.477</text>
+<rect x="794" y="10" width="9.432" height="10"/><text x="924" y="21" text-anchor="end">100.86</text>
+<rect x="936" y="10" width="27.983" height="10"/><text x="1066" y="21" text-anchor="end">1.1968</text>
+<rect x="1078" y="10" width="26.552" height="10"/><text x="1208" y="21" text-anchor="end">1.2044</text>
+<rect x="1220" y="10" width="25.745" height="10"/><text x="1350" y="21" text-anchor="end">1.2092</text>
+</g>
+<g fill="#A72D69"><text x="365" y="44">4*</text><text x="429" y="44" font-weight="600">DIFF</text>
+<rect x="510" y="33" width="27.690" height="10"/><text x="640" y="44" text-anchor="end">1545.9</text>
+<rect x="652" y="33" width="60.000" height="10"/><text x="782" y="44" text-anchor="end">175.03</text>
+<rect x="794" y="33" width="60.000" height="10"/><text x="924" y="44" text-anchor="end">641.57</text>
+<rect x="936" y="33" width="60.000" height="10"/><text x="1066" y="44" text-anchor="end">2.5661</text>
+<rect x="1078" y="33" width="60.000" height="10"/><text x="1208" y="44" text-anchor="end">2.7216</text>
+<rect x="1220" y="33" width="60.000" height="10"/><text x="1350" y="44" text-anchor="end">2.8181</text>
+</g>
+</g>
+<g transform="translate(0 559)">
+<text x="16" y="33" font-size="15">cyrillic_PP-OCRv5_mobile_rec</text><text x="302" y="33" text-anchor="middle">8</text>
+<g fill="#B85400"><text x="365" y="21">8</text><text x="429" y="21" font-weight="600">PASS</text>
+<rect x="510" y="10" width="60.000" height="10"/><text x="640" y="21" text-anchor="end">4377.8</text>
+<rect x="652" y="10" width="34.915" height="10"/><text x="782" y="21" text-anchor="end">100.34</text>
+<rect x="794" y="10" width="9.633" height="10"/><text x="924" y="21" text-anchor="end">102.36</text>
+<rect x="936" y="10" width="38.141" height="10"/><text x="1066" y="21" text-anchor="end">1.8223</text>
+<rect x="1078" y="10" width="37.362" height="10"/><text x="1208" y="21" text-anchor="end">1.8415</text>
+<rect x="1220" y="10" width="39.180" height="10"/><text x="1350" y="21" text-anchor="end">1.9644</text>
+</g>
+<g fill="#A72D69"><text x="365" y="44">8*</text><text x="429" y="44" font-weight="600">DIFF</text>
+<rect x="510" y="33" width="38.207" height="10"/><text x="640" y="44" text-anchor="end">2787.7</text>
+<rect x="652" y="33" width="60.000" height="10"/><text x="782" y="44" text-anchor="end">172.43</text>
+<rect x="794" y="33" width="60.000" height="10"/><text x="924" y="44" text-anchor="end">637.56</text>
+<rect x="936" y="33" width="60.000" height="10"/><text x="1066" y="44" text-anchor="end">2.8668</text>
+<rect x="1078" y="33" width="60.000" height="10"/><text x="1208" y="44" text-anchor="end">2.9573</text>
+<rect x="1220" y="33" width="60.000" height="10"/><text x="1350" y="44" text-anchor="end">3.0083</text>
+</g>
+</g>
+<g transform="translate(0 613)">
+<rect width="1360" height="54" fill="#F2F6F9"/>
+<text x="16" y="33" font-size="15">devanagari_PP-OCRv5_mobile_rec</text><text x="302" y="33" text-anchor="middle">1</text>
+<g fill="#B85400"><text x="365" y="21">1</text><text x="429" y="21" font-weight="600">PASS</text>
+<rect x="510" y="10" width="60.000" height="10"/><text x="640" y="21" text-anchor="end">1064.3</text>
+<rect x="652" y="10" width="30.502" height="10"/><text x="782" y="21" text-anchor="end">92.77</text>
+<rect x="794" y="10" width="9.741" height="10"/><text x="924" y="21" text-anchor="end">93.766</text>
+<rect x="936" y="10" width="22.492" height="10"/><text x="1066" y="21" text-anchor="end">0.9374</text>
+<rect x="1078" y="10" width="21.703" height="10"/><text x="1208" y="21" text-anchor="end">0.9444</text>
+<rect x="1220" y="10" width="21.687" height="10"/><text x="1350" y="21" text-anchor="end">0.9455</text>
+</g>
+<g fill="#A72D69"><text x="365" y="44">1*</text><text x="429" y="44" font-weight="600">DIFF</text>
+<rect x="510" y="33" width="22.572" height="10"/><text x="640" y="44" text-anchor="end">400.4</text>
+<rect x="652" y="33" width="60.000" height="10"/><text x="782" y="44" text-anchor="end">182.48</text>
+<rect x="794" y="33" width="60.000" height="10"/><text x="924" y="44" text-anchor="end">577.57</text>
+<rect x="936" y="33" width="60.000" height="10"/><text x="1066" y="44" text-anchor="end">2.5006</text>
+<rect x="1078" y="33" width="60.000" height="10"/><text x="1208" y="44" text-anchor="end">2.6109</text>
+<rect x="1220" y="33" width="60.000" height="10"/><text x="1350" y="44" text-anchor="end">2.6159</text>
+</g>
+</g>
+<g transform="translate(0 667)">
+<text x="16" y="33" font-size="15">devanagari_PP-OCRv5_mobile_rec</text><text x="302" y="33" text-anchor="middle">4</text>
+<g fill="#B85400"><text x="365" y="21">4</text><text x="429" y="21" font-weight="600">PASS</text>
+<rect x="510" y="10" width="60.000" height="10"/><text x="640" y="21" text-anchor="end">3328.9</text>
+<rect x="652" y="10" width="33.443" height="10"/><text x="782" y="21" text-anchor="end">96.416</text>
+<rect x="794" y="10" width="9.083" height="10"/><text x="924" y="21" text-anchor="end">97.824</text>
+<rect x="936" y="10" width="27.925" height="10"/><text x="1066" y="21" text-anchor="end">1.1966</text>
+<rect x="1078" y="10" width="26.508" height="10"/><text x="1208" y="21" text-anchor="end">1.2046</text>
+<rect x="1220" y="10" width="27.649" height="10"/><text x="1350" y="21" text-anchor="end">1.3022</text>
+</g>
+<g fill="#A72D69"><text x="365" y="44">4*</text><text x="429" y="44" font-weight="600">DIFF</text>
+<rect x="510" y="33" width="27.980" height="10"/><text x="640" y="44" text-anchor="end">1552.4</text>
+<rect x="652" y="33" width="60.000" height="10"/><text x="782" y="44" text-anchor="end">172.98</text>
+<rect x="794" y="33" width="60.000" height="10"/><text x="924" y="44" text-anchor="end">646.23</text>
+<rect x="936" y="33" width="60.000" height="10"/><text x="1066" y="44" text-anchor="end">2.5709</text>
+<rect x="1078" y="33" width="60.000" height="10"/><text x="1208" y="44" text-anchor="end">2.7266</text>
+<rect x="1220" y="33" width="60.000" height="10"/><text x="1350" y="44" text-anchor="end">2.8259</text>
+</g>
+</g>
+<g transform="translate(0 721)">
+<rect width="1360" height="54" fill="#F2F6F9"/>
+<text x="16" y="33" font-size="15">devanagari_PP-OCRv5_mobile_rec</text><text x="302" y="33" text-anchor="middle">8</text>
+<g fill="#B85400"><text x="365" y="21">8</text><text x="429" y="21" font-weight="600">PASS</text>
+<rect x="510" y="10" width="60.000" height="10"/><text x="640" y="21" text-anchor="end">4361.5</text>
+<rect x="652" y="10" width="33.192" height="10"/><text x="782" y="21" text-anchor="end">99.801</text>
+<rect x="794" y="10" width="9.508" height="10"/><text x="924" y="21" text-anchor="end">101.8</text>
+<rect x="936" y="10" width="38.836" height="10"/><text x="1066" y="21" text-anchor="end">1.8258</text>
+<rect x="1078" y="10" width="38.631" height="10"/><text x="1208" y="21" text-anchor="end">1.9123</text>
+<rect x="1220" y="10" width="39.678" height="10"/><text x="1350" y="21" text-anchor="end">1.9891</text>
+</g>
+<g fill="#A72D69"><text x="365" y="44">8*</text><text x="429" y="44" font-weight="600">DIFF</text>
+<rect x="510" y="33" width="38.876" height="10"/><text x="640" y="44" text-anchor="end">2825.9</text>
+<rect x="652" y="33" width="60.000" height="10"/><text x="782" y="44" text-anchor="end">180.41</text>
+<rect x="794" y="33" width="60.000" height="10"/><text x="924" y="44" text-anchor="end">642.44</text>
+<rect x="936" y="33" width="60.000" height="10"/><text x="1066" y="44" text-anchor="end">2.8208</text>
+<rect x="1078" y="33" width="60.000" height="10"/><text x="1208" y="44" text-anchor="end">2.9701</text>
+<rect x="1220" y="33" width="60.000" height="10"/><text x="1350" y="44" text-anchor="end">3.0079</text>
+</g>
+</g>
+<g transform="translate(0 775)">
+<text x="16" y="33" font-size="15">el_PP-OCRv5_mobile_rec</text><text x="302" y="33" text-anchor="middle">1</text>
+<g fill="#B85400"><text x="365" y="21">1</text><text x="429" y="21" font-weight="600">PASS</text>
+<rect x="510" y="10" width="60.000" height="10"/><text x="640" y="21" text-anchor="end">1082.5</text>
+<rect x="652" y="10" width="29.711" height="10"/><text x="782" y="21" text-anchor="end">89.675</text>
+<rect x="794" y="10" width="9.446" height="10"/><text x="924" y="21" text-anchor="end">90.663</text>
+<rect x="936" y="10" width="22.736" height="10"/><text x="1066" y="21" text-anchor="end">0.9231</text>
+<rect x="1078" y="10" width="22.075" height="10"/><text x="1208" y="21" text-anchor="end">0.9324</text>
+<rect x="1220" y="10" width="22.183" height="10"/><text x="1350" y="21" text-anchor="end">0.9374</text>
+</g>
+<g fill="#A72D69"><text x="365" y="44">1*</text><text x="429" y="44" font-weight="600">PASS</text>
+<rect x="510" y="33" width="22.684" height="10"/><text x="640" y="44" text-anchor="end">409.28</text>
+<rect x="652" y="33" width="60.000" height="10"/><text x="782" y="44" text-anchor="end">181.1</text>
+<rect x="794" y="33" width="60.000" height="10"/><text x="924" y="44" text-anchor="end">575.9</text>
+<rect x="936" y="33" width="60.000" height="10"/><text x="1066" y="44" text-anchor="end">2.4361</text>
+<rect x="1078" y="33" width="60.000" height="10"/><text x="1208" y="44" text-anchor="end">2.5343</text>
+<rect x="1220" y="33" width="60.000" height="10"/><text x="1350" y="44" text-anchor="end">2.5354</text>
+</g>
+</g>
+<g transform="translate(0 829)">
+<rect width="1360" height="54" fill="#F2F6F9"/>
+<text x="16" y="33" font-size="15">el_PP-OCRv5_mobile_rec</text><text x="302" y="33" text-anchor="middle">4</text>
+<g fill="#B85400"><text x="365" y="21">4</text><text x="429" y="21" font-weight="600">PASS</text>
+<rect x="510" y="10" width="60.000" height="10"/><text x="640" y="21" text-anchor="end">3294.5</text>
+<rect x="652" y="10" width="30.047" height="10"/><text x="782" y="21" text-anchor="end">90.522</text>
+<rect x="794" y="10" width="8.533" height="10"/><text x="924" y="21" text-anchor="end">91.797</text>
+<rect x="936" y="10" width="28.239" height="10"/><text x="1066" y="21" text-anchor="end">1.2025</text>
+<rect x="1078" y="10" width="28.827" height="10"/><text x="1208" y="21" text-anchor="end">1.289</text>
+<rect x="1220" y="10" width="30.809" height="10"/><text x="1350" y="21" text-anchor="end">1.3869</text>
+</g>
+<g fill="#A72D69"><text x="365" y="44">4*</text><text x="429" y="44" font-weight="600">DIFF</text>
+<rect x="510" y="33" width="28.467" height="10"/><text x="640" y="44" text-anchor="end">1563.1</text>
+<rect x="652" y="33" width="60.000" height="10"/><text x="782" y="44" text-anchor="end">180.76</text>
+<rect x="794" y="33" width="60.000" height="10"/><text x="924" y="44" text-anchor="end">645.45</text>
+<rect x="936" y="33" width="60.000" height="10"/><text x="1066" y="44" text-anchor="end">2.555</text>
+<rect x="1078" y="33" width="60.000" height="10"/><text x="1208" y="44" text-anchor="end">2.6829</text>
+<rect x="1220" y="33" width="60.000" height="10"/><text x="1350" y="44" text-anchor="end">2.701</text>
+</g>
+</g>
+<g transform="translate(0 883)">
+<text x="16" y="33" font-size="15">el_PP-OCRv5_mobile_rec</text><text x="302" y="33" text-anchor="middle">8</text>
+<g fill="#B85400"><text x="365" y="21">8</text><text x="429" y="21" font-weight="600">PASS</text>
+<rect x="510" y="10" width="60.000" height="10"/><text x="640" y="21" text-anchor="end">4420.1</text>
+<rect x="652" y="10" width="30.678" height="10"/><text x="782" y="21" text-anchor="end">93.317</text>
+<rect x="794" y="10" width="8.843" height="10"/><text x="924" y="21" text-anchor="end">95.281</text>
+<rect x="936" y="10" width="38.098" height="10"/><text x="1066" y="21" text-anchor="end">1.8095</text>
+<rect x="1078" y="10" width="36.583" height="10"/><text x="1208" y="21" text-anchor="end">1.82</text>
+<rect x="1220" y="10" width="36.874" height="10"/><text x="1350" y="21" text-anchor="end">1.8624</text>
+</g>
+<g fill="#A72D69"><text x="365" y="44">8*</text><text x="429" y="44" font-weight="600">DIFF</text>
+<rect x="510" y="33" width="37.918" height="10"/><text x="640" y="44" text-anchor="end">2793.3</text>
+<rect x="652" y="33" width="60.000" height="10"/><text x="782" y="44" text-anchor="end">182.51</text>
+<rect x="794" y="33" width="60.000" height="10"/><text x="924" y="44" text-anchor="end">646.49</text>
+<rect x="936" y="33" width="60.000" height="10"/><text x="1066" y="44" text-anchor="end">2.8498</text>
+<rect x="1078" y="33" width="60.000" height="10"/><text x="1208" y="44" text-anchor="end">2.985</text>
+<rect x="1220" y="33" width="60.000" height="10"/><text x="1350" y="44" text-anchor="end">3.0304</text>
+</g>
+</g>
+<g transform="translate(0 937)">
+<rect width="1360" height="54" fill="#F2F6F9"/>
+<text x="16" y="33" font-size="15">en_PP-OCRv5_mobile_rec</text><text x="302" y="33" text-anchor="middle">1</text>
+<g fill="#B85400"><text x="365" y="21">1</text><text x="429" y="21" font-weight="600">PASS</text>
+<rect x="510" y="10" width="60.000" height="10"/><text x="640" y="21" text-anchor="end">1067.6</text>
+<rect x="652" y="10" width="29.277" height="10"/><text x="782" y="21" text-anchor="end">89.078</text>
+<rect x="794" y="10" width="9.364" height="10"/><text x="924" y="21" text-anchor="end">90.073</text>
+<rect x="936" y="10" width="22.578" height="10"/><text x="1066" y="21" text-anchor="end">0.9354</text>
+<rect x="1078" y="10" width="21.765" height="10"/><text x="1208" y="21" text-anchor="end">0.9415</text>
+<rect x="1220" y="10" width="21.661" height="10"/><text x="1350" y="21" text-anchor="end">0.9426</text>
+</g>
+<g fill="#A72D69"><text x="365" y="44">1*</text><text x="429" y="44" font-weight="600">DIFF</text>
+<rect x="510" y="33" width="22.665" height="10"/><text x="640" y="44" text-anchor="end">403.29</text>
+<rect x="652" y="33" width="60.000" height="10"/><text x="782" y="44" text-anchor="end">182.55</text>
+<rect x="794" y="33" width="60.000" height="10"/><text x="924" y="44" text-anchor="end">577.12</text>
+<rect x="936" y="33" width="60.000" height="10"/><text x="1066" y="44" text-anchor="end">2.4858</text>
+<rect x="1078" y="33" width="60.000" height="10"/><text x="1208" y="44" text-anchor="end">2.5954</text>
+<rect x="1220" y="33" width="60.000" height="10"/><text x="1350" y="44" text-anchor="end">2.611</text>
+</g>
+</g>
+<g transform="translate(0 991)">
+<text x="16" y="33" font-size="15">en_PP-OCRv5_mobile_rec</text><text x="302" y="33" text-anchor="middle">4</text>
+<g fill="#B85400"><text x="365" y="21">4</text><text x="429" y="21" font-weight="600">PASS</text>
+<rect x="510" y="10" width="60.000" height="10"/><text x="640" y="21" text-anchor="end">3349.9</text>
+<rect x="652" y="10" width="30.990" height="10"/><text x="782" y="21" text-anchor="end">90.635</text>
+<rect x="794" y="10" width="8.493" height="10"/><text x="924" y="21" text-anchor="end">92.182</text>
+<rect x="936" y="10" width="28.266" height="10"/><text x="1066" y="21" text-anchor="end">1.1983</text>
+<rect x="1078" y="10" width="26.709" height="10"/><text x="1208" y="21" text-anchor="end">1.2028</text>
+<rect x="1220" y="10" width="25.671" height="10"/><text x="1350" y="21" text-anchor="end">1.2148</text>
+</g>
+<g fill="#A72D69"><text x="365" y="44">4*</text><text x="429" y="44" font-weight="600">DIFF</text>
+<rect x="510" y="33" width="27.983" height="10"/><text x="640" y="44" text-anchor="end">1562.4</text>
+<rect x="652" y="33" width="60.000" height="10"/><text x="782" y="44" text-anchor="end">175.48</text>
+<rect x="794" y="33" width="60.000" height="10"/><text x="924" y="44" text-anchor="end">651.23</text>
+<rect x="936" y="33" width="60.000" height="10"/><text x="1066" y="44" text-anchor="end">2.5435</text>
+<rect x="1078" y="33" width="60.000" height="10"/><text x="1208" y="44" text-anchor="end">2.702</text>
+<rect x="1220" y="33" width="60.000" height="10"/><text x="1350" y="44" text-anchor="end">2.8393</text>
+</g>
+</g>
+<g transform="translate(0 1045)">
+<rect width="1360" height="54" fill="#F2F6F9"/>
+<text x="16" y="33" font-size="15">en_PP-OCRv5_mobile_rec</text><text x="302" y="33" text-anchor="middle">8</text>
+<g fill="#B85400"><text x="365" y="21">8</text><text x="429" y="21" font-weight="600">PASS</text>
+<rect x="510" y="10" width="60.000" height="10"/><text x="640" y="21" text-anchor="end">4382.7</text>
+<rect x="652" y="10" width="29.763" height="10"/><text x="782" y="21" text-anchor="end">90.065</text>
+<rect x="794" y="10" width="8.453" height="10"/><text x="924" y="21" text-anchor="end">92.246</text>
+<rect x="936" y="10" width="37.873" height="10"/><text x="1066" y="21" text-anchor="end">1.8148</text>
+<rect x="1078" y="10" width="37.619" height="10"/><text x="1208" y="21" text-anchor="end">1.851</text>
+<rect x="1220" y="10" width="39.417" height="10"/><text x="1350" y="21" text-anchor="end">1.9847</text>
+</g>
+<g fill="#A72D69"><text x="365" y="44">8*</text><text x="429" y="44" font-weight="600">DIFF</text>
+<rect x="510" y="33" width="38.102" height="10"/><text x="640" y="44" text-anchor="end">2783.1</text>
+<rect x="652" y="33" width="60.000" height="10"/><text x="782" y="44" text-anchor="end">181.57</text>
+<rect x="794" y="33" width="60.000" height="10"/><text x="924" y="44" text-anchor="end">654.77</text>
+<rect x="936" y="33" width="60.000" height="10"/><text x="1066" y="44" text-anchor="end">2.875</text>
+<rect x="1078" y="33" width="60.000" height="10"/><text x="1208" y="44" text-anchor="end">2.9522</text>
+<rect x="1220" y="33" width="60.000" height="10"/><text x="1350" y="44" text-anchor="end">3.0211</text>
+</g>
+</g>
+<g transform="translate(0 1099)">
+<text x="16" y="33" font-size="15">eslav_PP-OCRv5_mobile_rec</text><text x="302" y="33" text-anchor="middle">1</text>
+<g fill="#B85400"><text x="365" y="21">1</text><text x="429" y="21" font-weight="600">PASS</text>
+<rect x="510" y="10" width="60.000" height="10"/><text x="640" y="21" text-anchor="end">1068</text>
+<rect x="652" y="10" width="30.667" height="10"/><text x="782" y="21" text-anchor="end">89.385</text>
+<rect x="794" y="10" width="9.513" height="10"/><text x="924" y="21" text-anchor="end">90.377</text>
+<rect x="936" y="10" width="22.856" height="10"/><text x="1066" y="21" text-anchor="end">0.9334</text>
+<rect x="1078" y="10" width="22.219" height="10"/><text x="1208" y="21" text-anchor="end">0.9419</text>
+<rect x="1220" y="10" width="21.551" height="10"/><text x="1350" y="21" text-anchor="end">0.9437</text>
+</g>
+<g fill="#A72D69"><text x="365" y="44">1*</text><text x="429" y="44" font-weight="600">PASS</text>
+<rect x="510" y="33" width="22.846" height="10"/><text x="640" y="44" text-anchor="end">406.67</text>
+<rect x="652" y="33" width="60.000" height="10"/><text x="782" y="44" text-anchor="end">174.88</text>
+<rect x="794" y="33" width="60.000" height="10"/><text x="924" y="44" text-anchor="end">570.04</text>
+<rect x="936" y="33" width="60.000" height="10"/><text x="1066" y="44" text-anchor="end">2.4503</text>
+<rect x="1078" y="33" width="60.000" height="10"/><text x="1208" y="44" text-anchor="end">2.5435</text>
+<rect x="1220" y="33" width="60.000" height="10"/><text x="1350" y="44" text-anchor="end">2.6274</text>
+</g>
+</g>
+<g transform="translate(0 1153)">
+<rect width="1360" height="54" fill="#F2F6F9"/>
+<text x="16" y="33" font-size="15">eslav_PP-OCRv5_mobile_rec</text><text x="302" y="33" text-anchor="middle">4</text>
+<g fill="#B85400"><text x="365" y="21">4</text><text x="429" y="21" font-weight="600">PASS</text>
+<rect x="510" y="10" width="60.000" height="10"/><text x="640" y="21" text-anchor="end">3317.4</text>
+<rect x="652" y="10" width="30.208" height="10"/><text x="782" y="21" text-anchor="end">90.785</text>
+<rect x="794" y="10" width="8.565" height="10"/><text x="924" y="21" text-anchor="end">92.168</text>
+<rect x="936" y="10" width="28.398" height="10"/><text x="1066" y="21" text-anchor="end">1.1988</text>
+<rect x="1078" y="10" width="27.620" height="10"/><text x="1208" y="21" text-anchor="end">1.2366</text>
+<rect x="1220" y="10" width="28.487" height="10"/><text x="1350" y="21" text-anchor="end">1.3325</text>
+</g>
+<g fill="#A72D69"><text x="365" y="44">4*</text><text x="429" y="44" font-weight="600">DIFF</text>
+<rect x="510" y="33" width="28.347" height="10"/><text x="640" y="44" text-anchor="end">1567.3</text>
+<rect x="652" y="33" width="60.000" height="10"/><text x="782" y="44" text-anchor="end">180.32</text>
+<rect x="794" y="33" width="60.000" height="10"/><text x="924" y="44" text-anchor="end">645.64</text>
+<rect x="936" y="33" width="60.000" height="10"/><text x="1066" y="44" text-anchor="end">2.5328</text>
+<rect x="1078" y="33" width="60.000" height="10"/><text x="1208" y="44" text-anchor="end">2.6863</text>
+<rect x="1220" y="33" width="60.000" height="10"/><text x="1350" y="44" text-anchor="end">2.8065</text>
+</g>
+</g>
+<g transform="translate(0 1207)">
+<text x="16" y="33" font-size="15">eslav_PP-OCRv5_mobile_rec</text><text x="302" y="33" text-anchor="middle">8</text>
+<g fill="#B85400"><text x="365" y="21">8</text><text x="429" y="21" font-weight="600">PASS</text>
+<rect x="510" y="10" width="60.000" height="10"/><text x="640" y="21" text-anchor="end">4404.8</text>
+<rect x="652" y="10" width="31.475" height="10"/><text x="782" y="21" text-anchor="end">92.504</text>
+<rect x="794" y="10" width="8.798" height="10"/><text x="924" y="21" text-anchor="end">94.529</text>
+<rect x="936" y="10" width="38.413" height="10"/><text x="1066" y="21" text-anchor="end">1.8184</text>
+<rect x="1078" y="10" width="36.808" height="10"/><text x="1208" y="21" text-anchor="end">1.8329</text>
+<rect x="1220" y="10" width="36.565" height="10"/><text x="1350" y="21" text-anchor="end">1.8408</text>
+</g>
+<g fill="#A72D69"><text x="365" y="44">8*</text><text x="429" y="44" font-weight="600">DIFF</text>
+<rect x="510" y="33" width="38.163" height="10"/><text x="640" y="44" text-anchor="end">2801.7</text>
+<rect x="652" y="33" width="60.000" height="10"/><text x="782" y="44" text-anchor="end">176.34</text>
+<rect x="794" y="33" width="60.000" height="10"/><text x="924" y="44" text-anchor="end">644.7</text>
+<rect x="936" y="33" width="60.000" height="10"/><text x="1066" y="44" text-anchor="end">2.8403</text>
+<rect x="1078" y="33" width="60.000" height="10"/><text x="1208" y="44" text-anchor="end">2.9878</text>
+<rect x="1220" y="33" width="60.000" height="10"/><text x="1350" y="44" text-anchor="end">3.0206</text>
+</g>
+</g>
+<g transform="translate(0 1261)">
+<rect width="1360" height="54" fill="#F2F6F9"/>
+<text x="16" y="33" font-size="15">korean_PP-OCRv5_mobile_rec</text><text x="302" y="33" text-anchor="middle">1</text>
+<g fill="#B85400"><text x="365" y="21">1</text><text x="429" y="21" font-weight="600">PASS</text>
+<rect x="510" y="10" width="60.000" height="10"/><text x="640" y="21" text-anchor="end">953.63</text>
+<rect x="652" y="10" width="30.642" height="10"/><text x="782" y="21" text-anchor="end">93.469</text>
+<rect x="794" y="10" width="9.707" height="10"/><text x="924" y="21" text-anchor="end">94.837</text>
+<rect x="936" y="10" width="24.181" height="10"/><text x="1066" y="21" text-anchor="end">1.0408</text>
+<rect x="1078" y="10" width="25.238" height="10"/><text x="1208" y="21" text-anchor="end">1.1258</text>
+<rect x="1220" y="10" width="26.347" height="10"/><text x="1350" y="21" text-anchor="end">1.1975</text>
+</g>
+<g fill="#A72D69"><text x="365" y="44">1*</text><text x="429" y="44" font-weight="600">DIFF</text>
+<rect x="510" y="33" width="24.436" height="10"/><text x="640" y="44" text-anchor="end">388.39</text>
+<rect x="652" y="33" width="60.000" height="10"/><text x="782" y="44" text-anchor="end">183.02</text>
+<rect x="794" y="33" width="60.000" height="10"/><text x="924" y="44" text-anchor="end">586.2</text>
+<rect x="936" y="33" width="60.000" height="10"/><text x="1066" y="44" text-anchor="end">2.5823</text>
+<rect x="1078" y="33" width="60.000" height="10"/><text x="1208" y="44" text-anchor="end">2.6764</text>
+<rect x="1220" y="33" width="60.000" height="10"/><text x="1350" y="44" text-anchor="end">2.7271</text>
+</g>
+</g>
+<g transform="translate(0 1315)">
+<text x="16" y="33" font-size="15">korean_PP-OCRv5_mobile_rec</text><text x="302" y="33" text-anchor="middle">4</text>
+<g fill="#B85400"><text x="365" y="21">4</text><text x="429" y="21" font-weight="600">PASS</text>
+<rect x="510" y="10" width="60.000" height="10"/><text x="640" y="21" text-anchor="end">2766.9</text>
+<rect x="652" y="10" width="31.393" height="10"/><text x="782" y="21" text-anchor="end">95.138</text>
+<rect x="794" y="10" width="8.802" height="10"/><text x="924" y="21" text-anchor="end">96.825</text>
+<rect x="936" y="10" width="29.459" height="10"/><text x="1066" y="21" text-anchor="end">1.4402</text>
+<rect x="1078" y="10" width="29.855" height="10"/><text x="1208" y="21" text-anchor="end">1.5292</text>
+<rect x="1220" y="10" width="30.926" height="10"/><text x="1350" y="21" text-anchor="end">1.6046</text>
+</g>
+<g fill="#A72D69"><text x="365" y="44">4*</text><text x="429" y="44" font-weight="600">DIFF</text>
+<rect x="510" y="33" width="29.475" height="10"/><text x="640" y="44" text-anchor="end">1359.3</text>
+<rect x="652" y="33" width="60.000" height="10"/><text x="782" y="44" text-anchor="end">181.83</text>
+<rect x="794" y="33" width="60.000" height="10"/><text x="924" y="44" text-anchor="end">660.03</text>
+<rect x="936" y="33" width="60.000" height="10"/><text x="1066" y="44" text-anchor="end">2.9333</text>
+<rect x="1078" y="33" width="60.000" height="10"/><text x="1208" y="44" text-anchor="end">3.0733</text>
+<rect x="1220" y="33" width="60.000" height="10"/><text x="1350" y="44" text-anchor="end">3.1131</text>
+</g>
+</g>
+<g transform="translate(0 1369)">
+<rect width="1360" height="54" fill="#F2F6F9"/>
+<text x="16" y="33" font-size="15">korean_PP-OCRv5_mobile_rec</text><text x="302" y="33" text-anchor="middle">8</text>
+<g fill="#B85400"><text x="365" y="21">8</text><text x="429" y="21" font-weight="600">PASS</text>
+<rect x="510" y="10" width="60.000" height="10"/><text x="640" y="21" text-anchor="end">3598.6</text>
+<rect x="652" y="10" width="31.906" height="10"/><text x="782" y="21" text-anchor="end">96.902</text>
+<rect x="794" y="10" width="8.978" height="10"/><text x="924" y="21" text-anchor="end">99.704</text>
+<rect x="936" y="10" width="37.239" height="10"/><text x="1066" y="21" text-anchor="end">2.2217</text>
+<rect x="1078" y="10" width="36.409" height="10"/><text x="1208" y="21" text-anchor="end">2.2311</text>
+<rect x="1220" y="10" width="35.507" height="10"/><text x="1350" y="21" text-anchor="end">2.244</text>
+</g>
+<g fill="#A72D69"><text x="365" y="44">8*</text><text x="429" y="44" font-weight="600">DIFF</text>
+<rect x="510" y="33" width="37.226" height="10"/><text x="640" y="44" text-anchor="end">2232.7</text>
+<rect x="652" y="33" width="60.000" height="10"/><text x="782" y="44" text-anchor="end">182.23</text>
+<rect x="794" y="33" width="60.000" height="10"/><text x="924" y="44" text-anchor="end">666.3</text>
+<rect x="936" y="33" width="60.000" height="10"/><text x="1066" y="44" text-anchor="end">3.5796</text>
+<rect x="1078" y="33" width="60.000" height="10"/><text x="1208" y="44" text-anchor="end">3.6767</text>
+<rect x="1220" y="33" width="60.000" height="10"/><text x="1350" y="44" text-anchor="end">3.7919</text>
+</g>
+</g>
+<g transform="translate(0 1423)">
+<text x="16" y="33" font-size="15">latin_PP-OCRv5_mobile_rec</text><text x="302" y="33" text-anchor="middle">1</text>
+<g fill="#B85400"><text x="365" y="21">1</text><text x="429" y="21" font-weight="600">PASS</text>
+<rect x="510" y="10" width="60.000" height="10"/><text x="640" y="21" text-anchor="end">1066.9</text>
+<rect x="652" y="10" width="29.804" height="10"/><text x="782" y="21" text-anchor="end">89.64</text>
+<rect x="794" y="10" width="9.426" height="10"/><text x="924" y="21" text-anchor="end">90.634</text>
+<rect x="936" y="10" width="22.950" height="10"/><text x="1066" y="21" text-anchor="end">0.9361</text>
+<rect x="1078" y="10" width="22.383" height="10"/><text x="1208" y="21" text-anchor="end">0.9465</text>
+<rect x="1220" y="10" width="21.515" height="10"/><text x="1350" y="21" text-anchor="end">0.9641</text>
+</g>
+<g fill="#A72D69"><text x="365" y="44">1*</text><text x="429" y="44" font-weight="600">DIFF</text>
+<rect x="510" y="33" width="22.834" height="10"/><text x="640" y="44" text-anchor="end">406.01</text>
+<rect x="652" y="33" width="60.000" height="10"/><text x="782" y="44" text-anchor="end">180.46</text>
+<rect x="794" y="33" width="60.000" height="10"/><text x="924" y="44" text-anchor="end">576.89</text>
+<rect x="936" y="33" width="60.000" height="10"/><text x="1066" y="44" text-anchor="end">2.4473</text>
+<rect x="1078" y="33" width="60.000" height="10"/><text x="1208" y="44" text-anchor="end">2.5372</text>
+<rect x="1220" y="33" width="60.000" height="10"/><text x="1350" y="44" text-anchor="end">2.6886</text>
+</g>
+</g>
+<g transform="translate(0 1477)">
+<rect width="1360" height="54" fill="#F2F6F9"/>
+<text x="16" y="33" font-size="15">latin_PP-OCRv5_mobile_rec</text><text x="302" y="33" text-anchor="middle">4</text>
+<g fill="#B85400"><text x="365" y="21">4</text><text x="429" y="21" font-weight="600">PASS</text>
+<rect x="510" y="10" width="60.000" height="10"/><text x="640" y="21" text-anchor="end">3334.1</text>
+<rect x="652" y="10" width="30.369" height="10"/><text x="782" y="21" text-anchor="end">91.251</text>
+<rect x="794" y="10" width="8.619" height="10"/><text x="924" y="21" text-anchor="end">92.648</text>
+<rect x="936" y="10" width="28.091" height="10"/><text x="1066" y="21" text-anchor="end">1.1999</text>
+<rect x="1078" y="10" width="27.090" height="10"/><text x="1208" y="21" text-anchor="end">1.2092</text>
+<rect x="1220" y="10" width="26.980" height="10"/><text x="1350" y="21" text-anchor="end">1.2127</text>
+</g>
+<g fill="#A72D69"><text x="365" y="44">4*</text><text x="429" y="44" font-weight="600">DIFF</text>
+<rect x="510" y="33" width="27.981" height="10"/><text x="640" y="44" text-anchor="end">1554.9</text>
+<rect x="652" y="33" width="60.000" height="10"/><text x="782" y="44" text-anchor="end">180.28</text>
+<rect x="794" y="33" width="60.000" height="10"/><text x="924" y="44" text-anchor="end">644.97</text>
+<rect x="936" y="33" width="60.000" height="10"/><text x="1066" y="44" text-anchor="end">2.5629</text>
+<rect x="1078" y="33" width="60.000" height="10"/><text x="1208" y="44" text-anchor="end">2.6782</text>
+<rect x="1220" y="33" width="60.000" height="10"/><text x="1350" y="44" text-anchor="end">2.6969</text>
+</g>
+</g>
+<g transform="translate(0 1531)">
+<text x="16" y="33" font-size="15">latin_PP-OCRv5_mobile_rec</text><text x="302" y="33" text-anchor="middle">8</text>
+<g fill="#B85400"><text x="365" y="21">8</text><text x="429" y="21" font-weight="600">PASS</text>
+<rect x="510" y="10" width="60.000" height="10"/><text x="640" y="21" text-anchor="end">4374.1</text>
+<rect x="652" y="10" width="33.838" height="10"/><text x="782" y="21" text-anchor="end">100.96</text>
+<rect x="794" y="10" width="9.624" height="10"/><text x="924" y="21" text-anchor="end">102.98</text>
+<rect x="936" y="10" width="38.259" height="10"/><text x="1066" y="21" text-anchor="end">1.8301</text>
+<rect x="1078" y="10" width="36.462" height="10"/><text x="1208" y="21" text-anchor="end">1.8377</text>
+<rect x="1220" y="10" width="35.891" height="10"/><text x="1350" y="21" text-anchor="end">1.8442</text>
+</g>
+<g fill="#A72D69"><text x="365" y="44">8*</text><text x="429" y="44" font-weight="600">DIFF</text>
+<rect x="510" y="33" width="38.064" height="10"/><text x="640" y="44" text-anchor="end">2774.9</text>
+<rect x="652" y="33" width="60.000" height="10"/><text x="782" y="44" text-anchor="end">179.03</text>
+<rect x="794" y="33" width="60.000" height="10"/><text x="924" y="44" text-anchor="end">642.06</text>
+<rect x="936" y="33" width="60.000" height="10"/><text x="1066" y="44" text-anchor="end">2.8701</text>
+<rect x="1078" y="33" width="60.000" height="10"/><text x="1208" y="44" text-anchor="end">3.024</text>
+<rect x="1220" y="33" width="60.000" height="10"/><text x="1350" y="44" text-anchor="end">3.083</text>
+</g>
+</g>
+<g transform="translate(0 1585)">
+<rect width="1360" height="54" fill="#F2F6F9"/>
+<text x="16" y="33" font-size="15">ta_PP-OCRv5_mobile_rec</text><text x="302" y="33" text-anchor="middle">1</text>
+<g fill="#B85400"><text x="365" y="21">1</text><text x="429" y="21" font-weight="600">PASS</text>
+<rect x="510" y="10" width="60.000" height="10"/><text x="640" y="21" text-anchor="end">1064.7</text>
+<rect x="652" y="10" width="31.650" height="10"/><text x="782" y="21" text-anchor="end">91.672</text>
+<rect x="794" y="10" width="9.704" height="10"/><text x="924" y="21" text-anchor="end">92.662</text>
+<rect x="936" y="10" width="22.651" height="10"/><text x="1066" y="21" text-anchor="end">0.9382</text>
+<rect x="1078" y="10" width="22.201" height="10"/><text x="1208" y="21" text-anchor="end">0.9503</text>
+<rect x="1220" y="10" width="21.980" height="10"/><text x="1350" y="21" text-anchor="end">0.9597</text>
+</g>
+<g fill="#A72D69"><text x="365" y="44">1*</text><text x="429" y="44" font-weight="600">PASS</text>
+<rect x="510" y="33" width="22.611" height="10"/><text x="640" y="44" text-anchor="end">401.24</text>
+<rect x="652" y="33" width="60.000" height="10"/><text x="782" y="44" text-anchor="end">173.78</text>
+<rect x="794" y="33" width="60.000" height="10"/><text x="924" y="44" text-anchor="end">572.94</text>
+<rect x="936" y="33" width="60.000" height="10"/><text x="1066" y="44" text-anchor="end">2.4851</text>
+<rect x="1078" y="33" width="60.000" height="10"/><text x="1208" y="44" text-anchor="end">2.5683</text>
+<rect x="1220" y="33" width="60.000" height="10"/><text x="1350" y="44" text-anchor="end">2.6197</text>
+</g>
+</g>
+<g transform="translate(0 1639)">
+<text x="16" y="33" font-size="15">ta_PP-OCRv5_mobile_rec</text><text x="302" y="33" text-anchor="middle">4</text>
+<g fill="#B85400"><text x="365" y="21">4</text><text x="429" y="21" font-weight="600">PASS</text>
+<rect x="510" y="10" width="60.000" height="10"/><text x="640" y="21" text-anchor="end">3301.7</text>
+<rect x="652" y="10" width="30.007" height="10"/><text x="782" y="21" text-anchor="end">90.797</text>
+<rect x="794" y="10" width="8.449" height="10"/><text x="924" y="21" text-anchor="end">92.16</text>
+<rect x="936" y="10" width="28.098" height="10"/><text x="1066" y="21" text-anchor="end">1.1984</text>
+<rect x="1078" y="10" width="28.748" height="10"/><text x="1208" y="21" text-anchor="end">1.2953</text>
+<rect x="1220" y="10" width="30.324" height="10"/><text x="1350" y="21" text-anchor="end">1.3944</text>
+</g>
+<g fill="#A72D69"><text x="365" y="44">4*</text><text x="429" y="44" font-weight="600">DIFF</text>
+<rect x="510" y="33" width="28.177" height="10"/><text x="640" y="44" text-anchor="end">1550.5</text>
+<rect x="652" y="33" width="60.000" height="10"/><text x="782" y="44" text-anchor="end">181.55</text>
+<rect x="794" y="33" width="60.000" height="10"/><text x="924" y="44" text-anchor="end">654.44</text>
+<rect x="936" y="33" width="60.000" height="10"/><text x="1066" y="44" text-anchor="end">2.5589</text>
+<rect x="1078" y="33" width="60.000" height="10"/><text x="1208" y="44" text-anchor="end">2.7034</text>
+<rect x="1220" y="33" width="60.000" height="10"/><text x="1350" y="44" text-anchor="end">2.759</text>
+</g>
+</g>
+<g transform="translate(0 1693)">
+<rect width="1360" height="54" fill="#F2F6F9"/>
+<text x="16" y="33" font-size="15">ta_PP-OCRv5_mobile_rec</text><text x="302" y="33" text-anchor="middle">8</text>
+<g fill="#B85400"><text x="365" y="21">8</text><text x="429" y="21" font-weight="600">PASS</text>
+<rect x="510" y="10" width="60.000" height="10"/><text x="640" y="21" text-anchor="end">4390.5</text>
+<rect x="652" y="10" width="30.165" height="10"/><text x="782" y="21" text-anchor="end">91.528</text>
+<rect x="794" y="10" width="8.588" height="10"/><text x="924" y="21" text-anchor="end">93.54</text>
+<rect x="936" y="10" width="38.146" height="10"/><text x="1066" y="21" text-anchor="end">1.8212</text>
+<rect x="1078" y="10" width="36.941" height="10"/><text x="1208" y="21" text-anchor="end">1.8293</text>
+<rect x="1220" y="10" width="37.341" height="10"/><text x="1350" y="21" text-anchor="end">1.8778</text>
+</g>
+<g fill="#A72D69"><text x="365" y="44">8*</text><text x="429" y="44" font-weight="600">DIFF</text>
+<rect x="510" y="33" width="38.031" height="10"/><text x="640" y="44" text-anchor="end">2782.9</text>
+<rect x="652" y="33" width="60.000" height="10"/><text x="782" y="44" text-anchor="end">182.06</text>
+<rect x="794" y="33" width="60.000" height="10"/><text x="924" y="44" text-anchor="end">653.52</text>
+<rect x="936" y="33" width="60.000" height="10"/><text x="1066" y="44" text-anchor="end">2.8646</text>
+<rect x="1078" y="33" width="60.000" height="10"/><text x="1208" y="44" text-anchor="end">2.9712</text>
+<rect x="1220" y="33" width="60.000" height="10"/><text x="1350" y="44" text-anchor="end">3.0173</text>
+</g>
+</g>
+<g transform="translate(0 1747)">
+<text x="16" y="33" font-size="15">te_PP-OCRv5_mobile_rec</text><text x="302" y="33" text-anchor="middle">1</text>
+<g fill="#B85400"><text x="365" y="21">1</text><text x="429" y="21" font-weight="600">DIFF</text>
+<rect x="510" y="10" width="60.000" height="10"/><text x="640" y="21" text-anchor="end">1068.6</text>
+<rect x="652" y="10" width="30.198" height="10"/><text x="782" y="21" text-anchor="end">89.303</text>
+<rect x="794" y="10" width="9.323" height="10"/><text x="924" y="21" text-anchor="end">90.297</text>
+<rect x="936" y="10" width="22.757" height="10"/><text x="1066" y="21" text-anchor="end">0.9345</text>
+<rect x="1078" y="10" width="21.951" height="10"/><text x="1208" y="21" text-anchor="end">0.9393</text>
+<rect x="1220" y="10" width="21.910" height="10"/><text x="1350" y="21" text-anchor="end">0.9442</text>
+</g>
+<g fill="#A72D69"><text x="365" y="44">1*</text><text x="429" y="44" font-weight="600">DIFF</text>
+<rect x="510" y="33" width="22.749" height="10"/><text x="640" y="44" text-anchor="end">405.16</text>
+<rect x="652" y="33" width="60.000" height="10"/><text x="782" y="44" text-anchor="end">177.44</text>
+<rect x="794" y="33" width="60.000" height="10"/><text x="924" y="44" text-anchor="end">581.11</text>
+<rect x="936" y="33" width="60.000" height="10"/><text x="1066" y="44" text-anchor="end">2.4639</text>
+<rect x="1078" y="33" width="60.000" height="10"/><text x="1208" y="44" text-anchor="end">2.5674</text>
+<rect x="1220" y="33" width="60.000" height="10"/><text x="1350" y="44" text-anchor="end">2.5857</text>
+</g>
+</g>
+<g transform="translate(0 1801)">
+<rect width="1360" height="54" fill="#F2F6F9"/>
+<text x="16" y="33" font-size="15">te_PP-OCRv5_mobile_rec</text><text x="302" y="33" text-anchor="middle">4</text>
+<g fill="#B85400"><text x="365" y="21">4</text><text x="429" y="21" font-weight="600">DIFF</text>
+<rect x="510" y="10" width="60.000" height="10"/><text x="640" y="21" text-anchor="end">3344.1</text>
+<rect x="652" y="10" width="30.190" height="10"/><text x="782" y="21" text-anchor="end">90.904</text>
+<rect x="794" y="10" width="8.455" height="10"/><text x="924" y="21" text-anchor="end">92.253</text>
+<rect x="936" y="10" width="27.939" height="10"/><text x="1066" y="21" text-anchor="end">1.1997</text>
+<rect x="1078" y="10" width="27.150" height="10"/><text x="1208" y="21" text-anchor="end">1.2034</text>
+<rect x="1220" y="10" width="26.765" height="10"/><text x="1350" y="21" text-anchor="end">1.2054</text>
+</g>
+<g fill="#A72D69"><text x="365" y="44">4*</text><text x="429" y="44" font-weight="600">DIFF</text>
+<rect x="510" y="33" width="27.872" height="10"/><text x="640" y="44" text-anchor="end">1553.5</text>
+<rect x="652" y="33" width="60.000" height="10"/><text x="782" y="44" text-anchor="end">180.66</text>
+<rect x="794" y="33" width="60.000" height="10"/><text x="924" y="44" text-anchor="end">654.69</text>
+<rect x="936" y="33" width="60.000" height="10"/><text x="1066" y="44" text-anchor="end">2.5762</text>
+<rect x="1078" y="33" width="60.000" height="10"/><text x="1208" y="44" text-anchor="end">2.6594</text>
+<rect x="1220" y="33" width="60.000" height="10"/><text x="1350" y="44" text-anchor="end">2.7022</text>
+</g>
+</g>
+<g transform="translate(0 1855)">
+<text x="16" y="33" font-size="15">te_PP-OCRv5_mobile_rec</text><text x="302" y="33" text-anchor="middle">8</text>
+<g fill="#B85400"><text x="365" y="21">8</text><text x="429" y="21" font-weight="600">DIFF</text>
+<rect x="510" y="10" width="60.000" height="10"/><text x="640" y="21" text-anchor="end">4409.7</text>
+<rect x="652" y="10" width="31.630" height="10"/><text x="782" y="21" text-anchor="end">93.585</text>
+<rect x="794" y="10" width="8.865" height="10"/><text x="924" y="21" text-anchor="end">95.589</text>
+<rect x="936" y="10" width="38.193" height="10"/><text x="1066" y="21" text-anchor="end">1.8168</text>
+<rect x="1078" y="10" width="37.119" height="10"/><text x="1208" y="21" text-anchor="end">1.8244</text>
+<rect x="1220" y="10" width="36.584" height="10"/><text x="1350" y="21" text-anchor="end">1.8255</text>
+</g>
+<g fill="#A72D69"><text x="365" y="44">8*</text><text x="429" y="44" font-weight="600">DIFF</text>
+<rect x="510" y="33" width="38.042" height="10"/><text x="640" y="44" text-anchor="end">2795.9</text>
+<rect x="652" y="33" width="60.000" height="10"/><text x="782" y="44" text-anchor="end">177.53</text>
+<rect x="794" y="33" width="60.000" height="10"/><text x="924" y="44" text-anchor="end">646.94</text>
+<rect x="936" y="33" width="60.000" height="10"/><text x="1066" y="44" text-anchor="end">2.8541</text>
+<rect x="1078" y="33" width="60.000" height="10"/><text x="1208" y="44" text-anchor="end">2.949</text>
+<rect x="1220" y="33" width="60.000" height="10"/><text x="1350" y="44" text-anchor="end">2.9939</text>
+</g>
+</g>
+<g transform="translate(0 1909)">
+<rect width="1360" height="54" fill="#F2F6F9"/>
+<text x="16" y="33" font-size="15">th_PP-OCRv5_mobile_rec</text><text x="302" y="33" text-anchor="middle">1</text>
+<g fill="#B85400"><text x="365" y="21">1</text><text x="429" y="21" font-weight="600">PASS</text>
+<rect x="510" y="10" width="60.000" height="10"/><text x="640" y="21" text-anchor="end">1067.5</text>
+<rect x="652" y="10" width="29.805" height="10"/><text x="782" y="21" text-anchor="end">89.704</text>
+<rect x="794" y="10" width="9.401" height="10"/><text x="924" y="21" text-anchor="end">90.698</text>
+<rect x="936" y="10" width="22.650" height="10"/><text x="1066" y="21" text-anchor="end">0.9364</text>
+<rect x="1078" y="10" width="21.809" height="10"/><text x="1208" y="21" text-anchor="end">0.9474</text>
+<rect x="1220" y="10" width="21.880" height="10"/><text x="1350" y="21" text-anchor="end">0.9585</text>
+</g>
+<g fill="#A72D69"><text x="365" y="44">1*</text><text x="429" y="44" font-weight="600">DIFF</text>
+<rect x="510" y="33" width="22.534" height="10"/><text x="640" y="44" text-anchor="end">400.94</text>
+<rect x="652" y="33" width="60.000" height="10"/><text x="782" y="44" text-anchor="end">180.58</text>
+<rect x="794" y="33" width="60.000" height="10"/><text x="924" y="44" text-anchor="end">578.88</text>
+<rect x="936" y="33" width="60.000" height="10"/><text x="1066" y="44" text-anchor="end">2.4805</text>
+<rect x="1078" y="33" width="60.000" height="10"/><text x="1208" y="44" text-anchor="end">2.6065</text>
+<rect x="1220" y="33" width="60.000" height="10"/><text x="1350" y="44" text-anchor="end">2.6284</text>
+</g>
+</g>
+<g transform="translate(0 1963)">
+<text x="16" y="33" font-size="15">th_PP-OCRv5_mobile_rec</text><text x="302" y="33" text-anchor="middle">4</text>
+<g fill="#B85400"><text x="365" y="21">4</text><text x="429" y="21" font-weight="600">PASS</text>
+<rect x="510" y="10" width="60.000" height="10"/><text x="640" y="21" text-anchor="end">3354.1</text>
+<rect x="652" y="10" width="31.028" height="10"/><text x="782" y="21" text-anchor="end">90.645</text>
+<rect x="794" y="10" width="8.520" height="10"/><text x="924" y="21" text-anchor="end">91.993</text>
+<rect x="936" y="10" width="28.179" height="10"/><text x="1066" y="21" text-anchor="end">1.1934</text>
+<rect x="1078" y="10" width="26.579" height="10"/><text x="1208" y="21" text-anchor="end">1.2024</text>
+<rect x="1220" y="10" width="26.557" height="10"/><text x="1350" y="21" text-anchor="end">1.2054</text>
+</g>
+<g fill="#A72D69"><text x="365" y="44">4*</text><text x="429" y="44" font-weight="600">DIFF</text>
+<rect x="510" y="33" width="27.946" height="10"/><text x="640" y="44" text-anchor="end">1562.2</text>
+<rect x="652" y="33" width="60.000" height="10"/><text x="782" y="44" text-anchor="end">175.28</text>
+<rect x="794" y="33" width="60.000" height="10"/><text x="924" y="44" text-anchor="end">647.85</text>
+<rect x="936" y="33" width="60.000" height="10"/><text x="1066" y="44" text-anchor="end">2.541</text>
+<rect x="1078" y="33" width="60.000" height="10"/><text x="1208" y="44" text-anchor="end">2.7143</text>
+<rect x="1220" y="33" width="60.000" height="10"/><text x="1350" y="44" text-anchor="end">2.7234</text>
+</g>
+</g>
+<g transform="translate(0 2017)">
+<rect width="1360" height="54" fill="#F2F6F9"/>
+<text x="16" y="33" font-size="15">th_PP-OCRv5_mobile_rec</text><text x="302" y="33" text-anchor="middle">8</text>
+<g fill="#B85400"><text x="365" y="21">8</text><text x="429" y="21" font-weight="600">PASS</text>
+<rect x="510" y="10" width="60.000" height="10"/><text x="640" y="21" text-anchor="end">4369.3</text>
+<rect x="652" y="10" width="33.315" height="10"/><text x="782" y="21" text-anchor="end">99.413</text>
+<rect x="794" y="10" width="9.363" height="10"/><text x="924" y="21" text-anchor="end">101.38</text>
+<rect x="936" y="10" width="38.168" height="10"/><text x="1066" y="21" text-anchor="end">1.8194</text>
+<rect x="1078" y="10" width="36.715" height="10"/><text x="1208" y="21" text-anchor="end">1.8323</text>
+<rect x="1220" y="10" width="38.576" height="10"/><text x="1350" y="21" text-anchor="end">1.9701</text>
+</g>
+<g fill="#A72D69"><text x="365" y="44">8*</text><text x="429" y="44" font-weight="600">DIFF</text>
+<rect x="510" y="33" width="38.393" height="10"/><text x="640" y="44" text-anchor="end">2795.8</text>
+<rect x="652" y="33" width="60.000" height="10"/><text x="782" y="44" text-anchor="end">179.04</text>
+<rect x="794" y="33" width="60.000" height="10"/><text x="924" y="44" text-anchor="end">649.66</text>
+<rect x="936" y="33" width="60.000" height="10"/><text x="1066" y="44" text-anchor="end">2.8601</text>
+<rect x="1078" y="33" width="60.000" height="10"/><text x="1208" y="44" text-anchor="end">2.9944</text>
+<rect x="1220" y="33" width="60.000" height="10"/><text x="1350" y="44" text-anchor="end">3.0642</text>
+</g>
+</g>
+</svg>

@@ -171,3 +171,82 @@ fn readback_reuses_multiple_outputs_and_handles_short_batches() -> Result<()> {
     assert_eq!(out["sum"].as_slice(), x.map(|v| v.abs() + v));
     Ok(())
 }
+
+fn shifted_difference(n: i64) -> Vec<u8> {
+    super::feeds::graph(
+        &[
+            ("left", 1, &[1, n]),
+            ("shift", 1, &[]),
+            ("right", 1, &[1, n]),
+        ],
+        vec![
+            node("Sub", &["left", "right"], &["delta"]),
+            node("Add", &["delta", "shift"], &["out"]),
+        ],
+    )
+}
+
+#[test]
+fn named_feeds_borrow_in_graph_order_around_a_packed_scalar() -> Result<()> {
+    static LEFT: [f32; 2] = [1., 2.];
+    static RIGHT: [f32; 2] = [4., 5.];
+    struct Observe;
+    impl Backend for Observe {
+        fn compile(&self, _: &Plan) -> Result<Box<dyn Executable>> {
+            Ok(Box::new(Self))
+        }
+    }
+    impl Executable for Observe {
+        fn borrows_feeds(&self) -> bool {
+            true
+        }
+        fn run(&mut self, _: &[f32], _: &mut [Tensor]) -> Result<()> {
+            unreachable!()
+        }
+        fn run_feeds<'a>(
+            &'a mut self,
+            input: &[f32],
+            feeds: &[(usize, &[f32])],
+            outputs: &'a mut [Tensor],
+        ) -> Result<&'a [Tensor]> {
+            assert_eq!(input, [0., 0., 3., 0., 0.]);
+            assert_eq!(feeds, [(0, &LEFT[..]), (3, &RIGHT[..])]);
+            assert!(std::ptr::eq(feeds[0].1, &LEFT[..]));
+            assert!(std::ptr::eq(feeds[1].1, &RIGHT[..]));
+            Ok(outputs)
+        }
+    }
+    Session::builder()
+        .with_backend(Observe)
+        .commit_from_memory(&shifted_difference(2))?
+        .run(inputs![
+            "right" => TensorRef::from_slice([1, 2], &RIGHT)?,
+            "left" => TensorRef::from_slice([1, 2], &LEFT)?,
+            "shift" => TensorRef::from_slice([], &[3.])?,
+        ])?;
+    Ok(())
+}
+
+#[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
+#[test]
+#[ignore = "requires an NVIDIA CUDA device"]
+fn cuda_named_inputs_replay_distinct_slices_and_scalar() -> Result<()> {
+    let n = 1 << 19;
+    let mut session = Session::builder()
+        .with_backend(crate::cuda::Cuda)
+        .commit_from_memory(&shifted_difference(n as i64))?;
+    let mut left = vec![f32::NAN; n + 2];
+    let mut right = vec![f32::NAN; n + 4];
+    for (a, b, shift) in [(7., 2., -3.), (-1., 4., 8.)] {
+        left[1..=n].fill(a);
+        right[3..3 + n].fill(b);
+        let out = session.run(inputs![
+            "right" => TensorRef::from_slice([1, n], &right[3..3 + n])?,
+            "left" => TensorRef::from_slice([1, n], &left[1..=n])?,
+            "shift" => TensorRef::from_slice([], &[shift])?,
+        ])?;
+        assert_eq!(out[0].shape(), [1, n]);
+        assert!(out[0].as_slice().iter().all(|&x| x == a - b + shift));
+    }
+    Ok(())
+}

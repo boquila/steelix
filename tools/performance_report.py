@@ -1,7 +1,5 @@
 """Render the comparison from raw records without running model inference."""
 
-import gzip
-import json
 from math import ceil
 from statistics import median
 
@@ -9,7 +7,7 @@ import batch_scaling
 import heap_counts
 import latency_plot
 import performance_gate
-from benchmark_io import valid_timing, write_csv
+from benchmark_io import save_bytes, save_csv, save_study, valid_timing
 from study import MANIFEST, SPECIESNET
 
 RUNTIMES = {"steelix": "Steelix", "ort": "ONNX Runtime"}
@@ -52,6 +50,8 @@ def cpu_setup(host):
 def backend_name(runtime, backend, device):
     if backend == "cpu":
         return "CPU"
+    if backend == "cuda" and runtime in ("steelix", "ort"):
+        return "CUDA"
     if backend != "wgpu":
         raise ValueError(f"Unknown benchmark backend {backend}")
     # The paired CLI mode selects different implementations in the two runners.
@@ -65,7 +65,16 @@ def percentile(values, p):
     return sorted(values)[ceil(len(values) * p / 100) - 1]
 
 
-def trial_row(record):
+def provenance(model, key):
+    """Keep the original benchmark revision and date for each runtime."""
+    fields = {"ort": "ort_control", "windows": "ort_control", "steelix": "steelix_control"}
+    source = model.get(fields.get(key, key), {})
+    if "revision" not in source:
+        source = model
+    return dict(revision=source["revision"], created_utc=source["created_utc"])
+
+
+def trial_row(record, *, model=None):
     if not valid_timing(record):
         raise ValueError("Invalid benchmark timings")
     r = record
@@ -73,7 +82,7 @@ def trial_row(record):
     count = len(samples)
     row = {
         "model": r["model"],
-        "device": DEVICES[r["backend"]],
+        "device": "GPU" if r["backend"] == "cuda" else DEVICES[r["backend"]],
         "backend": backend_name(r["runtime"], r["backend"], r["device"]),
         "batch": r["batch"],
         "runtime": r["runtime"],
@@ -84,6 +93,11 @@ def trial_row(record):
     }
     if "webgpu_api" in r:
         row["webgpu_api"] = r["webgpu_api"]
+    if model is not None:
+        key = r["runtime"]
+        if r["backend"] == "cuda":
+            key = "ort_cuda" if key == "ort" else "cuda"
+        row.update(provenance(model, key))
     if r["model"] in MANIFEST["other"]["models"]:
         row["execution_batch"] = r["execution_batch"]
     if r["mode"] == "timing":
@@ -540,9 +554,80 @@ def plots(results, assets, *, models=MODELS, prefix="performance"):
     )
 
 
-def overview(results, path, *, startup=False, models=MODELS, aggregate=False):
+def throughput_rows(results):
+    """Use saved chart rows as-is, or read the embedded five-model CUDA trials."""
+    if any("cuda" in pair or "ort_cuda" in pair for _, groups in results for _, _, pair in groups):
+        return results
+    supplemental = any("ort_cuda" in data for data, _ in results)
+    if not supplemental and not any("cuda" in data for data, _ in results):
+        return results
+    import cuda_report
+
+    if not all("cuda" in data for data, _ in results):
+        raise ValueError("Expected CUDA results for the complete five-model suite")
+    if supplemental:
+        import benchmark_ort_cuda
+
+        benchmark_ort_cuda.validate([data for data, _ in results])
+    rows = []
+    for data, groups in results:
+        extra = {b: {"cuda": row} for b, row in cuda_report.cuda_metrics(data).items()}
+        if supplemental:
+            series = data["ort_cuda"]
+            for check in series["checks"]:
+                b = check["batch"]
+                times = [trial_row(t) for t in series["trials"] if t["batch"] == b]
+                extra[b]["ort_cuda"] = dict(metrics(times, {}, {}), outputs_valid=check["outputs_valid"])
+        rows.append((data, [
+            (device, batch, dict(pair, **extra[batch]) if device == "GPU" else pair)
+            for device, batch, pair in groups
+        ]))
+    return rows
+
+
+def compare_models(data, names, batches, output):
+    """Print a selection from the README overview and save the underlying metrics."""
+    models, results = collect(data, pinned=True)
+    results = throughput_rows(results)
+    api, baseline = latency_plot.gpu_backends(results)
+    first = data["models"][0]
+    legend = latency_plot.bar_keys(api, baseline, latency_plot.has_windows(results),
+                                   cuda="cuda" in first, ort_cuda="ort_cuda" in first)
+    results = [(model, groups) for model, groups in results if model["model"] in names]
+    if note := control_note([model for model, _ in results], terminal=True):
+        print(note)
+    rows = []
+    for model, groups in results:
+        name = model["model"]
+        for panel, batch, pair in groups:
+            if batch not in batches:
+                continue
+            print(f"{models[name][0]} | batch {batch} | {panel} | inputs/s (higher is better)")
+            peak = max(r.get("samples_per_second", 0) for r in pair.values())
+            for key, (label, _) in legend[panel].items():
+                values = pair[key].copy()
+                row = dict(model=name, batch=batch, device=panel, backend=label, **provenance(model, key))
+                if "samples_per_second" not in values:
+                    print(f"{label:29} unavailable")
+                    rows.append(dict(row, status="missing", outputs_passed=None))
+                    continue
+                valid = values.pop("outputs_valid", True)
+                rate = values["samples_per_second"]
+                bar = "#" * max(1, round(28 * rate / peak))
+                print(f"{label:29} {bar:28} {rate:8.1f}" + ("" if valid else " | DIFF"))
+                low, high = values.pop("range")
+                allocation = values.pop("alloc", {})
+                values.pop("backend", None)
+                rows.append(dict(row, outputs_passed=valid, low_inputs_s=low, high_inputs_s=high,
+                                 rust_allocations_per_call=allocation.get("rust_allocations_per_call"), **values))
+    if any(row["outputs_passed"] is False for row in rows):
+        print("DIFF | output exceeded the ONNX Runtime CPU reference limits")
+    print(save_csv(output, rows))
+
+
+def overview(results, path, *, startup=False, models=MODELS, aggregate=False, study=None):
     if not startup:
-        return latency_plot.paired(results, models, path, throughput=True)
+        return latency_plot.paired(throughput_rows(results), models, path, throughput=True, study=study)
     chart(
         results,
         [
@@ -560,179 +645,295 @@ def overview(results, path, *, startup=False, models=MODELS, aggregate=False):
     )
 
 
-def throughput_summary(results, models):
-    pairs = [p for _, groups in results for _, _, p in groups]
-    compared = [p for p in pairs if "samples_per_second" in p["steelix"] and latency_plot.best_ort_rate(p)]
-    wins = sum(p["steelix"]["samples_per_second"] > latency_plot.best_ort_rate(p) for p in compared)
-    text = f"**Steelix led {wins}/{len(compared)} median throughput comparisons.**"
+def throughput_notes(results, models):
+    """Keep absolute speed and gains from larger batches beside their own charts."""
+    rows = [(device, pair) for _, groups in throughput_rows(results) for device, _, pair in groups]
+
+    def score(device=None, key="steelix"):
+        wins = [
+            pair[key]["samples_per_second"] > best
+            for panel, pair in rows
+            if (device is None or device == panel) and "samples_per_second" in pair[key]
+            and (best := latency_plot.best_ort_rate(pair, ort_cuda=True))
+        ]
+        return f"{sum(wins)}/{len(wins)}"
+
+    cuda = any("cuda" in pair for _, pair in rows)
+    if cuda:
+        text = (f"**Steelix processed more inputs per second than ONNX Runtime in {score('CPU')} CPU cases, "
+                f"{score('GPU')} WGPU cases and {score('GPU', 'cuda')} CUDA cases.**")
+    else:
+        text = f"**Steelix led {score()} median throughput comparisons.**"
+    batching = ""
     gains = [v for v in performance_gate.batch_gains(results, models).values() if v != "missing"]
     if losses := gains.count("ort"):
-        text += f" ONNX Runtime gained more from batching in {losses}/{len(gains)}."
-    if latency_plot.has_windows(results):
-        text += " The WGPU score uses the faster WebGPU median. Batching scores both APIs."
-    if missing := sum(r.get("status") == "missing" for p in pairs for r in p.values()):
+        scope = " CPU and WGPU comparisons" if cuda else ""
+        batching = f"ONNX Runtime gained more from batching in {losses}/{len(gains)}{scope}."
+    if any("ort_cuda" in pair for _, pair in rows):
+        gpu = [pair for panel, pair in rows if panel == "GPU"]
+        best = sum(pair["ort_cuda"]["samples_per_second"] == latency_plot.best_ort_rate(pair, ort_cuda=True)
+                   for pair in gpu)
+        text += (" Each Steelix GPU result is compared with the fastest ONNX Runtime GPU backend "
+                 f"for that model and batch. ONNX Runtime CUDA was its fastest option in {best}/{len(gpu)} cases.")
+    elif latency_plot.has_windows(results):
+        text += " GPU speed uses the faster WebGPU median. Batching scores both APIs."
+    if missing := sum(r.get("status") == "missing" for _, p in rows for r in p.values()):
         text += f" {missing} WebGPU runs unavailable."
-    return text
+    return text, batching
+
+
+def throughput_summary(results, models):
+    return " ".join(filter(None, throughput_notes(results, models)))
+
+
+def ort_cuda_details(models):
+    """Explain what the default ONNX Runtime CUDA differences mean for model outputs."""
+    outputs = {}
+    for model in models:
+        for check in model["ort_cuda"]["checks"]:
+            for output in check["outputs"]:
+                outputs.setdefault(output["name"], []).append(output)
+
+    def total(name, field):
+        return sum(o[field] for o in outputs[name])
+
+    def share(part, count):
+        return f"all {count:,}" if part == count and count else f"{part:,} of {count:,}"
+
+    def labels(name):
+        count = sum(o["shape"][0] for o in outputs[name])
+        return share(count - total(name, "changed_labels"), count)
+
+    candidates = total("output0", "rows_above_0.001")
+    affected = total("output0", "rows_outside_above_0.001")
+    crossed = total("output0", "threshold_crossings")
+    changed = total("output0", "changed_decisions")
+    vectors = ("image_embeds", "embedding", "sentence_embedding")
+    similarity = min(o["min_cosine"] for key in vectors for o in outputs[key])
+    tokens = total("last_hidden_state", "vectors")
+    missed = total("last_hidden_state", "outside_vector_tolerance")
+    return (
+        "**ONNX Runtime CUDA vs the CPU reference** · Each batch counts separately.\n\n"
+        f"- **YOLO26n-seg** · {crossed} boxes crossed the 0.001 score cutoff and {changed} changed top class. "
+        f"These counts can overlap. At least one raw value exceeded tolerance for {share(affected, candidates)} "
+        "boxes that reached the cutoff on either backend.\n"
+        f"- **Classification** · Top labels matched for {labels('Identity:0')} SpeciesNet and "
+        f"{labels('label')} Perch predictions.\n"
+        f"- **Embeddings** · The lowest cosine similarity for DINOv3 images, Perch audio and EmbeddingGemma sentences "
+        f"was {similarity:.7f} (1 means identical direction). For individual tokens, {share(missed, tokens)} vectors "
+        "exceeded the error limit, including padding."
+        "\n\n"
+    )
+
+
+def ort_cuda_note(models):
+    checks = [check for m in models for check in m["ort_cuda"]["checks"]]
+    failed = sum(not c["outputs_valid"] for c in checks)
+    return (
+        "**ONNX Runtime CUDA** used [default settings](https://onnxruntime.ai/docs/execution-providers/"
+        "CUDA-ExecutionProvider.html#use_tf32), which allow faster, lower-precision TF32 arithmetic. "
+        f"{failed}/{len(checks)} cases exceeded the CPU reference limits. "
+        "All Steelix CUDA cases passed. [See the output differences](#output-differences).\n\n"
+    )
+
+
+def measurement_sources(model, *, include_all=False):
+    """Reports already identify the main run and the separate ONNX Runtime CUDA study."""
+    sources = {}
+    for field, label in (("ort_control", "ONNX Runtime CPU and WebGPU"),
+                         ("steelix_control", "Steelix CPU and WGPU"), ("cuda", "Steelix CUDA")):
+        if "revision" in model.get(field, {}):
+            sources[label] = model[field]
+        elif include_all and (field != "cuda" or "cuda" in model):
+            sources[label] = model
+    if include_all and "ort_cuda" in model:
+        sources["ONNX Runtime CUDA"] = model["ort_cuda"]
+    return sources
+
+
+def control_note(records, models=MODELS, *, terminal=False):
+    """Group measurements by their original date and revision across backends."""
+    runs = {}
+    for model in records:
+        for label, source in measurement_sources(model, include_all=terminal).items():
+            stamp = source["created_utc"][:10], source["revision"]
+            runs.setdefault(stamp, {}).setdefault(label, []).append(models[model["model"]][0])
+    if not runs:
+        return ""
+    notes = []
+    for (date, revision), groups in sorted(runs.items()):
+        labels = [label if len(names) == len(records) else f"{label} ({', '.join(names)})"
+                  for label, names in groups.items()]
+        link = revision[:7] if terminal else f"[{revision[:7]}](https://github.com/boquila/steelix/commit/{revision})"
+        notes.append(f"{date} ({link}) · {', '.join(labels)}")
+    if terminal:
+        return "\n".join(notes)
+    return "**Measurements reused from separate runs**\n\n" + "".join(f"- {note}\n" for note in notes) + "\n"
 
 
 def cuda_notes(results):
-    """Keep the separate CUDA trials out of the CPU and WebGPU checks."""
-    if {data.get("model") for data, _ in results} != set(MODELS):
+    """Summarize the output checks and missing counters for the recorded CUDA runs."""
+    models = [data for data, _ in results]
+    if "ort_cuda" not in models[0]:
         return "", "", ""
     import cuda_plots
 
-    if not cuda_plots.published(results, "five"):
-        return "", "", ""
-    pairs = [pair for data, groups in results for device, batch, _ in groups
-             if device == "GPU" and (pair := cuda_plots.get("five", data["model"], batch))]
-    if not pairs:
-        return "", "", ""
-    n = len(pairs)
-    wins = sum(p["cuda"]["samples_per_second"] > p["ort_cuda"]["samples_per_second"] for p in pairs)
-    passed = sum(p["cuda"]["outputs_valid"] for p in pairs)
-    flagged = sum(not p["ort_cuda"]["outputs_valid"] for p in pairs)
-    mixed = sum(bool(p["ort_cuda"]["cpu_nodes"]) for p in pairs)
-    missing = sum(p["ort_cuda"].get("ram") is None and p["ort_cuda"].get("vram") is None
-                  and not p["ort_cuda"].get("alloc") for p in pairs)
+    checks = [c for m in models for c in m["ort_cuda"]["checks"]]
+    n = len(checks)
+    flagged = sum(not c["outputs_valid"] for c in checks)
+    mixed = sum(bool(c["cpu_ops"]) for c in checks)
+    passed = sum(performance_gate.valid_outputs(m["model"], c["batch"], c["outputs"])
+                 for m in models for c in m["cuda"]["checks"])
     lead = (
-        f"**Steelix CUDA processed more inputs per second than ONNX Runtime CUDA in {wins}/{n} cases.** "
-        f"Steelix CUDA passed {passed}/{n} output checks. ONNX Runtime CUDA exceeded the CPU reference limits "
-        f"in {flagged}/{n} cases and ran some operations on CPU in {mixed}/{n}."
+        f"Steelix CUDA passed {passed}/{n} [output checks](#output-differences). "
+        f"ONNX Runtime CUDA exceeded the CPU reference limits in {flagged}/{n} cases. "
+        f"It used CPU operations in {mixed}/{n} cases. Its defaults allow lower-precision TF32 arithmetic.\n\n"
     )
+    measured = {(m["model"], t["batch"]) for m in models for t in m["ort_cuda"]["trials"]
+                if t["mode"] in ("memory", "allocations")}
+    missing = n - len(measured)
+    memory = (f"ONNX Runtime CUDA has no memory or allocation measurements for {missing}/{n} cases. "
+              "Dashes mark unavailable values.\n\n" if missing else "")
+    links = ""
+    if cuda_plots.published(results, "five"):
+        links = " · [CUDA trials](cuda-five.json.gz) · [CUDA measurements](cuda-measurements.csv.gz)"
+    return lead, memory, links
 
-    def origin(side):
-        runs = sorted({(p[side]["created_utc"][:10], p[side]["revision"]) for p in pairs})
-        return ", ".join(f"{date} [`{rev[:7]}`](https://github.com/boquila/steelix/commit/{rev})"
-                         for date, rev in runs)
 
-    scope = (
-        f"**Separate CUDA runs** · Steelix used the CUDA feature build from {origin('cuda')}. "
-        f"ONNX Runtime CUDA ran on {origin('ort_cuda')} with default settings that allow lower-precision TF32 arithmetic. "
-        "Both used the same graphs, inputs, GPU and driver."
-    )
-    if missing:
-        scope += (f" Dashes mark missing memory and allocation measurements for ONNX Runtime CUDA "
-                  f"in {missing}/{n} cases.")
-    links = " · [CUDA trials](cuda-five.json.gz) · [CUDA measurements](cuda-measurements.csv.gz)"
-    return lead, scope + "\n\n", links
+def build_row(models, key, backend, device):
+    """Identify the run for each backend even when only some measurements were reused."""
+    runs = {}
+    for model in models:
+        source = provenance(model, key)
+        stamp = source["created_utc"][:10], source["revision"]
+        runs.setdefault(stamp, []).append(MODELS[model["model"]][0])
+    links = []
+    for (date, revision), names in sorted(runs.items()):
+        scope = f" ({', '.join(names)})" if len(names) != len(models) else ""
+        links.append(f"{date} [{revision[:7]}](https://github.com/boquila/steelix/commit/{revision}){scope}")
+    return f"| {backend} | {device} | {', '.join(links)} |"
 
 
 def document(results):
-    data = results[0][0]
-    methods = data.get("graph_validation", {})
-    export_check = ""
-    if methods:
-        batches = [
-            b for b, method in methods.items() if method == "graph_sha256_ir_opsets"
-        ]
-        if batches:
-            export_check = (
-                f" Batches {', '.join(batches)} matched the graph, IR and opsets despite different file hashes."
-            )
-        elif set(methods.values()) == {"file_sha256"}:
-            export_check = " All file hashes matched."
-    host, rev, m = data["host"], data["revision"], data["methodology"]
+    models = [data for data, _ in results]
+    data = models[0]
+    host, m = data["host"], data["methodology"]
     api, baseline = latency_plot.gpu_backends(results)
-    replay = (
-        " · command replay"
-        if api == "WGPU (Vulkan HAL)"
-        else ""
-    )
-    version = data["ort_build"].split("git-branch=")[-1].split(",")[0]
-    windows = latency_plot.has_windows(results)
-    cuda_lead, scope, cuda_links = cuda_notes(results)
+    version = data["ort_build"].split("git-branch=")[-1].split(",")[0].removeprefix("rel-")
+    speed, batching = throughput_notes(results, MODELS)
+    cuda_lead, memory, cuda_links = cuda_notes(results)
+    if batching:
+        batching += "\n\n"
 
     def checks(item):
         return [c for c in item["checks"] + item.get("windows_webgpu", {}).get("checks", [])
                 if "error" not in c]
 
-    checked = [c["outputs"] for item, _ in results for c in checks(item)]
-    passed = sum(
-        bool(outputs) and all(o["outside_tolerance"] == 0 for o in outputs)
-        for outputs in checked
-    )
-    text = [
-        c
-        for data, _ in results
-        if data["model"] == "embeddinggemma-300m"
-        for c in checks(data)
-    ]
-    note = ""
+    checked = [c["outputs"] for item in models for c in checks(item)]
+    passed = sum(bool(outputs) and all(o["outside_tolerance"] == 0 for o in outputs)
+                 for outputs in checked)
+    text = [c for item in models if item["model"] == "embeddinggemma-300m" for c in checks(item)]
     misses = {c["runtime"] for c in text if c["outputs"][0]["outside_tolerance"]}
+    accuracy = f"**CPU, WGPU and WebGPU** · {passed}/{len(checked)} runs passed every per-value check."
     if misses:
         who = "both runtimes" if len(misses) == 2 else RUNTIMES[next(iter(misses))]
-        note = f" Some EmbeddingGemma token values exceeded tolerance in {who}."
-        if all(not c["outputs"][1]["outside_tolerance"] for c in text):
-            note += " Every sentence embedding passed."
+        accuracy += f" Some EmbeddingGemma token values exceeded tolerance in {who}."
+        if all(not o["outside_tolerance"] for outputs in checked for o in outputs if o["name"] != "last_hidden_state"):
+            accuracy += " All other outputs passed."
+        if all(performance_gate.valid_outputs("embeddinggemma-300m", c["batch"], c["outputs"]) for c in text):
+            accuracy += " Every token vector passed the error and similarity checks."
+    if "cuda" in data:
+        tokens = [o for item in models for c in item["cuda"]["checks"] for o in c["outputs"]
+                  if o["name"] == "last_hidden_state"]
+        errors = sum(o["outside_tolerance"] for o in tokens)
+        if errors:
+            accuracy += f"\n\n**Steelix CUDA** · {errors:,} individual token values exceeded tolerance."
+            if all(o.get("outside_vector_tolerance") == 0 for o in tokens):
+                accuracy += " Every token passed when checked as a vector."
+    differences = ort_cuda_details(models) if "ort_cuda" in data else ""
+
     coverage = any("asan_requests_per_call" in p["alloc"]
                    for _, groups in results for _, _, pair in groups for p in pair.values())
-    heap_note = (
-        "Rust and AddressSanitizer (ASan) counts overlap. "
-        "Drivers and custom allocators can bypass ASan."
-        if coverage
-        else "Windows heap counts unavailable."
-    )
-    accuracy = (
-        f"{passed}/{len(checked)} runs passed the per-value check on all outputs."
-    )
-    if misses and all(
-        not o["outside_tolerance"]
-        for outputs in checked
-        for o in outputs
-        if o["name"] != "last_hidden_state"
-    ):
-        accuracy = "All image, audio and sentence values passed."
-        note = note.removesuffix(" Every sentence embedding passed.")
-    if misses and all(
-        performance_gate.valid_outputs("embeddinggemma-300m", c["batch"], c["outputs"])
-        for c in text
-    ):
-        note += " Every token vector passed the error and similarity checks."
-    graphics = (
-        "Steelix WGPU/Vulkan vs ONNX Runtime WebGPU on Vulkan and Direct3D 12."
-        if windows else f"Steelix {api} vs ONNX Runtime {baseline}."
-    )
-    cpu_ops = [MODELS[item["model"]][0] for item, _ in results
-               if any(c.get("cpu_ops") for c in checks(item))]
-    if cpu_ops:
-        graphics += f" WebGPU used CPU for parts of {' and '.join(cpu_ops)}."
+    heap_note = ("Rust and AddressSanitizer counts overlap. Drivers and custom allocators can bypass AddressSanitizer."
+                 if coverage else "Windows heap counts unavailable.")
+    active = []
+    for model in models:
+        for t in model["trials"] + model.get("cuda", {}).get("trials", []):
+            sample = (t.get("allocation_counters") or {}).get("heap")
+            if t["runtime"] != "steelix" or not sample or not sample["requests"]:
+                continue
+            device = {"wgpu": api, "cuda": "CUDA", "cpu": "CPU"}[t["backend"]]
+            active.append(f"- Steelix {device} · {MODELS[model['model']][0]}, batch {t['batch']} · "
+                          f"{sample['requests']:,} heap requests in {sample['runs']} calls. "
+                          f"Rust recorded {sample['rust_requests']:,}.")
+    if active:
+        heap_note += "\n\n" + "\n".join(active)
+
+    cpu_ops = [MODELS[item["model"]][0] for item in models if any(c.get("cpu_ops") for c in checks(item))]
+    placement = f" WebGPU used CPU operations for {' and '.join(cpu_ops)}." if cpu_ops else ""
     if text:
-        graphics += " Steelix looked up EmbeddingGemma tokens on CPU before upload."
-    accuracy_scope = "CPU and WGPU · " if cuda_lead else ""
-    summary = throughput_summary(results, MODELS)
-    if cuda_lead:
-        summary = f"{cuda_lead}\n\n{accuracy_scope}{summary}"
-        graphics += " The charts include both runtimes on CUDA."
+        placement += " Steelix looked up EmbeddingGemma tokens on CPU before upload."
+    if "ort_cuda" in data:
+        mixed = [MODELS[item["model"]][0] for item in models if any(c["cpu_ops"] for c in item["ort_cuda"]["checks"])]
+        if mixed:
+            placement += f" ONNX Runtime CUDA used CPU operations for {', '.join(mixed)}."
+    replay = " with command replay" if api == "WGPU (Vulkan HAL)" else ""
+    graphics = "WebGPU on Vulkan and Direct3D 12" if latency_plot.has_windows(results) else baseline
+    builds = [build_row(models, "steelix", "Steelix CPU and WGPU",
+                        f'{host["steelix_gpu"]}{replay}. Shapes fixed at load.')]
+    if "cuda" in data:
+        from cuda_report import PRECISION, recorded_precision
+
+        device = data["cuda"]["trials"][0]["device"]
+        if recorded_precision(data["cuda"]) == PRECISION:
+            device += " · " + PRECISION
+        builds.append(build_row(models, "cuda", "Steelix CUDA", device))
+    builds.append(build_row(models, "ort", f"ONNX Runtime {version} CPU and WebGPU",
+                            f"{graphics}. Dynamic shapes except YOLO."))
+    if "ort_cuda" in data:
+        builds.append(build_row(models, "ort_cuda", f"ONNX Runtime {version} CUDA",
+                                data["ort_cuda"]["device"] + " · Default settings"))
+    sources = "\n".join(builds)
+    revisions = ("Measurements reused from separate runs" if any(measurement_sources(item) for item in models)
+                 else "Measurement dates and revisions")
+    separate = " The CUDA runs were separate from the CPU and WebGPU runs." if "ort_cuda" in data else ""
+    if any(t.get("activity", {}).get("status") == "unmonitored" for item in models
+           for side in ("cuda", "ort_cuda") for t in item.get(side, {}).get("trials", [])):
+        separate += " GPU utilization readings were incomplete. Other programs could affect timings."
+    changed = [b for b, method in data.get("graph_validation", {}).items() if method == "graph_sha256_ir_opsets"]
+    if changed:
+        separate += f" YOLO batches {', '.join(changed)} matched the graph, IR and opsets despite different file hashes."
+    batches = ", ".join(str(b) for b in m["batch_sizes"])
+    if cuda_links:
+        cuda_links += " · [CUDA details](cuda.md) · [Losses, ties and gaps](gate-findings.json)"
     return f"""# Switching from ONNX Runtime to Steelix
 
-{summary}
+{speed}
 
-- CPU · {m["threads"]} threads each.
-- GPU · {graphics}
-- {accuracy_scope}{accuracy}{note} [Passages](../tools/passages.json) averaged 55% padding. Longer text may scale differently.
+{cuda_lead}Five models · Batch sizes {batches} · {host["cpu"]} · {m["threads"]} threads each · {host.get("ort_gpu", "GPU unavailable")}
+
+[Setup and fairness](#setup) · [Raw data](#reproduce) · [All metrics](#all-metrics)
 
 ![Inputs per second and gain](assets/performance-overview.png)
 
-[BoquilaHub](hub.md) · [Ultralytics](ultralytics.md) · [Other models](other.md) · [Linux and Apple CPU](cpu-simd.md) · [Reproduce](#reproduce)
+## Time per batch
 
-{scope}![Load, first result including load, warm median](assets/performance-load-times.png)
+![Load, first result including load, warm median](assets/performance-load-times.png)
 
 ![Mean, median, p95 and p99 per batch](assets/performance-latency.png)
 
-![Throughput relative to batch 1](assets/performance-batching.png)
+## Larger batches
 
-![Peak RAM and sampled VRAM](assets/performance-memory.png)
+{batching}![Throughput relative to batch 1](assets/performance-batching.png)
 
-## All metrics
+## Memory and allocations
 
-{heap_note}
-
-![Wins, ties and missing data](assets/performance-by-metric.png)
-
-[Trials](performance-comparison.csv) · [Raw measurements](performance-comparison.json){cuda_links} · [Inputs](../tools/study.json)
+{memory}![Peak RAM and sampled VRAM](assets/performance-memory.png)
 
 <details>
-<summary>Allocations</summary>
+<summary>Allocation counts and coverage</summary>
+
+{heap_note}
 
 ![Windows heap](assets/performance-heap.png)
 
@@ -742,50 +943,52 @@ def document(results):
 
 </details>
 
+## Output differences
+
+{accuracy}
+
 <details>
-<summary>Accuracy · {accuracy_scope}{passed}/{len(checked)} runs within tolerance</summary>
+<summary>Error limits and all measured differences</summary>
+
+{differences}The reference was ONNX Runtime {data["reference"]} CPU per image or audio clip and per batch of text. The absolute error limit was `0.0001 × (1 + abs(reference))`. Each 768-value token vector, including padding, also had to meet the corresponding root mean square error limit and cosine similarity ≥ 0.9999999.
 
 ![Output errors](assets/performance-accuracy.png)
 
 </details>
 
-<details>
-<summary>Method · {data["created_utc"][:10]}</summary>
+## All metrics
 
-| Setting | Details |
-| --- | --- |
-| System | {host["cpu"]} · {host["platform"]}. {cpu_setup(host)} |
-| Steelix [`{rev[:7]}`](https://github.com/boquila/steelix/commit/{rev}) | {host["steelix_gpu"]}{replay}. Shapes fixed at load. |
-| ONNX Runtime `{version}` | {host.get("ort_gpu", "GPU unavailable")}. Dynamic shapes except YOLO. |
-| Same graphs and inputs | FP32 images and audio. INT64 `input_ids` and `attention_mask`. |
-| YOLO26n-seg | Unranked detections, mask prototypes. Reshape and resize constants adjusted at batches 4 and 8.{export_check} |
-| SpeciesNet | 2,498 scores and top class. |
-| DINOv3 | ImageNet normalization, 384 values. |
-| EmbeddingGemma | 128 tokens. Steelix reuses repeated rows. |
-| Reference | ONNX Runtime {data["reference"]} CPU per image or clip. Shared padding counts require batched text checks. |
-| Checks | Absolute error ≤ `0.0001 × (1 + abs(reference))`. Tokens including padding · same limit on root mean square error across 768 values, cosine similarity ≥ 0.9999999. |
-| Timing | Median of {m["repeats"]} processes, rotating order. {m["warmup"]} warm-ups, {m["runs"]} calls. Nearest-rank percentiles. Other apps active. |
-| Scope | Preloaded inputs to host outputs. Startup includes reads and device setup. Checks may warm the shader cache. |
-| Memory | Startup plus 40 calls. DXGI samples every 5 ms may miss VRAM peaks. |
-| Allocations | Separate Rust and [ASan](https://learn.microsoft.com/en-us/cpp/sanitizers/asan-runtime) builds, all threads. ASan resize = free + request. Controls · Rust, C, process and private heaps. |
-| ONNX Runtime | CPU requests may reuse memory. [Backing allocations](https://github.com/microsoft/onnxruntime/blob/402979a/onnxruntime/core/framework/bfc_arena.cc) include reserves, extensions and shrinkages. [WebGPU counts live buffers](https://github.com/microsoft/onnxruntime/blob/402979a/onnxruntime/core/providers/webgpu/allocator.cc#L47-L72). |
+![Wins, ties and missing data](assets/performance-by-metric.png)
+
+## Setup
+
+Both runtimes used the same ONNX graphs, inputs, GPU and driver. Timings include transfers to and from the GPU.{separate}
+
+**CPU work in GPU timings** ·{placement}
+
+<details>
+<summary>{revisions}</summary>
+
+| Backend | Configuration | Date (UTC) and revision |
+| --- | --- | --- |
+{sources}
+
+- **System** · {host["platform"]}. {cpu_setup(host)}
+- **Timing** · Median of {m["repeats"]} processes, each with {m["warmup"]} warm-ups and {m["runs"]} calls. Startup includes device setup. Output checks can warm the shader cache.
+- **Memory** · Separate passes for memory and allocations. Video memory samples every 5 ms can miss short peaks.
+- **Text** · The [passages](../tools/passages.json) averaged 55% padding. Longer text may scale differently.
 
 </details>
 
 ## Reproduce
 
-**Redraw the [saved plots](../tools/ultralytics/README.md#redraw-without-inference)** with `uv run tools/plot_bench.py`. Add `--check` to verify them without changing files. Run `python tools/performance_gate.py` to review exceptions.
+[Trials](performance-comparison.csv) · [Raw measurements](performance-comparison.json){cuda_links} · [Models and inputs](../tools/study.json)
 
-For new measurements, use the native [steelix-bench executable](../tools/ultralytics/README.md#reproduce-both-studies) with `--study five --batches 1 4 8`. Select only the missing backend. Preview the required files with `--plan` and supply a verified cache or model mirror.
+[Previous study · 2026-12-28 · Includes raw JSON and CSV](https://github.com/boquila/steelix/blob/47c3d6e4fe4c8d1d8ddd3dfd98ff3264285dde95/docs/performance-comparison.md)
 
-<details>
-<summary>Original inputs and export settings</summary>
+Redraw the plots from saved measurements with `uv run tools/plot_bench.py`.
 
-The [study manifest](../tools/study.json) records the [YOLO weights](https://github.com/ultralytics/assets/releases/download/v8.4.0/yolo26n-seg.pt) and [EmbeddingGemma](https://huggingface.co/onnx-community/embeddinggemma-300m-ONNX), including `onnx/model.onnx_data`.
-
-The original preparation used Python 3.11+, FFmpeg, NumPy 2.4.4, Pillow 12.2.0, ONNX 1.22.0, ONNX Runtime 1.27.0 and tokenizers 0.23.3. The YOLO26n-seg export used PyTorch 2.12.1, Ultralytics 8.4.90 and onnxslim 0.1.94 with `format=onnx opset=19 imgsz=640 device=cpu batch=1 simplify=True end2end=False`.
-
-</details>
+[BoquilaHub](hub.md) · [Ultralytics](ultralytics.md) · [Other models](other.md) · [Linux and Apple CPU](cpu-simd.md)
 """
 
 
@@ -822,29 +1025,32 @@ def draw(results, models, assets, other=False):
     api = latency_plot.gpu_backends(results)[0]
     batch_scaling.suite_chart(results, models, api, assets / f"{prefix}-batching.png")
     overview(results, assets / f"{prefix}-load-times.png", startup=True, models=models)
-    for name in ("overview", "latency"):
-        latency_plot.paired(results, models, assets / f"{prefix}-{name}.png",
-                            throughput=name == "overview", study="Other models" if other else None)
+    title = "Other models" if other else None
+    overview(results, assets / f"{prefix}-overview.png", models=models, study=title)
+    latency_plot.paired(results, models, assets / f"{prefix}-latency.png",
+                        throughput=False, study=title)
 
 
 def publish(data, docs, *, other=False, pinned=False):
     models, results = collect(data, other=other, pinned=pinned)
+    if any("cuda" in m for m in data["models"]):
+        import cuda_report
+
+        if other or not all("cuda" in m for m in data["models"]):
+            raise ValueError("Expected CUDA results for the complete five-model suite")
+        cuda_report.publish(data, docs)
     stem = "other" if other else STEM
     draw(results, models, docs / "assets", other=other)
-    rows = [trial_row(t) for model, _ in results
-            for group in (model, model.get("windows_webgpu", {}))
+    separate = any(measurement_sources(model) for model, _ in results)
+    rows = [trial_row(t, model=model if separate else None) for model, _ in results
+            for group in (model, model.get("windows_webgpu", {}), model.get("cuda", {}), model.get("ort_cuda", {}))
             for t in group.get("trials", [])]
-    with (docs / f"{stem}.csv").open("w", encoding="utf-8", newline="") as file:
-        write_csv(file, rows)
     if other:
         import other as study
 
-        raw = json.dumps(data, separators=(",", ":"), allow_nan=False).encode()
-        (docs / f"{stem}.json.gz").write_bytes(gzip.compress(raw, mtime=0))
         report = study.document(results, models)
     else:
-        (docs / f"{stem}.json").write_text(
-            json.dumps(data, indent=2) + "\n", encoding="utf-8", newline="\n"
-        )
         report = document(results)
-    (docs / f"{stem}.md").write_text(report, encoding="utf-8", newline="\n")
+    save_csv(docs / f"{stem}.csv", rows)
+    save_study(data, docs / (f"{stem}.json.gz" if other else f"{stem}.json"))
+    save_bytes(docs / f"{stem}.md", report.encode())

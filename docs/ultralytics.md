@@ -1,44 +1,50 @@
 # Ultralytics · Switching ONNX runtimes
 
-**Steelix CUDA processed more inputs per second in 329/330 cases. Only 14 passed both [output checks](#output-checks).** Each case pairs one model and batch size. The plots include flagged timings from separate CUDA runs.
+**Steelix processed more inputs per second than ONNX Runtime in 989 of 990 comparisons** across CPU, Vulkan and CUDA. Some predictions changed. Only **14 of 330** CUDA cases passed both [output checks](#output-checks).
 
-ONNX Runtime CUDA was faster on `yolov8m-pose` batch 1. The trial ranges overlapped. Both runtimes flagged that case. ONNX Runtime CUDA used CPU operations in 54 cases. Both CUDA paths processed each batch in one call.
+ONNX Runtime CUDA was faster on `yolov8m-pose` batch 1. Trial ranges overlapped. Both outputs were flagged.
 
-**Steelix led 660/660 CPU and Vulkan throughput comparisons.** Some [predictions differed](#output-checks).
-
-Steelix WGPU vs ONNX Runtime WebGPU on Vulkan. WebGPU ran some operations on CPU.
-
-[Vulkan with an empty shader cache](#all-metrics) · Steelix loaded slower and returned the first prediction sooner. Peak RAM was usually higher.
-
-[All 110 models](assets/ultralytics-all.svg?raw=1) · [By task](#find-a-model) · [CUDA CSV](cuda-measurements.csv.gz) · [CPU and Vulkan CSV](ultralytics.csv) · [CPU and Vulkan trials](ultralytics.json.gz) · [Redraw](../tools/ultralytics/README.md#redraw-without-inference)
+[All 110 models](assets/ultralytics-all.svg?raw=1) · [By task](#find-a-model) · [All metrics](#all-metrics) · [Raw data](#raw-data)
 
 [![Inputs per second, warm latency and gain by batch](assets/ultralytics-overview.png)](assets/ultralytics-overview.png)
 
+## Test setup
+
+Both runtimes used the same 32-bit ONNX files and photos. Each case tests one model at batch 1, 4 or 8.
+
+Windows · AMD Ryzen 9 9950X3D 16-Core Processor · 8 CPU threads · NVIDIA GeForce RTX 5080 · driver 610.88 · ONNX Runtime 1.31.0.
+
+On Vulkan, Steelix used WGPU and ONNX Runtime used WebGPU. WebGPU used CPU operations in 150 cases. ONNX Runtime CUDA used CPU operations in 54 cases. Both CUDA runtimes ran whole batches. Plots include flagged timings.
+
+## Output checks
+
+Steelix CUDA flagged 112 cases against ONNX Runtime CPU 1.31.0. ONNX Runtime CUDA flagged 316 against archived CPU 1.27.0 answers. The CPU references differed beyond tolerance for RT-DETR-X at batches 4 and 8.
+
+Flags mark a value outside tolerance or a changed prediction, even one pixel. **Low scores** means all detections scoring ≥0.001 matched and a CPU control confirmed variation below that threshold.
+
+[![Outputs compared with ONNX Runtime CPU](assets/ultralytics-accuracy.png)](assets/ultralytics-accuracy.png)
+
+Steelix CPU and WGPU passed all 552 [application checks](../tools/ultralytics/compare.py) against [Ultralytics](https://github.com/ultralytics/inference/tree/8dae36952d506a974f9b4def561de247bb23df83) on 92 models. These checks excluded CUDA.
+
 ## Startup and slower calls
 
-**First** includes loading. **Warm** is the median after warm-up.
+**First** includes loading. **Warm** is the median after warm-up. Only Vulkan tested reusable (**Shared**) and fresh (**Empty**) shader caches. With an empty cache, Steelix WGPU loaded more slowly but returned its first prediction sooner. It usually used more RAM.
 
 [![Load, first and warm times in milliseconds](assets/ultralytics-load.png)](assets/ultralytics-load.png)
 
-**p95** and **p99** are calls 95 and 99 of 100, fastest first. All backends pool the 20 timed calls from each of five trials.
+**p95** and **p99** are calls 95 and 99 of 100 pooled across five trials, fastest first.
 
 [![Mean, median, p95 and p99 milliseconds per batch](assets/ultralytics-latency.png)](assets/ultralytics-latency.png)
 
 ## All metrics
 
-On Vulkan, **Shared** can reuse GPU programs from validation. **Empty** starts with a fresh NVIDIA shader cache. CUDA had no empty-cache trials.
-
 [![Wins, ties and missing results by metric](assets/ultralytics-metrics.png)](assets/ultralytics-metrics.png)
 
-## Two case studies
+[Batching gains](assets/ultralytics-batching.png) compare each runtime with its own batch 1. [Peak RAM](assets/ultralytics-memory.png) includes startup. Sampling GPU memory every 5 ms can miss brief peaks.
 
-The same models form each group on CPU, Vulkan and CUDA. In the **ORT serial** group, ONNX Runtime processed one input at a time. Steelix CUDA split some larger batches into groups of two or four. All timings cover the full request.
+[Rust and Windows heap counts](assets/ultralytics-allocations.png) overlap. For ONNX Runtime, Rust counts only the benchmark wrapper. The Windows counter can miss driver allocations.
 
-[![Throughput by batch strategy](assets/ultralytics-studies.png)](assets/ultralytics-studies.png)
-
-CPU and Vulkan revisions · Ultralytics · Steelix [`825631b`](https://github.com/boquila/steelix/commit/825631bad23047416ba9f589386c563dcd4d55d8) · [BoquilaHub batch sweep](hub.md#batching) · [Steelix `5e9a057`](https://github.com/boquila/steelix/commit/5e9a0577dff2589317635bb6ad2791bae84a106a). Same PC, ONNX Runtime and Vulkan library. Gains compare runtimes within each study.
-
-**Joint** runs one batch per call. **ORT serial** runs one input per call in some ONNX Runtime tests.
+[Compare with BoquilaHub](assets/ultralytics-studies.png) · **Joint** means one call per batch. **ORT serial** means ONNX Runtime processed one input at a time. Timings cover the whole request. The BoquilaHub CPU and Vulkan tests used [Steelix `5e9a057`](https://github.com/boquila/steelix/commit/5e9a0577dff2589317635bb6ad2791bae84a106a).
 
 ## Find a model
 
@@ -55,52 +61,18 @@ CPU and Vulkan revisions · Ultralytics · Steelix [`825631b`](https://github.co
 | Read text | [Rate](assets/ultralytics-recognition.png) | [Latency](assets/ultralytics-recognition-tails.png) |
 | Text orientation | [Rate](assets/ultralytics-orientation.png) | [Latency](assets/ultralytics-orientation-tails.png) |
 
-## Batching and memory
+## Raw data
 
-Scaling compares each runtime with its own batch 1.
-
-[![Throughput gains at batches 4 and 8](assets/ultralytics-batching.png)](assets/ultralytics-batching.png)
-
-[![Peak RAM and sampled VRAM in MiB](assets/ultralytics-memory.png)](assets/ultralytics-memory.png)
-
-[![Rust and Windows heap requests and bytes per call](assets/ultralytics-allocations.png)](assets/ultralytics-allocations.png)
-
-Rust and Windows AddressSanitizer heap counts overlap. Drivers may bypass the heap counter. For ONNX Runtime, Rust counts cover only the benchmark wrapper. The CSV files list ONNX Runtime memory pool activity separately.
-
-## Output checks
-
-[![Raw outputs vs ONNX Runtime CPU](assets/ultralytics-accuracy.png)](assets/ultralytics-accuracy.png)
-
-**CUDA output flags** · Steelix CUDA flagged 112 cases and ONNX Runtime CUDA flagged 316. A flag (DIFF) means a value exceeded tolerance or a checked decision changed. Steelix used ONNX Runtime CPU 1.31.0 for reference answers. ONNX Runtime CUDA used the archived 1.27.0 CPU answers. The references themselves differed beyond tolerance for RT-DETR-X at batches 4 and 8.
-
-**Application checks** · Steelix CPU and Steelix WGPU (Vulkan) passed all 552 untimed [prediction checks](../tools/ultralytics/compare.py). The [adapter](../tools/ultralytics/steelix.patch) and the [original app](https://github.com/ultralytics/inference/tree/8dae36952d506a974f9b4def561de247bb23df83) used the same photos across 92 models.
+- [CPU and Vulkan CSV](ultralytics.csv) · [Trials](ultralytics.json.gz) · [Steelix `825631b`](https://github.com/boquila/steelix/commit/825631bad23047416ba9f589386c563dcd4d55d8).
+- [CUDA CSV](cuda-measurements.csv.gz) · Filter to `ultralytics`. [ONNX Runtime CUDA](ort-cuda.json.gz) ran on 30 December 2026 with defaults allowing lower-precision TF32. [Steelix CUDA](steelix-cuda.json.gz) ran separately on 1 January 2027 with [build `ee897c7`](https://github.com/boquila/steelix/commit/ee897c788b2cfdf5288893dfaeffb8667cc93d6d).
 
 <details>
-<summary>Raw differences</summary>
+<summary>Timing and averages</summary>
 
-| Label | Meaning |
-| --- | --- |
-| Within tolerance | Decisions match. Absolute and relative tolerances are 0.0001. |
-| Low scores | Detections scoring ≥0.001 match. Disabling CPU optimizations also changed lower scores. |
-| Reordered | Same detections, different order. |
-| Raw difference | Values outside tolerance, possibly reordered. |
-| Prediction Δ | Changed decision, even one pixel, or mismatched detection field at ≥0.001. |
+Each trial used a fresh process, three warm-ups and 20 timed calls. Paired trials alternated order. Throughput includes output transfers and excludes loading and photo preparation. Memory, Rust and Windows AddressSanitizer heap counts used separate ten-call passes.
+
+Timings use trial medians except for pooled p95 and p99. Task averages use geometric means for speed and time, arithmetic means for memory and allocations.
 
 </details>
 
-<details>
-<summary>Method</summary>
-
-**Separate CUDA runs** · [ONNX Runtime CUDA](ort-cuda.json.gz) 1.31.0 ran on 30 December 2026 with defaults that allow lower-precision TF32 arithmetic. [Steelix CUDA](steelix-cuda.json.gz) ran on 1 January 2027 using the standalone benchmark’s CUDA feature build [`ee897c7`](https://github.com/boquila/steelix/commit/ee897c788b2cfdf5288893dfaeffb8667cc93d6d). Both used the same model files, inputs, RTX 5080 and driver 610.88.
-
-- CPU and Vulkan runs · Windows · AMD Ryzen 9 9950X3D 16-Core Processor · NVIDIA GeForce RTX 5080 (Vulkan HAL) · 8 CPU threads · ONNX Runtime `rel-1.31.0`
-- Identical FP32 graphs and inputs. Timing includes transfers to host memory. Loading, preprocessing, drawing and profiling excluded.
-- CPU and Vulkan · Five alternating trials in fresh processes. Each CUDA runtime also used five fresh processes. Each Ultralytics trial uses 3 warm-ups and 20 [photo batches](../tools/ultralytics/cases.py). The BoquilaHub sweep uses 2 warm-ups and 5 [seeded batches](../tools/benchmark_models.py), with separate detector photos.
-- Median across trials except pooled p95 and p99. Task means are geometric for rates and times, arithmetic for memory and allocations. Averages require complete groups.
-- Vulkan ran Shared first. Empty used three launches for median startup and a fourth for memory. Windows may cache model files throughout.
-- Separate 10-call memory, Rust and heap passes. Peak RAM includes startup. DXGI samples process VRAM every ~5 ms and at exit. Brief peaks can be missed.
-- Count CPU and Vulkan outcomes on one runtime’s CSV rows. Filter the CUDA CSV to the Ultralytics study for this report.
-
-Redraw the saved plots with `uv run tools/plot_bench.py`. For new measurements, use [steelix-bench](../tools/ultralytics/README.md#reproduce-both-studies) with `--study ultralytics`.
-
-</details>
+Redraw from saved measurements with `uv run tools/plot_bench.py`.

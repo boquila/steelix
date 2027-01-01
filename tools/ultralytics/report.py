@@ -1,6 +1,7 @@
 """Report Ultralytics CPU, Vulkan and separately measured CUDA results."""
 
 import argparse
+from collections import Counter
 import gzip
 import json
 from pathlib import Path
@@ -57,139 +58,126 @@ def plot(name, label):
 
 
 def cuda_text(results):
-    if not cuda_plots.published(results, "ultralytics"):
-        return "", "", ""
     pairs = [(info["model"], b, pair["cuda"], pair["ort_cuda"])
-             for info, _ in results for b in records.BATCHES
-             if (pair := cuda_plots.get("ultralytics", info["model"], b))]
+             for info, groups in results for _, b, pair in groups if "cuda" in pair]
     if not pairs:
-        return "", "", ""
-    wins = sum(s["samples_per_second"] > o["samples_per_second"] for _, _, s, o in pairs)
+        return "", "", "", ""
     passed = sum(s["outputs_valid"] and o["outputs_valid"] for _, _, s, o in pairs)
-    mixed = sum(bool(o["cpu_nodes"]) for _, _, _, o in pairs)
-    split = sum(s["execution_batch"] != b or o["execution_batch"] != b for _, b, s, o in pairs)
+    caution = f" Only **{passed} of {len(pairs)}** CUDA cases passed both [output checks](#output-checks)."
     exceptions = [(name, b, s, o) for name, b, s, o in pairs
                   if o["samples_per_second"] > s["samples_per_second"]]
-    intro = (f"**Steelix CUDA processed more inputs per second in {wins}/{len(pairs)} cases. "
-             f"Only {passed} passed both [output checks](#output-checks).** "
-             "Each case pairs one model and batch size. The plots include flagged timings from separate CUDA runs.\n\n")
     if exceptions:
         names = ", ".join(f"`{name}` batch {b}" for name, b, _, _ in exceptions)
-        intro += f"ONNX Runtime CUDA was faster on {names}. "
+        caution += f"\n\nONNX Runtime CUDA was faster on {names}."
         if len(exceptions) == 1:
             _, _, s, o = exceptions[0]
-            if s.get("range") and o.get("range") and max(s["range"]) >= min(o["range"]):
-                intro += "The trial ranges overlapped. "
+            if max(s["range"]) >= min(o["range"]) and max(o["range"]) >= min(s["range"]):
+                caution += " Trial ranges overlapped."
             if not s["outputs_valid"] and not o["outputs_valid"]:
-                intro += "Both runtimes flagged that case. "
-    intro += f"ONNX Runtime CUDA used CPU operations in {mixed} cases."
-    if split:
-        intro += f" At least one runtime split the batch in {split} cases."
-    else:
-        intro += " Both CUDA paths processed each batch in one call."
+                caution += " Both outputs were flagged."
+
+    mixed = sum(bool(o["cpu_nodes"]) for _, _, _, o in pairs)
+    setup = f" ONNX Runtime CUDA used CPU operations in {mixed} cases."
+    if all(s["execution_batch"] == o["execution_batch"] == b for _, b, s, o in pairs):
+        setup += " Both CUDA runtimes ran whole batches."
     steelix_diff = sum(not s["outputs_valid"] for _, _, s, _ in pairs)
     ort_diff = sum(not o["outputs_valid"] for _, _, _, o in pairs)
-    checks = (f"**CUDA output flags** · Steelix CUDA flagged {steelix_diff} cases and ONNX Runtime CUDA flagged "
-              f"{ort_diff}. A flag (DIFF) means a value exceeded tolerance or a checked decision changed. "
-              "Steelix used ONNX Runtime CPU 1.31.0 for reference answers. ONNX Runtime CUDA used the archived "
-              "1.27.0 CPU answers. The references themselves differed beyond tolerance for RT-DETR-X at batches 4 and 8.\n\n")
-    sources = ("**Separate CUDA runs** · [ONNX Runtime CUDA](ort-cuda.json.gz) 1.31.0 ran on 30 December 2026 "
-               "with defaults that allow lower-precision TF32 arithmetic. [Steelix CUDA](steelix-cuda.json.gz) "
-               "ran on 1 January 2027 using the standalone benchmark’s CUDA feature build "
-               "[`ee897c7`](https://github.com/boquila/steelix/commit/ee897c788b2cfdf5288893dfaeffb8667cc93d6d). "
-               "Both used the same model files, inputs, RTX 5080 and driver 610.88.\n\n")
-    return intro + "\n\n", checks, sources
+    checks = (f"Steelix CUDA flagged {steelix_diff} cases against ONNX Runtime CPU 1.31.0. "
+              f"ONNX Runtime CUDA flagged {ort_diff} against archived CPU 1.27.0 answers. "
+              "The CPU references differed beyond tolerance for RT-DETR-X at batches 4 and 8.\n\n")
+    sources = ("- [CUDA CSV](cuda-measurements.csv.gz) · Filter to `ultralytics`. "
+               "[ONNX Runtime CUDA](ort-cuda.json.gz) ran on 30 December 2026 with defaults allowing lower-precision TF32. "
+               "[Steelix CUDA](steelix-cuda.json.gz) ran separately on 1 January 2027 with "
+               "[build `ee897c7`](https://github.com/boquila/steelix/commit/ee897c788b2cfdf5288893dfaeffb8667cc93d6d).\n")
+    return caution, setup, checks, sources
 
 
 def document(results, cases, hub):
-    failures = list(hub_failures(hub))
-    revision = results[0][0].get("revision")
-    steelix = (f"Steelix [`{revision[:7]}`](https://github.com/boquila/steelix/commit/{revision})"
-               if revision else "Steelix (source hash in the archive)")
-    provenance = f"Both studies used {steelix} on the same PC with identical executables and Vulkan library."
-    if snapshot := results[0][0].get("hub_snapshot"):
-        rev = snapshot["revision"]
-        provenance = (f"Ultralytics · {steelix} · [BoquilaHub batch sweep](hub.md#batching) · "
-                      f"[Steelix `{rev[:7]}`](https://github.com/boquila/steelix/commit/{rev}). "
-                      "Same PC, ONNX Runtime and Vulkan library.")
-    version = next(iter(hub.values()))["ort_build"].partition("git-branch=")[2].partition(",")[0]
-    warning = ("**Failed BoquilaHub output checks** · " + ", ".join(failures) +
-               ". These timings remain in the plot.\n\n") if failures else ""
+    model = results[0][0]
+    host = model["host"]
+    version = next(iter(hub.values()))["ort_build"].partition("git-branch=")[2].partition(",")[0].removeprefix("rel-")
+    results = cuda_plots.augment(results, "ultralytics")
     totals = summary.score_counts(results)
+    rates = sum((counts["samples_per_second"] for counts in totals.values()), start=Counter())
+    missing = rates.pop("missing", 0)
+    gaps = f" {missing} comparisons were unavailable." if missing else ""
+    caution, setup, checks, sources = cuda_text(results)
+    platforms = "CPU, Vulkan and CUDA" if sources else "CPU and Vulkan"
+    webgpu = sum(bool(group["verify", 1].get("cpu_ops")) for (_, _, side), group in cases.items()
+                 if side == "ort-vulkan")
+    if any(records.quality(g) == "decision change" for g in cases.values()):
+        caution = " Some predictions changed." + caution
 
-    def measured(metric):
-        counts = totals["CPU"][metric] + totals["GPU"][metric]
-        counts.pop("missing", None)
-        return counts
+    gpu = totals["GPU"]
+    startup = ""
+    if set(gpu["cold_load_ms"]) == {"ort"} and set(gpu["cold_first_ms"]) == {"steelix"}:
+        startup = " With an empty cache, Steelix WGPU loaded more slowly but returned its first prediction sooner."
+        if gpu["cold_ram_mib"]["ort"] > gpu["cold_ram_mib"].total() / 2:
+            startup += " It usually used more RAM."
 
-    rates = measured("samples_per_second")
-    cuda_intro, cuda_checks, cuda_sources = cuda_text(results)
-    study_note = "The batch comparison groups models by how ONNX Runtime processed each batch on CPU and Vulkan."
+    def build(revision):
+        return f"[Steelix `{revision[:7]}`](https://github.com/boquila/steelix/commit/{revision})"
+
+    provenance = build(model["revision"]) if model.get("revision") else "Steelix build in the archive"
+    dates = sorted({date for info, _ in results for date in info.get("control_dates", [])})
+    if dates:
+        provenance += f" with separate WebGPU controls from {', '.join(dates)}"
+    comparison = ""
+    if snapshot := model.get("hub_snapshot"):
+        comparison = f" The BoquilaHub CPU and Vulkan tests used {build(snapshot['revision'])}."
     if summary.published_studies(results, hub):
-        study_note = ("The same models form each group on CPU, Vulkan and CUDA. In the **ORT serial** group, "
-                      "ONNX Runtime processed one input at a time. Steelix CUDA split some larger batches into "
-                      "groups of two or four. All timings cover the full request.")
-        provenance = "CPU and Vulkan revisions · " + provenance
-    headline = f"Steelix led {rates['steelix']}/{rates.total()} CPU and Vulkan throughput comparisons."
-    startup = "Steelix compiles GPU programs while loading. This can increase load time and peak RAM."
-    if set(measured("cold_load_ms")) == {"ort"} and set(measured("cold_first_ms")) == {"steelix"}:
-        startup = "Steelix loaded slower and returned the first prediction sooner."
-        ram = measured("cold_ram_mib")
-        if ram["ort"] > ram.total() / 2:
-            startup += " Peak RAM was usually higher."
-    checks = {records.quality(g) for g in cases.values()}
-    missing = totals["GPU"]["samples_per_second"]["missing"]
-    gaps = f" {missing} GPU-only comparisons unavailable." if missing else ""
-    if any(group["verify", 1].get("cpu_ops") for group in cases.values()):
-        gaps += " WebGPU ran some operations on CPU."
-    if "decision change" in checks:
-        quality = "Some [predictions differed](#output-checks)."
-    elif checks - {"within tolerance", "control confirms low scores", "missing"}:
-        quality = "Some [raw outputs differ](#output-checks)."
-    else:
-        quality = "The [output checks](#output-checks) passed."
+        comparison += " Steelix CUDA split some BoquilaHub batches into groups of two or four."
+    if failures := list(hub_failures(hub)):
+        comparison += " **Failed BoquilaHub checks** · " + ", ".join(failures) + "."
+
     n_app = len(IMAGES) * len(records.BATCHES) * 2
     tasks = "\n".join(f"| {name} | [Rate](assets/ultralytics-{key}.png) | "
                       f"[Latency](assets/ultralytics-{key}-tails.png) |"
                       for key, name in summary.TASKS.items())
-    host = results[0][0]["host"]
+    adapter = host["steelix_gpu"].partition(" (")[0]
     return f"""# Ultralytics · Switching ONNX runtimes
 
-{cuda_intro}**{headline}** {quality}
+**Steelix processed more inputs per second than ONNX Runtime in {rates['steelix']} of {rates.total()} comparisons** across {platforms}.{gaps}{caution}
 
-Steelix WGPU vs ONNX Runtime WebGPU on Vulkan.{gaps}
-
-[Vulkan with an empty shader cache](#all-metrics) · {startup}
-
-[All {len(results)} models](assets/ultralytics-all.svg?raw=1) · [By task](#find-a-model) · [CUDA CSV](cuda-measurements.csv.gz) · [CPU and Vulkan CSV](ultralytics.csv) · [CPU and Vulkan trials](ultralytics.json.gz) · [Redraw](../tools/ultralytics/README.md#redraw-without-inference)
+[All {len(results)} models](assets/ultralytics-all.svg?raw=1) · [By task](#find-a-model) · [All metrics](#all-metrics) · [Raw data](#raw-data)
 
 {plot("overview", "Inputs per second, warm latency and gain by batch")}
 
+## Test setup
+
+Both runtimes used the same 32-bit ONNX files and photos. Each case tests one model at batch 1, 4 or 8.
+
+Windows · {host['cpu']} · 8 CPU threads · {adapter} · driver 610.88 · ONNX Runtime {version}.
+
+On Vulkan, Steelix used WGPU and ONNX Runtime used WebGPU. WebGPU used CPU operations in {webgpu} cases.{setup} Plots include flagged timings.
+
+## Output checks
+
+{checks}Flags mark a value outside tolerance or a changed prediction, even one pixel. **Low scores** means all detections scoring ≥0.001 matched and a CPU control confirmed variation below that threshold.
+
+{plot("accuracy", "Outputs compared with ONNX Runtime CPU")}
+
+Steelix CPU and WGPU passed all {n_app} [application checks](../tools/ultralytics/compare.py) against [Ultralytics](https://github.com/ultralytics/inference/tree/{REVISION}) on {len(IMAGES)} models. These checks excluded CUDA.
+
 ## Startup and slower calls
 
-**First** includes loading. **Warm** is the median after warm-up.
+**First** includes loading. **Warm** is the median after warm-up. Only Vulkan tested reusable (**Shared**) and fresh (**Empty**) shader caches.{startup}
 
 {plot("load", "Load, first and warm times in milliseconds")}
 
-**p95** and **p99** are calls 95 and 99 of 100, fastest first. All backends pool the 20 timed calls from each of five trials.
+**p95** and **p99** are calls 95 and 99 of 100 pooled across five trials, fastest first.
 
 {plot("latency", "Mean, median, p95 and p99 milliseconds per batch")}
 
 ## All metrics
 
-On Vulkan, **Shared** can reuse GPU programs from validation. **Empty** starts with a fresh NVIDIA shader cache. CUDA had no empty-cache trials.
-
 {plot("metrics", "Wins, ties and missing results by metric")}
 
-## Two case studies
+[Batching gains](assets/ultralytics-batching.png) compare each runtime with its own batch 1. [Peak RAM](assets/ultralytics-memory.png) includes startup. Sampling GPU memory every 5 ms can miss brief peaks.
 
-{study_note}
+[Rust and Windows heap counts](assets/ultralytics-allocations.png) overlap. For ONNX Runtime, Rust counts only the benchmark wrapper. The Windows counter can miss driver allocations.
 
-{warning}{plot("studies", "Throughput by batch strategy")}
-
-{provenance} Gains compare runtimes within each study.
-
-**Joint** runs one batch per call. **ORT serial** runs one input per call in some ONNX Runtime tests.
+[Compare with BoquilaHub](assets/ultralytics-studies.png) · **Joint** means one call per batch. **ORT serial** means ONNX Runtime processed one input at a time. Timings cover the whole request.{comparison}
 
 ## Find a model
 
@@ -197,51 +185,20 @@ On Vulkan, **Shared** can reuse GPU programs from validation. **Empty** starts w
 | --- | --- | --- |
 {tasks}
 
-## Batching and memory
+## Raw data
 
-Scaling compares each runtime with its own batch 1.
-
-{plot("batching", "Throughput gains at batches 4 and 8")}
-
-{plot("memory", "Peak RAM and sampled VRAM in MiB")}
-
-{plot("allocations", "Rust and Windows heap requests and bytes per call")}
-
-Rust and Windows AddressSanitizer heap counts overlap. Drivers may bypass the heap counter. For ONNX Runtime, Rust counts cover only the benchmark wrapper. The CSV files list ONNX Runtime memory pool activity separately.
-
-## Output checks
-
-{plot("accuracy", "Raw outputs vs ONNX Runtime CPU")}
-
-{cuda_checks}**Application checks** · Steelix CPU and Steelix WGPU (Vulkan) passed all {n_app} untimed [prediction checks](../tools/ultralytics/compare.py). The [adapter](../tools/ultralytics/steelix.patch) and the [original app](https://github.com/ultralytics/inference/tree/{REVISION}) used the same photos across {len(IMAGES)} models.
-
+- [CPU and Vulkan CSV](ultralytics.csv) · [Trials](ultralytics.json.gz) · {provenance}.
+{sources}
 <details>
-<summary>Raw differences</summary>
+<summary>Timing and averages</summary>
 
-| Label | Meaning |
-| --- | --- |
-| Within tolerance | Decisions match. Absolute and relative tolerances are 0.0001. |
-| Low scores | Detections scoring ≥0.001 match. Disabling CPU optimizations also changed lower scores. |
-| Reordered | Same detections, different order. |
-| Raw difference | Values outside tolerance, possibly reordered. |
-| Prediction Δ | Changed decision, even one pixel, or mismatched detection field at ≥0.001. |
+Each trial used a fresh process, three warm-ups and 20 timed calls. Paired trials alternated order. Throughput includes output transfers and excludes loading and photo preparation. Memory, Rust and Windows AddressSanitizer heap counts used separate ten-call passes.
+
+Timings use trial medians except for pooled p95 and p99. Task averages use geometric means for speed and time, arithmetic means for memory and allocations.
 
 </details>
 
-<details>
-<summary>Method</summary>
-
-{cuda_sources}- CPU and Vulkan runs · Windows · {host["cpu"]} · {host["steelix_gpu"]} · 8 CPU threads · ONNX Runtime `{version}`
-- Identical FP32 graphs and inputs. Timing includes transfers to host memory. Loading, preprocessing, drawing and profiling excluded.
-- CPU and Vulkan · Five alternating trials in fresh processes. Each CUDA runtime also used five fresh processes. Each Ultralytics trial uses 3 warm-ups and 20 [photo batches](../tools/ultralytics/cases.py). The BoquilaHub sweep uses 2 warm-ups and 5 [seeded batches](../tools/benchmark_models.py), with separate detector photos.
-- Median across trials except pooled p95 and p99. Task means are geometric for rates and times, arithmetic for memory and allocations. Averages require complete groups.
-- Vulkan ran Shared first. Empty used three launches for median startup and a fourth for memory. Windows may cache model files throughout.
-- Separate 10-call memory, Rust and heap passes. Peak RAM includes startup. DXGI samples process VRAM every ~5 ms and at exit. Brief peaks can be missed.
-- Count CPU and Vulkan outcomes on one runtime’s CSV rows. Filter the CUDA CSV to the Ultralytics study for this report.
-
-Redraw the saved plots with `uv run tools/plot_bench.py`. For new measurements, use [steelix-bench](../tools/ultralytics/README.md#reproduce-both-studies) with `--study ultralytics`.
-
-</details>
+Redraw from saved measurements with `uv run tools/plot_bench.py`.
 """
 
 

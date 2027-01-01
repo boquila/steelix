@@ -5,13 +5,13 @@ import hashlib
 import json
 import os
 import re
-import shutil
 import subprocess
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import numpy as np
 import webgpu_trace
-from benchmark_io import checked_outputs, runner_env, valid_timing
+from benchmark_io import checked_outputs, runner_env, save_study, valid_timing
 from study import (
     BACKENDS,
     BATCHES,
@@ -25,6 +25,7 @@ from study import (
     REPEATS,
     RUNTIMES,
     THREADS,
+    WEBGPU_BUILD_CACHE,
     digest,
     host_identity,
     ort_build,
@@ -33,15 +34,22 @@ from study import (
 )
 
 ROOT = Path(__file__).resolve().parents[1]
-BIN = ROOT / "target/benchmark/release"
+BIN = WEBGPU_BUILD_CACHE / "release"
+PUBLISHED = ROOT / "docs/hub-results.json"
+
+
+def runner_paths(runtimes):
+    suffix = ".exe" if os.name == "nt" else ""
+    return {r: BIN / (r + "-bench" + suffix) for r in runtimes}
 
 
 def prepare(path, batch, work, photos=None):
     import onnx
+    from benchmark_performance import link_or_copy
 
     # Both processes open the same standalone graph with identical load boundaries.
     graph_file = work / "model.onnx"
-    shutil.copyfile(path, graph_file)
+    link_or_copy(path, graph_file)
     signature = digest(graph_file)
     spec = (
         MODELS.get(path.stem, {})
@@ -109,6 +117,34 @@ def detection_errors(actual, expected):
         "rows_above_0.001": int(high.sum()),
         "threshold_crossings": int(crossed.sum()),
         "rows_outside_above_0.001": int((different & high).sum()),
+    }
+
+
+def dense_errors(task, actual, expected, outside):
+    """Check all aligned anchors before filtering, including changes below FP32 tolerance."""
+    # The pinned dense heads have four coordinates, class scores, then
+    # either 17 xyz joints, 32 mask coefficients or one rotation angle.
+    extras = {"detect": 0, "pose": 51, "segment": 32, "obb": 1}[task]
+    end = expected.shape[1] - extras
+    if end <= 4 or expected.shape[1] >= expected.shape[2]:
+        raise ValueError(f"Unknown dense {task} layout {expected.shape}")
+    a, b = actual[:, 4:end], expected[:, 4:end]
+    scores, reference = a.max(axis=1), b.max(axis=1)
+    high = np.maximum(scores, reference) >= .001
+    crossed = (scores >= .001) != (reference >= .001)
+    # The detector retains the first winning class in a tie.
+    changed = (a.argmax(axis=1) != b.argmax(axis=1)) & high
+    different = outside.any(axis=1)
+    wrong = (different & high) | changed | crossed
+    return {
+        "max_score_error": float(np.abs(scores - reference).max()),
+        "outside_rows": int(different.sum()),
+        "highest_affected_score": float(np.maximum(scores, reference)[different].max(initial=0)),
+        "rows_above_0.001": int(high.sum()),
+        "threshold_crossings": int(crossed.sum()),
+        "changed_decisions": int(changed.sum()),
+        "rows_outside_above_0.001": int((different & high).sum()),
+        "unmatched_anchors": int(wrong.sum()),
     }
 
 
@@ -183,6 +219,89 @@ def failed(row):
 
 def reusable(cached, current):
     return all(cached.get(k) == v for k, v in current.items())
+
+
+def published_control(item, model, batch, photos):
+    """Unpack the original ORT case. Published photo checks contain no timings."""
+    row = item[f"ort-wgpu-{batch}"]
+    result = {k: item[k] for k in ("sha256", "ops", "native", "protocol", "host")}
+    result.update(model=model, runtime="ort", backend="wgpu",
+                  shape=[batch, *item["shape"][1:]], binary_sha256=item["binaries"]["ort"])
+    if photos:
+        result.update(item["photo_checks"]["ort"]["wgpu"], warmup=1, runs=1, repeats=1)
+        if "error" not in result:
+            result["device"] = row["device"]
+    else:
+        result.update(row, input_sha256=item["input_sha256"][str(batch)], runs=5, repeats=REPEATS)
+    if "error" not in result:
+        result["ort_build"] = item["ort_build"]
+    return result
+
+
+def restore_control(path, current, published, photos):
+    """Protect an existing Vulkan control independently of the Steelix executable."""
+    model, batch = current["model"], current["shape"][0]
+    try:
+        present = path.exists()
+        if not published and not present and model in MODELS:
+            raise FileNotFoundError(f"Restore {PUBLISHED} before scheduling WebGPU controls for {model}")
+        local = json.loads(path.read_bytes()) if present else None
+        item = published.get(model)
+        if (present and not isinstance(local, dict)) or (model in published and not isinstance(item, dict)):
+            raise ValueError("invalid saved record")
+        if not any(row and row["host"].get("ort_webgpu") == "Vulkan"
+                   for row in (item, local, current)):
+            return None
+        if item is None and local is None:
+            return None
+        from study_report import _valid_execution
+
+        saved = published_control(item, model, batch, photos) if item is not None else local
+        if local is not None and (local.get("error") != saved.get("error")
+                                  or not reusable({"cpu_fallback_allowed": False, **local}, saved)):
+            raise ValueError("local and published results conflict")
+        if not reusable(saved, current):
+            raise ValueError("input, workload, host or ONNX Runtime binary changed")
+        if "error" in saved:
+            if saved["error"] != webgpu_trace.UNSUPPORTED or saved.get("trials") or saved.get("outputs"):
+                raise ValueError("unrecognized failure")
+        else:
+            trials = saved.get("trials", [])
+            adapters = [name for name, _ in saved["host"].get("display_drivers", [])]
+            if (not saved.get("device") or (adapters and saved["device"] not in adapters)
+                    or not saved["ort_build"].startswith("ORT Build Info: ")
+                    or not _valid_execution(saved, "ort", "wgpu", batch, saved["native"])
+                    or not saved.get("outputs")
+                    or any(o["shape"][0] != batch or not np.isfinite(o["max_abs"]) or o["outside"] < 0
+                           for o in saved["outputs"])
+                    or (not photos and len(trials) != REPEATS)
+                    or not all(valid_timing(t, current["runs"]) for t in trials)):
+                raise ValueError("incomplete measurements or output checks")
+    except (AttributeError, IndexError, KeyError, TypeError, ValueError) as error:
+        raise ValueError(f"{model} batch {batch} cannot reuse ONNX Runtime WebGPU Vulkan: {error}") from error
+    if local is None:
+        with path.open("x") as output:
+            json.dump(saved, output)
+    return saved
+
+
+def resume_control(path, current):
+    """Keep accepted trials outside the report until the last trial verifies outputs."""
+    from iteration_cache import read
+
+    previous = read(path)
+    if previous is None:
+        return current
+    from study_report import _valid_execution
+
+    trials = previous.get("trials", [])
+    if (not reusable(previous, current) or "error" in previous or "outputs" in previous
+            or not previous.get("device") or not previous.get("ort_build", "").startswith("ORT Build Info: ")
+            or not _valid_execution(previous, "ort", "wgpu", current["shape"][0], current["native"])
+            or not 0 < len(trials) < current["repeats"]
+            or not all(valid_timing(row, current["runs"]) for row in trials)):
+        raise ValueError(f"{path} contains incompatible ONNX Runtime Vulkan trials")
+    return previous
 
 
 def measure(info, exe, work, env, save):
@@ -271,31 +390,33 @@ def run(args, backend, batch, runtimes, photos=None):
     pinned_photos = photos and photos.resolve() == DIRECTORY / "assets"
     if pinned_photos:
         verify_assets(photos, PHOTOS)
-    directory = (
-        CACHE
-        if args.models.resolve() == DIRECTORY / "models"
-        and len(runtimes) > 1
-        and (not photos or pinned_photos)
-        else DIRECTORY / "custom"
-    )
-    # Four-photo controls and synthetic batch 4 must never share output files.
+    pinned = args.models.resolve() == DIRECTORY / "models" and (not photos or pinned_photos)
+    paired = len(runtimes) > 1
+    hub_gpu = (pinned and backend == "wgpu" and "ort" in runtimes
+               and (paired or bool(getattr(args, "dawn_vulkan", None))))
+    directory = CACHE if pinned and (paired or hub_gpu) else DIRECTORY / "custom"
+    # Only checkpoints and the shader cache need to survive this run.
+    directory.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=directory, prefix="work-") as tmp:
+        return _run(args, backend, batch, runtimes, photos, hub_gpu, Path(tmp))
+
+
+def _run(args, backend, batch, runtimes, photos, hub_gpu, work):
+    directory = work.parent
     case_id = f"{backend}-{batch}" + ("-photos" if photos else "")
-    work = directory / f"work-{case_id}"
-    work.mkdir(parents=True, exist_ok=True)
-    suffix = ".exe" if os.name == "nt" else ""
-    bins = {r: BIN / (r + "-bench" + suffix) for r in runtimes}
+    bins = runner_paths(runtimes)
     builds = {r: digest(exe) for r, exe in bins.items()}
     host = host_identity(BIN)
-    paired = len(runtimes) > 1
-    repeats = REPEATS if paired and not photos else 1
+    repeats = REPEATS if (len(runtimes) > 1 or hub_gpu) and not photos else 1
     env = runner_env()
     env["BENCH_WARMUP"] = str(1 if photos else args.warmup)
-    shader_cache = BIN.parent / "shader-cache"
+    shader_cache = directory / "shader-cache"
     shader_cache.mkdir(exist_ok=True, parents=True)
     env["__GL_SHADER_DISK_CACHE_PATH"] = str(shader_cache)
     if getattr(args, "dawn_vulkan", None):
         env["ORT_WEBGPU_API"] = "vulkan"
         host["ort_webgpu"] = "Vulkan"
+    published = json.loads(PUBLISHED.read_bytes()) if hub_gpu and PUBLISHED.exists() else {}
     failures = []
     matched = set()
     only = args.only
@@ -325,18 +446,31 @@ def run(args, backend, batch, runtimes, photos=None):
                 protocol=PROTOCOL,
                 host=host,
             )
-        if args.resume and all(p.exists() for p in dest.values()):
-            cached = {rt: json.loads(p.read_bytes()) for rt, p in dest.items()}
+        control = restore_control(dest["ort"], runs["ort"], published, photos) if hub_gpu else None
+        pending = None
+        if control is not None:
+            del runs["ort"]
+            if not runs:
+                print(path.stem, batch, "reusing ONNX Runtime WebGPU (Vulkan) control", flush=True)
+        elif hub_gpu:
+            checkpoint = dest["ort"].with_suffix(".pending.json.gz")
+            if checkpoint.exists() or host.get("ort_webgpu") == "Vulkan":
+                from iteration_cache import write
+
+                pending = checkpoint
+                runs["ort"] = resume_control(pending, runs["ort"])
+        if args.resume and all(dest[rt].exists() for rt in runs):
+            cached = {rt: json.loads(dest[rt].read_bytes()) for rt in runs}
             if all(
                 reusable(cached[r], runs[r]) and "error" not in cached[r] for r in runs
             ):
-                if any(failed(c) for c in cached.values()):
+                if (control and failed(control)) or any(failed(c) for c in cached.values()):
                     failures.append(path.stem)
                 continue
         for i in range(repeats):
-            for rt in runtimes if i % 2 == 0 else reversed(runtimes):
+            for rt in runs if i % 2 == 0 else reversed(runs):
                 case = runs[rt]
-                if "error" in case:
+                if "error" in case or i < len(case.get("trials", [])):
                     continue
                 try:
                     measure(case, bins[rt], work, env, i == repeats - 1)
@@ -347,6 +481,8 @@ def run(args, backend, batch, runtimes, photos=None):
                     subprocess.SubprocessError,
                 ) as exc:
                     case["error"] = str(exc)
+                if pending and rt == "ort" and "error" not in case and i < repeats - 1:
+                    write(pending, case)
         expected = None
         for rt, case in runs.items():
             if "error" not in case:
@@ -360,7 +496,12 @@ def run(args, backend, batch, runtimes, photos=None):
                     case["outputs"] = compare(work / rt, expected)
                 except (RuntimeError, ValueError, OSError) as exc:
                     case["error"] = str(exc)
-            dest[rt].write_text(json.dumps(case))
+            if pending and rt == "ort":
+                if "error" not in case or case["error"] == webgpu_trace.UNSUPPORTED:
+                    save_study(case, dest[rt])
+                    pending.unlink(missing_ok=True)
+            else:
+                dest[rt].write_text(json.dumps(case))
             if "error" in case:
                 print(
                     path.stem,
@@ -383,7 +524,7 @@ def run(args, backend, batch, runtimes, photos=None):
                     flush=True,
                 )
         del expected
-        if any(failed(case) for case in runs.values()):
+        if (control and failed(control)) or any(failed(case) for case in runs.values()):
             failures.append(path.stem)
     if not matched:
         raise SystemExit(
@@ -410,9 +551,10 @@ if __name__ == "__main__":
         help="Directory of four RGB test images for detector checks",
     )
     args = parser.parse_args()
+    runtimes = RUNTIMES if args.runtime in ("pair", "study") else (args.runtime,)
     if args.dawn_vulkan:
         os.environ["WGPU_BACKEND"] = "vulkan"
-        BIN = vulkan_runners(BIN, args.dawn_vulkan)
+        BIN = vulkan_runners(BIN, args.dawn_vulkan, runner_paths(runtimes).values())
     if min(args.runs, args.warmup, args.batch) < 1:
         parser.error("Expected positive runs, warm-up and batch")
     failures = []
@@ -436,7 +578,6 @@ if __name__ == "__main__":
     else:
         if not args.backend:
             parser.error("Select cpu or wgpu")
-        runtimes = RUNTIMES if args.runtime == "pair" else (args.runtime,)
         failures = run(
             args, args.backend, 4 if args.photos else args.batch, runtimes, args.photos
         )

@@ -812,6 +812,8 @@ impl Replay {
                 );
                 offset += n as u64;
             }
+            #[cfg(test)]
+            assert_eq!(offset, self.readback.0.len as u64);
             self.barrier(
                 Stage::TRANSFER,
                 Stage::HOST,
@@ -1429,6 +1431,103 @@ fn multipart_and_aliased_results_survive_reuse_on_wgpu() -> Result<()> {
     )?
     .unwrap();
     check(exec, &mut buffers)
+}
+
+#[test]
+#[ignore = "requires a WGPU adapter"]
+fn computed_gathers_only_stage_input_output_and_one_status_word() -> Result<()> {
+    use crate::backend::{ImportedPlan, Map, Op, Slot, Step};
+    use crate::gpu::{Schedule, Wgpu};
+
+    // Both lookups use computed indices. The first result is private and
+    // the two shaders share one status word, even if the first lookup fails.
+    let mut slots = vec![
+        Slot {
+            size: 2,
+            initial: None
+        };
+        5
+    ];
+    slots[2] = Slot {
+        size: 3,
+        initial: Some(vec![1., 2., 3.]),
+    };
+    let gather = |indices, dst| Step {
+        op: Op::Gather {
+            width: 3,
+            inner: 1,
+            indices: 2,
+        },
+        src: vec![2, indices],
+        dst,
+        len: 2,
+    };
+    let mut plan = ImportedPlan(Plan {
+        input: 0,
+        input_shape: vec![2],
+        outputs: vec![4],
+        output_shapes: vec![vec![2]],
+        slots,
+        steps: vec![
+            Step {
+                op: Op::Map(Map::Neg),
+                src: vec![0],
+                dst: 1,
+                len: 2,
+            },
+            gather(1, 3),
+            gather(3, 4),
+        ],
+    });
+    let mut schedule = Schedule::build(&mut plan.0);
+    schedule.gathers = plan.computed_gathers();
+    assert_eq!(schedule.gathers, [1, 2]);
+    let mut p = plan.0;
+    let steps = std::mem::take(&mut p.steps);
+    let commands = schedule.lower(&steps, &mut p.slots);
+    assert_eq!(commands.len(), 3);
+    let flag = super::gather_flag(&commands).unwrap();
+    assert_eq!(&commands[1].src[2..], &[flag]);
+    assert_eq!(&commands[2].src[2..], &[flag]);
+    let check = |mut exec: Box<dyn Executable>| -> Result<()> {
+        let mut out = [Tensor::from_array(([2], vec![0.; 2]))?];
+        for bad in [-3., -2.] {
+            let err = exec.run(&[bad, 0.], &mut out).unwrap_err();
+            assert!(err.to_string().contains("gather index out of bounds"));
+            exec.run(&[0., -1.], &mut out)?;
+            assert_eq!(out[0].as_slice(), [2., 3.]);
+        }
+        Ok(())
+    };
+    let (adapter, device, queue) = Wgpu::open()?;
+    let info = adapter.get_info();
+    check(Wgpu::portable(
+        &p,
+        &commands,
+        adapter,
+        device.clone(),
+        queue.clone(),
+    )?)?;
+    if info.backend == w::Backend::Vulkan {
+        let mut staged = None;
+        let replay = compile_with_limits(
+            &mut p,
+            &commands,
+            &device,
+            &queue,
+            &info.name,
+            &device.limits(),
+            |device, input, output| {
+                staged = Some((input, output));
+                Staging::pair(device, input, output)
+            },
+        )?;
+        assert_eq!(staged, Some((2 * 4, (2 + 1) * 4)));
+        if let Some(exec) = replay {
+            check(exec)?;
+        }
+    }
+    Ok(())
 }
 
 #[test]

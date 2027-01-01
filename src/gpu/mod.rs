@@ -694,6 +694,8 @@ impl Runner {
             encoder.copy_buffer_to_buffer(&self.buffers[id], 0, &self.readback, offset, size);
             offset += size;
         }
+        #[cfg(test)]
+        assert_eq!(offset, self.readback.size());
         self.queue.submit([encoder.finish()]);
         self.readback.slice(..offset)
     }

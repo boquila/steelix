@@ -1,6 +1,6 @@
 use std::{hint::black_box, time::Instant};
 use steelix::{Session, cpu::Cpu, value::TensorRef};
-use steelix_benchmark::{Case, Input, Result, Values, check_order};
+use steelix_benchmark::{Backend, Case, Input, Result, Values, check_order};
 
 type View<'a> = (Option<&'a str>, TensorRef<'a>);
 
@@ -31,12 +31,15 @@ fn main() -> Result<()> {
     let unbatched = case.dir.join("unbatched").try_exists()?;
     let start = Instant::now();
     let builder = Session::builder();
-    let builder = if case.gpu {
-        builder.with_backend(steelix::gpu::Wgpu)
-    } else {
-        builder.with_backend(Cpu {
+    let builder = match case.backend {
+        Backend::Cpu => builder.with_backend(Cpu {
             threads: case.threads,
-        })
+        }),
+        Backend::Wgpu => builder.with_backend(steelix::gpu::Wgpu),
+        #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
+        Backend::Cuda => builder.with_backend(steelix::cuda::Cuda),
+        #[cfg(not(all(feature = "cuda", any(target_os = "linux", target_os = "windows"))))]
+        Backend::Cuda => return Err("CUDA requires --features cuda on Linux or Windows".into()),
     };
     let builder = if input.len() > 1 || !matches!(input[0].values, Values::Float(_)) {
         builder.with_input_shapes(input.iter().map(|i| (i.name.as_str(), i.shape.clone())))

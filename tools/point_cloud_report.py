@@ -59,7 +59,7 @@ def check_outputs(check, expected):
     return "matched"
 
 
-def measurements(data, route, check, trials, rows):
+def measurements(data, route, check, trials, rows, *, partial=False):
     """Keep failed device runs visible and avoid reducing partial timing sets."""
     host, method = data["host"], data["methodology"]
     backend, runtime = check["backend"], check["runtime"]
@@ -86,7 +86,8 @@ def measurements(data, route, check, trials, rows):
             raise ValueError("An input must be a single cloud")
     scheduled = [("timing", i + 1) for i in range(method["repeats"])]
     scheduled.extend([("memory", 1), ("allocations", 1)])
-    if "error" not in check and Counter((t["mode"], t["trial"]) for t in runs) != Counter(scheduled):
+    seen = Counter((t["mode"], t["trial"]) for t in runs)
+    if "error" not in check and (not seen <= Counter(scheduled) or not partial and len(runs) != len(scheduled)):
         raise ValueError(f"Incomplete or duplicate trials for {key}")
     label = report.backend_name(runtime, backend, device.removesuffix(" + CPU"))
     if webgpu_trace.unavailable(check) or any(
@@ -111,13 +112,15 @@ def measurements(data, route, check, trials, rows):
             continue
         row = report.trial_row(trial)
         row["backend"] = label
+        if "revision" in trial:
+            row.update(revision=trial["revision"], created_utc=trial["created_utc"])
         if row["calls"] != method["runs" if mode == "timing" else "samples"]:
             raise ValueError(f"Unexpected call count for {key}")
         if "asan_requests_per_call" in row:
             heap = trial["allocation_counters"]["heap"]
-            if heap["runtime_sha256"] != data["binaries"]["msvc-asan"] or data["binaries"][
-                runtime + "-heap"
-            ] in {data["binaries"][runtime + "-allocations"], data["binaries"][runtime + "-timing"]}:
+            binaries = (data.get("ort_webgpu_control", data) if api else data)["binaries"]
+            if (heap["runtime_sha256"] != binaries["msvc-asan"] or binaries[runtime + "-heap"]
+                    in {binaries[runtime + "-allocations"], binaries[runtime + "-timing"]}):
                 raise ValueError("Unverified Windows heap collector")
         passed.setdefault(mode, []).append(row)
         rows.append(row)
@@ -148,6 +151,7 @@ def collect(raw, models=PROFILE_MODELS):
     ):
         raise ValueError("Expected one result per standalone point cloud model")
     first = records[0]
+    reused = any("ort_webgpu_control" in model for model in records)
     method = first["methodology"]
     if first["host"].get("platform", "").startswith("Windows") and not method.get("windows_control"):
         raise ValueError("Publishing Windows results requires --windows-control for Direct3D 12")
@@ -222,6 +226,7 @@ def collect(raw, models=PROFILE_MODELS):
                 if device != backend:
                     continue
                 trials = (data["windows_webgpu"] if route == "windows" else data)["trials"]
+                start = len(rows)
                 item = measurements(data, route, check, trials, rows)
                 status = item.setdefault("status", check_outputs(check, outputs))
                 for out in check["outputs"] if status != "missing" else [{}]:
@@ -238,6 +243,13 @@ def collect(raw, models=PROFILE_MODELS):
                             **out,
                         )
                     )
+                if reused:
+                    source = data.get("ort_webgpu_control", data) if check.get("webgpu_api") else data
+                    for row in rows[start:]:
+                        if row["measurement"] == "check" and "revision" in check:
+                            source = check
+                        row.setdefault("revision", source["revision"])
+                        row.setdefault("created_utc", source["created_utc"])
                 pair[route] = item
             groups.append((report.DEVICES[backend], 1, pair))
         results.append((data, groups))
@@ -415,22 +427,20 @@ def notes(results):
     return "\n".join(f"- {line}" for line in lines)
 
 
-def summary(results):
+def sources(results):
     first = results[0][0]
     method = first["methodology"]
     build = (first["revision"] or first["binaries"]["steelix-timing"])[:12]
-    heap = (
-        "![Windows heap counts](assets/hub-profiles-heap.png)"
-        if any("asan_requests_per_call" in row["alloc"]
-               for _, groups in results for _, _, pair in groups for row in pair.values())
-        else "Windows heap counts unavailable."
+    return (
+        f"[Point cloud trials](hub-profiles.json) · Steelix CPU and WGPU `{build}` · "
+        f"{method['repeats']} trials of {method['runs']} calls after {method['warmup']} warm-ups · "
+        "[CSV](hub-profiles.csv) · [Losses, ties and gaps](hub-profiles-audit.csv)"
     )
-    tails = (
-        "p95 and p99 both measure each trial’s slowest call."
-        if method["runs"] < 20
-        else "p95 and p99 show when 95% and 99% of calls finished."
-    )
-    cuda = ""
+
+
+def summary(results):
+    method = results[0][0]["methodology"]
+    lines = [f"## Point clouds · {len(results)} models at batch 1", notes(results)]
     if published_clouds(results):
         import cuda_plots
 
@@ -438,48 +448,40 @@ def summary(results):
         steelix = sum(p["cuda"]["outputs_valid"] is False for p in pairs)
         ort = sum(p["ort_cuda"]["outputs_valid"] is False for p in pairs)
         cpu = sum(bool(p["ort_cuda"].get("cpu_nodes")) for p in pairs)
-        cuda = (
-            f"\n\n**Point cloud output differences** · Steelix CUDA {steelix}/{len(pairs)} "
-            f"· ONNX Runtime CUDA {ort}/{len(pairs)}. ONNX Runtime CUDA used CPU operations "
-            f"on {cpu} models. [Separate CUDA measurements](cuda-measurements.csv.gz)."
+        lines.append(
+            f"Steelix CUDA flagged {steelix} models. ONNX Runtime CUDA flagged {ort} "
+            f"and used CPU operations on {cpu}."
         )
-    return f"""## Point clouds · startup and latency{cuda}
-
-![Throughput, load, first and warm times](assets/hub-profiles-speed.png)
-
-<details>
-<summary>Earlier comparison · both runtimes used GPU and CPU</summary>
-
-[Steelix `86f8975` and ONNX Runtime](https://github.com/boquila/steelix/blob/d2ca60ba5d9a9ca6df548e213b376f69458c44be/docs/hub.md) · WebGPU outputs differed on three models. Steelix used more RAM on three.
-
-![Earlier paired timings](https://raw.githubusercontent.com/boquila/steelix/d2ca60ba5d9a9ca6df548e213b376f69458c44be/docs/assets/hub-profiles-speed.png)
-
-</details>
+    reused = [m["ort_webgpu_control"] for m, _ in results if "ort_webgpu_control" in m]
+    if reused:
+        origins = sorted({
+            f'{c["created_utc"][:10]} (`{(c["revision"] or c["binaries"]["ort-timing"])[:12]}`)'
+            for c in reused
+        })
+        lines.append(f"ONNX Runtime WebGPU reused {len(reused)} controls from {', '.join(origins)}.")
+    heap = (
+        "[Windows heap](assets/hub-profiles-heap.png)"
+        if any("asan_requests_per_call" in row["alloc"]
+               for _, groups in results for _, _, pair in groups for row in pair.values())
+        else "Windows heap counts unavailable"
+    )
+    tails = (
+        "Both p95 and p99 measure the slowest call in each trial."
+        if method["runs"] < 20
+        else "p95 and p99 show when 95% and 99% of calls finished."
+    )
+    lines.append(f"""![Throughput, load, first result and warm time](assets/hub-profiles-speed.png)
 
 {tails}
 
-![Warm latency](assets/hub-profiles-latency.png)
+![Warm latency per scan. Lower is better.](assets/hub-profiles-latency.png)
 
-## Point clouds · memory and allocations
+[Peak RAM and video memory](assets/hub-profiles-memory.png) · [Rust allocations](assets/hub-profiles-allocations.png) · {heap} · [Output checks](assets/hub-profiles-errors.png)
 
-Separate {method["samples"]}-call passes. Rust and Windows heap counts overlap. Pool requests can reuse storage.
+Memory and allocation counts use separate {method["samples"]}-call passes. Rust and Windows heap counts overlap.
 
-![Peak RAM and graphics memory](assets/hub-profiles-memory.png)
-
-![Rust allocations](assets/hub-profiles-allocations.png)
-
-{heap}
-
-<details>
-<summary>Output checks and profiles</summary>
-
-![Differences from ONNX Runtime CPU](assets/hub-profiles-errors.png)
-
-CPU, Steelix WGPU and ONNX Runtime WebGPU · [Trials](hub-profiles.json) · [Measurements](hub-profiles.csv) · [Losses, ties and gaps](hub-profiles-audit.csv)
-
-Steelix CPU and WGPU `{build}` · {method["repeats"]} trials × {method["runs"]} calls after {method["warmup"]} warm-ups, rotating order.
-
-</details>"""
+[Earlier mixed CPU and GPU comparison](https://github.com/boquila/steelix/blob/d2ca60ba5d9a9ca6df548e213b376f69458c44be/docs/hub.md) · [Earlier timings](https://raw.githubusercontent.com/boquila/steelix/d2ca60ba5d9a9ca6df548e213b376f69458c44be/docs/assets/hub-profiles-speed.png)""")
+    return "\n\n".join(filter(None, lines))
 
 
 def render(results, rows, directory):

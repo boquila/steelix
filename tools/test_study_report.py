@@ -20,6 +20,7 @@ from study_report import (
     MODELS,
     chart,
     clear_lead,
+    cuda_summary,
     hub_api,
     latency,
     low_score_only,
@@ -464,6 +465,21 @@ class StudyReportTests(unittest.TestCase):
                 with patch.dict(row["binaries"], steelix="0" * 64):
                     self.assertIsNone(snapshot())
 
+    def test_separate_cuda_timings_keep_failed_checks_and_split_batches(self):
+        run = dict(execution_batch=4, median_ms=2, outputs_valid=True, cpu_nodes=0)
+        pairs = {4: {
+            "faster": dict(cuda=run, ort_cuda=dict(run, median_ms=3, outputs_valid=False)),
+            "slower": dict(cuda=dict(run, execution_batch=2), ort_cuda=dict(run, median_ms=1, cpu_nodes=1)),
+            "missing": dict(cuda=run),
+        }}
+        headline, checks, batching = cuda_summary(pairs)
+        self.assertIn("1/2 cases, timed separately", headline)
+        self.assertIn("passed output checks in 1/2", headline)
+        self.assertIn("ONNX Runtime CUDA was faster on slower (batch 4)", checks)
+        self.assertIn("used CPU operations in 1", checks)
+        self.assertIn("Steelix CUDA split 1", batching)
+        self.assertIn("0 ran whole batches", batching)
+
     def test_regeneration(self):
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp)
@@ -479,28 +495,27 @@ class StudyReportTests(unittest.TestCase):
             results, _ = profiles.collect(json.loads(profiles.DATA.read_bytes()))
             singles = profile_rows(results, self.rows)
             self.assertEqual(singles.keys(), PROFILE_MODELS.keys())
-            wins = sum(
-                win_count(self.rows, device, batch)[0]
-                for device in BACKENDS
-                for batch in BATCHES
-            ) + sum(win_count(singles, device, 1)[0] for device in BACKENDS)
-            compared = sum(
-                win_count(self.rows, device, batch)[1]
-                for device in BACKENDS
-                for batch in BATCHES
-            ) + sum(win_count(singles, device, 1)[1] for device in BACKENDS)
-            self.assertIn(
-                f"Steelix won {wins}/{compared} median latency comparisons",
-                markdown.split("![")[0],
-            )
             intro = markdown.split("![")[0]
+            for device, label in (("cpu", "Steelix CPU"), ("wgpu", "Steelix WGPU (Vulkan)")):
+                counts = [win_count(self.rows, device, b) for b in BATCHES]
+                counts.append(win_count(singles, device, 1))
+                wins, compared = map(sum, zip(*counts))
+                line = next(line for line in intro.splitlines() if f"**{label}**" in line)
+                self.assertIn(f"{wins}/{compared} paired cases", line)
+            self.assertIn("**Steelix CUDA**", intro)
+            self.assertIn("timed separately", intro)
+            self.assertIn("passed output checks", intro)
+            self.assertIn("detections scoring ≥0.001", intro)
+            self.assertIn("uv run tools/plot_bench.py", markdown)
+            for archive in ("hub-results.json", "steelix-cuda.json.gz", "ort-cuda.json.gz", "cuda-measurements.csv.gz"):
+                self.assertIn(f"]({archive})", markdown)
             models = MANIFEST["models"]
             self.assertEqual(self.rows.keys() | PROFILE_MODELS.keys(), set(models))
             self.assertIn(f"{len(models)} ONNX models", intro)
             readme = (DATA.parents[1] / "README.md").read_text(encoding="utf-8")
             self.assertIn(f"[BoquilaHub · {len(models)} models](https://github.com/boquila/steelix/blob/main/docs/hub.md)", readme)
-            batching = markdown.split("## Batching")[1].split("<details>")[0]
-            self.assertIn("fixed-size exports", batching)
+            batching = markdown.split("## Batching")[1].split("## Point clouds")[0]
+            self.assertIn("fixed-size models", batching)
             gains = [
                 pair
                 for batch in BATCHES[1:]
@@ -509,7 +524,7 @@ class StudyReportTests(unittest.TestCase):
                 if None not in pair
             ]
             wins = sum(a > b for a, b in gains if a is not None and b is not None)
-            self.assertIn(f"batching in {wins}/{len(gains)} comparisons", batching)
+            self.assertIn(f"batching in {wins}/{len(gains)} CPU and Vulkan comparisons", batching)
             if any(
                 "native_error" in r[f"ort-{dev}-{b}"]
                 for r in self.rows.values()
@@ -519,8 +534,8 @@ class StudyReportTests(unittest.TestCase):
                 self.assertIn("after a batch error", batching)
             self.assertIn("assets/hub-batching.png", batching)
             for batch in BATCHES:
-                asset = f"assets/hub-batch-{batch}.png"
-                self.assertTrue((out / asset).is_file())
-                self.assertTrue((DATA.parent / asset).is_file())
-                self.assertEqual(markdown.count(asset), 1)
-                self.assertEqual(asset in markdown.split("<details>")[0], batch == 1)
+                for asset in (f"assets/hub-batch-{batch}.png", f"assets/hub-cuda-details-{batch}.svg"):
+                    self.assertTrue((out / asset).is_file())
+                    self.assertTrue((DATA.parent / asset).is_file())
+                    self.assertEqual(markdown.count(asset), 1)
+                    self.assertIn(asset, markdown.split("## Batching")[0])

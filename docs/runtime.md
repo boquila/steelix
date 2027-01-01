@@ -1,17 +1,45 @@
 # Steelix runtime guide
 
-| Backend | Load a model |
+**Steelix runs on CPU by default.** Choose WGPU or CUDA when you load a model. All three use the same Rust `Session` API.
+
+| Backend | Desktop requirements | Selection in `Session::builder()` |
+| --- | --- | --- |
+| [CPU](#cpu) | No GPU required | Omit `with_backend` |
+| [WGPU](#wgpu) | A driver for Vulkan (Linux or Windows), Direct3D 12 (Windows) or Metal (macOS) | `.with_backend(steelix::gpu::Wgpu)` |
+| [CUDA](#cuda) | Linux or Windows, an NVIDIA GPU with compute capability 7.5+ and a driver supporting CUDA 12+ | `.with_backend(steelix::cuda::Cuda)` |
+
+[Browser CPU and WebGPU](#browser) · [Supported operators](#onnx-operators) · [Benchmark a model](#benchmark-a-model)
+
+## Build options
+
+Use Rust 1.93 or later. The `wgpu` feature is on by default. Enable `cuda` for NVIDIA CUDA. The driver compiles the bundled instructions, so you can build and run Steelix without the CUDA Toolkit.
+
+| Backends to include | From the repository root |
 | --- | --- |
-| CPU | `Session::from_file(path)?`. For embedded weights, also `Session::from_memory(bytes)?`. Up to 8 threads, AVX-512 when available. |
-| WGPU | `Session::builder().with_backend(steelix::gpu::Wgpu).commit_from_file(path)?` |
-
-Check `session.device_name()` for the device and graphics API. Build CPU-only with `--no-default-features`.
-
-Windows prefers discrete Vulkan unless you set `WGPU_BACKEND`. CPU workers prefer distinct cores sharing one L3 cache. Larger pools can span caches with equal core counts. Set `STEELIX_NO_AFFINITY=1` for Windows scheduling.
+| CPU | `cargo build --no-default-features` |
+| CPU and WGPU | `cargo build` |
+| CPU and CUDA | `cargo build --no-default-features --features cuda` |
+| CPU, WGPU and CUDA | `cargo build --features cuda` |
 
 ## Run a model
 
-Use row-major order matching `session.inputs()[0].shape()`, including the batch.
+This example uses WGPU with the [linear model](../tests/fixtures/linear.onnx). Change or omit the `with_backend` line to select another backend. Check `session.device_name()` for the device and graphics API.
+
+```rust
+use steelix::Session;
+
+fn main() -> steelix::Result<()> {
+    let mut session = Session::builder()
+        .with_backend(steelix::gpu::Wgpu)
+        .commit_from_file("tests/fixtures/linear.onnx")?;
+    println!("{}", session.device_name());
+    let outputs = session.infer(&[2.0, -3.0])?;
+    assert_eq!(outputs["y"].as_slice(), &[-9.0, -11.0, -13.0]);
+    Ok(())
+}
+```
+
+Reuse one session per worker and input shape. Copy any results you need before the next run. Arrange values in row-major order matching `session.inputs()[0].shape()`, including the batch.
 
 | Input | Rust |
 | --- | --- |
@@ -19,8 +47,6 @@ Use row-major order matching `session.inputs()[0].shape()`, including the batch.
 | Named, shaped or multiple | `let out = session.run(inputs!["images" => input])?;` with one `TensorRef` per input |
 | Move a vector without copying | `let mut x = steelix::Tensor::from_array(([1, 3, 640, 640], pixels))?;` |
 | Reuse | Update `x.as_mut_slice()`. Pass `inputs![&x]` alone or `x.view()?` alongside other inputs. |
-
-Each worker needs its own session. Copy results you need to keep before the next run.
 
 ### Discover inputs and outputs at runtime
 
@@ -34,6 +60,53 @@ Match `session.inputs()` by `input.name()`. Use `input.shape()` for `shape`.
 | Bool | `TensorRef::from_bool_slice(shape, flags)?` |
 
 Collect `inputs![tensor]` in model order. `session.run(feeds.as_slice())?` returns [borrowed outputs](#inspect-a-model).
+
+## CPU
+
+Load a file with `Session::from_file(path)?`. For a model with embedded weights, you can also use `Session::from_memory(bytes)?`. To choose a thread count, use `.with_backend(steelix::cpu::Cpu { threads: 4 })`. Steelix defaults to at most eight worker threads and uses AVX-512 when available.
+
+On Windows, workers prefer separate cores sharing one L3 cache. Set `STEELIX_NO_AFFINITY=1` to let Windows choose cores.
+
+## WGPU
+
+On Windows, Steelix tries a discrete Vulkan GPU first. Set `WGPU_BACKEND=vulkan` or `WGPU_BACKEND=dx12` before starting your app to request a specific graphics API.
+
+For models with [data-dependent shapes](#data-dependent-shapes), use a Vulkan device with 64-bit shader support.
+
+## CUDA
+
+Use `.with_backend(steelix::cuda::Cuda)` in the [example](#run-a-model). Steelix uses the first visible NVIDIA GPU. Set `CUDA_VISIBLE_DEVICES` before starting your app to select it. Steelix restores the calling thread’s CUDA context after loading, running or dropping a session.
+
+On GPUs with compute capability 8.0+, Steelix can use Tensor Cores for matrix multiplication. It packs constant weights only when they fit exactly in the chosen 16-bit format and adds the products in 32-bit floats. Rounding can differ across backends. See [how the CUDA kernels check precision](../tools/cuda/README.md).
+
+Steelix reports missing drivers and unsupported operations when compiling a plan. A conditional branch may report an error the first time the model selects it.
+
+### Reuse a CUDA input buffer
+
+Use `PinnedInput` when you can prepare one `f32` input directly in the buffer. If you already have a slice of floats, pass it to `session.infer` to avoid an extra copy.
+
+With the [linear model](#run-a-model) loaded on CUDA, reuse the same buffer for both samples.
+
+```rust
+let len = session.inputs()[0].shape().iter().product();
+let mut input = steelix::cuda::PinnedInput::new(len)?;
+
+for sample in [[255_u8, 0], [64, 128]] {
+    for (dst, byte) in input.as_mut_slice().iter_mut().zip(sample) {
+        *dst = f32::from(byte) / 255.0;
+    }
+    let outputs = session.infer(input.as_slice())?;
+    println!("{:?}", outputs["y"].as_slice());
+}
+```
+
+`len` counts floats, including the batch. CUDA locks these pages in system RAM so it can upload them directly. Each buffer is limited to 64 MiB. Allocation can fail under memory pressure.
+
+## What stays on the GPU
+
+The CPU prepares inputs, including [some embedding lookups](#multiple-inputs). With a hardware adapter, WGPU and CUDA keep weights and intermediate tensors on the GPU after upload. The CPU submits work and waits for outputs and any index error flag.
+
+Steelix can split [batches](#batches) into separate runs. For [data-dependent shapes](#data-dependent-shapes), the GPU reports when a buffer is too small. Steelix grows it, retries and reuses the space on later calls.
 
 ## Browser
 
@@ -77,7 +150,7 @@ Use trusted graphs with nodes in dependency order. Steelix skips full schema val
 
 `Unique`, `NonZero`, `ScatterElements`, bounded `Loop` and time-major `LSTM` require opset 13+, embedded weights and FP32 or INT64 inputs and outputs. Skip `with_batch_size`. Read shapes after inference.
 
-Use CPU or Vulkan with 64-bit integer and floating-point shaders and 16 bytes of immediate data. Direct3D 12, Metal and browser WebGPU require fixed intermediate shapes.
+Use CPU, CUDA or WGPU on Vulkan. Vulkan requires 64-bit integer and floating-point shaders and 16 bytes of immediate data. Direct3D 12, Metal and browser WebGPU require fixed intermediate shapes.
 
 ## Inspect a model
 
@@ -126,7 +199,7 @@ let outputs = session.run(inputs![
 let embedding = outputs["sentence_embedding"].as_slice();
 ```
 
-For a single direct Gather, CPU selects rows before GPU transfer. Windows maps the external table read-only.
+For EmbeddingGemma’s external table of 32-bit floats, Steelix selects the requested rows on the CPU before upload. Windows maps that table read-only. When the graph computes the row numbers, the GPU performs the lookup.
 
 ## Batches
 
@@ -147,7 +220,7 @@ let session = steelix::Session::builder()
 
 ## ONNX operators
 
-These limits apply to fixed-shape graphs. See also [data-dependent shapes](#data-dependent-shapes).
+These limits apply to fixed-shape graphs. See [CUDA precision](#cuda) and [data-dependent shapes](#data-dependent-shapes).
 
 | Operators | Limits |
 | --- | --- |
@@ -178,15 +251,27 @@ Slot sizes are capacities in floats. Step lengths specify output size. Copies ca
 | Component | Behavior |
 | --- | --- |
 | [Importer](../src/import.rs) | Resolves shapes, packs weights, uses channels-last spatial storage and fuses Conv/Sigmoid/Mul into Conv with SiLU. |
-| [Memory planner](../src/arena.rs) | CPU and Vulkan HAL reuse ranges after the last read. Other backends reuse whole slots. Outputs stay live through readback. |
-| [Caller-built plans](../src/backend/direct.rs) | CPU and WGPU check slot capacities, shapes, buffer lengths and lookup indices. |
+| [Memory planner](../src/arena.rs) | CPU, Vulkan HAL and CUDA reuse ranges after the last read. Portable WGPU reuses whole slots. Outputs stay live through readback. |
+| [Caller-built plans](../src/backend/direct.rs) | CPU, WGPU and CUDA check slot capacities, shapes, buffer lengths and lookup indices. |
 | [CPU](../src/cpu) | Reuses Rayon workers, tensors and AVX-512 packed weights. Eligible 3×3 filters share Winograd scratch storage. |
 | [WGPU](../src/gpu) | Reuses pipelines, bind groups and buffers. Portable WGPU records one pass per call. Fused attention avoids the full score matrix. |
+| [CUDA](../src/cuda) | Runs a fixed sequence of Rust kernels using a private stream and a reusable graph. Large dot products with few output tiles share up to 24 MiB of temporary GPU storage. |
 | [Vulkan upload](../src/gpu/replay/weights.rs) | Reuses CPU filter storage. Large uploads overlap CPU preparation and GPU copies across two pages (8 MiB total), freed before inference. |
 | [Vulkan HAL](../src/gpu/replay.rs) | Compatible Windows and Linux devices replay commands, grouping independent dispatches and reusing storage. Oversized buffers trigger a smaller layout, then portable WGPU. |
 | [Classifier fusion](../src/import/fold.rs) | Combines matrix multiplication and maximum selection per clip when only the highest score matters. |
 | [New device](../src/backend.rs) | Implement `backend::Backend::compile` returning `backend::Executable`. Allocate once. Fill supplied outputs in `run`. |
 | [Optional hooks](../src/gpu/opening.rs) | `prepare` overlaps device setup with import. `compile_owned` takes ownership of weights. |
+
+<details>
+<summary>CUDA memory use and precision</summary>
+
+- **Loading weights.** For ONNX files of at least 384 MiB, Steelix can upload eligible weights while reading the file. The queue holds up to eight matrices of up to 16 MiB each. Larger unpacked matrices can travel in 4 MiB blocks, with up to 192 MiB queued while the driver starts. Steelix can reread the file if the importer needs the weights on CPU.
+- **Convolutions.** Some 3×3 filters use the Winograd transform to reduce multiplication. It changes rounding order and can use up to 140 MiB of extra video memory per plan.
+- **Repeated rows.** CUDA checks the current input bits before reusing a result. Heavily padded text can run faster than full passages.
+- **Images and masks.** CUDA can group up to four images for some single-image models, targeting 128 MiB per intermediate tensor. The session can use more memory overall. Check [the actual group size](#batches).
+- **Output transfers.** For 32-bit float outputs totaling 256 KiB to 64 MiB, CUDA can copy directly to reusable system RAM locked in place for GPU transfers. The 64 MiB cap covers both buffers during growth. If allocation fails, Steelix uses ordinary RAM.
+
+</details>
 
 ## Verify a model
 
@@ -213,7 +298,7 @@ For photos, supply 640×640 red, green and blue planes scaled to 0–1. Your app
 
 ## Benchmark a model
 
-Use the native [steelix-bench executable](https://github.com/boquila/steelix/tree/steelix-bench) for new measurements. Preview a Hub model and backend from the extracted folder.
+The [`steelix check` command](cli.md#will-it-load) checks whether a model loads on CPU. Use the native [steelix-bench executable](https://github.com/boquila/steelix/tree/steelix-bench) for new measurements. Preview a Hub model and backend from the extracted folder.
 
 ```sh
 ./steelix-bench --study hub --models yolo11n-seg --backend steelix-cpu --plan
@@ -226,6 +311,14 @@ Remove `--plan` for a missing measurement. The executable downloads the verified
 | Multiple batch sizes | Add `--batches 1 4 8`. |
 | Steelix on GPU | Replace `steelix-cpu` with `steelix-vulkan`, `steelix-metal` or `steelix-cuda` on a supported device. |
 | Local ONNX file and photo | Use `--onnx yolo11n-seg.onnx --shape 1 3 640 640 --input photo.bin` in place of `--study hub --models yolo11n-seg`. Supply raw little-endian 32-bit floats in the plane order above. |
-| Runtime tests | `cargo test --release` |
-| WGPU tests | `cargo test --release -- --include-ignored` |
-| [Redraw published plots](../tools/ultralytics/README.md#redraw-without-inference) | Run `uv run tools/plot_bench.py` at the repository root. Add `--check` to verify saved plots without changing them. |
+
+## Development checks
+
+Run these commands from the repository root. Only developers changing the [CUDA kernels](../tools/cuda/README.md#rebuild-after-editing-the-rust-kernels) need the separate kernel compiler.
+
+| Goal | Command |
+| --- | --- |
+| Runtime tests | `cargo test --locked --release` |
+| WGPU hardware tests | `cargo test --locked --release -- --ignored --test-threads=1` |
+| CUDA inference tests | `cargo test --locked --release --features cuda --test inference on_cuda -- --ignored --test-threads=1` |
+| [Redraw published plots](../tools/ultralytics/README.md#redraw-without-inference) | `uv run tools/plot_bench.py`. Add `--check` to verify saved plots without changing them. |

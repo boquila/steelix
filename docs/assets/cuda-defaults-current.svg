@@ -1,0 +1,271 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="892" viewBox="0 0 960 892" role="img" aria-labelledby="title description">
+<title id="title">Steelix throughput with default features</title>
+<desc id="description">Inputs per second on Steelix CPU and Steelix WGPU (Vulkan) for five models at batches 1, 4 and 8. In each pair the upper bar shows main e1d5c50 and the lower bar shows branch 6100b83. Higher is better. Each model and backend shares a scale across batches.</desc>
+<rect width="960" height="892" fill="#fff"/>
+<g font-family="Arial, Helvetica, sans-serif" font-size="14" fill="#172633" style="font-variant-numeric:tabular-nums">
+<text x="18" y="33" text-anchor="start" font-size="25" font-weight="700" fill="#172633">Steelix throughput with default features</text>
+<text x="18" y="58" text-anchor="start" font-size="15" font-weight="400" fill="#435568">Inputs per second  ↑  Higher is better     ·     Bars start at zero. Each model and backend has its own scale.</text>
+<rect x="0" y="76" width="960" height="61" fill="#F0F5F8"/>
+<text x="18" y="122" text-anchor="start" font-size="14" font-weight="700" fill="#172633">Model</text>
+<text x="188" y="122" text-anchor="middle" font-size="14" font-weight="700" fill="#172633">Batch</text>
+<text x="228" y="99" text-anchor="start" font-size="17" font-weight="700" fill="#172633">Steelix CPU</text>
+<rect x="228" y="112" width="14.000" height="11" fill="#203D65"/>
+<text x="248" y="122" text-anchor="start" font-size="13" font-weight="400" fill="#435568">main e1d5c50</text>
+<rect x="357" y="112" width="14.000" height="11" fill="#247CAC"/>
+<text x="377" y="122" text-anchor="start" font-size="13" font-weight="400" fill="#435568">branch 6100b83</text>
+<text x="576" y="122" text-anchor="end" font-size="13" font-weight="700" fill="#435568">Change</text>
+<text x="592" y="99" text-anchor="start" font-size="17" font-weight="700" fill="#172633">Steelix WGPU (Vulkan)</text>
+<rect x="592" y="112" width="14.000" height="11" fill="#114B3C"/>
+<text x="612" y="122" text-anchor="start" font-size="13" font-weight="400" fill="#435568">main e1d5c50</text>
+<rect x="721" y="112" width="14.000" height="11" fill="#14875F"/>
+<text x="741" y="122" text-anchor="start" font-size="13" font-weight="400" fill="#435568">branch 6100b83</text>
+<text x="940" y="122" text-anchor="end" font-size="13" font-weight="700" fill="#435568">Change</text>
+<path d="M12 137L948 137" stroke="#BCCDD7"/>
+<text x="18" y="214.0" text-anchor="start" font-size="15" font-weight="700" fill="#172633">YOLO26n-seg</text>
+<text x="188" y="166" text-anchor="middle" font-size="15" font-weight="700" fill="#435568">1</text>
+<g><title>YOLO26n-seg, batch 1, Steelix CPU. Main 197.61296965032255, branch 197.76935857186487 inputs per second.</title>
+<rect x="228" y="147" width="175.282" height="11" fill="#203D65"/>
+<text x="497" y="157" text-anchor="end" font-size="14" font-weight="400" fill="#172633">197.61</text>
+<rect x="228" y="165" width="175.421" height="11" fill="#247CAC"/>
+<text x="497" y="175" text-anchor="end" font-size="14" font-weight="400" fill="#172633">197.77</text>
+<text x="576" y="166" text-anchor="end" font-size="14" font-weight="700" fill="#172633">+0.08%</text>
+</g>
+<g><title>YOLO26n-seg, batch 1, Steelix WGPU (Vulkan). Main 752.5845122969542, branch 752.980879225199 inputs per second.</title>
+<rect x="592" y="147" width="123.639" height="11" fill="#114B3C"/>
+<text x="861" y="157" text-anchor="end" font-size="14" font-weight="400" fill="#172633">752.58</text>
+<rect x="592" y="165" width="123.704" height="11" fill="#14875F"/>
+<text x="861" y="175" text-anchor="end" font-size="14" font-weight="400" fill="#172633">752.98</text>
+<text x="940" y="166" text-anchor="end" font-size="14" font-weight="700" fill="#172633">+0.05%</text>
+</g>
+<path d="M163 185L948 185" stroke="#DEE7EC"/>
+<text x="188" y="214" text-anchor="middle" font-size="15" font-weight="700" fill="#435568">4</text>
+<g><title>YOLO26n-seg, batch 4, Steelix CPU. Main 216.2307717910347, branch 216.46056614606022 inputs per second.</title>
+<rect x="228" y="195" width="191.796" height="11" fill="#203D65"/>
+<text x="497" y="205" text-anchor="end" font-size="14" font-weight="400" fill="#172633">216.23</text>
+<rect x="228" y="213" width="192.000" height="11" fill="#247CAC"/>
+<text x="497" y="223" text-anchor="end" font-size="14" font-weight="400" fill="#172633">216.46</text>
+<text x="576" y="214" text-anchor="end" font-size="14" font-weight="700" fill="#172633">+0.11%</text>
+</g>
+<g><title>YOLO26n-seg, batch 4, Steelix WGPU (Vulkan). Main 1099.0827306592143, branch 1108.5672631894129 inputs per second.</title>
+<rect x="592" y="195" width="180.564" height="11" fill="#114B3C"/>
+<text x="861" y="205" text-anchor="end" font-size="14" font-weight="400" fill="#172633">1,099.08</text>
+<rect x="592" y="213" width="182.122" height="11" fill="#14875F"/>
+<text x="861" y="223" text-anchor="end" font-size="14" font-weight="400" fill="#172633">1,108.57</text>
+<text x="940" y="214" text-anchor="end" font-size="14" font-weight="700" fill="#172633">+0.86%</text>
+</g>
+<path d="M163 233L948 233" stroke="#DEE7EC"/>
+<text x="188" y="262" text-anchor="middle" font-size="15" font-weight="700" fill="#435568">8</text>
+<g><title>YOLO26n-seg, batch 8, Steelix CPU. Main 213.49865177277917, branch 213.73987555571512 inputs per second.</title>
+<rect x="228" y="243" width="189.373" height="11" fill="#203D65"/>
+<text x="497" y="253" text-anchor="end" font-size="14" font-weight="400" fill="#172633">213.50</text>
+<rect x="228" y="261" width="189.587" height="11" fill="#247CAC"/>
+<text x="497" y="271" text-anchor="end" font-size="14" font-weight="400" fill="#172633">213.74</text>
+<text x="576" y="262" text-anchor="end" font-size="14" font-weight="700" fill="#172633">+0.11%</text>
+</g>
+<g><title>YOLO26n-seg, batch 8, Steelix WGPU (Vulkan). Main 1163.1090276683167, branch 1168.6961307336787 inputs per second.</title>
+<rect x="592" y="243" width="191.082" height="11" fill="#114B3C"/>
+<text x="861" y="253" text-anchor="end" font-size="14" font-weight="400" fill="#172633">1,163.11</text>
+<rect x="592" y="261" width="192.000" height="11" fill="#14875F"/>
+<text x="861" y="271" text-anchor="end" font-size="14" font-weight="400" fill="#172633">1,168.70</text>
+<text x="940" y="262" text-anchor="end" font-size="14" font-weight="700" fill="#172633">+0.48%</text>
+</g>
+<path d="M12 281L948 281" stroke="#BCCDD7"/>
+<text x="18" y="358.0" text-anchor="start" font-size="15" font-weight="700" fill="#172633">SpeciesNet</text>
+<text x="188" y="310" text-anchor="middle" font-size="15" font-weight="700" fill="#435568">1</text>
+<g><title>SpeciesNet, batch 1, Steelix CPU. Main 36.6382119366895, branch 37.031669979841695 inputs per second.</title>
+<rect x="228" y="291" width="163.028" height="11" fill="#203D65"/>
+<text x="497" y="301" text-anchor="end" font-size="14" font-weight="400" fill="#172633">36.64</text>
+<rect x="228" y="309" width="164.779" height="11" fill="#247CAC"/>
+<text x="497" y="319" text-anchor="end" font-size="14" font-weight="400" fill="#172633">37.03</text>
+<text x="576" y="310" text-anchor="end" font-size="14" font-weight="700" fill="#172633">+1.07%</text>
+</g>
+<g><title>SpeciesNet, batch 1, Steelix WGPU (Vulkan). Main 166.35583339749968, branch 166.0907688691711 inputs per second.</title>
+<rect x="592" y="291" width="80.458" height="11" fill="#114B3C"/>
+<text x="861" y="301" text-anchor="end" font-size="14" font-weight="400" fill="#172633">166.36</text>
+<rect x="592" y="309" width="80.330" height="11" fill="#14875F"/>
+<text x="861" y="319" text-anchor="end" font-size="14" font-weight="400" fill="#172633">166.09</text>
+<text x="940" y="310" text-anchor="end" font-size="14" font-weight="700" fill="#172633">−0.16%</text>
+</g>
+<path d="M163 329L948 329" stroke="#DEE7EC"/>
+<text x="188" y="358" text-anchor="middle" font-size="15" font-weight="700" fill="#435568">4</text>
+<g><title>SpeciesNet, batch 4, Steelix CPU. Main 42.07870708583758, branch 42.156466947289374 inputs per second.</title>
+<rect x="228" y="339" width="187.237" height="11" fill="#203D65"/>
+<text x="497" y="349" text-anchor="end" font-size="14" font-weight="400" fill="#172633">42.08</text>
+<rect x="228" y="357" width="187.583" height="11" fill="#247CAC"/>
+<text x="497" y="367" text-anchor="end" font-size="14" font-weight="400" fill="#172633">42.16</text>
+<text x="576" y="358" text-anchor="end" font-size="14" font-weight="700" fill="#172633">+0.18%</text>
+</g>
+<g><title>SpeciesNet, batch 4, Steelix WGPU (Vulkan). Main 339.4915393082195, branch 340.2289860925263 inputs per second.</title>
+<rect x="592" y="339" width="164.195" height="11" fill="#114B3C"/>
+<text x="861" y="349" text-anchor="end" font-size="14" font-weight="400" fill="#172633">339.49</text>
+<rect x="592" y="357" width="164.551" height="11" fill="#14875F"/>
+<text x="861" y="367" text-anchor="end" font-size="14" font-weight="400" fill="#172633">340.23</text>
+<text x="940" y="358" text-anchor="end" font-size="14" font-weight="700" fill="#172633">+0.22%</text>
+</g>
+<path d="M163 377L948 377" stroke="#DEE7EC"/>
+<text x="188" y="406" text-anchor="middle" font-size="15" font-weight="700" fill="#435568">8</text>
+<g><title>SpeciesNet, batch 8, Steelix CPU. Main 43.111283528715006, branch 43.14920761616085 inputs per second.</title>
+<rect x="228" y="387" width="191.831" height="11" fill="#203D65"/>
+<text x="497" y="397" text-anchor="end" font-size="14" font-weight="400" fill="#172633">43.11</text>
+<rect x="228" y="405" width="192.000" height="11" fill="#247CAC"/>
+<text x="497" y="415" text-anchor="end" font-size="14" font-weight="400" fill="#172633">43.15</text>
+<text x="576" y="406" text-anchor="end" font-size="14" font-weight="700" fill="#172633">+0.09%</text>
+</g>
+<g><title>SpeciesNet, batch 8, Steelix WGPU (Vulkan). Main 396.3843547264622, branch 396.9819834785371 inputs per second.</title>
+<rect x="592" y="387" width="191.711" height="11" fill="#114B3C"/>
+<text x="861" y="397" text-anchor="end" font-size="14" font-weight="400" fill="#172633">396.38</text>
+<rect x="592" y="405" width="192.000" height="11" fill="#14875F"/>
+<text x="861" y="415" text-anchor="end" font-size="14" font-weight="400" fill="#172633">396.98</text>
+<text x="940" y="406" text-anchor="end" font-size="14" font-weight="700" fill="#172633">+0.15%</text>
+</g>
+<path d="M12 425L948 425" stroke="#BCCDD7"/>
+<text x="18" y="502.0" text-anchor="start" font-size="15" font-weight="700" fill="#172633">DINOv3</text>
+<text x="188" y="454" text-anchor="middle" font-size="15" font-weight="700" fill="#435568">1</text>
+<g><title>DINOv3, batch 1, Steelix CPU. Main 216.27027664194136, branch 216.9352696662784 inputs per second.</title>
+<rect x="228" y="435" width="175.617" height="11" fill="#203D65"/>
+<text x="497" y="445" text-anchor="end" font-size="14" font-weight="400" fill="#172633">216.27</text>
+<rect x="228" y="453" width="176.157" height="11" fill="#247CAC"/>
+<text x="497" y="463" text-anchor="end" font-size="14" font-weight="400" fill="#172633">216.94</text>
+<text x="576" y="454" text-anchor="end" font-size="14" font-weight="700" fill="#172633">+0.31%</text>
+</g>
+<g><title>DINOv3, batch 1, Steelix WGPU (Vulkan). Main 947.2676876538059, branch 949.420117648267 inputs per second.</title>
+<rect x="592" y="435" width="73.062" height="11" fill="#114B3C"/>
+<text x="861" y="445" text-anchor="end" font-size="14" font-weight="400" fill="#172633">947.27</text>
+<rect x="592" y="453" width="73.228" height="11" fill="#14875F"/>
+<text x="861" y="463" text-anchor="end" font-size="14" font-weight="400" fill="#172633">949.42</text>
+<text x="940" y="454" text-anchor="end" font-size="14" font-weight="700" fill="#172633">+0.23%</text>
+</g>
+<path d="M163 473L948 473" stroke="#DEE7EC"/>
+<text x="188" y="502" text-anchor="middle" font-size="15" font-weight="700" fill="#435568">4</text>
+<g><title>DINOv3, batch 4, Steelix CPU. Main 236.4462207986836, branch 235.79864313957916 inputs per second.</title>
+<rect x="228" y="483" width="192.000" height="11" fill="#203D65"/>
+<text x="497" y="493" text-anchor="end" font-size="14" font-weight="400" fill="#172633">236.45</text>
+<rect x="228" y="501" width="191.474" height="11" fill="#247CAC"/>
+<text x="497" y="511" text-anchor="end" font-size="14" font-weight="400" fill="#172633">235.80</text>
+<text x="576" y="502" text-anchor="end" font-size="14" font-weight="700" fill="#172633">−0.27%</text>
+</g>
+<g><title>DINOv3, batch 4, Steelix WGPU (Vulkan). Main 2131.833975369571, branch 2125.304292873451 inputs per second.</title>
+<rect x="592" y="483" width="164.427" height="11" fill="#114B3C"/>
+<text x="861" y="493" text-anchor="end" font-size="14" font-weight="400" fill="#172633">2,131.83</text>
+<rect x="592" y="501" width="163.923" height="11" fill="#14875F"/>
+<text x="861" y="511" text-anchor="end" font-size="14" font-weight="400" fill="#172633">2,125.30</text>
+<text x="940" y="502" text-anchor="end" font-size="14" font-weight="700" fill="#172633">−0.31%</text>
+</g>
+<path d="M163 521L948 521" stroke="#DEE7EC"/>
+<text x="188" y="550" text-anchor="middle" font-size="15" font-weight="700" fill="#435568">8</text>
+<g><title>DINOv3, batch 8, Steelix CPU. Main 232.478621735912, branch 234.31252766845193 inputs per second.</title>
+<rect x="228" y="531" width="188.778" height="11" fill="#203D65"/>
+<text x="497" y="541" text-anchor="end" font-size="14" font-weight="400" fill="#172633">232.48</text>
+<rect x="228" y="549" width="190.267" height="11" fill="#247CAC"/>
+<text x="497" y="559" text-anchor="end" font-size="14" font-weight="400" fill="#172633">234.31</text>
+<text x="576" y="550" text-anchor="end" font-size="14" font-weight="700" fill="#172633">+0.79%</text>
+</g>
+<g><title>DINOv3, batch 8, Steelix WGPU (Vulkan). Main 2486.642133351983, branch 2489.3260732046233 inputs per second.</title>
+<rect x="592" y="531" width="191.793" height="11" fill="#114B3C"/>
+<text x="861" y="541" text-anchor="end" font-size="14" font-weight="400" fill="#172633">2,486.64</text>
+<rect x="592" y="549" width="192.000" height="11" fill="#14875F"/>
+<text x="861" y="559" text-anchor="end" font-size="14" font-weight="400" fill="#172633">2,489.33</text>
+<text x="940" y="550" text-anchor="end" font-size="14" font-weight="700" fill="#172633">+0.11%</text>
+</g>
+<path d="M12 569L948 569" stroke="#BCCDD7"/>
+<text x="18" y="646.0" text-anchor="start" font-size="15" font-weight="700" fill="#172633">Perch v2</text>
+<text x="188" y="598" text-anchor="middle" font-size="15" font-weight="700" fill="#435568">1</text>
+<g><title>Perch v2, batch 1, Steelix CPU. Main 111.34839958702631, branch 114.62640569075164 inputs per second.</title>
+<rect x="228" y="579" width="157.713" height="11" fill="#203D65"/>
+<text x="497" y="589" text-anchor="end" font-size="14" font-weight="400" fill="#172633">111.35</text>
+<rect x="228" y="597" width="162.356" height="11" fill="#247CAC"/>
+<text x="497" y="607" text-anchor="end" font-size="14" font-weight="400" fill="#172633">114.63</text>
+<text x="576" y="598" text-anchor="end" font-size="14" font-weight="700" fill="#172633">+2.94%</text>
+</g>
+<g><title>Perch v2, batch 1, Steelix WGPU (Vulkan). Main 518.2414743961135, branch 518.7557087236202 inputs per second.</title>
+<rect x="592" y="579" width="71.704" height="11" fill="#114B3C"/>
+<text x="861" y="589" text-anchor="end" font-size="14" font-weight="400" fill="#172633">518.24</text>
+<rect x="592" y="597" width="71.775" height="11" fill="#14875F"/>
+<text x="861" y="607" text-anchor="end" font-size="14" font-weight="400" fill="#172633">518.76</text>
+<text x="940" y="598" text-anchor="end" font-size="14" font-weight="700" fill="#172633">+0.10%</text>
+</g>
+<path d="M163 617L948 617" stroke="#DEE7EC"/>
+<text x="188" y="646" text-anchor="middle" font-size="15" font-weight="700" fill="#435568">4</text>
+<g><title>Perch v2, batch 4, Steelix CPU. Main 132.56047058380955, branch 132.25154349965135 inputs per second.</title>
+<rect x="228" y="627" width="187.758" height="11" fill="#203D65"/>
+<text x="497" y="637" text-anchor="end" font-size="14" font-weight="400" fill="#172633">132.56</text>
+<rect x="228" y="645" width="187.320" height="11" fill="#247CAC"/>
+<text x="497" y="655" text-anchor="end" font-size="14" font-weight="400" fill="#172633">132.25</text>
+<text x="576" y="646" text-anchor="end" font-size="14" font-weight="700" fill="#172633">−0.23%</text>
+</g>
+<g><title>Perch v2, batch 4, Steelix WGPU (Vulkan). Main 1127.840104822777, branch 1125.936522570582 inputs per second.</title>
+<rect x="592" y="627" width="156.047" height="11" fill="#114B3C"/>
+<text x="861" y="637" text-anchor="end" font-size="14" font-weight="400" fill="#172633">1,127.84</text>
+<rect x="592" y="645" width="155.784" height="11" fill="#14875F"/>
+<text x="861" y="655" text-anchor="end" font-size="14" font-weight="400" fill="#172633">1,125.94</text>
+<text x="940" y="646" text-anchor="end" font-size="14" font-weight="700" fill="#172633">−0.17%</text>
+</g>
+<path d="M163 665L948 665" stroke="#DEE7EC"/>
+<text x="188" y="694" text-anchor="middle" font-size="15" font-weight="700" fill="#435568">8</text>
+<g><title>Perch v2, batch 8, Steelix CPU. Main 135.4106526991003, branch 135.55573419551877 inputs per second.</title>
+<rect x="228" y="675" width="191.795" height="11" fill="#203D65"/>
+<text x="497" y="685" text-anchor="end" font-size="14" font-weight="400" fill="#172633">135.41</text>
+<rect x="228" y="693" width="192.000" height="11" fill="#247CAC"/>
+<text x="497" y="703" text-anchor="end" font-size="14" font-weight="400" fill="#172633">135.56</text>
+<text x="576" y="694" text-anchor="end" font-size="14" font-weight="700" fill="#172633">+0.11%</text>
+</g>
+<g><title>Perch v2, batch 8, Steelix WGPU (Vulkan). Main 1387.6898352787102, branch 1383.4618190448273 inputs per second.</title>
+<rect x="592" y="675" width="192.000" height="11" fill="#114B3C"/>
+<text x="861" y="685" text-anchor="end" font-size="14" font-weight="400" fill="#172633">1,387.69</text>
+<rect x="592" y="693" width="191.415" height="11" fill="#14875F"/>
+<text x="861" y="703" text-anchor="end" font-size="14" font-weight="400" fill="#172633">1,383.46</text>
+<text x="940" y="694" text-anchor="end" font-size="14" font-weight="700" fill="#172633">−0.30%</text>
+</g>
+<path d="M12 713L948 713" stroke="#BCCDD7"/>
+<text x="18" y="790.0" text-anchor="start" font-size="15" font-weight="700" fill="#172633">EmbeddingGemma</text>
+<text x="188" y="742" text-anchor="middle" font-size="15" font-weight="700" fill="#435568">1</text>
+<g><title>EmbeddingGemma, batch 1, Steelix CPU. Main 109.88942195748676, branch 109.89450806708511 inputs per second.</title>
+<rect x="228" y="723" width="137.867" height="11" fill="#203D65"/>
+<text x="497" y="733" text-anchor="end" font-size="14" font-weight="400" fill="#172633">109.89</text>
+<rect x="228" y="741" width="137.874" height="11" fill="#247CAC"/>
+<text x="497" y="751" text-anchor="end" font-size="14" font-weight="400" fill="#172633">109.89</text>
+<text x="576" y="742" text-anchor="end" font-size="14" font-weight="700" fill="#172633">↑ &lt;0.01%</text>
+</g>
+<g><title>EmbeddingGemma, batch 1, Steelix WGPU (Vulkan). Main 386.03806848782165, branch 385.7867476490082 inputs per second.</title>
+<rect x="592" y="723" width="52.940" height="11" fill="#114B3C"/>
+<text x="861" y="733" text-anchor="end" font-size="14" font-weight="400" fill="#172633">386.04</text>
+<rect x="592" y="741" width="52.905" height="11" fill="#14875F"/>
+<text x="861" y="751" text-anchor="end" font-size="14" font-weight="400" fill="#172633">385.79</text>
+<text x="940" y="742" text-anchor="end" font-size="14" font-weight="700" fill="#172633">−0.07%</text>
+</g>
+<path d="M163 761L948 761" stroke="#DEE7EC"/>
+<text x="188" y="790" text-anchor="middle" font-size="15" font-weight="700" fill="#435568">4</text>
+<g><title>EmbeddingGemma, batch 4, Steelix CPU. Main 140.63455550905627, branch 144.34248535311895 inputs per second.</title>
+<rect x="228" y="771" width="176.440" height="11" fill="#203D65"/>
+<text x="497" y="781" text-anchor="end" font-size="14" font-weight="400" fill="#172633">140.63</text>
+<rect x="228" y="789" width="181.092" height="11" fill="#247CAC"/>
+<text x="497" y="799" text-anchor="end" font-size="14" font-weight="400" fill="#172633">144.34</text>
+<text x="576" y="790" text-anchor="end" font-size="14" font-weight="700" fill="#172633">+2.64%</text>
+</g>
+<g><title>EmbeddingGemma, batch 4, Steelix WGPU (Vulkan). Main 1110.9677715884945, branch 1112.9674258420987 inputs per second.</title>
+<rect x="592" y="771" width="152.354" height="11" fill="#114B3C"/>
+<text x="861" y="781" text-anchor="end" font-size="14" font-weight="400" fill="#172633">1,110.97</text>
+<rect x="592" y="789" width="152.628" height="11" fill="#14875F"/>
+<text x="861" y="799" text-anchor="end" font-size="14" font-weight="400" fill="#172633">1,112.97</text>
+<text x="940" y="790" text-anchor="end" font-size="14" font-weight="700" fill="#172633">+0.18%</text>
+</g>
+<path d="M163 809L948 809" stroke="#DEE7EC"/>
+<text x="188" y="838" text-anchor="middle" font-size="15" font-weight="700" fill="#435568">8</text>
+<g><title>EmbeddingGemma, batch 8, Steelix CPU. Main 153.03661576553782, branch 152.85124040495288 inputs per second.</title>
+<rect x="228" y="819" width="192.000" height="11" fill="#203D65"/>
+<text x="497" y="829" text-anchor="end" font-size="14" font-weight="400" fill="#172633">153.04</text>
+<rect x="228" y="837" width="191.767" height="11" fill="#247CAC"/>
+<text x="497" y="847" text-anchor="end" font-size="14" font-weight="400" fill="#172633">152.85</text>
+<text x="576" y="838" text-anchor="end" font-size="14" font-weight="700" fill="#172633">−0.12%</text>
+</g>
+<g><title>EmbeddingGemma, batch 8, Steelix WGPU (Vulkan). Main 1400.0693937824917, branch 1399.4672570538937 inputs per second.</title>
+<rect x="592" y="819" width="192.000" height="11" fill="#114B3C"/>
+<text x="861" y="829" text-anchor="end" font-size="14" font-weight="400" fill="#172633">1,400.07</text>
+<rect x="592" y="837" width="191.917" height="11" fill="#14875F"/>
+<text x="861" y="847" text-anchor="end" font-size="14" font-weight="400" fill="#172633">1,399.47</text>
+<text x="940" y="838" text-anchor="end" font-size="14" font-weight="700" fill="#172633">−0.04%</text>
+</g>
+<path d="M584 76L584 857" stroke="#D5E1E9"/>
+<path d="M12 857L948 857" stroke="#BCCDD7"/>
+<text x="18" y="881" text-anchor="start" font-size="14" font-weight="400" fill="#435568">Change compares the branch with main. Other work on the same computer can affect small differences.</text>
+</g></svg>

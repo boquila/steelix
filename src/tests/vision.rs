@@ -1,4 +1,5 @@
 use super::*;
+use crate::backend::{Executable, ImportedPlan, Plan};
 
 fn with_ints(mut node: Node, name: &str, values: &[i64]) -> Node {
     node.attrs.push(Attr {
@@ -266,6 +267,8 @@ fn hard_swish_requires_exact_parameters_and_private_gate() {
     for (alpha, beta, visible) in [
         (0.2, 0.5, false),
         (1. / 6., 0.4, false),
+        (f32::from_bits(0x3e2a_aaad), 0.5, false),
+        (1. / 6., 0.5f32.next_up(), false),
         (1. / 6., 0.5, true),
     ] {
         let mut gate = node("HardSigmoid", &["x"], &["h"]);
@@ -315,6 +318,201 @@ fn overlapping_strides_preserve_channels_and_batches() -> crate::Result<()> {
     Ok(())
 }
 
+struct Limited<B>(B, usize, u64);
+impl<B: Backend> Backend for Limited<B> {
+    fn image_workspace(&self) -> u64 {
+        self.2
+    }
+    fn image_input_limit(&self) -> usize {
+        self.1
+    }
+    fn compile(&self, plan: &Plan) -> crate::Result<Box<dyn Executable>> {
+        self.0.compile(plan)
+    }
+    fn compile_imported(&self, plan: ImportedPlan) -> crate::Result<Box<dyn Executable>> {
+        self.0.compile_imported(plan)
+    }
+}
+
+fn declare_single_channel_output(bytes: &[u8]) -> crate::Result<Vec<u8>> {
+    let mut m = Model::decode(bytes)?;
+    let graph = m.graph.as_mut().unwrap();
+    let mut ty = graph.inputs[0].ty.clone().unwrap();
+    let shape = ty.tensor.as_mut().unwrap().shape.as_mut().unwrap();
+    shape.dims.remove(1);
+    graph.outputs[0].ty = Some(ty);
+    Ok(m.encode_to_vec())
+}
+
+fn check_image_tiles<B: Backend + 'static>(
+    backend: impl Fn() -> B,
+    cases: &[(usize, usize, usize)],
+) -> crate::Result<()> {
+    // Two results exceed the minimum pinned readback size.
+    let bytes = model(
+        &[1, 1, 128, 259],
+        vec![
+            node("Conv", &["x", "w"], &["z"]),
+            node("Reshape", &["z", "shape"], &["y"]),
+        ],
+        vec![
+            floats("w", &[1, 1, 1, 1], &[2.]),
+            integers("shape", &[1, 128, 259]),
+        ],
+        &["y"],
+    );
+    let bytes = declare_single_channel_output(&bytes)?;
+    let open = |batch: usize, declared: usize, cap: usize| {
+        Session::builder()
+            .with_backend(Limited(backend(), 4 * 128 * 259 * cap, 0))
+            .with_batch_size(batch)
+            .with_input_shape([declared, 1, 128, 259])
+            .commit_from_memory(&bytes)
+    };
+    for &(batch, cap, tile) in cases {
+        let mut s = open(batch, batch, cap)?;
+        assert_eq!(s.execution_batch_size(), tile);
+        for offset in [0., -3.] {
+            let x: Vec<_> = (0..batch * 128 * 259).map(|i| i as f32 + offset).collect();
+            let y = s.infer(&x)?;
+            assert_eq!(y[0].shape(), [batch, 128, 259]);
+            assert!(y[0].as_slice().iter().zip(x).all(|(&y, x)| y == 2. * x));
+        }
+    }
+    assert!(open(8, 2, 3).is_err());
+    Ok(())
+}
+
+#[test]
+fn fixed_tiles_keep_single_sample_extents_and_reductions() -> crate::Result<()> {
+    let attr = |name: &str, i| Attr {
+        name: name.into(),
+        i,
+        ..Default::default()
+    };
+    for kind in ["Size", "Shape", "Reshape"] {
+        let mut nodes = vec![node("Conv", &["x", "w"], &["z"])];
+        if kind == "Reshape" {
+            // Inferring the width from two images would mix their softmax rows.
+            nodes.push(node("Reshape", &["z", "matrix"], &["rows"]));
+            let mut norm = node("Softmax", &["rows"], &["shifted"]);
+            norm.attrs.push(attr("axis", 1));
+            nodes.push(norm);
+        } else {
+            // Both the element count and the leading dimension are observable.
+            let mut extent = node(kind, &["z"], &["extent"]);
+            if kind == "Shape" {
+                extent.attrs.push(attr("end", 1));
+            }
+            let mut cast = node("Cast", &["extent"], &["offset"]);
+            cast.attrs.push(attr("to", 1));
+            nodes.extend([extent, cast, node("Add", &["z", "offset"], &["shifted"])]);
+        }
+        nodes.push(node("Reshape", &["shifted", "output"], &["y"]));
+        let bytes = model(
+            &[1, 1, 2, 3],
+            nodes,
+            vec![
+                floats("w", &[1, 1, 1, 1], &[2.]),
+                integers("matrix", &[2, -1]),
+                integers("output", &[1, 2, 3]),
+            ],
+            &["y"],
+        );
+        let bytes = declare_single_channel_output(&bytes)?;
+        let mut single = Session::from_memory(&bytes)?;
+        let mut tiled = Session::builder()
+            .with_backend(Limited(Cpu::default(), 3 * 6 * size_of::<f32>(), 0))
+            .with_batch_size(8)
+            .with_input_shape([8, 1, 2, 3])
+            .commit_from_memory(&bytes)?;
+        assert_eq!(tiled.execution_batch_size(), 2, "{kind}");
+        let x: Vec<_> = (0..48).map(|i| (i % 13) as f32 * 0.125).collect();
+        let out = tiled.infer(&x)?;
+        assert_eq!(out[0].shape(), [8, 2, 3]);
+        for (src, dst) in x
+            .as_chunks::<6>()
+            .0
+            .iter()
+            .zip(out[0].as_slice().as_chunks::<6>().0)
+        {
+            assert_eq!(dst, single.infer(src)?[0].as_slice(), "{kind}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn fixed_tiles_bound_the_combined_table_and_image() -> crate::Result<()> {
+    // The two outputs together fit a two-channel input exactly. With one
+    // channel the same results exceed the limit and keep the original batch.
+    // Four one-channel feature maps occupy 240 bytes. At the workspace
+    // boundary, the full batch avoids an extra copy of the image result.
+    for (channels, workspace, expected) in [(2, 239, 4), (2, 240, 8), (1, 239, 8)] {
+        let bytes = model(
+            &[1, channels, 3, 5],
+            vec![
+                node("Conv", &["x", "w"], &["z"]),
+                node("Reshape", &["z", "shape"], &["table"]),
+                node("Relu", &["z"], &["image"]),
+            ],
+            vec![
+                floats("w", &[1, channels, 1, 1], &[1., -1.][..channels as usize]),
+                integers("shape", &[1, 3, 5]),
+            ],
+            &["table", "image"],
+        );
+        let mut m = Model::decode(declare_single_channel_output(&bytes)?.as_slice())?;
+        let g = m.graph.as_mut().unwrap();
+        let mut ty = g.inputs[0].ty.clone().unwrap();
+        ty.tensor.as_mut().unwrap().shape.as_mut().unwrap().dims[1].value = Some(1);
+        g.outputs[1].ty = Some(ty);
+        let words = channels as usize * 15;
+        for _ in 0..2 {
+            let bytes = m.encode_to_vec();
+            let mut plain = Session::from_memory(&bytes)?;
+            let mut tiled = Session::builder()
+                .with_backend(Limited(
+                    Cpu::default(),
+                    4 * words * size_of::<f32>(),
+                    workspace,
+                ))
+                .with_batch_size(8)
+                .commit_from_memory(&bytes)?;
+            assert_eq!(tiled.execution_batch_size(), expected);
+            let x: Vec<_> = (0..8 * words).map(|i| (i % 23) as f32 - 11.).collect();
+            let y = tiled.infer(&x)?;
+            for (i, src) in x.chunks_exact(words).enumerate() {
+                let reference = plain.infer(src)?;
+                for j in 0..2 {
+                    assert_eq!(y[j].shape()[0], 8);
+                    assert_eq!(
+                        &y[j].as_slice()[15 * i..15 * (i + 1)],
+                        reference[j].as_slice()
+                    );
+                }
+            }
+            m.graph.as_mut().unwrap().outputs.reverse();
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn fixed_image_tiles_preserve_input_shape_checks_and_order() -> crate::Result<()> {
+    check_image_tiles(
+        Cpu::default,
+        &[(1, 2, 1), (8, 0, 8), (8, 3, 2), (8, 5, 4), (5, 2, 5)],
+    )
+}
+
+#[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
+#[test]
+#[ignore = "requires an NVIDIA CUDA device"]
+fn fixed_image_tiles_replay_changing_inputs_on_cuda() -> crate::Result<()> {
+    check_image_tiles(|| crate::cuda::Cuda, &[(8, 3, 2), (8, 5, 4)])
+}
+
 fn dense_image_batch(
     backend: impl Backend + 'static,
     channels: i64,
@@ -354,6 +552,14 @@ fn dense_image_batch(
 fn dense_image_batches_keep_sample_order() -> crate::Result<()> {
     dense_image_batch(Cpu::default(), 16, 3, 3)?;
     dense_image_batch(Cpu::default(), 64, 3, 1)
+}
+
+#[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
+#[test]
+#[ignore = "requires an NVIDIA CUDA device"]
+fn dense_image_batches_keep_sample_order_on_cuda() -> crate::Result<()> {
+    dense_image_batch(crate::cuda::Cuda, 64, 4, 4)?;
+    dense_image_batch(crate::cuda::Cuda, 64, 8, 4)
 }
 
 #[test]

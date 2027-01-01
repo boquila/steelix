@@ -11,7 +11,7 @@ import urllib.request
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[1]
-CACHE = REPO / "target/ultralytics"
+CACHE = REPO / ".steelix-local/data/ultralytics"
 REVISION = "8dae36952d506a974f9b4def561de247bb23df83"
 URL = "https://github.com/ultralytics/inference.git"
 WEIGHTS = "https://github.com/ultralytics/assets/releases/download/v8.4.0/"

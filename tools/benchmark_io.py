@@ -1,8 +1,12 @@
 """Shared file formats for the benchmark runners and reports."""
 
 import csv
+import gzip
+from io import StringIO
 import json
 import os
+from pathlib import Path
+from tempfile import NamedTemporaryFile
 
 
 def runner_env():
@@ -66,3 +70,36 @@ def write_csv(out, rows):
     writer = csv.DictWriter(out, fieldnames=columns, lineterminator="\n")
     writer.writeheader()
     writer.writerows(rows)
+
+
+def save_bytes(path, body):
+    """Leave identical data untouched. Never expose a partially written study."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.is_file():
+        old = path.read_bytes()
+        if path.suffix == ".gz":
+            old = gzip.decompress(old)
+        if old.replace(b"\r\n", b"\n") == body:
+            return path
+    tmp = NamedTemporaryFile(dir=path.parent, delete=False)
+    try:
+        with tmp:
+            tmp.write(gzip.compress(body, mtime=0) if path.suffix == ".gz" else body)
+        Path(tmp.name).replace(path)
+    finally:
+        Path(tmp.name).unlink(missing_ok=True)
+    return path
+
+
+def save_csv(path, rows):
+    out = StringIO()
+    write_csv(out, rows)
+    return save_bytes(path, out.getvalue().encode())
+
+
+def save_study(data, path):
+    if path.suffix == ".gz":
+        raw = json.dumps(data, separators=(",", ":"), allow_nan=False)
+    else:
+        raw = json.dumps(data, indent=2, allow_nan=False) + "\n"
+    return save_bytes(path, raw.encode())

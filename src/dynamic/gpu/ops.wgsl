@@ -231,7 +231,9 @@ fn prepare_ops(op: u32) {
             t.dims = b.dims;
         }
         case OP_Transpose: {
-            if attr(10u) != 0 && attr(10u) != i32(a.rank) { fail(); return; }
+            // Bit 10 distinguishes an explicit empty permutation from omitted axes.
+            let has_perm = attr(10u) != 0 || (attr(7u) & 1024) != 0;
+            if has_perm && attr(10u) != i32(a.rank) { fail(); return; }
             var mask = 0u;
             for (var j = 0u; j < a.rank; j++) {
                 let d = ops_perm(a.rank, j);
