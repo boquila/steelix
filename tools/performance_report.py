@@ -673,8 +673,8 @@ def throughput_notes(results, models):
         gpu = [pair for panel, pair in rows if panel == "GPU"]
         best = sum(pair["ort_cuda"]["samples_per_second"] == latency_plot.best_ort_rate(pair, ort_cuda=True)
                    for pair in gpu)
-        text += (" Each GPU comparison uses ONNX Runtime’s fastest backend for that model and batch. "
-                 f"CUDA was fastest in {best}/{len(gpu)} cases.")
+        text += (" Each Steelix GPU result is compared with the fastest ONNX Runtime GPU backend "
+                 f"for that model and batch. ONNX Runtime CUDA was its fastest option in {best}/{len(gpu)} cases.")
     elif latency_plot.has_windows(results):
         text += " GPU speed uses the faster WebGPU median. Batching scores both APIs."
     if missing := sum(r.get("status") == "missing" for _, p in rows for r in p.values()):
@@ -904,11 +904,15 @@ def document(results):
     if changed:
         separate += f" YOLO batches {', '.join(changed)} matched the graph, IR and opsets despite different file hashes."
     batches = ", ".join(str(b) for b in m["batch_sizes"])
+    if cuda_links:
+        cuda_links += " · [CUDA details](cuda.md) · [Losses, ties and gaps](gate-findings.json)"
     return f"""# Switching from ONNX Runtime to Steelix
 
 {speed}
 
 {cuda_lead}Five models · Batch sizes {batches} · {host["cpu"]} · {m["threads"]} threads each · {host.get("ort_gpu", "GPU unavailable")}
+
+[Setup and fairness](#setup) · [Raw data](#reproduce) · [All metrics](#all-metrics)
 
 ![Inputs per second and gain](assets/performance-overview.png)
 
@@ -943,10 +947,10 @@ def document(results):
 
 {accuracy}
 
-{differences}<details>
+<details>
 <summary>Error limits and all measured differences</summary>
 
-The reference was ONNX Runtime {data["reference"]} CPU per image or audio clip and per batch of text. The absolute error limit was `0.0001 × (1 + abs(reference))`. Each 768-value token vector, including padding, also had to meet the corresponding root mean square error limit and cosine similarity ≥ 0.9999999.
+{differences}The reference was ONNX Runtime {data["reference"]} CPU per image or audio clip and per batch of text. The absolute error limit was `0.0001 × (1 + abs(reference))`. Each 768-value token vector, including padding, also had to meet the corresponding root mean square error limit and cosine similarity ≥ 0.9999999.
 
 ![Output errors](assets/performance-accuracy.png)
 

@@ -1,10 +1,12 @@
 # Switching from ONNX Runtime to Steelix
 
-**Steelix processed more inputs per second than ONNX Runtime in 15/15 CPU cases, 15/15 WGPU cases and 15/15 CUDA cases.** Each GPU comparison uses ONNX Runtime’s fastest backend for that model and batch. CUDA was fastest in 11/15 cases.
+**Steelix processed more inputs per second than ONNX Runtime in 15/15 CPU cases, 15/15 WGPU cases and 15/15 CUDA cases.** Each Steelix GPU result is compared with the fastest ONNX Runtime GPU backend for that model and batch. ONNX Runtime CUDA was its fastest option in 11/15 cases.
 
 Steelix CUDA passed 15/15 [output checks](#output-differences). ONNX Runtime CUDA exceeded the CPU reference limits in 15/15 cases. It used CPU operations in 9/15 cases. Its defaults allow lower-precision TF32 arithmetic.
 
 Five models · Batch sizes 1, 4, 8 · AMD Ryzen 9 9950X3D 16-Core Processor · 8 threads each · NVIDIA GeForce RTX 5080
+
+[Setup and fairness](#setup) · [Raw data](#reproduce) · [All metrics](#all-metrics)
 
 ![Inputs per second and gain](assets/performance-overview.png)
 
@@ -48,14 +50,14 @@ Rust and AddressSanitizer counts overlap. Drivers and custom allocators can bypa
 
 **Steelix CUDA** · 795 individual token values exceeded tolerance. Every token passed when checked as a vector.
 
+<details>
+<summary>Error limits and all measured differences</summary>
+
 **ONNX Runtime CUDA vs the CPU reference** · Each batch counts separately.
 
 - **YOLO26n-seg** · 3 boxes crossed the 0.001 score cutoff and 2 changed top class. These counts can overlap. At least one raw value exceeded tolerance for all 1,631 boxes that reached the cutoff on either backend.
 - **Classification** · Top labels matched for all 13 SpeciesNet and all 13 Perch predictions.
 - **Embeddings** · The lowest cosine similarity for DINOv3 images, Perch audio and EmbeddingGemma sentences was 0.9999970 (1 means identical direction). For individual tokens, all 1,664 vectors exceeded the error limit, including padding.
-
-<details>
-<summary>Error limits and all measured differences</summary>
 
 The reference was ONNX Runtime 1.27.0 CPU per image or audio clip and per batch of text. The absolute error limit was `0.0001 × (1 + abs(reference))`. Each 768-value token vector, including padding, also had to meet the corresponding root mean square error limit and cosine similarity ≥ 0.9999999.
 
@@ -92,7 +94,7 @@ Both runtimes used the same ONNX graphs, inputs, GPU and driver. Timings include
 
 ## Reproduce
 
-[Trials](performance-comparison.csv) · [Raw measurements](performance-comparison.json) · [CUDA trials](cuda-five.json.gz) · [CUDA measurements](cuda-measurements.csv.gz) · [Models and inputs](../tools/study.json)
+[Trials](performance-comparison.csv) · [Raw measurements](performance-comparison.json) · [CUDA trials](cuda-five.json.gz) · [CUDA measurements](cuda-measurements.csv.gz) · [CUDA details](cuda.md) · [Losses, ties and gaps](gate-findings.json) · [Models and inputs](../tools/study.json)
 
 [Previous study · 2026-12-28 · Includes raw JSON and CSV](https://github.com/boquila/steelix/blob/47c3d6e4fe4c8d1d8ddd3dfd98ff3264285dde95/docs/performance-comparison.md)
 

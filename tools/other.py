@@ -339,7 +339,7 @@ def _cuda_notes(cases):
         return ", ".join(f"{date} [{rev[:8]}](https://github.com/boquila/steelix/commit/{rev})"
                          for date, rev in runs)
 
-    links = (f"- [Steelix CUDA](steelix-cuda.json.gz) · {origin('cuda')} · standalone feature build\n"
+    links = (f"- [Steelix CUDA](steelix-cuda.json.gz) · {origin('cuda')} · steelix-bench\n"
              f"- [ONNX Runtime CUDA](ort-cuda.json.gz) · {origin('ort_cuda')} · defaults allow lower-precision TF32\n"
              "- [CUDA CSV](cuda-measurements.csv.gz)\n")
     return placement, audit, links
@@ -392,7 +392,7 @@ def document(results, models):
 
 {lead}
 
-Both runtimes used the same model file, inputs and batch size. Timings include cases with [output differences](#accuracy).
+Both runtimes used the same model file, inputs and batch size. Timings include cases with [output differences](#accuracy). [Setup and raw data](#measurements)
 
 | Steelix | ONNX Runtime | Both passed output checks ↑ |
 | --- | --- | --- |

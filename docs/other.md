@@ -2,7 +2,7 @@
 
 **Steelix processed more inputs per second in 84/84 comparisons.** ONNX Runtime CUDA was faster than Steelix WGPU (Vulkan) on Whisper encoder (batches 1, 4, 8), Kokoro (batch 1).
 
-Both runtimes used the same model file, inputs and batch size. Timings include cases with [output differences](#accuracy).
+Both runtimes used the same model file, inputs and batch size. Timings include cases with [output differences](#accuracy). [Setup and raw data](#measurements)
 
 | Steelix | ONNX Runtime | Both passed output checks ↑ |
 | --- | --- | --- |
@@ -54,7 +54,7 @@ The counters overlap. Rust counts only the wrapper for ONNX Runtime.
 The [models and inputs](../tools/study.json) ran on the same machine and driver. Each of 3 trials used 10 warm-ups and 100 timed calls. Kokoro generated one phrase. Decoders generated one token from cache.
 
 - [CPU, WGPU and WebGPU](other.json.gz) · [CSV](other.csv) · 2026-12-27, 2026-12-28 · [7ba62e02](https://github.com/boquila/steelix/commit/7ba62e02cc5a99bd493bff7ebacb86eafec7fab7)
-- [Steelix CUDA](steelix-cuda.json.gz) · 2027-01-01 [ee897c78](https://github.com/boquila/steelix/commit/ee897c788b2cfdf5288893dfaeffb8667cc93d6d) · standalone feature build
+- [Steelix CUDA](steelix-cuda.json.gz) · 2027-01-01 [ee897c78](https://github.com/boquila/steelix/commit/ee897c788b2cfdf5288893dfaeffb8667cc93d6d) · steelix-bench
 - [ONNX Runtime CUDA](ort-cuda.json.gz) · 2026-12-30 [880747f4](https://github.com/boquila/steelix/commit/880747f46fa80145a6b809291066813fb3d4fe9c) · defaults allow lower-precision TF32
 - [CUDA CSV](cuda-measurements.csv.gz)
 

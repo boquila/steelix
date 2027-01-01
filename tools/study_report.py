@@ -875,7 +875,7 @@ def render(records, directory, profiles_file=None):
 
 {headline}
 
-Each case is one model and batch size. Both runtimes used identical graphs and inputs on the same PC. A paired lead requires passing checks, a faster result every trial and at least 1.10× median speedup.
+Each case is one model and batch size. Both runtimes used identical graphs and inputs on the same PC. A paired lead requires passing checks, a faster result every trial and at least 1.10× median speedup. [Setup and raw data](#setup-and-data)
 
 {exceptions}
 

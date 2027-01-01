@@ -4,7 +4,7 @@
 - **Steelix WGPU (Vulkan)** led ONNX Runtime WebGPU (Vulkan) in 144/144 paired cases. 18 unavailable.
 - **Steelix CUDA** had lower median latency than ONNX Runtime CUDA in 160/162 cases, timed separately. **Both runtimes passed output checks in 10/162.**
 
-Each case is one model and batch size. Both runtimes used identical graphs and inputs on the same PC. A paired lead requires passing checks, a faster result every trial and at least 1.10× median speedup.
+Each case is one model and batch size. Both runtimes used identical graphs and inputs on the same PC. A paired lead requires passing checks, a faster result every trial and at least 1.10× median speedup. [Setup and raw data](#setup-and-data)
 
 Both runtimes exceeded tolerance on CAI UK YOLO10x, CAI UK YOLO26x. On four photos, CPU and Vulkan agreed on detections scoring ≥0.001. ONNX Runtime CPU optimizations also shifted lower scores.
 
