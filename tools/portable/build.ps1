@@ -30,12 +30,10 @@ $compact = $env:STEELIX_BENCH_COMPACT -eq '1'
 if (!$IsMacOS -and !$compact) {
     # Only the packaging machine needs pip. The executable carries the
     # provider, CUDA runtime, cuBLAS and cuDNN next to its CUDA workers.
-    $packages = @('nvidia-cuda-nvrtc==13.5.79')
+    $packages = @('nvidia-cuda-nvrtc==13.5.79', 'nvidia-curand==10.4.5.76',
+                  'nvidia-cufft==12.5.0.65', 'nvidia-nvjitlink==13.5.79')
     if (!$IsWindows -or !$env:STEELIX_BENCH_CUDA_LIBS) {
         $packages += @('nvidia-cuda-runtime==13.5.76', 'nvidia-cublas==13.11.0.59', 'nvidia-cudnn-cu13==9.28.1.4')
-    }
-    if ($IsLinux) {
-        $packages += @('nvidia-cufft==12.5.0.65', 'nvidia-nvjitlink==13.5.79')
     }
     python -m pip install --no-deps --only-binary=:all: --no-cache-dir @packages
     python tools/portable/native.py cuda
