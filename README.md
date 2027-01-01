@@ -16,6 +16,17 @@ Both CUDA backends ran separately on the same RTX 5080, driver, models and input
 
 ## Case studies
 
+**[Steelix CUDA vs ONNX Runtime CUDA · 520 additional cases](https://github.com/boquila/steelix/blob/98eb30358023781d16caed530eb648e2a36d115b/docs/cuda-study.md)** · [Download interactive plots](https://github.com/boquila/steelix/raw/98eb30358023781d16caed530eb648e2a36d115b/docs/cuda-study.html) · [All measurements](https://github.com/boquila/steelix/raw/98eb30358023781d16caed530eb648e2a36d115b/docs/cuda-study.csv.gz)
+
+Steelix CUDA led on throughput in 517 cases. Only 29 passed both runtimes’ CPU reference checks. Steelix led in all 29.
+
+<details>
+<summary>CUDA throughput, latency, memory and allocation results by study</summary>
+
+[![Steelix CUDA and ONNX Runtime CUDA on an RTX 5080. Higher throughput and lower time, memory use and allocations are better.](https://raw.githubusercontent.com/boquila/steelix/98eb30358023781d16caed530eb648e2a36d115b/docs/assets/cuda-study.svg)](https://github.com/boquila/steelix/blob/98eb30358023781d16caed530eb648e2a36d115b/docs/cuda-study.md)
+
+</details>
+
 [BoquilaHub · 54 models](https://github.com/boquila/steelix/blob/main/docs/hub.md) · [Ultralytics · 110 models](https://github.com/boquila/steelix/blob/main/docs/ultralytics.md) ([plot](https://raw.githubusercontent.com/boquila/steelix/main/docs/assets/ultralytics-all.svg)) · [Other · 10 models](https://github.com/boquila/steelix/blob/main/docs/other.md)
 
 <details>
