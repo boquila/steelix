@@ -33,12 +33,15 @@ def counts(path, title, caption, keys, columns, rows, *, pairs=False):
     from matplotlib import pyplot as plt
     from matplotlib.patches import Patch
 
+    cuda = pairs and any(heading == "CUDA" for heading, _ in rows)
     height = 1.65 + len(keys)*.48
-    fig, ax = plt.subplots(figsize=(13, height))
+    fig, ax = plt.subplots(figsize=(18 if cuda else 13, height))
     fig.subplots_adjust(left=.20, right=.985, bottom=.38/height, top=1-1.32/height)
     fig.text(.017, 1-.34/height, title, weight="bold", color=INK, fontsize=17)
     fig.text(.017, 1-.75/height, caption, fontsize=10.5, color=MUTED)
-    panels = bar_keys("WGPU/Vulkan", "WebGPU/Vulkan", False) if pairs else {}
+    panels = bar_keys("WGPU/Vulkan", "WebGPU/Vulkan", False, cuda=cuda, ort_cuda=cuda) if pairs else {}
+    if cuda:
+        panels["CUDA"] = {"steelix": panels["GPU"].pop("cuda"), "ort": panels["GPU"].pop("ort_cuda")}
     legend = [entry for panel in panels.values() for entry in panel.values()]
     legend += [(name, color) for k, name, color in columns if k not in panels.get("CPU", {})]
     fig.legend(handles=[Patch(color=c, label=name) for name, c in legend],
@@ -57,7 +60,8 @@ def counts(path, title, caption, keys, columns, rows, *, pairs=False):
             ax.text(x+bar+(j-.5)*col, -.77, name, ha="center", color=INK, size=9.5, weight="bold")
         for i, (metric, label) in enumerate(keys.items()):
             if section == 0:
-                ax.text(-.225, i, label, va="center", color=INK, size=11, weight="bold")
+                color = COLORS[metric] if metric in ("cuda", "ort_cuda") else INK
+                ax.text(-.225, i, label, va="center", color=color, size=11, weight="bold")
                 if i:
                     ax.axhline(i-.5, xmin=-.226, color="#e5ebef", linewidth=.7, clip_on=False)
             tallies = values[metric]
@@ -84,7 +88,7 @@ def outcomes(results, cases, assets):
     cpu = totals["CPU"]
     counts(assets/"ultralytics-metrics.png", "Which runtime leads?",
            f"{cpu['samples_per_second'].total()} comparisons per bar, {cpu['batch_scaling'].total()} for scaling"
-           "    ·    Empty = fresh shader cache    ·    ORT = ONNX Runtime",
+           "    ·    Empty = fresh Vulkan shader cache    ·    ORT = ONNX Runtime",
            METRICS, columns, totals.items(), pairs=True)
 
     statuses = [("within tolerance", "Match", COLORS["steelix"]),
@@ -95,14 +99,38 @@ def outcomes(results, cases, assets):
     names = {"steelix-cpu": "Steelix CPU", "steelix-vulkan": "Steelix WGPU (Vulkan)",
              "ort-vulkan": "ORT WebGPU (Vulkan)"}
     data = {s: Counter(quality(g) for k, g in cases.items() if k[2] == s) for s in names}
+    reference = "ONNX Runtime CPU reference"
+    if "CUDA" in totals:
+        reference = "ONNX Runtime CPU 1.27 for ORT CUDA, 1.31 elsewhere"
+        names.update(cuda="Steelix CUDA", ort_cuda="ORT CUDA")
+        for side in ("cuda", "ort_cuda"):
+            data[side] = Counter(cuda_quality(pair[side]) for _, groups in results
+                                 for device, _, pair in groups if device == "GPU")
     counts(assets/"ultralytics-accuracy.png", "Output checks",
-           "Reference   ·   ONNX Runtime CPU    ·    ¹ Low scores also varied in the CPU control. Prediction Δ includes a single changed pixel.",
+           f"{reference}    ·    ¹ Low scores varied in the CPU control. Prediction Δ includes one changed pixel.",
            names, statuses, [("Model and batch pairs", data)])
 
 
+def cuda_quality(row):
+    """Only credit low-score instability when this run has its own CPU control."""
+    if row.get("status") == "missing" or not row.get("outputs"):
+        return "missing"
+    group = {("verify", 1): row}
+    if control := row.get("unoptimized_cpu_outputs"):
+        group["control", 1] = {"outputs": control}
+    return quality(group)
+
+
 def catalog(results, labels, assets, study="Ultralytics"):
-    paired(results, labels, assets/"ultralytics-all.svg", throughput=True,
-           study=f"{study}   ·   {len(results)} models")
+    """Keep all six rates in the searchable chart, including flagged CUDA timings."""
+    title = f"{study}   ·   {len(results)} models"
+    cuda = [pair for _, groups in results for device, _, pair in groups
+            if device == "GPU" and all(pair.get(k, {}).get("samples_per_second") is not None
+                                       for k in ("cuda", "ort_cuda"))]
+    if cuda:
+        passed = sum(pair["cuda"]["outputs_valid"] and pair["ort_cuda"]["outputs_valid"] for pair in cuda)
+        title += f"   ·   Both CUDA checks passed in {passed}/{len(cuda)} cases"
+    paired(results, labels, assets/"ultralytics-all.svg", throughput=True, study=title)
 
 
 def cache_rows(results):
@@ -117,7 +145,7 @@ def cache_rows(results):
             empty = {
                 rt: r if r.get("status") == "missing" else dict(r, load_ms=r["cold_load_ms"], load_first_ms=r["cold_first_ms"],
                          ram=r["cold_ram_mib"], vram=r["cold_vram_mib"], median_ms=None)
-                for rt, r in pair.items()
+                for rt, r in pair.items() if rt in ("steelix", "ort")
             }
             lines.append((device, f"{batch} · Shared", pair))
             lines.append((device, f"{batch} · Empty", empty))
@@ -126,6 +154,9 @@ def cache_rows(results):
 
 
 def render(results, labels, comparison, cases, assets):
+    import cuda_plots
+
+    results = cuda_plots.augment(results, "ultralytics")
     parts = tasks(results)
     names, rows = overview(parts)
     api, _ = gpu_backends(rows)
@@ -137,7 +168,11 @@ def render(results, labels, comparison, cases, assets):
     performance_report.overview(startup, assets/"ultralytics-load.png", startup=True, models=names, aggregate=True)
     batch_scaling.suite_chart(rows, names, api, assets/"ultralytics-batching.png")
     other_names, series = comparison
-    paired(series, other_names, assets/"ultralytics-studies.png", throughput=True, study="Case studies", aggregate=True)
+    title = ("Case studies · Steelix CUDA splits some Hub batches"
+             if any("cuda" in pair for _, groups in series for _, _, pair in groups)
+             else "Case studies · CPU and Vulkan")
+    paired(series, other_names, assets/"ultralytics-studies.png", throughput=True,
+           study=title, aggregate=True)
     for task, group in parts.items():
         paired(group, labels, assets/f"ultralytics-{task}.png", throughput=True, study=TASKS[task])
         paired(group, labels, assets/f"ultralytics-{task}-tails.png", throughput=False, study=TASKS[task])
@@ -151,5 +186,5 @@ def render(results, labels, comparison, cases, assets):
         series = startup if suffix == "memory" else rows
         performance_report.chart(series, [(k, t, ",.2f") for k, t in columns], title + "   ↓   Lower is better",
                                  "Arithmetic means by task    ·    Rust and ASan counts overlap." if suffix == "allocations"
-                                 else "WGPU vs WebGPU on Vulkan   ·   Shared or empty shader cache   ·   Means include startup. VRAM samples can miss brief peaks.",
+                                 else "Task means include startup. Empty marks a fresh Vulkan shader cache. Sampling can miss brief VRAM peaks.",
                                  assets/f"ultralytics-{suffix}.png", models=names)

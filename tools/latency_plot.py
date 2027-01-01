@@ -16,7 +16,14 @@ def best_ort_rate(pair, *, ort_cuda=False):
     """Keep the paired WebGPU baseline unless the overview includes ONNX Runtime CUDA."""
     providers = ("ort", "windows", "ort_cuda") if ort_cuda else ("ort", "windows")
     return max((r["samples_per_second"] for k, r in pair.items()
-                if k in providers and "samples_per_second" in r), default=None)
+                if k in providers and r.get("samples_per_second") is not None), default=None)
+
+
+def gain_baseline(pair, runtime, study):
+    """The five-model overview compares both Steelix GPUs with the fastest ORT GPU."""
+    if study and runtime == "cuda":
+        return pair.get("ort_cuda", {}).get("samples_per_second")
+    return best_ort_rate(pair, ort_cuda=not study)
 
 
 def milliseconds(value):
@@ -135,6 +142,20 @@ def cpu_placement_notes(results, models):
     return lines + describe("CUDA", placements("ort_cuda"))
 
 
+def cuda_differences(pairs, aggregate, throughput):
+    """Count only measured CUDA series. A group can contain several failed checks."""
+    counts = []
+    for key, name in (("cuda", "Steelix CUDA"), ("ort_cuda", "ONNX Runtime CUDA")):
+        rows = [p[key] for p in pairs if p.get(key, {}).get("samples_per_second") is not None]
+        failed = sum(r.get("outputs_valid") is False for r in rows)
+        if failed:
+            counts.append(f"{name} {failed}/{len(rows)}")
+    if not counts:
+        return ""
+    unit = "Group rows with a model outside CPU tolerance" if aggregate else "Cases outside CPU tolerance"
+    return "* " + unit + "   ·   " + "   ·   ".join(counts) + (". Gains include their timings." if throughput else ".")
+
+
 def paired(results, models, path, *, throughput, study=None, aggregate=False):
     from matplotlib import pyplot as plt
     from matplotlib.patches import Patch
@@ -143,10 +164,9 @@ def paired(results, models, path, *, throughput, study=None, aggregate=False):
 
     api, baseline = gpu_backends(results)
     windows = has_windows(results)
-    cuda = throughput and any("cuda" in pair for _, groups in results for _, _, pair in groups)
-    ort_cuda = throughput and not study and any(
-        "ort_cuda" in pair for _, groups in results for device, _, pair in groups if device == "GPU"
-    )
+    gpu = [pair for _, groups in results for device, _, pair in groups if device == "GPU"]
+    cuda = any("cuda" in pair for pair in gpu)
+    ort_cuda = any("ort_cuda" in pair for pair in gpu)
     keys = bar_keys(api, baseline, windows, cuda=cuda, ort_cuda=ort_cuda)
     if throughput:
         title = "Steelix vs ONNX Runtime"
@@ -165,6 +185,11 @@ def paired(results, models, path, *, throughput, study=None, aggregate=False):
                 subtitle = "Inputs per second   ↑   Higher is better    ·    Median batch time. Scale per model and backend. Gain uses the faster ONNX Runtime median."
             if aggregate:
                 subtitle = "Inputs per second   ↑   Higher is better    ·    Geometric means by group. Time is the median per batch. Each group and backend has its own scale."
+            if cuda or ort_cuda:
+                scope = "Geometric means per group" if aggregate else "Median time per batch"
+                web = "the faster WebGPU" if windows else "WebGPU"
+                subtitle = (f"Inputs per second   ↑   Higher is better    ·    {scope}. "
+                            f"Gains compare CPU with CPU, WGPU with {web} and CUDA with CUDA.")
             headings = ("Inputs/s", "Time (ms)", "Gain")
             columns = (1.42, 1.94, 2.37)
         host = results[0][0]["host"]
@@ -188,19 +213,24 @@ def paired(results, models, path, *, throughput, study=None, aggregate=False):
     top, row_height = {
         2: (1.83, .62), 3: (2.02, .87), 4: (2.19, .90), 5: (2.40, 1.10),
     }[len(keys["GPU"])]
-    marked = set()
-    if ort_cuda:
-        marked = {
-            (data["model"], batch)
-            for data, groups in results for device, batch, pair in groups
-            if device == "GPU" and pair.get("ort_cuda", {}).get("outputs_valid") is False
-            and "samples_per_second" in pair["ort_cuda"]
-        }
-    notes = cpu_placement_notes(results, models) if ort_cuda else []
-    if marked:
-        which = f"all {rows} cases" if len(marked) == rows and rows > 1 else "the marked cases"
-        notes.insert(0, f"* ONNX Runtime CUDA differed from ONNX Runtime CPU beyond the allowed error in {which}. "
-                        "Gains include their timings.")
+    differences = cuda_differences(gpu, aggregate, throughput)
+    notes = []
+    if study and (cuda or ort_cuda):
+        if differences:
+            top += .30
+        profiled = [p["ort_cuda"]["cpu_nodes"] for p in gpu
+                    if p.get("ort_cuda", {}).get("cpu_nodes") is not None]
+        if profiled:
+            unit = "group rows" if aggregate else "cases"
+            notes.append(f"ONNX Runtime CUDA used CPU operations in {sum(bool(v) for v in profiled)}/{len(profiled)} {unit}. "
+                         "The timings include those operations.")
+        notes.append("CUDA was measured separately. Each panel uses a separate scale per "
+                     + ("group." if aggregate else "model.") + " WebGPU timings include any CPU operations.")
+    else:
+        if differences:
+            notes.append(differences)
+        if ort_cuda:
+            notes.extend(cpu_placement_notes(results, models))
     bottom = 1 + .30 * len(notes)
     height = top + bottom + .02 + row_height * (rows + len(breaks))
     fig, axes = plt.subplots(1, 2, figsize=(14.8, height))
@@ -215,6 +245,8 @@ def paired(results, models, path, *, throughput, study=None, aggregate=False):
             frameon=False, ncol=2, fontsize=11, handlelength=1.4,
         )
     fig.text(0.012, 1 - 0.95 / height, subtitle, color=MUTED, size=11)
+    if study and differences:
+        fig.text(0.012, 1 - 1.24 / height, differences, color=MUTED, size=10.5)
     for ax, device in zip(axes, ("CPU", "GPU"), strict=True):
         ax.set_axisbelow(True)
         ax.spines[:].set_visible(False)
@@ -256,10 +288,9 @@ def paired(results, models, path, *, throughput, study=None, aggregate=False):
             selected = [g for g in groups if g[0] == device]
             scale = 1
             if study:
-                scale = max(
-                    r["samples_per_second"] if throughput else r["p99_ms"]
-                    for _, _, pair in selected for r in pair.values() if "samples_per_second" in r
-                )
+                field = "samples_per_second" if throughput else "p99_ms"
+                scale = max((r[field] for _, _, pair in selected for r in pair.values()
+                             if r.get(field) is not None), default=1) or 1
             if ax is axes[0]:
                 model, task, *_ = models[data["model"]]
                 if throughput and not study:
@@ -309,10 +340,11 @@ def paired(results, models, path, *, throughput, study=None, aggregate=False):
                     y = pos + offset
                     row = pair[runtime]
                     color = names[runtime][1]
-                    if "samples_per_second" not in row:
+                    if row.get("samples_per_second") is None:
                         ax.text(columns[0], y, "—", transform=ax.get_yaxis_transform(),
                                 ha="right", va="center", color=MUTED)
                         continue
+                    mark = "*" if runtime in ("cuda", "ort_cuda") and row.get("outputs_valid") is False else ""
                     if throughput:
                         rate = row["samples_per_second"]
                         ax.barh(y, rate / scale, height=width, color=color)
@@ -332,12 +364,11 @@ def paired(results, models, path, *, throughput, study=None, aggregate=False):
                                 capsize=3,
                                 lw=1,
                             )
-                        best = best_ort_rate(pair, ort_cuda=ort_cuda and device == "GPU")
-                        mark = "*" if runtime == "ort_cuda" and (data["model"], batch) in marked else ""
+                        best = gain_baseline(pair, runtime, study) if runtime in ("steelix", "cuda") else None
                         labels = (
                             f"{rate:.1f}{mark}",
                             detail,
-                            f"{rate/best-1:+.1%}" if runtime in ("steelix", "cuda") and best else "",
+                            f"{rate/best-1:+.1%}" if best else "",
                         )
                     else:
                         values = [
@@ -350,6 +381,7 @@ def paired(results, models, path, *, throughput, study=None, aggregate=False):
                             ax.barh(y, (value - left) / scale, left=left / scale, height=width, color=fill)
                             left = value
                         labels = [milliseconds(value) for value in values]
+                        labels[1] += mark
                         largest = 1 if study else max(largest, *values)
                     for x, label, name in zip(columns, labels, headings, strict=True):
                         if label:
@@ -371,22 +403,22 @@ def paired(results, models, path, *, throughput, study=None, aggregate=False):
         ax.set_ylim(pos - 0.5, -0.5)
     if windows:
         note += "   ·   D3D12 = Direct3D 12" + ("" if ort_cuda else " (Windows package)")
-    webgpu_cpu = any(c.get("cpu_ops") for data, _ in results
-                     for series in (data, data.get("windows_webgpu", {})) for c in series.get("checks", []))
-    if ort_cuda:
+    if ort_cuda and not study:
         if any("steelix_control" in data for data, _ in results):
             note += "   ·   Each CUDA backend ran separately. ONNX Runtime CUDA used default settings."
         else:
             note += "   ·   ONNX Runtime CUDA ran separately with default settings."
-        for index, line in enumerate(notes):
-            fig.text(0.012, (.15 + (len(notes) - index) * .30) / height, line, color=MUTED, size=10.5)
-    elif windows and webgpu_cpu:
+    elif windows and not ort_cuda and any(c.get("cpu_ops") for data, _ in results
+                                         for series in (data, data.get("windows_webgpu", {}))
+                                         for c in series.get("checks", [])):
         note += "   ·   WebGPU ran some operations on CPU."
-    elif study and not windows:
+    elif study and not (windows or cuda or ort_cuda):
         note += "   ·   WebGPU times include any CPU operations."
-    if any("samples_per_second" not in row for _, groups in results
+    if any(row.get("samples_per_second") is None for _, groups in results
            for _, _, pair in groups for row in pair.values()):
         note += "   ·   — Unavailable" if ort_cuda else "   ·   — GPU-only result unavailable"
+    for index, line in enumerate(notes):
+        fig.text(0.012, (.15 + (len(notes) - index) * .30) / height, line, color=MUTED, size=10.5)
     fig.text(0.012, 0.15 / height, note, color=MUTED, size=10.5)
     # Long catalogs stay searchable and sharp at any zoom.
     svg = str(path).endswith(".svg")

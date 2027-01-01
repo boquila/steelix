@@ -269,9 +269,23 @@ def chart(
     from matplotlib.transforms import blended_transform_factory
 
     ink, muted = latency_plot.INK, latency_plot.MUTED
-    windows = latency_plot.has_windows(results)
-    if windows:
-        runtimes = (*runtimes, "windows")
+    # Apply the runtime filter to every backend, including the ORT-only CPU pool.
+    present = {rt for _, groups in results for device, _, pair in groups if device == "GPU" for rt in pair}
+    windows = "ort" in runtimes and "windows" in present
+    cuda = "steelix" in runtimes and "cuda" in present
+    ort_cuda = "ort" in runtimes and "ort_cuda" in present
+    api, baseline = latency_plot.gpu_backends(results)
+    keys = latency_plot.bar_keys(api, baseline, windows, cuda=cuda, ort_cuda=ort_cuda)
+    for panel in keys.values():
+        for runtime in RUNTIMES:
+            if runtime not in runtimes:
+                panel.pop(runtime, None)
+    # Use legend order for every panel. Only Vulkan has empty shader cache rows.
+    results = [
+        (data, [(device, batch, {rt: pair[rt] for rt in keys[device] if rt in pair})
+                for device, batch, pair in groups])
+        for data, groups in results
+    ]
     # One common zero is easier to read than a column of identical labels.
     # A missing counter stays visible as a dash and cannot collapse the column.
     zeros = [
@@ -281,23 +295,29 @@ def chart(
             row.get(col[0], row["alloc"].get(col[0])) == 0
             for _, groups in results
             for _, _, pair in groups
-            for row in (pair[rt] for rt in runtimes if rt in pair)
+            for row in pair.values()
         )
     ]
     if len(zeros) == len(columns):
         zeros = []
     columns = [c for c in columns if c not in zeros]
-    count = sum(len(groups) for _, groups in results)
-    api, baseline = latency_plot.gpu_backends(results)
-    keys = latency_plot.bar_keys(api, baseline, windows)
+
+    def row_height(pair):
+        # Five GPU bars need more room than the two CPU bars or the Vulkan-only checks.
+        return 0.14 + 0.2 * (len(pair) if cuda or ort_cuda else len(keys["GPU"]))
+
+    legend = [Patch(color=color, label=label) for panel in keys.values() for label, color in panel.values()]
+    two_lines = len(legend) > 5
+    top = 2.12 if two_lines else 1.85
     bottom = 0.83
-    height = 1.99 + bottom + count * (0.14 + 0.2 * len(runtimes))
+    body = sum(row_height(pair) for _, groups in results for _, _, pair in groups)
+    height = top + 0.14 + bottom + body
     fig, grid = plt.subplots(1, len(columns), figsize=(14.8, height), squeeze=False)
     axes = grid[0]
     fig.subplots_adjust(
         left=0.277,
         right=0.985,
-        top=1 - 1.85 / height,
+        top=1 - top / height,
         bottom=bottom / height,
         wspace=0.16,
     )
@@ -305,10 +325,8 @@ def chart(
         0.014, 1 - 0.10 / height, title, size=18, weight="bold", va="top", color=ink
     )
     fig.text(0.014, 1 - 0.54 / height, caption, size=11, va="top", color=muted)
-    legend = [Patch(color=color, label=label) for panel in keys.values()
-              for rt, (label, color) in panel.items() if rt in runtimes]
     fig.legend(
-        handles=legend, loc="upper left", ncol=len(legend),
+        handles=legend, loc="upper left", ncol=ceil(len(legend) / 2) if two_lines else len(legend),
         frameon=False, borderpad=0, borderaxespad=0, handlelength=1.3,
         bbox_to_anchor=(.014, 1 - .97 / height), fontsize=10.4,
     )
@@ -320,7 +338,7 @@ def chart(
         ax.set_axisbelow(True)
         ax.set_yticks([])
         ax.tick_params(length=0, labelsize=9.5, colors=muted, pad=6)
-        ax.set_ylim(count - 0.5, -0.5)
+        ax.set_ylim(body, 0)
         ax.xaxis.set_major_locator(MaxNLocator(nbins=4))
         ax.ticklabel_format(axis="x", style="plain")
         largest = 0
@@ -328,11 +346,11 @@ def chart(
         for data, groups in results:
             scale = 1
             if per_model:
-                scale = max(row.get(field, 0) for _, _, pair in groups for row in pair.values()) or 1
+                scale = max(row.get(field) or 0 for _, _, pair in groups for row in pair.values()) or 1
             if ax is axes[0]:
                 ax.text(
                     0.014,
-                    pos + (len(groups) - 1) / 2,
+                    pos + sum(row_height(pair) for _, _, pair in groups) / 2,
                     data.get("plot_name", models[data["model"]][0]),
                     transform=blended_transform_factory(fig.transFigure, ax.transData),
                     va="center",
@@ -341,16 +359,18 @@ def chart(
                     weight="bold",
                 )
             for idx, (backend, batch, pair) in enumerate(groups):
+                step = row_height(pair)
+                center = pos + step / 2
                 if pos:
                     ax.axhline(
-                        pos - 0.5,
+                        pos,
                         color="#e5ebef" if idx else "#bdcbd5",
                         lw=0.7 if idx else 1.1,
                     )
                 if ax is axes[0]:
                     ax.text(
                         0.264,
-                        pos,
+                        center,
                         f"{'CPU' if backend == 'CPU' else 'Graphics'}   ·   B{batch}",
                         ha="right",
                         va="center",
@@ -360,11 +380,9 @@ def chart(
                         size=10.5,
                         color=muted,
                     )
-                order = [rt for rt in runtimes if rt in pair]
-                offsets, width = latency_plot.geometry(len(order))
-                for runtime, offset in zip(order, offsets, strict=True):
-                    y = pos + offset
-                    row = pair[runtime]
+                offsets, width = latency_plot.geometry(len(pair))
+                for (runtime, row), offset in zip(pair.items(), offsets, strict=True):
+                    y = center + offset * step
                     color = keys[backend][runtime][1]
                     if ax is axes[0]:
                         # Identify rows even when the value is zero or missing.
@@ -377,7 +395,7 @@ def chart(
                         if fmt == ",.2f":
                             label = label.rstrip("0").rstrip(".")
                         value /= scale
-                        ax.barh(y, value, height=width, color=color)
+                        ax.barh(y, value, height=width * step, color=color)
                         largest = max(largest, value)
                     ax.annotate(
                         label,
@@ -388,9 +406,12 @@ def chart(
                         size=10,
                         color=ink,
                     )
-                pos += 1
+                pos += step
         if largest:
-            ax.set_xlim(0, largest * (1.24 if len(columns) == 2 else 1.48))
+            margin = 1.24 if len(columns) == 2 else 1.48
+            if len(columns) >= 4 and (cuda or ort_cuda):
+                margin = 1.85  # Leave room for byte counts in narrow columns.
+            ax.set_xlim(0, largest * margin)
         if largest and not per_model:
             ax.grid(axis="x", color="#e2e8eb", lw=0.7)
             if largest < 0.01:
@@ -423,9 +444,10 @@ def accuracy_rows(results, models=MODELS):
             (DEVICES[c["backend"]], c["batch"], c["runtime"]): c["outputs"]
             for c in data["checks"] if "outputs" in c
         }
-        for check in data.get("windows_webgpu", {}).get("checks", []):
-            if "outputs" in check:
-                checks["GPU", check["batch"], "windows"] = check["outputs"]
+        for source, runtime in (("windows_webgpu", "windows"), ("cuda", "cuda"), ("ort_cuda", "ort_cuda")):
+            for check in data.get(source, {}).get("checks", []):
+                if "outputs" in check:
+                    checks["GPU", check["batch"], runtime] = check["outputs"]
         parts = [(None, models[data["model"]][0])]
         if data["model"] == "embeddinggemma-300m":
             parts = [
@@ -437,19 +459,24 @@ def accuracy_rows(results, models=MODELS):
             for device, batch, pair in groups:
                 errors = {}
                 for runtime, metrics in pair.items():
-                    if metrics.get("status") == "missing":
+                    # Preserve recorded CUDA totals, including unavailable mean errors.
+                    # EmbeddingGemma still needs its two separate output checks.
+                    if metrics.get("status") == "missing" or (output is None and "max_error" in metrics):
                         errors[runtime] = metrics
                         continue
+                    recorded = metrics.get("outputs") or checks[device, batch, runtime]
                     outputs = [
                         o
-                        for o in checks[device, batch, runtime]
+                        for o in recorded
                         if output is None or o["name"] == output
                     ]
+                    means = [out.get("mean_abs") for out in outputs]
                     errors[runtime] = dict(
                         metrics,
                         max_error=max(out["max_abs"] for out in outputs),
-                        max_mean=max(out["mean_abs"] for out in outputs),
-                        outside=sum(out["outside_tolerance"] for out in outputs),
+                        max_mean=None if None in means else max(means),
+                        outside=sum(out["outside_tolerance"] if "outside_tolerance" in out else out["outside"]
+                                    for out in outputs),
                     )
                 rows.append((device, batch, errors))
             yield dict(data, plot_name=label), rows
@@ -459,6 +486,7 @@ def plots(results, assets, *, models=MODELS, prefix="performance"):
     from functools import partial
 
     plot = partial(chart, models=models)
+    cuda = any("cuda" in pair or "ort_cuda" in pair for _, groups in results for _, _, pair in groups)
     plot(
         results,
         [("ram", "System RAM · MiB", ".1f"), ("vram", "Highest sampled VRAM · MiB", ".1f")],
@@ -475,7 +503,7 @@ def plots(results, assets, *, models=MODELS, prefix="performance"):
         ],
         "Heap events seen by ASan per call  ↓  Lower is better",
         "Rust and native calls observed by Microsoft AddressSanitizer    ·    "
-        "Excludes kernel and device memory    ·    Upper row = Steelix    ·    — unavailable",
+        "Excludes kernel and device memory    ·    A dash means unavailable",
         assets / f"{prefix}-heap.png",
     )
     balanced = all(
@@ -494,7 +522,7 @@ def plots(results, assets, *, models=MODELS, prefix="performance"):
             ] if not balanced or key != "deallocations"
         ],
         "Rust heap activity per call  ↓  Lower is better",
-        "100 calls    ·    Only the Rust wrapper is counted for ONNX Runtime. Native code and driver allocations are excluded.",
+        "Only the Rust wrapper is counted for ONNX Runtime. Native code and driver allocations are excluded. A dash means unavailable.",
         assets / f"{prefix}-allocations.png",
     )
     plot(
@@ -504,10 +532,11 @@ def plots(results, assets, *, models=MODELS, prefix="performance"):
             ("ort_cpu_backing_allocations_per_call", "New backing allocations", ",.2f"),
         ],
         "ONNX Runtime CPU memory pool per call  ↓  Lower is better",
-        "Requests can reuse memory. Backing allocations request new memory. WebGPU device counters are unavailable.",
+        "Requests can reuse memory. Backing allocations request new memory. A dash means unavailable.",
         assets / f"{prefix}-arena.png",
         runtimes=("ort",),
     )
+    reference = "ONNX Runtime CPU" if cuda else f"ONNX Runtime {results[0][0]['reference']} CPU"
     plot(
         list(accuracy_rows(results, models)),
         [
@@ -516,9 +545,9 @@ def plots(results, assets, *, models=MODELS, prefix="performance"):
             ("outside", "Values outside tolerance", ",d"),
         ],
         "Output errors  ↓  Lower is better",
-        f"Reference · ONNX Runtime {results[0][0]['reference']} CPU · Scale per model and column · " + (
+        f"Reference · {reference} · Scale per model and column · " + (
             "Single images and clips, matched text batches" if models is MODELS
-            else "All outputs including caches"
+            else "All outputs including caches · A dash means unavailable"
         ),
         assets / f"{prefix}-accuracy.png",
         per_model=True,
@@ -526,7 +555,9 @@ def plots(results, assets, *, models=MODELS, prefix="performance"):
 
 
 def throughput_rows(results):
-    """Include CUDA in the overview without changing the paired WGPU comparisons."""
+    """Use saved chart rows as-is, or read the embedded five-model CUDA trials."""
+    if any("cuda" in pair or "ort_cuda" in pair for _, groups in results for _, _, pair in groups):
+        return results
     supplemental = any("ort_cuda" in data for data, _ in results)
     if not supplemental and not any("cuda" in data for data, _ in results):
         return results
@@ -605,7 +636,7 @@ def overview(results, path, *, startup=False, models=MODELS, aggregate=False, st
             ("median_ms", "Warm result · ms", ",.2f"),
         ],
         "Time to a result  ↓  Lower is better",
-        ("WGPU vs WebGPU on Vulkan   ·   Shared or empty shader cache   ·   First includes load. Warm uses a separate scale. Dash = no test."
+        ("Empty shader cache applies only to Vulkan. First includes load. Warm uses a separate scale. A dash means unavailable."
          if aggregate else
          "First result includes loading and device setup. Warm result is the median after warm-up and uses a separate scale."),
         path,
@@ -754,8 +785,50 @@ def ort_cuda_method(models, *, reused=False):
         f"GPU, driver, graphs and inputs.{unchanged} ONNX Runtime ships separate CUDA and "
         "WebGPU builds. Both use the same release and source revision. Timings include transfers to and from host memory. "
         "Separate profiles verified GPU execution." + cpu + monitoring +
-        " [Reproduce](../tools/ultralytics/README.md#onnx-runtime-cuda)\n\n"
+        " [Reusing ONNX Runtime CUDA results](../tools/ultralytics/README.md#onnx-runtime-cuda)\n\n"
     )
+
+
+def cuda_notes(results):
+    """Keep the separate CUDA trials out of the CPU and WebGPU checks."""
+    if {data.get("model") for data, _ in results} != set(MODELS):
+        return "", "", ""
+    import cuda_plots
+
+    if not cuda_plots.published(results, "five"):
+        return "", "", ""
+    pairs = [pair for data, groups in results for device, batch, _ in groups
+             if device == "GPU" and (pair := cuda_plots.get("five", data["model"], batch))]
+    if not pairs:
+        return "", "", ""
+    n = len(pairs)
+    wins = sum(p["cuda"]["samples_per_second"] > p["ort_cuda"]["samples_per_second"] for p in pairs)
+    passed = sum(p["cuda"]["outputs_valid"] for p in pairs)
+    flagged = sum(not p["ort_cuda"]["outputs_valid"] for p in pairs)
+    mixed = sum(bool(p["ort_cuda"]["cpu_nodes"]) for p in pairs)
+    missing = sum(p["ort_cuda"].get("ram") is None and p["ort_cuda"].get("vram") is None
+                  and not p["ort_cuda"].get("alloc") for p in pairs)
+    lead = (
+        f"**Steelix CUDA processed more inputs per second than ONNX Runtime CUDA in {wins}/{n} cases.** "
+        f"Steelix CUDA passed {passed}/{n} output checks. ONNX Runtime CUDA exceeded the CPU reference limits "
+        f"in {flagged}/{n} cases and ran some operations on CPU in {mixed}/{n}."
+    )
+
+    def origin(side):
+        runs = sorted({(p[side]["created_utc"][:10], p[side]["revision"]) for p in pairs})
+        return ", ".join(f"{date} [`{rev[:7]}`](https://github.com/boquila/steelix/commit/{rev})"
+                         for date, rev in runs)
+
+    scope = (
+        f"**Separate CUDA runs** · Steelix used the CUDA feature build from {origin('cuda')}. "
+        f"ONNX Runtime CUDA ran on {origin('ort_cuda')} with default settings that allow lower-precision TF32 arithmetic. "
+        "Both used the same graphs, inputs, GPU and driver."
+    )
+    if missing:
+        scope += (f" Dashes mark missing memory and allocation measurements for ONNX Runtime CUDA "
+                  f"in {missing}/{n} cases.")
+    links = " · [CUDA trials](cuda-five.json.gz) · [CUDA measurements](cuda-measurements.csv.gz)"
+    return lead, scope + "\n\n", links
 
 
 def document(results):
@@ -774,7 +847,6 @@ def document(results):
             export_check = " All file hashes matched."
     host, m = data["host"], data["methodology"]
     api, baseline = latency_plot.gpu_backends(results)
-    vulkan = host.get("ort_webgpu") == "Vulkan"
     replay = (
         " · command replay"
         if api == "WGPU (Vulkan HAL)"
@@ -782,6 +854,7 @@ def document(results):
     )
     version = data["ort_build"].split("git-branch=")[-1].split(",")[0]
     windows = latency_plot.has_windows(results)
+    cuda_lead, scope, cuda_links = cuda_notes(results)
 
     def checks(item):
         return [c for c in item["checks"] + item.get("windows_webgpu", {}).get("checks", [])
@@ -845,10 +918,10 @@ def document(results):
     ):
         note += " Every token vector passed the error and similarity checks."
     steelix_gpu = "WGPU/Vulkan" if windows else api
-    if "cuda" in data:
+    if "cuda" in data or cuda_lead:
         steelix_gpu += " and CUDA"
     webgpu = "WebGPU on Vulkan and Direct3D 12" if windows else baseline
-    if "ort_cuda" in data:
+    if "ort_cuda" in data or cuda_lead:
         webgpu = f"CUDA and {webgpu}"
     graphics = f"Steelix {steelix_gpu} vs ONNX Runtime {webgpu}."
     cpu_ops = [MODELS[item["model"]][0] for item, _ in results
@@ -857,20 +930,22 @@ def document(results):
         graphics += f" WebGPU used CPU for parts of {' and '.join(cpu_ops)}."
     if text:
         graphics += " Steelix looked up EmbeddingGemma tokens on CPU before upload."
-    scope = ""
-    if "cuda" in data:
-        scope = ("The following charts cover CPU and WGPU comparisons. "
-                 "See [CUDA results](cuda.md) for CUDA timings, memory and output checks.\n\n")
-        accuracy = "CPU and WGPU comparisons · " + accuracy
+    accuracy_scope = "CPU and WGPU · " if "cuda" in data or cuda_lead else ""
     models = [item for item, _ in results]
     controls = control_note(models)
-    supplemental = details = ""
+    supplemental = cuda_lead
+    details = method = ""
     order = "rotating order"
     if "ort_cuda" in data:
         order = "rotating the original paths and timing ONNX Runtime CUDA separately"
-        supplemental = ort_cuda_note(models)
-        scope = ort_cuda_method(models, reused=bool(controls)) + scope
+        if cuda_lead:
+            supplemental += " [See the output differences](#output-differences)."
+        else:
+            supplemental = ort_cuda_note(models)
+        method = ort_cuda_method(models, reused=bool(controls))
         details = ort_cuda_details(models)
+    if supplemental:
+        supplemental = supplemental.rstrip() + "\n\n"
     if controls:
         order = "with separate runs as noted above"
 
@@ -887,20 +962,15 @@ def document(results):
         if recorded_precision(data["cuda"]) == PRECISION:
             device += " · " + PRECISION
         builds += "\n" + build_row("cuda", "CUDA", device)
-    reproduce = (
-        "[Run the benchmark](../tools/ultralytics/README.md#match-the-graphics-api) · "
-        "[Redraw](../tools/ultralytics/README.md#redraw-without-inference)"
-        if vulkan else "`python tools/benchmark_performance.py --measure`"
-    )
     return f"""# Switching from ONNX Runtime to Steelix
 
 {throughput_summary(results, MODELS)}
 
 - CPU · {m["threads"]} threads each.
 - GPU · {graphics}
-- {accuracy}{note} [Passages](../tools/passages.json) averaged 55% padding. Longer text may scale differently.
+- {accuracy_scope}{accuracy}{note} [Passages](../tools/passages.json) averaged 55% padding. Longer text may scale differently.
 
-{controls}{supplemental}![Inputs per second and gain](assets/performance-overview.png)
+{supplemental}{controls}![Inputs per second and gain](assets/performance-overview.png)
 
 [BoquilaHub](hub.md) · [Ultralytics](ultralytics.md) · [Other models](other.md) · [Linux and Apple CPU](cpu-simd.md) · [Reproduce](#reproduce)
 
@@ -918,7 +988,7 @@ def document(results):
 
 ![Wins, ties and missing data](assets/performance-by-metric.png)
 
-[Trials](performance-comparison.csv) · [Raw measurements](performance-comparison.json) · [Inputs](../tools/study.json)
+[Trials](performance-comparison.csv) · [Raw measurements](performance-comparison.json){cuda_links} · [Inputs](../tools/study.json)
 
 <details>
 <summary>Allocations</summary>
@@ -932,7 +1002,7 @@ def document(results):
 </details>
 
 {details}<details>
-<summary>Accuracy · {passed}/{len(checked)} runs within per-value tolerance</summary>
+<summary>Accuracy · {accuracy_scope}{passed}/{len(checked)} runs within per-value tolerance</summary>
 
 ![Output errors](assets/performance-accuracy.png)
 
@@ -941,7 +1011,7 @@ def document(results):
 <details>
 <summary>Method · {data["created_utc"][:10]}</summary>
 
-| Setting | Details |
+{method}| Setting | Details |
 | --- | --- |
 | System | {host["cpu"]} · {host["platform"]}. {cpu_setup(host)} |
 {builds}
@@ -963,17 +1033,18 @@ def document(results):
 
 ## Reproduce
 
-Rust · Python 3.11+ · FFmpeg · ONNX Runtime WebGPU · x64 MSVC ASan for Windows heap counts
+**Redraw the [saved plots](../tools/ultralytics/README.md#redraw-without-inference)** with `python tools/plot_bench.py`. Add `--check` to verify them without changing files. Run `python tools/performance_gate.py` to review exceptions.
 
-```sh
-python -m pip install numpy onnx==1.22.0 onnxruntime==1.27.0 pillow matplotlib tokenizers==0.23.3 torch==2.12.1 ultralytics==8.4.90 onnxslim==0.1.94
-python tools/study.py --suite
-yolo export model=.steelix-local/data/suite/yolo26n-seg.pt format=onnx opset=19 imgsz=640 device=cpu batch=1 simplify=True end2end=False
-```
+For new measurements, use the native [steelix-bench executable](../tools/ultralytics/README.md#reproduce-both-studies) with `--study five --batches 1 4 8`. Select only the missing backend. Preview the required files with `--plan` and supply a verified cache or model mirror.
 
-Verifies [YOLO weights](https://github.com/ultralytics/assets/releases/download/v8.4.0/yolo26n-seg.pt) and [EmbeddingGemma](https://huggingface.co/onnx-community/embeddinggemma-300m-ONNX), including `onnx/model.onnx_data`.
+<details>
+<summary>Original inputs and export settings</summary>
 
-{reproduce} · `python tools/performance_gate.py`
+The [study manifest](../tools/study.json) records the [YOLO weights](https://github.com/ultralytics/assets/releases/download/v8.4.0/yolo26n-seg.pt) and [EmbeddingGemma](https://huggingface.co/onnx-community/embeddinggemma-300m-ONNX), including `onnx/model.onnx_data`.
+
+The original preparation used Python 3.11+, FFmpeg, NumPy 2.4.4, Pillow 12.2.0, ONNX 1.22.0, ONNX Runtime 1.27.0 and tokenizers 0.23.3. The YOLO26n-seg export used PyTorch 2.12.1, Ultralytics 8.4.90 and onnxslim 0.1.94 with `format=onnx opset=19 imgsz=640 device=cpu batch=1 simplify=True end2end=False`.
+
+</details>
 """
 
 
@@ -998,16 +1069,12 @@ def collect(data, *, other=False, pinned=False):
     return models, results
 
 
-def publish(data, docs, *, other=False, pinned=False):
-    models, results = collect(data, other=other, pinned=pinned)
-    if any("cuda" in m for m in data["models"]):
-        import cuda_report
+def draw(results, models, assets, other=False):
+    """Draw all figures from saved measurements without altering the baseline rows."""
+    import cuda_plots
 
-        if other or not all("cuda" in m for m in data["models"]):
-            raise ValueError("Expected CUDA results for the complete five-model suite")
-        cuda_report.publish(data, docs)
-    stem, prefix = ("other", "other") if other else (STEM, "performance")
-    assets = docs / "assets"
+    results = cuda_plots.augment(results, "other" if other else "five")
+    prefix = "other" if other else "performance"
     assets.mkdir(parents=True, exist_ok=True)
     plots(results, assets, models=models, prefix=prefix)
     performance_gate.chart(results, models, assets / f"{prefix}-by-metric.png")
@@ -1018,6 +1085,18 @@ def publish(data, docs, *, other=False, pinned=False):
     overview(results, assets / f"{prefix}-overview.png", models=models, study=title)
     latency_plot.paired(results, models, assets / f"{prefix}-latency.png",
                         throughput=False, study=title)
+
+
+def publish(data, docs, *, other=False, pinned=False):
+    models, results = collect(data, other=other, pinned=pinned)
+    if any("cuda" in m for m in data["models"]):
+        import cuda_report
+
+        if other or not all("cuda" in m for m in data["models"]):
+            raise ValueError("Expected CUDA results for the complete five-model suite")
+        cuda_report.publish(data, docs)
+    stem = "other" if other else STEM
+    draw(results, models, docs / "assets", other=other)
     separate = any(measurement_sources(model) for model, _ in results)
     rows = [trial_row(t, model=model if separate else None) for model, _ in results
             for group in (model, model.get("windows_webgpu", {}), model.get("cuda", {}), model.get("ort_cuda", {}))

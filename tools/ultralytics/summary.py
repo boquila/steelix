@@ -10,12 +10,13 @@ else:
     from records import BATCHES, COLD_FIELDS, MODELS, PASSES, decision_changes, measurements, quality
 
 import batch_scaling
+import cuda_plots
 from benchmark_io import write_csv
 from webgpu_trace import UNSUPPORTED
 from performance_gate import matrix, outcome
 from performance_report import backend_name
 from study import MODELS as HUB
-from study_report import adapter_id, latency, validate_coverage
+from study_report import adapter_id, latency, published_hub, validate_coverage
 
 
 def group_names(info):
@@ -55,6 +56,7 @@ def groups(data, cases, passes=PASSES):
                     pair[rt] = measurements(key, cases[key], passes)
                 values.append((backend, b, pair))
         results.append((dict(model=name, task=info[name, 1]["task"], size=info[name, 1]["shape"][2:],
+                             inputs={b: (info[name, b]["graph"], info[name, b]["input"]) for b in BATCHES},
                              host=host, traced="verify" in passes,
                              control_dates=sorted(controls[name]),
                              revision=(data.get("build") or {}).get("revision"),
@@ -92,11 +94,11 @@ def overview(parts):
         labels[task] = (TASKS[task], f"{len(group)} models" if len(group) > 1 else "1 model")
         values = []
         for batch in zip(*(g for _, g in group), strict=True):
-            device, b, _ = batch[0]
-            if any((d, n) != (device, b) for d, n, _ in batch):
+            device, b, first = batch[0]
+            if any((d, n) != (device, b) or p.keys() != first.keys() for d, n, p in batch):
                 raise ValueError(f"Unpaired measurements in {task}")
             pair = {}
-            for rt in ("steelix", "ort"):
+            for rt in first:
                 rows = [p[rt] for _, _, p in batch]
                 if any(r.get("status") == "missing" for r in rows):
                     pair[rt] = dict(backend=rows[0]["backend"], alloc={}, status="missing")
@@ -104,6 +106,10 @@ def overview(parts):
                 fields = [k for k in rows[0] if k.endswith("_ms") or k == "samples_per_second"]
                 pair[rt] = {k: geometric_mean(r[k] for r in rows) for k in fields}
                 pair[rt]["backend"] = rows[0]["backend"]
+                if all(r.get("outputs_valid") is not None for r in rows):
+                    pair[rt]["outputs_valid"] = all(r["outputs_valid"] for r in rows)
+                if all(r.get("cpu_nodes") is not None for r in rows):
+                    pair[rt]["cpu_nodes"] = sum(r["cpu_nodes"] for r in rows)
                 if "alloc" in rows[0]:
                     pair[rt]["alloc"] = {k: fmean(r["alloc"][k] for r in rows)
                                          for k in set.intersection(*(set(r["alloc"]) for r in rows))}
@@ -174,7 +180,17 @@ def csv_text(records):
 
 def score_counts(results):
     counts = {device: defaultdict(Counter) for device in ("CPU", "GPU")}
-    for _, device, _, metric, winner in scores(results):
+    # Apply the same gate to each matched pair. Empty shader caches only exist for Vulkan.
+    paired = []
+    for info, entries in results:
+        groups = []
+        for device, batch, pair in entries:
+            groups.append((device, batch, {"steelix": pair["steelix"], "ort": pair["ort"]}))
+            if "cuda" in pair or "ort_cuda" in pair:
+                groups.append(("CUDA", batch, {"steelix": pair["cuda"], "ort": pair["ort_cuda"]}))
+                counts.setdefault("CUDA", defaultdict(Counter))
+        paired.append((info, groups))
+    for _, device, _, metric, winner in scores(paired):
         counts[device][metric][winner] += 1
     return counts
 
@@ -223,6 +239,24 @@ def split_hub(hub):
     return split
 
 
+def published_studies(results, hub):
+    return published_hub(hub) and cuda_plots.published(results, "ultralytics")
+
+
+def cuda_study_groups(results, hub, split):
+    """Keep each bar on the same models, even when a runtime splits a request."""
+    if not published_studies(results, hub):
+        return {}
+    groups = {"ultra": [info["model"] for info, _ in results], "joint": [], "serial": []}
+    for name, row in hub.items():
+        serial = any(cuda_plots.get("hub", name, b)["ort_cuda"]["execution_batch"] != b for b in BATCHES)
+        key = "serial" if serial else "joint"
+        if row not in split[key]:
+            raise ValueError(f"Different ONNX Runtime batching on CUDA for {name}")
+        groups[key].append(name)
+    return groups
+
+
 def cross_study(results, archive, hub, *, paired_snapshot=None):
     """Show the effect of serial fallback instead of conflating it with joint batches."""
     validate_coverage(hub, [f"{name}.onnx" for name in HUB])
@@ -253,12 +287,13 @@ def cross_study(results, archive, hub, *, paired_snapshot=None):
             raise ValueError("Adapter or binary changed between studies")
 
     series = {"ultra": results, **split}
+    cuda_groups = cuda_study_groups(results, hub, split)
     labels = {
         "ultra": ("Ultralytics", f"{len(results)} · joint batches"),
         "joint": ("BoquilaHub", f"{len(split['joint'])} · joint batches"),
         "serial": ("BoquilaHub", f"{len(split['serial'])} · ORT serial"),
     }
-    if saved:
+    if saved and not cuda_groups:
         for key, (title, _) in labels.items():
             revision = results[0][0]["revision"] if key == "ultra" else saved["revision"]
             kind = "ORT serial" if key == "serial" else "joint"
@@ -287,6 +322,17 @@ def cross_study(results, archive, hub, *, paired_snapshot=None):
                                         median_ms=geometric_mean(times))
                     else:
                         pair[rt] = dict(backend=provider, alloc={}, status="missing")
+                if device == "GPU" and cuda_groups:
+                    suite = "ultralytics" if key == "ultra" else "hub"
+                    rows = [cuda_plots.get(suite, name, b) for name in cuda_groups[key]]
+                    for side in ("cuda", "ort_cuda"):
+                        pair[side] = dict(
+                            backend="CUDA",
+                            samples_per_second=geometric_mean(row[side]["samples_per_second"] for row in rows),
+                            median_ms=geometric_mean(row[side]["median_ms"] for row in rows),
+                            outputs_valid=all(row[side]["outputs_valid"] for row in rows),
+                            cpu_nodes=sum(row[side]["cpu_nodes"] for row in rows),
+                        )
                 values.append((device, b, pair))
         output.append((dict(model=key, host=results[0][0]["host"]), values))
     return labels, output
