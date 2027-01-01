@@ -131,8 +131,14 @@ def source(args, binaries):
                 binary_sha256=binaries["binary"], dependencies_sha256=fingerprint(binaries["libraries"]))
 
 
-def run(invoke, case, side, mode, runs, warmup, work, args, policy, control, shader):
+def run(invoke, case, side, mode, runs, warmup, work, args, policy, control, shader, verified=None):
     import runner
+
+    def validate_execution(data):
+        if verified is not None:
+            for field in runner.EXECUTION_FIELDS:
+                if data.get(field) != verified.get(field):
+                    raise ValueError(f"{side}: {field} changed during measurement")
 
     reference = side == "ort-cpu" and not control
     verify = mode == "verify"
@@ -156,6 +162,7 @@ def run(invoke, case, side, mode, runs, warmup, work, args, policy, control, sha
         data = record["data"]
         if not valid_timing(data, runs):
             raise ValueError(f"Invalid saved {side} {mode} pass")
+        validate_execution(data)
         policy.update(record["policy"])
         if verify:
             args.pending = (key, record, True)
@@ -169,6 +176,7 @@ def run(invoke, case, side, mode, runs, warmup, work, args, policy, control, sha
     except runner.Unsupported as exc:
         save(args, key, dict(unsupported=str(exc), source=source(args, binaries)))
         raise
+    validate_execution(data)
     data["source"] = dict(source(args, binaries), pass_id=key)
     if shader:
         data["shader_cache_bytes"] = sum(f.stat().st_size for f in shader.rglob("*") if f.is_file())

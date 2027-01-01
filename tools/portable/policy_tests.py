@@ -91,6 +91,9 @@ class Policy(unittest.TestCase):
         self.assertEqual(runner.ratios_for(measurements), {
             "steelix-cpu/ort-cpu": 2, "steelix-vulkan/ort-vulkan": 3/4, "steelix-cuda/ort-cuda": 5/6,
         })
+        checks = {name: {} for name in measurements}
+        checks["ort-cuda"] = {"cpu_ops": {"Shape": 1}}
+        self.assertNotIn("steelix-cuda/ort-cuda", runner.ratios_for(measurements, checks))
         del measurements["steelix-cuda"]
         self.assertNotIn("steelix-cuda/ort-cuda", runner.ratios_for(measurements))
 

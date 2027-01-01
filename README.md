@@ -2,7 +2,7 @@
 
 **[Download the compact ZIP](https://github.com/boquila/steelix/actions/workflows/build-steelix-bench.yml?query=branch%3Asteelix-bench+is%3Asuccess)** for Windows x64, Linux x64 or Apple Silicon. Sign in to GitHub, open a successful compact build and choose your platform under **Artifacts**. Extract the single executable into a writable folder. No Python, CUDA toolkit or source checkout is needed.
 
-**Run it once offline.** Double-click `steelix-bench.exe` on Windows or run `./steelix-bench` in a terminal. On a fresh machine it tests the included `linear` model and writes `steelix-bench.json`. This small model checks the installation. Use a real model to study speed.
+**Run it once offline on CPU.** Double-click `steelix-bench.exe` on Windows or run `./steelix-bench` in a terminal. Without a configuration file it runs the included `linear` model on both CPU backends and writes `steelix-bench.json`. This small model checks the installation. Use a real model to study speed.
 
 ## Choose models and backends
 
@@ -16,7 +16,7 @@ Run these commands from the extracted folder. In PowerShell, use `.\steelix-benc
 | Compare Steelix with ONNX Runtime on CUDA using the full ZIP | `./steelix-bench --models dinov3-vits16 --backend cuda -o pair.json` |
 | Try a local file on both CPU backends | `./steelix-bench --onnx model.onnx --shape 1 3 224 224 --backend cpu -o local.json` |
 
-Only the selected backends are timed. ONNX Runtime CPU checks the answers even for a Steelix-only run. Add `--plan` to preview a selection offline. Add `--timing-only` to skip memory and allocation measurements.
+The default is CPU. Only selected backends are timed. ONNX Runtime CPU checks the answers even for a Steelix-only run. Preview without writing a report using `./steelix-bench --models dinov3-vits16 --backend steelix-cuda --plan`. Add `--timing-only` to skip memory and allocation measurements.
 
 **Send a study to another machine** by putting this optional `steelix-bench.config.json` next to the executable and launching it without arguments.
 
@@ -29,14 +29,14 @@ Only the selected backends are timed. ONNX Runtime CPU checks the answers even f
 }
 ```
 
-Edit the lists or override a setting with `./steelix-bench --config steelix-bench.config.json --backend steelix-cpu -o cpu.json`. File paths in JSON are relative to that file. A launch without arguments looks in the working folder first, then beside the executable.
+Edit the lists or override a setting with `./steelix-bench --config steelix-bench.config.json --backend steelix-cpu -o cpu.json`. File paths in JSON are relative to that file. The executable only loads the adjacent configuration automatically when launched without arguments. To preview it, use `./steelix-bench --config steelix-bench.config.json --plan`.
 
 <details>
 <summary>Model sources and input shapes</summary>
 
 - The 36 Hub models download on demand. The launcher checks each graph and its generated input against recorded SHA-256 hashes. A model name alone prefers Hub and batch 1, one input per request. Use `--batches 1 4 8` or `--batches all` for more sizes. Two optional batch-4 photo checks need additional files. Use `--skip-app` to omit photo and application checks.
-- For local files, `--onnx a.onnx b.onnx --shape 1 3 224 224` requires standalone graphs with the same single float32 input shape, batch size first. Use `--input data.bin` for raw little-endian float32 values. Otherwise the launcher generates identical repeatable inputs for both graphs. Use representative data for accuracy studies.
-- The full catalog covers 535 cases across five studies. Use `--study` to select a specific study when names overlap. Some studies need a verified cache or `--base-url` mirror. `--study all` lists missing hashes in the report before starting work. A launch without options retains the full study when a mirror is configured or its files are already cached.
+- For local files, `--onnx a.onnx b.onnx --shape 1 3 224 224` requires standalone graphs with the same single float32 input shape, batch size first, and float32 outputs. Use `--input data.bin` for raw little-endian float32 values. Otherwise the launcher generates identical repeatable inputs for both graphs. Use representative data for accuracy studies.
+- The full catalog covers 535 cases across five studies. Use `--study` to select a specific study when names overlap. Some studies need a verified cache or `--base-url` mirror. `--study all` lists missing hashes in the report before starting work. The full catalog requires an explicit `--study all`, even with a mirror or a warm cache.
 
 </details>
 
@@ -51,13 +51,25 @@ Edit the lists or override a setting with `./steelix-bench --config steelix-benc
 | Metal on Apple Silicon | `steelix-metal` (WGPU) | `ort-metal` (WebGPU) |
 | Direct3D 12 on Windows | | `ort-d3d12` (WebGPU) |
 
-GPU drivers must already be installed. Steelix CUDA needs a CUDA 12 capable driver and compute capability 7.5 or newer. ONNX Runtime CUDA needs a CUDA 13 capable driver. The full ZIP also includes separate application checks.
+GPU drivers must already be installed. `--backend auto` tries detected paths. When several GPUs are present, request individual backends and use `--expect-gpu` to confirm the adapter. Windows Direct3D 12 checks also require a matching Vulkan inventory entry. Steelix CUDA needs a CUDA 12 capable driver and compute capability 7.5 or newer. ONNX Runtime CUDA needs a CUDA 13 capable driver. The full ZIP also includes separate application checks.
 
 </details>
 
+## Before a fleet rollout
+
+**Pilot the exact ZIP, study and driver combination on each machine type.** The packaging tests run on Windows Server 2025 x64, Ubuntu 24.04 x64 and macOS 15 arm64. They test CPU inference and GPU selection. They do not prove GPU execution on your hardware. The ZIPs have no publisher signing or notarization step.
+
+| Step | Check |
+| --- | --- |
+| Pin the build | Match the ZIP and extracted file SHA-256 values in the successful build summary. Keep that ZIP and revision in your software distribution system. |
+| Isolate each machine | Use a writable local folder and per-user cache. Deploy the executable and settings only. Leave reports, caches and installation keys off the system image. The temporary directory must allow execution. |
+| Plan traffic | Run `./steelix-bench --config steelix-bench.config.json --plan`. Check the cases, `uncached_files`, `known_graph_bytes` and `mirror_required`. The byte estimate excludes unknown sizes and scratch files. Stage verified files on an internal mirror and stagger starts. |
+| Check a real GPU | Run `./steelix-bench --check --backend steelix-cuda` on a representative NVIDIA machine. This starts fresh workers on a small known graph. Then run the selected models and check the actual device, output differences and missing counters. |
+| Collect results | Require this launch's exit code and matching report. A failed retry can leave the previous report intact. Review diagnostics for local file paths before sharing. Stop expansion on a failure, unexpected device or changed answers. |
+
 **Run again to resume** with the same sidecar or add `--resume` to the same command. Choose a new output file when changing the study. Matching measurements carry over through the per-user `steelix-bench` cache in `%LOCALAPPDATA%` on Windows and `$XDG_CACHE_HOME` or `~/.cache` elsewhere. Keep the report and cache together.
 
-The launcher verifies the files, machine, drivers and settings before reusing a result. It tracks the actual worker and library hashes separately. A new launcher revision or a changed Steelix worker leaves matching ONNX Runtime measurements intact. The original times, dates and revisions stay attached to each pass. A changed build archives the old report beside the new one.
+The launcher verifies the files, machine, drivers and settings before reusing a result. It tracks the actual worker and library hashes separately. A new launcher revision or a changed Steelix worker leaves matching ONNX Runtime measurements intact. The original times, dates and revisions stay attached to each pass. An automatic launch archives the original report on a compatible build change. A different machine or study needs its own output. Earlier builds without a host identifier cannot be resumed safely. Preserve their reports and review them separately.
 
 <details>
 <summary>What the report contains</summary>
@@ -69,11 +81,13 @@ The five studies cover the main comparison, BoquilaHub, point clouds, other name
 | `hardware`, `build`, `selected`, `settings` | Host and drivers, binary hashes, exact graphs and inputs, batch sizes and run options |
 | `results[].checks` | Output errors, device placement and execution batch |
 | `results[].measurements` | Raw timings in nanoseconds, load and first result including load, warm median, p95 and p99 in milliseconds, and throughput in inputs per second |
-| `results[].throughput_ratios` | Steelix throughput divided by the matching ONNX Runtime throughput. Higher is better. |
+| `results[].throughput_ratios` | Steelix throughput divided by the matching ONNX Runtime throughput. Higher is better. Ratios exclude GPU traces with CPU computation. |
 | `results[].application`, `photo_check` | Separate checks of decoded predictions and photo inputs where available |
 | `results[].missing`, `unsupported`, `error` | Missing counters, unsupported paths or failures |
 
-Memory and allocation counts use separate passes. Linux and macOS sample process RAM. Dedicated GPU memory is available on Windows where the driver exposes it. Rust allocation counts and runtime memory pools overlap. Windows heap collection additionally requires a matching local MSVC AddressSanitizer library supplied with `--asan`.
+The report includes a per-installation host identifier derived from a random local key and the hostname. Keep that key private. Machines sharing a physical GPU across multiple virtual partitions should use separate caches and outputs.
+
+Memory and allocation counts use separate passes. Linux and macOS sample process RAM. Windows GPU memory is the process total across adapters where the driver exposes it. Rust allocation counts and runtime memory pools overlap. Windows heap collection additionally requires a matching local MSVC AddressSanitizer library supplied with `--asan`.
 
 Exit code 0 indicates success, 1 indicates output differences and 2 indicates missing inputs, unsupported paths or a failed run. Results stay on the machine.
 
@@ -88,10 +102,10 @@ Set the public HTTPS mirror once in [`PUBLIC_MIRROR`](tools/portable/catalog.py)
 
 | Optional operation | Arguments |
 | --- | --- |
-| List required files offline, without inference | `--plan` |
+| List all catalog files offline, without inference | `--study all --plan` |
 | Inspect the embedded model catalog | `--list` |
 | Select only one pair | `--backend cpu`, `--backend cuda` or `--backend vulkan` |
-| Require all six paths | `--backend all` |
+| Require all six paths on Windows or Linux with the full ZIP | `--backend all` |
 | Select models and batches | `--study ultralytics --models yolo11n --batches 1 4 8` |
 | Use a local mirror | `--base-url DIRECTORY` |
 | Resume a custom selection | Repeat the same options with `--resume` and the same output file |

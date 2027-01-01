@@ -183,8 +183,8 @@ def validate_device(side, data, args):
         raise ValueError("ONNX Runtime did not use Metal")
 
 
-def run(case, side, mode, runs, warmup, work, args, policy, control=False, shader=None):
-    data = reuse.run(_run, case, side, mode, runs, warmup, work, args, policy, control, shader)
+def run(case, side, mode, runs, warmup, work, args, policy, control=False, shader=None, verified=None):
+    data = reuse.run(_run, case, side, mode, runs, warmup, work, args, policy, control, shader, verified)
     validate_device(side, data, args)
     if mode == "verify" and side.startswith("ort-") and side != "ort-cpu":
         webgpu_trace.validate(data, side, gpu=provider(side))
@@ -519,7 +519,11 @@ def settings(case, args):
                 warmup=args.warmup or warmup, threads=args.threads)
 
 
-def ratios_for(measurements):
+def ratios_for(measurements, checks=None):
+    # A provider trace with CPU computation is a mixed-device run.
+    if checks:
+        measurements = {side: data for side, data in measurements.items()
+                        if not checks[side].get("cpu_ops")}
     ratios = {}
     for api in ("cpu", API.lower(), "cuda", "d3d12"):
         steelix = "steelix-vulkan" if api == "d3d12" else "steelix-" + api
@@ -585,7 +589,7 @@ def complete(result, args):
                     return False
                 if args.asan and not heap_counts.counts(values["heap"]["allocation_counters"]["heap"], alloc_runs):
                     return False
-        return result["throughput_ratios"] == ratios_for(data)
+        return result["throughput_ratios"] == ratios_for(data, result["checks"])
     except (AttributeError, KeyError, TypeError, ValueError, ArithmeticError):
         return False
 
@@ -609,14 +613,11 @@ def measure(case, work, args, index, verify_only=False):
         if side in failures:
             return None
         try:
-            data = run(case, side, mode, n, count, work, args, policies[side], shader=shader)
-        except (RuntimeError, subprocess.TimeoutExpired) as exc:
+            return run(case, side, mode, n, count, work, args, policies[side], shader=shader,
+                       verified=report["checks"][side])
+        except (RuntimeError, ValueError, subprocess.TimeoutExpired) as exc:
             failures[side] = str(exc)
             return None
-        for field in EXECUTION_FIELDS:
-            if data.get(field) != report["checks"][side].get(field):
-                raise ValueError(f"{side}: {field} changed during measurement")
-        return data
 
     for trial in range(config["trials"]):
         for side in order(sides, index + trial):
@@ -629,7 +630,7 @@ def measure(case, work, args, index, verify_only=False):
         sides = list(measurements)
     for side, data in measurements.items():
         data["summary"] = summarize(data["timing"], case["batch"])
-    report["throughput_ratios"] = ratios_for(measurements)
+    report["throughput_ratios"] = ratios_for(measurements, report["checks"])
     if args.timing_only:
         return report
 
