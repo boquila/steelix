@@ -24,6 +24,7 @@ Use **Steelix** as the short name and **Steelix runtime** as the full name.
 
 ## Performance comparisons
 
+- Prefer the standalone [steelix-bench](https://github.com/boquila/steelix/blob/steelix-bench/README.md) executable to study and compare selected models on one or more backends.
 - Frame comparisons as case studies of switching ONNX runtimes. Keep model sources and dataset metadata in the study manifest. Both runtimes must open the same verified standalone ONNX graph. Keep application-specific packaging and model names out of the runtime.
 - Select kernels by operator semantics, tensor layout, dimensions and hardware capabilities. Never dispatch by model identity, node names, graph fingerprints or benchmark inputs. Exercise optimizations with independent graphs and shapes.
 - Combine plots that answer the same question. Preserve all measurements, exact values in the source files, and visible exceptions.
