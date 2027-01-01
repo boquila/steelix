@@ -2,77 +2,62 @@
 
 <img src="https://raw.githubusercontent.com/boquila/steelix/main/docs/logo.svg" alt="Steelix" width="38%">
 
-Run ONNX models in Rust on CPU or GPU, on desktop or in the browser.
+Run ONNX models in Rust on CPU, WGPU or CUDA.
 
-**[Quick start](#quick-start) · [CLI](https://github.com/boquila/steelix/blob/main/docs/cli.md) · [Downloads](https://github.com/boquila/steelix/blob/main/docs/releases.md) · [Performance](https://github.com/boquila/steelix/blob/main/docs/performance-comparison.md) · [Case studies](#case-studies) · [Operators](https://github.com/boquila/steelix/blob/main/docs/runtime.md#onnx-operators)**
+**[Quick start](#quick-start) · [Backends](#backends) · [Performance](#performance) · [CLI](https://github.com/boquila/steelix/blob/main/docs/cli.md) · [Downloads](https://github.com/boquila/steelix/blob/main/docs/releases.md) · [Operators](https://github.com/boquila/steelix/blob/main/docs/runtime.md#onnx-operators)**
 
 </div>
 
-[![Median inputs per second across five models and batches 1, 4 and 8. Higher is better. Steelix CPU, WGPU/Vulkan and CUDA vs ONNX Runtime CPU, CUDA and WebGPU on Vulkan and Direct3D 12.](https://raw.githubusercontent.com/boquila/steelix/main/docs/assets/performance-overview.png)](https://github.com/boquila/steelix/blob/main/docs/performance-comparison.md)
+## Backends
 
-The [Steelix CUDA feature build `8f552a0`](https://github.com/boquila/steelix/commit/8f552a004f555d48b7caae4b4eb88150cb773816) passed all 15 output checks. ONNX Runtime CUDA exceeded the CPU error limits in all 15. Both CUDA backends ran separately on the same RTX 5080.
+Choose a backend when you load a model. CPU is the default.
 
-[Steelix CPU and WGPU `7ba62e0`](https://github.com/boquila/steelix/commit/7ba62e02cc5a99bd493bff7ebacb86eafec7fab7) · [GPU-only results](https://github.com/boquila/steelix/blob/6334a8663c96eafd57e2adad951e0532770784ed/docs/performance-comparison.md)
+| Backend | Requirements | Select in `Session::builder()` |
+| --- | --- | --- |
+| CPU | No GPU required | Omit `with_backend` |
+| WGPU / Vulkan | Vulkan on Linux or Windows. WGPU also supports Direct3D 12 on Windows and Metal on macOS. | `.with_backend(steelix::gpu::Wgpu)` |
+| CUDA | Linux or Windows, an NVIDIA GPU with compute capability 7.5+ and a driver supporting CUDA 12+. No CUDA Toolkit required. | `.with_backend(steelix::cuda::Cuda)` |
 
-## Case studies
-
-[Five models](https://github.com/boquila/steelix/blob/main/docs/performance-comparison.md) · [BoquilaHub · 54 models](https://github.com/boquila/steelix/blob/main/docs/hub.md) · [Ultralytics · 110 models](https://github.com/boquila/steelix/blob/main/docs/ultralytics.md) ([plot](https://raw.githubusercontent.com/boquila/steelix/main/docs/assets/ultralytics-all.svg)) · [Other · 10 models](https://github.com/boquila/steelix/blob/main/docs/other.md)
-
-Of 520 additional CUDA cases, only 29 passed both output checks. Steelix CUDA led on throughput in all 29, including 14 where ONNX Runtime CUDA also used CPU operations. The [native run](https://github.com/boquila/steelix/commit/ee897c788b2cfdf5288893dfaeffb8667cc93d6d) retained [20 earlier timings](https://github.com/boquila/steelix/commit/7160c5e165f56e2f91aeab1e0e7db473b473a935) from the same worker.
-
-Run `uv run tools/plot_bench.py` to redraw the CPU, Vulkan and CUDA plots from saved measurements.
-
-<details>
-<summary>Ultralytics by task · CPU, Vulkan and CUDA · batches 1, 4 and 8</summary>
-
-[![Steelix and ONNX Runtime throughput by task and batch size. Higher inputs per second is better.](https://raw.githubusercontent.com/boquila/steelix/main/docs/assets/ultralytics-overview.png)](https://github.com/boquila/steelix/blob/main/docs/ultralytics.md)
-
-[Steelix CPU and WGPU `825631b`](https://github.com/boquila/steelix/commit/825631bad23047416ba9f589386c563dcd4d55d8) · [Startup costs](https://github.com/boquila/steelix/blob/main/docs/ultralytics.md#all-metrics) · [Output differences](https://github.com/boquila/steelix/blob/main/docs/ultralytics.md#output-checks)
-
-</details>
+[Build options and examples](https://github.com/boquila/steelix/blob/main/docs/runtime.md) · [Browser CPU and WebGPU](https://github.com/boquila/steelix/blob/main/docs/runtime.md#browser)
 
 ## Quick start
 
-Use Rust 1.93 or later. In your project, download the example model. Only load models you trust.
+Use Rust 1.93 or later. Pick one dependency for your project.
+
+| Backends | Command |
+| --- | --- |
+| CPU | `cargo add steelix@0.2 --no-default-features` |
+| CPU and WGPU | `cargo add steelix@0.2` |
+| CPU, WGPU and CUDA | `cargo add steelix --git https://github.com/boquila/steelix.git --branch main --features cuda` |
+
+Download the [example model](https://github.com/boquila/steelix/blob/main/tests/fixtures/linear.onnx). In Windows PowerShell, use `curl.exe`.
 
 ```sh
-cargo add steelix@0.2
 curl -fL --create-dirs -o tests/fixtures/linear.onnx https://raw.githubusercontent.com/boquila/steelix/main/tests/fixtures/linear.onnx
 ```
 
-In Windows PowerShell, use `curl.exe`. Put either example in `src/main.rs` and run `cargo run`.
-
-### One input
+Save this as `src/main.rs` and run `cargo run`. For a GPU, add the selection from the table before `.commit_from_file()`.
 
 ```rust
 use steelix::Session;
 
 fn main() -> steelix::Result<()> {
-    let mut session = Session::from_file("tests/fixtures/linear.onnx")?;
-    let values = [2.0, -3.0];
-    for (name, tensor) in session.infer(&values)? {
-        println!("{name} {:?}", tensor.as_slice()); // y [-9.0, -11.0, -13.0]
-    }
+    let mut session = Session::builder()
+        .commit_from_file("tests/fixtures/linear.onnx")?;
+    let outputs = session.infer(&[2.0, -3.0])?;
+    println!("{:?}", outputs["y"].as_slice()); // [-9.0, -11.0, -13.0]
     Ok(())
 }
 ```
 
-### Named inputs
+Reuse the session for repeated calls. Use [`run` for named, typed or multiple inputs](https://github.com/boquila/steelix/blob/main/docs/runtime.md#run-a-model). Only load models you trust.
 
-```rust
-use steelix::{Session, TensorRef, inputs};
+## Performance
 
-fn main() -> steelix::Result<()> {
-    let mut session = Session::from_file("tests/fixtures/linear.onnx")?;
-    let values = [2.0, -3.0];
-    let input = TensorRef::from_slice([1, 2], &values)?;
-    let outputs = session.run(inputs!["x" => input])?;
-    let (_, y) = outputs["y"].try_extract_tensor::<f32>()?;
-    println!("y {y:?}"); // y [-9.0, -11.0, -13.0]
-    Ok(())
-}
-```
+[![Median inputs per second across five models at batches 1, 4 and 8. Higher is better. Steelix CPU, WGPU/Vulkan and CUDA vs ONNX Runtime CPU, WebGPU on Vulkan and Direct3D 12, and CUDA.](https://raw.githubusercontent.com/boquila/steelix/main/docs/assets/performance-overview.png)](https://github.com/boquila/steelix/blob/main/docs/performance-comparison.md)
 
-Use `infer` for one flat `f32` input or [`run` for named, typed or multiple inputs](https://github.com/boquila/steelix/blob/main/docs/runtime.md#run-a-model). Both reuse buffers.
+Both runtimes used the same models and inputs on a Ryzen 9 9950X3D and RTX 5080. CUDA was measured separately. Steelix CUDA passed all 15 output checks. ONNX Runtime CUDA exceeded tolerance in all 15 and used CPU operations in nine. [Setup, tradeoffs and raw data](https://github.com/boquila/steelix/blob/main/docs/performance-comparison.md)
 
-[Browser CPU and WebGPU](https://github.com/boquila/steelix/blob/main/docs/runtime.md#browser) · [CPU and WGPU setup](https://github.com/boquila/steelix/blob/main/docs/runtime.md) · [YOLO11n-seg example](https://github.com/boquila/steelix/blob/main/docs/runtime.md#verify-a-model) · [Run the benchmarks](https://github.com/boquila/steelix/blob/main/docs/performance-comparison.md#reproduce) · [AGPL-3.0-only](https://github.com/boquila/steelix/blob/main/LICENSE)
+[BoquilaHub · 54 models](https://github.com/boquila/steelix/blob/main/docs/hub.md) · [Ultralytics · 110 models](https://github.com/boquila/steelix/blob/main/docs/ultralytics.md) ([plot](https://raw.githubusercontent.com/boquila/steelix/main/docs/assets/ultralytics-all.svg)) · [Other · 10 models](https://github.com/boquila/steelix/blob/main/docs/other.md)
+
+[Run steelix-bench](https://github.com/boquila/steelix/blob/steelix-bench/README.md) · [Redraw all plots](https://github.com/boquila/steelix/blob/main/tools/ultralytics/README.md#redraw-without-inference) · [AGPL-3.0-only](https://github.com/boquila/steelix/blob/main/LICENSE)

@@ -1133,6 +1133,14 @@ fn ranked_gather_on_wgpu() {
     run_ranked_gather(crate::gpu::Wgpu);
 }
 
+#[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
+#[test]
+#[ignore = "requires an NVIDIA CUDA device"]
+fn ranked_gather_on_cuda() {
+    batched_rows(crate::cuda::Cuda);
+    run_ranked_gather(crate::cuda::Cuda);
+}
+
 #[cfg(feature = "wgpu")]
 #[test]
 #[ignore = "requires a WGPU adapter"]
@@ -2189,6 +2197,13 @@ fn model_ops_on_cpu() {
 #[ignore = "requires a WGPU adapter"]
 fn model_ops_on_wgpu() {
     run_model_ops(|| crate::gpu::Wgpu);
+}
+
+#[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
+#[test]
+#[ignore = "requires an NVIDIA CUDA device"]
+fn model_ops_on_cuda() {
+    run_model_ops(|| crate::cuda::Cuda);
 }
 #[test]
 fn independent_windows_keep_channels_and_indices_local() {

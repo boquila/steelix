@@ -2,6 +2,13 @@
 //! from the current input. Shape arithmetic must never round through FP32.
 mod attention;
 mod conv;
+#[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
+mod cuda;
+#[cfg(any(
+    all(feature = "wgpu", not(target_family = "wasm")),
+    all(feature = "cuda", any(target_os = "linux", target_os = "windows"))
+))]
+mod encoding;
 mod gather;
 #[cfg(all(feature = "wgpu", not(target_family = "wasm")))]
 pub(crate) mod gpu;
@@ -734,6 +741,10 @@ pub(crate) fn compile(
                 #[cfg(target_family = "wasm")]
                 pool: Dispatch,
             })
+        }
+        #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
+        DynamicDevice::Cuda(context) => {
+            cuda::compile(context, program, slots.values, &inputs, ports)?
         }
         #[cfg(all(feature = "wgpu", not(target_family = "wasm")))]
         DynamicDevice::Gpu(context) => {

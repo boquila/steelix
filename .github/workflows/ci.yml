@@ -3,10 +3,52 @@ name: CI
 on:
   pull_request:
     branches: [main]
-    paths: ['src/**', 'tests/**', 'Cargo.toml', 'Cargo.lock', '.github/workflows/ci.yml']
+    paths:
+      - 'src/**'
+      - 'tests/**'
+      - 'examples/**'
+      - 'tools/cuda/**'
+      - 'tools/cuda_study.html'
+      - 'tools/benchmark/**'
+      - 'tools/*.py'
+      - 'tools/ultralytics/*.py'
+      - 'README.md'
+      - 'docs/performance-comparison.*'
+      - 'docs/cuda.*'
+      - 'docs/cuda-*'
+      - 'docs/steelix-cuda.json.gz'
+      - 'docs/ort-cuda.json.gz'
+      - 'docs/assets/cuda-study/**'
+      - 'docs/gate-findings.json'
+      - 'docs/assets/cuda-*'
+      - 'docs/assets/performance-*'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.github/workflows/ci.yml'
   push:
     branches: [main]
-    paths: ['src/**', 'tests/**', 'Cargo.toml', 'Cargo.lock', '.github/workflows/ci.yml']
+    paths:
+      - 'src/**'
+      - 'tests/**'
+      - 'examples/**'
+      - 'tools/cuda/**'
+      - 'tools/cuda_study.html'
+      - 'tools/benchmark/**'
+      - 'tools/*.py'
+      - 'tools/ultralytics/*.py'
+      - 'README.md'
+      - 'docs/performance-comparison.*'
+      - 'docs/cuda.*'
+      - 'docs/cuda-*'
+      - 'docs/steelix-cuda.json.gz'
+      - 'docs/ort-cuda.json.gz'
+      - 'docs/assets/cuda-study/**'
+      - 'docs/gate-findings.json'
+      - 'docs/assets/cuda-*'
+      - 'docs/assets/performance-*'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.github/workflows/ci.yml'
   workflow_dispatch:
 
 permissions:
@@ -65,11 +107,36 @@ jobs:
           cargo clippy --locked --workspace --all-targets -- -D warnings
           cargo doc --locked --no-deps
 
-      - name: Keep browser dependencies out of desktop builds
+      - name: Check optional CUDA without an NVIDIA driver
+        if: runner.os == 'Linux' && !matrix.target
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: |
+          cargo fmt --manifest-path tools/cuda/Cargo.toml --all --check
+          python3 tools/cuda/regenerate.py --verify-sources
+          cargo clippy --locked --all-targets --no-default-features --features cuda -- -D warnings
+          cargo clippy --locked --all-targets --features cuda -- -D warnings
+          cargo doc --locked --no-deps --features cuda
+          cargo test --locked --no-default-features --features cuda
+
+      - name: Check that CUDA reports an unavailable device on a valid plan
+        if: (runner.os == 'Linux' || runner.os == 'Windows') && !matrix.target
+        env:
+          CUDA_VISIBLE_DEVICES: '-1'
+        shell: bash
+        run: |
+          cargo test --locked --no-default-features --features cuda --test cuda -- --ignored --exact valid_plan_reports_unavailable_cuda --format pretty --color never | tee cuda-device-test.log
+          grep -F 'test valid_plan_reports_unavailable_cuda ... ok' cuda-device-test.log
+
+      - name: Keep browser and CUDA dependencies out of default desktop builds
         if: ${{ !matrix.target }}
         shell: bash
         run: |
           cargo tree --locked -p steelix --edges normal,build --prefix none --format '{p} {f}' > desktop.txt
+          if grep -E '^cudarc ' desktop.txt; then
+            echo "CUDA must remain opt-in"
+            exit 1
+          fi
           if grep -E '^(wasm-bindgen|js-sys|web-sys|futures-channel) |^wgpu .*webgpu' desktop.txt; then
             echo "Unexpected browser dependency or WGPU feature"
             exit 1
@@ -140,6 +207,7 @@ jobs:
           CARGO_TARGET_DIR: ${{ github.workspace }}/target
         run: |
           cargo clippy --locked --manifest-path tools/benchmark/Cargo.toml --no-default-features --bin steelix-bench -- -D warnings
+          cargo clippy --locked --manifest-path tools/benchmark/Cargo.toml --no-default-features --features cuda --bins -- -D warnings
           cargo clippy --locked --manifest-path tools/benchmark/Cargo.toml --all-targets -- -D warnings
           cargo clippy --locked --manifest-path tools/benchmark/Cargo.toml --all-targets --features allocations -- -D warnings
           cargo clippy --locked --manifest-path tools/benchmark/Cargo.toml --all-targets --features heap -- -D warnings

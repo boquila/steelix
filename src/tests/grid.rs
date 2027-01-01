@@ -54,6 +54,13 @@ fn grid_sample_on_wgpu() {
     run(crate::gpu::Wgpu);
 }
 
+#[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
+#[test]
+#[ignore = "requires an NVIDIA CUDA device"]
+fn grid_sample_on_cuda() {
+    run(crate::cuda::Cuda);
+}
+
 #[test]
 fn grid_sample_single_pixel_and_linear_mode() {
     for align in [0, 1] {

@@ -85,6 +85,38 @@ class Predictions(unittest.TestCase):
 
 
 class Execution(unittest.TestCase):
+    def test_build_keeps_the_existing_ort_runner_and_original_provider(self):
+        from unittest.mock import call, patch
+        from tools.ultralytics import benchmark
+
+        root = Path(self.enterContext(TemporaryDirectory()))
+        release = root / "release"
+        release.mkdir()
+        stock, vulkan = root / "raw-stock", root / "raw-vulkan"
+        runner, steelix = release / "ort-timing.exe", release / "steelix-timing.exe"
+        dll, dawn = release / "webgpu_dawn.dll", root / "dawn.dll"
+        for path in (runner, steelix, dll, dawn):
+            path.write_text(path.name)
+        files = {("steelix", "timing"): steelix}
+        with (patch.object(benchmark, "runtime_digest", return_value="a" * 64),
+              patch.object(benchmark, "runtime_revision", return_value=None),
+              patch.object(benchmark, "build", side_effect=[{**files, ("ort", "timing"): runner}, files, files]) as build):
+            benchmark.binaries(root, dawn, need_vulkan=False)
+            self.assertFalse((vulkan / runner.name).exists())
+            for path in (runner, steelix, dll):
+                path.write_text("changed")
+            benchmark.binaries(root, dawn)
+            self.assertEqual((vulkan / runner.name).read_text(), runner.name)
+            (vulkan / runner.name).write_text("preserved")
+            benchmark.binaries(root, dawn)
+            self.assertEqual((vulkan / runner.name).read_text(), "preserved")
+        self.assertEqual(build.call_args_list, [call(cache=benchmark.WEBGPU_BUILD_CACHE, steelix_only=flag)
+                                               for flag in (False, True, True)])
+        self.assertEqual((stock / runner.name).read_text(), runner.name)
+        self.assertEqual((stock / steelix.name).read_text(), "changed")
+        self.assertEqual((stock / dll.name).read_text(), dll.name)
+        self.assertEqual((vulkan / dll.name).read_text(), dawn.name)
+
     def test_timing_keeps_and_checks_the_execution_batch(self):
         from argparse import Namespace
         from unittest.mock import patch
@@ -263,12 +295,150 @@ class MeasurementPairs(unittest.TestCase):
         with TemporaryDirectory() as tmp:
             path = Path(tmp) / "ort-vulkan-verify-1.json"
             benchmark.write(path, row)
+            case = dict(model="yolo26n-cls", batch=1)
             with patch.object(benchmark, "measurement", return_value=(row["case"], None, path)):
-                self.assertTrue(benchmark.skip_gpu(None, None, path.parent))
+                prior = benchmark.recorded_vulkan(None, case, path.parent, {}, "verify", 1)
+                self.assertTrue(self.records.unsupported(prior))
                 benchmark.write(path, dict(row, case=dict(row["case"], binary="different")))
-                self.assertFalse(benchmark.skip_gpu(None, None, path.parent))
+                with self.assertRaisesRegex(ValueError, "differs from"):
+                    benchmark.recorded_vulkan(None, case, path.parent, {}, "verify", 1)
         row["error"] = "unexpected"
         with self.assertRaises(ValueError):
+            self.audit()
+
+    def test_only_new_model_launches_vulkan_in_every_pass(self):
+        import gzip
+        import os
+        import sys
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from tools.ultralytics import benchmark
+
+        old, new = "yolo26n-cls", "yolo26n-seg"
+        root = Path(self.enterContext(TemporaryDirectory()))
+        path = root / "study.json.gz"
+        path.write_bytes(gzip.compress(json.dumps(self.data).encode()))
+        sample = self.rows["ort-vulkan", "verify", 1]["case"]
+        launches = []
+
+        def prepare(folder, cache, name, batch):
+            return dict(model=name, batch=batch, **{k: sample[k] for k in ("input", "graph", "task", "shape")})
+
+        def execute(args, case, binary, dest, ref, *, recorded_control=False):
+            self.assertFalse(recorded_control)
+            key = case["backend"], case["mode"], case["trial"]
+            launches.append((case["model"], *key))
+            return self.rows[key]["result"], ref
+
+        def digest(file):
+            if file.name.startswith("ort-"):
+                return self.rows["ort-vulkan", file.stem.removeprefix("ort-"), 1]["case"]["binary"]
+            return "b" * 64 if file.name == "asan" else sample["reference"]
+
+        argv = ["benchmark", "--dir", str(root), "--models", old, new, "--batches", "1",
+                "--backends", "ort-vulkan", "steelix-vulkan"]
+        with (patch.dict(os.environ), patch("builtins.print"), patch.object(sys, "argv", argv),
+              patch.dict(sys.modules, {"tools.ultralytics.cases": SimpleNamespace(prepare=prepare)}),
+              patch.object(benchmark.heap_counts, "runtime", return_value=root / "asan"),
+              patch.multiple(benchmark, PUBLISHED=path, execute=execute, sha=digest,
+                             host_identity=lambda _: dict(self.data["host"]),
+                             digest=lambda _: sample["host"],
+                             launch=lambda *a, **k: self.fail("unexpected native process"))):
+            self.assertEqual(benchmark.main(), 0)
+        self.assertEqual([(n, mode, i) for n, rt, mode, i in launches if rt == "ort-vulkan"],
+                         [(new, mode, i) for rt, mode, i in self.rows if rt == "ort-vulkan"])
+        self.assertEqual({name for name, rt, *_ in launches if rt == "steelix-vulkan"}, {old, new})
+        for (rt, mode, trial), row in self.rows.items():
+            if rt == "ort-vulkan":
+                dest = root / "results" / old / "1" / f"{rt}-{mode}-{trial}.json"
+                self.assertEqual(json.loads(dest.read_bytes()), dict(row, recorded_control=True))
+
+    def test_archived_vulkan_timing_needs_no_runner_but_live_builds_must_match(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from tools.ultralytics import benchmark
+
+        root = Path(self.enterContext(TemporaryDirectory()))
+        sample = self.rows["ort-vulkan", "verify", 1]["case"]
+        case = {k: sample[k] for k in ("model", "batch", "task", "shape", "input", "graph")}
+        rows = {(1, mode, i): r for (side, mode, i), r in self.rows.items() if side == "ort-vulkan"}
+        builds = {mode: rows[1, mode, 1]["case"]["binary"] for mode in ("timing", "allocations", "heap")}
+        args = SimpleNamespace(bin=root, passes=["timing"], runs=20, warmup=3, samples=10,
+                               host=sample["host"], ort_binaries=builds)
+        with patch.object(benchmark, "sha", side_effect=AssertionError("unexpected binary lookup")):
+            for mode in ("verify", "timing"):
+                saved = benchmark.recorded_vulkan(args, case, root, {sample["model"]: rows}, mode, 1)
+                self.assertEqual(saved, dict(rows[1, mode, 1], recorded_control=True))
+        with patch.object(benchmark, "sha", return_value="0" * 64):
+            for mode in builds:
+                with self.assertRaisesRegex(ValueError, "recorded ONNX Runtime build"):
+                    benchmark.measurement(args, case, "ort-cpu", mode, 1, root)
+
+    def test_interrupted_vulkan_pass_measures_only_the_suffix_and_still_audits(self):
+        import os
+        import sys
+        from datetime import datetime
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from tools.ultralytics import benchmark
+
+        root = Path(self.enterContext(TemporaryDirectory()))
+        side, modes = "ort-vulkan", ("timing", "cold-load")
+        verify = self.rows[side, "verify", 1]
+        sample = verify["case"]
+        dest = root / "results" / sample["model"] / "1"
+        dest.mkdir(parents=True)
+        (root / "results/work").mkdir()
+        benchmark.write(dest / "ort-vulkan-verify-1.json", verify)
+        for mode in modes:
+            benchmark.write(dest / f"ort-vulkan-{mode}-1.json", self.rows[side, mode, 1])
+        case = {k: sample[k] for k in ("model", "batch", "task", "shape", "input", "graph")}
+        calls = []
+
+        def launch(*args, shader_cache, **kw):
+            mode = "cold-load" if shader_cache else "timing"
+            if shader_cache:
+                (shader_cache / "entry").write_bytes(b"cache")
+            calls.append(mode)
+            return dict(self.rows[side, mode, calls.count(mode) + 1]["result"]), "Release"
+
+        def digest(file):
+            self.assertEqual(file.parent.name, "raw-vulkan")
+            return self.data["host"]["vulkan"] if file.suffix == ".dll" else sample["binary"]
+
+        argv = ["benchmark", "--dir", str(root), "--models", sample["model"], "--batches", "1",
+                "--backends", side, "--passes", *modes]
+        with (patch.dict(os.environ), patch("builtins.print"), patch.object(sys, "argv", argv),
+              patch.object(benchmark, "datetime", wraps=datetime) as clock,
+              patch.dict(sys.modules, {"tools.ultralytics.cases": SimpleNamespace(prepare=lambda *a: case)}),
+              patch.multiple(benchmark, vulkan_controls=lambda path: {}, launch=launch, sha=digest,
+                             host_identity=lambda _: dict(self.data["host"]), digest=lambda _: sample["host"])):
+            # Mock processes can finish within the same tick of the Windows clock.
+            clock.now.side_effect = [
+                datetime.fromisoformat(self.rows[side, mode, i]["utc"])
+                for mode in modes for i in range(2, self.records.PASSES[mode][0] + 1)
+            ]
+            self.assertEqual(benchmark.main(), 0)
+            for (rt, mode, trial), row in self.rows.items():
+                if rt == side and mode in modes:
+                    saved = json.loads((dest / f"{side}-{mode}-{trial}.json").read_bytes())
+                    if trial == 1:
+                        self.assertEqual(saved, dict(row, recorded_control=True))
+                    row.update(saved)
+            self.audit()
+            self.assertEqual(benchmark.main(), 0)
+        self.assertEqual(calls, ["timing"] * 4 + ["cold-load"] * 2)
+
+    def test_separate_controls_retain_their_own_order(self):
+        for (side, _, _), row in self.rows.items():
+            if side == "ort-vulkan":
+                row["recorded_control"] = True
+                row["utc"] = row["utc"].replace("2026", "2025")
+        self.audit()
+        a = self.rows["ort-vulkan", "timing", 1]
+        b = self.rows["ort-vulkan", "timing", 2]
+        a["utc"], b["utc"] = b["utc"], a["utc"]
+        with self.assertRaisesRegex(ValueError, "did not alternate"):
             self.audit()
 
     def test_verify_uses_the_planned_task_and_cpu_output_as_reference(self):

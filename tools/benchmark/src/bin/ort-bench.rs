@@ -1,10 +1,11 @@
+#[cfg(feature = "ort-webgpu")]
+use ort::ep::{WebGPU, webgpu::DawnBackendType};
 use ort::{
-    ep::{WebGPU, webgpu::DawnBackendType},
     session::{Session, SessionInputValue},
     value::TensorRef,
 };
 use std::{hint::black_box, time::Instant};
-use steelix_benchmark::{Case, Input, Result, Values, check_order};
+use steelix_benchmark::{Backend, Case, Input, Result, Values, check_order};
 
 fn feeds<'a, 'b>(
     input: &'a [Input],
@@ -30,6 +31,7 @@ fn feeds<'a, 'b>(
 }
 
 // Inspect the devices assigned to the graph boundaries.
+#[cfg(feature = "ort-webgpu")]
 fn gpu_name(session: &Session) -> Result<String> {
     use ort::{AsPointer, sys::OrtHardwareDeviceType};
     use std::{ffi::CStr, ptr};
@@ -87,7 +89,7 @@ fn gpu_name(session: &Session) -> Result<String> {
 }
 
 #[cfg(feature = "allocations")]
-fn arena_counters(session: &Session, gpu: bool) -> impl Fn() -> serde_json::Value + use<> {
+fn arena_counters(session: &Session, backend: Backend) -> impl Fn() -> serde_json::Value + use<> {
     use ort::{
         AsPointer,
         memory::{AllocationDevice, Allocator, AllocatorType, MemoryInfo, MemoryType},
@@ -124,10 +126,15 @@ fn arena_counters(session: &Session, gpu: bool) -> impl Fn() -> serde_json::Valu
         }
     }
     let cpu = allocator(session, AllocationDevice::CPU);
-    let webgpu = gpu
-        .then(|| allocator(session, AllocationDevice::WEBGPU_BUFFER))
-        .flatten();
-    move || serde_json::json!({"cpu":cpu.as_ref().and_then(stats),"webgpu":webgpu.as_ref().and_then(stats)})
+    let (key, device) = match backend {
+        Backend::Cpu => ("webgpu", None),
+        Backend::Wgpu => (
+            "webgpu",
+            allocator(session, AllocationDevice::WEBGPU_BUFFER),
+        ),
+        Backend::Cuda => ("cuda", allocator(session, AllocationDevice::CUDA)),
+    };
+    move || serde_json::json!({"cpu":cpu.as_ref().and_then(stats), (key):device.as_ref().and_then(stats)})
 }
 fn main() -> Result<()> {
     let (mut case, mut input) = Case::read(
@@ -154,6 +161,7 @@ fn main() -> Result<()> {
     if (profile.is_some() || baseline) && std::env::var_os("SAVE_OUTPUTS").is_none() {
         return Err("profiling and optimizer controls require the accuracy pass".into());
     }
+    #[cfg(feature = "ort-webgpu")]
     let api = match std::env::var("ORT_WEBGPU_API").as_deref() {
         Err(_) => None,
         Ok("vulkan") => Some(DawnBackendType::Vulkan),
@@ -163,18 +171,35 @@ fn main() -> Result<()> {
     let start = Instant::now();
     let env = ort::init().build()?;
     let mut builder = Session::builder(&env)?.with_intra_threads(case.threads)?;
-    if case.gpu {
-        let mut provider = WebGPU::default();
-        if let Some(api) = api {
-            provider = provider.with_dawn_backend_type(api);
+    match case.backend {
+        Backend::Cpu => {}
+        #[cfg(feature = "ort-webgpu")]
+        Backend::Wgpu => {
+            let mut provider = WebGPU::default();
+            if let Some(api) = api {
+                provider = provider.with_dawn_backend_type(api);
+            }
+            builder = builder.with_execution_providers([provider.build().error_on_failure()])?;
+            if std::env::var_os("ORT_WEBGPU_DEFAULTS").is_none() {
+                builder = builder.with_disable_cpu_fallback()?;
+            }
         }
-        builder = builder.with_execution_providers([provider.build().error_on_failure()])?;
-        if std::env::var_os("ORT_WEBGPU_DEFAULTS").is_none() {
-            builder = builder.with_disable_cpu_fallback()?;
+        #[cfg(not(feature = "ort-webgpu"))]
+        Backend::Wgpu => return Err("WebGPU requires the default ORT build".into()),
+        #[cfg(feature = "ort-cuda")]
+        Backend::Cuda => {
+            // Like selecting CUDAExecutionProvider with an empty options map.
+            // A separate trace checks placement without affecting the timings.
+            let provider = ort::ep::CUDA::default();
+            builder = builder.with_execution_providers([provider.build().error_on_failure()])?;
+        }
+        #[cfg(not(feature = "ort-cuda"))]
+        Backend::Cuda => {
+            return Err("CUDA requires --no-default-features --features ort-cuda".into());
         }
     }
     if baseline {
-        if case.gpu {
+        if case.backend != Backend::Cpu {
             return Err("optimizer control requires CPU".into());
         }
         builder = builder
@@ -187,7 +212,7 @@ fn main() -> Result<()> {
     check_order(&input, session.inputs().iter().map(|input| input.name()))?;
     let load_ns = start.elapsed().as_nanos();
     #[cfg(feature = "allocations")]
-    let counters = arena_counters(&session, case.gpu);
+    let counters = arena_counters(&session, case.backend);
     #[cfg(not(feature = "allocations"))]
     let counters = || serde_json::Value::Null;
     let measurement = case.measure(
@@ -205,10 +230,24 @@ fn main() -> Result<()> {
     if profile.is_some() {
         eprintln!("profile={}", session.end_profiling()?);
     }
-    let device = if case.gpu {
-        gpu_name(&session)?
-    } else {
-        "CPU".to_string()
+    let device = match case.backend {
+        Backend::Cpu => "CPU".to_string(),
+        #[cfg(feature = "ort-webgpu")]
+        Backend::Wgpu => gpu_name(&session)?,
+        #[cfg(feature = "ort-cuda")]
+        Backend::Cuda => {
+            let mut id = -1;
+            // SAFETY: ORT writes one integer during this call.
+            unsafe {
+                ort::Error::result_from_status((ort::api().GetCurrentGpuDeviceId)(&mut id))?;
+            }
+            if id != 0 {
+                return Err("unexpected CUDA device".into());
+            }
+            format!("CUDA device {id}")
+        }
+        #[cfg(not(all(feature = "ort-webgpu", feature = "ort-cuda")))]
+        _ => unreachable!("unsupported backend rejected before session creation"),
     };
     measurement.print(&device);
     eprintln!("{}", ort::info());

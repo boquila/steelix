@@ -1,4 +1,4 @@
-//! Plan weight and temporary storage for the CPU and Vulkan backends.
+//! Plan weight and temporary storage for CPU, Vulkan and CUDA.
 use std::cmp::Reverse;
 
 pub(super) const WEIGHT_PADDING: usize = 64 / size_of::<f32>() - 1;

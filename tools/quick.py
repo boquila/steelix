@@ -23,23 +23,92 @@ import study
 sys.path.insert(0, str(study.ROOT))
 from tools.ultralytics import accuracy, prepare as catalog
 
-CACHE = study.ROOT / "target/quick"
+BUILD_CACHE = study.ROOT / "target/quick"
+CACHE = study.DATA / "quick"
 RUNS = 10
+SOURCES = {
+    "suite": (suite.MODELS, suite.BATCHES),
+    "hub": (study.MANIFEST["models"], study.BATCHES),
+    "ultralytics": (catalog.MODELS, catalog.BATCHES),
+    "other": (other.MODELS, suite.BATCHES),
+}
 
 
-def build():
+def select_model(parser, name, batches, source=None, assets=None):
+    """Resolve shared model names and validate every requested batch before building."""
+    batches = tuple(batches)
+    profile = name in study.PROFILE_MODELS and source in (None, "hub")
+    if assets is not None and not profile:
+        if source and source != "ultralytics":
+            parser.error("--dir requires Ultralytics or a Hub model with a prepared sample")
+        source = "ultralytics"
+    if batches != (1,) and (profile or name in other.MODELS and other.batches(name) == (1,)):
+        parser.error(f"{name} processes one sample per call. Use batch 1.")
+    matches = [s for s, (models, sizes) in SOURCES.items() if name in models and set(batches) <= set(sizes)]
+    if not batches or not matches or (source is not None and source not in matches):
+        parser.error(f"unknown model or unsupported batch for the selected study: {name} {batches}")
+    # Earlier exports already verified by cases.prepare can be used in place.
+    if assets is None and (source or matches[0]) == "ultralytics":
+        legacy = study.DATA.parent / "ultra"
+        if not (catalog.CACHE / "fixed").is_dir() and (legacy / "fixed").is_dir():
+            assets = legacy
+    assets = assets or (study.DIRECTORY / "models" if profile else catalog.CACHE)
+    return source or matches[0], Path(assets).resolve()
+
+
+def select_models(parser, names, batches, source=None, assets=None, *, include_all=False):
+    """Keep named requests strict and sweep only supported batches with --all."""
+    batches = tuple(dict.fromkeys(batches))
+    selected = {}
+    if not include_all:
+        if not names:
+            parser.error("Choose one or more models or use --all")
+        for name in dict.fromkeys(names):
+            origin, path = select_model(parser, name, batches, source, assets)
+            selected[origin, name] = path, batches
+        return selected
+
+    if names:
+        parser.error("Omit model names when using --all")
+    if assets is not None and source != "ultralytics":
+        parser.error("--all with --dir requires --study ultralytics")
+    for origin, (models, sizes) in SOURCES.items():
+        if source is not None and origin != source:
+            continue
+        for name in models:
+            allowed = sizes
+            if origin == "hub" and name in study.PROFILE_MODELS:
+                allowed = (1,)
+            elif origin == "other":
+                allowed = other.batches(name)
+            valid = tuple(b for b in batches if b in allowed)
+            if valid:
+                _, path = select_model(parser, name, valid, origin, assets)
+                selected[origin, name] = path, valid
+    if not selected:
+        parser.error("No models support the requested batches in the selected study")
+    return selected
+
+
+def reference_dir(source, name):
+    """Keep CPU answers in the same location when staging a temporary graph."""
+    return CACHE / source if source in ("suite", "ultralytics") else CACHE / source / name
+
+
+def build(*, cuda=False):
     # Keep incremental code generation and its executables out of release results.
     subprocess.run(
         [
             "cargo", "build", "--release", "--locked", "--no-default-features",
+            *(["--features", "cuda"] if cuda else []),
             "--bin", "steelix-bench",
-            "--manifest-path", "tools/benchmark/Cargo.toml", "--target-dir", CACHE,
+            "--manifest-path", "tools/benchmark/Cargo.toml", "--target-dir", BUILD_CACHE,
         ],
         cwd=study.ROOT,
         env=dict(os.environ, CARGO_INCREMENTAL="1"),
         check=True,
     )
-    return CACHE / "release" / ("steelix-bench.exe" if os.name == "nt" else "steelix-bench")
+    return BUILD_CACHE / "release" / ("steelix-bench.exe" if os.name == "nt" else "steelix-bench")
 
 
 def cached_references(cache, name, cases, run):
@@ -63,14 +132,19 @@ def cached_references(cache, name, cases, run):
         missing[batch] = path, key
 
     if missing:
+        if run is None:
+            raise ValueError(f"Missing or incompatible saved CPU reference for {name}")
         fresh = run(tuple(missing))
         for batch, (path, key) in missing.items():
             answers[batch] = list(fresh[batch])
             names, arrays = zip(*answers[batch], strict=True)
             path.parent.mkdir(parents=True, exist_ok=True)
             tmp = path.with_suffix(".tmp.npz")
-            np.savez(tmp, *arrays, key=key, names=names)
-            tmp.replace(path)
+            try:
+                np.savez(tmp, *arrays, key=key, names=names)
+                tmp.replace(path)
+            finally:
+                tmp.unlink(missing_ok=True)
     return answers
 
 
@@ -91,12 +165,19 @@ def stage_hub(name, batches, cache):
     return cases
 
 
-def prepare(source, name, batches, cache, assets):
+def prepare(source, name, batches, cache, assets, *, references=None, paths=None):
+    if references is None:
+        references = cache.parent if source == "suite" else cache
+    cases, reference = stage(source, name, batches, cache, assets, paths=paths)
+    return cases, cached_references(references, name, cases, reference)
+
+
+def stage(source, name, batches, cache, assets, *, paths=None):
+    """Stage verified inputs. Defer CPU inference until a reference is requested."""
     if source == "other":
-        cases, reference = other.prepare(name, batches, cache)
-        return cases, cached_references(cache, name, cases, reference)
+        return other.prepare(name, batches, cache)
     if source == "suite":
-        paths = argparse.Namespace(
+        paths = paths or argparse.Namespace(
             assets=suite.ASSETS, models=study.DIRECTORY / "models",
             yolo=study.SUITE / "yolo26n-seg.onnx", text=study.GEMMA_DIR,
         )
@@ -108,7 +189,7 @@ def prepare(source, name, batches, cache, assets):
             return {b: zip(names, expected[b], strict=True) for b in missing}
 
         # Keep the existing CPU answers separate from the per-model linked graphs.
-        return cases, cached_references(cache.parent, name, cases, run)
+        return cases, run
 
     joint = source == "ultralytics" or name in study.PROFILE_MODELS
     if source == "ultralytics":
@@ -124,7 +205,7 @@ def prepare(source, name, batches, cache, assets):
         return {b: [(k, v) for k, v, _ in hub.reference(cache / str(b), cases[b]["shape"], joint=joint)]
                 for b in missing}
 
-    return cases, cached_references(cache, name, cases, run)
+    return cases, run
 
 
 def check(source, name, batch, cache, case, expected):
@@ -152,37 +233,20 @@ def main(argv=None):
     sizes = parser.add_mutually_exclusive_group()
     sizes.add_argument("--batch", type=int, nargs=1, dest="batches", choices=study.BATCHES)
     sizes.add_argument("--batches", type=int, nargs="+", choices=study.BATCHES)
-    parser.add_argument("--backend", choices=study.BACKENDS, help="default: both")
-    sources = {
-        "suite": (suite.MODELS, suite.BATCHES),
-        "hub": (study.MANIFEST["models"], study.BATCHES),
-        "ultralytics": (catalog.MODELS, catalog.BATCHES),
-        "other": (other.MODELS, suite.BATCHES),
-    }
-    parser.add_argument("--study", choices=sources, help="default: first matching study")
+    parser.add_argument("--backend", choices=(*study.BACKENDS, "cuda"), help="defaults to CPU and WGPU")
+    parser.add_argument("--study", choices=SOURCES, help="default: first matching study")
     parser.add_argument("--dir", type=Path, help="Ultralytics assets or Hub ONNX files and samples")
     args = parser.parse_args(argv)
     name, batches = args.model, tuple(dict.fromkeys(args.batches or [1]))
-    profile = name in study.PROFILE_MODELS and args.study in (None, "hub")
-    if batches != (1,) and (profile or name in other.MODELS and other.batches(name) == (1,)):
-        parser.error(f"{name} processes one sample per call. Use batch 1.")
-    if args.dir is not None and not profile:
-        if args.study and args.study != "ultralytics":
-            parser.error("--dir requires Ultralytics or a Hub model with a prepared sample")
-        args.study = "ultralytics"
-    matches = [s for s, (models, sizes) in sources.items() if name in models and set(batches) <= set(sizes)]
-    if not matches or (args.study and args.study not in matches):
-        parser.error(f"unknown model or unsupported batch for the selected study: {name} {batches}")
-    source = args.study or matches[0]
+    source, assets = select_model(parser, name, batches, args.study, args.dir)
     # Older tools staged writable copies directly under the study directory.
     # Isolate links from those writes, even when switching branches.
     cache = CACHE / source if source == "ultralytics" else CACHE / source / name
-    label = "hub · seeded random inputs" if source == "hub" and not profile else source
+    label = "hub · seeded random inputs" if source == "hub" and name not in study.PROFILE_MODELS else source
     print(f"Quick check · {label} · {name} · {RUNS} calls per batch size · incremental build", flush=True)
     # Keep ONNX Runtime on the main thread while Cargo builds.
     with ThreadPoolExecutor(max_workers=1) as pool:
-        compiled = pool.submit(build)
-        assets = (args.dir or (study.DIRECTORY / "models" if profile else catalog.CACHE)).resolve()
+        compiled = pool.submit(build, cuda=True) if args.backend == "cuda" else pool.submit(build)
         cases, answers = prepare(source, name, batches, cache, assets)
         binary = compiled.result()
     failed = False
@@ -193,7 +257,9 @@ def main(argv=None):
                 cache=cache, require_joint=source not in ("hub", "other"),
             )
             ok, rows = check(source, name, batch, cache, cases[batch], answers[batch])
-            label = "CPU" if backend == "cpu" else f"WGPU {info['device']}"
+            label = backend.upper()
+            if backend != "cpu":
+                label += " " + info["device"].removesuffix(" (CUDA)")
             if info.get("execution_batch", batch) != batch:
                 label += f" (execution batch {info['execution_batch']})"
             rate = batch * RUNS * 1e9 / info["elapsed_ns"]

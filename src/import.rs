@@ -367,6 +367,14 @@ pub(crate) struct Loaded {
     pub checks: Vec<Check>,
 }
 
+pub(crate) fn graph_readers(g: &Graph) -> (HashMap<&String, usize>, bool) {
+    let (mut uses, has_subgraphs) = readers(&g.nodes, &g.outputs);
+    if has_subgraphs {
+        branch::count_captures(g, &mut uses);
+    }
+    (uses, has_subgraphs)
+}
+
 pub(crate) fn load_from(
     m: Model,
     shape: Option<Dims>,
@@ -414,10 +422,8 @@ pub(crate) fn load_from(
         private_weights: HashSet::new(),
         input_extents: HashMap::new(),
     };
-    let (mut uses, has_subgraphs) = readers(&g.nodes, &g.outputs);
-    if has_subgraphs {
-        branch::count_captures(&g, &mut uses);
-    }
+    let initializers = std::mem::take(&mut g.initializers);
+    let (uses, has_subgraphs) = graph_readers(&g);
     let mut skip = HashSet::new();
     let mut files = external::Files::new(weights)?;
     let mut tables = Vec::new();
@@ -428,11 +434,31 @@ pub(crate) fn load_from(
             v.ty.as_ref()
                 .and_then(|ty| ty.tensor.as_ref())
                 .is_some_and(|ty| matches!(ty.elem, 6 | 7))
-                && !g.initializers.iter().any(|w| w.name() == v.name)
+                && !initializers.iter().any(|w| w.name() == v.name)
         })
         .map(|v| v.name.as_str())
         .collect();
-    for initializer in g.initializers {
+    for initializer in initializers {
+        #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
+        if let Some(slot) = initializer.cuda_slot.clone() {
+            // An empty constant with a nonzero logical length is already
+            // on the device. It is still shared across independent samples.
+            let t = initializer.into_tensor();
+            let shape = dims(&t.dims)?;
+            let len = size(&shape)?;
+            let id = b.buffer(Vec::new());
+            b.plan.slots[id].size = len;
+            ensure!(slot.set(id).is_ok(), "duplicate CUDA matrix slot");
+            b.values.insert(
+                t.name,
+                Data {
+                    id,
+                    shape,
+                    nhwc: false,
+                },
+            );
+            continue;
+        }
         let mut t = initializer.into_tensor();
         let name = std::mem::take(&mut t.name);
         // Only lift a gather when the table is exclusively indexed by one
@@ -1296,7 +1322,38 @@ impl Builder {
             "MatMul" | "Gemm" => {
                 let gemm = n.op == "Gemm";
                 let mut x = self.standard(x)?;
-                let mut y = self.standard(self.get(n.arg(1)?)?)?;
+                let rhs = self.get(n.arg(1)?)?;
+                #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
+                if self.plan.slots[rhs.id].size != 0
+                    && self.plan.slots[rhs.id]
+                        .initial
+                        .as_ref()
+                        .is_some_and(Vec::is_empty)
+                {
+                    // A constant product folds immediately in evaluate. A
+                    // one-hot product may inspect its table in fold::fuse.
+                    // Check the actual producer after aliases have resolved.
+                    ensure!(
+                        !gemm
+                            && !rhs.nhwc
+                            && self.plan.slots[x.id].initial.is_none()
+                            && !self
+                                .plan
+                                .steps
+                                .iter()
+                                .rev()
+                                .find(|s| s.dst == x.id)
+                                .is_some_and(|s| matches!(
+                                    s.op,
+                                    Op::Binary {
+                                        kind: Binary::Equal,
+                                        ..
+                                    }
+                                )),
+                        crate::cuda::NeedsHostWeights
+                    );
+                }
+                let mut y = self.standard(rhs)?;
                 if gemm {
                     ensure!(
                         x.shape.len() == 2

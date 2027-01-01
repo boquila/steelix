@@ -38,9 +38,17 @@ pub enum DynamicDevice {
     Cpu(usize),
     #[cfg(all(feature = "wgpu", not(target_family = "wasm")))]
     Gpu(crate::gpu::DeviceContext),
+    #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
+    Cuda(crate::cuda::DynamicContext),
 }
 
 pub trait Backend {
+    /// Target input bytes for fixed images with a compact result.
+    #[doc(hidden)]
+    fn image_input_limit(&self) -> usize {
+        0
+    }
+
     /// Target bytes per intermediate when tiling dense image batches.
     #[doc(hidden)]
     fn image_workspace(&self) -> u64 {
@@ -88,6 +96,14 @@ pub trait Executable: Send {
     /// scratch buffers. [Self::run_borrowed] must then also accept an
     /// empty output slice. [Self::run] must still support caller buffers.
     fn lends_outputs(&self) -> bool {
+        false
+    }
+
+    /// Opt in to repeating one compiled tile and lending all its results
+    /// together. Returning false leaves the ordinary per-tile copy in place.
+    #[cfg(feature = "cuda")]
+    #[doc(hidden)]
+    fn prepare_repeats(&mut self, _repeats: usize) -> bool {
         false
     }
 

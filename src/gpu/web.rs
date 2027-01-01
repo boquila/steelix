@@ -81,6 +81,7 @@ impl SessionBuilder {
             || Ok(Model::decode(bytes)?),
             weights,
             w::Limits::default().max_storage_buffer_binding_size,
+            None,
             |graph, repeats| {
                 let (plan, mut inputs, mut outputs) = graph.into_parts();
                 if repeats > 1 {

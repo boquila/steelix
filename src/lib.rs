@@ -2,6 +2,8 @@
 mod arena;
 pub mod backend;
 pub mod cpu;
+#[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
+pub mod cuda;
 mod dynamic;
 #[cfg(feature = "wgpu")]
 pub mod gpu;

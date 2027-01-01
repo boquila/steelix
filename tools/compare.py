@@ -19,10 +19,11 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("model", type=Path)
     parser.add_argument("--image", type=Path)
-    parser.add_argument("--backend", choices=["cpu", "wgpu", "both"], default="both")
+    parser.add_argument("--backend", choices=["cpu", "wgpu", "cuda", "both"], default="both",
+                        help="both compares CPU and WGPU. CUDA requires --features cuda")
     parser.add_argument("--threads", type=int, default=8)
     parser.add_argument("--runs", type=int, default=30)
-    parser.add_argument("--dir", type=Path, default=Path("target/compare"))
+    parser.add_argument("--dir", type=Path, default=Path(".steelix-local/data/compare"))
     args = parser.parse_args()
     if args.runs < 1 or args.threads < 1:
         parser.error("runs and threads must be positive")

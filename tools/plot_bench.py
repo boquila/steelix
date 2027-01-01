@@ -23,7 +23,8 @@ INPUTS = ("cuda-five.json.gz", "steelix-cuda.json.gz", "ort-cuda.json.gz", "perf
           "hub-results.json", "hub-profiles.json", "other.json.gz", "ultralytics.json.gz")
 PLOTTERS = ("plot_bench.py", "cuda_plots.py", "cuda_sources.py", "hub_cuda_plot.py", "performance_report.py",
             "latency_plot.py", "batch_scaling.py", "performance_gate.py", "other.py", "point_cloud_report.py",
-            "study_report.py", "ultralytics/figures.py", "ultralytics/report.py", "ultralytics/summary.py")
+            "study_report.py", "cuda_report.py", "ultralytics/figures.py", "ultralytics/report.py",
+            "ultralytics/summary.py")
 
 
 def draw(out):

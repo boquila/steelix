@@ -9,7 +9,7 @@ import numpy as np
 import study
 from text_inputs import PASSAGES
 
-ROOT = study.ROOT / "target/other"
+ROOT = study.DATA / "other"
 MODELS = study.MANIFEST["other"]["models"]
 TYPES = {"<f4": "f32", "<i4": "i32", "<i8": "i64", "|b1": "bool"}
 
@@ -156,7 +156,7 @@ def prepare(name, batches, cache):
         folder.mkdir(exist_ok=True, parents=True)
         link_or_copy(model, folder / "model.onnx")
         feeds = inputs(name, batch)
-        entries = [(key, TYPES[x.dtype.str], list(x.shape)) for key, x in feeds.items()]
+        entries = [[key, TYPES[x.dtype.str], list(x.shape)] for key, x in feeds.items()]
         meta = json.dumps(entries).encode()
         digest = sha256(meta)
         (folder / "inputs.json").write_bytes(meta)
@@ -271,17 +271,6 @@ def validate(data, first, *, pinned=False):
         raise ValueError(f"{name} missing or invalid optimizer control")
 
 
-def _cuda_cases(results):
-    """Keep archived CUDA checks separate from the CPU and graphics comparisons."""
-    import cuda_plots
-
-    if not cuda_plots.published(results, "other"):
-        return {}
-    return {(data["model"], batch): pair
-            for data, groups in results for device, batch, _ in groups
-            if device == "GPU" and (pair := cuda_plots.get("other", data["model"], batch))}
-
-
 def _case_labels(cases):
     grouped = {}
     for model, batch in cases:
@@ -290,163 +279,155 @@ def _case_labels(cases):
                      f"{', '.join(map(str, sizes))})" for model, sizes in grouped.items())
 
 
-def _cuda_notes(cases, results):
+def _summary(results):
+    """Use the faster WebGPU median for both its speed and its output check."""
+    import latency_plot
+
+    scores = {}
+    cuda = {}
+    faster = []
+    for data, groups in results:
+        checks = {(c["backend"], c["batch"], "windows" if c.get("webgpu_api") == "d3d12" else c["runtime"]): c
+                  for run in (data, data.get("windows_webgpu", {})) for c in run.get("checks", [])}
+        for device, batch, pair in groups:
+            key = data["model"], batch
+            backend = "cpu" if device == "CPU" else "wgpu"
+            for side, candidates in (("steelix", ("ort", "windows")), ("cuda", ("ort_cuda",))):
+                available = [k for k in candidates if "samples_per_second" in pair.get(k, {})]
+                if not available or "samples_per_second" not in pair.get(side, {}):
+                    continue
+                other = max(available, key=lambda k: pair[k]["samples_per_second"])
+                if side == "cuda":
+                    cuda[key] = pair
+                    passed = pair[side]["outputs_valid"] and pair[other]["outputs_valid"]
+                    if pair[other]["samples_per_second"] > pair["steelix"]["samples_per_second"]:
+                        faster.append(key)
+                else:
+                    passed = all(not differs(checks[backend, batch, k]["outputs"]) for k in (side, other))
+                won = pair[side]["samples_per_second"] > pair[other]["samples_per_second"]
+                scores.setdefault("cuda" if side == "cuda" else backend, []).append((won, passed))
+
+    api, baseline = latency_plot.gpu_backends(results)
+    if latency_plot.has_windows(results):
+        baseline = "Faster WebGPU path (Vulkan or Direct3D 12)"
+    labels = {"cpu": ("CPU", "CPU"), "wgpu": (api.replace(" HAL", ""), baseline), "cuda": ("CUDA", "CUDA")}
+    rows = []
+    for backend, comparisons in scores.items():
+        left, right = labels[backend]
+        passed = sum(ok for _, ok in comparisons)
+        rows.append(f"| {left} | {right} | {'█' * passed} {passed}/{len(comparisons)} |")
+    wins = [won for comparisons in scores.values() for won, _ in comparisons]
+    lead = f"**Steelix processed more inputs per second in {sum(wins)}/{len(wins)} comparisons.**"
+    if faster:
+        lead += f" ONNX Runtime CUDA was faster than Steelix WGPU (Vulkan) on {_case_labels(faster)}."
+    return lead, "\n".join(rows), cuda
+
+
+def _cuda_notes(cases):
     if not cases:
         return "", "", ""
-    wins = sum(pair["cuda"]["samples_per_second"] > pair["ort_cuda"]["samples_per_second"]
-               for pair in cases.values())
-    passed = [pair for pair in cases.values() if pair["cuda"]["outputs_valid"] and pair["ort_cuda"]["outputs_valid"]]
     mixed = sum(bool(pair["ort_cuda"]["cpu_nodes"]) for pair in cases.values())
-    mixed_passed = sum(bool(pair["ort_cuda"]["cpu_nodes"]) for pair in passed)
-    lead = (f"**Steelix CUDA processed more inputs per second than ONNX Runtime CUDA in {wins}/{len(cases)} cases.** "
-            f"Both CUDA paths passed the [output checks](#accuracy) in {len(passed)} cases. "
-            f"ONNX Runtime CUDA used CPU operations in {mixed} cases, including {mixed_passed} of those that passed.\n\n")
-    exceptions = _case_labels((data["model"], batch) for data, groups in results for device, batch, pair in groups
-                              if device == "GPU" and (data["model"], batch) in cases
-                              and cases[data["model"], batch]["ort_cuda"]["samples_per_second"]
-                              > pair["steelix"]["samples_per_second"])
-    if exceptions:
-        lead += f"ONNX Runtime CUDA was faster than Steelix WGPU (Vulkan) for {exceptions}.\n\n"
-    shifted = _case_labels(k for k, pair in cases.items()
-                           if pair["cuda"]["cpu_reference_values_outside_tolerance"])
-    audit = (f"The two ONNX Runtime CPU reference versions themselves differed beyond tolerance for {shifted}. "
-             "Each series retains its original checks.\n\n" if shifted else "")
+    placement = f" ONNX Runtime CUDA used CPU operations in {mixed}/{len(cases)} cases."
+    shifted = _case_labels(k for k, pair in cases.items() if pair["cuda"]["cpu_reference_values_outside_tolerance"])
+    ref, = {pair["cuda"]["cpu_reference"] for pair in cases.values()}
+    audit = f" Steelix CUDA used ONNX Runtime CPU {ref} as its reference."
+    if shifted:
+        audit += f" The reference versions differed beyond tolerance on {shifted}."
 
     def origin(side):
         runs = sorted({(p[side]["created_utc"][:10], p[side]["revision"]) for p in cases.values()})
         return ", ".join(f"{date} [{rev[:8]}](https://github.com/boquila/steelix/commit/{rev})"
                          for date, rev in runs)
 
-    dates = sorted({data["created_utc"][:10] for data, _ in results})
-    notes = f"""
-## Separate runs
+    links = (f"- [Steelix CUDA](steelix-cuda.json.gz) · {origin('cuda')} · standalone feature build\n"
+             f"- [ONNX Runtime CUDA](ort-cuda.json.gz) · {origin('ort_cuda')} · defaults allow lower-precision TF32\n"
+             "- [CUDA CSV](cuda-measurements.csv.gz)\n")
+    return placement, audit, links
 
-CPU and graphics measurements date from {", ".join(dates)} UTC. The CUDA charts use the same verified models and inputs on the same machine and driver.
 
-- Steelix CUDA used a standalone build of the CUDA feature ({origin("cuda")}), separate from the CPU and WGPU build.
-- ONNX Runtime CUDA used its default settings ({origin("ort_cuda")}), which allow lower-precision TF32 arithmetic.
+def _decisions(results, cuda):
+    """Keep changes to a final decision distinct from differences in raw output values."""
+    import cuda_plots
+    import latency_plot
 
-[Steelix CUDA](steelix-cuda.json.gz) · [ONNX Runtime CUDA](ort-cuda.json.gz) · [CUDA CSV](cuda-measurements.csv.gz)
-"""
-    return lead, audit, notes
+    labels = latency_plot.bar_keys(*latency_plot.gpu_backends(results), latency_plot.has_windows(results))
+    changed = {}
+    for data, _ in results:
+        counts = {}
+        name = data["model"]
+        for series in (data, data.get("windows_webgpu", {})):
+            for c in series.get("checks", []):
+                rt = "windows" if c.get("webgpu_api") == "d3d12" else c["runtime"]
+                label = labels["CPU" if c["backend"] == "cpu" else "GPU"][rt][0]
+                for o in c.get("outputs", []):
+                    if "changed_labels" in o:
+                        counts.setdefault(label, []).append((o["changed_labels"], c["batch"]))
+        for batch in data["methodology"]["batch_sizes"]:
+            for side, label in cuda_plots.SIDES.items():
+                row = cuda.get((name, batch), {}).get(side, {})
+                if row.get("changed") is not None:
+                    counts.setdefault(label, []).append((row["changed"], batch))
+        for label, checks in counts.items():
+            misses, total = map(sum, zip(*checks))
+            if misses:
+                changed.setdefault((name, misses, total), []).append(label)
+    return " ".join(f"{' and '.join(paths)} changed {misses} of {total} {MODELS[name]['label']} decisions"
+                    f"{' each' if len(paths) > 1 else ''}."
+                    for (name, misses, total), paths in changed.items())
 
 
 def document(results, models):
-    import latency_plot
-    from performance_report import throughput_summary
+    import cuda_plots
+    from performance_report import control_note
 
     first = results[0][0]
-    host = first["host"]
-    api, baseline = latency_plot.gpu_backends(results)
-    windows = latency_plot.has_windows(results)
-    cuda = _cuda_cases(results)
-    lead, audit, notes = _cuda_notes(cuda, results)
-    original = [(data, [(device, batch, {k: v for k, v in pair.items() if k not in ("cuda", "ort_cuda")})
-                        for device, batch, pair in groups]) for data, groups in results]
-    checks = [(data["model"], check) for data, _ in results
-              for group in (data, data.get("windows_webgpu", {}))
-              for check in group.get("checks", [])]
-    keys = latency_plot.bar_keys(api, baseline, windows)
-    cuda_names = {"cuda": "Steelix CUDA", "ort_cuda": "ONNX Runtime CUDA"}
-    checks.extend((name, dict(row, backend="cuda", runtime=side, batch=batch))
-                  for (name, batch), pair in cuda.items() for side, row in pair.items())
-
-    def provider(c):
-        if c["backend"] == "cuda":
-            return cuda_names[c["runtime"]]
-        runtime = "windows" if c.get("webgpu_api") == "d3d12" else c["runtime"]
-        label = keys["CPU" if c["backend"] == "cpu" else "GPU"][runtime][0]
-        return label.replace("/D3D12", " (Direct3D 12)").replace("/Vulkan", " (Vulkan)")
-
-    def lowest(field):
-        value, name, label, batch = min((o[field], MODELS[n]["label"], provider(c), c["batch"])
-                                        for n, c in checks for o in c.get("outputs", []) if field in o)
-        return f"{value:.8g} ({name}, {label}, batch {batch})"
-
-    tiles = {}
-    for n, c in checks:
-        if MODELS[n].get("fixed") and c["runtime"] in ("steelix", "cuda") and c["backend"] != "cpu" and c["batch"] == 8:
-            tiles.setdefault(provider(c), []).append(f"{c['execution_batch']} for {MODELS[n]['label']}")
-    grouping = " ".join(f"At batch 8, {side} grouped images ({', '.join(values)})." for side, values in tiles.items())
-
-    def labels(names):
-        return ", ".join(MODELS[n]["label"] for n in dict.fromkeys(names))
-
-    decisions = {}
-    flags = {}
-    for n, c in checks:
-        if "outputs" not in c:
-            continue
-        ref = c.get("cpu_reference", first["reference"])
-        failed = not c["outputs_valid"] if c["backend"] == "cuda" else differs(c["outputs"])
-        flags.setdefault((provider(c), ref), []).append(failed)
-        for o in c.get("outputs", []):
-            if "changed_labels" in o or "changed_decisions" in o:
-                counts = decisions.setdefault((n, provider(c)), [0, 0])
-                counts[0] += o.get("changed_labels", o.get("changed_decisions"))
-                counts[1] += c["batch"]
-    changed = {}
-    for (n, backend), (misses, total) in decisions.items():
-        if misses:
-            changed.setdefault((n, misses, total), []).append(backend)
-    summary = " ".join(f"{misses}/{total} {MODELS[n]['label']} decisions differed on {' and '.join(names)}."
-                       for (n, misses, total), names in changed.items())
-    summary = summary + " All other checked decisions matched." if changed else "All checked decisions matched."
-    placement = ("ONNX Runtime WebGPU ran some operations on CPU by default. "
-                 if any(c.get("cpu_ops") for _, c in checks) else "")
-
-    bars = "\n".join(f"| {side} | {ref} | {'█' * sum(failed)} {sum(failed)}/{len(failed)} |"
-                     for (side, ref), failed in flags.items())
-
-    controls = {d["model"]: d["ort_cpu_no_opt"] for d, _ in results if "ort_cpu_no_opt" in d}
-    control = ""
-    if controls:
-        names = labels(n for n, runs in controls.items() if any(map(differs, runs.values())))
-        control = " With graph optimizations off, ONNX Runtime CPU " + (
-            f"differed on {names}." if names else "matched all retested batches.")
+    host, method = first["host"], first["methodology"]
+    lead, rows, cuda = _summary(cuda_plots.augment(results, "other"))
+    placement, audit, links = _cuda_notes(cuda)
+    sources = control_note([data for data, _ in results], models)
+    dates = sorted({data["created_utc"][:10] for data, _ in results})
+    revision = first["revision"]
     version = first["ort_build"].split("git-branch=")[-1].split(",")[0].removeprefix("rel-")
     return f"""# Other ONNX models
 
-{lead}**CPU and graphics only.** {throughput_summary(original, models)}
+{lead}
 
-Each case covers one model and batch size. {host["cpu"]} ({first["methodology"]["threads"]} threads each) · {host["ort_gpu"]} · ONNX Runtime {version}. {placement}Kokoro generated one phrase at batch 1. Each decoder generated one token from cache.
+Both runtimes used the same model file, inputs and batch size. Timings include cases with [output differences](#accuracy).
+
+| Steelix | ONNX Runtime | Both passed output checks ↑ |
+| --- | --- | --- |
+{rows}
+
+{host["cpu"]} · {method["threads"]} threads · {host["ort_gpu"]} · ONNX Runtime {version}. WebGPU timings include CPU operations.{placement}
 
 ![Inputs per second](assets/other-overview.png)
 
-![Load, first and warm calls](assets/other-load-times.png)
+![Load time, first result including load and warm median](assets/other-load-times.png)
 
-![Warm median and slower calls](assets/other-latency.png)
+![Median, p95 and p99 time per batch](assets/other-latency.png)
 
-## Memory and batching
+## Batching and memory
 
-{grouping} Steelix CPU and ONNX Runtime processed these images one at a time. Steelix looked up MiniLM INT8 tokens on CPU before upload.
+At batch 8, Steelix WGPU (Vulkan){" and CUDA" if cuda else ""} processed U²-Netp images in pairs and Real-ESRGAN images in groups of four. Steelix CPU and ONNX Runtime processed them individually.
 
-![Peak RAM and VRAM](assets/other-memory.png)
+![Throughput gains from batch 1 to batches 4 and 8](assets/other-batching.png)
 
-![Batch throughput gains](assets/other-batching.png)
+![Peak RAM and sampled video memory](assets/other-memory.png)
 
 ## Accuracy
 
-{summary}
+{_decisions(results, cuda)}
 
-| Backend | ONNX Runtime CPU reference | Cases with output differences ↓ |
-| --- | --- | --- |
-{bars}
-
-{audit}Allowed error · `0.0001 × (1 + abs(reference))`, including caches. Decisions · file type, speech (≥0.5), next token.{control}
-
-Lowest similarity (−1 to 1) · sentence cosine {lowest("min_pooled_cosine")} · audio correlation {lowest("correlation")}.
+The reference was ONNX Runtime CPU {first["reference"]}.{audit} The error limit was `0.0001 × (1 + abs(reference))`.
 
 ![Output differences](assets/other-accuracy.png)
-
-## All metrics
 
 ![Wins, losses, ties and missing data](assets/other-by-metric.png)
 
 <details>
-<summary>Allocations</summary>
+<summary>Allocation counts</summary>
 
-Counters overlap. For ONNX Runtime, Rust counts only the wrapper.
+The counters overlap. Rust counts only the wrapper for ONNX Runtime.
 
 ![Windows heap](assets/other-heap.png)
 
@@ -455,9 +436,12 @@ Counters overlap. For ONNX Runtime, Rust counts only the wrapper.
 ![ONNX Runtime CPU pool](assets/other-arena.png)
 
 </details>
-{notes}
 
-[Verified models and inputs](../tools/study.json) · [CPU, WGPU and WebGPU trials](other.csv) · [Raw data](other.json.gz) · [Steelix {first["revision"][:8]}](https://github.com/boquila/steelix/commit/{first["revision"]})
+## Measurements
 
-Redraw the saved plots with `uv run tools/plot_bench.py`. For new measurements, use [steelix-bench](../tools/ultralytics/README.md#reproduce-both-studies) with `--study other`.
+The [models and inputs](../tools/study.json) ran on the same machine and driver. Each of {method["repeats"]} trials used {method["warmup"]} warm-ups and {method["runs"]} timed calls. Kokoro generated one phrase. Decoders generated one token from cache.
+
+{sources}- [CPU, WGPU and WebGPU](other.json.gz) · [CSV](other.csv) · {", ".join(dates)} · [{revision[:8]}](https://github.com/boquila/steelix/commit/{revision})
+{links}
+Redraw the plots with `uv run tools/plot_bench.py`.
 """

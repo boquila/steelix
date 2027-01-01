@@ -1,0 +1,66 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="950" height="519" viewBox="0 0 950 519" role="img" aria-labelledby="title description">
+<title id="title">Pre-filled pinned input reduced CUDA time at all three batch sizes</title><desc id="description">Steelix CUDA on an NVIDIA GeForce RTX 5080 running YOLO26n-seg. Median time per batch after warm-up. Lower is better. The same scale applies to every batch. Changes are relative to the ordinary Vec. Batch 1. Ordinary Vec 1.588700 ms, Pinned, ready to use 1.508600 ms, Copy Vec to pinned 1.651600 ms. Batch 4. Ordinary Vec 3.821950 ms, Pinned, ready to use 3.441900 ms, Copy Vec to pinned 4.070650 ms. Batch 8. Ordinary Vec 6.957450 ms, Pinned, ready to use 6.035300 ms, Copy Vec to pinned 7.403000 ms.</desc>
+<rect width="100%" height="100%" fill="#fff"/>
+<g font-family="Arial, Helvetica, Liberation Sans, sans-serif" style="font-variant-numeric:tabular-nums">
+<text x="18" y="33" font-size="24" fill="#172633" font-weight="700">Pre-filled pinned input reduced CUDA time at all three batch sizes</text>
+<text x="18" y="61" font-size="16" fill="#435568">Steelix CUDA  ·  RTX 5080  ·  YOLO26n-seg  ·  6100b837</text>
+<text x="932" y="61" font-size="16" fill="#172633" font-weight="700" text-anchor="end">Warm time per batch  ·  ↓ Lower is better</text>
+<text x="18" y="87" font-size="16" fill="#435568">Copying an existing Vec into pinned memory each time was slower than using the Vec directly.</text>
+<rect x="8" y="106" width="934" height="37" rx="4" fill="#E9EFF4"/>
+<text x="18" y="130" font-size="15" fill="#172633" font-weight="700">Batch</text>
+<text x="116" y="130" font-size="15" fill="#172633" font-weight="700">Input</text>
+<text x="290" y="130" font-size="15" fill="#172633" font-weight="700">Time from ready input to result</text>
+<text x="793" y="130" font-size="15" fill="#172633" font-weight="700" text-anchor="end">Median ms</text>
+<text x="932" y="130" font-size="15" fill="#172633" font-weight="700" text-anchor="end">Time vs Vec</text>
+<text x="18" y="187" font-size="20" fill="#172633" font-weight="700">1</text>
+<text x="18" y="212" font-size="13" fill="#435568">4.69 MiB</text>
+<path d="M290 153v82" stroke="#90A5B6"/>
+<text x="116" y="171" font-size="15" fill="#526A82">Ordinary Vec</text>
+<rect x="290" y="158" width="85.4117" height="16" fill="#526A82"><title>Ordinary Vec, batch 1, 1.588700 ms, Reference</title></rect>
+<text x="793" y="171" font-size="15" fill="#172633" text-anchor="end">1.588700</text>
+<text x="932" y="171" font-size="15" fill="#435568" text-anchor="end">Reference</text>
+<text x="116" y="199" font-size="15" fill="#1266AB" font-weight="700">Pinned, ready to use</text>
+<rect x="290" y="186" width="81.1053" height="16" fill="#1266AB"><title>Pinned, ready to use, batch 1, 1.508600 ms, −5.04%</title></rect>
+<text x="793" y="199" font-size="15" fill="#172633" font-weight="700" text-anchor="end">1.508600</text>
+<text x="932" y="199" font-size="15" fill="#1266AB" font-weight="700" text-anchor="end">−5.04%</text>
+<text x="116" y="227" font-size="15" fill="#A74F1C">Copy Vec to pinned</text>
+<rect x="290" y="214" width="88.7933" height="16" fill="#A74F1C"><title>Copy Vec to pinned, batch 1, 1.651600 ms, +3.96%</title></rect>
+<text x="793" y="227" font-size="15" fill="#172633" text-anchor="end">1.651600</text>
+<text x="932" y="227" font-size="15" fill="#A74F1C" text-anchor="end">+3.96%</text>
+<path d="M8 245h934" stroke="#C9D5DE"/>
+<text x="18" y="289" font-size="20" fill="#172633" font-weight="700">4</text>
+<text x="18" y="314" font-size="13" fill="#435568">18.75 MiB</text>
+<path d="M290 255v82" stroke="#90A5B6"/>
+<text x="116" y="273" font-size="15" fill="#526A82">Ordinary Vec</text>
+<rect x="290" y="260" width="205.4756" height="16" fill="#526A82"><title>Ordinary Vec, batch 4, 3.821950 ms, Reference</title></rect>
+<text x="793" y="273" font-size="15" fill="#172633" text-anchor="end">3.821950</text>
+<text x="932" y="273" font-size="15" fill="#435568" text-anchor="end">Reference</text>
+<text x="116" y="301" font-size="15" fill="#1266AB" font-weight="700">Pinned, ready to use</text>
+<rect x="290" y="288" width="185.0434" height="16" fill="#1266AB"><title>Pinned, ready to use, batch 4, 3.441900 ms, −9.94%</title></rect>
+<text x="793" y="301" font-size="15" fill="#172633" font-weight="700" text-anchor="end">3.441900</text>
+<text x="932" y="301" font-size="15" fill="#1266AB" font-weight="700" text-anchor="end">−9.94%</text>
+<text x="116" y="329" font-size="15" fill="#A74F1C">Copy Vec to pinned</text>
+<rect x="290" y="316" width="218.8462" height="16" fill="#A74F1C"><title>Copy Vec to pinned, batch 4, 4.070650 ms, +6.51%</title></rect>
+<text x="793" y="329" font-size="15" fill="#172633" text-anchor="end">4.070650</text>
+<text x="932" y="329" font-size="15" fill="#A74F1C" text-anchor="end">+6.51%</text>
+<path d="M8 347h934" stroke="#C9D5DE"/>
+<text x="18" y="391" font-size="20" fill="#172633" font-weight="700">8</text>
+<text x="18" y="416" font-size="13" fill="#435568">37.50 MiB</text>
+<path d="M290 357v82" stroke="#90A5B6"/>
+<text x="116" y="375" font-size="15" fill="#526A82">Ordinary Vec</text>
+<rect x="290" y="362" width="374.0463" height="16" fill="#526A82"><title>Ordinary Vec, batch 8, 6.957450 ms, Reference</title></rect>
+<text x="793" y="375" font-size="15" fill="#172633" text-anchor="end">6.957450</text>
+<text x="932" y="375" font-size="15" fill="#435568" text-anchor="end">Reference</text>
+<text x="116" y="403" font-size="15" fill="#1266AB" font-weight="700">Pinned, ready to use</text>
+<rect x="290" y="390" width="324.4697" height="16" fill="#1266AB"><title>Pinned, ready to use, batch 8, 6.035300 ms, −13.25%</title></rect>
+<text x="793" y="403" font-size="15" fill="#172633" font-weight="700" text-anchor="end">6.035300</text>
+<text x="932" y="403" font-size="15" fill="#1266AB" font-weight="700" text-anchor="end">−13.25%</text>
+<text x="116" y="431" font-size="15" fill="#A74F1C">Copy Vec to pinned</text>
+<rect x="290" y="418" width="398.0000" height="16" fill="#A74F1C"><title>Copy Vec to pinned, batch 8, 7.403000 ms, +6.40%</title></rect>
+<text x="793" y="431" font-size="15" fill="#172633" text-anchor="end">7.403000</text>
+<text x="932" y="431" font-size="15" fill="#A74F1C" text-anchor="end">+6.40%</text>
+<path d="M8 449h934" stroke="#C9D5DE"/>
+<text x="18" y="476" font-size="14" fill="#435568">All six input orders  ·  35 timed calls per block  ·  Median of six block medians  ·  Bars start at zero</text>
+<text x="18" y="500" font-size="14" fill="#435568">Both outputs matched byte for byte after every block. Preparing the original input happens outside the timer.</text>
+</g>
+</svg>

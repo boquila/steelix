@@ -11,7 +11,11 @@ import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-DIRECTORY = ROOT / "target/study"
+# The WebGPU and CUDA packages both install a binary named ort-bench.
+WEBGPU_BUILD_CACHE = ROOT / "target/benchmark-webgpu"
+# Cargo can remove its entire target directory at any time.
+DATA = ROOT / ".steelix-local/data"
+DIRECTORY = DATA / "study"
 CACHE = DIRECTORY / "runs"
 RUNTIMES = ("steelix", "ort")
 BACKENDS = ("cpu", "wgpu")
@@ -30,7 +34,7 @@ PROFILE_MODELS = {name: spec for name, spec in MANIFEST["models"].items() if "sa
 PHOTO_MODELS = {name for name, spec in MODELS.items() if spec.get("photos")}
 SPECIESNET = "SpeciesNetv4.0.0a"
 GEMMA = "embeddinggemma-300m"
-SUITE = ROOT / "target/suite"
+SUITE = DATA / "suite"
 GEMMA_DIR = SUITE / GEMMA
 GEMMA_FILES = MANIFEST["suite"][GEMMA]
 
@@ -97,22 +101,27 @@ def host_identity(binaries):
         "display_drivers": sorted(drivers),
         "libraries": {
             path.name: digest(path)
-            for path in sorted(binaries.iterdir())
+            for path in (sorted(binaries.iterdir()) if binaries is not None else ())
             if path.is_file() and path.suffix in (".dll", ".so", ".dylib")
         },
     }
 
 
-def vulkan_runners(release, dawn):
+def vulkan_runners(release, dawn, executables):
     """Keep the Windows package untouched and use the exact same executables."""
     import shutil
 
     dest = release.parent / "vulkan"
     dest.mkdir(exist_ok=True)
-    for runtime in RUNTIMES:
-        for path in release.glob(f"{runtime}-*.exe"):
-            shutil.copy2(path, dest / path.name)
-    shutil.copy2(dawn, dest / "webgpu_dawn.dll")
+
+    def stage_runner(source, target):
+        if target.is_file() and (target.samefile(source) or digest(target) == digest(source)):
+            return
+        shutil.copy2(source, target)
+
+    for path in executables:
+        stage_runner(path, dest / path.name)
+    stage_runner(dawn, dest / "webgpu_dawn.dll")
     return dest
 
 

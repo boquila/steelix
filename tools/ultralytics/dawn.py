@@ -69,7 +69,7 @@ def sources(root):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--dir", type=Path, default=Path("target/ultralytics/dawn"))
+    parser.add_argument("--dir", type=Path, default=Path(".steelix-local/data/ultralytics/dawn"))
     args = parser.parse_args()
     root = args.dir.resolve()
     root.mkdir(exist_ok=True, parents=True)

@@ -2,7 +2,7 @@ name: Benchmark reports
 
 on:
   push:
-    branches: [feature/cuda]
+    branches: [main]
     paths:
       - 'docs/**'
       - 'tools/**/*.py'
