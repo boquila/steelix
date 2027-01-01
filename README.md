@@ -4,21 +4,21 @@
 
 Run ONNX models in Rust on CPU, WGPU or NVIDIA CUDA. In the browser, use CPU or WebGPU.
 
-**[Quick start](#quick-start) · [CUDA](#nvidia-cuda) · [CLI](https://github.com/boquila/steelix/blob/main/docs/cli.md) · [Downloads](https://github.com/boquila/steelix/blob/main/docs/releases.md) · [Performance](https://github.com/boquila/steelix/blob/be7810ba81753a4a1161a2f966c12f07e7248721/docs/performance-comparison.md) · [Case studies](#case-studies) · [Operators](https://github.com/boquila/steelix/blob/bd12486f159d5012fdee8b5d6f579d81798546b6/docs/runtime.md#onnx-operators)**
+**[Quick start](#quick-start) · [CUDA](#nvidia-cuda) · [CLI](https://github.com/boquila/steelix/blob/main/docs/cli.md) · [Downloads](https://github.com/boquila/steelix/blob/main/docs/releases.md) · [Performance](https://github.com/boquila/steelix/blob/797db979ba858c31115adc27527fbf43166621fa/docs/performance-comparison.md) · [Case studies](#case-studies) · [Operators](https://github.com/boquila/steelix/blob/bd12486f159d5012fdee8b5d6f579d81798546b6/docs/runtime.md#onnx-operators)**
 
 </div>
 
-[![Median inputs per second across five models and batches 1, 4 and 8. Higher is better. Steelix CPU, WGPU/Vulkan and CUDA vs ONNX Runtime CPU, CUDA and WebGPU on Vulkan and Direct3D 12.](https://raw.githubusercontent.com/boquila/steelix/be7810ba81753a4a1161a2f966c12f07e7248721/docs/assets/performance-overview.png)](https://github.com/boquila/steelix/blob/be7810ba81753a4a1161a2f966c12f07e7248721/docs/performance-comparison.md)
+[![Median inputs per second across five models and batches 1, 4 and 8. Higher is better. Steelix CPU, WGPU/Vulkan and CUDA vs ONNX Runtime CPU, CUDA and WebGPU on Vulkan and Direct3D 12.](https://raw.githubusercontent.com/boquila/steelix/797db979ba858c31115adc27527fbf43166621fa/docs/assets/performance-overview.png)](https://github.com/boquila/steelix/blob/797db979ba858c31115adc27527fbf43166621fa/docs/performance-comparison.md)
 
-Both CUDA backends ran separately on the same RTX 5080, driver, models and inputs. Steelix CUDA passed all 15 [output checks](https://github.com/boquila/steelix/blob/be7810ba81753a4a1161a2f966c12f07e7248721/docs/performance-comparison.md#output-differences). ONNX Runtime CUDA exceeded the CPU error limits in all 15.
+Both CUDA backends ran separately on the same RTX 5080, driver, models and inputs. Steelix CUDA passed all 15 [output checks](https://github.com/boquila/steelix/blob/797db979ba858c31115adc27527fbf43166621fa/docs/performance-comparison.md#output-differences). ONNX Runtime CUDA exceeded the CPU error limits in all 15.
 
 [Steelix CUDA feature build `8f552a0`](https://github.com/boquila/steelix/commit/8f552a004f555d48b7caae4b4eb88150cb773816) · [Steelix CPU and WGPU `6100b83`](https://github.com/boquila/steelix/commit/6100b837b3fd51c5490d706bbddaac833b181b1a) · [CUDA results](https://github.com/boquila/steelix/blob/bd12486f159d5012fdee8b5d6f579d81798546b6/docs/cuda.md) · [Archived GPU-only study](https://github.com/boquila/steelix/blob/6334a8663c96eafd57e2adad951e0532770784ed/docs/performance-comparison.md)
 
 ## Case studies
 
-[Five models](https://github.com/boquila/steelix/blob/be7810ba81753a4a1161a2f966c12f07e7248721/docs/performance-comparison.md) · [BoquilaHub · 54 models](https://github.com/boquila/steelix/blob/main/docs/hub.md) · [Ultralytics · 110 models](https://github.com/boquila/steelix/blob/main/docs/ultralytics.md) ([plot](https://raw.githubusercontent.com/boquila/steelix/main/docs/assets/ultralytics-all.svg)) · [Other · 10 models](https://github.com/boquila/steelix/blob/main/docs/other.md)
+[Five models](https://github.com/boquila/steelix/blob/797db979ba858c31115adc27527fbf43166621fa/docs/performance-comparison.md) · [BoquilaHub · 54 models](https://github.com/boquila/steelix/blob/main/docs/hub.md) · [Ultralytics · 110 models](https://github.com/boquila/steelix/blob/main/docs/ultralytics.md) ([plot](https://raw.githubusercontent.com/boquila/steelix/main/docs/assets/ultralytics-all.svg)) · [Other · 10 models](https://github.com/boquila/steelix/blob/main/docs/other.md)
 
-Run `python tools/plot_bench.py` to redraw the CPU, Vulkan and CUDA plots from saved measurements.
+Run `uv run tools/plot_bench.py` to redraw the CPU, Vulkan and CUDA plots from saved measurements.
 
 **[Steelix CUDA vs ONNX Runtime CUDA · 520 additional cases](https://github.com/boquila/steelix/blob/98eb30358023781d16caed530eb648e2a36d115b/docs/cuda-study.md)** · [Download interactive plots](https://github.com/boquila/steelix/raw/98eb30358023781d16caed530eb648e2a36d115b/docs/cuda-study.html) · [All measurements](https://github.com/boquila/steelix/raw/98eb30358023781d16caed530eb648e2a36d115b/docs/cuda-study.csv.gz)
 
