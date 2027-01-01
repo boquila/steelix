@@ -185,7 +185,10 @@ def run(invoke, case, side, mode, runs, warmup, work, args, policy, control, sha
     try:
         data = invoke(case, side, mode, runs, warmup, work, args, policy, control, shader)
     except runner.Unsupported as exc:
-        save(args, key, dict(unsupported=str(exc), source=source(args, binaries)))
+        # A failed startup check, including a provider that placed no work on
+        # the GPU, must not prevent a later live retry on the same host.
+        if case["study"] != "smoke":
+            save(args, key, dict(unsupported=str(exc), source=source(args, binaries)))
         raise
     validate_execution(data)
     data["source"] = dict(source(args, binaries), pass_id=key)

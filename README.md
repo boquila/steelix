@@ -115,7 +115,7 @@ Exit code 0 indicates success, 1 indicates output differences and 2 indicates mi
 <details>
 <summary>Prepare a build or inspect its catalog</summary>
 
-Run the [manual build workflow](.github/workflows/build-steelix-bench.yml) on this branch. Select `compact` for smaller ZIPs. The workflow tests simulated workers, extracts the executable into an empty folder, checks a known result and runs a local CPU study from a configuration file.
+Run the [manual build workflow](.github/workflows/build-steelix-bench.yml) on this branch. Select `compact` for smaller ZIPs. The workflow tests simulated workers, extracts the executable into an empty folder, checks a known result and runs a local CPU study from a configuration file. Linux also checks that Steelix Vulkan works with CUDA unavailable, using Mesa's software adapter for correctness. Verify real GPU drivers on representative machines before deployment.
 
 Set the public HTTPS mirror once in [`PUBLIC_MIRROR`](tools/portable/catalog.py) or in the GitHub Actions variable `STEELIX_BENCH_PUBLIC_URL` before building. The address is embedded in the binary. Keep credentials out of it. Serve each object at `<base-url>/<sha256>` with no extension. The [mirror helper](tools/portable/mirror.py) can prepare files from study caches on the build machine.
 

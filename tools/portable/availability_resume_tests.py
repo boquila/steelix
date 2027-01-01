@@ -127,6 +127,15 @@ class StartupChange(SimulatedWorkers):
         self.assertEqual(list(report["results"][0]["measurements"]), ["steelix-cpu"])
         self.assertFalse([c for c in self.calls if c[2] != "verify"])
 
+    def test_failed_gpu_placement_does_not_disable_future_probes(self):
+        self.startup_error = runner.Unsupported("No input or output assigned to a GPU")
+        first = self.launch(2, args=self.requested)
+        self.assertEqual(first["status"], "incomplete")
+        self.assertFalse(first["skipped_backends"])
+        self.assertIn("steelix-cuda", first["backend_errors"])
+        self.startup_error = None
+        self.assertEqual(self.resume(first)["status"], "complete")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

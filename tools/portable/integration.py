@@ -128,6 +128,30 @@ class Distribution(PackagedBinary):
         self.assertEqual(reused["measurements"], case["measurements"])
         self.assertEqual(study["passes"]["saved"], 0)
 
+    @unittest.skipUnless(os.environ.get("STEELIX_BENCH_TEST_VULKAN"), "Requires software Vulkan in Linux CI")
+    def test_vulkan_without_cuda(self):
+        """Only CI may opt in to a software adapter. This is a correctness check without timing."""
+        driver = os.environ["STEELIX_BENCH_TEST_VULKAN"]
+        env = dict(VK_DRIVER_FILES=driver, VK_ICD_FILENAMES=driver, XDG_RUNTIME_DIR=str(self.root),
+                   CUDA_VISIBLE_DEVICES="-1")
+        requested = ["steelix-cuda", "steelix-vulkan"]
+        args = ["--check", "--backend", *requested, "--skip-unavailable"]
+        rejected = self.invoke(*args, status=2, env=env)
+        self.assertEqual(rejected["backends"], [])
+        self.assertEqual(set(rejected["skipped_backends"]), set(requested))
+
+        report = self.invoke(*args, "--allow-software", "--expect-gpu", "llvmpipe", env=env)
+        self.assertEqual(report["status"], "checked_with_skips")
+        self.assertEqual(report["requested_backends"], requested)
+        self.assertEqual(report["backends"], ["steelix-vulkan"])
+        self.assertEqual(set(report["skipped_backends"]), {"steelix-cuda"})
+        self.assertEqual(report["results"], [])
+        check = report["preflight"]
+        self.assertEqual(check["adapter"]["type"], "cpu")
+        self.assertEqual(set(check["checks"]), {"ort-cpu", "steelix-vulkan"})
+        self.assertEqual(check["checks"]["steelix-vulkan"]["outputs"][0]["max_abs"], 0)
+        self.assertFalse(check["different"])
+
     def test_standalone(self):
         """Only the unzipped executable is needed to plan and check a single backend."""
         backend = "steelix-metal" if sys.platform == "darwin" else "steelix-cuda"

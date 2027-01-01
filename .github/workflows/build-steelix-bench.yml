@@ -36,6 +36,19 @@ jobs:
           git fetch -q --depth=1 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" "$GITHUB_SHA"
           git checkout -q --detach FETCH_HEAD
 
+      - name: Provide software Vulkan for the offline worker check
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          if ! compgen -G '/usr/share/vulkan/icd.d/lvp_icd*.json' > /dev/null; then
+            ubuntu=(-o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=-)
+            sudo apt-get "${ubuntu[@]}" update
+            sudo apt-get "${ubuntu[@]}" install -y --no-install-recommends mesa-vulkan-drivers libvulkan1
+          fi
+          driver=(/usr/share/vulkan/icd.d/lvp_icd*.json)
+          test -f "${driver[0]}"
+          echo "STEELIX_BENCH_TEST_VULKAN=${driver[0]}" >> "$GITHUB_ENV"
+
       - name: Verify the packaged executable in an isolated folder
         shell: pwsh
         env:
