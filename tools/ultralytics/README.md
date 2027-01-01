@@ -2,6 +2,53 @@
 
 [Results](../../docs/ultralytics.md) · [BoquilaHub](../../docs/hub.md) · [File hashes](models.sha256)
 
+## Redraw without inference
+
+**Redraw all published plots from saved measurements.** Run this command from the repository root.
+
+```sh
+python tools/plot_bench.py
+```
+
+Redrawing needs NumPy, Matplotlib and Pillow. To verify the saved plots without changing them, run `python tools/plot_bench.py --check`. This check needs only Pillow beyond the Python standard library. Both commands work offline without a GPU, model files or benchmark executables.
+
+The plots use three CUDA archives. A case is one model and batch size in a study.
+
+| Study | Saved measurements |
+| --- | --- |
+| BoquilaHub, point clouds, Other and Ultralytics | [Steelix CUDA](../../docs/steelix-cuda.json.gz) and [ONNX Runtime CUDA](../../docs/ort-cuda.json.gz) for 520 cases |
+| Five README models | [Both CUDA backends](../../docs/cuda-five.json.gz) for 15 cases |
+
+Keep the original dates, revisions, file hashes and output differences. A chart change never requires new measurements.
+
+## Reproduce both studies
+
+**Use the native [steelix-bench executable](https://github.com/boquila/steelix/tree/steelix-bench) for new measurements.** It saves each verified pass automatically. Keep the report and cache together and repeat the same command after an interruption. Only the unfinished pass may need to run again.
+
+Preview the required files with `--plan` before timing a model.
+
+```sh
+./steelix-bench --study ultralytics --models yolo26n-seg --batches 1 4 8 --backend steelix-cuda --plan
+```
+
+Use a verified cache or supply a model mirror with `--base-url`. For a missing measurement, remove `--plan` and choose a new report with `-o FILE`. Keep local study files in `.steelix-local/data/`, outside Cargo's `target/` directory.
+
+### BoquilaHub
+
+Use `--study hub` for direct downloads or `--study clouds` for prepared point clouds. See the [model and input manifest](../study.json) and [output checks](../../docs/hub.md).
+
+### Match the graphics API
+
+Compare Steelix WGPU and ONNX Runtime WebGPU on Vulkan. Keep Windows Direct3D 12 results separate. Before reusing a comparison, check the exact ONNX model, inputs, host, driver and timing settings. Preserve and report any mismatch.
+
+### ONNX Runtime CUDA
+
+Reuse the saved ONNX Runtime CUDA and ONNX Runtime WebGPU (Vulkan) results. Collect those measurements only for new models. If Steelix CUDA is missing, select `--backend steelix-cuda`. The executable checks answers against ONNX Runtime CPU and times only Steelix CUDA.
+
+ONNX Runtime CUDA used default settings, which allow lower-precision TF32 arithmetic and can assign some operations to the CPU. Review output differences and CPU work alongside speed.
+
+## Ultralytics coverage
+
 Every [app download](https://github.com/ultralytics/inference/blob/8dae36952d506a974f9b4def561de247bb23df83/src/download.rs) plus RT-DETR L and X.
 
 | Models | Timing | Image API |
@@ -10,48 +57,16 @@ Every [app download](https://github.com/ultralytics/inference/blob/8dae36952d506
 | RT-DETR | Fixed batch exports | Batch 1 export |
 | Tracking and text | Released dynamic ONNX | Separate feature, text and orientation checks |
 
-## Reproduce both studies
+## Ultralytics measurements
 
-From the repository root, use Rust, [Python dependencies](#reproduce-the-exports), NumPy, OpenCV, Python ONNX Runtime, Matplotlib and [MSVC](#build-dawn). Start each build in a fresh output directory.
+- Identical ONNX bytes and inputs in separate processes. Helpers use eight person crops and bus photo signs.
+- ONNX Runtime 1.31.0 CPU reference. Retry mismatches without graph optimizations. WebGPU disables CPU fallback except where archived results specify it.
+- `cold-load` and `cold-memory` verify writes to fresh NVIDIA shader caches. The OS file cache persists.
 
-```sh
-python tools/ultralytics/prepare.py
-python tools/ultralytics/dawn.py
-python tools/ultralytics/verify_app.py --build
-python tools/ultralytics/benchmark.py --build --passes verify timing memory allocations heap
-python tools/ultralytics/benchmark.py --passes cold-load cold-memory
-```
+<details>
+<summary>Developer checks, exports and adapter setup</summary>
 
-Keep the same binaries and directory. `DIFF` causes exit 1 after the sweep. Retain differences and continue with the empty-cache run. Fix any `ERROR` before publishing. Resume with `--resume` and omit `--build`. Verification reruns when selected. Incomplete passes repeat for both runtimes.
-
-Run [BoquilaHub](#boquilahub) with matching binaries and hardware, then publish. To reuse archived BoquilaHub trials, skip that step and add `--hub-snapshot` to `--collect`.
-
-```sh
-python tools/ultralytics/report.py --collect target/ultralytics/results
-python tools/ultralytics/report.py --gate
-```
-
-For one model, add `--models yolo26n-seg --batches 1` to preparation, verification and both benchmarks. Use separate outputs.
-
-| Command | Option |
-| --- | --- |
-| `verify_app.py` | `--output target/ultralytics/yolo26n-seg-app.jsonl` |
-| `benchmark.py` | `--output target/ultralytics/yolo26n-seg-results` |
-
-## BoquilaHub
-
-Install the [benchmark dependencies](../../docs/performance-comparison.md#reproduce). Place local [ONNX files and samples](../study.json) in `target/study/models`, preserving `samples/`. For a standalone run, [build Dawn](#build-dawn) and the benchmark binaries first.
-
-```sh
-cargo build --release --locked --bins --manifest-path tools/benchmark/Cargo.toml --target-dir target/benchmark
-python tools/study.py
-python tools/benchmark_models.py study --dawn-vulkan target/ultralytics/dawn/build/webgpu_dawn.dll
-python tools/point_clouds.py --dawn-vulkan target/ultralytics/dawn/build/webgpu_dawn.dll --windows-control
-python tools/study_report.py --profiles target/clouds/measurements.json
-python tools/performance_gate.py
-```
-
-The sweep exits nonzero for raw mismatches. Verify [low-score exceptions](../../docs/hub.md) and resolve execution errors before publishing.
+These local checks are separate from collecting the published study.
 
 ## Try one change
 
@@ -85,42 +100,8 @@ Python 3.11 · Ultralytics 8.4.208 · PyTorch 2.11.0 · ONNX 1.24.0 · onnxslim 
 
 The exporter checks FP32 output shapes against [released graphs](https://github.com/ultralytics/assets/releases/tag/v8.4.0) where available. Timestamps change export hashes, so each export records its own.
 
-## Match the graphics API
-
-Steelix WGPU and ONNX Runtime WebGPU use Vulkan.
-
-### README and Other models
-
-[Build Dawn](#build-dawn). For the README, [prepare inputs](../../docs/performance-comparison.md#reproduce). [Other](../../docs/other.md) needs FFmpeg and downloads its own inputs.
-
-```sh
-# README
-python tools/benchmark_performance.py --dawn-vulkan target/ultralytics/dawn/build/webgpu_dawn.dll
-
-# Other
-python -m pip install numpy==2.4.4 onnx==1.22.0 onnxruntime==1.27.0 pillow==12.2.0 matplotlib==3.10.8 tokenizers==0.23.3
-python tools/benchmark_performance.py --study other --dawn-vulkan target/ultralytics/dawn/build/webgpu_dawn.dll
-```
-
-ONNX Runtime WebGPU uses default operator placement. Profiling is untimed. Other rechecks differences on CPU with optimizations disabled.
-
-Add `--windows-control` to publish. The same ONNX Runtime executable also runs packaged Dawn on [Direct3D 12](https://github.com/microsoft/onnxruntime/blob/402979ac1bef89dcd55add41eaa7277c407599eb/onnxruntime/core/providers/webgpu/webgpu_context.h#L177-L189). All three GPU paths rotate. Gains use the faster ONNX Runtime median throughput per model and batch. The audit scores each API (`windows_webgpu`, `webgpu_api` in JSON).
-
-### Redraw without inference
-
-| Study | Command |
-| --- | --- |
-| Five models | `python tools/benchmark_performance.py --render docs/performance-comparison.json` |
-| Other | `python tools/benchmark_performance.py --study other --render docs/other.json.gz` |
-| BoquilaHub | `python tools/study_report.py --render` |
-| Ultralytics | `python tools/ultralytics/report.py` |
-
 ### Build Dawn
 
 Run `python tools/ultralytics/dawn.py` in an x64 MSVC developer shell with CMake, Ninja, Git and Jinja2. It builds a separate Vulkan DLL from [ONNX Runtime’s pinned Dawn source](https://github.com/microsoft/onnxruntime/blob/402979ac1bef89dcd55add41eaa7277c407599eb/cmake/deps.txt). Install x64 AddressSanitizer for heap counts.
 
-## Ultralytics measurements
-
-- Identical ONNX bytes and inputs in separate processes. Helpers use eight person crops and bus photo signs.
-- ONNX Runtime 1.31.0 CPU reference. Retry mismatches without graph optimizations. WebGPU disables CPU fallback except where archived results specify it.
-- `cold-load` and `cold-memory` verify writes to fresh NVIDIA shader caches. The OS file cache persists.
+</details>

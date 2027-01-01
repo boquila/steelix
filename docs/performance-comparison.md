@@ -1,14 +1,18 @@
 # Switching from ONNX Runtime to Steelix
 
-**Steelix led 30/30 median throughput comparisons.** ONNX Runtime gained more from batching in 18/30. GPU speed uses the faster WebGPU median. Batching scores both APIs.
+**Steelix CUDA processed more inputs per second than ONNX Runtime CUDA in 15/15 cases.** Steelix CUDA passed 15/15 output checks. ONNX Runtime CUDA exceeded the CPU reference limits in 15/15 cases and ran some operations on CPU in 9/15.
+
+CPU and WGPU · **Steelix led 30/30 median throughput comparisons.** ONNX Runtime gained more from batching in 18/30. The WGPU score uses the faster WebGPU median. Batching scores both APIs.
 
 - CPU · 8 threads each.
-- GPU · Steelix WGPU/Vulkan vs ONNX Runtime WebGPU on Vulkan and Direct3D 12. WebGPU used CPU for parts of DINOv3 ViT-S/16 and EmbeddingGemma 300M. Steelix looked up EmbeddingGemma tokens on CPU before upload.
-- All image, audio and sentence values passed. Some EmbeddingGemma token values exceeded tolerance in both runtimes. Every token vector passed the error and similarity checks. [Passages](../tools/passages.json) averaged 55% padding. Longer text may scale differently.
+- GPU · Steelix WGPU/Vulkan vs ONNX Runtime WebGPU on Vulkan and Direct3D 12. WebGPU used CPU for parts of DINOv3 ViT-S/16 and EmbeddingGemma 300M. Steelix looked up EmbeddingGemma tokens on CPU before upload. The charts include both runtimes on CUDA.
+- CPU and WGPU · All image, audio and sentence values passed. Some EmbeddingGemma token values exceeded tolerance in both runtimes. Every token vector passed the error and similarity checks. [Passages](../tools/passages.json) averaged 55% padding. Longer text may scale differently.
 
 ![Inputs per second and gain](assets/performance-overview.png)
 
 [BoquilaHub](hub.md) · [Ultralytics](ultralytics.md) · [Other models](other.md) · [Linux and Apple CPU](cpu-simd.md) · [Reproduce](#reproduce)
+
+**Separate CUDA runs** · Steelix used the CUDA feature build from 2026-12-30 [`8f552a0`](https://github.com/boquila/steelix/commit/8f552a004f555d48b7caae4b4eb88150cb773816). ONNX Runtime CUDA ran on 2026-12-29 [`1d40f19`](https://github.com/boquila/steelix/commit/1d40f19448c635efe9d9ca758d01b146c646d451) with default settings that allow lower-precision TF32 arithmetic. Both used the same graphs, inputs, GPU and driver. Dashes mark missing memory and allocation measurements for ONNX Runtime CUDA in 15/15 cases.
 
 ![Load, first result including load, warm median](assets/performance-load-times.png)
 
@@ -24,7 +28,7 @@ Rust and AddressSanitizer (ASan) counts overlap. Drivers and custom allocators c
 
 ![Wins, ties and missing data](assets/performance-by-metric.png)
 
-[Trials](performance-comparison.csv) · [Raw measurements](performance-comparison.json) · [Inputs](../tools/study.json)
+[Trials](performance-comparison.csv) · [Raw measurements](performance-comparison.json) · [CUDA trials](cuda-five.json.gz) · [CUDA measurements](cuda-measurements.csv.gz) · [Inputs](../tools/study.json)
 
 <details>
 <summary>Allocations</summary>
@@ -38,7 +42,7 @@ Rust and AddressSanitizer (ASan) counts overlap. Drivers and custom allocators c
 </details>
 
 <details>
-<summary>Accuracy · 60/75 runs within tolerance</summary>
+<summary>Accuracy · CPU and WGPU · 60/75 runs within tolerance</summary>
 
 ![Output errors](assets/performance-accuracy.png)
 
@@ -69,14 +73,15 @@ Rust and AddressSanitizer (ASan) counts overlap. Drivers and custom allocators c
 
 ## Reproduce
 
-Rust · Python 3.11+ · FFmpeg · ONNX Runtime WebGPU · x64 MSVC ASan for Windows heap counts
+**Redraw the [saved plots](../tools/ultralytics/README.md#redraw-without-inference)** with `python tools/plot_bench.py`. Add `--check` to verify them without changing files. Run `python tools/performance_gate.py` to review exceptions.
 
-```sh
-python -m pip install numpy onnx==1.22.0 onnxruntime==1.27.0 pillow matplotlib tokenizers==0.23.3 torch==2.12.1 ultralytics==8.4.90 onnxslim==0.1.94
-python tools/study.py --suite
-yolo export model=target/suite/yolo26n-seg.pt format=onnx opset=19 imgsz=640 device=cpu batch=1 simplify=True end2end=False
-```
+For new measurements, use the native [steelix-bench executable](../tools/ultralytics/README.md#reproduce-both-studies) with `--study five --batches 1 4 8`. Select only the missing backend. Preview the required files with `--plan` and supply a verified cache or model mirror.
 
-Verifies [YOLO weights](https://github.com/ultralytics/assets/releases/download/v8.4.0/yolo26n-seg.pt) and [EmbeddingGemma](https://huggingface.co/onnx-community/embeddinggemma-300m-ONNX), including `onnx/model.onnx_data`.
+<details>
+<summary>Original inputs and export settings</summary>
 
-[Run the benchmark](../tools/ultralytics/README.md#match-the-graphics-api) · [Redraw](../tools/ultralytics/README.md#redraw-without-inference) · `python tools/performance_gate.py`
+The [study manifest](../tools/study.json) records the [YOLO weights](https://github.com/ultralytics/assets/releases/download/v8.4.0/yolo26n-seg.pt) and [EmbeddingGemma](https://huggingface.co/onnx-community/embeddinggemma-300m-ONNX), including `onnx/model.onnx_data`.
+
+The original preparation used Python 3.11+, FFmpeg, NumPy 2.4.4, Pillow 12.2.0, ONNX 1.22.0, ONNX Runtime 1.27.0 and tokenizers 0.23.3. The YOLO26n-seg export used PyTorch 2.12.1, Ultralytics 8.4.90 and onnxslim 0.1.94 with `format=onnx opset=19 imgsz=640 device=cpu batch=1 simplify=True end2end=False`.
+
+</details>
