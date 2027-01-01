@@ -229,8 +229,7 @@ def execute(args, report):
     if args.no_arguments and not args.base_url and (
             (previous and previous.get("selected") == [fixture]) or
             ((not previous or previous.get("status") == "awaiting_models") and
-             any(not (args.cache / sha).is_file()
-                                  for case in cases for sha in assets.required(case)))):
+             any(not (args.cache / sha).is_file() for case in cases for sha in assets.required(case)))):
         cases = [fixture]
         print("Running the bundled linear model offline. Use --help to choose other models.", file=sys.stderr)
     report.update(settings=config, selected=cases, results=[], total_cases=len(cases), stages_seconds={})

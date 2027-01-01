@@ -84,10 +84,9 @@ class Distribution(PackagedBinary):
         plan = self.invoke("--plan")
         self.assertEqual(len(plan["cases"]), 535)
         self.assertEqual(sum("app" in c for c in plan["cases"]), 0 if COMPACT else 276)
-        self.assertEqual(sum("photo_feed" in c for c in plan["cases"]), 2)
+        self.assertEqual(sum("photo_feed" in c for c in plan["cases"]), 0 if COMPACT else 2)
         self.assertTrue(all(len(key) == 64 for key in plan["files"]))
-        if not COMPACT:
-            self.assertEqual(len(plan["files"]), 529)
+        self.assertEqual(len(plan["files"]), 439 if COMPACT else 529)
 
     def test_explicit_scopes(self):
         self.assertEqual(len(self.invoke("--plan", "--group", "hub", "--batches", "2")["cases"]), 36)

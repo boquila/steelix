@@ -23,6 +23,13 @@ class Selection(SimulatedWorkers):
         self.assertEqual(report["backends"], ["steelix-cuda"])
         self.assertTrue(report["settings"]["skip_app"])
 
+    def test_compact_plan_omits_application_and_photo_downloads(self):
+        self.manifest.update(compact=True, cases=[fixture(), *catalog()])
+        plan = self.launch(args=["--plan"], output="compact-plan.json")
+        self.assertEqual(len(plan["cases"]), 535)
+        self.assertEqual(len(plan["files"]), 439)
+        self.assertFalse(any("app" in c or "photo_feed" in c for c in plan["cases"]))
+
     def test_compact_auto_uses_only_packaged_workers(self):
         self.manifest["compact"] = True
         self.host["cuda"]["driver_api"] = 12000

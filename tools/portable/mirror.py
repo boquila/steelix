@@ -117,7 +117,7 @@ if __name__ == "__main__":
         rows.append(fixture())
         selected = json.loads(args.plan.read_bytes())["cases"]
         for c in selected:
-            if c not in rows and c not in [{k: v for k, v in row.items() if k != "app"} for row in rows]:
+            if c not in rows and c not in [{k: v for k, v in row.items() if k not in ("app", "photo_feed")} for row in rows]:
                 p.error("Plan does not match the catalog in this checkout")
         rows = selected
     populate(rows, args.destination, args.study, args.suite, args.ultralytics)
