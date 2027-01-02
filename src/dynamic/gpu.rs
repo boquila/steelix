@@ -312,12 +312,13 @@ impl Encoder {
             size: input_bytes as u64,
             mapped_at_creation: true,
         });
-        if info.backend == w::Backend::Dx12 {
-            scope.check().context(
-                "Direct3D 12 graphs with data-dependent shapes need DXC. Put dxcompiler.dll beside the executable or on PATH and use WGPU_DX12_COMPILER=dxc.",
-            )?;
-        } else {
-            scope.check()?;
+        if let Err(error) = scope.check() {
+            if info.backend == w::Backend::Dx12 && error.to_string().contains("FXC") {
+                return Err(error.context(
+                    "FXC cannot compile data-dependent shapes. Put dxcompiler.dll beside the executable or on PATH and set WGPU_DX12_COMPILER=dxc.",
+                ));
+            }
+            return Err(error);
         }
         let (tx, rx) = sync_channel(2);
         Ok(Self::Portable(Box::new(Portable {

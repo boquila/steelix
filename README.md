@@ -27,9 +27,11 @@ With Rust 1.93 or later, run one command in your desktop project.
 
 | Build | Command |
 | --- | --- |
-| CPU + Vulkan, Metal or Direct3D 12 | `cargo add steelix@0.2` |
+| CPU + Vulkan, Metal or Direct3D 12 | `cargo add steelix --git https://github.com/boquila/steelix.git --branch main` |
 | Same build plus CUDA | `cargo add steelix --git https://github.com/boquila/steelix.git --branch main --features cuda` |
 | CPU only | `cargo add steelix@0.2 --no-default-features` |
+
+For fixed-shape models, `cargo add steelix@0.2` also supports Vulkan, Metal and Direct3D 12.
 
 Download the [example model](https://github.com/boquila/steelix/blob/main/tests/fixtures/linear.onnx). In Windows PowerShell, use `curl.exe`.
 

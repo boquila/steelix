@@ -154,7 +154,7 @@ For example, `Unique` returns one value for `[1, 1, 1]` and three for `[1, 2, 3]
 
 Use CPU, CUDA, Metal, Direct3D 12 or Vulkan. Browser WebGPU requires fixed intermediate sizes. Metal and Direct3D 12 store each 64-bit value in two 32-bit words. Vulkan requires 64-bit integer and floating-point shaders and 16 bytes of immediate data.
 
-On Direct3D 12, use the [DirectX Shader Compiler (DXC)](https://github.com/microsoft/DirectXShaderCompiler/releases). Put the matching `dxcompiler.dll` beside your executable or on `PATH`. Set `WGPU_DX12_COMPILER=dxc` to require DXC at startup. Fixed-shape models can still use the older FXC compiler.
+For Direct3D 12, use Shader Model 6.0 or later and the [DirectX Shader Compiler (DXC) 1.8.2502 or later](https://github.com/microsoft/DirectXShaderCompiler/releases). Put the matching `dxcompiler.dll` beside your executable or on `PATH`. Set `WGPU_BACKEND=dx12` and `WGPU_DX12_COMPILER=dxc` before launch to require both. Fixed-shape models can still use the older FXC compiler.
 
 ## Inspect a model
 

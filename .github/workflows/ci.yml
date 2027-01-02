@@ -70,7 +70,7 @@ jobs:
           - name: Linux CPU + WGPU (Mesa Vulkan)
             os: ubuntu-24.04
             test_args: --workspace -- --include-ignored
-          - name: Windows CPU-only + benchmark checks
+          - name: Windows CPU + Direct3D 12 + benchmark checks
             os: windows-latest
             test_args: --workspace --no-default-features
           - name: macOS CPU + Metal
