@@ -14,8 +14,11 @@ pub(crate) use branch::Branches;
 mod blocks;
 mod inspect;
 mod padded;
+mod resize;
 pub use inspect::{Dimension, ModelInfo, ModelMetadata, TensorInfo};
 pub use padded::PaddedSession;
+#[cfg(all(feature = "wgpu", target_family = "wasm"))]
+pub(crate) use resize::MemoryModel;
 use std::{collections::HashMap, fs::File, ops::Index, path::Path};
 
 fn open_model(path: &Path) -> Result<File> {
@@ -30,6 +33,7 @@ pub struct Session {
     exec: Box<dyn Executable>,
     execution_batch: usize,
     metadata: ModelMetadata,
+    resize: Option<Box<resize::Resize>>,
 }
 
 /// Model loading options returned by [Session::builder].
@@ -40,6 +44,7 @@ pub struct SessionBuilder {
     shape: Option<Vec<usize>>,
     shapes: HashMap<String, Vec<usize>>,
     batch: Option<usize>,
+    pub(crate) retain_bytes: bool,
 }
 impl SessionBuilder {
     /// Choose an execution backend. The default is [Cpu].
@@ -74,16 +79,27 @@ impl SessionBuilder {
         self.batch = Some(batch);
         self
     }
+    /// Keep a copy of the ONNX bytes and any external weights for
+    /// [Session::set_batch_size] when loading from memory. File-backed
+    /// sessions can already resize without keeping a copy in RAM.
+    pub fn retain_model_bytes(mut self) -> Self {
+        self.retain_bytes = true;
+        self
+    }
+
     /// Load a trusted ONNX file. External weights resolve relative to the file.
     pub fn commit_from_file(self, path: impl AsRef<Path>) -> Result<Session> {
-        let path = path.as_ref();
-        let mut file = open_model(path)?;
+        let file = open_model(path.as_ref())?;
+        let files = import::ModelFiles::new(path.as_ref())?;
+        let factory = self.backend.batch_factory();
+        let mut session = self.load_file(file, &files)?;
+        session.resize = factory.map(|f| resize::Resize::file(f, files));
+        Ok(session)
+    }
+    fn load_file(self, mut file: File, files: &import::ModelFiles) -> Result<Session> {
+        files.check("", &file)?;
         #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
-        let weights = Some(import::Weights::Directory(
-            path.parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .unwrap_or(Path::new(".")),
-        ));
+        let weights = Some(import::Weights::Directory(files));
         #[cfg(all(target_family = "wasm", target_os = "unknown"))]
         let weights = None;
         #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
@@ -104,19 +120,27 @@ impl SessionBuilder {
     }
     /// Load a trusted ONNX model with embedded weights.
     pub fn commit_from_memory(self, bytes: &[u8]) -> Result<Session> {
-        self.commit(|| Ok(Model::decode(bytes)?), None)
+        self.commit_from_memory_with_weights(bytes, &[])
     }
     /// Load external weights by relative ONNX path. Use forward slashes on all
-    /// platforms. The session does not retain the source byte slices.
+    /// platforms. The source bytes are copied only with [Self::retain_model_bytes].
     pub fn commit_from_memory_with_weights(
         self,
         bytes: &[u8],
         weights: &[(&str, &[u8])],
     ) -> Result<Session> {
-        self.commit(
+        let factory = self
+            .retain_bytes
+            .then(|| self.backend.batch_factory())
+            .flatten();
+        let mut session = self.commit(
             || Ok(Model::decode(bytes)?),
             Some(import::Weights::Memory(weights)),
-        )
+        )?;
+        if !session.inputs.native {
+            session.resize = factory.map(|f| resize::Resize::memory(f, bytes, weights));
+        }
+        Ok(session)
     }
     fn commit(
         mut self,
@@ -311,6 +335,7 @@ impl SessionBuilder {
             inputs,
             execution_batch,
             metadata: ModelMetadata::default(),
+            resize: None,
             outputs,
             values,
             exec,
@@ -355,6 +380,7 @@ impl Compiler for &dyn Backend {
             exec,
             metadata: ModelMetadata::default(),
             execution_batch: 1,
+            resize: None,
         })
     }
 
@@ -384,6 +410,7 @@ impl Compiler for &dyn Backend {
             execution_batch: single.execution_batch,
             metadata: ModelMetadata::default(),
             exec: Box::new(Independent(single)),
+            resize: None,
         }))
     }
 
@@ -412,6 +439,7 @@ impl Session {
             shape: None,
             shapes: HashMap::new(),
             batch: None,
+            retain_bytes: false,
         }
     }
     /// Model and graph metadata, available without reopening the file.

@@ -3,21 +3,36 @@ use steelix::{Result, Session, TensorData, TensorRef, inputs};
 
 #[path = "inference/dynamic.rs"]
 mod dynamic;
+#[cfg(not(target_family = "wasm"))]
+#[path = "inference/resize.rs"]
+mod resize;
 
 #[cfg(not(target_family = "wasm"))]
 type NativeTest = fn() -> Result<()>;
 
-// Type-check both tests for every native engine, even on CI machines
+// Type-check all cases for every native engine, even on CI machines
 // without a device to run them on.
 #[cfg(not(target_family = "wasm"))]
-const _: fn(steelix::backend::DynamicDevice) -> [NativeTest; 2] = |device| {
+const _: fn(steelix::backend::DynamicDevice) -> [NativeTest; 3] = |device| {
     use steelix::backend::DynamicDevice;
     match device {
-        DynamicDevice::Cpu(_) => [named_and_flat_inputs_on_cpu, dynamic::conformance_on_cpu],
+        DynamicDevice::Cpu(_) => [
+            named_and_flat_inputs_on_cpu,
+            dynamic::conformance_on_cpu,
+            resize::resize_on_cpu,
+        ],
         #[cfg(feature = "wgpu")]
-        DynamicDevice::Gpu(_) => [named_and_flat_inputs_on_wgpu, dynamic::conformance_on_wgpu],
+        DynamicDevice::Gpu(_) => [
+            named_and_flat_inputs_on_wgpu,
+            dynamic::conformance_on_wgpu,
+            resize::resize_on_wgpu,
+        ],
         #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
-        DynamicDevice::Cuda(_) => [named_and_flat_inputs_on_cuda, dynamic::conformance_on_cuda],
+        DynamicDevice::Cuda(_) => [
+            named_and_flat_inputs_on_cuda,
+            dynamic::conformance_on_cuda,
+            resize::resize_on_cuda,
+        ],
     }
 };
 
@@ -198,6 +213,23 @@ fn external_lookup() -> Result<()> {
     Ok(())
 }
 
+#[cfg_attr(target_family = "wasm", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_family = "wasm"), test)]
+fn resize_with_retained_weights() -> Result<()> {
+    let mut session = Session::builder()
+        .retain_model_bytes()
+        .with_batch_size(1)
+        .commit_from_memory_with_weights(LOOKUP, WEIGHTS)?;
+    for batch in [2, 1, 2] {
+        session.set_batch_size(batch)?;
+        assert_eq!(session.inputs()[0].shape(), [batch]);
+        if batch == 2 {
+            check_lookup(session.run(lookup_inputs(&[-1, 0]))?);
+        }
+    }
+    Ok(())
+}
+
 #[cfg(not(target_family = "wasm"))]
 #[test]
 fn external_lookup_from_file() -> Result<()> {
@@ -221,9 +253,12 @@ mod browser {
     #[wasm_bindgen_test]
     async fn webgpu_external_lookup() -> Result<()> {
         let mut gpu = Session::builder()
-            .with_input_shapes([("ids", vec![2]), ("x", vec![2, 2])])
+            .retain_model_bytes()
+            .with_input_shapes([("ids", vec![1]), ("x", vec![1, 2])])
             .commit_webgpu_from_memory_with_weights(LOOKUP, WEIGHTS)
             .await?;
+        gpu.set_batch_size(2).await?;
+        assert!(gpu.set_batch_size(0).await.is_err());
         assert_eq!(gpu.metadata()?.custom("units").as_deref(), Some("pixels"));
         assert_eq!(gpu.execution_batch_size(), 2);
         assert!(gpu.inputs()[0].is_i64());

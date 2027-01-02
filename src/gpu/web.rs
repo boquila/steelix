@@ -19,6 +19,7 @@ pub struct WebGpuSession {
     metadata: ModelMetadata,
     repeats: usize,
     runner: Program,
+    source: Option<Box<session::MemoryModel>>,
 }
 
 enum Program {
@@ -38,7 +39,8 @@ impl Drop for Readback<'_> {
 impl SessionBuilder {
     /// Compile for browser WebGPU using this builder's input shapes and batch size.
     pub async fn commit_webgpu_from_memory(self, bytes: &[u8]) -> Result<WebGpuSession> {
-        self.webgpu(bytes, None).await
+        self.commit_webgpu_from_memory_with_weights(bytes, &[])
+            .await
     }
 
     /// Supply external files by ONNX location, as for the Wasm CPU.
@@ -46,15 +48,6 @@ impl SessionBuilder {
         self,
         bytes: &[u8],
         weights: &[(&str, &[u8])],
-    ) -> Result<WebGpuSession> {
-        self.webgpu(bytes, Some(crate::import::Weights::Memory(weights)))
-            .await
-    }
-
-    async fn webgpu(
-        self,
-        bytes: &[u8],
-        weights: Option<crate::import::Weights<'_>>,
     ) -> Result<WebGpuSession> {
         let instance = w::Instance::new(w::InstanceDescriptor::new_without_display_handle());
         let adapter = instance
@@ -82,13 +75,16 @@ impl SessionBuilder {
         let result = self.compile(
             (adapter, device, queue),
             || Ok(Model::decode(bytes)?),
-            weights,
+            Some(crate::import::Weights::Memory(weights)),
             w::Limits::default().max_storage_buffer_binding_size,
             0,
         );
         scope.finish().await?;
         let (mut session, metadata) = result?;
         session.metadata = metadata;
+        if self.retain_bytes && !matches!(session.runner, Program::Dynamic(_)) {
+            session.source = Some(Box::new(session::MemoryModel::new(bytes, weights)));
+        }
         Ok(session)
     }
 }
@@ -110,6 +106,7 @@ impl session::Compiler for super::DeviceContext {
             metadata: ModelMetadata::default(),
             repeats: 1,
             runner: Program::Dynamic(gpu),
+            source: None,
         })
     }
 
@@ -134,6 +131,7 @@ impl session::Compiler for super::DeviceContext {
             values,
             repeats,
             runner: Program::Direct(runner),
+            source: None,
             metadata: ModelMetadata::default(),
         })
     }
@@ -147,11 +145,36 @@ impl session::Compiler for super::DeviceContext {
             repeats: 1,
             metadata: ModelMetadata::default(),
             runner: Program::If(Box::new(branches)),
+            source: None,
         })
     }
 }
 
 impl WebGpuSession {
+    /// Change the batch as in [Session::set_batch_size]. Load with
+    /// [SessionBuilder::retain_model_bytes] to allow recompilation.
+    pub async fn set_batch_size(&mut self, batch: usize) -> Result<()> {
+        if !self.inputs.needs_resize(batch)? {
+            return Ok(());
+        }
+        let model = self
+            .source
+            .as_ref()
+            .context("load with retain_model_bytes() to resize")?;
+        let mut next = self
+            .inputs
+            .at_batch(Session::builder(), batch)
+            .commit_webgpu_from_memory_with_weights(&model.bytes, &model.weights())
+            .await?;
+        ensure!(
+            next.device_name() == self.device_name(),
+            "batch resize changed the device"
+        );
+        next.source = self.source.take();
+        *self = next;
+        Ok(())
+    }
+
     /// Load a standalone ONNX graph. An unavailable adapter is an error.
     pub async fn from_memory(bytes: &[u8]) -> Result<Self> {
         Session::builder().commit_webgpu_from_memory(bytes).await

@@ -124,6 +124,10 @@ impl Drop for DynamicContext {
 pub struct Cuda;
 
 impl Backend for Cuda {
+    fn batch_factory(&self) -> Option<crate::backend::BatchFactory> {
+        Some(Box::new(|| crate::Session::builder().with_backend(Cuda)))
+    }
+
     fn dynamic_device(&self) -> Result<crate::backend::DynamicDevice> {
         let (_caller, ctx) = graph_context()?;
         Ok(dynamic_context(ctx))

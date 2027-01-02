@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet};
 mod branch;
 pub(crate) use branch::{Condition, PathChoice};
 mod external;
-pub(crate) use external::Weights;
+pub(crate) use external::{ModelFiles, Weights};
 mod fold;
 mod inputs;
 pub(crate) use inputs::{Check, Lookup};

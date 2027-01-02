@@ -42,7 +42,17 @@ pub enum DynamicDevice {
     Cuda(crate::cuda::DynamicContext),
 }
 
+/// Recreate the original backend settings without retaining a device or a
+/// one-shot setup worker. Only the factory has to travel with the session.
+pub type BatchFactory = Box<dyn Fn() -> crate::session::SessionBuilder + Send>;
+
 pub trait Backend {
+    /// Opt in to [crate::Session::set_batch_size]. Return a fresh builder
+    /// configured for this backend, before any device setup.
+    fn batch_factory(&self) -> Option<BatchFactory> {
+        None
+    }
+
     /// Target input bytes for fixed images with a compact result.
     #[doc(hidden)]
     fn image_input_limit(&self) -> usize {

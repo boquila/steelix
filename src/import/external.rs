@@ -2,20 +2,50 @@
 //! weight buffers without keeping a second, file-sized byte allocation alive.
 use super::*;
 use std::{
+    cell::RefCell,
+    fs::File,
     io::Read,
-    path::{Component, Path},
+    path::{Component, Path, PathBuf},
+    time::SystemTime,
 };
+
+// Keep file stamps, not open handles or copies of the tensors. The empty
+// name is reserved for the ONNX graph. External names are always relative.
+pub(crate) struct ModelFiles {
+    pub path: PathBuf,
+    stamps: RefCell<HashMap<String, (u64, Option<SystemTime>)>>,
+}
+
+impl ModelFiles {
+    pub(crate) fn new(path: &Path) -> Result<Self> {
+        Ok(Self {
+            path: std::path::absolute(path)?,
+            stamps: RefCell::default(),
+        })
+    }
+
+    pub(crate) fn check(&self, name: &str, file: &File) -> Result<()> {
+        let meta = file.metadata()?;
+        let stamp = (meta.len(), meta.modified().ok());
+        let mut stamps = self.stamps.borrow_mut();
+        ensure!(
+            *stamps.entry(name.to_owned()).or_insert(stamp) == stamp,
+            "model or external weights changed since loading"
+        );
+        Ok(())
+    }
+}
 
 #[derive(Clone, Copy)]
 pub(crate) enum Weights<'a> {
     #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
-    Directory(&'a Path),
+    Directory(&'a ModelFiles),
     Memory(&'a [(&'a str, &'a [u8])]),
 }
 
 pub(super) enum Files<'a> {
     #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
-    Directory(&'a Path, HashMap<String, std::fs::File>),
+    Directory(&'a ModelFiles, HashMap<String, File>),
     Memory(HashMap<&'a Path, &'a [u8]>),
 }
 
@@ -68,13 +98,17 @@ impl<'a> Files<'a> {
                 Ok((Reader::Memory(bytes), bytes.len() as u64))
             }
             #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
-            Self::Directory(directory, opened) => {
+            Self::Directory(model, opened) => {
                 use std::collections::hash_map::Entry;
                 let path = relative(name)?;
                 let file = match opened.entry(name.to_string()) {
                     Entry::Occupied(e) => e.into_mut(),
                     Entry::Vacant(e) => {
-                        let root = directory.canonicalize()?;
+                        let root = model
+                            .path
+                            .parent()
+                            .context("missing model directory")?
+                            .canonicalize()?;
                         let full = root.join(path).canonicalize()?;
                         ensure!(
                             full.starts_with(root) && full.is_file(),
@@ -87,7 +121,9 @@ impl<'a> Files<'a> {
                             use std::os::windows::fs::OpenOptionsExt;
                             options.share_mode(1); // FILE_SHARE_READ
                         }
-                        e.insert(options.open(full)?)
+                        let file = options.open(full)?;
+                        model.check(name, &file)?;
+                        e.insert(file)
                     }
                 };
                 let end = file.metadata()?.len();
