@@ -320,6 +320,10 @@ fn overlapping_strides_preserve_channels_and_batches() -> crate::Result<()> {
 
 struct Limited<B>(B, usize, u64);
 impl<B: Backend> Backend for Limited<B> {
+    fn dynamic_device(&self) -> crate::Result<crate::backend::DynamicDevice> {
+        self.0.dynamic_device()
+    }
+
     fn image_workspace(&self) -> u64 {
         self.2
     }

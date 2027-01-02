@@ -51,7 +51,9 @@ impl Drop for Opening {
 
 impl Backend for Opening {
     fn dynamic_device(&self) -> Result<crate::backend::DynamicDevice> {
-        Ok(crate::backend::DynamicDevice::Gpu(self.take()?))
+        Ok(crate::backend::DynamicDevice::Gpu(super::DynamicContext(
+            self.take()?,
+        )))
     }
 
     fn compile(&self, p: &Plan) -> Result<Box<dyn Executable>> {

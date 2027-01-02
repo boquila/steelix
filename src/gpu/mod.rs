@@ -376,7 +376,7 @@ impl Backend for Wgpu {
     }
 
     fn dynamic_device(&self) -> Result<DynamicDevice> {
-        Ok(DynamicDevice::Gpu(Self::open()?))
+        Ok(DynamicDevice::Gpu(DynamicContext(Self::open()?)))
     }
 
     fn prepare(&self) -> Option<Box<dyn Backend>> {
@@ -400,6 +400,19 @@ type Compiled = Box<Runner>;
 type Compiled = Box<dyn Executable>;
 
 pub(crate) type DeviceContext = (w::Adapter, w::Device, w::Queue);
+
+// Vulkan replay needs exclusive access to a queue from the same device.
+// Only this module can construct the context carried through Backend.
+#[cfg(not(target_family = "wasm"))]
+#[doc(hidden)]
+pub struct DynamicContext(DeviceContext);
+
+#[cfg(not(target_family = "wasm"))]
+impl DynamicContext {
+    pub(crate) fn into_parts(self) -> DeviceContext {
+        self.0
+    }
+}
 
 impl Wgpu {
     #[cfg(not(target_family = "wasm"))]
@@ -500,11 +513,9 @@ impl Wgpu {
         }
         // Open once, including optional shape arithmetic when supported.
         let mut required_features = w::Features::empty();
-        if adapter.features().contains(crate::dynamic::gpu::FEATURES)
-            && available.max_immediate_size >= 16
-        {
+        if crate::dynamic::gpu::supports_native(adapter.features(), available.max_immediate_size) {
             required_features = crate::dynamic::gpu::FEATURES;
-            required_limits.max_immediate_size = 16;
+            required_limits.max_immediate_size = crate::dynamic::gpu::IMMEDIATE_SIZE;
         }
         let (device, queue) = pollster::block_on(adapter.request_device(&w::DeviceDescriptor {
             required_features,

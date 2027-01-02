@@ -37,7 +37,7 @@ impl ImportedPlan {
 pub enum DynamicDevice {
     Cpu(usize),
     #[cfg(all(feature = "wgpu", not(target_family = "wasm")))]
-    Gpu(crate::gpu::DeviceContext),
+    Gpu(crate::gpu::DynamicContext),
     #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
     Cuda(crate::cuda::DynamicContext),
 }
@@ -55,6 +55,14 @@ pub trait Backend {
         0
     }
 
+    // Compiling Steelix's own tests requires an explicit choice on every
+    // backend, including the replacement returned by prepare(). Downstream
+    // implementations can still support fixed shapes only.
+    #[cfg(test)]
+    #[doc(hidden)]
+    fn dynamic_device(&self) -> Result<DynamicDevice>;
+
+    #[cfg(not(test))]
     #[doc(hidden)]
     fn dynamic_device(&self) -> Result<DynamicDevice> {
         anyhow::bail!("backend does not support data-dependent shapes")

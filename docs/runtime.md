@@ -267,8 +267,17 @@ Slot sizes are capacities in floats. Step lengths specify output size. Copies ca
 | [Vulkan upload](../src/gpu/replay/weights.rs) | Reuses CPU filter storage. Large uploads overlap CPU preparation and GPU copies across two pages (8 MiB total), freed before inference. |
 | [Vulkan HAL](../src/gpu/replay.rs) | Compatible Windows and Linux devices replay commands, grouping independent dispatches and reusing storage. Oversized buffers trigger a smaller layout, then portable WGPU. |
 | [Classifier fusion](../src/import/fold.rs) | Combines matrix multiplication and maximum selection per clip when only the highest score matters. |
-| [New device](../src/backend.rs) | Implement `backend::Backend::compile` returning `backend::Executable`. Allocate once. Fill supplied outputs in `run`. |
+| [External fixed-shape backend](../src/backend.rs) | Implement `Backend::compile` and return an `Executable`. Allocate once. Fill supplied outputs in `run`. |
 | [Optional hooks](../src/gpu/opening.rs) | `prepare` overlaps device setup with import. `compile_owned` takes ownership of weights. |
+
+### Add a built-in backend
+
+Native backends share [session setup](../src/session.rs). For another graphics API within WGPU, start with [`ShaderPath::select`](../src/dynamic/gpu.rs) and run the WGPU tests on that API.
+
+1. Gate the module and its dependencies by feature and platform. Implement [`Backend`](../src/backend.rs) on the device and on any replacement returned by `prepare`. Both need `dynamic_device`.
+2. For caller-built plans, use [`Plan::direct_io`](../src/backend/direct.rs), check lookup indices and wrap the executable with `io.wrap`. Reuse buffers and report the device in `device_name`.
+3. Give a new engine a `DynamicDevice` variant and handle it in [`dynamic::compile`](../src/dynamic/mod.rs). Keep intermediate results on the device.
+4. Register [fixed](../tests/inference.rs) and [dynamic](../tests/inference/dynamic.rs) tests for the variant. Check the actual device and run both suites in [CI](../.github/workflows/ci.yml). Use `cargo check --all-targets --all-features` to catch omissions without opening a device.
 
 <details>
 <summary>CUDA memory use and precision</summary>

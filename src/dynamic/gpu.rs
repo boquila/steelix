@@ -13,6 +13,46 @@ mod tests;
 pub(crate) const FEATURES: w::Features = w::Features::SHADER_INT64
     .union(w::Features::SHADER_F64)
     .union(w::Features::IMMEDIATES);
+pub(crate) const IMMEDIATE_SIZE: u32 = size_of::<[u32; 4]>() as u32;
+
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn supports_native(features: w::Features, max_immediate_size: u32) -> bool {
+    features.contains(FEATURES) && max_immediate_size >= IMMEDIATE_SIZE
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ShaderPath {
+    Native64,
+    Portable,
+    Software(String),
+}
+
+impl ShaderPath {
+    fn select(
+        backend: w::Backend,
+        device_type: w::DeviceType,
+        native_supported: impl FnOnce() -> bool,
+        dispatch: impl FnOnce() -> String,
+    ) -> Option<Self> {
+        match backend {
+            w::Backend::Vulkan => native_supported().then_some(Self::Native64),
+            w::Backend::Dx12 | w::Backend::BrowserWebGpu if device_type == w::DeviceType::Cpu => {
+                Some(Self::Software(dispatch()))
+            }
+            w::Backend::Metal | w::Backend::Dx12 | w::Backend::BrowserWebGpu => {
+                Some(Self::Portable)
+            }
+            w::Backend::Noop | w::Backend::Gl => None,
+        }
+    }
+
+    fn native(&self) -> bool {
+        match self {
+            Self::Native64 => true,
+            Self::Portable | Self::Software(_) => false,
+        }
+    }
+}
 
 pub(crate) struct Gpu {
     plan: Schedule,
@@ -138,16 +178,21 @@ fn dispatch_cases(used: &std::collections::HashSet<&str>) -> String {
     prepare + &eval
 }
 
-fn shader(native: bool, dispatch: Option<&str>) -> String {
+fn shader(path: &ShaderPath) -> String {
+    let dispatch = match path {
+        ShaderPath::Native64 | ShaderPath::Portable => include_str!("gpu/dispatch.wgsl"),
+        ShaderPath::Software(cases) => cases.as_str(),
+    };
+    let software = matches!(path, ShaderPath::Software(_));
     let mut s = String::new();
     for (i, op) in OPS.iter().enumerate() {
         s.push_str(&format!("const OP_{op} = {i}u;\n"));
     }
-    if !native {
+    if !path.native() {
         s.push_str(include_str!("gpu/soft_int.wgsl"));
         s.push_str(include_str!("gpu/soft_float.wgsl"));
     }
-    if dispatch.is_some() {
+    if software {
         s.push_str(include_str!("gpu/software.wgsl"));
     }
     for module in [
@@ -166,11 +211,11 @@ fn shader(native: bool, dispatch: Option<&str>) -> String {
         let mut emit = true;
         for line in module.split_inclusive('\n') {
             match line.trim_end() {
-                "#dispatch" => s.push_str(dispatch.unwrap_or(include_str!("gpu/dispatch.wgsl"))),
-                "#if NATIVE_64" => emit = native,
-                "#if PORTABLE" => emit = !native,
+                "#dispatch" => s.push_str(dispatch),
+                "#if NATIVE_64" => emit = path.native(),
+                "#if PORTABLE" => emit = !path.native(),
                 "#if BROWSER" => emit = cfg!(target_family = "wasm"),
-                "#if SOFTWARE" => emit = dispatch.is_some(),
+                "#if SOFTWARE" => emit = software,
                 "#else" => emit = !emit,
                 "#endif" => emit = true,
                 _ if emit => s.push_str(line),
@@ -190,28 +235,31 @@ pub(super) fn compile(
     ports: Vec<Port>,
 ) -> Result<Box<Gpu>> {
     let info = adapter.get_info();
-    let software = info.device_type == w::DeviceType::Cpu
-        && matches!(info.backend, w::Backend::Dx12 | w::Backend::BrowserWebGpu);
-    let dispatch = software.then(|| software_dispatch(&program));
+    let Some(path) = ShaderPath::select(
+        info.backend,
+        info.device_type,
+        // Wgpu::request enables these features together with IMMEDIATE_SIZE.
+        || device.features().contains(FEATURES),
+        || software_dispatch(&program),
+    ) else {
+        bail!(
+            "Data-dependent shapes require Metal, Direct3D 12 or Vulkan with 64-bit shaders and 16 bytes of immediate data. Got {:?} on {}.",
+            info.backend,
+            info.name
+        );
+    };
+    // Exercise the same shader and dispatch path on software Vulkan in CI.
+    #[cfg(test)]
+    let path = if path.native() && std::env::var_os("STEELIX_TEST_PORTABLE_SHADERS").is_some() {
+        ShaderPath::Portable
+    } else {
+        path
+    };
     let mut encoded = encoding::encode("WGPU", program, &values, inputs)?;
     let heap = encoded.heap;
     #[cfg(not(target_family = "wasm"))]
     let weight_words = encoded.weight_words;
     let limits = adapter.limits();
-    let native = match info.backend {
-        #[cfg(target_family = "wasm")]
-        w::Backend::BrowserWebGpu => false,
-        w::Backend::Metal | w::Backend::Dx12 => false,
-        w::Backend::Vulkan if device.features().contains(FEATURES) => true,
-        _ => bail!(
-            "Data-dependent shapes require Metal, Direct3D 12 or Vulkan with 64-bit shaders and 16 bytes of immediate data. Got {:?} on {}.",
-            info.backend,
-            info.name
-        ),
-    };
-    // Exercise the same shader and dispatch path on software Vulkan in CI.
-    #[cfg(test)]
-    let native = native && std::env::var_os("STEELIX_TEST_PORTABLE_SHADERS").is_none();
     let limit = limits
         .max_storage_buffer_binding_size
         .min(limits.max_buffer_size);
@@ -283,7 +331,7 @@ pub(super) fn compile(
         publish,
         ports,
     };
-    let encoder = Encoder::new(&plan, info, input_len * 4, native, dispatch.as_deref())?;
+    let encoder = Encoder::new(&plan, info, input_len * 4, &path)?;
     Ok(Box::new(Gpu { plan, encoder }))
 }
 
@@ -329,13 +377,12 @@ impl Encoder {
         plan: &Schedule,
         info: w::AdapterInfo,
         input_bytes: usize,
-        native: bool,
-        dispatch: Option<&str>,
+        path: &ShaderPath,
     ) -> Result<Self> {
         debug_assert!(input_bytes as u64 <= plan.permanent);
-        let source = shader(native, dispatch);
+        let source = shader(path);
         #[cfg(any(target_os = "linux", target_os = "windows"))]
-        if native
+        if path.native()
             && let Some(replay) =
                 crate::gpu::DynamicReplay::new(plan, &source, &info.name, input_bytes)?
         {
@@ -348,7 +395,9 @@ impl Encoder {
             label: None,
             source: w::ShaderSource::Wgsl(source.into()),
         });
-        let params = (!native).then(|| Parameters::new(plan)).transpose()?;
+        let params = (!path.native())
+            .then(|| Parameters::new(plan))
+            .transpose()?;
         let (layout, group) = bind(device, &plan.buffers[..4], params.as_ref());
         let (indirect_layout, grid) = bind(device, &plan.buffers[4..], None);
         let mut pipelines = HashMap::new();
@@ -362,7 +411,7 @@ impl Encoder {
             let pipeline_layout = device.create_pipeline_layout(&w::PipelineLayoutDescriptor {
                 label: None,
                 bind_group_layouts: &layouts[..count],
-                immediate_size: if native { 16 } else { 0 },
+                immediate_size: if path.native() { IMMEDIATE_SIZE } else { 0 },
             });
             let pipeline = device.create_compute_pipeline(&w::ComputePipelineDescriptor {
                 label: Some(key),
