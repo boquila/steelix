@@ -71,7 +71,7 @@ On Windows, workers prefer separate cores sharing one L3 cache. Set `STEELIX_NO_
 
 On Windows, Steelix tries a discrete Vulkan GPU first. Set `WGPU_BACKEND=vulkan` or `WGPU_BACKEND=dx12` before starting your app to request a specific graphics API.
 
-For [data-dependent shapes](#data-dependent-shapes), use Metal or a Vulkan device with 64-bit shader support.
+For [data-dependent shapes](#data-dependent-shapes), use Metal, Direct3D 12 with DXC or a Vulkan device with 64-bit shader support.
 
 ## CUDA
 
@@ -152,7 +152,9 @@ Use trusted graphs with nodes in dependency order. Steelix skips full schema val
 
 For example, `Unique` returns one value for `[1, 1, 1]` and three for `[1, 2, 3]`. Steelix computes the result size on the device for each call.
 
-Use CPU, CUDA, Metal or Vulkan. Metal stores each 64-bit value in two 32-bit words. Vulkan requires 64-bit integer and floating-point shaders and 16 bytes of immediate data. Direct3D 12 and browser WebGPU require fixed intermediate shapes.
+Use CPU, CUDA, Metal, Direct3D 12 or Vulkan. Browser WebGPU requires fixed intermediate sizes. Metal and Direct3D 12 store each 64-bit value in two 32-bit words. Vulkan requires 64-bit integer and floating-point shaders and 16 bytes of immediate data.
+
+On Direct3D 12, use the [DirectX Shader Compiler (DXC)](https://github.com/microsoft/DirectXShaderCompiler/releases). Put the matching `dxcompiler.dll` beside your executable or on `PATH`. Set `WGPU_DX12_COMPILER=dxc` to require DXC at startup. Fixed-shape models can still use the older FXC compiler.
 
 ## Inspect a model
 

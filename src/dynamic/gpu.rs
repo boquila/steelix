@@ -143,10 +143,10 @@ pub(super) fn compile(
     let info = adapter.get_info();
     let limits = adapter.limits();
     let native = match info.backend {
-        w::Backend::Metal => false,
+        w::Backend::Metal | w::Backend::Dx12 => false,
         w::Backend::Vulkan if device.features().contains(FEATURES) => true,
         _ => bail!(
-            "Data-dependent shapes require Metal or Vulkan with 64-bit shaders and 16 bytes of immediate data. Got {:?} on {}.",
+            "Data-dependent shapes require Metal, Direct3D 12 or Vulkan with 64-bit shaders and 16 bytes of immediate data. Got {:?} on {}.",
             info.backend,
             info.name
         ),
@@ -312,7 +312,13 @@ impl Encoder {
             size: input_bytes as u64,
             mapped_at_creation: true,
         });
-        scope.check()?;
+        if info.backend == w::Backend::Dx12 {
+            scope.check().context(
+                "Direct3D 12 graphs with data-dependent shapes need DXC. Put dxcompiler.dll beside the executable or on PATH and use WGPU_DX12_COMPILER=dxc.",
+            )?;
+        } else {
+            scope.check()?;
+        }
         let (tx, rx) = sync_channel(2);
         Ok(Self::Portable(Box::new(Portable {
             name: format!("{} ({:?})", info.name, info.backend),

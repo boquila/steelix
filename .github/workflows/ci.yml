@@ -201,6 +201,18 @@ jobs:
         run: |
           cargo test --locked --lib dynamic::tests:: -- --ignored --test-threads=1 --nocapture
 
+      - name: Run data-dependent graphs on Direct3D 12
+        if: runner.os == 'Windows'
+        env:
+          WGPU_BACKEND: dx12
+          WGPU_DX12_COMPILER: dxc
+        run: |
+          $compiler = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\dxcompiler.dll" |
+            Sort-Object { [version]$_.Directory.Parent.Name } -Descending | Select-Object -First 1
+          if (!$compiler) { throw 'Windows SDK dxcompiler.dll missing' }
+          $env:PATH = "$($compiler.DirectoryName);$env:PATH"
+          cargo test --locked --lib dynamic::tests:: -- --ignored --test-threads=1 --nocapture
+
       - name: Check C11 on CPU and WGPU, and C++17 on CPU
         if: runner.os == 'Linux' && !matrix.target
         run: |
