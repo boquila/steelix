@@ -370,23 +370,25 @@ fn release_unused(plan: &mut Plan) -> Vec<usize> {
 }
 
 #[cfg(not(target_family = "wasm"))]
-crate::backend::builtin! {
-    impl Backend for Wgpu {
-        fn image_workspace(&self) -> u64 {
-            w::Limits::default().max_storage_buffer_binding_size
-        }
+impl Backend for Wgpu {
+    fn image_workspace(&self) -> u64 {
+        w::Limits::default().max_storage_buffer_binding_size
+    }
 
-        fn prepare(&self) -> Option<Box<dyn Backend>> {
-            opening::start()
-        }
+    fn dynamic_device(&self) -> Result<DynamicDevice> {
+        Ok(DynamicDevice::Gpu(DynamicContext(Self::open()?)))
+    }
 
-        fn compile(&self, p: &Plan) -> Result<Box<dyn Executable>> {
-            Self::direct(p, Self::open)
-        }
+    fn prepare(&self) -> Option<Box<dyn Backend>> {
+        opening::start()
+    }
 
-        fn compile_imported(&self, plan: ImportedPlan) -> Result<Box<dyn Executable>> {
-            Self::imported(plan, Self::open)
-        }
+    fn compile(&self, p: &Plan) -> Result<Box<dyn Executable>> {
+        Self::direct(p, Self::open)
+    }
+
+    fn compile_imported(&self, plan: ImportedPlan) -> Result<Box<dyn Executable>> {
+        Self::imported(plan, Self::open)
     }
 }
 
@@ -413,11 +415,6 @@ impl DynamicContext {
 }
 
 impl Wgpu {
-    #[cfg(not(target_family = "wasm"))]
-    fn open_dynamic(&self) -> Result<DynamicDevice> {
-        Ok(DynamicDevice::Gpu(DynamicContext(Self::open()?)))
-    }
-
     #[cfg(not(target_family = "wasm"))]
     fn direct(
         p: &Plan,

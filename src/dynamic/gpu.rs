@@ -46,7 +46,10 @@ impl ShaderPath {
     }
 
     fn native(&self) -> bool {
-        matches!(self, Self::Native64)
+        match self {
+            Self::Native64 => true,
+            Self::Portable | Self::Software(_) => false,
+        }
     }
 }
 

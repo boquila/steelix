@@ -199,6 +199,8 @@ fn wgpu_preserves_output_types() -> crate::Result<()> {
 fn sequential_batch_preserves_output_types() -> crate::Result<()> {
     struct Single;
     impl Backend for Single {
+        fixed_only!();
+
         fn compile(&self, plan: &Plan) -> crate::Result<Box<dyn Executable>> {
             anyhow::ensure!(plan.input_shape[0] == 1, "one sample at a time");
             Cpu::default().compile(plan)
@@ -212,6 +214,8 @@ fn prepared_backend_survives_batch_fallback() -> crate::Result<()> {
     struct Pending;
     struct Ready;
     impl Backend for Pending {
+        fixed_only!();
+
         fn prepare(&self) -> Option<Box<dyn Backend>> {
             Some(Box::new(Ready))
         }
@@ -220,6 +224,8 @@ fn prepared_backend_survives_batch_fallback() -> crate::Result<()> {
         }
     }
     impl Backend for Ready {
+        fixed_only!();
+
         fn prepare(&self) -> Option<Box<dyn Backend>> {
             unreachable!("prepare only once per session")
         }

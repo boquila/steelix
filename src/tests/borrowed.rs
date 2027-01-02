@@ -102,6 +102,8 @@ fn shared_output_bounds_and_ownership() -> Result<()> {
 fn reject_missing_borrowed_outputs() -> Result<()> {
     struct Missing;
     impl Backend for Missing {
+        fixed_only!();
+
         fn compile(&self, _: &Plan) -> Result<Box<dyn Executable>> {
             Ok(Box::new(Self))
         }
@@ -192,6 +194,8 @@ fn named_feeds_borrow_in_graph_order_around_a_packed_scalar() -> Result<()> {
     static RIGHT: [f32; 2] = [4., 5.];
     struct Observe;
     impl Backend for Observe {
+        fixed_only!();
+
         fn compile(&self, _: &Plan) -> Result<Box<dyn Executable>> {
             Ok(Box::new(Self))
         }

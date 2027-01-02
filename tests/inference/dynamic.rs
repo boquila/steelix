@@ -83,7 +83,32 @@ macro_rules! dynamic_cases {
 
 #[cfg_attr(target_family = "wasm", wasm_bindgen_test::wasm_bindgen_test)]
 #[cfg_attr(not(target_family = "wasm"), test)]
-fn conformance_on_cpu() -> Result<()> {
+fn external_fixed_only_backend_rejects_dynamic_graphs() {
+    use steelix::backend::{Backend, Executable, Plan};
+
+    struct FixedOnly;
+    impl Backend for FixedOnly {
+        fn compile(&self, _: &Plan) -> Result<Box<dyn Executable>> {
+            unreachable!("dynamic graphs must bypass fixed-shape compilation")
+        }
+    }
+
+    let result = Session::builder()
+        .with_backend(FixedOnly)
+        .commit_from_memory(LOOKUP);
+    let error = result
+        .err()
+        .expect("fixed-only backend accepted a dynamic graph");
+    assert!(
+        error
+            .to_string()
+            .contains("does not support data-dependent shapes")
+    );
+}
+
+#[cfg_attr(target_family = "wasm", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_family = "wasm"), test)]
+pub(super) fn conformance_on_cpu() -> Result<()> {
     dynamic_cases!(
         Session::builder(),
         |name: &str| assert_eq!(name, "CPU"),
@@ -94,7 +119,7 @@ fn conformance_on_cpu() -> Result<()> {
 #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
 #[test]
 #[ignore = "requires an NVIDIA CUDA device"]
-fn conformance_on_cuda() -> Result<()> {
+pub(super) fn conformance_on_cuda() -> Result<()> {
     dynamic_cases!(
         Session::builder().with_backend(steelix::cuda::Cuda),
         |name: &str| assert!(name.ends_with(" (CUDA)"), "{name}"),
@@ -105,24 +130,10 @@ fn conformance_on_cuda() -> Result<()> {
 #[cfg(all(feature = "wgpu", not(target_family = "wasm")))]
 #[test]
 #[ignore = "requires a WGPU adapter"]
-fn conformance_on_wgpu() -> Result<()> {
-    use wgpu::Backends;
-    let requested = Backends::from_env().unwrap_or_default();
-    let check = |name: &str| {
-        let actual = if name.ends_with(" (Vulkan HAL)") || name.ends_with(" (Vulkan)") {
-            Backends::VULKAN
-        } else if name.ends_with(" (Dx12)") {
-            Backends::DX12
-        } else if name.ends_with(" (Metal)") {
-            Backends::METAL
-        } else {
-            panic!("Unexpected WGPU device {name}");
-        };
-        assert!(requested.contains(actual), "{name} outside {requested:?}");
-    };
+pub(super) fn conformance_on_wgpu() -> Result<()> {
     dynamic_cases!(
         Session::builder().with_backend(steelix::gpu::Wgpu),
-        check,
+        super::check_wgpu_device,
         commit_from_memory
     )
 }

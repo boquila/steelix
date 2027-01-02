@@ -282,8 +282,8 @@ fn packed_projection(
     }
 }
 
-impl Backend for Cpu {
-    fn compile_imported(&self, mut plan: ImportedPlan) -> Result<Box<dyn Executable>> {
+impl Cpu {
+    pub(super) fn compile_imported(&self, mut plan: ImportedPlan) -> Result<Box<dyn Executable>> {
         ops::fuse_scales(&mut plan.0);
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         if v::enabled() {
@@ -346,10 +346,12 @@ impl Backend for Cpu {
         self.build(plan.0, transform, kernels, layout)
     }
 
+    #[cfg(test)]
     fn compile(&self, p: &Plan) -> Result<Box<dyn Executable>> {
         self.compile_owned(p.clone())
     }
-    fn compile_owned(&self, p: Plan) -> Result<Box<dyn Executable>> {
+
+    pub(super) fn compile_owned(&self, p: Plan) -> Result<Box<dyn Executable>> {
         let (io, lookups) = p.direct_io()?;
         let mut kernels = vec![Kernel::Generic; p.steps.len()];
         for (i, width) in lookups {
@@ -359,8 +361,7 @@ impl Backend for Cpu {
         }
         Ok(io.wrap(self.build(p, Entry::Copy, kernels, memory::Layout::default())?))
     }
-}
-impl Cpu {
+
     #[allow(unused_mut)]
     fn build(
         &self,

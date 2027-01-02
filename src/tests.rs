@@ -2,6 +2,15 @@ use crate::{Session, backend::Backend, cpu::Cpu, onnx::*, value::TensorRef};
 use ndarray::{Array4, array};
 use prost::Message;
 
+// These test doubles should never see a data-dependent graph.
+macro_rules! fixed_only {
+    () => {
+        fn dynamic_device(&self) -> crate::Result<crate::backend::DynamicDevice> {
+            unreachable!("expected a fixed-shape graph")
+        }
+    };
+}
+
 mod borrowed;
 mod feeds;
 mod grid;

@@ -5,6 +5,23 @@ use steelix::{Result, Session, TensorData, TensorRef, inputs};
 mod dynamic;
 
 #[cfg(not(target_family = "wasm"))]
+type NativeTest = fn() -> Result<()>;
+
+// Type-check both tests for every native engine, even on CI machines
+// without a device to run them on.
+#[cfg(not(target_family = "wasm"))]
+const _: fn(steelix::backend::DynamicDevice) -> [NativeTest; 2] = |device| {
+    use steelix::backend::DynamicDevice;
+    match device {
+        DynamicDevice::Cpu(_) => [named_and_flat_inputs_on_cpu, dynamic::conformance_on_cpu],
+        #[cfg(feature = "wgpu")]
+        DynamicDevice::Gpu(_) => [named_and_flat_inputs_on_wgpu, dynamic::conformance_on_wgpu],
+        #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
+        DynamicDevice::Cuda(_) => [named_and_flat_inputs_on_cuda, dynamic::conformance_on_cuda],
+    }
+};
+
+#[cfg(not(target_family = "wasm"))]
 const MODEL: &str = "tests/fixtures/linear.onnx";
 
 // y = x @ [[1, 2, 3], [4, 5, 6]] + [1, 0, -1]
@@ -92,7 +109,9 @@ fn supplied_shapes_must_match_the_batch() -> Result<()> {
 #[cfg(not(target_family = "wasm"))]
 #[test]
 fn named_and_flat_inputs_on_cpu() -> Result<()> {
-    check_both_apis(Session::from_file(MODEL)?)
+    let session = Session::from_file(MODEL)?;
+    assert_eq!(session.device_name(), "CPU");
+    check_both_apis(session)
 }
 
 #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
@@ -107,12 +126,29 @@ fn named_and_flat_inputs_on_cuda() -> Result<()> {
 }
 
 #[cfg(all(feature = "wgpu", not(target_family = "wasm")))]
+fn check_wgpu_device(name: &str) {
+    use wgpu::Backends;
+    let requested = Backends::from_env().unwrap_or_default();
+    let actual = if name.ends_with(" (Vulkan HAL)") || name.ends_with(" (Vulkan)") {
+        Backends::VULKAN
+    } else if name.ends_with(" (Dx12)") {
+        Backends::DX12
+    } else if name.ends_with(" (Metal)") {
+        Backends::METAL
+    } else {
+        panic!("Unexpected WGPU device {name}");
+    };
+    assert!(requested.contains(actual), "{name} outside {requested:?}");
+}
+
+#[cfg(all(feature = "wgpu", not(target_family = "wasm")))]
 #[test]
 #[ignore = "requires a WGPU adapter"]
 fn named_and_flat_inputs_on_wgpu() -> Result<()> {
     let session = Session::builder()
         .with_backend(steelix::gpu::Wgpu)
         .commit_from_file(MODEL)?;
+    check_wgpu_device(session.device_name());
     check_both_apis(session)
 }
 

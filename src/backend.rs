@@ -42,20 +42,6 @@ pub enum DynamicDevice {
     Cuda(crate::cuda::DynamicContext),
 }
 
-// Built-in backends, including prepared devices, must define open_dynamic.
-// A missing method is a compile error. Third-party backends keep their default.
-macro_rules! builtin {
-    (impl $backend:ident for $ty:ty { $($method:item)* }) => {
-        impl $backend for $ty {
-            fn dynamic_device(&self) -> $crate::Result<$crate::backend::DynamicDevice> {
-                self.open_dynamic()
-            }
-            $($method)*
-        }
-    };
-}
-pub(crate) use builtin;
-
 pub trait Backend {
     /// Target input bytes for fixed images with a compact result.
     #[doc(hidden)]
@@ -69,6 +55,14 @@ pub trait Backend {
         0
     }
 
+    // Compiling Steelix's own tests requires an explicit choice on every
+    // backend, including the replacement returned by prepare(). Downstream
+    // implementations can still support fixed shapes only.
+    #[cfg(test)]
+    #[doc(hidden)]
+    fn dynamic_device(&self) -> Result<DynamicDevice>;
+
+    #[cfg(not(test))]
     #[doc(hidden)]
     fn dynamic_device(&self) -> Result<DynamicDevice> {
         anyhow::bail!("backend does not support data-dependent shapes")

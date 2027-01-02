@@ -27,10 +27,6 @@ pub(super) fn start() -> Option<Box<dyn Backend>> {
 }
 
 impl Opening {
-    fn open_dynamic(&self) -> Result<crate::backend::DynamicDevice> {
-        Ok(super::dynamic_context(self.context()?.clone()))
-    }
-
     fn spawn() -> std::io::Result<Self> {
         Builder::new()
             .name("steelix-cuda".to_owned())
@@ -120,32 +116,34 @@ impl Drop for Opening {
     }
 }
 
-crate::backend::builtin! {
-    impl Backend for Opening {
-        fn image_input_limit(&self) -> usize {
-            Cuda.image_input_limit()
-        }
+impl Backend for Opening {
+    fn image_input_limit(&self) -> usize {
+        Cuda.image_input_limit()
+    }
 
-        fn image_workspace(&self) -> u64 {
-            Cuda.image_workspace()
-        }
+    fn image_workspace(&self) -> u64 {
+        Cuda.image_workspace()
+    }
 
-        fn compile(&self, plan: &Plan) -> Result<Box<dyn Executable>> {
-            Cuda::direct(plan, || self.get())
-        }
+    fn dynamic_device(&self) -> Result<crate::backend::DynamicDevice> {
+        Ok(super::dynamic_context(self.context()?.clone()))
+    }
 
-        fn compile_imported(&self, plan: ImportedPlan) -> Result<Box<dyn Executable>> {
-            // Check before layout selection, while each logical weight is
-            // still empty. A retry may already have reloaded its full values.
-            let packed = self.pending.borrow().iter().any(|r| {
-                r.packed_columns.is_some()
-                    && r.slot
-                        .get()
-                        .and_then(|&id| plan.0.slots.get(id))
-                        .is_some_and(|s| s.initial.as_ref().is_some_and(Vec::is_empty))
-            });
-            Cuda::imported(plan, || self.get(), packed)
-        }
+    fn compile(&self, plan: &Plan) -> Result<Box<dyn Executable>> {
+        Cuda::direct(plan, || self.get())
+    }
+
+    fn compile_imported(&self, plan: ImportedPlan) -> Result<Box<dyn Executable>> {
+        // Check before layout selection, while each logical weight is
+        // still empty. A retry may already have reloaded its full values.
+        let packed = self.pending.borrow().iter().any(|r| {
+            r.packed_columns.is_some()
+                && r.slot
+                    .get()
+                    .and_then(|&id| plan.0.slots.get(id))
+                    .is_some_and(|s| s.initial.as_ref().is_some_and(Vec::is_empty))
+        });
+        Cuda::imported(plan, || self.get(), packed)
     }
 }
 
