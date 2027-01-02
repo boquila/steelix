@@ -15,6 +15,7 @@ pub(crate) const FEATURES: w::Features = w::Features::SHADER_INT64
     .union(w::Features::IMMEDIATES);
 pub(crate) const IMMEDIATE_SIZE: u32 = size_of::<[u32; 4]>() as u32;
 
+#[cfg(not(target_family = "wasm"))]
 pub(crate) fn supports_native(features: w::Features, max_immediate_size: u32) -> bool {
     features.contains(FEATURES) && max_immediate_size >= IMMEDIATE_SIZE
 }
@@ -237,7 +238,8 @@ pub(super) fn compile(
     let Some(path) = ShaderPath::select(
         info.backend,
         info.device_type,
-        || supports_native(device.features(), device.limits().max_immediate_size),
+        // Wgpu::request enables these features together with IMMEDIATE_SIZE.
+        || device.features().contains(FEATURES),
         || software_dispatch(&program),
     ) else {
         bail!(
