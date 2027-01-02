@@ -78,56 +78,13 @@ impl SessionBuilder {
                 ..Default::default()
             })
             .await?;
-        let model = Model::decode(bytes)?;
         let scope = super::ErrorScopes::new(&device);
-        if crate::dynamic::required(&model) {
-            let result = self.dynamic_webgpu(model, (adapter, device, queue));
-            scope.finish().await?;
-            return result;
-        }
-        let mut first = Some(model);
-        let result = self.specialize(
-            || first.take().map_or_else(|| Ok(Model::decode(bytes)?), Ok),
+        let result = self.compile(
+            (adapter, device, queue),
+            || Ok(Model::decode(bytes)?),
             weights,
             w::Limits::default().max_storage_buffer_binding_size,
-            None,
-            |graph, repeats| {
-                let (plan, mut inputs, mut outputs) = graph.into_parts();
-                if repeats > 1 {
-                    inputs.outlets = session::expand(&inputs.outlets, repeats)?;
-                    outputs = session::expand(&outputs, repeats)?;
-                }
-                let runner = Wgpu::imported(ImportedPlan(plan), || {
-                    Ok((adapter.clone(), device.clone(), queue.clone()))
-                })?;
-                let values = outputs
-                    .iter()
-                    .map(|o| {
-                        let mut value = Tensor::buffer(o);
-                        value.prepare(o.element_type());
-                        value
-                    })
-                    .collect();
-                Ok(WebGpuSession {
-                    inputs,
-                    outputs,
-                    values,
-                    repeats,
-                    runner: Program::Direct(runner),
-                    metadata: ModelMetadata::default(),
-                })
-            },
-            |mut branches| {
-                let (inputs, outputs) = branches.ports(|s| (&mut s.inputs, &s.outputs))?;
-                Ok(WebGpuSession {
-                    inputs,
-                    outputs,
-                    values: Vec::new(),
-                    repeats: 1,
-                    metadata: ModelMetadata::default(),
-                    runner: Program::If(Box::new(branches)),
-                })
-            },
+            0,
         );
         scope.finish().await?;
         let (mut session, metadata) = result?;
@@ -136,23 +93,65 @@ impl SessionBuilder {
     }
 }
 
-impl WebGpuSession {
-    pub(crate) fn dynamic(
-        inputs: session::Inputs,
-        outputs: Vec<Outlet>,
-        metadata: ModelMetadata,
-        gpu: Box<Gpu>,
-    ) -> Self {
-        Self {
-            inputs,
+impl session::Compiler for super::DeviceContext {
+    type Session = WebGpuSession;
+
+    fn dynamic(
+        self,
+        model: Model,
+        shape: Option<&[usize]>,
+        shapes: &std::collections::HashMap<String, Vec<usize>>,
+    ) -> Result<WebGpuSession> {
+        let (inputs, outputs, gpu) = crate::dynamic::compile_webgpu(model, shape, shapes, self)?;
+        Ok(WebGpuSession {
+            inputs: session::Inputs::dynamic(inputs),
             values: session::dynamic_values(&outputs),
             outputs,
-            metadata,
+            metadata: ModelMetadata::default(),
             repeats: 1,
             runner: Program::Dynamic(gpu),
-        }
+        })
     }
 
+    fn fixed(&self, graph: crate::import::Loaded, repeats: usize) -> Result<WebGpuSession> {
+        let (plan, mut inputs, mut outputs) = graph.into_parts();
+        if repeats > 1 {
+            inputs.outlets = session::expand(&inputs.outlets, repeats)?;
+            outputs = session::expand(&outputs, repeats)?;
+        }
+        let runner = Wgpu::imported(ImportedPlan(plan), || Ok(self.clone()))?;
+        let values = outputs
+            .iter()
+            .map(|o| {
+                let mut value = Tensor::buffer(o);
+                value.prepare(o.element_type());
+                value
+            })
+            .collect();
+        Ok(WebGpuSession {
+            inputs,
+            outputs,
+            values,
+            repeats,
+            runner: Program::Direct(runner),
+            metadata: ModelMetadata::default(),
+        })
+    }
+
+    fn switch(mut branches: session::Branches<WebGpuSession>) -> Result<WebGpuSession> {
+        let (inputs, outputs) = branches.ports(|s| (&mut s.inputs, &s.outputs))?;
+        Ok(WebGpuSession {
+            inputs,
+            outputs,
+            values: Vec::new(),
+            repeats: 1,
+            metadata: ModelMetadata::default(),
+            runner: Program::If(Box::new(branches)),
+        })
+    }
+}
+
+impl WebGpuSession {
     /// Load a standalone ONNX graph. An unavailable adapter is an error.
     pub async fn from_memory(bytes: &[u8]) -> Result<Self> {
         Session::builder().commit_webgpu_from_memory(bytes).await

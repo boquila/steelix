@@ -23,6 +23,12 @@ pub(super) fn start() -> Option<Box<dyn Backend>> {
 }
 
 impl Opening {
+    fn open_dynamic(&self) -> Result<crate::backend::DynamicDevice> {
+        Ok(crate::backend::DynamicDevice::Gpu(super::DynamicContext(
+            self.take()?,
+        )))
+    }
+
     fn take(&self) -> Result<DeviceContext> {
         let context = match self.0.replace(Setup::Failed) {
             Setup::Pending(job) => job
@@ -49,35 +55,33 @@ impl Drop for Opening {
     }
 }
 
-impl Backend for Opening {
-    fn dynamic_device(&self) -> Result<crate::backend::DynamicDevice> {
-        Ok(crate::backend::DynamicDevice::Gpu(self.take()?))
-    }
+crate::backend::builtin! {
+    impl Backend for Opening {
+        fn compile(&self, p: &Plan) -> Result<Box<dyn Executable>> {
+            Wgpu::direct(p, || self.take())
+        }
 
-    fn compile(&self, p: &Plan) -> Result<Box<dyn Executable>> {
-        Wgpu::direct(p, || self.take())
-    }
+        fn compile_imported(&self, plan: ImportedPlan) -> Result<Box<dyn Executable>> {
+            Wgpu::imported(plan, || self.take())
+        }
 
-    fn compile_imported(&self, plan: ImportedPlan) -> Result<Box<dyn Executable>> {
-        Wgpu::imported(plan, || self.take())
-    }
-
-    fn compile_branch(&self, mut plan: ImportedPlan) -> Result<Box<dyn Executable>> {
-        super::release_unused(&mut plan.0);
-        let shared = match self.0.replace(Setup::Failed) {
-            Setup::Branches(shared) => shared,
-            state => {
-                self.0.set(state);
-                Arc::new(Mutex::new(Some(self.take()?)))
-            }
-        };
-        self.0.set(Setup::Branches(shared.clone()));
-        let info = shared.lock().unwrap().as_ref().unwrap().0.get_info();
-        Ok(Box::new(Branch {
-            pending: Some((plan, shared)),
-            name: format!("{} ({:?})", info.name, info.backend),
-            runner: None,
-        }))
+        fn compile_branch(&self, mut plan: ImportedPlan) -> Result<Box<dyn Executable>> {
+            super::release_unused(&mut plan.0);
+            let shared = match self.0.replace(Setup::Failed) {
+                Setup::Branches(shared) => shared,
+                state => {
+                    self.0.set(state);
+                    Arc::new(Mutex::new(Some(self.take()?)))
+                }
+            };
+            self.0.set(Setup::Branches(shared.clone()));
+            let info = shared.lock().unwrap().as_ref().unwrap().0.get_info();
+            Ok(Box::new(Branch {
+                pending: Some((plan, shared)),
+                name: format!("{} ({:?})", info.name, info.backend),
+                runner: None,
+            }))
+        }
     }
 }
 

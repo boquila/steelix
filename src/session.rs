@@ -120,7 +120,7 @@ impl SessionBuilder {
     }
     fn commit(
         mut self,
-        mut read: impl FnMut() -> Result<Model>,
+        read: impl FnMut() -> Result<Model>,
         weights: Option<import::Weights<'_>>,
     ) -> Result<Session> {
         let workspace = self.backend.image_workspace();
@@ -128,94 +128,45 @@ impl SessionBuilder {
         if let Some(ready) = self.backend.prepare() {
             self.backend = ready;
         }
+        let (mut session, metadata) =
+            self.compile(self.backend.as_ref(), read, weights, workspace, limit)?;
+        session.metadata = metadata;
+        Ok(session)
+    }
+
+    // Decide the graph kind once, before fixed-shape batch retries. Browser and
+    // native sessions must both handle every case in Compiler.
+    pub(crate) fn compile<C: Compiler>(
+        &self,
+        compiler: C,
+        mut read: impl FnMut() -> Result<Model>,
+        weights: Option<import::Weights<'_>>,
+        workspace: u64,
+        limit: usize,
+    ) -> Result<(C::Session, ModelMetadata)> {
         let mut model = read()?;
         if crate::dynamic::required(&model) {
-            let metadata = self.dynamic_metadata(&mut model)?;
-            let (outlets, outputs, exec) = crate::dynamic::compile(
-                model,
-                self.shape,
-                &self.shapes,
-                self.backend.dynamic_device()?,
-            )?;
-            return Ok(Session {
-                inputs: Inputs::dynamic(outlets),
-                values: if exec.lends_outputs() {
-                    Vec::new()
-                } else {
-                    dynamic_values(&outputs)
-                },
-                outputs,
-                exec,
-                metadata,
-                execution_batch: 1,
-            });
+            ensure!(
+                self.batch.is_none(),
+                "cannot split a data-dependent graph into independent samples"
+            );
+            let metadata = ModelMetadata::take(&mut model);
+            let session = compiler.dynamic(model, self.shape.as_deref(), &self.shapes)?;
+            return Ok((session, metadata));
         }
         let tile = self
             .batch
             .filter(|&b| b > 2 && limit != 0)
             .and_then(|b| batch::input_tile(&model, b, limit));
         let mut first = Some(model);
-        let (mut session, metadata) = self.specialize(
+        self.specialize(
             || first.take().map_or_else(&mut read, Ok),
             weights,
             workspace,
             tile,
-            |graph, repeats| {
-                let single = self.build(graph)?;
-                if repeats == 1 {
-                    return Ok(Self::typed(single));
-                }
-                let inputs = expand(&single.inputs.outlets, repeats)?;
-                let outputs = expand(&single.outputs, repeats)?;
-                let inputs = Inputs {
-                    outlets: inputs,
-                    ..Default::default()
-                };
-                #[cfg(feature = "cuda")]
-                let mut single = single;
-                #[cfg(feature = "cuda")]
-                if single.values.is_empty() && single.exec.prepare_repeats(repeats) {
-                    single.inputs = inputs;
-                    single.outputs = outputs;
-                    return Ok(single);
-                }
-                Ok(Self::typed(Session {
-                    inputs,
-                    values: outputs.iter().map(Tensor::buffer).collect(),
-                    outputs,
-                    execution_batch: single.execution_batch,
-                    metadata: ModelMetadata::default(),
-                    exec: Box::new(Independent(single)),
-                }))
-            },
-            Session::switch,
-        )?;
-        session.metadata = metadata;
-        Ok(session)
-    }
-    fn dynamic_metadata(&self, model: &mut Model) -> Result<ModelMetadata> {
-        ensure!(
-            self.batch.is_none(),
-            "cannot split a data-dependent graph into independent samples"
-        );
-        Ok(ModelMetadata::take(model))
-    }
-
-    #[cfg(all(feature = "wgpu", target_family = "wasm"))]
-    pub(crate) fn dynamic_webgpu(
-        self,
-        mut model: Model,
-        context: crate::gpu::DeviceContext,
-    ) -> Result<crate::gpu::WebGpuSession> {
-        let metadata = self.dynamic_metadata(&mut model)?;
-        let (outlets, outputs, gpu) =
-            crate::dynamic::compile_webgpu(model, self.shape, &self.shapes, context)?;
-        Ok(crate::gpu::WebGpuSession::dynamic(
-            Inputs::dynamic(outlets),
-            outputs,
-            metadata,
-            gpu,
-        ))
+            |graph, repeats| compiler.fixed(graph, repeats),
+            C::switch,
+        )
     }
 
     fn typed(mut session: Session) -> Session {
@@ -336,15 +287,15 @@ impl SessionBuilder {
         Ok((session, metadata))
     }
 
-    fn build(&self, graph: import::Loaded) -> Result<Session> {
+    fn build(backend: &dyn Backend, graph: import::Loaded) -> Result<Session> {
         let conditional = graph.conditional;
         let (plan, inputs, outputs) = graph.into_parts();
         let execution_batch = inputs.outlets[0].shape().first().copied().unwrap_or(1);
         let plan = crate::backend::ImportedPlan(plan);
         let exec = if conditional {
-            self.backend.compile_branch(plan)?
+            backend.compile_branch(plan)?
         } else {
-            self.backend.compile_imported(plan)?
+            backend.compile_imported(plan)?
         };
         // Converting an integer or boolean result requires writable scratch.
         let values = if exec.lends_outputs()
@@ -366,6 +317,81 @@ impl SessionBuilder {
         })
     }
 }
+
+// This contract is resolved at load time. Inference still uses the original
+// native executable or the browser's asynchronous WebGPU runner.
+pub(crate) trait Compiler {
+    type Session;
+
+    fn dynamic(
+        self,
+        model: Model,
+        shape: Option<&[usize]>,
+        shapes: &HashMap<String, Vec<usize>>,
+    ) -> Result<Self::Session>;
+    fn fixed(&self, graph: import::Loaded, repeats: usize) -> Result<Self::Session>;
+    fn switch(branches: Branches<Self::Session>) -> Result<Self::Session>;
+}
+
+impl Compiler for &dyn Backend {
+    type Session = Session;
+
+    fn dynamic(
+        self,
+        model: Model,
+        shape: Option<&[usize]>,
+        shapes: &HashMap<String, Vec<usize>>,
+    ) -> Result<Session> {
+        let (outlets, outputs, exec) =
+            crate::dynamic::compile(model, shape, shapes, self.dynamic_device()?)?;
+        Ok(Session {
+            inputs: Inputs::dynamic(outlets),
+            values: if exec.lends_outputs() {
+                Vec::new()
+            } else {
+                dynamic_values(&outputs)
+            },
+            outputs,
+            exec,
+            metadata: ModelMetadata::default(),
+            execution_batch: 1,
+        })
+    }
+
+    fn fixed(&self, graph: import::Loaded, repeats: usize) -> Result<Session> {
+        let single = SessionBuilder::build(*self, graph)?;
+        if repeats == 1 {
+            return Ok(SessionBuilder::typed(single));
+        }
+        let inputs = expand(&single.inputs.outlets, repeats)?;
+        let outputs = expand(&single.outputs, repeats)?;
+        let inputs = Inputs {
+            outlets: inputs,
+            ..Default::default()
+        };
+        #[cfg(feature = "cuda")]
+        let mut single = single;
+        #[cfg(feature = "cuda")]
+        if single.values.is_empty() && single.exec.prepare_repeats(repeats) {
+            single.inputs = inputs;
+            single.outputs = outputs;
+            return Ok(single);
+        }
+        Ok(SessionBuilder::typed(Session {
+            inputs,
+            values: outputs.iter().map(Tensor::buffer).collect(),
+            outputs,
+            execution_batch: single.execution_batch,
+            metadata: ModelMetadata::default(),
+            exec: Box::new(Independent(single)),
+        }))
+    }
+
+    fn switch(branches: Branches<Session>) -> Result<Session> {
+        Session::switch(branches)
+    }
+}
+
 impl Session {
     /// Load a trusted ONNX file on the CPU. See [Self::builder] for other backends.
     pub fn from_file(path: impl AsRef<Path>) -> Result<Self> {
@@ -533,7 +559,7 @@ pub(crate) fn dynamic_values(outputs: &[Outlet]) -> Vec<Tensor> {
 }
 
 impl Inputs {
-    fn dynamic(outlets: Vec<Outlet>) -> Self {
+    pub(crate) fn dynamic(outlets: Vec<Outlet>) -> Self {
         let packed = if outlets.len() == 1 && !outlets[0].is_i64() {
             Vec::new()
         } else {

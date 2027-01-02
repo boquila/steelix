@@ -123,35 +123,37 @@ impl Drop for DynamicContext {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Cuda;
 
-impl Backend for Cuda {
-    fn dynamic_device(&self) -> Result<crate::backend::DynamicDevice> {
-        let (_caller, ctx) = graph_context()?;
-        Ok(dynamic_context(ctx))
-    }
+crate::backend::builtin! {
+    impl Backend for Cuda {
+        fn image_input_limit(&self) -> usize {
+            64 * 1024 * 1024
+        }
 
-    fn image_input_limit(&self) -> usize {
-        64 * 1024 * 1024
-    }
+        fn image_workspace(&self) -> u64 {
+            // Amortize graph replay and readback across dense image tiles.
+            128 * 1024 * 1024
+        }
 
-    fn image_workspace(&self) -> u64 {
-        // Amortize graph replay and readback across dense image tiles.
-        128 * 1024 * 1024
-    }
+        fn prepare(&self) -> Option<Box<dyn Backend>> {
+            opening::start()
+        }
 
-    fn prepare(&self) -> Option<Box<dyn Backend>> {
-        opening::start()
-    }
+        fn compile(&self, plan: &Plan) -> Result<Box<dyn Executable>> {
+            Self::direct(plan, load)
+        }
 
-    fn compile(&self, plan: &Plan) -> Result<Box<dyn Executable>> {
-        Self::direct(plan, load)
-    }
-
-    fn compile_imported(&self, plan: ImportedPlan) -> Result<Box<dyn Executable>> {
-        Self::imported(plan, load, false)
+        fn compile_imported(&self, plan: ImportedPlan) -> Result<Box<dyn Executable>> {
+            Self::imported(plan, load, false)
+        }
     }
 }
 
 impl Cuda {
+    fn open_dynamic(&self) -> Result<crate::backend::DynamicDevice> {
+        let (_caller, ctx) = graph_context()?;
+        Ok(dynamic_context(ctx))
+    }
+
     fn direct(plan: &Plan, open: impl FnOnce() -> Result<Bound>) -> Result<Box<dyn Executable>> {
         let (io, lookups) = plan.direct_io()?;
         let (ops, words) = schedule::lower(plan, &lookups)?;

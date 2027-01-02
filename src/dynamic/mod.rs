@@ -651,7 +651,7 @@ struct Imported {
 
 fn import(
     model: Model,
-    shape: Option<Vec<usize>>,
+    shape: Option<&[usize]>,
     shapes: &HashMap<String, Vec<usize>>,
     cpu: bool,
 ) -> Result<Imported> {
@@ -680,8 +680,9 @@ fn import(
         );
         let dims = shapes
             .get(&port.name)
-            .or(if i == 0 { shape.as_ref() } else { None })
-            .cloned()
+            .map(Vec::as_slice)
+            .or(if i == 0 { shape } else { None })
+            .map(<[usize]>::to_vec)
             .unwrap_or_else(|| port.shape());
         ensure!(
             matches!(port.ty, ElementType::Float32 | ElementType::Int64)
@@ -742,7 +743,7 @@ fn import(
 #[cfg(all(feature = "wgpu", target_family = "wasm"))]
 pub(crate) fn compile_webgpu(
     model: Model,
-    shape: Option<Vec<usize>>,
+    shape: Option<&[usize]>,
     shapes: &HashMap<String, Vec<usize>>,
     context: crate::gpu::DeviceContext,
 ) -> Result<Compiled<gpu::Gpu>> {
@@ -759,7 +760,7 @@ pub(crate) fn compile_webgpu(
 
 pub(crate) fn compile(
     model: Model,
-    shape: Option<Vec<usize>>,
+    shape: Option<&[usize]>,
     shapes: &HashMap<String, Vec<usize>>,
     device: DynamicDevice,
 ) -> Result<Compiled<dyn Executable>> {
@@ -797,7 +798,7 @@ pub(crate) fn compile(
         }
         #[cfg(all(feature = "wgpu", not(target_family = "wasm")))]
         DynamicDevice::Gpu(context) => {
-            gpu::compile(context, program, slots.values, &inputs, ports)?
+            gpu::compile(context.into_parts(), program, slots.values, &inputs, ports)?
         }
     };
     Ok((inputs, outputs, exec))

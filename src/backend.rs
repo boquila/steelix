@@ -37,10 +37,24 @@ impl ImportedPlan {
 pub enum DynamicDevice {
     Cpu(usize),
     #[cfg(all(feature = "wgpu", not(target_family = "wasm")))]
-    Gpu(crate::gpu::DeviceContext),
+    Gpu(crate::gpu::DynamicContext),
     #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
     Cuda(crate::cuda::DynamicContext),
 }
+
+// Built-in backends, including prepared devices, must define open_dynamic.
+// A missing method is a compile error. Third-party backends keep their default.
+macro_rules! builtin {
+    (impl $backend:ident for $ty:ty { $($method:item)* }) => {
+        impl $backend for $ty {
+            fn dynamic_device(&self) -> $crate::Result<$crate::backend::DynamicDevice> {
+                self.open_dynamic()
+            }
+            $($method)*
+        }
+    };
+}
+pub(crate) use builtin;
 
 pub trait Backend {
     /// Target input bytes for fixed images with a compact result.

@@ -5,25 +5,77 @@ use w::naga::{
 };
 
 #[test]
+fn vulkan_requires_both_shader_types_and_immediate_data() {
+    let select = |kind, features, size| {
+        ShaderPath::select(
+            w::Backend::Vulkan,
+            kind,
+            || supports_native(features, size),
+            || panic!("Vulkan does not specialize dispatch"),
+        )
+    };
+    for kind in [w::DeviceType::DiscreteGpu, w::DeviceType::Cpu] {
+        assert_eq!(select(kind, FEATURES, 16), Some(ShaderPath::Native64));
+        assert_eq!(select(kind, FEATURES, 15), None);
+        for missing in [
+            w::Features::SHADER_INT64,
+            w::Features::SHADER_F64,
+            w::Features::IMMEDIATES,
+        ] {
+            assert_eq!(select(kind, FEATURES - missing, 16), None);
+        }
+    }
+}
+
+#[test]
+fn only_software_dx12_and_webgpu_specialize_dispatch() {
+    use w::{Backend, DeviceType};
+    let select = |backend, kind| {
+        ShaderPath::select(
+            backend,
+            kind,
+            || panic!("only Vulkan checks native shader support"),
+            || "cases".into(),
+        )
+    };
+    for backend in [Backend::Dx12, Backend::BrowserWebGpu] {
+        assert_eq!(
+            select(backend, DeviceType::DiscreteGpu),
+            Some(ShaderPath::Portable)
+        );
+        assert_eq!(
+            select(backend, DeviceType::Cpu),
+            Some(ShaderPath::Software("cases".into()))
+        );
+    }
+    assert_eq!(
+        select(Backend::Metal, DeviceType::IntegratedGpu),
+        Some(ShaderPath::Portable)
+    );
+    for backend in [Backend::Noop, Backend::Gl] {
+        assert_eq!(select(backend, DeviceType::Cpu), None);
+    }
+}
+
+#[test]
 fn validate_dynamic_shaders() {
-    let warp = dispatch_cases(&OPS.iter().copied().collect());
-    for (native, dispatch, caps) in [
-        (false, None, Capabilities::empty()),
-        (false, Some(warp.as_str()), Capabilities::empty()),
+    let cases = dispatch_cases(&OPS.iter().copied().collect());
+    for (path, caps) in [
+        (ShaderPath::Portable, Capabilities::empty()),
+        (ShaderPath::Software(cases), Capabilities::empty()),
         (
-            true,
-            None,
+            ShaderPath::Native64,
             Capabilities::FLOAT64 | Capabilities::SHADER_INT64 | Capabilities::IMMEDIATES,
         ),
     ] {
-        let source = shader(native, dispatch);
+        let source = shader(&path);
         let module = naga::front::wgsl::parse_str(&source)
             .unwrap_or_else(|e| panic!("{}", e.emit_to_string(&source)));
         let _info = Validator::new(ValidationFlags::all(), caps)
             .validate(&module)
             .unwrap_or_else(|e| panic!("{}", e.emit_to_string(&source)));
         #[cfg(target_os = "macos")]
-        if !native && dispatch.is_none() {
+        if path == ShaderPath::Portable {
             validate_metal(&module, &_info);
         }
     }

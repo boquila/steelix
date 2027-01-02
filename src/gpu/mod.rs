@@ -370,25 +370,23 @@ fn release_unused(plan: &mut Plan) -> Vec<usize> {
 }
 
 #[cfg(not(target_family = "wasm"))]
-impl Backend for Wgpu {
-    fn image_workspace(&self) -> u64 {
-        w::Limits::default().max_storage_buffer_binding_size
-    }
+crate::backend::builtin! {
+    impl Backend for Wgpu {
+        fn image_workspace(&self) -> u64 {
+            w::Limits::default().max_storage_buffer_binding_size
+        }
 
-    fn dynamic_device(&self) -> Result<DynamicDevice> {
-        Ok(DynamicDevice::Gpu(Self::open()?))
-    }
+        fn prepare(&self) -> Option<Box<dyn Backend>> {
+            opening::start()
+        }
 
-    fn prepare(&self) -> Option<Box<dyn Backend>> {
-        opening::start()
-    }
+        fn compile(&self, p: &Plan) -> Result<Box<dyn Executable>> {
+            Self::direct(p, Self::open)
+        }
 
-    fn compile(&self, p: &Plan) -> Result<Box<dyn Executable>> {
-        Self::direct(p, Self::open)
-    }
-
-    fn compile_imported(&self, plan: ImportedPlan) -> Result<Box<dyn Executable>> {
-        Self::imported(plan, Self::open)
+        fn compile_imported(&self, plan: ImportedPlan) -> Result<Box<dyn Executable>> {
+            Self::imported(plan, Self::open)
+        }
     }
 }
 
@@ -401,7 +399,25 @@ type Compiled = Box<dyn Executable>;
 
 pub(crate) type DeviceContext = (w::Adapter, w::Device, w::Queue);
 
+// Vulkan replay needs exclusive access to a queue from the same device.
+// Only this module can construct the context carried through Backend.
+#[cfg(not(target_family = "wasm"))]
+#[doc(hidden)]
+pub struct DynamicContext(DeviceContext);
+
+#[cfg(not(target_family = "wasm"))]
+impl DynamicContext {
+    pub(crate) fn into_parts(self) -> DeviceContext {
+        self.0
+    }
+}
+
 impl Wgpu {
+    #[cfg(not(target_family = "wasm"))]
+    fn open_dynamic(&self) -> Result<DynamicDevice> {
+        Ok(DynamicDevice::Gpu(DynamicContext(Self::open()?)))
+    }
+
     #[cfg(not(target_family = "wasm"))]
     fn direct(
         p: &Plan,
@@ -500,11 +516,9 @@ impl Wgpu {
         }
         // Open once, including optional shape arithmetic when supported.
         let mut required_features = w::Features::empty();
-        if adapter.features().contains(crate::dynamic::gpu::FEATURES)
-            && available.max_immediate_size >= 16
-        {
+        if crate::dynamic::gpu::supports_native(adapter.features(), available.max_immediate_size) {
             required_features = crate::dynamic::gpu::FEATURES;
-            required_limits.max_immediate_size = 16;
+            required_limits.max_immediate_size = crate::dynamic::gpu::IMMEDIATE_SIZE;
         }
         let (device, queue) = pollster::block_on(adapter.request_device(&w::DeviceDescriptor {
             required_features,

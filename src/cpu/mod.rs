@@ -203,39 +203,43 @@ pub(crate) fn pool(threads: usize) -> Result<rayon::ThreadPool> {
     Ok(builder.build()?)
 }
 
-impl Backend for Cpu {
-    fn dynamic_device(&self) -> Result<crate::backend::DynamicDevice> {
+impl Cpu {
+    fn open_dynamic(&self) -> Result<crate::backend::DynamicDevice> {
         Ok(crate::backend::DynamicDevice::Cpu(self.threads))
     }
+}
 
-    fn compile_imported(&self, plan: ImportedPlan) -> Result<Box<dyn Executable>> {
-        #[cfg(target_arch = "x86_64")]
-        if use_wide() {
-            return wide::Cpu {
+crate::backend::builtin! {
+    impl Backend for Cpu {
+        fn compile_imported(&self, plan: ImportedPlan) -> Result<Box<dyn Executable>> {
+            #[cfg(target_arch = "x86_64")]
+            if use_wide() {
+                return wide::Cpu {
+                    threads: self.threads,
+                }
+                .compile_imported(plan);
+            }
+            standard::Cpu {
                 threads: self.threads,
             }
-            .compile_imported(plan);
+            .compile_imported(plan)
         }
-        standard::Cpu {
-            threads: self.threads,
+        fn compile(&self, plan: &Plan) -> Result<Box<dyn Executable>> {
+            self.compile_owned(plan.clone())
         }
-        .compile_imported(plan)
-    }
-    fn compile(&self, plan: &Plan) -> Result<Box<dyn Executable>> {
-        self.compile_owned(plan.clone())
-    }
-    fn compile_owned(&self, plan: Plan) -> Result<Box<dyn Executable>> {
-        #[cfg(target_arch = "x86_64")]
-        if use_wide() {
-            return wide::Cpu {
+        fn compile_owned(&self, plan: Plan) -> Result<Box<dyn Executable>> {
+            #[cfg(target_arch = "x86_64")]
+            if use_wide() {
+                return wide::Cpu {
+                    threads: self.threads,
+                }
+                .compile_owned(plan);
+            }
+            standard::Cpu {
                 threads: self.threads,
             }
-            .compile_owned(plan);
+            .compile_owned(plan)
         }
-        standard::Cpu {
-            threads: self.threads,
-        }
-        .compile_owned(plan)
     }
 }
 
