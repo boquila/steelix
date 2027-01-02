@@ -83,7 +83,7 @@ macro_rules! dynamic_cases {
 
 #[cfg_attr(target_family = "wasm", wasm_bindgen_test::wasm_bindgen_test)]
 #[cfg_attr(not(target_family = "wasm"), test)]
-fn cpu_conformance() -> Result<()> {
+fn conformance_on_cpu() -> Result<()> {
     dynamic_cases!(
         Session::builder(),
         |name: &str| assert_eq!(name, "CPU"),
@@ -94,7 +94,7 @@ fn cpu_conformance() -> Result<()> {
 #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
 #[test]
 #[ignore = "requires an NVIDIA CUDA device"]
-fn cuda_conformance() -> Result<()> {
+fn conformance_on_cuda() -> Result<()> {
     dynamic_cases!(
         Session::builder().with_backend(steelix::cuda::Cuda),
         |name: &str| assert!(name.ends_with(" (CUDA)"), "{name}"),
@@ -105,7 +105,7 @@ fn cuda_conformance() -> Result<()> {
 #[cfg(all(feature = "wgpu", not(target_family = "wasm")))]
 #[test]
 #[ignore = "requires a WGPU adapter"]
-fn wgpu_conformance() -> Result<()> {
+fn conformance_on_wgpu() -> Result<()> {
     use wgpu::Backends;
     let requested = Backends::from_env().unwrap_or_default();
     let check = |name: &str| {
@@ -129,7 +129,7 @@ fn wgpu_conformance() -> Result<()> {
 
 #[cfg(all(target_family = "wasm", target_os = "unknown", feature = "wgpu"))]
 #[wasm_bindgen_test::wasm_bindgen_test]
-async fn webgpu_conformance() -> Result<()> {
+async fn conformance_on_webgpu() -> Result<()> {
     dynamic_cases!(
         Session::builder(),
         |name: &str| assert!(name.ends_with(" (BrowserWebGpu)"), "{name}"),
