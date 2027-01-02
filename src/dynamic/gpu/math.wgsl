@@ -206,7 +206,13 @@ fn normalize(@builtin(workgroup_id) g: vec3<u32>, @builtin(local_invocation_inde
     let inner = product(a, d+1u, a.rank);
     let row = g.y*65535u+g.x;
     let start = (row/inner)*width*inner+row%inner;
+#if BROWSER
+    // WebGPU disallows non-finite floating-point constant expressions.
+    let bits = 0xff800000u;
+    var total = select(0.0, bitcast<f32>(bits), softmax);
+#else
     var total = select(0.0, bitcast<f32>(0xff800000u), softmax);
+#endif
     let count = select(0u,width,row < a.len/width);
     for (var j = lane; j < count; j += 128u) {
         let v = read_f(a, start+j*inner);

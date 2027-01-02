@@ -2,6 +2,7 @@
 use super::{ImportedPlan, Result, Runner, Tensor, Wgpu, w};
 use crate::{
     Session,
+    dynamic::gpu::Gpu,
     onnx::Model,
     session::{self, ModelMetadata, SessionBuilder, SessionInputs, SessionOutputs},
     value::Outlet,
@@ -22,6 +23,7 @@ pub struct WebGpuSession {
 
 enum Program {
     Direct(Box<Runner>),
+    Dynamic(Box<Gpu>),
     If(Box<session::Branches<WebGpuSession>>),
 }
 
@@ -76,9 +78,16 @@ impl SessionBuilder {
                 ..Default::default()
             })
             .await?;
+        let model = Model::decode(bytes)?;
         let scope = super::ErrorScopes::new(&device);
+        if crate::dynamic::required(&model) {
+            let result = self.dynamic_webgpu(model, (adapter, device, queue));
+            scope.finish().await?;
+            return result;
+        }
+        let mut first = Some(model);
         let result = self.specialize(
-            || Ok(Model::decode(bytes)?),
+            || first.take().map_or_else(|| Ok(Model::decode(bytes)?), Ok),
             weights,
             w::Limits::default().max_storage_buffer_binding_size,
             None,
@@ -128,6 +137,22 @@ impl SessionBuilder {
 }
 
 impl WebGpuSession {
+    pub(crate) fn dynamic(
+        inputs: session::Inputs,
+        outputs: Vec<Outlet>,
+        metadata: ModelMetadata,
+        gpu: Box<Gpu>,
+    ) -> Self {
+        Self {
+            inputs,
+            values: session::dynamic_values(&outputs),
+            outputs,
+            metadata,
+            repeats: 1,
+            runner: Program::Dynamic(gpu),
+        }
+    }
+
     /// Load a standalone ONNX graph. An unavailable adapter is an error.
     pub async fn from_memory(bytes: &[u8]) -> Result<Self> {
         Session::builder().commit_webgpu_from_memory(bytes).await
@@ -142,6 +167,7 @@ impl WebGpuSession {
         &self.inputs.outlets
     }
 
+    /// Output declarations. Read [Tensor::shape] after a run for dynamic sizes.
     pub fn outputs(&self) -> &[Outlet] {
         &self.outputs
     }
@@ -151,12 +177,16 @@ impl WebGpuSession {
     }
 
     pub fn execution_batch_size(&self) -> usize {
+        if matches!(self.runner, Program::Dynamic(_)) {
+            return 1;
+        }
         self.input().shape().first().copied().unwrap_or(1) / self.repeats
     }
 
     pub fn device_name(&self) -> &str {
         match &self.runner {
             Program::Direct(runner) => &runner.name,
+            Program::Dynamic(gpu) => gpu.device_name(),
             Program::If(branches) => branches.primary.device_name(),
         }
     }
@@ -173,6 +203,10 @@ impl WebGpuSession {
         let data = self.inputs.prepare(feeds.as_ref())?;
         let (runner, values) = match &mut self.runner {
             Program::Direct(runner) => (runner, &mut self.values),
+            Program::Dynamic(gpu) => {
+                gpu.run(data, &mut self.values).await?;
+                return Ok(SessionOutputs(&self.values, &self.outputs));
+            }
             Program::If(branches) => {
                 let arm = branches.select(data)?;
                 arm.inputs.validate(data)?;
@@ -208,15 +242,27 @@ impl Runner {
             .write_buffer(&self.buffers[self.input], 0, bytemuck::cast_slice(input));
         let encoder = self.device.create_command_encoder(&Default::default());
         let slice = self.submit(encoder, outputs.iter().map(|o| o.data.len() / repeats));
-        let (send, ready) = oneshot::channel();
-        slice.map_async(w::MapMode::Read, move |result| {
-            let _ = send.send(result);
-        });
-        let _readback = Readback(&self.readback);
-        if let Some(error) = scope.pop().await {
-            anyhow::bail!("WebGPU validation: {error}")
-        }
-        ready.await??;
-        super::read_outputs(&slice.get_mapped_range()?, outputs, sample, repeats)
+        readback(scope, slice, |bytes| {
+            super::read_outputs(bytes, outputs, sample, repeats)
+        })
+        .await
     }
+}
+
+pub(crate) async fn readback<T>(
+    scope: w::ErrorScopeGuard,
+    slice: w::BufferSlice<'_>,
+    decode: impl FnOnce(&[u8]) -> Result<T>,
+) -> Result<T> {
+    let (send, ready) = oneshot::channel();
+    slice.map_async(w::MapMode::Read, move |result| {
+        let _ = send.send(result);
+    });
+    let _readback = Readback(slice.buffer());
+    if let Some(error) = scope.pop().await {
+        anyhow::bail!("WebGPU validation: {error}")
+    }
+    ready.await??;
+    let view = slice.get_mapped_range()?;
+    decode(&view)
 }

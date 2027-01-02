@@ -130,42 +130,19 @@ impl SessionBuilder {
         }
         let mut model = read()?;
         if crate::dynamic::required(&model) {
-            ensure!(
-                self.batch.is_none(),
-                "cannot split a data-dependent graph into independent samples"
-            );
-            let metadata = ModelMetadata::take(&mut model);
+            let metadata = self.dynamic_metadata(&mut model)?;
             let (outlets, outputs, exec) = crate::dynamic::compile(
                 model,
                 self.shape,
                 &self.shapes,
                 self.backend.dynamic_device()?,
             )?;
-            let packed = if outlets.len() == 1 && !outlets[0].is_i64() {
-                Vec::new()
-            } else {
-                vec![0.; outlets.iter().map(crate::dynamic::input_words).sum()]
-            };
             return Ok(Session {
-                inputs: Inputs {
-                    outlets,
-                    packed,
-                    native: true,
-                    ..Default::default()
-                },
-                // Allocate output storage only after the graph has produced
-                // and validated its actual extents.
+                inputs: Inputs::dynamic(outlets),
                 values: if exec.lends_outputs() {
                     Vec::new()
                 } else {
-                    outputs
-                        .iter()
-                        .map(|o| Tensor {
-                            shape: o.shape().to_vec(),
-                            data: Vec::new(),
-                            typed: Default::default(),
-                        })
-                        .collect()
+                    dynamic_values(&outputs)
                 },
                 outputs,
                 exec,
@@ -216,6 +193,31 @@ impl SessionBuilder {
         session.metadata = metadata;
         Ok(session)
     }
+    fn dynamic_metadata(&self, model: &mut Model) -> Result<ModelMetadata> {
+        ensure!(
+            self.batch.is_none(),
+            "cannot split a data-dependent graph into independent samples"
+        );
+        Ok(ModelMetadata::take(model))
+    }
+
+    #[cfg(all(feature = "wgpu", target_family = "wasm"))]
+    pub(crate) fn dynamic_webgpu(
+        self,
+        mut model: Model,
+        context: crate::gpu::DeviceContext,
+    ) -> Result<crate::gpu::WebGpuSession> {
+        let metadata = self.dynamic_metadata(&mut model)?;
+        let (outlets, outputs, gpu) =
+            crate::dynamic::compile_webgpu(model, self.shape, &self.shapes, context)?;
+        Ok(crate::gpu::WebGpuSession::dynamic(
+            Inputs::dynamic(outlets),
+            outputs,
+            metadata,
+            gpu,
+        ))
+    }
+
     fn typed(mut session: Session) -> Session {
         let mut slots = Vec::new();
         for (i, outlet) in session.outputs.iter().enumerate() {
@@ -518,7 +520,33 @@ impl import::Loaded {
     }
 }
 
+// Wait for the graph to validate its output sizes before allocating storage.
+pub(crate) fn dynamic_values(outputs: &[Outlet]) -> Vec<Tensor> {
+    outputs
+        .iter()
+        .map(|o| Tensor {
+            shape: o.shape().to_vec(),
+            data: Vec::new(),
+            typed: Default::default(),
+        })
+        .collect()
+}
+
 impl Inputs {
+    fn dynamic(outlets: Vec<Outlet>) -> Self {
+        let packed = if outlets.len() == 1 && !outlets[0].is_i64() {
+            Vec::new()
+        } else {
+            vec![0.; outlets.iter().map(crate::dynamic::input_words).sum()]
+        };
+        Self {
+            outlets,
+            packed,
+            native: true,
+            ..Default::default()
+        }
+    }
+
     #[inline]
     pub(crate) fn single<'a>(&self, data: &'a [f32]) -> Result<TensorRef<'a>> {
         let input = match self.outlets.as_slice() {
