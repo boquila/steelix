@@ -23,12 +23,12 @@ If [intermediate sizes depend on input values](https://github.com/boquila/steeli
 
 ## Quick start
 
-Use Rust 1.93 or later. Pick one desktop build.
+With Rust 1.93 or later, run one command in your desktop project.
 
 | Build | Command |
 | --- | --- |
-| Default (CPU and graphics APIs) | `cargo add steelix@0.2` |
-| Default plus CUDA | `cargo add steelix --git https://github.com/boquila/steelix.git --branch main --features cuda` |
+| CPU + Vulkan, Metal or Direct3D 12 | `cargo add steelix@0.2` |
+| Same build plus CUDA | `cargo add steelix --git https://github.com/boquila/steelix.git --branch main --features cuda` |
 | CPU only | `cargo add steelix@0.2 --no-default-features` |
 
 Download the [example model](https://github.com/boquila/steelix/blob/main/tests/fixtures/linear.onnx). In Windows PowerShell, use `curl.exe`.
@@ -37,7 +37,7 @@ Download the [example model](https://github.com/boquila/steelix/blob/main/tests/
 curl -fL --create-dirs -o tests/fixtures/linear.onnx https://raw.githubusercontent.com/boquila/steelix/main/tests/fixtures/linear.onnx
 ```
 
-Save this as `src/main.rs` and run `cargo run`. To use a GPU, uncomment one `with_backend` line.
+Save this as `src/main.rs` and run `cargo run`. For GPU support, uncomment one line that matches your build.
 
 ```rust
 use steelix::Session;
@@ -45,7 +45,7 @@ use steelix::Session;
 fn main() -> steelix::Result<()> {
     let mut session = Session::builder()
         // .with_backend(steelix::gpu::Wgpu)   // Vulkan, Metal or Direct3D 12
-        // .with_backend(steelix::cuda::Cuda)  // CUDA
+        // .with_backend(steelix::cuda::Cuda)  // Requires --features cuda
         .commit_from_file("tests/fixtures/linear.onnx")?;
     let outputs = session.infer(&[2.0, -3.0])?;
     println!("{:?}", outputs["y"].as_slice()); // [-9.0, -11.0, -13.0]
