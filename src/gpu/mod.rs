@@ -489,15 +489,21 @@ impl Wgpu {
         let mut schedule = Schedule::build_with(&mut plan.0, &resident);
         schedule.gathers = plan.computed_gathers();
         let uses = release_unused(&mut plan.0);
-        schedule.winograd = winograd::prepare(&plan.0, &uses);
+        let (transformed, always_plain) = winograd::prepare(&plan.0, &uses);
+        schedule.winograd = transformed;
         schedule.bands = band::pack(&mut plan.0, &uses);
         schedule.bfloat = bfloat::pack_with(&mut plan.0, &uses, &schedule.stores, &resident);
         let context = match weights.as_ref().and_then(|w| w.previous.gpu.as_ref()) {
             Some(previous) => previous.context.clone(),
             None => open()?,
         };
-        let mut shared =
-            weights::Bindings::prepare(&mut plan.0, &mut schedule, weights.as_deref(), &context)?;
+        let mut shared = weights::Bindings::prepare(
+            &mut plan.0,
+            &mut schedule,
+            &always_plain,
+            weights.as_deref(),
+            &context,
+        )?;
         // Never allow an unresolved marker to alias activation storage.
         shared.check(&plan.0)?;
         let runner = Self::finish(plan, schedule, context.clone(), &mut shared)?;

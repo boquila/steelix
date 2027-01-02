@@ -180,6 +180,7 @@ impl Bindings {
     pub(super) fn prepare(
         p: &mut Plan,
         schedule: &mut Schedule,
+        always_plain: &[usize],
         candidates: Option<&Candidates<'_>>,
         context: &DeviceContext,
     ) -> Result<Self> {
@@ -304,7 +305,7 @@ impl Bindings {
                     }
                     format = Format::Winograd([c.input[3], c.output[3]]);
                     words = 16 * c.input[3] * c.output[3];
-                } else if winograd::may_expand(c) {
+                } else if winograd::may_expand(c) && always_plain.binary_search(&i).is_err() {
                     continue;
                 }
             }
@@ -636,7 +637,14 @@ fn resize_reuses_bfloat_projections() -> Result<()> {
 #[cfg(all(test, not(target_family = "wasm")))]
 #[test]
 #[ignore = "requires a WGPU adapter"]
-fn resize_reuses_expanded_filters() -> Result<()> {
+fn resize_reuses_constant_filters() -> Result<()> {
+    check_filter(1., Format::Winograd([32, 128]), 16)?;
+    // These coefficients exceed the transform's numerical limit.
+    check_filter(256., Format::Plain, 9)
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+fn check_filter(value: f32, format: Format, taps: usize) -> Result<()> {
     use crate::backend::{Activation, Backend, BatchState, Conv, ImportedPlan, Slot, Step};
     use crate::{Tensor, gpu::Wgpu};
 
@@ -655,7 +663,7 @@ fn resize_reuses_expanded_filters() -> Result<()> {
         let mut data = Vec::new();
         if batch == 1 {
             data.resize(9 * k * n, 0.);
-            data[4 * k * n..][..n].fill(1.);
+            data[4 * k * n..][..n].fill(value);
         }
         let len = c.output.iter().product();
         let plan = Plan {
@@ -699,14 +707,14 @@ fn resize_reuses_expanded_filters() -> Result<()> {
             },
         )?;
         let region = &next.gpu.as_ref().unwrap().weights[&5];
-        assert_eq!(region.format, Format::Winograd([k, n]));
-        assert_eq!(region.bytes, (16 * k * n * 4) as u64);
+        assert_eq!(region.format, format);
+        assert_eq!(region.bytes, (taps * k * n * 4) as u64);
         if let Some(old) = &previous.gpu {
             assert_eq!(old.weights[&5].buffer, region.buffer);
         }
         let mut outputs = [Tensor::from_array((c.output, vec![0.; len]))?];
         runner.run(&vec![2.; c.input.iter().product()], &mut outputs)?;
-        assert!(outputs[0].as_slice().iter().all(|&x| x == 3.));
+        assert!(outputs[0].as_slice().iter().all(|&x| x == 2. * value + 1.));
         previous = next;
     }
     Ok(())

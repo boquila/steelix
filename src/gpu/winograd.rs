@@ -137,14 +137,15 @@ fn admissible(k: usize, weights: &[f32]) -> bool {
 
 #[cfg(test)]
 pub(super) fn pack(p: &mut Plan, uses: &[usize]) -> Vec<usize> {
-    let selected = prepare(p, uses);
+    let (selected, _) = prepare(p, uses);
     finish(p, &selected).unwrap();
     selected
 }
 
 // Keep raw slot lengths intact while deciding whether replay is possible.
-pub(super) fn prepare(p: &Plan, uses: &[usize]) -> Vec<usize> {
+pub(super) fn prepare(p: &Plan, uses: &[usize]) -> (Vec<usize>, Vec<usize>) {
     let mut selected = Vec::new();
+    let mut always_plain = Vec::new();
     for (i, s) in p.steps.iter().enumerate() {
         let Op::Conv(c) = s.op else { continue };
         let [_, id, bias] = s.src[..] else { continue };
@@ -159,10 +160,14 @@ pub(super) fn prepare(p: &Plan, uses: &[usize]) -> Vec<usize> {
             }
             if admissible(k, data) {
                 selected.push(i);
+            } else {
+                // Changing the batch cannot make these coefficients safe
+                // to transform. The ordinary filter is already reusable.
+                always_plain.push(i);
             }
         }
     }
-    selected
+    (selected, always_plain)
 }
 
 pub(super) fn finish(p: &mut Plan, selected: &[usize]) -> crate::Result<()> {

@@ -1151,7 +1151,7 @@ fn deferred_filters_reserve_full_bindings_and_survive_portable_fallback() -> Res
         steps: vec![conv(vec![0, 1, 2], 3), conv(vec![3, 4, 2], 5)],
     };
     let uses = p.uses();
-    let selected = winograd::prepare(&p, &uses);
+    let (selected, _) = winograd::prepare(&p, &uses);
     assert_eq!(selected, [0, 1]);
     assert_eq!(p.slots[1].size, raw);
     assert_eq!(p.slots[4].size, raw);
@@ -1639,7 +1639,7 @@ fn portable_retry_keeps_a_transformed_filter_across_upload_pages() -> Result<()>
             len: 64 * n,
         }],
     };
-    let selected = winograd::prepare(&p, &p.uses());
+    let (selected, _) = winograd::prepare(&p, &p.uses());
     assert_eq!(selected, [0]);
     let step = p.steps[0].clone();
     let mut commands = [Command::new(&step)];
