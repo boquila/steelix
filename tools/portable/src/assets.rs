@@ -2,33 +2,37 @@
 use crate::{Args, V, digest, download, local};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::json;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 const SMOKE_INPUT: [u8; 8] = [0, 0, 128, 63, 0, 0, 0, 64];
 const RESERVE: u64 = 64 << 20;
 
-pub fn sources() -> V {
-    let study: V = serde_json::from_slice(include_bytes!("../../study.json"))
-        .expect("invalid embedded study.json");
-    let mut sources = json!({});
-    for spec in study["models"]
-        .as_object()
-        .expect("missing models")
-        .values()
-    {
-        if spec["source"]
-            .as_str()
-            .is_some_and(|s| s.starts_with("https://"))
-            && spec["length"].is_u64()
-        {
-            sources[spec["sha256"].as_str().expect("missing model digest")] = spec.clone();
-        }
+#[derive(serde::Deserialize)]
+pub struct Source {
+    path: String,
+    pub length: u64,
+}
+
+#[derive(serde::Deserialize)]
+pub struct Mirror {
+    base_url: String,
+    pub files: BTreeMap<String, Source>,
+}
+
+// The binary can plan a study and check a cache without contacting the Hub.
+pub static MIRROR: LazyLock<Mirror> = LazyLock::new(|| {
+    serde_json::from_slice(include_bytes!("../mirror.json")).expect("invalid embedded mirror.json")
+});
+
+impl Source {
+    pub fn url(&self) -> String {
+        format!("{}/{}", MIRROR.base_url, self.path)
     }
-    sources
 }
 
 pub fn required(case: &V) -> Vec<String> {
@@ -51,13 +55,54 @@ fn object(cache: &Path, sha: &str) -> Result<PathBuf> {
     Ok(cache.join(sha))
 }
 
-fn fetch(cache: &Path, base: Option<&str>, sources: &V, sha: &str) -> Result<u64> {
+/// Check each object once, then identify every case that depends on a bad object.
+pub fn check_cache(cache: &Path, cases: &[V]) -> Result<V> {
+    let keys: BTreeSet<_> = cases.iter().flat_map(required).collect();
+    let files = keys.len();
+    let mut missing = BTreeSet::new();
+    let mut corrupt = BTreeSet::new();
+    for key in keys {
+        let path = object(cache, &key)?;
+        match fs::metadata(&path) {
+            Ok(meta) => {
+                if !meta.is_file() || digest(&path)? != key {
+                    corrupt.insert(key);
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                missing.insert(key);
+            }
+            Err(err) => return Err(err).with_context(|| format!("Checking {}", path.display())),
+        }
+    }
+
+    let mut incomplete = Vec::new();
+    for case in cases {
+        let needed: BTreeSet<_> = required(case).into_iter().collect();
+        let missing: Vec<_> = needed.intersection(&missing).collect();
+        let corrupt: Vec<_> = needed.intersection(&corrupt).collect();
+        if !missing.is_empty() || !corrupt.is_empty() {
+            incomplete.push(json!({
+                "study": case["study"], "model": case["model"], "batch": case["batch"],
+                "missing": missing, "corrupt": corrupt,
+            }));
+        }
+    }
+    Ok(json!({
+        "ready": missing.is_empty() && corrupt.is_empty(),
+        "files": files, "verified": files - missing.len() - corrupt.len(),
+        "missing_count": missing.len(), "corrupt_count": corrupt.len(),
+        "missing": missing, "corrupt": corrupt, "incomplete_cases": incomplete,
+    }))
+}
+
+fn fetch(cache: &Path, base: Option<&str>, sha: &str) -> Result<u64> {
     let dest = object(cache, sha)?;
     let cached = dest.is_file();
     if cached && digest(&dest)? == sha {
         return Ok(0);
     }
-    let source = sources.get(sha);
+    let source = MIRROR.files.get(sha);
     if base.is_none() && source.is_none() {
         let issue = if cached {
             "SHA-256 mismatch"
@@ -106,16 +151,15 @@ fn prepare_objects(cache: &Path, base: Option<&str>, cases: &[V]) -> Result<V> {
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
-    let sources = sources();
     let mut known = 0;
     for key in &keys {
         if !object(cache, key)?.is_file() {
-            known += sources[key]["length"].as_u64().unwrap_or_default();
+            known += MIRROR.files.get(key).map_or(0, |source| source.length);
         }
     }
     ensure!(
         known == 0 || fs2::available_space(cache)? >= known + RESERVE,
-        "Insufficient free space in cache for {known} bytes of model downloads"
+        "Insufficient free space in cache for {known} bytes of downloads"
     );
 
     // Limit simultaneous transfers, and stop scheduling new ones on the first failure.
@@ -124,7 +168,7 @@ fn prepare_objects(cache: &Path, base: Option<&str>, cases: &[V]) -> Result<V> {
     let worker = || -> Result<u64> {
         let mut bytes = 0;
         while let Some(key) = keys.get(next.fetch_add(1, Ordering::Relaxed)) {
-            bytes += fetch(cache, base, &sources, key).inspect_err(|_| {
+            bytes += fetch(cache, base, key).inspect_err(|_| {
                 next.store(keys.len(), Ordering::Relaxed);
             })?;
             let count = done.fetch_add(1, Ordering::Relaxed) + 1;
@@ -283,10 +327,106 @@ mod tests {
     }
 
     #[test]
+    fn check_cache_does_not_create_an_absent_cache() -> Result<()> {
+        let tmp = tempdir()?;
+        let cache = tmp.path().join("absent");
+        let graph = hash(b"graph");
+        let case = json!({
+            "study": "hub", "model": "sample", "batch": 1, "graph": graph, "feed": "generated",
+        });
+        let result = check_cache(&cache, &[case])?;
+        assert_eq!(result["ready"], false);
+        assert_eq!(result["files"], 1);
+        assert_eq!(result["missing"], json!([graph]));
+        assert_eq!(check_cache(&cache, &[])?["ready"], true);
+        assert!(check_cache(&cache, &[json!({"graph":"../escape"})]).is_err());
+        assert!(!cache.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn check_cache_reports_shared_files_once_and_every_affected_case() -> Result<()> {
+        let tmp = tempdir()?;
+        let cache = tmp.path();
+        let graph = save(cache, b"graph");
+        let photo = hash(b"photo");
+        let app = hash(b"app");
+        fs::write(cache.join(&photo), b"damaged")?;
+        let partial = cache.join(format!(".steelix-download-{app}-unfinished.part"));
+        fs::write(&partial, b"pending")?;
+        let cases = [
+            json!({"study":"hub", "model":"a", "batch":1, "graph":graph}),
+            json!({"study":"hub", "model":"a", "batch":4, "graph":graph, "photo_feed":photo}),
+            json!({"study":"ultralytics", "model":"b", "batch":1, "graph":graph, "feed":photo, "app":app}),
+        ];
+        assert_eq!(
+            check_cache(cache, &cases)?,
+            json!({
+                "ready": false, "files": 3, "verified": 1,
+                "missing_count": 1, "corrupt_count": 1, "missing": [app], "corrupt": [photo],
+                "incomplete_cases": [
+                    {"study":"hub", "model":"a", "batch":4, "missing":[], "corrupt":[photo]},
+                    {"study":"ultralytics", "model":"b", "batch":1, "missing":[app], "corrupt":[photo]},
+                ],
+            })
+        );
+        assert_eq!(fs::read(&partial)?, b"pending");
+        assert_eq!(fs::read(cache.join(&photo))?, b"damaged");
+        assert!(!cache.join(&app).exists());
+        save(cache, b"photo");
+        save(cache, b"app");
+        let result = check_cache(cache, &cases)?;
+        assert_eq!(result["ready"], true);
+        assert_eq!(result["verified"], 3);
+        assert_eq!(result["incomplete_cases"], json!([]));
+        Ok(())
+    }
+
+    #[test]
+    fn public_mirror_matches_every_study_object() -> Result<()> {
+        let revision = MIRROR
+            .base_url
+            .strip_prefix("https://huggingface.co/boquila/steelix/resolve/")
+            .unwrap();
+        assert!(revision.len() == 40 && revision.bytes().all(|b| b.is_ascii_hexdigit()));
+        let manifest = crate::bundle::manifest()?;
+        let cases = manifest["cases"].as_array().unwrap();
+        let all: BTreeSet<_> = cases
+            .iter()
+            .filter(|c| c["study"] != "smoke")
+            .flat_map(required)
+            .collect();
+        assert_eq!(all, MIRROR.files.keys().cloned().collect());
+        let mut paths = BTreeSet::new();
+        for source in MIRROR.files.values() {
+            assert!(source.length > 0);
+            assert!(!source.path.contains(".."));
+            assert!(paths.insert(source.path.to_ascii_lowercase()));
+        }
+        for case in cases.iter().filter(|c| c["study"] != "smoke") {
+            for key in ["graph", "app", "external", "feed", "photo_feed"] {
+                if key == "feed" && case["study"] == "hub" {
+                    continue;
+                }
+                if let Some(sha) = case[key].as_str() {
+                    let path = &MIRROR.files[sha].path;
+                    match key {
+                        "graph" | "app" => assert!(path.ends_with(".onnx")),
+                        "external" => {
+                            let graph = &MIRROR.files[case["graph"].as_str().unwrap()].path;
+                            assert_eq!(*path, format!("{graph}_data"));
+                        }
+                        _ => assert!(path.ends_with(".bin")),
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn source_by_digest_only() -> Result<()> {
         let tmp = tempdir()?;
-        let sources = sources();
-        assert_eq!(sources.as_object().unwrap().len(), 36);
         let key = hash(b"unlisted");
         let case = json!({"model":"yolov11n", "study":"hub", "graph":key, "feed":"generated"});
         assert_eq!(required(&case), [key]);

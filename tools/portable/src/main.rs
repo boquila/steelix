@@ -97,8 +97,8 @@ fn files(cases: &[V], mirror_smoke: bool) -> Vec<V> {
         .cloned()
         .collect()
 }
-fn missing(args: &Args, files: &[V], report: &mut V) -> bool {
-    let sources = assets::sources();
+fn plan_downloads(args: &Args, files: &[V], report: &mut V) {
+    let sources = &assets::MIRROR.files;
     let needed = files
         .iter()
         .flat_map(assets::required)
@@ -106,16 +106,15 @@ fn missing(args: &Args, files: &[V], report: &mut V) -> bool {
         .collect::<BTreeSet<_>>();
     let size: u64 = needed
         .iter()
-        .filter_map(|k| sources[k]["length"].as_u64())
+        .filter_map(|k| sources.get(k).map(|s| s.length))
         .sum();
     let mirror: Vec<_> = needed
         .iter()
-        .filter(|k| sources.get(k.as_str()).is_none())
+        .filter(|k| !sources.contains_key(k.as_str()))
         .collect();
     report["known_graph_bytes"] = json!(size);
     report["uncached_files"] = json!(needed);
     report["mirror_required"] = json!(mirror);
-    !mirror.is_empty()
 }
 
 fn settings(args: &Args) -> Result<V> {
@@ -347,7 +346,7 @@ fn execute(
     args.skip_app |= compact;
     report["build"] = build.clone();
 
-    let preview = args.plan || args.list || args.prepare_only;
+    let preview = args.plan || args.list || args.prepare_only || args.check_cache;
     let hardware = if preview {
         V::Null
     } else {
@@ -357,21 +356,6 @@ fn execute(
         report["hardware"] = hardware.clone();
     }
     let sides = selection(args, &mut build, report, &hardware)?;
-    if args.list_models {
-        let mut groups = BTreeMap::<&str, BTreeSet<&str>>::new();
-        for case in catalog {
-            let study = case["study"].as_str().unwrap();
-            if args.study.is_empty() || args.study.iter().any(|s| s == "all" || s == study) {
-                groups
-                    .entry(study)
-                    .or_default()
-                    .insert(case["model"].as_str().unwrap());
-            }
-        }
-        report["models"] = json!(groups);
-        report["status"] = "catalog".into();
-        return Ok(0);
-    }
     let mut cases = if args.check {
         Vec::new()
     } else if !args.onnx.is_empty() {
@@ -379,6 +363,18 @@ fn execute(
     } else {
         args::select(args, catalog)?
     };
+    if args.list_models {
+        let mut groups = BTreeMap::<&str, BTreeSet<&str>>::new();
+        for case in &cases {
+            groups
+                .entry(case["study"].as_str().unwrap())
+                .or_default()
+                .insert(case["model"].as_str().unwrap());
+        }
+        report["models"] = json!(groups);
+        report["status"] = "catalog".into();
+        return Ok(0);
+    }
     let app = application::enabled(&sides) || sides == ["auto"];
     for c in &mut cases {
         let map = c.as_object_mut().unwrap();
@@ -389,15 +385,28 @@ fn execute(
             map.remove("photo_feed");
         }
     }
+    if args.check_cache {
+        let assets = assets::check_cache(&args.cache, &files(&cases, mirror_smoke))?;
+        let ready = assets["ready"] == true;
+        report["assets"] = assets;
+        report["status"] = if ready { "ready" } else { "incomplete" }.into();
+        return Ok(if ready { 0 } else { 2 });
+    }
     if args.list || args.plan {
-        report["files"] = json!(
-            cases
-                .iter()
-                .flat_map(assets::required)
-                .collect::<BTreeSet<_>>()
-        );
+        let keys: BTreeSet<_> = cases.iter().flat_map(assets::required).collect();
+        report["files"] = json!(keys);
+        // Never leak a custom mirror URL or signed query into a saved plan.
+        if args.base_url.is_none() {
+            let mut sources = json!({});
+            for key in &keys {
+                if let Some(source) = assets::MIRROR.files.get(key) {
+                    sources[key] = json!({"url": source.url(), "length": source.length});
+                }
+            }
+            report["sources"] = sources;
+        }
         if args.plan {
-            missing(args, &files(&cases, mirror_smoke), report);
+            plan_downloads(args, &files(&cases, mirror_smoke), report);
         }
         report["status"] = if args.plan { "plan" } else { "catalog" }.into();
         report["cases"] = V::Array(cases);
@@ -520,12 +529,6 @@ fn execute(
         for c in &mut inputs {
             c.as_object_mut().unwrap().remove("app");
         }
-    }
-    if args.base_url.is_none() && missing(args, &inputs, report) {
-        report["status"] = "awaiting_models".into();
-        report["missing_files"] = report["uncached_files"].clone();
-        eprintln!("Some model files require a mirror. See mirror_required in the report.");
-        return Ok(2);
     }
     let start = Instant::now();
     report["assets"] = assets::prepare(args, &inputs)?;

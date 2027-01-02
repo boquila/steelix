@@ -10,7 +10,15 @@ use std::{env, fmt, fs};
 
 const SIDECAR: &str = "steelix-bench.config.json";
 const REPORT: &str = "steelix-bench.json";
-const MODES: &[&str] = &["check", "list", "list_models", "plan", "prepare_only"];
+const MODES: &[&str] = &[
+    "check",
+    "check_cache",
+    "list",
+    "list_models",
+    "plan",
+    "prepare_only",
+];
+const STUDY_FLAGS: &[&str] = &["five", "boquilahub", "clouds", "other", "ultralytics"];
 
 fn positive(s: &str) -> Result<usize, &'static str> {
     s.parse()
@@ -30,11 +38,16 @@ fn default_cache() -> PathBuf {
 #[derive(Debug, Parser)]
 #[command(name = "steelix-bench", about = "Compare Steelix and ONNX Runtime on this machine.",
     after_help = "Repeat the same command to resume. A bare launch uses steelix-bench.config.json beside the executable or runs the bundled CPU check.",
-    group = clap::ArgGroup::new("mode").args(MODES))]
+    group = clap::ArgGroup::new("mode").args(MODES),
+    group = clap::ArgGroup::new("study_flags").args(STUDY_FLAGS).multiple(true)
+        .conflicts_with_all(["study", "all"]))]
 pub struct Args {
     /// Run the bundled graph to check the selected hardware and workers.
     #[arg(long)]
     pub check: bool,
+    /// Verify cached files without downloading, writing or running models. Defaults to all studies.
+    #[arg(long, conflicts_with_all = ["onnx", "import_matched"])]
+    pub check_cache: bool,
     /// Show model names grouped by study.
     #[arg(long)]
     pub list_models: bool,
@@ -57,6 +70,24 @@ pub struct Args {
     #[arg(long, visible_alias = "group", num_args = 1..,
         value_parser = ["five", "hub", "clouds", "other", "ultralytics", "all", "smoke"])]
     pub study: Vec<String>,
+    /// Select all five studies.
+    #[arg(long, conflicts_with = "study")]
+    all: bool,
+    /// Select the five-model comparison.
+    #[arg(long)]
+    five: bool,
+    /// Select the BoquilaHub study.
+    #[arg(long)]
+    boquilahub: bool,
+    /// Select the point cloud study.
+    #[arg(long)]
+    clouds: bool,
+    /// Select the other named-input graphs.
+    #[arg(long)]
+    other: bool,
+    /// Select the Ultralytics study.
+    #[arg(long)]
+    ultralytics: bool,
     /// Select exact names. Defaults to Hub for overlapping names and batch 1.
     #[arg(long, num_args = 1..)]
     pub models: Vec<String>,
@@ -161,7 +192,13 @@ fn supplied(matches: &ArgMatches, id: &str) -> bool {
 }
 
 fn overridden(matches: &ArgMatches, key: &str) -> bool {
-    if supplied(matches, key) {
+    let study = matches!(key, "study" | "all") || STUDY_FLAGS.contains(&key);
+    if supplied(matches, key)
+        || study
+            && (supplied(matches, "study")
+                || supplied(matches, "all")
+                || supplied(matches, "study_flags"))
+    {
         return true;
     }
     // A preview must not inherit the study's report as a destination.
@@ -176,7 +213,7 @@ fn overridden(matches: &ArgMatches, key: &str) -> bool {
         && (matches!(
             key,
             "models" | "batches" | "onnx" | "shape" | "input" | "base_url"
-        ) || key == "study" && !supplied(matches, "list_models"))
+        ) || study && !supplied(matches, "list_models"))
     {
         return true;
     }
@@ -345,10 +382,26 @@ fn parse_at(mut argv: Vec<OsString>, sidecar: &Path) -> Result<Args> {
     args.config = config;
     args.automatic = automatic;
     args.list |= args.list_models;
-    let preview = args.list || args.plan || args.check || args.prepare_only;
+    for (enabled, study) in [
+        (args.all, "all"),
+        (args.five, "five"),
+        (args.boquilahub, "hub"),
+        (args.clouds, "clouds"),
+        (args.other, "other"),
+        (args.ultralytics, "ultralytics"),
+    ] {
+        if enabled {
+            args.study.push(study.into());
+        }
+    }
+    let preview = MODES.iter().any(|mode| supplied(&matches, mode));
     if preview && !supplied(&matches, "output") {
         args.output = "-".into();
     }
+    ensure!(
+        !args.check_cache || args.output == Path::new("-"),
+        "--check-cache is read-only and writes only to standard output"
+    );
     if preview || args.output == Path::new("-") {
         ensure!(!args.resume, "--resume requires a benchmark output file");
     } else {
@@ -390,7 +443,8 @@ fn parse_at(mut argv: Vec<OsString>, sidecar: &Path) -> Result<Args> {
         );
     }
     if args.study.is_empty() && args.models.is_empty() && args.onnx.is_empty() && !args.list {
-        args.study.push("smoke".into());
+        args.study
+            .push(if args.check_cache { "all" } else { "smoke" }.into());
     }
     if args.batches.is_empty() {
         args.batches
@@ -432,7 +486,7 @@ pub fn parse_from(argv: &[&str]) -> Result<Args> {
 }
 
 pub fn select(args: &Args, catalog: &[V]) -> Result<Vec<V>> {
-    if args.list {
+    if args.list && args.study.is_empty() && args.models.is_empty() && args.batches == ["all"] {
         return Ok(catalog.to_vec());
     }
     let groups: BTreeSet<_> = args.study.iter().map(String::as_str).collect();
@@ -459,7 +513,7 @@ pub fn select(args: &Args, catalog: &[V]) -> Result<Vec<V>> {
         let model = case["model"].as_str().context("missing catalog model")?;
         let batch = case["batch"].as_u64().context("missing catalog batch")? as usize;
         let in_study = if groups.is_empty() {
-            !hub.contains(model) || study == "hub"
+            args.models.is_empty() || !hub.contains(model) || study == "hub"
         } else {
             groups.contains(study) || groups.contains("all") && study != "smoke"
         };
@@ -511,6 +565,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let args = parse_at(vec![], &dir.path().join(SIDECAR)).unwrap();
         assert!(args.automatic && args.resume);
+        assert!(!args.check_cache);
         assert_eq!(args.study, ["smoke"]);
         assert_eq!(args.backend, ["cpu"]);
         assert_eq!(args.batches, ["all"]);
@@ -560,6 +615,7 @@ mod tests {
             "--list-models",
             "--list",
             "--check",
+            "--check-cache",
             "--prepare-only",
         ] {
             let args = parse_from(&[&config, mode]).unwrap();
@@ -571,6 +627,83 @@ mod tests {
                 .resume
         );
         assert!(with_sidecar(dir.path(), r#"{"plan":true}"#, &[]).is_err());
+    }
+
+    #[test]
+    fn study_shortcuts_share_defaults_and_override_config() {
+        for (flag, study) in [
+            ("--boquilahub", "hub"),
+            ("--ultralytics", "ultralytics"),
+            ("--five", "five"),
+            ("--clouds", "clouds"),
+            ("--other", "other"),
+            ("--all", "all"),
+        ] {
+            let args = parse_from(&[flag]).unwrap();
+            assert_eq!(args.study, [study]);
+            assert_eq!(args.batches, ["all"]);
+            let args = parse_from(&[flag, "--models", "A"]).unwrap();
+            assert_eq!(args.batches, ["1"]);
+        }
+        let args = parse_from(&["--boquilahub", "--ultralytics"]).unwrap();
+        assert_eq!(args.study, ["hub", "ultralytics"]);
+        assert!(parse_from(&["--all", "--five"]).is_err());
+        assert!(parse_from(&["--study", "hub", "--other"]).is_err());
+        assert!(parse_from(&["--group", "five", "--all"]).is_err());
+        assert!(parse_from(&["--check", "--clouds"]).is_err());
+        assert!(parse_from(&["--onnx", "m.onnx", "--shape", "1", "--all"]).is_err());
+
+        let dir = tempfile::tempdir().unwrap();
+        let config = format!("--config={}", dir.path().join(SIDECAR).display());
+        let args = with_sidecar(dir.path(), r#"{"boquilahub":true}"#, &[]).unwrap();
+        assert_eq!(args.study, ["hub"]);
+        let args = parse_from(&[&config, "--study", "five", "other"]).unwrap();
+        assert_eq!(args.study, ["five", "other"]);
+        let args = parse_from(&[&config, "--list-models", "--all"]).unwrap();
+        assert_eq!(args.study, ["all"]);
+    }
+
+    #[test]
+    fn check_cache_is_read_only_and_keeps_model_filters() {
+        let args = parse_from(&["--check-cache"]).unwrap();
+        assert!(args.check_cache && !args.resume);
+        assert_eq!(args.output, Path::new("-"));
+        assert_eq!(args.study, ["all"]);
+        let dir = tempfile::tempdir().unwrap();
+        let config = format!("--config={}", dir.path().join(SIDECAR).display());
+        let settings = r#"{"group":"other","models":["A"],"batches":[4],"cache":"files",
+            "output":"saved.json","resume":true,"import_matched":"previous"}"#;
+        let args = with_sidecar(
+            dir.path(),
+            settings,
+            &[&config, "--check-cache", "--boquilahub"],
+        )
+        .unwrap();
+        assert!(args.check_cache && !args.resume && args.import_matched.is_none());
+        assert_eq!(args.output, Path::new("-"));
+        assert_eq!(args.cache, dir.path().join("files"));
+        assert!(!args.cache.exists());
+        let catalog = [
+            json!({"study":"hub","model":"A","batch":1}),
+            json!({"study":"hub","model":"A","batch":4}),
+            json!({"study":"other","model":"A","batch":4}),
+            json!({"study":"hub","model":"B","batch":4}),
+        ];
+        assert_eq!(select(&args, &catalog).unwrap(), catalog[1..2]);
+        for option in [
+            "--check",
+            "--plan",
+            "--list",
+            "--list-models",
+            "--prepare-only",
+            "--resume",
+            "--output=saved.json",
+            "--import-matched=previous",
+        ] {
+            assert!(parse_from(&["--check-cache", option]).is_err(), "{option}");
+        }
+        assert!(parse_from(&["--check-cache", "--onnx", "m.onnx", "--shape", "1"]).is_err());
+        assert!(with_sidecar(dir.path(), r#"{"check_cache":true}"#, &[]).is_err());
     }
 
     #[test]

@@ -2,29 +2,35 @@
 
 **[Download the compact ZIP](https://github.com/boquila/steelix/actions/workflows/build-steelix-bench.yml?query=branch%3Asteelix-bench+is%3Asuccess)** for Windows x64, Linux x64 or Apple Silicon. Sign in to GitHub, open a successful compact build and choose your platform under **Artifacts**. Extract the single executable into a writable folder. No Python, CUDA toolkit or source checkout is needed.
 
-**Stop at any time. Run the same command to continue.** The native executable saves each verified pass before starting the next one. Only the unfinished pass may need to run again. Keep the report and cache together.
+**Pick a study and run it.** The executable downloads the selected ONNX files and inputs from [boquila/steelix](https://huggingface.co/boquila/steelix) and checks their SHA-256 hashes. Repeat the command to resume. Verified files and completed passes are reused.
 
 **Run it once offline on CPU.** Double-click `steelix-bench.exe` on Windows or run `./steelix-bench` in a terminal. Without a configuration file it runs the included `linear` model on both CPU backends and writes `steelix-bench.json`. This small model checks the installation. Use a real model to study speed.
 
 ## Choose models and backends
 
-Run these commands from the extracted folder. In PowerShell, use `.\steelix-bench.exe` in place of `./steelix-bench`.
+In PowerShell, use `.\steelix-bench.exe` in place of `./steelix-bench`. Choose `--boquilahub`, `--ultralytics`, `--five`, `--clouds`, `--other` or `--all`. Combine individual study flags to select several.
 
 | Goal | Command |
 | --- | --- |
-| See models that download directly | `./steelix-bench --list-models --study hub` |
+| List models by study | `./steelix-bench --all --list-models` |
+| Preview files, sizes and URLs offline | `./steelix-bench --ultralytics --plan` |
+| Verify local files without downloading | `./steelix-bench --boquilahub --check-cache` |
+| Download missing files and repair damaged ones | `./steelix-bench --boquilahub --prepare-only` |
 | Time one model on Steelix CUDA | `./steelix-bench --models dinov3-vits16 --backend steelix-cuda -o cuda.json` |
-| Collect Steelix CUDA for all five studies with prepared inputs | `./steelix-bench --study all --backend steelix-cuda --batches all --cache CACHE -o steelix-cuda.json` |
+| Run all studies on Steelix CUDA | `./steelix-bench --all --backend steelix-cuda -o steelix-cuda.json` |
 | Add another model and Steelix CPU | `./steelix-bench --models dinov3-vits16 yolov11n --backend steelix-cuda steelix-cpu -o both.json` |
 | Compare Steelix with ONNX Runtime on CUDA using the full ZIP | `./steelix-bench --models dinov3-vits16 --backend cuda -o pair.json` |
 | Try a local file on both CPU backends | `./steelix-bench --onnx model.onnx --shape 1 3 224 224 --backend cpu -o local.json` |
 
-The default is CPU. Only selected backends are timed. ONNX Runtime CPU checks the answers even for a Steelix-only run. Preview without writing a report using `./steelix-bench --models dinov3-vits16 --backend steelix-cuda --plan`. Add `--timing-only` to skip memory and allocation measurements.
+**The full catalog takes up to 48.4 GB** across 535 model and batch combinations. Check the [catalog JSON](https://huggingface.co/boquila/steelix/resolve/main/catalog.json) and [model terms](https://huggingface.co/boquila/steelix/blob/main/NOTICES.md) before use. Some models have research or noncommercial restrictions.
+
+The default is CPU. Only selected backends are timed. ONNX Runtime CPU checks the answers even for a Steelix-only run. Add `--timing-only` to skip memory and allocation measurements.
 
 **Send a study to another machine** by putting this optional `steelix-bench.config.json` next to the executable and launching it without arguments.
 
 ```json
 {
+  "study": "hub",
   "models": ["dinov3-vits16", "yolov11n"],
   "backend": ["steelix-cuda"],
   "batches": [1],
@@ -52,9 +58,9 @@ An inconclusive device check, such as a timeout, goes in `backend_errors`. With 
 <details>
 <summary>Model sources and input shapes</summary>
 
-- The 36 Hub models download on demand. The launcher checks each graph and its generated input against recorded SHA-256 hashes. A model name alone prefers Hub and batch 1, one input per request. Use `--batches 1 4 8` or `--batches all` for more sizes. Two optional batch-4 photo checks need additional files. Use `--skip-app` to omit photo and application checks.
+- A study includes all published batches. A model name alone prefers BoquilaHub and batch 1. Use `--batches 1 4 8` or `--batches all` for more sizes. `--boquilahub` is shorthand for `--study hub`. Use `--clouds` for the separate point cloud study.
+- The launcher generates standard BoquilaHub inputs locally. The full ZIP also downloads files for applicable photo and application checks. Use `--skip-app` to omit those checks.
 - For local files, `--onnx a.onnx b.onnx --shape 1 3 224 224` requires standalone graphs with the same single float32 input shape, batch size first, and float32 outputs. Use `--input data.bin` for raw little-endian float32 values. Otherwise the launcher generates identical repeatable inputs for both graphs. Use representative data for accuracy studies.
-- The full catalog covers 535 cases across five studies. Use `--study` to select a specific study when names overlap. Some studies need a verified cache or `--base-url` mirror. `--study all` lists missing hashes in the report before starting work. The full catalog requires an explicit `--study all`, even with a mirror or a warm cache.
 
 </details>
 
@@ -83,14 +89,16 @@ GPU drivers must already be installed. `--backend auto` tries detected paths. Wh
 | --- | --- |
 | Pin the build | Match the ZIP and extracted file SHA-256 values in the successful build summary. Keep that ZIP and revision in your software distribution system. |
 | Isolate each machine | Use a writable local folder and per-user cache. Deploy the executable and settings only. Leave reports, caches and installation keys off the system image. The temporary directory must allow execution. |
-| Plan traffic | Run `./steelix-bench --config steelix-bench.config.json --plan`. Check the cases, `uncached_files`, `known_graph_bytes` and `mirror_required`. The byte estimate excludes unknown sizes and scratch files. Stage verified files on an internal mirror and stagger starts. |
+| Plan traffic | Run `./steelix-bench --config steelix-bench.config.json --plan`. The estimate covers missing files by name. Use `--check-cache` to verify their contents. |
 | Check a real GPU | Run `./steelix-bench --check --backend steelix-cuda` on a representative NVIDIA machine. This starts fresh workers on a small known graph. Then run the selected models and check the actual device, output differences and missing counters. |
 | Launch a managed study | Use `./steelix-bench --config steelix-bench.config.json --resume` so a missing file fails the launch. |
 | Collect results | Require exit code 0, the pinned revision, intended device, exact models, batches, workers and status `complete`. Match `results[].measurements` to your worker list. Accept `complete_with_skips` only if every omission was expected. A failed retry can leave the previous report intact. Review diagnostics for local file paths before sharing. Stop expansion on a failure, unexpected device or changed answers. |
 
 **Resume is automatic.** Repeat the same command or double-click the executable with the same adjacent settings file. The optional `--resume` flag still works. The JSON report updates after the first case, every ten cases and at the end. More recent passes are already in `measurements/passes.sqlite` under the cache. Use `--cache DIRECTORY` to choose a location. The default is `steelix-bench` under `%LOCALAPPDATA%` on Windows and `$XDG_CACHE_HOME` or `~/.cache` elsewhere.
 
-The launcher verifies the files, machine, drivers and settings before reusing a result. It tracks the worker and library hashes separately. A changed Steelix worker leaves matching ONNX Runtime measurements intact. Each pass keeps its original date, revision and timings. A different machine or study needs its own output. The native launcher uses `steelix-bench/v4`. Keep older reports and caches with their original executable. Choose a separate output and cache when upgrading.
+The launcher verifies the files, machine, drivers and settings before reusing a result. It tracks the worker and library hashes separately. A changed Steelix worker leaves matching ONNX Runtime measurements intact. Each pass keeps its original date, revision and timings. A different machine or study needs its own output. The native launcher uses `steelix-bench/v4`. Reuse a compatible cache across studies. If a previous cache is incompatible, keep it with its original executable and use it as a local `--base-url` for the new cache.
+
+`--check-cache` reads each required file once and prints JSON to standard output. It returns 0 when ready and 2 for missing or damaged files. The `assets.incomplete_cases` list identifies affected models and batches. Without a selection, this checks every study. Use `--all --prepare-only` to repair the full catalog or select a smaller study. Normal runs fetch missing or damaged files automatically.
 
 <details>
 <summary>What the report contains</summary>
@@ -121,15 +129,17 @@ Exit code 0 indicates success, 1 indicates output differences and 2 indicates mi
 
 Run the [manual build workflow](.github/workflows/build-steelix-bench.yml) on this branch. Select `compact` for smaller ZIPs. The workflow tests simulated workers, extracts the executable into an empty folder, checks a known result and runs a local CPU study from a configuration file. Linux also checks that Steelix Vulkan works with CUDA unavailable, using Mesa's software adapter for correctness. Verify real GPU drivers on representative machines before deployment.
 
-Set the GitHub Actions variable `STEELIX_BENCH_PUBLIC_URL` before building to embed a public HTTPS mirror. Keep credentials out of it. Serve each object at `<base-url>/<sha256>` with no extension. To prepare a cache without running inference, use `./steelix-bench --study all --prepare-only --base-url DIRECTORY --cache CACHE`. Only distribute verified model and input objects. Keep the measurements directory private.
+The [download index](tools/portable/mirror.json) pins a Hugging Face revision, path and byte length for every downloadable SHA-256 digest. The executable embeds it for offline use. Run `--all --list` on a full build to see the cases and their public URLs. BoquilaHub's generated inputs have hashes but no download URL.
+
+To override the public source, use `--base-url DIRECTORY`, `--base-url https://example.org/models`, the `STEELIX_BENCH_URL` environment variable or the `STEELIX_BENCH_PUBLIC_URL` build setting, in that order. Custom mirrors serve each file as `<base-url>/<sha256>` with no extension. Keep credentials out of the build and keep the measurements directory private.
 
 | Optional operation | Arguments |
 | --- | --- |
-| List all catalog files offline, without inference | `--study all --plan` |
+| Preview all catalog files without downloading | `--all --plan` |
 | Inspect the embedded model catalog | `--list` |
 | Select only one pair | `--backend cpu`, `--backend cuda` or `--backend vulkan` |
 | Require all six paths on Windows or Linux with the full ZIP | `--backend all` |
-| Select models and batches | `--study ultralytics --models yolo11n --batches 1 4 8` |
+| Select models and batches | `--ultralytics --models yolo11n --batches 1 4 8` |
 | Use a local mirror | `--base-url DIRECTORY` |
 | Resume a custom selection | Repeat the same options with `--resume` and the same output file |
 | Check the bundled graph offline | `--check` |

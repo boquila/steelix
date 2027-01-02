@@ -1,6 +1,6 @@
-//! Fetch verified mirror objects or the pinned byte range inside a Hub package.
+//! Download one standalone file from the pinned Hub revision or a custom mirror.
 //! The caller publishes the temporary file only after checking its digest.
-use crate::V;
+use crate::assets::Source;
 use anyhow::{Context, Result, bail, ensure};
 use std::fs::File;
 use std::io::{self, Read, Seek, Write};
@@ -69,21 +69,16 @@ fn copy(
 
 struct Object {
     url: String,
-    start: u64,
     length: Option<u64>,
-    hub: bool,
 }
 
 impl Object {
     fn range(&self, position: u64) -> Option<String> {
-        if !self.hub && position == 0 {
+        if position == 0 {
             return None;
         }
-        let end = self
-            .length
-            .map(|n| (self.start + n - 1).to_string())
-            .unwrap_or_default();
-        Some(format!("bytes={}-{end}", self.start + position))
+        let end = self.length.map(|n| (n - 1).to_string()).unwrap_or_default();
+        Some(format!("bytes={position}-{end}"))
     }
 
     fn receive(
@@ -97,9 +92,8 @@ impl Object {
             .get("Content-Length")
             .map(|s| -> Result<u64> { Ok(s.to_str()?.parse()?) })
             .transpose()?;
-        let partial = response.status().as_u16() == 206;
-        if partial {
-            let offset = self.start + out.stream_position()?;
+        if response.status().as_u16() == 206 {
+            let offset = out.stream_position()?;
             let range = headers
                 .get("Content-Range")
                 .context("Missing download range")?
@@ -114,25 +108,16 @@ impl Object {
             out.as_file().set_len(0)?;
         }
         let mut reader = response.body_mut().as_reader();
-        let mut skipped = 0;
-        if !partial && self.start != 0 {
-            skipped = io::copy(&mut reader.by_ref().take(self.start), &mut io::sink())?;
-            if skipped != self.start {
-                return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into());
-            }
-        }
         let position = out.stream_position()?;
         let remaining = self.length.map(|len| len - position);
-        if !self.hub
-            && let (Some(size), Some(want)) = (declared, remaining)
-        {
+        if let (Some(size), Some(want)) = (declared, remaining) {
             ensure!(size <= want, "Oversized mirror object");
         }
         let written = copy(&mut reader, out, remaining.or(declared), deadline)?;
-        if !self.hub && remaining.is_some() && declared.is_none() {
+        if remaining.is_some() && declared.is_none() {
             ensure!(reader.read(&mut [0])? == 0, "Oversized mirror object");
         }
-        Ok(skipped + written)
+        Ok(written)
     }
 }
 
@@ -229,12 +214,12 @@ fn transfer(obj: &Object, out: &mut NamedTempFile, deadline: Instant) -> Result<
 
 pub fn fetch(
     base: Option<&str>,
-    source: Option<&V>,
+    source: Option<&Source>,
     sha: &str,
     out: &mut NamedTempFile,
 ) -> Result<u64> {
     let deadline = Instant::now() + Duration::from_secs(3600);
-    let length = source.and_then(|spec| spec["length"].as_u64());
+    let length = source.map(|spec| spec.length);
     let object = match base.filter(|s| !s.is_empty()) {
         Some(base) if !base.contains("://") => {
             let src = File::open(Path::new(base).join(sha))?;
@@ -247,29 +232,13 @@ pub fn fetch(
         }
         Some(base) => Object {
             url: mirror_url(base, sha)?,
-            start: 0,
             length,
-            hub: false,
         },
         None => {
             let spec = source.context("No Hub source or mirror")?;
-            let start = spec["offset"].as_u64().context("Missing Hub offset")?;
-            let size = length.context("Missing Hub length")?;
-            ensure!(
-                size != 0 && start.checked_add(size).is_some(),
-                "Invalid Hub range"
-            );
-            let url = spec["source"]
-                .as_str()
-                .context("Missing Hub source")?
-                .to_owned();
+            let url = spec.url();
             ensure!(url.starts_with("https://"), "Hub source requires HTTPS");
-            Object {
-                url,
-                start,
-                length,
-                hub: true,
-            }
+            Object { url, length }
         }
     };
     transfer(&object, out, deadline).with_context(|| format!("Download failed for {sha}"))
@@ -284,9 +253,7 @@ mod tests {
     fn hub() -> Object {
         Object {
             url: String::new(),
-            start: 3,
             length: Some(5),
-            hub: true,
         }
     }
 
@@ -299,15 +266,7 @@ mod tests {
         for invalid in ["ftp://host/", "https:///missing-host", "http://host/#frag"] {
             assert!(mirror_url(invalid, "hash").is_err());
         }
-        assert!(
-            Object {
-                hub: false,
-                start: 0,
-                ..hub()
-            }
-            .range(0)
-            .is_none()
-        );
+        assert!(hub().range(0).is_none());
     }
 
     #[test]
@@ -315,8 +274,8 @@ mod tests {
         let mut out = NamedTempFile::new()?;
         out.write_all(b"old")?;
         let deadline = Instant::now() + TIMEOUT;
-        let ignored = Response::new(ureq::Body::builder().data(b"hdrgraphtrailer".to_vec()));
-        assert_eq!(hub().receive(ignored, &mut out, deadline)?, 8);
+        let ignored = Response::new(ureq::Body::builder().data(b"graph".to_vec()));
+        assert_eq!(hub().receive(ignored, &mut out, deadline)?, 5);
         assert_eq!(std::fs::read(out.path())?, b"graph");
         out.rewind()?;
         let wrong = Response::builder()
@@ -330,9 +289,9 @@ mod tests {
     #[test]
     fn resume_at_absolute_offset() -> Result<()> {
         let listener = TcpListener::bind("127.0.0.1:0")?;
-        let url = format!("http://{}/package", listener.local_addr()?);
+        let url = format!("http://{}/model.onnx", listener.local_addr()?);
         let server = std::thread::spawn(move || {
-            for (offset, end, body) in [(3, 4, "gr"), (5, 7, "aph")] {
+            for (offset, end, body) in [(0, 1, "gr"), (2, 4, "aph")] {
                 let (mut stream, _) = listener.accept().unwrap();
                 stream.set_read_timeout(Some(TIMEOUT)).unwrap();
                 let request = BufReader::new(&stream)
@@ -342,11 +301,15 @@ mod tests {
                     .collect::<Vec<_>>()
                     .join("\n")
                     .to_lowercase();
-                assert!(request.contains(&format!("range: bytes={offset}-7")));
+                if offset == 0 {
+                    assert!(!request.contains("range:"));
+                } else {
+                    assert!(request.contains(&format!("range: bytes={offset}-4")));
+                }
                 write!(
                     stream,
                     "HTTP/1.1 206 Partial Content\r\nConnection: close\r\n\
-                    Content-Range: bytes {offset}-{end}/12\r\nContent-Length: {}\r\n\r\n{body}",
+                    Content-Range: bytes {offset}-{end}/5\r\nContent-Length: {}\r\n\r\n{body}",
                     body.len()
                 )
                 .unwrap();
@@ -366,11 +329,7 @@ mod tests {
     fn mirror_size_and_deadline() -> Result<()> {
         let deadline = Instant::now() + TIMEOUT;
         let mut out = NamedTempFile::new()?;
-        let mirror = Object {
-            start: 0,
-            hub: false,
-            ..hub()
-        };
+        let mirror = hub();
         let trailer = Response::new(ureq::Body::builder().data(b"graphtrailer".to_vec()));
         assert!(mirror.receive(trailer, &mut out, deadline).is_err());
         assert!(copy(&b"graph"[..], &mut out, None, Instant::now()).is_err());

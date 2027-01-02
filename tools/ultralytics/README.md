@@ -31,13 +31,13 @@ From the extracted benchmark folder, preview the files needed for a Steelix CUDA
 ./steelix-bench --study ultralytics --models yolo26n-seg --batches 1 4 8 --backend steelix-cuda --plan
 ```
 
-Use a verified cache or supply a model mirror with `--base-url`. To collect a missing measurement, replace `--plan` with `-o steelix-cuda.json`. The executable checks answers against ONNX Runtime CPU and times only the selected backend.
+The executable downloads missing files from [boquila/steelix](https://huggingface.co/boquila/steelix). Replace `--plan` with `--check-cache` to verify local files or `--prepare-only` to fetch them without inference. To collect a missing measurement, use `-o steelix-cuda.json` instead. The executable checks answers against ONNX Runtime CPU and times only the selected backend.
 
 **To resume, repeat the same command.** Keep the report and cache together. The executable saves each verified pass, so only an unfinished pass may need to run again.
 
 ### BoquilaHub
 
-Use `--study hub` for direct downloads or `--study clouds` for prepared point clouds. See the [models and inputs](../study.json) and [output checks](../../docs/hub.md).
+Use `--boquilahub` for the Hub models or `--clouds` for point clouds. See the [models and inputs](../study.json) and [output checks](../../docs/hub.md).
 
 ### Match the graphics API
 

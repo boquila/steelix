@@ -229,6 +229,8 @@ function Test-VerifiedMirror {
     $feed = Join-Path $mirror $case.feed
     [IO.File]::WriteAllBytes((Join-Path $mirror $case.graph), $fixture)
     [IO.File]::WriteAllText($feed, 'corrupt')
+    $absent = Request-Study ($options + @('--check-cache')) 2
+    Assert-Study ($absent.assets.missing_count -eq 2 -and !(Test-Path "$sandbox/mirror-cache")) 'Checking a cold cache created files'
     $bad = Request-Study $options 2
     Assert-Study ($bad.status -eq 'error' -and ![IO.File]::Exists("$sandbox/mirror-cache/$($case.feed)")) 'Corrupt mirror input accepted'
     [IO.File]::WriteAllBytes($feed, [Convert]::FromHexString('0000803f00000040'))
@@ -236,9 +238,14 @@ function Test-VerifiedMirror {
     Assert-CaseMetrics $good.results[0] 0
     Assert-Study ($good.assets.downloaded_bytes -gt 0 -and !$good.results[0].measurements['steelix-cpu'].memory) 'Timing-only mirror run failed'
     [IO.Directory]::Move($mirror, "$sandbox/offline")
+    $verified = Request-Study ($options + @('--check-cache'))
+    Assert-Study ($verified.assets.ready -and $verified.assets.verified -eq 2) 'Cached mirror files did not verify offline'
     $cached = Request-Study $options
     Assert-CaseMetrics $cached.results[0] 0
     Assert-Study ($cached.assets.downloaded_bytes -eq 0 -and $cached.passes.saved -eq 0) 'Verified inputs or passes were not reusable offline'
+    [IO.File]::WriteAllText("$sandbox/mirror-cache/$($case.feed)", 'damaged')
+    $broken = Request-Study ($options + @('--check-cache')) 2
+    Assert-Study ($broken.assets.corrupt_count -eq 1 -and $broken.assets.corrupt[0] -eq $case.feed) 'Cache check missed corrupt input'
 }
 
 function Test-VulkanProbe {
@@ -265,7 +272,7 @@ try {
         [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $exe)
         if (!$IsWindows) { [IO.File]::SetUnixFileMode($exe, [IO.UnixFileMode]493) }
     } finally { $zip.Dispose() }
-    $plan = Request-Study @('--plan','--study','all')
+    $plan = Request-Study @('--plan','--all')
     Assert-Study ($plan.cases.Count -eq 535) 'Incomplete catalog'
     $expectedFiles = if ($compact) { 439 } else { 529 }
     $applications = if ($compact) { 0 } else { 276 }
@@ -273,6 +280,12 @@ try {
     Assert-Study (@($plan.cases | Where-Object { $_.app }).Count -eq $applications) 'Wrong application scope'
     Assert-Study (@($plan.cases | Where-Object { $_.photo_feed }).Count -eq $photos) 'Wrong photo check scope'
     Assert-Study ($plan.files.Count -eq $expectedFiles) 'Wrong object count'
+    $cold = Request-Study @('--all','--check-cache','--cache','empty') 2
+    Assert-Study ($cold.assets.missing_count -eq $expectedFiles -and !(Test-Path "$sandbox/empty")) 'Read-only cache check failed'
+    $hub = Request-Study @('--boquilahub','--list')
+    Assert-Study ($hub.cases.Count -eq 144) 'BoquilaHub filter ignored'
+    $ultra = Request-Study @('--ultralytics','--list')
+    Assert-Study ($ultra.cases.Count -eq 330) 'Ultralytics filter ignored'
     Assert-Study ($plan.build.files_sha256.Count -gt 0) 'Missing native payload manifest'
     foreach ($file in $plan.build.files_sha256.Keys) {
         Assert-Study ($file -notmatch 'python|\.py[cd]?$|\.pyz$') "Interpreter dependency in payload: $file"
