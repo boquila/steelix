@@ -191,7 +191,8 @@ jobs:
         if: runner.os == 'Linux' && !matrix.target
         env:
           STEELIX_TEST_PORTABLE_SHADERS: '1'
-        run: cargo test --locked --lib dynamic::tests:: -- --ignored --test-threads=1
+        run: |
+          cargo test --locked --lib dynamic::tests:: -- --ignored --test-threads=1
 
       - name: Check C11 on CPU and WGPU, and C++17 on CPU
         if: runner.os == 'Linux' && !matrix.target
