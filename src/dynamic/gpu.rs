@@ -96,26 +96,14 @@ impl Schedule {
 
 fn shader(native: bool) -> String {
     let mut s = String::new();
-    s.push_str(if native {
-        "var<immediate> cmd: vec4<u32>;\n"
-    } else {
-        "@group(0) @binding(4) var<uniform> cmd: vec4<u32>;\n"
-    });
     for (i, op) in OPS.iter().enumerate() {
         s.push_str(&format!("const OP_{op} = {i}u;\n"));
     }
-    let arithmetic = if native {
-        [
-            include_str!("gpu/native_int.wgsl"),
-            include_str!("gpu/native_float.wgsl"),
-        ]
-    } else {
-        [
-            include_str!("gpu/soft_int.wgsl"),
-            include_str!("gpu/soft_float.wgsl"),
-        ]
-    };
-    for module in arithmetic.into_iter().chain([
+    if !native {
+        s.push_str(include_str!("gpu/soft_int.wgsl"));
+        s.push_str(include_str!("gpu/soft_float.wgsl"));
+    }
+    for module in [
         include_str!("gpu/common.wgsl"),
         include_str!("gpu/ops.wgsl"),
         include_str!("gpu/math.wgsl"),
@@ -123,8 +111,20 @@ fn shader(native: bool) -> String {
         include_str!("gpu/stft.wgsl"),
         include_str!("gpu/index.wgsl"),
         include_str!("gpu/run.wgsl"),
-    ]) {
-        s.push_str(module);
+    ] {
+        // Keep Vulkan's original expressions intact. Wrapping even native
+        // operators in helper functions can defeat the driver's shader cache.
+        // Only the two alternatives below are supported, without nesting.
+        let mut emit = true;
+        for line in module.split_inclusive('\n') {
+            match line.trim_end() {
+                "#if NATIVE_64" => emit = native,
+                "#else" => emit = !native,
+                "#endif" => emit = true,
+                _ if emit => s.push_str(line),
+                _ => {}
+            }
+        }
         s.push('\n');
     }
     s
