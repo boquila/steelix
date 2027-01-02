@@ -12,14 +12,14 @@ Run ONNX models in Rust on your GPU or CPU.
 
 | Backend | Platforms | Requirements |
 | --- | --- | --- |
-| **Vulkan** | Windows, Linux | GPU with a Vulkan driver |
+| **Vulkan** | Windows, Linux | Vulkan driver. [Data-dependent shapes](https://github.com/boquila/steelix/blob/main/docs/runtime.md#data-dependent-shapes) also need 64-bit shaders and 16 bytes of immediate data. |
 | **CUDA** | Windows, Linux | NVIDIA GPU with compute capability 7.5+ and a driver supporting CUDA 12+. No CUDA Toolkit required. |
 | **Metal** | macOS | Mac with a Metal-compatible GPU |
-| **Direct3D 12** | Windows | GPU with a Direct3D 12 driver |
+| **Direct3D 12** | Windows | Direct3D 12 driver. [Data-dependent shapes](https://github.com/boquila/steelix/blob/main/docs/runtime.md#data-dependent-shapes) also need Microsoft's DXC shader compiler. |
 | **WebGPU** | [Web browsers](https://github.com/boquila/steelix/blob/main/docs/runtime.md#browser) | WebAssembly and WebGPU support |
 | **CPU** (default) | Windows, Linux, macOS, web browsers | No GPU required. Browsers need WebAssembly. |
 
-For [models that count matches or find unique values](https://github.com/boquila/steelix/blob/main/docs/runtime.md#data-dependent-shapes), use a compatible Vulkan GPU, CUDA, Metal or CPU.
+Browser WebGPU requires fixed intermediate sizes.
 
 ## Quick start
 
@@ -27,9 +27,11 @@ With Rust 1.93 or later, run one command in your desktop project.
 
 | Build | Command |
 | --- | --- |
-| CPU + Vulkan, Metal or Direct3D 12 | `cargo add steelix@0.2` |
+| CPU + Vulkan, Metal or Direct3D 12 | `cargo add steelix --git https://github.com/boquila/steelix.git --branch main` |
 | Same build plus CUDA | `cargo add steelix --git https://github.com/boquila/steelix.git --branch main --features cuda` |
 | CPU only | `cargo add steelix@0.2 --no-default-features` |
+
+For fixed-shape models, `cargo add steelix@0.2` also supports Vulkan, Metal and Direct3D 12.
 
 Download the [example model](https://github.com/boquila/steelix/blob/main/tests/fixtures/linear.onnx). In Windows PowerShell, use `curl.exe`.
 

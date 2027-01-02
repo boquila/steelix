@@ -6,21 +6,24 @@ use w::naga::{
 
 #[test]
 fn validate_dynamic_shaders() {
-    for (native, caps) in [
-        (false, Capabilities::empty()),
+    let warp = dispatch_cases(&OPS.iter().copied().collect());
+    for (native, dispatch, caps) in [
+        (false, None, Capabilities::empty()),
+        (false, Some(warp.as_str()), Capabilities::empty()),
         (
             true,
+            None,
             Capabilities::FLOAT64 | Capabilities::SHADER_INT64 | Capabilities::IMMEDIATES,
         ),
     ] {
-        let source = shader(native);
+        let source = shader(native, dispatch);
         let module = naga::front::wgsl::parse_str(&source)
             .unwrap_or_else(|e| panic!("{}", e.emit_to_string(&source)));
         let _info = Validator::new(ValidationFlags::all(), caps)
             .validate(&module)
             .unwrap_or_else(|e| panic!("{}", e.emit_to_string(&source)));
         #[cfg(target_os = "macos")]
-        if !native {
+        if !native && dispatch.is_none() {
             validate_metal(&module, &_info);
         }
     }

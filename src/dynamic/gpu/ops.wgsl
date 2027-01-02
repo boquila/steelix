@@ -615,15 +615,31 @@ fn ops_cast(a: Tensor, t: Tensor, i: u32) {
 }
 
 fn ops_unary(op: u32, x: f32) -> f32 {
+#if PORTABLE
+    // Below 2^-12 tanh rounds to x. Both Metal and WARP can otherwise
+    // round a nonzero mask to zero through cancellation.
+    if op == OP_Tanh && abs(x) < 0.000244140625 { return x; }
+#endif
     switch op {
         case OP_Neg: { return -x; }
         case OP_Floor: { return floor(x); }
         case OP_Cos: { return cos(x); }
         case OP_Sin: { return sin(x); }
+#if WARP
+        case OP_Atan: { return warp_atan(x); }
+#else
         case OP_Atan: { return atan(x); }
+#endif
         case OP_Exp: { return exp(x); }
         case OP_Sqrt: { return sqrt(x); }
+#if WARP
+        case OP_Tanh: {
+            let e = exp(-2.0*abs(x));
+            return sign(x)*((1.0-e)/(1.0+e));
+        }
+#else
         case OP_Tanh: { return tanh(x); }
+#endif
         case OP_Round: { return round(x); }
         case OP_Relu: { return max(x, 0.0); }
         case OP_LeakyRelu: { return select(x, x*bitcast<f32>(attr(6u)), x < 0.0); }
@@ -785,7 +801,11 @@ fn eval_ops(op: u32, i: u32) {
                 phase = d_to_f(d_sub(a64, d_mul(d_round(d_div(a64, pi)), pi)));
 #endif
             }
+#if WARP
+            let s = warp_sin(phase);
+#else
             let s = sin(phase);
+#endif
             put_f(t,i,x+read_f(c,ops_index(c,t,i))*(s*s));
         }
         case OP_Concat, OP_Split: { ops_join(op == OP_Split, a, t, i); }

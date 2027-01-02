@@ -545,11 +545,16 @@ fn check_scatter_rows(open: impl Fn(&[u8]) -> Result<Session>) -> Result<()> {
             node("ScatterND", &["rounded", "indices", "updates"], &["rows"]),
             pad,
             node("Tanh", &["x"], &["t"]),
+            node("NonZero", &["t"], &["mask_indices"]),
             node("Atan", &["t"], &["a"]),
             node("Exp", &["a"], &["e"]),
             node("Sqrt", &["e"], &["y"]),
         ],
-        outputs: vec![value("padded", 1, &[2, 6]), value("y", 1, &[2, 3])],
+        outputs: vec![
+            value("padded", 1, &[2, 6]),
+            value("y", 1, &[2, 3]),
+            value("mask_indices", 7, &[2, -1]),
+        ],
         ..Default::default()
     });
     let mut session = open(&bytes)?;
@@ -560,8 +565,17 @@ fn check_scatter_rows(open: impl Fn(&[u8]) -> Result<Session>) -> Result<()> {
         [2., 0., 2., 2., 2., 0., 8., 7., 8., 9., 8., 7.]
     );
     for (&actual, v) in y[1].as_slice().iter().zip(x) {
-        assert!((actual - v.tanh().atan().exp().sqrt()).abs() < 1e-5);
+        assert!(
+            (actual - v.tanh().atan().exp().sqrt()).abs() < 1e-5,
+            "x={v} actual={actual} expected={}",
+            v.tanh().atan().exp().sqrt()
+        );
     }
+    let masks = session.infer(&[1e-8, 0., 0., 0., -1e-8, 0.])?;
+    assert_eq!(
+        masks["mask_indices"].data(),
+        TensorData::Int64(&[0, 1, 0, 1])
+    );
     Ok(())
 }
 
@@ -978,7 +992,12 @@ fn check_periodic_activation(open: impl Fn(&[u8]) -> Result<Session>) -> Result<
             let channel = i / 101 % 3;
             let s = (x[i] * f[channel]).sin();
             let gain = g[if g.len() == 3 { channel } else { i % 101 }];
-            assert!((v - (x[i] + gain * (s * s))).abs() < 5e-6);
+            assert!(
+                (v - (x[i] + gain * (s * s))).abs() < 5e-6,
+                "index={i} actual={v} expected={} x={} gain={gain} s={s}",
+                x[i] + gain * (s * s),
+                x[i]
+            );
         }
     }
     Ok(())
