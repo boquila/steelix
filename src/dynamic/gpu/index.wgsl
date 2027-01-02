@@ -1,6 +1,5 @@
 // Unique and TopK sort offsets so values stay in place. Adjacent runs
 // merge into alternating halves of tmp, ending in the first half.
-const INDEX_MAX = i64(0x7fffffffffffffff);
 const INDEX_TILE = 512u;
 const INDEX_END = 0xffffffffu;
 const INDEX_HEAD = 0x80000000u;
@@ -26,7 +25,7 @@ fn prepare_index(op: u32) {
     if op == OP_CumSum {
         let dim = arg(1u);
         if dim.len != 1u || dim.kind != I64 { fail(); return; }
-        let a = axis(i32(read_i(dim, 0u)), x.rank);
+        let a = axis(i32(i_lo(read_i(dim, 0u))), x.rank);
         _ = alloc(0u, x);
         dispatch(n / max(1u, x.dims[a]));
         return;
@@ -68,10 +67,12 @@ fn prepare_index(op: u32) {
         let a = axis(attr(0u), x.rank);
         let k = arg(1u);
         width = x.dims[a];
-        if k.kind != I64 || k.len != 1u || outputs() != 2u || read_i(k, 0u) < i64(0) ||
-            read_i(k, 0u) > i64(width) { fail(); return; }
+        if k.kind != I64 || k.len != 1u || outputs() != 2u { fail(); return; }
+        let count = read_i(k, 0u);
+        // Unsigned comparison also rejects negative values before narrowing.
+        if u_lt(i_u(width), count) { fail(); return; }
         out = x;
-        out.dims[a] = u32(read_i(k, 0u));
+        out.dims[a] = i_lo(count);
         out = alloc(0u, out);
         out.kind = I64;
         _ = alloc(1u, out);
@@ -110,24 +111,26 @@ fn prepare_index(op: u32) {
 }
 
 // Encode floating-point order in signed keys, equating both zeros.
-fn index_key(x: Tensor, i: u32) -> i64 {
+fn index_key(x: Tensor, i: u32) -> Int {
     if x.kind == F32 || x.kind == F64 {
-        var v: f64;
-        if x.kind == F32 { v = f64(read_f(x, i)); }
+        var v: Double;
+        if x.kind == F32 { v = d_from_f(read_f(x, i)); }
         else { v = read_d(x, i); }
-        let b = bitcast<i64>(v);
-        if v != v { return INDEX_MAX; }
-        return select(b, ~INDEX_MAX-b, b < i64(0));
+        let b = d_bits(v);
+        // Both signs of NaN sort after positive infinity.
+        if i_lt(i_pair(0u, 0x7ff00000u), b & I_MAX) { return I_MAX; }
+        if i_lt(b, I_ZERO) { return i_sub(I_MIN, b); }
+        return b;
     }
     return read_i(x, i);
 }
 
-fn index_before(a: i64, i: u32, b: i64, j: u32, desc: bool) -> bool {
-    if i == INDEX_END || j == INDEX_END || a == b { return i < j; }
-    return (a < b) != desc;
+fn index_before(a: Int, i: u32, b: Int, j: u32, desc: bool) -> bool {
+    if i == INDEX_END || j == INDEX_END || i_eq(a, b) { return i < j; }
+    return i_lt(a, b) != desc;
 }
 
-var<workgroup> index_keys: array<i64, INDEX_TILE>;
+var<workgroup> index_keys: array<Int, INDEX_TILE>;
 var<workgroup> index_ids: array<u32, INDEX_TILE>;
 
 fn index_sort(x: Tensor, width: u32, stride: u32, desc: bool, group: u32, lane: u32) {
@@ -205,11 +208,11 @@ fn index_mark(op: u32, x: Tensor, i: u32) {
     var p = i;
     var head: bool;
     if op == OP_NonZero {
-        head = index_key(x, i) != i64(0);
+        head = !i_eq(index_key(x, i), I_ZERO);
     } else {
         let v = index_key(x, atomicLoad(&tmp[i]));
-        head = i == 0u || v != index_key(x, atomicLoad(&tmp[i-1u])) ||
-            ((x.kind == F32 || x.kind == F64) && v == INDEX_MAX);
+        head = i == 0u || !i_eq(v, index_key(x, atomicLoad(&tmp[i-1u]))) ||
+            ((x.kind == F32 || x.kind == F64) && i_eq(v, I_MAX));
         p = index_position(i);
     }
     atomicStore(&tmp[x.len+p], select(0u, 1u, head));
@@ -280,19 +283,19 @@ fn index_unique(x: Tensor, i: u32) {
         var lo = 0u;
         while lo < first {
             let mid = (lo+first)/2u;
-            if index_key(x, atomicLoad(&tmp[mid])) < key { lo = mid+1u; }
+            if i_lt(index_key(x, atomicLoad(&tmp[mid])), key) { lo = mid+1u; }
             else { first = mid; }
         }
     }
     let group = index_rank(n, index_position(first));
-    if outputs() >= 3u { put_i(dst(2u), at, i64(group)); }
+    if outputs() >= 3u { put_i(dst(2u), at, i_u(group)); }
     if head {
         copy_elem(dst(0u), group, x, at);
-        if outputs() >= 2u { put_i(dst(1u), group, i64(at)); }
+        if outputs() >= 2u { put_i(dst(1u), group, i_u(at)); }
         if outputs() == 4u {
             var end = i+1u;
             while end < n && !index_is_head(n, end) { end++; }
-            put_i(dst(3u), group, i64(end-i));
+            put_i(dst(3u), group, i_u(end-i));
         }
     }
 }
@@ -304,7 +307,7 @@ fn index_nonzero(x: Tensor, i: u32) {
     var pos = i;
     for (var d = x.rank; d > 0u; d--) {
         let dim = x.dims[d-1u];
-        put_i(out, (d-1u)*out.dims[1]+col, i64(pos%dim));
+        put_i(out, (d-1u)*out.dims[1]+col, i_u(pos%dim));
         pos /= dim;
     }
 }
@@ -315,23 +318,23 @@ fn index_destination(x: Tensor, idx: Tensor, i: u32) -> u32 {
         let inner = product(x,k,x.rank);
         var row = 0u;
         for (var d = 0u; d < k; d++) {
-            let n = i64(x.dims[d]);
+            let n = i_u(x.dims[d]);
             let j = ops_bound(read_i(idx,i/inner*k+d),n);
-            if j < 0 || j >= n { fail(); return INDEX_END; }
-            row = row*x.dims[d]+u32(j);
+            if !u_lt(j, n) { fail(); return INDEX_END; }
+            row = row*x.dims[d]+i_lo(j);
         }
         return row*inner+i%inner;
     }
     let a = axis(attr(0u), x.rank);
-    let extent = i64(x.dims[a]);
-    let index = read_i(idx, i);
-    if index < -extent || index >= extent { fail(); return INDEX_END; }
+    let extent = i_u(x.dims[a]);
+    let index = ops_bound(read_i(idx, i), extent);
+    if !u_lt(index, extent) { fail(); return INDEX_END; }
+    let row = i_lo(index);
     var rem = i;
     var stride = 1u;
     var dest = 0u;
     for (var d = x.rank; d > 0u; d--) {
         let dim = idx.dims[d-1u];
-        let row = u32(select(index, index+extent, index < i64(0)));
         dest += stride * select(rem%dim, row, d-1u == a);
         rem /= dim;
         stride *= x.dims[d-1u];
@@ -356,9 +359,9 @@ fn index_scatter(x: Tensor, idx: Tensor, i: u32) {
     let y = dst(0u);
     let updates = arg(2u);
     let mode = attr(3u);
-    var iv: i64;
+    var iv: Int;
     var fv: f32;
-    var dv: f64;
+    var dv: Double;
     if x.kind == F32 { fv = read_f(x, i); }
     else if x.kind == F64 { dv = read_d(x, i); }
     else { iv = read_i(x, i); }
@@ -378,19 +381,19 @@ fn index_scatter(x: Tensor, idx: Tensor, i: u32) {
         } else if x.kind == F64 {
             let v = read_d(updates, j);
             switch mode {
-                case 1: { dv = min(dv, v); }
-                case 2: { dv = max(dv, v); }
-                case 3: { dv += v; }
-                case 4: { dv *= v; }
+                case 1: { dv = d_min(dv, v); }
+                case 2: { dv = d_max(dv, v); }
+                case 3: { dv = d_add(dv, v); }
+                case 4: { dv = d_mul(dv, v); }
                 default: { dv = v; }
             }
         } else {
             let v = read_i(updates, j);
             switch mode {
-                case 1: { iv = min(iv, v); }
-                case 2: { iv = max(iv, v); }
-                case 3: { iv += v; }
-                case 4: { iv *= v; }
+                case 1: { iv = i_min(iv, v); }
+                case 2: { iv = i_max(iv, v); }
+                case 3: { iv = i_add(iv, v); }
+                case 4: { iv = i_mul(iv, v); }
                 default: { iv = v; }
             }
         }
@@ -406,15 +409,15 @@ fn eval_index(op: u32, i: u32) {
     let x = arg(0u);
     let y = dst(0u);
     if op == OP_ScatterElements || op == OP_ScatterND { index_scatter(x, arg(1u), i); return; }
-    let a = axis(i32(read_i(arg(1u), 0u)), x.rank);
+    let a = axis(i32(i_lo(read_i(arg(1u), 0u))), x.rank);
     let width = x.dims[a];
     let stride = product(x, a+1u, x.rank);
     let base = i/stride*width*stride+i%stride;
     let exclusive = (attr(7u)&1) != 0;
     let rev = (attr(7u)&2) != 0;
-    var iv: i64;
+    var iv: Int;
     var fv: f32;
-    var dv: f64;
+    var dv: Double;
     for (var j = 0u; j < width; j++) {
         let p = base+select(j, width-1u-j, rev)*stride;
         if x.kind == F32 {
@@ -422,11 +425,11 @@ fn eval_index(op: u32, i: u32) {
             put_f(y, p, select(next, fv, exclusive));
             fv = next;
         } else if x.kind == F64 {
-            let next = dv+read_d(x, p);
+            let next = d_add(dv, read_d(x, p));
             put_d(y, p, select(next, dv, exclusive));
             dv = next;
         } else {
-            let next = iv+read_i(x, p);
+            let next = i_add(iv, read_i(x, p));
             put_i(y, p, select(next, iv, exclusive));
             iv = next;
         }
@@ -468,7 +471,7 @@ fn sort_index(@builtin(workgroup_id) g: vec3u, @builtin(local_invocation_index) 
                 let at = atomicLoad(&tmp[i]);
                 let p = row/stride*k*stride+row%stride+col*stride;
                 copy_elem(dst(0u), p, x, at);
-                put_i(dst(1u), p, i64(at/stride%width));
+                put_i(dst(1u), p, i_u(at/stride%width));
             }
         } else if s == 13u { index_mark(op, x, i); }
         else if op == OP_NonZero { index_nonzero(x, i); }

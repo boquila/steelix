@@ -449,9 +449,98 @@ fn typed_feeds_preserve_integer_bits() -> Result<()> {
     check_typed_feeds(Session::from_memory)
 }
 
+// Keep consecutive keys above 2^53 distinct, then use doubles for a
+// calculation whose low bits would disappear in single precision.
+fn check_wide_values(open: impl Fn(&[u8]) -> Result<Session>) -> Result<()> {
+    let cast = |src: &str, dst: &str, to| {
+        let mut op = node("Cast", &[src], &[dst]);
+        op.attrs.push(Attr {
+            name: "to".into(),
+            i: to,
+            ..Default::default()
+        });
+        op
+    };
+    const N: usize = 1031;
+    const BASE: i64 = 1 << 54;
+    let bytes = model(Graph {
+        inputs: vec![value("x", 7, &[N as i64])],
+        initializers: vec![int("base", BASE), int("scale", 1 << 30), int("three", 3)],
+        nodes: vec![
+            node("Unique", &["x"], &["ids"]),
+            node("Sub", &["ids", "base"], &["offsets"]),
+            node("Mul", &["offsets", "scale"], &["product"]),
+            node("Div", &["product", "three"], &["quotient"]),
+            cast("offsets", "d", 11),
+            cast("scale", "s", 11),
+            cast("three", "k", 11),
+            node("Add", &["s", "d"], &["sum"]),
+            node("Div", &["sum", "k"], &["ratio"]),
+            node("Floor", &["ratio"], &["rounded"]),
+            node("Mul", &["rounded", "k"], &["multiple"]),
+            node("Sub", &["sum", "multiple"], &["delta"]),
+            cast("delta", "residue", 7),
+        ],
+        outputs: vec![
+            value("ids", 7, &[-1]),
+            value("quotient", 7, &[-1]),
+            value("residue", 7, &[-1]),
+        ],
+        ..Default::default()
+    });
+    let mut session = open(&bytes)?;
+    for size in [1, N, 3] {
+        let x: Vec<_> = (0..N)
+            .rev()
+            .map(|i| BASE + (i % size) as i64 - 17)
+            .collect();
+        let input = crate::TensorRef::from_i64_slice([N], &x)?;
+        let out = session.run(crate::inputs![input])?;
+        let ids: Vec<_> = (0..size).map(|i| BASE + i as i64 - 17).collect();
+        let quotient: Vec<_> = ids.iter().map(|&x| ((x - BASE) << 30) / 3).collect();
+        let residue: Vec<_> = ids.iter().map(|&x| ((1 << 30) + x - BASE) % 3).collect();
+        assert_eq!(out["ids"].data(), TensorData::Int64(&ids));
+        assert_eq!(out["quotient"].data(), TensorData::Int64(&quotient));
+        assert_eq!(out["residue"].data(), TensorData::Int64(&residue));
+    }
+    Ok(())
+}
+
+#[test]
+fn wide_values_across_resizes() -> Result<()> {
+    check_wide_values(Session::from_memory)
+}
+
 #[cfg(all(feature = "wgpu", not(target_family = "wasm")))]
 #[test]
-#[ignore = "requires Vulkan with 64-bit shaders and immediate data"]
+#[ignore = "requires a GPU for data-dependent shapes"]
+fn wide_values_across_resizes_on_wgpu() -> Result<()> {
+    check_wide_values(open_gpu)
+}
+
+#[cfg(all(feature = "wgpu", target_os = "macos"))]
+#[test]
+fn metal_dynamic_shapes_when_available() -> Result<()> {
+    let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+    desc.backends = wgpu::Backends::METAL;
+    let instance = wgpu::Instance::new(desc);
+    match pollster::block_on(instance.request_adapter(&Default::default())) {
+        Err(wgpu::RequestAdapterError::NotFound { .. }) => {
+            eprintln!("No Metal adapter on this host");
+            return Ok(());
+        }
+        adapter => assert_eq!(adapter?.get_info().backend, wgpu::Backend::Metal),
+    }
+    check_wide_values(open_gpu)?;
+    check_typed_feeds(open_gpu)?;
+    check_loop(open_gpu)?;
+    check_scatter_rows(open_gpu)?;
+    check_bidirectional(open_gpu)
+}
+
+#[cfg(all(feature = "wgpu", not(target_family = "wasm")))]
+#[test]
+#[ignore = "requires a GPU for data-dependent shapes"]
 fn typed_feeds_on_wgpu() -> Result<()> {
     check_typed_feeds(open_gpu)
 }
@@ -503,7 +592,7 @@ fn scatter_rows_and_reflect() -> Result<()> {
 
 #[cfg(all(feature = "wgpu", not(target_family = "wasm")))]
 #[test]
-#[ignore = "requires Vulkan with 64-bit shaders and immediate data"]
+#[ignore = "requires a GPU for data-dependent shapes"]
 fn scatter_rows_and_reflect_on_wgpu() -> Result<()> {
     check_scatter_rows(open_gpu)
 }
@@ -585,7 +674,7 @@ fn bidirectional_lstm() -> Result<()> {
 
 #[cfg(all(feature = "wgpu", not(target_family = "wasm")))]
 #[test]
-#[ignore = "requires Vulkan with 64-bit shaders and immediate data"]
+#[ignore = "requires a GPU for data-dependent shapes"]
 fn bidirectional_lstm_on_wgpu() -> Result<()> {
     check_bidirectional(open_gpu)
 }
@@ -675,7 +764,7 @@ fn variable_length_signals() -> Result<()> {
 
 #[cfg(all(feature = "wgpu", not(target_family = "wasm")))]
 #[test]
-#[ignore = "requires Vulkan with 64-bit shaders and immediate data"]
+#[ignore = "requires a GPU for data-dependent shapes"]
 fn variable_length_signals_on_wgpu() -> Result<()> {
     check_signals(open_gpu)
 }
@@ -689,7 +778,7 @@ fn open_gpu(bytes: &[u8]) -> Result<Session> {
 
 #[cfg(all(feature = "wgpu", not(target_family = "wasm")))]
 #[test]
-#[ignore = "requires Vulkan with 64-bit shaders and immediate data"]
+#[ignore = "requires a GPU for data-dependent shapes"]
 fn empty_transpose_perm_requires_scalar_on_wgpu() -> Result<()> {
     let graph = |explicit_empty| {
         let mut scalar = node("Transpose", &["one"], &["scalar"]);
@@ -727,7 +816,7 @@ fn empty_transpose_perm_requires_scalar_on_wgpu() -> Result<()> {
 
 #[cfg(all(feature = "wgpu", not(target_family = "wasm")))]
 #[test]
-#[ignore = "requires Vulkan with 64-bit shaders and immediate data"]
+#[ignore = "requires a GPU for data-dependent shapes"]
 fn gemm_bias_on_wgpu() -> Result<()> {
     check_gemm_bias(open_gpu)
 }
@@ -739,7 +828,7 @@ fn bounded_loop_reads_captured_values_and_honors_early_exit() -> Result<()> {
 
 #[cfg(all(feature = "wgpu", not(target_family = "wasm")))]
 #[test]
-#[ignore = "requires Vulkan with 64-bit shaders and immediate data"]
+#[ignore = "requires a GPU for data-dependent shapes"]
 fn bounded_loop_on_wgpu() -> Result<()> {
     check_loop(open_gpu)
 }
@@ -868,7 +957,7 @@ fn standardize_strided_rows() -> Result<()> {
 
 #[cfg(all(feature = "wgpu", not(target_family = "wasm")))]
 #[test]
-#[ignore = "requires Vulkan with 64-bit shaders and immediate data"]
+#[ignore = "requires a GPU for data-dependent shapes"]
 fn standardize_strided_rows_on_wgpu() -> Result<()> {
     check_standardize(open_gpu)
 }
@@ -920,7 +1009,7 @@ fn periodic_activation_broadcasts() -> Result<()> {
 
 #[cfg(all(feature = "wgpu", not(target_family = "wasm")))]
 #[test]
-#[ignore = "requires Vulkan with 64-bit shaders and immediate data"]
+#[ignore = "requires a GPU for data-dependent shapes"]
 fn periodic_activation_broadcasts_on_wgpu() -> Result<()> {
     check_periodic_activation(open_gpu)
 }
@@ -989,7 +1078,7 @@ fn attention_chain_preserves_visible_intermediates() -> Result<()> {
 
 #[cfg(all(feature = "wgpu", not(target_family = "wasm")))]
 #[test]
-#[ignore = "requires Vulkan with 64-bit shaders and immediate data"]
+#[ignore = "requires a GPU for data-dependent shapes"]
 fn changing_projection_rows_match_cpu_on_wgpu() -> Result<()> {
     check_changing_rows(open_gpu)
 }

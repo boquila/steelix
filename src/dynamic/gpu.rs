@@ -6,6 +6,9 @@ use crate::gpu::{ErrorScopes, initialized};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use wgpu::{self as w, BufferUsages as Usage};
 
+#[cfg(test)]
+mod tests;
+
 pub(crate) const FEATURES: w::Features = w::Features::SHADER_INT64
     .union(w::Features::SHADER_F64)
     .union(w::Features::IMMEDIATES);
@@ -37,6 +40,8 @@ struct Portable {
     rx: Receiver<Result<(), w::BufferAsyncError>>,
     readback: w::Buffer,
     upload: w::Buffer,
+    params: w::Buffer,
+    stride: u32,
     group: w::BindGroup,
     grid: w::BindGroup,
     pipelines: HashMap<&'static str, w::ComputePipeline>,
@@ -90,12 +95,28 @@ impl Schedule {
     }
 }
 
-fn shader() -> String {
+fn shader(native: bool, immediate: bool) -> String {
     let mut s = String::new();
+    s.push_str(if immediate {
+        "var<immediate> cmd: vec4<u32>;\n"
+    } else {
+        "@group(0) @binding(4) var<uniform> cmd: vec4<u32>;\n"
+    });
     for (i, op) in OPS.iter().enumerate() {
         s.push_str(&format!("const OP_{op} = {i}u;\n"));
     }
-    for module in [
+    let arithmetic = if native {
+        [
+            include_str!("gpu/native_int.wgsl"),
+            include_str!("gpu/native_float.wgsl"),
+        ]
+    } else {
+        [
+            include_str!("gpu/soft_int.wgsl"),
+            include_str!("gpu/soft_float.wgsl"),
+        ]
+    };
+    for module in arithmetic.into_iter().chain([
         include_str!("gpu/common.wgsl"),
         include_str!("gpu/ops.wgsl"),
         include_str!("gpu/math.wgsl"),
@@ -103,7 +124,7 @@ fn shader() -> String {
         include_str!("gpu/stft.wgsl"),
         include_str!("gpu/index.wgsl"),
         include_str!("gpu/run.wgsl"),
-    ] {
+    ]) {
         s.push_str(module);
         s.push('\n');
     }
@@ -122,12 +143,18 @@ pub(super) fn compile(
     let weight_words = encoded.weight_words;
     let info = adapter.get_info();
     let limits = adapter.limits();
-    ensure!(
-        device.features().contains(FEATURES),
-        "{:?} on {} lacks support for data-dependent shapes (64-bit integer and floating-point shaders and 16 bytes of immediate data required). Use a compatible Vulkan adapter or CPU.",
-        info.backend,
-        info.name
-    );
+    let native = match info.backend {
+        w::Backend::Metal => false,
+        w::Backend::Vulkan if device.features().contains(FEATURES) => true,
+        _ => bail!(
+            "Data-dependent shapes require Metal or Vulkan with 64-bit shaders and 16 bytes of immediate data. Got {:?} on {}.",
+            info.backend,
+            info.name
+        ),
+    };
+    // Exercise the same shader and dispatch path on software Vulkan in CI.
+    #[cfg(test)]
+    let native = native && std::env::var_os("STEELIX_TEST_PORTABLE_SHADERS").is_none();
     let limit = limits
         .max_storage_buffer_binding_size
         .min(limits.max_buffer_size);
@@ -189,17 +216,21 @@ pub(super) fn compile(
         publish,
         ports,
     };
-    let encoder = Encoder::new(&plan, info, input_len * 4)?;
+    let encoder = Encoder::new(&plan, info, input_len * 4, native)?;
     Ok(Box::new(Gpu { plan, encoder }))
 }
 
 impl Encoder {
-    fn new(plan: &Schedule, info: w::AdapterInfo, input_bytes: usize) -> Result<Self> {
-        let source = shader();
+    fn new(
+        plan: &Schedule,
+        info: w::AdapterInfo,
+        input_bytes: usize,
+        native: bool,
+    ) -> Result<Self> {
         #[cfg(any(target_os = "linux", target_os = "windows"))]
-        if info.backend == w::Backend::Vulkan
+        if native
             && let Some(replay) =
-                crate::gpu::DynamicReplay::new(plan, &source, &info.name, input_bytes)?
+                crate::gpu::DynamicReplay::new(plan, &shader(true, true), &info.name, input_bytes)?
         {
             return Ok(Self::Replay(replay));
         }
@@ -207,10 +238,26 @@ impl Encoder {
         let scope = ErrorScopes::new(device);
         let module = device.create_shader_module(w::ShaderModuleDescriptor {
             label: None,
-            source: w::ShaderSource::Wgsl(source.into()),
+            source: w::ShaderSource::Wgsl(shader(native, false).into()),
         });
-        let (layout, group) = bind(device, &plan.buffers[..4]);
-        let (indirect_layout, grid) = bind(device, &plan.buffers[4..]);
+        // Commands are immutable. Select one aligned record per dispatch,
+        // including the final publish when only the output buffer grew.
+        let stride = device.limits().min_uniform_buffer_offset_alignment.max(16);
+        let bytes = u64::from(stride) * plan.dispatches(false).count() as u64;
+        ensure!(
+            bytes <= device.limits().max_buffer_size.min(u32::MAX.into()),
+            "too many GPU commands"
+        );
+        let mut records = vec![0u8; bytes as usize];
+        for (dst, d) in records
+            .chunks_exact_mut(stride as usize)
+            .zip(plan.dispatches(false))
+        {
+            dst[..16].copy_from_slice(bytemuck::bytes_of(&d.args));
+        }
+        let params = initialized(device, Usage::UNIFORM, &records)?;
+        let (layout, group) = bind(device, &plan.buffers[..4], Some(&params));
+        let (indirect_layout, grid) = bind(device, &plan.buffers[4..], None);
         let mut pipelines = HashMap::new();
         for dispatch in plan.dispatches(false) {
             let key = dispatch.kernel;
@@ -222,7 +269,7 @@ impl Encoder {
             let pipeline_layout = device.create_pipeline_layout(&w::PipelineLayoutDescriptor {
                 label: None,
                 bind_group_layouts: &layouts[..count],
-                immediate_size: 16,
+                immediate_size: 0,
             });
             let pipeline = device.create_compute_pipeline(&w::ComputePipelineDescriptor {
                 label: Some(key),
@@ -255,6 +302,8 @@ impl Encoder {
                 plan.buffers[4].size(),
             )?,
             upload,
+            params,
+            stride,
             group,
             grid,
             pipelines,
@@ -262,35 +311,62 @@ impl Encoder {
     }
 }
 
-fn bind(device: &w::Device, buffers: &[w::Buffer]) -> (w::BindGroupLayout, w::BindGroup) {
+fn bind(
+    device: &w::Device,
+    buffers: &[w::Buffer],
+    params: Option<&w::Buffer>,
+) -> (w::BindGroupLayout, w::BindGroup) {
+    let mut layout_entries = (0..buffers.len() as u32)
+        .map(|binding| w::BindGroupLayoutEntry {
+            binding,
+            visibility: w::ShaderStages::COMPUTE,
+            ty: w::BindingType::Buffer {
+                ty: w::BufferBindingType::Storage {
+                    read_only: binding == 2,
+                },
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        })
+        .collect::<Vec<_>>();
+    let mut entries = buffers
+        .iter()
+        .enumerate()
+        .map(|(i, b)| w::BindGroupEntry {
+            binding: i as u32,
+            resource: b.as_entire_binding(),
+        })
+        .collect::<Vec<_>>();
+    if let Some(buffer) = params {
+        let size = w::BufferSize::new(16);
+        layout_entries.push(w::BindGroupLayoutEntry {
+            binding: 4,
+            visibility: w::ShaderStages::COMPUTE,
+            ty: w::BindingType::Buffer {
+                ty: w::BufferBindingType::Uniform,
+                has_dynamic_offset: true,
+                min_binding_size: size,
+            },
+            count: None,
+        });
+        entries.push(w::BindGroupEntry {
+            binding: 4,
+            resource: w::BindingResource::Buffer(w::BufferBinding {
+                buffer,
+                offset: 0,
+                size,
+            }),
+        });
+    }
     let layout = device.create_bind_group_layout(&w::BindGroupLayoutDescriptor {
         label: None,
-        entries: &(0..buffers.len() as u32)
-            .map(|binding| w::BindGroupLayoutEntry {
-                binding,
-                visibility: w::ShaderStages::COMPUTE,
-                ty: w::BindingType::Buffer {
-                    ty: w::BufferBindingType::Storage {
-                        read_only: binding == 2,
-                    },
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            })
-            .collect::<Vec<_>>(),
+        entries: &layout_entries,
     });
     let group = device.create_bind_group(&w::BindGroupDescriptor {
         label: None,
         layout: &layout,
-        entries: &buffers
-            .iter()
-            .enumerate()
-            .map(|(i, b)| w::BindGroupEntry {
-                binding: i as u32,
-                resource: b.as_entire_binding(),
-            })
-            .collect::<Vec<_>>(),
+        entries: &entries,
     });
     (layout, group)
 }
@@ -376,7 +452,11 @@ impl Portable {
         }
         {
             let mut pass = encoder.begin_compute_pass(&Default::default());
-            pass.set_bind_group(0, &self.group, &[]);
+            let mut offset = if publish_only {
+                self.params.size() as u32 - self.stride
+            } else {
+                0
+            };
             let mut previous = "";
             for d in plan.dispatches(publish_only) {
                 if d.kernel != previous {
@@ -384,7 +464,8 @@ impl Portable {
                     pass.set_bind_group(1, d.direct.map(|_| &self.grid), &[]);
                     previous = d.kernel;
                 }
-                pass.set_immediates(0, bytemuck::bytes_of(&d.args));
+                pass.set_bind_group(0, &self.group, &[offset]);
+                offset += self.stride;
                 if let Some(n) = d.direct {
                     pass.dispatch_workgroups(n, 1, 1);
                 } else {
@@ -450,12 +531,12 @@ impl Executable for Gpu {
                     if publish_only {
                         let readback =
                             buffer(device, Usage::COPY_DST | Usage::MAP_READ, buffers[4].size())?;
-                        let grid = bind(device, &buffers[4..]).1;
+                        let grid = bind(device, &buffers[4..], None).1;
                         scope.check()?;
                         p.readback = readback;
                         p.grid = grid;
                     } else {
-                        let group = bind(device, &buffers[..4]).1;
+                        let group = bind(device, &buffers[..4], Some(&p.params)).1;
                         scope.check()?;
                         p.group = group;
                     }

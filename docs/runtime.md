@@ -71,7 +71,7 @@ On Windows, workers prefer separate cores sharing one L3 cache. Set `STEELIX_NO_
 
 On Windows, Steelix tries a discrete Vulkan GPU first. Set `WGPU_BACKEND=vulkan` or `WGPU_BACKEND=dx12` before starting your app to request a specific graphics API.
 
-For models with [data-dependent shapes](#data-dependent-shapes), use a Vulkan device with 64-bit shader support.
+For [data-dependent shapes](#data-dependent-shapes), use Metal or a Vulkan device with 64-bit shader support.
 
 ## CUDA
 
@@ -150,7 +150,9 @@ Use trusted graphs with nodes in dependency order. Steelix skips full schema val
 
 `Unique`, `NonZero`, `ScatterElements`, bounded `Loop` and time-major `LSTM` require opset 13+, embedded weights and FP32 or INT64 inputs and outputs. Skip `with_batch_size`. Read shapes after inference.
 
-Use CPU, CUDA or WGPU on Vulkan. Vulkan requires 64-bit integer and floating-point shaders and 16 bytes of immediate data. Direct3D 12, Metal and browser WebGPU require fixed intermediate shapes.
+For example, `Unique` returns one value for `[1, 1, 1]` and three for `[1, 2, 3]`. Steelix computes the result size on the device for each call.
+
+Use CPU, CUDA, Metal or Vulkan. Metal stores each 64-bit value in two 32-bit words. Vulkan requires 64-bit integer and floating-point shaders and 16 bytes of immediate data. Direct3D 12 and browser WebGPU require fixed intermediate shapes.
 
 ## Inspect a model
 

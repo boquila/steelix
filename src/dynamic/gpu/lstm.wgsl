@@ -59,8 +59,8 @@ fn recur(@builtin(workgroup_id) g: vec3u, @builtin(local_invocation_index) lane:
         sequence_length = steps;
         if lengths.kind != 0u {
             let n = read_i(lengths,g.x);
-            if n < 0 || n > i64(steps) { fail(); }
-            else { sequence_length = u32(n); }
+            if u_lt(i_u(steps),n) { fail(); }
+            else { sequence_length = i_lo(n); }
         }
     }
     var cell: array<f32,4>;
