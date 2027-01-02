@@ -6,6 +6,9 @@ use crate::gpu::{ErrorScopes, initialized};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use wgpu::{self as w, BufferUsages as Usage};
 
+#[cfg(test)]
+mod tests;
+
 pub(crate) const FEATURES: w::Features = w::Features::SHADER_INT64
     .union(w::Features::SHADER_F64)
     .union(w::Features::IMMEDIATES);
@@ -37,6 +40,7 @@ struct Portable {
     rx: Receiver<Result<(), w::BufferAsyncError>>,
     readback: w::Buffer,
     upload: w::Buffer,
+    params: Option<Parameters>,
     group: w::BindGroup,
     grid: w::BindGroup,
     pipelines: HashMap<&'static str, w::ComputePipeline>,
@@ -90,10 +94,14 @@ impl Schedule {
     }
 }
 
-fn shader() -> String {
+fn shader(native: bool) -> String {
     let mut s = String::new();
     for (i, op) in OPS.iter().enumerate() {
         s.push_str(&format!("const OP_{op} = {i}u;\n"));
+    }
+    if !native {
+        s.push_str(include_str!("gpu/soft_int.wgsl"));
+        s.push_str(include_str!("gpu/soft_float.wgsl"));
     }
     for module in [
         include_str!("gpu/common.wgsl"),
@@ -104,7 +112,19 @@ fn shader() -> String {
         include_str!("gpu/index.wgsl"),
         include_str!("gpu/run.wgsl"),
     ] {
-        s.push_str(module);
+        // Keep Vulkan's original expressions intact. Wrapping even native
+        // operators in helper functions can defeat the driver's shader cache.
+        // Only the two alternatives below are supported, without nesting.
+        let mut emit = true;
+        for line in module.split_inclusive('\n') {
+            match line.trim_end() {
+                "#if NATIVE_64" => emit = native,
+                "#else" => emit = !native,
+                "#endif" => emit = true,
+                _ if emit => s.push_str(line),
+                _ => {}
+            }
+        }
         s.push('\n');
     }
     s
@@ -122,12 +142,18 @@ pub(super) fn compile(
     let weight_words = encoded.weight_words;
     let info = adapter.get_info();
     let limits = adapter.limits();
-    ensure!(
-        device.features().contains(FEATURES),
-        "{:?} on {} lacks support for data-dependent shapes (64-bit integer and floating-point shaders and 16 bytes of immediate data required). Use a compatible Vulkan adapter or CPU.",
-        info.backend,
-        info.name
-    );
+    let native = match info.backend {
+        w::Backend::Metal => false,
+        w::Backend::Vulkan if device.features().contains(FEATURES) => true,
+        _ => bail!(
+            "Data-dependent shapes require Metal or Vulkan with 64-bit shaders and 16 bytes of immediate data. Got {:?} on {}.",
+            info.backend,
+            info.name
+        ),
+    };
+    // Exercise the same shader and dispatch path on software Vulkan in CI.
+    #[cfg(test)]
+    let native = native && std::env::var_os("STEELIX_TEST_PORTABLE_SHADERS").is_none();
     let limit = limits
         .max_storage_buffer_binding_size
         .min(limits.max_buffer_size);
@@ -189,15 +215,57 @@ pub(super) fn compile(
         publish,
         ports,
     };
-    let encoder = Encoder::new(&plan, info, input_len * 4)?;
+    let encoder = Encoder::new(&plan, info, input_len * 4, native)?;
     Ok(Box::new(Gpu { plan, encoder }))
 }
 
+// Devices without immediate data use one reusable, aligned uniform buffer.
+struct Parameters {
+    buffer: w::Buffer,
+    stride: u32,
+}
+
+impl Parameters {
+    fn new(plan: &Schedule) -> Result<Self> {
+        let device = &plan.device;
+        let stride = device.limits().min_uniform_buffer_offset_alignment.max(16);
+        let bytes = u64::from(stride) * plan.dispatches(false).count() as u64;
+        ensure!(
+            bytes <= device.limits().max_buffer_size.min(u32::MAX.into()),
+            "too many GPU commands"
+        );
+        let mut records = vec![0u8; bytes as usize];
+        for (dst, d) in records
+            .chunks_exact_mut(stride as usize)
+            .zip(plan.dispatches(false))
+        {
+            dst[..16].copy_from_slice(bytemuck::bytes_of(&d.args));
+        }
+        Ok(Self {
+            buffer: initialized(device, Usage::UNIFORM, &records)?,
+            stride,
+        })
+    }
+
+    fn offset(&self, index: usize, publish_only: bool) -> u32 {
+        if publish_only {
+            self.buffer.size() as u32 - self.stride
+        } else {
+            index as u32 * self.stride
+        }
+    }
+}
+
 impl Encoder {
-    fn new(plan: &Schedule, info: w::AdapterInfo, input_bytes: usize) -> Result<Self> {
-        let source = shader();
+    fn new(
+        plan: &Schedule,
+        info: w::AdapterInfo,
+        input_bytes: usize,
+        native: bool,
+    ) -> Result<Self> {
+        let source = shader(native);
         #[cfg(any(target_os = "linux", target_os = "windows"))]
-        if info.backend == w::Backend::Vulkan
+        if native
             && let Some(replay) =
                 crate::gpu::DynamicReplay::new(plan, &source, &info.name, input_bytes)?
         {
@@ -209,8 +277,9 @@ impl Encoder {
             label: None,
             source: w::ShaderSource::Wgsl(source.into()),
         });
-        let (layout, group) = bind(device, &plan.buffers[..4]);
-        let (indirect_layout, grid) = bind(device, &plan.buffers[4..]);
+        let params = (!native).then(|| Parameters::new(plan)).transpose()?;
+        let (layout, group) = bind(device, &plan.buffers[..4], params.as_ref());
+        let (indirect_layout, grid) = bind(device, &plan.buffers[4..], None);
         let mut pipelines = HashMap::new();
         for dispatch in plan.dispatches(false) {
             let key = dispatch.kernel;
@@ -222,7 +291,7 @@ impl Encoder {
             let pipeline_layout = device.create_pipeline_layout(&w::PipelineLayoutDescriptor {
                 label: None,
                 bind_group_layouts: &layouts[..count],
-                immediate_size: 16,
+                immediate_size: if native { 16 } else { 0 },
             });
             let pipeline = device.create_compute_pipeline(&w::ComputePipelineDescriptor {
                 label: Some(key),
@@ -255,6 +324,7 @@ impl Encoder {
                 plan.buffers[4].size(),
             )?,
             upload,
+            params,
             group,
             grid,
             pipelines,
@@ -262,35 +332,62 @@ impl Encoder {
     }
 }
 
-fn bind(device: &w::Device, buffers: &[w::Buffer]) -> (w::BindGroupLayout, w::BindGroup) {
+fn bind(
+    device: &w::Device,
+    buffers: &[w::Buffer],
+    params: Option<&Parameters>,
+) -> (w::BindGroupLayout, w::BindGroup) {
+    let mut layout_entries = (0..buffers.len() as u32)
+        .map(|binding| w::BindGroupLayoutEntry {
+            binding,
+            visibility: w::ShaderStages::COMPUTE,
+            ty: w::BindingType::Buffer {
+                ty: w::BufferBindingType::Storage {
+                    read_only: binding == 2,
+                },
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        })
+        .collect::<Vec<_>>();
+    let mut entries = buffers
+        .iter()
+        .enumerate()
+        .map(|(i, b)| w::BindGroupEntry {
+            binding: i as u32,
+            resource: b.as_entire_binding(),
+        })
+        .collect::<Vec<_>>();
+    if let Some(params) = params {
+        let size = w::BufferSize::new(16);
+        layout_entries.push(w::BindGroupLayoutEntry {
+            binding: 4,
+            visibility: w::ShaderStages::COMPUTE,
+            ty: w::BindingType::Buffer {
+                ty: w::BufferBindingType::Uniform,
+                has_dynamic_offset: true,
+                min_binding_size: size,
+            },
+            count: None,
+        });
+        entries.push(w::BindGroupEntry {
+            binding: 4,
+            resource: w::BindingResource::Buffer(w::BufferBinding {
+                buffer: &params.buffer,
+                offset: 0,
+                size,
+            }),
+        });
+    }
     let layout = device.create_bind_group_layout(&w::BindGroupLayoutDescriptor {
         label: None,
-        entries: &(0..buffers.len() as u32)
-            .map(|binding| w::BindGroupLayoutEntry {
-                binding,
-                visibility: w::ShaderStages::COMPUTE,
-                ty: w::BindingType::Buffer {
-                    ty: w::BufferBindingType::Storage {
-                        read_only: binding == 2,
-                    },
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            })
-            .collect::<Vec<_>>(),
+        entries: &layout_entries,
     });
     let group = device.create_bind_group(&w::BindGroupDescriptor {
         label: None,
         layout: &layout,
-        entries: &buffers
-            .iter()
-            .enumerate()
-            .map(|(i, b)| w::BindGroupEntry {
-                binding: i as u32,
-                resource: b.as_entire_binding(),
-            })
-            .collect::<Vec<_>>(),
+        entries: &entries,
     });
     (layout, group)
 }
@@ -376,15 +473,21 @@ impl Portable {
         }
         {
             let mut pass = encoder.begin_compute_pass(&Default::default());
-            pass.set_bind_group(0, &self.group, &[]);
+            if self.params.is_none() {
+                pass.set_bind_group(0, &self.group, &[]);
+            }
             let mut previous = "";
-            for d in plan.dispatches(publish_only) {
+            for (index, d) in plan.dispatches(publish_only).enumerate() {
                 if d.kernel != previous {
                     pass.set_pipeline(&self.pipelines[d.kernel]);
                     pass.set_bind_group(1, d.direct.map(|_| &self.grid), &[]);
                     previous = d.kernel;
                 }
-                pass.set_immediates(0, bytemuck::bytes_of(&d.args));
+                if let Some(params) = &self.params {
+                    pass.set_bind_group(0, &self.group, &[params.offset(index, publish_only)]);
+                } else {
+                    pass.set_immediates(0, bytemuck::bytes_of(&d.args));
+                }
                 if let Some(n) = d.direct {
                     pass.dispatch_workgroups(n, 1, 1);
                 } else {
@@ -450,12 +553,12 @@ impl Executable for Gpu {
                     if publish_only {
                         let readback =
                             buffer(device, Usage::COPY_DST | Usage::MAP_READ, buffers[4].size())?;
-                        let grid = bind(device, &buffers[4..]).1;
+                        let grid = bind(device, &buffers[4..], None).1;
                         scope.check()?;
                         p.readback = readback;
                         p.grid = grid;
                     } else {
-                        let group = bind(device, &buffers[..4]).1;
+                        let group = bind(device, &buffers[..4], p.params.as_ref()).1;
                         scope.check()?;
                         p.group = group;
                     }

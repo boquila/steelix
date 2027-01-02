@@ -72,16 +72,29 @@ fn iterate(@builtin(local_invocation_index) lane: u32) {
     let body = ids+n+n-1u;
     let limit = arg(0u);
     let initial = arg(1u);
+#if NATIVE_64
     var condition = i64(1);
     if lane == 0u && atomicLoad(&state.error) == 0u {
         if limit.kind != I64 || limit.len != 1u || (initial.kind != 0u && (initial.kind != BOOL || initial.len != 1u)) { fail(); }
         running = u32(initial.kind == 0u || read_i(initial,0u) != 0);
+#else
+    var condition = I_ONE;
+    if lane == 0u && atomicLoad(&state.error) == 0u {
+        if limit.kind != I64 || limit.len != 1u || (initial.kind != 0u && (initial.kind != BOOL || initial.len != 1u)) { fail(); }
+        running = u32(initial.kind == 0u || !i_eq(read_i(initial,0u),I_ZERO));
+#endif
         for (var j = 0u; j < m; j++) { view(j,arg(2u+j)); }
     }
     storageBarrier();
+#if NATIVE_64
     for (var step = 0li; ; step++) {
         if lane == 0u {
             if atomicLoad(&state.error) != 0u || step >= read_i(limit,0u) { running = 0u; }
+#else
+    for (var step = I_ZERO; ; step = i_add(step,I_ONE)) {
+        if lane == 0u {
+            if atomicLoad(&state.error) != 0u || !i_lt(step,read_i(limit,0u)) { running = 0u; }
+#endif
         }
         if workgroupUniformLoad(&running) == 0u { break; }
         if lane == 0u {
@@ -117,7 +130,11 @@ fn iterate(@builtin(local_invocation_index) lane: u32) {
             let cond = state.tensors[code[ids+n]];
             if cond.kind != BOOL || cond.len != 1u { fail(); }
             condition = read_i(cond,0u);
+#if NATIVE_64
             if initial.kind != 0u { running = u32(condition != 0); }
+#else
+            if initial.kind != 0u { running = u32(!i_eq(condition,I_ZERO)); }
+#endif
             release(cond);
             for (var j = 0u; j < m; j++) { save(j,state.tensors[code[ids+n+1u+j]]); }
         }
@@ -163,7 +180,11 @@ fn argmax(lane: u32) {
     let a = arg(0u);
     let last = (attr(7u) & 4) != 0;
     var best = INDEX_END;
+#if NATIVE_64
     var key = -INDEX_MAX-1li;
+#else
+    var key = I_MIN;
+#endif
     for (var j = lane; j < a.len; j += 128u) {
         let v = index_key(a,j);
         let id = select(j,a.len-1u-j,last);
@@ -185,5 +206,9 @@ fn argmax(lane: u32) {
         }
         workgroupBarrier();
     }
+#if NATIVE_64
     if lane == 0u { put_i(dst(0u),0u,i64(select(best,a.len-1u-best,last))); }
+#else
+    if lane == 0u { put_i(dst(0u),0u,i_u(select(best,a.len-1u-best,last))); }
+#endif
 }

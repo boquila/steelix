@@ -17,7 +17,11 @@ struct State {
 
 @group(0) @binding(3) var<storage, read_write> tmp: array<atomic<u32>>;
 @group(1) @binding(0) var<storage, read_write> indirect: array<u32>;
+#if NATIVE_64
 var<immediate> cmd: vec4<u32>;
+#else
+@group(0) @binding(4) var<uniform> cmd: vec4<u32>;
+#endif
 var<private> body_pc: u32;
 
 fn in_loop() -> bool { return body_pc != 0u; }
@@ -48,6 +52,7 @@ fn product(t: Tensor, start: u32, end: u32) -> u32 {
 fn wide(t: Tensor) -> bool { return t.kind == I64 || t.kind == F64; }
 fn read_f(t: Tensor, i: u32) -> f32 { return bitcast<f32>(data[t.base+i]); }
 fn put_f(t: Tensor, i: u32, x: f32) { data[t.base+i] = bitcast<u32>(x); }
+#if NATIVE_64
 fn read_i(t: Tensor, i: u32) -> i64 {
     if t.kind == BOOL { return i64(data[t.base+i]); }
     let j = t.base+2u*i;
@@ -64,6 +69,23 @@ fn read_d(t: Tensor, i: u32) -> f64 {
     return bitcast<f64>(read_i(t,i));
 }
 fn put_d(t: Tensor, i: u32, x: f64) { put_i(t,i,bitcast<i64>(x)); }
+#else
+fn read_i(t: Tensor, i: u32) -> Int {
+    if t.kind == BOOL { return i_u(data[t.base+i]); }
+    let j = t.base+2u*i;
+    return i_pair(data[j], data[j+1u]);
+}
+fn put_i(t: Tensor, i: u32, x: Int) {
+    if t.kind == BOOL { data[t.base+i] = i_lo(x); return; }
+    let j = t.base+2u*i;
+    data[j] = i_lo(x);
+    data[j+1u] = i_hi(x);
+}
+fn read_d(t: Tensor, i: u32) -> Double {
+    return d_raw(read_i(t,i));
+}
+fn put_d(t: Tensor, i: u32, x: Double) { put_i(t,i,d_bits(x)); }
+#endif
 fn copy_elem(to: Tensor, j: u32, src: Tensor, i: u32) {
     if wide(src) {
         data[to.base+j*2u] = data[src.base+i*2u];

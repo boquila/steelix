@@ -1,8 +1,14 @@
 // Shape-only operators share storage. Materialized operators dispatch once over
 // the result, except Split which walks its input and routes each value once.
+#if NATIVE_64
 fn ops_dim(d: i64) -> u32 {
     if d < 0 || d > 2147483647 { fail(); return 0u; }
     return u32(d);
+#else
+fn ops_dim(d: Int) -> u32 {
+    if i_hi(d) != 0u || i_lo(d) > 2147483647u { fail(); return 0u; }
+    return i_lo(d);
+#endif
 }
 
 fn ops_dims(dims: Tensor) -> Tensor {
@@ -56,11 +62,19 @@ fn ops_view(op: u32, a: Tensor, b: Tensor) {
             t.rank = b.len;
             for (var j = 0u; j < t.rank; j++) {
                 let w = read_i(b, j);
+#if NATIVE_64
                 if w == -1 {
+#else
+                if i_eq(w, i_s(-1)) {
+#endif
                     if infer != 8u { fail(); return; }
                     infer = j;
                     t.dims[j] = 1u;
+#if NATIVE_64
                 } else if w == 0 && (attr(7u) & 16) == 0 {
+#else
+                } else if i_eq(w, I_ZERO) && (attr(7u) & 16) == 0 {
+#endif
                     if j >= a.rank { fail(); return; }
                 } else { t.dims[j] = ops_dim(w); }
             }
@@ -76,7 +90,11 @@ fn ops_view(op: u32, a: Tensor, b: Tensor) {
             if rank > 8u || b.len > rank || ((add || b.kind != 0u) && b.kind != I64) { fail(); return; }
             var mask = 0u;
             for (var j = 0u; j < b.len; j++) {
+#if NATIVE_64
                 let d = axis(i32(read_i(b, j)), rank);
+#else
+                let d = axis(i32(i_lo(read_i(b, j))), rank);
+#endif
                 if (mask & (1u << d)) != 0u || (!add && a.dims[d] != 1u) { fail(); return; }
                 mask |= 1u << d;
             }
@@ -100,14 +118,26 @@ fn ops_perm(rank: u32, j: u32) -> u32 {
     return select(u32(attr(11u+j)), rank-1u-j, attr(10u) == 0);
 }
 
+#if NATIVE_64
 fn ops_bound(x: i64, n: i64) -> i64 {
     return select(x, x+n, x < 0);
 }
 
+#else
+fn ops_bound(x: Int, n: Int) -> Int {
+    return select(x, i_add(x, n), i_lt(x, I_ZERO));
+}
+
+fn ops_clamp(x: Int, lo: Int, hi: Int) -> Int {
+    return i_min(i_max(x, lo), hi);
+}
+
+#endif
 // Intervals are (first, stride, count). Clamp the ONNX int64 sentinels
 // before narrowing to an offset in the storage buffer.
 fn ops_interval(n: u32, j: u32) -> vec3<i32> {
     if n == 0u { return vec3(0); }
+#if NATIVE_64
     let w = i64(n);
     let steps = arg(4u);
     var s = i64(1);
@@ -118,12 +148,31 @@ fn ops_interval(n: u32, j: u32) -> vec3<i32> {
     let hi = clamp(ops_bound(read_i(arg(2u), j), w), -neg, w);
     let delta = max(i64(0), select(hi-lo, lo-hi, s < 0));
     return vec3(i32(lo), i32(s), i32((delta+abs(s)-1)/abs(s)));
+#else
+    let w = i_u(n);
+    let steps = arg(4u);
+    var s = I_ONE;
+    if steps.kind != 0u { s = ops_clamp(read_i(steps, j), i_neg(w), w); }
+    if i_eq(s, I_ZERO) { fail(); return vec3(0); }
+    let reverse = i_lt(s, I_ZERO);
+    let neg = i_u(u32(reverse));
+    let lo = ops_clamp(ops_bound(read_i(arg(1u), j), w), I_ZERO, i_sub(w, neg));
+    let hi = ops_clamp(ops_bound(read_i(arg(2u), j), w), i_neg(neg), w);
+    // Both the distance and stride now fit in the dimension.
+    let delta = i_lo(i_max(I_ZERO, select(i_sub(hi, lo), i_sub(lo, hi), reverse)));
+    let stride = i_lo(i_abs(s));
+    return vec3(i32(i_lo(lo)), i32(i_lo(s)), i32((delta+stride-1u)/stride));
+#endif
 }
 
 fn ops_axis(rank: u32, j: u32) -> u32 {
     let axes = arg(3u);
     if axes.kind == 0u { return j; }
+#if NATIVE_64
     return axis(i32(read_i(axes, j)), rank);
+#else
+    return axis(i32(i_lo(read_i(axes, j))), rank);
+#endif
 }
 
 fn ops_range(a: Tensor, b: Tensor, c: Tensor) -> u32 {
@@ -134,10 +183,19 @@ fn ops_range(a: Tensor, b: Tensor, c: Tensor) -> u32 {
         let start = read_i(a, 0u);
         let end = read_i(b, 0u);
         let step = read_i(c, 0u);
+#if NATIVE_64
         if step == 0 { fail(); return 0u; }
         if select(start >= end, start <= end, step < 0) { return 0u; }
         let delta = u64(select(end-start, start-end, step < 0));
         return ops_dim(i64((delta-1)/u64(abs(step))+1));
+#else
+        if i_eq(step, I_ZERO) { fail(); return 0u; }
+        let reverse = i_lt(step, I_ZERO);
+        if !select(i_lt(start, end), i_lt(end, start), reverse) { return 0u; }
+        // The distance between signed endpoints can span the full unsigned range.
+        let delta = select(i_sub(end, start), i_sub(start, end), reverse);
+        return ops_dim(i_add(u_div(i_sub(delta, I_ONE), i_abs(step)), I_ONE));
+#endif
     }
     if a.kind == F32 {
         let step = read_f(c, 0u);
@@ -145,8 +203,15 @@ fn ops_range(a: Tensor, b: Tensor, c: Tensor) -> u32 {
         return u32(max(0.0, ceil((read_f(b, 0u)-read_f(a, 0u))/step)));
     }
     let step = read_d(c, 0u);
+#if NATIVE_64
     if step == 0.0 { fail(); return 0u; }
     return u32(max(0.0, ceil((read_d(b, 0u)-read_d(a, 0u))/step)));
+#else
+    let zero = d_from_u(0u);
+    if d_eq(step, zero) { fail(); return 0u; }
+    let count = d_ceil(d_div(d_sub(read_d(b, 0u), read_d(a, 0u)), step));
+    return i_lo(d_to_i(d_min(d_max(zero, count), d_from_u(0xffffffffu))));
+#endif
 }
 
 fn prepare_ops(op: u32) {
@@ -160,6 +225,7 @@ fn prepare_ops(op: u32) {
             return;
         }
         case OP_Shape: {
+#if NATIVE_64
             let n = i64(a.rank);
             let start = clamp(ops_bound(i64(attr(8u)), n), i64(0), n);
             let end = clamp(ops_bound(i64(attr(9u)), n), start, n);
@@ -168,6 +234,16 @@ fn prepare_ops(op: u32) {
             t.dims[0] = u32(end-start);
             t = alloc(0u, t);
             for (var j = 0u; j < t.len; j++) { put_i(t, j, i64(a.dims[u32(start)+j])); }
+#else
+            let n = i_u(a.rank);
+            let start = ops_clamp(ops_bound(i_s(attr(8u)), n), I_ZERO, n);
+            let end = ops_clamp(ops_bound(i_s(attr(9u)), n), start, n);
+            t.rank = 1u;
+            t.kind = I64;
+            t.dims[0] = i_lo(end)-i_lo(start);
+            t = alloc(0u, t);
+            for (var j = 0u; j < t.len; j++) { put_i(t, j, i_u(a.dims[i_lo(start)+j])); }
+#endif
             return;
         }
         case OP_ConstantOfShape: {
@@ -257,14 +333,22 @@ fn prepare_ops(op: u32) {
                 let d = ops_axis(a.rank, j);
                 if (mask & (1u << d)) != 0u { fail(); return; }
                 mask |= 1u << d;
+#if NATIVE_64
                 if pad { t.dims[d] = ops_dim(i64(a.dims[d])+read_i(b, j)+read_i(b, n+j)); }
+#else
+                if pad { t.dims[d] = ops_dim(i_add(i_add(i_u(a.dims[d]), read_i(b, j)), read_i(b, n+j))); }
+#endif
                 else { t.dims[d] = u32(ops_interval(a.dims[d], j).z); }
             }
         }
         case OP_Tile: {
             if b.kind != I64 || b.len != a.rank { fail(); return; }
             for (var j = 0u; j < a.rank; j++) {
+#if NATIVE_64
                 t.dims[j] = ops_dim(i64(a.dims[j])*i64(ops_dim(read_i(b, j))));
+#else
+                t.dims[j] = ops_dim(i_mul(i_u(a.dims[j]), i_u(ops_dim(read_i(b, j)))));
+#endif
             }
         }
         case OP_Expand: { t = ops_broadcast(a, ops_dims(b)); }
@@ -317,7 +401,11 @@ fn prepare_resize() {
     if sizes.kind != 0u {
         if scales.len != 0u || sizes.kind != I64 || sizes.rank != 1u || sizes.len != x.rank { fail(); return; }
         for (var i = 0u; i < d; i++) {
+#if NATIVE_64
             if read_i(sizes,i) != i64(x.dims[i]) { fail(); return; }
+#else
+            if !i_eq(read_i(sizes,i), i_u(x.dims[i])) { fail(); return; }
+#endif
         }
         y.dims[d] = ops_dim(read_i(sizes,d));
     } else {
@@ -343,16 +431,29 @@ fn resize(@builtin(global_invocation_id) id: vec3u) {
     let offset = (i/len)*width;
     let j = f32(i%len);
     let mode = attr(0u);
+#if NATIVE_64
     var scale = f32(f64(len)/f64(width));
     if arg(2u).len != 0u { scale = read_f(arg(2u),d); }
     if mode == 0 {
         let k = min(width-1u,u32(f32(f64(j)/f64(scale))));
+#else
+    var scale = d_to_f(d_div(d_from_u(len), d_from_u(width)));
+    if arg(2u).len != 0u { scale = read_f(arg(2u),d); }
+    if mode == 0 {
+        let k = min(width-1u, u32(d_to_f(d_div(d_from_f(j), d_from_f(scale)))));
+#endif
         copy_elem(y,i,x,offset+k);
         return;
     }
+#if NATIVE_64
     var pos = f32(f64(j+0.5)/f64(scale))-0.5;
     if mode == 2 && len == 1u { pos = 0.0; }
     if mode == 3 { pos = f32(f64(j*f32(width-1u))/f64(max(1u,len-1u))); }
+#else
+    var pos = d_to_f(d_div(d_from_f(j+0.5), d_from_f(scale)))-0.5;
+    if mode == 2 && len == 1u { pos = 0.0; }
+    if mode == 3 { pos = d_to_f(d_div(d_from_f(j*f32(width-1u)), d_from_u(max(1u,len-1u)))); }
+#endif
     pos = clamp(pos,0.0,f32(width-1u));
     let k = min(width-1u,u32(pos));
     let frac = pos-f32(k);
@@ -378,8 +479,13 @@ fn ops_index(a: Tensor, t: Tensor, i: u32) -> u32 {
 fn ops_fill(t: Tensor, i: u32, scalar: Tensor) {
     if scalar.kind != 0u { copy_elem(t, i, scalar, 0u); }
     else if t.kind == F32 { put_f(t, i, 0.0); }
+#if NATIVE_64
     else if t.kind == F64 { put_d(t, i, 0.0); }
     else { put_i(t, i, 0); }
+#else
+    else if t.kind == F64 { put_d(t, i, d_from_u(0u)); }
+    else { put_i(t, i, I_ZERO); }
+#endif
 }
 
 // Concat and Split have the same addressing, with the copy direction reversed.
@@ -410,9 +516,15 @@ fn ops_gather(elements: bool, a: Tensor, b: Tensor, t: Tensor, i: u32) {
     let n = a.dims[d];
     var k = i;
     if !elements { k = (i/inner) % b.len; }
+#if NATIVE_64
     let index = ops_bound(read_i(b, k), i64(n));
     if index < 0 || index >= i64(n) { fail(); return; }
     var j = u32(index)*inner;
+#else
+    let index = ops_bound(read_i(b, k), i_u(n));
+    if !u_lt(index, i_u(n)) { fail(); return; }
+    var j = i_lo(index)*inner;
+#endif
     if elements {
         var rem = i;
         var stride = 1u;
@@ -438,11 +550,19 @@ fn ops_slice(pad: bool, a: Tensor, b: Tensor, t: Tensor, i: u32) {
         let col = j/stride % shape.dims[d];
         var src: u32;
         if pad {
+#if NATIVE_64
             let x = i64(col) - read_i(b, k);
             if x >= 0 && x < i64(a.dims[d]) { src = u32(x); }
             else if (attr(7u) & 512) != 0 {
                 let period = max(1u, 2u*(a.dims[d]-1u));
                 let pos = u32(abs(x % i64(period)));
+#else
+            let x = i_sub(i_u(col), read_i(b, k));
+            if u_lt(x, i_u(a.dims[d])) { src = i_lo(x); }
+            else if (attr(7u) & 512) != 0 {
+                let period = max(1u, 2u*(a.dims[d]-1u));
+                let pos = i_lo(i_abs(i_rem(x, i_u(period))));
+#endif
                 src = min(pos, period-pos);
             } else { ops_fill(t, i, arg(2u)); return; }
         } else {
@@ -459,13 +579,20 @@ fn ops_cast(a: Tensor, t: Tensor, i: u32) {
     if a.kind == I64 || a.kind == BOOL {
         let v = read_i(a, i);
         switch t.kind {
+#if NATIVE_64
             case F32: { put_f(t, i, f32(v)); }
             case F64: { put_d(t, i, f64(v)); }
             case BOOL: { put_i(t, i, i64(i32(v != 0))); }
+#else
+            case F32: { put_f(t, i, i_float(v)); }
+            case F64: { put_d(t, i, d_from_i(v)); }
+            case BOOL: { put_i(t, i, i_u(u32(!i_eq(v, I_ZERO)))); }
+#endif
             default: { put_i(t, i, v); }
         }
         return;
     }
+#if NATIVE_64
     var v: f64;
     if a.kind == F32 { v = f64(read_f(a, i)); }
     else { v = read_d(a, i); }
@@ -474,6 +601,16 @@ fn ops_cast(a: Tensor, t: Tensor, i: u32) {
         case F64: { put_d(t, i, v); }
         case BOOL: { put_i(t, i, i64(i32(v != 0.0))); }
         default: { put_i(t, i, i64(v)); }
+#else
+    var v: Double;
+    if a.kind == F32 { v = d_from_f(read_f(a, i)); }
+    else { v = read_d(a, i); }
+    switch t.kind {
+        case F32: { put_f(t, i, d_to_f(v)); }
+        case F64: { put_d(t, i, v); }
+        case BOOL: { put_i(t, i, i_u(u32(!d_eq(v, d_from_u(0u))))); }
+        default: { put_i(t, i, d_to_i(v)); }
+#endif
     }
 }
 
@@ -499,6 +636,7 @@ fn ops_unary(op: u32, x: f32) -> f32 {
     }
 }
 
+#if NATIVE_64
 fn ops_compare(op: u32, lt: bool, eq: bool, gt: bool) -> i64 {
     switch op {
         case OP_Greater: { return i64(i32(gt)); }
@@ -507,6 +645,16 @@ fn ops_compare(op: u32, lt: bool, eq: bool, gt: bool) -> i64 {
         case OP_GreaterOrEqual: { return i64(i32(gt || eq)); }
         case OP_LessOrEqual: { return i64(i32(lt || eq)); }
         default: { fail(); return 0; }
+#else
+fn ops_compare(op: u32, lt: bool, eq: bool, gt: bool) -> Int {
+    switch op {
+        case OP_Greater: { return i_u(u32(gt)); }
+        case OP_Less: { return i_u(u32(lt)); }
+        case OP_Equal: { return i_u(u32(eq)); }
+        case OP_GreaterOrEqual: { return i_u(u32(gt || eq)); }
+        case OP_LessOrEqual: { return i_u(u32(lt || eq)); }
+        default: { fail(); return I_ZERO; }
+#endif
     }
 }
 
@@ -522,7 +670,11 @@ fn ops_binary(op: u32, a: Tensor, b: Tensor, t: Tensor, i: u32) {
             case OP_Sub: { v = x-y; }
             case OP_Mul: { v = x*y; }
             // Rounding a reciprocal before multiplication can move a value across a Floor boundary.
+#if NATIVE_64
             case OP_Div: { v = f32(f64(x)/f64(y)); }
+#else
+            case OP_Div: { v = d_to_f(d_div(d_from_f(x), d_from_f(y))); }
+#endif
             case OP_Min: { v = min(x,y); }
             case OP_Max: { v = max(x,y); }
             case OP_Pow: {
@@ -536,6 +688,7 @@ fn ops_binary(op: u32, a: Tensor, b: Tensor, t: Tensor, i: u32) {
     } else if a.kind == F64 {
         let x = read_d(a, j);
         let y = read_d(b, k);
+#if NATIVE_64
         var v: f64;
         switch op {
             case OP_Add: { v = x+y; }
@@ -545,11 +698,23 @@ fn ops_binary(op: u32, a: Tensor, b: Tensor, t: Tensor, i: u32) {
             case OP_Min: { v = min(x,y); }
             case OP_Max: { v = max(x,y); }
             default: { put_i(t, i, ops_compare(op, (x < y), x == y, (x > y))); return; }
+#else
+        var v: Double;
+        switch op {
+            case OP_Add: { v = d_add(x, y); }
+            case OP_Sub: { v = d_sub(x, y); }
+            case OP_Mul: { v = d_mul(x, y); }
+            case OP_Div: { v = d_div(x, y); }
+            case OP_Min: { v = d_min(x, y); }
+            case OP_Max: { v = d_max(x, y); }
+            default: { put_i(t, i, ops_compare(op, d_lt(x, y), d_eq(x, y), d_lt(y, x))); return; }
+#endif
         }
         put_d(t, i, v);
     } else {
         let x = read_i(a, j);
         let y = read_i(b, k);
+#if NATIVE_64
         var v: i64;
         switch op {
             case OP_Add: { v = x+y; }
@@ -568,6 +733,28 @@ fn ops_binary(op: u32, a: Tensor, b: Tensor, t: Tensor, i: u32) {
             case OP_And: { v = x & y; }
             case OP_Or: { v = x | y; }
             default: { v = ops_compare(op, (x < y), x == y, (x > y)); }
+#else
+        var v: Int;
+        switch op {
+            case OP_Add: { v = i_add(x, y); }
+            case OP_Sub: { v = i_sub(x, y); }
+            case OP_Mul: { v = i_mul(x, y); }
+            case OP_Div, OP_Mod: {
+                if i_eq(y, I_ZERO) { fail(); return; }
+                if op == OP_Div { v = i_div(x, y); }
+                else {
+                    v = i_rem(x, y);
+                    if (attr(7u) & 64) == 0 && !i_eq(v, I_ZERO) && i_lt(v, I_ZERO) != i_lt(y, I_ZERO) {
+                        v = i_add(v, y);
+                    }
+                }
+            }
+            case OP_Min: { v = i_min(x, y); }
+            case OP_Max: { v = i_max(x, y); }
+            case OP_And: { v = x & y; }
+            case OP_Or: { v = x | y; }
+            default: { v = ops_compare(op, i_lt(x, y), i_eq(x, y), i_lt(y, x)); }
+#endif
         }
         put_i(t, i, v);
     }
@@ -588,9 +775,15 @@ fn eval_ops(op: u32, i: u32) {
             // Some devices reduce large angles in FP32. Keep the low
             // bits of the phase before evaluating the periodic square.
             if abs(phase) > 3.0 && abs(phase) < 268435456.0 {
+#if NATIVE_64
                 let pi = f64(3.141592653589793);
                 let a64 = f64(phase);
                 phase = f32(a64 - round(a64/pi)*pi);
+#else
+                let pi = d_pi();
+                let a64 = d_from_f(phase);
+                phase = d_to_f(d_sub(a64, d_mul(d_round(d_div(a64, pi)), pi)));
+#endif
             }
             let s = sin(phase);
             put_f(t,i,x+read_f(c,ops_index(c,t,i))*(s*s));
@@ -613,23 +806,40 @@ fn eval_ops(op: u32, i: u32) {
         case OP_Range: {
             let c = arg(2u);
             switch a.kind {
+#if NATIVE_64
                 case I64: { put_i(t, i, read_i(a, 0u)+i64(i)*read_i(c, 0u)); }
                 case F32: { put_f(t, i, read_f(a, 0u)+f32(i)*read_f(c, 0u)); }
                 default: { put_d(t, i, read_d(a, 0u)+f64(i)*read_d(c, 0u)); }
+#else
+                case I64: { put_i(t, i, i_add(read_i(a, 0u), i_mul(i_u(i), read_i(c, 0u)))); }
+                case F32: { put_f(t, i, read_f(a, 0u)+f32(i)*read_f(c, 0u)); }
+                default: { put_d(t, i, d_add(read_d(a, 0u), d_mul(d_from_u(i), read_d(c, 0u)))); }
+#endif
             }
         }
         case OP_Trilu: {
             let w = a.dims[a.rank-1u];
             let h = a.dims[a.rank-2u];
+#if NATIVE_64
             let delta = i64(i%w)-i64(i/w%h);
             var offset = i64(0);
             if b.kind != 0u { offset = read_i(b, 0u); }
             if select(delta <= offset, delta >= offset, (attr(7u)&8) != 0) { copy_elem(t, i, a, i); }
+#else
+            let delta = i_sub(i_u(i%w), i_u(i/w%h));
+            var offset = I_ZERO;
+            if b.kind != 0u { offset = read_i(b, 0u); }
+            if select(!i_lt(offset, delta), !i_lt(delta, offset), (attr(7u)&8) != 0) { copy_elem(t, i, a, i); }
+#endif
             else { ops_fill(t, i, Tensor()); }
         }
         case OP_Where: {
             var src = b;
+#if NATIVE_64
             if read_i(a, ops_index(a, t, i)) == 0 { src = arg(2u); }
+#else
+            if i_eq(read_i(a, ops_index(a, t, i)), I_ZERO) { src = arg(2u); }
+#endif
             copy_elem(t, i, src, ops_index(src, t, i));
         }
         case OP_Clip: {
@@ -641,15 +851,27 @@ fn eval_ops(op: u32, i: u32) {
                 put_f(t, i, x);
             } else {
                 var x = read_i(a, i);
+#if NATIVE_64
                 if b.kind != 0u { x = max(x, read_i(b, 0u)); }
                 if c.kind != 0u { x = min(x, read_i(c, 0u)); }
+#else
+                if b.kind != 0u { x = i_max(x, read_i(b, 0u)); }
+                if c.kind != 0u { x = i_min(x, read_i(c, 0u)); }
+#endif
                 put_i(t, i, x);
             }
         }
+#if NATIVE_64
         case OP_Not: { put_i(t, i, 1-read_i(a, i)); }
         case OP_Relu, OP_LeakyRelu, OP_Sigmoid, OP_Cos, OP_Sin, OP_Erf, OP_Neg, OP_Floor,
              OP_Tanh, OP_Exp, OP_Atan, OP_Sqrt, OP_Round: {
             if a.kind == F64 { put_d(t, i, floor(read_d(a, i))); }
+#else
+        case OP_Not: { put_i(t, i, i_sub(I_ONE, read_i(a, i))); }
+        case OP_Relu, OP_LeakyRelu, OP_Sigmoid, OP_Cos, OP_Sin, OP_Erf, OP_Neg, OP_Floor,
+             OP_Tanh, OP_Exp, OP_Atan, OP_Sqrt, OP_Round: {
+            if a.kind == F64 { put_d(t, i, d_floor(read_d(a, i))); }
+#endif
             else { put_f(t, i, ops_unary(op, read_f(a, i))); }
         }
         default: { ops_binary(op, a, b, t, i); }

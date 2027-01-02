@@ -48,7 +48,11 @@ fn fft(roots: Tensor, m: u32, lane: u32) {
 @compute @workgroup_size(128)
 fn spectrum(@builtin(workgroup_id) g: vec3u, @builtin(local_invocation_index) lane: u32) {
     let x = arg(0u);
+#if NATIVE_64
     let first = g.y*x.dims[1]+g.x*u32(read_i(arg(1u),0u));
+#else
+    let first = g.y*x.dims[1]+g.x*i_lo(read_i(arg(1u),0u));
+#endif
     let window = arg(2u);
     let chirp = arg(3u);
     let roots = arg(inputs()-1u);

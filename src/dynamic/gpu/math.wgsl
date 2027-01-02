@@ -51,11 +51,21 @@ fn prepare_conv() {
     let count = u32(attr(0u));
     let pitch = u32(attr(5u));
     let filters = w.dims[0]/pitch;
+#if NATIVE_64
     let width = (i64(x.dims[2])*i64(pitch)+i64(attr(7u)))/i64(attr(2u));
     if x.kind != F32 || w.kind != F32 || x.rank != 3u || w.rank != 3u ||
         x.dims[2] == 0u || w.dims[1] == 0u || w.dims[2] != u32(attr(1u)) ||
         i64(x.dims[1]) != i64(w.dims[1])*i64(count) || w.dims[0]%pitch != 0u ||
         filters == 0u || filters%count != 0u || width <= 0 ||
+#else
+    let span = i_add(i_mul(i_u(x.dims[2]), i_u(pitch)), i_s(attr(7u)));
+    let width = i_div(span, i_s(attr(2u)));
+    let channels = i_mul(i_u(w.dims[1]), i_u(count));
+    if x.kind != F32 || w.kind != F32 || x.rank != 3u || w.rank != 3u ||
+        x.dims[2] == 0u || w.dims[1] == 0u || w.dims[2] != u32(attr(1u)) ||
+        !i_eq(i_u(x.dims[1]), channels) || w.dims[0]%pitch != 0u ||
+        filters == 0u || filters%count != 0u || !i_lt(I_ZERO, width) ||
+#endif
         (b.kind != 0u && (b.kind != F32 || b.rank != 1u || b.len != filters)) {
         fail(); return;
     }
@@ -239,7 +249,11 @@ fn reduce_axes(op: u32, rank: u32) -> u32 {
     var mask = 0u;
     for (var i = 0u; i < n; i++) {
         var value = attr(11u+i);
+#if NATIVE_64
         if axes.kind != 0u { value = i32(read_i(axes,i)); }
+#else
+        if axes.kind != 0u { value = i32(i_lo(read_i(axes,i))); }
+#endif
         let bit = 1u << axis(value,rank);
         if (mask&bit) != 0u { fail(); }
         mask |= bit;
@@ -349,6 +363,7 @@ fn eval_math(op: u32, i: u32) {
     let base = (i/step)*count*step+i%step;
     let last = (attr(7u)&4) != 0;
     var index = 0u;
+#if NATIVE_64
     var integer = 0li;
     var real = f64(0);
     if op == OP_ReduceMin || op == OP_ReduceMax {
@@ -356,6 +371,15 @@ fn eval_math(op: u32, i: u32) {
         let inf = f64(bitcast<f32>(0x7f800000u));
         integer = select(-hi-1li,hi,op == OP_ReduceMin);
         real = select(-inf,inf,op == OP_ReduceMin);
+#else
+    var integer = I_ZERO;
+    var real: Double;
+    if op == OP_ReduceMin || op == OP_ReduceMax {
+        let minimum = op == OP_ReduceMin;
+        integer = select(I_MIN, I_MAX, minimum);
+        // Empty reductions retain their identity, negative or positive infinity.
+        real = d_raw(i_pair(0u, select(0xfff00000u, 0x7ff00000u, minimum)));
+#endif
     }
     for (var j = 0u; j < count; j++) {
         var p = base+j*step;
@@ -364,6 +388,7 @@ fn eval_math(op: u32, i: u32) {
             let v = read_i(a,p);
             switch op {
                 case OP_ArgMax: {
+#if NATIVE_64
                     if j == 0u || v > integer || (last && v == integer) { index = j; integer = v; }
                 }
                 case OP_ReduceMin: { integer = min(integer,v); }
@@ -383,21 +408,60 @@ fn eval_math(op: u32, i: u32) {
                 case OP_ReduceMax: { real = max(real,v); }
                 case OP_ReduceL2: { real += v*v; }
                 default: { real += v; }
+#else
+                    if j == 0u || i_lt(integer, v) || (last && i_eq(v, integer)) { index = j; integer = v; }
+                }
+                case OP_ReduceMin: { integer = i_min(integer, v); }
+                case OP_ReduceMax: { integer = i_max(integer, v); }
+                case OP_ReduceL2: { integer = i_add(integer, i_mul(v, v)); }
+                default: { integer = i_add(integer, v); }
+            }
+        } else {
+            var v: Double;
+            if a.kind == F64 { v = read_d(a,p); }
+            else { v = d_from_f(read_f(a,p)); }
+            switch op {
+                case OP_ArgMax: {
+                    if j == 0u || d_lt(real, v) || (last && d_eq(v, real)) { index = j; real = v; }
+                }
+                case OP_ReduceMin: { real = d_min(real, v); }
+                case OP_ReduceMax: { real = d_max(real, v); }
+                case OP_ReduceL2: { real = d_add(real, d_mul(v, v)); }
+                default: { real = d_add(real, v); }
+#endif
             }
         }
     }
+#if NATIVE_64
     if op == OP_ArgMax { put_i(y,i,i64(index)); }
     else if a.kind == I64 {
         if op == OP_ReduceMean { integer /= i64(count); }
         if op == OP_ReduceL2 {
             let root = i64(sqrt(f64(max(integer,0li))));
             integer = select(root,root-1li,root > 0li && root > integer/root);
+#else
+    if op == OP_ArgMax { put_i(y,i,i_u(index)); }
+    else if a.kind == I64 {
+        if op == OP_ReduceMean { integer = i_div(integer, i_u(count)); }
+        if op == OP_ReduceL2 {
+            let root = d_to_i(d_sqrt(d_from_i(i_max(integer, I_ZERO))));
+            // Correct a rounded-up square root without overflowing the square.
+            let high = i_lt(I_ZERO, root) && i_lt(i_div(integer, root), root);
+            integer = select(root, i_sub(root, I_ONE), high);
+#endif
         }
         put_i(y,i,integer);
     } else {
+#if NATIVE_64
         if op == OP_ReduceMean { real /= f64(count); }
         if op == OP_ReduceL2 { real = sqrt(real); }
         if a.kind == F64 { put_d(y,i,real); }
         else { put_f(y,i,f32(real)); }
+#else
+        if op == OP_ReduceMean { real = d_div(real, d_from_u(count)); }
+        if op == OP_ReduceL2 { real = d_sqrt(real); }
+        if a.kind == F64 { put_d(y,i,real); }
+        else { put_f(y,i,d_to_f(real)); }
+#endif
     }
 }

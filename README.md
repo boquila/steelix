@@ -19,7 +19,7 @@ Run ONNX models in Rust on your GPU or CPU.
 | **WebGPU** | [Web browsers](https://github.com/boquila/steelix/blob/main/docs/runtime.md#browser) | WebAssembly and WebGPU support |
 | **CPU** (default) | Windows, Linux, macOS, web browsers | No GPU required. Browsers need WebAssembly. |
 
-If [intermediate sizes depend on input values](https://github.com/boquila/steelix/blob/main/docs/runtime.md#data-dependent-shapes), use a compatible Vulkan GPU, CUDA or CPU.
+For [models that count matches or find unique values](https://github.com/boquila/steelix/blob/main/docs/runtime.md#data-dependent-shapes), use a compatible Vulkan GPU, CUDA, Metal or CPU.
 
 ## Quick start
 
