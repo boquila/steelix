@@ -266,6 +266,64 @@ fn resize_packed_weights_on_wgpu() -> Result<()> {
     check(|| Session::builder().with_backend(crate::gpu::Wgpu))
 }
 
+#[cfg(feature = "wgpu")]
+#[test]
+#[ignore = "requires a WGPU adapter"]
+fn resize_gather_across_batch_transposes_on_wgpu() -> Result<()> {
+    // At batch one both transposes disappear. Gather can then move before
+    // the projection, reducing a packed 128-row product to one FP32 row.
+    let transpose = |from: &str, to: &str| {
+        let mut n = node("Transpose", &[from], &[to]);
+        n.attrs.push(Attr {
+            name: "perm".into(),
+            ints: vec![1, 0, 2],
+            ..Default::default()
+        });
+        n
+    };
+    let mut weights = vec![0.; 384 * 384];
+    for i in 0..384 {
+        weights[i * 384 + (i + 1) % 384] = 2.;
+    }
+    let graph = model(
+        &[-1, 128, 384],
+        vec![
+            transpose("x", "rows"),
+            node("MatMul", &["rows", "w"], &["projected"]),
+            node("Add", &["projected", "bias"], &["shifted"]),
+            transpose("shifted", "samples"),
+            node("Add", &["samples", "x"], &["sum"]),
+            node("Gather", &["sum", "index"], &["out"]).with_int("axis", 1),
+        ],
+        vec![
+            floats("w", &[384, 384], &weights),
+            floats("bias", &[384], &[3.; 384]),
+            integers("index", &[5]),
+        ],
+        &["out"],
+    );
+    for sizes in [&[1, 4, 1][..], &[4, 1][..]] {
+        let mut session = Session::builder()
+            .with_backend(crate::gpu::Wgpu)
+            .with_batch_size(sizes[0])
+            .commit_from_memory(&graph)?;
+        for (call, &batch) in sizes.iter().enumerate() {
+            session.set_batch_size(batch)?;
+            assert_eq!(session.execution_batch_size(), batch);
+            let x: Vec<_> = (0..batch * 128 * 384).map(|i| (i + call) as f32).collect();
+            let out = session.infer(&x)?;
+            assert_eq!(out[0].shape(), [batch, 1, 384]);
+            for (b, sample) in out[0].as_slice().as_chunks::<384>().0.iter().enumerate() {
+                let row = &x[(128 * b + 5) * 384..];
+                for (j, &value) in sample.iter().enumerate() {
+                    assert_eq!(value, row[j] + 2. * row[(j + 383) % 384] + 3.);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
 #[test]
 #[ignore = "requires an NVIDIA CUDA device"]

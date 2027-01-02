@@ -222,7 +222,7 @@ session.set_batch_size(8)?;
 
 `set_batch_size` takes `&mut self`. Finish using borrowed outputs first and copy any results you need to keep. Repeating the current size does nothing.
 
-Steelix builds a new execution plan and reuses compatible weights. It keeps the graph and any values it may need to repack in RAM. Old and new work buffers can briefly coexist. If the switch fails, the old session still works.
+Steelix builds a new execution plan and reuses compatible weights. It keeps the graph and any values it may need to repack in RAM. A GPU plan that needs expanded weights can keep both layouts in video memory. Old and new work buffers can briefly coexist. If the switch fails, the old session still works.
 
 Later runs use the prepared plan with no extra resize checks. Graphs whose intermediate sizes depend on input values cannot change batch size.
 

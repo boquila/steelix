@@ -1,6 +1,6 @@
 //! Discover adjacent equal rows once, then reuse their projections through
 //! proven row-preserving operations. No padding token or mask is assumed.
-use super::{Command, Kernel, bfloat, heads::Transform, projection::Store};
+use super::{Command, Kernel, heads::Transform, projection::Store};
 use crate::backend::{Binary, Map, Op, Plan, Slot, Step, attention::contiguous};
 
 pub(super) use crate::backend::post::Residual;
@@ -386,19 +386,9 @@ pub(super) fn index(rows: usize, tokens: usize, widths: &[usize]) -> (String, [u
 }
 
 impl Schedule {
-    #[cfg(test)]
-    pub(super) fn pack(&mut self, p: &mut Plan, transforms: &mut [(usize, Transform)]) {
-        self.pack_with(p, transforms, &bfloat::Resident::default());
-    }
-
     // All participating projections already share the row map. Keep a
     // private intermediate packed through its last compatible reader.
-    pub(super) fn pack_with(
-        &mut self,
-        p: &mut Plan,
-        transforms: &mut [(usize, Transform)],
-        resident: &bfloat::Resident,
-    ) {
+    pub(super) fn pack(&mut self, p: &mut Plan, transforms: &mut [(usize, Transform)]) {
         let uses = p.uses();
         let mut keep = vec![true; p.steps.len()];
         for triple in self.selected.windows(3) {
@@ -409,17 +399,6 @@ impl Schedule {
                 || down != gate + 4
                 || self.packed.last().is_some_and(|&(i, _)| i >= gate)
                 || !gated(&p.steps[gate..=down], &uses)
-            {
-                continue;
-            }
-            // A smaller batch can pack either projection independently.
-            // The fused gate needs both in the same format. Keep separate
-            // compact projections if one resident matrix would lose BF16.
-            let pair = &p.steps[gate..=up];
-            if pair.iter().any(|s| resident.contains_key(&s.src[1]))
-                && pair
-                    .iter()
-                    .any(|s| bfloat::matrices(s, None, &p.slots, &uses, resident).is_none())
             {
                 continue;
             }

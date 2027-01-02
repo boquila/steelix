@@ -2453,34 +2453,6 @@ fn packed_gate_batch(batch: usize) -> Plan {
 }
 
 #[test]
-fn compact_gate_preserves_resident_formats() {
-    use super::super::{Schedule, bfloat};
-    for mask in [1, 2, 3] {
-        let mut p = packed_gate_plan();
-        let gate = p.steps.len() - 5;
-        let weights = [gate, gate + 1].map(|i| p.steps[i].src[1]);
-        let mut resident = bfloat::Resident::default();
-        for (i, id) in weights.into_iter().enumerate() {
-            p.slots[id].initial = Some(Vec::new());
-            if mask & (1 << i) != 0 {
-                resident.insert(id, [384, 512]);
-            }
-        }
-        let schedule = Schedule::build_with(&mut p, &resident);
-        assert!(schedule.rows.is_some());
-        // Two packed weights can still share one gate dispatch.
-        assert_eq!(p.steps.len(), gate + if mask == 3 { 2 } else { 5 });
-        let uses = p.uses();
-        let packed = bfloat::pack_with(&mut p, &uses, &schedule.stores, &resident);
-        assert_eq!(packed.len(), 2); // Gate or up, plus the output projection.
-        for id in weights {
-            let columns = if resident.contains_key(&id) { 256 } else { 512 };
-            assert_eq!(p.slots[id].size, 384 * columns);
-        }
-    }
-}
-
-#[test]
 #[ignore = "requires a WGPU adapter"]
 fn resize_mixed_gate_across_row_compaction_on_wgpu() -> crate::Result<()> {
     let compile = |batch, previous: &BatchState| -> crate::Result<_> {
