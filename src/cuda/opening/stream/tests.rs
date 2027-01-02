@@ -298,6 +298,8 @@ fn resize_shares_streamed_matrix() -> Result<()> {
     let old = opening.compile_batch(
         ImportedPlan(first),
         &mut BatchWeights {
+            #[cfg(feature = "wgpu")]
+            batch: 1,
             slots: &[(0, slot)],
             previous: &BatchState::default(),
             next: &mut state,
@@ -318,6 +320,8 @@ fn resize_shares_streamed_matrix() -> Result<()> {
     let mut resized = ready.compile_batch(
         ImportedPlan(next),
         &mut BatchWeights {
+            #[cfg(feature = "wgpu")]
+            batch: 7,
             slots: &[(0, slot)],
             previous: &state,
             next: &mut BatchState::default(),

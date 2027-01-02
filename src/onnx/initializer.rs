@@ -16,6 +16,8 @@ pub struct Initializer {
     pub(crate) raw_span: Option<(usize, usize)>,
     // These are populated only by the importer, never by the wire decoder.
     pub(crate) resident: bool,
+    // Per-channel multipliers already incorporated into a resident filter.
+    pub(crate) scales: Vec<u32>,
     pub(crate) table: Option<std::sync::Arc<crate::import::Table>>,
     #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
     pub(crate) cuda_slot: Option<std::sync::Arc<std::sync::OnceLock<usize>>>,

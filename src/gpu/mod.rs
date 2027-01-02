@@ -131,7 +131,12 @@ struct Schedule {
 }
 
 impl Schedule {
+    #[cfg(test)]
     fn build(p: &mut Plan) -> Self {
+        Self::build_with(p, &bfloat::Resident::default())
+    }
+
+    fn build_with(p: &mut Plan, resident: &bfloat::Resident) -> Self {
         let mut transforms = heads::fuse(p);
         if let Some(mut rows) = runs::schedule(p) {
             rows.pack(p, &mut transforms);
@@ -141,7 +146,7 @@ impl Schedule {
                 ..Self::default()
             };
         }
-        let mut stores = projection::fuse(p, &mut transforms);
+        let mut stores = projection::fuse_with(p, &mut transforms, resident);
         // Consume private copies last. Their sources now remain live until
         // the convolution reads them, even across intervening operations.
         let joins = join::fuse(p, &mut transforms, &mut stores);
@@ -479,12 +484,14 @@ impl Wgpu {
         fuse_stores(&mut plan.0);
         gate::fuse(&mut plan.0);
         crate::backend::post::fuse(&mut plan.0);
-        let mut schedule = Schedule::build(&mut plan.0);
+        // A stored BF16 projection must also keep its original fusion choices.
+        let resident = weights::bfloat_matrices(weights.as_deref());
+        let mut schedule = Schedule::build_with(&mut plan.0, &resident);
         schedule.gathers = plan.computed_gathers();
         let uses = release_unused(&mut plan.0);
         schedule.winograd = winograd::prepare(&plan.0, &uses);
         schedule.bands = band::pack(&mut plan.0, &uses);
-        schedule.bfloat = bfloat::pack(&mut plan.0, &uses, &schedule.stores);
+        schedule.bfloat = bfloat::pack_with(&mut plan.0, &uses, &schedule.stores, &resident);
         let context = match weights.as_ref().and_then(|w| w.previous.gpu.as_ref()) {
             Some(previous) => previous.context.clone(),
             None => open()?,

@@ -993,6 +993,12 @@ impl Replay {
 // the WGPU device. Never overwrite or destroy a pending allocation.
 struct Runner(Option<Box<Replay>>);
 
+#[test]
+fn resize_rejects_a_quarantined_queue() {
+    let runner = Runner(None);
+    assert!(runner.check_batch_resize().is_err());
+}
+
 impl Runner {
     fn submit(&mut self, input: &[f32], feeds: &[(usize, &[f32])]) -> Result<&Replay> {
         let graph = self
@@ -1030,6 +1036,13 @@ impl Runner {
 }
 
 impl Executable for Runner {
+    fn check_batch_resize(&self) -> Result<()> {
+        // A failed fence and idle check quarantine the queue as well as
+        // its allocations. Do not submit a replacement plan to it.
+        ensure!(self.0.is_some(), "Vulkan submission status unknown");
+        Ok(())
+    }
+
     fn device_name(&self) -> &str {
         self.0.as_ref().map_or("Vulkan unavailable", |r| &r.name)
     }

@@ -62,6 +62,8 @@ pub struct BatchState {
 /// One candidate compilation. Never mutate the live plan on a failed attempt.
 #[doc(hidden)]
 pub struct BatchWeights<'a> {
+    #[cfg(feature = "wgpu")]
+    pub(crate) batch: usize,
     // (initializer index in the original model, slot in the imported plan).
     pub(crate) slots: &'a [(usize, usize)],
     pub(crate) previous: &'a BatchState,
@@ -160,6 +162,12 @@ pub trait Backend {
     }
 }
 pub trait Executable: Send {
+    /// Validate the device before another plan borrows its resources.
+    #[doc(hidden)]
+    fn check_batch_resize(&self) -> Result<()> {
+        Ok(())
+    }
+
     #[doc(hidden)]
     fn batch_slots(&mut self, _access: BatchAccess) -> Option<&mut [Vec<f32>]> {
         None

@@ -526,6 +526,7 @@ pub(crate) fn load_from(
     let index_feeds = index_inputs(&g.inputs, &initializers);
     let mut sources = HashMap::new();
     let mut candidates = HashMap::new();
+    let mut scales = HashMap::new();
     for (index, mut initializer) in initializers.into_iter().enumerate() {
         let resident = initializer.resident;
         #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
@@ -542,11 +543,15 @@ pub(crate) fn load_from(
         if resident {
             // An empty constant with a nonzero logical length is already
             // on the device. It is still shared across independent samples.
+            let folded = std::mem::take(&mut initializer.scales);
             let t = initializer.into_tensor();
             let shape = dims(&t.dims)?;
             let len = size(&shape)?;
             let id = b.buffer(Vec::new());
             b.plan.slots[id].size = len;
+            if !folded.is_empty() {
+                scales.insert(id, folded);
+            }
             if !has_subgraphs && inlined.is_none() {
                 sources.insert(id, index);
             }
@@ -850,7 +855,30 @@ pub(crate) fn load_from(
         outputs.push(Outlet::typed(out.name, d.shape, element));
     }
     ensure!(!outputs.is_empty(), "graph has no outputs");
-    simplify(&mut b.plan, &mut candidates);
+    simplify(&mut b.plan, &mut scales);
+    if let Some(source) = &mut source {
+        // A failed attempt may have specialized a different tile size.
+        for weight in &mut source.graph().initializers {
+            weight.scales.clear();
+        }
+    }
+    // A changed scale must never use a filter packed with another multiplier.
+    for (slot, values) in scales {
+        if b.plan.slots[slot]
+            .initial
+            .as_ref()
+            .is_some_and(Vec::is_empty)
+        {
+            ensure!(values.is_empty(), crate::backend::Repack);
+        } else if let Some(source) = &mut source
+            && let Some(&id) = candidates.get(&slot)
+        {
+            source.graph().initializers[id].scales = values;
+        } else {
+            // A previously unpacked filter needs its original data next time.
+            candidates.remove(&slot);
+        }
+    }
     let checks = b.checks(&inputs)?;
     let consumers = b.plan.uses();
     let weights = b
@@ -858,7 +886,10 @@ pub(crate) fn load_from(
         .steps
         .iter()
         .filter_map(|s| {
-            if !matches!(s.op, Op::MatMul { .. } | Op::Conv(_)) {
+            if !matches!(
+                s.op,
+                Op::MatMul { .. } | Op::MaxProjection { .. } | Op::Conv(_)
+            ) {
                 return None;
             }
             let slot = s.src[1];
@@ -890,7 +921,7 @@ pub(crate) fn load_from(
 }
 
 /// Apply layout rewrites before specializing the batch or reusing storage.
-pub(crate) fn simplify(plan: &mut Plan, candidates: &mut HashMap<usize, usize>) {
+pub(crate) fn simplify(plan: &mut Plan, scales: &mut HashMap<usize, Vec<u32>>) {
     fold::unpack(plan);
     // Layout rewrites may leave unused gathers or transposes. Walk
     // backward from every observable output, keeping all partial writers.
@@ -906,7 +937,7 @@ pub(crate) fn simplify(plan: &mut Plan, candidates: &mut HashMap<usize, usize>) 
         }
     }
     plan.steps.retain(|s| live[s.dst]);
-    fold::fuse(plan, candidates);
+    fold::fuse(plan, scales);
 }
 
 impl Builder {

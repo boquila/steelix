@@ -70,6 +70,7 @@ fn resize_does_not_reopen_an_overwritten_or_removed_model() -> Result<()> {
 fn resize_after_dropping_embedded_weights() -> Result<()> {
     fn assert_send<T: Send>() {}
     assert_send::<Session>();
+    let _: fn(&mut Session, usize) -> Result<()> = Session::set_batch_size;
     let mut bytes = include_bytes!("../fixtures/linear.onnx").to_vec();
     let mut session = Session::from_memory(&bytes)?;
     bytes.fill(0);

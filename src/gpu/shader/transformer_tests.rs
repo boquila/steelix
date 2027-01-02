@@ -2025,9 +2025,21 @@ fn swiglu_preserves_independent_lossless_packing() {
                 slot.initial.as_mut().unwrap().fill(0.5);
             }
         }
+        let mut resized = plan.clone();
+        let mut resident = bfloat::Resident::default();
+        for id in [1, 2] {
+            resized.slots[id].initial = Some(Vec::new());
+            if compressed & id != 0 {
+                resident.insert(id, [384, 320]);
+            }
+        }
+        assert!(projection::fuse_with(&mut resized, &mut [], &resident).is_empty());
         assert!(projection::fuse(&mut plan, &mut []).is_empty());
         let uses = plan.uses();
-        bfloat::pack(&mut plan, &uses, &[]);
+        assert_eq!(
+            bfloat::pack_with(&mut resized, &uses, &[], &resident),
+            bfloat::pack(&mut plan, &uses, &[])
+        );
         for (id, slot) in [1, 2].into_iter().zip(&plan.slots[1..3]) {
             let words = if compressed & id != 0 {
                 384 * 160
@@ -2035,6 +2047,7 @@ fn swiglu_preserves_independent_lossless_packing() {
                 384 * 320
             };
             assert_eq!(slot.size, words);
+            assert_eq!(resized.slots[id].size, words);
         }
     }
 }

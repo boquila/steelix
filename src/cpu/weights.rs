@@ -276,6 +276,8 @@ mod tests {
                 let unbound = cpu.compile_batch(
                     ImportedPlan(plan.0.clone()),
                     &mut backend::BatchWeights {
+                        #[cfg(feature = "wgpu")]
+                        batch: m,
                         slots: &[],
                         previous: &previous,
                         next: &mut next,
@@ -286,6 +288,8 @@ mod tests {
             let mut built = cpu.compile_batch(
                 plan,
                 &mut backend::BatchWeights {
+                    #[cfg(feature = "wgpu")]
+                    batch: m,
                     slots: &[(10, ids[0]), (20, ids[1])],
                     previous: &previous,
                     next: &mut next,

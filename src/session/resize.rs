@@ -201,10 +201,22 @@ impl Session {
     /// compatible weights. Old and new work buffers may coexist briefly.
     /// The caller can discard the source bytes immediately after loading.
     /// An error leaves this session ready to run at its previous size.
+    ///
+    /// Finish using borrowed outputs before changing the batch.
+    ///
+    /// ```compile_fail,E0499
+    /// fn resize(session: &mut steelix::Session, input: &[f32]) -> steelix::Result<()> {
+    ///     let output = session.infer(input)?;
+    ///     session.set_batch_size(8)?;
+    ///     println!("{:?}", output[0].as_slice());
+    ///     Ok(())
+    /// }
+    /// ```
     pub fn set_batch_size(&mut self, batch: usize) -> Result<()> {
         if !self.inputs.needs_resize(batch)? {
             return Ok(());
         }
+        self.exec.check_batch_resize()?;
         let resize = self
             .resize
             .as_mut()

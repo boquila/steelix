@@ -399,6 +399,8 @@ pub(super) fn check_shared(plans: impl IntoIterator<Item = Plan>) -> Result<()> 
         }
         let mut next = BatchState::default();
         let mut weights = backend::BatchWeights {
+            #[cfg(feature = "wgpu")]
+            batch: 1,
             slots: &[(source, 1)],
             previous: &state,
             next: &mut next,

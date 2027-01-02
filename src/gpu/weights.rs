@@ -1,6 +1,6 @@
 //! Device-local immutable weights. Only the session being resized can
 //! use this queue, and only while its previous executable is idle.
-use super::{DeviceContext, Op, Plan, Result, Schedule, w, winograd};
+use super::{DeviceContext, Op, Plan, Result, Schedule, bfloat, w, winograd};
 use crate::backend::{BatchWeights as Candidates, Repack};
 use anyhow::{Context, ensure};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -10,12 +10,35 @@ pub(crate) struct BatchWeights {
     weights: HashMap<usize, Region>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Format {
+    Plain,
+    Bfloat([usize; 2]),
+    Winograd([usize; 2]),
+}
+
+pub(super) fn bfloat_matrices(candidates: Option<&Candidates<'_>>) -> bfloat::Resident {
+    let mut resident = bfloat::Resident::default();
+    if let Some(candidates) = candidates
+        && let Some(previous) = &candidates.previous.gpu
+    {
+        for &(id, slot) in candidates.slots {
+            if let Some(region) = previous.weights.get(&id)
+                && let Format::Bfloat(shape) = region.format
+            {
+                resident.insert(slot, shape);
+            }
+        }
+    }
+    resident
+}
+
 #[derive(Clone)]
 pub(super) struct Region {
     pub buffer: w::Buffer,
     pub offset: u64,
     pub bytes: u64,
-    filter: Option<[usize; 2]>,
+    format: Format,
 }
 
 impl Region {
@@ -38,7 +61,7 @@ struct Upload {
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     offset: u64,
     bytes: u64,
-    filter: Option<[usize; 2]>,
+    format: Format,
 }
 
 impl Bindings {
@@ -90,8 +113,27 @@ impl Bindings {
                 }
             }
         }
-        for &i in schedule.bands.iter().chain(&schedule.bfloat) {
+        for &i in &schedule.bands {
             unstable.extend(&p.steps[i].src[1..]);
+        }
+        // A short sequence may lose the packed dispatch at batch one.
+        // Only release weights already packed by the ordinary selector.
+        let mut packed = bfloat::Resident::default();
+        for &i in &schedule.bfloat {
+            let step = &p.steps[i];
+            let Op::MatMul { m, k, n } = step.op else {
+                unreachable!()
+            };
+            let batch = candidates.batch;
+            if batch == 0 || !m.is_multiple_of(batch) || m / batch < bfloat::MIN_ROWS {
+                unstable.extend(&step.src[1..]);
+                continue;
+            }
+            for &slot in &step.src[1..] {
+                if p.slots[slot].size == k * n / 2 {
+                    packed.insert(slot, [k, n]);
+                }
+            }
         }
         let mut seen = HashSet::new();
         for &(id, slot) in candidates.slots {
@@ -112,7 +154,10 @@ impl Bindings {
                     .as_ref()
                     .and_then(|w| w.weights.get(&id))
                     .context(Repack)?;
-                if let Some([k, n]) = region.filter {
+                if let Format::Bfloat(shape) = region.format {
+                    ensure!(packed.get(&slot) == Some(&shape), Repack);
+                }
+                if let Format::Winograd([k, n]) = region.format {
                     let &(i, c) = filters.get(&slot).context(Repack)?;
                     ensure!(
                         weight.size == 9 * k * n
@@ -134,7 +179,11 @@ impl Bindings {
                 continue;
             }
             ensure!(data.len() == weight.size, Repack);
-            let mut filter = None;
+            let mut format = Format::Plain;
+            let mut words = weight.size;
+            if let Some(&shape) = packed.get(&slot) {
+                format = Format::Bfloat(shape);
+            }
             if let Some(&(i, c)) = filters.get(&slot) {
                 // Padding behavior depends on finite coefficients.
                 if data.iter().any(|x| !x.is_finite()) {
@@ -144,12 +193,12 @@ impl Bindings {
                     if !winograd::stable(c) {
                         continue;
                     }
-                    filter = Some([c.input[3], c.output[3]]);
+                    format = Format::Winograd([c.input[3], c.output[3]]);
+                    words = 16 * c.input[3] * c.output[3];
                 } else if winograd::may_expand(c) {
                     continue;
                 }
             }
-            let words = filter.map_or(weight.size, |[k, n]| 16 * k * n);
             let bytes = words as u64 * 4;
             if bytes > limits.max_storage_buffer_binding_size
                 || words > crate::backend::MAX_ELEMENTS
@@ -162,7 +211,7 @@ impl Bindings {
                 #[cfg(any(target_os = "linux", target_os = "windows"))]
                 offset: total,
                 bytes,
-                filter,
+                format,
             });
             total = (total + bytes).next_multiple_of(alignment);
         }
@@ -205,7 +254,7 @@ impl Bindings {
                 let data = std::mem::take(slot.initial.as_mut().unwrap());
                 slot.size = u.bytes as usize / 4;
                 self.insert(&u, buffer.clone(), u.offset);
-                (u.offset, (u.filter, data))
+                (u.offset, (u.format, data))
             });
             super::upload::weights(
                 device,
@@ -213,8 +262,8 @@ impl Bindings {
                 &buffer,
                 _total,
                 upload,
-                |(filter, data), scratch| {
-                    if let Some(shape) = filter {
+                |(format, data), scratch| {
+                    if let Format::Winograd(shape) = format {
                         winograd::expand_into(*shape, data, scratch)?;
                         Ok(bytemuck::cast_slice(scratch))
                     } else {
@@ -228,7 +277,7 @@ impl Bindings {
         for u in pending {
             let slot = &mut p.slots[u.slot];
             let values = std::mem::take(slot.initial.as_mut().unwrap());
-            let data = if let Some(shape) = u.filter {
+            let data = if let Format::Winograd(shape) = u.format {
                 winograd::expand_into(shape, &values, &mut scratch)?;
                 scratch.as_slice()
             } else {
@@ -252,7 +301,7 @@ impl Bindings {
                     buffer,
                     offset,
                     bytes: u.bytes,
-                    filter: u.filter,
+                    format: u.format,
                 },
             ),
         );
@@ -343,6 +392,7 @@ fn resize_rebinds_original_device_regions() -> Result<()> {
         let mut runner = Wgpu.compile_batch(
             ImportedPlan(plan),
             &mut Candidates {
+                batch,
                 slots: &slots,
                 previous: &previous,
                 next: &mut next,
@@ -361,6 +411,97 @@ fn resize_rebinds_original_device_regions() -> Result<()> {
         runner.run(&vec![1.; len], &mut outputs)?;
         assert_eq!(outputs[0].as_slice(), vec![2.; len]);
         assert_eq!(outputs[1].as_slice(), vec![3.; len]);
+        previous = next;
+    }
+    Ok(())
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+#[test]
+#[ignore = "requires a WGPU adapter"]
+fn resize_reuses_bfloat_projections() -> Result<()> {
+    use crate::backend::{Backend, BatchState, ImportedPlan, Slot, Step};
+    use crate::{Tensor, gpu::Wgpu};
+
+    let (k, n) = (384, 256);
+    let compile = |previous: &BatchState, batch, rows| -> Result<_> {
+        let m = batch * rows;
+        let mut data = Vec::new();
+        if previous.reused.is_empty() {
+            data.resize(k * n, 0.);
+            for pair in data[..n].as_chunks_mut::<2>().0 {
+                pair.copy_from_slice(&[0.5, -2.]);
+            }
+        }
+        let plan = Plan {
+            slots: vec![
+                Slot {
+                    size: m * k,
+                    initial: None,
+                },
+                Slot {
+                    size: k * n,
+                    initial: Some(data),
+                },
+                Slot {
+                    size: m * n,
+                    initial: None,
+                },
+            ],
+            steps: vec![Step {
+                op: Op::MatMul { m, k, n },
+                src: vec![0, 1],
+                dst: 2,
+                len: m * n,
+            }],
+            input: 0,
+            outputs: vec![2],
+            input_shape: vec![batch, rows, k],
+            output_shapes: vec![vec![batch, rows, n]],
+        };
+        let mut next = BatchState::default();
+        let runner = Wgpu.compile_batch(
+            ImportedPlan(plan),
+            &mut Candidates {
+                batch,
+                slots: &[(7, 1)],
+                previous,
+                next: &mut next,
+            },
+        )?;
+        Ok((runner, next))
+    };
+    // The full grid qualifies, but the per-sample grid would not.
+    let (_, mut previous) = compile(&BatchState::default(), 2, 32)?;
+    assert!(previous.reused.is_empty());
+    for batch in [1, 3, 2] {
+        let (mut runner, next) = compile(&previous, batch, 64)?;
+        assert_eq!(next.reused, [7]);
+        let region = &next.gpu.as_ref().unwrap().weights[&7];
+        assert_eq!(region.format, Format::Bfloat([k, n]));
+        assert_eq!(region.bytes, (k * n * 2) as u64);
+        if batch == 1 {
+            // A shape change that loses the packed dispatch must not silently
+            // reinterpret the original buffer or invalidate a later retry.
+            assert!(compile(&next, 1, 63).is_err_and(|e| e.is::<Repack>()));
+        } else {
+            let old = &previous.gpu.as_ref().unwrap().weights[&7];
+            assert_eq!(old.buffer, region.buffer);
+            assert_eq!(old.offset, region.offset);
+        }
+        let mut outputs = [Tensor::from_array((
+            [batch, 64, n],
+            vec![0.; batch * 64 * n],
+        ))?];
+        runner.run(&vec![1.; batch * 64 * k], &mut outputs)?;
+        assert!(
+            outputs[0]
+                .as_slice()
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .all(|p| *p == [0.5, -2.])
+        );
         previous = next;
     }
     Ok(())
@@ -425,13 +566,14 @@ fn resize_reuses_expanded_filters() -> Result<()> {
         let mut runner = Wgpu.compile_batch(
             ImportedPlan(plan),
             &mut Candidates {
+                batch,
                 slots: &[(5, 1)],
                 previous: &previous,
                 next: &mut next,
             },
         )?;
         let region = &next.gpu.as_ref().unwrap().weights[&5];
-        assert_eq!(region.filter, Some([k, n]));
+        assert_eq!(region.format, Format::Winograd([k, n]));
         assert_eq!(region.bytes, (16 * k * n * 4) as u64);
         if let Some(old) = &previous.gpu {
             assert_eq!(old.weights[&5].buffer, region.buffer);

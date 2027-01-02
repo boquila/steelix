@@ -189,7 +189,7 @@ fn one_hot(step: &Step, slots: &[Slot], k: usize) -> Option<usize> {
     .then_some(ids)
 }
 
-pub(super) fn fuse(plan: &mut Plan, candidates: &mut HashMap<usize, usize>) {
+pub(super) fn fuse(plan: &mut Plan, scales: &mut HashMap<usize, Vec<u32>>) {
     let mut uses = plan.uses();
     let mut steps = Vec::with_capacity(plan.steps.len());
     for step in std::mem::take(&mut plan.steps) {
@@ -221,7 +221,7 @@ pub(super) fn fuse(plan: &mut Plan, candidates: &mut HashMap<usize, usize>) {
                 ..step
             });
         } else if let Some(last) = steps.last_mut()
-            && fold(last, &step, &mut plan.slots, &uses, candidates)
+            && fold(last, &step, &mut plan.slots, &uses, scales)
         {
             last.dst = step.dst;
         } else {
@@ -236,7 +236,7 @@ fn fold(
     next: &Step,
     slots: &mut [Slot],
     uses: &[usize],
-    candidates: &mut HashMap<usize, usize>,
+    scales: &mut HashMap<usize, Vec<u32>>,
 ) -> bool {
     // A one-sided DFT already pads the end of each signal with zeros.
     // Preserve the original row stride when removing an explicit pad.
@@ -343,14 +343,6 @@ fn fold(
     // Reject overflow, underflow, and additions rounded away by an
     // existing bias. Cancellation in the convolution can expose a lost term.
     let is_mul = matches!(kind, Binary::Mul);
-    if is_mul {
-        // Even a rejected scale must check the original coefficients next
-        // time, including after any number of folded bias additions.
-        if slots[wi].initial.as_ref().is_some_and(Vec::is_empty) {
-            return false;
-        }
-        candidates.remove(&wi);
-    }
     let valid = |id: usize| {
         slots[id].initial.as_ref().is_some_and(|data| {
             data.iter().zip(values.iter().cycle()).all(|(&x, &y)| {
@@ -367,8 +359,33 @@ fn fold(
             })
         })
     };
-    if !valid(bi) || (is_mul && !valid(wi)) {
+    if !valid(bi) {
         return false;
+    }
+    let resident = slots[wi].initial.as_ref().is_some_and(Vec::is_empty);
+    if is_mul && resident {
+        // Only replay an exact sequence of multipliers whose range checks
+        // succeeded on the original filter. A rejected fold stays separate.
+        let Some(expected) = scales.get_mut(&wi) else {
+            return false;
+        };
+        if !expected
+            .iter()
+            .take(channels)
+            .copied()
+            .eq(values.iter().map(|x| x.to_bits()))
+        {
+            return false;
+        }
+        expected.drain(..channels);
+    } else if is_mul {
+        if !valid(wi) {
+            return false;
+        }
+        scales
+            .entry(wi)
+            .or_default()
+            .extend(values.iter().map(|x| x.to_bits()));
     }
     let values = values.to_vec();
     let mut update = |id: usize| {
@@ -383,7 +400,7 @@ fn fold(
             }
         }
     };
-    if matches!(kind, Binary::Mul) {
+    if is_mul && !resident {
         update(wi);
     }
     update(bi);

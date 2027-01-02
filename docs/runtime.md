@@ -220,7 +220,9 @@ let mut session = steelix::Session::builder()
 session.set_batch_size(8)?;
 ```
 
-Changing size builds a new execution plan and reuses compatible weights. Steelix keeps the graph and any values it may need to repack in RAM. Old and new work buffers can briefly coexist. If the switch fails, the old session still works.
+Change the batch **between runs**. The method takes `&mut self`, so finish using borrowed outputs first. Copy any results you need to keep.
+
+Steelix builds a new execution plan and reuses compatible weights. It keeps the graph and any values it may need to repack in RAM. Old and new work buffers can briefly coexist. If the switch fails, the old session still works.
 
 Repeating the current size does nothing. Later runs use the same path as a session created at that size.
 

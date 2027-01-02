@@ -273,10 +273,14 @@ impl SessionBuilder {
                     );
                 }
                 let mut next = BatchState::default();
+                #[cfg(feature = "wgpu")]
+                let batch = graph.inputs[0].shape().first().copied().unwrap_or(1);
                 let built = compiler.fixed(
                     graph,
                     repeats,
                     &mut BatchWeights {
+                        #[cfg(feature = "wgpu")]
+                        batch,
                         slots: &slots,
                         previous,
                         next: &mut next,
@@ -992,6 +996,10 @@ impl Index<&str> for SessionOutputs<'_> {
 
 struct Independent(Session);
 impl Executable for Independent {
+    fn check_batch_resize(&self) -> Result<()> {
+        self.0.exec.check_batch_resize()
+    }
+
     fn batch_slots(&mut self, access: crate::backend::BatchAccess) -> Option<&mut [Vec<f32>]> {
         self.0.exec.batch_slots(access)
     }
@@ -1027,6 +1035,10 @@ struct TypedOutputs {
 }
 
 impl Executable for TypedOutputs {
+    fn check_batch_resize(&self) -> Result<()> {
+        self.inner.check_batch_resize()
+    }
+
     fn batch_slots(&mut self, access: crate::backend::BatchAccess) -> Option<&mut [Vec<f32>]> {
         self.inner.batch_slots(access)
     }

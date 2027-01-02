@@ -7,6 +7,11 @@ use super::{
 use crate::backend::{Op, Plan, Slot, Step};
 use rayon::prelude::*;
 
+pub(super) const MIN_ROWS: usize = 64;
+
+// Original matrix dimensions of losslessly packed device buffers, by slot.
+pub(super) type Resident = std::collections::HashMap<usize, [usize; 2]>;
+
 pub(super) fn exact(slot: &Slot, elements: usize) -> bool {
     let Some(v) = &slot.initial else {
         return false;
@@ -24,6 +29,7 @@ pub(super) fn matrices<'a>(
     store: Option<Store>,
     slots: &[Slot],
     uses: &[usize],
+    resident: &Resident,
 ) -> Option<&'a [usize]> {
     let Op::MatMul { m, k, n } = s.op else {
         return None;
@@ -39,17 +45,32 @@ pub(super) fn matrices<'a>(
     };
     let elements = k.checked_mul(n)?;
     (projection::dense(k, n)
-        && m >= 64
+        && m >= MIN_ROWS
         && m.div_ceil(16) <= 65_535
         && n / 64 <= 65_535
         && m.checked_mul(n) == Some(s.len)
-        && weights
-            .iter()
-            .all(|&id| uses[id] == 1 && exact(&slots[id], elements)))
+        && weights.iter().all(|&id| {
+            let slot = &slots[id];
+            uses[id] == 1
+                && (exact(slot, elements)
+                    || (slot.size == elements
+                        && slot.initial.as_ref().is_some_and(Vec::is_empty)
+                        && resident.get(&id) == Some(&[k, n])))
+        }))
     .then_some(weights)
 }
 
+#[cfg(test)]
 pub(super) fn pack(p: &mut Plan, uses: &[usize], stores: &[(usize, Store)]) -> Vec<usize> {
+    pack_with(p, uses, stores, &Resident::default())
+}
+
+pub(super) fn pack_with(
+    p: &mut Plan,
+    uses: &[usize],
+    stores: &[(usize, Store)],
+    resident: &Resident,
+) -> Vec<usize> {
     let selected: Vec<_> = p
         .steps
         .par_iter()
@@ -62,7 +83,7 @@ pub(super) fn pack(p: &mut Plan, uses: &[usize], stores: &[(usize, Store)]) -> V
                 .binary_search_by_key(&i, |&(id, _)| id)
                 .ok()
                 .map(|j| stores[j].1);
-            matrices(s, store, &p.slots, uses).map(|ids| (i, ids))
+            matrices(s, store, &p.slots, uses, resident).map(|ids| (i, ids))
         })
         .collect();
     if selected.is_empty() {
@@ -84,6 +105,11 @@ pub(super) fn pack(p: &mut Plan, uses: &[usize], stores: &[(usize, Store)]) -> V
         .for_each(|(slot, pack)| {
             if pack {
                 let v = slot.initial.as_mut().unwrap();
+                if v.is_empty() {
+                    // matrices() verified that the device already owns the pairs.
+                    slot.size /= 2;
+                    return;
+                }
                 // Each pair fits in the first word. Write toward the front
                 // to avoid a second allocation while uploading the model.
                 for i in 0..v.len() / 32 {

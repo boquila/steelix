@@ -100,6 +100,30 @@ fn convolution(builder: SessionBuilder) -> Result<()> {
 
 fn check(builder: impl Fn() -> SessionBuilder) -> Result<()> {
     projections(builder())?;
+    let graph = model(
+        &[-1, 64, 128],
+        vec![
+            node("MatMul", &["x", "w"], &["scores"]),
+            node("ReduceMax", &["scores", "axis"], &["out"]).with_int("keepdims", 0),
+        ],
+        vec![
+            floats("w", &[128, 68], &vec![1.; 128 * 68]),
+            integers("axis", &[1]),
+        ],
+        &["out"],
+    );
+    let mut session = builder().with_batch_size(1).commit_from_memory(&graph)?;
+    for batch in [3, 1] {
+        session.set_batch_size(batch)?;
+        let mut x = vec![0.; batch * 64 * 128];
+        for (i, sample) in x.chunks_mut(64 * 128).enumerate() {
+            sample[128] = i as f32 + 1.;
+        }
+        let out = session.infer(&x)?;
+        for (i, sample) in out[0].as_slice().as_chunks::<68>().0.iter().enumerate() {
+            assert_eq!(sample, &[i as f32 + 1.; 68]);
+        }
+    }
     convolution(builder())
 }
 
@@ -107,9 +131,9 @@ fn check(builder: impl Fn() -> SessionBuilder) -> Result<()> {
 fn folded_add_keeps_the_convolution_scale_check_on_resize() -> Result<()> {
     let tiny = 2f32.powi(-100);
     let large = 2f32.powi(100);
-    for (x, w) in [(large, tiny), (tiny, large)] {
-        // Folding Add is exact. Folding Mul into the filter would underflow
-        // or overflow w*w, even though (x*w + 1)*w is representable.
+    for (x, w) in [(large, tiny), (tiny, large), (0.5, 2.)] {
+        // Folding Add is exact. Only the last filter can absorb the scale
+        // without underflow or overflow, even though all results fit.
         let graph = model(
             &[-1, 1, 1, 1],
             vec![

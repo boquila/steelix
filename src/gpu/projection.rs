@@ -138,7 +138,16 @@ fn activated(steps: &[Step], slots: &[Slot], uses: &[usize]) -> Option<(usize, A
     (!first && slots[b].size == n && slots[b].initial.is_some()).then_some((b, kind))
 }
 
+#[cfg(test)]
 pub(super) fn fuse(p: &mut Plan, transforms: &mut [(usize, Transform)]) -> Vec<(usize, Store)> {
+    fuse_with(p, transforms, &Default::default())
+}
+
+pub(super) fn fuse_with(
+    p: &mut Plan,
+    transforms: &mut [(usize, Transform)],
+    resident: &super::bfloat::Resident,
+) -> Vec<(usize, Store)> {
     if !p.steps.iter().any(|s| matches!(s.op, Op::MatMul { .. })) {
         return Vec::new();
     }
@@ -172,7 +181,7 @@ pub(super) fn fuse(p: &mut Plan, transforms: &mut [(usize, Transform)]) -> Vec<(
             && let Some([gate_bias, up_bias]) = crate::backend::post::swiglu(chain, &p.slots, &uses)
             // Preserve independent lossless packing. A full-size binding
             // could otherwise exceed the device limit for either matrix.
-            && chain[..2].iter().all(|s| super::bfloat::matrices(s, None, &p.slots, &uses).is_none())
+            && chain[..2].iter().all(|s| super::bfloat::matrices(s, None, &p.slots, &uses, resident).is_none())
         {
             let up = chain[1].src[1];
             let mut gate = old.next().unwrap();
