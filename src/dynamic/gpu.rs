@@ -94,7 +94,38 @@ impl Schedule {
     }
 }
 
-fn shader(native: bool) -> String {
+// Microsoft's software rasterizer (WARP) can miscompile Gather in the full
+// interpreter. Constant opcodes let DXC eliminate unrelated branches. Include
+// the body of each Loop too. The encoder rejects nested loops.
+fn warp_dispatch(program: &Program) -> String {
+    let used: std::collections::HashSet<_> = program
+        .steps
+        .iter()
+        .flat_map(|step| std::iter::once(step).chain(step.body.iter().flat_map(|body| &body.steps)))
+        .map(encoding::operator)
+        .collect();
+    let mut prepare = String::from("fn prepare_op(op: u32) { state.tasks = 0u; switch op {\n");
+    let mut eval = String::from("fn evaluate(op: u32, i: u32) { switch op {\n");
+    let mut family = "index";
+    // Generate only from known operator names, in the same order as dispatch.wgsl.
+    for &op in OPS {
+        if used.contains(op) {
+            prepare.push_str(&format!("case OP_{op}: {{ prepare_{family}(OP_{op}); }}\n"));
+            eval.push_str(&format!("case OP_{op}: {{ eval_{family}(OP_{op},i); }}\n"));
+        }
+        if op == "TopK" {
+            family = "math";
+        }
+        if op == "Softmax" {
+            family = "ops";
+        }
+    }
+    prepare.push_str("default: { fail(); } } }\n");
+    eval.push_str("default: { fail(); } } }\n");
+    prepare + &eval
+}
+
+fn shader(native: bool, dispatch: Option<&str>) -> String {
     let mut s = String::new();
     for (i, op) in OPS.iter().enumerate() {
         s.push_str(&format!("const OP_{op} = {i}u;\n"));
@@ -114,10 +145,12 @@ fn shader(native: bool) -> String {
     ] {
         // Keep Vulkan's original expressions intact. Wrapping even native
         // operators in helper functions can defeat the driver's shader cache.
-        // Only the two alternatives below are supported, without nesting.
+        // The arithmetic alternatives do not nest. The dispatch table is
+        // separate so software Direct3D can specialize it for the graph.
         let mut emit = true;
         for line in module.split_inclusive('\n') {
             match line.trim_end() {
+                "#dispatch" => s.push_str(dispatch.unwrap_or(include_str!("gpu/dispatch.wgsl"))),
                 "#if NATIVE_64" => emit = native,
                 "#else" => emit = !native,
                 "#endif" => emit = true,
@@ -137,10 +170,12 @@ pub(super) fn compile(
     inputs: &[Outlet],
     ports: Vec<Port>,
 ) -> Result<Box<dyn Executable>> {
+    let info = adapter.get_info();
+    let dispatch = (info.backend == w::Backend::Dx12 && info.device_type == w::DeviceType::Cpu)
+        .then(|| warp_dispatch(&program));
     let mut encoded = encoding::encode("WGPU", program, &values, inputs)?;
     let heap = encoded.heap;
     let weight_words = encoded.weight_words;
-    let info = adapter.get_info();
     let limits = adapter.limits();
     let native = match info.backend {
         w::Backend::Metal | w::Backend::Dx12 => false,
@@ -215,7 +250,7 @@ pub(super) fn compile(
         publish,
         ports,
     };
-    let encoder = Encoder::new(&plan, info, input_len * 4, native)?;
+    let encoder = Encoder::new(&plan, info, input_len * 4, native, dispatch.as_deref())?;
     Ok(Box::new(Gpu { plan, encoder }))
 }
 
@@ -262,8 +297,9 @@ impl Encoder {
         info: w::AdapterInfo,
         input_bytes: usize,
         native: bool,
+        dispatch: Option<&str>,
     ) -> Result<Self> {
-        let source = shader(native);
+        let source = shader(native, dispatch);
         #[cfg(any(target_os = "linux", target_os = "windows"))]
         if native
             && let Some(replay) =

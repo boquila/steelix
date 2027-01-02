@@ -2,7 +2,7 @@
 //! words except the destination byte offset returned for each upload.
 use super::*;
 
-// The order defines the index, math and elementwise ranges in run.wgsl.
+// The order defines the index, math and elementwise ranges in dispatch.wgsl.
 #[rustfmt::skip]
 pub(super) const OPS: &[&str] = &[
     "Unique", "ScatterElements", "ScatterND", "CumSum", "NonZero", "TopK", "MatMul",
@@ -140,17 +140,21 @@ pub(super) struct Command {
     pub(super) stages: std::ops::Range<u32>,
 }
 
+pub(super) fn operator(step: &Step) -> &str {
+    match step.kernel.row {
+        Some(math::RowOp::Standardize(..)) => "LayerNormalization",
+        Some(math::RowOp::Snake) => "Snake",
+        None => step.node.op.as_str(),
+    }
+}
+
 pub(super) fn instruction(
     backend: &str,
     code: &mut Vec<u32>,
     step: &Step,
     previous: u32,
 ) -> Result<Command> {
-    let op = match step.kernel.row {
-        Some(math::RowOp::Standardize(..)) => "LayerNormalization",
-        Some(math::RowOp::Snake) => "Snake",
-        None => step.node.op.as_str(),
-    };
+    let op = operator(step);
     let id = OPS
         .iter()
         .position(|&s| s == op)

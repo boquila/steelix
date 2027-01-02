@@ -13,7 +13,7 @@ fn validate_dynamic_shaders() {
             Capabilities::FLOAT64 | Capabilities::SHADER_INT64 | Capabilities::IMMEDIATES,
         ),
     ] {
-        let source = shader(native);
+        let source = shader(native, None);
         let module = naga::front::wgsl::parse_str(&source)
             .unwrap_or_else(|e| panic!("{}", e.emit_to_string(&source)));
         let _info = Validator::new(ValidationFlags::all(), caps)

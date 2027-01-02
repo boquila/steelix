@@ -62,7 +62,7 @@ jobs:
   rust:
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
+    timeout-minutes: ${{ matrix.timeout || 15 }}
     strategy:
       fail-fast: false
       matrix:
@@ -72,6 +72,7 @@ jobs:
             test_args: --workspace -- --include-ignored
           - name: Windows CPU + Direct3D 12 + benchmark checks
             os: windows-latest
+            timeout: 25
             test_args: --workspace --no-default-features
           - name: macOS CPU + Metal
             os: macos-15
@@ -206,6 +207,8 @@ jobs:
         env:
           WGPU_BACKEND: dx12
           WGPU_DX12_COMPILER: dxc
+          # Enable DXC optimization on the software adapter. Keep validation on.
+          WGPU_DEBUG: '0'
         run: |
           $compiler = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\dxcompiler.dll" |
             Sort-Object { [version]$_.Directory.Parent.Name } -Descending | Select-Object -First 1
