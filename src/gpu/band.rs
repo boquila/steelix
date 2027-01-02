@@ -3,7 +3,7 @@
 use super::{Command, Kernel};
 use crate::backend::{Op, Plan, Slot};
 
-fn columns(k: usize, n: usize, weights: &[f32]) -> Option<Vec<f32>> {
+pub(super) fn columns(k: usize, n: usize, weights: &[f32]) -> Option<Vec<f32>> {
     if !(128..=2048).contains(&k) || !(16..256).contains(&n) || weights.len() != k * n {
         return None;
     }

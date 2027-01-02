@@ -286,6 +286,55 @@ fn host_folds_retry_with_the_original_weights() -> Result<()> {
 
 #[test]
 #[ignore = "requires an NVIDIA CUDA device"]
+fn resize_shares_streamed_matrix() -> Result<()> {
+    use crate::backend::{Backend, BatchState, BatchWeights, ImportedPlan};
+    use crate::cuda::Cuda;
+    let bytes = model(false);
+    let (model, receive) = watch(&bytes)?;
+    let opening = open(receive)?;
+    let first = import(model)?;
+    let slot = first.steps[0].src[1];
+    let mut state = BatchState::default();
+    let old = opening.compile_batch(
+        ImportedPlan(first),
+        &mut BatchWeights {
+            slots: &[(0, slot)],
+            previous: &BatchState::default(),
+            next: &mut state,
+        },
+    )?;
+    assert_eq!(state.reused, [0]);
+    drop(opening);
+    let mut next_model = Model::decode(bytes.as_slice())?;
+    let graph = next_model.graph.as_mut().unwrap();
+    graph.inputs = vec![value("x", [7, 512])];
+    graph.outputs = vec![value("y", [7, 512])];
+    let next = import(next_model.clone())?;
+    let mut fresh = Cuda.compile_imported(ImportedPlan(next))?;
+    next_model.graph.as_mut().unwrap().initializers[0].release();
+    let next = import(next_model)?;
+    let slot = next.steps[0].src[1];
+    let ready = Cuda.prepare_batch(&state).unwrap();
+    let mut resized = ready.compile_batch(
+        ImportedPlan(next),
+        &mut BatchWeights {
+            slots: &[(0, slot)],
+            previous: &state,
+            next: &mut BatchState::default(),
+        },
+    )?;
+    drop(old);
+    let input = vec![1.; 7 * 512];
+    let output = || crate::Tensor::from_array(([7, 512], vec![0.; input.len()]));
+    let (mut a, mut b) = ([output()?], [output()?]);
+    resized.run(&input, &mut a)?;
+    fresh.run(&input, &mut b)?;
+    assert_eq!(a[0].as_slice(), b[0].as_slice());
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires an NVIDIA CUDA device"]
 fn resident_upload_matches_ordinary_import_on_changed_inputs() -> Result<()> {
     use crate::backend::{Backend, ImportedPlan};
     let bytes = model(false);

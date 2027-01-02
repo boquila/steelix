@@ -9,6 +9,8 @@ use crate::{
     backend::{Backend, Executable, ImportedPlan, Op, Plan},
 };
 mod quant;
+mod weights;
+pub(crate) use weights::BatchWeights;
 
 #[cfg(not(target_family = "wasm"))]
 mod dispatch;
@@ -203,6 +205,26 @@ pub(crate) fn pool(threads: usize) -> Result<rayon::ThreadPool> {
     Ok(builder.build()?)
 }
 
+impl Cpu {
+    fn compile_with(
+        &self,
+        plan: ImportedPlan,
+        packing: &mut weights::Packing,
+    ) -> Result<Box<dyn Executable>> {
+        #[cfg(target_arch = "x86_64")]
+        if use_wide() {
+            return wide::Cpu {
+                threads: self.threads,
+            }
+            .compile_with(plan, packing);
+        }
+        standard::Cpu {
+            threads: self.threads,
+        }
+        .compile_with(plan, packing)
+    }
+}
+
 impl Backend for Cpu {
     fn batch_factory(&self) -> Option<crate::backend::BatchFactory> {
         let threads = self.threads;
@@ -216,17 +238,17 @@ impl Backend for Cpu {
     }
 
     fn compile_imported(&self, plan: ImportedPlan) -> Result<Box<dyn Executable>> {
-        #[cfg(target_arch = "x86_64")]
-        if use_wide() {
-            return wide::Cpu {
-                threads: self.threads,
-            }
-            .compile_imported(plan);
-        }
-        standard::Cpu {
-            threads: self.threads,
-        }
-        .compile_imported(plan)
+        self.compile_with(plan, &mut weights::Packing::default())
+    }
+    fn compile_batch(
+        &self,
+        plan: ImportedPlan,
+        weights: &mut crate::backend::BatchWeights<'_>,
+    ) -> Result<Box<dyn Executable>> {
+        let mut packing = weights::Packing::new(&plan.0, weights)?;
+        let runner = self.compile_with(plan, &mut packing)?;
+        packing.publish(weights);
+        Ok(runner)
     }
     fn compile(&self, plan: &Plan) -> Result<Box<dyn Executable>> {
         self.compile_owned(plan.clone())

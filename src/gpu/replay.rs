@@ -314,6 +314,10 @@ impl Layout {
             }
             self.ranges[id].range = bytes;
             if slot.initial.is_some() {
+                if slot.initial.as_ref().is_some_and(Vec::is_empty) {
+                    // This immutable slot already has a device allocation.
+                    continue;
+                }
                 // Weights are immutable across runs. Keep them out of the scratch area.
                 self.ranges[id].offset = base;
                 base = base
@@ -342,18 +346,20 @@ pub(super) fn compile(
     device: &w::Device,
     queue: &w::Queue,
     name: &str,
+    shared: &super::weights::Bindings,
 ) -> Result<Option<Box<dyn Executable>>> {
-    compile_with_limits(
+    compile_shared(
         p,
         commands,
-        device,
-        queue,
+        (device, queue),
         name,
         &device.limits(),
         Staging::pair,
+        shared,
     )
 }
 
+#[cfg(test)]
 fn compile_with_limits(
     p: &mut Plan,
     commands: &[Command<'_>],
@@ -362,6 +368,26 @@ fn compile_with_limits(
     name: &str,
     limits: &w::Limits,
     staging: impl FnOnce(&w::Device, usize, usize) -> Option<(Staging, Staging)>,
+) -> Result<Option<Box<dyn Executable>>> {
+    compile_shared(
+        p,
+        commands,
+        (device, queue),
+        name,
+        limits,
+        staging,
+        &Default::default(),
+    )
+}
+
+fn compile_shared(
+    p: &mut Plan,
+    commands: &[Command<'_>],
+    (device, queue): (&w::Device, &w::Queue),
+    name: &str,
+    limits: &w::Limits,
+    staging: impl FnOnce(&w::Device, usize, usize) -> Option<(Staging, Staging)>,
+    shared: &super::weights::Bindings,
 ) -> Result<Option<Box<dyn Executable>>> {
     if commands.is_empty() {
         return Ok(None);
@@ -462,8 +488,18 @@ fn compile_with_limits(
         .map(raw_buffer)
         .transpose()?
         .unwrap_or(buffer);
-    for r in ranges {
-        if r.offset < split {
+    let mut buffers: SmallVec<_> = std::iter::once(storage).chain(weights).collect();
+    for (id, r) in ranges.iter_mut().enumerate() {
+        if let Some(region) = shared.get(id) {
+            ensure!(r.range == region.bytes, "invalid shared binding");
+            r.buffer = raw_buffer(&region.buffer)?;
+            r.offset = region.offset;
+            // Replay owns every buffer it binds, including when a failed
+            // fence forces it to quarantine the command buffer.
+            if !buffers.contains(&region.buffer) {
+                buffers.push(region.buffer.clone());
+            }
+        } else if r.offset < split {
             r.buffer = constants;
         } else {
             r.buffer = buffer;
@@ -480,7 +516,7 @@ fn compile_with_limits(
         queue,
         name,
         (upload, readback),
-        std::iter::once(storage).chain(weights).collect(),
+        buffers,
         u32::try_from(commands.len())?,
         bindings_per_step,
         0,
@@ -1507,6 +1543,7 @@ fn computed_gathers_only_stage_input_output_and_one_status_word() -> Result<()> 
         adapter,
         device.clone(),
         queue.clone(),
+        &Default::default(),
     )?)?;
     if info.backend == w::Backend::Vulkan {
         let mut staged = None;
@@ -1617,7 +1654,7 @@ fn portable_retry_keeps_a_transformed_filter_across_upload_pages() -> Result<()>
             .zip(expected)
             .all(|(a, b)| a.to_bits() == b.to_bits())
     );
-    let mut graph = Wgpu::portable(&p, &commands, adapter, device, queue)?;
+    let mut graph = Wgpu::portable(&p, &commands, adapter, device, queue, &Default::default())?;
     let x = (0..64 * k)
         .map(|i| (i % 31) as f32 - 15.)
         .collect::<Vec<_>>();

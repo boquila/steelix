@@ -175,7 +175,7 @@ fn product(s: &Step, slots: &[Slot], uses: &[usize]) -> Option<[usize; 3]> {
         && m.checked_mul(k) == Some(slots[x].size)
         && m.checked_mul(n) == Some(s.len)
         && uses[w] == 1
-        && k.checked_mul(n) == Some(slots[w].initial.as_ref()?.len()))
+        && matrix(&slots[w], k, n))
     .then_some([m, k, n])
 }
 

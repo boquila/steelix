@@ -213,18 +213,26 @@ fn external_lookup() -> Result<()> {
     Ok(())
 }
 
-#[cfg_attr(target_family = "wasm", wasm_bindgen_test::wasm_bindgen_test)]
-#[cfg_attr(not(target_family = "wasm"), test)]
-fn resize_with_retained_weights() -> Result<()> {
-    let mut session = Session::builder()
-        .retain_model_bytes()
-        .with_batch_size(1)
-        .commit_from_memory_with_weights(LOOKUP, WEIGHTS)?;
+fn resize_external_lookup(builder: steelix::session::SessionBuilder) -> Result<()> {
+    let mut session = {
+        let mut graph = LOOKUP.to_vec();
+        let mut table = WEIGHTS[0].1.to_vec();
+        let session = builder
+            .with_batch_size(1)
+            .commit_from_memory_with_weights(&graph, &[("table.bin", &table)])?;
+        graph.fill(0);
+        table.fill(0);
+        session
+    };
     for batch in [2, 1, 2] {
         session.set_batch_size(batch)?;
         assert_eq!(session.inputs()[0].shape(), [batch]);
         if batch == 2 {
             check_lookup(session.run(lookup_inputs(&[-1, 0]))?);
+        } else {
+            let ids = TensorRef::from_i64_slice([1], &[1])?;
+            let x = TensorRef::from_slice([1, 2], &[0.; 2])?;
+            assert_eq!(session.run(inputs![ids, x])?["y"].as_slice(), [3., 4.]);
         }
     }
     Ok(())
@@ -252,11 +260,13 @@ mod browser {
     #[cfg(feature = "wgpu")]
     #[wasm_bindgen_test]
     async fn webgpu_external_lookup() -> Result<()> {
+        let mut table = WEIGHTS[0].1.to_vec();
         let mut gpu = Session::builder()
-            .retain_model_bytes()
             .with_input_shapes([("ids", vec![1]), ("x", vec![1, 2])])
-            .commit_webgpu_from_memory_with_weights(LOOKUP, WEIGHTS)
+            .commit_webgpu_from_memory_with_weights(LOOKUP, &[("table.bin", &table)])
             .await?;
+        table.fill(0);
+        drop(table);
         gpu.set_batch_size(2).await?;
         assert!(gpu.set_batch_size(0).await.is_err());
         assert_eq!(gpu.metadata()?.custom("units").as_deref(), Some("pixels"));
@@ -272,6 +282,7 @@ mod browser {
 
     #[wasm_bindgen_test]
     fn cpu() -> Result<()> {
+        resize_external_lookup(Session::builder())?;
         check_both_apis(Session::from_memory(MODEL)?)
     }
 
@@ -297,7 +308,15 @@ mod browser {
     #[cfg(feature = "wgpu")]
     #[wasm_bindgen_test]
     async fn webgpu() -> Result<()> {
-        let mut session = steelix::gpu::WebGpuSession::from_memory(MODEL).await?;
+        let mut graph = MODEL.to_vec();
+        let mut session = steelix::gpu::WebGpuSession::from_memory(&graph).await?;
+        graph.fill(0);
+        session.set_batch_size(2).await?;
+        assert_eq!(
+            session.infer(&[2., -3., -1., 4.]).await?["y"].as_slice(),
+            [-9., -11., -13., 16., 18., 20.]
+        );
+        session.set_batch_size(1).await?;
         assert!(session.device_name().contains("BrowserWebGpu"));
         assert_eq!(session.input().shape(), [1, 2]);
         assert_eq!(session.outputs()[0].name(), "y");

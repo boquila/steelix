@@ -40,6 +40,13 @@ fn product(m: usize, k: usize, n: usize) -> Plan {
 }
 
 #[test]
+#[ignore = "requires an NVIDIA CUDA device"]
+fn resize_shares_compatible_panels_and_repacks_changed_layouts() -> Result<()> {
+    // Both intermediate grids keep the original FP32 matrix on device.
+    super::batch::check_shared([1024, 1025, 1, 4, 17, 18, 1024].map(|m| product(m, 1024, 1024)))
+}
+
+#[test]
 fn packed_linear_respects_shape_lifetime_and_precision() -> Result<()> {
     for (m, k, n) in [(1, 128, 32), (3, 384, 96), (8, 256, 64)] {
         let mut plan = product(m, k, n);

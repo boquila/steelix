@@ -1,3 +1,6 @@
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+use super::weights::Format;
+use super::weights::Packing;
 use super::{copy, dispatch};
 use crate::{Result, backend::*, value::Tensor};
 use rayon::prelude::*;
@@ -220,6 +223,16 @@ enum Panels {
     Paired(simd::projection::Slabs),
 }
 
+// A retained matrix still has its original logical size before packing.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+fn matrix(slot: &Slot, k: usize, n: usize) -> bool {
+    k.checked_mul(n) == Some(slot.size)
+        && slot
+            .initial
+            .as_ref()
+            .is_some_and(|x| x.is_empty() || x.len() == slot.size)
+}
+
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn panels(m: usize, k: usize, n: usize, workers: usize) -> Panels {
     if m >= 128
@@ -283,7 +296,16 @@ fn packed_projection(
 }
 
 impl Cpu {
-    pub(super) fn compile_imported(&self, mut plan: ImportedPlan) -> Result<Box<dyn Executable>> {
+    #[cfg(test)]
+    pub(super) fn compile_imported(&self, plan: ImportedPlan) -> Result<Box<dyn Executable>> {
+        self.compile_with(plan, &mut Packing::default())
+    }
+
+    pub(super) fn compile_with(
+        &self,
+        mut plan: ImportedPlan,
+        packing: &mut Packing,
+    ) -> Result<Box<dyn Executable>> {
         ops::fuse_scales(&mut plan.0);
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         if v::enabled() {
@@ -306,6 +328,17 @@ impl Cpu {
         {
             graph.input = first.dst;
             let op = graph.steps.remove(0).op;
+            // The RGB stem packs its first pair into the input kernel. It
+            // may become eligible only after increasing the batch size.
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+            if v::enabled()
+                && let [a, b, ..] = graph.steps.as_slice()
+                && matches!(a.op, Op::Conv(c) if c.input[3] == 3 && c.stride == [2, 2])
+                && matches!(b.op, Op::Conv(c) if c.stride == [2, 2])
+            {
+                packing.exclude(a.src[1])?;
+                packing.exclude(b.src[1])?;
+            }
             #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
             let entry = if v::enabled()
                 && let Some(filter) = simd::stem::Planar::take(graph, &op)
@@ -343,7 +376,7 @@ impl Cpu {
         let mut kernels = heads::fuse(graph, kernels);
         pipeline::group(graph, &mut kernels);
         let layout = memory::Layout::imported(&mut plan.0, &kernels, inputs)?;
-        self.build(plan.0, transform, kernels, layout)
+        self.build(plan.0, transform, kernels, layout, packing)
     }
 
     #[cfg(test)]
@@ -359,7 +392,13 @@ impl Cpu {
                 kernels[i] = Kernel::CheckedRemap(width);
             }
         }
-        Ok(io.wrap(self.build(p, Entry::Copy, kernels, memory::Layout::default())?))
+        Ok(io.wrap(self.build(
+            p,
+            Entry::Copy,
+            kernels,
+            memory::Layout::default(),
+            &mut Packing::default(),
+        )?))
     }
 
     #[allow(unused_mut)]
@@ -369,6 +408,7 @@ impl Cpu {
         input_transform: Entry,
         mut kernels: Vec<Kernel>,
         mut layout: memory::Layout,
+        packing: &mut Packing,
     ) -> Result<Box<dyn Executable>> {
         #[cfg(not(target_family = "wasm"))]
         let pool = super::pool(self.threads)?;
@@ -382,9 +422,9 @@ impl Cpu {
         };
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         // Enter the session pool once for the full packing pass.
-        pool.install(|| {
+        pool.install(|| -> Result<()> {
             if !v::enabled() {
-                return;
+                return Ok(());
             }
             // Masked sequences often contain runs of identical padded rows.
             // Scan standalone projections only when attention uses a mask.
@@ -444,7 +484,9 @@ impl Cpu {
                     };
                     for &id in &s.src[1..3] {
                         let w = p.slots[id].initial.as_mut().unwrap();
-                        let range = pack::projection::<{ v::NARROW }>(w, k, n, k * n);
+                        let range = packing.pack(id, Format::Projection(k, n), || {
+                            pack::projection::<{ v::NARROW }>(w, k, n, k * n)
+                        })?;
                         layout.packed(id, range);
                     }
                     continue;
@@ -467,15 +509,18 @@ impl Cpu {
                         || matches!(s.op, Op::MaxProjection { .. })
                         || m > 0 && k >= 192 && n >= 192)
                     && uses[s.src[1]] == 1
-                    && let Some(weights) = &mut p.slots[s.src[1]].initial
                     && k > 0
-                    && k.checked_mul(n) == Some(weights.len())
+                    && let Some(weights) = &mut p.slots[s.src[1]].initial
+                    && (k.checked_mul(n) == Some(weights.len())
+                        || packing.previous(s.src[1]).is_some())
                     && m.checked_mul(n) == Some(s.len)
                     && let Some(capacity) = n
                         .checked_next_multiple_of(32)
                         .and_then(|v| v.checked_mul(k))
                 {
-                    let range = pack::projection::<{ v::NARROW }>(weights, k, n, capacity);
+                    let range = packing.pack(s.src[1], Format::Projection(k, n), || {
+                        pack::projection::<{ v::NARROW }>(weights, k, n, capacity)
+                    })?;
                     let words = range.len();
                     layout.packed(s.src[1], range);
                     kernels[index] = if matches!(s.op, Op::MatMul { .. }) {
@@ -493,6 +538,8 @@ impl Cpu {
                 if let Op::Conv(mut c) = s.op {
                     if matches!(kernels[index], Kernel::Generic) && s.src.len() == 3 {
                         if !safe_padding(c, &p.slots, &s.src) {
+                            // Retain the original values for the next padding check.
+                            packing.exclude(s.src[1])?;
                             continue;
                         }
                         #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
@@ -527,7 +574,7 @@ impl Cpu {
                         continue;
                     }
                     let id = s.src[1];
-                    let Some(weights) = p.slots[id].initial.as_deref() else {
+                    let Some(weights) = p.slots[id].initial.as_mut() else {
                         // Custom plans may supply weights at runtime. Keep their original layout.
                         continue;
                     };
@@ -536,9 +583,8 @@ impl Cpu {
                     }
                     if uses[id] == 1
                         && simd::winograd::eligible(c)
-                        && let Some(packed) = simd::winograd::pack(c, weights)
+                        && packing.winograd(id, c, weights, simd::winograd::pack)?
                     {
-                        p.slots[id].initial = Some(packed);
                         scratch = scratch.max(simd::winograd::size(c, pool.current_num_threads()));
                         kernels[index] = Kernel::Winograd;
                         continue;
@@ -552,28 +598,41 @@ impl Cpu {
                         s.src[1] = slot;
                         continue;
                     }
-                    let (panels, range) = if (simd::wide(c) && n > 16) || n.is_multiple_of(32) {
-                        pack::dense::<32>(weights, n)
+                    let width = if (simd::wide(c) && n > 16) || n.is_multiple_of(32) {
+                        32
                     } else if n.is_multiple_of(16) {
-                        pack::dense::<16>(weights, n)
+                        16
                     } else {
-                        pack::dense::<8>(weights, n)
+                        8
                     };
-                    if uses[id] == 1 {
-                        p.slots[id].initial = Some(panels);
+                    let dense = |data: &[f32]| match width {
+                        32 => pack::dense::<32>(data, n),
+                        16 => pack::dense::<16>(data, n),
+                        _ => pack::dense::<8>(data, n),
+                    };
+                    let range = if uses[id] == 1 {
+                        packing.pack(id, Format::Convolution(n, width), || {
+                            let (panels, range) = dense(weights);
+                            *weights = panels;
+                            range
+                        })?
                     } else {
                         // Other consumers may require the original layout.
+                        let (panels, range) = dense(weights);
                         s.src[1] = p.slots.len();
                         shared.insert((id, n, simd::wide(c)), s.src[1]);
                         p.slots.push(Slot {
                             size: range.len(),
                             initial: Some(panels),
                         });
-                    }
+                        range
+                    };
                     layout.packed(s.src[1], range);
                 }
             }
-        });
+            Ok(())
+        })?;
+        packing.resolve(&p, |slot, range| layout.retained(slot, range))?;
         let (input, steps) = layout.lower(&mut p, &mut kernels)?;
         // Borrow session-owned result buffers as working storage. Constants,
         // aliases and oversized slots stay in the arena and use a readback copy.
@@ -666,6 +725,15 @@ impl Drop for OutputBuffers<'_> {
 }
 
 impl Executable for Runner {
+    fn batch_slots(&mut self, _access: crate::backend::BatchAccess) -> Option<&mut [Vec<f32>]> {
+        Some(&mut self.slots)
+    }
+    fn take_batch_weights(&mut self, old: &mut dyn Executable, state: &BatchState) {
+        if let Some(weights) = &state.cpu {
+            weights.take(&mut self.slots, old);
+        }
+    }
+
     fn device_name(&self) -> &str {
         "CPU"
     }

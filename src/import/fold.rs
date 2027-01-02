@@ -189,7 +189,7 @@ fn one_hot(step: &Step, slots: &[Slot], k: usize) -> Option<usize> {
     .then_some(ids)
 }
 
-pub(super) fn fuse(plan: &mut Plan) {
+pub(super) fn fuse(plan: &mut Plan, candidates: &mut HashMap<usize, usize>) {
     let mut uses = plan.uses();
     let mut steps = Vec::with_capacity(plan.steps.len());
     for step in std::mem::take(&mut plan.steps) {
@@ -221,7 +221,7 @@ pub(super) fn fuse(plan: &mut Plan) {
                 ..step
             });
         } else if let Some(last) = steps.last_mut()
-            && fold(last, &step, &mut plan.slots, &uses)
+            && fold(last, &step, &mut plan.slots, &uses, candidates)
         {
             last.dst = step.dst;
         } else {
@@ -231,7 +231,13 @@ pub(super) fn fuse(plan: &mut Plan) {
     plan.steps = steps;
 }
 
-fn fold(last: &mut Step, next: &Step, slots: &mut [Slot], uses: &[usize]) -> bool {
+fn fold(
+    last: &mut Step,
+    next: &Step,
+    slots: &mut [Slot],
+    uses: &[usize],
+    candidates: &mut HashMap<usize, usize>,
+) -> bool {
     // A one-sided DFT already pads the end of each signal with zeros.
     // Preserve the original row stride when removing an explicit pad.
     if let Op::Frames {
@@ -337,6 +343,14 @@ fn fold(last: &mut Step, next: &Step, slots: &mut [Slot], uses: &[usize]) -> boo
     // Reject overflow, underflow, and additions rounded away by an
     // existing bias. Cancellation in the convolution can expose a lost term.
     let is_mul = matches!(kind, Binary::Mul);
+    if is_mul {
+        // Even a rejected scale must check the original coefficients next
+        // time, including after any number of folded bias additions.
+        if slots[wi].initial.as_ref().is_some_and(Vec::is_empty) {
+            return false;
+        }
+        candidates.remove(&wi);
+    }
     let valid = |id: usize| {
         slots[id].initial.as_ref().is_some_and(|data| {
             data.iter().zip(values.iter().cycle()).all(|(&x, &y)| {

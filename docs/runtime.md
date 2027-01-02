@@ -220,12 +220,14 @@ let mut session = steelix::Session::builder()
 session.set_batch_size(8)?;
 ```
 
-Changing size reloads the model and builds a new execution plan. The old session stays usable if the change returns an error, so both sets of weights and buffers can briefly occupy RAM or GPU memory. Keep the model and external weights unchanged. Repeating the current size does nothing. Later runs use the same path as a session created at that size.
+Changing size builds a new execution plan and reuses compatible weights. Steelix keeps the graph and any values it may need to repack in RAM. Old and new work buffers can briefly coexist. If the switch fails, the old session still works.
+
+Repeating the current size does nothing. Later runs use the same path as a session created at that size.
 
 | Goal | How |
 | --- | --- |
-| Resize a model loaded from memory | Call `.retain_model_bytes()` on the builder before loading. This keeps one copy of the model and external files in RAM. |
-| Resize in browser WebGPU | Use the same builder option, then `session.set_batch_size(8).await?`. |
+| Load from memory | Call `Session::from_memory(&bytes)?`. You can drop the bytes immediately. |
+| Resize in browser WebGPU | Call `session.set_batch_size(8).await?`. |
 | Short final batch | `session.into_padded_batches()?` repeats the last sample and drops padded results. One FP32 input. |
 | Parallelism | `session.execution_batch_size()` counts samples processed together, sometimes fewer than requested. |
 | Set dimensions | `.with_input_shape([4, 3, 512, 512])`. The first dimension must match `with_batch_size` when set. |

@@ -31,6 +31,9 @@ pub(super) fn upload(
     let mut total = 0u64;
     for (slot, region) in p.slots.iter().zip(ranges) {
         if let Some(data) = &slot.initial {
+            if data.is_empty() && slot.size != 0 {
+                continue;
+            }
             ensure!(data.len() == slot.size, "invalid constant length");
             total += region.range;
         }
@@ -43,7 +46,9 @@ pub(super) fn upload(
         .iter_mut()
         .zip(ranges)
         .enumerate()
-        .filter(|(_, (_, region))| region.range > 0)
+        .filter(|(_, (slot, region))| {
+            region.range > 0 && !slot.initial.as_ref().is_some_and(Vec::is_empty)
+        })
         .filter_map(|(id, (slot, region))| {
             slot.initial
                 .take()
@@ -71,7 +76,10 @@ pub(super) fn restore(
     storage: &w::Buffer,
 ) -> Result<()> {
     for (slot, region) in p.slots.iter_mut().zip(ranges) {
-        if region.range == 0 || region.offset >= prefix {
+        if region.range == 0
+            || region.offset >= prefix
+            || slot.initial.as_ref().is_some_and(Vec::is_empty)
+        {
             continue;
         }
         ensure!(

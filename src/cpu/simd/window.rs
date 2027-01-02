@@ -407,7 +407,7 @@ mod tests {
         let mut p = remove_batch(plan([1, groups, 1, t], mask));
         p.input_shape.insert(0, 1);
         p.output_shapes[0].insert(0, 1);
-        crate::import::simplify(&mut p);
+        crate::import::simplify(&mut p, &mut Default::default());
         assert!(
             p.steps[1..4]
                 .iter()

@@ -9,8 +9,14 @@ use prost::{
 
 #[derive(Clone, Debug, Default)]
 pub struct Initializer {
-    tensor: Tensor,
-    raw_floats: Vec<f32>,
+    pub(crate) tensor: Tensor,
+    pub(crate) raw_floats: Vec<f32>,
+    // Number of bytes remaining in the decoder at the start of raw_data,
+    // and its length. Used only while opening the original ONNX source.
+    pub(crate) raw_span: Option<(usize, usize)>,
+    // These are populated only by the importer, never by the wire decoder.
+    pub(crate) resident: bool,
+    pub(crate) table: Option<std::sync::Arc<crate::import::Table>>,
     #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
     pub(crate) cuda_slot: Option<std::sync::Arc<std::sync::OnceLock<usize>>>,
 }
@@ -36,6 +42,28 @@ fn initializer_capacity(dims: &[i64], len: usize) -> usize {
 }
 
 impl Initializer {
+    pub(crate) fn template(&mut self) -> Self {
+        if self.raw_span.is_none() {
+            return self.clone();
+        }
+        let data = std::mem::take(&mut self.raw_floats);
+        let copy = self.clone();
+        self.raw_floats = data;
+        copy
+    }
+
+    pub(crate) fn release(&mut self) {
+        self.raw_span = None;
+        self.resident = true;
+        self.raw_floats = Vec::new();
+        self.tensor.floats = Vec::new();
+        self.tensor.raw = Default::default();
+        #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
+        {
+            self.cuda_slot = None;
+        }
+    }
+
     pub(crate) fn read_words(data: &mut impl Buf, values: &mut Vec<f32>) {
         while data.has_remaining() {
             let words = data.chunk().as_chunks::<4>().0;
@@ -52,6 +80,7 @@ impl Initializer {
     #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
     pub(crate) fn replace_raw_matrix(&mut self) -> Option<(usize, usize)> {
         self.raw_floats = Vec::new(); // Last raw_data wins, including a streamed replacement.
+        self.raw_span = None;
         self.matrix_dims()
     }
 
@@ -123,6 +152,7 @@ impl Message for Initializer {
     ) -> Result<(), DecodeError> {
         if tag == 9 {
             self.raw_floats = Vec::new(); // Last raw_data field wins.
+            self.raw_span = None;
         }
         if tag != 9 || wire != WireType::LengthDelimited || self.tensor.dtype != 1 {
             return self.tensor.merge_field(tag, wire, buf, ctx);
@@ -138,6 +168,10 @@ impl Message for Initializer {
             return Ok(());
         }
         self.tensor.raw = Default::default();
+        // Small constants are cheaper to retain than to seek back to.
+        if bytes >= 64 * 1024 {
+            self.raw_span = Some((buf.remaining(), bytes));
+        }
         let mut data = buf.take(bytes);
         let capacity = initializer_capacity(&self.tensor.dims, bytes / 4);
         let mut values = Vec::with_capacity(crate::arena::weight_capacity(capacity));
@@ -154,12 +188,7 @@ impl Message for Initializer {
         self.tensor.encoded_len() + float::encoded_len_packed(9, &self.raw_floats)
     }
     fn clear(&mut self) {
-        self.tensor.clear();
-        self.raw_floats.clear();
-        #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
-        {
-            self.cuda_slot = None;
-        }
+        *self = Self::default();
     }
 }
 

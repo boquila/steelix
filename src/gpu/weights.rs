@@ -1,0 +1,445 @@
+//! Device-local immutable weights. Only the session being resized can
+//! use this queue, and only while its previous executable is idle.
+use super::{DeviceContext, Op, Plan, Result, Schedule, w, winograd};
+use crate::backend::{BatchWeights as Candidates, Repack};
+use anyhow::{Context, ensure};
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+pub(crate) struct BatchWeights {
+    pub(super) context: DeviceContext,
+    weights: HashMap<usize, Region>,
+}
+
+#[derive(Clone)]
+pub(super) struct Region {
+    pub buffer: w::Buffer,
+    pub offset: u64,
+    pub bytes: u64,
+    filter: Option<[usize; 2]>,
+}
+
+impl Region {
+    pub(super) fn binding(&self) -> w::BindingResource<'_> {
+        w::BindingResource::Buffer(w::BufferBinding {
+            buffer: &self.buffer,
+            offset: self.offset,
+            size: w::BufferSize::new(self.bytes),
+        })
+    }
+}
+
+// Keys are logical slots until the portable allocator compacts them.
+#[derive(Default)]
+pub(super) struct Bindings(BTreeMap<usize, (usize, Region)>);
+
+struct Upload {
+    id: usize,
+    slot: usize,
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    offset: u64,
+    bytes: u64,
+    filter: Option<[usize; 2]>,
+}
+
+impl Bindings {
+    pub(super) fn check(&self, p: &Plan) -> Result<()> {
+        for (i, slot) in p.slots.iter().enumerate() {
+            if slot.size > 0 && slot.initial.as_ref().is_some_and(Vec::is_empty) {
+                ensure!(self.0.contains_key(&i), Repack);
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn get(&self, slot: usize) -> Option<&Region> {
+        self.0.get(&slot).map(|(_, region)| region)
+    }
+
+    pub(super) fn prepare(
+        p: &mut Plan,
+        schedule: &mut Schedule,
+        candidates: Option<&Candidates<'_>>,
+        context: &DeviceContext,
+    ) -> Result<Self> {
+        let mut bindings = Self::default();
+        let Some(candidates) = candidates.filter(|w| !w.slots.is_empty()) else {
+            return Ok(bindings);
+        };
+        let limits = context.1.limits();
+        let alignment = u64::from(limits.min_storage_buffer_offset_alignment);
+        let mut pending = Vec::new();
+        let mut total = 0u64;
+        let mut filters = HashMap::new();
+        let mut unstable = HashSet::new();
+        for (i, step) in p.steps.iter().enumerate() {
+            if let Op::Conv(c) = step.op {
+                filters.insert(step.src[1], (i, c));
+            }
+            if let Op::MatMul { k, n, .. } = step.op {
+                // A larger row count can enable one of the compact
+                // representations even when the first batch used FP32.
+                for &slot in &step.src[1..] {
+                    if let Some(data) = p.slots[slot].initial.as_deref()
+                        && !data.is_empty()
+                        && ((super::projection::dense(k, n)
+                            && super::bfloat::exact(&p.slots[slot], k * n))
+                            || super::band::columns(k, n, data).is_some())
+                    {
+                        unstable.insert(slot);
+                    }
+                }
+            }
+        }
+        for &i in schedule.bands.iter().chain(&schedule.bfloat) {
+            unstable.extend(&p.steps[i].src[1..]);
+        }
+        let mut seen = HashSet::new();
+        for &(id, slot) in candidates.slots {
+            if !seen.insert(slot) {
+                continue;
+            }
+            let weight = &mut p.slots[slot];
+            let Some(data) = &weight.initial else {
+                continue;
+            };
+            if weight.size == 0 {
+                continue;
+            }
+            if data.is_empty() {
+                let region = candidates
+                    .previous
+                    .gpu
+                    .as_ref()
+                    .and_then(|w| w.weights.get(&id))
+                    .context(Repack)?;
+                if let Some([k, n]) = region.filter {
+                    let &(i, c) = filters.get(&slot).context(Repack)?;
+                    ensure!(
+                        weight.size == 9 * k * n
+                            && [c.input[3], c.output[3]] == [k, n]
+                            && p.steps[i].src.len() == 3
+                            && winograd::eligible(c),
+                        Repack
+                    );
+                    schedule.winograd.push(i);
+                    weight.size = 16 * k * n;
+                }
+                ensure!(region.bytes == weight.size as u64 * 4, Repack);
+                bindings.0.insert(slot, (id, region.clone()));
+                continue;
+            }
+            // Banded and bfloat projections can switch format at a row
+            // threshold. Leave the original available for those matrices.
+            if unstable.contains(&slot) {
+                continue;
+            }
+            ensure!(data.len() == weight.size, Repack);
+            let mut filter = None;
+            if let Some(&(i, c)) = filters.get(&slot) {
+                // Padding behavior depends on finite coefficients.
+                if data.iter().any(|x| !x.is_finite()) {
+                    continue;
+                }
+                if schedule.winograd.contains(&i) {
+                    if !winograd::stable(c) {
+                        continue;
+                    }
+                    filter = Some([c.input[3], c.output[3]]);
+                } else if winograd::may_expand(c) {
+                    continue;
+                }
+            }
+            let words = filter.map_or(weight.size, |[k, n]| 16 * k * n);
+            let bytes = words as u64 * 4;
+            if bytes > limits.max_storage_buffer_binding_size
+                || words > crate::backend::MAX_ELEMENTS
+            {
+                continue;
+            }
+            pending.push(Upload {
+                id,
+                slot,
+                #[cfg(any(target_os = "linux", target_os = "windows"))]
+                offset: total,
+                bytes,
+                filter,
+            });
+            total = (total + bytes).next_multiple_of(alignment);
+        }
+        schedule.winograd.sort_unstable();
+        if pending.is_empty() {
+            return Ok(bindings);
+        }
+        bindings.upload(p, context, pending, total)?;
+        Ok(bindings)
+    }
+
+    fn upload(
+        &mut self,
+        p: &mut Plan,
+        context: &DeviceContext,
+        pending: Vec<Upload>,
+        _total: u64,
+    ) -> Result<()> {
+        let device = &context.1;
+        let usage =
+            w::BufferUsages::STORAGE | w::BufferUsages::COPY_SRC | w::BufferUsages::COPY_DST;
+        #[cfg(not(target_family = "wasm"))]
+        let scope = super::ErrorScopes::new(device);
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
+        if context.0.get_info().backend == w::Backend::Vulkan
+            && _total <= device.limits().max_buffer_size
+        {
+            // A dedicated immutable buffer keeps an old plan's scratch
+            // allocations out of the next batch's working set.
+            let buffer = device.create_buffer(&w::BufferDescriptor {
+                label: None,
+                size: _total,
+                usage,
+                mapped_at_creation: false,
+            });
+            scope.check()?;
+            let scope = super::ErrorScopes::new(device);
+            let upload = pending.into_iter().map(|u| {
+                let slot = &mut p.slots[u.slot];
+                let data = std::mem::take(slot.initial.as_mut().unwrap());
+                slot.size = u.bytes as usize / 4;
+                self.insert(&u, buffer.clone(), u.offset);
+                (u.offset, (u.filter, data))
+            });
+            super::upload::weights(
+                device,
+                &context.2,
+                &buffer,
+                _total,
+                upload,
+                |(filter, data), scratch| {
+                    if let Some(shape) = filter {
+                        winograd::expand_into(*shape, data, scratch)?;
+                        Ok(bytemuck::cast_slice(scratch))
+                    } else {
+                        Ok(bytemuck::cast_slice(data))
+                    }
+                },
+            )?;
+            return scope.check();
+        }
+        let mut scratch = Vec::new();
+        for u in pending {
+            let slot = &mut p.slots[u.slot];
+            let values = std::mem::take(slot.initial.as_mut().unwrap());
+            let data = if let Some(shape) = u.filter {
+                winograd::expand_into(shape, &values, &mut scratch)?;
+                scratch.as_slice()
+            } else {
+                &values
+            };
+            let buffer = super::initialized(device, usage, bytemuck::cast_slice(data))?;
+            slot.size = data.len();
+            self.insert(&u, buffer, 0);
+        }
+        #[cfg(not(target_family = "wasm"))]
+        scope.check()?;
+        Ok(())
+    }
+
+    fn insert(&mut self, u: &Upload, buffer: w::Buffer, offset: u64) {
+        self.0.insert(
+            u.slot,
+            (
+                u.id,
+                Region {
+                    buffer,
+                    offset,
+                    bytes: u.bytes,
+                    filter: u.filter,
+                },
+            ),
+        );
+    }
+
+    // Plan::reuse places live constants first in their original order.
+    // Unused constants have already been released by release_unused.
+    pub(super) fn remap(&mut self, p: &Plan) {
+        if self.0.is_empty() {
+            return;
+        }
+        let mut entries = std::mem::take(&mut self.0);
+        for (new, (old, _)) in p
+            .slots
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.initial.is_some())
+            .enumerate()
+        {
+            if let Some(value) = entries.remove(&old) {
+                self.0.insert(new, value);
+            }
+        }
+        debug_assert!(entries.is_empty());
+    }
+
+    pub(super) fn retain(self, candidates: &mut Candidates<'_>, context: DeviceContext) {
+        let weights = self
+            .0
+            .into_values()
+            .map(|(id, region)| {
+                candidates.reuse(id);
+                (id, region)
+            })
+            .collect();
+        candidates.next.gpu = Some(BatchWeights { context, weights });
+    }
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+#[test]
+#[ignore = "requires a WGPU adapter"]
+fn resize_rebinds_original_device_regions() -> Result<()> {
+    use crate::backend::{Backend, BatchState, ImportedPlan, Slot, Step};
+    use crate::{Tensor, gpu::Wgpu};
+
+    // Two equal-size matrices deliberately trade slots. The stable IDs
+    // must keep each binding and its byte offset attached to its values.
+    let mut previous = BatchState::default();
+    for batch in [1, 4, 2] {
+        let len = batch * 2;
+        let active = || Slot {
+            size: len,
+            initial: None,
+        };
+        let matrix = |scale| Slot {
+            size: 4,
+            initial: Some(if batch == 1 {
+                vec![scale, 0., 0., scale]
+            } else {
+                Vec::new()
+            }),
+        };
+        let slots = if batch == 4 {
+            [(7, 3), (9, 1)]
+        } else {
+            [(7, 1), (9, 3)]
+        };
+        let mul = |weight, dst| Step {
+            op: Op::MatMul {
+                m: batch,
+                k: 2,
+                n: 2,
+            },
+            src: vec![0, weight],
+            dst,
+            len,
+        };
+        let plan = Plan {
+            slots: vec![active(), matrix(2.), active(), matrix(3.), active()],
+            steps: vec![mul(slots[0].1, 2), mul(slots[1].1, 4)],
+            input: 0,
+            outputs: vec![2, 4],
+            input_shape: vec![batch, 2],
+            output_shapes: vec![vec![batch, 2]; 2],
+        };
+        let mut next = BatchState::default();
+        let mut runner = Wgpu.compile_batch(
+            ImportedPlan(plan),
+            &mut Candidates {
+                slots: &slots,
+                previous: &previous,
+                next: &mut next,
+            },
+        )?;
+        let weights = &next.gpu.as_ref().unwrap().weights;
+        assert_eq!(weights.len(), 2);
+        if let Some(old) = &previous.gpu {
+            for (&id, region) in weights {
+                assert_eq!(old.weights[&id].buffer, region.buffer);
+                assert_eq!(old.weights[&id].offset, region.offset);
+            }
+        }
+        let output = || Tensor::from_array(([batch, 2], vec![0.; len]));
+        let mut outputs = [output()?, output()?];
+        runner.run(&vec![1.; len], &mut outputs)?;
+        assert_eq!(outputs[0].as_slice(), vec![2.; len]);
+        assert_eq!(outputs[1].as_slice(), vec![3.; len]);
+        previous = next;
+    }
+    Ok(())
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+#[test]
+#[ignore = "requires a WGPU adapter"]
+fn resize_reuses_expanded_filters() -> Result<()> {
+    use crate::backend::{Activation, Backend, BatchState, Conv, ImportedPlan, Slot, Step};
+    use crate::{Tensor, gpu::Wgpu};
+
+    let (k, n) = (32, 128);
+    let mut previous = BatchState::default();
+    for batch in [1, 3] {
+        let c = Conv {
+            input: [batch, 8, 8, k],
+            output: [batch, 8, 8, n],
+            kernel: [3, 3],
+            stride: [1, 1],
+            pad: [1, 1],
+            groups: 1,
+            activation: Activation::Identity,
+        };
+        let mut data = Vec::new();
+        if batch == 1 {
+            data.resize(9 * k * n, 0.);
+            data[4 * k * n..][..n].fill(1.);
+        }
+        let len = c.output.iter().product();
+        let plan = Plan {
+            slots: vec![
+                Slot {
+                    size: c.input.iter().product(),
+                    initial: None,
+                },
+                Slot {
+                    size: 9 * k * n,
+                    initial: Some(data),
+                },
+                Slot {
+                    size: n,
+                    initial: Some(vec![1.; n]),
+                },
+                Slot {
+                    size: len,
+                    initial: None,
+                },
+            ],
+            steps: vec![Step {
+                op: Op::Conv(c),
+                src: vec![0, 1, 2],
+                dst: 3,
+                len,
+            }],
+            input: 0,
+            outputs: vec![3],
+            input_shape: c.input.to_vec(),
+            output_shapes: vec![c.output.to_vec()],
+        };
+        let mut next = BatchState::default();
+        let mut runner = Wgpu.compile_batch(
+            ImportedPlan(plan),
+            &mut Candidates {
+                slots: &[(5, 1)],
+                previous: &previous,
+                next: &mut next,
+            },
+        )?;
+        let region = &next.gpu.as_ref().unwrap().weights[&5];
+        assert_eq!(region.filter, Some([k, n]));
+        assert_eq!(region.bytes, (16 * k * n * 4) as u64);
+        if let Some(old) = &previous.gpu {
+            assert_eq!(old.weights[&5].buffer, region.buffer);
+        }
+        let mut outputs = [Tensor::from_array((c.output, vec![0.; len]))?];
+        runner.run(&vec![2.; c.input.iter().product()], &mut outputs)?;
+        assert!(outputs[0].as_slice().iter().all(|&x| x == 3.));
+        previous = next;
+    }
+    Ok(())
+}

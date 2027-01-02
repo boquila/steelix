@@ -1,13 +1,12 @@
 use crate::{
     Result,
-    backend::{Backend, Executable},
+    backend::{Backend, BatchFactory, BatchState, BatchWeights, Executable},
     cpu::Cpu,
     import,
     onnx::Model,
     value::{ElementType, Outlet, Tensor, TensorData, TensorRef},
 };
 use anyhow::{Context, ensure};
-use prost::Message;
 pub(crate) mod batch;
 mod branch;
 pub(crate) use branch::Branches;
@@ -17,8 +16,7 @@ mod padded;
 mod resize;
 pub use inspect::{Dimension, ModelInfo, ModelMetadata, TensorInfo};
 pub use padded::PaddedSession;
-#[cfg(all(feature = "wgpu", target_family = "wasm"))]
-pub(crate) use resize::MemoryModel;
+pub(crate) use resize::{BatchModel, ModelReader};
 use std::{collections::HashMap, fs::File, ops::Index, path::Path};
 
 fn open_model(path: &Path) -> Result<File> {
@@ -44,7 +42,7 @@ pub struct SessionBuilder {
     shape: Option<Vec<usize>>,
     shapes: HashMap<String, Vec<usize>>,
     batch: Option<usize>,
-    pub(crate) retain_bytes: bool,
+    builtin: bool,
 }
 impl SessionBuilder {
     /// Choose an execution backend. The default is [Cpu].
@@ -53,6 +51,16 @@ impl SessionBuilder {
         {
             // Only the built-in backend accepts device-resident initializers.
             self.cuda_file = (&backend as &dyn std::any::Any).is::<crate::cuda::Cuda>();
+        }
+        let kind = &backend as &dyn std::any::Any;
+        self.builtin = kind.is::<Cpu>();
+        #[cfg(all(feature = "wgpu", not(target_family = "wasm")))]
+        {
+            self.builtin |= kind.is::<crate::gpu::Wgpu>();
+        }
+        #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
+        {
+            self.builtin |= self.cuda_file;
         }
         self.backend = Box::new(backend);
         self
@@ -79,82 +87,88 @@ impl SessionBuilder {
         self.batch = Some(batch);
         self
     }
-    /// Keep a copy of the ONNX bytes and any external weights for
-    /// [Session::set_batch_size] when loading from memory. File-backed
-    /// sessions can already resize without keeping a copy in RAM.
-    pub fn retain_model_bytes(mut self) -> Self {
-        self.retain_bytes = true;
-        self
-    }
 
     /// Load a trusted ONNX file. External weights resolve relative to the file.
     pub fn commit_from_file(self, path: impl AsRef<Path>) -> Result<Session> {
-        let file = open_model(path.as_ref())?;
-        let files = import::ModelFiles::new(path.as_ref())?;
-        let factory = self.backend.batch_factory();
-        let mut session = self.load_file(file, &files)?;
-        session.resize = factory.map(|f| resize::Resize::file(f, files));
-        Ok(session)
+        let path = path.as_ref();
+        let mut file = open_model(path)?;
+        let stamp = |file: &File| -> Result<_> {
+            let meta = file.metadata()?;
+            Ok((meta.len(), meta.modified().ok()))
+        };
+        let original = stamp(&file)?;
+        let result = self.load_file(path, &mut file)?;
+        ensure!(stamp(&file)? == original, "model changed during loading");
+        Ok(result)
     }
-    fn load_file(self, mut file: File, files: &import::ModelFiles) -> Result<Session> {
-        files.check("", &file)?;
+
+    fn load_file(self, _path: &Path, file: &mut File) -> Result<Session> {
+        let factory = self.backend.batch_factory();
         #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
-        let weights = Some(import::Weights::Directory(files));
+        let weights = Some(import::Weights::Directory(
+            _path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(Path::new(".")),
+        ));
         #[cfg(all(target_family = "wasm", target_os = "unknown"))]
         let weights = None;
         #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
         // Smaller files can finish decoding while the CUDA context opens.
         if self.cuda_file && file.metadata()?.len() >= 384 * 1024 * 1024 {
-            let decoder: crate::cuda::StreamModel = blocks::decode(&mut file)?;
+            let decoder: crate::cuda::StreamModel = blocks::decode(file)?;
             if let Some((model, backend)) = decoder.finish() {
                 let mut builder = self;
                 builder.backend = backend;
-                let mut first = Some(model);
-                return builder.commit(
-                    || first.take().map_or_else(|| blocks::decode(&mut file), Ok),
-                    weights,
-                );
+                return builder.commit(ModelReader::File(file), weights, factory, Some(model));
             }
         }
-        self.commit(|| blocks::decode(&mut file), weights)
+        self.commit(ModelReader::File(file), weights, factory, None)
     }
     /// Load a trusted ONNX model with embedded weights.
     pub fn commit_from_memory(self, bytes: &[u8]) -> Result<Session> {
         self.commit_from_memory_with_weights(bytes, &[])
     }
     /// Load external weights by relative ONNX path. Use forward slashes on all
-    /// platforms. The source bytes are copied only with [Self::retain_model_bytes].
+    /// platforms.
     pub fn commit_from_memory_with_weights(
         self,
         bytes: &[u8],
         weights: &[(&str, &[u8])],
     ) -> Result<Session> {
-        let factory = self
-            .retain_bytes
-            .then(|| self.backend.batch_factory())
-            .flatten();
-        let mut session = self.commit(
-            || Ok(Model::decode(bytes)?),
+        let factory = self.backend.batch_factory();
+        self.commit(
+            ModelReader::Memory(bytes),
             Some(import::Weights::Memory(weights)),
-        )?;
-        if !session.inputs.native {
-            session.resize = factory.map(|f| resize::Resize::memory(f, bytes, weights));
-        }
-        Ok(session)
+            factory,
+            None,
+        )
     }
+
     fn commit(
         mut self,
-        read: impl FnMut() -> Result<Model>,
+        read: ModelReader<'_>,
         weights: Option<import::Weights<'_>>,
+        factory: Option<BatchFactory>,
+        streamed: Option<Model>,
     ) -> Result<Session> {
         let workspace = self.backend.image_workspace();
         let limit = self.backend.image_input_limit();
         if let Some(ready) = self.backend.prepare() {
             self.backend = ready;
         }
-        let (mut session, metadata) =
-            self.compile(self.backend.as_ref(), read, weights, workspace, limit)?;
+        let (mut session, metadata, source, state) = self.compile(
+            self.backend.as_ref(),
+            read,
+            weights,
+            (workspace, limit),
+            streamed,
+            factory.is_some(),
+        )?;
         session.metadata = metadata;
+        if let Some((factory, source)) = factory.zip(source) {
+            session.resize = Some(resize::Resize::new(factory, source, state));
+        }
         Ok(session)
     }
 
@@ -163,12 +177,13 @@ impl SessionBuilder {
     pub(crate) fn compile<C: Compiler>(
         &self,
         compiler: C,
-        mut read: impl FnMut() -> Result<Model>,
+        mut read: ModelReader<'_>,
         weights: Option<import::Weights<'_>>,
-        workspace: u64,
-        limit: usize,
-    ) -> Result<(C::Session, ModelMetadata)> {
-        let mut model = read()?;
+        (workspace, limit): (u64, usize),
+        streamed: Option<Model>,
+        capture: bool,
+    ) -> Result<Compiled<C::Session>> {
+        let mut model = streamed.map_or_else(|| read.decode(), Ok)?;
         if crate::dynamic::required(&model) {
             ensure!(
                 self.batch.is_none(),
@@ -176,21 +191,111 @@ impl SessionBuilder {
             );
             let metadata = ModelMetadata::take(&mut model);
             let session = compiler.dynamic(model, self.shape.as_deref(), &self.shapes)?;
-            return Ok((session, metadata));
+            return Ok((session, metadata, None, BatchState::default()));
         }
-        let tile = self
-            .batch
-            .filter(|&b| b > 2 && limit != 0)
-            .and_then(|b| batch::input_tile(&model, b, limit));
+        let tile = self.input_tile(&model, limit);
+        let source = if capture {
+            Some(BatchModel::capture(&mut model)?)
+        } else {
+            None
+        };
+        let mut opening = import::Opening::new(weights, source)?;
         let mut first = Some(model);
-        self.specialize(
-            || first.take().map_or_else(&mut read, Ok),
-            weights,
+        let (session, metadata, state) = self.compile_fixed(
+            compiler,
+            || first.take().map_or_else(|| read.decode(), Ok),
+            Some(&mut opening),
+            &BatchState::default(),
             workspace,
             tile,
-            |graph, repeats| compiler.fixed(graph, repeats),
-            C::switch,
+        )?;
+        let mut source = opening.finish(&state)?;
+        if let Some(source) = &mut source {
+            source.restore(read)?;
+        }
+        Ok((session, metadata, source, state))
+    }
+
+    pub(crate) fn recompile<C: Compiler>(
+        &self,
+        compiler: C,
+        source: &BatchModel,
+        previous: &BatchState,
+        workspace: u64,
+        limit: usize,
+    ) -> Result<(C::Session, ModelMetadata, BatchState)> {
+        self.compile_fixed(
+            compiler,
+            || Ok(source.0.clone()),
+            None,
+            previous,
+            workspace,
+            self.input_tile(&source.0, limit),
         )
+    }
+
+    fn input_tile(&self, model: &Model, limit: usize) -> Option<usize> {
+        self.batch
+            .filter(|&b| b > 2 && limit != 0)
+            .and_then(|b| batch::input_tile(model, b, limit))
+    }
+
+    fn compile_fixed<C: Compiler>(
+        &self,
+        compiler: C,
+        read: impl FnMut() -> Result<Model>,
+        opening: Option<&mut import::Opening<'_>>,
+        previous: &BatchState,
+        workspace: u64,
+        tile: Option<usize>,
+    ) -> Result<(C::Session, ModelMetadata, BatchState)> {
+        let mut state = BatchState::default();
+        let (result, metadata) = self.specialize(
+            read,
+            opening,
+            workspace,
+            tile,
+            |mut graph, repeats| {
+                let mut slots = if self.builtin {
+                    std::mem::take(&mut graph.weights)
+                } else {
+                    Vec::new()
+                };
+                // Unbound resident constants must never reach an ordinary compiler.
+                if !previous.reused.is_empty() {
+                    slots.sort_unstable();
+                    ensure!(
+                        previous
+                            .reused
+                            .iter()
+                            .all(|i| slots.binary_search_by_key(i, |&(id, _)| id).is_ok()),
+                        crate::backend::Repack
+                    );
+                }
+                let mut next = BatchState::default();
+                let built = compiler.fixed(
+                    graph,
+                    repeats,
+                    &mut BatchWeights {
+                        slots: &slots,
+                        previous,
+                        next: &mut next,
+                    },
+                )?;
+                next.reused.sort_unstable();
+                ensure!(
+                    previous
+                        .reused
+                        .iter()
+                        .all(|i| next.reused.binary_search(i).is_ok()),
+                    crate::backend::Repack
+                );
+                state = next;
+                Ok(built)
+            },
+            C::switch,
+        )?;
+        Ok((result, metadata, state))
     }
 
     fn typed(mut session: Session) -> Session {
@@ -214,10 +319,10 @@ impl SessionBuilder {
     pub(crate) fn specialize<T>(
         &self,
         mut read: impl FnMut() -> Result<Model>,
-        weights: Option<import::Weights<'_>>,
+        mut opening: Option<&mut import::Opening<'_>>,
         workspace: u64,
         tile: Option<usize>,
-        build: impl Fn(import::Loaded, usize) -> Result<T>,
+        mut build: impl FnMut(import::Loaded, usize) -> Result<T>,
         switch: impl FnOnce(Branches<T>) -> Result<T>,
     ) -> Result<(T, ModelMetadata)> {
         let mut metadata = ModelMetadata::default();
@@ -229,7 +334,7 @@ impl SessionBuilder {
                     model,
                     self.shape.clone(),
                     self.batch.zip(batch),
-                    weights,
+                    opening.as_deref_mut(),
                     &self.shapes,
                     choice,
                 )
@@ -311,15 +416,21 @@ impl SessionBuilder {
         Ok((session, metadata))
     }
 
-    fn build(backend: &dyn Backend, graph: import::Loaded) -> Result<Session> {
+    fn build(
+        backend: &dyn Backend,
+        graph: import::Loaded,
+        weights: &mut BatchWeights<'_>,
+    ) -> Result<Session> {
         let conditional = graph.conditional;
         let (plan, inputs, outputs) = graph.into_parts();
         let execution_batch = inputs.outlets[0].shape().first().copied().unwrap_or(1);
         let plan = crate::backend::ImportedPlan(plan);
         let exec = if conditional {
             backend.compile_branch(plan)?
-        } else {
+        } else if weights.slots.is_empty() {
             backend.compile_imported(plan)?
+        } else {
+            backend.compile_batch(plan, weights)?
         };
         // Converting an integer or boolean result requires writable scratch.
         let values = if exec.lends_outputs()
@@ -343,6 +454,8 @@ impl SessionBuilder {
     }
 }
 
+type Compiled<T> = (T, ModelMetadata, Option<Box<BatchModel>>, BatchState);
+
 // This contract is resolved at load time. Inference still uses the original
 // native executable or the browser's asynchronous WebGPU runner.
 pub(crate) trait Compiler {
@@ -354,7 +467,12 @@ pub(crate) trait Compiler {
         shape: Option<&[usize]>,
         shapes: &HashMap<String, Vec<usize>>,
     ) -> Result<Self::Session>;
-    fn fixed(&self, graph: import::Loaded, repeats: usize) -> Result<Self::Session>;
+    fn fixed(
+        &self,
+        graph: import::Loaded,
+        repeats: usize,
+        weights: &mut BatchWeights<'_>,
+    ) -> Result<Self::Session>;
     fn switch(branches: Branches<Self::Session>) -> Result<Self::Session>;
 }
 
@@ -384,8 +502,13 @@ impl Compiler for &dyn Backend {
         })
     }
 
-    fn fixed(&self, graph: import::Loaded, repeats: usize) -> Result<Session> {
-        let single = SessionBuilder::build(*self, graph)?;
+    fn fixed(
+        &self,
+        graph: import::Loaded,
+        repeats: usize,
+        weights: &mut BatchWeights<'_>,
+    ) -> Result<Session> {
+        let single = SessionBuilder::build(*self, graph, weights)?;
         if repeats == 1 {
             return Ok(SessionBuilder::typed(single));
         }
@@ -439,7 +562,7 @@ impl Session {
             shape: None,
             shapes: HashMap::new(),
             batch: None,
-            retain_bytes: false,
+            builtin: true,
         }
     }
     /// Model and graph metadata, available without reopening the file.
@@ -869,6 +992,12 @@ impl Index<&str> for SessionOutputs<'_> {
 
 struct Independent(Session);
 impl Executable for Independent {
+    fn batch_slots(&mut self, access: crate::backend::BatchAccess) -> Option<&mut [Vec<f32>]> {
+        self.0.exec.batch_slots(access)
+    }
+    fn take_batch_weights(&mut self, old: &mut dyn Executable, state: &BatchState) {
+        self.0.exec.take_batch_weights(old, state);
+    }
     fn device_name(&self) -> &str {
         self.0.device_name()
     }
@@ -898,6 +1027,12 @@ struct TypedOutputs {
 }
 
 impl Executable for TypedOutputs {
+    fn batch_slots(&mut self, access: crate::backend::BatchAccess) -> Option<&mut [Vec<f32>]> {
+        self.inner.batch_slots(access)
+    }
+    fn take_batch_weights(&mut self, old: &mut dyn Executable, state: &BatchState) {
+        self.inner.take_batch_weights(old, state);
+    }
     fn device_name(&self) -> &str {
         self.inner.device_name()
     }

@@ -2,6 +2,7 @@
 use super::{ImportedPlan, Result, Runner, Tensor, Wgpu, w};
 use crate::{
     Session,
+    backend::{BatchState, BatchWeights},
     dynamic::gpu::Gpu,
     onnx::Model,
     session::{self, ModelMetadata, SessionBuilder, SessionInputs, SessionOutputs},
@@ -9,7 +10,6 @@ use crate::{
 };
 use anyhow::{Context, ensure};
 use futures_channel::oneshot;
-use prost::Message;
 
 /// A browser WebGPU session with the same model inputs and outputs as [Session].
 pub struct WebGpuSession {
@@ -19,7 +19,8 @@ pub struct WebGpuSession {
     metadata: ModelMetadata,
     repeats: usize,
     runner: Program,
-    source: Option<Box<session::MemoryModel>>,
+    source: Option<Box<session::BatchModel>>,
+    state: BatchState,
 }
 
 enum Program {
@@ -49,6 +50,25 @@ impl SessionBuilder {
         bytes: &[u8],
         weights: &[(&str, &[u8])],
     ) -> Result<WebGpuSession> {
+        let context = Self::open_webgpu().await?;
+        let scope = super::ErrorScopes::new(&context.1);
+        let result = self.compile(
+            context,
+            session::ModelReader::Memory(bytes),
+            Some(crate::import::Weights::Memory(weights)),
+            (w::Limits::default().max_storage_buffer_binding_size, 0),
+            None,
+            true,
+        );
+        scope.finish().await?;
+        let (mut session, metadata, source, state) = result?;
+        session.metadata = metadata;
+        session.source = source;
+        session.state = state;
+        Ok(session)
+    }
+
+    async fn open_webgpu() -> Result<super::DeviceContext> {
         let instance = w::Instance::new(w::InstanceDescriptor::new_without_display_handle());
         let adapter = instance
             .request_adapter(&Default::default())
@@ -71,21 +91,7 @@ impl SessionBuilder {
                 ..Default::default()
             })
             .await?;
-        let scope = super::ErrorScopes::new(&device);
-        let result = self.compile(
-            (adapter, device, queue),
-            || Ok(Model::decode(bytes)?),
-            Some(crate::import::Weights::Memory(weights)),
-            w::Limits::default().max_storage_buffer_binding_size,
-            0,
-        );
-        scope.finish().await?;
-        let (mut session, metadata) = result?;
-        session.metadata = metadata;
-        if self.retain_bytes && !matches!(session.runner, Program::Dynamic(_)) {
-            session.source = Some(Box::new(session::MemoryModel::new(bytes, weights)));
-        }
-        Ok(session)
+        Ok((adapter, device, queue))
     }
 }
 
@@ -107,16 +113,22 @@ impl session::Compiler for super::DeviceContext {
             repeats: 1,
             runner: Program::Dynamic(gpu),
             source: None,
+            state: BatchState::default(),
         })
     }
 
-    fn fixed(&self, graph: crate::import::Loaded, repeats: usize) -> Result<WebGpuSession> {
+    fn fixed(
+        &self,
+        graph: crate::import::Loaded,
+        repeats: usize,
+        weights: &mut BatchWeights<'_>,
+    ) -> Result<WebGpuSession> {
         let (plan, mut inputs, mut outputs) = graph.into_parts();
         if repeats > 1 {
             inputs.outlets = session::expand(&inputs.outlets, repeats)?;
             outputs = session::expand(&outputs, repeats)?;
         }
-        let runner = Wgpu::imported(ImportedPlan(plan), || Ok(self.clone()))?;
+        let runner = Wgpu::import_batch(ImportedPlan(plan), || Ok(self.clone()), Some(weights))?;
         let values = outputs
             .iter()
             .map(|o| {
@@ -132,6 +144,7 @@ impl session::Compiler for super::DeviceContext {
             repeats,
             runner: Program::Direct(runner),
             source: None,
+            state: BatchState::default(),
             metadata: ModelMetadata::default(),
         })
     }
@@ -146,13 +159,13 @@ impl session::Compiler for super::DeviceContext {
             metadata: ModelMetadata::default(),
             runner: Program::If(Box::new(branches)),
             source: None,
+            state: BatchState::default(),
         })
     }
 }
 
 impl WebGpuSession {
-    /// Change the batch as in [Session::set_batch_size]. Load with
-    /// [SessionBuilder::retain_model_bytes] to allow recompilation.
+    /// Change the batch as in [Session::set_batch_size].
     pub async fn set_batch_size(&mut self, batch: usize) -> Result<()> {
         if !self.inputs.needs_resize(batch)? {
             return Ok(());
@@ -160,17 +173,29 @@ impl WebGpuSession {
         let model = self
             .source
             .as_ref()
-            .context("load with retain_model_bytes() to resize")?;
-        let mut next = self
-            .inputs
-            .at_batch(Session::builder(), batch)
-            .commit_webgpu_from_memory_with_weights(&model.bytes, &model.weights())
-            .await?;
+            .context("model cannot change batch size")?;
+        let context = match &self.state.gpu {
+            Some(previous) => previous.context.clone(),
+            None => SessionBuilder::open_webgpu().await?,
+        };
+        let scope = super::ErrorScopes::new(&context.1);
+        let result = self.inputs.at_batch(Session::builder(), batch).recompile(
+            context,
+            model,
+            &self.state,
+            w::Limits::default().max_storage_buffer_binding_size,
+            0,
+        );
+        scope.finish().await?;
+        let (mut next, metadata, state) = result?;
         ensure!(
             next.device_name() == self.device_name(),
             "batch resize changed the device"
         );
+        self.source.as_mut().unwrap().release(&state);
         next.source = self.source.take();
+        next.metadata = metadata;
+        next.state = state;
         *self = next;
         Ok(())
     }

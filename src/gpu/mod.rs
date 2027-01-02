@@ -17,6 +17,8 @@ mod runs;
 mod shader;
 #[cfg(not(target_family = "wasm"))]
 pub(crate) mod upload;
+mod weights;
+pub(crate) use weights::BatchWeights;
 #[cfg(target_family = "wasm")]
 mod web;
 mod winograd;
@@ -387,6 +389,22 @@ impl Backend for Wgpu {
         opening::start()
     }
 
+    fn prepare_batch(&self, state: &BatchState) -> Option<Box<dyn Backend>> {
+        if state.gpu.is_some() {
+            None
+        } else {
+            self.prepare()
+        }
+    }
+
+    fn compile_batch(
+        &self,
+        plan: ImportedPlan,
+        weights: &mut crate::backend::BatchWeights<'_>,
+    ) -> Result<Box<dyn Executable>> {
+        Self::import_batch(plan, Self::open, Some(weights))
+    }
+
     fn compile(&self, p: &Plan) -> Result<Box<dyn Executable>> {
         Self::direct(p, Self::open)
     }
@@ -432,12 +450,28 @@ impl Wgpu {
             commands[i].kernel = Kernel::CheckedGather(&p.steps[i], width);
         }
         preserve_padding(&mut commands, &p.slots);
-        Ok(io.wrap(Self::portable(p, &commands, adapter, device, queue)?))
+        Ok(io.wrap(Self::portable(
+            p,
+            &commands,
+            adapter,
+            device,
+            queue,
+            &Default::default(),
+        )?))
     }
 
+    #[cfg(not(target_family = "wasm"))]
     fn imported(
+        plan: ImportedPlan,
+        open: impl FnOnce() -> Result<DeviceContext>,
+    ) -> Result<Compiled> {
+        Self::import_batch(plan, open, None)
+    }
+
+    fn import_batch(
         mut plan: ImportedPlan,
         open: impl FnOnce() -> Result<DeviceContext>,
+        weights: Option<&mut crate::backend::BatchWeights<'_>>,
     ) -> Result<Compiled> {
         rotary::fuse(&mut plan.0);
         crate::backend::attention::fuse(&mut plan.0);
@@ -451,7 +485,27 @@ impl Wgpu {
         schedule.winograd = winograd::prepare(&plan.0, &uses);
         schedule.bands = band::pack(&mut plan.0, &uses);
         schedule.bfloat = bfloat::pack(&mut plan.0, &uses, &schedule.stores);
-        let (adapter, device, queue) = open()?;
+        let context = match weights.as_ref().and_then(|w| w.previous.gpu.as_ref()) {
+            Some(previous) => previous.context.clone(),
+            None => open()?,
+        };
+        let mut shared =
+            weights::Bindings::prepare(&mut plan.0, &mut schedule, weights.as_deref(), &context)?;
+        // Never allow an unresolved marker to alias activation storage.
+        shared.check(&plan.0)?;
+        let runner = Self::finish(plan, schedule, context.clone(), &mut shared)?;
+        if let Some(weights) = weights {
+            shared.retain(weights, context);
+        }
+        Ok(runner)
+    }
+
+    fn finish(
+        mut plan: ImportedPlan,
+        schedule: Schedule,
+        (adapter, device, queue): DeviceContext,
+        shared: &mut weights::Bindings,
+    ) -> Result<Compiled> {
         #[cfg(any(target_os = "linux", target_os = "windows"))]
         let info = adapter.get_info();
         #[cfg(any(target_os = "linux", target_os = "windows"))]
@@ -462,7 +516,7 @@ impl Wgpu {
             let steps = std::mem::take(&mut plan.0.steps);
             let commands = schedule.clone().lower(&steps, &mut plan.0.slots);
             if let Some(exec) =
-                replay::compile(&mut plan.0, &commands, &device, &queue, &info.name)?
+                replay::compile(&mut plan.0, &commands, &device, &queue, &info.name, shared)?
             {
                 return Ok(exec);
             }
@@ -470,10 +524,11 @@ impl Wgpu {
             plan.0.steps = steps;
         }
         winograd::finish(&mut plan.0, &schedule.winograd)?;
+        shared.remap(&plan.0);
         let mut plan = plan.finish()?;
         let steps = std::mem::take(&mut plan.steps);
         let commands = schedule.lower(&steps, &mut plan.slots);
-        Self::portable(&plan, &commands, adapter, device, queue)
+        Self::portable(&plan, &commands, adapter, device, queue, shared)
     }
 
     #[cfg(not(target_family = "wasm"))]
@@ -544,6 +599,7 @@ impl Wgpu {
         adapter: w::Adapter,
         device: w::Device,
         queue: w::Queue,
+        shared: &weights::Bindings,
     ) -> Result<Compiled> {
         let limits = device.limits();
         #[cfg(not(target_family = "wasm"))]
@@ -555,7 +611,7 @@ impl Wgpu {
             size: 1,
             initial: None,
         });
-        for slot in p.slots.iter().chain(&extra) {
+        for (id, slot) in p.slots.iter().chain(&extra).enumerate() {
             let size = slot.size as u64 * 4;
             ensure!(
                 size <= limits.max_storage_buffer_binding_size,
@@ -563,7 +619,10 @@ impl Wgpu {
             );
             let usage =
                 w::BufferUsages::STORAGE | w::BufferUsages::COPY_SRC | w::BufferUsages::COPY_DST;
-            buffers.push(if let Some(data) = &slot.initial {
+            buffers.push(if let Some(region) = shared.get(id) {
+                ensure!(region.bytes == size, "invalid shared binding");
+                region.buffer.clone()
+            } else if let Some(data) = &slot.initial {
                 initialized(&device, usage, bytemuck::cast_slice(data))?
             } else {
                 device.create_buffer(&w::BufferDescriptor {
@@ -640,7 +699,9 @@ impl Wgpu {
                 .enumerate()
                 .map(|(i, &id)| w::BindGroupEntry {
                     binding: i as u32,
-                    resource: buffers[id].as_entire_binding(),
+                    resource: shared
+                        .get(id)
+                        .map_or_else(|| buffers[id].as_entire_binding(), weights::Region::binding),
                 })
                 .collect();
             let group = device.create_bind_group(&w::BindGroupDescriptor {

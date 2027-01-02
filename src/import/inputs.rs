@@ -63,7 +63,7 @@ impl Check {
 }
 
 pub(crate) struct Lookup {
-    table: external::Table,
+    table: std::sync::Arc<external::Table>,
     indices: std::ops::Range<usize>,
     rows: std::ops::Range<usize>,
 }
@@ -131,7 +131,7 @@ impl Builder {
         first_shape: Option<Dims>,
         named: &HashMap<String, Dims>,
         batch: Option<(usize, usize)>,
-        tables: Vec<(&'a Node, external::Table)>,
+        tables: Vec<(&'a Node, std::sync::Arc<external::Table>)>,
         skip: &mut HashSet<&'a String>,
     ) -> Result<(Vec<Outlet>, Vec<Lookup>)> {
         let feeds: Vec<_> = values

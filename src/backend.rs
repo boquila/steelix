@@ -46,6 +46,49 @@ pub enum DynamicDevice {
 /// one-shot setup worker. Only the factory has to travel with the session.
 pub type BatchFactory = Box<dyn Fn() -> crate::session::SessionBuilder + Send>;
 
+/// Model-local ownership of constants that survive a change of input shape.
+/// Only the compiling backend populates its field.
+#[derive(Default)]
+#[doc(hidden)]
+pub struct BatchState {
+    pub(crate) cpu: Option<crate::cpu::BatchWeights>,
+    #[cfg(feature = "wgpu")]
+    pub(crate) gpu: Option<crate::gpu::BatchWeights>,
+    #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
+    pub(crate) cuda: Option<crate::cuda::BatchWeights>,
+    pub(crate) reused: Vec<usize>,
+}
+
+/// One candidate compilation. Never mutate the live plan on a failed attempt.
+#[doc(hidden)]
+pub struct BatchWeights<'a> {
+    // (initializer index in the original model, slot in the imported plan).
+    pub(crate) slots: &'a [(usize, usize)],
+    pub(crate) previous: &'a BatchState,
+    pub(crate) next: &'a mut BatchState,
+}
+
+// Only Steelix can request mutable access to a runner's allocations.
+#[doc(hidden)]
+pub struct BatchAccess(pub(crate) ());
+
+impl BatchWeights<'_> {
+    pub(crate) fn reuse(&mut self, id: usize) {
+        self.next.reused.push(id);
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct Repack;
+
+impl std::fmt::Display for Repack {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.write_str("batch requires a different weight layout")
+    }
+}
+
+impl std::error::Error for Repack {}
+
 pub trait Backend {
     /// Opt in to [crate::Session::set_batch_size]. Return a fresh builder
     /// configured for this backend, before any device setup.
@@ -85,6 +128,20 @@ pub trait Backend {
     }
 
     #[doc(hidden)]
+    fn prepare_batch(&self, _state: &BatchState) -> Option<Box<dyn Backend>> {
+        self.prepare()
+    }
+
+    #[doc(hidden)]
+    fn compile_batch(
+        &self,
+        plan: ImportedPlan,
+        _weights: &mut BatchWeights<'_>,
+    ) -> Result<Box<dyn Executable>> {
+        self.compile_imported(plan)
+    }
+
+    #[doc(hidden)]
     fn compile_imported(&self, plan: ImportedPlan) -> Result<Box<dyn Executable>> {
         self.compile_owned(plan.finish()?)
     }
@@ -103,6 +160,14 @@ pub trait Backend {
     }
 }
 pub trait Executable: Send {
+    #[doc(hidden)]
+    fn batch_slots(&mut self, _access: BatchAccess) -> Option<&mut [Vec<f32>]> {
+        None
+    }
+
+    #[doc(hidden)]
+    fn take_batch_weights(&mut self, _old: &mut dyn Executable, _state: &BatchState) {}
+
     fn device_name(&self) -> &str {
         std::any::type_name::<Self>()
     }

@@ -1,71 +1,158 @@
 //! Re-enter the normal compiler only when the logical batch changes.
 //! The executable and its buffers stay untouched until compilation succeeds.
-use super::{Inputs, Result, Session, SessionBuilder, open_model};
-use crate::backend::{BatchFactory, MAX_ELEMENTS};
-use crate::import::ModelFiles;
+use super::{Inputs, Model, Result, Session, SessionBuilder};
+use crate::backend::{BatchFactory, BatchState, MAX_ELEMENTS};
 use anyhow::{Context, ensure};
+use prost::Message;
+use std::io::{Seek, SeekFrom};
 
-pub(super) struct Resize {
-    factory: BatchFactory,
-    source: Source,
+/// Borrowed only for the duration of the initial load.
+pub(crate) enum ModelReader<'a> {
+    File(&'a mut std::fs::File),
+    Memory(&'a [u8]),
 }
 
-enum Source {
-    File(ModelFiles),
-    Memory(MemoryModel),
-}
-
-pub(crate) struct MemoryModel {
-    pub(crate) bytes: Vec<u8>,
-    files: Vec<(String, Vec<u8>)>,
-}
-
-impl MemoryModel {
-    pub(crate) fn new(bytes: &[u8], files: &[(&str, &[u8])]) -> Self {
-        Self {
-            bytes: bytes.to_vec(),
-            files: files
-                .iter()
-                .map(|&(name, data)| (name.to_owned(), data.to_vec()))
-                .collect(),
+impl ModelReader<'_> {
+    pub(super) fn decode(&mut self) -> Result<Model> {
+        match self {
+            Self::Memory(bytes) => Ok(Model::decode(*bytes)?),
+            Self::File(file) => super::blocks::decode(file),
         }
     }
 
-    pub(crate) fn weights(&self) -> Vec<(&str, &[u8])> {
-        self.files
+    fn floats(&mut self, remaining: usize, bytes: usize) -> Result<Vec<f32>> {
+        ensure!(
+            bytes <= remaining && bytes.is_multiple_of(4),
+            "invalid initializer span"
+        );
+        match self {
+            Self::Memory(data) => {
+                let offset = data
+                    .len()
+                    .checked_sub(remaining)
+                    .context("invalid model range")?;
+                crate::import::values(&data[offset..], bytes / 4)
+            }
+            Self::File(file) => {
+                file.seek(SeekFrom::End(-i64::try_from(remaining)?))?;
+                crate::import::values(file, bytes / 4)
+            }
+        }
+    }
+}
+
+pub(super) struct Resize {
+    factory: BatchFactory,
+    source: Box<BatchModel>,
+    #[cfg(not(all(feature = "wgpu", target_family = "wasm")))]
+    state: BatchState,
+    // Browser device handles belong to WebGpuSession. CPU sessions stay Send.
+    #[cfg(all(feature = "wgpu", target_family = "wasm"))]
+    cpu: Option<crate::cpu::BatchWeights>,
+    #[cfg(all(feature = "wgpu", target_family = "wasm"))]
+    reused: Vec<usize>,
+}
+
+pub(crate) struct BatchModel(pub(super) Model);
+
+impl BatchModel {
+    pub(crate) fn graph(&mut self) -> &mut crate::onnx::Graph {
+        self.0.graph.as_mut().unwrap()
+    }
+
+    // Let the first execution plan consume the original aligned allocations.
+    // Snapshot the graph without duplicating large raw payloads.
+    pub(super) fn capture(model: &mut Model) -> Result<Box<Self>> {
+        let g = model.graph.as_mut().context("missing ONNX graph")?;
+        // Inlining mutates the selected branch. Keep the unmodified graph
+        // in that case, otherwise take back the nodes after import.
+        let nodes = (!g
+            .nodes
             .iter()
-            .map(|(name, data)| (name.as_str(), data.as_slice()))
-            .collect()
+            .any(|n| n.op == "If" || n.attrs.iter().any(|a| a.g.is_some())))
+        .then(|| std::mem::take(&mut g.nodes));
+        let mut init = std::mem::take(&mut g.initializers);
+        let mut source = Box::new(Self(model.clone()));
+        source.0.graph.as_mut().unwrap().initializers =
+            init.iter_mut().map(|w| w.template()).collect();
+        let graph = model.graph.as_mut().unwrap();
+        graph.initializers = init;
+        if let Some(nodes) = nodes {
+            graph.nodes = nodes;
+        }
+        Ok(source)
+    }
+
+    // Prost merges nested messages on the same input buffer. Only recover
+    // the ranges that may need a different layout at another batch size.
+    pub(super) fn restore(&mut self, mut reader: ModelReader<'_>) -> Result<()> {
+        for w in &mut self.0.graph.as_mut().unwrap().initializers {
+            if let Some((remaining, bytes)) = w.raw_span.take() {
+                w.raw_floats = reader.floats(remaining, bytes)?;
+                #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
+                {
+                    w.cuda_slot = None;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn release(&mut self, state: &BatchState) {
+        let graph = self.0.graph.as_mut().unwrap();
+        for &id in &state.reused {
+            graph.initializers[id].release();
+        }
     }
 }
 
 impl Resize {
-    pub(super) fn file(factory: BatchFactory, files: ModelFiles) -> Box<Self> {
-        Box::new(Self {
-            factory,
-            source: Source::File(files),
-        })
-    }
-
-    pub(super) fn memory(
+    pub(super) fn new(
         factory: BatchFactory,
-        bytes: &[u8],
-        files: &[(&str, &[u8])],
+        source: Box<BatchModel>,
+        state: BatchState,
     ) -> Box<Self> {
         Box::new(Self {
             factory,
-            source: Source::Memory(MemoryModel::new(bytes, files)),
+            source,
+            #[cfg(not(all(feature = "wgpu", target_family = "wasm")))]
+            state,
+            #[cfg(all(feature = "wgpu", target_family = "wasm"))]
+            cpu: state.cpu,
+            #[cfg(all(feature = "wgpu", target_family = "wasm"))]
+            reused: state.reused,
         })
     }
 
-    fn compile(&self, inputs: &Inputs, batch: usize) -> Result<Session> {
-        let builder = inputs.at_batch((self.factory)(), batch);
-        match &self.source {
-            Source::File(files) => builder.load_file(open_model(&files.path)?, files),
-            Source::Memory(model) => {
-                builder.commit_from_memory_with_weights(&model.bytes, &model.weights())
-            }
+    fn compile(&self, inputs: &Inputs, batch: usize) -> Result<(Session, BatchState)> {
+        let mut builder = inputs.at_batch((self.factory)(), batch);
+        #[cfg(not(all(feature = "wgpu", target_family = "wasm")))]
+        let previous = &self.state;
+        #[cfg(all(feature = "wgpu", target_family = "wasm"))]
+        let previous = &BatchState {
+            cpu: self.cpu.clone(),
+            reused: self.reused.clone(),
+            ..BatchState::default()
+        };
+        let workspace = builder.backend.image_workspace();
+        let limit = builder.backend.image_input_limit();
+        let ready = if builder.builtin {
+            builder.backend.prepare_batch(previous)
+        } else {
+            builder.backend.prepare()
+        };
+        if let Some(ready) = ready {
+            builder.backend = ready;
         }
+        let (mut session, metadata, state) = builder.recompile(
+            builder.backend.as_ref(),
+            &self.source,
+            previous,
+            workspace,
+            limit,
+        )?;
+        session.metadata = metadata;
+        Ok((session, state))
     }
 }
 
@@ -110,24 +197,39 @@ impl Session {
     /// Change the leading dimension of independent samples. The current size
     /// is a no-op, even when the device executes the batch in smaller groups.
     ///
-    /// A change recompiles the model on the same backend. Keep the trusted
-    /// file and its external weights unchanged, or use
-    /// [SessionBuilder::retain_model_bytes] when loading from memory.
-    /// Both sets of weights and buffers may coexist during the switch.
+    /// Steelix builds a new execution plan on the same device, reusing
+    /// compatible weights. Old and new work buffers may coexist briefly.
+    /// The caller can discard the source bytes immediately after loading.
     /// An error leaves this session ready to run at its previous size.
     pub fn set_batch_size(&mut self, batch: usize) -> Result<()> {
         if !self.inputs.needs_resize(batch)? {
             return Ok(());
         }
-        let resize = self.resize.as_ref().context(
-            "batch resizing requires a compatible backend and a file or retain_model_bytes()",
-        )?;
-        let mut next = resize.compile(&self.inputs, batch)?;
+        let resize = self
+            .resize
+            .as_mut()
+            .context("backend does not support batch resizing")?;
+        let (mut next, state) = resize.compile(&self.inputs, batch)?;
         ensure!(
             adapter(next.device_name()) == adapter(self.device_name()),
             "batch resize changed the device"
         );
-        next.resize = self.resize.take();
+        // Move CPU buffers only after all fallible work has succeeded.
+        if state.cpu.is_some() {
+            next.exec.take_batch_weights(&mut *self.exec, &state);
+        }
+        let mut resize = self.resize.take().unwrap();
+        resize.source.release(&state);
+        #[cfg(not(all(feature = "wgpu", target_family = "wasm")))]
+        {
+            resize.state = state;
+        }
+        #[cfg(all(feature = "wgpu", target_family = "wasm"))]
+        {
+            resize.cpu = state.cpu;
+            resize.reused = state.reused;
+        }
+        next.resize = Some(resize);
         *self = next;
         Ok(())
     }

@@ -131,8 +131,18 @@ fn expand(weights: &mut Vec<f32>, pairs: usize, k: u32) -> bool {
 }
 
 // Only imported plans own their filters. Retained outputs count as uses.
+#[cfg(test)]
 pub(super) fn pack(uses: &[usize], plan: &mut Plan, launches: &mut [Launch]) {
-    pack_limit(uses, plan, launches, FILTER_BUDGET);
+    pack_limit(uses, plan, launches, FILTER_BUDGET, None);
+}
+
+pub(super) fn pack_batch(
+    uses: &[usize],
+    plan: &mut Plan,
+    launches: &mut [Launch],
+    batch: &super::batch::Compile<'_, '_>,
+) {
+    pack_limit(uses, plan, launches, FILTER_BUDGET, Some(batch));
 }
 
 fn candidate(op: &Launch) -> Option<[u32; 6]> {
@@ -154,7 +164,13 @@ fn candidate(op: &Launch) -> Option<[u32; 6]> {
         .then_some([pixels, h, w, k, n, kind])
 }
 
-fn pack_limit(uses: &[usize], plan: &mut Plan, launches: &mut [Launch], mut remaining: usize) {
+fn pack_limit(
+    uses: &[usize],
+    plan: &mut Plan,
+    launches: &mut [Launch],
+    mut remaining: usize,
+    batch: Option<&super::batch::Compile<'_, '_>>,
+) {
     // This upper bound only inspects shapes. Read each filter at most once.
     let fits = launches
         .iter()
@@ -185,7 +201,14 @@ fn pack_limit(uses: &[usize], plan: &mut Plan, launches: &mut [Launch], mut rema
         let Some(weights) = &slot.initial else {
             return;
         };
-        if slot.size != 9 * pairs || weights.len() != slot.size || !valid(weights, pairs, k) {
+        if slot.size != 9 * pairs {
+            return;
+        }
+        if weights.is_empty() {
+            if !batch.is_some_and(|b| b.filter(id, k as usize, n as usize)) {
+                return;
+            }
+        } else if weights.len() != slot.size || !valid(weights, pairs, k) {
             return;
         }
         // Device capacity only. The original host vector stays nine planes.
@@ -380,6 +403,12 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires an NVIDIA CUDA device"]
+    fn resize_shares_transformed_filters() -> Result<()> {
+        crate::cuda::batch::check_shared([1, 4, 2].map(|b| convolution([b, 5, 9, 48], 64)))
+    }
+
+    #[test]
     fn strided_convolution_keeps_untransformed_taps() -> Result<()> {
         let mut p = convolution(INPUT, 64);
         let Op::Conv(c) = &mut p.steps[0].op else {
@@ -492,7 +521,7 @@ mod tests {
             uses.extend(second.uses());
             first.slots.extend(second.slots);
             ops.extend(extra);
-            pack_limit(&uses, &mut first, &mut ops, limit);
+            pack_limit(&uses, &mut first, &mut ops, limit, None);
             for (i, op) in ops.iter().enumerate() {
                 let id = 4 * i + 1;
                 assert_eq!(op.buffers[1], id);

@@ -7,7 +7,7 @@ use super::{
 use crate::backend::{Op, Plan, Slot, Step};
 use rayon::prelude::*;
 
-fn exact(slot: &Slot, elements: usize) -> bool {
+pub(super) fn exact(slot: &Slot, elements: usize) -> bool {
     let Some(v) = &slot.initial else {
         return false;
     };

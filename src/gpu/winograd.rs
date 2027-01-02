@@ -55,7 +55,7 @@ pub(super) fn expand_into(
     Ok(())
 }
 
-fn eligible(c: Conv) -> bool {
+pub(super) fn eligible(c: Conv) -> bool {
     let [batch, h, w, k] = c.input;
     let n = c.output[3];
     let tiles = batch * h.div_ceil(2) * w.div_ceil(2);
@@ -76,6 +76,28 @@ fn eligible(c: Conv) -> bool {
         && tiles.div_ceil(TILES) <= 65_535
         && n / OUTPUTS <= 65_535
         && k * n <= 2 * 1024 * 1024
+}
+
+// An expanded filter cannot be converted back without rounding. Only
+// discard its source when all feasible batch counts fit this dispatch.
+pub(super) fn stable(mut c: Conv) -> bool {
+    let [_, h, w, k] = c.input;
+    c.input[0] = 1;
+    c.output[0] = 1;
+    if !eligible(c) {
+        return false;
+    }
+    let max = crate::backend::MAX_ELEMENTS / (h * w * k.max(c.output[3]));
+    c.input[0] = max;
+    c.output[0] = max;
+    eligible(c)
+}
+
+pub(super) fn may_expand(mut c: Conv) -> bool {
+    let tiles = c.input[1].div_ceil(2) * c.input[2].div_ceil(2);
+    c.input[0] = TILES.div_ceil(tiles.max(1));
+    c.output[0] = c.input[0];
+    eligible(c)
 }
 
 // Rule out overflow and underflow before selecting a shader. Keep only

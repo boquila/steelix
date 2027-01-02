@@ -90,6 +90,7 @@ impl Message for BlockReader<'_> {
             #[allow(deprecated)]
             return Err(DecodeError::new("truncated matrix"));
         }
+        self.weight.raw_span = Some((buf.remaining(), bytes));
         let mut data = buf.take(bytes);
         if bytes == len * 4
             && let Some(slot) = self.upload(&mut data, len)

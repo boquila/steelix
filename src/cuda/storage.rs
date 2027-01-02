@@ -1,7 +1,7 @@
 //! Assign aligned device ranges after all CUDA kernel fusions.
 //! Graph dependencies preserve the order of every use of a shared range,
 //! so an expired tensor can make room for several smaller ones.
-use super::{CudaSlice, CudaStream, ImportedPlan, Launch, Plan, Result};
+use super::{CudaSlice, CudaStream, ImportedPlan, Launch, Plan, Result, batch};
 use crate::{arena, backend::MAX_ELEMENTS};
 use anyhow::{Context, ensure};
 use cudarc::driver::{CudaView, CudaViewMut};
@@ -274,6 +274,8 @@ pub(super) struct Storage {
     pub(super) parts: Vec<(usize, Range<usize>)>,
     buffers: Vec<CudaSlice<f32>>,
     locations: Vec<Option<(usize, Range<usize>)>>,
+    // Resolved only during compilation. Graph replay sees ordinary addresses.
+    pub(super) shared: batch::Shared,
 }
 
 impl Storage {
@@ -284,9 +286,12 @@ impl Storage {
         workspace: usize,
         expand: Option<&cudarc::driver::CudaFunction>,
         staging: &mut Vec<f32>,
-        resident: Vec<super::Resident>,
+        (resident, shared): (Vec<super::Resident>, batch::Shared),
     ) -> Result<Self> {
         let mut packing = Packing::new(plan, launches, workspace)?;
+        if !shared.is_empty() {
+            packing.constants.retain(|id| !shared.contains_key(id));
+        }
         let mut locations: Vec<_> = packing
             .ranges
             .into_iter()
@@ -301,12 +306,35 @@ impl Storage {
                 .get()
                 .is_some_and(|&id| packing.constants.binary_search(&id).is_ok() && streamed(id))
         });
+        // A constant copied back to the caller must remain directly indexed.
+        // Keep it out of slabs that the next batch can borrow.
+        let mut readback = Vec::new();
+        if plan
+            .outputs
+            .iter()
+            .any(|&id| plan.slots[id].initial.is_some())
+        {
+            packing.constants.retain(|id| {
+                if plan.outputs.contains(id) {
+                    readback.push(*id);
+                    return false;
+                }
+                true
+            });
+        }
         pack_constants(plan, &mut packing.constants, &mut locations, staging);
         let mut buffers =
             Vec::with_capacity(1 + usize::from(!staging.is_empty()) + packing.constants.len());
         buffers.push(stream.alloc_zeros(packing.words.max(1))?);
         if !staging.is_empty() {
             buffers.push(stream.clone_htod(staging.as_slice())?);
+        }
+        for id in readback {
+            let slot = &plan.slots[id];
+            let data = slot.initial.as_deref().unwrap();
+            ensure!(data.len() == slot.size, "invalid constant output");
+            locations[id] = Some((buffers.len(), 0..data.len()));
+            buffers.push(stream.clone_htod(data)?);
         }
         if !resident.is_empty() {
             for super::Resident { slot, data, .. } in resident {
@@ -320,10 +348,9 @@ impl Storage {
             }
             packing.constants.retain(|&id| locations[id].is_none());
         }
-        ensure!(
-            !packing.constants.iter().any(|&id| streamed(id)),
-            "missing resident CUDA matrix"
-        );
+        if packing.constants.iter().any(|&id| streamed(id)) {
+            return Err(crate::backend::Repack).context("missing resident CUDA matrix");
+        }
         let mut ids = packing.constants.as_slice();
         let mut group = true;
         while let Some((&id, tail)) = ids.split_first() {
@@ -379,7 +406,77 @@ impl Storage {
             buffers,
             locations,
             parts: packing.parts,
+            shared,
         })
+    }
+
+    // Publish immutable allocations only after upload, optional device-side
+    // packing and graph capture have all succeeded. Slabs can hold many
+    // constants; move the allocation once and retain each occupied range.
+    pub(super) fn freeze(&mut self, slots: &[(usize, usize)], outputs: &[usize]) {
+        let mut selected = vec![false; self.buffers.len()];
+        for &(_, id) in slots {
+            if let Some((index, _)) = self.locations[id] {
+                selected[index] = true;
+            }
+        }
+        // All input and result copies retain the ordinary direct indexing.
+        selected[0] = false;
+        for &id in outputs {
+            if let Some((index, _)) = self.locations[id] {
+                selected[index] = false;
+            }
+        }
+        if !selected.contains(&true) {
+            return;
+        }
+        self.shared
+            .reserve(slots.len().saturating_sub(self.shared.len()));
+        let mut kept = Vec::new();
+        let map: Vec<_> = self
+            .buffers
+            .drain(..)
+            .zip(selected)
+            .map(|(buffer, share)| {
+                if share {
+                    (0, Some(Arc::new(buffer)))
+                } else {
+                    kept.push(buffer);
+                    (kept.len() - 1, None)
+                }
+            })
+            .collect();
+        self.buffers = kept;
+        for &(_, id) in slots {
+            if let Some((index, range)) = &self.locations[id]
+                && let Some(data) = &map[*index].1
+            {
+                self.shared.insert(
+                    id,
+                    batch::Weight {
+                        data: data.clone(),
+                        range: range.clone(),
+                    },
+                );
+            }
+        }
+        for location in &mut self.locations {
+            if let Some((index, _)) = location {
+                let (new, shared) = &map[*index];
+                if shared.is_some() {
+                    *location = None;
+                } else {
+                    *index = *new;
+                }
+            }
+        }
+    }
+
+    pub(super) fn binding(&self, id: usize) -> CudaView<'_, f32> {
+        match self.shared.get(&id) {
+            Some(weight) => weight.data.slice(weight.range.clone()),
+            None => self.view(id),
+        }
     }
 
     pub(super) fn write_input(

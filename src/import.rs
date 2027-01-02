@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet};
 mod branch;
 pub(crate) use branch::{Condition, PathChoice};
 mod external;
-pub(crate) use external::{ModelFiles, Weights};
+pub(crate) use external::{Table, Weights, values};
 mod fold;
 mod inputs;
 pub(crate) use inputs::{Check, Lookup};
@@ -37,6 +37,8 @@ struct Builder {
     bytes: HashMap<String, bool>,
     packed: HashMap<String, (Data, TableFormat)>,
     private_weights: HashSet<usize>,
+    #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
+    streaming: bool,
     input_extents: HashMap<usize, usize>,
 }
 
@@ -358,6 +360,7 @@ pub fn load_batch(
 }
 
 pub(crate) struct Loaded {
+    pub weights: Vec<(usize, usize)>,
     pub plan: Plan,
     pub conditional: bool,
     pub specialized: bool,
@@ -365,6 +368,93 @@ pub(crate) struct Loaded {
     pub outputs: Vec<Outlet>,
     pub lookups: Vec<Lookup>,
     pub checks: Vec<Check>,
+}
+
+// Only the initial load owns a reader. A resize sees resolved tensors and
+// shared lookup tables, even after the caller has discarded the source.
+pub(crate) struct Opening<'a> {
+    files: external::Files<'a>,
+    source: Option<Box<crate::session::BatchModel>>,
+}
+
+impl<'a> Opening<'a> {
+    pub fn new(
+        weights: Option<Weights<'a>>,
+        source: Option<Box<crate::session::BatchModel>>,
+    ) -> Result<Self> {
+        Ok(Self {
+            files: external::Files::new(weights)?,
+            source,
+        })
+    }
+
+    pub fn finish(
+        mut self,
+        state: &crate::backend::BatchState,
+    ) -> Result<Option<Box<crate::session::BatchModel>>> {
+        fn resolve(g: &mut Graph, files: &mut external::Files<'_>, nested: bool) -> Result<()> {
+            for w in &mut g.initializers {
+                if w.resident
+                    || w.table.is_some()
+                    || w.tensor.location == 0 && w.tensor.external.is_empty()
+                {
+                    continue;
+                }
+                let t = &mut w.tensor;
+                // An unavailable If arm stays unavailable without preventing
+                // the other arm from running.
+                match files.resolve(t, false) {
+                    Ok(_) => {
+                        t.location = 0;
+                        t.external.clear();
+                    }
+                    Err(_) if nested => continue,
+                    Err(error) => return Err(error).with_context(|| t.name.clone()),
+                }
+            }
+            for inner in g
+                .nodes
+                .iter_mut()
+                .flat_map(|n| &mut n.attrs)
+                .filter_map(|a| a.g.as_deref_mut())
+            {
+                resolve(inner, files, true)?;
+            }
+            Ok(())
+        }
+        if let Some(source) = &mut self.source {
+            source.release(state);
+            resolve(source.graph(), &mut self.files, false)?;
+        }
+        Ok(self.source)
+    }
+}
+
+fn index_inputs<'a>(inputs: &'a [Value], initializers: &[Initializer]) -> HashSet<&'a str> {
+    inputs
+        .iter()
+        .filter(|v| {
+            v.ty.as_ref()
+                .and_then(|ty| ty.tensor.as_ref())
+                .is_some_and(|ty| matches!(ty.elem, 6 | 7))
+                && !initializers.iter().any(|w| w.name() == v.name)
+        })
+        .map(|v| v.name.as_str())
+        .collect()
+}
+
+fn gather<'a>(g: &'a Graph, indices: &HashSet<&str>, name: &str) -> Option<&'a Node> {
+    if g.inputs.iter().any(|v| v.name == name) {
+        return None;
+    }
+    g.nodes.iter().find(|node| {
+        node.op == "Gather"
+            && node.input.len() == 2
+            && node.input[0] == name
+            && node.output.len() == 1
+            && matches!(node.int("axis", 0), 0 | -2)
+            && indices.contains(node.input[1].as_str())
+    })
 }
 
 pub(crate) fn graph_readers(g: &Graph) -> (HashMap<&String, usize>, bool) {
@@ -379,7 +469,7 @@ pub(crate) fn load_from(
     m: Model,
     shape: Option<Dims>,
     batch: Option<(usize, usize)>,
-    weights: Option<Weights<'_>>,
+    mut opening: Option<&mut Opening<'_>>,
     named: &HashMap<String, Dims>,
     choice: &mut PathChoice,
 ) -> Result<Loaded> {
@@ -420,27 +510,36 @@ pub(crate) fn load_from(
         bytes: HashMap::new(),
         packed: HashMap::new(),
         private_weights: HashSet::new(),
+        #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
+        streaming: false,
         input_extents: HashMap::new(),
     };
     let initializers = std::mem::take(&mut g.initializers);
     let (uses, has_subgraphs) = graph_readers(&g);
     let mut skip = HashSet::new();
-    let mut files = external::Files::new(weights)?;
+    let mut empty = external::Files::new(None)?;
+    let (files, mut source) = match opening.as_mut() {
+        Some(open) => (&mut open.files, open.source.as_deref_mut()),
+        None => (&mut empty, None),
+    };
     let mut tables = Vec::new();
-    let index_feeds: HashSet<&str> = g
-        .inputs
-        .iter()
-        .filter(|v| {
-            v.ty.as_ref()
-                .and_then(|ty| ty.tensor.as_ref())
-                .is_some_and(|ty| matches!(ty.elem, 6 | 7))
-                && !initializers.iter().any(|w| w.name() == v.name)
-        })
-        .map(|v| v.name.as_str())
-        .collect();
-    for initializer in initializers {
+    let index_feeds = index_inputs(&g.inputs, &initializers);
+    let mut sources = HashMap::new();
+    let mut candidates = HashMap::new();
+    for (index, mut initializer) in initializers.into_iter().enumerate() {
+        let resident = initializer.resident;
         #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
-        if let Some(slot) = initializer.cuda_slot.clone() {
+        let resident = if let Some(slot) = &initializer.cuda_slot {
+            b.streaming = true;
+            ensure!(
+                slot.set(b.plan.slots.len()).is_ok(),
+                "duplicate CUDA matrix slot"
+            );
+            true
+        } else {
+            resident
+        };
+        if resident {
             // An empty constant with a nonzero logical length is already
             // on the device. It is still shared across independent samples.
             let t = initializer.into_tensor();
@@ -448,7 +547,9 @@ pub(crate) fn load_from(
             let len = size(&shape)?;
             let id = b.buffer(Vec::new());
             b.plan.slots[id].size = len;
-            ensure!(slot.set(id).is_ok(), "duplicate CUDA matrix slot");
+            if !has_subgraphs && inlined.is_none() {
+                sources.insert(id, index);
+            }
             b.values.insert(
                 t.name,
                 Data {
@@ -459,6 +560,7 @@ pub(crate) fn load_from(
             );
             continue;
         }
+        let shared = initializer.table.take();
         let mut t = initializer.into_tensor();
         let name = std::mem::take(&mut t.name);
         // Only lift a gather when the table is exclusively indexed by one
@@ -468,29 +570,32 @@ pub(crate) fn load_from(
             && (t.location == 1 && t.dtype == 1 || matches!(t.dtype, 2 | 3))
             && t.dims.len() == 2
             && uses.get(&name) == Some(&1)
-            && !g.inputs.iter().any(|v| v.name == name)
         {
-            g.nodes.iter().find(|node| {
-                node.op == "Gather"
-                    && node.input.len() == 2
-                    && node.input[0] == name
-                    && node.output.len() == 1
-                    && matches!(node.int("axis", 0), 0 | -2)
-                    && index_feeds.contains(node.input[1].as_str())
-            })
+            gather(&g, &index_feeds, &name)
         } else {
             None
         };
         let float_lookup = gather.is_some() && t.dtype == 1;
-        let table = files
-            .resolve(&mut t, float_lookup)
-            .with_context(|| name.clone())?;
+        let table = if shared.is_some() {
+            shared
+        } else {
+            files
+                .resolve(&mut t, float_lookup)
+                .with_context(|| name.clone())?
+                .map(std::sync::Arc::new)
+        };
         if let Some(node) = gather {
             let table = if let Some(table) = table {
                 table
             } else {
-                external::Table::bytes(t)?
+                std::sync::Arc::new(external::Table::bytes(t)?)
             };
+            if let Some(source) = &mut source {
+                let initializer = &mut source.graph().initializers[index];
+                initializer.table = Some(table.clone());
+                initializer.tensor.raw = Default::default();
+                initializer.tensor.int32_data = Vec::new();
+            }
             tables.push((node, table));
         } else if t.dtype == 2
             && !has_subgraphs
@@ -511,13 +616,16 @@ pub(crate) fn load_from(
         {
             b.packed.insert(name, data);
         } else {
+            let float = t.dtype == 1;
             b.constant(&name, t).with_context(|| name.clone())?;
+            if float && !has_subgraphs && inlined.is_none() {
+                sources.insert(b.values[&name].id, index);
+            }
         }
     }
-    drop(files);
     let (inputs, lookups) = b.inputs(&g.inputs, shape, named, batch, tables, &mut skip)?;
-    if let Some(flag) = inlined {
-        choice.set(b.input_condition(&flag, &inputs)?)?;
+    if let Some(ref flag) = inlined {
+        choice.set(b.input_condition(flag, &inputs)?)?;
     }
     let mut activations = HashMap::new();
     let producers: HashMap<_, _> = g
@@ -565,6 +673,16 @@ pub(crate) fn load_from(
         // Count graph outputs as uses and exclude subgraph captures. An
         // Identity or reshape can later give a single slot several names.
         if !has_subgraphs {
+            if matches!(n.op.as_str(), "MatMul" | "Gemm" | "Conv")
+                && let Some(key) = n.input.get(1)
+                && uses.get(key) == Some(&1)
+                && !g.inputs.iter().any(|v| &v.name == key)
+                && let Some(data) = b.values.get(key)
+                && let Some(&id) = sources.get(&data.id)
+                && b.plan.slots[data.id].initial.is_some()
+            {
+                candidates.insert(data.id, id);
+            }
             let weight = match n.op.as_str() {
                 "Conv" | "ConvTranspose" | "Gemm" => n.input.get(1),
                 "Transpose" => n.input.first(),
@@ -732,9 +850,35 @@ pub(crate) fn load_from(
         outputs.push(Outlet::typed(out.name, d.shape, element));
     }
     ensure!(!outputs.is_empty(), "graph has no outputs");
-    simplify(&mut b.plan);
+    simplify(&mut b.plan, &mut candidates);
     let checks = b.checks(&inputs)?;
+    let consumers = b.plan.uses();
+    let weights = b
+        .plan
+        .steps
+        .iter()
+        .filter_map(|s| {
+            if !matches!(s.op, Op::MatMul { .. } | Op::Conv(_)) {
+                return None;
+            }
+            let slot = s.src[1];
+            if consumers[slot] != 1 {
+                return None;
+            }
+            let id = *candidates.get(&slot)?;
+            Some((id, slot))
+        })
+        .collect();
+    if let Some(source) = source
+        && inlined.is_none()
+        && !has_subgraphs
+    {
+        // The importer has finished borrowing the graph. Keep its original
+        // nodes for later specialization instead of cloning every attribute.
+        source.graph().nodes = g.nodes;
+    }
     Ok(Loaded {
+        weights,
         plan: b.plan,
         conditional: choice.condition.is_some(),
         specialized: b.batch.is_some(),
@@ -746,7 +890,7 @@ pub(crate) fn load_from(
 }
 
 /// Apply layout rewrites before specializing the batch or reusing storage.
-pub(crate) fn simplify(plan: &mut Plan) {
+pub(crate) fn simplify(plan: &mut Plan, candidates: &mut HashMap<usize, usize>) {
     fold::unpack(plan);
     // Layout rewrites may leave unused gathers or transposes. Walk
     // backward from every observable output, keeping all partial writers.
@@ -762,7 +906,7 @@ pub(crate) fn simplify(plan: &mut Plan) {
         }
     }
     plan.steps.retain(|s| live[s.dst]);
-    fold::fuse(plan);
+    fold::fuse(plan, candidates);
 }
 
 impl Builder {
@@ -957,6 +1101,15 @@ impl Builder {
             });
         }
         if let Some(data) = &self.plan.slots[x.id].initial {
+            if data.is_empty() && self.plan.slots[x.id].size != 0 {
+                // A private Gemm initializer was already transposed.
+                ensure!(self.private_weights.remove(&x.id), crate::backend::Repack);
+                return Ok(Data {
+                    id: x.id,
+                    shape,
+                    nhwc: false,
+                });
+            }
             let mut out = vec![0.; size(&shape)?];
             crate::cpu::execute(&op, |_| data, &mut out);
             Ok(Data {
@@ -1324,7 +1477,8 @@ impl Builder {
                 let mut x = self.standard(x)?;
                 let rhs = self.get(n.arg(1)?)?;
                 #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
-                if self.plan.slots[rhs.id].size != 0
+                if self.streaming
+                    && self.plan.slots[rhs.id].size != 0
                     && self.plan.slots[rhs.id]
                         .initial
                         .as_ref()
@@ -1917,6 +2071,7 @@ impl Builder {
             && kw == 1
             && pl == 0
             && kh == oc
+            && !weights.is_empty()
             && bias.iter().all(|&v| v == 0.)
             && weights
                 .iter()
@@ -1938,8 +2093,16 @@ impl Builder {
             return Ok(d);
         }
         let ic = c / groups;
-        let packed = pack_filter(weights, ic, oc, kh * kw, trans);
-        let w_id = self.repack(weight, packed);
+        let w_id = if weights.is_empty() && self.plan.slots[weight].size != 0 {
+            ensure!(
+                !trans && self.private_weights.remove(&weight),
+                crate::backend::Repack
+            );
+            weight
+        } else {
+            let packed = pack_filter(weights, ic, oc, kh * kw, trans);
+            self.repack(weight, packed)
+        };
         let b_id = self.buffer(if trans { bias.repeat(kh * kw) } else { bias });
         let activation = if fuse {
             Activation::Silu

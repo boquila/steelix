@@ -2898,7 +2898,8 @@ fn row_compaction_distinguishes_signed_zero_on_wgpu() {
     };
     let commands = super::super::runs::map([0, 1, 2], 3, rows, t, heads, hidden);
     let (adapter, device, queue) = Wgpu::open().unwrap();
-    let mut exec = Wgpu::portable(&p, &commands, adapter, device, queue).unwrap();
+    let mut exec =
+        Wgpu::portable(&p, &commands, adapter, device, queue, &Default::default()).unwrap();
     let mut out = Tensor {
         typed: Default::default(),
         shape: vec![len],
