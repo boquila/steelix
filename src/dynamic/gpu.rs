@@ -40,8 +40,7 @@ struct Portable {
     rx: Receiver<Result<(), w::BufferAsyncError>>,
     readback: w::Buffer,
     upload: w::Buffer,
-    params: w::Buffer,
-    stride: u32,
+    params: Option<Parameters>,
     group: w::BindGroup,
     grid: w::BindGroup,
     pipelines: HashMap<&'static str, w::ComputePipeline>,
@@ -95,9 +94,9 @@ impl Schedule {
     }
 }
 
-fn shader(native: bool, immediate: bool) -> String {
+fn shader(native: bool) -> String {
     let mut s = String::new();
-    s.push_str(if immediate {
+    s.push_str(if native {
         "var<immediate> cmd: vec4<u32>;\n"
     } else {
         "@group(0) @binding(4) var<uniform> cmd: vec4<u32>;\n"
@@ -220,28 +219,15 @@ pub(super) fn compile(
     Ok(Box::new(Gpu { plan, encoder }))
 }
 
-impl Encoder {
-    fn new(
-        plan: &Schedule,
-        info: w::AdapterInfo,
-        input_bytes: usize,
-        native: bool,
-    ) -> Result<Self> {
-        #[cfg(any(target_os = "linux", target_os = "windows"))]
-        if native
-            && let Some(replay) =
-                crate::gpu::DynamicReplay::new(plan, &shader(true, true), &info.name, input_bytes)?
-        {
-            return Ok(Self::Replay(replay));
-        }
+// Devices without immediate data use one reusable, aligned uniform buffer.
+struct Parameters {
+    buffer: w::Buffer,
+    stride: u32,
+}
+
+impl Parameters {
+    fn new(plan: &Schedule) -> Result<Self> {
         let device = &plan.device;
-        let scope = ErrorScopes::new(device);
-        let module = device.create_shader_module(w::ShaderModuleDescriptor {
-            label: None,
-            source: w::ShaderSource::Wgsl(shader(native, false).into()),
-        });
-        // Commands are immutable. Select one aligned record per dispatch,
-        // including the final publish when only the output buffer grew.
         let stride = device.limits().min_uniform_buffer_offset_alignment.max(16);
         let bytes = u64::from(stride) * plan.dispatches(false).count() as u64;
         ensure!(
@@ -255,8 +241,44 @@ impl Encoder {
         {
             dst[..16].copy_from_slice(bytemuck::bytes_of(&d.args));
         }
-        let params = initialized(device, Usage::UNIFORM, &records)?;
-        let (layout, group) = bind(device, &plan.buffers[..4], Some(&params));
+        Ok(Self {
+            buffer: initialized(device, Usage::UNIFORM, &records)?,
+            stride,
+        })
+    }
+
+    fn offset(&self, index: usize, publish_only: bool) -> u32 {
+        if publish_only {
+            self.buffer.size() as u32 - self.stride
+        } else {
+            index as u32 * self.stride
+        }
+    }
+}
+
+impl Encoder {
+    fn new(
+        plan: &Schedule,
+        info: w::AdapterInfo,
+        input_bytes: usize,
+        native: bool,
+    ) -> Result<Self> {
+        let source = shader(native);
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
+        if native
+            && let Some(replay) =
+                crate::gpu::DynamicReplay::new(plan, &source, &info.name, input_bytes)?
+        {
+            return Ok(Self::Replay(replay));
+        }
+        let device = &plan.device;
+        let scope = ErrorScopes::new(device);
+        let module = device.create_shader_module(w::ShaderModuleDescriptor {
+            label: None,
+            source: w::ShaderSource::Wgsl(source.into()),
+        });
+        let params = (!native).then(|| Parameters::new(plan)).transpose()?;
+        let (layout, group) = bind(device, &plan.buffers[..4], params.as_ref());
         let (indirect_layout, grid) = bind(device, &plan.buffers[4..], None);
         let mut pipelines = HashMap::new();
         for dispatch in plan.dispatches(false) {
@@ -269,7 +291,7 @@ impl Encoder {
             let pipeline_layout = device.create_pipeline_layout(&w::PipelineLayoutDescriptor {
                 label: None,
                 bind_group_layouts: &layouts[..count],
-                immediate_size: 0,
+                immediate_size: if native { 16 } else { 0 },
             });
             let pipeline = device.create_compute_pipeline(&w::ComputePipelineDescriptor {
                 label: Some(key),
@@ -303,7 +325,6 @@ impl Encoder {
             )?,
             upload,
             params,
-            stride,
             group,
             grid,
             pipelines,
@@ -314,7 +335,7 @@ impl Encoder {
 fn bind(
     device: &w::Device,
     buffers: &[w::Buffer],
-    params: Option<&w::Buffer>,
+    params: Option<&Parameters>,
 ) -> (w::BindGroupLayout, w::BindGroup) {
     let mut layout_entries = (0..buffers.len() as u32)
         .map(|binding| w::BindGroupLayoutEntry {
@@ -338,7 +359,7 @@ fn bind(
             resource: b.as_entire_binding(),
         })
         .collect::<Vec<_>>();
-    if let Some(buffer) = params {
+    if let Some(params) = params {
         let size = w::BufferSize::new(16);
         layout_entries.push(w::BindGroupLayoutEntry {
             binding: 4,
@@ -353,7 +374,7 @@ fn bind(
         entries.push(w::BindGroupEntry {
             binding: 4,
             resource: w::BindingResource::Buffer(w::BufferBinding {
-                buffer,
+                buffer: &params.buffer,
                 offset: 0,
                 size,
             }),
@@ -452,20 +473,21 @@ impl Portable {
         }
         {
             let mut pass = encoder.begin_compute_pass(&Default::default());
-            let mut offset = if publish_only {
-                self.params.size() as u32 - self.stride
-            } else {
-                0
-            };
+            if self.params.is_none() {
+                pass.set_bind_group(0, &self.group, &[]);
+            }
             let mut previous = "";
-            for d in plan.dispatches(publish_only) {
+            for (index, d) in plan.dispatches(publish_only).enumerate() {
                 if d.kernel != previous {
                     pass.set_pipeline(&self.pipelines[d.kernel]);
                     pass.set_bind_group(1, d.direct.map(|_| &self.grid), &[]);
                     previous = d.kernel;
                 }
-                pass.set_bind_group(0, &self.group, &[offset]);
-                offset += self.stride;
+                if let Some(params) = &self.params {
+                    pass.set_bind_group(0, &self.group, &[params.offset(index, publish_only)]);
+                } else {
+                    pass.set_immediates(0, bytemuck::bytes_of(&d.args));
+                }
                 if let Some(n) = d.direct {
                     pass.dispatch_workgroups(n, 1, 1);
                 } else {
@@ -536,7 +558,7 @@ impl Executable for Gpu {
                         p.readback = readback;
                         p.grid = grid;
                     } else {
-                        let group = bind(device, &buffers[..4], Some(&p.params)).1;
+                        let group = bind(device, &buffers[..4], p.params.as_ref()).1;
                         scope.check()?;
                         p.group = group;
                     }
