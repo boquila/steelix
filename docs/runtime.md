@@ -211,16 +211,21 @@ For EmbeddingGemma’s external table of 32-bit floats, Steelix selects the requ
 
 ## Batches
 
-Batch independent samples on the first axis. Check against single runs. Each size needs separate weights and buffers.
+**Use one model file and change the batch between runs.** Each input must start with the batch dimension and each sample must be independent. Check the results against single runs.
 
 ```rust
-let session = steelix::Session::builder()
+let mut session = steelix::Session::builder()
     .with_batch_size(4)
     .commit_from_file("yolo11n-seg.onnx")?;
+session.set_batch_size(8)?;
 ```
+
+Changing size reloads the model and builds a new execution plan. The old session stays usable if the change returns an error, so both sets of weights and buffers can briefly occupy RAM or GPU memory. Keep the model and external weights unchanged. Repeating the current size does nothing. Later runs use the same path as a session created at that size.
 
 | Goal | How |
 | --- | --- |
+| Resize a model loaded from memory | Call `.retain_model_bytes()` on the builder before loading. This keeps one copy of the model and external files in RAM. |
+| Resize in browser WebGPU | Use the same builder option, then `session.set_batch_size(8).await?`. |
 | Short final batch | `session.into_padded_batches()?` repeats the last sample and drops padded results. One FP32 input. |
 | Parallelism | `session.execution_batch_size()` counts samples processed together, sometimes fewer than requested. |
 | Set dimensions | `.with_input_shape([4, 3, 512, 512])`. The first dimension must match `with_batch_size` when set. |

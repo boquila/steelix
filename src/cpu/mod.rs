@@ -204,6 +204,13 @@ pub(crate) fn pool(threads: usize) -> Result<rayon::ThreadPool> {
 }
 
 impl Backend for Cpu {
+    fn batch_factory(&self) -> Option<crate::backend::BatchFactory> {
+        let threads = self.threads;
+        Some(Box::new(move || {
+            crate::Session::builder().with_backend(Cpu { threads })
+        }))
+    }
+
     fn dynamic_device(&self) -> Result<crate::backend::DynamicDevice> {
         Ok(crate::backend::DynamicDevice::Cpu(self.threads))
     }

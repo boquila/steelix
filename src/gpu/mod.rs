@@ -371,6 +371,10 @@ fn release_unused(plan: &mut Plan) -> Vec<usize> {
 
 #[cfg(not(target_family = "wasm"))]
 impl Backend for Wgpu {
+    fn batch_factory(&self) -> Option<BatchFactory> {
+        Some(Box::new(|| crate::Session::builder().with_backend(Wgpu)))
+    }
+
     fn image_workspace(&self) -> u64 {
         w::Limits::default().max_storage_buffer_binding_size
     }

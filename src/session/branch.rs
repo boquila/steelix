@@ -105,6 +105,7 @@ impl Session {
             exec: Box::new(branches),
             values: Vec::new(),
             metadata: ModelMetadata::default(),
+            resize: None,
         })
     }
 }
