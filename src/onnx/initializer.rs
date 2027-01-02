@@ -16,6 +16,8 @@ pub struct Initializer {
     pub(crate) raw_span: Option<(usize, usize)>,
     // These are populated only by the importer, never by the wire decoder.
     pub(crate) resident: bool,
+    // The logical ONNX shape differs from the packed slot's physical size.
+    pub(crate) packed: Option<(crate::backend::TableFormat, usize)>,
     // Per-channel multipliers already incorporated into a resident filter.
     pub(crate) scales: Vec<u32>,
     pub(crate) table: Option<std::sync::Arc<crate::import::Table>>,
@@ -59,6 +61,7 @@ impl Initializer {
         self.resident = true;
         self.raw_floats = Vec::new();
         self.tensor.floats = Vec::new();
+        self.tensor.int32_data = Vec::new();
         self.tensor.raw = Default::default();
         #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
         {

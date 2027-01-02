@@ -547,11 +547,42 @@ pub(crate) fn load_from(
             // An empty constant with a nonzero logical length is already
             // on the device. It is still shared across independent samples.
             let folded = std::mem::take(&mut initializer.scales);
+            let packed = initializer.packed;
             let t = initializer.into_tensor();
             let shape = dims(&t.dims)?;
             let len = size(&shape)?;
             let id = b.buffer(Vec::new());
             b.plan.slots[id].size = len;
+            if let Some((format, words)) = packed {
+                b.plan.slots[id].size = words;
+                let data = Data {
+                    id,
+                    shape,
+                    nhwc: false,
+                };
+                match format {
+                    TableFormat::Half { .. } => {
+                        // The projection and the lookup share the same panels.
+                        let transpose = g
+                            .nodes
+                            .iter()
+                            .find(|n| n.op == "Transpose" && n.input.first() == Some(&t.name))
+                            .context(crate::backend::Repack)?;
+                        let alias = &transpose.output[0];
+                        b.packed.insert(alias.clone(), (data.clone(), format));
+                        skip.insert(alias);
+                        candidates.insert(id, index);
+                    }
+                    TableFormat::Byte { signed } if data.shape.len() == 2 => {
+                        b.integral.insert(t.name.clone());
+                        b.bytes.insert(t.name.clone(), signed);
+                    }
+                    TableFormat::Byte { .. } => {}
+                }
+                b.packed.insert(t.name, (data, format));
+                sources.insert(id, index);
+                continue;
+            }
             if !folded.is_empty() {
                 scales.insert(id, folded);
             }
@@ -618,16 +649,32 @@ pub(crate) fn load_from(
             let bytes = quant::bytes(t, size(&shape)?)?;
             let data = b.packed_blocks(&bytes, shape)?;
             b.packed
-                .insert(name, (data, TableFormat::Byte { signed: false }));
+                .insert(name.clone(), (data, TableFormat::Byte { signed: false }));
         } else if !has_subgraphs
             && let Some(data) = b.table(&name, &mut t, &g.nodes, &uses, &mut skip)?
         {
-            b.packed.insert(name, data);
+            b.packed.insert(name.clone(), data);
         } else {
             let float = t.dtype == 1;
             b.constant(&name, t).with_context(|| name.clone())?;
             if float && !has_subgraphs && inlined.is_none() {
                 sources.insert(b.values[&name].id, index);
+            }
+            continue;
+        }
+        if inlined.is_none()
+            && !has_subgraphs
+            && let Some((data, format)) = b.packed.get(&name)
+        {
+            sources.insert(data.id, index);
+            if matches!(format, TableFormat::Half { .. })
+                && !g.inputs.iter().any(|v| v.name == name)
+            {
+                candidates.insert(data.id, index);
+            }
+            if let Some(source) = &mut source {
+                source.graph().initializers[index].packed =
+                    Some((*format, b.plan.slots[data.id].size));
             }
         }
     }
@@ -681,15 +728,32 @@ pub(crate) fn load_from(
         // Count graph outputs as uses and exclude subgraph captures. An
         // Identity or reshape can later give a single slot several names.
         if !has_subgraphs {
-            if matches!(n.op.as_str(), "MatMul" | "Gemm" | "Conv")
-                && let Some(key) = n.input.get(1)
-                && uses.get(key) == Some(&1)
-                && !g.inputs.iter().any(|v| &v.name == key)
-                && let Some(data) = b.values.get(key)
-                && let Some(&id) = sources.get(&data.id)
-                && b.plan.slots[data.id].initial.is_some()
-            {
-                candidates.insert(data.id, id);
+            let operands: &[usize] = match n.op.as_str() {
+                "MatMul" | "Gemm" | "Conv" => &[1],
+                "Gather"
+                    if n.input
+                        .get(1)
+                        .is_some_and(|key| index_feeds.contains(key.as_str())) =>
+                {
+                    &[0]
+                }
+                "MatMulNBits" => &[1, 2],
+                "MatMulInteger" if b.fixed_quantization(n, &producers) => &[1],
+                _ => &[],
+            };
+            for &i in operands {
+                if let Some(key) = n.input.get(i)
+                    && uses.get(key) == Some(&1)
+                    && !g.inputs.iter().any(|v| &v.name == key)
+                    && let Some(data) = b
+                        .values
+                        .get(key)
+                        .or_else(|| b.packed.get(key).map(|p| &p.0))
+                    && let Some(&id) = sources.get(&data.id)
+                    && b.plan.slots[data.id].initial.is_some()
+                {
+                    candidates.insert(data.id, id);
+                }
             }
             let weight = match n.op.as_str() {
                 "Conv" | "ConvTranspose" | "Gemm" => n.input.get(1),
@@ -884,25 +948,31 @@ pub(crate) fn load_from(
     }
     let checks = b.checks(&inputs)?;
     let consumers = b.plan.uses();
-    let weights = b
-        .plan
-        .steps
-        .iter()
-        .filter_map(|s| {
-            if !matches!(
-                s.op,
-                Op::MatMul { .. } | Op::MaxProjection { .. } | Op::Conv(_)
-            ) {
-                return None;
+    let mut weights = Vec::new();
+    for step in &b.plan.steps {
+        let (slots, readers) = match step.op {
+            Op::MatMul { .. }
+            | Op::MaxProjection { .. }
+            | Op::Conv(_)
+            | Op::PackedMatMulInteger { .. } => (&step.src[1..2], 1),
+            Op::MatMulNBits { .. } => (&step.src[1..3], 1),
+            Op::Gather { .. }
+            | Op::PackedGather {
+                format: TableFormat::Byte { .. },
+                ..
+            } => (&step.src[..1], 1),
+            // Only admit the tied table if both readers survived folding.
+            Op::HalfProjection { .. } => (&step.src[1..2], 2),
+            _ => continue,
+        };
+        for &slot in slots {
+            if consumers[slot] == readers
+                && let Some(&id) = candidates.get(&slot)
+            {
+                weights.push((id, slot));
             }
-            let slot = s.src[1];
-            if consumers[slot] != 1 {
-                return None;
-            }
-            let id = *candidates.get(&slot)?;
-            Some((id, slot))
-        })
-        .collect();
+        }
+    }
     if let Some(source) = source
         && inlined.is_none()
         && !has_subgraphs

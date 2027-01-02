@@ -98,7 +98,100 @@ fn convolution(builder: SessionBuilder) -> Result<()> {
     Ok(())
 }
 
+fn packed_projection(builder: SessionBuilder) -> Result<()> {
+    let mut op = node("MatMulNBits", &["x", "w", "scales"], &["out"])
+        .with_int("bits", 4)
+        .with_int("block_size", 16)
+        .with_int("K", 19)
+        .with_int("N", 2);
+    op.domain = "com.microsoft".into();
+    // Two blocks per output column. The second block has only three valid values.
+    let w = Tensor {
+        name: "w".into(),
+        dims: vec![2, 2, 8],
+        dtype: 2,
+        raw: [[0x97u8; 8], [0x6b; 8], [0xb6; 8], [0xc9; 8]]
+            .concat()
+            .into(),
+        ..Default::default()
+    };
+    let scales = floats("scales", &[2, 2], &[0.5, 2., 4., 0.25]);
+    let bytes = model(&[-1, 19], vec![op], vec![w, scales], &["out"]);
+    let mut graph = Model::decode(&*bytes)?;
+    graph.opsets.push(Opset {
+        domain: "com.microsoft".into(),
+        version: 1,
+    });
+    let mut session = builder
+        .with_batch_size(1)
+        .commit_from_memory(&graph.encode_to_vec())?;
+    // Select both nibbles of each block, including the final unpaired value.
+    let rows = [
+        (0, [-0.5, -8.]),
+        (1, [0.5, 12.]),
+        (18, [6., 0.25]),
+        (17, [-4., 1.]),
+    ];
+    for batch in [1, 4, 8, 1] {
+        session.set_batch_size(batch)?;
+        let mut x = vec![0.; batch * 19];
+        let mut expected = Vec::new();
+        for b in 0..batch {
+            let (i, weights) = rows[b % rows.len()];
+            let value = (b + 1) as f32;
+            x[b * 19 + i] = value;
+            expected.extend(weights.map(|w| w * value));
+        }
+        let out = session.infer(&x)?;
+        assert_eq!(out[0].shape(), [batch, 2]);
+        assert_eq!(out[0].as_slice(), expected);
+    }
+    Ok(())
+}
+
+fn shared_half_table(builder: SessionBuilder) -> Result<()> {
+    let nodes = vec![
+        node("Gather", &["w", "idx"], &["selected"]),
+        node("Transpose", &["w"], &["wt"]),
+        node("MatMul", &["selected", "wt"], &["out"]),
+    ];
+    let mut model = Model::decode(&*feeds::graph(&[("idx", 7, &[-1])], nodes))?;
+    let (n, k) = (35, 7);
+    let mut table: Vec<_> = (0..n * k).map(|i| (i % 23) as f32 / 8. - 1.).collect();
+    table[0] = 1. + 1. / 1024.; // Force FP16 by using its lowest mantissa bit.
+    let w = floats("w", &[n as i64, k as i64], &table);
+    model.graph.as_mut().unwrap().initializers.push(w.into());
+    let bytes = model.encode_to_vec();
+    let (plan, _, _) = crate::import::load(&bytes, Some(vec![1]))?;
+    assert!(matches!(
+        plan.steps.last().unwrap().op,
+        crate::backend::Op::HalfProjection { fp16: true, .. }
+    ));
+    let mut session = builder.with_batch_size(1).commit_from_memory(&bytes)?;
+    drop(bytes);
+    for batch in [1, 4, 8, 1] {
+        session.set_batch_size(batch)?;
+        let ids = &[0, 34, 15, 16, 31, 32, 1, 33][..batch];
+        let input = TensorRef::from_i64_slice([batch], ids)?;
+        let out = session.run(inputs![input])?;
+        assert_eq!(out[0].shape(), [batch, n]);
+        for (&id, scores) in ids.iter().zip(out[0].as_slice().chunks_exact(n)) {
+            let row = &table[id as usize * k..][..k];
+            for (&score, other) in scores.iter().zip(table.chunks_exact(k)) {
+                assert_eq!(
+                    score,
+                    row.iter().zip(other).map(|(a, b)| a * b).sum::<f32>()
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 fn check(builder: impl Fn() -> SessionBuilder) -> Result<()> {
+    integer_projection(builder())?;
+    packed_projection(builder())?;
+    shared_half_table(builder())?;
     projections(builder())?;
     let graph = model(
         &[-1, 64, 128],
@@ -125,6 +218,58 @@ fn check(builder: impl Fn() -> SessionBuilder) -> Result<()> {
         }
     }
     convolution(builder())
+}
+
+fn integer_projection(builder: SessionBuilder) -> Result<()> {
+    let byte = |name: &str, dims: &[i64], data: Vec<u8>| Tensor {
+        name: name.into(),
+        dims: dims.to_vec(),
+        dtype: 2,
+        raw: data.into(),
+        ..Default::default()
+    };
+    let graph = model(
+        &[-1, 4],
+        vec![
+            node("DynamicQuantizeLinear", &["x"], &["a", "s", "z"]),
+            node("MatMulInteger", &["a", "w", "z", "wz"], &["out"]),
+        ],
+        vec![
+            byte("w", &[4, 2], vec![0, 255, 255, 0, 129, 126, 130, 130]),
+            byte("wz", &[2], vec![128, 128]),
+        ],
+        &["out"],
+    );
+    let mut session = builder.with_batch_size(1).commit_from_memory(&graph)?;
+    for batch in [1, 4, 8, 1] {
+        session.set_batch_size(batch)?;
+        let out = session.infer(&[-3., 0.5, 1.5, 252.].repeat(batch))?;
+        assert_eq!(out[0].as_slice(), [890., 119.].repeat(batch));
+    }
+    Ok(())
+}
+
+#[test]
+fn resize_keeps_tied_table_for_constant_folding() -> Result<()> {
+    let nodes = vec![
+        node("Gather", &["w", "idx"], &["selected"]),
+        node("Transpose", &["w"], &["wt"]),
+        node("MatMul", &["constant", "wt"], &["bias"]),
+        node("Add", &["selected", "bias"], &["out"]),
+    ];
+    let mut model = Model::decode(&*feeds::graph(&[("idx", 7, &[-1])], nodes))?;
+    let g = model.graph.as_mut().unwrap();
+    g.initializers
+        .push(floats("w", &[32, 32], &[1.; 1024]).into());
+    g.initializers
+        .push(floats("constant", &[1, 32], &[2.; 32]).into());
+    let mut s = Session::builder()
+        .with_batch_size(1)
+        .commit_from_memory(&model.encode_to_vec())?;
+    s.set_batch_size(2)?;
+    let input = TensorRef::from_i64_slice([2], &[0, 31])?;
+    assert_eq!(s.run(inputs![input])?[0].as_slice(), [65.; 64]);
+    Ok(())
 }
 
 #[test]
