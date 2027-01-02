@@ -104,6 +104,10 @@ fn warp_dispatch(program: &Program) -> String {
         .flat_map(|step| std::iter::once(step).chain(step.body.iter().flat_map(|body| &body.steps)))
         .map(encoding::operator)
         .collect();
+    dispatch_cases(&used)
+}
+
+fn dispatch_cases(used: &std::collections::HashSet<&str>) -> String {
     let mut prepare = String::from("fn prepare_op(op: u32) { state.tasks = 0u; switch op {\n");
     let mut eval = String::from("fn evaluate(op: u32, i: u32) { switch op {\n");
     let mut family = "index";
@@ -134,6 +138,9 @@ fn shader(native: bool, dispatch: Option<&str>) -> String {
         s.push_str(include_str!("gpu/soft_int.wgsl"));
         s.push_str(include_str!("gpu/soft_float.wgsl"));
     }
+    if dispatch.is_some() {
+        s.push_str(include_str!("gpu/warp.wgsl"));
+    }
     for module in [
         include_str!("gpu/common.wgsl"),
         include_str!("gpu/ops.wgsl"),
@@ -152,7 +159,8 @@ fn shader(native: bool, dispatch: Option<&str>) -> String {
             match line.trim_end() {
                 "#dispatch" => s.push_str(dispatch.unwrap_or(include_str!("gpu/dispatch.wgsl"))),
                 "#if NATIVE_64" => emit = native,
-                "#else" => emit = !native,
+                "#if WARP" => emit = dispatch.is_some(),
+                "#else" => emit = !emit,
                 "#endif" => emit = true,
                 _ if emit => s.push_str(line),
                 _ => {}
