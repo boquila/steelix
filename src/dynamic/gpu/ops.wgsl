@@ -615,6 +615,11 @@ fn ops_cast(a: Tensor, t: Tensor, i: u32) {
 }
 
 fn ops_unary(op: u32, x: f32) -> f32 {
+#if PORTABLE
+    // Below 2^-12 tanh rounds to x. Both Metal and WARP can otherwise
+    // round a nonzero mask to zero through cancellation.
+    if op == OP_Tanh && abs(x) < 0.000244140625 { return x; }
+#endif
     switch op {
         case OP_Neg: { return -x; }
         case OP_Floor: { return floor(x); }
@@ -629,9 +634,6 @@ fn ops_unary(op: u32, x: f32) -> f32 {
         case OP_Sqrt: { return sqrt(x); }
 #if WARP
         case OP_Tanh: {
-            // Below 2^-12 tanh rounds to x. Subtracting exp(-2|x|) from
-            // one here would erase small nonzero values used as masks.
-            if abs(x) < 0.000244140625 { return x; }
             let e = exp(-2.0*abs(x));
             return sign(x)*((1.0-e)/(1.0+e));
         }

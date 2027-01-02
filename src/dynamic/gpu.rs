@@ -159,6 +159,7 @@ fn shader(native: bool, dispatch: Option<&str>) -> String {
             match line.trim_end() {
                 "#dispatch" => s.push_str(dispatch.unwrap_or(include_str!("gpu/dispatch.wgsl"))),
                 "#if NATIVE_64" => emit = native,
+                "#if PORTABLE" => emit = !native,
                 "#if WARP" => emit = dispatch.is_some(),
                 "#else" => emit = !emit,
                 "#endif" => emit = true,
