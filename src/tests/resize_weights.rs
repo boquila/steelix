@@ -189,7 +189,7 @@ fn shared_half_table(builder: SessionBuilder) -> Result<()> {
 }
 
 fn check(builder: impl Fn() -> SessionBuilder) -> Result<()> {
-    integer_projection(builder())?;
+    integer_projection(builder(), 1)?;
     packed_projection(builder())?;
     shared_half_table(builder())?;
     projections(builder())?;
@@ -220,7 +220,7 @@ fn check(builder: impl Fn() -> SessionBuilder) -> Result<()> {
     convolution(builder())
 }
 
-fn integer_projection(builder: SessionBuilder) -> Result<()> {
+fn integer_projection(builder: SessionBuilder, pairs: usize) -> Result<()> {
     let byte = |name: &str, dims: &[i64], data: Vec<u8>| Tensor {
         name: name.into(),
         dims: dims.to_vec(),
@@ -228,6 +228,11 @@ fn integer_projection(builder: SessionBuilder) -> Result<()> {
         raw: data.into(),
         ..Default::default()
     };
+    let columns = (2 * pairs) as i64;
+    let weights = [[0, 255], [255, 0], [129, 126], [130, 130]]
+        .into_iter()
+        .flat_map(|row| row.repeat(pairs))
+        .collect();
     let graph = model(
         &[-1, 4],
         vec![
@@ -235,18 +240,40 @@ fn integer_projection(builder: SessionBuilder) -> Result<()> {
             node("MatMulInteger", &["a", "w", "z", "wz"], &["out"]),
         ],
         vec![
-            byte("w", &[4, 2], vec![0, 255, 255, 0, 129, 126, 130, 130]),
-            byte("wz", &[2], vec![128, 128]),
+            byte("w", &[4, columns], weights),
+            byte("wz", &[columns], vec![128; 2 * pairs]),
         ],
         &["out"],
     );
     let mut session = builder.with_batch_size(1).commit_from_memory(&graph)?;
+    drop(graph);
     for batch in [1, 4, 8, 1] {
         session.set_batch_size(batch)?;
         let out = session.infer(&[-3., 0.5, 1.5, 252.].repeat(batch))?;
-        assert_eq!(out[0].as_slice(), [890., 119.].repeat(batch));
+        assert_eq!(out[0].as_slice(), [890., 119.].repeat(batch * pairs));
     }
     Ok(())
+}
+
+#[test]
+fn resize_restores_large_byte_weights_when_backend_declines_reuse() -> Result<()> {
+    use crate::backend::{BatchFactory, Executable, Plan};
+
+    struct Rebuild;
+    impl Backend for Rebuild {
+        fixed_only!();
+
+        fn batch_factory(&self) -> Option<BatchFactory> {
+            Some(Box::new(|| Session::builder().with_backend(Rebuild)))
+        }
+
+        fn compile(&self, plan: &Plan) -> Result<Box<dyn Executable>> {
+            Cpu::default().compile(plan)
+        }
+    }
+
+    // At 64 KiB the importer releases the source bytes as soon as it packs them.
+    integer_projection(Session::builder().with_backend(Rebuild), 8192)
 }
 
 #[test]

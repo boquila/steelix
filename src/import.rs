@@ -673,8 +673,13 @@ pub(crate) fn load_from(
                 candidates.insert(data.id, index);
             }
             if let Some(source) = &mut source {
-                source.graph().initializers[index].packed =
-                    Some((*format, b.plan.slots[data.id].size));
+                let weight = &mut source.graph().initializers[index];
+                weight.packed = Some((*format, b.plan.slots[data.id].size));
+                // Drop the original bytes while the device is still opening.
+                // Restore them from the input only if the backend declines reuse.
+                if weight.raw_span.is_some() {
+                    weight.tensor.raw = Default::default();
+                }
             }
         }
     }

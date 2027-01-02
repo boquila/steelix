@@ -1,5 +1,5 @@
 //! Decode raw FP32 initializers straight into their final aligned allocation.
-//! Other fields, including raw data preceding the dtype, use the normal decoder.
+//! Other raw payloads stay in byte form, including those preceding the dtype.
 use super::Tensor;
 use prost::{
     DecodeError, Message,
@@ -159,7 +159,7 @@ impl Message for Initializer {
             self.raw_floats = Vec::new(); // Last raw_data field wins.
             self.raw_span = None;
         }
-        if tag != 9 || wire != WireType::LengthDelimited || self.tensor.dtype != 1 {
+        if tag != 9 || wire != WireType::LengthDelimited {
             return self.tensor.merge_field(tag, wire, buf, ctx);
         }
         let bytes = prost::decode_length_delimiter(&mut *buf)?;
@@ -168,15 +168,15 @@ impl Message for Initializer {
             #[allow(deprecated)]
             return Err(DecodeError::new("invalid initializer byte length"));
         }
-        if !bytes.is_multiple_of(4) {
-            self.tensor.raw = buf.copy_to_bytes(bytes);
-            return Ok(());
-        }
-        self.tensor.raw = Default::default();
         // Small constants are cheaper to retain than to seek back to.
         if bytes >= 64 * 1024 {
             self.raw_span = Some((buf.remaining(), bytes));
         }
+        if self.tensor.dtype != 1 || !bytes.is_multiple_of(4) {
+            self.tensor.raw = buf.copy_to_bytes(bytes);
+            return Ok(());
+        }
+        self.tensor.raw = Default::default();
         let mut data = buf.take(bytes);
         let capacity = initializer_capacity(&self.tensor.dims, bytes / 4);
         let mut values = Vec::with_capacity(crate::arena::weight_capacity(capacity));

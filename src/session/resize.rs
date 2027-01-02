@@ -20,9 +20,9 @@ impl ModelReader<'_> {
         }
     }
 
-    fn floats(&mut self, remaining: usize, bytes: usize) -> Result<Vec<f32>> {
+    fn values<T: bytemuck::Pod>(&mut self, remaining: usize, bytes: usize) -> Result<Vec<T>> {
         ensure!(
-            bytes <= remaining && bytes.is_multiple_of(4),
+            bytes <= remaining && bytes.is_multiple_of(size_of::<T>()),
             "invalid initializer span"
         );
         match self {
@@ -31,11 +31,11 @@ impl ModelReader<'_> {
                     .len()
                     .checked_sub(remaining)
                     .context("invalid model range")?;
-                crate::import::values(&data[offset..], bytes / 4)
+                crate::import::values(&data[offset..], bytes / size_of::<T>())
             }
             Self::File(file) => {
                 file.seek(SeekFrom::End(-i64::try_from(remaining)?))?;
-                crate::import::values(file, bytes / 4)
+                crate::import::values(file, bytes / size_of::<T>())
             }
         }
     }
@@ -88,7 +88,14 @@ impl BatchModel {
     pub(super) fn restore(&mut self, mut reader: ModelReader<'_>) -> Result<()> {
         for w in &mut self.0.graph.as_mut().unwrap().initializers {
             if let Some((remaining, bytes)) = w.raw_span.take() {
-                w.raw_floats = reader.floats(remaining, bytes)?;
+                if w.table.is_some() || !w.tensor.raw.is_empty() {
+                    continue;
+                }
+                if matches!(w.tensor.dtype, 2 | 3) {
+                    w.tensor.raw = reader.values::<u8>(remaining, bytes)?.into();
+                } else {
+                    w.raw_floats = reader.values(remaining, bytes)?;
+                }
                 #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
                 {
                     w.cuda_slot = None;
