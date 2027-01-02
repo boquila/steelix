@@ -518,26 +518,6 @@ fn wide_values_across_resizes_on_wgpu() -> Result<()> {
     check_wide_values(open_gpu)
 }
 
-#[cfg(all(feature = "wgpu", target_os = "macos"))]
-#[test]
-fn metal_dynamic_shapes_when_available() -> Result<()> {
-    let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
-    desc.backends = wgpu::Backends::METAL;
-    let instance = wgpu::Instance::new(desc);
-    match pollster::block_on(instance.request_adapter(&Default::default())) {
-        Err(wgpu::RequestAdapterError::NotFound { .. }) => {
-            eprintln!("No Metal adapter on this host");
-            return Ok(());
-        }
-        adapter => assert_eq!(adapter?.get_info().backend, wgpu::Backend::Metal),
-    }
-    check_wide_values(open_gpu)?;
-    check_typed_feeds(open_gpu)?;
-    check_loop(open_gpu)?;
-    check_scatter_rows(open_gpu)?;
-    check_bidirectional(open_gpu)
-}
-
 #[cfg(all(feature = "wgpu", not(target_family = "wasm")))]
 #[test]
 #[ignore = "requires a GPU for data-dependent shapes"]
@@ -771,9 +751,11 @@ fn variable_length_signals_on_wgpu() -> Result<()> {
 
 #[cfg(all(feature = "wgpu", not(target_family = "wasm")))]
 fn open_gpu(bytes: &[u8]) -> Result<Session> {
-    Session::builder()
+    let session = Session::builder()
         .with_backend(crate::gpu::Wgpu)
-        .commit_from_memory(bytes)
+        .commit_from_memory(bytes)?;
+    eprintln!("Dynamic graph on {}", session.device_name());
+    Ok(session)
 }
 
 #[cfg(all(feature = "wgpu", not(target_family = "wasm")))]

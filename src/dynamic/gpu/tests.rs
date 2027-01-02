@@ -98,7 +98,15 @@ fn compile_metal(source: &str) {
         return;
     }
     let mut child = metal()
-        .args(["-std=metal2.3", "-x", "metal", "-c", "-", "-o", "/dev/null"])
+        .args([
+            "-std=macos-metal2.3",
+            "-x",
+            "metal",
+            "-c",
+            "-",
+            "-o",
+            "/dev/null",
+        ])
         .stdin(Stdio::piped())
         .spawn()
         .unwrap();
