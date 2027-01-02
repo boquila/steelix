@@ -2,3 +2,4 @@ docs/assets/*.svg linguist-generated=true -diff
 docs/assets/cuda-study/*.svg linguist-generated=true -diff
 docs/cuda-study.html linguist-generated=true text eol=lf -diff
 src/cuda/*.ptx linguist-generated=true text eol=lf -diff
+tests/fixtures/*.onnx binary

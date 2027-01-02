@@ -30,6 +30,8 @@ use std::collections::HashMap;
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 #[cfg(target_family = "wasm")]
 pub use web::WebGpuSession;
+#[cfg(target_family = "wasm")]
+pub(crate) use web::readback;
 use wgpu as w;
 
 // WGPU panics on uncaptured device errors. Keep the guards in pop order,
@@ -44,7 +46,7 @@ impl ErrorScopes {
         Self([validation, internal, memory])
     }
 
-    async fn finish(self) -> Result<()> {
+    pub(crate) async fn finish(self) -> Result<()> {
         // Pop every scope before yielding to the browser.
         for error in self.0.map(w::ErrorScopeGuard::pop) {
             if let Some(error) = error.await {

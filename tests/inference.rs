@@ -196,9 +196,99 @@ mod browser {
         Ok(())
     }
 
+    // The dynamic fixtures use ONNX IR 8 and opset 18.
+    #[cfg(feature = "wgpu")]
+    #[wasm_bindgen_test]
+    async fn webgpu_dynamic_lookup() -> Result<()> {
+        // NonZero finds the active positions. Two Gathers read their IDs and table values.
+        const MODEL: &[u8] = include_bytes!("fixtures/dynamic-lookup.onnx");
+        const TABLE: [i64; 3] = [i64::MIN, (1 << 54) + 1, i64::MAX];
+        fn feeds(ids: &[i64; 16]) -> impl steelix::session::SessionInputs<'_> {
+            let ids = TensorRef::from_i64_slice([16], ids).unwrap();
+            let table = TensorRef::from_i64_slice([3], &TABLE).unwrap();
+            inputs!["table" => table, "ids" => ids]
+        }
+
+        let mut gpu = Session::builder().commit_webgpu_from_memory(MODEL).await?;
+        // Cancel a pending readback. The next run must be able to map the same buffer.
+        {
+            use std::task::{Context, Waker};
+            let mut pending = std::pin::pin!(gpu.run(feeds(&[0; 16])));
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(pending.as_mut().poll(&mut cx).is_pending());
+        }
+        // Force a larger readback, then clear both outputs without changing input shapes.
+        let full = gpu.run(feeds(&[1; 16])).await?;
+        assert_eq!(full["values"].shape(), [1, 16]);
+        assert_eq!(full["values"].data(), TensorData::Int64(&[TABLE[1]; 16]));
+        let empty = gpu.run(feeds(&[0; 16])).await?;
+        for name in ["positions", "values"] {
+            assert_eq!(empty[name].shape(), [1, 0]);
+            assert_eq!(empty[name].data(), TensorData::Int64(&[]));
+        }
+
+        // The invalid ID has a zero low word. A later valid run must still succeed.
+        assert!(gpu.run(feeds(&[1 << 32; 16])).await.is_err());
+        let mut ids = [0; 16];
+        ids[3] = -3;
+        ids[15] = -1;
+        let sparse = gpu.run(feeds(&ids)).await?;
+        assert_eq!(sparse["positions"].data(), TensorData::Int64(&[3, 15]));
+        assert_eq!(sparse["values"].shape(), [1, 2]);
+        assert_eq!(
+            sparse["values"].data(),
+            TensorData::Int64(&[i64::MIN, i64::MAX])
+        );
+        Ok(())
+    }
+
+    #[cfg(feature = "wgpu")]
+    #[wasm_bindgen_test]
+    async fn webgpu_dynamic_unique() -> Result<()> {
+        // Unique(Add(x, bias)) with an embedded scalar bias of 0.5 and a symbolic input length.
+        const MODEL: &[u8] = include_bytes!("fixtures/dynamic-unique.onnx");
+        const N: usize = 1025; // Duplicate values span three sort tiles.
+        let builder = || Session::builder().with_input_shape([N]);
+        let split = builder()
+            .with_batch_size(N)
+            .commit_webgpu_from_memory(MODEL)
+            .await;
+        assert!(matches!(split, Err(e) if e.to_string().contains("cannot split")));
+
+        let mut gpu = builder().commit_webgpu_from_memory(MODEL).await?;
+        assert_eq!(gpu.input().shape(), [N]);
+        assert_eq!(gpu.execution_batch_size(), 1);
+        assert_eq!(gpu.metadata()?.name(), Some("dynamic-unique"));
+
+        let x: [f32; N] = std::array::from_fn(|i| [3., -1., 2.][i % 3]);
+        let mixed = gpu.infer(&x).await?;
+        assert_eq!(mixed["values"].shape(), [3]);
+        assert_eq!(mixed["values"].as_slice(), [-0.5, 2.5, 3.5]);
+        let same = gpu.infer(&[4.; N]).await?;
+        assert_eq!(same["values"].shape(), [1]);
+        assert_eq!(same["values"].as_slice(), [4.5]);
+        Ok(())
+    }
+
     #[wasm_bindgen_test]
     fn cpu() -> Result<()> {
         check_both_apis(Session::from_memory(MODEL)?)
+    }
+
+    #[cfg(feature = "wgpu")]
+    #[wasm_bindgen_test]
+    async fn webgpu_periodic_activation() -> Result<()> {
+        // SwiftShader's sine approximation used to miss this tolerance.
+        let model = include_bytes!("fixtures/dynamic-periodic.onnx");
+        let mut gpu = steelix::gpu::WebGpuSession::from_memory(model).await?;
+        let x = [-9.46875, 0., 18.25];
+        let out = gpu.infer(&x).await?;
+        assert_eq!(out["positions"].data(), TensorData::Int64(&[0, 2]));
+        for (&y, x) in out["y"].as_slice().iter().zip(x) {
+            let s = (0.25 * x).sin();
+            assert!((y - (x + 2. * s * s)).abs() < 5e-6);
+        }
+        Ok(())
     }
 
     #[cfg(feature = "wgpu")]

@@ -252,6 +252,7 @@ pub(super) struct Encoding {
     pub(super) code: Vec<u32>,
     pub(super) state: Vec<u32>,
     pub(super) input_len: usize,
+    #[cfg(any(not(target_family = "wasm"), test))]
     pub(super) weight_words: usize,
     pub(super) heap: usize,
 }
@@ -294,6 +295,7 @@ pub(super) fn encode(
         code,
         state,
         input_len,
+        #[cfg(any(not(target_family = "wasm"), test))]
         weight_words,
         heap,
     })

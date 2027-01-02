@@ -5,12 +5,12 @@ mod conv;
 #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
 mod cuda;
 #[cfg(any(
-    all(feature = "wgpu", not(target_family = "wasm")),
+    feature = "wgpu",
     all(feature = "cuda", any(target_os = "linux", target_os = "windows"))
 ))]
 mod encoding;
 mod gather;
-#[cfg(all(feature = "wgpu", not(target_family = "wasm")))]
+#[cfg(feature = "wgpu")]
 pub(crate) mod gpu;
 mod index;
 mod lstm;
@@ -639,14 +639,22 @@ pub(crate) fn input_words(port: &Outlet) -> usize {
     port.shape().iter().product::<usize>() * if port.is_i64() { 2 } else { 1 }
 }
 
-type Compiled = (Vec<Outlet>, Vec<Outlet>, Box<dyn Executable>);
+type Compiled<T> = (Vec<Outlet>, Vec<Outlet>, Box<T>);
 
-pub(crate) fn compile(
+struct Imported {
+    inputs: Vec<Outlet>,
+    outputs: Vec<Outlet>,
+    program: Program,
+    slots: Slots,
+    ports: Vec<Port>,
+}
+
+fn import(
     model: Model,
     shape: Option<Vec<usize>>,
     shapes: &HashMap<String, Vec<usize>>,
-    device: DynamicDevice,
-) -> Result<Compiled> {
+    cpu: bool,
+) -> Result<Imported> {
     ensure!(
         model
             .opsets
@@ -712,11 +720,7 @@ pub(crate) fn compile(
     }
     let mut slots = Slots::default();
     slots.add(None);
-    let program = slots.program(
-        graph,
-        HashMap::from([(String::new(), 0)]),
-        matches!(device, DynamicDevice::Cpu(_)),
-    )?;
+    let program = slots.program(graph, HashMap::from([(String::new(), 0)]), cpu)?;
     // Transposition and fusion can replace entire weight matrices. Keep
     // only constants the final program or one of its loop bodies reads.
     let mut live = vec![false; slots.values.len()];
@@ -726,6 +730,51 @@ pub(crate) fn compile(
             value.data = Data::Missing;
         }
     }
+    Ok(Imported {
+        inputs,
+        outputs,
+        program,
+        slots,
+        ports,
+    })
+}
+
+#[cfg(all(feature = "wgpu", target_family = "wasm"))]
+pub(crate) fn compile_webgpu(
+    model: Model,
+    shape: Option<Vec<usize>>,
+    shapes: &HashMap<String, Vec<usize>>,
+    context: crate::gpu::DeviceContext,
+) -> Result<Compiled<gpu::Gpu>> {
+    let Imported {
+        inputs,
+        outputs,
+        program,
+        slots,
+        ports,
+    } = import(model, shape, shapes, false)?;
+    let gpu = gpu::compile(context, program, slots.values, &inputs, ports)?;
+    Ok((inputs, outputs, gpu))
+}
+
+pub(crate) fn compile(
+    model: Model,
+    shape: Option<Vec<usize>>,
+    shapes: &HashMap<String, Vec<usize>>,
+    device: DynamicDevice,
+) -> Result<Compiled<dyn Executable>> {
+    let Imported {
+        inputs,
+        outputs,
+        program,
+        slots,
+        ports,
+    } = import(
+        model,
+        shape,
+        shapes,
+        matches!(device, DynamicDevice::Cpu(_)),
+    )?;
     let exec: Box<dyn Executable> = match device {
         DynamicDevice::Cpu(threads) => {
             #[cfg(target_family = "wasm")]

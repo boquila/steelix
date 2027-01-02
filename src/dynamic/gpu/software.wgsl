@@ -1,6 +1,6 @@
-// WARP's native trig approximations lose enough precision to change
+// WARP and SwiftShader trig approximations lose enough precision to change
 // activations. Reduce to |x| <= tan(pi/8) for the atan series.
-fn warp_atan(x: f32) -> f32 {
+fn software_atan(x: f32) -> f32 {
     let inverse = abs(x) > 1.0;
     var u = abs(x);
     if inverse { u = 1.0/u; }
@@ -23,7 +23,7 @@ fn warp_atan(x: f32) -> f32 {
 
 // Snake has already reduced large angles modulo pi. Reflect the remaining
 // angles to [0, pi/2] and compensate for rounding pi to a float.
-fn warp_sin(x: f32) -> f32 {
+fn software_sin(x: f32) -> f32 {
     var u = abs(x);
     if u > 3.141592654 { return sin(x); }
     if u > 1.570796327 { u = (3.141592654-u)-8.742278e-8; }

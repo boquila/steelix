@@ -3,17 +3,18 @@
 use super::encoding::{Command, Encoding, OPS};
 use super::*;
 use crate::gpu::{ErrorScopes, initialized};
+#[cfg(not(target_family = "wasm"))]
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use wgpu::{self as w, BufferUsages as Usage};
 
-#[cfg(test)]
+#[cfg(all(test, not(target_family = "wasm")))]
 mod tests;
 
 pub(crate) const FEATURES: w::Features = w::Features::SHADER_INT64
     .union(w::Features::SHADER_F64)
     .union(w::Features::IMMEDIATES);
 
-struct Gpu {
+pub(crate) struct Gpu {
     plan: Schedule,
     encoder: Encoder,
 }
@@ -34,12 +35,20 @@ pub(crate) struct Schedule {
     ports: Vec<Port>,
 }
 
-struct Portable {
-    name: String,
+// Desktop remaps its upload and readback buffers together. Browsers write
+// directly to the queue and wait for readback through JavaScript.
+#[cfg(not(target_family = "wasm"))]
+struct Staging {
+    upload: w::Buffer,
     tx: SyncSender<Result<(), w::BufferAsyncError>>,
     rx: Receiver<Result<(), w::BufferAsyncError>>,
+}
+
+struct Portable {
+    name: String,
+    #[cfg(not(target_family = "wasm"))]
+    staging: Staging,
     readback: w::Buffer,
-    upload: w::Buffer,
     params: Option<Parameters>,
     group: w::BindGroup,
     grid: w::BindGroup,
@@ -94,10 +103,10 @@ impl Schedule {
     }
 }
 
-// Microsoft's software rasterizer (WARP) can miscompile Gather in the full
-// interpreter. Constant opcodes let DXC eliminate unrelated branches. Include
-// the body of each Loop too. The encoder rejects nested loops.
-fn warp_dispatch(program: &Program) -> String {
+// Constant opcodes let software renderers eliminate unrelated branches and
+// avoid a Gather miscompile on WARP. Include the body of each Loop too.
+// The encoder rejects nested loops.
+fn software_dispatch(program: &Program) -> String {
     let used: std::collections::HashSet<_> = program
         .steps
         .iter()
@@ -139,7 +148,7 @@ fn shader(native: bool, dispatch: Option<&str>) -> String {
         s.push_str(include_str!("gpu/soft_float.wgsl"));
     }
     if dispatch.is_some() {
-        s.push_str(include_str!("gpu/warp.wgsl"));
+        s.push_str(include_str!("gpu/software.wgsl"));
     }
     for module in [
         include_str!("gpu/common.wgsl"),
@@ -153,14 +162,15 @@ fn shader(native: bool, dispatch: Option<&str>) -> String {
         // Keep Vulkan's original expressions intact. Wrapping even native
         // operators in helper functions can defeat the driver's shader cache.
         // The arithmetic alternatives do not nest. The dispatch table is
-        // separate so software Direct3D can specialize it for the graph.
+        // separate so software renderers can specialize it for the graph.
         let mut emit = true;
         for line in module.split_inclusive('\n') {
             match line.trim_end() {
                 "#dispatch" => s.push_str(dispatch.unwrap_or(include_str!("gpu/dispatch.wgsl"))),
                 "#if NATIVE_64" => emit = native,
                 "#if PORTABLE" => emit = !native,
-                "#if WARP" => emit = dispatch.is_some(),
+                "#if BROWSER" => emit = cfg!(target_family = "wasm"),
+                "#if SOFTWARE" => emit = dispatch.is_some(),
                 "#else" => emit = !emit,
                 "#endif" => emit = true,
                 _ if emit => s.push_str(line),
@@ -178,15 +188,19 @@ pub(super) fn compile(
     values: Vec<Value>,
     inputs: &[Outlet],
     ports: Vec<Port>,
-) -> Result<Box<dyn Executable>> {
+) -> Result<Box<Gpu>> {
     let info = adapter.get_info();
-    let dispatch = (info.backend == w::Backend::Dx12 && info.device_type == w::DeviceType::Cpu)
-        .then(|| warp_dispatch(&program));
+    let software = info.device_type == w::DeviceType::Cpu
+        && matches!(info.backend, w::Backend::Dx12 | w::Backend::BrowserWebGpu);
+    let dispatch = software.then(|| software_dispatch(&program));
     let mut encoded = encoding::encode("WGPU", program, &values, inputs)?;
     let heap = encoded.heap;
+    #[cfg(not(target_family = "wasm"))]
     let weight_words = encoded.weight_words;
     let limits = adapter.limits();
     let native = match info.backend {
+        #[cfg(target_family = "wasm")]
+        w::Backend::BrowserWebGpu => false,
         w::Backend::Metal | w::Backend::Dx12 => false,
         w::Backend::Vulkan if device.features().contains(FEATURES) => true,
         _ => bail!(
@@ -216,7 +230,9 @@ pub(super) fn compile(
         bytes,
     )?;
     let constants = encoded.constants(values)?;
+    #[cfg(not(target_family = "wasm"))]
     let scope = ErrorScopes::new(&device);
+    #[cfg(not(target_family = "wasm"))]
     crate::gpu::upload::weights(
         &device,
         &queue,
@@ -225,6 +241,13 @@ pub(super) fn compile(
         constants,
         encoding::unpack,
     )?;
+    #[cfg(target_family = "wasm")]
+    {
+        let mut flags = Vec::new();
+        for (offset, data) in constants {
+            queue.write_buffer(&arena, offset, encoding::unpack(&data, &mut flags)?);
+        }
+    }
     let Encoding {
         commands,
         publish,
@@ -235,6 +258,7 @@ pub(super) fn compile(
     } = encoded;
     let state = initialized(&device, Usage::STORAGE, bytemuck::cast_slice(&state))?;
     let code = initialized(&device, Usage::STORAGE, bytemuck::cast_slice(&code))?;
+    #[cfg(not(target_family = "wasm"))]
     scope.check()?;
     let indirect = buffer(
         &device,
@@ -308,6 +332,7 @@ impl Encoder {
         native: bool,
         dispatch: Option<&str>,
     ) -> Result<Self> {
+        debug_assert!(input_bytes as u64 <= plan.permanent);
         let source = shader(native, dispatch);
         #[cfg(any(target_os = "linux", target_os = "windows"))]
         if native
@@ -317,6 +342,7 @@ impl Encoder {
             return Ok(Self::Replay(replay));
         }
         let device = &plan.device;
+        #[cfg(not(target_family = "wasm"))]
         let scope = ErrorScopes::new(device);
         let module = device.create_shader_module(w::ShaderModuleDescriptor {
             label: None,
@@ -351,31 +377,34 @@ impl Encoder {
             });
             pipelines.insert(key, pipeline);
         }
-        let upload = device.create_buffer(&w::BufferDescriptor {
-            label: None,
-            usage: Usage::MAP_WRITE | Usage::COPY_SRC,
-            size: input_bytes as u64,
-            mapped_at_creation: true,
-        });
-        if let Err(error) = scope.check() {
-            if info.backend == w::Backend::Dx12 && error.to_string().contains("FXC") {
-                return Err(error.context(
-                    "FXC cannot compile data-dependent shapes. Put dxcompiler.dll beside the executable or on PATH and set WGPU_DX12_COMPILER=dxc.",
-                ));
+        #[cfg(not(target_family = "wasm"))]
+        let staging = {
+            let upload = device.create_buffer(&w::BufferDescriptor {
+                label: None,
+                usage: Usage::MAP_WRITE | Usage::COPY_SRC,
+                size: input_bytes as u64,
+                mapped_at_creation: true,
+            });
+            if let Err(error) = scope.check() {
+                if info.backend == w::Backend::Dx12 && error.to_string().contains("FXC") {
+                    return Err(error.context(
+                        "FXC cannot compile data-dependent shapes. Put dxcompiler.dll beside the executable or on PATH and set WGPU_DX12_COMPILER=dxc.",
+                    ));
+                }
+                return Err(error);
             }
-            return Err(error);
-        }
-        let (tx, rx) = sync_channel(2);
+            let (tx, rx) = sync_channel(2);
+            Staging { upload, tx, rx }
+        };
         Ok(Self::Portable(Box::new(Portable {
             name: format!("{} ({:?})", info.name, info.backend),
-            tx,
-            rx,
+            #[cfg(not(target_family = "wasm"))]
+            staging,
             readback: buffer(
                 device,
                 Usage::COPY_DST | Usage::MAP_READ,
                 plan.buffers[4].size(),
             )?,
-            upload,
             params,
             group,
             grid,
@@ -445,6 +474,7 @@ fn bind(
 }
 
 fn buffer(device: &w::Device, usage: Usage, size: u64) -> Result<w::Buffer> {
+    #[cfg(not(target_family = "wasm"))]
     let scope = ErrorScopes::new(device);
     let buffer = device.create_buffer(&w::BufferDescriptor {
         label: None,
@@ -452,6 +482,7 @@ fn buffer(device: &w::Device, usage: Usage, size: u64) -> Result<w::Buffer> {
         size,
         mapped_at_creation: false,
     });
+    #[cfg(not(target_family = "wasm"))]
     scope.check()?;
     Ok(buffer)
 }
@@ -486,10 +517,12 @@ impl Schedule {
             );
             let new = buffer(&self.device, old.usage(), size)?;
             if index == 0 {
+                #[cfg(not(target_family = "wasm"))]
                 let scope = ErrorScopes::new(&self.device);
                 let mut encoder = self.device.create_command_encoder(&Default::default());
                 encoder.copy_buffer_to_buffer(old, 0, &new, 0, self.permanent);
                 self.queue.submit([encoder.finish()]);
+                #[cfg(not(target_family = "wasm"))]
                 scope.check()?;
             }
             buffers[index] = new;
@@ -507,6 +540,7 @@ impl Schedule {
 }
 
 impl Portable {
+    #[cfg(not(target_family = "wasm"))]
     fn run(
         &mut self,
         plan: &Schedule,
@@ -514,15 +548,43 @@ impl Portable {
         outputs: &mut [Tensor],
         publish_only: bool,
     ) -> Result<u32> {
+        let Staging { upload, tx, rx } = &self.staging;
         let mut encoder = plan.device.create_command_encoder(&Default::default());
         if !publish_only {
-            self.upload
+            upload
                 .slice(..)
                 .get_mapped_range_mut()?
                 .copy_from_slice(bytemuck::cast_slice(input));
-            self.upload.unmap();
-            encoder.copy_buffer_to_buffer(&self.upload, 0, &plan.buffers[0], 0, self.upload.size());
+            upload.unmap();
+            encoder.copy_buffer_to_buffer(upload, 0, &plan.buffers[0], 0, upload.size());
         }
+        self.submit(plan, encoder, publish_only);
+        let slice = self.readback.slice(..);
+        let notify = || {
+            let tx = tx.clone();
+            move |r| {
+                let _ = tx.send(r);
+            }
+        };
+        slice.map_async(w::MapMode::Read, notify());
+        if !publish_only {
+            upload.slice(..).map_async(w::MapMode::Write, notify());
+        }
+        plan.device.poll(w::PollType::wait_indefinitely())?;
+        let first = rx.recv()?;
+        if !publish_only {
+            rx.recv()??;
+        }
+        first?;
+        let view = slice.get_mapped_range()?;
+        let words: &[u32] = bytemuck::cast_slice(&view);
+        let status = plan.status(words, outputs);
+        drop(view);
+        self.readback.unmap();
+        status
+    }
+
+    fn submit(&self, plan: &Schedule, mut encoder: w::CommandEncoder, publish_only: bool) {
         {
             let mut pass = encoder.begin_compute_pass(&Default::default());
             if self.params.is_none() {
@@ -549,32 +611,74 @@ impl Portable {
         }
         encoder.copy_buffer_to_buffer(&plan.buffers[4], 0, &self.readback, 0, self.readback.size());
         plan.queue.submit([encoder.finish()]);
-        let slice = self.readback.slice(..);
-        let notify = || {
-            let tx = self.tx.clone();
-            move |r| {
-                let _ = tx.send(r);
-            }
+    }
+
+    // Keep the old bindings live until the replacement passes validation.
+    fn rebind(
+        &self,
+        device: &w::Device,
+        buffers: &[w::Buffer; 5],
+        publish_only: bool,
+    ) -> Result<impl FnOnce(&mut Self) + use<>> {
+        let (group, readback) = if publish_only {
+            let readback = buffer(device, Usage::COPY_DST | Usage::MAP_READ, buffers[4].size())?;
+            (bind(device, &buffers[4..], None).1, Some(readback))
+        } else {
+            (bind(device, &buffers[..4], self.params.as_ref()).1, None)
         };
-        slice.map_async(w::MapMode::Read, notify());
-        if !publish_only {
-            self.upload.slice(..).map_async(w::MapMode::Write, notify());
-        }
-        plan.device.poll(w::PollType::wait_indefinitely())?;
-        let first = self.rx.recv()?;
-        if !publish_only {
-            self.rx.recv()??;
-        }
-        first?;
-        let view = slice.get_mapped_range()?;
-        let words: &[u32] = bytemuck::cast_slice(&view);
-        let status = plan.status(words, outputs);
-        drop(view);
-        self.readback.unmap();
-        status
+        Ok(move |p: &mut Self| {
+            if let Some(readback) = readback {
+                p.readback = readback;
+                p.grid = group;
+            } else {
+                p.group = group;
+            }
+        })
     }
 }
 
+#[cfg(target_family = "wasm")]
+impl Gpu {
+    pub(crate) fn device_name(&self) -> &str {
+        let Encoder::Portable(p) = &self.encoder;
+        &p.name
+    }
+
+    pub(crate) async fn run(&mut self, input: &[f32], outputs: &mut [Tensor]) -> Result<()> {
+        let Encoder::Portable(p) = &mut self.encoder;
+        let plan = &mut self.plan;
+        let mut publish_only = false;
+        loop {
+            let scope = plan.device.push_error_scope(w::ErrorFilter::Validation);
+            if !publish_only {
+                plan.queue
+                    .write_buffer(&plan.buffers[0], 0, bytemuck::cast_slice(input));
+            }
+            let encoder = plan.device.create_command_encoder(&Default::default());
+            p.submit(plan, encoder, publish_only);
+            let status = crate::gpu::readback(scope, p.readback.slice(..), |bytes| {
+                plan.status(
+                    bytemuck::try_cast_slice(bytes)
+                        .map_err(|_| anyhow::anyhow!("unaligned WebGPU output"))?,
+                    outputs,
+                )
+            })
+            .await?;
+            if status == 0 {
+                return Ok(());
+            }
+            let scope = ErrorScopes::new(&plan.device);
+            let (buffers, copy_only) = plan.grow(status)?;
+            let rebind = p.rebind(&plan.device, &buffers, copy_only)?;
+            scope.finish().await?;
+            rebind(p);
+            plan.buffers = buffers;
+            publish_only = copy_only;
+        }
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
 impl Executable for Gpu {
     fn device_name(&self) -> &str {
         match &self.encoder {
@@ -602,18 +706,9 @@ impl Executable for Gpu {
                 Encoder::Portable(p) => {
                     let device = &self.plan.device;
                     let scope = ErrorScopes::new(device);
-                    if publish_only {
-                        let readback =
-                            buffer(device, Usage::COPY_DST | Usage::MAP_READ, buffers[4].size())?;
-                        let grid = bind(device, &buffers[4..], None).1;
-                        scope.check()?;
-                        p.readback = readback;
-                        p.grid = grid;
-                    } else {
-                        let group = bind(device, &buffers[..4], p.params.as_ref()).1;
-                        scope.check()?;
-                        p.group = group;
-                    }
+                    let rebind = p.rebind(device, &buffers, publish_only)?;
+                    scope.check()?;
+                    rebind(p);
                 }
                 #[cfg(any(target_os = "linux", target_os = "windows"))]
                 Encoder::Replay(r) => r.resize(&self.plan.device, buffers[4].size())?,
