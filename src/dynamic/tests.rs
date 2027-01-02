@@ -545,11 +545,16 @@ fn check_scatter_rows(open: impl Fn(&[u8]) -> Result<Session>) -> Result<()> {
             node("ScatterND", &["rounded", "indices", "updates"], &["rows"]),
             pad,
             node("Tanh", &["x"], &["t"]),
+            node("NonZero", &["t"], &["mask_indices"]),
             node("Atan", &["t"], &["a"]),
             node("Exp", &["a"], &["e"]),
             node("Sqrt", &["e"], &["y"]),
         ],
-        outputs: vec![value("padded", 1, &[2, 6]), value("y", 1, &[2, 3])],
+        outputs: vec![
+            value("padded", 1, &[2, 6]),
+            value("y", 1, &[2, 3]),
+            value("mask_indices", 7, &[2, -1]),
+        ],
         ..Default::default()
     });
     let mut session = open(&bytes)?;
@@ -566,6 +571,11 @@ fn check_scatter_rows(open: impl Fn(&[u8]) -> Result<Session>) -> Result<()> {
             v.tanh().atan().exp().sqrt()
         );
     }
+    let masks = session.infer(&[1e-8, 0., 0., 0., -1e-8, 0.])?;
+    assert_eq!(
+        masks["mask_indices"].data(),
+        TensorData::Int64(&[0, 1, 0, 1])
+    );
     Ok(())
 }
 
