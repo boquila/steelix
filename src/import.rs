@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet};
 mod branch;
 pub(crate) use branch::{Condition, PathChoice};
 mod external;
-pub(crate) use external::{Table, Weights, values};
+pub(crate) use external::{SourceFile, Table, Weights, values};
 mod fold;
 mod inputs;
 pub(crate) use inputs::{Check, Lookup};
@@ -391,6 +391,7 @@ impl<'a> Opening<'a> {
     pub fn finish(
         mut self,
         state: &crate::backend::BatchState,
+        resizable: bool,
     ) -> Result<Option<Box<crate::session::BatchModel>>> {
         fn resolve(g: &mut Graph, files: &mut external::Files<'_>, nested: bool) -> Result<()> {
             for w in &mut g.initializers {
@@ -422,11 +423,13 @@ impl<'a> Opening<'a> {
             }
             Ok(())
         }
-        if let Some(source) = &mut self.source {
+        let mut source = self.source.filter(|_| resizable);
+        if let Some(source) = &mut source {
             source.release(state);
             resolve(source.graph(), &mut self.files, false)?;
         }
-        Ok(self.source)
+        self.files.verify()?;
+        Ok(source)
     }
 }
 

@@ -139,7 +139,7 @@ impl Schedule {
     fn build_with(p: &mut Plan, resident: &bfloat::Resident) -> Self {
         let mut transforms = heads::fuse(p);
         if let Some(mut rows) = runs::schedule(p) {
-            rows.pack(p, &mut transforms);
+            rows.pack_with(p, &mut transforms, resident);
             return Self {
                 rows: Some(rows),
                 transforms,

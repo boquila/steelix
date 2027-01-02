@@ -2,9 +2,39 @@
 //! weight buffers without keeping a second, file-sized byte allocation alive.
 use super::*;
 use std::{
+    fs::File,
     io::Read,
     path::{Component, Path},
+    time::SystemTime,
 };
+
+// Some constants are read again after compilation. Check each open handle
+// once at the end so a concurrent edit cannot silently mix two versions.
+pub(crate) struct SourceFile {
+    pub file: File,
+    len: u64,
+    modified: Option<SystemTime>,
+}
+
+impl SourceFile {
+    pub fn new(file: File) -> Result<Self> {
+        let meta = file.metadata()?;
+        Ok(Self {
+            file,
+            len: meta.len(),
+            modified: meta.modified().ok(),
+        })
+    }
+
+    pub fn verify(&self) -> Result<()> {
+        let meta = self.file.metadata()?;
+        ensure!(
+            meta.len() == self.len && meta.modified().ok() == self.modified,
+            "model or external weights changed during loading"
+        );
+        Ok(())
+    }
+}
 
 #[derive(Clone, Copy)]
 pub(crate) enum Weights<'a> {
@@ -15,7 +45,7 @@ pub(crate) enum Weights<'a> {
 
 pub(super) enum Files<'a> {
     #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
-    Directory(&'a Path, HashMap<String, std::fs::File>),
+    Directory(&'a Path, HashMap<String, SourceFile>),
     Memory(HashMap<&'a Path, &'a [u8]>),
 }
 
@@ -87,13 +117,22 @@ impl<'a> Files<'a> {
                             use std::os::windows::fs::OpenOptionsExt;
                             options.share_mode(1); // FILE_SHARE_READ
                         }
-                        e.insert(options.open(full)?)
+                        e.insert(SourceFile::new(options.open(full)?)?)
                     }
                 };
-                let end = file.metadata()?.len();
-                Ok((Reader::File(file), end))
+                Ok((Reader::File(&mut file.file), file.len))
             }
         }
+    }
+
+    pub(super) fn verify(&self) -> Result<()> {
+        #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+        if let Self::Directory(_, files) = self {
+            for (name, source) in files {
+                source.verify().with_context(|| name.clone())?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -307,4 +346,21 @@ fn external_words_preserve_bits_and_reject_short_or_oversized_reads() {
     );
     assert!(values::<i64>(bytes.as_slice(), 2).is_err());
     assert!(values::<f32>(bytes.as_slice(), usize::MAX).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn external_file_changed_during_compilation_is_rejected() -> Result<()> {
+    let dir = std::env::temp_dir();
+    let name = format!("steelix-weight-{}-resize", std::process::id());
+    let path = dir.join(&name);
+    let writer = File::create_new(&path)?;
+    writer.set_len(4)?;
+    let mut files = Files::new(Some(Weights::Directory(&dir)))?;
+    files.open(&name)?;
+    files.verify()?;
+    writer.set_len(8)?;
+    std::fs::remove_file(path)?;
+    assert!(files.verify().is_err());
+    Ok(())
 }

@@ -98,6 +98,10 @@ impl SessionBuilder {
 impl session::Compiler for super::DeviceContext {
     type Session = WebGpuSession;
 
+    fn inputs(session: &WebGpuSession) -> &session::Inputs {
+        &session.inputs
+    }
+
     fn dynamic(
         self,
         model: Model,

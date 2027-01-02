@@ -157,28 +157,34 @@ impl Resize {
 }
 
 impl Inputs {
-    pub(crate) fn needs_resize(&self, batch: usize) -> Result<bool> {
-        ensure!(!self.native, "cannot batch a data-dependent graph");
-        ensure!(batch > 0, "batch size must be positive");
+    pub(super) fn batch_dimension(&self) -> Result<usize> {
         let current = self.outlets[0]
             .shape()
             .first()
             .context("requires a leading batch dimension")?;
+        ensure!(
+            self.outlets
+                .iter()
+                .all(|i| i.shape().first() == Some(current)),
+            "inputs must share a leading batch dimension"
+        );
+        Ok(*current)
+    }
+
+    pub(crate) fn needs_resize(&self, batch: usize) -> Result<bool> {
+        ensure!(!self.native, "cannot batch a data-dependent graph");
+        ensure!(batch > 0, "batch size must be positive");
+        let current = self.batch_dimension()?;
         for input in &self.outlets {
-            let shape = input.shape();
             ensure!(
-                shape.first() == Some(current),
-                "inputs must share a leading batch dimension"
-            );
-            ensure!(
-                shape[1..]
+                input.shape()[1..]
                     .iter()
                     .try_fold(batch, |n, &d| n.checked_mul(d.max(1)))
                     .is_some_and(|n| n <= MAX_ELEMENTS),
                 "batch too large"
             );
         }
-        Ok(batch != *current)
+        Ok(batch != current)
     }
 
     // Resolved inputs preserve named overrides and non-batch dimensions.
@@ -252,4 +258,20 @@ fn adapter(name: &str) -> &str {
     name.strip_suffix(" (Vulkan HAL)")
         .or_else(|| name.strip_suffix(" (Vulkan)"))
         .unwrap_or(name)
+}
+
+#[test]
+fn scalar_input_discards_resize_snapshot() -> Result<()> {
+    let bytes = include_bytes!("../../tests/fixtures/identity.onnx");
+    let mut model = Model::decode(&bytes[..])?;
+    let graph = model.graph.as_mut().unwrap();
+    for port in graph.inputs.iter_mut().chain(&mut graph.outputs) {
+        let tensor = port.ty.as_mut().unwrap().tensor.as_mut().unwrap();
+        tensor.shape = Some(crate::onnx::Shape::default());
+    }
+    let mut session = Session::from_memory(&model.encode_to_vec())?;
+    assert!(session.resize.is_none());
+    assert!(session.set_batch_size(2).is_err());
+    assert_eq!(session.infer(&[3.])?[0].as_slice(), [3.]);
+    Ok(())
 }

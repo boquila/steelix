@@ -91,14 +91,9 @@ impl SessionBuilder {
     /// Load a trusted ONNX file. External weights resolve relative to the file.
     pub fn commit_from_file(self, path: impl AsRef<Path>) -> Result<Session> {
         let path = path.as_ref();
-        let mut file = open_model(path)?;
-        let stamp = |file: &File| -> Result<_> {
-            let meta = file.metadata()?;
-            Ok((meta.len(), meta.modified().ok()))
-        };
-        let original = stamp(&file)?;
-        let result = self.load_file(path, &mut file)?;
-        ensure!(stamp(&file)? == original, "model changed during loading");
+        let mut source = import::SourceFile::new(open_model(path)?)?;
+        let result = self.load_file(path, &mut source.file)?;
+        source.verify()?;
         Ok(result)
     }
 
@@ -209,7 +204,10 @@ impl SessionBuilder {
             workspace,
             tile,
         )?;
-        let mut source = opening.finish(&state)?;
+        // A scalar or unequal leading dimensions rule out every resize.
+        // Discard the snapshot before restoring any additional constants.
+        let resizable = C::inputs(&session).batch_dimension().is_ok();
+        let mut source = opening.finish(&state, resizable)?;
         if let Some(source) = &mut source {
             source.restore(read)?;
         }
@@ -465,6 +463,8 @@ type Compiled<T> = (T, ModelMetadata, Option<Box<BatchModel>>, BatchState);
 pub(crate) trait Compiler {
     type Session;
 
+    fn inputs(session: &Self::Session) -> &Inputs;
+
     fn dynamic(
         self,
         model: Model,
@@ -482,6 +482,10 @@ pub(crate) trait Compiler {
 
 impl Compiler for &dyn Backend {
     type Session = Session;
+
+    fn inputs(session: &Session) -> &Inputs {
+        &session.inputs
+    }
 
     fn dynamic(
         self,
