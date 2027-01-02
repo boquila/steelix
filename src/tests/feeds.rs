@@ -177,6 +177,50 @@ fn conditional_outputs(backend: impl Backend + 'static) -> crate::Result<()> {
 }
 
 #[test]
+fn missing_external_weights_only_disable_the_selected_branch() -> crate::Result<()> {
+    let mut branch = node("If", &["flag"], &["out"]);
+    for (name, needs_file) in [("then_branch", true), ("else_branch", false)] {
+        let mut weight = floats("bias", &[1], &[2.]);
+        if needs_file {
+            weight.floats.clear();
+            weight.location = 1;
+            weight.external.push(crate::onnx::StringEntry {
+                key: "location".into(),
+                value: "absent.bin".into(),
+            });
+        }
+        branch.attrs.push(Attr {
+            name: name.into(),
+            g: Some(Box::new(Graph {
+                nodes: vec![node("Add", &["x", "bias"], &["sum"])],
+                initializers: vec![weight.into()],
+                outputs: vec![Value {
+                    name: "sum".into(),
+                    ty: None,
+                }],
+                ..Default::default()
+            })),
+            ..Default::default()
+        });
+    }
+    let bytes = graph(&[("x", 1, &[1]), ("flag", 9, &[])], vec![branch]);
+    let mut session = Session::from_memory(&bytes)?;
+    for flag in [false, true, false] {
+        let flag_data = [flag];
+        let result = session.run(inputs![
+            "x" => TensorRef::from_slice([1], &[3.])?,
+            "flag" => TensorRef::from_bool_slice([], &flag_data)?
+        ]);
+        if flag {
+            assert!(result.is_err());
+        } else {
+            assert_eq!(result?["out"].as_slice(), [5.]);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn scalar_branch_reuses_each_plan() -> crate::Result<()> {
     conditional_outputs(Cpu::default())
 }

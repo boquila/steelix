@@ -341,7 +341,15 @@ mod tests {
         let stream = bound.device.ctx.new_stream()?;
         let mut staging = Vec::new();
         let mut slots = synchronized(&stream, || {
-            Storage::upload(&stream, &plan, &ops, 0, None, &mut staging, Vec::new())
+            Storage::upload(
+                &stream,
+                &plan,
+                &ops,
+                0,
+                None,
+                &mut staging,
+                Default::default(),
+            )
         })?;
         let ranges = slots.activation_ranges();
         assert_eq!(ranges[3], ranges[0]);

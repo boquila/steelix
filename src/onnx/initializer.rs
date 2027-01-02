@@ -1,5 +1,5 @@
 //! Decode raw FP32 initializers straight into their final aligned allocation.
-//! Other fields, including raw data preceding the dtype, use the normal decoder.
+//! Other raw payloads stay in byte form, including those preceding the dtype.
 use super::Tensor;
 use prost::{
     DecodeError, Message,
@@ -9,8 +9,18 @@ use prost::{
 
 #[derive(Clone, Debug, Default)]
 pub struct Initializer {
-    tensor: Tensor,
-    raw_floats: Vec<f32>,
+    pub(crate) tensor: Tensor,
+    pub(crate) raw_floats: Vec<f32>,
+    // Number of bytes remaining in the decoder at the start of raw_data,
+    // and its length. Used only while opening the original ONNX source.
+    pub(crate) raw_span: Option<(usize, usize)>,
+    // These are populated only by the importer, never by the wire decoder.
+    pub(crate) resident: bool,
+    // The logical ONNX shape differs from the packed slot's physical size.
+    pub(crate) packed: Option<(crate::backend::TableFormat, usize)>,
+    // Per-channel multipliers already incorporated into a resident filter.
+    pub(crate) scales: Vec<u32>,
+    pub(crate) table: Option<std::sync::Arc<crate::import::Table>>,
     #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
     pub(crate) cuda_slot: Option<std::sync::Arc<std::sync::OnceLock<usize>>>,
 }
@@ -36,6 +46,29 @@ fn initializer_capacity(dims: &[i64], len: usize) -> usize {
 }
 
 impl Initializer {
+    pub(crate) fn template(&mut self) -> Self {
+        if self.raw_span.is_none() {
+            return self.clone();
+        }
+        let data = std::mem::take(&mut self.raw_floats);
+        let copy = self.clone();
+        self.raw_floats = data;
+        copy
+    }
+
+    pub(crate) fn release(&mut self) {
+        self.raw_span = None;
+        self.resident = true;
+        self.raw_floats = Vec::new();
+        self.tensor.floats = Vec::new();
+        self.tensor.int32_data = Vec::new();
+        self.tensor.raw = Default::default();
+        #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
+        {
+            self.cuda_slot = None;
+        }
+    }
+
     pub(crate) fn read_words(data: &mut impl Buf, values: &mut Vec<f32>) {
         while data.has_remaining() {
             let words = data.chunk().as_chunks::<4>().0;
@@ -52,6 +85,7 @@ impl Initializer {
     #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
     pub(crate) fn replace_raw_matrix(&mut self) -> Option<(usize, usize)> {
         self.raw_floats = Vec::new(); // Last raw_data wins, including a streamed replacement.
+        self.raw_span = None;
         self.matrix_dims()
     }
 
@@ -123,8 +157,9 @@ impl Message for Initializer {
     ) -> Result<(), DecodeError> {
         if tag == 9 {
             self.raw_floats = Vec::new(); // Last raw_data field wins.
+            self.raw_span = None;
         }
-        if tag != 9 || wire != WireType::LengthDelimited || self.tensor.dtype != 1 {
+        if tag != 9 || wire != WireType::LengthDelimited {
             return self.tensor.merge_field(tag, wire, buf, ctx);
         }
         let bytes = prost::decode_length_delimiter(&mut *buf)?;
@@ -133,7 +168,11 @@ impl Message for Initializer {
             #[allow(deprecated)]
             return Err(DecodeError::new("invalid initializer byte length"));
         }
-        if !bytes.is_multiple_of(4) {
+        // Small constants are cheaper to retain than to seek back to.
+        if bytes >= 64 * 1024 {
+            self.raw_span = Some((buf.remaining(), bytes));
+        }
+        if self.tensor.dtype != 1 || !bytes.is_multiple_of(4) {
             self.tensor.raw = buf.copy_to_bytes(bytes);
             return Ok(());
         }
@@ -154,12 +193,7 @@ impl Message for Initializer {
         self.tensor.encoded_len() + float::encoded_len_packed(9, &self.raw_floats)
     }
     fn clear(&mut self) {
-        self.tensor.clear();
-        self.raw_floats.clear();
-        #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
-        {
-            self.cuda_slot = None;
-        }
+        *self = Self::default();
     }
 }
 

@@ -5,6 +5,7 @@
 //! Missing drivers and unsupported operations return errors when compiling a plan.
 
 mod abi;
+mod batch;
 mod branches;
 #[cfg(test)]
 mod cache_tests;
@@ -59,6 +60,7 @@ use crate::{
 };
 pub(crate) use abi::{launch_verified, verify_signatures};
 use anyhow::{Context, ensure};
+pub(crate) use batch::BatchWeights;
 pub(crate) use context::Restore;
 use cudarc::{
     driver::{
@@ -90,6 +92,8 @@ struct Resident {
 
 struct Device {
     resident: Vec<Resident>,
+    cached: batch::Shared,
+    tensor: Option<Arc<CudaModule>>,
     ctx: Arc<CudaContext>,
     module: Arc<CudaModule>,
 }
@@ -146,12 +150,28 @@ impl Backend for Cuda {
         opening::start()
     }
 
+    fn prepare_batch(&self, state: &crate::backend::BatchState) -> Option<Box<dyn Backend>> {
+        state
+            .cuda
+            .as_ref()
+            .and_then(opening::resume)
+            .or_else(opening::start)
+    }
+
+    fn compile_batch(
+        &self,
+        plan: ImportedPlan,
+        weights: &mut crate::backend::BatchWeights<'_>,
+    ) -> Result<Box<dyn Executable>> {
+        Self::imported(plan, load, false, Some(weights))
+    }
+
     fn compile(&self, plan: &Plan) -> Result<Box<dyn Executable>> {
         Self::direct(plan, load)
     }
 
     fn compile_imported(&self, plan: ImportedPlan) -> Result<Box<dyn Executable>> {
-        Self::imported(plan, load, false)
+        Self::imported(plan, load, false, None)
     }
 }
 
@@ -167,11 +187,14 @@ impl Cuda {
         plan: ImportedPlan,
         open: impl FnOnce() -> Result<Bound>,
         has_packed_weights: bool,
+        weights: Option<&mut crate::backend::BatchWeights<'_>>,
     ) -> Result<Box<dyn Executable>> {
+        let mut batch = batch::Compile::new(&plan.0, weights);
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64", feature = "wgpu"))]
         let (plan, layouts) = {
             let mut plan = plan;
-            let layouts = layout::fuse_selectable(&mut plan.0, !has_packed_weights);
+            let layouts =
+                layout::fuse_selectable(&mut plan.0, !has_packed_weights && !batch.packed());
             (plan, layouts)
         };
         let (uses, counts) = fuse::consumers(&plan.0);
@@ -181,9 +204,18 @@ impl Cuda {
         layout::apply(&plan, &mut ops, layouts);
         // Select the weight representation before combining an ordinary
         // FP32 projection with its following row operations.
-        winograd::pack(&uses, &mut plan, &mut ops);
+        winograd::pack_batch(&uses, &mut plan, &mut ops, &batch);
         let bound = open()?;
-        let device = bound.device;
+        let mut device = bound.device;
+        let tensor = device.ctx.compute_capability()? >= (8, 0);
+        // An older device can still have packed linear projections.
+        // Restore those before considering the new grid's linear kernels.
+        batch.install(
+            &device,
+            &uses,
+            &mut plan,
+            if tensor { &mut ops } else { &mut [] },
+        )?;
         for Resident {
             slot,
             data,
@@ -202,7 +234,8 @@ impl Cuda {
                 })?;
             }
         }
-        if device.ctx.compute_capability()? >= (8, 0) {
+        if tensor {
+            batch.prepare_pack(&uses, &mut plan, &ops, matrix::panel_shape)?;
             matrix::pack(&uses, &mut plan, &mut ops);
         }
         let mut launches = fuse::fuse(&counts, ops);
@@ -212,12 +245,15 @@ impl Cuda {
         if uses[plan.input] == 1 && counts.first() == Some(&1) {
             fuse::planar_rgb(&mut plan, &mut launches);
         }
+        batch.prepare_pack(&uses, &mut plan, &launches, matrix::linear_shape)?;
         matrix::pack_linear(&uses, &mut plan, &mut launches);
         fuse::select_panels(&mut plan, &uses, &mut launches);
         let (mut launches, workspace) = device.tile(launches, plan.slots.len())?;
         fuse::transpose_products(&uses, &mut launches);
         let workspace = workspace.max(guarded::prepare(&mut plan, &mut launches));
+        batch.bind(&mut device, &mut plan, &launches)?;
         let mut program = Program::upload(&plan, device, launches, words, workspace)?;
+        batch.save(&mut program, &plan);
         // The stream has finished reading the weights. Release them before
         // allocating page-locked host storage for the output tensors.
         let shapes = std::mem::take(&mut plan.output_shapes);
@@ -285,8 +321,8 @@ fn open_context() -> Result<(context::Restore, Arc<CudaContext>)> {
 
 fn graph_context() -> Result<(Restore, Arc<CudaContext>)> {
     let (caller, ctx) = open_context()?;
-    // SAFETY: each compiled plan owns disjoint buffers. Any early weight
-    // uploads finish before the plan uses them on its private stream.
+    // SAFETY: each compiled plan owns disjoint writable buffers. Shared
+    // constants finish uploading before any other stream can read them.
     unsafe { ctx.disable_event_tracking() };
     Ok((caller, ctx))
 }
@@ -304,6 +340,8 @@ fn load() -> Result<Bound> {
             ctx,
             module,
             resident: Vec::new(),
+            cached: Default::default(),
+            tensor: None,
         },
         _caller: Some(caller),
     })
@@ -375,6 +413,8 @@ impl Program {
             ctx,
             module,
             resident,
+            cached,
+            tensor,
         } = device;
         matrix::pair_keys(&mut launches, &plan.outputs);
         let workspace = workspace.max(matrix::private_gates(
@@ -388,7 +428,7 @@ impl Program {
         let tensor = launches
             .iter()
             .any(Launch::tensor)
-            .then(|| ctx.load_module(Ptx::from_src(TENSOR)))
+            .then(|| tensor.map_or_else(|| ctx.load_module(Ptx::from_src(TENSOR)), Ok))
             .transpose()
             .context("could not load Steelix tensor kernels")?;
         // Resolve each distinct kernel before stream capture. The program
@@ -435,7 +475,7 @@ impl Program {
                 workspace,
                 expand.as_ref(),
                 &mut staging,
-                resident,
+                (resident, cached),
             )
             .context("could not allocate CUDA plan storage")?;
             let slots = storage.insert(slots);
@@ -511,7 +551,7 @@ fn capture(
         let mut pointers: smallvec::SmallVec<[_; 11]> = op
             .buffers
             .iter()
-            .map(|&id| slots.view(id).view_ptr(stream))
+            .map(|&id| slots.binding(id).view_ptr(stream))
             .collect();
         if let Some(start) = op.layout {
             pointers.push(layouts.unwrap().slice(start..).view_ptr(stream));

@@ -16,6 +16,7 @@ mod feeds;
 mod grid;
 mod legacy;
 mod quant;
+mod resize_weights;
 mod sequence;
 mod typed;
 mod unpack;

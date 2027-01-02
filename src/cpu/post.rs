@@ -124,8 +124,7 @@ fn match_store(
         || uses[mat.dst] != 1
         || uses[w] != 1
         || slots[x].size != m.checked_mul(k)?
-        || slots[w].initial.as_ref()?.len() != k.checked_mul(n)?
-        || slots[w].size != k.checked_mul(n)?
+        || !matrix(&slots[w], k, n)
         || slots[mat.dst].size != mat.len
         || slots[post.dst].size != mat.len
         || slots[mat.dst].initial.is_some()

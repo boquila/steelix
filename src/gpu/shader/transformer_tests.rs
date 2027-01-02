@@ -2025,9 +2025,21 @@ fn swiglu_preserves_independent_lossless_packing() {
                 slot.initial.as_mut().unwrap().fill(0.5);
             }
         }
+        let mut resized = plan.clone();
+        let mut resident = bfloat::Resident::default();
+        for id in [1, 2] {
+            resized.slots[id].initial = Some(Vec::new());
+            if compressed & id != 0 {
+                resident.insert(id, [384, 320]);
+            }
+        }
+        assert!(projection::fuse_with(&mut resized, &mut [], &resident).is_empty());
         assert!(projection::fuse(&mut plan, &mut []).is_empty());
         let uses = plan.uses();
-        bfloat::pack(&mut plan, &uses, &[]);
+        assert_eq!(
+            bfloat::pack_with(&mut resized, &uses, &[], &resident),
+            bfloat::pack(&mut plan, &uses, &[])
+        );
         for (id, slot) in [1, 2].into_iter().zip(&plan.slots[1..3]) {
             let words = if compressed & id != 0 {
                 384 * 160
@@ -2035,6 +2047,7 @@ fn swiglu_preserves_independent_lossless_packing() {
                 384 * 320
             };
             assert_eq!(slot.size, words);
+            assert_eq!(resized.slots[id].size, words);
         }
     }
 }
@@ -2239,7 +2252,11 @@ fn row_plan() -> Plan {
 }
 
 fn row_plan_width(w: usize) -> Plan {
-    let (b, t, h) = (3, 128, 3);
+    row_plan_batch(w, 3)
+}
+
+fn row_plan_batch(w: usize, b: usize) -> Plan {
+    let (t, h) = (128, 3);
     let (m, d) = (b * t, h * w);
     let len = m * d;
     let mut p = Plan {
@@ -2386,8 +2403,12 @@ fn row_compaction_guards_and_shaders() {
 }
 
 fn packed_gate_plan() -> Plan {
-    let mut p = row_plan();
-    let (m, k, n) = (384, 384, 512);
+    packed_gate_batch(3)
+}
+
+fn packed_gate_batch(batch: usize) -> Plan {
+    let mut p = row_plan_batch(128, batch);
+    let (m, k, n) = (batch * 128, 384, 512);
     let mut weight = |rows: usize, cols: usize, seed: usize| {
         let id = p.slots.len();
         let mut data = vec![0.; rows * cols];
@@ -2429,6 +2450,59 @@ fn packed_gate_plan() -> Plan {
     );
     p.outputs[3] = emit(Op::MatMul { m, k: n, n: k }, vec![mul, c], m * k);
     p
+}
+
+#[test]
+#[ignore = "requires a WGPU adapter"]
+fn resize_mixed_gate_across_row_compaction_on_wgpu() -> crate::Result<()> {
+    let compile = |batch, previous: &BatchState| -> crate::Result<_> {
+        let mut plan = packed_gate_batch(batch);
+        plan.input_shape = vec![batch, 128, 384];
+        let gate = plan.steps.len() - 5;
+        let slots = [
+            (7, plan.steps[gate].src[1]),
+            (9, plan.steps[gate + 1].src[1]),
+        ];
+        // A single low bit forces the second projection to stay FP32.
+        let up = plan.slots[slots[1].1].initial.as_mut().unwrap();
+        up[0] = f32::from_bits(up[0].to_bits() | 1);
+        if !previous.reused.is_empty() {
+            for (_, id) in slots {
+                plan.slots[id].initial = Some(Vec::new());
+            }
+        }
+        let mut next = BatchState::default();
+        let runner = Wgpu.compile_batch(
+            ImportedPlan(plan),
+            &mut BatchWeights {
+                batch,
+                slots: &slots,
+                previous,
+                next: &mut next,
+            },
+        )?;
+        Ok((runner, next))
+    };
+    let (_initial, previous) = compile(1, &BatchState::default())?;
+    assert_eq!(previous.reused.len(), 2);
+    let (mut runner, next) = compile(3, &previous)?;
+    assert_eq!(next.reused.len(), 2);
+    let (mut fresh, _) = compile(3, &BatchState::default())?;
+    let input: Vec<_> = (0..384 * 384)
+        .map(|i| (i % 19) as f32 / 32. - 0.25)
+        .collect();
+    let outputs = || {
+        (0..4)
+            .map(|_| Tensor::from_array(([384, 384], vec![0.; input.len()])))
+            .collect::<crate::Result<Vec<_>>>()
+    };
+    let (mut actual, mut expected) = (outputs()?, outputs()?);
+    runner.run(&input, &mut actual)?;
+    fresh.run(&input, &mut expected)?;
+    for (a, b) in actual[3].as_slice().iter().zip(expected[3].as_slice()) {
+        assert_eq!(a.to_bits(), b.to_bits());
+    }
+    Ok(())
 }
 
 #[test]
@@ -2898,7 +2972,8 @@ fn row_compaction_distinguishes_signed_zero_on_wgpu() {
     };
     let commands = super::super::runs::map([0, 1, 2], 3, rows, t, heads, hidden);
     let (adapter, device, queue) = Wgpu::open().unwrap();
-    let mut exec = Wgpu::portable(&p, &commands, adapter, device, queue).unwrap();
+    let mut exec =
+        Wgpu::portable(&p, &commands, adapter, device, queue, &Default::default()).unwrap();
     let mut out = Tensor {
         typed: Default::default(),
         shape: vec![len],

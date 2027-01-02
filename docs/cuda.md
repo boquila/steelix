@@ -38,7 +38,7 @@ ONNX Runtime CUDA did not record RAM, VRAM or allocation counts. Windows totals 
 
 - Both runtimes used the [same verified graphs and inputs](../tools/study.json) on the same GPU and driver. Steelix looked up text tokens on CPU before upload.
 - NVIDIA GeForce RTX 5080 · AMD Ryzen 9 9950X3D 16-Core Processor · 8 threads.
-- Steelix CUDA · 2026-12-30 [`8f552a0`](https://github.com/boquila/steelix/commit/8f552a004f555d48b7caae4b4eb88150cb773816). [Matrix precision](runtime.md#cuda) · 32-bit accumulation on Tensor Cores when weights fit exactly in BF16.
+- Steelix CUDA · 2027-01-02 [`360c268`](https://github.com/boquila/steelix/commit/360c268f609775bab4b088c15aaaac00c5cd2e19). [Matrix precision](runtime.md#cuda) · On SM80+, eligible products with exact BF16 weights accumulate in FP32. GPU checks can permit two FP16 input terms in place of three BF16 terms.
 - ONNX Runtime CUDA · 2026-12-29 [`1d40f19`](https://github.com/boquila/steelix/commit/1d40f19448c635efe9d9ca758d01b146c646d451).
 - Ratios use the fastest available ONNX Runtime GPU median per case. A dash means unavailable. D3D12 means Direct3D 12.
 - Timings include transfers and show the median of three trials with ten warm-ups and 100 calls each. Output checks can warm the CUDA driver cache. An empty cache can slow the first call. Other programs can affect small differences. GPU utilization readings were incomplete.
@@ -46,7 +46,7 @@ ONNX Runtime CUDA did not record RAM, VRAM or allocation counts. Windows totals 
 
 **Measurements reused from separate runs**
 
-- 2026-12-29 ([6100b83](https://github.com/boquila/steelix/commit/6100b837b3fd51c5490d706bbddaac833b181b1a)) · ONNX Runtime CPU and WebGPU, Steelix CPU and WGPU
+- 2026-12-29 ([6100b83](https://github.com/boquila/steelix/commit/6100b837b3fd51c5490d706bbddaac833b181b1a)) · ONNX Runtime CPU and WebGPU
 
 </details>
 

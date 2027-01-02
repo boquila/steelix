@@ -1,6 +1,7 @@
 use steelix::{Result, Session, TensorData, TensorRef, inputs, session::SessionBuilder};
 
-fn resize_linear(builder: impl Fn() -> SessionBuilder) -> Result<()> {
+fn resize_sessions(builder: impl Fn() -> SessionBuilder) -> Result<()> {
+    super::resize_external_lookup(builder())?;
     let path = super::MODEL;
     let mut session = builder()
         .with_input_shapes([("x", [1, 2])])
@@ -28,61 +29,60 @@ fn resize_linear(builder: impl Fn() -> SessionBuilder) -> Result<()> {
 
 #[test]
 pub(super) fn resize_on_cpu() -> Result<()> {
-    resize_linear(Session::builder)
+    resize_sessions(Session::builder)
 }
 
 #[cfg(feature = "wgpu")]
 #[test]
 #[ignore = "requires a WGPU adapter"]
 pub(super) fn resize_on_wgpu() -> Result<()> {
-    resize_linear(|| Session::builder().with_backend(steelix::gpu::Wgpu))
+    resize_sessions(|| Session::builder().with_backend(steelix::gpu::Wgpu))
 }
 
 #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
 #[test]
 #[ignore = "requires an NVIDIA CUDA device"]
 pub(super) fn resize_on_cuda() -> Result<()> {
-    resize_linear(|| Session::builder().with_backend(steelix::cuda::Cuda))
+    resize_sessions(|| Session::builder().with_backend(steelix::cuda::Cuda))
 }
 
 #[test]
-fn same_batch_and_inference_do_not_reopen_the_file() -> Result<()> {
+fn resize_does_not_reopen_an_overwritten_or_removed_model() -> Result<()> {
     use std::{fs, io::Write};
     let path = std::env::temp_dir().join(format!("steelix-resize-{}.onnx", std::process::id()));
     fs::File::create_new(&path)?.write_all(include_bytes!("../fixtures/linear.onnx"))?;
     let mut session = Session::from_file(&path)?;
-    session.set_batch_size(2)?;
+    fs::write(&path, b"changed")?;
+    let resized = session.set_batch_size(2);
+    fs::remove_file(&path)?;
+    resized?;
     let x = [2., -3., -1., 4.];
     let storage = session.infer(&x)?[0].as_slice().as_ptr();
-    fs::write(&path, b"changed")?;
-    let changed = session.set_batch_size(3);
-    fs::remove_file(&path)?;
-    assert!(changed.unwrap_err().to_string().contains("changed"));
     session.set_batch_size(2)?;
-    assert!(session.set_batch_size(1).is_err());
-    for _ in 0..3 {
-        let out = session.infer(&x)?;
-        assert_eq!(out[0].as_slice().as_ptr(), storage);
-        assert_eq!(out[0].as_slice(), [-9., -11., -13., 16., 18., 20.]);
-    }
-    Ok(())
+    let out = session.infer(&x)?;
+    assert_eq!(out[0].as_slice().as_ptr(), storage);
+    assert_eq!(out[0].as_slice(), [-9., -11., -13., 16., 18., 20.]);
+    session.set_batch_size(1)?;
+    super::check_both_apis(session)
 }
 
 #[test]
-fn memory_resize_is_opt_in() -> Result<()> {
+fn resize_after_dropping_embedded_weights() -> Result<()> {
     fn assert_send<T: Send>() {}
     assert_send::<Session>();
-    let bytes = include_bytes!("../fixtures/linear.onnx");
-    let mut session = Session::from_memory(bytes)?;
-    session.set_batch_size(1)?;
-    assert!(session.set_batch_size(2).is_err());
-    assert_eq!(session.infer(&[2., -3.])?[0].as_slice(), [-9., -11., -13.]);
-    let mut owned = Session::builder()
-        .retain_model_bytes()
-        .commit_from_memory(bytes)?;
-    owned.set_batch_size(2)?;
-    owned.set_batch_size(1)?;
-    super::check_both_apis(owned)
+    let _: fn(&mut Session, usize) -> Result<()> = Session::set_batch_size;
+    let mut bytes = include_bytes!("../fixtures/linear.onnx").to_vec();
+    let mut session = Session::from_memory(&bytes)?;
+    bytes.fill(0);
+    drop(bytes);
+    for batch in [2, 1, 4, 1] {
+        session.set_batch_size(batch)?;
+        assert_eq!(
+            session.infer(&[2., -3.].repeat(batch))?[0].as_slice(),
+            [-9., -11., -13.].repeat(batch)
+        );
+    }
+    Ok(())
 }
 
 #[test]
@@ -145,17 +145,35 @@ fn logical_batch_can_change_while_execution_stays_at_one() -> Result<()> {
 }
 
 #[test]
-fn named_inputs_resize_together_with_external_weights() -> Result<()> {
-    let mut session = Session::builder()
+fn named_inputs_share_external_table_after_model_removal() -> Result<()> {
+    use std::fs;
+    let dir = std::env::temp_dir().join(format!("steelix-table-{}", std::process::id()));
+    let model = dir.join("lookup.onnx");
+    let table = dir.join("table.bin");
+    fs::create_dir(&dir)?;
+    fs::write(&model, super::LOOKUP)?;
+    fs::write(&table, super::WEIGHTS[0].1)?;
+    let session = Session::builder()
         .with_input_shape([1])
         .with_input_shapes([("x", [1, 2])])
-        .commit_from_file("tests/fixtures/lookup.onnx")?;
+        .commit_from_file(&model);
+    // Windows keeps a read-only mapping and denies writes until drop.
+    #[cfg(windows)]
+    assert!(fs::OpenOptions::new().write(true).open(&table).is_err());
+    #[cfg(not(windows))]
+    fs::remove_file(&table)?;
+    fs::remove_file(model)?;
+    let mut session = session?;
     session.set_batch_size(2)?;
     let ids = TensorRef::from_i64_slice([2], &[2, 0])?;
     let x = TensorRef::from_slice([2, 2], &[0.; 4])?;
     let out = session.run(inputs!["ids" => ids, "x" => x])?;
     assert_eq!(out["y"].as_slice(), [5., 6., 1., 2.]);
     assert_eq!(out["best"].data(), TensorData::Int64(&[1, 1]));
+    drop(session);
+    #[cfg(windows)]
+    fs::remove_file(table)?;
+    fs::remove_dir(dir)?;
     Ok(())
 }
 

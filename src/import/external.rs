@@ -2,35 +2,35 @@
 //! weight buffers without keeping a second, file-sized byte allocation alive.
 use super::*;
 use std::{
-    cell::RefCell,
     fs::File,
     io::Read,
-    path::{Component, Path, PathBuf},
+    path::{Component, Path},
     time::SystemTime,
 };
 
-// Keep file stamps, not open handles or copies of the tensors. The empty
-// name is reserved for the ONNX graph. External names are always relative.
-pub(crate) struct ModelFiles {
-    pub path: PathBuf,
-    stamps: RefCell<HashMap<String, (u64, Option<SystemTime>)>>,
+// Some constants are read again after compilation. Check each open handle
+// once at the end so a concurrent edit cannot silently mix two versions.
+pub(crate) struct SourceFile {
+    pub file: File,
+    len: u64,
+    modified: Option<SystemTime>,
 }
 
-impl ModelFiles {
-    pub(crate) fn new(path: &Path) -> Result<Self> {
+impl SourceFile {
+    pub fn new(file: File) -> Result<Self> {
+        let meta = file.metadata()?;
         Ok(Self {
-            path: std::path::absolute(path)?,
-            stamps: RefCell::default(),
+            file,
+            len: meta.len(),
+            modified: meta.modified().ok(),
         })
     }
 
-    pub(crate) fn check(&self, name: &str, file: &File) -> Result<()> {
-        let meta = file.metadata()?;
-        let stamp = (meta.len(), meta.modified().ok());
-        let mut stamps = self.stamps.borrow_mut();
+    pub fn verify(&self) -> Result<()> {
+        let meta = self.file.metadata()?;
         ensure!(
-            *stamps.entry(name.to_owned()).or_insert(stamp) == stamp,
-            "model or external weights changed since loading"
+            meta.len() == self.len && meta.modified().ok() == self.modified,
+            "model or external weights changed during loading"
         );
         Ok(())
     }
@@ -39,13 +39,13 @@ impl ModelFiles {
 #[derive(Clone, Copy)]
 pub(crate) enum Weights<'a> {
     #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
-    Directory(&'a ModelFiles),
+    Directory(&'a Path),
     Memory(&'a [(&'a str, &'a [u8])]),
 }
 
 pub(super) enum Files<'a> {
     #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
-    Directory(&'a ModelFiles, HashMap<String, File>),
+    Directory(&'a Path, HashMap<String, SourceFile>),
     Memory(HashMap<&'a Path, &'a [u8]>),
 }
 
@@ -98,17 +98,13 @@ impl<'a> Files<'a> {
                 Ok((Reader::Memory(bytes), bytes.len() as u64))
             }
             #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
-            Self::Directory(model, opened) => {
+            Self::Directory(directory, opened) => {
                 use std::collections::hash_map::Entry;
                 let path = relative(name)?;
                 let file = match opened.entry(name.to_string()) {
                     Entry::Occupied(e) => e.into_mut(),
                     Entry::Vacant(e) => {
-                        let root = model
-                            .path
-                            .parent()
-                            .context("missing model directory")?
-                            .canonicalize()?;
+                        let root = directory.canonicalize()?;
                         let full = root.join(path).canonicalize()?;
                         ensure!(
                             full.starts_with(root) && full.is_file(),
@@ -121,15 +117,22 @@ impl<'a> Files<'a> {
                             use std::os::windows::fs::OpenOptionsExt;
                             options.share_mode(1); // FILE_SHARE_READ
                         }
-                        let file = options.open(full)?;
-                        model.check(name, &file)?;
-                        e.insert(file)
+                        e.insert(SourceFile::new(options.open(full)?)?)
                     }
                 };
-                let end = file.metadata()?.len();
-                Ok((Reader::File(file), end))
+                Ok((Reader::File(&mut file.file), file.len))
             }
         }
+    }
+
+    pub(super) fn verify(&self) -> Result<()> {
+        #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+        if let Self::Directory(_, files) = self {
+            for (name, source) in files {
+                source.verify().with_context(|| name.clone())?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -156,7 +159,7 @@ impl Reader<'_> {
 
 // The file offset can be unaligned. Read directly into aligned storage
 // for the final FP32 or INT64 tensor and handle ONNX byte order in place.
-fn values<T: bytemuck::Pod>(mut source: impl Read, len: usize) -> Result<Vec<T>> {
+pub(crate) fn values<T: bytemuck::Pod>(mut source: impl Read, len: usize) -> Result<Vec<T>> {
     let mut dst = bytemuck::allocation::try_zeroed_vec(len)
         .map_err(|_| anyhow::anyhow!("could not allocate external initializer"))?;
     let bytes = bytemuck::cast_slice_mut(&mut dst);
@@ -170,12 +173,14 @@ fn values<T: bytemuck::Pod>(mut source: impl Read, len: usize) -> Result<Vec<T>>
 
 /// Only the rows addressed by a direct input Gather are needed on the device.
 /// Keep the table in host storage, separate from activation and weight slots.
-pub(super) struct Table {
+#[derive(Debug)]
+pub(crate) struct Table {
     pub(super) rows: usize,
     pub(super) width: usize,
     storage: Storage,
 }
 
+#[derive(Debug)]
 enum Storage {
     #[cfg(windows)]
     Mapped {
@@ -341,4 +346,21 @@ fn external_words_preserve_bits_and_reject_short_or_oversized_reads() {
     );
     assert!(values::<i64>(bytes.as_slice(), 2).is_err());
     assert!(values::<f32>(bytes.as_slice(), usize::MAX).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn external_file_changed_during_compilation_is_rejected() -> Result<()> {
+    let dir = std::env::temp_dir();
+    let name = format!("steelix-weight-{}-resize", std::process::id());
+    let path = dir.join(&name);
+    let writer = File::create_new(&path)?;
+    writer.set_len(4)?;
+    let mut files = Files::new(Some(Weights::Directory(&dir)))?;
+    files.open(&name)?;
+    files.verify()?;
+    writer.set_len(8)?;
+    std::fs::remove_file(path)?;
+    assert!(files.verify().is_err());
+    Ok(())
 }

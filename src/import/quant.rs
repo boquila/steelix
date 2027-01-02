@@ -41,6 +41,28 @@ fn fp16_bits(v: f32) -> Option<u32> {
 }
 
 impl Builder {
+    // The packed RHS includes its zero point. Only a direct initializer
+    // or the implicit zero can be guaranteed unchanged across batches.
+    // The left zero point may vary, but must remain a scalar.
+    pub(super) fn fixed_quantization(&self, n: &Node, producers: &HashMap<&String, &Node>) -> bool {
+        let direct = |key: &String| {
+            self.values.get(key).filter(|data| {
+                self.bytes.contains_key(key) && self.plan.slots[data.id].initial.is_some()
+            })
+        };
+        let zero = |i: usize| n.input.get(i).filter(|key| !key.is_empty());
+        zero(3).is_none_or(|key| direct(key).is_some())
+            && zero(2).is_none_or(|key| {
+                direct(key).is_some_and(|data| self.plan.slots[data.id].size == 1)
+                    || n.input
+                        .first()
+                        .and_then(|a| producers.get(a))
+                        .is_some_and(|op| {
+                            op.op == "DynamicQuantizeLinear" && op.output.get(2) == Some(key)
+                        })
+            })
+    }
+
     // Keep byte matrices packed. When the same FP32 table is transposed
     // for a projection, share the CPU's 32-column panels if every value
     // has an exact representation in the same 16-bit format.
@@ -434,10 +456,19 @@ impl Builder {
                 i32::from(v)
             }
         };
-        if k.is_multiple_of(4)
-            && b.shape.len() == 2
-            && !row_zero
-            && !self.bytes[node.arg(0)?]
+        let packable =
+            k.is_multiple_of(4) && b.shape.len() == 2 && !row_zero && !self.bytes[node.arg(0)?];
+        if raw
+            && self.plan.slots[b.id]
+                .initial
+                .as_ref()
+                .is_some_and(Vec::is_empty)
+        {
+            ensure!(packable, crate::backend::Repack);
+            // The original allocation includes one column sum per output.
+            self.plan.slots[b.id].size = (k / 4 + 1) * n;
+            self.emit(&d, vec![a.id, b.id, az], Op::PackedMatMulInteger { k, n });
+        } else if packable
             && let (Ok(w), Ok(z)) = (self.static_data(b.id), self.static_data(bz))
             && let Some(data) = pack(z, k, n, |i| if raw { byte(w, i) } else { w[i] as i32 })
         {

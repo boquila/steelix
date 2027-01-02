@@ -127,9 +127,21 @@ class CudaReport(unittest.TestCase):
         self.assertIn("performance-comparison.json", rest)
         self.assertIn("performance-comparison.csv", rest)
         first = data["models"][0]
-        for source in (first, first["ort_cuda"], first["ort_control"], first["steelix_control"]):
+        for source in (first, first["ort_cuda"], first.get("ort_control", first),
+                       first.get("steelix_control", first)):
             self.assertIn(source["revision"], rest)
             self.assertIn(source["created_utc"][:10], rest)
+
+    def test_separate_cpu_and_graphics_controls_are_credited(self):
+        data = fixture()
+        for model in data["models"]:
+            model["steelix_control"] = dict(revision="a" * 40, created_utc="2026-10-15T00:00:00Z")
+            model["ort_control"] = dict(revision="b" * 40, created_utc="2026-10-16T00:00:00Z")
+        page = report.document(data, *report.collect(data, include_ort_cuda=True))
+        for field in ("steelix_control", "ort_control"):
+            source = data["models"][0][field]
+            self.assertIn(source["revision"], page)
+            self.assertIn(source["created_utc"][:10], page)
 
     def test_best_webgpu_median_and_steelix_batch_scaling(self):
         data = fixture()

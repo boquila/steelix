@@ -473,8 +473,9 @@ fn split_window_pipeline_matches_full_batch_after_reuse() -> Result<()> {
         Entry::Copy,
         kernels.clone(),
         memory::Layout::default(),
+        &mut Packing::default(),
     )?;
-    let mut split = cpu.build(p, Entry::Copy, kernels, layout)?;
+    let mut split = cpu.build(p, Entry::Copy, kernels, layout, &mut Packing::default())?;
     let output = || Tensor::from_array(([B, 32, 2, 16, 32], vec![f32::NAN; B * 1024 * 32]));
     let mut a = [output()?];
     let mut b = [output()?];

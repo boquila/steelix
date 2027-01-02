@@ -89,7 +89,7 @@ pub(super) fn pack_rows(weights: &mut Vec<f32>, n: usize) {
 }
 
 // Validate the physical layout after shape specialization and any join fusions.
-fn panel_shape(op: &Launch) -> Option<(usize, usize)> {
+pub(super) fn panel_shape(op: &Launch) -> Option<(usize, usize)> {
     let &[m, k, n, NO_BIAS] = op.params.as_slice() else {
         return None;
     };
@@ -204,7 +204,7 @@ pub(super) fn pack(uses: &[usize], plan: &mut Plan, launches: &mut [Launch]) {
         });
 }
 
-fn linear_shape(op: &Launch) -> Option<(usize, usize)> {
+pub(super) fn linear_shape(op: &Launch) -> Option<(usize, usize)> {
     let &[m @ 1..=8, k, n, NO_BIAS] = op.params.as_slice() else {
         return None;
     };

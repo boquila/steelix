@@ -18,7 +18,7 @@ Five models · Batch sizes 1, 4, 8 · AMD Ryzen 9 9950X3D 16-Core Processor · 8
 
 ## Larger batches
 
-ONNX Runtime gained more from batching in 17/30 CPU and WGPU comparisons.
+ONNX Runtime gained more from batching in 15/30 CPU and WGPU comparisons.
 
 ![Throughput relative to batch 1](assets/performance-batching.png)
 
@@ -32,9 +32,6 @@ ONNX Runtime CUDA has no memory or allocation measurements for 15/15 cases. Dash
 <summary>Allocation counts and coverage</summary>
 
 Rust and AddressSanitizer counts overlap. Drivers and custom allocators can bypass AddressSanitizer.
-
-- Steelix WGPU (Vulkan HAL) · Perch v2, batch 4 · 49 heap requests in 100 calls. Rust recorded 0.
-- Steelix WGPU (Vulkan HAL) · Perch v2, batch 8 · 500 heap requests in 100 calls. Rust recorded 40.
 
 ![Windows heap](assets/performance-heap.png)
 
@@ -80,8 +77,8 @@ Both runtimes used the same ONNX graphs, inputs, GPU and driver. Timings include
 
 | Backend | Configuration | Date (UTC) and revision |
 | --- | --- | --- |
-| Steelix CPU and WGPU | NVIDIA GeForce RTX 5080 (Vulkan HAL) with command replay. Shapes fixed at load. | 2026-12-29 [6100b83](https://github.com/boquila/steelix/commit/6100b837b3fd51c5490d706bbddaac833b181b1a) |
-| Steelix CUDA | NVIDIA GeForce RTX 5080 (CUDA) | 2026-12-30 [8f552a0](https://github.com/boquila/steelix/commit/8f552a004f555d48b7caae4b4eb88150cb773816) |
+| Steelix CPU and WGPU | NVIDIA GeForce RTX 5080 (Vulkan HAL) with command replay. Shapes fixed at load. | 2027-01-02 [360c268](https://github.com/boquila/steelix/commit/360c268f609775bab4b088c15aaaac00c5cd2e19) |
+| Steelix CUDA | NVIDIA GeForce RTX 5080 (CUDA) · On SM80+, eligible products with exact BF16 weights accumulate in FP32. GPU checks can permit two FP16 input terms in place of three BF16 terms | 2027-01-02 [360c268](https://github.com/boquila/steelix/commit/360c268f609775bab4b088c15aaaac00c5cd2e19) |
 | ONNX Runtime 1.31.0 CPU and WebGPU | WebGPU on Vulkan and Direct3D 12. Dynamic shapes except YOLO. | 2026-12-29 [6100b83](https://github.com/boquila/steelix/commit/6100b837b3fd51c5490d706bbddaac833b181b1a) |
 | ONNX Runtime 1.31.0 CUDA | NVIDIA GeForce RTX 5080 · Default settings | 2026-12-29 [1d40f19](https://github.com/boquila/steelix/commit/1d40f19448c635efe9d9ca758d01b146c646d451) |
 

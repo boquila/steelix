@@ -193,7 +193,11 @@ pub(crate) fn swiglu(steps: &[Step], slots: &[Slot], uses: &[usize]) -> Option<[
     let len = m.checked_mul(n)?;
     let weights = k.checked_mul(n)?;
     let constant = |id: usize, size: usize| {
-        slots[id].size == size && slots[id].initial.as_ref().is_some_and(|x| x.len() == size)
+        slots[id].size == size
+            && slots[id]
+                .initial
+                .as_ref()
+                .is_some_and(|x| x.len() == size || (id == w || id == v) && x.is_empty())
     };
     if m == 0
         || k == 0

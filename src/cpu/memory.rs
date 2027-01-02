@@ -135,6 +135,11 @@ impl Layout {
         }
     }
 
+    // The Vec will move from the previous runner only after compilation.
+    pub(super) fn retained(&mut self, slot: usize, range: Range<usize>) {
+        self.ranges[slot] = Some(range);
+    }
+
     // Called after packing, when new constants and padded lengths are final.
     pub(super) fn lower(
         self,

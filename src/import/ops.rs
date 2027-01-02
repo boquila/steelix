@@ -172,6 +172,13 @@ impl Builder {
                 .all(|&id| self.plan.slots[id].initial.is_some())
         }) {
             for s in self.plan.steps.drain(start..) {
+                ensure!(
+                    s.src.iter().all(|&id| {
+                        let slot = &self.plan.slots[id];
+                        slot.size == 0 || !slot.initial.as_ref().unwrap().is_empty()
+                    }),
+                    crate::backend::Repack
+                );
                 let mut out = self.plan.slots[s.dst]
                     .initial
                     .take()

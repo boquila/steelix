@@ -80,6 +80,9 @@ pub(super) fn upload(
         .iter()
         .filter(|op| op.entry == "matmul_panels_checked")
     {
+        if slots.shared.contains_key(&op.buffers[1]) {
+            continue;
+        }
         let k = op.params[1];
         let n = op.params[2];
         let mut view = slots.input(op.buffers[1]);

@@ -189,7 +189,7 @@ fn one_hot(step: &Step, slots: &[Slot], k: usize) -> Option<usize> {
     .then_some(ids)
 }
 
-pub(super) fn fuse(plan: &mut Plan) {
+pub(super) fn fuse(plan: &mut Plan, scales: &mut HashMap<usize, Vec<u32>>) {
     let mut uses = plan.uses();
     let mut steps = Vec::with_capacity(plan.steps.len());
     for step in std::mem::take(&mut plan.steps) {
@@ -221,7 +221,7 @@ pub(super) fn fuse(plan: &mut Plan) {
                 ..step
             });
         } else if let Some(last) = steps.last_mut()
-            && fold(last, &step, &mut plan.slots, &uses)
+            && fold(last, &step, &mut plan.slots, &uses, scales)
         {
             last.dst = step.dst;
         } else {
@@ -231,7 +231,13 @@ pub(super) fn fuse(plan: &mut Plan) {
     plan.steps = steps;
 }
 
-fn fold(last: &mut Step, next: &Step, slots: &mut [Slot], uses: &[usize]) -> bool {
+fn fold(
+    last: &mut Step,
+    next: &Step,
+    slots: &mut [Slot],
+    uses: &[usize],
+    scales: &mut HashMap<usize, Vec<u32>>,
+) -> bool {
     // A one-sided DFT already pads the end of each signal with zeros.
     // Preserve the original row stride when removing an explicit pad.
     if let Op::Frames {
@@ -353,8 +359,33 @@ fn fold(last: &mut Step, next: &Step, slots: &mut [Slot], uses: &[usize]) -> boo
             })
         })
     };
-    if !valid(bi) || (is_mul && !valid(wi)) {
+    if !valid(bi) {
         return false;
+    }
+    let resident = slots[wi].initial.as_ref().is_some_and(Vec::is_empty);
+    if is_mul && resident {
+        // Only replay an exact sequence of multipliers whose range checks
+        // succeeded on the original filter. A rejected fold stays separate.
+        let Some(expected) = scales.get_mut(&wi) else {
+            return false;
+        };
+        if !expected
+            .iter()
+            .take(channels)
+            .copied()
+            .eq(values.iter().map(|x| x.to_bits()))
+        {
+            return false;
+        }
+        expected.drain(..channels);
+    } else if is_mul {
+        if !valid(wi) {
+            return false;
+        }
+        scales
+            .entry(wi)
+            .or_default()
+            .extend(values.iter().map(|x| x.to_bits()));
     }
     let values = values.to_vec();
     let mut update = |id: usize| {
@@ -369,7 +400,7 @@ fn fold(last: &mut Step, next: &Step, slots: &mut [Slot], uses: &[usize]) -> boo
             }
         }
     };
-    if matches!(kind, Binary::Mul) {
+    if is_mul && !resident {
         update(wi);
     }
     update(bi);

@@ -64,6 +64,14 @@ impl Backend for Opening {
         Wgpu::imported(plan, || self.take())
     }
 
+    fn compile_batch(
+        &self,
+        plan: ImportedPlan,
+        weights: &mut crate::backend::BatchWeights<'_>,
+    ) -> Result<Box<dyn Executable>> {
+        Wgpu::import_batch(plan, || self.take(), Some(weights))
+    }
+
     fn compile_branch(&self, mut plan: ImportedPlan) -> Result<Box<dyn Executable>> {
         super::release_unused(&mut plan.0);
         let shared = match self.0.replace(Setup::Failed) {
